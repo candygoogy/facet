@@ -20,7 +20,7 @@ use super::{
 };
 
 /// Logged by Core once a copy lands on the clipboard.
-const ON_CLIPBOARD: &[&str] = &["capture: on the clipboard"];
+pub(super) const ON_CLIPBOARD: &[&str] = &["capture: on the clipboard"];
 
 /// Core took its clipboard ticket and submitted the GPU work before logging this.
 const DELIVERY: &[&str] = &["capture delivery"];
@@ -36,7 +36,7 @@ const NOT_COPIED_NEWER: &[&str] = &["capture: not copied", "stage=\"newer copy\"
 const SCAN_DONE: &[&str] = &["overlay: scan done"];
 
 /// Logged by Core once the Text extractor finishes reading a patch.
-const EXTRACTOR_SCAN_DONE: &[&str] = &["overlay: text extractor's scan done"];
+pub(super) const EXTRACTOR_SCAN_DONE: &[&str] = &["overlay: text extractor's scan done"];
 
 /// `DROPEFFECT_COPY` expected in "Preferred DropEffect" beside `CF_HDROP`.
 const DROPEFFECT_COPY: u32 = 1;
@@ -132,7 +132,7 @@ pub(super) fn run(ctx: &Ctx, pid: u32, report: &mut impl FnMut(String, Result<()
     drop(pattern);
 }
 
-fn close_all_snip_windows(pid: u32) {
+pub(super) fn close_all_snip_windows(pid: u32) {
     for _ in 0..2 {
         if !sys::any_visible(pid, OVERLAY) {
             break;
@@ -151,7 +151,7 @@ fn close_all_snip_windows(pid: u32) {
 
 /// Waits for `CF_HDROP` with exactly one existing Screenshot PNG file, `DROPEFFECT_COPY`,
 /// and no picture formats on the clipboard. Returns `(path, raw_bytes, decoded_bitmap)`.
-fn clipboard_png_file(limit: Duration) -> Result<(PathBuf, Vec<u8>, Bitmap), String> {
+pub(super) fn clipboard_png_file(limit: Duration) -> Result<(PathBuf, Vec<u8>, Bitmap), String> {
     let end = Instant::now() + limit;
     let mut last_err = "no file on the clipboard".to_owned();
     loop {
@@ -195,14 +195,14 @@ fn clipboard_png_file(limit: Duration) -> Result<(PathBuf, Vec<u8>, Bitmap), Str
     }
 }
 
-fn check_no_clipboard_files() -> Result<(), String> {
+pub(super) fn check_no_clipboard_files() -> Result<(), String> {
     if sys::clipboard_has_files() {
         return Err("clipboard unexpectedly still holds CF_HDROP".to_owned());
     }
     Ok(())
 }
 
-fn wait_overlay_closed(pid: u32) -> Result<(), String> {
+pub(super) fn wait_overlay_closed(pid: u32) -> Result<(), String> {
     if sys::wait_for(Duration::from_secs(3), || !sys::any_visible(pid, OVERLAY)) {
         Ok(())
     } else {
@@ -932,7 +932,7 @@ impl FileRig<'_> {
     }
 }
 
-fn squeeze(s: &str) -> String {
+pub(super) fn squeeze(s: &str) -> String {
     s.chars()
         .filter(|c| !c.is_whitespace())
         .flat_map(char::to_lowercase)

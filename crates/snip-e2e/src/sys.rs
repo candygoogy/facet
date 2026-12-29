@@ -46,21 +46,22 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
-    VIRTUAL_KEY, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RBUTTON,
-    VK_RCONTROL, VK_RETURN, VK_RMENU, VK_SNAPSHOT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
+    MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
+    VK_MENU, VK_RBUTTON, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_SNAPSHOT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, EnumWindows, GA_ROOT, GUI_INMENUMODE, GUITHREADINFO,
-    GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
-    GetSystemMetrics, GetWindowDisplayAffinity, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, HWND_MESSAGE, HWND_TOPMOST, IsWindowVisible, MSG, PM_NOREMOVE,
-    PeekMessageW, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SendMessageTimeoutW, SetCursorPos, SetForegroundWindow, SetWindowPos, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_CLOSE, WindowFromPoint,
+    CreateWindowExW, DestroyWindow, EnumChildWindows, EnumWindows, GA_ROOT, GUI_INMENUMODE,
+    GUITHREADINFO, GW_OWNER, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetDlgCtrlID,
+    GetForegroundWindow, GetGUIThreadInfo, GetParent, GetSystemMetrics, GetWindow,
+    GetWindowDisplayAffinity, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    HWND_MESSAGE, HWND_TOPMOST, IsWindowVisible, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SetCursorPos, SetForegroundWindow,
+    SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_GETTEXT, WM_NULL,
+    WM_SETTEXT, WindowFromPoint,
 };
 use windows::core::{BOOL, PWSTR, w};
 
@@ -273,9 +274,38 @@ pub fn press_key(vk: u16) -> bool {
     send(&[key(vk, false), key(vk, true)])
 }
 
+/// Types `text` as Unicode characters (`KEYEVENTF_UNICODE`), independent of CapsLock or
+/// keyboard layout.
+pub fn type_text(text: &str) -> bool {
+    let mut inputs = Vec::new();
+    for unit in text.encode_utf16() {
+        for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0),
+                        wScan: unit,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+        }
+    }
+    inputs.is_empty() || send(&inputs)
+}
+
 /// One half of a Ctrl hold, for pointer movement between the two key presses.
 pub fn ctrl(down: bool) -> bool {
     send(&[key(VK_LCONTROL.0, !down)])
+}
+
+/// Whether Left Ctrl is currently down according to Windows' input thread.
+pub fn ctrl_held() -> bool {
+    // SAFETY: plain call.
+    unsafe { GetAsyncKeyState(i32::from(VK_LCONTROL.0)) < 0 }
 }
 
 /// One half of a Shift hold (for Shift+click on Copy).
@@ -608,6 +638,230 @@ pub fn overlay_probe(hwnd: isize, question: usize, arg: isize) -> usize {
 /// its `LRESULT` or 0 on timeout/failure.
 pub fn send_window_cmd(hwnd: isize, msg: u32, wp: usize, lp: isize) -> usize {
     ask_window(hwnd, msg, wp, lp)
+}
+
+/// Measures a synchronous `WM_NULL` round-trip to `hwnd` (in milliseconds) without changing
+/// its state. Returns `None` when the window is gone or does not answer within `timeout_ms`.
+pub fn ping_window(hwnd: isize, timeout_ms: u32, clock: &Qpc) -> Option<f64> {
+    let mut result = 0usize;
+    let t0 = clock.now();
+    // SAFETY: `WM_NULL` carries no pointers; `result` is a live local.
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            HWND(hwnd as *mut _),
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            timeout_ms,
+            Some(&raw mut result),
+        )
+    };
+    let t1 = clock.now();
+    (ok.0 != 0).then(|| clock.ms(t0, t1))
+}
+
+/// The owner window of `hwnd` (`GetWindow(hwnd, GW_OWNER)`), or 0 if none.
+pub fn window_owner(hwnd: isize) -> isize {
+    // SAFETY: plain read-only query.
+    unsafe { GetWindow(HWND(hwnd as *mut _), GW_OWNER) }
+        .map(|h| h.0 as isize)
+        .unwrap_or(0)
+}
+
+/// Read a control in the process under test. GetWindowTextW cannot read another
+/// process's edit box, even when it contains a suggested Save as file name.
+pub fn window_text_long(hwnd: isize) -> String {
+    let mut text = [0u16; 1024];
+    let mut n = 0usize;
+    // SAFETY: Windows marshals WM_GETTEXT across processes. The writable buffer
+    // and result live through the synchronous call. The capacity includes the NUL.
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            HWND(hwnd as *mut _),
+            WM_GETTEXT,
+            WPARAM(text.len()),
+            LPARAM(text.as_mut_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            2000,
+            Some(&raw mut n),
+        )
+    };
+    if sent.0 == 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(text.get(..n).unwrap_or_default())
+}
+
+/// Sets the text of a control (`WM_SETTEXT`), waiting up to 2 s. True when accepted.
+pub fn set_window_text(hwnd: isize, text: &str) -> bool {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut result = 0usize;
+    // SAFETY: `wide` is NUL-terminated and outlives the synchronous `SendMessageTimeoutW` call.
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            HWND(hwnd as *mut _),
+            WM_SETTEXT,
+            WPARAM(0),
+            LPARAM(wide.as_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            2000,
+            Some(&raw mut result),
+        )
+    };
+    sent.0 != 0 && result != 0
+}
+
+/// Cancels a modal dialog (`IDCANCEL = 2`) asynchronously so cleanup never hangs.
+pub fn cancel_dialog(dlg: isize) {
+    // SAFETY: posting a plain `WM_COMMAND` with no pointers.
+    let _ = unsafe { PostMessageW(Some(HWND(dlg as *mut _)), WM_COMMAND, WPARAM(2), LPARAM(0)) };
+}
+
+struct SaveDialogControls {
+    edit: Option<isize>,
+    save_btn: Option<isize>,
+}
+
+fn class_of(h: HWND) -> String {
+    let mut name = [0u16; 128];
+    // SAFETY: `name` is a live local; its length is passed with it.
+    let n = unsafe { GetClassNameW(h, &mut name) };
+    String::from_utf16_lossy(name.get(..usize::try_from(n).unwrap_or(0)).unwrap_or(&[]))
+}
+
+unsafe extern "system" fn find_save_controls_proc(h: HWND, lp: LPARAM) -> BOOL {
+    // SAFETY: `lp` points to `SaveDialogControls` owned by `find_save_dialog_controls`.
+    let out = unsafe { &mut *(lp.0 as *mut SaveDialogControls) };
+    // SAFETY: plain read-only queries on a child window handle.
+    if !unsafe { IsWindowVisible(h) }.as_bool() {
+        return BOOL(1);
+    }
+    let class = class_of(h);
+    // SAFETY: plain read-only query.
+    let id = unsafe { GetDlgCtrlID(h) };
+    if out.edit.is_none() && class.eq_ignore_ascii_case("Edit") && id == 1001 {
+        // SAFETY: plain read-only query.
+        if let Ok(parent) = unsafe { GetParent(h) }
+            && class_of(parent).eq_ignore_ascii_case("ComboBox")
+        {
+            out.edit = Some(h.0 as isize);
+        }
+    } else if out.save_btn.is_none() && class.eq_ignore_ascii_case("Button") && id == 1 {
+        out.save_btn = Some(h.0 as isize);
+    }
+    BOOL(1)
+}
+
+/// Locates `(file_name_edit_hwnd, save_button_hwnd)` inside a Windows `IFileSaveDialog`
+/// (`#32770`) window. The File name box is the visible `Edit` (ID `1001`) inside a `ComboBox`,
+/// and the Save button is the visible `Button` with `IDOK` (`1`).
+pub fn find_save_dialog_controls(dlg: isize) -> Option<(isize, isize)> {
+    let mut out = SaveDialogControls {
+        edit: None,
+        save_btn: None,
+    };
+    // SAFETY: `find_save_controls_proc` matches `WNDENUMPROC` and `out` outlives the call.
+    let _ = unsafe {
+        EnumChildWindows(
+            Some(HWND(dlg as *mut _)),
+            Some(find_save_controls_proc),
+            LPARAM(&raw mut out as isize),
+        )
+    };
+    Some((out.edit?, out.save_btn?))
+}
+
+/// Holds the Windows clipboard open on a dedicated thread owned by this harness process until
+/// [`ClipboardHold::release`] or drop. Used to verify that Facet's editor keeps answering
+/// window messages while the clipboard is momentarily busy.
+pub struct ClipboardHold {
+    release_tx: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ClipboardHold {
+    /// Opens the clipboard on a helper thread and returns once it is held.
+    pub fn acquire() -> Result<Self, String> {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::Builder::new()
+            .name("harness-clip-hold".into())
+            .spawn(move || {
+                // SAFETY: message-only window of a system class, destroyed before exit.
+                let owner = unsafe {
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE(0),
+                        w!("STATIC"),
+                        None,
+                        WINDOW_STYLE(0),
+                        0,
+                        0,
+                        0,
+                        0,
+                        Some(HWND_MESSAGE),
+                        None,
+                        None,
+                        None,
+                    )
+                };
+                let Ok(owner) = owner else {
+                    let _ = ready_tx.send(Err("could not create clipboard hold window".to_owned()));
+                    return;
+                };
+                if !open_clipboard(Some(owner)) {
+                    // SAFETY: created above.
+                    let _ = unsafe { DestroyWindow(owner) };
+                    let _ = ready_tx.send(Err("could not open clipboard to hold it".to_owned()));
+                    return;
+                }
+                let _ = ready_tx.send(Ok(()));
+                // Wait for explicit release, with a hard safety ceiling so we never lock the
+                // clipboard indefinitely even if the caller stalls.
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                // SAFETY: opened and created above on this thread.
+                unsafe {
+                    let _ = CloseClipboard();
+                    let _ = DestroyWindow(owner);
+                }
+            })
+            .map_err(|e| format!("spawn clipboard hold thread: {e}"))?;
+        match ready_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok(())) => Ok(Self {
+                release_tx: Some(release_tx),
+                thread: Some(thread),
+            }),
+            Ok(Err(e)) => {
+                let _ = thread.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = release_tx.send(());
+                let _ = thread.join();
+                Err("timed out acquiring clipboard hold".to_owned())
+            }
+        }
+    }
+
+    /// Releases the clipboard and waits for the helper thread to close it.
+    pub fn release(mut self) {
+        self.finish();
+    }
+
+    fn finish(&mut self) {
+        if let Some(tx) = self.release_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for ClipboardHold {
+    fn drop(&mut self) {
+        self.finish();
+    }
 }
 
 fn ask_window(hwnd: isize, msg: u32, wp: usize, lp: isize) -> usize {
@@ -1598,5 +1852,86 @@ mod tests {
         // CF_DIB and registered formats are memory.
         assert!(is_handle_format(2) && is_handle_format(14) && is_handle_format(0x300));
         assert!(!is_handle_format(13) && !is_handle_format(8) && !is_handle_format(0xC001));
+    }
+
+    fn message_only_window(class: windows::core::PCWSTR) -> HWND {
+        // SAFETY: a system class, no visible window. The caller destroys it on this thread.
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                None,
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create a message-only window")
+    }
+
+    #[test]
+    fn reads_a_save_name_from_another_process() {
+        const EDIT: &str = "SNIP_E2E_TEST_EDIT";
+        const SAMPLE: &str = r"D:\test\saves\écran-桜.png";
+        if let Ok(handle) = std::env::var(EDIT) {
+            assert!(
+                window_text_long(handle.parse().unwrap()) == SAMPLE,
+                "wrong file name"
+            );
+            println!("edit read back");
+            return;
+        }
+
+        // A same-process test also passes with GetWindowTextW. Let a second
+        // instance of this test read the edit, as the harness does for Facet.
+        let hwnd = message_only_window(w!("EDIT"));
+        let raw = hwnd.0 as isize;
+        assert!(set_window_text(raw, SAMPLE));
+        let mut reader = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sys::tests::reads_a_save_name_from_another_process",
+                "--nocapture",
+            ])
+            .env(EDIT, raw.to_string())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let finished = wait_for(Duration::from_secs(10), || {
+            // SAFETY: the peek dispatches sent messages to our own edit control.
+            let _ = unsafe { PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE) };
+            reader.try_wait().unwrap().is_some()
+        });
+        if !finished {
+            let _ = reader.kill();
+        }
+        let out = reader.wait_with_output().unwrap();
+        // SAFETY: created above.
+        let _ = unsafe { DestroyWindow(hwnd) };
+        assert!(finished && out.status.success(), "edit reader failed");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("edit read back"));
+    }
+
+    #[test]
+    fn ping_and_text_helpers_work_on_a_message_only_window() {
+        let hwnd = message_only_window(w!("STATIC"));
+        let raw = hwnd.0 as isize;
+        let clock = Qpc::new();
+        let ms = ping_window(raw, 1000, &clock).expect("ping answers on live window");
+        assert!((0.0..1000.0).contains(&ms), "ping took {ms} ms");
+        assert_eq!(window_owner(raw), 0);
+        let sample = r"C:\test\captures\tall-saved.png";
+        assert!(set_window_text(raw, sample));
+        assert_eq!(window_text_long(raw), sample);
+        assert!(find_save_dialog_controls(raw).is_none());
+        // SAFETY: created above.
+        let _ = unsafe { DestroyWindow(hwnd) };
+        assert!(ping_window(raw, 100, &clock).is_none());
     }
 }

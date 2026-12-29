@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! harness e2e    --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder>
-//!                [--unfocused] [--only zones|pointer|window|file]
+//!                [--unfocused] [--only zones|pointer|window|file|editor|pin|reading]
 //! harness bench  --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder> --out <file>
 //!                [--runs 100] [--idle-minutes 60] [--tool snip|snipping-tool] [--unfocused]
 //!                [--gap-seconds N] [--region full]
@@ -59,9 +59,12 @@
 
 mod bench_action;
 mod demo;
+mod editor;
 mod file;
 mod memory;
+mod pin;
 mod pointer;
+mod reading;
 mod rec_test;
 mod record;
 mod smooth;
@@ -374,16 +377,32 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
                 _ => return Err("--tool takes snip or snipping-tool".to_owned()),
             },
             "--only" => {
-                if args.command == "e2e"
-                    && !matches!(value.as_str(), "zones" | "pointer" | "window" | "file")
-                {
-                    return Err("e2e takes --only zones, pointer, window or file".to_owned());
-                }
-                args.only = value
+                let groups: Vec<String> = value
                     .split(',')
                     .map(|s| s.trim().to_owned())
                     .filter(|s| !s.is_empty())
                     .collect();
+                if args.command == "e2e"
+                    && (groups.is_empty()
+                        || !groups.iter().all(|g| {
+                            matches!(
+                                g.as_str(),
+                                "zones"
+                                    | "pointer"
+                                    | "window"
+                                    | "file"
+                                    | "editor"
+                                    | "pin"
+                                    | "reading"
+                            )
+                        }))
+                {
+                    return Err(
+                        "e2e takes --only zones, pointer, window, file, editor, pin or reading"
+                            .to_owned(),
+                    );
+                }
+                args.only = groups;
             }
             _ => return Err(format!("unknown flag {flag}\n{USAGE}")),
         }
@@ -877,12 +896,17 @@ fn drag(points: &[(i32, i32)]) -> Result<(), String> {
     // hover look, Window mode's highlight); one frame lets it, as a user's pointer would.
     std::thread::sleep(FRAME);
     let target = sys::window_at(x, y);
+    drag_from(target, &points[1..])
+}
+
+/// Press at the current pointer position, take any remaining steps and release.
+fn drag_from(target: isize, steps: &[(i32, i32)]) -> Result<(), String> {
     sys::left_button(true);
     if let Err(e) = wait::press_taken(target) {
         sys::left_button(false);
         return Err(e);
     }
-    for &(x, y) in &points[1..] {
+    for &(x, y) in steps {
         // Kept: the drag's pace, not a wait.
         std::thread::sleep(DRAG_STEP);
         sys::move_to(x, y);
@@ -1155,7 +1179,7 @@ fn e2e(args: &Args) -> Result<bool, String> {
     let snip = ctx.start_snip(args)?;
     snip_e2e::rec_guard::run_then_clean(
         &mut Vec::new(),
-        |_| e2e_cases(ctx, snip, args.only.first().map(String::as_str)),
+        |_| e2e_cases(ctx, snip, &args.only),
         || {
             sys::empty_clipboard();
             remove_scratch(&args.dir);
@@ -1222,7 +1246,7 @@ fn remove_scratch(dir: &Path) {
     }
 }
 
-fn e2e_cases(ctx: Ctx, snip: Proc, only: Option<&str>) -> Result<bool, String> {
+fn e2e_cases(ctx: Ctx, snip: Proc, only: &[String]) -> Result<bool, String> {
     let mut all_passed = true;
     let mut report = |name: String, result: Result<(), String>| match result {
         Ok(()) => println!("PASS {name}"),
@@ -1234,36 +1258,30 @@ fn e2e_cases(ctx: Ctx, snip: Proc, only: Option<&str>) -> Result<bool, String> {
             ctx.check_after_failure();
         }
     };
-    match only {
-        Some("zones") => {
-            zones::run(&ctx, snip.pid(), &mut report)?;
-            ctx.stop_snip(snip);
-            return Ok(all_passed);
-        }
-        Some("pointer") => {
-            pointer::run(&ctx, snip.pid(), &mut report);
-            ctx.stop_snip(snip);
-            return Ok(all_passed);
-        }
-        Some("window") => {
-            window::run(&ctx, snip.pid(), &mut report);
-            ctx.stop_snip(snip);
-            return Ok(all_passed);
-        }
-        Some("file") => {
-            file::run(&ctx, snip.pid(), &mut report);
-            ctx.stop_snip(snip);
-            return Ok(all_passed);
-        }
-        Some(_) => unreachable!(),
-        None => {
-            zones::run(&ctx, snip.pid(), &mut report)?;
-            pointer::run(&ctx, snip.pid(), &mut report);
-            if !ctx.unfocused {
-                window::run(&ctx, snip.pid(), &mut report);
-                file::run(&ctx, snip.pid(), &mut report);
+    if !only.is_empty() {
+        for group in only {
+            match group.as_str() {
+                "zones" => zones::run(&ctx, snip.pid(), &mut report)?,
+                "pointer" => pointer::run(&ctx, snip.pid(), &mut report),
+                "window" => window::run(&ctx, snip.pid(), &mut report),
+                "file" => file::run(&ctx, snip.pid(), &mut report),
+                "editor" => editor::run(&ctx, snip.pid(), &mut report),
+                "pin" => pin::run(&ctx, snip.pid(), &mut report),
+                "reading" => reading::run(&ctx, snip.pid(), &mut report),
+                _ => unreachable!(),
+            }
+            if ctx.halt.is_set() {
+                break;
             }
         }
+        ctx.stop_snip(snip);
+        return Ok(all_passed);
+    }
+    zones::run(&ctx, snip.pid(), &mut report)?;
+    pointer::run(&ctx, snip.pid(), &mut report);
+    if !ctx.unfocused {
+        window::run(&ctx, snip.pid(), &mut report);
+        file::run(&ctx, snip.pid(), &mut report);
     }
     ctx.write_settings("rectangle", false)?;
     let pattern = ctx.start_pattern(&[])?;
@@ -3597,7 +3615,9 @@ mod tests {
     #[test]
     fn e2e_accepts_window_and_file_only_groups() {
         let base = ["e2e", "--snip", "f.exe", "--pattern", "p.exe", "--dir", "d"];
-        for group in ["zones", "pointer", "window", "file"] {
+        for group in [
+            "zones", "pointer", "window", "file", "editor", "pin", "reading",
+        ] {
             let parsed = parse_args_from(
                 base.iter()
                     .chain(&["--only", group])
@@ -3606,14 +3626,20 @@ mod tests {
             .unwrap();
             assert_eq!(parsed.only, [group]);
         }
-        assert!(
-            parse_args_from(
-                base.iter()
-                    .chain(&["--only", "unknown"])
-                    .map(|s| (*s).to_owned()),
-            )
-            .is_err()
-        );
+        let multi = parse_args_from(
+            base.iter()
+                .chain(&["--only", "editor,pin,reading"])
+                .map(|s| (*s).to_owned()),
+        )
+        .unwrap();
+        assert_eq!(multi.only, ["editor", "pin", "reading"]);
+        for bad in ["unknown", "", "editor,unknown"] {
+            assert!(
+                parse_args_from(base.iter().chain(&["--only", bad]).map(|s| (*s).to_owned()))
+                    .is_err(),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]
