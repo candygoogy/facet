@@ -2915,11 +2915,10 @@ impl State {
                 } else {
                     match editor_key(vk, ctrl) {
                         Some(EditorKey::Copy)
-                            if shift
+                            if self.markup.copy_as_png_file(shift)
                                 && !mods.alt
                                 && self.crop.is_none()
                                 && self.picker.is_none()
-                                && !self.markup.scan_text_on()
                                 && !self.markup.editing_label()
                                 && !self.markup.format_field() =>
                         {
@@ -3408,7 +3407,7 @@ impl State {
         self.unpress_buttons(Some(p));
         match route {
             Route::ToTool(e) => self.auto.note(e),
-            Route::ToToolbar(id) => self.click_toolbar(id),
+            Route::ToToolbar(id) => self.click_toolbar(id, mods.shift),
             Route::ToFlyout(ControlId::ZoomLevel) => self.zoom_slide(p.x),
             Route::ToFlyout(id) => self.click_flyout(id, p),
             Route::ToSelection | Route::ToText | Route::Swallowed => {}
@@ -3713,7 +3712,7 @@ impl State {
         self.glide_from(from, origin, now);
     }
 
-    fn click_toolbar(&mut self, id: ControlId) {
+    fn click_toolbar(&mut self, id: ControlId, shift: bool) {
         if !matches!(id, ControlId::AddText | ControlId::Undo | ControlId::Redo) {
             self.auto.note(self.markup.finish_label(true));
         }
@@ -3750,7 +3749,7 @@ impl State {
             }
             ControlId::Copy => {
                 self.markup.close_flyout();
-                self.copy(true);
+                self.copy_by_hand(self.markup.copy_as_png_file(shift));
             }
             _ => {
                 let crop = self.markup.doc.crop();
@@ -9305,6 +9304,46 @@ mod tests {
         let e = auto_copying();
         e.state.borrow_mut().copy_hold = AUTO_COPY_HOLD;
         e
+    }
+
+    #[test]
+    fn picture_copy_uses_shift_on_release() {
+        for (down, up, scanning) in [
+            (false, true, false),
+            (true, true, false),
+            (true, false, false),
+            (false, false, false),
+            (true, true, true),
+        ] {
+            let e = editor_with_text(pattern(424, 274));
+            pictures();
+            {
+                let mut s = e.state.borrow_mut();
+                s.copy_image = keep_image;
+                s.markup.set_scan_text(scanning);
+                // No file worker here. A PNG request must report the missing
+                // worker, never silently put ordinary pixels on the clipboard.
+                assert!(s.png_copies.is_none());
+            }
+            let p = centre(e.control_rect(ControlId::Copy).unwrap());
+            let button = || {
+                let s = e.state.borrow();
+                state_of(s.markup.shown_toolbar().unwrap(), ControlId::Copy)
+            };
+            let shift = |held: bool| usize::from(held) << 2;
+            send(&e, WM_LBUTTONDOWN, MK_LBUTTON | shift(down), p);
+            assert_eq!(button(), Some(ControlState::Pressed));
+            send(&e, WM_LBUTTONUP, shift(up), p);
+            assert_eq!(button(), Some(ControlState::Hovered));
+            let sent = pictures();
+            if up && !scanning {
+                assert!(sent.is_empty());
+                assert_eq!(e.toast(), Some(as_toast(COPY_FAILED)));
+            } else {
+                assert_eq!(sent.len(), 1);
+                assert!(e.toast().is_none());
+            }
+        }
     }
 
     #[test]

@@ -307,6 +307,31 @@ mod tests {
     }
 
     #[test]
+    fn both_picture_copy_buttons_name_the_png_shortcut() {
+        for kind in [ToolbarKind::Overlay, ToolbarKind::Editor] {
+            let bar = markup_toolbar(
+                kind,
+                100,
+                Tool::Select,
+                &default_style(),
+                false,
+                false,
+                TextTools::Off,
+                RecordAction::Hidden,
+            );
+            let button = bar
+                .controls
+                .iter()
+                .find(|c| c.id == ControlId::Copy)
+                .unwrap();
+            assert_eq!(
+                button.tooltip,
+                "Copy (Ctrl + C) · Copy as PNG file (Ctrl + Shift + C)"
+            );
+        }
+    }
+
+    #[test]
     fn overlay_markup_toolbar_without_pin_closes_the_gap() {
         use ControlId::*;
         let bar = |pin| {
