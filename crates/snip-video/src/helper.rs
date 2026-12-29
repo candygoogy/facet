@@ -1536,6 +1536,11 @@ impl App {
         let before = self.session.state().clone();
         let quiet = matches!(cmd, Cmd::Progress { .. });
         let mut after = self.session.on(cmd)?;
+        if before == RecState::Finishing && after == RecState::Finishing {
+            // The recorder added its reason to a Stop already in progress.
+            // Do not enter Finishing twice or start a second close.
+            return Ok(after);
+        }
         // Stop both tracks before checking the foreground and creating the review window.
         // Quit has its own stop that skips the remux.
         if matches!(after, RecState::Finishing)
