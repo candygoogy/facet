@@ -375,9 +375,12 @@ fn flush_owner(mut close: impl FnMut() -> Option<Closing>) -> bool {
         match close() {
             None => return true,
             Some(Closing::Ready(owner)) => return owner.thread.join().is_ok(),
-            // The starter disconnects on completion and sends () only on refusal.
-            Some(Closing::Starting(done)) if done.recv().is_err() => return true,
-            Some(Closing::Starting(_) | Closing::Missed) => {}
+            Some(Closing::Starting(done)) => match done.recv() {
+                Ok(CloseResult::Finished) => return true,
+                Ok(CloseResult::Failed) | Err(_) => return false,
+                Ok(CloseResult::Refused) => {}
+            },
+            Some(Closing::Missed) => {}
         }
     }
     false
@@ -390,12 +393,19 @@ pub fn flush_clipboard_within(limit: Duration) -> bool {
     close_owner(&OWNER).is_none_or(|closing| closing.within(limit.saturating_sub(at.elapsed())))
 }
 
+/// Only a refused post leaves a live owner for a second attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseResult {
+    Finished,
+    Refused,
+    Failed,
+}
+
 enum Closing {
     Ready(Owner),
-    /// The starter will close the window behind the copies already in line,
-    /// then disconnect this receiver, even if the caller's budget runs out.
-    /// An explicit message means posting the close failed instead.
-    Starting(Receiver<()>),
+    /// The starter closes the window behind the copies already in line,
+    /// even if the caller's budget runs out.
+    Starting(Receiver<CloseResult>),
     /// The owner is still live. The next flush can try again.
     Missed,
 }
@@ -407,7 +417,7 @@ impl Closing {
             Self::Starting(done) => done,
             Self::Missed => return false,
         };
-        ended.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Disconnected)
+        ended.recv_timeout(limit) == Ok(CloseResult::Finished)
     }
 }
 
@@ -873,8 +883,8 @@ struct Owner {
     /// True between a successful wake and the end of its drain.
     awake: Arc<Mutex<bool>>,
     thread: JoinHandle<()>,
-    /// Disconnected once the thread has ended; nothing is sent.
-    ended: Receiver<()>,
+    /// A panic disconnects without sending the normal completion.
+    ended: Receiver<CloseResult>,
 }
 
 struct Inbox {
@@ -905,7 +915,7 @@ enum Service {
     Idle,
     Starting {
         requests: Vec<Request>,
-        close: Vec<Sender<()>>,
+        close: Vec<Sender<CloseResult>>,
     },
     Ready(Owner),
 }
@@ -1234,6 +1244,11 @@ fn started(
     let Service::Starting { requests, close } = std::mem::take(&mut *slot) else {
         unreachable!("only the starter publishes the owner");
     };
+    let notify = |result| {
+        for done in &close {
+            let _ = done.send(result);
+        }
+    };
     let running = match result {
         Ok(running) => running,
         Err(e) => {
@@ -1241,6 +1256,7 @@ fn started(
             for r in requests {
                 r.answer.give(Err(e.into()));
             }
+            notify(CloseResult::Failed);
             return;
         }
     };
@@ -1249,19 +1265,25 @@ fn started(
     } else {
         running.submit(requests, &post)
     };
-    if close.is_empty() || !running.request_close(post) {
+    let finished = if close.is_empty() || !running.request_close(post) {
         *slot = Service::Ready(running);
         drop(slot);
-        for done in &close {
-            let _ = done.send(());
-        }
+        notify(CloseResult::Refused);
+        None
     } else {
         drop(slot);
-        let _ = running.thread.join();
-    }
+        Some(if running.thread.join().is_ok() {
+            CloseResult::Finished
+        } else {
+            CloseResult::Failed
+        })
+    };
     // Callbacks can queue another request.
     for (r, error) in failed {
         r.answer.give(Err(error.into()));
+    }
+    if let Some(result) = finished {
+        notify(result);
     }
 }
 
@@ -1318,12 +1340,14 @@ impl Owner {
         // Rendezvous: the window joins its message loop only when the starter has
         // actually taken its address. No orphan owner if the deadline wins.
         let (ready, started) = mpsc::sync_channel::<Result<isize, WinError>>(0);
-        let (running, ended) = mpsc::channel::<()>();
+        let (running, ended) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("snip-clipboard".into())
             .spawn(move || {
-                let _running = running;
                 run(&ready, &inbox);
+                // Answer any abandoned requests before reporting completion.
+                drop(inbox);
+                let _ = running.send(CloseResult::Finished);
             })
             .map_err(|_| WinError::new("clipboard: start the owner thread", E_FAIL.0))?;
         let hwnd = started
@@ -2755,6 +2779,125 @@ mod tests {
     }
 
     #[test]
+    fn a_panicking_owner_never_reports_a_successful_flush() {
+        let limit = Duration::from_secs(5);
+        let run = |starting: bool, bounded: bool| {
+            let service = Mutex::new(Service::Idle);
+            assert!(lock(&service).begin());
+            let (send, posted) = mpsc::channel();
+            let mut owner = Some(Owner::start_with(limit, move |ready, _| {
+                ready.send(Ok(7)).unwrap();
+                assert_eq!(posted.recv_timeout(limit).unwrap(), WM_CLOSE);
+                panic!("owner failed while rendering the last copy");
+            }));
+            let post = |hwnd, msg| {
+                assert_eq!((hwnd, msg), (7, WM_CLOSE));
+                send.send(msg).unwrap();
+                Ok(())
+            };
+            if !starting {
+                started(&service, owner.take().unwrap(), post);
+            }
+            let mut close = || {
+                let pending = close_owner_with(&service, post);
+                if let Some(owner) = owner.take() {
+                    started(&service, owner, post);
+                }
+                pending
+            };
+            if bounded {
+                close().unwrap().within(limit)
+            } else {
+                flush_owner(close)
+            }
+        };
+        assert_eq!(
+            [
+                run(false, false),
+                run(true, false),
+                run(false, true),
+                run(true, true)
+            ],
+            [false; 4]
+        );
+    }
+
+    #[test]
+    fn bounded_flush_needs_a_finished_owner_and_honours_the_deadline() {
+        let limit = Duration::from_secs(5);
+        for starting in [false, true] {
+            for release_now in [false, true] {
+                let service = Mutex::new(Service::Idle);
+                assert!(lock(&service).begin());
+                let (release, gate) = mpsc::channel();
+                let (send, posted) = mpsc::channel();
+                let (exited, done) = mpsc::channel();
+                let owner = Owner::start_with(limit, move |ready, _| {
+                    ready.send(Ok(7)).unwrap();
+                    assert_eq!(posted.recv_timeout(limit).unwrap(), WM_CLOSE);
+                    gate.recv_timeout(limit).unwrap();
+                    exited.send(()).unwrap();
+                });
+                let post = |hwnd, msg| {
+                    assert_eq!((hwnd, msg), (7, WM_CLOSE));
+                    send.send(msg).unwrap();
+                    Ok(())
+                };
+                if release_now {
+                    release.send(()).unwrap();
+                }
+                if starting {
+                    let close = close_owner_with(&service, post).unwrap();
+                    if release_now {
+                        started(&service, owner, post);
+                        assert!(close.within(limit));
+                    } else {
+                        assert!(!close.within(Duration::ZERO));
+                        release.send(()).unwrap();
+                        started(&service, owner, post);
+                    }
+                } else {
+                    started(&service, owner, post);
+                    let close = close_owner_with(&service, post).unwrap();
+                    if release_now {
+                        assert!(close.within(limit));
+                    } else {
+                        assert!(!close.within(Duration::ZERO));
+                        release.send(()).unwrap();
+                    }
+                }
+                done.recv_timeout(limit).unwrap();
+                assert!(matches!(*lock(&service), Service::Idle));
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_start_or_lost_reply_is_not_a_completed_flush() {
+        for bounded in [false, true] {
+            for startup_failed in [false, true] {
+                let service = Mutex::new(Service::Idle);
+                assert!(lock(&service).begin());
+                let close = || {
+                    let closing = close_owner(&service);
+                    if startup_failed {
+                        let error = WinError::new("test: startup failed", E_FAIL.0);
+                        started(&service, Err(error), |_, _| panic!("no window"));
+                    } else {
+                        *lock(&service) = Service::Idle;
+                    }
+                    closing
+                };
+                if bounded {
+                    assert!(!close().unwrap().within(Duration::ZERO));
+                } else {
+                    assert!(!flush_owner(close));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn exit_reports_a_second_refusal_without_trying_again() {
         let mut attempts = 0;
         assert!(!flush_owner(|| {
@@ -2848,6 +2991,7 @@ mod tests {
             send.send(msg).unwrap();
             Ok(())
         });
+        assert_eq!(end.try_recv(), Ok(CloseResult::Finished));
         assert_eq!(end.try_recv(), Err(mpsc::TryRecvError::Disconnected));
         assert_eq!(
             replies.try_iter().collect::<Vec<_>>(),
