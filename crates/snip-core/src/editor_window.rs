@@ -12090,21 +12090,29 @@ mod tests {
         use std::time::Instant;
         for (on, settled) in [(true, false), (true, true), (false, false)] {
             let e = animated_editor(on);
+            let start = Instant::now();
+            e.state.borrow_mut().frame_clock = Some(start);
             click(&e, ControlId::Pen);
             click(&e, ControlId::Pen);
             assert_eq!(e.flyout(), Some(FlyoutKind::Pen));
             e.state.borrow_mut().paint_now().unwrap();
-            if settled {
-                std::thread::sleep(snip_render::FLYOUT_OPEN);
+            // Escape halfway through the fade, or on the last
+            // opening frame. Keep the same time for the first exit frame.
+            let now = start
+                + if settled {
+                    snip_render::FLYOUT_OPEN
+                } else {
+                    snip_render::MOVING_FADE / 2
+                };
+            {
                 let mut s = e.state.borrow_mut();
+                s.frame_clock = Some(now);
                 s.paint_now().unwrap();
-                assert!(!s.flyout_motion.running(Instant::now()), "settled open");
+                assert_eq!(s.flyout_motion.running(now), on && !settled);
             }
             press_key(&e, VK_ESCAPE.0);
             assert_eq!(e.flyout(), None);
             let mut s = e.state.borrow_mut();
-            // The frame's own time, however long it takes to paint.
-            let now = Instant::now();
             s.paint_now().unwrap();
             let ghost = s.flyout_motion.ghost(now).map(|(f, _)| f.kind);
             assert_eq!(ghost, on.then_some(FlyoutKind::Pen));
@@ -12113,7 +12121,7 @@ mod tests {
                 on && s.acrylic,
                 "kept while it fades"
             );
-            let gone = Instant::now() + snip_render::CLOSE;
+            let gone = now + snip_render::CLOSE;
             assert!(s.flyout_motion.ghost(gone).is_none());
         }
     }
