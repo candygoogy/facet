@@ -13,7 +13,8 @@ use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use snip_capture::{
-    CleanPicture, Frozen, LumaGrid, LumaReadback, Readback, start_luma_read, window_rects_snapshot,
+    CleanPicture, CleanRequest, Frozen, LumaGrid, LumaReadback, Readback, start_luma_read,
+    window_rects_snapshot,
 };
 use snip_draw::{Document, Effect, Style, default_style};
 use snip_geometry::{
@@ -5975,8 +5976,8 @@ impl State {
         let Some(frozen) = &mut s.frozen else {
             return;
         };
-        let settled = if wait {
-            frozen.settle()
+        let request = if wait {
+            CleanRequest::Wait
         } else {
             // An idle watch tick may pick up a reply, but only a blocked read
             // can give up on an empty slot.
@@ -5987,8 +5988,25 @@ impl State {
             } else {
                 None
             };
-            frozen.take_clean_for(needed)
+            CleanRequest::Poll(needed)
         };
+        let settled = frozen.refresh_display(request, |id, texture| {
+            let Some(w) = self.windows.iter_mut().find(|w| w.monitor.id == id) else {
+                return true;
+            };
+            match self.renderer.texture_image(texture) {
+                Ok(image) => {
+                    w.image = Some(image);
+                    true
+                }
+                Err(e) => {
+                    info!(
+                        "overlay: cannot bind the pointer-free picture, keeping the surface: {e}"
+                    );
+                    false
+                }
+            }
+        });
         if settled.is_empty() {
             return;
         }
@@ -6027,23 +6045,15 @@ impl State {
                 pointer_in_picture = note.pointer_in_picture(),
                 "overlay clean picture"
             );
-            let (Some(texture), Some(w)) = (
-                frozen.texture(note.monitor).filter(|_| swapped),
-                self.windows
+            if swapped
+                && let Some(w) = self
+                    .windows
                     .iter_mut()
-                    .find(|w| w.monitor.id == note.monitor),
-            ) else {
-                continue;
-            };
-            match self.renderer.texture_image(texture) {
-                Ok(image) => {
-                    w.image = Some(image);
-                    w.backdrop.clear();
-                    w.forget_frames();
-                    replaced = true;
-                }
-                // The first picture stays on screen; the capture reads the new one.
-                Err(e) => info!("overlay: cannot show the pointer-free picture: {e}"),
+                    .find(|w| w.monitor.id == note.monitor)
+            {
+                w.backdrop.clear();
+                w.forget_frames();
+                replaced = true;
             }
         }
         if restart {

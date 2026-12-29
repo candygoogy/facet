@@ -558,6 +558,51 @@ fn missing_or_rejected_background_keeps_the_embedded_frame_for_all_reads() {
 }
 
 #[test]
+fn a_failed_display_binding_keeps_the_replacement_in_the_shown_texture() {
+    let bounds = rect(-16, -24, 80, 56);
+    let mark = rect(-4, 5, 12, 21);
+    let local = mark.translate(-bounds.left, -bounds.top);
+    let first = picture(bounds, Some(mark));
+    for whole in [false, true] {
+        for bind in [false, true] {
+            let mut f = frozen(&[bounds], std::slice::from_ref(&first));
+            let mut clean = picture(bounds, None);
+            if whole {
+                clean.bgra[0] = 73; // Distinguish the two scenes away from the pointer.
+                f.clean_when_waited_for(0, clean.clone()).unwrap();
+            } else {
+                f.clean_later_over(0, clean.clone(), None, local).unwrap();
+            }
+            include(&mut f, cursor(mark));
+            let id = MonitorId(1);
+            let mut shown = f.texture(id).unwrap().clone();
+            let mut attempts = 0;
+            let settled = f.refresh_display(super::super::CleanRequest::Wait, |monitor, new| {
+                assert_eq!(monitor, id);
+                assert_ne!(new, &shown);
+                attempts += 1;
+                if bind {
+                    shown = new.clone();
+                }
+                bind
+            });
+            assert_eq!(attempts, usize::from(whole));
+            assert_eq!(settled, [id]);
+            assert_eq!(f.texture(id), Some(&shown));
+            assert_eq!(analysis(&f, bounds), clean);
+            let mut expected = first.clone();
+            expected.bgra[0] = clean.bgra[0];
+            assert_eq!(read_region(&f, &Region::Rect(bounds)).unwrap(), expected);
+            assert!(f.show_pointer(false));
+            assert_eq!(read_region(&f, &Region::Rect(bounds)).unwrap(), clean);
+            assert!(f.show_pointer(true));
+            assert_eq!(f.texture(id), Some(&shown));
+            assert_eq!(read_region(&f, &Region::Rect(bounds)).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
 fn a_separate_pointer_without_pixels_has_no_usable_hotspot() {
     let bounds = rect(-16, -24, 80, 56);
     let mark = rect(-4, 5, 12, 21);

@@ -169,9 +169,12 @@ enum Clean {
     NotDelivered,
 }
 
-enum CleanRequest {
+/// How to collect pointer-free pictures while the overlay is visible.
+#[derive(Debug, Clone, Copy)]
+pub enum CleanRequest {
     /// Collect all replies, expiring only monitors needed by a blocked reader.
     Poll(Option<Rect>),
+    /// Wait for pending pictures up to their original deadlines.
     Wait,
 }
 
@@ -210,7 +213,12 @@ impl FrozenMonitor {
     }
 
     /// True if this poll or wait resolved the pending picture.
-    fn resolve_clean(&mut self, gpu: &Gpu<'_>, request: CleanRequest) -> bool {
+    fn resolve_clean(
+        &mut self,
+        gpu: &Gpu<'_>,
+        request: CleanRequest,
+        bind: &mut impl FnMut(MonitorId, &ID3D11Texture2D) -> bool,
+    ) -> bool {
         let Clean::Pending {
             slot,
             since,
@@ -263,7 +271,27 @@ impl FrozenMonitor {
                     fit = CleanFit::Whole(why);
                 }
                 if matches!(fit, CleanFit::Whole(_)) {
-                    self.texture = shot.texture;
+                    if bind(self.id, &shot.texture) {
+                        self.texture = shot.texture;
+                    } else {
+                        // The renderer still has a view of the first texture.
+                        // Fill that one instead, with the same checks as a patch.
+                        let whole = Rect {
+                            right: self.bounds.width() as i32,
+                            bottom: self.bounds.height() as i32,
+                            ..Rect::default()
+                        };
+                        if let Err(why) = copy_parts(
+                            gpu.context,
+                            &self.texture,
+                            &shot.texture,
+                            &[whole, Rect::default()],
+                        ) {
+                            self.clean_fit = Some(CleanFit::Kept(why));
+                            self.clean = Clean::NotDelivered;
+                            return true;
+                        }
+                    }
                 }
                 if let Some((layer, views)) = prepared {
                     layer.install(gpu.context, self.bounds, &self.texture, views);
@@ -486,18 +514,20 @@ impl Frozen {
     /// Like [`Frozen::take_clean`], but let a blocked reader use the original
     /// picture after the deadline on monitors touching `needed`.
     pub fn take_clean_for(&mut self, needed: Option<Rect>) -> Vec<MonitorId> {
-        let gpu = Gpu {
-            device: &self.device,
-            context: &self.context,
-            owns_context: true,
-        };
-        self.monitors
-            .iter_mut()
-            .filter_map(|m| {
-                m.resolve_clean(&gpu, CleanRequest::Poll(needed))
-                    .then_some(m.id)
-            })
-            .collect()
+        self.collect_clean(CleanRequest::Poll(needed), None, |_, _| true)
+    }
+
+    /// Collect pictures for an overlay with live views into the monitor textures.
+    /// Before replacing a whole texture, ask the renderer to bind the new one.
+    /// Return false from `bind` to keep the existing view and update its pixels
+    /// in place. A patch always uses the existing view. Repaint every replaced
+    /// monitor in the returned list after this call, never inside `bind`.
+    pub fn refresh_display(
+        &mut self,
+        request: CleanRequest,
+        bind: impl FnMut(MonitorId, &ID3D11Texture2D) -> bool,
+    ) -> Vec<MonitorId> {
+        self.collect_clean(request, None, bind)
     }
 
     /// Waits for every pending pointer-free picture, each until [`CLEAN_WAIT`] after its
@@ -505,17 +535,22 @@ impl Frozen {
     /// first one (a capture with the pointer beats none). Returns the monitors settled, as
     /// [`Frozen::take_clean`] does.
     pub fn settle(&mut self) -> Vec<MonitorId> {
-        self.settle_needed(None)
+        self.collect_clean(CleanRequest::Wait, None, |_, _| true)
     }
 
     /// Wait for every monitor used by the final screenshot, including those
     /// showing the pointer. Discard pending answers outside the capture.
     /// Use [`Frozen::settle`] instead if analysis or a tool change can follow.
     pub fn settle_for_output(&mut self, bounds: Rect) -> Vec<MonitorId> {
-        self.settle_needed(Some(bounds))
+        self.collect_clean(CleanRequest::Wait, Some(bounds), |_, _| true)
     }
 
-    fn settle_needed(&mut self, output: Option<Rect>) -> Vec<MonitorId> {
+    fn collect_clean(
+        &mut self,
+        request: CleanRequest,
+        output: Option<Rect>,
+        mut bind: impl FnMut(MonitorId, &ID3D11Texture2D) -> bool,
+    ) -> Vec<MonitorId> {
         let gpu = Gpu {
             device: &self.device,
             context: &self.context,
@@ -532,7 +567,7 @@ impl Frozen {
                     m.clean = Clean::NotDelivered;
                     return None;
                 }
-                m.resolve_clean(&gpu, CleanRequest::Wait).then_some(m.id)
+                m.resolve_clean(&gpu, request, &mut bind).then_some(m.id)
             })
             .collect()
     }
