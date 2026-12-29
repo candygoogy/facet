@@ -931,7 +931,9 @@
   canvas.addEventListener('webglcontextlost',event=>{
     event.preventDefault();
     lost=true;
+    const old=scene;
     scene=null;
+    old?.dispose();
     active=-1;
     view.classList.remove('ready');
     schedule();

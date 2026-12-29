@@ -184,6 +184,25 @@ if (sections.length) {
 addEventListener('scroll', updateHeader, {passive:true});
 updateHeader();
 
+// Keep keyboard focus clear of the fixed header, including tall targets
+// when traversing upwards in Firefox with reduced motion.
+document.addEventListener('focusin', event => {
+  const el = event.target;
+  if (!(el instanceof Element) || el.closest('header,.skip,dialog,.rail') ||
+      !el.matches(':focus-visible')) return;
+  requestAnimationFrame(() => {
+    if (document.activeElement !== el || !el.matches(':focus-visible')) return;
+    const top = header.getBoundingClientRect().bottom;
+    const box = el.getBoundingClientRect();
+    const margin = Math.min(12, Math.max(0, (innerHeight - top - box.height) / 2));
+    if (box.top < top) {
+      scrollBy({top: box.top - top - margin, behavior: 'instant'});
+    } else if (box.bottom > innerHeight && box.height <= innerHeight - top) {
+      scrollBy({top: box.bottom - innerHeight + margin, behavior: 'instant'});
+    }
+  });
+});
+
 // Keep the first view and touch devices free of the text selection script.
 const selectionPointer = matchMedia('(hover:hover) and (pointer:fine) and (forced-colors:none)');
 addEventListener('load', () => {
