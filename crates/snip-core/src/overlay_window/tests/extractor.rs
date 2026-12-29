@@ -93,6 +93,30 @@ fn what_the_scan_found_shows_once_the_glow_has_shown_300_ms() {
 }
 
 #[test]
+fn standalone_extractor_does_not_reapply_a_previous_screenshot_mode() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    overlay.set_text(true, TextSink::new(|_| {}));
+    show_grey(&mut overlay, &layout, Mode::FullScreen, true);
+    overlay.cancel(CloseReason::DisplayChanged);
+    assert!(overlay.take_result().is_some());
+    assert_eq!(overlay.last_choices(), Some((Mode::FullScreen, true)));
+
+    // Settings can have changed to Rectangle since the screenshot. The extractor
+    // has no Snip choices of its own to write back when it closes.
+    let frozen = grey_frozen(&mut overlay, &layout);
+    let options = ExtractorOptions {
+        auto_copy: false,
+        remove_line_breaks: false,
+    };
+    overlay
+        .show_extractor(frozen, options, Activation::Focused)
+        .unwrap();
+    assert!(overlay.state.borrow_mut().on_key(VK_ESCAPE.0, NO_MODS));
+    assert!(overlay.take_result().is_some());
+    assert_eq!(overlay.last_choices(), None);
+}
+
+#[test]
 fn with_auto_copy_the_drag_copies_all_the_text_and_the_overlay_closes() {
     for (remove_line_breaks, want) in [(true, "Hello world Bye"), (false, "Hello world\r\nBye")] {
         let mut overlay = extractor(ExtractorOptions {
