@@ -605,8 +605,8 @@ struct Answers {
     /// Set by worker threads before posting `WM_EDITOR_WAKE`, avoiding two mutex locks on
     /// every Win32 message (1-8 kHz `WM_MOUSEMOVE` / `WM_SETCURSOR`) when idle.
     pending: AtomicBool,
-    /// `(by_hand, how it ended)` for each answer not yet read.
-    list: Mutex<Vec<(bool, CopyEnd)>>,
+    /// The ticket of a manual copy (None for automatic) and its result.
+    list: Mutex<Vec<(Option<ClipTicket>, CopyEnd)>>,
     /// The recognitions finished and not yet read ([`State::text_sink`]).
     texts: Mutex<Vec<Done>>,
     /// The saves done in the background and not yet read, oldest first, each with the
@@ -938,6 +938,8 @@ struct State {
     auto_copy: bool,
     /// When the step the automatic copy shows was made: what was copied since stays.
     auto_ticket: ClipTicket,
+    /// Only this manual picture can still say "Copied to clipboard".
+    picture_notice: Option<ClipTicket>,
     /// The automatic copy's picture on its way back from the graphics card, taken without
     /// waiting at a later message or [`COPY_TIMER`] ([`State::poll_copy`]).
     copy_back: Option<(u64, Flattening)>,
@@ -1583,6 +1585,7 @@ impl Editor {
             ink: None,
             auto: AutoCopy::default(),
             auto_ticket: ClipTicket::now(),
+            picture_notice: None,
             auto_copy: options.auto_copy,
             copy_back: None,
             shared_output: SharedOutput::default(),
@@ -2968,6 +2971,7 @@ impl State {
                 self.ask_text_copy(&text, CopyConfirmation::Caption);
             }
             Some(CaptionCopy::Cut) => {
+                self.picture_notice = None;
                 self.forget_text_reply();
                 self.cancel_pending_picture();
                 self.auto.copied_by_hand();
@@ -4087,6 +4091,9 @@ impl State {
         }
         let feedback = self.text_feedback.take();
         let Some(ticket) = ticket else { return };
+        // A later manual picture would have discarded this text reply.
+        // This success supersedes any picture confirmation still on its way.
+        self.picture_notice = None;
         if ticket == self.auto_ticket {
             self.cancel_pending_picture();
             if matches!(feedback, Some(CopyConfirmation::Caption)) {
@@ -4946,13 +4953,14 @@ impl State {
         self.cancel_pending_picture();
         self.schedule();
         let ticket = ClipTicket::now();
+        self.picture_notice = Some(ticket);
         let Some(picture) = self.manual_picture() else {
             warn!("editor: nothing copied: the picture could not be flattened");
             self.show_toast(ToastKind::Problem, COPY_FAILED.into());
             return;
         };
         self.auto.copied_by_hand();
-        let done = self.copy_reply(true);
+        let done = self.copy_reply(Some(ticket));
         if as_file {
             if let Some(copies) = &self.png_copies {
                 self.row_copies
@@ -5193,10 +5201,10 @@ impl State {
     /// Hands the flattened picture `b`, its copy asked for at `ticket`, to the clipboard's
     /// thread, whose answer comes back through [`Answers::list`].
     fn send_copy(&mut self, b: Arc<Bitmap>, ticket: ClipTicket, by_hand: bool) {
-        (self.copy_image)(b, ticket, self.copy_reply(by_hand));
+        (self.copy_image)(b, ticket, self.copy_reply(by_hand.then_some(ticket)));
     }
 
-    fn copy_reply(&self, by_hand: bool) -> crate::app::CopyDone {
+    fn copy_reply(&self, manual: Option<ClipTicket>) -> crate::app::CopyDone {
         let answers = Arc::clone(&self.answers);
         let hwnd = self.hwnd.0 as isize;
         Box::new(move |result| {
@@ -5207,7 +5215,7 @@ impl State {
                 .list
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push((by_hand, CopyEnd::from(&result)));
+                .push((manual, CopyEnd::from(&result)));
             answers.wake(hwnd);
         })
     }
@@ -5268,20 +5276,20 @@ impl State {
                 return;
             }
         }
-        let answers: Vec<(bool, CopyEnd)> = std::mem::take(
+        let answers = std::mem::take(
             &mut *self
                 .answers
                 .list
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         );
-        for (by_hand, copied) in answers {
-            if by_hand {
+        for (manual, copied) in answers {
+            if let Some(ticket) = manual {
                 match copied {
-                    CopyEnd::Copied => {
+                    CopyEnd::Copied if self.picture_notice == Some(ticket) => {
                         self.show_toast(ToastKind::Done, "Copied to clipboard".into());
                     }
-                    CopyEnd::Newer => {}
+                    CopyEnd::Copied | CopyEnd::Newer => {}
                     CopyEnd::Failed => self.show_toast(ToastKind::Problem, COPY_FAILED.into()),
                 }
             } else if self.auto.answered() {
@@ -8614,11 +8622,13 @@ mod tests {
         )
         .unwrap();
         let answer = |by_hand: bool, copied: CopyEnd| {
-            let (hwnd, answers) = {
-                let s = e.state.borrow();
-                (s.hwnd, Arc::clone(&s.answers))
+            let hwnd = {
+                let mut s = e.state.borrow_mut();
+                let manual = by_hand.then_some(s.auto_ticket);
+                s.picture_notice = manual;
+                s.answers.list.lock().unwrap().push((manual, copied));
+                s.hwnd
             };
-            answers.list.lock().unwrap().push((by_hand, copied));
             // SAFETY: our own window, on its thread.
             unsafe { SendMessageW(hwnd, WM_EDITOR_WAKE, Some(WPARAM(0)), Some(LPARAM(0))) };
         };
@@ -10124,6 +10134,35 @@ mod tests {
             }
             assert_eq!(redactions(&e).len(), 1, "waits {waits}");
             ctrl_c_copies_the_picture(&e, if waits { "waits" } else { "at once" });
+        }
+    }
+
+    #[test]
+    fn an_earlier_picture_confirmation_cannot_replace_text_copied() {
+        thread_local! {
+            static PICTURE: RefCell<Option<crate::app::CopyDone>> = const { RefCell::new(None) };
+        }
+        for late in [false, true] {
+            let e = editor_with_text(pattern(400, 300));
+            {
+                let mut s = e.state.borrow_mut();
+                s.copy_image = |_, _, done| PICTURE.with_borrow_mut(|p| *p = Some(done));
+                s.copy(true);
+                s.markup.set_scan_text(true);
+                s.copy_text = |_, answer| answer(true);
+                // The clipboard thread can have answered already, or a PNG
+                // worker can deliver its reply after the newer text is copied.
+                let picture_done = || PICTURE.with_borrow_mut(Option::take).unwrap()(Ok(()));
+                if !late {
+                    picture_done();
+                }
+                s.copy_words("later");
+                if late {
+                    picture_done();
+                }
+                s.read_answers(false);
+            }
+            assert_eq!(e.toast(), Some(as_toast("Text copied")));
         }
     }
 
