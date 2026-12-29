@@ -316,8 +316,8 @@ pub(crate) struct Recorder {
     /// The helper was started ahead for the overlay open now: once per opening, however
     /// often the sides are switched.
     ahead_tried: bool,
-    /// The job sent, until the helper reports a state for it: should the helper end before
-    /// then (one ending as the job reached it), a new one is started and given it, once.
+    /// The job eligible for one retry if its helper exits before reporting a state.
+    /// Asking it to stop also ends that eligibility.
     unreported: Option<RecordJob>,
     /// The clip's name taken with an empty file ([`clip_path`]) for the job sent, until its
     /// clip is reported: given back when the recording ends without one.
@@ -804,7 +804,15 @@ impl Recorder {
     /// Sends `r` to the helper; its answer comes back as [`VideoEvent::Reply`].
     /// Also without a child of this Core's: a Core restarted after its own crash reaches
     /// the helper that kept recording through its pipe.
-    pub(crate) fn send(&self, r: VideoRequest) {
+    pub(crate) fn send(&mut self, r: VideoRequest) {
+        if matches!(
+            r,
+            VideoRequest::Stop | VideoRequest::Discard | VideoRequest::Finish
+        ) {
+            // The helper may already be gone, with its exit still in Core's queue.
+            // Keep watching for the clip or the exit, but never start this job again.
+            self.unreported = None;
+        }
         let start = matches!(r, VideoRequest::Start { .. });
         let clip = matches!(r, VideoRequest::OpenClip { .. });
         let (sink, child) = (Arc::clone(&self.sink), self.serial);
@@ -2621,6 +2629,35 @@ pub(crate) mod tests {
         a.recorder.sync_ahead(true, true, false);
         a.no_launch();
         assert_eq!(a.starts(), 2);
+    }
+
+    #[test]
+    fn a_stop_before_the_first_report_prevents_retrying_start() {
+        let mut a = Ahead::new("stop-before-report");
+        let dir = record_path("stop-before-report");
+        let mut settings = Settings::default();
+        settings.recording.folder = dir.join("videos").to_string_lossy().into_owned();
+        a.start_zone(&settings, &dir.join("data"));
+        let VideoRequest::Start { job } = a.next_request() else {
+            panic!("no job sent");
+        };
+        let child = a.recorder.serial;
+        // The helper closed its pipe before we could stop it. Its exit
+        // is still in the event queue when the Stop key or a lock arrives.
+        drop(a._server);
+        a.recorder.send(VideoRequest::Stop);
+        assert!(a.recorder.active() && job.out_path.exists());
+        let shown = a.recorder.on_exit(child, 0);
+        assert_eq!(*a.starts.lock().unwrap(), 1);
+        assert!(!a.recorder.active() && !job.out_path.exists());
+        assert_eq!(
+            shown,
+            [Ending::Message {
+                title: STOPPED_TITLE,
+                line: FAILED,
+            }]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The helper given the job ends before reporting any state for it (one that was
