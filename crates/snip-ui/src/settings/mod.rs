@@ -1140,6 +1140,7 @@ impl SettingsWindow {
                 cx.notify();
             }
         });
+        let close = shortcuts::stop_on_close(&model, window, cx);
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 // The recorder takes the whole keyboard: never while the user is elsewhere.
@@ -1174,7 +1175,7 @@ impl SettingsWindow {
             shown,
             asked: shown,
             rise: (0.0, None),
-            _subscriptions: vec![observe, activation, watch_updates],
+            _subscriptions: vec![observe, activation, close, watch_updates],
         }
     }
 

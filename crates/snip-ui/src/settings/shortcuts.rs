@@ -356,6 +356,22 @@ impl Which {
     }
 }
 
+/// A settings write can outlive its window. Do not let it keep the
+/// keyboard listener alive when no activation message came on close.
+pub(super) fn stop_on_close(
+    model: &Entity<Model>,
+    window: &Window,
+    cx: &App,
+) -> gpui::Subscription {
+    let owner = window.window_handle().window_id();
+    let model = model.downgrade();
+    cx.on_window_closed(move |cx, id| {
+        if id == owner {
+            let _ = model.update(cx, |m, cx| m.stop_recording(cx));
+        }
+    })
+}
+
 /// A shortcut being recorded.
 pub(crate) struct Recording {
     which: Which,
@@ -1305,6 +1321,50 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn closing_the_window_stops_recording_even_if_the_model_lives_on(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::client::{CoreClient, SettingsStore};
+        use gpui::AppContext as _;
+        use std::{cell::Cell, sync::Arc};
+
+        struct Listener {
+            stopped: Rc<Cell<bool>>,
+            _keys: Sender<RecorderEvent>,
+        }
+        impl Listening for Listener {
+            fn end(self: Box<Self>) {
+                self.stopped.set(true);
+            }
+        }
+
+        cx.update(|cx| cx.set_quit_mode(gpui::QuitMode::Explicit));
+        let client = CoreClient::on_pipe("unused".into());
+        let store = SettingsStore::open(None, Box::new(client.clone()));
+        let model = cx.new(|_| Model::new(Arc::new(client), store));
+        let stopped = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&stopped);
+        let window = cx.add_empty_window();
+        let _watch = window.update(|w, cx| stop_on_close(&model, w, cx));
+        model.update(window, |m, cx| {
+            m.key_source = Rc::new(move |keys| {
+                Ok(Box::new(Listener {
+                    stopped: Rc::clone(&flag),
+                    _keys: keys,
+                }))
+            });
+            m.start_recording(Which::Screenshot, cx);
+            assert!(m.recording.is_some());
+        });
+        let other = window.add_empty_window();
+        other.update(|w, _| w.remove_window());
+        assert!(!stopped.get(), "another window closed");
+        window.update(|w, _| w.remove_window());
+        assert!(stopped.get());
+        assert!(cx.read(|cx| model.read(cx).recording.is_none()));
+    }
 
     #[test]
     fn lines_name_the_shortcut_and_the_step() {
