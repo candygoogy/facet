@@ -1835,24 +1835,25 @@ mod tests {
     }
 
     #[test]
-    fn a_repeated_late_tick_cannot_stand_for_the_requested_picture() {
-        assert_eq!(boundary_retry(&[5_000_000]), (1, 5_000_000));
-    }
-
-    #[test]
-    fn a_silent_retry_does_not_forget_the_late_picture() {
-        assert_eq!(boundary_retry(&[]), (1, 5_000_000));
-    }
-
-    #[test]
-    fn a_tick_on_target_supersedes_the_late_picture() {
-        assert_eq!(boundary_retry(&[4_999_998]), (0, 4_999_998));
-    }
-
-    #[test]
-    fn a_retry_cannot_confirm_a_picture_the_engine_has_already_replaced() {
-        assert_eq!(boundary_retry(&[0, 5_000_000]), (1, 5_000_000));
-        assert_eq!(boundary_retry(&[0, 5_000_000, 4_999_998]), (0, 4_999_998));
+    fn boundary_retry_keeps_or_supersedes_the_late_picture() {
+        let cases: [(&str, &[Ticks], (u64, Ticks)); 5] = [
+            ("repeated late tick", &[5_000_000], (1, 5_000_000)),
+            ("silent retry", &[], (1, 5_000_000)),
+            ("tick on target", &[4_999_998], (0, 4_999_998)),
+            (
+                "target replaced by late tick",
+                &[0, 5_000_000],
+                (1, 5_000_000),
+            ),
+            (
+                "target, late, then on target",
+                &[0, 5_000_000, 4_999_998],
+                (0, 4_999_998),
+            ),
+        ];
+        for (row, fed, want) in cases {
+            assert_eq!(boundary_retry(fed), want, "{row}");
+        }
     }
 
     #[test]

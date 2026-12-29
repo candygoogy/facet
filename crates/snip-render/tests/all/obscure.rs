@@ -130,36 +130,6 @@ fn mean(base: &Bitmap, x0: u32, y0: u32, x1: u32, y1: u32) -> [u8; 4] {
     sum.map(|s| ((s + n / 2) / n) as u8)
 }
 
-#[test]
-fn pixelate_blocks_are_uniform() {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let size = Size { w: 100, h: 100 };
-    let base = checkerboard(size);
-    let d = doc(
-        size,
-        vec![blur(rf(10.0, 10.0, 82.0, 82.0), BlurLook::Pixelate, 1)],
-    );
-    let f = flat(&r, &base, &d);
-    let n = pixel_block(1);
-    assert_eq!(72 % n, 0, "whole blocks only");
-    for by in 0..72 / n {
-        for bx in 0..72 / n {
-            let (x0, y0) = (10 + bx * n, 10 + by * n);
-            let want = mean(&base, x0, y0, x0 + n, y0 + n);
-            let first = f.pixel(x0, y0).unwrap();
-            assert!(
-                close(first, want, 1),
-                "block {bx},{by}: {first:?} not {want:?}"
-            );
-            for y in y0..y0 + n {
-                for x in x0..x0 + n {
-                    assert_eq!(f.pixel(x, y), Some(first), "block {bx},{by} at {x},{y}");
-                }
-            }
-        }
-    }
-}
-
 fn pixelation(size: Size, area: Rect, strength: u8) -> Document {
     doc(size, vec![blur(area.into(), BlurLook::Pixelate, strength)])
 }
@@ -187,12 +157,17 @@ fn pixelate_averages_each_block_inside_the_rect() {
         let f = flat(&r, &base, &pixelation(size, area, strength));
         for (x0, y0, x1, y1) in blocks(area, pixel_block(strength)) {
             let want = mean(&base, x0, y0, x1, y1);
+            let first = f.pixel(x0, y0).unwrap();
+            assert!(
+                close(first, want, 1),
+                "strength {strength} block {x0},{y0}: {first:?}, block mean {want:?}"
+            );
             for y in y0..y1 {
                 for x in x0..x1 {
                     let got = f.pixel(x, y).unwrap();
-                    assert!(
-                        close(got, want, 1),
-                        "strength {strength} at {x},{y}: {got:?}, block mean {want:?}"
+                    assert_eq!(
+                        got, first,
+                        "strength {strength} block {x0},{y0} uniform at {x},{y}"
                     );
                 }
             }

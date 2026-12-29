@@ -1627,15 +1627,12 @@ fn text_extractor_take_over_toggle_is_disabled_while_text_is_off(cx: &mut TestAp
 /// from a control that shows the keyboard's ring, at every display scale.
 #[gpui::test]
 fn a_touchpad_scrolls_away_from_the_focused_row(cx: &mut TestAppContext) {
-    touchpad_leaves_the_focused_row(cx, false);
+    for (row, reduce) in [("animated", false), ("reduced motion", true)] {
+        touchpad_leaves_the_focused_row(cx, row, reduce);
+    }
 }
 
-#[gpui::test]
-fn a_touchpad_scrolls_away_from_the_focused_row_without_animations(cx: &mut TestAppContext) {
-    touchpad_leaves_the_focused_row(cx, true);
-}
-
-fn touchpad_leaves_the_focused_row(cx: &mut TestAppContext, reduce: bool) {
+fn touchpad_leaves_the_focused_row(cx: &mut TestAppContext, row_name: &str, reduce: bool) {
     use gpui::{ScrollDelta, ScrollEvent, point};
     cx.update(snip_ui::init_keyboard);
     let mut wrong = Vec::new();
@@ -1689,5 +1686,8 @@ fn touchpad_leaves_the_focused_row(cx: &mut TestAppContext, reduce: bool) {
             wrong.push((reduce, scale, start, before, worst));
         }
     }
-    assert!(wrong.is_empty(), "the page jumped back: {wrong:?}");
+    assert!(
+        wrong.is_empty(),
+        "{row_name}: the page jumped back: {wrong:?}"
+    );
 }
