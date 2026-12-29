@@ -21,7 +21,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
+    GetClassNameW, GetForegroundWindow, GetWindowDisplayAffinity, GetWindowRect, IsIconic,
+    IsWindow, IsWindowVisible,
 };
 
 /// How long after the key a clipboard update still counts as Windows' copy.
@@ -86,13 +87,10 @@ pub(crate) fn clip_window_to_screens(frame: Rect, layout: &Layout) -> Option<Rec
 /// window when `hwnd_hint == 0`. Returns `None` when the window is gone, invisible,
 /// minimised, cloaked, the shell desktop (`Progman` / `WorkerW`), or zero size.
 pub(crate) fn active_window_frame(hwnd_hint: isize) -> Option<Rect> {
-    let hwnd = if hwnd_hint != 0 {
-        HWND(hwnd_hint as *mut core::ffi::c_void)
-    } else {
-        // SAFETY: plain read-only query.
-        unsafe { GetForegroundWindow() }
-    };
-    if hwnd.is_invalid() {
+    // A replacement foreground window may now fill the old one's entire rectangle.
+    // SAFETY: plain read-only query.
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_invalid() || (hwnd_hint != 0 && hwnd.0 as isize != hwnd_hint) {
         return None;
     }
     // SAFETY: plain read-only queries on a window handle (a gone handle returns false).
@@ -103,7 +101,12 @@ pub(crate) fn active_window_frame(hwnd_hint: isize) -> Option<Rect> {
     } {
         return None;
     }
-    if is_shell_desktop(hwnd) || is_cloaked(hwnd) {
+    // The target may have started hiding itself since the key-down. Don't
+    // auto-save the background that Windows substitutes in that case.
+    let mut affinity = 0;
+    // SAFETY: the affinity is written to a live local.
+    let _ = unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) };
+    if affinity != 0 || is_shell_desktop(hwnd) || is_cloaked(hwnd) {
         return None;
     }
     let mut raw = RECT::default();

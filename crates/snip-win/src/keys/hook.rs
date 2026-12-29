@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use snip_settings::Shortcut;
 use windows::Win32::Foundation::{LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
@@ -21,9 +22,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetClassNameW, GetForegroundWindow, GetMessageW,
-    GetSystemMetrics, GetWindowRect, HC_ACTION, HHOOK, IsIconic, IsWindowVisible, KBDLLHOOKSTRUCT,
-    LLKHF_INJECTED, LLKHF_UP, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GetWindowDisplayAffinity, GetWindowRect, HC_ACTION, HHOOK, IsIconic, IsWindowVisible,
+    KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_UP, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_QUIT,
     WM_USER,
 };
@@ -101,9 +101,7 @@ pub enum HookEvent {
     /// A binding fired; the hook's callback saw its key at the [`Instant`], so the receiver
     /// can tell how long the trigger took to reach it.
     Trigger(Trigger, Instant),
-    /// Alt+PrtScn fired for a usable foreground window: its handle as seen at key-down (or
-    /// `0` while routing kept the key from Windows over an open overlay) and when the
-    /// callback saw the key.
+    /// Alt+PrtScn fired for a usable foreground window: its handle and when the hook saw it.
     WindowCapture(isize, Instant),
     /// A key for the overlay, while routing is on.
     Key(OverlayKey),
@@ -448,10 +446,34 @@ fn decide(k: &KBDLLHOOKSTRUCT) -> bool {
     })
 }
 
+fn can_capture_frame(raw: RECT, affinity: u32) -> bool {
+    affinity == 0 && raw.right > raw.left && raw.bottom > raw.top
+}
+
+#[test]
+fn alt_prt_scn_leaves_an_excluded_foreground_window_to_windows() {
+    let area = RECT {
+        left: -20,
+        top: 0,
+        right: 100,
+        bottom: 40,
+    };
+    assert!(can_capture_frame(area, 0));
+    assert!(!can_capture_frame(RECT::default(), 0));
+    assert!(
+        !can_capture_frame(area, 0x11),
+        "the pixels behind it would be saved"
+    );
+    assert!(
+        !can_capture_frame(area, 1),
+        "only a black picture would be saved"
+    );
+}
+
 /// The foreground window when Alt+PrtScn goes down, if Facet can capture it: visible, not
 /// minimised, not the shell's desktop (`Progman` or `WorkerW`), non-empty and intersecting
-/// the virtual screen. Pure win32k reads with no DWM RPC so the low-level hook callback
-/// stays fast. `None` leaves the key to Windows.
+/// a monitor. Leave display-affinity windows to Windows and its existing warning.
+/// No enumeration, window titles or DWM frame queries in the keyboard hook.
 fn usable_foreground_window() -> Option<isize> {
     // SAFETY: plain read-only query.
     let hwnd = unsafe { GetForegroundWindow() };
@@ -475,24 +497,17 @@ fn usable_foreground_window() -> Option<isize> {
     let mut raw = RECT::default();
     // SAFETY: `raw` is a live local; a vanished window makes the call fail.
     unsafe { GetWindowRect(hwnd, &mut raw) }.ok()?;
-    if raw.right <= raw.left || raw.bottom <= raw.top {
+    let mut affinity = 0;
+    // SAFETY: a valid out parameter. As in foreground_hides, unknown affinity
+    // leaves Windows' own capture protection in effect.
+    let _ = unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) };
+    if !can_capture_frame(raw, affinity) {
         return None;
     }
-    // SAFETY: plain read-only system metrics queries.
-    let (vx, vy, vw, vh) = unsafe {
-        (
-            GetSystemMetrics(SM_XVIRTUALSCREEN),
-            GetSystemMetrics(SM_YVIRTUALSCREEN),
-            GetSystemMetrics(SM_CXVIRTUALSCREEN),
-            GetSystemMetrics(SM_CYVIRTUALSCREEN),
-        )
-    };
-    if vw > 0 && vh > 0 {
-        let vright = vx.saturating_add(vw);
-        let vbottom = vy.saturating_add(vh);
-        if raw.right <= vx || raw.left >= vright || raw.bottom <= vy || raw.top >= vbottom {
-            return None;
-        }
+    // The virtual screen includes gaps between monitors. Leave those to Windows too.
+    // SAFETY: the call only reads the local RECT.
+    if unsafe { MonitorFromRect(&raw, MONITOR_DEFAULTTONULL) }.is_invalid() {
+        return None;
     }
     Some(hwnd.0 as isize)
 }

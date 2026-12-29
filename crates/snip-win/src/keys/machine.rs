@@ -402,6 +402,9 @@ impl KeyMachine {
         }
         // Used, not released: see `take_prefix_change`.
         self.prefix = false;
+        if trigger == Trigger::WindowNow && self.routing {
+            return Decision::Swallow;
+        }
         Decision::SwallowAndTrigger(trigger)
     }
 
@@ -817,9 +820,11 @@ mod tests {
         let mut m = with_alt_prt_scn();
         m.set_routing(true);
         assert_eq!(m.on_event_with(down(VK_LMENU), || false), Pass);
+        // Even if the overlay closes before Core drains its queue, this press belongs
+        // to the overlay. It must not enqueue a capture with no target window.
         assert_eq!(
-            m.on_event_with(down(PRT_SCN), || false),
-            SwallowAndTrigger(Trigger::WindowNow)
+            m.on_event_with(down(PRT_SCN), || panic!("probed the overlay")),
+            Swallow
         );
         assert_eq!(m.on_event(up(PRT_SCN)), Swallow);
         assert_eq!(m.on_event(up(VK_LMENU)), PassAfterDummy);
