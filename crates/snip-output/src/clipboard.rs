@@ -208,10 +208,9 @@ pub fn copy_image_timed(
 ) -> ClipPng {
     let png = ClipPng::default();
     hand_over(
-        Content::Image(Dib::Of(b), png.clone()),
+        Payload::Direct(Content::Image(Dib::Of(b), png.clone())),
         ticket,
         Reply(Some(Box::new(done))),
-        Arc::default(),
     );
     png
 }
@@ -240,10 +239,9 @@ pub fn copy_dib_timed(
 ) -> ClipPng {
     let png = ClipPng::default();
     hand_over(
-        Content::Image(Dib::Made(block, picture), png.clone()),
+        Payload::Direct(Content::Image(Dib::Made(block, picture), png.clone())),
         ticket,
         Reply(Some(Box::new(done))),
-        Arc::default(),
     );
     png
 }
@@ -333,10 +331,9 @@ pub fn copy_text_then(
 ) {
     let ticket = ClipTicket::now();
     hand_over(
-        Content::Text(text.into()),
+        Payload::Direct(Content::Text(text.into())),
         ticket,
         Reply(Some(Box::new(move |result, _| done(result)))),
-        Arc::default(),
     );
 }
 
@@ -359,10 +356,9 @@ pub fn copy_files_asked(paths: &[PathBuf], ticket: ClipTicket) -> Result<(), Cli
 /// the clipboard's own thread (or here at once if that cannot start).
 pub fn copy_file_then(path: PathBuf, done: impl FnOnce(Result<(), ClipError>) + Send + 'static) {
     hand_over(
-        Content::Files(vec![path]),
+        Payload::Direct(Content::Files(vec![path])),
         ClipTicket::now(),
         Reply(Some(Box::new(move |result, _| done(result)))),
-        Arc::default(),
     );
 }
 
@@ -714,18 +710,31 @@ enum Content {
     Files(Vec<PathBuf>),
 }
 
+/// Only callers that wait for an answer can give up a copy before placement.
+/// They share one slot with the owner. Everyone else hands the contents over.
+enum Payload {
+    Direct(Content),
+    Waiting(Arc<Mutex<Option<Content>>>),
+}
+
+impl Payload {
+    fn claim(self) -> Option<Content> {
+        match self {
+            Self::Direct(content) => Some(content),
+            Self::Waiting(slot) => lock(&slot).take(),
+        }
+    }
+}
+
 /// A copy waiting for the owner thread, and where its answer goes.
 struct Request {
-    content: Content,
+    content: Payload,
     ticket: ClipTicket,
     answer: Reply,
     /// When it was handed over.
     asked: Instant,
     /// Handing it over started the owner thread.
     started_owner: bool,
-    /// Set by whichever comes first: the owner thread as it places this, or a caller that
-    /// waits no longer. What was given up is never placed later.
-    claimed: Arc<AtomicBool>,
 }
 
 impl Request {
@@ -734,9 +743,9 @@ impl Request {
         self,
         place: impl FnOnce(Content, ClipTicket, &mut PlaceSteps) -> Result<(), ClipError>,
     ) {
-        if self.claimed.swap(true, Ordering::AcqRel) {
+        let Some(content) = self.content.claim() else {
             return;
-        }
+        };
         let mut steps = PlaceSteps {
             started_owner: self.started_owner,
             wait_ms: ms_since(self.asked),
@@ -745,7 +754,7 @@ impl Request {
         let result = if self.ticket.superseded() {
             Err(ClipError::Newer)
         } else {
-            place(self.content, self.ticket, &mut steps)
+            place(content, self.ticket, &mut steps)
         };
         self.answer.measured(result, steps);
     }
@@ -1171,16 +1180,15 @@ fn send(content: Content) -> Result<(), ClipError> {
 /// [`send`] for a copy asked for at `ticket`.
 fn send_asked(content: Content, ticket: ClipTicket) -> Result<(), ClipError> {
     let (answer, answered) = mpsc::channel();
-    let claimed = Arc::new(AtomicBool::new(false));
+    let waiting = Arc::new(Mutex::new(Some(content)));
     hand_over(
-        content,
+        Payload::Waiting(Arc::clone(&waiting)),
         ticket,
         Reply(Some(Box::new(move |result, _| {
             let _ = answer.send(result);
         }))),
-        Arc::clone(&claimed),
     );
-    wait_for_answer(&answered, &claimed, ANSWER_TIMEOUT)
+    wait_for_answer(&answered, &waiting, ANSWER_TIMEOUT)
 }
 
 /// The answer to a copy, or an error after `timeout`: then the copy never comes, and a file
@@ -1188,20 +1196,24 @@ fn send_asked(content: Content, ticket: ClipTicket) -> Result<(), ClipError> {
 /// after that nobody knows ([`ClipError::Unknown`]).
 fn wait_for_answer(
     answered: &Receiver<Result<(), ClipError>>,
-    claimed: &AtomicBool,
+    waiting: &Mutex<Option<Content>>,
     timeout: Duration,
 ) -> Result<(), ClipError> {
-    wait_for_reply(claimed, || answered.recv_timeout(timeout).ok())
+    wait_for_reply(waiting, || answered.recv_timeout(timeout).ok())
 }
 
 fn wait_for_reply(
-    claimed: &AtomicBool,
+    waiting: &Mutex<Option<Content>>,
     mut receive: impl FnMut() -> Option<Result<(), ClipError>>,
 ) -> Result<(), ClipError> {
     if let Some(result) = receive() {
         return result;
     }
-    if !claimed.swap(true, Ordering::AcqRel) {
+    // If the slot is locked, the owner is already claiming it. Never block
+    // a timeout on that thread. Otherwise free the contents here, however
+    // long the old request stays in the queue.
+    let unclaimed = waiting.try_lock().ok().and_then(|mut slot| slot.take());
+    if unclaimed.is_some() {
         return Err(WinError::new("clipboard: owner thread did not answer", E_FAIL.0).into());
     }
     receive().unwrap_or(Err(ClipError::Unknown))
@@ -1209,14 +1221,13 @@ fn wait_for_reply(
 
 /// Hands `content` to the owner thread (starting it if needed) without waiting; `answer`
 /// gets the result there, or here at once when it cannot be handed over.
-fn hand_over(content: Content, ticket: ClipTicket, answer: Reply, claimed: Arc<AtomicBool>) {
+fn hand_over(content: Payload, ticket: ClipTicket, answer: Reply) {
     let request = Request {
         content,
         ticket,
         answer,
         asked: Instant::now(),
         started_owner: false,
-        claimed,
     };
     if enqueue(&OWNER, request) {
         // Cold copy before preload, or a previous owner ended. Keep startup and its
@@ -2624,12 +2635,11 @@ mod tests {
 
     fn text_request(order: u64, reply: Reply) -> Request {
         Request {
-            content: Content::Text(format!("item {order}")),
+            content: Payload::Direct(Content::Text(format!("item {order}"))),
             ticket: ClipTicket { sequence: 7, order },
             answer: reply,
             asked: Instant::now(),
             started_owner: false,
-            claimed: Arc::default(),
         }
     }
 
@@ -3139,29 +3149,72 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_timed_out_pin_releases_its_pixels_while_the_owner_is_blocked() {
+        let image = Bitmap::new(Size { w: 17, h: 31 });
+        let png = Arc::new(encode_png_fast(&image, || false).unwrap());
+        let bytes = Arc::downgrade(&png);
+        let content = pin_image(png).unwrap();
+        let Content::Image(Dib::Of(ref picture), _) = content else {
+            panic!("expected a picture")
+        };
+        let pixels = Arc::downgrade(picture);
+
+        let (answer, answered) = counting();
+        let waiting = Arc::new(Mutex::new(Some(content)));
+        let request = Request {
+            content: Payload::Waiting(Arc::clone(&waiting)),
+            ticket: ClipTicket::at_sequence(7),
+            answer,
+            asked: Instant::now(),
+            started_owner: false,
+        };
+        assert!(matches!(
+            wait_for_answer(&answered, &waiting, Duration::ZERO),
+            Err(ClipError::Win(_))
+        ));
+        assert_eq!((pixels.strong_count(), bytes.strong_count()), (0, 0));
+        request.serve(|_, _, _| panic!("placed after timeout"));
+        assert!(matches!(answered.try_recv(), Ok(Err(ClipError::Win(_)))));
+        assert!(answered.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_copy_timeout_does_not_wait_on_a_suspended_owner() {
+        let waiting = Mutex::new(Some(Content::Text("held".to_owned())));
+        let mut owner = lock(&waiting);
+        let mut waits = 0;
+        let result = wait_for_reply(&waiting, || {
+            waits += 1;
+            None
+        });
+        assert_eq!(result, Err(ClipError::Unknown));
+        assert_eq!(waits, 2);
+        assert!(matches!(owner.take(), Some(Content::Text(text)) if text == "held"));
+    }
+
     /// A copy given up is never placed later, when the file made for it may be gone; one
     /// being placed as the wait ends still says how it went. Nothing here is a clipboard.
     #[test]
     fn a_copy_given_up_is_never_placed_later() {
         let (answer, answered) = mpsc::channel();
-        let claimed = Arc::new(AtomicBool::new(false));
-        let request = |claimed: &Arc<AtomicBool>, answer: Sender<_>| Request {
-            content: Content::Files(Vec::new()),
+        let waiting = Arc::new(Mutex::new(Some(Content::Files(Vec::new()))));
+        let request = |waiting: &Arc<_>, answer: Sender<_>| Request {
+            content: Payload::Waiting(Arc::clone(waiting)),
             ticket: ClipTicket::at_sequence(7),
             answer: Reply(Some(Box::new(move |result, _| {
                 let _ = answer.send(result);
             }))),
             asked: Instant::now(),
             started_owner: false,
-            claimed: Arc::clone(claimed),
         };
-        let late = request(&claimed, answer);
-        assert!(wait_for_answer(&answered, &claimed, Duration::ZERO).is_err());
+        let late = request(&waiting, answer);
+        assert!(wait_for_answer(&answered, &waiting, Duration::ZERO).is_err());
         late.serve(|_, _, _| panic!("placed after it was given up"));
 
         let (answer, answered) = mpsc::channel();
-        let claimed = Arc::new(AtomicBool::new(false));
-        let slow = request(&claimed, answer);
+        let waiting = Arc::new(Mutex::new(Some(Content::Files(Vec::new()))));
+        let slow = request(&waiting, answer);
         let (placing, begun) = mpsc::channel();
         let (release, gate) = mpsc::channel();
         let owner = std::thread::spawn(move || {
@@ -3174,7 +3227,7 @@ mod tests {
         begun.recv().unwrap();
         // Keep placement in progress until the caller grants the second wait.
         let mut waits = 0;
-        let waited = wait_for_reply(&claimed, || {
+        let waited = wait_for_reply(&waiting, || {
             waits += 1;
             if waits == 1 {
                 return answered.recv_timeout(Duration::ZERO).ok();
@@ -3187,8 +3240,8 @@ mod tests {
         assert!(owner.join().is_ok());
 
         let (answer, answered) = mpsc::channel();
-        let claimed = Arc::new(AtomicBool::new(false));
-        let stuck = request(&claimed, answer);
+        let waiting = Arc::new(Mutex::new(Some(Content::Files(Vec::new()))));
+        let stuck = request(&waiting, answer);
         let (placing, begun) = mpsc::channel();
         let (release, gate) = mpsc::channel::<()>();
         let owner = std::thread::spawn(move || {
@@ -3199,7 +3252,7 @@ mod tests {
             });
         });
         assert!(begun.recv().is_ok());
-        let waited = wait_for_answer(&answered, &claimed, Duration::from_millis(5));
+        let waited = wait_for_answer(&answered, &waiting, Duration::from_millis(5));
         assert_eq!(waited, Err(ClipError::Unknown), "it may still come");
         drop(release);
         assert!(owner.join().is_ok());
@@ -3934,12 +3987,11 @@ mod tests {
     fn a_reply_dropped_unanswered_reports_a_failure() {
         let (reply, rx) = counting();
         let request = Request {
-            content: Content::Text(String::new()),
+            content: Payload::Direct(Content::Text(String::new())),
             ticket: ClipTicket::at_sequence(7),
             answer: reply,
             asked: Instant::now(),
             started_owner: false,
-            claimed: Arc::default(),
         };
         // As when the owner thread ends with the request still in its inbox.
         drop(request);
