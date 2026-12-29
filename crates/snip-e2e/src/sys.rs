@@ -340,16 +340,40 @@ pub fn press_ctrl_shift_timed(clock: &Qpc, vk: u16) -> Option<i64> {
     Some(t0)
 }
 
+/// On AltGr layouts Windows adds Left Ctrl to Right Alt. Release only the
+/// Ctrl that appeared with our press, then verify the isolated Right Alt.
+fn begin_alt(right: bool) -> Option<u16> {
+    let vk = if right { VK_RMENU.0 } else { VK_LMENU.0 };
+    // SAFETY: plain queries for the test modifiers.
+    let down = |vk: VIRTUAL_KEY| unsafe { GetAsyncKeyState(i32::from(vk.0)) < 0 };
+    if right && (down(VK_LCONTROL) || down(VK_RCONTROL)) {
+        return None;
+    }
+    if !alt(right, true) {
+        let _ = alt(right, false);
+        return None;
+    }
+    std::thread::sleep(DEFAULT_PREFIX_LEAD);
+    if right {
+        let limit = Duration::from_secs(1);
+        if !wait_for(limit, || down(VK_RMENU))
+            || (down(VK_LCONTROL) && !ctrl(false))
+            || !wait_for(limit, || {
+                down(VK_RMENU) && !down(VK_LMENU) && !down(VK_LCONTROL) && !down(VK_RCONTROL)
+            })
+        {
+            let _ = alt(true, false);
+            return None;
+        }
+    }
+    Some(vk)
+}
+
 /// Presses Left or Right Alt + PrtScn, returning the QPC timestamp right before PrtScn goes
 /// down. Releases Alt in the same `SendInput` batch with no trailing sleep so callers timing
 /// clipboard arrival can begin polling immediately.
 pub fn press_alt_print_screen(right_alt: bool, clock: &Qpc) -> Option<i64> {
-    let alt_vk = if right_alt { VK_RMENU.0 } else { VK_LMENU.0 };
-    if !send(&[key(alt_vk, false)]) {
-        let _ = send(&[key(alt_vk, true)]);
-        return None;
-    }
-    std::thread::sleep(DEFAULT_PREFIX_LEAD);
+    let alt_vk = begin_alt(right_alt)?;
     let t0 = clock.now();
     let ok = send(&[
         key(VK_SNAPSHOT.0, false),
@@ -366,11 +390,9 @@ pub fn press_alt_print_screen(right_alt: bool, clock: &Qpc) -> Option<i64> {
 /// Holds Left or Right Alt, sends one PrtScn key-down followed by `extra_repeats` repeated
 /// PrtScn key-downs (simulating a held key's auto-repeat), then releases PrtScn and Alt.
 pub fn hold_alt_print_screen_repeat(right_alt: bool, extra_repeats: usize) -> bool {
-    let alt_vk = if right_alt { VK_RMENU.0 } else { VK_LMENU.0 };
-    if !send(&[key(alt_vk, false)]) {
+    let Some(alt_vk) = begin_alt(right_alt) else {
         return false;
-    }
-    std::thread::sleep(DEFAULT_PREFIX_LEAD);
+    };
     let mut ok = send(&[key(VK_SNAPSHOT.0, false)]);
     for _ in 0..extra_repeats {
         std::thread::sleep(Duration::from_millis(15));
