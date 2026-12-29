@@ -116,7 +116,9 @@ use crate::text_actions::{
 use crate::tool_memory::ToolMemory;
 use crate::vblank_guard;
 use crate::vrr_pacer::VrrPacer;
-use crate::win_input::{MK_LBUTTON, client_point, copy_text_now, key_down, open_address_now};
+use crate::win_input::{
+    CopyText, MK_LBUTTON, PendingText, client_point, copy_text_then, key_down, open_address_now,
+};
 
 mod keys;
 #[cfg(test)]
@@ -604,6 +606,28 @@ struct Answers {
     saves: Mutex<Vec<(u64, SaveOutcome)>>,
 }
 
+impl Answers {
+    fn wake(&self, hwnd: isize) {
+        self.pending.store(true, Ordering::Release);
+        // SAFETY: posting to a window handle is safe from any thread; a window gone
+        // meanwhile only makes the call fail.
+        let _ = unsafe {
+            PostMessageW(
+                Some(HWND(hwnd as *mut core::ffi::c_void)),
+                WM_EDITOR_WAKE,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        };
+    }
+}
+
+enum CopyConfirmation {
+    Words,
+    Code(ControlId),
+    Colour { button: ControlId, colour: [u8; 4] },
+}
+
 /// Whether a save waits for its file to be written ([`State::save_to`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Saving {
@@ -919,9 +943,11 @@ struct State {
     text: TextActions,
     /// Scan text's words and chips on this picture.
     scan: Scan,
-    /// Puts text on the clipboard (Scan text's copies); `false` when it could not. Tests
-    /// replace it: they never touch the clipboard.
-    copy_text: fn(&str) -> bool,
+    copy_text: CopyText,
+    /// The confirmation can expire before the copy answers. Success still
+    /// supersedes an older picture held at the click.
+    copying_text: Option<PendingText<ClipTicket>>,
+    text_feedback: Option<CopyConfirmation>,
     /// Hands a QR code's address to Windows (Open link, Send email, Call phone number);
     /// `false` when it could not. Tests replace it: nothing ever opens.
     open_address: fn(&str) -> bool,
@@ -1550,7 +1576,9 @@ impl Editor {
             answers: Arc::new(Answers::default()),
             text,
             scan: Scan::default(),
-            copy_text: |t| copy_text_now("editor", t),
+            copy_text: |text, answer| copy_text_then("editor", text, answer),
+            copying_text: None,
+            text_feedback: None,
             open_address: |a| open_address_now("editor", a),
             copy_image: copy_image_now,
             png_copies: None,
@@ -2902,6 +2930,9 @@ impl State {
 
     /// After each message: the automatic copy, then the frame.
     fn after_message(&mut self) {
+        if self.copying_text.is_some() && !self.markup.scan_text_on() {
+            self.dismiss_scan_feedback();
+        }
         if self.markup.take_caption_copy() {
             self.cancel_pending_picture();
             self.auto.copied_by_hand();
@@ -3821,6 +3852,7 @@ impl State {
     /// picked. The words (or a scan under way) stay for this part, hidden and none
     /// selected, so Ctrl+C copies the picture again.
     fn leave_scan_text(&mut self) {
+        self.dismiss_scan_feedback();
         self.markup.set_scan_text(false);
         self.scan.shared.deselect();
     }
@@ -3903,6 +3935,7 @@ impl State {
     /// Drops the picture's words, its chips and a scan under way, whose result is then
     /// dropped when it comes.
     fn cancel_scan(&mut self) {
+        self.dismiss_scan_feedback();
         self.text.cancel();
         self.scan = Scan {
             shared: self.scan.shared.cleared(),
@@ -3991,9 +4024,69 @@ impl State {
     /// Puts `text` on the clipboard, and the notice says so: "Text copied", as for a QR
     /// code's, so it tells from a copy of the picture.
     fn copy_words(&mut self, text: &str) {
-        if (self.copy_text)(text) {
+        self.ask_text_copy(text, CopyConfirmation::Words);
+    }
+
+    /// The clipboard owner may have to retry. Keep the ticket of the edit
+    /// waiting at the click so a later success cannot cancel a newer edit.
+    fn ask_text_copy(&mut self, text: &str, feedback: CopyConfirmation) {
+        let answers = Arc::clone(&self.answers);
+        let hwnd = self.hwnd.0 as isize;
+        self.text_feedback = Some(feedback);
+        self.copying_text = Some(PendingText::ask(
+            self.copy_text,
+            text,
+            self.auto_ticket,
+            Some(Arc::new(move || answers.wake(hwnd))),
+        ));
+        // The queue may already have refused it, or a test answered inline.
+        self.poll_text_copy();
+    }
+
+    fn poll_text_copy(&mut self) {
+        let ticket = PendingText::take(&mut self.copying_text);
+        if self.copying_text.is_some() {
+            return;
+        }
+        let feedback = self.text_feedback.take();
+        let Some(ticket) = ticket else { return };
+        if ticket == self.auto_ticket {
             self.cancel_pending_picture();
-            self.show_toast(ToastKind::Done, QR_TEXT_COPIED.into());
+        }
+        match feedback {
+            Some(CopyConfirmation::Words) if self.markup.scan_text_on() => {
+                self.show_toast(ToastKind::Done, QR_TEXT_COPIED.into());
+            }
+            Some(CopyConfirmation::Code(id))
+                if self.shown_chips().iter().any(|c| c.copy.id == id) =>
+            {
+                self.confirm_copy(id);
+            }
+            Some(CopyConfirmation::Colour { button, colour })
+                if self.picker.is_some()
+                    && self.picked == colour
+                    && self.picker_format.value_id() == button =>
+            {
+                info!("editor: colour value copied");
+                self.confirm_copy(button);
+            }
+            _ => {}
+        }
+    }
+
+    /// The requested copy still goes ahead. Drop its reply when this
+    /// window closes or a manual picture takes its place.
+    fn forget_text_reply(&mut self) {
+        self.copying_text = None;
+        self.text_feedback = None;
+    }
+
+    fn dismiss_scan_feedback(&mut self) {
+        if matches!(
+            self.text_feedback,
+            Some(CopyConfirmation::Words | CopyConfirmation::Code(_))
+        ) {
+            self.text_feedback = None;
         }
     }
 
@@ -4084,12 +4177,7 @@ impl State {
     fn click_chip(&mut self, id: ControlId) {
         let hidden = self.hidden_rects();
         match qr_click(self.text.qr(), id, &hidden) {
-            Some(QrClick::Copy(text)) => {
-                if (self.copy_text)(&text) {
-                    self.cancel_pending_picture();
-                    self.confirm_copy(id);
-                }
-            }
+            Some(QrClick::Copy(text)) => self.ask_text_copy(&text, CopyConfirmation::Code(id)),
             Some(QrClick::Open(address)) => {
                 (self.open_address)(&address);
             }
@@ -4519,6 +4607,9 @@ impl State {
     /// The picker's bar goes, gone for input at once: it fades out and slides up over its
     /// acrylic, kept until it has ([`State::paint_now`]).
     fn picker_goes(&mut self) {
+        if matches!(self.text_feedback, Some(CopyConfirmation::Colour { .. })) {
+            self.text_feedback = None;
+        }
         let Some(mut k) = self.picker.take() else {
             return;
         };
@@ -4650,11 +4741,13 @@ impl State {
             return;
         }
         let text = format.text(self.picked);
-        if (self.copy_text)(&text) {
-            self.cancel_pending_picture();
-            info!("editor: colour value copied");
-            self.confirm_copy(self.picker_format.value_id());
-        }
+        self.ask_text_copy(
+            &text,
+            CopyConfirmation::Colour {
+                button: self.picker_format.value_id(),
+                colour: self.picked,
+            },
+        );
     }
 
     /// Copy button `id` copied what its bar shows: it confirms it with the check for 1.5 s
@@ -4808,6 +4901,7 @@ impl State {
     /// Both manual commands commit the same flattened crop. Cancel a pending
     /// automatic copy before taking the ticket, even if flattening takes time.
     fn copy_by_hand(&mut self, as_file: bool) {
+        self.forget_text_reply();
         self.drop_scan();
         self.cancel_pending_picture();
         self.schedule();
@@ -5046,17 +5140,7 @@ impl State {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push((by_hand, CopyEnd::from(&result)));
-            answers.pending.store(true, Ordering::Release);
-            // SAFETY: posting to a window handle is safe from any thread; a window gone
-            // meanwhile only makes the call fail.
-            let _ = unsafe {
-                PostMessageW(
-                    Some(HWND(hwnd as *mut core::ffi::c_void)),
-                    WM_EDITOR_WAKE,
-                    WPARAM(0),
-                    LPARAM(0),
-                )
-            };
+            answers.wake(hwnd);
         })
     }
 
@@ -5097,6 +5181,7 @@ impl State {
         if force {
             self.answers.pending.store(false, Ordering::Release);
         }
+        self.poll_text_copy();
         let texts: Vec<Done> = std::mem::take(
             &mut *self
                 .answers
@@ -5681,6 +5766,7 @@ impl State {
 
     /// Closes the window, whatever its changes.
     fn close_now(&mut self) {
+        self.forget_text_reply();
         self.cancel_foreground_helper();
         // A scan under way is dropped: its result never reaches the closed window.
         self.cancel_scan();
@@ -8889,6 +8975,10 @@ mod tests {
         true
     }
 
+    fn record_text(text: &str, answer: crate::win_input::TextAnswer) {
+        answer(record_copy(text));
+    }
+
     fn record_open(address: &str) -> bool {
         OPENED.with(|o| o.borrow_mut().push(address.to_owned()));
         true
@@ -9073,7 +9163,7 @@ mod tests {
             assert!(s.auto.wanted());
             assert!(s.save_to(dir.join("picture.png"), ImageFormat::Png, Saving::Wait));
             if cancel {
-                s.copy_text = |_| true;
+                s.copy_text = |_, answer| answer(true);
                 s.copy_words("newer");
             }
             s.renderer.simulate_device_lost();
@@ -9277,13 +9367,50 @@ mod tests {
         );
     }
 
+    /// Withhold clipboard answers while the editor keeps taking input.
+    #[test]
+    fn text_copy_can_cancel_only_the_picture_waiting_at_the_click() {
+        thread_local! {
+            static REPLY: RefCell<Option<crate::win_input::TextAnswer>> = const { RefCell::new(None) };
+        }
+        for (ok, edited, left) in [
+            (true, false, false),
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let e = held_auto_copying();
+            let mut s = e.state.borrow_mut();
+            redact_step(&mut s, redaction(20.0));
+            s.copy_text = |text, reply| {
+                assert_eq!(text, "copied words");
+                REPLY.with_borrow_mut(|r| *r = Some(reply));
+            };
+            s.markup.set_scan_text(true);
+            s.copy_words("copied words");
+            assert!(s.copy_due && s.toast.is_none());
+            if edited {
+                redact_step(&mut s, redaction(120.0));
+            }
+            if left {
+                s.leave_scan_text();
+                s.markup.set_scan_text(true);
+            }
+            REPLY.take().unwrap()(ok);
+            s.read_answers(false);
+            assert_eq!(s.copy_due, !ok || edited);
+            assert_eq!(s.toast.is_some(), ok && !left);
+            assert!(s.copying_text.is_none());
+        }
+    }
+
     /// Text copied from the editor, or the automatic copy turned off, while a step's picture
     /// is still on the graphics card: that picture never comes.
     #[test]
     fn a_picture_on_its_way_gives_way_to_a_newer_copy_and_to_the_switch() {
         for off in [false, true] {
             let e = auto_copying();
-            e.state.borrow_mut().copy_text = |_| true;
+            e.state.borrow_mut().copy_text = |_, answer| answer(true);
             redact_step(&mut e.state.borrow_mut(), redaction(20.0));
             assert!(e.state.borrow().copy_back.is_some());
             if off {
@@ -9379,7 +9506,7 @@ mod tests {
         {
             let mut s = e.state.borrow_mut();
             s.text = TextActions::with_submit(true, keep_job);
-            s.copy_text = record_copy;
+            s.copy_text = record_text;
             s.open_address = record_open;
             s.copy_image = record_image;
         }
@@ -10795,7 +10922,7 @@ mod tests {
     fn the_picker_s_check_fades_in_only_with_animation_effects_on() {
         for animations in [true, false] {
             let e = acrylic_editor(pattern(400, 300), animations);
-            e.state.borrow_mut().copy_text = record_copy;
+            e.state.borrow_mut().copy_text = record_text;
             e.set_picker_options(true, PickerCopyFormat::Hex);
             click(&e, ControlId::ColorPick);
             // The fade is read as of before the click, so a slow PC can't outlast it.
@@ -11095,7 +11222,7 @@ mod tests {
         {
             let mut s = e.state.borrow_mut();
             s.text = TextActions::with_submit(true, keep_job);
-            s.copy_text = record_copy;
+            s.copy_text = record_text;
             s.open_address = record_open;
             s.copy_image = record_image;
         }
@@ -11792,7 +11919,7 @@ mod tests {
             },
         )
         .unwrap();
-        e.state.borrow_mut().copy_text = record_copy;
+        e.state.borrow_mut().copy_text = record_text;
         e
     }
 
