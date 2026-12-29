@@ -215,12 +215,41 @@ struct Pin {
     opened_picture: bool,
     /// The picture as a PNG, for copying, saving or opening it in the editor; it comes a
     /// little after the pin, from a worker thread ([`PinManager::set_png`]).
-    png: Option<Arc<Vec<u8>>>,
-    /// What was asked of the pin before its PNG came: done when it comes (the last asked).
-    waiting: Option<PinRequest>,
+    png: PinPng,
     /// The picture scaled down for a drag's image ([`snip_output::drag_thumbnail`]), made
     /// with the PNG.
     thumb: Option<Arc<Bitmap>>,
+}
+
+/// An absent picture is either on its way or unavailable. Only the former
+/// can keep an action waiting, and only the last action is kept.
+#[derive(Default)]
+struct PinPng {
+    bytes: Option<Arc<Vec<u8>>>,
+    waiting: Option<PinRequest>,
+    failed: bool,
+}
+
+impl PinPng {
+    fn wait(&mut self, request: PinRequest) -> bool {
+        if self.failed {
+            return false;
+        }
+        self.waiting = Some(request);
+        true
+    }
+
+    fn finish(&mut self, png: Option<Arc<Vec<u8>>>) -> Option<PinRequest> {
+        match png.filter(|bytes| !bytes.is_empty()) {
+            Some(bytes) => {
+                self.bytes = Some(bytes);
+                self.failed = false;
+            }
+            None if self.bytes.is_none() => self.failed = true,
+            None => return None, // A late failure cannot undo a successful delivery.
+        }
+        self.waiting.take()
+    }
 }
 
 /// New pins get increasing ids. Rebuilding keeps their order and removals only
@@ -571,8 +600,7 @@ impl PinManager {
             id,
             window,
             opened_picture: false,
-            png: None,
-            waiting: None,
+            png: PinPng::default(),
             thumb: None,
         });
         Ok(())
@@ -823,7 +851,7 @@ impl PinManager {
                     s.placed.get().view,
                     s.zoom.get(),
                     s.opacity.get(),
-                    (p.png.clone(), p.thumb.clone(), p.opened_picture),
+                    (p.png.bytes.clone(), p.thumb.clone(), p.opened_picture),
                     (s.through.get(), s.hidden.get()),
                 )
             })
@@ -867,7 +895,7 @@ impl PinManager {
             match again {
                 Ok(()) => {
                     if let Some(p) = self.find_mut(id) {
-                        p.png = png;
+                        p.png.bytes = png;
                         p.thumb = thumb;
                         p.opened_picture = opened_picture;
                         if through {
@@ -1199,7 +1227,7 @@ impl PinManager {
         self.make(renderer, id, &parts, None, &region, &[], look)?;
         self.next_id += 1;
         if let Some(p) = self.find_mut(id) {
-            p.png = Some(closed.png);
+            p.png.bytes = Some(closed.png);
             p.thumb = closed.thumb;
             p.opened_picture = closed.opened_picture;
             window::keep_on_screen(p.window.hwnd, &p.window.state);
@@ -1222,17 +1250,27 @@ impl PinManager {
 
     /// The pin's picture as a PNG, once it has come ([`PinManager::set_png`]).
     pub fn png(&self, id: PinId) -> Option<Arc<Vec<u8>>> {
-        self.find(id).and_then(|p| p.png.clone())
+        self.find(id).and_then(|p| p.png.bytes.clone())
     }
 
     /// Keeps `png`, the pin's picture encoded on a worker thread, for its menu's actions.
     /// The picture's pixels on the graphics card stay the only full copy.
     /// Returns what was asked of the pin while it waited for it
-    /// ([`PinManager::wait_for_png`]), to be done now.
+    /// ([`PinManager::wait_for_png`]). Empty output reports failure just as
+    /// [`PinManager::fail_png`] does and is never offered for a restore.
     pub fn set_png(&mut self, id: PinId, png: Arc<Vec<u8>>) -> Option<PinRequest> {
-        let p = self.find_mut(id)?;
-        p.png = Some(png);
-        p.waiting.take()
+        self.find_mut(id)?.png.finish(Some(png))
+    }
+
+    /// No PNG will arrive. Return the waiting action once so it can report failure.
+    pub fn fail_png(&mut self, id: PinId) -> Option<PinRequest> {
+        self.find_mut(id)?.png.finish(None)
+    }
+
+    /// Whether this live pin needs a failure message instead of waiting for a PNG.
+    pub fn png_unavailable(&self, id: PinId) -> bool {
+        self.find(id)
+            .is_some_and(|p| p.png.failed && !p.window.state.closing.get())
     }
 
     /// Keeps `thumb`, the pin's picture scaled down on a worker thread, as its drag image.
@@ -1249,15 +1287,10 @@ impl PinManager {
 
     /// Keeps `request`, asked of the pin before its PNG came, for [`PinManager::set_png`]
     /// to hand back; it replaces one kept before (one request waits per pin). False when
-    /// there is no such pin, or it is closing.
+    /// there is no such pin, it is closing or the PNG failed.
     pub fn wait_for_png(&mut self, id: PinId, request: PinRequest) -> bool {
-        match self.find_mut(id).filter(|p| !p.window.state.closing.get()) {
-            Some(p) => {
-                p.waiting = Some(request);
-                true
-            }
-            None => false,
-        }
+        self.find_mut(id)
+            .is_some_and(|p| !p.window.state.closing.get() && p.png.wait(request))
     }
 
     /// Whether showing a pin's change failed since the last call (the graphics device may
@@ -1475,7 +1508,7 @@ impl PinManager {
                         // The latest closed, to bring back; one without its picture yet
                         // cannot be, and an older one is not the latest.
                         let s = &pin.window.state;
-                        self.closed = pin.png.map(|png| ClosedPin {
+                        self.closed = pin.png.bytes.map(|png| ClosedPin {
                             png,
                             opened_picture: pin.opened_picture,
                             rect: s.placed.get().view,
@@ -1554,6 +1587,33 @@ fn pin_rect(at: Point, size: Size, zoom: f32) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_pin_png_releases_the_last_action_once_and_never_queues_another() {
+        for failure in [None, Some(Arc::new(Vec::new()))] {
+            let mut png = PinPng::default();
+            assert!(png.wait(PinRequest::Edit));
+            assert!(png.wait(PinRequest::SaveAs));
+            assert_eq!(png.finish(failure), Some(PinRequest::SaveAs));
+            assert!(png.bytes.is_none() && png.failed);
+            assert!(!png.wait(PinRequest::Edit));
+            assert_eq!(png.finish(None), None);
+        }
+    }
+
+    #[test]
+    fn a_pin_png_that_arrives_after_an_error_has_no_stale_action() {
+        let mut png = PinPng::default();
+        assert_eq!(png.finish(None), None);
+        assert!(!png.wait(PinRequest::SaveAs));
+        let bytes = Arc::new(vec![1, 2, 3]);
+        assert_eq!(png.finish(Some(Arc::clone(&bytes))), None);
+        assert!(!png.failed);
+        assert_eq!(png.finish(None), None);
+        assert_eq!(png.bytes, Some(bytes));
+        assert!(png.wait(PinRequest::Edit));
+        assert_eq!(png.finish(Some(Arc::new(vec![4]))), Some(PinRequest::Edit));
+    }
 
     #[test]
     fn a_batch_of_pin_events_finds_ids_after_gaps_and_queue_wrap() {
