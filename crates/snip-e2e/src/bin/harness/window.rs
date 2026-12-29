@@ -270,15 +270,12 @@ impl WindowRig<'_> {
         Ok((clip, before))
     }
 
-    /// Checks `actual` pixel-for-pixel against `ref_whole` over `expected_rect`, and
-    /// independently verifies mathematical pattern pixels in the uncovered client area and
-    /// inverted cover pixels in the overlapping corner (when `cover` is present).
-    fn check_pixels(
-        &self,
+    /// Checks the captured frame against the corresponding part of the virtual desktop.
+    fn check_reference(
         actual: &Bitmap,
         ref_whole: &Bitmap,
         expected_rect: Rect,
-        cover: Option<Rect>,
+        vb: Rect,
     ) -> Result<(), String> {
         if actual.size != expected_rect.size() {
             return Err(format!(
@@ -287,7 +284,6 @@ impl WindowRig<'_> {
                 expected_rect.size()
             ));
         }
-        let vb = self.ctx.virtual_bounds();
         let mut wrong = 0u64;
         let mut first = None;
         for y in 0..expected_rect.height() {
@@ -298,17 +294,29 @@ impl WindowRig<'_> {
                 let got = actual.pixel(x, y);
                 if got != want {
                     wrong += 1;
-                    first.get_or_insert((x, y, got, want));
+                    first.get_or_insert((x, y));
                 }
             }
         }
-        if let Some((x, y, got, want)) = first {
+        if let Some((x, y)) = first {
             return Err(format!(
-                "{wrong} pixels differ from visible frame reference; first at ({x},{y}) got {got:?} want {want:?}"
+                "{wrong} pixels differ from visible frame reference; first at ({x},{y})"
             ));
         }
 
-        // Independent mathematical check on the client area and overlapping corner.
+        Ok(())
+    }
+
+    /// Check the frame reference and independently verify the client and cover patterns.
+    fn check_pixels(
+        &self,
+        actual: &Bitmap,
+        ref_whole: &Bitmap,
+        expected_rect: Rect,
+        cover: Option<Rect>,
+    ) -> Result<(), String> {
+        let vb = self.ctx.virtual_bounds();
+        Self::check_reference(actual, ref_whole, expected_rect, vb)?;
         let client = self.client_frame()?;
         let visible_client = client
             .intersect(&expected_rect)
@@ -334,17 +342,13 @@ impl WindowRig<'_> {
                 if in_cover {
                     let want = pattern_cover_pixel((sx - vb.left) as u32, (sy - vb.top) as u32);
                     if px != Some(want) {
-                        return Err(format!(
-                            "cover corner pixel at screen ({sx},{sy}) got {px:?}, want {want:?}"
-                        ));
+                        return Err(format!("cover corner pixel at screen ({sx},{sy}) differs"));
                     }
                     cover_checked += 1;
                 } else {
                     let want = self.ctx.expected(sx, sy);
                     if px != Some(want) {
-                        return Err(format!(
-                            "client pixel at screen ({sx},{sy}) got {px:?}, want {want:?}"
-                        ));
+                        return Err(format!("client pixel at screen ({sx},{sy}) differs"));
                     }
                     client_checked += 1;
                 }
@@ -790,4 +794,21 @@ fn wait_pasted_bitmap(limit: Duration) -> Result<Bitmap, String> {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn window_mismatch_keeps_unexpected_pixel_private() {
+    let frame = Rect {
+        left: -8,
+        top: 0,
+        right: 0,
+        bottom: 8,
+    };
+    let mut reference = Bitmap::new(frame.size());
+    reference.bgra.fill(77);
+    let mut actual = reference.clone();
+    let offset = (3 * 8 + 2) * 4;
+    actual.bgra[offset..offset + 8].fill(99);
+    let error = WindowRig::check_reference(&actual, &reference, frame, frame).unwrap_err();
+    assert!(error == "2 pixels differ from visible frame reference; first at (2,3)");
 }

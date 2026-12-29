@@ -151,6 +151,8 @@ fn seeded_all_protocol_messages_round_trip_and_timestamps_never_overflow() {
         MicState::Blocked,
     ];
 
+    let mut always_states = std::collections::HashSet::new();
+    let mut open_failures = std::collections::HashSet::new();
     for case in 0..256usize {
         // 1. Timestamps: `turned_on_too_long_ago` and `update::remaining` never panic on any i64.
         let at = match case {
@@ -242,6 +244,9 @@ fn seeded_all_protocol_messages_round_trip_and_timestamps_never_overflow() {
         );
 
         // 3. Every Core Reply variant round-trips.
+        // Each reply kind gets one turn per group of four. Cycle its nested values
+        // independently of the remainder that selected the reply itself.
+        let turn = case / 4;
         let reply = match case % 4 {
             0 => Reply::Ok,
             1 => Reply::Status {
@@ -253,7 +258,7 @@ fn seeded_all_protocol_messages_round_trip_and_timestamps_never_overflow() {
                 recording: rng.next_bool(),
                 hook_alive: rng.next_bool(),
                 version: format!("0.9.{case}"),
-                always: match case % 4 {
+                always: match turn % 4 {
                     0 => Always::Off,
                     1 => Always::On,
                     2 => Always::NeedsUserStep {
@@ -270,7 +275,7 @@ fn seeded_all_protocol_messages_round_trip_and_timestamps_never_overflow() {
                 reason: format!("reason-{case}"),
             },
             _ => Reply::OpenFailed {
-                error: match case % 8 {
+                error: match turn % 8 {
                     0 => OpenFailure::UnsupportedKind,
                     1 => OpenFailure::MissingWebpCodec,
                     2 => OpenFailure::NotFound,
@@ -285,6 +290,15 @@ fn seeded_all_protocol_messages_round_trip_and_timestamps_never_overflow() {
                 },
             },
         };
+        match &reply {
+            Reply::Status { always, .. } => {
+                always_states.insert(std::mem::discriminant(always));
+            }
+            Reply::OpenFailed { error } => {
+                open_failures.insert(std::mem::discriminant(error));
+            }
+            _ => {}
+        }
         let wire = encode_reply(&reply);
         let body = read_frame(&mut wire.as_slice())
             .unwrap_or_else(|e| panic!("seed={seed:#x} case={case} read_frame reply: {e:?}"));
@@ -383,4 +397,5 @@ fn seeded_all_protocol_messages_round_trip_and_timestamps_never_overflow() {
             "seed={seed:#x} case={case} illegal char {bad_ch:?} must be rejected"
         );
     }
+    assert_eq!((always_states.len(), open_failures.len()), (4, 8));
 }
