@@ -926,6 +926,7 @@ struct State {
     /// A burst of wheel messages (zoom or scroll) goes on: the picture is drawn with
     /// linear interpolation until it settles ([`WHEEL_TIMER`]).
     wheeling: bool,
+    wheel_until: Instant,
     /// Some ink on the canvas is drawn as made for another zoom
     /// ([`snip_render::Target::limit_ink`]): frames follow until none is.
     ink_stands_in: bool,
@@ -1581,6 +1582,7 @@ impl Editor {
             frame_in_hand: false,
             wheeled: false,
             wheeling: false,
+            wheel_until: opened,
             ink_stands_in: false,
             painted_zoom: 0.0,
             ink: None,
@@ -2770,7 +2772,7 @@ impl State {
                 Some(LRESULT(0))
             }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-                self.wheel(msg == WM_MOUSEHWHEEL, wp, lp, Instant::now());
+                self.wheel(msg == WM_MOUSEHWHEEL, wp, lp, self.frame_now());
                 Some(LRESULT(0))
             }
             WM_MOUSELEAVE => {
@@ -2809,20 +2811,21 @@ impl State {
                 Some(LRESULT(0))
             }
             WM_TIMER if wp.0 == WHEEL_TIMER => {
-                // SAFETY: our window and timer.
-                let _ = unsafe { KillTimer(Some(self.hwnd), WHEEL_TIMER) };
-                if std::mem::take(&mut self.wheeling) {
-                    // The settled frame: the picture with its fine interpolation.
-                    self.parts.push(self.canvas());
-                }
-                if self.pacer.is_vrr_active() {
-                    self.pacer
-                        .note_burst_settled(compositor_stats::detailed_counts_for_target(
-                            self.pacer.target_key(),
-                        ));
-                }
-                if let Some(trace) = &mut self.trace {
-                    trace.flush();
+                if !self.wheeling || self.timer_due(WHEEL_TIMER, self.wheel_until) {
+                    // SAFETY: our window and timer.
+                    let _ = unsafe { KillTimer(Some(self.hwnd), WHEEL_TIMER) };
+                    if std::mem::take(&mut self.wheeling) {
+                        // The settled frame: the picture with its fine interpolation.
+                        self.parts.push(self.canvas());
+                    }
+                    if self.pacer.is_vrr_active() {
+                        self.pacer.note_burst_settled(
+                            compositor_stats::detailed_counts_for_target(self.pacer.target_key()),
+                        );
+                    }
+                    if let Some(trace) = &mut self.trace {
+                        trace.flush();
+                    }
                 }
                 Some(LRESULT(0))
             }
@@ -3518,10 +3521,13 @@ impl State {
         }
         if self.show {
             // Never on a window that does not show (tests): no timer settles it there.
-            self.wheeling = true;
-            let ms = WHEEL_SETTLE.as_millis() as u32;
-            // SAFETY: our window and timer; a new SetTimer restarts it.
-            unsafe { SetTimer(Some(self.hwnd), WHEEL_TIMER, ms, None) };
+            if self.arm_timer(WHEEL_TIMER, WHEEL_SETTLE) {
+                self.wheeling = true;
+                self.wheel_until = now + WHEEL_SETTLE;
+            } else if std::mem::take(&mut self.wheeling) {
+                // A failed restart must not strand the picture in linear interpolation.
+                self.parts.push(self.canvas());
+            }
         }
         let keys = wp.0 & 0xffff;
         // The wheel's position is in screen coordinates.
@@ -8333,7 +8339,10 @@ mod tests {
                 e.on_frame(mine);
             }
         };
+        let due = e.state.borrow().wheel_until;
+        e.state.borrow_mut().frame_clock = Some(due);
         send(&e, WM_TIMER, WHEEL_TIMER, Point { x: 0, y: 0 });
+        e.state.borrow_mut().frame_clock = None;
         settle(&e);
         assert_eq!(made(&e), 60, "each stroke once for each of the two scales");
         // The slider's step: no timer follows it.
@@ -8398,7 +8407,14 @@ mod tests {
             send(&e, WM_MOUSEWHEEL, down, at);
             e.on_frame(mine);
             assert_eq!(look(&e), (Some(1), 1), "step {step}, short of the tile");
+            let due = e.state.borrow().wheel_until;
+            e.state.borrow_mut().frame_clock = Some(due - WHEEL_SETTLE / 2);
             send(&e, WM_TIMER, WHEEL_TIMER, at);
+            assert!(e.state.borrow().wheeling);
+            e.state.borrow_mut().frame_clock = Some(due);
+            send(&e, WM_TIMER, WHEEL_TIMER, at);
+            assert!(!e.state.borrow().wheeling);
+            e.state.borrow_mut().frame_clock = None;
             e.on_frame(mine);
             assert_eq!(look(&e), (Some(1), 1), "settled after step {step}");
         }
