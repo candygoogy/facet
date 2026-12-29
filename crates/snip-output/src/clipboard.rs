@@ -648,22 +648,24 @@ pub(crate) fn parse_drop_files(block: &[u8]) -> Option<Vec<PathBuf>> {
     use std::os::windows::ffi::OsStringExt;
     let offset = usize::try_from(u32::from_le_bytes(block.get(..4)?.try_into().ok()?)).ok()?;
     let wide = u32::from_le_bytes(block.get(16..20)?.try_into().ok()?);
-    if wide == 0 {
+    if offset < 20 || wide == 0 {
         return None;
     }
-    let units: Vec<u16> = block
-        .get(offset..)?
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| u16::from_le_bytes(*pair))
-        .collect();
-    let paths: Vec<PathBuf> = units
-        .split(|u| *u == 0)
-        .take_while(|name| !name.is_empty())
-        .map(|name| PathBuf::from(std::ffi::OsString::from_wide(name)))
-        .collect();
-    (!paths.is_empty()).then_some(paths)
+    let mut paths = Vec::new();
+    let mut name = Vec::new();
+    for &pair in block.get(offset..)?.as_chunks::<2>().0 {
+        let unit = u16::from_le_bytes(pair);
+        if unit != 0 {
+            name.push(unit);
+        } else if name.is_empty() {
+            // Only a second terminator ends the list. Ignore allocation padding.
+            return (!paths.is_empty()).then_some(paths);
+        } else {
+            paths.push(PathBuf::from(std::ffi::OsString::from_wide(&name)));
+            name.clear();
+        }
+    }
+    None
 }
 
 /// The clipboard format id of "Preferred DropEffect" (cached once registered).
@@ -3651,6 +3653,29 @@ mod tests {
         let newer = PendingPng::start(PngSource::Ready(Arc::clone(&b)), ClipPng::default());
         drop(older);
         assert!(!newer.bytes().is_empty());
+    }
+
+    #[test]
+    fn file_paste_needs_a_complete_list_beyond_the_header() {
+        let paths = [PathBuf::from(r"C:\α\📷.png"), PathBuf::from(r"D:\two.jpg")];
+        for count in [1, 2] {
+            let names = &paths[..count];
+            let mut list = drop_files_block(names);
+            assert_eq!(parse_drop_files(&list).as_deref(), Some(names));
+            // Ending after the first name of a pair must not turn it into a single file.
+            for end in 0..list.len() {
+                assert!(parse_drop_files(&list[..end]).is_none(), "cut at {end}");
+            }
+            // Offsets are in bytes and GlobalSize can include trailing padding.
+            list.splice(20..20, [1; 8]);
+            list[..4].copy_from_slice(&28u32.to_le_bytes());
+            list.extend_from_slice(&[42, 0, 7]);
+            assert_eq!(parse_drop_files(&list).as_deref(), Some(names));
+            // The point and flags in the header cannot be part of a name.
+            list[4..8].copy_from_slice(&42u32.to_le_bytes());
+            list[..4].copy_from_slice(&4u32.to_le_bytes());
+            assert!(parse_drop_files(&list).is_none());
+        }
     }
 
     #[test]
