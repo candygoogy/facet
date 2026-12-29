@@ -38,7 +38,7 @@ use crate::Page;
 use crate::client::{
     Change, CoreLink, SettingsStatus, SettingsStore, audio_changes, unknown_folder, write_changes,
 };
-use crate::home::pause_shortcuts;
+use crate::home::Pauses;
 use crate::theme::{TypeRamp as _, palette};
 use crate::updates;
 use crate::widgets::card::{CARD_GAP, SettingsCard};
@@ -218,6 +218,8 @@ pub(crate) struct Model {
     /// Confirmed by Core, never inferred from a missing or invalid file value.
     audio: Option<snip_ipc::RecordingAudio>,
     audio_request: u64,
+    /// Only the latest Windows check can change the warnings.
+    windows_request: u64,
     #[cfg(test)]
     held_replies: Option<Vec<(u64, Option<SettingsStatus>)>>,
     #[cfg(test)]
@@ -300,6 +302,7 @@ impl Model {
             core,
             audio: None,
             audio_request: 0,
+            windows_request: 0,
             #[cfg(test)]
             held_replies: None,
             #[cfg(test)]
@@ -402,7 +405,9 @@ impl Model {
         self.writing = Some(batch.clone());
         let fallback = self.store.saved().clone();
         let core = Arc::clone(&self.core);
-        let mut request = self.audio_request;
+        // The write can run immediately. Its status might be read before
+        // a shortcut change reaches Core, even if the click came first.
+        let mut request = (!Pauses::current(cx).pending()).then_some(self.audio_request);
         // Keep the queue alive even if its window closes during this write.
         let model = cx.entity();
         crate::app::write_started(cx);
@@ -414,12 +419,13 @@ impl Model {
             // An activation can race the write in either order. Keep the pending
             // switches visible until a read begun after both finishes. Never replay a click.
             if let Ok((_, answer)) = &mut result {
-                while let Some(core) = model.update(cx, |m, _| {
-                    (request != m.audio_request).then(|| {
-                        request = m.audio_request;
-                        Arc::clone(&m.core)
+                while let Some((core, pauses)) = model.update(cx, |m, cx| {
+                    (request != Some(m.audio_request)).then(|| {
+                        request = Some(m.audio_request);
+                        (Arc::clone(&m.core), Pauses::current(cx))
                     })
                 }) {
+                    pauses.wait().await;
                     *answer = cx
                         .background_executor()
                         .spawn(async move { core.settings_status(false) })
@@ -607,7 +613,9 @@ impl Model {
     fn ask_status(&mut self, start: bool, cx: &mut Context<Self>) {
         let mut request = self.next_status_request();
         let core = Arc::clone(&self.core);
+        let pauses = Pauses::current(cx);
         cx.spawn(async move |model, cx| {
+            pauses.wait().await;
             let (mut status, retry) = cx
                 .background_executor()
                 .spawn(async move {
@@ -619,10 +627,13 @@ impl Model {
             if let Some(core) = retry {
                 // An activation or page change may have seen no server while
                 // Core was starting. Order the retry when it actually begins.
-                let Ok(next) = model.update(cx, |m, _| m.next_status_request()) else {
+                let Ok((next, pauses)) =
+                    model.update(cx, |m, cx| (m.next_status_request(), Pauses::current(cx)))
+                else {
                     return;
                 };
                 request = next;
+                pauses.wait().await;
                 status = cx
                     .background_executor()
                     .spawn(async move { core.settings_status(false) })
@@ -713,13 +724,16 @@ impl Model {
     fn set_paused(&mut self, pause: bool, cx: &mut Context<Self>) {
         self.paused = Some(pause);
         cx.notify();
-        let core = Arc::clone(&self.core);
+        let request = self.next_status_request();
+        let (_, command) = Pauses::change(
+            Arc::clone(&self.core),
+            pause,
+            |core| core.settings_status(false),
+            cx,
+        );
         cx.spawn(async move |model, cx| {
-            let status = cx
-                .background_executor()
-                .spawn(async move { pause_shortcuts(&*core, pause) })
-                .await;
-            let _ = model.update(cx, |m, cx| m.show_status(status, cx));
+            let status = cx.background_executor().spawn(command).await;
+            let _ = model.update(cx, |m, cx| m.receive_status(request, status, cx));
         })
         .detach();
     }
@@ -728,6 +742,7 @@ impl Model {
     /// Task Manager's Startup apps has disabled Facet's Run entry, and PowerToys' Color
     /// Picker's key while it is on.
     fn check_notified(&mut self, cx: &mut Context<Self>) {
+        let request = self.next_windows_request();
         cx.spawn(async move |model, cx| {
             let (notified, startup_off, powertoys_picker) = cx
                 .background_executor()
@@ -740,10 +755,28 @@ impl Model {
                 })
                 .await;
             let _ = model.update(cx, |m, cx| {
-                m.show_windows_status(notified, startup_off, powertoys_picker, cx);
+                m.receive_windows_status(request, notified, startup_off, powertoys_picker, cx);
             });
         })
         .detach();
+    }
+
+    fn next_windows_request(&mut self) -> u64 {
+        self.windows_request += 1;
+        self.windows_request
+    }
+
+    fn receive_windows_status(
+        &mut self,
+        request: u64,
+        notified: bool,
+        startup_off: bool,
+        powertoys_picker: Option<crate::powertoys::PowerToysKey>,
+        cx: &mut Context<Self>,
+    ) {
+        if request == self.windows_request {
+            self.show_windows_status(notified, startup_off, powertoys_picker, cx);
+        }
     }
 
     fn show_windows_status(
@@ -780,10 +813,10 @@ impl Model {
     /// asked for one first, and the page opens once Windows has taken it (or after
     /// [`NOTIFIED_WAIT`]). Off the UI thread.
     pub(crate) fn open_priority_settings(&mut self, cx: &mut Context<Self>) {
+        self.next_windows_request();
         let core = Arc::clone(&self.core);
         cx.spawn(async move |model, cx| {
-            let notified = cx
-                .background_executor()
+            cx.background_executor()
                 .spawn(async move {
                     let store = RegistryStore;
                     if !snip_win::windows_records::has_notified(&store) {
@@ -796,13 +829,11 @@ impl Model {
                     if let Err(e) = snip_win::open_address(general::NOTIFICATION_SETTINGS) {
                         warn!("settings: cannot open Windows' notification settings: {e}");
                     }
-                    snip_win::windows_records::has_notified(&store)
                 })
                 .await;
-            let _ = model.update(cx, |m, cx| {
-                m.notified = Some(notified);
-                cx.notify();
-            });
+            // Activation may have read the old state while the command ran.
+            // Refresh all three checks, including any we invalidated above.
+            let _ = model.update(cx, |m, cx| m.check_notified(cx));
         })
         .detach();
     }
@@ -1764,6 +1795,69 @@ mod audio_tests {
         f32::from(knob.center().x - track.center().x)
     }
 
+    #[derive(Default)]
+    struct PauseLog(std::sync::Mutex<Vec<bool>>);
+
+    impl CoreLink for PauseLog {
+        fn send(&self, request: Request) -> Result<Reply, IpcError> {
+            let mut commands = self.0.lock().unwrap();
+            match request {
+                Request::Pause => commands.push(true),
+                Request::Resume => commands.push(false),
+                _ => {}
+            }
+            let mut reply = Fake.send(request)?;
+            if let Reply::Status { paused, .. } = &mut reply {
+                *paused = commands.last().copied().unwrap_or(false);
+            }
+            Ok(reply)
+        }
+
+        fn start_if_needed(&self) -> bool {
+            true
+        }
+    }
+
+    #[gpui::test]
+    fn shortcut_changes_reach_core_in_click_order_even_if_resume_runs_first(
+        cx: &mut TestAppContext,
+    ) {
+        let core = Arc::new(PauseLog::default());
+        let first = cx.update(|cx| {
+            let (_, first) = Pauses::change(core.clone(), true, |c| c.status(), cx);
+            let (_, second) = Pauses::change(core.clone(), false, |c| c.settings_status(false), cx);
+            cx.background_executor().spawn(second).detach();
+            first
+        });
+        cx.run_until_parked();
+        assert!(core.0.lock().unwrap().is_empty());
+        cx.update(|cx| cx.background_executor().spawn(first).detach());
+        cx.run_until_parked();
+        assert_eq!(*core.0.lock().unwrap(), [true, false]);
+        assert!(!cx.read(|cx| Pauses::current(cx).pending()));
+    }
+
+    #[gpui::test]
+    fn a_late_activation_cannot_undo_pause(cx: &mut TestAppContext) {
+        let store = SettingsStore::open(None, Box::new(Fake));
+        let core = Arc::new(PauseLog::default());
+        let model = cx.new(|_| Model::new(core.clone(), store));
+        let activation = model.update(cx, |m, cx| {
+            let request = m.next_status_request();
+            m.set_paused(true, cx);
+            request
+        });
+        cx.run_until_parked();
+        assert_eq!(*core.0.lock().unwrap(), [true]);
+        model.update(cx, |m, cx| {
+            assert_eq!(m.paused, Some(true));
+            assert!(m.audio.is_some());
+            m.receive_status(activation, Fake.settings_status(false), cx);
+            assert_eq!(m.paused, Some(true));
+            assert_eq!(m.setup_done, Some(true));
+        });
+    }
+
     #[gpui::test]
     fn settings_sees_core_after_a_refresh_during_startup(cx: &mut TestAppContext) {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -1815,6 +1909,28 @@ mod audio_tests {
         });
         cx.run_until_parked();
         assert!(cx.read(|cx| model.read(cx).core_down));
+    }
+
+    #[gpui::test]
+    fn an_older_windows_check_cannot_restore_outdated_warnings(cx: &mut TestAppContext) {
+        let store = SettingsStore::open(None, Box::new(Fake));
+        let model = cx.new(|_| Model::new(Arc::new(Fake), store));
+        model.update(cx, |m, cx| {
+            let picker = crate::powertoys::PowerToysKey {
+                win: true,
+                ctrl: false,
+                shift: true,
+                alt: false,
+                vk: 0x43,
+            };
+            let older = m.next_windows_request();
+            let newer = m.next_windows_request();
+            m.receive_windows_status(newer, true, false, None, cx);
+            m.receive_windows_status(older, false, true, Some(picker), cx);
+            assert_eq!(m.notified, Some(true));
+            assert_eq!(m.startup_off, Some(false));
+            assert_eq!(m.powertoys_picker, None);
+        });
     }
 
     #[gpui::test]

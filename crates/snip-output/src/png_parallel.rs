@@ -2286,75 +2286,79 @@ mod tests {
         );
     }
 
+    /// One copy can leave only after the other enters. The last to enter is
+    /// always inside a split, even if the test thread is descheduled.
+    fn with_overlapping_copies(test: impl FnOnce()) {
+        use std::sync::{Condvar, Mutex};
+        use std::time::Duration;
+
+        let entered = Mutex::new(Some(0u64));
+        let changed = Condvar::new();
+        std::thread::scope(|scope| {
+            // Wake both producers on success or panic, before the scope joins them.
+            struct Stop<'a>(&'a Mutex<Option<u64>>, &'a Condvar);
+            impl Drop for Stop<'_> {
+                fn drop(&mut self) {
+                    *self.0.lock().unwrap() = None;
+                    self.1.notify_all();
+                }
+            }
+            let _stop = Stop(&entered, &changed);
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    while entered.lock().unwrap().is_some() {
+                        assert!(snip_win::split(1, &|_| {
+                            let mut n = entered.lock().unwrap();
+                            let Some(count) = n.as_mut() else { return };
+                            *count += 1;
+                            let mine = *count;
+                            changed.notify_all();
+                            drop(changed.wait_while(n, |v| *v == Some(mine)).unwrap());
+                        }));
+                    }
+                });
+            }
+            let (n, _) = changed
+                .wait_timeout_while(entered.lock().unwrap(), Duration::from_secs(2), |v| {
+                    *v < Some(2)
+                })
+                .unwrap();
+            let ready = *n >= Some(2);
+            drop(n);
+            assert!(ready, "both copy threads must be inside before the test");
+            test();
+        });
+    }
+
     #[test]
     fn parallel_png_save_completes_under_continuous_overlapping_copies() {
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicUsize;
         use std::sync::mpsc::channel;
         use std::time::{Duration, Instant};
 
-        // Two copy threads hand over strictly (one leaves only while the other is inside and it
-        // holds the turn), so a copy is active the whole time and an unbounded wait can't pass.
-        let stop = Arc::new(AtomicBool::new(false));
-        let inside = Arc::new([AtomicBool::new(false), AtomicBool::new(false)]);
-        let entered = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
-        let turn = Arc::new(AtomicUsize::new(0));
-        let mut copy_threads = Vec::new();
-        for me in 0..2usize {
-            let (stop, inside, entered, turn) = (
-                Arc::clone(&stop),
-                Arc::clone(&inside),
-                Arc::clone(&entered),
-                Arc::clone(&turn),
-            );
-            copy_threads.push(std::thread::spawn(move || {
-                let other = 1 - me;
+        with_overlapping_copies(|| {
+            let mut flat = Bitmap::new(Size { w: 512, h: 512 });
+            flat.bgra.fill(255);
+            assert!(should_parallelize(&flat, false));
+
+            // Start the limit in the worker. A late receiver must still catch a
+            // slow job, and starting the thread isn't part of the job.
+            const LIMIT: Duration = Duration::from_millis(250);
+            let (ready, started) = channel();
+            let (done_tx, done_rx) = channel();
+            let save_handle = std::thread::spawn(move || {
                 let start = Instant::now();
-                while !stop.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(2) {
-                    let ok = snip_win::split(1, &|_| {
-                        inside[me].store(true, Ordering::SeqCst);
-                        entered[me].fetch_add(1, Ordering::SeqCst);
-                        while !stop.load(Ordering::SeqCst)
-                            && !(inside[other].load(Ordering::SeqCst)
-                                && turn.load(Ordering::SeqCst) == me)
-                        {
-                            std::thread::yield_now();
-                        }
-                        inside[me].store(false, Ordering::SeqCst);
-                        turn.store(other, Ordering::SeqCst);
-                    });
-                    assert!(ok);
-                }
-            }));
-        }
-        let wait_deadline = Instant::now() + Duration::from_secs(2);
-        while entered.iter().any(|n| n.load(Ordering::SeqCst) == 0)
-            && Instant::now() < wait_deadline
-        {
-            std::thread::yield_now();
-        }
-        assert!(entered.iter().all(|n| n.load(Ordering::SeqCst) > 0));
-
-        let mut flat = Bitmap::new(Size { w: 512, h: 512 });
-        flat.bgra.fill(255);
-        assert!(should_parallelize(&flat, false));
-
-        let (done_tx, done_rx) = channel();
-        let save_handle = std::thread::spawn(move || {
-            let png = encode_png(&flat);
-            let _ = done_tx.send(png.len());
+                ready.send(()).unwrap();
+                let png = encode_png(&flat);
+                let _ = done_tx.send((png.len(), start.elapsed()));
+            });
+            started.recv_timeout(Duration::from_secs(2)).unwrap();
+            let flat_len = done_rx.recv_timeout(LIMIT);
+            assert!(
+                matches!(flat_len, Ok((len, took)) if len > 0 && took <= LIMIT),
+                "flat 512x512 save starved under continuous overlapping copies: {flat_len:?}"
+            );
+            assert!(save_handle.join().is_ok());
         });
-        let flat_len = done_rx.recv_timeout(Duration::from_millis(250));
-        assert!(
-            matches!(flat_len, Ok(len) if len > 0),
-            "flat 512x512 save starved under continuous overlapping copies: {flat_len:?}"
-        );
-        assert!(save_handle.join().is_ok());
-
-        stop.store(true, Ordering::Release);
-        for h in copy_threads {
-            assert!(h.join().is_ok());
-        }
     }
 
     #[test]

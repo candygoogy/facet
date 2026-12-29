@@ -461,7 +461,9 @@ impl State {
         self.text.cancel();
         // The Text extractor's rectangle is not a choice the next capture starts with, nor
         // the Record side's mode (Freeform there becomes Rectangle): the Snip side keeps its
-        // own.
+        // own. Never report a previous session's choices again: settings may have
+        // changed since it closed.
+        self.last_choices = None;
         match &session.mode {
             SessionMode::Snip { quick_markup, .. } => {
                 self.last_choices = Some((session.bar.mode, *quick_markup));

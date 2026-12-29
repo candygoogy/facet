@@ -188,6 +188,9 @@ struct Lane {
     wanted: bool,
     stream: Option<Box<dyn AudioStream>>,
     state: AudioSourceState,
+    /// First frame this source may fill after the user turns it on. The mixer
+    /// can still be reading the muted span, or even the sound before it.
+    enabled_from: i64,
     /// Frame where the next packet is joined on.
     next: Option<i64>,
     /// Frames from the capture's read position on, interleaved (starting at `head`).
@@ -209,6 +212,7 @@ impl Lane {
             wanted: false,
             stream: None,
             state: AudioSourceState::Silent(Silent::Off),
+            enabled_from: 0,
             next: None,
             buf: Vec::new(),
             head: 0,
@@ -276,18 +280,21 @@ impl Lane {
     /// `base` the read position.
     fn place(&mut self, p: &Packet, pos: Option<i64>, base: i64) {
         let frames = (p.samples.len() / usize::from(CHANNELS)) as i64;
-        let pos = match (pos, self.next) {
-            (Some(pos), Some(nx)) if (pos - nx).abs() <= STITCH => nx,
+        let first = base.max(self.enabled_from);
+        // A stale packet must not pull the next one back across the click.
+        let next = self.next.filter(|&n| n >= self.enabled_from);
+        let pos = match (pos, next) {
+            (Some(pos), Some(nx)) if pos >= self.enabled_from && (pos - nx).abs() <= STITCH => nx,
             (Some(pos), _) => pos,
             (None, Some(nx)) => nx,
-            (None, None) => base,
+            (None, None) => first,
         };
         if pos - base > AHEAD_LIMIT {
             self.next = None;
             return;
         }
         self.next = Some(pos + frames);
-        let skip = (base - pos).clamp(0, frames);
+        let skip = (first - pos).clamp(0, frames);
         if skip == frames {
             return;
         }
@@ -373,7 +380,7 @@ impl AudioCapture {
             mic_level: MicLevel::default(),
             hurried: false,
         };
-        a.set_enabled(system_sound, microphone);
+        a.set_enabled_at(system_sound, microphone, epoch);
         a
     }
 
@@ -405,11 +412,14 @@ impl AudioCapture {
     }
 
     pub(crate) fn set_enabled_at(&mut self, system_sound: bool, microphone: bool, at: Ticks) {
+        let first = self.frame_of(at);
         let open_both =
             system_sound && !self.lanes[0].wanted && microphone && !self.lanes[1].wanted;
         if open_both {
-            self.lanes[0].wanted = true;
-            self.lanes[1].wanted = true;
+            for lane in &mut self.lanes {
+                lane.wanted = true;
+                lane.enabled_from = first;
+            }
             let (sys, mic) = self.endpoints.open_pair();
             let now = self.endpoints.now();
             let _ = self.lanes[0].install(sys, now);
@@ -422,6 +432,7 @@ impl AudioCapture {
                 }
                 lane.wanted = want;
                 if want {
+                    lane.enabled_from = first;
                     let _ = lane.open(self.endpoints.as_mut());
                 } else {
                     self.mute(i, at);
@@ -1815,6 +1826,71 @@ mod tests {
         assert!(samples[960..1440].iter().all(|&x| x == 0.5));
         assert!(samples[1440..2880].iter().all(|&x| x == 0.0));
         assert!(samples[2880..].iter().all(|&x| x == 0.125));
+    }
+
+    #[test]
+    fn an_unknown_first_time_after_unmute_cannot_replace_earlier_audio() {
+        let (mut a, script) = working_sources(false, true);
+        send_mic(&script, packet(0, 960, 0.25));
+        assert!(a.read(0).is_empty());
+        script.clock.store(at(1440), Ordering::SeqCst);
+        a.set_enabled_at(false, false, at(720));
+        a.set_enabled(false, true);
+        let mut first = packet(1440, 480, 0.5);
+        first.time = None;
+        send_mic(&script, first);
+        let samples = read_at(&mut a, &script, at(1920));
+        assert_eq!(samples.len(), 3840);
+        assert!(
+            samples[..1440].iter().all(|&x| x == 0.25),
+            "overwrote the end of the word"
+        );
+        assert!(
+            samples[1440..2880].iter().all(|&x| x == 0.0),
+            "muted part has sound"
+        );
+        assert!(
+            samples[2880..].iter().all(|&x| x == 0.5),
+            "unmuted part has no sound"
+        );
+    }
+
+    #[test]
+    fn opening_both_sources_preserves_the_muted_span() {
+        let (mut a, script) = working_sources(false, false);
+        script.clock.store(at(1440), Ordering::SeqCst);
+        a.set_enabled(true, true);
+        // Packet 1 spans the click. Packet 2 has the timestamp-error flag.
+        send_mic(&script, packet(1200, 480, 0.5));
+        let mut sound = packet(1440, 480, 0.25);
+        sound.time = None;
+        script.feed.lock().unwrap().push_back(sound);
+        let samples = read_at(&mut a, &script, at(1920));
+        assert_eq!(samples.len(), 3840);
+        assert!(
+            samples[..2880].iter().all(|&x| x == 0.),
+            "the muted part has sound"
+        );
+        assert!(samples[2880..3360].iter().all(|&x| x == 0.75));
+        assert!(samples[3360..].iter().all(|&x| x == 0.25));
+    }
+
+    #[test]
+    fn a_stale_packet_cannot_shift_the_next_one_across_unmute() {
+        for timed in [true, false] {
+            let (mut a, script) = working_sources(false, false);
+            script.clock.store(at(1440), Ordering::SeqCst);
+            a.set_enabled(false, true);
+            send_mic(&script, packet(960, 240, 1.0));
+            let mut first = packet(1440, 480, 0.25);
+            if !timed {
+                first.time = None;
+            }
+            send_mic(&script, first);
+            let samples = read_at(&mut a, &script, at(1920));
+            assert!(samples[..2880].iter().all(|&x| x == 0.0));
+            assert_eq!(samples[2880..], [0.25; 960]);
+        }
     }
 
     #[test]

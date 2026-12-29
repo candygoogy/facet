@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! harness e2e    --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder>
-//!                [--unfocused] [--only zones|pointer]
+//!                [--unfocused] [--only zones|pointer|window|file]
 //! harness bench  --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder> --out <file>
 //!                [--runs 100] [--idle-minutes 60] [--tool snip|snipping-tool] [--unfocused]
 //!                [--gap-seconds N] [--region full]
@@ -59,6 +59,7 @@
 
 mod bench_action;
 mod demo;
+mod file;
 mod memory;
 mod pointer;
 mod rec_test;
@@ -69,6 +70,7 @@ mod split;
 mod startup;
 mod text;
 mod wait;
+mod window;
 mod zones;
 
 use std::io::{BufReader, Write};
@@ -372,8 +374,10 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
                 _ => return Err("--tool takes snip or snipping-tool".to_owned()),
             },
             "--only" => {
-                if args.command == "e2e" && !matches!(value.as_str(), "zones" | "pointer") {
-                    return Err("e2e takes --only zones or --only pointer".to_owned());
+                if args.command == "e2e"
+                    && !matches!(value.as_str(), "zones" | "pointer" | "window" | "file")
+                {
+                    return Err("e2e takes --only zones, pointer, window or file".to_owned());
                 }
                 args.only = value
                     .split(',')
@@ -715,22 +719,38 @@ impl Ctx {
     /// foreground window's thread, and a click on the focus window (only when that window
     /// is the one under its centre, so the click reaches nothing else). Errs when the focus
     /// window is not in front by then.
-    fn hold_foreground(&self) -> Result<isize, String> {
-        let class = if self.unfocused {
-            "snip-e2e-pattern"
-        } else {
-            PATTERN_FOCUS_CLASS
-        };
-        let focus = sys::windows_of(self.pattern_pid.get(), class)
-            .into_iter()
-            .find(|&h| sys::is_visible(h))
-            .ok_or_else(|| format!("the pattern window {class} is missing"))?;
-        // The shell's full-screen state can lag a foreground change.
+    /// Before every trigger targeting a specific pattern window `target` (such as
+    /// `pattern --window-target`'s framed window): same safety checks as
+    /// [`Ctx::ready_to_trigger`], keeping `target` in the foreground.
+    fn ready_to_trigger_window(&self, target: isize) -> Result<isize, String> {
+        if self.halt.is_set() {
+            return Err(self.halt.why());
+        }
+        self.stop_on_foreign_core()?;
+        self.hold_foreground_window(target, false)?;
+        if !sys::nudge_mouse() {
+            eprintln!("harness: the mouse nudge was not seen; the pointer may stay suppressed");
+        }
+        self.pattern_shown()?;
+        if sys::foreground_window() != target {
+            return Err(format!(
+                "the pattern target lost the foreground before the key ({}); no key was pressed",
+                foreground_owner()
+            ));
+        }
+        Ok(target)
+    }
+
+    fn hold_foreground_window(
+        &self,
+        focus: isize,
+        full_screen_shell: bool,
+    ) -> Result<isize, String> {
         let ready = || {
-            sys::foreground_window() == focus && (!self.unfocused || snip_win::is_full_screen_app())
+            sys::foreground_window() == focus
+                && (!full_screen_shell || snip_win::is_full_screen_app())
         };
-        // Only the small focus window is a safe click target (e.g. with --menu).
-        let attempts = if self.unfocused { 2 } else { 3 };
+        let attempts = if full_screen_shell { 2 } else { 3 };
         let start = Instant::now();
         for attempt in 0.. {
             if ready() {
@@ -751,11 +771,30 @@ impl Ctx {
             sys::wait_for(FOREGROUND_TRY, ready);
         }
         Err(format!(
-            "{class} did not come in front within {:.1} s ({}); no key was \
-             pressed",
+            "target window did not come in front within {:.1} s ({}); no key was pressed",
             FOREGROUND_LIMIT.as_secs_f64(),
             foreground_owner()
         ))
+    }
+
+    fn hold_foreground(&self) -> Result<isize, String> {
+        let class = if self.unfocused {
+            "snip-e2e-pattern"
+        } else {
+            PATTERN_FOCUS_CLASS
+        };
+        let focus = sys::windows_of(self.pattern_pid.get(), class)
+            .into_iter()
+            .find(|&h| sys::is_visible(h))
+            .ok_or_else(|| format!("the pattern window {class} is missing"))?;
+        self.hold_foreground_window(focus, self.unfocused)
+            .map_err(|_| {
+                format!(
+                    "{class} did not come in front within {:.1} s ({}); no key was pressed",
+                    FOREGROUND_LIMIT.as_secs_f64(),
+                    foreground_owner()
+                )
+            })
     }
 
     /// A click on the middle of the pattern's focus window, the pointer put back after it;
@@ -875,6 +914,34 @@ fn line(a: (i32, i32), b: (i32, i32)) -> Vec<(i32, i32)> {
 
 fn click(x: i32, y: i32) -> Result<(), String> {
     drag(&[(x, y)])
+}
+
+/// Clicks `(x, y)` while holding Left Shift (for Shift+click on Copy), always releasing
+/// Shift afterwards.
+fn click_shift(x: i32, y: i32) -> Result<(), String> {
+    if !sys::shift(true) {
+        return Err("could not hold Shift".to_owned());
+    }
+    std::thread::sleep(sys::DEFAULT_PREFIX_LEAD);
+    let res = click(x, y);
+    let _ = sys::shift(false);
+    res
+}
+
+/// Right-clicks `(x, y)` on a window that handles `WM_RBUTTONUP` without mouse capture (the
+/// editor's context menu).
+fn right_click(x: i32, y: i32) -> Result<(), String> {
+    sys::move_to(x, y);
+    std::thread::sleep(FRAME);
+    sys::right_button(true);
+    let pressed = wait::until(wait::LIMIT, "the right press seen by Windows", || {
+        sys::right_button_held()
+    });
+    sys::right_button(false);
+    pressed?;
+    wait::until(wait::LIMIT, "the right release seen by Windows", || {
+        !sys::right_button_held()
+    })
 }
 
 // ---------- Checks ----------
@@ -1167,15 +1234,36 @@ fn e2e_cases(ctx: Ctx, snip: Proc, only: Option<&str>) -> Result<bool, String> {
             ctx.check_after_failure();
         }
     };
-    if only != Some("pointer") {
-        zones::run(&ctx, snip.pid(), &mut report)?;
-    }
-    if only != Some("zones") {
-        pointer::run(&ctx, snip.pid(), &mut report);
-    }
-    if only.is_some() {
-        ctx.stop_snip(snip);
-        return Ok(all_passed);
+    match only {
+        Some("zones") => {
+            zones::run(&ctx, snip.pid(), &mut report)?;
+            ctx.stop_snip(snip);
+            return Ok(all_passed);
+        }
+        Some("pointer") => {
+            pointer::run(&ctx, snip.pid(), &mut report);
+            ctx.stop_snip(snip);
+            return Ok(all_passed);
+        }
+        Some("window") => {
+            window::run(&ctx, snip.pid(), &mut report);
+            ctx.stop_snip(snip);
+            return Ok(all_passed);
+        }
+        Some("file") => {
+            file::run(&ctx, snip.pid(), &mut report);
+            ctx.stop_snip(snip);
+            return Ok(all_passed);
+        }
+        Some(_) => unreachable!(),
+        None => {
+            zones::run(&ctx, snip.pid(), &mut report)?;
+            pointer::run(&ctx, snip.pid(), &mut report);
+            if !ctx.unfocused {
+                window::run(&ctx, snip.pid(), &mut report);
+                file::run(&ctx, snip.pid(), &mut report);
+            }
+        }
     }
     ctx.write_settings("rectangle", false)?;
     let pattern = ctx.start_pattern(&[])?;
@@ -3504,6 +3592,28 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn e2e_accepts_window_and_file_only_groups() {
+        let base = ["e2e", "--snip", "f.exe", "--pattern", "p.exe", "--dir", "d"];
+        for group in ["zones", "pointer", "window", "file"] {
+            let parsed = parse_args_from(
+                base.iter()
+                    .chain(&["--only", group])
+                    .map(|s| (*s).to_owned()),
+            )
+            .unwrap();
+            assert_eq!(parsed.only, [group]);
+        }
+        assert!(
+            parse_args_from(
+                base.iter()
+                    .chain(&["--only", "unknown"])
+                    .map(|s| (*s).to_owned()),
+            )
+            .is_err()
+        );
     }
 
     #[test]
