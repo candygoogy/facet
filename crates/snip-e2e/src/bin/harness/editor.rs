@@ -283,9 +283,7 @@ pub(super) fn confirm_save_as_dialog(pid: u32, owner: isize, dest: &Path) -> Res
         }
         let actual = sys::window_text_long(edit);
         if actual != dest_str {
-            return Err(format!(
-                "Save as box holds {actual:?}, expected {dest_str:?}"
-            ));
+            return Err(format!("Save as did not accept the path {dest_str:?}"));
         }
         let btn_rect = rect_of(sys::window_rect(btn).ok_or("Save button has no rect")?);
         let (bx, by) = centre_of(btn_rect);

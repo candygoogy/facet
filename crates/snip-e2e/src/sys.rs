@@ -60,8 +60,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_MESSAGE, HWND_TOPMOST, IsWindowVisible, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SetCursorPos, SetForegroundWindow,
-    SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_NULL, WM_SETTEXT,
-    WindowFromPoint,
+    SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_GETTEXT, WM_NULL,
+    WM_SETTEXT, WindowFromPoint,
 };
 use windows::core::{BOOL, PWSTR, w};
 
@@ -669,13 +669,28 @@ pub fn window_owner(hwnd: isize) -> isize {
         .unwrap_or(0)
 }
 
-/// The text of a window or child control (up to 1024 UTF-16 code units, enough for full
-/// paths in a Save as dialog's File name box).
+/// Read a control in the process under test. GetWindowTextW cannot read another
+/// process's edit box, even when it contains a suggested Save as file name.
 pub fn window_text_long(hwnd: isize) -> String {
     let mut text = [0u16; 1024];
-    // SAFETY: the buffer is a live local; its length is passed with it.
-    let n = unsafe { GetWindowTextW(HWND(hwnd as *mut _), &mut text) };
-    String::from_utf16_lossy(text.get(..usize::try_from(n).unwrap_or(0)).unwrap_or(&[]))
+    let mut n = 0usize;
+    // SAFETY: Windows marshals WM_GETTEXT across processes. The writable buffer
+    // and result live through the synchronous call. The capacity includes the NUL.
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            HWND(hwnd as *mut _),
+            WM_GETTEXT,
+            WPARAM(text.len()),
+            LPARAM(text.as_mut_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            2000,
+            Some(&raw mut n),
+        )
+    };
+    if sent.0 == 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(text.get(..n).unwrap_or_default())
 }
 
 /// Sets the text of a control (`WM_SETTEXT`), waiting up to 2 s. True when accepted.
@@ -1839,13 +1854,12 @@ mod tests {
         assert!(!is_handle_format(13) && !is_handle_format(8) && !is_handle_format(0xC001));
     }
 
-    #[test]
-    fn ping_and_text_helpers_work_on_a_message_only_window() {
-        // SAFETY: message-only window of a system class, destroyed before returning.
-        let hwnd = unsafe {
+    fn message_only_window(class: windows::core::PCWSTR) -> HWND {
+        // SAFETY: a system class, no visible window. The caller destroys it on this thread.
+        unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
-                w!("STATIC"),
+                class,
                 None,
                 WINDOW_STYLE(0),
                 0,
@@ -1858,7 +1872,55 @@ mod tests {
                 None,
             )
         }
-        .expect("create message-only STATIC window");
+        .expect("create a message-only window")
+    }
+
+    #[test]
+    fn reads_a_save_name_from_another_process() {
+        const EDIT: &str = "SNIP_E2E_TEST_EDIT";
+        const SAMPLE: &str = r"D:\test\saves\écran-桜.png";
+        if let Ok(handle) = std::env::var(EDIT) {
+            assert!(
+                window_text_long(handle.parse().unwrap()) == SAMPLE,
+                "wrong file name"
+            );
+            println!("edit read back");
+            return;
+        }
+
+        // A same-process test also passes with GetWindowTextW. Let a second
+        // instance of this test read the edit, as the harness does for Facet.
+        let hwnd = message_only_window(w!("EDIT"));
+        let raw = hwnd.0 as isize;
+        assert!(set_window_text(raw, SAMPLE));
+        let mut reader = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sys::tests::reads_a_save_name_from_another_process",
+                "--nocapture",
+            ])
+            .env(EDIT, raw.to_string())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let finished = wait_for(Duration::from_secs(10), || {
+            // SAFETY: the peek dispatches sent messages to our own edit control.
+            let _ = unsafe { PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE) };
+            reader.try_wait().unwrap().is_some()
+        });
+        if !finished {
+            let _ = reader.kill();
+        }
+        let out = reader.wait_with_output().unwrap();
+        // SAFETY: created above.
+        let _ = unsafe { DestroyWindow(hwnd) };
+        assert!(finished && out.status.success(), "edit reader failed");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("edit read back"));
+    }
+
+    #[test]
+    fn ping_and_text_helpers_work_on_a_message_only_window() {
+        let hwnd = message_only_window(w!("STATIC"));
         let raw = hwnd.0 as isize;
         let clock = Qpc::new();
         let ms = ping_window(raw, 1000, &clock).expect("ping answers on live window");
