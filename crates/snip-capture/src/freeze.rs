@@ -275,6 +275,22 @@ impl FrozenMonitor {
             Ok(parts) => parts,
             Err(fit) => return fit,
         };
+        // A driver animation frame can be larger than the shape used to
+        // estimate the patch. Redrawing over ink outside it can undo an XOR
+        // pointer. Each possible position gets a complete patch, never tiles.
+        if let Clean::Pending {
+            snapshot: Some(image),
+            ..
+        } = &self.clean
+            && let Some(ink) = image.bounds().intersect(&self.bounds)
+            && !parts.iter().any(|r| {
+                r.translate(self.bounds.left, self.bounds.top)
+                    .intersect(&ink)
+                    == Some(ink)
+            })
+        {
+            return CleanFit::Kept("pointer extends outside the clean patch");
+        }
         match copy_parts(gpu.context, &self.texture, clean, &parts) {
             Ok(()) => CleanFit::Pointer(parts),
             Err(why) => CleanFit::Whole(why),

@@ -503,6 +503,24 @@ fn a_moved_embedded_pointer_uses_the_snapshot_for_preview_and_immediate_output()
 }
 
 #[test]
+fn an_incomplete_patch_cannot_invert_the_tip_of_the_pointer_twice() {
+    let bounds = rect(-16, -24, 80, 56);
+    let mark = rect(-4, 5, 12, 21);
+    let mut local = mark.translate(-bounds.left, -bounds.top);
+    local.right -= 1;
+    let shown = picture(bounds, Some(mark));
+    let mut f = frozen(&[bounds], std::slice::from_ref(&shown));
+    f.clean_later_over(0, picture(bounds, None), None, local)
+        .unwrap();
+    include(&mut f, cursor(mark));
+    f.settle();
+    let actual = read_region(&f, &Region::Rect(mark)).unwrap();
+    let tip = picture(mark, Some(mark));
+    assert_eq!(actual, tip);
+    assert!(matches!(f.notes()[0].clean_fit(), Some(CleanFit::Kept(_))));
+}
+
+#[test]
 fn missing_or_rejected_background_keeps_the_embedded_frame_for_all_reads() {
     let bounds = rect(-16, -24, 80, 56);
     let mark = rect(-4, 5, 12, 21);
