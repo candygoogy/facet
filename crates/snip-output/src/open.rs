@@ -801,7 +801,7 @@ fn decode_open_file_with_wic(
             .CreateDecoderFromFileHandle(handle, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
             .map_err(|_| OpenError::Broken)?;
         verify_decoder_container(&decoder, expected)?;
-        decode_frame(&factory, &decoder, extra, openable_size)
+        decode_frame(&factory, &decoder, expected, extra, openable_size)
     }
 }
 
@@ -827,7 +827,7 @@ fn decode_bytes_with_wic(
             .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
             .map_err(|_| OpenError::Broken)?;
         verify_decoder_container(&decoder, expected)?;
-        decode_frame(&factory, &decoder, extra, fits)
+        decode_frame(&factory, &decoder, expected, extra, fits)
     }
 }
 
@@ -878,6 +878,7 @@ unsafe fn verify_decoder_container(
 unsafe fn decode_frame(
     factory: &IWICImagingFactory,
     decoder: &IWICBitmapDecoder,
+    kind: PictureKind,
     extra: &ExtraMetadata,
     fits: fn(u32, u32) -> bool,
 ) -> Result<Bitmap, OpenError> {
@@ -914,7 +915,7 @@ unsafe fn decode_frame(
             // A failed read still has the usual WIC rotator below.
             if (transform == WICBitmapTransformRotate180
                 || transform == WICBitmapTransformFlipVertical)
-                && let Ok(mut bitmap) = read_pixels(&source, fits)
+                && let Ok(mut bitmap) = read_pixels(&source, fits, None)
             {
                 let pixels = bitmap.bgra.as_chunks_mut::<4>().0;
                 if transform == WICBitmapTransformRotate180 {
@@ -965,7 +966,8 @@ unsafe fn decode_frame(
             source = rotator.cast().map_err(|_| OpenError::Broken)?;
         }
 
-        read_pixels(&source, fits)
+        let upright = transform.is_none_or(|t| t == WICBitmapTransformRotate0);
+        read_pixels(&source, fits, upright.then_some(kind))
     }
 }
 
@@ -1071,11 +1073,12 @@ fn turn_rows(out: &mut Bitmap, strip: &[u8], mut y: usize, orientation: u16) {
     }
 }
 
-/// Read all converted rows in one call. The caller holds COM and a
+/// Read all converted rows in order. The caller holds COM and a
 /// valid WIC source with four bytes per pixel.
 unsafe fn read_pixels(
     source: &IWICBitmapSource,
     fits: fn(u32, u32) -> bool,
+    upright: Option<PictureKind>,
 ) -> Result<Bitmap, OpenError> {
     // SAFETY: the source is live. Check the dimensions before allocating
     // and supply a whole bitmap with the stride of its premultiplied rows.
@@ -1087,12 +1090,106 @@ unsafe fn read_pixels(
         check_size((out_w, out_h), fits)?;
 
         let stride = out_w.checked_mul(4).ok_or(OpenError::Broken)?;
+        let bytes = u64::from(stride) * u64::from(out_h);
+        let large = match upright {
+            Some(PictureKind::Jpg) => bytes >= READ_AHEAD_BYTES,
+            Some(PictureKind::Png) => bytes >= 4 * READ_AHEAD_BYTES,
+            _ => false,
+        };
+        if large
+            && out_h >= 32
+            && let Some(bitmap) = read_ahead(source, out_w, out_h, stride)
+        {
+            return Ok(bitmap);
+        }
         let mut bitmap = try_alloc_bitmap(out_w, out_h)?;
         source
             .CopyPixels(std::ptr::null(), stride, &mut bitmap.bgra)
             .map_err(|e| map_wic_error(e, out_w, out_h))?;
         Ok(bitmap)
     }
+}
+
+/// On a tall upright picture, reading these first rows overlaps most of
+/// the first writes to the output pages. Small pictures keep a single read.
+const READ_AHEAD_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The source is already converted to premultiplied BGRA, with size and
+/// stride checked by read_pixels. Only the calling thread uses WIC. On any
+/// failure let it try its normal whole-frame read into a fresh buffer.
+unsafe fn read_ahead(source: &IWICBitmapSource, w: u32, h: u32, stride: u32) -> Option<Bitmap> {
+    use windows::Win32::Graphics::Imaging::WICRect;
+
+    let len = (stride as usize).checked_mul(h as usize)?;
+    let mut bgra = Vec::<u8>::new();
+    bgra.try_reserve_exact(len).ok()?;
+    // Keep the boundary between complete JPEG blocks, including chroma.
+    let rows = (h / 16).next_multiple_of(16);
+    let at = rows as usize * stride as usize;
+    let (front, remaining) = bgra.spare_capacity_mut()[..len].split_at_mut(at);
+    let first = zero_pages(front);
+    std::thread::scope(|scope| {
+        let job = std::thread::Builder::new()
+            .name("snip-open-pages".into())
+            .spawn_scoped(scope, move || {
+                zero_pages(remaining);
+            })
+            .ok()?;
+        let area = WICRect {
+            X: 0,
+            Y: 0,
+            Width: w as i32,
+            Height: rows as i32,
+        };
+        // SAFETY: the initialized prefix covers exactly the first complete
+        // rows of the source. Its storage is disjoint from the worker's.
+        let result = unsafe { source.CopyPixels(&area, stride, first) };
+        job.join().ok()?;
+        result.ok()
+    })?;
+    // SAFETY: zero_pages initialized both disjoint slices covering len
+    // bytes and the worker finished. WIC has filled the first rows.
+    unsafe { bgra.set_len(len) };
+    let area = WICRect {
+        X: 0,
+        Y: rows as i32,
+        Width: w as i32,
+        Height: (h - rows) as i32,
+    };
+    // SAFETY: remaining full rows of the same source, same checked stride.
+    unsafe { source.CopyPixels(&area, stride, &mut bgra[at..]) }.ok()?;
+    Some(Bitmap {
+        size: Size { w, h },
+        bgra,
+    })
+}
+
+/// First touches of a large output picture are expensive on one thread.
+/// Finish every page here if a helper fails or leaves any work untaken.
+fn zero_pages(pages: &mut [std::mem::MaybeUninit<u8>]) -> &mut [u8] {
+    use std::mem::MaybeUninit;
+    let chunk = (pages.len() / 12).max(1);
+    let count = pages.len().div_ceil(chunk);
+    let work = std::sync::Mutex::new(pages.chunks_mut(chunk));
+    let done = snip_win::split_background(count, &|_| {
+        // Release the lock before touching any pages.
+        let part = work
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .next();
+        if let Some(part) = part {
+            part.fill(MaybeUninit::new(0));
+        }
+    });
+    let all = work
+        .into_inner()
+        .is_ok_and(|remaining| remaining.len() == 0);
+    if !done || !all {
+        pages.fill(MaybeUninit::new(0));
+    }
+    // SAFETY: every disjoint chunk was taken and fully initialized
+    // without a panic, or the serial fill covered the entire slice.
+    unsafe { pages.assume_init_mut() }
 }
 
 /// Keep small pictures and all metadata reads off the helper pool.
@@ -1107,33 +1204,12 @@ fn try_zeroed_vec(len: usize) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     buf.try_reserve_exact(len).ok()?;
     if len >= PARALLEL_ZERO_BYTES {
-        // First touches of a large output picture are expensive on one
-        // thread. Keep metadata reads and small pictures on their caller.
-        let chunk = len / 12;
-        let work = std::sync::Mutex::new(buf.spare_capacity_mut()[..len].chunks_mut(chunk));
-        let done = snip_win::split_background(len.div_ceil(chunk), &|_| {
-            // Release the lock before touching any pages.
-            let part = work
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .next();
-            if let Some(part) = part {
-                part.fill(std::mem::MaybeUninit::new(0));
-            }
-        });
-        if done
-            && work
-                .into_inner()
-                .is_ok_and(|remaining| remaining.len() == 0)
-        {
-            // SAFETY: the work covered exactly len bytes of reserved storage.
-            // Every disjoint chunk was taken and its task finished without a
-            // panic, so all of those bytes now contain zero.
-            unsafe { buf.set_len(len) };
-            return Some(buf);
-        }
+        zero_pages(&mut buf.spare_capacity_mut()[..len]);
+        // SAFETY: zero_pages initialized exactly len bytes of reserved storage.
+        unsafe { buf.set_len(len) };
+    } else {
+        buf.resize(len, 0);
     }
-    buf.resize(len, 0);
     Some(buf)
 }
 
@@ -1398,6 +1474,55 @@ mod tests {
         out.extend_from_slice(&tiff);
         out.extend_from_slice(&jpg[2..]);
         out
+    }
+
+    #[test]
+    fn two_reads_keep_the_boundary_and_the_last_partial_row_group() {
+        let size = Size { w: 137, h: 739 };
+        let mut picture = Bitmap::new(size);
+        for (i, p) in picture.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let a = if i % 23 == 0 { 53 } else { 255 };
+            *p = [(i as u8).min(a), (i >> 7) as u8 % a, a, a];
+        }
+        let _com = Com::init(COINIT_MULTITHREADED).unwrap();
+        for bytes in [encode_png(&picture), encode_jpg(&picture, 90)] {
+            // The input is below the threshold so this is a single read.
+            let expected = open_picture_bytes(&bytes).unwrap();
+            assert_eq!(expected.size, size);
+            // SAFETY: COM is initialized and the stream's buffer outlives
+            // the decoder. The input determines the checked size and stride.
+            let actual = unsafe {
+                let factory: IWICImagingFactory =
+                    CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
+                let stream = factory.CreateStream().unwrap();
+                stream.InitializeFromMemory(&bytes).unwrap();
+                let decoder = factory
+                    .CreateDecoderFromStream(
+                        &stream,
+                        std::ptr::null(),
+                        WICDecodeMetadataCacheOnDemand,
+                    )
+                    .unwrap();
+                let frame = decoder.GetFrame(0).unwrap();
+                let source: IWICBitmapSource = frame.cast().unwrap();
+                let converted =
+                    WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &source).unwrap();
+                read_ahead(&converted, size.w, size.h, size.w * 4).unwrap()
+            };
+            assert!(actual == expected);
+        }
+    }
+
+    #[test]
+    fn initializing_uneven_page_groups_stops_at_each_end() {
+        use std::mem::MaybeUninit;
+        for len in [0, 1, 11, 12, 13, 4095, 65_543] {
+            let mut storage = vec![MaybeUninit::new(42u8); len + 2];
+            assert!(zero_pages(&mut storage[1..len + 1]).iter().all(|v| *v == 0));
+            // SAFETY: every byte was initialized before the call.
+            let all = unsafe { storage.assume_init_ref() };
+            assert_eq!((all[0], all[len + 1]), (42, 42));
+        }
     }
 
     #[test]
