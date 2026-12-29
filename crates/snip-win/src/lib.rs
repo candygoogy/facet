@@ -127,7 +127,7 @@ pub use instance::{
     InstanceGuard, Launch, end_instance, forward_to_running, single_instance, try_claim_instance,
     wait_for_instance_free,
 };
-pub use journal::{Journal, RegistryStore, Store, TestRegistryStore};
+pub use journal::{Journal, RegistryStore, RegistryType, Store, TestRegistryStore};
 pub use keys::{
     DUMMY_VK, Decision, HookEvent, HotKeys, KeyCapture, KeyEvent, KeyMachine, KeyRouting,
     KeyboardHook, OverlayKey, Trigger, Watchdog, remove_keyboard_hooks,
