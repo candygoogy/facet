@@ -45,9 +45,8 @@ use windows::Win32::Media::MediaFoundation::{
     MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
     MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
-    MF_SOURCE_READERF_ERROR, MF2DBuffer_LockFlags_Read, MFCreateMediaType,
-    MFCreateSourceReaderFromURL, MFMediaType_Video, MFSampleExtension_CleanPoint,
-    MFVideoFormat_H264, MFVideoFormat_NV12,
+    MF_SOURCE_READERF_ERROR, MF2DBuffer_LockFlags_Read, MFCreateMediaType, MFMediaType_Video,
+    MFSampleExtension_CleanPoint, MFVideoFormat_H264, MFVideoFormat_NV12,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Variant::VT_I8;
@@ -56,6 +55,7 @@ use windows::core::{GUID, HSTRING, Interface};
 use crate::device::{GraphicsDevice, MediaError, dev_err};
 use crate::encoder::{MfRuntime, attributes, mf};
 use crate::keyframes::KeyFrames;
+use crate::media_file;
 use crate::remux::{reserve_temporary, temporary_path};
 use crate::timeline::{
     FALLBACK_FPS, GIF_DEFAULT_QUALITY, GIF_DEFAULT_WIDTH, GIF_MAX_SECONDS, GifQuality, Ticks,
@@ -784,7 +784,7 @@ fn stored_pictures(
     let url = HSTRING::from(path.as_os_str());
     // SAFETY: plain Media Foundation calls on a reader this function owns.
     let reader = unsafe {
-        let reader = MFCreateSourceReaderFromURL(&url, None)
+        let reader = media_file::reader(&url, None)
             .map_err(|e| MediaError::Disk(format!("{}: {e}", path.display())))?;
         reader
             .SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
@@ -1259,7 +1259,7 @@ impl Video {
                 a.SetUINT32(&MF_LOW_LATENCY, 1)
                     .map_err(mf("MF_LOW_LATENCY"))?;
             }
-            let reader = MFCreateSourceReaderFromURL(&url, &a)
+            let reader = media_file::reader(&url, Some(&a))
                 .map_err(|e| MediaError::Disk(format!("{}: {e}", path.display())))?;
             reader
                 .SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
