@@ -30,6 +30,8 @@ pub enum LayoutError {
     Overlap(MonitorId, MonitorId),
     /// A monitor's scale is outside 100..=500 percent.
     BadScale(MonitorId),
+    /// A monitor's rectangle is empty (`right <= left` or `bottom <= top`).
+    EmptyMonitor(MonitorId),
 }
 
 impl fmt::Display for LayoutError {
@@ -40,6 +42,7 @@ impl fmt::Display for LayoutError {
             LayoutError::BadScale(m) => {
                 write!(f, "monitor {} has a scale outside 100 to 500 percent", m.0)
             }
+            LayoutError::EmptyMonitor(m) => write!(f, "monitor {} has empty bounds", m.0),
         }
     }
 }
@@ -64,6 +67,9 @@ impl Layout {
         }
         if let Some(m) = monitors.iter().find(|m| !SCALES.contains(&m.scale_percent)) {
             return Err(LayoutError::BadScale(m.id));
+        }
+        if let Some(m) = monitors.iter().find(|m| m.bounds.is_empty()) {
+            return Err(LayoutError::EmptyMonitor(m.id));
         }
         for (i, a) in monitors.iter().enumerate() {
             if let Some(b) = monitors[i + 1..]
@@ -135,10 +141,10 @@ impl Layout {
 }
 
 /// Squared distance from `p` to the nearest pixel of `r`; 0 inside.
-fn edge_distance(r: &Rect, p: Point) -> i64 {
-    let axis = |v: i32, start: i32, end: i32| {
+fn edge_distance(r: &Rect, p: Point) -> u128 {
+    let axis = |v: i32, start: i32, end: i32| -> u128 {
         let (v, first, last) = (i64::from(v), i64::from(start), i64::from(end) - 1);
-        (first - v).max(v - last).max(0)
+        (first - v).max(v - last).max(0) as u128
     };
     let dx = axis(p.x, r.left, r.right);
     let dy = axis(p.y, r.top, r.bottom);
