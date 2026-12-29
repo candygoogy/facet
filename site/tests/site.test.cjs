@@ -655,6 +655,12 @@ for (const engine of [chromium,webkit]) {
     await page.goto(file('index.html'));
     await page.evaluate(() => document.fonts.ready);
     await page.waitForFunction(() => document.querySelector('#copied').offsetTop > 0);
+    // A replaced style block loads its font again. Until then the page uses the
+    // fallback font, which can make the text a pixel shorter.
+    const fonts = () => page.evaluate(async () => {
+      document.body.getBoundingClientRect();
+      await document.fonts.ready;
+    });
     // Headless browsers have no toolbar. Hold the small and large heights fixed
     // while the actual viewport (and therefore dvh) grows and shrinks.
     await page.evaluate(() => {
@@ -662,6 +668,7 @@ for (const engine of [chromium,webkit]) {
       style.textContent = style.textContent.replace(/([\d.]+)([sl])vh/g,
         (_,n,unit) => n * (unit === 's' ? 672 : 782) / 100 + 'px');
     });
+    await fonts();
     const measure = () => page.evaluate(() => {
       const box = selector => document.querySelector(selector).getBoundingClientRect();
       return {
@@ -707,6 +714,7 @@ for (const engine of [chromium,webkit]) {
       const style = document.querySelector('style');
       style.textContent = style.textContent.replaceAll('100dvh','672px');
     });
+    await fonts();
     for (const height of [727,782,727]) {
       await page.setViewportSize({width:384,height});
       assert.deepEqual(await measure(),pinned);
