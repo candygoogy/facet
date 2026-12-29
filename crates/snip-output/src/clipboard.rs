@@ -83,7 +83,8 @@ impl ClipTicket {
         Self::at_sequence(clipboard_number())
     }
 
-    fn at_sequence(sequence: u32) -> ClipTicket {
+    /// Reserve a copy at the sequence read when its action was requested.
+    pub fn at_sequence(sequence: u32) -> ClipTicket {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         ClipTicket {
             sequence,
