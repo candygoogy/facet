@@ -360,6 +360,20 @@ fn cancel_leaves_no_file() {
     assert!(matches!(r, Err(MediaError::Cancelled)), "{r:?}");
     assert!(!out.0.exists());
     assert!(out.temporaries().is_empty(), "{:?}", out.temporaries());
+    // At 12 fps the reader advances through five source pictures for a pick.
+    // Cancel during that work, before the next pick changes the percentage.
+    let last = std::cell::Cell::new(None);
+    let r = export_gif(
+        &clip.0,
+        Some(TrimRange { first: 0, last: 59 }),
+        opts(GifQuality::Low, 480),
+        &out.0,
+        |p| last.replace(Some(p)) != Some(p),
+    );
+    assert!(matches!(r, Err(MediaError::Cancelled)), "{r:?}");
+    assert!(!out.0.exists());
+    assert!(out.temporaries().is_empty(), "{:?}", out.temporaries());
+
     let r = estimate_gif_bytes(&clip.0, None, opts(GifQuality::High, 640), || true);
     assert!(matches!(r, Err(MediaError::Cancelled)), "{r:?}");
 }

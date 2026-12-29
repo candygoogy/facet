@@ -543,11 +543,22 @@ fn decode(
     let mut sent = 0usize;
     let mut frames = 0usize;
     for (k, (&pick, &delay)) in picks.iter().zip(delays).enumerate() {
-        if !progress(k as f32 / picks.len() as f32) {
+        let share = k as f32 / picks.len() as f32;
+        if !progress(share) {
             return Err(MediaError::Cancelled);
         }
         // The frame shown at `pick`: the last stored with a number at most `pick`.
+        let mut reads = 0;
         while let Some(p) = pending.take_if(|p| nearest_frame(p.time, fps) <= pick) {
+            // The first seek can land far behind the pick or fail altogether.
+            // Check Cancel while catching up without advancing the percentage.
+            reads += 1;
+            if reads == 4 {
+                if !progress(share) {
+                    return Err(MediaError::Cancelled);
+                }
+                reads = 0;
+            }
             shown = Some(p);
             pending = video.read()?;
             if let Some(p) = &pending {
