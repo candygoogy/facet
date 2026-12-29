@@ -46,6 +46,14 @@ pub fn pattern_pixel(x: u32, y: u32) -> [u8; 4] {
     ]
 }
 
+/// The covering corner window's pixel at `x`, `y` (`pattern.exe --window-target`): the
+/// bitwise inversion of [`pattern_pixel`]'s BGR channels, so every pixel differs from the
+/// pattern underneath while staying unique up to 4096 by 4096.
+pub fn pattern_cover_pixel(x: u32, y: u32) -> [u8; 4] {
+    let [b, g, r, _] = pattern_pixel(x, y);
+    [!b, !g, !r, 255]
+}
+
 /// The position a pattern pixel encodes (the inverse of [`pattern_pixel`] below 4096).
 pub fn pattern_position(bgra: [u8; 4]) -> (u32, u32) {
     let [b, g, r, _] = bgra.map(u32::from);
@@ -145,6 +153,38 @@ pub const PATTERN_READY_TITLE: &str = "snip-e2e-pattern ready";
 /// The class of `pattern.exe`'s small window that holds the foreground, so that no
 /// full-screen program is in front and snip's overlay opens focused, as in real use.
 pub const PATTERN_FOCUS_CLASS: &str = "snip-e2e-pattern-focus";
+
+/// The class of `pattern.exe --window-target`'s framed target window (with a menu bar and
+/// standard invisible resize borders, for Alt+PrtScn tests).
+pub const PATTERN_WINDOW_CLASS: &str = "snip-e2e-pattern-window";
+
+/// The class of `pattern.exe --window-target`'s owned corner window that covers one corner
+/// of the target window.
+pub const PATTERN_COVER_CLASS: &str = "snip-e2e-pattern-cover";
+
+/// `WM_APP + 3` to [`PATTERN_WINDOW_CLASS`]: sets the window layout state (`wParam` is one
+/// of the `WINDOW_STATE_*` constants) and flushes DWM. Returns 1 on success.
+pub const PATTERN_WINDOW_SET_STATE: u32 = 0x8000 + 3;
+
+/// `WM_APP + 4` to [`PATTERN_WINDOW_CLASS`]: sets display affinity (`wParam = 1` for
+/// `WDA_EXCLUDEFROMCAPTURE`, `0` for `WDA_NONE`) and flushes DWM. Returns 1 on success.
+pub const PATTERN_WINDOW_SET_AFFINITY: u32 = 0x8000 + 4;
+
+/// `WM_APP + 5` to [`PATTERN_WINDOW_CLASS`]: returns how many times its menu bar or menu
+/// loop was entered.
+pub const PATTERN_WINDOW_MENU_COUNT: u32 = 0x8000 + 5;
+
+/// `WM_APP + 6` to [`PATTERN_WINDOW_CLASS`]: resets the menu-entry counter to 0.
+pub const PATTERN_WINDOW_RESET_MENU: u32 = 0x8000 + 6;
+
+/// Target window restored at its default place, with the covering corner window shown.
+pub const WINDOW_STATE_NORMAL_COVER: usize = 0;
+/// Target window moved partly off the primary monitor's right and bottom edges; cover hidden.
+pub const WINDOW_STATE_OFFSCREEN: usize = 1;
+/// Target window maximised on the primary monitor; cover hidden.
+pub const WINDOW_STATE_MAXIMIZED: usize = 2;
+/// Target window restored at its default place; cover hidden.
+pub const WINDOW_STATE_NORMAL_PLAIN: usize = 3;
 
 /// A centred half-size rectangle for the pattern's child and keyboard selection.
 pub fn centred_half(parent: snip_geometry::Rect) -> snip_geometry::Rect {
@@ -308,6 +348,12 @@ mod tests {
         }
         for &(x, y) in &points {
             assert_eq!(pattern_position(pattern_pixel(x, y)), (x, y));
+            let base = pattern_pixel(x, y);
+            let cover = pattern_cover_pixel(x, y);
+            assert_eq!(cover[3], 255);
+            for c in 0..3 {
+                assert_ne!(cover[c], base[c], "channel {c} at ({x},{y})");
+            }
         }
     }
 

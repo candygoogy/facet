@@ -25,6 +25,7 @@ The first button on the bar switches between **Rectangle**, **Window**, **Full s
 | Key | What it does |
 |---|---|
 | Enter or Ctrl+C | Copies the selection |
+| Ctrl+Shift+C | Copies the selection as a PNG file, with drawings and redactions flattened (paste it into a folder with Ctrl+V). You can also hold Shift while clicking **Copy** |
 | Ctrl+S | Saves it under a name you choose |
 | Ctrl+T | Pins it to the screen |
 | Arrow keys | Move the pointer, or the selection once there is one, a pixel at a time |
@@ -87,7 +88,7 @@ With words selected, Ctrl+C copies those words. Otherwise it copies the picture,
 
 ## The editor
 
-Click the notification to open the capture in an editor window. It has the same tools, plus crop, zoom and a colour picker that copies a pixel's colour as HEX or RGB. While **Automatically copy changes** is on, each finished edit goes to the clipboard. The "…" menu can pin the picture, open your Screenshots folder and open Settings.
+Click the notification to open the capture in an editor window. It has the same tools, plus crop, zoom and a colour picker that copies a pixel's colour as HEX or RGB. While **Automatically copy changes** is on, each finished edit goes to the clipboard. Press Ctrl+Shift+C, or right-click the picture and choose **Copy as PNG file**, to copy the cropped and marked-up picture as a PNG file; later edits don't change that file. The "…" menu can pin the picture, open your Screenshots folder and open Settings.
 
 ### Open a picture
 
@@ -189,7 +190,7 @@ If setup was cut short, Facet's window and Settings say so and offer **Finish se
 
 ### Shortcuts
 
-Each of Facet's keys has its own switch under Settings > Shortcuts, and you can change the Win+Shift ones. You can also add an extra shortcut for screenshots and one for recordings. **PrtScn takes the whole screen at once** makes that key skip the capture screen.
+Each of Facet's keys has its own switch under Settings > Shortcuts, and you can change the Win+Shift ones. You can also add an extra shortcut for screenshots and one for recordings. **PrtScn takes the whole screen at once** makes plain PrtScn skip the capture screen. **Alt + PrtScn takes the active window**, on by default, captures the visible part of the front window straight to the clipboard (and your Screenshots folder when automatic save is on), with anything covering it visible and using your pointer, sound, notification and HDR settings. Turn it off to leave Alt+PrtScn to Windows.
 
 Turning off **Shortcuts** in the "…" menu pauses Facet's global shortcuts until you turn it on again, even across a restart. Ctrl+O and Ctrl+V still work in Facet's main window.
 
@@ -206,7 +207,7 @@ With permission, Facet checks GitHub at most once a day when you bring the main 
 1. Choose **Download** when Facet offers a new version. **Not now** hides the offer in the main window. You can still find it in Settings > About.
 2. Save any picture you can still open only from a notification. Those pictures go away when Facet quits.
 3. Choose **Install** when you're ready. Finish any capture, save or close unsaved pictures and close all pins. Stop recording and close the clip window. The update waits for you and for any saves to finish. You can choose **Cancel** while it waits.
-4. Facet closes, runs Setup silently and opens again with your settings.
+4. Facet closes, runs Setup silently and starts again with your settings. If you leave Facet's window open while it updates, Home opens again without taking focus and shows the new version; if you close it while the update waits, it stays closed.
 
 You can also run Setup yourself from the [latest release](https://github.com/candygoogy/facet/releases/latest), including after an interrupted update. If the installed version is 0.7.0 or later and Facet is still in use, Setup asks you to save or close pictures and pins, stop recording and try again. An open clip also counts. Earlier versions don't have this check.
 

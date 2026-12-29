@@ -81,9 +81,9 @@ To remove Facet, use **Installed apps** in Windows. Every Windows setting Facet 
 | Win+Shift+R | Opens the capture screen ready to record. During a recording, it stops it |
 | Win+Shift+T | Text extractor: drag over some text to copy it |
 | Win+Shift+C | Colour picker: click a pixel to copy its colour as HEX or RGB |
-| Alt+PrtScn | Windows copies the active window, as it always did. Facet adds a short message to confirm it |
+| Alt+PrtScn | Captures the active window at once, with no capture screen (copies, auto-saves if on, pointer and HDR settings). Off in Settings leaves it to Windows |
 
-On the capture screen, **Enter** or **Ctrl+C** copies the selection, **Ctrl+S** saves it and **Esc** closes the screen. [More capture keys](docs/guide.md#keys-on-the-capture-screen).
+On the capture screen, **Enter** or **Ctrl+C** copies the selection, **Ctrl+Shift+C** copies it as a PNG file (paste it into a folder with Ctrl+V), **Ctrl+S** saves it and **Esc** closes the screen. [More capture keys](docs/guide.md#keys-on-the-capture-screen).
 
 You can [change or pause shortcuts](docs/guide.md#shortcuts). Keys pressed over a window that runs as administrator don't reach Facet. The guide shows [how to make Win+Shift+S work there too](docs/guide.md#keys-over-administrator-windows). Facet also has [commands for scripts and launchers](docs/guide.md#command-line).
 

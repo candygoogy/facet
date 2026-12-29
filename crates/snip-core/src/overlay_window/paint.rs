@@ -666,35 +666,34 @@ impl State {
             if let Some(l) = &mut markup.lens {
                 l.dim = dim;
             }
-            let shared = shared_key.get_or_insert_with(|| {
-                frame_key_shared(
-                    selection, &s.bar, strip, &markup, focus, &motion, exiting, picking,
+            let mut key_for = |markup: &MarkupView<'_>, dim| {
+                let shared = shared_key.get_or_insert_with(|| {
+                    frame_key_shared(
+                        selection, &s.bar, strip, markup, focus, &motion, exiting, picking,
+                    )
+                });
+                frame_key_finish(
+                    shared,
+                    markup.lens.as_ref(),
+                    dim,
+                    markup.selection_on_marks,
+                    &motion.marks,
                 )
-            });
-            let mut key = frame_key_finish(
-                shared,
-                markup.lens.as_ref(),
-                dim,
-                selection_on_marks,
-                &motion.marks,
-            );
+            };
             let picture_due = !w.picture_shown;
             // At the exit the marks layer keeps its last frame (bars, selection, toolbar,
             // flyout) and the compositor fades it out: no frames of ours. Not
             // while the Text extractor's glow holds the windows: its "Text copied" toast
             // comes in at once over its bar, which fades out meanwhile ([`QUICK_LEAVE`]),
             // so they cross-fade instead of stacking.
-            let mut marks_due = if pictures_only {
-                false
-            } else if exiting && !held {
-                w.marks.presented.is_none()
-                    || (record_handoff
-                        && (w.selection_line.fallback_pending || w.marks.shown_key != Some(key)))
-            } else {
-                w.marks.presented.is_none()
-                    || w.selection_line.fallback_pending
-                    || w.marks.shown_key != Some(key)
-            };
+            let mut marks_key = next_marks_key(
+                pictures_only,
+                freeze_exit,
+                w.marks.presented.is_some(),
+                w.selection_line.fallback_pending,
+                w.marks.shown_key,
+                || key_for(&markup, dim),
+            );
             // A drag's frame painted here, recorded once the bands are committed.
             let mut drag_frame: Option<(Duration, u64, FrameTimes)> = None;
             // A frame of the bar's window painted while the compositor fades the dim (true),
@@ -728,7 +727,7 @@ impl State {
             // waited, and came a refresh late: `cargo xtask smooth`, window sweep fast,
             // 2026-12-12). Its signal is taken as before when it is there, left when not.
             let mut ahead: Option<(Footprint, Changed)> = None;
-            if marks_due
+            if marks_key.is_some()
                 && !picture_due
                 && !exiting
                 && !unveiling
@@ -772,7 +771,7 @@ impl State {
             let latch_held = w
                 .latch
                 .is_some_and(|l| !l.due && (latch_active || l.kind == super::LatchKind::Cooldown));
-            if !picture_due && !marks_due && latch_held {
+            if !picture_due && marks_key.is_none() && latch_held {
                 w.stale = true;
                 continue;
             }
@@ -822,7 +821,7 @@ impl State {
                 go
             };
             let mut go_opt: Option<Go> = None;
-            if picture_due || marks_due {
+            if picture_due || marks_key.is_some() {
                 let go = poll_ready(w, &mut cooldown_armed);
                 // Not ready: the bands wait too, for the frame of the marks they go with,
                 // unless those have nothing to repaint.
@@ -900,25 +899,18 @@ impl State {
                             if let Some(l) = &mut markup.lens {
                                 l.dim = dim;
                             }
-                            key = frame_key_finish(
-                                shared,
-                                markup.lens.as_ref(),
-                                dim,
-                                selection_on_marks,
-                                &motion.marks,
-                            );
+                            marks_key = Some(key_for(&markup, dim));
                             ahead = None;
-                            marks_due = true;
                         }
                     }
                 }
             }
             // Whether painting the picture surface needs the window's single compositor commit.
             let mut picture_needs_commit = false;
-            if picture_due || marks_due {
+            if picture_due || marks_key.is_some() {
                 let go = go_opt.unwrap_or(Go::Wait);
                 let Some(image) = &w.image else { continue };
-                let size_label = if exiting {
+                let size_label = if exiting || marks_key.is_none() {
                     None
                 } else {
                     let cached = size_label.get_or_insert_with(|| format_size_label(selection));
@@ -984,7 +976,7 @@ impl State {
                     let size = w.picture.size();
                     dirty += u64::from(size.w) * u64::from(size.h);
                 }
-                if marks_due {
+                if let Some(key) = marks_key {
                     let view = OverlayView {
                         selection,
                         bar: &s.bar,
@@ -1941,6 +1933,24 @@ fn compositor_remaining(
     rem
 }
 
+/// The hidden picture pass never draws marks. A normal exit can reuse marks
+/// already presented, even when the selection has since changed. Neither
+/// needs to hash the controls and motion for a frame it cannot show.
+fn next_marks_key(
+    pictures_only: bool,
+    freeze_exit: bool,
+    presented: bool,
+    fallback_pending: bool,
+    shown_key: Option<u64>,
+    compute: impl FnOnce() -> u64,
+) -> Option<u64> {
+    if pictures_only || (freeze_exit && presented) {
+        return None;
+    }
+    let key = compute();
+    (!presented || fallback_pending || shown_key != Some(key)).then_some(key)
+}
+
 /// A hash of everything that decides what a window of the overlay paints, besides what
 /// stays the same while it is open (its monitor, the frozen picture, the theme): equal
 /// keys, the same pixels. The selection counts by its revision, so this costs no copy of
@@ -2021,7 +2031,7 @@ fn frame_key_shared(
     markup.label_fade.map(f32::to_bits).hash(&mut h);
     // In pure hover / empty state, `paint_marks` reads only `Shape::lit_marks` (which holds
     // `bars_light` steady while the zone line flies). Hashing that effective marks hole instead
-    // of `selection.revision()` keeps `marks_due == false` on frame 1 of every hover crossing
+    // of `selection.revision()` keeps `marks_key` empty on frame 1 of every hover crossing
     // and wheel step, skipping `footprint()`, `changed_parts()`, and `ready()`.
     if selection.region().is_none()
         && selection.dragging_rect().is_none()
@@ -2314,6 +2324,42 @@ mod key_tests {
         let bar = snip_render::capture_bar(&monitor, Mode::Rectangle, true, true, false, true);
         let layout = Layout::new(vec![monitor]).unwrap();
         (Selection::new(Mode::Rectangle, layout, Vec::new(), 8), bar)
+    }
+
+    #[test]
+    fn hidden_pictures_and_frozen_exit_frames_skip_the_marks_hash() {
+        let mut hashes = 0;
+        let mut key = || {
+            hashes += 1;
+            7
+        };
+        assert_eq!(
+            next_marks_key(true, false, false, false, None, &mut key),
+            None
+        );
+        assert_eq!(
+            next_marks_key(false, true, true, true, Some(1), &mut key),
+            None
+        );
+        assert_eq!(hashes, 0);
+
+        // A missing frame still needs painting, even during the exit.
+        assert_eq!(
+            next_marks_key(false, true, false, false, Some(7), || 7),
+            Some(7)
+        );
+        assert_eq!(
+            next_marks_key(false, false, true, false, Some(7), || 7),
+            None
+        );
+        assert_eq!(
+            next_marks_key(false, false, true, false, Some(1), || 7),
+            Some(7)
+        );
+        assert_eq!(
+            next_marks_key(false, false, true, true, Some(7), || 7),
+            Some(7)
+        );
     }
 
     /// The shared part hashed once serves every window of a pass: each window's key is the
