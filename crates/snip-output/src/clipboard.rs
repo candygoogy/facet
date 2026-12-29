@@ -1852,6 +1852,8 @@ const BI_RGB: u32 = 0;
 const BI_BITFIELDS: u32 = 3;
 /// `LCS_sRGB`: the colours are sRGB.
 const LCS_SRGB: u32 = 0x7352_4742;
+const PROFILE_LINKED: u32 = u32::from_be_bytes(*b"LINK");
+const PROFILE_EMBEDDED: u32 = u32::from_be_bytes(*b"MBED");
 /// `LCS_GM_IMAGES`: perceptual rendering intent.
 const LCS_GM_IMAGES: u32 = 4;
 /// 96 dots per inch, in pixels per metre.
@@ -2436,10 +2438,21 @@ fn read_u32(b: &[u8], at: usize) -> Option<u32> {
 /// premultiplied bitmap. Alpha is straight; a 32-bit BI_RGB DIB whose alpha bytes are all 0
 /// is opaque, as is every 24-bit one.
 fn decode_dib(b: &[u8]) -> Option<Bitmap> {
+    let header = read_u32(b, 0)? as usize;
+    // In a packed DIB a named or embedded colour profile follows the pixels.
+    // It cannot make room for a missing row or an extra set of colour masks.
+    let b = if header == V5_HEADER
+        && matches!(read_u32(b, 56)?, PROFILE_LINKED | PROFILE_EMBEDDED)
+        && read_u32(b, 116)? != 0
+    {
+        let start = read_u32(b, 112)? as usize;
+        &b[..b.len().min(start)]
+    } else {
+        b
+    };
     if read_u32(b, 12)? >> 16 == 24 {
         return decode_dib24(b);
     }
-    let header = read_u32(b, 0)? as usize;
     if ![40, 52, 56, 108, 124].contains(&header) {
         return None;
     }
@@ -3883,6 +3896,32 @@ mod tests {
         drop(request);
         assert!(matches!(rx.try_recv(), Ok(Err(ClipError::Win(_)))));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_packed_dib_cannot_supply_missing_pixels_from_its_colour_profile() {
+        let picture = Bitmap {
+            size: Size { w: 1, h: 1 },
+            bgra: vec![11, 22, 33, 255],
+        };
+        for profile in [*b"LINK", *b"MBED"] {
+            for bits in [24u16, 32] {
+                let mut block = dibv5(&picture);
+                block[14..16].copy_from_slice(&bits.to_le_bytes());
+                if bits == 24 {
+                    block[16..20].copy_from_slice(&BI_RGB.to_le_bytes());
+                }
+                block[56..60].copy_from_slice(&u32::from_be_bytes(profile).to_le_bytes());
+                block[116..120].copy_from_slice(&16u32.to_le_bytes());
+                let start = block.len() as u32;
+                block[112..116].copy_from_slice(&start.to_le_bytes());
+                block.extend_from_slice(&[42; 16]);
+                assert_eq!(decode_dib(&block).as_ref(), Some(&picture));
+                block.drain(V5_HEADER..V5_HEADER + 4);
+                block[112..116].copy_from_slice(&(start - 4).to_le_bytes());
+                assert!(decode_dib(&block).is_none());
+            }
+        }
     }
 
     #[test]
