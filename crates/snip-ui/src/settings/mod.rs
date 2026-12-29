@@ -1939,7 +1939,7 @@ mod audio_tests {
                 .general
                 .online
         };
-        let home = cx.update(|cx| OnlineWrite::begin(cx));
+        let home = cx.update(OnlineWrite::begin);
         let model = cx.update(|cx| Model::for_window(Arc::new(Fake), store, cx));
         model.update(cx, |m, cx| m.queue(Model::turn_off(), cx));
         cx.run_until_parked();
@@ -1957,7 +1957,7 @@ mod audio_tests {
     #[gpui::test]
     fn turning_off_audio_does_not_wait_for_a_home_answer(cx: &mut TestAppContext) {
         let (store, dir) = test_store("answer-audio");
-        let home = cx.update(|cx| crate::home::OnlineWrite::begin(cx));
+        let home = cx.update(crate::home::OnlineWrite::begin);
         let core = Arc::new(Heard::default());
         let model = cx.update(|cx| Model::for_window(core.clone(), store, cx));
         let off = snip_ipc::AudioChoice::now(false);
