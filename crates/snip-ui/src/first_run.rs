@@ -559,10 +559,8 @@ impl Render for FirstRunPage {
                                     .flex_col()
                                     .gap(px(2.0))
                                     .min_w_0()
-                                    .child(div().type_title().text_color(p.text).child(TITLE))
-                                    .child(
-                                        div().type_body().text_color(p.text_secondary).child(INTRO),
-                                    ),
+                                    .child(header_title(&p))
+                                    .child(header_intro(&p)),
                             ),
                         0,
                         since,
@@ -635,7 +633,7 @@ impl Render for FirstRunPage {
                                             .when(showing, |this| {
                                                 this.debug_selector(|| PROBLEM_SELECTOR.into())
                                             })
-                                            .child(problem.bar())
+                                            .child(problem.bar().inert(!showing))
                                             .into_any_element()
                                     }),
                                 )
@@ -646,18 +644,132 @@ impl Render for FirstRunPage {
                                     .flex()
                                     .items_center()
                                     .gap(px(16.0))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .type_caption()
-                                            .text_color(p.text_secondary)
-                                            .child(UNDONE),
-                                    )
+                                    .child(footer_note(&p))
                                     .child(done),
                             ),
                     ),
             )
             .child(tip_trail())
+    }
+}
+
+/// The Welcome page's main heading element.
+fn header_title(p: &Palette) -> impl gpui::Element {
+    div()
+        .id("first-run-title")
+        .role(Role::Heading)
+        .aria_level(1)
+        .aria_label(TITLE)
+        .type_title()
+        .text_color(p.text)
+        .child(TITLE)
+}
+
+/// The Welcome page's introductory description element.
+fn header_intro(p: &Palette) -> impl gpui::Element {
+    div()
+        .id("first-run-intro")
+        .role(Role::Label)
+        .aria_label(INTRO)
+        .type_body()
+        .text_color(p.text_secondary)
+        .child(INTRO)
+}
+
+/// The Welcome page's footer reassurance element beside Done.
+fn footer_note(p: &Palette) -> impl gpui::Element {
+    div()
+        .id("first-run-footer-note")
+        .role(Role::Label)
+        .aria_label(UNDONE)
+        .flex_1()
+        .min_w_0()
+        .type_caption()
+        .text_color(p.text_secondary)
+        .child(UNDONE)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, TestAppContext, px, size};
+
+    use super::{FirstRunPage, INTRO, TITLE, UNDONE, footer_note, header_intro, header_title};
+    use crate::client::{SettingsStore, Tell};
+    use crate::theme::palette;
+    use crate::widgets::a11y::inspect_node;
+    use crate::widgets::draw;
+
+    struct Quiet;
+    impl Tell for Quiet {
+        fn tell(&self, _: snip_ipc::Request) {}
+    }
+
+    #[gpui::test]
+    fn a11y_welcome_exposes_heading_intro_and_footer(cx: &mut TestAppContext) {
+        let store = SettingsStore::open(None, Box::new(Quiet));
+        let (_, cx) = cx.add_window_view(|window, cx| FirstRunPage::new(store, window, cx));
+        let (title, intro, footer) = cx.update(|_, cx| {
+            let p = palette(cx);
+            (
+                inspect_node(&header_title(&p)),
+                inspect_node(&header_intro(&p)),
+                inspect_node(&footer_note(&p)),
+            )
+        });
+        let title = title.expect("Welcome title must be in accessibility tree");
+        assert_eq!(title.role(), gpui::Role::Heading);
+        assert_eq!(title.level(), Some(1));
+        assert_eq!(title.label(), Some(TITLE));
+        let intro = intro.expect("Welcome intro must be in accessibility tree");
+        assert_eq!(intro.role(), gpui::Role::Label);
+        assert_eq!(intro.label(), Some(INTRO));
+        let footer = footer.expect("Welcome footer must be in accessibility tree");
+        assert_eq!(footer.role(), gpui::Role::Label);
+        assert_eq!(footer.label(), Some(UNDONE));
+    }
+
+    #[gpui::test]
+    fn a11y_welcome_keyboard_tab_order_reaches_switches_and_done(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::app::init_keyboard(cx);
+            cx.set_reduce_motion(true);
+        });
+        let store = SettingsStore::open(None, Box::new(Quiet));
+        let (page, cx) = cx.add_window_view(|window, cx| FirstRunPage::new(store, window, cx));
+        cx.simulate_resize(size(px(660.0), px(900.0)));
+        draw(cx);
+        let done_focused = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| page.read(cx).done_focus.is_focused(window))
+        };
+        assert!(done_focused(cx), "Done must hold initial keyboard focus");
+
+        let before = cx.read(|cx| page.read(cx).choices.shortcuts.always_win_shift_s);
+        cx.simulate_keystrokes("shift-tab");
+        draw(cx);
+        assert!(
+            !done_focused(cx),
+            "Shift+Tab from Done must move focus to the last switch"
+        );
+        let space = Keystroke::parse("space").expect("space keystroke");
+        cx.simulate_event(KeyDownEvent {
+            keystroke: space.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(KeyUpEvent { keystroke: space });
+        draw(cx);
+        let after = cx.read(|cx| page.read(cx).choices.shortcuts.always_win_shift_s);
+        assert_ne!(
+            before, after,
+            "Space on the focused switch must toggle always_win_shift_s"
+        );
+
+        cx.simulate_keystrokes("tab");
+        draw(cx);
+        assert!(
+            done_focused(cx),
+            "Tab from the last switch must return focus to Done"
+        );
     }
 }
