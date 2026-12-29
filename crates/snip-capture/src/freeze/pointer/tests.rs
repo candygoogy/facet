@@ -93,6 +93,16 @@ fn cursor(bounds: Rect) -> Snapshot {
     }
 }
 
+thread_local! {
+    static DRAW_FAILURES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn draw_fails() -> bool {
+    let remaining = DRAW_FAILURES.get();
+    DRAW_FAILURES.set(remaining.saturating_sub(1));
+    remaining != 0
+}
+
 fn analysis(f: &Frozen, bounds: Rect) -> Bitmap {
     start_read_without_pointer(f, &Region::Rect(bounds))
         .unwrap()
@@ -503,6 +513,24 @@ fn a_moved_embedded_pointer_uses_the_snapshot_for_preview_and_immediate_output()
 }
 
 #[test]
+fn an_incomplete_patch_cannot_invert_the_tip_of_the_pointer_twice() {
+    let bounds = rect(-16, -24, 80, 56);
+    let mark = rect(-4, 5, 12, 21);
+    let mut local = mark.translate(-bounds.left, -bounds.top);
+    local.right -= 1;
+    let shown = picture(bounds, Some(mark));
+    let mut f = frozen(&[bounds], std::slice::from_ref(&shown));
+    f.clean_later_over(0, picture(bounds, None), None, local)
+        .unwrap();
+    include(&mut f, cursor(mark));
+    f.settle();
+    let actual = read_region(&f, &Region::Rect(mark)).unwrap();
+    let tip = picture(mark, Some(mark));
+    assert_eq!(actual, tip);
+    assert!(matches!(f.notes()[0].clean_fit(), Some(CleanFit::Kept(_))));
+}
+
+#[test]
 fn missing_or_rejected_background_keeps_the_embedded_frame_for_all_reads() {
     let bounds = rect(-16, -24, 80, 56);
     let mark = rect(-4, 5, 12, 21);
@@ -526,6 +554,134 @@ fn missing_or_rejected_background_keeps_the_embedded_frame_for_all_reads() {
         assert!(!f.clean_pending_in(mark));
         assert_eq!(analysis(&f, mark), picture(mark, Some(mark)));
         assert_eq!(analysis(&f, bounds), shown);
+    }
+}
+
+#[test]
+fn a_failed_display_binding_keeps_the_replacement_in_the_shown_texture() {
+    let bounds = rect(-16, -24, 80, 56);
+    let mark = rect(-4, 5, 12, 21);
+    let local = mark.translate(-bounds.left, -bounds.top);
+    let first = picture(bounds, Some(mark));
+    for whole in [false, true] {
+        for bind in [false, true] {
+            let mut f = frozen(&[bounds], std::slice::from_ref(&first));
+            let mut clean = picture(bounds, None);
+            if whole {
+                clean.bgra[0] = 73; // Distinguish the two scenes away from the pointer.
+                f.clean_when_waited_for(0, clean.clone()).unwrap();
+            } else {
+                f.clean_later_over(0, clean.clone(), None, local).unwrap();
+            }
+            include(&mut f, cursor(mark));
+            let id = MonitorId(1);
+            let mut shown = f.texture(id).unwrap().clone();
+            let mut attempts = 0;
+            let settled = f.refresh_display(super::super::CleanRequest::Wait, |monitor, new| {
+                assert_eq!(monitor, id);
+                assert_ne!(new, &shown);
+                attempts += 1;
+                if bind {
+                    shown = new.clone();
+                }
+                bind
+            });
+            assert_eq!(attempts, usize::from(whole));
+            assert_eq!(settled, [id]);
+            assert_eq!(f.texture(id), Some(&shown));
+            assert_eq!(analysis(&f, bounds), clean);
+            let mut expected = first.clone();
+            expected.bgra[0] = clean.bgra[0];
+            assert_eq!(read_region(&f, &Region::Rect(bounds)).unwrap(), expected);
+            assert!(f.show_pointer(false));
+            assert_eq!(read_region(&f, &Region::Rect(bounds)).unwrap(), clean);
+            assert!(f.show_pointer(true));
+            assert_eq!(f.texture(id), Some(&shown));
+            assert_eq!(read_region(&f, &Region::Rect(bounds)).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
+fn a_separate_pointer_without_pixels_has_no_usable_hotspot() {
+    let bounds = rect(-16, -24, 80, 56);
+    let mark = rect(-4, 5, 12, 21);
+    let clean = picture(bounds, None);
+    let mut f = frozen(&[bounds], std::slice::from_ref(&clean));
+    DRAW_FAILURES.set(u32::MAX);
+    include(&mut f, cursor(mark));
+    assert_eq!(u32::MAX - DRAW_FAILURES.replace(0), 2);
+    assert!(f.pointer_draw_failed());
+    assert_eq!(f.pointer_at(), None);
+    assert!(!f.show_pointer(false));
+    assert_eq!(analysis(&f, bounds), clean);
+}
+
+#[test]
+fn a_failed_redraw_cannot_erase_an_embedded_pointer() {
+    let bounds = rect(-16, -24, 80, 56);
+    let mark = rect(-4, 5, 12, 21);
+    let local = mark.translate(-bounds.left, -bounds.top);
+    let shown = picture(bounds, Some(mark));
+    for hdr in [false, true] {
+        let mut f = frozen(&[bounds], std::slice::from_ref(&shown));
+        f.monitors[0].hdr = hdr;
+        f.clean_later_with(
+            0,
+            Some(picture(bounds, None)),
+            None,
+            Ok([local, Rect::default()]),
+        )
+        .unwrap();
+        include(&mut f, cursor(mark));
+        DRAW_FAILURES.set(u32::MAX);
+        f.settle_for_output(bounds);
+        let attempts = u32::MAX - DRAW_FAILURES.replace(0);
+        assert_eq!(attempts, 2);
+        assert!(f.pointer_draw_failed());
+        assert_eq!(
+            f.notes()[0].clean_fit(),
+            Some(CleanFit::Kept("pointer drawing failed"))
+        );
+        assert_eq!(
+            read_region(&f, &Region::Rect(mark)).unwrap(),
+            picture(mark, Some(mark))
+        );
+        assert_eq!(
+            f.notes()[0].clean(),
+            super::super::CleanPicture::NotDelivered
+        );
+        assert_eq!(read_region(&f, &Region::Rect(bounds)).unwrap(), shown);
+    }
+}
+
+#[test]
+fn a_transient_drawing_failure_keeps_the_frozen_shape_and_clean_pixels() {
+    let bounds = rect(-16, -24, 80, 56);
+    let mark = rect(-4, 5, 12, 21);
+    let clean = picture(bounds, None);
+    for pending in [false, true] {
+        let mut f = frozen(&[bounds], std::slice::from_ref(&clean));
+        if pending {
+            f.clean_when_waited_for(0, clean.clone()).unwrap();
+        }
+        DRAW_FAILURES.set(1);
+        include(&mut f, cursor(mark));
+        f.settle();
+        assert_eq!(DRAW_FAILURES.get(), 0);
+        assert!(!f.pointer_draw_failed());
+        assert_eq!(
+            read_region(&f, &Region::Rect(mark)).unwrap(),
+            picture(mark, Some(mark))
+        );
+        assert_eq!(analysis(&f, bounds), clean);
+        assert!(f.show_pointer(false));
+        assert_eq!(read_region(&f, &Region::Rect(bounds)).unwrap(), clean);
+        assert!(f.show_pointer(true));
+        assert_eq!(
+            read_region(&f, &Region::Rect(bounds)).unwrap(),
+            picture(bounds, Some(mark))
+        );
     }
 }
 

@@ -144,12 +144,15 @@ impl Snapshot {
                 at: self.at,
                 shown: true,
                 views: None,
+                failed: false,
             });
             if let Clean::Pending { snapshot, .. } = &mut m.clean {
                 // Leave the worker's input untouched until it supplies the background.
                 *snapshot = Some(Rc::clone(&image));
-            } else if !m.pointer_in_picture {
-                layer.draw(gpu, m.bounds, &m.texture, &image);
+            } else if !m.pointer_in_picture
+                && let Some(views) = layer.prepare(gpu, m.bounds, &m.texture, &image)
+            {
+                layer.install(gpu.context, m.bounds, &m.texture, views);
             }
             m.cursor = Some(layer);
         }
@@ -159,9 +162,18 @@ impl Snapshot {
 impl Frozen {
     /// Hotspot of the screenshot pointer in physical desktop pixels, if included.
     pub fn pointer_at(&self) -> Option<Point> {
+        self.monitors.iter().find_map(|m| {
+            let layer = m.cursor.as_ref()?;
+            (m.pointer_in_picture || !layer.failed).then_some(layer.at)
+        })
+    }
+
+    /// An included pointer could not be drawn. That monitor kept its first
+    /// picture, which may already contain the pointer.
+    pub fn pointer_draw_failed(&self) -> bool {
         self.monitors
             .iter()
-            .find_map(|m| m.cursor.as_ref().map(|c| c.at))
+            .any(|m| m.cursor.as_ref().is_some_and(|c| c.failed))
     }
 
     /// Hide the frozen pointer for the colour picker, text extractor or video side,
@@ -186,26 +198,40 @@ impl Frozen {
 pub(super) struct Layer {
     at: Point,
     shown: bool,
-    /// Absent while Windows may already have drawn the pointer.
+    /// Absent while Windows may already have drawn the pointer, or on failure.
     views: Option<Views>,
+    failed: bool,
 }
 
 impl Layer {
-    /// Always draw on the settled background, including for a stationary
-    /// pointer that Windows may or may not have put in the first frame.
-    pub(super) fn draw(
+    /// Prepare both views before changing any pixels. Retry a failed read,
+    /// draw or allocation once on the same background with the same snapshot.
+    pub(super) fn prepare(
         &mut self,
         gpu: &Gpu<'_>,
         monitor: Rect,
         texture: &ID3D11Texture2D,
         image: &CursorImage,
+    ) -> Option<Views> {
+        let draw = || Views::draw(gpu, monitor, texture, image);
+        let views = draw().or_else(draw);
+        self.failed = views.is_none();
+        views
+    }
+
+    /// Install on the settled background, respecting a tool change that
+    /// hid the pointer while the worker was still fetching the picture.
+    pub(super) fn install(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        monitor: Rect,
+        texture: &ID3D11Texture2D,
+        views: Views,
     ) {
-        self.views = Views::draw(gpu, monitor, texture, image);
-        if self.shown
-            && let Some(views) = &self.views
-        {
-            views.apply(gpu.context, monitor, texture, true);
+        if self.shown {
+            views.apply(context, monitor, texture, true);
         }
+        self.views = Some(views);
     }
 
     pub(super) fn clean_read(
@@ -223,7 +249,7 @@ impl Layer {
 }
 
 /// A pair of small textures at the same desktop coordinates.
-struct Views {
+pub(super) struct Views {
     bounds: Rect,
     shown: ID3D11Texture2D,
     clean: ID3D11Texture2D,
@@ -236,6 +262,10 @@ impl Views {
         source: &ID3D11Texture2D,
         image: &CursorImage,
     ) -> Option<Self> {
+        #[cfg(test)]
+        if tests::draw_fails() {
+            return None;
+        }
         let part = image.bounds().intersect(&monitor)?;
         // The kept texture is SDR even on an HDR monitor. Read only the cursor's
         // background after tone mapping, so AND/XOR and blending see the final colours.

@@ -861,102 +861,104 @@ mod tests {
         assert_eq!(bg_started.load(Ordering::Acquire), 4);
     }
 
-    /// Two threads run back-to-back copy `split`s that hand over strictly: a thread leaves its
-    /// copy only while the other is inside one and it holds the turn, so `COPY_ACTIVE` never
-    /// drops to zero until `stop` is set. Returns once both threads have been inside.
-    fn overlapping_copies(stop: &Arc<AtomicBool>) -> Vec<std::thread::JoinHandle<()>> {
-        let inside = Arc::new([AtomicBool::new(false), AtomicBool::new(false)]);
-        let entered = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
-        let turn = Arc::new(AtomicUsize::new(0));
-        let mut threads = Vec::new();
-        for me in 0..2usize {
-            let (stop, inside, entered, turn) = (
-                Arc::clone(stop),
-                Arc::clone(&inside),
-                Arc::clone(&entered),
-                Arc::clone(&turn),
-            );
-            threads.push(std::thread::spawn(move || {
-                let other = 1 - me;
-                let start = Instant::now();
-                while !stop.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(2) {
-                    let ok = split(1, &|_| {
-                        inside[me].store(true, Ordering::SeqCst);
-                        entered[me].fetch_add(1, Ordering::SeqCst);
-                        while !stop.load(Ordering::SeqCst)
-                            && !(inside[other].load(Ordering::SeqCst)
-                                && turn.load(Ordering::SeqCst) == me)
-                        {
-                            std::thread::yield_now();
-                        }
-                        // Leave the copy before passing the turn, so the other thread can't see
-                        // this one still inside and leave at the same moment.
-                        inside[me].store(false, Ordering::SeqCst);
-                        turn.store(other, Ordering::SeqCst);
-                    });
-                    assert!(ok);
+    /// One copy can leave only after the other enters. The last to enter is
+    /// always inside a split, even if the test thread is descheduled.
+    fn with_overlapping_copies(test: impl FnOnce()) {
+        use std::sync::{Condvar, Mutex};
+
+        let entered = Mutex::new(Some(0u64));
+        let changed = Condvar::new();
+        std::thread::scope(|scope| {
+            // Wake both producers on success or panic, before the scope joins them.
+            struct Stop<'a>(&'a Mutex<Option<u64>>, &'a Condvar);
+            impl Drop for Stop<'_> {
+                fn drop(&mut self) {
+                    *self.0.lock().unwrap() = None;
+                    self.1.notify_all();
                 }
-            }));
-        }
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while entered.iter().any(|n| n.load(Ordering::SeqCst) == 0) && Instant::now() < deadline {
-            std::thread::yield_now();
-        }
-        assert!(entered.iter().all(|n| n.load(Ordering::SeqCst) > 0));
-        threads
+            }
+            let _stop = Stop(&entered, &changed);
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    while entered.lock().unwrap().is_some() {
+                        assert!(split(1, &|_| {
+                            let mut n = entered.lock().unwrap();
+                            let Some(count) = n.as_mut() else { return };
+                            *count += 1;
+                            let mine = *count;
+                            changed.notify_all();
+                            drop(changed.wait_while(n, |v| *v == Some(mine)).unwrap());
+                        }));
+                    }
+                });
+            }
+            let (n, _) = changed
+                .wait_timeout_while(entered.lock().unwrap(), Duration::from_secs(2), |v| {
+                    *v < Some(2)
+                })
+                .unwrap();
+            let ready = *n >= Some(2);
+            drop(n);
+            assert!(ready, "both copy threads must be inside before the test");
+            test();
+        });
     }
 
     #[test]
     fn split_background_completes_under_continuous_copies_and_skips_wait_when_exhausted() {
-        let stop = Arc::new(AtomicBool::new(false));
-        let copy_threads = overlapping_copies(&stop);
-
-        // Part A: a background job with mid-task `wait_if_copy_active()` must finish within a
-        // bounded timeout even while overlapping copies keep `COPY_ACTIVE > 0` continuously.
-        let (done_tx, done_rx) = channel();
-        let bg_handle = std::thread::spawn(move || {
-            let ran = AtomicUsize::new(0);
-            let ok = split_background(4, &|_| {
-                wait_if_copy_active();
-                ran.fetch_add(1, Ordering::Relaxed);
+        with_overlapping_copies(|| {
+            // Part A: a background job with mid-task `wait_if_copy_active()` must finish within a
+            // bounded timeout even while overlapping copies keep `COPY_ACTIVE > 0` continuously.
+            // Start the limit in the worker. A late receiver must still catch a
+            // slow job, and starting the thread isn't part of the job.
+            const LIMIT: Duration = Duration::from_millis(250);
+            let (ready, started) = channel();
+            let (done_tx, done_rx) = channel();
+            let bg_handle = std::thread::spawn(move || {
+                let start = Instant::now();
+                ready.send(()).unwrap();
+                let ran = AtomicUsize::new(0);
+                let ok = split_background(4, &|_| {
+                    wait_if_copy_active();
+                    ran.fetch_add(1, Ordering::Relaxed);
+                });
+                let _ = done_tx.send((ok, ran.load(Ordering::Relaxed), start.elapsed()));
             });
-            let _ = done_tx.send((ok, ran.load(Ordering::Relaxed)));
+            started.recv_timeout(Duration::from_secs(2)).unwrap();
+            let result = done_rx.recv_timeout(LIMIT);
+            assert!(
+                matches!(result, Ok((true, 4, took)) if took <= LIMIT),
+                "split_background starved while continuous copies kept COPY_ACTIVE > 0: {result:?}"
+            );
+            assert!(bg_handle.join().is_ok());
+
+            // Part B: a worker entering `Split::run` after all tasks are already claimed must return
+            // immediately without sleeping for `MAX_COPY_WAIT`, even while `COPY_ACTIVE > 0`.
+            fn noop(_: usize) {}
+            let exhausted = Split {
+                next: AtomicUsize::new(4),
+                count: 4,
+                task: &noop as &(dyn Fn(usize) + Sync + 'static),
+                failed: AtomicBool::new(false),
+                copy_wait: Some(Arc::new(OnceLock::new())),
+                gate: Mutex::new(Gate {
+                    active: 0,
+                    closed: false,
+                }),
+                left: Condvar::new(),
+            };
+            let t0 = Instant::now();
+            exhausted.run();
+            let exhausted_elapsed = t0.elapsed();
+            assert!(
+                exhausted.copy_wait.as_ref().unwrap().get().is_none(),
+                "an exhausted worker entered the copy wait"
+            );
+            assert!(
+                exhausted_elapsed < MAX_COPY_WAIT / 2,
+                "exhausted Split::run slept for {exhausted_elapsed:?} instead of returning immediately"
+            );
         });
-        let result = done_rx.recv_timeout(Duration::from_millis(250));
-        assert_eq!(
-            result,
-            Ok((true, 4)),
-            "split_background starved while continuous copies kept COPY_ACTIVE > 0"
-        );
-        assert!(bg_handle.join().is_ok());
-
-        // Part B: a worker entering `Split::run` after all tasks are already claimed must return
-        // immediately without sleeping for `MAX_COPY_WAIT`, even while `COPY_ACTIVE > 0`.
-        fn noop(_: usize) {}
-        let exhausted = Split {
-            next: AtomicUsize::new(4),
-            count: 4,
-            task: &noop as &(dyn Fn(usize) + Sync + 'static),
-            failed: AtomicBool::new(false),
-            copy_wait: Some(Arc::new(OnceLock::new())),
-            gate: Mutex::new(Gate {
-                active: 0,
-                closed: false,
-            }),
-            left: Condvar::new(),
-        };
-        let t0 = Instant::now();
-        exhausted.run();
-        let exhausted_elapsed = t0.elapsed();
-        assert!(
-            exhausted_elapsed < MAX_COPY_WAIT / 2,
-            "exhausted Split::run slept for {exhausted_elapsed:?} instead of returning immediately"
-        );
-
-        stop.store(true, Ordering::Release);
-        for h in copy_threads {
-            assert!(h.join().is_ok());
-        }
     }
 
     #[test]

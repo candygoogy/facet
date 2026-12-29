@@ -40,17 +40,21 @@ use std::cell::{Cell, RefCell};
 use snip_e2e::demo::backdrop::{self, Canvas, DemoLayout};
 use snip_e2e::text_patch::{TextPatch, line_font, text_patch};
 use snip_e2e::{
-    FULL_SCREEN_FOREGROUND, PATTERN_FOCUS_CLASS, PATTERN_GRANT_FOREGROUND, PATTERN_READY_TITLE,
-    pattern_pixel,
+    FULL_SCREEN_FOREGROUND, PATTERN_COVER_CLASS, PATTERN_FOCUS_CLASS, PATTERN_GRANT_FOREGROUND,
+    PATTERN_READY_TITLE, PATTERN_WINDOW_CLASS, PATTERN_WINDOW_MENU_COUNT,
+    PATTERN_WINDOW_RESET_MENU, PATTERN_WINDOW_SET_AFFINITY, PATTERN_WINDOW_SET_STATE,
+    WINDOW_STATE_MAXIMIZED, WINDOW_STATE_NORMAL_COVER, WINDOW_STATE_NORMAL_PLAIN,
+    WINDOW_STATE_OFFSCREEN, pattern_cover_pixel, pattern_pixel,
 };
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmFlush, DwmSetWindowAttribute,
+    DWMWA_CAPTION_COLOR, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_DONOTROUND, DwmFlush, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, DIB_RGB_COLORS, DeleteObject, EndPaint, HDC,
-    InvalidateRect, PAINTSTRUCT, SelectObject, SetBkMode, SetDIBitsToDevice, SetTextColor,
-    TRANSPARENT, TextOutW,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, ClientToScreen, DIB_RGB_COLORS, DeleteObject,
+    EndPaint, HDC, InvalidateRect, PAINTSTRUCT, SelectObject, SetBkMode, SetDIBitsToDevice,
+    SetTextColor, TRANSPARENT, TextOutW, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
@@ -59,15 +63,18 @@ use windows::Win32::UI::Controls::{
     TTTOOLINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DispatchMessageW, GetMessageW, GetWindowRect, IDC_ARROW, LoadCursorW, MF_STRING, MSG,
-    MSGF_MENU, PM_NOREMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SendMessageW, SetForegroundWindow, SetTimer, SetWindowTextW, TPM_LEFTALIGN, TPM_TOPALIGN,
-    TrackPopupMenu, TranslateMessage, WINDOW_STYLE, WM_APP, WM_DESTROY, WM_ENTERIDLE, WM_PAINT,
-    WM_TIMER, WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WS_VISIBLE,
+    AllowSetForegroundWindow, AppendMenuW, CreateMenu, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW, GetWindowRect, HWND_TOPMOST,
+    IDC_ARROW, LoadCursorW, MF_POPUP, MF_STRING, MSG, MSGF_MENU, PM_NOREMOVE, PeekMessageW,
+    PostMessageW, PostQuitMessage, RegisterClassW, SC_KEYMENU, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetForegroundWindow,
+    SetMenu, SetTimer, SetWindowDisplayAffinity, SetWindowPos, SetWindowTextW, ShowWindow,
+    TPM_LEFTALIGN, TPM_TOPALIGN, TrackPopupMenu, TranslateMessage, WDA_EXCLUDEFROMCAPTURE,
+    WDA_NONE, WINDOW_DISPLAY_AFFINITY, WINDOW_STYLE, WM_APP, WM_DESTROY, WM_ENTERIDLE,
+    WM_ENTERMENULOOP, WM_INITMENUPOPUP, WM_PAINT, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_CHILD,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
-use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR, w};
 
 /// Posted once the window is up, to open the menu from inside the message loop.
 const WM_OPEN_MENU: u32 = WM_APP + 1;
@@ -85,6 +92,12 @@ thread_local! {
     static MAIN: Cell<isize> = const { Cell::new(0) };
     /// `--demo`: the backdrop's layout, and when it started (its card moves with the time).
     static DEMO: RefCell<Option<(DemoLayout, std::time::Instant)>> = const { RefCell::new(None) };
+    /// `--window-target`: primary monitor bounds for normal / off-screen / maximised positions.
+    static PRIMARY: Cell<[i32; 4]> = const { Cell::new([0, 0, 0, 0]) };
+    /// `--window-target`: the owned covering corner window.
+    static COVER: Cell<isize> = const { Cell::new(0) };
+    /// `--window-target`: how many times the menu bar or menu loop was activated.
+    static MENU_OPENED: Cell<usize> = const { Cell::new(0) };
 }
 
 /// `--demo`: the timer that moves the card, and its interval (about 30 frames a second).
@@ -103,6 +116,7 @@ fn main() {
     let tooltip = args.iter().any(|a| a == "--tooltip");
     let parts = args.iter().any(|a| a == "--windows");
     let zones = args.iter().any(|a| a == "--zones");
+    let window_target = args.iter().any(|a| a == "--window-target");
     let text = args.iter().any(|a| a == "--text");
     let video = args.iter().any(|a| a == "--video");
     let demo = args.iter().any(|a| a == "--demo");
@@ -180,11 +194,18 @@ fn main() {
         unsafe { SetTimer(Some(hwnd), DEMO_TIMER, DEMO_TIMER_MS, None) };
     }
     let primary = layout.nearest(snip_geometry::Point { x: 0, y: 0 }).bounds;
+    PRIMARY.with(|p| p.set([primary.left, primary.top, primary.right, primary.bottom]));
     if parts || zones {
         show_parts(hwnd, primary, zones);
     }
     let focus = show_focus(primary);
-    let front = if full_screen_foreground { hwnd } else { focus };
+    let front = if window_target {
+        show_window_target(primary)
+    } else if full_screen_foreground {
+        hwnd
+    } else {
+        focus
+    };
     // SAFETY: our own window.
     unsafe {
         let _ = SetForegroundWindow(front);
@@ -560,6 +581,356 @@ unsafe extern "system" fn focus_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         // SAFETY: the extra windows' procedure, for a window of the same kind.
         _ => unsafe { part_proc(h, msg, wp, lp) },
     }
+}
+
+/// Default rectangle of `--window-target`'s framed window on `monitor`.
+fn window_target_rect(monitor: snip_geometry::Rect) -> [i32; 4] {
+    let w = (monitor.width() as i32).clamp(400, 900);
+    let h = (monitor.height() as i32).clamp(300, 600);
+    let left = monitor.left + ((monitor.width() as i32 - w) / 4).max(120);
+    let top = monitor.top + ((monitor.height() as i32 - h) / 4).max(120);
+    [left, top, w, h]
+}
+
+/// Rectangle of `--window-target`'s owned corner window covering the target's bottom-right
+/// corner, overlapping inside the target's visible frame.
+fn cover_rect_for(target: HWND) -> [i32; 4] {
+    let mut r = RECT::default();
+    // SAFETY: our own window; `r` is a live local.
+    let _ = unsafe { GetWindowRect(target, &mut r) };
+    let w = 220;
+    let h = 180;
+    [r.right - 160, r.bottom - 140, w, h]
+}
+
+/// `--window-target`: creates a real framed `WS_OVERLAPPEDWINDOW` with a menu bar (so
+/// invisible resize borders and Alt menu-bar activation are real) and an owned topmost
+/// corner window (`PATTERN_COVER_CLASS`) covering its bottom-right corner.
+fn show_window_target(monitor: snip_geometry::Rect) -> HWND {
+    let target_class = HSTRING::from(PATTERN_WINDOW_CLASS);
+    let cover_class = HSTRING::from(PATTERN_COVER_CLASS);
+    let [x, y, w, h] = window_target_rect(monitor);
+    // SAFETY: static/live class names and window procedures; windows and menus belong to us.
+    unsafe {
+        let module = GetModuleHandleW(None).unwrap();
+        let wc_target = WNDCLASSW {
+            lpfnWndProc: Some(window_target_proc),
+            hInstance: module.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap(),
+            lpszClassName: PCWSTR(target_class.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassW(&wc_target);
+        let wc_cover = WNDCLASSW {
+            lpfnWndProc: Some(cover_proc),
+            hInstance: module.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap(),
+            lpszClassName: PCWSTR(cover_class.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassW(&wc_cover);
+
+        let bar = CreateMenu().unwrap();
+        let file = CreatePopupMenu().unwrap();
+        AppendMenuW(file, MF_STRING, 101, w!("Item")).unwrap();
+        // Keep a real menu and its activation messages. A mnemonic in the
+        // label would draw an underline only while Alt was down.
+        AppendMenuW(bar, MF_POPUP, file.0 as usize, w!("File")).unwrap();
+
+        let target = CreateWindowExW(
+            WS_EX_TOPMOST,
+            &target_class,
+            w!("Facet Pattern Target"),
+            WS_OVERLAPPEDWINDOW,
+            x,
+            y,
+            w,
+            h,
+            None,
+            Some(bar),
+            Some(module.into()),
+            None,
+        )
+        .unwrap();
+        let _ = SetMenu(target, Some(bar));
+        // Two DwmFlush calls can still land in the maximise animation.
+        // The themed caption also changes colour after activation.
+        let no_transitions = BOOL::from(true);
+        DwmSetWindowAttribute(
+            target,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&raw const no_transitions).cast(),
+            size_of_val(&no_transitions) as u32,
+        )
+        .unwrap();
+        let caption = COLORREF(0x00e0_e0e0);
+        let _ = DwmSetWindowAttribute(
+            target,
+            DWMWA_CAPTION_COLOR,
+            (&raw const caption).cast(),
+            size_of_val(&caption) as u32,
+        );
+        let square = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(
+            target,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const square).cast(),
+            size_of_val(&square) as u32,
+        );
+
+        let _ = ShowWindow(target, SW_RESTORE);
+        let [cx, cy, cw, ch] = cover_rect_for(target);
+        // Owned by `target` so Windows always keeps `cover` above `target` in Z-order even
+        // when `target` takes the foreground; WS_EX_NOACTIVATE keeps it from stealing focus.
+        let cover = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            &cover_class,
+            &cover_class,
+            WS_POPUP | WS_VISIBLE,
+            cx,
+            cy,
+            cw,
+            ch,
+            Some(target),
+            None,
+            Some(module.into()),
+            None,
+        )
+        .unwrap();
+        let _ = DwmSetWindowAttribute(
+            cover,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const square).cast(),
+            size_of_val(&square) as u32,
+        );
+        COVER.with(|c| c.set(cover.0 as isize));
+        let _ = InvalidateRect(Some(target), None, false);
+        let _ = UpdateWindow(target);
+        let _ = InvalidateRect(Some(cover), None, false);
+        let _ = UpdateWindow(cover);
+        target
+    }
+}
+
+fn repaint_and_flush(target: HWND, cover: Option<HWND>) {
+    // SAFETY: our own windows; flushing DWM twice guarantees the repainted pixels are
+    // committed to the compositor before the harness captures.
+    unsafe {
+        let _ = InvalidateRect(Some(target), None, false);
+        let _ = UpdateWindow(target);
+        if let Some(c) = cover {
+            let _ = InvalidateRect(Some(c), None, false);
+            let _ = UpdateWindow(c);
+        }
+        let _ = DwmFlush();
+        let _ = DwmFlush();
+    }
+}
+
+fn apply_window_state(target: HWND, state: usize) -> usize {
+    let [ml, mt, mr, mb] = PRIMARY.with(Cell::get);
+    let monitor = snip_geometry::Rect {
+        left: ml,
+        top: mt,
+        right: mr,
+        bottom: mb,
+    };
+    let cover_raw = COVER.with(Cell::get);
+    let cover = (cover_raw != 0).then_some(HWND(cover_raw as *mut _));
+    // SAFETY: our own windows.
+    unsafe {
+        match state {
+            WINDOW_STATE_NORMAL_COVER | WINDOW_STATE_NORMAL_PLAIN => {
+                let _ = ShowWindow(target, SW_RESTORE);
+                let [x, y, w, h] = window_target_rect(monitor);
+                let _ = SetWindowPos(target, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
+                if let Some(c) = cover {
+                    if state == WINDOW_STATE_NORMAL_COVER {
+                        let [cx, cy, cw, ch] = cover_rect_for(target);
+                        let _ = SetWindowPos(c, Some(HWND_TOPMOST), cx, cy, cw, ch, SWP_NOACTIVATE);
+                        let _ = ShowWindow(c, SW_SHOWNOACTIVATE);
+                    } else {
+                        let _ = ShowWindow(c, SW_HIDE);
+                    }
+                }
+            }
+            WINDOW_STATE_OFFSCREEN => {
+                if let Some(c) = cover {
+                    let _ = ShowWindow(c, SW_HIDE);
+                }
+                let _ = ShowWindow(target, SW_RESTORE);
+                let [_, _, w, h] = window_target_rect(monitor);
+                // Extend well past both the right and bottom edges of the primary monitor.
+                let x = monitor.right - (w / 2);
+                let y = monitor.bottom - (h / 2);
+                let _ = SetWindowPos(target, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
+            }
+            WINDOW_STATE_MAXIMIZED => {
+                if let Some(c) = cover {
+                    let _ = ShowWindow(c, SW_HIDE);
+                }
+                let _ = ShowWindow(target, SW_MAXIMIZE);
+                let _ = SetWindowPos(
+                    target,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            _ => return 0,
+        }
+    }
+    repaint_and_flush(target, cover.filter(|_| state == WINDOW_STATE_NORMAL_COVER));
+    1
+}
+
+/// Paints a client-area DC with `pattern_pixel` at each pixel's exact virtual-desktop
+/// coordinate (`ClientToScreen`).
+unsafe extern "system" fn window_target_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_ENTERMENULOOP | WM_INITMENUPOPUP => {
+            MENU_OPENED.with(|m| m.set(m.get().saturating_add(1)));
+            // SAFETY: default handling.
+            unsafe { DefWindowProcW(h, msg, wp, lp) }
+        }
+        WM_SYSCOMMAND if (wp.0 & 0xFFF0) == SC_KEYMENU as usize => {
+            MENU_OPENED.with(|m| m.set(m.get().saturating_add(1)));
+            // SAFETY: default handling.
+            unsafe { DefWindowProcW(h, msg, wp, lp) }
+        }
+        PATTERN_WINDOW_SET_STATE => LRESULT(apply_window_state(h, wp.0) as isize),
+        PATTERN_WINDOW_SET_AFFINITY => {
+            let mode: WINDOW_DISPLAY_AFFINITY = if wp.0 != 0 {
+                WDA_EXCLUDEFROMCAPTURE
+            } else {
+                WDA_NONE
+            };
+            // SAFETY: our own top-level window.
+            let ok = unsafe { SetWindowDisplayAffinity(h, mode) }.is_ok();
+            // SAFETY: flush compositor so the affinity change takes effect before capture.
+            unsafe {
+                let _ = DwmFlush();
+                let _ = DwmFlush();
+            }
+            LRESULT(isize::from(ok))
+        }
+        PATTERN_WINDOW_MENU_COUNT => LRESULT(MENU_OPENED.with(Cell::get) as isize),
+        PATTERN_WINDOW_RESET_MENU => {
+            MENU_OPENED.with(|m| m.set(0));
+            LRESULT(1)
+        }
+        WM_PAINT => {
+            let (ox, oy) = ORIGIN.with(|o| *o.borrow());
+            let mut cr = RECT::default();
+            let mut origin = POINT { x: 0, y: 0 };
+            // SAFETY: our own window; `cr` and `origin` are live locals.
+            unsafe {
+                let _ = GetClientRect(h, &mut cr);
+                let _ = ClientToScreen(h, &mut origin);
+            }
+            let (w, hgt) = ((cr.right - cr.left).max(1), (cr.bottom - cr.top).max(1));
+            let mut pixels = Vec::with_capacity(w as usize * hgt as usize * 4);
+            for dy in 0..hgt {
+                for dx in 0..w {
+                    let px = (origin.x + dx - ox).max(0) as u32;
+                    let py = (origin.y + dy - oy).max(0) as u32;
+                    pixels.extend_from_slice(&pattern_pixel(px, py));
+                }
+            }
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -hgt,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut ps = PAINTSTRUCT::default();
+            // SAFETY: `pixels` holds w * hgt 32-bit pixels as `info` describes.
+            unsafe {
+                let dc = BeginPaint(h, &mut ps);
+                SetDIBitsToDevice(
+                    dc,
+                    0,
+                    0,
+                    w as u32,
+                    hgt as u32,
+                    0,
+                    0,
+                    0,
+                    hgt as u32,
+                    pixels.as_ptr().cast(),
+                    &info,
+                    DIB_RGB_COLORS,
+                );
+                let _ = EndPaint(h, &ps);
+            }
+            LRESULT(0)
+        }
+        // SAFETY: default handling for everything else.
+        _ => unsafe { DefWindowProcW(h, msg, wp, lp) },
+    }
+}
+
+/// Paints `--window-target`'s covering corner window with [`pattern_cover_pixel`].
+unsafe extern "system" fn cover_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg != WM_PAINT {
+        // SAFETY: default handling for everything else.
+        return unsafe { DefWindowProcW(h, msg, wp, lp) };
+    }
+    let (ox, oy) = ORIGIN.with(|o| *o.borrow());
+    let mut r = RECT::default();
+    // SAFETY: our own window; `r` is a live local.
+    let _ = unsafe { GetWindowRect(h, &mut r) };
+    let (w, hgt) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
+    let mut pixels = Vec::with_capacity(w as usize * hgt as usize * 4);
+    for y in r.top..r.top + hgt {
+        for x in r.left..r.left + w {
+            let px = (x - ox).max(0) as u32;
+            let py = (y - oy).max(0) as u32;
+            pixels.extend_from_slice(&pattern_cover_pixel(px, py));
+        }
+    }
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -hgt,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut ps = PAINTSTRUCT::default();
+    // SAFETY: `pixels` holds w * hgt 32-bit pixels as `info` describes.
+    unsafe {
+        let dc = BeginPaint(h, &mut ps);
+        SetDIBitsToDevice(
+            dc,
+            0,
+            0,
+            w as u32,
+            hgt as u32,
+            0,
+            0,
+            0,
+            hgt as u32,
+            pixels.as_ptr().cast(),
+            &info,
+            DIB_RGB_COLORS,
+        );
+        let _ = EndPaint(h, &ps);
+    }
+    LRESULT(0)
 }
 
 /// Paints the pattern for the place of an extra window.

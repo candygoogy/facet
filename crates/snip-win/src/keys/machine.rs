@@ -419,7 +419,6 @@ impl KeyMachine {
     /// forgotten too.
     pub fn sync_modifiers(&mut self, is_down: impl Fn(u16) -> bool) {
         self.passed.retain(|vk| is_down(*vk));
-        self.swallowing.retain(|&vk| is_down(vk));
         self.held = SIDED
             .iter()
             .filter(|(vk, _)| is_down(*vk))
@@ -430,6 +429,11 @@ impl KeyMachine {
         if self.held & ALT == 0 {
             self.alt_fired = false;
         }
+        // A swallowed PrtScn never becomes down in GetAsyncKeyState. During
+        // this Alt hold only its key-up distinguishes a second press from
+        // a repeat. Once Alt goes up, normal missed-key recovery applies.
+        self.swallowing
+            .retain(|&vk| (vk == VK_SNAPSHOT && self.alt_fired) || is_down(vk));
         if self.held & CTRL == 0 {
             self.ctrl_used = false;
         }
@@ -716,6 +720,28 @@ mod tests {
                 "alt {alt:#x}"
             );
         }
+    }
+
+    #[test]
+    fn alt_prt_scn_repeat_survives_the_hooks_async_key_check() {
+        let mut m = with_alt_prt_scn();
+        let trigger = SwallowAndTrigger(Trigger::WindowNow);
+        assert_eq!(m.on_event(down(VK_LMENU)), Pass);
+        // The hook synchronises before each down. Windows never received
+        // the swallowed PrtScn, so its async state shows only Alt.
+        for expected in [trigger, Swallow, Swallow] {
+            m.sync_modifiers(|vk| vk == VK_LMENU);
+            assert_eq!(m.on_event(down(PRT_SCN)), expected);
+        }
+        assert_eq!(m.on_event(up(PRT_SCN)), Swallow);
+        m.sync_modifiers(|vk| vk == VK_LMENU);
+        assert_eq!(m.on_event(down(PRT_SCN)), trigger);
+
+        // If its release was missed, a new Alt hold must still work.
+        assert_eq!(m.on_event(up(VK_LMENU)), PassAfterDummy);
+        assert_eq!(m.on_event(down(VK_LMENU)), Pass);
+        m.sync_modifiers(|vk| vk == VK_LMENU);
+        assert_eq!(m.on_event(down(PRT_SCN)), trigger);
     }
 
     #[test]

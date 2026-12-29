@@ -1089,9 +1089,8 @@ fn reusable_buffer(
 
 /// A sound sample with one memory buffer of at least `len` bytes, and whether it is new:
 /// one from `pool` that nothing else holds any more (the writer let it go), its attributes
-/// cleared; or a new one, its buffer rounded up to a power of two so blocks a little longer
-/// fit it too. A new one takes the place in `pool` of a free one too small, or joins it
-/// while it has fewer than [`AUDIO_SAMPLES`].
+/// cleared; or a new one. A new one replaces a free but too-small sample in `pool`, or
+/// joins it while it has fewer than [`AUDIO_SAMPLES`].
 fn reusable_audio_sample(
     pool: &mut Vec<IMFSample>,
     len: u32,
@@ -1115,7 +1114,14 @@ fn reusable_audio_sample(
         }
         small.get_or_insert(i);
     }
-    let cap = len.checked_next_power_of_two().unwrap_or(len);
+    // Leave room for a slightly longer block on reuse. During long stills the
+    // writer can queue thousands of samples beyond the pool, each used only once.
+    let room = pool.len() < AUDIO_SAMPLES;
+    let cap = if small.is_some() || room {
+        len.checked_next_power_of_two().unwrap_or(len)
+    } else {
+        len
+    };
     // SAFETY: plain Media Foundation allocations; the sample holds its own reference.
     let (s, b) = unsafe {
         let b = MFCreateMemoryBuffer(cap)?;
@@ -1125,7 +1131,7 @@ fn reusable_audio_sample(
     };
     match small {
         Some(i) => pool[i] = s.clone(),
-        None if pool.len() < AUDIO_SAMPLES => pool.push(s.clone()),
+        None if room => pool.push(s.clone()),
         None => {}
     }
     Ok((s, b, true))
@@ -1785,6 +1791,25 @@ mod tests {
         // SAFETY: a live buffer owned here.
         assert!(unsafe { larger.GetMaxLength() }.unwrap() >= 8193);
         drop(second);
+    }
+
+    #[test]
+    fn a_sound_block_outside_the_pool_needs_no_spare_capacity() {
+        let _mf = MfRuntime::start().unwrap();
+        let mut pool = Vec::new();
+        let mut held = Vec::new();
+        for _ in 0..AUDIO_SAMPLES {
+            let (s, _, _) = reusable_audio_sample(&mut pool, 7680).unwrap();
+            held.push(s);
+        }
+        let (_, buf, made) = reusable_audio_sample(&mut pool, 7680).unwrap();
+        assert!(made);
+        assert_eq!(pool.len(), AUDIO_SAMPLES);
+        // SAFETY: a live buffer owned here.
+        assert_eq!(unsafe { buf.GetMaxLength() }.unwrap(), 7680);
+        drop(held);
+        let (_, _, made) = reusable_audio_sample(&mut pool, 7684).unwrap();
+        assert!(!made, "the reusable samples still have room to grow");
     }
 
     #[test]
