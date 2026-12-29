@@ -83,12 +83,14 @@ pub(super) fn try_smart(
     // The head's share of the bar is its share of the time.
     let share = (key_time - t0) as f64 / (t1 - t0) as f64;
     let head_progress = |p: f32| progress((f64::from(p) * share) as f32);
+    // Encoded as the source was, so that its encoder writes the source's parameter sets.
+    // The precheck is skipped for a cut at zero. Also retry here
+    // when it could not read the file or determine a rate.
+    let writer_fps = writer_fps.or_else(|| super::stored_fps(src));
     let head = Head {
         until: key_time,
-        // Encoded as the source was, so that its encoder writes the source's parameter sets.
-        // The precheck is skipped for a cut at zero. Also retry here
-        // when it could not read the file or determine a rate.
-        writer_fps: writer_fps.or_else(|| super::stored_fps(src)),
+        writer_fps,
+        expected: super::HeadFormat::predict(&native, writer_fps.unwrap_or(fps)),
     };
     let result = transcode_with_fallback(src, range, &head_path, &head_progress, Some(head))
         .and_then(|_| {
