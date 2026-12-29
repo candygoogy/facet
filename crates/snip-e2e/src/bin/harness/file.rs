@@ -613,11 +613,18 @@ impl FileRig<'_> {
                     return Err(format!("{label} changed after a later edit"));
                 }
             }
-            // Undo the pen stroke and the crop so closing the untitled editor does not prompt
-            // to save changes.
-            sys::press_ctrl(u16::from(b'Z'));
-            sys::press_ctrl(u16::from(b'Z'));
-            Ok(())
+            // A posted WM_CLOSE can overtake keyboard input. Wait for a copy
+            // ordered after both undos and verify it is the original picture.
+            sys::empty_clipboard();
+            let seq3 = sys::clipboard_sequence();
+            for key in b"ZZC" {
+                if !sys::press_ctrl(u16::from(*key)) {
+                    return Err("undo and copy in the editor was refused".to_owned());
+                }
+            }
+            wait::clipboard_change(seq3, CLIPBOARD_LIMIT)?;
+            check_rect(self.ctx, &clipboard_picture(CLIPBOARD_LIMIT)?, bounds)
+                .map_err(|e| format!("editor after undoing stroke and crop: {e}"))
         })();
 
         let closed = close_editor(self.pid, h);
