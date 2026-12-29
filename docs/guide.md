@@ -88,7 +88,7 @@ With words selected, Ctrl+C copies those words. Otherwise it copies the picture,
 
 ## The editor
 
-Click the notification to open the capture in an editor window. It has the same tools, plus crop, zoom and a colour picker that copies a pixel's colour as HEX or RGB. While **Automatically copy changes** is on, each finished edit goes to the clipboard. Press Ctrl+Shift+C, or right-click the picture and choose **Copy as PNG file**, to copy the cropped and marked-up picture as a PNG file; later edits don't change that file. The "…" menu can save over the current file (when editing one), pin the picture, open your Screenshots folder and open Settings.
+Click the notification to open the capture in an editor window. It has the same tools, plus crop, zoom and a colour picker that copies a pixel's colour as HEX or RGB. While **Automatically copy changes** is on, each finished edit goes to the clipboard. To copy the cropped and marked-up picture as a PNG file, hold Shift while clicking **Copy**, press Ctrl+Shift+C or right-click the picture and choose **Copy as PNG file**. Later edits don't change that file. The "…" menu can save over the current file (when editing one), pin the picture, open your Screenshots folder and open Settings.
 
 ### Open a picture
 
