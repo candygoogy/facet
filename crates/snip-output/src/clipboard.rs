@@ -2452,7 +2452,7 @@ fn decode_dib(b: &[u8]) -> Option<Bitmap> {
     }
     let stride = (w as usize).checked_mul(4)?;
     let len = stride.checked_mul(h as usize)?;
-    let mut offset = header;
+    let mut offset = header.checked_add(colours.checked_mul(4)?)?;
     let mut has_alpha_mask = false;
     match compression {
         BI_RGB => {}
@@ -2463,7 +2463,7 @@ fn decode_dib(b: &[u8]) -> Option<Bitmap> {
                 return None;
             }
             if header == 40 {
-                offset += 12;
+                offset = offset.checked_add(12)?;
             } else {
                 if header >= 56 && read_u32(b, 52) == Some(ALPHA_MASK) {
                     has_alpha_mask = true;
@@ -2472,15 +2472,16 @@ fn decode_dib(b: &[u8]) -> Option<Bitmap> {
                 // header and copying the rest as it is, the masks after the 40-byte header
                 // included: skip them when they are there and the block has room for them.
                 let after = [header, header + 4, header + 8].map(|at| read_u32(b, at));
-                let room = header.checked_add(12)?.checked_add(len)? <= b.len();
-                if room && after == masks.map(Some) {
-                    offset += 12;
+                // Allow for the colour table too. Its first three colours can
+                // be red, green and blue, byte for byte the same as the masks.
+                let with_masks = offset.checked_add(12)?;
+                if with_masks.checked_add(len)? <= b.len() && after == masks.map(Some) {
+                    offset = with_masks;
                 }
             }
         }
         _ => return None,
     }
-    offset = offset.checked_add(colours.checked_mul(4)?)?;
     let data = b.get(offset..)?.get(..len)?;
     let alpha_used = has_alpha_mask || has_any_alpha(data);
     let mut bgra = vec![0; data.len()];
@@ -3857,6 +3858,29 @@ mod tests {
         drop(request);
         assert!(matches!(rx.try_recv(), Ok(Err(ClipError::Win(_)))));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_dibv5_palette_can_start_with_the_same_red_green_and_blue_as_the_masks() {
+        let picture = Bitmap {
+            size: Size { w: 2, h: 1 },
+            bgra: vec![1, 2, 3, 255, 4, 5, 6, 255],
+        };
+        let mut block = dibv5(&picture);
+        block[32..36].copy_from_slice(&3u32.to_le_bytes());
+        let masks = [RED_MASK, GREEN_MASK, BLUE_MASK];
+        // Three RGBQUADs of a palette can look just like repeated masks.
+        block.splice(
+            V5_HEADER..V5_HEADER,
+            masks.into_iter().flat_map(u32::to_le_bytes),
+        );
+        assert_eq!(decode_dib(&block).as_ref(), Some(&picture));
+        // A widened DIB may also have an actual copy of the masks before its palette.
+        block.splice(
+            V5_HEADER..V5_HEADER,
+            masks.into_iter().flat_map(u32::to_le_bytes),
+        );
+        assert_eq!(decode_dib(&block).as_ref(), Some(&picture));
     }
 
     /// Windows makes a CF_DIBV5 from a CF_DIB with BI_BITFIELDS by widening the header and
