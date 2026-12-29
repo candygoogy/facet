@@ -560,6 +560,8 @@ enum Event {
     /// turned off (named for the log): a recording under way stops and keeps its file, a
     /// countdown is discarded.
     StopRecording(&'static str),
+    /// The session display is on, including the first notice at registration.
+    DisplayOn,
     /// The session unlocked.
     Unlocked,
     Args(Vec<String>),
@@ -1412,6 +1414,21 @@ fn png_failure(why: &'static str) -> snip_output::ClipError {
     WinError::new(why, windows::Win32::Foundation::E_FAIL.0).into()
 }
 
+/// Pixels for a file copy can arrive after a later copy has already won.
+fn png_copy_bytes(
+    picture: &Bitmap,
+    superseded: impl Fn() -> bool,
+) -> Result<Vec<u8>, snip_output::ClipError> {
+    if superseded() {
+        return Err(snip_output::ClipError::Newer);
+    }
+    let bytes = snip_output::encode::encode_png_fast(picture, &superseded);
+    if superseded() {
+        return Err(snip_output::ClipError::Newer);
+    }
+    bytes.ok_or_else(|| png_failure("cannot encode PNG copy"))
+}
+
 fn place_png(
     folder: &Path,
     picture: Arc<Bitmap>,
@@ -1419,8 +1436,7 @@ fn place_png(
     place: &PlacePng,
 ) -> Result<(), snip_output::ClipError> {
     let name = file_name(Kind::Screenshot, local_now(), "png");
-    let bytes = snip_output::encode::encode_png_fast(&picture, || false)
-        .ok_or_else(|| png_failure("cannot encode PNG copy"))?;
+    let bytes = png_copy_bytes(&picture, || ticket.superseded())?;
     drop(picture);
     let path = snip_output::write_unique(folder, &name, &bytes)
         .map_err(|_| png_failure("cannot write PNG copy"))?;
@@ -2048,6 +2064,35 @@ fn should_warm_duplication(full_screen_app: bool) -> bool {
     !full_screen_app
 }
 
+/// A display's return is a chance to leave a working software fallback.
+/// Windows also reports the current state at registration. Only an off
+/// followed by on earns a retry, and a second off cancels a pending one.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum DeviceRetry {
+    #[default]
+    None,
+    DisplayOff,
+    Pending,
+}
+
+impl DeviceRetry {
+    fn display_on(&mut self, software: bool) -> bool {
+        if *self != Self::DisplayOff {
+            return false;
+        }
+        *self = if software { Self::Pending } else { Self::None };
+        software
+    }
+
+    fn take_if_idle(&mut self, busy: bool) -> bool {
+        if busy || *self != Self::Pending {
+            return false;
+        }
+        *self = Self::None;
+        true
+    }
+}
+
 /// Trimming has to wait for prepared capture textures too. The prefix's own
 /// paint cooldown still depends only on drawing.
 fn graphics_in_use<T>(drawing: bool, prefix: &Warm<Option<T>>) -> bool {
@@ -2664,6 +2709,8 @@ enum PinFlat {
 struct PinWork {
     what: PinFlat,
     work: Flattening,
+    /// For a large pin read back in one strip, the crop to fill around it.
+    strip: Option<PinStrip>,
     /// The bands back at the last look ([`Flattening::arrived`]).
     arrived: usize,
     /// When the card last gave something back: a band, or at first the start.
@@ -2675,6 +2722,7 @@ impl PinWork {
         PinWork {
             what,
             work,
+            strip: None,
             arrived: 0,
             since: Instant::now(),
         }
@@ -2702,12 +2750,24 @@ impl PinWork {
     }
 }
 
+struct PinStrip {
+    original: Arc<Bitmap>,
+    crop: Rect,
+    area: Rect,
+}
+
 /// The picture [`App::fit_large_pin`] scales down.
 enum LargePin {
     /// Flattened with its drawing.
     Flat(Bitmap),
     /// The editor's own copy, with no drawing: read, not taken.
     Original(Arc<Bitmap>),
+    /// A crop alone, or with one band of changed rows.
+    Crop {
+        original: Arc<Bitmap>,
+        bounds: Rect,
+        rows: Option<(Rect, Bitmap)>,
+    },
 }
 
 /// High-frequency pointer messages whose per-packet `App::drain()` is deferred to the end of
@@ -3002,6 +3062,8 @@ pub struct App {
     unsaved_round: Option<UnsavedRound>,
     /// The renderer the overlay and the editors share (none without windows).
     renderer: Option<Rc<Renderer>>,
+    /// A retry on hardware after the display returns while Core is on WARP.
+    device_retry: DeviceRetry,
     /// Its [`Renderer::generation`] the windows last followed ([`App::follow_device`]).
     device_generation: u64,
     /// Shows the Windows notification after a capture; none in this run: the card only.
@@ -3318,6 +3380,7 @@ impl App {
             pin_saves: Vec::new(),
             next_pin_save: 0,
             unsaved_round: None,
+            device_retry: DeviceRetry::default(),
             device_generation: renderer.as_ref().map_or(0, |r| r.generation()),
             renderer,
             notifier,
@@ -3384,7 +3447,7 @@ impl App {
         // Unregistered before the window is destroyed.
         app.watch_the_session();
         // The display turning off (WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE) stops a
-        // recording. Windows also sends the state at once; on, it changes nothing.
+        // recording. Only a later return to on may retry a graphics device.
         // SAFETY: our own window, on this thread; the GUID is a static the call only reads.
         // Unregistered before the window is destroyed.
         match unsafe {
@@ -3729,6 +3792,7 @@ impl App {
         }
         // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
         let _ = unsafe { KillTimer(Some(self.hwnd), LAYOUT_TIMER) };
+        self.retry_display_device();
         let Some(overlay) = self.overlay.as_mut() else {
             return;
         };
@@ -4828,6 +4892,7 @@ impl App {
         {
             return;
         }
+        self.retry_display_device();
         // A recording can take over the corner card without dismissing the screenshot.
         // By now any click queued for the old card has had a chance to run.
         self.forget_finished_capture();
@@ -4894,6 +4959,53 @@ impl App {
     fn renew_retired_overlay(&mut self) {
         if self.overlay.as_mut().is_some_and(Overlay::take_retired) {
             self.schedule_layout_warm();
+        }
+    }
+
+    /// A quiet pin may still be waiting for its PNG to rebuild from.
+    fn device_retry_blocked(&self) -> bool {
+        self.locked == Some(true)
+            || self.pins.count() != 0
+            || self.pins.is_covered()
+            || graphics_in_use(self.renderer_in_use(), &self.warm)
+    }
+
+    /// Wait for the new display layout to settle. If there is a capture,
+    /// pin or editor, the ordinary idle trim will try once it ends.
+    fn schedule_device_retry(&mut self) {
+        if self.device_retry == DeviceRetry::Pending {
+            self.idle_trim.mark_used();
+            if !self.device_retry_blocked() {
+                self.schedule_layout_warm();
+            }
+        }
+    }
+
+    /// Called only from the layout and idle timers.
+    fn retry_display_device(&mut self) {
+        if self.device_retry != DeviceRetry::Pending {
+            return;
+        }
+        let busy = self.device_retry_blocked();
+        if !self.device_retry.take_if_idle(busy) {
+            return;
+        }
+        let Some(renderer) = self.renderer.as_ref() else {
+            return;
+        };
+        self.mailbox.watch.working(Work::DEVICE);
+        match renderer.retry_hardware() {
+            Ok(true) => {
+                self.pins.defer_spare();
+                self.pin_menu_slot.borrow_mut().take();
+                self.toast_slot.borrow_mut().take();
+                self.card_slot.borrow_mut().take();
+                self.tray_menu_slot.borrow_mut().take();
+                self.follow_device();
+                self.prepare_transients();
+            }
+            Ok(false) => {}
+            Err(e) => warn!("display: keeping the software device: {e}"),
         }
     }
 
@@ -5370,6 +5482,9 @@ impl App {
                 info!(?reason, "test: the session's notice is ignored");
             }
             Event::CloseOverlay(reason) => {
+                if reason == CloseReason::DisplayOff {
+                    self.device_retry = DeviceRetry::DisplayOff;
+                }
                 if reason == CloseReason::SessionLocked {
                     self.set_locked(true);
                 }
@@ -5396,6 +5511,15 @@ impl App {
                 }
             }
             Event::StopRecording(why) => self.stop_recording_for(why),
+            Event::DisplayOn => {
+                let software = self
+                    .renderer
+                    .as_ref()
+                    .is_some_and(|r| r.backend() == snip_render::Backend::Software);
+                if self.device_retry.display_on(software) {
+                    self.schedule_device_retry();
+                }
+            }
             Event::Unlocked => self.set_locked(false),
             Event::Args(args) => match parse_command(&args) {
                 Ok(c) if crate::command::window_may_carry(&c) => self.on_command(c),
@@ -5690,6 +5814,7 @@ impl App {
         if before != Some(true) {
             return;
         }
+        self.schedule_device_retry();
         let Held { toast, clip } = std::mem::take(&mut self.held);
         if let Some((id, clip, auto_save)) = clip {
             self.show_clip_notice(id, clip, auto_save);
@@ -9009,21 +9134,50 @@ impl App {
             self.fit_large_pin(editor, centre, LargePin::Original(src.picture));
             return;
         }
-        // Painted and read back band by band on later turns ([`App::poll_pin_flattens`]),
-        // never all at once on this thread.
-        match snip_render::start_flatten_image(
+        if src.drawing.objects().next().is_none() {
+            self.fit_large_pin(
+                editor,
+                centre,
+                LargePin::Crop {
+                    original: src.picture,
+                    bounds: src.part,
+                    rows: None,
+                },
+            );
+            return;
+        }
+        let mut strip = None;
+        let work = if let Some((area, work)) = snip_render::start_painted_strip(
             renderer,
             &src.picture,
             &src.image,
-            src.drawing,
-            Point { x: 0, y: 0 },
-            &Region::Rect(src.part),
-            None,
+            &src.drawing,
+            src.part,
         ) {
+            strip = Some(PinStrip {
+                original: src.picture,
+                crop: src.part,
+                area,
+            });
+            Ok(work)
+        } else {
+            // Paint and read back band by band on later turns.
+            snip_render::start_flatten_image(
+                renderer,
+                &src.picture,
+                &src.image,
+                src.drawing,
+                Point { x: 0, y: 0 },
+                &Region::Rect(src.part),
+                None,
+            )
+        };
+        match work {
             Ok(mut work) => {
                 work.wake_with(self.mailbox.waker());
-                self.pin_flattens
-                    .push(PinWork::new(PinFlat::Large { editor, centre }, work));
+                let mut pin = PinWork::new(PinFlat::Large { editor, centre }, work);
+                pin.strip = strip;
+                self.pin_flattens.push(pin);
                 self.poll_pin_flattens();
             }
             Err(e) => self.editor_pin_failed(editor, &e),
@@ -9049,6 +9203,25 @@ impl App {
                 let fitted = match picture {
                     LargePin::Flat(b) => fit_bitmap_side(b),
                     LargePin::Original(picture) => fit_bitmap_side_of(&picture),
+                    LargePin::Crop {
+                        original,
+                        bounds,
+                        rows,
+                    } => {
+                        let max = snip_geometry::Size {
+                            w: MAX_BITMAP_SIDE,
+                            h: MAX_BITMAP_SIDE,
+                        };
+                        let strip = rows.as_ref().map(|(area, pixels)| (*area, pixels));
+                        let fitted =
+                            snip_render::thumbnail_with_strip(&original, bounds, strip, max);
+                        info!(
+                            w = fitted.size.w,
+                            h = fitted.size.h,
+                            "pin: clipboard picture scaled down to fit the graphics card"
+                        );
+                        fitted
+                    }
                 };
                 info!(
                     ms = ms_since(started),
@@ -9219,8 +9392,16 @@ impl App {
                     self.encode_pin_png(id, Arc::new(bitmap));
                 }
                 (Ok(Some(bitmap)), PinFlat::Large { editor, centre }) => {
-                    self.pin_flattens.swap_remove(i);
-                    self.fit_large_pin(editor, centre, LargePin::Flat(bitmap));
+                    let pin = self.pin_flattens.swap_remove(i);
+                    let picture = match pin.strip {
+                        Some(strip) => LargePin::Crop {
+                            original: strip.original,
+                            bounds: strip.crop,
+                            rows: Some((strip.area, bitmap)),
+                        },
+                        None => LargePin::Flat(bitmap),
+                    };
+                    self.fit_large_pin(editor, centre, picture);
                 }
                 (Err(e), PinFlat::Png(id)) => {
                     self.pin_flattens.swap_remove(i);
@@ -10675,6 +10856,8 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             } else {
                 None
             };
+            // PowerMonitorOn, from GUID_SESSION_DISPLAY_STATUS only.
+            let on = (display == Some(1)).then_some(Event::DisplayOn);
             let close = windows_close_reason(msg, wp.0, display).map(Event::CloseOverlay);
             let stop = recording_stop_reason(msg, wp.0, display).map(Event::StopRecording);
             let unlocked = (msg == WM_WTSSESSION_CHANGE && wp.0 == WTS_SESSION_UNLOCK as usize)
@@ -10690,12 +10873,12 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                 });
             }
-            if close.is_some() || stop.is_some() || unlocked.is_some() {
+            if close.is_some() || stop.is_some() || unlocked.is_some() || on.is_some() {
                 MAILBOX.with(|cell| {
                     if let Ok(slot) = cell.try_borrow()
                         && let Some(mailbox) = slot.as_ref()
                     {
-                        let events = close.into_iter().chain(stop).chain(unlocked);
+                        let events = close.into_iter().chain(stop).chain(unlocked).chain(on);
                         events.for_each(|e| mailbox.send(e));
                     }
                 });
@@ -15061,6 +15244,32 @@ mod tests {
     }
 
     #[test]
+    fn switch_back_once_after_display_on_when_the_software_device_is_idle() {
+        let mut retry = DeviceRetry::default();
+        // Windows sends the initial state when the window registers.
+        assert!(!retry.display_on(true));
+        retry = DeviceRetry::DisplayOff;
+        assert!(!retry.display_on(false));
+        assert!(!retry.take_if_idle(false));
+
+        retry = DeviceRetry::DisplayOff;
+        assert!(retry.display_on(true));
+        assert!(!retry.display_on(true));
+        // A capture, a pin or an editor is still using the device.
+        assert!(!retry.take_if_idle(true));
+        assert!(retry.take_if_idle(false));
+        assert!(!retry.take_if_idle(false));
+
+        // A second off notice cancels the queued retry until the next on.
+        retry = DeviceRetry::DisplayOff;
+        assert!(retry.display_on(true));
+        retry = DeviceRetry::DisplayOff;
+        assert!(!retry.take_if_idle(false));
+        assert!(retry.display_on(true));
+        assert!(retry.take_if_idle(false));
+    }
+
+    #[test]
     fn unlock_connect_resume_and_other_notices_leave_the_overlay_alone() {
         use windows::Win32::UI::WindowsAndMessaging::{
             PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
@@ -16704,6 +16913,29 @@ enabled = false
             assert_eq!(sweep(vec![]), 1);
             drop(app);
             std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn png_file_copy_stops_before_writing_an_obsolete_picture() {
+        let mut picture = Bitmap::new(snip_geometry::Size { w: 17, h: 31 });
+        picture.bgra.fill(255);
+        let fresh = png_copy_bytes(&picture, || false).unwrap();
+        assert_eq!(
+            snip_output::encode::decode_png(&fresh),
+            Some(picture.clone())
+        );
+        for lost_at in [1, 2] {
+            let polls = Cell::new(0);
+            let result = png_copy_bytes(&picture, || {
+                polls.set(polls.get() + 1);
+                polls.get() >= lost_at
+            });
+            assert!(matches!(result, Err(snip_output::ClipError::Newer)));
+            assert!(polls.get() >= lost_at);
+            if lost_at == 1 {
+                assert_eq!(polls.get(), 1);
+            }
         }
     }
 

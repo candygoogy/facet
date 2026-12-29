@@ -100,10 +100,11 @@ impl AudioChanges {
         // SAFETY: second is a live local; the call cannot fail since Windows XP.
         let _ = unsafe { QueryPerformanceFrequency(&mut second) };
         let now = AudioChoice::now(true).at;
+        let limit = second.saturating_mul(3) / 2;
         [self.microphone, self.system_sound]
             .into_iter()
             .flatten()
-            .any(|c| c.value && now - c.at > second * 3 / 2)
+            .any(|c| c.value && now.saturating_sub(c.at) > limit)
     }
 }
 

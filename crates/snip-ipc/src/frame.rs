@@ -171,14 +171,6 @@ impl SmallFrameWriter {
         }
     }
 
-    fn reset_payload(&mut self) {
-        if let Some(v) = &mut self.heap {
-            v.truncate(4);
-        } else {
-            self.len = 4;
-        }
-    }
-
     fn finish(mut self) -> EncodedFrame {
         if let Some(mut v) = self.heap {
             let body_len = v.len().saturating_sub(4);
@@ -190,10 +182,6 @@ impl SmallFrameWriter {
                 body_len,
                 "encoded frame header length must match body length"
             );
-            debug_assert!(
-                body_len <= MAX_FRAME,
-                "encoded frame body length exceeds MAX_FRAME"
-            );
             EncodedFrame::Heap(v)
         } else {
             let body_len = self.len.saturating_sub(4);
@@ -204,10 +192,6 @@ impl SmallFrameWriter {
                 u32::from_le_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize,
                 body_len,
                 "encoded frame header length must match body length"
-            );
-            debug_assert!(
-                body_len <= MAX_FRAME,
-                "encoded frame body length exceeds MAX_FRAME"
             );
             EncodedFrame::Stack {
                 buf: self.buf,
@@ -243,12 +227,18 @@ impl Write for SmallFrameWriter {
 }
 
 /// Any message as a frame: the length, then JSON, avoiding heap allocation for small frames.
-pub(crate) fn encode_message_small<T: Serialize>(m: &T) -> EncodedFrame {
+/// Returns [`IpcError::NotJson`] when serialization fails (e.g. a non-UTF-8 path) and
+/// [`IpcError::TooLarge`] when the body exceeds [`MAX_FRAME`].
+pub(crate) fn try_encode_message_small<T: Serialize>(m: &T) -> Result<EncodedFrame, IpcError> {
     let mut writer = SmallFrameWriter::new();
     if serde_json::to_writer(&mut writer, m).is_err() {
-        writer.reset_payload();
+        return Err(IpcError::NotJson);
     }
-    writer.finish()
+    let frame = writer.finish();
+    if frame.as_slice().len().saturating_sub(4) > MAX_FRAME {
+        return Err(IpcError::TooLarge);
+    }
+    Ok(frame)
 }
 
 /// Any message as a frame: the length, then JSON.
@@ -265,10 +255,6 @@ pub(crate) fn encode_message<T: Serialize>(m: &T) -> Vec<u8> {
         u32::from_le_bytes([out[0], out[1], out[2], out[3]]) as usize,
         body_len,
         "encoded frame header length must match body length"
-    );
-    debug_assert!(
-        body_len <= MAX_FRAME,
-        "encoded frame body length exceeds MAX_FRAME"
     );
     out
 }
@@ -393,7 +379,7 @@ mod tests {
 
     #[test]
     fn small_frame_encode_and_read_use_stack_and_spill_to_heap() {
-        let small = encode_message_small(&Request::FirstNotification);
+        let small = try_encode_message_small(&Request::FirstNotification).expect("small frame");
         assert!(matches!(small, EncodedFrame::Stack { .. }));
         assert_eq!(
             small.as_slice(),
@@ -416,7 +402,7 @@ mod tests {
             failed_shortcuts: Vec::new(),
             first_run_done: true,
         };
-        let large = encode_message_small(&large_reply);
+        let large = try_encode_message_small(&large_reply).expect("large frame");
         assert!(matches!(large, EncodedFrame::Heap(_)));
         assert_eq!(large.as_slice(), encode_reply(&large_reply));
         let body = read_frame_small(&mut large.as_slice()).expect("large body");

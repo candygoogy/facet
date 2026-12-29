@@ -393,7 +393,7 @@ const VIGNETTES_KEPT: usize = 4;
 impl std::fmt::Debug for Renderer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Renderer")
-            .field("backend", &self.used.get())
+            .field("backend", &self.backend())
             .field("generation", &self.generation.get())
             .finish_non_exhaustive()
     }
@@ -534,7 +534,12 @@ impl Renderer {
 
     /// The backend in use: `Software` after a fallback from `Hardware`.
     pub fn backend(&self) -> Backend {
-        self.used.get()
+        // A device supplied by the video helper can also be WARP.
+        if self.dev.borrow().software {
+            Backend::Software
+        } else {
+            self.used.get()
+        }
     }
 
     /// The Direct3D 11 device everything is painted with. Capture makes the frozen
@@ -619,12 +624,41 @@ impl Renderer {
         self.renew().map(|()| true)
     }
 
+    /// Tries hardware again after the display returns. Keep the working fallback
+    /// and all its targets until a complete hardware device is ready. As after
+    /// recovery, a true result means all holders must follow the new generation.
+    pub fn retry_hardware(&self) -> Result<bool, WinError> {
+        self.retry_hardware_with(|| {
+            DeviceState::on(&self.factory, hardware_or_test_failure(self.video)?)
+        })
+    }
+
+    fn retry_hardware_with(
+        &self,
+        make: impl FnOnce() -> Result<DeviceState, WinError>,
+    ) -> Result<bool, WinError> {
+        if self.requested != Backend::Hardware || self.backend() != Backend::Software {
+            return Ok(false);
+        }
+        let dev = make()?;
+        if dev.software {
+            return Ok(false);
+        }
+        self.dev.borrow().mark_lost();
+        self.replace_device(dev, Backend::Hardware);
+        Ok(true)
+    }
+
     fn renew(&self) -> Result<(), WinError> {
         let (dev, used) = DeviceState::create(&self.factory, self.requested, self.video)?;
+        self.replace_device(dev, used);
+        Ok(())
+    }
+
+    fn replace_device(&self, dev: DeviceState, used: Backend) {
         *self.dev.borrow_mut() = Rc::new(dev);
         self.used.set(used);
         self.generation.set(self.generation.get() + 1);
-        Ok(())
     }
 
     /// The GPU scheduling priority of the device's work, relative to other programs' (-7
@@ -4381,6 +4415,43 @@ mod vignette_tests {
 mod software_tests {
     use super::*;
 
+    #[test]
+    fn only_a_hardware_fallback_retries_and_only_real_hardware_replaces_it() {
+        let mut r = Renderer::new(Backend::Software).unwrap();
+        let original = r.dev();
+        let requests = Cell::new(0);
+        // Keep all the devices off screen. Only the adapter answers change.
+        let try_adapter = |r: &Renderer, software: Option<bool>| {
+            r.retry_hardware_with(|| {
+                requests.set(requests.get() + 1);
+                let Some(software) = software else {
+                    return Err(lost());
+                };
+                let mut dev = DeviceState::create(&r.factory, Backend::Software, false)?.0;
+                dev.software = software;
+                Ok(dev)
+            })
+        };
+        // A picture test requested software on purpose.
+        assert!(!try_adapter(&r, Some(false)).unwrap());
+        assert_eq!(requests.get(), 0);
+
+        r.requested = Backend::Hardware;
+        assert!(try_adapter(&r, None).is_err());
+        assert!(!try_adapter(&r, Some(true)).unwrap());
+        assert!(Rc::ptr_eq(&original, &r.dev()));
+        assert!(!original.is_lost());
+        assert_eq!(r.generation(), 0);
+
+        assert!(try_adapter(&r, Some(false)).unwrap());
+        assert!(original.is_lost());
+        assert!(!r.device_lost());
+        assert_eq!(r.backend(), Backend::Hardware);
+        assert_eq!(r.generation(), 1);
+        assert!(!try_adapter(&r, Some(false)).unwrap());
+        assert_eq!(requests.get(), 3);
+    }
+
     /// Blurs are drawn another way on it, also when the device was made elsewhere.
     #[test]
     fn the_software_renderer_is_known_by_its_device() {
@@ -4388,6 +4459,7 @@ mod software_tests {
         assert!(r.dev().software);
         let same = Renderer::with_device(&r.dev().d3d).unwrap();
         assert!(same.dev().software);
+        assert_eq!(same.backend(), Backend::Software);
     }
 }
 

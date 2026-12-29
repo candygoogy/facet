@@ -24,16 +24,17 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, AnyElement, App, Bounds, BoxShadow, Context, Edges, ElementId, Entity, FocusHandle,
-    FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement as _, Pixels, RenderOnce, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, anchored, canvas, deferred,
-    div, point, px, svg,
+    AccessibleAction, Anchor, AnyElement, App, Bounds, BoxShadow, Context, Edges, ElementId,
+    Entity, FocusHandle, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement as _, Pixels, RenderOnce, Role, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Toggled, Window, anchored, canvas,
+    deferred, div, point, px, svg,
 };
 use snip_geometry::design::menu as m;
 
 use crate::theme::{FONT_TEXT, Palette, RADIUS_CONTROL, TypeRamp as _, palette, text_width};
 use crate::widgets::DebugSelector;
+use crate::widgets::a11y::A11yExt as _;
 use crate::widgets::controls::{Toggle, control_bevel, faded_lines, focus_ring, shows_focus};
 use crate::widgets::dial::DelayDial;
 use crate::widgets::icon::glyph;
@@ -372,8 +373,10 @@ fn measure_entries(entries: &[MenuEntry], metrics: MenuMetrics) -> (Vec<f32>, f3
     (item_tops, y)
 }
 
-/// The chosen row's 3 × 16 accent bar, at the row's left edge.
-fn accent_bar(p: &Palette, metrics: MenuMetrics) -> gpui::Div {
+/// The chosen row's 3 × 16 accent bar, at the row's left edge. Switches to
+/// `COLOR_HIGHLIGHTTEXT` in High Contrast over a highlighted row (`SettingsCombo` selected
+/// or hovered) so it stays visible instead of blending 1:1 into `COLOR_HIGHLIGHT`.
+fn accent_bar(p: &Palette, metrics: MenuMetrics, highlighted: bool) -> gpui::Div {
     let (w, h, r) = match metrics {
         MenuMetrics::Facet => m::BAR,
         MenuMetrics::SettingsCombo => (3.0, 16.0, 2.0),
@@ -385,7 +388,11 @@ fn accent_bar(p: &Palette, metrics: MenuMetrics) -> gpui::Div {
         .w(px(w))
         .h(px(h))
         .rounded(px(r))
-        .bg(p.accent)
+        .bg(if p.high_contrast && highlighted {
+            p.on_accent
+        } else {
+            p.accent
+        })
 }
 
 /// The surface's two shadows at `strength` (0 to 1).
@@ -638,6 +645,7 @@ struct Row {
     leaving: bool,
     hovered: bool,
     focused: bool,
+    active_descendant: bool,
 }
 
 fn render_row(
@@ -648,7 +656,7 @@ fn render_row(
     p: &Palette,
     window: &mut Window,
     cx: &mut App,
-) -> AnyElement {
+) -> impl gpui::Element {
     let Row {
         item,
         ix,
@@ -658,6 +666,7 @@ fn render_row(
         leaving,
         hovered,
         focused,
+        active_descendant,
     } = row;
     const ROW_IDS: [&str; 16] = [
         "row-0", "row-1", "row-2", "row-3", "row-4", "row-5", "row-6", "row-7", "row-8", "row-9",
@@ -746,6 +755,7 @@ fn render_row(
         (p.row_press, press_ink)
     };
     let row_radius = metrics.row_radius();
+    let key_shortcut = (!item.keys.is_empty()).then(|| item.keys.join("+"));
     div()
         .id(row_id.clone())
         .relative()
@@ -775,6 +785,13 @@ fn render_row(
         })
         .aria_label(item.label.clone())
         .aria_selected(item.selected)
+        .when_some(item.switch, |this, on| {
+            this.aria_toggled(if on { Toggled::True } else { Toggled::False })
+        })
+        .when_some(key_shortcut, |this, shortcut| {
+            this.aria_keyshortcuts(shortcut)
+        })
+        .when(active_descendant, |this| this.aria_active_descendant())
         .aria_position_in_set(ix + 1)
         .aria_size_of_set(count)
         .when_some(item.selector, |this, s| {
@@ -814,7 +831,9 @@ fn render_row(
                     pick(&slot_click, on_pick, action.as_ref(), window, cx);
                 })
         })
-        .when(item.selected, |this| this.child(accent_bar(p, metrics)))
+        .when(item.selected, |this| {
+            this.child(accent_bar(p, metrics, hc_highlighted))
+        })
         .when_some(leading, |this, el| this.child(el))
         .child(
             div()
@@ -840,7 +859,7 @@ fn render_row(
             )
         })
         .when(focused, |this| this.child(focus_ring(row_radius, p)))
-        .into_any_element()
+        .a11y_disabled(disabled)
 }
 
 /// Renders the floating surface of a menu or list, while it is open or fading away; `None`
@@ -946,8 +965,9 @@ pub(crate) fn render_surface(
                     leaving,
                     hovered: hovered_ix == Some(ix),
                     focused: show_kb_ring && focused_ix == Some(ix),
+                    active_descendant: !leaving && focused_ix == Some(ix),
                 };
-                rows.push(render_row(id, slot, row, metrics, &p, window, cx));
+                rows.push(render_row(id, slot, row, metrics, &p, window, cx).into_any_element());
                 ix += 1;
                 after_row = true;
             }
@@ -1274,12 +1294,17 @@ impl RenderOnce for FacetSelect {
         };
         let show_ring = shows_focus(&trigger_focus, window);
 
-        if self.disabled && (raw_pressed || raw_hovered) {
+        if self.disabled && (open || raw_pressed || raw_hovered) {
             slot.update(cx, |s, _| {
+                if s.open {
+                    s.close();
+                }
                 s.trigger_pressed = false;
                 s.trigger_hovered = false;
             });
         }
+        let open = open && !self.disabled;
+        let shown = shown && (!self.disabled || !cx.reduce_motion());
         let hovered = (raw_hovered || open) && !self.disabled;
         let is_pressed = !self.disabled && raw_pressed;
         let armed = self.armed;
@@ -1404,6 +1429,9 @@ impl RenderOnce for FacetSelect {
         let slot_up = slot.clone();
         let slot_out = slot.clone();
         let slot_key = slot.clone();
+        let slot_a11y_click = slot.clone();
+        let slot_a11y_expand = slot.clone();
+        let slot_a11y_collapse = slot.clone();
         let disabled = self.disabled;
         let tnum = self.tnum;
         // The raised look's lines fade with the grey.
@@ -1465,6 +1493,7 @@ impl RenderOnce for FacetSelect {
             })
             .role(Role::ComboBox)
             .aria_label(self.name)
+            .aria_value(label.clone())
             .aria_expanded(open)
             .when_some(self.selector, |this, s| {
                 this.debug_selector(move || s.format())
@@ -1472,6 +1501,31 @@ impl RenderOnce for FacetSelect {
             .when(!disabled, |this| {
                 this.cursor_pointer()
                     .track_focus(&trigger_focus)
+                    .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                        let was_open = slot_a11y_click.read(cx).open;
+                        slot_a11y_click.update(cx, |s, cx| {
+                            if was_open {
+                                s.close();
+                            } else {
+                                s.open_with(Some(selected_ix.unwrap_or(0)), window, cx);
+                            }
+                        });
+                        window.refresh();
+                    })
+                    .on_a11y_action(AccessibleAction::Expand, move |_, window, cx| {
+                        if !slot_a11y_expand.read(cx).open {
+                            slot_a11y_expand.update(cx, |s, cx| {
+                                s.open_with(Some(selected_ix.unwrap_or(0)), window, cx);
+                            });
+                            window.refresh();
+                        }
+                    })
+                    .on_a11y_action(AccessibleAction::Collapse, move |_, window, cx| {
+                        if slot_a11y_collapse.read(cx).open {
+                            slot_a11y_collapse.update(cx, |s, _| s.close());
+                            window.refresh();
+                        }
+                    })
                     .on_hover(move |over, window, cx| {
                         if slot_hover.read(cx).trigger_hovered != *over {
                             slot_hover.update(cx, |s, _| s.trigger_hovered = *over);
@@ -1547,7 +1601,8 @@ impl RenderOnce for FacetSelect {
                         grey,
                     )),
             )
-            .when(show_ring, |this| this.child(focus_ring(RADIUS_CONTROL, &p)));
+            .when(show_ring, |this| this.child(focus_ring(RADIUS_CONTROL, &p)))
+            .a11y_disabled(disabled);
 
         let items_source = self.items;
         let popup = shown
@@ -2140,5 +2195,128 @@ mod tests {
             "opening FacetSelect::lazy_items builds its menu items"
         );
         assert!(cx.debug_bounds("lazy-combo-list").is_some());
+    }
+
+    #[gpui::test]
+    #[allow(clippy::expect_used)]
+    fn a11y_menu_rows_expose_toggled_disabled_shortcuts_and_hc_bar(cx: &mut gpui::TestAppContext) {
+        use crate::theme::Palette;
+        use crate::widgets::a11y::{capture_in_render, inspect_node, windows_contrast_themes};
+        use gpui::{AppContext as _, Toggled};
+
+        let (switch_node, disabled_node, shortcut_node) = capture_in_render(cx, |window, cx| {
+            let slot = cx.new(|cx| PopupSlot::new(cx));
+            let id = ElementId::from("test-menu");
+            let p = palette(cx);
+            let sw = render_row(
+                &id,
+                &slot,
+                Row {
+                    item: MenuItem::new("Shortcuts").switch(true),
+                    ix: 0,
+                    count: 3,
+                    gap_above: false,
+                    listbox: false,
+                    leaving: false,
+                    hovered: false,
+                    focused: false,
+                    active_descendant: false,
+                },
+                MenuMetrics::Facet,
+                &p,
+                window,
+                cx,
+            );
+            let dis = render_row(
+                &id,
+                &slot,
+                Row {
+                    item: MenuItem::new("Pin from clipboard").disabled(true),
+                    ix: 1,
+                    count: 3,
+                    gap_above: true,
+                    listbox: false,
+                    leaving: false,
+                    hovered: false,
+                    focused: false,
+                    active_descendant: false,
+                },
+                MenuMetrics::Facet,
+                &p,
+                window,
+                cx,
+            );
+            let key = render_row(
+                &id,
+                &slot,
+                Row {
+                    item: MenuItem::new("Open a picture")
+                        .keys(vec!["Ctrl".into(), "O".into()], false),
+                    ix: 2,
+                    count: 3,
+                    gap_above: true,
+                    listbox: false,
+                    leaving: false,
+                    hovered: false,
+                    focused: false,
+                    active_descendant: false,
+                },
+                MenuMetrics::Facet,
+                &p,
+                window,
+                cx,
+            );
+            (inspect_node(&sw), inspect_node(&dis), inspect_node(&key))
+        });
+
+        let sw = switch_node.expect("switch row node");
+        assert_eq!(sw.role(), Role::MenuItemCheckBox);
+        assert_eq!(
+            sw.toggled(),
+            Some(Toggled::True),
+            "switch row must expose toggled state for UIA TogglePattern"
+        );
+
+        let dis = disabled_node.expect("disabled row node");
+        assert!(dis.is_disabled(), "disabled menu row must report disabled");
+
+        let key = shortcut_node.expect("shortcut row node");
+        assert_eq!(
+            key.keyboard_shortcut(),
+            Some("Ctrl+O"),
+            "menu row with keycaps must expose keyboard_shortcut"
+        );
+
+        for (name, hc) in windows_contrast_themes() {
+            let p = Palette::high_contrast(&hc);
+            let mut bar = accent_bar(&p, MenuMetrics::SettingsCombo, true);
+            assert_ne!(
+                bar.style().background,
+                Some(gpui::Fill::Color(p.subtle_hover.into())),
+                "{name}: High Contrast SettingsCombo accent bar must not match selected fill (1:1)"
+            );
+        }
+    }
+
+    #[gpui::test]
+    #[allow(clippy::expect_used)]
+    fn a11y_disabling_open_select_closes_popup(cx: &mut gpui::TestAppContext) {
+        use gpui::Modifiers;
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (host, cx) = cx.add_window_view(|_, _| SelectStateHost { disabled: false });
+        draw(cx);
+        let trigger = cx.debug_bounds("slot-combo").expect("slot-combo rendered");
+        cx.simulate_click(trigger.center(), Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds("slot-combo-list").is_some(), "opened");
+        host.update(cx, |h, cx| {
+            h.disabled = true;
+            cx.notify();
+        });
+        draw(cx);
+        assert!(
+            cx.debug_bounds("slot-combo-list").is_none(),
+            "disabling an open FacetSelect must close its popup"
+        );
     }
 }

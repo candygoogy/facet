@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::theme::{Palette, RADIUS_CONTROL, TypeRamp as _, palette};
 use crate::widgets::DebugSelector;
+use crate::widgets::a11y::A11yExt as _;
 use crate::widgets::icon::glyph;
 use crate::widgets::motion::{
     Easing, FAST, HOVER_FADE, NORMAL, Transition, accelerate, clear_pressed, decelerate,
@@ -402,6 +403,16 @@ impl Toggle {
     }
 }
 
+/// Knob fill on a disabled ON toggle track: in Windows High Contrast the disabled track is
+/// `GrayText`, so the knob switches to `Window` (`p.layer`) to stay visible.
+fn toggle_on_knob_disabled(p: &Palette) -> Hsla {
+    if p.high_contrast {
+        p.layer
+    } else {
+        p.toggle_knob_disabled
+    }
+}
+
 impl RenderOnce for Toggle {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = palette(cx);
@@ -547,7 +558,7 @@ impl RenderOnce for Toggle {
             p.toggle_knob_off
         };
         let knob_off_fill = mix(knob_off_live, p.toggle_knob_disabled, grey);
-        let knob_on_fill = mix(p.on_accent, p.toggle_knob_disabled, grey);
+        let knob_on_fill = mix(p.on_accent, toggle_on_knob_disabled(&p), grey);
         let on_change = self.on_change.clone();
         let knob_selector = self.selector.clone();
         let track_selector = self.selector.clone();
@@ -619,9 +630,10 @@ impl RenderOnce for Toggle {
                     }),
             )
             .when(show_ring, |this| {
+                let focus_label = self.label.clone();
                 this.child(
                     focus_ring(TRACK_H / 2.0, &p)
-                        .debug_selector(|| format!("switch-focus-{}", self.label)),
+                        .debug_selector(move || format!("switch-focus-{focus_label}")),
                 )
             });
 
@@ -632,12 +644,14 @@ impl RenderOnce for Toggle {
             .flex_none()
             .items_center()
             .gap(px(12.0))
-            .role(Role::Switch)
-            .aria_label(self.label)
-            .aria_toggled(if checked {
-                Toggled::True
-            } else {
-                Toggled::False
+            .when(!inert, |this| {
+                this.role(Role::Switch)
+                    .aria_label(self.label)
+                    .aria_toggled(if checked {
+                        Toggled::True
+                    } else {
+                        Toggled::False
+                    })
             })
             .when_some(focus.filter(|_| live), |this, focus| {
                 this.cursor_pointer().track_focus(&focus)
@@ -703,6 +717,7 @@ impl RenderOnce for Toggle {
                     ),
             )
             .child(track)
+            .a11y_disabled(disabled && !inert)
     }
 }
 
@@ -942,8 +957,8 @@ impl PushButton {
     }
 }
 
-impl RenderOnce for PushButton {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+impl PushButton {
+    fn build_element(self, window: &mut Window, cx: &mut App) -> impl Styled + gpui::Element {
         let p = palette(cx);
         let disabled = self.disabled;
         // An inert button only shows itself; it takes no input and is not announced.
@@ -1126,10 +1141,16 @@ impl RenderOnce for PushButton {
                 ButtonKind::Accent => this
                     .bg(mix(
                         if pressed { p.accent_pressed } else { p.accent },
-                        p.toggle_on_disabled,
+                        if p.high_contrast {
+                            p.ctrl_disabled
+                        } else {
+                            p.toggle_on_disabled
+                        },
                         grey,
                     ))
-                    .border_color(if pressed {
+                    .border_color(if p.high_contrast && disabled {
+                        p.text_disabled
+                    } else if pressed {
                         gpui::transparent_black()
                     } else {
                         p.on_accent_edge.opacity(raised)
@@ -1221,6 +1242,13 @@ impl RenderOnce for PushButton {
             })
             .when_some(self.trailing, |this, code| this.child(glyph(code, 12.0)))
             .when(show_ring, |this| this.child(focus_ring(radius, &p)))
+            .a11y_disabled(disabled && !inert)
+    }
+}
+
+impl RenderOnce for PushButton {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.build_element(window, cx)
     }
 }
 
@@ -1544,5 +1572,91 @@ mod tests {
         assert_eq!(old, 0.0);
         assert!(new > 0.0 && new < 1.0, "{new}");
         assert_eq!(swap_alphas(1.0), (0.0, 1.0));
+    }
+
+    #[gpui::test]
+    fn a11y_inert_toggle_is_excluded_from_tree(cx: &mut TestAppContext) {
+        let node = crate::widgets::a11y::capture_in_render(cx, |window, cx| {
+            let el = Toggle::new("sw-inert", "Shortcuts")
+                .checked(true)
+                .inert()
+                .render(window, cx)
+                .into_element();
+            crate::widgets::a11y::inspect_node(&el)
+        });
+        assert!(
+            node.is_none(),
+            "inert toggle must not leak a duplicate Role::Switch node"
+        );
+    }
+
+    #[gpui::test]
+    #[allow(clippy::expect_used)]
+    fn a11y_disabled_toggle_and_button_report_disabled(cx: &mut TestAppContext) {
+        let (toggle_node, button_node) =
+            crate::widgets::a11y::capture_in_render(cx, |window, cx| {
+                let t = Toggle::new("sw-dis", "Microphone")
+                    .checked(true)
+                    .disabled(true)
+                    .render(window, cx)
+                    .into_element();
+                let b = PushButton::new("btn-dis")
+                    .label("Reset")
+                    .disabled(true)
+                    .render(window, cx)
+                    .into_element();
+                (
+                    crate::widgets::a11y::inspect_node(&t),
+                    crate::widgets::a11y::inspect_node(&b),
+                )
+            });
+        let t = toggle_node.expect("disabled toggle stays in accessibility tree");
+        assert!(t.is_disabled(), "disabled toggle must report disabled");
+        let b = button_node.expect("disabled button stays in accessibility tree");
+        assert!(b.is_disabled(), "disabled button must report disabled");
+    }
+
+    #[gpui::test]
+    #[allow(clippy::expect_used)]
+    fn a11y_high_contrast_disabled_controls_keep_contrast(cx: &mut TestAppContext) {
+        use crate::theme::{Palette, Theme};
+        use crate::widgets::a11y::{capture_in_render, contrast_ratio, windows_contrast_themes};
+
+        for (ix, (name, hc)) in windows_contrast_themes().into_iter().enumerate() {
+            let p = Palette::high_contrast(&hc);
+            let knob = super::toggle_on_knob_disabled(&p);
+            let c = contrast_ratio(knob, gpui::Rgba::from(p.toggle_on_disabled));
+            assert!(
+                c >= 3.0,
+                "{name}: disabled ON toggle knob vs track contrast {c:.2} < 3.0"
+            );
+
+            cx.update(|cx| {
+                crate::theme::apply(
+                    Theme {
+                        dark: p.dark,
+                        accent: hc.highlight,
+                        accent_text: snip_win::AccentTextColors::fallback(p.dark),
+                        high_contrast: Some(hc),
+                    },
+                    cx,
+                );
+            });
+            let (bg, fg) = capture_in_render(cx, move |window, cx| {
+                let mut el = PushButton::new(("hc-acc", ix))
+                    .kind(ButtonKind::Accent)
+                    .label("Done")
+                    .disabled(true)
+                    .build_element(window, cx);
+                let st = el.style();
+                (st.background.clone(), st.text.color)
+            });
+            let fg = fg.expect("disabled accent button has text colour");
+            assert_ne!(
+                bg,
+                Some(gpui::Fill::Color(fg.into())),
+                "{name}: disabled accent button background must not equal its text colour"
+            );
+        }
     }
 }

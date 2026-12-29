@@ -615,6 +615,31 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn copy_jobs_and_their_bands_are_marked_as_catching_panics() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Ask the same question as the crash hook, without installing a hook
+        // or raising an exception in this process.
+        assert!(!panic_is_caught());
+        let copying = crate::copy_off_thread(|_| panic_is_caught(), None);
+        let background = crate::background_off_thread(|_| panic_is_caught(), None);
+        let missing = AtomicUsize::new(0);
+        let check = |_| {
+            if !panic_is_caught() {
+                missing.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        assert!(crate::split(257, &check));
+        assert!(crate::split_background(257, &check));
+        assert!(crate::split(1, &|_| {
+            assert!(crate::split_background(1, &check));
+        }));
+        let got = (copying.wait(), background.wait(), missing.into_inner());
+        assert_eq!(got, (Some(true), Some(true), 0));
+        assert!(!panic_is_caught());
+    }
+
     /// A real access violation under [`install_crash_records`]: the record names the
     /// exception, its module and offset, and the stack, and the process still ends with the
     /// exception's code, Windows handling it. Ignored: it makes a Windows error report (its

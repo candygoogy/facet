@@ -120,6 +120,55 @@ fn luma(f: &Frozen, bounds: Rect) -> Vec<u8> {
 }
 
 #[test]
+fn a_cached_background_serves_crops_that_do_not_need_the_shown_pointer() {
+    let _serial = crate::staging::tests::SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let bounds = rect(-731, -241, 0, 350);
+    let mark = rect(-130, -8, -114, 8);
+    let far = rect(-670, -215, -270, 85);
+    let near = rect(-330, -160, -30, 112);
+    let mut f = frozen(&[bounds], &[picture(bounds, None)]);
+    include(&mut f, cursor(mark));
+    luma(&f, bounds);
+    let cached = |f: &Frozen, r: Rect, clean| {
+        let parts = f.stage_parts(r, clean).unwrap();
+        assert_eq!(parts.len(), 1);
+        let staged = &parts[0].1;
+        drop(staged.map(true).unwrap().unwrap());
+        staged.cached
+    };
+    assert_eq!(cached(&f, far, false), Some((61 * 4, 26)));
+    assert_eq!(cached(&f, near, true), Some((401 * 4, 81)));
+    // A clean read from a nonzero offset must leave the entire background intact.
+    assert_eq!(analysis(&f, bounds), picture(bounds, None));
+    for shown in [true, false, true] {
+        f.show_pointer(shown);
+        assert_eq!(cached(&f, near, false), (!shown).then_some((401 * 4, 81)));
+        assert_eq!(
+            read_region(&f, &Region::Rect(near)).unwrap(),
+            picture(near, shown.then_some(mark))
+        );
+    }
+    crate::staging::release_of(&f.device);
+
+    let mut late = frozen(&[bounds], &[picture(bounds, Some(mark))]);
+    luma(&late, bounds);
+    late.clean_when_waited_for(0, picture(bounds, None))
+        .unwrap();
+    assert_eq!(cached(&late, near, true), None);
+    assert_eq!(late.settle(), [MonitorId(1)]);
+    assert_eq!(cached(&late, near, false), None);
+    luma(&late, bounds);
+    assert_eq!(cached(&late, near, false), Some((401 * 4, 81)));
+    assert_eq!(
+        read_region(&late, &Region::Rect(near)).unwrap(),
+        picture(near, None)
+    );
+    crate::staging::release_of(&late.device);
+}
+
+#[test]
 fn cached_edges_across_monitors_follow_their_own_pixels_and_exclude_pointer_changes() {
     let _serial = crate::staging::tests::SERIAL
         .lock()
@@ -812,6 +861,57 @@ fn hdr_is_tone_mapped_before_the_pointer_inverts_it() {
     }
 }
 
+fn still_at_freeze(c: &Snapshot) -> CursorState {
+    CursorState {
+        flags: 1,
+        handle: c.handle,
+        x: c.at.x,
+        y: c.at.y,
+    }
+}
+
+#[test]
+fn an_animated_pointer_changed_by_its_owner_keeps_the_frozen_shape() {
+    // At a seam the first monitor can see the handle change before the
+    // other one delivers a shape for the very same hotspot.
+    let mark = rect(-1, 10, 15, 26);
+    let same = still_at_freeze(&cursor(mark));
+    let changed = CursorState { handle: 2, ..same };
+    let shape = DXGI_OUTDUPL_POINTER_SHAPE_INFO {
+        Type: DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32,
+        Width: 16,
+        Height: 16,
+        Pitch: 64,
+        HotSpot: POINT { x: 1, y: 1 },
+    };
+    for (seen, current) in [
+        (true, Some(same)),
+        (false, Some(changed)),
+        (false, Some(CursorState { x: 1, ..same })),
+        (false, Some(CursorState { flags: 0, ..same })),
+        (false, None),
+    ] {
+        let mut c = cursor(mark);
+        c.animated = true;
+        let mut expected = picture(mark, None);
+        assert!(c.image.draw(mark, &mut expected.bgra));
+        if seen {
+            assert!(c.on_monitor(rect(-64, 0, 0, 48), Some(changed)));
+            assert!(c.moved);
+        }
+        let origin = Point { x: -1, y: 10 };
+        let pixels = [255; 16 * 16 * 4];
+        c.take_shape(origin, &shape, &pixels, current);
+        if current == Some(changed) {
+            // Moving back does not date a later driver frame to the freeze.
+            c.take_shape(origin, &shape, &pixels, Some(same));
+        }
+        let mut shown = picture(mark, None);
+        assert!(c.image.draw(mark, &mut shown.bgra));
+        assert!(shown == expected, "adopted the replacement cursor");
+    }
+}
+
 #[test]
 fn a_later_static_shape_at_the_same_position_does_not_replace_the_frozen_copy() {
     let mark = rect(8, 10, 24, 26);
@@ -825,7 +925,12 @@ fn a_later_static_shape_at_the_same_position_does_not_replace_the_frozen_copy() 
         Pitch: 64,
         HotSpot: POINT { x: 1, y: 1 },
     };
-    c.take_shape(Point { x: 8, y: 10 }, &shape, &[255; 16 * 16 * 4]);
+    c.take_shape(
+        Point { x: 8, y: 10 },
+        &shape,
+        &[255; 16 * 16 * 4],
+        Some(still_at_freeze(&c)),
+    );
     let mut shown = picture(mark, None);
     assert!(c.image.draw(mark, &mut shown.bgra));
     assert!(shown == want, "a later shape replaced the frozen pointer");
@@ -844,9 +949,24 @@ fn a_new_animation_step_replaces_the_fallback_but_a_later_move_does_not() {
         HotSpot: POINT { x: 1, y: 1 },
     };
     let correct = [88u8, 122, 214, 255].repeat(16 * 16);
-    c.take_shape(Point { x: 8, y: 10 }, &shape, &correct);
-    c.take_shape(Point { x: 9, y: 11 }, &shape, &[255; 16 * 16 * 4]);
-    c.take_shape(Point { x: 8, y: 10 }, &shape, &[0; 3]);
+    c.take_shape(
+        Point { x: 8, y: 10 },
+        &shape,
+        &correct,
+        Some(still_at_freeze(&c)),
+    );
+    c.take_shape(
+        Point { x: 9, y: 11 },
+        &shape,
+        &[255; 16 * 16 * 4],
+        Some(still_at_freeze(&c)),
+    );
+    c.take_shape(
+        Point { x: 8, y: 10 },
+        &shape,
+        &[0; 3],
+        Some(still_at_freeze(&c)),
+    );
     let mut f = frozen(&[mark], &[picture(mark, None)]);
     include(&mut f, c);
     assert_eq!(read_region(&f, &Region::Rect(mark)).unwrap().bgra, correct);

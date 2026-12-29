@@ -88,3 +88,299 @@ proptest! {
         prop_assert_eq!(decode_request(&body), Ok(r));
     }
 }
+
+/// Small deterministic SplitMix64 generator for fast, reproducible invariant checks.
+struct Rng(u64);
+
+impl Rng {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_i64(&mut self) -> i64 {
+        self.next_u64() as i64
+    }
+
+    fn next_u32(&mut self) -> u32 {
+        self.next_u64() as u32
+    }
+
+    fn next_bool(&mut self) -> bool {
+        self.next_u64() & 1 == 1
+    }
+}
+
+#[test]
+fn seeded_all_protocol_messages_round_trip_and_timestamps_never_overflow() {
+    use snip_ipc::{
+        Always, AudioChanges, AudioChoice, MicState, OpenFailure, PixelRect, RecState, RecordJob,
+        RecordingAudio, Reply, StopReason, Target, VideoReply, VideoRequest, clip_path_allowed,
+        encode_reply, validate,
+    };
+    use std::path::{Path, PathBuf};
+
+    let seed = 0xF00D_CAFE_2026_1229u64;
+    let mut rng = Rng(seed);
+    let modes = [
+        None,
+        Some(ModeName::Rectangle),
+        Some(ModeName::Window),
+        Some(ModeName::FullScreen),
+        Some(ModeName::Freeform),
+    ];
+    let delays = [0u8, 3, 5, 10];
+    let stops = [
+        StopReason::User,
+        StopReason::TargetClosed,
+        StopReason::TooSmall,
+        StopReason::DisplayLost,
+        StopReason::DiskFull,
+        StopReason::WriteFailed,
+        StopReason::EncoderFailed,
+        StopReason::HelperCrashed,
+        StopReason::NoMediaFeatures,
+    ];
+    let mics = [
+        MicState::On,
+        MicState::Off,
+        MicState::Missing,
+        MicState::Blocked,
+    ];
+
+    for case in 0..256usize {
+        // 1. Timestamps: `turned_on_too_long_ago` and `update::remaining` never panic on any i64.
+        let at = match case {
+            0 => i64::MIN,
+            1 => i64::MAX,
+            2 => 0,
+            3 => -1,
+            _ => rng.next_i64(),
+        };
+        let changes = AudioChanges {
+            microphone: Some(AudioChoice {
+                value: rng.next_bool(),
+                at,
+            }),
+            system_sound: rng.next_bool().then(|| AudioChoice {
+                value: rng.next_bool(),
+                at: rng.next_i64(),
+            }),
+        };
+        let _ = changes.turned_on_too_long_ago();
+        assert!(
+            !changes.turned_off().turned_on_too_long_ago(),
+            "seed={seed:#x} case={case}: turned_off must never report turned_on_too_long_ago"
+        );
+        let rem = snip_ipc::update::remaining(at);
+        if at <= 0 {
+            assert_eq!(
+                rem, None,
+                "seed={seed:#x} case={case}: non-positive sent={at}"
+            );
+        }
+        if let Some(d) = rem {
+            assert!(
+                d <= std::time::Duration::from_millis(1500),
+                "seed={seed:#x} case={case}: remaining {d:?} > 1500ms"
+            );
+        }
+
+        // 2. Every Core Request variant round-trips.
+        let req = match case % 16 {
+            0 => Request::Capture {
+                mode: modes[rng.next_u32() as usize % modes.len()],
+                delay_seconds: delays[rng.next_u32() as usize % delays.len()],
+            },
+            1 => Request::TextExtractor,
+            2 => Request::PinClipboard,
+            3 => Request::OpenPicture {
+                path: format!(r"D:\Shots\pic_{case}_{}.png", rng.next_u32()),
+            },
+            4 => Request::OpenClipboard {
+                sequence: rng.next_u32(),
+            },
+            5 => Request::Record {
+                mode: modes[rng.next_u32() as usize % modes.len()],
+            },
+            6 => Request::Pause,
+            7 => Request::Resume,
+            8 => Request::Quit,
+            9 => Request::PrepareUpdate {
+                quit: rng.next_bool(),
+                sent: at,
+            },
+            10 => Request::SettingsChanged,
+            11 => Request::Screenclip {
+                on: rng.next_bool(),
+            },
+            12 => Request::Status,
+            13 => Request::SettingsStatus(changes),
+            14 => Request::FirstNotification,
+            _ => Request::RecordingState {
+                state: RecState::Finished {
+                    job_id: rng.next_bool().then(|| format!("s-clip-id-{case}")),
+                    path: PathBuf::from(format!(r"D:\Videos\clip_{case}.mp4")),
+                    duration_ms: rng.next_u64(),
+                    stopped: stops[case % stops.len()],
+                    without_sound: rng.next_bool(),
+                    thumbnail: rng.next_bool().then(|| PathBuf::from(r"D:\Data\t.png")),
+                    opened: rng.next_bool(),
+                },
+            },
+        };
+        let wire = encode_request(&req);
+        let body = read_frame(&mut wire.as_slice())
+            .unwrap_or_else(|e| panic!("seed={seed:#x} case={case} read_frame req: {e:?}"));
+        assert_eq!(
+            decode_request(&body),
+            Ok(req),
+            "seed={seed:#x} case={case} core request roundtrip"
+        );
+
+        // 3. Every Core Reply variant round-trips.
+        let reply = match case % 4 {
+            0 => Reply::Ok,
+            1 => Reply::Status {
+                audio: rng.next_bool().then(|| RecordingAudio {
+                    microphone: rng.next_bool(),
+                    system_sound: rng.next_bool(),
+                }),
+                paused: rng.next_bool(),
+                recording: rng.next_bool(),
+                hook_alive: rng.next_bool(),
+                version: format!("0.9.{case}"),
+                always: match case % 4 {
+                    0 => Always::Off,
+                    1 => Always::On,
+                    2 => Always::NeedsUserStep {
+                        step: "open".into(),
+                    },
+                    _ => Always::Failed {
+                        why: "denied".into(),
+                    },
+                },
+                failed_shortcuts: vec!["PrtScn".into()],
+                first_run_done: rng.next_bool(),
+            },
+            2 => Reply::Refused {
+                reason: format!("reason-{case}"),
+            },
+            _ => Reply::OpenFailed {
+                error: match case % 8 {
+                    0 => OpenFailure::UnsupportedKind,
+                    1 => OpenFailure::MissingWebpCodec,
+                    2 => OpenFailure::NotFound,
+                    3 => OpenFailure::Unavailable,
+                    4 => OpenFailure::ClipboardChanged,
+                    5 => OpenFailure::Broken,
+                    6 => OpenFailure::TooLarge {
+                        width: rng.next_u32(),
+                        height: rng.next_u32(),
+                    },
+                    _ => OpenFailure::NoClipboardPicture,
+                },
+            },
+        };
+        let wire = encode_reply(&reply);
+        let body = read_frame(&mut wire.as_slice())
+            .unwrap_or_else(|e| panic!("seed={seed:#x} case={case} read_frame reply: {e:?}"));
+        assert_eq!(
+            decode_reply(&body),
+            Ok(reply),
+            "seed={seed:#x} case={case} core reply roundtrip"
+        );
+
+        // 4. VideoRequest / VideoReply and path validation over seeded inputs.
+        let vreq = match case % 6 {
+            0 => VideoRequest::Start {
+                job: RecordJob {
+                    target: Target::Zone {
+                        monitor: PixelRect {
+                            left: -1920,
+                            top: -1080,
+                            right: 1920,
+                            bottom: 1080,
+                        },
+                        rect: PixelRect {
+                            left: -500,
+                            top: -400,
+                            right: 500,
+                            bottom: 400,
+                        },
+                    },
+                    fps: if rng.next_bool() { 60 } else { 30 },
+                    system_sound: rng.next_bool(),
+                    microphone: rng.next_bool(),
+                    pointer: rng.next_bool(),
+                    countdown: rng.next_bool(),
+                    out_path: PathBuf::from(format!(r"D:\Videos\clip_{case}.mp4")),
+                    thumbnail_path: PathBuf::from(format!(r"D:\Data\thumb_{case}.png")),
+                    review: rng.next_bool(),
+                    from_start_bar: rng.next_bool(),
+                    bar_reveal_delay_ms: rng.next_u32() % 500,
+                    quiet_game: rng.next_bool(),
+                },
+            },
+            1 => VideoRequest::SetSound {
+                system_sound: rng.next_bool(),
+                microphone: rng.next_bool(),
+            },
+            2 => VideoRequest::OpenClip {
+                path: PathBuf::from(format!(r"D:\Videos\clip_{case}.mp4")),
+            },
+            3 => VideoRequest::Expect {
+                target: Target::Window {
+                    hwnd: rng.next_u64(),
+                    bounds: PixelRect {
+                        left: 0,
+                        top: 0,
+                        right: 400,
+                        bottom: 300,
+                    },
+                },
+                fps: 30,
+            },
+            4 => VideoRequest::CancelExpect,
+            _ => VideoRequest::Report,
+        };
+        let raw = serde_json::to_vec(&vreq).unwrap();
+        assert_eq!(
+            VideoProtocol::decode_request(&raw),
+            Ok(vreq.clone()),
+            "seed={seed:#x} case={case} video request roundtrip"
+        );
+        if let VideoRequest::Start { job } = &vreq {
+            assert_eq!(
+                validate(job, Path::new(r"D:\Videos"), Path::new(r"D:\Data")),
+                Ok(()),
+                "seed={seed:#x} case={case} valid job must validate"
+            );
+        }
+
+        let vrep = VideoReply::State {
+            state: RecState::Recording {
+                elapsed_ms: rng.next_u64(),
+                mic: mics[case % mics.len()],
+            },
+        };
+        let raw = serde_json::to_vec(&vrep).unwrap();
+        assert_eq!(
+            VideoProtocol::decode_reply(&raw),
+            Ok(vrep),
+            "seed={seed:#x} case={case} video reply roundtrip"
+        );
+
+        // Adversarial characters in clip_path_allowed are always rejected.
+        let bad_chars = ['"', '<', '>', '|', '*', '?', ':', '\0', '\x01', '\x1f'];
+        let bad_ch = bad_chars[case % bad_chars.len()];
+        let evil = format!(r"D:\Videos\clip_{case}{bad_ch}x.mp4");
+        assert!(
+            !clip_path_allowed(Path::new(&evil), Path::new(r"D:\Videos")),
+            "seed={seed:#x} case={case} illegal char {bad_ch:?} must be rejected"
+        );
+    }
+}

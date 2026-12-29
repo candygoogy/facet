@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use crate::theme::{TypeRamp as _, palette};
 use crate::widgets::DebugSelector;
+use crate::widgets::a11y::A11yExt as _;
 use crate::widgets::controls::{focus_ring, keyed_focus, shows_focus};
 use crate::widgets::icon::glyph;
 use crate::widgets::motion::{
@@ -23,7 +24,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, ClickEvent, ElementId, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement, RenderOnce, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Window, div, px,
+    Window, accesskit::Live, div, px,
 };
 
 /// The space between cards.
@@ -280,6 +281,80 @@ impl ParentElement for SettingsCard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn card_words(
+    title_text: SharedString,
+    description: Option<SharedString>,
+    description_link: Option<AnyElement>,
+    title_element: Option<AnyElement>,
+    told: bool,
+    link: bool,
+    wrap: bool,
+    wrap_narrow: bool,
+    fresh: f32,
+    title_selector: Option<DebugSelector>,
+    title_colour: gpui::Hsla,
+    secondary_colour: gpui::Hsla,
+) -> impl gpui::Element {
+    let state = told.then(|| match &description {
+        Some(d) if !d.is_empty() => format!("{title_text}. {d}").into(),
+        _ => title_text.clone(),
+    });
+    let plain_label = (!told && !link).then(|| {
+        let desc = description.as_ref().filter(|d| !d.is_empty()).cloned();
+        (title_text.clone(), desc)
+    });
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .when(fresh < 1.0, |this| this.opacity(fresh))
+        .id("words")
+        .when_some(state, |this, state: SharedString| {
+            this.role(Role::Status).aria_label(state)
+        })
+        .when_some(plain_label, |this, (label, desc)| {
+            this.role(Role::Label)
+                .aria_label(label)
+                .when_some(desc, |this, d| this.aria_description(d))
+        })
+        .map(|this| match title_element {
+            Some(element) => this.child(element),
+            None => this.child(
+                div()
+                    .type_body()
+                    .text_color(title_colour)
+                    .when_some(title_selector, |this, s| {
+                        this.debug_selector(move || s.format_with(".title"))
+                    })
+                    .child(title_text),
+            ),
+        })
+        .when_some(description, |this, d| {
+            this.child(
+                div()
+                    .type_caption()
+                    .when(wrap, |this| this.line_height(px(17.0)))
+                    .text_color(secondary_colour)
+                    // Not cut off beside a link: its focus ring lies outside.
+                    .when(
+                        !wrap && !wrap_narrow && description_link.is_none(),
+                        |this| this.truncate(),
+                    )
+                    .map(|this| match description_link {
+                        None => this.child(d),
+                        Some(link) => this
+                            .flex()
+                            .gap(px(3.0))
+                            .when(!d.is_empty(), |this| this.child(d).child("\u{b7}"))
+                            .child(link),
+                    }),
+            )
+        })
+        .a11y_live_if(told.then_some(Live::Polite))
+}
+
 impl RenderOnce for SettingsCard {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = palette(cx);
@@ -352,11 +427,23 @@ impl RenderOnce for SettingsCard {
             fade_in_on_change(self.id.clone(), content, window, cx)
         });
         let link_after = self.description_link;
-        // A row that tells a state says it to screen readers too, as it changes.
-        let state = told.then(|| match &self.description {
-            Some(d) if !d.is_empty() => format!("{}. {d}", self.title).into(),
-            _ => self.title.clone(),
-        });
+        let link_desc = link
+            .then(|| self.description.as_ref().filter(|d| !d.is_empty()).cloned())
+            .flatten();
+        let words = card_words(
+            self.title,
+            self.description,
+            link_after,
+            self.title_element,
+            told,
+            link,
+            self.wrap,
+            self.wrap_narrow,
+            fresh,
+            title_selector,
+            title,
+            secondary,
+        );
         let header = div()
             .flex()
             .items_center()
@@ -374,51 +461,7 @@ impl RenderOnce for SettingsCard {
                         .child(glyph(code, CARD_ICON_SIZE).text_color(title)),
                 )
             })
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .when(fresh < 1.0, |this| this.opacity(fresh))
-                    .id("words")
-                    .when_some(state, |this, state: SharedString| {
-                        this.role(Role::Status).aria_label(state)
-                    })
-                    .map(|this| match self.title_element {
-                        Some(element) => this.child(element),
-                        None => this.child(
-                            div()
-                                .type_body()
-                                .text_color(title)
-                                .when_some(title_selector, |this, s| {
-                                    this.debug_selector(move || s.format_with(".title"))
-                                })
-                                .child(self.title),
-                        ),
-                    })
-                    .when_some(self.description, |this, d| {
-                        this.child(
-                            div()
-                                .type_caption()
-                                .when(self.wrap, |this| this.line_height(px(17.0)))
-                                .text_color(secondary)
-                                // Not cut off beside a link: its focus ring lies outside.
-                                .when(
-                                    !self.wrap && !self.wrap_narrow && link_after.is_none(),
-                                    |this| this.truncate(),
-                                )
-                                .map(|this| match link_after {
-                                    None => this.child(d),
-                                    Some(link) => this
-                                        .flex()
-                                        .gap(px(3.0))
-                                        .when(!d.is_empty(), |this| this.child(d).child("\u{b7}"))
-                                        .child(link),
-                                }),
-                        )
-                    }),
-            );
+            .child(words);
         div()
             .id(self.id)
             .relative()
@@ -467,11 +510,12 @@ impl RenderOnce for SettingsCard {
                 this.cursor_pointer()
                     .on_click(move |e, window, cx| f(e, window, cx))
             })
-            .when_some(focus, |this, focus| {
-                this.track_focus(&focus.tab_stop(true))
-                    .role(Role::Button)
+            .when(link, |this| {
+                this.role(Role::Button)
                     .aria_label(name)
+                    .when_some(link_desc, |this, d| this.aria_description(d))
             })
+            .when_some(focus, |this, focus| this.track_focus(&focus.tab_stop(true)))
             .child(header)
             .when(!self.controls.is_empty(), |this| {
                 this.child(
@@ -494,6 +538,7 @@ impl RenderOnce for SettingsCard {
                     }),
                 )
             })
+            .a11y_disabled(link && disabled)
     }
 }
 
@@ -687,15 +732,23 @@ fn foot_row(folds: &[(f32, f32)]) -> Option<(usize, f32)> {
 /// stands in a column whose items are [`CARD_GAP`] apart: 30 above it in all, 6 below, and
 /// 1 from the left edge (WinUI 3 Gallery `1,30,0,6`).
 pub fn section_header(text: impl Into<SharedString>, first: bool, cx: &App) -> AnyElement {
+    section_header_el(text.into(), first, cx).into_any_element()
+}
+
+fn section_header_el(text: SharedString, first: bool, cx: &App) -> impl gpui::Element {
     let p = palette(cx);
+    let id = ElementId::from(SharedString::from(format!("section-header:{text}")));
     div()
+        .id(id)
+        .role(Role::Heading)
+        .aria_level(2)
+        .aria_label(text.clone())
         .pt(px(if first { 0.0 } else { 30.0 - CARD_GAP }))
         .pb(px(6.0 - CARD_GAP))
         .pl(px(1.0))
         .type_body_strong()
         .text_color(p.text)
-        .child(text.into())
-        .into_any_element()
+        .child(text)
 }
 
 /// The card that opens a page with what matters most on it: a native plain Segoe Fluent
@@ -949,7 +1002,19 @@ impl RenderOnce for SummaryCard {
         let seg_id = ElementId::from((self.id.clone(), "status"));
         let seg_kept = kept(&seg_id, seg_now, window, cx);
         let before_selector = title_selector.clone();
+        let summary_id = self.id.clone();
+        let heading_text = self.title.clone();
+        let spoken_status: Option<SharedString> = match (self.reason, &self.line) {
+            (Some(r), Some(l)) if !l.is_empty() => Some(format!("{r}. {l}").into()),
+            (Some(r), _) => Some(SharedString::new_static(r)),
+            (None, Some(l)) if !l.is_empty() => Some(l.clone()),
+            _ => None,
+        };
         let title = div()
+            .id(ElementId::from((summary_id.clone(), "title")))
+            .role(Role::Heading)
+            .aria_level(2)
+            .aria_label(heading_text)
             .when_some(title_selector, |this, s| {
                 this.debug_selector(move || s.format_with("-title"))
             })
@@ -979,12 +1044,17 @@ impl RenderOnce for SummaryCard {
         };
         let line_before = line_before.filter(|_| crossing);
         let line = (self.description.is_some() || seg_kept.is_some()).then(|| {
+            let live = spoken_status.is_some().then_some(Live::Polite);
             div()
+                .id(ElementId::from((summary_id, "line")))
                 .flex()
                 .items_center()
                 .min_w_0()
                 .type_caption()
                 .text_color(p.text_secondary)
+                .when_some(spoken_status, |this, s| {
+                    this.role(Role::Status).aria_label(s)
+                })
                 .when_some(seg_kept, |this, seg| {
                     this.child(
                         InlineReveal::new(seg_id, shown, segment(seg, cx))
@@ -1013,6 +1083,7 @@ impl RenderOnce for SummaryCard {
                         }
                     }))
                 })
+                .a11y_live_if(live)
         });
         div()
             .id(self.id)
@@ -1590,5 +1661,93 @@ mod tests {
         assert!(cx.debug_bounds(SUMMARY_TILE_ACTIVE_SELECTOR).is_some());
         let line = cx.debug_bounds("hero-line").expect("line");
         assert_eq!(line.left(), title.left(), "segment folded away");
+    }
+
+    #[gpui::test]
+    #[allow(clippy::expect_used)]
+    fn a11y_section_header_is_level_2_heading(cx: &mut TestAppContext) {
+        use crate::widgets::a11y::inspect_node;
+
+        let (_, cx) = cx.add_window_view(|_, _| FoldHost);
+        let node = cx.update(|_, cx| {
+            let el = super::section_header_el("Capture".into(), false, cx);
+            inspect_node(&el)
+        });
+        let node = node.expect("section_header must emit a heading node");
+        assert_eq!(node.role(), gpui::Role::Heading);
+        assert_eq!(node.level(), Some(2));
+        assert_eq!(node.label(), Some("Capture"));
+    }
+
+    #[gpui::test]
+    #[allow(clippy::expect_used)]
+    fn a11y_disabled_link_card_stays_in_tree_as_disabled_button(cx: &mut TestAppContext) {
+        use crate::widgets::a11y::{capture_in_render, inspect_node};
+
+        let node = capture_in_render(cx, |window, cx| {
+            let el = SettingsCard::new("dis-link", "Open folder")
+                .description("Unavailable right now")
+                .disabled(true)
+                .on_click(|_, _, _| {})
+                .render(window, cx)
+                .into_element();
+            inspect_node(&el)
+        });
+        let node = node.expect("disabled link card must stay in accessibility tree");
+        assert_eq!(node.role(), gpui::Role::Button);
+        assert!(
+            node.is_disabled(),
+            "disabled link card must report disabled"
+        );
+        assert_eq!(node.label(), Some("Open folder"));
+        assert_eq!(node.description(), Some("Unavailable right now"));
+    }
+
+    #[gpui::test]
+    #[allow(clippy::expect_used)]
+    fn a11y_plain_card_words_and_fresh_live_status(cx: &mut TestAppContext) {
+        use crate::widgets::a11y::inspect_node;
+
+        let (_, cx) = cx.add_window_view(|_, _| FoldHost);
+        let (plain_node, fresh_node) = cx.update(|_, cx| {
+            let p = crate::theme::palette(cx);
+            let plain = super::card_words(
+                "Mouse pointer".into(),
+                Some("Shown in screenshots".into()),
+                None,
+                None,
+                false,
+                false,
+                false,
+                false,
+                1.0,
+                None,
+                p.text,
+                p.text_secondary,
+            );
+            let fresh = super::card_words(
+                "Facet is up to date".into(),
+                Some("Last checked today".into()),
+                None,
+                None,
+                true,
+                false,
+                false,
+                false,
+                1.0,
+                None,
+                p.text,
+                p.text_secondary,
+            );
+            (inspect_node(&plain), inspect_node(&fresh))
+        });
+        let plain = plain_node.expect("plain SettingsCard words must be in accessibility tree");
+        assert_eq!(plain.role(), gpui::Role::Label);
+        assert_eq!(plain.label(), Some("Mouse pointer"));
+        assert_eq!(plain.description(), Some("Shown in screenshots"));
+
+        let fresh = fresh_node.expect("fresh SettingsCard words must emit Status node");
+        assert_eq!(fresh.role(), gpui::Role::Status);
+        assert_eq!(fresh.live(), Some(gpui::accesskit::Live::Polite));
     }
 }
