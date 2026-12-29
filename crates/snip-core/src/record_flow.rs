@@ -2440,16 +2440,39 @@ pub(crate) mod tests {
             }
         }
 
-        /// No launch comes back for a while (other events are passed over).
-        fn no_launch(&self) {
-            let end = Instant::now() + AHEAD_DELAY * 4;
-            while let Some(left) = end.checked_duration_since(Instant::now()) {
-                match self.events.recv_timeout(left) {
-                    Ok(VideoEvent::Launched { .. }) => panic!("a second helper was started"),
-                    Ok(_) => {}
-                    Err(_) => return,
-                }
-            }
+        /// Both launch paths take a serial before starting any work.
+        #[track_caller]
+        fn no_launch_since(&self, serial: u64) {
+            assert_eq!(self.recorder.serial, serial);
+            assert!(self.recorder.launching.is_none());
+            assert!(
+                !self
+                    .events
+                    .try_iter()
+                    .any(|e| matches!(e, VideoEvent::Launched { .. }))
+            );
+        }
+
+        /// The sender handles one request at a time. Once this Report has a
+        /// reply, any earlier requests have reached the stand-in first.
+        #[track_caller]
+        fn no_request(&self) {
+            let (sent, reply) = mpsc::channel();
+            send_to_helper(
+                &self.recorder.core_pipe,
+                VideoRequest::Report,
+                move |r, _| {
+                    let _ = sent.send(r);
+                },
+            );
+            let answer = reply
+                .recv_timeout(Duration::from_secs(5))
+                .expect("no reply to Report");
+            assert_eq!(answer.expect("sending Report"), VideoReply::Ok);
+            assert_eq!(
+                self.requests.try_iter().collect::<Vec<_>>(),
+                [VideoRequest::Report]
+            );
         }
 
         /// The next request the stand-in helper got.
@@ -2468,9 +2491,10 @@ pub(crate) mod tests {
         a.recorder.sync_ahead(true, false, true);
         a.recorder.sync_ahead(true, true, true);
         a.take_launch();
+        let serial = a.recorder.serial;
         a.recorder.sync_ahead(true, false, true);
         a.recorder.sync_ahead(true, true, true);
-        a.no_launch();
+        a.no_launch_since(serial);
         assert_eq!(a.starts(), 1);
 
         let dir = record_path("ahead");
@@ -2482,7 +2506,7 @@ pub(crate) mod tests {
         assert_eq!(a.starts(), 1);
         // Closing the overlay after Start leaves the recording's helper alone.
         a.recorder.sync_ahead(false, false, true);
-        assert!(a.requests.recv_timeout(Duration::from_millis(300)).is_err());
+        a.no_request();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2519,7 +2543,7 @@ pub(crate) mod tests {
         a.start_zone(&settings, &dir.join("data"));
         assert!(matches!(a.next_request(), VideoRequest::Start { .. }));
         a.recorder.expect(Some(&first), 60);
-        assert!(a.requests.recv_timeout(Duration::from_millis(300)).is_err());
+        a.no_request();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2617,7 +2641,7 @@ pub(crate) mod tests {
         assert_eq!(a.next_request(), VideoRequest::Finish);
         // Told once only.
         a.recorder.sync_ahead(false, false, true);
-        assert!(a.requests.recv_timeout(Duration::from_millis(300)).is_err());
+        a.no_request();
         assert!(a.recorder.on_exit(a.recorder.serial, 0).is_empty());
         a.recorder.sync_ahead(true, true, true);
         a.take_launch();
@@ -2626,8 +2650,9 @@ pub(crate) mod tests {
         a.recorder.sync_ahead(false, false, false);
         assert_eq!(a.next_request(), VideoRequest::Finish);
         assert!(a.recorder.on_exit(a.recorder.serial, 0).is_empty());
+        let serial = a.recorder.serial;
         a.recorder.sync_ahead(true, true, false);
-        a.no_launch();
+        a.no_launch_since(serial);
         assert_eq!(a.starts(), 2);
     }
 
