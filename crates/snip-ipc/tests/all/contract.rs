@@ -707,3 +707,23 @@ fn turned_on_too_long_ago_handles_extreme_timestamps_without_overflow() {
     assert!(!fresh.turned_on_too_long_ago());
 }
 
+#[test]
+fn encoding_oversized_messages_does_not_panic_and_read_frame_rejects_them() {
+    let huge_req = Request::OpenPicture {
+        path: "p".repeat(MAX_FRAME + 64),
+    };
+    let wire_req = encode_request(&huge_req);
+    assert_eq!(
+        read_frame(&mut wire_req.as_slice()),
+        Err(IpcError::TooLarge)
+    );
+
+    let huge_reply = Reply::Refused {
+        reason: "r".repeat(MAX_FRAME + 64),
+    };
+    let wire_reply = encode_reply(&huge_reply);
+    assert_eq!(
+        read_frame(&mut wire_reply.as_slice()),
+        Err(IpcError::TooLarge)
+    );
+}
