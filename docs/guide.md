@@ -1,6 +1,6 @@
 # Facet user guide
 
-The details behind the [README](../README.md), for Facet 0.8.0.
+The details behind the [README](../README.md), for Facet 0.9.0.
 
 ## The capture screen
 

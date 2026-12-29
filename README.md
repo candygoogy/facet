@@ -26,7 +26,7 @@
 
 <div align="center">
 
-**Status:** version 0.8.0, made by one person.
+**Status:** version 0.9.0, made by one person.
 
 </div>
 
@@ -202,7 +202,7 @@ If the release notes say a release was signed with the backup key, use [`packagi
 From 0.6.0 on, the [GitHub CLI](https://cli.github.com/) can also check that Facet's CI built your installer on `main` from the tagged commit. Replace `0.8.0` with your version.
 
 ```powershell
-$version = '0.8.0'
+$version = '0.9.0'
 $commit = gh api "repos/candygoogy/facet/commits/tags/v$version" --jq .sha
 if ($LASTEXITCODE -ne 0) { throw 'Could not find the release tag' }
 gh attestation verify "facet-setup-$version.exe" --repo candygoogy/facet --signer-workflow candygoogy/facet/.github/workflows/ci.yml --source-ref refs/heads/main --source-digest $commit
