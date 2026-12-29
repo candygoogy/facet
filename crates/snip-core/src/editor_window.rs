@@ -940,8 +940,8 @@ struct State {
     auto_copy: bool,
     /// When the step the automatic copy shows was made: what was copied since stays.
     auto_ticket: ClipTicket,
-    /// Only this manual picture can still say "Copied to clipboard".
-    picture_notice: Option<ClipTicket>,
+    /// Only this manual copy can still show its success message.
+    picture_notice: Option<(ClipTicket, &'static str)>,
     /// The automatic copy's picture on its way back from the graphics card, taken without
     /// waiting at a later message or [`COPY_TIMER`] ([`State::poll_copy`]).
     copy_back: Option<(u64, Flattening)>,
@@ -4967,7 +4967,12 @@ impl State {
         self.cancel_pending_picture();
         self.schedule();
         let ticket = ClipTicket::now();
-        self.picture_notice = Some(ticket);
+        let message = if as_file {
+            snip_render::TOAST_TEXT_PNG_FILE
+        } else {
+            "Copied to clipboard"
+        };
+        self.picture_notice = Some((ticket, message));
         let Some(picture) = self.manual_picture() else {
             warn!("editor: nothing copied: the picture could not be flattened");
             self.show_toast(ToastKind::Problem, COPY_FAILED.into());
@@ -5310,10 +5315,14 @@ impl State {
         for (manual, copied) in answers {
             if let Some(ticket) = manual {
                 match copied {
-                    CopyEnd::Copied if self.picture_notice == Some(ticket) => {
-                        self.show_toast(ToastKind::Done, "Copied to clipboard".into());
+                    CopyEnd::Copied => {
+                        if let Some((latest, message)) = self.picture_notice
+                            && ticket == latest
+                        {
+                            self.show_toast(ToastKind::Done, message.into());
+                        }
                     }
-                    CopyEnd::Copied | CopyEnd::Newer => {}
+                    CopyEnd::Newer => {}
                     CopyEnd::Failed => self.show_toast(ToastKind::Problem, COPY_FAILED.into()),
                 }
             } else if self.auto.answered() {
@@ -8659,7 +8668,7 @@ mod tests {
             let hwnd = {
                 let mut s = e.state.borrow_mut();
                 let manual = by_hand.then_some(s.auto_ticket);
-                s.picture_notice = manual;
+                s.picture_notice = manual.map(|ticket| (ticket, "Copied to clipboard"));
                 s.answers.list.lock().unwrap().push((manual, copied));
                 s.hwnd
             };
