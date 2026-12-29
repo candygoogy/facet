@@ -52,6 +52,26 @@ pub trait Tap: Send {
     fn done(self: Box<Self>, written: bool);
 }
 
+/// Follows a tap from the readback into the queued copy. Cancellation can
+/// drop either one before the first row is requested.
+#[derive(Default)]
+struct PendingTap(Option<Box<dyn Tap>>);
+
+impl PendingTap {
+    fn take(&mut self) -> Option<Box<dyn Tap>> {
+        self.0.take()
+    }
+}
+
+impl Drop for PendingTap {
+    fn drop(&mut self) {
+        if let Some(tap) = self.take() {
+            // A cancellation callback cannot unwind through another destructor.
+            let _ = snip_win::catch_panic(std::panic::AssertUnwindSafe(|| tap.done(false)));
+        }
+    }
+}
+
 /// A selection on its way back from the graphics card ([`start_read`]).
 ///
 /// Holds its own staging textures: the [`Frozen`] it came from may be dropped meanwhile.
@@ -68,7 +88,7 @@ pub struct Readback {
     /// The copy thread copying `mapped` into the picture.
     copy: Option<CopyJob<Option<Picture>>>,
     /// Gets the pixels first ([`Readback::tap`]).
-    tap: Option<Box<dyn Tap>>,
+    tap: PendingTap,
     /// Called once the copy thread is done ([`Readback::wake_with`]).
     wake: Option<Wake>,
     /// Allocated lazily when the first part maps so `start_read` never zero-faults a 4K buffer
@@ -105,7 +125,7 @@ fn read(frozen: &Frozen, region: &Region, clean: bool) -> Result<Readback, Captu
         parts,
         mapped: Vec::new(),
         copy: None,
-        tap: None,
+        tap: PendingTap::default(),
         wake: None,
         out: None,
         lit: false,
@@ -130,7 +150,11 @@ impl Readback {
     /// picture is copied. For a freeform, its rows are cut to the shape as the picture is
     /// (transparent outside) before it is told they are written.
     pub fn tap(&mut self, tap: Box<dyn Tap>) {
-        self.tap = Some(tap);
+        if self.copying() {
+            tap.done(false);
+        } else {
+            self.tap = PendingTap(Some(tap));
+        }
     }
 
     /// The picture once the graphics card has copied every part (and, for a large one, the
@@ -231,7 +255,11 @@ impl Readback {
         }
         let parts: Vec<(Rect, MappedRows)> =
             self.mapped.iter().map(|(p, m)| (*p, m.rows())).collect();
-        let (bounds, region, tap) = (self.bounds, self.region.clone(), self.tap.take());
+        let (bounds, region, tap) = (
+            self.bounds,
+            self.region.clone(),
+            std::mem::take(&mut self.tap),
+        );
         self.copy = Some(copy_off_thread(
             move |stop: &AtomicBool| {
                 // SAFETY: the readback keeps every part mapped until this job has ended:
@@ -294,7 +322,7 @@ fn assemble_split(
     bounds: Rect,
     region: &Region,
     parts: &[Part<'_>],
-    tap: Option<Box<dyn Tap>>,
+    tap: PendingTap,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Option<Picture> {
     let size = bounds.size();
@@ -312,6 +340,7 @@ fn assemble_split(
         tap.done(false);
     }
     let tap_rows = tap
+        .0
         .as_mut()
         .and_then(|t| t.rows(size))
         .filter(|rows| rows.len() >= total)
@@ -354,7 +383,7 @@ fn assemble_split(
         }
     });
     // Not written after all (stopped, a task failed, or no room).
-    if let Some(tap) = tap.into_inner().ok().flatten() {
+    if let Some(tap) = tap.into_inner().ok().and_then(|mut tap| tap.take()) {
         tap.done(false);
     }
     if !all || stopped.load(Ordering::Relaxed) {
@@ -1364,7 +1393,14 @@ mod tests {
                 a[0] = 2;
             }
             let parts: [Part<'_>; 2] = [(left, &a, 16), (right, &b, 20)];
-            let got = assemble_split(bounds, &Region::Rect(bounds), &parts, None, &never).unwrap();
+            let got = assemble_split(
+                bounds,
+                &Region::Rect(bounds),
+                &parts,
+                PendingTap::default(),
+                &never,
+            )
+            .unwrap();
             let mut expected = Bitmap::new(bounds.size());
             for (part, data, pitch) in parts {
                 paste(&mut expected, bounds, part, data, pitch, &never);
@@ -1420,6 +1456,46 @@ mod tests {
     }
 
     #[test]
+    fn replacing_or_abandoning_a_readback_completes_each_tap_once() {
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 2,
+            bottom: 1,
+        };
+        let empty = || Readback {
+            bounds,
+            region: Region::Rect(bounds),
+            parts: Vec::new(),
+            mapped: Vec::new(),
+            copy: None,
+            tap: Default::default(),
+            wake: None,
+            out: None,
+            lit: false,
+        };
+        let (out, received) = std::sync::mpsc::channel();
+        let block = |id| {
+            Box::new(Block {
+                rows: vec![id],
+                out: out.clone(),
+            })
+        };
+        let mut read = empty();
+        read.tap(block(1));
+        read.tap(block(2));
+        drop(read);
+        let mut completed = empty();
+        completed.tap(block(3));
+        completed.wait().unwrap();
+        drop(completed);
+        assert_eq!(
+            received.try_iter().collect::<Vec<_>>(),
+            [(vec![1], false), (vec![2], false), (vec![3], false)]
+        );
+    }
+
+    #[test]
     fn a_freeform_s_tap_gets_the_cut_picture_bottom_up() {
         // A star that crosses itself, over more than one band of rows: rows without any
         // pixel inside, rows with two runs, the middle left out.
@@ -1434,7 +1510,7 @@ mod tests {
             out,
         });
         let region = Region::Path(path.clone());
-        let got = assemble_split(b, &region, &parts, Some(tap), &never).unwrap();
+        let got = assemble_split(b, &region, &parts, PendingTap(Some(tap)), &never).unwrap();
         let (rows, written) = taken.recv().unwrap();
         assert!(written);
         // The picture, cut to the shape, with its rows the other way up.
@@ -1461,7 +1537,7 @@ mod tests {
             rows: Vec::new(),
             out,
         });
-        assert!(assemble_split(other, &region, &parts, Some(tap), &never).is_some());
+        assert!(assemble_split(other, &region, &parts, PendingTap(Some(tap)), &never).is_some());
         assert!(!taken.recv().unwrap().1);
     }
 
