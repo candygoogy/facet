@@ -110,6 +110,18 @@ struct Session {
     control: mpsc::Sender<Signal>,
 }
 
+/// Own the worker from the moment it starts, including while its watcher
+/// is being started. A failed launch drops the closure without running it.
+/// Closing stdin alone cannot stop a child stuck loading the models.
+struct WorkerProcess(Child);
+
+impl Drop for WorkerProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 struct Pipes {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
@@ -133,7 +145,7 @@ impl Session {
 
     fn start(interest: Option<Weak<()>>) -> Option<Self> {
         let exe = std::env::current_exe().ok()?;
-        let mut child = Command::new(exe)
+        let child = Command::new(exe)
             .arg(SWITCH)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -141,8 +153,9 @@ impl Session {
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .ok()?;
-        let input = child.stdin.take()?;
-        let output = BufReader::new(child.stdout.take()?);
+        let mut child = WorkerProcess(child);
+        let input = child.0.stdin.take()?;
+        let output = BufReader::new(child.0.stdout.take()?);
         let (control, rx) = mpsc::channel();
         let pipes = Arc::new(Mutex::new(Pipes { input, output }));
         let session = Self {
@@ -160,7 +173,7 @@ impl Session {
 /// Killing only our own child closes its pipe ends and unblocks even a
 /// stalled write. The watcher owns the process handle and reaps it on exit.
 fn supervise(
-    mut child: Child,
+    child: WorkerProcess,
     rx: mpsc::Receiver<Signal>,
     interest: Option<Weak<()>>,
     pipes: Arc<Mutex<Pipes>>,
@@ -190,6 +203,46 @@ fn supervise(
     // Close an idle worker's input before reaping it. An in-flight
     // request still owns the pipes until the child exits and unblocks it.
     drop(pipes);
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::io::AsHandle;
+
+    #[test]
+    fn dropping_the_unstarted_watch_closes_its_worker() {
+        const CHILD: &str = "SNIP_TEST_OCR_WAIT_PIPE";
+        let exe = std::env::current_exe().unwrap();
+        if std::env::var_os(CHILD).as_deref() == Some(exe.as_os_str()) {
+            // Only the child of this test has this pipe. The parent holds
+            // the other end until after it checks the worker's exit.
+            let _ = io::Read::read_exact(&mut io::stdin().lock(), &mut [0]);
+            return;
+        }
+
+        let mut child = Command::new(&exe)
+            .args([
+                "--exact",
+                "worker::tests::dropping_the_unstarted_watch_closes_its_worker",
+            ])
+            .env(CHILD, &exe)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pipe = child.stdin.take().unwrap();
+        let id = child.id();
+        let keep_id = child.as_handle().try_clone_to_owned().unwrap();
+        assert_eq!(snip_win::liveness(id), snip_win::Liveness::Running);
+        // A failed watcher launch drops its closure without running it.
+        let worker = WorkerProcess(child);
+        let watch = move || drop(worker);
+        drop(watch);
+        assert_eq!(snip_win::liveness(id), snip_win::Liveness::Ended);
+        drop((pipe, keep_id));
+    }
 }
