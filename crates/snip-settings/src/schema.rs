@@ -114,6 +114,10 @@ pub struct Shortcuts {
     /// What plain PrtScn does once taken: off (the default) opens the overlay, as Windows
     /// and Snipping Tool do; on takes the whole screen at once, with no overlay.
     pub print_screen_full_screen: bool,
+    /// Take Alt+PrtScn over from Windows to capture the active window at once through
+    /// Facet, with clipboard, auto-save, sound, pointer setting and HDR conversion. Default
+    /// on; off leaves Alt+PrtScn to Windows and shows Facet's copy toast only.
+    pub take_window_key: bool,
     /// Take the Text extractor's key over from Windows. Default on; it is left alone
     /// anyway while `[text] enabled` is off.
     pub take_text_key: bool,
@@ -158,6 +162,7 @@ impl Default for Shortcuts {
             take_record_key: true,
             take_print_screen: true,
             print_screen_full_screen: false,
+            take_window_key: true,
             take_text_key: true,
             take_picker_key: true,
             take_pin_clipboard_key: false,
@@ -1319,6 +1324,21 @@ mod tests {
     }
 
     #[test]
+    fn take_window_key_defaults_on_and_survives_wrong_values() {
+        let old = parse("[shortcuts]\ntake_print_screen = false\n").unwrap();
+        assert!(old.shortcuts.take_window_key);
+
+        let off = parse("[shortcuts]\ntake_window_key = false\n").unwrap();
+        assert!(!off.shortcuts.take_window_key);
+        assert_eq!(parse(&to_toml(&off)).unwrap(), off);
+
+        let bad = read("[shortcuts]\ntake_window_key = \"yes\"\n").unwrap();
+        assert_eq!(bad.wrong, ["shortcuts.take_window_key"]);
+        assert!(bad.settings.shortcuts.take_window_key);
+        assert!(!bad.keeping(&off).shortcuts.take_window_key);
+    }
+
+    #[test]
     fn defaults_match_spec() {
         let s = parse("").unwrap();
         assert_eq!(s, Settings::default());
@@ -1327,6 +1347,9 @@ mod tests {
         assert!(!s.screenshots.magnetic_edges);
         assert_eq!(s.shortcuts.screenshot.to_string(), "Win+Shift+S");
         assert_eq!(s.shortcuts.record.to_string(), "Win+Shift+R");
+        assert!(s.shortcuts.take_print_screen);
+        assert!(!s.shortcuts.print_screen_full_screen);
+        assert!(s.shortcuts.take_window_key);
         // Win+Shift+T, taken over; the words are picked by hand, as in Snipping Tool.
         assert_eq!(s.shortcuts.text_extractor.to_string(), "Win+Shift+T");
         assert!(s.shortcuts.take_text_key);
@@ -1434,6 +1457,7 @@ mod tests {
              picker_copy_format = \"rgb\"\nmagnifier_slow_pointer = false\n\
              start_tool = \"pen\"\nlast_tool = \"shapes\"\npins = false\n\
              [shortcuts]\nextra_record = \"Ctrl+Alt+F10\"\ntake_text_key = false\n\
+             take_window_key = false\n\
              text_extractor = \"Ctrl+Alt+T\"\ntake_picker_key = false\n\
              color_picker = \"Ctrl+Alt+C\"\npin_clipboard = \"Ctrl+Alt+V\"\n\
              take_pin_clipboard_key = true\n\
@@ -1462,6 +1486,7 @@ mod tests {
         w.pins = false;
         want.shortcuts.extra_record = Some("Ctrl+Alt+F10".parse::<Shortcut>().unwrap());
         want.shortcuts.take_text_key = false;
+        want.shortcuts.take_window_key = false;
         want.shortcuts.text_extractor = "Ctrl+Alt+T".parse::<Shortcut>().unwrap();
         want.shortcuts.take_picker_key = false;
         want.shortcuts.color_picker = "Ctrl+Alt+C".parse::<Shortcut>().unwrap();

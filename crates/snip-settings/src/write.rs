@@ -466,6 +466,7 @@ pub fn edits_between(old: &Settings, new: &Settings) -> Vec<Edit> {
         take_record_key => toml_bool,
         take_print_screen => toml_bool,
         print_screen_full_screen => toml_bool,
+        take_window_key => toml_bool,
         take_text_key => toml_bool,
         take_picker_key => toml_bool,
         take_pin_clipboard_key => toml_bool,
@@ -997,6 +998,7 @@ mod tests {
         new.shortcuts.take_record_key = !old.shortcuts.take_record_key;
         new.shortcuts.take_print_screen = !old.shortcuts.take_print_screen;
         new.shortcuts.print_screen_full_screen = !old.shortcuts.print_screen_full_screen;
+        new.shortcuts.take_window_key = !old.shortcuts.take_window_key;
         new.shortcuts.take_text_key = !old.shortcuts.take_text_key;
         new.shortcuts.take_picker_key = !old.shortcuts.take_picker_key;
         new.shortcuts.take_pin_clipboard_key = !old.shortcuts.take_pin_clipboard_key;
