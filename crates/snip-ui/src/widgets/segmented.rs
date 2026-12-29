@@ -131,8 +131,8 @@ fn key_ix(id: &ElementId, prefix: &'static str, ix: usize) -> ElementId {
     ElementId::from((id.clone(), part))
 }
 
-impl RenderOnce for Segmented {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+impl Segmented {
+    fn build_element(self, window: &mut Window, cx: &mut App) -> impl gpui::Styled + gpui::Element {
         let p = palette(cx);
         let id = self.id.clone();
         let focus = window
@@ -218,7 +218,11 @@ impl RenderOnce for Segmented {
             .p(px(INSET))
             .rounded(px(crate::theme::RADIUS_CONTROL))
             .bg(p.quiet)
+            .when(p.high_contrast, |this| {
+                this.border_1().border_color(p.ctrl_stroke)
+            })
             .role(Role::RadioGroup)
+            .aria_orientation(gpui::Orientation::Horizontal)
             .aria_label(self.name)
             .track_focus(&focus)
             .when_some(on_select.clone(), |this, f| {
@@ -269,82 +273,124 @@ impl RenderOnce for Segmented {
             .children({
                 let delay = tip_delay_in(cx);
                 self.segments.into_iter().enumerate().map(move |(ix, s)| {
-                    let on = ix == selected;
-                    let label = s.label;
-                    let selector = s.selector;
-                    let open = opens[ix];
-                    let (hover, lit) = hovers[ix].clone();
-                    let lit = if on { 0.0 } else { lit };
-                    let ink = if p.high_contrast && (on || lit > 0.0) {
-                        p.on_accent
-                    } else if on {
-                        p.text
-                    } else {
-                        p.text_secondary.blend(p.text.opacity(lit))
-                    };
-                    div()
-                        .id(ElementId::NamedInteger(
-                            SharedString::new_static(selector),
-                            ix as u64,
-                        ))
-                        .relative()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap(px(ICON_GAP))
-                        .h(px(SEG_H))
-                        .w(px(widths[ix]))
-                        .pl(px(PAD))
-                        .overflow_hidden()
-                        .rounded(px(crate::theme::RADIUS_INNER))
-                        .font_family(FONT_TEXT)
-                        .text_size(px(TEXT))
-                        .text_color(ink)
-                        .whitespace_nowrap()
-                        .role(Role::RadioButton)
-                        .aria_label(label)
-                        .aria_selected(on)
-                        .debug_selector(move || selector.to_owned())
-                        .when(lit > 0.0, |this| this.bg(p.quiet_hover.opacity(lit)))
-                        .on_hover(set_hover(hover))
-                        .when(!on, |this| {
-                            this.cursor_pointer()
-                                .active(move |st| {
-                                    let st = st.bg(p.quiet_pressed);
-                                    if p.high_contrast {
-                                        st.text_color(p.on_accent)
-                                    } else {
-                                        st
-                                    }
-                                })
-                                .tooltip(tip(label))
-                                .tooltip_show_delay(delay)
-                        })
-                        .when_some(on_select.clone().filter(|_| !on), |this, f| {
-                            this.on_click(move |_, window, cx| f(ix, window, cx))
-                        })
-                        .child(
-                            svg()
-                                .flex_none()
-                                .size(px(ICON))
-                                .data(s.icon)
-                                .text_color(ink),
-                        )
-                        .when(open > 0.0, |this| {
-                            this.child(
-                                div()
-                                    .flex_none()
-                                    .when(on, |this| this.font_weight(FontWeight::SEMIBOLD))
-                                    .opacity(label_opacity(open))
-                                    .child(label),
-                            )
-                        })
+                    render_segment(
+                        ix,
+                        count,
+                        s,
+                        ix == selected,
+                        widths[ix],
+                        opens[ix],
+                        hovers[ix].clone(),
+                        delay,
+                        on_select.clone(),
+                        p,
+                    )
                 })
             })
             .when(ring, |this| {
                 this.child(focus_ring(crate::theme::RADIUS_CONTROL, &p))
             })
     }
+}
+
+impl RenderOnce for Segmented {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.build_element(window, cx)
+    }
+}
+
+/// Renders one segment radio button inside [`Segmented`].
+#[allow(clippy::too_many_arguments)]
+fn render_segment(
+    ix: usize,
+    count: usize,
+    s: Segment,
+    on: bool,
+    width: f32,
+    open: f32,
+    (hover, lit): (gpui::Entity<bool>, f32),
+    delay: Duration,
+    on_select: Option<SelectHandler>,
+    p: crate::theme::Palette,
+) -> impl gpui::Element {
+    let label = s.label;
+    let selector = s.selector;
+    let lit = if on { 0.0 } else { lit };
+    let ink = if p.high_contrast && (on || lit > 0.0) {
+        p.on_accent
+    } else if on {
+        p.text
+    } else {
+        p.text_secondary.blend(p.text.opacity(lit))
+    };
+    let quiet_pressed = p.quiet_pressed;
+    let high_contrast = p.high_contrast;
+    let on_accent = p.on_accent;
+    div()
+        .id(ElementId::NamedInteger(
+            SharedString::new_static(selector),
+            ix as u64,
+        ))
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(ICON_GAP))
+        .h(px(SEG_H))
+        .w(px(width))
+        .pl(px(PAD))
+        .overflow_hidden()
+        .rounded(px(crate::theme::RADIUS_INNER))
+        .font_family(FONT_TEXT)
+        .text_size(px(TEXT))
+        .text_color(ink)
+        .whitespace_nowrap()
+        .role(Role::RadioButton)
+        .aria_label(label)
+        .aria_selected(on)
+        .aria_toggled(if on {
+            gpui::Toggled::True
+        } else {
+            gpui::Toggled::False
+        })
+        .aria_position_in_set(ix + 1)
+        .aria_size_of_set(count)
+        .when(on, |this| this.aria_active_descendant())
+        .debug_selector(move || selector.to_owned())
+        .when(lit > 0.0, |this| this.bg(p.quiet_hover.opacity(lit)))
+        .on_hover(set_hover(hover))
+        .when(!on, |this| {
+            this.cursor_pointer()
+                .active(move |st| {
+                    let st = st.bg(quiet_pressed);
+                    if high_contrast {
+                        st.text_color(on_accent)
+                    } else {
+                        st
+                    }
+                })
+                .tooltip(tip(label))
+                .tooltip_show_delay(delay)
+        })
+        .when_some(on_select.filter(|_| !on), |this, f| {
+            this.on_click(move |_, window, cx| f(ix, window, cx))
+        })
+        .child(
+            svg()
+                .flex_none()
+                .size(px(ICON))
+                .data(s.icon)
+                .text_color(ink),
+        )
+        .when(open > 0.0, |this| {
+            this.child(
+                div()
+                    .flex_none()
+                    .when(on, |this| this.font_weight(FontWeight::SEMIBOLD))
+                    .opacity(label_opacity(open))
+                    .child(label),
+            )
+        })
 }
 
 /// How opaque a segment's name is when `open` of it shows (0 closed to its icon, 1 open):
@@ -412,5 +458,152 @@ mod tests {
             near(thumb.left(), chosen.left()) && near(thumb.right(), chosen.right()),
             "the thumb {thumb:?} on the chosen segment {chosen:?}"
         );
+    }
+
+    #[gpui::test]
+    #[allow(clippy::expect_used)]
+    fn a11y_segmented_group_exposes_horizontal_orientation_and_hc_border(cx: &mut TestAppContext) {
+        use crate::theme::{Palette, Theme};
+        use crate::widgets::a11y::{capture_in_render, inspect_node, windows_contrast_themes};
+
+        let (_, hc) = windows_contrast_themes()[0];
+        let p = Palette::high_contrast(&hc);
+        cx.update(|cx| {
+            crate::theme::apply(
+                Theme {
+                    dark: p.dark,
+                    accent: hc.highlight,
+                    accent_text: snip_win::AccentTextColors::fallback(p.dark),
+                    high_contrast: Some(hc),
+                },
+                cx,
+            );
+        });
+        let (node, has_border) = capture_in_render(cx, |window, cx| {
+            let mut el = Segmented::new("a11y-seg", "Screenshot area")
+                .selected(0)
+                .segment(Segment {
+                    icon: b"<svg xmlns='http://www.w3.org/2000/svg'/>",
+                    label: "Rectangle",
+                    selector: "seg-a",
+                })
+                .build_element(window, cx);
+            let has_border = el.style().border_color.is_some();
+            (inspect_node(&el), has_border)
+        });
+        let node = node.expect("RadioGroup node");
+        assert_eq!(node.role(), gpui::Role::RadioGroup);
+        assert_eq!(node.orientation(), Some(gpui::Orientation::Horizontal));
+        assert!(
+            has_border,
+            "High Contrast segmented tray must have a border"
+        );
+    }
+
+    #[gpui::test]
+    fn a11y_segmented_keyboard_arrows_home_and_end_select(cx: &mut TestAppContext) {
+        struct KbHost {
+            selected: usize,
+        }
+        impl Render for KbHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let host = cx.entity();
+                let mut control = Segmented::new("kb-seg", "Screenshot area")
+                    .selected(self.selected)
+                    .on_select(move |ix, _, cx| {
+                        host.update(cx, |this, cx| {
+                            this.selected = ix;
+                            cx.notify();
+                        });
+                    });
+                for (selector, label) in
+                    SEGMENTS
+                        .into_iter()
+                        .zip(["Rectangle", "Window", "Freeform"])
+                {
+                    control = control.segment(Segment {
+                        icon: b"<svg xmlns='http://www.w3.org/2000/svg'/>",
+                        label,
+                        selector,
+                    });
+                }
+                div().p_4().child(control)
+            }
+        }
+        cx.update(crate::app::init_keyboard);
+        let (host, cx) = cx.add_window_view(|_, _| KbHost { selected: 0 });
+        draw(cx);
+        cx.simulate_keystrokes("tab");
+        draw(cx);
+        cx.simulate_keystrokes("right");
+        draw(cx);
+        assert_eq!(cx.read(|cx| host.read(cx).selected), 1);
+        cx.simulate_keystrokes("end");
+        draw(cx);
+        assert_eq!(cx.read(|cx| host.read(cx).selected), 2);
+        cx.simulate_keystrokes("home");
+        draw(cx);
+        assert_eq!(cx.read(|cx| host.read(cx).selected), 0);
+    }
+
+    #[gpui::test]
+    #[allow(clippy::expect_used)]
+    fn a11y_radio_segments_expose_toggled_and_set_position(cx: &mut TestAppContext) {
+        use crate::widgets::a11y::inspect_node;
+        use gpui::Toggled;
+
+        let (_, cx) = cx.add_window_view(|_, _| Host(0));
+        let (on_node, off_node) = cx.update(|_, cx| {
+            let p = crate::theme::palette(cx);
+            let h0 = cx.new(|_| false);
+            let h1 = cx.new(|_| false);
+            let seg_on = super::render_segment(
+                0,
+                3,
+                Segment {
+                    icon: b"<svg xmlns='http://www.w3.org/2000/svg'/>",
+                    label: "Rectangle",
+                    selector: "seg-a",
+                },
+                true,
+                100.0,
+                1.0,
+                (h0, 0.0),
+                std::time::Duration::from_millis(400),
+                None,
+                p,
+            );
+            let seg_off = super::render_segment(
+                1,
+                3,
+                Segment {
+                    icon: b"<svg xmlns='http://www.w3.org/2000/svg'/>",
+                    label: "Window",
+                    selector: "seg-b",
+                },
+                false,
+                34.0,
+                0.0,
+                (h1, 0.0),
+                std::time::Duration::from_millis(400),
+                None,
+                p,
+            );
+            (inspect_node(&seg_on), inspect_node(&seg_off))
+        });
+        let on_node = on_node.expect("selected segment node");
+        assert_eq!(on_node.role(), gpui::Role::RadioButton);
+        assert_eq!(
+            on_node.toggled(),
+            Some(Toggled::True),
+            "selected RadioButton must set toggled(True) for UIA SelectionItemPattern"
+        );
+        assert_eq!(on_node.position_in_set(), Some(1));
+        assert_eq!(on_node.size_of_set(), Some(3));
+
+        let off_node = off_node.expect("unselected segment node");
+        assert_eq!(off_node.toggled(), Some(Toggled::False));
+        assert_eq!(off_node.position_in_set(), Some(2));
+        assert_eq!(off_node.size_of_set(), Some(3));
     }
 }
