@@ -89,7 +89,7 @@ pub(crate) fn premultiply([b, g, r, a]: [u8; 4]) -> [u8; 4] {
 /// `b` as a PNG: 8-bit RGB when every pixel is opaque (a quarter fewer bytes to filter and
 /// compress), else 8-bit RGBA with straight alpha; no chunks beyond the image itself.
 ///
-/// Checks the four corners for transparency before trying RGB, avoiding a full-frame
+/// Samples the edges before trying RGB, avoiding a full-frame
 /// opacity scan on the common opaque case.
 ///
 /// Empty if `b` is not valid (no pixels, or a buffer of the wrong length).
@@ -392,21 +392,45 @@ fn png_bytes(
     if !valid_png_geometry(b.size, b.bgra.len()) {
         return None;
     }
-    // Freeform cuts and gaps between monitors often reach a corner. Even a gap
-    // confined to the bottom row would otherwise throw away the entire RGB stream.
     let stride = b.size.w as usize * 4;
-    let len = b.bgra.len();
-    if [3, stride - 1, len - stride + 3, len - 1]
-        .into_iter()
-        .all(|i| b.bgra[i] == 255)
+    png_from_edges(
+        b.size,
+        &b.bgra[..stride],
+        &b.bgra[b.bgra.len() - stride..],
+        |colour| encode_png_with(b, fast, colour, stop, stop_atomic),
+    )
+    .ok()
+}
+
+/// First and last BGRA rows of a validated image, after cropping and edits.
+/// A gap between monitors can reach the bottom without touching a corner.
+/// Catch it before compressing a nearly complete RGB stream for nothing.
+pub(crate) fn png_from_edges<T>(
+    size: Size,
+    first: &[u8],
+    last: &[u8],
+    encode: impl Fn(png::ColorType) -> Result<T, Halt>,
+) -> Result<T, Halt> {
+    let corners = [first, last]
+        .iter()
+        .all(|row| row[3] == 255 && row[row.len() - 1] == 255);
+    // Only scan tall pictures, where two rows cost at most 1/2048 of
+    // a full pass. Keep the four corners for small and very wide pictures.
+    let scan_rows = size.h >= 4096
+        && u64::from(size.w) * u64::from(size.h) >= 1024 * 1024
+        && last.len() <= 256 * 1024;
+    if corners
+        && (!scan_rows
+            || [first, last]
+                .iter()
+                .all(|row| row.as_chunks::<4>().0.iter().all(|p| p[3] == 255)))
     {
-        match encode_png_with(b, fast, png::ColorType::Rgb, stop, stop_atomic) {
-            Ok(out) => return Some(out),
-            Err(Halt::Nothing) => return None,
+        match encode(png::ColorType::Rgb) {
             Err(Halt::NotOpaque) => {}
+            result => return result,
         }
     }
-    encode_png_with(b, fast, png::ColorType::Rgba, stop, stop_atomic).ok()
+    encode(png::ColorType::Rgba)
 }
 
 /// Why [`encode_png_with`] gave no PNG.
@@ -1182,6 +1206,31 @@ pub(crate) mod tests {
         let end = b.bgra.len();
         b.bgra[end - 8..end - 4].fill(0);
         check_png(&b, png::ColorType::Rgba);
+    }
+
+    #[test]
+    fn a_gap_between_the_corners_skips_the_rgb_attempt() {
+        let size = Size { w: 1024, h: 4096 };
+        let row = vec![255; size.w as usize * 4];
+        let mut last = row.clone();
+        let attempts = |h, first: &[u8], last: &[u8]| {
+            let count = Cell::new(0);
+            let result = png_from_edges(Size { h, ..size }, first, last, |colour| {
+                count.set(count.get() + 1);
+                match colour {
+                    // Simulate a transparent pixel further inside the picture.
+                    png::ColorType::Rgb => Err(Halt::NotOpaque),
+                    _ => Ok(colour),
+                }
+            });
+            assert!(matches!(result, Ok(png::ColorType::Rgba)));
+            count.get()
+        };
+        assert_eq!(attempts(size.h, &row, &last), 2);
+        last[2048..2052].fill(0);
+        assert_eq!(attempts(size.h, &row, &last), 1);
+        assert_eq!(attempts(size.h, &last, &row), 1);
+        assert_eq!(attempts(size.h - 1, &row, &last), 2);
     }
 
     #[test]
