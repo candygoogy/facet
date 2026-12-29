@@ -94,11 +94,17 @@ impl ClipTicket {
     /// Whether the copy may replace what the clipboard holds, whose count is `sequence`.
     /// What this program put there itself (`own`) is told apart by its order, as a paste of
     /// its PNG counts as a change too.
-    fn may_replace(self, own: bool, sequence: u32, placed: u64) -> bool {
+    fn may_replace(self, own: bool, sequence: impl FnOnce() -> u32, placed: u64) -> bool {
         // A later local copy rules this one out even if Windows has changed
         // owners again and cannot tell us the sequence number.
-        self.order > placed
-            && (own || self.sequence == sequence || self.sequence == 0 || sequence == 0)
+        if self.order <= placed {
+            return false;
+        }
+        if own || self.sequence == 0 {
+            return true;
+        }
+        let current = sequence();
+        self.sequence == current || current == 0
     }
 
     /// A later copy from this process has already claimed the clipboard.
@@ -114,12 +120,13 @@ impl ClipTicket {
 
     /// [`ClipTicket::may_replace`] for the clipboard as it is, open on this thread for the
     /// owner window `hwnd`, so that nothing changes it before it is emptied.
-    fn check(self, hwnd: HWND) -> Result<(), ClipError> {
-        // SAFETY: plain queries; the clipboard is open on this thread.
-        let own = unsafe { GetClipboardOwner() }.is_ok_and(|o| o == hwnd);
-        let sequence = clipboard_number();
-        if self.may_replace(own, sequence, PLACED.load(Ordering::Relaxed)) {
-            Ok(())
+    /// On success, tells whether another window owns the previous copy.
+    fn check(self, hwnd: HWND) -> Result<bool, ClipError> {
+        // SAFETY: plain query; the clipboard is open on this thread.
+        let owner = unsafe { GetClipboardOwner() }.ok();
+        let own = owner == Some(hwnd);
+        if self.may_replace(own, clipboard_number, PLACED.load(Ordering::Relaxed)) {
+            Ok(owner.is_some() && !own)
         } else {
             Err(ClipError::Newer)
         }
@@ -1592,10 +1599,8 @@ fn place(
             }
             let open = open?;
             steps.open_retries = open.retries;
-            ticket.check(hwnd)?;
+            steps.other_owner = ticket.check(hwnd)?;
             let t = Instant::now();
-            // SAFETY: the clipboard is open on this thread.
-            steps.other_owner = unsafe { GetClipboardOwner() }.is_ok_and(|o| o != hwnd);
             // SAFETY: the clipboard is open on this thread with our window. Emptying it sends us
             // WM_DESTROYCLIPBOARD, which drops an older pending PNG.
             unsafe { EmptyClipboard() }.map_err(|e| win("EmptyClipboard", &e))?;
@@ -3096,16 +3101,22 @@ mod tests {
         assert!(!newer.superseded_by(older.order));
         let at = |sequence, t: ClipTicket| ClipTicket { sequence, ..t };
         // Another program's, or nobody's: unchanged since, or changed.
-        assert!(at(5, older).may_replace(false, 5, 0));
-        assert!(!at(5, older).may_replace(false, 6, 0));
+        assert!(at(5, older).may_replace(false, || 5, 0));
+        assert!(!at(5, older).may_replace(false, || 6, 0));
         // Windows does not tell: as before.
-        assert!(at(0, older).may_replace(false, 6, 0));
-        assert!(at(5, older).may_replace(false, 0, 0));
+        assert!(at(0, older).may_replace(false, || 6, 0));
+        assert!(at(5, older).may_replace(false, || 0, 0));
         // This program's own, whatever the count says.
-        assert!(at(5, newer).may_replace(true, 9, older.order));
-        assert!(!at(9, older).may_replace(true, 9, newer.order));
+        assert!(at(5, newer).may_replace(true, || 9, older.order));
+        assert!(!at(9, older).may_replace(true, || 9, newer.order));
         // Another program copied after both.
-        assert!(!at(5, newer).may_replace(false, 9, older.order));
+        assert!(!at(5, newer).may_replace(false, || 9, older.order));
+
+        // A system query cannot change any of these decisions.
+        let unused = || panic!("a copy asked for an irrelevant clipboard count");
+        assert!(at(5, newer).may_replace(true, unused, older.order));
+        assert!(at(0, newer).may_replace(false, unused, 0));
+        assert!(!at(5, older).may_replace(false, unused, newer.order));
     }
 
     #[test]
@@ -3122,9 +3133,9 @@ mod tests {
                 ..later
             };
             // Windows cannot tell, but the newer local placement is conclusive.
-            assert!(!stale.may_replace(false, now, later.order));
+            assert!(!stale.may_replace(false, || now, later.order));
             // Keep the fallback for a genuinely newer request.
-            assert!(fresh.may_replace(false, now, earlier.order));
+            assert!(fresh.may_replace(false, || now, earlier.order));
         }
     }
 
