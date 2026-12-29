@@ -12058,26 +12058,25 @@ mod tests {
         use ControlId::*;
         use std::time::{Duration, Instant};
         let e = animated_editor(true);
-        // Read the entrance at a moment no later than its start: the slide lands within
-        // its 83 ms fade now, which a loaded machine can pass before `paint_now` returns.
         let opened = Instant::now();
+        let close = opened + Duration::from_millis(367);
+        e.state.borrow_mut().frame_clock = Some(opened);
         click(&e, ColorPick);
         {
             let mut s = e.state.borrow_mut();
             s.paint_now().unwrap();
-            let now = Instant::now();
             let k = s.picker.as_ref().unwrap();
             let entering = k.motion.motion(opened).bar_entrance;
             assert!(entering.is_some_and(|e| e.slide < 1.0), "{entering:?}");
-            let later = now + Duration::from_millis(367);
-            assert_eq!(k.motion.motion(later).bar_entrance, None);
+            assert_eq!(k.motion.motion(close).bar_entrance, None);
             assert!(s.deferred, "its next frame waits for the display");
         }
+        e.state.borrow_mut().frame_clock = Some(close);
         click(&e, Back);
         {
             let s = e.state.borrow();
             assert!(s.picker.is_none(), "gone for input at once");
-            let now = Instant::now();
+            let now = close;
             let leaving = s.picker_leaving.as_ref().expect("it fades out");
             assert!(leaving.bar_ghost(now).is_some());
             assert!(leaving.bar_ghost(now + snip_render::CLOSE).is_none());
@@ -12086,8 +12085,10 @@ mod tests {
         // "Animation effects" off meanwhile: it is gone at once, its acrylic with it.
         {
             let gone = animated_editor_with_text(true);
+            gone.state.borrow_mut().frame_clock = Some(opened);
             click(&gone, ColorPick);
             gone.state.borrow_mut().paint_now().unwrap();
+            gone.state.borrow_mut().frame_clock = Some(close);
             click(&gone, Back);
             let mut s = gone.state.borrow_mut();
             assert!(s.picker_leaving.is_some() && s.picker_scene.is_some());
@@ -12095,7 +12096,8 @@ mod tests {
             assert!(s.picker_leaving.is_none() && s.picker_scene.is_none());
         }
         // Opened again while it fades: it comes back from there, not from nothing.
-        let reopened = Instant::now();
+        let reopened = close + snip_render::MOVING_FADE / 2;
+        e.state.borrow_mut().frame_clock = Some(reopened);
         click(&e, ColorPick);
         {
             let mut s = e.state.borrow_mut();
@@ -12107,12 +12109,13 @@ mod tests {
             assert!(m.bar_entrance.is_some() && m.bar_ghost.is_none(), "{m:?}");
         }
         let off = animated_editor(false);
+        off.state.borrow_mut().frame_clock = Some(opened);
         click(&off, ColorPick);
         {
             let mut s = off.state.borrow_mut();
             s.paint_now().unwrap();
             let k = s.picker.as_ref().unwrap();
-            assert_eq!(k.motion.motion(Instant::now()).bar_entrance, None);
+            assert_eq!(k.motion.motion(opened).bar_entrance, None);
         }
         click(&off, Back);
         assert!(off.state.borrow().picker_leaving.is_none(), "gone at once");
