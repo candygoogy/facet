@@ -1046,7 +1046,6 @@ fn freeze_methods(
                        texture: &ID3D11Texture2D,
                        duplication,
                        rest: &[Method]| {
-        let slot = CleanSlot::new();
         let pointer = drawn_pointer(live, duplication, bounds);
         let job = Job {
             frozen: texture.clone(),
@@ -1059,9 +1058,8 @@ fn freeze_methods(
             drawn_here: true,
             pointer,
             methods: rest.to_vec(),
-            slot: Arc::downgrade(&slot),
         };
-        clean::queue(job).then(|| Clean::Pending {
+        clean::queue(job).map(|slot| Clean::Pending {
             slot,
             since: Instant::now(),
             snapshot: None,
