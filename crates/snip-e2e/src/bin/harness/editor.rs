@@ -770,9 +770,7 @@ fn case_held_clipboard_text_colour_caption(ctx: &Ctx, pid: u32) -> Result<(), St
         let got = squeeze(&copied_words);
         for want_line in snip_e2e::text_patch::LINES {
             if !got.contains(&squeeze(want_line)) {
-                return Err(format!(
-                    "copied words {copied_words:?} missed {want_line:?}"
-                ));
+                return Err(format!("copied words missed the test line {want_line:?}"));
             }
         }
 
@@ -805,7 +803,9 @@ fn case_held_clipboard_text_colour_caption(ctx: &Ctx, pid: u32) -> Result<(), St
         let sample_px_y = ((f64::from(sample_screen.1 - pic.top) + 0.5) / zoom).floor() as i32;
         let want_color = ctx.expected(cap.left + sample_px_x, cap.top + sample_px_y);
         let want_hex = snip_render::format_hex(want_color);
-        click(sample_screen.0, sample_screen.1)?;
+        // The editor samples on button down without taking mouse capture. The bar
+        // does capture, and the exact HEX check below confirms the sample took.
+        click_uncaptured(sample_screen.0, sample_screen.1)?;
 
         let picker_bar =
             snip_render::editor_picker_bar(local, scale, want_color, ColorFormat::Hex, false);
@@ -839,7 +839,7 @@ fn case_held_clipboard_text_colour_caption(ctx: &Ctx, pid: u32) -> Result<(), St
         wait::clipboard_change(seq1, Duration::from_secs(3))?;
         let got_hex = read_clipboard_text_until(Duration::from_secs(2))?;
         if got_hex != want_hex {
-            return Err(format!("colour copy got {got_hex:?}, want {want_hex:?}"));
+            return Err("copied colour did not match the sampled pixel".to_owned());
         }
         // Leave Colour picker.
         sys::press_key(0x1B);
@@ -874,7 +874,7 @@ fn case_held_clipboard_text_colour_caption(ctx: &Ctx, pid: u32) -> Result<(), St
         wait::clipboard_change(seq2, Duration::from_secs(3))?;
         let got_caption = read_clipboard_text_until(Duration::from_secs(2))?;
         if got_caption != "FACET" {
-            return Err(format!("caption copy got {got_caption:?}, want \"FACET\""));
+            return Err("caption copy did not match the selected text".to_owned());
         }
 
         // Failed Cut (clipboard held past RETRY_GAPS' 9 sleeps, even at 15.6 ms timer tick)
@@ -901,9 +901,7 @@ fn case_held_clipboard_text_colour_caption(ctx: &Ctx, pid: u32) -> Result<(), St
         wait::clipboard_change(seq3, Duration::from_secs(3))?;
         let intact = read_clipboard_text_until(Duration::from_secs(2))?;
         if intact != "FACET" {
-            return Err(format!(
-                "failed caption cut lost text: got {intact:?}, want \"FACET\""
-            ));
+            return Err("failed caption cut did not preserve the text".to_owned());
         }
 
         // Discard draft caption (Esc) and verify clean picture before closing.
