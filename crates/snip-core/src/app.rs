@@ -7125,7 +7125,7 @@ impl App {
                         error!("capture: cannot read the selection back: {e}");
                         let id = self.next_capture;
                         self.next_capture += 1;
-                        self.unread(id, region_bounds(&region), save_as, pin.is_some());
+                        self.unread(id, region_bounds(&region), save_as, pin);
                         return;
                     }
                 }
@@ -7272,12 +7272,7 @@ impl App {
                     error!("capture: no PNG or save after readback failure");
                     self.unread_handed(&r);
                 } else {
-                    self.unread(
-                        r.id,
-                        r.bounds,
-                        r.output == CaptureOutput::SaveAs,
-                        r.pin.is_some(),
-                    );
+                    self.unread(r.id, r.bounds, r.output == CaptureOutput::SaveAs, r.pin);
                 }
                 self.waiting.timing = None;
             }
@@ -7423,6 +7418,9 @@ impl App {
                 DrawingOutcome::Deliver(b) => b,
                 DrawingOutcome::Withhold { plain, error } => {
                     self.withhold(&r, plain, error, black);
+                    if let Some(pin) = r.pin {
+                        self.pin_png_failed(pin);
+                    }
                     return;
                 }
             },
@@ -7703,13 +7701,16 @@ impl App {
     /// The picture of `capture` cannot be read, so it is neither copied nor saved: said on the
     /// monitor of `area`, whatever `copied_toast` is. A pin shows its picture already: only
     /// its automatic save is missed.
-    fn unread(&mut self, capture: u64, area: Rect, save_as: bool, pinned: bool) {
+    fn unread(&mut self, capture: u64, area: Rect, save_as: bool, pin: Option<PinId>) {
+        if let Some(pin) = pin {
+            self.pin_png_failed(pin);
+        }
         if let Some(i) = self.closed.iter().position(|c| c.id == capture) {
             let area = self.closed.remove(i).area;
             if let Some(says) = closed_says(CopyEnd::Failed, false) {
                 self.show_toast(area, says);
             }
-        } else if !(save_as || pinned) {
+        } else if !(save_as || pin.is_some()) {
             self.waiting.toast = Some((area, copy_failed_toast()));
         } else if save_as || self.settings.screenshots.auto_save {
             self.waiting.toast = unread_says(CopyEnd::Copied, true).map(|says| (area, says));
@@ -8755,9 +8756,29 @@ impl App {
     /// Copy, Save as or Open in editor for pin `id`: done now when its PNG is there, else
     /// kept until it comes ([`PinManager::wait_for_png`], [`App::encode_pin_png`]).
     fn pin_request(&mut self, id: PinId, request: PinRequest) {
-        let (Some(png), Some(area)) = (self.pins.png(id), self.pins.rect(id)) else {
+        let Some(area) = self.pins.rect(id) else {
+            return;
+        };
+        let Some(png) = self.pins.png(id) else {
             if self.pins.wait_for_png(id, request) {
                 info!(pin = id.0, "pin: waits for its picture");
+            } else if self.pins.png_unavailable(id) {
+                let problem = snip_render::ToastKind::Problem;
+                match request {
+                    PinRequest::Copy(_) => self.say_pin_copied(CopyEnd::Failed, area),
+                    PinRequest::SaveAs => self.show_toast(
+                        area,
+                        ToastSays::Say(problem, crate::editor_window::SAVE_FAILED),
+                    ),
+                    PinRequest::Edit => self.show_toast(
+                        area,
+                        ToastSays::Say(problem, crate::open_picture::OPEN_BUSY),
+                    ),
+                    PinRequest::DragOut(_) if crate::win_input::main_button_held() => {
+                        self.say_drag_failed(id);
+                    }
+                    PinRequest::DragOut(_) => {}
+                }
             }
             return;
         };
@@ -9164,7 +9185,10 @@ impl App {
                 self.pin_flattens.push(PinWork::new(PinFlat::Png(id), work));
                 self.poll_pin_flattens();
             }
-            Err(e) => warn!("pin: no PNG for its menu: {e}"),
+            Err(e) => {
+                warn!("pin: no PNG for its menu: {e}");
+                self.pin_png_failed(id);
+            }
         }
     }
 
@@ -9192,6 +9216,7 @@ impl App {
                 (Err(e), PinFlat::Png(id)) => {
                     self.pin_flattens.swap_remove(i);
                     warn!(pin = id.0, "pin: no PNG for its menu: {e}");
+                    self.pin_png_failed(id);
                 }
                 (Err(e), PinFlat::Large { editor, .. }) => {
                     self.pin_flattens.swap_remove(i);
@@ -9216,12 +9241,24 @@ impl App {
             });
         if let Err(e) = spawned {
             warn!("pin: cannot encode its picture: {e}");
+            self.pin_png_failed(pin);
+        }
+    }
+
+    /// The visible pin stays, but no menu action can wait for this read or encode.
+    fn pin_png_failed(&mut self, pin: PinId) {
+        if let Some(request) = self.pins.fail_png(pin) {
+            self.pin_request(pin, request);
         }
     }
 
     /// The pin's PNG and drag image are made (by its own encode, or by the auto-save of
     /// its capture): what was asked of the pin while it waited is done now.
     fn pin_png_made(&mut self, pin: PinId, png: Arc<Vec<u8>>, thumb: Bitmap) {
+        if png.is_empty() {
+            self.pin_png_failed(pin);
+            return;
+        }
         self.pins.set_thumb(pin, thumb);
         if let Some(request) = self.pins.set_png(pin, png) {
             self.pin_request(pin, request);
@@ -17607,6 +17644,40 @@ enabled = false
         assert!(app.toasts_said.is_empty());
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_pin_picture_answers_the_pending_save_and_later_requests() {
+        let dir = scratch_dir("pin-no-png");
+        let mut app = headless_app(&dir);
+        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
+        app.pins = PinManager::new(PinOptions {
+            show: false,
+            animate: Some(false),
+        });
+        let id = app
+            .pins
+            .pin_bitmap(&renderer, &filled(100, 100, [255; 4]), Point { x: 0, y: 0 })
+            .unwrap();
+        app.pin_request(id, PinRequest::SaveAs);
+        assert!(app.toasts_said.is_empty());
+        app.pin_png_failed(id);
+        app.pin_png_failed(id);
+        assert_eq!(app.toasts_said, [crate::editor_window::SAVE_FAILED]);
+        app.toasts_said.clear();
+        app.pin_request(id, PinRequest::SaveAs);
+        app.pin_request(id, PinRequest::Edit);
+        assert_eq!(
+            app.toasts_said,
+            [
+                crate::editor_window::SAVE_FAILED,
+                crate::open_picture::OPEN_BUSY
+            ]
+        );
+        assert!(app.pins.png(id).is_none());
+        assert_eq!(app.pins.count(), 1);
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A pin's Copy says "Copied to clipboard" on the top toast, unless the "copied" toast is
