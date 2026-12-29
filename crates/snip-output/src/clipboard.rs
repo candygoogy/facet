@@ -95,11 +95,10 @@ impl ClipTicket {
     /// What this program put there itself (`own`) is told apart by its order, as a paste of
     /// its PNG counts as a change too.
     fn may_replace(self, own: bool, sequence: u32, placed: u64) -> bool {
-        if own {
-            self.order > placed
-        } else {
-            self.sequence == sequence || self.sequence == 0 || sequence == 0
-        }
+        // A later local copy rules this one out even if Windows has changed
+        // owners again and cannot tell us the sequence number.
+        self.order > placed
+            && (own || self.sequence == sequence || self.sequence == 0 || sequence == 0)
     }
 
     /// [`ClipTicket::may_replace`] for the clipboard as it is, open on this thread for the
@@ -3064,6 +3063,26 @@ mod tests {
         assert!(!at(9, older).may_replace(true, 9, newer.order));
         // Another program copied after both.
         assert!(!at(5, newer).may_replace(false, 9, older.order));
+    }
+
+    #[test]
+    fn a_newer_copy_still_counts_after_the_owner_changes_and_the_sequence_is_unavailable() {
+        let earlier = ClipTicket::at_sequence(5);
+        let later = ClipTicket::at_sequence(5);
+        for (asked, now) in [(0, 7), (5, 0), (0, 0)] {
+            let stale = ClipTicket {
+                sequence: asked,
+                ..earlier
+            };
+            let fresh = ClipTicket {
+                sequence: asked,
+                ..later
+            };
+            // Windows cannot tell, but the newer local placement is conclusive.
+            assert!(!stale.may_replace(false, now, later.order));
+            // Keep the fallback for a genuinely newer request.
+            assert!(fresh.may_replace(false, now, earlier.order));
+        }
     }
 
     /// A copy given up is never placed later, when the file made for it may be gone; one
