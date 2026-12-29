@@ -147,7 +147,8 @@ pub fn open_picture(path: &Path) -> Result<Bitmap, OpenError> {
 
 /// Returns true for Windows device paths (`\\.\...`, non-disk `\\?\...`), reserved DOS
 /// device/console names (`CON`, `NUL`, `AUX`, `PRN`, `COM1`..`COM9`, `LPT1`..`LPT9`,
-/// `CONIN$`, `CONOUT$`), or paths containing interior NUL bytes. Allows normal local paths,
+/// `CONIN$`, `CONOUT$`, including superscript port numbers), or paths
+/// containing interior NUL bytes. Allows normal local paths,
 /// `\\?\<drive>:\...`, and UNC network paths (`\\server\share\...`, `\\?\UNC\...`).
 fn is_device_or_reserved_path(path: &Path) -> bool {
     let bytes = path.as_os_str().as_encoded_bytes();
@@ -176,17 +177,17 @@ fn is_device_or_reserved_path(path: &Path) -> bool {
             }
         }
     }
-    if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
-        let base = file_name
-            .split('.')
-            .next()
-            .unwrap_or(file_name)
-            .trim_end_matches(' ');
-        if is_dos_device_name(base) {
-            return true;
-        }
-    }
-    false
+    let Some(file_name) = path.file_name() else {
+        return false;
+    };
+    // Only the stem has to be valid text. Windows can pass unpaired
+    // surrogates in the extension and the name still refers to a device.
+    let base = file_name
+        .as_encoded_bytes()
+        .split(|b| *b == b'.')
+        .next()
+        .unwrap_or_default();
+    std::str::from_utf8(base).is_ok_and(|base| is_dos_device_name(base.trim_end_matches(' ')))
 }
 
 fn is_dos_device_name(name: &str) -> bool {
@@ -199,10 +200,11 @@ fn is_dos_device_name(name: &str) -> bool {
     {
         return true;
     }
-    let bytes = name.as_bytes();
-    bytes.len() == 4
-        && (b'1'..=b'9').contains(&bytes[3])
-        && (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
+    let Some((port, number)) = name.split_at_checked(3) else {
+        return false;
+    };
+    (port.eq_ignore_ascii_case("COM") || port.eq_ignore_ascii_case("LPT"))
+        && (matches!(number.as_bytes(), [b'1'..=b'9']) || matches!(number, "¹" | "²" | "³"))
 }
 
 /// Let Rust handle long Windows paths and normal read/write/delete sharing. Setting
@@ -2186,6 +2188,39 @@ mod tests {
             "2 MiB zero blob after FF D8 took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn port_names_are_reserved_even_with_a_superscript_digit() {
+        for port in ["COM", "lPt"] {
+            for digit in ['1', '9', '¹', '²', '³'] {
+                for suffix in [".png", ".photo.jpg", " .webp"] {
+                    let path = format!(r"C:\Pictures\{port}{digit}{suffix}");
+                    assert!(is_device_or_reserved_path(Path::new(&path)), "{path}");
+                }
+            }
+        }
+        for name in ["com¹0.jpg", "LPT⁴.png", "com1x.png", "LPT１.png", "a¹.png"] {
+            assert!(!is_device_or_reserved_path(Path::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_unpaired_surrogate_after_the_dot_cannot_hide_a_device_stem() {
+        use std::os::windows::ffi::OsStringExt;
+        for (name, device) in [("NUL", true), ("lpt5", true), ("più", false)] {
+            let units = format!("{name}.")
+                .encode_utf16()
+                .chain([0xd800])
+                .chain(".png".encode_utf16())
+                .collect::<Vec<_>>();
+            let path = std::ffi::OsString::from_wide(&units);
+            assert_eq!(
+                is_device_or_reserved_path(Path::new(&path)),
+                device,
+                "{name}"
+            );
+        }
     }
 
     #[test]
