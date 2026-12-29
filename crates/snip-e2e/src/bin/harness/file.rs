@@ -22,8 +22,10 @@ use super::{
 /// Logged by Core once a copy lands on the clipboard.
 const ON_CLIPBOARD: &[&str] = &["capture: on the clipboard"];
 
-/// Logged by Core once GPU flattening finishes (after `ClipTicket` was taken, right before
-/// the background PNG file encode starts).
+/// Core took its clipboard ticket and submitted the GPU work before logging this.
+const DELIVERY: &[&str] = &["capture delivery"];
+
+/// Logged once GPU flattening finishes, right before the PNG file encode starts.
 const DRAWING_FLATTENED: &[&str] = &["capture: drawing flattened"];
 
 /// Logged by Core when a running copy is rejected because something newer reached the
@@ -624,12 +626,12 @@ impl FileRig<'_> {
 
     fn case_newer_copy_wins(&self) -> Result<(), String> {
         // Full-screen mode with Quick markup on selects the whole 3840 x 2160 monitor. Adding
-        // a blur object forces GPU flatten (`capture: drawing flattened`), which fires after
-        // `ClipTicket::now()` is taken and right before the slow 4K PNG encode runs on the
-        // background worker.
+        // a blur object makes the file copy include a GPU flatten and readback.
         self.settings("full-screen", true, false, false, false, false)?;
         let p = self.ctx.primary().bounds;
         let marker = "facet-e2e-newer-copy-wins";
+        // Starting our clipboard owner can take longer than the entire PNG encode.
+        snip_output::start_clipboard_thread();
 
         for attempt in 1..=3 {
             wait_idle(self.pid);
@@ -646,23 +648,21 @@ impl FileRig<'_> {
             if !sys::press_ctrl_shift(u16::from(b'C')) {
                 return Err("Ctrl+Shift+C for race test was refused".to_owned());
             }
-            // Spin-poll the log for `capture: drawing flattened` so we race right inside the
-            // 4K PNG encode window rather than sleeping a fixed duration.
+            // Place the marker after the ticket, while the copy is still in flight.
+            // Waiting for the readback first left just 3 ms on a 4K pattern.
             let end = Instant::now() + wait::LIMIT;
-            while self
-                .ctx
-                .log
-                .newer_than(DRAWING_FLATTENED, &before)
-                .is_none()
-            {
+            while self.ctx.log.newer_than(DELIVERY, &before).is_none() {
                 if Instant::now() >= end {
-                    return Err("did not see capture: drawing flattened".to_owned());
+                    return Err("did not see capture delivery".to_owned());
                 }
-                std::thread::sleep(Duration::from_millis(2));
+                std::thread::yield_now();
             }
             let already_done = sys::clipboard_sequence() != seq0;
             snip_output::copy_text(marker)
                 .map_err(|e| format!("could not place newer marker text: {e}"))?;
+            self.ctx
+                .log
+                .wait_for_more(DRAWING_FLATTENED, &before, wait::LIMIT)?;
 
             // Wait for Facet's file copy worker to finish (either rejected as newer copy or
             // unexpectedly placed).
@@ -688,9 +688,7 @@ impl FileRig<'_> {
                     }
                     let got = snip_output::read_text();
                     if got.as_deref() != Some(marker) {
-                        return Err(format!(
-                            "clipboard text is {got:?}, expected newer marker {marker:?}"
-                        ));
+                        return Err("clipboard text did not match the newer marker".to_owned());
                     }
                     return Ok(());
                 }
