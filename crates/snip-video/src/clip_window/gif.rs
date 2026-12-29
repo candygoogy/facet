@@ -284,14 +284,16 @@ fn gif_feedback(cancel: &AtomicBool, percent: &dyn Fn(u8)) -> impl Fn(f32) -> bo
         if p > told.get() {
             told.set(p);
             percent(p);
+            // At 100% this is the last check before replacing the destination.
+            return !cancel.load(Ordering::Relaxed);
         }
         true
     }
 }
 
 /// Export or Copy's GIF of `src` (`range`, `opts`) into `to` (through a temporary beside
-/// it); `percent` is told each whole percent; `cancel` stops it. A cancelled or failed
-/// job leaves no file, even one that finished as it was cancelled.
+/// it); `percent` is told each whole percent. Cancellation up to the final progress
+/// check leaves the destination alone. An export already placed is kept.
 fn write_gif(
     src: &Path,
     range: Option<TrimRange>,
@@ -1310,6 +1312,20 @@ mod tests {
         assert_eq!(*seen.borrow(), [12, 25, 50]);
         cancel.store(true, Ordering::Relaxed);
         assert!(!feedback(0.125));
+    }
+
+    #[test]
+    fn cancelling_while_the_last_percent_is_reported_prevents_placement() {
+        let cancel = AtomicBool::new(false);
+        let tell = |p| {
+            if p == 100 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        };
+        let feedback = gif_feedback(&cancel, &tell);
+        assert!(feedback(0.99));
+        assert!(!feedback(1.0));
+        assert!(cancel.load(Ordering::Relaxed));
     }
 
     #[test]
