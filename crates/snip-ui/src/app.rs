@@ -62,14 +62,6 @@ enum Event {
     Colours,
 }
 
-/// A failed write can be retried in an open window. Once the last
-/// window has closed and its idle count has expired, there is no
-/// window for a retry and no later count to end the helper.
-enum Exit {
-    Requested,
-    Idle,
-}
-
 /// The open windows, by kind, the theme they show, and the program's idle state.
 struct State {
     windows: HashMap<Kind, Opened>,
@@ -93,7 +85,11 @@ struct State {
     /// Settings and Welcome write off the UI thread. A queued batch starts
     /// before the previous batch reports completion here.
     writes: usize,
-    quit_after_writes: Option<Exit>,
+    /// An explicit quit or cleanup request. A failed write allows a retry.
+    quit_after_writes: bool,
+    /// An idle deadline can expire while cleanup waits for a write. Only
+    /// opening a window cancels it, even if the write failed.
+    idle_expired: bool,
     /// Waiting for a newly opened main window's initial `core.status()` reply to decide
     /// whether to show Welcome (avoids issuing a duplicate `Request::Status` pipe call).
     check_welcome_on_status: bool,
@@ -381,7 +377,8 @@ fn install(
         idle: None,
         ending: false,
         writes: 0,
-        quit_after_writes: None,
+        quit_after_writes: false,
+        idle_expired: false,
         check_welcome_on_status: false,
         colour_watch: None,
         colour_watch_alive: false,
@@ -471,7 +468,7 @@ fn end_if_idle(cx: &mut App) {
     if cx.windows().is_empty() {
         let state = cx.global_mut::<State>();
         if state.writes != 0 {
-            state.quit_after_writes = Some(Exit::Idle);
+            state.idle_expired = true;
         } else {
             quit(cx);
         }
@@ -492,10 +489,10 @@ pub(crate) fn write_finished(saved: bool, cx: &mut App) {
     let state = cx.global_mut::<State>();
     state.writes -= 1;
     // Keep the error and the option to try again in the open window.
-    if !saved && matches!(state.quit_after_writes, Some(Exit::Requested)) {
-        state.quit_after_writes = None;
+    if !saved {
+        state.quit_after_writes = false;
     }
-    if state.writes == 0 && state.quit_after_writes.is_some() {
+    if state.writes == 0 && (state.quit_after_writes || state.idle_expired) {
         quit(cx);
     }
 }
@@ -507,7 +504,7 @@ pub(crate) fn write_finished(saved: bool, cx: &mut App) {
 pub(crate) fn quit(cx: &mut App) {
     let state = cx.global_mut::<State>();
     if state.writes != 0 {
-        state.quit_after_writes.get_or_insert(Exit::Requested);
+        state.quit_after_writes = true;
         return;
     }
     state.ending = true;
@@ -523,7 +520,17 @@ enum Launch {
     Show(Open, Option<Task<gpui::Result<()>>>),
 }
 
+/// A launch can be in the queue when cleanup arrives or already
+/// waiting for the GPU. Neither should reopen the helper during exit.
+fn can_launch(cx: &App) -> bool {
+    let state = cx.global::<State>();
+    !state.ending && !state.quit_after_writes
+}
+
 fn take_ask(ask: Ask, cx: &mut App) -> Option<Launch> {
+    if matches!(ask, Ask::Open(_) | Ask::Updated | Ask::Warm) && !can_launch(cx) {
+        return None;
+    }
     match ask {
         Ask::Warm => warm(cx).map(Launch::Warm),
         Ask::Cool => {
@@ -545,7 +552,7 @@ fn take_ask(ask: Ask, cx: &mut App) -> Option<Launch> {
 fn wake(cx: &mut App) -> Option<Task<gpui::Result<()>>> {
     let state = cx.global_mut::<State>();
     state.idle = None;
-    state.quit_after_writes = None;
+    state.idle_expired = false;
     // The GPU stays for the window; it goes once the last window has closed.
     state.cooling = None;
     if std::mem::replace(&mut state.windowed, true) {
@@ -634,6 +641,9 @@ fn show(
     after_update: bool,
     cx: &mut App,
 ) {
+    if !can_launch(cx) {
+        return;
+    }
     let kind = open.kind();
     let wants_welcome_check = matches!(open, Open::Home | Open::Settings(_));
     // A user launch that raced the restart already chose its window and focus.
@@ -1138,6 +1148,28 @@ mod tests {
             write_finished(true, cx);
         });
         assert!(state(cx).2, "no window remains for a retry");
+    }
+
+    #[gpui::test]
+    fn opening_settings_cannot_cancel_an_uninstall_waiting_for_a_write(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            install(
+                Theme::standard(false, [0; 3]),
+                test_core(),
+                STAY,
+                true,
+                true,
+                cx,
+            );
+            write_started(cx);
+            take_ask(Ask::Uninstall, cx);
+            assert!(!cx.global::<State>().ending);
+            let late = take_ask(Ask::Open(Open::Settings(None)), cx);
+            write_finished(true, cx);
+            assert!(cx.global::<State>().ending, "cleanup lost its exit request");
+            assert!(late.is_none());
+            assert!(take_ask(Ask::Updated, cx).is_none());
+        });
     }
 
     #[gpui::test]
