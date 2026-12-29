@@ -317,12 +317,16 @@ fn wait_for_copy_until(deadline: &OnceLock<Instant>, next: Option<&AtomicUsize>,
     if in_copy() {
         return;
     }
-    let limit = *deadline.get_or_init(|| Instant::now() + MAX_COPY_WAIT);
+    #[cfg(test)]
+    let now = tests::copy_time;
+    #[cfg(not(test))]
+    let now = Instant::now;
+    let limit = *deadline.get_or_init(|| now() + MAX_COPY_WAIT);
     while COPY_ACTIVE.load(Ordering::Acquire) > 0 {
         if next.is_some_and(|n| n.load(Ordering::Acquire) >= count) {
             return;
         }
-        let Some(remaining) = limit.checked_duration_since(Instant::now()) else {
+        let Some(remaining) = limit.checked_duration_since(now()) else {
             return;
         };
         if remaining.is_zero() {
@@ -831,6 +835,16 @@ mod tests {
         assert_eq!(rx.try_iter().count(), HELPER_QUEUE);
     }
 
+    thread_local! {
+        static COPY_TIMES: RefCell<Option<Receiver<Instant>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn copy_time() -> Instant {
+        COPY_TIMES
+            .with_borrow(|clock| clock.as_ref()?.recv().ok())
+            .unwrap_or_else(Instant::now)
+    }
+
     #[test]
     fn split_background_defers_new_tasks_while_split_is_active() {
         let copy_entered = Arc::new((Mutex::new(false), Condvar::new()));
@@ -870,21 +884,21 @@ mod tests {
         }
 
         let bs = Arc::clone(&bg_started);
+        let (tick, times) = mpsc::sync_channel(0);
         let bg_handle = std::thread::spawn(move || {
+            COPY_TIMES.set(Some(times));
             let ok = split_background(4, &|_| {
                 bs.fetch_add(1, Ordering::Release);
             });
             assert!(ok);
         });
 
-        // While the capture `split` holds `COPY_ACTIVE`, `split_background` must defer starting
-        // (well inside `MAX_COPY_WAIT`).
-        std::thread::sleep(Duration::from_millis(10));
-        assert_eq!(
-            bg_started.load(Ordering::Acquire),
-            0,
-            "background tasks started while copy split was still active"
-        );
+        // A tick for the deadline, then ten waits of one millisecond each.
+        // Each send waits for the worker. A stalled test thread cannot let
+        // the copy deadline expire, or check before deferral even starts.
+        let start = Instant::now();
+        let deferred = (0..=11).all(|ms| tick.send(start + Duration::from_millis(ms)).is_ok());
+        let early = bg_started.load(Ordering::Acquire);
 
         {
             let mut rel = release_copy
@@ -895,7 +909,10 @@ mod tests {
             release_copy.1.notify_all();
         }
         assert!(copy_handle.join().is_ok());
+        drop(tick);
         assert!(bg_handle.join().is_ok());
+        assert!(deferred, "background work did not defer for the copy");
+        assert_eq!(early, 0, "background tasks started during the copy");
         assert_eq!(bg_started.load(Ordering::Acquire), 4);
     }
 
