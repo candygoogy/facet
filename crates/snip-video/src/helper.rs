@@ -404,6 +404,25 @@ enum Rec {
     Running(Recorder),
 }
 
+/// A running recorder keeps its clip on drop. If the worker cannot start,
+/// its closure is dropped on the caller's thread, where Discard must still
+/// delete the clip. Only a worker that ran reports completion.
+fn end_worker(end: impl FnOnce(), done: impl FnOnce()) -> impl FnOnce() {
+    struct End<F: FnOnce()>(Option<F>);
+    impl<F: FnOnce()> Drop for End<F> {
+        fn drop(&mut self) {
+            if let Some(end) = self.0.take() {
+                end();
+            }
+        }
+    }
+    let pending = End(Some(end));
+    move || {
+        drop(pending);
+        done();
+    }
+}
+
 /// The zone and the screen it is on.
 #[derive(Debug, Clone, Copy)]
 struct Geo {
@@ -2061,17 +2080,20 @@ impl App {
             return;
         }
         let (tx, waker) = (self.tx.clone(), self.waker);
-        let spawned = std::thread::Builder::new()
-            .name("facet-video-end".into())
-            .spawn(move || {
-                match rec {
-                    Rec::Running(r) if !keep => r.discard(),
-                    // Dropping finishes the file (a recorder) or deletes it (armed only).
-                    other => drop(other),
-                }
+        let end = end_worker(
+            move || match rec {
+                Rec::Running(r) if !keep => r.discard(),
+                // Dropping finishes the file (a recorder) or deletes it (armed only).
+                other => drop(other),
+            },
+            move || {
                 let _ = tx.send(Event::WorkerDone);
                 waker.wake();
-            });
+            },
+        );
+        let spawned = std::thread::Builder::new()
+            .name("facet-video-end".into())
+            .spawn(end);
         match spawned {
             Ok(_) => self.workers += 1,
             Err(e) => warn!("no discard thread: {e}"),
@@ -2723,6 +2745,29 @@ fn geo_of(job: &RecordJob) -> Option<Geo> {
 mod tests {
     use super::*;
     use crate::test_dir::TestDir;
+
+    #[test]
+    fn discard_does_not_depend_on_the_worker_starting() {
+        for started in [false, true] {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let work = end_worker(
+                || calls.borrow_mut().push("discard"),
+                || calls.borrow_mut().push("done"),
+            );
+            assert!(calls.borrow().is_empty());
+            if started {
+                work();
+            } else {
+                drop(work);
+            }
+            let expected: &[&str] = if started {
+                &["discard", "done"]
+            } else {
+                &["discard"]
+            };
+            assert_eq!(calls.into_inner(), expected);
+        }
+    }
 
     fn clip_helper() -> App {
         let renderer = Renderer::new(Backend::Software).unwrap();
