@@ -54,6 +54,8 @@ pub enum Command {
 pub enum UiWindow {
     /// The home window: `facet-ui.exe home`.
     Home,
+    /// After an interactive install only. The new Home stays in the background.
+    Updated,
     /// The settings window: `facet-ui.exe settings`.
     Settings,
     /// The first-run page: `facet-ui.exe first-run`. Core starts it itself while first run
@@ -73,6 +75,7 @@ impl UiWindow {
     pub fn word(self) -> &'static str {
         match self {
             UiWindow::Home => "home",
+            UiWindow::Updated => concat!("--after-update=", env!("CARGO_PKG_VERSION")),
             UiWindow::Settings => "settings",
             UiWindow::FirstRun => "first-run",
             UiWindow::Warm => "warm",

@@ -312,6 +312,44 @@ pub type CopyFileFn = Box<dyn Fn(&Path, CopyDone)>;
 /// Takes the outcome of a [`CopyFileFn`], on any thread.
 pub type CopyDone = Box<dyn FnOnce(Result<(), snip_output::ClipError>) + Send>;
 
+/// The same clipboard hand-off for an early DIB and a finished picture. A test
+/// replaces only the recipient, leaving the readback and reply paths intact.
+enum CaptureImage {
+    Bitmap(Arc<Bitmap>),
+    Dib(snip_output::DibBlock, snip_output::PictureReceiver),
+}
+
+struct CopyReply {
+    capture: u64,
+    mailbox: Mailbox,
+}
+
+impl CopyReply {
+    fn send(self, result: Result<(), snip_output::ClipError>, steps: snip_output::PlaceSteps) {
+        self.mailbox.send(Event::Copied {
+            capture: self.capture,
+            result,
+            steps,
+            at: Instant::now(),
+        });
+    }
+}
+
+type CopyImageFn =
+    Box<dyn Fn(CaptureImage, snip_output::ClipTicket, CopyReply) -> snip_output::ClipPng>;
+
+fn copy_capture(
+    image: CaptureImage,
+    ticket: snip_output::ClipTicket,
+    reply: CopyReply,
+) -> snip_output::ClipPng {
+    let done = move |result, steps| reply.send(result, steps);
+    match image {
+        CaptureImage::Bitmap(bitmap) => snip_output::copy_image_timed(bitmap, ticket, done),
+        CaptureImage::Dib(block, later) => snip_output::copy_dib_timed(block, later, ticket, done),
+    }
+}
+
 /// Takes over the journal entries the copy named snip recorded ([`legacy::reconcile`]),
 /// and once that has happened, clears snip's notifications from the notification centre
 /// (only with the real desktop: a test copy's store is not where Windows looks). Nothing to
@@ -498,6 +536,9 @@ enum Event {
     /// A binding fired; with the moment the keyboard hook's callback saw its key, when it
     /// came through the hook ([`HookEvent::Trigger`]).
     Trigger(Trigger, Option<Instant>),
+    /// Alt+PrtScn taken by Facet: the foreground window at key-down (`0` if none recorded)
+    /// and when the keyboard hook saw the key ([`HookEvent::WindowCapture`]).
+    WindowCapture(isize, Instant),
     /// A key for an overlay open without the focus, from the keyboard hook.
     OverlayKey(OverlayKey),
     /// The open overlay's activation changed (`Unfocused` <-> `Focused`, e.g. cursor-trap
@@ -834,6 +875,7 @@ impl AppHandle {
 fn hook_sink(mb: Mailbox) -> impl Fn(HookEvent) + Send + 'static {
     move |e| match e {
         HookEvent::Trigger(t, seen) => mb.send(Event::Trigger(t, Some(seen))),
+        HookEvent::WindowCapture(hwnd, seen) => mb.send(Event::WindowCapture(hwnd, seen)),
         HookEvent::Key(k) => mb.send(Event::OverlayKey(k)),
         HookEvent::Prefix(held) => mb.send(Event::Prefix(held)),
         HookEvent::WindowCopy(seen) => mb.send(Event::WindowCopy(seen)),
@@ -1262,6 +1304,117 @@ impl Drop for CountedWork {
     fn drop(&mut self) {
         self.0.change(|n| n.saturating_sub(1));
     }
+}
+
+/// Copy as a file has one encoder shared by the capture screen and every editor.
+/// No thread until the first request. The file is the only clipboard format and
+/// always has its own name, independent of any editable or auto-saved file.
+pub(crate) struct PngCopies {
+    folder: PathBuf,
+    place: Arc<PlacePng>,
+    worker: RefCell<Option<PngWorker>>,
+}
+
+type PlacePng =
+    dyn Fn(&[PathBuf], snip_output::ClipTicket) -> Result<(), snip_output::ClipError> + Send + Sync;
+
+struct PngWorker {
+    jobs: Sender<PngJob>,
+    thread: JoinHandle<()>,
+}
+
+struct PngJob {
+    picture: Arc<Bitmap>,
+    ticket: snip_output::ClipTicket,
+    done: CopyDone,
+    // Updates and the bounded sign-out wait account for this file until
+    // the clipboard owner answers, even if its editor has been closed.
+    _work: CountedWork,
+}
+
+impl PngCopies {
+    fn new(data: &Path) -> Self {
+        Self {
+            folder: snip_ipc::temporary_recordings_folder(data),
+            place: Arc::new(snip_output::copy_files_asked),
+            worker: RefCell::default(),
+        }
+    }
+
+    fn start(&self) -> std::io::Result<PngWorker> {
+        let (jobs, rx) = mpsc::channel::<PngJob>();
+        let folder = self.folder.clone();
+        let place = Arc::clone(&self.place);
+        let thread = std::thread::Builder::new()
+            .name("facet-copy-png".into())
+            .spawn(move || {
+                for job in rx {
+                    let result = place_png(&folder, job.picture, job.ticket, &*place);
+                    (job.done)(result);
+                }
+            })?;
+        Ok(PngWorker { jobs, thread })
+    }
+
+    pub(crate) fn copy(
+        &self,
+        picture: Arc<Bitmap>,
+        ticket: snip_output::ClipTicket,
+        done: CopyDone,
+    ) {
+        let mut worker = self.worker.borrow_mut();
+        if worker.is_none() {
+            *worker = self.start().ok();
+        }
+        let Some(running) = &*worker else {
+            done(Err(png_failure("cannot start PNG copy")));
+            return;
+        };
+        let job = PngJob {
+            picture,
+            ticket,
+            done,
+            _work: CountedWork::save(),
+        };
+        if let Err(lost) = running.jobs.send(job) {
+            *worker = None;
+            (lost.0.done)(Err(png_failure("PNG copy worker stopped")));
+        }
+    }
+
+    /// The clipboard owner must still be running while the last file is placed.
+    fn finish(&self) {
+        if let Some(worker) = self.worker.take() {
+            drop(worker.jobs);
+            let _ = worker.thread.join();
+        }
+    }
+}
+
+fn png_failure(why: &'static str) -> snip_output::ClipError {
+    WinError::new(why, windows::Win32::Foundation::E_FAIL.0).into()
+}
+
+fn place_png(
+    folder: &Path,
+    picture: Arc<Bitmap>,
+    ticket: snip_output::ClipTicket,
+    place: &PlacePng,
+) -> Result<(), snip_output::ClipError> {
+    let name = file_name(Kind::Screenshot, local_now(), "png");
+    let bytes = snip_output::encode::encode_png_fast(&picture, || false)
+        .ok_or_else(|| png_failure("cannot encode PNG copy"))?;
+    drop(picture);
+    let path = snip_output::write_unique(folder, &name, &bytes)
+        .map_err(|_| png_failure("cannot write PNG copy"))?;
+    drop(bytes);
+    let result = place(std::slice::from_ref(&path), ticket);
+    // Unknown means the owner may already have published this path. Leave it
+    // to the usual sweep, which protects files the clipboard still references.
+    if !matches!(result, Ok(()) | Err(snip_output::ClipError::Unknown)) {
+        let _ = std::fs::remove_file(path);
+    }
+    result
 }
 
 /// The worker thread that encodes and saves, one picture after the other.
@@ -1831,6 +1984,10 @@ enum Start {
     /// The whole virtual screen at once, with no overlay, as Windows' own PrtScn: plain
     /// PrtScn with `print_screen_full_screen` on ([`Trigger::FullScreenNow`]).
     FullScreenNow,
+    /// The active window at once, with no overlay: Alt+PrtScn with `take_window_key` on
+    /// ([`Trigger::WindowNow`]), carrying the foreground HWND captured at key-down (`0` to
+    /// query the current foreground window).
+    WindowNow(isize),
     /// The Text extractor's overlay: a rectangle whose text is recognised,
     /// [`Trigger::TextExtractor`]. Never an instant capture: the picture is not delivered.
     TextExtractor,
@@ -1974,26 +2131,74 @@ fn link_mode(named: Option<ModeName>, remembered: Option<ModeName>, saved: ModeN
     }
 }
 
+/// Which kind of instant (no-overlay) capture is being delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstantKind {
+    /// Plain PrtScn with `print_screen_full_screen` on.
+    FullScreen,
+    /// Alt+PrtScn with `take_window_key` on.
+    Window,
+}
+
 /// Only a session that can deliver a screenshot needs a copy of the pointer.
 /// Classic Record can switch to Snip, but instant recording cannot.
 fn screenshot_pointer(start: Start, screenshots: &Screenshots) -> bool {
     screenshots.pointer
         && match start {
-            Start::Overlay(_) | Start::FullScreenNow => true,
+            Start::Overlay(_) | Start::FullScreenNow | Start::WindowNow(_) => true,
             Start::Record(_) => !screenshots.unified_overlay,
             Start::TextExtractor | Start::ColorPicker => false,
         }
 }
 
 /// The region a capture of `start` takes at once, with no overlay; `None` when the overlay
-/// opens. Only plain PrtScn with `print_screen_full_screen` on takes the whole virtual screen
-/// of `layout` (gaps between monitors come out transparent); overlay keys always open the
-/// overlay so the user can select any region.
-fn instant_region(start: Start, layout: &Layout) -> Option<Rect> {
+/// opens (or when a window capture's frame lies wholly outside every monitor).
+/// Plain PrtScn with `print_screen_full_screen` on takes the whole virtual screen of
+/// `layout` (gaps between monitors come out transparent); Alt+PrtScn with `take_window_key`
+/// on takes `window_frame` cut to the monitors of `layout`.
+fn instant_region(start: Start, layout: &Layout, window_frame: Option<Rect>) -> Option<Rect> {
     match start {
         Start::FullScreenNow => Some(layout.virtual_bounds()),
+        Start::WindowNow(_) => {
+            window_frame.and_then(|frame| crate::window_copy::clip_window_to_screens(frame, layout))
+        }
         Start::Overlay(_) | Start::TextExtractor | Start::ColorPicker | Start::Record(_) => None,
     }
+}
+
+/// Finish only the pixels needed for this screenshot before logging its capture method.
+fn settle_instant(frozen: &mut Frozen, region: Rect) {
+    let waited = Instant::now();
+    if !frozen.settle_for_output(region).is_empty() {
+        info!(
+            clean_wait_ms = ms_since(waited),
+            "capture: waited for the pointer-free picture"
+        );
+    }
+}
+
+/// Samples the active window around a freeze, including any deferred pointer-free frame.
+fn freeze_window<T>(
+    hwnd: isize,
+    mut frame: impl FnMut(isize) -> Option<Rect>,
+    mut freeze: impl FnMut(Rect) -> Result<T, CaptureError>,
+) -> Result<Option<T>, CaptureError> {
+    let Some(mut before) = frame(hwnd) else {
+        return Ok(None);
+    };
+    // A move or DPI change can put unrelated pixels under the old frame. Try once
+    // more with a fresh picture of the same window. Never follow it indefinitely.
+    for _ in 0..2 {
+        let pixels = freeze(before)?;
+        let Some(after) = frame(hwnd) else {
+            return Ok(None);
+        };
+        if after == before {
+            return Ok(Some(pixels));
+        }
+        before = after;
+    }
+    Ok(None)
 }
 
 /// A window that waits to show after a capture.
@@ -2280,6 +2485,13 @@ fn sound_wanted(copy: CopyEnd, screenshots: &Screenshots) -> bool {
     copy == CopyEnd::Copied && screenshots.sound
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureOutput {
+    Image,
+    PngFile,
+    SaveAs,
+}
+
 /// A confirmed capture whose picture is still on its way back from the graphics card.
 struct Reading {
     id: u64,
@@ -2289,7 +2501,7 @@ struct Reading {
     /// Quick markup's drawing (virtual-desktop pixels) and the region it is cut to: painted
     /// into the picture once it is back.
     drawing: Option<(Document, Region)>,
-    save_as: bool,
+    output: CaptureOutput,
     corner_card: bool,
     /// True when the overlay's background monitor scan already confirmed zero capture-hiding
     /// display-affinity windows over the desktop, so `on_read` can skip a redundant UI scan.
@@ -2298,8 +2510,8 @@ struct Reading {
     /// The capture was pinned: its picture is saved as auto-save says and kept as the
     /// pin's PNG, never copied, with no sound, toast or card.
     pin: Option<PinId>,
-    /// PrtScn's, with no overlay ([`App::instant_delivery`]).
-    instant: bool,
+    /// An instant capture with no overlay (PrtScn full-screen or Alt+PrtScn active window).
+    instant: Option<InstantKind>,
     /// When its copy was asked for: anything copied since stays.
     ticket: snip_output::ClipTicket,
     /// The clipboard's block, written straight from the read back ([`ClipTap`]), which the
@@ -2736,9 +2948,10 @@ pub struct App {
     /// The pin the next [`App::deliver`] reads the picture back for (auto-save and the pin's
     /// PNG; no clipboard), set just before it.
     pin_delivery: Option<PinId>,
-    /// The next [`App::deliver`] is PrtScn's, with no overlay: a toast and a card still
-    /// showing stay for the new ones to take their places. Set just before it.
-    instant_delivery: bool,
+    /// The next [`App::deliver`] is an instant capture with no overlay (PrtScn or
+    /// Alt+PrtScn): a toast and a card still showing stay for the new ones to take their
+    /// places. Set just before it.
+    instant_delivery: Option<InstantKind>,
     /// A wake message ([`Mailbox::waker`]) was handled on this turn of [`App::run`]: what it
     /// woke the loop for may be done, so the loop looks again instead of waiting.
     woken: bool,
@@ -2780,6 +2993,10 @@ pub struct App {
     display_held: bool,
     /// Reads whether a full-screen app/game is in front ([`Options::full_screen_check`]).
     full_screen_check: fn() -> FullScreenCheck,
+    /// Reads the active window's visible frame for Alt+PrtScn ([`crate::window_copy::active_window_frame`]).
+    active_window_frame: fn(isize) -> Option<Rect>,
+    copy_image: CopyImageFn,
+    png_copies: Rc<PngCopies>,
     quit: bool,
     update_quit: bool,
 }
@@ -3061,7 +3278,7 @@ impl App {
             editors: Vec::new(),
             pins,
             pin_delivery: None,
-            instant_delivery: false,
+            instant_delivery: None,
             woken: false,
             pin_flattens: Vec::new(),
             pin_saves: Vec::new(),
@@ -3081,6 +3298,7 @@ impl App {
                     Arc::new(move |e| mb.send(Event::Video(e))),
                 )
             },
+            png_copies: Rc::new(PngCopies::new(&data_dir)),
             data_dir,
             clips: std::collections::VecDeque::new(),
             clip_card: None,
@@ -3089,6 +3307,12 @@ impl App {
             display_hold,
             display_held: false,
             full_screen_check,
+            active_window_frame: if windows {
+                crate::window_copy::active_window_frame
+            } else {
+                |_| None
+            },
+            copy_image: Box::new(copy_capture),
             quit: false,
             update_quit: false,
         };
@@ -3225,6 +3449,7 @@ impl App {
             Trigger::Record => self.capture(Start::Record(None)),
             Trigger::Screenshot
             | Trigger::FullScreenNow
+            | Trigger::WindowNow
             | Trigger::TextExtractor
             | Trigger::ColorPicker
                 if self.paused =>
@@ -3239,6 +3464,10 @@ impl App {
             }
             Trigger::Screenshot => self.capture(Start::Overlay(None)),
             Trigger::FullScreenNow => self.capture(Start::FullScreenNow),
+            Trigger::WindowNow => {
+                self.window_copy.disarm();
+                self.capture(Start::WindowNow(0));
+            }
             Trigger::TextExtractor => self.capture(Start::TextExtractor),
             Trigger::ColorPicker => self.capture(Start::ColorPicker),
             // No capture: the sessions made ahead are not needed. Not while paused or
@@ -4255,7 +4484,16 @@ impl App {
             .as_ref()
             .is_none_or(|o| o.is_open() || o.exit_needs_frames());
         if self.waiting.staged.is_some()
-            || !matches!(says, ToastSays::Copied | ToastSays::CopiedAndSaved)
+            || !matches!(
+                says,
+                ToastSays::Copied
+                    | ToastSays::CopiedAndSaved
+                    | ToastSays::WindowCopied
+                    | ToastSays::Say(
+                        snip_render::ToastKind::Done,
+                        crate::window_copy::WINDOW_COPIED_SAVED
+                    )
+            )
             || busy
             || !self.stage.holds_windows()
             || self.toast.is_some()
@@ -4349,6 +4587,15 @@ impl App {
         self.settings_writer.flush();
         self.preview = None;
         self.toast = None;
+        // A confirmed file copy may still be reading back before it has a job.
+        if self
+            .reading
+            .as_ref()
+            .is_some_and(|r| r.output == CaptureOutput::PngFile)
+        {
+            self.poll_reading(true);
+        }
+        self.png_copies.finish();
         self.reading = None;
         self.stage = Stage::Idle;
         self.waiting = Waiting::default();
@@ -4753,6 +5000,7 @@ impl App {
             pins: self.settings.screenshots.pins,
         };
         let window = Editor::open_while(picture, file, options, still_waiting)?;
+        window.set_png_copies(Rc::clone(&self.png_copies));
         self.editors.push(window);
         self.spare_pictures = None;
         // An open editor keeps the idle trim away; it reads nothing back through them. Those
@@ -5065,6 +5313,7 @@ impl App {
             Event::Video(e) => self.on_video_event(e),
             Event::Prefix(held) => self.on_prefix(held),
             Event::WindowCopy(seen) => self.on_window_copy(seen),
+            Event::WindowCapture(hwnd, seen) => self.on_window_capture(hwnd, seen),
             Event::ClipboardChanged => self.on_clipboard_changed(),
             // Closed as Esc closes it; `drain` then takes the result, which turns the hook's
             // key routing off, and dropping the session puts the priorities back. Sessions
@@ -5922,6 +6171,7 @@ impl App {
             let action = match start {
                 Start::Overlay(_) => Trigger::Screenshot,
                 Start::FullScreenNow => Trigger::FullScreenNow,
+                Start::WindowNow(_) => Trigger::WindowNow,
                 Start::Record(_) => Trigger::Record,
                 Start::TextExtractor => Trigger::TextExtractor,
                 Start::ColorPicker => Trigger::ColorPicker,
@@ -6086,12 +6336,39 @@ impl App {
             Some(spare) => Some(spare.attach(warm)),
             None => warm,
         };
-        let mut frozen = match freeze_now(overlay, &mut self.freeze, warm, freeze_options) {
-            Ok(f) => f,
-            Err(e) => {
-                error!("capture: cannot freeze the screen: {e}");
-                overlay.drop_zone_windows_ahead();
-                return;
+        let (mut frozen, window_frame) = if let Start::WindowNow(hwnd) = start {
+            let mut warm = warm;
+            let result = freeze_window(hwnd, self.active_window_frame, |frame| {
+                let mut frozen =
+                    freeze_now(overlay, &mut self.freeze, warm.take(), freeze_options)?;
+                if let Some(region) = instant_region(start, frozen.layout(), Some(frame)) {
+                    settle_instant(&mut frozen, region);
+                }
+                Ok((frozen, Some(frame)))
+            });
+            match result {
+                Ok(Some(pair)) => pair,
+                failure => {
+                    warn!(error = ?failure.err(), "capture: active window lost or unstable");
+                    let area = primary_work_area().map(|(r, _)| r).unwrap_or_default();
+                    self.show_toast(
+                        area,
+                        ToastSays::Say(
+                            snip_render::ToastKind::Problem,
+                            crate::window_copy::WINDOW_CAPTURE_FAILED,
+                        ),
+                    );
+                    return;
+                }
+            }
+        } else {
+            match freeze_now(overlay, &mut self.freeze, warm, freeze_options) {
+                Ok(f) => (f, None),
+                Err(e) => {
+                    error!("capture: cannot freeze the screen: {e}");
+                    overlay.drop_zone_windows_ahead();
+                    return;
+                }
             }
         };
         // A session over a full-screen game is bound to the checked game HWND across the
@@ -6134,30 +6411,38 @@ impl App {
             ),
             None => (String::new(), false, false, false, false),
         };
-        if let Some(region) = instant_region(start, frozen.layout()) {
-            info!(
-                hook_ms,
-                frozen_ms,
-                before_freeze_ms,
-                freeze_ms,
-                warm_sessions,
-                "capture: PrtScn; the whole screen at once"
-            );
-            // Nothing shows before readback. Finish only the pixels needed for
-            // this screenshot before logging the final capture method.
-            let waited = Instant::now();
-            if !frozen.settle_for_output(region).is_empty() {
-                info!(
-                    clean_wait_ms = ms_since(waited),
-                    "capture: waited for the pointer-free picture"
-                );
+        if let Some(region) = instant_region(start, frozen.layout(), window_frame) {
+            match start {
+                Start::WindowNow(_) => info!(
+                    hook_ms,
+                    frozen_ms,
+                    before_freeze_ms,
+                    freeze_ms,
+                    warm_sessions,
+                    "capture: Alt+PrtScn; the active window at once"
+                ),
+                _ => info!(
+                    hook_ms,
+                    frozen_ms,
+                    before_freeze_ms,
+                    freeze_ms,
+                    warm_sessions,
+                    "capture: PrtScn; the whole screen at once"
+                ),
+            }
+            // A window settled before its frame was checked again.
+            if window_frame.is_none() {
+                settle_instant(&mut frozen, region);
             }
             log_freeze_notes(&frozen);
-            self.instant_delivery = true;
+            self.instant_delivery = Some(match start {
+                Start::WindowNow(_) => InstantKind::Window,
+                _ => InstantKind::FullScreen,
+            });
             self.deliver(
                 Region::Rect(region),
                 None,
-                false,
+                CaptureOutput::Image,
                 CaptureSource {
                     frozen,
                     read: None,
@@ -6167,11 +6452,24 @@ impl App {
                 false,
             );
             return;
+        } else if matches!(start, Start::WindowNow(_)) {
+            warn!("capture: active window lies outside all screens");
+            self.show_toast(
+                frozen.layout().virtual_bounds(),
+                ToastSays::Say(
+                    snip_render::ToastKind::Problem,
+                    crate::window_copy::WINDOW_CAPTURE_FAILED,
+                ),
+            );
+            return;
         }
         let mode = match start {
             Start::Overlay(mode) => mode.map(mode_from_name),
             Start::Record(mode) => mode,
-            Start::FullScreenNow | Start::TextExtractor | Start::ColorPicker => None,
+            Start::FullScreenNow
+            | Start::WindowNow(_)
+            | Start::TextExtractor
+            | Start::ColorPicker => None,
         };
         let (mode, quick_markup) = match self.remembered {
             Some((m, q)) => (mode.unwrap_or(m), q),
@@ -6419,14 +6717,38 @@ impl App {
                     self.closed
                         .push(ClosedCapture::new(self.next_capture, area));
                 }
-                self.deliver(region, drawing, false, source, true, skip_hidden_scan);
+                self.deliver(
+                    region,
+                    drawing,
+                    CaptureOutput::Image,
+                    source,
+                    true,
+                    skip_hidden_scan,
+                );
                 // The GPU may still be busy or have failed. Never wait for it to start fading.
                 if let Some(o) = &mut self.overlay {
                     o.finish_copy_exit();
                 }
             }
+            OverlayResult::CopyPngFile(region, drawing) => {
+                self.deliver(
+                    region,
+                    drawing,
+                    CaptureOutput::PngFile,
+                    source,
+                    true,
+                    skip_hidden_scan,
+                );
+            }
             OverlayResult::SaveAs(region, drawing) => {
-                self.deliver(region, drawing, true, source, true, skip_hidden_scan);
+                self.deliver(
+                    region,
+                    drawing,
+                    CaptureOutput::SaveAs,
+                    source,
+                    true,
+                    skip_hidden_scan,
+                );
             }
             OverlayResult::Pin(region, drawing) => {
                 self.pin_capture(region, drawing, source, skip_hidden_scan);
@@ -6692,7 +7014,7 @@ impl App {
         &mut self,
         region: Region,
         drawing: Option<Document>,
-        save_as: bool,
+        output: CaptureOutput,
         CaptureSource {
             mut frozen,
             read,
@@ -6702,10 +7024,11 @@ impl App {
         skip_hidden_scan: bool,
     ) {
         let confirmed = Instant::now();
+        let save_as = output == CaptureOutput::SaveAs;
         let ticket = snip_output::ClipTicket::now();
         // Taken first: a return below must not leave them set for the next capture.
         let pin = self.pin_delivery.take();
-        let instant = std::mem::take(&mut self.instant_delivery);
+        let instant = self.instant_delivery.take();
         // A fast confirmation can beat the worker. Wait only where the
         // pointer-free pixels can still change this screenshot.
         if frozen.clean_pending() {
@@ -6793,7 +7116,12 @@ impl App {
         // a copy of the finished picture would place.
         // A small one is copied on this thread at once, with nothing to wake or tap.
         let clip = match &mut coming {
-            Coming::Read(rb) if rb.off_thread() && drawing.is_none() && pin.is_none() => {
+            Coming::Read(rb)
+                if rb.off_thread()
+                    && drawing.is_none()
+                    && pin.is_none()
+                    && output != CaptureOutput::PngFile =>
+            {
                 let slot = Arc::new(Mutex::new(None));
                 rb.tap(Box::new(ClipTap {
                     block: None,
@@ -6841,7 +7169,7 @@ impl App {
             coming,
             bounds: region_bounds(&region),
             drawing: drawing.map(|d| (d, region)),
-            save_as,
+            output,
             corner_card,
             skip_hidden_scan,
             started: confirmed,
@@ -6916,7 +7244,12 @@ impl App {
                     error!("capture: no PNG or save after readback failure");
                     self.unread_handed(&r);
                 } else {
-                    self.unread(r.id, r.bounds, r.save_as, r.pin.is_some());
+                    self.unread(
+                        r.id,
+                        r.bounds,
+                        r.output == CaptureOutput::SaveAs,
+                        r.pin.is_some(),
+                    );
                 }
                 self.waiting.timing = None;
             }
@@ -6942,15 +7275,14 @@ impl App {
         };
         let (id, ticket) = (r.id, r.ticket);
         let (picture, later) = snip_output::picture_channel();
-        let mb = self.mailbox.clone();
-        let png = snip_output::copy_dib_timed(block, later, ticket, move |result, steps| {
-            mb.send(Event::Copied {
-                steps,
+        let png = (self.copy_image)(
+            CaptureImage::Dib(block, later),
+            ticket,
+            CopyReply {
                 capture: id,
-                result,
-                at: Instant::now(),
-            });
-        });
+                mailbox: self.mailbox.clone(),
+            },
+        );
         let due = Rc::new(RefCell::new(Some(picture)));
         DUE_PICTURE.set(Rc::downgrade(&due));
         feed.handed = Some((due, png));
@@ -7047,6 +7379,9 @@ impl App {
             Instant::now(),
             Default::default(),
         );
+        if r.output == CaptureOutput::PngFile {
+            self.waiting.toast = Some((r.bounds, copy_failed_toast()));
+        }
         self.forget_finished_capture();
     }
 
@@ -7089,46 +7424,67 @@ impl App {
                 }
                 png
             }
-            None => {
-                let mb = self.mailbox.clone();
-                snip_output::copy_image_timed(
+            None if r.output == CaptureOutput::PngFile => {
+                let mailbox = self.mailbox.clone();
+                let area = r.bounds;
+                self.png_copies.copy(
                     Arc::clone(&bitmap),
                     r.ticket,
-                    move |result, steps| {
-                        mb.send(Event::Copied {
-                            steps,
-                            capture: id,
-                            result,
-                            at: Instant::now(),
-                        });
-                    },
-                )
+                    Box::new(move |result| {
+                        let at = Instant::now();
+                        mailbox.send(Event::Call(Box::new(move |app| {
+                            let failed = matches!(CopyEnd::from(&result), CopyEnd::Failed)
+                                && app.stage == Stage::Copying(id);
+                            app.on_copied(id, result, at, Default::default());
+                            if failed {
+                                app.waiting.toast = Some((area, copy_failed_toast()));
+                            }
+                        })));
+                    }),
+                );
+                Default::default()
             }
+            None => (self.copy_image)(
+                CaptureImage::Bitmap(Arc::clone(&bitmap)),
+                r.ticket,
+                CopyReply {
+                    capture: id,
+                    mailbox: self.mailbox.clone(),
+                },
+            ),
         };
         // The clipboard thread can work during the exit. Start the fade before any file
         // or window queries, which may take much longer.
         let copied_before_exit = self.overlay.as_mut().is_some_and(Overlay::finish_copy_exit);
         // Where an auto-save goes, known before the toast says whether it saves.
-        let plan = file_plan(r.save_as, self.settings.screenshots.auto_save, || {
-            self.screenshots_folder()
-        });
+        let plan = file_plan(
+            r.output == CaptureOutput::SaveAs,
+            self.settings.screenshots.auto_save,
+            || self.screenshots_folder(),
+        );
         let auto_save = matches!(plan, FilePlan::AutoInto(_) | FilePlan::Cannot(_));
         // The toast shows once the copy has answered, over the overlay's exit fade if it
         // still runs (`show_waiting`); `on_copied` drops it if it is not wanted.
-        self.waiting.toast = Some((
-            r.bounds,
-            ToastSays::screenshot(matches!(plan, FilePlan::AutoInto(_))),
-        ));
+        let toast = match r.instant {
+            _ if r.output == CaptureOutput::PngFile => {
+                ToastSays::Say(snip_render::ToastKind::Done, "PNG file copied to clipboard")
+            }
+            Some(InstantKind::Window) => {
+                crate::window_copy::window_toast(matches!(plan, FilePlan::AutoInto(_)))
+            }
+            _ => ToastSays::screenshot(matches!(plan, FilePlan::AutoInto(_))),
+        };
+        self.waiting.toast = Some((r.bounds, toast));
         // The reply can already be in the queue after the exit work. Prepare the hidden
         // toast before draining it, as show_waiting does while a later reply is on its way.
         if copied_before_exit {
             self.stage_toast();
         }
         // After an overlay the old card goes (one still leaving over it plays its leave to
-        // the end); PrtScn's leaves it for the new card to take its place
+        // the end); PrtScn's and Alt+PrtScn's leave it for the new card to take its place
         // ([`App::show_card`]): a click on it meanwhile is for the old capture, which
         // `on_preview` ignores.
-        if !r.instant {
+        if r.instant.is_none() {
             self.preview = Preview::rest(self.preview.take());
         }
         let format = self.settings.screenshots.format;
@@ -7335,7 +7691,7 @@ impl App {
     /// The picture of `r` cannot be read, but the clipboard was given its block: its answer
     /// tells what became of it ([`App::closed_done`]), now if it came already.
     fn unread_handed(&mut self, r: &Reading) {
-        let to_save = r.save_as || self.settings.screenshots.auto_save;
+        let to_save = r.output == CaptureOutput::SaveAs || self.settings.screenshots.auto_save;
         let answer = r.clip.as_ref().and_then(|f| f.answer);
         let i = self.closed.iter().position(|c| c.id == r.id);
         let mut capture = match i {
@@ -7721,6 +8077,23 @@ impl App {
         }
     }
 
+    /// Alt+PrtScn taken by Facet at `seen`, with the foreground window handle `hwnd` read
+    /// when the key went down. Disarms any pending Windows window-copy toast so Facet's own
+    /// copy never triggers the old toast path.
+    fn on_window_capture(&mut self, hwnd: isize, seen: Instant) {
+        let now = Instant::now();
+        self.trigger_at = Some(now);
+        self.hook_ms = Some(snip_capture::ms(now.saturating_duration_since(seen)));
+        self.last_hook_trigger = Some(seen);
+        if self.paused {
+            self.ignored_trigger(Trigger::WindowNow, "paused");
+            self.drop_warm(DropReason::Unused);
+            return;
+        }
+        self.window_copy.disarm();
+        self.capture(Start::WindowNow(hwnd));
+    }
+
     // ---------- Windows' Alt+PrtScn ----------
 
     /// Alt+PrtScn went to Windows at `seen`: the first clipboard update with a bitmap within
@@ -8088,7 +8461,14 @@ impl App {
                 let pointer_changed = snip_win::cursor_state().map(|c| c.handle) != pointer;
                 info!(pin = pin.0, ms, pointer_changed, "capture: pinned");
                 self.pin_delivery = Some(pin);
-                self.deliver(region, drawing, false, source, false, skip_hidden_scan);
+                self.deliver(
+                    region,
+                    drawing,
+                    CaptureOutput::Image,
+                    source,
+                    false,
+                    skip_hidden_scan,
+                );
                 self.pin_delivery = None;
             }
             Err(e) => error!("capture: cannot pin the selection: {e}"),
@@ -9696,6 +10076,16 @@ fn key_bindings(
             Trigger::Screenshot
         };
         hooked.push((prt_scn, trigger));
+    }
+    if s.take_window_key {
+        let alt_prt_scn = Shortcut {
+            ctrl: false,
+            alt: true,
+            shift: false,
+            win: false,
+            key: snip_settings::Key::PrintScreen,
+        };
+        hooked.push((alt_prt_scn, Trigger::WindowNow));
     }
     let mut registered = Vec::new();
     let extra_record = s.extra_record.filter(|_| record);
@@ -11646,7 +12036,12 @@ mod tests {
                 attempt: None,
             };
             let region = Region::Rect(layout.monitors()[0].bounds);
-            app.deliver(region, None, save_as, source, true, true);
+            let output = if save_as {
+                CaptureOutput::SaveAs
+            } else {
+                CaptureOutput::Image
+            };
+            app.deliver(region, None, output, source, true, true);
             assert!(app.reading.is_none() && app.stage == Stage::Idle);
             app.show_waiting();
             let expected: Vec<_> = says.into_iter().collect();
@@ -11744,12 +12139,12 @@ mod tests {
                     coming: Coming::Read(start_read(&frozen, &Region::Rect(bounds)).unwrap()),
                     bounds,
                     drawing: None,
-                    save_as: false,
+                    output: CaptureOutput::Image,
                     corner_card: true,
                     skip_hidden_scan: true,
                     started: Instant::now(),
                     pin: None,
-                    instant: false,
+                    instant: None,
                     ticket: snip_output::ClipTicket::now(),
                     clip: Some(ClipFeed {
                         slot: Arc::default(),
@@ -12646,7 +13041,10 @@ mod tests {
     fn prt_scn_takes_the_whole_screen_at_once() {
         let layout = two_monitors();
         let all = layout.virtual_bounds();
-        assert_eq!(instant_region(Start::FullScreenNow, &layout), Some(all));
+        assert_eq!(
+            instant_region(Start::FullScreenNow, &layout, None),
+            Some(all)
+        );
         assert_eq!(
             all,
             Rect {
@@ -12659,6 +13057,78 @@ mod tests {
     }
 
     #[test]
+    fn alt_prt_scn_instant_region_cuts_window_frame_to_screens() {
+        let layout = two_monitors();
+        // Window spanning both monitors, overhanging top edge.
+        let frame = Rect {
+            left: 1600,
+            top: -40,
+            right: 2400,
+            bottom: 900,
+        };
+        assert_eq!(
+            instant_region(Start::WindowNow(1), &layout, Some(frame)),
+            Some(Rect {
+                left: 1600,
+                top: 0,
+                right: 2400,
+                bottom: 900,
+            })
+        );
+        // Window wholly outside monitors returns None.
+        let off = Rect {
+            left: 5000,
+            top: 0,
+            right: 5400,
+            bottom: 300,
+        };
+        assert_eq!(
+            instant_region(Start::WindowNow(1), &layout, Some(off)),
+            None
+        );
+        assert_eq!(instant_region(Start::WindowNow(1), &layout, None), None);
+    }
+
+    #[test]
+    fn alt_prt_scn_never_uses_a_stale_frame() {
+        let old = Rect {
+            left: 10,
+            top: 20,
+            right: 310,
+            bottom: 220,
+        };
+        let moved = Rect {
+            left: -500,
+            top: 20,
+            right: -50,
+            bottom: 320,
+        };
+        for (samples, expected, count) in [
+            (vec![Some(old), None], None, 1),
+            (vec![Some(old), Some(moved), Some(moved)], Some(moved), 2),
+            (vec![Some(old), Some(moved), Some(old)], None, 2),
+            (vec![Some(old), Some(old)], Some(old), 1),
+        ] {
+            let mut frames = samples.into_iter();
+            let mut freezes = 0;
+            let result = freeze_window(
+                42,
+                |hwnd| {
+                    assert_eq!(hwnd, 42);
+                    frames.next().unwrap()
+                },
+                |area| {
+                    freezes += 1;
+                    Ok(area)
+                },
+            )
+            .unwrap();
+            assert_eq!(result, expected);
+            assert_eq!(freezes, count);
+        }
+    }
+
+    #[test]
     fn only_a_session_that_can_take_a_screenshot_freezes_the_pointer() {
         let off = Screenshots::default();
         let mut on = Screenshots {
@@ -12667,6 +13137,7 @@ mod tests {
         };
         for start in [
             Start::FullScreenNow,
+            Start::WindowNow(1),
             Start::Overlay(None),
             Start::Overlay(Some(ModeName::Rectangle)),
             Start::Overlay(Some(ModeName::Window)),
@@ -12694,7 +13165,7 @@ mod tests {
             Start::ColorPicker,
             Start::Record(None),
         ] {
-            assert_eq!(instant_region(start, &layout), None);
+            assert_eq!(instant_region(start, &layout, None), None);
         }
     }
 
@@ -13143,18 +13614,46 @@ mod tests {
     }
 
     #[test]
-    fn prt_scn_switch_off_binds_no_prt_scn() {
+    fn prt_scn_switch_off_binds_no_plain_prt_scn_and_window_key_is_independent() {
         let s = snip_settings::Shortcuts {
             take_print_screen: false,
             ..snip_settings::Shortcuts::default()
         };
         let (hooked, registered) = key_bindings(&s, true, false, true);
         assert!(
+            !hooked.iter().any(|(k, _)| *k == prt_scn("PrtScn")),
+            "plain PrtScn left to Windows"
+        );
+        assert!(
+            hooked.contains(&(prt_scn("Alt+PrtScn"), Trigger::WindowNow)),
+            "Alt+PrtScn stays on by default independently of plain PrtScn"
+        );
+        assert!(
+            registered
+                .iter()
+                .all(|(k, _)| k.key != snip_settings::Key::PrintScreen)
+        );
+
+        let both_off = snip_settings::Shortcuts {
+            take_print_screen: false,
+            take_window_key: false,
+            ..snip_settings::Shortcuts::default()
+        };
+        let (hooked, registered) = key_bindings(&both_off, true, false, true);
+        assert!(
             hooked
                 .iter()
                 .chain(&registered)
                 .all(|(k, _)| k.key != snip_settings::Key::PrintScreen)
         );
+
+        let window_off = snip_settings::Shortcuts {
+            take_window_key: false,
+            ..snip_settings::Shortcuts::default()
+        };
+        let (hooked, _) = key_bindings(&window_off, true, false, true);
+        assert!(hooked.contains(&(prt_scn("PrtScn"), Trigger::Screenshot)));
+        assert!(hooked.iter().all(|(_, t)| *t != Trigger::WindowNow));
     }
 
     #[test]
@@ -15660,6 +16159,7 @@ first_run_done = true
 take_screenshot_key = false
 take_record_key = false
 take_print_screen = false
+take_window_key = false
 take_text_key = false
 take_picker_key = false
 extra_screenshot = \"{key}\"
@@ -15874,11 +16374,602 @@ enabled = false
         ));
         for start in [
             Start::FullScreenNow,
+            Start::WindowNow(1),
             Start::TextExtractor,
             Start::ColorPicker,
         ] {
             assert!(!lists_windows_ahead(start, None, rectangle, Parts));
         }
+    }
+
+    #[test]
+    fn alt_prt_scn_after_an_in_flight_full_screen_copy_keeps_its_own_answer() {
+        let dir = app_test_path("instant-burst");
+        let mut app = headless_app(&dir);
+        app.settings.screenshots.auto_save = false;
+        app.settings.screenshots.sound = false;
+        app.settings.screenshots.copied_toast = true;
+        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
+        let layout = Layout::new(vec![monitor(1, 0, 800, 600)]).unwrap();
+        let screen = layout.virtual_bounds();
+        let frame = Rect {
+            left: 20,
+            top: 40,
+            right: 80,
+            bottom: 60,
+        };
+        let (tx, rx) = mpsc::channel();
+        app.copy_image = Box::new(move |image, ticket, reply| {
+            tx.send((image, ticket, reply)).unwrap();
+            Default::default()
+        });
+        for (index, (area, kind)) in [
+            (screen, InstantKind::FullScreen),
+            (frame, InstantKind::Window),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let picture = Bitmap::new(screen.size());
+            let frozen = Frozen::from_pictures(&renderer.device(), &layout, &[picture]).unwrap();
+            app.instant_delivery = Some(kind);
+            app.deliver(
+                Region::Rect(area),
+                None,
+                CaptureOutput::Image,
+                CaptureSource {
+                    frozen,
+                    read: None,
+                    attempt: Some(index as u64 + 1),
+                },
+                true,
+                true,
+            );
+            // Give the large readback its normal nonblocking turns. A forced wait
+            // before the texture is ready would intentionally bypass the DIB tap.
+            while app.reading.is_some() {
+                app.poll_reading(false);
+                std::thread::yield_now();
+            }
+            assert!(app.stage.holds_windows());
+        }
+        let (old, first, earlier) = rx.try_recv().unwrap();
+        let (new, second, current) = rx.try_recv().unwrap();
+        assert_ne!(first, second);
+        assert!(
+            matches!(old, CaptureImage::Dib(..)),
+            "large capture uses the tap"
+        );
+        assert!(matches!(new, CaptureImage::Bitmap(b) if b.size == frame.size()));
+        assert!(rx.try_recv().is_err());
+        let id = current.capture;
+        current.send(Ok(()), Default::default());
+        earlier.send(Err(snip_output::ClipError::Newer), Default::default());
+        app.run_pending();
+        assert_eq!(app.stage, Stage::Answered(id, true));
+        assert_eq!(app.waiting.toast, Some((frame, ToastSays::WindowCopied)));
+        assert_eq!(app.last.as_ref().unwrap().copy, CopyEnd::Copied);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn png_file_copy_is_one_cropped_file_and_waits_for_the_clipboard() {
+        use crate::record_flow::{Clipboard, TEMPORARY_KEPT, sweep_temporary};
+
+        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
+        let layout = Layout::new(vec![monitor(1, 0, 800, 600)]).unwrap();
+        // Large enough for an ordinary copy to place a DIB ahead of the bitmap.
+        let rect = Rect {
+            left: 30,
+            top: 20,
+            right: 750,
+            bottom: 560,
+        };
+        let mut screen = filled(800, 600, [0, 0, 0, 255]);
+        for row in &mut screen.bgra.as_chunks_mut::<{ 800 * 4 }>().0[20..560] {
+            row.as_chunks_mut::<4>().0[30..750].fill([17, 91, 123, 255]);
+        }
+        let expected = filled(720, 540, [17, 91, 123, 255]);
+        for save in [false, true] {
+            let dir = scratch_dir("copy-file");
+            let mut app = headless_app(&dir);
+            let shots = dir.join("shots");
+            app.settings.screenshots.folder = shots.to_string_lossy().into_owned();
+            app.settings.screenshots.auto_save = save;
+            app.settings.screenshots.sound = false;
+            app.settings.screenshots.copied_toast = true;
+            app.copy_image = Box::new(|_, _, _| panic!("the clipboard must never get a picture"));
+            let (placed, read) = mpsc::channel();
+            let (release, wait) = mpsc::channel();
+            let wait = Mutex::new(wait);
+            Rc::get_mut(&mut app.png_copies).unwrap().place = Arc::new(move |paths, _| {
+                placed
+                    .send((paths.to_vec(), std::thread::current().id()))
+                    .unwrap();
+                wait.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+                Ok(())
+            });
+            let frozen =
+                Frozen::from_pictures(&renderer.device(), &layout, std::slice::from_ref(&screen))
+                    .unwrap();
+            app.deliver(
+                Region::Rect(rect),
+                None,
+                CaptureOutput::PngFile,
+                frozen.into(),
+                true,
+                true,
+            );
+            app.poll_reading(true);
+            let (paths, worker) = read.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_ne!(worker, std::thread::current().id());
+            let [path] = paths.as_slice() else {
+                panic!("expected exactly one file")
+            };
+            let folder = snip_ipc::temporary_recordings_folder(&app.data_dir);
+            assert_eq!(path.parent(), Some(folder.as_path()));
+            assert!(
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("Screenshot ")
+            );
+            assert_eq!(path.extension().unwrap(), "png");
+            let bytes = std::fs::read(path).unwrap();
+            assert!(snip_output::encode::decode_png(&bytes).unwrap() == expected);
+            assert!(app.has_unsaved_picture());
+            assert!(!finish_saves_for_session_end(Duration::ZERO));
+            assert_eq!(app.next_waiting(), None);
+            release.send(()).unwrap();
+            app.png_copies.finish();
+            app.saver = None;
+            app.run_pending();
+            assert!(finish_saves_for_session_end(Duration::ZERO));
+            assert_eq!(app.next_waiting(), Some(Show::Toast));
+            assert_eq!(
+                app.waiting.toast,
+                Some((
+                    rect,
+                    ToastSays::Say(snip_render::ToastKind::Done, "PNG file copied to clipboard")
+                ))
+            );
+            assert_eq!(app.last.as_ref().unwrap().copy, CopyEnd::Copied);
+            if save {
+                let mut files = std::fs::read_dir(&shots).unwrap();
+                let saved = files.next().unwrap().unwrap().path();
+                assert!(files.next().is_none());
+                assert!(
+                    snip_output::encode::decode_png(&std::fs::read(&saved).unwrap()).unwrap()
+                        == expected
+                );
+                std::fs::write(saved, b"a later edit").unwrap();
+                assert_eq!(std::fs::read(path).unwrap(), bytes);
+            } else {
+                assert!(!shots.exists());
+            }
+            let later = std::time::SystemTime::now() + TEMPORARY_KEPT * 2;
+            let sweep = |files: Vec<PathBuf>| {
+                sweep_temporary(
+                    &folder,
+                    later,
+                    &Clipboard {
+                        number: &|| 1,
+                        files: &|| Some(files.clone()),
+                    },
+                )
+            };
+            assert_eq!(sweep(paths.clone()), 0);
+            assert!(path.is_file());
+            assert_eq!(sweep(vec![]), 1);
+            drop(app);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn png_file_copy_publishes_only_the_flattened_pixels_and_the_original_ticket() {
+        let dir = scratch_dir("png-flat");
+        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
+        let layout = Layout::new(vec![monitor(1, 0, 80, 60)]).unwrap();
+        let area = Rect {
+            left: 10,
+            top: 12,
+            right: 70,
+            bottom: 54,
+        };
+        let mut doc = Document::new(layout.virtual_bounds().size());
+        doc.add(snip_draw::Object::Redaction(snip_draw::Redaction {
+            rect: rf(12.0, 14.0, 26.0, 22.0),
+        }));
+        doc.add(snip_draw::Object::Stroke(snip_draw::Stroke {
+            points: vec![
+                snip_geometry::PointF { x: 39.0, y: 33.0 },
+                snip_geometry::PointF { x: 47.0, y: 33.0 },
+            ]
+            .into(),
+            color: snip_draw::Color {
+                r: 220,
+                g: 10,
+                b: 62,
+                a: 255,
+            },
+            width: 5.0,
+            highlighter: false,
+        }));
+        // Changing only hidden pixels must leave even the encoded bytes identical.
+        let mut bytes = vec![];
+        for secret in [0, 41, 255] {
+            let mut image = filled(80, 60, [243, 244, 245, 255]);
+            image.bgra[4 * (17 * 80 + 18)] = secret;
+            image.bgra[0] = secret;
+            let frozen = Frozen::from_pictures(&renderer.device(), &layout, &[image]).unwrap();
+            let flat = flatten_frozen(&renderer, &frozen, &doc, &Region::Rect(area))
+                .unwrap()
+                .bitmap;
+            assert_eq!(flat.size, area.size());
+            assert_eq!(flat.pixel(33, 21), Some([62, 10, 220, 255]));
+            let ticket = snip_output::ClipTicket::now();
+            let (placed, receive) = mpsc::channel();
+            place_png(
+                &dir,
+                Arc::new(flat.clone()),
+                ticket,
+                &move |paths, asked| {
+                    assert_eq!(ticket, asked);
+                    placed.send(std::fs::read(&paths[0]).unwrap()).unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap();
+            let encoded = receive.try_recv().unwrap();
+            assert!(snip_output::encode::decode_png(&encoded).unwrap() == flat);
+            bytes.push(encoded);
+        }
+        assert!(bytes.windows(2).all(|pair| pair[0] == pair[1]));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn png_file_copy_from_a_closed_editor_still_counts_until_quit_drains_it() {
+        let dir = scratch_dir("png-quit");
+        let mut app = headless_app(&dir);
+        assert!(!app.has_unsaved_picture());
+        let (go, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        let (completed, result) = mpsc::channel();
+        let ticket = snip_output::ClipTicket::now();
+        Rc::get_mut(&mut app.png_copies).unwrap().place = Arc::new(move |paths, asked| {
+            assert_eq!(asked, ticket);
+            assert!(paths[0].is_file());
+            wait.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            Ok(())
+        });
+        let editor = Rc::clone(&app.png_copies);
+        editor.copy(
+            Arc::new(filled(5, 6, [128; 4])),
+            ticket,
+            Box::new(move |outcome| {
+                completed.send(outcome).unwrap();
+            }),
+        );
+        drop(editor);
+        assert!(app.has_unsaved_picture());
+        assert!(!finish_saves_for_session_end(Duration::ZERO));
+        go.send(()).unwrap();
+        app.shutdown();
+        result.try_recv().unwrap().unwrap();
+        assert!(finish_saves_for_session_end(Duration::ZERO));
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn png_file_copy_errors_never_fall_back_to_a_picture() {
+        use snip_output::ClipError;
+        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
+        let layout = Layout::new(vec![monitor(1, 0, 40, 30)]).unwrap();
+        let rect = layout.virtual_bounds();
+        for case in ["busy", "newer", "unknown", "write", "flatten", "read"] {
+            let dir = scratch_dir("copy-file-errors");
+            let mut app = headless_app(&dir);
+            app.settings.screenshots.auto_save = false;
+            app.settings.screenshots.sound = false;
+            app.settings.screenshots.copied_toast = false;
+            app.copy_image = Box::new(|_, _, _| panic!("no picture fallback"));
+            let (placed, read) = mpsc::channel();
+            let copies = Rc::get_mut(&mut app.png_copies).unwrap();
+            copies.place = Arc::new(move |paths, _| {
+                placed.send(paths[0].clone()).unwrap();
+                Err(match case {
+                    "busy" => ClipError::Busy,
+                    "newer" => ClipError::Newer,
+                    "unknown" => ClipError::Unknown,
+                    _ => panic!("no clipboard call expected"),
+                })
+            });
+            if case == "write" {
+                copies.folder = dir.join("blocked");
+                std::fs::write(&copies.folder, b"not a directory").unwrap();
+            }
+            // No renderer on a headless overlay. Even a partially drawn picture must stay put.
+            app.fail_read = case == "read";
+            let drawing = (case == "flatten").then(|| blur_doc(rf(0.0, 0.0, 5.0, 5.0)));
+            let frozen =
+                Frozen::from_pictures(&renderer.device(), &layout, &[filled(40, 30, [100; 4])])
+                    .unwrap();
+            app.deliver(
+                Region::Rect(rect),
+                drawing,
+                CaptureOutput::PngFile,
+                frozen.into(),
+                true,
+                true,
+            );
+            app.poll_reading(true);
+            app.png_copies.finish();
+            app.run_pending();
+            if matches!(case, "write" | "flatten" | "read") {
+                assert!(read.try_recv().is_err());
+            } else {
+                assert_eq!(read.try_recv().unwrap().exists(), case == "unknown");
+            }
+            if case == "newer" {
+                assert!(app.waiting.toast.is_none());
+            } else {
+                assert_eq!(
+                    app.waiting.toast,
+                    Some((rect, copy_failed_toast())),
+                    "{case}"
+                );
+            }
+            drop(app);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    fn record_small_copies(app: &mut App) -> Arc<Mutex<Vec<Arc<Bitmap>>>> {
+        let copies = Arc::new(Mutex::new(Vec::new()));
+        let target = Arc::clone(&copies);
+        app.copy_image = Box::new(move |image, _, reply| {
+            let CaptureImage::Bitmap(bitmap) = image else {
+                panic!("unexpected early DIB for a small capture");
+            };
+            target.lock().unwrap().push(bitmap);
+            reply.send(Ok(()), Default::default());
+            Default::default()
+        });
+        copies
+    }
+
+    #[test]
+    fn alt_prt_scn_delivers_cropped_window_with_auto_save_off_and_on() {
+        for auto_save in [false, true] {
+            let tag = if auto_save {
+                "alt-prtscn-save-on"
+            } else {
+                "alt-prtscn-save-off"
+            };
+            let dir = app_test_path(tag);
+            let _ = std::fs::remove_dir_all(&dir);
+            let save_dir = dir.join("shots");
+            std::fs::create_dir_all(&save_dir).unwrap();
+
+            let mut app = app_with_hidden_overlay(&dir);
+            app.settings.screenshots.auto_save = auto_save;
+            app.settings.screenshots.folder = save_dir.to_string_lossy().into_owned();
+            app.settings.screenshots.sound = false;
+            app.settings.screenshots.copied_toast = true;
+            app.settings.screenshots.preview = true;
+
+            let copied = record_small_copies(&mut app);
+
+            // Synthetic desktop (800x600) with a distinct colour inside the active window's
+            // visible frame (100..340 x 80..260), plus a small top-most window overlapping it
+            // (150..200 x 100..140) that must appear in the captured pixels.
+            let layout = Layout::new(vec![monitor(1, 0, 800, 600)]).unwrap();
+            let mut screen = Bitmap::new(snip_geometry::Size { w: 800, h: 600 });
+            for y in 0..600usize {
+                for x in 0..800usize {
+                    let px = if (150..200).contains(&x) && (100..140).contains(&y) {
+                        [0x10, 0x20, 0xF0, 0xFF] // overlapping window on top
+                    } else if (100..340).contains(&x) && (80..260).contains(&y) {
+                        [0xE0, 0x80, 0x20, 0xFF] // active window
+                    } else {
+                        [0x11, 0x11, 0x11, 0xFF] // desktop behind
+                    };
+                    let i = (y * 800 + x) * 4;
+                    screen.bgra[i..i + 4].copy_from_slice(&px);
+                }
+            }
+            let freeze_layout = layout.clone();
+            let freeze_screen = screen.clone();
+            app.freeze = Box::new(move |device, _, _, _| {
+                Frozen::from_pictures(device, &freeze_layout, std::slice::from_ref(&freeze_screen))
+            });
+            app.active_window_frame = |hwnd| {
+                assert_eq!(hwnd, 0x4242);
+                Some(Rect {
+                    left: 100,
+                    top: 80,
+                    right: 340,
+                    bottom: 260,
+                })
+            };
+            // Arm the old Windows copy watch first to verify Facet's own capture disarms it
+            // so the old toast can never fire twice.
+            app.window_copy.arm(
+                Instant::now(),
+                Rect {
+                    left: 0,
+                    top: 0,
+                    right: 100,
+                    bottom: 100,
+                },
+            );
+
+            app.on_window_capture(0x4242, Instant::now());
+            app.poll_reading(true);
+            app.run_pending();
+
+            assert!(
+                !app.window_copy.is_armed(),
+                "Facet's own Alt+PrtScn must disarm the Windows copy watch"
+            );
+            let got = copied.lock().unwrap();
+            assert_eq!(got.len(), 1, "auto_save={auto_save}");
+            let bmp = &got[0];
+            assert_eq!(bmp.size, snip_geometry::Size { w: 240, h: 180 });
+            // Pixel (0, 0) in cropped window corresponds to (100, 80): active window colour.
+            assert_eq!(&bmp.bgra[0..4], &[0xE0, 0x80, 0x20, 0xFF]);
+            // Pixel (60, 30) corresponds to (160, 110): overlapping window colour shows through.
+            let overlap = (30 * 240 + 60) * 4;
+            assert_eq!(&bmp.bgra[overlap..overlap + 4], &[0x10, 0x20, 0xF0, 0xFF]);
+            drop(got);
+
+            let want_toast = crate::window_copy::window_toast(auto_save);
+            assert_eq!(
+                app.waiting.toast,
+                Some((
+                    Rect {
+                        left: 100,
+                        top: 80,
+                        right: 340,
+                        bottom: 260,
+                    },
+                    want_toast,
+                )),
+                "auto_save={auto_save}"
+            );
+            assert!(app.waiting.card, "preview card/notification queued");
+
+            if auto_save {
+                // Dropping the sender joins this app's save worker, including its reply.
+                app.saver = None;
+                app.run_pending();
+                assert!(!app.last.as_ref().is_some_and(|l| l.saving));
+                let saved: Vec<_> = std::fs::read_dir(&save_dir)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .collect();
+                assert_eq!(saved.len(), 1, "one PNG saved when auto_save is on");
+                let bytes = std::fs::read(saved[0].path()).unwrap();
+                let decoded = snip_output::encode::decode_png(&bytes).unwrap();
+                assert_eq!(decoded.size, snip_geometry::Size { w: 240, h: 180 });
+            } else {
+                let saved: Vec<_> = std::fs::read_dir(&save_dir)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .collect();
+                assert!(saved.is_empty(), "no file saved when auto_save is off");
+            }
+
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // With copied_toast off, Alt+PrtScn still copies the window but clears the toast.
+        let dir = app_test_path("alt-prtscn-no-toast");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = app_with_hidden_overlay(&dir);
+        app.settings.screenshots.auto_save = false;
+        app.settings.screenshots.sound = false;
+        app.settings.screenshots.copied_toast = false;
+        let copied = record_small_copies(&mut app);
+        let layout = Layout::new(vec![monitor(1, 0, 800, 600)]).unwrap();
+        let screen = Bitmap::new(snip_geometry::Size { w: 800, h: 600 });
+        app.freeze = Box::new(move |device, _, _, _| {
+            Frozen::from_pictures(device, &layout, std::slice::from_ref(&screen))
+        });
+        app.active_window_frame = |_| {
+            Some(Rect {
+                left: 20,
+                top: 20,
+                right: 120,
+                bottom: 100,
+            })
+        };
+        app.on_window_capture(0x1111, Instant::now());
+        app.poll_reading(true);
+        app.run_pending();
+        assert_eq!(copied.lock().unwrap().len(), 1);
+        assert_eq!(app.waiting.toast, None);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alt_prt_scn_fallbacks_never_fail_silently_and_respect_pause_and_busy() {
+        let dir = app_test_path("alt-prtscn-fallbacks");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = app_with_hidden_overlay(&dir);
+        app.settings.screenshots.sound = false;
+        let copied = record_small_copies(&mut app);
+
+        // 1. Window gone since press (active_window_frame returns None): problem toast, no copy.
+        app.active_window_frame = |_| None;
+        app.on_window_capture(0x9999, Instant::now());
+        assert_eq!(app.toasts_said, [crate::window_copy::WINDOW_CAPTURE_FAILED]);
+        assert!(copied.lock().unwrap().is_empty());
+        app.toasts_said.clear();
+
+        // 2. Freeze fails: problem toast, never silent.
+        app.active_window_frame = |_| {
+            Some(Rect {
+                left: 50,
+                top: 50,
+                right: 300,
+                bottom: 250,
+            })
+        };
+        app.freeze = Box::new(|_, _, _, _| Err(CaptureError::Unsupported));
+        app.on_window_capture(0x1234, Instant::now());
+        assert_eq!(app.toasts_said, [crate::window_copy::WINDOW_CAPTURE_FAILED]);
+        assert!(copied.lock().unwrap().is_empty());
+        app.toasts_said.clear();
+
+        // 3. Window wholly off-screen after freeze: problem toast, no copy.
+        let layout = Layout::new(vec![monitor(1, 0, 800, 600)]).unwrap();
+        let screen = Bitmap::new(snip_geometry::Size { w: 800, h: 600 });
+        app.freeze = Box::new(move |device, _, _, _| {
+            Frozen::from_pictures(device, &layout, std::slice::from_ref(&screen))
+        });
+        app.active_window_frame = |_| {
+            Some(Rect {
+                left: 2000,
+                top: 2000,
+                right: 2400,
+                bottom: 2300,
+            })
+        };
+        app.on_window_capture(0x5678, Instant::now());
+        assert_eq!(app.toasts_said, [crate::window_copy::WINDOW_CAPTURE_FAILED]);
+        assert!(copied.lock().unwrap().is_empty());
+        app.toasts_said.clear();
+
+        // 4. While paused: trigger ignored cleanly, no capture or toast.
+        app.paused = true;
+        app.on_window_capture(0x1234, Instant::now());
+        assert!(app.toasts_said.is_empty());
+        assert!(copied.lock().unwrap().is_empty());
+        app.paused = false;
+
+        // 5. While busy (delayed capture / capture screen open): trigger ignored as PrtScn.
+        app.delay_pending = true;
+        app.on_window_capture(0x1234, Instant::now());
+        assert!(app.toasts_said.is_empty());
+        assert!(copied.lock().unwrap().is_empty());
+        app.delay_pending = false;
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

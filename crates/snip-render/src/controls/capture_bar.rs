@@ -48,7 +48,10 @@ fn face(id: ControlId) -> (&'static str, char) {
         // `CloseScreenshotOverlayToolbarTooltip`; Cancel.
         ControlId::Close => ("Close (Esc)", '\u{E711}'),
         // `CopyButton/ToolTipService/ToolTip`; Copy.
-        ControlId::Copy => ("Copy (Ctrl + C)", '\u{E8C8}'),
+        ControlId::Copy => (
+            "Copy (Ctrl + C) · Copy as PNG file (Ctrl + Shift + C)",
+            '\u{E8C8}',
+        ),
         // `SaveButton/ToolTipService/ToolTip`; Save.
         ControlId::Save => ("Save as (Ctrl + S)", '\u{E74E}'),
         // `DeleteButton/ToolTipService/ToolTip`; Delete.
@@ -128,6 +131,7 @@ fn face(id: ControlId) -> (&'static str, char) {
         // `SaveMenuItem/Text`, `DeleteMenuItem/Text`, `UndoMenuItemText`,
         // `RedoMenuItemText`); the toolbar's glyphs.
         ControlId::MenuCopy => ("Copy", '\u{E8C8}'),
+        ControlId::MenuCopyPngFile => ("Copy as PNG file", '\u{E8C8}'),
         ControlId::MenuSaveAs => ("Save as", '\u{E792}'),
         ControlId::MenuDelete => ("Delete", '\u{E74D}'),
         ControlId::MenuUndo => ("Undo", '\u{E7A7}'),

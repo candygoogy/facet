@@ -117,6 +117,7 @@ pub use footprint::{
 };
 pub use frame::{
     ClientRect, client_rect, fit_work_area, primary_scale, set_client_rect, show_first_time,
+    show_without_activation,
 };
 pub use hidden_window::{
     HiddenWindow, Hides, Shown, foreground_hides, hidden_window_over, hidden_window_over_any,

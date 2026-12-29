@@ -129,7 +129,7 @@ fn hand_on(
             debug!(reached, "facet-ui: cool");
             Ok(())
         }
-        UiWindow::Warm => open(forward, || spawn().map(|_| ())),
+        UiWindow::Warm | UiWindow::Updated => open(forward, || spawn().map(|_| ())),
         UiWindow::Home | UiWindow::Settings | UiWindow::FirstRun => {
             open(forward, || in_front(grant, spawn))
         }
@@ -181,6 +181,8 @@ mod tests {
         for (word, runs, starts) in [
             (UiWindow::Warm, true, false),
             (UiWindow::Warm, false, true),
+            (UiWindow::Updated, true, false),
+            (UiWindow::Updated, false, true),
             (UiWindow::Cool, true, false),
             (UiWindow::Cool, false, false),
         ] {

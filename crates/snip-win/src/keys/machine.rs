@@ -11,6 +11,8 @@ pub enum Trigger {
     /// Take a screenshot of the whole virtual screen at once, with no overlay, as Windows'
     /// own PrtScn does.
     FullScreenNow,
+    /// Take a screenshot of the active window at once, with no overlay (Alt+PrtScn).
+    WindowNow,
     /// Start a screen recording.
     Record,
     /// The Text extractor: the overlay opens for a rectangle whose text is
@@ -183,6 +185,8 @@ pub struct KeyMachine {
     swallowing: Vec<u16>,
     /// A Win binding fired and Win has not been released since.
     win_fired: bool,
+    /// An Alt binding fired and Alt has not been released since.
+    alt_fired: bool,
     /// The overlay is open without the focus: its keys come from the hook.
     routing: bool,
     /// A recording counts down: only Esc comes from the hook (it discards), every other
@@ -210,6 +214,7 @@ impl KeyMachine {
             held: 0,
             swallowing: Vec::new(),
             win_fired: false,
+            alt_fired: false,
             routing: false,
             escape_only: false,
             keyboard_selection: false,
@@ -291,12 +296,26 @@ impl KeyMachine {
 
     /// Decides one event and updates the state.
     pub fn on_event(&mut self, ev: KeyEvent) -> Decision {
+        self.on_event_with(ev, || true)
+    }
+
+    /// [`KeyMachine::on_event`], asking `can_take_window` only when a fresh press matches
+    /// [`Trigger::WindowNow`] (and routing is off). When `can_take_window` returns false
+    /// (for example the desktop is in front or no usable window exists), the event is not
+    /// swallowed and falls through to Windows as [`Decision::PassWindowCopy`] (for
+    /// Alt+PrtScn) or [`Decision::Pass`].
+    pub fn on_event_with(
+        &mut self,
+        ev: KeyEvent,
+        can_take_window: impl FnOnce() -> bool,
+    ) -> Decision {
         if ev.injected_by_us {
             return Decision::Pass;
         }
         if let Some(bit) = modifier_bit(ev.vk) {
             if ev.down {
-                if bit & CTRL == 0 && self.held & CTRL != 0 {
+                // Shift can still complete Ctrl+Shift+C on a painted zone.
+                if bit & (CTRL | SHIFT) == 0 && self.held & CTRL != 0 {
                     self.ctrl_used = true;
                 }
                 self.held |= bit;
@@ -305,9 +324,15 @@ impl KeyMachine {
             self.held &= !bit;
             if self.held & CTRL == 0 {
                 self.ctrl_used = false;
+            } else if bit & SHIFT != 0 {
+                self.ctrl_used = true;
             }
             if bit & WIN != 0 && self.win_fired {
                 self.win_fired = false;
+                return Decision::PassAfterDummy;
+            }
+            if bit & ALT != 0 && self.alt_fired {
+                self.alt_fired = false;
                 return Decision::PassAfterDummy;
             }
             return Decision::Pass;
@@ -342,8 +367,12 @@ impl KeyMachine {
             // program's, whatever the modifiers now.
             return Decision::Pass;
         }
-        let Some(&(shortcut, trigger)) = self.bindings.iter().find(|(s, _)| self.matches(s, ev.vk))
-        else {
+        let matched = self
+            .bindings
+            .iter()
+            .find(|(s, _)| self.matches(s, ev.vk))
+            .copied();
+        let Some((shortcut, trigger)) = matched else {
             return match self.for_overlay(ev.vk, ctrl_used) {
                 Some(key) => {
                     self.swallowing.push(ev.vk);
@@ -359,12 +388,26 @@ impl KeyMachine {
                 }
             };
         };
+        if trigger == Trigger::WindowNow && !self.routing && !can_take_window() {
+            self.passed.push(ev.vk);
+            return if ev.vk == VK_SNAPSHOT && self.held & ALT != 0 && self.held & !ALT == 0 {
+                Decision::PassWindowCopy
+            } else {
+                Decision::Pass
+            };
+        }
         self.swallowing.push(ev.vk);
         if shortcut.win {
             self.win_fired = true;
         }
+        if shortcut.alt {
+            self.alt_fired = true;
+        }
         // Used, not released: see `take_prefix_change`.
         self.prefix = false;
+        if trigger == Trigger::WindowNow && self.routing {
+            return Decision::Swallow;
+        }
         Decision::SwallowAndTrigger(trigger)
     }
 
@@ -383,6 +426,9 @@ impl KeyMachine {
             .fold(0, |acc, (_, bit)| acc | bit);
         if self.held & WIN == 0 {
             self.win_fired = false;
+        }
+        if self.held & ALT == 0 {
+            self.alt_fired = false;
         }
         if self.held & CTRL == 0 {
             self.ctrl_used = false;
@@ -631,6 +677,162 @@ mod tests {
         );
     }
 
+    /// Default bindings with Alt+PrtScn taken over by Facet (`take_window_key = true`).
+    fn with_alt_prt_scn() -> KeyMachine {
+        let mut m = with_prt_scn();
+        m.bindings
+            .push(("Alt+PrtScn".parse().unwrap(), Trigger::WindowNow));
+        m
+    }
+
+    #[test]
+    fn alt_prt_scn_when_taken_triggers_for_left_right_and_sideless_alt_and_masks_menu() {
+        for alt in [VK_LMENU, VK_RMENU, VK_MENU] {
+            let mut m = with_alt_prt_scn();
+            assert_eq!(
+                run(
+                    &mut m,
+                    &[
+                        down(alt),
+                        down(PRT_SCN),
+                        // Auto-repeat stays swallowed without a second trigger.
+                        down(PRT_SCN),
+                        up(PRT_SCN),
+                        up(alt),
+                        // Subsequent plain Alt tap passes without dummy injection.
+                        down(alt),
+                        up(alt),
+                    ]
+                ),
+                [
+                    Pass,
+                    SwallowAndTrigger(Trigger::WindowNow),
+                    Swallow,
+                    Swallow,
+                    PassAfterDummy,
+                    Pass,
+                    Pass,
+                ],
+                "alt {alt:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn alt_held_allows_a_second_prt_scn_press_and_only_masks_alt_release_once() {
+        let mut m = with_alt_prt_scn();
+        assert_eq!(
+            run(
+                &mut m,
+                &[
+                    down(VK_LMENU),
+                    down(PRT_SCN),
+                    up(PRT_SCN),
+                    down(PRT_SCN),
+                    down(PRT_SCN),
+                    up(PRT_SCN),
+                    up(VK_LMENU),
+                ]
+            ),
+            [
+                Pass,
+                SwallowAndTrigger(Trigger::WindowNow),
+                Swallow,
+                SwallowAndTrigger(Trigger::WindowNow),
+                Swallow,
+                Swallow,
+                PassAfterDummy,
+            ]
+        );
+    }
+
+    #[test]
+    fn alt_prt_scn_with_other_modifiers_or_altgr_passes_untouched() {
+        // Alt+Shift+PrtScn (High Contrast), Ctrl+Alt+PrtScn, Win+Alt+PrtScn, and AltGr
+        // (left Ctrl + right Alt + PrtScn) must all pass untouched.
+        for mods in [
+            vec![VK_LMENU, VK_LSHIFT],
+            vec![VK_RMENU, VK_RSHIFT],
+            vec![VK_LMENU, VK_LCONTROL],
+            vec![VK_LCONTROL, VK_RMENU], // AltGr
+            vec![VK_LMENU, VK_LWIN],
+            vec![VK_RMENU, VK_RWIN],
+        ] {
+            let mut m = with_alt_prt_scn();
+            for &mk in &mods {
+                assert_eq!(m.on_event(down(mk)), Pass);
+            }
+            assert_eq!(m.on_event(down(PRT_SCN)), Pass, "mods {mods:?}");
+            assert_eq!(m.on_event(down(PRT_SCN)), Pass, "repeat mods {mods:?}");
+            assert_eq!(m.on_event(up(PRT_SCN)), Pass, "up mods {mods:?}");
+            for &mk in mods.iter().rev() {
+                assert_eq!(m.on_event(up(mk)), Pass, "mod up {mods:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn alt_prt_scn_falls_back_to_windows_when_no_usable_window_exists() {
+        let mut m = with_alt_prt_scn();
+        assert_eq!(m.on_event_with(down(VK_LMENU), || false), Pass);
+        // Unusable window: not swallowed, reported as PassWindowCopy so Windows copies it
+        // and repeats/key-up also pass; releasing Alt needs no dummy key.
+        assert_eq!(m.on_event_with(down(PRT_SCN), || false), PassWindowCopy);
+        assert_eq!(m.on_event_with(down(PRT_SCN), || false), Pass);
+        assert_eq!(m.on_event_with(up(PRT_SCN), || false), Pass);
+        assert_eq!(m.on_event_with(up(VK_LMENU), || false), Pass);
+    }
+
+    #[test]
+    fn alt_prt_scn_does_not_probe_window_for_plain_prt_scn_or_win_shift_s() {
+        let mut m = with_alt_prt_scn();
+        let mut probed = 0usize;
+        assert_eq!(
+            m.on_event_with(down(PRT_SCN), || {
+                probed += 1;
+                true
+            }),
+            SwallowAndTrigger(Trigger::Screenshot)
+        );
+        assert_eq!(m.on_event(up(PRT_SCN)), Swallow);
+        assert_eq!(m.on_event(down(VK_LWIN)), Pass);
+        assert_eq!(m.on_event(down(VK_LSHIFT)), Pass);
+        assert_eq!(
+            m.on_event_with(down(S), || {
+                probed += 1;
+                true
+            }),
+            SwallowAndTrigger(Trigger::Screenshot)
+        );
+        assert_eq!(probed, 0, "Win+Shift+S and plain PrtScn must not probe");
+    }
+
+    #[test]
+    fn sync_modifiers_clears_alt_fired_after_missed_alt_up() {
+        let mut m = with_alt_prt_scn();
+        assert_eq!(
+            run(&mut m, &[down(VK_LMENU), down(PRT_SCN), up(PRT_SCN)]),
+            [Pass, SwallowAndTrigger(Trigger::WindowNow), Swallow]
+        );
+        m.sync_modifiers(|_| false);
+        assert_eq!(run(&mut m, &[down(VK_LMENU), up(VK_LMENU)]), [Pass, Pass]);
+    }
+
+    #[test]
+    fn alt_prt_scn_while_routing_swallows_without_falling_back_to_windows() {
+        let mut m = with_alt_prt_scn();
+        m.set_routing(true);
+        assert_eq!(m.on_event_with(down(VK_LMENU), || false), Pass);
+        // Even if the overlay closes before Core drains its queue, this press belongs
+        // to the overlay. It must not enqueue a capture with no target window.
+        assert_eq!(
+            m.on_event_with(down(PRT_SCN), || panic!("probed the overlay")),
+            Swallow
+        );
+        assert_eq!(m.on_event(up(PRT_SCN)), Swallow);
+        assert_eq!(m.on_event(up(VK_LMENU)), PassAfterDummy);
+    }
+
     #[test]
     fn prt_scn_reads_the_modifiers_held_at_its_key_down() {
         // The machine missed Alt's key-down (an elevated window had the focus), but
@@ -800,6 +1002,35 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn png_file_shortcut_reaches_the_overlay_once_in_either_order() {
+        for (first, second) in [(VK_LCONTROL, VK_LSHIFT), (VK_RSHIFT, VK_RCONTROL)] {
+            let mut m = routed();
+            assert_eq!(
+                run(
+                    &mut m,
+                    &[down(first), down(second), down(C), down(C), up(C)]
+                ),
+                [
+                    Pass,
+                    Pass,
+                    SwallowAndForward(key(C, true, true, false)),
+                    Swallow,
+                    Swallow
+                ]
+            );
+        }
+        let mut m = routed();
+        run(&mut m, &[down(VK_LCONTROL), down(VK_LSHIFT), up(VK_LSHIFT)]);
+        assert_eq!(
+            m.on_event(down(C)),
+            SwallowAndForward(OverlayKey {
+                ctrl_used: true,
+                ..key(C, true, false, false)
+            })
+        );
     }
 
     #[test]

@@ -134,6 +134,7 @@ impl ZoneLog {
         self.stop_dark(now);
         self.outcome.get_or_insert(match result {
             Some(OverlayResult::Copy(..)) => "copy",
+            Some(OverlayResult::CopyPngFile(..)) => "png file",
             Some(OverlayResult::SaveAs(..)) => "save",
             Some(OverlayResult::Pin(..)) => "pin",
             Some(OverlayResult::Record(..)) => "record",

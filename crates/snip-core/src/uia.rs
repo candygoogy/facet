@@ -313,6 +313,9 @@ pub(crate) fn spoken(c: &Control, video: bool) -> (Cow<'static, str>, Option<&'s
         ControlId::ModeMenu => return ("Screenshot Area Drop-down Menu".into(), None),
         // `CloseScreenshotOverlayToolbarAutomationName`.
         ControlId::Close if !video => return ("Close".into(), Some("Esc")),
+        // The Copy tooltip lists both actions. Each has its own accelerator.
+        ControlId::Copy => return ("Copy".into(), Some("Ctrl + C")),
+        ControlId::MenuCopyPngFile => return (c.tooltip.into(), Some("Ctrl + Shift + C")),
         _ => {}
     }
     let tip = c.tooltip;

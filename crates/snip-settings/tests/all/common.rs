@@ -55,7 +55,7 @@ pub fn general() -> impl Strategy<Value = General> {
 pub fn shortcuts() -> impl Strategy<Value = Shortcuts> {
     (
         (shortcut(), shortcut(), shortcut(), shortcut()),
-        any::<[bool; 8]>(),
+        any::<[bool; 9]>(),
         proptest::option::of(shortcut()),
         proptest::option::of(shortcut()),
         proptest::option::of(shortcut()),
@@ -63,7 +63,7 @@ pub fn shortcuts() -> impl Strategy<Value = Shortcuts> {
         .prop_map(
             |(
                 (screenshot, record, text_extractor, color_picker),
-                [a, b, c, d, e, f, g, h],
+                [a, b, c, d, e, f, g, h, i],
                 extra_screenshot,
                 extra_record,
                 pin_clipboard,
@@ -77,6 +77,7 @@ pub fn shortcuts() -> impl Strategy<Value = Shortcuts> {
                     take_record_key: b,
                     take_print_screen: c,
                     print_screen_full_screen: f,
+                    take_window_key: i,
                     take_text_key: e,
                     take_picker_key: g,
                     take_pin_clipboard_key: h,

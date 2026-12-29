@@ -97,6 +97,7 @@ extractor_remove_line_breaks = false
             take_record_key: false,
             take_print_screen: true,
             print_screen_full_screen: true,
+            take_window_key: true,
             take_text_key: true,
             take_picker_key: true,
             take_pin_clipboard_key: false,
@@ -323,9 +324,59 @@ fn enum_wire_names_and_toml_round_trip_stay_stable() {
     // Round-trip a non-default Settings through to_toml -> parse.
     let mut custom = Settings::default();
     custom.general.first_run_done = true;
+    custom.shortcuts.take_window_key = false;
     custom.shortcuts.extra_screenshot = Some("Ctrl+Alt+F8".parse::<Shortcut>().unwrap());
     custom.recording.game_hud = GameHudMode::Off;
     custom.recording.game_always_save = false;
     let rendered = to_toml(&custom);
     assert_eq!(parse(&rendered), Ok(custom));
+}
+
+#[test]
+fn v080_settings_fixture_defaults_take_window_key_on_and_round_trips() {
+    let v080_toml = r#"
+[general]
+start_at_sign_in = true
+tray_icon = false
+first_run_done = true
+paused = false
+online = "off"
+
+[shortcuts]
+screenshot = "Win+Shift+S"
+record = "Win+Shift+R"
+text_extractor = "Win+Shift+T"
+color_picker = "Win+Shift+C"
+take_screenshot_key = true
+take_record_key = true
+take_print_screen = true
+print_screen_full_screen = false
+take_text_key = true
+take_picker_key = true
+take_pin_clipboard_key = false
+always_win_shift_s = false
+
+[screenshots]
+quick_markup = true
+mode = "rectangle"
+pointer = true
+auto_save = false
+"#;
+
+    let parsed = parse(v080_toml).unwrap();
+    assert!(parsed.shortcuts.take_window_key);
+    assert!(parsed.screenshots.pointer);
+    assert!(!parsed.screenshots.auto_save);
+
+    // Serializing back writes take_window_key = true and parses identically.
+    let rendered = to_toml(&parsed);
+    assert!(rendered.contains("take_window_key = true"));
+    assert_eq!(parse(&rendered), Ok(parsed.clone()));
+
+    // Turning it off round-trips cleanly.
+    let mut off = parsed;
+    off.shortcuts.take_window_key = false;
+    let off_toml = to_toml(&off);
+    assert!(off_toml.contains("take_window_key = false"));
+    assert_eq!(parse(&off_toml), Ok(off));
 }

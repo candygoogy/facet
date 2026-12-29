@@ -126,6 +126,7 @@ fn right_click_menu_items_follow_what_can_be_done() {
         full,
         [
             (MenuCopy, ControlState::Normal),
+            (MenuCopyPngFile, ControlState::Normal),
             (MenuSaveAs, ControlState::Normal),
             (MenuDelete, ControlState::Normal),
             (MenuUndo, ControlState::Normal),
@@ -139,7 +140,7 @@ fn right_click_menu_items_follow_what_can_be_done() {
     });
     assert_eq!(
         without.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-        [MenuCopy, MenuSaveAs, MenuUndo, MenuRedo]
+        [MenuCopy, MenuCopyPngFile, MenuSaveAs, MenuUndo, MenuRedo]
     );
     // It opens with its top-left corner at the pointer, and turns back at the edges.
     let f = flyout(
@@ -200,6 +201,7 @@ fn menus_show_their_keys() {
             216,
             vec![
                 (ControlId::MenuCopy, &["Ctrl", "C"][..]),
+                (ControlId::MenuCopyPngFile, none),
                 (ControlId::MenuSaveAs, &["Ctrl", "S"][..]),
                 (ControlId::MenuDelete, none),
                 (ControlId::MenuUndo, &["Ctrl", "Z"][..]),
@@ -273,7 +275,11 @@ fn right_click_menu_pictures() {
         100,
         &default_style(),
     );
-    f.controls[1].state = ControlState::Hovered;
+    f.controls
+        .iter_mut()
+        .find(|c| c.id == ControlId::MenuSaveAs)
+        .unwrap()
+        .state = ControlState::Hovered;
     for (dark, theme) in [(true, "dark"), (false, "light")] {
         let menu = on_grey(&r, bounds.size(), dark, |p| {
             paint_flyout(
