@@ -241,6 +241,8 @@ fn failed_save_model() {
                             }
                             p.app.windows_failure_ended(id, true);
                             owed.remove(&id);
+                            p.click(id, Click::SaveElsewhere);
+                            assert!(p.jobs.try_recv().is_err());
                         }
                         _ => {
                             p.click(id, Click::SaveElsewhere);
@@ -338,14 +340,17 @@ fn failed_save_model() {
                     card = None;
                 }
                 21 if card.is_some() => {
-                    let id = card.take().unwrap();
+                    card = None;
+                    let old = p.app.waiting.recovery.card_action.take().unwrap();
                     if next() % 2 == 0 {
                         p.app.waiting.recovery.device_changed();
                     } else {
                         p.app.waiting.recovery.interrupt();
                     }
-                    // cover() and a failed paint can both post this stale callback.
-                    p.app.on_preview(id, PreviewAction::Dismissed);
+                    // A close already posted by the old window arrives after reissue.
+                    p.app.show_waiting();
+                    old(PreviewAction::Dismissed);
+                    p.app.run_pending();
                 }
                 23 if card.is_some() => {
                     let id = card.unwrap();
@@ -581,6 +586,21 @@ fn session_end_only_counts_edits_and_unsaved_pastes() {
 }
 
 #[test]
+fn a_late_windows_activation_cannot_act_for_the_current_card() {
+    let mut p = SaveProbe::new();
+    p.copy(1);
+    p.fail_to_windows(1).receipt.take().unwrap().submitted();
+    p.app.windows_failure_ended(1, false);
+    p.expect_first_error();
+    p.click(1, Click::SaveElsewhere);
+    assert!(p.jobs.try_recv().is_err());
+    p.app.on_preview(1, PreviewAction::Dismissed);
+    p.click(1, Click::SaveElsewhere);
+    assert!(p.jobs.try_recv().is_err());
+    assert!(!p.app.has_unsaved_picture());
+}
+
+#[test]
 fn quit_does_not_ask_a_locked_editor() {
     let mut p = SaveProbe::new();
     p.copy(1);
@@ -592,4 +612,129 @@ fn quit_does_not_ask_a_locked_editor() {
     p.app.set_locked(false);
     p.app.serve_editors();
     assert!(p.app.editors[0].asking());
+}
+
+#[test]
+fn explicit_windows_dismissal_releases_the_banner_and_picture() {
+    let mut p = SaveProbe::new();
+    let picture = p.copy(1);
+    p.fail_to_windows(1).receipt.take().unwrap().submitted();
+    p.app.windows_failure_ended(1, true);
+    assert!(picture.upgrade().is_none());
+    assert_eq!(p.withdrawn.try_recv().unwrap(), 1);
+    p.click(1, Click::SaveElsewhere);
+    assert!(p.jobs.try_recv().is_err());
+}
+
+#[test]
+fn mark_up_clicked_just_before_failure_opens_the_same_picture() {
+    let mut p = SaveProbe::new();
+    p.app.settings.screenshots.notification = Notification::Card;
+    p.app.settings.screenshots.preview = true;
+    p.copy(1);
+    assert_eq!(p.cards.try_recv().unwrap(), (1, PreviewNote::None));
+    p.app.on_saved(1, disk_full());
+    p.app.handle_event(Event::Preview {
+        capture: 1,
+        action: PreviewAction::Open,
+    });
+    assert_eq!(p.app.editors.len(), 1);
+    assert!(p.app.editors[0].needs_save_on_exit());
+    p.expect_no_more();
+}
+
+impl SaveProbe {
+    fn finish_open(&mut self, id: u64) {
+        while self
+            .app
+            .waiting
+            .recovery
+            .get(id)
+            .is_some_and(|f| f.offer == Offer::Opening)
+        {
+            let event = self
+                .app
+                .events
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            self.app.handle_event(event);
+        }
+        self.app.serve_editors();
+    }
+}
+
+#[test]
+fn decoding_during_a_lock_resumes_the_quit_question_only_on_return() {
+    let mut p = SaveProbe::new();
+    let picture = p.copy(1);
+    p.app.on_saved(1, disk_full());
+    let (release, wait) = mpsc::channel();
+    p.app
+        .waiting
+        .recovery
+        .get_mut(1)
+        .unwrap()
+        .source
+        .let_go_with(move |_, _| {
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            None // Keep the original in the decoder.
+        });
+    p.app.on_command(Command::Quit);
+    assert_eq!(p.app.waiting.recovery.get(1).unwrap().offer, Offer::Opening);
+    p.app.set_locked(true);
+    p.app
+        .handle_event(Event::CloseOverlay(CloseReason::Suspending));
+    release.send(()).unwrap();
+    p.finish_open(1);
+    assert!(p.app.editors.is_empty() && !p.app.quit);
+    p.app.set_locked(false);
+    p.app.serve_editors();
+    assert!(p.app.editors.is_empty() && !p.app.quit);
+    p.app.handle_event(Event::Back(CloseReason::Suspending));
+    p.app.serve_editors();
+    p.finish_open(1);
+    assert!(p.app.editors[0].asking());
+    p.app.editors[0].answer_question_for_tests(snip_win::CloseChoice::Cancel);
+    p.app.serve_editors();
+    assert!(!p.app.quit && picture.upgrade().is_some());
+    p.app.on_command(Command::Quit);
+    p.app.editors[0].answer_question_for_tests(snip_win::CloseChoice::Discard);
+    p.app.serve_editors();
+    assert!(p.app.quit && picture.upgrade().is_none());
+}
+
+#[test]
+fn only_the_newest_failed_pictures_stay_whole() {
+    let mut p = SaveProbe::new();
+    p.app.settings.screenshots.notification = Notification::Card;
+    let images: Vec<_> = (1..=120).map(|id| p.copy(id)).collect();
+    p.app.set_locked(true);
+    for id in 1..=120 {
+        p.app.on_saved(id, disk_full());
+    }
+    for f in &p.app.waiting.recovery.pending {
+        let id = f.source.id;
+        let picture = f.source.picture();
+        assert_eq!(
+            matches!(picture, crate::notify::Picture::Whole(_)),
+            id > 117
+        );
+        assert!(*picture.get().unwrap() == filled(32, 24, [id as u8, 20, 30, 255]));
+    }
+    assert_eq!(images.iter().filter(|w| w.upgrade().is_some()).count(), 3);
+    p.app.set_locked(false);
+    for id in (1..=120).rev() {
+        p.app.show_waiting();
+        assert_eq!(p.cards.try_recv().unwrap().0, id);
+        if id % 2 == 0 {
+            p.app.on_preview(id, PreviewAction::SaveElsewhere);
+            p.retry(id);
+            p.app.on_saved(id, saved(id));
+        } else {
+            p.app.on_preview(id, PreviewAction::Dismissed);
+        }
+    }
+    assert!(images.iter().all(|w| w.upgrade().is_none()));
+    assert!(!p.app.has_unsaved_picture());
+    p.expect_no_more();
 }

@@ -5778,9 +5778,16 @@ impl App {
             Event::Saved { capture, outcome } => self.on_saved(capture, outcome),
             Event::Preview { capture, action } => {
                 // A normal preview's delayed close cannot dismiss the error
-                // which has since taken its place for the same capture.
-                if self.waiting.recovery.get(capture).is_none() {
-                    self.on_preview(capture, action);
+                // which has since taken its place. Mark up still owns its click.
+                match self.waiting.recovery.get(capture) {
+                    None => self.on_preview(capture, action),
+                    Some(f)
+                        if action == PreviewAction::Open
+                            && !matches!(f.offer, Offer::Opening | Offer::Saving) =>
+                    {
+                        self.open_recovery(capture)
+                    }
+                    Some(_) => {}
                 }
             }
             Event::ClipCard { id, action } => self.on_clip_card(id, action),
@@ -8228,6 +8235,11 @@ impl App {
                 // Editors opened from the card while this save ran take the file's name.
                 let waiting = std::mem::take(&mut last.editors_waiting);
                 if last.save_toast
+                    && self
+                        .waiting
+                        .staged
+                        .as_ref()
+                        .is_none_or(|(id, _)| *id != capture)
                     && matches!(self.stage, Stage::Copying(id) | Stage::Answered(id, _) if id == capture)
                     && let Some((_, says @ ToastSays::Copied)) = &mut self.waiting.toast
                 {
@@ -8486,7 +8498,10 @@ impl App {
             self.on_clip_click(capture, click);
             return;
         }
-        if !earlier_run && self.waiting.recovery.get(capture).is_some() {
+        if !earlier_run && let Some(f) = self.waiting.recovery.get(capture) {
+            if f.offer != Offer::Windows {
+                return;
+            }
             let action = match click {
                 Click::Open => PreviewAction::Open,
                 Click::SaveElsewhere => PreviewAction::SaveElsewhere,
@@ -15324,6 +15339,14 @@ mod tests {
         app.settings.screenshots.copied_toast = true;
         app.stage_toast();
         assert!(app.waiting.staged.is_some());
+        let mut last = capture(true);
+        last.saving = true;
+        last.save_toast = true;
+        app.last = Some(last);
+        app.on_saved(1, SaveOutcome::Saved("early.png".into()));
+        let (area, says) = app.waiting.toast.unwrap();
+        assert_eq!(says, ToastSays::Copied);
+        assert!(app.take_staged_toast(area, says).is_some());
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -17306,13 +17329,14 @@ enabled = false
         renderer: Renderer,
         jobs: Receiver<SaveJob>,
         notices: Receiver<Notice>,
+        withdrawn: Receiver<u64>,
         cards: Receiver<(u64, PreviewNote)>,
         dir: PathBuf,
     }
 
     impl SaveProbe {
         fn new() -> Self {
-            struct Inbox(Sender<Notice>);
+            struct Inbox(Sender<Notice>, Sender<u64>);
             impl Notifier for Inbox {
                 fn available(&self) -> bool {
                     true
@@ -17320,7 +17344,9 @@ enabled = false
                 fn show(&mut self, n: Notice) {
                     self.0.send(n).unwrap();
                 }
-                fn withdraw(&mut self, _: u64) {}
+                fn withdraw(&mut self, id: u64) {
+                    self.1.send(id).unwrap();
+                }
             }
             let dir = scratch_dir("save-probe");
             let mut app = headless_app(&dir);
@@ -17342,7 +17368,8 @@ enabled = false
                 thread: None,
             });
             let (send, notices) = mpsc::channel();
-            app.notifier = Some(Box::new(Inbox(send)));
+            let (withdraw, withdrawn) = mpsc::channel();
+            app.notifier = Some(Box::new(Inbox(send, withdraw)));
             let (send, cards) = mpsc::channel();
             app.test_cards = Some(send);
             app.test_save_elsewhere = Some(dir.join("elsewhere.png"));
@@ -17351,6 +17378,7 @@ enabled = false
                 renderer: Renderer::new(snip_render::Backend::Software).unwrap(),
                 jobs,
                 notices,
+                withdrawn,
                 cards,
                 dir,
             }

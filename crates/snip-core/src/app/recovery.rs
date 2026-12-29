@@ -27,6 +27,8 @@ pub(super) struct Failure {
 
 #[derive(Default)]
 pub(super) struct Recoveries {
+    #[cfg(test)]
+    pub(super) card_action: Option<Box<dyn Fn(PreviewAction)>>,
     pub(super) pending: Vec<Failure>,
     generation: u64,
     /// Sleep, disconnect and display power can overlap, in any order.
@@ -192,13 +194,13 @@ impl App {
         else {
             return;
         };
+        if let Some(notifier) = self.notifier.as_mut() {
+            notifier.withdraw(id);
+        }
         if dismissed {
             self.waiting.recovery.finish(id);
         } else {
             f.offer = Offer::Waiting;
-            if let Some(notifier) = self.notifier.as_mut() {
-                notifier.withdraw(id);
-            }
         }
     }
 
@@ -209,15 +211,28 @@ impl App {
         let Some(f) = r.get_mut(id) else { return };
         f.offer = Offer::Card(ticket);
         if f.source.corner_card {
+            let mb = self.mailbox.clone();
+            let on_action = move |action| {
+                mb.send(Event::Call(Box::new(move |app| {
+                    if app
+                        .waiting
+                        .recovery
+                        .get(id)
+                        .is_some_and(|f| f.offer == Offer::Card(ticket))
+                    {
+                        app.on_preview(id, action);
+                    }
+                })))
+            };
             #[cfg(test)]
             if let Some(cards) = &self.test_cards {
                 cards.send((id, f.note.clone())).unwrap();
+                r.card_action = Some(Box::new(on_action));
                 return;
             }
             if let Some(overlay) = self.overlay.as_mut()
                 && overlay.device().is_ok()
             {
-                let mb = self.mailbox.clone();
                 let card = Preview::show(
                     &overlay.renderer(),
                     &self.card_slot,
@@ -225,18 +240,7 @@ impl App {
                     f.note.clone(),
                     f.auto_save,
                     self.settings.screenshots.preview_seconds,
-                    move |action| {
-                        mb.send(Event::Call(Box::new(move |app| {
-                            if app
-                                .waiting
-                                .recovery
-                                .get(id)
-                                .is_some_and(|f| f.offer == Offer::Card(ticket))
-                            {
-                                app.on_preview(id, action);
-                            }
-                        })))
-                    },
+                    on_action,
                     self.preview.take(),
                 );
                 if let Ok(card) = card {
@@ -301,7 +305,7 @@ impl App {
 
     /// Hand off one picture at a time. Even a cancelled Quit then leaves
     /// the editor responsible for asking before the picture can be discarded.
-    fn open_recovery(&mut self, id: u64) {
+    pub(super) fn open_recovery(&mut self, id: u64) {
         let Some(f) = self.waiting.recovery.get_mut(id) else {
             return;
         };
@@ -332,6 +336,12 @@ impl App {
     }
 
     fn recovery_editor(&mut self, id: u64, picture: Option<Arc<Bitmap>>) {
+        if self.locked == Some(true) || self.waiting.recovery.paused() {
+            if let Some(f) = self.waiting.recovery.get_mut(id) {
+                f.offer = Offer::Waiting;
+            }
+            return;
+        }
         if let Some(picture) = picture
             && self
                 .open_editor_while(picture, None, None, EditorSource::UnsavedCapture, &|| true)
