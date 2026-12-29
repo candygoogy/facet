@@ -20,6 +20,8 @@ pub(super) enum Offer {
 
 pub(super) struct Failure {
     pub(super) source: Kept,
+    /// First failure, unchanged by retries.
+    pub(super) since: Instant,
     pub(super) note: PreviewNote,
     pub(super) auto_save: bool,
     /// A retry can still be writing while the user opens the picture.
@@ -100,7 +102,7 @@ impl App {
         }
     }
 
-    /// The original was written, or the user explicitly dismissed or discarded it.
+    /// The picture was saved, or the user explicitly dismissed or discarded it.
     /// Retire the corresponding offer as well, including callbacks already in flight.
     pub(super) fn finish_recovery(&mut self, id: u64) {
         self.retire_offer(id);
@@ -126,6 +128,7 @@ impl App {
     }
 
     pub(super) fn recover_source(&mut self, source: Kept, note: PreviewNote, auto_save: bool) {
+        let since = Instant::now();
         let preview = self.settings.screenshots.preview_errors;
         // Transfer an ordinary notice out of the three-entry history so a later
         // capture can't evict it. Only a replacement error should withdraw it.
@@ -142,6 +145,7 @@ impl App {
         let pending = &mut self.waiting.recovery.pending;
         pending.push(Failure {
             source,
+            since,
             note,
             auto_save,
             saving: false,

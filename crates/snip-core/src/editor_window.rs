@@ -504,8 +504,15 @@ fn picker_colour(pixel: [u8; 4]) -> [u8; 4] {
 /// What an editor window asks Core to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorRequest {
-    /// The exact revision opened from this capture reached disk.
-    CaptureSaved(u64, PathBuf),
+    /// An editor holding a capture successfully wrote a file.
+    CaptureSaved {
+        /// The capture being edited.
+        id: u64,
+        /// Present only when the file contains the exact opening revision.
+        original_path: Option<PathBuf>,
+        /// When the write succeeded, even if its answer waited in the inbox.
+        finished: Instant,
+    },
     /// The user chose Don't save for a recovered capture.
     CaptureDiscarded(u64),
     /// Pin the picture as it is now to the screen ("Pin to screen" in More, Ctrl+T); the
@@ -615,9 +622,9 @@ struct Answers {
     list: Mutex<Vec<(Option<ClipTicket>, CopyEnd)>>,
     /// The recognitions finished and not yet read ([`State::text_sink`]).
     texts: Mutex<Vec<Done>>,
-    /// The saves done in the background and not yet read, oldest first, each with the
-    /// drawing it saved ([`snip_draw::Document::revision`]).
-    saves: Mutex<Vec<(u64, SaveOutcome)>>,
+    /// Oldest first. Record completion on the writer, since the editor may
+    /// read an earlier result after Core learns of an automatic save failure.
+    saves: Mutex<Vec<(u64, SaveOutcome, Instant)>>,
 }
 
 impl Answers {
@@ -778,7 +785,7 @@ struct State {
     picture: Arc<Bitmap>,
     file: Option<PathBuf>,
     source: EditorSource,
-    /// Capture id and original revision. Saving an edit doesn't save the original.
+    /// Capture id and opening revision.
     capture: Option<(u64, u64)>,
     markup: Markup,
     /// The client area as one "monitor", which flyouts and tooltips stay inside.
@@ -1010,6 +1017,8 @@ struct State {
     fail_flatten: bool,
     #[cfg(test)]
     test_picker_cancelled: Option<bool>,
+    #[cfg(test)]
+    test_save_path: Option<PathBuf>,
     /// For tests: a picture on its way back from the graphics card is not ready yet.
     #[cfg(test)]
     hold_read_back: bool,
@@ -1640,6 +1649,8 @@ impl Editor {
             #[cfg(test)]
             test_picker_cancelled: None,
             #[cfg(test)]
+            test_save_path: None,
+            #[cfg(test)]
             hold_read_back: false,
             #[cfg(test)]
             save_gate: None,
@@ -1965,6 +1976,18 @@ impl Editor {
         let mut s = self.state.borrow_mut();
         s.save_gate = Some(gate);
         assert!(s.save_to(path.to_path_buf(), ImageFormat::Png, Saving::Background));
+    }
+
+    /// Leave the completed write in the editor's inbox.
+    #[cfg(test)]
+    pub(crate) fn join_writer_for_tests(&self) {
+        self.state.borrow_mut().join_save();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn save_on_close_for_tests(&self, path: &Path) {
+        self.state.borrow_mut().test_save_path = Some(path.to_owned());
+        self.answer_question_for_tests(snip_win::CloseChoice::Save);
     }
 
     /// For tests: the drawing gets an unsaved redaction.
@@ -5340,8 +5363,8 @@ impl State {
             self.saving_to = None;
         }
         let mut all = true;
-        for (drawing, outcome) in saves {
-            all &= self.saved(drawing, outcome, newer_failed);
+        for (drawing, outcome, finished) in saves {
+            all &= self.saved(drawing, outcome, finished, newer_failed);
         }
         all
     }
@@ -5372,6 +5395,10 @@ impl State {
     /// "Save as" (: Ctrl+S): the dialog opens in the file's folder with its name, or
     /// with a new screenshot name. True when the picture was saved.
     fn save_as(&mut self, how: Saving) -> bool {
+        #[cfg(test)]
+        if let Some(path) = self.test_save_path.take() {
+            return self.save_to(path, ImageFormat::Png, how);
+        }
         #[cfg(test)]
         if let Some(asked) = &mut self.test_picker_cancelled {
             *asked = true;
@@ -5538,15 +5565,16 @@ impl State {
                 }
                 let started = Instant::now();
                 let outcome = write_over(&pixels, &background, format);
+                let finished = Instant::now();
                 info!(
-                    ms = started.elapsed().as_secs_f64() * 1000.0,
+                    ms = finished.duration_since(started).as_secs_f64() * 1000.0,
                     "editor: encoded and written in the background"
                 );
                 answers
                     .saves
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .push((drawing, outcome));
+                    .push((drawing, outcome, finished));
                 // The file is written even if the window closed in the meantime.
                 answers.wake(hwnd);
             };
@@ -5568,21 +5596,28 @@ impl State {
         }
         self.finish_saves();
         let outcome = write_over(&b, &request, format);
-        self.saved(drawing, outcome, false)
+        self.saved(drawing, outcome, Instant::now(), false)
     }
 
     /// A successful write moves the clean point to its own revision, wherever
     /// Undo or Redo took the drawing while it ran. A failure leaves it alone.
-    fn saved(&mut self, drawing: u64, outcome: SaveOutcome, newer_failed: bool) -> bool {
+    fn saved(
+        &mut self,
+        drawing: u64,
+        outcome: SaveOutcome,
+        finished: Instant,
+        newer_failed: bool,
+    ) -> bool {
         self.failed_save = newer_failed || !matches!(outcome, SaveOutcome::Saved(_));
         match outcome {
             SaveOutcome::Saved(saved) => {
                 info!("editor: saved");
-                if let Some((id, original)) = self.capture
-                    && original == drawing
-                {
-                    self.requests
-                        .push(EditorRequest::CaptureSaved(id, saved.clone()));
+                if let Some((id, original)) = self.capture {
+                    self.requests.push(EditorRequest::CaptureSaved {
+                        id,
+                        original_path: (original == drawing).then(|| saved.clone()),
+                        finished,
+                    });
                 }
                 if !newer_failed {
                     self.show_toast(ToastKind::Done, "File saved".into());
@@ -9186,6 +9221,7 @@ mod tests {
                     reason: "disk full".into(),
                     code: None,
                 },
+                Instant::now(),
             ));
             s.answers.pending.store(true, Ordering::Release);
         }
@@ -9203,11 +9239,11 @@ mod tests {
                 let mut s = e.state.borrow_mut();
                 s.saving_to = Some("first-export.png".into());
                 s.saves_out = 1;
-                s.answers
-                    .saves
-                    .lock()
-                    .unwrap()
-                    .push((first, SaveOutcome::Saved("first-export.png".into())));
+                s.answers.saves.lock().unwrap().push((
+                    first,
+                    SaveOutcome::Saved("first-export.png".into()),
+                    Instant::now(),
+                ));
                 if older_first {
                     s.read_answers(true);
                 }

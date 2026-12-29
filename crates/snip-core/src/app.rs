@@ -5441,14 +5441,29 @@ impl App {
             .collect();
         for (i, r) in requests {
             match r {
-                EditorRequest::CaptureSaved(id, path) => {
-                    if let Some(last) = self.capture_mut(id).filter(|c| c.saving) {
+                EditorRequest::CaptureSaved {
+                    id,
+                    original_path,
+                    finished,
+                } => {
+                    // Once the failure is known, saving the user's edit also settles it.
+                    if original_path.is_some()
+                        || self
+                            .waiting
+                            .recovery
+                            .get(id)
+                            .is_some_and(|f| finished >= f.since)
+                    {
+                        self.finish_recovery(id);
+                    }
+                    if let Some(path) = original_path
+                        && let Some(last) = self.capture_mut(id).filter(|c| c.saving)
+                    {
                         last.saved = Some(path.clone());
                         if let Some(k) = self.kept.get_mut(id) {
                             k.saved = Some(path);
                         }
                     }
-                    self.finish_recovery(id);
                 }
                 EditorRequest::CaptureDiscarded(id) => self.finish_recovery(id),
                 EditorRequest::Pin => self.pin_from_editor(i),

@@ -185,9 +185,12 @@ fn ordinary_history_cannot_withdraw_a_queued_failure() {
 fn failed_save_model() {
     use std::collections::{BTreeMap, BTreeSet};
 
+    let mut edited = false;
+    let mut edited_on_close = false;
     for seed in 1..=16u64 {
         eprintln!("recovery seed {seed}");
         let mut p = SaveProbe::new();
+        p.app.settings.screenshots.auto_copy_edits = false;
         let mut rng = seed;
         let mut next = || {
             rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -200,8 +203,27 @@ fn failed_save_model() {
         let mut former_notices = BTreeSet::new();
         let mut card = None;
         let mut checked_update = false;
+        // Start two traces in an editor opened from a card. Its first
+        // action saves the edit directly or through the close question.
+        let from_card = seed <= 2;
+        if from_card {
+            pictures.insert(1, p.open_failed_capture());
+            owed.insert(1);
+        } else if seed % 4 < 2 {
+            // Both answers are read late. Only an edit already on disk
+            // leaves the original in the ledger.
+            let before = seed % 4 == 0;
+            pictures.insert(1, p.edit_around_failure(before));
+            if before {
+                owed.insert(1);
+            }
+        }
         for step in 0..96 {
-            let action = next() % 27;
+            let action = if from_card && step == 0 {
+                25
+            } else {
+                next() % 27
+            };
             match action {
                 0..=2 | 16 | 17 => {
                     let id = p.app.next_capture;
@@ -387,12 +409,29 @@ fn failed_save_model() {
                 }
                 25 | 26 if !p.app.editors.is_empty() && p.app.locked != Some(true) => {
                     let id = p.app.editors[0].capture_id().unwrap();
-                    if action == 25 {
-                        p.write_from_editor(0, id);
-                        assert!(p.app.editors[0].ask_close());
-                    } else {
-                        assert!(!p.app.editors[0].ask_close());
-                        p.app.editors[0].answer_question_for_tests(snip_win::CloseChoice::Discard);
+                    match (action, seed % 3) {
+                        (25, 0) => {
+                            p.write_from_editor(0, id);
+                            assert!(p.app.editors[0].ask_close());
+                        }
+                        (25, 1) => {
+                            p.app.editors[0].mark_modified_for_tests();
+                            p.write_edit(id);
+                            assert!(p.app.editors[0].ask_close());
+                            edited = true;
+                        }
+                        (25, _) => {
+                            p.app.editors[0].mark_modified_for_tests();
+                            assert!(!p.app.editors[0].ask_close());
+                            p.app.editors[0].save_on_close_for_tests(&p.dir.join("edited.png"));
+                            p.check_edit(id);
+                            edited_on_close = true;
+                        }
+                        _ => {
+                            assert!(!p.app.editors[0].ask_close());
+                            p.app.editors[0]
+                                .answer_question_for_tests(snip_win::CloseChoice::Discard);
+                        }
                     }
                     p.app.serve_editors();
                     owed.remove(&id);
@@ -513,6 +552,10 @@ fn failed_save_model() {
             }
         }
     }
+    assert!(
+        edited && edited_on_close,
+        "seeds must cover both editor save paths"
+    );
 }
 
 #[test]
@@ -1419,8 +1462,126 @@ fn painted_recovery_during_install_has_no_timeout() {
     painted_recovery_stays(true);
 }
 
+impl SaveProbe {
+    fn open_failed_capture(&mut self) -> std::sync::Weak<Bitmap> {
+        self.app.settings.screenshots.notification = Notification::Card;
+        self.app.settings.screenshots.auto_copy_edits = false;
+        let picture = self.copy(1);
+        self.app.on_saved(1, disk_full());
+        self.expect_first_error();
+        self.app.on_preview(1, PreviewAction::Open);
+        picture
+    }
+
+    fn write_edit(&mut self, id: u64) {
+        let (gate, start) = mpsc::channel();
+        gate.send(()).unwrap();
+        self.app.editors[0].save_slowly_for_tests(&self.dir.join("edited.png"), start);
+        assert!(self.app.editors[0].settle_saves());
+        self.app.serve_editors();
+        self.check_edit(id);
+    }
+
+    fn check_edit(&self, id: u64) {
+        let bytes = std::fs::read(self.dir.join("edited.png")).unwrap();
+        let disk = snip_output::encode::decode_png(&bytes).unwrap();
+        assert!(disk != filled(32, 24, [id as u8, 20, 30, 255]));
+    }
+
+    /// Whichever write finishes first, the editor reads its answer last.
+    fn edit_around_failure(&mut self, before: bool) -> std::sync::Weak<Bitmap> {
+        self.app.settings.screenshots.preview = true;
+        let picture = self.copy(1);
+        self.app.settings.screenshots.preview = false;
+        drop(self.notices.try_recv().unwrap());
+        self.click(1, Click::Open);
+        let (gate, start) = mpsc::channel();
+        self.app.editors[0].mark_modified_for_tests();
+        self.app.editors[0].save_slowly_for_tests(&self.dir.join("edited.png"), start);
+        if before {
+            gate.send(()).unwrap();
+            self.app.editors[0].join_writer_for_tests();
+        }
+        self.app.on_saved(1, disk_full());
+        if !before {
+            gate.send(()).unwrap();
+        }
+        assert!(self.app.editors[0].settle_saves());
+        self.check_edit(1);
+        assert!(self.app.editors[0].ask_close());
+        self.app.serve_editors();
+        picture
+    }
+}
+
 #[test]
-fn writing_an_edit_does_not_settle_the_original() {
+fn saving_an_edit_from_the_error_card_clears_quit_and_install() {
+    for install in [false, true] {
+        let mut p = SaveProbe::new();
+        p.open_failed_capture();
+        p.app.editors[0].mark_modified_for_tests();
+        p.write_edit(1);
+        p.expect_no_more();
+        assert!(!p.app.has_unsaved_picture());
+        if install {
+            assert_eq!(p.prepare_update(), snip_ipc::Reply::Ok);
+        } else {
+            p.app.on_command(Command::Quit);
+        }
+        assert!(p.app.quit);
+    }
+}
+
+#[test]
+fn saving_an_edit_in_the_quit_question_asks_only_once() {
+    let mut p = SaveProbe::new();
+    p.open_failed_capture();
+    p.app.editors[0].mark_modified_for_tests();
+    p.app.on_command(Command::Quit);
+    p.app.editors[0].save_on_close_for_tests(&p.dir.join("edited.png"));
+    p.app.serve_editors();
+    p.check_edit(1);
+    assert!(p.app.quit && p.app.editors.is_empty());
+    p.expect_no_more();
+}
+
+#[test]
+fn an_edit_still_writing_at_failure_settles_the_capture() {
+    let mut p = SaveProbe::new();
+    p.app.settings.screenshots.auto_copy_edits = false;
+    let picture = p.edit_around_failure(false);
+    p.expect_no_more();
+    assert!(picture.upgrade().is_none() && !p.app.has_unsaved_picture());
+}
+
+#[test]
+fn an_edit_written_before_failure_is_early_even_if_read_later() {
+    let mut p = SaveProbe::new();
+    p.app.settings.screenshots.auto_copy_edits = false;
+    let picture = p.edit_around_failure(true);
+    assert!(picture.upgrade().is_some() && p.app.has_unsaved_picture());
+    p.app.show_waiting();
+    assert_eq!(p.notices.try_recv().unwrap().capture, 1);
+}
+
+#[test]
+fn a_failed_editor_write_keeps_the_recovery() {
+    let mut p = SaveProbe::new();
+    p.open_failed_capture();
+    p.app.editors[0].mark_modified_for_tests();
+    let blocked = p.dir.join("file");
+    std::fs::write(&blocked, b"").unwrap();
+    let (gate, start) = mpsc::channel();
+    gate.send(()).unwrap();
+    p.app.editors[0].save_slowly_for_tests(&blocked.join("edited.png"), start);
+    assert!(!p.app.editors[0].settle_saves());
+    p.app.serve_editors();
+    assert!(p.app.waiting.recovery.get(1).is_some());
+    assert!(p.app.editors[0].needs_save_on_exit());
+}
+
+#[test]
+fn an_edit_reported_before_failure_does_not_settle_the_original() {
     let mut p = SaveProbe::new();
     p.app.settings.screenshots.preview = true;
     p.app.settings.screenshots.auto_copy_edits = false;
@@ -1428,14 +1589,7 @@ fn writing_an_edit_does_not_settle_the_original() {
     drop(p.notices.try_recv().unwrap());
     p.click(1, Click::Open);
     p.app.editors[0].mark_modified_for_tests();
-    let path = p.dir.join("edited.png");
-    let (gate, start) = mpsc::channel();
-    gate.send(()).unwrap();
-    p.app.editors[0].save_slowly_for_tests(&path, start);
-    assert!(p.app.editors[0].settle_saves());
-    let disk = snip_output::encode::decode_png(&std::fs::read(path).unwrap()).unwrap();
-    assert!(disk != filled(32, 24, [1, 20, 30, 255]));
-    p.app.serve_editors();
+    p.write_edit(1);
     p.fail_to_windows(1).receipt.take().unwrap().submitted();
     p.click(1, Click::Open);
     assert_eq!(p.app.editors.len(), 1);
