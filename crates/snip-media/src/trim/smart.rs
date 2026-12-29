@@ -14,15 +14,12 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::core::HSTRING;
 
 use super::{
-    AudioIn, Head, VIDEO, Writer, copied_until, is_idr_sample, only_stream, read_stored, seek,
-    stored_h264, transcode_with_fallback,
+    AudioIn, Head, VIDEO, Writer, copied_until, copy_times, is_idr_sample, only_stream,
+    read_stored, seek, stored_h264, transcode_with_fallback,
 };
 use crate::MediaError;
 use crate::remux::reserve_media_path;
-use crate::timeline::{
-    TICKS_PER_SECOND, TOO_SHORT, Ticks, TrimRange, frame_count, last_time_of, nearest_frame,
-    time_of, valid_trim,
-};
+use crate::timeline::{TICKS_PER_SECOND, Ticks, TrimRange, last_time_of, nearest_frame};
 
 /// How far the head's file may put a frame from the source's time: its timescale's rounding
 /// (a unit is 1/1000 of a frame, 1 ms at the lowest rate).
@@ -44,14 +41,9 @@ pub(super) fn try_smart(
     let Some((native, fps, duration)) = stored_h264(&reader)? else {
         return Ok(false);
     };
-    if !valid_trim(range, frame_count(duration, fps)) {
+    let Some((t0, t1)) = copy_times(range, duration, fps) else {
         return Ok(false);
-    }
-    let t0 = time_of(range.first, fps);
-    let t1 = time_of(range.last.saturating_add(1), fps);
-    if t1 - t0 < TOO_SHORT {
-        return Ok(false);
-    }
+    };
 
     // The first IDR frame after the cut, read without decoding, and when each frame before it
     // starts, from the cut: the one shown there at 0, then those stored after it. A clip with
