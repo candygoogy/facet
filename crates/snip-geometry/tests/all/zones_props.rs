@@ -467,3 +467,184 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn seeded_zones_and_occlusion_are_translation_invariant_across_negative_and_mixed_monitors() {
+    use snip_geometry::{
+        Monitor, MonitorId, OccludeScratch, RawPart, clip_parts_to_ancestors, occlude_rect_at,
+        occlude_rects,
+    };
+
+    let seed: u64 = 0x20AE_5090_2026_1229;
+    let mut state = seed;
+    let mut next_u64 = || {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+
+    let base_win = Rect {
+        left: 0,
+        top: 0,
+        right: 1000,
+        bottom: 800,
+    };
+    let shifts = [(-3840i32, -2160i32), (-1920, 0), (0, -1080), (1920, -500)];
+
+    for case in 0..40usize {
+        let scale = ZoneScale::new(SCALES[case % SCALES.len()]);
+        let mut raw = Vec::new();
+        for i in 0..24usize {
+            let x = (next_u64() as i32).rem_euclid(700);
+            let y = (next_u64() as i32).rem_euclid(500);
+            let w = (next_u64() as i32).rem_euclid(400) + 20;
+            let h = (next_u64() as i32).rem_euclid(350) + 20;
+            raw.push(RawPart {
+                rect: Rect {
+                    left: x,
+                    top: y,
+                    right: x + w,
+                    bottom: y + h,
+                },
+                parent: (i > 0 && next_u64() % 3 != 0).then(|| (next_u64() as usize) % i),
+                control: 50_000 + (next_u64() as u16 % 41),
+                skip: next_u64() % 11 == 0,
+            });
+        }
+        let (dx, dy) = shifts[case % shifts.len()];
+        let shifted_win = base_win.translate(dx, dy);
+        let shifted_raw: Vec<RawPart> = raw
+            .iter()
+            .map(|p| RawPart {
+                rect: p.rect.translate(dx, dy),
+                ..*p
+            })
+            .collect();
+
+        let z0 = clip_parts_to_ancestors(base_win, &raw, scale);
+        let z1 = clip_parts_to_ancestors(shifted_win, &shifted_raw, scale);
+        assert_eq!(
+            z0.len(),
+            z1.len(),
+            "seed={seed:#x} case={case}: clip_parts count changed under shift ({dx},{dy})"
+        );
+        for (a, b) in z0.iter().zip(&z1) {
+            assert_eq!(
+                a.rect.translate(dx, dy),
+                b.rect,
+                "seed={seed:#x} case={case}: clipped rect shifted mismatch"
+            );
+            assert_eq!((a.kind, a.control, a.depth), (b.kind, b.control, b.depth));
+        }
+
+        let t0 = ZoneTree::at_scale(base_win, z0.iter().copied(), scale);
+        let t1 = ZoneTree::at_scale(shifted_win, z1.iter().copied(), scale);
+        for _ in 0..8 {
+            let p = Point {
+                x: (next_u64() as i32).rem_euclid(1000),
+                y: (next_u64() as i32).rem_euclid(800),
+            };
+            let c0 = t0.chain(p);
+            let c1 = t1.chain(Point {
+                x: p.x + dx,
+                y: p.y + dy,
+            });
+            assert_eq!(c0.len(), c1.len(), "seed={seed:#x} case={case} p={p:?}");
+            for (a, b) in c0.iter().zip(&c1) {
+                assert_eq!(a.rect.translate(dx, dy), b.rect);
+            }
+        }
+
+        // Mixed-DPI window spanning a 100% negative monitor and a 300% primary monitor.
+        let monitors = [
+            Monitor {
+                id: MonitorId(1),
+                bounds: Rect {
+                    left: -1000,
+                    top: 0,
+                    right: 0,
+                    bottom: 800,
+                },
+                scale_percent: 100,
+                hdr: false,
+            },
+            Monitor {
+                id: MonitorId(2),
+                bounds: Rect {
+                    left: 0,
+                    top: 0,
+                    right: 1000,
+                    bottom: 800,
+                },
+                scale_percent: 300,
+                hdr: false,
+            },
+        ];
+        let span_win = Rect {
+            left: -500,
+            top: 0,
+            right: 500,
+            bottom: 800,
+        };
+        let span_zones: Vec<Zone> = z0
+            .iter()
+            .map(|z| Zone {
+                rect: z.rect.translate(-500, 0),
+                ..*z
+            })
+            .collect();
+        let multi = ZoneTree::across_monitors(span_win, span_zones, &monitors, ZoneScale::new(100));
+        for p in [Point { x: -250, y: 400 }, Point { x: 250, y: 400 }] {
+            let chain = multi.chain(p);
+            assert_eq!(
+                chain[0].rect, span_win,
+                "seed={seed:#x} case={case} p={p:?}"
+            );
+            for pair in chain.windows(2) {
+                assert_eq!(pair[0].rect.intersect(&pair[1].rect), Some(pair[1].rect));
+            }
+        }
+
+        // Occlusion: every piece returned by occlude_rects is disjoint from all occluders,
+        // and agrees with occlude_rect_at at any uncovered point.
+        let occluders: Vec<Rect> = (0..3)
+            .map(|_| {
+                let x = dx + (next_u64() as i32).rem_euclid(1000);
+                let y = dy + (next_u64() as i32).rem_euclid(800);
+                Rect {
+                    left: x,
+                    top: y,
+                    right: x + (next_u64() as i32).rem_euclid(400),
+                    bottom: y + (next_u64() as i32).rem_euclid(400),
+                }
+            })
+            .collect();
+        let mut scratch = OccludeScratch::default();
+        let mut pieces = Vec::new();
+        if occlude_rects(shifted_win, &occluders, true, &mut scratch, &mut pieces) {
+            for r in &pieces {
+                assert_eq!(r.intersect(&shifted_win), Some(*r));
+                for occ in &occluders {
+                    assert_eq!(
+                        r.intersect(occ),
+                        None,
+                        "seed={seed:#x} case={case}: piece {r:?} overlaps occluder {occ:?}"
+                    );
+                }
+            }
+            let probe = Point {
+                x: shifted_win.left + (next_u64() as i32).rem_euclid(1000),
+                y: shifted_win.top + (next_u64() as i32).rem_euclid(800),
+            };
+            let covered = occluders.iter().any(|o| o.contains(probe));
+            let at = occlude_rect_at(shifted_win, probe, &occluders, true, &mut scratch);
+            assert_eq!(
+                at.is_none(),
+                covered,
+                "seed={seed:#x} case={case} probe={probe:?}"
+            );
+        }
+    }
+}

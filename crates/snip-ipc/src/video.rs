@@ -205,9 +205,19 @@ fn path_is_inside(path: &Path, folder: &Path, extension: &str) -> bool {
     {
         return false;
     }
-    // A `:` in any normal path component is an alternate data stream (`x:s.mp4`, `dir:ads\x.mp4`).
+    // Reject alternate data streams (`:`), Windows-illegal filename characters (`"`, `<`, `>`,
+    // `|`, `*`, `?`, `/`, `\`, control chars) and verbatim `.`/`..` segments (Rust's
+    // `Path::components` yields `.`/`..` as `Component::Normal` under `\\?\` prefixes).
     if path.components().any(|c| match c {
-        Component::Normal(s) => s.to_string_lossy().contains(':'),
+        Component::Normal(s) => {
+            let text = s.to_string_lossy();
+            text == "."
+                || text == ".."
+                || text.chars().any(|ch| {
+                    ch <= '\x1f'
+                        || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                })
+        }
         _ => false,
     }) {
         return false;

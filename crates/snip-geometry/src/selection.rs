@@ -611,20 +611,18 @@ impl Selection {
         };
         let (w, h) = (m.width() / 2, m.height() / 2);
         let (w, h) = (
-            i32::try_from(w).unwrap_or(i32::MAX).max(MIN_SIZE_PX),
-            i32::try_from(h).unwrap_or(i32::MAX).max(MIN_SIZE_PX),
+            i64::from(w).max(i64::from(MIN_SIZE_PX)),
+            i64::from(h).max(i64::from(MIN_SIZE_PX)),
         );
-        let left = m
-            .left
-            .saturating_add((m.right.saturating_sub(m.left) - w) / 2);
-        let top = m
-            .top
-            .saturating_add((m.bottom.saturating_sub(m.top) - h) / 2);
+        let left = i64::from(m.left) + (i64::from(m.width()) - w) / 2;
+        let top = i64::from(m.top) + (i64::from(m.height()) - h) / 2;
+        let clamp_i32 =
+            |v: i64| i32::try_from(v).unwrap_or(if v < 0 { i32::MIN } else { i32::MAX });
         let rect = Rect {
-            left,
-            top,
-            right: left.saturating_add(w),
-            bottom: top.saturating_add(h),
+            left: clamp_i32(left),
+            top: clamp_i32(top),
+            right: clamp_i32(left + w),
+            bottom: clamp_i32(top + h),
         }
         .clamp_to(&vb);
         self.revision += 1;
@@ -669,17 +667,17 @@ impl Selection {
                 right: rect
                     .right
                     .saturating_add(dx)
-                    .min(vb.right)
-                    .max(rect.left.saturating_add(MIN_SIZE_PX)),
+                    .max(rect.left.saturating_add(MIN_SIZE_PX))
+                    .min(vb.right),
                 bottom: rect
                     .bottom
                     .saturating_add(dy)
-                    .min(vb.bottom)
-                    .max(rect.top.saturating_add(MIN_SIZE_PX)),
+                    .max(rect.top.saturating_add(MIN_SIZE_PX))
+                    .min(vb.bottom),
                 ..rect
             }
         } else {
-            rect.translate(dx, dy).clamp_to(&vb)
+            move_clamped(rect, dx, dy, vb)
         };
         if moved == rect {
             return Outcome::None;
@@ -1005,7 +1003,7 @@ impl Selection {
         let dx = p.x.saturating_sub(start.x);
         let dy = p.y.saturating_sub(start.y);
         if handle == Handle::Body {
-            return original.translate(dx, dy).clamp_to(&vb);
+            return move_clamped(original, dx, dy, vb);
         }
         let mut r = original;
         if matches!(handle, Handle::W | Handle::NW | Handle::SW) {
@@ -1037,6 +1035,27 @@ impl Selection {
                 .min(vb.bottom);
         }
         r
+    }
+}
+
+/// Moves `rect` by `(dx, dy)` and clamps it inside `bounds` in `i64`, preserving its size
+/// even when `dx` or `dy` would saturate `i32` addition.
+fn move_clamped(rect: Rect, dx: i32, dy: i32, bounds: Rect) -> Rect {
+    let span = |start: i32, end: i32| if end > start { end.abs_diff(start) } else { 0 };
+    let clamp_i32 = |v: i64| i32::try_from(v).unwrap_or(if v < 0 { i32::MIN } else { i32::MAX });
+    let axis = |start: i32, len: u32, delta: i32, min: i32, max: i32| -> (i32, i32) {
+        let len = i64::from(len).min(i64::from(span(min, max)));
+        let latest = (i64::from(max) - len).max(i64::from(min));
+        let new_start = (i64::from(start) + i64::from(delta)).clamp(i64::from(min), latest);
+        (clamp_i32(new_start), clamp_i32(new_start + len))
+    };
+    let (left, right) = axis(rect.left, rect.width(), dx, bounds.left, bounds.right);
+    let (top, bottom) = axis(rect.top, rect.height(), dy, bounds.top, bounds.bottom);
+    Rect {
+        left,
+        top,
+        right,
+        bottom,
     }
 }
 

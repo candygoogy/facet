@@ -151,3 +151,38 @@ fn quiet_game_reads_as_false_when_absent_and_roundtrips_true() {
     start["job"].as_object_mut().unwrap().remove("quiet_game");
     assert!(!decode_start(&start).quiet_game);
 }
+
+#[test]
+fn clip_path_rejects_quotes_illegal_windows_chars_and_verbatim_traversal() {
+    let folder = Path::new(FOLDER);
+    for bad in [
+        r#"D:\Videos\Screen Recordings\a" /e,calc.exe "b.mp4"#,
+        r"D:\Videos\Screen Recordings\clip<1>.mp4",
+        r"D:\Videos\Screen Recordings\clip|1.mp4",
+        r"D:\Videos\Screen Recordings\clip*1.mp4",
+        r"D:\Videos\Screen Recordings\clip?1.mp4",
+        "D:\\Videos\\Screen Recordings\\clip\0.mp4",
+        "D:\\Videos\\Screen Recordings\\clip\x07.mp4",
+    ] {
+        assert!(
+            !snip_ipc::clip_path_allowed(Path::new(bad), folder),
+            "must reject illegal path {bad:?}"
+        );
+    }
+
+    let verbatim_folder = Path::new(r"\\?\D:\Videos\Screen Recordings");
+    for bad in [
+        r"\\?\D:\Videos\Screen Recordings\..\..\evil.mp4",
+        r"\\?\D:\Videos\Screen Recordings\.\clip.mp4",
+        r"\\?\D:\Videos\Screen Recordings\sub/../evil.mp4",
+    ] {
+        assert!(
+            !snip_ipc::clip_path_allowed(Path::new(bad), verbatim_folder),
+            "must reject verbatim traversal {bad:?}"
+        );
+    }
+    assert!(snip_ipc::clip_path_allowed(
+        Path::new(r"\\?\D:\Videos\Screen Recordings\clip.mp4"),
+        verbatim_folder,
+    ));
+}

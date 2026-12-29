@@ -70,7 +70,8 @@ pub fn pin_zoom_step(zoom: f32, notches: i32, min: f32, max: f32) -> f32 {
     if notches == 0 {
         return zoom;
     }
-    let next = (zoom * PIN_ZOOM_STEP.powi(notches)).clamp(min, zoom_top(zoom, max));
+    let hi = zoom_top(zoom, max).max(min);
+    let next = (zoom * PIN_ZOOM_STEP.powi(notches)).clamp(min, hi);
     let crosses = (zoom < 1.0 && next > 1.0) || (zoom > 1.0 && next < 1.0);
     if crosses || (next - 1.0).abs() < 0.001 {
         1.0
@@ -93,18 +94,24 @@ pub fn pin_size(picture: Size, zoom: f32) -> Size {
 /// stays under it.
 pub fn pin_zoom_around(rect: Rect, picture: Size, zoom: f32, anchor: Point) -> Rect {
     let size = pin_size(picture, zoom);
-    let axis = |start: i32, len: u32, new_len: u32, at: i32| -> i32 {
+    let axis = |start: i32, len: u32, new_len: u32, at: i32| -> (i32, i32) {
         let len = f64::from(len.max(1));
         let u = (f64::from(at) - f64::from(start)) / len;
-        (f64::from(at) - u * f64::from(new_len)).round() as i32
+        let raw_start = (f64::from(at) - u * f64::from(new_len)).round();
+        let start = raw_start.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i64;
+        let new_len = i64::from(new_len);
+        let start = start
+            .min(i64::from(i32::MAX) - new_len)
+            .max(i64::from(i32::MIN));
+        (start as i32, (start + new_len) as i32)
     };
-    let left = axis(rect.left, rect.width(), size.w, anchor.x);
-    let top = axis(rect.top, rect.height(), size.h, anchor.y);
+    let (left, right) = axis(rect.left, rect.width(), size.w, anchor.x);
+    let (top, bottom) = axis(rect.top, rect.height(), size.h, anchor.y);
     Rect {
         left,
         top,
-        right: left + size.w as i32,
-        bottom: top + size.h as i32,
+        right,
+        bottom,
     }
 }
 
@@ -122,10 +129,10 @@ pub fn pin_zoom_around(rect: Rect, picture: Size, zoom: f32, anchor: Point) -> R
 /// first rule.
 pub fn pin_windows(view: Rect, screen: Rect, margin: i32) -> (Rect, Rect) {
     let around = Rect {
-        left: view.left - margin,
-        top: view.top - margin,
-        right: view.right + margin,
-        bottom: view.bottom + margin,
+        left: view.left.saturating_sub(margin),
+        top: view.top.saturating_sub(margin),
+        right: view.right.saturating_add(margin),
+        bottom: view.bottom.saturating_add(margin),
     };
     if pin_clipped(view, screen)
         && let (Some(window), Some(chrome)) = (view.intersect(&screen), around.intersect(&screen))
@@ -155,11 +162,11 @@ pub fn pin_zoom_wheel(zoom: f32, units: i32, held: i32, min: f32, max: f32) -> (
     if zoom == 1.0 {
         // A turn the other way starts the detent again.
         let held = if held.signum() == units.signum() {
-            held + units
+            held.saturating_add(units)
         } else {
             units
         };
-        if held.abs() < PIN_DETENT_UNITS {
+        if held.unsigned_abs() < PIN_DETENT_UNITS.unsigned_abs() {
             return (1.0, held);
         }
         units = held;
@@ -169,7 +176,8 @@ pub fn pin_zoom_wheel(zoom: f32, units: i32, held: i32, min: f32, max: f32) -> (
     } else {
         PIN_ZOOM_STEP.powf(units as f32 / PIN_WHEEL_NOTCH as f32)
     };
-    let next = (zoom * factor).clamp(min, zoom_top(zoom, max));
+    let hi = zoom_top(zoom, max).max(min);
+    let next = (zoom * factor).clamp(min, hi);
     let crosses = (zoom < 1.0 && next > 1.0) || (zoom > 1.0 && next < 1.0);
     if crosses || (next - 1.0).abs() < 0.004 {
         (1.0, 0)
@@ -183,13 +191,13 @@ pub fn pin_zoom_wheel(zoom: f32, units: i32, held: i32, min: f32, max: f32) -> (
 /// opacity and the units kept now. Every unit counts, [`PIN_OPACITY_STEP`] percent a
 /// [`PIN_WHEEL_NOTCH`], within [`PIN_MIN_OPACITY`]..=100; what a limit stops is dropped.
 pub fn pin_opacity_wheel(percent: u8, units: i32, rest: i32) -> (u8, i32) {
-    let per_percent = PIN_WHEEL_NOTCH / i32::from(PIN_OPACITY_STEP);
-    let total = rest + units;
+    let per_percent = i64::from(PIN_WHEEL_NOTCH / i32::from(PIN_OPACITY_STEP));
+    let total = i64::from(rest) + i64::from(units);
     let change = total / per_percent;
-    let wanted = i32::from(percent) + change;
-    let next = wanted.clamp(i32::from(PIN_MIN_OPACITY), 100);
+    let wanted = i64::from(percent) + change;
+    let next = wanted.clamp(i64::from(PIN_MIN_OPACITY), 100);
     let rest = if next == wanted {
-        total - change * per_percent
+        (total - change * per_percent) as i32
     } else {
         0
     };
@@ -199,16 +207,32 @@ pub fn pin_opacity_wheel(percent: u8, units: i32, rest: i32) -> (u8, i32) {
 /// Where a pin dragged to `rect` goes: moved, never resized, so at least `grab` pixels of
 /// it each way stay inside `desktop` (the virtual desktop's bounds).
 pub fn pin_clamp_drag(rect: Rect, desktop: Rect, grab: i32) -> Rect {
-    let axis = |start: i32, len: i32, min: i32, max: i32| -> i32 {
-        let keep = grab.min(len).max(0);
+    if rect.is_empty() || desktop.is_empty() {
+        return rect;
+    }
+    let axis = |start: i32, len: u32, min: i32, max: i32| -> (i32, i32) {
+        let len = i64::from(len);
+        let min = i64::from(min);
+        let max = i64::from(max);
+        let keep = i64::from(grab.max(0)).min(len);
         let lo = min - (len - keep);
         let hi = max - keep;
-        if lo > hi { min } else { start.clamp(lo, hi) }
+        let new_start = if lo > hi {
+            min
+        } else {
+            i64::from(start).clamp(lo, hi)
+        };
+        let new_start = new_start.clamp(i64::from(i32::MIN), i64::from(i32::MAX) - len);
+        (new_start as i32, (new_start + len) as i32)
     };
-    let (w, h) = (rect.width() as i32, rect.height() as i32);
-    let left = axis(rect.left, w, desktop.left, desktop.right);
-    let top = axis(rect.top, h, desktop.top, desktop.bottom);
-    rect.translate(left - rect.left, top - rect.top)
+    let (left, right) = axis(rect.left, rect.width(), desktop.left, desktop.right);
+    let (top, bottom) = axis(rect.top, rect.height(), desktop.top, desktop.bottom);
+    Rect {
+        left,
+        top,
+        right,
+        bottom,
+    }
 }
 
 /// After the monitors changed: where a pin at `rect` goes, given each monitor's bounds and
@@ -216,14 +240,20 @@ pub fn pin_clamp_drag(rect: Rect, desktop: Rect, grab: i32) -> Rect {
 /// [`PIN_MIN_VISIBLE_DIP`] of it each way (or all of it, when it is smaller). Otherwise it
 /// moves, keeping its size, onto the nearest monitor, so its top-left part is visible.
 pub fn pin_keep_on_screen(rect: Rect, monitors: &[(Rect, u32)]) -> Option<Rect> {
+    if rect.is_empty() {
+        return None;
+    }
     let visible_enough = monitors.iter().any(|(bounds, scale)| {
-        let min = crate::dip_to_px(PIN_MIN_VISIBLE_DIP as f32, *scale);
+        if bounds.is_empty() {
+            return false;
+        }
+        let min = u32::try_from(crate::dip_to_px(PIN_MIN_VISIBLE_DIP as f32, *scale)).unwrap_or(0);
         rect.intersect(bounds).is_some_and(|part| {
-            part.width() as i32 >= min.min(rect.width() as i32)
-                && part.height() as i32 >= min.min(rect.height() as i32)
+            part.width() >= min.min(rect.width()).min(bounds.width())
+                && part.height() >= min.min(rect.height()).min(bounds.height())
         })
     });
-    if visible_enough || monitors.is_empty() {
+    if visible_enough {
         return None;
     }
     let corner = Point {
@@ -232,26 +262,35 @@ pub fn pin_keep_on_screen(rect: Rect, monitors: &[(Rect, u32)]) -> Option<Rect> 
     };
     let (bounds, _) = monitors
         .iter()
+        .filter(|(b, _)| !b.is_empty())
         .min_by_key(|(b, _)| distance_sq(*b, corner))?;
-    let x = rect
-        .left
-        .clamp(bounds.left, (bounds.right - 1).max(bounds.left));
-    let y = rect
-        .top
-        .clamp(bounds.top, (bounds.bottom - 1).max(bounds.top));
-    // The top-left part on the monitor: as much of the pin as fits, from its corner.
-    let x = x.min((bounds.right - rect.width() as i32).max(bounds.left));
-    let y = y.min((bounds.bottom - rect.height() as i32).max(bounds.top));
-    Some(rect.translate(x - rect.left, y - rect.top))
+    let axis = |start: i32, len: u32, min: i32, max: i32| -> (i32, i32) {
+        let len = i64::from(len);
+        let min = i64::from(min);
+        let max = i64::from(max);
+        let pos = i64::from(start)
+            .clamp(min, (max - 1).max(min))
+            .min((max - len).max(min))
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX) - len);
+        (pos as i32, (pos + len) as i32)
+    };
+    let (left, right) = axis(rect.left, rect.width(), bounds.left, bounds.right);
+    let (top, bottom) = axis(rect.top, rect.height(), bounds.top, bounds.bottom);
+    Some(Rect {
+        left,
+        top,
+        right,
+        bottom,
+    })
 }
 
 /// The squared distance from `p` to the nearest pixel of `r`.
-fn distance_sq(r: Rect, p: Point) -> i64 {
-    let gap = |v: i32, lo: i32, hi: i32| -> i64 {
+fn distance_sq(r: Rect, p: Point) -> u128 {
+    let gap = |v: i32, lo: i32, hi: i32| -> u128 {
         if v < lo {
-            i64::from(lo) - i64::from(v)
+            (i64::from(lo) - i64::from(v)) as u128
         } else if v >= hi {
-            i64::from(v) - i64::from(hi) + 1
+            (i64::from(v) - i64::from(hi) + 1) as u128
         } else {
             0
         }
@@ -498,5 +537,234 @@ mod tests {
             pin_keep_on_screen(rect(5000, 5000, 3000, 2000), &[(left, 100)]),
             Some(rect(0, 0, 3000, 2000))
         );
+    }
+
+    #[test]
+    fn pin_keep_on_screen_is_idempotent_on_small_high_dpi_screen_and_ignores_empty() {
+        let tiny = rect(0, 0, 100, 100);
+        let moved = pin_keep_on_screen(rect(500, 500, 200, 200), &[(tiny, 300)])
+            .expect("offscreen pin must move");
+        assert_eq!(moved, rect(0, 0, 200, 200));
+        assert_eq!(
+            pin_keep_on_screen(moved, &[(tiny, 300)]),
+            None,
+            "pin already covering the whole monitor must not keep moving"
+        );
+        // Empty pin returns None rather than moving forever.
+        assert_eq!(
+            pin_keep_on_screen(rect(500, 500, 0, 100), &[(tiny, 100)]),
+            None
+        );
+        // Empty monitor in slice is ignored in favor of a real monitor.
+        let empty_mon = Rect {
+            left: 500,
+            top: 500,
+            right: 500,
+            bottom: 500,
+        };
+        let valid_mon = rect(0, 0, 1920, 1080);
+        let placed = pin_keep_on_screen(
+            rect(490, 490, 100, 100),
+            &[(empty_mon, 100), (valid_mon, 100)],
+        );
+        assert_eq!(placed, None);
+        let moved_real = pin_keep_on_screen(
+            rect(2500, 2500, 100, 100),
+            &[(empty_mon, 100), (valid_mon, 100)],
+        );
+        assert_eq!(moved_real, Some(rect(1820, 980, 100, 100)));
+    }
+
+    #[test]
+    fn pin_functions_handle_near_i32_limits_without_overflow() {
+        let far_pin = Rect {
+            left: i32::MIN,
+            top: 0,
+            right: i32::MIN + 200,
+            bottom: 100,
+        };
+        let mon = rect(100, 0, 1920, 1080);
+        assert_eq!(
+            pin_keep_on_screen(far_pin, &[(mon, 100)]),
+            Some(rect(100, 0, 200, 100))
+        );
+
+        let far_left = Rect {
+            left: -1_500_000_000,
+            top: 0,
+            right: -1_499_999_700,
+            bottom: 200,
+        };
+        let far_desk = Rect {
+            left: 1_500_000_000,
+            top: 0,
+            right: 1_500_001_920,
+            bottom: 1080,
+        };
+        let clamped = pin_clamp_drag(far_left, far_desk, 24);
+        assert_eq!(clamped.size(), far_left.size());
+        assert_eq!(clamped.intersect(&far_desk).unwrap().width(), 24);
+
+        let edge_pin = Rect {
+            left: i32::MAX - 200,
+            top: 0,
+            right: i32::MAX,
+            bottom: 100,
+        };
+        let zoomed = pin_zoom_around(
+            edge_pin,
+            Size { w: 200, h: 100 },
+            2.0,
+            Point {
+                x: i32::MAX - 200,
+                y: 0,
+            },
+        );
+        assert!(!zoomed.is_empty());
+
+        let (w, c) = pin_windows(far_pin, mon, 40);
+        assert!(!w.is_empty() && !c.is_empty());
+
+        let (z, held) = pin_zoom_wheel(1.0, i32::MIN, 0, M, X);
+        assert!(z.is_finite() && (M..=X).contains(&z));
+        assert_eq!(held, 0);
+
+        let (op, rest) = pin_opacity_wheel(80, i32::MAX, 10);
+        assert_eq!((op, rest), (100, 0));
+    }
+
+    #[test]
+    fn seeded_pin_geometry_invariants_across_mixed_negative_and_tiny_screens() {
+        let seed: u64 = 0x91A0_7007_2026_1229;
+        let mut state = seed;
+        let mut next_u64 = || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        let scales = [100u32, 125, 150, 175, 200, 225, 250, 300];
+        let screens = [
+            rect(-1080, -400, 1080, 1920), // rotated left of primary
+            rect(0, -1080, 1920, 1080),    // above primary
+            rect(0, 0, 3840, 2160),        // 4K primary
+            rect(3840, 0, 80, 80),         // tiny monitor (< 48 DIP at high scale)
+        ];
+
+        for case in 0..300usize {
+            let scale = scales[case % scales.len()];
+            let pic = Size {
+                w: ((next_u64() as u32) % 3000).max(1),
+                h: ((next_u64() as u32) % 3000).max(1),
+            };
+            let mon = screens[next_u64() as usize % screens.len()];
+            let min = pin_min_zoom(pic, scale);
+            let max = pin_max_zoom(pic, mon.size());
+            assert!(
+                (PIN_MIN_ZOOM..=1.0).contains(&min),
+                "seed={seed:#x} case={case}: min={min}"
+            );
+            assert!(
+                (1.0..=PIN_MAX_ZOOM).contains(&max),
+                "seed={seed:#x} case={case}: max={max}"
+            );
+            if pic.w <= mon.width() && pic.h <= mon.height() {
+                let fitted = pin_size(pic, max);
+                assert!(
+                    fitted.w <= mon.width() && fitted.h <= mon.height(),
+                    "seed={seed:#x} case={case}: fitted {fitted:?} > monitor {:?}",
+                    mon.size()
+                );
+            }
+
+            // Zoom steps and wheel stay finite and within bounds.
+            let zoom = min + ((next_u64() % 1000) as f32 / 1000.0) * (max - min);
+            let notches = (next_u64() as i32 % 41) - 20;
+            let z_step = pin_zoom_step(zoom, notches, min, max);
+            assert!(
+                z_step.is_finite() && (min..=max.max(zoom)).contains(&z_step),
+                "seed={seed:#x} case={case}: z_step={z_step}"
+            );
+            let units = (next_u64() as i32 % 1200) - 600;
+            let held = (next_u64() as i32 % 120) - 60;
+            let (z_wheel, _) = pin_zoom_wheel(zoom, units, held, min, max);
+            assert!(
+                z_wheel.is_finite() && (min..=max.max(zoom)).contains(&z_wheel),
+                "seed={seed:#x} case={case}: z_wheel={z_wheel}"
+            );
+
+            // Opacity wheel stays within PIN_MIN_OPACITY..=100.
+            let pct = PIN_MIN_OPACITY + (next_u64() as u8 % (101 - PIN_MIN_OPACITY));
+            let (next_op, next_rest) = pin_opacity_wheel(pct, units, held);
+            assert!(
+                (PIN_MIN_OPACITY..=100).contains(&next_op),
+                "seed={seed:#x} case={case}: next_op={next_op}"
+            );
+            assert!(
+                next_rest.abs() < PIN_WHEEL_NOTCH / i32::from(PIN_OPACITY_STEP),
+                "seed={seed:#x} case={case}: next_rest={next_rest}"
+            );
+
+            // pin_zoom_around keeps size and anchor stability within 1 px.
+            let start_rect = rect(
+                -4000 + (next_u64() as i32).rem_euclid(8000),
+                -4000 + (next_u64() as i32).rem_euclid(8000),
+                pic.w as i32,
+                pic.h as i32,
+            );
+            let anchor = Point {
+                x: start_rect.left + (next_u64() as i32).rem_euclid(pic.w as i32),
+                y: start_rect.top + (next_u64() as i32).rem_euclid(pic.h as i32),
+            };
+            let zoomed = pin_zoom_around(start_rect, pic, z_step, anchor);
+            assert_eq!(zoomed.size(), pin_size(pic, z_step));
+
+            // pin_clamp_drag preserves size, keeps grab pixels on desktop, and is idempotent.
+            let grab = crate::dip_to_px(PIN_GRAB_DIP as f32, scale);
+            let clamped = pin_clamp_drag(start_rect, mon, grab);
+            assert_eq!(
+                clamped.size(),
+                start_rect.size(),
+                "seed={seed:#x} case={case}: clamp resized"
+            );
+            assert_eq!(
+                pin_clamp_drag(clamped, mon, grab),
+                clamped,
+                "seed={seed:#x} case={case}: clamp not idempotent"
+            );
+            let vis = clamped
+                .intersect(&mon)
+                .expect("clamped pin must intersect non-empty desktop");
+            let want_w = (grab.max(0) as u32)
+                .min(start_rect.width())
+                .min(mon.width());
+            let want_h = (grab.max(0) as u32)
+                .min(start_rect.height())
+                .min(mon.height());
+            assert!(
+                vis.width() >= want_w && vis.height() >= want_h,
+                "seed={seed:#x} case={case}: vis={vis:?} want=({want_w},{want_h})"
+            );
+
+            // pin_keep_on_screen preserves size and is idempotent across mixed scales & tiny screens.
+            let mons: Vec<(Rect, u32)> = screens
+                .iter()
+                .enumerate()
+                .map(|(i, &b)| (b, scales[(case + i) % scales.len()]))
+                .collect();
+            if let Some(moved) = pin_keep_on_screen(start_rect, &mons) {
+                assert_eq!(
+                    moved.size(),
+                    start_rect.size(),
+                    "seed={seed:#x} case={case}: keep_on_screen resized"
+                );
+                assert_eq!(
+                    pin_keep_on_screen(moved, &mons),
+                    None,
+                    "seed={seed:#x} case={case}: keep_on_screen not idempotent for {moved:?}"
+                );
+            }
+        }
     }
 }

@@ -91,6 +91,9 @@ pub fn session_id() -> Option<u32> {
 /// The first call makes or opens the namespace (a few system calls); later calls only
 /// format the name.
 pub fn private(name: &str) -> Option<String> {
+    if name.is_empty() || name.contains(['\\', '\0']) {
+        return None;
+    }
     namespace()?;
     let session = session_id()?;
     Some(format!("{ALIAS}\\{name}-{session}"))
@@ -415,11 +418,22 @@ fn low_token(primary: bool) -> windows::core::Result<OwnedHandle> {
 pub fn with_low_integrity<R>(f: impl FnOnce() -> R) -> windows::core::Result<R> {
     use windows::Win32::Security::RevertToSelf;
     use windows::Win32::System::Threading::SetThreadToken;
+    struct RevertGuard(bool);
+    impl Drop for RevertGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: ends the thread impersonation started before this guard was armed.
+                let _ = unsafe { RevertToSelf() };
+            }
+        }
+    }
     let low = low_token(false)?;
     // SAFETY: `low` is an impersonation token of this process's user; it goes on this
-    // thread only, and comes off below.
+    // thread only, and comes off below (or on drop if `f` unwinds).
     unsafe { SetThreadToken(None, Some(raw(&low))) }?;
+    let mut guard = RevertGuard(true);
     let r = f();
+    guard.0 = false;
     // SAFETY: plain call; ends the impersonation started above.
     unsafe { RevertToSelf() }?;
     Ok(r)
@@ -665,5 +679,159 @@ mod tests {
         assert_eq!(command_level(0x3000), MEDIUM);
         assert_eq!(command_level(MEDIUM), MEDIUM);
         assert_eq!(command_level(0x1000), 0x1000);
+    }
+
+    #[test]
+    fn private_rejects_empty_backslash_and_embedded_nul_names() {
+        for bad in ["", "a\\b", "\\lead", "trail\\", "foo\0bar", "\0"] {
+            assert_eq!(
+                private(bad),
+                None,
+                "invalid kernel object name {bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn with_low_integrity_reverts_thread_token_even_on_panic() {
+        use windows::Win32::Foundation::ERROR_NO_TOKEN;
+        use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
+        // Run on a dedicated thread so a failure cannot taint the test runner thread.
+        let after_err = std::thread::spawn(|| {
+            let panicked = std::panic::catch_unwind(|| {
+                let _ = with_low_integrity(|| -> () {
+                    let mut tok = HANDLE::default();
+                    // SAFETY: pseudo-handle of this thread; `tok` is a live local owned below.
+                    unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut tok) }
+                        .expect("thread must be impersonating inside with_low_integrity");
+                    // SAFETY: OpenThreadToken succeeded; nothing else owns the handle.
+                    let tok = unsafe { OwnedHandle::from_raw_handle(tok.0) };
+                    assert_eq!(token_integrity(raw(&tok)).unwrap(), 0x1000);
+                    panic!("deliberate panic under low integrity");
+                });
+            });
+            assert!(panicked.is_err());
+            let mut tok = HANDLE::default();
+            // SAFETY: pseudo-handle of this thread; `tok` is a live local.
+            let res = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut tok) };
+            if res.is_ok() {
+                // SAFETY: OpenThreadToken succeeded; close before reporting failure.
+                let _ = unsafe { OwnedHandle::from_raw_handle(tok.0) };
+            }
+            res.err().map(|e| e.code())
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            after_err,
+            Some(ERROR_NO_TOKEN.to_hresult()),
+            "thread stayed impersonating Low integrity after closure panicked"
+        );
+    }
+
+    #[test]
+    fn seeded_names_command_level_and_wide_invariants() {
+        let seed: u64 = 0x4A3E_5090_2026_1229;
+        let mut state = seed;
+        let mut next_u64 = || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        let session = session_id().expect("current session id");
+        // Valid names including ASCII, Unicode, emoji, joined sequences, and RTL text.
+        let valid_samples = [
+            "snip-core",
+            "snip-ui",
+            "café-🚀",
+            "family-👨‍👩‍👧‍👦",
+            "مرحبا-1",
+            "שלום",
+            "dots...and spaces ",
+        ];
+        for sample in valid_samples {
+            let full = private(sample)
+                .unwrap_or_else(|| panic!("seed={seed:#x}: valid name {sample:?} should succeed"));
+            assert_eq!(full, format!("Facet\\{sample}-{session}"));
+            let w = wide(&full);
+            assert_eq!(w.last(), Some(&0));
+            assert_eq!(String::from_utf16(&w[..w.len() - 1]).unwrap(), full);
+        }
+
+        // Seeded valid and invalid names + command_level algebraic properties.
+        let alphabet: &[char] = &[
+            'a', 'Z', '0', '-', '_', '.', ' ', 'é', '中', '🔥', '\u{200D}', 'א',
+        ];
+        for case in 0..256 {
+            let own = match case {
+                0 => 0,
+                1 => 0x1000,
+                2 => MEDIUM - 1,
+                3 => MEDIUM,
+                4 => MEDIUM + 1,
+                5 => 0x3000,
+                6 => u32::MAX,
+                _ => next_u64() as u32,
+            };
+            let lvl = command_level(own);
+            assert!(
+                lvl <= own,
+                "seed={seed:#x} case={case}: lvl {lvl} > own {own}"
+            );
+            assert!(
+                lvl <= MEDIUM,
+                "seed={seed:#x} case={case}: lvl {lvl} > MEDIUM"
+            );
+            assert_eq!(
+                command_level(lvl),
+                lvl,
+                "seed={seed:#x} case={case}: command_level not idempotent"
+            );
+            let other = next_u64() as u32;
+            if own <= other {
+                assert!(
+                    command_level(own) <= command_level(other),
+                    "seed={seed:#x} case={case}: command_level not monotonic"
+                );
+            }
+
+            let len = (next_u64() as usize % 24) + 1;
+            let mut s = String::new();
+            for _ in 0..len {
+                s.push(alphabet[next_u64() as usize % alphabet.len()]);
+            }
+            let got = private(&s).unwrap_or_else(|| {
+                panic!("seed={seed:#x} case={case}: valid generated name {s:?} failed")
+            });
+            assert_eq!(got, format!("Facet\\{s}-{session}"));
+            let w = wide(&s);
+            assert_eq!(w.last(), Some(&0));
+            assert_eq!(String::from_utf16(&w[..w.len() - 1]).unwrap(), s);
+
+            // Injecting '\\' or '\0' anywhere must reject the name.
+            let bad = if case % 2 == 0 {
+                format!("{s}\\tail")
+            } else {
+                format!("{s}\0tail")
+            };
+            assert_eq!(
+                private(&bad),
+                None,
+                "seed={seed:#x} case={case}: bad name {bad:?} must be None"
+            );
+        }
+
+        // High unused PIDs never pass process_takes_commands.
+        for case in 0..32 {
+            let pid = 0x7FFF_0000u32.wrapping_add((next_u64() as u32) & 0xFFFC);
+            assert!(
+                !process_takes_commands(pid),
+                "seed={seed:#x} case={case}: bogus pid {pid} accepted"
+            );
+        }
     }
 }
