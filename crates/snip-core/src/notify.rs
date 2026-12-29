@@ -368,6 +368,8 @@ impl Decode {
 /// A capture a click on its notification can still open.
 pub(crate) struct Kept {
     pub(crate) id: u64,
+    /// Where to warn if Windows returns a failed save and no card can show.
+    pub(crate) warning_area: Option<snip_geometry::Rect>,
     picture: Picture,
     /// The file it was saved to, once it was.
     pub(crate) saved: Option<PathBuf>,
@@ -388,6 +390,7 @@ impl Kept {
     ) -> Kept {
         Kept {
             id,
+            warning_area: None,
             picture: Picture::Whole(picture),
             saved,
             corner_card,
@@ -485,9 +488,7 @@ impl KeptCaptures {
     /// and lets the older ones' whole pictures go ([`Kept::let_go`]); returns the number of
     /// the capture that had to go to make room.
     pub(crate) fn keep(&mut self, mut k: Kept) -> Option<u64> {
-        if let Some(i) = self.0.iter().position(|e| e.id == k.id)
-            && let Some(old) = self.0.remove(i)
-        {
+        if let Some(old) = self.take(k.id) {
             k.saved = k.saved.or(old.saved);
         }
         for older in &mut self.0 {
@@ -507,6 +508,12 @@ impl KeptCaptures {
 
     pub(crate) fn get_mut(&mut self, id: u64) -> Option<&mut Kept> {
         self.0.iter_mut().find(|e| e.id == id)
+    }
+
+    /// A replacement or a returned error notice takes back its capture.
+    pub(crate) fn take(&mut self, id: u64) -> Option<Kept> {
+        let i = self.0.iter().position(|e| e.id == id)?;
+        self.0.remove(i)
     }
 
     /// Compresses or switches every kept capture's raw bitmap to its saved PNG file while
