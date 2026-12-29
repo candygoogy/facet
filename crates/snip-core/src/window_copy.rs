@@ -15,7 +15,6 @@
 use std::time::{Duration, Instant};
 
 use snip_geometry::{Layout, Rect};
-use snip_render::{ToastKind, ToastSays};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
@@ -28,23 +27,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// How long after the key a clipboard update still counts as Windows' copy.
 pub(crate) const WINDOW_COPY_WAIT: Duration = Duration::from_secs(1);
 
-/// What the top-centre toast says when Facet's own Alt+PrtScn copied and auto-saved the
-/// active window. Without auto-save, [`ToastSays::WindowCopied`] ("Window copied to
-/// clipboard") is used.
-pub(crate) const WINDOW_COPIED_SAVED: &str = "Window copied and saved";
-
 /// What the top-centre toast says when Alt+PrtScn was taken by Facet but the window vanished,
 /// became unusable or could not be captured.
 pub(crate) const WINDOW_CAPTURE_FAILED: &str = "Couldn\u{2019}t capture the active window";
-
-/// What the top-centre toast says for Facet's own Alt+PrtScn capture.
-pub(crate) fn window_toast(saved: bool) -> ToastSays {
-    if saved {
-        ToastSays::Say(ToastKind::Done, WINDOW_COPIED_SAVED)
-    } else {
-        ToastSays::WindowCopied
-    }
-}
 
 /// True for the shell's desktop window classes (`Progman`, `WorkerW`), which span the whole
 /// virtual screen and are not a usable active window for Facet's window capture.
@@ -355,12 +340,9 @@ mod tests {
         assert!(!is_desktop_class("Shell_TrayWnd"));
         assert!(!is_desktop_class("Notepad"));
 
-        assert_eq!(window_toast(false), ToastSays::WindowCopied);
-        assert_eq!(window_toast(false).text(), "Window copied to clipboard");
         assert_eq!(
-            window_toast(true),
-            ToastSays::Say(ToastKind::Done, WINDOW_COPIED_SAVED)
+            snip_render::ToastSays::WindowCopied.text(),
+            "Window copied to clipboard"
         );
-        assert_eq!(window_toast(true).text(), "Window copied and saved");
     }
 }

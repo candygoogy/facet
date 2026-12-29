@@ -536,9 +536,8 @@ enum Event {
     /// A binding fired; with the moment the keyboard hook's callback saw its key, when it
     /// came through the hook ([`HookEvent::Trigger`]).
     Trigger(Trigger, Option<Instant>),
-    /// Alt+PrtScn taken by Facet: the foreground window at key-down (`0` if none recorded)
-    /// and when the keyboard hook saw the key ([`HookEvent::WindowCapture`]).
-    WindowCapture(isize, Instant),
+    /// An instant copy with the clipboard ticket and time from key-down.
+    InstantCapture(InstantRequest, Instant),
     /// A key for an overlay open without the focus, from the keyboard hook.
     OverlayKey(OverlayKey),
     /// The open overlay's activation changed (`Unfocused` <-> `Focused`, e.g. cursor-trap
@@ -871,16 +870,23 @@ impl AppHandle {
     }
 }
 
-/// The keyboard hook's `on_event`: it runs inside the hook's callback, on the hook thread,
-/// so it only hands each event to the UI thread ([`Mailbox::send`]: a channel send and a
-/// `PostMessageW`, neither of which waits for the UI thread) and returns.
+/// The hook posts to the UI thread without waiting for it. Instant copies also
+/// read the sequence number here, without opening or locking the clipboard.
 fn hook_sink(mb: Mailbox) -> impl Fn(HookEvent) + Send + 'static {
-    move |e| match e {
-        HookEvent::Trigger(t, seen) => mb.send(Event::Trigger(t, Some(seen))),
-        HookEvent::WindowCapture(hwnd, seen) => mb.send(Event::WindowCapture(hwnd, seen)),
-        HookEvent::Key(k) => mb.send(Event::OverlayKey(k)),
-        HookEvent::Prefix(held) => mb.send(Event::Prefix(held)),
-        HookEvent::WindowCopy(seen) => mb.send(Event::WindowCopy(seen)),
+    move |e| mb.send(hook_event(e, snip_output::clipboard_number))
+}
+
+fn hook_event(e: HookEvent, sequence: impl FnOnce() -> u32) -> Event {
+    let instant =
+        |window, seen| Event::InstantCapture(InstantRequest::new(window, sequence()), seen);
+    match e {
+        HookEvent::WindowCapture(hwnd, seen) => instant(Some(hwnd), seen),
+        HookEvent::Trigger(Trigger::FullScreenNow, seen) => instant(None, seen),
+        HookEvent::Trigger(Trigger::WindowNow, seen) => instant(Some(0), seen),
+        HookEvent::Trigger(t, seen) => Event::Trigger(t, Some(seen)),
+        HookEvent::Key(k) => Event::OverlayKey(k),
+        HookEvent::Prefix(held) => Event::Prefix(held),
+        HookEvent::WindowCopy(seen) => Event::WindowCopy(seen),
     }
 }
 
@@ -2014,13 +2020,8 @@ pub(crate) fn run_token() -> u64 {
 enum Start {
     /// The overlay opens, in this mode or else the remembered one.
     Overlay(Option<ModeName>),
-    /// The whole virtual screen at once, with no overlay, as Windows' own PrtScn: plain
-    /// PrtScn with `print_screen_full_screen` on ([`Trigger::FullScreenNow`]).
-    FullScreenNow,
-    /// The active window at once, with no overlay: Alt+PrtScn with `take_window_key` on
-    /// ([`Trigger::WindowNow`]), carrying the foreground HWND captured at key-down (`0` to
-    /// query the current foreground window).
-    WindowNow(isize),
+    /// PrtScn or Alt+PrtScn, with no overlay.
+    Instant(InstantRequest),
     /// The Text extractor's overlay: a rectangle whose text is recognised,
     /// [`Trigger::TextExtractor`]. Never an instant capture: the picture is not delivered.
     TextExtractor,
@@ -2235,6 +2236,39 @@ fn link_mode(named: Option<ModeName>, remembered: Option<ModeName>, saved: ModeN
     }
 }
 
+/// One request through both freeze attempts, even if the window moves.
+/// None takes the whole screen. Some(0) queries the foreground window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InstantRequest {
+    window: Option<isize>,
+    ticket: snip_output::ClipTicket,
+}
+
+impl InstantRequest {
+    fn new(window: Option<isize>, sequence: u32) -> Self {
+        Self {
+            window,
+            ticket: snip_output::ClipTicket::at_sequence(sequence),
+        }
+    }
+
+    fn kind(self) -> InstantKind {
+        if self.window.is_some() {
+            InstantKind::Window
+        } else {
+            InstantKind::FullScreen
+        }
+    }
+
+    fn trigger(self) -> Trigger {
+        if self.window.is_some() {
+            Trigger::WindowNow
+        } else {
+            Trigger::FullScreenNow
+        }
+    }
+}
+
 /// Which kind of instant (no-overlay) capture is being delivered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InstantKind {
@@ -2249,7 +2283,7 @@ enum InstantKind {
 fn screenshot_pointer(start: Start, screenshots: &Screenshots) -> bool {
     screenshots.pointer
         && match start {
-            Start::Overlay(_) | Start::FullScreenNow | Start::WindowNow(_) => true,
+            Start::Overlay(_) | Start::Instant(_) => true,
             Start::Record(_) => !screenshots.unified_overlay,
             Start::TextExtractor | Start::ColorPicker => false,
         }
@@ -2261,12 +2295,14 @@ fn screenshot_pointer(start: Start, screenshots: &Screenshots) -> bool {
 /// `layout` (gaps between monitors come out transparent); Alt+PrtScn with `take_window_key`
 /// on takes `window_frame` cut to the monitors of `layout`.
 fn instant_region(start: Start, layout: &Layout, window_frame: Option<Rect>) -> Option<Rect> {
-    match start {
-        Start::FullScreenNow => Some(layout.virtual_bounds()),
-        Start::WindowNow(_) => {
+    let Start::Instant(request) = start else {
+        return None;
+    };
+    match request.window {
+        None => Some(layout.virtual_bounds()),
+        Some(_) => {
             window_frame.and_then(|frame| crate::window_copy::clip_window_to_screens(frame, layout))
         }
-        Start::Overlay(_) | Start::TextExtractor | Start::ColorPicker | Start::Record(_) => None,
     }
 }
 
@@ -2440,9 +2476,19 @@ impl Delivery {
     }
 }
 
+/// An instant save can outlive its preview. Track only the capture and where
+/// to warn, without keeping the picture alive after the worker finishes.
+struct InstantSave {
+    id: u64,
+    area: Rect,
+    failed: bool,
+}
+
 /// What the last capture still shows once the copy has answered ([`next_show`]).
 #[derive(Default)]
 struct Waiting {
+    /// Outstanding instant saves and failures no card has shown yet.
+    instant_saves: Vec<InstantSave>,
     /// Attempt that produced the picture, distinct from its delivery id.
     picture_attempt: Option<u64>,
     /// The toast, for a capture with these bounds, and what it says. Set when the picture
@@ -2456,6 +2502,62 @@ struct Waiting {
 }
 
 impl Waiting {
+    fn track_instant_save(&mut self, last: &LastCapture, area: Rect) {
+        self.instant_saves.push(InstantSave {
+            id: last.id,
+            area,
+            // No destination or the worker could not take the job.
+            failed: last.save_failed.is_some(),
+        });
+    }
+
+    fn instant_saved(&mut self, capture: u64, outcome: &SaveOutcome) {
+        let Some(i) = self
+            .instant_saves
+            .iter()
+            .position(|save| save.id == capture)
+        else {
+            return;
+        };
+        match outcome {
+            SaveOutcome::Saved(_) => {
+                self.instant_saves.remove(i);
+            }
+            SaveOutcome::NeedsOtherFolder { .. } => self.instant_saves[i].failed = true,
+        }
+    }
+
+    /// A card or notification offering Save elsewhere already warned the user.
+    fn card_result(&mut self, last: Option<&LastCapture>, shown: bool) {
+        if shown
+            && let Some(last) = last
+            && last.save_failed.is_some()
+        {
+            self.instant_saves.retain(|save| save.id != last.id);
+        }
+    }
+
+    /// The copy gets its usual turn. Give a card the chance to offer Save
+    /// elsewhere, then show any missed warning when it can stay on screen.
+    fn toast_ready(&self, open: bool) -> bool {
+        self.toast.is_some()
+            || (!open && !self.card && self.instant_saves.iter().any(|save| save.failed))
+    }
+
+    fn take_toast(&mut self) -> Option<(Rect, ToastSays)> {
+        self.toast.take().or_else(|| {
+            let i = self.instant_saves.iter().position(|save| save.failed)?;
+            let save = self.instant_saves.remove(i);
+            Some((
+                save.area,
+                ToastSays::Say(
+                    snip_render::ToastKind::Problem,
+                    crate::editor_window::SAVE_FAILED,
+                ),
+            ))
+        })
+    }
+
     /// Accept a picture's answer even when a newer picker or extractor
     /// has already started its own fade.
     fn answer_picture(
@@ -2594,6 +2696,23 @@ enum CaptureOutput {
     Image,
     PngFile,
     SaveAs,
+}
+
+fn capture_toast(
+    instant: Option<InstantKind>,
+    output: CaptureOutput,
+    plan: &FilePlan,
+) -> ToastSays {
+    match instant {
+        _ if output == CaptureOutput::PngFile => ToastSays::Say(
+            snip_render::ToastKind::Done,
+            snip_render::TOAST_TEXT_PNG_FILE,
+        ),
+        // An instant copy can finish before its automatic save has even started.
+        Some(InstantKind::Window) => ToastSays::WindowCopied,
+        Some(InstantKind::FullScreen) => ToastSays::Copied,
+        None => ToastSays::screenshot(matches!(plan, FilePlan::AutoInto(_))),
+    }
 }
 
 /// A confirmed capture whose picture is still on its way back from the graphics card.
@@ -2984,7 +3103,8 @@ pub struct App {
     newest_clip: u64,
     captures_started: u64,
     last_ignored_trigger: Option<Instant>,
-    delay_pending: bool,
+    /// The hook must leave Alt+PrtScn to Windows while this delay runs.
+    delay_pending: Arc<AtomicBool>,
     /// Dropped, it ends the waiting delay's thread before its time ([`App::cancel_delay`]).
     delay_cancel: Option<Sender<()>>,
     /// The number of the delay started last.
@@ -3070,7 +3190,7 @@ pub struct App {
     /// The next [`App::deliver`] is an instant capture with no overlay (PrtScn or
     /// Alt+PrtScn): a toast and a card still showing stay for the new ones to take their
     /// places. Set just before it.
-    instant_delivery: Option<InstantKind>,
+    instant_delivery: Option<InstantRequest>,
     /// A wake message ([`Mailbox::waker`]) was handled on this turn of [`App::run`]: what it
     /// woke the loop for may be done, so the loop looks again instead of waiting.
     woken: bool,
@@ -3362,7 +3482,7 @@ impl App {
             newest_clip: 0,
             captures_started: 0,
             last_ignored_trigger: None,
-            delay_pending: false,
+            delay_pending: Arc::default(),
             delay_cancel: None,
             delay_id: 0,
             locked: None,
@@ -3585,10 +3705,15 @@ impl App {
                 self.drop_warm(DropReason::Unused);
             }
             Trigger::Screenshot => self.capture(Start::Overlay(None)),
-            Trigger::FullScreenNow => self.capture(Start::FullScreenNow),
-            Trigger::WindowNow => {
-                self.window_copy.disarm();
-                self.capture(Start::WindowNow(0));
+            Trigger::FullScreenNow | Trigger::WindowNow => {
+                let window = (t == Trigger::WindowNow).then_some(0);
+                if window.is_some() {
+                    self.window_copy.disarm();
+                }
+                self.capture(Start::Instant(InstantRequest::new(
+                    window,
+                    snip_output::clipboard_number(),
+                )));
             }
             Trigger::TextExtractor => self.capture(Start::TextExtractor),
             Trigger::ColorPicker => self.capture(Start::ColorPicker),
@@ -4013,7 +4138,7 @@ impl App {
     pub(crate) fn request_screenshot(&mut self, mode: Option<ModeName>, delay: Option<u8>) {
         match delay {
             Some(seconds) if !self.busy() => {
-                self.delay_pending = true;
+                self.delay_pending.store(true, Ordering::Release);
                 self.delay_id += 1;
                 let id = self.delay_id;
                 let mb = self.mailbox.clone();
@@ -4516,7 +4641,7 @@ impl App {
             .as_ref()
             .is_some_and(|o| o.is_open() || o.exit_needs_frames());
         next_show(
-            self.waiting.toast.is_some(),
+            self.waiting.toast_ready(self.toast.is_some()),
             self.waiting.card,
             // The clipboard may answer before the picture is in ([`ClipFeed`]).
             self.stage.holds_windows() || self.reading.is_some(),
@@ -4543,7 +4668,7 @@ impl App {
         match next {
             Some(Show::Toast) => {
                 let mut staged = false;
-                if let Some((area, says)) = self.waiting.toast.take() {
+                if let Some((area, says)) = self.waiting.take_toast() {
                     match self.take_staged_toast(area, says) {
                         Some(s) => {
                             self.toast = Some(s.show());
@@ -4583,6 +4708,7 @@ impl App {
     fn show_waiting_card(&mut self, at: Option<f64>, started: Instant) {
         self.waiting.card = false;
         let shown = self.show_card();
+        self.waiting.card_result(self.last.as_ref(), shown);
         if let (Some(d), Some(at)) = (self.waiting.timing.as_mut(), at) {
             d.card = shown.then(|| (at, ms_since(started)));
         }
@@ -4622,13 +4748,7 @@ impl App {
         if self.waiting.staged.is_some()
             || !matches!(
                 says,
-                ToastSays::Copied
-                    | ToastSays::CopiedAndSaved
-                    | ToastSays::WindowCopied
-                    | ToastSays::Say(
-                        snip_render::ToastKind::Done,
-                        crate::window_copy::WINDOW_COPIED_SAVED
-                    )
+                ToastSays::Copied | ToastSays::CopiedAndSaved | ToastSays::WindowCopied
             )
             || busy
             || !self.stage.holds_windows()
@@ -4869,7 +4989,7 @@ impl App {
     fn renderer_in_use(&self) -> bool {
         // The overlay covers its lens; `reading`, the stage and `waiting` cover a picture
         // read back from the renderer's device and its copy, before the toast and card show.
-        self.delay_pending
+        self.delay_pending()
             || self.reading.is_some()
             || !self.pin_flattens.is_empty()
             || self.stage.holds_windows()
@@ -5504,7 +5624,7 @@ impl App {
             Event::Video(e) => self.on_video_event(e),
             Event::Prefix(held) => self.on_prefix(held),
             Event::WindowCopy(seen) => self.on_window_copy(seen),
-            Event::WindowCapture(hwnd, seen) => self.on_window_capture(hwnd, seen),
+            Event::InstantCapture(request, seen) => self.on_instant_capture(request, seen),
             Event::ClipboardChanged => self.on_clipboard_changed(),
             // Closed as Esc closes it; `drain` then takes the result, which turns the hook's
             // key routing off, and dropping the session puts the priorities back. Sessions
@@ -5522,7 +5642,7 @@ impl App {
                 }
                 // The user left: the capture would start at a moment nobody chose, over
                 // whatever is there after the return. A monitor change alone is no leaving.
-                if self.delay_pending
+                if self.delay_pending()
                     && matches!(
                         reason,
                         CloseReason::SessionLocked
@@ -5581,7 +5701,7 @@ impl App {
             }
             Event::SettingsRetry => self.reload_settings(),
             // Cancelled when its time was already up.
-            Event::DelayOver(_, id) if !self.delay_pending || id != self.delay_id => {}
+            Event::DelayOver(_, id) if !self.delay_pending() || id != self.delay_id => {}
             Event::DelayOver(mode, _) => {
                 self.cancel_delay();
                 self.trigger_at = Some(Instant::now());
@@ -5665,10 +5785,14 @@ impl App {
         true
     }
 
+    fn delay_pending(&self) -> bool {
+        self.delay_pending.load(Ordering::Acquire)
+    }
+
     /// A capture is under way: the overlay is open or a delayed capture waits. A command
     /// line's capture works while paused; a key's does not (see `on_trigger`).
     fn busy(&self) -> bool {
-        self.delay_pending || self.capture_open()
+        self.delay_pending() || self.capture_open()
     }
 
     fn capture_open(&self) -> bool {
@@ -5830,7 +5954,7 @@ impl App {
 
     /// No delayed capture waits any more.
     fn cancel_delay(&mut self) {
-        self.delay_pending = false;
+        self.delay_pending.store(false, Ordering::Release);
         self.delay_cancel = None;
     }
 
@@ -6374,15 +6498,14 @@ impl App {
         if self.busy() {
             let action = match start {
                 Start::Overlay(_) => Trigger::Screenshot,
-                Start::FullScreenNow => Trigger::FullScreenNow,
-                Start::WindowNow(_) => Trigger::WindowNow,
+                Start::Instant(request) => request.trigger(),
                 Start::Record(_) => Trigger::Record,
                 Start::TextExtractor => Trigger::TextExtractor,
                 Start::ColorPicker => Trigger::ColorPicker,
             };
             self.ignored_trigger(
                 action,
-                if self.delay_pending {
+                if self.delay_pending() {
                     "delayed"
                 } else {
                     "busy"
@@ -6537,7 +6660,11 @@ impl App {
             Some(spare) => Some(spare.attach(warm)),
             None => warm,
         };
-        let (mut frozen, window_frame) = if let Start::WindowNow(hwnd) = start {
+        let (mut frozen, window_frame) = if let Start::Instant(InstantRequest {
+            window: Some(hwnd),
+            ..
+        }) = start
+        {
             let mut warm = warm;
             let result = freeze_window(hwnd, self.active_window_frame, |frame| {
                 let mut frozen =
@@ -6612,9 +6739,11 @@ impl App {
             ),
             None => (String::new(), false, false, false, false),
         };
-        if let Some(region) = instant_region(start, frozen.layout(), window_frame) {
-            match start {
-                Start::WindowNow(_) => info!(
+        if let Start::Instant(request) = start
+            && let Some(region) = instant_region(start, frozen.layout(), window_frame)
+        {
+            match request.window {
+                Some(_) => info!(
                     hook_ms,
                     frozen_ms,
                     before_freeze_ms,
@@ -6622,7 +6751,7 @@ impl App {
                     warm_sessions,
                     "capture: Alt+PrtScn; the active window at once"
                 ),
-                _ => info!(
+                None => info!(
                     hook_ms,
                     frozen_ms,
                     before_freeze_ms,
@@ -6636,10 +6765,7 @@ impl App {
                 settle_instant(&mut frozen, region);
             }
             log_freeze_notes(&frozen);
-            self.instant_delivery = Some(match start {
-                Start::WindowNow(_) => InstantKind::Window,
-                _ => InstantKind::FullScreen,
-            });
+            self.instant_delivery = Some(request);
             self.deliver(
                 Region::Rect(region),
                 None,
@@ -6653,7 +6779,7 @@ impl App {
                 false,
             );
             return;
-        } else if matches!(start, Start::WindowNow(_)) {
+        } else if matches!(start, Start::Instant(_)) {
             warn!("capture: active window lies outside all screens");
             self.show_toast(
                 frozen.layout().virtual_bounds(),
@@ -7211,10 +7337,12 @@ impl App {
     ) {
         let confirmed = Instant::now();
         let save_as = output == CaptureOutput::SaveAs;
-        let ticket = snip_output::ClipTicket::now();
         // Taken first: a return below must not leave them set for the next capture.
         let pin = self.pin_delivery.take();
-        let instant = self.instant_delivery.take();
+        let (instant, ticket) = match self.instant_delivery.take() {
+            Some(request) => (Some(request.kind()), request.ticket),
+            None => (None, snip_output::ClipTicket::now()),
+        };
         // A fast confirmation can beat the worker. Wait only where the
         // pointer-free pixels can still change this screenshot.
         if frozen.clean_pending() {
@@ -7652,16 +7780,7 @@ impl App {
         let auto_save = matches!(plan, FilePlan::AutoInto(_) | FilePlan::Cannot(_));
         // The toast shows once the copy has answered, over the overlay's exit fade if it
         // still runs (`show_waiting`); `on_copied` drops it if it is not wanted.
-        let toast = match r.instant {
-            _ if r.output == CaptureOutput::PngFile => ToastSays::Say(
-                snip_render::ToastKind::Done,
-                snip_render::TOAST_TEXT_PNG_FILE,
-            ),
-            Some(InstantKind::Window) => {
-                crate::window_copy::window_toast(matches!(plan, FilePlan::AutoInto(_)))
-            }
-            _ => ToastSays::screenshot(matches!(plan, FilePlan::AutoInto(_))),
-        };
+        let toast = capture_toast(r.instant, r.output, &plan);
         self.waiting.toast = Some((r.bounds, toast));
         // The reply can already be in the queue after the exit work. Prepare the hidden
         // toast before draining it, as show_waiting does while a later reply is on its way.
@@ -7705,6 +7824,12 @@ impl App {
                     last.save_failed = Some((SaveFailure::FolderMissing, reason));
                 }
             }
+        }
+        if r.instant.is_some()
+            && auto_save
+            && let Some(last) = &self.last
+        {
+            self.waiting.track_instant_save(last, r.bounds);
         }
         if answered.is_some() && self.closed.iter().any(|c| c.id == id) {
             self.waiting.toast = self.closed_done(id);
@@ -7957,6 +8082,8 @@ impl App {
             self.on_pin_saved(capture, outcome);
             return;
         }
+        // A second picture may already have replaced last.
+        self.waiting.instant_saved(capture, &outcome);
         if let Some(c) = self.closed.iter_mut().find(|c| c.id == capture) {
             (c.saving, c.saved) = (false, matches!(outcome, SaveOutcome::Saved(_)));
         }
@@ -8242,7 +8369,7 @@ impl App {
     }
 
     /// Shows the "copied" toast on the monitor that holds most of `area`, saying `says`
-    /// ("saved" too when an auto-save is under way). One still showing gives it its place
+    /// as soon as the copy has answered. One still showing gives it its place
     /// (no second entrance; [`Toast::show`]); a capture that opens the overlay drops it at
     /// once before this (`capture`, `clear_for_menu_capture`).
     fn show_toast(&mut self, area: Rect, says: ToastSays) {
@@ -8268,21 +8395,22 @@ impl App {
         }
     }
 
-    /// Alt+PrtScn taken by Facet at `seen`, with the foreground window handle `hwnd` read
-    /// when the key went down. Disarms any pending Windows window-copy toast so Facet's own
-    /// copy never triggers the old toast path.
-    fn on_window_capture(&mut self, hwnd: isize, seen: Instant) {
+    /// The hook saw the instant capture at `seen`. Only a window capture
+    /// disarms the watch for Windows' own Alt+PrtScn.
+    fn on_instant_capture(&mut self, request: InstantRequest, seen: Instant) {
         let now = Instant::now();
         self.trigger_at = Some(now);
         self.hook_ms = Some(snip_capture::ms(now.saturating_duration_since(seen)));
         self.last_hook_trigger = Some(seen);
         if self.paused {
-            self.ignored_trigger(Trigger::WindowNow, "paused");
+            self.ignored_trigger(request.trigger(), "paused");
             self.drop_warm(DropReason::Unused);
             return;
         }
-        self.window_copy.disarm();
-        self.capture(Start::WindowNow(hwnd));
+        if request.window.is_some() {
+            self.window_copy.disarm();
+        }
+        self.capture(Start::Instant(request));
     }
 
     // ---------- Windows' Alt+PrtScn ----------
@@ -8991,6 +9119,7 @@ impl App {
             Ok(true) => info!(pin = id.0, "pin: dropped"),
             Ok(false) => {
                 let _ = std::fs::remove_file(&path);
+                info!(pin = id.0, "pin: drag finished");
             }
             Err(e) => {
                 warn!("pin: cannot drag it out: {e}");
@@ -10164,7 +10293,11 @@ impl App {
     /// Installs a keyboard hook for `hooked` (none: routing only) and its watchdog.
     fn hook_with(&mut self, hooked: Bindings) {
         self.key_registrations += 1;
-        match KeyboardHook::install(hooked.clone(), hook_sink(self.mailbox.clone())) {
+        match KeyboardHook::install_with_delay(
+            hooked.clone(),
+            Arc::clone(&self.delay_pending),
+            hook_sink(self.mailbox.clone()),
+        ) {
             Ok(hook) => {
                 self.keys.hooked = hooked;
                 self.keys.routing = Some(hook.key_routing());
@@ -10322,9 +10455,8 @@ type Bindings = Vec<(Shortcut, Trigger)>;
 /// Every binding on PrtScn goes to the hook, plain PrtScn included: a hotkey on
 /// `VK_SNAPSHOT` with no modifiers fired for Alt+PrtScn and Win+PrtScn too, and a fired
 /// hotkey keeps the key from Windows. The hook's [`snip_win::KeyMachine`] matches the
-/// modifiers held at the key-down exactly and passes every other combination on, so
-/// Windows' own Alt+PrtScn and Win+PrtScn, and apps' Ctrl+PrtScn and Shift+PrtScn, work
-/// as without snip.
+/// modifiers held at the key-down exactly and passes unbound combinations on to
+/// Windows and other apps.
 fn key_bindings(
     s: &snip_settings::Shortcuts,
     text: bool,
@@ -10362,16 +10494,6 @@ fn key_bindings(
         };
         hooked.push((prt_scn, trigger));
     }
-    if s.take_window_key {
-        let alt_prt_scn = Shortcut {
-            ctrl: false,
-            alt: true,
-            shift: false,
-            win: false,
-            key: snip_settings::Key::PrintScreen,
-        };
-        hooked.push((alt_prt_scn, Trigger::WindowNow));
-    }
     let mut registered = Vec::new();
     let extra_record = s.extra_record.filter(|_| record);
     for (k, t) in [
@@ -10383,6 +10505,18 @@ fn key_bindings(
             Some(k) => registered.push((k, t)),
             None => {}
         }
+    }
+    // The hook takes the first match. An extra shortcut saved before window
+    // capture was added must keep its action on Alt+PrtScn.
+    if s.take_window_key {
+        let alt_prt_scn = Shortcut {
+            ctrl: false,
+            alt: true,
+            shift: false,
+            win: false,
+            key: snip_settings::Key::PrintScreen,
+        };
+        hooked.push((alt_prt_scn, Trigger::WindowNow));
     }
     (hooked, registered)
 }
@@ -12674,16 +12808,16 @@ mod tests {
             CloseReason::DisplayOff,
         ] {
             app.on_command(delayed());
-            assert!(app.delay_pending);
+            assert!(app.delay_pending());
             app.handle_event(Event::CloseOverlay(reason));
-            assert!(!app.delay_pending, "{reason:?}");
+            assert!(!app.delay_pending(), "{reason:?}");
             // Its time was up just then.
             app.handle_event(Event::DelayOver(None, app.delay_id));
             assert_eq!(app.captures_started(), 0, "{reason:?}");
         }
         app.on_command(delayed());
         app.handle_event(Event::CloseOverlay(CloseReason::DisplayChanged));
-        assert!(app.delay_pending);
+        assert!(app.delay_pending());
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -12705,7 +12839,7 @@ mod tests {
         app.handle_event(Event::CloseOverlay(CloseReason::SessionLocked));
         app.on_command(delayed(250));
         app.handle_event(over);
-        assert!(app.delay_pending && app.captures_started() == 0);
+        assert!(app.delay_pending() && app.captures_started() == 0);
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -13329,7 +13463,7 @@ mod tests {
         let layout = two_monitors();
         let all = layout.virtual_bounds();
         assert_eq!(
-            instant_region(Start::FullScreenNow, &layout, None),
+            instant_region(Start::Instant(InstantRequest::new(None, 1)), &layout, None),
             Some(all)
         );
         assert_eq!(
@@ -13354,7 +13488,11 @@ mod tests {
             bottom: 900,
         };
         assert_eq!(
-            instant_region(Start::WindowNow(1), &layout, Some(frame)),
+            instant_region(
+                Start::Instant(InstantRequest::new(Some(1), 1)),
+                &layout,
+                Some(frame)
+            ),
             Some(Rect {
                 left: 1600,
                 top: 0,
@@ -13370,10 +13508,21 @@ mod tests {
             bottom: 300,
         };
         assert_eq!(
-            instant_region(Start::WindowNow(1), &layout, Some(off)),
+            instant_region(
+                Start::Instant(InstantRequest::new(Some(1), 1)),
+                &layout,
+                Some(off)
+            ),
             None
         );
-        assert_eq!(instant_region(Start::WindowNow(1), &layout, None), None);
+        assert_eq!(
+            instant_region(
+                Start::Instant(InstantRequest::new(Some(1), 1)),
+                &layout,
+                None
+            ),
+            None
+        );
     }
 
     #[test]
@@ -13423,8 +13572,8 @@ mod tests {
             ..Screenshots::default()
         };
         for start in [
-            Start::FullScreenNow,
-            Start::WindowNow(1),
+            Start::Instant(InstantRequest::new(None, 1)),
+            Start::Instant(InstantRequest::new(Some(1), 1)),
             Start::Overlay(None),
             Start::Overlay(Some(ModeName::Rectangle)),
             Start::Overlay(Some(ModeName::Window)),
@@ -13977,6 +14126,41 @@ mod tests {
                 .filter(|(_, t)| *t == Trigger::FullScreenNow)
                 .count(),
             1
+        );
+    }
+
+    fn alt_print_screen(extra: &str, recording: bool) -> snip_win::Decision {
+        use snip_win::{KeyEvent, KeyMachine};
+
+        // As written by 0.8.0, before there was a take_window_key setting.
+        let file = format!("[shortcuts]\n{extra} = \"Alt+PrtScn\"\n");
+        let settings = snip_settings::parse(&file).unwrap();
+        let (hooked, _) = key_bindings(&settings.shortcuts, true, recording, true);
+        let mut keys = KeyMachine::new(hooked);
+        let press = |vk| KeyEvent {
+            vk,
+            down: true,
+            injected_by_us: false,
+        };
+        keys.on_event(press(0xA4)); // Left Alt
+        keys.on_event(press(0x2C)) // PrtScn
+    }
+
+    #[test]
+    fn existing_extra_shortcuts_keep_alt_print_screen_after_upgrade() {
+        use snip_win::Decision::SwallowAndTrigger;
+
+        assert_eq!(
+            [
+                alt_print_screen("extra_screenshot", true),
+                alt_print_screen("extra_record", true),
+                alt_print_screen("extra_record", false),
+            ],
+            [
+                SwallowAndTrigger(Trigger::Screenshot),
+                SwallowAndTrigger(Trigger::Record),
+                SwallowAndTrigger(Trigger::WindowNow),
+            ]
         );
     }
 
@@ -14705,9 +14889,9 @@ mod tests {
         let dir = update_test_dir("picture");
         let mut app = headless_app(&dir);
         assert!(!app.has_unsaved_picture());
-        app.delay_pending = true;
+        app.delay_pending.store(true, Ordering::Release);
         assert!(app.has_unsaved_picture());
-        app.delay_pending = false;
+        app.delay_pending.store(false, Ordering::Release);
         for stage in [Stage::Reading(1), Stage::Copying(1)] {
             app.stage = stage;
             assert!(app.has_unsaved_picture());
@@ -14830,9 +15014,9 @@ mod tests {
                 "pin" => app.on_trigger(Trigger::PinClipboard),
                 "record" => app.on_trigger(Trigger::Record),
                 "busy" => {
-                    app.delay_pending = true;
+                    app.delay_pending.store(true, Ordering::Release);
                     app.on_trigger(Trigger::Screenshot);
-                    app.delay_pending = false;
+                    app.delay_pending.store(false, Ordering::Release);
                 }
                 "pause" => app.on_command(Command::Pause),
                 "display" => app.handle_event(Event::CloseOverlay(CloseReason::DisplayChanged)),
@@ -15459,6 +15643,37 @@ mod tests {
         let _ = unsafe { DestroyWindow(hwnd) };
     }
 
+    #[test]
+    fn only_instant_copies_take_the_clipboard_number_at_key_down() {
+        let seen = Instant::now();
+        for (hook, expected) in [
+            (HookEvent::Trigger(Trigger::Screenshot, seen), 0),
+            (HookEvent::WindowCopy(seen), 0),
+            (HookEvent::WindowCapture(23, seen), 1),
+            (HookEvent::Trigger(Trigger::WindowNow, seen), 1),
+            (HookEvent::Trigger(Trigger::FullScreenNow, seen), 1),
+        ] {
+            let mut reads = 0;
+            let event = hook_event(hook, || {
+                reads += 1;
+                41
+            });
+            assert_eq!(reads, expected, "before the first freeze");
+            if expected == 1 {
+                let Event::InstantCapture(request, at) = event else {
+                    panic!("instant copy needs its key-down ticket");
+                };
+                assert_eq!(at, seen);
+                let window = match hook {
+                    HookEvent::WindowCapture(hwnd, _) => Some(hwnd),
+                    HookEvent::Trigger(Trigger::WindowNow, _) => Some(0),
+                    _ => None,
+                };
+                assert_eq!(request.window, window);
+            }
+        }
+    }
+
     /// The hook's callback, on a thread of its own, hands a trigger
     /// straight to the UI thread: the event, with the moment the hook saw the key, and the
     /// wake message to Core's hidden window.
@@ -15633,10 +15848,10 @@ mod tests {
         app.editors.push(hidden_editor(false));
 
         let device = renderer.device();
-        app.delay_pending = true;
+        app.delay_pending.store(true, Ordering::Release);
         app.schedule_idle_trim();
         read_a_capture_back(&renderer);
-        app.delay_pending = false;
+        app.delay_pending.store(false, Ordering::Release);
         app.schedule_idle_trim();
         app.on_idle_trim_timer();
         assert_eq!(snip_capture::kept_staging(&device), 1, "for the next one");
@@ -16466,14 +16681,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn a_paused_record_link_neither_stops_a_recording_nor_shows_a_toast() {
-        use snip_ipc::{MicState, RecState, VideoReply, VideoRequest};
-        let dir = app_test_path("link-paused");
+    fn app_with_recording_peer(
+        dir: &Path,
+        tag: &str,
+    ) -> (
+        App,
+        snip_ipc::Server,
+        mpsc::Receiver<snip_ipc::VideoRequest>,
+    ) {
+        use snip_ipc::{RecState, VideoReply, VideoRequest};
         let mut options = Options::headless(Box::new(Values::default()));
-        options.core_pipe = format!(r"\\.\pipe\snip-core-unit-{}-paused", std::process::id());
+        options.core_pipe = format!(r"\\.\pipe\snip-core-unit-{}-{tag}", std::process::id());
         let (sent, asked) = mpsc::channel();
-        let _helper = snip_ipc::Server::listen_as::<snip_ipc::VideoProtocol>(
+        let helper = snip_ipc::Server::listen_as::<snip_ipc::VideoProtocol>(
             &snip_ipc::video_pipe_name(&options.core_pipe),
             move |r| {
                 let _ = sent.send(r);
@@ -16483,10 +16703,42 @@ mod tests {
             },
         )
         .unwrap();
-        let mut app =
-            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let app = App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
         let wait = Duration::from_secs(5);
         assert_eq!(asked.recv_timeout(wait), Ok(VideoRequest::Report));
+        (app, helper, asked)
+    }
+
+    #[test]
+    fn an_existing_alt_print_screen_shortcut_still_stops_a_recording() {
+        use snip_ipc::{MicState, RecState, VideoRequest};
+        let snip_win::Decision::SwallowAndTrigger(trigger) = alt_print_screen("extra_record", true)
+        else {
+            panic!("the recording shortcut must reach Core");
+        };
+        assert_eq!(trigger, Trigger::Record);
+        let dir = app_test_path("alt-print-stop");
+        let (mut app, _helper, asked) = app_with_recording_peer(&dir, "alt-print-stop");
+        app.on_recording_state(RecState::Recording {
+            elapsed_ms: 1000,
+            mic: MicState::On,
+        });
+        app.on_trigger_from(trigger, Some(Instant::now()));
+        assert_eq!(
+            asked.recv_timeout(Duration::from_secs(5)),
+            Ok(VideoRequest::Stop)
+        );
+        app.on_recording_state(RecState::Idle);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_paused_record_link_neither_stops_a_recording_nor_shows_a_toast() {
+        use snip_ipc::{MicState, RecState, VideoRequest};
+        let dir = app_test_path("link-paused");
+        let (mut app, _helper, asked) = app_with_recording_peer(&dir, "paused");
+        let wait = Duration::from_secs(5);
         let link = Command::Link(ClipRequest {
             kind: ClipKind::Recording,
             mode: None,
@@ -16793,13 +17045,117 @@ enabled = false
             Off
         ));
         for start in [
-            Start::FullScreenNow,
-            Start::WindowNow(1),
+            Start::Instant(InstantRequest::new(None, 1)),
+            Start::Instant(InstantRequest::new(Some(1), 1)),
             Start::TextExtractor,
             Start::ColorPicker,
         ] {
             assert!(!lists_windows_ahead(start, None, rectangle, Parts));
         }
+    }
+
+    #[test]
+    fn instant_copy_does_not_claim_a_planned_save_has_finished() {
+        let plan = FilePlan::AutoInto(PathBuf::from("shots"));
+        assert_eq!(
+            [
+                capture_toast(Some(InstantKind::Window), CaptureOutput::Image, &plan),
+                capture_toast(Some(InstantKind::FullScreen), CaptureOutput::Image, &plan),
+            ],
+            [ToastSays::WindowCopied, ToastSays::Copied]
+        );
+    }
+
+    fn disk_full() -> SaveOutcome {
+        SaveOutcome::NeedsOtherFolder {
+            kind: SaveFailure::DiskFull,
+            reason: "disk full".into(),
+            stage: snip_output::SaveStage::Write,
+            code: None,
+        }
+    }
+
+    #[test]
+    fn a_single_failed_instant_save_warns_once_with_or_without_previews() {
+        for missing_folder in [false, true] {
+            for (preview, errors) in [(false, true), (false, false), (true, true), (true, false)] {
+                let settings = screenshots(preview, errors);
+                let mut last = capture(true);
+                let mut waiting = Waiting::default();
+                if missing_folder {
+                    // There is no job to send and no reply to come.
+                    last.save_failed = Some((SaveFailure::FolderMissing, "no folder".into()));
+                }
+                waiting.track_instant_save(&last, Rect::default());
+                if !missing_folder {
+                    // The copy can show its own preview before the file fails.
+                    let shown = preview_wanted(&last.note(), &settings);
+                    assert_eq!(shown, preview);
+                    waiting.card_result(Some(&last), shown);
+                    assert!(!waiting.toast_ready(false));
+
+                    let reply = disk_full();
+                    waiting.instant_saved(last.id, &reply);
+                    let SaveOutcome::NeedsOtherFolder { kind, reason, .. } = reply else {
+                        unreachable!()
+                    };
+                    last.save_failed = Some((kind, reason));
+                }
+                waiting.card = true;
+                assert!(!waiting.toast_ready(false), "let the error card go first");
+                waiting.card = false;
+                let note = last.note();
+                assert!(matches!(note, PreviewNote::SaveFailed { .. }));
+                let shown = preview_wanted(&note, &settings);
+                waiting.card_result(Some(&last), shown);
+                assert_eq!(shown, errors);
+                assert_eq!(waiting.toast_ready(false), !shown);
+                assert_eq!(waiting.take_toast().is_some(), !shown);
+                assert!(waiting.take_toast().is_none());
+                assert!(waiting.instant_saves.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_instant_save_failure_survives_the_next_copy() {
+        let first = Rect {
+            left: 3,
+            top: 4,
+            right: 55,
+            bottom: 60,
+        };
+        let second = Rect::default();
+        let mut waiting = Waiting::default();
+        for (id, area) in [(1, first), (2, second)] {
+            waiting.instant_saves.push(InstantSave {
+                id,
+                area,
+                failed: false,
+            });
+        }
+        waiting.toast = Some((second, ToastSays::Copied));
+        waiting.card = true;
+        waiting.instant_saved(1, &disk_full());
+        waiting.instant_saved(2, &SaveOutcome::Saved("second.png".into()));
+        assert!(waiting.toast_ready(false));
+        assert_eq!(waiting.take_toast(), Some((second, ToastSays::Copied)));
+        assert!(!waiting.toast_ready(false), "let the next card go first");
+        waiting.card = false; // No regular preview.
+        assert!(!waiting.toast_ready(true), "let the copy message finish");
+        assert!(waiting.toast_ready(false));
+        assert_eq!(
+            waiting.take_toast(),
+            Some((
+                first,
+                ToastSays::Say(
+                    snip_render::ToastKind::Problem,
+                    crate::editor_window::SAVE_FAILED
+                )
+            ))
+        );
+        assert!(!waiting.toast_ready(false));
+        assert!(waiting.instant_saves.is_empty());
     }
 
     #[test]
@@ -16823,16 +17179,12 @@ enabled = false
             tx.send((image, ticket, reply)).unwrap();
             Default::default()
         });
-        for (index, (area, kind)) in [
-            (screen, InstantKind::FullScreen),
-            (frame, InstantKind::Window),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        let first = InstantRequest::new(None, 41);
+        let second = InstantRequest::new(Some(23), 42);
+        for (index, (area, request)) in [(screen, first), (frame, second)].into_iter().enumerate() {
             let picture = Bitmap::new(screen.size());
             let frozen = Frozen::from_pictures(&renderer.device(), &layout, &[picture]).unwrap();
-            app.instant_delivery = Some(kind);
+            app.instant_delivery = Some(request);
             app.deliver(
                 Region::Rect(area),
                 None,
@@ -16853,9 +17205,10 @@ enabled = false
             }
             assert!(app.stage.holds_windows());
         }
-        let (old, first, earlier) = rx.try_recv().unwrap();
-        let (new, second, current) = rx.try_recv().unwrap();
-        assert_ne!(first, second);
+        let (old, old_ticket, earlier) = rx.try_recv().unwrap();
+        let (new, new_ticket, current) = rx.try_recv().unwrap();
+        assert_ne!(old_ticket, new_ticket);
+        assert_eq!((old_ticket, new_ticket), (first.ticket, second.ticket));
         assert!(
             matches!(old, CaptureImage::Dib(..)),
             "large capture uses the tap"
@@ -17285,7 +17638,7 @@ enabled = false
                 },
             );
 
-            app.on_window_capture(0x4242, Instant::now());
+            app.on_instant_capture(InstantRequest::new(Some(0x4242), 1), Instant::now());
             app.poll_reading(true);
             app.run_pending();
 
@@ -17304,7 +17657,7 @@ enabled = false
             assert_eq!(&bmp.bgra[overlap..overlap + 4], &[0x10, 0x20, 0xF0, 0xFF]);
             drop(got);
 
-            let want_toast = crate::window_copy::window_toast(auto_save);
+            let want_toast = ToastSays::WindowCopied;
             assert_eq!(
                 app.waiting.toast,
                 Some((
@@ -17366,7 +17719,7 @@ enabled = false
                 bottom: 100,
             })
         };
-        app.on_window_capture(0x1111, Instant::now());
+        app.on_instant_capture(InstantRequest::new(Some(0x1111), 1), Instant::now());
         app.poll_reading(true);
         app.run_pending();
         assert_eq!(copied.lock().unwrap().len(), 1);
@@ -17385,7 +17738,7 @@ enabled = false
 
         // 1. Window gone since press (active_window_frame returns None): problem toast, no copy.
         app.active_window_frame = |_| None;
-        app.on_window_capture(0x9999, Instant::now());
+        app.on_instant_capture(InstantRequest::new(Some(0x9999), 1), Instant::now());
         assert_eq!(app.toasts_said, [crate::window_copy::WINDOW_CAPTURE_FAILED]);
         assert!(copied.lock().unwrap().is_empty());
         app.toasts_said.clear();
@@ -17400,7 +17753,7 @@ enabled = false
             })
         };
         app.freeze = Box::new(|_, _, _, _| Err(CaptureError::Unsupported));
-        app.on_window_capture(0x1234, Instant::now());
+        app.on_instant_capture(InstantRequest::new(Some(0x1234), 1), Instant::now());
         assert_eq!(app.toasts_said, [crate::window_copy::WINDOW_CAPTURE_FAILED]);
         assert!(copied.lock().unwrap().is_empty());
         app.toasts_said.clear();
@@ -17419,24 +17772,41 @@ enabled = false
                 bottom: 2300,
             })
         };
-        app.on_window_capture(0x5678, Instant::now());
+        app.on_instant_capture(InstantRequest::new(Some(0x5678), 1), Instant::now());
         assert_eq!(app.toasts_said, [crate::window_copy::WINDOW_CAPTURE_FAILED]);
         assert!(copied.lock().unwrap().is_empty());
         app.toasts_said.clear();
 
         // 4. While paused: trigger ignored cleanly, no capture or toast.
         app.paused = true;
-        app.on_window_capture(0x1234, Instant::now());
+        app.on_instant_capture(InstantRequest::new(Some(0x1234), 1), Instant::now());
         assert!(app.toasts_said.is_empty());
         assert!(copied.lock().unwrap().is_empty());
         app.paused = false;
 
-        // 5. While busy (delayed capture / capture screen open): trigger ignored as PrtScn.
-        app.delay_pending = true;
-        app.on_window_capture(0x1234, Instant::now());
+        // 5. A new press during Home's delay belongs to Windows.
+        use snip_win::{Decision, KeyEvent, KeyMachine};
+
+        let delay = Arc::clone(&app.delay_pending);
+        app.request_screenshot(None, Some(250));
+        let (bindings, _) = key_bindings(&app.settings.shortcuts, true, true, true);
+        let mut keys = KeyMachine::new(bindings);
+        let press = |vk| KeyEvent {
+            vk,
+            down: true,
+            injected_by_us: false,
+        };
+        keys.on_event(press(0xA4)); // Left Alt
+        assert_eq!(
+            keys.on_event_with(press(0x2C), || !delay.load(Ordering::Acquire)),
+            Decision::PassWindowCopy
+        );
+        // A trigger already queued before the delay must not start a second capture.
+        app.on_instant_capture(InstantRequest::new(Some(0x1234), 1), Instant::now());
         assert!(app.toasts_said.is_empty());
         assert!(copied.lock().unwrap().is_empty());
-        app.delay_pending = false;
+        app.cancel_delay();
+        assert!(!delay.load(Ordering::Acquire));
 
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
