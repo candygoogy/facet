@@ -4982,6 +4982,14 @@ impl App {
         source: EditorSource,
         still_waiting: &dyn Fn() -> bool,
     ) -> Result<(), WinError> {
+        // A decoded paste can be queued behind Quit. Once the unsaved
+        // editors have been settled, never acknowledge another editor.
+        if self.quit {
+            return Err(WinError::new(
+                "editor: Core is closing",
+                windows::Win32::Foundation::E_ABORT.0,
+            ));
+        }
         self.mailbox.watch.working(Work::PICTURE);
         let options = EditorOptions {
             show: self.overlay.is_some(),
@@ -15564,6 +15572,11 @@ mod tests {
         assert!(app.editors[1].settle_saves());
         app.on_command(Command::Quit);
         assert!(app.quit && UNSAVED_EDITORS.get() == 0);
+        let before = app.editors.len();
+        let late = (Arc::new(filled(64, 48, [255; 4])), EditorSource::Paste);
+        assert!(app.open_picture_while(late, &|| true).is_err());
+        assert_eq!(app.editors.len(), before);
+        assert_eq!(app.unsaved_editors(), 0);
         drop(app);
         std::fs::remove_dir_all(dir).unwrap();
     }
