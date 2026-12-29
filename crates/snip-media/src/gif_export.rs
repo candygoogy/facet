@@ -179,8 +179,16 @@ fn estimate(
     opts: GifOptions,
     cancel: &dyn Fn() -> bool,
 ) -> Result<Done, MediaError> {
+    // Changing width or closing the panel can cancel a queued estimate before
+    // it takes the last good device, or during creation of a new one.
+    if cancel() {
+        return Err(MediaError::Cancelled);
+    }
     let progress = |_| !cancel();
     let kept = KeptDevice::take()?;
+    if !kept.reused && cancel() {
+        return Err(MediaError::Cancelled);
+    }
     let (reused, generation) = (kept.reused, kept.generation);
     match encode(
         src,
@@ -1075,6 +1083,9 @@ pub fn strip_thumbnails(
 ) -> Result<Vec<snip_geometry::Bitmap>, MediaError> {
     if frames.is_empty() {
         return Ok(Vec::new());
+    }
+    if cancelled() {
+        return Err(MediaError::Cancelled);
     }
     let _mf = MfRuntime::start()?;
     // As for a GIF estimate, a seek usually needs just the first picture.
