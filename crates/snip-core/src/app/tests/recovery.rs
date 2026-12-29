@@ -589,6 +589,77 @@ fn notifier_disconnect_reoffers_an_unsubmitted_failure_once() {
 }
 
 #[test]
+fn copy_toast_reports_an_accepted_auto_save_without_waiting() {
+    for (instant, expected, plain) in [
+        (
+            None,
+            "Screenshot copied and saved",
+            "Screenshot copied to clipboard",
+        ),
+        (
+            Some(None),
+            "Screenshot copied and saved",
+            "Screenshot copied to clipboard",
+        ),
+        (
+            Some(Some(23)),
+            "Window copied and saved",
+            "Window copied to clipboard",
+        ),
+    ] {
+        for (refused, failed) in [(false, false), (true, false), (false, true)] {
+            let mut p = SaveProbe::new();
+            p.app.settings.screenshots.copied_toast = true;
+            p.app.instant_delivery = instant.map(|window| InstantRequest::new(window, 1));
+            if refused {
+                p.app.saver.as_mut().unwrap().jobs = None;
+            }
+            p.start_copy(1, CaptureOutput::Image);
+            assert_eq!(p.jobs.try_recv().is_err(), refused);
+            if failed {
+                p.app.on_saved(1, disk_full());
+            }
+            p.app.show_waiting();
+            assert_eq!(
+                p.toasts.try_recv().unwrap().text(),
+                if failed || refused { plain } else { expected }
+            );
+        }
+    }
+}
+
+#[test]
+fn save_as_shows_one_final_result_on_either_surface() {
+    for style in [Notification::Card, Notification::Windows] {
+        for success in [true, false] {
+            let mut p = SaveProbe::new();
+            p.app.settings.screenshots.notification = style;
+            p.app.settings.screenshots.preview = true;
+            p.app.settings.screenshots.copied_toast = true;
+            p.deliver(1, CaptureOutput::SaveAs, false);
+            assert_eq!(p.toasts.try_recv().unwrap(), ToastSays::Copied);
+            p.expect_no_more();
+            p.app
+                .on_saved(1, if success { saved(1) } else { disk_full() });
+            p.app.show_waiting();
+            let note = if style == Notification::Windows {
+                p.notices.try_recv().unwrap().note
+            } else {
+                p.cards.try_recv().unwrap().1
+            };
+            let (title, line) = snip_render::preview_lines(&note, false);
+            if success {
+                assert_eq!(line, "Saved where you chose.");
+            } else {
+                assert_eq!(title, "Couldn’t save that image");
+            }
+            p.expect_no_more();
+            assert!(p.toasts.try_recv().is_err());
+        }
+    }
+}
+
+#[test]
 fn automatic_saves_keep_the_standard_line_in_a_notice_or_card() {
     let mut p = SaveProbe::new();
     p.app.settings.screenshots.preview = true;
@@ -606,9 +677,12 @@ fn automatic_saves_keep_the_standard_line_in_a_notice_or_card() {
         snip_render::preview_lines(&p.app.last.as_ref().unwrap().note(), true).1,
         standard
     );
+    // A slow Save as must not displace a newer preview when it succeeds.
     p.deliver(3, CaptureOutput::SaveAs, false);
-    let (_, note) = p.cards.try_recv().unwrap();
-    assert_eq!(snip_render::preview_lines(&note, false).1, "Saving\u{2026}");
+    p.copy(4);
+    assert_eq!(p.cards.try_recv().unwrap().0, 4);
+    p.app.on_saved(3, saved(3));
+    p.expect_no_more();
 }
 
 #[test]

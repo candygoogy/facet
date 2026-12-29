@@ -79,6 +79,7 @@ fn name_of(says: ToastSays, buf: &mut Vec<u16>) -> PCWSTR {
             PCWSTR(buf.as_ptr())
         }
         ToastSays::WindowCopied => NAME_WINDOW,
+        ToastSays::WindowCopiedAndSaved => w!("Window copied and saved"),
         ToastSays::TextCopied => NAME_TEXT,
         ToastSays::Say(_, text) => {
             buf.clear();

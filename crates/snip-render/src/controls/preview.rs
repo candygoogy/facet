@@ -42,12 +42,10 @@ pub enum PreviewNote {
     CopyFailed,
     /// Nor is it here, but nothing went wrong: something was copied after it, and stays.
     NewerCopy,
-    /// An explicit Save as is still in progress.
-    Saving,
-    /// The clipboard rejected the copy while the save was in progress.
-    SavingAfterCopyFailure,
-    /// A newer clipboard item took precedence while the save was in progress.
-    SavingAfterNewerCopy,
+    /// Save as succeeded but the clipboard rejected the copy.
+    SavedAfterCopyFailure,
+    /// Save as succeeded and a newer clipboard item took precedence.
+    SavedAfterNewerCopy,
     /// A save failed and the card offers "Save elsewhere".
     SaveFailed {
         /// What went wrong, in words. Logged; the card says Snipping Tool's sentences for
@@ -305,37 +303,27 @@ fn save_failed_lines(kind: SaveFailure) -> (&'static str, &'static str, u8) {
 
 fn content(note: &PreviewNote, auto_save: bool) -> Content<'_> {
     let copy_message = match note {
-        PreviewNote::Saving
-        | PreviewNote::SavingAfterCopyFailure
-        | PreviewNote::SavingAfterNewerCopy
-            if !auto_save =>
-        {
-            "Saving\u{2026}"
-        }
+        PreviewNote::SavedAs
+        | PreviewNote::SavedAfterCopyFailure
+        | PreviewNote::SavedAfterNewerCopy => "Saved where you chose.",
         _ => saved_line(auto_save),
     };
     match note {
         // Snipping Tool's `ToastFirstLine`.
-        PreviewNote::None | PreviewNote::Saving => Content {
+        PreviewNote::None | PreviewNote::SavedAs => Content {
             status: Status::Success,
             title: "Screenshot copied to clipboard",
             message: copy_message,
             message_lines: 1,
         },
-        PreviewNote::SavedAs => Content {
-            status: Status::Success,
-            title: "Screenshot copied to clipboard",
-            message: "Saved where you chose.",
-            message_lines: 1,
-        },
         // Snipping Tool's `ErrorCopyToClipboard`.
-        PreviewNote::CopyFailed | PreviewNote::SavingAfterCopyFailure => Content {
+        PreviewNote::CopyFailed | PreviewNote::SavedAfterCopyFailure => Content {
             status: Status::Caution,
             title: "Couldn\u{2019}t copy that image",
             message: copy_message,
             message_lines: 1,
         },
-        PreviewNote::NewerCopy | PreviewNote::SavingAfterNewerCopy => Content {
+        PreviewNote::NewerCopy | PreviewNote::SavedAfterNewerCopy => Content {
             status: Status::Success,
             title: "Screenshot taken",
             message: copy_message,

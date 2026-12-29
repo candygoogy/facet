@@ -148,6 +148,8 @@ pub enum ToastSays {
     ColourCopied(ToastColour),
     /// [`TOAST_TEXT_WINDOW`]: Windows' Alt+PrtScn put the active window on the clipboard.
     WindowCopied,
+    /// Facet's Alt+PrtScn also started an automatic save.
+    WindowCopiedAndSaved,
     /// [`TOAST_TEXT_TEXT`]: the Text extractor put an area's text on the clipboard.
     TextCopied,
     /// Any other message: its kind (the icon and how long it holds) and its one line.
@@ -171,6 +173,7 @@ impl ToastSays {
             ToastSays::CopiedAndSaved => TOAST_TEXT_SAVED,
             ToastSays::ColourCopied(_) => TOAST_TEXT_COLOUR,
             ToastSays::WindowCopied => TOAST_TEXT_WINDOW,
+            ToastSays::WindowCopiedAndSaved => "Window copied and saved",
             ToastSays::TextCopied => TOAST_TEXT_TEXT,
             ToastSays::Say(_, text) => text,
         }

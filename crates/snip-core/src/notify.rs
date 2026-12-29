@@ -230,7 +230,7 @@ fn notice_png(n: &Notice) -> Vec<u8> {
         None if matches!(
             n.note,
             PreviewNote::CopyFailed
-                | PreviewNote::SavingAfterCopyFailure
+                | PreviewNote::SavedAfterCopyFailure
                 | PreviewNote::SaveFailed { .. }
         ) =>
         {
