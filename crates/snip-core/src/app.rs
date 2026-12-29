@@ -1817,7 +1817,7 @@ impl LastCapture {
     }
 
     fn display_note(&self) -> PreviewNote {
-        match (self.saving, self.note()) {
+        match (self.saving && !self.auto_save, self.note()) {
             (true, PreviewNote::None) => PreviewNote::Saving,
             (true, PreviewNote::CopyFailed) => PreviewNote::SavingAfterCopyFailure,
             (true, PreviewNote::NewerCopy) => PreviewNote::SavingAfterNewerCopy,
@@ -17480,7 +17480,7 @@ enabled = false
         p.app.settings.screenshots.notification = Notification::Card;
         p.app.settings.screenshots.preview = true;
         p.copy(2);
-        assert_eq!(p.cards.try_recv().unwrap(), (2, PreviewNote::Saving));
+        assert_eq!(p.cards.try_recv().unwrap(), (2, PreviewNote::None));
         p.app.on_saved(1, disk_full());
         p.app.on_saved(2, SaveOutcome::Saved(p.dir.join("two.png")));
         p.expect_no_more();
@@ -17617,7 +17617,7 @@ enabled = false
         p.app.settings.screenshots.notification = Notification::Card;
         p.app.settings.screenshots.preview = true;
         let picture = p.copy(1);
-        assert_eq!(p.cards.try_recv().unwrap(), (1, PreviewNote::Saving));
+        assert_eq!(p.cards.try_recv().unwrap(), (1, PreviewNote::None));
         p.app.on_preview(1, PreviewAction::Open);
         assert_eq!(
             p.app.last.as_ref().unwrap().editors_waiting,
@@ -17676,7 +17676,7 @@ enabled = false
         p.app.settings.screenshots.notification = Notification::Card;
         p.app.settings.screenshots.preview = true;
         let picture = p.copy(1);
-        assert_eq!(p.cards.try_recv().unwrap(), (1, PreviewNote::Saving));
+        assert_eq!(p.cards.try_recv().unwrap(), (1, PreviewNote::None));
         assert!(p.app.clip_card.is_none());
         p.app.on_clip_card(CLIP_IDS, PreviewAction::Folder);
         loop {

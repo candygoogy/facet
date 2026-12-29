@@ -332,7 +332,7 @@ fn failed_save_model() {
                     p.app.settings.screenshots.notification = Notification::Card;
                     pictures.insert(id, p.copy(id));
                     writes.push(id);
-                    assert_eq!(p.cards.try_recv().unwrap(), (id, PreviewNote::Saving));
+                    assert_eq!(p.cards.try_recv().unwrap(), (id, PreviewNote::None));
                     p.app.on_preview(id, PreviewAction::Dismissed);
                     p.app.settings.screenshots.preview = false;
                     card = None;
@@ -522,23 +522,26 @@ fn notifier_disconnect_reoffers_an_unsubmitted_failure_once() {
 }
 
 #[test]
-fn a_pending_write_makes_no_save_claim_in_a_notice_or_card() {
+fn automatic_saves_keep_the_standard_line_in_a_notice_or_card() {
     let mut p = SaveProbe::new();
     p.app.settings.screenshots.preview = true;
     p.copy(1);
     let n = p.notices.try_recv().unwrap();
-    let claimed = "Automatically saved to screenshots folder.";
-    assert_ne!(snip_render::preview_lines(&n.note, n.auto_save).1, claimed);
+    let standard = "Automatically saved to screenshots folder.";
+    assert_eq!(snip_render::preview_lines(&n.note, n.auto_save).1, standard);
     p.app.on_saved(1, saved(1));
     p.app.settings.screenshots.notification = Notification::Card;
     p.copy(2);
     let (_, note) = p.cards.try_recv().unwrap();
-    assert_ne!(snip_render::preview_lines(&note, true).1, claimed);
+    assert_eq!(snip_render::preview_lines(&note, true).1, standard);
     p.app.on_saved(2, saved(2));
     assert_eq!(
         snip_render::preview_lines(&p.app.last.as_ref().unwrap().note(), true).1,
-        claimed
+        standard
     );
+    p.deliver(3, CaptureOutput::SaveAs, false);
+    let (_, note) = p.cards.try_recv().unwrap();
+    assert_eq!(snip_render::preview_lines(&note, false).1, "Saving\u{2026}");
 }
 
 #[test]

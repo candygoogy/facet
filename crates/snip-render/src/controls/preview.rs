@@ -42,8 +42,7 @@ pub enum PreviewNote {
     CopyFailed,
     /// Nor is it here, but nothing went wrong: something was copied after it, and stays.
     NewerCopy,
-    /// Same copy results while the write is still outstanding. A Windows
-    /// notice can remain in history long after it was submitted.
+    /// An explicit Save as is still in progress.
     Saving,
     /// The clipboard rejected the copy while the save was in progress.
     SavingAfterCopyFailure,
@@ -306,15 +305,12 @@ fn save_failed_lines(kind: SaveFailure) -> (&'static str, &'static str, u8) {
 
 fn content(note: &PreviewNote, auto_save: bool) -> Content<'_> {
     let copy_message = match note {
-        // A persistent notification cannot promise that a pending write succeeded.
         PreviewNote::Saving
         | PreviewNote::SavingAfterCopyFailure
-        | PreviewNote::SavingAfterNewerCopy => {
-            if auto_save {
-                "Automatic save is turned on."
-            } else {
-                "Saving\u{2026}"
-            }
+        | PreviewNote::SavingAfterNewerCopy
+            if !auto_save =>
+        {
+            "Saving\u{2026}"
         }
         _ => saved_line(auto_save),
     };
