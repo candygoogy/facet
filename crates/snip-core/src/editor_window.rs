@@ -106,7 +106,7 @@ use crate::editor::{
     window_size, window_title, zoom_at_slider, zoom_slider_position,
 };
 use crate::frame_trace::{EditorTrace, EditorTraceKind, EditorTraceRow, EditorTrigger};
-use crate::markup::{InkTrail, Markup, PointerKind, Route, TipTarget, text_tools_for};
+use crate::markup::{CaptionCopy, InkTrail, Markup, PointerKind, Route, TipTarget, text_tools_for};
 use crate::picker::{BarKey, bar_again, bar_key, copy_format, show_colour};
 use crate::scan_state::{self, AfterScan, QuickRedact, ScanState, remove_redactions_at};
 use crate::text_actions::{
@@ -623,6 +623,7 @@ impl Answers {
 }
 
 enum CopyConfirmation {
+    Caption,
     Words,
     Code(ControlId),
     Colour { button: ControlId, colour: [u8; 4] },
@@ -2933,9 +2934,16 @@ impl State {
         if self.copying_text.is_some() && !self.markup.scan_text_on() {
             self.dismiss_scan_feedback();
         }
-        if self.markup.take_caption_copy() {
-            self.cancel_pending_picture();
-            self.auto.copied_by_hand();
+        match self.markup.take_caption_copy() {
+            Some(CaptionCopy::Selected(text)) => {
+                self.ask_text_copy(&text, CopyConfirmation::Caption);
+            }
+            Some(CaptionCopy::Cut) => {
+                self.forget_text_reply();
+                self.cancel_pending_picture();
+                self.auto.copied_by_hand();
+            }
+            None => {}
         }
         self.sync_handle_scale();
         let pressed = self.markup.pressed() || self.crop_drag.is_some();
@@ -4052,6 +4060,9 @@ impl State {
         let Some(ticket) = ticket else { return };
         if ticket == self.auto_ticket {
             self.cancel_pending_picture();
+            if matches!(feedback, Some(CopyConfirmation::Caption)) {
+                self.auto.copied_by_hand();
+            }
         }
         match feedback {
             Some(CopyConfirmation::Words) if self.markup.scan_text_on() => {
@@ -4075,7 +4086,7 @@ impl State {
     }
 
     /// The requested copy still goes ahead. Drop its reply when this
-    /// window closes or a manual picture takes its place.
+    /// window closes or a manual picture or cut takes its place.
     fn forget_text_reply(&mut self) {
         self.copying_text = None;
         self.text_feedback = None;
@@ -9379,7 +9390,8 @@ mod tests {
             (true, true, false),
             (true, false, true),
         ] {
-            let e = held_auto_copying();
+            let e = editor_with_text(pattern(300, 200));
+            e.set_auto_copy(true);
             let mut s = e.state.borrow_mut();
             redact_step(&mut s, redaction(20.0));
             s.copy_text = |text, reply| {
@@ -9387,6 +9399,7 @@ mod tests {
                 REPLY.with_borrow_mut(|r| *r = Some(reply));
             };
             s.markup.set_scan_text(true);
+            assert!(s.markup.scan_text_on());
             s.copy_words("copied words");
             assert!(s.copy_due && s.toast.is_none());
             if edited {
@@ -10631,6 +10644,7 @@ mod tests {
             {
                 let mut s = e.state.borrow_mut();
                 s.markup.copy_caption = |_| false;
+                s.copy_text = |_, reply| reply(false);
                 redact_step(&mut s, redaction(20.0));
             }
             click(&e, ControlId::AddText);
@@ -10654,6 +10668,7 @@ mod tests {
                     s.hold_read_back = true;
                 }
                 s.markup.copy_caption = record_copy;
+                s.copy_text = record_text;
                 s.auto.note(Effect::Changed);
             }
             ctrl(if readback { 0x58 } else { 0x43 });
@@ -12319,7 +12334,9 @@ mod tests {
     fn the_context_menu_key_opens_the_menu_and_the_keys_use_it() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_UP};
         use windows::Win32::UI::WindowsAndMessaging::WM_CONTEXTMENU;
-        let e = plain_editor(None, false);
+        // The six-row menu opens above a selection near the bottom.
+        // Leave room below this shape to check its top-left anchor.
+        let e = editor_with_text(pattern(400, 600));
         click(&e, ControlId::Shapes);
         let (a, b) = (over(&e, 50.0, 20.0), over(&e, 150.0, 80.0));
         send(&e, WM_LBUTTONDOWN, MK_LBUTTON, a);
