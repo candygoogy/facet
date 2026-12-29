@@ -18,7 +18,7 @@ use super::file::{
     EXTRACTOR_SCAN_DONE, ON_CLIPBOARD, close_all_snip_windows, squeeze, wait_overlay_closed,
 };
 use super::{
-    CARD_AT_REST, CLIPBOARD_LIMIT, Ctx, OVERLAY_SHOWN, centre_of, check_rect, click,
+    CARD_AT_REST, CLIPBOARD_LIMIT, Ctx, FRAME, OVERLAY, OVERLAY_SHOWN, centre_of, check_rect,
     clipboard_picture, drag, drop_saved_files, line, rect_of, select_rectangle, sys, text,
     trigger_and_wait_for_overlay, wait, wait_idle,
 };
@@ -161,9 +161,7 @@ fn run_text_extractor(ctx: &Ctx, pid: u32, patch: Rect, verify_copy: bool) -> Re
         let got = squeeze(&text);
         for want_line in snip_e2e::text_patch::LINES {
             if !got.contains(&squeeze(want_line)) {
-                return Err(format!(
-                    "Text extractor copied {text:?}, missing {want_line:?}"
-                ));
+                return Err(format!("Text extractor missed the test line {want_line:?}"));
             }
         }
     }
@@ -244,12 +242,55 @@ fn case_text_extractor_then_screenshot(ctx: &Ctx, pid: u32) -> Result<(), String
     Ok(())
 }
 
+/// Time both outcomes from button down. The picker can release capture in the
+/// down handler itself. Observe the clipboard independently so neither a missed
+/// capture poll nor the exit fade can inflate the copy time.
+fn timed_pick(ctx: &Ctx, pid: u32, x: i32, y: i32) -> Result<(f64, f64), String> {
+    let clock = ctx.clock;
+    let seq = sys::clipboard_sequence();
+    let want = snip_render::format_hex(ctx.expected(x, y));
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while sys::clipboard_sequence() == seq {
+                if Instant::now() >= deadline {
+                    return Err("picker did not change the clipboard".to_owned());
+                }
+                std::thread::yield_now();
+            }
+            let text = read_clipboard_text(Duration::from_secs(2))?;
+            Ok((clock.now(), text))
+        });
+        if !sys::move_to(x, y) {
+            return Err("could not move onto the picker".to_owned());
+        }
+        std::thread::sleep(FRAME);
+        let target = sys::window_at(x, y);
+        if !sys::windows_of(pid, OVERLAY).contains(&target) {
+            return Err("picker was not under the pointer".to_owned());
+        }
+        let down = clock.now();
+        super::drag_from(target, &[])?;
+        wait_overlay_closed(pid)?;
+        let closed = clock.now();
+        let (ready, got) = reader.join().map_err(|_| "picker reader panicked")??;
+        if ready < down || got != want {
+            return Err(format!(
+                "colour picker at ({x},{y}) did not copy the expected HEX value"
+            ));
+        }
+        Ok((clock.ms(down, ready), clock.ms(down, closed)))
+    })
+}
+
 fn case_color_picker_then_screenshot(ctx: &Ctx, pid: u32) -> Result<(), String> {
     let p = ctx.primary().bounds;
 
     // 1. Establish FullScreen + Quick markup ON, then switch settings to Rectangle + Quick
-    //    markup OFF before opening the standalone Colour picker.
-    reading_settings(ctx, pid, "full-screen", true, false, 1, false, true)?;
+    //    markup OFF before opening the standalone Colour picker. Start with copy
+    //    on click off so this is a real settings change even if the previous
+    //    extractor incorrectly put FullScreen + Quick markup back.
+    reading_settings(ctx, pid, "full-screen", true, false, 1, false, false)?;
     trigger_and_wait_for_overlay(ctx, pid, true)?;
     sys::press_enter();
     wait_overlay_closed(pid)?;
@@ -265,6 +306,7 @@ fn case_color_picker_then_screenshot(ctx: &Ctx, pid: u32) -> Result<(), String> 
     ];
     let mut open_times = Vec::with_capacity(points.len());
     let mut pick_times = Vec::with_capacity(points.len());
+    let mut close_times = Vec::with_capacity(points.len());
 
     for (x, y) in points {
         wait_idle(pid);
@@ -277,24 +319,28 @@ fn case_color_picker_then_screenshot(ctx: &Ctx, pid: u32) -> Result<(), String> 
             .wait_for_more(OVERLAY_SHOWN, &shown_before, wait::LIMIT)?;
         open_times.push(ctx.clock.ms(t0, ctx.clock.now()));
 
-        let want_hex = snip_render::format_hex(ctx.expected(x, y));
-        let seq = sys::clipboard_sequence();
         let pick_before = ctx.log.mark();
-        let tp0 = ctx.clock.now();
-        click(x, y)?;
-        wait_overlay_closed(pid)?;
-        wait::clipboard_change(seq, Duration::from_secs(3))?;
-        pick_times.push(ctx.clock.ms(tp0, ctx.clock.now()));
+        let (copy_ms, close_ms) = timed_pick(ctx, pid, x, y)?;
+        pick_times.push(copy_ms);
+        close_times.push(close_ms);
         ctx.log
             .wait_for_more(PICKER_COPIED, &pick_before, wait::LIMIT)?;
-        let got_hex = read_clipboard_text(Duration::from_secs(2))?;
-        if got_hex != want_hex {
-            return Err(format!(
-                "colour picker at ({x},{y}) copied {got_hex:?}, want {want_hex:?}"
-            ));
-        }
     }
 
+    let (open_med, _) = median_p95(&open_times).ok_or("no picker open times")?;
+    let (pick_med, _) = median_p95(&pick_times).ok_or("no picker copy times")?;
+    let (close_med, _) = median_p95(&close_times).ok_or("no picker close times")?;
+    let (class, pm, sm) = sys::own_priority();
+    let note = if is_provisional(class, pm, sm) {
+        " provisional"
+    } else {
+        ""
+    };
+    println!(
+        "     reading color_picker open_ms median={open_med:.2} \
+         pick_to_clipboard_ms median={pick_med:.2} pick_to_close_ms median={close_med:.2} n={}{note}",
+        points.len()
+    );
     // 3. Normal screenshot right after Colour picker must use the updated Rectangle + Quick
     //    markup OFF settings and copy the exact 400 x 300 pattern.
     wait_idle(pid);
@@ -304,22 +350,7 @@ fn case_color_picker_then_screenshot(ctx: &Ctx, pid: u32) -> Result<(), String> 
             .to_owned()
     })?;
     let clip = clipboard_picture(CLIPBOARD_LIMIT)?;
-    check_rect(ctx, &clip, sel).map_err(|e| format!("screenshot after colour picker: {e}"))?;
-
-    let (open_med, _) = median_p95(&open_times).ok_or("no picker open times")?;
-    let (pick_med, _) = median_p95(&pick_times).ok_or("no picker copy times")?;
-    let (class, pm, sm) = sys::own_priority();
-    let note = if is_provisional(class, pm, sm) {
-        " provisional"
-    } else {
-        ""
-    };
-    println!(
-        "     reading color_picker open_ms median={open_med:.2} \
-         pick_to_clipboard_ms median={pick_med:.2} n={}{note}",
-        points.len()
-    );
-    Ok(())
+    check_rect(ctx, &clip, sel).map_err(|e| format!("screenshot after colour picker: {e}"))
 }
 
 fn wait_for_preview_card(ctx: &Ctx, pid: u32, cards_before: &wait::Mark) -> Result<isize, String> {

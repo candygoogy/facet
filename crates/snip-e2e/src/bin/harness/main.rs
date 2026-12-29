@@ -896,12 +896,17 @@ fn drag(points: &[(i32, i32)]) -> Result<(), String> {
     // hover look, Window mode's highlight); one frame lets it, as a user's pointer would.
     std::thread::sleep(FRAME);
     let target = sys::window_at(x, y);
+    drag_from(target, &points[1..])
+}
+
+/// Press at the current pointer position, take any remaining steps and release.
+fn drag_from(target: isize, steps: &[(i32, i32)]) -> Result<(), String> {
     sys::left_button(true);
     if let Err(e) = wait::press_taken(target) {
         sys::left_button(false);
         return Err(e);
     }
-    for &(x, y) in &points[1..] {
+    for &(x, y) in steps {
         // Kept: the drag's pace, not a wait.
         std::thread::sleep(DRAG_STEP);
         sys::move_to(x, y);
