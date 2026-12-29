@@ -739,6 +739,20 @@ fn sink_writer_into(
     }
 }
 
+/// Frames the encoder has taken but not yet given out.
+pub(crate) fn in_encoder(writer: &IMFSinkWriter, video: u32) -> u64 {
+    let mut st = MF_SINK_WRITER_STATISTICS {
+        cb: size_of::<MF_SINK_WRITER_STATISTICS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `st` is valid with its size in `cb`.
+    if unsafe { writer.GetStatistics(video, &mut st) }.is_err() {
+        return 0;
+    }
+    st.qwNumSamplesReceived
+        .saturating_sub(st.qwNumSamplesEncoded)
+}
+
 /// Whether the video encoder the sink writer loaded is a hardware one.
 pub(crate) fn loaded_hardware_encoder(w: &IMFSinkWriter, stream: u32) -> bool {
     let Ok(ex) = w.cast::<IMFSinkWriterEx>() else {
@@ -1368,7 +1382,7 @@ impl VideoWriter {
             return Ok(());
         }
         if let Target::Cpu { .. } = self.target {
-            if self.in_encoder() >= CPU_QUEUE {
+            if in_encoder(&self.writer, self.video) >= CPU_QUEUE {
                 self.dropped_busy += 1;
                 return Ok(());
             }
@@ -1566,20 +1580,6 @@ impl VideoWriter {
             ID3D11Texture2D::from_raw(p)
         };
         Ok(Some((s, tex)))
-    }
-
-    /// Frames the encoder has taken but not yet given out.
-    fn in_encoder(&self) -> u64 {
-        let mut st = MF_SINK_WRITER_STATISTICS {
-            cb: size_of::<MF_SINK_WRITER_STATISTICS>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: `st` is valid with its size in `cb`.
-        if unsafe { self.writer.GetStatistics(self.video, &mut st) }.is_err() {
-            return 0;
-        }
-        st.qwNumSamplesReceived
-            .saturating_sub(st.qwNumSamplesEncoded)
     }
 
     /// `src` as an NV12 sample for the encoder; `None` when the encoder has no room.

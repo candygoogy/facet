@@ -564,6 +564,9 @@ struct Ctx {
     /// Signalled once when `run` enters the post-stop `sound_done` wait loop.
     #[cfg(test)]
     on_sound_wait: Option<Sender<()>>,
+    /// Signalled each time an armed recorder waits after losing the target.
+    #[cfg(test)]
+    on_countdown_wait: Option<Sender<()>>,
 }
 
 /// A texture handed from the frame thread to the owner.
@@ -792,6 +795,10 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
     let (start, on_stop) = loop {
         let msg = if gone.is_some() {
             // Only a message (or disconnection) can advance this countdown now.
+            #[cfg(test)]
+            if let Some(waiting) = &ctx.on_countdown_wait {
+                let _ = waiting.send(());
+            }
             match ctx.rx.recv() {
                 Ok(m) => Some(m),
                 Err(_) => return Ok(Ended::Discarded),
@@ -1747,6 +1754,20 @@ fn ms_of(t: Instant) -> f64 {
 
 type FrameReady = (Size, EncoderKind, FramePhases, Interrupter);
 
+/// The helper checked this name before starting the prepare worker. While it
+/// waited for the device and opened the capture, Core may have released the
+/// reservation and another file may have taken its place. Refuse it before
+/// the writer can truncate it or a failed start can remove it.
+fn check_recording_name(path: &Path) -> Result<(), MediaError> {
+    if snip_ipc::clip_name_is_free(path) {
+        Ok(())
+    } else {
+        Err(MediaError::Disk(
+            "the recording's file exists already".into(),
+        ))
+    }
+}
+
 fn frame_thread(
     device: ID3D11Device,
     job: RecordJob,
@@ -1771,6 +1792,7 @@ fn frame_thread(
         let mut source = Source::open_paced(&job.target, job.pointer, Some(job.fps), &g)?;
         phases.source_ms = ms_of(t);
         let size = source.video_size();
+        check_recording_name(&job.out_path)?;
         let done = AtomicBool::new(false);
         let (made, primed) = std::thread::scope(|s| {
             let shared = SharedDevice(&g);
@@ -2108,6 +2130,8 @@ impl Recorder {
             first: Arc::clone(&first),
             #[cfg(test)]
             on_sound_wait: None,
+            #[cfg(test)]
+            on_countdown_wait: None,
         };
         let (d, j) = (device.device().clone(), job.clone());
         let thread = std::thread::Builder::new()
@@ -2637,6 +2661,7 @@ mod tests {
                 ending: Arc::new(EndState::new()),
                 first: Arc::new(Mutex::new(None)),
                 on_sound_wait: None,
+                on_countdown_wait: None,
             },
             tx,
             sound,
@@ -3450,6 +3475,20 @@ mod tests {
     }
 
     #[test]
+    fn a_name_taken_while_capture_opens_is_no_longer_a_recording_target() {
+        let path = clip_dir().join(format!("unit-late-file-{}.mp4", std::process::id()));
+        check_recording_name(&path).unwrap();
+        std::fs::File::create_new(&path).unwrap();
+        check_recording_name(&path).unwrap();
+        std::fs::write(&path, b"another file").unwrap();
+        let checked = check_recording_name(&path);
+        let kept = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(checked, Err(MediaError::Disk(_))));
+        assert_eq!(kept, b"another file");
+    }
+
+    #[test]
     fn a_failed_finish_that_leaves_only_the_empty_reservation_is_not_a_saved_clip() {
         let mut r = rig(u64::MAX);
         r.ctx.path = clip_dir().join(format!("unit-empty-finish-{}.mp4", std::process::id()));
@@ -3841,16 +3880,22 @@ mod tests {
 
     #[test]
     fn a_window_closed_during_the_countdown_is_not_polled_and_stops_at_the_start() {
-        let r = rig(u64::MAX);
+        let mut r = rig(u64::MAX);
+        let (waiting, wait) = mpsc::channel();
+        r.ctx.on_countdown_wait = Some(waiting);
         let calls = Arc::new(AtomicI64::new(0));
         let mut feed = Closed(Arc::clone(&calls));
-        r.tx.send(ToFrames::SoundDone(false)).unwrap();
         let (tx, stops) = (r.tx.clone(), Arc::clone(&r.stops));
         let starter = std::thread::spawn(move || {
-            // A countdown that polled the closed source would call it thousands of times here.
-            std::thread::sleep(Duration::from_millis(50));
+            // Enter the wait with no message, then wake once before Start.
+            // Send Start even on timeout so a broken countdown can finish.
+            let entered = || wait.recv_timeout(Duration::from_secs(10)).is_ok();
+            let closed = entered();
+            tx.send(ToFrames::SoundDone(false)).unwrap();
+            let waited_again = closed && entered();
             let cb: OnStop = Box::new(move |reason| stops.lock().unwrap().push(reason));
             tx.send(ToFrames::Start(audio::now(), cb)).unwrap();
+            waited_again
         });
         let ended = run(
             &mut feed,
@@ -3859,14 +3904,10 @@ mod tests {
             Primed::default(),
         )
         .unwrap();
-        starter.join().unwrap();
+        assert!(starter.join().unwrap(), "the countdown did not wait twice");
         assert!(matches!(ended, Ended::TooShort));
         assert_eq!(*r.stops.lock().unwrap(), vec![StopReason::TargetClosed]);
-        assert!(
-            calls.load(Ordering::SeqCst) <= 2,
-            "the closed source was polled {} times",
-            calls.load(Ordering::SeqCst)
-        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     /// Too little room for a copy, enough for the index: the clip is finished in place.

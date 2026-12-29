@@ -9,6 +9,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use snip_geometry::Size;
 use snip_geometry::video::uses_hardware_encoder;
@@ -31,7 +32,9 @@ use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::{GUID, HSTRING, Interface};
 
 use crate::MediaError;
-use crate::encoder::{MfRuntime, attributes, loaded_hardware_encoder, mf, mf_write, video_type};
+use crate::encoder::{
+    MfRuntime, attributes, in_encoder, loaded_hardware_encoder, mf, mf_write, video_type,
+};
 use crate::keyframes::KeyFrames;
 use crate::media_file;
 use crate::mp4box::{Child, Reader, children, first, header_timescale};
@@ -164,6 +167,43 @@ struct Head {
     until: Ticks,
     /// The rate the encoder is set to, when it is not the one the clip is read at.
     writer_fps: Option<u8>,
+    /// From the stored H.264 stream. Check against the decoder before use.
+    expected: Option<HeadFormat>,
+}
+
+fn large_picture(size: Size) -> bool {
+    size.w
+        .checked_mul(size.h)
+        .is_some_and(|pixels| pixels >= 2560 * 1440)
+}
+
+#[derive(Clone, Copy)]
+struct HeadFormat {
+    size: Size,
+    fps: u8,
+    bitrate: u32,
+}
+
+impl HeadFormat {
+    fn predict(native: &IMFMediaType, fps: u8) -> Option<Self> {
+        let size = even_shown_size(native)?;
+        if !large_picture(size) || !uses_hardware_encoder(size) {
+            return None;
+        }
+        // SAFETY: a plain getter on the stored stream's live media type.
+        let stored = unsafe { native.GetUINT32(&MF_MT_AVG_BITRATE) }.unwrap_or(0);
+        Some(Self {
+            size,
+            fps,
+            bitrate: stored.max(bitrate_bps(size, fps)),
+        })
+    }
+
+    fn matches(self, decoded: &VideoMeta, fps: u8) -> bool {
+        self.size == decoded.predicted_out
+            && self.fps == fps
+            && self.bitrate == decoded.bitrate.max(bitrate_bps(self.size, fps))
+    }
 }
 
 /// Encodes the range again, hardware encoder first, then Windows' software one; with `head`
@@ -695,6 +735,22 @@ fn with_decoder(
     })
 }
 
+/// A 4K NV12 picture costs about 12 MiB. The hardware writer can accept
+/// most of a smart trim's first second before returning any of it. Let it
+/// catch up without dropping pictures. If the driver needs more input to
+/// make progress, stop limiting the queue for the rest of this encode.
+fn wait_for_head(in_flight: impl Fn() -> u64, budget: Duration) -> bool {
+    const HEAD_QUEUE: u64 = 8;
+    let start = Instant::now();
+    while in_flight() >= HEAD_QUEUE {
+        if start.elapsed() >= budget {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
 /// Decodes and encodes again into `out`: the range with its sound, or the smart trim's
 /// `head` of it. Every Media Foundation object is released before it returns, so the file at
 /// `out` is closed. `hardware_failed` tells whether a failure came from a hardware encoder
@@ -834,6 +890,17 @@ fn encode(
             }
         },
         || -> Result<(), MediaError> {
+            // The smart trim already read the native type. Open its picture-only
+            // writer while the decoder starts. A miss or failed open takes the
+            // ordinary path below with the decoder's parameters and fallbacks.
+            let prepared = head
+                .and_then(|h| h.expected)
+                .filter(|_| hardware)
+                .and_then(|f| {
+                    Writer::open(out_path, f.size, f.fps, f.bitrate, None, true)
+                        .ok()
+                        .map(|writer| (f, writer))
+                });
             let meta = meta_rx
                 .recv()
                 .map_err(|_| MediaError::Encoder("trim: decoder thread stopped".into()))??;
@@ -853,7 +920,11 @@ fn encode(
             // seeking and producing the first frames. If frame 0 reports a different actual
             // size, recreate the writer before writing any sample.
             let mut writer_size = meta.predicted_out;
-            let mut out = if writer_size.w > 0 && writer_size.h > 0 {
+            // Release a mismatched writer before reopening the same file.
+            let prepared = prepared.filter(|(f, _)| f.matches(&meta, fps));
+            let mut out = if let Some((_, writer)) = prepared {
+                Some(writer)
+            } else if writer_size.w > 0 && writer_size.h > 0 {
                 let bitrate = meta.bitrate.max(bitrate_bps(writer_size, fps));
                 Some(Writer::create(
                     out_path,
@@ -867,6 +938,7 @@ fn encode(
                 None
             };
 
+            let mut limit_head = head.is_some();
             let mut loop_result: Result<(), MediaError> = Ok(());
             for item in &frame_rx {
                 let frame = match item {
@@ -893,6 +965,12 @@ fn encode(
                     loop_result = Err(MediaError::Unsupported("the clip's picture is empty"));
                     break;
                 };
+                if limit_head && writer.hardware && large_picture(writer_size) {
+                    limit_head = wait_for_head(
+                        || in_encoder(&writer.writer, writer.video),
+                        Duration::from_millis(50),
+                    );
+                }
                 if let Err(e) = writer.video(&frame.sample.0, frame.at, frame.duration) {
                     loop_result = Err(e);
                     break;
@@ -1835,6 +1913,48 @@ mod tests {
             } else {
                 assert!(matches!(result, Err(MediaError::DiskFull)));
             }
+        }
+    }
+
+    #[test]
+    fn only_a_matching_large_head_can_keep_its_prepared_writer() {
+        let size = Size { w: 2560, h: 1440 };
+        assert!(large_picture(size));
+        assert!(large_picture(Size { w: 2160, h: 3840 }));
+        assert!(!large_picture(Size { w: 1920, h: 1080 }));
+        assert!(!large_picture(Size {
+            w: u32::MAX,
+            h: u32::MAX
+        }));
+        let fps = 60;
+        let bitrate = bitrate_bps(size, fps);
+        let prepared = HeadFormat { size, fps, bitrate };
+        let mut meta = VideoMeta {
+            fps: 30,
+            bitrate: 0,
+            predicted_out: size,
+        };
+        // A clip with missing frames can have a lower average frame rate.
+        // Match the rate set for the writer and the applied bitrate floor.
+        assert!(prepared.matches(&meta, fps));
+        assert!(!prepared.matches(&meta, meta.fps));
+        meta.bitrate = bitrate + 1;
+        assert!(!prepared.matches(&meta, fps));
+        meta.bitrate = bitrate;
+        assert!(prepared.matches(&meta, fps));
+        meta.predicted_out.h -= 2;
+        assert!(!prepared.matches(&meta, fps));
+    }
+
+    #[test]
+    fn a_full_head_queue_cannot_hold_up_a_driver_that_needs_more_input() {
+        // With no budget left a full queue disables the limit straight
+        // away. A free slot or unavailable statistics (0) let us continue.
+        for n in [0, 1, 7] {
+            assert!(wait_for_head(|| n, Duration::ZERO));
+        }
+        for n in [8, 9, u64::MAX] {
+            assert!(!wait_for_head(|| n, Duration::ZERO));
         }
     }
 

@@ -54,6 +54,41 @@ git merge -q --no-ff -m restore "$restored"
 check true pull_request "$base"
 check true pull_request "$renamed"
 
+# Pure documentation and each repository guide skip the desktop jobs.
+before_docs=$(git rev-parse HEAD)
+mkdir -p docs/images crates/sample/src
+echo guide > docs/guide.md
+touch docs/images/example.svg
+git add docs
+git commit -qm docs
+check false push "$before_docs"
+check true workflow_dispatch "$before_docs"
+
+for guide in CONTRIBUTING.md SECURITY.md; do
+    before_guide=$(git rev-parse HEAD)
+    touch "$guide"
+    git add "$guide"
+    git commit -qm "$guide"
+    check false push "$before_guide"
+done
+
+before_code=$(git rev-parse HEAD)
+echo changed >> docs/guide.md
+echo 'fn main() {}' > crates/sample/src/main.rs
+git add docs crates
+git commit -qm mixed
+check true push "$before_code"
+
+before_move=$(git rev-parse HEAD)
+git mv crates/sample/src/main.rs docs/example.rs
+git commit -qm move
+check true push "$before_move"
+
+before_delete=$(git rev-parse HEAD)
+git rm -q docs/guide.md
+git commit -qm delete
+check false push "$before_delete"
+
 # Even valid-looking output must not suppress checks if Git failed.
 git() { printf 'README.md\0'; return 1; }
 export -f git
