@@ -11,12 +11,16 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_SUCCESS, FILETIME, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT,
     SYSTEMTIME, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
+use windows::Win32::Graphics::Dwm::{
+    DWM_TIMING_INFO, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetCompositionTimingInfo,
+    DwmGetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
-    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardOwner,
+    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -43,18 +47,20 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_LBUTTON, VK_LCONTROL, VK_LSHIFT,
-    VK_LWIN, VK_RETURN, VK_SNAPSHOT,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
+    VIRTUAL_KEY, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RBUTTON,
+    VK_RCONTROL, VK_RETURN, VK_RMENU, VK_SNAPSHOT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, EnumWindows, GA_ROOT, GUITHREADINFO, GetAncestor,
-    GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
-    GetSystemMetrics, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_MESSAGE,
-    HWND_TOPMOST, IsWindowVisible, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SetCursorPos, SetForegroundWindow,
-    SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WindowFromPoint,
+    CreateWindowExW, DestroyWindow, EnumWindows, GA_ROOT, GUI_INMENUMODE, GUITHREADINFO,
+    GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
+    GetSystemMetrics, GetWindowDisplayAffinity, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, HWND_MESSAGE, HWND_TOPMOST, IsWindowVisible, MSG, PM_NOREMOVE,
+    PeekMessageW, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SendMessageTimeoutW, SetCursorPos, SetForegroundWindow, SetWindowPos, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_CLOSE, WindowFromPoint,
 };
 use windows::core::{BOOL, PWSTR, w};
 
@@ -106,7 +112,7 @@ fn key(vk: u16, up: bool) -> INPUT {
     } else {
         KEYBD_EVENT_FLAGS(0)
     };
-    if vk == VK_LWIN.0 || vk == VK_SNAPSHOT.0 {
+    if vk == VK_LWIN.0 || vk == VK_SNAPSHOT.0 || vk == VK_RMENU.0 || vk == VK_RCONTROL.0 {
         flags |= KEYEVENTF_EXTENDEDKEY;
     }
     INPUT {
@@ -272,6 +278,23 @@ pub fn ctrl(down: bool) -> bool {
     send(&[key(VK_LCONTROL.0, !down)])
 }
 
+/// One half of a Shift hold (for Shift+click on Copy).
+pub fn shift(down: bool) -> bool {
+    send(&[key(VK_LSHIFT.0, !down)])
+}
+
+/// One half of a Left or Right Alt hold.
+pub fn alt(right: bool, down: bool) -> bool {
+    let vk = if right { VK_RMENU.0 } else { VK_LMENU.0 };
+    send(&[key(vk, !down)])
+}
+
+/// Whether either Alt key is currently down according to Windows' input thread.
+pub fn alt_held() -> bool {
+    // SAFETY: plain call.
+    unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) < 0 }
+}
+
 /// Presses `vk` with Ctrl held (Ctrl+C, Ctrl+Z).
 pub fn press_ctrl(vk: u16) -> bool {
     send(&[
@@ -280,6 +303,83 @@ pub fn press_ctrl(vk: u16) -> bool {
         key(vk, true),
         key(VK_LCONTROL.0, true),
     ])
+}
+
+/// Presses `vk` with Ctrl+Shift held (Ctrl+Shift+C).
+pub fn press_ctrl_shift(vk: u16) -> bool {
+    send(&[
+        key(VK_LCONTROL.0, false),
+        key(VK_LSHIFT.0, false),
+        key(vk, false),
+        key(vk, true),
+        key(VK_LSHIFT.0, true),
+        key(VK_LCONTROL.0, true),
+    ])
+}
+
+/// Presses `vk` with Ctrl+Shift held, returning the QPC timestamp right before `vk` goes down.
+/// Releases Shift and Ctrl in the same `SendInput` batch with no trailing sleep so callers
+/// timing clipboard arrival can begin polling immediately.
+pub fn press_ctrl_shift_timed(clock: &Qpc, vk: u16) -> Option<i64> {
+    if !send(&[key(VK_LCONTROL.0, false), key(VK_LSHIFT.0, false)]) {
+        let _ = send(&[key(VK_LSHIFT.0, true), key(VK_LCONTROL.0, true)]);
+        return None;
+    }
+    std::thread::sleep(DEFAULT_PREFIX_LEAD);
+    let t0 = clock.now();
+    let ok = send(&[
+        key(vk, false),
+        key(vk, true),
+        key(VK_LSHIFT.0, true),
+        key(VK_LCONTROL.0, true),
+    ]);
+    if !ok {
+        let _ = send(&[key(VK_LSHIFT.0, true), key(VK_LCONTROL.0, true)]);
+        return None;
+    }
+    Some(t0)
+}
+
+/// Presses Left or Right Alt + PrtScn, returning the QPC timestamp right before PrtScn goes
+/// down. Releases Alt in the same `SendInput` batch with no trailing sleep so callers timing
+/// clipboard arrival can begin polling immediately.
+pub fn press_alt_print_screen(right_alt: bool, clock: &Qpc) -> Option<i64> {
+    let alt_vk = if right_alt { VK_RMENU.0 } else { VK_LMENU.0 };
+    if !send(&[key(alt_vk, false)]) {
+        let _ = send(&[key(alt_vk, true)]);
+        return None;
+    }
+    std::thread::sleep(DEFAULT_PREFIX_LEAD);
+    let t0 = clock.now();
+    let ok = send(&[
+        key(VK_SNAPSHOT.0, false),
+        key(VK_SNAPSHOT.0, true),
+        key(alt_vk, true),
+    ]);
+    if !ok {
+        let _ = send(&[key(alt_vk, true)]);
+        return None;
+    }
+    Some(t0)
+}
+
+/// Holds Left or Right Alt, sends one PrtScn key-down followed by `extra_repeats` repeated
+/// PrtScn key-downs (simulating a held key's auto-repeat), then releases PrtScn and Alt.
+pub fn hold_alt_print_screen_repeat(right_alt: bool, extra_repeats: usize) -> bool {
+    let alt_vk = if right_alt { VK_RMENU.0 } else { VK_LMENU.0 };
+    if !send(&[key(alt_vk, false)]) {
+        return false;
+    }
+    std::thread::sleep(DEFAULT_PREFIX_LEAD);
+    let mut ok = send(&[key(VK_SNAPSHOT.0, false)]);
+    for _ in 0..extra_repeats {
+        std::thread::sleep(Duration::from_millis(15));
+        ok &= send(&[key(VK_SNAPSHOT.0, false)]);
+    }
+    ok &= send(&[key(VK_SNAPSHOT.0, true)]);
+    std::thread::sleep(Duration::from_millis(5));
+    let released = send(&[key(alt_vk, true)]);
+    ok && released
 }
 
 /// Presses plain PrtScn, as the keyboard sends it (an extended key).
@@ -412,6 +512,28 @@ pub fn left_button(down: bool) -> bool {
     }])
 }
 
+/// The right button down or up, where the pointer is.
+pub fn right_button(down: bool) -> bool {
+    let flags: MOUSE_EVENT_FLAGS = if down {
+        MOUSEEVENTF_RIGHTDOWN
+    } else {
+        MOUSEEVENTF_RIGHTUP
+    };
+    send(&[INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }])
+}
+
 struct Search {
     pid: u32,
     class: Vec<u16>,
@@ -460,6 +582,12 @@ pub fn overlay_probe(hwnd: isize, question: usize, arg: isize) -> usize {
     ask_window(hwnd, snip_win::overlay_probe::MESSAGE, question, arg)
 }
 
+/// Sends a synchronous command or query to a `pattern.exe` window (`WM_APP + ...`), returning
+/// its `LRESULT` or 0 on timeout/failure.
+pub fn send_window_cmd(hwnd: isize, msg: u32, wp: usize, lp: isize) -> usize {
+    ask_window(hwnd, msg, wp, lp)
+}
+
 fn ask_window(hwnd: isize, msg: u32, wp: usize, lp: isize) -> usize {
     let mut result = 0usize;
     // SAFETY: a plain call; the result is written to a live local. A vanished window makes
@@ -471,7 +599,7 @@ fn ask_window(hwnd: isize, msg: u32, wp: usize, lp: isize) -> usize {
             WPARAM(wp),
             LPARAM(lp),
             SMTO_ABORTIFHUNG,
-            200,
+            2000,
             Some(&raw mut result),
         )
     };
@@ -498,6 +626,47 @@ pub fn window_rect(hwnd: isize) -> Option<[i32; 4]> {
     // SAFETY: `r` is a live local.
     unsafe { GetWindowRect(HWND(hwnd as *mut _), &mut r) }.ok()?;
     Some([r.left, r.top, r.right, r.bottom])
+}
+
+/// The window's visible frame (`DWMWA_EXTENDED_FRAME_BOUNDS`), excluding invisible resize
+/// borders.
+pub fn extended_frame_bounds(hwnd: isize) -> Option<[i32; 4]> {
+    let mut r = RECT::default();
+    // SAFETY: `r` is a live RECT whose size is passed.
+    unsafe {
+        DwmGetWindowAttribute(
+            HWND(hwnd as *mut _),
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut r).cast(),
+            size_of::<RECT>() as u32,
+        )
+    }
+    .ok()?;
+    Some([r.left, r.top, r.right, r.bottom])
+}
+
+/// The window's display affinity (`GetWindowDisplayAffinity`).
+pub fn window_display_affinity(hwnd: isize) -> Option<u32> {
+    let mut affinity = 0u32;
+    // SAFETY: `affinity` is a live local.
+    unsafe { GetWindowDisplayAffinity(HWND(hwnd as *mut _), &mut affinity) }.ok()?;
+    Some(affinity)
+}
+
+/// Whether `hwnd`'s GUI thread is currently in menu mode (`GUI_INMENUMODE`).
+pub fn in_menu_mode(hwnd: isize) -> bool {
+    // SAFETY: plain queries; `info` is a live local with its size set.
+    unsafe {
+        let thread = GetWindowThreadProcessId(HWND(hwnd as *mut _), None);
+        if thread == 0 {
+            return false;
+        }
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        GetGUIThreadInfo(thread, &mut info).is_ok() && (info.flags.0 & GUI_INMENUMODE.0) != 0
+    }
 }
 
 /// The DPI of a window of a process the harness started: its monitor's for a per-monitor
@@ -608,6 +777,13 @@ pub fn left_button_held() -> bool {
     state < 0
 }
 
+/// Whether Windows' input thread has the right button down.
+pub fn right_button_held() -> bool {
+    // SAFETY: plain call.
+    let state = unsafe { GetAsyncKeyState(i32::from(VK_RBUTTON.0)) };
+    state < 0
+}
+
 /// Puts a window of a process the harness started among the topmost windows, at their top,
 /// without activating it.
 pub fn make_topmost(hwnd: isize) -> bool {
@@ -683,6 +859,46 @@ pub fn clipboard_has_bitmap() -> bool {
     const CF_DIB: u32 = 8;
     // SAFETY: plain call.
     unsafe { IsClipboardFormatAvailable(CF_DIB) }.is_ok()
+}
+
+/// Whether the clipboard holds files (`CF_HDROP`).
+pub fn clipboard_has_files() -> bool {
+    const CF_HDROP: u32 = 15;
+    // SAFETY: plain call.
+    unsafe { IsClipboardFormatAvailable(CF_HDROP) }.is_ok()
+}
+
+/// Whether the clipboard holds any picture format (`CF_BITMAP`, `CF_DIB`, `CF_DIBV5`, or
+/// registered `"PNG"`).
+pub fn clipboard_has_any_picture() -> bool {
+    const CF_BITMAP: u32 = 2;
+    const CF_DIB: u32 = 8;
+    const CF_DIBV5: u32 = 17;
+    // SAFETY: plain calls; registering an existing format name returns its id.
+    unsafe {
+        if [CF_BITMAP, CF_DIB, CF_DIBV5]
+            .into_iter()
+            .any(|f| IsClipboardFormatAvailable(f).is_ok())
+        {
+            return true;
+        }
+        let png = RegisterClipboardFormatW(w!("PNG"));
+        png != 0 && IsClipboardFormatAvailable(png).is_ok()
+    }
+}
+
+/// The process id owning the clipboard right now, or `None` when the clipboard has no owner
+/// (such as Windows' own Alt+PrtScn bitmap).
+pub fn clipboard_owner_pid() -> Option<u32> {
+    // SAFETY: plain read-only queries; `pid` is a live local.
+    let owner = unsafe { GetClipboardOwner() }.ok()?;
+    if owner.is_invalid() {
+        return None;
+    }
+    let mut pid = 0u32;
+    // SAFETY: `pid` is a live local.
+    unsafe { GetWindowThreadProcessId(owner, Some(&mut pid)) };
+    (pid != 0).then_some(pid)
 }
 
 /// Whether process `pid` still runs. A process that has ended stays openable, and its
