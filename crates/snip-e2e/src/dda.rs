@@ -197,7 +197,12 @@ impl Duplication {
     /// primary monitor origin is `(0, 0)`). Opens a fresh Desktop Duplication session so the
     /// first acquired frame with `LastPresentTime != 0` reflects the current desktop even
     /// when nothing is animating.
-    pub fn capture_rect(rect: Rect) -> Result<Bitmap, String> {
+    /// Check the test windows before every attempt and again after waiting.
+    pub fn capture_rect(
+        rect: Rect,
+        mut guard: impl FnMut() -> Result<(), String>,
+    ) -> Result<Bitmap, String> {
+        guard()?;
         if rect.is_empty() || rect.left < 0 || rect.top < 0 {
             return Err(format!("capture_rect: invalid rect {rect:?}"));
         }
@@ -212,19 +217,25 @@ impl Duplication {
         let staging = create_staging_texture(&p.device, size)?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
+            guard()?;
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
             // SAFETY: both out pointers are live locals.
             match unsafe { p.dup.AcquireNextFrame(100, &mut info, &mut resource) } {
                 Ok(()) => {
                     let result = if info.LastPresentTime != 0 {
-                        Some(read_region(&p.context, &staging, resource, rect))
+                        // Never leave an acquired frame held when the guard fails.
+                        Some(
+                            guard()
+                                .and_then(|()| read_region(&p.context, &staging, resource, rect)),
+                        )
                     } else {
                         None
                     };
                     // SAFETY: a frame was acquired above.
                     let _ = unsafe { p.dup.ReleaseFrame() };
                     if let Some(bitmap) = result {
+                        guard()?;
                         return bitmap;
                     }
                 }

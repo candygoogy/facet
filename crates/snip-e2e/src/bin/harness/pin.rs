@@ -132,7 +132,7 @@ pub(super) fn run(ctx: &Ctx, pid: u32, report: &mut impl FnMut(String, Result<()
             Case::TallPin => case_tall_pin(ctx, pid),
             Case::TenPinsMemoryAndLastClose => case_ten_pins_memory(ctx, pid),
         };
-        if result.is_err() {
+        if result.is_err() && !ctx.halt.is_set() {
             close_all_pins(pid);
             close_all_snip_windows(pid);
             drop_saved_files(ctx);
@@ -172,6 +172,9 @@ fn visible_pins(pid: u32) -> Vec<isize> {
 }
 
 fn close_pin(ctx: &Ctx, pin_h: isize) -> Result<(), String> {
+    if ctx.halt.is_set() {
+        return Err(ctx.halt.why());
+    }
     let before = ctx.log.mark();
     if !sys::close_window(pin_h) {
         return Err("could not post WM_CLOSE to pin".to_owned());
@@ -204,23 +207,157 @@ fn park_away_from(ctx: &Ctx, avoid: Rect) -> Result<(), String> {
     Ok(())
 }
 
-/// Captures `rect` from DWM until two consecutive compositor frames are identical and
-/// `settled` holds (avoiding any fixed sleep for entrance animations). Returns the last
-/// captured frame on timeout so callers report the exact pixel mismatch.
-fn capture_pin_settled(
-    rect: Rect,
-    mut settled: impl FnMut(&Bitmap) -> bool,
-) -> Result<Bitmap, String> {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut prev: Option<Bitmap> = None;
-    loop {
-        let _ = snip_win::wait_for_composition();
-        let frame = Duplication::capture_rect(rect)?;
-        if prev.as_ref().is_some_and(|p| p == &frame) && settled(&frame) {
-            return Ok(frame);
+/// A visible test window must still be on this desktop. IsWindowVisible alone
+/// also accepts minimized and DWM-cloaked windows.
+fn drawn(h: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+
+    let hwnd = HWND(h as *mut _);
+    let mut cloaked = 0u32;
+    // SAFETY: plain queries. DWMWA_CLOAKED writes one DWORD to the live local.
+    // A vanished window or a failed query must stop the capture.
+    sys::is_visible(h)
+        && unsafe {
+            !IsIconic(hwnd).as_bool()
+                && DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAKED,
+                    (&raw mut cloaked).cast(),
+                    size_of::<u32>() as u32,
+                )
+                .is_ok()
+                && cloaked == 0
         }
-        if Instant::now() >= deadline {
-            return Ok(frame);
+}
+
+/// A point hit-test misses non-activating and click-through windows. Walk
+/// from the top to this exact pin, allowing only its own transparent chrome.
+fn uncovered(pid: u32, pin: isize, rect: Rect) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GW_HWNDNEXT, GetTopWindow, GetWindow};
+
+    let chrome = sys::windows_of(pid, "snip.pinchrome");
+    // SAFETY: read-only z-order queries. Stop on failure or a changing list.
+    let Ok(mut window) = (unsafe { GetTopWindow(None) }) else {
+        return false;
+    };
+    for _ in 0..512 {
+        let h = window.0 as isize;
+        if h == pin {
+            return true;
+        }
+        if sys::is_visible(h) && !chrome.contains(&h) {
+            let Some(other) = sys::window_rect(h) else {
+                return false;
+            };
+            if rect.intersect(&rect_of(other)).is_some() {
+                return false;
+            }
+        }
+        // SAFETY: a plain query on the handle just returned by Windows.
+        let Ok(next) = (unsafe { GetWindow(window, GW_HWNDNEXT) }) else {
+            return false;
+        };
+        window = next;
+    }
+    false
+}
+
+fn guard_pin(ctx: &Ctx, pid: u32, pin: isize, rect: Rect, focused: bool) -> Result<(), String> {
+    if ctx.halt.is_set() {
+        return Err(ctx.halt.why());
+    }
+    let pattern_pid = ctx.pattern_pid.get();
+    let front = sys::foreground_window();
+    let (x, y) = centre_of(rect);
+    if pid != 0
+        && pid == ctx.snip_pid.get()
+        && pattern_pid != 0
+        && ctx.covering_pattern().is_some_and(|pattern| {
+            drawn(pattern)
+                && (front == pin
+                    || (!focused
+                        && (front == pattern
+                            || sys::windows_of(pattern_pid, super::PATTERN_FOCUS_CLASS)
+                                .contains(&front))))
+        })
+        && sys::windows_of(pid, PIN_CLASS).contains(&pin)
+        && drawn(pin)
+        && sys::window_rect(pin).map(rect_of) == Some(rect)
+        && uncovered(pid, pin, rect)
+        && sys::window_at(x, y) == pin
+        && sys::foreground_window() == front
+        && !ctx.halt.is_set()
+    {
+        Ok(())
+    } else {
+        ctx.halt
+            .stop("pin, test pattern or foreground lost. Pin check stopped".to_owned());
+        Err(ctx.halt.why())
+    }
+}
+
+/// Activate and copy the verified pin before comparing it with the compositor.
+/// This lets us verify every marked and cropped pixel without returning a screen image.
+fn copy_pin(
+    ctx: &Ctx,
+    pid: u32,
+    pin: isize,
+    rect: Rect,
+    limit: Duration,
+) -> Result<Bitmap, String> {
+    guard_pin(ctx, pid, pin, rect, false)?;
+    focus_pin(pin)?;
+    park_away_from(ctx, rect)?;
+    guard_pin(ctx, pid, pin, rect, true)?;
+    sys::empty_clipboard();
+    let seq = sys::clipboard_sequence();
+    if !sys::press_ctrl(u16::from(b'C')) {
+        return Err("Ctrl+C on pin was refused".to_owned());
+    }
+    wait::clipboard_change(seq, limit)?;
+    clipboard_picture(limit)
+}
+
+/// Two matching compositor frames must both belong to the same test. A
+/// timeout, interruption or bad picture never supplies pixels to the caller.
+fn capture_pin_settled(
+    ctx: &Ctx,
+    pid: u32,
+    pin: isize,
+    rect: Rect,
+    settled: impl FnMut(&Bitmap) -> bool,
+) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let check = || guard_pin(ctx, pid, pin, rect, true);
+    wait_for_pin_pixels(
+        check,
+        || {
+            let _ = snip_win::wait_for_composition();
+            Duplication::capture_rect(rect, check)
+        },
+        settled,
+        || Instant::now() >= deadline,
+    )
+}
+
+fn wait_for_pin_pixels(
+    mut guard: impl FnMut() -> Result<(), String>,
+    mut read: impl FnMut() -> Result<Bitmap, String>,
+    mut settled: impl FnMut(&Bitmap) -> bool,
+    expired: impl Fn() -> bool,
+) -> Result<(), String> {
+    let mut prev = None;
+    loop {
+        guard()?;
+        let frame = read()?;
+        guard()?;
+        if expired() {
+            return Err("timed out waiting for matching pin pixels".to_owned());
+        }
+        if prev.as_ref() == Some(&frame) && settled(&frame) {
+            return Ok(());
         }
         prev = Some(frame);
     }
@@ -332,37 +469,19 @@ fn case_marked_pin_actions(ctx: &Ctx, pid: u32) -> Result<(), String> {
     })?;
 
     let result = (|| {
-        park_away_from(ctx, bounds)?;
-        // 1. Shown pixels on screen match exact pen stroke + exact untouched pattern pixels.
-        let shown = capture_pin_settled(bounds, |bmp| {
-            has_line(bmp, 96..105, 60, 340)
-                && bmp.pixel(10, 10) == Some(ctx.expected(bounds.left + 10, bounds.top + 10))
-        })?;
-        if !has_line(&shown, 96..105, 60, 340) {
-            return Err("marked pin on screen is missing the pen stroke".to_owned());
+        let copied = copy_pin(ctx, pid, pin_h, bounds, CLIPBOARD_LIMIT)?;
+        if !has_line(&copied, 96..105, 60, 340) {
+            return Err("marked pin is missing the pen stroke".to_owned());
         }
         for y in (0u32..80).chain(120..300) {
             for x in 0u32..400 {
                 let want = ctx.expected(bounds.left + x as i32, bounds.top + y as i32);
-                if shown.pixel(x, y) != Some(want) {
-                    return Err(format!(
-                        "marked pin shown pixel ({x},{y}) got {:?}, want {want:?}",
-                        shown.pixel(x, y)
-                    ));
+                if copied.pixel(x, y) != Some(want) {
+                    return Err(format!("marked pin pixel mismatch at ({x},{y})"));
                 }
             }
         }
-
-        // 2. Copy from pin (`Ctrl+C`): exact bit-for-bit match with shown pixels.
-        focus_pin(pin_h)?;
-        sys::empty_clipboard();
-        let seq = sys::clipboard_sequence();
-        if !sys::press_ctrl(u16::from(b'C')) {
-            return Err("Ctrl+C on marked pin was refused".to_owned());
-        }
-        wait::clipboard_change(seq, CLIPBOARD_LIMIT)?;
-        let copied = clipboard_picture(CLIPBOARD_LIMIT)?;
-        check_bitmaps_equal("marked pin Ctrl+C vs shown", &copied, &shown)?;
+        capture_pin_settled(ctx, pid, pin_h, bounds, |frame| frame == &copied)?;
 
         // 3. Save from pin (`Ctrl+S`): exact bit-for-bit match with copied pixels.
         let save_path = ctx.shots.join("pin-marked.png");
@@ -455,23 +574,9 @@ fn case_cropped_pin(ctx: &Ctx, pid: u32) -> Result<(), String> {
                 cropped.size()
             ));
         }
-        park_away_from(ctx, pin_rect)?;
-        let shown = capture_pin_settled(pin_rect, |bmp| {
-            bmp.pixel(10, 10) == Some(ctx.expected(cropped.left + 10, cropped.top + 10))
-                && bmp.pixel(290, 210) == Some(ctx.expected(cropped.left + 290, cropped.top + 210))
-        })?;
-        check_rect(ctx, &shown, cropped).map_err(|e| format!("cropped pin shown pixels: {e}"))?;
-
-        focus_pin(pin_h)?;
-        sys::empty_clipboard();
-        let seq = sys::clipboard_sequence();
-        if !sys::press_ctrl(u16::from(b'C')) {
-            return Err("Ctrl+C on cropped pin was refused".to_owned());
-        }
-        wait::clipboard_change(seq, CLIPBOARD_LIMIT)?;
-        let copied = clipboard_picture(CLIPBOARD_LIMIT)?;
+        let copied = copy_pin(ctx, pid, pin_h, pin_rect, CLIPBOARD_LIMIT)?;
         check_rect(ctx, &copied, cropped).map_err(|e| format!("cropped pin Ctrl+C: {e}"))?;
-        check_bitmaps_equal("cropped pin Ctrl+C vs shown", &copied, &shown)
+        capture_pin_settled(ctx, pid, pin_h, pin_rect, |frame| frame == &copied)
     })();
 
     let closed = close_pin(ctx, pin_h);
@@ -538,39 +643,17 @@ fn case_tall_pin(ctx: &Ctx, pid: u32) -> Result<(), String> {
                 "tall pin rect {pin_rect:?} did not keep tall aspect ratio"
             ));
         }
-        park_away_from(ctx, pin_rect)?;
+        let copied = copy_pin(ctx, pid, pin_h, pin_rect, Duration::from_secs(15))?;
+        check_bitmaps_equal("tall pin Ctrl+C vs thumbnail", &copied, &expected)?;
         let lx = (pin_rect.width() / 4).max(2);
         let y_top = pin_rect.height() / 6;
         let y_mid = pin_rect.height() / 2;
         let y_bot = pin_rect.height() * 5 / 6;
-        let shown = capture_pin_settled(pin_rect, |bmp| {
+        capture_pin_settled(ctx, pid, pin_h, pin_rect, |bmp| {
             bmp.pixel(lx, y_top) == Some(BAND_TOP)
                 && bmp.pixel(lx, y_mid) == Some(BAND_MID)
                 && bmp.pixel(lx, y_bot) == Some(BAND_BOT)
         })?;
-        for (name, y, want) in [
-            ("top band", y_top, BAND_TOP),
-            ("middle band", y_mid, BAND_MID),
-            ("bottom band", y_bot, BAND_BOT),
-        ] {
-            let got = shown.pixel(lx, y);
-            if got != Some(want) {
-                return Err(format!(
-                    "tall pin on-screen {name} at ({lx},{y}) got {got:?}, want {want:?}"
-                ));
-            }
-        }
-
-        // Copy from tall pin (`Ctrl+C`): exact bit-for-bit equality with `snip_render::thumbnail`.
-        focus_pin(pin_h)?;
-        sys::empty_clipboard();
-        let seq = sys::clipboard_sequence();
-        if !sys::press_ctrl(u16::from(b'C')) {
-            return Err("Ctrl+C on tall pin was refused".to_owned());
-        }
-        wait::clipboard_change(seq, Duration::from_secs(15))?;
-        let copied = clipboard_picture(Duration::from_secs(15))?;
-        check_bitmaps_equal("tall pin Ctrl+C vs thumbnail", &copied, &expected)?;
 
         // Save from tall pin (`Ctrl+S`): exact bit-for-bit equality with `snip_render::thumbnail`.
         let save_path = ctx.shots.join("pin-tall.png");
@@ -685,6 +768,55 @@ fn case_ten_pins_memory(ctx: &Ctx, pid: u32) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lost_pin_guard_stops_before_reading_or_using_the_next_frame() {
+        use std::cell::Cell;
+        for lost_at in 0usize..4 {
+            let polls = Cell::new(0);
+            let reads = Cell::new(0);
+            let result = wait_for_pin_pixels(
+                || {
+                    let n = polls.replace(polls.get() + 1);
+                    (n < lost_at)
+                        .then_some(())
+                        .ok_or_else(|| "interrupted".to_owned())
+                },
+                || {
+                    reads.set(reads.get() + 1);
+                    Ok(tall_pin_bitmap(2, 3))
+                },
+                |_| true,
+                || reads.get() >= 3,
+            );
+            assert_eq!(result.unwrap_err(), "interrupted");
+            assert_eq!(reads.get(), lost_at.div_ceil(2));
+        }
+    }
+
+    #[test]
+    fn a_pin_timeout_cannot_release_an_unverified_frame() {
+        let result =
+            wait_for_pin_pixels(|| Ok(()), || Ok(tall_pin_bitmap(2, 3)), |_| false, || true);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn only_a_matching_stable_pair_can_pass_the_pin_check() {
+        let mut frames = [2, 2, 3, 3].into_iter();
+        let mut accepted = Vec::new();
+        let result = wait_for_pin_pixels(
+            || Ok(()),
+            || Ok(tall_pin_bitmap(2, frames.next().expect("too many reads"))),
+            |frame| {
+                accepted.push(frame.size.h);
+                frame.size.h == 3
+            },
+            || false,
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(accepted, [2, 3]);
+    }
 
     #[test]
     fn tall_pin_bitmap_has_three_solid_bands_on_left_and_varying_right() {
