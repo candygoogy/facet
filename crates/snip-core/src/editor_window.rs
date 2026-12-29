@@ -9390,7 +9390,8 @@ mod tests {
             (true, true, false),
             (true, false, true),
         ] {
-            let e = held_auto_copying();
+            let e = editor_with_text(pattern(300, 200));
+            e.set_auto_copy(true);
             let mut s = e.state.borrow_mut();
             redact_step(&mut s, redaction(20.0));
             s.copy_text = |text, reply| {
@@ -9398,6 +9399,7 @@ mod tests {
                 REPLY.with_borrow_mut(|r| *r = Some(reply));
             };
             s.markup.set_scan_text(true);
+            assert!(s.markup.scan_text_on());
             s.copy_words("copied words");
             assert!(s.copy_due && s.toast.is_none());
             if edited {
