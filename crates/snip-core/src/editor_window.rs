@@ -12334,7 +12334,9 @@ mod tests {
     fn the_context_menu_key_opens_the_menu_and_the_keys_use_it() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_UP};
         use windows::Win32::UI::WindowsAndMessaging::WM_CONTEXTMENU;
-        let e = plain_editor(None, false);
+        // The six-row menu opens above a selection near the bottom.
+        // Leave room below this shape to check its top-left anchor.
+        let e = editor_with_text(pattern(400, 600));
         click(&e, ControlId::Shapes);
         let (a, b) = (over(&e, 50.0, 20.0), over(&e, 150.0, 80.0));
         send(&e, WM_LBUTTONDOWN, MK_LBUTTON, a);
