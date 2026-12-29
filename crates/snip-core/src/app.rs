@@ -2499,6 +2499,15 @@ impl Delivery {
     }
 }
 
+/// Delivery of the warning at the front of the queue.
+#[derive(Default, PartialEq, Eq)]
+enum Warning {
+    #[default]
+    Ready,
+    Showing,
+    Deferred,
+}
+
 /// What still has to show after the copy has answered ([`next_show`]).
 #[derive(Default)]
 struct Waiting {
@@ -2508,7 +2517,7 @@ struct Waiting {
     /// Failed saves with no card. Never keep a picture just for a toast.
     warnings: std::collections::VecDeque<(u64, Rect)>,
     /// Quit and update must let a warning finish, even if its first frame is still due.
-    warning_showing: Option<(u64, Rect)>,
+    warning: Warning,
     /// Attempt that produced the picture, distinct from its delivery id.
     picture_attempt: Option<u64>,
     /// The toast, for a capture with these bounds, and what it says. Set when the picture
@@ -2523,12 +2532,40 @@ struct Waiting {
 
 impl Waiting {
     fn warning_pending(&self) -> bool {
-        self.warning_showing.is_some() || !self.warnings.is_empty()
+        !self.warnings.is_empty()
     }
 
     fn interrupt_warning(&mut self) {
-        if let Some(warning) = self.warning_showing.take() {
-            self.warnings.push_front(warning);
+        if self.warning == Warning::Showing {
+            self.warning = Warning::Ready;
+        }
+    }
+
+    fn retry_delivery(&mut self) {
+        if self.warning == Warning::Deferred {
+            self.warning = Warning::Ready;
+        }
+        for f in &mut self.recovery.pending {
+            if f.offer == Offer::Deferred && f.source.corner_card {
+                f.offer = Offer::Waiting;
+                // Retry the card first. Restore its backup if it never showed.
+                if let Some(i) = self.warnings.iter().position(|(id, _)| *id == f.source.id)
+                    && (i != 0 || self.warning != Warning::Showing)
+                {
+                    f.source.warning_area = self.warnings.remove(i).map(|(_, area)| area);
+                }
+            }
+        }
+    }
+
+    fn finish_warning(&mut self, failed: bool) {
+        if self.warning == Warning::Showing {
+            if failed {
+                self.warning = Warning::Deferred;
+            } else {
+                self.warnings.pop_front();
+                self.warning = Warning::Ready;
+            }
         }
     }
 
@@ -3039,6 +3076,8 @@ pub struct App {
     #[cfg(test)]
     test_cards: Option<Sender<(u64, PreviewNote)>>,
     #[cfg(test)]
+    test_toast: Option<Sender<ToastSays>>,
+    #[cfg(test)]
     test_save_elsewhere: Option<PathBuf>,
     keys: Keys,
     /// What the last [`App::apply`] did, with the failed keys kept up to date as keys are
@@ -3437,6 +3476,8 @@ impl App {
             toasts_said: Vec::new(),
             #[cfg(test)]
             test_cards: None,
+            #[cfg(test)]
+            test_toast: None,
             #[cfg(test)]
             test_save_elsewhere: None,
             keys: Keys::default(),
@@ -4564,7 +4605,8 @@ impl App {
             let renderer = self.overlay.as_ref().map(Overlay::renderer);
             if preview.on_frame(signalled, renderer.as_deref()) {
                 // Invalidate the failure card before processing its close callback.
-                self.waiting.recovery.interrupt();
+                drop(renderer);
+                self.defer_failure_card();
             }
         }
         if let Some(toast) = self.toast.as_mut() {
@@ -4595,8 +4637,16 @@ impl App {
     }
 
     fn toast_ended(&mut self) {
-        self.toast = None;
-        self.waiting.warning_showing = None;
+        let failed = self.toast.take().is_some_and(|toast| !toast.presented());
+        self.waiting.finish_warning(failed);
+        self.wake_quit();
+    }
+
+    // A warning or native dialog can end with no frame left to wake Quit.
+    fn wake_quit(&self) {
+        if self.unsaved_round.is_some() {
+            (self.mailbox.waker())();
+        }
     }
 
     /// Handles every message and event already waiting, without blocking. `false` on
@@ -4621,6 +4671,10 @@ impl App {
     /// show over it: `transient::Host::place` raises each to the top of the topmost
     /// windows, above the overlay's (raised once, when it opened), without the focus.
     fn next_waiting(&self) -> Option<Show> {
+        self.next_window(false)
+    }
+
+    fn next_window(&self, installing: bool) -> Option<Show> {
         if self.locked == Some(true) || self.waiting.recovery.paused() {
             return None;
         }
@@ -4634,13 +4688,14 @@ impl App {
         if next.is_some() || busy || held {
             return next;
         }
-        if !self.waiting.warnings.is_empty()
-            && self.waiting.warning_showing.is_none()
+        if let Some((id, _)) = self.waiting.warnings.front()
+            && self.waiting.warning == Warning::Ready
             && self.toast.is_none()
+            && (!installing || self.waiting.recovery.get(*id).is_none())
         {
             return Some(Show::SaveWarning);
         }
-        self.next_recovery()
+        self.next_recovery(installing)
     }
 
     /// Shows the next window that waits, if it may show now; logs the capture's breakdown
@@ -4688,19 +4743,18 @@ impl App {
             Some(Show::NotifyFailure(id)) => self.notify_failure(id),
             Some(Show::Failure(id)) => self.show_failure(id),
             Some(Show::SaveWarning) => {
-                if let Some((id, area)) = self.waiting.warnings.pop_front() {
-                    self.show_toast(
-                        area,
-                        ToastSays::Say(
-                            snip_render::ToastKind::Problem,
-                            crate::editor_window::SAVE_FAILED,
-                        ),
-                    );
-                    let shown = self.toast.is_some();
+                let (_, area) = self.waiting.warnings[0];
+                let line = crate::editor_window::SAVE_FAILED;
+                let says = ToastSays::Say(snip_render::ToastKind::Problem, line);
+                let shown = self.try_toast(area, says);
+                self.waiting.warning = if shown {
                     #[cfg(test)]
-                    let shown = shown || self.test_cards.is_some();
-                    self.waiting.warning_showing = shown.then_some((id, area));
-                }
+                    self.toasts_said.push(line);
+                    Warning::Showing
+                } else {
+                    self.wake_quit();
+                    Warning::Deferred
+                };
             }
             None => self.stage_toast(),
         }
@@ -5188,7 +5242,8 @@ impl App {
         if self.waiting.recovery.card_open() {
             self.preview = None;
         }
-        self.waiting.recovery.device_changed();
+        self.waiting.recovery.interrupt();
+        self.waiting.retry_delivery();
         self.spare_pictures = None;
         info!(generation, "graphics device made again: the windows follow");
         // The staging textures and the clean worker's WinRT wrapper can
@@ -5492,6 +5547,9 @@ impl App {
     /// other, then quits when `quit` and none is left unsaved. A round already under way
     /// goes on (quitting at its end if either asked for it).
     fn ask_unsaved_editors(&mut self, quit: bool) {
+        if quit {
+            self.waiting.retry_delivery();
+        }
         crate::editor_window::KEPT.take();
         match &mut self.unsaved_round {
             Some(round) => round.quit |= quit,
@@ -5723,9 +5781,13 @@ impl App {
                 }
             }
             Event::StopRecording(why) => self.stop_recording_for(why),
-            Event::Back(reason) => self.waiting.recovery.resume(reason),
+            Event::Back(reason) => {
+                self.waiting.recovery.resume(reason);
+                self.waiting.retry_delivery();
+            }
             Event::DisplayOn => {
                 self.waiting.recovery.resume(CloseReason::DisplayOff);
+                self.waiting.retry_delivery();
                 let software = self
                     .renderer
                     .as_ref()
@@ -5785,7 +5847,7 @@ impl App {
                         if action == PreviewAction::Open
                             && !matches!(f.offer, Offer::Opening | Offer::Saving) =>
                     {
-                        self.open_recovery(capture)
+                        self.open_recovery(capture, false)
                     }
                     Some(_) => {}
                 }
@@ -6056,6 +6118,7 @@ impl App {
         if before != Some(true) {
             return;
         }
+        self.waiting.retry_delivery();
         self.schedule_device_retry();
         let Held { toast, clip } = std::mem::take(&mut self.held);
         if let Some((id, clip, auto_save)) = clip {
@@ -8033,6 +8096,7 @@ impl App {
             }
             return;
         }
+        self.waiting.retry_delivery();
         if sound_wanted(copy, &self.settings.screenshots) {
             crate::sound::play_capture_sound();
         }
@@ -8597,18 +8661,27 @@ impl App {
             self.toasts_said.push(line);
         }
         self.waiting.interrupt_warning();
+        self.try_toast(area, says);
+    }
+
+    fn try_toast(&mut self, area: Rect, says: ToastSays) -> bool {
+        #[cfg(test)]
+        if let Some(sink) = &self.test_toast {
+            return sink.send(says).is_ok();
+        }
         let old = self.toast.take();
         let Some(overlay) = self.overlay.as_mut() else {
-            return;
+            return false;
         };
         if let Err(e) = overlay.device() {
             warn!("toast: the renderer is lost: {e}");
-            return;
+            return false;
         }
         match Toast::show(&overlay.renderer(), &self.toast_slot, area, says, old) {
             Ok(t) => self.toast = Some(t),
             Err(e) => warn!("toast: cannot show: {e}"),
         }
+        self.toast.is_some()
     }
 
     /// The hook saw the instant capture at `seen`. Only a window capture
@@ -8782,7 +8855,7 @@ impl App {
 
     fn choose_save_path(&self, suggested: &str) -> Option<(PathBuf, ImageFormat)> {
         #[cfg(test)]
-        if self.test_cards.is_some() {
+        if self.test_cards.is_some() || self.overlay.is_none() {
             return self
                 .test_save_elsewhere
                 .clone()
@@ -17330,6 +17403,7 @@ enabled = false
         jobs: Receiver<SaveJob>,
         notices: Receiver<Notice>,
         withdrawn: Receiver<u64>,
+        toasts: Receiver<ToastSays>,
         cards: Receiver<(u64, PreviewNote)>,
         dir: PathBuf,
     }
@@ -17372,6 +17446,8 @@ enabled = false
             app.notifier = Some(Box::new(Inbox(send, withdraw)));
             let (send, cards) = mpsc::channel();
             app.test_cards = Some(send);
+            let (send, toasts) = mpsc::channel();
+            app.test_toast = Some(send);
             app.test_save_elsewhere = Some(dir.join("elsewhere.png"));
             Self {
                 app,
@@ -17379,6 +17455,7 @@ enabled = false
                 jobs,
                 notices,
                 withdrawn,
+                toasts,
                 cards,
                 dir,
             }

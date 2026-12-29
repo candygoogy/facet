@@ -27,6 +27,12 @@ pub(super) struct Failure {
 
 #[derive(Default)]
 pub(super) struct Recoveries {
+    /// Cancel in the native fallback ends the installer's polling on its next request.
+    cancel_update: Option<u64>,
+    #[cfg(test)]
+    pub(super) plain_choice: Option<snip_win::CloseChoice>,
+    #[cfg(test)]
+    pub(super) plain_warnings: usize,
     #[cfg(test)]
     pub(super) card_action: Option<Box<dyn Fn(PreviewAction)>>,
     pub(super) pending: Vec<Failure>,
@@ -48,15 +54,6 @@ impl Recoveries {
 
     pub(super) fn resume(&mut self, reason: CloseReason) {
         self.away.retain(|r| *r != reason);
-    }
-
-    pub(super) fn device_changed(&mut self) {
-        self.interrupt();
-        for f in &mut self.pending {
-            if f.offer == Offer::Deferred && f.source.corner_card {
-                f.offer = Offer::Waiting;
-            }
-        }
     }
 
     pub(super) fn get(&self, id: u64) -> Option<&Failure> {
@@ -82,6 +79,9 @@ impl Recoveries {
     }
 
     fn finish(&mut self, id: u64) {
+        if self.cancel_update == Some(id) {
+            self.cancel_update = None;
+        }
         self.pending.retain(|f| f.source.id != id);
     }
 }
@@ -133,7 +133,7 @@ impl App {
         }
     }
 
-    pub(super) fn next_recovery(&self) -> Option<Show> {
+    pub(super) fn next_recovery(&self, installing: bool) -> Option<Show> {
         let r = &self.waiting.recovery;
         if r.pending.is_empty() || self.unsaved_round.is_some() {
             return None;
@@ -141,10 +141,14 @@ impl App {
         let next = r
             .pending
             .iter()
-            .filter(|f| matches!(f.offer, Offer::New | Offer::Waiting))
+            .filter(|f| {
+                matches!(f.offer, Offer::New | Offer::Waiting)
+                    || (installing && matches!(f.offer, Offer::Windows | Offer::Deferred))
+            })
             .max_by_key(|f| f.source.id)?;
         let id = next.source.id;
-        if next.offer == Offer::New
+        if !installing
+            && next.offer == Offer::New
             && id == self.next_capture.saturating_sub(1)
             && self.uses_notification()
         {
@@ -249,10 +253,24 @@ impl App {
                 }
             }
         }
-        // Avoid spinning on a lost renderer. Quit can still recover the picture.
+        self.defer_failure_card();
+    }
+
+    /// A failed paint can also post a close. Retire the ticket without
+    /// spinning on the failed renderer, and queue the fallback at most once.
+    pub(super) fn defer_failure_card(&mut self) {
+        let Some(f) = self
+            .waiting
+            .recovery
+            .pending
+            .iter_mut()
+            .find(|f| matches!(f.offer, Offer::Card(_)))
+        else {
+            return;
+        };
         f.offer = Offer::Deferred;
-        if let Some(area) = f.source.warning_area {
-            self.waiting.warnings.push_back((id, area));
+        if let Some(area) = f.source.warning_area.take() {
+            self.waiting.warnings.push_back((f.source.id, area));
         }
     }
 
@@ -274,7 +292,7 @@ impl App {
         f.offer = Offer::Waiting;
         match action {
             PreviewAction::Dismissed => self.waiting.recovery.finish(id),
-            PreviewAction::Open => self.open_recovery(id),
+            PreviewAction::Open => self.open_recovery(id, false),
             PreviewAction::SaveElsewhere => self.save_elsewhere(id),
             PreviewAction::Folder | PreviewAction::Copy => {}
         }
@@ -305,7 +323,7 @@ impl App {
 
     /// Hand off one picture at a time. Even a cancelled Quit then leaves
     /// the editor responsible for asking before the picture can be discarded.
-    pub(super) fn open_recovery(&mut self, id: u64) {
+    pub(super) fn open_recovery(&mut self, id: u64, installing: bool) {
         let Some(f) = self.waiting.recovery.get_mut(id) else {
             return;
         };
@@ -319,29 +337,33 @@ impl App {
         }
         f.offer = Offer::Opening;
         match f.source.picture() {
-            crate::notify::Picture::Whole(picture) => self.recovery_editor(id, Some(picture)),
+            crate::notify::Picture::Whole(picture) => {
+                self.recovery_editor(id, Some(picture), installing)
+            }
             crate::notify::Picture::Decode(decode) => {
                 if self
                     .spawn_picture(
                         "snip-recover",
                         move || decode.run(),
-                        move |app, picture| app.recovery_editor(id, picture),
+                        move |app, picture| app.recovery_editor(id, picture, installing),
                     )
                     .is_err()
                 {
-                    self.recovery_editor(id, None);
+                    self.recovery_editor(id, None, installing);
                 }
             }
         }
     }
 
-    fn recovery_editor(&mut self, id: u64, picture: Option<Arc<Bitmap>>) {
+    fn recovery_editor(&mut self, id: u64, picture: Option<Arc<Bitmap>>, installing: bool) {
         if self.locked == Some(true) || self.waiting.recovery.paused() {
             if let Some(f) = self.waiting.recovery.get_mut(id) {
                 f.offer = Offer::Waiting;
             }
             return;
         }
+        #[cfg(test)]
+        let picture = picture.filter(|_| self.waiting.recovery.plain_choice.is_none());
         if let Some(picture) = picture
             && self
                 .open_editor_while(picture, None, None, EditorSource::UnsavedCapture, &|| true)
@@ -350,11 +372,118 @@ impl App {
             self.waiting.recovery.finish(id);
         } else if let Some(f) = self.waiting.recovery.get_mut(id) {
             f.offer = Offer::Waiting;
-            self.unsaved_round = None;
+            if installing || self.unsaved_round.as_ref().is_some_and(|r| r.quit) {
+                self.ask_without_renderer(id, installing);
+            }
+        }
+    }
+
+    fn ask_without_renderer(&mut self, id: u64, installing: bool) {
+        use snip_win::CloseChoice;
+        #[cfg(not(test))]
+        let choice = snip_win::ask_unsaved_with_text(0, crate::editor_window::SAVE_FAILED);
+        #[cfg(test)]
+        let choice = self.waiting.recovery.plain_choice.take().unwrap();
+        match choice {
+            CloseChoice::Discard => {
+                self.waiting.recovery.finish(id);
+                self.wake_quit();
+                return;
+            }
+            CloseChoice::Save => {
+                self.save_elsewhere(id);
+                if self
+                    .waiting
+                    .recovery
+                    .get(id)
+                    .is_some_and(|f| f.offer == Offer::Saving)
+                {
+                    return;
+                }
+            }
+            CloseChoice::Cancel => {}
+        }
+        self.unsaved_round = None;
+        self.waiting.recovery.cancel_update = installing.then_some(id);
+    }
+
+    fn plain_warning(&mut self) {
+        #[cfg(not(test))]
+        snip_win::show_error(crate::editor_window::SAVE_FAILED);
+        #[cfg(test)]
+        {
+            self.waiting.recovery.plain_warnings += 1;
+        }
+        self.waiting.warnings.pop_front();
+        self.waiting.warning = Warning::Ready;
+    }
+
+    /// Reply to IPC before attempting to open a window or a modal dialog.
+    /// False ends an installation the user cancelled in the native question.
+    pub(crate) fn request_update_recovery(&mut self) -> bool {
+        if self.waiting.recovery.cancel_update.take().is_some() {
+            return false;
+        }
+        if !self.waiting.recovery.pending.is_empty() || self.waiting.warning_pending() {
+            self.mailbox
+                .send(Event::Call(Box::new(Self::offer_recovery_for_update)));
+        }
+        true
+    }
+
+    fn offer_recovery_for_update(&mut self) {
+        if self.quit
+            || self.unsaved_round.is_some()
+            || self.busy()
+            || self.editors.iter().any(Editor::asking)
+            || self.waiting.warning == Warning::Showing
+            || self
+                .waiting
+                .recovery
+                .pending
+                .iter()
+                .any(|f| f.offer == Offer::Opening)
+        {
+            return;
+        }
+        // The installer polls. If every show succeeds but the first visible
+        // paint fails, restarting on every poll would keep it waiting forever.
+        let failed = self.waiting.warning == Warning::Deferred;
+        self.waiting.warning = Warning::Ready;
+        match self.next_window(true) {
+            Some(Show::SaveWarning) if failed => self.plain_warning(),
+            Some(Show::SaveWarning) => {
+                self.show_waiting();
+                if self.waiting.warning == Warning::Deferred {
+                    self.plain_warning();
+                }
+            }
+            Some(Show::Failure(id)) => {
+                // A failed card may fail on every first frame. Use the editor
+                // for that picture, even when the device hasn't changed.
+                let deferred = |app: &App| {
+                    app.waiting
+                        .recovery
+                        .get(id)
+                        .is_some_and(|f| f.offer == Offer::Deferred)
+                };
+                if !deferred(self) {
+                    self.windows_failure_ended(id, false);
+                    self.show_failure(id);
+                }
+                if deferred(self) {
+                    self.waiting.warnings.retain(|(capture, _)| *capture != id);
+                    self.open_recovery(id, true);
+                }
+            }
+            _ => {}
         }
     }
 
     pub(super) fn prepare_recovery_for_quit(&mut self) -> bool {
+        if self.waiting.warning == Warning::Deferred {
+            self.plain_warning();
+        }
         if self.reading.is_some()
             || !self.pin_saves.is_empty()
             || self.waiting.warning_pending()
@@ -372,7 +501,7 @@ impl App {
         {
             return false;
         }
-        self.open_recovery(f.source.id);
+        self.open_recovery(f.source.id, false);
         false
     }
 }

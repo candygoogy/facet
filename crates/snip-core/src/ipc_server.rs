@@ -243,7 +243,12 @@ pub(crate) fn answer_client(
             let peer = client();
             app.call_within(
                 move |a| {
-                    let reply = update_permission(a.video_blocks_update(), a.has_unsaved_picture());
+                    let recording = a.video_blocks_update();
+                    let unsaved = a.has_unsaved_picture();
+                    if !recording && unsaved && !a.request_update_recovery() {
+                        return refused(CLOSING);
+                    }
+                    let reply = update_permission(recording, unsaved);
                     if quit && reply == Reply::Ok {
                         if !peer.is_some_and(|p| p.connected())
                             || snip_ipc::update::remaining(sent).is_none()
