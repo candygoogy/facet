@@ -47,7 +47,7 @@ pub use controls::preview::{
     clip_saved_lines, cover, fit_clip_lines, message_lines, paint_preview,
     paint_preview_picture_in, paint_preview_replacing, preview_announcement, preview_layout,
     preview_lines, preview_rect, preview_text_fits, replace_progress, tallest_preview_rect,
-    thumbnail,
+    thumbnail, thumbnail_with_strip,
 };
 pub use controls::toast::{
     BAR_TOAST_GAP_DIP, BarToast, HIDES_ITSELF_TEXT, NO_WINDOWS_TEXT, TOAST_ENTER_DIP,
@@ -137,7 +137,7 @@ pub use easing::{
 };
 pub use flatten::{
     FlattenDrawing, Flattening, flatten, flatten_image, flatten_parts, paint_capture, painted_rows,
-    start_flatten_image, start_flatten_parts,
+    start_flatten_image, start_flatten_parts, start_painted_strip,
 };
 #[cfg(feature = "test-support")]
 pub use last_frame::assert_last_frame_is_settled;

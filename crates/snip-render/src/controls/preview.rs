@@ -676,6 +676,18 @@ fn small_boxes(spans: &[(usize, usize)], top: &[u8], bottom: &[u8], out: &mut [u
 /// [`thumbnail`] of the part `part` of `src` (inside it), read in place: a 4K capture is
 /// not copied first.
 fn thumbnail_of(src: &Bitmap, part: Rect, max: Size) -> Bitmap {
+    thumbnail_with_strip(src, part, None, max)
+}
+
+/// Fits a crop to a pin, taking its edited rows from one full-width strip.
+/// Both rectangles use picture coordinates. An invalid strip gives an empty
+/// bitmap so a missing edit never exposes the original underneath.
+pub fn thumbnail_with_strip(
+    src: &Bitmap,
+    part: Rect,
+    strip: Option<(Rect, &Bitmap)>,
+    max: Size,
+) -> Bitmap {
     let empty = || Bitmap::new(Size { w: 0, h: 0 });
     let (Ok(px0), Ok(py0)) = (usize::try_from(part.left), usize::try_from(part.top)) else {
         return empty();
@@ -686,9 +698,27 @@ fn thumbnail_of(src: &Bitmap, part: Rect, max: Size) -> Bitmap {
     if sw == 0 || sh == 0 || mw == 0 || mh == 0 || !fits {
         return empty();
     }
+    if let Some((area, pixels)) = strip
+        && (area.left != part.left
+            || area.right != part.right
+            || area.top < part.top
+            || area.bottom > part.bottom
+            || area.is_empty()
+            || area.size() != pixels.size
+            || u64::from(area.width()) * u64::from(area.height()) * 4 != pixels.bgra.len() as u64)
+    {
+        return empty();
+    }
     // Rounding can leave the short side unchanged even when the long side is too big.
     if sw <= mw && sh <= mh {
-        return src.crop(part).unwrap_or_else(empty);
+        let Some(mut out) = src.crop(part) else {
+            return empty();
+        };
+        if let Some((area, pixels)) = strip {
+            let at = (area.top - part.top) as usize * sw as usize * 4;
+            out.bgra[at..at + pixels.bgra.len()].copy_from_slice(&pixels.bgra);
+        }
+        return out;
     }
     // The tighter of the two limits decides; the other side is rounded.
     let (dw, dh) = if mw * sh <= mh * sw {
@@ -734,12 +764,20 @@ fn thumbnail_of(src: &Bitmap, part: Rect, max: Size) -> Bitmap {
     } else {
         Vec::new()
     };
+    let row_at = |y: usize| {
+        let y = py0 + y;
+        if let Some((area, bitmap)) = strip
+            && (area.top as usize..area.bottom as usize).contains(&y)
+        {
+            let at = (y - area.top as usize) * row_len;
+            return bitmap.bgra.get(at..at + row_len);
+        }
+        let start = y * stride + px0 * 4;
+        src.bgra.get(start..start + row_len)
+    };
     let render_band = |band: &mut [u8], first_y: usize| {
         if small {
-            let row = |y: usize| {
-                let start = (py0 + y) * stride + px0 * 4;
-                &src.bgra[start..start + row_len]
-            };
+            let row = |y| row_at(y).unwrap_or_default();
             for (dy, dest) in band.chunks_exact_mut(out_stride).enumerate() {
                 let (y0, y1) = span((first_y + dy) as u64, dh, sh);
                 let top = row(y0);
@@ -766,8 +804,7 @@ fn thumbnail_of(src: &Bitmap, part: Rect, max: Size) -> Bitmap {
             let ry = y1 - y0;
             row_ptrs.clear();
             for row in y0..y1 {
-                let start = (py0 + row) * stride + px0 * 4;
-                if let Some(line) = src.bgra.get(start..start + row_len) {
+                if let Some(line) = row_at(row) {
                     row_ptrs.push(line);
                 }
             }
@@ -2259,6 +2296,31 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn pin_uses_the_edited_rows_even_across_a_scale_boundary() {
+        let src = noise(Size { w: 109, h: 91 });
+        let crop = rect(5, 11, 101, 83);
+        let strip = rect(5, 24, 101, 36);
+        let mut patch = Bitmap::new(strip.size());
+        patch.bgra.as_chunks_mut::<4>().0.fill([0, 0, 0, 255]);
+        let mut painted = src.crop(crop).unwrap();
+        let offset = (strip.top - crop.top) as usize * crop.width() as usize * 4;
+        painted.bgra[offset..offset + patch.bgra.len()].copy_from_slice(&patch.bgra);
+        for max in [crop.size(), Size { w: 13, h: 11 }, Size { w: 64, h: 60 }] {
+            let actual = thumbnail_with_strip(&src, crop, Some((strip, &patch)), max);
+            assert_eq!(actual, thumbnail(&painted, max));
+            assert_eq!(
+                thumbnail_with_strip(&src, crop, None, max),
+                reference_thumbnail(&src, crop, max)
+            );
+        }
+        let fits = |r, b: &Bitmap| thumbnail_with_strip(&src, crop, Some((r, b)), crop.size());
+        assert!(fits(strip.translate(1, 0), &patch).bgra.is_empty());
+        assert!(fits(strip.translate(0, -14), &patch).bgra.is_empty());
+        patch.bgra.pop();
+        assert!(fits(strip, &patch).bgra.is_empty());
     }
 
     #[test]
