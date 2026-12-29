@@ -265,6 +265,9 @@ const CHECK_TIMER: usize = 0x534E_434B;
 /// While the window is hidden until its save ends ([`State::closing`]): looks whether the
 /// save's thread ended without its answer coming.
 const CLOSING_TIMER: usize = 0x534E_434C;
+/// A target may still be unavailable just after the graphics device returns.
+const RECOVERY_TIMER: usize = 0x534E_4752;
+const RECOVERY_DELAY_MS: u32 = 500;
 /// The wheel's timer: no wheel message for [`WHEEL_SETTLE`], the picture is painted with
 /// its fine interpolation again.
 const WHEEL_TIMER: usize = 0x534E_5748;
@@ -762,6 +765,8 @@ struct State {
     /// The renderer's [`Renderer::generation`] the swap chain and the picture were made
     /// at: another one means they are on a lost device ([`State::recover`]).
     built_on: u64,
+    /// When to retry a failed swap chain or picture, and on which generation it failed.
+    recover_after: Option<(Instant, u64)>,
     target: Option<Target>,
     image: Option<Image>,
     picture: Arc<Bitmap>,
@@ -1494,6 +1499,7 @@ impl Editor {
         let state = State {
             hwnd,
             built_on: renderer.generation(),
+            recover_after: None,
             renderer,
             target: Some(target),
             image: Some(image),
@@ -2235,6 +2241,14 @@ impl Editor {
         if s.closed || !s.needs_recovery() {
             return;
         }
+        // A reset this editor handled can bring Core back here in
+        // the same turn. Preserve the retry if this device is not ready.
+        if let Some((after, generation)) = s.recover_after
+            && generation == s.renderer.generation()
+            && s.frame_now() < after
+        {
+            return;
+        }
         if s.recover() {
             s.paint_logged(false);
         }
@@ -2819,6 +2833,9 @@ impl State {
             }
             // Polled above.
             WM_TIMER if wp.0 == COPY_TIMER => Some(LRESULT(0)),
+            // schedule checks the deadline. An early or stale timer
+            // message cannot start a second recovery or cancel this one.
+            WM_TIMER if wp.0 == RECOVERY_TIMER => Some(LRESULT(0)),
             WM_TIMER if wp.0 == CLOSING_TIMER => {
                 let ended = |t: &std::thread::JoinHandle<()>| t.is_finished();
                 if self.closing && self.save_running.as_ref().is_none_or(ended) {
@@ -6530,6 +6547,14 @@ impl State {
     /// Collects what changed since the last frame and paints it now if the display can
     /// take a frame, else when it can ([`Editor::on_frame`]).
     fn schedule(&mut self) {
+        // With no target there is no frame signal to wait for. Retry
+        // before deciding whether painting can be deferred.
+        if let Some((after, _)) = self.recover_after {
+            if !self.closed && !self.closing && self.frame_now() >= after && self.recover() {
+                self.paint_logged(false);
+            }
+            return;
+        }
         let driven = self.driven();
         let in_hand = self.frame_in_hand;
         if self.show && self.pacer.is_vrr_active() {
@@ -6930,6 +6955,16 @@ impl State {
     /// everything with, and the shared renderer's device first unless another window made
     /// it already. False when they cannot be made.
     fn recover(&mut self) -> bool {
+        // A failed attempt can itself make a new generation. Only a
+        // new device already available at entry gets a fresh timer.
+        let allow_timer = self
+            .recover_after
+            .is_none_or(|(_, failed)| failed != self.renderer.generation());
+        if self.recover_after.is_some() && self.show {
+            // SAFETY: our own window and timer, also when a new reset
+            // or user activity got here before the timer message.
+            let _ = unsafe { KillTimer(Some(self.hwnd), RECOVERY_TIMER) };
+        }
         crate::app::rebuilding_device();
         self.target = None;
         self.image = None;
@@ -6946,6 +6981,7 @@ impl State {
         });
         match made {
             Ok((t, i)) => {
+                self.recover_after = None;
                 self.built_on = self.renderer.generation();
                 self.pacer.reset_session();
                 self.waitable_stale = false;
@@ -6967,8 +7003,24 @@ impl State {
             }
             Err(e) => {
                 warn!("editor: cannot recover from the graphics reset: {e}");
+                self.recovery_failed(allow_timer);
                 false
             }
+        }
+    }
+
+    fn recovery_failed(&mut self, allow_timer: bool) {
+        self.deferred = false;
+        self.anim_boost = None;
+        self.pacer.disarm_cooldown();
+        // One automatic retry. On persistent failure let later activity
+        // retry at most twice a second. Never loop while idle.
+        let generation = self.renderer.generation();
+        let delay = Duration::from_millis(u64::from(RECOVERY_DELAY_MS));
+        self.recover_after = Some((self.frame_now() + delay, generation));
+        if allow_timer && self.show && !self.closing && !self.closed {
+            // SAFETY: this window is ours. Its destruction ends the timer.
+            unsafe { SetTimer(Some(self.hwnd), RECOVERY_TIMER, RECOVERY_DELAY_MS, None) };
         }
     }
 
@@ -8486,6 +8538,38 @@ mod tests {
             }
             s.paint_now().unwrap();
         }
+    }
+
+    #[test]
+    fn a_failed_target_can_recover_without_a_display_signal() {
+        let e = animated_editor_with_text(true);
+        let mut s = e.state.borrow_mut();
+        let now = Instant::now();
+        s.frame_clock = Some(now);
+        // The shared renderer is back, but creating this window's target failed.
+        s.renderer.simulate_device_lost();
+        s.renderer.recover_if_lost().unwrap();
+        let generation = s.renderer.generation();
+        s.target = None;
+        s.image = None;
+        s.deferred = true;
+        s.recovery_failed(true);
+        let (after, failed) = s.recover_after.unwrap();
+        assert_eq!(failed, generation);
+        assert!(after > now && !s.deferred);
+        drop(s);
+        e.follow_device();
+        let mut s = e.state.borrow_mut();
+        assert!(s.target.is_none(), "Core just saw this editor's reset");
+        s.schedule();
+        assert!(s.target.is_none(), "no retry on every mouse move");
+        s.frame_clock = Some(after);
+        s.schedule();
+        assert!(s.recover_after.is_none());
+        assert!(s.target.is_some() && s.image.is_some());
+        assert_eq!(s.built_on, generation);
+        assert_eq!(s.renderer.generation(), generation);
+        assert!(!s.whole, "paint the frame without a display signal");
     }
 
     #[test]
