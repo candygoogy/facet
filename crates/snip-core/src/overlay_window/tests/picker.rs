@@ -4,36 +4,7 @@ use super::*;
 
 #[test]
 fn a_colour_pick_waits_only_for_its_own_display() {
-    let left = rect(-96, 0, 0, 64);
-    let right = left.translate(96, 0);
-    let layout = Layout::new(vec![
-        Monitor {
-            id: MonitorId(1),
-            bounds: left,
-            scale_percent: 100,
-            hdr: false,
-        },
-        Monitor {
-            id: MonitorId(2),
-            bounds: right,
-            scale_percent: 150,
-            hdr: false,
-        },
-    ])
-    .unwrap();
-    let renderer = Renderer::new(Backend::Software).unwrap();
-    let mut dirty = snip_geometry::Bitmap::new(left.size());
-    dirty.bgra.fill(255);
-    let mut frozen =
-        Frozen::from_pictures(&renderer.device(), &layout, &[dirty.clone(), dirty.clone()])
-            .unwrap();
-    for (index, shade) in [42, 84].into_iter().enumerate() {
-        let mut clean = dirty.clone();
-        for pixel in clean.bgra.as_chunks_mut::<4>().0 {
-            pixel[..3].fill(shade);
-        }
-        frozen.clean_when_waited_for(index, clean).unwrap();
-    }
+    let (layout, mut frozen) = pending_displays();
     let bar = snip_render::color_picker_bar(&layout.monitors()[0], [0; 4], ColorFormat::Hex, false);
     let blank = Selection::new(Mode::Rectangle, layout.clone(), Vec::new(), 4);
     let mut picker = Picker::new(&frozen, &layout, bar, blank, ColorFormat::Hex);

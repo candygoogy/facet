@@ -76,13 +76,17 @@ impl Snapshot {
         };
         let dx = p.x.saturating_sub(self.at.x);
         let dy = p.y.saturating_sub(self.at.y);
-        self.moved |= (dx, dy, p.handle) != (0, 0, self.handle);
+        self.moved |= !self.matches(p);
         overlaps(original)
             || if p.handle == self.handle {
                 overlaps(original.translate(dx, dy))
             } else {
                 p.copy_image().is_none_or(|image| overlaps(image.bounds()))
             }
+    }
+
+    fn matches(&self, p: CursorState) -> bool {
+        (p.x, p.y, p.handle) == (self.at.x, self.at.y, self.handle)
     }
 
     /// Only animations need a frame from the driver. A newer shape can have
@@ -95,7 +99,12 @@ impl Snapshot {
         monitor: Rect,
     ) {
         let n = info.PointerShapeBufferSize;
-        if !self.animated || n == 0 || n > 4 * 1024 * 1024 || !monitor.contains(self.at) {
+        if !self.animated
+            || self.moved
+            || n == 0
+            || n > 4 * 1024 * 1024
+            || !monitor.contains(self.at)
+        {
             return;
         }
         let Some(origin) = duplication_place(Some(pointer), monitor) else {
@@ -110,11 +119,31 @@ impl Snapshot {
             session.GetFramePointerShape(n, bytes.as_mut_ptr().cast(), &mut used, &mut shape)
         };
         if result.is_ok() && used <= n {
-            self.take_shape(origin, &shape, &bytes[..used as usize]);
+            self.take_shape(
+                origin,
+                &shape,
+                &bytes[..used as usize],
+                snip_win::cursor_state(),
+            );
         }
     }
 
-    fn take_shape(&mut self, origin: Point, shape: &DXGI_OUTDUPL_POINTER_SHAPE_INFO, bytes: &[u8]) {
+    fn take_shape(
+        &mut self,
+        origin: Point,
+        shape: &DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+        bytes: &[u8],
+        current: Option<CursorState>,
+    ) {
+        // A program can replace an animated cursor without moving it. Its
+        // new shape can have exactly the old size, position and hotspot.
+        let Some(current) = current.filter(CursorState::drawn) else {
+            return;
+        };
+        self.moved |= !self.matches(current);
+        if !self.animated || self.moved {
+            return;
+        }
         let (format, height) = match shape.Type as i32 {
             k if k == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0
                 && shape.Height.is_multiple_of(2) =>
@@ -137,8 +166,7 @@ impl Snapshot {
             right: origin.x.saturating_add_unsigned(shape.Width),
             bottom: origin.y.saturating_add_unsigned(height),
         };
-        if self.animated
-            && bounds.contains(self.at)
+        if bounds.contains(self.at)
             && (bounds == self.image.bounds()
                 || (origin.x.checked_add(shape.HotSpot.x) == Some(self.at.x)
                     && origin.y.checked_add(shape.HotSpot.y) == Some(self.at.y)))

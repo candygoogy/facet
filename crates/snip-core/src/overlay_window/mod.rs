@@ -2557,9 +2557,10 @@ impl Session {
                 return;
             }
         }
-        if let Some(frozen) = self.frozen.as_ref().filter(|f| !f.clean_pending()) {
-            let read = snip_capture::start_read(frozen, &Region::Rect(rect)).ok();
-            self.drag_read = Some(DragRead::Tried(rect, read));
+        if let Some(frozen) = &self.frozen
+            && let Some(read) = DragRead::start(frozen, &Region::Rect(rect), &mut self.drag_read)
+        {
+            self.drag_read = Some(DragRead::Tried(rect, read.ok()));
         }
     }
 
@@ -2597,6 +2598,24 @@ enum DragRead {
 }
 
 impl DragRead {
+    /// Start only once every monitor supplying pixels is settled. A later
+    /// answer on a different monitor cannot change the confirmed region.
+    fn start(
+        frozen: &Frozen,
+        region: &Region,
+        prepared: &mut Option<Self>,
+    ) -> Option<Result<Readback, snip_capture::CaptureError>> {
+        if frozen.clean_pending_in(region_bounds(region)) {
+            return None;
+        }
+        Some(
+            prepared
+                .take()
+                .and_then(|d| d.for_region(region))
+                .map_or_else(|| snip_capture::start_read(frozen, region), Ok),
+        )
+    }
+
     /// A final move or a snap at release can change even a stationary drag.
     fn for_region(self, region: &Region) -> Option<Readback> {
         match self {

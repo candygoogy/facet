@@ -101,6 +101,17 @@ impl ClipTicket {
             && (own || self.sequence == sequence || self.sequence == 0 || sequence == 0)
     }
 
+    /// A later copy from this process has already claimed the clipboard.
+    /// Use this to stop expensive preparation. A false result still needs
+    /// the full check under the clipboard lock, including the OS sequence.
+    pub fn superseded(self) -> bool {
+        self.superseded_by(PLACED.load(Ordering::Relaxed))
+    }
+
+    fn superseded_by(self, placed: u64) -> bool {
+        self.order < placed
+    }
+
     /// [`ClipTicket::may_replace`] for the clipboard as it is, open on this thread for the
     /// owner window `hwnd`, so that nothing changes it before it is emptied.
     fn check(self, hwnd: HWND) -> Result<(), ClipError> {
@@ -152,6 +163,9 @@ pub fn copy_image(b: Arc<Bitmap>) -> Result<(), ClipError> {
 /// the UI thread: the immediate bitmap is decoded here, and a delayed paste uses these same
 /// PNG bytes.
 pub fn copy_pin_png(png: Arc<Vec<u8>>, ticket: ClipTicket) -> Result<(), ClipError> {
+    if ticket.superseded() {
+        return Err(ClipError::Newer);
+    }
     send_asked(pin_image(png)?, ticket)
 }
 
@@ -721,7 +735,11 @@ impl Request {
             wait_ms: ms_since(self.asked),
             ..PlaceSteps::default()
         };
-        let result = place(self.content, self.ticket, &mut steps);
+        let result = if self.ticket.superseded() {
+            Err(ClipError::Newer)
+        } else {
+            place(self.content, self.ticket, &mut steps)
+        };
         self.answer.measured(result, steps);
     }
 }
@@ -1852,6 +1870,8 @@ const BI_RGB: u32 = 0;
 const BI_BITFIELDS: u32 = 3;
 /// `LCS_sRGB`: the colours are sRGB.
 const LCS_SRGB: u32 = 0x7352_4742;
+const PROFILE_LINKED: u32 = u32::from_be_bytes(*b"LINK");
+const PROFILE_EMBEDDED: u32 = u32::from_be_bytes(*b"MBED");
 /// `LCS_GM_IMAGES`: perceptual rendering intent.
 const LCS_GM_IMAGES: u32 = 4;
 /// 96 dots per inch, in pixels per metre.
@@ -2436,10 +2456,21 @@ fn read_u32(b: &[u8], at: usize) -> Option<u32> {
 /// premultiplied bitmap. Alpha is straight; a 32-bit BI_RGB DIB whose alpha bytes are all 0
 /// is opaque, as is every 24-bit one.
 fn decode_dib(b: &[u8]) -> Option<Bitmap> {
+    let header = read_u32(b, 0)? as usize;
+    // In a packed DIB a named or embedded colour profile follows the pixels.
+    // It cannot make room for a missing row or an extra set of colour masks.
+    let b = if header == V5_HEADER
+        && matches!(read_u32(b, 56)?, PROFILE_LINKED | PROFILE_EMBEDDED)
+        && read_u32(b, 116)? != 0
+    {
+        let start = read_u32(b, 112)? as usize;
+        &b[..b.len().min(start)]
+    } else {
+        b
+    };
     if read_u32(b, 12)? >> 16 == 24 {
         return decode_dib24(b);
     }
-    let header = read_u32(b, 0)? as usize;
     if ![40, 52, 56, 108, 124].contains(&header) {
         return None;
     }
@@ -3054,6 +3085,10 @@ mod tests {
     #[test]
     fn a_late_copy_never_replaces_a_newer_one() {
         let (older, newer) = (ClipTicket::at_sequence(5), ClipTicket::at_sequence(5));
+        // A later request alone is no reason to abandon preparation.
+        assert!(!older.superseded_by(0));
+        assert!(older.superseded_by(newer.order));
+        assert!(!newer.superseded_by(older.order));
         let at = |sequence, t: ClipTicket| ClipTicket { sequence, ..t };
         // Another program's, or nobody's: unchanged since, or changed.
         assert!(at(5, older).may_replace(false, 5, 0));
@@ -3883,6 +3918,32 @@ mod tests {
         drop(request);
         assert!(matches!(rx.try_recv(), Ok(Err(ClipError::Win(_)))));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_packed_dib_cannot_supply_missing_pixels_from_its_colour_profile() {
+        let picture = Bitmap {
+            size: Size { w: 1, h: 1 },
+            bgra: vec![11, 22, 33, 255],
+        };
+        for profile in [*b"LINK", *b"MBED"] {
+            for bits in [24u16, 32] {
+                let mut block = dibv5(&picture);
+                block[14..16].copy_from_slice(&bits.to_le_bytes());
+                if bits == 24 {
+                    block[16..20].copy_from_slice(&BI_RGB.to_le_bytes());
+                }
+                block[56..60].copy_from_slice(&u32::from_be_bytes(profile).to_le_bytes());
+                block[116..120].copy_from_slice(&16u32.to_le_bytes());
+                let start = block.len() as u32;
+                block[112..116].copy_from_slice(&start.to_le_bytes());
+                block.extend_from_slice(&[42; 16]);
+                assert_eq!(decode_dib(&block).as_ref(), Some(&picture));
+                block.drain(V5_HEADER..V5_HEADER + 4);
+                block[112..116].copy_from_slice(&(start - 4).to_le_bytes());
+                assert!(decode_dib(&block).is_none());
+            }
+        }
     }
 
     #[test]

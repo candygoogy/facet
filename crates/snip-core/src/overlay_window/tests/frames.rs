@@ -185,6 +185,36 @@ fn with_the_demo_switch_the_overlay_stays_capturable_and_waits_for_the_picture()
 }
 
 #[test]
+fn a_copy_can_start_while_just_the_other_monitor_is_pending() {
+    let (layout, mut frozen) = pending_displays();
+    let left = layout.monitors()[0].bounds;
+    let across = Region::Rect(rect(-5, 0, 1, 16));
+    let only_left = Region::Rect(rect(-5, 0, 0, 16));
+    let mut prepared = None;
+    assert!(DragRead::start(&frozen, &only_left, &mut prepared).is_none());
+    assert_eq!(
+        frozen.refresh_display(CleanRequest::WaitIn(left), |_, _| true),
+        [MonitorId(1)]
+    );
+    assert!(frozen.clean_pending());
+    assert!(DragRead::start(&frozen, &across, &mut prepared).is_none());
+    let read = DragRead::start(&frozen, &only_left, &mut prepared)
+        .unwrap()
+        .unwrap();
+    prepared = Some(DragRead::Tried(rect(-5, 0, 0, 16), Some(read)));
+    let mut read = DragRead::start(&frozen, &only_left, &mut prepared)
+        .unwrap()
+        .unwrap();
+    assert!(prepared.is_none());
+    assert!(frozen.clean_pending());
+    assert!(frozen.settle_for_output(left).is_empty());
+    assert_eq!(
+        read.wait().unwrap().bitmap.bgra,
+        [42, 42, 42, 255].repeat(5 * 16)
+    );
+}
+
+#[test]
 fn a_still_drag_queues_one_read_for_its_exact_bounds_only() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), true);
     show_grey(&mut overlay, &layout, Mode::Rectangle, false);
