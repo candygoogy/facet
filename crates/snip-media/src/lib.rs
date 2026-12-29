@@ -5,6 +5,7 @@
 #![deny(unsafe_code)]
 
 pub mod audio;
+mod clip_worker;
 mod convert;
 mod deferred;
 mod device;

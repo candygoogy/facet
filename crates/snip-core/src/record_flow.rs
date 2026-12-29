@@ -330,6 +330,7 @@ pub(crate) struct Recorder {
     /// The clip's name taken with an empty file ([`clip_path`]) for the job sent, until its
     /// clip is reported: given back when the recording ends without one.
     taken: Option<PathBuf>,
+    clip_names: ClipNames,
     /// The job was given to a new helper already.
     resent: bool,
     /// Another recording ended since the job was sent.
@@ -392,6 +393,7 @@ impl Recorder {
             ahead_tried: false,
             unreported: None,
             taken: None,
+            clip_names: ClipNames::default(),
             resent: false,
             other_ended: false,
             told: None,
@@ -727,7 +729,7 @@ impl Recorder {
             })?;
             temporary.clone()
         };
-        let out_path = clip_path(&folder, crate::app::local_now());
+        let out_path = self.clip_names.take(&folder, crate::app::local_now());
         self.recording_number += 1;
         let thumbnail_path = data_dir
             .join("notifications")
@@ -1233,7 +1235,7 @@ impl Recorder {
     /// The recording ended without a clip: the empty file that held its name goes.
     fn give_back_name(&mut self) {
         if let Some(path) = self.taken.take() {
-            let_go_of_clip(&path);
+            self.clip_names.release(path);
         }
         self.settle_note();
     }
@@ -1330,6 +1332,46 @@ pub(crate) fn clip_path(folder: &Path, when: LocalTime) -> PathBuf {
     let name = file_name(Kind::Recording, when, "mp4");
     snip_output::write_unique(folder, &name, &[])
         .unwrap_or_else(|_| unique_path(folder, &name, Path::exists))
+}
+
+/// A discarded countdown can still have a prepare worker on its way to the file.
+/// Keep its name taken for the rest of that clock second even when Core has
+/// already removed the empty reservation. The next second has a new name.
+#[derive(Default)]
+struct ClipNames {
+    when: Option<LocalTime>,
+    released: Vec<PathBuf>,
+}
+
+impl ClipNames {
+    fn take(&mut self, folder: &Path, when: LocalTime) -> PathBuf {
+        if self.when != Some(when) {
+            self.when = Some(when);
+            self.released.clear();
+        }
+        if self.released.is_empty() {
+            return clip_path(folder, when);
+        }
+        let name = file_name(Kind::Recording, when, "mp4");
+        // Reserve in the same pass that skips released names. If another
+        // program takes a candidate first, its successor must also skip them.
+        // On a folder error the helper reports the problem as in clip_path.
+        let _ = std::fs::create_dir_all(folder);
+        unique_path(folder, &name, |p| {
+            if self.released.iter().any(|t| t == p) {
+                return true;
+            }
+            match std::fs::File::create_new(p) {
+                Ok(_) => false,
+                Err(e) => e.kind() == std::io::ErrorKind::AlreadyExists || p.exists(),
+            }
+        })
+    }
+
+    fn release(&mut self, path: PathBuf) {
+        let_go_of_clip(&path);
+        self.released.push(path);
+    }
 }
 
 /// The note [`note_clip`] writes, in the data folder.
@@ -2031,6 +2073,39 @@ pub(crate) mod tests {
         assert!(r.may_record());
         let _ = r.on_reply(r.serial, None, false, Err(IpcError::NoServer), None);
         assert!(!r.may_record());
+    }
+
+    #[test]
+    fn a_discarded_prepare_cannot_take_the_next_recordings_name() {
+        let dir = record_path(&format!("discard-{}", std::process::id()));
+        let mut r = quiet_recorder();
+        let mut at = LocalTime {
+            year: 2026,
+            month: 12,
+            day: 29,
+            hour: 10,
+            minute: 5,
+            second: 6,
+        };
+        // A prepare thread can still be about to open the file after the
+        // countdown goes away and Core releases its empty reservation.
+        for suffix in ["", " (2)", " (3)"] {
+            let path = r.clip_names.take(&dir, at);
+            assert_eq!(
+                path,
+                dir.join(format!("Screen Recording 2026-12-29 100506{suffix}.mp4"))
+            );
+            assert!(path.exists());
+            r.taken = Some(path.clone());
+            r.phase = Phase::Starting;
+            let _ = r.on_state(RecState::Discarded);
+            assert!(!path.exists());
+        }
+        at.second += 1;
+        let fresh = r.clip_names.take(&dir, at);
+        assert_eq!(fresh, dir.join(file_name(Kind::Recording, at, "mp4")));
+        std::fs::remove_file(fresh).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     /// The same path may be free again after the user moves the previous recording.

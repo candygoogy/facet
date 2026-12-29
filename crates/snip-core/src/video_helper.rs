@@ -151,7 +151,7 @@ impl VideoChild {
         };
         let spawned = std::thread::Builder::new()
             .name("snip-video-watch".into())
-            .spawn(move || {
+            .spawn(exit_task(move || {
                 let code = match exit {
                     Exit::Process(mut child) => match child.wait() {
                         // An NTSTATUS such as 0xC0000005 comes back as a negative i32.
@@ -166,10 +166,56 @@ impl VideoChild {
                     },
                 };
                 on_exit(code);
-            });
+            }));
         if let Err(e) = spawned {
-            warn!("video: cannot watch the helper's exit ({e})");
+            warn!("video: cannot start the helper watch thread ({e}), tried the thread pool");
         }
+    }
+}
+
+/// Dropping the launch closure on a failed spawn must not lose the exit.
+/// Otherwise Core keeps a dead helper and waits for it even before updates.
+/// Only a failed spawn uses the pool. Never wait here on Core's UI thread.
+fn exit_task(wait: impl FnOnce() + Send + 'static) -> impl FnOnce() {
+    struct Pending<F: FnOnce() + Send + 'static>(Option<F>);
+
+    impl<F: FnOnce() + Send + 'static> Drop for Pending<F> {
+        fn drop(&mut self) {
+            if let Some(wait) = self.0.take() {
+                queue_exit_wait(wait);
+            }
+        }
+    }
+
+    let mut pending = Pending(Some(wait));
+    move || {
+        if let Some(wait) = pending.0.take() {
+            wait();
+        }
+    }
+}
+
+fn queue_exit_wait<F: FnOnce() + Send + 'static>(wait: F) {
+    use std::ffi::c_void;
+    use windows::Win32::System::Threading::{QueueUserWorkItem, WT_EXECUTELONGFUNCTION};
+
+    unsafe extern "system" fn run<F: FnOnce()>(context: *mut c_void) -> u32 {
+        // SAFETY: the one callback for a successful submission owns this box.
+        let wait = unsafe { Box::from_raw(context.cast::<F>()) };
+        // A panic in the notification must not unwind through Windows.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(wait));
+        0
+    }
+
+    let ptr = Box::into_raw(Box::new(wait));
+    // SAFETY: run receives this same pointer once on success. Its closure
+    // owns the process and notification and is Send + 'static.
+    let queued =
+        unsafe { QueueUserWorkItem(Some(run::<F>), Some(ptr.cast()), WT_EXECUTELONGFUNCTION) };
+    if let Err(e) = queued {
+        // SAFETY: no callback was queued. The box is still ours.
+        drop(unsafe { Box::from_raw(ptr) });
+        warn!("video: cannot watch the helper's exit ({e})");
     }
 }
 
@@ -330,6 +376,29 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn refusing_a_watch_thread_keeps_the_exit_report_off_the_caller() {
+        for started in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            let caller = std::thread::current().id();
+            let task = exit_task(move || {
+                tx.send(std::thread::current().id()).unwrap();
+            });
+            if started {
+                task();
+            } else {
+                // A failed spawn drops the closure without running it.
+                drop(task);
+            }
+            let reported = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(reported == caller, started);
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(10)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            );
+        }
+    }
 
     /// Core waits up to its `FINISH_WAIT` for the helper's `Finish` as it quits; the
     /// exchange must not give up before that (it did, at 2 s).

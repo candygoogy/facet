@@ -558,7 +558,7 @@ struct Ctx {
     path: PathBuf,
     fps: u8,
     /// [`KEEP`], [`FINISH_ONLY`] or [`DISCARD`], set by the owner.
-    ending: Arc<AtomicU8>,
+    ending: Arc<EndState>,
     /// The first frame written, for the owner ([`Recorder::first_frame`]).
     first: Arc<Mutex<Option<SharedTexture>>>,
     /// Signalled once when `run` enters the post-stop `sound_done` wait loop.
@@ -1075,7 +1075,7 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
         }
     }
     let sound_ms = stopping.elapsed().as_millis() as u64;
-    if duration >= TOO_SHORT && accepted > 0 && ctx.ending.load(Ordering::SeqCst) == KEEP {
+    if duration >= TOO_SHORT && accepted > 0 && ctx.ending.mode.load(Ordering::SeqCst) == KEEP {
         out.finishing();
     }
     let finalizing = Instant::now();
@@ -1645,30 +1645,57 @@ fn remux_if_room(
     }
 }
 
-/// Removes a clip that is not kept; the writer may let go of the file a moment late.
-fn remove_clip(path: &Path) {
+/// Removes a clip that is not kept. The writer may let go of the file a moment late.
+/// The frame thread tries first. After joining it, the owner can retry a failure but
+/// must leave a name alone once it is free for another recording to take.
+fn remove_clip(path: &Path, removed: &AtomicBool) {
+    if removed.load(Ordering::Relaxed) {
+        return;
+    }
     for _ in 0..10 {
         match std::fs::remove_file(path) {
-            Ok(()) => return,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
         }
+        removed.store(true, Ordering::Relaxed);
+        return;
     }
     tracing::warn!("recording file could not be removed");
 }
 
-/// Removes the clip and any thumbnail (waiting for its writer thread first) when a recording
-/// ends without a kept clip.
-fn cleanup_unkept(
-    out_path: &Path,
-    thumbnail_path: &Path,
-    thumbnail: Option<JoinHandle<Result<(), String>>>,
-) {
-    remove_clip(out_path);
-    if let Some(t) = thumbnail {
-        let _ = t.join();
+struct EndState {
+    mode: AtomicU8,
+    clip_removed: AtomicBool,
+    thumbnail_removed: AtomicBool,
+}
+
+impl EndState {
+    fn new() -> Self {
+        Self {
+            mode: AtomicU8::new(KEEP),
+            clip_removed: AtomicBool::new(false),
+            thumbnail_removed: AtomicBool::new(false),
+        }
     }
-    remove_clip(thumbnail_path);
+
+    /// Removes the clip and any thumbnail (waiting for its writer thread first) when a recording
+    /// ends without a kept clip.
+    fn cleanup_unkept(
+        &self,
+        out_path: &Path,
+        thumbnail_path: &Path,
+        thumbnail: Option<JoinHandle<Result<(), String>>>,
+    ) {
+        remove_clip(out_path, &self.clip_removed);
+        if let Some(t) = thumbnail {
+            let _ = t.join();
+        }
+        remove_clip(thumbnail_path, &self.thumbnail_removed);
+    }
 }
 
 /// The graphics device lent to the encoder thread while the frame thread keeps capturing.
@@ -1786,7 +1813,7 @@ fn frame_thread(
             Ok(w) => w.0,
             Err(e) => {
                 // The name Core took for this recording, empty or partly written: it goes.
-                remove_clip(&job.out_path);
+                remove_clip(&job.out_path, &ctx.ending.clip_removed);
                 return Err(e);
             }
         };
@@ -1795,7 +1822,7 @@ fn frame_thread(
         let out = match WriterOut::new(writer, &g, first, job.thumbnail_path.clone()) {
             Ok(o) => o,
             Err(e) => {
-                remove_clip(&job.out_path);
+                remove_clip(&job.out_path, &ctx.ending.clip_removed);
                 return Err(e);
             }
         };
@@ -1821,34 +1848,37 @@ fn frame_thread(
         Ok(Ended::TooShort) => {
             let thumbnail = out.thumbnail.take();
             drop(out);
-            cleanup_unkept(&job.out_path, &job.thumbnail_path, thumbnail);
+            ctx.ending
+                .cleanup_unkept(&job.out_path, &job.thumbnail_path, thumbnail);
             return Err(MediaError::TooShort);
         }
         Ok(Ended::Discarded) => {
             let thumbnail = out.thumbnail.take();
             drop(out);
-            cleanup_unkept(&job.out_path, &job.thumbnail_path, thumbnail);
+            ctx.ending
+                .cleanup_unkept(&job.out_path, &job.thumbnail_path, thumbnail);
             return Err(MediaError::Cancelled);
         }
         Err(e) => {
             // No clip: remove any partial clip file and thumbnail.
             let thumbnail = out.thumbnail.take();
             drop(out);
-            cleanup_unkept(&job.out_path, &job.thumbnail_path, thumbnail);
+            ctx.ending
+                .cleanup_unkept(&job.out_path, &job.thumbnail_path, thumbnail);
             return Err(e);
         }
     };
-    let ending = || ctx.ending.load(Ordering::SeqCst);
+    let ending = || ctx.ending.mode.load(Ordering::SeqCst);
     let thumbnail = out.thumbnail.take();
     drop(out);
     // Capture and encoding are finished; release MMCSS priority before disk-bound remuxing.
     drop(mmcss);
     // Discarded while the clip was being finished: no remux, no thumbnail.
     if ending() == DISCARD || ctx.rx.try_iter().any(|m| matches!(m, ToFrames::Discard)) {
-        remove_clip(&job.out_path);
+        remove_clip(&job.out_path, &ctx.ending.clip_removed);
         if let Some(t) = thumbnail {
             let _ = t.join();
-            remove_clip(&job.thumbnail_path);
+            remove_clip(&job.thumbnail_path, &ctx.ending.thumbnail_removed);
         }
         return Err(MediaError::Cancelled);
     }
@@ -1869,8 +1899,8 @@ fn frame_thread(
         _ => None,
     };
     if ending() == DISCARD {
-        remove_clip(&job.out_path);
-        remove_clip(&job.thumbnail_path);
+        remove_clip(&job.out_path, &ctx.ending.clip_removed);
+        remove_clip(&job.thumbnail_path, &ctx.ending.thumbnail_removed);
         return Err(MediaError::Cancelled);
     }
     tracing::info!(
@@ -1915,7 +1945,7 @@ struct Link {
     out_path: PathBuf,
     thumbnail_path: PathBuf,
     /// Shared with the frame thread (`Ctx::ending`).
-    ending: Arc<AtomicU8>,
+    ending: Arc<EndState>,
     /// Shared with the frame thread (`Ctx::first`).
     first: Arc<Mutex<Option<SharedTexture>>>,
 }
@@ -1924,13 +1954,13 @@ impl Link {
     /// Throws the recording away and waits until its files are gone; a remux under way is
     /// given up at once.
     fn discard(&mut self) {
-        self.ending.store(DISCARD, Ordering::SeqCst);
+        self.ending.mode.store(DISCARD, Ordering::SeqCst);
         let _ = self.sound.send(ToSound::Discard);
         let _ = self.frames.send(ToFrames::Discard);
         let _ = self.join();
-        remove_clip(&self.out_path);
         // A recording that stopped by itself may have written its thumbnail already.
-        remove_clip(&self.thumbnail_path);
+        self.ending
+            .cleanup_unkept(&self.out_path, &self.thumbnail_path, None);
     }
 
     /// Waits for both threads (each wait is bounded: the sound thread's device opens time
@@ -1964,7 +1994,7 @@ impl Link {
     /// Stops and finishes the file without remuxing or writing a thumbnail, returning the
     /// frame thread's real result.
     fn stop_without_remux(&mut self) -> Result<Summary, MediaError> {
-        self.ending.store(FINISH_ONLY, Ordering::SeqCst);
+        self.ending.mode.store(FINISH_ONLY, Ordering::SeqCst);
         self.stop_at(audio::now());
         self.join()
     }
@@ -2065,7 +2095,7 @@ impl Recorder {
                 .map_err(|e| MediaError::Audio(format!("sound thread: {e}")))?
         };
         let (ready_tx, ready) = mpsc::channel();
-        let ending = Arc::new(AtomicU8::new(KEEP));
+        let ending = Arc::new(EndState::new());
         let first = Arc::new(Mutex::new(None));
         let ctx = Ctx {
             rx: frames_rx,
@@ -2604,7 +2634,7 @@ mod tests {
                     "/../../target/tmp/snip-video/unit-never.mp4"
                 )),
                 fps: 60,
-                ending: Arc::new(AtomicU8::new(KEEP)),
+                ending: Arc::new(EndState::new()),
                 first: Arc::new(Mutex::new(None)),
                 on_sound_wait: None,
             },
@@ -3195,7 +3225,9 @@ mod tests {
         let handle = std::thread::spawn(move || {
             std::fs::write(&thumb_path, b"thumb").map_err(|e| e.to_string())
         });
-        cleanup_unkept(&r.ctx.path, &thumb, Some(handle));
+        r.ctx
+            .ending
+            .cleanup_unkept(&r.ctx.path, &thumb, Some(handle));
         assert!(!r.ctx.path.exists(), "rejected clip file must be removed");
         assert!(!thumb.exists(), "rejected thumbnail file must be removed");
     }
@@ -3550,6 +3582,39 @@ mod tests {
     }
 
     #[test]
+    fn discarding_cannot_delete_a_later_recording_at_the_same_path() {
+        let r = rig(u64::MAX);
+        let clip = clip_dir().join(format!("unit-discard-{}.mp4", std::process::id()));
+        let thumb = clip.with_extension("png");
+        std::fs::write(&clip, b"discard").unwrap();
+        // The frame thread removed the clip. This recording had no thumbnail.
+        r.ctx.ending.cleanup_unkept(&clip, &thumb, None);
+        assert!(!clip.exists());
+        std::fs::write(&clip, b"next clip").unwrap();
+        std::fs::write(&thumb, b"next thumb").unwrap();
+        // The owner finally joins it, after both names have been taken again.
+        let mut link = Link {
+            frames: r.tx,
+            wake: None,
+            sound: r.ctx.sound.clone(),
+            thread: None,
+            sound_thread: None,
+            mic: Arc::new(Mutex::new(AudioSourceState::Silent(Silent::Off))),
+            mic_level: MicLevel::default(),
+            stopped_at: Arc::new(AtomicI64::new(i64::MAX)),
+            out_path: clip.clone(),
+            thumbnail_path: thumb.clone(),
+            ending: r.ctx.ending,
+            first: r.ctx.first,
+        };
+        link.discard();
+        assert_eq!(std::fs::read(&clip).unwrap(), b"next clip");
+        assert_eq!(std::fs::read(&thumb).unwrap(), b"next thumb");
+        std::fs::remove_file(clip).unwrap();
+        std::fs::remove_file(thumb).unwrap();
+    }
+
+    #[test]
     fn stop_freezes_both_tracks_before_the_review_worker_joins() {
         let r = rig(u64::MAX);
         let at = audio::now() - S;
@@ -3644,7 +3709,7 @@ mod tests {
         };
         let result = recorder.stop_without_remux();
         drop(sound_rx);
-        assert_eq!(ending.load(Ordering::SeqCst), FINISH_ONLY);
+        assert_eq!(ending.mode.load(Ordering::SeqCst), FINISH_ONLY);
         assert!(
             matches!(result, Err(MediaError::Encoder(_))),
             "zero-sample shutdown stop must surface its error, got {result:?}"

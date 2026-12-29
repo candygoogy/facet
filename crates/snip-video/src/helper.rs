@@ -404,6 +404,27 @@ enum Rec {
     Running(Recorder),
 }
 
+/// A recorder keeps its clip on drop. If the worker cannot start, run
+/// the requested action on the caller as the closure is dropped. Discard
+/// must still delete the clip, and Stop must report how the recording ended.
+fn end_worker(end: impl FnOnce(bool)) -> impl FnOnce() {
+    struct End<F: FnOnce(bool)>(Option<F>);
+    impl<F: FnOnce(bool)> End<F> {
+        fn finish(&mut self, started: bool) {
+            if let Some(end) = self.0.take() {
+                end(started);
+            }
+        }
+    }
+    impl<F: FnOnce(bool)> Drop for End<F> {
+        fn drop(&mut self) {
+            self.finish(false);
+        }
+    }
+    let mut pending = End(Some(end));
+    move || pending.finish(true)
+}
+
 /// The zone and the screen it is on.
 #[derive(Debug, Clone, Copy)]
 struct Geo {
@@ -2022,32 +2043,27 @@ impl App {
             return Some(Cmd::Failed(StopReason::EncoderFailed));
         };
         let (tx, waker, id) = (self.tx.clone(), self.waker, self.job_id);
-        let stop_kind = self.quitting.stop_kind();
-        let spawned = std::thread::Builder::new()
-            .name("facet-video-stop".into())
-            .spawn(move || {
-                let event = stop_event_with(
-                    id,
-                    stop_kind,
-                    recorder,
-                    Recorder::stop,
-                    Recorder::stop_without_remux,
-                );
+        let stop = stop_worker(
+            id,
+            self.quitting.stop_kind(),
+            recorder,
+            Recorder::stop,
+            Recorder::stop_without_remux,
+            move |event| {
                 let _ = tx.send(event);
                 waker.wake();
-            });
-        match spawned {
-            Ok(_) => {
-                self.workers += 1;
-                None
-            }
-            Err(e) => {
-                // The recorder went with the closure that could not run: dropped, its file
-                // finished as it was. Never stuck in Finishing.
-                warn!("no stop thread ({e}); the clip is kept as it is");
-                Some(Cmd::Failed(StopReason::EncoderFailed))
-            }
+            },
+        );
+        // Both the worker and the fallback post one Stopped event. It
+        // takes us out of Finishing with the actual clip or failure.
+        self.workers += 1;
+        if let Err(e) = std::thread::Builder::new()
+            .name("facet-video-stop".into())
+            .spawn(stop)
+        {
+            warn!("no stop thread ({e}); finishing the clip without remuxing");
         }
+        None
     }
 
     /// Ends the recorder without a summary: discarded, or kept as it is after a failure.
@@ -2061,17 +2077,20 @@ impl App {
             return;
         }
         let (tx, waker) = (self.tx.clone(), self.waker);
-        let spawned = std::thread::Builder::new()
-            .name("facet-video-end".into())
-            .spawn(move || {
-                match rec {
-                    Rec::Running(r) if !keep => r.discard(),
-                    // Dropping finishes the file (a recorder) or deletes it (armed only).
-                    other => drop(other),
-                }
+        let end = end_worker(move |started| {
+            match rec {
+                Rec::Running(r) if !keep => r.discard(),
+                // Dropping finishes the file (a recorder) or deletes it (armed only).
+                other => drop(other),
+            }
+            if started {
                 let _ = tx.send(Event::WorkerDone);
                 waker.wake();
-            });
+            }
+        });
+        let spawned = std::thread::Builder::new()
+            .name("facet-video-end".into())
+            .spawn(end);
         match spawned {
             Ok(_) => self.workers += 1,
             Err(e) => warn!("no discard thread: {e}"),
@@ -2584,18 +2603,23 @@ enum StopKind {
     DropForQuit,
 }
 
-fn stop_event_with<R>(
+fn stop_worker<R>(
     id: u64,
     stop_kind: StopKind,
     recorder: R,
     stop: impl FnOnce(R) -> Result<Summary, MediaError>,
     stop_for_quit: impl FnOnce(R) -> Result<Summary, MediaError>,
-) -> Event {
-    let result = match stop_kind {
-        StopKind::Finish => stop(recorder),
-        StopKind::DropForQuit => stop_for_quit(recorder),
-    };
-    Event::Stopped(id, result)
+    report: impl FnOnce(Event),
+) -> impl FnOnce() {
+    end_worker(move |started| {
+        // Without a worker, finish in the same bounded way as Recorder's
+        // drop, keeping its result instead of losing it on a spawn error.
+        let result = match (started, stop_kind) {
+            (true, StopKind::Finish) => stop(recorder),
+            _ => stop_for_quit(recorder),
+        };
+        report(Event::Stopped(id, result));
+    })
 }
 
 /// Converts a recorder stop outcome (`Recorder::stop` or `Recorder::stop_without_remux`) into
@@ -2723,6 +2747,31 @@ fn geo_of(job: &RecordJob) -> Option<Geo> {
 mod tests {
     use super::*;
     use crate::test_dir::TestDir;
+
+    #[test]
+    fn discard_does_not_depend_on_the_worker_starting() {
+        for started in [false, true] {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let work = end_worker(|on_worker| {
+                calls.borrow_mut().push("discard");
+                if on_worker {
+                    calls.borrow_mut().push("done");
+                }
+            });
+            assert!(calls.borrow().is_empty());
+            if started {
+                work();
+            } else {
+                drop(work);
+            }
+            let expected: &[&str] = if started {
+                &["discard", "done"]
+            } else {
+                &["discard"]
+            };
+            assert_eq!(calls.into_inner(), expected);
+        }
+    }
 
     fn clip_helper() -> App {
         let renderer = Renderer::new(Backend::Software).unwrap();
@@ -3306,28 +3355,56 @@ mod tests {
     /// report the real stop result (failure / `TooShort` / real `Summary`).
     #[test]
     fn shutdown_stop_reports_failure_instead_of_kept_when_clip_was_rejected() {
-        let kept = summary();
-        for (result, want) in [
-            (
-                Err(MediaError::Encoder("no video frames were captured".into())),
-                Cmd::Failed(StopReason::EncoderFailed),
-            ),
-            (Err(MediaError::DiskFull), Cmd::Failed(StopReason::DiskFull)),
-            (Err(MediaError::TooShort), Cmd::TooShort),
-            (Ok(kept.clone()), Cmd::Finished(kept)),
+        for (kind, started) in [
+            (StopKind::DropForQuit, true),
+            (StopKind::DropForQuit, false),
+            (StopKind::Finish, false),
         ] {
-            let event = stop_event_with(
-                7,
-                StopKind::DropForQuit,
-                (),
-                |()| panic!("normal stop must not run for DropForQuit"),
-                |()| result,
-            );
-            let Event::Stopped(7, stopped) = event else {
-                panic!("expected Event::Stopped for {want:?}");
-            };
-            assert_eq!(cmd_for_stop(stopped), want);
+            let kept = summary();
+            for (result, want) in [
+                (
+                    Err(MediaError::Encoder("no video frames were captured".into())),
+                    Cmd::Failed(StopReason::EncoderFailed),
+                ),
+                (Err(MediaError::DiskFull), Cmd::Failed(StopReason::DiskFull)),
+                (Err(MediaError::TooShort), Cmd::TooShort),
+                (Ok(kept.clone()), Cmd::Finished(kept)),
+            ] {
+                let mut event = None;
+                let stop = stop_worker(
+                    7,
+                    kind,
+                    (),
+                    |()| panic!("the remux must run only on a worker during an ordinary stop"),
+                    |()| result,
+                    |e| event = Some(e),
+                );
+                if started {
+                    stop();
+                } else {
+                    drop(stop);
+                }
+                let Some(Event::Stopped(7, stopped)) = event else {
+                    panic!("expected Event::Stopped for {want:?}");
+                };
+                assert_eq!(cmd_for_stop(stopped), want);
+            }
         }
+    }
+
+    #[test]
+    fn an_ordinary_stop_on_a_worker_still_finishes_the_clip_for_review() {
+        let mut event = None;
+        let stop = stop_worker(
+            4,
+            StopKind::Finish,
+            (),
+            |()| Ok(summary()),
+            |()| panic!("ordinary Stop must finish the clip for review"),
+            |e| event = Some(e),
+        );
+        stop();
+        assert!(matches!(event, Some(Event::Stopped(4, Ok(_)))));
     }
 
     #[test]

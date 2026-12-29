@@ -453,11 +453,7 @@ fn work_with(
             // Words never wait long for the codes: past the grace the read is left to finish
             // on its own (bounded by `qr::MAX_FINDERS`) and its codes come after. Without
             // words nobody waits for those, and "nothing found" must not be said too soon.
-            let grace = if text.as_ref().is_ok_and(|t| !t.is_empty()) {
-                QR_GRACE
-            } else {
-                QR_GRACE_ALONE
-            };
+            let grace = qr_grace(&text);
             answer.recv_timeout(grace).unwrap_or_else(|e| {
                 tracing::warn!(
                     token = job.token,
@@ -478,6 +474,14 @@ fn work_with(
         qr,
     };
     (done, late)
+}
+
+fn qr_grace(text: &Result<Recognised, OcrError>) -> std::time::Duration {
+    if text.as_ref().is_ok_and(|t| !t.is_empty()) {
+        QR_GRACE
+    } else {
+        QR_GRACE_ALONE
+    }
 }
 
 /// How long after the words are read their delivery may wait for the QR codes. A 4K
@@ -703,26 +707,34 @@ mod tests {
         }
     }
 
-    /// A QR read that takes longer than the words wait for it.
-    fn slow_read(_: &Bitmap) -> Vec<QrHit> {
-        std::thread::sleep(QR_GRACE + std::time::Duration::from_millis(200));
-        vec![QrHit {
-            text: "https://example.com/slow".to_owned(),
-            rect: Rect::default(),
-        }]
-    }
-
-    /// Codes read after the words went are delivered on their own when they come. Without
-    /// words, the answer waits for them and holds them.
+    /// With words, hold the code until the first delivery. Otherwise let it
+    /// through as soon as the recognition result is known.
     #[test]
     fn codes_read_late_come_after_the_words_and_with_no_words_at_once() {
+        use std::sync::{Mutex, mpsc};
+        use std::time::Duration;
+
+        static NEXT: Mutex<Option<mpsc::Receiver<()>>> = Mutex::new(None);
+        fn gated_read(_: &Bitmap) -> Vec<QrHit> {
+            let ready = NEXT.lock().unwrap().take().unwrap();
+            ready.recv_timeout(Duration::from_secs(10)).unwrap();
+            vec![QrHit {
+                text: "https://example.com/slow".to_owned(),
+                rect: Rect::default(),
+            }]
+        }
+
         let _worker = QR_WORKER.lock().unwrap();
-        for (words, texts) in [
-            (Ok(a_word()), vec![0, 1]),
-            (Ok(Recognised::default()), vec![1]),
-            (Err(OcrError::NoLanguage), vec![1]),
+        for (words, grace, texts) in [
+            (Ok(a_word()), Duration::from_millis(400), vec![0, 1]),
+            (Ok(Recognised::default()), Duration::from_secs(3), vec![1]),
+            (Err(OcrError::NoLanguage), Duration::from_secs(3), vec![1]),
         ] {
-            let (tx, rx) = std::sync::mpsc::channel();
+            assert_eq!(qr_grace(&words), grace);
+            let (release, ready) = mpsc::channel();
+            *NEXT.lock().unwrap() = Some(ready);
+            let delivered = release.clone();
+            let (tx, rx) = mpsc::channel();
             let work = Work {
                 job: Job {
                     token: 11,
@@ -733,15 +745,30 @@ mod tests {
                 },
                 opaque: true,
                 interest: None,
-                done: Box::new(move |done| tx.send(done).unwrap()),
+                done: Box::new(move |done| {
+                    tx.send(done).unwrap();
+                    let _ = delivered.send(());
+                }),
             };
             let answer = words.clone();
-            work.run(|_| answer, slow_read);
+            work.run(
+                |_| {
+                    if grace == QR_GRACE_ALONE {
+                        release.send(()).unwrap();
+                    }
+                    answer
+                },
+                gated_read,
+            );
             // Ends when the last sender is gone: nothing more can come.
             let got: Vec<Done> = rx.iter().collect();
             assert_eq!(got.iter().map(|d| d.qr.len()).collect::<Vec<_>>(), texts);
             assert!(got.iter().all(|d| d.token == 11));
             assert_eq!(got[0].text, words);
+            assert_eq!(got.last().unwrap().qr[0].text, "https://example.com/slow");
+            if got.len() == 2 {
+                assert_eq!(got[1].text, Ok(Recognised::default()));
+            }
         }
     }
 

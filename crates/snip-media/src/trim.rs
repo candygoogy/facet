@@ -677,6 +677,24 @@ struct ReadyFrame {
     out_size: Size,
 }
 
+/// A closed frame queue alone does not mean the cut is complete. A decoder
+/// can stop unexpectedly after sending some pictures. Drain the queue and
+/// join it before letting a successful write replace the destination.
+fn with_decoder(
+    cancelled: &AtomicBool,
+    decode: impl FnOnce() + Send,
+    write: impl FnOnce() -> Result<(), MediaError>,
+) -> Result<(), MediaError> {
+    std::thread::scope(|scope| {
+        let producer = crate::clip_worker::spawn(scope, "trim decoder", decode)?;
+        let result = write();
+        cancelled.store(true, Ordering::Release);
+        let decoded = producer.join();
+        result?;
+        decoded.map_err(|_| MediaError::Encoder("trim: decoder thread failed".into()))
+    })
+}
+
 /// Decodes and encodes again into `out`: the range with its sound, or the smart trim's
 /// `head` of it. Every Media Foundation object is released before it returns, so the file at
 /// `out` is closed. `hardware_failed` tells whether a failure came from a hardware encoder
@@ -702,10 +720,11 @@ fn encode(
     let (meta_tx, meta_rx) = mpsc::sync_channel::<Result<VideoMeta, MediaError>>(1);
     let (frame_tx, frame_rx) = mpsc::sync_channel::<Result<ReadyFrame, MediaError>>(DECODE_QUEUE);
 
-    std::thread::scope(|scope| {
-        let url_ref = &url;
-        let cancel_ref = &cancelled;
-        let producer = scope.spawn(move || {
+    let url_ref = &url;
+    let cancel_ref = &cancelled;
+    with_decoder(
+        &cancelled,
+        move || {
             let _mf = match MfRuntime::start() {
                 Ok(m) => m,
                 Err(e) => {
@@ -813,9 +832,8 @@ fn encode(
                     };
                 }
             }
-        });
-
-        let main_result = (|| -> Result<(), MediaError> {
+        },
+        || -> Result<(), MediaError> {
             let meta = meta_rx
                 .recv()
                 .map_err(|_| MediaError::Encoder("trim: decoder thread stopped".into()))??;
@@ -913,12 +931,8 @@ fn encode(
                 *hardware_failed = writer.hardware && writer.failed;
             }
             loop_result
-        })();
-
-        cancelled.store(true, Ordering::Release);
-        let _ = producer.join();
-        main_result
-    })
+        },
+    )
 }
 
 /// The decoded picture's buffer size, shown size and default stride.
@@ -1785,6 +1799,44 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+
+    #[test]
+    fn a_trim_needs_a_decoder_that_started_and_finished() {
+        let cancelled = AtomicBool::new(false);
+        crate::clip_worker::REFUSE_AFTER.set(Some(0));
+        let refused = with_decoder(&cancelled, || {}, || Ok(()));
+        assert!(matches!(refused, Err(MediaError::Encoder(_))));
+
+        // One frame reaches the writer. Closing the queue after that
+        // normally ends the loop, even if the decoder failed.
+        for write in [
+            Ok(()),
+            Err(MediaError::Cancelled),
+            Err(MediaError::DiskFull),
+        ] {
+            let (send, receive) = mpsc::channel();
+            let saved = write.is_ok();
+            let cancel = matches!(write, Err(MediaError::Cancelled));
+            let result = with_decoder(
+                &cancelled,
+                move || {
+                    send.send(1).unwrap();
+                    panic!("simulated decoder failure");
+                },
+                || {
+                    assert_eq!(receive.into_iter().collect::<Vec<_>>(), [1]);
+                    write
+                },
+            );
+            if saved {
+                assert!(matches!(result, Err(MediaError::Encoder(_))));
+            } else if cancel {
+                assert!(matches!(result, Err(MediaError::Cancelled)));
+            } else {
+                assert!(matches!(result, Err(MediaError::DiskFull)));
+            }
+        }
+    }
 
     #[test]
     fn trim_opens_a_deep_source_and_temporary() -> Result<(), Box<dyn std::error::Error>> {

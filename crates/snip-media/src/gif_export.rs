@@ -447,28 +447,8 @@ fn encode_on(
         .map_or(2, |n| n.get())
         .saturating_sub(1)
         .clamp(1, MOST_WORKERS);
-    let stop = AtomicBool::new(false);
-    let stop = &stop;
-    let (job_tx, job_rx) = sync_channel::<Job>(workers * 2);
-    let job_rx = Arc::new(Mutex::new(job_rx));
-    let (done_tx, done_rx) = sync_channel::<Made>(workers * 2);
-    let max_pool = workers * 2 + RING;
-    let buf_pool = Arc::new(Mutex::new(Vec::<Vec<u8>>::with_capacity(max_pool)));
-
-    std::thread::scope(|s| {
-        let pool: Vec<_> = (0..workers)
-            .map(|_| {
-                let (rx, tx, bufs) = (Arc::clone(&job_rx), done_tx.clone(), Arc::clone(&buf_pool));
-                s.spawn(move || quantise(&rx, &tx, &bufs, max_pool, w16, h16, stop))
-            })
-            .collect();
-        // Only the threads (and the decoder, until it ends) hold the channels' other ends:
-        // when they all stop, the side feeding them sees it instead of waiting forever.
-        drop(job_rx);
-        let writer = s.spawn(move || write_frames(sink, w16, h16, done_rx, stop));
-
-        let sending = (&job_tx, &done_tx, &*buf_pool);
-        let decoded = if every <= 1 {
+    with_workers(workers, w16, h16, sink, |sending| {
+        if every <= 1 {
             decode(&mut video, &mut scaler, &picks, &delays, sending, progress)
         } else {
             estimate_pictures(src, &video, first, &picks, every, progress).and_then(|stored| {
@@ -484,7 +464,46 @@ fn encode_on(
                     progress,
                 )
             })
-        };
+        }
+    })
+}
+
+/// The decoder feeds the quantisers and writer only after all of them
+/// have started. An early return drops the senders and releases any
+/// workers that are already waiting for their first picture.
+fn with_workers(
+    workers: usize,
+    w16: u16,
+    h16: u16,
+    sink: &mut (dyn Write + Send),
+    send: impl FnOnce(
+        (&SyncSender<Job>, &SyncSender<Made>, &BufferPool),
+    ) -> Result<(usize, usize), MediaError>,
+) -> Result<Done, MediaError> {
+    let stop = AtomicBool::new(false);
+    let stop = &stop;
+    let (job_tx, job_rx) = sync_channel::<Job>(workers * 2);
+    let job_rx = Arc::new(Mutex::new(job_rx));
+    let (done_tx, done_rx) = sync_channel::<Made>(workers * 2);
+    let max_pool = workers * 2 + RING;
+    let buf_pool = Arc::new(Mutex::new(Vec::<Vec<u8>>::with_capacity(max_pool)));
+
+    std::thread::scope(|s| {
+        let mut pool = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let (rx, tx, bufs) = (Arc::clone(&job_rx), done_tx.clone(), Arc::clone(&buf_pool));
+            pool.push(crate::clip_worker::spawn(s, "GIF quantiser", move || {
+                quantise(&rx, &tx, &bufs, max_pool, w16, h16, stop)
+            })?);
+        }
+        // Only the threads (and the decoder, until it ends) hold the channels' other ends:
+        // when they all stop, the side feeding them sees it instead of waiting forever.
+        drop(job_rx);
+        let writer = crate::clip_worker::spawn(s, "GIF writer", move || {
+            write_frames(sink, w16, h16, done_rx, stop)
+        })?;
+
+        let decoded = send((&job_tx, &done_tx, &buf_pool));
         if decoded.is_err() {
             stop.store(true, Ordering::Release);
         }
@@ -543,11 +562,22 @@ fn decode(
     let mut sent = 0usize;
     let mut frames = 0usize;
     for (k, (&pick, &delay)) in picks.iter().zip(delays).enumerate() {
-        if !progress(k as f32 / picks.len() as f32) {
+        let share = k as f32 / picks.len() as f32;
+        if !progress(share) {
             return Err(MediaError::Cancelled);
         }
         // The frame shown at `pick`: the last stored with a number at most `pick`.
+        let mut reads = 0;
         while let Some(p) = pending.take_if(|p| nearest_frame(p.time, fps) <= pick) {
+            // The first seek can land far behind the pick or fail altogether.
+            // Check Cancel while catching up without advancing the percentage.
+            reads += 1;
+            if reads == 4 {
+                if !progress(share) {
+                    return Err(MediaError::Cancelled);
+                }
+                reads = 0;
+            }
             shown = Some(p);
             pending = video.read()?;
             if let Some(p) = &pending {
@@ -1775,6 +1805,26 @@ fn gpu_surface(s: &IMFSample) -> Option<(ID3D11Texture2D, u32)> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refusing_a_gif_worker_leaves_no_temporary_or_partial_export() {
+        let dir = std::env::temp_dir().join(format!("gif-workers-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let dst = dir.join("existing.gif");
+        std::fs::write(&dst, b"existing").unwrap();
+        // Refuse the first or a later quantiser, then the writer.
+        for started in 0..=3 {
+            crate::clip_worker::REFUSE_AFTER.set(Some(started));
+            let result = place_gif(&dst, |mut file| {
+                with_workers(3, 1, 1, &mut file, |_| panic!("decoder started")).map(|_| ())
+            });
+            assert!(matches!(result, Err(MediaError::Encoder(_))));
+            assert_eq!(std::fs::read(&dst).unwrap(), b"existing");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        std::fs::remove_file(dst).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn an_estimate_looks_up_late_keys_and_reads_the_last_group() {

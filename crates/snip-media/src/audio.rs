@@ -1283,7 +1283,7 @@ fn capture_thread(source: Source, ends: &Ends<'_>) {
             break;
         }
         let hurried = hurry.on.load(Ordering::Acquire);
-        match drain(&capture, tx, recycle) {
+        match drain(&capture, tx, recycle, stop) {
             Ok(true) => {
                 if hurried {
                     hurry.settled.store(true, Ordering::Release);
@@ -1308,14 +1308,17 @@ fn capture_thread(source: Source, ends: &Ends<'_>) {
     let _ = unsafe { client.Stop() };
 }
 
-/// Sends every packet WASAPI holds; `Ok(false)` when nobody listens any more. Reuses sample
-/// buffers returned on `recycle` to avoid steady-state per-packet heap allocations.
+/// Sends each packet until the device runs dry. Return `Ok(false)` if the stream
+/// is closing or nobody listens any more. Reuse sample buffers from `recycle`.
 fn drain(
     capture: &IAudioCaptureClient,
     tx: &mpsc::Sender<Msg>,
     recycle: &mpsc::Receiver<Vec<f32>>,
+    stop: &AtomicBool,
 ) -> windows::core::Result<bool> {
-    loop {
+    // Drop waits for this thread with the receiver still alive. A device
+    // that always has another packet ready must not keep it waiting.
+    while !stop.load(Ordering::Acquire) {
         // SAFETY: plain COM call on a started client.
         if unsafe { capture.GetNextPacketSize() }? == 0 {
             return Ok(true);
@@ -1356,6 +1359,7 @@ fn drain(
             return Ok(false);
         }
     }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -1366,6 +1370,59 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicI64;
+
+    /// A stream closed while handing over one last silent packet. A further
+    /// read would find the device gone.
+    #[implement(IAudioCaptureClient)]
+    struct ClosingStream {
+        stop: Arc<AtomicBool>,
+    }
+
+    impl windows::Win32::Media::Audio::IAudioCaptureClient_Impl for ClosingStream_Impl {
+        fn GetNextPacketSize(&self) -> windows::core::Result<u32> {
+            if self.stop.load(Ordering::Acquire) {
+                return Err(AUDCLNT_E_DEVICE_INVALIDATED.into());
+            }
+            Ok(1)
+        }
+
+        fn GetBuffer(
+            &self,
+            data: *mut *mut u8,
+            frames: *mut u32,
+            flags: *mut u32,
+            _position: *mut u64,
+            _time: *mut u64,
+        ) -> windows::core::Result<()> {
+            // SAFETY: drain supplies all three required out pointers.
+            unsafe {
+                *data = std::ptr::null_mut();
+                *frames = 1;
+                *flags = AUDCLNT_BUFFERFLAGS_SILENT.0 as u32;
+            }
+            Ok(())
+        }
+
+        fn ReleaseBuffer(&self, _frames: u32) -> windows::core::Result<()> {
+            self.stop.store(true, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn closing_a_stream_finishes_the_current_packet_and_stops_before_the_next() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let capture: IAudioCaptureClient = ClosingStream {
+            stop: Arc::clone(&stop),
+        }
+        .into();
+        let (tx, rx) = mpsc::channel();
+        let (_pool, recycle) = mpsc::channel();
+        let more = drain(&capture, &tx, &recycle, &stop).unwrap();
+        assert!(!more);
+        assert!(matches!(rx.try_recv(), Ok(Msg::Packet(p)) if p.samples == [0.0, 0.0]));
+        assert!(rx.try_recv().is_err());
+    }
 
     /// What the stub's microphone does when opened.
     #[derive(Clone, Copy)]
