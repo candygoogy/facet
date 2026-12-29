@@ -102,7 +102,7 @@ impl State {
             v if v == VK_UP.0 || v == VK_DOWN.0 => true,
             v if v == VK_RETURN.0 || v == VK_SPACE.0 => {
                 let before = self.markup.flyout.as_ref().map(|f| discriminant(&f.kind));
-                self.click_toolbar(id);
+                self.click_toolbar(id, false);
                 self.markup.refresh_toolbar();
                 // The row turned into the crop bar or back: the focus goes to its first
                 // button. A button the press disabled (Undo with nothing left to undo)

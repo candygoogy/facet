@@ -552,6 +552,12 @@ impl Markup {
         self.text_tools == TextTools::On
     }
 
+    /// The selection and editor use Shift at release for picture copies.
+    /// Scan text keeps its ordinary copy commands even with Shift held.
+    pub(crate) fn copy_as_png_file(&self, shift: bool) -> bool {
+        shift && !self.scan_text_on()
+    }
+
     /// Only a focused window can receive translated characters. Never let
     /// typing in an unfocused overlay reach a full-screen app by surprise.
     pub(crate) fn enable_labels(&mut self, enabled: bool) {

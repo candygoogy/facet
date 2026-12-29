@@ -356,6 +356,22 @@ impl Which {
     }
 }
 
+/// A settings write can outlive its window. Do not let it keep the
+/// keyboard listener alive when no activation message came on close.
+pub(super) fn stop_on_close(
+    model: &Entity<Model>,
+    window: &Window,
+    cx: &App,
+) -> gpui::Subscription {
+    let owner = window.window_handle().window_id();
+    let model = model.downgrade();
+    cx.on_window_closed(move |cx, id| {
+        if id == owner {
+            let _ = model.update(cx, |m, cx| m.stop_recording(cx));
+        }
+    })
+}
+
 /// A shortcut being recorded.
 pub(crate) struct Recording {
     which: Which,
@@ -691,6 +707,11 @@ fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
     let rec_state = m.recording_state(which);
     let recording = rec_state.is_some();
     let (asking, line) = key_status(m);
+    let status_text: SharedString = match rec_state {
+        Some(RecorderState::Rejected(why)) => (*why).into(),
+        Some(_) => "Press a shortcut (Esc cancels)".into(),
+        None => line.into(),
+    };
     let status: AnyElement = match rec_state {
         Some(RecorderState::Rejected(why)) => div()
             .debug_selector(|| setting_selector("shortcuts.status"))
@@ -787,14 +808,17 @@ fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
         m.paused,
         m.hook_alive,
     );
+    let keys_value = keys_spoken_value(value, rec_state);
     SummaryCard::new("shortcuts.summary", "Screenshot shortcut")
         .tile(glyph::KEYBOARD)
         .state(hero)
         .description(status)
+        .line_text(status_text)
         .child(KeysButton {
             which,
             model: model.clone(),
             listening: recording,
+            value_text: keys_value,
             inner,
         })
         .child(InlineReveal::new(
@@ -838,6 +862,11 @@ impl RenderOnce for Problems {
             cx,
         );
         let bar = lines.map(|lines| {
+            let spoken: String = lines
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>()
+                .join(". ");
             // Found by tests only while they are there, not while they fold away.
             let line = |(selector, text): (String, String)| {
                 div()
@@ -850,6 +879,9 @@ impl RenderOnce for Problems {
                 .fold(InfoBar::new(Severity::Caution, first), |bar, l| {
                     bar.line(line(l))
                 })
+                .id("shortcut-problems-bar")
+                .accessible_text(spoken)
+                .inert(!showing)
                 .into_any_element()
         });
         Fold::new("shortcut-problems", showing, bar)
@@ -893,16 +925,36 @@ impl RenderOnce for PowerToysNote {
             cx,
         );
         let bar = line.map(|line| {
+            let spoken = SharedString::from(line.clone());
             let text = div()
                 .when(showing, |this| {
                     this.debug_selector(|| POWERTOYS_SELECTOR.to_owned())
                 })
                 .child(SharedString::from(line));
-            InfoBar::new(Severity::Caution, text).into_any_element()
+            InfoBar::new(Severity::Caution, text)
+                .id("shortcut-powertoys-bar")
+                .accessible_text(spoken)
+                .inert(!showing)
+                .into_any_element()
         });
         Fold::new("shortcut-powertoys", showing, bar)
             .max_height(96.0)
             .gap(CARD_GAP)
+    }
+}
+
+/// Current shortcut value or listening state announced on [`KeysButton`].
+fn keys_spoken_value(value: Option<Shortcut>, state: Option<&RecorderState>) -> SharedString {
+    match state {
+        Some(RecorderState::Rejected(why)) => (*why).into(),
+        Some(RecorderState::Listening { preview }) if !preview.is_empty() => {
+            format!("Press a shortcut, {}", spaced(preview)).into()
+        }
+        Some(_) => "Press a shortcut".into(),
+        None => match value {
+            Some(s) => spaced(&s.to_string()).into(),
+            None => "None".into(),
+        },
     }
 }
 
@@ -914,6 +966,8 @@ struct KeysButton {
     model: Entity<Model>,
     /// The inner is the listening field.
     listening: bool,
+    /// Announced current value or recording state.
+    value_text: SharedString,
     /// The caps or the listening field.
     inner: AnyElement,
 }
@@ -967,6 +1021,7 @@ impl RenderOnce for KeysButton {
             .cursor_pointer()
             .role(Role::Button)
             .aria_label(which.change_label())
+            .aria_value(self.value_text)
             .when(!listening, |this| {
                 this.tooltip(crate::widgets::tooltip::tip(which.change_label()))
                     .tooltip_show_delay(delay)
@@ -1004,11 +1059,13 @@ fn shortcut_card(model: &Entity<Model>, m: &Model, which: Which, cx: &App) -> An
     let left_to_windows = take.is_some_and(|(_, on, _)| !on) || text_off;
 
     let recording = state.is_some();
+    let keys_value = keys_spoken_value(value, state);
     let keys_control: AnyElement = match state {
         Some(state) => KeysButton {
             which,
             model: model.clone(),
             listening: true,
+            value_text: keys_value,
             inner: ListeningField::new(held_of(state)).into_any_element(),
         }
         .into_any_element(),
@@ -1054,6 +1111,7 @@ fn shortcut_card(model: &Entity<Model>, m: &Model, which: Which, cx: &App) -> An
                 which,
                 model: model.clone(),
                 listening: false,
+                value_text: keys_value,
                 inner,
             }
             .into_any_element()
@@ -1305,6 +1363,74 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn closing_the_window_stops_recording_even_if_the_model_lives_on(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::client::{CoreClient, SettingsStore};
+        use gpui::AppContext as _;
+        use std::{cell::Cell, sync::Arc};
+
+        struct Listener {
+            stopped: Rc<Cell<bool>>,
+            _keys: Sender<RecorderEvent>,
+        }
+        impl Listening for Listener {
+            fn end(self: Box<Self>) {
+                self.stopped.set(true);
+            }
+        }
+
+        cx.update(|cx| cx.set_quit_mode(gpui::QuitMode::Explicit));
+        let client = CoreClient::on_pipe("unused".into());
+        let store = SettingsStore::open(None, Box::new(client.clone()));
+        let model = cx.new(|_| Model::new(Arc::new(client), store));
+        let stopped = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&stopped);
+        let window = cx.add_empty_window();
+        let _watch = window.update(|w, cx| stop_on_close(&model, w, cx));
+        model.update(window, |m, cx| {
+            m.key_source = Rc::new(move |keys| {
+                Ok(Box::new(Listener {
+                    stopped: Rc::clone(&flag),
+                    _keys: keys,
+                }))
+            });
+            m.start_recording(Which::Screenshot, cx);
+            assert!(m.recording.is_some());
+        });
+        let other = window.add_empty_window();
+        other.update(|w, _| w.remove_window());
+        assert!(!stopped.get(), "another window closed");
+        window.update(|w, _| w.remove_window());
+        assert!(stopped.get());
+        assert!(cx.read(|cx| model.read(cx).recording.is_none()));
+    }
+
+    #[test]
+    fn the_shortcut_value_says_what_is_being_recorded() {
+        let current = Some(ALT_PRINT_SCREEN);
+        assert_eq!(keys_spoken_value(current, None).as_ref(), "Alt + PrtScn");
+        assert_eq!(keys_spoken_value(None, None).as_ref(), "None");
+        for (state, expected) in [
+            (
+                RecorderState::Listening {
+                    preview: String::new(),
+                },
+                "Press a shortcut",
+            ),
+            (
+                RecorderState::Listening {
+                    preview: "Ctrl+F10".into(),
+                },
+                "Press a shortcut, Ctrl + F10",
+            ),
+            (RecorderState::Rejected("Already in use"), "Already in use"),
+        ] {
+            assert_eq!(keys_spoken_value(current, Some(&state)).as_ref(), expected);
+        }
+    }
 
     #[test]
     fn lines_name_the_shortcut_and_the_step() {
