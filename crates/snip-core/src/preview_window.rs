@@ -42,8 +42,8 @@
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use snip_geometry::{Bitmap, Point, Rect, Size};
@@ -324,7 +324,7 @@ impl Preview {
     pub(crate) fn show(
         renderer: &Renderer,
         slot: &HostSlot,
-        thumb: &Arc<Bitmap>,
+        thumb: crate::notify::Picture,
         note: PreviewNote,
         auto_save: bool,
         seconds: u8,
@@ -339,7 +339,7 @@ impl Preview {
         Self::show_card(
             renderer,
             slot,
-            Picture::Capture(Arc::clone(thumb)),
+            Picture::Capture(thumb),
             card,
             seconds,
             Box::new(on_action),
@@ -420,6 +420,9 @@ impl Preview {
         let room = layout.media.size();
         let (image, coming) = match picture {
             Picture::None => (None, None),
+            Picture::Capture(crate::notify::Picture::Decode(_)) => {
+                (None, Some(picture_later(picture, room)))
+            }
             _ if animate => (None, Some(picture_later(picture, room))),
             _ => (image_of(renderer, &picture.make(room))?, None),
         };
@@ -902,7 +905,7 @@ struct Card {
 #[derive(Clone)]
 enum Picture {
     /// A capture, cut and scaled.
-    Capture(Arc<Bitmap>),
+    Capture(crate::notify::Picture),
     /// A recording's thumbnail: a PNG file, read, decoded, cut and scaled.
     Png(PathBuf),
     /// None: a message's card.
@@ -914,7 +917,10 @@ impl Picture {
     fn make(&self, room: Size) -> Bitmap {
         let empty = || Bitmap::new(Size { w: 0, h: 0 });
         match self {
-            Picture::Capture(src) => cover(src, room),
+            Picture::Capture(crate::notify::Picture::Whole(src)) => cover(src, room),
+            Picture::Capture(crate::notify::Picture::Decode(src)) => {
+                src.run().map_or_else(empty, |b| cover(&b, room))
+            }
             Picture::Png(path) => match std::fs::read(path) {
                 Ok(bytes) => {
                     snip_output::encode::decode_png(&bytes).map_or_else(empty, |b| cover(&b, room))
@@ -1619,14 +1625,14 @@ mod tests {
         let renderer = Renderer::new(Backend::Software).unwrap();
         let mut thumb = Bitmap::new(Size { w: 640, h: 360 });
         thumb.bgra.fill(0x80);
-        let thumb = Arc::new(thumb);
+        let thumb = std::sync::Arc::new(thumb);
         let got = Rc::new(RefCell::new(Vec::new()));
         let sink = Rc::clone(&got);
         let slot = HostSlot::default();
         let preview = Preview::show(
             &renderer,
             &slot,
-            &thumb,
+            crate::notify::Picture::Whole(thumb),
             PreviewNote::None,
             true,
             1,

@@ -17,8 +17,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use windows::Data::Xml::Dom::XmlDocument;
+use windows::Foundation::TypedEventHandler;
 use windows::UI::Notifications::{
-    NotificationSetting, ToastNotification, ToastNotificationManager, ToastNotifier,
+    NotificationSetting, ToastDismissalReason, ToastDismissedEventArgs, ToastFailedEventArgs,
+    ToastNotification, ToastNotificationManager, ToastNotifier,
 };
 use windows::Win32::Foundation::{CLASS_E_NOAGGREGATION, E_POINTER};
 use windows::Win32::System::Com::{
@@ -275,6 +277,11 @@ pub struct Toasts {
 /// on the thread of its [`Toasts`], before them.
 pub struct Shown(ToastNotification);
 
+/// Windows may accept a notification and then fail to display it. Only a
+/// user cancellation is a dismissal. A banner timeout leaves the entry in
+/// the notification centre.
+pub type ToastEnded = Arc<dyn Fn(bool) + Send + Sync>;
+
 /// Removes the notifications the copy named snip left in the notification centre
 /// ([`LEGACY_APP_ID`]): their shortcut is gone and their pictures moved. On a thread of its
 /// own, joined to COM's multithreaded apartment, so the caller never waits for it.
@@ -355,7 +362,7 @@ impl Toasts {
         tag: &str,
         last: impl FnOnce() -> bool,
     ) -> Result<bool, WinError> {
-        Ok(self.show_kept(xml, tag, last)?.is_some())
+        Ok(self.show_kept(xml, tag, last, None)?.is_some())
     }
 
     /// [`Toasts::show`], handing back the notification shown, so its banner can be taken off
@@ -365,6 +372,7 @@ impl Toasts {
         xml: &str,
         tag: &str,
         last: impl FnOnce() -> bool,
+        ended: Option<ToastEnded>,
     ) -> Result<Option<Shown>, WinError> {
         if let Ok(setting) = self.notifier.Setting()
             && setting != NotificationSetting::Enabled
@@ -383,6 +391,34 @@ impl Toasts {
             .SetTag(&HSTRING::from(tag))
             .and_then(|()| toast.SetGroup(&self.group))
             .map_err(|e| WinError::from_win("notifications: tag", &e))?;
+        if let Some(ended) = ended {
+            let failed = Arc::clone(&ended);
+            toast
+                .Failed(
+                    &TypedEventHandler::<ToastNotification, ToastFailedEventArgs>::new(
+                        move |_, _| {
+                            failed(false);
+                            Ok(())
+                        },
+                    ),
+                )
+                .map_err(|e| WinError::from_win("notifications: watch failure", &e))?;
+            toast
+                .Dismissed(&TypedEventHandler::<
+                    ToastNotification,
+                    ToastDismissedEventArgs,
+                >::new(move |_, args| {
+                    if let Some(args) = args.as_ref() {
+                        match args.Reason()? {
+                            ToastDismissalReason::UserCanceled => ended(true),
+                            ToastDismissalReason::ApplicationHidden => ended(false),
+                            _ => {}
+                        }
+                    }
+                    Ok(())
+                }))
+                .map_err(|e| WinError::from_win("notifications: watch dismissal", &e))?;
+        }
         if !last() {
             return Ok(None);
         }

@@ -400,6 +400,8 @@ fn own_renderer() -> Result<Rc<Renderer>, WinError> {
 pub enum EditorSource {
     /// A capture, including one opened from a pin.
     Capture,
+    /// The editor is now the only owner of a failed automatic save.
+    UnsavedCapture,
     /// A picture opened from a file or an artwork pin.
     Artwork,
     /// Pixels pasted into a new window.
@@ -771,7 +773,7 @@ struct State {
     image: Option<Image>,
     picture: Arc<Bitmap>,
     file: Option<PathBuf>,
-    pasted: bool,
+    source: EditorSource,
     markup: Markup,
     /// The client area as one "monitor", which flyouts and tooltips stay inside.
     layout: Layout,
@@ -1496,7 +1498,7 @@ impl Editor {
         markup.start_from(&options.tools.clone().unwrap_or_default());
         markup.set_text_tools(text_tools_for(options.text));
         let mut text = TextActions::new(options.text);
-        text.opened_picture = options.source != EditorSource::Capture;
+        text.opened_picture = matches!(options.source, EditorSource::Artwork | EditorSource::Paste);
         text.set_pen_hides(options.pen_hides);
         let animations = options
             .animations
@@ -1510,7 +1512,7 @@ impl Editor {
             image: Some(image),
             picture,
             file,
-            pasted: options.source == EditorSource::Paste,
+            source: options.source,
             markup,
             layout: single_layout(client, scale)?,
             scale,
@@ -1714,7 +1716,7 @@ impl Editor {
     /// as a modified drawing. The window's own close button only asks about edits.
     pub(crate) fn needs_save_on_exit(&self) -> bool {
         self.state.try_borrow().map_or(true, |s| {
-            !s.closed && (s.is_modified() || s.unsaved_paste())
+            !s.closed && (s.is_modified() || s.needs_file(true))
         })
     }
 
@@ -5582,8 +5584,10 @@ impl State {
         self.saves_out != 0 || self.markup.doc.is_modified() || self.markup.label_modified()
     }
 
-    fn unsaved_paste(&self) -> bool {
-        self.pasted && self.file.is_none()
+    fn needs_file(&self, ending: bool) -> bool {
+        self.file.is_none()
+            && (self.source == EditorSource::UnsavedCapture
+                || (ending && self.source == EditorSource::Paste))
     }
 
     /// The window's close button, Alt+F4: with unsaved changes, asks first (the question in
@@ -5596,7 +5600,7 @@ impl State {
             return;
         }
         self.auto.note(self.markup.finish_label(true));
-        if self.markup.doc.is_modified() || (ending && self.unsaved_paste()) {
+        if self.markup.doc.is_modified() || self.needs_file(ending) {
             self.end_press();
             if self.can_ask_in_window() {
                 self.ask_unsaved();

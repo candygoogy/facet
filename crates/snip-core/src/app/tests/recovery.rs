@@ -1,0 +1,343 @@
+use super::*;
+
+fn saved(id: u64) -> SaveOutcome {
+    SaveOutcome::Saved(PathBuf::from(format!("ok{id}.png")))
+}
+
+impl SaveProbe {
+    fn fail_to_windows(&mut self, id: u64) -> Notice {
+        self.app.on_saved(id, disk_full());
+        self.app.show_waiting();
+        let notice = self.notices.try_recv().unwrap();
+        assert_eq!(notice.capture, id);
+        assert!(matches!(notice.note, PreviewNote::SaveFailed { .. }));
+        notice
+    }
+
+    fn click(&mut self, id: u64, click: Click) {
+        self.app
+            .on_notification(&crate::notify::launch_args(&self.app.session, id, click));
+    }
+
+    fn retry(&mut self, id: u64) {
+        let job = self
+            .jobs
+            .try_recv()
+            .expect("Save elsewhere must queue a write");
+        assert_eq!(job.capture, id);
+        assert!(matches!(job.target, SaveTarget::Exact(_)));
+        let picture = match job.picture {
+            SavePicture::Encode(b, _) => b,
+            SavePicture::Notification(b, _) => b.get().unwrap(),
+            _ => panic!("unexpected pin"),
+        };
+        assert!(*picture == filled(32, 24, [id as u8, 20, 30, 255]));
+    }
+
+    fn prepare_update(&mut self) -> snip_ipc::Reply {
+        let handle = self.app.handle();
+        let pipe = snip_ipc::session_pipe_name(Some(&self.dir)).unwrap();
+        let _server = snip_ipc::Server::listen_with_client::<snip_ipc::CoreProtocol>(
+            &pipe,
+            move |r, peer| crate::ipc_server::answer_client(&handle, r, peer),
+        )
+        .unwrap();
+        let answer = std::thread::spawn(move || {
+            snip_ipc::send(
+                &pipe,
+                &snip_ipc::Request::PrepareUpdate {
+                    quit: true,
+                    sent: snip_ipc::update::counter(),
+                },
+                2000,
+            )
+            .unwrap()
+        });
+        loop {
+            let event = self
+                .app
+                .events
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap();
+            if let Event::Call(f) = event {
+                f(&mut self.app);
+                break;
+            }
+        }
+        answer.join().unwrap()
+    }
+}
+
+#[test]
+fn successive_failures_preserve_the_first_card_until_a_real_dismissal() {
+    for style in [Notification::Card, Notification::Windows] {
+        let mut p = SaveProbe::new();
+        p.app.settings.screenshots.notification = style;
+        let first = p.copy(1);
+        p.copy(2);
+        p.app.on_saved(1, disk_full());
+        p.expect_first_error();
+        p.app.on_saved(2, disk_full());
+        p.app.show_waiting();
+        assert!(
+            first.upgrade().is_some(),
+            "replacing card 1 discarded its picture"
+        );
+        if style == Notification::Windows {
+            assert_eq!(p.notices.try_recv().unwrap().capture, 2);
+        }
+        p.app.on_preview(1, PreviewAction::SaveElsewhere);
+        p.retry(1);
+        p.app.on_saved(1, saved(1));
+        assert!(first.upgrade().is_none());
+    }
+}
+
+#[test]
+fn windows_save_elsewhere_reports_a_second_failure_and_retries_the_same_picture() {
+    let mut p = SaveProbe::new();
+    let first = p.copy(1);
+    drop(p.fail_to_windows(1));
+    p.click(1, Click::SaveElsewhere);
+    p.retry(1);
+    p.app.on_saved(1, disk_full());
+    p.expect_first_error();
+    p.app.on_preview(1, PreviewAction::SaveElsewhere);
+    p.retry(1);
+    p.app.on_saved(1, saved(1));
+    assert!(first.upgrade().is_none());
+    p.expect_no_more();
+}
+
+#[test]
+fn prepare_update_cannot_cancel_a_queued_failure() {
+    let mut p = SaveProbe::new();
+    let (queue, drain) = crate::notify::held_queue();
+    p.app.notifier = Some(queue);
+    p.copy(1);
+    p.app.on_saved(1, disk_full());
+    assert!(p.app.has_unsaved_picture());
+    p.app.show_waiting();
+    assert_eq!(
+        p.prepare_update(),
+        snip_ipc::Reply::Refused {
+            reason: snip_ipc::update::UNSAVED.into()
+        }
+    );
+    assert!(!p.app.quit_requested());
+    assert_eq!(drain().len(), 1);
+}
+
+#[test]
+fn quit_asks_about_the_failure_waiting_behind_a_newer_card() {
+    let mut p = SaveProbe::new();
+    p.app.settings.screenshots.notification = Notification::Card;
+    p.app.settings.screenshots.preview = true;
+    let first = p.copy(1);
+    p.cards.try_recv().unwrap();
+    p.copy(2);
+    p.cards.try_recv().unwrap();
+    p.app.on_saved(1, disk_full());
+    p.app.on_saved(2, saved(2));
+    p.expect_no_more();
+    p.app.on_command(Command::Quit);
+    assert!(!p.app.quit_requested());
+    assert!(p.app.editors[0].asking());
+    p.app.editors[0].answer_question_for_tests(snip_win::CloseChoice::Cancel);
+    p.app.serve_editors();
+    assert!(!p.app.quit_requested());
+    assert!(first.upgrade().is_some() && p.app.has_unsaved_picture());
+}
+
+#[test]
+fn ordinary_history_cannot_withdraw_a_queued_failure() {
+    let mut p = SaveProbe::new();
+    let (queue, drain) = crate::notify::held_queue();
+    p.app.notifier = Some(queue);
+    p.app.settings.screenshots.preview = true;
+    p.copy(1);
+    p.app.on_saved(1, disk_full());
+    p.app.show_waiting();
+    for id in 2..=4 {
+        p.copy(id);
+        p.app.on_saved(id, saved(id));
+    }
+    let failures = drain()
+        .into_iter()
+        .filter(|n| matches!(n.note, PreviewNote::SaveFailed { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        failures.len(),
+        1,
+        "Windows must still have the pending error"
+    );
+    p.app
+        .on_notification_returned(failures.into_iter().next().unwrap());
+    p.expect_first_error();
+}
+
+/// Independent ledger of writes requested, pictures owed and offers actually
+/// observed at the two UI sinks. Replaying a seed needs no clock or desktop.
+#[test]
+fn failed_save_model() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    for seed in 1..=16u64 {
+        eprintln!("recovery seed {seed}");
+        let mut p = SaveProbe::new();
+        let mut rng = seed;
+        let mut next = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (rng >> 32) as usize
+        };
+        let mut writes = Vec::new();
+        let mut owed = BTreeSet::new();
+        let mut pictures = BTreeMap::new();
+        let mut notices: BTreeMap<u64, Notice> = BTreeMap::new();
+        let mut card = None;
+        let mut checked_update = false;
+        for step in 0..96 {
+            let action = next() % 16;
+            match action {
+                0..=3 => {
+                    let id = p.app.next_capture;
+                    pictures.insert(id, p.copy(id));
+                    writes.push(id);
+                }
+                4..=7 if !writes.is_empty() => {
+                    let id = writes.swap_remove(next() % writes.len());
+                    if action == 4 {
+                        p.app.on_saved(id, saved(id));
+                        owed.remove(&id);
+                    } else {
+                        if p.app.settings.screenshots.preview_errors {
+                            owed.insert(id);
+                        }
+                        p.app.on_saved(id, disk_full());
+                    }
+                }
+                8 if !notices.is_empty() => {
+                    let id = *notices.keys().nth(next() % notices.len()).unwrap();
+                    let mut n = notices.remove(&id).unwrap();
+                    match next() % 5 {
+                        0 => p.app.on_notification_returned(n),
+                        1 if n.receipt.is_some() => drop(n), // withdrawn before submission
+                        1 => p.app.windows_failure_ended(id, false), // hidden after submission
+                        2 => {
+                            if let Some(mut receipt) = n.receipt.take() {
+                                receipt.submitted();
+                            }
+                            notices.insert(id, n);
+                        }
+                        3 => {
+                            if let Some(mut receipt) = n.receipt.take() {
+                                receipt.submitted();
+                            }
+                            p.app.windows_failure_ended(id, true);
+                            owed.remove(&id);
+                        }
+                        _ => {
+                            p.click(id, Click::SaveElsewhere);
+                            p.retry(id);
+                            writes.push(id);
+                        }
+                    }
+                    p.app.run_pending();
+                }
+                9..=11 if card.is_some() => {
+                    let id = card.take().unwrap();
+                    if action == 9 {
+                        p.app.on_preview(id, PreviewAction::SaveElsewhere);
+                        p.retry(id);
+                        writes.push(id);
+                    } else {
+                        // Both the cross and an uninterrupted timeout end here.
+                        p.app.on_preview(id, PreviewAction::Dismissed);
+                        owed.remove(&id);
+                    }
+                }
+                12 => {
+                    let lock = p.app.locked != Some(true);
+                    if lock {
+                        card = None;
+                    }
+                    p.app.set_locked(lock);
+                }
+                13 => {
+                    p.app.settings.screenshots.notification = if next() % 2 == 0 {
+                        Notification::Windows
+                    } else {
+                        Notification::Card
+                    };
+                    p.app.settings.screenshots.preview_errors = next() % 3 != 0;
+                }
+                14 if card.is_some() => {
+                    // A recording takes the window without a click or timeout.
+                    p.app.show_clip_card(
+                        CLIP_IDS,
+                        ClipNotice::Message {
+                            title: "Recording stopped",
+                            line: "Disk full",
+                        },
+                        false,
+                    );
+                    card = None;
+                    p.app.on_clip_card(CLIP_IDS, PreviewAction::Dismissed);
+                }
+                15 if !checked_update && !owed.is_empty() => {
+                    assert_eq!(
+                        p.prepare_update(),
+                        snip_ipc::Reply::Refused {
+                            reason: snip_ipc::update::UNSAVED.into()
+                        }
+                    );
+                    checked_update = true;
+                }
+                _ => {}
+            }
+            p.app.show_waiting();
+            for n in p.notices.try_iter() {
+                let id = n.capture;
+                assert!(owed.contains(&id) && card != Some(id));
+                assert!(notices.insert(id, n).is_none(), "duplicated Windows offer");
+            }
+            for (id, note) in p.cards.try_iter() {
+                assert!(matches!(note, PreviewNote::SaveFailed { .. }));
+                assert!(owed.contains(&id) && !notices.contains_key(&id));
+                assert!(card.replace(id).is_none(), "duplicated card");
+            }
+            let recovery = &p.app.waiting.recovery;
+            let ids: BTreeSet<_> = recovery.pending.iter().map(|f| f.source.id).collect();
+            assert_eq!(ids, owed, "seed {seed}, step {step}, action {action}");
+            assert_eq!(recovery.pending.len(), owed.len());
+            assert!(!p.app.quit_requested());
+            if !owed.is_empty() {
+                assert!(p.app.has_unsaved_picture());
+            }
+            for f in &recovery.pending {
+                let id = f.source.id;
+                assert_eq!(matches!(f.offer, Offer::Card(_)), card == Some(id));
+                assert_eq!(f.offer == Offer::Windows, notices.contains_key(&id));
+                assert_eq!(f.offer == Offer::Saving, writes.contains(&id));
+                assert!(
+                    *f.source.picture().get().unwrap() == filled(32, 24, [id as u8, 20, 30, 255])
+                );
+            }
+            pictures.retain(|id, picture| {
+                let needed = writes.contains(id) || owed.contains(id);
+                assert!(
+                    needed || picture.upgrade().is_none(),
+                    "retained finished capture {id} at step {step}, action {action}, last {:?}, card {}, locked {:?}",
+                    p.app.last.as_ref().map(|l| l.id), p.app.waiting.card, p.app.locked
+                );
+                needed
+            });
+        }
+        // Quit at a different outstanding set in each trace. Even a write
+        // still in flight must settle before Quit can decide.
+        if !owed.is_empty() || !writes.is_empty() {
+            p.app.on_command(Command::Quit);
+            assert!(!p.app.quit_requested());
+        }
+    }
+}

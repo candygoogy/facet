@@ -94,6 +94,9 @@ use crate::editor_window::{Editor, EditorOptions, EditorRequest, EditorSource};
 use crate::frame_pacing::log_entrance_frames;
 use crate::frame_trace;
 use crate::idle_trim::{self, IdleTrim};
+mod recovery;
+use recovery::Offer;
+
 use crate::notify::{
     Click, ClipNotice, Kept, KeptCaptures, Notice, Notifier, NotifierFactory, no_notifier,
     parse_launch, windows_notifier,
@@ -2349,7 +2352,8 @@ fn freeze_window<T>(
 enum Show {
     Toast,
     Card,
-    Earlier(usize),
+    NotifyFailure(u64),
+    Failure(u64),
     SaveWarning,
 }
 
@@ -2484,9 +2488,9 @@ impl Delivery {
 /// What still has to show after the copy has answered ([`next_show`]).
 #[derive(Default)]
 struct Waiting {
-    /// Only displaced captures still saving or offering Save elsewhere. A successful
-    /// save or the end of the card releases its picture.
+    /// Displaced writes awaiting a result. Failed writes move to recovery.
     earlier: Vec<LastCapture>,
+    recovery: recovery::Recoveries,
     /// Failed saves with no card. Never keep a picture just for a toast.
     warnings: std::collections::VecDeque<(u64, Rect)>,
     /// Attempt that produced the picture, distinct from its delivery id.
@@ -4608,19 +4612,7 @@ impl App {
         if !self.waiting.warnings.is_empty() && self.toast.is_none() {
             return Some(Show::SaveWarning);
         }
-        if self.waiting.earlier.is_empty()
-            || self.preview.as_ref().is_some_and(Preview::is_open)
-            || self.last.as_ref().is_some_and(|c| c.preview_open)
-            || self.clip_card.is_some()
-            || self.waiting.earlier.iter().any(|c| c.preview_open)
-        {
-            return None;
-        }
-        self.waiting
-            .earlier
-            .iter()
-            .position(|c| !c.saving)
-            .map(Show::Earlier)
+        self.next_recovery()
     }
 
     /// Shows the next window that waits, if it may show now; logs the capture's breakdown
@@ -4665,14 +4657,8 @@ impl App {
                 }
             }
             Some(Show::Card) => self.show_waiting_card(at, started),
-            Some(Show::Earlier(i)) => {
-                // This picture already lost its turn or Windows sent it back.
-                // Always use our own card, even if the notifier is available.
-                if !self.show_local_card(Some(i)) {
-                    let failed = self.waiting.earlier.remove(i);
-                    self.waiting.warn_unshown_save(&failed);
-                }
-            }
+            Some(Show::NotifyFailure(id)) => self.notify_failure(id),
+            Some(Show::Failure(id)) => self.show_failure(id),
             Some(Show::SaveWarning) => {
                 if let Some((_, area)) = self.waiting.warnings.pop_front() {
                     self.show_toast(
@@ -4701,13 +4687,6 @@ impl App {
     fn show_waiting_card(&mut self, at: Option<f64>, started: Instant) {
         self.waiting.card = false;
         let shown = self.show_card();
-        if !shown
-            && let Some(last) = &self.last
-            && last.auto_save
-            && last.save_failed.is_some()
-        {
-            self.waiting.warn_unshown_save(last);
-        }
         if let (Some(d), Some(at)) = (self.waiting.timing.as_mut(), at) {
             d.card = shown.then(|| (at, ms_since(started)));
         }
@@ -4886,7 +4865,7 @@ impl App {
         } else {
             !self.editors.is_empty()
         };
-        if self.pins.count() != 0 || protect_editor {
+        if self.pins.count() != 0 || protect_editor || !self.waiting.recovery.pending.is_empty() {
             work = work.with_picture();
         }
         self.mailbox.watch.working(work);
@@ -5434,6 +5413,7 @@ impl App {
             || self.reading.is_some()
             || self.stage.holds_windows()
             || !self.waiting.earlier.is_empty()
+            || !self.waiting.recovery.pending.is_empty()
             || self
                 .last
                 .as_ref()
@@ -5525,6 +5505,18 @@ impl App {
                 Some(e) if !kept => {
                     round.asked.push(e.hwnd());
                     let _ = e.ask_close();
+                }
+                None if round.quit && !kept => {
+                    if self.prepare_recovery_for_quit() {
+                        break;
+                    }
+                    // A decoded editor can be asked now. Otherwise the next
+                    // worker or session message continues this round.
+                    if self.editors.iter().any(|e| e.needs_save_on_exit()) {
+                        continue;
+                    }
+                    self.unsaved_round = Some(round);
+                    return;
                 }
                 _ => break,
             }
@@ -5709,7 +5701,13 @@ impl App {
                 self.capture(Start::Overlay(mode));
             }
             Event::Saved { capture, outcome } => self.on_saved(capture, outcome),
-            Event::Preview { capture, action } => self.on_preview(capture, action),
+            Event::Preview { capture, action } => {
+                // A normal preview's delayed close cannot dismiss the error
+                // which has since taken its place for the same capture.
+                if self.waiting.recovery.get(capture).is_none() {
+                    self.on_preview(capture, action);
+                }
+            }
             Event::ClipCard { id, action } => self.on_clip_card(id, action),
             Event::Notification(args) => self.on_notification(&args),
             Event::NotificationReturned(n) => self.on_notification_returned(n),
@@ -5967,6 +5965,9 @@ impl App {
             return;
         }
         info!(?locked, "session");
+        if locked == Some(true) && self.waiting.recovery.card_open() {
+            self.preview = Preview::rest(self.take_preview());
+        }
         if before != Some(true) {
             return;
         }
@@ -5978,13 +5979,8 @@ impl App {
         if let Some((area, says)) = toast {
             self.show_toast(area, says);
         }
-        // The newest error gets the first turn at unlock. Older failures
-        // still need Save elsewhere and wait until that card has closed.
-        self.waiting
-            .earlier
-            .sort_unstable_by_key(|c| std::cmp::Reverse(c.id));
         if self.waiting.card
-            || !self.waiting.earlier.is_empty()
+            || !self.waiting.recovery.pending.is_empty()
             || !self.waiting.warnings.is_empty()
         {
             self.show_waiting();
@@ -6294,6 +6290,7 @@ impl App {
         }
         if let Some(notifier) = self.notifier.as_mut() {
             notifier.show(Notice {
+                receipt: None,
                 capture: id,
                 note: PreviewNote::None,
                 auto_save,
@@ -6317,6 +6314,7 @@ impl App {
             return false;
         };
         notifier.show(Notice {
+            receipt: None,
             capture: FIRST_NOTIFICATION_ID,
             note: PreviewNote::None,
             auto_save: false,
@@ -8047,24 +8045,13 @@ impl App {
         }
     }
 
-    /// A fast second copy may win before either the write or its error card.
-    /// Move the old capture only then. A finished capture needs no second owner.
+    /// The save worker can finish after the next copy.
     fn replace_last(&mut self, last: LastCapture) {
         if let Some(mut old) = self.last.replace(last)
-            && old.auto_save
-            && (old.saving || (self.waiting.card && old.save_failed.is_some()))
+            && old.saving
         {
             old.preview_open = false;
-            old.clip_png = None;
-            self.defer_save(old);
-        }
-    }
-
-    fn defer_save(&mut self, earlier: LastCapture) {
-        if earlier.saving || (earlier.corner_card && self.settings.screenshots.preview_errors) {
-            self.waiting.earlier.push(earlier);
-        } else {
-            self.waiting.warn_unshown_save(&earlier);
+            self.waiting.earlier.push(old);
         }
     }
 
@@ -8077,15 +8064,13 @@ impl App {
 
     /// Saves a capture from its card or notification to `target`.
     fn queue_save(&mut self, capture: u64, target: SaveTarget, format: ImageFormat) {
-        let picture = match self.capture_mut(capture) {
-            Some(last) => SavePicture::Encode(Arc::clone(&last.bitmap), format),
-            None => {
-                let Some(kept) = self.kept.get(capture) else {
-                    warn!(capture, stage = "source", "capture: not saved");
-                    return;
-                };
-                SavePicture::notification(kept, format)
-            }
+        let picture = if let Some(f) = self.waiting.recovery.get_mut(capture) {
+            f.offer = Offer::Saving;
+            SavePicture::notification(&f.source, format)
+        } else if let Some(last) = self.capture_mut(capture) {
+            SavePicture::Encode(Arc::clone(&last.bitmap), format)
+        } else {
+            return;
         };
         let sent = self.send_save(SaveJob {
             capture,
@@ -8102,16 +8087,11 @@ impl App {
         if let Some(last) = self.capture_mut(capture) {
             last.saving = sent;
             if !sent {
-                let retry = last.save_failed.is_some();
-                last.save_failed = Some((
-                    SaveFailure::Other,
-                    "the saving thread cannot start".to_owned(),
-                ));
-                // The first attempt already has a card coming from on_read.
-                if retry && self.last.as_ref().is_some_and(|c| c.id == capture) {
-                    self.show_preview();
-                }
+                last.save_failed =
+                    Some((SaveFailure::Other, "the saving thread cannot start".into()));
             }
+        } else if !sent && let Some(f) = self.waiting.recovery.get_mut(capture) {
+            f.offer = Offer::Waiting;
         }
     }
 
@@ -8137,6 +8117,9 @@ impl App {
         if let (SaveOutcome::Saved(path), Some(kept)) = (&outcome, self.kept.get_mut(capture)) {
             kept.saved = Some(path.clone());
         }
+        if self.retry_answer(capture, &outcome) {
+            return;
+        }
         let Some(last) = self.capture_mut(capture) else {
             return;
         };
@@ -8151,12 +8134,22 @@ impl App {
                 for e in self.editors.iter().filter(|e| waiting.contains(&e.hwnd())) {
                     e.file_saved(path.clone());
                 }
+                // A lock can keep an unwanted preview waiting indefinitely.
+                // Until the clipboard answers it could still need an error card.
+                if self.locked == Some(true)
+                    && self.waiting.card
+                    && !matches!(self.stage, Stage::Copying(id) if id == capture)
+                    && let Some(last) = self.last.as_ref().filter(|l| l.id == capture)
+                    && !preview_wanted(&last.note(), &self.settings.screenshots)
+                {
+                    self.waiting.card = false;
+                }
             }
             SaveOutcome::NeedsOtherFolder { reason, kind, .. } => {
                 last.save_failed = Some((kind, reason));
                 if let Some(i) = self.waiting.earlier.iter().position(|c| c.id == capture) {
                     let earlier = self.waiting.earlier.remove(i);
-                    self.defer_save(earlier);
+                    self.recover(earlier);
                 } else {
                     self.show_preview();
                 }
@@ -8172,17 +8165,17 @@ impl App {
     /// the overlay drops the card before this (`on_read`, `withhold`), one still leaving
     /// over the overlay once its leave ends.
     fn show_preview(&mut self) {
-        if !self.settings.screenshots.preview_errors
-            && let Some(last) = &self.last
-            && last.auto_save
-            && last.save_failed.is_some()
+        if self
+            .last
+            .as_ref()
+            .is_some_and(|last| last.save_failed.is_some())
         {
-            self.waiting.warn_unshown_save(last);
+            let last = self.last.take().unwrap();
             self.waiting.card = false;
             if last.preview_open {
                 self.preview = Preview::rest(self.take_preview());
             }
-            self.last = None;
+            self.recover(last);
             return;
         }
         self.waiting.card = true;
@@ -8204,7 +8197,7 @@ impl App {
         if self.uses_notification() {
             return self.notify_last();
         }
-        self.show_local_card(None)
+        self.show_local_card()
     }
 
     /// A replacement takes the old window without a Dismissed callback.
@@ -8215,18 +8208,20 @@ impl App {
         if replacing {
             self.clip_card = None;
         }
-        self.waiting.earlier.retain(|c| !c.preview_open);
+        self.waiting.recovery.interrupt();
         self.preview.take()
     }
 
-    fn show_local_card(&mut self, earlier: Option<usize>) -> bool {
-        // A card still showing gives its place to this one ([`Preview::show`]); without a
-        // new card it goes at once, unless it is leaving ([`Preview::rest`]).
+    fn show_local_card(&mut self) -> bool {
+        if self.waiting.recovery.card_open()
+            && !self.last.as_ref().is_some_and(|l| {
+                l.corner_card && preview_wanted(&l.note(), &self.settings.screenshots)
+            })
+        {
+            return false;
+        }
         let old = self.take_preview();
-        let Some(last) = (match earlier {
-            Some(i) => self.waiting.earlier.get_mut(i),
-            None => self.last.as_mut(),
-        }) else {
+        let Some(last) = self.last.as_mut() else {
             self.preview = Preview::rest(old);
             return false;
         };
@@ -8257,7 +8252,7 @@ impl App {
         let shown = Preview::show(
             &overlay.renderer(),
             &self.card_slot,
-            &last.bitmap,
+            crate::notify::Picture::Whole(Arc::clone(&last.bitmap)),
             note,
             last.auto_save,
             self.settings.screenshots.preview_seconds,
@@ -8289,7 +8284,9 @@ impl App {
     /// notification. Unlike the card, it is shown for a game's instant capture too: Windows
     /// holds it back while a full-screen game runs and leaves it in the notification centre.
     fn notify_last(&mut self) -> bool {
-        self.preview = Preview::rest(self.take_preview());
+        if !self.waiting.recovery.card_open() {
+            self.preview = Preview::rest(self.take_preview());
+        }
         let (Some(last), Some(notifier)) = (self.last.as_mut(), self.notifier.as_mut()) else {
             return false;
         };
@@ -8313,6 +8310,7 @@ impl App {
             notifier.withdraw(gone);
         }
         notifier.show(Notice {
+            receipt: None,
             capture: last.id,
             note,
             auto_save: last.auto_save,
@@ -8340,25 +8338,13 @@ impl App {
             }
             return;
         }
-        let latest = self.next_capture.saturating_sub(1);
-        if n.capture != latest || self.last.as_ref().is_some_and(|l| l.id != n.capture) {
-            if let PreviewNote::SaveFailed { kind, reason } = n.note {
-                // The notice owns the original even if the notification history
-                // has compressed it or evicted it in the meantime.
-                let kept = self.kept.take(n.capture);
-                let card = kept.as_ref().is_none_or(|k| k.corner_card);
-                let mut failed = LastCapture::new(n.capture, n.picture, false, n.auto_save, card);
-                if let Some(kept) = kept {
-                    failed.warning_area = kept.warning_area;
-                }
-                failed.save_failed = Some((kind, reason));
-                self.defer_save(failed);
-            } else {
-                info!(
-                    capture = n.capture,
-                    "notification: returned for a capture that is not the latest"
-                );
-            }
+        if matches!(n.note, PreviewNote::SaveFailed { .. }) {
+            self.windows_failure_ended(n.capture, false);
+            return;
+        }
+        if n.capture != self.next_capture.saturating_sub(1)
+            || self.last.as_ref().is_some_and(|l| l.id != n.capture)
+        {
             return;
         }
         let Some(kept) = self.kept.get(n.capture) else {
@@ -8373,10 +8359,7 @@ impl App {
             l
         });
         match n.note {
-            PreviewNote::SaveFailed { kind, reason } => {
-                self.kept.take(n.capture);
-                last.save_failed = Some((kind, reason));
-            }
+            PreviewNote::SaveFailed { .. } => return,
             PreviewNote::CopyFailed => last.copy = CopyEnd::Failed,
             PreviewNote::NewerCopy => last.copy = CopyEnd::Newer,
             PreviewNote::MaybeProtected => last.black = true,
@@ -8401,6 +8384,15 @@ impl App {
         let earlier_run = session != self.session;
         if !earlier_run && matches!(click, Click::Clip | Click::Folder | Click::CopyFile) {
             self.on_clip_click(capture, click);
+            return;
+        }
+        if !earlier_run && self.waiting.recovery.get(capture).is_some() {
+            let action = match click {
+                Click::Open => PreviewAction::Open,
+                Click::SaveElsewhere => PreviewAction::SaveElsewhere,
+                _ => return,
+            };
+            self.recovery_action(capture, action);
             return;
         }
         if earlier_run || self.kept.get(capture).is_none() {
@@ -8619,22 +8611,14 @@ impl App {
     }
 
     fn on_preview(&mut self, capture: u64, action: PreviewAction) {
-        let last = match self.last.as_mut().filter(|l| l.id == capture) {
-            Some(last) => last,
-            None => {
-                let Some(earlier) = self
-                    .waiting
-                    .earlier
-                    .iter_mut()
-                    .find(|c| c.id == capture && c.preview_open)
-                else {
-                    return;
-                };
-                // This failure was delivered. Only a new save or failure keeps it now.
-                earlier.save_failed = None;
-                earlier
-            }
+        if self.waiting.recovery.get(capture).is_some() {
+            self.recovery_action(capture, action);
+            return;
+        }
+        let Some(last) = self.capture_mut(capture) else {
+            return;
         };
+        let from = (action == PreviewAction::Open).then(|| editor_from_card(last));
         last.preview_open = false;
         // The capture's card has ended; a clicked one plays its leave and lets its window go
         // by itself. A recording's card shown since (it took the card's place, as each card
@@ -8645,7 +8629,7 @@ impl App {
         match action {
             PreviewAction::Dismissed | PreviewAction::Folder | PreviewAction::Copy => {}
             PreviewAction::Open => {
-                let from = editor_from_card(last);
+                let from = from.unwrap();
                 // The card shows on the primary monitor's work area: the editor opens there.
                 match self.open_editor(from.picture, from.file, None) {
                     Ok(()) => {
@@ -9744,9 +9728,7 @@ impl App {
     /// Lets go of the last picture once its preview is gone (and none waits to show) and
     /// nothing saves it.
     fn forget_finished_capture(&mut self) {
-        self.waiting
-            .earlier
-            .retain(|c| c.saving || c.save_failed.is_some());
+        self.waiting.earlier.retain(|c| c.saving);
         if !self.waiting.card
             && self
                 .last
@@ -11325,6 +11307,8 @@ fn log_rejected_notification(args: &str) {
 
 #[cfg(test)]
 mod tests {
+    mod recovery;
+
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::{
         PBT_APMSUSPEND, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
@@ -11767,6 +11751,7 @@ mod tests {
                     line: "l",
                 });
                 app.on_notification_returned(Notice {
+                    receipt: None,
                     capture,
                     note: PreviewNote::None,
                     auto_save: true,
@@ -15996,51 +15981,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A returned notice restores the current card. An older success is stale,
-    /// but an older failure waits separately without taking the current slot.
+    /// An older success returning with a refused error cannot displace its recovery.
     #[test]
     fn a_refused_notification_brings_the_card_for_its_capture() {
-        let dir = app_test_path("refused");
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut app = headless_app(&dir);
-        let picture = Arc::new(Bitmap::new(snip_geometry::Size { w: 4, h: 4 }));
-        let notice = |capture| Notice {
-            capture,
-            note: snip_render::PreviewNote::SaveFailed {
-                reason: "full".to_owned(),
-                kind: SaveFailure::DiskFull,
-            },
-            auto_save: true,
-            picture: Arc::clone(&picture),
-            copied_at: None,
-            clip: None,
-        };
-        app.next_capture = 3;
-        for id in [1, 2] {
-            app.kept
-                .keep(Kept::new(id, Arc::clone(&picture), None, true));
-        }
-        // The capture was already forgotten (its notification handed over, its save over).
-        app.on_notification_returned(notice(2));
-        let last = app.last.as_ref().expect("the capture is back for its card");
-        assert_eq!((last.id, last.note()), (2, notice(2).note));
-        assert!(last.auto_save && app.waiting.card);
-
-        app.last = None;
-        app.waiting.card = false;
-        app.on_notification_returned(Notice {
-            note: PreviewNote::None,
-            ..notice(1)
-        });
-        assert_eq!(app.next_waiting(), None);
-        app.on_notification_returned(notice(1));
-        assert!(
-            app.last.is_none() && !app.waiting.card,
-            "an older capture's"
-        );
-        assert!(matches!(app.next_waiting(), Some(Show::Earlier(_))));
-        drop(app);
-        let _ = std::fs::remove_dir_all(&dir);
+        let mut p = SaveProbe::new();
+        p.app.settings.screenshots.preview = true;
+        p.copy(1);
+        let ordinary = p.notices.try_recv().unwrap();
+        p.app.on_saved(1, disk_full());
+        p.app.show_waiting();
+        let failure = p.notices.try_recv().unwrap();
+        p.copy(2);
+        drop(p.notices.try_recv().unwrap());
+        p.app.on_notification_returned(ordinary);
+        p.expect_no_more();
+        p.app.on_notification_returned(failure);
+        p.expect_first_error();
     }
 
     /// A clipboard locked by another program: the copy fails after its retries,

@@ -184,6 +184,8 @@ pub(crate) fn parse_launch(args: &str) -> Option<(&str, u64, Click)> {
 
 /// What a notification is about.
 pub struct Notice {
+    /// Dropping an unsubmitted error gives the offer back to Core.
+    pub(crate) receipt: Option<Receipt>,
     /// The capture's number.
     pub capture: u64,
     /// What the card would say.
@@ -199,6 +201,26 @@ pub struct Notice {
     /// A recording's notice: then `capture` is its number, and `note` and `picture` are not
     /// used.
     pub clip: Option<ClipNotice>,
+}
+
+pub(crate) struct Receipt(Option<snip_win::notification::ToastEnded>);
+
+impl Receipt {
+    pub(crate) fn new(ended: impl Fn(bool) + Send + Sync + 'static) -> Self {
+        Self(Some(Arc::new(ended)))
+    }
+
+    pub(crate) fn submitted(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Receipt {
+    fn drop(&mut self) {
+        if let Some(ended) = self.0.take() {
+            ended(false);
+        }
+    }
 }
 
 /// The picture of `n`'s notification as a PNG, empty for none. The notice of a failure has
@@ -414,7 +436,7 @@ impl Kept {
     /// stands for it, or a PNG made on a thread of its own (off the capture's path: this
     /// runs once the newer capture's notification is handed over). Kept whole if neither
     /// can be had.
-    fn let_go(&mut self) {
+    pub(crate) fn let_go(&mut self) {
         self.let_go_with(|source, stop| snip_output::encode::encode_png_fast(source, stop));
     }
 
@@ -871,7 +893,13 @@ impl Worker {
 
     /// Shows `n`'s notification; the notification shown, for its banner to be taken off
     /// the screen later ([`Banners`]).
-    fn show(&self, toasts: &Toasts, n: Notice, locks: u64, queued: &QueuedNotice) -> Option<Shown> {
+    fn show(
+        &self,
+        toasts: &Toasts,
+        mut n: Notice,
+        locks: u64,
+        queued: &QueuedNotice,
+    ) -> Option<Shown> {
         let capture = n.capture;
         let started = Instant::now();
         let png = notice_png(&n);
@@ -907,7 +935,8 @@ impl Worker {
             pass == Pass::Go
         };
         let shown = Instant::now();
-        match toasts.show_kept(&xml, &n.capture.to_string(), last) {
+        let ended = n.receipt.as_ref().and_then(|r| r.0.clone());
+        match toasts.show_kept(&xml, &n.capture.to_string(), last, ended) {
             Ok(None) => {
                 info!(capture, ?pass, "notification: not shown");
                 let _ = std::fs::remove_file(&path);
@@ -917,6 +946,9 @@ impl Worker {
                 None
             }
             Ok(Some(kept)) => {
+                if let Some(receipt) = &mut n.receipt {
+                    receipt.submitted();
+                }
                 info!(
                     capture = n.capture,
                     built_ms,
@@ -1581,6 +1613,21 @@ fn ms_since(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
 }
 
+/// Run the production queue with the worker stopped before its first receive.
+#[cfg(test)]
+pub(crate) fn held_queue() -> (Box<dyn Notifier>, impl Fn() -> Vec<Notice>) {
+    let (queue, inbox) = tests::queued_notifier();
+    (Box::new(queue), move || {
+        inbox
+            .try_iter()
+            .filter_map(|job| match job {
+                Job::Show(q, _) => q.take(),
+                _ => None,
+            })
+            .collect()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -1630,6 +1677,7 @@ mod tests {
     fn a_failure_s_notification_has_no_picture() {
         let has = |note| {
             !notice_png(&Notice {
+                receipt: None,
                 capture: 1,
                 note,
                 auto_save: true,
@@ -1659,6 +1707,7 @@ mod tests {
         std::fs::write(&thumbnail, png).expect("the picture");
         let has = |warning| {
             !notice_png(&Notice {
+                receipt: None,
                 capture: 1,
                 note: PreviewNote::None,
                 auto_save: false,
@@ -1714,6 +1763,7 @@ mod tests {
 
     fn notice(note: PreviewNote, auto_save: bool) -> Notice {
         Notice {
+            receipt: None,
             capture: 7,
             note,
             auto_save,
@@ -1724,7 +1774,7 @@ mod tests {
     }
 
     /// Hold the worker at its inbox. No COM registration or desktop is needed.
-    fn queued_notifier() -> (WindowsNotifier, Receiver<Job>) {
+    pub(super) fn queued_notifier() -> (WindowsNotifier, Receiver<Job>) {
         let (jobs, inbox) = mpsc::channel();
         let (_, ended) = mpsc::channel();
         let notifier = WindowsNotifier {
@@ -2451,6 +2501,7 @@ mod tests {
         let before = visible_windows();
         let handed = Instant::now();
         notifier.show(Notice {
+            receipt: None,
             capture: 1,
             note: PreviewNote::None,
             auto_save: false,
@@ -2492,6 +2543,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(800));
         let before = visible_windows();
         notifier.show(Notice {
+            receipt: None,
             capture: 2,
             note: PreviewNote::SaveFailed {
                 reason: "test".to_owned(),
