@@ -17,7 +17,8 @@ use windows::Win32::Graphics::Dxgi::{
 pub(super) struct Snapshot {
     at: Point,
     handle: isize,
-    moved: bool,
+    /// A different position or handle was seen, even if the pointer has since returned.
+    saw_change: bool,
     image: CursorImage,
     animated: bool,
 }
@@ -60,7 +61,7 @@ impl Snapshot {
                 y: live.y,
             },
             handle: live.handle,
-            moved: false,
+            saw_change: false,
             image,
             animated,
         })
@@ -76,7 +77,7 @@ impl Snapshot {
         };
         let dx = p.x.saturating_sub(self.at.x);
         let dy = p.y.saturating_sub(self.at.y);
-        self.moved |= !self.matches(p);
+        self.saw_change |= !self.matches(p);
         overlaps(original)
             || if p.handle == self.handle {
                 overlaps(original.translate(dx, dy))
@@ -100,7 +101,7 @@ impl Snapshot {
     ) {
         let n = info.PointerShapeBufferSize;
         if !self.animated
-            || self.moved
+            || self.saw_change
             || n == 0
             || n > 4 * 1024 * 1024
             || !monitor.contains(self.at)
@@ -140,8 +141,8 @@ impl Snapshot {
         let Some(current) = current.filter(CursorState::drawn) else {
             return;
         };
-        self.moved |= !self.matches(current);
-        if !self.animated || self.moved {
+        self.saw_change |= !self.matches(current);
+        if !self.animated || self.saw_change {
             return;
         }
         let (format, height) = match shape.Type as i32 {
@@ -184,7 +185,7 @@ impl Snapshot {
                 continue;
             }
             if separate
-                && !self.moved
+                && !self.saw_change
                 && !m.bounds.contains(self.at)
                 && m.method == Method::Duplication
             {
