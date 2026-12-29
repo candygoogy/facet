@@ -10323,9 +10323,8 @@ type Bindings = Vec<(Shortcut, Trigger)>;
 /// Every binding on PrtScn goes to the hook, plain PrtScn included: a hotkey on
 /// `VK_SNAPSHOT` with no modifiers fired for Alt+PrtScn and Win+PrtScn too, and a fired
 /// hotkey keeps the key from Windows. The hook's [`snip_win::KeyMachine`] matches the
-/// modifiers held at the key-down exactly and passes every other combination on, so
-/// Windows' own Alt+PrtScn and Win+PrtScn, and apps' Ctrl+PrtScn and Shift+PrtScn, work
-/// as without snip.
+/// modifiers held at the key-down exactly and passes unbound combinations on to
+/// Windows and other apps.
 fn key_bindings(
     s: &snip_settings::Shortcuts,
     text: bool,
@@ -10363,16 +10362,6 @@ fn key_bindings(
         };
         hooked.push((prt_scn, trigger));
     }
-    if s.take_window_key {
-        let alt_prt_scn = Shortcut {
-            ctrl: false,
-            alt: true,
-            shift: false,
-            win: false,
-            key: snip_settings::Key::PrintScreen,
-        };
-        hooked.push((alt_prt_scn, Trigger::WindowNow));
-    }
     let mut registered = Vec::new();
     let extra_record = s.extra_record.filter(|_| record);
     for (k, t) in [
@@ -10384,6 +10373,18 @@ fn key_bindings(
             Some(k) => registered.push((k, t)),
             None => {}
         }
+    }
+    // The hook takes the first match. An extra shortcut saved before window
+    // capture was added must keep its action on Alt+PrtScn.
+    if s.take_window_key {
+        let alt_prt_scn = Shortcut {
+            ctrl: false,
+            alt: true,
+            shift: false,
+            win: false,
+            key: snip_settings::Key::PrintScreen,
+        };
+        hooked.push((alt_prt_scn, Trigger::WindowNow));
     }
     (hooked, registered)
 }
@@ -13981,6 +13982,41 @@ mod tests {
         );
     }
 
+    fn alt_print_screen(extra: &str, recording: bool) -> snip_win::Decision {
+        use snip_win::{KeyEvent, KeyMachine};
+
+        // As written by 0.8.0, before there was a take_window_key setting.
+        let file = format!("[shortcuts]\n{extra} = \"Alt+PrtScn\"\n");
+        let settings = snip_settings::parse(&file).unwrap();
+        let (hooked, _) = key_bindings(&settings.shortcuts, true, recording, true);
+        let mut keys = KeyMachine::new(hooked);
+        let press = |vk| KeyEvent {
+            vk,
+            down: true,
+            injected_by_us: false,
+        };
+        keys.on_event(press(0xA4)); // Left Alt
+        keys.on_event(press(0x2C)) // PrtScn
+    }
+
+    #[test]
+    fn existing_extra_shortcuts_keep_alt_print_screen_after_upgrade() {
+        use snip_win::Decision::SwallowAndTrigger;
+
+        assert_eq!(
+            [
+                alt_print_screen("extra_screenshot", true),
+                alt_print_screen("extra_record", true),
+                alt_print_screen("extra_record", false),
+            ],
+            [
+                SwallowAndTrigger(Trigger::Screenshot),
+                SwallowAndTrigger(Trigger::Record),
+                SwallowAndTrigger(Trigger::WindowNow),
+            ]
+        );
+    }
+
     #[test]
     fn prt_scn_switch_off_binds_no_plain_prt_scn_and_window_key_is_independent() {
         let s = snip_settings::Shortcuts {
@@ -16467,14 +16503,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn a_paused_record_link_neither_stops_a_recording_nor_shows_a_toast() {
-        use snip_ipc::{MicState, RecState, VideoReply, VideoRequest};
-        let dir = app_test_path("link-paused");
+    fn app_with_recording_peer(
+        dir: &Path,
+        tag: &str,
+    ) -> (
+        App,
+        snip_ipc::Server,
+        mpsc::Receiver<snip_ipc::VideoRequest>,
+    ) {
+        use snip_ipc::{RecState, VideoReply, VideoRequest};
         let mut options = Options::headless(Box::new(Values::default()));
-        options.core_pipe = format!(r"\\.\pipe\snip-core-unit-{}-paused", std::process::id());
+        options.core_pipe = format!(r"\\.\pipe\snip-core-unit-{}-{tag}", std::process::id());
         let (sent, asked) = mpsc::channel();
-        let _helper = snip_ipc::Server::listen_as::<snip_ipc::VideoProtocol>(
+        let helper = snip_ipc::Server::listen_as::<snip_ipc::VideoProtocol>(
             &snip_ipc::video_pipe_name(&options.core_pipe),
             move |r| {
                 let _ = sent.send(r);
@@ -16484,10 +16525,42 @@ mod tests {
             },
         )
         .unwrap();
-        let mut app =
-            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let app = App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
         let wait = Duration::from_secs(5);
         assert_eq!(asked.recv_timeout(wait), Ok(VideoRequest::Report));
+        (app, helper, asked)
+    }
+
+    #[test]
+    fn an_existing_alt_print_screen_shortcut_still_stops_a_recording() {
+        use snip_ipc::{MicState, RecState, VideoRequest};
+        let snip_win::Decision::SwallowAndTrigger(trigger) = alt_print_screen("extra_record", true)
+        else {
+            panic!("the recording shortcut must reach Core");
+        };
+        assert_eq!(trigger, Trigger::Record);
+        let dir = app_test_path("alt-print-stop");
+        let (mut app, _helper, asked) = app_with_recording_peer(&dir, "alt-print-stop");
+        app.on_recording_state(RecState::Recording {
+            elapsed_ms: 1000,
+            mic: MicState::On,
+        });
+        app.on_trigger_from(trigger, Some(Instant::now()));
+        assert_eq!(
+            asked.recv_timeout(Duration::from_secs(5)),
+            Ok(VideoRequest::Stop)
+        );
+        app.on_recording_state(RecState::Idle);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_paused_record_link_neither_stops_a_recording_nor_shows_a_toast() {
+        use snip_ipc::{MicState, RecState, VideoRequest};
+        let dir = app_test_path("link-paused");
+        let (mut app, _helper, asked) = app_with_recording_peer(&dir, "paused");
+        let wait = Duration::from_secs(5);
         let link = Command::Link(ClipRequest {
             kind: ClipKind::Recording,
             mode: None,
