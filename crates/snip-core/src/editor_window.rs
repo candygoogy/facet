@@ -4636,7 +4636,7 @@ impl State {
         let Some(mut k) = self.picker.take() else {
             return;
         };
-        let now = Instant::now();
+        let now = self.frame_now();
         k.motion.update(&k.bar, None, now);
         k.motion.leave(now);
         if k.motion.bar_ghost(now).is_some() {
@@ -6199,15 +6199,20 @@ impl State {
     /// Paints what the window shows under the picker's bar and its menu off-screen, for
     /// their acrylic. None without acrylic or without the bar.
     fn make_picker_scene(&mut self) {
-        if self.picker.is_none() {
-            // A bar that goes keeps its acrylic until it has.
+        if self.picker.is_none() && self.picker_scene.is_some() {
+            // A departing bar keeps its picture until the fade ends.
             return;
         }
         self.picker_scene = None;
         if !self.acrylic {
             return;
         }
-        let Some(area) = self.picker_scene_area() else {
+        let area = self.picker_scene_area().or_else(|| {
+            // A graphics reset can also fall during the exit animation.
+            let (bar, _) = self.picker_leaving.as_ref()?.bar_ghost(self.frame_now())?;
+            self.picker_scene_area_of(&bar)
+        });
+        let Some(area) = area else {
             return;
         };
         match self.scene_under(area) {
@@ -6953,9 +6958,7 @@ impl State {
                 self.toast_backdrop = snip_render::Backdrop::new(0.0);
                 self.picker_backdrop = snip_render::Backdrop::new(0.0);
                 self.picker_ready = None;
-                if self.picker.is_none() && self.picker_leaving.is_none() {
-                    self.picker_scene = None;
-                }
+                self.picker_scene = None;
                 self.pinned_scene = None;
                 self.make_flyout_scene();
                 self.make_toast_scene();
@@ -8414,6 +8417,35 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reset_keeps_the_fading_picker_on_the_new_device() {
+        for expired in [false, true] {
+            let e = animated_editor_with_text(true);
+            let start = Instant::now();
+            e.state.borrow_mut().frame_clock = Some(start);
+            click(&e, ControlId::ColorPick);
+            e.state.borrow_mut().paint_now().unwrap();
+            let leaving = start + Duration::from_secs(1);
+            e.state.borrow_mut().frame_clock = Some(leaving);
+            click(&e, ControlId::Back);
+            let mut s = e.state.borrow_mut();
+            assert!(s.picker.is_none() && s.picker_leaving.is_some());
+            let picture = s.picker_scene.as_ref().unwrap().target.read_back().unwrap();
+            if expired {
+                s.frame_clock = Some(leaving + snip_render::CLOSE);
+            }
+            s.renderer.simulate_device_lost();
+            assert!(s.recover());
+            if expired {
+                assert!(s.picker_scene.is_none());
+            } else {
+                let restored = s.picker_scene.as_ref().unwrap().target.read_back().unwrap();
+                assert!(restored == picture);
+            }
+            s.paint_now().unwrap();
+        }
     }
 
     #[test]
