@@ -19,6 +19,7 @@
 //! - [`smooth_scroll`]: [`smooth_scroll::SmoothScroll`], smooth mouse-wheel scrolling shared
 //!   by every scroll container in snip-ui.
 
+pub mod a11y;
 pub mod card;
 pub mod controls;
 pub mod dial;
@@ -87,7 +88,7 @@ impl DebugSelector {
 
 /// Draws the test's window until nothing more waits to be done.
 #[cfg(test)]
-fn draw(cx: &mut gpui::VisualTestContext) {
+pub(crate) fn draw(cx: &mut gpui::VisualTestContext) {
     cx.run_until_parked();
     cx.update(|window, cx| {
         window.refresh();
