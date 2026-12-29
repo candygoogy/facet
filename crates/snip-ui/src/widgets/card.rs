@@ -283,7 +283,6 @@ impl ParentElement for SettingsCard {
 
 #[allow(clippy::too_many_arguments)]
 fn card_words(
-    _id: impl Into<ElementId>,
     title_text: SharedString,
     description: Option<SharedString>,
     description_link: Option<AnyElement>,
@@ -432,7 +431,6 @@ impl RenderOnce for SettingsCard {
             .then(|| self.description.as_ref().filter(|d| !d.is_empty()).cloned())
             .flatten();
         let words = card_words(
-            self.id.clone(),
             self.title,
             self.description,
             link_after,
