@@ -264,38 +264,72 @@ fn uncovered(pid: u32, pin: isize, rect: Rect) -> bool {
     false
 }
 
+/// What keeps `pin` from being the shown, uncovered test pin, if anything does.
+fn pin_problem(ctx: &Ctx, pid: u32, pin: isize, rect: Rect, focused: bool) -> Option<&'static str> {
+    let pattern_pid = ctx.pattern_pid.get();
+    let front = sys::foreground_window();
+    let (x, y) = centre_of(rect);
+    if pid == 0 || pid != ctx.snip_pid.get() {
+        return Some("another Core");
+    }
+    let Some(pattern) = ctx
+        .covering_pattern()
+        .filter(|&p| pattern_pid != 0 && drawn(p))
+    else {
+        return Some("the test pattern doesn't cover the screens");
+    };
+    if front != pin
+        && (focused
+            || (front != pattern
+                && !sys::windows_of(pattern_pid, super::PATTERN_FOCUS_CLASS).contains(&front)))
+    {
+        return Some("another window is in front");
+    }
+    if !sys::windows_of(pid, PIN_CLASS).contains(&pin) || !drawn(pin) {
+        return Some("the pin isn't shown");
+    }
+    if sys::window_rect(pin).map(rect_of) != Some(rect) {
+        return Some("the pin moved");
+    }
+    if !uncovered(pid, pin, rect) || sys::window_at(x, y) != pin {
+        return Some("a window covers the pin");
+    }
+    (sys::foreground_window() != front).then_some("the window in front changed")
+}
+
 fn guard_pin(ctx: &Ctx, pid: u32, pin: isize, rect: Rect, focused: bool) -> Result<(), String> {
     if ctx.halt.is_set() {
         return Err(ctx.halt.why());
     }
-    let pattern_pid = ctx.pattern_pid.get();
-    let front = sys::foreground_window();
-    let (x, y) = centre_of(rect);
-    if pid != 0
-        && pid == ctx.snip_pid.get()
-        && pattern_pid != 0
-        && ctx.covering_pattern().is_some_and(|pattern| {
-            drawn(pattern)
-                && (front == pin
-                    || (!focused
-                        && (front == pattern
-                            || sys::windows_of(pattern_pid, super::PATTERN_FOCUS_CLASS)
-                                .contains(&front))))
-        })
-        && sys::windows_of(pid, PIN_CLASS).contains(&pin)
-        && drawn(pin)
-        && sys::window_rect(pin).map(rect_of) == Some(rect)
-        && uncovered(pid, pin, rect)
-        && sys::window_at(x, y) == pin
-        && sys::foreground_window() == front
-        && !ctx.halt.is_set()
-    {
-        Ok(())
-    } else {
-        ctx.halt
-            .stop("pin, test pattern or foreground lost. Pin check stopped".to_owned());
-        Err(ctx.halt.why())
+    let problem = pin_problem(ctx, pid, pin, rect, focused);
+    if problem.is_none() && !ctx.halt.is_set() {
+        return Ok(());
     }
+    if let Some(problem) = problem {
+        ctx.halt.stop(format!("{problem}. Pin check stopped"));
+    }
+    Err(ctx.halt.why())
+}
+
+/// Waits for the windows to settle after an editor or the capture screen closed: Windows
+/// then puts whatever comes next in front, for which the pattern's focus window is asked
+/// back. What is still wrong at the limit is for [`guard_pin`] to stop on.
+fn settle_pin(ctx: &Ctx, pid: u32, pin: isize, rect: Rect) {
+    let mut asked = Instant::now();
+    let _ = sys::wait_for(wait::LIMIT, || {
+        if ctx.halt.is_set() || pin_problem(ctx, pid, pin, rect, false).is_none() {
+            return true;
+        }
+        if asked.elapsed() >= Duration::from_millis(500) {
+            asked = Instant::now();
+            if let Some(&focus) =
+                sys::windows_of(ctx.pattern_pid.get(), super::PATTERN_FOCUS_CLASS).first()
+            {
+                let _ = sys::take_foreground_attached(focus);
+            }
+        }
+        false
+    });
 }
 
 /// Activate and copy the verified pin before comparing it with the compositor.
@@ -307,6 +341,7 @@ fn copy_pin(
     rect: Rect,
     limit: Duration,
 ) -> Result<Bitmap, String> {
+    settle_pin(ctx, pid, pin, rect);
     guard_pin(ctx, pid, pin, rect, false)?;
     focus_pin(pin)?;
     park_away_from(ctx, rect)?;
