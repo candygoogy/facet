@@ -996,3 +996,149 @@ fn install_cannot_loop_on_a_toast_that_fails_after_creation() {
     assert!(!p.app.waiting.warning_pending());
     assert_eq!(p.prepare_update(), snip_ipc::Reply::Ok);
 }
+
+#[test]
+fn idle_quit_finishes_in_every_away_state() {
+    let ended = [
+        CloseReason::SessionLocked,
+        CloseReason::DisplayOff,
+        CloseReason::Suspending,
+        CloseReason::SessionDisconnected,
+    ]
+    .map(|reason| {
+        let mut p = SaveProbe::new();
+        p.copy(1);
+        p.app.on_saved(1, saved(1));
+        p.app.handle_event(Event::CloseOverlay(reason));
+        assert!(p.app.locked == Some(true) || p.app.waiting.recovery.paused());
+        p.app.on_command(Command::Quit);
+        p.app.quit && p.app.unsaved_round.is_none()
+    });
+    assert_eq!(ended, [true; 4]);
+}
+
+#[test]
+fn ordinary_windows_open_keeps_its_click_across_the_save_answer() {
+    let mut p = SaveProbe::new();
+    p.app.settings.screenshots.preview = true;
+    let picture = p.copy(1);
+    let notice = p.notices.try_recv().unwrap();
+    assert!(notice.receipt.is_none());
+    drop(notice);
+    p.app.on_saved(1, disk_full());
+    p.click(1, Click::Open);
+    assert_eq!(p.app.editors.len(), 1);
+    assert!(p.app.editors[0].needs_save_on_exit() && picture.upgrade().is_some());
+    p.expect_no_more();
+}
+
+#[test]
+fn a_new_write_gets_its_own_warning_when_the_card_fails_again() {
+    let mut p = SaveProbe::new();
+    p.app.settings.screenshots.notification = Notification::Card;
+    p.copy(1);
+    for attempt in 0..2 {
+        p.app.on_saved(1, disk_full());
+        p.expect_first_error();
+        p.app.defer_failure_card();
+        p.app.show_waiting();
+        assert_eq!(
+            p.app.toasts_said.pop(),
+            Some(crate::editor_window::SAVE_FAILED)
+        );
+        p.app.toast_ended();
+        if attempt == 0 {
+            p.app.set_locked(true);
+            p.app.set_locked(false);
+            p.expect_first_error();
+            p.app.on_preview(1, PreviewAction::SaveElsewhere);
+            p.retry(1);
+        }
+    }
+}
+
+impl SaveProbe {
+    fn failed_cards(count: u64) -> Self {
+        let mut p = Self::new();
+        p.app.settings.screenshots.notification = Notification::Card;
+        for id in 1..=count {
+            p.copy(id);
+        }
+        p.app.test_cards = None;
+        p.app.test_toast = None;
+        for id in 1..=count {
+            p.app.on_saved(id, disk_full());
+        }
+        for _ in 0..=count {
+            p.app.show_waiting();
+        }
+        p
+    }
+}
+
+#[test]
+fn install_waits_for_one_recovery_editor_at_a_time() {
+    let mut p = SaveProbe::failed_cards(2);
+    for _ in 0..2 {
+        assert!(matches!(
+            p.prepare_update(),
+            snip_ipc::Reply::Refused { .. }
+        ));
+        p.app.run_pending();
+        assert_eq!(p.app.editors.len(), 1);
+    }
+    p.app.editors[0].file_saved("first.png".into());
+    assert!(matches!(
+        p.prepare_update(),
+        snip_ipc::Reply::Refused { .. }
+    ));
+    p.app.run_pending();
+    assert_eq!(p.app.editors.len(), 2);
+    assert!(p.app.editors[1].needs_save_on_exit());
+}
+
+#[test]
+fn native_questions_identify_the_same_picture_for_quit_and_install() {
+    for install in [true, false] {
+        let mut p = SaveProbe::failed_cards(2);
+        for id in 1..=2 {
+            p.app.waiting.recovery.plain_choice = Some(snip_win::CloseChoice::Discard);
+            if install {
+                assert!(matches!(
+                    p.prepare_update(),
+                    snip_ipc::Reply::Refused { .. }
+                ));
+                p.app.run_pending();
+            } else if id == 1 {
+                p.app.on_command(Command::Quit);
+            } else {
+                p.app.serve_editors();
+            }
+            assert!(p.app.waiting.recovery.get(id).is_none());
+            assert_eq!(
+                p.app.waiting.recovery.plain_reason,
+                format!("Capture {id}. Couldn’t save that image.")
+            );
+        }
+    }
+}
+
+#[test]
+fn a_rejected_native_save_does_not_cancel_install() {
+    let mut p = SaveProbe::failed_cards(1);
+    p.app.saver.as_mut().unwrap().jobs = None;
+    p.app.waiting.recovery.plain_choice = Some(snip_win::CloseChoice::Save);
+    let waiting = snip_ipc::Reply::Refused {
+        reason: snip_ipc::update::UNSAVED.into(),
+    };
+    assert_eq!(p.prepare_update(), waiting);
+    p.app.run_pending();
+    assert!(p.jobs.try_recv().is_err());
+    p.app.show_waiting();
+    p.app.show_waiting();
+    assert!(p.app.waiting.warning_pending());
+    assert_eq!(p.prepare_update(), waiting);
+    p.app.waiting.recovery.plain_choice = Some(snip_win::CloseChoice::Discard);
+    p.app.run_pending();
+    assert_eq!(p.prepare_update(), snip_ipc::Reply::Ok);
+}

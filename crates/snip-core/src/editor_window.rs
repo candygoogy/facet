@@ -1727,6 +1727,12 @@ impl Editor {
         })
     }
 
+    pub(crate) fn recovering_capture(&self) -> bool {
+        self.state.try_borrow().is_ok_and(|s| {
+            !s.closed && s.source == EditorSource::UnsavedCapture && s.file.is_none()
+        })
+    }
+
     pub(crate) fn needs_save_on_exit(&self) -> bool {
         self.state.try_borrow().map_or(true, |s| {
             !s.closed && (s.is_modified() || s.needs_file(true))

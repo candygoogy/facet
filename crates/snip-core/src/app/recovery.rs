@@ -32,6 +32,8 @@ pub(super) struct Recoveries {
     #[cfg(test)]
     pub(super) plain_choice: Option<snip_win::CloseChoice>,
     #[cfg(test)]
+    pub(super) plain_reason: String,
+    #[cfg(test)]
     pub(super) plain_warnings: usize,
     #[cfg(test)]
     pub(super) card_action: Option<Box<dyn Fn(PreviewAction)>>,
@@ -138,14 +140,16 @@ impl App {
         if r.pending.is_empty() || self.unsaved_round.is_some() {
             return None;
         }
-        let next = r
-            .pending
-            .iter()
-            .filter(|f| {
-                matches!(f.offer, Offer::New | Offer::Waiting)
-                    || (installing && matches!(f.offer, Offer::Windows | Offer::Deferred))
-            })
-            .max_by_key(|f| f.source.id)?;
+        let mut offers = r.pending.iter().filter(|f| {
+            matches!(f.offer, Offer::New | Offer::Waiting)
+                || (installing && matches!(f.offer, Offer::Windows | Offer::Deferred))
+        });
+        // Install follows Quit's queue order. Ordinary previews stay newest first.
+        let next = if installing {
+            offers.next()
+        } else {
+            offers.max_by_key(|f| f.source.id)
+        }?;
         let id = next.source.id;
         if !installing
             && next.offer == Offer::New
@@ -293,7 +297,9 @@ impl App {
         match action {
             PreviewAction::Dismissed => self.waiting.recovery.finish(id),
             PreviewAction::Open => self.open_recovery(id, false),
-            PreviewAction::SaveElsewhere => self.save_elsewhere(id),
+            PreviewAction::SaveElsewhere => {
+                self.save_elsewhere(id);
+            }
             PreviewAction::Folder | PreviewAction::Copy => {}
         }
     }
@@ -380,8 +386,18 @@ impl App {
 
     fn ask_without_renderer(&mut self, id: u64, installing: bool) {
         use snip_win::CloseChoice;
+        let which = if id & PIN_SAVE == 0 {
+            format!("Capture {id}")
+        } else {
+            format!("Pin save {}", (id & !PIN_SAVE) + 1)
+        };
+        let reason = format!("{which}. {}", crate::editor_window::SAVE_FAILED);
         #[cfg(not(test))]
-        let choice = snip_win::ask_unsaved_with_text(0, crate::editor_window::SAVE_FAILED);
+        let choice = snip_win::ask_unsaved_with_text(0, &reason);
+        #[cfg(test)]
+        {
+            self.waiting.recovery.plain_reason = reason;
+        }
         #[cfg(test)]
         let choice = self.waiting.recovery.plain_choice.take().unwrap();
         match choice {
@@ -390,18 +406,12 @@ impl App {
                 self.wake_quit();
                 return;
             }
-            CloseChoice::Save => {
-                self.save_elsewhere(id);
-                if self
-                    .waiting
-                    .recovery
-                    .get(id)
-                    .is_some_and(|f| f.offer == Offer::Saving)
-                {
-                    return;
-                }
+            CloseChoice::Save if self.save_elsewhere(id) => {
+                // A rejected job has no worker reply to wake Quit.
+                self.wake_quit();
+                return;
             }
-            CloseChoice::Cancel => {}
+            CloseChoice::Save | CloseChoice::Cancel => {}
         }
         self.unsaved_round = None;
         self.waiting.recovery.cancel_update = installing.then_some(id);
@@ -435,7 +445,10 @@ impl App {
         if self.quit
             || self.unsaved_round.is_some()
             || self.busy()
-            || self.editors.iter().any(Editor::asking)
+            || self
+                .editors
+                .iter()
+                .any(|e| e.asking() || e.recovering_capture())
             || self.waiting.warning == Warning::Showing
             || self
                 .waiting
@@ -481,7 +494,8 @@ impl App {
     }
 
     pub(super) fn prepare_recovery_for_quit(&mut self) -> bool {
-        if self.waiting.warning == Warning::Deferred {
+        let away = self.locked == Some(true) || self.waiting.recovery.paused();
+        if self.waiting.warning == Warning::Deferred && !away {
             self.plain_warning();
         }
         if self.reading.is_some()
@@ -495,10 +509,7 @@ impl App {
         let Some(f) = self.waiting.recovery.pending.first() else {
             return true;
         };
-        if self.locked == Some(true)
-            || !self.waiting.recovery.away.is_empty()
-            || matches!(f.offer, Offer::Saving | Offer::Opening)
-        {
+        if away || matches!(f.offer, Offer::Saving | Offer::Opening) {
             return false;
         }
         self.open_recovery(f.source.id, false);

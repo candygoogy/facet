@@ -5527,6 +5527,10 @@ impl App {
     pub(crate) fn video_blocks_update(&mut self) -> bool {
         self.recorder.blocks_update(|| {
             // Same instance as facet-video's link::instance_name.
+            // A headless test has its own data directory even with a live helper.
+            #[cfg(test)]
+            let dir = Some(self.data_dir.clone().into_os_string());
+            #[cfg(not(test))]
             let dir = snip_win::test_var_os!(DATA_DIR_VAR).filter(|d| !d.is_empty());
             let name = dir.as_deref().map_or_else(
                 || "snip-video".to_owned(),
@@ -5570,9 +5574,6 @@ impl App {
     /// ask, Core quits if the round was for that and no edits are left unsaved. Quitting waits
     /// here for the saves still running, so no answer can change under the questions.
     fn advance_unsaved(&mut self) {
-        if self.locked == Some(true) || self.waiting.recovery.paused() {
-            return;
-        }
         let Some(mut round) = self.unsaved_round.take() else {
             return;
         };
@@ -5612,6 +5613,10 @@ impl App {
                 .find(|e| !round.asked.contains(&e.hwnd()));
             match next {
                 Some(e) if !kept => {
+                    if self.locked == Some(true) || self.waiting.recovery.paused() {
+                        self.unsaved_round = Some(round);
+                        return;
+                    }
                     round.asked.push(e.hwnd());
                     let _ = e.ask_close();
                 }
@@ -8216,6 +8221,8 @@ impl App {
     /// Saves a capture from its card or notification to `target`.
     fn queue_save(&mut self, capture: u64, target: SaveTarget, format: ImageFormat) {
         let picture = if let Some(f) = self.waiting.recovery.get_mut(capture) {
+            // A previous attempt may already have used its warning.
+            f.source.warning_area.get_or_insert_default();
             f.offer = Offer::Saving;
             f.auto_save = false;
             SavePicture::notification(&f.source, format)
@@ -8563,6 +8570,10 @@ impl App {
             return;
         }
         if !earlier_run && let Some(f) = self.waiting.recovery.get(capture) {
+            if click == Click::Open && f.offer == Offer::New {
+                self.open_recovery(capture, false);
+                return;
+            }
             if f.offer != Offer::Windows {
                 return;
             }
@@ -8634,7 +8645,9 @@ impl App {
                     }
                 }
             }
-            PreviewAction::SaveElsewhere => self.save_elsewhere(capture),
+            PreviewAction::SaveElsewhere => {
+                self.save_elsewhere(capture);
+            }
             PreviewAction::Dismissed | PreviewAction::Folder | PreviewAction::Copy => {}
         }
     }
@@ -8832,13 +8845,15 @@ impl App {
                     Err(e) => warn!("preview: cannot open the editor: {e}"),
                 }
             }
-            PreviewAction::SaveElsewhere => self.save_elsewhere(capture),
+            PreviewAction::SaveElsewhere => {
+                self.save_elsewhere(capture);
+            }
         }
         self.forget_finished_capture();
     }
 
-    /// "Save elsewhere": asks where, then saves `capture` there.
-    fn save_elsewhere(&mut self, capture: u64) {
+    /// False only when the picker was cancelled. A refused write still needs recovery.
+    fn save_elsewhere(&mut self, capture: u64) -> bool {
         // The dialog is modal: an overlay still fading out would stop under it.
         if let Some(overlay) = self.overlay.as_mut() {
             overlay.end_exit();
@@ -8848,9 +8863,11 @@ impl App {
             local_now(),
             extension(self.settings.screenshots.format),
         );
-        if let Some((path, format)) = self.choose_save_path(&suggested) {
-            self.queue_save(capture, SaveTarget::Exact(Replacement::new(path)), format);
-        }
+        let Some((path, format)) = self.choose_save_path(&suggested) else {
+            return false;
+        };
+        self.queue_save(capture, SaveTarget::Exact(Replacement::new(path)), format);
+        true
     }
 
     fn choose_save_path(&self, suggested: &str) -> Option<(PathBuf, ImageFormat)> {
