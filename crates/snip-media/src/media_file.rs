@@ -54,7 +54,8 @@ pub(crate) fn reader(url: &HSTRING, attrs: Option<&IMFAttributes>) -> Result<IMF
     }
 }
 
-/// Only for an already reserved output. The attributes supply the container
+/// The URL writer can create a file. The deep-path fallback only resets a file
+/// already reserved by Core or the job. The attributes supply the container
 /// type, so the byte-stream writer needs no URL or filename extension.
 pub(crate) fn reserved_writer(path: &Path, attrs: &IMFAttributes) -> Result<IMFSinkWriter> {
     let url = HSTRING::from(path.as_os_str());
