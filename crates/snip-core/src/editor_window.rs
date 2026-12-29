@@ -6172,7 +6172,7 @@ impl State {
         let k = self.picker.as_ref()?;
         let mut r = k.bar.rect;
         // The menu while open, and while it fades out once closed.
-        if k.bar.menu_open() || k.motion.menu_closing(Instant::now()) {
+        if k.bar.menu_open() || k.motion.menu_closing(self.frame_now()) {
             r = r.union(&k.bar.menu.rect);
         }
         Some(grow(r, self.px(SHADOW_REACH_DIP)))
@@ -12130,6 +12130,11 @@ mod tests {
         use std::time::Instant;
         for on in [true, false] {
             let e = animated_editor(on);
+            // Even when painting finishes after the fade, the next frame
+            // must cover all the menu pixels drawn by this one.
+            let opening = Instant::now() - Duration::from_secs(3);
+            let closing = opening + Duration::from_secs(1);
+            e.state.borrow_mut().frame_clock = Some(opening);
             click(&e, ColorPick);
             click(&e, ColorFormat);
             let menu = {
@@ -12137,14 +12142,17 @@ mod tests {
                 s.paint_now().unwrap();
                 let k = s.picker.as_ref().unwrap();
                 assert!(k.bar.menu_open());
-                let reveal = k.motion.motion(Instant::now()).menu_reveal;
+                let reveal = k.motion.motion(opening).menu_reveal;
                 assert_eq!(reveal.is_some(), on, "{reveal:?}");
                 k.bar.menu.rect
             };
+            e.state.borrow_mut().frame_clock = Some(closing);
             click(&e, ColorFormat);
             let mut s = e.state.borrow_mut();
             s.paint_now().unwrap();
-            let now = Instant::now();
+            let now = closing + snip_render::MOVING_FADE / 2;
+            s.frame_clock = Some(now);
+            s.paint_now().unwrap();
             let k = s.picker.as_ref().unwrap();
             assert!(!k.bar.menu_open(), "closed for input at once");
             assert_eq!(k.motion.menu_closing(now), on);
@@ -12153,6 +12161,12 @@ mod tests {
                 let area = s.picker_area().unwrap();
                 assert_eq!(area.union(&menu), area, "its frames cover the menu");
                 assert!(s.deferred);
+                assert!(s.parts.iter().any(|r| r.union(&menu) == *r));
+                s.frame_clock = Some(closing + snip_render::CLOSE);
+                assert_ne!(
+                    s.picker_area().unwrap().union(&menu),
+                    s.picker_area().unwrap()
+                );
             }
         }
     }
