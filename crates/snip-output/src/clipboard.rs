@@ -1184,15 +1184,20 @@ fn wait_for_answer(
     claimed: &AtomicBool,
     timeout: Duration,
 ) -> Result<(), ClipError> {
-    if let Ok(result) = answered.recv_timeout(timeout) {
+    wait_for_reply(claimed, || answered.recv_timeout(timeout).ok())
+}
+
+fn wait_for_reply(
+    claimed: &AtomicBool,
+    mut receive: impl FnMut() -> Option<Result<(), ClipError>>,
+) -> Result<(), ClipError> {
+    if let Some(result) = receive() {
         return result;
     }
     if !claimed.swap(true, Ordering::AcqRel) {
         return Err(WinError::new("clipboard: owner thread did not answer", E_FAIL.0).into());
     }
-    answered
-        .recv_timeout(timeout)
-        .unwrap_or(Err(ClipError::Unknown))
+    receive().unwrap_or(Err(ClipError::Unknown))
 }
 
 /// Hands `content` to the owner thread (starting it if needed) without waiting; `answer`
@@ -3147,15 +3152,26 @@ mod tests {
         let claimed = Arc::new(AtomicBool::new(false));
         let slow = request(&claimed, answer);
         let (placing, begun) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
         let owner = std::thread::spawn(move || {
             slow.serve(|_, _, _| {
-                let _ = placing.send(());
-                std::thread::sleep(Duration::from_millis(180));
+                placing.send(()).unwrap();
+                gate.recv().unwrap();
                 Ok(())
             });
         });
-        assert!(begun.recv().is_ok());
-        let waited = wait_for_answer(&answered, &claimed, Duration::from_millis(150));
+        begun.recv().unwrap();
+        // Keep placement in progress until the caller grants the second wait.
+        let mut waits = 0;
+        let waited = wait_for_reply(&claimed, || {
+            waits += 1;
+            if waits == 1 {
+                return answered.recv_timeout(Duration::ZERO).ok();
+            }
+            release.send(()).unwrap();
+            answered.recv_timeout(Duration::from_secs(5)).ok()
+        });
+        assert_eq!(waits, 2);
         assert_eq!(waited, Ok(()));
         assert!(owner.join().is_ok());
 
