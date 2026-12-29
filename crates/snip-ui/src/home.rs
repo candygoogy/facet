@@ -400,6 +400,34 @@ impl Bar {
     }
 }
 
+/// Home and Settings both tell the update helper what they wrote.
+/// Keep replies in order too, so no late reply can undo Off, restore
+/// a dismissed update or bring back a question already answered.
+pub(crate) struct OnlineWrite(async_channel::Receiver<()>);
+
+impl gpui::Global for OnlineWrite {}
+
+impl OnlineWrite {
+    pub(crate) fn pending(cx: &App) -> Option<async_channel::Receiver<()>> {
+        let pending = &cx.try_global::<Self>()?.0;
+        (!pending.is_closed()).then(|| pending.clone())
+    }
+
+    /// Join the queue before the worker starts. Keep the sender through
+    /// the reply, then drop it to wake later writes and waiting windows.
+    pub(crate) fn begin(cx: &mut App) -> impl Future<Output = async_channel::Sender<()>> + use<> {
+        let earlier = Self::pending(cx);
+        let (done, pending) = async_channel::bounded(1);
+        cx.set_global(Self(pending));
+        async move {
+            if let Some(earlier) = earlier {
+                let _ = earlier.recv().await;
+            }
+            done
+        }
+    }
+}
+
 /// What this window writes to the settings.
 #[derive(Debug, Clone, PartialEq)]
 enum Choice {
@@ -413,6 +441,9 @@ impl Choice {
     fn apply(&self, s: &mut Settings) {
         let general = &mut s.general;
         match self {
+            // Home only answers an open question. Keep an explicit
+            // choice made in the file while the answer was waiting.
+            Choice::Online(_) if general.online != Online::Ask => {}
             Choice::Online(true) => general.online = Online::On,
             Choice::Online(false) => general.online = Online::Off,
             Choice::NotNow(version) => general.update_not_now = version.to_string(),
@@ -448,6 +479,7 @@ pub struct Home {
     installed: bool,
     /// The question waits to be asked, or shows: until it is answered.
     question: bool,
+    waiting_for_answer: bool,
     /// Choices on their way to the settings file, one write at a time.
     choices: Vec<Choice>,
     saving: bool,
@@ -601,6 +633,7 @@ impl Home {
             update: None,
             installed: false,
             question: false,
+            waiting_for_answer: false,
             choices: Vec::new(),
             saving: false,
             not_saved: None,
@@ -645,7 +678,7 @@ impl Home {
             _updates: watch_updates,
         };
         home.show_settings(cx);
-        home.read_question();
+        home.question = home.should_ask(cx);
         home.follow_updates(cx);
         // A job an earlier window started may be waiting, with nothing new to say.
         home.show_update(cx);
@@ -729,8 +762,23 @@ impl Home {
     }
 
     /// Whether the settings leave the question open.
-    fn read_question(&mut self) {
-        self.question = self.store.get().general.online == Online::Ask;
+    fn should_ask(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(done) = OnlineWrite::pending(cx) {
+            if !self.waiting_for_answer {
+                self.waiting_for_answer = true;
+                cx.spawn(async move |home, cx| {
+                    let _ = done.recv().await;
+                    let _ = home.update(cx, |home, cx| {
+                        home.waiting_for_answer = false;
+                        home.refresh(cx);
+                    });
+                })
+                .detach();
+            }
+            return false;
+        }
+        self.store.get().general.online == Online::Ask
+            && !matches!(self.not_saved, Some((_, Choice::Online(_))))
     }
 
     /// Takes what the window shows from the settings.
@@ -773,7 +821,10 @@ impl Home {
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.store.reload() {
             self.show_settings(cx);
-            self.change(Home::read_question, cx);
+        }
+        let ask = self.should_ask(cx);
+        if ask != self.question {
+            self.change(|home| home.question = ask, cx);
         }
         self.follow_updates(cx);
         self.ask_status(cx);
@@ -841,8 +892,10 @@ impl Home {
         self.saving = true;
         // The write outlives the window: closing it right after a click keeps the answer.
         let home = cx.entity();
+        let order = OnlineWrite::begin(cx);
         crate::app::write_started(cx);
         cx.spawn(async move |_, cx| {
+            let written = order.await;
             let made = choice.clone();
             let result = cx
                 .background_executor()
@@ -853,6 +906,7 @@ impl Home {
                 .await;
             let saved = result.is_ok();
             home.update(cx, |home, cx| home.written(choice, result, cx));
+            drop(written);
             cx.update(|cx| crate::app::write_finished(saved, cx));
         })
         .detach();
@@ -867,7 +921,12 @@ impl Home {
         self.saving = false;
         match result {
             Ok((settings, wrote)) => {
-                self.store.settle(Some(settings), &[]);
+                // A refresh while the reply waited can already have
+                // read a later explicit answer. Resolve that conflict
+                // from the file before handing the switch to updates.
+                let current = self.store.saved().general.online;
+                let recheck = current != Online::Ask && current != settings.general.online;
+                self.store.settle((!recheck).then_some(settings), &[]);
                 if wrote {
                     self.store.tell_changed();
                 }
@@ -2814,6 +2873,25 @@ pub(crate) fn reach(core: &dyn CoreLink) -> Option<Reply> {
 #[cfg(test)]
 mod tests {
     use super::Via;
+
+    #[test]
+    fn home_only_answers_when_the_file_still_says_ask() {
+        use super::{Choice, Online, Settings};
+        for online in [Online::Ask, Online::On, Online::Off] {
+            for yes in [false, true] {
+                let mut settings = Settings::default();
+                settings.general.online = online;
+                Choice::Online(yes).apply(&mut settings);
+                let answer = if yes { Online::On } else { Online::Off };
+                let expected = if online == Online::Ask {
+                    answer
+                } else {
+                    online
+                };
+                assert_eq!(settings.general.online, expected);
+            }
+        }
+    }
 
     #[gpui::test]
     fn updated_home_announces_once_on_the_first_status_and_can_be_dismissed(

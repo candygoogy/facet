@@ -400,7 +400,9 @@ impl Model {
             });
         }
         let off = audio_changes(std::iter::once(&change)).turned_off();
-        if self.writing.is_some() && off != Default::default() {
+        if off != Default::default()
+            && (self.writing.is_some() || crate::home::OnlineWrite::pending(cx).is_some())
+        {
             // Core hears of it now, not once the write under way ends: a recording started
             // meanwhile must not record it. Its own write follows, the same click again.
             let core = Arc::clone(&self.core);
@@ -438,8 +440,10 @@ impl Model {
         // Keep the queue alive even if its window closes during this write.
         let model = cx.entity();
         cx.set_global(Writing(model.downgrade()));
+        let order = crate::home::OnlineWrite::begin(cx);
         crate::app::write_started(cx);
         cx.spawn(async move |_, cx| {
+            let written = order.await;
             let mut result = cx
                 .background_executor()
                 .spawn(async move { write_changes(&path, &batch, fallback, core.as_ref()) })
@@ -463,6 +467,7 @@ impl Model {
             model.update(cx, |m, cx| {
                 let saved = result.is_ok();
                 m.written(result, cx);
+                drop(written);
                 crate::app::write_finished(saved, cx);
             });
         })
@@ -1106,6 +1111,14 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> SettingsWindow {
         let model = Model::for_window(core, store, cx);
+        if let Some(done) = crate::home::OnlineWrite::pending(cx) {
+            let settings = model.downgrade();
+            cx.spawn(async move |_, cx| {
+                let _ = done.recv().await;
+                let _ = settings.update(cx, |m, cx| m.reload(cx));
+            })
+            .detach();
+        }
         let observe = cx.observe_in(&model, window, |_, _, _, cx| {
             cx.notify();
         });
@@ -1872,6 +1885,57 @@ mod audio_tests {
         cx.run_until_parked();
         assert_eq!(*core.0.lock().unwrap(), [true, false]);
         assert!(!cx.read(|cx| Pauses::current(cx).pending()));
+    }
+
+    #[gpui::test]
+    fn settings_can_turn_off_a_home_answer_still_being_written(cx: &mut TestAppContext) {
+        use crate::home::OnlineWrite;
+
+        let (store, dir) = test_store("answer");
+        let file = dir.join("settings.toml");
+        let read = || {
+            SettingsStore::open(Some(file.clone()), Box::new(Fake))
+                .get()
+                .general
+                .online
+        };
+        let home = cx.update(|cx| OnlineWrite::begin(cx));
+        let model = cx.update(|cx| Model::for_window(Arc::new(Fake), store, cx));
+        model.update(cx, |m, cx| m.queue(Model::turn_off(), cx));
+        cx.run_until_parked();
+        assert_eq!(read(), Online::Ask);
+        cx.read(|cx| assert_eq!(model.read(cx).settings().general.online, Online::Off));
+        // The older answer reaches disk. Its reply releases the next writer.
+        std::fs::write(&file, "[general]\nonline = \"on\"\n").unwrap();
+        drop(home);
+        cx.run_until_parked();
+        assert_eq!(read(), Online::Off);
+        assert!(cx.read(|cx| OnlineWrite::pending(cx).is_none()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui::test]
+    fn turning_off_audio_does_not_wait_for_a_home_answer(cx: &mut TestAppContext) {
+        let (store, dir) = test_store("answer-audio");
+        let home = cx.update(|cx| crate::home::OnlineWrite::begin(cx));
+        let core = Arc::new(Heard::default());
+        let model = cx.update(|cx| Model::for_window(core.clone(), store, cx));
+        let off = snip_ipc::AudioChoice::now(false);
+        model.update(cx, |m, cx| m.queue(Change::Microphone(off), cx));
+        cx.run_until_parked();
+        let heard = core.0.lock().unwrap().clone();
+        assert_eq!(
+            heard,
+            [snip_ipc::AudioChanges {
+                microphone: Some(off),
+                system_sound: None
+            }]
+        );
+        assert!(cx.read(|cx| model.read(cx).writing.is_some()));
+        drop(home);
+        cx.run_until_parked();
+        assert!(cx.read(|cx| model.read(cx).writing.is_none()));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[gpui::test]
