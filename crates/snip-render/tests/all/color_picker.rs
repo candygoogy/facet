@@ -161,7 +161,7 @@ fn full_bar() -> Bar {
 fn more_tools_lists_the_colour_picker() {
     use ControlId::*;
     let mut bar = full_bar();
-    // More tools sits before Close.
+    // With video unavailable, Photo/Video are absent and More tools sits before Close.
     assert_eq!(ids(&bar), [ModeMenu, QuickMarkup, MoreTools, Close]);
     let more = button(&bar, MoreTools);
     assert_eq!(
