@@ -534,6 +534,27 @@ fn size_of_rect(r: Rect) -> Size {
     }
 }
 
+/// Give Stop and the deadline a turn even when Windows keeps filling the pool
+/// with unusable frames. A full batch can still have more frames behind it.
+struct ReadBatch {
+    left: i32,
+}
+
+impl ReadBatch {
+    fn new() -> Self {
+        Self { left: POOL_BUFFERS }
+    }
+
+    fn next<T>(&mut self, poll: impl FnOnce() -> Option<T>) -> Option<T> {
+        if self.left == 0 {
+            return None;
+        }
+        let frame = poll()?;
+        self.left -= 1;
+        Some(frame)
+    }
+}
+
 /// Ends a wait in [`Source::next`] from another thread, without the timer: the wait is on a
 /// channel, which wakes at once (a sleep or timeout would wait for the next timer tick, up
 /// to 15.6 ms).
@@ -794,6 +815,7 @@ impl Source {
         min_capture_time: Option<Ticks>,
     ) -> Option<SourceEvent> {
         let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+        let mut batch = ReadBatch::new();
         loop {
             if let Some(notice) = self.check() {
                 return Some(match notice {
@@ -803,7 +825,7 @@ impl Source {
                     Notice::Restored => SourceEvent::TargetRestored,
                 });
             }
-            if let Ok(frame) = self.pool.TryGetNextFrame() {
+            if let Some(frame) = batch.next(|| self.pool.TryGetNextFrame().ok()) {
                 if self.watch.minimised() {
                     // A minimised window's frames hold nothing worth showing.
                     let _ = frame.Close();
@@ -873,7 +895,11 @@ impl Source {
                 }
                 return None;
             }
-            let _ = self.woken.recv_timeout((deadline - now).min(CHECK_EVERY));
+            // Sleep only if the pool was empty. After a full batch try again now.
+            if batch.left > 0 {
+                let _ = self.woken.recv_timeout((deadline - now).min(CHECK_EVERY));
+            }
+            batch = ReadBatch::new();
         }
     }
 
@@ -1422,6 +1448,25 @@ mod tests {
         assert!(min_update_interval(240).Duration >= MIN_UPDATE_INTERVAL_TICKS);
         // Defensive: fps = 0 never panics or divides by zero.
         assert_eq!(min_update_interval(0).Duration, TICKS_PER_SECOND * 9 / 20);
+    }
+
+    #[test]
+    fn a_full_pool_yields_to_stop_and_a_timeout_before_checking_for_more() {
+        let mut batch = ReadBatch::new();
+        for n in 0..POOL_BUFFERS {
+            assert_eq!(batch.next(|| Some(n)), Some(n));
+        }
+        assert_eq!(
+            batch.next(|| -> Option<i32> { panic!("read past the pool") }),
+            None
+        );
+        assert_eq!(batch.left, 0);
+
+        // An empty pool can sleep. A new batch can still read the next picture.
+        let mut batch = ReadBatch::new();
+        assert_eq!(batch.next(|| None::<i32>), None);
+        assert!(batch.left > 0);
+        assert_eq!(batch.next(|| Some(7)), Some(7));
     }
 
     #[test]
