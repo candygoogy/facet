@@ -373,6 +373,54 @@ impl Watch {
     }
 }
 
+/// The pool can still be delivering the previous display's format after a move.
+/// Keep its last successful format separate from the current display's colours.
+struct PoolFormat {
+    active: DirectXPixelFormat,
+    retry_at: Option<Instant>,
+}
+
+impl PoolFormat {
+    fn new(colours: Colours) -> Self {
+        Self {
+            active: pixel_format(colours),
+            retry_at: None,
+        }
+    }
+
+    fn update(
+        &mut self,
+        wanted: DirectXPixelFormat,
+        resized: bool,
+        recreate: impl FnOnce() -> Result<(), MediaError>,
+    ) -> Result<(), MediaError> {
+        if !resized {
+            if wanted == self.active {
+                self.retry_at = None;
+                return Ok(());
+            }
+            if self.retry_at.is_some_and(|at| Instant::now() < at) {
+                return Ok(());
+            }
+        }
+        if let Err(e) = recreate() {
+            if resized {
+                return Err(e);
+            }
+            // The size is still right and make() reads the texture's actual format.
+            // Keep the picture and retry without querying the display on every frame.
+            if self.retry_at.is_none() {
+                tracing::warn!("capture format change failed, will retry: {e}");
+            }
+            self.retry_at = Some(Instant::now() + Duration::from_secs(1));
+            return Ok(());
+        }
+        self.active = wanted;
+        self.retry_at = None;
+        Ok(())
+    }
+}
+
 /// What is recorded, as the source needs it.
 enum Kind {
     /// `on` is the monitor being recorded; `monitor` its initial bounds on the desktop and
@@ -404,8 +452,9 @@ pub struct Source {
     interrupt_wake: mpsc::SyncSender<()>,
     closed: Arc<AtomicBool>,
     kind: Kind,
-    /// What the pool asks for now.
+    /// The display's colours, including the current SDR white level.
     colours: Colours,
+    pool_format: PoolFormat,
     pool_size: SizeInt32,
     video: Size,
     /// The frame textures with their render-target views.
@@ -686,6 +735,7 @@ impl Source {
             closed,
             kind,
             colours,
+            pool_format: PoolFormat::new(colours),
             pool_size,
             video,
             ring,
@@ -933,23 +983,23 @@ impl Source {
                 }
             }
         }
-        let format_changes = pixel_format(want) != pixel_format(self.colours);
         self.colours = want;
-        if size_changed || format_changes {
-            tracing::info!(
-                width = size.Width,
-                height = size.Height,
-                hdr = matches!(want, Colours::Scrgb { .. }),
-                "recreating capture frame pool"
-            );
-            // Later frames get the new size whole and the new format.
-            self.pool
-                .Recreate(&self.winrt_device, pixel_format(want), POOL_BUFFERS, size)
-                .map_err(|e| dev_err("Direct3D11CaptureFramePool::Recreate", &e))?;
-            self.pool_size = size;
-            self.views.clear();
-        }
-        Ok(())
+        self.pool_format
+            .update(pixel_format(want), size_changed, || {
+                tracing::info!(
+                    width = size.Width,
+                    height = size.Height,
+                    hdr = matches!(want, Colours::Scrgb { .. }),
+                    "recreating capture frame pool"
+                );
+                // Later frames get the new size whole and the new format.
+                self.pool
+                    .Recreate(&self.winrt_device, pixel_format(want), POOL_BUFFERS, size)
+                    .map_err(|e| dev_err("Direct3D11CaptureFramePool::Recreate", &e))?;
+                self.pool_size = size;
+                self.views.clear();
+                Ok(())
+            })
     }
 
     fn make(
@@ -1385,6 +1435,43 @@ mod tests {
         assert!(should_skip_frame(true, Some(100_000), 99_999));
         assert!(!should_skip_frame(true, Some(100_000), 100_000));
         assert!(!should_skip_frame(true, Some(100_000), 120_000));
+    }
+
+    #[test]
+    fn a_failed_colour_switch_retries_without_losing_same_size_frames() {
+        let sdr = Colours::Normal;
+        let hdr = Colours::Scrgb { white: 180.0 };
+        for (old, new) in [(sdr, hdr), (hdr, sdr)] {
+            let mut pool = PoolFormat::new(old);
+            let wanted = pixel_format(new);
+            let fail = || Err(MediaError::Unsupported("pool unavailable"));
+            assert!(pool.update(wanted, false, fail).is_ok());
+            assert_eq!(pool.active, pixel_format(old));
+            assert!(pool.retry_at.is_some());
+
+            // While the retry is pending, don't rebuild on every frame.
+            pool.retry_at = Some(Instant::now() + Duration::from_secs(3600));
+            assert!(
+                pool.update(wanted, false, || panic!("retried at once"))
+                    .is_ok()
+            );
+            // A resize still has to take effect at once or report the failure.
+            assert!(pool.update(wanted, true, fail).is_err());
+            assert_eq!(pool.active, pixel_format(old));
+            pool.retry_at = Some(Instant::now());
+            assert!(pool.update(wanted, false, || Ok(())).is_ok());
+            assert_eq!(pool.active, wanted);
+            assert!(pool.retry_at.is_none());
+            assert!(
+                pool.update(wanted, false, || panic!("already switched"))
+                    .is_ok()
+            );
+
+            // A move back to the working display cancels the retry.
+            assert!(pool.update(pixel_format(old), false, fail).is_ok());
+            assert!(pool.update(wanted, false, || panic!("moved back")).is_ok());
+            assert!(pool.retry_at.is_none());
+        }
     }
 
     #[test]
