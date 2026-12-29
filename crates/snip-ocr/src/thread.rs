@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 
 use snip_geometry::{Bitmap, Rect};
 use snip_text::Recognised;
@@ -316,15 +316,11 @@ impl Work {
         let (done, late) = work_with(self.job, self.opaque, recognise, read);
         let token = done.token;
         deliver(done);
-        let Some(codes) = late else { return };
-        // Waits beside the recognition thread, which goes on with the next picture; no longer
-        // than the read, which is bounded.
-        let waiter = std::thread::Builder::new()
-            .name("snip-ocr-late".into())
-            .spawn(move || {
-                if let Ok(qr) = codes.recv()
-                    && !qr.is_empty()
-                {
+        if let Some(answer) = late {
+            // The words have gone first. Let the QR reader report its own
+            // result without starting a second thread to wait for it.
+            answer.after_words(move |qr| {
+                if !qr.is_empty() {
                     deliver(Done {
                         token,
                         text: Ok(Recognised::default()),
@@ -332,8 +328,6 @@ impl Work {
                     });
                 }
             });
-        if let Err(e) = waiter {
-            tracing::warn!(token, "scan: no thread for the late QR codes: {e}");
         }
     }
 }
@@ -419,7 +413,7 @@ fn work_with(
     mut opaque: bool,
     recognise: impl FnOnce(&Arc<Bitmap>) -> Result<Recognised, OcrError>,
     read: fn(&Bitmap) -> Vec<QrHit>,
-) -> (Done, Option<std::sync::mpsc::Receiver<Vec<QrHit>>>) {
+) -> (Done, Option<QrAnswer>) {
     // The overlay hands off its entire readback. Whiten it once after dequeue, before
     // sharing with QR. A retained editor image still uses the copy-on-write path below.
     if !opaque
@@ -454,7 +448,7 @@ fn work_with(
             // on its own (bounded by `qr::MAX_FINDERS`) and its codes come after. Without
             // words nobody waits for those, and "nothing found" must not be said too soon.
             let grace = qr_grace(&text);
-            answer.recv_timeout(grace).unwrap_or_else(|e| {
+            answer.codes.recv_timeout(grace).unwrap_or_else(|e| {
                 tracing::warn!(
                     token = job.token,
                     ?e,
@@ -500,10 +494,50 @@ const QR_LEFT_BEHIND: usize = 2;
 /// QR reads running on their own thread now.
 static QR_RUNNING: AtomicUsize = AtomicUsize::new(0);
 
+/// The QR reader either sends to the waiting recognition thread or, after
+/// the grace period, to the job's recipient. Serialise the handoff so codes
+/// arriving while the words are delivered cannot fall between the two.
+struct QrAnswer {
+    codes: mpsc::Receiver<Vec<QrHit>>,
+    late: Arc<Mutex<Option<LateQr>>>,
+}
+
+type LateQr = Box<dyn FnOnce(Vec<QrHit>) + Send>;
+
+impl QrAnswer {
+    fn channel() -> (Self, impl FnOnce(Vec<QrHit>) + Send + 'static) {
+        let (send, codes) = mpsc::channel();
+        let late = Arc::new(Mutex::new(None::<LateQr>));
+        let recipient = Arc::clone(&late);
+        let finish = move |qr| {
+            let mut slot = recipient.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(deliver) = slot.take() {
+                drop(slot);
+                deliver(qr);
+            } else {
+                let _ = send.send(qr);
+            }
+        };
+        (Self { codes, late }, finish)
+    }
+
+    fn after_words(self, deliver: impl FnOnce(Vec<QrHit>) + Send + 'static) {
+        let mut slot = self.late.lock().unwrap_or_else(PoisonError::into_inner);
+        match self.codes.try_recv() {
+            Ok(qr) => {
+                drop(slot);
+                deliver(qr);
+            }
+            Err(mpsc::TryRecvError::Empty) => *slot = Some(Box::new(deliver)),
+            Err(mpsc::TryRecvError::Disconnected) => {}
+        }
+    }
+}
+
 /// How a job's QR codes are being read.
 enum QrRead {
     /// On their own thread, which answers here.
-    Thread(std::sync::mpsc::Receiver<Vec<QrHit>>),
+    Thread(QrAnswer),
     /// No thread could start: read after the words.
     Here,
     /// Too many reads left behind still run: not read this time.
@@ -517,7 +551,7 @@ fn start_qr(picture: &Arc<Bitmap>, read: fn(&Bitmap) -> Vec<QrHit>) -> QrRead {
         tracing::warn!("scan: earlier QR reads still run; codes not read this time");
         return QrRead::Busy;
     }
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (answer, finish) = QrAnswer::channel();
     let picture = Arc::clone(picture);
     QR_RUNNING.fetch_add(1, Ordering::AcqRel);
     let spawned = std::thread::Builder::new()
@@ -529,11 +563,13 @@ fn start_qr(picture: &Arc<Bitmap>, read: fn(&Bitmap) -> Vec<QrHit>) -> QrRead {
                     QR_RUNNING.fetch_sub(1, Ordering::AcqRel);
                 }
             }
-            let _running = Running;
-            let _ = tx.send(read(&picture));
+            let running = Running;
+            let qr = read(&picture);
+            drop(running);
+            finish(qr);
         });
     match spawned {
-        Ok(_) => QrRead::Thread(rx),
+        Ok(_) => QrRead::Thread(answer),
         Err(_) => {
             QR_RUNNING.fetch_sub(1, Ordering::AcqRel);
             QrRead::Here
@@ -704,6 +740,29 @@ mod tests {
                     ..Default::default()
                 }],
             }],
+        }
+    }
+
+    #[test]
+    fn codes_on_either_side_of_the_handoff_are_delivered_once() {
+        for already_read in [true, false] {
+            let (send, got) = mpsc::channel();
+            let deliver = move |qr: Vec<QrHit>| send.send(qr.len()).unwrap();
+            let (answer, finish) = QrAnswer::channel();
+            let hits = vec![QrHit {
+                text: "example".to_owned(),
+                rect: Rect::default(),
+            }];
+            if already_read {
+                finish(hits);
+                answer.after_words(deliver);
+            } else {
+                answer.after_words(deliver);
+                assert_eq!(got.try_recv(), Err(mpsc::TryRecvError::Empty));
+                finish(hits);
+            }
+            assert_eq!(got.try_recv(), Ok(1));
+            assert_eq!(got.try_recv(), Err(mpsc::TryRecvError::Disconnected));
         }
     }
 
