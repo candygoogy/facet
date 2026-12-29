@@ -17,23 +17,24 @@ valid_base() {
     esac
 }
 
-site_only() {
+site_or_docs_only() {
     local path='' seen=false
     while IFS= read -r -d '' path; do
         case "$path" in
-            site/?*|README.md|RELEASING.md|.github/workflows/site.yml) seen=true ;;
+            site/?*|docs/?*|README.md|RELEASING.md|CONTRIBUTING.md|SECURITY.md|.github/workflows/site.yml)
+                seen=true ;;
             *) return 1 ;;
         esac
     done
     [[ "$seen" == true && -z "$path" ]]
 }
 
-# Disable rename detection so moving code into site/ counts the deletion too.
+# Disable rename detection so moving code into site/ or docs/ counts the deletion too.
 # pipefail also catches a failed diff that emitted a partial list of files.
 desktop=true
 if valid_base &&
     git diff --no-renames --no-ext-diff --no-relative --ignore-submodules=none \
-        --name-only -z "${BASE_SHA}^{commit}" HEAD -- | site_only; then
+        --name-only -z "${BASE_SHA}^{commit}" HEAD -- | site_or_docs_only; then
     desktop=false
 fi
 
