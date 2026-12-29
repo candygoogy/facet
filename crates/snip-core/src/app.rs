@@ -8657,8 +8657,10 @@ impl App {
             PinEvent::HoverLeave(_)
             | PinEvent::Focus { .. }
             | PinEvent::Moved { .. }
-            | PinEvent::ClickThrough { .. }
-            | PinEvent::Closed(_) => {}
+            | PinEvent::ClickThrough { .. } => {}
+            // Pins can outlive an idle trim. Their surfaces have just
+            // been released, so give the driver another idle period.
+            PinEvent::Closed(_) => self.idle_trim.mark_used(),
         }
     }
 
@@ -13313,6 +13315,33 @@ mod tests {
         assert_eq!(trim.on_turn(graphics_in_use(false, &prefix)), Timer::Set);
         assert!(trim.on_timer(false));
         assert_eq!(trim.on_turn(false), Timer::Keep);
+    }
+
+    #[test]
+    fn closing_pins_after_an_idle_trim_arms_one_more_idle_period() {
+        use idle_trim::Timer;
+
+        let dir = scratch_dir("pin-trim");
+        let mut app = headless_app(&dir);
+        app.idle_trim = IdleTrim::default();
+        assert_eq!(app.idle_trim.on_turn(false), Timer::Set);
+        app.idle_trim.timer_set(1);
+        assert!(app.idle_trim.on_timer(false));
+
+        app.on_pin_event(PinEvent::HoverLeave(PinId(1)));
+        assert_eq!(app.idle_trim.on_turn(false), Timer::Keep);
+        app.on_pin_event(PinEvent::Closed(PinId(1)));
+        assert!(!app.idle_trim.still_idle(false));
+        assert_eq!(app.idle_trim.on_turn(false), Timer::Set);
+        app.idle_trim.timer_set(2);
+        // A second close restarts the delay, even on an otherwise idle turn.
+        app.on_pin_event(PinEvent::Closed(PinId(2)));
+        assert_eq!(app.idle_trim.on_turn(false), Timer::Set);
+        assert_eq!(app.idle_trim.on_turn(false), Timer::Keep);
+        assert!(app.idle_trim.on_timer(false));
+        assert_eq!(app.idle_trim.on_turn(false), Timer::Keep);
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
