@@ -267,6 +267,9 @@ fn write_batch(shared: &Shared, path: &Path, mut batch: Vec<Queued>, refused: &R
     let mut said = None;
     let ok = |s: &Settings| batch.iter().all(|q| (q.ok)(s));
     let all = write_values_with(path, &edits, ok, &mut said, || ());
+    // Only a retry or a refused edit needs the old values. On success
+    // avoid copying each one into another single-key batch.
+    let said = said.filter(|_| all.is_err());
     let split = batch.len() > 1 && matches!(all, Err(WriteError::WouldNotRead));
     let mut left_out = false;
     for (i, q) in batch.iter().enumerate() {
@@ -293,14 +296,7 @@ fn write_batch(shared: &Shared, path: &Path, mut batch: Vec<Queued>, refused: &R
                 .push((key, known.map_or(Baseline::Unknown, Baseline::Known)));
         } else {
             // A second choice can fail before the watcher sees this successful write.
-            let value = match &q.edit {
-                Edit::Remove { .. } => None,
-                Edit::Set { value, .. } => format!("v = {value}")
-                    .parse::<Table>()
-                    .ok()
-                    .and_then(|mut t| t.remove("v")),
-            };
-            state.recent.insert(key, value);
+            state.recent.insert(key, q.edit.parsed_value());
         }
     }
     if left_out {

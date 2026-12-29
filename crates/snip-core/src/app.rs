@@ -2064,6 +2064,25 @@ fn should_warm_duplication(full_screen_app: bool) -> bool {
     !full_screen_app
 }
 
+/// Interactivity and the full-screen verdict at the start of the shortcut.
+/// Warming the device and raising the overlay can take longer than this check lasts.
+struct PrefixCheck {
+    started: Instant,
+    foreground: isize,
+    screen: FullScreenCheck,
+}
+
+impl PrefixCheck {
+    fn reuse(self, now: Instant, current: impl FnOnce() -> isize) -> Option<FullScreenCheck> {
+        // The foreground may have changed during the shell query and changed
+        // back while preparing the overlay. Check the actual verdict too.
+        (self.screen.verified_foreground() == Some(self.foreground)
+            && now.saturating_duration_since(self.started) <= Duration::from_millis(100)
+            && current() == self.foreground)
+            .then_some(self.screen)
+    }
+}
+
 /// A display's return is a chance to leave a working software fallback.
 /// Windows also reports the current state at registration. Only an off
 /// followed by on earns a retry, and a second off cancels a pending one.
@@ -2082,6 +2101,12 @@ impl DeviceRetry {
         }
         *self = if software { Self::Pending } else { Self::None };
         software
+    }
+
+    /// Even a prefix without duplication sessions holds the GPU priority
+    /// of the current device. Keep it until the boost is returned or used.
+    fn waits_for_prefix<T>(self, prefix: &Warm<T>) -> bool {
+        self == Self::Pending && prefix.deadline().is_some()
     }
 
     fn take_if_idle(&mut self, busy: bool) -> bool {
@@ -3030,7 +3055,7 @@ pub struct App {
     spare_pictures: Option<SparePictures>,
     /// Fresh non-fullscreen check captured when `on_prefix(true)` warmed Desktop Duplication,
     /// reused inside `capture()` if `S` follows within 100 ms on the same foreground window.
-    warm_fs_check: Option<(Instant, isize, FullScreenCheck)>,
+    warm_fs_check: Option<PrefixCheck>,
     /// When the renderer gives back the memory it keeps between drawings.
     idle_trim: IdleTrim,
     /// When the Win+Shift prefix warms the overlay's first frame.
@@ -3594,6 +3619,7 @@ impl App {
         if self.warm.deadline().is_some() {
             return;
         }
+        let checked_at = Instant::now();
         let ready = !self.paused
             && !self.busy()
             && self.overlay.is_some()
@@ -3693,7 +3719,11 @@ impl App {
             self.pins.lend_ahead(&o.windows_for(&o.layout()));
         }
         self.warm_fs_check = if allowed && let Some(c) = check {
-            Some((Instant::now(), fg_now, c))
+            Some(PrefixCheck {
+                started: checked_at,
+                foreground: fg_now,
+                screen: c,
+            })
         } else {
             None
         };
@@ -3784,10 +3814,13 @@ impl App {
     }
 
     /// [`LAYOUT_TIMER`] fired: the windows are made again when the monitors changed or
-    /// they were retired ([`Overlay::retired`]), then warmed. While a capture is under way
-    /// or the overlay fades out, it fires again later.
+    /// they were retired ([`Overlay::retired`]), then warmed. While a capture is under way,
+    /// the overlay fades out or a device change waits for a prefix, it fires again later.
     fn on_layout_timer(&mut self) {
-        if self.busy() || self.overlay.as_ref().is_some_and(Overlay::is_fading) {
+        if self.busy()
+            || self.overlay.as_ref().is_some_and(Overlay::is_fading)
+            || self.device_retry.waits_for_prefix(&self.warm)
+        {
             return;
         }
         // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
@@ -4886,10 +4919,9 @@ impl App {
     fn on_idle_trim_timer(&mut self) {
         // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
         let _ = unsafe { KillTimer(Some(self.hwnd), IDLE_TRIM_TIMER) };
-        if !self
-            .idle_trim
-            .on_timer(graphics_in_use(self.renderer_in_use(), &self.warm))
-        {
+        let busy = graphics_in_use(self.renderer_in_use(), &self.warm)
+            || self.device_retry.waits_for_prefix(&self.warm);
+        if !self.idle_trim.on_timer(busy) {
             return;
         }
         self.retry_display_device();
@@ -6365,19 +6397,14 @@ impl App {
             info!("capture: no windows in this run");
             return;
         }
-        // When `on_prefix(true)` just warmed Desktop Duplication (< 100 ms ago) on the exact
-        // same foreground window, desktop interactivity and the non-fullscreen check are
-        // already verified; skip repeating `OpenInputDesktop` and `SHQueryUserNotificationState`.
-        let reused_check = warm
-            .as_ref()
-            .and(warm_check)
-            .filter(|(at, fg, _)| {
-                at.elapsed() <= Duration::from_millis(100) && *fg != 0 && {
-                    // SAFETY: plain Win32 query returning the current foreground HWND.
-                    unsafe { GetForegroundWindow() }.0 as isize == *fg
-                }
+        // A recent prefix check on the same window saves another desktop
+        // and full-screen query. Its age includes making the warm sessions.
+        let reused_check = warm.as_ref().and(warm_check).and_then(|check| {
+            check.reuse(Instant::now(), || {
+                // SAFETY: plain Win32 query returning the current foreground HWND.
+                unsafe { GetForegroundWindow() }.0 as isize
             })
-            .map(|(_, _, c)| c);
+        });
         if reused_check.is_none() && !snip_win::desktop_is_interactive() {
             info!("capture: the desktop is not the user's (lock screen?); nothing happens");
             return;
@@ -7626,9 +7653,10 @@ impl App {
         // The toast shows once the copy has answered, over the overlay's exit fade if it
         // still runs (`show_waiting`); `on_copied` drops it if it is not wanted.
         let toast = match r.instant {
-            _ if r.output == CaptureOutput::PngFile => {
-                ToastSays::Say(snip_render::ToastKind::Done, "PNG file copied to clipboard")
-            }
+            _ if r.output == CaptureOutput::PngFile => ToastSays::Say(
+                snip_render::ToastKind::Done,
+                snip_render::TOAST_TEXT_PNG_FILE,
+            ),
             Some(InstantKind::Window) => {
                 crate::window_copy::window_toast(matches!(plan, FilePlan::AutoInto(_)))
             }
@@ -13451,6 +13479,30 @@ mod tests {
     }
 
     #[test]
+    fn a_prefix_check_has_to_be_fresh_and_about_the_same_window() {
+        let start = Instant::now();
+        let checked = |foreground| PrefixCheck {
+            started: start,
+            foreground: 31,
+            screen: FullScreenCheck {
+                foreground,
+                ..no_full_screen()
+            },
+        };
+        let latest = start + Duration::from_millis(100);
+        assert_eq!(
+            checked(Some(31)).reuse(latest, || 31),
+            Some(checked(Some(31)).screen)
+        );
+        assert!(checked(Some(31)).reuse(latest, || 32).is_none());
+        for other in [None, Some(0), Some(32)] {
+            assert!(checked(other).reuse(start, || 31).is_none());
+        }
+        let warmed = start + Duration::from_millis(125);
+        assert!(checked(Some(31)).reuse(warmed, || 31).is_none());
+    }
+
+    #[test]
     fn unverifiable_zero_foreground_full_screen_check_is_treated_as_no_game() {
         use snip_win::NotificationState::{Busy, RunningD3dFullScreen};
         for state in [Busy, RunningD3dFullScreen] {
@@ -15241,6 +15293,28 @@ mod tests {
         assert_eq!(display(0), Some(CloseReason::DisplayOff));
         assert_eq!(display(1), None);
         assert_eq!(display(2), None);
+    }
+
+    #[test]
+    fn a_device_change_waits_for_the_prefix_even_without_duplication_sessions() {
+        use idle_trim::Timer;
+        let mut trim = IdleTrim::default();
+        let mut prefix = Warm::<Option<()>>::default();
+        let now = Instant::now();
+        let mut retry = DeviceRetry::DisplayOff;
+        assert!(prefix.on_held(true, now, || Some(None)));
+        assert!(!retry.waits_for_prefix(&prefix));
+        assert!(retry.display_on(true));
+        assert!(retry.waits_for_prefix(&prefix));
+
+        assert_eq!(trim.on_turn(graphics_in_use(false, &prefix)), Timer::Set);
+        assert!(!trim.on_timer(retry.waits_for_prefix(&prefix)));
+        assert_eq!(trim.on_turn(graphics_in_use(false, &prefix)), Timer::Set);
+        assert!(prefix.on_tick(now + warm::LIFE).is_some());
+        assert!(!retry.waits_for_prefix(&prefix));
+        assert!(trim.on_timer(false));
+        assert!(retry.take_if_idle(false));
+        assert!(!retry.take_if_idle(false));
     }
 
     #[test]

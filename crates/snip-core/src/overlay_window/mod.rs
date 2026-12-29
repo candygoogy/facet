@@ -2450,7 +2450,7 @@ impl Session {
     }
 
     fn copy_action(&self, shift: bool) -> fn(Region, Option<Document>) -> OverlayResult {
-        if shift && self.is_snip() && !self.markup.scan_text_on() {
+        if self.is_snip() && self.markup.copy_as_png_file(shift) {
             OverlayResult::CopyPngFile
         } else {
             OverlayResult::Copy

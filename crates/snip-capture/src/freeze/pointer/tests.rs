@@ -87,7 +87,7 @@ fn cursor(bounds: Rect) -> Snapshot {
             y: bounds.top + 1,
         },
         handle: 1,
-        moved: false,
+        saw_change: false,
         image,
         animated: false,
     }
@@ -897,7 +897,7 @@ fn an_animated_pointer_changed_by_its_owner_keeps_the_frozen_shape() {
         assert!(c.image.draw(mark, &mut expected.bgra));
         if seen {
             assert!(c.on_monitor(rect(-64, 0, 0, 48), Some(changed)));
-            assert!(c.moved);
+            assert!(c.saw_change);
         }
         let origin = Point { x: -1, y: 10 };
         let pixels = [255; 16 * 16 * 4];

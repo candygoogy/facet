@@ -31,6 +31,9 @@ pub(crate) struct Slot<T> {
 }
 
 struct SlotState<T> {
+    /// Until the worker starts, dropping the slot frees the whole monitor
+    /// texture even when earlier requests still block the queue.
+    queued: Option<Job>,
     value: Option<T>,
     /// The value was put (it may have been taken since).
     put: bool,
@@ -45,9 +48,15 @@ struct SlotState<T> {
 type Filler<T> = Box<dyn FnOnce(&Slot<T>) + Send>;
 
 impl<T> Slot<T> {
-    pub(crate) fn new() -> Arc<Slot<T>> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn new() -> Arc<Self> {
+        Self::with_job(None)
+    }
+
+    fn with_job(queued: Option<Job>) -> Arc<Self> {
         Arc::new(Slot {
             state: Mutex::new(SlotState {
+                queued,
                 value: None,
                 put: false,
                 notify: None,
@@ -162,13 +171,10 @@ pub(crate) struct Job {
     /// That pointer, to take only it out; or why it cannot be told.
     pub(crate) pointer: Result<PointerAt, &'static str>,
     pub(crate) methods: Vec<Method>,
-    /// Dropped by the frozen screen when nobody wants the picture any more: the job is
-    /// skipped if it has not started.
-    pub(crate) slot: Weak<CleanSlot>,
 }
 
 enum Work {
-    Clean(Job),
+    Clean(Weak<CleanSlot>),
     /// The monitors changed: the capture items kept for them go.
     Forget,
     /// The renderer changed devices. Drop its old WinRT wrapper on this thread.
@@ -192,9 +198,27 @@ fn worker() -> Option<&'static Sender<Work>> {
         .as_ref()
 }
 
-/// Queues `job`; false when the worker cannot take it (its thread could not start).
-pub(crate) fn queue(job: Job) -> bool {
-    worker().is_some_and(|w| w.send(Work::Clean(job)).is_ok())
+/// Queues a job if the worker can take it. The caller owns the pending request.
+pub(crate) fn queue(job: Job) -> Option<Arc<CleanSlot>> {
+    enqueue(worker()?, job)
+}
+
+fn enqueue(inbox: &Sender<Work>, job: Job) -> Option<Arc<CleanSlot>> {
+    let slot = CleanSlot::with_job(Some(job));
+    inbox.send(Work::Clean(Arc::downgrade(&slot))).ok()?;
+    Some(slot)
+}
+
+/// After this handoff the worker owns its input, even if the caller leaves.
+fn begin(waiting: Weak<CleanSlot>) -> Option<(Arc<CleanSlot>, Job)> {
+    let slot = waiting.upgrade()?;
+    let job = slot
+        .state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .queued
+        .take()?;
+    Some((slot, job))
 }
 
 /// Forgets what the worker keeps per monitor. Call it when the display layout changes.
@@ -225,8 +249,8 @@ fn run(rx: Receiver<Work>) {
             Work::KeepDevice(current) => cache.keep_device(&current),
             #[cfg(test)]
             Work::Inspect(check) => check(&mut cache),
-            Work::Clean(job) => {
-                let Some(slot) = job.slot.upgrade() else {
+            Work::Clean(waiting) => {
+                let Some((slot, job)) = begin(waiting) else {
                     continue;
                 };
                 // Not the context's own thread: only copies run on it here.
@@ -284,6 +308,61 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn only_a_wanted_cleanup_keeps_its_picture_until_the_worker_starts() {
+        use crate::freeze::Use;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+
+        let (device, context) = crate::staging::tests::software_device();
+        let gpu = Gpu {
+            device: &device,
+            context: &context,
+            owns_context: true,
+        };
+        let frozen = gpu
+            .texture(8, 8, DXGI_FORMAT_B8G8R8A8_UNORM, Use::Shown, None)
+            .unwrap();
+        // A private inbox stays blocked until both requests are queued.
+        let (tx, rx) = mpsc::channel();
+        let send = || {
+            enqueue(
+                &tx,
+                Job {
+                    frozen: frozen.clone(),
+                    device: device.clone(),
+                    context: context.clone(),
+                    monitor: 0,
+                    monitor_name: [0; 32],
+                    bounds: Rect {
+                        right: 8,
+                        bottom: 8,
+                        ..Rect::default()
+                    },
+                    hdr: false,
+                    drawn_here: true,
+                    pointer: Err("test"),
+                    methods: vec![],
+                },
+            )
+        };
+        drop(send().unwrap());
+        let wanted = send().unwrap();
+        let receive = || {
+            let Work::Clean(weak) = rx.recv().unwrap() else {
+                panic!("unexpected work")
+            };
+            weak
+        };
+        assert!(receive().upgrade().is_none());
+        let (slot, job) = begin(receive()).unwrap();
+        assert!(Arc::ptr_eq(&slot, &wanted));
+        drop(wanted);
+        // After the handoff the worker's input must live through the comparison.
+        assert_eq!(job.frozen, frozen);
+        drop(rx);
+        assert!(send().is_none());
+    }
+
+    #[test]
     fn replacing_the_device_releases_the_workers_wrapper_without_another_capture() {
         use crate::staging::tests::{SERIAL, software_device};
         let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
@@ -317,15 +396,17 @@ mod tests {
     fn a_value_put_later_is_waited_for_and_taken_once() {
         let slot = Slot::<u32>::new();
         let other = Arc::clone(&slot);
+        let (waiting, start) = mpsc::channel();
+        slot.on_wait(move |_| waiting.send(()).unwrap());
         let putter = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
+            start.recv().unwrap();
             other.put(7);
         });
         assert_eq!(slot.take(), None);
         let got = slot.wait_take(Instant::now() + Duration::from_secs(5));
         assert_eq!(got, Some(7));
         assert_eq!(slot.take(), None);
-        let _ = putter.join();
+        putter.join().unwrap();
     }
 
     #[test]

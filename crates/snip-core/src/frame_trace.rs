@@ -171,6 +171,28 @@ impl TraceKind {
     }
 }
 
+fn field<T: std::fmt::Display>(out: &mut String, v: Option<T>) {
+    out.push(',');
+    if let Some(v) = v {
+        let _ = write!(out, "{v}");
+    }
+}
+
+fn sample_fields(out: &mut String, sample: Option<SwapSample>) {
+    field(out, sample.map(|s| s.present_count));
+    field(out, sample.map(|s| s.present_refresh_count));
+    field(out, sample.map(|s| s.sync_refresh_count));
+    field(out, sample.map(|s| s.sync_qpc));
+}
+
+fn compositor_fields(out: &mut String, comp: Option<DetailedCounts>) {
+    field(out, comp.map(|c| c.frame));
+    field(out, comp.map(|c| c.presents));
+    field(out, comp.map(|c| c.refreshes));
+    field(out, comp.map(|c| c.vblank_duration));
+    field(out, comp.map(|c| c.presented_time));
+}
+
 /// One traced frame: one line of the trace (see the module's notes for each column).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct TraceRow {
@@ -199,13 +221,6 @@ pub(crate) struct TraceRow {
 impl TraceRow {
     /// Appends the row's line, with its line end, to `out`.
     fn write_line(&self, out: &mut String) {
-        fn field<T: std::fmt::Display>(out: &mut String, v: Option<T>) {
-            out.push(',');
-            if let Some(v) = v {
-                let _ = write!(out, "{v}");
-            }
-        }
-        let s = self.sample;
         let _ = write!(out, "{},{}", self.window, self.frame);
         field(out, self.signal_qpc);
         field(out, self.guard_next_vblank_qpc);
@@ -219,10 +234,7 @@ impl TraceRow {
         field(out, self.present_done_qpc);
         field(out, self.commit_done_qpc);
         field(out, self.present_id);
-        field(out, s.map(|s| s.present_count));
-        field(out, s.map(|s| s.present_refresh_count));
-        field(out, s.map(|s| s.sync_refresh_count));
-        field(out, s.map(|s| s.sync_qpc));
+        sample_fields(out, self.sample);
         field(out, self.comp_next_frame_qpc);
         field(out, Some(self.kind.name()));
         field(out, self.marks_begun_qpc);
@@ -472,14 +484,6 @@ pub(crate) struct EditorTraceRow {
 
 impl EditorTraceRow {
     fn write_line(&self, out: &mut String) {
-        fn field<T: std::fmt::Display>(out: &mut String, v: Option<T>) {
-            out.push(',');
-            if let Some(v) = v {
-                let _ = write!(out, "{v}");
-            }
-        }
-        let s = self.sample;
-        let c = self.comp;
         let _ = write!(
             out,
             "{},{},{},{},{}",
@@ -497,18 +501,11 @@ impl EditorTraceRow {
         field(out, self.present_done_qpc);
         field(out, self.sync_interval);
         field(out, self.present_id);
-        field(out, s.map(|s| s.present_count));
-        field(out, s.map(|s| s.present_refresh_count));
-        field(out, s.map(|s| s.sync_refresh_count));
-        field(out, s.map(|s| s.sync_qpc));
+        sample_fields(out, self.sample);
         field(out, self.present_mode);
         field(out, Some(self.dirty_px));
         field(out, self.comp_next_frame_qpc);
-        field(out, c.map(|c| c.frame));
-        field(out, c.map(|c| c.presents));
-        field(out, c.map(|c| c.refreshes));
-        field(out, c.map(|c| c.vblank_duration));
-        field(out, c.map(|c| c.presented_time));
+        compositor_fields(out, self.comp);
         out.push('\n');
     }
 }
@@ -673,15 +670,7 @@ pub(crate) struct PinTraceRow {
 
 impl PinTraceRow {
     fn write_line(&self, out: &mut String) {
-        fn field<T: std::fmt::Display>(out: &mut String, v: Option<T>) {
-            out.push(',');
-            if let Some(v) = v {
-                let _ = write!(out, "{v}");
-            }
-        }
-        let s = self.sample;
         let d = self.dcomp;
-        let c = self.comp;
         let _ = write!(
             out,
             "{},{},{},{}",
@@ -696,20 +685,13 @@ impl PinTraceRow {
         field(out, self.commit_done_qpc);
         field(out, self.present_done_qpc);
         field(out, self.present_id);
-        field(out, s.map(|s| s.present_count));
-        field(out, s.map(|s| s.present_refresh_count));
-        field(out, s.map(|s| s.sync_refresh_count));
-        field(out, s.map(|s| s.sync_qpc));
+        sample_fields(out, self.sample);
         let _ = write!(out, ",{},{},{},{}", self.x, self.y, self.w, self.h);
         field(out, d.map(|d| d.current_qpc));
         field(out, d.map(|d| d.next_qpc));
         field(out, d.map(|d| d.rate_num));
         field(out, d.map(|d| d.rate_den));
-        field(out, c.map(|c| c.frame));
-        field(out, c.map(|c| c.presents));
-        field(out, c.map(|c| c.refreshes));
-        field(out, c.map(|c| c.vblank_duration));
-        field(out, c.map(|c| c.presented_time));
+        compositor_fields(out, self.comp);
         out.push('\n');
     }
 }
