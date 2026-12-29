@@ -252,10 +252,13 @@ fn a_file_the_pass_refuses_is_copied() {
     let mut odd = std::fs::read(&frag.0).unwrap();
     odd.extend_from_slice(&[0, 0, 0, 12, b'a', b'b', b'c', b'd', 1, 2, 3, 4]);
     std::fs::write(&frag.0, &odd).unwrap();
+    let long = frag.long_copy("finish-refused");
     remux_to_plain(&frag.0, Duration::from_secs(30)).unwrap();
     // Copied: smaller than the fragmented file (the pass would have added its index).
     assert_eq!(top_level(&frag.0), ["ftyp", "uuid", "mdat", "moov"]);
     assert!(std::fs::metadata(&frag.0).unwrap().len() < odd.len() as u64);
     let r = assert_plays(&frag.0);
     assert!(!r.fragmented, "{r:?}");
+    remux_to_plain(&long.0, Duration::from_secs(30)).unwrap();
+    assert_same_index(&frag.0, &long.0);
 }

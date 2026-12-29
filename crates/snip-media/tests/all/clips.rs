@@ -26,6 +26,13 @@ impl Clip {
         Clip::with_extension(name, "mp4")
     }
 
+    /// The same clip beyond MAX_PATH, with room in the filename for the PID and extension.
+    pub fn long_copy(&self, name: &str) -> Clip {
+        let copy = Clip::new(&format!("{name:_<240}"));
+        std::fs::copy(&self.0, &copy.0).unwrap();
+        copy
+    }
+
     pub fn with_extension(name: &str, extension: &str) -> Clip {
         let dir = Path::new(concat!(env!("CARGO_TARGET_TMPDIR"), "/snip-video"));
         std::fs::create_dir_all(dir).unwrap();
