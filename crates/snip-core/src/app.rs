@@ -2664,6 +2664,8 @@ enum PinFlat {
 struct PinWork {
     what: PinFlat,
     work: Flattening,
+    /// For a large pin read back in one strip, the crop to fill around it.
+    strip: Option<PinStrip>,
     /// The bands back at the last look ([`Flattening::arrived`]).
     arrived: usize,
     /// When the card last gave something back: a band, or at first the start.
@@ -2675,6 +2677,7 @@ impl PinWork {
         PinWork {
             what,
             work,
+            strip: None,
             arrived: 0,
             since: Instant::now(),
         }
@@ -2702,12 +2705,24 @@ impl PinWork {
     }
 }
 
+struct PinStrip {
+    original: Arc<Bitmap>,
+    crop: Rect,
+    area: Rect,
+}
+
 /// The picture [`App::fit_large_pin`] scales down.
 enum LargePin {
     /// Flattened with its drawing.
     Flat(Bitmap),
     /// The editor's own copy, with no drawing: read, not taken.
     Original(Arc<Bitmap>),
+    /// A crop alone, or with one band of changed rows.
+    Crop {
+        original: Arc<Bitmap>,
+        bounds: Rect,
+        rows: Option<(Rect, Bitmap)>,
+    },
 }
 
 /// High-frequency pointer messages whose per-packet `App::drain()` is deferred to the end of
@@ -9009,21 +9024,50 @@ impl App {
             self.fit_large_pin(editor, centre, LargePin::Original(src.picture));
             return;
         }
-        // Painted and read back band by band on later turns ([`App::poll_pin_flattens`]),
-        // never all at once on this thread.
-        match snip_render::start_flatten_image(
+        if src.drawing.objects().next().is_none() {
+            self.fit_large_pin(
+                editor,
+                centre,
+                LargePin::Crop {
+                    original: src.picture,
+                    bounds: src.part,
+                    rows: None,
+                },
+            );
+            return;
+        }
+        let mut strip = None;
+        let work = if let Some((area, work)) = snip_render::start_painted_strip(
             renderer,
             &src.picture,
             &src.image,
-            src.drawing,
-            Point { x: 0, y: 0 },
-            &Region::Rect(src.part),
-            None,
+            &src.drawing,
+            src.part,
         ) {
+            strip = Some(PinStrip {
+                original: src.picture,
+                crop: src.part,
+                area,
+            });
+            Ok(work)
+        } else {
+            // Paint and read back band by band on later turns.
+            snip_render::start_flatten_image(
+                renderer,
+                &src.picture,
+                &src.image,
+                src.drawing,
+                Point { x: 0, y: 0 },
+                &Region::Rect(src.part),
+                None,
+            )
+        };
+        match work {
             Ok(mut work) => {
                 work.wake_with(self.mailbox.waker());
-                self.pin_flattens
-                    .push(PinWork::new(PinFlat::Large { editor, centre }, work));
+                let mut pin = PinWork::new(PinFlat::Large { editor, centre }, work);
+                pin.strip = strip;
+                self.pin_flattens.push(pin);
                 self.poll_pin_flattens();
             }
             Err(e) => self.editor_pin_failed(editor, &e),
@@ -9049,6 +9093,25 @@ impl App {
                 let fitted = match picture {
                     LargePin::Flat(b) => fit_bitmap_side(b),
                     LargePin::Original(picture) => fit_bitmap_side_of(&picture),
+                    LargePin::Crop {
+                        original,
+                        bounds,
+                        rows,
+                    } => {
+                        let max = snip_geometry::Size {
+                            w: MAX_BITMAP_SIDE,
+                            h: MAX_BITMAP_SIDE,
+                        };
+                        let strip = rows.as_ref().map(|(area, pixels)| (*area, pixels));
+                        let fitted =
+                            snip_render::thumbnail_with_strip(&original, bounds, strip, max);
+                        info!(
+                            w = fitted.size.w,
+                            h = fitted.size.h,
+                            "pin: clipboard picture scaled down to fit the graphics card"
+                        );
+                        fitted
+                    }
                 };
                 info!(
                     ms = ms_since(started),
@@ -9219,8 +9282,16 @@ impl App {
                     self.encode_pin_png(id, Arc::new(bitmap));
                 }
                 (Ok(Some(bitmap)), PinFlat::Large { editor, centre }) => {
-                    self.pin_flattens.swap_remove(i);
-                    self.fit_large_pin(editor, centre, LargePin::Flat(bitmap));
+                    let pin = self.pin_flattens.swap_remove(i);
+                    let picture = match pin.strip {
+                        Some(strip) => LargePin::Crop {
+                            original: strip.original,
+                            bounds: strip.crop,
+                            rows: Some((strip.area, bitmap)),
+                        },
+                        None => LargePin::Flat(bitmap),
+                    };
+                    self.fit_large_pin(editor, centre, picture);
                 }
                 (Err(e), PinFlat::Png(id)) => {
                     self.pin_flattens.swap_remove(i);

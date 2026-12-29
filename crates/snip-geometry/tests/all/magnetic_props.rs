@@ -414,3 +414,18 @@ proptest! {
         prop_assert!(sy.abs_diff(moving.y) <= reach.unsigned_abs());
     }
 }
+
+#[test]
+fn snap_start_point_subtle_strip_does_not_wrap_near_i32_max() {
+    let p = Point {
+        x: 100,
+        y: i32::MAX - 5,
+    };
+    let _ = snap_start_point(p, 6, 28, &[], |x, y| {
+        assert!(
+            x >= 0 && y > 0,
+            "sampled wrapped coordinate ({x}, {y}) for query {p:?}"
+        );
+        None
+    });
+}

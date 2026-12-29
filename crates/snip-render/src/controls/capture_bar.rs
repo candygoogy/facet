@@ -242,6 +242,7 @@ pub fn menu_keys(id: ControlId) -> &'static [&'static str] {
         ControlId::MenuCopy
         | ControlId::CaptionCommand(CaptionCommand::Copy)
         | ControlId::TextMenu(TextMenuItem::CopyText) => &["Ctrl", "C"],
+        ControlId::MenuCopyPngFile => &["Ctrl", "Shift", "C"],
         ControlId::MenuSaveAs => &["Ctrl", "S"],
         ControlId::MenuUndo | ControlId::CaptionCommand(CaptionCommand::Undo) => &["Ctrl", "Z"],
         ControlId::MenuRedo | ControlId::CaptionCommand(CaptionCommand::Redo) => &["Ctrl", "Y"],

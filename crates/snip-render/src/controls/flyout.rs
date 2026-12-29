@@ -532,9 +532,9 @@ pub fn flyout(
             // The menus with keys are wider, so each label keeps its room before them.
             let w = px(match kind {
                 FlyoutKind::More { .. } => menu::MORE_WIDTH,
-                FlyoutKind::Context { .. }
-                | FlyoutKind::CaptionMenu { .. }
-                | FlyoutKind::TextMenu(_) => menu::CONTEXT_WIDTH,
+                // Copy as PNG file has three keys, as in the tray.
+                FlyoutKind::Context { .. } => menu::COMMAND_WIDTH,
+                FlyoutKind::CaptionMenu { .. } | FlyoutKind::TextMenu(_) => menu::CONTEXT_WIDTH,
                 _ => MENU_WIDTH,
             });
             let mut y = px(MENU_PAD);
@@ -1648,7 +1648,7 @@ impl FlyoutPainting<'_> {
         };
         glyph(p, c.icon, icon_r, &icon, ink);
         let label = RectF {
-            left: r.left + self.px(40.0),
+            left: r.left + self.px(menu::LABEL),
             ..r
         };
         p.text(
@@ -1670,4 +1670,54 @@ impl FlyoutPainting<'_> {
         }
         self.focus_ring(p, c, radius);
     }
+}
+
+#[test]
+fn copy_as_png_has_room_for_its_label_and_three_keys_at_every_scale() {
+    use super::paint::keycap_width;
+    use crate::{Backend, Renderer};
+
+    let renderer = Renderer::new(Backend::Software).unwrap();
+    let mut target = renderer
+        .offscreen(snip_geometry::Size { w: 1, h: 1 })
+        .unwrap();
+    let mut painter = target.begin().unwrap();
+    let kind = FlyoutKind::Context {
+        delete: true,
+        undo: true,
+        redo: true,
+    };
+    let style = snip_draw::default_style();
+    for scale in 100..=500 {
+        let px = |dip| dip_to_px(dip, scale) as f32;
+        let f = flyout(kind, Rect::default(), sized(4096, 4096), scale, &style);
+        let row = f
+            .controls
+            .iter()
+            .find(|c| c.id == ControlId::MenuCopyPngFile)
+            .unwrap();
+        let label = TextStyle {
+            family: UI_FONT,
+            size: px(14.0),
+            weight: 400,
+            align: TextAlign::Start,
+        };
+        let text_end =
+            row.rect.left as f32 + px(menu::LABEL) + painter.text_width(row.tooltip, &label).ceil();
+        let keys = menu_keys(row.id);
+        assert_eq!(keys, ["Ctrl", "Shift", "C"]);
+        let caps: f32 = keys
+            .iter()
+            .map(|k| keycap_width(&mut painter, k, &keycap::SMALL, scale))
+            .sum();
+        let end = row.rect.right as f32 - px(menu::RIGHT);
+        let start = end - caps - 2.0 * px(keycap::GAP);
+        assert!(
+            start - text_end >= px(menu::RIGHT),
+            "{scale}%: text ends at {text_end}, keys start at {start}"
+        );
+        assert!(end < row.rect.right as f32 && row.rect.right < f.rect.right);
+        assert!(px(keycap::SMALL.height) < row.rect.height() as f32);
+    }
+    painter.finish().unwrap();
 }

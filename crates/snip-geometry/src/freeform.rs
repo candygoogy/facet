@@ -215,7 +215,11 @@ impl ClosedPath {
             // testing every pixel individually.
             let mut run = |lo: i32, hi: i32| {
                 if lo < hi {
-                    f(row, (lo - b.left) as usize, (hi - b.left) as usize);
+                    f(
+                        row,
+                        lo.abs_diff(b.left) as usize,
+                        hi.abs_diff(b.left) as usize,
+                    );
                 }
             };
             let n = crossings.len();

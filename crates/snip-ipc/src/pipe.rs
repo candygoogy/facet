@@ -74,7 +74,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{HRESULT, HSTRING, PCWSTR, PWSTR};
 
-use crate::frame::{EncodedFrame, encode_message_small, read_frame_small};
+use crate::frame::{EncodedFrame, read_frame_small, try_encode_message_small};
 use crate::{CoreProtocol, IpcError, Protocol, Reply, Request};
 
 /// How long a client has to send its whole request after connecting. The server also gives
@@ -704,11 +704,12 @@ fn send_command_from(
     timeout_ms: u32,
     before: impl FnOnce(u32),
 ) -> Result<Reply, IpcError> {
+    let encoded = try_encode_message_small(r)?;
     let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
     let lowest = snip_names::command_level(me.integrity);
     let (conn, server, level) = connect(me, name, deadline, lowest)?;
     before(server);
-    let reply = exchange::<CoreProtocol>(&conn, r, deadline)?;
+    let reply = exchange::<CoreProtocol>(&conn, &encoded, deadline)?;
     Ok(if level >= me.integrity {
         reply
     } else {
@@ -727,20 +728,20 @@ fn send_with_as<P: Protocol>(
     timeout_ms: u32,
     before: impl FnOnce(u32),
 ) -> Result<P::Reply, IpcError> {
+    let encoded = try_encode_message_small(r)?;
     let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
     let me = Identity::current()?;
     let (conn, server, _) = connect(me, name, deadline, me.integrity)?;
     before(server);
-    exchange::<P>(&conn, r, deadline)
+    exchange::<P>(&conn, &encoded, deadline)
 }
 
-/// Sends `r` on the connection `conn` and reads its reply, until `deadline`.
+/// Sends `encoded` on the connection `conn` and reads its reply, until `deadline`.
 fn exchange<P: Protocol>(
     conn: &Conn,
-    r: &P::Request,
+    encoded: &EncodedFrame,
     deadline: Instant,
 ) -> Result<P::Reply, IpcError> {
-    let encoded = encode_message_small(r);
     conn.write_all(encoded.as_slice(), deadline, None)?;
     let mut reader = Reader {
         conn,
@@ -1215,7 +1216,10 @@ impl Server {
                 Ok(request) => {
                     let probe = || pipe.try_clone().ok().map(Client);
                     match std::panic::catch_unwind(AssertUnwindSafe(|| handle(request, &probe))) {
-                        Ok(reply) => Served::Reply(encode_message_small(&reply)),
+                        Ok(reply) => match try_encode_message_small(&reply) {
+                            Ok(frame) => Served::Reply(frame),
+                            Err(e) => Served::Refused(e),
+                        },
                         Err(_) => Served::Panicked,
                     }
                 }

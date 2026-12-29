@@ -243,9 +243,9 @@ pub fn add_part(parts: &mut Vec<Rect>, r: Rect, cap: usize) {
     }
     parts.retain(|p| r.intersect(p) != Some(*p));
     parts.push(r);
-    let area = |a: &Rect| u64::from(a.width()) * u64::from(a.height());
+    let area = |a: &Rect| u128::from(a.width()) * u128::from(a.height());
     while parts.len() > cap.max(1) {
-        let mut best = (u64::MAX, 0, 1);
+        let mut best = (u128::MAX, 0, 1);
         for i in 0..parts.len() {
             for j in i + 1..parts.len() {
                 let joined = area(&parts[i].union(&parts[j]));

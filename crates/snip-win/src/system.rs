@@ -884,6 +884,13 @@ fn monitors_uncached() -> Result<Layout, WinError> {
                 .any(|(name, on)| *on && name.eq_ignore_ascii_case(&device)),
         });
     }
+    layout_of(list)
+}
+
+/// The layout of the monitors Windows listed. One without an area, as Windows can report
+/// while screens change, is left out so the others stay usable.
+fn layout_of(mut list: Vec<Monitor>) -> Result<Layout, WinError> {
+    list.retain(|m| !m.bounds.is_empty());
     Layout::new(list).map_err(|_| WinError::failed("monitors: Windows reported an invalid layout"))
 }
 
@@ -3244,6 +3251,24 @@ pub(crate) fn run_message_loop() {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_monitor_without_an_area_does_not_cost_the_others() {
+        let monitor = |id, right| Monitor {
+            id: MonitorId(id),
+            bounds: Rect {
+                left: 0,
+                top: 0,
+                right,
+                bottom: 1080,
+            },
+            scale_percent: 100,
+            hdr: false,
+        };
+        let layout = layout_of(vec![monitor(1, 0), monitor(2, 1920)]).expect("the real monitor");
+        assert_eq!(layout.monitors(), [monitor(2, 1920)]);
+        assert!(layout_of(vec![monitor(1, 0)]).is_err());
+    }
 
     /// The words follow the user's own formats and time zone, so only what every one of them
     /// shares is certain: a day on, the date is another and the hour the same.
