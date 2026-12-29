@@ -598,11 +598,11 @@ impl SharedOutput {
     }
 }
 
-/// The answers to this window's copies and scans, filled on the clipboard's and the
-/// recognition thread; the window reads them at its next message.
+/// The workers leave copy, recognition and save results here for the
+/// editor to read at its next message.
 #[derive(Default)]
 struct Answers {
-    /// Set by worker threads before posting `WM_EDITOR_WAKE`, avoiding two mutex locks on
+    /// Set by worker threads before posting `WM_EDITOR_WAKE`, avoiding mutex locks on
     /// every Win32 message (1-8 kHz `WM_MOUSEMOVE` / `WM_SETCURSOR`) when idle.
     pending: AtomicBool,
     /// The ticket of a manual copy (None for automatic) and its result.
@@ -3633,7 +3633,7 @@ impl State {
             }
             EditorKey::Copy => {
                 self.finish_drag();
-                self.copy(true);
+                self.copy_by_hand(false);
             }
             EditorKey::SelectAll => {
                 if self.markup.scan_text_on() {
@@ -4530,20 +4530,7 @@ impl State {
         if self.acrylic
             && let Some(area) = self.picker_scene_area_of(&bar)
         {
-            match self.scene_under(area) {
-                Ok(target) => {
-                    self.picker_scene = Some(FlyoutScene {
-                        target,
-                        origin: Point {
-                            x: area.left,
-                            y: area.top,
-                        },
-                        key: self.canvas_key(area),
-                        seen: self.under.len(),
-                    });
-                }
-                Err(e) => warn!("editor: cannot paint under the colour picker's bar: {e}"),
-            }
+            self.paint_picker_scene(area);
         }
         let scene = self
             .picker_scene
@@ -4948,16 +4935,6 @@ impl State {
         }
     }
 
-    fn copy(&mut self, by_hand: bool) {
-        if by_hand {
-            self.copy_by_hand(false);
-        } else {
-            // The frame first: the edit shows before the copy takes the thread.
-            self.schedule();
-            self.start_auto_copy();
-        }
-    }
-
     /// Both manual commands commit the same flattened crop. Cancel a pending
     /// automatic copy before taking the ticket, even if flattening takes time.
     fn copy_by_hand(&mut self, as_file: bool) {
@@ -5035,7 +5012,7 @@ impl State {
     /// card is dropped meanwhile: the held one has a newer picture.
     fn auto_copy_soon(&mut self) {
         if self.copy_hold.is_zero() {
-            self.copy(false);
+            self.start_auto_copy();
             return;
         }
         self.drop_copy_back();
@@ -5066,7 +5043,7 @@ impl State {
             return;
         }
         self.auto.held_copy_starts();
-        self.copy(false);
+        self.start_auto_copy();
     }
 
     /// Drops the held automatic copy and its timer; whether one was held.
@@ -5092,7 +5069,7 @@ impl State {
         }
         self.auto.held_copy_starts();
         match self.take_saved_copy().or_else(|| self.output_pixels()) {
-            Some(b) => self.send_copy(b, self.auto_ticket, false),
+            Some(b) => self.send_auto_copy(b),
             None => {
                 self.auto.not_copied();
                 warn!("editor: the last edits not copied: the picture could not be flattened");
@@ -5105,8 +5082,10 @@ impl State {
     /// for it and dropped once its pixels are delivered (a 4K one holds ~33 MB). A copy
     /// still on its way is replaced, in its texture: it never comes.
     fn start_auto_copy(&mut self) {
+        // The frame first: the edit shows before the copy takes the thread.
+        self.schedule();
         if let Some(b) = self.take_saved_copy() {
-            self.send_copy(b, self.auto_ticket, false);
+            self.send_auto_copy(b);
             return;
         }
         let original = self.image.is_some() && uses_original_pixels(&self.markup.doc);
@@ -5115,7 +5094,7 @@ impl State {
         if original {
             // Undo can remove the last edit while its read-back is still pending.
             self.drop_copy_back();
-            self.send_copy(Arc::clone(&self.picture), self.auto_ticket, false);
+            self.send_auto_copy(Arc::clone(&self.picture));
             return;
         }
         let keep = self.copy_back.take().and_then(|(_, f)| f.into_kept());
@@ -5212,7 +5191,7 @@ impl State {
         let b = Arc::new(b);
         self.shared_output.remember(*revision, &b);
         self.drop_copy_back();
-        self.send_copy(b, self.auto_ticket, false);
+        self.send_auto_copy(b);
     }
 
     /// Drops the automatic copy on its way back from the graphics card, with its staging
@@ -5226,10 +5205,10 @@ impl State {
         true
     }
 
-    /// Hands the flattened picture `b`, its copy asked for at `ticket`, to the clipboard's
-    /// thread, whose answer comes back through [`Answers::list`].
-    fn send_copy(&mut self, b: Arc<Bitmap>, ticket: ClipTicket, by_hand: bool) {
-        (self.copy_image)(b, ticket, self.copy_reply(by_hand.then_some(ticket)));
+    /// Deliver this edit with the ticket from when it was made. An automatic
+    /// reply releases the next copy without showing a manual confirmation.
+    fn send_auto_copy(&self, b: Arc<Bitmap>) {
+        (self.copy_image)(b, self.auto_ticket, self.copy_reply(None));
     }
 
     fn copy_reply(&self, manual: Option<ClipTicket>) -> crate::app::CopyDone {
@@ -5259,17 +5238,7 @@ impl State {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(done);
-            answers.pending.store(true, Ordering::Release);
-            // SAFETY: posting to a window handle is safe from any thread; a window gone
-            // meanwhile only makes the call fail.
-            let _ = unsafe {
-                PostMessageW(
-                    Some(HWND(hwnd as *mut core::ffi::c_void)),
-                    WM_EDITOR_WAKE,
-                    WPARAM(0),
-                    LPARAM(0),
-                )
-            };
+            answers.wake(hwnd);
         })
     }
 
@@ -5504,7 +5473,7 @@ impl State {
         {
             if self.drop_copy_back() {
                 // The hold already ended. No reason to wait for the same pixels twice.
-                self.send_copy(Arc::clone(b), self.auto_ticket, false);
+                self.send_auto_copy(Arc::clone(b));
             } else if self.copy_due || self.auto.wanted() {
                 self.saved_copy = Some((drawing, Arc::clone(b)));
             }
@@ -5545,17 +5514,8 @@ impl State {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push((drawing, outcome));
-                answers.pending.store(true, Ordering::Release);
-                // SAFETY: posting to a window handle is safe from any thread; a window gone
-                // meanwhile only makes the call fail (the file is written all the same).
-                let _ = unsafe {
-                    PostMessageW(
-                        Some(HWND(hwnd as *mut core::ffi::c_void)),
-                        WM_EDITOR_WAKE,
-                        WPARAM(0),
-                        LPARAM(0),
-                    )
-                };
+                // The file is written even if the window closed in the meantime.
+                answers.wake(hwnd);
             };
             match std::thread::Builder::new()
                 .name("snip-editor-save".into())
@@ -5737,9 +5697,11 @@ impl State {
         }
     }
 
-    /// Queues an off-thread foreground acquisition over `expected_foreground` so the UI
-    /// thread never attaches to a full-screen game's input queue.
-    fn queue_foreground_on_helper(&mut self, expected_foreground: isize, before: String) -> bool {
+    /// Initial requests and retries each need a fresh token and generation.
+    fn submit_foreground_request(
+        &mut self,
+        expected_foreground: isize,
+    ) -> Option<(usize, ForegroundReplySlot)> {
         self.foreground_gen = self.foreground_gen.wrapping_add(1).max(1);
         let generation = self.foreground_gen;
         let token = self.foreground_gate.next_token();
@@ -5757,9 +5719,18 @@ impl State {
         if !(self.fg_hooks.take_foreground_on_helper)(req) {
             self.recycle_reply(reply);
             self.foreground_gate.cancel();
+            return None;
+        }
+        Some((generation, reply))
+    }
+
+    /// Queues an off-thread foreground acquisition over `expected_foreground` so the UI
+    /// thread never attaches to a full-screen game's input queue.
+    fn queue_foreground_on_helper(&mut self, expected_foreground: isize, before: String) -> bool {
+        let Some((generation, reply)) = self.submit_foreground_request(expected_foreground) else {
             self.foreground_pending = None;
             return false;
-        }
+        };
         self.foreground_pending = Some(EditorForegroundPending {
             generation,
             expected_foreground,
@@ -5843,34 +5814,17 @@ impl State {
         if p.attempts < EDITOR_FOREGROUND_RETRIES
             && p.expected_foreground != 0
             && current == p.expected_foreground
+            && let Some((generation, reply)) = self.submit_foreground_request(p.expected_foreground)
         {
-            self.foreground_gen = self.foreground_gen.wrapping_add(1).max(1);
-            let next_gen = self.foreground_gen;
-            let token = self.foreground_gate.next_token();
-            let reply = self.take_or_alloc_reply();
-            let req = ForegroundRequest {
-                hwnd: self.hwnd.0 as isize,
-                msg: WM_EDITOR_FOREGROUND_DONE,
-                wparam: next_gen,
+            self.foreground_pending = Some(EditorForegroundPending {
+                generation,
                 expected_foreground: p.expected_foreground,
-                token,
-                reply: reply.clone(),
-                restore_revoke: None,
-                over_game: true,
-            };
-            if (self.fg_hooks.take_foreground_on_helper)(req) {
-                self.foreground_pending = Some(EditorForegroundPending {
-                    generation: next_gen,
-                    expected_foreground: p.expected_foreground,
-                    before: p.before,
-                    since: p.since,
-                    attempts: p.attempts + 1,
-                    reply,
-                });
-                return;
-            }
-            self.recycle_reply(reply);
-            self.foreground_gate.cancel();
+                before: p.before,
+                since: p.since,
+                attempts: p.attempts + 1,
+                reply,
+            });
+            return;
         }
         warn!(
             waited_ms,
@@ -6272,6 +6226,10 @@ impl State {
         let Some(area) = area else {
             return;
         };
+        self.paint_picker_scene(area);
+    }
+
+    fn paint_picker_scene(&mut self, area: Rect) {
         match self.scene_under(area) {
             Ok(target) => {
                 self.picker_scene = Some(FlyoutScene {
@@ -8692,7 +8650,7 @@ mod tests {
         );
         // The picture could not be made: nothing reaches the clipboard, the same message.
         e.state.borrow_mut().fail_flatten = true;
-        e.state.borrow_mut().copy(true);
+        e.state.borrow_mut().copy_by_hand(false);
         assert_eq!(
             e.toast().as_deref(),
             Some("Couldn\u{2019}t copy that image")
@@ -9177,7 +9135,7 @@ mod tests {
     fn an_automatic_copy_without_its_picture_says_something_went_wrong() {
         let e = plain_editor(None, true);
         e.state.borrow_mut().fail_flatten = true;
-        e.state.borrow_mut().copy(false);
+        e.state.borrow_mut().start_auto_copy();
         assert_eq!(e.toast().as_deref(), Some("Something went wrong"));
         assert_eq!(toast_kind(&e), Some(ToastKind::Problem));
     }
@@ -10239,7 +10197,7 @@ mod tests {
             {
                 let mut s = e.state.borrow_mut();
                 s.copy_image = |_, _, done| PICTURE.with_borrow_mut(|p| *p = Some(done));
-                s.copy(true);
+                s.copy_by_hand(false);
                 s.markup.set_scan_text(true);
                 s.copy_text = |_, answer| answer(true);
                 // The clipboard thread can have answered already, or a PNG

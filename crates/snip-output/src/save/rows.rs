@@ -194,17 +194,8 @@ impl EditedPicture {
     }
 
     fn png<T>(&self, encode: impl Fn(png::ColorType) -> Result<T, Halt>) -> Result<T, Halt> {
-        let last = self.size().h as usize - 1;
-        if [self.row(0), self.row(last)]
-            .iter()
-            .all(|row| row[3] == 255 && row[row.len() - 1] == 255)
-        {
-            match encode(png::ColorType::Rgb) {
-                Err(Halt::NotOpaque) => {}
-                result => return result,
-            }
-        }
-        encode(png::ColorType::Rgba)
+        let size = self.size();
+        crate::encode::png_from_edges(size, self.row(0), self.row(size.h as usize - 1), encode)
     }
 }
 
