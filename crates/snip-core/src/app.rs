@@ -1713,6 +1713,8 @@ struct LastCapture {
     /// Auto-save was on for this capture (not one saved with "Save as"): the preview's
     /// second line says so.
     auto_save: bool,
+    /// An overlay's toast may say "saved" if its write beats the copy.
+    save_toast: bool,
     /// The corner preview may show. False for an instant capture over a full-screen game,
     /// which shows the toast only.
     corner_card: bool,
@@ -1806,10 +1808,20 @@ impl LastCapture {
             saving: false,
             preview_open: false,
             auto_save,
+            save_toast: false,
             corner_card,
             editors_waiting: Vec::new(),
             copied_at: None,
             clip_png: None,
+        }
+    }
+
+    fn display_note(&self) -> PreviewNote {
+        match (self.saving, self.note()) {
+            (true, PreviewNote::None) => PreviewNote::Saving,
+            (true, PreviewNote::CopyFailed) => PreviewNote::SavingAfterCopyFailure,
+            (true, PreviewNote::NewerCopy) => PreviewNote::SavingAfterNewerCopy,
+            (_, note) => note,
         }
     }
 
@@ -2495,6 +2507,8 @@ struct Waiting {
     recovery: recovery::Recoveries,
     /// Failed saves with no card. Never keep a picture just for a toast.
     warnings: std::collections::VecDeque<(u64, Rect)>,
+    /// Quit and update must let a warning finish, even if its first frame is still due.
+    warning_showing: Option<(u64, Rect)>,
     /// Attempt that produced the picture, distinct from its delivery id.
     picture_attempt: Option<u64>,
     /// The toast, for a capture with these bounds, and what it says. Set when the picture
@@ -2508,9 +2522,13 @@ struct Waiting {
 }
 
 impl Waiting {
-    fn warn_unshown_save(&mut self, capture: &LastCapture) {
-        if let Some(area) = capture.warning_area {
-            self.warnings.push_back((capture.id, area));
+    fn warning_pending(&self) -> bool {
+        self.warning_showing.is_some() || !self.warnings.is_empty()
+    }
+
+    fn interrupt_warning(&mut self) {
+        if let Some(warning) = self.warning_showing.take() {
+            self.warnings.push_front(warning);
         }
     }
 
@@ -2654,11 +2672,7 @@ enum CaptureOutput {
     SaveAs,
 }
 
-fn capture_toast(
-    instant: Option<InstantKind>,
-    output: CaptureOutput,
-    plan: &FilePlan,
-) -> ToastSays {
+fn capture_toast(instant: Option<InstantKind>, output: CaptureOutput) -> ToastSays {
     match instant {
         _ if output == CaptureOutput::PngFile => ToastSays::Say(
             snip_render::ToastKind::Done,
@@ -2666,8 +2680,7 @@ fn capture_toast(
         ),
         // An instant copy can finish before its automatic save has even started.
         Some(InstantKind::Window) => ToastSays::WindowCopied,
-        Some(InstantKind::FullScreen) => ToastSays::Copied,
-        None => ToastSays::screenshot(matches!(plan, FilePlan::AutoInto(_))),
+        Some(InstantKind::FullScreen) | None => ToastSays::Copied,
     }
 }
 
@@ -2941,10 +2954,13 @@ fn window_copy_says(hidden: Option<&snip_win::HiddenWindow>) -> ToastSays {
 fn preview_wanted(note: &PreviewNote, screenshots: &Screenshots) -> bool {
     match note {
         PreviewNote::None
+        | PreviewNote::Saving
+        | PreviewNote::SavingAfterNewerCopy
         | PreviewNote::SavedAs
         | PreviewNote::NewerCopy
         | PreviewNote::ClipSaved { warning: None, .. } => screenshots.preview,
         PreviewNote::CopyFailed
+        | PreviewNote::SavingAfterCopyFailure
         | PreviewNote::SaveFailed { .. }
         | PreviewNote::MaybeProtected
         | PreviewNote::HidesItself { .. }
@@ -3158,9 +3174,8 @@ pub struct App {
     /// Pictures pinned from an editor, on their way back from the graphics card for the
     /// pin's PNG ([`App::poll_pin_flattens`]).
     pin_flattens: Vec<PinWork>,
-    /// Pins' "Save as" on the saving thread: each job's number ([`PIN_SAVE`] and a count)
-    /// and where its pin was, for the toast should it fail.
-    pin_saves: Vec<(u64, Rect)>,
+    /// Pin "Save as" keeps the existing PNG even if the pin closes before the reply.
+    pin_saves: Vec<Kept>,
     /// The count of the next pin's "Save as" job.
     next_pin_save: u64,
     /// Core asking the editors with unsaved edits, one after the other, before it quits or
@@ -4557,7 +4572,7 @@ impl App {
                 log_entrance_frames("toast", toast.entrance_frames());
             }
             if !toast.is_open() {
-                self.toast = None;
+                self.toast_ended();
             }
         }
         if let Some(menu) = &self.tray_menu {
@@ -4577,6 +4592,11 @@ impl App {
         }
         self.drain();
         true
+    }
+
+    fn toast_ended(&mut self) {
+        self.toast = None;
+        self.waiting.warning_showing = None;
     }
 
     /// Handles every message and event already waiting, without blocking. `false` on
@@ -4614,7 +4634,10 @@ impl App {
         if next.is_some() || busy || held {
             return next;
         }
-        if !self.waiting.warnings.is_empty() && self.toast.is_none() {
+        if !self.waiting.warnings.is_empty()
+            && self.waiting.warning_showing.is_none()
+            && self.toast.is_none()
+        {
             return Some(Show::SaveWarning);
         }
         self.next_recovery()
@@ -4665,7 +4688,7 @@ impl App {
             Some(Show::NotifyFailure(id)) => self.notify_failure(id),
             Some(Show::Failure(id)) => self.show_failure(id),
             Some(Show::SaveWarning) => {
-                if let Some((_, area)) = self.waiting.warnings.pop_front() {
+                if let Some((id, area)) = self.waiting.warnings.pop_front() {
                     self.show_toast(
                         area,
                         ToastSays::Say(
@@ -4673,6 +4696,10 @@ impl App {
                             crate::editor_window::SAVE_FAILED,
                         ),
                     );
+                    let shown = self.toast.is_some();
+                    #[cfg(test)]
+                    let shown = shown || self.test_cards.is_some();
+                    self.waiting.warning_showing = shown.then_some((id, area));
                 }
             }
             None => self.stage_toast(),
@@ -5422,7 +5449,7 @@ impl App {
             || self.reading.is_some()
             || self.stage.holds_windows()
             || !self.waiting.earlier.is_empty()
-            || !self.waiting.warnings.is_empty()
+            || self.waiting.warning_pending()
             || !self.waiting.recovery.pending.is_empty()
             || self
                 .last
@@ -5525,7 +5552,10 @@ impl App {
                     if !ready && self.editors.len() == before {
                         return;
                     }
-                    round = self.unsaved_round.take().unwrap();
+                    let Some(resumed) = self.unsaved_round.take() else {
+                        return;
+                    };
+                    round = resumed;
                     if ready {
                         break;
                     }
@@ -5645,6 +5675,7 @@ impl App {
                         | CloseReason::SessionDisconnected
                 ) {
                     self.waiting.recovery.pause(reason);
+                    self.waiting.interrupt_warning();
                 }
                 if self.waiting.recovery.card_open() {
                     self.preview = Preview::rest(self.take_preview());
@@ -5995,6 +6026,9 @@ impl App {
             return;
         }
         info!(?locked, "session");
+        if locked == Some(true) {
+            self.waiting.interrupt_warning();
+        }
         if locked == Some(true) && self.waiting.recovery.card_open() {
             self.preview = Preview::rest(self.take_preview());
         }
@@ -6618,6 +6652,7 @@ impl App {
                 );
                 return;
             }
+            self.waiting.interrupt_warning();
             self.toast = None;
             info!("capture: full-screen game in front; starting quiet recording at once");
             let options = RecordOptions {
@@ -6893,6 +6928,7 @@ impl App {
         if self.toast.is_some() || self.preview.as_ref().is_some_and(Preview::is_open) {
             let started = Instant::now();
             let owners = overlay.windows_for(frozen.layout());
+            self.waiting.interrupt_warning();
             let toast = self.toast.as_mut().map(|t| t.cover(&owners)).is_some();
             // cover ends the window like a close click, but the user did not
             // dismiss a failed save. Invalidate this turn before its callback.
@@ -7819,7 +7855,7 @@ impl App {
         let auto_save = matches!(plan, FilePlan::AutoInto(_) | FilePlan::Cannot(_));
         // The toast shows once the copy has answered, over the overlay's exit fade if it
         // still runs (`show_waiting`); `on_copied` drops it if it is not wanted.
-        let toast = capture_toast(r.instant, r.output, &plan);
+        let toast = capture_toast(r.instant, r.output);
         self.waiting.toast = Some((r.bounds, toast));
         // The reply can already be in the queue after the exit work. Prepare the hidden
         // toast before draining it, as show_waiting does while a later reply is on its way.
@@ -7836,6 +7872,7 @@ impl App {
         let format = self.settings.screenshots.format;
         let mut last = LastCapture::new(id, Arc::clone(&bitmap), black, auto_save, r.corner_card);
         last.warning_area = Some(r.bounds);
+        last.save_toast = r.instant.is_none() && auto_save;
         // A saved PNG file stands for the kept capture: the clipboard's PNG (4 to 10 MB at
         // 4K) is held only when no such file is coming.
         let png_file = matches!(plan, FilePlan::AutoInto(_)) && format == ImageFormat::Png;
@@ -7865,9 +7902,6 @@ impl App {
                 }
             }
         }
-        if answered.is_some() && self.closed.iter().any(|c| c.id == id) {
-            self.waiting.toast = self.closed_done(id);
-        }
         // Once the copy and any auto-save are under way, so neither waits for window enumeration.
         // Skip when the overlay's background monitor scan already confirmed no capture-hiding
         // windows on the desktop.
@@ -7883,6 +7917,9 @@ impl App {
             }
         }
         self.show_preview();
+        if answered.is_some() && self.closed.iter().any(|c| c.id == id) {
+            self.waiting.toast = self.closed_done(id);
+        }
         self.forget_finished_capture();
     }
 
@@ -8013,14 +8050,10 @@ impl App {
             None => closed_says(copy, c.saved),
         };
         let area = c.area;
-        if says.is_some() && !c.saved {
-            // The close status is the one toast for this capture. The save
-            // may already have queued a warning or its card may still be due.
-            self.waiting.warnings.retain(|(id, _)| *id != capture);
-            if let Some(last) = self.capture_mut(capture) {
-                last.warning_area = None;
-            }
-        }
+        // A copy-only close message must not replace the only warning that
+        // this write failed. The warning can wait through a lock or another toast.
+        let warning = self.waiting.warnings.iter().any(|(id, _)| *id == capture);
+        let says = says.filter(|_| !(warning && copy == CopyEnd::Copied));
         self.closed.remove(i);
         // As for every capture, its "copied" shows only with `copied_toast` on.
         says.filter(|s| *s != ToastSays::Copied || self.settings.screenshots.copied_toast)
@@ -8099,6 +8132,7 @@ impl App {
     fn queue_save(&mut self, capture: u64, target: SaveTarget, format: ImageFormat) {
         let picture = if let Some(f) = self.waiting.recovery.get_mut(capture) {
             f.offer = Offer::Saving;
+            f.auto_save = false;
             SavePicture::notification(&f.source, format)
         } else if let Some(last) = self.capture_mut(capture) {
             SavePicture::Encode(Arc::clone(&last.bitmap), format)
@@ -8124,6 +8158,10 @@ impl App {
                     Some((SaveFailure::Other, "the saving thread cannot start".into()));
             }
         } else if !sent && let Some(f) = self.waiting.recovery.get_mut(capture) {
+            f.note = PreviewNote::SaveFailed {
+                kind: SaveFailure::Other,
+                reason: "the saving thread cannot start".into(),
+            };
             f.offer = Offer::Waiting;
         }
     }
@@ -8136,7 +8174,16 @@ impl App {
         self.saver.as_ref().is_some_and(|s| s.queue(job))
     }
 
+    fn tell_editors_saved(&self, waiting: &[isize], path: &Path) {
+        for e in self.editors.iter().filter(|e| waiting.contains(&e.hwnd())) {
+            e.file_saved(path.to_owned());
+        }
+    }
+
     fn on_saved(&mut self, capture: u64, outcome: SaveOutcome) {
+        if self.retry_answer(capture, &outcome) {
+            return;
+        }
         if capture & PIN_SAVE != 0 {
             self.on_pin_saved(capture, outcome);
             return;
@@ -8144,14 +8191,16 @@ impl App {
         if let Some(c) = self.closed.iter_mut().find(|c| c.id == capture) {
             (c.saving, c.saved) = (false, matches!(outcome, SaveOutcome::Saved(_)));
         }
+        self.capture_saved(capture, outcome);
+        // A close status can still be due after the last preview has gone.
         if let Some((area, says)) = self.closed_done(capture) {
             self.show_toast(area, says);
         }
+    }
+
+    fn capture_saved(&mut self, capture: u64, outcome: SaveOutcome) {
         if let (SaveOutcome::Saved(path), Some(kept)) = (&outcome, self.kept.get_mut(capture)) {
             kept.saved = Some(path.clone());
-        }
-        if self.retry_answer(capture, &outcome) {
-            return;
         }
         let Some(last) = self.capture_mut(capture) else {
             return;
@@ -8164,12 +8213,16 @@ impl App {
                 last.save_failed = None;
                 // Editors opened from the card while this save ran take the file's name.
                 let waiting = std::mem::take(&mut last.editors_waiting);
-                for e in self.editors.iter().filter(|e| waiting.contains(&e.hwnd())) {
-                    e.file_saved(path.clone());
+                if last.save_toast
+                    && matches!(self.stage, Stage::Copying(id) | Stage::Answered(id, _) if id == capture)
+                    && let Some((_, says @ ToastSays::Copied)) = &mut self.waiting.toast
+                {
+                    *says = ToastSays::CopiedAndSaved;
                 }
+                self.tell_editors_saved(&waiting, &path);
                 // A lock can keep an unwanted preview waiting indefinitely.
                 // Until the clipboard answers it could still need an error card.
-                if self.locked == Some(true)
+                if (self.locked == Some(true) || self.waiting.recovery.paused())
                     && self.waiting.card
                     && !matches!(self.stage, Stage::Copying(id) if id == capture)
                     && let Some(last) = self.last.as_ref().filter(|l| l.id == capture)
@@ -8198,12 +8251,7 @@ impl App {
     /// the overlay drops the card before this (`on_read`, `withhold`), one still leaving
     /// over the overlay once its leave ends.
     fn show_preview(&mut self) {
-        if self
-            .last
-            .as_ref()
-            .is_some_and(|last| last.save_failed.is_some())
-        {
-            let last = self.last.take().unwrap();
+        if let Some(last) = self.last.take_if(|last| last.save_failed.is_some()) {
             self.waiting.card = false;
             if last.preview_open {
                 self.preview = Preview::rest(self.take_preview());
@@ -8258,7 +8306,7 @@ impl App {
             self.preview = Preview::rest(old);
             return false;
         };
-        let note = last.note();
+        let note = last.display_note();
         if !last.corner_card || !preview_wanted(&note, &self.settings.screenshots) {
             last.preview_open = false;
             self.preview = Preview::rest(old);
@@ -8324,7 +8372,7 @@ impl App {
             return false;
         };
         last.preview_open = false;
-        let note = last.note();
+        let note = last.display_note();
         if !preview_wanted(&note, &self.settings.screenshots) {
             return false;
         }
@@ -8393,11 +8441,16 @@ impl App {
         });
         match n.note {
             PreviewNote::SaveFailed { .. } => return,
-            PreviewNote::CopyFailed => last.copy = CopyEnd::Failed,
-            PreviewNote::NewerCopy => last.copy = CopyEnd::Newer,
+            PreviewNote::CopyFailed | PreviewNote::SavingAfterCopyFailure => {
+                last.copy = CopyEnd::Failed
+            }
+            PreviewNote::NewerCopy | PreviewNote::SavingAfterNewerCopy => {
+                last.copy = CopyEnd::Newer
+            }
             PreviewNote::MaybeProtected => last.black = true,
             note @ PreviewNote::HidesItself { .. } => last.hidden = Some(note),
             PreviewNote::None
+            | PreviewNote::Saving
             | PreviewNote::SavedAs
             | PreviewNote::ClipSaved { .. }
             | PreviewNote::ClipMessage { .. } => {}
@@ -8450,7 +8503,7 @@ impl App {
             Click::Clip | Click::Folder | Click::CopyFile => return,
         };
         info!(capture, ?action, "notification: clicked");
-        if self.last.as_ref().is_some_and(|l| l.id == capture) {
+        if self.capture_mut(capture).is_some() {
             self.on_preview(capture, action);
             return;
         }
@@ -8514,6 +8567,7 @@ impl App {
         if let ToastSays::Say(_, line) = says {
             self.toasts_said.push(line);
         }
+        self.waiting.interrupt_warning();
         let old = self.toast.take();
         let Some(overlay) = self.overlay.as_mut() else {
             return;
@@ -8662,13 +8716,13 @@ impl App {
         match action {
             PreviewAction::Dismissed | PreviewAction::Folder | PreviewAction::Copy => {}
             PreviewAction::Open => {
-                let from = from.unwrap();
+                let Some(from) = from else { return };
                 // The card shows on the primary monitor's work area: the editor opens there.
                 match self.open_editor(from.picture, from.file, None) {
                     Ok(()) => {
                         let hwnd = self.editors.last().map(Editor::hwnd);
                         if let (true, Some(hwnd)) = (from.file_coming, hwnd)
-                            && let Some(last) = self.last.as_mut().filter(|l| l.id == capture)
+                            && let Some(last) = self.capture_mut(capture)
                         {
                             last.editors_waiting.push(hwnd);
                         }
@@ -9370,7 +9424,8 @@ impl App {
     fn save_pin_to(&mut self, png: Arc<Vec<u8>>, path: PathBuf, format: ImageFormat, area: Rect) {
         let capture = PIN_SAVE | self.next_pin_save;
         self.next_pin_save += 1;
-        self.pin_saves.push((capture, area));
+        self.pin_saves
+            .push(Kept::pin(capture, Arc::clone(&png), area));
         let sent = self.send_save(SaveJob {
             capture,
             picture: SavePicture::Pin(png, format),
@@ -9390,29 +9445,26 @@ impl App {
         }
     }
 
-    /// Pin "Save as" job `capture` ended: a failure says so in the toast, over where its pin
-    /// was ("Couldn't save that image.", the editor's words).
     fn on_pin_saved(&mut self, capture: u64, outcome: SaveOutcome) {
-        let area = self
-            .pin_saves
-            .iter()
-            .position(|(c, _)| *c == capture)
-            .map(|i| self.pin_saves.swap_remove(i).1);
+        let Some(i) = self.pin_saves.iter().position(|pin| pin.id == capture) else {
+            return;
+        };
+        let source = self.pin_saves.swap_remove(i);
         match outcome {
             SaveOutcome::Saved(_) => info!("pin: saved"),
-            SaveOutcome::NeedsOtherFolder { stage, .. } => {
-                if stage == snip_output::SaveStage::Queue {
-                    warn!(capture, ?stage, "pin: not saved");
-                }
-                if let Some(area) = area {
-                    self.show_toast(
-                        area,
-                        ToastSays::Say(
-                            snip_render::ToastKind::Problem,
-                            crate::editor_window::SAVE_FAILED,
-                        ),
-                    );
-                }
+            SaveOutcome::NeedsOtherFolder {
+                reason,
+                kind,
+                stage,
+                ..
+            } => {
+                warn!(capture, ?stage, "pin: not saved");
+                self.recover_source(
+                    source,
+                    PreviewNote::SaveFailed { reason, kind },
+                    false,
+                    Vec::new(),
+                );
             }
         }
     }
@@ -10318,6 +10370,7 @@ impl App {
     /// Keys never come this way, so their path waits for no composition.
     fn clear_for_menu_capture(&mut self) {
         self.tray_menu = None;
+        self.waiting.interrupt_warning();
         self.toast = None;
         self.waiting.toast = None;
         // SAFETY: plain call. On failure the freeze may only show the menu's last frame.
@@ -17213,11 +17266,11 @@ enabled = false
 
     #[test]
     fn instant_copy_does_not_claim_a_planned_save_has_finished() {
-        let plan = FilePlan::AutoInto(PathBuf::from("shots"));
+        assert_eq!(capture_toast(None, CaptureOutput::Image), ToastSays::Copied);
         assert_eq!(
             [
-                capture_toast(Some(InstantKind::Window), CaptureOutput::Image, &plan),
-                capture_toast(Some(InstantKind::FullScreen), CaptureOutput::Image, &plan),
+                capture_toast(Some(InstantKind::Window), CaptureOutput::Image),
+                capture_toast(Some(InstantKind::FullScreen), CaptureOutput::Image),
             ],
             [ToastSays::WindowCopied, ToastSays::Copied]
         );
@@ -17427,7 +17480,7 @@ enabled = false
         p.app.settings.screenshots.notification = Notification::Card;
         p.app.settings.screenshots.preview = true;
         p.copy(2);
-        assert_eq!(p.cards.try_recv().unwrap(), (2, PreviewNote::None));
+        assert_eq!(p.cards.try_recv().unwrap(), (2, PreviewNote::Saving));
         p.app.on_saved(1, disk_full());
         p.app.on_saved(2, SaveOutcome::Saved(p.dir.join("two.png")));
         p.expect_no_more();
@@ -17519,7 +17572,12 @@ enabled = false
                         .on_copied(1, Ok(()), Instant::now(), Default::default());
                 }
                 p.app.show_waiting();
-                assert_eq!(p.app.toasts_said, [CLOSED_COPIED]);
+                let status = if errors {
+                    CLOSED_COPIED
+                } else {
+                    crate::editor_window::SAVE_FAILED
+                };
+                assert_eq!(p.app.toasts_said, [status]);
                 p.app.toasts_said.clear();
                 if errors {
                     p.expect_first_error();
@@ -17559,7 +17617,7 @@ enabled = false
         p.app.settings.screenshots.notification = Notification::Card;
         p.app.settings.screenshots.preview = true;
         let picture = p.copy(1);
-        assert_eq!(p.cards.try_recv().unwrap(), (1, PreviewNote::None));
+        assert_eq!(p.cards.try_recv().unwrap(), (1, PreviewNote::Saving));
         p.app.on_preview(1, PreviewAction::Open);
         assert_eq!(
             p.app.last.as_ref().unwrap().editors_waiting,
@@ -17575,6 +17633,7 @@ enabled = false
         p.app.show_waiting();
         assert_eq!(p.app.toasts_said, [crate::editor_window::SAVE_FAILED]);
         p.app.toasts_said.clear();
+        p.app.toast_ended();
         p.expect_no_more();
 
         // For another capture the save can answer before the clipboard.
@@ -17617,7 +17676,7 @@ enabled = false
         p.app.settings.screenshots.notification = Notification::Card;
         p.app.settings.screenshots.preview = true;
         let picture = p.copy(1);
-        assert_eq!(p.cards.try_recv().unwrap(), (1, PreviewNote::None));
+        assert_eq!(p.cards.try_recv().unwrap(), (1, PreviewNote::Saving));
         assert!(p.app.clip_card.is_none());
         p.app.on_clip_card(CLIP_IDS, PreviewAction::Folder);
         loop {
@@ -17662,6 +17721,7 @@ enabled = false
                     p.app.show_waiting();
                     assert_eq!(p.app.toasts_said, [crate::editor_window::SAVE_FAILED]);
                     p.app.toasts_said.clear();
+                    p.app.toast_ended();
                 }
                 p.expect_no_more();
             }

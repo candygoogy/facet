@@ -985,6 +985,8 @@ struct State {
     saving_to: Option<PathBuf>,
     /// The background saves whose answer is not read yet.
     saves_out: usize,
+    /// WM_CLOSE can drain a failed answer just before it asks whether to close.
+    failed_save: bool,
     /// The drawing the newest background save took ([`snip_draw::Document::revision`]).
     saving_drawing: u64,
     /// The user closed the window while a save of its drawing as it is still ran: it is
@@ -1229,6 +1231,7 @@ impl Editor {
             !s.closed,
             s.file.is_some(),
             s.is_modified()
+                || s.failed_save
                 || s.markup.editing_label()
                 || s.markup.pressed()
                 || s.markup.tools.in_progress().is_some()
@@ -1618,6 +1621,7 @@ impl Editor {
             save_running: None,
             saving_to: None,
             saves_out: 0,
+            failed_save: false,
             saving_drawing: 0,
             closing: false,
             open_steps: [window_ms, target_ms, image_ms, 0.0],
@@ -5543,6 +5547,7 @@ impl State {
     /// A successful write moves the clean point to its own revision, wherever
     /// Undo or Redo took the drawing while it ran. A failure leaves it alone.
     fn saved(&mut self, drawing: u64, outcome: SaveOutcome) -> bool {
+        self.failed_save = !matches!(outcome, SaveOutcome::Saved(_));
         match outcome {
             SaveOutcome::Saved(saved) => {
                 info!("editor: saved");
@@ -5572,6 +5577,7 @@ impl State {
 
     /// A save failed: it says so in the toast, as every message of the window.
     fn save_failed(&mut self) {
+        self.failed_save = true;
         note_kept(|k| k.save_failed = true);
         self.end_press();
         warn!("editor: {SAVE_FAILED}");
@@ -5585,9 +5591,10 @@ impl State {
     }
 
     fn needs_file(&self, ending: bool) -> bool {
-        self.file.is_none()
-            && (self.source == EditorSource::UnsavedCapture
-                || (ending && self.source == EditorSource::Paste))
+        self.failed_save
+            || (self.file.is_none()
+                && (self.source == EditorSource::UnsavedCapture
+                    || (ending && self.source == EditorSource::Paste)))
     }
 
     /// The window's close button, Alt+F4: with unsaved changes, asks first (the question in
@@ -5628,6 +5635,7 @@ impl State {
     fn close_after_save(&mut self) -> bool {
         let running = self.save_running.as_ref().is_some_and(|t| !t.is_finished());
         if !running
+            || self.saves_out == 0
             || self.markup.label_modified()
             || self.markup.doc.revision() != self.saving_drawing
         {
@@ -5656,7 +5664,7 @@ impl State {
         // SAFETY: our window and timer.
         let _ = unsafe { KillTimer(Some(self.hwnd), CLOSING_TIMER) };
         let saved = saved && self.finish_saves();
-        if saved && !self.markup.doc.is_modified() {
+        if saved && !self.failed_save && !self.markup.doc.is_modified() {
             self.close_now();
             return;
         }
@@ -9085,6 +9093,30 @@ mod tests {
         send(&e, WM_CLOSE, 0, Point { x: 0, y: 0 });
         assert!(e.is_open() && e.asking(), "the question asks in the window");
         e
+    }
+
+    #[test]
+    fn closing_an_unchanged_editor_as_the_save_fails_keeps_the_picture() {
+        let e = plain_editor(None, false);
+        {
+            let mut s = e.state.borrow_mut();
+            assert!(!s.is_modified());
+            s.saves_out = 1;
+            s.answers.saves.lock().unwrap().push((
+                s.markup.doc.revision(),
+                SaveOutcome::NeedsOtherFolder {
+                    stage: snip_output::SaveStage::Write,
+                    kind: snip_win::SaveFailure::DiskFull,
+                    reason: "disk full".into(),
+                    code: None,
+                },
+            ));
+            s.answers.pending.store(true, Ordering::Release);
+        }
+        send(&e, WM_CLOSE, 0, Point { x: 0, y: 0 });
+        assert!(e.is_open() && e.asking() && e.needs_save_on_exit());
+        e.answer_question_for_tests(CloseChoice::Cancel);
+        assert!(e.is_open());
     }
 
     /// Quit asks without a message to the window, so nothing else would paint the question

@@ -20,7 +20,8 @@ pub(super) enum Offer {
 pub(super) struct Failure {
     pub(super) source: Kept,
     pub(super) note: PreviewNote,
-    auto_save: bool,
+    pub(super) auto_save: bool,
+    editors_waiting: Vec<isize>,
     pub(super) offer: Offer,
 }
 
@@ -93,21 +94,34 @@ impl App {
         {
             n.withdraw(id);
         }
-        if !self.settings.screenshots.preview_errors {
-            self.waiting.warn_unshown_save(&last);
-            return;
-        }
         let note = last.note();
         let mut source = Kept::new(id, last.bitmap, None, last.corner_card);
         source.warning_area = last.warning_area;
         if let Some(png) = last.clip_png {
             source = source.with_clip_png(png);
         }
+        self.recover_source(source, note, last.auto_save, last.editors_waiting);
+    }
+
+    pub(super) fn recover_source(
+        &mut self,
+        source: Kept,
+        note: PreviewNote,
+        auto_save: bool,
+        editors_waiting: Vec<isize>,
+    ) {
+        if !self.settings.screenshots.preview_errors {
+            if let Some(area) = source.warning_area {
+                self.waiting.warnings.push_back((source.id, area));
+            }
+            return;
+        }
         let pending = &mut self.waiting.recovery.pending;
         pending.push(Failure {
             source,
             note,
-            auto_save: last.auto_save,
+            auto_save,
+            editors_waiting,
             offer: Offer::New,
         });
         // The same off-thread PNG storage as notification history, without
@@ -268,7 +282,11 @@ impl App {
         };
         if f.offer == Offer::Saving {
             match outcome {
-                SaveOutcome::Saved(_) => self.waiting.recovery.finish(id),
+                SaveOutcome::Saved(path) => {
+                    let editors = std::mem::take(&mut f.editors_waiting);
+                    self.waiting.recovery.finish(id);
+                    self.tell_editors_saved(&editors, path);
+                }
                 SaveOutcome::NeedsOtherFolder { reason, kind, .. } => {
                     f.note = PreviewNote::SaveFailed {
                         kind: *kind,
@@ -328,7 +346,8 @@ impl App {
 
     pub(super) fn prepare_recovery_for_quit(&mut self) -> bool {
         if self.reading.is_some()
-            || !self.waiting.warnings.is_empty()
+            || !self.pin_saves.is_empty()
+            || self.waiting.warning_pending()
             || self.last.as_ref().is_some_and(|c| c.saving)
             || !self.waiting.earlier.is_empty()
         {

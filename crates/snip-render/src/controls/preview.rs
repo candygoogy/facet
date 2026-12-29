@@ -42,7 +42,14 @@ pub enum PreviewNote {
     CopyFailed,
     /// Nor is it here, but nothing went wrong: something was copied after it, and stays.
     NewerCopy,
-    /// Auto-save failed; the card offers "Save elsewhere".
+    /// Same copy results while the write is still outstanding. A Windows
+    /// notice can remain in history long after it was submitted.
+    Saving,
+    /// The clipboard rejected the copy while the save was in progress.
+    SavingAfterCopyFailure,
+    /// A newer clipboard item took precedence while the save was in progress.
+    SavingAfterNewerCopy,
+    /// A save failed and the card offers "Save elsewhere".
     SaveFailed {
         /// What went wrong, in words. Logged; the card says Snipping Tool's sentences for
         /// `kind`.
@@ -298,12 +305,25 @@ fn save_failed_lines(kind: SaveFailure) -> (&'static str, &'static str, u8) {
 }
 
 fn content(note: &PreviewNote, auto_save: bool) -> Content<'_> {
+    let copy_message = match note {
+        // A persistent notification cannot promise that a pending write succeeded.
+        PreviewNote::Saving
+        | PreviewNote::SavingAfterCopyFailure
+        | PreviewNote::SavingAfterNewerCopy => {
+            if auto_save {
+                "Automatic save is turned on."
+            } else {
+                "Saving\u{2026}"
+            }
+        }
+        _ => saved_line(auto_save),
+    };
     match note {
         // Snipping Tool's `ToastFirstLine`.
-        PreviewNote::None => Content {
+        PreviewNote::None | PreviewNote::Saving => Content {
             status: Status::Success,
             title: "Screenshot copied to clipboard",
-            message: saved_line(auto_save),
+            message: copy_message,
             message_lines: 1,
         },
         PreviewNote::SavedAs => Content {
@@ -313,23 +333,33 @@ fn content(note: &PreviewNote, auto_save: bool) -> Content<'_> {
             message_lines: 1,
         },
         // Snipping Tool's `ErrorCopyToClipboard`.
-        PreviewNote::CopyFailed => Content {
+        PreviewNote::CopyFailed | PreviewNote::SavingAfterCopyFailure => Content {
             status: Status::Caution,
             title: "Couldn\u{2019}t copy that image",
-            message: saved_line(auto_save),
+            message: copy_message,
             message_lines: 1,
         },
-        PreviewNote::NewerCopy => Content {
+        PreviewNote::NewerCopy | PreviewNote::SavingAfterNewerCopy => Content {
             status: Status::Success,
             title: "Screenshot taken",
-            message: saved_line(auto_save),
+            message: copy_message,
             message_lines: 1,
         },
         PreviewNote::SaveFailed { kind, .. } => {
-            let (title, message, message_lines) = save_failed_lines(*kind);
+            // A user-chosen path need not be the automatic screenshots folder.
+            let kind = if !auto_save && *kind == SaveFailure::FolderMissing {
+                SaveFailure::Other
+            } else {
+                *kind
+            };
+            let (title, message, message_lines) = save_failed_lines(kind);
             Content {
                 status: Status::Caution,
-                title,
+                title: if auto_save {
+                    title
+                } else {
+                    "Couldn\u{2019}t save that image"
+                },
                 message,
                 message_lines,
             }

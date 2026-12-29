@@ -229,7 +229,9 @@ fn notice_png(n: &Notice) -> Vec<u8> {
     match &n.clip {
         None if matches!(
             n.note,
-            PreviewNote::CopyFailed | PreviewNote::SaveFailed { .. }
+            PreviewNote::CopyFailed
+                | PreviewNote::SavingAfterCopyFailure
+                | PreviewNote::SaveFailed { .. }
         ) =>
         {
             Vec::new()
@@ -404,6 +406,20 @@ pub(crate) struct Kept {
 }
 
 impl Kept {
+    pub(crate) fn pin(id: u64, png: Arc<Vec<u8>>, area: snip_geometry::Rect) -> Self {
+        Self {
+            id,
+            warning_area: Some(area),
+            picture: Picture::Decode(Decode {
+                capture: id,
+                from: Source::Png(png),
+            }),
+            saved: None,
+            corner_card: true,
+            clip_png: ClipPng::default(),
+        }
+    }
+
     pub(crate) fn new(
         id: u64,
         picture: Arc<Bitmap>,

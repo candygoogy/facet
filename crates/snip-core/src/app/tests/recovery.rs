@@ -267,6 +267,7 @@ fn failed_save_model() {
                     if lock {
                         card = None;
                     }
+                    p.app.session_locked = if lock { || Some(true) } else { || Some(false) };
                     p.app.set_locked(lock);
                 }
                 13 => {
@@ -331,7 +332,7 @@ fn failed_save_model() {
                     p.app.settings.screenshots.notification = Notification::Card;
                     pictures.insert(id, p.copy(id));
                     writes.push(id);
-                    assert_eq!(p.cards.try_recv().unwrap(), (id, PreviewNote::None));
+                    assert_eq!(p.cards.try_recv().unwrap(), (id, PreviewNote::Saving));
                     p.app.on_preview(id, PreviewAction::Dismissed);
                     p.app.settings.screenshots.preview = false;
                     card = None;
@@ -363,11 +364,13 @@ fn failed_save_model() {
             }
             p.app.show_waiting();
             for n in p.notices.try_iter() {
+                assert_ne!(p.app.locked, Some(true));
                 let id = n.capture;
                 assert!(owed.contains(&id) && card != Some(id));
                 assert!(notices.insert(id, n).is_none(), "duplicated Windows offer");
             }
             for (id, note) in p.cards.try_iter() {
+                assert_ne!(p.app.locked, Some(true));
                 assert!(matches!(note, PreviewNote::SaveFailed { .. }));
                 assert!(owed.contains(&id) && !notices.contains_key(&id));
                 assert!(card.replace(id).is_none(), "duplicated card");
@@ -398,6 +401,7 @@ fn failed_save_model() {
                 );
                 needed
             });
+            p.app.toast_ended();
         }
         // Quit at a different outstanding set in each trace. Even a write
         // still in flight must settle before Quit can decide.
@@ -427,8 +431,127 @@ fn quit_waits_for_the_write_and_for_any_undelivered_warning() {
             assert!(p.app.has_unsaved_picture());
             p.app.show_waiting();
             assert_eq!(p.app.toasts_said, [crate::editor_window::SAVE_FAILED]);
+            // The first drain after starting the toast can precede its first paint.
+            p.app.serve_editors();
+            assert!(!p.app.quit_requested());
+            assert!(p.app.has_unsaved_picture());
+            p.app.set_locked(true);
+            p.app.toast_ended();
+            p.app.serve_editors();
+            assert!(!p.app.quit_requested());
+            p.app.set_locked(false);
+            assert_eq!(p.app.toasts_said, [crate::editor_window::SAVE_FAILED; 2]);
+            p.app.toast_ended();
         }
         p.app.serve_editors();
         assert!(p.app.quit_requested());
     }
+}
+
+#[test]
+fn displaced_notification_editor_learns_the_file_name() {
+    let mut p = SaveProbe::new();
+    p.app.settings.screenshots.preview = true;
+    p.copy(1);
+    p.copy(2);
+    p.click(1, Click::Open);
+    // Older entries may have moved to compressed storage.
+    while p.app.editors.is_empty() {
+        let event = p.app.events.recv_timeout(Duration::from_secs(3)).unwrap();
+        p.app.handle_event(event);
+    }
+    assert!(p.app.editors[0].blocks_update());
+    p.app.on_saved(1, saved(1));
+    assert!(!p.app.editors[0].blocks_update());
+}
+
+#[test]
+fn pin_save_as_stays_recoverable_after_the_pin_is_gone() {
+    let mut p = SaveProbe::new();
+    let picture = filled(32, 24, [0, 20, 30, 255]);
+    let png = Arc::new(snip_output::encode_png(&picture));
+    let bytes = Arc::downgrade(&png);
+    p.app.save_pin_to(
+        png,
+        p.dir.join("pin.png"),
+        ImageFormat::Png,
+        Rect::default(),
+    );
+    let id = p.jobs.try_recv().unwrap().capture;
+    p.app.on_saved(id, disk_full());
+    p.app.show_waiting();
+    let (shown, note) = p.cards.try_recv().unwrap();
+    assert_eq!(shown, id);
+    assert_eq!(
+        snip_render::preview_lines(&note, false).0,
+        "Couldn\u{2019}t save that image"
+    );
+    p.app.on_preview(id, PreviewAction::SaveElsewhere);
+    let job = p.jobs.try_recv().unwrap();
+    assert_eq!(job.capture, id);
+    let SavePicture::Notification(b, _) = job.picture else {
+        panic!("expected retained PNG")
+    };
+    assert!(*b.get().unwrap() == picture);
+    drop(b);
+    p.app.on_saved(id, disk_full());
+    p.app.show_waiting();
+    assert_eq!(p.cards.try_recv().unwrap().0, id);
+    p.app.on_preview(id, PreviewAction::Dismissed);
+    assert!(bytes.upgrade().is_none());
+    p.expect_no_more();
+}
+
+#[test]
+fn notifier_disconnect_reoffers_an_unsubmitted_failure_once() {
+    for queued in [true, false] {
+        let mut p = SaveProbe::new();
+        let (queue, drain) = crate::notify::held_queue();
+        let mut inbox = Some(drain);
+        p.app.notifier = Some(queue);
+        p.copy(1);
+        p.app.on_saved(1, disk_full());
+        if !queued {
+            drop(inbox.take());
+        }
+        p.app.show_waiting();
+        drop(inbox);
+        p.app.run_pending();
+        p.expect_first_error();
+    }
+}
+
+#[test]
+fn a_pending_write_makes_no_save_claim_in_a_notice_or_card() {
+    let mut p = SaveProbe::new();
+    p.app.settings.screenshots.preview = true;
+    p.copy(1);
+    let n = p.notices.try_recv().unwrap();
+    let claimed = "Automatically saved to screenshots folder.";
+    assert_ne!(snip_render::preview_lines(&n.note, n.auto_save).1, claimed);
+    p.app.on_saved(1, saved(1));
+    p.app.settings.screenshots.notification = Notification::Card;
+    p.copy(2);
+    let (_, note) = p.cards.try_recv().unwrap();
+    assert_ne!(snip_render::preview_lines(&note, true).1, claimed);
+    p.app.on_saved(2, saved(2));
+    assert_eq!(
+        snip_render::preview_lines(&p.app.last.as_ref().unwrap().note(), true).1,
+        claimed
+    );
+}
+
+#[test]
+fn retry_tells_an_editor_that_was_waiting_for_the_file() {
+    let mut p = SaveProbe::new();
+    p.app.settings.screenshots.preview = true;
+    p.copy(1);
+    p.notices.try_recv().unwrap();
+    p.click(1, Click::Open);
+    let mut n = p.fail_to_windows(1);
+    n.receipt.take().unwrap().submitted();
+    p.click(1, Click::SaveElsewhere);
+    p.retry(1);
+    p.app.on_saved(1, saved(1));
+    assert!(!p.app.editors[0].blocks_update());
 }
