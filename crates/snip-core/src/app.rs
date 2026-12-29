@@ -7055,6 +7055,9 @@ impl App {
                 }
             }
         }
+        if frozen.pointer_draw_failed() {
+            warn!("capture: could not draw the frozen pointer, kept the monitor's first picture");
+        }
         // An earlier capture still on the graphics card goes out first (two captures within
         // a frame or two).
         self.poll_reading(true);

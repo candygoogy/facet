@@ -237,19 +237,36 @@ impl FrozenMonitor {
         });
         match outcome {
             Some(Ok((method, shot, parts))) => {
-                // Use the same settled picture for display, analysis and delivery.
-                let fit = self.fit_clean(gpu, &shot.texture, parts);
+                let mut fit = self.fit_clean(parts);
                 if let CleanFit::Kept(_) = fit {
                     // The first picture stays, pointer and all, rather than a wrong patch.
                     self.clean_fit = Some(fit);
                     self.clean = Clean::NotDelivered;
                     return true;
                 }
+                // A failed draw must not erase the only copy of an embedded
+                // pointer. Even an in-place patch covers the full snapshot.
+                let prepared = if let (Some(layer), Some(image)) = (&mut self.cursor, snapshot) {
+                    let Some(views) = layer.prepare(gpu, self.bounds, &shot.texture, image) else {
+                        self.clean_fit = Some(CleanFit::Kept("pointer drawing failed"));
+                        self.clean = Clean::NotDelivered;
+                        return true;
+                    };
+                    Some((layer, views))
+                } else {
+                    None
+                };
+                // Use the same settled picture for display, analysis and delivery.
+                if let CleanFit::Pointer(parts) = fit
+                    && let Err(why) = copy_parts(gpu.context, &self.texture, &shot.texture, &parts)
+                {
+                    fit = CleanFit::Whole(why);
+                }
                 if matches!(fit, CleanFit::Whole(_)) {
                     self.texture = shot.texture;
                 }
-                if let (Some(layer), Some(image)) = (&mut self.cursor, snapshot) {
-                    layer.draw(gpu, self.bounds, &self.texture, image);
+                if let Some((layer, views)) = prepared {
+                    layer.install(gpu.context, self.bounds, &self.texture, views);
                 }
                 self.clean_fit = Some(fit);
                 self.method = method;
@@ -266,10 +283,8 @@ impl FrozenMonitor {
 }
 
 impl FrozenMonitor {
-    /// Copies `parts` of `clean` into this monitor's picture; else how the pointer-free
-    /// picture is used instead: whole, or not at all ([`CleanFit::Kept`], decided on the
-    /// worker by [`check_parts`]).
-    fn fit_clean(&self, gpu: &Gpu<'_>, clean: &ID3D11Texture2D, parts: CleanParts) -> CleanFit {
+    /// Check the worker's choice against the actual cursor before modifying the first picture.
+    fn fit_clean(&self, parts: CleanParts) -> CleanFit {
         let parts = match parts {
             Ok(_) if self.hdr => return CleanFit::Whole("HDR monitor"),
             Ok(parts) => parts,
@@ -291,10 +306,7 @@ impl FrozenMonitor {
         {
             return CleanFit::Kept("pointer extends outside the clean patch");
         }
-        match copy_parts(gpu.context, &self.texture, clean, &parts) {
-            Ok(()) => CleanFit::Pointer(parts),
-            Err(why) => CleanFit::Whole(why),
-        }
+        CleanFit::Pointer(parts)
     }
 }
 
