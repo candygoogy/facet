@@ -859,6 +859,7 @@ struct State {
     /// How far the picture is zoomed, in the tooltip's look over the canvas's bottom
     /// ([`State::show_zoom_chip`]), while the zoom changes and [`ZOOM_CHIP_HOLD`] after.
     zoom_chip: Option<Tooltip>,
+    zoom_chip_until: Instant,
     /// What [`State::zoom_chip`] was made for: the percentage, the canvas and the scale. A
     /// zoom step that changes none of them (a slider drag between two percentages) leaves
     /// the chip and its hold alone.
@@ -1554,6 +1555,7 @@ impl Editor {
             painted: None,
             tooltip: None,
             zoom_chip: None,
+            zoom_chip_until: opened,
             zoom_chip_key: None,
             tip_warm: None,
             hover_time_ms: snip_win::mouse_hover_time().as_millis() as u32,
@@ -2608,9 +2610,10 @@ impl State {
             self.scale,
             c,
         ));
-        let ms = u32::try_from(ZOOM_CHIP_HOLD.as_millis()).unwrap_or(800);
-        // SAFETY: our window and timer.
-        unsafe { SetTimer(Some(self.hwnd), ZOOM_CHIP_TIMER, ms, None) };
+        self.zoom_chip_until = self.frame_now() + ZOOM_CHIP_HOLD;
+        if !self.arm_timer(ZOOM_CHIP_TIMER, ZOOM_CHIP_HOLD) {
+            self.zoom_chip = None;
+        }
     }
 
     /// The view glides from `from` (zoom and pan), shown at `since` for the part of the
@@ -2802,11 +2805,14 @@ impl State {
                 Some(LRESULT(0))
             }
             WM_TIMER if wp.0 == ZOOM_CHIP_TIMER => {
-                // SAFETY: our window and timer.
-                let _ = unsafe { KillTimer(Some(self.hwnd), ZOOM_CHIP_TIMER) };
-                self.zoom_chip = None;
-                if self.scan.chips_overflow {
-                    self.scan.chips_for = None;
+                if self.zoom_chip.is_none() || self.timer_due(ZOOM_CHIP_TIMER, self.zoom_chip_until)
+                {
+                    // SAFETY: our window and timer.
+                    let _ = unsafe { KillTimer(Some(self.hwnd), ZOOM_CHIP_TIMER) };
+                    self.zoom_chip = None;
+                    if self.scan.chips_overflow {
+                        self.scan.chips_for = None;
+                    }
                 }
                 Some(LRESULT(0))
             }
@@ -10744,6 +10750,8 @@ mod tests {
     fn a_zoom_shows_its_percentage_in_a_chip_until_the_hold_ends() {
         let e = plain_editor(None, false);
         assert!(e.state.borrow().zoom_chip.is_none());
+        let start = Instant::now();
+        e.state.borrow_mut().frame_clock = Some(start);
         key(&e, EditorKey::ZoomIn);
         let (text, rect, canvas, factor, above) = {
             let s = e.state.borrow();
@@ -10755,7 +10763,17 @@ mod tests {
         let centre = (rect.left + rect.right) / 2;
         assert!((centre - (canvas.left + canvas.right) / 2).abs() <= 1);
         assert_eq!(rect.bottom, canvas.bottom - above);
-        send(&e, WM_TIMER, ZOOM_CHIP_TIMER, Point { x: 0, y: 0 });
+        e.state.borrow_mut().frame_clock = Some(start + ZOOM_CHIP_HOLD / 2);
+        key(&e, EditorKey::ZoomIn);
+        let chip = || e.state.borrow().zoom_chip.as_ref().map(|t| t.text.clone());
+        let newest = chip().expect("a chip after the next zoom");
+        assert_ne!(text, newest);
+        let tick = || send(&e, WM_TIMER, ZOOM_CHIP_TIMER, Point { x: 0, y: 0 });
+        e.state.borrow_mut().frame_clock = Some(start + ZOOM_CHIP_HOLD);
+        tick();
+        assert_eq!(chip(), Some(newest));
+        e.state.borrow_mut().frame_clock = Some(start + ZOOM_CHIP_HOLD + ZOOM_CHIP_HOLD / 2);
+        tick();
         assert!(e.state.borrow().zoom_chip.is_none());
     }
 
