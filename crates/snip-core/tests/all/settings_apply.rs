@@ -100,6 +100,7 @@ start_at_sign_in = false
 take_screenshot_key = false
 take_record_key = false
 take_print_screen = false
+take_window_key = false
 take_text_key = false
 take_picker_key = false
 {extra}
