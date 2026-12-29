@@ -27,7 +27,7 @@ use windows::Win32::UI::Shell::{
     SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    IDNO, IDYES, MB_DEFBUTTON1, MB_YESNOCANCEL, MESSAGEBOX_RESULT, MessageBoxW,
+    IDNO, IDYES, MB_DEFBUTTON1, MB_ICONERROR, MB_OK, MB_YESNOCANCEL, MESSAGEBOX_RESULT, MessageBoxW,
 };
 use windows::core::{BOOL, HRESULT, HSTRING, PCWSTR, s, w};
 
@@ -102,9 +102,27 @@ fn task_dialog() -> Option<TaskDialogIndirectFn> {
 /// first and focused (TODO: observe which button Snipping Tool focuses). Blocks until
 /// answered; anything but Save or Don't save is Cancel.
 pub fn ask_unsaved(owner: isize) -> CloseChoice {
+    ask_unsaved_with_text(owner, UNSAVED_TEXT)
+}
+
+/// Reports an error even if the application has no working renderer.
+pub fn show_error(text: &str) {
+    // SAFETY: both strings live through the call; no owner window.
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(text),
+            w!("Facet"),
+            MB_OK | MB_ICONERROR,
+        )
+    };
+}
+
+/// The same save question with the reason the picture needs attention.
+pub fn ask_unsaved_with_text(owner: isize, reason: &str) -> CloseChoice {
     let parent = HWND(owner as *mut core::ffi::c_void);
     let Some(dialog) = task_dialog() else {
-        let text = HSTRING::from(format!("{UNSAVED_TITLE}\n\n{UNSAVED_TEXT}"));
+        let text = HSTRING::from(format!("{UNSAVED_TITLE}\n\n{reason}"));
         // SAFETY: both strings live through the call; a stale owner only fails the call.
         let answer = unsafe {
             MessageBoxW(
@@ -117,7 +135,7 @@ pub fn ask_unsaved(owner: isize) -> CloseChoice {
         return choice_of_box(answer);
     };
     let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
-    let (title, text, app) = (wide(UNSAVED_TITLE), wide(UNSAVED_TEXT), wide("Facet"));
+    let (title, text, app) = (wide(UNSAVED_TITLE), wide(reason), wide("Facet"));
     let labels = [
         (SAVE_ID, wide(SAVE_LABEL)),
         (DISCARD_ID, wide(DISCARD_LABEL)),

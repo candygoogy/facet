@@ -783,6 +783,12 @@ impl Toast {
         self.host.is_some()
     }
 
+    /// Checked at close. The first present while hidden does not count.
+    /// The window can expire with its first visible repaint still due.
+    pub fn presented(&self) -> bool {
+        !self.broken && !self.stale
+    }
+
     /// While the toast moves, has something to repaint or is due to close, the handle to
     /// wait on for its next frame (the frame clock's, asked for its next tick; empty without
     /// one, then wait a short while); `None` while it holds or once it is closed. Wait on it
@@ -1228,6 +1234,19 @@ mod tests {
             entered: true,
             steps: ShowSteps::default(),
         }
+    }
+
+    #[test]
+    fn a_warning_needs_the_first_repaint_and_an_intact_window() {
+        let renderer = Renderer::new(crate::Backend::Software).unwrap();
+        // Start the hold clock without revealing the test window.
+        let mut toast = hidden_toast(&renderer, false).shown(Instant::now());
+        assert!(!toast.presented());
+        toast.paint().unwrap();
+        assert!(toast.presented());
+        toast.broken = true;
+        toast.close();
+        assert!(!toast.presented());
     }
 
     /// A staged toast is painted with its window still hidden and not yet placed or named

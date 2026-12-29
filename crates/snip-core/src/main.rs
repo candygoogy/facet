@@ -49,16 +49,14 @@ use snip_win::legacy::{self, FolderMove};
 use snip_win::screenclip::{self, AlwaysStatus};
 use snip_win::{
     Launch, RestartGuard, end_instance, end_programs_at, install_crash_handlers, open_address,
-    print_to_console, relaunch, remove_keyboard_hooks, single_instance, try_claim_instance,
-    wait_for_instance_free,
+    print_to_console, relaunch, remove_keyboard_hooks, show_error as message, single_instance,
+    try_claim_instance, wait_for_instance_free,
 };
 use tracing::{error, info, info_span, warn};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
-use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, FindWindowExW, MB_ICONERROR, MB_OK, MessageBoxW,
-};
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, FindWindowExW};
+use windows::core::{PCWSTR, w};
 
 /// The argument of a start after a crash, taken off before the command is read.
 const RESTARTED: &str = "--restarted";
@@ -803,18 +801,6 @@ fn log_moves(moves: &[(PathBuf, FolderMove)]) {
 fn print_switch() {
     let status = screenclip::status(system_store().as_ref());
     print_to_console(&format!("Always use Facet for Win + Shift + S: {status}\n"));
-}
-
-fn message(text: &str) {
-    // SAFETY: both strings live through the call; no owner window.
-    unsafe {
-        MessageBoxW(
-            None,
-            &HSTRING::from(text),
-            w!("Facet"),
-            MB_OK | MB_ICONERROR,
-        )
-    };
 }
 
 /// `--crash-test` exercises the crash path or blocks the window thread. Restarts

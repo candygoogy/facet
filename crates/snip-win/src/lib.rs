@@ -109,7 +109,7 @@ pub use cursor::{
 };
 pub use dialog::{
     CANCEL_LABEL, CloseChoice, DISCARD_LABEL, SAVE_LABEL, UNSAVED_TEXT, UNSAVED_TITLE, ask_unsaved,
-    open_picture_dialog,
+    ask_unsaved_with_text, open_picture_dialog, show_error,
 };
 pub use error::WinError;
 pub use footprint::{
