@@ -477,7 +477,12 @@ fn probe_start_axis(
     };
 
     let subtle_strip = |b: i32, start: i32, len: i32| -> Option<bool> {
-        let probes = i64::from(len).min(i64::from(SPAN_SUBTLE_SAMPLES));
+        let end = start.saturating_add(len);
+        if end <= start {
+            return None;
+        }
+        let actual_len = i64::from(end) - i64::from(start);
+        let probes = actual_len.min(i64::from(SPAN_SUBTLE_SAMPLES));
         if probes < 8 {
             return None;
         }
@@ -491,7 +496,7 @@ fn probe_start_axis(
         let mut ridges: u32 = 0;
         let mut total: u32 = 0;
         for i in 0..probes {
-            let s = (i64::from(start) + i * (i64::from(len) - 1) / (probes - 1)) as i32;
+            let s = (i64::from(start) + i * (actual_len - 1) / (probes - 1)) as i32;
             if let (Some(a), Some(prev)) = (sample_at(b, s), sample_at(prev_b, s)) {
                 total += 1;
                 let diff1 = i16::from(a) - i16::from(prev);
