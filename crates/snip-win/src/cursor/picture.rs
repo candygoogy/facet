@@ -63,6 +63,28 @@ impl Drop for OwnedCursor {
 }
 
 impl CursorState {
+    /// Physical bounds of the current pointer bitmap, including the part on a
+    /// neighbouring monitor. Does not copy or draw the cursor.
+    pub fn image_bounds(self) -> Option<Rect> {
+        if !self.drawn() || self.flags & CURSOR_SUPPRESSED.0 != 0 {
+            return None;
+        }
+        let s = shape(self.handle)?;
+        if s.w == 0 || s.h == 0 || s.w.max(s.h) > EXTENT_MAX || s.hot_x >= s.w || s.hot_y >= s.h {
+            return None;
+        }
+        // GetIconInfo reports physical bitmap pixels, including the hotspot. Scaling
+        // either again for the monitor would move the tip on a mixed-DPI desktop.
+        let left = self.x.checked_sub(s.hot_x as i32)?;
+        let top = self.y.checked_sub(s.hot_y as i32)?;
+        Some(Rect {
+            left,
+            top,
+            right: left.checked_add(s.w as i32)?,
+            bottom: top.checked_add(s.h as i32)?,
+        })
+    }
+
     /// Copies the shape while it is still current. A hidden or suppressed pointer,
     /// or one whose owner already destroyed it, contributes nothing.
     pub fn copy_image(self) -> Option<CursorImage> {
@@ -82,20 +104,11 @@ impl CursorState {
         }
         .ok()?;
         let cursor = OwnedCursor(HCURSOR(copy.0));
-        let s = shape(copy.0 as isize)?;
-        if s.w == 0 || s.h == 0 || s.w.max(s.h) > EXTENT_MAX || s.hot_x >= s.w || s.hot_y >= s.h {
-            return None;
+        let bounds = Self {
+            handle: copy.0 as isize,
+            ..self
         }
-        // GetIconInfo reports physical bitmap pixels, including the hotspot. Scaling
-        // either again for the monitor would move the tip on a mixed-DPI desktop.
-        let left = self.x.checked_sub(s.hot_x as i32)?;
-        let top = self.y.checked_sub(s.hot_y as i32)?;
-        let bounds = Rect {
-            left,
-            top,
-            right: left.checked_add(s.w as i32)?,
-            bottom: top.checked_add(s.h as i32)?,
-        };
+        .image_bounds()?;
         Some(CursorImage { cursor, bounds })
     }
 

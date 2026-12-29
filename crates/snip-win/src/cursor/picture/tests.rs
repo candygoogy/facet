@@ -244,6 +244,7 @@ fn copied_pointer_matches_windows_after_its_owner_destroys_it() {
             let want = reference(&live, n, 0);
             let (image, animated) = state(&live).copy_for_capture().unwrap();
             assert!(!animated, "{kind:?} at {n}px");
+            assert_eq!(state(&live).image_bounds(), Some(image.bounds()));
             drop(live);
             let r = image.bounds();
             let frame = CursorImage::from_frame(r, format, pitch, &data).unwrap();
@@ -273,7 +274,10 @@ fn copied_pointer_matches_windows_after_its_owner_destroys_it() {
                 for start in rows.clone() {
                     patch.extend_from_slice(&original[start..start + w]);
                 }
-                assert!(image.draw(part, &mut patch));
+                assert!(
+                    image.draw(part, &mut patch),
+                    "{kind:?} at {n}px in {part:?}"
+                );
                 for (start, data) in rows.zip(patch.chunks_exact(w)) {
                     got[start..start + w].copy_from_slice(data);
                 }
@@ -297,6 +301,10 @@ fn hidden_suppressed_or_invalid_pointers_do_not_paint() {
     let shown = state(&live);
     for flags in [0, 2, 3] {
         assert!(CursorState { flags, ..shown }.copy_image().is_none());
+        assert!(CursorState { flags, ..shown }.image_bounds().is_none());
+    }
+    for (x, y) in [(i32::MIN, 0), (0, i32::MIN), (i32::MAX, 0), (0, i32::MAX)] {
+        assert!(CursorState { x, y, ..shown }.image_bounds().is_none());
     }
     assert!(CursorState { handle: 0, ..shown }.copy_image().is_none());
     assert!(

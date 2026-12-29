@@ -166,6 +166,47 @@ fn cached_edges_across_monitors_follow_their_own_pixels_and_exclude_pointer_chan
 }
 
 #[test]
+fn an_excluded_pointer_needs_only_the_neighbouring_pieces_of_its_shape() {
+    let left = rect(-48, 0, 0, 64);
+    let right = rect(0, 0, 48, 64);
+    let mark = rect(-4, 12, 12, 28);
+    let at = Point { x: -3, y: 13 };
+    for order in [[left, right], [right, left]] {
+        let mut f = frozen(&order, &order.map(|b| picture(b, None)));
+        for m in &mut f.monitors {
+            m.method = Method::Duplication;
+            m.duplication_pointer = Some(DuplicationPointer {
+                updated: m.bounds == left,
+                separate: false,
+                x: 0,
+                y: 0,
+                drawn_here: m.bounds == left,
+            });
+        }
+        let neighbours = super::hidden_neighbours(&mut f.monitors, at, || Some(mark))
+            .map(|m| m.bounds)
+            .collect::<Vec<_>>();
+        assert_eq!(neighbours, [right]);
+        for shape in [Some(left), None] {
+            assert_eq!(
+                super::hidden_neighbours(&mut f.monitors, at, || shape).count(),
+                0
+            );
+        }
+        // A hardware pointer is reported only on its hotspot's output.
+        let primary = f.monitors.iter_mut().find(|m| m.bounds == left).unwrap();
+        primary.duplication_pointer.as_mut().unwrap().separate = true;
+        assert_eq!(
+            super::hidden_neighbours(&mut f.monitors, at, || {
+                panic!("a separate pointer needs no shape query")
+            })
+            .count(),
+            0
+        );
+    }
+}
+
+#[test]
 fn separate_pointer_crosses_a_seam_and_is_clipped_only_for_output() {
     let left = rect(-64, -8, 0, 40);
     let right = rect(0, -8, 64, 40);
