@@ -178,8 +178,7 @@ fn right_click_menu_items_follow_what_can_be_done() {
     );
 }
 
-/// The menus show the keys that do their items' work, as the tray menu does, and are wide
-/// enough for them: the right-click menus 216 DIP, the "..." menu 240.
+/// Only the picture menu needs the full command width for a three-key shortcut.
 #[test]
 fn menus_show_their_keys() {
     let style = default_style();
@@ -198,10 +197,10 @@ fn menus_show_their_keys() {
     assert_eq!(
         keys(context),
         (
-            216,
+            292,
             vec![
                 (ControlId::MenuCopy, &["Ctrl", "C"][..]),
-                (ControlId::MenuCopyPngFile, none),
+                (ControlId::MenuCopyPngFile, &["Ctrl", "Shift", "C"][..]),
                 (ControlId::MenuSaveAs, &["Ctrl", "S"][..]),
                 (ControlId::MenuDelete, none),
                 (ControlId::MenuUndo, &["Ctrl", "Z"][..]),
@@ -263,7 +262,7 @@ fn editor_pictures() {
 #[test]
 fn right_click_menu_pictures() {
     let r = Renderer::new(Backend::Software).unwrap();
-    let bounds = rect(0, 0, 260, 240);
+    let bounds = rect(0, 0, 332, 266);
     let mut f = flyout(
         FlyoutKind::Context {
             delete: true,

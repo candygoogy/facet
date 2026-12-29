@@ -342,6 +342,14 @@ fn estimate_of_a_clip_with_left_out_frames_is_near_the_result() {
 }
 
 #[test]
+fn a_cancelled_estimate_does_not_try_to_open_a_missing_clip() {
+    let absent = Clip::new("cancelled-estimate");
+    assert!(!absent.0.exists());
+    let sizes = estimate_gif_sizes(&absent.0, None, 640, 30, || true);
+    assert!(matches!(sizes, Err(MediaError::Cancelled)), "{sizes:?}");
+}
+
+#[test]
 #[ignore = "media: decodes and encodes"]
 fn cancel_leaves_no_file() {
     let clip = make_clip("cancel", FULL_HD, 10, Pattern::Gradient);
@@ -418,6 +426,17 @@ fn strip_thumbnails_decodes_opaque_frames_and_respects_cancel() {
         &clip.0,
         media_device().unwrap().device(),
         &[0, 30, 60, 90],
+        48,
+        &|| true,
+    );
+    assert!(matches!(cancelled, Err(MediaError::Cancelled)));
+
+    let absent = Clip::new("cancelled-strip");
+    assert!(!absent.0.exists());
+    let cancelled = strip_thumbnails(
+        &absent.0,
+        media_device().unwrap().device(),
+        &frames,
         48,
         &|| true,
     );
