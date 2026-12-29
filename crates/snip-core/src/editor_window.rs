@@ -947,6 +947,7 @@ struct State {
     row_copies: row_copy::Copies,
     /// An automatic copy is held until [`AUTO_COPY_TIMER`] fires ([`State::auto_copy_soon`]).
     copy_due: bool,
+    copy_after: Instant,
     /// A pending automatic copy can share the pixels already flattened for Save,
     /// even if the device is lost before the hold ends.
     saved_copy: Option<(u64, Arc<Bitmap>)>,
@@ -1591,6 +1592,7 @@ impl Editor {
             shared_output: SharedOutput::default(),
             row_copies: row_copy::Copies::default(),
             copy_due: false,
+            copy_after: opened,
             saved_copy: None,
             copy_hold: AUTO_COPY_HOLD,
             answers: Arc::new(Answers::default()),
@@ -4999,6 +5001,19 @@ impl State {
         self.output_pixels().map(row_copy::Source::Ready)
     }
 
+    fn arm_timer(&self, id: usize, wait: Duration) -> bool {
+        let ms = u32::try_from(wait.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX);
+        // SAFETY: our window and timer, on its thread.
+        unsafe { SetTimer(Some(self.hwnd), id, ms, None) != 0 }
+    }
+
+    /// A message already in the queue survives cancelling or restarting its timer.
+    /// On an early wake, wait out the rest of the newest hold if Windows lets us.
+    fn timer_due(&self, id: usize, until: Instant) -> bool {
+        let remaining = until.saturating_duration_since(self.frame_now());
+        remaining.is_zero() || !self.arm_timer(id, remaining)
+    }
+
     /// An automatic copy is due: held for [`State::copy_hold`] after this step (a newer step
     /// restarts the wait), or at once when the hold is zero. A copy still on the graphics
     /// card is dropped meanwhile: the held one has a newer picture.
@@ -5009,9 +5024,8 @@ impl State {
         }
         self.drop_copy_back();
         self.copy_due = true;
-        let ms = u32::try_from(self.copy_hold.as_millis()).unwrap_or(u32::MAX);
-        // SAFETY: our window, on its thread; a new SetTimer of the same id restarts it.
-        if unsafe { SetTimer(Some(self.hwnd), AUTO_COPY_TIMER, ms, None) } == 0 {
+        self.copy_after = self.frame_now() + self.copy_hold;
+        if !self.arm_timer(AUTO_COPY_TIMER, self.copy_hold) {
             // No timer: the copy goes now rather than never.
             self.fire_held_copy(true);
         }
@@ -5021,14 +5035,12 @@ impl State {
     /// the editor loses the activation. While a press is under way (a stroke, a slider) it
     /// waits on: its timer looks again, and the press's own step restarts the wait.
     fn fire_held_copy(&mut self, now: bool) {
-        if !self.copy_due {
+        if !self.copy_due || (!now && !self.timer_due(AUTO_COPY_TIMER, self.copy_after)) {
             return;
         }
         if self.markup.pressed() || self.crop_drag.is_some() {
-            if !now {
-                let ms = u32::try_from(self.copy_hold.as_millis()).unwrap_or(u32::MAX);
-                // SAFETY: our window, on its thread.
-                unsafe { SetTimer(Some(self.hwnd), AUTO_COPY_TIMER, ms, None) };
+            if !now && self.arm_timer(AUTO_COPY_TIMER, self.copy_hold) {
+                self.copy_after = self.frame_now() + self.copy_hold;
             }
             return;
         }
@@ -9268,15 +9280,25 @@ mod tests {
     fn steps_in_a_row_copy_once_when_the_hold_ends_with_the_newest_picture() {
         let e = held_auto_copying();
         let mut s = e.state.borrow_mut();
+        let start = Instant::now();
+        s.frame_clock = Some(start);
         redact_step(&mut s, redaction(20.0));
+        s.frame_clock = Some(start + AUTO_COPY_HOLD / 2);
         redact_step(&mut s, redaction(120.0));
         assert!(
             s.copy_due && s.copy_back.is_none(),
             "held, nothing flattened yet"
         );
-        // The hold's timer fires (sent as Windows would, without waiting for it).
+        // A message queued for the first step cannot end the second step's hold.
+        s.frame_clock = Some(start + AUTO_COPY_HOLD);
         drop(s);
-        send(&e, WM_TIMER, AUTO_COPY_TIMER, Point { x: 0, y: 0 });
+        let tick = || send(&e, WM_TIMER, AUTO_COPY_TIMER, Point { x: 0, y: 0 });
+        tick();
+        let mut s = e.state.borrow_mut();
+        assert!(s.copy_due && s.copy_back.is_none() && pictures().is_empty());
+        s.frame_clock = Some(start + AUTO_COPY_HOLD + AUTO_COPY_HOLD / 2);
+        drop(s);
+        tick();
         let mut s = e.state.borrow_mut();
         assert!(!s.copy_due);
         poll_until_sent(&mut s);
