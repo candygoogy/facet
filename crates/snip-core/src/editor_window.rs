@@ -4530,20 +4530,7 @@ impl State {
         if self.acrylic
             && let Some(area) = self.picker_scene_area_of(&bar)
         {
-            match self.scene_under(area) {
-                Ok(target) => {
-                    self.picker_scene = Some(FlyoutScene {
-                        target,
-                        origin: Point {
-                            x: area.left,
-                            y: area.top,
-                        },
-                        key: self.canvas_key(area),
-                        seen: self.under.len(),
-                    });
-                }
-                Err(e) => warn!("editor: cannot paint under the colour picker's bar: {e}"),
-            }
+            self.paint_picker_scene(area);
         }
         let scene = self
             .picker_scene
@@ -6247,6 +6234,10 @@ impl State {
         let Some(area) = area else {
             return;
         };
+        self.paint_picker_scene(area);
+    }
+
+    fn paint_picker_scene(&mut self, area: Rect) {
         match self.scene_under(area) {
             Ok(target) => {
                 self.picker_scene = Some(FlyoutScene {
