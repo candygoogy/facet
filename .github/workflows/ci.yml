@@ -493,7 +493,8 @@ jobs:
 
           Invoke-Program (Join-Path $appDir 'unins000.exe') @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') 60
           $deadline = (Get-Date).AddSeconds(15)
-          while ((Test-Path -LiteralPath $appDir) -and (Get-Date) -lt $deadline) {
+          # The uninstaller removes the temporary folders after the program folder.
+          while ((@($appDir) + $temporary | Where-Object { Test-Path -LiteralPath $_ }) -and (Get-Date) -lt $deadline) {
             Start-Sleep -Milliseconds 50
           }
           if (Test-Path -LiteralPath $facetExe) {
