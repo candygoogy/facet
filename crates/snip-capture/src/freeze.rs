@@ -206,12 +206,18 @@ impl CleanPicture {
 }
 
 impl FrozenMonitor {
-    /// Analysis reads can seed a match only when the picture is settled. A screenshot
-    /// with a visible pointer over the requested part cannot use that background.
-    fn read_frame(&self, part: Rect, clean: bool) -> Option<&staging::Frame> {
-        (!matches!(self.clean, Clean::Pending { .. })
-            && (clean || !self.cursor.as_ref().is_some_and(|c| c.drawn_in(part))))
-        .then_some(&self.staged_frame)
+    /// Only a settled monitor can share the background of an analysis read.
+    fn read_frame(&self, part: Rect, clean: bool) -> staging::Read<'_> {
+        if matches!(self.clean, Clean::Pending { .. }) {
+            return staging::Read::Independent;
+        }
+        if !clean && let Some(p) = self.cursor.as_ref().and_then(|c| c.drawn_in(part)) {
+            return match self.staged_frame.get() {
+                Some(&id) => staging::Read::WithPointer(id, pointer::area(p, self.bounds)),
+                None => staging::Read::Independent,
+            };
+        }
+        staging::Read::Background(&self.staged_frame)
     }
 
     fn clean_note(&self) -> CleanPicture {
@@ -646,7 +652,7 @@ impl Frozen {
                     .bounds
                     .intersect(&bounds)
                     .filter(|r| staging::large_bgra(*r))
-                    .and_then(|r| next.read_frame(r, clean)),
+                    .and_then(|r| next.read_frame(r, clean).exact()),
                 _ => None,
             };
             if let Some(staged) = gpu.stage_part(
@@ -659,7 +665,7 @@ impl Frozen {
             )? {
                 // A match is already clean and can start at a nonzero offset.
                 if clean
-                    && staged.cached.is_none()
+                    && staged.pending
                     && let Some(c) = &m.cursor
                 {
                     c.clean_read(gpu.context, &staged.texture, part);
@@ -667,7 +673,7 @@ impl Frozen {
                 parts.push((part, staged));
             }
         }
-        if parts.iter().any(|(_, staged)| staged.cached.is_none()) {
+        if parts.iter().any(|(_, staged)| staged.pending) {
             self.flush();
         }
         Ok(parts)
@@ -2653,7 +2659,7 @@ impl Gpu<'_> {
         area: &D3D11_BOX,
         format: DXGI_FORMAT,
     ) -> Result<Option<Staged>, CaptureError> {
-        self.stage_part(src, area, format, None, false, None)
+        self.stage_part(src, area, format, staging::Read::Independent, false, None)
     }
 
     fn stage_part(
@@ -2661,7 +2667,7 @@ impl Gpu<'_> {
         src: &ID3D11Texture2D,
         area: &D3D11_BOX,
         format: DXGI_FORMAT,
-        frame: Option<&staging::Frame>,
+        frame: staging::Read<'_>,
         whole: bool,
         last: Option<&staging::Frame>,
     ) -> Result<Option<Staged>, CaptureError> {
@@ -2671,42 +2677,59 @@ impl Gpu<'_> {
             return Ok(None);
         }
         let row = w as usize * bytes_per_pixel(format) as usize;
-        let mut cached = None;
+        let mut offset = (0, 0);
+        let mut copy = Some((*area, 0, 0));
         // A selection of any size can use a completed edge read. Otherwise only
         // a large part borrows a texture and uses its top-left corner.
         let need = staging::Shape::new(self.device, format, w, h);
         let bytes = row.saturating_mul(h as usize);
         let borrowed = staging::take(need, frame, whole, bytes, last);
-        let (staging, lease) = if let Some((shape, kept, same)) = borrowed {
-            if same {
+        let (staging, lease) = if let Some((shape, kept, transfer)) = borrowed {
+            use staging::Transfer;
+            if !matches!(transfer, Transfer::Copy) {
                 if area.right > shape.w || area.bottom > shape.h {
                     return Err(CaptureError::Unsupported);
                 }
-                cached = Some((area.left * bytes_per_pixel(format), area.top));
+                offset = (area.left * bytes_per_pixel(format), area.top);
+                // The selected background still lives at monitor coordinates.
+                // Keep it there even for a crop, replacing just the pointer overlap.
+                copy = match transfer {
+                    Transfer::Pointer(p) => Some((p, p.left, p.top)),
+                    _ => None,
+                };
             }
             let texture = match kept {
                 Some(texture) => texture,
                 None => self.texture(w, h, format, Use::Staging, None)?,
             };
-            (texture.clone(), staging::Lease::keep(shape, texture, same))
+            (
+                texture.clone(),
+                staging::Lease::keep(shape, texture, copy.is_none()),
+            )
         } else {
             (
                 self.texture(w, h, format, Use::Staging, None)?,
                 staging::Lease::none(),
             )
         };
-        if cached.is_none() {
-            // SAFETY: both textures are on our device with the same format. `area` lies inside
-            // `src` (callers derive it from its size) and fits the staging texture.
+        if let Some((ref source, x, y)) = copy {
+            // SAFETY: different, unmapped textures on our device with the same format.
+            // The requested area fits at (0, 0). A pointer patch is clipped to the
+            // request and its original coordinates were checked against the texture above.
             unsafe {
                 self.context
-                    .CopySubresourceRegion(&staging, 0, 0, 0, 0, src, 0, Some(area))
+                    .CopySubresourceRegion(&staging, 0, x, y, 0, src, 0, Some(source))
             };
         }
         Ok(Some(Staged {
             context: self.context.clone(),
             texture: staging,
-            cached,
+            offset,
+            pending: copy.is_some(),
+            #[cfg(test)]
+            cached: copy.is_none().then_some(offset),
+            #[cfg(test)]
+            copied: copy.map(|(source, ..)| source),
             rows: h as usize,
             row,
             lease: Rc::new(lease),
@@ -2719,8 +2742,14 @@ impl Gpu<'_> {
 pub(crate) struct Staged {
     context: ID3D11DeviceContext,
     texture: ID3D11Texture2D,
-    /// Left offset in bytes and top row in an already completed whole image.
+    /// Left offset in bytes and top row in the staging texture.
+    offset: (u32, u32),
+    /// A copy was submitted, including a patch onto an earlier completed read.
+    pending: bool,
+    #[cfg(test)]
     cached: Option<(u32, u32)>,
+    #[cfg(test)]
+    copied: Option<D3D11_BOX>,
     rows: usize,
     /// Bytes of one row of pixels.
     row: usize,
@@ -2764,7 +2793,7 @@ impl Staged {
             Ok(()) => {}
         }
         let pitch = mapped.RowPitch as usize;
-        let (left, top) = self.cached.unwrap_or_default();
+        let (left, top) = self.offset;
         let left = left as usize;
         let usable = !mapped.pData.is_null() && pitch >= left + self.row && self.rows > 0;
         // The entire crop was checked against the texture's dimensions in stage_part.
@@ -2988,7 +3017,7 @@ mod tests {
         )
     }
 
-    fn check_rows(staged: &Staged, picture: &snip_geometry::Bitmap) {
+    pub(super) fn check_rows(staged: &Staged, picture: &snip_geometry::Bitmap) {
         let mapped = staged.map(true).unwrap().unwrap();
         let row = picture.size.w as usize * 4;
         assert_eq!(staged.row, row);

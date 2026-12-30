@@ -169,6 +169,78 @@ fn a_cached_background_serves_crops_that_do_not_need_the_shown_pointer() {
 }
 
 #[test]
+fn a_completed_background_needs_only_the_shown_pointer_inside_a_large_selection() {
+    let _serial = crate::staging::tests::SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let bounds = rect(-811, -300, -10, 359);
+    let mark = rect(-165, -12, -133, 20);
+    let mut f = frozen(&[bounds], &[picture(bounds, None)]);
+    include(&mut f, cursor(mark));
+    for r in [bounds, rect(-761, -200, -149, 310)] {
+        let expected = picture(r, Some(mark));
+        let first = f.stage_parts(r, false).unwrap();
+        assert_eq!(first[0].1.copied, Some(area(r, bounds)));
+        crate::freeze::tests::check_rows(&first[0].1, &expected);
+        drop(first);
+        luma(&f, bounds);
+        let shown = f.stage_parts(r, false).unwrap();
+        // A later tool change must not change the pixels already queued.
+        assert!(f.show_pointer(false));
+        let staged = &shown[0].1;
+        crate::freeze::tests::check_rows(staged, &expected);
+        assert_eq!(staged.cached, None);
+        assert_eq!(
+            staged.copied,
+            Some(area(mark.intersect(&r).unwrap(), bounds))
+        );
+        drop(shown);
+        // Even a successful map of the patch no longer holds a clean background.
+        let hidden = f.stage_parts(r, false).unwrap();
+        assert_eq!(hidden[0].1.copied, Some(area(r, bounds)));
+        crate::freeze::tests::check_rows(&hidden[0].1, &picture(r, None));
+        drop(hidden);
+        assert!(f.show_pointer(true));
+    }
+    crate::staging::release_of(&f.device);
+}
+
+#[test]
+fn a_cancelled_pointer_copy_cannot_seed_a_later_clean_read() {
+    let _serial = crate::staging::tests::SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let bounds = rect(-640, -30, 0, 450);
+    let mark = rect(-9, 8, 7, 24);
+    let mut f = frozen(&[bounds], &[picture(bounds, None)]);
+    include(&mut f, cursor(mark));
+    luma(&f, bounds);
+    let cancelled = f.stage_parts(bounds, false).unwrap();
+    assert_eq!(
+        cancelled[0].1.copied,
+        Some(area(mark.intersect(&bounds).unwrap(), bounds))
+    );
+    drop(cancelled);
+    let clean = f.stage_parts(bounds, true).unwrap();
+    assert_eq!(clean[0].1.copied, Some(area(bounds, bounds)));
+    crate::freeze::tests::check_rows(&clean[0].1, &picture(bounds, None));
+    // Keep that completed read on loan. Another freeze of exactly the same
+    // display leaves different pixels in the only available staging texture.
+    let other = Bitmap::new(bounds.size());
+    let different =
+        Frozen::from_pictures(&f.device, f.layout(), std::slice::from_ref(&other)).unwrap();
+    let stale = different.stage_parts(bounds, true).unwrap();
+    crate::freeze::tests::check_rows(&stale[0].1, &other);
+    drop(stale);
+    let now = f.stage_parts(bounds, false).unwrap();
+    assert_eq!(now[0].1.copied, Some(area(bounds, bounds)));
+    crate::freeze::tests::check_rows(&now[0].1, &picture(bounds, Some(mark)));
+    drop(now);
+    drop(clean);
+    crate::staging::release_of(&f.device);
+}
+
+#[test]
 fn a_pointer_on_one_display_leaves_the_other_displays_analysis_ready() {
     let _serial = crate::staging::tests::SERIAL
         .lock()
