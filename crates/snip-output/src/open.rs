@@ -114,14 +114,7 @@ pub fn openable_size(w: u32, h: u32) -> bool {
 
 /// Whether `path` has one of the four picture extensions Facet opens (case-insensitive).
 pub fn supported_extension(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    ext.eq_ignore_ascii_case("png")
-        || ext.eq_ignore_ascii_case("jpg")
-        || ext.eq_ignore_ascii_case("jpeg")
-        || ext.eq_ignore_ascii_case("bmp")
-        || ext.eq_ignore_ascii_case("webp")
+    snip_win::open_with::media(path) == Some(snip_win::open_with::Media::Picture)
 }
 
 /// What header inspection found before decoding.

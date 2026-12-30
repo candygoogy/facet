@@ -102,28 +102,49 @@ fn property(store: &IPropertyStore, key: &PROPERTYKEY, value: &str) -> Result<()
     }
 }
 
-/// Keep with a visible Home, editor or player. Drop before destroying the HWND.
-pub struct WindowId(IPropertyStore);
+/// Group a taskbar window with the installed shortcut before its first show.
+/// The window owns the property, even when a toolkit owns the HWND.
+pub fn identify(owner: isize) -> Result<()> {
+    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::WM_DESTROY;
 
-impl WindowId {
-    /// Group just this window with the installed shortcut. Hidden Core and
-    /// capture windows never need to contact the taskbar.
-    pub fn attach(hwnd: isize) -> Result<Self> {
-        // SAFETY: the shell validates the HWND and returns an owned interface.
-        let store = unsafe { SHGetPropertyStoreForWindow(HWND(hwnd as *mut _))? };
-        property(&store, &PKEY_AppUserModel_ID, APP_ID)?;
-        Ok(Self(store))
+    unsafe extern "system" fn clear(
+        hwnd: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+        id: usize,
+        _: usize,
+    ) -> LRESULT {
+        if msg == WM_DESTROY {
+            // SAFETY: the owner thread is destroying this HWND. Clear the
+            // property before DefSubclassProc continues window destruction.
+            unsafe {
+                let _ = RemoveWindowSubclass(hwnd, Some(clear), id);
+                if let Ok(store) = SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) {
+                    let _ = store.SetValue(&PKEY_AppUserModel_ID, &PROPVARIANT::default());
+                }
+            }
+        }
+        // SAFETY: forward the window's original message and arguments.
+        unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
     }
-}
-
-impl Drop for WindowId {
-    fn drop(&mut self) {
-        // SAFETY: VT_EMPTY releases the property on the window's own store.
-        let _ = unsafe {
-            self.0
-                .SetValue(&PKEY_AppUserModel_ID, &PROPVARIANT::default())
-        };
+    if cfg!(any(test, feature = "test-hooks")) {
+        return Ok(());
     }
+    let hwnd = HWND(owner as *mut _);
+    // SAFETY: the creating thread owns this HWND. No callback data or
+    // references escape. Install one callback/ID pair on each window.
+    unsafe {
+        let store = SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd)?;
+        SetWindowSubclass(hwnd, Some(clear), 1, 0).ok()?;
+        if let Err(e) = property(&store, &PKEY_AppUserModel_ID, APP_ID) {
+            let _ = RemoveWindowSubclass(hwnd, Some(clear), 1);
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 fn with_list(run: impl FnOnce(&ICustomDestinationList) -> Result<()>) -> Result<()> {

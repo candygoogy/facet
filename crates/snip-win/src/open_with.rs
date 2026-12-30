@@ -123,6 +123,36 @@ pub fn footprint(fp: &mut Footprint) {
     }
 }
 
+/// Match Setup's HandElevated guard. A split-token administrator must
+/// register from the normal desktop, never from the raised process.
+pub fn normal_rights() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION_TYPE, TOKEN_QUERY, TokenElevationType,
+        TokenElevationTypeDefault, TokenElevationTypeLimited,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut token = HANDLE::default();
+    let mut kind = TOKEN_ELEVATION_TYPE::default();
+    let mut returned = 0;
+    // SAFETY: query this process only. The writable structure and size
+    // match TokenElevationType. Close only a successfully opened handle.
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let read = GetTokenInformation(
+            token,
+            TokenElevationType,
+            Some((&raw mut kind).cast()),
+            size_of_val(&kind) as u32,
+            &mut returned,
+        );
+        let _ = CloseHandle(token);
+        read.is_ok() && (kind == TokenElevationTypeDefault || kind == TokenElevationTypeLimited)
+    }
+}
+
 /// Register an installed executable. Never run this on a normal launch.
 /// The caller notifies Explorer after success or rollback.
 pub fn install(file: &Path, store: &mut dyn Store, exe: &Path) -> Result<(), WinError> {

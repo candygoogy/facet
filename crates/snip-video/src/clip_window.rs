@@ -2095,6 +2095,9 @@ impl State {
             self.first_image = FirstImage::Awaited;
         }
         self.paint(Instant::now());
+        if let Err(e) = snip_win::taskbar::identify(self.hwnd.0 as isize) {
+            warn!("clip: cannot group taskbar button: {e}");
+        }
         // SAFETY: our window, on its thread.
         let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNORMAL) };
         // As the editor: a show whose activation Windows refuses (opened from the

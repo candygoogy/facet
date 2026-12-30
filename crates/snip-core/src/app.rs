@@ -4283,6 +4283,14 @@ impl App {
             // A launch starts the helper itself; this is for one handed over to Core.
             Command::Window(window) => self.open_ui(window),
             Command::Open(path) => self.open_picture_command(path),
+            Command::Shell(action) => {
+                if let Err(why) = action.run(self, App::external_clip) {
+                    self.show_toast(
+                        self.toast_area(),
+                        ToastSays::Say(snip_render::ToastKind::Problem, why),
+                    );
+                }
+            }
             // Its own launch does the work, after ending Core; one handed over is dropped.
             Command::UninstallCleanup => info!("uninstall-cleanup: not done by Core"),
         }

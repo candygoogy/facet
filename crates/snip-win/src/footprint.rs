@@ -85,6 +85,7 @@ pub fn registry_footprint() -> Footprint {
         fp.value(s.key, s.value);
     }
     screenclip::footprint(&mut fp);
+    crate::open_with::footprint(&mut fp);
     // The Windows notification's click handler. Its app ID lives on the Start
     // menu shortcut, which the installer owns, not in the registry.
     notification::footprint(&mut fp);
@@ -171,7 +172,14 @@ mod tests {
         // names Facet no longer uses; last Task Manager's startup on/off under both names.
         assert_eq!(
             values.len(),
-            screenclip::journal_ids().count() + notification::journal_ids().count() + 2 + 4 + 8 + 2,
+            screenclip::journal_ids().count()
+                + notification::journal_ids().count()
+                + 2
+                + 4
+                + 8
+                + 2
+                + 8
+                + 2 * crate::open_with::TYPES.len(),
             "{values:?}"
         );
         assert!(

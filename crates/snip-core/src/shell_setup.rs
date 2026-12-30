@@ -17,7 +17,7 @@ const FOLDER: &str = "Facet.Shell";
 /// Called by Setup alone. Keep the journal beside the installed files so
 /// registering before first launch cannot obstruct legacy data migration.
 pub fn install(exe: &Path) -> Result<(), String> {
-    if cfg!(feature = "test-hooks") {
+    if cfg!(any(test, feature = "test-hooks")) || !open_with::normal_rights() {
         return Err("Shell registration requires the installed program".into());
     }
     let dir = exe
@@ -32,7 +32,7 @@ pub fn install(exe: &Path) -> Result<(), String> {
 /// Call from uninstall-cleanup after all Facet processes have stopped.
 /// Never delete the journal or icons if Windows refuses cleanup.
 pub fn uninstall(exe: &Path) -> Result<(), String> {
-    if cfg!(feature = "test-hooks") {
+    if cfg!(any(test, feature = "test-hooks")) {
         return Ok(());
     }
     let dir = exe

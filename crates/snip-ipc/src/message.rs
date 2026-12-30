@@ -22,6 +22,11 @@ pub enum Request {
     /// Pin the picture on the clipboard to the screen ("Pin from clipboard"); refused while
     /// Pin to screen is off.
     PinClipboard,
+    /// One Explorer selection or one taskbar task. No other commands.
+    Shell {
+        /// The verb and its single argument, checked again by Core.
+        args: [String; 2],
+    },
     /// Open a picture file (PNG, JPG, BMP or WebP) in the editor.
     OpenPicture {
         /// Path to the picture file on disk.

@@ -32,12 +32,13 @@ pub enum IpcError {
     Windows(i32),
 }
 
-const REQUEST_TYPES: [&str; 16] = [
+const REQUEST_TYPES: [&str; 17] = [
     "PrepareUpdate",
     "Capture",
     "TextExtractor",
     "PinClipboard",
     "OpenPicture",
+    "Shell",
     "OpenClipboard",
     "Record",
     "Pause",
