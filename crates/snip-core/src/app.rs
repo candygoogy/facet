@@ -1515,16 +1515,31 @@ fn place_png(
     let name = crate::sharing::png_name(folder, source);
     let bytes = png_copy_bytes(&picture, || ticket.superseded())?;
     drop(picture);
-    let path = snip_output::write_unique(folder, &name, &bytes)
+    let file = snip_output::write_unique_tracked(folder, &name, &bytes)
         .map_err(|_| png_failure("cannot write PNG copy"))?;
     drop(bytes);
-    let result = place(std::slice::from_ref(&path), ticket);
+    let result = place(std::slice::from_ref(file.path_buf()), ticket);
     // Unknown means the owner may already have published this path. Leave it
     // to the usual sweep, which protects files the clipboard still references.
     if !matches!(result, Ok(()) | Err(snip_output::ClipError::Unknown)) {
-        let _ = std::fs::remove_file(path);
+        file.remove();
     }
     result
+}
+
+fn drag_png<E>(
+    folder: &Path,
+    source: Option<&str>,
+    png: &[u8],
+    drag: impl FnOnce(&Path) -> Result<bool, E>,
+) -> Result<Result<bool, E>, std::io::Error> {
+    let name = crate::sharing::png_name(folder, source);
+    let file = snip_output::write_unique_tracked(folder, &name, png)?;
+    let result = drag(file.path());
+    if !matches!(result, Ok(true)) {
+        file.remove();
+    }
+    Ok(result)
 }
 
 /// The worker thread that encodes and saves, one picture after the other.
@@ -9754,15 +9769,7 @@ impl App {
         }
         let started = Instant::now();
         let folder = snip_ipc::temporary_recordings_folder(&self.data_dir);
-        let name = crate::sharing::png_name(&folder, self.pins.transfer_name(id).as_deref());
-        let path = match snip_output::write_unique(&folder, &name, png.as_slice()) {
-            Ok(path) => path,
-            Err(e) => {
-                warn!(kind=?e.kind(), "pin: cannot write its picture to drag it out");
-                self.say_drag_failed(id);
-                return;
-            }
-        };
+        let source = self.pins.transfer_name(id);
         let thumb = self.pins.thumb(id);
         let offset = match (thumb.as_deref(), self.pins.rect(id)) {
             (Some(t), Some(r)) => (
@@ -9771,16 +9778,18 @@ impl App {
             ),
             _ => (0, 0),
         };
-        info!(pin = id.0, ms = ms_since(started), "pin: dragged out");
-        match snip_output::drag_out(&path, &png, thumb.as_deref(), offset) {
-            Ok(true) => info!(pin = id.0, "pin: dropped"),
-            Ok(false) => {
-                let _ = std::fs::remove_file(&path);
-                info!(pin = id.0, "pin: drag finished");
+        match drag_png(&folder, source.as_deref(), png.as_slice(), |path| {
+            info!(pin = id.0, ms = ms_since(started), "pin: dragged out");
+            snip_output::drag_out(path, &png, thumb.as_deref(), offset)
+        }) {
+            Ok(Ok(true)) => info!(pin = id.0, "pin: dropped"),
+            Ok(Ok(false)) => info!(pin = id.0, "pin: drag finished"),
+            Ok(Err(e)) => {
+                warn!("pin: cannot drag it out: {e}");
+                self.say_drag_failed(id);
             }
             Err(e) => {
-                warn!("pin: cannot drag it out: {e}");
-                let _ = std::fs::remove_file(&path);
+                warn!(kind=?e.kind(), "pin: cannot write its picture to drag it out");
                 self.say_drag_failed(id);
             }
         }
@@ -19207,6 +19216,96 @@ enabled = false
         assert!(bytes.windows(2).all(|pair| pair[0] == pair[1]));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_png_copy_keeps_replacement_file() {
+        let dir = scratch_dir("png-replacement");
+        let path = dir.join("Design.png");
+        let moved = dir.join("Design.moved");
+        let mut bitmap = snip_geometry::Bitmap::new(snip_geometry::Size { w: 12, h: 6 });
+        bitmap.bgra.fill(255);
+        let result = place_png(
+            &dir,
+            Some("Design.jpg"),
+            SaveInput::Ready(Arc::new(bitmap)),
+            snip_output::ClipTicket::at_sequence(42),
+            &move |files, _| {
+                assert_eq!(files[0], path);
+                std::fs::rename(&files[0], files[0].with_extension("moved")).unwrap();
+                std::fs::write(&files[0], b"replacement").unwrap();
+                Err(snip_output::ClipError::Busy)
+            },
+        );
+        assert!(matches!(result, Err(snip_output::ClipError::Busy)));
+        let moved_exists = moved.exists();
+        let replacement = std::fs::read(dir.join("Design.png")).ok();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(moved_exists);
+        assert_eq!(replacement.as_deref(), Some(b"replacement".as_slice()));
+    }
+
+    #[test]
+    fn failed_png_copy_and_pin_drag_clean_own_file_but_keep_replacements() {
+        let dir = scratch_dir("png-drag-identity");
+        let mut bitmap = snip_geometry::Bitmap::new(snip_geometry::Size { w: 8, h: 4 });
+        bitmap.bgra.fill(200);
+        // Untouched file is removed when copy fails.
+        let (sent, created) = mpsc::channel();
+        let failed = place_png(
+            &dir,
+            Some("Clean.jpg"),
+            SaveInput::Ready(Arc::new(bitmap)),
+            snip_output::ClipTicket::at_sequence(43),
+            &move |files, _| {
+                sent.send(files[0].clone()).unwrap();
+                Err(snip_output::ClipError::Busy)
+            },
+        );
+        assert!(matches!(failed, Err(snip_output::ClipError::Busy)));
+        assert!(!created.try_recv().unwrap().exists());
+
+        // Cancelled and failed pin drags never delete a replacement file.
+        for outcome in [Ok(false), Err("cancelled")] {
+            let sub = dir.join(if outcome.is_ok() { "cancel" } else { "error" });
+            let moved = sub.join("Pin.moved");
+            let mut dragged = None;
+            let result = drag_png(&sub, Some("Pin.jpg"), b"png-bytes", |path| {
+                dragged = Some(path.to_path_buf());
+                std::fs::rename(path, &moved).unwrap();
+                std::fs::write(path, b"replacement").unwrap();
+                outcome
+            })
+            .unwrap();
+            assert_eq!(result, outcome);
+            assert_eq!(std::fs::read(&moved).unwrap(), b"png-bytes");
+            assert_eq!(std::fs::read(dragged.unwrap()).unwrap(), b"replacement");
+        }
+
+        // Untouched cancelled pin drag removes its own file; dropped drag keeps it.
+        let mut cancelled_path = None;
+        assert_eq!(
+            drag_png(&dir, Some("Gone.jpg"), b"temp", |path| {
+                cancelled_path = Some(path.to_path_buf());
+                Ok::<bool, ()>(false)
+            })
+            .unwrap(),
+            Ok(false)
+        );
+        assert!(!cancelled_path.unwrap().exists());
+
+        let mut dropped_path = None;
+        assert_eq!(
+            drag_png(&dir, Some("Kept.jpg"), b"kept", |path| {
+                dropped_path = Some(path.to_path_buf());
+                Ok::<bool, ()>(true)
+            })
+            .unwrap(),
+            Ok(true)
+        );
+        assert_eq!(std::fs::read(dropped_path.unwrap()).unwrap(), b"kept");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
