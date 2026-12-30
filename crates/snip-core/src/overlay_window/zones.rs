@@ -214,8 +214,8 @@ pub(crate) trait ZoneProvider {
     fn prefetch(&mut self, _id: u64, _window: Rect) {}
     /// Takes in what came in; true when the overlay should hit test again.
     fn poll(&mut self) -> bool;
-    /// Poll without waiting if the window still has a reply outstanding.
-    fn poll_ready_parts(&mut self, id: u64) -> bool;
+    /// Check for a queued reply before lighting a window or native child.
+    fn poll_ready_parts(&mut self, id: u64, current: ZoneKind) -> bool;
     /// The best tree of window `id` so far.
     fn get(&self, id: u64) -> Option<&ZoneTree>;
     fn refining_child(&self, _id: u64) -> bool {
@@ -279,8 +279,12 @@ impl ZoneProvider for ZoneSource {
     fn poll(&mut self) -> bool {
         ZoneSource::poll(self)
     }
-    fn poll_ready_parts(&mut self, id: u64) -> bool {
-        self.pending(id) && self.poll()
+    fn poll_ready_parts(&mut self, id: u64, current: ZoneKind) -> bool {
+        match current {
+            ZoneKind::Window => self.poll_before_window(id),
+            ZoneKind::Child => self.pending(id) && self.poll(),
+            _ => false,
+        }
     }
     fn get(&self, id: u64) -> Option<&ZoneTree> {
         ZoneSource::get(self, id)
@@ -2154,17 +2158,28 @@ impl State {
         }
         let mut zone = self.follow_zone(p);
         // A completed parts read can be in the queue while its wake is
-        // still behind this timer. A native pane, once lit, stays put.
-        // Check before committing it, without waiting or polling on moves.
-        if let Some(s) = &self.session
-            && matches!(s.zones.chain.as_slice(), [_, child]
-                if child.kind == ZoneKind::Child && Some(child.rect) == zone && child.rect.contains(p))
+        // still behind this timer. Use it before lighting a window or
+        // committing to a native pane, without waiting or polling on moves.
+        if self.rectangle_zones == RectangleZones::Parts
+            && let Some(s) = &self.session
             && s.zones.occluders.is_empty()
+            && let Some(last) = s.zones.chain.last()
+            && Some(last.rect) == zone
+            && last.rect.contains(p)
+            && matches!(
+                (s.zones.chain.len(), last.kind),
+                (1, ZoneKind::Window) | (2, ZoneKind::Child)
+            )
             && let (Some(id), Some(src)) = (s.zones.window, &mut self.zone_source)
-            && src.poll_ready_parts(id)
+            && src.poll_ready_parts(id, last.kind)
         {
+            let bare = last.kind == ZoneKind::Window;
             self.note_zone_delivery();
-            zone = self.refine_native(p);
+            zone = if bare {
+                self.follow_zone(p)
+            } else {
+                self.refine_native(p)
+            };
             self.prefetch_zones();
             self.zones_to_snap();
         }

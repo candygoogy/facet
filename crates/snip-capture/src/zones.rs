@@ -791,6 +791,9 @@ pub struct ZoneSource {
     children: Sender<Job>,
     parts: Sender<Job>,
     done: Receiver<Done>,
+    /// A reply looked at by the settle timer still belongs at the front
+    /// of the queue until the next ordinary poll.
+    next_reply: Option<Done>,
     /// The current session; the workers skip jobs of an older one.
     session: Arc<AtomicU64>,
     wake: Option<Wake>,
@@ -879,6 +882,7 @@ impl ZoneSource {
             children: children_tx,
             parts: parts_tx,
             done,
+            next_reply: None,
             session,
             wake: None,
             cache: IdMap::default(),
@@ -944,6 +948,7 @@ impl ZoneSource {
         self.cards = Vec::new();
         self.windows_asked = false;
         *self.desktop.get_mut() = IdMap::default();
+        self.next_reply = None;
         while self.done.try_recv().is_ok() {}
     }
 
@@ -1305,13 +1310,36 @@ impl ZoneSource {
             .or_insert_with(|| is_shell_desktop(hwnd_of(id)))
     }
 
+    /// A complete controls tree can already be waiting when the settle
+    /// timer is about to light the window. Poll early only if that reply is first.
+    /// A native pane still being refined keeps its normal delivery and grace time.
+    pub fn poll_before_window(&mut self, id: u64) -> bool {
+        if !self.pending(id) {
+            return false;
+        }
+        if self.next_reply.is_none() {
+            self.next_reply = self.done.try_recv().ok();
+        }
+        self.next_reply.as_ref().is_some_and(|reply| {
+            reply.id == id
+                && reply.session == self.session.load(Ordering::Relaxed)
+                && self
+                    .cache
+                    .get(&id)
+                    .is_some_and(|e| e.window == reply.window)
+                && matches!(reply.stage, Stage::Parts | Stage::Browser)
+                && matches!(&reply.outcome, Outcome::Tree(tree)
+                    if tree.len() > tree.child_count() + 1)
+        }) && self.poll()
+    }
+
     /// Takes in what the workers finished. True when a tree or the window list changed, or
     /// a window's parts were put off for a newer request, so the overlay hit tests again
     /// (and asks again for the window still under the pointer).
     pub fn poll(&mut self) -> bool {
         let session = self.session.load(Ordering::Relaxed);
         let mut changed = false;
-        while let Ok(mut done) = self.done.try_recv() {
+        while let Some(mut done) = self.next_reply.take().or_else(|| self.done.try_recv().ok()) {
             if done.session != session {
                 continue;
             }
@@ -7789,6 +7817,106 @@ mod tests {
     }
 
     #[test]
+    fn before_first_light_only_a_completed_control_can_beat_the_wake() {
+        let w = rect(0, 0, 1000, 800);
+        let child = child_zone(rect(250, 0, 1000, 800));
+        let button = part(50_000, rect(280, 150, 660, 300), 2);
+        let ready = ZoneTree::new(w, [child, button]);
+        for (stage, reply, early) in [
+            (
+                Stage::Children,
+                Outcome::Tree(ZoneTree::new(w, [child])),
+                false,
+            ),
+            (
+                Stage::Parts,
+                Outcome::Tree(ZoneTree::new(w, [child])),
+                false,
+            ),
+            (Stage::Parts, Outcome::Partial(ready.clone()), false),
+            (Stage::Parts, Outcome::Retrying(ready.clone()), false),
+            (Stage::Parts, Outcome::Tree(ready.clone()), true),
+        ] {
+            let (mut source, children, done, jobs) = source_with_parts();
+            source.begin_session(Arc::new(|| {}));
+            source.request(1, w, true);
+            let native = children.try_recv().unwrap();
+            let job = jobs.try_recv().unwrap();
+            assert!(!source.poll_before_window(1));
+            let request = if stage == Stage::Children {
+                &native
+            } else {
+                &job
+            };
+            finish(&done, request, stage, reply);
+            assert_eq!(source.poll_before_window(1), early);
+            assert_eq!(source.get(1).unwrap().len() > 1, early);
+            assert_eq!(source.poll(), !early);
+            assert!(source.get(1).unwrap().len() > 1);
+            assert!(!source.poll());
+        }
+    }
+
+    #[test]
+    fn before_first_light_an_old_frame_cannot_release_a_new_native_pane() {
+        let w = rect(0, 0, 800, 600);
+        let moved = rect(50, 0, 850, 600);
+        let button = part(50_000, rect(100, 100, 350, 260), 1);
+        let pane = child_zone(rect(100, 80, 740, 540));
+        let (mut source, children, done, jobs) = source_with_parts();
+        source.begin_session(Arc::new(|| {}));
+        source.request(1, w, true);
+        let old = jobs.try_recv().unwrap();
+        let _ = children.try_recv().unwrap();
+        source.request(1, moved, true);
+        let native = children.try_recv().unwrap();
+        finish(
+            &done,
+            &old,
+            Stage::Parts,
+            Outcome::Tree(ZoneTree::new(w, [button])),
+        );
+        finish(
+            &done,
+            &native,
+            Stage::Children,
+            Outcome::Tree(ZoneTree::new(moved, [pane])),
+        );
+        assert!(!source.poll_before_window(1));
+        assert_eq!(source.get(1).unwrap().len(), 1);
+        assert!(source.poll());
+        assert_eq!(source.get(1).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn before_first_light_another_windows_reply_keeps_its_place_in_the_queue() {
+        let w = rect(0, 0, 800, 600);
+        let button = part(50_000, rect(100, 100, 350, 260), 1);
+        let (mut source, _children, done, jobs) = source_with_parts();
+        source.begin_session(Arc::new(|| {}));
+        for id in [2, 1] {
+            source.request(id, w, true);
+            let job = jobs.try_recv().unwrap();
+            finish(
+                &done,
+                &job,
+                Stage::Parts,
+                Outcome::Tree(ZoneTree::new(w, [button])),
+            );
+        }
+        // Neither the first look nor a retry can skip the other window.
+        for _ in 0..2 {
+            assert!(!source.poll_before_window(1));
+            assert_eq!(source.get(1).unwrap().len(), 1);
+            assert_eq!(source.get(2).unwrap().len(), 1);
+        }
+        assert!(source.poll());
+        assert_eq!(source.get(1).unwrap().len(), 2);
+        assert_eq!(source.get(2).unwrap().len(), 2);
+        assert!(!source.poll());
+    }
+
+    #[test]
     fn only_a_running_parts_read_can_refine_a_lone_native_child() {
         let w = rect(0, 0, 1000, 800);
         let child = child_zone(rect(250, 0, 1000, 800));
@@ -8024,6 +8152,7 @@ mod tests {
             children,
             parts,
             done,
+            next_reply: None,
             session: Arc::new(AtomicU64::new(0)),
             wake: None,
             cache: IdMap::default(),
