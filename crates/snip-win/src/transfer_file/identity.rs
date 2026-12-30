@@ -35,6 +35,40 @@ pub fn remove(file: &File) -> io::Result<()> {
     .map_err(io::Error::other)
 }
 
+/// Sign a file Facet just created in its temporary folder, where a name such
+/// as Design.png does not tell whose it is. The signature is the fraction of
+/// a second in the creation time, worked out from the file's own index. It
+/// takes no second file or stream, and a paste elsewhere does not carry it.
+pub fn sign(file: &File) -> io::Result<()> {
+    use std::os::windows::fs::{FileTimesExt, MetadataExt};
+    let meta = file.metadata()?;
+    let second = meta.created()?
+        - std::time::Duration::from_nanos(meta.creation_time() % TICKS_PER_SECOND * 100);
+    let signed = second + std::time::Duration::from_nanos(signature(&information(file)?) * 100);
+    file.set_times(std::fs::FileTimes::new().set_created(signed))
+}
+
+/// Whether [`sign`] signed this very file. A file that took its name later
+/// has another index, even where Windows gives it the old creation time.
+pub fn signed(file: &File) -> io::Result<bool> {
+    use std::os::windows::fs::MetadataExt;
+    let created = file.metadata()?.creation_time();
+    Ok(created % TICKS_PER_SECOND == signature(&information(file)?))
+}
+
+/// File times count steps of 100 ns.
+const TICKS_PER_SECOND: u64 = 10_000_000;
+
+/// Never 0, which a file system with coarser times gives every file. Files
+/// signed by an earlier version rely on this, so it must stay the same.
+fn signature(info: &BY_HANDLE_FILE_INFORMATION) -> u64 {
+    let index = u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow);
+    let mut x = index ^ (u64::from(info.dwVolumeSerialNumber) << 16) ^ 0x4661_6365_7421_0901;
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (x ^ (x >> 31)) % (TICKS_PER_SECOND - 1) + 1
+}
+
 /// Keep the copy open from before it is moved to the public name.
 /// A rename is allowed. A concurrent rewrite must wait for the owner.
 pub fn hold(path: &Path) -> io::Result<File> {

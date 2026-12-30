@@ -542,6 +542,8 @@ fn write_unique_inner(
             .open(&to);
         match created {
             Ok(mut file) => {
+                // The temporary folder's sweep takes a familiar name only with this.
+                let _ = snip_win::transfer_file::identity::sign(&file);
                 if let Err(e) = file.write_all(bytes) {
                     let _ = snip_win::transfer_file::identity::remove(&file);
                     return Err(e);

@@ -376,6 +376,27 @@ pub struct Asked {
     pub reply: Sender<VideoReply>,
     /// After this the connection has answered "did not answer" already.
     pub deadline: Instant,
+    /// The temporary clip it asks to open ([`hold_temporary`]).
+    held: Option<std::fs::File>,
+}
+
+/// Keeps the clip `path` at its name while its request waits for the player: until that has
+/// opened it, a sweep or another program could move it or put another file there. Only one
+/// of the temporary folder of `data`. One that cannot be held opens as before.
+fn hold_temporary(path: &std::path::Path, data: Option<PathBuf>) -> Option<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    if !data.is_some_and(|d| snip_ipc::is_temporary_clip(path, &d)) {
+        return None;
+    }
+    std::fs::File::options()
+        .read(true)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+        .ok()
 }
 
 impl Asked {
@@ -391,7 +412,16 @@ impl Asked {
             request,
             reply,
             deadline: sent + wait.saturating_sub(REPLY_MARGIN),
+            held: None,
         }
+    }
+
+    /// Holds the temporary clip it asks to open, if it does.
+    fn holding(mut self, data: impl FnOnce() -> Option<PathBuf>) -> Asked {
+        if let VideoRequest::OpenClip { path } = &self.request {
+            self.held = hold_temporary(path, data());
+        }
+        self
     }
 
     /// The request and its answer's way while it may still be acted on at `now`; `None`
@@ -591,7 +621,7 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
                 REPLY_WAIT
             };
             let (reply_tx, reply_rx) = mpsc::channel();
-            let asked = Asked::new(req, reply_tx, Instant::now(), wait);
+            let asked = Asked::new(req, reply_tx, Instant::now(), wait).holding(link::data_dir);
             if tx.send(Event::Request(asked)).is_err() {
                 return VideoReply::Refused {
                     reason: "The video helper is closing".into(),
@@ -611,6 +641,10 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
         }
     };
     link::init(core_pipe);
+    let held = match &launch {
+        Launch::Clip(path) => hold_temporary(path, link::data_dir()),
+        _ => None,
+    };
     // A recording helper warms the recorder's device on its own thread first, so it is
     // made at the same time as the UI renderer's below; the encoder warms once the renderer
     // is there, so loading its DLLs does not hold up the helper's ready time.
@@ -653,6 +687,7 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
     };
     let mut app = App::new(Rc::new(renderer), tx, rx, waker, main_started);
     if let Some((path, external)) = clip {
+        app.held = held;
         let answer = app.open_video(path, external);
         info!(accepted = matches!(answer, VideoReply::Ok), "clip launch");
     } else {
@@ -868,6 +903,8 @@ struct App {
     renderer: Rc<Renderer>,
     /// The clip windows open; the helper stays while one is.
     clips: Vec<ClipWindow>,
+    /// The temporary clip of the request being acted on, for its player ([`hold_temporary`]).
+    held: Option<std::fs::File>,
     /// The clip window of a recording the user stopped, made hidden at the Stop to take the
     /// foreground while it may ([`ClipWindow::open_ahead`]); it joins `clips` once the file
     /// is closed, and goes if the clip does not open for review after all.
@@ -960,6 +997,7 @@ impl App {
         App {
             renderer,
             clips: Vec::new(),
+            held: None,
             ahead: None,
             session: Session::new(),
             job: None,
@@ -1236,10 +1274,12 @@ impl App {
     fn drain(&mut self) {
         while let Ok(e) = self.rx.try_recv() {
             match e {
-                Event::Request(asked) => {
+                Event::Request(mut asked) => {
+                    self.held = asked.held.take();
                     if let Some((r, reply)) = asked.live(Instant::now()) {
                         self.request(r, reply);
                     }
+                    self.held = None;
                 }
                 Event::Prepared(job, r) => {
                     self.workers = self.workers.saturating_sub(1);
@@ -1466,12 +1506,13 @@ impl App {
         }
         let waker = self.waker;
         let wake: crate::clip_window::Wake = Arc::new(move || waker.wake());
-        let create = if external {
-            ClipWindow::open_external
+        let renderer = Rc::clone(&self.renderer);
+        let window = if external {
+            ClipWindow::open_external(renderer, path, wake)
         } else {
-            ClipWindow::open
+            ClipWindow::open_held(renderer, path, wake, self.held.take())
         };
-        match create(Rc::clone(&self.renderer), path, wake) {
+        match window {
             Ok(w) => {
                 self.clips.push(w);
                 self.idle_exit = None;
@@ -3275,6 +3316,33 @@ mod tests {
         );
         assert!(a(&[]).is_err());
         assert!(a(&["record", "--other"]).is_err());
+    }
+
+    #[test]
+    fn a_temporary_clip_stays_at_its_name_while_its_request_waits() {
+        use std::fs;
+        let dir = crate::test_dir::TestDir::new("open-held");
+        let data = std::path::absolute(dir.as_ref()).unwrap();
+        let folder = snip_ipc::temporary_recordings_folder(&data);
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("Screen Recording 2026-12-30 131342.mp4");
+        let moved = folder.join("moved.mp4");
+        fs::write(&path, b"clip").unwrap();
+        let ask = |request| {
+            let (reply, _) = mpsc::channel();
+            Asked::new(request, reply, Instant::now(), REPLY_WAIT).holding(|| Some(data.clone()))
+        };
+        let queued = ask(VideoRequest::OpenClip { path: path.clone() });
+        assert!(fs::rename(&path, &moved).is_err(), "moved before it opened");
+        assert!(fs::remove_file(&path).is_err());
+        drop(queued);
+        fs::rename(&path, &moved).unwrap();
+        // The player of a file opened from Explorer has a lock of its own.
+        let queued = ask(VideoRequest::OpenExternalClip {
+            path: moved.clone(),
+        });
+        fs::rename(&moved, &path).unwrap();
+        drop(queued);
     }
 
     #[test]

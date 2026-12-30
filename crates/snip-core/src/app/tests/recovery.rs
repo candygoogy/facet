@@ -1847,6 +1847,16 @@ impl SaveProbe {
     }
 }
 
+/// Waits until nothing holds `picture`: a worker that has given its answer may still be on
+/// its way out with a reference.
+fn wait_until_released(picture: &std::sync::Weak<Bitmap>) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while picture.strong_count() != 0 {
+        assert!(Instant::now() < end, "the picture is still held");
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn decoding_during_a_lock_resumes_the_quit_question_only_on_return() {
     let mut p = SaveProbe::new();
@@ -1881,7 +1891,8 @@ fn decoding_during_a_lock_resumes_the_quit_question_only_on_return() {
     assert!(!p.app.quit && picture.upgrade().is_some());
     p.app.waiting.recovery.confirm = true;
     p.app.on_command(Command::Quit);
-    assert!(p.app.quit && picture.upgrade().is_none());
+    assert!(p.app.quit);
+    wait_until_released(&picture);
 }
 
 #[test]
@@ -2362,7 +2373,8 @@ fn an_edit_still_writing_at_failure_settles_the_capture() {
     p.app.settings.screenshots.auto_copy_edits = false;
     let picture = p.edit_around_failure(false);
     p.expect_no_more();
-    assert!(picture.upgrade().is_none() && !p.app.has_unsaved_picture());
+    assert!(!p.app.has_unsaved_picture());
+    wait_until_released(&picture);
 }
 
 #[test]

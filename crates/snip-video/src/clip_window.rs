@@ -931,6 +931,20 @@ pub fn load_clip(
     play_file(path, device)
 }
 
+/// Runs `load` with the clip `held` at its name, up to the remux at most: that puts a new
+/// file in its place.
+fn load_held<R>(
+    held: Option<std::fs::File>,
+    remuxing: &dyn Fn(),
+    load: impl FnOnce(&dyn Fn()) -> R,
+) -> R {
+    let held = std::cell::Cell::new(held);
+    load(&|| {
+        drop(held.take());
+        remuxing();
+    })
+}
+
 type ExternalSource = std::sync::OnceLock<snip_win::transfer_file::ExternalClip>;
 
 // Bound slow disk and network reads even when their windows close first.
@@ -1198,6 +1212,8 @@ struct State {
     sharing: Option<snip_win::share::Job>,
     polling_share: bool,
     opening_trim: Option<Arc<std::fs::File>>,
+    /// The clip a request asked for, held at its name until the next [`State::load`] ends.
+    opening_held: Option<std::fs::File>,
     failed_save: bool,
     renderer: Rc<Renderer>,
     /// The renderer's generation the swap chain was made on.
@@ -1354,8 +1370,22 @@ impl ClipWindow {
     /// `renderer` (made on a video-capable device), its player opened on a worker; `wake`
     /// wakes the loop when a worker reports. The window shows with its first frame.
     pub fn open(renderer: Rc<Renderer>, path: PathBuf, wake: Wake) -> Result<ClipWindow, WinError> {
+        Self::open_held(renderer, path, wake, None)
+    }
+
+    /// [`ClipWindow::open`] for a clip `held` at its name until its player has opened it.
+    pub(crate) fn open_held(
+        renderer: Rc<Renderer>,
+        path: PathBuf,
+        wake: Wake,
+        held: Option<std::fs::File>,
+    ) -> Result<ClipWindow, WinError> {
         let window = ClipWindow::make(renderer, path, wake)?;
-        window.state.borrow_mut().load(None);
+        {
+            let mut s = window.state.borrow_mut();
+            s.opening_held = held;
+            s.load(None);
+        }
         Ok(window)
     }
 
@@ -1840,6 +1870,7 @@ impl State {
             sharing: None,
             polling_share: false,
             opening_trim: None,
+            opening_held: None,
             failed_save: false,
             built_on: renderer.generation(),
             renderer,
@@ -1990,6 +2021,7 @@ impl State {
         self.sharing = None;
         let external = self.external.clone();
         let trim = self.opening_trim.clone();
+        let held = self.opening_held.take();
         if external.is_some() {
             self.set_busy(Some("Opening video…".to_owned()), Instant::now());
             self.relayout_bar();
@@ -2019,7 +2051,9 @@ impl State {
                     load_external(&guard, &path, &cancelled, || play_file(&path, &device))
                         .map_err(str::to_owned)
                 } else {
-                    load_clip(&path, &device, &remuxing, &cancelled).map_err(|e| e.to_string())
+                    load_held(held, &remuxing, |remuxing| {
+                        load_clip(&path, &device, remuxing, &cancelled).map_err(|e| e.to_string())
+                    })
                 };
                 drop(worker);
                 info!(
@@ -5759,6 +5793,29 @@ mod tests {
         report_trim(Ok(PendingTrim::new(gone.clone()).unwrap()), &no, 2, &tx);
         let exist = [shown.exists(), gone.exists(), cancelled.exists()];
         assert_eq!(exist, [true, false, false]);
+    }
+
+    #[test]
+    fn a_clip_is_held_until_its_player_or_the_remux_has_it() {
+        let dir = TestDir::new("load-held");
+        let (path, moved) = (dir.join("clip.mp4"), dir.join("moved.mp4"));
+        std::fs::write(&path, b"clip").unwrap();
+        let held = || {
+            use std::os::windows::fs::OpenOptionsExt;
+            let clip = std::fs::File::options()
+                .read(true)
+                .share_mode(3)
+                .open(&path);
+            Some(clip.unwrap())
+        };
+        load_held(held(), &|| unreachable!("a plain clip"), |_| {
+            assert!(std::fs::rename(&path, &moved).is_err());
+        });
+        load_held(held(), &|| {}, |remuxing| {
+            assert!(std::fs::rename(&path, &moved).is_err());
+            remuxing();
+            std::fs::rename(&path, &moved).unwrap();
+        });
     }
 
     /// The send can succeed just before the user closes the clip window.

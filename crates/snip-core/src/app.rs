@@ -1134,6 +1134,8 @@ thread_local! {
     /// Pictures still on their way to a window. An update waits for these too,
     /// but session end cannot wait for callbacks on its own thread.
     static PICTURES: Arc<UnderWay> = Arc::default();
+    /// The Open with change under way. Quit and session end wait for it, each for a time.
+    static OPEN_WITH: Arc<UnderWay> = Arc::default();
     /// Where the notifier's notices wait, for the hidden window's lock messages.
     static NOTICE_GATE: RefCell<Option<Arc<crate::notify::Gate>>> = const { RefCell::new(None) };
     /// Where the picture of the capture whose block is on the clipboard goes for its PNG
@@ -1358,6 +1360,10 @@ impl CountedWork {
 
     pub(crate) fn picture() -> Self {
         PICTURES.with(Self::start)
+    }
+
+    pub(crate) fn open_with() -> Self {
+        OPEN_WITH.with(Self::start)
     }
 
     fn start(work: &Arc<UnderWay>) -> Self {
@@ -11899,6 +11905,16 @@ pub(crate) fn finish_saves_for_session_end(limit: Duration) -> bool {
     left == 0
 }
 
+/// Waits for the Open with change under way, at most `limit`. Whether it is done: one cut
+/// short is made good at the next start, which applies the saved choice again.
+pub(crate) fn finish_open_with(limit: Duration) -> bool {
+    let done = OPEN_WITH.with(|work| work.wait(limit)) == 0;
+    if !done {
+        warn!("Open with: the change is left to the next start");
+    }
+    done
+}
+
 unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         // Handled by the loop; inside a modal loop the events wait in the channel.
@@ -12041,6 +12057,7 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 });
                 flush_settings_for_session_end();
                 finish_saves_for_session_end(SESSION_END_LIMIT.saturating_sub(started.elapsed()));
+                finish_open_with(SESSION_END_LIMIT.saturating_sub(started.elapsed()));
             }
             LRESULT(0)
         }
@@ -14009,6 +14026,30 @@ mod tests {
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(saved);
+    }
+
+    /// Signing out waits for an Open with change under way, and not for one that is stuck.
+    #[test]
+    fn the_session_end_waits_a_while_for_an_open_with_change() {
+        let dir = app_test_path("session-end-open-with");
+        let app = headless_app(&dir);
+        let work = CountedWork::open_with();
+        assert!(!finish_open_with(Duration::ZERO));
+        let ended = Arc::new(AtomicBool::new(false));
+        let worker = std::thread::spawn({
+            let ended = Arc::clone(&ended);
+            move || {
+                std::thread::sleep(Duration::from_millis(50));
+                ended.store(true, Ordering::Release);
+                drop(work);
+            }
+        });
+        // SAFETY: called as Windows calls it for the window, on its thread.
+        unsafe { core_proc(app.hwnd, WM_ENDSESSION, WPARAM(1), LPARAM(0)) };
+        assert!(ended.load(Ordering::Acquire));
+        worker.join().unwrap();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// What a killed Facet left of a save goes from the screenshots folder after the first

@@ -21,6 +21,7 @@ use snip_ipc::{
 use snip_output::{Kind, LocalTime, file_name, unique_path};
 use snip_render::ClipWarning;
 use snip_settings::{AfterStop, Settings};
+use snip_win::transfer_file::identity;
 use tracing::{error, info, warn};
 
 use crate::app::App;
@@ -1474,6 +1475,61 @@ fn old_enough(now: SystemTime, written: SystemTime) -> bool {
         .is_ok_and(|age| age > TEMPORARY_KEPT)
 }
 
+/// Whether `name` is one only Facet gives: a recording or screenshot by its time, a trimmed
+/// or numbered one of those, or a save's own temporary. Every file 0.9.0 and earlier left
+/// in the temporary folder has one. Newer files can keep a familiar name and are signed
+/// ([`identity::sign`]).
+fn own_name(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if let Some(rest) = name.strip_prefix('~') {
+        let stem = rest
+            .strip_suffix(".facet-tmp")
+            .or_else(|| rest.strip_suffix(".facet-trim"));
+        let owner = stem.and_then(|s| s.rsplit('.').next()?.split_once('-'));
+        return owner.is_some_and(|(pid, n)| number(pid) && number(n));
+    }
+    let timed = name
+        .strip_prefix("Screen Recording ")
+        .and_then(|n| n.strip_suffix(".mp4"))
+        .or_else(|| name.strip_prefix("Screenshot ")?.strip_suffix(".png"));
+    let Some((when, mut rest)) = timed.and_then(|n| n.split_at_checked(17)) else {
+        return false;
+    };
+    let is_time = when.bytes().zip(*b"0000-00-00 000000").all(|(c, p)| {
+        if p == b'0' {
+            c.is_ascii_digit()
+        } else {
+            c == p
+        }
+    });
+    while let Some((part, after)) = rest.strip_prefix(" (").and_then(|r| r.split_once(')')) {
+        if part != "trimmed" && !number(part) {
+            return false;
+        }
+        rest = after;
+    }
+    is_time && rest.is_empty()
+}
+
+/// Whether Facet made the file `name` of the temporary folder, open as `file`. One nobody
+/// can vouch for stays: a person or another program may have put it there.
+fn made_by_facet(name: &OsStr, file: Option<&std::fs::File>) -> bool {
+    own_name(name) || file.is_some_and(|f| identity::signed(f).unwrap_or(false))
+}
+
+/// Opens `path` to read what it is, whoever else has it open; a link is not followed.
+fn look_at(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES};
+    std::fs::File::options()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+}
+
 /// A new recording, trim or picture can take an old file's name while we
 /// check the clipboard. Recheck the age and delete through the same handle.
 fn remove_old_clip(path: &Path, now: SystemTime) -> std::io::Result<bool> {
@@ -1487,10 +1543,13 @@ fn remove_old_clip(path: &Path, now: SystemTime) -> std::io::Result<bool> {
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(path)?;
     let meta = clip.metadata()?;
-    if !meta.is_file() || !old_enough(now, meta.modified()?) {
+    if !meta.is_file()
+        || !old_enough(now, meta.modified()?)
+        || !made_by_facet(path.file_name().unwrap_or_default(), Some(&clip))
+    {
         return Ok(false);
     }
-    snip_win::transfer_file::identity::remove(&clip).map(|_| true)
+    identity::remove(&clip).map(|_| true)
 }
 
 /// The clipboard as the sweep asks it: Windows' own, or a stand-in in tests.
@@ -1527,11 +1586,16 @@ impl Clipboard<'_> {
 
 /// Removes the files of the temporary recordings folder `folder` last written more than
 /// [`TEMPORARY_KEPT`] before `now`, and returns how many went. Only plain files right in
-/// the folder: no subfolder, no link, nothing outside it. A file in use (open in a clip
+/// the folder that Facet made ([`made_by_facet`]): no subfolder, no link, nothing outside it,
+/// and nothing at all when the folder itself is a link to another place. A file in use (open in a clip
 /// window, or being read by the program it was dropped on) stays until a later sweep, and so
 /// does a clip the `clipboard` holds: a paste would find nothing. The clipboard is asked only
 /// when a file is old enough to go, and nothing goes while it cannot say.
 pub(crate) fn sweep_temporary(folder: &Path, now: SystemTime, clipboard: &Clipboard<'_>) -> usize {
+    // The folder's own type: a link or a junction does not count as a folder.
+    if !std::fs::symlink_metadata(folder).is_ok_and(|m| m.is_dir()) {
+        return 0;
+    }
     let Ok(entries) = std::fs::read_dir(folder) else {
         return 0;
     };
@@ -1546,7 +1610,9 @@ pub(crate) fn sweep_temporary(folder: &Path, now: SystemTime, clipboard: &Clipbo
             .metadata()
             .and_then(|m| m.modified())
             .is_ok_and(|written| old_enough(now, written));
-        if !old || in_use(&entry.path()) {
+        let path = entry.path();
+        if !old || !made_by_facet(&entry.file_name(), look_at(&path).ok().as_ref()) || in_use(&path)
+        {
             continue;
         }
         match clipboard.holds(&entry.file_name(), &mut read) {
@@ -1814,9 +1880,9 @@ pub(crate) mod tests {
             assert!(file.and_then(|f| f.set_modified(now - age)).is_ok());
         };
         let (old, new, nested) = (
-            dir.join("Screen Recording 1.mp4"),
-            dir.join("Screen Recording 2.mp4"),
-            inner.join("Screen Recording 3.mp4"),
+            dir.join("Screen Recording 2026-12-30 131341.mp4"),
+            dir.join("Screen Recording 2026-12-30 131342.mp4"),
+            inner.join("Screen Recording 2026-12-30 131343.mp4"),
         );
         write(&old, TEMPORARY_KEPT + Duration::from_secs(60));
         write(&new, TEMPORARY_KEPT - Duration::from_secs(60));
@@ -1826,6 +1892,72 @@ pub(crate) mod tests {
         // No folder: nothing to do.
         assert_eq!(sweep_temporary(&dir.join("missing"), now, &NO_FILES), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only what Facet made goes, whatever it is called: a file by a name of its own or one it
+    /// signed. Anybody else's stays, also under a name Facet's file had a moment before, and so
+    /// does everything behind a folder that only leads to another place.
+    #[test]
+    fn the_sweep_takes_only_files_facet_made() {
+        use snip_win::transfer_file::Snapshot;
+        use std::fs;
+        let dir = record_path(&format!("sweep-owner-{}", std::process::id()));
+        let folder = dir.join("temporary");
+        fs::create_dir_all(&folder).unwrap();
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\0IEND\xaeB\x60\x82";
+        let theirs = [
+            "Design.png",
+            "holiday.mp4",
+            "notes.txt",
+            "~budget.xlsx",
+            "~a.1-x.facet-tmp",
+            "Screenshot 2026-12-30.png",
+            "Screenshot 2026-12-30 131342 (old).png",
+            "Screenshot 2026-12-30 131342.mp4",
+            "Screen Recording 1.mp4",
+        ];
+        let by_name = [
+            "Screen Recording 2026-12-30 131342.mp4",
+            "Screen Recording 2026-12-30 131342 (2) (trimmed) (3).mp4",
+            "Screenshot 2026-12-30 131342 (12).png",
+            "~Screen Recording 2026-12-30 131342 (trimmed).mp4.812-3.facet-trim",
+            "~facet.812-0.facet-tmp",
+            "~812-0.facet-tmp",
+        ];
+        for name in theirs.iter().chain(&by_name) {
+            fs::write(folder.join(name), b"file").unwrap();
+        }
+        let copied = snip_output::write_unique(&folder, "Design.png", png).unwrap();
+        assert_eq!(copied, folder.join("Design (2).png"));
+        let mut shared = Snapshot::picture(&folder, "Design.jpg", png).unwrap();
+        shared.delivered();
+        assert_eq!(shared.path(), folder.join("Design (3).png"));
+        drop(shared);
+        let later = SystemTime::now() + TEMPORARY_KEPT * 2;
+
+        // The same files behind a junction are somebody's folder.
+        let link = dir.join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([&link, &folder])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        assert_eq!(sweep_temporary(&link, later, &NO_FILES), 0);
+
+        assert_eq!(
+            sweep_temporary(&folder, later, &NO_FILES),
+            by_name.len() + 2
+        );
+        // Windows gives a file made now the creation time of the one that just went.
+        fs::write(&copied, b"theirs").unwrap();
+        assert_eq!(sweep_temporary(&folder, later, &NO_FILES), 0);
+        assert_eq!(fs::read(&copied).unwrap(), b"theirs");
+        for name in theirs {
+            assert!(folder.join(name).is_file(), "{name}");
+        }
+        fs::remove_dir(link).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1843,11 +1975,15 @@ pub(crate) mod tests {
             let path = dir.join(name);
             let now = SystemTime::now();
             let old = fs::File::create_new(&path).unwrap();
+            identity::sign(&old).unwrap();
             old.set_modified(now - TEMPORARY_KEPT * 2).unwrap();
             drop(old);
             let read = || {
                 fs::remove_file(&path).unwrap();
-                fs::write(&path, b"new file").unwrap();
+                assert_eq!(
+                    snip_output::write_unique(&dir, name, b"new file").unwrap(),
+                    path
+                );
                 Some(Vec::new())
             };
             let clipboard = Clipboard {
@@ -1873,7 +2009,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(std::fs::create_dir_all(&dir).is_ok());
         let now = SystemTime::now();
-        let path = dir.join("Screenshot 1.png");
+        let path = dir.join("Screenshot 2026-12-30 131342.png");
         assert!(std::fs::write(&path, b"png").is_ok());
         let file = std::fs::File::options().write(true).open(&path);
         assert!(
@@ -1904,7 +2040,9 @@ pub(crate) mod tests {
         let now = SystemTime::now();
         let write = |name: &str, age: Duration| {
             let file = std::fs::File::create(dir.join(name));
-            assert!(file.is_ok_and(|f| f.set_modified(now - age).is_ok()));
+            assert!(file.is_ok_and(|f| {
+                identity::sign(&f).is_ok() && f.set_modified(now - age).is_ok()
+            }));
         };
         let left = || {
             let mut names: Vec<_> = std::fs::read_dir(&dir)

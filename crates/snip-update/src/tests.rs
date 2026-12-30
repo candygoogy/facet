@@ -22,6 +22,10 @@ const KEY: &str = include_str!("../fixtures/test.pub");
 const SIGNED: &str = include_str!("../fixtures/valid.minisig");
 const PAYLOAD: &[u8] = b"test installer";
 
+/// For a job or a server that never answers. A busy PC can hold up either for seconds, so
+/// only the test of the deadline itself has a short one.
+const STUCK: Duration = Duration::from_secs(30);
+
 struct Site {
     port: u16,
     dir: PathBuf,
@@ -99,9 +103,7 @@ impl Site {
                     }
                 };
                 socket.set_nonblocking(false).unwrap();
-                socket
-                    .set_read_timeout(Some(Duration::from_secs(3)))
-                    .unwrap();
+                socket.set_read_timeout(Some(STUCK)).unwrap();
                 let mut lines = BufReader::new(&socket).lines();
                 let Some(request) = lines.next() else {
                     return;
@@ -144,13 +146,13 @@ impl Site {
                     Response::Stall => {
                         let _ =
                             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{");
-                        if stop.recv_timeout(Duration::from_secs(5)).is_ok() {
+                        if stop.recv_timeout(STUCK).is_ok() {
                             return;
                         }
                     }
                     Response::Pending(started) => {
                         started.send(()).unwrap();
-                        if stop.recv_timeout(Duration::from_secs(5)).is_ok() {
+                        if stop.recv_timeout(STUCK).is_ok() {
                             return;
                         }
                     }
@@ -170,7 +172,7 @@ impl Site {
             cache: Cache::open(self.dir.clone()).unwrap(),
             http: Http {
                 port: self.port,
-                deadline: Some(Duration::from_secs(3)),
+                deadline: Some(STUCK),
             },
             current: [1, 2, 2],
             keys: &[KEY],
@@ -473,7 +475,7 @@ fn off_stops_a_redirect_and_a_stalled_receive_without_a_window() {
     let u = site.updater();
     u.run(Job::Check, 7).unwrap();
     let job = thread::spawn(move || u.run(Job::Download(VERSION.into()), 8));
-    request.recv_timeout(Duration::from_secs(3)).unwrap();
+    request.recv_timeout(STUCK).unwrap();
     fs::write(
         site.dir.join("settings.toml"),
         "[general]\nonline = \"off\"",
@@ -551,7 +553,7 @@ fn cancelling_over_the_pipe_stops_a_stalled_download_and_cleans_up() {
     let _server =
         snip_ipc::Server::listen_as::<UpdateProtocol>(&name, move |r| progress.answer(r)).unwrap();
     let job = thread::spawn(move || u.run(Job::Download(VERSION.into()), 43));
-    request.recv_timeout(Duration::from_secs(3)).unwrap();
+    request.recv_timeout(STUCK).unwrap();
     let send = |r| snip_ipc::send_as::<UpdateProtocol>(&name, &r, 1000).unwrap();
     assert!(matches!(
         send(Request::Status),
