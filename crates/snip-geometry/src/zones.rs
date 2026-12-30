@@ -694,9 +694,9 @@ pub struct Zone {
     /// How deep it sits: 0 for the top-level window. A [`ZoneTree`] sets it to the zone's
     /// nesting level by containment; sources fill in their own nesting as a hint.
     pub depth: u16,
-    /// Pre-collapse UI Automation tree depth (counting skipped empty-bounds wrappers), used
-    /// only by [`ZoneTree::at_scale`] to tie-break equal-area zones. `0` when unset (falls
-    /// back to [`Zone::depth`]), and cleared to `0` once placed in a [`ZoneTree`].
+    /// Pre-collapse UI Automation depth, counting skipped empty wrappers. Breaks
+    /// placement ties and distinguishes dialog siblings. `0` when unset (falls
+    /// back to [`Zone::depth`]) and on every level returned by a [`ZoneTree`].
     pub raw_depth: u16,
     /// A part's UI Automation ControlType id (`UIA_ButtonControlTypeId` is 50000); 0 for a
     /// window or a child window. Only the type is kept, never the element's name or value.
@@ -709,6 +709,13 @@ impl Zone {
     pub fn wheel_only(&self) -> bool {
         self.kind == ZoneKind::Covered
             || matches!(self.control, 50_012 | 50_014 | 50_020 | 50_027 | 50_038)
+    }
+
+    /// The public level of an entry in the dialog's private placement.
+    fn in_frame(mut self, base: u16) -> Self {
+        self.depth = self.depth.saturating_add(base);
+        self.raw_depth = 0;
+        self
     }
 
     /// Source depth used by [`ZoneTree::at_scale`] to tie-break equal-area zones.
@@ -875,7 +882,7 @@ struct PageHits {
     /// With an empty layer in the tree ([`ZoneKind::Layer`]): the same zones without any, and
     /// the scale that says which level lights.
     under_layers: Option<(ZoneTree, ZoneScale)>,
-    /// A web dialog's own contents, for where placement left only its frame.
+    /// A web dialog's own contents, for controls placed under the page behind it.
     dialogs: Vec<ZoneTree>,
 }
 
@@ -1102,6 +1109,9 @@ impl ZoneTree {
     /// [`ZoneTree::at_scale`] for the zones left to place, each with its input order.
     fn placed(root: Zone, mut input: Vec<(usize, Zone)>, scale: ZoneScale) -> ZoneTree {
         let window = root.rect;
+        // Only a private dialog tree has a Part for its root. Keep the
+        // source depth there until a control joins the page's chain.
+        let dialog = root.kind == ZoneKind::Part;
         let count = input.len();
         let layer = |z: &Zone| z.kind == ZoneKind::Layer;
         let page = input.iter().any(|(_, z)| layer(z)).then(|| {
@@ -1224,7 +1234,7 @@ impl ZoneTree {
             let depth = zones[parent].depth.saturating_add(1);
             zones.push(Zone {
                 depth,
-                raw_depth: 0,
+                raw_depth: if dialog { zone.raw_depth } else { 0 },
                 ..zone
             });
             order.push(i as u32);
@@ -1427,28 +1437,69 @@ impl ZoneTree {
             return self.walk_into(p, out);
         };
         let at = self.page_chain(p, out, page);
-        // Never replace a level already on the wheel. Only extend a chain ending
-        // at the dialog itself, keeping its placed frame and depth.
+        // Never replace a level already on the wheel. The page can have kept
+        // just the frame, or the body too but lost controls inside it.
         if !page.dialogs.is_empty()
-            && let Some(&frame) = out.last()
-            && frame.control == 50_032
-            && frame.kind == ZoneKind::Part
+            && let Some(start) = out
+                .iter()
+                .rposition(|z| z.control == 50_032 && z.kind == ZoneKind::Part)
             && let Some(dialog) = page
                 .dialogs
                 .iter()
                 .rev()
-                .find(|d| d.window().rect == frame.rect)
+                .find(|d| d.window().rect == out[start].rect)
         {
-            let start = out.len() - 1;
-            out.pop();
-            let at = dialog.walk_into(at, out);
-            out[start] = frame;
-            for z in &mut out[start + 1..] {
-                z.depth = z.depth.saturating_add(frame.depth);
+            if start + 1 == out.len() {
+                let frame = out[start];
+                out.pop();
+                let at = dialog.walk_into(at, out);
+                out[start] = frame;
+                for z in &mut out[start + 1..] {
+                    *z = z.in_frame(frame.depth);
+                }
+                return at;
             }
-            return at;
+            if at == p {
+                dialog.extend_body(p, start, out);
+            }
         }
         at
+    }
+
+    /// Continue a placed body or list only where the dialog agrees on every
+    /// level so far and the pointer hits a control. Never bridge a gap here.
+    fn extend_body(&self, p: Point, frame: usize, out: &mut Vec<Zone>) {
+        let base = out[frame].depth;
+        let mut at = 0;
+        for level in &out[frame + 1..] {
+            if level.kind != ZoneKind::Part || !matches!(level.control, LAYOUT_GROUP | 50_008) {
+                return;
+            }
+            let Some(child) = self.top_child_at(at, p) else {
+                return;
+            };
+            if self.nodes[child].zone.in_frame(base) != *level {
+                return;
+            }
+            at = child;
+        }
+        let keep = out.len();
+        while let Some(child) = self.top_child_at(at, p) {
+            let z = self.nodes[child].zone;
+            let action = matches!(z.control, 50_000 | 50_005 | 50_007);
+            if z.kind != ZoneKind::Part
+                || z.raw_depth <= self.nodes[at].zone.raw_depth
+                || (!action && !is_group(z.control))
+            {
+                break;
+            }
+            out.push(z.in_frame(base));
+            if action {
+                return;
+            }
+            at = child;
+        }
+        out.truncate(keep);
     }
 
     fn page_chain(&self, p: Point, out: &mut Vec<Zone>, page: &PageHits) -> Point {
@@ -1593,7 +1644,7 @@ impl ZoneTree {
                 out.insert(to, piece);
                 from += 1;
             }
-            under = self.covered_child_at(c, p).map(|k| (k, from));
+            under = self.top_child_at(c, p).map(|k| (k, from));
         }
         if moved {
             for (depth, z) in out.iter_mut().enumerate() {
@@ -1617,7 +1668,7 @@ impl ZoneTree {
     }
 
     /// The topmost child of `c` holding `p`.
-    fn covered_child_at(&self, c: usize, p: Point) -> Option<usize> {
+    fn top_child_at(&self, c: usize, p: Point) -> Option<usize> {
         let node = &self.nodes[c];
         (node.first as usize..node.end as usize)
             .rev()
@@ -1630,7 +1681,7 @@ impl ZoneTree {
             if let Some(piece) = self.piece(c, last) {
                 return Some(piece);
             }
-            c = self.covered_child_at(c, p)?;
+            c = self.top_child_at(c, p)?;
         }
     }
 
@@ -3401,6 +3452,47 @@ mod tests {
             top,
             right,
             bottom,
+        }
+    }
+
+    #[test]
+    fn a_dialog_keeps_its_button_when_a_deeper_column_holds_only_the_button() {
+        let frame = web_rect(100, 100, 900, 700);
+        let body = web_rect(120, 160, 880, 640);
+        let button = web_rect(240, 240, 350, 280);
+        let page = [
+            raw_part(WINDOW, None, 50_030),
+            raw_part(web_rect(0, 0, 600, 800), Some(0), 50_026),
+            raw_part(web_rect(0, 0, 560, 800), Some(1), 50_026),
+            raw_part(web_rect(0, 0, 520, 800), Some(2), 50_026),
+            raw_part(frame, Some(0), LAYOUT_GROUP),
+            raw_part(frame, Some(4), 50_032),
+            raw_part(body, Some(5), LAYOUT_GROUP),
+            raw_part(button, Some(6), 50_000),
+        ];
+        let scale = ZoneScale::new(100);
+        let placed = |raw: &[RawPart]| {
+            ZoneTree::at_scale(WINDOW, clip_parts_to_ancestors(WINDOW, raw, scale), scale)
+        };
+        let tree = placed(&page);
+        let p = Point { x: 255, y: 250 };
+        let mut chain = tree.chain(p);
+        let mut level = ZoneLevel::default();
+        assert_eq!(level.build(&mut chain, scale).unwrap().rect, button);
+        assert_eq!(rects(&chain), [WINDOW, frame, body, button]);
+        assert!(chain.iter().all(|z| z.raw_depth == 0));
+        assert_eq!(level.wheel(&chain, 1).unwrap().rect, body);
+        assert_eq!(level.wheel(&chain, -1).unwrap().rect, button);
+        // No reaching across a gap, into a sibling of the body, or for a label.
+        let beside = tree.chain(Point { x: 239, y: 250 });
+        assert_eq!(rects(&beside), [WINDOW, frame, body]);
+        for other in [
+            raw_part(button, Some(5), 50_000),
+            raw_part(button, Some(6), 50_020),
+        ] {
+            let mut raw = page;
+            raw[7] = other;
+            assert_eq!(rects(&placed(&raw).chain(p)), rects(&beside));
         }
     }
 

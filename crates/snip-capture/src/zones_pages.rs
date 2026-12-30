@@ -378,6 +378,29 @@ fn recorded_pages_light_what_a_person_would_capture_at_every_scale() {
     assert!(misses.is_empty(), "\n{misses}");
 }
 
+#[test]
+fn the_wheel_reaches_links_and_the_first_row_inside_a_placed_dialog_body() {
+    let text = include_str!("zones_pages/video-consent-dialog.tree");
+    for scale in [100, 150, 200] {
+        let layout = layout_with("video-consent-dialog", text, true, scale);
+        let raw = raw_of(&layout, scale);
+        for tree in [
+            page_tree_of(&layout, &raw, scale).unwrap(),
+            window_tree(&layout, &raw, scale),
+        ] {
+            for ([x, y], [l, t, r, b]) in [
+                ([610, 210], [588, 202, 710, 222]),
+                ([570, 270], [546, 258, 596, 278]),
+                ([550, 310], [498, 294, 1102, 318]),
+            ] {
+                let p = to_point([x, y + RENDERER[1]], scale);
+                let want = to_rect([l, t + RENDERER[1], r, b + RENDERER[1]], scale);
+                assert!(reaches(&tree, want, p, scale), "{scale}% {x},{y}");
+            }
+        }
+    }
+}
+
 /// Whether a level of the chain the wheel walks at `p` is `v` whole (or one level with it).
 fn reaches(tree: &ZoneTree, v: Rect, p: Point, scale: u32) -> bool {
     let z = ZoneScale::new(scale);
