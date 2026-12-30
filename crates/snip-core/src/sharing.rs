@@ -25,13 +25,16 @@ fn snapshot(folder: &Path, pixels: &Bitmap) -> std::io::Result<Snapshot> {
 
 pub(crate) fn picture(
     data: &Path,
-    pixels: Arc<Bitmap>,
+    input: crate::editor_window::SaveInput,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<Job, &'static str> {
     let folder = snip_ipc::temporary_recordings_folder(data);
     let work = crate::app::CountedWork::picture();
     Job::start(wake, move |cancelled| {
         let _work = work;
+        let pixels = input.bitmap().ok_or_else(|| {
+            snip_win::WinError::new(share::FAILED, windows::Win32::Foundation::E_FAIL.0)
+        })?;
         let copy = snapshot(&folder, &pixels).map_err(|_| {
             snip_win::WinError::new(share::FAILED, windows::Win32::Foundation::E_FAIL.0)
         })?;

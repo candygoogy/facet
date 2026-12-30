@@ -243,7 +243,11 @@ impl App {
         }
         let last = self.last.as_ref().ok_or(FAILED)?;
         crate::sharing::can_share(last.saving, last.save_failed.is_some())?;
-        crate::sharing::picture(&self.data_dir, last.bitmap.clone(), wake)
+        crate::sharing::picture(
+            &self.data_dir,
+            super::SaveInput::Ready(last.bitmap.clone()),
+            wake,
+        )
     }
 }
 

@@ -12,6 +12,7 @@ use super::SaveInput;
 pub(super) type Picture = LazyLock<Arc<Bitmap>, Box<dyn FnOnce() -> Arc<Bitmap> + Send>>;
 
 pub(super) enum Source {
+    Framed(Arc<super::frame::Output>),
     Ready(Arc<Bitmap>),
     Direct(Arc<EditedPicture>),
     Pending(Arc<Picture>),
@@ -73,6 +74,17 @@ impl Copies {
             Source::Ready(bitmap) => return place(SaveInput::Ready(bitmap)),
             Source::Direct(rows) => return place(SaveInput::Rows(rows)),
             Source::Pending(picture) => picture,
+            Source::Framed(output) => {
+                let work = crate::app::CountedWork::picture();
+                self.0.push(background_off_thread(
+                    move |_| {
+                        let _work = work;
+                        place(SaveInput::Framed(output));
+                    },
+                    None,
+                ));
+                return;
+            }
         };
         let work = crate::app::CountedWork::picture();
         self.0.push(background_off_thread(

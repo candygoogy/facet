@@ -138,7 +138,7 @@ impl State {
             .markup
             .flyout
             .as_ref()
-            .map(|f| f.slider.map(|_| f.slider_id()))
+            .map(|f| self.flyout_focus.filter(|&id| f.slider_for(id).is_some()))
         else {
             return false;
         };
@@ -199,6 +199,19 @@ impl State {
             v if v == VK_HOME.0 => Some(false),
             _ => None,
         };
+        if let Some(id @ ControlId::FrameItem(snip_render::FrameItem::Slider(key))) =
+            self.flyout_focus
+            && let Some(s) = self.markup.flyout.as_ref().and_then(|f| f.slider_for(id))
+        {
+            let value = match (step, end) {
+                (Some(n), _) => s.step(n),
+                (_, Some(true)) => s.max,
+                (_, Some(false)) => s.min,
+                _ => return vk == VK_RETURN.0 || vk == VK_SPACE.0,
+            };
+            self.frame_value(key, value as u8);
+            return true;
+        }
         match (step, end, zoom) {
             (Some(n), _, true) => self.zoom_slider_step(n),
             (_, Some(end), true) => self.zoom_slider_end(end),
@@ -219,7 +232,7 @@ impl State {
     /// After a key acted: a flyout that opened (none was, or another kind, `before`) has
     /// its first enabled item focused, as WinUI's menus opened by the keyboard; one that
     /// stayed keeps its focus while that item is still there.
-    fn focus_flyout(&mut self, before: Option<Discriminant<FlyoutKind>>) {
+    pub(super) fn focus_flyout(&mut self, before: Option<Discriminant<FlyoutKind>>) {
         let Some(f) = &self.markup.flyout else {
             self.flyout_focus = None;
             return;
