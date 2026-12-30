@@ -71,6 +71,9 @@ OutputBaseFilename=facet-setup-{#AppVersion}
 ; so the user's own work always gets the last word. [Run] starts Core in both cases.
 CloseApplications=yes
 RestartApplications=no
+; The swap finishes at the start of the installation. A Cancel after it would leave the new files
+; with the old Apps entry.
+AllowCancelDuringInstall=no
 
 [InstallDelete]
 ; The copy installed under the working name snip: its Start menu entry; then, when its folder
@@ -268,14 +271,15 @@ begin
     end;
     Result := True;
     if NeedsRepair then Exit;
-    { A repair can stop between moving the previous stage and creating a new one. }
+    { A repair can stop between moving the previous stage and creating a new one.
+      Core is published last: once it is live, no saved stage is needed. }
     if FindFirst(Dir + SavedPrefix + '*', Entry) then
     begin
       repeat
         I := StrToIntDef(Copy(Entry.Name, Length(SavedPrefix) + 1, Length(Entry.Name)), 0);
         if (I > 0) and (Entry.Name = SavedPrefix + IntToStr(I)) and ((Entry.Attributes and $410) = $10) then
           if not FileExists(Dir + Payload[0]) then NeedsRepair := True
-          else if Attr <> $FFFFFFFF then DiscardStage(AddBackslash(Dir + Entry.Name));
+          else DiscardStage(AddBackslash(Dir + Entry.Name));
       until not FindNext(Entry);
       FindClose(Entry);
     end;

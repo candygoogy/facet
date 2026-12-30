@@ -101,6 +101,15 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("Entry.Attributes and $410", recovery)
         self.assertIn("'.saved-'", SCRIPT)
 
+    def test_cancel_cannot_split_the_swap_from_the_apps_entry(self):
+        self.assertIn("AllowCancelDuringInstall=no", SCRIPT.split("\n[InstallDelete]", 1)[0].splitlines())
+
+    def test_saved_stages_are_cleaned_up_even_without_an_active_stage(self):
+        # Otherwise a leftover backup folder stays behind after removal.
+        recovery = SCRIPT.split("function RecoverPayload(", 1)[1].split("\nend;", 1)[0]
+        self.assertRegex(recovery, r"if not FileExists\(Dir \+ Payload\[0\]\) then NeedsRepair := True\s+"
+                                   r"else DiscardStage\(AddBackslash\(Dir \+ Entry\.Name\)\);")
+
     def test_restart_requires_a_known_complete_installation(self):
         failed = SCRIPT.split("procedure DeinitializeSetup()", 1)[1].split("\nend;", 1)[0]
         self.assertIn("not RestartOnFailure or CheckForMutexes('{#CoreMutex}')", failed)
