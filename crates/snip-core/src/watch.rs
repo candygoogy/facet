@@ -358,8 +358,7 @@ mod tests {
     fn watching_continues_after_the_settings_folder_is_renamed_and_recreated() {
         use std::sync::mpsc;
 
-        let root = std::env::temp_dir().join(format!("watch-recreated-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
+        let root = crate::fixtures::test_dir("watch-recreated");
         let dir = root.join("sub");
         let moved = root.join("sub-old");
         std::fs::create_dir_all(&dir).unwrap();

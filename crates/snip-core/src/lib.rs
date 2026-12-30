@@ -73,6 +73,25 @@ mod fixtures {
     use snip_geometry::Rect;
     use snip_render::SwapSample;
 
+    /// Reserve a fresh directory without reusing files from an interrupted test.
+    pub(super) fn test_dir(tag: &str) -> std::path::PathBuf {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap()
+            .join("target/tmp");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut attempt = 0;
+        loop {
+            let dir = root.join(format!("snip-{tag}-{}-{attempt}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return dir,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => attempt += 1,
+                Err(e) => panic!("cannot create test directory: {e}"),
+            }
+        }
+    }
+
     pub(super) const fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
         Rect {
             left,

@@ -782,8 +782,13 @@ mod tests {
     fn verification_reads_samples_and_duration_inside_a_deep_folder()
     -> Result<(), Box<dyn std::error::Error>> {
         let _mf = MfRuntime::start()?;
-        let dir =
-            std::env::temp_dir().join(format!("verify-{}-{}", std::process::id(), "x".repeat(231)));
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap()
+            .join("target/tmp");
+        std::fs::create_dir_all(&root)?;
+        let dir = root.join(format!("verify-{}-{}", std::process::id(), "x".repeat(231)));
         std::fs::create_dir(&dir)?;
         // Two 8 kHz PCM samples, without a sound device or a video encoder.
         let source = dir.join("sound-for-verification.wav");

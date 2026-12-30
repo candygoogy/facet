@@ -9841,8 +9841,7 @@ mod tests {
 
     #[test]
     fn saving_on_close_writes_the_edited_rows_without_reading_the_image_again() {
-        let dir = std::env::temp_dir().join(format!("snip-close-rows-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fixtures::test_dir("close-rows");
         let path = dir.join("held.png");
         std::fs::write(&path, b"old file").unwrap();
         let e = editor_with_text(pattern(800, 600));
@@ -9908,8 +9907,7 @@ mod tests {
     #[test]
     fn a_background_save_keeps_its_rows_through_the_automatic_hold() {
         static SENT: Mutex<Option<(SaveInput, ClipTicket)>> = Mutex::new(None);
-        let dir = std::env::temp_dir().join(format!("snip-held-rows-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fixtures::test_dir("held-rows");
         let path = dir.join("held.png");
         let e = editor_with_text(pattern(800, 600));
         let mut s = e.state.borrow_mut();
