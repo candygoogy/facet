@@ -606,6 +606,7 @@ impl State {
             return;
         };
         let (src, range) = (self.path.clone(), g.range);
+        let id = job.id;
         let spawned = self.spawn("facet-clip-gif-size", move || {
             let t0 = Instant::now();
             let cancel = Arc::clone(&job.cancel);
@@ -623,10 +624,10 @@ impl State {
                 Err(MediaError::Cancelled) => {}
                 Err(e) => warn!(kind = e.category(), "clip: cannot estimate the GIF's size"),
             }
-            Done::GifEstimated(job.id, r.ok())
+            Done::GifEstimated(id, r.ok())
         });
-        if !spawned && let Some(g) = self.gif.panel.as_mut() {
-            g.stop_estimate();
+        if !spawned {
+            self.gif_estimated(id, None, Instant::now());
         }
     }
 
@@ -741,10 +742,7 @@ impl State {
             });
         if let Err(e) = spawned {
             warn!("clip: no thread for the GIF: {e}");
-            if let Some(g) = self.gif.panel.as_mut() {
-                g.work_ended(id);
-            }
-            self.show_toast(ToastKind::Problem, GIF_FAILED);
+            self.gif_ended(id, GifEnd::Failed, now);
             return;
         }
         if copying {
