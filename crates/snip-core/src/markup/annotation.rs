@@ -369,6 +369,13 @@ impl Markup {
             })
     }
 
+    /// Tells one state of a caption still being edited from another. Only a pending
+    /// sign-out asks, so its cost does not matter.
+    pub(crate) fn label_stamp(&self) -> Option<String> {
+        let d = self.draft.as_ref().filter(|_| self.label_modified())?;
+        Some(format!("{:?} {:?}", d.id, d.label))
+    }
+
     pub(crate) fn on_format_bar(&self, p: Point) -> bool {
         self.flyout
             .as_ref()

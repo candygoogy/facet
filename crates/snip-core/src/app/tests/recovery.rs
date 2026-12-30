@@ -1427,12 +1427,70 @@ fn sign_out_revokes_consent_for_a_stalled_pin_when_its_save_fails() {
 }
 
 #[test]
+fn sign_out_consent_for_a_stalled_save_ends_on_a_new_edit() {
+    let mut p = SaveProbe::new();
+    let _stalled = CountedWork::save();
+    p.app
+        .pin_saves
+        .push((PIN_SAVE, Kept::pin(1, Arc::default(), Rect::default())));
+    p.app
+        .open_editor(Arc::new(filled(32, 24, [1, 20, 30, 255])), None, None)
+        .unwrap();
+    let consent = |p: &mut SaveProbe| {
+        p.app.ask_unsaved_editors(false);
+        p.app.unsaved_round.as_mut().unwrap().save_deadline = Some(Instant::now());
+        p.app.waiting.recovery.confirm = true;
+        p.app.serve_editors();
+    };
+    let query = || {
+        let mut block = END_BLOCK.get();
+        let answer = block.query(UNSAVED_EDITORS.get(), 0);
+        END_BLOCK.set(block);
+        answer
+    };
+
+    // Unchanged stalled save still lets one sign-out retry through.
+    consent(&mut p);
+    assert_eq!(query(), EndAnswer::Allow);
+
+    // Editing a clean picture while the save is still stuck ends consent.
+    consent(&mut p);
+    p.app.editors[0].mark_modified_for_tests();
+    p.app.serve_editors();
+    assert!(matches!(query(), EndAnswer::Block { .. }));
+
+    // Unchanged already-edited picture + stalled save still lets one retry through.
+    consent(&mut p);
+    assert_eq!(query(), EndAnswer::Allow);
+
+    // A later edit to that same picture while the save is still stuck ends consent.
+    consent(&mut p);
+    p.app.editors[0].mark_modified_for_tests();
+    p.app.serve_editors();
+    assert!(matches!(query(), EndAnswer::Block { .. }));
+
+    // A new unsaved picture while the save is still stuck also ends consent.
+    consent(&mut p);
+    p.app
+        .open_picture_while(
+            (
+                Arc::new(filled(32, 24, [2, 20, 30, 255])),
+                EditorSource::Paste,
+            ),
+            &|| true,
+        )
+        .unwrap();
+    p.app.serve_editors();
+    assert!(matches!(query(), EndAnswer::Block { .. }));
+}
+
+#[test]
 fn sign_out_consent_is_only_for_one_immediate_retry() {
     let mut block = EndBlock::default();
-    block.allow_retry(Instant::now());
+    block.allow_retry(Instant::now(), 0);
     assert_eq!(block.query(1, 0), EndAnswer::Allow);
     assert!(matches!(block.query(1, 0), EndAnswer::Block { .. }));
-    block.allow_retry(Instant::now() - Duration::from_secs(31));
+    block.allow_retry(Instant::now() - Duration::from_secs(31), 0);
     assert!(matches!(block.query(1, 0), EndAnswer::Block { .. }));
 }
 
@@ -1456,7 +1514,7 @@ fn sign_out_never_waits_forever_for_a_stalled_write() {
     assert!(!round.wait_for_save(now, || false), "could not arm a timer");
     // The deadline offers a choice. Only explicit consent permits a retry.
     assert_eq!(block.query(0, 0), EndAnswer::Block { set_reason: false });
-    block.allow_retry(Instant::now());
+    block.allow_retry(Instant::now(), 0);
     assert!(block.settle(0));
     assert_eq!(block.query(0, 0), EndAnswer::Allow);
     assert_eq!(block.query(0, 0), EndAnswer::Block { set_reason: true });
@@ -1505,7 +1563,7 @@ fn sign_out_protects_a_save_through_posting_and_processing_its_answer() {
     assert!(posting, "the worker released its count before posting");
     let mut block = EndBlock::default();
     assert_eq!(block.query(0, ENDSESSION_CRITICAL), EndAnswer::Allow);
-    block.allow_retry(Instant::now());
+    block.allow_retry(Instant::now(), 0);
     assert_eq!(block.query(0, 0), EndAnswer::Block { set_reason: true });
     assert!(!block.settle(0));
     drop(event);
