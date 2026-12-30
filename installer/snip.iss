@@ -122,6 +122,7 @@ const
   TokenElevationType = 18;
   TokenElevationTypeDefault = 1;
   StageFolder = '.facet-update-B442F59C';
+  SavedPrefix = StageFolder + '.saved-';
   RepairMessage = 'Setup could not restore Facet, so run Setup again before opening Facet.';
   CloseMessage = 'Close Facet and any open clips, then try again.';
 
@@ -133,6 +134,7 @@ var
   PreviousDir: String;
   PayloadMutex: THandle;
   NeedsRepair: Boolean;
+  RecoveryMessage: String;
   Payload: TArrayOfString;
 
 function GetCurrentProcess(): THandle;
@@ -173,12 +175,18 @@ begin
     RaiseException(Source + ': ' + SysErrorMessage(DLLGetLastError));
 end;
 
-function GuardImage(const Name: String): THandle;
+function GuardFile(const Name: String): THandle;
 begin
-  { Windows permits renaming a running image. Demand write access and
-    share only DELETE until its public name has gone. }
-  Result := OpenPayload(Name, $40000000, 4, 0, 3, $200000, 0);
-  if Result = $FFFFFFFF then RaiseException(ExtractFileName(Name) + ': ' + CloseMessage);
+  { Share only DELETE for renames. A mapped image needs a write probe.
+    DELETE suffices for data, including files marked read-only. }
+  if SameText(ExtractFileExt(Name), '.dat') then Result := OpenPayload(Name, $C0000000, 0, 0, 3, $200000, 0)
+  else if SameText(ExtractFileExt(Name), '.exe') then Result := OpenPayload(Name, $40000000, 4, 0, 3, $200000, 0)
+  else Result := OpenPayload(Name, $10000, 4, 0, 3, $200000, 0);
+  if Result = $FFFFFFFF then
+  begin
+    RecoveryMessage := ExtractFileName(Name) + ': File in use. Close the other program and run Facet Setup again.';
+    RaiseException(RecoveryMessage);
+  end;
 end;
 
 procedure DiscardStage(const Work: String);
@@ -201,11 +209,13 @@ var
   Dir, Work, Dest, Saved: String;
   Attr, Error: DWORD;
   I: Integer;
-  Backup: Boolean;
-  Image: THandle;
+  Recorded: Boolean;
+  Guard: THandle;
+  Entry: TFindRec;
 begin
   Result := False;
   NeedsRepair := False;
+  RecoveryMessage := RepairMessage;
   Payload := ['facet.exe', 'facet-ui.exe', 'facet-update.exe', 'facet-video.exe',
     'text-find.onnx', 'text-read.onnx', 'THIRD-PARTY.txt', 'LICENSE-MIT', 'LICENSE-APACHE'];
   Dir := ExpandConstant('{app}\');
@@ -217,21 +227,18 @@ begin
     begin
       if PayloadMutex <> 0 then CloseHandle(PayloadMutex);
       PayloadMutex := 0;
+      RecoveryMessage := 'Another Facet Setup is running.';
       Exit;
     end;
   end;
   Attr := FileAttributes(Dir + StageFolder);
-  if Attr = $FFFFFFFF then
-  begin
-    Error := DLLGetLastError;
-    Result := (Error = 2) or (Error = 3);
-    Exit;
-  end;
-  if (Attr and $410) <> $10 then Exit;
+  Error := DLLGetLastError;
+  if (Attr = $FFFFFFFF) and (Error <> 2) and (Error <> 3) then Exit;
+  if (Attr <> $FFFFFFFF) and ((Attr and $410) <> $10) then Exit;
   Work := AddBackslash(Dir + StageFolder);
-  Image := 0;
+  Guard := 0;
   try
-    if not Present(Dir + Payload[0]) then
+    if (Attr <> $FFFFFFFF) and not Present(Dir + Payload[0]) then
     begin
       { Take every published program out of reach before restoring even
         one dependency. Either pass can itself be interrupted and replayed. }
@@ -239,17 +246,17 @@ begin
       begin
         Dest := Dir + Payload[I];
         Saved := Work + Payload[I];
-        Backup := Present(Saved + '.old');
-        if (Backup or DirExists(Saved + '.absent')) and Present(Dest) then
+        { A working layout always had Core, even before the updater shipped. }
+        Recorded := Present(Saved + '.old') or ((I <> 0) and DirExists(Saved + '.absent'));
+        if Recorded and Present(Dest) then
         begin
-          if I < 4 then Image := GuardImage(Dest);
+          Guard := GuardFile(Dest);
           MovePayload(Dest, Saved + '.new');
-          if Image <> 0 then CloseHandle(Image);
-          Image := 0;
+          CloseHandle(Guard);
+          Guard := 0;
         end;
-        { Without a backup the original must still be live, with the
-          incoming file staged. Otherwise only Setup can supply a full set. }
-        if not Backup and (not Present(Dest) or not Present(Saved + '.new')) then
+        { A missing record is safe only while the original is still live. }
+        if not Recorded and (not Present(Dest) or not Present(Saved + '.new')) then
           NeedsRepair := True;
       end;
       if not NeedsRepair then
@@ -260,19 +267,23 @@ begin
         end;
     end;
     Result := True;
-    if not NeedsRepair then DiscardStage(Work);
+    if NeedsRepair then Exit;
+    { A repair can stop between moving the previous stage and creating a new one. }
+    if FindFirst(Dir + SavedPrefix + '*', Entry) then
+    begin
+      repeat
+        I := StrToIntDef(Copy(Entry.Name, Length(SavedPrefix) + 1, Length(Entry.Name)), 0);
+        if (I > 0) and (Entry.Name = SavedPrefix + IntToStr(I)) and ((Entry.Attributes and $410) = $10) then
+          if not FileExists(Dir + Payload[0]) then NeedsRepair := True
+          else if Attr <> $FFFFFFFF then DiscardStage(AddBackslash(Dir + Entry.Name));
+      until not FindNext(Entry);
+      FindClose(Entry);
+    end;
+    if Attr <> $FFFFFFFF then DiscardStage(Work);
   except
-    if Image <> 0 then CloseHandle(Image);
+    if Guard <> 0 then CloseHandle(Guard);
     Log(GetExceptionMessage());
   end;
-end;
-
-function RecoveryMessage(): String;
-begin
-  if PayloadMutex = 0 then
-    Result := 'Another Facet Setup is running.'
-  else
-    Result := RepairMessage;
 end;
 
 { Inno can read an existing log now but need exclusive read/write later,
@@ -280,18 +291,12 @@ end;
 procedure CheckUninstallLogs(const Dir: String);
 var
   Entry: TFindRec;
-  Handle: THandle;
 begin
   if not FindFirst(Dir + 'unins???.dat', Entry) then Exit;
   try
     repeat
       if (Length(Entry.Name) = 12) and (StrToIntDef(Copy(Entry.Name, 6, 3), -1) >= 0) then
-      begin
-        Handle := OpenPayload(Dir + Entry.Name, $C0000000, 0, 0, 3, $200000, 0);
-        if Handle = $FFFFFFFF then
-          RaiseException(Entry.Name + ': Close any program using the uninstall log and try again.');
-        CloseHandle(Handle);
-      end;
+        CloseHandle(GuardFile(Dir + Entry.Name));
     until not FindNext(Entry);
   finally
     FindClose(Entry);
@@ -316,7 +321,7 @@ var
   I: Integer;
   Free, Total, Size: Int64;
   Existing: Boolean;
-  Images: array[0..3] of THandle;
+  Guards: array of THandle;
 begin
   Dir := ExpandConstant('{app}\');
   if not DirExists(Dir) then Exit;
@@ -325,13 +330,12 @@ begin
     if Present(Dir + Payload[I]) then Existing := True;
   if not Existing then Exit;
   Work := AddBackslash(Dir + StageFolder);
-  if NeedsRepair then DiscardStage(Work);
-  { Preserve unknown or undeletable leftovers outside the next swap. }
+  { Keep the previous stage until the replacement is live. }
   if DirExists(Dir + StageFolder) then
   begin
     I := 1;
-    while FileAttributes(Dir + StageFolder + '.saved-' + IntToStr(I)) <> $FFFFFFFF do I := I + 1;
-    MovePayload(Dir + StageFolder, Dir + StageFolder + '.saved-' + IntToStr(I));
+    while FileAttributes(Dir + SavedPrefix + IntToStr(I)) <> $FFFFFFFF do I := I + 1;
+    MovePayload(Dir + StageFolder, Dir + SavedPrefix + IntToStr(I));
   end;
   if not CreateDir(Dir + StageFolder) then
     RaiseException('Setup could not prepare the Facet update folder.');
@@ -354,19 +358,19 @@ begin
     end;
 
     CheckUninstallLogs(Dir);
+    SetArrayLength(Guards, GetArrayLength(Payload));
     try
-      for I := 0 to 3 do
-        if Present(Dir + Payload[I]) then
-          Images[I] := GuardImage(Dir + Payload[I]);
-      { Retire Core and the Start menu target first. Publish them last. }
       for I := 0 to GetArrayLength(Payload) - 1 do
         if Present(Dir + Payload[I]) then
-          MovePayload(Dir + Payload[I], Work + Payload[I] + '.old')
+          Guards[I] := GuardFile(Dir + Payload[I])
         else if not CreateDir(Work + Payload[I] + '.absent') then
           RaiseException('Setup could not record missing file ' + Payload[I]);
+      { Retire Core and the Start menu target first. Publish them last. }
+      for I := 0 to GetArrayLength(Payload) - 1 do
+        if Guards[I] <> 0 then MovePayload(Dir + Payload[I], Work + Payload[I] + '.old');
     finally
-      for I := 0 to 3 do
-        if (Images[I] <> 0) and (Images[I] <> $FFFFFFFF) then CloseHandle(Images[I]);
+      for I := 0 to GetArrayLength(Guards) - 1 do
+        if (Guards[I] <> 0) and (Guards[I] <> $FFFFFFFF) then CloseHandle(Guards[I]);
     end;
     for I := GetArrayLength(Payload) - 1 downto 0 do
       MovePayload(Work + Payload[I] + '.new', Dir + Payload[I]);
@@ -374,7 +378,7 @@ begin
     if not RecoverPayload() or NeedsRepair then
     begin
       RestartOnFailure := False;
-      RaiseException(RepairMessage);
+      RaiseException(RecoveryMessage);
     end;
     if DirExists(Dir + StageFolder) then Log('Facet update cleanup deferred.');
   end;
@@ -586,7 +590,7 @@ var
 begin
   if not RecoverPayload() then
   begin
-    Result := RecoveryMessage();
+    Result := RecoveryMessage;
     Exit;
   end;
   Result := 'Facet could not close safely.';
@@ -886,7 +890,7 @@ begin
       if not RecoverPayload() or NeedsRepair then
       begin
         if not UninstallSilent() then
-          MsgBox(RecoveryMessage(), mbError, MB_OK);
+          MsgBox(RecoveryMessage, mbError, MB_OK);
         Abort;
       end
       else if not StopUpdater() then
