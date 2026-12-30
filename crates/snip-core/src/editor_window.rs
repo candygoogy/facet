@@ -957,9 +957,9 @@ struct State {
     /// An automatic copy is held until [`AUTO_COPY_TIMER`] fires ([`State::auto_copy_soon`]).
     copy_due: bool,
     copy_after: Instant,
-    /// A pending automatic copy can share the pixels already flattened for Save,
+    /// Keep the saved snapshot for an automatic copy of this revision,
     /// even if the device is lost before the hold ends.
-    saved_copy: Option<(u64, Arc<Bitmap>)>,
+    saved_copy: Option<(u64, SaveInput)>,
     /// How long it is held: [`AUTO_COPY_HOLD`]; zero copies at once (tests).
     copy_hold: Duration,
     answers: Arc<Answers>,
@@ -5048,13 +5048,24 @@ impl State {
         &mut self,
         pending: Option<(u64, Flattening)>,
     ) -> Option<row_copy::Source> {
-        match self.copy_input(pending)? {
+        let input = self.copy_input(pending)?;
+        self.source_for_copy(input)
+    }
+
+    fn source_for_copy(&mut self, input: SaveInput) -> Option<row_copy::Source> {
+        match input {
             SaveInput::Ready(pixels) => Some(row_copy::Source::Ready(pixels)),
-            SaveInput::Rows(rows) => self
-                .shared_output
-                .building
-                .prepare(rows)
-                .or_else(|| self.output_pixels().map(row_copy::Source::Ready)),
+            SaveInput::Rows(rows) => {
+                // A device recovery can reset the weak copy cache during the hold.
+                let revision = self.markup.doc.revision();
+                if self.shared_output.revision != revision {
+                    self.shared_output.remember_rows(revision, &rows);
+                }
+                self.shared_output
+                    .building
+                    .prepare(rows)
+                    .or_else(|| self.output_pixels().map(row_copy::Source::Ready))
+            }
         }
     }
 
@@ -5067,8 +5078,8 @@ impl State {
             return self.output_pixels().map(SaveInput::Ready);
         }
         if self.image.is_some() && !self.needs_recovery() {
-            if let Some(pixels) = saved {
-                return Some(SaveInput::Ready(pixels));
+            if saved.is_some() {
+                return saved;
             }
             let drawing = self.markup.doc.revision();
             if let Some(input) = self.shared_output.for_save(drawing) {
@@ -5156,16 +5167,16 @@ impl State {
         true
     }
 
-    fn take_saved_copy(&mut self) -> Option<Arc<Bitmap>> {
-        let (revision, pixels) = self.saved_copy.take()?;
-        (revision == self.markup.doc.revision()).then_some(pixels)
+    fn take_saved_copy(&mut self) -> Option<SaveInput> {
+        let (revision, input) = self.saved_copy.take()?;
+        (revision == self.markup.doc.revision()).then_some(input)
     }
 
     /// A crop has no drawing to read back. Leave the large copy to the
     /// same worker as a manual click, even when the editor is closing.
     fn held_picture(&mut self) -> Option<row_copy::Source> {
-        if let Some(pixels) = self.take_saved_copy() {
-            return Some(row_copy::Source::Ready(pixels));
+        if let Some(input) = self.take_saved_copy() {
+            return self.source_for_copy(input);
         }
         if self.markup.doc.picture_change() == snip_draw::PictureChange::Crop {
             return self.clipboard_picture(None);
@@ -5527,10 +5538,11 @@ impl State {
         if self.fail_flatten {
             return self.save_pixels(drawing).map(SaveInput::Ready);
         }
-        let copy =
-            self.auto_copy && (self.copy_due || self.auto.wanted() || self.copy_back.is_some());
+        // An automatic read already started can supply this save. While
+        // its timer is still running the save can supply the copy instead.
+        let reading = self.auto_copy && self.copy_back.is_some();
         if how == Saving::Background
-            && !copy
+            && !reading
             && !original
             && self.image.is_some()
             && !self.needs_recovery()
@@ -5617,14 +5629,14 @@ impl State {
             return false;
         };
         let request = Replacement::new(path.clone());
-        if self.auto_copy
-            && let SaveInput::Ready(b) = &b
-        {
-            if self.drop_copy_back() {
+        if self.auto_copy {
+            if let SaveInput::Ready(pixels) = &b
+                && self.drop_copy_back()
+            {
                 // The hold already ended. No reason to wait for the same pixels twice.
-                self.send_auto_copy(Arc::clone(b));
+                self.send_auto_copy(Arc::clone(pixels));
             } else if self.copy_due || self.auto.wanted() {
-                self.saved_copy = Some((drawing, Arc::clone(b)));
+                self.saved_copy = Some((drawing, b.clone()));
             }
         }
         if how == Saving::Background {
@@ -9812,6 +9824,45 @@ mod tests {
     }
 
     #[test]
+    fn a_background_save_keeps_its_rows_through_the_automatic_hold() {
+        static SENT: Mutex<Option<(Arc<Bitmap>, ClipTicket)>> = Mutex::new(None);
+        let dir = std::env::temp_dir().join(format!("snip-held-rows-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("held.png");
+        let e = editor_with_text(pattern(800, 600));
+        let mut s = e.state.borrow_mut();
+        s.copy_image = |b, ticket, done| {
+            assert!(SENT.lock().unwrap().replace((b, ticket)).is_none());
+            done(Ok(()));
+        };
+        s.auto_copy = true;
+        s.copy_hold = AUTO_COPY_HOLD;
+        assert!(s.markup.doc.set_crop(Some(rect(11, 13, 781, 582))));
+        redact_step(&mut s, redaction(20.0));
+        let ticket = s.auto_ticket;
+        assert!(s.copy_due);
+        let expected = s.flattened().unwrap();
+        assert!(s.save_to(path.clone(), ImageFormat::Png, Saving::Background));
+        assert!(s.finish_saves());
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let _ = std::fs::remove_dir(dir);
+        assert_eq!(snip_output::encode::decode_png(&bytes).unwrap(), *expected);
+        assert!(SENT.lock().unwrap().is_none());
+        assert!(matches!(
+            s.shared_output.for_save(s.markup.doc.revision()),
+            Some(SaveInput::Rows(_))
+        ));
+        // The saved snapshot is enough even if the device has gone.
+        s.image = None;
+        s.fire_held_copy(true);
+        s.row_copies.finish();
+        assert_eq!(SENT.lock().unwrap().take().unwrap(), (expected, ticket));
+        assert!(s.read_answers(true));
+        assert_eq!(s.auto, AutoCopy::default());
+    }
+
+    #[test]
     fn large_manual_copies_share_the_clicked_crop_without_assembling_it_here() {
         for marked in [false, true] {
             let e = editor_with_text(pattern(800, 600));
@@ -9884,7 +9935,7 @@ mod tests {
             let revision = s.markup.doc.revision();
             let pixels = s.save_pixels(revision).unwrap();
             let held = Arc::downgrade(&pixels);
-            s.saved_copy = Some((revision, pixels));
+            s.saved_copy = Some((revision, SaveInput::Ready(pixels)));
             if changed {
                 assert!(s.markup.doc.set_crop(Some(rect(5, 6, 125, 160))));
             }
