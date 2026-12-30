@@ -293,7 +293,7 @@ struct Shared {
 /// [`Preview::frame_waits`] gives `Some`, call [`Preview::on_frame`].
 pub struct Preview {
     shared: Rc<Shared>,
-    /// Dropping an unseen card releases the receipt without stamping it.
+    /// Dropping an unseen card leaves its recording available for the next start.
     first_visible: Cell<Option<Sender<()>>>,
     /// The card this one took the place of while it was leaving (clicked, or lent to a
     /// capture's overlay), kept until its leave ends ([`Preview::show`]).
@@ -742,6 +742,10 @@ impl Preview {
             first_visible: Cell::new(None),
             gone: RefCell::new(None),
         }
+    }
+
+    pub(crate) fn take_unseen(&self) -> Option<Sender<()>> {
+        self.first_visible.take()
     }
 
     pub(crate) fn when_visible(&self, shown: Sender<()>) {
@@ -1959,6 +1963,29 @@ mod tests {
             done: Cell::new(false),
         });
         (shared, got)
+    }
+
+    #[test]
+    fn a_quit_card_interrupted_while_away_only_counts_a_frame_after_return() {
+        let rect = Rect {
+            left: 0,
+            top: 0,
+            right: 360,
+            bottom: 340,
+        };
+        let (shared, _) = card_state(false, rect, HWND::default(), None);
+        shared.inner.borrow_mut().stale = true;
+        let card = Preview::of(Rc::clone(&shared));
+        let (tx, rx) = mpsc::channel();
+        card.when_visible(tx);
+        let retry = card.take_unseen().unwrap();
+        confirm_visible(&card.first_visible, false, 35, true, None);
+        assert!(rx.try_recv().is_err());
+        card.when_visible(retry);
+        confirm_visible(&card.first_visible, false, 35, true, None);
+        shared.hwnd.take();
+        rx.try_recv().unwrap();
+        assert!(card.take_unseen().is_none());
     }
 
     #[test]

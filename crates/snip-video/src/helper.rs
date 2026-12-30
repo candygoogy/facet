@@ -26,6 +26,7 @@ use snip_media::{
 use snip_render::window::transient;
 use snip_render::{Backend, GameHudOutcome, RecordBarState, Renderer};
 use snip_settings::{GameHudMode, Settings};
+use snip_win::transfer_file::recording::{self, ClipFolder};
 use snip_win::{Launch as InstanceLaunch, single_instance};
 use tracing::{error, info, info_span, warn};
 use windows::Win32::Foundation::{FILETIME, HANDLE, LPARAM, WAIT_EVENT, WAIT_TIMEOUT, WPARAM};
@@ -919,6 +920,8 @@ struct App {
     /// A `Finish` came: the answer goes once the file is closed, then the helper exits
     /// (or stays for its clip windows).
     quitting: Quitting,
+    /// Hold the temporary job through remux and the decision to review it.
+    temporary: Option<Arc<ClipFolder>>,
     /// Exit at this time while idle.
     idle_exit: Option<Instant>,
     /// Ready to end since then, waiting for a trim to wind down.
@@ -998,6 +1001,7 @@ impl App {
             system_sound: false,
             mic: MicSwitch::new(false),
             quitting: Quitting::default(),
+            temporary: None,
             idle_exit: Some(Instant::now() + IDLE_EXIT),
             trims_wait: None,
             saves: 0,
@@ -1274,14 +1278,6 @@ impl App {
                             "recording stop: the file is closed"
                         );
                     }
-                    if self.quitting.waiting()
-                        && self.quitting.closing
-                        && let Ok(kept) = &r
-                        && let Some(data) = link::data_dir()
-                        && let Err(e) = quit_receipt(&kept.path, Some(&data))
-                    {
-                        warn!(kind = ?e.kind(), "record: cannot note a late stop");
-                    }
                     let cmd = cmd_for_stop(r);
                     let _ = self.apply(cmd);
                 }
@@ -1520,7 +1516,6 @@ impl App {
         // Core quits, or the overlay closed without using a helper started ahead (idle).
         info!(state = %state_name(self.session.state()), "Core asks the helper to finish");
         self.quitting.ask(reply);
-        self.quitting.closing = matches!(self.session.state(), RecState::Finishing);
         match self.session.state() {
             RecState::Countdown { .. } => {
                 let _ = self.apply(Cmd::Discard);
@@ -1594,6 +1589,23 @@ impl App {
                 reason: "The recording's file exists already".into(),
             };
         }
+        self.temporary = None;
+        if let Some(dir) = job.out_path.parent()
+            && dir.parent() == Some(snip_ipc::temporary_recordings_folder(&data).as_path())
+            && recording::job_name(dir)
+        {
+            let Ok(folder) = ClipFolder::claim(dir) else {
+                return VideoReply::Refused {
+                    reason: "The temporary folder is busy".into(),
+                };
+            };
+            if !matches!(folder.expires_from(), Ok(Some(_))) {
+                return VideoReply::Refused {
+                    reason: "The temporary folder is in use".into(),
+                };
+            }
+            self.temporary = Some(Arc::new(folder));
+        }
         if let Some(dir) = job.thumbnail_path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -1629,10 +1641,12 @@ impl App {
         // Stop both tracks before checking the foreground and creating the review window.
         // Quit has its own stop that skips the remux.
         if matches!(after, RecState::Finishing)
-            && !self.quitting.waiting()
             && let Rec::Running(r) = &self.rec
         {
-            r.request_stop();
+            publish_on_success(r, self.temporary.clone());
+            if !self.quitting.waiting() {
+                r.request_stop();
+            }
         }
         if self.session.will_review() && self.ahead.is_none() && !self.quitting.waiting() {
             if self.review_suppressed
@@ -1698,7 +1712,12 @@ impl App {
         // before facet-video's chrome is in place.
         let follow_up = self.enter(&before, &after);
         if !quiet || mic_of(&before) != mic_of(&after) {
-            link::report(&after);
+            let folder = self
+                .session
+                .is_over()
+                .then(|| self.temporary.take())
+                .flatten();
+            link::report(&after, folder, self.quitting.waiting());
         }
         if !quiet {
             info!(state = %state_name(&after), "state");
@@ -2134,23 +2153,12 @@ impl App {
         };
         let (tx, waker, id) = (self.tx.clone(), self.waker, self.job_id);
         let kind = self.quitting.stop_kind();
-        let quit_path = self
-            .job
-            .as_ref()
-            .filter(|_| kind == StopKind::DropForQuit)
-            .map(|job| job.out_path.clone());
         let stop = stop_worker(
             id,
             kind,
             recorder,
             Recorder::stop,
-            move |r| {
-                keep_at_quit(
-                    quit_path.as_deref(),
-                    link::data_dir().as_deref(),
-                    |reserve| r.stop_without_remux_after(reserve),
-                )
-            },
+            Recorder::stop_without_remux,
             move |event| {
                 let _ = tx.send(event);
                 waker.wake();
@@ -2682,6 +2690,9 @@ impl App {
     fn leave_now(&mut self) {
         if !matches!(self.rec, Rec::None) {
             warn!("leaving with a recorder: its file is finished as it is");
+            if let Rec::Running(recorder) = &self.rec {
+                publish_on_success(recorder, self.temporary.take());
+            }
             self.rec = Rec::None;
         }
         self.bar = None;
@@ -2700,124 +2711,16 @@ impl App {
     }
 }
 
-/// The recording a departing Core asked us to keep has no review window
-/// or copy. Publish a receipt on the stop worker, before finishing the file.
-/// A countdown and a discard never enter this path.
-fn keep_at_quit<T>(
-    path: Option<&Path>,
-    data: Option<&Path>,
-    finish: impl FnOnce(&mut dyn FnMut()) -> Result<T, MediaError>,
-) -> Result<T, MediaError> {
-    let mut pending = None;
-    let result = finish(&mut || {
-        pending = path
-            .filter(|p| {
-                data.is_some_and(|d| {
-                    p.parent() == Some(snip_ipc::temporary_recordings_folder(d).as_path())
-                        && snip_ipc::is_temporary_clip(p, d)
-                })
-            })
-            .and_then(|p| match quit_receipt(p, None) {
-                Ok(f) => f,
-                Err(e) => {
-                    warn!(kind = ?e.kind(), "record: cannot note a clip at Quit");
-                    None
-                }
-            });
-    });
-    if let Some(record) = pending
-        && result.is_err()
-    {
-        // Even a refused removal of the rejected recording must not turn
-        // it into a clip for the next Core to offer.
-        retire_quit_receipt(&record);
+/// Only a committed Stop reaches this point. A local Discard or a
+/// failed result cannot become recoverable, even if its file survives.
+fn publish_on_success(recorder: &Recorder, folder: Option<Arc<ClipFolder>>) {
+    if let Some(folder) = folder {
+        recorder.when_kept(move || {
+            if let Err(e) = folder.keep() {
+                warn!(kind = ?e.kind(), "record: cannot keep the temporary recording");
+            }
+        });
     }
-    result
-}
-
-/// Retire only the file we created, even if another program tries to
-/// replace it. A folder may allow writing without granting deletion.
-fn retire_quit_receipt(record: &std::fs::File) {
-    if crate::clip_file::remove(record).is_err()
-        && let Err(e) = record.set_len(0).and_then(|()| record.sync_all())
-    {
-        warn!(kind = ?e.kind(), "record: cannot retire the quit receipt");
-    }
-}
-
-/// The volume, file ID and creation time distinguish a later recording of
-/// the same name. Keep the receipt locked until the stop worker returns.
-/// The matching reader lives in Core's record_flow.
-fn quit_receipt(path: &Path, late: Option<&Path>) -> std::io::Result<Option<std::fs::File>> {
-    use std::ffi::OsStr;
-    use std::fs::File;
-    use std::io::{Error, ErrorKind, Write};
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    use windows::Win32::Storage::FileSystem::{
-        DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE,
-    };
-
-    let invalid = || Error::from(ErrorKind::InvalidData);
-    // A copy remux can replace the file after Core's wait has expired.
-    // Leave the final identity before reporting Finished, only if Core
-    // has already taken its unfinished note and missed this file.
-    if let Some(data) = late
-        && (path.parent() != Some(&snip_ipc::temporary_recordings_folder(data))
-            || !snip_ipc::is_temporary_clip(path, data)
-            || data.join("unfinished-recording.txt").try_exists()?)
-    {
-        return Ok(None);
-    }
-    // Query metadata without requesting access to the encoder's open bytes.
-    let clip = File::options()
-        .access_mode(0)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-        .open(path)?;
-    let id = crate::clip_file::recording_id(&clip)?.ok_or_else(invalid)?;
-    let (file, mut bytes) = if let Some(data) = late {
-        let file = data.join(format!("quit-{id}.clip"));
-        if file.try_exists()? {
-            return Ok(None);
-        }
-        let made = clip.metadata()?.creation_time();
-        (
-            file,
-            format!("{made}\n{}", path.to_str().ok_or_else(invalid)?).into_bytes(),
-        )
-    } else {
-        let name = path
-            .file_name()
-            .and_then(OsStr::to_str)
-            .ok_or_else(invalid)?;
-        let folder = path.parent().ok_or_else(invalid)?.join("Offers");
-        std::fs::create_dir_all(&folder)?;
-        let dir = std::fs::symlink_metadata(&folder)?;
-        if !dir.is_dir() || dir.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-            return Err(invalid());
-        }
-        (
-            folder.join(format!("{id}.clip")),
-            format!("Facet quit 1\n{name}\n{id}\n").into_bytes(),
-        )
-    };
-    let mut take = File::options();
-    take.create_new(true).write(true).share_mode(0);
-    let mut record = match take
-        .access_mode(FILE_GENERIC_WRITE.0 | DELETE.0)
-        .open(&file)
-    {
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-            take.access_mode(FILE_GENERIC_WRITE.0).open(&file)?
-        }
-        result => result?,
-    };
-    // Reserve the time and its complement even on a nearly full disk.
-    bytes.extend_from_slice(&[0; 16]);
-    if let Err(e) = record.write_all(&bytes).and_then(|()| record.sync_all()) {
-        retire_quit_receipt(&record);
-        return Err(e);
-    }
-    Ok(Some(record))
 }
 
 /// How a recording's stop ends its recorder.
@@ -2876,8 +2779,6 @@ fn cmd_for_stop(result: Result<Summary, MediaError>) -> Cmd {
 struct Quitting {
     reply: Option<Sender<VideoReply>>,
     for_quit: bool,
-    /// An ordinary Stop was already remuxing when Core asked.
-    closing: bool,
 }
 
 impl Quitting {
@@ -2945,6 +2846,7 @@ fn state_name(s: &RecState) -> &'static str {
         RecState::Recording { .. } => "Recording",
         RecState::Paused { .. } => "Paused",
         RecState::Finishing => "Finishing",
+        RecState::Kept { .. } => "Kept",
         RecState::Finished { .. } => "Finished",
         RecState::TooShort => "TooShort",
         RecState::Discarded => "Discarded",
@@ -3715,111 +3617,58 @@ mod tests {
     }
 
     #[test]
-    fn finish_after_core_left_records_the_remux_even_with_offers_blocked() {
-        use std::fs;
-        use std::os::windows::fs::MetadataExt;
-        let data = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .unwrap()
-            .join("target/tmp")
-            .join(format!("quit-late-{}", std::process::id()));
-        let dir = snip_ipc::temporary_recordings_folder(&data);
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("Screen Recording 2026-12-30 131342.mp4");
-        fs::write(&path, b"fragmented").unwrap();
-        fs::write(dir.join("Offers"), b"occupied").unwrap();
-        let note = data.join("unfinished-recording.txt");
-        fs::write(&note, b"reserved").unwrap();
-        assert!(quit_receipt(&path, Some(&data)).unwrap().is_none());
-        fs::remove_file(note).unwrap();
-        let temp = path.with_extension("tmp");
-        fs::write(&temp, b"closed").unwrap();
-        fs::rename(temp, &path).unwrap();
-        let receipt = quit_receipt(&path, Some(&data)).unwrap().unwrap();
-        assert!(quit_receipt(&path, Some(&data)).unwrap().is_none());
-        drop(receipt);
-        let record = fs::read_dir(&data)
-            .unwrap()
-            .flatten()
-            .find(|f| f.file_type().unwrap().is_file())
-            .unwrap();
-        let made = path.metadata().unwrap().creation_time();
-        let mut bytes = format!("{made}\n{}", path.display()).into_bytes();
-        bytes.extend_from_slice(&[0; 16]);
-        assert_eq!(fs::read(record.path()).unwrap(), bytes);
-        assert_eq!(fs::read(dir.join("Offers")).unwrap(), b"occupied");
-        assert!(
-            quit_receipt(&data.join("saved.mp4"), Some(&data))
-                .unwrap()
-                .is_none()
-        );
-        fs::remove_dir_all(data).unwrap();
-    }
-
-    #[test]
-    fn only_a_kept_temporary_clip_leaves_a_receipt_at_quit() {
-        use std::fs;
-        let data = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .unwrap()
-            .join("target")
-            .join("tmp")
-            .join(format!("quit-receipt-{}", std::process::id()));
-        fs::create_dir_all(data.parent().unwrap()).unwrap();
-        fs::create_dir(&data).unwrap();
-        let dir = snip_ipc::temporary_recordings_folder(&data);
-        fs::create_dir(&dir).unwrap();
-        let name = "Screen Recording 2026-12-30 131342.mp4";
-        let saved = data.join(name);
-        fs::write(&saved, b"saved").unwrap();
-        keep_at_quit(Some(&saved), Some(&data), |reserve| {
-            reserve();
-            Ok(())
-        })
-        .unwrap();
-        assert!(!data.join("Offers").exists());
-        let path = dir.join(name);
-        fs::write(&path, b"recording").unwrap();
-        let offers = dir.join("Offers");
-        let mut receipt = None;
-        keep_at_quit(Some(&path), Some(&data), |reserve| {
-            reserve();
-            // The writer is still closing. The note already exists, but
-            // another Core cannot claim the clip yet.
-            let record = fs::read_dir(&offers)
-                .unwrap()
-                .next()
-                .unwrap()
-                .unwrap()
-                .path();
-            assert!(fs::File::open(&record).is_err());
-            receipt = Some(record);
-            Ok(())
-        })
-        .unwrap();
-        let record = receipt.unwrap();
-        let id = record.file_stem().unwrap().to_str().unwrap();
-        assert_eq!(id.len(), 40);
-        let mut bytes = format!("Facet quit 1\n{name}\n{id}\n").into_bytes();
-        bytes.extend_from_slice(&[0; 16]);
-        assert_eq!(fs::read(&record).unwrap(), bytes);
-        fs::write(&record, b"unrelated").unwrap();
-        keep_at_quit(Some(&path), Some(&data), |reserve| {
-            reserve();
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(fs::read(&record).unwrap(), b"unrelated");
-        fs::remove_file(&record).unwrap();
-        let result = keep_at_quit(Some(&path), Some(&data), |reserve| {
-            reserve();
-            Err::<(), _>(MediaError::TooShort)
-        });
-        assert!(matches!(result, Err(MediaError::TooShort)));
-        assert!(!record.exists());
-        fs::remove_dir_all(data).unwrap();
+    fn only_a_successful_temporary_stop_needs_a_card_after_quit() {
+        let data = TestDir::new("quit-orders");
+        for (result, opened, quitting, offer) in [
+            (RecState::Discarded, false, true, false),
+            (RecState::TooShort, false, true, false),
+            (
+                RecState::Failed {
+                    reason: StopReason::EncoderFailed,
+                },
+                false,
+                true,
+                false,
+            ),
+            (RecState::Finishing, true, true, false),
+            (RecState::Finishing, false, true, true),
+            (RecState::Finishing, false, false, false),
+        ] {
+            let dir = recording::reserve(&data).unwrap();
+            let folder = Arc::new(ClipFolder::claim(&dir).unwrap());
+            let mut state = result;
+            if state == RecState::Finishing {
+                let mut session = Session::new();
+                let mut job = clip_job();
+                job.review = true;
+                session.on(Cmd::Start(job)).unwrap();
+                session.on(Cmd::Prepared).unwrap();
+                session.on(Cmd::Stop).unwrap();
+                folder.keep().unwrap();
+                let mut clip = summary();
+                if offer {
+                    // The disk has no room for a remux. The valid
+                    // fragments are the only copy that survived.
+                    clip.stopped = StopReason::DiskFull;
+                }
+                state = session.on(Cmd::Finished(clip)).unwrap();
+                if opened {
+                    state = session.opened();
+                }
+            }
+            // An auto-saved clip never has a job folder.
+            assert_eq!(link::report_for_core(&state, None, quitting).0, state);
+            let (report, delivery) = link::report_for_core(&state, Some(folder), quitting);
+            assert_eq!(matches!(report, RecState::Kept { .. }), offer);
+            if let Some(delivery) = delivery {
+                assert!(!quitting && !opened);
+                assert!(ClipFolder::claim(&dir).is_err());
+                delivery.shown(std::time::SystemTime::now()).unwrap();
+            }
+            let owner = ClipFolder::claim(&dir).unwrap();
+            assert_eq!(owner.expires_from().unwrap().is_none(), offer);
+            owner.shown(std::time::SystemTime::now()).unwrap();
+        }
     }
 
     /// Bug 3: on shutdown (`StopKind::DropForQuit`), a zero-sample clip that was rejected

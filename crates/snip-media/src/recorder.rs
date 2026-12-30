@@ -1092,9 +1092,6 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
     if duration >= TOO_SHORT && accepted > 0 && ctx.ending.mode.load(Ordering::SeqCst) == KEEP {
         out.finishing();
     }
-    // Quit can still be writing a recovery receipt. The sound and frame clocks
-    // have already stopped, but the file must stay open until that write ends.
-    drop(ctx.ending.hold_finish());
     let finalizing = Instant::now();
     let finished = out.finish(duration);
     let video_samples = out.video_samples();
@@ -1686,25 +1683,43 @@ fn remove_clip(path: &Path, removed: &AtomicBool) {
 
 struct EndState {
     mode: AtomicU8,
-    before_finish: Mutex<()>,
+    delivery: Mutex<Delivery>,
     clip_removed: AtomicBool,
     thumbnail_removed: AtomicBool,
 }
 
+/// The frame thread can finish by itself before the owner processes
+/// Stop. Publish only once both the owner has committed to keeping it
+/// (Discard can no longer win) and the recorder has accepted the file.
+#[derive(Default)]
+struct Delivery {
+    ready: bool,
+    publish: Option<Box<dyn FnOnce() + Send>>,
+}
+
 impl EndState {
-    fn new() -> Self {
-        Self {
-            mode: AtomicU8::new(KEEP),
-            before_finish: Mutex::new(()),
-            clip_removed: AtomicBool::new(false),
-            thumbnail_removed: AtomicBool::new(false),
+    fn delivery(&self, publish: Option<Box<dyn FnOnce() + Send>>) {
+        let mut d = self.delivery.lock().unwrap_or_else(PoisonError::into_inner);
+        if publish.is_some() {
+            d.publish = publish;
+        } else {
+            d.ready = true;
+        }
+        if d.ready
+            && let Some(publish) = d.publish.take()
+        {
+            drop(d);
+            publish();
         }
     }
 
-    fn hold_finish(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.before_finish
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn new() -> Self {
+        Self {
+            mode: AtomicU8::new(KEEP),
+            delivery: Mutex::default(),
+            clip_removed: AtomicBool::new(false),
+            thumbnail_removed: AtomicBool::new(false),
+        }
     }
 
     /// Removes the clip and any thumbnail (waiting for its writer thread first) when a recording
@@ -1910,6 +1925,8 @@ fn frame_thread(
         return Err(MediaError::Cancelled);
     }
     let t0 = Instant::now();
+    // From here even a failed copy remux keeps the original fragments.
+    ctx.ending.delivery(None);
     let remux = if ending() == KEEP {
         remux_if_room(&job.out_path, ctx.free_bytes.as_ref(), &|| ending() != KEEP)
     } else {
@@ -2020,13 +2037,9 @@ impl Link {
 
     /// Stops and finishes the file without remuxing or writing a thumbnail, returning the
     /// frame thread's real result.
-    fn stop_without_remux(&mut self, before_finish: impl FnOnce()) -> Result<Summary, MediaError> {
-        {
-            let _hold = self.ending.hold_finish();
-            self.ending.mode.store(FINISH_ONLY, Ordering::SeqCst);
-            self.stop_at(audio::now());
-            before_finish();
-        }
+    fn stop_without_remux(&mut self) -> Result<Summary, MediaError> {
+        self.ending.mode.store(FINISH_ONLY, Ordering::SeqCst);
+        self.stop_at(audio::now());
         self.join()
     }
 }
@@ -2310,21 +2323,19 @@ impl Recorder {
     ///
     /// Used on shutdown (Core's `Finish`) so the fragmented clip closes quickly while still
     /// reporting `TooShort` or failure when no clip was kept.
-    pub fn stop_without_remux(self) -> Result<Summary, MediaError> {
-        self.stop_without_remux_after(|| {})
-    }
-
-    /// Like [`Self::stop_without_remux`], with a hook after stopping both clocks and
-    /// before the frame thread closes the clip in response. The hook must never
-    /// wait for the frame thread.
-    pub fn stop_without_remux_after(
-        mut self,
-        before_finish: impl FnOnce(),
-    ) -> Result<Summary, MediaError> {
+    pub fn stop_without_remux(mut self) -> Result<Summary, MediaError> {
         let Some(mut l) = self.link.take() else {
             return Err(MediaError::Cancelled);
         };
-        l.stop_without_remux(before_finish)
+        l.stop_without_remux()
+    }
+
+    /// After committing to Stop, mark a kept temporary recording before
+    /// remux. A job that stopped itself may already have reached that point.
+    pub fn when_kept(&self, publish: impl FnOnce() + Send + 'static) {
+        if let Some(l) = &self.link {
+            l.ending.delivery(Some(Box::new(publish)));
+        }
     }
 
     /// Stops and deletes the clip.
@@ -2342,7 +2353,7 @@ impl Drop for Recorder {
     /// open can remux it. Bounded by the sound wait (at most 5 s) and the file's finish.
     fn drop(&mut self) {
         if let Some(mut l) = self.link.take() {
-            let _ = l.stop_without_remux(|| {});
+            let _ = l.stop_without_remux();
         }
     }
 }
@@ -3705,27 +3716,35 @@ mod tests {
     }
 
     #[test]
-    fn quit_stops_both_tracks_before_writing_a_receipt_and_holds_the_file_open() {
-        let r = rig(u64::MAX);
-        let recorder = Recorder {
-            link: Some(stopping_link(&r)),
-            timing: Stamper::new(audio::now() - S),
-            mic_level: MicLevel::default(),
-        };
-        let mut wrote = false;
-        let _ = recorder.stop_without_remux_after(|| {
+    fn quit_stops_both_tracks_before_publishing_a_kept_clip() {
+        for owner_first in [true, false] {
+            let r = rig(u64::MAX);
+            let recorder = Recorder {
+                link: Some(stopping_link(&r)),
+                timing: Stamper::new(audio::now() - S),
+                mic_level: MicLevel::default(),
+            };
+            let (send, received) = mpsc::channel();
+            if !owner_first {
+                r.ctx.ending.delivery(None);
+            }
+            assert!(received.try_recv().is_err());
+            recorder.when_kept(move || send.send(()).unwrap());
+            if owner_first {
+                assert!(received.try_recv().is_err());
+            }
+            let _ = recorder.stop_without_remux();
             let Ok(ToFrames::Stop(at)) = r.ctx.rx.try_recv() else {
-                panic!("still capturing during the receipt write");
+                panic!("still capturing at Quit");
             };
             assert!(matches!(r.sound.try_recv(), Ok(ToSound::Stop(t)) if t == at));
             assert_eq!(r.ctx.ending.mode.load(Ordering::SeqCst), FINISH_ONLY);
-            assert!(r.ctx.ending.before_finish.try_lock().is_err());
-            wrote = true;
-        });
-        assert!(wrote);
-        assert!(r.ctx.ending.before_finish.try_lock().is_ok());
-        assert!(r.ctx.rx.try_recv().is_err());
-        assert!(r.sound.try_recv().is_err());
+            r.ctx.ending.delivery(None);
+            received.try_recv().unwrap();
+            assert!(received.try_recv().is_err());
+            assert!(r.ctx.rx.try_recv().is_err());
+            assert!(r.sound.try_recv().is_err());
+        }
     }
 
     #[test]

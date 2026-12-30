@@ -260,6 +260,7 @@ pub fn is_over(state: &RecState) -> bool {
     matches!(
         state,
         RecState::Finished { .. }
+            | RecState::Kept { .. }
             | RecState::TooShort
             | RecState::Discarded
             | RecState::Failed { .. }
