@@ -103,16 +103,7 @@ jobs:
 
       - name: Use cached crates offline when complete
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Continue'
-          cargo fetch --locked --offline --target x86_64-pc-windows-msvc 2>$null
-          if ($LASTEXITCODE -eq 0) {
-            'CARGO_NET_OFFLINE=true' >> $env:GITHUB_ENV
-            Write-Host 'All crates present in restored cache: using offline mode'
-          }
-          else {
-            Write-Host 'Cache incomplete: cargo will fetch missing crates online'
-          }
+        run: .\.github\scripts\cached-crates.ps1
 
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -189,16 +180,7 @@ jobs:
 
       - name: Use cached crates offline when complete
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Continue'
-          cargo fetch --locked --offline --target x86_64-pc-windows-msvc 2>$null
-          if ($LASTEXITCODE -eq 0) {
-            'CARGO_NET_OFFLINE=true' >> $env:GITHUB_ENV
-            Write-Host 'All crates present in restored cache: using offline mode'
-          }
-          else {
-            Write-Host 'Cache incomplete: cargo will fetch missing crates online'
-          }
+        run: .\.github\scripts\cached-crates.ps1
 
       - name: cargo nextest
         shell: pwsh
@@ -242,16 +224,7 @@ jobs:
 
       - name: Use cached crates offline when complete
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Continue'
-          cargo fetch --locked --offline --target x86_64-pc-windows-msvc 2>$null
-          if ($LASTEXITCODE -eq 0) {
-            'CARGO_NET_OFFLINE=true' >> $env:GITHUB_ENV
-            Write-Host 'All crates present in restored cache: using offline mode'
-          }
-          else {
-            Write-Host 'Cache incomplete: cargo will fetch missing crates online'
-          }
+        run: .\.github\scripts\cached-crates.ps1
 
       - name: Compile release programs
         run: .\installer\build.ps1 -SkipCheck -CiStage ${{ matrix.group }}
