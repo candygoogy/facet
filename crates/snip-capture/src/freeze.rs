@@ -1020,14 +1020,11 @@ fn freeze_methods(
         .filter(|w| w.device == *device)
         .map(|w| (w.sessions, w.pictures))
         .unwrap_or_default();
-    let mut outputs: Option<Vec<(HMONITOR, IDXGIOutput)>> = None;
-    let find_output = |outputs: &mut Option<Vec<(HMONITOR, IDXGIOutput)>>,
-                       handle: HMONITOR|
-     -> Option<IDXGIOutput> {
-        let list = outputs.get_or_insert_with(|| adapter_outputs(device, false));
-        list.iter()
-            .find(|(h, _)| *h == handle)
-            .map(|(_, o)| o.clone())
+    let mut outputs = None;
+    let mut find_output = |handle| {
+        let find =
+            outputs.get_or_insert_with(|| outputs_by_monitor(adapter_outputs(device, false)));
+        find(handle)
     };
     let live = snip_win::cursor_state().filter(|c| c.drawn());
     let mut cursor = if include_pointer {
@@ -1082,7 +1079,7 @@ fn freeze_methods(
         // A warm session was created on `device`'s own adapter, so we skip enumerating DXGI
         // outputs unless no warm session is available (or the warm session fails below).
         let mut output = if wants_duplication && made_ahead.is_none() {
-            find_output(&mut outputs, screen.handle)
+            find_output(screen.handle)
         } else {
             None
         };
@@ -1122,9 +1119,7 @@ fn freeze_methods(
                             Err(_) => {
                                 timing.warm_failed = true;
                                 drop(session);
-                                let fallback = output
-                                    .take()
-                                    .or_else(|| find_output(&mut outputs, screen.handle));
+                                let fallback = output.take().or_else(|| find_output(screen.handle));
                                 match fallback {
                                     Some(o) => duplicate(
                                         &gpu,
@@ -1553,23 +1548,42 @@ fn upright(rotation: DXGI_MODE_ROTATION) -> bool {
 pub(crate) fn adapter_outputs(
     device: &ID3D11Device,
     warming: bool,
-) -> Vec<(HMONITOR, IDXGIOutput)> {
-    let Ok(dxgi) = device.cast::<IDXGIDevice>() else {
-        return Vec::new();
-    };
-    // SAFETY: a plain getter on a valid device.
-    let Ok(adapter) = (unsafe { dxgi.GetAdapter() }) else {
-        return Vec::new();
-    };
+) -> impl Iterator<Item = (HMONITOR, IDXGIOutput)> {
+    let adapter = device.cast::<IDXGIDevice>().ok().and_then(|dxgi| {
+        // SAFETY: a plain getter on a valid device.
+        unsafe { dxgi.GetAdapter() }.ok()
+    });
     (0..)
         // SAFETY: enumeration ends at the first index Windows refuses.
-        .map_while(|i| unsafe { adapter.EnumOutputs(i) }.ok())
-        .filter_map(|output| {
+        .map_while(move |i| unsafe { adapter.as_ref()?.EnumOutputs(i) }.ok())
+        .filter_map(move |output| {
             // SAFETY: a plain getter on a valid output.
             let desc = unsafe { output.GetDesc() }.ok()?;
             (!warming || upright(desc.Rotation)).then_some((desc.Monitor, output))
         })
-        .collect()
+}
+
+/// Start duplication as soon as its output is known. DXGI and the layout can list
+/// monitors in different orders, so keep the outputs passed on the way. Each checked
+/// monitor in the non-overlapping layout needs its output at most once.
+pub(crate) fn outputs_by_monitor<T>(
+    outputs: impl Iterator<Item = (HMONITOR, T)>,
+) -> impl FnMut(HMONITOR) -> Option<T> {
+    // `map_while` may resume after an enumeration error. A later lookup must not.
+    let mut outputs = outputs.fuse();
+    let mut skipped: Vec<(HMONITOR, T)> = Vec::new();
+    move |handle| {
+        if let Some(i) = skipped.iter().position(|(h, _)| *h == handle) {
+            return Some(skipped.remove(i).1);
+        }
+        for (other, output) in outputs.by_ref() {
+            if other == handle {
+                return Some(output);
+            }
+            skipped.push((other, output));
+        }
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2875,6 +2889,44 @@ mod tests {
     use crate::fixtures::rect;
 
     use Method::{Duplication as D, GraphicsCapture as G, ScreenCopy as S};
+
+    #[test]
+    fn a_matching_output_can_start_duplication_before_the_next_probe() {
+        let first = HMONITOR(std::ptr::without_provenance_mut(1));
+        let second = HMONITOR(std::ptr::without_provenance_mut(2));
+        let probes = std::cell::Cell::new(0);
+        let mut find = outputs_by_monitor(std::iter::from_fn(|| {
+            probes.set(probes.get() + 1);
+            match probes.get() {
+                1 => Some((first, 'a')),
+                2 => Some((second, 'b')),
+                _ => None,
+            }
+        }));
+        assert_eq!(find(first), Some('a'));
+        assert_eq!(probes.get(), 1);
+        assert_eq!(find(second), Some('b'));
+        assert_eq!(probes.get(), 2);
+    }
+
+    #[test]
+    fn skipped_outputs_keep_their_order_and_the_first_error_ends_enumeration() {
+        let first = HMONITOR(std::ptr::without_provenance_mut(1));
+        let second = HMONITOR(std::ptr::without_provenance_mut(2));
+        let missing = HMONITOR(std::ptr::without_provenance_mut(3));
+        let late = HMONITOR(std::ptr::without_provenance_mut(4));
+        let mut find = outputs_by_monitor((0..).map_while(|i| match i {
+            0 => Some((first, 'a')),
+            1 => Some((first, 'b')),
+            2 => Some((second, 'c')),
+            4 => Some((late, 'd')),
+            _ => None,
+        }));
+        assert_eq!(find(second), Some('c'));
+        assert_eq!(find(missing), None);
+        assert_eq!(find(first), Some('a'));
+        assert_eq!(find(late), None);
+    }
 
     fn generated_frame(device: &ID3D11Device, shade: u8) -> (Frozen, snip_geometry::Bitmap) {
         frame_at(device, shade, rect(-64, 0, 0, 32))
