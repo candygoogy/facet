@@ -2080,9 +2080,11 @@ impl App {
             recorder,
             Recorder::stop,
             move |r| {
-                keep_at_quit(quit_path.as_deref(), link::data_dir().as_deref(), || {
-                    r.stop_without_remux()
-                })
+                keep_at_quit(
+                    quit_path.as_deref(),
+                    link::data_dir().as_deref(),
+                    |reserve| r.stop_without_remux_after(reserve),
+                )
             },
             move |event| {
                 let _ = tx.send(event);
@@ -2634,23 +2636,25 @@ impl App {
 fn keep_at_quit<T>(
     path: Option<&Path>,
     data: Option<&Path>,
-    finish: impl FnOnce() -> Result<T, MediaError>,
+    finish: impl FnOnce(&mut dyn FnMut()) -> Result<T, MediaError>,
 ) -> Result<T, MediaError> {
-    let pending = path
-        .filter(|p| {
-            data.is_some_and(|d| {
-                p.parent() == Some(snip_ipc::temporary_recordings_folder(d).as_path())
-                    && snip_ipc::is_temporary_clip(p, d)
+    let mut pending = None;
+    let result = finish(&mut || {
+        pending = path
+            .filter(|p| {
+                data.is_some_and(|d| {
+                    p.parent() == Some(snip_ipc::temporary_recordings_folder(d).as_path())
+                        && snip_ipc::is_temporary_clip(p, d)
+                })
             })
-        })
-        .and_then(|p| match quit_receipt(p) {
-            Ok(f) => Some(f),
-            Err(e) => {
-                warn!(kind = ?e.kind(), "record: cannot note a clip at Quit");
-                None
-            }
-        });
-    let result = finish();
+            .and_then(|p| match quit_receipt(p) {
+                Ok(f) => Some(f),
+                Err(e) => {
+                    warn!(kind = ?e.kind(), "record: cannot note a clip at Quit");
+                    None
+                }
+            });
+    });
     if let Some(record) = pending
         && result.is_err()
     {
@@ -3547,13 +3551,18 @@ mod tests {
         let name = "Screen Recording 2026-12-30 131342.mp4";
         let saved = data.join(name);
         fs::write(&saved, b"saved").unwrap();
-        keep_at_quit(Some(&saved), Some(&data), || Ok(())).unwrap();
+        keep_at_quit(Some(&saved), Some(&data), |reserve| {
+            reserve();
+            Ok(())
+        })
+        .unwrap();
         assert!(!data.join("Offers").exists());
         let path = dir.join(name);
         fs::write(&path, b"recording").unwrap();
         let offers = dir.join("Offers");
         let mut receipt = None;
-        keep_at_quit(Some(&path), Some(&data), || {
+        keep_at_quit(Some(&path), Some(&data), |reserve| {
+            reserve();
             // The writer is still closing. The note already exists, but
             // another Core cannot claim the clip yet.
             let record = fs::read_dir(&offers)
@@ -3574,10 +3583,15 @@ mod tests {
         bytes.extend_from_slice(&[0; 16]);
         assert_eq!(fs::read(&record).unwrap(), bytes);
         fs::write(&record, b"unrelated").unwrap();
-        keep_at_quit(Some(&path), Some(&data), || Ok(())).unwrap();
+        keep_at_quit(Some(&path), Some(&data), |reserve| {
+            reserve();
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(fs::read(&record).unwrap(), b"unrelated");
         fs::remove_file(&record).unwrap();
-        let result = keep_at_quit(Some(&path), Some(&data), || {
+        let result = keep_at_quit(Some(&path), Some(&data), |reserve| {
+            reserve();
             Err::<(), _>(MediaError::TooShort)
         });
         assert!(matches!(result, Err(MediaError::TooShort)));
