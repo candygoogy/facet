@@ -92,7 +92,7 @@ impl ZoneProvider for FakeZones {
     fn refining_child(&self, id: u64) -> bool {
         self.refining_child && id == 77
     }
-    fn poll_ready_parts(&mut self, id: u64, current: ZoneKind) -> bool {
+    fn poll_ready_parts(&mut self, id: u64, current: ZoneKind, _p: Point) -> bool {
         id == 77
             && self.queued_at_rest
             && (current == ZoneKind::Child

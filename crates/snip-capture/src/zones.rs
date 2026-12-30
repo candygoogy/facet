@@ -1313,7 +1313,7 @@ impl ZoneSource {
     /// A complete controls tree can already be waiting when the settle
     /// timer is about to light the window. Poll early only if that reply is first.
     /// A native pane still being refined keeps its normal delivery and grace time.
-    pub fn poll_before_window(&mut self, id: u64) -> bool {
+    pub fn poll_before_window(&mut self, id: u64, p: Point) -> bool {
         if !self.pending(id) {
             return false;
         }
@@ -1321,6 +1321,13 @@ impl ZoneSource {
             self.next_reply = self.done.try_recv().ok();
         }
         self.next_reply.as_ref().is_some_and(|reply| {
+            let tree = match &reply.outcome {
+                Outcome::Tree(tree) => tree,
+                // The toolbar read never touches the page. Only the current
+                // pointer inside its safe interior can use that answer early.
+                Outcome::Page(tree, page) if page.contains(p) => tree,
+                _ => return false,
+            };
             reply.id == id
                 && reply.session == self.session.load(Ordering::Relaxed)
                 && self
@@ -1328,8 +1335,7 @@ impl ZoneSource {
                     .get(&id)
                     .is_some_and(|e| e.window == reply.window)
                 && matches!(reply.stage, Stage::Parts | Stage::Browser)
-                && matches!(&reply.outcome, Outcome::Tree(tree)
-                    if tree.len() > tree.child_count() + 1)
+                && tree.len() > tree.child_count() + 1
         }) && self.poll()
     }
 
@@ -7842,18 +7848,59 @@ mod tests {
             source.request(1, w, true);
             let native = children.try_recv().unwrap();
             let job = jobs.try_recv().unwrap();
-            assert!(!source.poll_before_window(1));
+            assert!(!source.poll_before_window(1, Point { x: 300, y: 210 }));
             let request = if stage == Stage::Children {
                 &native
             } else {
                 &job
             };
             finish(&done, request, stage, reply);
-            assert_eq!(source.poll_before_window(1), early);
+            assert_eq!(
+                source.poll_before_window(1, Point { x: 300, y: 210 }),
+                early
+            );
             assert_eq!(source.get(1).unwrap().len() > 1, early);
             assert_eq!(source.poll(), !early);
             assert!(source.get(1).unwrap().len() > 1);
             assert!(!source.poll());
+        }
+    }
+
+    #[test]
+    fn before_first_light_a_page_is_ready_only_inside_its_current_interior() {
+        let w = rect(0, 0, 1200, 900);
+        let page = rect(64, 144, 1136, 836);
+        let button = part(50_000, rect(180, 190, 450, 320), 2);
+        let tree = ZoneTree::new(w, [part(50_030, rect(0, 80, 1200, 900), 1), button]);
+        let body = Point { x: 200, y: 210 };
+        for p in [
+            body,
+            Point { x: 64, y: 144 },
+            Point { x: 1135, y: 835 },
+            Point { x: 63, y: 210 },
+            Point { x: 200, y: 143 },
+            Point { x: 1136, y: 210 },
+            Point { x: 200, y: 836 },
+        ] {
+            let (mut source, _children, done, jobs) = source_with_parts();
+            source.begin_session(Arc::new(|| {}));
+            source.request_at(77, w, body);
+            let job = jobs.try_recv().unwrap();
+            finish(&done, &job, Stage::Parts, Outcome::Page(tree.clone(), page));
+
+            // A move after the request can put the pointer beside the toolbar.
+            let inside = page.contains(p);
+            assert_eq!(source.poll_before_window(77, p), inside);
+            assert_eq!(source.poll(), !inside);
+            assert_eq!(source.request_at(77, w, p), inside.then_some(page));
+            assert!(
+                jobs.try_recv().is_err(),
+                "the browser read is already queued"
+            );
+            assert_eq!(
+                source.get(77).unwrap().chain(body).last().unwrap().rect,
+                button.rect
+            );
         }
     }
 
@@ -7882,7 +7929,7 @@ mod tests {
             Stage::Children,
             Outcome::Tree(ZoneTree::new(moved, [pane])),
         );
-        assert!(!source.poll_before_window(1));
+        assert!(!source.poll_before_window(1, Point { x: 300, y: 210 }));
         assert_eq!(source.get(1).unwrap().len(), 1);
         assert!(source.poll());
         assert_eq!(source.get(1).unwrap().len(), 2);
@@ -7906,7 +7953,7 @@ mod tests {
         }
         // Neither the first look nor a retry can skip the other window.
         for _ in 0..2 {
-            assert!(!source.poll_before_window(1));
+            assert!(!source.poll_before_window(1, Point { x: 300, y: 210 }));
             assert_eq!(source.get(1).unwrap().len(), 1);
             assert_eq!(source.get(2).unwrap().len(), 1);
         }

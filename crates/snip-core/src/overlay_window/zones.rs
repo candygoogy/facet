@@ -215,7 +215,7 @@ pub(crate) trait ZoneProvider {
     /// Takes in what came in; true when the overlay should hit test again.
     fn poll(&mut self) -> bool;
     /// Check for a queued reply before lighting a window or native child.
-    fn poll_ready_parts(&mut self, id: u64, current: ZoneKind) -> bool;
+    fn poll_ready_parts(&mut self, id: u64, current: ZoneKind, p: Point) -> bool;
     /// The best tree of window `id` so far.
     fn get(&self, id: u64) -> Option<&ZoneTree>;
     fn refining_child(&self, _id: u64) -> bool {
@@ -279,9 +279,9 @@ impl ZoneProvider for ZoneSource {
     fn poll(&mut self) -> bool {
         ZoneSource::poll(self)
     }
-    fn poll_ready_parts(&mut self, id: u64, current: ZoneKind) -> bool {
+    fn poll_ready_parts(&mut self, id: u64, current: ZoneKind, p: Point) -> bool {
         match current {
-            ZoneKind::Window => self.poll_before_window(id),
+            ZoneKind::Window => self.poll_before_window(id, p),
             ZoneKind::Child => self.pending(id) && self.poll(),
             _ => false,
         }
@@ -2171,7 +2171,7 @@ impl State {
                 (1, ZoneKind::Window) | (2, ZoneKind::Child)
             )
             && let (Some(id), Some(src)) = (s.zones.window, &mut self.zone_source)
-            && src.poll_ready_parts(id, last.kind)
+            && src.poll_ready_parts(id, last.kind, p)
         {
             let bare = last.kind == ZoneKind::Window;
             self.note_zone_delivery();
