@@ -10063,6 +10063,7 @@ impl App {
             return;
         }
         let Some(renderer) = self.renderer.clone() else {
+            self.editor_pin_failed(editor, &"renderer unavailable");
             return;
         };
         let (monitor, scale_percent) = snip_win::monitors()
@@ -10141,6 +10142,7 @@ impl App {
             return;
         }
         let Some(renderer) = self.renderer.clone() else {
+            self.editor_pin_failed(editor, &"renderer unavailable");
             return;
         };
         let size = pixels.size;
@@ -10190,20 +10192,15 @@ impl App {
         let Some(window) = self.editors.get(i) else {
             return;
         };
-        let (Some(src), Some(renderer)) = (window.pin_source(), self.renderer.clone()) else {
+        let Some(renderer) = self.renderer.clone() else {
+            window.say_pin_failed();
             return;
         };
-        let editor = PinEditor {
-            hwnd: window.hwnd(),
-            opened_picture: src.opened_picture,
-        };
-        if let Some(input) = src.framed {
-            let Some(layout) = src.drawing.frame_layout() else {
-                return;
+        let Some(src) = dispatch_editor_pin(window, |input, shown, fitted| {
+            let editor = PinEditor {
+                hwnd: window.hwnd(),
+                opened_picture: true,
             };
-            let size = layout.size();
-            let fitted = size.w.max(size.h) > MAX_BITMAP_SIDE;
-            let shown = src.shown;
             if let Err(e) = self.spawn_picture(
                 "frame-pin",
                 move || framed_pin_pixels(input, fitted),
@@ -10211,8 +10208,13 @@ impl App {
             ) {
                 self.editor_pin_failed(editor, &e);
             }
+        }) else {
             return;
-        }
+        };
+        let editor = PinEditor {
+            hwnd: window.hwnd(),
+            opened_picture: src.opened_picture,
+        };
         let size = src.part.size();
         if size.w > MAX_BITMAP_SIDE || size.h > MAX_BITMAP_SIDE {
             self.pin_large_from_editor(editor, src, &renderer);
@@ -11132,6 +11134,34 @@ fn offer_video(overlay: &mut Overlay, settings: &Settings, start: Start) {
 
 /// Direct2D's largest bitmap side on feature level 10 and up.
 const MAX_BITMAP_SIDE: u32 = 16_384;
+
+/// Send prepared output to the worker. Only ordinary pictures can go directly
+/// to the pin manager with their original image and drawing.
+pub(crate) fn dispatch_editor_pin(
+    window: &Editor,
+    submit: impl FnOnce(SaveInput, Rect, bool),
+) -> Option<crate::PinSource> {
+    let Some(src) = window.pin_source() else {
+        window.say_pin_failed();
+        return None;
+    };
+    let Some(input) = src.framed else {
+        return Some(src);
+    };
+    // Spotlight and cached frames already have their final pixels. Only a
+    // frame still awaiting composition needs a layout to determine its size.
+    let size = match &input {
+        SaveInput::Ready(pixels) => Some(pixels.size),
+        SaveInput::Framed(_) => src.drawing.frame_layout().map(|layout| layout.size()),
+        SaveInput::Rows(_) => None,
+    };
+    let Some(size) = size else {
+        window.say_pin_failed();
+        return None;
+    };
+    submit(input, src.shown, size.w.max(size.h) > MAX_BITMAP_SIDE);
+    None
+}
 
 pub(crate) fn framed_pin_pixels(input: SaveInput, fitted: bool) -> Option<Arc<Bitmap>> {
     match input {
