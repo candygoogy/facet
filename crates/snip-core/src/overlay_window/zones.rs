@@ -2457,7 +2457,7 @@ impl State {
         self.pick_zone(p, false)
     }
 
-    /// The gap choice belongs to settled hovers alone. Always, Space, a
+    /// First-light choices belong to settled hovers alone. Always, Space, a
     /// wheel step from dark and a click before the light use the usual pick.
     fn pick_zone(&mut self, p: Point, hover: bool) -> Option<Rect> {
         let (_, id, bounds) = self.zone_hit(p)?;
@@ -2526,7 +2526,7 @@ impl State {
         }
         let first = !s.zones.following();
         let zones = &mut s.zones;
-        let picked = if hover && near != p {
+        let picked = if hover {
             zones
                 .level
                 .build_for_hover(&mut zones.chain, scale, p, first)

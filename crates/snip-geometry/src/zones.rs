@@ -1914,8 +1914,8 @@ pub struct ZoneLevel {
     held: Option<Rect>,
     /// Index of the default level in the chain [`ZoneLevel::build`] last built.
     default: usize,
-    /// A list picked on first light while the pointer is still between its rows.
-    gap: Option<Rect>,
+    /// A first-light choice still under the pointer as it drifts.
+    settled: Option<Rect>,
 }
 
 impl ZoneLevel {
@@ -1930,8 +1930,8 @@ impl ZoneLevel {
         if self.holds(old) {
             self.held = visible;
         }
-        if self.gap == Some(old) {
-            self.gap = visible;
+        if self.settled == Some(old) {
+            self.settled = visible;
         }
     }
 
@@ -1945,10 +1945,10 @@ impl ZoneLevel {
         self.build_tracking(chain, scale, None)
     }
 
-    /// As [`Self::build`] for a settled hover. On first light in the space
-    /// above or below a row, prefer the list under the actual pointer `p`.
-    /// A slight drift in that gap keeps it. An ordinary sweep still follows
-    /// the nearest row, and all the bridged levels stay on the wheel.
+    /// As [`Self::build`] for a settled hover. On first light, a hit on a
+    /// small button's icon can light the button, and a gap above or below
+    /// a row can light its list. Keep that choice through a slight drift.
+    /// An ordinary sweep and all the levels on the wheel stay as before.
     pub fn build_for_hover(
         &mut self,
         chain: &mut Vec<Zone>,
@@ -1956,10 +1956,34 @@ impl ZoneLevel {
         p: Point,
         first: bool,
     ) -> Option<Zone> {
-        let previous = self.gap;
+        let previous = self.settled;
         let picked = self.build(chain, scale)?;
-        if (first || previous.is_some())
-            && self.held.is_none()
+        if !first && previous.is_none() {
+            return Some(picked);
+        }
+        // A direct hit on the picture makes even a compact button a clear
+        // target inside a large panel. Keep its padding with it, but never
+        // reach into that button from a gap or displace a tab or row.
+        if let [.., button, icon] = chain.as_slice()
+            && button.control == 50_000
+            && button.kind == ZoneKind::Part
+            && icon.control == 50_006
+            && icon.kind == ZoneKind::Part
+            && is_group(chain[self.default].control)
+            && chain[self.default].kind == ZoneKind::Part
+            && button.rect.contains(p)
+            && (previous == Some(button.rect)
+                || first && self.held.is_none() && icon.rect.contains(p))
+            && button.rect.width().min(button.rect.height()) >= scale.default_side_px
+            && holds(&button.rect, &icon.rect)
+            && button.rect.width() - icon.rect.width() <= scale.min_side_px
+            && button.rect.height() - icon.rect.height() <= scale.min_side_px
+        {
+            self.default = chain.len() - 2;
+            self.settled = Some(button.rect);
+            return self.pick(chain);
+        }
+        if self.held.is_none()
             && !picked.rect.contains(p)
             && let Some(i) = chain[..self.default]
                 .iter()
@@ -1984,7 +2008,7 @@ impl ZoneLevel {
                     .all(|z| z.kind == ZoneKind::Part && is_group(z.control))
             {
                 self.default = i;
-                self.gap = Some(list.rect);
+                self.settled = Some(list.rect);
                 return Some(list);
             }
         }
@@ -1999,7 +2023,7 @@ impl ZoneLevel {
         scale: ZoneScale,
         mut selected: Option<&mut u16>,
     ) -> Option<Zone> {
-        self.gap = None;
+        self.settled = None;
         let mut w = 0usize;
         for i in 0..chain.len() {
             let mut z = chain[i];
@@ -2210,7 +2234,7 @@ impl ZoneLevel {
     /// Back to the default level, as at the start of a session.
     pub fn reset(&mut self) {
         self.held = None;
-        self.gap = None;
+        self.settled = None;
     }
 }
 
@@ -3636,6 +3660,57 @@ mod tests {
             vec![Some(row), Some(icons[1])],
             "row to icon, never the panel, the bar or the sidebar"
         );
+    }
+
+    #[test]
+    fn settling_on_a_compact_icon_button_keeps_its_picture_on_the_wheel() {
+        for percent in [100, 125, 150, 175, 200, 300] {
+            let scale = ZoneScale::new(percent);
+            let card = sc(web_rect(100, 100, 800, 540), percent);
+            let button = sc(web_rect(720, 140, 744, 164), percent);
+            let icon = sc(web_rect(724, 144, 740, 160), percent);
+            let centre = point(icon.left + 1, icon.top + 1);
+            let edge = point(button.left, button.top);
+            let outside = point(button.left - 1, button.top);
+            for (holder, content, want) in [
+                (50_026, 50_006, button),
+                (ITEM_GROUP, 50_006, button),
+                (50_019, 50_006, card),
+                (50_026, 50_020, card),
+            ] {
+                let tree = ZoneTree::at_scale(
+                    sc(WINDOW, percent),
+                    [
+                        part(card, holder),
+                        part(button, 50_000),
+                        part(icon, content),
+                    ],
+                    scale,
+                );
+                let mut level = ZoneLevel::default();
+                let pick = |level: &mut ZoneLevel, p, first| {
+                    level
+                        .build_for_hover(&mut tree.chain(p), scale, p, first)
+                        .unwrap()
+                        .rect
+                };
+                assert_eq!(pick(&mut level, centre, false), card);
+                assert_eq!(pick(&mut level, edge, true), card);
+                assert_eq!(pick(&mut level, centre, true), want);
+                assert_eq!(pick(&mut level, edge, false), want);
+                assert_eq!(pick(&mut level, outside, false), card);
+                assert_eq!(pick(&mut level, centre, false), card);
+                if want == button {
+                    let mut chain = tree.chain(centre);
+                    level.build_for_hover(&mut chain, scale, centre, true);
+                    assert_eq!(level.wheel(&chain, -1).unwrap().rect, icon);
+                    assert_eq!(pick(&mut level, centre, true), icon);
+                    assert_eq!(level.wheel(&chain, 1).unwrap().rect, button);
+                    assert_eq!(level.wheel(&chain, 1).unwrap().rect, card);
+                    assert_eq!(pick(&mut level, centre, true), card);
+                }
+            }
+        }
     }
 
     #[test]

@@ -2043,6 +2043,38 @@ fn a_duplicate_with_no_control_ready_does_not_start_the_late_parts_clock() {
 }
 
 #[test]
+fn the_first_light_on_a_small_icon_takes_the_button_through_to_release() {
+    let group = zone(pane(), ZoneKind::Part, 50_026);
+    let button = zone(rect(238, 218, 262, 242), ZoneKind::Part, 50_000);
+    let icon = zone(rect(242, 222, 258, 238), ZoneKind::Part, 50_006);
+    let overlay = settled_overlay(true);
+    let mut state = overlay.state.borrow_mut();
+    state.zone_source = Some(Box::new(app_zones(
+        ZoneTree::new(window(), [group, button, icon]),
+        None,
+    )));
+    state.on_move(ON_BUTTON, false);
+    let due = state.zones_light_due().unwrap();
+    state.on_loupe_timer(due);
+    let lit = |state: &State| state.session.as_ref().unwrap().selection.zone();
+    assert_eq!(lit(&state), Some(button.rect));
+    state.on_move(at(251, 230), false);
+    state.on_move(at(240, 230), false);
+    assert_eq!(lit(&state), Some(button.rect));
+    assert!(state.zone_wheel(-120));
+    assert_eq!(lit(&state), Some(icon.rect));
+    assert!(state.zone_wheel(120));
+    assert_eq!(lit(&state), Some(button.rect));
+    state.on_down(at(240, 230));
+    state.on_up(at(240, 230));
+    drop(state);
+    assert_eq!(
+        selection_and_strip(&overlay).0,
+        Some(Region::Rect(button.rect))
+    );
+}
+
+#[test]
 fn a_first_light_in_the_gap_picks_the_list_but_following_still_bridges_to_the_row() {
     let list = zone(pane(), ZoneKind::Part, 50_008);
     let row = zone(button(), ZoneKind::Part, 50_007);
