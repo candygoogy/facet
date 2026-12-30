@@ -21,6 +21,8 @@ use crate::open_with::{Media, media};
 
 /// Shared with trim and GIF export to protect handoff and cleanup.
 pub mod identity;
+/// Ownership and lifetime of unsaved recording jobs.
+pub mod recording;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Root {
@@ -129,7 +131,7 @@ impl ExternalClip {
             return Err("Choose an MP4 and check the drive is connected");
         }
         let mut file = read_only(path).map_err(|e| opening_error(&e))?;
-        validate(&mut file, cancelled).map_err(|e| match e.kind() {
+        validate(&mut file, false, cancelled).map_err(|e| match e.kind() {
             io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
                 "This video is damaged or hasn’t finished saving"
             }
@@ -148,14 +150,26 @@ impl ExternalClip {
     }
 }
 
+/// A finished recording can still be fragmented after a crash. Check
+/// its first complete fragment without walking the entire movie. Opening
+/// an external video and Share still require validation through EOF.
+pub fn check_first_fragment(input: &mut File) -> io::Result<()> {
+    validate(input, true, &|| false).map(|_| ())
+}
+
 // Read box headers only, including 64-bit lengths. Check for the movie
 // metadata and media data in either order. The player checks the codecs.
-fn validate(input: &mut File, cancelled: &dyn Fn() -> bool) -> io::Result<u64> {
+fn validate(
+    input: &mut File,
+    first_fragment: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> io::Result<u64> {
     let size = input.metadata()?.len();
     let mut at = 0u64;
     let mut movie = false;
     let mut data = false;
-    for _ in 0..100_000 {
+    let limit = if first_fragment { 12 } else { 100_000 };
+    for _ in 0..limit {
         if cancelled() {
             return Err(io::ErrorKind::Interrupted.into());
         }
@@ -171,7 +185,7 @@ fn validate(input: &mut File, cancelled: &dyn Fn() -> bool) -> io::Result<u64> {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let (len, header) = match u32::from_be_bytes(length) {
-            0 => (size - at, 8),
+            0 if !first_fragment => (size - at, 8),
             1 => {
                 let mut wide = [0; 8];
                 input.read_exact(&mut wide)?;
@@ -184,6 +198,9 @@ fn validate(input: &mut File, cancelled: &dyn Fn() -> bool) -> io::Result<u64> {
         }
         movie |= kind == *b"moov" && len > header;
         data |= kind == *b"mdat" && len > header;
+        if first_fragment && movie && data {
+            return Ok(size);
+        }
         at += len;
     }
     if at != size || !movie || !data {
@@ -221,7 +238,7 @@ impl Snapshot {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let mut input = read_only(source)?;
-        let size = validate(&mut input, cancelled)?;
+        let size = validate(&mut input, false, cancelled)?;
         if cancelled() {
             return Err(io::ErrorKind::Interrupted.into());
         }

@@ -1,0 +1,459 @@
+//! The Frame options panel. Only the controls are retained between paints.
+//! All slider geometry is derived from the same labelled row used for input.
+
+use super::*;
+#[cfg(test)]
+mod tests;
+use snip_draw::frame::COLOURS;
+
+/// Elements of the editor-only Frame flyout.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum FrameItem {
+    /// Enable or disable this picture's frame.
+    Toggle,
+    /// Backgrounds in display order.
+    Look(u8),
+    /// Palette index, including the custom colour.
+    Swatch(u8),
+    /// Output shape in display order.
+    Ratio(u8),
+    /// Slider for an individual value.
+    Slider(FrameSlider),
+    /// Return to the standard look.
+    Reset,
+}
+
+/// Slider identity survives layout, capture and keyboard focus.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum FrameSlider {
+    /// Padding in source pixels.
+    Space,
+    /// Corner radius in source pixels.
+    Corners,
+    /// Shadow strength.
+    Shadow,
+    /// Wallpaper blur.
+    Blur,
+    /// Custom red channel.
+    Red,
+    /// Custom green channel.
+    Green,
+    /// Custom blue channel.
+    Blue,
+}
+
+/// A presentation snapshot. No image, path or editor history is kept by the flyout.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct FramePanel {
+    /// Switch state.
+    pub on: bool,
+    /// Index into the five background choices.
+    pub look: u8,
+    /// Active swatch in this background.
+    pub swatch: u8,
+    /// Custom RGB.
+    pub custom: [u8; 3],
+    /// Inferred hue in tenths of a degree. Missing means a neutral picture.
+    pub hue: Option<u16>,
+    /// Four shape values. The last is the index into the aspect choices.
+    pub shape: [u8; 4],
+    /// Wallpaper blur.
+    pub blur: u8,
+}
+
+const LOOKS: [&str; 5] = ["Match", "Gradient", "Colour", "Wallpaper", "None"];
+const RATIOS: [&str; 4] = ["Auto", "16:9", "4:3", "1:1"];
+const WIDTH: f32 = 342.;
+const HEIGHT: f32 = 383.;
+
+impl FrameItem {
+    pub(crate) fn label(self) -> &'static str {
+        use FrameSlider::*;
+        match self {
+            Self::Toggle => "Frame",
+            Self::Look(i) => LOOKS.get(usize::from(i)).copied().unwrap_or("Background"),
+            Self::Ratio(i) => RATIOS.get(usize::from(i)).copied().unwrap_or("Ratio"),
+            Self::Swatch(i) => [
+                "Swatch 1", "Swatch 2", "Swatch 3", "Swatch 4", "Swatch 5", "Swatch 6",
+            ]
+            .get(usize::from(i))
+            .copied()
+            .unwrap_or("Swatch"),
+            Self::Slider(id) => match id {
+                Space => "Space",
+                Corners => "Corners",
+                Shadow => "Shadow",
+                Blur => "Blur",
+                Red => "Red",
+                Green => "Green",
+                Blue => "Blue",
+            },
+            Self::Reset => "Reset",
+        }
+    }
+}
+
+impl FramePanel {
+    fn slider(self, id: FrameSlider) -> (u8, u8) {
+        use FrameSlider::*;
+        match id {
+            Space => (self.shape[0], 100),
+            Corners => (self.shape[1], 32),
+            Shadow => (self.shape[2], 100),
+            Blur => (self.blur, 100),
+            Red => (self.custom[0], 255),
+            Green => (self.custom[1], 255),
+            Blue => (self.custom[2], 255),
+        }
+    }
+
+    fn editing_rgb(self) -> bool {
+        self.look == 2 && self.swatch == 5
+    }
+
+    pub(super) fn layout(self, f: &mut Flyout, bounds: Rect) {
+        use FrameItem::*;
+        use FrameSlider::*;
+        let scale = f.scale_percent;
+        let px = |dip| dip_to_px(dip, scale);
+        // Keep the bottom commands reachable on a low work area. The row
+        // heights shrink together, independently of monitor scaling.
+        let w = px(WIDTH).min(bounds.width() as i32 - px(16.)).max(1);
+        let natural = HEIGHT + if self.editing_rgb() { 90. } else { 0. };
+        let h = px(natural).min(bounds.height() as i32 - px(64.)).max(1);
+        f.rect = sized(w, h);
+        let x = |v: f32| (v * w as f32 / WIDTH).round() as i32;
+        let y = |v: f32| (v * h as f32 / natural).round() as i32;
+        let mut add = |item: FrameItem, l, top: f32, right, height, checked| {
+            let state = if !self.on && item != Toggle {
+                ControlState::Disabled
+            } else {
+                checked_if(checked)
+            };
+            let mut c = new_control(ControlId::FrameItem(item), state);
+            c.rect = Rect {
+                left: x(l),
+                top: y(top),
+                right: x(right),
+                bottom: y(top + height),
+            };
+            if item == Swatch(5) && self.look == 2 {
+                c.tooltip = "Custom colour";
+            }
+            f.controls.push(c);
+        };
+        add(Toggle, 8., 16., 334., 34., false);
+        let edges = [18., 72., 140., 200., 281., 324.];
+        for (i, pair) in edges.windows(2).enumerate() {
+            add(
+                Look(i as u8),
+                pair[0],
+                66.,
+                pair[1],
+                31.,
+                self.look == i as u8,
+            );
+        }
+        let count = match self.look {
+            0 => 3,
+            1 | 2 => 6,
+            _ => 0,
+        };
+        for i in 0..count {
+            let left = 18. + f32::from(i) * 52.67;
+            add(Swatch(i), left, 115., left + 42., 42., i == self.swatch);
+        }
+        if self.look == 3 {
+            add(Slider(Blur), 16., 108., 326., 28., false);
+        }
+        let mut top = 173.;
+        if self.editing_rgb() {
+            for id in [Red, Green, Blue] {
+                add(Slider(id), 16., top, 326., 28., false);
+                top += 30.;
+            }
+        }
+        for id in [Space, Corners, Shadow] {
+            add(Slider(id), 16., top, 326., 28., false);
+            top += 40.;
+        }
+        for i in 0..4 {
+            let left = 18. + f32::from(i) * 76.5;
+            add(
+                Ratio(i),
+                left,
+                top + 3.,
+                left + 76.5,
+                31.,
+                self.shape[3] == i,
+            );
+        }
+        add(Reset, 256., top + 44., 326., 28., false);
+    }
+}
+
+impl Flyout {
+    /// An independent track for each frame value, or the single slider of
+    /// an ordinary flyout. Shared by mouse, keyboard, accessibility and paint.
+    pub fn slider_for(&self, id: ControlId) -> Option<Slider> {
+        let (FlyoutKind::Frame(panel), ControlId::FrameItem(FrameItem::Slider(key))) =
+            (self.kind, id)
+        else {
+            return self.slider.filter(|_| self.slider_id() == id);
+        };
+        let r = self.controls.iter().find(|c| c.id == id)?.rect;
+        let px = |d| dip_to_px(d, self.scale_percent);
+        let cy = (r.top + r.bottom) / 2;
+        let (value, max) = panel.slider(key);
+        let track = Rect {
+            left: r.left + px(68.),
+            right: r.right - px(40.),
+            top: cy - px(2.),
+            bottom: cy + px(2.),
+        };
+        Some(Slider::new(
+            track,
+            px(THUMB),
+            0.,
+            f32::from(max),
+            f32::from(value),
+        ))
+    }
+}
+
+impl FlyoutPainting<'_> {
+    pub(super) fn frame_panel(&self, p: &mut Painter<'_>, panel: FramePanel) {
+        let scale = self.f.scale_percent;
+        let controls = &self.f.controls;
+        if let Some(toggle) = controls.first() {
+            self.switch_row(p, toggle, panel.on);
+        }
+        let alpha = self
+            .motion
+            .frame_enabled
+            .unwrap_or(if panel.on { 1. } else { 0. });
+        let body = |p: &mut Painter<'_>| {
+            if let Some(&(old, t)) = self.motion.frame_previous.as_deref() {
+                let mut ghost = self.f.clone();
+                ghost.kind = FlyoutKind::Frame(old);
+                ghost.controls.clear();
+                let mut available = self.f.rect;
+                available.bottom += dip_to_px(64., scale);
+                available.right += dip_to_px(16., scale);
+                old.layout(&mut ghost, available);
+                let ghost = ghost.translate(self.f.rect.left, self.f.rect.top);
+                let previous = FlyoutPainting {
+                    f: &ghost,
+                    focus: None,
+                    motion: &Motion::SETTLED,
+                    ..*self
+                };
+                p.opacity_within(self.f.rect.into(), 1. - t, |p| {
+                    previous.frame_options(p, old, true)
+                });
+                p.opacity_within(self.f.rect.into(), t, |p| {
+                    self.frame_options(p, panel, true)
+                });
+                self.frame_options(p, panel, false);
+            } else {
+                self.frame_options(p, panel, false);
+                self.frame_options(p, panel, true);
+            }
+        };
+        p.opacity_within(self.f.rect.into(), 0.42 + 0.58 * alpha, body);
+    }
+
+    fn frame_options(&self, p: &mut Painter<'_>, panel: FramePanel, choices: bool) {
+        use FrameItem::*;
+        let t = theme(self.dark);
+        let scale = self.f.scale_percent;
+        let controls = &self.f.controls;
+        let radius = self.px(4.);
+        let label = self.text(13., 400, TextAlign::Center);
+        if !choices {
+            for (ratio, at) in [
+                (
+                    false,
+                    self.motion.flyout_segment.unwrap_or(f32::from(panel.look)),
+                ),
+                (
+                    true,
+                    self.motion.frame_ratio.unwrap_or(f32::from(panel.shape[3])),
+                ),
+            ] {
+                let segments = controls.iter().filter(|c| {
+                    matches!(
+                        (ratio, c.id),
+                        (false, ControlId::FrameItem(Look(_)))
+                            | (true, ControlId::FrameItem(Ratio(_)))
+                    )
+                });
+                let mut boxes = segments.clone().map(|c| c.rect);
+                if let (Some(a), Some(b)) = (boxes.next(), boxes.next_back()) {
+                    p.fill_round_rect(
+                        RectF::from(Rect {
+                            right: b.right,
+                            ..a
+                        })
+                        .grow(self.px(2.)),
+                        self.px(6.),
+                        t.track,
+                    );
+                }
+                for c in segments.clone() {
+                    p.fill_round_rect(c.rect.into(), radius, self.fill(c));
+                }
+                if let Some(thumb) =
+                    super::super::looks::segment_thumb_rect(segments.map(|c| c.rect), at)
+                {
+                    self.raised(p, thumb, radius, 1.);
+                }
+            }
+        }
+        for c in controls {
+            let ControlId::FrameItem(item) = c.id else {
+                continue;
+            };
+            let palette = matches!(
+                item,
+                Swatch(_)
+                    | Slider(
+                        FrameSlider::Blur
+                            | FrameSlider::Red
+                            | FrameSlider::Green
+                            | FrameSlider::Blue
+                    )
+            );
+            if palette != choices {
+                continue;
+            }
+            let r = RectF::from(c.rect);
+            match item {
+                Toggle => continue,
+                Look(_) | Ratio(_) => {
+                    let ink = if c.state == ControlState::Checked || t.contrast.is_some() {
+                        t.icon
+                    } else {
+                        t.icon_secondary
+                    };
+                    p.text(c.tooltip, r, &label, self.on_fill(c, ink));
+                }
+                Slider(_) => {
+                    let Some(s) = self.f.slider_for(c.id) else {
+                        continue;
+                    };
+                    let body = self.text(14., 400, TextAlign::Start);
+                    p.text(c.tooltip, r, &body, t.icon);
+                    p.text_tabular(
+                        &(s.value as u8).to_string(),
+                        r,
+                        &TextStyle {
+                            align: TextAlign::End,
+                            ..body
+                        },
+                        t.icon_secondary,
+                    );
+                    let parts = slider_parts(&s, thumb_centre_px(thumb_centre_dip(c.state), scale));
+                    paint_slider(p, &parts, self.accent, self.dark, scale);
+                }
+                Swatch(i) => self.frame_swatch(p, c, panel, i),
+                Reset => {
+                    p.fill_round_rect(r, radius, self.fill(c));
+                    p.text(
+                        c.tooltip,
+                        r,
+                        &self.text(14., 400, TextAlign::Center),
+                        self.on_fill(c, self.accent),
+                    );
+                }
+            }
+            self.focus_ring(p, c, radius);
+        }
+        if !choices {
+            return;
+        }
+        let message = match panel.look {
+            3 => "Copies include your wallpaper.",
+            4 => "The checked area stays transparent in a PNG.",
+            _ => return,
+        };
+        let mut r = RectF::from(self.f.rect);
+        let unit = (r.bottom - r.top) / HEIGHT;
+        r.left += self.px(16.);
+        r.right -= self.px(16.);
+        r.bottom = r.top + 161. * unit;
+        r.top += if panel.look == 3 { 136. } else { 107. } * unit;
+        p.text(
+            message,
+            r,
+            &self.text(13., 400, TextAlign::Start),
+            t.icon_secondary,
+        );
+    }
+
+    fn frame_swatch(&self, p: &mut Painter<'_>, c: &Control, panel: FramePanel, i: u8) {
+        let r = RectF::from(c.rect);
+        let t = theme(self.dark);
+        let radius = self.px(6.);
+        let ring = self.px(2.);
+        let rgb = |[r, g, b]: [u8; 3]| [b, g, r, 255];
+        p.clip_round_rect(r, radius, |p| {
+            let a = PointF {
+                x: r.left,
+                y: r.top,
+            };
+            let b = PointF {
+                x: r.right,
+                y: r.bottom,
+            };
+            if panel.look == 2 {
+                if i == 5 && panel.swatch != 5 {
+                    p.fill_rect_gradient(
+                        r,
+                        a,
+                        b,
+                        &[
+                            (0., rgb([238, 85, 85])),
+                            (0.25, rgb([238, 204, 68])),
+                            (0.45, rgb([85, 187, 85])),
+                            (0.65, rgb([68, 187, 221])),
+                            (0.85, rgb([85, 85, 221])),
+                            (1., rgb([221, 85, 187])),
+                        ],
+                    );
+                    let mid = PointF {
+                        x: (a.x + b.x) * 0.5,
+                        y: (a.y + b.y) * 0.5,
+                    };
+                    p.fill_ellipse(mid, self.px(9.), self.px(9.), [15, 20, 25, 155]);
+                    p.text("+", r, &self.text(16., 600, TextAlign::Center), [255; 4]);
+                } else {
+                    p.fill_rect(
+                        r,
+                        rgb(COLOURS.get(i as usize).copied().unwrap_or(panel.custom)),
+                    );
+                }
+            } else if let Some(stops) = crate::frame::swatch(panel.look == 0, i, panel.hue) {
+                let (from, to) = if panel.look == 0 && i == 1 {
+                    (PointF { x: b.x, y: a.y }, PointF { x: a.x, y: b.y })
+                } else {
+                    (a, b)
+                };
+                p.fill_rect_gradient(r, from, to, &stops);
+            }
+        });
+        p.stroke_round_rect(r.grow(-0.5), radius, 1., t.divider_strong);
+        let chosen = self.weight(c, |s| s == ControlState::Checked);
+        let over = self.weight(c, |s| {
+            matches!(s, ControlState::Hovered | ControlState::Pressed)
+        });
+        if chosen + over > 0. {
+            p.stroke_round_rect(
+                r.grow(self.px(3.)),
+                radius + ring,
+                ring,
+                fade(t.icon, (chosen + over * 0.52).min(1.)),
+            );
+        }
+    }
+}

@@ -1,4 +1,4 @@
-; Facet's installer, for Inno Setup 6.7. Built by build.ps1, which passes:
+; Facet's installer, for Inno Setup 6.7.4. Built by build.ps1, which passes:
 ;   /DAppVersion=<x.y.z>   the version shown in Windows' installed-apps list
 ;   /DFilesDir=<folder>    the four programs, the text recognition models and THIRD-PARTY.txt
 ;
@@ -18,6 +18,9 @@
 #endif
 #ifndef FilesDir
   #error FilesDir is not defined: build with installer\build.ps1
+#endif
+#if Ver != EncodeVer(6, 7, 4)
+  #error Check RepairUninstallHeader against this Inno version before changing the compiler pin
 #endif
 
 ; The Start menu shortcut's app ID. Windows notifications are shown under it
@@ -48,7 +51,7 @@ UninstallDisplayIcon={app}\facet.exe
 ; Setup's own icon: the app icon both exes carry (relative to this script).
 SetupIconFile=..\assets\snip.ico
 VersionInfoVersion={#AppVersion}
-; Per user, never elevated: {autopf} is {userpf}, %LOCALAPPDATA%\Programs.
+; Per user even if started as administrator. {autopf} is {userpf}.
 PrivilegesRequired=lowest
 DefaultDirName={autopf}\Facet
 ; Not the folder of the copy installed before: an upgrade of snip moves from Programs\snip to
@@ -680,6 +683,181 @@ begin
   Result := '';
 end;
 
+{ Inno 6.7.4, Setup.Install and Setup.UninstallLog: even with lowest, an
+  administrator launch sets ufAdminInstalled. Appending keeps it forever.
+  Setup.Uninstall would elevate the user-writable uninstaller before our
+  InitializeUninstall could run. Facet has only per-user actions to undo.
+  Keep every undo record and correct the header after Inno closes the log. }
+type
+  TLogHeader = array[0..447] of Byte;
+  TLogFileInfo = record
+    Attributes, CreatedLow, CreatedHigh, AccessLow, AccessHigh, WrittenLow, WrittenHigh,
+      Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow: DWORD;
+  end;
+
+function LogFileInfo(FileHandle: THandle; var Info: TLogFileInfo): BOOL;
+external 'GetFileInformationByHandle@kernel32.dll stdcall setuponly';
+function FinalLogPath(FileHandle: THandle; Path: String; Capacity, Flags: DWORD): DWORD;
+external 'GetFinalPathNameByHandleW@kernel32.dll stdcall setuponly';
+
+function ReadLog(Handle: THandle; var Data: TLogHeader; Size: DWORD; var Count: DWORD; Overlapped: DWORD): BOOL;
+external 'ReadFile@kernel32.dll stdcall setuponly';
+function WriteLog(Handle: THandle; var Data: TLogHeader; Size: DWORD; var Count: DWORD; Overlapped: DWORD): BOOL;
+external 'WriteFile@kernel32.dll stdcall setuponly';
+function SeekLog(Handle: THandle; Offset, HighPart, Origin: DWORD): DWORD;
+external 'SetFilePointer@kernel32.dll stdcall setuponly';
+
+function HeaderMatches(const Header: TLogHeader; Start: Integer; const Text: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to Length(Text) do
+    if Header[Start + I - 1] <> Ord(Text[I]) then Exit;
+  Result := Header[Start + Length(Text)] = 0;
+end;
+
+function HeaderDWord(const Header: TLogHeader; Start: Integer): DWORD;
+var
+  I: Integer;
+begin
+  Result := 0;
+  for I := Start + 3 downto Start do
+    Result := (Result shl 8) or Header[I];
+end;
+
+{ Inno's Compression.Base.GetCRC32 over all but the last four bytes. }
+function HeaderCRC(const Header: TLogHeader): DWORD;
+var
+  I, Bit: Integer;
+begin
+  Result := $FFFFFFFF;
+  for I := 0 to 443 do
+  begin
+    Result := Result xor Header[I];
+    for Bit := 1 to 8 do
+      if (Result and 1) <> 0 then Result := (Result shr 1) xor $EDB88320
+      else Result := Result shr 1;
+  end;
+  Result := Result xor $FFFFFFFF;
+end;
+
+const
+  LogID = 'Inno Setup Uninstall Log (b) 64-bit';
+  FacetID = '{B442F59C-7CA6-4B9E-86FF-1ABAFE01D65C}';
+  UninstallWarning = 'Facet was installed, but Setup could not finish preparing the uninstaller. If removing Facet fails later, run Facet Setup again without administrator rights, then try again.';
+
+procedure ReadLogHeader(Handle: THandle; var Header: TLogHeader);
+var
+  Count: DWORD;
+begin
+  if SeekLog(Handle, 0, 0, 0) <> 0 then RaiseException('Uninstall log seek failed');
+  if not ReadLog(Handle, Header, 448, Count, 0) then RaiseException('Uninstall log read failed');
+  if Count <> 448 then RaiseException('Short uninstall log read');
+end;
+
+procedure WriteLogHeader(Handle: THandle; var Header: TLogHeader);
+var
+  Check: TLogHeader;
+  Count: DWORD;
+  I: Integer;
+begin
+  { Like Inno, write the entire sub-sector header in one operation. }
+  if SeekLog(Handle, 0, 0, 0) <> 0 then RaiseException('Uninstall log seek failed');
+  if not WriteLog(Handle, Header, 448, Count, 0) then RaiseException('Uninstall log write failed');
+  if Count <> 448 then RaiseException('Short uninstall log write');
+  if not FlushFileBuffers(Handle) then RaiseException('Uninstall log flush failed');
+  ReadLogHeader(Handle, Check);
+  for I := 0 to 447 do
+    if Check[I] <> Header[I] then RaiseException('Uninstall log verification failed');
+end;
+
+procedure RepairUninstallHeader(Handle: THandle; const Name: String; var Marked: Boolean);
+var
+  Info: TLogFileInfo;
+  Path, Failure: String;
+  Header, Original: TLogHeader;
+  Flags, CRC, Count: DWORD;
+  I: Integer;
+begin
+  if not LogFileInfo(Handle, Info) then RaiseException('Cannot inspect uninstall log');
+  if ((Info.Attributes and $410) <> 0) or (Info.SizeHigh <> 0) or (Info.SizeLow <= 448) then
+    RaiseException('Unexpected uninstall log file');
+  ReadLogHeader(Handle, Header);
+  { Packed TUninstallLogHeader from Setup.UninstallLog.pas.
+    Reject admin install mode, disabled record checks and an unknown format. }
+  Flags := Header[332];
+  if not HeaderMatches(Header, 0, LogID) or not HeaderMatches(Header, 64, FacetID)
+    or (HeaderDWord(Header, 320) <> 1054) or (HeaderDWord(Header, 324) = 0)
+    or (HeaderDWord(Header, 328) <> Info.SizeLow) or ((Flags and $80) <> 0)
+    or ((Flags and $02) <> 0) or (HeaderDWord(Header, 444) <> HeaderCRC(Header)) then
+    RaiseException('Unexpected uninstall log header');
+  { ufAdminInstalled and ufPowerUserInstalled both request elevation. }
+  Marked := (Flags and $41) <> 0;
+  if not Marked then Exit;
+  if Info.Links <> 1 then RaiseException('Unexpected uninstall log link count');
+  { Refuse a redirected parent before writing. Never reopen by name. }
+  SetLength(Path, 32768);
+  Count := FinalLogPath(Handle, Path, Length(Path), 0);
+  if (Count = 0) or (Count >= 32768) or not PathSame(Copy(Path, 1, Count), Name) then
+    RaiseException('Unexpected uninstall log path');
+  Original := Header;
+  Header[332] := Flags and $BE;
+  CRC := HeaderCRC(Header);
+  for I := 444 to 447 do
+  begin
+    Header[I] := CRC and $FF;
+    CRC := CRC shr 8;
+  end;
+  try
+    WriteLogHeader(Handle, Header);
+  except
+    Failure := GetExceptionMessage();
+    try
+      WriteLogHeader(Handle, Original);
+      Failure := Failure + '. Restored original uninstall header.';
+    except
+      Failure := Failure + '. Could not restore original uninstall header: ' + GetExceptionMessage();
+    end;
+    RaiseException(Failure);
+  end;
+  Log('Cleared uninstall privilege flags for per-user Facet.');
+end;
+
+procedure PreparePerUserUninstall();
+var
+  Name: String;
+  Handle: THandle;
+  I: Integer;
+  Marked: Boolean;
+begin
+  { Inno has committed the installation. Failure here cannot undo it. }
+  Marked := False;
+  try
+    Name := ChangeFileExt(ExpandConstant('{uninstallexe}'), '.dat');
+    if Copy(Name, 1, 4) <> '\\?\' then
+      if Copy(Name, 1, 2) = '\\' then Name := '\\?\UNC\' + Copy(Name, 3, Length(Name))
+      else Name := '\\?\' + Name;
+    for I := 1 to 20 do
+    begin
+      Handle := OpenPayload(Name, $C0000000, 0, 0, 3, $200000, 0);
+      if Handle <> $FFFFFFFF then Break;
+      if (DLLGetLastError <> 32) or (I = 20) then
+        RaiseException('Cannot open uninstall log: ' + SysErrorMessage(DLLGetLastError));
+      Sleep(100);
+    end;
+    try
+      RepairUninstallHeader(Handle, Name, Marked);
+    finally
+      CloseHandle(Handle);
+    end;
+  except
+    Log('Could not prepare per-user uninstall: ' + GetExceptionMessage());
+    if Marked and not WizardSilent() then
+      MsgBox(UninstallWarning, mbInformation, MB_OK);
+  end;
+end;
+
 { A failed silent upgrade can leave the old copy ready to retry. After a Setup the user
   started, a download has no more use: offline, nothing else would remove it. }
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -688,6 +866,8 @@ var
 begin
   if CurStep = ssInstall then
     ReplacePayload();
+  if CurStep = ssPostInstall then
+    PreparePerUserUninstall();
   if (CurStep = ssPostInstall) and not Relaunch and not HandElevated() then
   begin
     Dir := UpdatesDir();
@@ -725,7 +905,7 @@ begin
   end;
   Log('Started as administrator: nothing was changed');
   if not UninstallSilent() then
-    MsgBox('Facet cannot be uninstalled with administrator rights, because it could not put back the Windows settings it changed. Nothing was changed.' + #13#10#13#10 + 'Uninstall it from Settings > Apps > Installed apps, or from a terminal that does not run as administrator.', mbError, MB_OK);
+    MsgBox('Facet cannot restore your Windows settings when you uninstall as administrator. Nothing was changed.' + #13#10#13#10 + 'Use Installed apps or a terminal without administrator rights. If Windows still asks for permission, run Facet Setup again without administrator rights to repair the uninstaller.', mbError, MB_OK);
 end;
 
 { The uninstaller's one question, after Windows' confirmation: whether the settings, the

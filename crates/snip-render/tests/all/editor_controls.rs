@@ -40,9 +40,9 @@ fn in_order(bar: &Bar) -> bool {
 
 #[test]
 fn command_row_spreads_left_centre_and_right() {
-    // Undo and Redo at the left edge, the tools centred, Zoom, Save
+    // Undo and Redo at the left edge, the tools centred, Frame, Zoom, Save
     // as, Copy and More at the right edge; 8 DIPs from the window's edges.
-    for scale in [100, 150] {
+    for scale in [100, 150, 200] {
         let px = |dip: i32| dip * scale / 100;
         let row = command_row(&editor_bar(scale as u32), px(1200));
         assert_eq!(row.rect, rect(0, 0, px(1200), px(48)));
@@ -53,8 +53,17 @@ fn command_row_spreads_left_centre_and_right() {
         assert!(((first.left + pick.right) / 2 - px(600)).abs() <= 1);
         for c in &row.controls {
             assert_eq!((c.rect.top, c.rect.bottom), (px(4), px(44)), "{:?}", c.id);
-            assert_eq!(c.rect.width(), px(40) as u32);
+            let width = if c.id == ControlId::FrameOptions {
+                24
+            } else {
+                40
+            };
+            assert_eq!(c.rect.width(), px(width) as u32);
         }
+        assert_eq!(
+            control(&row, ControlId::Frame).right,
+            control(&row, ControlId::FrameOptions).left
+        );
         assert!(in_order(&row), "{scale}%");
     }
 }
@@ -68,27 +77,27 @@ fn a_narrow_row_keeps_its_clusters_apart() {
         let row = command_row(&bar, width);
         assert!(in_order(&row), "width {width}");
         assert!(row.controls.iter().all(|c| c.rect.right <= width - 8));
-        // The tools never come closer to Redo or Zoom than a divider's room.
+        // The tools never come closer to Redo or Frame than a divider's room.
         assert!(control(&row, ControlId::Select).left - control(&row, ControlId::Redo).right >= 9);
         assert!(
-            control(&row, ControlId::Zoom).left - control(&row, ControlId::ColorPick).right >= 9
+            control(&row, ControlId::Frame).left - control(&row, ControlId::ColorPick).right >= 9
         );
     }
 }
 
 #[test]
 fn dividers_split_groups_inside_clusters_only() {
-    // Between Blur and Crop, Crop and Colour picker, Zoom and Save as: none between Redo and
-    // Pen or Colour picker and Zoom, which the row's spreading keeps apart.
+    // A spread row keeps the three clusters apart without extra dividers.
     let row = command_row(&editor_bar(100), 1200);
     let lines = command_row_dividers(&row);
-    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(lines.len(), 4, "{lines:?}");
     let between = |a: ControlId, b: ControlId| {
         let (a, b) = (control(&row, a), control(&row, b));
         lines.iter().any(|l| l.left >= a.right && l.right <= b.left)
     };
     assert!(between(ControlId::Blur, ControlId::Crop));
     assert!(between(ControlId::Crop, ControlId::ColorPick));
+    assert!(between(ControlId::FrameOptions, ControlId::Zoom));
     assert!(between(ControlId::Zoom, ControlId::SaveAs));
     for l in &lines {
         assert_eq!(l.width(), 1);

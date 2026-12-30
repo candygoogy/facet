@@ -13,6 +13,8 @@ pub enum SaveFailure {
     NoPermission,
     /// The disk is full.
     DiskFull,
+    /// Another file already exists under the chosen name.
+    AlreadyExists,
     /// Anything else (the picture could not be encoded, the saving thread is gone...).
     Other,
 }
@@ -20,12 +22,14 @@ pub enum SaveFailure {
 impl SaveFailure {
     /// The kind of the file error `e`. Pure. The standard library sorts Windows' codes:
     /// path, file, drive or share not found are `NotFound`; `ERROR_ACCESS_DENIED` is
-    /// `PermissionDenied`; `ERROR_DISK_FULL` and `ERROR_HANDLE_DISK_FULL` are `StorageFull`.
+    /// `PermissionDenied`; `ERROR_DISK_FULL` and `ERROR_HANDLE_DISK_FULL` are `StorageFull`;
+    /// `ERROR_ALREADY_EXISTS` and `ERROR_FILE_EXISTS` are `AlreadyExists`.
     pub fn of(e: &io::Error) -> SaveFailure {
         match e.kind() {
             io::ErrorKind::NotFound => SaveFailure::FolderMissing,
             io::ErrorKind::PermissionDenied => SaveFailure::NoPermission,
             io::ErrorKind::StorageFull => SaveFailure::DiskFull,
+            io::ErrorKind::AlreadyExists => SaveFailure::AlreadyExists,
             _ => SaveFailure::Other,
         }
     }
@@ -35,8 +39,9 @@ impl SaveFailure {
 mod tests {
     use super::*;
     use windows::Win32::Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_DISK_FULL, ERROR_FILE_NOT_FOUND, ERROR_HANDLE_DISK_FULL,
-        ERROR_INVALID_DRIVE, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, WIN32_ERROR,
+        ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_DISK_FULL, ERROR_FILE_EXISTS,
+        ERROR_FILE_NOT_FOUND, ERROR_HANDLE_DISK_FULL, ERROR_INVALID_DRIVE, ERROR_PATH_NOT_FOUND,
+        ERROR_SHARING_VIOLATION, WIN32_ERROR,
     };
 
     fn os(code: WIN32_ERROR) -> io::Error {
@@ -52,6 +57,8 @@ mod tests {
             (ERROR_ACCESS_DENIED, SaveFailure::NoPermission),
             (ERROR_DISK_FULL, SaveFailure::DiskFull),
             (ERROR_HANDLE_DISK_FULL, SaveFailure::DiskFull),
+            (ERROR_ALREADY_EXISTS, SaveFailure::AlreadyExists),
+            (ERROR_FILE_EXISTS, SaveFailure::AlreadyExists),
             (ERROR_SHARING_VIOLATION, SaveFailure::Other),
         ] {
             assert_eq!(SaveFailure::of(&os(code)), kind, "error {}", code.0);

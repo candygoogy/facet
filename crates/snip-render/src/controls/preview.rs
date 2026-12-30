@@ -294,6 +294,11 @@ fn save_failed_lines(kind: SaveFailure) -> (&'static str, &'static str, u8) {
             "Free up some disk space, then try again.",
             1,
         ),
+        SaveFailure::AlreadyExists => (
+            "Couldn\u{2019}t automatically save screenshot",
+            "Another file already has that name. Choose another name.",
+            2,
+        ),
         // `AutoSaveScreenshotErrorGeneralTitle`, `AutoSaveErrorGeneralMessage`.
         SaveFailure::Other => (
             "Couldn\u{2019}t automatically save screenshot",
@@ -1903,6 +1908,13 @@ mod tests {
             (
                 "Couldn\u{2019}t automatically save screenshot",
                 "Free up some disk space, then try again."
+            )
+        );
+        assert_eq!(
+            preview_lines(&note(SaveFailure::AlreadyExists), false),
+            (
+                "Couldn\u{2019}t save that image",
+                "Another file already has that name. Choose another name."
             )
         );
         assert_eq!(

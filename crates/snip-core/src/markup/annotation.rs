@@ -1,8 +1,7 @@
 //! A draft stays outside the document, including its cursor and range selection.
 //! Committing a draft creates a single undo step.
 use super::{
-    CaptionCopy, ControlId, Effect, FlyoutKind, Held, Markup, Object, Point, PointF, Rect, RectF,
-    flyout,
+    ControlId, Effect, FlyoutKind, Held, Markup, Object, Point, PointF, Rect, RectF, flyout,
 };
 pub(super) use selection::Click;
 use selection::SelectionUnit;
@@ -803,7 +802,7 @@ impl Markup {
         }
     }
 
-    pub(crate) fn take_caption_copy(&mut self) -> Option<CaptionCopy> {
+    pub(crate) fn take_caption_copy(&mut self) -> Option<String> {
         self.caption_copy.take()
     }
 
@@ -891,24 +890,12 @@ impl Markup {
                 }
                 // Ctrl+C keeps copying the picture unless text is selected.
                 0x43 | 0x58 if !d.range().is_empty() => {
-                    let text = d.label.text[d.range()].replace('\n', "\r\n");
+                    self.caption_copy = Some(d.label.text[d.range()].replace('\n', "\r\n"));
                     d.cut_on_copy = vk == 0x58;
-                    if !d.cut_on_copy || self.row_width.is_none() {
-                        self.caption_copy = Some(CaptionCopy::Selected(text));
-                        return Some(Effect::None);
-                    }
-                    // The editor settles its automatic picture copy on a successful Cut.
-                    if !(self.copy_caption)(&text) {
-                        d.cut_on_copy = false;
-                        return Some(Effect::None);
-                    }
-                    self.caption_copy = Some(CaptionCopy::Cut);
-                    return Some(self.caption_copied());
+                    return Some(Effect::None);
                 }
                 0x56 => {
-                    if let Some(text) =
-                        snip_output::clipboard::read_text().filter(|s| !s.is_empty())
-                    {
+                    if let Some(text) = (self.read_clipboard_text)().filter(|s| !s.is_empty()) {
                         let text = text.replace("\r\n", "\n").replace('\r', "\n");
                         d.checkpoint(Edit::Single, self.format.style);
                         d.insert(&text, self.format.style);

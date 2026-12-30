@@ -431,6 +431,12 @@ fn recording_reports_keep_the_old_shape_unless_the_job_requested_an_id() {
         decode_request(&read_one(&encode_request(&request))),
         Ok(request)
     );
+    let kept = Request::RecordingState {
+        state: RecState::Kept {
+            path: PathBuf::from("job/clip.mp4"),
+        },
+    };
+    assert_eq!(decode_request(&read_one(&encode_request(&kept))), Ok(kept));
 }
 
 #[test]

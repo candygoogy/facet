@@ -2,7 +2,7 @@
 //! spread across the window under Windows' own title bar, and the canvas with the picture.
 //!
 //! The command row is [`crate::markup_toolbar`]'s editor bar (or the crop bar), its
-//! clusters moved apart: Undo and Redo at the left edge, the tools centred, Zoom, Save as,
+//! clusters moved apart: Undo and Redo at the left edge, the tools centred, Frame, Zoom, Save as,
 //! Copy and More at the right edge. It has no panel: the window's Mica shows through.
 
 use snip_draw::{BlurToolLook, ShapeKind, default_style};
@@ -15,7 +15,7 @@ use super::magnifier::ColorFormat;
 use super::marks_motion::CropLook;
 use super::paint::dividers;
 use super::toast::{BAR_TOAST_GAP_DIP, HEIGHT_DIP as TOAST_HEIGHT_DIP};
-use super::{Bar, Control, ControlId};
+use super::{Bar, ControlId};
 use crate::Painter;
 
 /// Height of the command row, in DIPs.
@@ -54,7 +54,9 @@ enum Cluster {
 fn cluster_of(id: ControlId) -> Cluster {
     match id {
         ControlId::Undo | ControlId::Redo => Cluster::Left,
-        ControlId::Zoom
+        ControlId::Frame
+        | ControlId::FrameOptions
+        | ControlId::Zoom
         | ControlId::SaveAs
         | ControlId::Copy
         | ControlId::More
@@ -64,30 +66,15 @@ fn cluster_of(id: ControlId) -> Cluster {
     }
 }
 
-/// The left and right ends of `controls`' buttons, `(0, 0)` for none.
-fn extent(controls: &[Control]) -> (i32, i32) {
-    match (controls.first(), controls.last()) {
-        (Some(a), Some(b)) => (a.rect.left, b.rect.right),
-        _ => (0, 0),
-    }
-}
-
-fn split(bar: &Bar) -> [Vec<Control>; 3] {
-    let mut out: [Vec<Control>; 3] = Default::default();
+/// Measure the existing buttons without cloning each cluster into a temporary
+/// vector. The command row then allocates just its final list of controls.
+fn extents(bar: &Bar) -> [(i32, i32); 3] {
+    let mut spans = [None; 3];
     for c in &bar.controls {
-        let i = match cluster_of(c.id) {
-            Cluster::Left => 0,
-            Cluster::Centre => 1,
-            Cluster::Right => 2,
-        };
-        out[i].push(c.clone());
+        let span = &mut spans[cluster_of(c.id) as usize];
+        span.get_or_insert((c.rect.left, c.rect.right)).1 = c.rect.right;
     }
-    out
-}
-
-fn width_of(controls: &[Control]) -> i32 {
-    let (a, b) = extent(controls);
-    b - a
+    spans.map(|span| span.unwrap_or_default())
 }
 
 /// The narrowest window the command row of `bar` fits in: its three clusters a divider's
@@ -95,8 +82,10 @@ fn width_of(controls: &[Control]) -> i32 {
 pub fn command_row_min_width(bar: &Bar) -> i32 {
     let m = Metrics::at(bar.scale_percent);
     let edge = dip_to_px(EDGE_DIP, bar.scale_percent);
-    let parts = split(bar);
-    let widths: i32 = parts.iter().map(|c| width_of(c)).sum();
+    let widths: i32 = extents(bar)
+        .into_iter()
+        .map(|(left, right)| right - left)
+        .sum();
     2 * edge + widths + 2 * m.divider_room()
 }
 
@@ -209,8 +198,8 @@ pub fn command_row(bar: &Bar, width: i32) -> Bar {
     let scale = bar.scale_percent;
     let m = Metrics::at(scale);
     let edge = dip_to_px(EDGE_DIP, scale);
-    let [left, centre, right] = split(bar);
-    let (lw, cw, rw) = (width_of(&left), width_of(&centre), width_of(&right));
+    let spans = extents(bar);
+    let [lw, cw, rw] = spans.map(|(left, right)| right - left);
     let left_at = edge;
     // Scan text can add actions without a window resize. Lay out the
     // clusters at their minimum width first, then fit their hit rectangles
@@ -223,9 +212,14 @@ pub fn command_row(bar: &Bar, width: i32) -> Bar {
     let centre_at = ((layout_width - cw) / 2).min(highest).max(lowest);
     let height = dip_to_px(COMMAND_ROW_DIP, scale);
     let mut controls = Vec::with_capacity(bar.controls.len());
-    for (part, at) in [(left, left_at), (centre, centre_at), (right, right_at)] {
-        let (from, _) = extent(&part);
-        for mut c in part {
+    for (part, at) in [
+        (Cluster::Left, left_at),
+        (Cluster::Centre, centre_at),
+        (Cluster::Right, right_at),
+    ] {
+        let (from, _) = spans[part as usize];
+        for button in bar.controls.iter().filter(|c| cluster_of(c.id) == part) {
+            let mut c = button.clone();
             c.rect = c.rect.translate(at - from, -bar.rect.top);
             if width < minimum {
                 let fit =

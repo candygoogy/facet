@@ -479,7 +479,7 @@ pub(crate) fn foreground_is_elevated() -> bool {
 }
 
 /// Unknown elevation stops a watchdog probe, but cannot justify claiming a hotkey.
-pub(super) fn window_elevation(fg: HWND) -> Option<bool> {
+pub(crate) fn window_elevation(fg: HWND) -> Option<bool> {
     let mut pid = 0u32;
     // SAFETY: `pid` is a valid out pointer.
     unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };

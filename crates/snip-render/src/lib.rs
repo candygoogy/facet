@@ -39,8 +39,6 @@ pub use backdrop::{
     DIM_DARK_CENTER, DIM_LIGHT_CENTER, DIM_RGB, DIM_VIGNETTE_BOOST, VIGNETTE_SIZE, dim_bgra,
     dim_edge, dim_for_theme, vignette_alpha, vignette_bitmap, vignette_t,
 };
-/// The bars' popup slide, for the video helper's record bar.
-pub use controls::TOOLBAR_SLIDE_DIP;
 pub use controls::preview::{
     CLIP_COPY, CLIP_FOLDER, CLIP_OPEN, CLIP_SAVED_LINE, CLIP_SAVED_TITLE, CLOSE_NAME, ClipWarning,
     MARKUP_AND_SHARE, PICTURE_DESCRIPTION, PREVIEW_BLEND, PreviewAction, PreviewBlend,
@@ -112,6 +110,8 @@ pub use controls::{
     paint_volume_flyout, timeline_bar, volume_flyout,
 };
 pub use controls::{DialogContent, SwitchLook, content_dialog, paint_content_dialog};
+/// The bars' popup slide, for the video helper's record bar.
+pub use controls::{FrameItem, FramePanel, FrameSlider, TOOLBAR_SLIDE_DIP};
 pub use controls::{
     GAME_HUD_BADGE_DIP, GAME_HUD_INSET_DIP, GAME_HUD_LIVE_OPACITY, GAME_HUD_PILL_HEIGHT_DIP,
     GameHudClock, GameHudFrame, GameHudMetrics, GameHudOutcome, GameHudPhase, measure_game_hud,

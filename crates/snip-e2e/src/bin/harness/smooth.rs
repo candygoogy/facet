@@ -2527,9 +2527,18 @@ fn analyse(o: &Outcome, s: &Series, clock: &Qpc, refresh: f64, period: f64, geo:
     if let Some(e) = &o.error {
         reasons.push(e.clone());
     }
+    // `PinZoom` sends discrete wheel notches 80 ms apart (> 50 ms `quiet`) and a pin zooms
+    // atomically in one compositor frame with no glide, so every notch can legitimately be a
+    // 1-frame burst dropped by `an::bursts`. For `PinZoom`, only zero changed frames means
+    // nothing changed on screen.
+    let no_change = if o.scenario.kind == Kind::PinZoom {
+        !s.changed.iter().any(|&c| c)
+    } else {
+        windows.is_empty()
+    };
     if frames.is_empty() {
         reasons.push("no frame was recorded".to_owned());
-    } else if windows.is_empty() && judge_frames {
+    } else if no_change && judge_frames {
         reasons.push("nothing changed on screen while measured".to_owned());
     }
     if pacing.excused > 0 {
@@ -3802,5 +3811,110 @@ mod tests {
         // actual traced boundaries rather than fallback seam heuristics.
         let got = trace_or_fallback_crossings(&trace, Some(&(1000, sweep)), &fallback);
         assert_eq!(got, vec![1190, 1536, 1804]);
+    }
+
+    #[test]
+    fn pin_zoom_accepts_single_frame_notches_and_rejects_no_change() {
+        use snip_e2e::recorder::Frame;
+        use snip_geometry::{Monitor, MonitorId};
+
+        let clock = Qpc::new();
+        let refresh = 1000.0 / 240.0;
+        let p = Rect {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2160,
+        };
+        let mon = Monitor {
+            id: MonitorId(0),
+            bounds: p,
+            scale_percent: 150,
+            hdr: false,
+        };
+        let geo = Geo {
+            p,
+            scale: 150,
+            vb: p,
+            bar: crate::capture_bar_model(&mon),
+            park: (100, 100),
+            rows: vec![100],
+            parts: Vec::new(),
+        };
+        let make_frame = |ms: f64, hash: u64| Frame {
+            qpc: clock.ticks(ms),
+            accumulated: 1,
+            hashes: vec![hash],
+            runs: Vec::new(),
+            beside: Vec::new(),
+            edges: Vec::new(),
+            means: Vec::new(),
+            busy_us: 100,
+        };
+
+        // 12 discrete wheel notches 80 ms apart (> 50 ms quiet), each landing cleanly in
+        // one frame: `an::bursts` drops every 1-frame burst, so `series.bursts` is empty,
+        // yet the pin zoomed on every notch and the scenario must pass.
+        let mut zoomed = Outcome::new(Scenario {
+            kind: Kind::PinZoom,
+            speed: 0.0,
+            rate: MOUSE_RATE,
+        });
+        zoomed.recording.frames.push(make_frame(0.0, 1));
+        for k in 1..=12u64 {
+            zoomed
+                .recording
+                .frames
+                .push(make_frame(80.0 * k as f64, k + 1));
+        }
+        let s = Series::new(&zoomed, &clock, refresh);
+        assert!(s.bursts.is_empty());
+        let row = analyse(&zoomed, &s, &clock, refresh, refresh, &geo);
+        assert!(
+            row.pass,
+            "single-frame pin zoom notches should pass, got reasons: {:?}",
+            row.reasons
+        );
+
+        // If every recorded frame has the same hash, nothing changed and it must still fail.
+        let mut still = Outcome::new(Scenario {
+            kind: Kind::PinZoom,
+            speed: 0.0,
+            rate: MOUSE_RATE,
+        });
+        for k in 0..=12u64 {
+            still.recording.frames.push(make_frame(80.0 * k as f64, 1));
+        }
+        let s_still = Series::new(&still, &clock, refresh);
+        let row_still = analyse(&still, &s_still, &clock, refresh, refresh, &geo);
+        assert!(!row_still.pass);
+        assert!(
+            row_still
+                .reasons
+                .iter()
+                .any(|r| r == "nothing changed on screen while measured"),
+            "{:?}",
+            row_still.reasons
+        );
+
+        // A continuous scenario with only isolated single-frame changes must still fail.
+        let mut drag = Outcome::new(Scenario {
+            kind: Kind::PinDrag,
+            speed: SLOW,
+            rate: MOUSE_RATE,
+        });
+        drag.recording.frames.push(make_frame(0.0, 1));
+        drag.recording.frames.push(make_frame(80.0, 2));
+        let s_drag = Series::new(&drag, &clock, refresh);
+        let row_drag = analyse(&drag, &s_drag, &clock, refresh, refresh, &geo);
+        assert!(!row_drag.pass);
+        assert!(
+            row_drag
+                .reasons
+                .iter()
+                .any(|r| r == "nothing changed on screen while measured"),
+            "{:?}",
+            row_drag.reasons
+        );
     }
 }

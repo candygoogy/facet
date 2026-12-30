@@ -104,6 +104,17 @@ fn log_gif_end(t0: Instant, copying: bool, end: &GifEnd) {
     );
 }
 
+/// What a Ctrl+G or Create GIF request should do right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GifRequest {
+    /// Close the open panel.
+    Close,
+    /// Open the panel (or too-long dialog) now, with `from_keys`.
+    Open(bool),
+    /// Do nothing now (blocked, or waiting for the clip to finish loading).
+    Wait,
+}
+
 /// The window's GIF panel and its motion.
 pub(super) struct GifUi {
     /// The panel (while it asks, opens, shows or closes).
@@ -147,6 +158,9 @@ pub(super) struct GifUi {
     moved: bool,
     /// Dialog smoke opacity moved at the last frame (only smoke changes need `whole = true`).
     dialog_smoke_moved: bool,
+    /// Ctrl+G or Create GIF asked while the clip was still opening (`from_keys`): opened
+    /// once the player is ready. A second press before then takes it back.
+    queued: Option<bool>,
     pub(super) seams: GifSeams,
 }
 
@@ -192,6 +206,7 @@ impl GifUi {
             pressed: None,
             moved: false,
             dialog_smoke_moved: false,
+            queued: None,
             seams: GifSeams::default(),
         }
     }
@@ -203,6 +218,56 @@ impl GifUi {
 
     pub(super) fn has_visible_ui(&self) -> bool {
         self.bar.is_some() || self.dialog.is_some()
+    }
+
+    /// Decides what Ctrl+G or Create GIF (`from_keys`) does given whether the clip is
+    /// `ready` (player loaded, frames > 0, not preparing), `opening` (still loading or
+    /// waiting on a stand-in), or `blocked` (trim running, deleting, or closed). While
+    /// `opening` and not `ready`, the press is remembered (a second press takes it back)
+    /// and opened by [`Self::finish_load`].
+    pub(super) fn request_open(
+        &mut self,
+        ready: bool,
+        opening: bool,
+        blocked: bool,
+        from_keys: bool,
+    ) -> GifRequest {
+        let open = self.panel.as_ref().is_some_and(|g| !g.asking) && self.shown.shown();
+        if open {
+            let working = self.panel.as_ref().is_some_and(GifPanel::working);
+            return if working {
+                GifRequest::Wait
+            } else {
+                GifRequest::Close
+            };
+        }
+        if self.dialog_shown.shown() || blocked {
+            return GifRequest::Wait;
+        }
+        if !ready {
+            if opening {
+                self.queued = if self.queued.is_some() {
+                    None
+                } else {
+                    Some(from_keys)
+                };
+            }
+            return GifRequest::Wait;
+        }
+        self.queued = None;
+        GifRequest::Open(from_keys)
+    }
+
+    /// Once a load ends (`ready`, not `blocked`), returns any queued `from_keys` request
+    /// and clears it.
+    pub(super) fn finish_load(&mut self, ready: bool, blocked: bool) -> Option<bool> {
+        let from_keys = self.queued.take()?;
+        (ready && !blocked && !self.dialog_shown.shown()).then_some(from_keys)
+    }
+
+    /// Drops any queued request (Esc, window close). Returns whether one was queued.
+    pub(super) fn cancel_queued(&mut self) -> bool {
+        self.queued.take().is_some()
     }
 
     fn running(&self, now: Instant, animate: bool) -> bool {
@@ -336,23 +401,31 @@ impl State {
         self.gif.panel.as_ref().is_some_and(GifPanel::working)
     }
 
+    /// Opens a queued GIF panel once the clip finishes loading (or drops it on failure).
+    pub(super) fn gif_finish_load(&mut self, now: Instant) {
+        let ready = self.player.is_some() && self.frames > 0 && !self.preparing();
+        let blocked =
+            self.closed || self.trim_job.is_some() || self.deleting || self.delete_ask.asking();
+        if let Some(from_keys) = self.gif.finish_load(ready, blocked) {
+            self.gif_requested(now, from_keys);
+        }
+    }
+
     /// Ctrl+G, Create GIF: the panel (or, for more than 30 s, the too-long dialog first),
     /// over the kept part in trim mode. Again while it shows: it closes.
     pub(super) fn gif_requested(&mut self, now: Instant, from_keys: bool) {
-        if self.gif_open() {
-            if !self.gif_working() {
+        let ready = self.player.is_some() && self.frames > 0 && !self.preparing();
+        let opening = self.not_ready || self.loading;
+        let blocked =
+            self.closed || self.trim_job.is_some() || self.deleting || self.delete_ask.asking();
+        let from_keys = match self.gif.request_open(ready, opening, blocked, from_keys) {
+            GifRequest::Close => {
                 self.close_gif(now);
+                return;
             }
-            return;
-        }
-        if self.gif_asking()
-            || self.player.is_none()
-            || self.frames == 0
-            || self.preparing()
-            || self.trim_job.is_some()
-        {
-            return;
-        }
+            GifRequest::Wait => return,
+            GifRequest::Open(k) => k,
+        };
         if self.flyout_open() {
             self.close_flyout(now);
         }
@@ -1791,5 +1864,50 @@ mod tests {
             "{copied_sent:?}"
         );
         assert!(kept, "the file on the clipboard was removed");
+    }
+
+    /// Ctrl+G or Create GIF pressed while the clip is still opening (stand-in after Stop,
+    /// slow open, remuxing) is remembered and opens as soon as loading finishes; a second
+    /// press or Esc takes it back; a failed open or blocked state drops it.
+    #[test]
+    fn early_ctrl_g_while_opening_opens_once_loaded() {
+        let mut g = GifUi::new(true);
+        // Ctrl+G while opening: waits now, opens from keyboard once loaded.
+        assert_eq!(g.request_open(false, true, false, true), GifRequest::Wait);
+        assert_eq!(g.finish_load(true, false), Some(true));
+        // Consumed once.
+        assert_eq!(g.finish_load(true, false), None);
+
+        // A second press before load finishes toggles it off.
+        assert_eq!(g.request_open(false, true, false, true), GifRequest::Wait);
+        assert_eq!(g.request_open(false, true, false, true), GifRequest::Wait);
+        assert_eq!(g.finish_load(true, false), None);
+
+        // Mouse click remembers `from_keys = false`.
+        assert_eq!(g.request_open(false, true, false, false), GifRequest::Wait);
+        assert_eq!(g.finish_load(true, false), Some(false));
+
+        // Esc / close cancels a pending request.
+        assert_eq!(g.request_open(false, true, false, true), GifRequest::Wait);
+        assert!(g.cancel_queued());
+        assert!(!g.cancel_queued());
+        assert_eq!(g.finish_load(true, false), None);
+
+        // Failed open clears the queue instead of opening on a later load.
+        assert_eq!(g.request_open(false, true, false, true), GifRequest::Wait);
+        assert_eq!(g.finish_load(false, false), None);
+        assert_eq!(g.finish_load(true, false), None);
+
+        // Already failed (neither ready nor opening) or blocked: never queues.
+        assert_eq!(g.request_open(false, false, false, true), GifRequest::Wait);
+        assert_eq!(g.finish_load(true, false), None);
+        assert_eq!(g.request_open(false, true, true, true), GifRequest::Wait);
+        assert_eq!(g.finish_load(true, false), None);
+
+        // Ready immediately opens now.
+        assert_eq!(
+            g.request_open(true, false, false, true),
+            GifRequest::Open(true)
+        );
     }
 }

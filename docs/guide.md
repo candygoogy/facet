@@ -66,7 +66,7 @@ Hold Shift while drawing to make a straight pen or highlighter line, a square, a
 
 The Blur button offers **Blur**, **Pixelate** and **Black box**. For passwords, numbers and anything that must stay secret, use the black box. Even a strong blur can leave a trace of large characters.
 
-**Scan text** replaces covered words with `[REDACTED]` when you copy text and hides the buttons for covered QR codes. By default, a solid pen line hides each word it crosses too, if it is at least about a third as thick as the text is tall, and any solid line on a QR code hides that code's buttons. To keep reading under pen lines, turn off **Hide words under pen lines** in Settings > Text recognition. Black boxes, blur and pixelation still hide words and QR codes.
+**Scan text** replaces covered words with `[REDACTED]` when you copy text and hides the buttons for covered QR codes. By default, a solid pen line hides each word it crosses too, if it is at least about a third as thick as the text is tall, and any solid line on a QR code hides that code's buttons. To keep reading under pen lines, turn off **Hide words under pen lines** in Settings > Text recognition. Black boxes, blur and pixelation still hide words and QR codes. When you cover part of a link or an email address, Facet tries to hide the rest of it too, and sometimes hides a nearby word with it. It can miss a piece, for example when the address wraps to the next line. Cover every line of an address and check the copied text before you share it.
 
 ### Add text
 
@@ -156,7 +156,7 @@ Win+Shift+R opens the capture screen ready to record a rectangle, a window or th
 - **Countdown.** A 3-2-1 countdown comes first, unless you turn it off.
 - **While recording.** The bar has pause, discard and stop. Win+Shift+R stops too. If you record a window and move it, the recording follows.
 - **If something interrupts.** Locking the PC, sleep or the screen turning off ends the recording and keeps the video. The file is written in fragments, so a recording cut short by a crash still plays.
-- **Where it goes.** Recordings are saved to your Screen Recordings folder. With **Automatically save screen recordings** off, each one is only copied to the clipboard, from a temporary copy that Facet deletes after a day.
+- **Where it goes.** Recordings are saved to your Screen Recordings folder. With **Automatically save screen recordings** off, each one is only copied to the clipboard, from a temporary copy that Facet deletes after a day. If you quit Facet while it's recording, it finishes the clip and shows it on a corner card at the next start. You then have a day to save it.
 
 Encoding uses the graphics card's H.264 encoder. Windows' software encoder takes over when there is none, and for recordings under 146 by 50 pixels.
 
@@ -203,7 +203,13 @@ Turning off **Shortcuts** in the "…" menu pauses Facet's global shortcuts unti
 
 ### Keys over administrator windows
 
-Facet doesn't run as administrator, so Windows doesn't pass it most keys pressed over a window that does. Alt+PrtScn works there while **Alt + PrtScn takes the active window** is on. To have Win+Shift+S open Facet there too, turn on **Always use this tool for Win + Shift + S** under Settings > Shortcuts, then pick Facet in Windows' Default apps.
+To use **Win+Shift+S** for screenshots, **Win+Shift+R** for recording and **Win+Shift+T** for text over an administrator window, turn on **Always use this tool for Win + Shift + S** under Settings > Shortcuts. In Windows' Default apps, choose **Facet** for **MS-SCREENCLIP**. Without that choice Windows sends all three to its current app, usually Snipping Tool.
+
+**PrtScn** over an administrator window copies the whole screen through Windows. With Facet's PrtScn switch and copy notices on, Facet can show “Screenshot copied to clipboard”. Windows gives Facet the same information for Shift+PrtScn and Ctrl+PrtScn, so Facet doesn't open the capture screen or save a file from that copy. Use Win+Shift+S to select part of the screen.
+
+**Alt+PrtScn** takes the active window while **Alt + PrtScn takes the active window** is on. Facet also asks Windows for **Win+Shift+C**, your pin shortcut and other shortcuts you set. If Windows or another app holds a key, try a different combination under Settings > Shortcuts. Windows reserves F12 for the debugger and keeps Win+PrtScn by default.
+
+For **Pin from clipboard**, choose a key other than Win+Shift+S, R or T. Facet won't read your clipboard in response to a link.
 
 ## Updating Facet
 

@@ -2115,6 +2115,7 @@ impl State {
             }
         }
         self.relayout();
+        self.gif_finish_load(now);
     }
 
     /// Before it first shows: the window sized to the video on the monitor it is on.
@@ -2840,6 +2841,7 @@ impl State {
     fn close(&mut self) {
         self.closed = true;
         self.sharing = None;
+        self.gif.cancel_queued();
         self.closing.store(true, Ordering::SeqCst);
         // SAFETY: our window: hidden at once, destroyed when the loop drops it.
         let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
@@ -2864,6 +2866,9 @@ impl State {
         }
         if vk == VK_ESCAPE.0 && self.flyout_open() {
             self.close_flyout(now);
+            return true;
+        }
+        if vk == VK_ESCAPE.0 && !ctrl && !repeat && self.gif.cancel_queued() {
             return true;
         }
         if vk == VK_TAB.0 && !ctrl {

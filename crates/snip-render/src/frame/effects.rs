@@ -129,6 +129,17 @@ fn soften<const N: usize>(pixels: &mut [[u8; N]], w: usize, sigma: f32) -> Optio
     let h = pixels.len() / w;
     let mut line = Vec::new();
     line.try_reserve_exact(w.max(h)).ok()?;
+    soften_with(pixels, w, sigma, &mut line);
+    Some(())
+}
+
+fn soften_with<const N: usize>(
+    pixels: &mut [[u8; N]],
+    w: usize,
+    sigma: f32,
+    line: &mut Vec<[u8; N]>,
+) {
+    let h = pixels.len() / w;
     let s2 = sigma * sigma;
     let r = ((s2 + 0.25).sqrt() - 0.5).floor();
     let fraction = (2. * r + 1.) * (s2 - r * (r + 1.)) / (2. * (3. * (r + 1.).powi(2) - s2));
@@ -161,11 +172,82 @@ fn soften<const N: usize>(pixels: &mut [[u8; N]], w: usize, sigma: f32) -> Optio
             }
         }
     }
-    Some(())
+}
+
+const TILE_W: usize = 512;
+const TILE_H: usize = 64;
+
+/// A large, nearly sharp wallpaper must not be sampled on a coarser
+/// grid just to fit working storage. Retain one row of overlapping tiles.
+/// An opaque picture usually leaves only the first and last tile to draw.
+pub(super) struct Tiles<'a> {
+    cover: Cover<'a>,
+    step: f32,
+    margin: f32,
+    sigma: f32,
+    apron: usize,
+    cache: std::cell::RefCell<Band>,
+}
+
+struct Band {
+    columns: Vec<(usize, Bitmap)>,
+    line: Vec<[u8; 4]>,
+}
+
+impl<'a> Tiles<'a> {
+    fn new(cover: Cover<'a>, size: Size, step: f32, margin: f32, sigma: f32) -> Option<Self> {
+        let sigma = sigma / step;
+        // Full support of three box passes plus bilinear reconstruction.
+        let apron = 3 * sigma.ceil() as usize + 2;
+        let tile = Size {
+            w: (TILE_W + 2 * apron) as u32,
+            h: (TILE_H + 2 * apron) as u32,
+        };
+        let mut line = Vec::new();
+        line.try_reserve_exact(tile.w as usize).ok()?;
+        let mut columns = Vec::new();
+        for _ in 0..(size.w as usize).div_ceil(TILE_W) {
+            columns.push((usize::MAX, blank(tile)?));
+        }
+        Some(Self {
+            cover,
+            step,
+            margin,
+            sigma,
+            apron,
+            cache: std::cell::RefCell::new(Band { columns, line }),
+        })
+    }
+
+    fn at(&self, x: f32, y: f32) -> [u8; 4] {
+        let (u, v) = ((x + self.margin) / self.step, (y + self.margin) / self.step);
+        let (col, row) = (u as usize / TILE_W, v as usize / TILE_H);
+        let left = (col * TILE_W) as f32 - self.apron as f32;
+        let top = (row * TILE_H) as f32 - self.apron as f32;
+        let mut band = self.cache.borrow_mut();
+        let Band { columns, line } = &mut *band;
+        let (tag, tile) = &mut columns[col];
+        if *tag != row {
+            let w = tile.size.w as usize;
+            let pixels = tile.bgra.as_chunks_mut::<4>().0;
+            for (j, scan) in pixels.chunks_exact_mut(w).enumerate() {
+                let py = (top + j as f32 + 0.5) * self.step - self.margin;
+                for (i, p) in scan.iter_mut().enumerate() {
+                    *p = self
+                        .cover
+                        .at((left + i as f32 + 0.5) * self.step - self.margin, py);
+                }
+            }
+            soften_with(pixels, w, self.sigma, line);
+            *tag = row;
+        }
+        Sampler::new(tile).map_or([0; 4], |s| s.at(u - left, v - top))
+    }
 }
 
 pub(super) enum Wall<'a> {
     Sharp(Cover<'a>),
+    Tiled(Tiles<'a>),
     Soft {
         bitmap: Bitmap,
         step: f32,
@@ -189,10 +271,18 @@ impl Cover<'_> {
 
 impl<'a> Wall<'a> {
     pub(super) fn new(wallpaper: &'a Wallpaper, size: Size, blur: u8) -> Option<Self> {
+        Self::scaled(wallpaper, size, blur, 1.)
+    }
+    pub(super) fn scaled(
+        wallpaper: &'a Wallpaper,
+        size: Size,
+        blur: u8,
+        factor: f32,
+    ) -> Option<Self> {
         if blur > 100 {
             return None;
         }
-        let sigma = 0.3 * f32::from(blur);
+        let sigma = 0.3 * f32::from(blur) * factor;
         let margin = 3. * sigma;
         let (w, h) = (size.w as f32, size.h as f32);
         let src = wallpaper.size();
@@ -208,19 +298,18 @@ impl<'a> Wall<'a> {
         }
         // Retain about two samples per sigma. Keep working storage bounded
         // even at the decoder limit, especially on nearly sharp tall pages.
-        let step = (sigma * 0.5)
-            .floor()
-            .max(1.)
-            .max(
-                ((w + 2. * margin) * (h + 2. * margin) / 16_000_000.)
-                    .sqrt()
-                    .ceil(),
-            )
-            .max(((w.max(h) + 2. * margin) / 65536.).ceil());
+        let step = (sigma * 0.5).floor().max(1.);
         let reduced = Size {
             w: ((w + 2. * margin) / step).ceil() as u32,
             h: ((h + 2. * margin) / step).ceil() as u32,
         };
+        if u64::from(reduced.w) * u64::from(reduced.h) > 16_000_000
+            || reduced.w.max(reduced.h) > 65536
+        {
+            return Some(Self::Tiled(Tiles::new(
+                cover, reduced, step, margin, sigma,
+            )?));
+        }
         let mut bitmap = blank(reduced)?;
         for (j, row) in bitmap
             .bgra
@@ -247,6 +336,7 @@ impl<'a> Wall<'a> {
     pub(super) fn at(&self, x: f32, y: f32) -> [u8; 4] {
         match self {
             Self::Sharp(cover) => cover.at(x, y),
+            Self::Tiled(tiles) => tiles.at(x, y),
             Self::Soft {
                 bitmap,
                 step,

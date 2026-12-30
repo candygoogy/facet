@@ -157,6 +157,7 @@ fn valid_command_and_args() -> impl Strategy<Value = (Command, Vec<String>)> {
             };
             let cmd = Command::Link(ClipRequest {
                 kind,
+                shortcut: None,
                 mode: mode.map(name_from_mode),
                 delay_seconds: delay,
             });

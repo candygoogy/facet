@@ -99,8 +99,8 @@ pub use capture_exclusion::{
     show_chrome_from,
 };
 pub use clipboard_watch::{
-    active_window_area, clipboard_has_foreign_bitmap, clipboard_has_picture, clipboard_number,
-    elevated_window_copy, listen_to_clipboard,
+    CopyKind, active_window_area, clipboard_has_foreign_bitmap, clipboard_has_picture,
+    clipboard_number, elevated_copy, listen_to_clipboard,
 };
 pub use cloak::{cloak_window, wait_for_composition};
 pub use copier::{
@@ -113,8 +113,8 @@ pub use cursor::{
     pointer_extent, pointer_hotspot,
 };
 pub use dialog::{
-    CANCEL_LABEL, CloseChoice, DISCARD_LABEL, SAVE_LABEL, UNSAVED_TEXT, UNSAVED_TITLE, ask_unsaved,
-    confirm_loss, open_picture_dialog, show_error,
+    CANCEL_LABEL, CloseChoice, DISCARD_LABEL, LossAction, SAVE_LABEL, UNSAVED_TEXT, UNSAVED_TITLE,
+    ask_unsaved, confirm_loss, open_picture_dialog, show_error,
 };
 pub use error::WinError;
 pub use footprint::{

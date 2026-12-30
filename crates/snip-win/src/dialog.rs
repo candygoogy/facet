@@ -119,17 +119,37 @@ pub fn show_error(text: &str) {
     };
 }
 
+/// What would cause the remaining unsaved pictures to be lost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LossAction {
+    /// Quit from Facet or the command line.
+    Quit,
+    /// Install an update.
+    Install,
+    /// End the Windows session after a save failed.
+    SignOut,
+    /// End the Windows session before a save has answered.
+    StillSaving,
+}
+
 /// Confirm losing all remaining failed pictures. Cancel is the default.
-pub fn confirm_loss(count: usize, install: bool) -> bool {
-    let (title, text, action) = loss_text(count, install);
+pub fn confirm_loss(count: usize, action: LossAction) -> bool {
+    let (title, text, action) = loss_text(count, action);
     question(0, &title, &text, Some(action)) == CloseChoice::Discard
 }
 
-fn loss_text(count: usize, install: bool) -> (String, String, &'static str) {
-    let (verb, action) = if install {
-        ("install", "Install anyway")
-    } else {
-        ("quit", "Quit anyway")
+fn loss_text(count: usize, action: LossAction) -> (String, String, &'static str) {
+    let (verb, action) = match action {
+        LossAction::Install => ("install", "Install anyway"),
+        LossAction::Quit => ("quit", "Quit anyway"),
+        LossAction::SignOut => ("sign out", "Sign out anyway"),
+        LossAction::StillSaving => {
+            return (
+                "Facet is still saving screenshots.".into(),
+                "If you sign out now, you may lose pictures and edits.".into(),
+                "Sign out anyway",
+            );
+        }
     };
     let (subject, result) = if count == 1 {
         ("A screenshot".into(), "it’s lost.")
@@ -305,16 +325,29 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::IDCANCEL;
 
     #[test]
+    fn sign_out_names_the_loss_only_if_the_session_ends() {
+        for (count, result) in [(1, "it’s lost."), (3, "they’re lost.")] {
+            let (_, text, label) = loss_text(count, LossAction::SignOut);
+            assert_eq!(text, format!("If you sign out now, {result}"));
+            assert_eq!(label, "Sign out anyway");
+        }
+        let (title, text, label) = loss_text(0, LossAction::StillSaving);
+        assert_eq!(title, "Facet is still saving screenshots.");
+        assert!(text.contains("sign out") && text.contains("may lose"));
+        assert_eq!(label, "Sign out anyway");
+    }
+
+    #[test]
     fn loss_question_counts_the_pictures_and_names_the_action() {
-        for (install, verb, action) in [
-            (false, "quit", "Quit anyway"),
-            (true, "install", "Install anyway"),
+        for (which, verb, action) in [
+            (LossAction::Quit, "quit", "Quit anyway"),
+            (LossAction::Install, "install", "Install anyway"),
         ] {
-            let (title, text, label) = loss_text(1, install);
+            let (title, text, label) = loss_text(1, which);
             assert_eq!(title, "A screenshot couldn’t be saved.");
             assert_eq!(text, format!("If you {verb} now, it’s lost."));
             assert_eq!(label, action);
-            let (title, text, label) = loss_text(3, install);
+            let (title, text, label) = loss_text(3, which);
             assert_eq!(title, "3 screenshots couldn’t be saved.");
             assert_eq!(text, format!("If you {verb} now, they’re lost."));
             assert_eq!(label, action);

@@ -1,7 +1,7 @@
-//! Hearing a copy Windows makes itself (Alt+PrtScn copies the active window): a listener for
+//! Hearing a copy Windows makes itself (PrtScn or Alt+PrtScn): a listener for
 //! clipboard updates on a window, whether the clipboard now holds a bitmap another process
 //! placed, whether it holds a picture at all, and where the active window is. Only
-//! [`elevated_window_copy`] opens the clipboard, to read a bitmap's size, never its pixels.
+//! [`elevated_copy`] opens the clipboard, to read a bitmap's size, never its pixels.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::WinError;
 use crate::frame::{extended_frame, window_rect};
-use crate::keys::foreground_is_elevated;
+use crate::keys::window_elevation;
 
 /// `CF_BITMAP`: what Windows' own PrtScn and Alt+PrtScn place.
 const CF_BITMAP: u32 = 2;
@@ -98,27 +98,52 @@ pub fn clipboard_has_foreign_bitmap() -> bool {
     pid != unsafe { GetCurrentProcessId() }
 }
 
-/// Windows' own Alt+PrtScn of an administrator window, which the keyboard hook cannot see
-/// (Windows keeps an elevated window's keys from a normal program's hook): the clipboard
-/// holds a `CF_BITMAP` with no owner (Windows' copy empties the clipboard without a window;
-/// every program's copy, snip's included, names its window), the foreground window is
-/// elevated, and the bitmap has that window's size ([`copy_fits_window`]; a plain PrtScn
-/// copies the whole screen). The window's bounds, where the toast goes, when all three
-/// hold. Cheap until the last step: two format and owner queries for any other copy, and
-/// the clipboard is opened only to read the bitmap's size.
-pub fn elevated_window_copy() -> Option<Rect> {
+/// A Windows-style bitmap copy over an administrator window. This is
+/// evidence for a notice only. Its size cannot identify the key, or even
+/// prove that Windows made the copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyKind {
+    /// Matches the active window or its visible frame.
+    Window,
+    /// Matches the entire virtual screen.
+    Screen,
+}
+
+/// The kind of copy, where to show the notice and its clipboard sequence.
+/// Read only the size of an ownerless bitmap. Ask for the virtual desktop
+/// only for a confirmed administrator window, and only if PrtScn is on.
+pub fn elevated_copy(screen: impl FnOnce() -> Option<Rect>) -> Option<(CopyKind, Rect, u32)> {
     // SAFETY: plain calls; neither needs the clipboard open.
     let ownerless =
         unsafe { IsClipboardFormatAvailable(CF_BITMAP).is_ok() && GetClipboardOwner().is_err() };
-    if !ownerless || !foreground_is_elevated() {
+    if !ownerless {
         return None;
     }
+    let sequence = clipboard_number();
     // SAFETY: plain call.
     let foreground = unsafe { GetForegroundWindow() };
+    if foreground.is_invalid() || sequence == 0 {
+        return None;
+    }
+    let elevated = window_elevation(foreground);
+    if elevated == Some(false) {
+        return None;
+    }
     let window = window_rect(foreground)?;
     let frame = extended_frame(foreground).unwrap_or(window);
     let size = clipboard_bitmap_size()?;
-    copy_fits_window(size, window, frame).then_some(window)
+    // SAFETY: plain query. Do not mix the window or owner of two copies.
+    if sequence != clipboard_number() || foreground != unsafe { GetForegroundWindow() } {
+        return None;
+    }
+    // Preserve the window fallback for an unreadable token. Only a
+    // confirmed elevated foreground gets the additional screen notice.
+    let bounds = if elevated == Some(true) {
+        screen()
+    } else {
+        None
+    };
+    copy_kind(size, window, frame, bounds).map(|kind| (kind, window, sequence))
 }
 
 /// The size of the clipboard's `CF_BITMAP`, opened for no window (a read: the owner stays
@@ -128,7 +153,13 @@ fn clipboard_bitmap_size() -> Option<(i32, i32)> {
     unsafe { OpenClipboard(None) }.ok()?;
     // SAFETY: the clipboard is open on this thread. The handle stays the clipboard's: it is
     // only asked its size, before the clipboard closes.
-    let size = unsafe { GetClipboardData(CF_BITMAP) }.ok().and_then(|h| {
+    let bitmap = unsafe {
+        GetClipboardOwner()
+            .is_err()
+            .then(|| GetClipboardData(CF_BITMAP).ok())
+            .flatten()
+    };
+    let size = bitmap.and_then(|h| {
         let mut bm = BITMAP::default();
         // SAFETY: a live bitmap while the clipboard is open; `bm` is as large as the call
         // is told.
@@ -139,7 +170,7 @@ fn clipboard_bitmap_size() -> Option<(i32, i32)> {
                 Some((&raw mut bm).cast()),
             )
         };
-        (got != 0).then_some((bm.bmWidth, bm.bmHeight.abs()))
+        (got != 0).then_some((bm.bmWidth, bm.bmHeight.saturating_abs()))
     });
     // SAFETY: opened above on this thread.
     let _ = unsafe { CloseClipboard() };
@@ -151,8 +182,27 @@ fn clipboard_bitmap_size() -> Option<(i32, i32)> {
 /// without the invisible resize borders): its size equals either, to a pixel.
 fn copy_fits_window(size: (i32, i32), window: Rect, frame: Rect) -> bool {
     [window, frame].iter().any(|r| {
-        (size.0 - (r.right - r.left)).abs() <= 1 && (size.1 - (r.bottom - r.top)).abs() <= 1
+        size.0.abs_diff(r.right.saturating_sub(r.left)) <= 1
+            && size.1.abs_diff(r.bottom.saturating_sub(r.top)) <= 1
     })
+}
+
+fn copy_kind(
+    size: (i32, i32),
+    window: Rect,
+    frame: Rect,
+    screen: Option<Rect>,
+) -> Option<CopyKind> {
+    if let Some(bounds) = screen
+        && !bounds.is_empty()
+        && u32::try_from(size.0).ok() == Some(bounds.width())
+        && u32::try_from(size.1).ok() == Some(bounds.height())
+    {
+        // If a borderless window fills the desktop either description
+        // could fit. The general screenshot notice is true in both cases.
+        return Some(CopyKind::Screen);
+    }
+    copy_fits_window(size, window, frame).then_some(CopyKind::Window)
 }
 
 /// The bounds of the foreground window (physical pixels on the virtual desktop with
@@ -188,6 +238,27 @@ mod tests {
             right,
             bottom,
         }
+    }
+
+    #[test]
+    fn a_whole_screen_copy_needs_the_exact_virtual_size_and_the_shortcut_on() {
+        let screen = rect(-1920, -180, 2560, 1440);
+        let window = rect(100, 100, 645, 437);
+        let classify = |size, bounds| copy_kind(size, window, window, bounds);
+        assert_eq!(classify((4480, 1620), Some(screen)), Some(CopyKind::Screen));
+        assert_eq!(classify((4480, 1620), None), None);
+        for size in [(2560, 1440), (4479, 1620), (4480, 1621)] {
+            assert_eq!(classify(size, Some(screen)), None);
+        }
+        assert_eq!(classify((545, 337), Some(screen)), Some(CopyKind::Window));
+        assert_eq!(
+            copy_kind((4480, 1620), screen, screen, Some(screen)),
+            Some(CopyKind::Screen)
+        );
+        assert_eq!(
+            copy_kind((4480, 1620), screen, screen, None),
+            Some(CopyKind::Window)
+        );
     }
 
     #[test]

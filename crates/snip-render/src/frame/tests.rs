@@ -25,6 +25,47 @@ fn sample(w: u32, h: u32) -> Bitmap {
     b
 }
 
+#[test]
+fn fitted_lines_contribute_at_every_phase() {
+    let frame = Frame {
+        background: Background::None,
+        shape: Shape {
+            space: 0,
+            shadow: 0,
+            corners: 0,
+            ratio: Ratio::Auto,
+        },
+    };
+    let mut b = sample(128, 48);
+    let doc = Document::new(b.size);
+    for phase in 0..8 {
+        for (i, p) in b.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let v = if i % 8 == phase { 255 } else { 0 };
+            *p = [v, v, v, 255];
+        }
+        let prep = Prepared::new(&frame, &doc, bounds(b.size), Picture::Finished(&b)).unwrap();
+        let fit = prep.preview(Size { w: 16, h: 6 }).unwrap();
+        assert_eq!(fit.pixel(5, 2), Some([32, 32, 32, 255]), "phase {phase}");
+    }
+}
+
+#[test]
+fn low_blur_preserves_detail_across_a_very_wide_wallpaper() {
+    let monitor = rect(0, 0, 65536, 98);
+    let stripes = Bitmap {
+        size: Size { w: 2, h: 1 },
+        bgra: vec![0, 0, 0, 255, 255, 255, 255, 255],
+    };
+    let image = Wallpaper::new(monitor, monitor, Position::Tile, [0; 3], Some(stripes)).unwrap();
+    let wall = Wall::new(&image, Size { w: 65535, h: 96 }, 1).unwrap();
+    let a = wall.at(512.5, 50.5)[0];
+    let b = wall.at(513.5, 50.5)[0];
+    assert!(
+        a.abs_diff(b) > 100,
+        "neighbouring stripes blurred to {a}, {b}"
+    );
+}
+
 fn wallpaper(b: Bitmap, blur: u8) -> Background {
     let area = rect(0, 0, b.size.w as i32, b.size.h as i32);
     let image = Wallpaper::new(area, area, Position::Fill, [0, 0, 0], Some(b)).unwrap();

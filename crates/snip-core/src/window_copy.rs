@@ -8,7 +8,7 @@
 //! owner in front (with whatever draws on top of it visible in the shot).
 //!
 //! When `take_window_key` is off, or when Facet leaves the key to Windows (over an
-//! administrator window or when no usable window is in front), Windows copies the active
+//! administrator window if registration fails or when no usable window is in front), Windows copies the active
 //! window and `WindowCopyWatch` shows "Window copied to clipboard" once the bitmap reaches
 //! the clipboard.
 
@@ -153,9 +153,16 @@ pub(crate) struct WindowCopyWatch {
     /// When the hook saw the key, and the active window's bounds then (where the toast
     /// goes).
     armed: Option<(Instant, Rect)>,
+    /// Multiple queued notifications may all refer to the same current bitmap.
+    last_elevated: Option<u32>,
 }
 
 impl WindowCopyWatch {
+    /// At most one notice per observed copy, even if several updates have queued.
+    pub(crate) fn first_notice(&mut self, sequence: u32) -> bool {
+        self.last_elevated.replace(sequence) != Some(sequence)
+    }
+
     /// The key went by at `seen` with the active window at `area`: armed for
     /// [`WINDOW_COPY_WAIT`] from `seen`, restarted if already armed.
     pub(crate) fn arm(&mut self, seen: Instant, area: Rect) {
@@ -201,6 +208,16 @@ mod tests {
         right: 300,
         bottom: 400,
     };
+
+    #[test]
+    fn notice_once_per_bitmap_including_quick_copies_and_wraparound() {
+        let mut watch = WindowCopyWatch::default();
+        assert!(watch.first_notice(u32::MAX));
+        assert!(!watch.first_notice(u32::MAX));
+        assert!(watch.first_notice(3));
+        assert!(watch.first_notice(7));
+        assert!(!watch.first_notice(7));
+    }
 
     #[test]
     fn the_first_bitmap_update_in_the_wait_shows_the_toast_once() {

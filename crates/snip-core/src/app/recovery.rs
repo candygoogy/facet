@@ -41,7 +41,7 @@ pub(super) struct Recoveries {
     #[cfg(test)]
     pub(super) confirm: bool,
     #[cfg(test)]
-    pub(super) questions: Vec<(usize, bool)>,
+    pub(super) questions: Vec<(usize, LossAction)>,
     #[cfg(test)]
     pub(super) card_action: Option<Box<dyn Fn(PreviewAction)>>,
     pub(super) pending: Vec<Failure>,
@@ -94,7 +94,37 @@ impl Recoveries {
     }
 }
 
+impl UnsavedRound {
+    /// The query has already returned FALSE. Wait off the window procedure,
+    /// for the reply or a single timer, whichever comes first.
+    pub(super) fn wait_for_save(&mut self, now: Instant, wake: impl FnOnce() -> bool) -> bool {
+        if let Some(deadline) = self.save_deadline {
+            return now < deadline;
+        }
+        self.save_deadline = Some(now + SESSION_END_LIMIT);
+        wake()
+    }
+}
+
 impl App {
+    pub(super) fn defer_sign_out(&mut self, mut round: UnsavedRound) {
+        if round.wait_for_save(Instant::now(), || {
+            // SAFETY: our own window on this thread. Dispatch removes this timer.
+            unsafe {
+                SetTimer(
+                    Some(self.hwnd),
+                    SAVE_QUESTION_TIMER,
+                    SESSION_END_LIMIT.as_millis() as u32,
+                    None,
+                ) != 0
+            }
+        }) {
+            self.unsaved_round = Some(round);
+        } else if !self.away() && !self.confirm_loss(LossAction::StillSaving) {
+            self.offer_cards(false);
+        }
+    }
+
     pub(super) fn away(&self) -> bool {
         self.locked == Some(true) || self.waiting.recovery.paused()
     }
@@ -133,6 +163,7 @@ impl App {
     }
 
     pub(super) fn recover_source(&mut self, source: Kept, note: PreviewNote, auto_save: bool) {
+        EndBlock::protect_until_refresh();
         let since = Instant::now();
         if self.waiting.recovery.get(source.id).is_some() {
             return;
@@ -307,8 +338,11 @@ impl App {
             return;
         }
         let file = source.saved.clone();
+        let area = source.warning_area;
         match source.picture() {
-            crate::notify::Picture::Whole(picture) => self.open_notified_editor(id, picture, file),
+            crate::notify::Picture::Whole(picture) => {
+                self.open_notified_editor(id, picture, file, area)
+            }
             crate::notify::Picture::Decode(decode) => {
                 let open = move |app: &mut App, picture| {
                     if recovery && app.waiting.recovery.get(id).is_none() {
@@ -318,7 +352,7 @@ impl App {
                     if let Some(picture) = picture
                         && !app.away()
                     {
-                        app.open_notified_editor(id, picture, file);
+                        app.open_notified_editor(id, picture, file, area);
                     }
                 };
                 if self
@@ -357,7 +391,9 @@ impl App {
         }
         self.offer_cards(true);
         let pending = &self.waiting.recovery.pending;
-        if pending.iter().any(|f| f.offer == Offer::Deferred) && !self.confirm_loss(true) {
+        if pending.iter().any(|f| f.offer == Offer::Deferred)
+            && !self.confirm_loss(LossAction::Install)
+        {
             self.waiting.recovery.cancel_update = true;
         }
     }
@@ -390,20 +426,28 @@ impl App {
             || self.waiting.recovery.pending.iter().any(|f| f.saving)
     }
 
-    pub(super) fn confirm_loss(&mut self, install: bool) -> bool {
+    pub(super) fn confirm_loss(&mut self, action: LossAction) -> bool {
         let r = &mut self.waiting.recovery;
         let count = r.pending.len();
-        if count == 0 {
+        if count == 0 && action != LossAction::StillSaving {
             return true;
         }
         #[cfg(not(test))]
-        let confirmed = snip_win::confirm_loss(count, install);
+        let confirmed = snip_win::confirm_loss(count, action);
         #[cfg(test)]
         let confirmed = {
-            r.questions.push((count, install));
+            r.questions.push((count, action));
             std::mem::take(&mut r.confirm)
         };
-        if confirmed {
+        if matches!(action, LossAction::SignOut | LossAction::StillSaving) {
+            let mut block = END_BLOCK.get();
+            if confirmed {
+                block.allow_retry(Instant::now());
+            } else {
+                block.retry_until = None;
+            }
+            END_BLOCK.set(block);
+        } else if confirmed {
             while let Some(f) = self.waiting.recovery.pending.last() {
                 self.finish_recovery(f.source.id);
             }

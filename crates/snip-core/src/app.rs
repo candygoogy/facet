@@ -97,6 +97,7 @@ use crate::idle_trim::{self, IdleTrim};
 mod explorer;
 mod recovery;
 use recovery::Offer;
+use snip_win::LossAction;
 
 use crate::notify::{
     Click, ClipNotice, Kept, KeptCaptures, Notice, Notifier, NotifierFactory, no_notifier,
@@ -251,6 +252,8 @@ const LAYOUT_SETTLE: Duration = Duration::from_secs(1);
 /// The hidden window's timer that asks for the session's notices again
 /// ([`App::watch_the_session`]).
 const SESSION_TIMER: usize = 0x5353;
+/// Wake the deferred sign-out question even when a write never returns.
+const SAVE_QUESTION_TIMER: usize = 0x5358;
 /// The hidden window's timer that reads a settings file once more that could not be read
 /// ([`App::settings_failed`]).
 const SETTINGS_TIMER: usize = 0x5354;
@@ -540,6 +543,8 @@ enum Event {
     /// A binding fired; with the moment the keyboard hook's callback saw its key, when it
     /// came through the hook ([`HookEvent::Trigger`]).
     Trigger(Trigger, Option<Instant>),
+    /// A key Windows can also deliver via an ms-screenclip link.
+    ScreenClip(Shortcut, Trigger, Instant),
     /// An instant copy with the clipboard ticket and time from key-down.
     InstantCapture(InstantRequest, Instant),
     /// A key for an overlay open without the focus, from the keyboard hook.
@@ -585,6 +590,8 @@ enum Event {
     Saved {
         capture: u64,
         outcome: SaveOutcome,
+        /// The window can be queried while the reply is queued or being handled.
+        _reply: CountedWork,
     },
     /// End a pin's wait for the PNG shared by a capture's failed save.
     PinPngFailed(PinId),
@@ -893,6 +900,7 @@ fn hook_event(e: HookEvent, sequence: impl FnOnce() -> u32) -> Event {
         HookEvent::Trigger(Trigger::FullScreenNow, seen) => instant(None, seen),
         HookEvent::Trigger(Trigger::WindowNow, seen) => instant(Some(0), seen),
         HookEvent::Trigger(t, seen) => Event::Trigger(t, Some(seen)),
+        HookEvent::ScreenClip(key, t, seen) => Event::ScreenClip(key, t, seen),
         HookEvent::Key(k) => Event::OverlayKey(k),
         HookEvent::Prefix(held) => Event::Prefix(held),
         HookEvent::WindowCopy(seen) => Event::WindowCopy(seen),
@@ -1119,6 +1127,8 @@ thread_local! {
     /// The saves under way of the App and the editors on this thread, for the hidden window's
     /// end of session.
     static SAVES: Arc<UnderWay> = Arc::default();
+    /// Only the UI thread can settle these. WM_ENDSESSION must never wait for them.
+    static SAVE_REPLIES: Arc<UnderWay> = Arc::default();
     /// Pictures still on their way to a window. An update waits for these too,
     /// but session end cannot wait for callbacks on its own thread.
     static PICTURES: Arc<UnderWay> = Arc::default();
@@ -1127,11 +1137,11 @@ thread_local! {
     /// Where the picture of the capture whose block is on the clipboard goes for its PNG
     /// ([`ClipFeed::handed`]), for the hidden window's end of session.
     static DUE_PICTURE: RefCell<std::rc::Weak<DuePicture>> = const { RefCell::new(std::rc::Weak::new()) };
-    /// How many pictures need a save question, including pending recoveries,
+    /// Unsaved pictures plus a blocker for capture work awaiting its outcome,
     /// for the hidden window's WM_QUERYENDSESSION.
     static UNSAVED_EDITORS: Cell<usize> = const { Cell::new(0) };
     /// Whether the hidden window holds the end of the session back.
-    static END_BLOCK: Cell<EndBlock> = const { Cell::new(EndBlock { reason_set: false }) };
+    static END_BLOCK: Cell<EndBlock> = Cell::default();
 }
 
 /// Window procedures can run inside another message loop, without a borrow of App.
@@ -1340,6 +1350,7 @@ pub(crate) struct CountedWork(Arc<UnderWay>);
 
 impl CountedWork {
     pub(crate) fn save() -> Self {
+        EndBlock::protect_until_refresh();
         SAVES.with(Self::start)
     }
 
@@ -1475,6 +1486,9 @@ fn png_copy_bytes(
     let bytes = match picture {
         SaveInput::Ready(pixels) => snip_output::encode::encode_png_fast(pixels, &superseded),
         SaveInput::Rows(rows) => rows.encode_png_fast(&superseded),
+        SaveInput::Framed(output) => output
+            .pixels()
+            .and_then(|b| snip_output::encode::encode_png_fast(&b, &superseded)),
     };
     if superseded() {
         return Err(snip_output::ClipError::Newer);
@@ -1518,6 +1532,7 @@ impl SaveWorker {
     fn start_with(post: impl Fn(Event) + Send + 'static) -> Option<SaveWorker> {
         let (tx, rx) = mpsc::channel::<(SaveJob, CountedWork)>();
         let under_way = SAVES.with(Arc::clone);
+        let replies = SAVE_REPLIES.with(Arc::clone);
         let thread = std::thread::Builder::new()
             .name("snip-save".into())
             .spawn(move || {
@@ -1547,7 +1562,6 @@ impl SaveWorker {
                             code: None,
                         }
                     });
-                    drop(pending);
                     log_save(job.capture, &job.target, format, &outcome, started);
                     if let (SaveTarget::Auto { folder, .. }, SaveOutcome::Saved(_), false) =
                         (&job.target, &outcome, swept)
@@ -1558,7 +1572,9 @@ impl SaveWorker {
                     post(Event::Saved {
                         capture: job.capture,
                         outcome,
+                        _reply: CountedWork::start(&replies),
                     });
+                    drop(pending);
                 }
             })
             .ok()?;
@@ -1828,6 +1844,7 @@ fn file_plan(
 
 /// What an editor opened from the corner card starts with.
 struct EditorFrom {
+    area: Option<Rect>,
     /// The card's picture: the one copied and saved, shared, not copied again.
     picture: Arc<Bitmap>,
     /// The file it was saved to, if it was.
@@ -1841,6 +1858,7 @@ struct EditorFrom {
 /// only way a PrtScn capture or a game's instant capture reaches the editor.
 fn editor_from_card(last: &LastCapture) -> EditorFrom {
     EditorFrom {
+        area: last.warning_area,
         picture: Arc::clone(&last.bitmap),
         file: last.saved.clone(),
         file_coming: last.saving && last.saved.is_none(),
@@ -2038,17 +2056,46 @@ enum EndAnswer {
     Block { set_reason: bool },
 }
 
-/// Whether Core holds the end of the session back for unsaved editor edits and so has the block's reason set.
+/// The hidden window's session block and any consent to retry.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct EndBlock {
     reason_set: bool,
+    /// The question follows a veto. Allow one prompt retry for those
+    /// same pictures, without giving up their recovery copies.
+    retry_until: Option<Instant>,
 }
 
 impl EndBlock {
-    /// WM_QUERYENDSESSION with `unsaved` editors modified and its `lparam`: a forced end
-    /// (critical) cannot be held back.
+    fn allow_retry(&mut self, now: Instant) {
+        self.retry_until = Some(now + Duration::from_secs(30));
+    }
+
+    fn cancel_retry() {
+        let mut block = END_BLOCK.get();
+        block.retry_until = None;
+        END_BLOCK.set(block);
+    }
+
+    // A modal loop can admit another query before serve_editors counts
+    // a fast editor save's queued reply or a newly failed picture.
+    fn protect_until_refresh() {
+        Self::cancel_retry();
+        UNSAVED_EDITORS.set(UNSAVED_EDITORS.get().max(1));
+    }
+
+    /// Read in handoff order. A worker acquires the reply count before
+    /// releasing its write. A queued answer must be processed even if the
+    /// user previously agreed to end the session with a stalled write.
     fn query(&mut self, unsaved: usize, lparam: isize) -> EndAnswer {
-        if unsaved == 0 || lparam & ENDSESSION_CRITICAL != 0 {
+        if lparam & ENDSESSION_CRITICAL != 0 {
+            return EndAnswer::Allow;
+        }
+        let allowed = self
+            .retry_until
+            .take()
+            .is_some_and(|until| Instant::now() < until);
+        let writing = SAVES.with(|s| s.busy());
+        if (allowed || unsaved == 0 && !writing) && !SAVE_REPLIES.with(|s| s.busy()) {
             return EndAnswer::Allow;
         }
         let set_reason = !self.reason_set;
@@ -2056,10 +2103,11 @@ impl EndBlock {
         EndAnswer::Block { set_reason }
     }
 
-    /// The editors were served and `unsaved` of them are modified: whether the reason is to
-    /// be taken back now (`ShutdownBlockReasonDestroy`).
+    /// Whether to withdraw the reason after processing the latest replies.
     fn settle(&mut self, unsaved: usize) -> bool {
-        let destroy = self.reason_set && unsaved == 0;
+        let destroy = self.reason_set
+            && (self.retry_until.is_some()
+                || unsaved == 0 && !SAVES.with(|s| s.busy()) && !SAVE_REPLIES.with(|s| s.busy()));
         if destroy {
             self.reason_set = false;
         }
@@ -2073,6 +2121,8 @@ struct UnsavedRound {
     quit: bool,
     /// The editors asked so far (their windows).
     asked: Vec<isize>,
+    /// The first veto starts one bounded grace period, even across repeated queries.
+    save_deadline: Option<Instant>,
 }
 
 /// Whether Core quits (`snip quit`) once each modified editor was asked and `unsaved` of
@@ -3205,6 +3255,7 @@ pub struct App {
     /// The `last_tool` it named when it was last read, and the one Core gave to be written
     /// since.
     tool_said: (Option<ToolName>, Option<ToolName>),
+    frame_memory: FrameMemory,
     /// The last read of the settings file failed.
     settings_failing: bool,
     /// The user was told so, until a good read.
@@ -3232,9 +3283,8 @@ pub struct App {
     /// the UI thread taking it up (the hop between the two threads), logged with the
     /// capture.
     hook_ms: Option<f64>,
-    /// When the keyboard hook last saw a key that starts something: an `ms-screenclip:`
-    /// link soon after is the same press ([`link_is_echo`]).
-    last_hook_trigger: Option<Instant>,
+    /// One time for each of Win+Shift+S, R and T. Links can arrive out of order.
+    last_hook_trigger: [Option<(Shortcut, Instant)>; 3],
     /// The keyboard hook's routing switches as Core last set them: the overlay's keys (an
     /// overlay open without the focus), and Esc only (a recording's countdown or pending game
     /// foreground acquisition).
@@ -3462,6 +3512,7 @@ impl App {
         let settings_writer = snip_settings::Writer::start(settings_path.clone(), move || {
             mb.send(Event::Call(Box::new(App::tell_not_saved)));
         });
+        let frame_memory = FrameMemory::new(baseline.as_ref().and_then(SettingsRead::frame_style));
         if let Some(reading) = baseline {
             settings_writer.observed(reading);
         }
@@ -3577,6 +3628,7 @@ impl App {
             open_with: Default::default(),
             settings_read: !settings_unreadable,
             tool_said: (last_tool, None),
+            frame_memory,
             settings_failing: false,
             unreadable_told: false,
             settings_text: Arc::default(),
@@ -3590,7 +3642,7 @@ impl App {
             settings_retries: 0,
             trigger_at: None,
             hook_ms: None,
-            last_hook_trigger: None,
+            last_hook_trigger: [None; 3],
             routing: RoutingState::default(),
             #[cfg(test)]
             routing_probe: None,
@@ -3679,8 +3731,8 @@ impl App {
         // A run without windows leaves it out: registering reports the state at once, and
         // with the PC's display off every card of a headless test would wait for it.
         if windows {
-            // SAFETY: our own window, on this thread; the GUID is a static the call only reads.
-            // Unregistered before the window is destroyed.
+            // SAFETY: our own window, on this thread. The call only reads the static GUID.
+            // We unregister the notification before destroying this window.
             match unsafe {
                 RegisterPowerSettingNotification(
                     HANDLE(app.hwnd.0),
@@ -3766,9 +3818,6 @@ impl App {
         let now = Instant::now();
         self.trigger_at = Some(now);
         self.hook_ms = hooked.map(|h| snip_capture::ms(now.saturating_duration_since(h)));
-        if hooked.is_some() {
-            self.last_hook_trigger = hooked;
-        }
         match t {
             // During a recording the key stops it (the helper turns a stop during the
             // countdown into a discard).
@@ -4326,17 +4375,39 @@ impl App {
 
     /// An `ms-screenclip:` link Windows opened in snip, at `now`: a key the
     /// keyboard hook could not see, over an administrator window. It starts what the key
-    /// would have, under the same rules (nothing while paused). A link soon after a key the
-    /// hook took is that same press, and is dropped, so one press never opens two overlays.
+    /// would have, under the same rules (nothing while paused). Ignore a Windows key link
+    /// soon after the hook took that same combination.
     fn on_link(&mut self, request: ClipRequest, now: Instant) {
         if self.paused {
             return;
         }
-        if link_is_echo(self.last_hook_trigger, now) {
+        if self
+            .last_hook_trigger
+            .iter()
+            .flatten()
+            .any(|&(key, seen)| request.shortcut == Some(key) && link_is_echo(Some(seen), now))
+        {
             info!(?request.kind, "link: the keyboard hook already took this press");
             return;
         }
         info!(?request.kind, "link: a key the keyboard hook could not see");
+        if let Some(key) = request.shortcut
+            && let Some(&(_, trigger)) = self.keys.hooked.iter().find(|(k, _)| *k == key)
+        {
+            // A Windows key can have been reassigned to a different tool.
+            // Any program can also send this link. Never expose clipboard
+            // contents or take an instant picture on its authority.
+            match trigger {
+                Trigger::Screenshot
+                | Trigger::Record
+                | Trigger::TextExtractor
+                | Trigger::ColorPicker => self.on_trigger(trigger),
+                Trigger::PinClipboard | Trigger::WindowNow | Trigger::FullScreenNow => {
+                    info!("link: this shortcut needs a direct key press")
+                }
+            }
+            return;
+        }
         match request.kind {
             ClipKind::Screenshot if request.mode.is_none() && request.delay_seconds == 0 => {
                 self.on_trigger(Trigger::Screenshot);
@@ -4830,7 +4901,12 @@ impl App {
             Some(Show::NotifyFailure(id)) => self.notify_failure(id),
             Some(Show::Failure(id)) => self.show_failure(id),
             Some(Show::SaveWarning(id, area)) => {
-                let line = crate::editor_window::SAVE_FAILED;
+                let line = match self.waiting.recovery.get(id).map(|f| &f.note) {
+                    Some(PreviewNote::SaveFailed { kind, .. }) => {
+                        crate::editor_window::save_failed_text(*kind)
+                    }
+                    _ => crate::editor_window::SAVE_FAILED,
+                };
                 let says = ToastSays::Say(snip_render::ToastKind::Problem, line);
                 let shown = self.try_toast(area, says);
                 let state = if shown {
@@ -4979,6 +5055,8 @@ impl App {
     /// Hands the keys back, finishes the saves under way and renders the clipboard's delayed
     /// formats. Windows settings stay as they are. Runs once; dropping the App runs it too.
     pub fn shutdown(&mut self) {
+        // Give every shortcut back before waiting for a recording or a save.
+        self.keys = Keys::default();
         self.mailbox.watch.stop();
         // A recording under way is finished and kept (at most a few seconds' wait).
         self.recorder.finish_for_quit();
@@ -4994,7 +5072,7 @@ impl App {
         self.pin_flattens.clear();
         self.pins.drop_all();
         // A tool chosen in the last moments is not lost.
-        if self.tool_due.is_some() {
+        if self.tool_due.is_some() || self.frame_memory.dirty {
             self.stop_tool_timer();
             self.write_last_tool();
         }
@@ -5021,7 +5099,6 @@ impl App {
         self.toast_slot.borrow_mut().take();
         self.card_slot.borrow_mut().take();
         self.tray_menu_slot.borrow_mut().take();
-        self.keys = Keys::default();
         self.drop_warm(DropReason::Unused);
         self.watcher = None;
         self.tray = None;
@@ -5071,6 +5148,13 @@ impl App {
             crate::record_flow::sweep_temporary_soon(&self.data_dir);
         } else if ours && msg.message == WM_TIMER && msg.wParam.0 == SESSION_TIMER {
             self.watch_the_session();
+        } else if ours && msg.message == WM_TIMER && msg.wParam.0 == SAVE_QUESTION_TIMER {
+            // SAFETY: our own window and timer. The drain after dispatch advances the round.
+            let _ = unsafe { KillTimer(Some(self.hwnd), SAVE_QUESTION_TIMER) };
+            // Even an early tick must end the wait once its only wake is gone.
+            if let Some(round) = &mut self.unsaved_round {
+                round.save_deadline = Some(Instant::now());
+            }
         } else if ours && msg.message == WM_TIMER && msg.wParam.0 == SETTINGS_TIMER {
             self.on_settings_timer();
         } else if !wake {
@@ -5376,6 +5460,10 @@ impl App {
             return;
         }
         self.tool_due = Some(last);
+        self.restart_tool_timer();
+    }
+
+    fn restart_tool_timer(&self) {
         // SAFETY: our own window, on this thread; no callback, so WM_TIMER is posted to it.
         // Setting it again restarts it. If it fails, the tool is written as Core ends.
         unsafe {
@@ -5408,6 +5496,12 @@ impl App {
 
     /// Writes the tool last chosen into the settings file (`last_tool`) if it changed.
     fn write_last_tool(&mut self) {
+        if let Some(edit) = self.frame_memory.take_edit() {
+            // Frame is kept outside Settings. The atomic writer compares the
+            // entire parsed table with the requested edit before publishing.
+            self.settings_writer.write(edit, |_| true);
+            self.settings_write_gen.fetch_add(1, Ordering::AcqRel);
+        }
         let last = self.tools.last_name();
         if last == self.settings.screenshots.last_tool {
             return;
@@ -5460,6 +5554,7 @@ impl App {
         self.mailbox.watch.working(Work::PICTURE);
         let options = EditorOptions {
             show: self.overlay.is_some(),
+            frame_style: self.frame_memory.style,
             source,
             auto_copy: self.settings.screenshots.auto_copy_edits,
             near,
@@ -5554,6 +5649,11 @@ impl App {
             .collect();
         for (i, r) in requests {
             match r {
+                EditorRequest::FrameStyle(style) => {
+                    if self.frame_memory.choose(style) {
+                        self.restart_tool_timer();
+                    }
+                }
                 EditorRequest::CaptureSaving(id) => self.new_attempt(id),
                 EditorRequest::CaptureResolved(id, at, path) => self.resolve_capture(id, at, path),
                 EditorRequest::Pin => self.pin_from_editor(i),
@@ -5588,7 +5688,8 @@ impl App {
         // A recovery can outlive its editor or have no editor at all.
         // Count a capture just once if the editor also has unsaved edits.
         let recovery = &self.waiting.recovery;
-        let unsaved = recovery.pending.len()
+        let unsaved = usize::from(self.capture_writes_pending())
+            + recovery.pending.len()
             + self
                 .editors
                 .iter()
@@ -5599,12 +5700,18 @@ impl App {
                 .count();
         UNSAVED_EDITORS.set(unsaved);
         let mut block = END_BLOCK.get();
+        if block.retry_until.is_some()
+            && !SAVES.with(|s| s.busy())
+            && (unsaved == 0 || self.unsaved_editors() != 0)
+        {
+            block.retry_until = None;
+        }
         if block.settle(unsaved) {
             // SAFETY: Core's own window, on its thread.
             if let Err(e) = unsafe { ShutdownBlockReasonDestroy(self.hwnd) } {
                 warn!("session end: cannot take the block's reason back: {e}");
             }
-            info!("session end: no unsaved edits left");
+            info!("session end: released the block");
         }
         END_BLOCK.set(block);
     }
@@ -5672,6 +5779,7 @@ impl App {
                 self.unsaved_round = Some(UnsavedRound {
                     quit,
                     asked: Vec::new(),
+                    save_deadline: None,
                 });
             }
         }
@@ -5693,6 +5801,12 @@ impl App {
             let kept = crate::editor_window::KEPT.get();
             if kept.cancelled || (round.quit && kept.save_failed) {
                 info!(quit = round.quit, ?kept, "editors asked: cancelled");
+                return;
+            }
+            // Asking an editor to close can join its writer. Never do that
+            // during sign-out while the disk may still be busy.
+            if !round.quit && (self.capture_writes_pending() || SAVES.with(|s| s.busy())) {
+                self.defer_sign_out(round);
                 return;
             }
             if self.editors.iter().any(|e| e.is_open() && e.asking()) {
@@ -5743,7 +5857,11 @@ impl App {
             || (!self.waiting.recovery.pending.is_empty() && self.away())
         {
             self.unsaved_round = Some(round);
-        } else if !self.confirm_loss(false) {
+        } else if !self.confirm_loss(if round.quit {
+            LossAction::Quit
+        } else {
+            LossAction::SignOut
+        }) {
             self.offer_cards(false);
         } else if round.quit {
             self.finish_quit(false);
@@ -5756,6 +5874,8 @@ impl App {
         self.mailbox.watch.stop();
         self.update_quit = update;
         self.quit = true;
+        // All questions are resolved. Cancel never gets here.
+        self.keys = Keys::default();
         // SAFETY: plain call; it ends this thread's message loop.
         unsafe { PostQuitMessage(0) };
     }
@@ -5815,6 +5935,16 @@ impl App {
     fn handle_event(&mut self, event: Event) {
         match event {
             Event::Trigger(t, hooked) => self.on_trigger_from(t, hooked),
+            Event::ScreenClip(key, t, seen) => {
+                if let Some(slot) = self
+                    .last_hook_trigger
+                    .iter_mut()
+                    .find(|slot| slot.is_none_or(|(last, _)| last == key))
+                {
+                    *slot = Some((key, seen));
+                }
+                self.on_trigger_from(t, Some(seen));
+            }
             // Esc during the countdown throws the recording away (the hook routes the keys
             // while it runs).
             Event::OverlayKey(key)
@@ -5851,6 +5981,7 @@ impl App {
                 ) {
                     self.waiting.recovery.pause(reason);
                     self.waiting.interrupt_warning();
+                    self.defer_quit_clip();
                 }
                 if self.waiting.recovery.card_open() {
                     self.preview = Preview::rest(self.take_preview());
@@ -5940,7 +6071,11 @@ impl App {
                 self.hook_ms = None;
                 self.capture(Start::Overlay(mode));
             }
-            Event::Saved { capture, outcome } => self.on_saved(capture, outcome),
+            Event::Saved {
+                capture,
+                outcome,
+                _reply,
+            } => self.on_saved(capture, outcome),
             Event::PinPngFailed(pin) => self.pin_png_failed(pin),
             Event::Preview {
                 capture,
@@ -6219,6 +6354,7 @@ impl App {
         }
         info!(?locked, "session");
         if locked == Some(true) {
+            self.defer_quit_clip();
             self.waiting.interrupt_warning();
         }
         if locked == Some(true) && self.waiting.recovery.card_open() {
@@ -6527,6 +6663,19 @@ impl App {
         }
     }
 
+    /// A frame can still complete while Windows locks or turns the display
+    /// off. Take the acknowledgement back before letting the card go.
+    fn defer_quit_clip(&mut self) {
+        if let Some((id, _)) = &self.clip_card
+            && let Some(identity) = self.offer_identity(*id)
+            && let Some((_, path)) = self.clips.iter().find(|(i, _)| i == id)
+            && let Some(shown) = self.preview.as_ref().and_then(Preview::take_unseen)
+        {
+            self.quit_clip = Some((path.clone(), identity, shown));
+            self.preview = Preview::rest(self.take_preview());
+        }
+    }
+
     /// The previous Core could neither review the clip nor copy it. Use
     /// the corner card itself, even with error previews turned off. There
     /// is no clipboard action until the user asks for one.
@@ -6680,15 +6829,27 @@ impl App {
     /// mailbox; tests call it): Open plays the clip, Folder shows it in Explorer, Copy puts
     /// its file on the clipboard, as the notification's buttons do.
     pub fn on_clip_card(&mut self, id: u64, action: PreviewAction) {
+        let current = self
+            .clip_card
+            .as_ref()
+            .is_some_and(|(active, _)| *active == id);
+        if current
+            && matches!(
+                action,
+                PreviewAction::Open
+                    | PreviewAction::Copy
+                    | PreviewAction::Folder
+                    | PreviewAction::Share
+            )
+            && let Some(seen) = self.preview.as_ref().and_then(Preview::take_unseen)
+        {
+            let _ = seen.send(());
+        }
         if action == PreviewAction::Share {
             self.begin_card_share(id, true);
             return;
         }
-        if self
-            .clip_card
-            .as_ref()
-            .is_some_and(|(shown, _)| *shown == id)
-        {
+        if current {
             self.clip_card = None;
             // A click: the card plays its leave and lets its window go by itself.
             if !self.preview.as_ref().is_some_and(Preview::is_open) {
@@ -8162,7 +8323,7 @@ impl App {
         if ask_where {
             let suggested = file_name(Kind::Screenshot, local_now(), extension(format));
             if let Some((path, format)) = self.choose_save_path(&suggested) {
-                self.queue_save(id, SaveTarget::Exact(Replacement::new(path)), format);
+                self.queue_save(id, SaveTarget::Exact(Replacement::checked(path)), format);
             }
         }
         self.show_preview();
@@ -8426,6 +8587,7 @@ impl App {
 
     /// Hands `job` to the saving thread, started for the first one. Whether it took it.
     fn send_save(&mut self, job: SaveJob) -> bool {
+        EndBlock::cancel_retry();
         SaveWorker::send(&mut self.saver, job, || {
             SaveWorker::start(self.mailbox.clone())
         })
@@ -8464,6 +8626,7 @@ impl App {
     }
 
     fn on_saved(&mut self, capture: u64, outcome: SaveOutcome) {
+        EndBlock::cancel_retry();
         if let Some(f) = self.waiting.recovery.get_mut(capture).filter(|f| f.saving) {
             f.saving = false;
             match outcome {
@@ -8808,7 +8971,13 @@ impl App {
 
     /// Opens an editor on a notification's `picture` (saved as `file` if it was), near the
     /// notification: Windows shows those on the primary monitor.
-    fn open_notified_editor(&mut self, id: u64, picture: Arc<Bitmap>, file: Option<PathBuf>) {
+    fn open_notified_editor(
+        &mut self,
+        id: u64,
+        picture: Arc<Bitmap>,
+        file: Option<PathBuf>,
+        area: Option<Rect>,
+    ) {
         if let Some(editor) = self.editors.iter().find(|e| e.capture_id() == Some(id)) {
             editor.show_capture();
             return;
@@ -8817,6 +8986,7 @@ impl App {
         match self.open_editor(picture, file, None) {
             Ok(()) => {
                 if let Some(e) = self.editors.last() {
+                    e.frame_capture_area(area);
                     e.track_capture(id);
                 }
             }
@@ -8867,7 +9037,6 @@ impl App {
         let now = Instant::now();
         self.trigger_at = Some(now);
         self.hook_ms = Some(snip_capture::ms(now.saturating_duration_since(seen)));
-        self.last_hook_trigger = Some(seen);
         if self.paused {
             self.ignored_trigger(request.trigger(), "paused");
             self.drop_warm(DropReason::Unused);
@@ -8911,9 +9080,8 @@ impl App {
 
     /// The clipboard changed. While an Alt+PrtScn the hook saw waits, the toast if it now
     /// holds a bitmap another program placed (only the formats and the owner are asked).
-    /// Otherwise the toast if it is Windows' own Alt+PrtScn of an administrator window,
-    /// whose key the hook cannot see ([`snip_win::elevated_window_copy`]: two cheap queries
-    /// for any other copy).
+    /// Otherwise, over an administrator window, acknowledge Windows' own copy.
+    /// Its size alone can never justify another capture, an overlay or a save.
     fn on_clipboard_changed(&mut self) {
         if !self.clipboard_listening || self.overlay.is_none() {
             return;
@@ -8931,9 +9099,34 @@ impl App {
                 return;
             }
         }
-        if let Some(area) = snip_win::elevated_window_copy() {
-            self.note_window_copy_hidden();
-            self.show_window_copy_toast(area, None);
+        let Some((kind, area, sequence)) = snip_win::elevated_copy(|| {
+            if self.settings.shortcuts.take_print_screen
+                && !self.delay_pending()
+                && !self.routing.escape
+                && !self.routing.keys
+            {
+                self.overlay.as_ref().map(|o| o.layout().virtual_bounds())
+            } else {
+                None
+            }
+        }) else {
+            return;
+        };
+        if !self.window_copy.first_notice(sequence) {
+            return;
+        }
+        match kind {
+            snip_win::CopyKind::Window => {
+                self.note_window_copy_hidden();
+                self.show_window_copy_toast(area, None);
+            }
+            snip_win::CopyKind::Screen => {
+                self.show_toast(area, ToastSays::Copied);
+                info!(
+                    shown = self.toast.is_some(),
+                    "prtscn: administrator screen copy notice"
+                );
+            }
         }
     }
 
@@ -8953,7 +9146,7 @@ impl App {
         );
     }
 
-    /// Listens to the clipboard while the Alt+PrtScn toast can show: `copied_toast` on, not
+    /// Listens to the clipboard while copy notices can show: `copied_toast` on, not
     /// paused, keys in use and first run done (the hook's keys stand then). Each copy then
     /// wakes Core for two format queries, so an administrator window's copy, whose key the
     /// hook cannot see, is heard too. Call after anything that changes those.
@@ -9014,9 +9207,11 @@ impl App {
             PreviewAction::Open => {
                 let Some(from) = from else { return };
                 if from.file_coming || self.kept.get(capture).is_some() {
-                    self.open_notified_editor(capture, from.picture, from.file);
+                    self.open_notified_editor(capture, from.picture, from.file, from.area);
                 } else if let Err(e) = self.open_editor(from.picture, from.file, None) {
                     warn!("preview: cannot open the editor: {e}");
+                } else if let Some(e) = self.editors.last() {
+                    e.frame_capture_area(from.area);
                 }
             }
             PreviewAction::SaveElsewhere => {
@@ -9039,7 +9234,11 @@ impl App {
         let Some((path, format)) = self.choose_save_path(&suggested) else {
             return;
         };
-        self.queue_save(capture, SaveTarget::Exact(Replacement::new(path)), format);
+        self.queue_save(
+            capture,
+            SaveTarget::Exact(Replacement::checked(path)),
+            format,
+        );
     }
 
     fn choose_save_path(&self, suggested: &str) -> Option<(PathBuf, ImageFormat)> {
@@ -9728,7 +9927,7 @@ impl App {
         let sent = self.send_save(SaveJob {
             capture,
             picture: SavePicture::Pin(png, format),
-            target: SaveTarget::Exact(Replacement::new(path)),
+            target: SaveTarget::Exact(Replacement::checked(path)),
             pin: None,
         });
         if !sent {
@@ -9754,12 +9953,12 @@ impl App {
                 info!("pin: saved");
                 self.resolve_capture(source.id, Instant::now(), Some(path));
             }
-            SaveOutcome::NeedsOtherFolder { .. } if source.saved.is_some() => {
+            SaveOutcome::NeedsOtherFolder { kind, .. } if source.saved.is_some() => {
                 self.show_toast(
                     source.warning_area.unwrap_or_default(),
                     ToastSays::Say(
                         snip_render::ToastKind::Problem,
-                        crate::editor_window::SAVE_FAILED,
+                        crate::editor_window::save_failed_text(kind),
                     ),
                 );
             }
@@ -9980,6 +10179,70 @@ impl App {
         self.encode_pin_png(id, Arc::new(bitmap));
     }
 
+    /// The pin texture and its eventual drag-out PNG share the final bitmap.
+    fn show_framed_pin(
+        &mut self,
+        editor: PinEditor,
+        shown: Rect,
+        fitted: bool,
+        pixels: Option<Arc<Bitmap>>,
+    ) {
+        let Some(pixels) = pixels else {
+            self.editor_pin_failed(editor, &"cannot compose frame");
+            return;
+        };
+        let centre = Point {
+            x: (shown.left + shown.right) / 2,
+            y: (shown.top + shown.bottom) / 2,
+        };
+        if fitted {
+            self.on_large_editor_pin(editor, Arc::unwrap_or_clone(pixels), centre);
+            return;
+        }
+        if !self.settings.screenshots.pins {
+            self.editor_pin_failed(editor, &"pins were turned off meanwhile");
+            return;
+        }
+        let Some(renderer) = self.renderer.clone() else {
+            return;
+        };
+        let size = pixels.size;
+        let region = Region::Rect(Rect {
+            left: 0,
+            top: 0,
+            right: size.w as i32,
+            bottom: size.h as i32,
+        });
+        let at = Point {
+            x: centre.x - size.w as i32 / 2,
+            y: centre.y - size.h as i32 / 2,
+        };
+        let placed = renderer.image_of(&pixels).and_then(|image| {
+            self.pins.pin_at(
+                &renderer,
+                &[(&image, Point { x: 0, y: 0 })],
+                None,
+                &region,
+                at,
+                Some(shown),
+            )
+        });
+        let id = match placed {
+            Ok(id) => id,
+            Err(e) => {
+                self.editor_pin_failed(editor, &e);
+                return;
+            }
+        };
+        self.pins.set_opened_picture(id, true);
+        if self.settings.screenshots.copied_toast
+            && let Some(e) = self.editors.iter().find(|e| e.hwnd() == editor.hwnd)
+        {
+            e.say_pinned();
+        }
+        self.encode_pin_png(id, pixels);
+    }
+
     /// "Pin to screen" in editor `i` (its More menu, Ctrl+T): its picture as it is now,
     /// drawing and crop in, pinned at 100 % centred where the editor shows it, growing out
     /// of the editor's view; the editor stays. The PNG follows from a read-back.
@@ -9997,6 +10260,22 @@ impl App {
             hwnd: window.hwnd(),
             opened_picture: src.opened_picture,
         };
+        if let Some(input) = src.framed {
+            let Some(layout) = src.drawing.frame_layout() else {
+                return;
+            };
+            let size = layout.size();
+            let fitted = size.w.max(size.h) > MAX_BITMAP_SIDE;
+            let shown = src.shown;
+            if let Err(e) = self.spawn_picture(
+                "frame-pin",
+                move || framed_pin_pixels(input, fitted),
+                move |app, pixels| app.show_framed_pin(editor, shown, fitted, pixels),
+            ) {
+                self.editor_pin_failed(editor, &e);
+            }
+            return;
+        }
         let size = src.part.size();
         if size.w > MAX_BITMAP_SIDE || size.h > MAX_BITMAP_SIDE {
             self.pin_large_from_editor(editor, src, &renderer);
@@ -10359,6 +10638,7 @@ impl App {
             // Chosen while the file could not be written.
             self.write_paused();
         }
+        self.frame_memory.observe(reading.frame_style());
         let said = reading.last_tool();
         let (before, wrote) = std::mem::replace(&mut self.tool_said, (said, None));
         let edited = said.is_some() && said != before && said != wrote;
@@ -10368,6 +10648,9 @@ impl App {
             // Edited in the file: an older choice still to be written is not.
             self.tools.set_last(tool);
             self.stop_tool_timer();
+            if self.frame_memory.dirty {
+                self.restart_tool_timer();
+            }
             self.remember(|s| s.screenshots.last_tool = tool);
         }
         self.apply(new);
@@ -10805,6 +11088,11 @@ impl App {
             self.settings.screenshots.pins,
         );
         if hooked != self.keys.hooked {
+            // Release extras moving to the hook before its thread tries to
+            // register them for an administrator window already in front.
+            self.keys
+                .hotkeys
+                .retain(|h| registered.contains(&(h.shortcut, h.trigger)));
             self.install_hook(hooked);
             // A new hook starts with routing off (Esc-only too): set it again if an overlay
             // or a countdown needs it.
@@ -10907,6 +11195,15 @@ fn offer_video(overlay: &mut Overlay, settings: &Settings, start: Start) {
 
 /// Direct2D's largest bitmap side on feature level 10 and up.
 const MAX_BITMAP_SIDE: u32 = 16_384;
+
+pub(crate) fn framed_pin_pixels(input: SaveInput, fitted: bool) -> Option<Arc<Bitmap>> {
+    match input {
+        SaveInput::Framed(plan) => plan.pin(MAX_BITMAP_SIDE),
+        SaveInput::Ready(pixels) if fitted => Some(Arc::new(fit_bitmap_side_of(&pixels))),
+        SaveInput::Ready(pixels) => Some(pixels),
+        SaveInput::Rows(_) => None,
+    }
+}
 
 /// `b`, scaled down to fit [`MAX_BITMAP_SIDE`] each way (keeping its shape) when it is
 /// larger, so the graphics card can hold it: a clipboard picture may be any size. Slow on
@@ -11039,6 +11336,9 @@ fn key_bindings(
     ] {
         match k {
             Some(k) if k.key == snip_settings::Key::PrintScreen => hooked.push((k, t)),
+            // Over an administrator window a permanent registration would
+            // otherwise pre-empt the earlier binding on the keyboard thread.
+            Some(k) if hooked.iter().any(|(s, _)| *s == k) => {}
             Some(k) => registered.push((k, t)),
             None => {}
         }
@@ -11169,6 +11469,82 @@ const SETTINGS_STAY: &str =
 /// What the user is told when it did not take a choice.
 const SETTINGS_NOT_SAVED: &str =
     "Facet can\u{2019}t save to settings.toml, so your last choice isn\u{2019}t kept";
+
+/// Last accepted style, independent of whether any editor currently uses it.
+/// A delayed echo of our own write cannot overwrite a more recent gesture.
+struct FrameMemory {
+    style: snip_settings::frame::Style,
+    observed: Option<snip_settings::frame::Style>,
+    written: Option<snip_settings::frame::Style>,
+    dirty: bool,
+}
+
+impl FrameMemory {
+    fn new(observed: Option<snip_settings::frame::Style>) -> Self {
+        Self {
+            style: observed.unwrap_or_default(),
+            observed,
+            written: None,
+            dirty: false,
+        }
+    }
+
+    fn choose(&mut self, style: snip_settings::frame::Style) -> bool {
+        if style == self.style {
+            return false;
+        }
+        self.style = style;
+        self.dirty = true;
+        true
+    }
+
+    fn take_edit(&mut self) -> Option<snip_settings::Edit> {
+        if !self.dirty {
+            return None;
+        }
+        let edit = self.style.edit()?;
+        self.written = Some(self.style);
+        self.dirty = false;
+        Some(edit)
+    }
+
+    fn observe(&mut self, said: Option<snip_settings::frame::Style>) {
+        if let Some(style) = said {
+            if Some(style) == self.written {
+                self.written = None;
+            } else if self.observed != said {
+                *self = Self::new(said);
+            }
+            self.observed = said;
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn frame_memory_coalesces_edits_and_respects_a_new_file_choice() {
+    use snip_settings::frame::{Look, Style};
+    let mut m = FrameMemory::new(None);
+    let mut style = Style {
+        look: Look::Wallpaper,
+        ..Style::default()
+    };
+    assert!(m.take_edit().is_none());
+    assert!(m.choose(style));
+    assert!(m.take_edit().is_some());
+    let echo = style;
+    style.blur = 7;
+    assert!(m.choose(style));
+    m.observe(Some(echo));
+    m.observe(None);
+    assert_eq!(m.style, style);
+    assert!(m.take_edit().is_some());
+    style.blur = 3;
+    assert!(m.choose(style));
+    m.observe(Some(Style::default()));
+    assert_eq!(m.style, Style::default());
+    assert!(m.take_edit().is_none());
+}
 
 /// What [`settings_at_start`] found.
 struct AtStart {
@@ -11614,7 +11990,7 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             END_BLOCK.set(block);
             match answer {
                 EndAnswer::Allow => {
-                    if unsaved > 0 {
+                    if unsaved > 0 && lp.0 & ENDSESSION_CRITICAL != 0 {
                         warn!(unsaved, "session end: forced, unsaved edits are lost");
                     }
                     LRESULT(1)
@@ -11628,7 +12004,7 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                             warn!("session end: cannot set the block's reason: {e}");
                         }
                     }
-                    info!(unsaved, "session end: held back for unsaved edits");
+                    info!(unsaved, "session end: held back for unsaved screenshots");
                     MAILBOX.with(|cell| {
                         if let Ok(slot) = cell.try_borrow()
                             && let Some(mailbox) = slot.as_ref()
@@ -11641,6 +12017,7 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
         }
         WM_ENDSESSION => {
+            EndBlock::cancel_retry();
             if wp.0 != 0 {
                 with_window_watch(Watch::stop);
                 let started = Instant::now();
@@ -11746,6 +12123,7 @@ fn log_rejected_notification(args: &str) {
 
 #[cfg(test)]
 mod tests {
+    mod administrator_keys;
     mod recovery;
 
     use super::*;
@@ -16695,11 +17073,15 @@ mod tests {
         let mut app = headless_app(&dir);
         let link = ClipRequest {
             kind: ClipKind::Screenshot,
+            shortcut: Some(snip_settings::Shortcuts::default().screenshot),
             mode: None,
             delay_seconds: 0,
         };
         let pressed = Instant::now();
-        app.on_trigger_from(Trigger::Screenshot, Some(pressed));
+        app.handle_event(hook_event(
+            HookEvent::ScreenClip(link.shortcut.unwrap(), Trigger::Screenshot, pressed),
+            || panic!(),
+        ));
         app.on_link(link, pressed + Duration::from_millis(150));
         assert_eq!(app.captures_started(), 1);
         app.on_link(link, pressed + crate::command::LINK_ECHO);
@@ -17058,12 +17440,14 @@ mod tests {
                     kind: SaveFailure::Other,
                     ..
                 },
+                ..
             })
         ));
         assert_eq!(std::fs::read(&old).unwrap(), b"before");
         let Event::Saved {
             capture: 2,
             outcome,
+            ..
         } = events.try_recv().unwrap()
         else {
             panic!("missing second result");
@@ -17109,6 +17493,7 @@ mod tests {
         let Event::Saved {
             capture: 3,
             outcome,
+            ..
         } = events.try_recv().unwrap()
         else {
             panic!("missing result");
@@ -17174,6 +17559,7 @@ mod tests {
             let Event::Saved {
                 capture: 1,
                 outcome,
+                ..
             } = events.try_recv().unwrap()
             else {
                 panic!("missing save")
@@ -17514,6 +17900,7 @@ mod tests {
         let wait = Duration::from_secs(5);
         let link = Command::Link(ClipRequest {
             kind: ClipKind::Recording,
+            shortcut: Some(snip_settings::Shortcuts::default().record),
             mode: None,
             delay_seconds: 0,
         });
@@ -17557,6 +17944,7 @@ enabled = false
         let mut app = headless_app(&dir);
         let link = ClipRequest {
             kind: ClipKind::Recording,
+            shortcut: Some(snip_settings::Shortcuts::default().record),
             mode: None,
             delay_seconds: 0,
         };
@@ -18045,6 +18433,202 @@ enabled = false
     #[test]
     fn a_late_save_failure_offers_the_first_picture_after_a_second_copy() {
         recover_after_second_copy(false);
+    }
+
+    #[test]
+    fn save_as_callers_never_replace_a_late_arrival_at_a_free_name() {
+        // 1. Quick markup Save as: refuses late arrival, enters recovery with a clear reason,
+        // lets the user pick another name, and still replaces a file confirmed as existing.
+        {
+            let mut p = SaveProbe::new();
+            let chosen = p.dir.join("quick-markup.png");
+            p.app.test_save_elsewhere = Some(chosen.clone());
+            p.start_copy(1, CaptureOutput::SaveAs);
+            let job = p.jobs.try_recv().unwrap().0;
+            std::fs::write(&chosen, b"other quick").unwrap();
+            let outcome = save(job.picture, &job.target, job.pin, |_, _, _| unreachable!());
+            assert!(
+                matches!(
+                    outcome,
+                    SaveOutcome::NeedsOtherFolder {
+                        kind: SaveFailure::AlreadyExists,
+                        stage: snip_output::SaveStage::Replace,
+                        ..
+                    }
+                ),
+                "quick markup Save as must not replace a late arrival: {outcome:?}"
+            );
+            assert_eq!(std::fs::read(&chosen).unwrap(), b"other quick");
+            p.app.on_saved(job.capture, outcome);
+            p.app.show_waiting();
+            p.app.show_waiting();
+            let notice = p.notices.try_recv().unwrap();
+            assert!(matches!(
+                notice.note,
+                PreviewNote::SaveFailed {
+                    kind: SaveFailure::AlreadyExists,
+                    ..
+                }
+            ));
+            assert!(p.app.has_unsaved_picture());
+            let other = p.dir.join("quick-other.png");
+            p.app.test_save_elsewhere = Some(other.clone());
+            p.app.on_preview(1, PreviewAction::SaveElsewhere);
+            let retry = p.jobs.try_recv().unwrap().0;
+            let retry_out = save(
+                retry.picture,
+                &retry.target,
+                retry.pin,
+                |_, _, _| unreachable!(),
+            );
+            assert_eq!(retry_out, SaveOutcome::Saved(other.clone()));
+            p.app.on_saved(retry.capture, retry_out);
+            assert!(!p.app.has_unsaved_picture());
+            assert_eq!(std::fs::read(&chosen).unwrap(), b"other quick");
+            // Confirmed overwrite of an existing file still replaces.
+            p.app.test_save_elsewhere = Some(chosen.clone());
+            p.start_copy(2, CaptureOutput::SaveAs);
+            let overwrite = p.jobs.try_recv().unwrap().0;
+            let over_out = save(
+                overwrite.picture,
+                &overwrite.target,
+                overwrite.pin,
+                |_, _, _| unreachable!(),
+            );
+            assert_eq!(over_out, SaveOutcome::Saved(chosen.clone()));
+            assert_ne!(std::fs::read(&chosen).unwrap(), b"other quick");
+        }
+        // 2. Preview card "Save elsewhere": refuses late arrival, keeps recovery alive, and
+        // still replaces a confirmed existing file.
+        {
+            let mut p = SaveProbe::new();
+            let _first = p.copy(1);
+            p.app.on_saved(1, disk_full());
+            p.app.show_waiting();
+            let _ = p.notices.try_recv();
+            let chosen = p.dir.join("elsewhere-free.png");
+            p.app.test_save_elsewhere = Some(chosen.clone());
+            p.app.save_elsewhere(1);
+            let job = p.jobs.try_recv().unwrap().0;
+            std::fs::write(&chosen, b"other preview").unwrap();
+            let outcome = save(job.picture, &job.target, job.pin, |_, _, _| unreachable!());
+            assert!(
+                matches!(
+                    outcome,
+                    SaveOutcome::NeedsOtherFolder {
+                        kind: SaveFailure::AlreadyExists,
+                        stage: snip_output::SaveStage::Replace,
+                        ..
+                    }
+                ),
+                "preview Save elsewhere must not replace a late arrival: {outcome:?}"
+            );
+            assert_eq!(std::fs::read(&chosen).unwrap(), b"other preview");
+            p.app.on_saved(job.capture, outcome);
+            assert!(p.app.has_unsaved_picture());
+            assert!(matches!(
+                p.app.waiting.recovery.get(1).map(|f| &f.note),
+                Some(PreviewNote::SaveFailed {
+                    kind: SaveFailure::AlreadyExists,
+                    ..
+                })
+            ));
+            // Confirmed overwrite via Save elsewhere still replaces.
+            p.app.test_save_elsewhere = Some(chosen.clone());
+            p.app.save_elsewhere(1);
+            let overwrite = p.jobs.try_recv().unwrap().0;
+            let over_out = save(
+                overwrite.picture,
+                &overwrite.target,
+                overwrite.pin,
+                |_, _, _| unreachable!(),
+            );
+            assert_eq!(over_out, SaveOutcome::Saved(chosen.clone()));
+            assert_ne!(std::fs::read(&chosen).unwrap(), b"other preview");
+        }
+        // 3. Pin "Save as": refuses late arrival, recovers unsaved pin with clear reason,
+        // shows SAVE_EXISTS toast for an already-saved pin, and replaces confirmed file.
+        {
+            let mut p = SaveProbe::new();
+            let chosen = p.dir.join("pin-free.png");
+            let png = Arc::new(snip_output::encode_png(&filled(8, 8, [10, 20, 30, 255])));
+            p.app.save_pin_to(
+                PinId(1),
+                Arc::clone(&png),
+                chosen.clone(),
+                ImageFormat::Png,
+                Rect::default(),
+            );
+            let job = p.jobs.try_recv().unwrap().0;
+            std::fs::write(&chosen, b"other pin").unwrap();
+            let outcome = save(job.picture, &job.target, job.pin, |_, _, _| unreachable!());
+            assert!(
+                matches!(
+                    outcome,
+                    SaveOutcome::NeedsOtherFolder {
+                        kind: SaveFailure::AlreadyExists,
+                        stage: snip_output::SaveStage::Replace,
+                        ..
+                    }
+                ),
+                "pin Save as must not replace a late arrival: {outcome:?}"
+            );
+            assert_eq!(std::fs::read(&chosen).unwrap(), b"other pin");
+            p.app.on_saved(job.capture, outcome);
+            assert!(p.app.has_unsaved_picture());
+            assert!(matches!(
+                p.app.waiting.recovery.pending.last().map(|f| &f.note),
+                Some(PreviewNote::SaveFailed {
+                    kind: SaveFailure::AlreadyExists,
+                    ..
+                })
+            ));
+
+            // Already-saved pin gets the clear exists toast rather than generic SAVE_FAILED.
+            let chosen2 = p.dir.join("pin-free-2.png");
+            p.app.save_pin_to(
+                PinId(2),
+                Arc::clone(&png),
+                chosen2.clone(),
+                ImageFormat::Png,
+                Rect::default(),
+            );
+            p.app.pin_saves.last_mut().unwrap().1.saved = Some(p.dir.join("already.png"));
+            let job2 = p.jobs.try_recv().unwrap().0;
+            std::fs::write(&chosen2, b"other pin 2").unwrap();
+            let outcome2 = save(
+                job2.picture,
+                &job2.target,
+                job2.pin,
+                |_, _, _| unreachable!(),
+            );
+            p.app.on_saved(job2.capture, outcome2);
+            assert_eq!(
+                p.toasts.try_recv().ok(),
+                Some(ToastSays::Say(
+                    snip_render::ToastKind::Problem,
+                    crate::editor_window::SAVE_EXISTS,
+                ))
+            );
+
+            // Confirmed overwrite on existing file still replaces.
+            p.app.save_pin_to(
+                PinId(3),
+                png,
+                chosen.clone(),
+                ImageFormat::Png,
+                Rect::default(),
+            );
+            let job3 = p.jobs.try_recv().unwrap().0;
+            let outcome3 = save(
+                job3.picture,
+                &job3.target,
+                job3.pin,
+                |_, _, _| unreachable!(),
+            );
+            assert_eq!(outcome3, SaveOutcome::Saved(chosen.clone()));
+            assert_ne!(std::fs::read(&chosen).unwrap(), b"other pin");
+        }
     }
 
     #[test]
