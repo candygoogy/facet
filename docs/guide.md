@@ -203,7 +203,13 @@ Turning off **Shortcuts** in the "…" menu pauses Facet's global shortcuts unti
 
 ### Keys over administrator windows
 
-Facet doesn't run as administrator, so Windows doesn't pass it most keys pressed over a window that does. Alt+PrtScn works there while **Alt + PrtScn takes the active window** is on. To have Win+Shift+S open Facet there too, turn on **Always use this tool for Win + Shift + S** under Settings > Shortcuts, then pick Facet in Windows' Default apps.
+To use **Win+Shift+S** for screenshots, **Win+Shift+R** for recording and **Win+Shift+T** for text over an administrator window, turn on **Always use this tool for Win + Shift + S** under Settings > Shortcuts. In Windows' Default apps, choose **Facet** for **MS-SCREENCLIP**. Without that choice Windows sends all three to its current app, usually Snipping Tool.
+
+**PrtScn** over an administrator window copies the whole screen through Windows. With Facet's PrtScn switch and copy notices on, Facet can show “Screenshot copied to clipboard”. Windows gives Facet the same information for Shift+PrtScn and Ctrl+PrtScn, so Facet doesn't open the capture screen or save a file from that copy. Use Win+Shift+S to select part of the screen.
+
+**Alt+PrtScn** takes the active window while **Alt + PrtScn takes the active window** is on. Facet also asks Windows for **Win+Shift+C**, your pin shortcut and other shortcuts you set. If Windows or another app holds a key, try a different combination under Settings > Shortcuts. Windows reserves F12 for the debugger and keeps Win+PrtScn by default.
+
+For **Pin from clipboard**, choose a key other than Win+Shift+S, R or T. Facet won't read your clipboard in response to a link.
 
 ## Updating Facet
 

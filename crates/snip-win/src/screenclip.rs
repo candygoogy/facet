@@ -13,7 +13,7 @@
 
 use std::fmt;
 
-use snip_settings::ModeName;
+use snip_settings::{ModeName, Shortcut, Shortcuts};
 use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
 
 use crate::{Journal, Store};
@@ -291,6 +291,9 @@ pub enum ClipKind {
 pub struct ClipRequest {
     /// What to start.
     pub kind: ClipKind,
+    /// The Win+Shift shortcut in a Windows key link. A link is untrusted:
+    /// this can select a tool, never an instant capture or clipboard access.
+    pub shortcut: Option<Shortcut>,
     /// The selection mode the link names, if any; otherwise the remembered one.
     pub mode: Option<ModeName>,
     /// Seconds to wait first: 0, 3, 5 or 10.
@@ -365,8 +368,24 @@ pub fn parse_screenclip_uri(uri: &str) -> Option<ClipRequest> {
             Some(_) => {}
         }
     }
+    // Only Windows' key form can follow a reassigned shortcut. A named
+    // mode, delay, media path or type is an ordinary request for that tool.
+    let shortcut = query.split_once('=').and_then(|(name, value)| {
+        if !path.trim_matches('/').is_empty() || !name.eq_ignore_ascii_case("source") {
+            return None;
+        }
+        let defaults = Shortcuts::default();
+        [
+            ("HotKey", defaults.screenshot),
+            ("ScreenRecorderHotKey", defaults.record),
+            ("TextExtractorHotKey", defaults.text_extractor),
+        ]
+        .into_iter()
+        .find_map(|(source, key)| source.eq_ignore_ascii_case(value).then_some(key))
+    });
     Some(ClipRequest {
         kind,
+        shortcut,
         mode,
         delay_seconds,
     })
@@ -669,10 +688,38 @@ mod tests {
             parse_screenclip_uri("ms-screenclip:///?source=HotKey"),
             Some(ClipRequest {
                 kind: ClipKind::Screenshot,
+                shortcut: Some(Shortcuts::default().screenshot),
                 mode: None,
                 delay_seconds: 0,
             })
         );
+    }
+
+    #[test]
+    fn only_a_windows_shortcut_can_select_a_rebound_tool() {
+        for (link, key) in [
+            ("ms-screenclip:///?source=HotKey", Some("Win+Shift+S")),
+            (
+                "MS-SCREENCLIP:?SOURCE=screenrecorderhotkey",
+                Some("Win+Shift+R"),
+            ),
+            (
+                "ms-screenclip:?source=TextExtractorHotKey",
+                Some("Win+Shift+T"),
+            ),
+            ("ms-screenclip:?source=PrintScreen", None),
+            ("ms-screenclip:?type=recording", None),
+            ("ms-screenclip:?source=HotKey&window", None),
+            ("ms-screenclip:?source=HotKey&delayInSeconds=3", None),
+            ("ms-screenclip://capture/video?source=HotKey", None),
+            ("ms-screenclip://discover?source=HotKey", None),
+        ] {
+            assert_eq!(
+                parse_screenclip_uri(link).unwrap().shortcut,
+                key.map(|s| s.parse().unwrap()),
+                "{link}"
+            );
+        }
     }
 
     #[test]

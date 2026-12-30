@@ -97,10 +97,9 @@ pub enum Switch {
     Status,
 }
 
-/// How long after a key the keyboard hook took a link is taken for the same press: Windows
-/// may open the link for a press the hook already took, and
-/// starting the program for a link takes far less than this, while two real presses are
-/// further apart.
+/// How long to allow for Windows to open a link for a key the hook already took.
+/// The caller checks the shortcut first. Two different keys can be pressed much
+/// closer together than this.
 pub const LINK_ECHO: Duration = Duration::from_millis(500);
 
 /// Whether a link arriving `now` is the echo of the key the hook took at `last_hook`.
@@ -366,6 +365,7 @@ mod tests {
         use snip_win::screenclip::ClipKind;
         let hotkey = Command::Link(ClipRequest {
             kind: ClipKind::Screenshot,
+            shortcut: Some(snip_settings::Shortcuts::default().screenshot),
             mode: None,
             delay_seconds: 0,
         });
