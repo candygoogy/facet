@@ -1,7 +1,7 @@
 //! Flattening: the captured picture with its drawings, as one bitmap for the clipboard and
 //! the file.
 
-use snip_draw::{Document, Object};
+use snip_draw::{Document, Object, PictureChange};
 use snip_geometry::{Bitmap, Point, PointF, Rect, RectF, Region, Size};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -79,7 +79,7 @@ pub fn start_flatten_image(
     let size = bounds.size();
     let (ready, reading) = if size.w == 0 || size.h == 0 {
         (Some(Bitmap::new(size)), None)
-    } else if doc.borrow().objects().next().is_none() {
+    } else if doc.borrow().picture_change() != PictureChange::Paint {
         (Some(copy_part(base, origin, bounds)), None)
     } else if needs_bands(size) {
         // Larger than one target can be: painted and read back band by band, one band a
@@ -390,7 +390,7 @@ fn flatten_with(
     if size.w == 0 || size.h == 0 {
         return Ok(Bitmap::new(size));
     }
-    let mut flat = if doc.objects().next().is_none() {
+    let mut flat = if doc.picture_change() != PictureChange::Paint {
         copy_part(base, origin, bounds)
     } else {
         let made;
@@ -603,9 +603,13 @@ fn painted_areas(
     // An empty area needs no read-back. If the marks reach more than
     // a quarter of a band, take it whole to avoid copying most of it twice.
     let mut marked = vec![Rect::default(); parts.len()];
+    let objects = match doc.picture_change() {
+        PictureChange::Original | PictureChange::Crop => return Some(marked),
+        PictureChange::Paint => doc.objects(),
+    };
     let pixels = |r: &Rect| u64::from(r.width()) * u64::from(r.height());
     let mut remaining = parts.len();
-    for (_, object) in doc.objects() {
+    for (_, object) in objects {
         if matches!(object, Object::Text(_)) {
             return None;
         }
@@ -1165,7 +1169,7 @@ pub fn paint_capture(
     let bounds = bounds_of(out);
     // With a drawing, the flattening's own painting (blurs read what is under them), then
     // one copy of it; without, each part is copied straight in.
-    let flat = match doc.filter(|d| d.objects().next().is_some()) {
+    let flat = match doc.filter(|d| d.picture_change() == PictureChange::Paint) {
         Some(doc) => Some(paint_parts_into(r, parts, doc, bounds)?),
         None => None,
     };
@@ -1247,6 +1251,75 @@ mod tests {
             }
         }
         b
+    }
+
+    #[test]
+    fn saved_and_undone_edits_choose_the_same_pixels_for_copies_rows_and_pins() {
+        let r = Renderer::new(crate::Backend::Software).unwrap();
+        let size = Size { w: 640, h: 512 };
+        let base = varied(size);
+        let image = r.image(&base).unwrap();
+        let mut doc = Document::new(size);
+        let full = Rect {
+            left: 0,
+            top: 0,
+            right: 640,
+            bottom: 512,
+        };
+        let crop = Rect {
+            left: 19,
+            top: 11,
+            right: 615,
+            bottom: 480,
+        };
+        let check = |doc: &Document, bounds: Rect, marked: bool| {
+            let out = Region::Rect(bounds);
+            let origin = Point::default();
+            let copy = flatten_image(&r, &base, &image, doc, origin, &out).unwrap();
+            let snapshot = doc.copy_for_painting();
+            let mut work =
+                start_flatten_image(&r, &base, &image, &snapshot, origin, &out, None).unwrap();
+            assert_eq!(work.wait().unwrap().unwrap(), copy);
+            let mut pin = r.offscreen(bounds.size()).unwrap();
+            paint_capture(&r, &mut pin, &[(&image, origin)], Some(&snapshot), &out).unwrap();
+            assert_eq!(pin.read_back().unwrap(), copy);
+            let rows = painted_rows(&r, &base, &image, &snapshot, bounds).unwrap();
+            if marked {
+                assert_eq!(
+                    copy.pixel(40 - bounds.left as u32, 40 - bounds.top as u32),
+                    Some([0, 0, 0, 255])
+                );
+                assert_eq!(rows.len(), 1);
+                let (strip, pixels) = &rows[0];
+                assert_eq!(
+                    &copy
+                        .crop(strip.translate(-bounds.left, -bounds.top))
+                        .unwrap(),
+                    pixels
+                );
+            } else {
+                assert_eq!(copy, base.crop(bounds).unwrap());
+                assert!(rows.is_empty());
+            }
+        };
+        check(&doc, full, false);
+        assert!(doc.set_crop(Some(crop)));
+        doc.mark_saved();
+        check(&doc, crop, false);
+        doc.add(Object::Redaction(snip_draw::Redaction {
+            rect: RectF {
+                left: 30.,
+                top: 30.,
+                right: 60.,
+                bottom: 50.,
+            },
+        }));
+        doc.mark_saved();
+        check(&doc, crop, true);
+        assert!(doc.undo());
+        check(&doc, crop, false);
+        assert!(doc.undo());
+        check(&doc, full, false);
     }
 
     #[test]

@@ -40,6 +40,17 @@ fn stamp(mut o: Object) -> Stamped {
     }
 }
 
+/// How an output gets its pixels from the source picture and the current drawing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PictureChange {
+    /// Share the complete source, including for a save of the original capture.
+    Original,
+    /// Copy the selected rectangle without painting.
+    Crop,
+    /// Paint the drawing, within the crop if there is one.
+    Paint,
+}
+
 /// A drawing over a picture of `canvas` pixels.
 #[derive(Debug, Clone)]
 pub struct Document {
@@ -69,6 +80,18 @@ impl Document {
     /// The picture's size.
     pub fn canvas(&self) -> Size {
         self.canvas
+    }
+
+    /// Saving keeps the marks editable. Conversely, erasing the last one may
+    /// restore the source at a new revision. Check the visible edits themselves.
+    pub fn picture_change(&self) -> PictureChange {
+        if !self.objects.is_empty() {
+            PictureChange::Paint
+        } else if self.crop.is_some() {
+            PictureChange::Crop
+        } else {
+            PictureChange::Original
+        }
     }
 
     /// A snapshot for painting, with the same object order, stamps and crop. The
@@ -616,6 +639,41 @@ mod tests {
         assert!(d.undo());
         assert_eq!(ids(&d), vec![a, b, c]);
         assert!(!d.remove(ObjectId(999)));
+    }
+
+    #[test]
+    fn picture_change_follows_the_current_edits_even_after_a_save() {
+        let mut d = doc();
+        let check = |drawing: &Document, expected| {
+            assert_eq!(drawing.picture_change(), expected);
+            assert_eq!(drawing.copy_for_painting().picture_change(), expected);
+        };
+        check(&d, PictureChange::Original);
+        // Even an explicit full-size crop stays distinct from the original capture.
+        assert!(d.set_crop(Some(Rect {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 100
+        })));
+        d.mark_saved();
+        check(&d, PictureChange::Crop);
+        d.add(dot(4., 3.));
+        d.mark_saved();
+        check(&d, PictureChange::Paint);
+        assert!(d.clear());
+        check(&d, PictureChange::Crop);
+        assert!(d.undo());
+        check(&d, PictureChange::Paint);
+        assert!(d.undo());
+        check(&d, PictureChange::Crop);
+        assert!(d.set_crop(None));
+        assert!(!d.can_redo());
+        check(&d, PictureChange::Original);
+        let id = d.add(dot(2., 2.));
+        check(&d, PictureChange::Paint);
+        assert!(d.remove(id));
+        check(&d, PictureChange::Original);
     }
 
     #[test]

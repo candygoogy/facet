@@ -37,7 +37,7 @@ use snip_capture::{
     CaptureError, FreezeOptions, FreezeTiming, Frozen, Picture, Readback, SparePictures,
     WarmDuplication, WindowProgress, start_read,
 };
-use snip_draw::Document;
+use snip_draw::{Document, PictureChange};
 use snip_geometry::{Bitmap, Layout, Mode, Point, Rect, Region};
 use snip_ipc::{AudioChanges, AudioChoice};
 use snip_output::save::Replacement;
@@ -9615,21 +9615,24 @@ impl App {
             x: (src.shown.left + src.shown.right) / 2,
             y: (src.shown.top + src.shown.bottom) / 2,
         };
-        if crate::editor_window::uses_original_pixels(&src.drawing) {
-            self.fit_large_pin(editor, centre, LargePin::Original(src.picture));
-            return;
-        }
-        if src.drawing.objects().next().is_none() {
-            self.fit_large_pin(
-                editor,
-                centre,
-                LargePin::Crop {
-                    original: src.picture,
-                    bounds: src.part,
-                    rows: None,
-                },
-            );
-            return;
+        match src.drawing.picture_change() {
+            PictureChange::Original => {
+                self.fit_large_pin(editor, centre, LargePin::Original(src.picture));
+                return;
+            }
+            PictureChange::Crop => {
+                self.fit_large_pin(
+                    editor,
+                    centre,
+                    LargePin::Crop {
+                        original: src.picture,
+                        bounds: src.part,
+                        rows: None,
+                    },
+                );
+                return;
+            }
+            PictureChange::Paint => {}
         }
         let mut strip = None;
         let work = if let Some((area, work)) = snip_render::start_painted_strip(

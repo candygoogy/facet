@@ -487,10 +487,9 @@ pub struct PinSource {
     pub shown: Rect,
 }
 
-/// With no crop or drawing, flattening would just clone the whole bitmap. The
-/// saved flag alone cannot tell us this, since saving keeps the objects editable.
+/// Only a complete, unedited output may stand in for the original capture.
 pub(crate) fn uses_original_pixels(doc: &snip_draw::Document) -> bool {
-    doc.crop().is_none() && doc.objects().next().is_none()
+    doc.picture_change() == snip_draw::PictureChange::Original
 }
 
 /// HEX and RGB show the colour at full opacity, even on translucent artwork.
