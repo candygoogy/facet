@@ -19,6 +19,9 @@ use windows::core::PCWSTR;
 
 use crate::open_with::{Media, media};
 
+/// Shared with trim and GIF export to protect handoff and cleanup.
+pub mod identity;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Root {
     Drive(u8),
@@ -183,6 +186,7 @@ fn validate(input: &mut File) -> io::Result<u64> {
 pub struct Snapshot {
     path: PathBuf,
     reader: Option<File>,
+    original: File,
     delivered: bool,
 }
 
@@ -225,6 +229,9 @@ impl Snapshot {
         extension: &str,
         write: impl FnOnce(&mut File) -> io::Result<()>,
     ) -> io::Result<Self> {
+        use windows::Win32::Storage::FileSystem::{
+            DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
+        };
         static NEXT: AtomicU64 = AtomicU64::new(1);
         std::fs::create_dir_all(folder)?;
         for _ in 0..128 {
@@ -236,6 +243,8 @@ impl Snapshot {
             let output = OpenOptions::new()
                 .create_new(true)
                 .write(true)
+                .access_mode(FILE_GENERIC_WRITE.0 | DELETE.0)
+                .security_qos_flags(SECURITY_ANONYMOUS.0)
                 .share_mode(0)
                 .open(&path);
             let mut out = match output {
@@ -243,15 +252,36 @@ impl Snapshot {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
             };
+            // An attributes-only handle can coexist with the exclusive writer.
+            // Keep it through the switch to a read lock and through cancellation.
+            let original = File::options()
+                .access_mode(FILE_READ_ATTRIBUTES.0)
+                .security_qos_flags(SECURITY_ANONYMOUS.0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+                .open(&path)
+                .and_then(|file| {
+                    if !identity::same_file(&file, &out)? {
+                        return Err(io::Error::other("the share file has changed"));
+                    }
+                    Ok(file)
+                });
+            let original = match original {
+                Ok(file) => file,
+                Err(error) => {
+                    let _ = identity::remove(&out);
+                    return Err(error);
+                }
+            };
             let mut copy = Self {
                 path,
                 reader: None,
+                original,
                 delivered: false,
             };
             let result = write(&mut out).and_then(|()| out.sync_all());
             drop(out);
             result?;
-            copy.reader = Some(read_only(&copy.path)?);
+            copy.reader = Some(identity::pin(&copy.original, &copy.path)?);
             return Ok(copy);
         }
         Err(io::ErrorKind::AlreadyExists.into())
@@ -270,9 +300,14 @@ impl Snapshot {
 }
 
 fn read_only(path: &Path) -> io::Result<File> {
+    read_locked(path, 0)
+}
+
+fn read_locked(path: &Path, flags: u32) -> io::Result<File> {
     let file = File::options()
         .read(true)
         .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(flags)
         .security_qos_flags(SECURITY_ANONYMOUS.0)
         .open(path)?;
     // SAFETY: file owns the handle throughout the type query.
@@ -286,7 +321,7 @@ impl Drop for Snapshot {
     fn drop(&mut self) {
         if !self.delivered {
             drop(self.reader.take());
-            let _ = std::fs::remove_file(&self.path);
+            let _ = identity::remove_copy(&self.original, &self.path);
         }
     }
 }
@@ -294,6 +329,29 @@ impl Drop for Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_share_never_removes_a_replacement() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("share-replaced-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let mut copy = Snapshot::write(&dir, "Screenshot", "png", |out| out.write_all(b"mine"))?;
+        let path = copy.path().to_owned();
+        let other = dir.join("moved.png");
+        // Interleave with cancellation just after it releases the read lock.
+        drop(copy.reader.take());
+        std::fs::rename(&path, &other)?;
+        std::fs::write(&path, b"later")?;
+        drop(copy);
+        let kept = std::fs::read(&path).ok();
+        assert_eq!(std::fs::read(&other)?, b"mine");
+        if kept.is_some() {
+            std::fs::remove_file(path)?;
+        }
+        std::fs::remove_file(other)?;
+        std::fs::remove_dir(dir)?;
+        assert_eq!(kept.as_deref(), Some(b"later".as_slice()));
+        Ok(())
+    }
 
     #[test]
     fn only_drive_or_share_paths_and_plain_files() {
