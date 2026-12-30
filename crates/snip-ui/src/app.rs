@@ -33,7 +33,7 @@ use gpui::{
     px, size,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use snip_win::{ColourWatch, InstanceGuard};
+use snip_win::{ColourWatch, GraphicsAhead, InstanceGuard};
 use tracing::warn;
 
 use crate::client::{CoreClient, SettingsRead, SettingsStore};
@@ -142,14 +142,16 @@ struct Reads {
     settings: Option<SettingsRead>,
 }
 
-/// Windows' look and the settings file, read on a thread of their own while GPUI starts.
-pub struct ReadAhead(Option<JoinHandle<Reads>>);
+/// Windows' look and the settings file, read on a thread of their own while GPUI starts, and
+/// the graphics cards, listed on another when GPUI will take the GPU as it starts.
+pub struct ReadAhead(Option<JoinHandle<Reads>>, Option<GraphicsAhead>);
 
 /// Starts reading Windows' look (its first WinRT call takes a few milliseconds) and, when
 /// `ask` opens a window, the settings file, off the UI thread, so the reads overlap GPUI's
 /// own start. Call once this copy holds the single instance, before [`run`].
 pub fn read_ahead(ask: Ask) -> ReadAhead {
     let settings = matches!(ask, Ask::Open(_) | Ask::Updated);
+    let graphics = (!starts_headless(ask)).then(snip_win::list_graphics_ahead);
     let thread = std::thread::Builder::new()
         .name("snip-ui-reads".into())
         .spawn(move || {
@@ -171,7 +173,7 @@ pub fn read_ahead(ask: Ask) -> ReadAhead {
     if thread.is_err() {
         warn!("start: no reading thread; reading on the UI thread");
     }
-    ReadAhead(thread.ok())
+    ReadAhead(thread.ok(), graphics)
 }
 
 impl ReadAhead {
@@ -208,7 +210,7 @@ pub fn init_keyboard(cx: &mut App) {
 /// Runs the application, opening the window `ask` asks for first (none for `warm`), until
 /// it has stayed idle long enough. Later launches' words arrive through `guard`; `ahead`
 /// holds the reads [`read_ahead`] started.
-pub fn run(ask: Ask, ahead: ReadAhead, guard: &InstanceGuard) {
+pub fn run(ask: Ask, mut ahead: ReadAhead, guard: &InstanceGuard) {
     let (tx, rx) = unbounded::<Event>();
     let launches = tx.clone();
     guard.on_args(move |args| match parse_ask(&args) {
@@ -231,12 +233,7 @@ pub fn run(ask: Ask, ahead: ReadAhead, guard: &InstanceGuard) {
     // window has opened and closed, at `cool`, or the program ends with the count.
     // `SNIP_UI_WARM_HEADLESS=1` starts headless as before, for an A/B of the open.
     let warm_ahead = !warm_starts_headless();
-    let headless = match ask {
-        Ask::Open(_) | Ask::Updated => false,
-        Ask::Warm => !warm_ahead,
-        // Not started for (`main` ends first); nothing to hold the GPU for.
-        Ask::Cool | Ask::Uninstall => true,
-    };
+    let headless = starts_headless(ask);
     let app = if headless {
         app.with_windowing(WindowingRequest::Headless)
     } else {
@@ -244,6 +241,8 @@ pub fn run(ask: Ask, ahead: ReadAhead, guard: &InstanceGuard) {
     };
     app.run(move |cx: &mut App| {
         measure::stamp("app_ready");
+        // GPUI has its device by now.
+        drop(ahead.1.take());
         init_keyboard(cx);
         crate::widgets::motion::apply_system_reduce_motion(cx);
         let reads = ahead.join();
@@ -354,6 +353,16 @@ fn spawn_event_loop(
         }
     })
     .detach();
+}
+
+/// Whether GPUI starts without the GPU for `ask`.
+fn starts_headless(ask: Ask) -> bool {
+    match ask {
+        Ask::Open(_) | Ask::Updated => false,
+        Ask::Warm => warm_starts_headless(),
+        // Not started for (`main` ends first); nothing to hold the GPU for.
+        Ask::Cool | Ask::Uninstall => true,
+    }
 }
 
 /// `SNIP_UI_WARM_HEADLESS=1`: a warm start waits headless for its first window, which then
@@ -1075,6 +1084,22 @@ mod tests {
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
         cx.run_until_parked();
+    }
+
+    #[test]
+    fn only_a_start_that_takes_the_gpu_lists_the_graphics_cards_ahead() {
+        for ask in [
+            Ask::Open(Open::Home),
+            Ask::Open(Open::Settings(None)),
+            Ask::Open(Open::FirstRun),
+            Ask::Updated,
+            Ask::Warm,
+        ] {
+            assert!(!starts_headless(ask), "{ask:?}");
+        }
+        for ask in [Ask::Cool, Ask::Uninstall] {
+            assert!(starts_headless(ask), "{ask:?}");
+        }
     }
 
     #[gpui::test]
