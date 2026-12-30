@@ -19,6 +19,42 @@ pub fn information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     Ok(info)
 }
 
+/// Persisted recording receipts outlive their handles. Also bind creation
+/// time in case a file index is reused. Do not recover links or redirects.
+pub fn recording_id(file: &File) -> io::Result<Option<String>> {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    let info = information(file)?;
+    if info.nNumberOfLinks != 1 || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "{:08x}{:08x}{:08x}{:016x}",
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+        file.metadata()?.creation_time()
+    )))
+}
+
+/// Keep a recording at its name through handoff. Only a player may
+/// update the fragmented recording's index in place while loading.
+pub fn open_recording(path: &Path, player: bool) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    if !player {
+        return super::read_locked(path, FILE_FLAG_OPEN_REPARSE_POINT.0);
+    }
+    File::options()
+        .read(true)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+        .security_qos_flags(super::SECURITY_ANONYMOUS.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+}
+
 /// Request removal on close through the handle whose identity we checked.
 pub fn remove(file: &File) -> io::Result<()> {
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };

@@ -1,5 +1,6 @@
-//! Normal registered hotkeys (`RegisterHotKey`), for the user's own keys. PrtScn is not one of
-//! them: a hotkey on it fired with Alt or Win held too, so it goes through the hook.
+//! Normal registered hotkeys (`RegisterHotKey`), for the user's own keys. A plain PrtScn
+//! hotkey fired with Alt or Win held too. The hook handles PrtScn, including its separate
+//! Alt-only registration while an administrator window has focus.
 
 use std::sync::mpsc::{self, Sender};
 use std::thread::JoinHandle;

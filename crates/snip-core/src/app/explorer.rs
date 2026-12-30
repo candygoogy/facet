@@ -10,6 +10,7 @@ use snip_geometry::Rect;
 use snip_ipc::OpenFailure;
 use snip_render::{ToastKind, ToastSays};
 use snip_win::open_with::{Media, media};
+use snip_win::share::Clip;
 use snip_win::taskbar::Task;
 use snip_win::transfer_file::document_path;
 
@@ -219,10 +220,11 @@ impl App {
         clip: bool,
         wake: std::sync::Arc<dyn Fn() + Send + Sync>,
     ) -> Result<snip_win::share::Job, &'static str> {
-        use snip_win::share::{Clip, FAILED, Job, Prepared};
+        use snip_win::share::{FAILED, Job, Prepared};
         self.accepting_shell()?;
         if clip {
             let (_, path) = self.clips.iter().find(|(i, _)| *i == id).ok_or(FAILED)?;
+            let expected = self.offer_identity(id);
             let temp = snip_ipc::temporary_recordings_folder(&self.data_dir);
             let folder = self.settings.recording.folder.clone();
             let path = path.clone();
@@ -233,12 +235,9 @@ impl App {
                 let allowed = temporary
                     || snip_win::recordings_path(&folder)
                         .is_ok_and(|root| snip_ipc::clip_path_allowed(&path, &root));
-                let state = if allowed {
-                    Clip::Ready(path)
-                } else {
-                    Clip::Failed
-                };
-                Prepared::clip(&temp, state, cancelled)
+                share_clip(path, allowed, expected.as_deref(), |state| {
+                    Prepared::clip(&temp, state, cancelled)
+                })
             })
             .map_err(|_| FAILED);
         }
@@ -248,10 +247,66 @@ impl App {
     }
 }
 
+fn share_clip<T>(
+    path: PathBuf,
+    allowed: bool,
+    expected: Option<&str>,
+    prepare: impl FnOnce(Clip) -> T,
+) -> T {
+    // Keep the verified source at its name until Share has taken its
+    // own read lock and copied the file. The picker only sees that copy.
+    let held = expected
+        .filter(|_| allowed)
+        .and_then(|id| crate::record_flow::hold_offer(&path, id, false));
+    let state = if allowed && (expected.is_none() || held.is_some()) {
+        Clip::Ready(path)
+    } else {
+        Clip::Failed
+    };
+    prepare(state)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_quit_card_shares_only_the_offered_file() -> std::io::Result<()> {
+        use snip_win::transfer_file::{Snapshot, identity};
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap()
+            .join("target/tmp")
+            .join(format!("share-offer-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("Screen Recording 2026-12-30 131342.mp4");
+        let old = dir.join("original.mp4");
+        let bytes = b"\0\0\0\x0cftypisom\0\0\0\x0cmoovhead\0\0\0\x0cmdatdata";
+        fs::write(&path, bytes)?;
+        let id = identity::recording_id(&fs::File::open(&path)?)?.unwrap();
+        fs::rename(&path, &old)?;
+        fs::copy(&old, &path)?;
+        let offered = |state| matches!(state, Clip::Ready(_));
+        assert!(!share_clip(path.clone(), true, Some(&id), offered));
+        assert!(!share_clip(path.clone(), false, None, offered));
+        assert!(share_clip(path.clone(), true, None, offered));
+        fs::remove_file(&path)?;
+        fs::rename(&old, &path)?;
+        let copy = share_clip(path.clone(), true, Some(&id), |state| {
+            let Clip::Ready(source) = state else {
+                panic!("original refused")
+            };
+            assert!(fs::rename(&source, &old).is_err());
+            Snapshot::clip(&dir, &source, &|| false)
+        })?;
+        fs::rename(&path, &old)?;
+        assert_eq!(fs::read(copy.path())?, bytes);
+        drop(copy);
+        assert_eq!(fs::read(old)?, bytes);
+        fs::remove_dir_all(dir)
+    }
 
     #[test]
     fn a_multi_selection_starts_one_at_a_time_and_recovers_after_a_failure() {

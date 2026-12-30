@@ -3171,6 +3171,8 @@ pub struct App {
     /// The old helper kept this clip on Quit. Acknowledge it only
     /// after a real card has appeared in an unlocked session.
     quit_clip: Option<crate::record_flow::QuitClip>,
+    /// The one recovery card, including a click queued as the card goes.
+    offered_clip: Option<(u64, String)>,
     /// The newest one's that was told of.
     newest_clip: u64,
     captures_started: u64,
@@ -3558,6 +3560,7 @@ impl App {
             next_capture: 1,
             next_clip: CLIP_IDS,
             quit_clip: None,
+            offered_clip: None,
             newest_clip: 0,
             captures_started: 0,
             last_ignored_trigger: None,
@@ -4229,6 +4232,9 @@ impl App {
         match delay {
             Some(seconds) if !self.busy() => {
                 self.delay_pending.store(true, Ordering::Release);
+                if let Some(routing) = &self.keys.routing {
+                    routing.refresh_window_key();
+                }
                 self.delay_id += 1;
                 let id = self.delay_id;
                 let mb = self.mailbox.clone();
@@ -6195,7 +6201,11 @@ impl App {
 
     /// No delayed capture waits any more.
     fn cancel_delay(&mut self) {
-        self.delay_pending.store(false, Ordering::Release);
+        if self.delay_pending.swap(false, Ordering::AcqRel)
+            && let Some(routing) = &self.keys.routing
+        {
+            routing.refresh_window_key();
+        }
         self.delay_cancel = None;
     }
 
@@ -6521,7 +6531,7 @@ impl App {
     /// the corner card itself, even with error previews turned off. There
     /// is no clipboard action until the user asks for one.
     fn offer_quit_clip(&mut self) {
-        let Some((path, shown)) = self.quit_clip.take() else {
+        let Some((path, identity, shown)) = self.quit_clip.take() else {
             return;
         };
         let id = self.next_clip;
@@ -6536,10 +6546,11 @@ impl App {
             .clip_card
             .as_ref()
             .is_some_and(|(shown, _)| *shown == id)
-            && self.preview.is_some()
+            && let Some(preview) = &self.preview
         {
+            preview.when_visible(shown);
+            self.offered_clip = Some((id, identity));
             self.remember_clip(id, path);
-            let _ = shown.send(());
         }
     }
 
@@ -6695,6 +6706,13 @@ impl App {
         self.on_clip_click(id, click);
     }
 
+    fn offer_identity(&self, id: u64) -> Option<String> {
+        self.offered_clip
+            .as_ref()
+            .filter(|(i, _)| *i == id)
+            .map(|(_, key)| key.clone())
+    }
+
     /// A click on a recording's notification or card: the clip in the player, in Explorer,
     /// or on the clipboard. Only a clip this run kept, inside the recordings folder, is acted on.
     fn on_clip_click(&mut self, id: u64, click: Click) {
@@ -6713,6 +6731,7 @@ impl App {
         // Even a metadata check can wait for an unreachable share. A late answer
         // must not reopen a forgotten clip or overwrite a more recent copy.
         let temporary = snip_ipc::is_temporary_clip(&path, &self.data_dir);
+        let expected = self.offer_identity(id);
         let folder = self.settings.recording.folder.clone();
         let sequence = (click == Click::CopyFile && self.overlay.is_some())
             .then(snip_output::clipboard_number);
@@ -6724,6 +6743,13 @@ impl App {
                     || snip_win::recordings_path(&folder)
                         .is_ok_and(|root| snip_ipc::clip_path_allowed(&path, &root));
                 let exists = allowed && path.is_file();
+                let held = expected.as_ref().filter(|_| exists).and_then(|key| {
+                    crate::record_flow::hold_offer(
+                        &path,
+                        key,
+                        matches!(click, Click::Clip | Click::Open),
+                    )
+                });
                 mb.send(Event::Call(Box::new(move |app| {
                     if !app.clips.iter().any(|(i, p)| *i == id && *p == path) {
                         return;
@@ -6734,8 +6760,10 @@ impl App {
                     } else if !exists {
                         info!(id, "notification: the clip is no longer there");
                         app.clip_problem(crate::record_flow::CLIP_GONE);
+                    } else if expected.is_some() && held.is_none() {
+                        app.clip_problem("Facet can’t verify that this is the same recording");
                     } else if sequence.is_none_or(|n| n == snip_output::clipboard_number()) {
-                        app.act_on_clip(id, click, &path);
+                        app.act_on_clip(id, click, &path, held);
                     }
                 })));
             });
@@ -6753,15 +6781,18 @@ impl App {
         }]);
     }
 
-    fn act_on_clip(&mut self, id: u64, click: Click, path: &Path) {
+    fn act_on_clip(&mut self, id: u64, click: Click, path: &Path, held: Option<std::fs::File>) {
         info!(id, ?click, "notification: a recording's button");
         match click {
             Click::Clip | Click::Open => {
-                let endings = self.recorder.open_clip(path);
+                let endings = self.recorder.open_clip(path, held);
                 self.show_endings(endings);
             }
             Click::Folder => (self.reveal)(path),
-            Click::CopyFile => self.copy_clip(path, App::say_clip_copied),
+            Click::CopyFile => self.copy_clip(path, move |app, copy| {
+                drop(held);
+                app.say_clip_copied(copy);
+            }),
             Click::SaveElsewhere => {}
         }
     }
@@ -10802,7 +10833,9 @@ impl App {
         ) {
             Ok(hook) => {
                 self.keys.hooked = hooked;
-                self.keys.routing = Some(hook.key_routing());
+                let routing = hook.key_routing();
+                routing.refresh_window_key();
+                self.keys.routing = Some(routing);
                 let hook = Arc::new(Mutex::new(hook));
                 let watched = Arc::clone(&hook);
                 self.keys.watchdog = Some(Watchdog::start(Arc::clone(&hook), move || {

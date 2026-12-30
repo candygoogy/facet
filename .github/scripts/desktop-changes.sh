@@ -17,26 +17,30 @@ valid_base() {
     esac
 }
 
-site_or_docs_only() {
-    local path='' seen=false
+classify_changes() {
+    local path='' seen=false desktop=false faults=false
     while IFS= read -r -d '' path; do
+        [[ -n "$path" ]] || return 1
+        seen=true
         case "$path" in
             site/?*|docs/?*|README.md|RELEASING.md|CONTRIBUTING.md|SECURITY.md|.github/workflows/site.yml)
-                seen=true ;;
-            *) return 1 ;;
+                continue ;;
+            installer/*|crates/snip-update/*|.github/scripts/test-update*.ps1|.github/scripts/update-*|\
+            .github/scripts/*desktop-changes.sh|.github/workflows/ci.yml)
+                faults=true ;;
         esac
+        desktop=true
     done
-    [[ "$seen" == true && -z "$path" ]]
+    [[ "$seen" == true && -z "$path" ]] || return 1
+    printf 'desktop=%s\nfaults=%s\n' "$desktop" "$faults"
 }
 
 # Disable rename detection so moving code into site/ or docs/ counts the deletion too.
-# pipefail also catches a failed diff that emitted a partial list of files.
-desktop=true
+# Only publish the classification if Git finished successfully (including after partial output).
 if valid_base &&
-    git diff --no-renames --no-ext-diff --no-relative --ignore-submodules=none \
-        --name-only -z "${BASE_SHA}^{commit}" HEAD -- | site_or_docs_only; then
-    desktop=false
+    result=$(git diff --no-renames --no-ext-diff --no-relative --ignore-submodules=none \
+        --name-only -z "$BASE_SHA^{commit}" HEAD -- | classify_changes); then
+    printf '%s\n' "$result"
+else
+    printf 'desktop=true\nfaults=true\n'
 fi
-
-echo "Desktop checks required: $desktop" >&2
-echo "desktop=$desktop"
