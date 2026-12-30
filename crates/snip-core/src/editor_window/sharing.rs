@@ -243,9 +243,9 @@ impl Editor {
     }
 
     fn share_is_current(&self, drawing: u64) -> bool {
-        self.state.try_borrow().is_ok_and(|state| {
-            state.share_watch.is_some() && state.share_current(drawing)
-        })
+        self.state
+            .try_borrow()
+            .is_ok_and(|state| state.share_watch.is_some() && state.share_current(drawing))
     }
 
     pub(crate) fn poll_share(&mut self) {
