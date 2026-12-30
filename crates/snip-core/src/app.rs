@@ -97,6 +97,7 @@ use crate::idle_trim::{self, IdleTrim};
 mod explorer;
 mod recovery;
 use recovery::Offer;
+use snip_win::LossAction;
 
 use crate::notify::{
     Click, ClipNotice, Kept, KeptCaptures, Notice, Notifier, NotifierFactory, no_notifier,
@@ -251,6 +252,8 @@ const LAYOUT_SETTLE: Duration = Duration::from_secs(1);
 /// The hidden window's timer that asks for the session's notices again
 /// ([`App::watch_the_session`]).
 const SESSION_TIMER: usize = 0x5353;
+/// Wake the deferred sign-out question even when a write never returns.
+const SAVE_QUESTION_TIMER: usize = 0x5358;
 /// The hidden window's timer that reads a settings file once more that could not be read
 /// ([`App::settings_failed`]).
 const SETTINGS_TIMER: usize = 0x5354;
@@ -587,6 +590,8 @@ enum Event {
     Saved {
         capture: u64,
         outcome: SaveOutcome,
+        /// The window can be queried while the reply is queued or being handled.
+        _reply: CountedWork,
     },
     /// End a pin's wait for the PNG shared by a capture's failed save.
     PinPngFailed(PinId),
@@ -1122,6 +1127,8 @@ thread_local! {
     /// The saves under way of the App and the editors on this thread, for the hidden window's
     /// end of session.
     static SAVES: Arc<UnderWay> = Arc::default();
+    /// Only the UI thread can settle these. WM_ENDSESSION must never wait for them.
+    static SAVE_REPLIES: Arc<UnderWay> = Arc::default();
     /// Pictures still on their way to a window. An update waits for these too,
     /// but session end cannot wait for callbacks on its own thread.
     static PICTURES: Arc<UnderWay> = Arc::default();
@@ -1130,11 +1137,11 @@ thread_local! {
     /// Where the picture of the capture whose block is on the clipboard goes for its PNG
     /// ([`ClipFeed::handed`]), for the hidden window's end of session.
     static DUE_PICTURE: RefCell<std::rc::Weak<DuePicture>> = const { RefCell::new(std::rc::Weak::new()) };
-    /// How many pictures need a save question, including pending recoveries,
+    /// Unsaved pictures plus a blocker for capture work awaiting its outcome,
     /// for the hidden window's WM_QUERYENDSESSION.
     static UNSAVED_EDITORS: Cell<usize> = const { Cell::new(0) };
     /// Whether the hidden window holds the end of the session back.
-    static END_BLOCK: Cell<EndBlock> = const { Cell::new(EndBlock { reason_set: false }) };
+    static END_BLOCK: Cell<EndBlock> = Cell::default();
 }
 
 /// Window procedures can run inside another message loop, without a borrow of App.
@@ -1343,6 +1350,7 @@ pub(crate) struct CountedWork(Arc<UnderWay>);
 
 impl CountedWork {
     pub(crate) fn save() -> Self {
+        EndBlock::protect_until_refresh();
         SAVES.with(Self::start)
     }
 
@@ -1521,6 +1529,7 @@ impl SaveWorker {
     fn start_with(post: impl Fn(Event) + Send + 'static) -> Option<SaveWorker> {
         let (tx, rx) = mpsc::channel::<(SaveJob, CountedWork)>();
         let under_way = SAVES.with(Arc::clone);
+        let replies = SAVE_REPLIES.with(Arc::clone);
         let thread = std::thread::Builder::new()
             .name("snip-save".into())
             .spawn(move || {
@@ -1550,7 +1559,6 @@ impl SaveWorker {
                             code: None,
                         }
                     });
-                    drop(pending);
                     log_save(job.capture, &job.target, format, &outcome, started);
                     if let (SaveTarget::Auto { folder, .. }, SaveOutcome::Saved(_), false) =
                         (&job.target, &outcome, swept)
@@ -1561,7 +1569,9 @@ impl SaveWorker {
                     post(Event::Saved {
                         capture: job.capture,
                         outcome,
+                        _reply: CountedWork::start(&replies),
                     });
+                    drop(pending);
                 }
             })
             .ok()?;
@@ -2041,17 +2051,46 @@ enum EndAnswer {
     Block { set_reason: bool },
 }
 
-/// Whether Core holds the end of the session back for unsaved editor edits and so has the block's reason set.
+/// The hidden window's session block and any consent to retry.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct EndBlock {
     reason_set: bool,
+    /// The question follows a veto. Allow one prompt retry for those
+    /// same pictures, without giving up their recovery copies.
+    retry_until: Option<Instant>,
 }
 
 impl EndBlock {
-    /// WM_QUERYENDSESSION with `unsaved` editors modified and its `lparam`: a forced end
-    /// (critical) cannot be held back.
+    fn allow_retry(&mut self, now: Instant) {
+        self.retry_until = Some(now + Duration::from_secs(30));
+    }
+
+    fn cancel_retry() {
+        let mut block = END_BLOCK.get();
+        block.retry_until = None;
+        END_BLOCK.set(block);
+    }
+
+    // A modal loop can admit another query before serve_editors counts
+    // a fast editor save's queued reply or a newly failed picture.
+    fn protect_until_refresh() {
+        Self::cancel_retry();
+        UNSAVED_EDITORS.set(UNSAVED_EDITORS.get().max(1));
+    }
+
+    /// Read in handoff order. A worker acquires the reply count before
+    /// releasing its write. A queued answer must be processed even if the
+    /// user previously agreed to end the session with a stalled write.
     fn query(&mut self, unsaved: usize, lparam: isize) -> EndAnswer {
-        if unsaved == 0 || lparam & ENDSESSION_CRITICAL != 0 {
+        if lparam & ENDSESSION_CRITICAL != 0 {
+            return EndAnswer::Allow;
+        }
+        let allowed = self
+            .retry_until
+            .take()
+            .is_some_and(|until| Instant::now() < until);
+        let writing = SAVES.with(|s| s.busy());
+        if (allowed || unsaved == 0 && !writing) && !SAVE_REPLIES.with(|s| s.busy()) {
             return EndAnswer::Allow;
         }
         let set_reason = !self.reason_set;
@@ -2059,10 +2098,11 @@ impl EndBlock {
         EndAnswer::Block { set_reason }
     }
 
-    /// The editors were served and `unsaved` of them are modified: whether the reason is to
-    /// be taken back now (`ShutdownBlockReasonDestroy`).
+    /// Whether to withdraw the reason after processing the latest replies.
     fn settle(&mut self, unsaved: usize) -> bool {
-        let destroy = self.reason_set && unsaved == 0;
+        let destroy = self.reason_set
+            && (self.retry_until.is_some()
+                || unsaved == 0 && !SAVES.with(|s| s.busy()) && !SAVE_REPLIES.with(|s| s.busy()));
         if destroy {
             self.reason_set = false;
         }
@@ -2076,6 +2116,8 @@ struct UnsavedRound {
     quit: bool,
     /// The editors asked so far (their windows).
     asked: Vec<isize>,
+    /// The first veto starts one bounded grace period, even across repeated queries.
+    save_deadline: Option<Instant>,
 }
 
 /// Whether Core quits (`snip quit`) once each modified editor was asked and `unsaved` of
@@ -5082,6 +5124,13 @@ impl App {
             crate::record_flow::sweep_temporary_soon(&self.data_dir);
         } else if ours && msg.message == WM_TIMER && msg.wParam.0 == SESSION_TIMER {
             self.watch_the_session();
+        } else if ours && msg.message == WM_TIMER && msg.wParam.0 == SAVE_QUESTION_TIMER {
+            // SAFETY: our own window and timer. The drain after dispatch advances the round.
+            let _ = unsafe { KillTimer(Some(self.hwnd), SAVE_QUESTION_TIMER) };
+            // Even an early tick must end the wait once its only wake is gone.
+            if let Some(round) = &mut self.unsaved_round {
+                round.save_deadline = Some(Instant::now());
+            }
         } else if ours && msg.message == WM_TIMER && msg.wParam.0 == SETTINGS_TIMER {
             self.on_settings_timer();
         } else if !wake {
@@ -5599,7 +5648,8 @@ impl App {
         // A recovery can outlive its editor or have no editor at all.
         // Count a capture just once if the editor also has unsaved edits.
         let recovery = &self.waiting.recovery;
-        let unsaved = recovery.pending.len()
+        let unsaved = usize::from(self.capture_writes_pending())
+            + recovery.pending.len()
             + self
                 .editors
                 .iter()
@@ -5610,12 +5660,18 @@ impl App {
                 .count();
         UNSAVED_EDITORS.set(unsaved);
         let mut block = END_BLOCK.get();
+        if block.retry_until.is_some()
+            && !SAVES.with(|s| s.busy())
+            && (unsaved == 0 || self.unsaved_editors() != 0)
+        {
+            block.retry_until = None;
+        }
         if block.settle(unsaved) {
             // SAFETY: Core's own window, on its thread.
             if let Err(e) = unsafe { ShutdownBlockReasonDestroy(self.hwnd) } {
                 warn!("session end: cannot take the block's reason back: {e}");
             }
-            info!("session end: no unsaved edits left");
+            info!("session end: released the block");
         }
         END_BLOCK.set(block);
     }
@@ -5683,6 +5739,7 @@ impl App {
                 self.unsaved_round = Some(UnsavedRound {
                     quit,
                     asked: Vec::new(),
+                    save_deadline: None,
                 });
             }
         }
@@ -5704,6 +5761,12 @@ impl App {
             let kept = crate::editor_window::KEPT.get();
             if kept.cancelled || (round.quit && kept.save_failed) {
                 info!(quit = round.quit, ?kept, "editors asked: cancelled");
+                return;
+            }
+            // Asking an editor to close can join its writer. Never do that
+            // during sign-out while the disk may still be busy.
+            if !round.quit && (self.capture_writes_pending() || SAVES.with(|s| s.busy())) {
+                self.defer_sign_out(round);
                 return;
             }
             if self.editors.iter().any(|e| e.is_open() && e.asking()) {
@@ -5754,7 +5817,11 @@ impl App {
             || (!self.waiting.recovery.pending.is_empty() && self.away())
         {
             self.unsaved_round = Some(round);
-        } else if !self.confirm_loss(false) {
+        } else if !self.confirm_loss(if round.quit {
+            LossAction::Quit
+        } else {
+            LossAction::SignOut
+        }) {
             self.offer_cards(false);
         } else if round.quit {
             self.finish_quit(false);
@@ -5963,7 +6030,11 @@ impl App {
                 self.hook_ms = None;
                 self.capture(Start::Overlay(mode));
             }
-            Event::Saved { capture, outcome } => self.on_saved(capture, outcome),
+            Event::Saved {
+                capture,
+                outcome,
+                _reply,
+            } => self.on_saved(capture, outcome),
             Event::PinPngFailed(pin) => self.pin_png_failed(pin),
             Event::Preview {
                 capture,
@@ -8449,6 +8520,7 @@ impl App {
 
     /// Hands `job` to the saving thread, started for the first one. Whether it took it.
     fn send_save(&mut self, job: SaveJob) -> bool {
+        EndBlock::cancel_retry();
         SaveWorker::send(&mut self.saver, job, || {
             SaveWorker::start(self.mailbox.clone())
         })
@@ -8487,6 +8559,7 @@ impl App {
     }
 
     fn on_saved(&mut self, capture: u64, outcome: SaveOutcome) {
+        EndBlock::cancel_retry();
         if let Some(f) = self.waiting.recovery.get_mut(capture).filter(|f| f.saving) {
             f.saving = false;
             match outcome {
@@ -11651,7 +11724,7 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             END_BLOCK.set(block);
             match answer {
                 EndAnswer::Allow => {
-                    if unsaved > 0 {
+                    if unsaved > 0 && lp.0 & ENDSESSION_CRITICAL != 0 {
                         warn!(unsaved, "session end: forced, unsaved edits are lost");
                     }
                     LRESULT(1)
@@ -11665,7 +11738,7 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                             warn!("session end: cannot set the block's reason: {e}");
                         }
                     }
-                    info!(unsaved, "session end: held back for unsaved edits");
+                    info!(unsaved, "session end: held back for unsaved screenshots");
                     MAILBOX.with(|cell| {
                         if let Ok(slot) = cell.try_borrow()
                             && let Some(mailbox) = slot.as_ref()
@@ -11678,6 +11751,7 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
         }
         WM_ENDSESSION => {
+            EndBlock::cancel_retry();
             if wp.0 != 0 {
                 with_window_watch(Watch::stop);
                 let started = Instant::now();
@@ -17100,12 +17174,14 @@ mod tests {
                     kind: SaveFailure::Other,
                     ..
                 },
+                ..
             })
         ));
         assert_eq!(std::fs::read(&old).unwrap(), b"before");
         let Event::Saved {
             capture: 2,
             outcome,
+            ..
         } = events.try_recv().unwrap()
         else {
             panic!("missing second result");
@@ -17151,6 +17227,7 @@ mod tests {
         let Event::Saved {
             capture: 3,
             outcome,
+            ..
         } = events.try_recv().unwrap()
         else {
             panic!("missing result");
@@ -17216,6 +17293,7 @@ mod tests {
             let Event::Saved {
                 capture: 1,
                 outcome,
+                ..
             } = events.try_recv().unwrap()
             else {
                 panic!("missing save")
