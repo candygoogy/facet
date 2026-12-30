@@ -596,32 +596,37 @@ fn dialog_error(stage: &'static str, error: &windows::core::Error) {
     tracing::warn!(stage, code = error.code().0, "save dialog failed");
 }
 
+const MP4: (&str, &str, &str) = ("MP4 video", "*.mp4", "mp4");
+
 /// The Save as dialog for a video: one file type, "MP4 video" (`*.mp4`), opened in `folder`.
 /// Returns the chosen path, or `None` if the user cancelled or the dialog could not open.
 /// Call it on a UI thread, as [`save_as_dialog`].
 pub fn save_video_dialog(owner: isize, suggested: &str, folder: &Path) -> Option<PathBuf> {
-    save_one_type(owner, suggested, folder, "MP4 video", "*.mp4", "mp4", false)
+    save_one_type(owner, suggested, folder, MP4, None)
 }
 
 /// A trim is a new copy. The caller asks again if the chosen name is taken.
-pub fn save_trim_dialog(owner: isize, suggested: &str, folder: &Path) -> Option<PathBuf> {
-    save_one_type(owner, suggested, folder, "MP4 video", "*.mp4", "mp4", true)
+pub fn save_trim_dialog(
+    owner: isize,
+    suggested: &str,
+    folder: &Path,
+    title: &str,
+) -> Option<PathBuf> {
+    save_one_type(owner, suggested, folder, MP4, Some(title))
 }
 
 /// The Save as dialog for a GIF: one file type, "GIF" (`*.gif`), opened in `folder`.
 /// Returns the chosen path, or `None` if the user cancelled or the dialog could not open.
 pub fn save_gif_dialog(owner: isize, suggested: &str, folder: &Path) -> Option<PathBuf> {
-    save_one_type(owner, suggested, folder, "GIF", "*.gif", "gif", false)
+    save_one_type(owner, suggested, folder, ("GIF", "*.gif", "gif"), None)
 }
 
 fn save_one_type(
     owner: isize,
     suggested: &str,
     folder: &Path,
-    type_name: &str,
-    spec: &str,
-    extension: &str,
-    trim: bool,
+    (type_name, spec, extension): (&str, &str, &str),
+    trim_title: Option<&str>,
 ) -> Option<PathBuf> {
     let _com = Com::init(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
     let folder_name = wide_path(folder);
@@ -653,10 +658,9 @@ fn save_one_type(
             let _ = dialog.SetFolder(&item);
         }
         let options = dialog.GetOptions().ok()? | FOS_FORCEFILESYSTEM;
-        if trim {
-            dialog
-                .SetTitle(windows::core::w!("Save trimmed video with a new name"))
-                .ok()?;
+        if let Some(title) = trim_title {
+            let title = wide(title);
+            dialog.SetTitle(PCWSTR(title.as_ptr())).ok()?;
             dialog.SetOptions(options & !FOS_OVERWRITEPROMPT).ok()?;
         } else {
             dialog.SetOptions(options | FOS_OVERWRITEPROMPT).ok()?;

@@ -257,12 +257,15 @@ fn trim_feedback(cancel: &AtomicBool, percent: &dyn Fn(u32)) -> impl Fn(f32) -> 
     }
 }
 
-fn ask_for_trim(mut ask: impl FnMut() -> Option<PathBuf>) -> Option<PathBuf> {
+fn ask_for_trim(mut ask: impl FnMut(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    let mut title = "Save trimmed video with a new name";
     loop {
-        let path = ask()?;
-        if !path.try_exists().ok()? {
-            return Some(path);
-        }
+        let path = ask(title)?;
+        title = match path.try_exists() {
+            Ok(false) => return Some(path),
+            Ok(true) => "That name is taken. Choose a new name",
+            Err(_) => "Can’t check that location. Choose another folder",
+        };
     }
 }
 
@@ -718,11 +721,11 @@ impl State {
                         .and_then(|n| n.to_str())
                         .unwrap_or("Trimmed video");
                     let folder = src.parent().unwrap_or(Path::new(""));
-                    match ask_for_trim(|| {
+                    match ask_for_trim(|title| {
                         if flag.load(Ordering::Relaxed) {
                             None
                         } else {
-                            snip_output::save_trim_dialog(owner, name, folder)
+                            snip_output::save_trim_dialog(owner, name, folder, title)
                         }
                     }) {
                         Some(to) => write_trim(&src, range, &flag, &told, Some(&to)),
@@ -1140,10 +1143,21 @@ mod tests {
         let taken = dir.join("old.mp4");
         let fresh = dir.join("new.mp4");
         std::fs::write(&taken, b"keep").unwrap();
-        let mut choices = [taken.clone(), fresh.clone()].into_iter();
-        assert_eq!(ask_for_trim(|| choices.next()), Some(fresh));
+        for (bad, reason) in [
+            (taken.clone(), "taken"),
+            (PathBuf::from("bad\0name"), "location"),
+        ] {
+            let mut choices = [bad, fresh.clone()].into_iter();
+            let picked = ask_for_trim(|title| {
+                if choices.len() == 1 {
+                    assert!(title.contains(reason));
+                }
+                choices.next()
+            });
+            assert_eq!(picked.as_ref(), Some(&fresh));
+        }
         let mut cancel = [taken].into_iter();
-        assert_eq!(ask_for_trim(|| cancel.next()), None);
+        assert_eq!(ask_for_trim(|_| cancel.next()), None);
     }
 
     /// Placing a trimmed copy in a deep folder whose destination crosses Windows' 260-char
