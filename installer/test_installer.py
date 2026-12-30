@@ -9,6 +9,87 @@ SCRIPT = Path(__file__).with_name("snip.iss").read_text(encoding="utf-8")
 
 
 class InstallerTests(unittest.TestCase):
+    def test_setup_fixes_the_selected_log_even_after_an_elevated_install(self):
+        setup = SCRIPT.split("\n[Setup]\n", 1)[1].split("\n[InstallDelete]", 1)[0].splitlines()
+        self.assertIn("PrivilegesRequired=lowest", setup)
+        self.assertIn("UninstallDisplayName=Facet", setup)
+        self.assertNotIn("UninstallLogMode=overwrite", setup)
+        self.assertNotIn("UninstallLogMode=new", setup)
+        step = SCRIPT.split("procedure CurStepChanged(", 1)[1].split("\nend;", 1)[0]
+        self.assertRegex(step, r"if CurStep = ssPostInstall then\s+PreparePerUserUninstall\(\);")
+        prepare = SCRIPT.split("procedure PreparePerUserUninstall()", 1)[1].split("\nend;", 1)[0]
+        self.assertIn("ChangeFileExt(ExpandConstant('{uninstallexe}'), '.dat')", prepare)
+        self.assertNotIn("HandElevated", prepare)
+        self.assertNotIn("Exec(", prepare)
+        order = ["OpenPayload(Name, $C0000000, 0, 0, 3, $200000, 0)", "RepairUninstallHeader(Handle, Name",
+                 "CloseHandle(Handle)", "except", "Log("]
+        offsets = [prepare.index(op) for op in order]
+        self.assertEqual(offsets, sorted(offsets))
+
+    def test_log_repair_failure_preserves_the_committed_setup_result(self):
+        events = [line for line in SCRIPT.splitlines() if "GetCustomSetupExitCode" in line]
+        self.assertEqual(events, [])
+        prepare = SCRIPT.split("procedure PreparePerUserUninstall()", 1)[1].split("\nend;", 1)[0]
+        failure = prepare.split("except", 1)[1]
+        self.assertRegex(failure, r"Log\(.*GetExceptionMessage\(\)")
+        self.assertNotRegex(failure, "Abort|RaiseException")
+
+    def test_only_a_known_mark_can_warn_an_interactive_user(self):
+        prepare = SCRIPT.split("procedure PreparePerUserUninstall()", 1)[1].split("\nend;", 1)[0]
+        self.assertRegex(prepare, r"Marked := False;\s+try")
+        self.assertIn("RepairUninstallHeader(Handle, Name, Marked)", prepare)
+        self.assertRegex(prepare, r"if Marked and not WizardSilent\(\) then\s+MsgBox\(UninstallWarning, mbInformation, MB_OK\);")
+        self.assertEqual(prepare.count("MsgBox("), 1)
+        self.assertIn("Facet is installed and works.", SCRIPT)
+        self.assertIn("may ask for administrator permission", SCRIPT)
+
+    def test_clear_log_needs_no_write_even_at_an_unusual_path(self):
+        repair = SCRIPT.split("procedure RepairUninstallHeader(", 1)[1].split("\nend;", 1)[0]
+        self.assertRegex(repair, r"Marked := \(Flags and \$41\) <> 0;\s+if not Marked then Exit;")
+        for action in ("Info.Links <> 1", "FinalLogPath(", "WriteLogHeader("):
+            self.assertLess(repair.index("if not Marked then Exit;"), repair.index(action))
+
+    def test_failed_write_or_verification_restores_original_on_the_same_handle(self):
+        repair = SCRIPT.split("procedure RepairUninstallHeader(", 1)[1].split("\nend;", 1)[0]
+        self.assertIn("Original := Header;", repair)
+        self.assertLess(repair.index("Original := Header;"), repair.index("Header[332] :="))
+        self.assertRegex(repair, r"try\s+WriteLogHeader\(Handle, Header\);\s+except")
+        recovery = repair.split("except", 1)[1]
+        self.assertIn("WriteLogHeader(Handle, Original)", recovery)
+        self.assertNotIn("OpenPayload(", recovery)
+        self.assertIn("RaiseException(", recovery)
+
+    def test_only_the_per_user_facet_header_can_lose_privilege_flags(self):
+        self.assertIn("#if Ver != EncodeVer(6, 7, 4)", SCRIPT.split("[Setup]", 1)[0].splitlines())
+        repair = SCRIPT.split("procedure RepairUninstallHeader(", 1)[1].split("\nend;", 1)[0]
+        # 6.7.4 TUninstallLogHeader, with zero-based byte offsets.
+        self.assertIn("LogID = 'Inno Setup Uninstall Log (b) 64-bit';", SCRIPT)
+        self.assertIn("FacetID = '{B442F59C-7CA6-4B9E-86FF-1ABAFE01D65C}';", SCRIPT)
+        for field in ("not HeaderMatches(Header, 0, LogID)", "not HeaderMatches(Header, 64, FacetID)",
+                      "HeaderDWord(Header, 320) <> 1054", "HeaderDWord(Header, 328) <> Info.SizeLow",
+                      "(Flags and $80) <> 0", "(Flags and $02) <> 0", "Info.Attributes and $410",
+                      "not PathSame(Copy(Path, 1, Count), Name)", "HeaderDWord(Header, 444) <> HeaderCRC(Header)"):
+            self.assertLess(repair.index(field), repair.index("Header[332] :="))
+        order = ["ReadLogHeader(Handle, Header)", "Flags := Header[332]", "if not Marked then Exit",
+                 "Info.Links <> 1", "Header[332] := Flags and $BE", "CRC := HeaderCRC(Header)",
+                 "WriteLogHeader(Handle, Header)"]
+        offsets = [repair.index(op) for op in order]
+        self.assertEqual(offsets, sorted(offsets))
+        write = SCRIPT.split("procedure WriteLogHeader(", 1)[1].split("\nend;", 1)[0]
+        order = ["SeekLog(Handle", "WriteLog(Handle, Header, 448", "FlushFileBuffers(",
+                 "ReadLogHeader(Handle, Check)", "Check[I] <> Header[I]"]
+        offsets = [write.index(op) for op in order]
+        self.assertEqual(offsets, sorted(offsets))
+        self.assertEqual(write.count("WriteLog("), 1)
+
+    def test_hand_elevated_uninstall_still_stops_before_cleanup(self):
+        init = SCRIPT.split("function InitializeUninstall()", 1)[1].split("\nend;", 1)[0]
+        self.assertIn("Result := not HandElevated();", init)
+        self.assertNotIn("Exec(", init)
+        self.assertNotIn("Result := True", init)
+        self.assertIn("if not UninstallSilent() then", init)
+        self.assertIn("run Facet Setup again", init)
+
     def test_setup_cannot_publish_just_a_prefix_of_the_payload(self):
         # A lock or process death at any boundary used to leave this prefix new.
         files = [line for line in SCRIPT.splitlines() if line.startswith("Source:")]

@@ -11,9 +11,10 @@
          switches from crates/snip-update/src/install.rs (`launch`).
       2. Update with Facet closed.
       3. Interrupted update with facet.exe held open by another process.
+      4. In the repair trials, administrator installs followed by non-admin removal.
 
     When running under an elevated UAC-off account (such as GitHub Actions' runneradmin),
-    spawns Setup, Facet and the uninstaller under a standard-user restricted token
+    normally spawns Setup, Facet and the uninstaller under a standard-user restricted token
     (CreateRestrictedToken with LUA_TOKEN) so Inno Setup's `not IsAdmin()` and
     `facet-update.exe`'s `unelevated()` check see the same non-admin token a real user has.
 
@@ -333,7 +334,7 @@ public static class FacetUpdateTokenHelper
         described = true;
     }
 
-    public static bool IsCurrentProcessElevated()
+    public static bool IsCurrentProcessElevated(bool requireDefaultToken)
     {
         IntPtr token;
         if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, out token))
@@ -342,6 +343,17 @@ public static class FacetUpdateTokenHelper
         }
         try
         {
+            if (requireDefaultToken)
+            {
+                IntPtr kind = Marshal.AllocHGlobal(sizeof(int));
+                try
+                {
+                    if (!GetTokenInformation(token, TokenElevationType, kind, sizeof(int), out _))
+                        throw new Win32Exception(Marshal.GetLastWin32Error(), "GetTokenInformation(TokenElevationType)");
+                    if (Marshal.ReadInt32(kind) != 1) return false; // TokenElevationTypeDefault
+                }
+                finally { Marshal.FreeHGlobal(kind); }
+            }
             TOKEN_ELEVATION elev;
             int returned;
             if (!GetTokenInformation(token, TokenElevation, out elev, Marshal.SizeOf<TOKEN_ELEVATION>(), out returned))
@@ -493,7 +505,7 @@ function Format-CommandLine {
     return ($parts -join ' ')
 }
 
-$script:UseLuaToken = (-not $SkipTokenDrop) -and [FacetUpdateTokenHelper]::IsCurrentProcessElevated()
+$script:UseLuaToken = (-not $SkipTokenDrop) -and [FacetUpdateTokenHelper]::IsCurrentProcessElevated($false)
 if ($script:UseLuaToken) {
     Write-Host 'Runner process is elevated: launching installers and Facet under a standard-user LUA token.'
 }
@@ -669,10 +681,19 @@ function Assert-NewVersionRunningAndClean {
 }
 
 function Invoke-UninstallAndVerify {
-    param([Parameter(Mandatory = $true)][string]$Context)
+    param([Parameter(Mandatory = $true)][string]$Context, [switch]$Registered)
     $unins = Join-Path $AppDir 'unins000.exe'
     $facetExe = Join-Path $AppDir 'facet.exe'
-    Invoke-Program -File $unins -Arguments $script:UninstallSwitches -Seconds 60
+    $switches = $script:UninstallSwitches
+    if ($Registered) {
+        $apps = Get-ItemProperty -LiteralPath $UninstallKeyPath
+        $quoted = '"' + $unins + '"'
+        if ($apps.UninstallString -ne $quoted -or $apps.QuietUninstallString -ne "$quoted /SILENT") {
+            throw "[$Context] unexpected Apps uninstall commands"
+        }
+        $switches = @('/SILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
+    }
+    Invoke-Program -File $unins -Arguments $switches -Seconds 60
     $deadline = (Get-Date).AddSeconds(15)
     while ((Test-Path -LiteralPath $AppDir) -and (Get-Date) -lt $deadline) {
         Start-Sleep -Milliseconds 50
@@ -683,8 +704,75 @@ function Invoke-UninstallAndVerify {
     if (@(Get-CoreProcesses).Count -gt 0) {
         throw "[$Context] Core still running after uninstall"
     }
+    # The uninstaller finishes in a temporary copy that keeps SetupMutex until it exits.
+    # Until then another Setup says one is running.
+    $setup = $null
+    while ([Threading.Mutex]::TryOpenExisting('Local\Facet-Setup', [ref]$setup)) {
+        $setup.Dispose()
+        if ((Get-Date) -ge $deadline) { throw "[$Context] uninstaller still running" }
+        Start-Sleep -Milliseconds 50
+    }
     Assert-SettingsPreserved -Context "$Context (after uninstall)"
     Assert-Removed "$Context-after"
+}
+
+function Assert-UninstallPrivileges([string]$Context, [bool]$Admin) {
+    # 6.7.4 TUninstallLogHeader. Both privilege bits trigger a UAC request.
+    $data = [IO.File]::ReadAllBytes((Join-Path $AppDir 'unins000.dat'))
+    $id = 'Inno Setup Uninstall Log (b) 64-bit'
+    if ($data.Length -le 448 -or [Text.Encoding]::ASCII.GetString($data, 0, $id.Length) -cne $id -or
+        [BitConverter]::ToUInt32($data, 320) -ne 1054 -or [BitConverter]::ToUInt32($data, 328) -ne $data.Length) {
+        throw "[$Context] unexpected Inno uninstall log"
+    }
+    $flags = [BitConverter]::ToUInt32($data, 332)
+    Write-Host "[$Context] uninstall flags $flags"
+    if (($flags -band 0x80) -or [bool]($flags -band 1) -ne $Admin -or (!$Admin -and ($flags -band 0x40))) {
+        throw "[$Context] expected a per-user uninstall log with admin=$Admin"
+    }
+}
+
+function Invoke-AdminInstall([switch]$Upgrade) {
+    if (!$FaultTrials -or !$script:UseLuaToken -or $SkipTokenDrop -or
+        $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+        ![FacetUpdateTokenHelper]::IsCurrentProcessElevated($true)) {
+        throw 'Administrator trials require a disposable elevated runner without a split token'
+    }
+    $case = if ($Upgrade) { 'admin-upgrade' } else { 'admin-fresh' }
+    $setup = if ($Upgrade) { $oldInstallers['0.9.0'] } else { $NewSetup }
+    $version = if ($Upgrade) { '0.9.0' } else { $NewVersion }
+    Write-Host "== $case from $version"
+    Reset-UserState
+    Assert-Removed "$case-before"
+    Write-TestSettings
+    # UAC off means the user's normal token is already high. Setup starts
+    # Core, so send quit at the same integrity before the restricted run.
+    $log = Join-Path $WorkDir "$case.log"
+    $process = Start-Process -FilePath $setup -WindowStyle Hidden -PassThru -ArgumentList (
+        $script:FreshInstallSwitches + @('/LOG="' + $log + '"'))
+    if (!$process.WaitForExit(60000) -or $process.ExitCode) { throw "[$case] administrator install failed" }
+    $old = @(Wait-Applied)
+    if ($old.Count -ne 1 -or (Get-InstalledDisplayVersion) -ne $version) { throw "[$case] bad starting install" }
+    Assert-UninstallPrivileges $case $Upgrade.IsPresent
+    $quit = Start-Process -FilePath $facetExe -WindowStyle Hidden -PassThru -ArgumentList 'quit'
+    if (!$quit.WaitForExit(15000) -or $quit.ExitCode) { throw "[$case] quit failed" }
+    Wait-CoreStopped
+    Clear-PreviousRun
+    if ($Upgrade) {
+        $log = Join-Path $WorkDir "$case-update.log"
+        Invoke-Program -File $NewSetup -Arguments ($script:ManualSetupSwitches + @("/LOG=$log"))
+        Assert-UninstallPrivileges "$case-updated" $false
+    }
+    else {
+        [void][FacetUpdateTokenHelper]::RunLua($facetExe, (Format-CommandLine -FilePath $facetExe), $AppDir, 0)
+    }
+    # Setup can succeed even if its final uninstall log repair was blocked.
+    if (!(Select-String -LiteralPath $log -SimpleMatch 'Cleared uninstall privilege flags' -Quiet)) {
+        throw "[$case] missing evidence of a marked log and verified repair"
+    }
+    Assert-NewVersionRunningAndClean -Context $case -ExpectedVersion $NewVersion -ExpectedHashes $expectedHashes -PreviousPid $old[0].Id
+    Invoke-UninstallAndVerify -Context $case -Registered
+    if (Test-Path -LiteralPath $AppDir) { throw "[$case] install folder survived uninstall" }
+    Reset-UserState
 }
 
 function Reset-UserState {
@@ -1198,6 +1286,8 @@ if ($FaultTrials) {
             Invoke-UpdateFault -Case "damage-$name" -Candidate $interrupt -Missing $name
         }
         Invoke-UpdateFault -Case uninstall-interrupted -From $NewVersion -Candidate $interrupt
+        Invoke-AdminInstall -Upgrade
+        Invoke-AdminInstall
     }
     if ($FaultGroup -ne 'all') {
         if ((Get-FileHash -LiteralPath $NewSetup -Algorithm SHA256).Hash -ne $newSetupHash) {
