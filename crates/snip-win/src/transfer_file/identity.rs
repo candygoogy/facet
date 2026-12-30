@@ -50,6 +50,28 @@ pub fn hold(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+/// Open an attributes-only handle to the file `created` at `path` and verify
+/// both handles refer to the same file. Keeping this handle pins the file's
+/// identity for later cleanup without blocking readers, writers, renames or
+/// deletions.
+pub fn track(created: &File, path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+    let original = File::options()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .security_qos_flags(super::SECURITY_ANONYMOUS.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    if !same_file(&original, created)? {
+        return Err(io::Error::other("the created file has changed"));
+    }
+    Ok(original)
+}
+
 /// Take the public name out of circulation before passing it to another
 /// worker. The staging handle allows the rename into place. It alone
 /// cannot stop a later rename, so match the new handle while both live.

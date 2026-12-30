@@ -81,6 +81,93 @@ fn reversing_a_palette_change_keeps_its_shown_opacity() {
     assert!(!looks.running(later));
 }
 
+#[test]
+fn reversing_palette_fade_has_no_colour_jump() {
+    use std::time::{Duration, Instant};
+    let renderer = Renderer::new(Backend::Software).unwrap();
+    for scale in [100, 150, 200] {
+        let px = |d| dip_to_px(d, scale);
+        let (w, h) = (px(960.), px(670.));
+        let show = |look| {
+            panel(
+                scale,
+                w,
+                h,
+                FramePanel {
+                    on: true,
+                    look,
+                    swatch: 1,
+                    shape: [52, 12, 55, 0],
+                    ..Default::default()
+                },
+            )
+            .1
+        };
+        let a = show(1);
+        let b = show(2);
+        let mut looks = crate::FlyoutLooks::new(true);
+        let t0 = Instant::now();
+        let mid = t0 + Duration::from_millis(41);
+        let draw = |fly: &Flyout, looks: &crate::FlyoutLooks, at: Instant| {
+            let mut m = Motion::SETTLED;
+            looks.add_to(&mut m, at);
+            let mut target = renderer
+                .offscreen(Size {
+                    w: w as u32,
+                    h: h as u32,
+                })
+                .unwrap();
+            let mut p = target.begin().unwrap();
+            p.clear([33, 33, 33, 255]);
+            paint_flyout(&mut p, fly, true, [247, 209, 96, 255], None, &m);
+            p.finish().unwrap();
+            target.read_back().unwrap()
+        };
+        looks.update(Some(&a), t0);
+        looks.update(Some(&b), t0);
+        let fwd = draw(&b, &looks, mid);
+        looks.update(Some(&a), mid);
+        let back = draw(&a, &looks, mid);
+        let mid2 = mid + Duration::from_millis(12);
+        let back_later = draw(&a, &looks, mid2);
+        looks.update(Some(&b), mid2);
+        let fwd_again = draw(&b, &looks, mid2);
+        for i in 0..5 {
+            let rect = a
+                .controls
+                .iter()
+                .find(|c| c.id == ControlId::FrameItem(FrameItem::Swatch(i)))
+                .unwrap()
+                .rect;
+            let x = (rect.left + rect.right) as u32 / 2;
+            let y = (rect.top + rect.bottom) as u32 / 2;
+            for (phase, left, right) in [
+                (
+                    "first reversal",
+                    fwd.pixel(x, y).unwrap(),
+                    back.pixel(x, y).unwrap(),
+                ),
+                (
+                    "second reversal",
+                    back_later.pixel(x, y).unwrap(),
+                    fwd_again.pixel(x, y).unwrap(),
+                ),
+            ] {
+                let delta = left
+                    .iter()
+                    .zip(right)
+                    .map(|(l, r)| l.abs_diff(r))
+                    .max()
+                    .unwrap();
+                assert_eq!(
+                    delta, 0,
+                    "scale {scale} swatch {i} jumped at {phase}: {left:?} -> {right:?}"
+                );
+            }
+        }
+    }
+}
+
 fn row(scale: u32, width: i32) -> crate::Bar {
     let bar = markup_toolbar(
         ToolbarKind::Editor,

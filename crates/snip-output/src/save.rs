@@ -463,26 +463,101 @@ fn long_form(path: &Path) -> PathBuf {
     }
 }
 
+/// A newly created temporary file whose identity is kept through an
+/// attributes-only handle so failed hand-offs never remove a replacement.
+pub struct UniqueFile {
+    path: PathBuf,
+    original: Option<std::fs::File>,
+}
+
+impl UniqueFile {
+    /// The file's path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The file's path as a [`PathBuf`], for APIs taking `&[PathBuf]`.
+    pub fn path_buf(&self) -> &PathBuf {
+        &self.path
+    }
+
+    /// Removes the file if it is still the one created here. When identity
+    /// could not be recorded, leaves the file for the daily sweep.
+    pub fn remove(self) {
+        let Self { path, original } = self;
+        if let Some(original) = original {
+            let _ = snip_win::transfer_file::identity::remove_copy(&original, &path);
+            drop(original);
+        }
+    }
+
+    #[cfg(test)]
+    fn without_identity(path: PathBuf) -> Self {
+        Self {
+            path,
+            original: None,
+        }
+    }
+}
+
 /// Writes `bytes` to a new file `folder\name`, or, when a file has that name, to the next
 /// free numbered name, never over a file: for a file Facet makes for a moment (a pin
 /// dragged out). The name it got.
 pub fn write_unique(folder: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    write_unique_inner(folder, name, bytes, false).map(|file| file.path)
+}
+
+/// Like [`write_unique`], also keeping an attributes-only handle to the created file so
+/// [`UniqueFile::remove`] deletes only the file created here without blocking receivers.
+pub fn write_unique_tracked(
+    folder: &Path,
+    name: &str,
+    bytes: &[u8],
+) -> std::io::Result<UniqueFile> {
+    write_unique_inner(folder, name, bytes, true)
+}
+
+fn write_unique_inner(
+    folder: &Path,
+    name: &str,
+    bytes: &[u8],
+    track: bool,
+) -> std::io::Result<UniqueFile> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, SECURITY_ANONYMOUS,
+    };
     std::fs::create_dir_all(folder)?;
     let mut tried: Vec<PathBuf> = Vec::new();
     loop {
         let to = crate::unique_path(folder, name, |p| {
             tried.iter().any(|t| t == p) || p.symlink_metadata().is_ok()
         });
-        match std::fs::File::create_new(&to) {
+        let created = std::fs::OpenOptions::new()
+            .create_new(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .access_mode(FILE_GENERIC_WRITE.0 | DELETE.0)
+            .security_qos_flags(SECURITY_ANONYMOUS.0)
+            .share_mode(0)
+            .open(&to);
+        match created {
             Ok(mut file) => {
                 if let Err(e) = file.write_all(bytes) {
-                    drop(file);
-                    let _ = std::fs::remove_file(&to);
+                    let _ = snip_win::transfer_file::identity::remove(&file);
                     return Err(e);
                 }
-                return Ok(to);
+                let original = track
+                    .then(|| snip_win::transfer_file::identity::track(&file, &to).ok())
+                    .flatten();
+                drop(file);
+                return Ok(UniqueFile { path: to, original });
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tried.len() < MAX_TRIES => {
+            Err(e)
+                if (e.kind() == std::io::ErrorKind::AlreadyExists
+                    || (e.kind() == std::io::ErrorKind::PermissionDenied
+                        && to.symlink_metadata().is_ok()))
+                    && tried.len() < MAX_TRIES =>
+            {
                 tried.push(to);
             }
             Err(e) => return Err(e),
@@ -1006,6 +1081,42 @@ mod tests {
         assert_eq!(path, dir.join("a (2).png"));
         assert_eq!(std::fs::read(dir.join("a.png")).unwrap(), b"theirs");
         assert_eq!(std::fs::read(path).unwrap(), b"ours");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tracked_unique_file_allows_receiver_operations_and_checks_identity() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = fresh_dir("unique-tracked");
+
+        // Receiver can read exclusively (share_mode = 0), move or delete while tracked.
+        let tracked = write_unique_tracked(&dir, "shot.png", b"ours").unwrap();
+        let exclusive = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(tracked.path())
+            .expect("attributes handle must not block exclusive read");
+        drop(exclusive);
+        let moved = dir.join("moved.png");
+        std::fs::rename(tracked.path(), &moved).unwrap();
+        std::fs::write(tracked.path(), b"replacement").unwrap();
+        let path = tracked.path().to_path_buf();
+        tracked.remove();
+        assert_eq!(std::fs::read(&moved).unwrap(), b"ours");
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+
+        // Receiver can delete the tracked file while it is still tracked.
+        let deletable = write_unique_tracked(&dir, "del.png", b"bye").unwrap();
+        std::fs::remove_file(deletable.path()).unwrap();
+        drop(deletable);
+        assert!(!dir.join("del.png").exists());
+
+        // When identity could not be checked, remove leaves the file for the sweep.
+        let unknown = dir.join("unknown.png");
+        std::fs::write(&unknown, b"keep").unwrap();
+        UniqueFile::without_identity(unknown.clone()).remove();
+        assert_eq!(std::fs::read(&unknown).unwrap(), b"keep");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

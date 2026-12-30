@@ -224,14 +224,19 @@ impl State {
         }
     }
 
+    pub(super) fn frame_loading(&self) -> bool {
+        self.framing.as_ref().is_some_and(|a| {
+            a.load
+                .as_ref()
+                .is_some_and(|r| r.revision == self.markup.doc.revision())
+        })
+    }
+
     pub(super) fn frame_item(&mut self, item: FrameItem, p: Point) {
         use FrameItem::*;
         let mut s = self.frame_style;
         match item {
-            Toggle
-                if self.markup.doc.frame().is_some()
-                    || self.framing.as_ref().is_some_and(|a| a.load.is_some()) =>
-            {
+            Toggle if self.markup.doc.frame().is_some() || self.frame_loading() => {
                 self.commit_frame(None, s, false);
                 return;
             }
@@ -612,5 +617,59 @@ mod tests {
                 assert_eq!(restored.ratio, ratio);
             }
         }
+    }
+
+    #[test]
+    fn second_frame_press_during_wallpaper_load_opens_options_without_cancelling() {
+        use snip_geometry::frame::wallpaper::Position as Fit;
+        let e = super::super::spotlight::tests::editor();
+        let mut s = e.state.borrow_mut();
+        let source = s.full();
+        s.client = Size { w: 1400, h: 800 };
+        s.relayout();
+        let wall = Wallpaper::new(source, source, Fit::Fill, [40, 20, 10], None).unwrap();
+        let choices = Choices {
+            look: Look::Wallpaper,
+            blur: 0,
+            shadow: 0,
+            ..Choices::default()
+        };
+        let ready =
+            display::ReadyWallpaper::new(choices, Arc::new(wall), source, s.client).unwrap();
+        s.frame_style = choices;
+        let (send, receive) = mpsc::sync_channel(1);
+        let revision = s.markup.doc.revision();
+        s.active_frame().load = Some(Request {
+            revision,
+            choices,
+            receive,
+        });
+        s.frame_answers();
+        assert!(s.markup.doc.frame().is_none());
+
+        s.click_toolbar(ControlId::Frame, false);
+        assert!(
+            matches!(
+                s.markup.flyout.as_ref().map(|f| f.kind),
+                Some(FlyoutKind::Frame(_))
+            ),
+            "second Frame press while loading should open options"
+        );
+        assert!(
+            send.send(Ok(ready)).is_ok(),
+            "second Frame press while loading cancelled the wallpaper request"
+        );
+        s.frame_answers();
+        assert!(
+            s.markup.doc.frame().is_some(),
+            "wallpaper frame should arrive"
+        );
+        assert!(
+            matches!(
+                s.markup.flyout.as_ref().map(|f| f.kind),
+                Some(FlyoutKind::Frame(FramePanel { on: true, .. }))
+            ),
+            "options panel should stay open and show the frame as on"
+        );
     }
 }

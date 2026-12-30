@@ -79,7 +79,7 @@ impl State {
                 {
                     self.panel_value(id, n as u8);
                 }
-            } else if act == Some(Act::Press) {
+            } else if matches!(act, Some(Act::Press | Act::Toggle)) {
                 self.click_flyout(
                     id,
                     Point {
@@ -104,7 +104,7 @@ impl State {
             .as_ref()
             .is_some_and(|f| crate::markup::flyout_owner(f.kind) == id);
         self.row_focus = Some(id);
-        let invoke = act == Act::Press || (act == Act::Expand && !open);
+        let invoke = matches!(act, Act::Press | Act::Toggle) || (act == Act::Expand && !open);
         // Let the invoked command settle the light before closing its panel.
         if (!open || act == Act::Collapse) && !(invoke && self.spotting()) {
             self.leave_spot();
@@ -115,11 +115,17 @@ impl State {
             if id == ControlId::Frame && act == Act::Expand {
                 // Expanding the options must not edit an unframed picture.
                 self.expand_frame();
+                self.markup.refresh_toolbar();
+                self.focus_flyout(None);
+            } else if id == ControlId::Frame && act == Act::Toggle {
+                // Toggle switches the frame itself on and off without toggling options.
+                self.toggle_frame();
+                self.markup.refresh_toolbar();
             } else {
                 self.click_toolbar(id, false);
+                self.markup.refresh_toolbar();
+                self.focus_flyout(None);
             }
-            self.markup.refresh_toolbar();
-            self.focus_flyout(None);
         }
     }
 }
@@ -257,5 +263,157 @@ mod tests {
             Role::Slider(0, 100, 0)
         );
         assert!(tree.find(key(SpotItem::Clear)).is_some());
+    }
+
+    #[test]
+    fn frame_uia_toggle_switches_frame_on_and_off_without_affecting_press_or_expand() {
+        use windows::Win32::UI::Accessibility::{
+            ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, ToggleState_Off,
+            ToggleState_On,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW};
+
+        let e = super::super::spotlight::tests::editor();
+        let mut s = e.state.borrow_mut();
+        s.client = Size { w: 1400, h: 800 };
+        s.relayout();
+        let hwnd = s.hwnd;
+        let sync = |s: &mut State| {
+            let origin = s.to_screen(Point { x: 0, y: 0 });
+            let toolbar = s.markup.shown_toolbar();
+            let mut tree = uia::tree(&uia::Inputs {
+                bar: None,
+                toolbar,
+                focus: s.row_focus,
+                video: false,
+                window: None,
+            });
+            if let Some(bar) = toolbar {
+                tree.editor(bar, s.markup.flyout.as_ref(), s.flyout_focus, origin);
+            }
+            let bounds = s.client_rect().translate(origin.x, origin.y);
+            s.automation.get_or_insert_with(Default::default).update(
+                uia::View {
+                    tree,
+                    windows: vec![(hwnd.0 as isize, bounds)],
+                    size: None,
+                    keyboard: false,
+                    video: None,
+                },
+                Instant::now(),
+                false,
+            );
+        };
+        let drain_act = |s: &mut State| {
+            let mut msg = MSG::default();
+            // SAFETY: thread queue peek for our own hidden test window.
+            let got = unsafe {
+                PeekMessageW(
+                    &mut msg,
+                    Some(hwnd),
+                    uia::WM_UIA_ACT,
+                    uia::WM_UIA_ACT,
+                    PM_REMOVE,
+                )
+            }
+            .as_bool();
+            assert!(got, "expected WM_UIA_ACT from provider call");
+            s.automation_act(msg.wParam.0, msg.lParam.0 as i32);
+            sync(s);
+        };
+
+        sync(&mut s);
+        let frame_uid = Key::Control(Group::Toolbar, ControlId::Frame).uid();
+        let toggle = s
+            .automation
+            .as_ref()
+            .unwrap()
+            .toggle_provider(hwnd, frame_uid);
+        let expand = s
+            .automation
+            .as_ref()
+            .unwrap()
+            .expand_collapse_provider(hwnd, frame_uid);
+
+        // SAFETY: live provider for the test window's model.
+        unsafe {
+            assert_eq!(toggle.ToggleState().unwrap(), ToggleState_Off);
+            assert_eq!(
+                expand.ExpandCollapseState().unwrap(),
+                ExpandCollapseState_Collapsed
+            );
+            toggle.Toggle().unwrap();
+        }
+        drain_act(&mut s);
+        assert!(s.markup.doc.frame().is_some());
+        assert!(s.markup.flyout.is_none());
+        // SAFETY: live provider for the test window's model.
+        unsafe {
+            assert_eq!(toggle.ToggleState().unwrap(), ToggleState_On);
+            assert_eq!(
+                expand.ExpandCollapseState().unwrap(),
+                ExpandCollapseState_Collapsed
+            );
+            toggle.Toggle().unwrap();
+        }
+        drain_act(&mut s);
+        assert!(
+            s.markup.doc.frame().is_none(),
+            "second UIA Toggle must turn the frame off"
+        );
+        assert!(s.markup.flyout.is_none());
+        // Expand opens options without adding a frame; Toggle works while expanded too.
+        // SAFETY: live provider for the test window's model.
+        unsafe {
+            assert_eq!(toggle.ToggleState().unwrap(), ToggleState_Off);
+            assert_eq!(
+                expand.ExpandCollapseState().unwrap(),
+                ExpandCollapseState_Collapsed
+            );
+            expand.Expand().unwrap();
+        }
+        drain_act(&mut s);
+        assert!(s.markup.doc.frame().is_none());
+        assert!(s.markup.flyout.is_some());
+        // Toggle the switch inside the panel via UIA Toggle too.
+        let panel_toggle_uid =
+            Key::Control(Group::Toolbar, ControlId::FrameItem(FrameItem::Toggle)).uid();
+        let panel_toggle = s
+            .automation
+            .as_ref()
+            .unwrap()
+            .toggle_provider(hwnd, panel_toggle_uid);
+        // SAFETY: live provider for the test window's model.
+        unsafe {
+            assert_eq!(
+                expand.ExpandCollapseState().unwrap(),
+                ExpandCollapseState_Expanded
+            );
+            panel_toggle.Toggle().unwrap();
+        }
+        drain_act(&mut s);
+        assert!(s.markup.doc.frame().is_some());
+        // Toggle on the Frame toolbar button while expanded switches it back off.
+        // SAFETY: live provider for the test window's model.
+        unsafe {
+            toggle.Toggle().unwrap();
+        }
+        drain_act(&mut s);
+        assert!(s.markup.doc.frame().is_none());
+        assert!(s.markup.flyout.is_some());
+        // SAFETY: live provider for the test window's model.
+        unsafe {
+            expand.Collapse().unwrap();
+        }
+        drain_act(&mut s);
+        assert!(s.markup.flyout.is_none());
+
+        // Ordinary activation stays as before: first press adds frame, second opens options, third closes.
+        s.click_toolbar(ControlId::Frame, false);
+        assert!(s.markup.doc.frame().is_some() && s.markup.flyout.is_none());
+        s.click_toolbar(ControlId::Frame, false);
+        assert!(s.markup.doc.frame().is_some() && s.markup.flyout.is_some());
+        s.click_toolbar(ControlId::Frame, false);
+        assert!(s.markup.doc.frame().is_some() && s.markup.flyout.is_none());
     }
 }

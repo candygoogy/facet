@@ -210,7 +210,7 @@ impl Flyout {
     }
 
     pub(super) fn resizing_frame(&self, motion: &Motion) -> Option<Self> {
-        let &(old, t, rect) = motion.frame_previous.as_deref()?;
+        let &(old, t, rect, _) = motion.frame_previous.as_deref()?;
         let FlyoutKind::Frame(panel) = self.kind else {
             return None;
         };
@@ -318,7 +318,7 @@ impl FlyoutPainting<'_> {
             .frame_enabled
             .unwrap_or(if panel.on { 1. } else { 0. });
         let body = |p: &mut Painter<'_>| {
-            if let Some(&(old, t, rect)) = self.motion.frame_previous.as_deref() {
+            if let Some(&(old, t, rect, reversed)) = self.motion.frame_previous.as_deref() {
                 let ghost = self.f.previous_frame(old, rect);
                 let previous = FlyoutPainting {
                     f: &ghost,
@@ -335,10 +335,21 @@ impl FlyoutPainting<'_> {
                     palette.bottom = space.rect.top as f32;
                 }
                 p.clip(palette, |p| {
-                    p.opacity_within(palette, 1. - t, |p| {
-                        previous.frame_options(p, old, Some(palette))
-                    });
-                    p.opacity_within(palette, t, |p| self.frame_options(p, panel, Some(palette)));
+                    if reversed {
+                        p.opacity_within(palette, t, |p| {
+                            self.frame_options(p, panel, Some(palette))
+                        });
+                        p.opacity_within(palette, 1. - t, |p| {
+                            previous.frame_options(p, old, Some(palette))
+                        });
+                    } else {
+                        p.opacity_within(palette, 1. - t, |p| {
+                            previous.frame_options(p, old, Some(palette))
+                        });
+                        p.opacity_within(palette, t, |p| {
+                            self.frame_options(p, panel, Some(palette))
+                        });
+                    }
                 });
                 self.frame_options(p, panel, None);
             } else {
