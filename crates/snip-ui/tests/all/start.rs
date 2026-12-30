@@ -165,6 +165,8 @@ fn measure_main_open_on_screen() {
 }
 
 /// Memory in the same process, after GPUI has let go of the window and GPU.
+/// Set SNIP_UI_LINGER_MS to the usual 180000 to sample again after
+/// 15 seconds and wait for the real idle deadline on the last close.
 #[test]
 #[ignore = "desktop-measure: repeatedly opens Home and Settings on the desktop"]
 fn measure_main_memory_on_screen() {
@@ -226,6 +228,9 @@ fn measure_main(memory: bool) {
     let instance = snip_ipc::ui_instance(Some(dir));
     let include_idle =
         !memory && std::env::var("SNIP_UI_WARM_HEADLESS").is_ok_and(|value| value.trim() == "1");
+    let usual_linger = memory
+        && std::env::var("SNIP_UI_LINGER_MS")
+            .is_ok_and(|v| v.trim().parse::<u128>().ok() == Some(snip_ui::LINGER.as_millis()));
     let launch = |args: &[&str], headless: bool| {
         let mut command = test_command_with_others(&exe, KeptApartBy::DataFolder).unwrap();
         command
@@ -242,6 +247,9 @@ fn measure_main(memory: bool) {
                 Stdio::piped()
             })
             .stderr(Stdio::null());
+        if usual_linger {
+            command.env_remove("SNIP_UI_LINGER_MS");
+        }
         if headless {
             command.env("SNIP_UI_WARM_HEADLESS", "1");
         }
@@ -255,6 +263,7 @@ fn measure_main(memory: bool) {
     if memory {
         let (mut ui, _) = launch(&["home"], false);
         let pid = ui.0.id();
+        let mut closed = Instant::now();
         for round in 1..=12 {
             for (page, title) in [
                 ("home", snip_ui::Open::Home.title()),
@@ -270,6 +279,7 @@ fn measure_main(memory: bool) {
                 assert!(within_wait(shown), "opening {page} {round}");
                 let live = private_mib(&ui.0);
                 assert!(within_wait(|| !shown()), "closing {page} {round}");
+                closed = Instant::now();
                 // Allow the platform to detach before sampling the idle process.
                 std::thread::sleep(Duration::from_millis(300));
                 assert!(!ended(&mut ui.0));
@@ -277,7 +287,23 @@ fn measure_main(memory: bool) {
                 println!("round={round} page={page} open_mib={live:.2} closed_mib={idle:.2}");
             }
         }
+        if usual_linger {
+            std::thread::sleep(Duration::from_secs(15).saturating_sub(closed.elapsed()));
+            assert!(!ended(&mut ui.0));
+            println!("idle_15s_mib={:.2}", private_mib(&ui.0));
+
+            // Leave the idle interval quiet. Observe exit only near the
+            // deadline, allowing the usual WAIT on either side of it.
+            std::thread::sleep(snip_ui::LINGER.saturating_sub(closed.elapsed() + WAIT));
+            assert!(!ended(&mut ui.0), "helper exited before the idle deadline");
+            while closed.elapsed() < snip_ui::LINGER && !ended(&mut ui.0) {
+                std::thread::sleep(POLL);
+            }
+        }
         finish(&mut ui.0);
+        if usual_linger {
+            println!("idle_exit_ms={}", closed.elapsed().as_millis());
+        }
         return;
     }
     let mut pages = [
