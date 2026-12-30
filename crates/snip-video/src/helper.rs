@@ -287,6 +287,14 @@ pub fn parse_command(args: &[String]) -> Result<(link::Folders, Launch), String>
     Ok((folders, parse_args(rest)?))
 }
 
+// Only the checked pipe can carry a file to a running helper.
+fn instance_args<'a>(launch: &Launch, args: &'a [String]) -> &'a [String] {
+    match launch {
+        Launch::Record => args,
+        Launch::Clip(_) | Launch::ExternalClip(_) => &[],
+    }
+}
+
 /// Reads the command itself (`record`, `clip <path>`).
 pub fn parse_args(args: &[String]) -> Result<Launch, String> {
     match args {
@@ -325,8 +333,6 @@ enum Event {
     DecodersGone,
     /// Did the device give memory back, or did a new Start get there first?
     CleanupDone(bool),
-    /// A second launch's arguments.
-    Args(Vec<String>),
     /// The session locked or was disconnected, the PC is going to sleep or the display
     /// turned off.
     Away(snip_win::Away),
@@ -533,12 +539,34 @@ fn sweep_leftovers() {
     }
 }
 
+fn clip_request(launch: Launch) -> Option<VideoRequest> {
+    match launch {
+        Launch::ExternalClip(path) => Some(VideoRequest::OpenExternalClip { path }),
+        Launch::Clip(path) => Some(VideoRequest::OpenClip { path }),
+        Launch::Record => None,
+    }
+}
+
 /// Runs the helper until it is done; the process's exit code.
 pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
     let _ = snip_win::set_dpi_awareness();
-    let guard = match single_instance(&link::instance_name(), args) {
+    let guard = match single_instance(&link::instance_name(), instance_args(&launch, args)) {
         // Not 0: Core tells this apart from a crash and watches the running helper instead.
-        Ok(InstanceLaunch::Forwarded) => return FORWARDED_EXIT,
+        Ok(InstanceLaunch::Forwarded) => {
+            // A helper can outlive Core. Re-send this launch on the checked pipe.
+            if let Some(request) = clip_request(launch) {
+                let Some(pipe) = link::core_pipe() else {
+                    return 1;
+                };
+                if !matches!(
+                    snip_ipc::send_as::<VideoProtocol>(&video_pipe_name(&pipe), &request, 2000),
+                    Ok(VideoReply::Ok)
+                ) {
+                    return 1;
+                }
+            }
+            return FORWARDED_EXIT;
+        }
         Ok(InstanceLaunch::First(g)) => g,
         Err(e) => {
             error!("cannot start: {e}");
@@ -551,13 +579,9 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
     // SAFETY: plain call.
     let waker = Waker(unsafe { GetCurrentThreadId() });
     let (tx, rx) = mpsc::channel::<Event>();
-    {
-        let tx = tx.clone();
-        guard.on_args(move |a| {
-            let _ = tx.send(Event::Args(a));
-            waker.wake();
-        });
-    }
+    // A window message cannot establish the sender. Discard its payload,
+    // including any command that arrived before the server started.
+    guard.on_args(|_| {});
     let server = {
         let tx = tx.clone();
         Server::listen_as::<VideoProtocol>(&video_pipe_name(&core_pipe), move |req| {
@@ -1256,20 +1280,6 @@ impl App {
                         self.cleanups_due -= 1;
                     }
                 }
-                Event::Args(a) => match parse_command(&a).map(|(_, l)| l) {
-                    // A second `clip <path>`: as the pipe's OpenClip.
-                    Ok(Launch::ExternalClip(path)) => {
-                        let _ = self.open_video(path, true);
-                    }
-                    Ok(Launch::Clip(path)) => {
-                        let answer = self.open_clip(path);
-                        info!(
-                            accepted = matches!(answer, VideoReply::Ok),
-                            "another launch: clip"
-                        );
-                    }
-                    _ => info!("another launch"),
-                },
                 // As the Stop button; a countdown is discarded. Refused, and nothing to do,
                 // with no recording or once Core's own Stop came first.
                 Event::Away(why) => {
@@ -3329,6 +3339,29 @@ mod tests {
             Some(t.join("settings.toml"))
         );
         assert!(a(&["--data", r"C:\x", "--data", r"C:\y", "record"]).is_err());
+    }
+
+    #[test]
+    fn windows_review_forwarded_arguments_must_not_open_external_files() {
+        let args = ["external-clip".to_owned(), r"D:\file.mp4".to_owned()];
+        assert!(matches!(
+            parse_command(&args),
+            Ok((_, Launch::ExternalClip(_)))
+        ));
+        for command in ["clip", "external-clip"] {
+            let words = [command.into(), args[1].clone()];
+            let (_, launch) = parse_command(&words).unwrap();
+            assert!(instance_args(&launch, &words).is_empty());
+            let expected = PathBuf::from(&args[1]);
+            assert_eq!(
+                clip_request(launch),
+                Some(if command == "clip" {
+                    VideoRequest::OpenClip { path: expected }
+                } else {
+                    VideoRequest::OpenExternalClip { path: expected }
+                })
+            );
+        }
     }
 
     /// Re-review N2: "forwarded" has a code of its own: none of the helper's other codes
