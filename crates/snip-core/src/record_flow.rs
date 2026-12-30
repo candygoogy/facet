@@ -525,6 +525,7 @@ impl Recorder {
     /// Only a still unreported Start gets another try, once.
     fn retry_after_exit(&mut self, code: u32) -> bool {
         self.requests.retire();
+        self.clip_names = ClipNames::default();
         if self.resent || self.phase != Phase::Starting {
             return false;
         }
@@ -1099,7 +1100,11 @@ impl Recorder {
             info!(code, "record: facet-video.exe ended");
             return Vec::new();
         }
-        self.give_back_name();
+        // No prepare worker of this helper can reach the file any more.
+        if let Some(path) = self.taken.take() {
+            let_go_of_clip(&path);
+        }
+        self.settle_note();
         if code == DLL_NOT_FOUND_EXIT && self.phase == Phase::Starting {
             error!("record: facet-video.exe cannot start: a DLL it needs is missing");
             self.phase = Phase::Idle;
@@ -1335,20 +1340,15 @@ pub(crate) fn clip_path(folder: &Path, when: LocalTime) -> PathBuf {
 }
 
 /// A discarded countdown can still have a prepare worker on its way to the file.
-/// Keep its name taken for the rest of that clock second even when Core has
-/// already removed the empty reservation. The next second has a new name.
+/// Keep its name taken until the helper exits, even if the clock goes back
+/// after Core removed the empty reservation.
 #[derive(Default)]
 struct ClipNames {
-    when: Option<LocalTime>,
     released: Vec<PathBuf>,
 }
 
 impl ClipNames {
     fn take(&mut self, folder: &Path, when: LocalTime) -> PathBuf {
-        if self.when != Some(when) {
-            self.when = Some(when);
-            self.released.clear();
-        }
         if self.released.is_empty() {
             return clip_path(folder, when);
         }
@@ -1358,7 +1358,11 @@ impl ClipNames {
         // On a folder error the helper reports the problem as in clip_path.
         let _ = std::fs::create_dir_all(folder);
         unique_path(folder, &name, |p| {
-            if self.released.iter().any(|t| t == p) {
+            if self
+                .released
+                .iter()
+                .any(|t| snip_ipc::clip_names_may_match(t, p))
+            {
                 return true;
             }
             match std::fs::File::create_new(p) {
@@ -2159,6 +2163,60 @@ pub(crate) mod tests {
         assert_eq!(fresh, dir.join(file_name(Kind::Recording, at, "mp4")));
         std::fs::remove_file(fresh).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn a_discarded_prepare_keeps_its_name_when_the_clock_goes_back() {
+        let dir = record_path(&format!("clock-{}", std::process::id()));
+        let mut r = quiet_recorder();
+        let at = LocalTime {
+            year: 2026,
+            month: 12,
+            day: 30,
+            hour: 10,
+            minute: 5,
+            second: 6,
+        };
+        let first = r.clip_names.take(&dir, at);
+        r.clip_names.release(first.clone());
+        let later = r.clip_names.take(&dir, LocalTime { second: 7, ..at });
+        r.clip_names.release(later);
+        // A forwarding launch left the same prepare worker running.
+        assert!(r.on_exit(0, u32::from(HELPER_FORWARDED_EXIT)).is_empty());
+        let again = r.clip_names.take(&dir, at);
+        r.clip_names.release(again.clone());
+        // Once the worker's process really ended, the plain name is free again.
+        assert!(r.on_exit(0, 0).is_empty());
+        let free = r.clip_names.take(&dir, at);
+        std::fs::remove_file(&free).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert_ne!(again, first);
+        assert_eq!(free, first);
+    }
+
+    #[test]
+    fn a_second_spelling_of_the_recordings_folder_keeps_pending_names() {
+        let dir = record_path(&format!("alias-{}", std::process::id()));
+        let mut names = ClipNames::default();
+        let at = LocalTime {
+            year: 2026,
+            month: 12,
+            day: 30,
+            hour: 11,
+            minute: 49,
+            second: 0,
+        };
+        let first = names.take(&dir, at);
+        names.release(first.clone());
+        let alias = std::fs::canonicalize(&dir).unwrap();
+        let same_folder = names.take(&alias, at);
+        let other_folder = names.take(&dir.join("other"), at);
+        std::fs::remove_file(&same_folder).unwrap();
+        std::fs::remove_file(&other_folder).unwrap();
+        std::fs::remove_dir(dir.join("other")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert_ne!(same_folder.file_name(), first.file_name());
+        assert_eq!(other_folder.file_name(), first.file_name());
     }
 
     /// The same path may be free again after the user moves the previous recording.
