@@ -363,6 +363,17 @@ const MK_MBUTTON: usize = 0x0010;
 /// The editor's failures, each a [`ToastKind::Problem`] in its toast, in
 /// Snipping Tool's words: "Couldn't save that image." (`ErrorSaving`).
 pub(crate) const SAVE_FAILED: &str = "Couldn\u{2019}t save that image.";
+/// See [`SAVE_FAILED`]: Save as under a free name found a file that appeared meanwhile.
+pub(crate) const SAVE_EXISTS: &str = "Couldn\u{2019}t save: another file already has that name";
+
+/// The problem toast for a failed picture save of `kind`.
+pub(crate) fn save_failed_text(kind: snip_win::SaveFailure) -> &'static str {
+    if kind == snip_win::SaveFailure::AlreadyExists {
+        SAVE_EXISTS
+    } else {
+        SAVE_FAILED
+    }
+}
 /// See [`SAVE_FAILED`]: `ErrorCopyToClipboard`.
 const COPY_FAILED: &str = "Couldn\u{2019}t copy that image.";
 /// As the two above, for "Pin to screen".
@@ -1023,6 +1034,8 @@ struct State {
     /// The newest request's pending file. None if it failed before queuing,
     /// even while older writers still have answers to send.
     saving_to: Option<PathBuf>,
+    /// The newest in-flight request, so a follow-up Save inherits its new-name rule.
+    saving_request: Option<Replacement>,
     /// The background saves whose answer is not read yet.
     saves_out: usize,
     /// WM_CLOSE can drain a failed answer just before it asks whether to close.
@@ -1696,6 +1709,7 @@ impl Editor {
             first_frame: None,
             save_running: None,
             saving_to: None,
+            saving_request: None,
             saves_out: 0,
             failed_save: false,
             saving_drawing: 0,
@@ -5589,6 +5603,7 @@ impl State {
         self.saves_out = self.saves_out.saturating_sub(saves.len());
         if self.saves_out == 0 {
             self.saving_to = None;
+            self.saving_request = None;
         }
         let mut all = true;
         for (drawing, original, outcome, finished) in saves {
@@ -5616,7 +5631,7 @@ impl State {
         if self.saves_out != 0 {
             self.markup.doc.mark_saved_revision(None);
         }
-        (self.saving_to, self.saves_out) = (None, 0);
+        (self.saving_to, self.saving_request, self.saves_out) = (None, None, 0);
         all
     }
 
@@ -5625,7 +5640,7 @@ impl State {
     fn save_as(&mut self, how: Saving) -> bool {
         #[cfg(test)]
         if let Some(path) = self.test_save_path.take() {
-            return self.save_to(path, ImageFormat::Png, how);
+            return self.save_with(Replacement::checked(path), ImageFormat::Png, how);
         }
         #[cfg(test)]
         if let Some(asked) = &mut self.test_picker_cancelled {
@@ -5660,7 +5675,7 @@ impl State {
         else {
             return false;
         };
-        self.save_to(path, format, how)
+        self.save_with(Replacement::checked(path), format, how)
     }
 
     /// "Save" in More: over the open file, or the one a Save as is still writing (its save
@@ -5680,7 +5695,12 @@ impl State {
         match target {
             Some(path) => {
                 let format = snip_output::format_of(&path).unwrap_or(ImageFormat::Png);
-                self.save_to(path, format, how)
+                // Behind a Save as that is still writing, this keeps its rule for a new name.
+                let request = match &self.saving_request {
+                    Some(running) if running.path() == path => running.follow(),
+                    _ => Replacement::new(path),
+                };
+                self.save_with(request, format, how)
             }
             None => self.save_as(how),
         }
@@ -5772,16 +5792,22 @@ impl State {
         self.output_pixels()
     }
 
-    /// Saves the picture as it is now to `path`. Waiting (`how`), true once saved; in the
+    #[cfg(test)]
+    fn save_to(&mut self, path: PathBuf, format: ImageFormat, how: Saving) -> bool {
+        self.save_with(Replacement::new(path), format, how)
+    }
+
+    /// Saves the picture as it is now to `request`. Waiting (`how`), true once saved; in the
     /// background, the file is encoded and written on a thread of its own and its answer
     /// comes through [`Answers::saves`] ([`State::saved`]): true once it is under way. Saves
     /// are written in the order asked for, so an older drawing never lands on a newer one.
-    fn save_to(&mut self, path: PathBuf, format: ImageFormat, how: Saving) -> bool {
+    fn save_with(&mut self, request: Replacement, format: ImageFormat, how: Saving) -> bool {
         if let Some(id) = self.capture {
             self.requests.push(EditorRequest::CaptureSaving(id));
         }
         self.saving_to = None;
-        if path.file_name().is_none() {
+        self.saving_request = None;
+        if request.path().file_name().is_none() {
             self.save_failed();
             return false;
         }
@@ -5793,7 +5819,6 @@ impl State {
             return false;
         };
         self.frame_write(drawing);
-        let request = Replacement::new(path.clone());
         if self.auto_copy {
             if let SaveInput::Framed(output) = &b
                 && self.drop_copy_back()
@@ -5854,7 +5879,8 @@ impl State {
             {
                 Ok(running) => {
                     self.save_running = Some(running);
-                    self.saving_to = Some(path);
+                    self.saving_to = Some(request.path().to_path_buf());
+                    self.saving_request = Some(request);
                     self.saving_drawing = drawing;
                     self.saves_out += 1;
                     return true;
@@ -5909,7 +5935,7 @@ impl State {
             }
             SaveOutcome::NeedsOtherFolder { kind, .. } => {
                 warn!(?kind, "editor: not saved");
-                self.save_failed();
+                self.save_failed_with(save_failed_text(kind));
                 false
             }
         }
@@ -5917,11 +5943,15 @@ impl State {
 
     /// A save failed: it says so in the toast, as every message of the window.
     fn save_failed(&mut self) {
+        self.save_failed_with(SAVE_FAILED);
+    }
+
+    fn save_failed_with(&mut self, text: &'static str) {
         self.failed_save = true;
         note_kept(|k| k.save_failed = true);
         self.end_press();
-        warn!("editor: {SAVE_FAILED}");
-        self.show_toast(ToastKind::Problem, SAVE_FAILED.into());
+        warn!("editor: {text}");
+        self.show_toast(ToastKind::Problem, text.into());
     }
 
     // ---------- Closing ----------
@@ -9361,6 +9391,67 @@ mod tests {
             // With every answer read, Save is over the open file again.
             assert!(e.state.borrow().saving_to.is_none());
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn editor_save_as_free_name_never_replaces_a_late_arrival() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-save-new-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let chosen = dir.join("chosen.png");
+        let e = plain_editor(None, false);
+        e.mark_modified_for_tests();
+        let (release, gate) = std::sync::mpsc::channel();
+        {
+            let mut s = e.state.borrow_mut();
+            s.save_gate = Some(gate);
+            s.test_save_path = Some(chosen.clone());
+            assert!(s.save_as(Saving::Background));
+            // Another program puts a file at the chosen free name before writing finishes.
+            std::fs::write(&chosen, b"other program").unwrap();
+            // A follow-up Save while the first is still running must not replace it either.
+            assert!(s.save_over_file(Saving::Background));
+        }
+        release.send(()).unwrap();
+        assert!(!e.state.borrow_mut().finish_saves());
+        assert_eq!(std::fs::read(&chosen).unwrap(), b"other program");
+        assert!(e.is_modified());
+        assert!(e.state.borrow().file.is_none());
+        assert!(e.state.borrow().failed_save);
+        assert_eq!(toast_kind(&e), Some(ToastKind::Problem));
+        assert_eq!(e.toast().as_deref(), Some(SAVE_EXISTS));
+
+        // Choosing another free name succeeds and leaves the other program's file alone.
+        let other = dir.join("other.png");
+        e.state.borrow_mut().test_save_path = Some(other.clone());
+        assert!(e.state.borrow_mut().save_as(Saving::Wait));
+        assert!(!e.is_modified());
+        assert_eq!(e.state.borrow().file.as_deref(), Some(other.as_path()));
+        assert_eq!(std::fs::read(&chosen).unwrap(), b"other program");
+
+        // Choosing an existing file in Save as (confirmed overwrite) still replaces it.
+        e.mark_modified_for_tests();
+        e.state.borrow_mut().test_save_path = Some(chosen.clone());
+        assert!(e.state.borrow_mut().save_as(Saving::Wait));
+        assert!(!e.is_modified());
+        assert_ne!(std::fs::read(&chosen).unwrap(), b"other program");
+
+        // A follow-up Save while a new-name Save as is still running succeeds when free.
+        let fresh = dir.join("fresh.png");
+        let (release, gate) = std::sync::mpsc::channel();
+        {
+            let mut s = e.state.borrow_mut();
+            s.save_gate = Some(gate);
+            s.test_save_path = Some(fresh.clone());
+            assert!(s.save_as(Saving::Background));
+            assert!(s.save_over_file(Saving::Background));
+        }
+        release.send(()).unwrap();
+        assert!(e.state.borrow_mut().finish_saves());
+        assert!(fresh.is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

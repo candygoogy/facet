@@ -4890,7 +4890,12 @@ impl App {
             Some(Show::NotifyFailure(id)) => self.notify_failure(id),
             Some(Show::Failure(id)) => self.show_failure(id),
             Some(Show::SaveWarning(id, area)) => {
-                let line = crate::editor_window::SAVE_FAILED;
+                let line = match self.waiting.recovery.get(id).map(|f| &f.note) {
+                    Some(PreviewNote::SaveFailed { kind, .. }) => {
+                        crate::editor_window::save_failed_text(*kind)
+                    }
+                    _ => crate::editor_window::SAVE_FAILED,
+                };
                 let says = ToastSays::Say(snip_render::ToastKind::Problem, line);
                 let shown = self.try_toast(area, says);
                 let state = if shown {
@@ -8307,7 +8312,7 @@ impl App {
         if ask_where {
             let suggested = file_name(Kind::Screenshot, local_now(), extension(format));
             if let Some((path, format)) = self.choose_save_path(&suggested) {
-                self.queue_save(id, SaveTarget::Exact(Replacement::new(path)), format);
+                self.queue_save(id, SaveTarget::Exact(Replacement::checked(path)), format);
             }
         }
         self.show_preview();
@@ -9218,7 +9223,11 @@ impl App {
         let Some((path, format)) = self.choose_save_path(&suggested) else {
             return;
         };
-        self.queue_save(capture, SaveTarget::Exact(Replacement::new(path)), format);
+        self.queue_save(
+            capture,
+            SaveTarget::Exact(Replacement::checked(path)),
+            format,
+        );
     }
 
     fn choose_save_path(&self, suggested: &str) -> Option<(PathBuf, ImageFormat)> {
@@ -9907,7 +9916,7 @@ impl App {
         let sent = self.send_save(SaveJob {
             capture,
             picture: SavePicture::Pin(png, format),
-            target: SaveTarget::Exact(Replacement::new(path)),
+            target: SaveTarget::Exact(Replacement::checked(path)),
             pin: None,
         });
         if !sent {
@@ -9933,12 +9942,12 @@ impl App {
                 info!("pin: saved");
                 self.resolve_capture(source.id, Instant::now(), Some(path));
             }
-            SaveOutcome::NeedsOtherFolder { .. } if source.saved.is_some() => {
+            SaveOutcome::NeedsOtherFolder { kind, .. } if source.saved.is_some() => {
                 self.show_toast(
                     source.warning_area.unwrap_or_default(),
                     ToastSays::Say(
                         snip_render::ToastKind::Problem,
-                        crate::editor_window::SAVE_FAILED,
+                        crate::editor_window::save_failed_text(kind),
                     ),
                 );
             }
@@ -18396,6 +18405,202 @@ enabled = false
     #[test]
     fn a_late_save_failure_offers_the_first_picture_after_a_second_copy() {
         recover_after_second_copy(false);
+    }
+
+    #[test]
+    fn save_as_callers_never_replace_a_late_arrival_at_a_free_name() {
+        // 1. Quick markup Save as: refuses late arrival, enters recovery with a clear reason,
+        // lets the user pick another name, and still replaces a file confirmed as existing.
+        {
+            let mut p = SaveProbe::new();
+            let chosen = p.dir.join("quick-markup.png");
+            p.app.test_save_elsewhere = Some(chosen.clone());
+            p.start_copy(1, CaptureOutput::SaveAs);
+            let job = p.jobs.try_recv().unwrap().0;
+            std::fs::write(&chosen, b"other quick").unwrap();
+            let outcome = save(job.picture, &job.target, job.pin, |_, _, _| unreachable!());
+            assert!(
+                matches!(
+                    outcome,
+                    SaveOutcome::NeedsOtherFolder {
+                        kind: SaveFailure::AlreadyExists,
+                        stage: snip_output::SaveStage::Replace,
+                        ..
+                    }
+                ),
+                "quick markup Save as must not replace a late arrival: {outcome:?}"
+            );
+            assert_eq!(std::fs::read(&chosen).unwrap(), b"other quick");
+            p.app.on_saved(job.capture, outcome);
+            p.app.show_waiting();
+            p.app.show_waiting();
+            let notice = p.notices.try_recv().unwrap();
+            assert!(matches!(
+                notice.note,
+                PreviewNote::SaveFailed {
+                    kind: SaveFailure::AlreadyExists,
+                    ..
+                }
+            ));
+            assert!(p.app.has_unsaved_picture());
+            let other = p.dir.join("quick-other.png");
+            p.app.test_save_elsewhere = Some(other.clone());
+            p.app.on_preview(1, PreviewAction::SaveElsewhere);
+            let retry = p.jobs.try_recv().unwrap().0;
+            let retry_out = save(
+                retry.picture,
+                &retry.target,
+                retry.pin,
+                |_, _, _| unreachable!(),
+            );
+            assert_eq!(retry_out, SaveOutcome::Saved(other.clone()));
+            p.app.on_saved(retry.capture, retry_out);
+            assert!(!p.app.has_unsaved_picture());
+            assert_eq!(std::fs::read(&chosen).unwrap(), b"other quick");
+            // Confirmed overwrite of an existing file still replaces.
+            p.app.test_save_elsewhere = Some(chosen.clone());
+            p.start_copy(2, CaptureOutput::SaveAs);
+            let overwrite = p.jobs.try_recv().unwrap().0;
+            let over_out = save(
+                overwrite.picture,
+                &overwrite.target,
+                overwrite.pin,
+                |_, _, _| unreachable!(),
+            );
+            assert_eq!(over_out, SaveOutcome::Saved(chosen.clone()));
+            assert_ne!(std::fs::read(&chosen).unwrap(), b"other quick");
+        }
+        // 2. Preview card "Save elsewhere": refuses late arrival, keeps recovery alive, and
+        // still replaces a confirmed existing file.
+        {
+            let mut p = SaveProbe::new();
+            let _first = p.copy(1);
+            p.app.on_saved(1, disk_full());
+            p.app.show_waiting();
+            let _ = p.notices.try_recv();
+            let chosen = p.dir.join("elsewhere-free.png");
+            p.app.test_save_elsewhere = Some(chosen.clone());
+            p.app.save_elsewhere(1);
+            let job = p.jobs.try_recv().unwrap().0;
+            std::fs::write(&chosen, b"other preview").unwrap();
+            let outcome = save(job.picture, &job.target, job.pin, |_, _, _| unreachable!());
+            assert!(
+                matches!(
+                    outcome,
+                    SaveOutcome::NeedsOtherFolder {
+                        kind: SaveFailure::AlreadyExists,
+                        stage: snip_output::SaveStage::Replace,
+                        ..
+                    }
+                ),
+                "preview Save elsewhere must not replace a late arrival: {outcome:?}"
+            );
+            assert_eq!(std::fs::read(&chosen).unwrap(), b"other preview");
+            p.app.on_saved(job.capture, outcome);
+            assert!(p.app.has_unsaved_picture());
+            assert!(matches!(
+                p.app.waiting.recovery.get(1).map(|f| &f.note),
+                Some(PreviewNote::SaveFailed {
+                    kind: SaveFailure::AlreadyExists,
+                    ..
+                })
+            ));
+            // Confirmed overwrite via Save elsewhere still replaces.
+            p.app.test_save_elsewhere = Some(chosen.clone());
+            p.app.save_elsewhere(1);
+            let overwrite = p.jobs.try_recv().unwrap().0;
+            let over_out = save(
+                overwrite.picture,
+                &overwrite.target,
+                overwrite.pin,
+                |_, _, _| unreachable!(),
+            );
+            assert_eq!(over_out, SaveOutcome::Saved(chosen.clone()));
+            assert_ne!(std::fs::read(&chosen).unwrap(), b"other preview");
+        }
+        // 3. Pin "Save as": refuses late arrival, recovers unsaved pin with clear reason,
+        // shows SAVE_EXISTS toast for an already-saved pin, and replaces confirmed file.
+        {
+            let mut p = SaveProbe::new();
+            let chosen = p.dir.join("pin-free.png");
+            let png = Arc::new(snip_output::encode_png(&filled(8, 8, [10, 20, 30, 255])));
+            p.app.save_pin_to(
+                PinId(1),
+                Arc::clone(&png),
+                chosen.clone(),
+                ImageFormat::Png,
+                Rect::default(),
+            );
+            let job = p.jobs.try_recv().unwrap().0;
+            std::fs::write(&chosen, b"other pin").unwrap();
+            let outcome = save(job.picture, &job.target, job.pin, |_, _, _| unreachable!());
+            assert!(
+                matches!(
+                    outcome,
+                    SaveOutcome::NeedsOtherFolder {
+                        kind: SaveFailure::AlreadyExists,
+                        stage: snip_output::SaveStage::Replace,
+                        ..
+                    }
+                ),
+                "pin Save as must not replace a late arrival: {outcome:?}"
+            );
+            assert_eq!(std::fs::read(&chosen).unwrap(), b"other pin");
+            p.app.on_saved(job.capture, outcome);
+            assert!(p.app.has_unsaved_picture());
+            assert!(matches!(
+                p.app.waiting.recovery.pending.last().map(|f| &f.note),
+                Some(PreviewNote::SaveFailed {
+                    kind: SaveFailure::AlreadyExists,
+                    ..
+                })
+            ));
+
+            // Already-saved pin gets the clear exists toast rather than generic SAVE_FAILED.
+            let chosen2 = p.dir.join("pin-free-2.png");
+            p.app.save_pin_to(
+                PinId(2),
+                Arc::clone(&png),
+                chosen2.clone(),
+                ImageFormat::Png,
+                Rect::default(),
+            );
+            p.app.pin_saves.last_mut().unwrap().1.saved = Some(p.dir.join("already.png"));
+            let job2 = p.jobs.try_recv().unwrap().0;
+            std::fs::write(&chosen2, b"other pin 2").unwrap();
+            let outcome2 = save(
+                job2.picture,
+                &job2.target,
+                job2.pin,
+                |_, _, _| unreachable!(),
+            );
+            p.app.on_saved(job2.capture, outcome2);
+            assert_eq!(
+                p.toasts.try_recv().ok(),
+                Some(ToastSays::Say(
+                    snip_render::ToastKind::Problem,
+                    crate::editor_window::SAVE_EXISTS,
+                ))
+            );
+
+            // Confirmed overwrite on existing file still replaces.
+            p.app.save_pin_to(
+                PinId(3),
+                png,
+                chosen.clone(),
+                ImageFormat::Png,
+                Rect::default(),
+            );
+            let job3 = p.jobs.try_recv().unwrap().0;
+            let outcome3 = save(
+                job3.picture,
+                &job3.target,
+                job3.pin,
+                |_, _, _| unreachable!(),
+            );
+            assert_eq!(outcome3, SaveOutcome::Saved(chosen.clone()));
+            assert_ne!(std::fs::read(&chosen).unwrap(), b"other pin");
+        }
     }
 
     #[test]

@@ -127,17 +127,57 @@ struct Placement {
     latest: Arc<Mutex<u64>>,
 }
 
+/// How [`Replacement::place`] publishes the finished temporary file.
+#[derive(Clone, Copy)]
+enum PlaceMode {
+    Replace,
+    New,
+    After(u64),
+}
+
 /// A Save or Save as, ordered when requested, before work leaves the UI thread.
 #[derive(Clone)]
 pub struct Replacement {
     path: PathBuf,
     order: u64,
     placements: Arc<Placements>,
+    mode: PlaceMode,
 }
 
 impl Replacement {
     /// Reserve an order without accessing the destination or waiting on file I/O.
     pub fn new(path: PathBuf) -> Self {
+        Self::with_mode(path, PlaceMode::Replace)
+    }
+
+    /// Inspect right after a Save as dialog returns: an existing file was confirmed by
+    /// the user and may be replaced; a free name must stay free until placed.
+    pub fn checked(path: PathBuf) -> Self {
+        let mode = if long_form(&path).try_exists().unwrap_or(false) {
+            PlaceMode::Replace
+        } else {
+            PlaceMode::New
+        };
+        Self::with_mode(path, mode)
+    }
+
+    /// Follow-up Save to the same path while `self` is still in flight: replaces only
+    /// when `self` may replace or has already placed its file.
+    pub fn follow(&self) -> Self {
+        let mode = match self.mode {
+            PlaceMode::Replace => PlaceMode::Replace,
+            PlaceMode::New => PlaceMode::After(self.order),
+            PlaceMode::After(first) => PlaceMode::After(first),
+        };
+        Self::with_mode(self.path.clone(), mode)
+    }
+
+    /// The chosen output path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn with_mode(path: PathBuf, mode: PlaceMode) -> Self {
         static ACTIVE: Mutex<Weak<Placements>> = Mutex::new(Weak::new());
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let mut active = ACTIVE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -150,6 +190,7 @@ impl Replacement {
             path,
             order: NEXT.fetch_add(1, Ordering::Relaxed),
             placements,
+            mode,
         }
     }
 
@@ -238,7 +279,16 @@ impl Replacement {
         if *latest > self.order {
             return Ok(false);
         }
-        std::fs::rename(temp, &self.path)?;
+        let allow_replace = match self.mode {
+            PlaceMode::Replace => true,
+            PlaceMode::New => false,
+            PlaceMode::After(first) => *latest >= first,
+        };
+        if allow_replace {
+            std::fs::rename(temp, &self.path)?;
+        } else {
+            place_new_with(temp, &self.path, move_new)?;
+        }
         *latest = self.order;
         Ok(true)
     }
@@ -356,6 +406,38 @@ fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
     // MOVEFILE_REPLACE_EXISTING the move fails when `to` exists.
     unsafe { MoveFileExW(&from, &to, MOVE_FILE_FLAGS(0)) }
         .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xffff))
+}
+
+/// Moves `from` to `to` without replacing an existing file. On a network drive or file
+/// system that reports the no-replace move unsupported, keeps `rename` when `to` is free.
+fn place_new_with(
+    from: &Path,
+    to: &Path,
+    move_fn: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match move_fn(from, to) {
+        Err(e) if move_new_unsupported(&e) => {
+            if long_form(to).try_exists().unwrap_or(false) {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+            std::fs::rename(from, to)
+        }
+        other => other,
+    }
+}
+
+fn move_new_unsupported(e: &std::io::Error) -> bool {
+    use windows::Win32::Foundation::{
+        ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED,
+    };
+    e.kind() == std::io::ErrorKind::Unsupported
+        || matches!(
+            e.raw_os_error(),
+            Some(c)
+                if c == ERROR_INVALID_FUNCTION.0 as i32
+                    || c == ERROR_NOT_SUPPORTED.0 as i32
+                    || c == ERROR_CALL_NOT_IMPLEMENTED.0 as i32
+        )
 }
 
 /// `path` as Windows takes one longer than `MAX_PATH` (`\\?\...`), which the standard
@@ -1029,5 +1111,145 @@ mod tests {
             ),
             "{outcome:?}"
         );
+    }
+
+    #[test]
+    fn checked_save_as_preserves_late_arrival_and_replaces_confirmed_file() {
+        let dir = fresh_dir("checked-save-as");
+        let target = dir.join("chosen.png");
+        let free = Replacement::checked(target.clone());
+        std::fs::write(&target, b"theirs").unwrap();
+        let outcome = free.write(b"ours", ImageFormat::Png);
+        assert!(
+            matches!(
+                outcome,
+                SaveOutcome::NeedsOtherFolder {
+                    kind: SaveFailure::AlreadyExists,
+                    stage: SaveStage::Replace,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"theirs");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        // Large edited PNG rows go through the same checked replacement.
+        let edited_target = dir.join("edited.png");
+        let edited_req = Replacement::checked(edited_target.clone());
+        let crop = snip_geometry::Rect {
+            left: 0,
+            top: 0,
+            right: 64,
+            bottom: 32,
+        };
+        let rows = EditedPicture::new(Arc::new(pattern(64, 32)), crop, Vec::new()).unwrap();
+        std::fs::write(&edited_target, b"theirs-edited").unwrap();
+        assert!(matches!(
+            rows.write(&edited_req, ImageFormat::Png),
+            SaveOutcome::NeedsOtherFolder {
+                kind: SaveFailure::AlreadyExists,
+                stage: SaveStage::Replace,
+                ..
+            }
+        ));
+        assert_eq!(std::fs::read(&edited_target).unwrap(), b"theirs-edited");
+
+        // When the file already existed at dialog confirmation, Replace still overwrites.
+        let confirmed = Replacement::checked(target.clone());
+        assert_eq!(
+            confirmed.write(b"confirmed", ImageFormat::Png),
+            SaveOutcome::Saved(target.clone())
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"confirmed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn follow_up_save_replaces_only_after_new_save_landed() {
+        let dir = fresh_dir("follow-up");
+        let ok_path = dir.join("ok.png");
+        let first = Replacement::checked(ok_path.clone());
+        let second = first.follow();
+        assert_eq!(
+            first.write(b"first", ImageFormat::Png),
+            SaveOutcome::Saved(ok_path.clone())
+        );
+        assert_eq!(
+            second.write(b"second", ImageFormat::Png),
+            SaveOutcome::Saved(ok_path.clone())
+        );
+        assert_eq!(std::fs::read(&ok_path).unwrap(), b"second");
+
+        let blocked = dir.join("blocked.png");
+        let first = Replacement::checked(blocked.clone());
+        let second = first.follow();
+        std::fs::write(&blocked, b"other").unwrap();
+        assert!(matches!(
+            first.write(b"first", ImageFormat::Png),
+            SaveOutcome::NeedsOtherFolder {
+                kind: SaveFailure::AlreadyExists,
+                ..
+            }
+        ));
+        assert!(matches!(
+            second.write(b"second", ImageFormat::Png),
+            SaveOutcome::NeedsOtherFolder {
+                kind: SaveFailure::AlreadyExists,
+                ..
+            }
+        ));
+        assert_eq!(std::fs::read(&blocked).unwrap(), b"other");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unsupported_no_replace_move_keeps_rename_fallback_when_free() {
+        use windows::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_FUNCTION,
+            ERROR_NOT_SUPPORTED,
+        };
+        let dir = fresh_dir("unsupported-move");
+        for (i, code) in [
+            ERROR_NOT_SUPPORTED,
+            ERROR_INVALID_FUNCTION,
+            ERROR_CALL_NOT_IMPLEMENTED,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let src = dir.join(format!("src-{i}.tmp"));
+            let dst = dir.join(format!("dst-{i}.png"));
+            std::fs::write(&src, b"ours").unwrap();
+            place_new_with(&src, &dst, |_, _| {
+                Err(std::io::Error::from_raw_os_error(code.0 as i32))
+            })
+            .unwrap();
+            assert_eq!(std::fs::read(&dst).unwrap(), b"ours");
+
+            // Even on a drive without native no-replace rename, a present file is kept.
+            let src2 = dir.join(format!("src2-{i}.tmp"));
+            std::fs::write(&src2, b"second").unwrap();
+            let err = place_new_with(&src2, &dst, |_, _| {
+                Err(std::io::Error::from_raw_os_error(code.0 as i32))
+            })
+            .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read(&dst).unwrap(), b"ours");
+            let _ = std::fs::remove_file(&src2);
+        }
+        // Non-unsupported errors never fall back to rename.
+        let src = dir.join("denied.tmp");
+        let dst = dir.join("denied.png");
+        std::fs::write(&src, b"ours").unwrap();
+        let err = place_new_with(&src, &dst, |_, _| {
+            Err(std::io::Error::from_raw_os_error(
+                ERROR_ACCESS_DENIED.0 as i32,
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!dst.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
