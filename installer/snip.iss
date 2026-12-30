@@ -245,8 +245,8 @@ begin
   if not FindFirst(Dir + StageFolder + '*', Entry) then Exit;
   repeat
     I := StrToIntDef(Copy(Entry.Name, Length(SavedPrefix) + 1, Length(Entry.Name)), 0);
-    Numbered := (I > 0) and (Entry.Name = SavedPrefix + IntToStr(I));
-    if (Numbered or (Entry.Name = StageFolder)) and ((Entry.Attributes and $410) = $10) then
+    Numbered := (I > 0) and SameText(Entry.Name, SavedPrefix + IntToStr(I));
+    if (Numbered or SameText(Entry.Name, StageFolder)) and ((Entry.Attributes and $410) = $10) then
     begin
       Result := Result or Numbered;
       Work := AddBackslash(Dir + Entry.Name);
