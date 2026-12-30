@@ -56,6 +56,10 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: bash .github/scripts/desktop-changes.sh >> "$GITHUB_OUTPUT"
 
+      - name: Test installer script safety
+        if: steps.changes.outputs.desktop != 'false'
+        run: python3 installer/test_installer.py -v
+
   fmt:
     name: rustfmt
     needs: paths
@@ -80,7 +84,7 @@ jobs:
     needs: paths
     if: needs.paths.outputs.desktop != 'false'
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -96,6 +100,10 @@ jobs:
           key: clippy
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Use cached crates offline when complete
+        shell: pwsh
+        run: .\.github\scripts\cached-crates.ps1
 
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -128,12 +136,23 @@ jobs:
           retention-days: 14
 
   # Tests that need a real desktop, a monitor or a sound device are `#[ignore]`d and don't run.
+  # Keep the entire workspace in both Cargo invocations. Splitting packages
+  # changes unified features and can silently remove tests in other crates.
+  # Partition only the discovered tests, using complementary nextest filters.
   test:
-    name: tests
+    name: tests (${{ matrix.suite }})
     needs: paths
     if: needs.paths.outputs.desktop != 'false'
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: core
+            filter: 'package(=snip-core)'
+          - suite: workspace
+            filter: 'not package(=snip-core)'
     env:
       # Use Rust's bundled linker for the test binaries only.
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
@@ -148,40 +167,48 @@ jobs:
 
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
-          tool: nextest
+          tool: nextest@0.9.152
 
       # Install nextest first so an early download failure cannot save an empty
       # cache under the primary key. save-if restricts writes to main, and
       # cache-workspace-crates stays false so only compiled dependencies are saved.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: test
+          key: test-${{ matrix.suite }}
           cache-bin: false
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Use cached crates offline when complete
+        shell: pwsh
+        run: .\.github\scripts\cached-crates.ps1
+
       - name: cargo nextest
-        run: cargo nextest run --workspace --locked
+        shell: pwsh
+        env:
+          TEST_FILTER: ${{ matrix.filter }}
+        run: cargo nextest run --workspace --locked -E "$env:TEST_FILTER"
 
       - name: Upload the JUnit report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: junit
+          name: junit-${{ matrix.suite }}
           path: target/nextest/ci/junit.xml
           if-no-files-found: warn
+          retention-days: 14
 
-  # Independent runners keep GPUI's feature set separate and avoid serialising
-  # two full release links on one Cargo target directory.
+  # One runner per local release invocation. Keep Core and Video together:
+  # splitting them changes the features Cargo enables on shared dependencies.
   programs:
     needs: paths
     if: needs.paths.outputs.desktop != 'false'
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        group: [CoreVideo, UI]
+        group: [CoreVideo, UI, Update]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -198,6 +225,10 @@ jobs:
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Use cached crates offline when complete
+        shell: pwsh
+        run: .\.github\scripts\cached-crates.ps1
+
       - name: Compile release programs
         run: .\installer\build.ps1 -SkipCheck -CiStage ${{ matrix.group }}
 
@@ -207,6 +238,7 @@ jobs:
           path: target/ci-installer/files/*.exe
           if-no-files-found: error
           overwrite: true
+          compression-level: 1
           retention-days: 14
 
   # This is the release installer. Test the same file we keep for the maintainer.
@@ -215,14 +247,14 @@ jobs:
     needs: [paths, clippy, programs]
     if: ${{ !cancelled() && needs.paths.result == 'success' && needs.paths.outputs.desktop != 'false' }}
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 15
     outputs:
       filename: ${{ steps.smoke.outputs.filename }}
       sha256: ${{ steps.smoke.outputs.sha256 }}
     steps:
-      - name: Require clippy and both release builds
+      - name: Require clippy and all release builds
         if: needs.clippy.result != 'success' || needs.programs.result != 'success'
-        run: throw 'Clippy and both release builds must succeed before packaging'
+        run: throw 'Clippy and all release builds must succeed before packaging'
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -234,6 +266,10 @@ jobs:
           path: ${{ runner.temp }}/programs/CoreVideo
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          name: programs-Update
+          path: ${{ runner.temp }}/programs/Update
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
           name: programs-UI
           path: ${{ runner.temp }}/programs/UI
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -243,12 +279,14 @@ jobs:
 
       - name: Package with Inno Setup 6.7.4
         shell: pwsh
+        timeout-minutes: 10
         run: |
+          $ProgressPreference = 'SilentlyContinue'
           $url = 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe'
           $expected = 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c'
           $download = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
           $inno = Join-Path $env:RUNNER_TEMP 'inno'
-          Invoke-WebRequest -Uri $url -OutFile $download
+          Invoke-WebRequest -Uri $url -OutFile $download -TimeoutSec 120
           if ((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ne $expected) {
             throw 'Inno Setup 6.7.4 download failed SHA-256 verification'
           }
@@ -305,7 +343,7 @@ jobs:
             while ((Get-Date) -lt $deadline) {
               $run = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
               if ($run -and (Get-Core) -and ($run.PSObject.Properties.Value -contains "`"$facetExe`"")) { return }
-              Start-Sleep -Milliseconds 200
+              Start-Sleep -Milliseconds 50
             }
             Get-ChildItem (Join-Path $data 'logs') -ErrorAction SilentlyContinue |
               ForEach-Object { Get-Content -LiteralPath $_.FullName -Tail 40 } | Out-Host
@@ -344,7 +382,7 @@ jobs:
           Wait-Applied
           Invoke-Program $facetExe @('quit') 15
           $deadline = (Get-Date).AddSeconds(15)
-          while ((Get-Core) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
+          while ((Get-Core) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 50 }
           if (Get-Core) { throw 'Core still runs 15 s after quit' }
           Save-Snapshot 'quit'
           if (Test-Restored 'quit') { throw 'Core changed no Windows setting the second time' }
@@ -357,7 +395,7 @@ jobs:
           Invoke-Program (Join-Path $appDir 'unins000.exe') @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') 60
           $deadline = (Get-Date).AddSeconds(15)
           while ((Test-Path -LiteralPath $appDir) -and (Get-Date) -lt $deadline) {
-            Start-Sleep -Milliseconds 200
+            Start-Sleep -Milliseconds 50
           }
           if (Test-Path -LiteralPath $facetExe) {
             throw 'facet.exe still present after uninstall'
@@ -375,6 +413,41 @@ jobs:
           }
           "filename=$($setup.Name)" >> $env:GITHUB_OUTPUT
           "sha256=$hash" >> $env:GITHUB_OUTPUT
+
+      - name: Test updating from released 0.7.0, 0.8.0 and 0.9.0
+        shell: pwsh
+        timeout-minutes: 10
+        env:
+          SETUP_FILENAME: ${{ steps.smoke.outputs.filename }}
+          SETUP_SHA256: ${{ steps.smoke.outputs.sha256 }}
+        run: |
+          $setupPath = Join-Path 'target\ci-installer' $env:SETUP_FILENAME
+          $releases = @(
+            @{
+              Version = '0.7.0'
+              Url     = 'https://github.com/candygoogy/facet/releases/download/v0.7.0/facet-setup-0.7.0.exe'
+              Sha256  = 'b5240591eb0a02e70cb930b8ad794b5defaddfc6371eaad7d7aead6f724a33ca'
+            },
+            @{
+              Version = '0.8.0'
+              Url     = 'https://github.com/candygoogy/facet/releases/download/v0.8.0/facet-setup-0.8.0.exe'
+              Sha256  = 'e77767bf186576f0881230164624d4041190089409109fcc021e6268fdf69024'
+            },
+            @{
+              Version = '0.9.0'
+              Url     = 'https://github.com/candygoogy/facet/releases/download/v0.9.0/facet-setup-0.9.0.exe'
+              Sha256  = 'ca551f549c0cda44f43871104ffe11fa3eec48af50f08c7f1ac06919be777f78'
+            }
+          )
+          .\.github\scripts\test-update.ps1 `
+            -NewSetup $setupPath `
+            -ExpectedFilesDir 'target\ci-installer\files' `
+            -Xtask (Join-Path $env:RUNNER_TEMP 'programs\Notices\xtask.exe') `
+            -WorkDir 'target\ci-installer\update-test' `
+            -Releases $releases
+          if ((Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash -ne $env:SETUP_SHA256) {
+            throw 'Setup changed since the smoke test'
+          }
 
       - if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

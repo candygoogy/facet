@@ -19,6 +19,17 @@ if (browserFilter && !knownBrowsers.has(browserFilter)) {
 const wantBrowser = name => !browserFilter || browserFilter === name;
 const wantUnit = !browserFilter || browserFilter === 'chromium';
 
+function closeWithTimeout(handle, ms) {
+  let timer;
+  return Promise.race([
+    handle.close(),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('close timed out')), ms);
+      timer.unref();
+    })
+  ]).finally(() => clearTimeout(timer));
+}
+
 // Reuse one browser process per engine suite with fresh isolated BrowserContexts.
 // Chromium uses the full headless channel so tests opening index.html never wedge
 // chrome-headless-shell on software WebGL.
@@ -29,7 +40,7 @@ function createBrowserPool(engine, launchOptions = {}) {
     pending = null;
     if (current) {
       const browser = await current.catch(() => null);
-      if (browser) await browser.close().catch(() => {});
+      if (browser) await closeWithTimeout(browser, 5000).catch(() => {});
     }
   }
   return {
@@ -47,6 +58,25 @@ function createBrowserPool(engine, launchOptions = {}) {
   };
 }
 
+// Keep 2D canvas working (video cover frames use it) while skipping WebGL 3D
+// initialisation on tests that do not exercise the 3D scene.
+const disableWebGL = page => page.addInitScript(() => {
+  const getContext = HTMLCanvasElement.prototype.getContext;
+  HTMLCanvasElement.prototype.getContext = function (type, ...rest) {
+    if (typeof type === 'string' && /^webgl/i.test(type)) return null;
+    return getContext.call(this, type, ...rest);
+  };
+});
+
+// Check WebGL2 support and release the probe context immediately so repeated
+// checks never accumulate contexts inside a pooled browser process.
+const hasWebGL2 = page => page.evaluate(() => {
+  const gl = document.createElement('canvas').getContext('webgl2');
+  if (!gl) return false;
+  gl.getExtension('WEBGL_lose_context')?.loseContext();
+  return true;
+});
+
 async function openPage(t, pool, pageOptions = {}) {
   const browser = await pool.get();
   const context = await browser.newContext(pageOptions);
@@ -54,19 +84,10 @@ async function openPage(t, pool, pageOptions = {}) {
   const close = async () => {
     if (closed) return;
     closed = true;
-    let timer;
     try {
-      await Promise.race([
-        context.close(),
-        new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error('context.close timed out')), 10000);
-          timer.unref();
-        })
-      ]);
+      await closeWithTimeout(context, 10000);
     } catch {
       await pool.reset();
-    } finally {
-      clearTimeout(timer);
     }
   };
   t.after(close);
@@ -234,6 +255,7 @@ function registerSharedEngineTests(engine, pool) {
   if (engine === chromium || engine === webkit) {
     test(engine.name() + ' keeps the step controls at the visible bottom as phone toolbars hide', async t => {
       const {page} = await openPage(t, pool, {viewport:{width:384,height:672},isMobile:true,hasTouch:true});
+      await disableWebGL(page);
       await page.goto(file('index.html'));
       await page.evaluate(() => document.fonts.ready);
       await page.waitForFunction(() => document.querySelector('#copied').offsetTop > 0);
@@ -631,7 +653,7 @@ function registerSharedEngineTests(engine, pool) {
     assert.ok(reach > -60 && reach < 8, 'canvas starts ' + reach);
     // Its picture has the canvas's shape. A browser without WebGL keeps the still, in the
     // same place.
-    if (await page.evaluate(() => !!document.createElement('canvas').getContext('webgl2'))) {
+    if (await hasWebGL2(page)) {
       await page.waitForSelector('.visual.ready', {state:'attached'});
       const [drawn, shown] = await page.evaluate(() => {
         const canvas = document.querySelector('.visual canvas');
@@ -690,6 +712,7 @@ function registerSharedEngineTests(engine, pool) {
   test(engine.name() + ' navigation, demos, speed comparison and methodology page', async t => {
     const {page} = await openPage(t, pool, { viewport: {width:440,height:956}, hasTouch:true });
     page.setDefaultTimeout(20000);
+    await disableWebGL(page);
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
     page.on('console', message => {
@@ -877,6 +900,7 @@ function registerSharedEngineTests(engine, pool) {
   test(engine.name() + ' keeps the demo moving while the full one gets ready', async t => {
     const {page} = await openPage(t, pool, {viewport:{width:1440,height:900}});
     page.setDefaultTimeout(15000);
+    await disableWebGL(page);
     await keepLooping(page);
     await page.goto(file('index.html'));
     await page.evaluate(() => document.querySelector('#features').scrollIntoView({behavior:'instant'}));
@@ -908,6 +932,7 @@ function registerSharedEngineTests(engine, pool) {
     const open = async (demo, delay) => {
       const {page} = await openPage(t, pool, {viewport:{width:1440,height:900}});
       page.setDefaultTimeout(18000);
+      await disableWebGL(page);
       await keepLooping(page);
       await page.addInitScript(delay => {
         const media = HTMLMediaElement.prototype, {play, pause} = media, starting = new WeakMap();
@@ -959,6 +984,7 @@ function registerSharedEngineTests(engine, pool) {
     // Inline this window needs the small file, enlarged the full one, and a wider window the full one inline.
     const {page} = await openPage(t, pool, {viewport:{width:1440,height:900}, deviceScaleFactor:1.4});
     page.setDefaultTimeout(10000);
+    await disableWebGL(page);
     await keepLooping(page);
     // Files whose name matches `broken` are missing. `asked` lists every file the player opens.
     await page.addInitScript(() => {
@@ -1225,7 +1251,7 @@ function registerSharedEngineTests(engine, pool) {
   // Dedicated browser instance: WEBGL_lose_context resets the GPU context intentionally.
   test(engine.name() + ' releases the decoded 3D pictures and draws them again after losing the GPU', async t => {
     const browser = await engine.launch(fullChromium);
-    t.after(() => browser.close());
+    t.after(() => closeWithTimeout(browser, 5000).catch(() => {}));
     const page = await browser.newPage({viewport:{width:1000,height:700}});
     await page.addInitScript(() => {
       window.bitmaps = [];
@@ -1237,7 +1263,7 @@ function registerSharedEngineTests(engine, pool) {
       };
     });
     await page.goto(file('index.html'));
-    if (!await page.evaluate(() => !!document.createElement('canvas').getContext('webgl2'))) return t.skip('no WebGL');
+    if (!await hasWebGL2(page)) return t.skip('no WebGL');
     await page.evaluate(() => document.getElementById('select').scrollIntoView({behavior:'instant'}));
     // The scene is on screen, and every bitmap it decoded is closed. A closed one has no width.
     const drawn = count => page.waitForFunction(count => document.querySelector('.visual.ready') && document.querySelector('.stage a[aria-current]').hash === '#select'
@@ -1701,6 +1727,7 @@ describe('site', {concurrency: false}, () => {
 
       test('the navigation underline follows the label and fades at Download', async t => {
         const {page} = await openPage(t, pool);
+        await disableWebGL(page);
         await page.goto(file('index.html'));
         await page.evaluate(() => document.fonts.ready);
         const aligned = hash => page.waitForFunction(hash => {
@@ -1728,7 +1755,7 @@ describe('site', {concurrency: false}, () => {
         const {page} = await openPage(t, pool, {viewport:{width:402,height:680},isMobile:true,hasTouch:true});
         await page.goto(file('index.html'));
         await page.evaluate(() => document.fonts.ready);
-        if (await page.evaluate(() => !!document.createElement('canvas').getContext('webgl2')))
+        if (await hasWebGL2(page))
           await page.waitForSelector('.visual.ready');
         const first = await page.evaluate(async () => {
           const canvas = document.querySelector('.visual canvas');
@@ -1749,6 +1776,7 @@ describe('site', {concurrency: false}, () => {
 
       test('the mobile demo underline slides to the selected tab and follows a resize', async t => {
         const {page} = await openPage(t, pool, {viewport:{width:390,height:844},hasTouch:true,isMobile:true});
+        await disableWebGL(page);
         await page.goto(file('index.html'));
         await page.evaluate(() => document.querySelector('#features').scrollIntoView({behavior:'instant'}));
         const tabs = page.locator('.choices');
@@ -1817,6 +1845,7 @@ describe('site', {concurrency: false}, () => {
 
       test('keyboard navigation highlights the comparison link and fades both demo icons', async t => {
         const {page} = await openPage(t, pool, {viewport:{width:1440,height:900}});
+        await disableWebGL(page);
         await page.goto(file('index.html'));
         await page.evaluate(() => document.querySelector('#desk').scrollIntoView({behavior:'instant'}));
         const comparison = page.locator('.stage a[href="#speed"]');
@@ -1861,6 +1890,7 @@ describe('site', {concurrency: false}, () => {
 
       test('the slip marks selected words in forced colours', async t => {
         const {page} = await openPage(t, pool, {forcedColors:'active'});
+        await disableWebGL(page);
         await page.goto(file('index.html'));
         const marks = await page.locator('.picked span').evaluateAll(rows => rows.map(row => {
           const style = getComputedStyle(row);
@@ -1876,7 +1906,7 @@ describe('site', {concurrency: false}, () => {
       // Dedicated browser instance: WEBGL_lose_context resets the GPU context intentionally.
       test('losing the GPU while the 3D is built keeps the still, and the 3D returns with it', async t => {
         const browser = await chromium.launch({channel:'chromium'});
-        t.after(() => browser.close());
+        t.after(() => closeWithTimeout(browser, 5000).catch(() => {}));
         const page = await browser.newPage({viewport:{width:1440,height:900}});
         await page.addInitScript(() => {
           // Lose the context in the first pause after the renderer exists.
@@ -1892,7 +1922,7 @@ describe('site', {concurrency: false}, () => {
           };
         });
         await page.goto(file('index.html'));
-        if (!await page.evaluate(() => !!document.createElement('canvas').getContext('webgl2'))) return t.skip('no WebGL');
+        if (!await hasWebGL2(page)) return t.skip('no WebGL');
         await page.waitForFunction(() => window.gpu);
         await page.waitForTimeout(1500);
         assert.equal(await page.locator('.still img').evaluate(img => getComputedStyle(img).visibility), 'visible');
@@ -1970,6 +2000,7 @@ describe('site', {concurrency: false}, () => {
 
       test('WebKit reserves room for every demo description after a phone resize', async t => {
         const {page} = await openPage(t, pool, {viewport:{width:390,height:844},isMobile:true,hasTouch:true});
+        await disableWebGL(page);
         await page.goto(file('index.html'));
         await page.evaluate(() => document.fonts.ready);
         const tabs = page.locator('.choices');
