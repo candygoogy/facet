@@ -408,8 +408,14 @@ impl State {
                     w.stale = true;
                 }
             }
-            // The key-opened picker's magnifier fading in where it first appears.
-            let magnifier_moving = s.mode.picker().is_some_and(|p| p.magnifier_moving(now));
+            if s.picker_leaving
+                .as_ref()
+                .is_some_and(|fade| !fade.running(now))
+            {
+                s.picker_leaving = None;
+            }
+            let magnifier_moving = s.picker_leaving.is_some()
+                || s.mode.picker().is_some_and(|p| p.magnifier_moving(now));
             let bar_moving = s.motion.running_without_hint(now);
             let marks_needs_swap = marks_moving
                 && (motion.marks.ghost.is_some()
@@ -545,7 +551,10 @@ impl State {
                 pinned_format: m.pinned_format(),
                 tooltip: s.tip.shown.as_ref(),
                 key_tips: s.access.shown.as_ref(),
-                magnifier: None,
+                magnifier: s
+                    .picker_leaving
+                    .as_ref()
+                    .and_then(|fade| fade.view(None, now)),
                 lens: lens_shown,
                 label_fade,
                 hint: None,

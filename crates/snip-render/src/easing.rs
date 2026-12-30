@@ -246,7 +246,7 @@ pub fn accelerate_curve(seconds: f64) -> CubicCurve {
 
 /// From 0 to 1 evenly over `seconds`, for the compositor: how an opacity leaves (the rule
 /// of `controls/motion.rs`: evenly, so it does not hang near full and then drop).
-pub(crate) fn linear_curve(seconds: f64) -> CubicCurve {
+pub fn linear_curve(seconds: f64) -> CubicCurve {
     let seconds = seconds.max(1e-3);
     CubicCurve {
         pieces: vec![CubicPiece {

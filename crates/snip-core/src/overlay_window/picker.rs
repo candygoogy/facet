@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use snip_geometry::{Mode, Point, Rect, Selection, dip_to_px};
-use snip_render::{ToastColour, color_picker_bar_for, open_curve};
+use snip_render::{ToastColour, color_picker_bar_for, linear_curve};
 
 use super::misclick::over_capture_bar;
 use super::{
@@ -65,14 +65,11 @@ impl State {
             capture_bar.hover(None);
             let reach = dip_to_px(HANDLE_REACH_DIP, s.bar.scale_percent);
             let blank = Selection::new(Mode::Rectangle, self.layout.clone(), Vec::new(), reach);
+            let mut picker =
+                Picker::new(frozen, &self.layout, capture_bar, blank, self.picker_format);
+            picker.resume(animations, s.frame_period, s.picker_leaving.take());
             s.mode = SessionMode::Picker {
-                picker: Box::new(Picker::new(
-                    frozen,
-                    &self.layout,
-                    capture_bar,
-                    blank,
-                    self.picker_format,
-                )),
+                picker: Box::new(picker),
                 quick_markup,
                 unified_overlay,
             };
@@ -88,7 +85,7 @@ impl State {
         }
         let mut dim_failed = false;
         if animations && from > 0.0 {
-            let curve = open_curve(PICKER_DIM_TIME.as_secs_f64()).lerp(from, 0.0);
+            let curve = linear_curve(PICKER_DIM_TIME.as_secs_f64()).lerp(from, 0.0);
             for w in &mut self.windows {
                 dim_failed |= w.stack.fade_dim(&curve).is_err();
                 w.commit_pending = true;
@@ -171,7 +168,7 @@ impl State {
                 return;
             }
             let from = session_dim_opacity(s, now);
-            let (picker, quick_markup, unified_overlay) = match std::mem::replace(
+            let (mut picker, quick_markup, unified_overlay) = match std::mem::replace(
                 &mut s.mode,
                 SessionMode::Snip {
                     quick_markup: false,
@@ -193,6 +190,7 @@ impl State {
                 unified_overlay,
             };
             let animations = s.animations;
+            s.picker_leaving = picker.take_fade(now);
             self.picker_format = picker.format;
             s.bar = picker.capture_bar;
             s.copying_text = None;
@@ -212,7 +210,7 @@ impl State {
         };
         let mut dim_failed = false;
         if animations && from < 1.0 {
-            let curve = open_curve(PICKER_DIM_TIME.as_secs_f64()).lerp(from, 1.0);
+            let curve = linear_curve(PICKER_DIM_TIME.as_secs_f64()).lerp(from, 1.0);
             for w in &mut self.windows {
                 dim_failed |= w.stack.fade_dim(&curve).is_err();
                 w.commit_pending = true;

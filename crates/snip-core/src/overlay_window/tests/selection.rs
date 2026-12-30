@@ -4,6 +4,31 @@ use super::*;
 use snip_render::MarksSet;
 
 #[test]
+fn motion_pass_magnetic_marks_fade_evenly() {
+    let now = Instant::now();
+    let ghost = SnapGuides::default();
+    let mut state = MagneticState {
+        hover_visual: Some(HoverVisual {
+            pos: PointF::default(),
+            flight: Flight::new(ghost.corner, now),
+            last_step: now,
+            presence: 0.5,
+            ghost,
+            releasing: true,
+        }),
+        ..Default::default()
+    };
+    assert_eq!(state.view_guides(now, None, true).unwrap().fade, 128);
+    state.drag_visual = Some(DragVisual {
+        last_step: now,
+        presence: 0.25,
+        ghost,
+        releasing: true,
+    });
+    assert_eq!(state.view_guides(now, None, true).unwrap().fade, 64);
+}
+
+#[test]
 fn choosing_full_screen_uses_the_monitor_at_the_menu_click() {
     let monitor = |id, bounds, scale_percent| Monitor {
         id: MonitorId(id),

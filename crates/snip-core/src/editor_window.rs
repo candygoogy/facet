@@ -64,9 +64,9 @@ use snip_render::{
     command_row_min_width, crop_marks_reach, editor_picker_bar, flatten_image, magnifier,
     measure_toast_text, paint_bar_toast, paint_bar_with, paint_canvas_faded, paint_chip_with,
     paint_command_row, paint_crop_with, paint_document_list, paint_flyout_with, paint_list,
-    paint_magnifier, paint_picture_edge_faded, paint_picture_shadow, paint_selection_frame,
-    paint_text_layer_faded, paint_tooltip_tabular, paint_tooltip_with, start_flatten_image,
-    toast_gone, toast_leaves, toast_moving, tooltip_above, tooltip_for,
+    paint_picture_edge_faded, paint_picture_shadow, paint_selection_frame, paint_text_layer_faded,
+    paint_tooltip_tabular, paint_tooltip_with, start_flatten_image, toast_gone, toast_leaves,
+    toast_moving, tooltip_above, tooltip_for,
 };
 use snip_settings::{ImageFormat, PickerCopyFormat};
 use snip_text::{QR_TEXT_COPIED, Recognised, WordIndex};
@@ -905,6 +905,7 @@ struct State {
     #[cfg(test)]
     picker_first_frame: Option<(std::time::Duration, bool)>,
     magnifier: Option<(Magnifier, Bitmap)>,
+    magnifier_fade: crate::picker::MagnifierFade,
     /// What the colour picker reads while it is the tool: the picture as painted (with its
     /// drawing, blurs applied, cut to the crop) and that bitmap's top-left in picture
     /// pixels, made once per drawing revision and crop.
@@ -1650,6 +1651,7 @@ impl Editor {
             #[cfg(test)]
             picker_first_frame: None,
             magnifier: None,
+            magnifier_fade: crate::picker::MagnifierFade::new(animations),
             painted: None,
             tooltip: None,
             zoom_chip: None,
@@ -2940,7 +2942,7 @@ impl State {
                 self.scan.shared.chip_hover = None;
                 self.scan.shared.hover(&self.text, None);
                 self.hide_tooltip();
-                self.magnifier = None;
+                self.hide_magnifier();
                 Some(LRESULT(0))
             }
             WM_CAPTURECHANGED => {
@@ -3513,7 +3515,7 @@ impl State {
         if !picking {
             self.painted = None;
         }
-        self.magnifier = (picking && self.on_picture(p) && !self.over_controls(p)).then(|| {
+        if picking && self.on_picture(p) && !self.over_controls(p) {
             let at = self.picture_at(p);
             let px = Point {
                 x: at.x.floor() as i32,
@@ -3533,8 +3535,13 @@ impl State {
                     *cell = picker_colour(*cell);
                 }
             }
-            (magnifier(p, bounds, self.scale), cells)
-        });
+            if self.magnifier.is_none() {
+                self.magnifier_fade.enter(self.frame_now(), Duration::ZERO);
+            }
+            self.magnifier = Some((magnifier(p, bounds, self.scale), cells));
+        } else {
+            self.hide_magnifier();
+        }
         self.show_live();
     }
 
@@ -4872,12 +4879,18 @@ impl State {
         }
     }
 
+    fn hide_magnifier(&mut self) {
+        if let Some(old) = self.magnifier.take() {
+            self.magnifier_fade.leave(old, self.frame_now());
+        }
+    }
+
     /// Picking ends: the tool `to`, no bar, no magnifier.
     fn leave_picker(&mut self, to: Tool) {
         let e = self.markup.choose_tool(to);
         self.auto.note(e);
         self.picker_goes();
-        self.magnifier = None;
+        self.hide_magnifier();
         self.copied.clear();
     }
 
@@ -4886,7 +4899,7 @@ impl State {
     fn sync_picker(&mut self) {
         if self.picker.is_some() && self.markup.tools.tool() != Tool::ColorPicker {
             self.picker_goes();
-            self.magnifier = None;
+            self.hide_magnifier();
             self.copied.clear();
         }
     }
@@ -6483,6 +6496,7 @@ impl State {
             }
             self.stop_frame_motion();
         }
+        self.magnifier_fade.set_enabled(on);
         self.crop_motion.set_enabled(on);
         self.chip_copies.set_enabled(on);
         self.flyout_motion.set_enabled(on);
@@ -7232,6 +7246,7 @@ impl State {
             || self.tip_motion.running(now)
             || self.zoom_chip_motion.running(now)
             || self.picker.as_ref().is_some_and(|k| k.motion.running(now))
+            || self.magnifier_fade.running(now)
             || self.picker_leaving.is_some()
             || self.words_motion.running(now)
             || self.chips_motion.running(now)
@@ -7793,6 +7808,13 @@ impl State {
             && self.picker.as_ref().is_some_and(|k| k.motion.running(now))
         {
             self.parts.push(area);
+            self.deferred = true;
+        }
+        // Include one last paint to remove the fading cells or land at full opacity.
+        if self.magnifier_fade.running(now)
+            && let Some(view) = self.magnifier_fade.view(self.magnifier.as_ref(), now)
+        {
+            self.parts.push(view.magnifier.area());
             self.deferred = true;
         }
         // The tooltip while it fades in or out.
@@ -8500,13 +8522,12 @@ impl State {
                 behind,
             );
         }
-        if let Some((m, cells)) = &self.magnifier
-            && cells.size.w == MAGNIFIER_CELLS
-            && area.intersect(&m.area()).is_some()
-        {
-            paint_magnifier(p, m, cells, self.dark, &self.backdrop);
-        }
         let now = self.frame_now();
+        if let Some(view) = self.magnifier_fade.view(self.magnifier.as_ref(), now)
+            && area.intersect(&view.magnifier.area()).is_some()
+        {
+            view.paint(p, None, self.dark, &self.backdrop);
+        }
         if let Some((t, a)) = self.tip_motion.ghost(now)
             && area.intersect(&grow(t.rect, reach)).is_some()
         {

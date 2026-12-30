@@ -1010,7 +1010,7 @@ impl State {
         self.settle_entrance(true);
     }
 
-    fn settle_entrance(&mut self, complete: bool) {
+    pub(super) fn settle_entrance(&mut self, complete: bool) {
         let Some(s) = self.session.as_mut() else {
             return;
         };
