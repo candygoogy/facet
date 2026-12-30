@@ -4,6 +4,7 @@
 
 mod effects;
 mod gradient;
+pub mod preview;
 
 use crate::ViewTransform;
 use effects::{Shadow, Wall, coverage};
@@ -337,6 +338,19 @@ impl<'a> Prepared<'a> {
             mul(inside, mask).saturating_add(mul(outside, 255 - mask))
         })
     }
+}
+
+pub(crate) fn swatch(matched: bool, index: u8, hue: Option<u16>) -> Option<[(f32, [u8; 4]); 5]> {
+    let size = Size { w: 100, h: 100 };
+    let g = if matched {
+        Gradient::matched(size, index, hue.map(|h| f32::from(h) * 0.1))?
+    } else {
+        Gradient::preset(size, index)?
+    };
+    Some([0., 0.25, 0.5, 0.75, 1.].map(|t| {
+        let x = if matched && index == 1 { 1. - t } else { t };
+        (t, g.at(100. * x, 100. * t))
+    }))
 }
 
 fn bounds(s: Size) -> Rect {

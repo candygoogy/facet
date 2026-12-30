@@ -54,7 +54,9 @@ enum Cluster {
 fn cluster_of(id: ControlId) -> Cluster {
     match id {
         ControlId::Undo | ControlId::Redo => Cluster::Left,
-        ControlId::Zoom
+        ControlId::Frame
+        | ControlId::FrameOptions
+        | ControlId::Zoom
         | ControlId::SaveAs
         | ControlId::Copy
         | ControlId::More

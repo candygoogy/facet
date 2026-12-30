@@ -43,7 +43,8 @@ use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_I4};
 use windows::Win32::UI::Accessibility::{
     ExpandCollapseState, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
     IExpandCollapseProvider, IExpandCollapseProvider_Impl, IInvokeProvider, IInvokeProvider_Impl,
-    IRawElementProviderFragment, IRawElementProviderFragment_Impl, IRawElementProviderFragmentRoot,
+    IRangeValueProvider, IRangeValueProvider_Impl, IRawElementProviderFragment,
+    IRawElementProviderFragment_Impl, IRawElementProviderFragmentRoot,
     IRawElementProviderFragmentRoot_Impl, IRawElementProviderSimple,
     IRawElementProviderSimple_Impl, IToggleProvider, IToggleProvider_Impl, IWindowProvider,
     IWindowProvider_Impl, NavigateDirection, NavigateDirection_FirstChild,
@@ -59,12 +60,13 @@ use windows::Win32::UI::Accessibility::{
     UIA_ExpandCollapsePatternId, UIA_HasKeyboardFocusPropertyId, UIA_HelpTextPropertyId,
     UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId,
     UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID,
-    UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ToolBarControlTypeId,
-    UIA_WindowControlTypeId, UIA_WindowPatternId, UiaAppendRuntimeId, UiaClientsAreListening,
-    UiaDisconnectProvider, UiaHostProviderFromHwnd, UiaRaiseAutomationEvent,
-    UiaRaiseAutomationPropertyChangedEvent, UiaRaiseNotificationEvent, UiaRect,
-    UiaReturnRawElementProvider, UiaRootObjectId, WindowInteractionState,
-    WindowInteractionState_Running, WindowVisualState, WindowVisualState_Normal,
+    UIA_RangeValuePatternId, UIA_SliderControlTypeId, UIA_TogglePatternId,
+    UIA_ToggleToggleStatePropertyId, UIA_ToolBarControlTypeId, UIA_WindowControlTypeId,
+    UIA_WindowPatternId, UiaAppendRuntimeId, UiaClientsAreListening, UiaDisconnectProvider,
+    UiaHostProviderFromHwnd, UiaRaiseAutomationEvent, UiaRaiseAutomationPropertyChangedEvent,
+    UiaRaiseNotificationEvent, UiaRect, UiaReturnRawElementProvider, UiaRootObjectId,
+    WindowInteractionState, WindowInteractionState_Running, WindowVisualState,
+    WindowVisualState_Normal,
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP, WM_CLOSE};
 use windows::core::{BOOL, BSTR, Error, HRESULT, IUnknown, implement};
@@ -108,6 +110,8 @@ pub(crate) enum Role {
     Toggle,
     /// The mode drop-down: a combo box that opens a menu.
     ComboBox,
+    /// Adjustable value and upper bound in whole units, starting at zero.
+    Slider(u8, u8),
     /// A button that opens a menu or a flyout (More tools, Quick redact options).
     MenuButton,
     /// An item of the open drop-down's menu.
@@ -119,6 +123,7 @@ pub(crate) enum Role {
 impl Role {
     fn control_type(self) -> UIA_CONTROLTYPE_ID {
         match self {
+            Role::Slider(..) => UIA_SliderControlTypeId,
             Role::ToolBar => UIA_ToolBarControlTypeId,
             Role::Button | Role::Toggle | Role::MenuButton => UIA_ButtonControlTypeId,
             Role::ComboBox => UIA_ComboBoxControlTypeId,
@@ -198,6 +203,7 @@ pub(crate) struct Tree {
     pub focus: Option<usize>,
     /// Keyboard focus inside the toolbar flyout, announced while its owner keeps focus.
     flyout_item: Option<Cow<'static, str>>,
+    editor_window: bool,
 }
 
 fn centre(r: Rect) -> Point {
@@ -211,7 +217,7 @@ impl Tree {
     pub(crate) fn flyout(&mut self, f: &snip_render::Flyout, focus: Option<ControlId>) {
         use snip_draw::BlurToolLook;
         let owner = crate::markup::flyout_owner(f.kind);
-        if owner == ControlId::RedactOptions
+        if matches!(owner, ControlId::RedactOptions | ControlId::FrameOptions)
             && let Some(i) = self.find(Key::Control(Group::Toolbar, owner))
         {
             self.elements[i].expanded = Some(true);
@@ -222,9 +228,7 @@ impl Tree {
         let (name, _) = spoken(c, false);
         self.flyout_item = Some(if let Some(on) = f.switch(c.id) {
             format!("{name}, {}", if on { "on" } else { "off" }).into()
-        } else if let Some(slider) = f.slider
-            && c.id == f.slider_id()
-        {
+        } else if let Some(slider) = f.slider_for(c.id) {
             let value = slider.value.round() as i32;
             match c.id {
                 ControlId::Thickness if value == 1 => format!("{name}, 1 pixel"),
@@ -240,6 +244,61 @@ impl Tree {
         } else {
             name
         });
+    }
+
+    /// The editor is a single ordinary window. Frame controls are children
+    /// of the disclosure button, with physical coordinates as drawn.
+    pub(crate) fn editor(
+        &mut self,
+        bar: &Bar,
+        flyout: Option<&snip_render::Flyout>,
+        focus: Option<ControlId>,
+        origin: Point,
+    ) {
+        use snip_render::{FlyoutKind, FrameItem};
+        self.editor_window = true;
+        if let Some(toolbar) = self.elements.first_mut() {
+            toolbar.name = "Editor toolbar".into();
+        }
+        if let Some(f) = flyout {
+            self.flyout(f, focus);
+            if matches!(f.kind, FlyoutKind::Frame(_))
+                && let Some(parent) =
+                    self.find(Key::Control(Group::Toolbar, ControlId::FrameOptions))
+            {
+                for c in &f.controls {
+                    let mut e = element(c, Group::Toolbar, parent, false, bar);
+                    if let Some(s) = f.slider_for(c.id) {
+                        e.role = Role::Slider(s.value as u8, s.max as u8);
+                    } else if let Some(on) = f.switch(c.id) {
+                        e.role = Role::Toggle;
+                        e.checked = Some(on);
+                    } else if matches!(
+                        c.id,
+                        ControlId::FrameItem(
+                            FrameItem::Look(_) | FrameItem::Ratio(_) | FrameItem::Swatch(_)
+                        )
+                    ) {
+                        e.role = Role::Toggle;
+                        e.checked = Some(c.state == ControlState::Checked);
+                    }
+                    if c.id == ControlId::FrameItem(FrameItem::Look(3)) {
+                        e.help = Some("Copies and saved pictures include your wallpaper");
+                    }
+                    if focus == Some(c.id) {
+                        self.focus = Some(self.elements.len());
+                    }
+                    self.elements.push(e);
+                }
+            }
+        }
+        for item in &mut self.elements {
+            item.rect = item.rect.translate(origin.x, origin.y);
+        }
+    }
+
+    fn is_editor(&self) -> bool {
+        self.editor_window
     }
 
     pub(crate) fn find(&self, key: Key) -> Option<usize> {
@@ -333,9 +392,12 @@ fn role_of(c: &Control, group: Group, dropdown: bool) -> (Role, Option<bool>) {
     }
     match c.id {
         ControlId::ModeMenu => (Role::ComboBox, None),
-        ControlId::MoreTools | ControlId::RedactOptions => (Role::MenuButton, None),
+        ControlId::MoreTools | ControlId::FrameOptions | ControlId::RedactOptions => {
+            (Role::MenuButton, None)
+        }
         _ if dropdown => (Role::MenuButton, None),
         ControlId::QuickMarkup
+        | ControlId::Frame
         | ControlId::Photo
         | ControlId::Video
         | ControlId::Select
@@ -505,6 +567,7 @@ pub(crate) fn tree(inputs: &Inputs<'_>) -> Tree {
         elements,
         focus: None,
         flyout_item: None,
+        editor_window: false,
     };
     let menu = inputs.bar.filter(|b| b.menu.open);
     let focus = match (menu.and_then(|b| b.menu.highlight), inputs.focus) {
@@ -702,13 +765,13 @@ fn variant_str(s: &str) -> VARIANT {
     var
 }
 
-fn post(hwnd: isize, act: Act, uid: i32) -> windows::core::Result<()> {
+fn post(hwnd: isize, action: usize, uid: i32) -> windows::core::Result<()> {
     // SAFETY: plain values; posting to a window that is gone fails harmlessly.
     unsafe {
         PostMessageW(
             Some(HWND(hwnd as *mut _)),
             WM_UIA_ACT,
-            WPARAM(act.wparam()),
+            WPARAM(action),
             LPARAM(uid as isize),
         )
     }
@@ -777,6 +840,7 @@ struct Root {
     IRawElementProviderFragment,
     IInvokeProvider,
     IToggleProvider,
+    IRangeValueProvider,
     IExpandCollapseProvider
 )]
 struct Node {
@@ -792,7 +856,7 @@ impl IRawElementProviderSimple_Impl for Root_Impl {
     }
 
     fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> windows::core::Result<IUnknown> {
-        if pattern == UIA_WindowPatternId {
+        if pattern == UIA_WindowPatternId && !lock(&self.shared)?.tree.is_editor() {
             Ok(self.to_interface::<IWindowProvider>().into())
         } else {
             none()
@@ -802,7 +866,9 @@ impl IRawElementProviderSimple_Impl for Root_Impl {
     fn GetPropertyValue(&self, property: UIA_PROPERTY_ID) -> windows::core::Result<VARIANT> {
         Ok(match property {
             UIA_ControlTypePropertyId => variant_i4(UIA_WindowControlTypeId.0),
-            UIA_HelpTextPropertyId => variant_str(SELECTION_PANE_HELP),
+            UIA_HelpTextPropertyId if !lock(&self.shared)?.tree.is_editor() => {
+                variant_str(SELECTION_PANE_HELP)
+            }
             // The rest (its name, the window's title) from the window.
             _ => VARIANT::default(),
         })
@@ -941,11 +1007,15 @@ impl Node_Impl {
     }
 
     fn act(&self, act: Act) -> windows::core::Result<()> {
+        self.request(act.wparam())
+    }
+
+    fn request(&self, action: usize) -> windows::core::Result<()> {
         let enabled = self.with(|m, i| m.tree.elements[i].enabled)?;
         if !enabled {
             return Err(Error::from(HRESULT(UIA_E_ELEMENTNOTENABLED as i32)));
         }
-        post(self.hwnd, act, self.uid)
+        post(self.hwnd, action, self.uid)
     }
 }
 
@@ -960,6 +1030,9 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
         let toggles = role == Role::Toggle;
         let expands = matches!(role, Role::ComboBox | Role::MenuButton);
         match pattern {
+            UIA_RangeValuePatternId if matches!(role, Role::Slider(..)) => {
+                Ok(self.to_interface::<IRangeValueProvider>().into())
+            }
             UIA_InvokePatternId if invokes => Ok(self.to_interface::<IInvokeProvider>().into()),
             UIA_TogglePatternId if toggles => Ok(self.to_interface::<IToggleProvider>().into()),
             UIA_ExpandCollapsePatternId if expands => {
@@ -1065,6 +1138,45 @@ impl IRawElementProviderFragment_Impl for Node_Impl {
 impl IInvokeProvider_Impl for Node_Impl {
     fn Invoke(&self) -> windows::core::Result<()> {
         self.act(Act::Press)
+    }
+}
+
+/// Disjoint from Act values, carrying a whole slider value by copy.
+pub(crate) const SET_RANGE: usize = 0x100;
+
+impl Node_Impl {
+    fn range(&self) -> windows::core::Result<(u8, u8)> {
+        match self.with(|m, i| m.tree.elements[i].role)? {
+            Role::Slider(v, max) => Ok((v, max)),
+            _ => Err(gone()),
+        }
+    }
+}
+
+impl IRangeValueProvider_Impl for Node_Impl {
+    fn SetValue(&self, val: f64) -> windows::core::Result<()> {
+        if !(0.0..=f64::from(self.range()?.1)).contains(&val) {
+            return Err(Error::from(windows::Win32::Foundation::E_INVALIDARG));
+        }
+        self.request(SET_RANGE + val.round() as usize)
+    }
+    fn Value(&self) -> windows::core::Result<f64> {
+        Ok(f64::from(self.range()?.0))
+    }
+    fn Maximum(&self) -> windows::core::Result<f64> {
+        Ok(f64::from(self.range()?.1))
+    }
+    fn Minimum(&self) -> windows::core::Result<f64> {
+        Ok(0.)
+    }
+    fn LargeChange(&self) -> windows::core::Result<f64> {
+        Ok(10.)
+    }
+    fn SmallChange(&self) -> windows::core::Result<f64> {
+        Ok(1.)
+    }
+    fn IsReadOnly(&self) -> windows::core::Result<BOOL> {
+        Ok(BOOL(0))
     }
 }
 

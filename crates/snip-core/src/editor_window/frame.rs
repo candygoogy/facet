@@ -1,0 +1,460 @@
+//! Frame is optional document content. Only choices cross editor boundaries.
+//! Keep expensive state, including in-flight wallpaper requests, out of an
+//! editor that has never used Frame.
+
+use super::*;
+use snip_draw::frame::{Background, COLOURS, Frame};
+use snip_geometry::frame::{Layout as Sheet, Ratio as Aspect, Shape, wallpaper::Wallpaper};
+use snip_render::{
+    FrameItem, FramePanel, FrameSlider,
+    frame::{Picture, preview},
+};
+use snip_settings::frame::{Look, Ratio, Style as Choices};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+mod display;
+mod output;
+pub(crate) use output::Output;
+
+const LOOKS: [Look; 5] = [
+    Look::Match,
+    Look::Gradient,
+    Look::Colour,
+    Look::Wallpaper,
+    Look::None,
+];
+const RATIOS: [Ratio; 4] = [Ratio::Auto, Ratio::Wide, Ratio::Standard, Ratio::Square];
+
+fn shape(style: Choices) -> Shape {
+    Shape {
+        space: style.space,
+        corners: style.corners,
+        shadow: style.shadow,
+        ratio: match style.ratio {
+            Ratio::Auto => Aspect::Auto,
+            Ratio::Wide => Aspect::Wide,
+            Ratio::Standard => Aspect::Standard,
+            Ratio::Square => Aspect::Square,
+        },
+    }
+}
+
+fn make(style: Choices, wallpaper: Option<Arc<Wallpaper>>) -> Option<Frame> {
+    let background = match style.look {
+        Look::Match => Background::Match(style.matched),
+        Look::Gradient => Background::Gradient(style.gradient),
+        Look::Colour => Background::Colour(
+            COLOURS
+                .get(style.colour as usize)
+                .copied()
+                .unwrap_or(style.custom),
+        ),
+        Look::Wallpaper => Background::Wallpaper {
+            image: wallpaper?,
+            blur: style.blur,
+        },
+        Look::None => Background::None,
+    };
+    Some(Frame {
+        shape: shape(style),
+        background,
+    })
+}
+
+fn restored(frame: &Frame, mut style: Choices) -> Choices {
+    style.space = frame.shape.space;
+    style.corners = frame.shape.corners;
+    style.shadow = frame.shape.shadow;
+    style.ratio = match frame.shape.ratio {
+        Aspect::Auto => Ratio::Auto,
+        Aspect::Wide => Ratio::Wide,
+        Aspect::Standard => Ratio::Standard,
+        Aspect::Square => Ratio::Square,
+    };
+    style.look = match &frame.background {
+        Background::Match(i) => {
+            style.matched = *i;
+            Look::Match
+        }
+        Background::Gradient(i) => {
+            style.gradient = *i;
+            Look::Gradient
+        }
+        Background::Colour(rgb) => {
+            style.colour = COLOURS.iter().position(|c| c == rgb).map_or_else(
+                || {
+                    style.custom = *rgb;
+                    5
+                },
+                |i| i as u8,
+            );
+            Look::Colour
+        }
+        Background::Wallpaper { blur, .. } => {
+            style.blur = *blur;
+            Look::Wallpaper
+        }
+        Background::None => Look::None,
+    };
+    style
+}
+
+struct Request {
+    revision: u64,
+    choices: Choices,
+    receive: Receiver<Option<Arc<Wallpaper>>>,
+}
+
+#[derive(Default)]
+pub(super) struct Active {
+    load: Option<Request>,
+    display: display::Display,
+    reserved: i32,
+    exports: output::Exports,
+}
+
+impl State {
+    fn active_frame(&mut self) -> &mut Active {
+        self.framing.get_or_insert_with(Default::default)
+    }
+
+    pub(super) fn sheet(&self) -> Option<Sheet> {
+        if self.crop.is_some() {
+            return None;
+        }
+        self.markup.doc.frame_layout()
+    }
+
+    pub(super) fn frame_area(&self) -> Rect {
+        let mut area = self.canvas();
+        if let Some(active) = &self.framing {
+            area.right -= active.reserved;
+        }
+        area
+    }
+
+    pub(super) fn place_frame_panel(&mut self) {
+        let reserved = match self.markup.flyout.as_ref() {
+            Some(f)
+                if matches!(f.kind, FlyoutKind::Frame(_))
+                    && self.canvas().width() as i32 >= self.px(640.) =>
+            {
+                self.canvas().right - f.rect.left + self.px(12.)
+            }
+            _ => 0,
+        };
+        if self.framing.as_ref().map_or(0, |a| a.reserved) == reserved {
+            return;
+        }
+        let now = Instant::now();
+        let before = self.frame_before(now);
+        self.active_frame().reserved = reserved;
+        if self.fitted {
+            self.fit();
+            self.retarget_frame(before, now, false);
+        } else {
+            self.clamp();
+        }
+        self.invalidate_frame();
+    }
+
+    pub(super) fn output_size(&self) -> Size {
+        self.sheet()
+            .map_or_else(|| self.visible().size(), Sheet::size)
+    }
+
+    pub(super) fn frame_panel(&self) -> FramePanel {
+        let s = self.frame_style;
+        let hue = self.framing.as_ref().and_then(|a| a.display.hue);
+        FramePanel {
+            on: self.markup.doc.frame().is_some(),
+            look: LOOKS.iter().position(|l| *l == s.look).unwrap_or_default() as u8,
+            swatch: match s.look {
+                Look::Match => s.matched,
+                Look::Gradient => s.gradient,
+                Look::Colour => s.colour,
+                _ => 0,
+            },
+            custom: s.custom,
+            hue: hue.map(|h| (10. * h).round() as u16),
+            shape: [
+                s.space,
+                s.corners,
+                s.shadow,
+                RATIOS
+                    .iter()
+                    .position(|r| *r == s.ratio)
+                    .unwrap_or_default() as u8,
+            ],
+            blur: s.blur,
+        }
+    }
+
+    fn refresh_panel(&mut self) {
+        if let Some(FlyoutKind::Frame(old)) = self.markup.flyout.as_ref().map(|f| f.kind) {
+            let next = self.frame_panel();
+            if next != old {
+                self.markup
+                    .open_flyout_of(FlyoutKind::Frame(next), &self.layout);
+            }
+        }
+    }
+
+    pub(super) fn frame_item(&mut self, item: FrameItem, p: Point) {
+        use FrameItem::*;
+        let mut s = self.frame_style;
+        match item {
+            Toggle
+                if self.markup.doc.frame().is_some()
+                    || self.framing.as_ref().is_some_and(|a| a.load.is_some()) =>
+            {
+                self.commit_frame(None, s, false);
+                return;
+            }
+            Toggle => {}
+            Reset => s = Choices::default(),
+            Look(i) => {
+                if let Some(&v) = LOOKS.get(i as usize) {
+                    s.look = v
+                } else {
+                    return;
+                }
+            }
+            Ratio(i) => {
+                if let Some(&v) = RATIOS.get(i as usize) {
+                    s.ratio = v
+                } else {
+                    return;
+                }
+            }
+            Swatch(i) => match s.look {
+                snip_settings::frame::Look::Match if i < 3 => s.matched = i,
+                snip_settings::frame::Look::Gradient if i < 6 => s.gradient = i,
+                snip_settings::frame::Look::Colour if i < 6 => s.colour = i,
+                _ => return,
+            },
+            Slider(key) => {
+                if let Some(slider) = self
+                    .markup
+                    .flyout
+                    .as_ref()
+                    .and_then(|f| f.slider_for(ControlId::FrameItem(item)))
+                {
+                    self.frame_value(key, slider.value_at(p.x) as u8);
+                }
+                return;
+            }
+        }
+        self.choose_frame(s, false);
+    }
+
+    pub(super) fn frame_value(&mut self, key: FrameSlider, value: u8) {
+        let mut s = self.frame_style;
+        use FrameSlider::*;
+        match key {
+            Space => s.space = value,
+            Corners => s.corners = value,
+            Shadow => s.shadow = value,
+            Blur => s.blur = value,
+            Red => s.custom[0] = value,
+            Green => s.custom[1] = value,
+            Blue => s.custom[2] = value,
+        }
+        if s != self.frame_style {
+            self.choose_frame(s, true)
+        }
+    }
+
+    fn choose_frame(&mut self, s: Choices, direct: bool) {
+        let image = self.markup.doc.frame().and_then(|f| match &f.background {
+            Background::Wallpaper { image, .. } => Some(image.clone()),
+            _ => None,
+        });
+        if let Some(next) = make(s, image) {
+            self.commit_frame(Some(next), s, direct);
+        } else {
+            // Dropping the previous receiver invalidates that exact request,
+            // even if the document later returns to its former revision.
+            let (send, receive) = mpsc::sync_channel(1);
+            let answers = Arc::clone(&self.answers);
+            let hwnd = self.hwnd.0 as isize;
+            let at = self.to_screen(Point { x: 0, y: 0 });
+            let desktop = self.client_rect().translate(at.x, at.y);
+            let load =
+                snip_output::open::wallpaper::load(self.capture_area, desktop, move |image| {
+                    if send.send(image).is_ok() {
+                        answers.wake(hwnd)
+                    }
+                });
+            self.active_frame().load = None;
+            if load.is_ok() {
+                let revision = self.markup.doc.revision();
+                self.active_frame().load = Some(Request {
+                    revision,
+                    choices: s,
+                    receive,
+                });
+            } else {
+                self.wallpaper_failed();
+            }
+        }
+    }
+
+    fn wallpaper_failed(&mut self) {
+        self.show_toast(ToastKind::Problem, "Couldn’t load the wallpaper".into());
+    }
+
+    pub(super) fn frame_answers(&mut self) {
+        let Some(active) = self.framing.as_mut() else {
+            return;
+        };
+        if let Some(request) = active.load.take() {
+            if self.markup.doc.revision() == request.revision {
+                match request.receive.try_recv() {
+                    Ok(Some(image)) => {
+                        let s = request.choices;
+                        self.commit_frame(make(s, Some(image)), s, false);
+                    }
+                    Err(TryRecvError::Empty) => active.load = Some(request),
+                    _ => self.wallpaper_failed(),
+                }
+            }
+        }
+        self.receive_preview();
+    }
+
+    fn remember_frame(&mut self, s: Choices) {
+        if s != self.frame_style {
+            self.frame_style = s;
+            self.requests.push(EditorRequest::FrameStyle(s));
+        }
+    }
+
+    fn commit_frame(&mut self, next: Option<Frame>, s: Choices, direct: bool) {
+        self.active_frame().load = None;
+        if self.markup.doc.frame() == next.as_ref() {
+            self.remember_frame(s);
+            self.refresh_panel();
+            return;
+        }
+        let now = Instant::now();
+        let before = self.frame_before(now);
+        let same_input = self
+            .markup
+            .doc
+            .frame()
+            .is_some_and(|old| old.shape.corners == s.corners)
+            && self
+                .framing
+                .as_ref()
+                .is_some_and(|a| a.display.current == Some(self.markup.doc.revision()));
+        if !self.markup.doc.set_frame(next) {
+            self.show_toast(
+                ToastKind::Problem,
+                "This frame is too large for the picture".into(),
+            );
+            return;
+        }
+        self.remember_frame(s);
+        self.auto.note(Effect::Changed);
+        self.markup.refresh_toolbar();
+        self.frame_changed(before, now, direct, same_input);
+    }
+
+    pub(super) fn frame_history(&mut self, before: display::Position, now: Instant) {
+        self.active_frame().load = None;
+        if let Some(frame) = self.markup.doc.frame() {
+            self.remember_frame(restored(frame, self.frame_style));
+        }
+        self.frame_changed(before, now, false, false);
+    }
+
+    fn frame_changed(
+        &mut self,
+        before: display::Position,
+        now: Instant,
+        direct: bool,
+        same_input: bool,
+    ) {
+        if self.fitted {
+            self.fit()
+        } else {
+            self.clamp();
+            self.sync_zoom_slider();
+        }
+        self.retarget_frame(before, now, direct);
+        self.prepare_preview(same_input);
+        if direct {
+            self.stop_frame_motion();
+        }
+        self.refresh_panel();
+        self.invalidate_frame();
+    }
+
+    fn invalidate_frame(&mut self) {
+        self.parts.push(self.canvas());
+        self.under.push(self.canvas());
+    }
+
+    fn sample_hue(&self, sheet: Sheet) -> Option<f32> {
+        let doc = &self.markup.doc;
+        if doc.objects().next().is_none() {
+            return preview::hue(
+                doc,
+                sheet,
+                Picture::Rows {
+                    base: &self.picture,
+                    strips: &[],
+                },
+            );
+        }
+        if let Some(strips) = snip_render::painted_rows(
+            &self.renderer,
+            &self.picture,
+            self.image.as_ref()?,
+            doc,
+            sheet.source(),
+        ) {
+            preview::hue(
+                doc,
+                sheet,
+                Picture::Rows {
+                    base: &self.picture,
+                    strips: &strips,
+                },
+            )
+        } else {
+            preview::hue(doc, sheet, Picture::Finished(self.flattened()?.as_ref()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn choices_round_trip_through_history_without_opening_a_wallpaper() {
+        for look in LOOKS {
+            for ratio in RATIOS {
+                let s = Choices {
+                    look,
+                    ratio,
+                    custom: [5, 9, 13],
+                    colour: 5,
+                    matched: 2,
+                    gradient: 3,
+                    space: 99,
+                    ..Choices::default()
+                };
+                if look == Look::Wallpaper {
+                    assert!(make(s, None).is_none());
+                    continue;
+                }
+                let f = make(s, None).unwrap();
+                let restored = restored(&f, Choices::default());
+                assert_eq!(make(restored, None).as_ref(), Some(&f));
+                assert_eq!(restored.ratio, ratio);
+            }
+        }
+    }
+}

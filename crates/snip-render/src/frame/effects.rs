@@ -271,10 +271,18 @@ impl Cover<'_> {
 
 impl<'a> Wall<'a> {
     pub(super) fn new(wallpaper: &'a Wallpaper, size: Size, blur: u8) -> Option<Self> {
+        Self::scaled(wallpaper, size, blur, 1.)
+    }
+    pub(super) fn scaled(
+        wallpaper: &'a Wallpaper,
+        size: Size,
+        blur: u8,
+        factor: f32,
+    ) -> Option<Self> {
         if blur > 100 {
             return None;
         }
-        let sigma = 0.3 * f32::from(blur);
+        let sigma = 0.3 * f32::from(blur) * factor;
         let margin = 3. * sigma;
         let (w, h) = (size.w as f32, size.h as f32);
         let src = wallpaper.size();

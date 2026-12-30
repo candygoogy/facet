@@ -679,7 +679,10 @@ impl Markup {
                 Held::Tool
                     | Held::Label
                     | Held::Flyout(
-                        ControlId::Thickness | ControlId::BlurStrength | ControlId::ZoomLevel
+                        ControlId::Thickness
+                            | ControlId::BlurStrength
+                            | ControlId::ZoomLevel
+                            | ControlId::FrameItem(snip_render::FrameItem::Slider(_))
                     )
             )
         )
@@ -908,7 +911,10 @@ impl Markup {
                     }
                 }
                 Some(Held::Flyout(
-                    id @ (ControlId::Thickness | ControlId::BlurStrength | ControlId::ZoomLevel),
+                    id @ (ControlId::Thickness
+                    | ControlId::BlurStrength
+                    | ControlId::ZoomLevel
+                    | ControlId::FrameItem(snip_render::FrameItem::Slider(_))),
                 )) => Route::ToFlyout(id),
                 Some(Held::Flyout(id)) => {
                     let on = self.flyout.as_ref().and_then(|f| f.hit(p));
@@ -1474,6 +1480,13 @@ impl Markup {
                     };
                 }
             }
+            if kind == ToolbarKind::Editor && self.doc.frame().is_some() {
+                for c in &mut bar.controls {
+                    if matches!(c.id, ControlId::Frame | ControlId::FrameOptions) {
+                        c.state = ControlState::Checked;
+                    }
+                }
+            }
             bar
         }
     }
@@ -1745,7 +1758,11 @@ impl Markup {
             .map(|c| f.switch(c.id).is_some())
             .collect();
         for (c, switch) in f.controls.iter_mut().zip(switches) {
-            let is_slider = slider == Some(c.id);
+            let is_slider = slider == Some(c.id)
+                || matches!(
+                    c.id,
+                    ControlId::FrameItem(snip_render::FrameItem::Slider(_))
+                );
             if !is_slider && !switch {
                 continue;
             }
@@ -2010,6 +2027,7 @@ pub(crate) fn flyout_owner(kind: FlyoutKind) -> ControlId {
         FlyoutKind::Pen => ControlId::Pen,
         FlyoutKind::Highlighter => ControlId::Highlighter,
         FlyoutKind::Eraser => ControlId::Eraser,
+        FlyoutKind::Frame(_) => ControlId::FrameOptions,
         FlyoutKind::Zoom => ControlId::Zoom,
         FlyoutKind::More { .. } => ControlId::More,
         FlyoutKind::Shapes(_) | FlyoutKind::OutlineColors | FlyoutKind::FillColors => {

@@ -1474,6 +1474,9 @@ fn png_copy_bytes(
     let bytes = match picture {
         SaveInput::Ready(pixels) => snip_output::encode::encode_png_fast(pixels, &superseded),
         SaveInput::Rows(rows) => rows.encode_png_fast(&superseded),
+        SaveInput::Framed(output) => output
+            .pixels()
+            .and_then(|b| snip_output::encode::encode_png_fast(&b, &superseded)),
     };
     if superseded() {
         return Err(snip_output::ClipError::Newer);
@@ -1827,6 +1830,7 @@ fn file_plan(
 
 /// What an editor opened from the corner card starts with.
 struct EditorFrom {
+    area: Option<Rect>,
     /// The card's picture: the one copied and saved, shared, not copied again.
     picture: Arc<Bitmap>,
     /// The file it was saved to, if it was.
@@ -1840,6 +1844,7 @@ struct EditorFrom {
 /// only way a PrtScn capture or a game's instant capture reaches the editor.
 fn editor_from_card(last: &LastCapture) -> EditorFrom {
     EditorFrom {
+        area: last.warning_area,
         picture: Arc::clone(&last.bitmap),
         file: last.saved.clone(),
         file_coming: last.saving && last.saved.is_none(),
@@ -3201,6 +3206,7 @@ pub struct App {
     /// The `last_tool` it named when it was last read, and the one Core gave to be written
     /// since.
     tool_said: (Option<ToolName>, Option<ToolName>),
+    frame_memory: FrameMemory,
     /// The last read of the settings file failed.
     settings_failing: bool,
     /// The user was told so, until a good read.
@@ -3458,6 +3464,7 @@ impl App {
         let settings_writer = snip_settings::Writer::start(settings_path.clone(), move || {
             mb.send(Event::Call(Box::new(App::tell_not_saved)));
         });
+        let frame_memory = FrameMemory::new(baseline.as_ref().and_then(SettingsRead::frame_style));
         if let Some(reading) = baseline {
             settings_writer.observed(reading);
         }
@@ -3571,6 +3578,7 @@ impl App {
             settings_unreadable,
             settings_read: !settings_unreadable,
             tool_said: (last_tool, None),
+            frame_memory,
             settings_failing: false,
             unreadable_told: false,
             settings_text: Arc::default(),
@@ -4968,7 +4976,7 @@ impl App {
         self.pin_flattens.clear();
         self.pins.drop_all();
         // A tool chosen in the last moments is not lost.
-        if self.tool_due.is_some() {
+        if self.tool_due.is_some() || self.frame_memory.dirty {
             self.stop_tool_timer();
             self.write_last_tool();
         }
@@ -5350,6 +5358,10 @@ impl App {
             return;
         }
         self.tool_due = Some(last);
+        self.restart_tool_timer();
+    }
+
+    fn restart_tool_timer(&self) {
         // SAFETY: our own window, on this thread; no callback, so WM_TIMER is posted to it.
         // Setting it again restarts it. If it fails, the tool is written as Core ends.
         unsafe {
@@ -5382,6 +5394,12 @@ impl App {
 
     /// Writes the tool last chosen into the settings file (`last_tool`) if it changed.
     fn write_last_tool(&mut self) {
+        if let Some(edit) = self.frame_memory.take_edit() {
+            // Frame is kept outside Settings. The atomic writer compares the
+            // entire parsed table with the requested edit before publishing.
+            self.settings_writer.write(edit, |_| true);
+            self.settings_write_gen.fetch_add(1, Ordering::AcqRel);
+        }
         let last = self.tools.last_name();
         if last == self.settings.screenshots.last_tool {
             return;
@@ -5434,6 +5452,7 @@ impl App {
         self.mailbox.watch.working(Work::PICTURE);
         let options = EditorOptions {
             show: self.overlay.is_some(),
+            frame_style: self.frame_memory.style,
             source,
             auto_copy: self.settings.screenshots.auto_copy_edits,
             near,
@@ -5517,6 +5536,11 @@ impl App {
             .collect();
         for (i, r) in requests {
             match r {
+                EditorRequest::FrameStyle(style) => {
+                    if self.frame_memory.choose(style) {
+                        self.restart_tool_timer();
+                    }
+                }
                 EditorRequest::CaptureSaving(id) => self.new_attempt(id),
                 EditorRequest::CaptureResolved(id, at, path) => self.resolve_capture(id, at, path),
                 EditorRequest::Pin => self.pin_from_editor(i),
@@ -8742,7 +8766,13 @@ impl App {
 
     /// Opens an editor on a notification's `picture` (saved as `file` if it was), near the
     /// notification: Windows shows those on the primary monitor.
-    fn open_notified_editor(&mut self, id: u64, picture: Arc<Bitmap>, file: Option<PathBuf>) {
+    fn open_notified_editor(
+        &mut self,
+        id: u64,
+        picture: Arc<Bitmap>,
+        file: Option<PathBuf>,
+        area: Option<Rect>,
+    ) {
         if let Some(editor) = self.editors.iter().find(|e| e.capture_id() == Some(id)) {
             editor.show_capture();
             return;
@@ -8751,6 +8781,7 @@ impl App {
         match self.open_editor(picture, file, None) {
             Ok(()) => {
                 if let Some(e) = self.editors.last() {
+                    e.frame_capture_area(area);
                     e.track_capture(id);
                 }
             }
@@ -8941,9 +8972,11 @@ impl App {
             PreviewAction::Open => {
                 let Some(from) = from else { return };
                 if from.file_coming || self.kept.get(capture).is_some() {
-                    self.open_notified_editor(capture, from.picture, from.file);
+                    self.open_notified_editor(capture, from.picture, from.file, from.area);
                 } else if let Err(e) = self.open_editor(from.picture, from.file, None) {
                     warn!("preview: cannot open the editor: {e}");
+                } else if let Some(e) = self.editors.last() {
+                    e.frame_capture_area(from.area);
                 }
             }
             PreviewAction::SaveElsewhere => {
@@ -9907,6 +9940,70 @@ impl App {
         self.encode_pin_png(id, Arc::new(bitmap));
     }
 
+    /// The pin texture and its eventual drag-out PNG share the final bitmap.
+    fn show_framed_pin(
+        &mut self,
+        editor: PinEditor,
+        shown: Rect,
+        fitted: bool,
+        pixels: Option<Arc<Bitmap>>,
+    ) {
+        let Some(pixels) = pixels else {
+            self.editor_pin_failed(editor, &"cannot compose frame");
+            return;
+        };
+        let centre = Point {
+            x: (shown.left + shown.right) / 2,
+            y: (shown.top + shown.bottom) / 2,
+        };
+        if fitted {
+            self.on_large_editor_pin(editor, Arc::unwrap_or_clone(pixels), centre);
+            return;
+        }
+        if !self.settings.screenshots.pins {
+            self.editor_pin_failed(editor, &"pins were turned off meanwhile");
+            return;
+        }
+        let Some(renderer) = self.renderer.clone() else {
+            return;
+        };
+        let size = pixels.size;
+        let region = Region::Rect(Rect {
+            left: 0,
+            top: 0,
+            right: size.w as i32,
+            bottom: size.h as i32,
+        });
+        let at = Point {
+            x: centre.x - size.w as i32 / 2,
+            y: centre.y - size.h as i32 / 2,
+        };
+        let placed = renderer.image_of(&pixels).and_then(|image| {
+            self.pins.pin_at(
+                &renderer,
+                &[(&image, Point { x: 0, y: 0 })],
+                None,
+                &region,
+                at,
+                Some(shown),
+            )
+        });
+        let id = match placed {
+            Ok(id) => id,
+            Err(e) => {
+                self.editor_pin_failed(editor, &e);
+                return;
+            }
+        };
+        self.pins.set_opened_picture(id, true);
+        if self.settings.screenshots.copied_toast
+            && let Some(e) = self.editors.iter().find(|e| e.hwnd() == editor.hwnd)
+        {
+            e.say_pinned();
+        }
+        self.encode_pin_png(id, pixels);
+    }
+
     /// "Pin to screen" in editor `i` (its More menu, Ctrl+T): its picture as it is now,
     /// drawing and crop in, pinned at 100 % centred where the editor shows it, growing out
     /// of the editor's view; the editor stays. The PNG follows from a read-back.
@@ -9924,6 +10021,22 @@ impl App {
             hwnd: window.hwnd(),
             opened_picture: src.opened_picture,
         };
+        if let Some(input) = src.framed {
+            let Some(layout) = src.drawing.frame_layout() else {
+                return;
+            };
+            let size = layout.size();
+            let fitted = size.w.max(size.h) > MAX_BITMAP_SIDE;
+            let shown = src.shown;
+            if let Err(e) = self.spawn_picture(
+                "frame-pin",
+                move || framed_pin_pixels(input, fitted),
+                move |app, pixels| app.show_framed_pin(editor, shown, fitted, pixels),
+            ) {
+                self.editor_pin_failed(editor, &e);
+            }
+            return;
+        }
         let size = src.part.size();
         if size.w > MAX_BITMAP_SIDE || size.h > MAX_BITMAP_SIDE {
             self.pin_large_from_editor(editor, src, &renderer);
@@ -10277,6 +10390,7 @@ impl App {
             // Chosen while the file could not be written.
             self.write_paused();
         }
+        self.frame_memory.observe(reading.frame_style());
         let said = reading.last_tool();
         let (before, wrote) = std::mem::replace(&mut self.tool_said, (said, None));
         let edited = said.is_some() && said != before && said != wrote;
@@ -10286,6 +10400,9 @@ impl App {
             // Edited in the file: an older choice still to be written is not.
             self.tools.set_last(tool);
             self.stop_tool_timer();
+            if self.frame_memory.dirty {
+                self.restart_tool_timer();
+            }
             self.remember(|s| s.screenshots.last_tool = tool);
         }
         self.apply(new);
@@ -10816,6 +10933,15 @@ fn offer_video(overlay: &mut Overlay, settings: &Settings, start: Start) {
 /// Direct2D's largest bitmap side on feature level 10 and up.
 const MAX_BITMAP_SIDE: u32 = 16_384;
 
+pub(crate) fn framed_pin_pixels(input: SaveInput, fitted: bool) -> Option<Arc<Bitmap>> {
+    match input {
+        SaveInput::Framed(plan) => plan.pin(MAX_BITMAP_SIDE),
+        SaveInput::Ready(pixels) if fitted => Some(Arc::new(fit_bitmap_side_of(&pixels))),
+        SaveInput::Ready(pixels) => Some(pixels),
+        SaveInput::Rows(_) => None,
+    }
+}
+
 /// `b`, scaled down to fit [`MAX_BITMAP_SIDE`] each way (keeping its shape) when it is
 /// larger, so the graphics card can hold it: a clipboard picture may be any size. Slow on
 /// such a picture: call it off the UI thread.
@@ -11077,6 +11203,82 @@ const SETTINGS_STAY: &str =
 /// What the user is told when it did not take a choice.
 const SETTINGS_NOT_SAVED: &str =
     "Facet can\u{2019}t save to settings.toml, so your last choice isn\u{2019}t kept";
+
+/// Last accepted style, independent of whether any editor currently uses it.
+/// A delayed echo of our own write cannot overwrite a more recent gesture.
+struct FrameMemory {
+    style: snip_settings::frame::Style,
+    observed: Option<snip_settings::frame::Style>,
+    written: Option<snip_settings::frame::Style>,
+    dirty: bool,
+}
+
+impl FrameMemory {
+    fn new(observed: Option<snip_settings::frame::Style>) -> Self {
+        Self {
+            style: observed.unwrap_or_default(),
+            observed,
+            written: None,
+            dirty: false,
+        }
+    }
+
+    fn choose(&mut self, style: snip_settings::frame::Style) -> bool {
+        if style == self.style {
+            return false;
+        }
+        self.style = style;
+        self.dirty = true;
+        true
+    }
+
+    fn take_edit(&mut self) -> Option<snip_settings::Edit> {
+        if !self.dirty {
+            return None;
+        }
+        let edit = self.style.edit()?;
+        self.written = Some(self.style);
+        self.dirty = false;
+        Some(edit)
+    }
+
+    fn observe(&mut self, said: Option<snip_settings::frame::Style>) {
+        if let Some(style) = said {
+            if Some(style) == self.written {
+                self.written = None;
+            } else if self.observed != said {
+                *self = Self::new(said);
+            }
+            self.observed = said;
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn frame_memory_coalesces_edits_and_respects_a_new_file_choice() {
+    use snip_settings::frame::{Look, Style};
+    let mut m = FrameMemory::new(None);
+    let mut style = Style {
+        look: Look::Wallpaper,
+        ..Style::default()
+    };
+    assert!(m.take_edit().is_none());
+    assert!(m.choose(style));
+    assert!(m.take_edit().is_some());
+    let echo = style;
+    style.blur = 7;
+    assert!(m.choose(style));
+    m.observe(Some(echo));
+    m.observe(None);
+    assert_eq!(m.style, style);
+    assert!(m.take_edit().is_some());
+    style.blur = 3;
+    assert!(m.choose(style));
+    m.observe(Some(Style::default()));
+    assert_eq!(m.style, Style::default());
+    assert!(m.take_edit().is_none());
+}
 
 /// What [`settings_at_start`] found.
 struct AtStart {
