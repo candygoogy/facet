@@ -121,6 +121,8 @@ use crate::win_input::{
     CopyText, MK_LBUTTON, PendingText, client_point, copy_text_then, key_down, open_address_now,
 };
 
+#[cfg(test)]
+mod cases_tests;
 mod frame;
 mod keys;
 #[cfg(test)]
