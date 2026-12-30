@@ -493,8 +493,8 @@ impl Default for EditorOptions {
 
 /// What an editor window's "Pin to screen" pins ([`Editor::pin_source`]).
 pub struct PinSource {
-    /// Set only for a framed picture. The bitmap and drawing below remain
-    /// in source coordinates and must not be used to publish this pin.
+    /// Prepared output for Frame or Spotlight. The image and drawing below
+    /// remain in source coordinates and must not be used to publish this pin.
     pub(crate) framed: Option<SaveInput>,
     /// Transparent pixels are artwork, not a capture mask.
     pub opened_picture: bool,

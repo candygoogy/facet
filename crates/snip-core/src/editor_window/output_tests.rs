@@ -19,6 +19,10 @@ fn fixture_bitmap() -> Arc<Bitmap> {
 }
 
 fn software_editor(file: Option<PathBuf>) -> Editor {
+    editor_with_picture(fixture_bitmap(), file)
+}
+
+fn editor_with_picture(picture: Arc<Bitmap>, file: Option<PathBuf>) -> Editor {
     let renderer = Rc::new(Renderer::new(Backend::Software).unwrap());
     let options = EditorOptions {
         frame_style: FrameStyle {
@@ -35,7 +39,7 @@ fn software_editor(file: Option<PathBuf>) -> Editor {
     let editor = Editor::finish_open(
         HWND::default(),
         renderer,
-        (fixture_bitmap(), None),
+        (picture, None),
         file,
         &options,
         Instant::now(),
@@ -453,4 +457,82 @@ fn undo_and_redo_during_unframed_save_as_never_reactivate_framed_a() {
     assert_png(&b, &pixels);
     drop(e);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn spotlight_pin_dispatches_finished_pixels_with_and_without_frame() {
+    let e = software_editor(None);
+    let ordinary = crate::app::dispatch_editor_pin(&e, |_, _, _| unreachable!());
+    assert!(ordinary.is_some());
+    add_light(&e, 0, 64);
+    e.state
+        .borrow_mut()
+        .markup
+        .doc
+        .add(snip_draw::Object::Redaction(snip_draw::Redaction {
+            rect: RectF {
+                left: 10.0,
+                top: 10.0,
+                right: 11.0,
+                bottom: 11.0,
+            },
+        }));
+    for step in 0..4 {
+        match step {
+            1 => toggle_frame(&e),
+            2 => assert!(e.state.borrow_mut().markup.doc.undo()),
+            3 => assert!(e.state.borrow_mut().markup.doc.redo()),
+            _ => {}
+        }
+        let mut job = None;
+        let direct = crate::app::dispatch_editor_pin(&e, |input, shown, fitted| {
+            assert!(!fitted);
+            assert!(shown.width() > 0 && shown.height() > 0);
+            job = Some((input, fitted));
+        });
+        assert!(direct.is_none());
+        let (input, fitted) = job.expect("Pin must dispatch the prepared picture");
+        let pixels = crate::app::framed_pin_pixels(input, fitted).unwrap();
+        assert_eq!(pixels, e.state.borrow_mut().output_pixels().unwrap());
+        if step % 2 == 0 {
+            assert_eq!(pixels.pixel(10, 10), Some([0, 0, 0, 255]));
+            assert_eq!(pixels.pixel(98, 40), Some([0, 0, 102, 255]));
+        }
+    }
+}
+
+#[test]
+fn spotlight_pin_preparation_failure_reports_a_problem() {
+    let e = software_editor(None);
+    add_light(&e, 0, 64);
+    e.state.borrow_mut().fail_flatten = true;
+    assert!(crate::app::dispatch_editor_pin(&e, |_, _, _| unreachable!()).is_none());
+    assert_eq!(e.toast().as_deref(), Some(PIN_FAILED.trim_end_matches('.')));
+    assert!(matches!(
+        e.state.borrow().toast.as_ref().unwrap().kind,
+        ToastKind::Problem
+    ));
+}
+
+#[test]
+fn spotlight_pin_dispatch_fits_only_oversized_finished_pictures() {
+    for h in [16_384, 16_385] {
+        let mut picture = Bitmap::new(Size { w: 64, h });
+        picture.bgra.fill(255);
+        let e = editor_with_picture(Arc::new(picture), None);
+        add_light(&e, 0, 64);
+        let mut job = None;
+        assert!(
+            crate::app::dispatch_editor_pin(&e, |input, _, fitted| {
+                job = Some((input, fitted));
+            })
+            .is_none()
+        );
+        let (input, fitted) = job.expect("Spotlight must reach the pin worker");
+        assert_eq!(fitted, h > 16_384);
+        let pixels = crate::app::framed_pin_pixels(input, fitted).unwrap();
+        assert_eq!(pixels.size, Size { w: 64, h: 16_384 });
+        assert_eq!(pixels.pixel(12, 12), Some([255; 4]));
+        assert_eq!(pixels.pixel(12, 512), Some([102, 102, 102, 255]));
+    }
 }
