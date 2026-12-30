@@ -681,7 +681,8 @@ begin
     Exit;
   end;
   Result := 'Facet could not close safely.';
-  if Relaunch and not PathSame(PreviousDir, ExpandConstant('{app}')) then Exit;
+  { Another Windows session can have updated Facet before this one got the folder's mutex. }
+  if Relaunch and (not PathSame(PreviousDir, ExpandConstant('{app}')) or not NewerThanInstalled()) then Exit;
   if NeedsRepair then
   begin
     { Never ask an incomplete installation to prepare, close or restart. }

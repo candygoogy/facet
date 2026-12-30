@@ -250,6 +250,9 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("ComparePackedVersion(After, Before) > 0",
                       SCRIPT.split("function NewerThanInstalled(", 1)[1].split("\nend;", 1)[0])
         prepare = SCRIPT.split("function PrepareToInstall(", 1)[1].split("\nend;", 1)[0]
+        # Another session can finish a newer update between InitializeSetup and the folder's mutex.
+        self.assertLess(prepare.index("RecoverPayload("), prepare.index("or not NewerThanInstalled()) then Exit;"))
+        self.assertLess(prepare.index("or not NewerThanInstalled()) then Exit;"), prepare.index("RunUpdater("))
         update = prepare.split("\n  else\n", 1)[0]
         self.assertIn("Prepared := RunUpdater('prepare') = 0;", update)
         self.assertLess(update.index("RunUpdater('prepare')"), update.index("WaitForExit('{#CoreMutex}')"))
