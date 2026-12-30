@@ -705,13 +705,46 @@ pub fn painted_rows(
     bounds: Rect,
 ) -> Option<Vec<(Rect, Bitmap)>> {
     let marked = row_areas(r, base, image, doc, bounds)?;
+    let boxes = doc
+        .objects()
+        .map(|(_, object)| match object {
+            Object::Redaction(r) => Some(r.rect.whole_pixels()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>();
     let mut rows = Vec::new();
     let mut surface = None;
     for (part, area) in marked {
-        let (strip, mut read) = start_strip(r, image, doc, bounds, part, area, &mut surface)?;
-        rows.push((strip, read.wait().ok()??));
+        if let Some(boxes) = &boxes {
+            let strip = Rect {
+                top: area.top,
+                bottom: area.bottom,
+                ..part
+            };
+            rows.push((strip, redacted_strip(base, strip, boxes)?));
+        } else {
+            let (strip, mut read) = start_strip(r, image, doc, bounds, part, area, &mut surface)?;
+            rows.push((strip, read.wait().ok()??));
+        }
     }
     Some(rows)
+}
+
+/// At 1:1 the painter fills a redaction's whole pixels with opaque black.
+/// Only a drawing made entirely of those boxes can skip the graphics pass.
+fn redacted_strip(base: &Bitmap, strip: Rect, boxes: &[Rect]) -> Option<Bitmap> {
+    let mut out = base.crop(strip)?;
+    let width = strip.width() as usize;
+    let pixels = out.bgra.as_chunks_mut::<4>().0;
+    for area in boxes.iter().filter_map(|b| strip.intersect(b)) {
+        let left = (area.left - strip.left) as usize;
+        let right = (area.right - strip.left) as usize;
+        for y in area.top..area.bottom {
+            let start = (y - strip.top) as usize * width;
+            pixels[start + left..start + right].fill([0, 0, 0, 255]);
+        }
+    }
+    Some(out)
 }
 
 /// Starts reading the marked rows of a large pin when a single band
@@ -1395,6 +1428,60 @@ mod tests {
         assert!(actual == crate::thumbnail(&painted, max));
         doc.add(mark(18_530.5));
         assert!(start_painted_strip(&r, &base, &image, &doc, crop).is_none());
+    }
+
+    #[test]
+    fn solid_redactions_use_whole_source_pixels_without_a_read_back() {
+        let r = Renderer::new(crate::Backend::Software).unwrap();
+        for size in [Size { w: 817, h: 613 }, Size { w: 141, h: 17_129 }] {
+            let mut base = varied(size);
+            for p in base.bgra.as_chunks_mut::<4>().0.iter_mut().step_by(5) {
+                for c in p {
+                    *c /= 2;
+                }
+            }
+            let base = Arc::new(base);
+            let image = r.image_of(&base).unwrap();
+            let crop = Rect {
+                left: 7,
+                top: 9,
+                right: size.w as i32 - 11,
+                bottom: size.h as i32 - 8,
+            };
+            let mut doc = Document::new(size);
+            assert!(doc.set_crop(Some(crop)));
+            let cut = (crop.top
+                + if needs_bands(size) {
+                    BANDS.0 as i32
+                } else {
+                    41
+                }) as f32;
+            for (left, top, right, bottom) in [
+                (-2.5, cut - 4.5, 41.25, cut + 10.25),
+                (30., cut - 13.25, 59.5, cut + 7.),
+                (87.75, cut, size.w as f32, cut + 19.5),
+            ] {
+                doc.add(Object::Redaction(snip_draw::Redaction {
+                    rect: RectF {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    },
+                }));
+            }
+            let before = r.copies().1;
+            let strips = painted_rows(&r, &base, &image, &doc, crop).unwrap();
+            let reads = r.copies().1 - before;
+            let mut actual = base.crop(crop).unwrap();
+            for (area, rows) in strips {
+                let start = (area.top - crop.top) as usize * crop.width() as usize * 4;
+                actual.bgra[start..start + rows.bgra.len()].copy_from_slice(&rows.bgra);
+            }
+            let expected = bands_one_at_a_time(&r, size, Some(&image), &doc, crop, BANDS.0);
+            assert_eq!(actual, expected);
+            assert_eq!(reads, 0, "black boxes needed a graphics read-back");
+        }
     }
 
     #[test]
