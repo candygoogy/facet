@@ -203,7 +203,7 @@ Facet doesn't run as administrator, so Windows doesn't pass it keys pressed over
 
 ## Updating Facet
 
-Facet starts offline. The main window asks **Let Facet look for new versions?** Choose **Allow** or **No thanks**. Facet remembers your answer. You can change **Allow Facet to go online** in Settings > About. Facet never sends your pictures, recordings or recognised text.
+Facet starts offline. The main window asks **Let Facet look for new versions?** Choose **Allow** or **No thanks**. Facet remembers your answer. You can change **Allow Facet to go online** in Settings > About. Facet never uploads your pictures, recordings or recognised text. If you use **Share**, Windows gives a copy to the app you choose.
 
 With permission, Facet checks GitHub at most once a day when you bring the main window or Settings to the front for two seconds and you're not recording. **Check for updates** starts a check right away. With permission off, that button opens the latest release in your browser instead.
 
