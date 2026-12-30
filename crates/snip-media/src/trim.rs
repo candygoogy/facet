@@ -1948,7 +1948,9 @@ mod tests {
 
     #[test]
     fn cancellation_during_close_keeps_the_old_copy() -> Result<(), Box<dyn std::error::Error>> {
-        let dir = std::env::temp_dir().join(format!("facet-trim-close-{}", std::process::id()));
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&root)?;
+        let dir = root.join(format!("facet-trim-close-{}", std::process::id()));
         std::fs::create_dir(&dir)?;
         let temp = dir.join("temporary.mp4");
         let dst = dir.join("result.mp4");
