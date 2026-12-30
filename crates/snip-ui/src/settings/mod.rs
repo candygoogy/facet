@@ -241,6 +241,8 @@ pub(crate) struct Model {
     audio_request: u64,
     /// Only the latest Windows check can change the warnings.
     windows_request: u64,
+    open_with: Option<snip_ipc::OpenWithState>,
+    open_with_request: u64,
     #[cfg(test)]
     held_replies: Option<Vec<(u64, Option<SettingsStatus>)>>,
     #[cfg(test)]
@@ -326,6 +328,8 @@ impl Model {
             audio: None,
             audio_request: 0,
             windows_request: 0,
+            open_with: None,
+            open_with_request: 0,
             #[cfg(test)]
             held_replies: None,
             #[cfg(test)]
@@ -631,6 +635,9 @@ impl Model {
             cx.notify();
         }
         self.show_status(reply, cx);
+        if !self.core_down && matches!(self.drawn_page.get(), None | Some(Page::General)) {
+            self.ask_open_with(false, cx);
+        }
 
         if deferred && self.recording_page {
             cx.spawn(async move |model, cx| {
@@ -1331,7 +1338,7 @@ impl SettingsWindow {
             self.model.update(cx, |m, cx| {
                 m.stop_recording(cx);
                 m.recording_page = self.shown && shown_pages().nth(ix) == Some(Page::Recording);
-                if m.recording_page {
+                if m.recording_page || self.shown && shown_pages().nth(ix) == Some(Page::General) {
                     m.ask_status(false, cx);
                 }
             });
@@ -2299,6 +2306,114 @@ mod audio_tests {
                 m.receive_status(id, reply, cx);
             }
         });
+    }
+
+    #[gpui::test]
+    fn windows_switches_open_with_on_general(cx: &mut TestAppContext) {
+        use gpui::{KeyUpEvent, Keystroke};
+        use snip_ipc::OpenWithState;
+        struct Explorer(std::sync::atomic::AtomicBool);
+        impl CoreLink for Explorer {
+            fn send(&self, request: Request) -> Result<Reply, IpcError> {
+                if let Request::OpenWithStatus { retry } = request {
+                    let applied = retry || self.0.load(std::sync::atomic::Ordering::Relaxed);
+                    self.0.store(applied, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(Reply::OpenWith {
+                        state: if applied {
+                            OpenWithState::On
+                        } else {
+                            OpenWithState::Failed
+                        },
+                    });
+                }
+                Fake.send(request)
+            }
+            fn start_if_needed(&self) -> bool {
+                true
+            }
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("open-with-card-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SettingsStore::open(Some(dir.join("settings.toml")), Box::new(Fake));
+        cx.update(|cx| {
+            crate::app::init_keyboard(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            SettingsWindow::new_hidden(
+                Arc::new(Explorer(Default::default())),
+                store,
+                Some(Page::General),
+                window,
+                cx,
+            )
+        });
+        let model = cx.read(|cx| view.read(cx).model.clone());
+        let draw = |cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(Duration::from_millis(400));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+        };
+        for dark in [false, true] {
+            cx.update(|_, cx| {
+                crate::theme::apply(crate::theme::Theme::standard(dark, [0, 95, 184]), cx)
+            });
+            for width in [720., 1000.] {
+                cx.simulate_resize(size(px(width), px(1150.)));
+                draw(cx);
+                let mut previous = px(0.);
+                for key in [
+                    "setting-general.start_at_sign_in",
+                    "setting-general.tray_icon",
+                    "setting-general.open_with",
+                    "setting-screenshots.preview",
+                ] {
+                    let at = cx.debug_bounds(key).expect(key).center();
+                    assert!(at.y > previous && at.x < px(width), "{key}: {at:?}");
+                    previous = at.y;
+                }
+            }
+        }
+        let click = |key: &'static str, cx: &mut VisualTestContext| {
+            let at = cx.debug_bounds(key).expect(key).center();
+            cx.simulate_click(at, Modifiers::default());
+            draw(cx);
+        };
+        click("setting-general.open_with", cx);
+        assert!(cx.read(|cx| model.read(cx).settings().general.open_with));
+        assert_eq!(
+            cx.read(|cx| model.read(cx).open_with),
+            Some(OpenWithState::Failed)
+        );
+        click("setting-general.open_with.retry", cx);
+        assert_eq!(
+            cx.read(|cx| model.read(cx).open_with),
+            Some(OpenWithState::On)
+        );
+        assert!(cx.debug_bounds("setting-general.open_with.retry").is_none());
+        for enabled in [false, true] {
+            click("setting-general.open_with", cx);
+            let text = std::fs::read_to_string(dir.join("settings.toml")).unwrap();
+            assert!(text.contains(&format!("open_with = {enabled}")), "{text}");
+        }
+        click("setting-general.tray_icon", cx);
+        cx.simulate_keystrokes("tab");
+        draw(cx);
+        let space = Keystroke::parse("space").unwrap();
+        cx.simulate_event(KeyDownEvent {
+            keystroke: space.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(KeyUpEvent { keystroke: space });
+        draw(cx);
+        assert!(!cx.read(|cx| model.read(cx).settings().general.open_with));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[gpui::test]

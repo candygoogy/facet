@@ -184,10 +184,106 @@ fn summary(model: &Entity<Model>, m: &Model) -> AnyElement {
         .into_any_element()
 }
 
+impl Model {
+    // Only poll a change that is still in flight, and never replay an old click.
+    pub(super) fn ask_open_with(&mut self, retry: bool, cx: &mut gpui::Context<Self>) {
+        use snip_ipc::{OpenWithState, Reply, Request};
+        self.open_with_request += 1;
+        let request = self.open_with_request;
+        let core = std::sync::Arc::clone(&self.core);
+        cx.spawn(async move |model, cx| {
+            for attempt in 0..=24 {
+                let core = core.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        core.send(Request::OpenWithStatus {
+                            retry: retry && attempt == 0,
+                        })
+                    })
+                    .await;
+                let state = match result {
+                    Ok(Reply::OpenWith {
+                        state: OpenWithState::Pending,
+                    }) if attempt == 24 => OpenWithState::Unavailable,
+                    Ok(Reply::OpenWith { state }) => state,
+                    _ => OpenWithState::Unavailable,
+                };
+                if !model
+                    .update(cx, |m, cx| {
+                        if request != m.open_with_request {
+                            return false;
+                        }
+                        if m.open_with != Some(state) {
+                            m.open_with = Some(state);
+                            cx.notify();
+                        }
+                        state == OpenWithState::Pending
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
+            }
+        })
+        .detach();
+    }
+}
+
+fn open_with_card(model: &Entity<Model>, cx: &App) -> AnyElement {
+    use snip_ipc::OpenWithState::*;
+    let m = model.read(cx);
+    let on = m.settings().general.open_with;
+    let state = m.open_with;
+    let saving = m.writing.is_some() || !m.queued.is_empty();
+    let failure = !saving
+        && (state == Some(Failed) || matches!((state, on), (Some(On), false) | (Some(Off), true)));
+    let line = if m.core_down {
+        "Facet will apply this setting when it starts"
+    } else if failure {
+        if on {
+            "Saved as on. Windows couldn’t add Facet"
+        } else {
+            "Saved as off. Windows couldn’t remove Facet"
+        }
+    } else if state == Some(Unavailable) {
+        "Couldn’t check Open with in Windows"
+    } else if state == Some(Pending) {
+        "Updating Open with…"
+    } else {
+        "For pictures and MP4 videos. Your default apps stay the same"
+    };
+    let mut card = switch_card(
+        model,
+        "general.open_with",
+        "Show Facet in Open with",
+        |s| s.general.open_with,
+        |s, v| s.general.open_with = v,
+        cx,
+    )
+    .icon(glyph::FOLDER_OPEN)
+    .wrap_narrow()
+    .description(line);
+    if !m.core_down && (failure || state == Some(Unavailable)) {
+        let model = model.clone();
+        card = card.child(
+            PushButton::new("general.open_with.retry")
+                .label(TRY_AGAIN)
+                .setting_selector("general.open_with.retry")
+                .on_click(move |_, _, cx| model.update(cx, |m, cx| m.ask_open_with(true, cx))),
+        );
+    }
+    card.into_any_element()
+}
+
 pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     let m = model.read(cx);
     vec![
         summary(model, m),
+        section_header("Windows integration", false, cx),
         switch_card(
             model,
             "general.start_at_sign_in",
@@ -217,6 +313,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         .icon(glyph::TASKBAR)
         .description("Show Facet in the taskbar notification area")
         .into_any_element(),
+        open_with_card(model, cx),
         section_header("Notifications", false, cx),
         notifications(model, cx),
     ]
