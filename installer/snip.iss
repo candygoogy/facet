@@ -54,7 +54,7 @@ VersionInfoVersion={#AppVersion}
 ; Per user even if started as administrator. {autopf} is {userpf}.
 PrivilegesRequired=lowest
 DefaultDirName={code:InstallDir}
-; InstallDir follows the copy installed before, except out of the working name's folder: an
+; InstallDir follows a copy that is still there, except out of the working name's folder: an
 ; upgrade of snip moves from Programs\snip to Programs\Facet, and [InstallDelete] empties
 ; the old folder.
 UsePreviousAppDir=no
@@ -121,6 +121,8 @@ const
   { This install's uninstall entry (AppId plus "_is1"), under HKA: HKCU, as Setup never runs
     in administrative install mode. }
   UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{B442F59C-7CA6-4B9E-86FF-1ABAFE01D65C}_is1';
+  { AppId as Inno's uninstall log holds it. }
+  FacetID = '{B442F59C-7CA6-4B9E-86FF-1ABAFE01D65C}';
   { The program folder's name under the working name. }
   LegacyFolderName = 'snip';
   { Windows' GetTokenInformation: the right to ask, what is asked, and the answer for an
@@ -481,13 +483,37 @@ begin
   end;
 end;
 
-{ DefaultDirName. A copy installed with /DIR stays the only copy when it updates. }
+{ True when the file Name holds Text. }
+function FileHolds(const Name, Text: String): Boolean;
+var
+  Content: AnsiString;
+begin
+  Result := FileExists(Name) and LoadStringFromFile(Name, Content)
+    and (Pos(Text, String(Content)) > 0);
+end;
+
+{ DefaultDirName. A copy installed with /DIR stays the only copy when it updates.
+  That folder can belong to something else by now, and names prove nothing. Follow it only
+  with Facet's own uninstall log there and a program or an unfinished repair beside it. }
 function InstallDir(Param: String): String;
+var
+  Dir: String;
+  Entry: TFindRec;
 begin
   Result := ExpandConstant('{autopf}\Facet');
-  if (PreviousDir <> '') and DirExists(PreviousDir)
-    and not SameText(ExtractFileName(PreviousDir), LegacyFolderName) then
-    Result := PreviousDir;
+  if (PreviousDir = '') or SameText(ExtractFileName(PreviousDir), LegacyFolderName) then Exit;
+  Dir := AddBackslash(PreviousDir);
+  if not FileExists(Dir + 'facet.exe') and not FileExists(Dir + 'facet-ui.exe')
+    and not FileExists(Dir + 'facet-update.exe') and not FileExists(Dir + 'facet-video.exe') then
+  begin
+    if not FindFirst(Dir + StageFolder + '*', Entry) then Exit;
+    FindClose(Entry);
+  end;
+  if not FindFirst(Dir + 'unins???.dat', Entry) then Exit;
+  repeat
+    if FileHolds(Dir + Entry.Name, FacetID) then Result := PreviousDir;
+  until not FindNext(Entry);
+  FindClose(Entry);
 end;
 
 { A stale helper must never downgrade a newer installation. }
@@ -806,7 +832,6 @@ end;
 
 const
   LogID = 'Inno Setup Uninstall Log (b) 64-bit';
-  FacetID = '{B442F59C-7CA6-4B9E-86FF-1ABAFE01D65C}';
   UninstallWarning = 'Facet was installed, but Setup could not finish preparing the uninstaller. If removing Facet fails later, run Facet Setup again without administrator rights, then try again.';
 
 procedure ReadLogHeader(Handle: THandle; var Header: TLogHeader);
@@ -1046,15 +1071,6 @@ begin
   if Code = 13 then
     Log('Some Open with entries remain after a second cleanup attempt.');
   Result := (Code = 0) or (Code = 13);
-end;
-
-{ True when the file Name holds Text. }
-function FileHolds(const Name, Text: String): Boolean;
-var
-  Content: AnsiString;
-begin
-  Result := FileExists(Name) and LoadStringFromFile(Name, Content)
-    and (Pos(Text, String(Content)) > 0);
 end;
 
 { The folders of the working name, which other programs may use too: Facet's only with its

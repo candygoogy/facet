@@ -226,8 +226,10 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("DefaultDirName={code:InstallDir}", setup)
         folder = SCRIPT.split("function InstallDir(", 1)[1].split("\nend;", 1)[0]
         self.assertIn("Result := ExpandConstant('{autopf}\\Facet');", folder)
-        self.assertRegex(folder, r"if \(PreviousDir <> ''\) and DirExists\(PreviousDir\)\s+and not "
-                                 r"SameText\(ExtractFileName\(PreviousDir\), LegacyFolderName\) then\s+Result := PreviousDir;$")
+        self.assertIn("if (PreviousDir = '') or SameText(ExtractFileName(PreviousDir), LegacyFolderName) then Exit;", folder)
+        # Another project can hold a file with one of our names, or another program's uninstall log.
+        self.assertEqual(folder.count("Result := PreviousDir;"), 1)
+        self.assertIn("if FileHolds(Dir + Entry.Name, FacetID) then Result := PreviousDir;", folder)
 
     def test_restart_requires_a_known_complete_installation(self):
         failed = SCRIPT.split("procedure DeinitializeSetup()", 1)[1].split("\nend;", 1)[0]
