@@ -2,12 +2,14 @@
 
 use snip_geometry::{Rect, RectF, Size};
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
+use crate::frame::Frame;
 use crate::history::{History, Step};
 use crate::hit::{bounds, covered_by};
 use crate::object::{Object, ObjectId};
+use snip_geometry::frame::Layout;
 
 /// An object with its stamp: a number no other object content ever had in this process
 /// ([`Document::stamped`]). Undo and redo move the pair, so a stamp always names the same
@@ -60,6 +62,7 @@ pub struct Document {
     /// Creation order allows binary search until the first layer move.
     ordered_by_id: bool,
     crop: Option<Rect>,
+    frame: Option<Arc<Frame>>,
     next_id: u64,
     history: History,
 }
@@ -72,6 +75,7 @@ impl Document {
             objects: Vec::new(),
             ordered_by_id: true,
             crop: None,
+            frame: None,
             next_id: 1,
             history: History::new(),
         }
@@ -85,7 +89,7 @@ impl Document {
     /// Saving keeps the marks editable. Conversely, erasing the last one may
     /// restore the source at a new revision. Check the visible edits themselves.
     pub fn picture_change(&self) -> PictureChange {
-        if !self.objects.is_empty() {
+        if self.frame.is_some() || !self.objects.is_empty() {
             PictureChange::Paint
         } else if self.crop.is_some() {
             PictureChange::Crop
@@ -103,6 +107,7 @@ impl Document {
             objects: self.objects.clone(),
             ordered_by_id: self.ordered_by_id,
             crop: self.crop,
+            frame: self.frame.clone(),
             next_id: self.next_id,
             history: History::new(),
         }
@@ -282,9 +287,57 @@ impl Document {
         self.crop
     }
 
+    /// The frame for this revision, if enabled. A painting copy shares its
+    /// immutable wallpaper even if the desktop changes later.
+    pub fn frame(&self) -> Option<&Frame> {
+        self.frame.as_deref()
+    }
+
+    fn source(&self, crop: Option<Rect>) -> Rect {
+        crop.unwrap_or(Rect {
+            left: 0,
+            top: 0,
+            right: self.canvas.w as i32,
+            bottom: self.canvas.h as i32,
+        })
+    }
+
+    /// The outer sheet and inset of the visible source.
+    pub fn frame_layout(&self) -> Option<Layout> {
+        Layout::new(self.source(self.crop), self.frame()?.shape)
+    }
+
+    /// One undo step from enabling through the last uninterrupted adjustment.
+    /// A rejected shape leaves both the previous picture and its history intact.
+    pub fn set_frame(&mut self, next: Option<Frame>) -> bool {
+        if next.as_ref() == self.frame()
+            || next
+                .as_ref()
+                .is_some_and(|f| Layout::new(self.source(self.crop), f.shape).is_none())
+        {
+            return false;
+        }
+        let open = next.is_some();
+        let other = std::mem::replace(&mut self.frame, next.map(Arc::new));
+        if !open || !self.history.amend_frame() {
+            self.history.push(Step::Frame { other, open });
+        }
+        true
+    }
+
+    /// Finish an adjustment group when taking a save snapshot, before the
+    /// asynchronous write can race a further change.
+    pub fn finish_frame(&mut self) {
+        self.history.finish_frame();
+    }
+
     /// Sets or removes the crop. One undo step if it changed.
     pub fn set_crop(&mut self, r: Option<Rect>) -> bool {
-        if r == self.crop {
+        if r == self.crop
+            || self
+                .frame()
+                .is_some_and(|f| Layout::new(self.source(r), f.shape).is_none())
+        {
             return false;
         }
         let other = std::mem::replace(&mut self.crop, r);
@@ -351,7 +404,7 @@ impl Document {
     /// Records the revision taken by a successful save, or `None` if a worker
     /// ended without saying which drawing is in the file.
     pub fn mark_saved_revision(&mut self, revision: Option<u64>) {
-        self.history.saved = revision;
+        self.history.mark_saved(revision);
     }
 
     fn index_of(&self, id: ObjectId) -> Option<usize> {
@@ -404,6 +457,11 @@ impl Document {
                     changed(bounds(&s.object));
                 }
             }
+            Step::Frame { other, open } => {
+                std::mem::swap(&mut self.frame, other);
+                *open = false;
+                changed(self.source(None).into());
+            }
             Step::Crop { other } => {
                 std::mem::swap(&mut self.crop, other);
                 changed(RectF {
@@ -449,6 +507,65 @@ mod tests {
 
     fn ids(d: &Document) -> Vec<ObjectId> {
         d.objects().map(|(id, _)| id).collect()
+    }
+
+    #[test]
+    fn frame_groups_end_at_undo_save_disable_and_other_edits() {
+        use crate::frame::Background;
+        let mut d = doc();
+        let look = |n| {
+            Some(Frame {
+                shape: Default::default(),
+                background: Background::Match(n),
+            })
+        };
+        assert!(d.set_frame(look(0)));
+        let first = d.revision();
+        assert!(d.set_frame(look(1)));
+        assert_ne!(first, d.revision());
+        assert_eq!(d.picture_change(), PictureChange::Paint);
+        assert_eq!(d.copy_for_painting().frame(), look(1).as_ref());
+        assert!(d.undo());
+        assert_eq!(d.picture_change(), PictureChange::Original);
+        assert!(!d.can_undo());
+        assert!(d.redo());
+        assert!(d.set_frame(look(2)));
+        let saving = d.revision();
+        d.finish_frame();
+        assert!(d.set_frame(look(0)));
+        d.mark_saved_revision(Some(saving));
+        d.add(dot(10., 4.));
+        assert!(d.set_frame(look(1)));
+        assert!(d.set_frame(None));
+        assert!(d.set_frame(look(2)));
+        for expected in [None, look(1), look(0), look(0), look(2), look(1), None] {
+            assert!(d.undo());
+            assert_eq!(d.frame(), expected.as_ref());
+            assert_eq!(d.is_modified(), d.revision() != saving);
+        }
+        assert!(!d.undo());
+    }
+
+    #[test]
+    fn frame_refuses_oversized_sheet_in_both_edit_orders() {
+        let mut d = Document::new(Size { w: 65536, h: 12 });
+        let frame = Frame {
+            shape: Default::default(),
+            background: crate::frame::Background::None,
+        };
+        assert!(!d.set_frame(Some(frame.clone())));
+        assert!(!d.can_undo());
+        assert!(d.set_crop(Some(Rect {
+            left: 5,
+            top: 0,
+            right: 12,
+            bottom: 10
+        })));
+        assert!(d.set_frame(Some(frame)));
+        let rev = d.revision();
+        assert!(!d.set_crop(None));
+        assert_eq!(d.revision(), rev);
+        assert_eq!(d.frame_layout().unwrap().size(), Size { w: 111, h: 114 });
     }
 
     #[test]
