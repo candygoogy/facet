@@ -1536,6 +1536,7 @@ fn the_exit_starts_with_a_whole_frame() {
     );
 }
 
+#[cfg(feature = "manual-benches")]
 fn drag_view<'a>(
     f: &'a (Selection, Option<String>),
     bar: &'a Bar,
@@ -1561,6 +1562,7 @@ fn drag_view<'a>(
 }
 
 /// One drag at 4K, 150 %: the frames' selections and size labels.
+#[cfg(feature = "manual-benches")]
 fn drag_frames(scenario: &str, layout: &Layout) -> Vec<(Selection, Option<String>)> {
     let mut selection = Selection::new(Mode::Rectangle, layout.clone(), Vec::new(), 12);
     let label = |s: &Selection| {
@@ -1616,6 +1618,7 @@ fn drag_frames(scenario: &str, layout: &Layout) -> Vec<(Selection, Option<String
         .collect()
 }
 
+#[cfg(feature = "manual-benches")]
 fn percentile(v: &mut [f64], p: f64) -> f64 {
     v.sort_by(f64::total_cmp);
     v[((v.len() - 1) as f64 * p).round() as usize]
@@ -1624,7 +1627,9 @@ fn percentile(v: &mut [f64], p: f64) -> f64 {
 /// Provisional timing: 50 pointer moves
 /// of drags at 4K, painted whole and by parts, on the software renderer and the graphics
 /// card. Each run of 50 frames ends with one read-back, so the card has finished; the
-/// read-back's own time is taken off. Run with `--ignored --nocapture`; nothing is asserted.
+/// read-back's own time is taken off. Select `--features manual-benches` and
+/// pass `--ignored --nocapture` to the test binary.
+#[cfg(feature = "manual-benches")]
 #[test]
 #[ignore = "timing only: prints numbers"]
 fn time_a_pointer_move_whole_and_by_parts() {

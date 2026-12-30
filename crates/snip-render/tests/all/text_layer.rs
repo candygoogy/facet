@@ -1,8 +1,8 @@
 //! How long Scan text's word highlights take to paint over a small part of a 4K target
 //! and over all of it, with as many words as a screen full of small text holds. Off-screen,
 //! on the software backend. A measurement, not a check: run it by hand in release
-//! (`cargo test --release -p snip-render --test all -- --exact text_layer::text_layer_paint_time
-//! --ignored --nocapture`).
+//! (`cargo test --release -p snip-render --features manual-benches --test all --
+//! --exact text_layer::text_layer_paint_time --ignored --nocapture`).
 
 // Test helpers outside `#[test]` functions unwrap too.
 #![allow(clippy::unwrap_used)]

@@ -1094,7 +1094,8 @@ mod tests {
     }
 
     /// Headless WARP micro-bench of hint measurement and painting (release only):
-    /// `cargo test --release -p snip-render --lib -- controls::tooltip::tests::tooltip_bench_hint_runs --ignored --nocapture`
+    /// `cargo test --release -p snip-render --features manual-benches --lib -- controls::tooltip::tests::tooltip_bench_hint_runs --ignored --nocapture`
+    #[cfg(feature = "manual-benches")]
     #[test]
     #[ignore = "micro-bench: run in release with --ignored"]
     fn tooltip_bench_hint_runs() {
@@ -1828,7 +1829,8 @@ mod tests {
 
     /// Headless WARP micro-bench of realistic wheel steps with acrylic (`under = Some`) and
     /// varying breadcrumb widths (release only):
-    /// `cargo test --release --features test-support -p snip-render --lib -- controls::tooltip::tests::tooltip_bench_wheel_acrylic --ignored --nocapture`
+    /// `cargo test --release --features test-support,manual-benches -p snip-render --lib -- controls::tooltip::tests::tooltip_bench_wheel_acrylic --ignored --nocapture`
+    #[cfg(feature = "manual-benches")]
     #[test]
     #[ignore = "micro-bench: run in release with --ignored"]
     #[cfg(feature = "test-support")]

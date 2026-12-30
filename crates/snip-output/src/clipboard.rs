@@ -3399,6 +3399,7 @@ mod tests {
 
     /// A screenshot-like picture: flat panels, rows of glyph-like strokes and a noisy
     /// photo area, opaque.
+    #[cfg(feature = "manual-benches")]
     fn busy(w: u32, h: u32) -> Bitmap {
         let mut b = Bitmap::new(Size { w, h });
         let mut seed = 0x2545_f491_u32;
@@ -3432,6 +3433,7 @@ mod tests {
 
     /// Timings and sizes of a copy's formats (CF_DIBV5, the delayed PNG) and a save's
     /// encodes (PNG, JPEG) at 4K and 3840 x 30,000: run by hand, provisional.
+    #[cfg(feature = "manual-benches")]
     #[test]
     #[ignore = "measure: run by hand"]
     fn measure_copy_and_save_encodes() {

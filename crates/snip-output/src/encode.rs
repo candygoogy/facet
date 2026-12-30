@@ -1434,7 +1434,9 @@ pub(crate) mod tests {
 
     /// Provisional timing of a 4K picture, opaque (RGB) and with one transparent pixel
     /// (RGBA). In release, as the conversion is not optimised in debug: `cargo nextest run
-    /// -p snip-output --cargo-profile release --run-ignored only --no-capture png_4k`
+    /// -p snip-output --features manual-benches --cargo-profile release --run-ignored only
+    /// --no-capture png_4k`
+    #[cfg(feature = "manual-benches")]
     #[test]
     #[ignore = "timing, run by hand"]
     fn png_4k_timing() {

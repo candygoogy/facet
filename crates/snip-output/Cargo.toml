@@ -6,6 +6,10 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+# Manual clipboard and PNG timings, still run explicitly with --ignored.
+manual-benches = []
+
 [dependencies]
 snip-geometry = { path = "../snip-geometry" }
 snip-settings = { path = "../snip-settings" }
