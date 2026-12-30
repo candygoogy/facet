@@ -1619,6 +1619,13 @@ impl State {
                 return;
             }
         }
+        if lit.is_none()
+            && let Some(p) = self.session.as_ref().and_then(|s| s.last_pointer)
+            && self.light_due_control(p, now)
+        {
+            self.redraw_timer();
+            return;
+        }
         self.refresh_zone();
     }
 
@@ -1881,6 +1888,9 @@ impl State {
         {
             return false;
         }
+        if !self.move_warped && self.light_due_control(p, now) {
+            return true;
+        }
         let scale = self.layout.nearest(p).scale_percent;
         let Some(s) = &mut self.session else {
             return false;
@@ -1910,6 +1920,36 @@ impl State {
             self.arm_lens_timer(now);
         }
         changed
+    }
+
+    /// A duplicate move or worker wake can run ahead of an already due timer.
+    /// Use that deadline before another pace sample can restart the dwell.
+    /// A provisional child or window must keep its full chance of gaining parts.
+    fn light_due_control(&mut self, p: Point, now: Instant) -> bool {
+        let Some(s) = &self.session else { return false };
+        if s.zones.following()
+            || s.zones.opened_at.is_some()
+            || s.zones.rest.is_none_or(|(at, _)| at != p)
+            || self.zones_light_due().is_none_or(|due| now < due)
+        {
+            return false;
+        }
+        let Some(zone) = self.follow_zone(p) else {
+            return false;
+        };
+        let Some(s) = &mut self.session else {
+            return false;
+        };
+        if !s
+            .zones
+            .chain
+            .iter()
+            .any(|z| z.rect == zone && z.kind == ZoneKind::Part)
+            || !s.zones.pace.tick(now)
+        {
+            return false;
+        }
+        self.light_zone(Some(zone), p, now)
     }
 
     /// A Settled hover, from its first light through the moves that follow.

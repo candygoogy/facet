@@ -1987,6 +1987,57 @@ fn zone_settled_lens_clock_is_set_for_the_dwell_itself() {
 }
 
 #[test]
+fn a_duplicate_or_delivery_that_beats_the_timer_lights_an_already_due_control() {
+    for worker in [false, true] {
+        let overlay = settled_overlay(false);
+        let mut state = overlay.state.borrow_mut();
+        if worker {
+            state.zone_source = Some(Box::new(app_zones(
+                ZoneTree::new(window(), []),
+                Some(app_tree(true)),
+            )));
+        }
+        state.on_move(ON_BUTTON, false);
+        let due = state.zones_light_due().unwrap();
+        if worker {
+            state.take_zones_at(due + Duration::from_millis(2));
+        } else {
+            assert!(state.hover_zone_at(ON_BUTTON, due));
+        }
+        assert_eq!(
+            state.session.as_ref().unwrap().selection.zone(),
+            Some(button())
+        );
+        assert_eq!(state.zones_light_due(), None);
+    }
+}
+
+#[test]
+fn a_duplicate_with_no_control_ready_does_not_start_the_late_parts_clock() {
+    let overlay = settled_overlay(false);
+    let mut state = overlay.state.borrow_mut();
+    state.zone_source = Some(Box::new(app_zones(
+        ZoneTree::new(window(), []),
+        Some(app_tree(true)),
+    )));
+    state.on_move(ON_BUTTON, false);
+    let due = state.zones_light_due().unwrap();
+    state.hover_zone_at(ON_BUTTON, due);
+    assert_eq!(state.session.as_ref().unwrap().selection.zone(), None);
+    let next = state.zones_light_due().unwrap();
+    state.on_loupe_timer(next);
+    assert_eq!(
+        state.session.as_ref().unwrap().selection.zone(),
+        Some(window())
+    );
+    state.take_zones_at(next + LATE_PARTS);
+    assert_eq!(
+        state.session.as_ref().unwrap().selection.zone(),
+        Some(button())
+    );
+}
+
+#[test]
 fn a_first_light_in_the_gap_picks_the_list_but_following_still_bridges_to_the_row() {
     let list = zone(pane(), ZoneKind::Part, 50_008);
     let row = zone(button(), ZoneKind::Part, 50_007);
