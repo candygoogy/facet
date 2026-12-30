@@ -59,12 +59,42 @@ impl Samples {
                 None,
             );
             layer.paint(&mut p, &image, area, area.into(), &[], 1.);
+            // The samples are not evenly spaced. Translate the native mask
+            // to each sampled corner pixel instead of shrinking the arc or
+            // reading a full-size picture. Straight edges need no masking.
+            let radius = doc.light_radius();
+            let corner = |q: Point| {
+                spot.lights.iter().any(|l| {
+                    let a = l.rect;
+                    a.contains(q)
+                        && ((q.x - a.left).min(a.right - 1 - q.x) as f32) < radius
+                        && ((q.y - a.top).min(a.bottom - 1 - q.y) as f32) < radius
+                })
+            };
+            samples(crop, doc, |i, q| {
+                if !corner(q) {
+                    return;
+                }
+                let at = Point {
+                    x: i as i32 % area.right,
+                    y: i as i32 / area.right,
+                };
+                let masks = spot
+                    .lights
+                    .iter()
+                    .map(|l| l.rect.translate(at.x - q.x, at.y - q.y).into());
+                p.clip(Rect::from_points(at, at).into(), |p| {
+                    SpotlightLayer::light_mask(p, masks, radius, |p| {
+                        p.bitmap(&image, area, area.into())
+                    });
+                });
+            });
             p.finish().ok()?;
             let dim = target.read_back().ok()?;
             let shaded = dim.bgra.as_chunks::<4>().0;
             let pixels = out.values.bgra.as_chunks_mut::<4>().0;
             samples(crop, doc, |i, p| {
-                if !spot.lights.iter().any(|l| l.rect.contains(p)) {
+                if !spot.lights.iter().any(|l| l.rect.contains(p)) || corner(p) {
                     pixels[i] = shaded[i];
                 }
             });

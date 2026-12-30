@@ -2447,6 +2447,32 @@ mod spotlight_tests {
         doc
     }
     #[test]
+    fn rounded_light_corners_are_smooth_and_preserve_transparency() {
+        let r = Renderer::new(crate::Backend::Software).unwrap();
+        let size = Size { w: 200, h: 100 };
+        let mut base = Bitmap::new(size);
+        base.bgra.as_chunks_mut::<4>().0.fill([100, 50, 25, 128]);
+        let area = Rect {
+            left: 0,
+            top: 0,
+            right: 200,
+            bottom: 100,
+        };
+        for blur in [0, 100] {
+            let doc = lit(size, blur);
+            let b = flatten(&r, &base, &doc, Point::default(), &Region::Rect(area)).unwrap();
+            let row = [30, 31, 32, 33, 34].map(|x| b.pixel(x, 14).unwrap());
+            assert_eq!(row[0], [40, 20, 10, 128]);
+            assert!(row.iter().all(|p| p[3] == 128), "{row:?}");
+            assert!(
+                row[1][0] > 40 && row[1][0] < row[2][0] && row[2][0] < 100,
+                "{row:?}"
+            );
+            assert_eq!(row[4], [100, 50, 25, 128]);
+        }
+    }
+
+    #[test]
     fn exact_edges_union_and_premultiplied_alpha_survive_a_crop() {
         let r = Renderer::new(crate::Backend::Software).unwrap();
         let size = Size { w: 200, h: 100 };
@@ -2469,7 +2495,18 @@ mod spotlight_tests {
             } else {
                 [40, 20, 10, 128]
             };
-            assert_eq!(b.pixel(x, 10), Some(expected), "at {x}");
+            assert_eq!(b.pixel(x, 14), Some(expected), "at {x}");
+            // At the very top only the outer four pixels curve. The
+            // overlapping join stays lit all the way across.
+            let edge = b.pixel(x, 10).unwrap();
+            assert_eq!(edge[3], 128);
+            if !(20..24).contains(&x) && !(86..90).contains(&x) {
+                assert_eq!(edge, expected, "at {x}");
+            } else {
+                assert!(edge[0] < 100);
+                let inner = if x < 24 { x + 1 } else { x - 1 };
+                assert!(edge[0] < b.pixel(inner, 10).unwrap()[0], "at {x}: {edge:?}");
+            }
             assert_eq!(b.pixel(x, 9), Some([40, 20, 10, 128]));
         }
     }

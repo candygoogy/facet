@@ -1,10 +1,15 @@
 //! One filtered copy of the source beneath all annotations. Neither the
 //! light positions nor the pointer are part of the filter cache key.
+use super::super::rounded;
 use super::*;
 use crate::renderer::Image;
 use snip_draw::{Document, Object, frame::protected};
 use windows::Win32::Graphics::Direct2D::{
     Common::D2D1_BORDER_MODE_HARD, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+};
+use windows::Win32::Graphics::Direct2D::{
+    Common::D2D1_FILL_MODE_WINDING, D2D1_PRIMITIVE_BLEND_COPY, D2D1_PRIMITIVE_BLEND_SOURCE_OVER,
+    ID2D1Geometry,
 };
 
 /// A light in picture coordinates and its current opacity.
@@ -15,6 +20,7 @@ pub type Aperture = (RectF, f32);
 pub struct SpotlightLayer {
     input: Option<ID2D1Bitmap1>,
     crop: Rect,
+    radius: f32,
     dim: u8,
     blur: u8,
     protected: Vec<Rect>,
@@ -176,6 +182,7 @@ impl SpotlightLayer {
         hidden: Option<snip_draw::ObjectId>,
         preview_scale: Option<f32>,
     ) {
+        self.radius = doc.light_radius();
         let visible = || {
             doc.objects()
                 .filter(|(id, _)| Some(*id) != hidden)
@@ -428,9 +435,14 @@ impl SpotlightLayer {
         })
     }
 
-    /// The complement of the union, painted once. No even-odd cancellation,
-    /// including when two lights cross during a fade. Draw the original only
-    /// where visible, so a translucent pixel is never doubled at rest.
+    /// Keep a tiny or moving light inside its exact picking rectangle.
+    pub fn radius(r: RectF, wanted: f32) -> f32 {
+        wanted
+            .min(0.5 * (r.right - r.left).min(r.bottom - r.top))
+            .max(0.)
+    }
+
+    /// The filtered background and a single mask for all lights of equal strength.
     pub fn paint(
         &self,
         p: &mut Painter<'_>,
@@ -455,8 +467,12 @@ impl SpotlightLayer {
         };
         let paint = |p: &mut Painter<'_>, cell: RectF, alpha: f32| {
             p.clip(map(cell), |p| {
-                if alpha < 1. && self.tiles.first().is_none_or(|t| t.original.is_none()) {
+                let plain = self.tiles.first().is_none_or(|t| t.original.is_none());
+                if alpha < 1. && plain {
                     p.bitmap(image, part, shown);
+                    if alpha <= 0. {
+                        return;
+                    }
                 }
                 for tile in &self.tiles {
                     let Some(core) = tile.core.intersect(&part) else {
@@ -471,9 +487,179 @@ impl SpotlightLayer {
                 }
             })
         };
-        slices(part.into(), lights, veil, &mut |cell, alpha| {
-            paint(p, cell, alpha)
+        let lights = lights
+            .iter()
+            .copied()
+            .filter(|&(_, strength)| strength > 1. - veil);
+        let Some(bounds) = lights
+            .clone()
+            .filter_map(|(r, _)| r.whole_pixels().intersect(&part))
+            .reduce(|a, b| a.union(&b))
+        else {
+            return paint(p, part.into(), veil);
+        };
+        let radius = self.radius * sx.min(sy);
+        let draw = |p: &mut Painter<'_>, cell| {
+            paint(p, cell, veil);
+            // Grow the brightness in steps, always taking the union of lights
+            // that reach this step. Crossing fades keep the stronger value.
+            let mut remaining = veil;
+            while let Some(next) = lights
+                .clone()
+                .map(|(_, s)| 1. - s)
+                .filter(|&v| v < remaining)
+                .max_by(f32::total_cmp)
+            {
+                let group = lights
+                    .clone()
+                    .filter(|&(_, s)| 1. - s <= next)
+                    .map(|(r, _)| map(r));
+                Self::light_mask(p, group, radius, |p| paint(p, cell, next));
+                remaining = next;
+            }
+        };
+        if !self.preview {
+            // Native output starts clear.
+            return draw(p, part.into());
+        }
+        // Isolate COPY from the canvas or Frame behind transparent artwork.
+        // Leave the four bands outside the lights out of that layer.
+        let band = Rect {
+            top: bounds.top,
+            bottom: bounds.bottom,
+            ..part
+        };
+        for r in [
+            Rect {
+                bottom: bounds.top,
+                ..part
+            },
+            Rect {
+                top: bounds.bottom,
+                ..part
+            },
+            Rect {
+                right: bounds.left,
+                ..band
+            },
+            Rect {
+                left: bounds.right,
+                ..band
+            },
+        ] {
+            if !r.is_empty() {
+                paint(p, r.into(), veil);
+            }
+        }
+        let cell = RectF::from(bounds);
+        p.clip(map(cell), |p| {
+            p.opacity_within(map(cell), 1., |p| draw(p, cell))
         });
+    }
+
+    pub(crate) fn light_mask(
+        p: &mut Painter<'_>,
+        mut rects: impl Iterator<Item = RectF> + Clone,
+        radius: f32,
+        paint: impl FnOnce(&mut Painter<'_>),
+    ) {
+        let Some(first) = rects.next() else { return };
+        // A coincident light should use the exact same edge coverage.
+        let rects = rects.filter(|r| *r != first);
+        let union = if rects.clone().next().is_some() {
+            let all = std::iter::once(first).chain(rects);
+            let bounds = all.clone().reduce(|a, b| a.union(&b)).unwrap_or(first);
+            let factory = &p.target.res.factory;
+            let build = || -> windows::core::Result<ID2D1Geometry> {
+                let mut shapes = Vec::new();
+                for r in all.clone() {
+                    let radius = SpotlightLayer::radius(r, radius);
+                    // SAFETY: the factory owns all component geometries.
+                    unsafe {
+                        shapes.push(Some(
+                            factory
+                                .CreateRoundedRectangleGeometry(&rounded(r, radius))?
+                                .into(),
+                        ));
+                    }
+                    // A corner shared with the next light is not an outside
+                    // corner. Keep its square in the same winding mask.
+                    for (x, dx) in [(r.left, radius), (r.right, -radius)] {
+                        for (y, dy) in [(r.top, radius), (r.bottom, -radius)] {
+                            if all.clone().any(|other| {
+                                other.left <= x
+                                    && x <= other.right
+                                    && other.top <= y
+                                    && y <= other.bottom
+                                    && (x - dx >= other.left && x - dx <= other.right
+                                        || y - dy >= other.top && y - dy <= other.bottom)
+                            }) {
+                                let corner = RectF {
+                                    left: x.min(x + dx),
+                                    right: x.max(x + dx),
+                                    top: y.min(y + dy),
+                                    bottom: y.max(y + dy),
+                                };
+                                // SAFETY: the square lies inside this light.
+                                unsafe {
+                                    shapes.push(Some(
+                                        factory.CreateRectangleGeometry(&rect(corner))?.into(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                // All contours wind the same way, so overlaps stay filled.
+                // SAFETY: shapes remain live until the group retains them.
+                unsafe {
+                    factory
+                        .CreateGeometryGroup(D2D1_FILL_MODE_WINDING, &shapes)?
+                        .cast()
+                }
+            };
+            match build() {
+                Ok(shape) => Some((bounds, shape)),
+                Err(e) => return p.fail(win("render: Spotlight union")(e)),
+            }
+        } else {
+            None
+        };
+        // COPY interpolates premultiplied colour and alpha at the mask edge.
+        // Source-over would make translucent pixels more opaque.
+        // SAFETY: restore the same device context after popping the mask.
+        let old = unsafe {
+            let ctx = &p.target.res.ctx;
+            let old = ctx.GetPrimitiveBlend();
+            ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+            old
+        };
+        let inside = |p: &mut Painter<'_>| {
+            // Only the mask blend replaces pixels. Within the mask a fading
+            // light paints its filtered image over its own original.
+            // SAFETY: the two changes are local to the pushed layer.
+            unsafe {
+                p.target
+                    .res
+                    .ctx
+                    .SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER)
+            };
+            paint(p);
+            // SAFETY: restore the blend used when pushing this layer.
+            unsafe {
+                p.target
+                    .res
+                    .ctx
+                    .SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY)
+            };
+        };
+        if let Some((bounds, shape)) = union {
+            p.clip_geometry(bounds, shape, (0., 0.), 1., None, inside);
+        } else {
+            p.clip_round_rect(first, SpotlightLayer::radius(first, radius), inside);
+        }
+        // SAFETY: paired with the change above, even when painting recorded an error.
+        unsafe { p.target.res.ctx.SetPrimitiveBlend(old) };
     }
 }
 
@@ -571,51 +757,6 @@ impl Tile {
             }
         }
     }
-}
-
-// Split only the piece intersecting the next light. Largest opacity
-// wins in an overlap, also for an interrupted add or removal.
-fn slices(area: RectF, lights: &[Aperture], alpha: f32, paint: &mut impl FnMut(RectF, f32)) {
-    let Some((&(r, strength), rest)) = lights.split_first().filter(|_| alpha > 0.) else {
-        return paint(area, alpha);
-    };
-    let middle = RectF {
-        left: area.left.max(r.left),
-        right: area.right.min(r.right),
-        top: area.top.max(r.top),
-        bottom: area.bottom.min(r.bottom),
-    };
-    if middle.left >= middle.right || middle.top >= middle.bottom || strength <= 0. {
-        return slices(area, rest, alpha, paint);
-    }
-    let band = RectF {
-        top: middle.top,
-        bottom: middle.bottom,
-        ..area
-    };
-    for piece in [
-        RectF {
-            bottom: middle.top,
-            ..area
-        },
-        RectF {
-            top: middle.bottom,
-            ..area
-        },
-        RectF {
-            right: middle.left,
-            ..band
-        },
-        RectF {
-            left: middle.right,
-            ..band
-        },
-    ] {
-        if piece.left < piece.right && piece.top < piece.bottom {
-            slices(piece, rest, alpha, paint);
-        }
-    }
-    slices(middle, rest, alpha.min(1. - strength), paint);
 }
 
 #[cfg(test)]
@@ -743,6 +884,196 @@ mod tests {
                 0,
                 "blur {blur}"
             );
+        }
+    }
+
+    #[test]
+    fn rounded_union_scales_once_and_keeps_shared_edges_lit() {
+        let renderer = Renderer::new(Backend::Software).unwrap();
+        let size = Size { w: 100, h: 60 };
+        let crop = Rect {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 60,
+        };
+        let mut src = Bitmap::new(size);
+        src.bgra.fill(255);
+        let image = renderer.image(&src).unwrap();
+        let left = Rect {
+            left: 10,
+            top: 10,
+            right: 50,
+            bottom: 50,
+        };
+        let right = left.translate(40, 0);
+        let mut doc = Document::new(size);
+        for scale in [100, 150, 200] {
+            doc.set_capture_scale(scale);
+            for zoom in [1, 2] {
+                let shown = Rect {
+                    right: 100 * zoom,
+                    bottom: 60 * zoom,
+                    ..crop
+                };
+                let mut target = renderer.offscreen(shown.size()).unwrap();
+                let mut render = |lights: &[Aperture], preview| {
+                    let mut p = target.begin().unwrap();
+                    p.clear([0; 4]);
+                    let mut layer = SpotlightLayer::default();
+                    if preview {
+                        layer.prepare_preview(
+                            &mut p,
+                            &image,
+                            &doc,
+                            crop,
+                            (shown.into(), shown),
+                            60,
+                            0,
+                            None,
+                            None,
+                        );
+                    } else {
+                        layer.prepare(&mut p, &image, &doc, crop, crop, 60, 0, None);
+                    }
+                    layer.paint(&mut p, &image, crop, shown.into(), lights, 1.);
+                    p.finish().unwrap();
+                    target.read_back().unwrap()
+                };
+                let pair = [(left.into(), 1.), (right.into(), 1.)];
+                let joined = render(&pair, true);
+                let single = render(&pair[..1], true);
+                let double = render(&[pair[0], pair[0]], true);
+                assert_eq!(
+                    single
+                        .bgra
+                        .iter()
+                        .zip(&double.bgra)
+                        .filter(|(x, y)| x != y)
+                        .count(),
+                    0
+                );
+
+                let top = (10 * zoom) as u32;
+                let radius = scale * 4 / 100 * zoom as u32;
+                assert_eq!(joined.pixel(top, top), Some([102, 102, 102, 255]));
+                assert_eq!(joined.pixel(top + radius, top), Some([255; 4]));
+                let arc = joined.pixel(top + radius / 2, top).unwrap()[0];
+                assert!(arc < 255, "{scale} {zoom} {arc}");
+                for x in top + radius..9 * top - radius {
+                    assert_eq!(joined.pixel(x, top), Some([255; 4]), "{x}");
+                }
+                let triple = [pair[0], pair[1], (left.translate(20, 0).into(), 1.)];
+                assert_eq!(joined, render(&triple, true));
+                let output = render(&triple, false);
+                assert_eq!(output, render(&pair, false));
+                // Away from the light, a scaled DrawImage can sample
+                // beyond the border differently from DrawBitmap.
+                let plain = render(&[], true);
+                let native = render(&[], false);
+                for y in 0..shown.height() {
+                    for x in 0..shown.width() {
+                        if (top..9 * top).contains(&x) && (top..5 * top).contains(&y) {
+                            assert_eq!(joined.pixel(x, y), output.pixel(x, y), "{x},{y}");
+                        } else {
+                            assert_eq!(joined.pixel(x, y), plain.pixel(x, y));
+                            assert_eq!(output.pixel(x, y), native.pixel(x, y));
+                        }
+                    }
+                }
+                assert_eq!(joined, render(&[pair[0], pair[1], pair[0]], true));
+                let faded = render(
+                    &[(left.into(), 0.5), (left.translate(20, 0).into(), 0.5)],
+                    true,
+                );
+                assert_eq!(faded.pixel(2 * top, 2 * top), faded.pixel(4 * top, 2 * top));
+                let mid = faded.pixel(4 * top, 2 * top).unwrap();
+                assert!((177..=180).contains(&mid[0]) && mid[3] == 255, "{mid:?}");
+            }
+        }
+        let tiny = RectF {
+            left: 10.,
+            top: 10.,
+            right: 11.,
+            bottom: 20.,
+        };
+        assert_eq!(SpotlightLayer::radius(tiny, 8.), 0.5);
+    }
+
+    #[test]
+    fn rounded_preview_never_resamples_past_crop_or_through_a_box() {
+        let renderer = Renderer::new(Backend::Software).unwrap();
+        let size = Size { w: 256, h: 128 };
+        let crop = Rect {
+            left: 64,
+            top: 0,
+            right: 256,
+            bottom: 128,
+        };
+        let mask = Rect {
+            left: 64,
+            top: 23,
+            right: 100,
+            bottom: 97,
+        };
+        let light = Rect {
+            left: 100,
+            top: 23,
+            right: 150,
+            bottom: 97,
+        };
+        let mut doc = Document::new(size);
+        doc.set_capture_scale(150);
+        doc.set_crop(Some(crop));
+        doc.add(Object::Redaction(snip_draw::Redaction {
+            rect: mask.into(),
+        }));
+        let shown = Rect {
+            left: 0,
+            top: 0,
+            right: 288,
+            bottom: 192,
+        };
+        let render = |secret, blur| {
+            let mut src = Bitmap::new(size);
+            for (i, p) in src.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let q = Point {
+                    x: i as i32 % 256,
+                    y: i as i32 / 256,
+                };
+                *p = if mask.contains(q) || q.x < crop.left {
+                    [0, 0, secret, 255]
+                } else {
+                    [255; 4]
+                };
+            }
+            let image = renderer.image(&src).unwrap();
+            let mut layer = SpotlightLayer::default();
+            let mut target = renderer.offscreen(shown.size()).unwrap();
+            let mut p = target.begin().unwrap();
+            p.clear([0; 4]);
+            layer.prepare_preview(
+                &mut p,
+                &image,
+                &doc,
+                crop,
+                (shown.into(), shown),
+                60,
+                blur,
+                None,
+                None,
+            );
+            let lights = [(light.into(), 1.), (light.translate(-36, -23).into(), 0.6)];
+            p.clip_round_rect(shown.into(), 12., |p| {
+                layer.paint(p, &image, crop, shown.into(), &lights, 1.)
+            });
+            p.finish().unwrap();
+            target.read_back().unwrap()
+        };
+        for blur in [0, 100] {
+            let result = render(255, blur);
+            assert_eq!(result, render(0, blur));
+            assert_eq!(result.pixel(90, 90), Some([255; 4]));
         }
     }
 

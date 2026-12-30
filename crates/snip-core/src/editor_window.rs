@@ -1611,6 +1611,9 @@ impl Editor {
         };
         let style = options.style.unwrap_or_else(default_style);
         let mut markup = Markup::for_editor(full, style, scale, client.w as i32);
+        if matches!(options.source, EditorSource::Capture) {
+            markup.doc.set_capture_scale(scale);
+        }
         markup.start_from(&options.tools.clone().unwrap_or_default());
         markup.set_text_tools(text_tools_for(options.text));
         let mut text = TextActions::new(options.text);

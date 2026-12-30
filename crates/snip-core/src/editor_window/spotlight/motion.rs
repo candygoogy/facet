@@ -179,6 +179,7 @@ impl Motion {
         p: &mut Painter<'_>,
         view: snip_render::ViewTransform,
         scale: u32,
+        radius: f32,
         now: Instant,
     ) {
         if let Some(m) = &self.hover {
@@ -202,8 +203,9 @@ impl Motion {
                 bottom: b.y,
             };
             let u = scale as f32 / 100.;
-            p.stroke_rect(r, 4. * u, [0, 0, 0, (110. * alpha) as u8]);
-            p.stroke_rect(r, 2. * u, [255, 255, 255, (255. * alpha) as u8]);
+            let radius = snip_render::SpotlightLayer::radius(r, radius * view.scale);
+            p.stroke_round_rect(r, radius, 4. * u, [0, 0, 0, (110. * alpha) as u8]);
+            p.stroke_round_rect(r, radius, 2. * u, [255, 255, 255, (255. * alpha) as u8]);
         }
     }
 }

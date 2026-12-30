@@ -19,6 +19,16 @@ pub(crate) struct Parts {
 
 pub(crate) type Retained = Option<Arc<Parts>>;
 
+impl Parts {
+    /// One scale for the picture, from the monitor contributing the most pixels.
+    pub(crate) fn capture_scale(&self) -> Option<u32> {
+        self.monitors
+            .iter()
+            .max_by_key(|(r, _)| u64::from(r.width()) * u64::from(r.height()))
+            .map(|&(_, scale)| scale)
+    }
+}
+
 impl State {
     pub(in crate::overlay_window) fn capture_parts(
         &self,
