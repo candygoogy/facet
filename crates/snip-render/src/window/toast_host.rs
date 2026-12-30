@@ -26,7 +26,7 @@
 //! loop when the leave starts. It lives on the thread that made it, which must run a
 //! message loop.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -34,7 +34,7 @@ use snip_geometry::{Point, Rect};
 use snip_win::{WinError, animations_enabled, is_dark_mode};
 use tracing::info;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::DefWindowProcW;
+use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_SETTINGCHANGE};
 use windows::core::{PCWSTR, w};
 
 use super::transient::{self, Frame, Host, HostSlot, Phase, Placement, TOAST_MOTION};
@@ -121,7 +121,10 @@ pub(crate) fn toast_frame_at(
 ) -> Option<Frame> {
     let m = &TOAST_MOTION;
     if now < leave_at {
-        return Some(transient::frame(m, enter, now, animate));
+        let mut f = transient::frame(m, enter, now, animate);
+        // A settled entrance sleeps through the hold, even if effects come back on.
+        f.done |= enter == Phase::Shown;
+        return Some(f);
     }
     let leaving = Phase::Leaving {
         start: leave_at,
@@ -551,6 +554,7 @@ impl Toast {
             bottom: placed.bottom - placed.top,
         };
         let animate = animations_enabled();
+        EFFECTS.set(Some(animate));
         let now = Instant::now();
         let first = toast_frame(now, now, hold, animate).unwrap_or(Frame {
             opacity: 1.0,
@@ -631,7 +635,11 @@ impl Toast {
         self.stale = true;
         // The motion and the hold count from when the window shows.
         let shown = Instant::now();
-        self.enter = Phase::enter(&TOAST_MOTION, shown);
+        self.enter = if self.animate {
+            Phase::enter(&TOAST_MOTION, shown)
+        } else {
+            Phase::Shown
+        };
         self.placed_at = shown;
         self.leave_at = shown + entrance_time(self.animate) + self.hold;
         self.steps.show_ms = ms_since(t);
@@ -652,6 +660,15 @@ impl Toast {
             && self.frame_at(now).is_some()
     }
 
+    fn refresh_motion(&mut self) {
+        let Some(on) = EFFECTS.get() else { return };
+        if self.animate && !on {
+            self.enter = Phase::Shown;
+            self.stale |= self.replacing.take().is_some();
+        }
+        self.animate = on;
+    }
+
     /// The toast's frame `now`: its own life, or a leave cut short ([`Cut`]); `None` once
     /// gone.
     fn frame_at(&self, now: Instant) -> Option<Frame> {
@@ -668,6 +685,7 @@ impl Toast {
     /// capture bar takes its place. It takes no input anyway. With Windows' "Animation
     /// effects" off it goes at once.
     pub fn cover(&mut self, owners: &[(isize, Rect)]) {
+        self.refresh_motion();
         let Some(host) = self.host.as_ref() else {
             return;
         };
@@ -716,6 +734,7 @@ impl Toast {
     /// [`Toast::takes`]): where it is and at its opacity, as its last frame showed them
     /// ([`resumed`]); the content cross-fades and the hold starts again ([`replaced`]).
     fn take_place(&mut self, placed: Rect, scale: u32, says: ToastSays) -> Result<(), WinError> {
+        self.refresh_motion();
         let now = Instant::now();
         // From the frame last shown, not the one due now: that one may be a frame or more
         // ahead (a jump of 9 in alpha).
@@ -835,6 +854,7 @@ impl Toast {
         if !transient::is_frame(signalled) {
             return false;
         }
+        self.refresh_motion();
         let now = Instant::now();
         let Some(f) = self.frame_at(now) else {
             info!("transient: toast gone");
@@ -935,7 +955,16 @@ impl Drop for Toast {
     }
 }
 
+thread_local! {
+    // All toast windows on this thread share one preference. Only read Windows
+    // on creation and on the broadcast, never on a frame.
+    static EFFECTS: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_SETTINGCHANGE {
+        EFFECTS.set(Some(animations_enabled()));
+    }
     if let Some(r) = transient::frame_message(hwnd, msg) {
         return r;
     }
@@ -1157,6 +1186,18 @@ mod tests {
         drop(second);
         // SAFETY: plain query of our own window.
         assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+    }
+
+    #[test]
+    fn motion_pass_settled_toast_needs_no_frame_when_effects_return() {
+        let now = Instant::now();
+        let leave = now + ms(500);
+        for on in [false, true] {
+            let at_rest = toast_frame_at(Phase::Shown, leave, now, on).unwrap();
+            assert!(at_rest.done);
+            assert_eq!((at_rest.opacity, at_rest.offset), (1.0, 0.0));
+            assert_eq!(toast_frame_at(Phase::Shown, leave, leave, on).is_some(), on);
+        }
     }
 
     #[test]

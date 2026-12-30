@@ -14,7 +14,7 @@
 //!
 //! The card's material is Windows' own (see [`Surface`]); the window code puts it behind.
 //!
-//! Its buttons blend into hover and press over 83 ms on decelerate, both ways
+//! Its buttons press at once and blend into hover and back over 83 ms on decelerate
 //! ([`PreviewLooks`]); a newer card that takes its place cross-fades the content over the
 //! same 83 ms ([`paint_preview_replacing`]).
 
@@ -1210,7 +1210,7 @@ pub struct PreviewView<'a> {
     pub blends: &'a [PreviewBlend],
 }
 
-/// How long the card's buttons take to blend into hover or press, and back, and a newer
+/// How long the card's buttons take to blend into hover and back, and a newer
 /// card's content to cross-fade over the old one's: the table's 83 ms, on decelerate.
 pub const PREVIEW_BLEND: Duration = Duration::from_millis(snip_geometry::design::motion::FASTER_MS);
 
@@ -1234,10 +1234,9 @@ struct Track {
     since: Instant,
 }
 
-/// The looks of the card's controls over time: each blends into hover or press, and back,
+/// The looks of the card's controls over time: presses show at once, hover blends
 /// over [`PREVIEW_BLEND`] on decelerate; one turned back halfway goes back from where it
-/// got to. A small tracker of the card's own, kept easy to swap for the shared look-tracker
-/// (`controls::looks`) once that exists.
+/// got to.
 #[derive(Debug, Clone, Default)]
 pub struct PreviewLooks {
     tracks: Vec<Track>,
@@ -1280,16 +1279,20 @@ impl PreviewLooks {
                 continue;
             }
             changed = true;
+            if !animate || super::button_pace(t.to, to).is_zero() {
+                t.from = to;
+                t.to = to;
+                t.since = now;
+                continue;
+            }
             // Turned back before the blend ended: from where it got to.
             let elapsed = now.saturating_duration_since(t.since);
-            let since = if animate && to == t.from && elapsed < PREVIEW_BLEND {
+            let since = if to == t.from && t.from != t.to && elapsed < PREVIEW_BLEND {
                 let reached = decelerate(elapsed.as_secs_f32() / PREVIEW_BLEND.as_secs_f32());
                 let back = PREVIEW_BLEND.mul_f32(decelerate_inverse(1.0 - reached));
                 now.checked_sub(back).unwrap_or(now)
-            } else if animate {
-                now
             } else {
-                now.checked_sub(PREVIEW_BLEND).unwrap_or(now)
+                now
             };
             t.from = t.to;
             t.to = to;
@@ -1924,6 +1927,21 @@ mod tests {
                 "Wait a bit, then try again."
             )
         );
+    }
+
+    #[test]
+    fn motion_pass_card_press_interrupts_hover_at_once() {
+        let layout = preview_layout(rect(0, 0, 360, 316), 100, &PreviewNote::None);
+        let mut looks = PreviewLooks::default();
+        let start = Instant::now();
+        let open = Some(PreviewAction::Open);
+        looks.set(&layout, open, None, start, true);
+        let down = start + PREVIEW_BLEND / 4;
+        assert!(looks.set(&layout, open, open, down, true));
+        assert!(!looks.running(down, true));
+        looks.set(&layout, open, None, down, true);
+        assert_eq!(looks.blends_at(down, true)[0].from, ControlState::Pressed);
+        assert!(!looks.running(down + PREVIEW_BLEND, true));
     }
 
     /// The card's buttons blend into hover and back over 83 ms on decelerate: halfway is neither
