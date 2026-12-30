@@ -1852,9 +1852,7 @@ mod tests {
 
     #[test]
     fn an_ordinary_notice_queued_before_notifier_start_fails_is_returned_for_the_card() {
-        let dir =
-            std::env::temp_dir().join(format!("snip-notify-start-fail-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
+        let dir = crate::fixtures::test_dir("notify-start-fail");
         let (fail, wait) = mpsc::channel();
         let (returned, cards) = mpsc::channel();
         let mut notifier = WindowsNotifier::start_with(

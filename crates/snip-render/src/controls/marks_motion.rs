@@ -140,15 +140,23 @@ impl Spring {
         let to = edges(to);
         // A quick turn can catch the outline still wider than its old
         // target. Include that remaining stretch in the push towards the
-        // next peer, with the same speed limit as a hop from rest.
-        let remaining = if cap > 0. && self.reach.is_some() {
+        // next peer. After a second turn it can surround the returning
+        // peer entirely. Only hurry a near-full stretch, leaving short
+        // hops and changes of size on their usual curve.
+        let stretch = if cap > 0. && self.reach.is_some() {
             [0, 1].map(|i| {
-                let current = sample[i + 2].0 - sample[i].0;
-                let old = self.to[i + 2] - self.to[i];
-                (current - old).clamp(0., cap)
+                let j = i + 2;
+                let current = sample[j].0 - sample[i].0;
+                let old = self.to[j] - self.to[i];
+                let retract = self.from[j] - self.from[i] > old
+                    && current - old > 0.75 * cap
+                    && to[j] - to[i] == old
+                    && to[i] > sample[i].0
+                    && to[j] < sample[j].0;
+                ((current - old).clamp(0., cap), retract)
             })
         } else {
-            [0.; 2]
+            [(0., false); 2]
         };
         self.reach = (cap > 0.).then(|| {
             [0, 1].map(|i| {
@@ -174,6 +182,7 @@ impl Spring {
         for i in 0..4 {
             let (x, mut v) = sample[i];
             let d = to[i] - x;
+            let (remaining, retract) = stretch[i % 2];
             // Keep momentum when continuing toward the new target, but zero opposing
             // velocity on mid-flight reversals so fast Window-mode sweeps turn immediately
             // instead of continuing away from the hovered window for a refresh or two.
@@ -188,14 +197,19 @@ impl Spring {
             let d = aim - x;
             let w = self.rate(i);
             let most = w * d.abs();
-            if cap > 0. && v.abs() > most && (self.to[i] - to[i]) * d > 0. {
+            if retract {
+                // Turn the outgoing speed inward. Taper the extra speed
+                // over the last cap so the final pixel still lands softly.
+                let limit = most * (1. + 3. * (d.abs() / cap).min(1.));
+                v = sample[i].1.abs().clamp(most, limit).copysign(d);
+            } else if cap > 0. && v.abs() > most && (self.to[i] - to[i]) * d > 0. {
                 // A nearer peer is still ahead, but we're already going fast
                 // enough. Keep up to three times the usual speed without a
                 // new push. Ease that allowance away over the last cap of travel.
                 let limit = most * (1. + 2. * (d.abs() / cap).min(1.));
                 v = v.abs().min(limit).copysign(v);
             } else {
-                v += KICK * w * (d + remaining[i % 2].copysign(d));
+                v += KICK * w * (d + remaining.copysign(d));
                 v = if d >= 0.0 { v.min(most) } else { v.max(-most) };
             }
             self.from[i] = x;
@@ -1615,6 +1629,37 @@ mod tests {
         let plain = crossing(false);
         let peer = crossing(true);
         assert!(peer <= plain + 10, "peer {peer} ms, plain {plain} ms");
+    }
+
+    #[test]
+    fn a_brief_detour_returns_the_stretched_outline_to_the_middle_card() {
+        let start = Instant::now();
+        let card = |n: f32| r(n * 208., 60., n * 208. + 204., 112.);
+        let target = card(1.);
+        let turn = start + Duration::from_millis(50);
+        let crossing = |peer: bool| {
+            let mut s = Spring::new(table::SPRING_PER_S, card(0.), start);
+            for (ms, to) in [(0, target), (44, card(2.)), (50, target)] {
+                let at = start + Duration::from_millis(ms);
+                let before = s.at(at);
+                if peer {
+                    s.retarget_peer(to, 100, at);
+                } else {
+                    s.retarget(to, at);
+                }
+                assert_eq!(s.at(at), before);
+            }
+            let error = |n: u64| {
+                let at = s.at(turn + Duration::from_micros(n * 100));
+                (at.left - target.left)
+                    .abs()
+                    .max((at.right - target.right).abs())
+            };
+            let tolerance = 0.05 * error(0);
+            (0..=2000).find(|&n| error(n) <= tolerance).unwrap()
+        };
+        let (old, new) = (crossing(false), crossing(true));
+        assert!(new <= old + 100, "tenths of a ms: {old} to {new}");
     }
 
     #[test]

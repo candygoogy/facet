@@ -151,7 +151,7 @@ const HANDLE_DIP: f32 = 14.0;
 /// The textures a player takes turns with.
 const PLAYER_TEXTURES: usize = 3;
 /// The smallest client area, in DIPs: the clip bar whole, and some video.
-const MIN_CLIENT_DIP: (f32, f32) = (600.0, 340.0);
+const MIN_CLIENT_DIP: (f32, f32) = (640.0, 340.0);
 /// The share of the work area a new window may take.
 const SCREEN_SHARE: f32 = 0.8;
 /// The play mark on the paused video: its disc, its glyph, its fade ([`FAST_EASE`]).
@@ -490,6 +490,8 @@ pub enum ClipAction {
     Copy,
     /// Save as (Ctrl+S, Save as).
     SaveAs,
+    /// Hand the finished clip to Windows Share.
+    Share,
     /// Explorer on the file (the folder button).
     OpenFolder,
     /// The file to the Recycle Bin and the window closed (the Delete key, Delete).
@@ -550,7 +552,10 @@ pub fn next_clip_focus(
 /// being remuxed in place, and its file is half-written meanwhile).
 pub fn hold_while_preparing(bar: &mut Bar, preparing: bool) {
     for c in &mut bar.controls {
-        if matches!(c.id, ControlId::ClipCopy | ControlId::ClipSaveAs) {
+        if matches!(
+            c.id,
+            ControlId::ClipCopy | ControlId::ClipSaveAs | ControlId::ClipShare
+        ) {
             if preparing {
                 c.state = ControlState::Disabled;
             } else if c.state == ControlState::Disabled {
@@ -736,6 +741,48 @@ pub fn offered(a: ClipAction, temporary: bool) -> bool {
     !(temporary && matches!(a, ClipAction::OpenFolder | ClipAction::Delete))
 }
 
+// The clipboard, Save as and Share use precisely the same file the player
+// shows. An Explorer view never offers Delete, even via the keyboard.
+fn file_actions(bar: &mut Bar, external: bool, loaded: bool, ready: bool) {
+    if external {
+        bar.controls.retain(|c| c.id != ControlId::ClipDelete);
+        if let Some(folder) = bar
+            .controls
+            .iter_mut()
+            .find(|c| c.id == ControlId::ClipFolder)
+        {
+            folder.tooltip = "Open folder";
+            folder.state = if loaded {
+                ControlState::Normal
+            } else {
+                ControlState::Disabled
+            };
+            let by = bar.rect.right - folder.rect.right;
+            for c in &mut bar.controls {
+                if matches!(
+                    c.id,
+                    ControlId::ClipTrim
+                        | ControlId::ClipGif
+                        | ControlId::ClipCopy
+                        | ControlId::ClipSaveAs
+                        | ControlId::ClipShare
+                        | ControlId::ClipFolder
+                ) {
+                    c.rect = c.rect.translate(by, 0);
+                }
+            }
+        }
+    }
+    if !ready
+        && let Some(c) = bar
+            .controls
+            .iter_mut()
+            .find(|c| c.id == ControlId::ClipShare)
+    {
+        c.state = ControlState::Disabled;
+    }
+}
+
 /// The action of the clip bar's (or the volume flyout's) button `id`.
 pub fn action_of(id: ControlId) -> Option<ClipAction> {
     Some(match id {
@@ -746,6 +793,7 @@ pub fn action_of(id: ControlId) -> Option<ClipAction> {
         ControlId::ClipGif => ClipAction::Gif,
         ControlId::ClipCopy => ClipAction::Copy,
         ControlId::ClipSaveAs => ClipAction::SaveAs,
+        ControlId::ClipShare => ClipAction::Share,
         ControlId::ClipFolder => ClipAction::OpenFolder,
         ControlId::ClipDelete => ClipAction::Delete,
         ControlId::TrimApply => ClipAction::TrimApply,
@@ -880,6 +928,11 @@ pub fn load_clip(
             ),
         }
     }
+    play_file(path, device)
+}
+
+// The external path must never enter the remux branch, even on a device reset.
+fn play_file(path: &Path, device: &ID3D11Device) -> Result<Player, MediaError> {
     let t0 = Instant::now();
     let media = media_device()
         .inspect_err(|e| warn!("clip: no media device ({e}); the player decodes on the window's"))
@@ -1086,6 +1139,10 @@ type TrimReadoutsCache = (TrimRange, u8, [(String, String); 2]);
 struct State {
     hwnd: HWND,
     path: PathBuf,
+    external: Option<Arc<std::sync::OnceLock<snip_win::transfer_file::ExternalClip>>>,
+    sharing: Option<snip_win::share::Job>,
+    opening_trim: Option<Arc<std::fs::File>>,
+    failed_save: bool,
     renderer: Rc<Renderer>,
     /// The renderer's generation the swap chain was made on.
     built_on: u64,
@@ -1246,6 +1303,23 @@ impl ClipWindow {
         Ok(window)
     }
 
+    /// Only for an explicit Explorer request. Keep the source locked for
+    /// reading until the last worker and the window have let it go.
+    pub fn open_external(
+        renderer: Rc<Renderer>,
+        path: PathBuf,
+        wake: Wake,
+    ) -> Result<Self, WinError> {
+        let window = Self::make_for(renderer, path, wake, true)?;
+        window.state.borrow_mut().load(None);
+        Ok(window)
+    }
+
+    /// Keep a normal recording window distinct from an Explorer view.
+    pub fn external(&self) -> bool {
+        self.state.borrow().external.is_some()
+    }
+
     /// The window for a recording the user just stopped, to review once its file is closed
     /// ([`ClipWindow::finished`]): made hidden, the clip not opened yet, and brought to the
     /// foreground now. The Stop lets this process take the foreground (the click on the
@@ -1306,6 +1380,15 @@ impl ClipWindow {
 
     /// The window and its state, hidden, the clip not opened yet.
     fn make(renderer: Rc<Renderer>, path: PathBuf, wake: Wake) -> Result<ClipWindow, WinError> {
+        Self::make_for(renderer, path, wake, false)
+    }
+
+    fn make_for(
+        renderer: Rc<Renderer>,
+        path: PathBuf,
+        wake: Wake,
+        external: bool,
+    ) -> Result<Self, WinError> {
         let opened = Instant::now();
         renderer.recover_if_lost()?;
         register_frame_class(CLASS, Some(window_proc))?;
@@ -1336,7 +1419,7 @@ impl ClipWindow {
             )
         }
         .map_err(|e| WinError::new("clip: CreateWindowExW", e.code().0))?;
-        match State::new(hwnd, renderer, path, wake, opened) {
+        match State::new(hwnd, renderer, path, wake, opened, external) {
             Ok(state) => {
                 let window = ClipWindow {
                     state: Box::new(RefCell::new(state)),
@@ -1399,8 +1482,28 @@ impl ClipWindow {
 
     /// Handles what the workers reported.
     pub fn turn(&self, now: Instant) {
-        if let Ok(mut s) = self.state.try_borrow_mut() {
+        let (mut job, owner) = {
+            let Ok(mut s) = self.state.try_borrow_mut() else {
+                return;
+            };
             s.turn(now);
+            let Some(job) = s.sharing.take() else { return };
+            if !s.share_ready() {
+                return;
+            }
+            (job, s.hwnd.0 as isize)
+        };
+        // ShowShareUIForWindow can pump messages. Release the window borrow first.
+        let result = job.poll(owner);
+        if let Ok(mut s) = self.state.try_borrow_mut()
+            && s.sharing.is_none()
+            && s.share_ready()
+        {
+            if result.is_err() {
+                s.show_toast(ToastKind::Problem, snip_win::share::FAILED);
+            } else if !job.finished() {
+                s.sharing = Some(job);
+            }
         }
     }
 
@@ -1628,6 +1731,7 @@ impl State {
         path: PathBuf,
         wake: Wake,
         opened: Instant,
+        external: bool,
     ) -> Result<State, WinError> {
         let dark = snip_win::is_dark_mode();
         let mica = mica_or_solid(hwnd.0 as isize, dark);
@@ -1639,8 +1743,9 @@ impl State {
         let layout = clip_layout(client, scale);
         // A clip of the temporary recordings folder (auto-save off) was never saved: its bar
         // has no folder and no Delete.
-        let temporary =
-            crate::link::data_dir().is_some_and(|data| snip_ipc::is_temporary_clip(&path, &data));
+        let temporary = !external
+            && crate::link::data_dir()
+                .is_some_and(|data| snip_ipc::is_temporary_clip(&path, &data));
         let bar_state = ClipBarState {
             playing: false,
             muted: false,
@@ -1653,7 +1758,8 @@ impl State {
             kept_frames: 0,
             temporary,
         };
-        let bar = clip_bar(layout.bar, scale, &bar_state);
+        let mut bar = clip_bar(layout.bar, scale, &bar_state);
+        file_actions(&mut bar, external, false, false);
         let mut anims = BarAnimations::new(animate);
         anims.bar_at_once(&bar);
         let mut bar_swap = Appearing::new(BLEND, animate, |a: &BarPair, b| {
@@ -1664,6 +1770,10 @@ impl State {
         Ok(State {
             hwnd,
             path,
+            external: external.then(Default::default),
+            sharing: None,
+            opening_trim: None,
+            failed_save: false,
             built_on: renderer.generation(),
             renderer,
             target: Some(target),
@@ -1810,6 +1920,13 @@ impl State {
     fn load(&mut self, resume: Option<Resume>) {
         self.loading = true;
         self.awaiting = true;
+        self.sharing = None;
+        let external = self.external.clone();
+        let trim = self.opening_trim.clone();
+        if external.is_some() {
+            self.set_busy(Some("Opening video…".to_owned()), Instant::now());
+            self.relayout_bar();
+        }
         let generation = self.renderer.generation();
         let (path, device, tx, wake, closing) = (
             self.path.clone(),
@@ -1825,12 +1942,27 @@ impl State {
             .name("facet-clip-open".into())
             .spawn(move || {
                 let started = Instant::now();
+                let _trim = trim;
                 let remuxing = || {
                     let _ = tx.send(Done::Remuxing);
                     wake();
                 };
                 let cancelled = || closing.load(Ordering::SeqCst);
-                let r = load_clip(&path, &device, &remuxing, &cancelled).map_err(|e| e.to_string());
+                let r = if let Some(guard) = external {
+                    let source = if let Some(lock) = guard.get() {
+                        Ok(lock)
+                    } else {
+                        snip_win::transfer_file::ExternalClip::open(&path)
+                            .map(|lock| guard.get_or_init(|| lock))
+                    };
+                    source
+                        .and_then(|lock| {
+                            play_file(&path, &device).map_err(|_| lock.playback_error())
+                        })
+                        .map_err(str::to_owned)
+                } else {
+                    load_clip(&path, &device, &remuxing, &cancelled).map_err(|e| e.to_string())
+                };
                 drop(worker);
                 info!(
                     ms = started.elapsed().as_millis() as u64,
@@ -1864,6 +1996,7 @@ impl State {
             return;
         }
         self.loading = false;
+        self.opening_trim = None;
         self.not_ready = false;
         self.set_busy(None, now);
         match r {
@@ -1908,14 +2041,19 @@ impl State {
                     self.fit_window_to_video();
                 }
             }
-            Err(_) => {
+            Err(reason) => {
                 warn!("clip: cannot open");
                 if self.play_queued {
                     self.play_queued = false;
                     self.play_glyph.set(PLAY_ICON, now, self.animate);
                 }
                 self.awaiting = false;
-                self.show_toast(ToastKind::Problem, OPEN_FAILED);
+                let line = if self.external.is_some() {
+                    reason.as_str()
+                } else {
+                    OPEN_FAILED
+                };
+                self.show_toast(ToastKind::Problem, line);
                 self.show_window();
             }
         }
@@ -1957,6 +2095,9 @@ impl State {
             self.first_image = FirstImage::Awaited;
         }
         self.paint(Instant::now());
+        if let Err(e) = snip_win::taskbar::identify(self.hwnd.0 as isize) {
+            warn!("clip: cannot group taskbar button: {e}");
+        }
         // SAFETY: our window, on its thread.
         let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNORMAL) };
         // As the editor: a show whose activation Windows refuses (opened from the
@@ -2053,6 +2194,12 @@ impl State {
             && self.playing
         {
             warn!("clip: playback stopped: {e}");
+            if self.external.is_some() {
+                self.show_toast(
+                    ToastKind::Problem,
+                    "Can’t play the video. Check the drive or network connection",
+                );
+            }
         }
         let (playing, f) = (snap.playing, snap.position_frame);
         if self.scrubbing.is_none() && !self.dragging_handle() && playing != self.playing {
@@ -2419,6 +2566,12 @@ impl State {
             clip_bar(self.layout.bar, self.scale, &self.bar_state).with_states_of(&self.bar);
         hold_while_preparing(&mut bar, self.preparing());
         hold_delete(&mut bar, self.delete_disabled());
+        file_actions(
+            &mut bar,
+            self.external.is_some(),
+            self.player.is_some(),
+            self.share_ready(),
+        );
         if self.trim.is_some() && too_short_to_trim(self.frames, self.fps()) {
             hold_apply(&mut bar, true);
         }
@@ -2629,6 +2782,7 @@ impl State {
 
     fn close(&mut self) {
         self.closed = true;
+        self.sharing = None;
         self.closing.store(true, Ordering::SeqCst);
         // SAFETY: our window: hidden at once, destroyed when the loop drops it.
         let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
@@ -3062,6 +3216,7 @@ impl State {
             ClipAction::Gif => self.gif_requested(now, keys),
             ClipAction::Copy => self.copy(),
             ClipAction::SaveAs => self.save_as(),
+            ClipAction::Share => self.share(),
             ClipAction::OpenFolder => self.open_folder(),
             ClipAction::Delete => self.delete(now),
         }
@@ -3140,7 +3295,9 @@ impl State {
     /// A fragmented clip is being remuxed in place, or a window shown at the Stop waits for
     /// its clip: the file is not whole yet.
     fn preparing(&self) -> bool {
-        self.not_ready || self.loading && self.bar_state.busy.is_some()
+        self.not_ready
+            || self.loading && self.bar_state.busy.is_some()
+            || self.external.is_some() && self.player.is_none()
     }
 
     fn copy(&mut self) {
@@ -3153,9 +3310,54 @@ impl State {
     /// Puts `path` on the clipboard as a file, its copy asked for at `ticket`; the toast says
     /// how it went; nothing when something copied since stays.
     pub(super) fn copy_file(&mut self, path: PathBuf, ticket: ClipTicket) {
+        let trim = self.opening_trim.clone();
         let _ = self.spawn("facet-clip-copy", move || {
+            let _trim = trim;
             copy_to_clipboard(path, |paths| snip_output::copy_files_asked(paths, ticket))
         });
+    }
+
+    fn share_ready(&self) -> bool {
+        !self.closed
+            && !self.loading
+            && !self.preparing()
+            && self.player.is_some()
+            && !self.saving
+            && !self.failed_save
+            && !self.deleting
+            && self.trim.is_none()
+            && !self.trim_running()
+            && !self.gif_open()
+            && !self.gif_asking()
+            && !self.delete_ask.asking()
+    }
+
+    fn share(&mut self) {
+        use snip_win::share::{Clip, FAILED, Job, PREPARING, Prepared};
+        if !self.share_ready() {
+            self.show_toast(ToastKind::Problem, FAILED);
+            return;
+        }
+        let Some(data) = crate::link::data_dir() else {
+            self.show_toast(ToastKind::Problem, FAILED);
+            return;
+        };
+        let folder = snip_ipc::temporary_recordings_folder(&data);
+        let path = self.path.clone();
+        let guard = self.external.clone();
+        let worker = TempWorker::new();
+        self.sharing = None;
+        match Job::start(self.wake.clone(), move |cancelled| {
+            let _worker = worker;
+            let _guard = guard;
+            Prepared::clip(&folder, Clip::Ready(path), cancelled)
+        }) {
+            Ok(job) => {
+                self.sharing = Some(job);
+                self.show_toast(ToastKind::Note, PREPARING);
+            }
+            Err(_) => self.show_toast(ToastKind::Problem, FAILED),
+        }
     }
 
     fn save_as(&mut self) {
@@ -3171,8 +3373,17 @@ impl State {
             .unwrap_or(SUGGESTED_NAME)
             .to_owned();
         let owner = self.hwnd.0 as isize;
-        let folder = snip_win::recordings_folder(&crate::link::settings().recording.folder)
-            .unwrap_or_else(|_| path.parent().map(Path::to_path_buf).unwrap_or_default());
+        let guard = self.external.clone();
+        let beside = || path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let (folder, name) = if guard.is_some() {
+            (beside(), format!("{name} - Copy"))
+        } else {
+            (
+                snip_win::recordings_folder(&crate::link::settings().recording.folder)
+                    .unwrap_or_else(|_| beside()),
+                name,
+            )
+        };
         // The dialog runs on its own thread (owned by this window, which it disables), so
         // the loop goes on: a recording's bar and this window keep painting. The window may
         // close while the copy runs: the copy goes on to its end and the helper stays for
@@ -3190,7 +3401,10 @@ impl State {
                 return Done::Saved(None);
             };
             save.progressed();
-            let saved = copy_clip(&path, &to, &|| save.is_cut(), &|| save.progressed());
+            let saved = copy_clip(&path, &to, guard.is_some(), &|| save.is_cut(), &|| {
+                save.progressed()
+            });
+            drop(guard);
             if !saved && closing.load(Ordering::SeqCst) {
                 say_not_saved(&to);
             }
@@ -3203,6 +3417,9 @@ impl State {
     }
 
     fn open_folder(&mut self) {
+        if self.external.is_some() && self.player.is_none() {
+            return;
+        }
         let path = self.path.clone();
         let _ = self.spawn("facet-clip-folder", move || {
             let r = snip_win::show_in_folder(&path);
@@ -3218,7 +3435,7 @@ impl State {
     /// Delete shows disabled: the file is being prepared or opened, saved elsewhere, or
     /// deleted already.
     fn delete_disabled(&self) -> bool {
-        self.preparing() || self.loading || self.saving || self.deleting
+        self.external.is_some() || self.preparing() || self.loading || self.saving || self.deleting
     }
 
     /// Delete waits: as [`Self::delete_disabled`], or work in this window still reads the
@@ -3348,11 +3565,13 @@ impl State {
                 Done::Copied(Err(_)) => self.show_toast(ToastKind::Problem, COPY_FAILED),
                 Done::Missing => self.show_toast(ToastKind::Problem, OPEN_FAILED),
                 Done::Saved(Some(true)) => {
+                    self.failed_save = false;
                     self.saving = false;
                     self.relayout_bar();
                     self.show_toast(ToastKind::Done, SAVED);
                 }
                 Done::Saved(Some(false)) => {
+                    self.failed_save = true;
                     self.saving = false;
                     self.relayout_bar();
                     self.show_toast(ToastKind::Problem, SAVE_FAILED);
@@ -4301,10 +4520,32 @@ fn copy_to_clipboard(
     Done::Copied(r)
 }
 
+/// A different name can refer to the same file. Refuse an unreadable
+/// destination too, since we cannot establish that it is safe to replace.
+fn separate_destination(src: &Path, to: &Path) -> bool {
+    let target = match std::fs::File::open(to) {
+        Ok(file) => file,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+    };
+    let Ok(source) = std::fs::File::open(src) else {
+        return false;
+    };
+    matches!(crate::clip_file::same_file(&source, &target), Ok(false))
+}
+
 /// Save as: the clip copied to `to` as it is (no re-encode), through a temporary file in
 /// the same folder, so a failed or cut copy (`cut`) leaves nothing half-written; each block
 /// is told to `progressed`. Saving onto itself is done already.
-fn copy_clip(from: &Path, to: &Path, cut: &dyn Fn() -> bool, progressed: &dyn Fn()) -> bool {
+fn copy_clip(
+    from: &Path,
+    to: &Path,
+    external: bool,
+    cut: &dyn Fn() -> bool,
+    progressed: &dyn Fn(),
+) -> bool {
+    if external && !separate_destination(from, to) {
+        return false;
+    }
     let same = match (std::fs::canonicalize(from), std::fs::canonicalize(to)) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
@@ -4338,6 +4579,120 @@ pub(crate) fn hold_cancelled_strip(give_back: Option<Wake>) -> impl FnOnce() {
 mod tests {
     use super::*;
     use crate::test_dir::TestDir;
+
+    #[test]
+    fn external_clip_actions_respect_the_right_edge_and_never_offer_delete() {
+        for scale in [100, 125, 150, 175, 200] {
+            let client = Size {
+                w: 640 * scale / 100,
+                h: 340 * scale / 100,
+            };
+            let layout = clip_layout(client, scale);
+            let mut state = bar_state();
+            state.duration_ms = 9 * 3600 * 1000;
+            for external in [false, true] {
+                for loaded in [false, true] {
+                    let mut bar = clip_bar(layout.bar, scale, &state);
+                    file_actions(&mut bar, external, loaded, loaded);
+                    assert!(
+                        bar.controls
+                            .windows(2)
+                            .all(|p| p[0].rect.right <= p[1].rect.left),
+                        "{bar:?}"
+                    );
+                    assert_eq!(bar.controls.last().unwrap().rect.right, bar.rect.right);
+                    let button = |id| bar.controls.iter().find(|c| c.id == id);
+                    assert_eq!(button(ControlId::ClipDelete).is_some(), !external);
+                    let share = button(ControlId::ClipShare).unwrap();
+                    assert_eq!(share.tooltip, snip_win::share::LABEL);
+                    assert_eq!(share.icon.to_string(), snip_win::share::GLYPH);
+                    assert_eq!(share.state == ControlState::Disabled, !loaded);
+                    if external {
+                        assert_eq!(
+                            button(ControlId::ClipFolder).unwrap().tooltip,
+                            "Open folder"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Synthetic silence and a counter pattern. No HWND, input, clipboard,
+    /// share target or recording device.
+    #[test]
+    #[ignore = "media: needs the GPU's video engine"]
+    fn external_clip_plays_trims_copies_and_exports_without_altering_source() {
+        use snip_media::{GifOptions, GraphicsDevice, inspect, write_pattern_clip};
+        use snip_win::transfer_file::{ExternalClip, Snapshot};
+        let files = TestDir::new("external-video");
+        let dir = std::path::absolute(files.as_ref()).unwrap();
+        let path = dir.join("Fête 画像.MP4");
+        let device = GraphicsDevice::new().unwrap();
+        write_pattern_clip(&path, Size { w: 960, h: 540 }, 30, 60, &device).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let lock = ExternalClip::open(&path).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert!(std::fs::File::options().write(true).open(&path).is_err());
+        let mut player = play_file(&path, device.device()).unwrap();
+        player.set_muted(true);
+        player.set_volume(0.25);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let first = loop {
+            if let Some(frame) = player.frame() {
+                break frame.clone();
+            }
+            assert!(Instant::now() < deadline, "no decoded frame");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(
+            snip_media::texture_counter(device.device(), &first),
+            Some(0)
+        );
+        drop(player);
+        let source = inspect(&path).unwrap();
+        assert!(source.has_audio);
+        assert_eq!(source.frames, 60);
+        let copied = copy_to_clipboard(path.clone(), |paths| {
+            assert_eq!(paths, std::slice::from_ref(&path));
+            Ok(())
+        });
+        assert!(matches!(copied, Done::Copied(Ok(()))));
+        let copy = dir.join("saved elsewhere.mp4");
+        assert!(copy_clip(&path, &copy, true, &|| false, &|| {}));
+        assert_eq!(std::fs::read(&copy).unwrap(), original);
+        let alias = dir.join("another name.mp4");
+        std::fs::hard_link(&path, &alias).unwrap();
+        assert!(!copy_clip(&path, &path, true, &|| false, &|| {}));
+        assert!(!copy_clip(&path, &alias, true, &|| false, &|| {}));
+        assert!(!separate_destination(&path, &alias));
+        assert!(separate_destination(&path, &copy));
+        assert_eq!(std::fs::read(&alias).unwrap(), original);
+        let snapshot = Snapshot::clip(&dir, &path, &|| false).unwrap();
+        assert_eq!(std::fs::read(snapshot.path()).unwrap(), original);
+        drop(snapshot);
+        let range = TrimRange { first: 5, last: 44 };
+        let cancelled = AtomicBool::new(false);
+        let out = dir.join("a trim.mp4");
+        let stop = AtomicBool::new(true);
+        assert!(matches!(
+            trimming::write_trim(&path, range, &stop, &|_| {}, Some(&out)),
+            Err(MediaError::Cancelled)
+        ));
+        assert!(!out.exists());
+        trimming::write_trim(&path, range, &cancelled, &|_| {}, Some(&out))
+            .unwrap()
+            .keep();
+        let trimmed = inspect(&out).unwrap();
+        assert!(trimmed.has_audio);
+        assert_eq!(trimmed.frames, 40);
+        let gif = dir.join("export.gif");
+        snip_media::export_gif(&path, Some(range), GifOptions::default(), &gif, |_| true).unwrap();
+        assert!(std::fs::read(&gif).unwrap().starts_with(b"GIF"));
+        assert!(trimming::write_trim(&path, range, &cancelled, &|_| {}, Some(&path)).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        drop(lock);
+    }
 
     /// A clip window for `clip` that never shows.
     fn hidden_window(clip: &Path) -> ClipWindow {
@@ -4700,6 +5055,7 @@ mod tests {
         // The bar's buttons ask for the same.
         assert_eq!(action_of(ControlId::ClipCopy), Some(Copy));
         assert_eq!(action_of(ControlId::ClipFolder), Some(OpenFolder));
+        assert_eq!(action_of(ControlId::ClipShare), Some(Share));
         assert_eq!(action_of(ControlId::ClipDelete), Some(Delete));
         assert_eq!(action_of(ControlId::ClipMute), Some(Mute));
     }
@@ -4808,7 +5164,7 @@ mod tests {
         assert!(offered(delete, false));
         assert!(!offered(OpenFolder, true));
         assert!(offered(OpenFolder, false));
-        for a in [PlayPause, Trim, Gif, Copy, SaveAs] {
+        for a in [PlayPause, Trim, Gif, Copy, SaveAs, Share] {
             assert!(offered(a, true), "{a:?}");
         }
     }
@@ -4832,7 +5188,7 @@ mod tests {
         let c = client_for(Size { w: 3840, h: 2160 }, Size { w: 1920, h: 1040 }, 100);
         assert!(c.w <= 1536 && c.h <= 832 + 1, "{c:?}");
         let small = client_for(Size { w: 200, h: 100 }, Size { w: 1920, h: 1040 }, 100);
-        assert_eq!((small.w, small.h), (600, 340));
+        assert_eq!((small.w, small.h), (640, 340));
     }
 
     /// The bar cross-fade fed only on change still fades out what showed last: the bar
@@ -4890,7 +5246,7 @@ mod tests {
         let walk = |bar: &Bar, timeline: bool, backwards: bool| {
             let mut at = None;
             let mut seen = Vec::new();
-            for _ in 0..10 {
+            for _ in 0..11 {
                 let lead: &[ControlId] = if timeline { &[ClipTimeline] } else { &[] };
                 at = next_clip_focus(bar, lead, at, backwards);
                 seen.push(at.unwrap_or(Close));
@@ -4907,6 +5263,7 @@ mod tests {
                 ClipGif,
                 ClipCopy,
                 ClipSaveAs,
+                ClipShare,
                 ClipFolder,
                 ClipDelete,
                 ClipTimeline
@@ -4917,6 +5274,7 @@ mod tests {
             [
                 ClipDelete,
                 ClipFolder,
+                ClipShare,
                 ClipSaveAs,
                 ClipCopy,
                 ClipGif,
@@ -5276,12 +5634,24 @@ mod tests {
             copy.cleaned = Some(done);
             let (tx, rx) = mpsc::channel();
             let cancel = AtomicBool::new(false);
-            report_trim(Ok(copy), &cancel, 1, &tx);
-            assert!(path.exists());
             let moved = dir.join("moved.mp4");
             if replace {
                 std::fs::rename(&path, &moved).unwrap();
                 std::fs::write(&path, b"mine").unwrap();
+            }
+            report_trim(Ok(copy), &cancel, 1, &tx);
+            assert!(path.exists());
+            if replace {
+                assert!(matches!(
+                    rx.try_recv(),
+                    Ok(Done::Trimmed(1, TrimEnd::Failed))
+                ));
+            } else {
+                // A queued result keeps the name until the window accepts or drops it.
+                assert_eq!(
+                    std::fs::rename(&path, &moved).unwrap_err().raw_os_error(),
+                    Some(32)
+                );
             }
             cancel.store(true, Ordering::Relaxed);
             drop(rx);
@@ -5297,6 +5667,38 @@ mod tests {
                 assert!(!path.exists());
             }
         }
+    }
+
+    #[test]
+    fn accepting_a_trim_never_publishes_a_replacement() {
+        let dir = TestDir::new("accept-replaced-trim");
+        let source = dir.join("clip.mp4");
+        let stage = dir.join("stage.mp4");
+        let placed = dir.join("clip (trimmed).mp4");
+        let moved = dir.join("kept.mp4");
+        std::fs::write(&source, b"source").unwrap();
+        std::fs::write(&stage, b"the trim").unwrap();
+        let copy = PendingTrim::new(stage).unwrap().place(&source).unwrap();
+        let (tx, rx) = mpsc::channel();
+        report_trim(Ok(copy), &AtomicBool::new(false), 1, &tx);
+        match std::fs::rename(&placed, &moved) {
+            Ok(()) => std::fs::write(&placed, b"a later file").unwrap(),
+            Err(e) => assert_eq!(e.raw_os_error(), Some(32)),
+        }
+        let Done::Trimmed(1, trimming::TrimEnd::Saved(copy)) = rx.recv().unwrap() else {
+            panic!("expected the queued trim");
+        };
+        let mut published = None;
+        let _ = copy_to_clipboard(copy.keep(), |paths| {
+            published = Some(std::fs::read(&paths[0]).unwrap());
+            Ok(())
+        });
+        assert_eq!(std::fs::read(source).unwrap(), b"source");
+        if moved.exists() {
+            assert_eq!(std::fs::read(moved).unwrap(), b"the trim");
+            assert_eq!(std::fs::read(placed).unwrap(), b"a later file");
+        }
+        assert!(published.is_none_or(|bytes| bytes == b"the trim"));
     }
 
     #[test]

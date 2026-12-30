@@ -94,6 +94,7 @@ use crate::editor_window::{Editor, EditorOptions, EditorRequest, EditorSource, S
 use crate::frame_pacing::log_entrance_frames;
 use crate::frame_trace;
 use crate::idle_trim::{self, IdleTrim};
+mod explorer;
 mod recovery;
 use recovery::Offer;
 
@@ -1126,7 +1127,7 @@ thread_local! {
     /// Where the picture of the capture whose block is on the clipboard goes for its PNG
     /// ([`ClipFeed::handed`]), for the hidden window's end of session.
     static DUE_PICTURE: RefCell<std::rc::Weak<DuePicture>> = const { RefCell::new(std::rc::Weak::new()) };
-    /// How many editors on this thread need a save question, as of its last turn,
+    /// How many pictures need a save question, including pending recoveries,
     /// for the hidden window's WM_QUERYENDSESSION.
     static UNSAVED_EDITORS: Cell<usize> = const { Cell::new(0) };
     /// Whether the hidden window holds the end of the session back.
@@ -3676,7 +3677,7 @@ impl App {
         // A run without windows leaves it out: registering reports the state at once, and
         // with the PC's display off every card of a headless test would wait for it.
         if windows {
-            // SAFETY: our own window on this thread. The GUID is a static the call only reads.
+            // SAFETY: our own window, on this thread; the GUID is a static the call only reads.
             // Unregistered before the window is destroyed.
             match unsafe {
                 RegisterPowerSettingNotification(
@@ -4289,6 +4290,14 @@ impl App {
             // A launch starts the helper itself; this is for one handed over to Core.
             Command::Window(window) => self.open_ui(window),
             Command::Open(path) => self.open_picture_command(path),
+            Command::Shell(action) => {
+                if let Err(why) = action.run(self, App::external_clip) {
+                    self.show_toast(
+                        self.toast_area(),
+                        ToastSays::Say(snip_render::ToastKind::Problem, why),
+                    );
+                }
+            }
             // Its own launch does the work, after ending Core; one handed over is dropped.
             Command::UninstallCleanup => info!("uninstall-cleanup: not done by Core"),
         }
@@ -5483,6 +5492,17 @@ impl App {
         Ok(())
     }
 
+    /// The external callback for shell_launch::Action::run. Never send
+    /// Explorer's file through the normal, mutable recording path.
+    pub fn external_clip(&mut self, path: PathBuf) -> Result<(), &'static str> {
+        if self.quit || self.unsaved_round.as_ref().is_some_and(|round| round.quit) {
+            return Err("Facet is closing. Try again in a moment");
+        }
+        let endings = self.recorder.open_external_clip(&path);
+        self.show_endings(endings);
+        Ok(())
+    }
+
     /// Handles `facet open <file>` when this launch started Core cold: decodes off the UI
     /// thread and opens the editor (or shows a short problem toast if the file cannot open).
     fn open_picture_command(&mut self, path: PathBuf) {
@@ -5551,11 +5571,18 @@ impl App {
         self.serve_editor_requests();
         self.advance_unsaved();
         self.editors.retain(Editor::is_open);
-        let unsaved = self
-            .editors
-            .iter()
-            .filter(|e| e.blocks_session_end())
-            .count();
+        // A recovery can outlive its editor or have no editor at all.
+        // Count a capture just once if the editor also has unsaved edits.
+        let recovery = &self.waiting.recovery;
+        let unsaved = recovery.pending.len()
+            + self
+                .editors
+                .iter()
+                .filter(|e| {
+                    e.needs_save_on_exit()
+                        && e.capture_id().and_then(|id| recovery.get(id)).is_none()
+                })
+                .count();
         UNSAVED_EDITORS.set(unsaved);
         let mut block = END_BLOCK.get();
         if block.settle(unsaved) {
@@ -5663,18 +5690,9 @@ impl App {
                 return;
             }
             // A save just settled or a synchronous answer may have resolved a capture.
-            if round.quit {
-                self.serve_editor_requests();
-            }
+            self.serve_editor_requests();
             // One that only waits for its save closes by itself (the session's end).
-            let needs_question = |e: &&Editor| {
-                !e.is_closing()
-                    && if round.quit {
-                        e.needs_save_on_exit()
-                    } else {
-                        e.blocks_session_end()
-                    }
-            };
+            let needs_question = |e: &&Editor| !e.is_closing() && e.needs_save_on_exit();
             let kept = self
                 .editors
                 .iter()
@@ -5699,7 +5717,7 @@ impl App {
         }
         let unsaved = self.unsaved_editors();
         info!(unsaved, quit = round.quit, "editors asked");
-        if !round.quit {
+        if !round.quit && self.waiting.recovery.pending.is_empty() {
             return;
         }
         if !may_quit(unsaved) {
@@ -5711,10 +5729,10 @@ impl App {
             || (!self.waiting.recovery.pending.is_empty() && self.away())
         {
             self.unsaved_round = Some(round);
-        } else if self.confirm_loss(false) {
-            self.finish_quit(false);
-        } else {
+        } else if !self.confirm_loss(false) {
             self.offer_cards(false);
+        } else if round.quit {
+            self.finish_quit(false);
         }
     }
 
@@ -6640,10 +6658,14 @@ impl App {
         self.clip_card.clone()
     }
 
-    /// A recording's corner card ended with `action` (its window reports it through the
+    /// Share keeps a recording's corner card open. Other actions end it (reported through the
     /// mailbox; tests call it): Open plays the clip, Folder shows it in Explorer, Copy puts
     /// its file on the clipboard, as the notification's buttons do.
     pub fn on_clip_card(&mut self, id: u64, action: PreviewAction) {
+        if action == PreviewAction::Share {
+            self.begin_card_share(id, true);
+            return;
+        }
         if self
             .clip_card
             .as_ref()
@@ -6659,9 +6681,18 @@ impl App {
             PreviewAction::Open => Click::Clip,
             PreviewAction::Folder => Click::Folder,
             PreviewAction::Copy => Click::CopyFile,
-            PreviewAction::Dismissed | PreviewAction::SaveElsewhere => return,
+            PreviewAction::Dismissed | PreviewAction::SaveElsewhere | PreviewAction::Share => {
+                return;
+            }
         };
         self.on_clip_click(id, click);
+    }
+
+    fn offer_identity(&self, id: u64) -> Option<String> {
+        self.offered_clip
+            .as_ref()
+            .filter(|(i, _)| *i == id)
+            .map(|(_, key)| key.clone())
     }
 
     /// A click on a recording's notification or card: the clip in the player, in Explorer,
@@ -6682,11 +6713,7 @@ impl App {
         // Even a metadata check can wait for an unreachable share. A late answer
         // must not reopen a forgotten clip or overwrite a more recent copy.
         let temporary = snip_ipc::is_temporary_clip(&path, &self.data_dir);
-        let expected = self
-            .offered_clip
-            .as_ref()
-            .filter(|(i, _)| *i == id)
-            .map(|(_, key)| key.clone());
+        let expected = self.offer_identity(id);
         let folder = self.settings.recording.folder.clone();
         let sequence = (click == Click::CopyFile && self.overlay.is_some())
             .then(snip_output::clipboard_number);
@@ -8941,7 +8968,7 @@ impl App {
                         self.retire_offer(capture);
                         self.save_elsewhere(capture);
                     }
-                    PreviewAction::Folder | PreviewAction::Copy => {}
+                    PreviewAction::Folder | PreviewAction::Copy | PreviewAction::Share => {}
                 }
             }
             return;
@@ -8949,6 +8976,10 @@ impl App {
         let Some(last) = self.capture_mut(capture) else {
             return;
         };
+        if action == PreviewAction::Share {
+            self.begin_card_share(capture, false);
+            return;
+        }
         let from = (action == PreviewAction::Open).then(|| editor_from_card(last));
         last.preview_open = false;
         // The capture's card has ended; a clicked one plays its leave and lets its window go
@@ -8958,7 +8989,10 @@ impl App {
             self.preview = None;
         }
         match action {
-            PreviewAction::Dismissed | PreviewAction::Folder | PreviewAction::Copy => {}
+            PreviewAction::Dismissed
+            | PreviewAction::Folder
+            | PreviewAction::Copy
+            | PreviewAction::Share => {}
             PreviewAction::Open => {
                 let Some(from) = from else { return };
                 if from.file_coming || self.kept.get(capture).is_some() {
@@ -11534,10 +11568,8 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             // WM_POWERBROADCAST).
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
-        // Unsaved editor edits hold the end back: the answer is
-        // FALSE with a reason Windows shows, and each modified editor asks once this message
-        // has returned (no window may show while Windows waits for the answer). The reason
-        // goes once none is left modified (`App::serve_editors`).
+        // Ask about unsaved pictures only after returning FALSE to Windows.
+        // The reason goes once all are resolved (`App::serve_editors`).
         WM_QUERYENDSESSION => {
             let unsaved = UNSAVED_EDITORS.get();
             let mut block = END_BLOCK.get();
@@ -11553,9 +11585,8 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 EndAnswer::Block { set_reason } => {
                     if set_reason {
                         // SAFETY: our own top-level window; the string is static.
-                        let made = unsafe {
-                            ShutdownBlockReasonCreate(hwnd, w!("Unsaved screenshot edits"))
-                        };
+                        let made =
+                            unsafe { ShutdownBlockReasonCreate(hwnd, w!("Unsaved screenshots")) };
                         if let Err(e) = made {
                             warn!("session end: cannot set the block's reason: {e}");
                         }

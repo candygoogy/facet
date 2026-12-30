@@ -71,6 +71,9 @@ OutputBaseFilename=facet-setup-{#AppVersion}
 ; so the user's own work always gets the last word. [Run] starts Core in both cases.
 CloseApplications=yes
 RestartApplications=no
+; The swap finishes at the start of the installation. A Cancel after it would leave the new files
+; with the old Apps entry.
+AllowCancelDuringInstall=no
 
 [InstallDelete]
 ; The copy installed under the working name snip: its Start menu entry; then, when its folder
@@ -86,16 +89,18 @@ Type: dirifempty; Name: "{code:LegacyDir}"; Check: HasLegacyDir
 
 [Files]
 ; Keep the smaller helpers next to core so solid compression can reuse shared code.
-Source: "{#FilesDir}\facet.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#FilesDir}\facet-video.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#FilesDir}\facet-update.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#FilesDir}\facet-ui.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#FilesDir}\text-find.onnx"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#FilesDir}\text-read.onnx"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#FilesDir}\THIRD-PARTY.txt"; DestDir: "{app}"; Flags: ignoreversion
+; On a fresh install let Setup install and log the files as usual. On an update
+; ReplacePayload has already published the complete set. Never overwrite it in parts.
+Source: "{#FilesDir}\facet.exe"; DestDir: "{app}"; Flags: ignoreversion onlyifdoesntexist
+Source: "{#FilesDir}\facet-ui.exe"; DestDir: "{app}"; Flags: ignoreversion onlyifdoesntexist
+Source: "{#FilesDir}\facet-update.exe"; DestDir: "{app}"; Flags: ignoreversion onlyifdoesntexist
+Source: "{#FilesDir}\facet-video.exe"; DestDir: "{app}"; Flags: ignoreversion onlyifdoesntexist
+Source: "{#FilesDir}\text-find.onnx"; DestDir: "{app}"; Flags: ignoreversion onlyifdoesntexist
+Source: "{#FilesDir}\text-read.onnx"; DestDir: "{app}"; Flags: ignoreversion onlyifdoesntexist
+Source: "{#FilesDir}\THIRD-PARTY.txt"; DestDir: "{app}"; Flags: ignoreversion onlyifdoesntexist
 ; Facet's own licence, beside the third-party notices (paths relative to this script).
-Source: "..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion onlyifdoesntexist
+Source: "..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion onlyifdoesntexist
 
 [Icons]
 Name: "{autoprograms}\Facet"; Filename: "{app}\facet-ui.exe"; Parameters: "home"; WorkingDir: "{app}"; AppUserModelID: "{#AppUserModelID}"; AppUserModelToastActivatorCLSID: "{#ToastActivatorCLSID}"
@@ -119,6 +124,10 @@ const
   TOKEN_QUERY = $0008;
   TokenElevationType = 18;
   TokenElevationTypeDefault = 1;
+  StageFolder = '.facet-update-B442F59C';
+  SavedPrefix = StageFolder + '.saved-';
+  RepairMessage = 'Setup could not restore Facet, so run Setup again before opening Facet.';
+  CloseMessage = 'Close Facet and any open clips, then try again.';
 
 var
   DeleteSettings: Boolean;
@@ -126,6 +135,10 @@ var
   { The folder of the copy installed before this Setup ran, from its uninstall entry, without
     a trailing backslash; empty when there is none. }
   PreviousDir: String;
+  PayloadMutex: THandle;
+  NeedsRepair: Boolean;
+  RecoveryMessage: String;
+  Payload: TArrayOfString;
 
 function GetCurrentProcess(): THandle;
 external 'GetCurrentProcess@kernel32.dll stdcall';
@@ -137,6 +150,243 @@ function CloseHandle(Handle: THandle): BOOL;
 external 'CloseHandle@kernel32.dll stdcall';
 function FileAttributes(const Name: String): DWORD;
 external 'GetFileAttributesW@kernel32.dll stdcall';
+function MoveFileEx(const Source, Dest: String; Flags: DWORD): BOOL;
+external 'MoveFileExW@kernel32.dll stdcall';
+function OpenPayload(const Name: String; Access, Share, Security, Disposition, Flags, Template: DWORD): THandle;
+external 'CreateFileW@kernel32.dll stdcall';
+function FlushFileBuffers(FileHandle: THandle): BOOL;
+external 'FlushFileBuffers@kernel32.dll stdcall setuponly';
+function NewMutex(Attributes, Owner: DWORD; const Name: String): THandle;
+external 'CreateMutexW@kernel32.dll stdcall';
+
+{ An inaccessible path is not a missing file. Never publish a directory or link. }
+function Present(const Name: String): Boolean;
+var
+  Attr, Error: DWORD;
+begin
+  Attr := FileAttributes(Name);
+  Error := DLLGetLastError;
+  Result := Attr <> $FFFFFFFF;
+  if (Result and ((Attr and $410) <> 0)) or (not Result and (Error <> 2)) then
+    RaiseException('Could not inspect ' + Name);
+end;
+
+procedure MovePayload(const Source, Dest: String);
+begin
+  { Same volume, write through, no overwrite. }
+  if not MoveFileEx(Source, Dest, 8) then
+    RaiseException(Source + ': ' + SysErrorMessage(DLLGetLastError));
+end;
+
+function GuardFile(const Name: String): THandle;
+begin
+  { Share only DELETE for renames. A mapped image needs a write probe.
+    DELETE suffices for data, including files marked read-only. }
+  if SameText(ExtractFileExt(Name), '.dat') then Result := OpenPayload(Name, $C0000000, 0, 0, 3, $200000, 0)
+  else if SameText(ExtractFileExt(Name), '.exe') then Result := OpenPayload(Name, $40000000, 4, 0, 3, $200000, 0)
+  else Result := OpenPayload(Name, $10000, 4, 0, 3, $200000, 0);
+  if Result = $FFFFFFFF then
+  begin
+    RecoveryMessage := ExtractFileName(Name) + ': File in use. Close the other program and run Facet Setup again.';
+    RaiseException(RecoveryMessage);
+  end;
+end;
+
+procedure DiscardStage(const Work: String);
+var
+  I: Integer;
+  Saved: String;
+begin
+  for I := 0 to GetArrayLength(Payload) - 1 do
+  begin
+    Saved := Work + Payload[I];
+    DeleteFile(Saved + '.new');
+    DeleteFile(Saved + '.old');
+    RemoveDir(Saved + '.absent');
+  end;
+  RemoveDir(RemoveBackslashUnlessRoot(Work));
+end;
+
+function RecoverPayload(): Boolean;
+var
+  Dir, Work, Dest, Saved: String;
+  Attr, Error: DWORD;
+  I: Integer;
+  Recorded: Boolean;
+  Guard: THandle;
+  Entry: TFindRec;
+begin
+  Result := False;
+  NeedsRepair := False;
+  RecoveryMessage := RepairMessage;
+  Payload := ['facet.exe', 'facet-ui.exe', 'facet-update.exe', 'facet-video.exe',
+    'text-find.onnx', 'text-read.onnx', 'THIRD-PARTY.txt', 'LICENSE-MIT', 'LICENSE-APACHE'];
+  Dir := ExpandConstant('{app}\');
+  { SetupMutex covers one session. Hold this folder's mutex across sessions until exit. }
+  if PayloadMutex = 0 then
+  begin
+    PayloadMutex := NewMutex(0, 0, 'Global\Facet-' + GetSHA256OfUnicodeString(Lowercase(Dir)));
+    if (PayloadMutex = 0) or (DLLGetLastError = 183) then
+    begin
+      if PayloadMutex <> 0 then CloseHandle(PayloadMutex);
+      PayloadMutex := 0;
+      RecoveryMessage := 'Another Facet Setup is running.';
+      Exit;
+    end;
+  end;
+  Attr := FileAttributes(Dir + StageFolder);
+  Error := DLLGetLastError;
+  if (Attr = $FFFFFFFF) and (Error <> 2) and (Error <> 3) then Exit;
+  if (Attr <> $FFFFFFFF) and ((Attr and $410) <> $10) then Exit;
+  Work := AddBackslash(Dir + StageFolder);
+  Guard := 0;
+  try
+    if (Attr <> $FFFFFFFF) and not Present(Dir + Payload[0]) then
+    begin
+      { Take every published program out of reach before restoring even
+        one dependency. Either pass can itself be interrupted and replayed. }
+      for I := 0 to GetArrayLength(Payload) - 1 do
+      begin
+        Dest := Dir + Payload[I];
+        Saved := Work + Payload[I];
+        { A working layout always had Core, even before the updater shipped. }
+        Recorded := Present(Saved + '.old') or ((I <> 0) and DirExists(Saved + '.absent'));
+        if Recorded and Present(Dest) then
+        begin
+          Guard := GuardFile(Dest);
+          MovePayload(Dest, Saved + '.new');
+          CloseHandle(Guard);
+          Guard := 0;
+        end;
+        { A missing record is safe only while the original is still live. }
+        if not Recorded and (not Present(Dest) or not Present(Saved + '.new')) then
+          NeedsRepair := True;
+      end;
+      if not NeedsRepair then
+        for I := GetArrayLength(Payload) - 1 downto 0 do
+        begin
+          Saved := Work + Payload[I] + '.old';
+          if Present(Saved) then MovePayload(Saved, Dir + Payload[I]);
+        end;
+    end;
+    Result := True;
+    if NeedsRepair then Exit;
+    { A repair can stop between moving the previous stage and creating a new one.
+      Core is published last: once it is live, no saved stage is needed. }
+    if FindFirst(Dir + SavedPrefix + '*', Entry) then
+    begin
+      repeat
+        I := StrToIntDef(Copy(Entry.Name, Length(SavedPrefix) + 1, Length(Entry.Name)), 0);
+        if (I > 0) and (Entry.Name = SavedPrefix + IntToStr(I)) and ((Entry.Attributes and $410) = $10) then
+          if not FileExists(Dir + Payload[0]) then NeedsRepair := True
+          else DiscardStage(AddBackslash(Dir + Entry.Name));
+      until not FindNext(Entry);
+      FindClose(Entry);
+    end;
+    if Attr <> $FFFFFFFF then DiscardStage(Work);
+  except
+    if Guard <> 0 then CloseHandle(Guard);
+    Log(GetExceptionMessage());
+  end;
+end;
+
+{ Inno can read an existing log now but need exclusive read/write later,
+  after replacing the Apps entry. Check every possible numbered log. }
+procedure CheckUninstallLogs(const Dir: String);
+var
+  Entry: TFindRec;
+begin
+  if not FindFirst(Dir + 'unins???.dat', Entry) then Exit;
+  try
+    repeat
+      if (Length(Entry.Name) = 12) and (StrToIntDef(Copy(Entry.Name, 6, 3), -1) >= 0) then
+        CloseHandle(GuardFile(Dir + Entry.Name));
+    until not FindNext(Entry);
+  finally
+    FindClose(Entry);
+  end;
+end;
+
+function FlushStaged(const Name: String): Boolean;
+var
+  Handle: THandle;
+begin
+  { GENERIC_WRITE, FILE_SHARE_READ, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT }
+  Handle := OpenPayload(Name, $40000000, 1, 0, 3, $200000, 0);
+  Result := False;
+  if Handle = $FFFFFFFF then Exit;
+  Result := FlushFileBuffers(Handle);
+  CloseHandle(Handle);
+end;
+
+procedure ReplacePayload();
+var
+  Dir, Work, Temp, Staged: String;
+  I: Integer;
+  Free, Total, Size: Int64;
+  Existing: Boolean;
+  Guards: array of THandle;
+begin
+  Dir := ExpandConstant('{app}\');
+  if not DirExists(Dir) then Exit;
+  Existing := NeedsRepair;
+  for I := 0 to GetArrayLength(Payload) - 1 do
+    if Present(Dir + Payload[I]) then Existing := True;
+  if not Existing then Exit;
+  Work := AddBackslash(Dir + StageFolder);
+  { Keep the previous stage until the replacement is live. }
+  if DirExists(Dir + StageFolder) then
+  begin
+    I := 1;
+    while FileAttributes(Dir + SavedPrefix + IntToStr(I)) <> $FFFFFFFF do I := I + 1;
+    MovePayload(Dir + StageFolder, Dir + SavedPrefix + IntToStr(I));
+  end;
+  if not CreateDir(Dir + StageFolder) then
+    RaiseException('Setup could not prepare the Facet update folder.');
+  try
+    { Reserve space for the whole new set by writing it beside the old one.
+      Keep room for the uninstall log before changing the first live name. }
+    for I := 0 to GetArrayLength(Payload) - 1 do
+    begin
+      ExtractTemporaryFile(Payload[I]);
+      Temp := ExpandConstant('{tmp}\') + Payload[I];
+      Staged := Work + Payload[I] + '.new';
+      if not FileSize64(Temp, Size) or not GetSpaceOnDisk64(Dir, Free, Total) then
+        RaiseException('Setup could not check the space needed for ' + Payload[I] + '.');
+      if Free < Size + 8 * 1024 * 1024 then
+        RaiseException('Free some disk space and run Facet Setup again.');
+      if not CopyFile(Temp, Staged, True) or not FlushStaged(Staged)
+        or (GetSHA256OfFile(Staged) <> GetSHA256OfFile(Temp)) then
+        RaiseException('Setup could not stage ' + Payload[I] + '.');
+      if not DeleteFile(Temp) then Log('Temporary cleanup deferred for ' + Payload[I]);
+    end;
+
+    CheckUninstallLogs(Dir);
+    SetArrayLength(Guards, GetArrayLength(Payload));
+    try
+      for I := 0 to GetArrayLength(Payload) - 1 do
+        if Present(Dir + Payload[I]) then
+          Guards[I] := GuardFile(Dir + Payload[I])
+        else if not CreateDir(Work + Payload[I] + '.absent') then
+          RaiseException('Setup could not record missing file ' + Payload[I]);
+      { Retire Core and the Start menu target first. Publish them last. }
+      for I := 0 to GetArrayLength(Payload) - 1 do
+        if Guards[I] <> 0 then MovePayload(Dir + Payload[I], Work + Payload[I] + '.old');
+    finally
+      for I := 0 to GetArrayLength(Guards) - 1 do
+        if (Guards[I] <> 0) and (Guards[I] <> $FFFFFFFF) then CloseHandle(Guards[I]);
+    end;
+    for I := GetArrayLength(Payload) - 1 downto 0 do
+      MovePayload(Work + Payload[I] + '.new', Dir + Payload[I]);
+  finally
+    if not RecoverPayload() or NeedsRepair then
+    begin
+      RestartOnFailure := False;
+      RaiseException(RecoveryMessage);
+    end;
+    if DirExists(Dir + StageFolder) then Log('Facet update cleanup deferred.');
+  end;
+end;
 
 { True when Setup or the uninstaller was started with "Run as administrator" (or from an
   administrator terminal) by an account whose programs otherwise run with fewer rights.
@@ -158,6 +408,25 @@ begin
   if GetTokenInformation(Token, TokenElevationType, Kind, 4, Needed) then
     Result := Kind <> TokenElevationTypeDefault;
   CloseHandle(Token);
+end;
+
+{ Only a successful Setup reaches ssDone. Until then an update can still
+  roll back, so leave the previous version's shell entries alone. }
+<event('CurStepChanged')>
+procedure RegisterFacetShell(CurStep: TSetupStep);
+var
+  Code: Integer;
+begin
+  if (CurStep = ssDone) and not HandElevated() then
+  begin
+    if not Exec(ExpandConstant('{app}\facet.exe'), '--register-shell', '',
+      SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+    begin
+      Log('Facet shell registration failed (' + IntToStr(Code) + ').');
+      if not WizardSilent() then
+        MsgBox('Facet was installed, but Windows couldn''t add all its shortcuts. Run Setup again to retry.', mbError, MB_OK);
+    end;
+  end;
 end;
 
 function InitializeSetup(): Boolean;
@@ -253,7 +522,7 @@ end;
 { Asks a running Core to quit, through the copy installed before (an old snip.exe) and this
   install's facet.exe, and waits up to 5 s for it to end, so its files can be replaced or
   deleted. Either exe reaches the same Core: the single instance kept its name.
-  A hand-elevated Setup starts neither (HandElevated): Restart Manager closes Core then. }
+  A hand-elevated Setup starts neither and may require a manual close. }
 procedure QuitCore();
 begin
   if HandElevated() then
@@ -342,11 +611,24 @@ var
   Code, WindowProcess: Integer;
   Prepared: Boolean;
 begin
+  if not RecoverPayload() then
+  begin
+    Result := RecoveryMessage;
+    Exit;
+  end;
   Result := 'Facet could not close safely.';
+  if Relaunch and not PathSame(PreviousDir, ExpandConstant('{app}')) then Exit;
+  if NeedsRepair then
+  begin
+    { Never ask an incomplete installation to prepare, close or restart. }
+    RestartOnFailure := False;
+    Result := CloseMessage;
+    if not CheckForMutexes('{#CoreMutex},{#UpdateMutex},Local\snip-instance-snip-ui,Local\snip-instance-snip-video') then
+      Result := '';
+    Exit;
+  end;
   if Relaunch then
   begin
-    if not PathSame(PreviousDir, ExpandConstant('{app}')) then
-      Exit;
     { Recheck on Core's thread just before quitting. Never let Restart
       Manager override a refusal or a newly started recording. }
     RestartOnFailure := True;
@@ -367,11 +649,6 @@ begin
       if WindowProcess > 0 then
         ReopenWindow := CheckForMutexes('Local\Facet-Install-Window-{#AppVersion}-'
           + IntToStr(WindowProcess));
-      if not Exec(ExpandConstant('{app}\facet-ui.exe'), 'uninstall', '', SW_HIDE,
-        ewWaitUntilTerminated, Code) or (Code <> 0) then
-        Exit;
-      if not WaitForExit('Local\snip-instance-snip-ui') then
-        Exit;
     end;
   end
   else
@@ -389,6 +666,17 @@ begin
     if CheckForMutexes('Local\snip-instance-snip-video') then
       Exit;
   end;
+  { Core's prepare does not end Home or Settings. The UI drains pending
+    writes and stays open on failure, even when Core wasn't running. }
+  if CheckForMutexes('Local\snip-instance-snip-ui') then
+  begin
+    Result := 'Save your changes, close Facet Home and Settings, then try again.';
+    if HandElevated() or not Exec(ExpandConstant('{app}\facet-ui.exe'), 'uninstall', '', SW_HIDE,
+      ewWaitUntilTerminated, Code) or (Code <> 0) then
+      Exit;
+    if not WaitForExit('Local\snip-instance-snip-ui') then
+      Exit;
+  end;
   Result := '';
 end;
 
@@ -398,6 +686,8 @@ procedure CurStepChanged(CurStep: TSetupStep);
 var
   Dir: String;
 begin
+  if CurStep = ssInstall then
+    ReplacePayload();
   if (CurStep = ssPostInstall) and not Relaunch and not HandElevated() then
   begin
     Dir := UpdatesDir();
@@ -414,10 +704,12 @@ end;
 
 procedure DeinitializeSetup();
 var
-  Code: Integer;
+  Code, I: Integer;
 begin
-  if RestartOnFailure and not CheckForMutexes('{#CoreMutex}') then
-    Exec(ExpandConstant('{app}\facet.exe'), '', '', SW_SHOW, ewNoWait, Code);
+  if not RestartOnFailure or CheckForMutexes('{#CoreMutex}') then Exit;
+  for I := 0 to GetArrayLength(Payload) - 1 do
+    if (FileAttributes(ExpandConstant('{app}\') + Payload[I]) and $410) <> 0 then Exit;
+  Exec(ExpandConstant('{app}\facet.exe'), '', '', SW_SHOW, ewNoWait, Code);
 end;
 
 { A hand-elevated uninstaller stops before it changes anything: it may not run facet.exe
@@ -611,14 +903,20 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  Code: Integer;
+  Code, I: Integer;
 begin
   case CurUninstallStep of
     usAppMutexCheck:
       if not UninstallSilent() then
         DeleteSettings := AskDeleteSettings();
     usUninstall:
-      if not StopUpdater() then
+      if not RecoverPayload() or NeedsRepair then
+      begin
+        if not UninstallSilent() then
+          MsgBox(RecoveryMessage, mbError, MB_OK);
+        Abort;
+      end
+      else if not StopUpdater() then
       begin
         if not UninstallSilent() then
           MsgBox('Facet is still updating. Try again in a moment.', mbError, MB_OK);
@@ -639,6 +937,11 @@ begin
       end;
     usPostUninstall:
       begin
+        { A repair without the old uninstall log has no file records for
+          the already present payload. Remove only those exact names. }
+        for I := 0 to GetArrayLength(Payload) - 1 do
+          DeleteFile(ExpandConstant('{app}\') + Payload[I]);
+        RemoveDir(ExpandConstant('{app}'));
         { At every uninstall, also with the settings kept. }
         DeleteTemporaryFiles(ExpandConstant('{localappdata}\Facet'));
         DeleteUpdates();

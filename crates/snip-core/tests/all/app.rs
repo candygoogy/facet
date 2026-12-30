@@ -1608,6 +1608,7 @@ fn a_saved_clip_shows_the_card_whose_buttons_each_reach_the_clip() {
         [
             PreviewAction::Open,
             PreviewAction::Copy,
+            PreviewAction::Share,
             PreviewAction::Folder
         ]
     );
@@ -1710,7 +1711,7 @@ fn auto_save_off_records_into_the_temporary_folder_and_copies_at_the_stop() {
             temporary: true
         }
     );
-    // Copied, never saved: no folder to open, so Open and Copy only.
+    // A temporary copy has Open, Copy and Share, without a folder button.
     let card = snip_geometry::Rect {
         left: 0,
         top: 0,
@@ -1726,7 +1727,8 @@ fn auto_save_off_records_into_the_temporary_folder_and_copies_at_the_stop() {
         actions,
         [
             snip_core::PreviewAction::Open,
-            snip_core::PreviewAction::Copy
+            snip_core::PreviewAction::Copy,
+            snip_core::PreviewAction::Share
         ]
     );
     // Its Copy button reaches the clip in the temporary folder.
@@ -1841,6 +1843,7 @@ fn a_clip_saved_without_sound_shows_one_card_with_the_warning_and_the_actions() 
         [
             PreviewAction::Open,
             PreviewAction::Copy,
+            PreviewAction::Share,
             PreviewAction::Folder
         ]
     );

@@ -454,8 +454,9 @@ impl State {
         if !self.animate {
             self.drop_gif();
         }
-        self.bar.hover(self.pointer);
-        self.parts.push(self.time_area());
+        // A resize or playback change behind the panel may have disabled
+        // Share. Re-evaluate the finished export before returning focus.
+        self.relayout_bar();
     }
 
     fn drop_gif(&mut self) {
@@ -485,7 +486,7 @@ impl State {
             }
             None => {
                 self.focus = (from_keys && self.trim.is_none()).then_some(ControlId::ClipGif);
-                self.bar.hover(self.pointer);
+                self.relayout_bar();
                 self.relayout_gif();
             }
         }
@@ -716,6 +717,7 @@ impl State {
         let cancel = g.start_work(id, copying);
         let (src, range, opts) = (self.path.clone(), g.range, g.options());
         let seams = self.gif.seams.clone();
+        let guard = self.external.clone();
         let publish = copying.then(|| seams.request_copy());
         let owner = self.hwnd.0 as isize;
         let (tx, wake) = (self.tx.clone(), self.wake.clone());
@@ -733,8 +735,17 @@ impl State {
                 let end = if let Some(publish) = publish {
                     copy_gif(&src, range, opts, &seams, &cancel, &told, &publish)
                 } else {
-                    export_to_chosen(&src, range, opts, &seams, owner, &cancel, &told)
+                    export_to_chosen(
+                        &src,
+                        range,
+                        opts,
+                        &seams,
+                        (owner, guard.is_some()),
+                        &cancel,
+                        &told,
+                    )
                 };
+                drop(guard);
                 log_gif_end(t0, copying, &end);
                 report_gif(end, |e| tx.send(Done::GifEnded(id, e)).is_ok());
                 drop(worker);
@@ -793,6 +804,11 @@ impl State {
             return;
         };
         let shown = work.percent.map(|p| (work.copying, p));
+        match &end {
+            GifEnd::Done(_) => self.failed_save = false,
+            GifEnd::Failed if !work.copying => self.failed_save = true,
+            _ => {}
+        }
         match end {
             GifEnd::Done(_) | GifEnd::Copied(_) => {
                 // The video's own words: saved for Export, copied for Copy.
@@ -1171,12 +1187,17 @@ fn export_to_chosen(
     range: Option<TrimRange>,
     opts: snip_media::GifOptions,
     seams: &GifSeams,
-    owner: isize,
+    (owner, external): (isize, bool),
     cancel: &AtomicBool,
     told: &dyn Fn(u8),
 ) -> GifEnd {
-    let folder = snip_win::recordings_folder(&crate::link::settings().recording.folder)
-        .unwrap_or_else(|_| src.parent().map(Path::to_path_buf).unwrap_or_default());
+    let beside = || src.parent().map(Path::to_path_buf).unwrap_or_default();
+    let folder = if external {
+        beside()
+    } else {
+        snip_win::recordings_folder(&crate::link::settings().recording.folder)
+            .unwrap_or_else(|_| beside())
+    };
     // Cancelled before its dialog opens (Esc in that moment): no dialog.
     if cancel.load(Ordering::Relaxed) {
         return GifEnd::Cancelled;
@@ -1184,6 +1205,9 @@ fn export_to_chosen(
     let Some(to) = (seams.save_dialog)(owner, &gif_name(src), &folder) else {
         return GifEnd::Cancelled;
     };
+    if external && !separate_destination(src, &to) {
+        return GifEnd::Failed;
+    }
     told(0);
     write_gif(src, range, opts, &to, cancel, told)
 }
@@ -1276,7 +1300,21 @@ fn finish_copy(
         let _ = crate::clip_file::remove_copy(&held, &to);
         return GifEnd::Cancelled;
     }
-    match clipboard(std::slice::from_ref(&to)) {
+    let Ok(pin) = crate::clip_file::pin(&held, &to) else {
+        return GifEnd::Failed;
+    };
+    let result = clipboard(std::slice::from_ref(&to));
+    drop(pin);
+    after_publish(to, held, folder, result)
+}
+
+fn after_publish(
+    to: PathBuf,
+    held: std::fs::File,
+    folder: &Path,
+    result: Result<(), ClipError>,
+) -> GifEnd {
+    match result {
         // On the clipboard: no cancel takes it back from here.
         Ok(()) => {
             keep_newest(folder, COPIES_KEPT, &to);
@@ -1566,6 +1604,62 @@ mod tests {
 
     /// A replacement may take the name while publication is in progress.
     #[test]
+    fn a_successful_gif_copy_never_publishes_a_replacement() {
+        let dir = TestDir::new("accept-replaced-gif");
+        let path = dir.join("posted.gif");
+        let moved = dir.join("kept.gif");
+        std::fs::write(&path, b"GIF89a old").unwrap();
+        let held = crate::clip_file::hold(&path).unwrap();
+        match std::fs::rename(&path, &moved) {
+            Ok(()) => std::fs::write(&path, b"GIF89a new").unwrap(),
+            Err(e) => assert_eq!(e.raw_os_error(), Some(32)),
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let publish: Clipboard = Arc::new(move |paths| {
+            tx.send(std::fs::read(&paths[0]).unwrap()).unwrap();
+            Ok(())
+        });
+        let _ = finish_copy(path.clone(), held, &dir, &AtomicBool::new(false), &publish);
+        if moved.exists() {
+            assert_eq!(std::fs::read(moved).unwrap(), b"GIF89a old");
+            assert_eq!(std::fs::read(path).unwrap(), b"GIF89a new");
+        }
+        assert!(
+            rx.try_recv()
+                .ok()
+                .is_none_or(|bytes| bytes == b"GIF89a old")
+        );
+    }
+
+    #[test]
+    fn a_gif_publish_holds_the_name_until_the_publisher_returns() {
+        let dir = TestDir::new("gif-held");
+        for (error, want) in [
+            (ClipError::Busy, GifEnd::Failed),
+            (ClipError::Newer, GifEnd::Newer),
+        ] {
+            let path = dir.join("pending.gif");
+            let moved = dir.join("moved.gif");
+            std::fs::write(&path, b"GIF89a").unwrap();
+            let held = crate::clip_file::hold(&path).unwrap();
+            let target = moved.clone();
+            let publish: Clipboard = Arc::new(move |paths| {
+                assert_eq!(
+                    std::fs::rename(&paths[0], &target)
+                        .unwrap_err()
+                        .raw_os_error(),
+                    Some(32)
+                );
+                assert_eq!(std::fs::read(&paths[0]).unwrap(), b"GIF89a");
+                Err(error)
+            });
+            let end = finish_copy(path.clone(), held, &dir, &AtomicBool::new(false), &publish);
+            assert_eq!(end, want);
+            assert!(!path.exists() && !moved.exists());
+        }
+    }
+
+    #[test]
     fn refusing_a_gif_copy_does_not_remove_a_replacement() {
         let dir = TestDir::new("gif-replacement");
         for (i, error) in [ClipError::Busy, ClipError::Newer].into_iter().enumerate() {
@@ -1573,13 +1667,10 @@ mod tests {
             let moved = dir.join(format!("moved{i}.gif"));
             std::fs::write(&path, b"GIF89a").unwrap();
             let held = crate::clip_file::hold(&path).unwrap();
-            let target = moved.clone();
-            let publish: Clipboard = Arc::new(move |paths| {
-                std::fs::rename(&paths[0], &target).unwrap();
-                std::fs::write(&paths[0], b"mine!!").unwrap();
-                Err(error)
-            });
-            let end = finish_copy(path.clone(), held, &dir, &AtomicBool::new(false), &publish);
+            // After a refusal the guard must close before cleanup can delete the copy.
+            std::fs::rename(&path, &moved).unwrap();
+            std::fs::write(&path, b"mine!!").unwrap();
+            let end = after_publish(path.clone(), held, &dir, Err(error));
             let want = if error == ClipError::Newer {
                 GifEnd::Newer
             } else {

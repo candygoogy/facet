@@ -245,6 +245,8 @@ pub enum Launch {
     Record,
     /// `clip <path>`: open a clip in the player. Takes a `Start` too.
     Clip(PathBuf),
+    /// A user-selected file opened read only.
+    ExternalClip(PathBuf),
 }
 
 fn log_ready(launch: &Launch, main_started: Instant) {
@@ -252,7 +254,7 @@ fn log_ready(launch: &Launch, main_started: Instant) {
         ready_ms = main_started.elapsed().as_millis() as u64,
         process_ms = process_age_ms(),
         launch = match launch {
-            Launch::Clip(_) => "clip",
+            Launch::Clip(_) | Launch::ExternalClip(_) => "clip",
             Launch::Record => "record",
         },
         "facet-video ready"
@@ -289,6 +291,7 @@ pub fn parse_command(args: &[String]) -> Result<(link::Folders, Launch), String>
 pub fn parse_args(args: &[String]) -> Result<Launch, String> {
     match args {
         [cmd] if cmd == "record" => Ok(Launch::Record),
+        [cmd, path] if cmd == "external-clip" => Ok(Launch::ExternalClip(PathBuf::from(path))),
         [cmd, path] if cmd == "clip" => Ok(Launch::Clip(PathBuf::from(path))),
         _ => Err(format!("unknown arguments: {}", args.join(" "))),
     }
@@ -308,8 +311,8 @@ impl Waker {
 
 /// What other threads tell the UI thread.
 enum Event {
-    /// A request from Core.
-    Request(Asked),
+    /// The file, if any, stays at its name through the UI queue.
+    Request(Asked, Option<std::fs::File>),
     /// The recorder of job `.0` is prepared (or could not be).
     Prepared(u64, Result<Armed, MediaError>),
     /// The recording of job `.0` stopped by itself.
@@ -370,6 +373,23 @@ pub struct Asked {
 }
 
 impl Asked {
+    /// Take over the hold on the pipe thread. Core can leave while the
+    /// request waits for the UI thread, before we can answer it.
+    fn queued(self, data: impl FnOnce() -> Option<PathBuf>) -> Result<Event, VideoReply> {
+        let held = if let VideoRequest::OpenClip { path } = &self.request
+            && data().is_some_and(|d| snip_ipc::is_temporary_clip(path, &d))
+        {
+            Some(
+                crate::clip_file::open_recording(path, true).map_err(|_| VideoReply::Refused {
+                    reason: "The recording is unavailable".into(),
+                })?,
+            )
+        } else {
+            None
+        };
+        Ok(Event::Request(self, held))
+    }
+
     /// A request sent at `sent` whose connection waits `wait` for the answer: it is acted
     /// on until [`REPLY_MARGIN`] before that.
     pub fn new(
@@ -565,7 +585,11 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
             };
             let (reply_tx, reply_rx) = mpsc::channel();
             let asked = Asked::new(req, reply_tx, Instant::now(), wait);
-            if tx.send(Event::Request(asked)).is_err() {
+            let event = match asked.queued(link::data_dir) {
+                Ok(event) => event,
+                Err(refused) => return refused,
+            };
+            if tx.send(event).is_err() {
                 return VideoReply::Refused {
                     reason: "The video helper is closing".into(),
                 };
@@ -590,12 +614,12 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
     let (ui_ready, ui_ready_rx) = mpsc::channel::<()>();
     let (prewarm, expect) = match launch {
         Launch::Record => spawn_prewarm_thread(Some(ui_ready_rx)).unzip(),
-        Launch::Clip(_) => (None, None),
+        Launch::Clip(_) | Launch::ExternalClip(_) => (None, None),
     };
     let renderer = match GraphicsDevice::new()
         .map_err(|e| e.to_string())
         .and_then(|g| {
-            if matches!(launch, Launch::Clip(_)) {
+            if matches!(launch, Launch::Clip(_) | Launch::ExternalClip(_)) {
                 // Start the player's device while the renderer and window are
                 // being made. The clip worker takes it or retries as usual if
                 // either the thread or the device could not start.
@@ -620,12 +644,13 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
     drop(ui_ready);
     log_ready(&launch, main_started);
     let clip = match &launch {
-        Launch::Clip(path) => Some(path.clone()),
+        Launch::Clip(path) => Some((path.clone(), false)),
+        Launch::ExternalClip(path) => Some((path.clone(), true)),
         Launch::Record => None,
     };
     let mut app = App::new(Rc::new(renderer), tx, rx, waker, main_started);
-    if let Some(path) = clip {
-        let answer = app.open_clip(path);
+    if let Some((path, external)) = clip {
+        let answer = app.open_video(path, external);
         info!(accepted = matches!(answer, VideoReply::Ok), "clip launch");
     } else {
         // The media device and the encoder warming since the start,
@@ -1212,9 +1237,13 @@ impl App {
     fn drain(&mut self) {
         while let Ok(e) = self.rx.try_recv() {
             match e {
-                Event::Request(asked) => {
+                Event::Request(asked, held) => {
                     if let Some((r, reply)) = asked.live(Instant::now()) {
+                        let count = self.clips.len();
                         self.request(r, reply);
+                        if self.clips.len() > count {
+                            self.opening.extend(held);
+                        }
                     }
                 }
                 Event::Prepared(job, r) => {
@@ -1266,6 +1295,9 @@ impl App {
                 }
                 Event::Args(a) => match parse_command(&a).map(|(_, l)| l) {
                     // A second `clip <path>`: as the pipe's OpenClip.
+                    Ok(Launch::ExternalClip(path)) => {
+                        let _ = self.open_video(path, true);
+                    }
                     Ok(Launch::Clip(path)) => {
                         let answer = self.open_clip(path);
                         info!(
@@ -1315,7 +1347,8 @@ impl App {
                 self.set_sound(system_sound, microphone);
                 VideoReply::Ok
             }
-            VideoRequest::OpenClip { path } => self.open_from_core(path),
+            VideoRequest::OpenClip { path } => self.open_clip(path),
+            VideoRequest::OpenExternalClip { path } => self.open_video(path, true),
             VideoRequest::Expect { target, fps } => {
                 self.expect_size(&target, fps);
                 VideoReply::Ok
@@ -1433,49 +1466,41 @@ impl App {
         }
     }
 
-    fn open_from_core(&mut self, path: PathBuf) -> VideoReply {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
-        if !link::data_dir().is_some_and(|d| snip_ipc::is_temporary_clip(&path, &d)) {
-            return self.open_clip(path);
-        }
-        // Core still holds its checked file. Allow the player's in-place
-        // index update, but keep the name through the asynchronous load.
-        let Ok(file) = std::fs::File::options()
-            .read(true)
-            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
-            .open(&path)
-        else {
-            return VideoReply::Refused {
-                reason: "The recording is unavailable".into(),
-            };
-        };
-        let count = self.clips.len();
-        let result = self.open_clip(path);
-        if self.clips.len() > count {
-            self.opening.push(file);
-        }
-        result
-    }
-
     /// Opens a clip in a clip window: from the pipe's `OpenClip`, the `clip <path>` launch
     /// or a second one. Only a clip of the recordings folder (or of the temporary one) that
     /// exists opens; one already open comes to the front. A recording may run alongside.
     fn open_clip(&mut self, path: PathBuf) -> VideoReply {
-        let allowed = clip_allowed(&path) && path.is_file();
+        self.open_video(path, false)
+    }
+
+    fn open_video(&mut self, path: PathBuf, external: bool) -> VideoReply {
+        let allowed = if external {
+            snip_win::open_with::media(&path) == Some(snip_win::open_with::Media::Clip)
+        } else {
+            clip_allowed(&path) && path.is_file()
+        };
         if !allowed {
             warn!("open clip: refused");
             return VideoReply::Refused {
                 reason: "The clip is not a recording in the recordings folder".into(),
             };
         }
-        if let Some(open) = self.clips.iter().find(|c| !c.closed() && c.path() == path) {
+        if let Some(open) = self
+            .clips
+            .iter()
+            .find(|c| !c.closed() && c.path() == path && c.external() == external)
+        {
             open.bring_to_front();
             return VideoReply::Ok;
         }
         let waker = self.waker;
         let wake: crate::clip_window::Wake = Arc::new(move || waker.wake());
-        match ClipWindow::open(Rc::clone(&self.renderer), path, wake) {
+        let create = if external {
+            ClipWindow::open_external
+        } else {
+            ClipWindow::open
+        };
+        match create(Rc::clone(&self.renderer), path, wake) {
             Ok(w) => {
                 self.clips.push(w);
                 self.idle_exit = None;
@@ -2748,17 +2773,7 @@ fn quit_receipt(path: &Path, late: Option<&Path>) -> std::io::Result<Option<std:
         .access_mode(0)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(path)?;
-    let info = crate::clip_file::information(&clip)?;
-    if info.nNumberOfLinks != 1 || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-        return Err(invalid());
-    }
-    let id = format!(
-        "{:08x}{:08x}{:08x}{:016x}",
-        info.dwVolumeSerialNumber,
-        info.nFileIndexHigh,
-        info.nFileIndexLow,
-        clip.metadata()?.creation_time()
-    );
+    let id = crate::clip_file::recording_id(&clip)?.ok_or_else(invalid)?;
     let (file, mut bytes) = if let Some(data) = late {
         let file = data.join(format!("quit-{id}.clip"));
         if file.try_exists()? {
@@ -3397,6 +3412,16 @@ mod tests {
     }
 
     #[test]
+    fn an_explorer_launch_is_a_separate_read_only_request() {
+        let path = r"D:\Film clips\Una città.mp4";
+        assert_eq!(
+            parse_args(&["external-clip".into(), path.into()]),
+            Ok(Launch::ExternalClip(PathBuf::from(path)))
+        );
+        assert!(parse_args(&["external-clip".into(), path.into(), "record".into()]).is_err());
+    }
+
+    #[test]
     fn the_command_line_is_read() {
         let a = |s: &[&str]| parse_args(&s.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
         assert_eq!(a(&["record"]), Ok(Launch::Record));
@@ -3407,6 +3432,41 @@ mod tests {
         );
         assert!(a(&[]).is_err());
         assert!(a(&["record", "--other"]).is_err());
+    }
+
+    #[test]
+    fn a_temporary_open_stays_pinned_if_core_exits_before_dispatch() {
+        use std::fs;
+        let data = crate::test_dir::TestDir::new("quit-handoff");
+        let data = std::path::absolute(data.as_ref()).unwrap();
+        let folder = snip_ipc::temporary_recordings_folder(&data);
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("Screen Recording 2026-12-30 131342.mp4");
+        let moved = folder.join("moved.mp4");
+        fs::write(&path, b"offered").unwrap();
+        let core = crate::clip_file::open_recording(&path, true).unwrap();
+        let request = VideoRequest::OpenClip { path: path.clone() };
+        let (reply, receiver) = mpsc::channel();
+        let queued = Asked::new(request, reply, Instant::now(), REPLY_WAIT)
+            .queued(|| Some(data.clone()))
+            .unwrap();
+        drop(receiver);
+        drop(core);
+        assert!(
+            fs::rename(&path, &moved).is_err(),
+            "replaced before the player took the request"
+        );
+        drop(queued);
+        fs::rename(&path, &moved).unwrap();
+        let external = VideoRequest::OpenExternalClip {
+            path: moved.clone(),
+        };
+        let (reply, _) = mpsc::channel();
+        let queued = Asked::new(external, reply, Instant::now(), REPLY_WAIT)
+            .queued(|| panic!("an external clip never takes the recording route"))
+            .unwrap();
+        fs::rename(&moved, &path).unwrap();
+        drop(queued);
     }
 
     #[test]

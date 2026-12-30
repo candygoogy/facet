@@ -891,6 +891,9 @@ fn open_window(
                 // On GPUI's test platform (no window handle) nothing shows it.
                 if let Some(hwnd) = hwnd(window) {
                     shown.set(false);
+                    if let Err(e) = snip_win::taskbar::identify(hwnd) {
+                        warn!("window: cannot group taskbar button: {e}");
+                    }
                     let rect = client_rect_of(bounds, snip_win::primary_scale());
                     let show = Box::new(move || {
                         if after_update {

@@ -10,10 +10,11 @@ export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
 
 check() {
-    local expected=$1 event=$2 base=$3 result
+    local desktop=$1 event=$2 base=$3 faults=${4:-false} result expected
+    expected=$(printf 'desktop=%s\nfaults=%s' "$desktop" "$faults")
     result=$(EVENT_NAME="$event" BASE_SHA="$base" bash "$detector")
-    if [[ $result != "desktop=$expected" ]]; then
-        echo "Expected desktop=$expected for $event at $base, got $result" >&2
+    if [[ $result != "$expected" ]]; then
+        echo "Expected $expected for $event at $base, got $result" >&2
         exit 1
     fi
 }
@@ -23,16 +24,16 @@ echo core > Cargo.toml
 git add .
 git commit -qm base
 base=$(git rev-parse HEAD)
-check true push "$base" # empty
+check true push "$base" true # empty
 touch README.md RELEASING.md .github/workflows/site.yml site/$'two\nlines'
 git add .
 git commit -qm site
 check false push "$base"
-check true pull_request "$base" # no merge commit
-check true workflow_dispatch "$base"
-check true push ''
-check true push 0000000000000000000000000000000000000000
-check true push HEAD~1
+check true pull_request "$base" true # no merge commit
+check true workflow_dispatch "$base" true
+check true push '' true
+check true push 0000000000000000000000000000000000000000 true
+check true push HEAD~1 true
 
 site=$(git rev-parse HEAD)
 git switch -qc site-merge "$base"
@@ -51,7 +52,7 @@ restored=$(git rev-parse HEAD)
 git switch -qc revert-merge "$renamed"
 git merge -q --no-ff -m restore "$restored"
 # The PR restores Cargo.toml. A stale base sees only the earlier site changes.
-check true pull_request "$base"
+check true pull_request "$base" true
 check true pull_request "$renamed"
 
 # Pure documentation and each repository guide skip the desktop jobs.
@@ -62,7 +63,7 @@ touch docs/images/example.svg
 git add docs
 git commit -qm docs
 check false push "$before_docs"
-check true workflow_dispatch "$before_docs"
+check true workflow_dispatch "$before_docs" true
 
 for guide in CONTRIBUTING.md SECURITY.md; do
     before_guide=$(git rev-parse HEAD)
@@ -89,7 +90,33 @@ git rm -q docs/guide.md
 git commit -qm delete
 check false push "$before_delete"
 
+# Deletions and paths after an ordinary desktop change both count.
+for path in installer/snip.iss crates/snip-update/src/install.rs .github/scripts/test-update.ps1 \
+            .github/scripts/update-state.ps1 .github/scripts/update-settings.py .github/scripts/update-inno.ps1 \
+            .github/scripts/test-update-state.ps1 .github/scripts/desktop-changes.sh \
+            .github/scripts/test-desktop-changes.sh .github/workflows/ci.yml; do
+    before=$(git rev-parse HEAD)
+    mkdir -p "$(dirname "$path")"
+    touch "$path"
+    git add "$path"
+    git commit -qm "$path"
+    check true push "$before" true
+done
+check true push "$before_code" true
+before=$(git rev-parse HEAD)
+git mv installer/snip.iss docs/old.iss
+git commit -qm moved
+check true push "$before" true
+before=$(git rev-parse HEAD)
+touch crates/snip-update-other.rs .github/scripts/cached-crates.ps1
+git add .
+git commit -qm unrelated
+check true push "$before"
+
 # Even valid-looking output must not suppress checks if Git failed.
 git() { printf 'README.md\0'; return 1; }
 export -f git
-check true push "$base"
+check true push "$base" true
+git() { printf 'docs/ok\0installer/truncated'; }
+export -f git
+check true push "$base" true

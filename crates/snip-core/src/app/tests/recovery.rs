@@ -1379,7 +1379,71 @@ fn retry_tells_an_editor_that_was_waiting_for_the_file() {
 }
 
 #[test]
-fn session_end_only_counts_edits_and_unsaved_pastes() {
+fn session_end_protects_a_failed_picture_until_resolved() {
+    for pin in [false, true] {
+        let mut p = SaveProbe::new();
+        let picture = Arc::new(filled(32, 24, [1, 20, 30, 255]));
+        if pin {
+            p.app
+                .pin_saves
+                .push((PIN_SAVE, Kept::new(1, picture, None, true)));
+            p.app.on_saved(PIN_SAVE, disk_full());
+        } else {
+            let mut last = LastCapture::new(1, picture, false, true, true);
+            last.saving = true;
+            last.copy = CopyEnd::Failed;
+            p.app.last = Some(last);
+            p.app.on_saved(1, disk_full());
+        }
+        p.app.serve_editors();
+        assert!(p.app.editors.is_empty());
+        assert_eq!(p.app.waiting.recovery.pending.len(), 1);
+        let mut block = EndBlock::default();
+        assert_eq!(
+            block.query(UNSAVED_EDITORS.get(), ENDSESSION_CRITICAL),
+            EndAnswer::Allow
+        );
+        assert_eq!(
+            block.query(UNSAVED_EDITORS.get(), 0),
+            EndAnswer::Block { set_reason: true }
+        );
+        p.app.ask_unsaved_editors(false);
+        assert_eq!(p.app.waiting.recovery.questions, [(1, false)]);
+        assert!(!p.app.quit && !block.settle(UNSAVED_EDITORS.get()));
+        if pin {
+            p.app.waiting.recovery.confirm = true;
+            p.app.ask_unsaved_editors(false);
+        } else {
+            p.app
+                .resolve_capture(1, Instant::now(), Some("saved.png".into()));
+            p.app.serve_editors();
+        }
+        assert!(block.settle(UNSAVED_EDITORS.get()));
+        assert_eq!(block.query(UNSAVED_EDITORS.get(), 0), EndAnswer::Allow);
+        assert!(!p.app.quit && p.app.waiting.recovery.pending.is_empty());
+    }
+}
+
+#[test]
+fn session_end_does_not_repeat_an_accepted_update_question() {
+    let mut p = SaveProbe::new();
+    p.app
+        .pin_saves
+        .push((PIN_SAVE, Kept::pin(1, Arc::default(), Rect::default())));
+    p.app.on_saved(PIN_SAVE, disk_full());
+    p.app.waiting.recovery.confirm = true;
+    assert!(p.app.confirm_loss(true));
+    p.app.serve_editors();
+    assert_eq!(
+        EndBlock::default().query(UNSAVED_EDITORS.get(), 0),
+        EndAnswer::Allow
+    );
+    p.app.ask_unsaved_editors(false);
+    assert_eq!(p.app.waiting.recovery.questions, [(1, true)]);
+}
+
+#[test]
+fn session_end_counts_a_failed_capture_once_even_with_an_editor() {
     let mut p = SaveProbe::new();
     p.app.settings.screenshots.notification = Notification::Card;
     p.copy(1);
@@ -1388,14 +1452,20 @@ fn session_end_only_counts_edits_and_unsaved_pastes() {
     p.app.on_preview(1, PreviewAction::Open);
     p.app.serve_editors();
     assert!(!p.app.editors[0].needs_save_on_exit());
-    assert_eq!(UNSAVED_EDITORS.get(), 0);
+    assert_eq!(p.app.unsaved_editors(), 0);
+    assert_eq!(UNSAVED_EDITORS.get(), 1);
     p.app.ask_unsaved_editors(false);
+    assert_eq!(
+        std::mem::take(&mut p.app.waiting.recovery.questions),
+        [(1, false)]
+    );
     assert!(!p.app.editors[0].asking());
     p.app.on_command(Command::Quit);
     assert_eq!(p.app.waiting.recovery.questions, [(1, false)]);
     assert!(!p.app.editors[0].asking());
     p.app.editors[0].mark_modified_for_tests();
     p.app.serve_editors();
+    assert_eq!(p.app.unsaved_editors(), 1);
     assert_eq!(UNSAVED_EDITORS.get(), 1);
 }
 

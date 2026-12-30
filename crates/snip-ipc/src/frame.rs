@@ -32,12 +32,13 @@ pub enum IpcError {
     Windows(i32),
 }
 
-const REQUEST_TYPES: [&str; 16] = [
+const REQUEST_TYPES: [&str; 17] = [
     "PrepareUpdate",
     "Capture",
     "TextExtractor",
     "PinClipboard",
     "OpenPicture",
+    "Shell",
     "OpenClipboard",
     "Record",
     "Pause",
@@ -51,7 +52,7 @@ const REQUEST_TYPES: [&str; 16] = [
     "RecordingState",
 ];
 const REPLY_TYPES: [&str; 4] = ["Ok", "Status", "Refused", "OpenFailed"];
-const VIDEO_REQUEST_TYPES: [&str; 11] = [
+const VIDEO_REQUEST_TYPES: [&str; 12] = [
     "Start",
     "Stop",
     "PauseRecording",
@@ -59,6 +60,7 @@ const VIDEO_REQUEST_TYPES: [&str; 11] = [
     "Discard",
     "SetSound",
     "OpenClip",
+    "OpenExternalClip",
     "Expect",
     "CancelExpect",
     "Finish",

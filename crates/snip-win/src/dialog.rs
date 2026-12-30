@@ -266,7 +266,7 @@ fn run_open_picture_dialog(owner: isize) -> Option<PathBuf> {
     let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
     let title = wide("Open a picture");
     let label = wide("Pictures (PNG, JPG, BMP, WebP)");
-    let spec = wide("*.png;*.jpg;*.jpeg;*.bmp;*.webp");
+    let spec = wide(&crate::open_with::picture_filter());
     let types = [COMDLG_FILTERSPEC {
         pszName: PCWSTR(label.as_ptr()),
         pszSpec: PCWSTR(spec.as_ptr()),
