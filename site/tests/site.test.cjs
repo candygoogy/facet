@@ -19,6 +19,108 @@ if (browserFilter && !knownBrowsers.has(browserFilter)) {
 const wantBrowser = name => !browserFilter || browserFilter === name;
 const wantUnit = !browserFilter || browserFilter === 'chromium';
 
+function withTimeout(promise, ms, label) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(label + ' timed out after ' + ms + 'ms')), ms);
+      timer.unref();
+    })
+  ]).finally(() => clearTimeout(timer));
+}
+
+async function closeBrowser(browser, ms = 15000) {
+  await withTimeout(browser.close(), ms, 'browser.close');
+}
+
+// Check WebGL2 support and release the throwaway probe context immediately so
+// probes do not hold extra contexts inside a pooled browser process.
+const hasWebGL2 = page => page.evaluate(() => {
+  const gl = document.createElement('canvas').getContext('webgl2');
+  if (!gl) return false;
+  gl.getExtension('WEBGL_lose_context')?.loseContext();
+  return true;
+});
+
+// Track named steps with a host-side timeout and browser diagnostics so a
+// wedged renderer or untimed Playwright call fails quickly with the active
+// step and console output instead of hanging silently until the 90s ceiling.
+function trackSteps(page) {
+  const log = [], pageErrors = [], failedRequests = [], completed = [];
+  let crashed = false, closed = false;
+  page.on('console', message => {
+    log.push(message.type() + ': ' + message.text());
+    if (log.length > 20) log.shift();
+  });
+  page.on('pageerror', err => pageErrors.push(err.message));
+  page.on('crash', () => { crashed = true; });
+  page.on('close', () => { closed = true; });
+  page.on('requestfailed', req => {
+    failedRequests.push(req.url() + ' (' + (req.failure()?.errorText || 'failed') + ')');
+  });
+
+  async function probe() {
+    if (closed || crashed) return { skipped: closed ? 'closed' : 'crashed' };
+    try {
+      return await withTimeout(page.evaluate(() => {
+        const video = document.querySelector('video');
+        const visual = document.querySelector('.visual');
+        const nav = document.querySelector('nav');
+        const style = visual ? getComputedStyle(visual) : null;
+        return {
+          url: location.href,
+          scrollY,
+          viewport: [innerWidth, innerHeight],
+          step: document.querySelector('[aria-current=step]')?.hash || null,
+          visual: visual ? {
+            cls: visual.className,
+            mist: style.getPropertyValue('--mist'),
+            raise: style.getPropertyValue('--raise')
+          } : null,
+          nav: nav ? getComputedStyle(nav).visibility + '/' + getComputedStyle(nav).opacity : null,
+          video: video ? {
+            src: video.currentSrc.split('/').pop(),
+            paused: video.paused,
+            time: +video.currentTime.toFixed(2),
+            ready: video.readyState,
+            seeking: video.seeking
+          } : null,
+          frames: document.querySelectorAll('.frame').length
+        };
+      }), 2000, 'renderer probe');
+    } catch (e) {
+      return { unresponsive: e.message };
+    }
+  }
+
+  return async function step(name, fn, limit = 25000) {
+    const started = Date.now();
+    try {
+      const result = await withTimeout(fn(), limit, 'step "' + name + '"');
+      completed.push(name + ' (' + (Date.now() - started) + 'ms)');
+      return result;
+    } catch (err) {
+      const elapsed = Date.now() - started;
+      const state = await probe();
+      const detail = {
+        step: name,
+        elapsedMs: elapsed,
+        previous: completed.slice(-5),
+        crashed,
+        closed,
+        pageErrors,
+        failedRequests,
+        console: log,
+        state
+      };
+      const prefix = '[step "' + name + '" after ' + elapsed + 'ms] ';
+      const suffix = '\nDiagnostics: ' + JSON.stringify(detail);
+      throw new Error(prefix + err.message + suffix, { cause: err });
+    }
+  };
+}
+
 // Reuse one browser process per engine suite with fresh isolated BrowserContexts.
 // Chromium uses the full headless channel so tests opening index.html never wedge
 // chrome-headless-shell on software WebGL.
@@ -29,7 +131,7 @@ function createBrowserPool(engine, launchOptions = {}) {
     pending = null;
     if (current) {
       const browser = await current.catch(() => null);
-      if (browser) await browser.close().catch(() => {});
+      if (browser) await closeBrowser(browser);
     }
   }
   return {
@@ -54,19 +156,17 @@ async function openPage(t, pool, pageOptions = {}) {
   const close = async () => {
     if (closed) return;
     closed = true;
-    let timer;
     try {
-      await Promise.race([
-        context.close(),
-        new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error('context.close timed out')), 10000);
-          timer.unref();
-        })
-      ]);
-    } catch {
-      await pool.reset();
-    } finally {
-      clearTimeout(timer);
+      await withTimeout(context.close(), 10000, 'context.close');
+    } catch (err) {
+      let resetErr = null;
+      try {
+        await pool.reset();
+      } catch (e) {
+        resetErr = e;
+      }
+      if (resetErr) err.message += ' (pool reset also failed: ' + resetErr.message + ')';
+      throw err;
     }
   };
   t.after(close);
@@ -601,6 +701,7 @@ function registerSharedEngineTests(engine, pool) {
     // mode uses the GPU where there is one, without opening a window.
     const {page} = await openPage(t, pool, { viewport: {width:440,height:956}, hasTouch:true });
     page.setDefaultTimeout(20000);
+    const step = trackSteps(page);
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
     page.on('console', message => {
@@ -611,39 +712,43 @@ function registerSharedEngineTests(engine, pool) {
     const jump = id => page.evaluate(id => {
       document.getElementById(id).scrollIntoView({behavior:'instant'});
     }, id);
-    const atStep = async id => {
+    const atStep = id => step('jump to #' + id, async () => {
       await jump(id);
       await page.waitForFunction(id => document.querySelector('[aria-current=step]').hash === '#' + id, id);
-    };
-
-    await page.goto(file('index.html'));
-    await page.evaluate(() => document.fonts.ready);
-    await atStep('press');
-    const space = await page.evaluate(() => {
-      const box = selector => document.querySelector(selector).getBoundingClientRect();
-      const text = box('.stage article:not([inert])');
-      return [text.top - box('header').bottom, box('.visual').top - text.bottom];
     });
-    for (const gap of space) assert.ok(gap > 10 && gap < 120, 'phone gap ' + gap);
-    // The 3D reaches into the space under a short caption, but not behind its text.
-    const reach = await page.evaluate(() => document.querySelector('.stage article:not([inert]) > :last-child').getBoundingClientRect().bottom
-      - document.querySelector('.visual canvas').getBoundingClientRect().top);
-    assert.ok(reach > -60 && reach < 8, 'canvas starts ' + reach);
+
+    await step('goto index.html', () => page.goto(file('index.html')));
+    await step('fonts ready', () => page.evaluate(() => document.fonts.ready));
+    await atStep('press');
+    await step('measure phone layout gaps', async () => {
+      const space = await page.evaluate(() => {
+        const box = selector => document.querySelector(selector).getBoundingClientRect();
+        const text = box('.stage article:not([inert])');
+        return [text.top - box('header').bottom, box('.visual').top - text.bottom];
+      });
+      for (const gap of space) assert.ok(gap > 10 && gap < 120, 'phone gap ' + gap);
+      // The 3D reaches into the space under a short caption, but not behind its text.
+      const reach = await page.evaluate(() => document.querySelector('.stage article:not([inert]) > :last-child').getBoundingClientRect().bottom
+        - document.querySelector('.visual canvas').getBoundingClientRect().top);
+      assert.ok(reach > -60 && reach < 8, 'canvas starts ' + reach);
+    });
     // Its picture has the canvas's shape. A browser without WebGL keeps the still, in the
     // same place.
-    if (await page.evaluate(() => !!document.createElement('canvas').getContext('webgl2'))) {
-      await page.waitForSelector('.visual.ready', {state:'attached'});
-      const [drawn, shown] = await page.evaluate(() => {
-        const canvas = document.querySelector('.visual canvas');
-        return [canvas.width / canvas.height, canvas.clientWidth / canvas.clientHeight];
-      });
-      assert.ok(Math.abs(drawn - shown) < .01, 'drawn ' + drawn + ', shown ' + shown);
-    } else {
-      assert.ok(await page.locator('.still img').isVisible());
-    }
+    await step('probe WebGL2 and canvas aspect', async () => {
+      if (await hasWebGL2(page)) {
+        await page.waitForSelector('.visual.ready', {state:'attached'});
+        const [drawn, shown] = await page.evaluate(() => {
+          const canvas = document.querySelector('.visual canvas');
+          return [canvas.width / canvas.height, canvas.clientWidth / canvas.clientHeight];
+        });
+        assert.ok(Math.abs(drawn - shown) < .01, 'drawn ' + drawn + ', shown ' + shown);
+      } else {
+        assert.ok(await page.locator('.still img').isVisible());
+      }
+    });
     // The mist ends near the top of the frame over the keys and is above the canvas at the
     // desk. The later steps sit midway between their caption and the end of the frame.
-    const settled = (mist, middle) => page.waitForFunction(([mist, middle]) => {
+    const settled = (label, mist, middle) => step('settle mist at ' + label, () => page.waitForFunction(([mist, middle]) => {
       const box = el => el.getBoundingClientRect();
       const view = document.querySelector('.visual'), frame = box(view);
       const style = getComputedStyle(view), raise = parseFloat(style.getPropertyValue('--raise'));
@@ -651,45 +756,48 @@ function registerSharedEngineTests(engine, pool) {
       const off = (caption.bottom + frame.bottom + 20) / 2 - (frame.top + frame.height / 2 - raise);
       return Math.abs(style.getPropertyValue('--mist') - mist) < .001
         && (middle ? raise > 5 && Math.abs(off) < 1 : raise === 0);
-    }, [mist, middle]);
-    await settled(.08, false);
+    }, [mist, middle]));
+    await settled('#press', .08, false);
     await atStep('desk');
-    await settled(-.2, true);
+    await settled('#desk', -.2, true);
     await atStep('select');
-    await settled(-.2, true);
+    await settled('#select', -.2, true);
     await atStep('press');
-    await settled(.08, false);
+    await settled('#press (return)', .08, false);
     await atStep('copied');
-    await page.waitForSelector('.visual.copied');
-    await settled(-.2, true);
-    if (await page.locator('.visual.ready').count()) {
-      // The camera moves the drawn map up by the same distance. Read it right after a new
-      // drawing, in the same frame. The map hangs 2.7% of the frame below its middle.
-      const [middle, wanted, height] = await page.evaluate(() => new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('3D canvas readback timed out waiting for animation frame')), 15000);
-        dispatchEvent(new Event('resize'));
-        requestAnimationFrame(() => {
-          clearTimeout(timer);
-          const canvas = document.querySelector('.visual canvas'), view = document.querySelector('.visual');
-          const copy = document.createElement('canvas');
-          copy.width = 100;
-          copy.height = canvas.clientHeight;
-          const ctx = copy.getContext('2d', {willReadFrequently:true});
-          ctx.drawImage(canvas, 0, 0, copy.width, copy.height);
-          const {data} = ctx.getImageData(20, 0, 1, copy.height);
-          const rows = Array.from({length:copy.height}, (_, y) => y).filter(y => data[y*4+3] > 250);
-          const raise = parseFloat(getComputedStyle(view).getPropertyValue('--raise'));
-          resolve([(rows[0] + rows.at(-1)) / 2, canvas.clientHeight - view.clientHeight * .473 - raise, rows.length]);
-        });
-      }));
-      assert.ok(height > 100 && Math.abs(middle - wanted) < 5, 'map drawn at ' + middle + ', wanted ' + wanted + ', ' + height + ' px high');
-    }
-    assert.deepEqual(errors, []);
+    await step('wait for .visual.copied', () => page.waitForSelector('.visual.copied'));
+    await settled('#copied', -.2, true);
+    await step('3D canvas readback', async () => {
+      if (await page.locator('.visual.ready').count()) {
+        // The camera moves the drawn map up by the same distance. Read it right after a new
+        // drawing, in the same frame. The map hangs 2.7% of the frame below its middle.
+        const [middle, wanted, height] = await page.evaluate(() => new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('3D canvas readback timed out waiting for animation frame')), 15000);
+          dispatchEvent(new Event('resize'));
+          requestAnimationFrame(() => {
+            clearTimeout(timer);
+            const canvas = document.querySelector('.visual canvas'), view = document.querySelector('.visual');
+            const copy = document.createElement('canvas');
+            copy.width = 100;
+            copy.height = canvas.clientHeight;
+            const ctx = copy.getContext('2d', {willReadFrequently:true});
+            ctx.drawImage(canvas, 0, 0, copy.width, copy.height);
+            const {data} = ctx.getImageData(20, 0, 1, copy.height);
+            const rows = Array.from({length:copy.height}, (_, y) => y).filter(y => data[y*4+3] > 250);
+            const raise = parseFloat(getComputedStyle(view).getPropertyValue('--raise'));
+            resolve([(rows[0] + rows.at(-1)) / 2, canvas.clientHeight - view.clientHeight * .473 - raise, rows.length]);
+          });
+        }));
+        assert.ok(height > 100 && Math.abs(middle - wanted) < 5, 'map drawn at ' + middle + ', wanted ' + wanted + ', ' + height + ' px high');
+      }
+    });
+    await step('check console and page errors', () => { assert.deepEqual(errors, []); });
   });
 
   test(engine.name() + ' navigation, demos, speed comparison and methodology page', async t => {
     const {page} = await openPage(t, pool, { viewport: {width:440,height:956}, hasTouch:true });
     page.setDefaultTimeout(20000);
+    const step = trackSteps(page);
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
     page.on('console', message => {
@@ -701,72 +809,93 @@ function registerSharedEngineTests(engine, pool) {
       document.getElementById(id).scrollIntoView({behavior:'instant'});
     }, id);
 
-    await page.goto(file('index.html'));
-    await page.evaluate(() => document.fonts.ready);
+    await step('goto index.html', () => page.goto(file('index.html')));
+    await step('fonts ready', () => page.evaluate(() => document.fonts.ready));
 
     const menu = page.locator('#menu');
     const nav = page.locator('nav');
-    await menu.tap();
-    await nav.waitFor({state:'visible'});
-    assert.equal(await menu.getAttribute('aria-expanded'), 'true');
     const download = page.locator('.menu-download');
-    assert.ok((await download.boundingBox()).height >= 44);
-    await page.touchscreen.tap(200, 820);
-    await nav.waitFor({state:'hidden'});
-    await menu.press('Enter');
-    assert.ok(await page.evaluate(() => document.activeElement === document.querySelector('nav a')));
-    await page.keyboard.press('Escape');
-    assert.ok(await menu.evaluate(el => document.activeElement === el));
-    await menu.tap();
-    await page.locator('nav a[href="#features"]').tap();
-    await nav.waitFor({state:'hidden'});
-    await page.waitForFunction(() => document.querySelector('video').currentTime > 0);
+    await step('open mobile menu', async () => {
+      await menu.tap();
+      await nav.waitFor({state:'visible'});
+      assert.equal(await menu.getAttribute('aria-expanded'), 'true');
+      assert.ok((await download.boundingBox()).height >= 44);
+    });
+    await step('dismiss mobile menu by tap', async () => {
+      await page.touchscreen.tap(200, 820);
+      await nav.waitFor({state:'hidden'});
+    });
+    await step('open and close menu by keyboard', async () => {
+      await menu.press('Enter');
+      assert.ok(await page.evaluate(() => document.activeElement === document.querySelector('nav a')));
+      await page.keyboard.press('Escape');
+      assert.ok(await menu.evaluate(el => document.activeElement === el));
+    });
+    await step('navigate to #features via menu', async () => {
+      await menu.tap();
+      await page.locator('nav a[href="#features"]').tap();
+      await nav.waitFor({state:'hidden'});
+    });
+    await step('wait for demo video playback', () =>
+      page.waitForFunction(() => document.querySelector('video').currentTime > 0));
     // Playback starts as soon as the player intersects the window. Wait for
     // the link to reach its destination before resizing the story above it.
-    await page.waitForFunction(() => {
+    await step('wait for #features scroll settle', () => page.waitForFunction(() => {
       const top = document.getElementById('features').getBoundingClientRect().top;
       return Math.abs(top - parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop)) <= 1;
-    });
+    }));
 
     for (const [width, height] of [[320,568],[844,390],[390,844],[730,1820],[1440,900]]) {
-      await page.setViewportSize({width,height});
-      await jump('features');
-      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-      await page.evaluate(() => {
-        for (const button of document.querySelectorAll('[data-demo]')) button.click();
+      await step('resize and cycle demos at ' + width + 'x' + height, async () => {
+        await page.setViewportSize({width,height});
+        await jump('features');
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+        await page.evaluate(() => {
+          for (const button of document.querySelectorAll('[data-demo]')) button.click();
+        });
+        await page.waitForFunction(() => {
+          const video = document.querySelector('video');
+          return !video.paused && video.currentTime > 0 && !document.querySelector('.frame');
+        });
+        assert.equal(await page.locator('video').getAttribute('aria-describedby'), 'record-info');
       });
-      await page.waitForFunction(() => {
-        const video = document.querySelector('video');
-        return !video.paused && video.currentTime > 0 && !document.querySelector('.frame');
-      });
-      assert.equal(await page.locator('video').getAttribute('aria-describedby'), 'record-info');
     }
 
-    await page.locator('.movie').click();
-    await page.locator('[data-demo=pin]').click();
-    await page.locator('.frame').waitFor({state:'detached'});
-    assert.ok(await page.locator('video').evaluate(video => video.paused));
-    await jump('speed');
-    await page.locator('.settings label').click();
-    await page.locator('.metric button:last-child').click();
-    const idle = [comparison.copyIdleFacet,comparison.copyIdleSnip].map(ms => ms + ' ms');
-    assert.deepEqual(await page.locator('.reading strong').allTextContents(), idle);
-    await jump('faq');
-    await page.locator('summary').first().click();
-    await page.locator('summary').nth(1).click();
-    assert.equal(await page.locator('details[open]').count(), 1);
-    await page.locator('.resources a:first-child').click();
-    await page.waitForSelector('.method table');
-    assert.equal(await page.locator('[aria-labelledby=results-title] tbody tr').count(), 4);
-    assert.equal(await page.locator('#accuracy tbody tr').count(), 3);
-    assert.deepEqual(await page.locator('#accuracy td').allTextContents(),
-      ['0.01%','1.2%','0.4%','14.7%','2.4%','64.6%']);
-    await page.setViewportSize({width:320,height:568});
-    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-    await menu.tap();
-    await download.tap();
-    await page.waitForURL(/index\.html#get$/);
-    assert.deepEqual(errors, []);
+    await step('pause video and switch to pin demo', async () => {
+      await page.locator('.movie').click();
+      await page.locator('[data-demo=pin]').click();
+      await page.locator('.frame').waitFor({state:'detached'});
+      assert.ok(await page.locator('video').evaluate(video => video.paused));
+    });
+    await step('check speed comparison idle clipboard metric', async () => {
+      await jump('speed');
+      await page.locator('.settings label').click();
+      await page.locator('.metric button:last-child').click();
+      const idle = [comparison.copyIdleFacet,comparison.copyIdleSnip].map(ms => ms + ' ms');
+      assert.deepEqual(await page.locator('.reading strong').allTextContents(), idle);
+    });
+    await step('check FAQ accordion', async () => {
+      await jump('faq');
+      await page.locator('summary').first().click();
+      await page.locator('summary').nth(1).click();
+      assert.equal(await page.locator('details[open]').count(), 1);
+    });
+    await step('open how-we-tested page and check tables', async () => {
+      await page.locator('.resources a:first-child').click();
+      await page.waitForSelector('.method table');
+      assert.equal(await page.locator('[aria-labelledby=results-title] tbody tr').count(), 4);
+      assert.equal(await page.locator('#accuracy tbody tr').count(), 3);
+      assert.deepEqual(await page.locator('#accuracy td').allTextContents(),
+        ['0.01%','1.2%','0.4%','14.7%','2.4%','64.6%']);
+    });
+    await step('resize how-we-tested to 320x568 and return to #get', async () => {
+      await page.setViewportSize({width:320,height:568});
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      await menu.tap();
+      await download.tap();
+      await page.waitForURL(/index\.html#get$/);
+    });
+    await step('check console and page errors', () => { assert.deepEqual(errors, []); });
   });
 
   test(engine.name() + ' plays the small demo until the full one can take over at the same moment', async t => {
@@ -1225,7 +1354,7 @@ function registerSharedEngineTests(engine, pool) {
   // Dedicated browser instance: WEBGL_lose_context resets the GPU context intentionally.
   test(engine.name() + ' releases the decoded 3D pictures and draws them again after losing the GPU', async t => {
     const browser = await engine.launch(fullChromium);
-    t.after(() => browser.close());
+    t.after(() => closeBrowser(browser));
     const page = await browser.newPage({viewport:{width:1000,height:700}});
     await page.addInitScript(() => {
       window.bitmaps = [];
@@ -1237,7 +1366,7 @@ function registerSharedEngineTests(engine, pool) {
       };
     });
     await page.goto(file('index.html'));
-    if (!await page.evaluate(() => !!document.createElement('canvas').getContext('webgl2'))) return t.skip('no WebGL');
+    if (!await hasWebGL2(page)) return t.skip('no WebGL');
     await page.evaluate(() => document.getElementById('select').scrollIntoView({behavior:'instant'}));
     // The scene is on screen, and every bitmap it decoded is closed. A closed one has no width.
     const drawn = count => page.waitForFunction(count => document.querySelector('.visual.ready') && document.querySelector('.stage a[aria-current]').hash === '#select'
@@ -1728,7 +1857,7 @@ describe('site', {concurrency: false}, () => {
         const {page} = await openPage(t, pool, {viewport:{width:402,height:680},isMobile:true,hasTouch:true});
         await page.goto(file('index.html'));
         await page.evaluate(() => document.fonts.ready);
-        if (await page.evaluate(() => !!document.createElement('canvas').getContext('webgl2')))
+        if (await hasWebGL2(page))
           await page.waitForSelector('.visual.ready');
         const first = await page.evaluate(async () => {
           const canvas = document.querySelector('.visual canvas');
@@ -1876,7 +2005,7 @@ describe('site', {concurrency: false}, () => {
       // Dedicated browser instance: WEBGL_lose_context resets the GPU context intentionally.
       test('losing the GPU while the 3D is built keeps the still, and the 3D returns with it', async t => {
         const browser = await chromium.launch({channel:'chromium'});
-        t.after(() => browser.close());
+        t.after(() => closeBrowser(browser));
         const page = await browser.newPage({viewport:{width:1440,height:900}});
         await page.addInitScript(() => {
           // Lose the context in the first pause after the renderer exists.
@@ -1892,7 +2021,7 @@ describe('site', {concurrency: false}, () => {
           };
         });
         await page.goto(file('index.html'));
-        if (!await page.evaluate(() => !!document.createElement('canvas').getContext('webgl2'))) return t.skip('no WebGL');
+        if (!await hasWebGL2(page)) return t.skip('no WebGL');
         await page.waitForFunction(() => window.gpu);
         await page.waitForTimeout(1500);
         assert.equal(await page.locator('.still img').evaluate(img => getComputedStyle(img).visibility), 'visible');
