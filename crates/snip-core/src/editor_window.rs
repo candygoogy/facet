@@ -1766,13 +1766,6 @@ impl Editor {
         self.state.try_borrow().is_ok_and(|s| s.is_modified())
     }
 
-    /// Only edits and unsaved pastes can delay Windows sign-out.
-    pub(crate) fn blocks_session_end(&self) -> bool {
-        self.state.try_borrow().map_or(true, |s| {
-            !s.closed && (s.is_modified() || (s.file.is_none() && s.source == EditorSource::Paste))
-        })
-    }
-
     pub(crate) fn track_capture(&self, id: u64) {
         self.state.borrow_mut().capture = Some(id);
     }
@@ -1788,6 +1781,7 @@ impl Editor {
         }
     }
 
+    /// Quit and sign-out both protect edits, fileless pastes and failed first saves.
     pub(crate) fn needs_save_on_exit(&self) -> bool {
         self.state.try_borrow().map_or(true, |s| {
             !s.closed && (s.is_modified() || s.needs_file(true))
@@ -9851,8 +9845,7 @@ mod tests {
 
     #[test]
     fn saving_on_close_writes_the_edited_rows_without_reading_the_image_again() {
-        let dir = std::env::temp_dir().join(format!("snip-close-rows-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fixtures::test_dir("close-rows");
         let path = dir.join("held.png");
         std::fs::write(&path, b"old file").unwrap();
         let e = editor_with_text(pattern(800, 600));
@@ -9918,8 +9911,7 @@ mod tests {
     #[test]
     fn a_background_save_keeps_its_rows_through_the_automatic_hold() {
         static SENT: Mutex<Option<(SaveInput, ClipTicket)>> = Mutex::new(None);
-        let dir = std::env::temp_dir().join(format!("snip-held-rows-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fixtures::test_dir("held-rows");
         let path = dir.join("held.png");
         let e = editor_with_text(pattern(800, 600));
         let mut s = e.state.borrow_mut();

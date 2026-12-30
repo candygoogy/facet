@@ -236,8 +236,25 @@ fn watch(
     on_change: &mut dyn FnMut(),
 ) {
     let mut files = Some(files);
-    let mut timeout = INFINITE;
+    let mut due: Option<Instant> = None;
     while !stopping.load(Ordering::Acquire) {
+        // Check before waiting. A continuously signalled parent can win
+        // even a zero-time wait and would otherwise starve the callback.
+        let timeout = if let Some(deadline) = due {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                // Creation may have been signalled before the path could be opened.
+                if files.is_none() {
+                    files = Changes::files(folder);
+                }
+                on_change();
+                due = None;
+                continue;
+            }
+            u32::try_from(left.as_millis().max(1)).unwrap_or(100)
+        } else {
+            INFINITE
+        };
         // Stop always wins, then a replacement of the directory itself.
         let handles: &[HANDLE] = match (&parent, &files) {
             (Some(p), Some(f)) => &[stop, p.handle(), f.handle()],
@@ -248,15 +265,6 @@ fn watch(
         // SAFETY: each owner lives across the wait.
         let signalled = unsafe { WaitForMultipleObjects(handles, false, timeout) };
         if signalled == WAIT_TIMEOUT {
-            if stopping.load(Ordering::Acquire) {
-                return;
-            }
-            // Creation may have been signalled before the path could be opened.
-            if files.is_none() {
-                files = Changes::files(folder);
-            }
-            on_change();
-            timeout = INFINITE;
             continue;
         }
         if signalled == WAIT_OBJECT_0.offset(1)
@@ -268,18 +276,19 @@ fn watch(
                 parent = None;
             }
             files = Changes::files(folder);
+            // The new file may predate registration. Schedule a look, but
+            // a sibling rename must never move a pending deadline.
+            due.get_or_insert_with(|| Instant::now() + SETTLE);
         } else if signalled == WAIT_OBJECT_0.offset(1 + u32::from(parent.is_some()))
             && let Some(f) = &files
         {
             if !f.rearm() {
                 files = Changes::files(folder);
             }
+            due = Some(Instant::now() + SETTLE);
         } else {
             return;
         }
-        // Also check after replacement. The new file may already have been
-        // written before registration. Seen filters out unrelated changes.
-        timeout = u32::try_from(SETTLE.as_millis()).unwrap_or(100);
     }
 }
 
@@ -349,8 +358,7 @@ mod tests {
     fn watching_continues_after_the_settings_folder_is_renamed_and_recreated() {
         use std::sync::mpsc;
 
-        let root = std::env::temp_dir().join(format!("watch-recreated-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
+        let root = crate::fixtures::test_dir("watch-recreated");
         let dir = root.join("sub");
         let moved = root.join("sub-old");
         std::fs::create_dir_all(&dir).unwrap();
@@ -390,7 +398,28 @@ mod tests {
             std::fs::write(&path, B).unwrap();
             followed = missing && restored && observed(Some(B));
         }
+
+        // A busy sibling must not postpone this edit until the parent
+        // falls quiet. Keep renaming until the callback or the deadline.
+        let mut sibling = root.join("sibling");
+        let mut other = root.join("other");
+        std::fs::create_dir(&sibling).unwrap();
+        let edit = "one final edit";
+        std::fs::write(&path, edit).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut reloaded = false;
+        while Instant::now() < deadline {
+            std::fs::rename(&sibling, &other).unwrap();
+            std::mem::swap(&mut sibling, &mut other);
+            if let Ok(Some(text)) = rx.recv_timeout(SETTLE / 2)
+                && text == edit
+            {
+                reloaded = true;
+                break;
+            }
+        }
         drop(watcher);
+        std::fs::remove_dir(sibling).unwrap();
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&dir).unwrap();
         if !replaced {
@@ -400,6 +429,7 @@ mod tests {
         std::fs::remove_dir(root).unwrap();
         assert!(replaced, "recreating the settings folder stopped the watch");
         assert!(followed, "the restored folder was not kept under watch");
+        assert!(reloaded, "sibling renames starved the settings reload");
     }
 
     #[test]
