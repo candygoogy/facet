@@ -532,6 +532,7 @@ fn a_flyout_opens_on_the_display_s_frames() {
     click(&e, ControlId::Pen);
     assert_eq!(e.flyout(), Some(FlyoutKind::Pen));
     // The opening takes real time: how many frames it is made of depends on the slowest one.
+    // The slide lands early (it aims past its place), so the fade is what lasts longest.
     let (mut frames, mut slowest, mut turn) = (1, start.elapsed(), Instant::now());
     // The tool's button can still blend once the flyout is in place: frames go on until
     // both have settled, and then none waits.
@@ -548,7 +549,7 @@ fn a_flyout_opens_on_the_display_s_frames() {
     assert!(!e.flyout_opening());
     assert!(e.frame_waits().is_none(), "frames stop once all is settled");
     assert!(
-        slowest * frames >= snip_render::FLYOUT_OPEN,
+        slowest * frames >= snip_render::MOVING_FADE,
         "{frames} frames, {slowest:?} at most"
     );
 }
