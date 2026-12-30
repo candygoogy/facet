@@ -199,7 +199,7 @@ Turning off **Shortcuts** in the "…" menu pauses Facet's global shortcuts unti
 
 ### Keys over administrator windows
 
-Facet doesn't run as administrator, so Windows doesn't pass it keys pressed over a window that does. To have Win+Shift+S open Facet there too, turn on **Always use this tool for Win + Shift + S** under Settings > Shortcuts, then pick Facet in Windows' Default apps.
+Facet doesn't run as administrator, so Windows doesn't pass it most keys pressed over a window that does. Alt+PrtScn works there while **Alt + PrtScn takes the active window** is on. To have Win+Shift+S open Facet there too, turn on **Always use this tool for Win + Shift + S** under Settings > Shortcuts, then pick Facet in Windows' Default apps.
 
 ## Updating Facet
 
