@@ -1,5 +1,6 @@
 """Safety checks on the installer source. Never launch Setup or the uninstaller."""
 
+import re
 import unittest
 from pathlib import Path
 
@@ -8,6 +9,58 @@ SCRIPT = Path(__file__).with_name("snip.iss").read_text(encoding="utf-8")
 
 
 class InstallerTests(unittest.TestCase):
+    def test_setup_cannot_publish_just_a_prefix_of_the_payload(self):
+        # A lock or process death at any boundary used to leave this prefix new.
+        files = [line for line in SCRIPT.splitlines() if line.startswith("Source:")]
+        names = [line.split('";')[0].rsplit("\\", 1)[1] for line in files]
+        self.assertEqual(len(names), 9)
+        for line in files:
+            self.assertIn("onlyifdoesntexist", line)
+        manifest = SCRIPT.split("Payload := [", 1)[1].split("];", 1)[0]
+        self.assertEqual(re.findall(r"'([^']+)'", manifest), names)
+        self.assertEqual(names[:2], ["facet.exe", "facet-ui.exe"])
+        step = SCRIPT.split("procedure CurStepChanged(", 1)[1].split("\nend;", 1)[0]
+        self.assertRegex(step, r"if CurStep = ssInstall then\s+ReplacePayload\(\);")
+        swap = SCRIPT.split("procedure ReplacePayload()", 1)[1].split("\nend;", 1)[0]
+        operations = ["CreateDir(", "ExtractTemporaryFile(", "CopyFile(", "FlushStaged(",
+                      "GetSHA256OfFile(", "GetSpaceOnDisk64(", "MovePayload(Dir",
+                      "'.old'", "downto 0", "MovePayload(Work", "finally\n    if not RecoverPayload("]
+        offsets = [swap.index(op) for op in operations]
+        self.assertEqual(offsets, sorted(offsets))
+        self.assertIn("RestartOnFailure := False;", swap)
+
+    def test_interrupted_swap_is_recovered_before_using_any_installed_program(self):
+        recovery = SCRIPT.split("function RecoverPayload(", 1)[1].split("\nend;", 1)[0]
+        self.assertIn("if not Present(Dir + Payload[0]) then", recovery)
+        self.assertIn("downto 0", recovery)
+        # A partial staging directory alone must never retire a live file.
+        self.assertRegex(recovery, r"if Present\(Saved \+ '\.old'\) or DirExists\(Saved \+ '\.absent'\) then\s+"
+                                   r"begin\s+if Present\(Dest\) then\s+MovePayload\(Dest,")
+        self.assertNotIn("DelTree", recovery)
+        prepare = SCRIPT.split("function PrepareToInstall(", 1)[1].split("\nend;", 1)[0]
+        self.assertLess(prepare.index("RecoverPayload("), prepare.index("RunUpdater("))
+        uninstall = SCRIPT.split("usUninstall:", 1)[1]
+        self.assertLess(uninstall.index("RecoverPayload("), uninstall.index("StopUpdater("))
+
+    def test_running_images_block_retirement_and_leftovers_do_not_undo_publication(self):
+        manifest = SCRIPT.split("Payload := [", 1)[1].split("];", 1)[0]
+        self.assertEqual([i for i, name in enumerate(re.findall(r"'([^']+)'", manifest))
+                          if name.endswith(".exe")], list(range(4)))
+        swap = SCRIPT.split("procedure ReplacePayload()", 1)[1].split("\nend;", 1)[0]
+        operations = ["for I := 0 to 3 do", "Images[I] := OpenPayload(", "MovePayload(Dir",
+                      "CloseHandle(Images[I])", "MovePayload(Work"]
+        offsets = [swap.index(op) for op in operations]
+        self.assertEqual(offsets, sorted(offsets))
+        self.assertIn("$40000000, 4,", swap)
+        recovery = SCRIPT.split("function RecoverPayload(", 1)[1].split("\nend;", 1)[0]
+        self.assertLess(recovery.index("MovePayload(Saved"), recovery.index("Result := True;"))
+        self.assertLess(recovery.index("Result := True;"), recovery.index("DeleteFile("))
+
+    def test_restart_requires_a_known_complete_installation(self):
+        failed = SCRIPT.split("procedure DeinitializeSetup()", 1)[1].split("\nend;", 1)[0]
+        self.assertIn("not RestartOnFailure or CheckForMutexes('{#CoreMutex}')", failed)
+        self.assertLess(failed.index("if (FileAttributes("), failed.index("Exec("))
+
     def test_relaunch_is_an_ordinary_silent_upgrade_after_a_safe_quit(self):
         for line in SCRIPT.splitlines():
             if line.startswith(("Source:", 'Name: "{autoprograms}\\Facet"')):
