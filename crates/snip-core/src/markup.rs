@@ -2187,7 +2187,7 @@ mod tests {
     #[test]
     fn quick_caption_copy_and_cut_leave_the_selection_until_the_owner_answers() {
         let mut m = quick_caption();
-        for key in [b'C', b'X'] {
+        for key in *b"CX" {
             m.label_key(key.into(), true, false, false);
             assert!(matches!(
                 m.take_caption_copy(),
