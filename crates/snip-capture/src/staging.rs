@@ -29,6 +29,11 @@ use windows::core::Interface;
 /// Otherwise its own texture is quick to make and should not hold a large one up.
 const KEEP_MIN: usize = 1 << 20;
 
+/// Whether a BGRA read borrows a spare even without a match.
+pub(crate) fn large_bgra(part: snip_geometry::Rect) -> bool {
+    u64::from(part.width()) * u64::from(part.height()) >= (KEEP_MIN / 4) as u64
+}
+
 /// How many textures of one device stay kept at most: one per monitor of a two-monitor read, and the edge
 /// read's.
 const KEPT: usize = 3;
@@ -108,6 +113,7 @@ pub(crate) fn take(
     frame: Option<&Frame>,
     whole: bool,
     bytes: usize,
+    last: Option<&Frame>,
 ) -> Option<(Shape, Option<ID3D11Texture2D>, bool)> {
     let large = bytes >= KEEP_MIN;
     if !large {
@@ -124,12 +130,24 @@ pub(crate) fn take(
         id.get().copied()
     });
     need.frame = if whole { wanted } else { None };
+    // Break only a tie between two interchangeable textures. Both have to pass
+    // `holds` below. Taking a different shape can force a later allocation.
+    let reserved = match cache.kept.as_slice() {
+        [a, b] if large && (a.0.w, a.0.h) == (b.0.w, b.0.h) => last.and_then(Frame::get).copied(),
+        _ => None,
+    };
     if let Some(at) = cache
         .kept
         .iter()
         .enumerate()
         .filter(|(_, k)| k.0.holds(&need) && (large || k.0.frame == wanted))
-        .min_by_key(|(_, k)| (wanted.is_none() || k.0.frame != wanted, k.0.area()))
+        .min_by_key(|(_, k)| {
+            (
+                wanted.is_none() || k.0.frame != wanted,
+                k.0.area(),
+                reserved.is_some() && k.0.frame == reserved,
+            )
+        })
         .map(|(i, _)| i)
     {
         let Kept(mut shape, texture) = cache.kept.swap_remove(at);

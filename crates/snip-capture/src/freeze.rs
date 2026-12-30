@@ -206,6 +206,14 @@ impl CleanPicture {
 }
 
 impl FrozenMonitor {
+    /// Analysis reads can seed a match only when the picture is settled. A screenshot
+    /// with a visible pointer over the requested part cannot use that background.
+    fn read_frame(&self, part: Rect, clean: bool) -> Option<&staging::Frame> {
+        (!matches!(self.clean, Clean::Pending { .. })
+            && (clean || !self.cursor.as_ref().is_some_and(|c| c.drawn_in(part))))
+        .then_some(&self.staged_frame)
+    }
+
     fn clean_note(&self) -> CleanPicture {
         match self.clean {
             Clean::NotNeeded => CleanPicture::NotNeeded,
@@ -626,23 +634,28 @@ impl Frozen {
     ) -> Result<Vec<(Rect, Staged)>, CaptureError> {
         let gpu = self.gpu();
         let mut parts = Vec::new();
-        for m in &self.monitors {
+        for (index, m) in self.monitors.iter().enumerate() {
             let Some(part) = m.bounds.intersect(&bounds) else {
                 continue;
             };
             let area = pointer::area(part, m.bounds);
-            // Only a settled, pointer-free analysis read can seed a match.
-            // A visible pointer may be toggled later. Never supply its pixels
-            // from the analysis picture when a screenshot needs them.
-            let frame = (!matches!(m.clean, Clean::Pending { .. })
-                && (clean || !m.cursor.as_ref().is_some_and(|c| c.drawn_in(part))))
-            .then_some(&m.staged_frame);
+            // Among interchangeable spares, leave the last monitor its completed
+            // pixels if both reads would use a large texture anyway.
+            let last = match &self.monitors[index + 1..] {
+                [next] => next
+                    .bounds
+                    .intersect(&bounds)
+                    .filter(|r| staging::large_bgra(*r))
+                    .and_then(|r| next.read_frame(r, clean)),
+                _ => None,
+            };
             if let Some(staged) = gpu.stage_part(
                 &m.texture,
                 &area,
                 DXGI_FORMAT_B8G8R8A8_UNORM,
-                frame,
+                m.read_frame(part, clean),
                 clean && part == m.bounds,
+                last,
             )? {
                 // A match is already clean and can start at a nonzero offset.
                 if clean
@@ -2640,7 +2653,7 @@ impl Gpu<'_> {
         area: &D3D11_BOX,
         format: DXGI_FORMAT,
     ) -> Result<Option<Staged>, CaptureError> {
-        self.stage_part(src, area, format, None, false)
+        self.stage_part(src, area, format, None, false, None)
     }
 
     fn stage_part(
@@ -2650,6 +2663,7 @@ impl Gpu<'_> {
         format: DXGI_FORMAT,
         frame: Option<&staging::Frame>,
         whole: bool,
+        last: Option<&staging::Frame>,
     ) -> Result<Option<Staged>, CaptureError> {
         let w = area.right.saturating_sub(area.left);
         let h = area.bottom.saturating_sub(area.top);
@@ -2662,7 +2676,7 @@ impl Gpu<'_> {
         // a large part borrows a texture and uses its top-left corner.
         let need = staging::Shape::new(self.device, format, w, h);
         let bytes = row.saturating_mul(h as usize);
-        let borrowed = staging::take(need, frame, whole, bytes);
+        let borrowed = staging::take(need, frame, whole, bytes, last);
         let (staging, lease) = if let Some((shape, kept, same)) = borrowed {
             if same {
                 if area.right > shape.w || area.bottom > shape.h {
@@ -2940,14 +2954,110 @@ mod tests {
             hdr: false,
         }])
         .unwrap();
-        let mut picture = snip_geometry::Bitmap::new(bounds.size());
-        for (i, p) in picture.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            *p = [shade, (i % 251) as u8, 255 - shade, 255];
-        }
+        let picture = patterned_picture(bounds, shade);
         let mut frozen =
             Frozen::from_pictures(device, &layout, std::slice::from_ref(&picture)).unwrap();
         frozen.monitors[0].method = D;
         (frozen, picture)
+    }
+
+    fn patterned_picture(bounds: Rect, shade: u8) -> snip_geometry::Bitmap {
+        let mut picture = snip_geometry::Bitmap::new(bounds.size());
+        for (i, p) in picture.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *p = [shade, (i % 251) as u8, 255 - shade, 255];
+        }
+        picture
+    }
+
+    fn two_displays(
+        device: &ID3D11Device,
+        left: Rect,
+        right: Rect,
+    ) -> (Frozen, [snip_geometry::Bitmap; 2]) {
+        let monitors = [(1, left), (2, right)].map(|(id, bounds)| snip_geometry::Monitor {
+            id: MonitorId(id),
+            bounds,
+            scale_percent: 100,
+            hdr: false,
+        });
+        let layout = Layout::new(monitors.into()).unwrap();
+        let pictures = [patterned_picture(left, 21), patterned_picture(right, 190)];
+        (
+            Frozen::from_pictures(device, &layout, &pictures).unwrap(),
+            pictures,
+        )
+    }
+
+    fn check_rows(staged: &Staged, picture: &snip_geometry::Bitmap) {
+        let mapped = staged.map(true).unwrap().unwrap();
+        let row = picture.size.w as usize * 4;
+        assert_eq!(staged.row, row);
+        assert_eq!(staged.rows, picture.size.h as usize);
+        for (y, expected) in picture.bgra.chunks_exact(row).enumerate() {
+            let start = y * mapped.pitch();
+            assert!(
+                &mapped.data()[start..start + row] == expected,
+                "different row {y}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_first_display_leaves_the_second_its_completed_pixels() {
+        let _serial = crate::staging::tests::SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (device, _) = crate::staging::tests::software_device();
+        let left = rect(-640, 0, 0, 480);
+        let right = rect(0, 0, 640, 480);
+        let (frame, pictures) = two_displays(&device, left, right);
+        // Put back the completed right-hand analysis first, then a fitting spare.
+        let analysis = frame.stage_parts(right, true).unwrap();
+        let spare = frame.stage_parts(left, false).unwrap();
+        check_rows(&analysis[0].1, &pictures[1]);
+        drop(analysis);
+        check_rows(&spare[0].1, &pictures[0]);
+        drop(spare);
+        assert_eq!(staging::kept_on(&device), 2);
+
+        let both = frame.stage_parts(left.union(&right), false).unwrap();
+        check_rows(&both[0].1, &pictures[0]);
+        check_rows(&both[1].1, &pictures[1]);
+        assert_eq!(both[0].1.cached, None);
+        assert_eq!(both[1].1.cached, Some((0, 0)));
+        drop(both);
+        staging::release_of(&device);
+    }
+
+    #[test]
+    fn a_small_last_part_does_not_displace_another_completed_picture() {
+        let _serial = crate::staging::tests::SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (device, _) = crate::staging::tests::software_device();
+        let left = rect(-640, 0, 0, 480);
+        let right = rect(0, 0, 640, 480);
+        let (frame, pictures) = two_displays(&device, left, right);
+        let (other, earlier) = frame_at(&device, 72, left);
+        let right_read = frame.stage_parts(right, true).unwrap();
+        let other_read = other.stage_parts(left, true).unwrap();
+        check_rows(&right_read[0].1, &pictures[1]);
+        drop(right_read);
+        check_rows(&other_read[0].1, &earlier);
+        drop(other_read);
+        assert_eq!(staging::kept_on(&device), 2);
+
+        // A narrow strip uses its own small texture on a miss. Saving it at the
+        // expense of another whole monitor can cost much more on a later read.
+        let parts = frame.stage_parts(rect(-640, 0, 20, 480), false).unwrap();
+        check_rows(&parts[0].1, &pictures[0]);
+        check_rows(&parts[1].1, &pictures[1].crop(rect(0, 0, 20, 480)).unwrap());
+        drop(parts);
+        let again = other.stage_parts(left, false).unwrap();
+        assert_eq!(again[0].1.cached, Some((0, 0)));
+        check_rows(&again[0].1, &earlier);
+        drop(again);
+        staging::release_of(&device);
     }
 
     #[test]

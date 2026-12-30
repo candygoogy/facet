@@ -169,6 +169,32 @@ fn a_cached_background_serves_crops_that_do_not_need_the_shown_pointer() {
 }
 
 #[test]
+fn a_pointer_on_one_display_leaves_the_other_displays_analysis_ready() {
+    let _serial = crate::staging::tests::SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let left = rect(-640, -20, 0, 460);
+    let right = rect(0, -20, 640, 460);
+    let all = left.union(&right);
+    let mark = rect(-17, 7, -1, 23);
+    let mut f = frozen(&[left, right], &[picture(left, None), picture(right, None)]);
+    include(&mut f, cursor(mark));
+    luma(&f, all);
+    let parts = f.stage_parts(all, false).unwrap();
+    assert_eq!(parts[0].1.cached, None, "the pointer must be included");
+    assert_eq!(parts[1].1.cached, Some((0, 0)));
+    drop(parts);
+    for show in [true, false, true] {
+        f.show_pointer(show);
+        assert_eq!(
+            read_region(&f, &Region::Rect(all)).unwrap(),
+            picture(all, show.then_some(mark))
+        );
+    }
+    crate::staging::release_of(&f.device);
+}
+
+#[test]
 fn cached_edges_across_monitors_follow_their_own_pixels_and_exclude_pointer_changes() {
     let _serial = crate::staging::tests::SERIAL
         .lock()
