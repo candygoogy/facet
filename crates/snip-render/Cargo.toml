@@ -25,6 +25,7 @@ tracing.workspace = true
 workspace = true
 features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Direct3D",

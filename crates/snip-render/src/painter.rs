@@ -3103,7 +3103,8 @@ mod acrylic;
 mod caption;
 pub(crate) use caption::Caption;
 pub use caption::{
-    CaptionCaret, CaptionHit, CaptionMove, caption_fonts, caption_hit, caption_move, caption_size,
+    CaptionCaret, CaptionHit, CaptionMove, caption_caret, caption_fonts, caption_hit, caption_move,
+    caption_size,
 };
 mod glow;
 mod ink;

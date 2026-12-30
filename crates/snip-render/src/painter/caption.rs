@@ -77,9 +77,12 @@ pub(crate) struct Caption {
     runs: Vec<(DWRITE_TEXT_RANGE, LetterStyle)>,
 }
 
+mod locale;
+
 impl Caption {
     fn new(formats: &mut SharedFormats, t: &TextBox, width: f32) -> Result<Self, WinError> {
         let (layout, total_units) = formats.caption_layout(t, width)?;
+        locale::apply(&layout, &t.text)?;
         let mut runs = Vec::new();
         // SAFETY: all ranges count UTF-16 units of this layout's string. The
         // layout copies the font family, and never mutates the cached format.
@@ -211,6 +214,25 @@ impl Caption {
         }
         Some(PointF { x, y })
     }
+
+    fn caret_line(&self, t: &TextBox, pos: u32) -> Option<(PointF, PointF)> {
+        let hit = self.caret(pos, t.caret_trailing)?;
+        let em = t.em();
+        let a = PointF {
+            x: t.rect.left + hit.x,
+            y: t.rect.top + hit.y + 0.2 * em,
+        };
+        Some((a, PointF { y: a.y + em, ..a }))
+    }
+}
+
+/// Ends of the painted insertion point in picture pixels, for positioning IME UI.
+pub fn caption_caret(t: &TextBox) -> Option<(PointF, PointF)> {
+    let pos = units(t.text.get(..t.caret?)?);
+    let c = with_measuring(|cache| Caption::new(cache, t, t.rect.right - t.rect.left))?;
+    let (a, b) = c.caret_line(t, pos)?;
+    let rotate = |p| snip_draw::rotate_about(p, t.frame().centre(), t.angle);
+    Some((rotate(a), rotate(b)))
 }
 
 /// Natural size of a caption, wrapping at the available or manually set width.
@@ -538,15 +560,80 @@ impl Painter<'_> {
                 },
             );
         }
-        if let Some(hit) = c.caret(pos, t.caret_trailing) {
-            let a = PointF {
-                x: t.rect.left + hit.x,
-                y: t.rect.top + hit.y + 0.2 * em,
-            };
-            let b = PointF { y: a.y + em, ..a };
+        if let Some((a, b)) = c.caret_line(t, pos) {
             let stroke = t.handle_scale.max(1. / scale);
             self.line(a, b, stroke + 2. / scale, [0, 0, 0, 215]);
             self.line(a, b, stroke, [255; 4]);
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::{Backend, Renderer};
+    use snip_geometry::Size;
+
+    #[test]
+    fn ime_caption_fallback_matches_regional_reference_pixels() {
+        let renderer = Renderer::new(Backend::Software).unwrap();
+        let mut target = renderer.offscreen(Size { w: 600, h: 100 }).unwrap();
+        let mut paint = |text: &str, locale: Option<windows::core::PCWSTR>| {
+            let mut t = TextBox {
+                text: text.into(),
+                ..Default::default()
+            };
+            t.rect.right = 600.;
+            t.rect.bottom = 100.;
+            t.style.size = 50;
+            let mut p = target.begin().unwrap();
+            p.clear([0, 0, 0, 255]);
+            let c = p.make_caption(&t).unwrap();
+            if let Some(locale) = locale {
+                // SAFETY: literal locale and the full UTF-16 range of this layout.
+                unsafe {
+                    c.layout.SetLocaleName(
+                        locale,
+                        DWRITE_TEXT_RANGE {
+                            startPosition: 0,
+                            length: units(text),
+                        },
+                    )
+                }
+                .unwrap();
+            }
+            p.caption_with(&t, Some(&c));
+            p.finish().unwrap();
+            target.read_back().unwrap().bgra
+        };
+        let diff = |a: &[u8], b: &[u8]| {
+            a.as_chunks::<4>()
+                .0
+                .iter()
+                .zip(b.as_chunks::<4>().0)
+                .filter(|(a, b)| a != b)
+                .count()
+        };
+        let mut wrong = 0;
+        for (text, locale) in [
+            ("简体中文骨直令返海", w!("zh-CN")),
+            ("繁體中文骨直令返海", w!("zh-TW")),
+            ("かな骨直令返海", w!("en-us")),
+            ("한글骨直令返海", w!("en-us")),
+            ("caption", w!("en-us")),
+        ] {
+            let actual = paint(text, None);
+            let expected = paint(text, Some(locale));
+            let japanese = paint(text, Some(w!("ja-JP")));
+            eprintln!(
+                "{text}: vs target {}, vs Japanese {}, between {}",
+                diff(&actual, &expected),
+                diff(&actual, &japanese),
+                diff(&expected, &japanese)
+            );
+            wrong += diff(&actual, &expected);
+        }
+        assert_eq!(wrong, 0);
     }
 }

@@ -6,6 +6,55 @@ use crate::uia::{Act, Group, Key};
 use windows::Win32::UI::Accessibility::UiaRootObjectId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_RETURN, VK_TAB, VK_UP};
 
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::WM_IME_STARTCOMPOSITION;
+
+    #[test]
+    fn ime_access_letter_reaches_the_capture_bar() {
+        let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+        show_grey(&mut overlay, &layout, Mode::Rectangle, false);
+        settle_frames(&mut overlay);
+        alt_tap(&overlay);
+        // An open IME gets the letter first and delivers VK_PROCESSKEY instead.
+        let hwnd = overlay.state.borrow().windows[0].hwnd;
+        let associated = crate::ime::simulate_focus(hwnd, false);
+        key(
+            &overlay,
+            if associated { 0xe5 } else { b'A'.into() },
+            NO_MODS,
+        );
+        assert!(
+            overlay
+                .state
+                .borrow()
+                .session
+                .as_ref()
+                .unwrap()
+                .bar
+                .menu_open()
+        );
+    }
+
+    #[test]
+    fn ime_start_prevents_escape_or_enter_from_finishing_a_label() {
+        for vk in [VK_ESCAPE.0, VK_RETURN.0] {
+            let (mut overlay, _) = overlay_with_the_pen();
+            let button = toolbar_button(&overlay, ControlId::AddText);
+            click_at(&mut overlay, button);
+            click_at(&mut overlay, at(740, 550));
+            let mut s = overlay.state.borrow_mut();
+            let hwnd = s.windows[0].hwnd;
+            assert!(s.session.as_ref().unwrap().markup.editing_label());
+            assert!(crate::ime::simulate_focus(hwnd, true));
+            s.handle_message(hwnd, WM_IME_STARTCOMPOSITION, WPARAM(0), LPARAM(0));
+            crate::ime::leave(hwnd);
+            s.on_key(vk, NO_MODS);
+            assert!(s.session.as_ref().unwrap().markup.editing_label());
+        }
+    }
+}
+
 fn redact_mail(o: &mut Overlay) {
     let job = scan(o);
     answer(o, &job, mail_words());

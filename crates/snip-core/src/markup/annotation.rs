@@ -13,6 +13,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT,
 };
 
+mod composition;
 mod context;
 mod guides;
 mod history;
@@ -40,6 +41,7 @@ pub(super) struct Draft {
     cursor: CaptionCaret,
     mark: usize,
     high: Option<u16>,
+    before_ime: Option<Box<history::State>>,
     /// Cut only this draft's current selection after the clipboard accepts it.
     cut_on_copy: bool,
     drag: Option<Drag>,
@@ -483,6 +485,7 @@ impl Markup {
             cursor,
             mark: cursor.offset,
             high: None,
+            before_ime: None,
             cut_on_copy: false,
             last_click: (id.is_some() && !shift).then(|| Click::first(p, Instant::now())),
             drag,
@@ -833,6 +836,27 @@ impl Markup {
         shift: bool,
         alt: bool,
     ) -> Option<Effect> {
+        if self.composing() {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{
+                VK_CONTROL, VK_MENU, VK_PROCESSKEY, VK_SHIFT,
+            };
+            if [VK_PROCESSKEY.0, VK_CONTROL.0, VK_MENU.0, VK_SHIFT.0].contains(&vk) {
+                return Some(Effect::None);
+            }
+            // TranslateMessage has already offered the key to the IME. If it
+            // passed Escape or Enter through, only finish this composition.
+            if vk == VK_ESCAPE.0 {
+                return Some(self.compose("", "", 0));
+            }
+            if vk == VK_RETURN.0 {
+                self.keep_composition();
+                return Some(Effect::None);
+            }
+            if !ctrl && !alt {
+                return Some(Effect::None);
+            }
+            self.keep_composition();
+        }
         self.clear_font_preview();
         // AltGr comes through as Ctrl+Alt. A field accepts translated input
         // even before there is a caption, so never forward it as a shortcut.

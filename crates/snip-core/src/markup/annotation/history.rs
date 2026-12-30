@@ -34,6 +34,14 @@ impl State {
     fn bytes(&self) -> usize {
         self.label.text.len() + std::mem::size_of_val(self.label.changes.as_slice())
     }
+
+    pub(super) fn restore(self, d: &mut Draft, style: &mut LetterStyle) {
+        d.label = self.label;
+        d.anchor = self.anchor;
+        d.cursor = self.cursor;
+        d.mark = self.mark;
+        *style = self.style;
+    }
 }
 
 #[derive(Clone, Debug, Default)]

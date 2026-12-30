@@ -2442,6 +2442,9 @@ impl Drop for Editor {
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let Some(lp) = crate::ime::focus(hwnd, msg, wp, lp) else {
+        return LRESULT(0);
+    };
     // SAFETY: GWLP_USERDATA is 0 or the pointer `Editor` stored: its `RefCell<State>`,
     // which outlives the window (the pointer is cleared before the window is destroyed and
     // before the state is freed). All of this runs on the thread that owns both.
@@ -2474,14 +2477,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             if let Ok(mut state) = cell.try_borrow_mut() {
                 state.dpi_changed();
+                crate::ime::sync(hwnd, &state.markup, msg, wp, || state.view());
             }
             return LRESULT(0);
         }
         if let Some(cell) = ptr.as_ref()
             && let Ok(mut state) = cell.try_borrow_mut()
-            && let Some(result) = state.handle(msg, wp, lp)
         {
-            return result;
+            let result = state.handle(msg, wp, lp);
+            crate::ime::sync(hwnd, &state.markup, msg, wp, || state.view());
+            if let Some(result) = result {
+                return result;
+            }
         }
         DefWindowProcW(hwnd, msg, wp, lp)
     }
@@ -2855,6 +2862,9 @@ impl State {
             return result;
         }
         let result = match msg {
+            _ if crate::ime::message(self.hwnd, &mut self.markup, msg, wp, lp).is_some() => {
+                Some(LRESULT(0))
+            }
             WM_GETOBJECT => return self.automation_object(wp, lp),
             crate::uia::WM_UIA_ACT => {
                 self.automation_act(wp.0, lp.0 as i32);
@@ -11981,6 +11991,37 @@ mod tests {
     fn press_key(e: &Editor, vk: u16) {
         hold_keys_for_tests(&[]);
         send(e, WM_KEYDOWN, usize::from(vk), Point { x: 0, y: 0 });
+    }
+
+    #[test]
+    fn ime_editor_cancellation_restores_the_caption_selection_without_an_undo_step() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
+        };
+        let e = held_auto_copying();
+        click(&e, ControlId::AddText);
+        write_at(&e, over(&e, 120.0, 100.0), "old");
+        press_with(&e, VIRTUAL_KEY(0x41), &[VK_CONTROL], false, false);
+        let mut s = e.state.borrow_mut();
+        assert!(crate::ime::simulate_focus(s.hwnd, true));
+        for _ in 0..2 {
+            assert_eq!(
+                s.handle(WM_IME_STARTCOMPOSITION, WPARAM(0), LPARAM(0)),
+                Some(LRESULT(0))
+            );
+        }
+        s.markup.compose("", "가", 1);
+        assert_eq!(
+            s.handle(WM_IME_ENDCOMPOSITION, WPARAM(0), LPARAM(0)),
+            Some(LRESULT(0))
+        );
+        crate::ime::leave(s.hwnd);
+        s.markup.label_char(b'X'.into());
+        s.markup.label_key(0x5a, true, false, false);
+        s.markup.finish_label(true);
+        assert!(
+            matches!(s.markup.doc.objects().next(), Some((_, snip_draw::Object::Text(t))) if t.text == "old")
+        );
     }
 
     #[test]

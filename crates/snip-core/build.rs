@@ -17,10 +17,12 @@ use std::path::Path;
 /// command to the running Core (`ms-screenclip:`, `facet.exe capture`, the Start menu) never
 /// calls: Direct3D, DXGI, Direct2D, DirectComposition, DirectWrite, DWM, the shell, the
 /// session notices and MMCSS. Core's own start calls each of those (the overlay's warm-up,
-/// the tray, `WTSRegisterSessionNotification`), so no key press pays for a load.
+/// the tray, `WTSRegisterSessionNotification`). IMM32 is only needed with a CJK
+/// input layout, at focus time before the window takes any keys.
 const DELAY_LOAD: &[&str] = &[
     "uiautomationcore.dll",
     "winmm.dll",
+    "imm32.dll",
     "d3d11.dll",
     "dxgi.dll",
     "d2d1.dll",
