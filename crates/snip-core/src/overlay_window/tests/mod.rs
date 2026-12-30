@@ -35,6 +35,7 @@ mod narrator;
 mod nudge;
 mod picker;
 mod present;
+mod readme_stills;
 mod record;
 mod redact;
 mod scan;
