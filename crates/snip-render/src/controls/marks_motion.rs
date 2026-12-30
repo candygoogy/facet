@@ -84,12 +84,12 @@ impl Reach {
     }
 }
 
-/// Four edges of a rectangle, each on its own critically damped spring of natural frequency
-/// `ω` ([`table::SPRING_PER_S`]), worked out in closed form at any moment: the same path at
-/// 60, 144 or 240 frames a second. On a new target each edge gets a push towards it of
-/// `ω × distance ÷ 2`, added to the speed it has, so a turn in flight keeps its speed; its
-/// speed towards the target is then capped at `ω × distance`, so it never passes the target.
-/// Each edge aims [`LAND_PX`] past its target and stops on it, so it lands at a steady pace.
+/// Four edges on separate springs, worked out in closed form at any moment
+/// for the same path at 60, 144 or 240 frames a second. The ordinary spring
+/// is critically damped at `ω` ([`table::SPRING_PER_S`]). A new target adds
+/// `ω × distance ÷ 2` to the speed towards it, capped at `ω × distance`.
+/// A peer already passing that speed on the way to a nearer target brakes
+/// instead. Each edge aims [`LAND_PX`] past its target and stops on it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Spring {
     omega: f32,
@@ -188,8 +188,16 @@ impl Spring {
             let d = aim - x;
             let w = self.rate(i);
             let most = w * d.abs();
-            v += KICK * w * (d + remaining[i % 2].copysign(d));
-            v = if d >= 0.0 { v.min(most) } else { v.max(-most) };
+            if cap > 0. && v.abs() > most && (self.to[i] - to[i]) * d > 0. {
+                // A nearer peer is still ahead, but we're already going fast
+                // enough. Keep up to three times the usual speed without a
+                // new push. Ease that allowance away over the last cap of travel.
+                let limit = most * (1. + 2. * (d.abs() / cap).min(1.));
+                v = v.abs().min(limit).copysign(v);
+            } else {
+                v += KICK * w * (d + remaining[i % 2].copysign(d));
+                v = if d >= 0.0 { v.min(most) } else { v.max(-most) };
+            }
             self.from[i] = x;
             self.speed[i] = v;
             self.aim[i] = aim;
@@ -295,8 +303,17 @@ impl Spring {
         let (to, aim) = (self.to[i], self.aim[i]);
         let c1 = self.from[i] - aim;
         let c2 = self.speed[i] + w * c1;
-        let x = aim + (c1 + c2 * t) * e;
-        let v = (c2 - w * (c1 + c2 * t)) * e;
+        let (x, v) = if c1 * c2 < 0. {
+            // With excess incoming speed the ordinary solution would pass
+            // the aim. Lose the excess in proportion to the distance left.
+            // At t = 0 the derivative is the incoming speed. Near the aim
+            // it tends to the usual ω times the remaining distance.
+            let extra = -c2 / (w * c1);
+            let left = e / (1. + extra * (1. - e));
+            (aim + c1 * left, -w * c1 * left * (1. + extra * left))
+        } else {
+            (aim + (c1 + c2 * t) * e, (c2 - w * (c1 + c2 * t)) * e)
+        };
         // It nears its aim without passing it, so it reaches its target once and stops there,
         // from half a pixel before: where it is drawn on whole pixels already.
         if aim != to && (x - to) * (aim - to).signum() >= -SEATED_PX {
@@ -1593,6 +1610,53 @@ mod tests {
         let plain = crossing(false);
         let peer = crossing(true);
         assert!(peer <= plain + 10, "peer {peer} ms, plain {plain} ms");
+    }
+
+    #[test]
+    fn braking_onto_a_nearer_peer_keeps_up_and_lands_softly() {
+        let start = Instant::now();
+        for (size, far, near, ms) in [(440., 5., 3., 30), (1280., 5., 2., 18), (208., 2., 1., 19)] {
+            let at = |i: f32| r(i * size, 60., (i + 1.) * size - 4., 112.);
+            let turn = start + Duration::from_millis(ms);
+            let goal = at(near);
+            let remaining = |line: RectF| {
+                (line.left - goal.left)
+                    .abs()
+                    .max((line.right - goal.right).abs())
+            };
+            let mut plain = Spring::new(table::SPRING_PER_S, at(0.), start);
+            plain.retarget(at(far), start);
+            plain.retarget(goal, turn);
+            let mut peer = Spring::new(table::SPRING_PER_S, at(0.), start);
+            peer.retarget_peer(at(far), 100, start);
+            let before = peer.at(turn);
+            peer.retarget_peer(goal, 100, turn);
+            assert_eq!(peer.at(turn), before);
+
+            let crossing = |line: &Spring| {
+                let tolerance = 0.05 * remaining(line.at(turn));
+                (0..=2000)
+                    .find(|n| {
+                        remaining(line.at(turn + Duration::from_micros(n * 100))) <= tolerance
+                    })
+                    .unwrap()
+            };
+            let (old, new) = (crossing(&plain), crossing(&peer));
+            assert!(
+                new <= old + 100,
+                "{size} DIP, in tenths of a ms: {old} to {new}"
+            );
+
+            let end = (0..=2000)
+                .map(|n| turn + Duration::from_micros(n * 100))
+                .find(|&at| peer.seated(at))
+                .unwrap();
+            let last = peer.at(end - Duration::from_secs_f32(1. / 240.));
+            assert!(
+                remaining(last).round() <= 2.,
+                "{size} DIP, {last:?} to {goal:?}"
+            );
+        }
     }
 
     #[test]
