@@ -136,8 +136,9 @@ jobs:
           retention-days: 14
 
   # Tests that need a real desktop, a monitor or a sound device are `#[ignore]`d and don't run.
-  # Split snip-core (roughly half the test CPU time, with no workspace reverse dependents)
-  # from the rest of the workspace so both halves compile and run in parallel.
+  # Keep the entire workspace in both Cargo invocations. Splitting packages
+  # changes unified features and can silently remove tests in other crates.
+  # Partition only the discovered tests, using complementary nextest filters.
   test:
     name: tests (${{ matrix.suite }})
     needs: paths
@@ -149,9 +150,9 @@ jobs:
       matrix:
         include:
           - suite: core
-            args: -p snip-core
+            filter: 'package(=snip-core)'
           - suite: workspace
-            args: --workspace --exclude snip-core --features snip-capture/test-support
+            filter: 'not package(=snip-core)'
     env:
       # Use Rust's bundled linker for the test binaries only.
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
@@ -184,7 +185,9 @@ jobs:
 
       - name: cargo nextest
         shell: pwsh
-        run: cargo nextest run ${{ matrix.args }} --locked
+        env:
+          TEST_FILTER: ${{ matrix.filter }}
+        run: cargo nextest run --workspace --locked -E "$env:TEST_FILTER"
 
       - name: Upload the JUnit report
         if: ${{ !cancelled() }}
