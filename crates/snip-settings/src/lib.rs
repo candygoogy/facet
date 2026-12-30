@@ -3,6 +3,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod frame;
 #[allow(unsafe_code)]
 mod lock;
 mod paths;
