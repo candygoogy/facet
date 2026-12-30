@@ -2,7 +2,7 @@
 //! spread across the window under Windows' own title bar, and the canvas with the picture.
 //!
 //! The command row is [`crate::markup_toolbar`]'s editor bar (or the crop bar), its
-//! clusters moved apart: Undo and Redo at the left edge, the tools centred, Frame, Zoom, Save as,
+//! clusters moved apart: Undo and Redo at the left edge, the tools centred, Spotlight, Frame, Zoom, Save as,
 //! Copy and More at the right edge. It has no panel: the window's Mica shows through.
 
 use snip_draw::{BlurToolLook, ShapeKind, default_style};
@@ -54,7 +54,8 @@ enum Cluster {
 fn cluster_of(id: ControlId) -> Cluster {
     match id {
         ControlId::Undo | ControlId::Redo => Cluster::Left,
-        ControlId::Frame
+        ControlId::Spotlight
+        | ControlId::Frame
         | ControlId::FrameOptions
         | ControlId::Zoom
         | ControlId::SaveAs
@@ -86,7 +87,15 @@ pub fn command_row_min_width(bar: &Bar) -> i32 {
         .into_iter()
         .map(|(left, right)| right - left)
         .sum();
-    2 * edge + widths + 2 * m.divider_room()
+    // Let the existing narrow-row layout share the space taken by Spotlight
+    // across the row. Keep the same minimum window size as before.
+    let extra = bar
+        .controls
+        .iter()
+        .find(|c| c.id == ControlId::Spotlight)
+        .zip(bar.controls.iter().find(|c| c.id == ControlId::Frame))
+        .map_or(0, |(spot, frame)| frame.rect.left - spot.rect.left);
+    2 * edge + widths + 2 * m.divider_room() - extra
 }
 
 /// The lowest client area the command row of `bar` (laid out by [`command_row`]) needs so

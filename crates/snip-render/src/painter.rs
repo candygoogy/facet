@@ -3108,6 +3108,7 @@ pub use caption::{
 mod glow;
 mod ink;
 mod obscure;
+pub use obscure::SpotlightLayer;
 
 pub use acrylic::Backdrop;
 pub(crate) use acrylic::{Recipe, ShadowLayer, Under, clear_of_outline};

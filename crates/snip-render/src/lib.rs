@@ -111,7 +111,7 @@ pub use controls::{
 };
 pub use controls::{DialogContent, SwitchLook, content_dialog, paint_content_dialog};
 /// The bars' popup slide, for the video helper's record bar.
-pub use controls::{FrameItem, FramePanel, FrameSlider, TOOLBAR_SLIDE_DIP};
+pub use controls::{FrameItem, FramePanel, FrameSlider, SpotItem, SpotPanel, TOOLBAR_SLIDE_DIP};
 pub use controls::{
     GAME_HUD_BADGE_DIP, GAME_HUD_INSET_DIP, GAME_HUD_LIVE_OPACITY, GAME_HUD_PILL_HEIGHT_DIP,
     GameHudClock, GameHudFrame, GameHudMetrics, GameHudOutcome, GameHudPhase, measure_game_hud,
@@ -157,7 +157,9 @@ pub use overlay::{
     selection_snap_pieces, selection_snap_template, size_label_at, underlay_changed_parts,
     underlay_footprint, warm_marks, warm_up,
 };
-pub use painter::{Backdrop, Dashes, ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT};
+pub use painter::{
+    Backdrop, Dashes, ICON_FONT, Painter, SpotlightLayer, TextAlign, TextStyle, UI_FONT,
+};
 pub use painter::{
     CaptionCaret, CaptionHit, CaptionMove, caption_fonts, caption_hit, caption_move, caption_size,
 };

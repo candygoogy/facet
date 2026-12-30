@@ -78,6 +78,7 @@ fn editor_toolbar_order() {
             Blur,
             Crop,
             ColorPick,
+            Spotlight,
             Frame,
             FrameOptions,
             Zoom,

@@ -227,6 +227,7 @@ impl State {
             self.commit_result(
                 result,
                 super::CaptureSource {
+                    parts: session.captured_parts.take(),
                     frozen,
                     read,
                     attempt: Some(session.zone_log.attempt),
@@ -469,6 +470,7 @@ impl State {
                 .as_ref()
                 .and_then(|src| src.report(trigger, now))
         };
+        session.captured_parts = result.and_then(|out| self.capture_parts(&session, out));
         self.end_zones(&mut session);
         // The wheel goes back to the program in front at once, not after the fade.
         session.wheel_sink = None;

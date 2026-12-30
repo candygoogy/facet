@@ -68,7 +68,8 @@ pub use extractor::{SCAN_GLOW_DELAY, glow_reach_px, paint_extractor_glow, scan_g
 pub(crate) use flyout::paint_flyout_in;
 pub use flyout::{
     Behind, Flyout, FlyoutKind, FormatAction, FormatBar, FormatMenu, FrameItem, FramePanel,
-    FrameSlider, ZOOM_SLIDER_END, flyout, flyout_offset, paint_flyout, paint_flyout_with,
+    FrameSlider, SpotItem, SpotPanel, ZOOM_SLIDER_END, flyout, flyout_offset, paint_flyout,
+    paint_flyout_with,
 };
 pub use game_hud::{
     GAME_HUD_BADGE_DIP, GAME_HUD_INSET_DIP, GAME_HUD_LIVE_OPACITY, GAME_HUD_PILL_HEIGHT_DIP,
@@ -225,6 +226,10 @@ pub enum ControlId {
     FrameOptions,
     /// An editor frame option.
     FrameItem(FrameItem),
+    /// Select parts to keep bright.
+    Spotlight,
+    /// An editor Spotlight control.
+    SpotItem(SpotItem),
     /// Zoom in.
     ZoomIn,
     /// Zoom out.

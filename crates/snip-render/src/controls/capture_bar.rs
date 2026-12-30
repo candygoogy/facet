@@ -164,6 +164,8 @@ fn face(id: ControlId) -> (&'static str, char) {
         // `OcrQuickRedactLabel`; Hide (an eye struck through).
         ControlId::QuickRedact => ("Quick redact", '\u{ED1A}'),
         // `OcrQuickRedactOptionsText`; ChevronDown.
+        ControlId::Spotlight => ("Spotlight", ' '),
+        ControlId::SpotItem(item) => (item.label(), ' '),
         ControlId::Frame => ("Frame", ' '),
         ControlId::FrameOptions => ("Frame options", CHEVRON),
         ControlId::FrameItem(item) => (item.label(), ' '),

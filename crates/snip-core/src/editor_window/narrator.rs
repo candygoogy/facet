@@ -59,7 +59,7 @@ impl State {
             return;
         };
         let act = Act::of(action);
-        if let ControlId::FrameItem(item) = id {
+        if matches!(id, ControlId::FrameItem(_) | ControlId::SpotItem(_)) {
             let Some(f) = &self.markup.flyout else { return };
             let Some(c) = f
                 .controls
@@ -68,14 +68,13 @@ impl State {
             else {
                 return;
             };
-            self.row_focus = Some(ControlId::FrameOptions);
+            self.row_focus = Some(crate::markup::flyout_owner(f.kind));
             self.flyout_focus = Some(id);
-            if let snip_render::FrameItem::Slider(key) = item {
-                if let Some(s) = f.slider_for(id)
-                    && let Some(n) = action.checked_sub(uia::SET_RANGE)
-                    && n <= s.max as usize
+            if let Some(s) = f.slider_for(id) {
+                if let Some(n) = action.checked_sub(uia::SET_RANGE)
+                    && (s.min as usize..=s.max as usize).contains(&n)
                 {
-                    self.frame_value(key, n as u8);
+                    self.panel_value(id, n as u8);
                 }
             } else if act == Some(Act::Press) {
                 let r = c.rect;
@@ -164,7 +163,7 @@ mod tests {
         tree.editor(&bar, Some(&fly), Some(id), Point { x: -1680, y: 24 });
         let find = |id| tree.find(Key::Control(Group::Toolbar, id)).unwrap();
         let slider = &tree.elements[find(id)];
-        assert_eq!(slider.role, Role::Slider(17, 100));
+        assert_eq!(slider.role, Role::Slider(17, 100, 0));
         assert_eq!(slider.parent, Some(find(owner)));
         assert_eq!(tree.focus, Some(find(id)));
         assert_eq!(tree.elements[find(owner)].expanded, Some(true));
@@ -179,5 +178,69 @@ mod tests {
                 .rect
                 .translate(-1680, 24)
         );
+    }
+
+    #[test]
+    fn spotlight_both_ranges_and_clear_are_children_of_the_tool() {
+        use snip_render::{SpotItem, SpotPanel};
+        let bar = snip_render::markup_toolbar(
+            ToolbarKind::Editor,
+            150,
+            Tool::Select,
+            &default_style(),
+            true,
+            false,
+            TextTools::Off,
+            RecordAction::Hidden,
+        );
+        let anchor = bar
+            .controls
+            .iter()
+            .find(|c| c.id == ControlId::Spotlight)
+            .unwrap()
+            .rect;
+        let panel = SpotPanel {
+            label: "Area",
+            size: Size { w: 100, h: 50 },
+            count: 1,
+            parts: false,
+            steps: [false; 2],
+            dim: 60,
+            blur: 0,
+        };
+        let fly = snip_render::flyout(
+            FlyoutKind::Spotlight(panel),
+            anchor,
+            Rect {
+                left: 0,
+                top: 0,
+                right: 1620,
+                bottom: 900,
+            },
+            150,
+            &default_style(),
+        );
+        let mut tree = uia::tree(&uia::Inputs {
+            bar: None,
+            toolbar: Some(&bar),
+            focus: None,
+            video: false,
+            window: None,
+        });
+        let key = |id| Key::Control(Group::Toolbar, ControlId::SpotItem(id));
+        tree.editor(
+            &bar,
+            Some(&fly),
+            Some(ControlId::SpotItem(SpotItem::Dim)),
+            Point::default(),
+        );
+        let dim = tree.find(key(SpotItem::Dim)).unwrap();
+        assert_eq!(tree.focus, Some(dim));
+        assert_eq!(tree.elements[dim].role, Role::Slider(60, 90, 20));
+        assert_eq!(
+            tree.elements[tree.find(key(SpotItem::Blur)).unwrap()].role,
+            Role::Slider(0, 100, 0)
+        );
+        assert!(tree.find(key(SpotItem::Clear)).is_some());
     }
 }

@@ -136,7 +136,7 @@ impl State {
     pub(super) fn place_frame_panel(&mut self) {
         let reserved = match self.markup.flyout.as_ref() {
             Some(f)
-                if matches!(f.kind, FlyoutKind::Frame(_))
+                if matches!(f.kind, FlyoutKind::Frame(_) | FlyoutKind::Spotlight(_))
                     && self.canvas().width() as i32 >= self.px(640.) =>
             {
                 self.canvas().right - f.rect.left + self.px(12.)

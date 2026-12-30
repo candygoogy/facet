@@ -63,6 +63,7 @@ pub struct Document {
     ordered_by_id: bool,
     crop: Option<Rect>,
     frame: Option<Arc<Frame>>,
+    spotlight: Option<Arc<crate::spotlight::Spotlight>>,
     next_id: u64,
     history: History,
 }
@@ -76,6 +77,7 @@ impl Document {
             ordered_by_id: true,
             crop: None,
             frame: None,
+            spotlight: None,
             next_id: 1,
             history: History::new(),
         }
@@ -89,7 +91,7 @@ impl Document {
     /// Saving keeps the marks editable. Conversely, erasing the last one may
     /// restore the source at a new revision. Check the visible edits themselves.
     pub fn picture_change(&self) -> PictureChange {
-        if self.frame.is_some() || !self.objects.is_empty() {
+        if self.frame.is_some() || self.spotlight.is_some() || !self.objects.is_empty() {
             PictureChange::Paint
         } else if self.crop.is_some() {
             PictureChange::Crop
@@ -108,6 +110,7 @@ impl Document {
             ordered_by_id: self.ordered_by_id,
             crop: self.crop,
             frame: self.frame.clone(),
+            spotlight: self.spotlight.clone(),
             next_id: self.next_id,
             history: History::new(),
         }
@@ -287,6 +290,34 @@ impl Document {
         self.crop
     }
 
+    /// Dimming is presentation only. It never obscures words for Scan text.
+    pub fn spotlight(&self) -> Option<&crate::spotlight::Spotlight> {
+        self.spotlight.as_deref()
+    }
+
+    /// The editor amends only within one continuous slider gesture.
+    pub fn set_spotlight(&mut self, next: crate::spotlight::Spotlight, amend: bool) -> bool {
+        if next.lights.len() > 3
+            || !(20..=90).contains(&next.dim)
+            || next.blur > 100
+            || next
+                .lights
+                .iter()
+                .any(|l| self.source(None).intersect(&l.rect) != Some(l.rect))
+        {
+            return false;
+        }
+        let next = (!next.lights.is_empty()).then_some(next);
+        if next.as_ref() == self.spotlight() {
+            return false;
+        }
+        let other = std::mem::replace(&mut self.spotlight, next.map(Arc::new));
+        if !amend || !self.history.amend_spotlight() {
+            self.history.push(Step::Spotlight(other));
+        }
+        true
+    }
+
     /// The frame for this revision, if enabled. A painting copy shares its
     /// immutable wallpaper even if the desktop changes later.
     pub fn frame(&self) -> Option<&Frame> {
@@ -456,6 +487,10 @@ impl Document {
                 for (_, s) in all {
                     changed(bounds(&s.object));
                 }
+            }
+            Step::Spotlight(other) => {
+                std::mem::swap(&mut self.spotlight, other);
+                changed(self.source(None).into());
             }
             Step::Frame { other, open } => {
                 std::mem::swap(&mut self.frame, other);

@@ -111,7 +111,7 @@ pub(crate) enum Role {
     /// The mode drop-down: a combo box that opens a menu.
     ComboBox,
     /// Adjustable value and upper bound in whole units, starting at zero.
-    Slider(u8, u8),
+    Slider(u8, u8, u8),
     /// A button that opens a menu or a flyout (More tools, Quick redact options).
     MenuButton,
     /// An item of the open drop-down's menu.
@@ -217,8 +217,10 @@ impl Tree {
     pub(crate) fn flyout(&mut self, f: &snip_render::Flyout, focus: Option<ControlId>) {
         use snip_draw::BlurToolLook;
         let owner = crate::markup::flyout_owner(f.kind);
-        if matches!(owner, ControlId::RedactOptions | ControlId::FrameOptions)
-            && let Some(i) = self.find(Key::Control(Group::Toolbar, owner))
+        if matches!(
+            owner,
+            ControlId::RedactOptions | ControlId::FrameOptions | ControlId::Spotlight
+        ) && let Some(i) = self.find(Key::Control(Group::Toolbar, owner))
         {
             self.elements[i].expanded = Some(true);
         }
@@ -262,14 +264,16 @@ impl Tree {
         }
         if let Some(f) = flyout {
             self.flyout(f, focus);
-            if matches!(f.kind, FlyoutKind::Frame(_))
-                && let Some(parent) =
-                    self.find(Key::Control(Group::Toolbar, ControlId::FrameOptions))
+            if matches!(f.kind, FlyoutKind::Frame(_) | FlyoutKind::Spotlight(_))
+                && let Some(parent) = self.find(Key::Control(
+                    Group::Toolbar,
+                    crate::markup::flyout_owner(f.kind),
+                ))
             {
                 for c in &f.controls {
                     let mut e = element(c, Group::Toolbar, parent, false, bar);
                     if let Some(s) = f.slider_for(c.id) {
-                        e.role = Role::Slider(s.value as u8, s.max as u8);
+                        e.role = Role::Slider(s.value as u8, s.max as u8, s.min as u8);
                     } else if let Some(on) = f.switch(c.id) {
                         e.role = Role::Toggle;
                         e.checked = Some(on);
@@ -392,9 +396,10 @@ fn role_of(c: &Control, group: Group, dropdown: bool) -> (Role, Option<bool>) {
     }
     match c.id {
         ControlId::ModeMenu => (Role::ComboBox, None),
-        ControlId::MoreTools | ControlId::FrameOptions | ControlId::RedactOptions => {
-            (Role::MenuButton, None)
-        }
+        ControlId::MoreTools
+        | ControlId::Spotlight
+        | ControlId::FrameOptions
+        | ControlId::RedactOptions => (Role::MenuButton, None),
         _ if dropdown => (Role::MenuButton, None),
         ControlId::QuickMarkup
         | ControlId::Frame
@@ -1145,9 +1150,9 @@ impl IInvokeProvider_Impl for Node_Impl {
 pub(crate) const SET_RANGE: usize = 0x100;
 
 impl Node_Impl {
-    fn range(&self) -> windows::core::Result<(u8, u8)> {
+    fn range(&self) -> windows::core::Result<(u8, u8, u8)> {
         match self.with(|m, i| m.tree.elements[i].role)? {
-            Role::Slider(v, max) => Ok((v, max)),
+            Role::Slider(v, max, min) => Ok((v, max, min)),
             _ => Err(gone()),
         }
     }
@@ -1155,7 +1160,8 @@ impl Node_Impl {
 
 impl IRangeValueProvider_Impl for Node_Impl {
     fn SetValue(&self, val: f64) -> windows::core::Result<()> {
-        if !(0.0..=f64::from(self.range()?.1)).contains(&val) {
+        let (_, max, min) = self.range()?;
+        if !(f64::from(min)..=f64::from(max)).contains(&val) {
             return Err(Error::from(windows::Win32::Foundation::E_INVALIDARG));
         }
         self.request(SET_RANGE + val.round() as usize)
@@ -1167,7 +1173,7 @@ impl IRangeValueProvider_Impl for Node_Impl {
         Ok(f64::from(self.range()?.1))
     }
     fn Minimum(&self) -> windows::core::Result<f64> {
-        Ok(0.)
+        Ok(f64::from(self.range()?.2))
     }
     fn LargeChange(&self) -> windows::core::Result<f64> {
         Ok(10.)

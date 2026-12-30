@@ -136,7 +136,7 @@ pub fn markup_toolbar_with_pin(
             text,
             vec![Crop],
             vec![ColorPick],
-            vec![Frame, FrameOptions],
+            vec![Spotlight, Frame, FrameOptions],
             vec![Zoom],
             vec![SaveAs, Copy, More],
         ],
@@ -170,7 +170,7 @@ pub fn crop_toolbar(scale_percent: u32) -> Bar {
         drawing_tools(),
         vec![Crop],
         vec![ColorPick],
-        vec![Frame, FrameOptions],
+        vec![Spotlight, Frame, FrameOptions],
         vec![Zoom],
         vec![CropApply, CropCancel],
     ];

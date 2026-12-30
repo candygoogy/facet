@@ -92,6 +92,14 @@ With words selected, Ctrl+C copies those words. Otherwise it copies the picture,
 
 Click the notification to open the capture in an editor window. It has the same tools, plus crop, zoom and a colour picker that copies a pixel's colour as HEX or RGB. While **Automatically copy changes** is on, each finished edit goes to the clipboard. To copy the cropped and marked-up picture as a PNG file, hold Shift while clicking **Copy**, press Ctrl+Shift+C or right-click the picture and choose **Copy as PNG file**. Later edits don't change that file. The "…" menu can save over the current file (when editing one), pin the picture, open your Screenshots folder and open Settings.
 
+### Spotlight and Frame
+
+Click **Spotlight**, then click a part of the picture to keep it bright. Scroll up for a larger part or down for a smaller one. You can also drag an area, even on a picture you open or paste.
+
+Hold Shift to add a light. A fourth replaces the oldest. Click the same part again to remove its light, or click **Clear** to remove them all. **Dim** and **Blur** change the rest of the picture. **Scan text** can still read dimmed words. Use a black box to hide private details.
+
+Click **Frame** to add or remove a frame. Open **Frame options** with the arrow beside it. Choose **Match**, **Gradient**, **Colour**, **Wallpaper** or **None** for a transparent border. Adjust **Space**, **Corners** and **Shadow**. If you choose **Wallpaper**, it goes with the picture when you copy, save or share it.
+
 ### Open a picture
 
 Open Facet from the Start menu. In its main window you can:

@@ -196,15 +196,22 @@ impl Flyout {
     /// An independent track for each frame value, or the single slider of
     /// an ordinary flyout. Shared by mouse, keyboard, accessibility and paint.
     pub fn slider_for(&self, id: ControlId) -> Option<Slider> {
-        let (FlyoutKind::Frame(panel), ControlId::FrameItem(FrameItem::Slider(key))) =
-            (self.kind, id)
-        else {
-            return self.slider.filter(|_| self.slider_id() == id);
+        let (value, min, max) = match (self.kind, id) {
+            (FlyoutKind::Frame(panel), ControlId::FrameItem(FrameItem::Slider(key))) => {
+                let (v, max) = panel.slider(key);
+                (v, 0u8, max)
+            }
+            (FlyoutKind::Spotlight(panel), ControlId::SpotItem(SpotItem::Dim)) => {
+                (panel.dim, 20, 90)
+            }
+            (FlyoutKind::Spotlight(panel), ControlId::SpotItem(SpotItem::Blur)) => {
+                (panel.blur, 0, 100)
+            }
+            _ => return self.slider.filter(|_| self.slider_id() == id),
         };
         let r = self.controls.iter().find(|c| c.id == id)?.rect;
         let px = |d| dip_to_px(d, self.scale_percent);
         let cy = (r.top + r.bottom) / 2;
-        let (value, max) = panel.slider(key);
         let track = Rect {
             left: r.left + px(68.),
             right: r.right - px(40.),
@@ -214,7 +221,7 @@ impl Flyout {
         Some(Slider::new(
             track,
             px(THUMB),
-            0.,
+            f32::from(min),
             f32::from(max),
             f32::from(value),
         ))
@@ -222,8 +229,29 @@ impl Flyout {
 }
 
 impl FlyoutPainting<'_> {
-    pub(super) fn frame_panel(&self, p: &mut Painter<'_>, panel: FramePanel) {
+    pub(super) fn paint_value_row(&self, p: &mut Painter<'_>, c: &Control) {
         let scale = self.f.scale_percent;
+        let t = theme(self.dark);
+        let r = RectF::from(c.rect);
+        let Some(s) = self.f.slider_for(c.id) else {
+            return;
+        };
+        let body = self.text(14., 400, TextAlign::Start);
+        p.text(c.tooltip, r, &body, t.icon);
+        p.text_tabular(
+            &(s.value as u8).to_string(),
+            r,
+            &TextStyle {
+                align: TextAlign::End,
+                ..body
+            },
+            t.icon_secondary,
+        );
+        let parts = slider_parts(&s, thumb_centre_px(thumb_centre_dip(c.state), scale));
+        paint_slider(p, &parts, self.accent, self.dark, scale);
+    }
+
+    pub(super) fn frame_panel(&self, p: &mut Painter<'_>, panel: FramePanel) {
         let controls = &self.f.controls;
         if let Some(toggle) = controls.first() {
             self.switch_row(p, toggle, panel.on);
@@ -238,8 +266,8 @@ impl FlyoutPainting<'_> {
                 ghost.kind = FlyoutKind::Frame(old);
                 ghost.controls.clear();
                 let mut available = self.f.rect;
-                available.bottom += dip_to_px(64., scale);
-                available.right += dip_to_px(16., scale);
+                available.bottom += dip_to_px(64., self.f.scale_percent);
+                available.right += dip_to_px(16., self.f.scale_percent);
                 old.layout(&mut ghost, available);
                 let ghost = ghost.translate(self.f.rect.left, self.f.rect.top);
                 let previous = FlyoutPainting {
@@ -266,7 +294,6 @@ impl FlyoutPainting<'_> {
     fn frame_options(&self, p: &mut Painter<'_>, panel: FramePanel, choices: bool) {
         use FrameItem::*;
         let t = theme(self.dark);
-        let scale = self.f.scale_percent;
         let controls = &self.f.controls;
         let radius = self.px(4.);
         let label = self.text(13., 400, TextAlign::Center);
@@ -338,24 +365,7 @@ impl FlyoutPainting<'_> {
                     };
                     p.text(c.tooltip, r, &label, self.on_fill(c, ink));
                 }
-                Slider(_) => {
-                    let Some(s) = self.f.slider_for(c.id) else {
-                        continue;
-                    };
-                    let body = self.text(14., 400, TextAlign::Start);
-                    p.text(c.tooltip, r, &body, t.icon);
-                    p.text_tabular(
-                        &(s.value as u8).to_string(),
-                        r,
-                        &TextStyle {
-                            align: TextAlign::End,
-                            ..body
-                        },
-                        t.icon_secondary,
-                    );
-                    let parts = slider_parts(&s, thumb_centre_px(thumb_centre_dip(c.state), scale));
-                    paint_slider(p, &parts, self.accent, self.dark, scale);
-                }
+                Slider(_) => self.paint_value_row(p, c),
                 Swatch(i) => self.frame_swatch(p, c, panel, i),
                 Reset => {
                     p.fill_round_rect(r, radius, self.fill(c));
