@@ -2489,7 +2489,6 @@ fn freeze_window<T>(
 enum Show {
     Toast,
     Card,
-    QuitClip,
     NotifyFailure(u64),
     Failure(u64),
     SaveWarning(u64, Rect),
@@ -3227,11 +3226,6 @@ pub struct App {
     /// The next number of a recording's notice: a sequence of its own, so a clip never
     /// makes the last capture's notice older than the latest ([`CLIP_IDS`]).
     next_clip: u64,
-    /// The old helper kept this clip on Quit. Acknowledge it only
-    /// after a real card has appeared in an unlocked session.
-    quit_clip: Option<crate::record_flow::QuitClip>,
-    /// The one recovery card, including a click queued as the card goes.
-    offered_clip: Option<(u64, String)>,
     /// The newest one's that was told of.
     newest_clip: u64,
     captures_started: u64,
@@ -3619,8 +3613,6 @@ impl App {
             last: None,
             next_capture: 1,
             next_clip: CLIP_IDS,
-            quit_clip: None,
-            offered_clip: None,
             newest_clip: 0,
             captures_started: 0,
             last_ignored_trigger: None,
@@ -3762,12 +3754,6 @@ impl App {
             None => {}
         }
         // After the notices above: a lock from here on stops the recording found.
-        if app.overlay.is_some() {
-            let handle = app.handle();
-            app.recorder.on_quit_clip = Some(Box::new(move |clip| {
-                handle.post(move |app| app.quit_clip = Some(clip));
-            }));
-        }
         app.recorder.ask();
         // A slow graphics warm-up is not a hung capture. Arm every mailbox clone
         // together before announcing that Core can take the first command.
@@ -4848,20 +4834,9 @@ impl App {
         if next.is_some() || busy || held {
             return next;
         }
-        self.next_recovery()
-            .or_else(|| {
-                (self.held.settings_not_saved && self.toast.is_none())
-                    .then_some(Show::SettingsNotSaved)
-            })
-            .or_else(|| {
-                (self.quit_clip.is_some()
-                    && !self.recorder.active()
-                    && self.unsaved_round.is_none()
-                    && self.clip_card.is_none()
-                    && !self.preview.as_ref().is_some_and(Preview::is_open)
-                    && !self.last.as_ref().is_some_and(|c| c.preview_open))
-                .then_some(Show::QuitClip)
-            })
+        self.next_recovery().or_else(|| {
+            (self.held.settings_not_saved && self.toast.is_none()).then_some(Show::SettingsNotSaved)
+        })
     }
 
     /// Shows the next window that waits, if it may show now; logs the capture's breakdown
@@ -4906,7 +4881,6 @@ impl App {
                 }
             }
             Some(Show::Card) => self.show_waiting_card(at, started),
-            Some(Show::QuitClip) => self.offer_quit_clip(),
             Some(Show::NotifyFailure(id)) => self.notify_failure(id),
             Some(Show::Failure(id)) => self.show_failure(id),
             Some(Show::SaveWarning(id, area)) => {
@@ -5994,7 +5968,6 @@ impl App {
                 ) {
                     self.waiting.recovery.pause(reason);
                     self.waiting.interrupt_warning();
-                    self.defer_quit_clip();
                 }
                 if self.waiting.recovery.card_open() {
                     self.preview = Preview::rest(self.take_preview());
@@ -6367,7 +6340,6 @@ impl App {
         }
         info!(?locked, "session");
         if locked == Some(true) {
-            self.defer_quit_clip();
             self.waiting.interrupt_warning();
         }
         if locked == Some(true) && self.waiting.recovery.card_open() {
@@ -6386,7 +6358,6 @@ impl App {
         }
         if self.held.settings_not_saved
             || self.waiting.card
-            || self.quit_clip.is_some()
             || !self.waiting.recovery.pending.is_empty()
         {
             self.show_waiting();
@@ -6598,7 +6569,14 @@ impl App {
                     if !preview_wanted(&note(warning), screenshots) {
                         continue;
                     }
-                    self.remember_clip(id, path.clone());
+                    self.clips.push_back((id, path.clone()));
+                    while self.clips.len() > crate::notify::KEPT {
+                        if let Some((gone, _)) = self.clips.pop_front()
+                            && let Some(n) = self.notifier.as_mut()
+                        {
+                            n.withdraw(gone);
+                        }
+                    }
                     // Auto-save off: the notice says the clip was copied, or that the copy
                     // failed; another warning in its place leaves that to the toast.
                     let told = match (copied, warning) {
@@ -6663,57 +6641,6 @@ impl App {
             mb.send(Event::Call(Box::new(move |app: &mut App| then(app, copy))));
         };
         (self.copy_file)(path, Box::new(done));
-    }
-
-    fn remember_clip(&mut self, id: u64, path: PathBuf) {
-        self.clips.push_back((id, path));
-        while self.clips.len() > crate::notify::KEPT {
-            if let Some((gone, _)) = self.clips.pop_front()
-                && let Some(n) = self.notifier.as_mut()
-            {
-                n.withdraw(gone);
-            }
-        }
-    }
-
-    /// A frame can still complete while Windows locks or turns the display
-    /// off. Take the acknowledgement back before letting the card go.
-    fn defer_quit_clip(&mut self) {
-        if let Some((id, _)) = &self.clip_card
-            && let Some(identity) = self.offer_identity(*id)
-            && let Some((_, path)) = self.clips.iter().find(|(i, _)| i == id)
-            && let Some(shown) = self.preview.as_ref().and_then(Preview::take_unseen)
-        {
-            self.quit_clip = Some((path.clone(), identity, shown));
-            self.preview = Preview::rest(self.take_preview());
-        }
-    }
-
-    /// The previous Core could neither review the clip nor copy it. Use
-    /// the corner card itself, even with error previews turned off. There
-    /// is no clipboard action until the user asks for one.
-    fn offer_quit_clip(&mut self) {
-        let Some((path, identity, shown)) = self.quit_clip.take() else {
-            return;
-        };
-        let id = self.next_clip;
-        self.next_clip += 1;
-        let notice = ClipNotice::Saved {
-            path: path.clone(),
-            thumbnail: None,
-            warning: Some(crate::record_flow::still_here()),
-        };
-        self.show_clip_card(id, notice, false);
-        if self
-            .clip_card
-            .as_ref()
-            .is_some_and(|(shown, _)| *shown == id)
-            && let Some(preview) = &self.preview
-        {
-            preview.when_visible(shown);
-            self.offered_clip = Some((id, identity));
-            self.remember_clip(id, path);
-        }
     }
 
     /// Hands a recording's notice to the notifier, with `[screenshots] notification =
@@ -6842,27 +6769,15 @@ impl App {
     /// mailbox; tests call it): Open plays the clip, Folder shows it in Explorer, Copy puts
     /// its file on the clipboard, as the notification's buttons do.
     pub fn on_clip_card(&mut self, id: u64, action: PreviewAction) {
-        let current = self
-            .clip_card
-            .as_ref()
-            .is_some_and(|(active, _)| *active == id);
-        if current
-            && matches!(
-                action,
-                PreviewAction::Open
-                    | PreviewAction::Copy
-                    | PreviewAction::Folder
-                    | PreviewAction::Share
-            )
-            && let Some(seen) = self.preview.as_ref().and_then(Preview::take_unseen)
-        {
-            let _ = seen.send(());
-        }
         if action == PreviewAction::Share {
             self.begin_card_share(id, true);
             return;
         }
-        if current {
+        if self
+            .clip_card
+            .as_ref()
+            .is_some_and(|(shown, _)| *shown == id)
+        {
             self.clip_card = None;
             // A click: the card plays its leave and lets its window go by itself.
             if !self.preview.as_ref().is_some_and(Preview::is_open) {
@@ -6878,13 +6793,6 @@ impl App {
             }
         };
         self.on_clip_click(id, click);
-    }
-
-    fn offer_identity(&self, id: u64) -> Option<String> {
-        self.offered_clip
-            .as_ref()
-            .filter(|(i, _)| *i == id)
-            .map(|(_, key)| key.clone())
     }
 
     /// A click on a recording's notification or card: the clip in the player, in Explorer,
@@ -6905,7 +6813,6 @@ impl App {
         // Even a metadata check can wait for an unreachable share. A late answer
         // must not reopen a forgotten clip or overwrite a more recent copy.
         let temporary = snip_ipc::is_temporary_clip(&path, &self.data_dir);
-        let expected = self.offer_identity(id);
         let folder = self.settings.recording.folder.clone();
         let sequence = (click == Click::CopyFile && self.overlay.is_some())
             .then(snip_output::clipboard_number);
@@ -6917,13 +6824,6 @@ impl App {
                     || snip_win::recordings_path(&folder)
                         .is_ok_and(|root| snip_ipc::clip_path_allowed(&path, &root));
                 let exists = allowed && path.is_file();
-                let held = expected.as_ref().filter(|_| exists).and_then(|key| {
-                    crate::record_flow::hold_offer(
-                        &path,
-                        key,
-                        matches!(click, Click::Clip | Click::Open),
-                    )
-                });
                 mb.send(Event::Call(Box::new(move |app| {
                     if !app.clips.iter().any(|(i, p)| *i == id && *p == path) {
                         return;
@@ -6934,10 +6834,8 @@ impl App {
                     } else if !exists {
                         info!(id, "notification: the clip is no longer there");
                         app.clip_problem(crate::record_flow::CLIP_GONE);
-                    } else if expected.is_some() && held.is_none() {
-                        app.clip_problem("Facet can’t verify that this is the same recording");
                     } else if sequence.is_none_or(|n| n == snip_output::clipboard_number()) {
-                        app.act_on_clip(id, click, &path, held);
+                        app.act_on_clip(id, click, &path);
                     }
                 })));
             });
@@ -6955,18 +6853,15 @@ impl App {
         }]);
     }
 
-    fn act_on_clip(&mut self, id: u64, click: Click, path: &Path, held: Option<std::fs::File>) {
+    fn act_on_clip(&mut self, id: u64, click: Click, path: &Path) {
         info!(id, ?click, "notification: a recording's button");
         match click {
             Click::Clip | Click::Open => {
-                let endings = self.recorder.open_clip(path, held);
+                let endings = self.recorder.open_clip(path);
                 self.show_endings(endings);
             }
             Click::Folder => (self.reveal)(path),
-            Click::CopyFile => self.copy_clip(path, move |app, copy| {
-                drop(held);
-                app.say_clip_copied(copy);
-            }),
+            Click::CopyFile => self.copy_clip(path, App::say_clip_copied),
             Click::SaveElsewhere => {}
         }
     }

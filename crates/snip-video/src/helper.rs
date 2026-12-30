@@ -26,7 +26,6 @@ use snip_media::{
 use snip_render::window::transient;
 use snip_render::{Backend, GameHudOutcome, RecordBarState, Renderer};
 use snip_settings::{GameHudMode, Settings};
-use snip_win::transfer_file::recording::{self, ClipFolder};
 use snip_win::{Launch as InstanceLaunch, single_instance};
 use tracing::{error, info, info_span, warn};
 use windows::Win32::Foundation::{FILETIME, HANDLE, LPARAM, WAIT_EVENT, WAIT_TIMEOUT, WPARAM};
@@ -320,8 +319,8 @@ impl Waker {
 
 /// What other threads tell the UI thread.
 enum Event {
-    /// The file, if any, stays at its name through the UI queue.
-    Request(Asked, Option<std::fs::File>),
+    /// A request from Core.
+    Request(Asked),
     /// The recorder of job `.0` is prepared (or could not be).
     Prepared(u64, Result<Armed, MediaError>),
     /// The recording of job `.0` stopped by itself.
@@ -380,23 +379,6 @@ pub struct Asked {
 }
 
 impl Asked {
-    /// Take over the hold on the pipe thread. Core can leave while the
-    /// request waits for the UI thread, before we can answer it.
-    fn queued(self, data: impl FnOnce() -> Option<PathBuf>) -> Result<Event, VideoReply> {
-        let held = if let VideoRequest::OpenClip { path } = &self.request
-            && data().is_some_and(|d| snip_ipc::is_temporary_clip(path, &d))
-        {
-            Some(
-                crate::clip_file::open_recording(path, true).map_err(|_| VideoReply::Refused {
-                    reason: "The recording is unavailable".into(),
-                })?,
-            )
-        } else {
-            None
-        };
-        Ok(Event::Request(self, held))
-    }
-
     /// A request sent at `sent` whose connection waits `wait` for the answer: it is acted
     /// on until [`REPLY_MARGIN`] before that.
     pub fn new(
@@ -610,11 +592,7 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
             };
             let (reply_tx, reply_rx) = mpsc::channel();
             let asked = Asked::new(req, reply_tx, Instant::now(), wait);
-            let event = match asked.queued(link::data_dir) {
-                Ok(event) => event,
-                Err(refused) => return refused,
-            };
-            if tx.send(event).is_err() {
+            if tx.send(Event::Request(asked)).is_err() {
                 return VideoReply::Refused {
                     reason: "The video helper is closing".into(),
                 };
@@ -890,9 +868,6 @@ struct App {
     renderer: Rc<Renderer>,
     /// The clip windows open; the helper stays while one is.
     clips: Vec<ClipWindow>,
-    /// Keep a temporary clip at the checked name until the player takes
-    /// over. The pipe reply alone only says the worker was started.
-    opening: Vec<std::fs::File>,
     /// The clip window of a recording the user stopped, made hidden at the Stop to take the
     /// foreground while it may ([`ClipWindow::open_ahead`]); it joins `clips` once the file
     /// is closed, and goes if the clip does not open for review after all.
@@ -944,8 +919,6 @@ struct App {
     /// A `Finish` came: the answer goes once the file is closed, then the helper exits
     /// (or stays for its clip windows).
     quitting: Quitting,
-    /// Hold the temporary job through remux and the decision to review it.
-    temporary: Option<Arc<ClipFolder>>,
     /// Exit at this time while idle.
     idle_exit: Option<Instant>,
     /// Ready to end since then, waiting for a trim to wind down.
@@ -987,7 +960,6 @@ impl App {
         App {
             renderer,
             clips: Vec::new(),
-            opening: Vec::new(),
             ahead: None,
             session: Session::new(),
             job: None,
@@ -1025,7 +997,6 @@ impl App {
             system_sound: false,
             mic: MicSwitch::new(false),
             quitting: Quitting::default(),
-            temporary: None,
             idle_exit: Some(Instant::now() + IDLE_EXIT),
             trims_wait: None,
             saves: 0,
@@ -1265,13 +1236,9 @@ impl App {
     fn drain(&mut self) {
         while let Ok(e) = self.rx.try_recv() {
             match e {
-                Event::Request(asked, held) => {
+                Event::Request(asked) => {
                     if let Some((r, reply)) = asked.live(Instant::now()) {
-                        let count = self.clips.len();
                         self.request(r, reply);
-                        if self.clips.len() > count {
-                            self.opening.extend(held);
-                        }
                     }
                 }
                 Event::Prepared(job, r) => {
@@ -1327,9 +1294,7 @@ impl App {
             && self.quitting.waiting()
         {
             // Clip windows stay open after Core has gone; the helper ends with the last.
-            self.quit = self
-                .quitting
-                .answer(!self.clips.is_empty(), self.session.state());
+            self.quit = self.quitting.answer(!self.clips.is_empty());
         }
     }
 
@@ -1599,23 +1564,6 @@ impl App {
                 reason: "The recording's file exists already".into(),
             };
         }
-        self.temporary = None;
-        if let Some(dir) = job.out_path.parent()
-            && dir.parent() == Some(snip_ipc::temporary_recordings_folder(&data).as_path())
-            && recording::job_name(dir)
-        {
-            let Ok(folder) = ClipFolder::claim(dir) else {
-                return VideoReply::Refused {
-                    reason: "The temporary folder is busy".into(),
-                };
-            };
-            if !matches!(folder.expires_from(), Ok(Some(_))) {
-                return VideoReply::Refused {
-                    reason: "The temporary folder is in use".into(),
-                };
-            }
-            self.temporary = Some(Arc::new(folder));
-        }
         if let Some(dir) = job.thumbnail_path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -1651,12 +1599,10 @@ impl App {
         // Stop both tracks before checking the foreground and creating the review window.
         // Quit has its own stop that skips the remux.
         if matches!(after, RecState::Finishing)
+            && !self.quitting.waiting()
             && let Rec::Running(r) = &self.rec
         {
-            publish_on_success(r, self.temporary.clone());
-            if !self.quitting.waiting() {
-                r.request_stop();
-            }
+            r.request_stop();
         }
         if self.session.will_review() && self.ahead.is_none() && !self.quitting.waiting() {
             if self.review_suppressed
@@ -1722,12 +1668,7 @@ impl App {
         // before facet-video's chrome is in place.
         let follow_up = self.enter(&before, &after);
         if !quiet || mic_of(&before) != mic_of(&after) {
-            let folder = self
-                .session
-                .is_over()
-                .then(|| self.temporary.take())
-                .flatten();
-            link::report(&after, folder, self.quitting.waiting());
+            link::report(&after);
         }
         if !quiet {
             info!(state = %state_name(&after), "state");
@@ -2162,10 +2103,9 @@ impl App {
             return Some(Cmd::Failed(StopReason::EncoderFailed));
         };
         let (tx, waker, id) = (self.tx.clone(), self.waker, self.job_id);
-        let kind = self.quitting.stop_kind();
         let stop = stop_worker(
             id,
-            kind,
+            self.quitting.stop_kind(),
             recorder,
             Recorder::stop,
             Recorder::stop_without_remux,
@@ -2326,11 +2266,6 @@ impl App {
             }
         }
         self.clips.retain(|c| !c.closed());
-        // A slow player can show its window before it has opened the
-        // file. The load worker stays counted until Player::open returns.
-        if !self.opening.is_empty() && crate::clip_window::temp_work_running() == 0 {
-            self.opening.clear();
-        }
         if open > 0 && self.clips.is_empty() && self.job.is_none() {
             // The last clip window closed and no recording was asked for: done.
             self.idle_exit = Some(now);
@@ -2700,9 +2635,6 @@ impl App {
     fn leave_now(&mut self) {
         if !matches!(self.rec, Rec::None) {
             warn!("leaving with a recorder: its file is finished as it is");
-            if let Rec::Running(recorder) = &self.rec {
-                publish_on_success(recorder, self.temporary.take());
-            }
             self.rec = Rec::None;
         }
         self.bar = None;
@@ -2716,20 +2648,8 @@ impl App {
         self.follow = None;
         self.ahead = None;
         self.clips.clear();
-        self.quitting.answer(false, self.session.state());
+        self.quitting.answer(false);
         info!(state = %state_name(self.session.state()), "facet-video ends");
-    }
-}
-
-/// Only a committed Stop reaches this point. A local Discard or a
-/// failed result cannot become recoverable, even if its file survives.
-fn publish_on_success(recorder: &Recorder, folder: Option<Arc<ClipFolder>>) {
-    if let Some(folder) = folder {
-        recorder.when_kept(move || {
-            if let Err(e) = folder.keep() {
-                warn!(kind = ?e.kind(), "record: cannot keep the temporary recording");
-            }
-        });
     }
 }
 
@@ -2806,22 +2726,11 @@ impl Quitting {
     /// Answers Core, if it waits. True when the helper leaves now: no clip window open
     /// (`clips_open` false). Staying for its clips, the helper is Core's again: should Core
     /// start and record through it, that stop finishes the file as usual.
-    fn answer(&mut self, clips_open: bool, state: &RecState) -> bool {
+    fn answer(&mut self, clips_open: bool) -> bool {
         let Some(reply) = self.reply.take() else {
             return false;
         };
-        // Core's event loop has stopped. A discard (even if deletion
-        // failed) or a review that beat Quit must reach it in this reply.
-        let answer = match state {
-            RecState::Discarded
-            | RecState::TooShort
-            | RecState::Failed { .. }
-            | RecState::Finished { opened: true, .. } => VideoReply::State {
-                state: state.clone(),
-            },
-            _ => VideoReply::Ok,
-        };
-        let _ = reply.send(answer);
+        let _ = reply.send(VideoReply::Ok);
         if clips_open {
             self.for_quit = false;
         }
@@ -2856,7 +2765,6 @@ fn state_name(s: &RecState) -> &'static str {
         RecState::Recording { .. } => "Recording",
         RecState::Paused { .. } => "Paused",
         RecState::Finishing => "Finishing",
-        RecState::Kept { .. } => "Kept",
         RecState::Finished { .. } => "Finished",
         RecState::TooShort => "TooShort",
         RecState::Discarded => "Discarded",
@@ -3370,41 +3278,6 @@ mod tests {
     }
 
     #[test]
-    fn a_temporary_open_stays_pinned_if_core_exits_before_dispatch() {
-        use std::fs;
-        let data = crate::test_dir::TestDir::new("quit-handoff");
-        let data = std::path::absolute(data.as_ref()).unwrap();
-        let folder = snip_ipc::temporary_recordings_folder(&data);
-        fs::create_dir_all(&folder).unwrap();
-        let path = folder.join("Screen Recording 2026-12-30 131342.mp4");
-        let moved = folder.join("moved.mp4");
-        fs::write(&path, b"offered").unwrap();
-        let core = crate::clip_file::open_recording(&path, true).unwrap();
-        let request = VideoRequest::OpenClip { path: path.clone() };
-        let (reply, receiver) = mpsc::channel();
-        let queued = Asked::new(request, reply, Instant::now(), REPLY_WAIT)
-            .queued(|| Some(data.clone()))
-            .unwrap();
-        drop(receiver);
-        drop(core);
-        assert!(
-            fs::rename(&path, &moved).is_err(),
-            "replaced before the player took the request"
-        );
-        drop(queued);
-        fs::rename(&path, &moved).unwrap();
-        let external = VideoRequest::OpenExternalClip {
-            path: moved.clone(),
-        };
-        let (reply, _) = mpsc::channel();
-        let queued = Asked::new(external, reply, Instant::now(), REPLY_WAIT)
-            .queued(|| panic!("an external clip never takes the recording route"))
-            .unwrap();
-        fs::rename(&moved, &path).unwrap();
-        drop(queued);
-    }
-
-    #[test]
     fn a_request_whose_asker_gave_up_is_dropped_not_acted_on() {
         let t0 = Instant::now();
         let (tx, rx) = mpsc::channel();
@@ -3437,7 +3310,7 @@ mod tests {
         // A recording stopped by the Finish itself is dropped, for a quick answer.
         assert_eq!(q.stop_kind(), StopKind::DropForQuit);
         assert!(q.waiting());
-        let leaves = q.answer(true, &RecState::Idle);
+        let leaves = q.answer(true);
         assert!(!leaves, "a clip window keeps the helper");
         assert_eq!(rx.try_recv(), Ok(VideoReply::Ok));
         assert!(!q.waiting());
@@ -3446,67 +3319,7 @@ mod tests {
         // With no clip open the helper leaves once Core is answered.
         let (tx, _rx) = mpsc::channel();
         q.ask(tx);
-        assert!(q.answer(false, &RecState::Idle));
-    }
-
-    #[test]
-    fn quit_during_the_ordinary_stop_worker_keeps_the_unreviewed_result() {
-        let mut job = clip_job();
-        job.review = true;
-        let mut session = Session::new();
-        session.on(Cmd::Start(job)).unwrap();
-        session.on(Cmd::Prepared).unwrap();
-        assert_eq!(session.on(Cmd::Stop).unwrap(), RecState::Finishing);
-        let mut q = Quitting::default();
-        let (tx, rx) = mpsc::channel();
-        let mut event = None;
-        stop_worker(
-            7,
-            q.stop_kind(),
-            (),
-            |()| {
-                q.ask(tx);
-                assert!(rx.try_recv().is_err());
-                Ok(summary())
-            },
-            |()| unreachable!("Stop chose its worker before Quit"),
-            |e| event = Some(e),
-        )();
-        let Some(Event::Stopped(7, result)) = event else {
-            panic!("no stop")
-        };
-        session.on(cmd_for_stop(result)).unwrap();
-        assert!(q.waiting() && session.to_review().is_some());
-        assert!(q.answer(false, session.state()));
-        assert_eq!(rx.try_recv(), Ok(VideoReply::Ok));
-    }
-
-    #[test]
-    fn finish_reports_a_discard_or_review_that_beat_quit() {
-        for discarded in [false, true] {
-            let mut session = Session::new();
-            let mut job = clip_job();
-            job.review = true;
-            session.on(Cmd::Start(job)).unwrap();
-            session.on(Cmd::Prepared).unwrap();
-            let mut q = Quitting::default();
-            let (tx, rx) = mpsc::channel();
-            if discarded {
-                session.on(Cmd::Discard).unwrap();
-            } else {
-                session.on(Cmd::Stop).unwrap();
-                session.on(Cmd::Finished(summary())).unwrap();
-                session.opened();
-            }
-            q.ask(tx);
-            q.answer(!discarded, session.state());
-            assert_eq!(
-                rx.try_recv(),
-                Ok(VideoReply::State {
-                    state: session.state().clone()
-                })
-            );
-        }
+        assert!(q.answer(false));
     }
 
     #[test]
@@ -3649,61 +3462,6 @@ mod tests {
         assert_eq!(last_record_size_in(&dir), None);
     }
 
-    #[test]
-    fn only_a_successful_temporary_stop_needs_a_card_after_quit() {
-        let data = TestDir::new("quit-orders");
-        for (result, opened, quitting, offer) in [
-            (RecState::Discarded, false, true, false),
-            (RecState::TooShort, false, true, false),
-            (
-                RecState::Failed {
-                    reason: StopReason::EncoderFailed,
-                },
-                false,
-                true,
-                false,
-            ),
-            (RecState::Finishing, true, true, false),
-            (RecState::Finishing, false, true, true),
-            (RecState::Finishing, false, false, false),
-        ] {
-            let dir = recording::reserve(&data).unwrap();
-            let folder = Arc::new(ClipFolder::claim(&dir).unwrap());
-            let mut state = result;
-            if state == RecState::Finishing {
-                let mut session = Session::new();
-                let mut job = clip_job();
-                job.review = true;
-                session.on(Cmd::Start(job)).unwrap();
-                session.on(Cmd::Prepared).unwrap();
-                session.on(Cmd::Stop).unwrap();
-                folder.keep().unwrap();
-                let mut clip = summary();
-                if offer {
-                    // The disk has no room for a remux. The valid
-                    // fragments are the only copy that survived.
-                    clip.stopped = StopReason::DiskFull;
-                }
-                state = session.on(Cmd::Finished(clip)).unwrap();
-                if opened {
-                    state = session.opened();
-                }
-            }
-            // An auto-saved clip never has a job folder.
-            assert_eq!(link::report_for_core(&state, None, quitting).0, state);
-            let (report, delivery) = link::report_for_core(&state, Some(folder), quitting);
-            assert_eq!(matches!(report, RecState::Kept { .. }), offer);
-            if let Some(delivery) = delivery {
-                assert!(!quitting && !opened);
-                assert!(ClipFolder::claim(&dir).is_err());
-                delivery.shown(std::time::SystemTime::now()).unwrap();
-            }
-            let owner = ClipFolder::claim(&dir).unwrap();
-            assert_eq!(owner.expires_from().unwrap().is_none(), offer);
-            owner.shown(std::time::SystemTime::now()).unwrap();
-        }
-    }
-
     /// Bug 3: on shutdown (`StopKind::DropForQuit`), a zero-sample clip that was rejected
     /// and deleted must not produce `RecState::Finished` with a nonexistent path; it must
     /// report the real stop result (failure / `TooShort` / real `Summary`).
@@ -3744,6 +3502,38 @@ mod tests {
                 assert_eq!(cmd_for_stop(stopped), want);
             }
         }
+    }
+
+    #[test]
+    fn finish_waits_for_an_ordinary_stop_already_in_progress() {
+        let mut job = clip_job();
+        job.review = true;
+        let mut session = Session::new();
+        session.on(Cmd::Start(job)).unwrap();
+        session.on(Cmd::Prepared).unwrap();
+        assert_eq!(session.on(Cmd::Stop).unwrap(), RecState::Finishing);
+        let mut q = Quitting::default();
+        let (tx, rx) = mpsc::channel();
+        let mut event = None;
+        stop_worker(
+            7,
+            q.stop_kind(),
+            (),
+            |()| {
+                q.ask(tx);
+                assert!(rx.try_recv().is_err());
+                Ok(summary())
+            },
+            |()| unreachable!("Stop chose its worker before Quit"),
+            |e| event = Some(e),
+        )();
+        let Some(Event::Stopped(7, result)) = event else {
+            panic!("no stop")
+        };
+        session.on(cmd_for_stop(result)).unwrap();
+        assert!(q.waiting() && session.to_review().is_some());
+        assert!(q.answer(false));
+        assert_eq!(rx.try_recv(), Ok(VideoReply::Ok));
     }
 
     #[test]

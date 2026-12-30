@@ -320,13 +320,6 @@ pub enum RecState {
     },
     /// Closing the file.
     Finishing,
-    /// The helper kept an unreviewed temporary recording. Only sent
-    /// for jobs in the new per-recording folders. Core scans them.
-    Kept {
-        /// Identifies a Stop the same Core might still be waiting for.
-        /// Core discovers recordings independently of this path.
-        path: PathBuf,
-    },
     /// The clip is saved.
     Finished {
         /// The unique token from a new Core's job, whether or not a thumbnail was made.

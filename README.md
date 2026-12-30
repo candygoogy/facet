@@ -144,7 +144,7 @@ Facet never sends your captures, recognised text, telemetry or crash reports. It
 | `%LOCALAPPDATA%\Facet\journal.toml` | The old value of each Windows setting Facet changed, so it can be put back |
 | `%LOCALAPPDATA%\Facet\logs` | Diagnostic logs for the last five app runs and five video helper runs, plus crash records. Review logs before sharing them |
 | `%LOCALAPPDATA%\Facet\notifications` | The picture a Windows notification shows, deleted when Facet exits |
-| `%LOCALAPPDATA%\Facet\Recordings (temporary)` | Unsaved recordings (when automatic save is off), each in its own folder, and temporary PNG files from Copy as PNG file or Ctrl+drag on a pin, which the clipboard or drag holds as files. Each is deleted after a day once no longer on the clipboard. A recording that Facet finished while quitting stays until you have seen its card, then for a day |
+| `%LOCALAPPDATA%\Facet\Recordings (temporary)` | Unsaved recordings (when automatic save is off) and temporary PNG files from Copy as PNG file or Ctrl+drag on a pin, which the clipboard or drag holds as files. Each is deleted after a day once no longer on the clipboard |
 | `%LOCALAPPDATA%\Facet\gif` | The last three GIFs you copied from a clip window, because the clipboard holds them as files |
 | `%LOCALAPPDATA%\Facet\updates` | The last check time, update result and signed checksums. A completed download can stay here when you switch updates off. Uninstall removes these files. |
 | Your Screenshots folder, and `Videos\Screen Recordings` | Screenshots (if auto-save is on) and recordings. Both folders can be changed in Settings |
