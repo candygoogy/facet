@@ -258,7 +258,8 @@ mod tests {
     fn a_failed_early_rate_lookup_allows_the_normal_show_to_retry() {
         let mut cached = None;
         warm_monitor_hz(&mut cached, || None);
-        assert_eq!(*cached.get_or_insert_with(|| Some(144.0)), Some(144.0));
+        assert_eq!(cached, None);
+        assert_eq!(*cached.get_or_insert(Some(144.0)), Some(144.0));
         // A show that has already asked and failed keeps its usual cached answer.
         cached = Some(None);
         warm_monitor_hz(&mut cached, || panic!("the show already tried"));
