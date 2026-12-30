@@ -41,6 +41,10 @@ What I like about Snipping Tool is that it does what I ask and nothing else. Wha
 - **It helps you show what you mean.** Spotlight one detail or put a frame around the picture. You can also pin it on top of your windows or copy the text in it.
 - **It starts offline.** Facet asks once if it can check for updates. No account, no telemetry ([Privacy](#privacy)).
 
+<p align="center">
+  <img src="docs/images/spotlight-frame.png" width="800" alt="Facet's editor with a screenshot of a walking website. Spotlight keeps one walk in the list bright and dims the rest. Frame adds a blue-green background around the picture.">
+</p>
+
 The interface is in English only. Facet doesn't yet take scrolling screenshots. I left out cloud uploads, online AI services and updates that install themselves.
 
 ## Install
@@ -93,7 +97,7 @@ When the active window runs as administrator, **Alt+PrtScn** works if you have i
 - <a id="screenshots" href="docs/guide.md#the-capture-screen"><strong>Screenshots</strong></a>. Capture a rectangle, a window, the full screen or a freeform shape, with the mouse pointer if you want it. In Rectangle mode, scroll to select a larger or smaller part of the page, then click when the part you want lights up.
 - <a id="quick-mark-up" href="docs/guide.md#quick-mark-up"><strong>Quick mark-up</strong></a>. Draw on the selection before you copy it. For passwords and other secrets, use a black box. Even a strong blur can leave a trace of large characters.
 - <a id="open-a-picture" href="docs/guide.md#open-a-picture"><strong>Open a picture</strong></a>. Open a file or paste a picture to crop it, hide private details or add a caption. Save under a new name to keep the original.
-- [**Spotlight and Frame**](docs/guide.md#the-editor). In the editor, Spotlight dims everything outside the area you choose. Dimmed text can still be read. Frame adds a background around the picture, with adjustable spacing and shadow. If you choose your blurred wallpaper, it becomes part of the picture you share.
+- [**Spotlight and Frame**](docs/guide.md#spotlight-and-frame). In the editor, Spotlight dims everything outside the area you choose. Dimmed text can still be read. Frame adds a background around the picture, with adjustable spacing and shadow. If you choose your wallpaper, it becomes part of the picture you share.
 - <a id="pin-to-screen" href="docs/guide.md#pin-to-screen"><strong>Pin to screen</strong></a>. Press Ctrl+T to pin the selection right where you took it. You can move it, zoom in or make it see-through.
 - <a id="text-recognition" href="docs/guide.md#text-recognition"><strong>Text recognition</strong></a>. Copy words, cover email addresses or phone numbers, or read a QR code. Facet reads Latin script, Chinese and Japanese on your PC with [PP-OCRv6](crates/snip-ocr/models/SOURCE.md) by PaddlePaddle. It falls back to Windows for other scripts, very large pictures and text it's unsure about. [How we tested](docs/speed.md#reading-text).
 - <a id="screen-recording" href="docs/guide.md#screen-recording"><strong>Screen recording</strong></a>. Record a rectangle, a window or the full screen with system sound and an optional microphone. Trim the clip to an exact frame or turn up to 30 seconds into a GIF.

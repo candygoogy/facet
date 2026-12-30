@@ -17,6 +17,11 @@ Because the picture is frozen at the key press, you can also select inside the S
 - **Place it to the pixel.** Hold Ctrl while you select for a magnifier on the pixel under the corner you are placing; by default it also slows the pointer (**Slow the pointer while magnifying** in Settings > Screenshots). Ctrl+scroll switches between ×4, ×6 and ×10. The arrow keys move the pointer one pixel at a time, or ten with Shift.
 - **Adjust it afterwards.** On a finished rectangle, the arrow keys move it and Shift+arrow keys resize it, one pixel at a time, or ten with Ctrl.
 
+<p align="center">
+  <img src="images/wheel-picture.png" width="400" alt="A dimmed web page with only its lake picture lit. The label above it reads Window, Section, Image, with Image in bold, and 472 × 240.">
+  <img src="images/wheel-column.png" width="400" alt="The same page after scrolling up one step. The whole column around the picture is lit, with its heading, text and button. The label now has Section in bold and reads 512 × 552.">
+</p>
+
 ### Window, full screen and freeform
 
 The first button on the bar switches between **Rectangle**, **Window**, **Full screen** and **Freeform**. Facet opens in the one you used last.
@@ -120,6 +125,10 @@ You can also drag to draw your own area. This works even on pictures you open or
 
 **Scan text** can still read dimmed words. To [hide private details](#hide-private-details), choose **Black box** under **Blur** on the toolbar.
 
+<p align="center">
+  <img src="images/spotlight.png" width="800" alt="The editor with Spotlight on. A button and one item in a list are bright, and the rest of the page is dimmed and slightly blurred. The panel shows 2 of 3 lights, the size of the last one with − and + buttons, the Dim and Blur sliders and Clear.">
+</p>
+
 Click **Frame** to add a background around the picture. Click **Frame** again to open or close its options.
 
 | Background | What it does |
@@ -135,6 +144,10 @@ Use **Space** to set the margin, **Corners** to round the picture and **Shadow**
 Click **Reset** to restore the default look. To remove the frame, turn off the **Frame** switch in the options, or press Ctrl+Z if you just added it. Facet remembers your choices, but each new picture starts with **Frame** off.
 
 The first time you save a framed picture, Facet opens **Save as**. Choose a new name to keep the original.
+
+<p align="center">
+  <img src="images/frame.png" width="800" alt="The editor with Frame on. A blurred wallpaper of hills fills a square around the picture. The panel has Wallpaper and 1:1 selected, sliders for Blur, Space, Corners and Shadow, and Reset at the bottom.">
+</p>
 
 ### Open a picture
 
@@ -327,4 +340,4 @@ cd $env:LOCALAPPDATA\Programs\Facet
 
 ## About the pictures
 
-The animations here and in the README were filmed by `cargo xtask demo` over a made-up desktop that it draws itself. The toolbar above was drawn off-screen by the renderer's tests (the `readme_stills` ones in `crates/snip-render/tests/all`).
+The animations here and in the README were filmed by `cargo xtask demo` over a made-up desktop that it draws itself. The still pictures were drawn off-screen by Facet's own code, over a made-up page and wallpaper, by the tests with `readme_stills` in their name (in `crates/snip-render/tests/all` and `crates/snip-core/src`).
