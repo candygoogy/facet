@@ -704,6 +704,30 @@ pub fn painted_rows(
     doc: &Document,
     bounds: Rect,
 ) -> Option<Vec<(Rect, Bitmap)>> {
+    collect_rows(r, base, image, doc, bounds, None)
+}
+
+/// For an automatic copy, take only rows that need no wait on the graphics
+/// card. Leave a large amount of copying or painting to the usual read-back.
+pub fn ready_rows(
+    r: &Renderer,
+    base: &Bitmap,
+    image: &Image,
+    doc: &Document,
+    bounds: Rect,
+) -> Option<Vec<(Rect, Bitmap)>> {
+    // At most 2 MiB of row copies and black fills on the window thread.
+    collect_rows(r, base, image, doc, bounds, Some(512 * 1024))
+}
+
+fn collect_rows(
+    r: &Renderer,
+    base: &Bitmap,
+    image: &Image,
+    doc: &Document,
+    bounds: Rect,
+    mut budget: Option<usize>,
+) -> Option<Vec<(Rect, Bitmap)>> {
     let marked = row_areas(r, base, image, doc, bounds)?;
     let boxes = doc
         .objects()
@@ -712,6 +736,9 @@ pub fn painted_rows(
             _ => None,
         })
         .collect::<Option<Vec<_>>>();
+    if budget.is_some() && boxes.is_none() {
+        return None;
+    }
     let mut rows = Vec::new();
     let mut surface = None;
     for (part, area) in marked {
@@ -721,7 +748,7 @@ pub fn painted_rows(
                 bottom: area.bottom,
                 ..part
             };
-            rows.push((strip, redacted_strip(base, strip, boxes)?));
+            rows.push((strip, redacted_strip(base, strip, boxes, &mut budget)?));
         } else {
             let (strip, mut read) = start_strip(r, image, doc, bounds, part, area, &mut surface)?;
             rows.push((strip, read.wait().ok()??));
@@ -732,11 +759,24 @@ pub fn painted_rows(
 
 /// At 1:1 the painter fills a redaction's whole pixels with opaque black.
 /// Only a drawing made entirely of those boxes can skip the graphics pass.
-fn redacted_strip(base: &Bitmap, strip: Rect, boxes: &[Rect]) -> Option<Bitmap> {
+fn redacted_strip(
+    base: &Bitmap,
+    strip: Rect,
+    boxes: &[Rect],
+    budget: &mut Option<usize>,
+) -> Option<Bitmap> {
+    let mut charge = |rect: Rect| -> Option<()> {
+        if let Some(remaining) = budget.as_mut() {
+            *remaining = remaining.checked_sub(rect.width() as usize * rect.height() as usize)?;
+        }
+        Some(())
+    };
+    charge(strip)?;
     let mut out = base.crop(strip)?;
     let width = strip.width() as usize;
     let pixels = out.bgra.as_chunks_mut::<4>().0;
     for area in boxes.iter().filter_map(|b| strip.intersect(b)) {
+        charge(area)?;
         let left = (area.left - strip.left) as usize;
         let right = (area.right - strip.left) as usize;
         for y in area.top..area.bottom {
@@ -1472,6 +1512,7 @@ mod tests {
             }
             let before = r.copies().1;
             let strips = painted_rows(&r, &base, &image, &doc, crop).unwrap();
+            assert_eq!(ready_rows(&r, &base, &image, &doc, crop).unwrap(), strips);
             let reads = r.copies().1 - before;
             let mut actual = base.crop(crop).unwrap();
             for (area, rows) in strips {
@@ -1482,6 +1523,38 @@ mod tests {
             assert_eq!(actual, expected);
             assert_eq!(reads, 0, "black boxes needed a graphics read-back");
         }
+    }
+
+    #[test]
+    fn overlapping_boxes_count_each_fill_against_the_automatic_copy_limit() {
+        let r = Renderer::new(crate::Backend::Software).unwrap();
+        let size = Size { w: 1024, h: 800 };
+        let base = Arc::new(varied(size));
+        let image = r.image_of(&base).unwrap();
+        let crop = Rect {
+            left: 0,
+            top: 0,
+            right: 1024,
+            bottom: 800,
+        };
+        let mut doc = Document::new(size);
+        let before = r.copies().1;
+        for i in 0..8 {
+            doc.add(Object::Redaction(snip_draw::Redaction {
+                rect: RectF {
+                    left: 1.0,
+                    top: 50.0,
+                    right: 1000.0,
+                    bottom: 150.0,
+                },
+            }));
+            if i == 0 {
+                assert!(ready_rows(&r, &base, &image, &doc, crop).is_some());
+            }
+        }
+        assert!(ready_rows(&r, &base, &image, &doc, crop).is_none());
+        assert!(painted_rows(&r, &base, &image, &doc, crop).is_some());
+        assert_eq!(r.copies().1, before);
     }
 
     #[test]

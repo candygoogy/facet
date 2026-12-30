@@ -138,7 +138,7 @@ pub use easing::{
 };
 pub use flatten::{
     FlattenDrawing, Flattening, flatten, flatten_image, flatten_parts, paint_capture, painted_rows,
-    start_flatten_image, start_flatten_parts, start_painted_strip,
+    ready_rows, start_flatten_image, start_flatten_parts, start_painted_strip,
 };
 #[cfg(feature = "test-support")]
 pub use last_frame::assert_last_frame_is_settled;
