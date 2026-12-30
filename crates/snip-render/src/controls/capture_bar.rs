@@ -52,6 +52,10 @@ fn face(id: ControlId) -> (&'static str, char) {
             "Copy (Ctrl + C) · Copy as PNG file (Ctrl + Shift + C)",
             '\u{E8C8}',
         ),
+        ControlId::Share => (
+            snip_win::share::LABEL,
+            snip_win::share::GLYPH.chars().next().unwrap_or_default(),
+        ),
         // `SaveButton/ToolTipService/ToolTip`; Save.
         ControlId::Save => ("Save as (Ctrl + S)", '\u{E74E}'),
         // `DeleteButton/ToolTipService/ToolTip`; Delete.

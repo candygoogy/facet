@@ -170,6 +170,8 @@ pub enum ControlId {
     Close,
     /// Copies the selection (the strip shown with Quick markup on).
     Copy,
+    /// Share the editor's finished picture through Windows.
+    Share,
     /// Saves the selection as a file (the strip).
     Save,
     /// Discards the selection and closes the overlay (the strip).

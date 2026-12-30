@@ -5670,6 +5670,21 @@ impl App {
                 EditorRequest::CaptureSaving(id) => self.new_attempt(id),
                 EditorRequest::CaptureResolved(id, at, path) => self.resolve_capture(id, at, path),
                 EditorRequest::Pin => self.pin_from_editor(i),
+                EditorRequest::Share | EditorRequest::PollShare => {
+                    let allowed = self.accepting_shell();
+                    if let Some(editor) = self.editors.get_mut(i) {
+                        if let Err(why) = allowed {
+                            editor.cancel_share();
+                            if r == EditorRequest::Share {
+                                editor.share_failed(why);
+                            }
+                        } else if r == EditorRequest::Share {
+                            editor.share_picture(&self.data_dir);
+                        } else {
+                            editor.poll_share();
+                        }
+                    }
+                }
                 EditorRequest::OpenFolder => {
                     let hwnd = self.editors.get(i).map_or(0, Editor::hwnd);
                     // Explorer starts on a thread; its failure comes back to the editor here.

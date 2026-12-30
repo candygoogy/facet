@@ -72,7 +72,7 @@ fn prepare(path: &Path) -> Opened {
 }
 
 impl App {
-    fn accepting_shell(&self) -> Result<(), &'static str> {
+    pub(super) fn accepting_shell(&self) -> Result<(), &'static str> {
         if self.quit || self.unsaved_round.as_ref().is_some_and(|round| round.quit) {
             Err("Facet is closing. Try again in a moment")
         } else {

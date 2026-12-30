@@ -3,7 +3,7 @@
 //!
 //! The command row is [`crate::markup_toolbar`]'s editor bar (or the crop bar), its
 //! clusters moved apart: Undo and Redo at the left edge, the tools centred, Spotlight, Frame, Zoom, Save as,
-//! Copy and More at the right edge. It has no panel: the window's Mica shows through.
+//! Copy, Share and More at the right edge. It has no panel: the window's Mica shows through.
 
 use snip_draw::{BlurToolLook, ShapeKind, default_style};
 use snip_geometry::{Monitor, MonitorId, Rect, RectF, dip_to_px};
@@ -22,6 +22,8 @@ use crate::Painter;
 pub const COMMAND_ROW_DIP: f32 = 48.0;
 /// Space between the window's edges and the row's first and last buttons, in DIPs.
 const EDGE_DIP: f32 = 8.0;
+/// Minimum width of a regular command button before Scan text needs extra room.
+const COMPACT_BUTTON_DIP: f32 = 36.0;
 /// Space between the command row and what comes from it over the canvas (the colour
 /// picker's bar, the toast), in DIPs.
 const UNDER_ROW_DIP: f32 = 8.0;
@@ -60,6 +62,7 @@ fn cluster_of(id: ControlId) -> Cluster {
         | ControlId::Zoom
         | ControlId::SaveAs
         | ControlId::Copy
+        | ControlId::Share
         | ControlId::More
         | ControlId::CropApply
         | ControlId::CropCancel => Cluster::Right,
@@ -87,8 +90,18 @@ pub fn command_row_min_width(bar: &Bar) -> i32 {
         .into_iter()
         .map(|(left, right)| right - left)
         .sum();
-    // Let the existing narrow-row layout share the space taken by Spotlight
-    // across the row. Keep the same minimum window size as before.
+    // At the minimum, keep full gaps and the split buttons' chevrons.
+    // This also measures an already fitted row, e.g. after a DPI change.
+    if bar.controls.iter().any(|c| c.id == ControlId::Share) {
+        let compact = dip_to_px(COMPACT_BUTTON_DIP, bar.scale_percent);
+        let spare: i32 = bar
+            .controls
+            .iter()
+            .map(|c| (c.rect.width() as i32 - compact).max(0))
+            .sum();
+        return 2 * edge + widths + 2 * m.divider_room() - spare;
+    }
+    // Preserve the crop row's existing minimum.
     let extra = bar
         .controls
         .iter()
@@ -208,8 +221,28 @@ pub fn command_row(bar: &Bar, width: i32) -> Bar {
     let m = Metrics::at(scale);
     let edge = dip_to_px(EDGE_DIP, scale);
     let spans = extents(bar);
-    let [lw, cw, rw] = spans.map(|(left, right)| right - left);
+    let mut widths = spans.map(|(left, right)| right - left);
     let left_at = edge;
+    // Narrow the square buttons uniformly, keeping focus, paint and hit
+    // rectangles together. Scaling absolute edges alone rounds equal gaps
+    // and button widths differently at fractional scales.
+    let full = 2 * edge + widths.iter().sum::<i32>() + 2 * m.divider_room();
+    let mut shrink = 0;
+    if width < full && bar.controls.iter().any(|c| c.id == ControlId::Share) {
+        let mut counts = [0; 3];
+        for c in &bar.controls {
+            if c.rect.width() as i32 == m.button {
+                counts[cluster_of(c.id) as usize] += 1;
+            }
+        }
+        let count = counts.iter().sum::<i32>().max(1);
+        let limit = m.button - dip_to_px(COMPACT_BUTTON_DIP, scale);
+        shrink = ((full - width + count - 1) / count).min(limit);
+        for (span, n) in widths.iter_mut().zip(counts) {
+            *span -= n * shrink;
+        }
+    }
+    let [lw, cw, rw] = widths;
     // Scan text can add actions without a window resize. Lay out the
     // clusters at their minimum width first, then fit their hit rectangles
     // and painted controls together to the actual client width.
@@ -227,9 +260,14 @@ pub fn command_row(bar: &Bar, width: i32) -> Bar {
         (Cluster::Right, right_at),
     ] {
         let (from, _) = spans[part as usize];
+        let mut shift = at - from;
         for button in bar.controls.iter().filter(|c| cluster_of(c.id) == part) {
             let mut c = button.clone();
-            c.rect = c.rect.translate(at - from, -bar.rect.top);
+            c.rect = c.rect.translate(shift, -bar.rect.top);
+            if shrink != 0 && c.rect.width() as i32 == m.button {
+                c.rect.right -= shrink;
+                shift -= shrink;
+            }
             if width < minimum {
                 let fit =
                     |x: i32| (i64::from(x) * i64::from(width.max(0)) / i64::from(minimum)) as i32;

@@ -5,6 +5,7 @@
 use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::ApplicationModel::DataTransfer::{
@@ -184,9 +185,17 @@ impl Drop for Session {
     }
 }
 
-fn deliver<T, E>(pending: &Mutex<Option<T>>, supply: impl FnOnce(T) -> Result<(), E>) -> bool {
+fn deliver<T, E>(
+    pending: &Mutex<Option<T>>,
+    cancelled: &AtomicBool,
+    supply: impl FnOnce(T) -> Result<(), E>,
+) -> bool {
     let ready = lock(pending).take();
-    ready.is_some_and(|item| supply(item).is_ok())
+    // Both opening the picker and filling the package can pump edits.
+    // Fail the request before returning to Windows if either was revoked.
+    !cancelled.load(Ordering::Acquire)
+        && ready.is_some_and(|item| supply(item).is_ok())
+        && !cancelled.load(Ordering::Acquire)
 }
 
 /// Call on the window thread, with the live editor, preview or clip HWND.
@@ -195,16 +204,18 @@ fn deliver<T, E>(pending: &Mutex<Option<T>>, supply: impl FnOnce(T) -> Result<()
 fn show(
     owner: isize,
     ready: Prepared,
+    cancelled: Arc<AtomicBool>,
     failed: impl Fn() + Send + 'static,
     released: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<Session, WinError> {
-    show_inner(HWND(owner as *mut _), ready, failed, released)
+    show_inner(HWND(owner as *mut _), ready, cancelled, failed, released)
         .map_err(|e| WinError::from_win(FAILED, &e))
 }
 
 fn show_inner(
     hwnd: HWND,
     ready: Prepared,
+    cancelled: Arc<AtomicBool>,
     failed: impl Fn() + Send + 'static,
     released: Arc<dyn Fn() + Send + Sync>,
 ) -> windows::core::Result<Session> {
@@ -220,13 +231,14 @@ fn show_inner(
     let manager: DataTransferManager = unsafe { interop.GetForWindow(hwnd)? };
     let pending = Arc::new(Mutex::new(Some(ready)));
     let next = Arc::clone(&pending);
+    let revoked = cancelled.clone();
     let token = manager.DataRequested(&TypedEventHandler::<
         DataTransferManager,
         DataRequestedEventArgs,
     >::new(move |_, args| {
         let request = args.ok().and_then(|args| args.Request());
         if let Ok(request) = request {
-            if deliver(&next, |ready| {
+            if deliver(&next, &revoked, |ready| {
                 ready.supply(&request.Data()?, released.clone())
             }) {
                 return Ok(());
@@ -242,6 +254,9 @@ fn show_inner(
         pending,
         _apartment: apartment,
     };
+    if cancelled.load(Ordering::Acquire) {
+        return Err(windows::Win32::Foundation::E_ABORT.into());
+    }
     // SAFETY: the exact HWND used by GetForWindow. On failure Session::drop
     // removes the handler before the apartment is released.
     unsafe { interop.ShowShareUIForWindow(hwnd)? };
@@ -256,7 +271,18 @@ pub struct Job {
     wake: Arc<dyn Fn() + Send + Sync>,
     session: Option<Session>,
     finished: bool,
-    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+}
+
+/// Keep in the editor state while a job is current. Dropping this guard
+/// cancels delivery even if Windows pumps an edit inside the picker call.
+#[must_use]
+pub struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 enum Reply {
@@ -272,7 +298,6 @@ impl Job {
         wake: Arc<dyn Fn() + Send + Sync>,
         prepare: impl FnOnce(&dyn Fn() -> bool) -> Result<Prepared, WinError> + Send + 'static,
     ) -> Result<Self, WinError> {
-        use std::sync::atomic::{AtomicBool, Ordering};
         let (send, replies) = std::sync::mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = cancelled.clone();
@@ -303,6 +328,12 @@ impl Job {
             finished: false,
             cancelled,
         })
+    }
+
+    /// Cancel from a nested window message without touching the UI job
+    /// or unregistering a Windows handler while it is running.
+    pub fn cancel_on_drop(&self) -> CancelOnDrop {
+        CancelOnDrop(self.cancelled.clone())
     }
 
     /// A fresh click may replace an abandoned picker,
@@ -343,6 +374,7 @@ impl Job {
         self.session = Some(show(
             owner,
             ready,
+            self.cancelled.clone(),
             move || {
                 if failed.send(Reply::Failed).is_ok() {
                     wake();
@@ -356,8 +388,7 @@ impl Job {
 
 impl Drop for Job {
     fn drop(&mut self) {
-        self.cancelled
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.cancelled.store(true, Ordering::Release);
     }
 }
 
@@ -390,20 +421,38 @@ mod tests {
 
     #[test]
     fn one_click_supplies_only_its_snapshot_even_on_reentry_or_failure() {
+        let cancelled = AtomicBool::new(false);
         let pending = Mutex::new(Some("edited"));
-        assert!(!deliver(&pending, |item| {
+        assert!(!deliver(&pending, &cancelled, |item| {
             assert_eq!(item, "edited");
-            assert!(!deliver(&pending, |_| Ok::<_, ()>(())));
+            assert!(!deliver(&pending, &cancelled, |_| Ok::<_, ()>(())));
             Err(())
         }));
-        assert!(!deliver(&pending, |_| Ok::<_, ()>(())));
+        assert!(!deliver(&pending, &cancelled, |_| Ok::<_, ()>(())));
         let pending = Mutex::new(Some("clip"));
-        assert!(deliver(&pending, |item| if item == "clip" {
+        assert!(deliver(&pending, &cancelled, |item| if item == "clip" {
             Ok(())
         } else {
             Err(())
         }));
-        assert!(!deliver(&pending, |_| Ok::<_, ()>(())));
+        assert!(!deliver(&pending, &cancelled, |_| Ok::<_, ()>(())));
+    }
+
+    #[test]
+    fn an_edit_during_picker_dispatch_revokes_the_pending_picture() {
+        let pending = Mutex::new(Some("before redaction"));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        drop(CancelOnDrop(cancelled.clone()));
+        assert!(!deliver(&pending, &cancelled, |_| -> Result<(), ()> {
+            unreachable!("revoked picture reached receiver")
+        }));
+        assert!(lock(&pending).is_none());
+        let pending = Mutex::new(Some("edited while filling the package"));
+        let cancelled = AtomicBool::new(false);
+        assert!(!deliver(&pending, &cancelled, |_| {
+            cancelled.store(true, Ordering::Release);
+            Ok::<_, ()>(())
+        }));
     }
 
     #[test]

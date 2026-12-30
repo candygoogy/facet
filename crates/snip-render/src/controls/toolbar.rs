@@ -52,7 +52,8 @@ const RECORD_LABELLED_DIP: f32 = 96.0;
 ///
 /// Overlay: Select, Pen, Highlighter, Eraser, Shapes, Add text, Blur | OCR | Undo, Redo |
 /// Pin, Copy, Save as, Discard [| Record]. Editor: Undo, Redo | Select, Pen, Highlighter,
-/// Eraser, Shapes, Add text, Blur | OCR | Crop | Colour picker | Zoom | Save as, Copy, More.
+/// Eraser, Shapes, Add text, Blur | OCR | Crop | Colour picker | Spotlight, Frame | Zoom |
+/// Save as, Copy, Share, More.
 /// The active tool is checked; Undo and Redo are disabled when there is nothing to undo or
 /// redo. Pen and highlighter carry their ink colour ([`Bar::ink`]). The text tools group
 /// follows `text_tools`: none, Scan text, or Scan text checked with Copy all text, Copy
@@ -138,7 +139,7 @@ pub fn markup_toolbar_with_pin(
             vec![ColorPick],
             vec![Spotlight, Frame, FrameOptions],
             vec![Zoom],
-            vec![SaveAs, Copy, More],
+            vec![SaveAs, Copy, Share, More],
         ],
     };
     let text_on = text_tools == TextTools::On;
