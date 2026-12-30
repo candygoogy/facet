@@ -34,13 +34,26 @@ filter = '''
 threads-required = 'num-test-threads'
 priority = 100
 
-# Start the five-second uninstall wait and the two long journal tests early
-# so their waits overlap other work even on a Core or Windows-only run.
+# Start the slowest tests and five-second waits early so they overlap shorter
+# tests instead of creating a long tail on either the core or workspace suite.
 [[profile.default.overrides]]
 filter = '''
     test(=tests::uninstall_asks_the_helper_and_preserves_one_that_ignores_it)
     | test(=journal_props::stateful_operations_and_reloads_restore_exact_initial_state)
     | test(=journal_props::write_ahead_persists_old_value_even_when_store_rejects_write)
+    | test(=tray_menu::tests::the_tray_menu_s_switch_rows_and_thumb_come_to_rest)
+    | test(=overlay_window::tests::show::game_foreground_state_machine_invariants_hold_under_random_interleavings)
+    | test(=editor_window::tests::an_opening_flyout_and_a_toast_come_to_rest_whole)
+    | test(=app::tests::a_dialog_in_core_does_not_lose_a_microphone_turned_off)
+    | test(=model::tests::bundled_files_read_two_selectable_words)
+    | test(=model::read::tests::bundled_reader_gives_identical_scores_in_two_stages)
+    | test(=obscure::small_blurs_stay_kept_after_a_large_one_was_dragged)
+    | test(=control_bar::tests::a_record_bar_button_is_painted_where_its_blend_ends)
+    | test(=settings::a_touchpad_scrolls_away_from_the_focused_row)
+    | test(=clipboard::tests::a_tall_picture_copies_and_saves_and_reads_back_whole)
+    | test(=tall::nothing_shows_through_between_the_pieces_of_a_long_blur_at_any_zoom)
+    | test(=countdown::tests::every_digit_and_the_ending_are_painted_frame_by_frame)
+    | test(=countdown::tests::the_loop_keeps_framing_the_count_between_its_seconds)
 '''
 priority = 50
 
