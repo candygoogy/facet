@@ -816,11 +816,13 @@ function Get-OldInstallers {
 }
 
 function New-InterruptedSetup {
-    # Two checkpoints, only in the disposable trial build.
+    # Five checkpoints, only in the disposable trial build.
     $source = [IO.File]::ReadAllText((Resolve-Path 'installer/snip.iss'))
-    $stage = "RaiseException('Setup could not stage ' + Payload[I] + '. Check free disk space.');"
+    $stage = "if not DeleteFile(Temp) then Log('Temporary cleanup deferred for ' + Payload[I]);"
+    $restore = "if Present(Saved) then MovePayload(Saved, Dir + Payload[I]);"
     $swap = "MovePayload(Work + Payload[I] + '.new', Dir + Payload[I]);"
-    foreach ($checkpoint in 'procedure ReplacePayload();', $stage, $swap) {
+    $inspect = 'Existing := NeedsRepair;'
+    foreach ($checkpoint in 'function RecoverPayload(): Boolean;', $stage, $swap, $restore, $inspect) {
         if ([regex]::Matches($source, [regex]::Escape($checkpoint)).Count -ne 1) {
             throw "Missing unique checkpoint $checkpoint"
         }
@@ -837,11 +839,23 @@ begin
     RaiseException('Could not terminate the trial');
   end;
 end;
-procedure ReplacePayload();
+function TrialExec(const Filename, Params, WorkingDir: String; const ShowCmd: Integer;
+  const Wait: TExecWait; var Code: Integer): Boolean;
+begin
+  if GetEnv('TRIAL_CASE') = 'inspect-damage' then
+  begin
+    SaveStringToFile(GetEnv('TRIAL_MARKER') + '.called', AnsiString(Filename), False);
+    RaiseException('Attempted to call an installed program during repair');
+  end;
+  Result := Exec(Filename, Params, WorkingDir, ShowCmd, Wait, Code);
+end;
+function RecoverPayload(): Boolean;
 "@
-    $copy = $source.Replace('procedure ReplacePayload();', $hook)
+    $copy = $source.Replace('Exec(', 'TrialExec(').Replace('function RecoverPayload(): Boolean;', $hook)
+    $copy = $copy.Replace($inspect, "if NeedsRepair then TrialStop('inspect-damage'); $inspect")
     $copy = $copy.Replace($stage, "$stage if I = 4 then TrialStop('kill-stage');")
-    $copy = $copy.Replace($swap, "begin $swap if I = 4 then TrialStop('kill-swap'); end;")
+    $copy = $copy.Replace($swap, "begin $swap if I = 4 then TrialStop('kill-swap'); if I = 1 then TrialStop('kill-late'); end;")
+    $copy = $copy.Replace($restore, "$restore if I = 2 then TrialStop('kill-repair');")
     $trial = Join-Path (Resolve-Path 'installer') 'kill-trial.iss'
     $compiler = Join-Path $env:RUNNER_TEMP 'inno\ISCC.exe'
     if (Test-Path -LiteralPath $trial) { throw 'Unexpected trial script' }
@@ -855,10 +869,14 @@ procedure ReplacePayload();
 }
 
 function Invoke-UpdateFault {
-    param([string]$Case, [string]$Lock, [string]$From = '0.9.0', [string]$Candidate = $NewSetup)
+    param([string]$Case, [string]$Lock, [string]$From = '0.9.0', [string]$Candidate = $NewSetup,
+        [string[]]$Missing = @())
     $control = $Case -eq 'released-control'
     $disk = $Case -eq 'disk-full'
-    $kill = $Case -in 'kill-stage','kill-swap'
+    $direct = $Case -eq 'uninstall-interrupted'
+    $late = $Case -in 'kill-late','kill-twice','uninstall-interrupted'
+    $point = if ($late) { 'kill-late' } elseif ($Missing.Count) { 'kill-swap' } else { $Case }
+    $kill = $point -in 'kill-stage','kill-swap','kill-late'
     $extra = @()
     if ($disk) {
         $volume = [IO.DriveInfo]::new('V')
@@ -874,7 +892,9 @@ function Invoke-UpdateFault {
     Reset-UserState
     Save-Snapshot -Name "$Case-before"
     Write-TestSettings
-    Invoke-Program -File $oldInstallers[$From] -Arguments ($script:FreshInstallSwitches + $extra)
+    # Only the new uninstaller knows how to recover a missing Core.
+    $start = if ($direct) { $NewSetup } else { $oldInstallers[$From] }
+    Invoke-Program -File $start -Arguments ($script:FreshInstallSwitches + $extra)
     $old = @(Wait-Applied)
     if ($old.Count -ne 1 -or (Get-InstalledDisplayVersion) -ne $From) { throw "[$Case] bad starting install" }
     $original = @{}
@@ -884,7 +904,7 @@ function Invoke-UpdateFault {
     $held = $null
     $sleeper = $null
     $log = Join-Path $WorkDir "$Case.log"
-    $env:TRIAL_CASE = $Case
+    $env:TRIAL_CASE = $point
     $env:TRIAL_MARKER = Join-Path $WorkDir "$Case.entered"
     if (Test-Path -LiteralPath $env:TRIAL_MARKER) { throw 'Stale checkpoint' }
     try {
@@ -914,7 +934,8 @@ function Invoke-UpdateFault {
             $held.SetLength($volume.AvailableFreeSpace - 1MB)
             if ($volume.AvailableFreeSpace -gt 2MB) { throw 'Volume still has space' }
         }
-        $switches = $script:UpdaterSetupSwitches + $extra + @("/LOG=$log")
+        $switches = if ($direct) { $script:ManualSetupSwitches } else { $script:UpdaterSetupSwitches }
+        $switches += $extra + @("/LOG=$log")
         $script:UnsafeToStart = $control
         $result = Invoke-ProgramResult -File $Candidate -Arguments $switches -Seconds 60
         if ($result.TimedOut -or $result.ExitCode -eq 0) { throw "[$Case] expected a prompt failure, got $($result.ExitCode)" }
@@ -922,7 +943,7 @@ function Invoke-UpdateFault {
                 (Get-FileHash -LiteralPath $helper).Hash -ne (Get-FileHash -LiteralPath $fixture).Hash)) {
             throw 'The running helper was closed or replaced'
         }
-        if ($kill -and ([IO.File]::ReadAllText($env:TRIAL_MARKER) -ne $Case -or $result.ExitCode -ne 71)) {
+        if ($kill -and ([IO.File]::ReadAllText($env:TRIAL_MARKER) -ne $point -or $result.ExitCode -ne 71)) {
             throw "Missed checkpoint $Case"
         }
         if ($disk -and !(Select-String -LiteralPath $log -Pattern 'disk space|free space|space available|space required' -Quiet)) {
@@ -955,7 +976,7 @@ function Invoke-UpdateFault {
         $script:UnsafeToStart = $false
         [void](Wait-Applied)
     }
-    elseif ($Case -eq 'kill-swap') {
+    elseif ($point -eq 'kill-swap' -or $late) {
         $stage = Join-Path $AppDir '.facet-update-B442F59C'
         if (@(Get-CoreProcesses).Count) { throw 'Core started with an incomplete payload' }
         foreach ($name in $original.Keys) {
@@ -966,7 +987,7 @@ function Invoke-UpdateFault {
             }
             if ($name -like 'unins*') { continue }
             $incoming = Join-Path $AppDir $name
-            if ($name -like '*.exe') {
+            if ($name -eq 'facet.exe' -or (!$late -and $name -like '*.exe')) {
                 if (Test-Path -LiteralPath $incoming) { throw "[$Case] live program $name" }
                 $incoming = Join-Path $stage "$name.new"
             }
@@ -975,9 +996,75 @@ function Invoke-UpdateFault {
                 throw "[$Case] wrong staged or published file $name"
             }
         }
-        # The updater is retired. The user reruns ordinary Setup with Core closed.
+        if ($direct) {
+            Invoke-UninstallAndVerify -Context $Case
+            if ((Test-Path -LiteralPath $AppDir) -or (Test-Path -LiteralPath $UninstallKeyPath)) {
+                throw 'Uninstall from the interrupted update left files or an Apps entry'
+            }
+            Reset-UserState
+            return
+        }
+        if ($Case -eq 'kill-twice') {
+            # Stop the first repair just after the old updater is restored.
+            $env:TRIAL_CASE = 'kill-repair'
+            $env:TRIAL_MARKER = Join-Path $WorkDir 'kill-repair.entered'
+            try {
+                if (Test-Path -LiteralPath $env:TRIAL_MARKER) { throw 'Stale checkpoint' }
+                $second = Invoke-ProgramResult -File $Candidate -Arguments $script:ManualSetupSwitches
+                if ($second.TimedOut -or $second.ExitCode -ne 71 -or
+                    [IO.File]::ReadAllText($env:TRIAL_MARKER) -ne 'kill-repair') {
+                    throw 'Missed the second stop during repair'
+                }
+            }
+            finally { Remove-Item Env:TRIAL_MARKER, Env:TRIAL_CASE }
+            if (@(Get-CoreProcesses).Count -or (Get-InstalledDisplayVersion) -ne $From) {
+                throw 'Core ran or Apps changed during repair'
+            }
+            foreach ($name in $original.Keys) {
+                $saved = Join-Path $AppDir $name
+                if ($name -in 'facet.exe','facet-ui.exe') {
+                    if (Test-Path -LiteralPath $saved) { throw "Still live during repair: $name" }
+                    $saved = Join-Path $stage "$name.old"
+                }
+                if ((Get-FileHash -LiteralPath $saved).Hash -ne $original[$name]) {
+                    throw "Mismatched original during repair: $name"
+                }
+            }
+            Assert-SettingsPreserved -Context 'kill-repair'
+        }
+        if ($Missing.Count) {
+            $script:UnsafeToStart = $true
+            foreach ($name in $Missing) {
+                if ($name -notin $script:HashedPayloadFiles) { throw 'Unexpected damage target' }
+                Remove-Item -LiteralPath (Join-Path $stage "$name.old")
+            }
+            # Observe the actual preparation before the replacement can hide a bad recovery.
+            $env:TRIAL_CASE = 'inspect-damage'
+            $env:TRIAL_MARKER = Join-Path $WorkDir "$Case.inspected"
+            try {
+                if (Test-Path -LiteralPath $env:TRIAL_MARKER) { throw 'Stale checkpoint' }
+                $probe = Invoke-ProgramResult -File $Candidate -Arguments $script:ManualSetupSwitches
+                if ($probe.TimedOut -or $probe.ExitCode -ne 71 -or
+                    [IO.File]::ReadAllText($env:TRIAL_MARKER) -ne 'inspect-damage' -or
+                    (Test-Path -LiteralPath "$env:TRIAL_MARKER.called")) {
+                    throw "[$Case] did not reach repair without launching a helper"
+                }
+            }
+            finally { Remove-Item Env:TRIAL_MARKER, Env:TRIAL_CASE }
+            if ((Test-Path -LiteralPath $exe) -or @(Get-CoreProcesses).Count -or
+                (Get-InstalledDisplayVersion) -ne $From) { throw "[$Case] Core returned or Apps changed" }
+            foreach ($name in $script:HashedPayloadFiles) {
+                if ($name -in $Missing) { continue }
+                if ((Get-FileHash -LiteralPath (Join-Path $stage "$name.old")).Hash -ne $original[$name]) {
+                    throw "[$Case] lost the original $name"
+                }
+            }
+            Assert-SettingsPreserved -Context "$Case (before full repair)"
+        }
+        # The user reruns ordinary Setup with Core closed.
         Invoke-Program -File $NewSetup -Arguments $script:ManualSetupSwitches
         Assert-NewVersionRunningAndClean -Context $Case -ExpectedVersion $NewVersion -ExpectedHashes $expectedHashes -PreviousPid $old[0].Id
+        $script:UnsafeToStart = $false
     }
     else {
         if ($Case -eq 'kill-stage') {
@@ -1020,6 +1107,101 @@ function Invoke-UpdateFault {
     }
     Invoke-UninstallAndVerify -Context $Case
     if (Test-Path -LiteralPath $AppDir) { throw "[$Case] install folder survived uninstall" }
+    Reset-UserState
+}
+
+function Invoke-ManualWindow {
+    param([string]$Page, [switch]$WithoutCore)
+    $case = "manual-$Page"
+    if ($WithoutCore) { $case += '-alone' }
+    Write-Host "== $case from 0.9.0"
+    $script:LastAppDir = $AppDir
+    Reset-UserState
+    Save-Snapshot -Name "$case-before"
+    Write-TestSettings
+    Invoke-Program -File $oldInstallers['0.9.0'] -Arguments $script:FreshInstallSwitches
+    $old = @(Wait-Applied)
+    if ($old.Count -ne 1 -or (Get-InstalledDisplayVersion) -ne '0.9.0') { throw "[$case] bad starting install" }
+    $ui = Join-Path $AppDir 'facet-ui.exe'
+    $cmd = Format-CommandLine -FilePath $ui -Arguments @($Page)
+    [void][FacetUpdateTokenHelper]::RunLua($ui, $cmd, $AppDir, 0)
+    # The request can be forwarded to the existing UI helper.
+    $deadline = (Get-Date).AddSeconds(25)
+    do {
+        Start-Sleep -Milliseconds 100
+        $window = Get-Process -Name facet-ui -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -eq $ui -and $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+    } until ($window -or (Get-Date) -ge $deadline)
+    if (!$window) { throw "[$case] no visible Facet window" }
+    if ($WithoutCore) {
+        Invoke-Program -File (Join-Path $AppDir 'facet.exe') -Arguments @('quit') -Seconds 15
+        Wait-CoreStopped
+    }
+    $window.Refresh()
+    if ($window.HasExited -or $window.MainWindowHandle -eq 0) { throw "[$case] window closed too soon" }
+    Write-Host "[$case] window $($window.MainWindowHandle) in UI $($window.Id)"
+    # No /RELAUNCH or Restart Manager. Setup must close the real UI safely.
+    Invoke-Program -File $NewSetup -Arguments $script:ManualSetupSwitches
+    if (!$window.HasExited) { throw "[$case] the old UI survived" }
+    Assert-NewVersionRunningAndClean -Context $case -ExpectedVersion $NewVersion -ExpectedHashes $expectedHashes -PreviousPid $old[0].Id
+    Invoke-UninstallAndVerify -Context $case
+    if (Test-Path -LiteralPath $AppDir) { throw "[$case] install folder survived uninstall" }
+    Reset-UserState
+}
+
+function Invoke-LegacyLock {
+    $case = 'locked-legacy-license'
+    $script:LastAppDir = $AppDir
+    Write-Host "== $case from 0.6.1"
+    # Local to this case. This release has no in-app updater.
+    $Releases = @(@{
+        Version = '0.6.1'
+        Url = 'https://github.com/candygoogy/facet/releases/download/v0.6.1/facet-setup-0.6.1.exe'
+        Sha256 = 'ef40e14cd06b13a31e4a41f1ae2f19143742bfa9a0b3739b33aec5b5b3c5262c'
+    })
+    $older = Get-OldInstallers -CacheDir (Join-Path $WorkDir 'downloads')
+    Reset-UserState
+    Save-Snapshot -Name "$case-before"
+    Write-TestSettings
+    Invoke-Program -File $older['0.6.1'] -Arguments $script:FreshInstallSwitches
+    $old = @(Wait-Applied)
+    if ($old.Count -ne 1 -or (Get-InstalledDisplayVersion) -ne '0.6.1') { throw 'Bad legacy installation' }
+    $exe = Join-Path $AppDir 'facet.exe'
+    Invoke-Program -File $exe -Arguments @('quit') -Seconds 15
+    Wait-CoreStopped
+    $names = @($script:ExpectedInstalledFiles | Where-Object { $_ -notin 'facet-update.exe','text-find.onnx','text-read.onnx' })
+    $original = @{}
+    foreach ($name in $names) { $original[$name] = (Get-FileHash -LiteralPath (Join-Path $AppDir $name)).Hash }
+    $log = Join-Path $WorkDir "$case.log"
+    $reader = [IO.File]::Open((Join-Path $AppDir 'LICENSE-APACHE'), 'Open', 'Read', 'Read')
+    try {
+        $script:UnsafeToStart = $true
+        $result = Invoke-ProgramResult -File $NewSetup -Arguments ($script:ManualSetupSwitches + @("/LOG=$log"))
+        if ($result.TimedOut -or !$result.ExitCode -or
+            !(Select-String -LiteralPath $log -SimpleMatch 'LICENSE-APACHE: File in use.' -Quiet)) {
+            throw 'Legacy update did not stop at the held licence'
+        }
+        $actual = @(Get-ChildItem -LiteralPath $AppDir -Force | Select-Object -ExpandProperty Name)
+        if ((Compare-Object $names $actual) -or (Get-InstalledDisplayVersion) -ne '0.6.1') {
+            throw 'The old installation or its registration changed'
+        }
+        foreach ($name in $names) {
+            if ((Get-FileHash -LiteralPath (Join-Path $AppDir $name)).Hash -ne $original[$name]) {
+                throw "Changed old file $name"
+            }
+        }
+        $script:UnsafeToStart = $false
+        [void][FacetUpdateTokenHelper]::RunLua($exe, (Format-CommandLine -FilePath $exe), $AppDir, 0)
+        $running = @(Wait-Applied -ExcludePid $old[0].Id)
+        if ($running.Count -ne 1) { throw 'Legacy Core could not start with the licence held' }
+        Invoke-Program -File $exe -Arguments @('screenclip','on') -Seconds 15
+        Assert-SettingsPreserved -Context $case
+    }
+    finally { $reader.Dispose() }
+    Invoke-Program -File $NewSetup -Arguments $script:ManualSetupSwitches
+    Assert-NewVersionRunningAndClean -Context $case -ExpectedVersion $NewVersion -ExpectedHashes $expectedHashes -PreviousPid $running[0].Id
+    Invoke-UninstallAndVerify -Context $case
+    if (Test-Path -LiteralPath $AppDir) { throw 'Legacy update left an install folder after uninstall' }
     Reset-UserState
 }
 
@@ -1073,6 +1255,18 @@ if ($FaultTrials) {
     $interrupt = New-InterruptedSetup
     Invoke-UpdateFault -Case kill-stage -Candidate $interrupt
     Invoke-UpdateFault -Case kill-swap -Candidate $interrupt
+    Invoke-UpdateFault -Case locked-log -Lock 'unins000.dat'
+    Invoke-UpdateFault -Case kill-late -Candidate $interrupt
+    Invoke-UpdateFault -Case kill-twice -Candidate $interrupt
+    Invoke-UpdateFault -Case damage -Candidate $interrupt -Missing 'facet-update.exe','text-read.onnx'
+    foreach ($name in $script:HashedPayloadFiles) {
+        Invoke-UpdateFault -Case "damage-$name" -Candidate $interrupt -Missing $name
+    }
+    Invoke-LegacyLock
+    Invoke-UpdateFault -Case uninstall-interrupted -From $NewVersion -Candidate $interrupt
+    Invoke-ManualWindow -Page home
+    Invoke-ManualWindow -Page settings
+    Invoke-ManualWindow -Page home -WithoutCore
     Invoke-UpdateFault -Case disk-full
     $script:LastAppDir = $AppDir
 }
