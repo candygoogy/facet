@@ -321,35 +321,19 @@ jobs:
           $xtask = Join-Path $env:RUNNER_TEMP 'programs\Notices\xtask.exe'
           $expectedNoticesHash = (Get-FileHash -LiteralPath (Join-Path $env:RUNNER_TEMP 'programs\Notices\THIRD-PARTY.txt') -Algorithm SHA256).Hash
 
-          function Save-Snapshot([string]$Name) {
-            & $xtask regsnap "target\ci-installer\reg-$Name.txt"
-            if ($LASTEXITCODE -ne 0) { throw "regsnap $Name failed ($LASTEXITCODE)" }
-          }
-          # Whether the registry is as before the installation.
-          function Test-Restored([string]$Name) {
-            & $xtask regdiff 'target\ci-installer\reg-before.txt' "target\ci-installer\reg-$Name.txt" | Out-Host
-            return $LASTEXITCODE -eq 0
-          }
+          $WorkDir = 'target\ci-installer'
+          $UninstallKeyPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{B442F59C-7CA6-4B9E-86FF-1ABAFE01D65C}_is1'
+          . .\.github\scripts\update-state.ps1
           function Invoke-Program([string]$File, [string[]]$Arguments, [int]$Seconds) {
             $what = "$(Split-Path -Leaf $File) $Arguments"
             $process = Start-Process -FilePath $File -ArgumentList $Arguments -PassThru
             if (-not $process.WaitForExit($Seconds * 1000)) { throw "$what timed out after $Seconds s" }
             if ($process.ExitCode -ne 0) { throw "$what failed (exit code $($process.ExitCode))" }
           }
-          function Get-Core { Get-Process -Name facet -ErrorAction SilentlyContinue }
-          # Core runs and has written its sign-in entry, the last of the choices it applies.
-          function Wait-Applied {
-            $deadline = (Get-Date).AddSeconds(30)
-            while ((Get-Date) -lt $deadline) {
-              $run = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
-              if ($run -and (Get-Core) -and ($run.PSObject.Properties.Value -contains "`"$facetExe`"")) { return }
-              Start-Sleep -Milliseconds 50
-            }
-            Get-ChildItem (Join-Path $data 'logs') -ErrorAction SilentlyContinue |
-              ForEach-Object { Get-Content -LiteralPath $_.FullName -Tail 40 } | Out-Host
-            throw 'Core did not start and apply its settings within 30 s'
-          }
-
+          $RunKeyPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          $SkipTokenDrop = $false
+          $DataDir = $data
+          function Get-CoreProcesses { Get-Process -Name facet -ErrorAction SilentlyContinue }
           Save-Snapshot 'before'
           New-Item -ItemType Directory -Path (Split-Path $settings), (Split-Path $foreign) | Out-Null
           Set-Content -LiteralPath $settings -Value "[general]`nfirst_run_done = true"
@@ -367,24 +351,24 @@ jobs:
           }
 
           # Setup started Core. One more choice through its pipe, then the clean-up alone.
-          Wait-Applied
+          [void](Wait-Applied)
           Invoke-Program $facetExe @('screenclip', 'on') 15
-          Save-Snapshot 'applied'
+          Wait-Registration 'applied' $facetExe $true
           if (Test-Restored 'applied') { throw 'Core changed no Windows setting: the test proves nothing' }
           Invoke-Program $facetExe @('uninstall-cleanup') 30
-          if (Get-Core) { throw 'Core still runs after uninstall-cleanup' }
+          if (Get-CoreProcesses) { throw 'Core still runs after uninstall-cleanup' }
           Save-Snapshot 'cleaned'
           if (-not (Test-Restored 'cleaned')) { throw 'uninstall-cleanup left Windows settings changed' }
 
           # Again with the uninstaller: Core changes the settings, quits, and leaves files it
           # would have deleted later.
           Start-Process -FilePath $facetExe
-          Wait-Applied
+          [void](Wait-Applied)
           Invoke-Program $facetExe @('quit') 15
           $deadline = (Get-Date).AddSeconds(15)
-          while ((Get-Core) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 50 }
-          if (Get-Core) { throw 'Core still runs 15 s after quit' }
-          Save-Snapshot 'quit'
+          while ((Get-CoreProcesses) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 50 }
+          if (Get-CoreProcesses) { throw 'Core still runs 15 s after quit' }
+          Wait-Registration 'quit' $facetExe $true
           if (Test-Restored 'quit') { throw 'Core changed no Windows setting the second time' }
           $temporary = @((Join-Path $data 'gif'), (Join-Path $data 'Recordings (temporary)'))
           foreach ($folder in $temporary) {
@@ -406,8 +390,7 @@ jobs:
           foreach ($path in @($settings, $foreign)) {
             if (-not (Test-Path -LiteralPath $path)) { throw "$path is gone after uninstall" }
           }
-          Save-Snapshot 'after'
-          if (-not (Test-Restored 'after')) { throw 'The uninstaller left Windows settings changed' }
+          Assert-Removed 'after'
           if ((Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash -ne $hash) {
             throw 'Setup changed during the install test'
           }

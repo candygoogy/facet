@@ -147,39 +147,7 @@ $script:HashedPayloadFiles = @(
     'THIRD-PARTY.txt'
 )
 
-$script:SettingsContent = @'
-# keep my custom update-test comment
-[general]
-first_run_done = true
-tray_icon = true
-online = "off"
-
-[shortcuts]
-screenshot = "Ctrl+Alt+F9"
-extra_screenshot = "Ctrl+Shift+F10"
-always_win_shift_s = false
-
-[screenshots]
-auto_save = true
-sound = true
-magnetic_edges = false
-
-[recording]
-fps = 30
-'@
-
-$script:PreservedSettingsLines = @(
-    '# keep my custom update-test comment',
-    'first_run_done = true',
-    'tray_icon = true',
-    'online = "off"',
-    'screenshot = "Ctrl+Alt+F9"',
-    'extra_screenshot = "Ctrl+Shift+F10"',
-    'auto_save = true',
-    'sound = true',
-    'magnetic_edges = false',
-    'fps = 30'
-)
+. (Join-Path $PSScriptRoot 'update-state.ps1')
 
 if (-not ('FacetUpdateTokenHelper' -as [type])) {
     Add-Type -TypeDefinition @'
@@ -484,7 +452,7 @@ function Show-UpdateFailure {
             Get-Content -LiteralPath $_.FullName -Tail 55 | Out-Host
         }
     Write-Host "Expected sign-in command '$exe'. Matching Run values follow"
-    @(Get-RunKeyValues) | Where-Object { $_ -like '*facet.exe*' } | Out-Host
+    (Get-RunCommand) | Where-Object { $_ -like '*facet.exe*' } | Out-Host
     $running = @(Get-Process -Name facet,facet-ui,facet-video,facet-update -ErrorAction SilentlyContinue)
     Write-Host "Facet processes $($running.Count)"
     $running | Select-Object Id, ProcessName, Path, SessionId, HasExited, ExitCode | Format-Table | Out-Host
@@ -592,57 +560,6 @@ function Get-CoreProcesses {
     })
 }
 
-function Save-Snapshot {
-    param([Parameter(Mandatory = $true)][string]$Name)
-    $out = Join-Path $WorkDir "reg-$Name.txt"
-    & $Xtask regsnap $out
-    if ($LASTEXITCODE -ne 0) {
-        throw "regsnap $Name failed ($LASTEXITCODE)"
-    }
-}
-
-function Test-Restored {
-    param(
-        [Parameter(Mandatory = $true)][string]$BaselineName,
-        [Parameter(Mandatory = $true)][string]$CurrentName
-    )
-    $basePath = Join-Path $WorkDir "reg-$BaselineName.txt"
-    $curPath = Join-Path $WorkDir "reg-$CurrentName.txt"
-    & $Xtask regdiff $basePath $curPath | Out-Host
-    return ($LASTEXITCODE -eq 0)
-}
-
-function Get-RunKeyValues {
-    if ($RunKeyPath -match '^HK[A-Z]+:') {
-        $run = Get-ItemProperty -Path $RunKeyPath -ErrorAction SilentlyContinue
-        if (-not $run) { return @() }
-        return @($run.PSObject.Properties.Value)
-    }
-    if (-not (Test-Path -LiteralPath $RunKeyPath -PathType Leaf)) { return @() }
-    $obj = Get-Content -LiteralPath $RunKeyPath -Raw | ConvertFrom-Json
-    return @($obj.PSObject.Properties.Value)
-}
-
-function Wait-Applied {
-    param(
-        [int]$Seconds = 30,
-        [int]$ExcludePid = 0
-    )
-    $facetExe = Join-Path $AppDir 'facet.exe'
-    $deadline = (Get-Date).AddSeconds($Seconds)
-    while ((Get-Date) -lt $deadline) {
-        $values = @(Get-RunKeyValues)
-        $procs = @(Get-CoreProcesses | Where-Object { $ExcludePid -le 0 -or $_.Id -ne $ExcludePid })
-        if ($procs.Count -gt 0 -and ($values -contains "`"$facetExe`"")) {
-            return $procs
-        }
-        Start-Sleep -Milliseconds 50
-    }
-    Get-ChildItem (Join-Path $DataDir 'logs') -ErrorAction SilentlyContinue |
-        ForEach-Object { Get-Content -LiteralPath $_.FullName -Tail 40 } | Out-Host
-    throw "Core did not start and apply its settings within $Seconds s"
-}
-
 function Wait-CoreStopped {
     param([int]$Seconds = 15)
     $deadline = (Get-Date).AddSeconds($Seconds)
@@ -665,17 +582,16 @@ function Get-InstalledDisplayVersion {
     return [string]$obj.DisplayVersion
 }
 
-function Assert-SettingsPreserved {
-    param([Parameter(Mandatory = $true)][string]$Context)
-    if (-not (Test-Path -LiteralPath $SettingsPath -PathType Leaf)) {
-        throw "[$Context] settings file missing at $SettingsPath"
-    }
-    $text = [IO.File]::ReadAllText($SettingsPath)
-    foreach ($line in $script:PreservedSettingsLines) {
-        if ($text.IndexOf($line, [StringComparison]::Ordinal) -lt 0) {
-            throw "[$Context] settings file lost expected entry: $line"
-        }
-    }
+function Set-TestScreenclip([string]$Context, [bool]$Enabled) {
+    $exe = Join-Path $AppDir 'facet.exe'
+    $mode = if ($Enabled) { 'on' } else { 'off' }
+    $name = "$Context-$mode"
+    Invoke-Program -File $exe -Arguments @('screenclip', $mode) -Seconds 15
+    # A successful pipe command can precede both the file write and registration.
+    Wait-Registration $name $exe $Enabled
+    $script:ScreenclipOn = $Enabled
+    Assert-SettingsPreserved -Context $name
+    if ($Enabled -and (Test-Restored $name)) { throw "[$name] no Windows changes" }
 }
 
 function Assert-InstalledManifestAndHashes {
@@ -740,13 +656,11 @@ function Assert-NewVersionRunningAndClean {
     Assert-InstalledManifestAndHashes -Context $Context -ExpectedHashes $ExpectedHashes
     Assert-SettingsPreserved -Context "$Context (after update)"
 
-    # Exercise Core IPC and verify Windows settings are applied as the new version expects.
-    Invoke-Program -File $facetExe -Arguments @('screenclip', 'on') -Seconds 15
-    Assert-SettingsPreserved -Context "$Context (after screenclip on)"
-    Save-Snapshot -Name "$Context-applied"
-    if (Test-Restored -BaselineName "$Context-before" -CurrentName "$Context-applied") {
-        throw "[$Context] Core applied no Windows settings after update"
-    }
+    # Some retry cases start with a handler from the old version. Verify it
+    # survived the update, then require an actual off -> on transition.
+    Wait-Registration "$Context-started" $facetExe $script:ScreenclipOn
+    if ($script:ScreenclipOn) { Set-TestScreenclip $Context $false }
+    Set-TestScreenclip $Context $true
 }
 
 function Invoke-UninstallAndVerify {
@@ -765,10 +679,7 @@ function Invoke-UninstallAndVerify {
         throw "[$Context] Core still running after uninstall"
     }
     Assert-SettingsPreserved -Context "$Context (after uninstall)"
-    Save-Snapshot -Name "$Context-after"
-    if (-not (Test-Restored -BaselineName "$Context-before" -CurrentName "$Context-after")) {
-        throw "[$Context] uninstaller left Windows settings changed"
-    }
+    Assert-Removed "$Context-after"
 }
 
 function Reset-UserState {
@@ -781,6 +692,7 @@ function Reset-UserState {
 }
 
 function Write-TestSettings {
+    $script:ScreenclipOn = $false
     $settingsDir = Split-Path -Parent $SettingsPath
     New-Item -ItemType Directory -Path $settingsDir -Force | Out-Null
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -890,13 +802,14 @@ function Invoke-UpdateFault {
     $exe = Join-Path $AppDir 'facet.exe'
     Write-Host "== $Case from $From"
     Reset-UserState
-    Save-Snapshot -Name "$Case-before"
+    Assert-Removed "$Case-before"
     Write-TestSettings
     # Only the new uninstaller knows how to recover a missing Core.
     $start = if ($direct) { $NewSetup } else { $oldInstallers[$From] }
     Invoke-Program -File $start -Arguments ($script:FreshInstallSwitches + $extra)
     $old = @(Wait-Applied)
     if ($old.Count -ne 1 -or (Get-InstalledDisplayVersion) -ne $From) { throw "[$Case] bad starting install" }
+    if (!$disk -and !$direct) { Clear-PreviousRun }
     $original = @{}
     foreach ($name in $script:ExpectedInstalledFiles) {
         $original[$name] = (Get-FileHash -LiteralPath (Join-Path $AppDir $name)).Hash
@@ -1091,7 +1004,8 @@ function Invoke-UpdateFault {
         $excluded = if ($disk) { 0 } else { $old[0].Id }
         $running = @(Wait-Applied -ExcludePid $excluded)
         if ($running.Count -ne 1) { throw "[$Case] no working original Core" }
-        Invoke-Program -File $exe -Arguments @('screenclip','on') -Seconds 15
+        Set-TestScreenclip "$case-original" $true
+        Clear-PreviousRun
         Invoke-Program -File $NewSetup -Arguments ($script:UpdaterSetupSwitches + $extra)
         Assert-NewVersionRunningAndClean -Context $Case -ExpectedVersion $NewVersion -ExpectedHashes $expectedHashes -PreviousPid $running[0].Id
     }
@@ -1117,7 +1031,7 @@ function Invoke-ManualWindow {
     Write-Host "== $case from 0.9.0"
     $script:LastAppDir = $AppDir
     Reset-UserState
-    Save-Snapshot -Name "$case-before"
+    Assert-Removed "$case-before"
     Write-TestSettings
     Invoke-Program -File $oldInstallers['0.9.0'] -Arguments $script:FreshInstallSwitches
     $old = @(Wait-Applied)
@@ -1141,6 +1055,7 @@ function Invoke-ManualWindow {
     if ($window.HasExited -or $window.MainWindowHandle -eq 0) { throw "[$case] window closed too soon" }
     Write-Host "[$case] window $($window.MainWindowHandle) in UI $($window.Id)"
     # No /RELAUNCH or Restart Manager. Setup must close the real UI safely.
+    Clear-PreviousRun
     Invoke-Program -File $NewSetup -Arguments $script:ManualSetupSwitches
     if (!$window.HasExited) { throw "[$case] the old UI survived" }
     Assert-NewVersionRunningAndClean -Context $case -ExpectedVersion $NewVersion -ExpectedHashes $expectedHashes -PreviousPid $old[0].Id
@@ -1161,7 +1076,7 @@ function Invoke-LegacyLock {
     })
     $older = Get-OldInstallers -CacheDir (Join-Path $WorkDir 'downloads')
     Reset-UserState
-    Save-Snapshot -Name "$case-before"
+    Assert-Removed "$case-before"
     Write-TestSettings
     Invoke-Program -File $older['0.6.1'] -Arguments $script:FreshInstallSwitches
     $old = @(Wait-Applied)
@@ -1169,6 +1084,7 @@ function Invoke-LegacyLock {
     $exe = Join-Path $AppDir 'facet.exe'
     Invoke-Program -File $exe -Arguments @('quit') -Seconds 15
     Wait-CoreStopped
+    Clear-PreviousRun
     $names = @($script:ExpectedInstalledFiles | Where-Object { $_ -notin 'facet-update.exe','text-find.onnx','text-read.onnx' })
     $original = @{}
     foreach ($name in $names) { $original[$name] = (Get-FileHash -LiteralPath (Join-Path $AppDir $name)).Hash }
@@ -1194,10 +1110,11 @@ function Invoke-LegacyLock {
         [void][FacetUpdateTokenHelper]::RunLua($exe, (Format-CommandLine -FilePath $exe), $AppDir, 0)
         $running = @(Wait-Applied -ExcludePid $old[0].Id)
         if ($running.Count -ne 1) { throw 'Legacy Core could not start with the licence held' }
-        Invoke-Program -File $exe -Arguments @('screenclip','on') -Seconds 15
+        Set-TestScreenclip "$case-original" $true
         Assert-SettingsPreserved -Context $case
     }
     finally { $reader.Dispose() }
+    Clear-PreviousRun
     Invoke-Program -File $NewSetup -Arguments $script:ManualSetupSwitches
     Assert-NewVersionRunningAndClean -Context $case -ExpectedVersion $NewVersion -ExpectedHashes $expectedHashes -PreviousPid $running[0].Id
     Invoke-UninstallAndVerify -Context $case
@@ -1242,6 +1159,10 @@ foreach ($name in $script:HashedPayloadFiles) {
     $expectedHashes[$name] = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
+if ((Test-Path -LiteralPath $UninstallKeyPath) -or $null -ne (Get-RunCommand)) {
+    throw 'Expected no prior Facet installation'
+}
+Save-Snapshot before
 $oldInstallers = Get-OldInstallers -CacheDir (Join-Path $WorkDir 'downloads')
 $facetExe = Join-Path $AppDir 'facet.exe'
 
@@ -1277,7 +1198,7 @@ foreach ($rel in $Releases) {
     $ctx = "live-$oldVer"
     Write-Host "== Update test: $oldVer -> $NewVersion (Facet running)"
     Reset-UserState
-    Save-Snapshot -Name "$ctx-before"
+    Assert-Removed "$ctx-before"
     Write-TestSettings
 
     Invoke-Program -File $oldInstallers[$oldVer] -Arguments $script:FreshInstallSwitches -Seconds 60
@@ -1292,6 +1213,7 @@ foreach ($rel in $Releases) {
     }
 
     if ([version]$NewVersion -gt [version]$oldVer) {
+        Clear-PreviousRun
         Invoke-Program -File $NewSetup -Arguments $script:UpdaterSetupSwitches -Seconds 60
     }
     else {
@@ -1306,6 +1228,7 @@ foreach ($rel in $Releases) {
         if ($stillOld.Count -ne 1 -or $stillOld[0].Id -ne $oldPid) {
             throw "[$ctx] refused /RELAUNCH disturbed running Core (expected PID $oldPid)"
         }
+        Clear-PreviousRun
         Invoke-Program -File $NewSetup -Arguments $script:ManualSetupSwitches -Seconds 60
     }
 
@@ -1319,7 +1242,7 @@ $closedOldVer = if ($oldInstallers.ContainsKey('0.8.0')) { '0.8.0' } else { [str
 $closedCtx = "closed-$closedOldVer"
 Write-Host "== Update test: $closedOldVer -> $NewVersion (Facet closed)"
 Reset-UserState
-Save-Snapshot -Name "$closedCtx-before"
+Assert-Removed "$closedCtx-before"
 Write-TestSettings
 
 Invoke-Program -File $oldInstallers[$closedOldVer] -Arguments $script:FreshInstallSwitches -Seconds 60
@@ -1329,6 +1252,7 @@ Wait-CoreStopped -Seconds 15
 
 # /RELAUNCH requires a live Core for `facet-update.exe prepare`; a closed-Facet update uses
 # the manual silent switches without /RELAUNCH.
+Clear-PreviousRun
 Invoke-Program -File $NewSetup -Arguments $script:ManualSetupSwitches -Seconds 60
 Assert-NewVersionRunningAndClean -Context $closedCtx -ExpectedVersion $NewVersion -ExpectedHashes $expectedHashes
 Invoke-UninstallAndVerify -Context $closedCtx
@@ -1339,12 +1263,13 @@ $lockOldVer = if ($oldInstallers.ContainsKey('0.8.0')) { '0.8.0' } else { [strin
 $lockCtx = "interrupted-$lockOldVer"
 Write-Host "== Update test: $lockOldVer -> $NewVersion (interrupted: facet.exe held open)"
 Reset-UserState
-Save-Snapshot -Name "$lockCtx-before"
+Assert-Removed "$lockCtx-before"
 Write-TestSettings
 
 Invoke-Program -File $oldInstallers[$lockOldVer] -Arguments $script:FreshInstallSwitches -Seconds 60
 $beforeLock = @(Wait-Applied -Seconds 30)
 if ($beforeLock.Count -ne 1) { throw "[$lockCtx] expected one Core before the lock" }
+Clear-PreviousRun
 $beforeLockHash = (Get-FileHash -LiteralPath $facetExe).Hash
 
 $readyFile = Join-Path $WorkDir 'lock-ready.txt'
@@ -1410,7 +1335,7 @@ $afterLockProcs = @(Wait-Applied -Seconds 30 -ExcludePid $beforeLock[0].Id)
 if ($afterLockProcs.Count -ne 1) {
     throw "[$lockCtx] expected 1 working Core after interrupted update, found $($afterLockProcs.Count)"
 }
-Invoke-Program -File $facetExe -Arguments @('screenclip', 'on') -Seconds 15
+Set-TestScreenclip $lockCtx $true
 Assert-SettingsPreserved -Context "$lockCtx (after interrupted update)"
 Invoke-UninstallAndVerify -Context $lockCtx
 Reset-UserState
