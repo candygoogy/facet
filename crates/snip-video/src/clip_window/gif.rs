@@ -1245,22 +1245,12 @@ fn copy_into(
     let _guard = PUBLISH
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let name = gif_name(src);
-    let mut tried = Vec::new();
-    loop {
-        let to = unique_path(folder, &name, |p| {
-            p.exists() || tried.iter().any(|t| t == p)
-        });
-        match super::trimming::move_new(&stage, &to) {
-            Ok(()) => return finish_copy(to, folder, cancel, publish),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tried.len() < 1000 => {
-                tried.push(to);
-            }
-            Err(e) => {
-                warn!(code = e.raw_os_error(), "clip: cannot place GIF copy");
-                let _ = std::fs::remove_file(stage);
-                return GifEnd::Failed;
-            }
+    match super::trimming::place_copy(&stage, folder, src, &gif_name(src), Path::exists) {
+        Ok(to) => finish_copy(to, folder, cancel, publish),
+        Err(e) => {
+            warn!(code = e.raw_os_error(), "clip: cannot place GIF copy");
+            let _ = std::fs::remove_file(stage);
+            GifEnd::Failed
         }
     }
 }
@@ -1473,6 +1463,26 @@ mod tests {
         let publish = seams.request_copy();
         newer.store(true, Ordering::Relaxed);
         assert_eq!(publish(&[]), Err(ClipError::Newer));
+    }
+
+    #[test]
+    fn a_full_length_gif_name_still_leaves_room_for_a_second_copy() -> std::io::Result<()> {
+        let dir = TestDir::new("gif-name");
+        let src = dir.join(format!("{}.mp4", "x".repeat(251)));
+        let first = copy_path(&dir, &src);
+        std::fs::write(&first, b"first")?;
+        let publish: Clipboard = Arc::new(|_| Ok(()));
+        let end = copy_into(&dir, &src, &AtomicBool::new(false), &publish, |to| {
+            assert!(std::fs::write(to, b"second").is_ok());
+            GifEnd::Done(to.to_owned())
+        });
+        let GifEnd::Copied(second) = end else {
+            return Err(std::io::Error::other("could not number the second GIF"));
+        };
+        assert!(second.to_string_lossy().ends_with(" (2).gif"));
+        assert_eq!(std::fs::read(first)?, b"first");
+        assert_eq!(std::fs::read(second)?, b"second");
+        Ok(())
     }
 
     #[test]

@@ -91,11 +91,41 @@ pub fn strip_frames(frames: u64) -> [u64; STRIP_CELLS] {
 /// numbered when `exists` says the name is taken.
 pub fn trimmed_path_with(original: &Path, exists: impl Fn(&Path) -> bool) -> PathBuf {
     let dir = original.parent().unwrap_or(Path::new(""));
-    let name = original
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    unique_path(dir, &trimmed_name(&name), exists)
+    let name = trimmed_name(&original.file_name().unwrap_or_default().to_string_lossy());
+    clip_copy_path(dir, original, &name, exists)
+}
+
+/// Keep the extension, trim marker and number. The extended Windows path
+/// prefix lifts the limit on the whole path, not on a single file name.
+fn clip_copy_path(
+    dir: &Path,
+    original: &Path,
+    name: &str,
+    exists: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    const LIMIT: usize = 255;
+    // UTF-8 bytes bound UTF-16 units from above, even with the longest
+    // counter that unique_path can append.
+    if name.len() + " (4294967295)".len() <= LIMIT {
+        return unique_path(dir, name, exists);
+    }
+    let stem = original.file_stem().unwrap_or_default().to_string_lossy();
+    let fit = |candidate: &Path| {
+        let file = candidate.file_name().unwrap_or_default().to_string_lossy();
+        let Some(suffix) = file.strip_prefix(stem.as_ref()) else {
+            return candidate.to_owned();
+        };
+        let mut budget = LIMIT.saturating_sub(suffix.encode_utf16().count());
+        for (i, c) in stem.char_indices() {
+            let Some(left) = budget.checked_sub(c.len_utf16()) else {
+                return dir.join(format!("{}{suffix}", &stem[..i]));
+            };
+            budget = left;
+        }
+        candidate.to_owned()
+    };
+    // Test the same shortened name that we will actually try to create.
+    fit(&unique_path(dir, name, |p| exists(&fit(p))))
 }
 
 /// [`trimmed_path_with`] on the disk.
@@ -271,9 +301,24 @@ pub fn place_trimmed(
     original: &Path,
     exists: impl Fn(&Path) -> bool,
 ) -> std::io::Result<PathBuf> {
+    let dir = original.parent().unwrap_or(Path::new(""));
+    let name = trimmed_name(&original.file_name().unwrap_or_default().to_string_lossy());
+    place_copy(temp, dir, original, &name, exists)
+}
+
+/// Trim and GIF copies share the same no-replace move and retry on a race.
+pub(super) fn place_copy(
+    temp: &Path,
+    dir: &Path,
+    original: &Path,
+    name: &str,
+    exists: impl Fn(&Path) -> bool,
+) -> std::io::Result<PathBuf> {
     let mut tried: Vec<PathBuf> = Vec::new();
     loop {
-        let to = trimmed_path_with(original, |p| exists(p) || tried.contains(&p.to_path_buf()));
+        let to = clip_copy_path(dir, original, name, |p| {
+            exists(p) || tried.iter().any(|t| t == p)
+        });
         match move_new(temp, &to) {
             Ok(()) => return Ok(to),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tried.len() < 1000 => {
@@ -286,7 +331,7 @@ pub fn place_trimmed(
 
 /// Renames `from` to `to` in the same folder, failing (`AlreadyExists`) rather than
 /// replacing a file at `to`.
-pub(super) fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
+fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
     let (from_w, to_w) = (
         HSTRING::from(long_form(from).as_os_str()),
         HSTRING::from(long_form(to).as_os_str()),
@@ -967,6 +1012,29 @@ mod tests {
             .as_ref()
             .is_ok_and(|p| p.exists() && std::fs::read(p).ok().as_deref() == Some(b"trimmed"));
         assert!(ok, "place_trimmed failed past MAX_PATH: {placed:?}");
+    }
+
+    #[test]
+    fn trim_and_its_number_fit_a_full_length_clip_name() -> std::io::Result<()> {
+        let dir = TestDir::new("trim-name");
+        let original = dir.join(format!("a{}.mp4", "\u{1f3a5}".repeat(125)));
+        std::fs::write(&original, b"source")?;
+        let temp = dir.join("part");
+        std::fs::write(&temp, b"first")?;
+        let first = place_trimmed(&temp, &original, Path::exists)?;
+        assert!(first.to_string_lossy().ends_with(" (trimmed).mp4"));
+        std::fs::write(&temp, b"second")?;
+        // A second worker may have placed the first file after our check.
+        let second = place_trimmed(&temp, &original, |_| false)?;
+        assert!(second.to_string_lossy().ends_with(" (trimmed) (2).mp4"));
+        for path in [&first, &second] {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert!(name.starts_with("a\u{1f3a5}") && name.encode_utf16().count() <= 255);
+        }
+        assert_eq!(std::fs::read(original)?, b"source");
+        assert_eq!(std::fs::read(first)?, b"first");
+        assert_eq!(std::fs::read(second)?, b"second");
+        Ok(())
     }
 
     #[test]
