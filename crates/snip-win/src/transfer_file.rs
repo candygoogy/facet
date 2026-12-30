@@ -336,6 +336,8 @@ impl Snapshot {
                 }
                 Err(e) => return Err(e),
             };
+            // Without it the file only outlives its day: the sweep leaves it.
+            let _ = identity::sign(&out);
             // An attributes-only handle can coexist with the exclusive writer.
             // Keep it through the switch to a read lock and through cancellation.
             let original = File::options()

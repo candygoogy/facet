@@ -475,6 +475,8 @@ pub fn write_unique(folder: &Path, name: &str, bytes: &[u8]) -> std::io::Result<
         });
         match std::fs::File::create_new(&to) {
             Ok(mut file) => {
+                // The temporary folder's sweep takes a familiar name only with this.
+                let _ = snip_win::transfer_file::identity::sign(&file);
                 if let Err(e) = file.write_all(bytes) {
                     drop(file);
                     let _ = std::fs::remove_file(&to);
