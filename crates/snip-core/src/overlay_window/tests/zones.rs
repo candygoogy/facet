@@ -28,6 +28,7 @@ struct FakeZones {
     desktop_checks: Option<Rc<RefCell<Vec<u64>>>>,
     /// A tree a worker delivers at the next poll.
     later: Option<(u64, ZoneTree)>,
+    refining_child: bool,
     /// A window of `windows` whose bounds that poll changes in place: the list keeps its
     /// address and length.
     moves: Option<(usize, Rect)>,
@@ -85,6 +86,9 @@ impl ZoneProvider for FakeZones {
     }
     fn get(&self, id: u64) -> Option<&ZoneTree> {
         self.trees.get(&id)
+    }
+    fn refining_child(&self, id: u64) -> bool {
+        self.refining_child && id == 77
     }
     fn needs_panels(&self, id: u64) -> bool {
         self.get(id).is_some_and(|tree| tree.len() == 1)
@@ -3676,6 +3680,64 @@ fn warm_crossing_rechecks_fast_parts_at_rest_unless_the_wheel_took_over() {
         );
         assert_eq!(overlay.state.borrow().zones_light_due(), None);
     }
+}
+
+#[test]
+fn a_late_native_pane_gives_an_active_read_one_chance_to_finish() {
+    for (reply, picked) in [
+        (Some(app_tree(true)), button()),
+        (Some(ZoneTree::new(window(), [])), pane()),
+        (None, pane()),
+    ] {
+        let (overlay, lit_at) = window_lit_while_gathering();
+        let mut state = overlay.state.borrow_mut();
+        let mut source = app_zones(ZoneTree::new(window(), []), Some(app_tree(false)));
+        source.refining_child = true;
+        state.zone_source = Some(Box::new(source));
+        let arrived = lit_at + Duration::from_millis(10);
+        state.take_zones_at(arrived);
+        state.on_move(ON_BUTTON, false);
+        assert_eq!(
+            state.session.as_ref().unwrap().selection.zone(),
+            Some(window())
+        );
+        let due = state.zones_light_due().unwrap();
+        assert!(due > arrived && due < lit_at + LATE_PARTS);
+        if let Some(tree) = reply {
+            state.zone_source = Some(Box::new(app_zones(app_tree(false), Some(tree))));
+            state.take_zones_at(arrived + Duration::from_millis(12));
+        }
+        state.on_loupe_timer(due);
+        assert_eq!(
+            state.session.as_ref().unwrap().selection.zone(),
+            Some(picked)
+        );
+        assert_eq!(state.zones_light_due(), None);
+    }
+}
+
+#[test]
+fn the_wheel_takes_the_late_pane_before_its_timer_or_the_next_delivery() {
+    let (overlay, lit_at) = window_lit_while_gathering();
+    let mut state = overlay.state.borrow_mut();
+    let mut source = app_zones(ZoneTree::new(window(), []), Some(app_tree(false)));
+    source.refining_child = true;
+    state.zone_source = Some(Box::new(source));
+    state.take_zones_at(lit_at + Duration::from_millis(10));
+    assert!(state.zone_wheel(-120));
+    assert_eq!(state.zones_light_due(), None);
+    state.zone_source = Some(Box::new(app_zones(app_tree(false), Some(app_tree(true)))));
+    state.take_zones_at(lit_at + Duration::from_millis(20));
+    state.on_move(ON_BUTTON, false);
+    assert_eq!(
+        state.session.as_ref().unwrap().selection.zone(),
+        Some(pane())
+    );
+    assert!(state.zone_wheel(-120));
+    assert_eq!(
+        state.session.as_ref().unwrap().selection.zone(),
+        Some(button())
+    );
 }
 
 /// Parts that come late light the part under a resting pointer once; not after 250 ms, and

@@ -1662,6 +1662,20 @@ impl ZoneSource {
         self.cache.get(&id).map(|e| &e.tree)
     }
 
+    /// The one native pane is provisional only while a UI Automation read
+    /// is running. A request still in the queue, a page already received or
+    /// an outstanding panel pass gives no reason to delay a native choice.
+    pub fn refining_child(&self, id: u64) -> bool {
+        self.cache.get(&id).is_some_and(|e| {
+            e.parts == State::Waiting
+                && e.page.is_none()
+                && e.tree.len() == 2
+                && e.tree.child_count() == 1
+                && e.reads.started.load(Ordering::Relaxed)
+                    > e.reads.finished.load(Ordering::Relaxed)
+        })
+    }
+
     /// True while a worker still owes window `id` something.
     pub fn pending(&self, id: u64) -> bool {
         self.cache.get(&id).is_some_and(|e| {
@@ -7772,6 +7786,44 @@ mod tests {
         assert_eq!(parts_jobs.try_recv().map(|j| j.id).ok(), Some(1));
         source.request(2, b, true);
         assert!(parts_jobs.try_recv().is_err(), "window 2 is done");
+    }
+
+    #[test]
+    fn only_a_running_parts_read_can_refine_a_lone_native_child() {
+        let w = rect(0, 0, 1000, 800);
+        let child = child_zone(rect(250, 0, 1000, 800));
+        let (mut source, children, done, jobs) = source_with_parts();
+        source.begin_session(Arc::new(|| {}));
+        source.request(1, w, true);
+        let native = children.try_recv().unwrap();
+        let job = jobs.try_recv().unwrap();
+        finish(
+            &done,
+            &native,
+            Stage::Children,
+            Outcome::Tree(ZoneTree::new(w, [child])),
+        );
+        assert!(source.poll());
+        assert!(!source.refining_child(1), "queued");
+        job.reads.started.fetch_add(1, Ordering::Relaxed);
+        assert!(source.refining_child(1));
+        assert!(!source.refining_child(2));
+        let second = child_zone(rect(0, 0, 250, 800));
+        source.cache.get_mut(&1).unwrap().tree = ZoneTree::new(w, [child, second]);
+        assert!(!source.refining_child(1), "native peers");
+        source.cache.get_mut(&1).unwrap().tree = ZoneTree::new(w, [child]);
+        job.reads.finished.fetch_add(1, Ordering::Relaxed);
+        assert!(!source.refining_child(1), "read ended");
+        job.reads.started.fetch_add(1, Ordering::Relaxed);
+        let next = part(50_000, rect(280, 150, 660, 300), 2);
+        finish(
+            &done,
+            &job,
+            Stage::Parts,
+            Outcome::Tree(ZoneTree::new(w, [child, next])),
+        );
+        assert!(source.poll());
+        assert!(!source.refining_child(1), "the tree is complete");
     }
 
     #[test]
