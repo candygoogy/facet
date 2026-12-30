@@ -120,6 +120,9 @@ mod zone_log;
 mod zones;
 use access_keys::{AccessKeys, is_alt};
 pub(crate) use zones::ZoneProvider;
+#[cfg(test)]
+pub(crate) use zones::retained::Parts;
+pub(crate) use zones::retained::{Picker as SpotPicker, Retained};
 use zones::{WM_OVERLAY_ZONES, ZoneHover};
 
 use logging::log_drag;
@@ -133,6 +136,7 @@ pub use extractor::ExtractorOptions;
 
 /// The frozen screen and, for a plain copy, the readback queued before the exit fade.
 pub(crate) struct CaptureSource {
+    pub parts: Retained,
     pub attempt: Option<u64>,
     pub frozen: Frozen,
     pub read: Option<Result<Readback, snip_capture::CaptureError>>,
@@ -141,6 +145,7 @@ pub(crate) struct CaptureSource {
 impl From<Frozen> for CaptureSource {
     fn from(frozen: Frozen) -> Self {
         Self {
+            parts: None,
             frozen,
             read: None,
             attempt: None,
@@ -2332,6 +2337,7 @@ struct Session {
     hug: Option<std::sync::mpsc::Receiver<hug::PopupLook>>,
     /// Separate zones inside a Window-mode shell card union (Start and phone).
     card_trees: Vec<(u64, snip_geometry::ZoneTree)>,
+    captured_parts: Retained,
     /// Hands the frozen picture to that look while shell band windows wait for it
     /// ([`State::poll_cards`]).
     card_picture: Option<std::sync::mpsc::Sender<Arc<LumaGrid>>>,
@@ -5339,6 +5345,7 @@ impl State {
             windows_deferred,
             hug: None,
             card_trees: Vec::new(),
+            captured_parts: None,
             card_picture: None,
             full_screen_app,
             full_screen_game,

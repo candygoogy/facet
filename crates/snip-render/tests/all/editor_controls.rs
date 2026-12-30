@@ -77,10 +77,11 @@ fn a_narrow_row_keeps_its_clusters_apart() {
         let row = command_row(&bar, width);
         assert!(in_order(&row), "width {width}");
         assert!(row.controls.iter().all(|c| c.rect.right <= width - 8));
-        // The tools never come closer to Redo or Frame than a divider's room.
+        // The tools never come closer to Redo or Spotlight than a divider's room.
         assert!(control(&row, ControlId::Select).left - control(&row, ControlId::Redo).right >= 9);
         assert!(
-            control(&row, ControlId::Frame).left - control(&row, ControlId::ColorPick).right >= 9
+            control(&row, ControlId::Spotlight).left - control(&row, ControlId::ColorPick).right
+                >= 9
         );
     }
 }

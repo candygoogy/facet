@@ -122,7 +122,9 @@ impl State {
                 RowRead::Ready => snip_render::ready_rows,
                 RowRead::Wait => snip_render::painted_rows,
             };
-            let painted = if doc.objects().next().is_none() {
+            let painted = if doc.spotlight().is_some() {
+                None
+            } else if doc.objects().next().is_none() {
                 Some(Vec::new())
             } else {
                 paint(&self.renderer, &self.picture, image, doc, bounds)

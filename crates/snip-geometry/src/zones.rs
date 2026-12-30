@@ -5293,3 +5293,183 @@ mod tests {
         assert_eq!(picked.map(|z| z.control), Some(50_033));
     }
 }
+
+impl ZoneTree {
+    /// Copy the ready placements, including their child order, into picture
+    /// coordinates. The budget counts every retained level, even in auxiliary
+    /// trees. No placement work or desktop reads on the capture thread.
+    pub fn captured(&self, crop: Rect, left: &mut usize) -> Option<Self> {
+        let local = |r: Rect| {
+            r.intersect(&crop)
+                .map(|p| p.translate(-crop.left, -crop.top))
+        };
+        let root = local(self.window().rect)?;
+        *left = left.checked_sub(1)?;
+        let n = self.nodes.len();
+        let limit = n.min(*left + 1);
+        let mut nodes = Vec::with_capacity(limit);
+        let mut remap = vec![NONE; n];
+        let mut child_count = 0;
+        remap[0] = 0;
+        nodes.push(Node {
+            zone: Zone {
+                rect: root,
+                ..self.window()
+            },
+            first: 0,
+            end: 0,
+        });
+        // Parents always precede their children. Clip once and translate
+        // indices instead of rebuilding containment from the smaller boxes.
+        for (old, node) in self.nodes.iter().enumerate() {
+            let at = remap[old];
+            if at == NONE {
+                continue;
+            }
+            let first = nodes.len() as u32;
+            for k in node.first..node.end {
+                if *left == 0 {
+                    break;
+                }
+                let zone = self.nodes[k as usize].zone;
+                if let Some(rect) = local(zone.rect) {
+                    remap[k as usize] = nodes.len() as u32;
+                    nodes.push(Node {
+                        zone: Zone { rect, ..zone },
+                        first: 0,
+                        end: 0,
+                    });
+                    *left -= 1;
+                    child_count += usize::from(zone.kind == ZoneKind::Child);
+                }
+            }
+            nodes[at as usize].first = first;
+            nodes[at as usize].end = nodes.len() as u32;
+        }
+        let placed = self
+            .placed
+            .iter()
+            .map(|&i| remap[i as usize])
+            .filter(|&i| i != NONE)
+            .collect();
+        nodes.shrink_to_fit();
+        let mut copy = Self {
+            revision: self.revision,
+            children: child_count,
+            nodes,
+            placed,
+            bridge_px: self.bridge_px,
+            near_px: self.near_px,
+            alternate: Vec::new(),
+            native: None,
+            page: None,
+        };
+        if let Some(native) = &self.native
+            && let Some(client) = local(native.client)
+            && let Some(tree) = native.tree.captured(crop, left)
+        {
+            copy.native = Some(Box::new(NativeHits {
+                tree: std::sync::Arc::new(tree),
+                client,
+                picture_targets: Vec::new(),
+            }));
+        }
+        for (regions, tree) in &self.alternate {
+            let visible: Vec<_> = regions.iter().copied().filter_map(local).collect();
+            if !visible.is_empty()
+                && let Some(tree) = tree.captured(crop, left)
+            {
+                copy.alternate.push((visible, tree));
+            }
+        }
+        if let Some(page) = &self.page {
+            let mut retained = PageHits::default();
+            for tree in &page.dialogs {
+                if let Some(tree) = tree.captured(crop, left) {
+                    retained.dialogs.push(tree);
+                }
+            }
+            if let Some((tree, scale)) = &page.under_layers
+                && let Some(tree) = tree.captured(crop, left)
+            {
+                retained.under_layers = Some((tree, *scale));
+            }
+            for &(tile, link) in &page.thumbnails {
+                if *left == 0 {
+                    break;
+                }
+                if let (Some(t), Some(l)) = (local(tile), local(link)) {
+                    retained.thumbnails.push((t, l));
+                    *left -= 1;
+                }
+            }
+            for field in page.fields.iter().copied().filter_map(local).take(*left) {
+                retained.fields.push(field);
+                *left -= 1;
+            }
+            copy.page = Some(Box::new(retained));
+        }
+        Some(copy)
+    }
+}
+
+#[cfg(test)]
+mod spotlight_tests {
+    use super::*;
+    fn rect(x: i32, w: i32) -> Rect {
+        Rect {
+            left: x,
+            top: 0,
+            right: x + w,
+            bottom: 120,
+        }
+    }
+    fn part(r: Rect) -> Zone {
+        Zone {
+            rect: r,
+            kind: ZoneKind::Part,
+            depth: 1,
+            raw_depth: 0,
+            control: 50000,
+        }
+    }
+    #[test]
+    fn clipping_preserves_nested_levels_and_z_order_on_a_negative_monitor() {
+        let tree = ZoneTree::at_scale(
+            rect(-600, 900),
+            [
+                part(rect(-500, 500)),
+                part(rect(-430, 130)),
+                part(rect(-415, 130)),
+                part(rect(50, 90)),
+            ],
+            ZoneScale::new(150),
+        );
+        let mut remaining = 4000;
+        let copy = tree.captured(rect(-460, 440), &mut remaining).unwrap();
+        assert_eq!(copy.window().rect, rect(0, 440));
+        assert_eq!(copy.bridge_px, tree.bridge_px);
+        assert_eq!(
+            copy.chain(Point { x: 60, y: 4 }).last().unwrap().rect,
+            rect(45, 130)
+        );
+        assert_eq!(remaining, 3996);
+        assert!(
+            copy.zones()
+                .all(|z| z.rect.left >= 0 && z.rect.right <= 440)
+        );
+    }
+    #[test]
+    fn the_budget_is_shared_by_all_windows_and_native_alternates() {
+        let window = rect(0, 600);
+        let tree = ZoneTree::new(window, [part(rect(44, 100)), part(rect(180, 160))]);
+        let tree = tree
+            .clone()
+            .with_native_hits(std::sync::Arc::new(tree), window, vec![]);
+        let mut left = 5;
+        let copy = tree.captured(window, &mut left).unwrap();
+        assert_eq!(left, 0);
+        assert!(tree.captured(window, &mut left).is_none());
+        assert_eq!(copy.len() + copy.native.unwrap().tree.len(), 5);
+    }
+}

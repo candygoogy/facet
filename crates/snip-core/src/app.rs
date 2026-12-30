@@ -1763,6 +1763,7 @@ impl From<&Result<(), snip_output::ClipError>> for CopyEnd {
 
 /// A capture while its preview shows or its save runs.
 struct LastCapture {
+    parts: crate::overlay_window::Retained,
     id: u64,
     bitmap: Arc<Bitmap>,
     /// Where to warn if no card can show. A forced close has its own status toast.
@@ -1831,6 +1832,7 @@ fn file_plan(
 
 /// What an editor opened from the corner card starts with.
 struct EditorFrom {
+    parts: crate::overlay_window::Retained,
     area: Option<Rect>,
     /// The card's picture: the one copied and saved, shared, not copied again.
     picture: Arc<Bitmap>,
@@ -1845,6 +1847,7 @@ struct EditorFrom {
 /// only way a PrtScn capture or a game's instant capture reaches the editor.
 fn editor_from_card(last: &LastCapture) -> EditorFrom {
     EditorFrom {
+        parts: last.parts.clone(),
         area: last.warning_area,
         picture: Arc::clone(&last.bitmap),
         file: last.saved.clone(),
@@ -1861,6 +1864,7 @@ impl LastCapture {
         corner_card: bool,
     ) -> LastCapture {
         LastCapture {
+            parts: None,
             id,
             bitmap,
             warning_area: Some(Rect::default()),
@@ -1885,6 +1889,7 @@ impl LastCapture {
             self.saved.clone(),
             self.corner_card,
         );
+        kept.parts = self.parts.clone();
         kept.warning_area = self.warning_area;
         if let Some(png) = &self.clip_png {
             kept = kept.with_clip_png(png.clone());
@@ -2782,6 +2787,7 @@ fn capture_toast(instant: Option<InstantKind>, output: CaptureOutput, saving: bo
 
 /// A confirmed capture whose picture is still on its way back from the graphics card.
 struct Reading {
+    parts: crate::overlay_window::Retained,
     id: u64,
     coming: Coming,
     /// The selection's bounds, where the toast shows.
@@ -7105,6 +7111,7 @@ impl App {
                 None,
                 CaptureOutput::Image,
                 CaptureSource {
+                    parts: None,
                     frozen,
                     read: None,
                     attempt: Some(capture_id),
@@ -7667,6 +7674,7 @@ impl App {
         output: CaptureOutput,
         CaptureSource {
             mut frozen,
+            parts,
             read,
             attempt,
         }: CaptureSource,
@@ -7820,6 +7828,7 @@ impl App {
             over_fade: false,
         });
         self.reading = Some(Reading {
+            parts,
             id,
             coming,
             bounds: region_bounds(&region),
@@ -8134,6 +8143,7 @@ impl App {
         }
         let format = self.settings.screenshots.format;
         let mut last = LastCapture::new(id, Arc::clone(&bitmap), black, auto_save, r.corner_card);
+        last.parts = r.parts.clone();
         last.warning_area = Some(r.bounds);
         // A saved PNG file stands for the kept capture: the clipboard's PNG (4 to 10 MB at
         // 4K) is held only when no such file is coming.
@@ -8748,6 +8758,7 @@ impl App {
             let picture = Arc::clone(&n.picture);
             let mut l = LastCapture::new(n.capture, picture, false, n.auto_save, card);
             l.saved = saved;
+            l.parts = kept.parts.clone();
             l.warning_area = area;
             l
         });
@@ -8827,6 +8838,7 @@ impl App {
         picture: Arc<Bitmap>,
         file: Option<PathBuf>,
         area: Option<Rect>,
+        parts: crate::overlay_window::Retained,
     ) {
         if let Some(editor) = self.editors.iter().find(|e| e.capture_id() == Some(id)) {
             editor.show_capture();
@@ -8836,7 +8848,7 @@ impl App {
         match self.open_editor(picture, file, None) {
             Ok(()) => {
                 if let Some(e) = self.editors.last() {
-                    e.frame_capture_area(area);
+                    e.captured(area, parts);
                     e.track_capture(id);
                 }
             }
@@ -9034,11 +9046,17 @@ impl App {
             PreviewAction::Open => {
                 let Some(from) = from else { return };
                 if from.file_coming || self.kept.get(capture).is_some() {
-                    self.open_notified_editor(capture, from.picture, from.file, from.area);
+                    self.open_notified_editor(
+                        capture,
+                        from.picture,
+                        from.file,
+                        from.area,
+                        from.parts,
+                    );
                 } else if let Err(e) = self.open_editor(from.picture, from.file, None) {
                     warn!("preview: cannot open the editor: {e}");
                 } else if let Some(e) = self.editors.last() {
-                    e.frame_capture_area(from.area);
+                    e.captured(from.area, from.parts);
                 }
             }
             PreviewAction::SaveElsewhere => {
@@ -9337,6 +9355,7 @@ impl App {
             // Keep the write independent of the pin's lifetime. Closing a pin
             // also clears its pending PNG and can happen before the reply.
             let mut last = LastCapture::new(id, Arc::clone(&bitmap), false, true, true);
+            last.parts = r.parts.clone();
             last.warning_area = Some(r.bounds);
             if let FilePlan::AutoInto(folder) = plan {
                 let format = self.settings.screenshots.format;
@@ -13177,6 +13196,7 @@ mod tests {
             app.pin_delivery = pin;
             let picture = Bitmap::new(snip_geometry::Size { w: 64, h: 32 });
             let source = CaptureSource {
+                parts: None,
                 frozen: snip_capture::Frozen::from_pictures(
                     &renderer.device(),
                     &layout,
@@ -13286,6 +13306,7 @@ mod tests {
                 let (sender, _receiver) = snip_output::picture_channel();
                 app.stage = Stage::Copying(4);
                 app.reading = Some(Reading {
+                    parts: None,
                     id: 4,
                     coming: Coming::Read(start_read(&frozen, &Region::Rect(bounds)).unwrap()),
                     bounds,
@@ -16070,6 +16091,19 @@ mod tests {
         assert!(preview_wanted(&last.note(), &s));
     }
 
+    #[test]
+    fn spotlight_geometry_follows_the_card_and_the_compressed_notification() {
+        let mut last = capture(false);
+        let parts = crate::overlay_window::Parts::sample();
+        last.parts = Some(parts.clone());
+        let mut kept = last.kept();
+        let from = editor_from_card(&last);
+        drop(last);
+        kept.let_go();
+        assert!(Arc::ptr_eq(&parts, from.parts.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(&parts, kept.parts.as_ref().unwrap()));
+    }
+
     /// The last capture as `on_read` makes it, auto-saved or not.
     fn capture(auto_save: bool) -> LastCapture {
         LastCapture::new(
@@ -18135,6 +18169,7 @@ enabled = false
                 None,
                 output,
                 CaptureSource {
+                    parts: None,
                     frozen,
                     read: None,
                     attempt: Some(id),
@@ -18510,6 +18545,7 @@ enabled = false
                 None,
                 CaptureOutput::Image,
                 CaptureSource {
+                    parts: None,
                     frozen,
                     read: None,
                     attempt: Some(index as u64 + 1),

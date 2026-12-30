@@ -128,6 +128,7 @@ mod narrator;
 mod row_copy;
 mod scan_glow;
 mod sharing;
+mod spotlight;
 mod unsaved;
 
 const CLASS: PCWSTR = w!("snip editor");
@@ -798,6 +799,8 @@ struct State {
     framing: Option<Box<frame::Active>>,
     frame_style: snip_settings::frame::Style,
     capture_area: Option<Rect>,
+    captured_parts: crate::overlay_window::Retained,
+    spot: Option<Box<spotlight::Active>>,
     hwnd: HWND,
     /// Shared with the other editors and, from Core, the overlay.
     renderer: Rc<Renderer>,
@@ -1581,6 +1584,8 @@ impl Editor {
             framing: None,
             frame_style: options.frame_style,
             capture_area: None,
+            captured_parts: None,
+            spot: None,
             hwnd,
             built_on: renderer.generation(),
             recover_after: None,
@@ -1798,7 +1803,8 @@ impl Editor {
         self.state.try_borrow().is_ok_and(|s| s.is_modified())
     }
 
-    pub(crate) fn frame_capture_area(&self, area: Option<Rect>) {
+    pub(crate) fn captured(&self, area: Option<Rect>, parts: crate::overlay_window::Retained) {
+        self.state.borrow_mut().captured_parts = parts;
         self.state.borrow_mut().capture_area = area.filter(|r| r.width() > 0 && r.height() > 0);
     }
 
@@ -1956,6 +1962,8 @@ impl Editor {
         let mut s = self.state.try_borrow_mut().ok()?;
         let framed = if s.markup.doc.frame().is_some() {
             Some(s.frame_input(RowRead::Wait, None)?)
+        } else if s.markup.doc.spotlight().is_some() {
+            Some(SaveInput::Ready(s.output_pixels()?))
         } else {
             None
         };
@@ -2891,6 +2899,7 @@ impl State {
                 Some(LRESULT(0))
             }
             WM_MOUSELEAVE => {
+                self.spot_move(None);
                 self.tracking_leave = false;
                 self.markup.hover(None);
                 if let Some(k) = &mut self.picker {
@@ -3184,6 +3193,7 @@ impl State {
         if !self.pressing && !self.markup.pressed() {
             return;
         }
+        self.spot_cancel();
         self.pressing = false;
         self.press_boost = None;
         self.pacer.disarm_cooldown();
@@ -3236,6 +3246,9 @@ impl State {
         }
         let on_controls = self.markup.over_controls(p);
         let flyout_open = self.markup.flyout.is_some();
+        if !on_controls && self.spot_down(p, mods.shift) {
+            return;
+        }
         if !on_controls
             && !flyout_open
             && let Some(k) = &mut self.picker
@@ -3321,6 +3334,9 @@ impl State {
                 self.click_flyout(id, p);
             }
             Route::ToFlyout(ControlId::ZoomLevel) => self.zoom_slide(p.x),
+            Route::ToFlyout(ControlId::SpotItem(
+                item @ (snip_render::SpotItem::Dim | snip_render::SpotItem::Blur),
+            )) => self.spot_item(item, p),
             Route::ToFlyout(ControlId::FrameItem(item @ snip_render::FrameItem::Slider(_))) => {
                 self.frame_item(item, p)
             }
@@ -3378,6 +3394,10 @@ impl State {
             self.crop_to(d, p);
             return;
         }
+        if self.dragging_light() {
+            self.spot_move(Some(p));
+            return;
+        }
         if self.markup.inking() && self.ink.is_some() {
             self.add_ink(p, mods);
             return;
@@ -3394,6 +3414,9 @@ impl State {
                     self.auto.note(e);
                 }
                 Route::ToFlyout(ControlId::ZoomLevel) => self.zoom_slide(p.x),
+                Route::ToFlyout(ControlId::SpotItem(
+                    item @ (snip_render::SpotItem::Dim | snip_render::SpotItem::Blur),
+                )) => self.spot_item(item, p),
                 Route::ToFlyout(ControlId::FrameItem(item @ snip_render::FrameItem::Slider(_))) => {
                     self.frame_item(item, p)
                 }
@@ -3408,6 +3431,9 @@ impl State {
         }
         // Nothing held: hover, the tooltip's wait, the colour picker's magnifier.
         self.markup.hover(Some(p));
+        if self.spotting() {
+            self.spot_move(Some(p));
+        }
         let on_markup = self.markup.over_controls(p);
         // The picker's bar, under the flyouts; no tooltip while its menu is open.
         let on_picker = self.picker.as_mut().and_then(|k| {
@@ -3491,6 +3517,10 @@ impl State {
 
     fn left_up(&mut self, p: Point, mods: Mods) {
         self.note_trace_input();
+        if self.dragging_light() {
+            self.spot_up(p, mods.shift);
+            return;
+        }
         if let Some(d) = self.crop_drag.take() {
             self.crop_to(d, p);
             self.release();
@@ -3545,7 +3575,12 @@ impl State {
             Route::ToTool(e) => self.auto.note(e),
             Route::ToToolbar(id) => self.click_toolbar(id, mods.shift),
             Route::ToFlyout(ControlId::ZoomLevel) => self.zoom_slide(p.x),
-            Route::ToFlyout(id) => self.click_flyout(id, p),
+            Route::ToFlyout(id) => {
+                self.click_flyout(id, p);
+                if let Some(active) = &mut self.spot {
+                    active.slider = false;
+                }
+            }
             Route::ToSelection | Route::ToText | Route::Swallowed => {}
         }
         self.markup.refresh_toolbar();
@@ -3653,6 +3688,16 @@ impl State {
         if matches!(self.resting, Some(TipTarget::Grip(..))) {
             self.hide_tooltip();
         }
+        let keys = wp.0 & 0xffff;
+        // The wheel's position is in screen coordinates.
+        let at = client_point(lp);
+        let mut pt = POINT { x: at.x, y: at.y };
+        // SAFETY: our window; `pt` is a live local.
+        let _ = unsafe { ScreenToClient(self.hwnd, &mut pt) };
+        let ctrl = keys & 0x8 != 0;
+        if !ctrl && !horizontal && self.spot_wheel(Point { x: pt.x, y: pt.y }, delta) {
+            return;
+        }
         self.wheeled = true;
         if self.zoom_glide.is_some() {
             (self.zoom, self.pan) = self.shown_view_at(now);
@@ -3670,13 +3715,6 @@ impl State {
                 self.parts.push(self.canvas());
             }
         }
-        let keys = wp.0 & 0xffff;
-        // The wheel's position is in screen coordinates.
-        let at = client_point(lp);
-        let mut pt = POINT { x: at.x, y: at.y };
-        // SAFETY: our window; `pt` is a live local.
-        let _ = unsafe { ScreenToClient(self.hwnd, &mut pt) };
-        let ctrl = keys & 0x8 != 0;
         if ctrl && !horizontal {
             let n = notches(&mut self.wheel_rest, delta);
             if n != 0 {
@@ -3740,7 +3778,14 @@ impl State {
         let cropping = self.crop.is_some();
         match k {
             EditorKey::Escape => {
+                if self.spotting() {
+                    self.spot_cancel();
+                    if self.pressing {
+                        self.release();
+                    }
+                }
                 if self.markup.close_flyout() {
+                    self.markup.refresh_toolbar();
                 } else if self.picker.is_some() {
                     // The picker's bar: its menu closes, else Back.
                     self.picker_key(VK_ESCAPE.0, false, false);
@@ -3812,6 +3857,10 @@ impl State {
     /// A tool's drag under way ends where it last went, as one undo step, before a copy or
     /// a save, so the output holds it.
     fn finish_drag(&mut self) {
+        if self.dragging_light() {
+            self.end_light(None, false, true);
+            self.release();
+        }
         let e = self.markup.finish_drag();
         if e == Effect::Changed {
             self.markup.refresh_toolbar();
@@ -3822,6 +3871,7 @@ impl State {
     /// Undo (`back`) or redo; a step that changed the crop shows the new part fitted.
     fn history(&mut self, back: bool) {
         let crop = self.markup.doc.crop();
+        let old_spot = self.markup.doc.spotlight().cloned();
         let old = self.markup.doc.frame().cloned();
         let now = Instant::now();
         let before = self.frame_before(now);
@@ -3834,6 +3884,8 @@ impl State {
         self.auto.note(e);
         if self.markup.doc.crop() != crop {
             self.crop_changed(crop);
+        } else if old_spot.as_ref() != self.markup.doc.spotlight() {
+            self.spot_history(false);
         } else if old.as_ref() != self.markup.doc.frame() {
             self.frame_history(before, now);
         }
@@ -3854,6 +3906,9 @@ impl State {
     }
 
     fn click_toolbar(&mut self, id: ControlId, shift: bool) {
+        if self.spotting() {
+            self.spot_cancel();
+        }
         if !matches!(id, ControlId::AddText | ControlId::Undo | ControlId::Redo) {
             self.auto.note(self.markup.finish_label(true));
         }
@@ -3879,7 +3934,8 @@ impl State {
                     self.open_picker();
                 }
             }
-            ControlId::Undo | ControlId::Redo if self.framing.is_some() => {
+            ControlId::Spotlight => self.toggle_spot(),
+            ControlId::Undo | ControlId::Redo if self.framing.is_some() || self.spot.is_some() => {
                 self.markup.close_flyout();
                 self.history(id == ControlId::Undo);
             }
@@ -3932,6 +3988,7 @@ impl State {
             s.markup.close_flyout();
         };
         match id {
+            ControlId::SpotItem(item) => self.spot_item(item, p),
             ControlId::FrameItem(item) => self.frame_item(item, p),
             ControlId::ZoomIn => {
                 close(self);
@@ -5448,7 +5505,9 @@ impl State {
         let b = Arc::new(b);
         // The staging texture is always just the finished source crop. A
         // new frame or an undo while it was pending invalidates the reply.
-        if self.framing.is_some() && self.markup.doc.revision() != *revision {
+        if (self.framing.is_some() || self.spot.is_some())
+            && self.markup.doc.revision() != *revision
+        {
             self.drop_copy_back();
             self.auto.not_copied();
             return;
@@ -6376,6 +6435,10 @@ impl State {
         }
         self.animations = on;
         if !on {
+            if self.spot.is_some() {
+                self.spot_history(true);
+                self.stop_spot_motion();
+            }
             self.stop_frame_motion();
         }
         self.crop_motion.set_enabled(on);
@@ -7121,6 +7184,7 @@ impl State {
             || self.flyout_looks.running(now)
             || self.row_motion.running(now)
             || self.row_looks.running(now)
+            || self.spot_running(now)
             || self.frame_running(now)
             || self.crop_motion.running(now)
             || self.tip_motion.running(now)
@@ -7736,6 +7800,10 @@ impl State {
         // The canvas while a zoom glides or the crop tool's marks and dim come or go, and
         // once more where they land. Round a crop of the whole picture with the view
         // still, no dim shows: its marks only.
+        if self.spot_running(now) {
+            self.spot_dirty();
+            self.deferred = true;
+        }
         if gliding || self.frame_running(now) || self.crop_motion.running(now) {
             match self.crop_painted(Some(now)) {
                 Some((c, _))
@@ -8138,12 +8206,15 @@ impl State {
         let shown_px = outer_px(shown);
         let fade = around.unwrap_or(0.0);
         paint_canvas_faded(p, canvas, shown_px, 1.0 - fade, self.dark, self.scale);
-        // The picture's part `part` with its drawing, shown at `shown`.
+        let spot_time = at.unwrap_or_else(|| self.frame_now());
+        let spot = self.spot_layer(p, part, spot_time);
         let paint_part = |p: &mut Painter<'_>, part: Rect, shown: RectF| {
             if let Some(image) = &self.image {
                 // A wheel burst, or a zoom gliding: the quick interpolation until it settles
                 // (a panel's glass shows where the zoom lands from its start).
-                if self.wheeling || (at.is_some() && self.zoom_glide.is_some()) {
+                if spot && part == self.visible() {
+                    self.draw_spot(p, image, part, shown, spot_time);
+                } else if self.wheeling || (at.is_some() && self.zoom_glide.is_some()) {
                     p.bitmap_quick(image, part, shown);
                 } else {
                     p.bitmap(image, part, shown);
@@ -8241,6 +8312,7 @@ impl State {
             } else {
                 paint_part(p, part, shown);
             }
+            self.spot_outline(p, spot_time);
             paint_picture_edge_faded(p, shown_px, 1.0 - fade, self.dark, self.scale);
             // The whole picture round the part kept, dimmed, with its own shadow and edge:
             // one layer at the fade's opacity, so that over the part kept only the dim

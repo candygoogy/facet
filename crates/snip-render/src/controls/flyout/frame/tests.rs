@@ -311,3 +311,184 @@ fn offscreen_frame_board() {
     crate::contrast::set(None);
     fs::write(dir.join("fixtures.txt"), report).unwrap();
 }
+
+#[test]
+fn spotlight_only_in_the_editor_with_two_independent_tracks() {
+    use crate::{SpotItem, SpotPanel};
+    let overlay = markup_toolbar(
+        ToolbarKind::Overlay,
+        100,
+        Tool::Select,
+        &default_style(),
+        true,
+        false,
+        TextTools::Off,
+        RecordAction::Hidden,
+    );
+    assert!(
+        !overlay
+            .controls
+            .iter()
+            .any(|c| c.id == ControlId::Spotlight)
+    );
+    for scale in [100, 150, 200] {
+        let px = |d| dip_to_px(d, scale);
+        for (w, h) in [(402., 350.), (720., 490.), (1160., 680.)] {
+            let bar = row(scale, px(w));
+            let i = bar
+                .controls
+                .iter()
+                .position(|c| c.id == ControlId::Spotlight)
+                .expect("Spotlight button");
+            assert_eq!(bar.controls[i + 1].id, ControlId::Frame);
+            let panel = SpotPanel {
+                label: "Area",
+                size: Size { w: 100, h: 50 },
+                count: 1,
+                parts: false,
+                steps: [false; 2],
+                dim: 60,
+                blur: 0,
+            };
+            let fly = flyout(
+                FlyoutKind::Spotlight(panel),
+                bar.controls[i].rect,
+                sized(px(w), px(h)),
+                scale,
+                &default_style(),
+            );
+            assert!(fly.rect.left >= 0 && fly.rect.right <= px(w) && fly.rect.bottom <= px(h));
+            for (key, value, lo, hi) in [
+                (SpotItem::Dim, 60., 20., 90.),
+                (SpotItem::Blur, 0., 0., 100.),
+            ] {
+                let id = ControlId::SpotItem(key);
+                let slider = fly.slider_for(id).unwrap();
+                assert_eq!((slider.value, slider.min, slider.max), (value, lo, hi));
+                let r = fly.controls.iter().find(|c| c.id == id).unwrap().rect;
+                assert_eq!(
+                    fly.hit(Point {
+                        x: (r.left + r.right) / 2,
+                        y: (r.top + r.bottom) / 2
+                    }),
+                    Some(id)
+                );
+            }
+        }
+    }
+}
+
+/// Read only synthetic pixels from the approved board when requested.
+/// Use the actual flyout, command row and picture painter at each scale.
+#[test]
+fn offscreen_spotlight_board() {
+    use crate::{SpotItem, SpotPanel, SpotlightLayer};
+    use snip_draw::Document;
+    use snip_geometry::Bitmap;
+    use std::{fs, path::PathBuf};
+    let Some(dir) = std::env::var_os("FACET_SPOT_PROOF").map(PathBuf::from) else {
+        return;
+    };
+    let mut source = Bitmap::new(Size { w: 640, h: 470 });
+    source.bgra = fs::read(dir.join("source.bgra")).unwrap();
+    assert_eq!(source.bgra.len(), 640 * 470 * 4);
+    let doc = Document::new(source.size);
+    let crop = sized(640, 470);
+    let light = sized(71, 29).translate(291, 207);
+    let renderer = Renderer::new(Backend::Software).unwrap();
+    let image = renderer.image(&source).unwrap();
+    let mut report = String::new();
+    let model = SpotPanel {
+        label: "Button",
+        size: Size { w: 71, h: 29 },
+        count: 1,
+        parts: true,
+        steps: [false, true],
+        dim: 60,
+        blur: 0,
+    };
+    for (theme, dark) in [("dark", true), ("light", false), ("contrast", true)] {
+        crate::contrast::set((theme == "contrast").then_some(crate::contrast::NIGHT_SKY));
+        for scale in [100, 150, 200] {
+            let px = |d| dip_to_px(d, scale);
+            let (w, h) = (px(1000.), px(542.));
+            let mut bar = row(scale, w);
+            for c in &mut bar.controls {
+                if c.id == ControlId::Spotlight {
+                    c.state = ControlState::Checked;
+                } else if c.state == ControlState::Checked {
+                    c.state = ControlState::Normal;
+                }
+            }
+            let anchor = bar
+                .controls
+                .iter()
+                .find(|c| c.id == ControlId::Spotlight)
+                .unwrap()
+                .rect;
+            let fly = flyout(
+                FlyoutKind::Spotlight(model),
+                anchor,
+                sized(w, h),
+                scale,
+                &default_style(),
+            );
+            assert!(fly.slider_for(ControlId::SpotItem(SpotItem::Dim)).is_some());
+            let mut target = renderer
+                .offscreen(Size {
+                    w: w as u32,
+                    h: h as u32,
+                })
+                .unwrap();
+            let mut p = target.begin().unwrap();
+            let accent = if dark {
+                [247, 209, 96, 255]
+            } else {
+                [184, 103, 0, 255]
+            };
+            p.clear(if theme == "contrast" {
+                [0, 0, 0, 255]
+            } else if dark {
+                [33, 33, 33, 255]
+            } else {
+                [244, 244, 244, 255]
+            });
+
+            let shown = sized(px(640.), px(470.)).translate(px(22.), px(62.));
+            crate::paint_canvas(
+                &mut p,
+                Rect {
+                    left: 0,
+                    top: bar.rect.bottom,
+                    right: w,
+                    bottom: h,
+                },
+                shown,
+                dark,
+                scale,
+            );
+            let mut layer = SpotlightLayer::default();
+            layer.prepare(&mut p, &image, &doc, crop, crop, 60, 0, None);
+            layer.paint(
+                &mut p,
+                &image,
+                crop,
+                shown.into(),
+                &[(light.into(), 1.)],
+                1.,
+            );
+            paint_command_row(&mut p, &bar, dark, accent, None, &Motion::SETTLED);
+            paint_flyout(&mut p, &fly, dark, accent, None, &Motion::SETTLED);
+            p.finish().unwrap();
+            let actual = target.read_back().unwrap();
+            let id = format!("spot-{theme}-{scale}");
+            fs::write(dir.join(format!("{id}.bgra")), actual.bgra).unwrap();
+            report.push_str(&format!(
+                "{id} {w} {h} {} {} {} {}\n",
+                fly.rect.left, fly.rect.top, fly.rect.right, fly.rect.bottom
+            ));
+        }
+    }
+    crate::contrast::set(None);
+    fs::write(dir.join("fixtures.txt"), report).unwrap();
+}

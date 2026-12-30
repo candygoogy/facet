@@ -2344,3 +2344,6 @@ mod tests {
         }
     }
 }
+
+mod spotlight;
+pub use spotlight::SpotlightLayer;

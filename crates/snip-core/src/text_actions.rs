@@ -1122,6 +1122,43 @@ mod tests {
     }
 
     #[test]
+    fn spotlight_keeps_dimmed_words_readable_but_covering_them_still_works() {
+        use snip_draw::spotlight::{Light, Spotlight};
+        let t = ready(contacts());
+        let mut d = doc();
+        let all = |d: &Document| t.copy_all(&redacted_rects(d, Point::default())).unwrap();
+        let before = all(&d);
+        let light = Light {
+            rect: snip_geometry::Rect {
+                left: 1,
+                top: 1,
+                right: 8,
+                bottom: 9,
+            },
+            part: None,
+        };
+        assert!(d.set_spotlight(
+            Spotlight {
+                dim: 90,
+                blur: 100,
+                lights: vec![light]
+            },
+            false
+        ));
+        assert_eq!(all(&d), before);
+        t.quick_redact(&mut d, AT_ZERO, RedactOptions::default());
+        assert_eq!(all(&d), "Mail [REDACTED]\r\n[REDACTED]\r\n[REDACTED]");
+        assert_eq!(remove_all_redactions(&mut d), ALL_REDACTIONS_REMOVED);
+        assert_eq!(all(&d), before);
+        d.add(Object::Blur(snip_draw::Blur {
+            rect: r(-20., -20., 420., 420.),
+            look: snip_draw::BlurLook::Blur,
+            strength: 10,
+        }));
+        assert!(!all(&d).contains("Mail"));
+    }
+
+    #[test]
     fn copied_text_says_redacted() {
         let t = ready(contacts());
         let mut d = doc();

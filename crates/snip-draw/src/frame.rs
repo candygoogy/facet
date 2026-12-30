@@ -63,23 +63,8 @@ pub fn accent(
         let y = sample(j, ny, crop.height());
         let mut hidden = [false; 128];
         for (_, obj) in doc.objects() {
-            let protected = match obj {
-                Object::Redaction(boxed) => boxed.rect.whole_pixels(),
-                Object::Blur(b) => {
-                    let r = b.rect.whole_pixels();
-                    if b.look == BlurLook::Blur {
-                        let amount = blur_feather(b.strength) as i32;
-                        Rect {
-                            left: r.left.saturating_sub(amount),
-                            top: r.top.saturating_sub(amount),
-                            right: r.right.saturating_add(amount),
-                            bottom: r.bottom.saturating_add(amount),
-                        }
-                    } else {
-                        r
-                    }
-                }
-                _ => continue,
+            let Some(protected) = protected(obj) else {
+                continue;
             };
             let row = crop.top + y;
             if row >= protected.top && row < protected.bottom {
@@ -129,6 +114,28 @@ pub fn accent(
     }
     let (weight, total) = buckets.into_iter().max_by(|a, b| a.0.total_cmp(&b.0))?;
     (weight > 0.).then(|| total / weight)
+}
+
+/// Pixels excluded from source sampling by Match and Spotlight.
+pub fn protected(obj: &Object) -> Option<Rect> {
+    Some(match obj {
+        Object::Redaction(boxed) => boxed.rect.whole_pixels(),
+        Object::Blur(b) => {
+            let r = b.rect.whole_pixels();
+            if b.look == BlurLook::Blur {
+                let amount = blur_feather(b.strength) as i32;
+                Rect {
+                    left: r.left.saturating_sub(amount),
+                    top: r.top.saturating_sub(amount),
+                    right: r.right.saturating_add(amount),
+                    bottom: r.bottom.saturating_add(amount),
+                }
+            } else {
+                r
+            }
+        }
+        _ => return None,
+    })
 }
 
 fn sample(i: u32, count: u32, side: u32) -> i32 {

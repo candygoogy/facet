@@ -45,6 +45,9 @@ impl State {
         if mods.ctrl && !is_arrow(vk) {
             return false;
         }
+        if self.spot_keys(vk, mods, repeat) {
+            return true;
+        }
         if self.markup.flyout.is_some() {
             return self.flyout_key(vk, mods);
         }
@@ -199,8 +202,7 @@ impl State {
             v if v == VK_HOME.0 => Some(false),
             _ => None,
         };
-        if let Some(id @ ControlId::FrameItem(snip_render::FrameItem::Slider(key))) =
-            self.flyout_focus
+        if let Some(id @ (ControlId::FrameItem(_) | ControlId::SpotItem(_))) = self.flyout_focus
             && let Some(s) = self.markup.flyout.as_ref().and_then(|f| f.slider_for(id))
         {
             let value = match (step, end) {
@@ -209,7 +211,7 @@ impl State {
                 (_, Some(false)) => s.min,
                 _ => return vk == VK_RETURN.0 || vk == VK_SPACE.0,
             };
-            self.frame_value(key, value as u8);
+            self.panel_value(id, value as u8);
             return true;
         }
         match (step, end, zoom) {

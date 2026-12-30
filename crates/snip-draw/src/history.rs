@@ -14,6 +14,7 @@ use crate::object::ObjectId;
 /// One undo step.
 #[derive(Debug, Clone)]
 pub(crate) enum Step {
+    Spotlight(Option<std::sync::Arc<crate::spotlight::Spotlight>>),
     /// An object came in or went out at `index`: `held` is `Some` while it is out.
     Presence {
         index: usize,
@@ -21,13 +22,23 @@ pub(crate) enum Step {
         held: Option<Stamped>,
     },
     /// The object at `index` was swapped; `other` is the version not in the document.
-    Replace { index: usize, other: Stamped },
+    Replace {
+        index: usize,
+        other: Stamped,
+    },
     /// Adjacent layers changed places. Swap the ID lookup mode along with them.
-    Reorder { back: usize, ordered: bool },
+    Reorder {
+        back: usize,
+        ordered: bool,
+    },
     /// "Erase all": `held` holds the objects while they are out (the document then has none).
-    Clear { held: Vec<(ObjectId, Stamped)> },
+    Clear {
+        held: Vec<(ObjectId, Stamped)>,
+    },
     /// The crop changed; `other` is the one not in force.
-    Crop { other: Option<Rect> },
+    Crop {
+        other: Option<Rect>,
+    },
     /// Only consecutive adjustments can amend an open frame step.
     Frame {
         other: Option<std::sync::Arc<crate::frame::Frame>>,
@@ -87,6 +98,17 @@ impl History {
 
     pub(crate) fn revision(&self) -> u64 {
         self.done.last().map_or(0, |(_, revision)| *revision)
+    }
+
+    pub(crate) fn amend_spotlight(&mut self) -> bool {
+        if self.undone.is_empty()
+            && self.is_modified()
+            && let Some((Step::Spotlight(_), revision)) = self.done.last_mut()
+        {
+            *revision = next_revision();
+            return true;
+        }
+        false
     }
 
     pub(crate) fn amend_frame(&mut self) -> bool {

@@ -15,6 +15,7 @@ mod ink;
 mod object;
 mod palette;
 mod rotate;
+pub mod spotlight;
 mod tools;
 
 pub use arrow::{arrow_head, constrain, head_half_width, head_length};

@@ -308,9 +308,10 @@ impl App {
         }
         let file = source.saved.clone();
         let area = source.warning_area;
+        let parts = source.parts.clone();
         match source.picture() {
             crate::notify::Picture::Whole(picture) => {
-                self.open_notified_editor(id, picture, file, area)
+                self.open_notified_editor(id, picture, file, area, parts)
             }
             crate::notify::Picture::Decode(decode) => {
                 let open = move |app: &mut App, picture| {
@@ -321,7 +322,7 @@ impl App {
                     if let Some(picture) = picture
                         && !app.away()
                     {
-                        app.open_notified_editor(id, picture, file, area);
+                        app.open_notified_editor(id, picture, file, area, parts);
                     }
                 };
                 if self

@@ -23,7 +23,9 @@ use crate::renderer::Image;
 use snip_text::REDACT_WARNING;
 
 mod frame;
+mod spotlight;
 pub use frame::{FrameItem, FramePanel, FrameSlider};
+pub use spotlight::{SpotItem, SpotPanel};
 mod format;
 pub use format::{FormatAction, FormatBar, FormatMenu};
 
@@ -32,6 +34,8 @@ pub use format::{FormatAction, FormatBar, FormatMenu};
 pub enum FlyoutKind {
     /// Frame options in the editor.
     Frame(FramePanel),
+    /// Spotlight editing controls.
+    Spotlight(SpotPanel),
     /// Formatting controls attached to the text tool.
     Caption(FormatBar),
     /// The pen's colours and thickness.
@@ -310,6 +314,7 @@ pub fn flyout(
     };
     let mut y = px(PAD);
     match kind {
+        FlyoutKind::Spotlight(panel) => panel.layout(&mut f, bounds),
         FlyoutKind::Frame(panel) => panel.layout(&mut f, bounds),
         FlyoutKind::Caption(bar) => {
             f.format_row(bar, bounds.right - bounds.left - 2 * px(EDGE_MARGIN))
@@ -571,7 +576,7 @@ pub fn flyout(
         }
     }
     let size = (f.rect.right - f.rect.left, f.rect.bottom - f.rect.top);
-    let at = if matches!(kind, FlyoutKind::Frame(_)) {
+    let at = if matches!(kind, FlyoutKind::Frame(_) | FlyoutKind::Spotlight(_)) {
         Point {
             x: (bounds.right - px(12.) - size.0).max(bounds.left),
             y: (anchor.bottom + px(12.))
@@ -1041,6 +1046,7 @@ impl FlyoutPainting<'_> {
         };
         let first = r.top + self.px(PAD);
         match f.kind {
+            FlyoutKind::Spotlight(panel) => self.spot_panel(p, panel),
             FlyoutKind::Frame(panel) => self.frame_panel(p, panel),
             FlyoutKind::Caption(bar) => self.format_row(p, bar),
             FlyoutKind::Pen | FlyoutKind::Highlighter => {

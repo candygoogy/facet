@@ -396,6 +396,7 @@ impl Decode {
 
 /// A capture a click on its notification can still open.
 pub(crate) struct Kept {
+    pub(crate) parts: crate::overlay_window::Retained,
     pub(crate) id: u64,
     /// Where to warn if Windows returns a failed save and no card can show.
     pub(crate) warning_area: Option<snip_geometry::Rect>,
@@ -414,6 +415,7 @@ impl Kept {
     pub(crate) fn pin(id: u64, png: Arc<Vec<u8>>, area: snip_geometry::Rect) -> Self {
         Self {
             id,
+            parts: None,
             warning_area: Some(area),
             picture: Picture::Decode(Decode {
                 capture: id,
@@ -433,6 +435,7 @@ impl Kept {
     ) -> Kept {
         Kept {
             id,
+            parts: None,
             warning_area: None,
             picture: Picture::Whole(picture),
             saved,

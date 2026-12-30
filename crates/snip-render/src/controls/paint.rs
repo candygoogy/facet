@@ -1649,6 +1649,27 @@ impl Painting<'_> {
                 &chevron_style,
                 secondary_on(t, shown.icon),
             );
+        } else if c.id == ControlId::Spotlight {
+            let cx = (r.left + r.right) * 0.5;
+            let cy = (r.top + r.bottom) * 0.5;
+            let u = (self.bar.scale_percent as f32 / 100.).min((r.right - r.left) / 20.);
+            let area = |w: f32, h: f32| RectF {
+                left: cx - w * u,
+                top: cy - h * u,
+                right: cx + w * u,
+                bottom: cy + h * u,
+            };
+            p.stroke_rect_dashed(
+                area(7.5, 7.5),
+                1.3 * u,
+                crate::Dashes {
+                    dash: 2.2 * u,
+                    gap: 2. * u,
+                    offset: 0.,
+                },
+                shown.icon,
+            );
+            p.fill_round_rect(area(4., 3.), 1.2 * u, shown.icon);
         } else if c.id == ControlId::Frame {
             let cx = (r.left + r.right) * 0.5;
             let cy = (r.top + r.bottom) * 0.5;
