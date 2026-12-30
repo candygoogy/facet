@@ -57,6 +57,7 @@ pub enum PictureChange {
 #[derive(Debug, Clone)]
 pub struct Document {
     canvas: Size,
+    capture_scale: u32,
     /// Back to front.
     objects: Vec<(ObjectId, Stamped)>,
     /// Creation order allows binary search until the first layer move.
@@ -73,6 +74,7 @@ impl Document {
     pub fn new(canvas: Size) -> Document {
         Document {
             canvas,
+            capture_scale: 100,
             objects: Vec::new(),
             ordered_by_id: true,
             crop: None,
@@ -86,6 +88,16 @@ impl Document {
     /// The picture's size.
     pub fn canvas(&self) -> Size {
         self.canvas
+    }
+
+    /// Record the source monitor once. Zoom and editor DPI changes leave it alone.
+    pub fn set_capture_scale(&mut self, percent: u32) {
+        self.capture_scale = percent;
+    }
+
+    /// Spotlight rounds only the painted aperture, in picture pixels.
+    pub fn light_radius(&self) -> f32 {
+        self.capture_scale as f32 * 0.04
     }
 
     /// Whether a pixel inside the crop must be sampled from the painted
@@ -112,6 +124,7 @@ impl Document {
     pub fn copy_for_painting(&self) -> Document {
         Document {
             canvas: self.canvas,
+            capture_scale: self.capture_scale,
             objects: self.objects.clone(),
             ordered_by_id: self.ordered_by_id,
             crop: self.crop,

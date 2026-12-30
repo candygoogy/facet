@@ -319,6 +319,11 @@ fn outputs_take_a_live_light_once_and_ignore_later_cancelled_previews() {
     let revision = s.markup.doc.revision();
     s.left_up(to, Mods::default());
     let pixels = s.output_pixels().unwrap();
+    let area = s.markup.doc.spotlight().unwrap().lights[0].rect;
+    assert_eq!(area.size(), Size { w: 47, h: 52 });
+    let corner = (area.left as u32, area.top as u32);
+    assert_eq!(pixels.pixel(corner.0, corner.1), Some([0, 0, 102, 255]));
+    assert_eq!(pixels.pixel(corner.0 + 4, corner.1), Some([0, 0, 255, 255]));
     assert_eq!(pixels.bgra[2], 102);
     assert_eq!(pixels.bgra[(40 * 256 + 98) * 4 + 2], 255);
     keyboard_drag(&mut s);

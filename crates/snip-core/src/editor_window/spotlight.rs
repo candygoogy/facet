@@ -156,6 +156,21 @@ impl State {
     }
 
     fn spot_panel(&mut self) -> SpotPanel {
+        // Prefer the monitor geometry saved at capture. Without retained
+        // parts, resolve the source monitor only when Spotlight first opens.
+        if self.spot.is_none()
+            && let Some(scale) = self
+                .captured_parts
+                .as_ref()
+                .and_then(|p| p.capture_scale())
+                .or_else(|| {
+                    work_area_for(self.capture_area?)
+                        .ok()
+                        .map(|(_, scale)| scale)
+                })
+        {
+            self.markup.doc.set_capture_scale(scale);
+        }
         let crop = self.visible();
         self.spot
             .get_or_insert_with(Default::default)
@@ -639,7 +654,9 @@ impl State {
             return;
         };
         let view = self.view();
-        active.motion.outline(p, view, self.scale, now);
+        active
+            .motion
+            .outline(p, view, self.scale, self.markup.doc.light_radius(), now);
         if let Some(at) = active.keyboard {
             let at = view.point(PointF {
                 x: at.x as f32,

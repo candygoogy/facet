@@ -2809,6 +2809,18 @@ impl<'a> Painter<'a> {
             f(self);
             return;
         };
+        self.clip_geometry(r, shape, (r.left, r.top), opacity, layer, f);
+    }
+
+    fn clip_geometry(
+        &mut self,
+        r: RectF,
+        shape: ID2D1Geometry,
+        offset: (f32, f32),
+        opacity: f32,
+        layer: Option<&ID2D1Layer>,
+        f: impl FnOnce(&mut Painter<'a>),
+    ) {
         let mut params = D2D1_LAYER_PARAMETERS1 {
             contentBounds: rect(r),
             geometricMask: ManuallyDrop::new(Some(shape)),
@@ -2820,8 +2832,8 @@ impl<'a> Painter<'a> {
         };
         params.maskTransform.M11 = 1.0;
         params.maskTransform.M22 = 1.0;
-        params.maskTransform.M31 = r.left;
-        params.maskTransform.M32 = r.top;
+        params.maskTransform.M31 = offset.0;
+        params.maskTransform.M32 = offset.1;
         // SAFETY: pushed and popped around `f`; the layer keeps its own reference to the
         // shape while it is pushed.
         unsafe { self.target.res.ctx.PushLayer(&params, layer) };
