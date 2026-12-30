@@ -2371,6 +2371,7 @@ enum Show {
     NotifyFailure(u64),
     Failure(u64),
     SaveWarning(u64, Rect),
+    SettingsNotSaved,
 }
 
 /// Where the last confirmed capture is on its way to the clipboard. The UI thread never
@@ -2611,6 +2612,8 @@ impl TextNotice {
 #[derive(Default)]
 struct Held {
     toast: Option<(Rect, ToastSays)>,
+    /// Told once per file version. A later toast must not displace it before unlock.
+    settings_not_saved: bool,
     /// A recording's notice, as [`App::show_clip_notice`] takes it.
     clip: Option<(u64, ClipNotice, bool)>,
 }
@@ -4662,7 +4665,9 @@ impl App {
         if next.is_some() || busy || held {
             return next;
         }
-        self.next_recovery()
+        self.next_recovery().or_else(|| {
+            (self.held.settings_not_saved && self.toast.is_none()).then_some(Show::SettingsNotSaved)
+        })
     }
 
     /// Shows the next window that waits, if it may show now; logs the capture's breakdown
@@ -4723,6 +4728,10 @@ impl App {
                 if let Some(f) = self.waiting.recovery.get_mut(id) {
                     f.warning = Some(state);
                 }
+            }
+            Some(Show::SettingsNotSaved) => {
+                self.held.settings_not_saved = false;
+                self.settings_toast(SETTINGS_NOT_SAVED);
             }
             None => self.stage_toast(),
         }
@@ -6091,14 +6100,16 @@ impl App {
         }
         self.waiting.retry_delivery();
         self.schedule_device_retry();
-        let Held { toast, clip } = std::mem::take(&mut self.held);
-        if let Some((id, clip, auto_save)) = clip {
+        if let Some((id, clip, auto_save)) = self.held.clip.take() {
             self.show_clip_notice(id, clip, auto_save);
         }
-        if let Some((area, says)) = toast {
+        if let Some((area, says)) = self.held.toast.take() {
             self.show_toast(area, says);
         }
-        if self.waiting.card || !self.waiting.recovery.pending.is_empty() {
+        if self.held.settings_not_saved
+            || self.waiting.card
+            || !self.waiting.recovery.pending.is_empty()
+        {
             self.show_waiting();
         }
     }
@@ -10201,7 +10212,10 @@ impl App {
     /// counts.
     fn tell_not_saved(&mut self) {
         if !std::mem::replace(&mut self.not_saved_told, true) {
-            self.settings_toast(SETTINGS_NOT_SAVED);
+            self.held.settings_not_saved = self.locked == Some(true);
+            if !self.held.settings_not_saved {
+                self.settings_toast(SETTINGS_NOT_SAVED);
+            }
         }
     }
 
@@ -19244,6 +19258,30 @@ enabled = false
                 app.apply_reloaded_settings(reloader.load(Some((&stop, &mut seen))).unwrap());
             }
         }
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_settings_refusal_held_while_locked_survives_another_toast() {
+        let dir = scratch_dir("watch-refused-locked");
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "[general]\nfirst_run_done = true\n").unwrap();
+        let mut app = headless_app(&dir);
+        drop(app.watcher.take());
+        let (send, toasts) = std::sync::mpsc::channel();
+        app.test_toast = Some(send);
+        app.set_locked(true);
+        app.tell_not_saved();
+        app.show_toast(Rect::default(), ToastSays::Copied);
+        app.tell_not_saved();
+        assert!(toasts.try_recv().is_err());
+        app.set_locked(false);
+        app.run_pending();
+        app.show_waiting();
+        assert_eq!(toasts.try_recv().unwrap(), ToastSays::Copied);
+        assert_eq!(toasts.try_recv().unwrap().text(), SETTINGS_NOT_SAVED);
+        assert!(toasts.try_recv().is_err());
         drop(app);
         let _ = std::fs::remove_dir_all(dir);
     }
