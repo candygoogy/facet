@@ -34,23 +34,18 @@ pub(super) struct Active {
 
 impl Active {
     fn hit(&mut self, parts: &Retained, at: Point, crop: Rect) -> Option<Light> {
-        let part = parts
-            .as_ref()
-            .and_then(|parts| self.picker.pick(parts, at, crop, None));
-        if let Some(z) = part {
-            if let Some(old) = self.current
-                && old.part.is_some()
-                && self.picker.contains(old.rect)
-                && old.part.is_some_and(|(p, _)| p == at)
-            {
-                return Some(old);
-            }
-            return Some(Light {
-                rect: z.rect,
-                part: Some((at, z)),
-            });
-        }
-        None
+        // A wheel choice can cross the default chain. Recheck it against
+        // the expanded list at the same point, without taking another step.
+        let held = self
+            .current
+            .and_then(|l| l.part)
+            .filter(|(p, _)| *p == at)
+            .map(|(_, z)| (z.rect, 0));
+        let z = self.picker.pick(parts.as_ref()?, at, crop, held)?;
+        Some(Light {
+            rect: z.rect,
+            part: Some((at, z)),
+        })
     }
 
     fn level(&mut self, parts: &Retained, crop: Rect, light: Light, n: i32) -> Option<Light> {
@@ -332,8 +327,15 @@ impl State {
             self.leave_spot();
             return true;
         }
-        if self.spot.as_ref().is_some_and(|s| s.keyboard.is_some()) {
-            self.spot_cancel();
+        if let Some(active) = &mut self.spot
+            && active.keyboard.is_some()
+        {
+            if active.drag.is_some() {
+                self.spot_cancel();
+            } else {
+                active.keyboard = None;
+                self.spot_dirty();
+            }
         }
         let at = self.spot_at(p);
         self.begin_light(at, shift);
@@ -481,6 +483,9 @@ impl State {
             ..raw
         });
         if let Some(picked) = active.level(&self.captured_parts, crop, base, n) {
+            if active.keyboard.is_some() {
+                active.keyboard = Some(at);
+            }
             self.point_spot(Some(picked), false);
             if let Some(i) = index {
                 next.change_level(i, picked);

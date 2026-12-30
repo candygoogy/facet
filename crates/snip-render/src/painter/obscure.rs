@@ -1244,6 +1244,23 @@ fn in_steps(v: u32) -> u32 {
 }
 
 impl Painter<'_> {
+    /// Magnification or a clip between device pixels can put a sample
+    /// within half a picture pixel of the edge. Give the feather brush
+    /// its neighbour and keep the rest of the same blocks for small pans.
+    pub(crate) fn blur_output(&self, b: &Blur, paints: Rect, need: Rect) -> Option<Rect> {
+        let visible = paints.intersect(&need)?;
+        if b.look == BlurLook::Pixelate {
+            return Some(visible);
+        }
+        if self.transform[0] <= 1. && self.transform[3] <= 1. {
+            let clip = self.seen();
+            if clip == RectF::from(clip.whole_pixels()) {
+                return Some(visible);
+            }
+        }
+        grid(PICTURE_GRID, grow(visible, 1), blur_block_side(b)).intersect(&paints)
+    }
+
     /// Draws a blur's result, clipped to what it shows.
     pub(crate) fn draw_obscured(&mut self, o: &Obscured) {
         match o.cut {

@@ -771,7 +771,7 @@ fn shown_blurs(p: &Painter<'_>, objects: &[Drawn<'_>]) -> Vec<Shown> {
         let (Some(rect), Some(paints)) = (pixel_rect(b), paint_rect(b)) else {
             continue;
         };
-        let Some(mut out) = paints.intersect(&need) else {
+        let Some(mut out) = p.blur_output(b, paints, need) else {
             continue;
         };
         // A band of a larger painting: the blur worked out as that painting works it out.
@@ -2319,6 +2319,57 @@ mod tests {
             look: BlurLook::Pixelate,
             strength,
         })
+    }
+
+    #[test]
+    fn panning_across_a_blur_feather_matches_a_fresh_view() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let size = Size { w: 156, h: 88 };
+        let image = r.image(&patterned_bitmap(size.w, size.h)).unwrap();
+        let backing = Backing {
+            image: &image,
+            origin: Point::default(),
+        };
+        for masked in [false, true] {
+            let mut doc = Document::new(size);
+            doc.add(blur_obj(107., 10., 142., 68., BlurLook::Blur));
+            if masked {
+                doc.add(Object::Redaction(snip_draw::Redaction {
+                    rect: RectF {
+                        left: 78.,
+                        top: 12.,
+                        right: 102.,
+                        bottom: 76.,
+                    },
+                }));
+            }
+            let paint = |target: &mut Target, view| {
+                let mut p = target.begin().unwrap();
+                p.clear([0; 4]);
+                paint_document(&mut p, Some(&backing), &doc, None, None, view);
+                p.finish().unwrap();
+                target.read_back().unwrap()
+            };
+            let mut kept = r.offscreen(size).unwrap();
+            paint(&mut kept, ViewTransform::IDENTITY);
+            for (scale, x, y) in [(1.5, -39., -8.), (2., -118., -52.), (4., -320., -188.)] {
+                let view = ViewTransform {
+                    scale,
+                    offset: PointF { x, y },
+                };
+                let warm = paint(&mut kept, view);
+                let cold = paint(&mut r.offscreen(size).unwrap(), view);
+                let peak = warm
+                    .bgra
+                    .iter()
+                    .zip(&cold.bgra)
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max()
+                    .unwrap();
+                assert!(peak <= 1, "{view:?}, masked={masked}, peak={peak}");
+                assert_eq!(kept.res.scratch.made(), 1);
+            }
+        }
     }
 
     #[test]

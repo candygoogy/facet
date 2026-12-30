@@ -92,12 +92,12 @@ fn reduction(area: Rect) -> u32 {
 
 fn dim_matrix(ctx: &ID2D1DeviceContext, dim: u8) -> windows::core::Result<ID2D1Effect> {
     let matrix = effect(ctx, &CLSID_D2D1ColorMatrix)?;
-    set_dim(&matrix, dim)?;
+    set_dim(&matrix, f32::from(dim))?;
     Ok(matrix)
 }
 
-fn set_dim(matrix: &ID2D1Effect, dim: u8) -> windows::core::Result<()> {
-    let k = 1. - f32::from(dim) / 100.;
+fn set_dim(matrix: &ID2D1Effect, dim: f32) -> windows::core::Result<()> {
+    let k = 1. - dim / 100.;
     let values = [
         k, 0., 0., 0., 0., k, 0., 0., 0., 0., k, 0., 0., 0., 0., 1., 0., 0., 0., 0.,
     ];
@@ -235,7 +235,7 @@ impl SpotlightLayer {
             self.dim = dim;
             for tile in &self.tiles {
                 if let Some(matrix) = &tile.shade
-                    && let Err(e) = set_dim(matrix, dim).and_then(|()| {
+                    && let Err(e) = set_dim(matrix, f32::from(dim)).and_then(|()| {
                         if self.blur == 0 {
                             return Ok(());
                         }
@@ -442,6 +442,12 @@ impl SpotlightLayer {
             .max(0.)
     }
 
+    // During a dim-only preview the colour matrix already draws the
+    // original with the right brightness, including intermediate levels.
+    fn needs_original(&self, alpha: f32) -> bool {
+        alpha < 1. && (alpha <= 0. || !self.preview || self.blur != 0)
+    }
+
     /// The filtered background and a single mask for all lights of equal strength.
     pub fn paint(
         &self,
@@ -468,7 +474,7 @@ impl SpotlightLayer {
         let paint = |p: &mut Painter<'_>, cell: RectF, alpha: f32| {
             p.clip(map(cell), |p| {
                 let plain = self.tiles.first().is_none_or(|t| t.original.is_none());
-                if alpha < 1. && plain {
+                if plain && self.needs_original(alpha) {
                     p.bitmap(image, part, shown);
                     if alpha <= 0. {
                         return;
@@ -482,7 +488,7 @@ impl SpotlightLayer {
                         continue;
                     }
                     p.clip(map(core.into()), |p| {
-                        tile.paint(p, map(tile.source.into()), mode, map(cell), alpha, self);
+                        tile.paint(p, map(tile.source.into()), mode, alpha, self);
                     });
                 }
             })
@@ -635,8 +641,7 @@ impl SpotlightLayer {
             old
         };
         let inside = |p: &mut Painter<'_>| {
-            // Only the mask blend replaces pixels. Within the mask a fading
-            // light paints its filtered image over its own original.
+            // Only the mask blend replaces pixels.
             // SAFETY: the two changes are local to the pushed layer.
             unsafe {
                 p.target
@@ -691,12 +696,11 @@ impl Tile {
         p: &mut Painter<'_>,
         dest: RectF,
         mode: D2D1_INTERPOLATION_MODE,
-        cell: RectF,
         alpha: f32,
         layer: &SpotlightLayer,
     ) {
         let dest = rect(dest);
-        if alpha < 1.
+        if layer.needs_original(alpha)
             && let Some(base) = &self.original
         {
             // SAFETY: prepared bitmap of this device between BeginDraw and EndDraw.
@@ -742,10 +746,19 @@ impl Tile {
                 }
                 p.set_transform(old);
             };
-            if alpha >= 1. {
-                draw(p)
-            } else {
-                p.opacity_within(cell, alpha, draw)
+            // Fade the dim amount in one pass. Drawing the filtered image
+            // over its original would increase alpha on translucent artwork.
+            let dim = f32::from(layer.dim);
+            if alpha < 1.
+                && let Err(e) = set_dim(matrix, dim * alpha)
+            {
+                return p.fail(win("render: Spotlight fade")(e));
+            }
+            draw(p);
+            if alpha < 1.
+                && let Err(e) = set_dim(matrix, dim)
+            {
+                p.fail(win("render: Spotlight fade")(e));
             }
         } else {
             // SAFETY: a prepared native output or plain masked tile of this device.
@@ -765,6 +778,58 @@ mod tests {
     use crate::{Backend, Renderer};
     use snip_geometry::Bitmap;
     use std::sync::Arc;
+
+    #[test]
+    fn fading_the_veil_or_a_light_keeps_translucent_artwork_translucent() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let crop = Rect {
+            right: 100,
+            bottom: 60,
+            ..Rect::default()
+        };
+        let hole = Rect {
+            left: 10,
+            top: 10,
+            right: 48,
+            bottom: 48,
+        };
+        let mut src = Bitmap::new(crop.size());
+        src.bgra.as_chunks_mut::<4>().0.fill([40, 65, 125, 128]);
+        let img = r.image(&src).unwrap();
+        let doc = Document::new(src.size);
+        let mut target = r.offscreen(src.size).unwrap();
+        let mut layer = SpotlightLayer::default();
+        for (veil, strength) in [(0.5, 1.), (1., 0.5), (1., 1.)] {
+            let mut p = target.begin().unwrap();
+            p.clear([0; 4]);
+            layer.prepare_preview(
+                &mut p,
+                &img,
+                &doc,
+                crop,
+                (crop.into(), crop),
+                60,
+                0,
+                None,
+                None,
+            );
+            layer.paint(
+                &mut p,
+                &img,
+                crop,
+                crop.into(),
+                &[(hole.into(), strength)],
+                veil,
+            );
+            p.finish().unwrap();
+            let pixels = target.read_back().unwrap();
+            for (x, amount) in [(24, 1. - strength), (80, veil)] {
+                let [_, _, red, alpha] = pixels.pixel(x, 24).unwrap();
+                assert_eq!(alpha, 128, "veil={veil} strength={strength} x={x}");
+                assert!(red.abs_diff((125. * (1. - 0.6 * amount)).round() as u8) <= 1);
+            }
+        }
+    }
 
     #[test]
     fn preview_touches_visible_tiles_and_reuses_them_across_dim_changes() {
