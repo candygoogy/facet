@@ -15,18 +15,19 @@ use snip_geometry::Size;
 use snip_geometry::video::uses_hardware_encoder;
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, IMF2DBuffer2, IMFMediaBuffer,
-    IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
-    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
-    MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
-    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_PD_DURATION,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
-    MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-    MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
-    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_TRANSCODE_CONTAINERTYPE,
-    MF2DBuffer_LockFlags_Read, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Audio, MFMediaType_Video,
-    MFSampleExtension_CleanPoint, MFTranscodeContainerType_MPEG4, MFVideoFormat_H264,
-    MFVideoFormat_NV12, eAVEncH264VProfile_High,
+    IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader, MF_E_INVALIDSTREAMNUMBER,
+    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
+    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
+    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG2_PROFILE,
+    MF_MT_SUBTYPE, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
+    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
+    MF_SOURCE_READERF_ERROR, MF_TRANSCODE_CONTAINERTYPE, MF2DBuffer_LockFlags_Read,
+    MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFMediaType_Audio, MFMediaType_Video, MFSampleExtension_CleanPoint,
+    MFTranscodeContainerType_MPEG4, MFVideoFormat_H264, MFVideoFormat_NV12,
+    eAVEncH264VProfile_High,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::{GUID, HSTRING, Interface};
@@ -1455,7 +1456,7 @@ fn native_aac(reader: &IMFSourceReader) -> Option<IMFMediaType> {
 fn enable_audio(reader: &IMFSourceReader, native: &IMFMediaType, t0: Ticks) -> Option<AudioIn> {
     // SAFETY: local reader, before its first read. Both handles stay on this thread.
     unsafe { reader.SetStreamSelection(AUDIO, true) }.ok()?;
-    AudioIn::on_reader(reader.clone(), native, t0).ok()?
+    AudioIn::on_reader(reader.clone(), native, t0).ok()
 }
 
 /// The source's sound, decoded to 16-bit PCM, from a little before the cut.
@@ -1474,21 +1475,24 @@ struct AudioIn {
 impl AudioIn {
     /// `None` when the clip has no sound track.
     fn open(url: &HSTRING, t0: Ticks) -> Result<Option<AudioIn>, MediaError> {
-        let Ok(reader) = only_stream(url, AUDIO) else {
-            return Ok(None);
-        };
+        // The picture reader can still be open when opening a second
+        // reader fails. Only an absent track permits a silent copy.
+        let reader = media_file::reader(url, None).map_err(mf("open trim sound"))?;
         // SAFETY: plain query on the reader just opened.
-        let Ok(native) = (unsafe { reader.GetNativeMediaType(AUDIO, 0) }) else {
-            return Ok(None);
+        let native = match unsafe { reader.GetNativeMediaType(AUDIO, 0) } {
+            Ok(t) => t,
+            Err(e) if e.code() == MF_E_INVALIDSTREAMNUMBER => return Ok(None),
+            Err(e) => return Err(mf("trim sound type")(e)),
         };
-        Self::on_reader(reader, &native, t0)
+        select_only(&reader, AUDIO)?;
+        Self::on_reader(reader, &native, t0).map(Some)
     }
 
     fn on_reader(
         reader: IMFSourceReader,
         native: &IMFMediaType,
         t0: Ticks,
-    ) -> Result<Option<AudioIn>, MediaError> {
+    ) -> Result<AudioIn, MediaError> {
         // SAFETY: plain Media Foundation calls on objects this function owns.
         unsafe {
             let aac_bytes = native
@@ -1516,10 +1520,12 @@ impl AudioIn {
                 .GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)
                 .map_err(mf("channels"))?;
             if rate == 0 || channels == 0 {
-                return Ok(None);
+                return Err(MediaError::Unsupported(
+                    "invalid sound rate or channel count",
+                ));
             }
             seek(&reader, (t0 - AUDIO_LEAD).max(0))?;
-            Ok(Some(AudioIn {
+            Ok(AudioIn {
                 reader,
                 pcm,
                 rate,
@@ -1527,7 +1533,7 @@ impl AudioIn {
                 aac_bytes,
                 held: None,
                 done: false,
-            }))
+            })
         }
     }
 
@@ -1650,15 +1656,18 @@ fn only_stream_with_hw(
     } else {
         None
     };
-    // SAFETY: plain Media Foundation calls on objects this function owns.
+    let r = media_file::reader(url, attrs.as_ref()).map_err(mf("MFCreateSourceReaderFromURL"))?;
+    select_only(&r, stream)?;
+    Ok(r)
+}
+
+fn select_only(r: &IMFSourceReader, stream: u32) -> Result<(), MediaError> {
+    // SAFETY: the reader is live and no reads are in flight.
     unsafe {
-        let r =
-            media_file::reader(url, attrs.as_ref()).map_err(mf("MFCreateSourceReaderFromURL"))?;
         r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
             .map_err(mf("SetStreamSelection"))?;
         r.SetStreamSelection(stream, true)
-            .map_err(mf("SetStreamSelection"))?;
-        Ok(r)
+            .map_err(mf("SetStreamSelection"))
     }
 }
 
@@ -1883,6 +1892,25 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+
+    #[test]
+    fn a_busy_sound_reader_fails_the_trim() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let _mf = MfRuntime::start()?;
+        let path =
+            std::env::temp_dir().join(format!("facet-trim-sound-{}.mp4", std::process::id()));
+        let exclusive = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&path)?;
+        let result = AudioIn::open(&HSTRING::from(path.as_os_str()), 0);
+        drop(exclusive);
+        std::fs::remove_file(path)?;
+        assert!(result.is_err(), "a refused reader must fail the trim");
+        Ok(())
+    }
 
     #[test]
     fn a_trim_needs_a_decoder_that_started_and_finished() {
