@@ -53,9 +53,10 @@ SetupIconFile=..\assets\snip.ico
 VersionInfoVersion={#AppVersion}
 ; Per user even if started as administrator. {autopf} is {userpf}.
 PrivilegesRequired=lowest
-DefaultDirName={autopf}\Facet
-; Not the folder of the copy installed before: an upgrade of snip moves from Programs\snip to
-; Programs\Facet, and [InstallDelete] empties the old folder.
+DefaultDirName={code:InstallDir}
+; InstallDir follows the copy installed before, except out of the working name's folder: an
+; upgrade of snip moves from Programs\snip to Programs\Facet, and [InstallDelete] empties
+; the old folder.
 UsePreviousAppDir=no
 DisableDirPage=yes
 DisableProgramGroupPage=yes
@@ -480,11 +481,29 @@ begin
   end;
 end;
 
+{ DefaultDirName. A copy installed with /DIR stays the only copy when it updates. }
+function InstallDir(Param: String): String;
+begin
+  Result := ExpandConstant('{autopf}\Facet');
+  if (PreviousDir <> '') and DirExists(PreviousDir)
+    and not SameText(ExtractFileName(PreviousDir), LegacyFolderName) then
+    Result := PreviousDir;
+end;
+
+{ A stale helper must never downgrade a newer installation. }
+function NewerThanInstalled(): Boolean;
+var
+  Before, After: Int64;
+  Version: String;
+begin
+  Result := RegQueryStringValue(HKA, UninstallKey, 'DisplayVersion', Version)
+    and StrToVersion(Version, Before) and StrToVersion('{#AppVersion}', After)
+    and (ComparePackedVersion(After, Before) > 0);
+end;
+
 function InitializeSetup(): Boolean;
 var
   I: Integer;
-  Before, After: Int64;
-  Version: String;
 begin
   if RegQueryStringValue(HKA, UninstallKey, 'Inno Setup: App Path', PreviousDir) then
     PreviousDir := RemoveBackslashUnlessRoot(PreviousDir)
@@ -497,13 +516,7 @@ begin
         Relaunch := True;
   Result := True;
   if Relaunch then
-  begin
-    { A stale helper must never downgrade a newer installation. }
-    Result := not IsAdmin() and (PreviousDir <> '')
-      and RegQueryStringValue(HKA, UninstallKey, 'DisplayVersion', Version)
-      and StrToVersion(Version, Before) and StrToVersion('{#AppVersion}', After)
-      and (ComparePackedVersion(After, Before) > 0);
-  end;
+    Result := not IsAdmin() and (PreviousDir <> '') and NewerThanInstalled();
 end;
 
 { True when the copy installed before lives in a folder named snip that is not this
@@ -879,7 +892,8 @@ var
   I: Integer;
   Marked: Boolean;
 begin
-  { Inno has committed the installation. Failure here cannot undo it. }
+  { Inno has committed the installation. Failure here cannot undo it.
+    The reason is recorded only when Setup was started with /LOG. }
   Marked := False;
   try
     Name := ChangeFileExt(ExpandConstant('{uninstallexe}'), '.dat');

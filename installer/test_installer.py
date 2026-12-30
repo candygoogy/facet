@@ -221,6 +221,14 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(re.findall(r"'([^']+)'", shared), ["facet.exe", "facet-ui.exe", "facet-video.exe",
                                                             "THIRD-PARTY.txt", "LICENSE-MIT", "LICENSE-APACHE"])
 
+    def test_an_update_stays_in_the_folder_facet_was_installed_in(self):
+        setup = SCRIPT.split("\n[InstallDelete]", 1)[0].splitlines()
+        self.assertIn("DefaultDirName={code:InstallDir}", setup)
+        folder = SCRIPT.split("function InstallDir(", 1)[1].split("\nend;", 1)[0]
+        self.assertIn("Result := ExpandConstant('{autopf}\\Facet');", folder)
+        self.assertRegex(folder, r"if \(PreviousDir <> ''\) and DirExists\(PreviousDir\)\s+and not "
+                                 r"SameText\(ExtractFileName\(PreviousDir\), LegacyFolderName\) then\s+Result := PreviousDir;$")
+
     def test_restart_requires_a_known_complete_installation(self):
         failed = SCRIPT.split("procedure DeinitializeSetup()", 1)[1].split("\nend;", 1)[0]
         self.assertIn("not RestartOnFailure or CheckForMutexes('{#CoreMutex}')", failed)
@@ -238,7 +246,9 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("'/RELAUNCH'", SCRIPT)
         setup = SCRIPT.split("function InitializeSetup()", 1)[1].split("\nend;", 1)[0]
         self.assertIn("not IsAdmin()", setup)
-        self.assertIn("ComparePackedVersion(After, Before) > 0", setup)
+        self.assertIn("and NewerThanInstalled()", setup)
+        self.assertIn("ComparePackedVersion(After, Before) > 0",
+                      SCRIPT.split("function NewerThanInstalled(", 1)[1].split("\nend;", 1)[0])
         prepare = SCRIPT.split("function PrepareToInstall(", 1)[1].split("\nend;", 1)[0]
         update = prepare.split("\n  else\n", 1)[0]
         self.assertIn("Prepared := RunUpdater('prepare') = 0;", update)
