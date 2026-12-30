@@ -1,5 +1,5 @@
 //! Share placements, offscreen only. Separate binary for process-wide contrast.
-//! Only the editor toolbar uses a stand-in until Frame is joined.
+//! Only the editor toolbar uses a stand-in until the editor Share action is connected.
 #![allow(clippy::unwrap_used)]
 
 use snip_draw::{Tool, default_style};
@@ -122,7 +122,7 @@ fn share_on_the_three_surfaces_uses_the_same_glyph_in_each_theme() {
         let area = Rect {
             left: 0,
             top: 0,
-            right: px(1200.),
+            right: px(1104.),
             bottom: px(445.),
         };
         let mut target = renderer.offscreen(area.size()).unwrap();
@@ -168,7 +168,7 @@ fn share_on_the_three_surfaces_uses_the_same_glyph_in_each_theme() {
             RecordAction::Hidden,
         );
         let mut row = command_row(&toolbar, area.right).translate(0, px(342.));
-        insert(&mut row, ControlId::Zoom, ControlId::Copy, px(42.));
+        insert(&mut row, ControlId::Frame, ControlId::Copy, px(42.));
         paint_command_row(&mut p, &row, dark, accent, Some(BUTTON), &Motion::SETTLED);
         let state = ClipBarState {
             playing: false,
