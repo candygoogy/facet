@@ -91,9 +91,9 @@ const BORDER_RADIUS_DIP: f32 = 3.0;
 /// black at 32 % outside it, at 22 % inside it.
 const HAIRLINE_OUTSIDE: [u8; 4] = [0x00, 0x00, 0x00, 0x52];
 const HAIRLINE_INSIDE: [u8; 4] = [0x00, 0x00, 0x00, 0x38];
-/// How long the border takes to go to half (paused) and back, on [`decelerate`], in
+/// How long the border takes to go to half (paused) and back, evenly, in
 /// milliseconds.
-pub const BORDER_FADE_MS: u64 = table::NORMAL_MS;
+pub const BORDER_FADE_MS: u64 = table::FAST_MS;
 
 /// Width of the front slot, in DIPs, should DirectWrite fail to measure its text: the
 /// mark and the zone's size up to "7680 × 4320" fit. Otherwise the slot is fitted to its
@@ -347,11 +347,11 @@ pub fn paint_border(p: &mut Painter<'_>, rect: Rect, scale_percent: u32, accent:
 }
 
 /// The border's opacity (1.0 recording, 0.5 paused), `since_change` milliseconds after the
-/// last pause or resume (`None`: neither yet), blending over 250 ms; at once with Windows'
+/// last pause or resume (`None`: neither yet), blending evenly over 167 ms; at once with Windows'
 /// "Animation effects" off (`animate` false).
 pub fn border_opacity(paused: bool, since_change: Option<u64>, animate: bool) -> f32 {
     let k = match since_change {
-        Some(t) if animate => decelerate(t as f32 / BORDER_FADE_MS as f32),
+        Some(t) if animate => (t as f32 / BORDER_FADE_MS as f32).min(1.0),
         _ => 1.0,
     };
     if paused { 1.0 - 0.5 * k } else { 0.5 + 0.5 * k }
@@ -1295,6 +1295,14 @@ fn blend(a: [u8; 4], b: [u8; 4], k: f32) -> [u8; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motion_pass_pause_and_resume_fade_evenly() {
+        let elapsed = table::FAST_MS / 2;
+        let change = 0.5 * (elapsed as f32 / table::FAST_MS as f32);
+        assert_eq!(border_opacity(true, Some(elapsed), true), 1.0 - change);
+        assert_eq!(border_opacity(false, Some(elapsed), true), 0.5 + change);
+    }
 
     #[test]
     fn the_border_halves_while_paused() {
