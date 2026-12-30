@@ -250,7 +250,7 @@ fn run(rx: Receiver<Work>) {
             #[cfg(test)]
             Work::Inspect(check) => check(&mut cache),
             Work::Clean(waiting) => {
-                let Some((slot, job)) = begin(waiting) else {
+                let Some((mut slot, job)) = begin(waiting) else {
                     continue;
                 };
                 // Not the context's own thread: only copies run on it here.
@@ -275,12 +275,23 @@ fn run(rx: Receiver<Work>) {
                 // Off the open's path: the pointer's size takes a few system calls, and the
                 // comparison of the two pictures a small readback.
                 let shot = shot.map(|(method, shot)| {
-                    let parts = parts(&job, &gpu, shot.texture());
+                    let parts = parts_if_needed(&mut slot, || parts(&job, &gpu, shot.texture()));
                     (method, shot, parts)
                 });
                 slot.put(shot);
             }
         }
+    }
+}
+
+/// A capture can end while the worker waits for the second picture. Only
+/// skip the comparison when no reader can take the result, even via a weak
+/// handle. The worker still puts its reply and calls the usual notifier.
+fn parts_if_needed(slot: &mut Arc<CleanSlot>, compare: impl FnOnce() -> CleanParts) -> CleanParts {
+    if Arc::get_mut(slot).is_some() {
+        Err(CleanFit::Kept("capture ended"))
+    } else {
+        compare()
     }
 }
 
@@ -306,6 +317,49 @@ mod tests {
 
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
+
+    #[test]
+    fn a_cancelled_cleanup_needs_no_pixel_comparison_after_the_worker_returns() {
+        let patch = [Rect::default(); 2];
+        for cancel in [false, true] {
+            let mut worker = CleanSlot::new();
+            let mut reader = Some(Arc::clone(&worker));
+            let calls = Arc::new(AtomicU32::new(0));
+            let count = Arc::clone(&calls);
+            worker.on_put(Arc::new(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+            }));
+            if cancel {
+                drop(reader.take());
+            }
+            let mut compared = 0;
+            let result = parts_if_needed(&mut worker, || {
+                compared += 1;
+                Ok(patch)
+            });
+            assert_eq!(compared, usize::from(!cancel));
+            if cancel {
+                assert!(matches!(result, Err(CleanFit::Kept(_))));
+            } else {
+                assert_eq!(result, Ok(patch));
+            }
+            // Completing a job that already started still signals its listener.
+            worker.put(Err(CaptureError::Unsupported));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            if let Some(reader) = reader {
+                assert!(matches!(
+                    reader.take(),
+                    Some(Err(CaptureError::Unsupported))
+                ));
+            }
+        }
+
+        // A possible reader is enough, even if it has no strong handle yet.
+        let mut worker = CleanSlot::new();
+        let pending = Arc::downgrade(&worker);
+        assert_eq!(parts_if_needed(&mut worker, || Ok(patch)), Ok(patch));
+        assert!(pending.upgrade().is_some());
+    }
 
     #[test]
     fn only_a_wanted_cleanup_keeps_its_picture_until_the_worker_starts() {
