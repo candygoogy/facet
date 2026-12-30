@@ -94,7 +94,37 @@ impl Recoveries {
     }
 }
 
+impl UnsavedRound {
+    /// The query has already returned FALSE. Wait off the window procedure,
+    /// for the reply or a single timer, whichever comes first.
+    pub(super) fn wait_for_save(&mut self, now: Instant, wake: impl FnOnce() -> bool) -> bool {
+        if let Some(deadline) = self.save_deadline {
+            return now < deadline;
+        }
+        self.save_deadline = Some(now + SESSION_END_LIMIT);
+        wake()
+    }
+}
+
 impl App {
+    pub(super) fn defer_sign_out(&mut self, mut round: UnsavedRound) {
+        if round.wait_for_save(Instant::now(), || {
+            // SAFETY: our own window on this thread. Dispatch removes this timer.
+            unsafe {
+                SetTimer(
+                    Some(self.hwnd),
+                    SAVE_QUESTION_TIMER,
+                    SESSION_END_LIMIT.as_millis() as u32,
+                    None,
+                ) != 0
+            }
+        }) {
+            self.unsaved_round = Some(round);
+        } else if !self.away() && !self.confirm_loss(LossAction::StillSaving) {
+            self.offer_cards(false);
+        }
+    }
+
     pub(super) fn away(&self) -> bool {
         self.locked == Some(true) || self.waiting.recovery.paused()
     }
@@ -133,7 +163,7 @@ impl App {
     }
 
     pub(super) fn recover_source(&mut self, source: Kept, note: PreviewNote, auto_save: bool) {
-        EndBlock::cancel_retry();
+        EndBlock::protect_until_refresh();
         let since = Instant::now();
         if self.waiting.recovery.get(source.id).is_some() {
             return;
@@ -396,7 +426,7 @@ impl App {
     pub(super) fn confirm_loss(&mut self, action: LossAction) -> bool {
         let r = &mut self.waiting.recovery;
         let count = r.pending.len();
-        if count == 0 {
+        if count == 0 && action != LossAction::StillSaving {
             return true;
         }
         #[cfg(not(test))]
@@ -406,7 +436,7 @@ impl App {
             r.questions.push((count, action));
             std::mem::take(&mut r.confirm)
         };
-        if action == LossAction::SignOut {
+        if matches!(action, LossAction::SignOut | LossAction::StillSaving) {
             let mut block = END_BLOCK.get();
             if confirmed {
                 block.allow_retry(Instant::now());

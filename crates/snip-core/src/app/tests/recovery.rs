@@ -1379,6 +1379,54 @@ fn retry_tells_an_editor_that_was_waiting_for_the_file() {
 }
 
 #[test]
+fn sign_out_checks_a_pin_write_before_the_worker_answers() {
+    let mut p = SaveProbe::new();
+    p.app
+        .pin_saves
+        .push((PIN_SAVE, Kept::pin(1, Arc::default(), Rect::default())));
+    p.app.serve_editors();
+    let mut block = EndBlock::default();
+    assert_eq!(
+        block.query(UNSAVED_EDITORS.get(), 0),
+        EndAnswer::Block { set_reason: true }
+    );
+    assert_eq!(
+        block.query(UNSAVED_EDITORS.get(), ENDSESSION_CRITICAL),
+        EndAnswer::Allow
+    );
+    p.app.ask_unsaved_editors(false);
+    assert!(p.app.waiting.recovery.questions.is_empty());
+    p.app.on_saved(PIN_SAVE, disk_full());
+    p.app.serve_editors();
+    assert!(!block.settle(UNSAVED_EDITORS.get()));
+    assert_eq!(p.app.waiting.recovery.questions.len(), 1);
+}
+
+#[test]
+fn sign_out_revokes_consent_for_a_stalled_pin_when_its_save_fails() {
+    let mut p = SaveProbe::new();
+    p.app
+        .pin_saves
+        .push((PIN_SAVE, Kept::pin(1, Arc::default(), Rect::default())));
+    p.app.ask_unsaved_editors(false);
+    p.app.unsaved_round.as_mut().unwrap().save_deadline = Some(Instant::now());
+    p.app.waiting.recovery.confirm = true;
+    p.app.serve_editors();
+    assert_eq!(
+        p.app.waiting.recovery.questions,
+        [(0, LossAction::StillSaving)]
+    );
+    assert!(p.app.unsaved_round.is_none() && !p.app.quit);
+    assert!(END_BLOCK.get().retry_until.is_some());
+    p.app.on_saved(PIN_SAVE, disk_full());
+    assert!(matches!(
+        END_BLOCK.get().query(UNSAVED_EDITORS.get(), 0),
+        EndAnswer::Block { .. }
+    ));
+    assert!(p.app.waiting.recovery.get(1).is_some());
+}
+
+#[test]
 fn sign_out_consent_is_only_for_one_immediate_retry() {
     let mut block = EndBlock::default();
     block.allow_retry(Instant::now());
@@ -1386,6 +1434,82 @@ fn sign_out_consent_is_only_for_one_immediate_retry() {
     assert!(matches!(block.query(1, 0), EndAnswer::Block { .. }));
     block.allow_retry(Instant::now() - Duration::from_secs(31));
     assert!(matches!(block.query(1, 0), EndAnswer::Block { .. }));
+}
+
+#[test]
+fn sign_out_never_waits_forever_for_a_stalled_write() {
+    let mut block = EndBlock::default();
+    let pending = CountedWork::save();
+    assert_eq!(block.query(0, 0), EndAnswer::Block { set_reason: true });
+    assert_eq!(block.query(0, ENDSESSION_CRITICAL), EndAnswer::Allow);
+    assert!(!block.settle(0));
+    let mut round = UnsavedRound {
+        quit: false,
+        asked: Vec::new(),
+        save_deadline: None,
+    };
+    let now = Instant::now();
+    assert!(round.wait_for_save(now, || true));
+    assert!(round.wait_for_save(now + Duration::from_secs(1), || panic!("timer reset")));
+    assert!(!round.wait_for_save(now + SESSION_END_LIMIT, || panic!("timer reset")));
+    round.save_deadline = None;
+    assert!(!round.wait_for_save(now, || false), "could not arm a timer");
+    // The deadline offers a choice. Only explicit consent permits a retry.
+    assert_eq!(block.query(0, 0), EndAnswer::Block { set_reason: false });
+    block.allow_retry(Instant::now());
+    assert!(block.settle(0));
+    assert_eq!(block.query(0, 0), EndAnswer::Allow);
+    assert_eq!(block.query(0, 0), EndAnswer::Block { set_reason: true });
+    drop(pending);
+    assert!(block.settle(0));
+}
+
+#[test]
+fn sign_out_protects_a_fast_editor_save_before_the_first_editor_check() {
+    UNSAVED_EDITORS.set(0);
+    // The writer posted its answer, but Core has not yet counted the
+    // editor's pending reply in serve_editors. A nested loop can query now.
+    drop(CountedWork::save());
+    let mut block = EndBlock::default();
+    assert_eq!(
+        block.query(UNSAVED_EDITORS.get(), 0),
+        EndAnswer::Block { set_reason: true }
+    );
+    assert!(block.settle(0));
+}
+
+#[test]
+fn sign_out_protects_a_save_through_posting_and_processing_its_answer() {
+    let busy = SAVES.with(Arc::clone);
+    let (post, events) = mpsc::channel();
+    let worker = SaveWorker::start_with(move |event| {
+        post.send((busy.busy(), event)).unwrap();
+    })
+    .unwrap();
+    // Invalid pin bytes fail to decode before any file is written.
+    assert!(worker.queue(SaveJob {
+        capture: PIN_SAVE,
+        picture: SavePicture::Pin(Arc::default(), ImageFormat::Jpg),
+        target: SaveTarget::Exact(Replacement::new(PathBuf::new())),
+        pin: None,
+    }));
+    drop(worker);
+    let (posting, event) = events.try_recv().unwrap();
+    assert!(matches!(
+        event,
+        Event::Saved {
+            outcome: SaveOutcome::NeedsOtherFolder { .. },
+            ..
+        }
+    ));
+    assert!(posting, "the worker released its count before posting");
+    let mut block = EndBlock::default();
+    assert_eq!(block.query(0, ENDSESSION_CRITICAL), EndAnswer::Allow);
+    block.allow_retry(Instant::now());
+    assert_eq!(block.query(0, 0), EndAnswer::Block { set_reason: true });
+    assert!(!block.settle(0));
+    drop(event);
+    assert!(block.settle(0));
 }
 
 #[test]

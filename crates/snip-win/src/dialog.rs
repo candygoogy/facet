@@ -128,6 +128,8 @@ pub enum LossAction {
     Install,
     /// End the Windows session after a save failed.
     SignOut,
+    /// End the Windows session before a save has answered.
+    StillSaving,
 }
 
 /// Confirm losing all remaining failed pictures. Cancel is the default.
@@ -141,6 +143,13 @@ fn loss_text(count: usize, action: LossAction) -> (String, String, &'static str)
         LossAction::Install => ("install", "Install anyway"),
         LossAction::Quit => ("quit", "Quit anyway"),
         LossAction::SignOut => ("sign out", "Sign out anyway"),
+        LossAction::StillSaving => {
+            return (
+                "Facet is still saving screenshots.".into(),
+                "If you sign out now, you may lose pictures and edits.".into(),
+                "Sign out anyway",
+            );
+        }
     };
     let (subject, result) = if count == 1 {
         ("A screenshot".into(), "it’s lost.")
@@ -322,6 +331,10 @@ mod tests {
             assert_eq!(text, format!("If you sign out now, {result}"));
             assert_eq!(label, "Sign out anyway");
         }
+        let (title, text, label) = loss_text(0, LossAction::StillSaving);
+        assert_eq!(title, "Facet is still saving screenshots.");
+        assert!(text.contains("sign out") && text.contains("may lose"));
+        assert_eq!(label, "Sign out anyway");
     }
 
     #[test]
