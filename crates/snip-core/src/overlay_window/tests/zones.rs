@@ -3734,6 +3734,57 @@ fn warm_crossing_rechecks_fast_parts_at_rest_unless_the_wheel_took_over() {
 }
 
 #[test]
+fn duplicate_moves_during_a_warm_crossing_do_not_flash_a_native_pane() {
+    let target = rect(930, 100, 1250, 600);
+    let pane = zone(rect(940, 140, 1230, 500), ZoneKind::Child, 0);
+    let button = zone(rect(960, 200, 1120, 320), ZoneKind::Part, 50_000);
+    let source = |tree, later, refining_child| FakeZones {
+        windows: vec![zone_window(77, target)],
+        trees: HashMap::from([(77, tree)]),
+        later: Some((77, later)),
+        refining_child,
+        ..Default::default()
+    };
+    for (reply, want) in [
+        (ZoneTree::new(target, [pane, button]), button.rect),
+        (ZoneTree::new(target, []), pane.rect),
+    ] {
+        let overlay = settled_overlay(false);
+        let start = Instant::now();
+        first_light(&overlay, start);
+        let mut state = overlay.state.borrow_mut();
+        let p = at(1000, 230);
+        let time = |ms: u64| start + Duration::from_millis(160 + ms);
+        state.zone_source = Some(Box::new(source(
+            ZoneTree::new(target, []),
+            ZoneTree::new(target, [pane]),
+            true,
+        )));
+        state.session.as_mut().unwrap().last_pointer = Some(p);
+        for ms in [0, 8, 16] {
+            state.hover_zone_at(p, time(ms));
+        }
+        state.take_zones_at(time(20));
+        for ms in [24, 32, 40] {
+            state.hover_zone_at(p, time(ms));
+            assert_eq!(
+                state.session.as_ref().unwrap().selection.zone(),
+                Some(target)
+            );
+        }
+        state.zone_source = Some(Box::new(source(
+            ZoneTree::new(target, [pane]),
+            reply,
+            false,
+        )));
+        state.take_zones_at(time(45));
+        state.on_loupe_timer(time(100));
+        assert_eq!(state.session.as_ref().unwrap().selection.zone(), Some(want));
+        assert_eq!(state.zones_light_due(), None);
+    }
+}
+
+#[test]
 fn a_late_native_pane_gives_an_active_read_one_chance_to_finish() {
     for (reply, picked) in [
         (Some(app_tree(true)), button()),

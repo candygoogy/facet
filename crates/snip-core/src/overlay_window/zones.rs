@@ -1767,7 +1767,10 @@ impl State {
         if s.press.is_some() {
             return false;
         }
-        if !(s.zones.pace.shown() || s.zones.pace.tick(now)) {
+        // A duplicate may already have scheduled the native pane. Its
+        // deadline and any intervening reply now belong to that same stop.
+        if !matches!(wait, LateWait::Native(_)) && !s.zones.pace.shown() && !s.zones.pace.tick(now)
+        {
             self.defer_late_parts(now);
             return false;
         }
@@ -1782,30 +1785,42 @@ impl State {
         let Some(part) = zone.filter(|z| *z != window && window.intersect(z) == Some(*z)) else {
             return false;
         };
+        if self.defer_native(p, part, now, wait) {
+            return false;
+        }
         if let Some(s) = &mut self.session {
-            let until = match wait {
-                LateWait::Native(at) => at,
-                _ => now + NATIVE_GRACE,
-            };
-            // Only in the first half of the original allowance, with room for
-            // a late timer. Another delivery never extends the wait.
-            if let Some(late) = &mut s.zones.late
-                && now < until
-                && until <= late.since + LATE_PARTS / 2
-                && s.zones.occluders.is_empty()
-                && part.contains(p)
-                && matches!(s.zones.chain.as_slice(), [root, child]
-                    if root.rect == window && child.kind == ZoneKind::Child && child.rect == part)
-                && let (Some(id), Some(src)) = (s.zones.window, &self.zone_source)
-                && src.refining_child(id)
-            {
-                late.wait = LateWait::Native(until);
-                self.arm_lens_timer(now);
-                return false;
-            }
             s.zones.late = None;
         }
         self.light_zone(Some(part), p, now)
+    }
+
+    /// The window can gain the native pane either at rest or on a
+    /// duplicate move before the rest timer. Allow the same single wait.
+    fn defer_native(&mut self, p: Point, part: Rect, now: Instant, wait: LateWait) -> bool {
+        let Some(s) = &mut self.session else {
+            return false;
+        };
+        let until = match wait {
+            LateWait::Native(at) => at,
+            _ => now + NATIVE_GRACE,
+        };
+        // Only in the first half of the original allowance, with room for
+        // a late timer. Another delivery never extends the wait.
+        if let Some(late) = &mut s.zones.late
+            && now < until
+            && until <= late.since + LATE_PARTS / 2
+            && s.zones.occluders.is_empty()
+            && part.contains(p)
+            && matches!(s.zones.chain.as_slice(), [root, child]
+                if root.rect == late.window && child.kind == ZoneKind::Child && child.rect == part)
+            && let (Some(id), Some(src)) = (s.zones.window, &self.zone_source)
+            && src.refining_child(id)
+        {
+            late.wait = LateWait::Native(until);
+            self.arm_lens_timer(now);
+            return true;
+        }
+        false
     }
 
     /// The last hit was the window and its single native child. Only a
@@ -1909,8 +1924,19 @@ impl State {
             s.zones.pace.sample(p, scale, now);
         }
         if s.zones.following() {
+            let retry = s
+                .zones
+                .late
+                .is_some_and(|l| matches!(l.wait, LateWait::Rest))
+                && s.zones.rest.is_some_and(|(at, _)| at == p);
             let zone = self.follow_zone(p);
             let zone = self.held_step_up(zone, now);
+            if retry
+                && let Some(part) = zone
+                && self.defer_native(p, part, now, LateWait::Rest)
+            {
+                return false;
+            }
             return self.light_zone(zone, p, now);
         }
         let settled = s.zones.pace.shown();
