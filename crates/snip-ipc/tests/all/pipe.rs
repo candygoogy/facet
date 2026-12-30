@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use snip_ipc::{
     Always, CoreProtocol, IpcError, Reply, Request, Server, VideoProtocol, VideoReply,
-    VideoRequest, encode_request, pipe_name, send, send_as,
+    VideoRequest, encode_request, pipe_name, send, send_as, send_as_if,
 };
 
 /// A name nobody else uses: this process, the time and a counter.
@@ -235,6 +235,30 @@ fn a_name_that_exists_cannot_be_listened_on_again() {
     let name = random_name();
     let _first = status_server(&name);
     assert!(Server::listen(&name, |_| Reply::Ok).is_err());
+}
+
+#[test]
+fn a_caller_can_decline_the_connected_server_before_sending() {
+    let name = random_name();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    let _server = Server::listen_as::<VideoProtocol>(&name, move |r| {
+        log.lock().unwrap().push(r);
+        VideoReply::Ok
+    })
+    .unwrap();
+    let mut checked = None;
+    let aborted = send_as_if::<VideoProtocol>(&name, &VideoRequest::Discard, 2000, |pid| {
+        checked = Some(pid);
+        false
+    });
+    assert_eq!(checked, Some(std::process::id()));
+    assert_eq!(aborted, Err(IpcError::NoServer));
+    let reply = send_as_if::<VideoProtocol>(&name, &VideoRequest::Report, 2000, |pid| {
+        Some(pid) == checked
+    });
+    assert_eq!(reply, Ok(VideoReply::Ok));
+    assert_eq!(*seen.lock().unwrap(), [VideoRequest::Report]);
 }
 
 #[test]

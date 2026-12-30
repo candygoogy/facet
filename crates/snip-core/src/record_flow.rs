@@ -24,7 +24,9 @@ use snip_settings::{AfterStop, Settings};
 use tracing::{error, info, warn};
 
 use crate::app::App;
-use crate::video_helper::{VideoChild, VideoLauncher, ask_running_helper, send_to_helper};
+use crate::video_helper::{
+    VideoChild, VideoLauncher, VideoRequests, ask_running_helper, send_to_helper,
+};
 
 /// The launcher, shared with the worker thread that starts the helper ahead of a job.
 type SharedLauncher = Arc<dyn Fn(&[&str]) -> Result<VideoChild, snip_win::WinError> + Send + Sync>;
@@ -288,6 +290,7 @@ pub(crate) struct Recorder {
     helper_folders: Vec<String>,
     sink: Arc<dyn Fn(VideoEvent) + Send + Sync>,
     child: Option<VideoChild>,
+    requests: VideoRequests,
     /// The last launch. A helper it forwarded to answers that same launch's requests.
     serial: u64,
     phase: Phase,
@@ -377,6 +380,7 @@ impl Recorder {
             helper_folders,
             sink,
             child: None,
+            requests: VideoRequests::default(),
             serial: 0,
             phase: Phase::Idle,
             area: None,
@@ -516,11 +520,11 @@ impl Recorder {
         self.adopt_wanted = false;
     }
 
-    /// The helper given the job ended (with `code`) before reporting any state for it: a
-    /// new one is started and given the same job, once. False when that is not done (the
-    /// job was resent already or reported, or no helper starts): the recording then ends
-    /// as before.
-    fn resend(&mut self, code: u32) -> bool {
+    /// The helper has really exited, as seen by its watcher or the Start sender.
+    /// Cancel its pending requests before a replacement can open the same pipe.
+    /// Only a still unreported Start gets another try, once.
+    fn retry_after_exit(&mut self, code: u32) -> bool {
+        self.requests.retire();
         if self.resent || self.phase != Phase::Starting {
             return false;
         }
@@ -564,7 +568,8 @@ impl Recorder {
             } else if tried && self.ahead_with_clip && !self.active() {
                 // Ordered after OpenClip, including while its launch is pending.
                 // A helper too old for this hint need not reply.
-                send_to_helper(&self.core_pipe, VideoRequest::CancelExpect, |_, _| {});
+                self.requests
+                    .send(&self.core_pipe, VideoRequest::CancelExpect, |_, _| {});
             }
             return;
         }
@@ -844,15 +849,16 @@ impl Recorder {
         let start = matches!(r, VideoRequest::Start { .. }).then_some(self.recording_number);
         let clip = matches!(r, VideoRequest::OpenClip { .. });
         let (sink, child) = (Arc::clone(&self.sink), self.serial);
-        send_to_helper(&self.core_pipe, r, move |reply, server| {
-            sink(VideoEvent::Reply {
-                child,
-                start,
-                clip,
-                reply,
-                server,
+        self.requests
+            .send(&self.core_pipe, r, move |reply, server| {
+                sink(VideoEvent::Reply {
+                    child,
+                    start,
+                    clip,
+                    reply,
+                    server,
+                });
             });
-        });
     }
 
     /// The folder arguments, then `command`.
@@ -1086,7 +1092,7 @@ impl Recorder {
         }
         self.server = None;
         self.adopt_wanted = false;
-        if self.resend(code) {
+        if self.retry_after_exit(code) {
             return Vec::new();
         }
         if !self.active() {
@@ -1218,7 +1224,7 @@ impl Recorder {
                     .flatten()
                     .filter(|&code| code != u32::from(HELPER_FORWARDED_EXIT));
                 if let Some(code) = ended
-                    && self.resend(code)
+                    && self.retry_after_exit(code)
                 {
                     return Vec::new();
                 }
@@ -1295,9 +1301,10 @@ impl Recorder {
         }
         let answer = if self.active() {
             let (tx, rx) = mpsc::channel();
-            send_to_helper(&self.core_pipe, VideoRequest::Finish, move |r, _| {
-                let _ = tx.send(r);
-            });
+            self.requests
+                .send(&self.core_pipe, VideoRequest::Finish, move |r, _| {
+                    let _ = tx.send(r);
+                });
             rx.recv_timeout(FINISH_WAIT)
         } else {
             Ok(ask_running_helper(&self.core_pipe, &VideoRequest::Finish))
@@ -2635,6 +2642,78 @@ pub(crate) mod tests {
                 .recv_timeout(Duration::from_secs(5))
                 .expect("no request reached the helper")
         }
+
+        /// Hold the one sender in an earlier reply until the test has delivered the exit.
+        fn hold_sender(&self) -> mpsc::Sender<()> {
+            let (release, wait) = mpsc::channel();
+            let (sent, reply) = mpsc::channel();
+            send_to_helper(
+                &self.recorder.core_pipe,
+                VideoRequest::Report,
+                move |r, _| {
+                    sent.send(r).unwrap();
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                },
+            );
+            assert_eq!(
+                reply.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Ok(VideoReply::Ok)
+            );
+            assert_eq!(self.next_request(), VideoRequest::Report);
+            release
+        }
+    }
+
+    #[test]
+    fn a_start_still_in_the_queue_reaches_the_surviving_helper_once() {
+        for (case, exit, launches) in [
+            ("retry", 0, 2),
+            ("forward", u32::from(HELPER_FORWARDED_EXIT), 1),
+        ] {
+            let mut a = Ahead::new(case);
+            let release = a.hold_sender();
+            let job = RecordJob {
+                target: target_for(&zone(r(0, 0, 400, 300))).unwrap(),
+                fps: 60,
+                system_sound: true,
+                microphone: false,
+                pointer: true,
+                countdown: true,
+                out_path: "clip.mp4".into(),
+                thumbnail_path: "clip.png".into(),
+                review: true,
+                from_start_bar: false,
+                bar_reveal_delay_ms: 0,
+                quiet_game: false,
+            };
+            let rec = &mut a.recorder;
+            rec.launch(&["record"]).unwrap();
+            rec.phase = Phase::Starting;
+            rec.unreported = Some(job.clone());
+            rec.send(VideoRequest::Start { job: job.clone() });
+            assert!(rec.on_exit(rec.serial, exit).is_empty());
+            release.send(()).unwrap();
+            assert_eq!(a.starts(), launches);
+            assert_eq!(a.next_request(), VideoRequest::Start { job });
+            a.no_request();
+        }
+    }
+
+    #[test]
+    fn queued_commands_do_not_reach_a_replacement_after_the_helper_exits() {
+        let mut a = Ahead::new("retire");
+        let release = a.hold_sender();
+        let rec = &mut a.recorder;
+        rec.launch(&["record"]).unwrap();
+        rec.ahead_tried = true;
+        rec.ahead_with_clip = true;
+        rec.sync_ahead(false, false, false);
+        rec.send(VideoRequest::Discard);
+        rec.send(VideoRequest::Finish);
+        assert!(rec.on_exit(rec.serial, 0).is_empty());
+        rec.launch(&["record"]).unwrap();
+        release.send(()).unwrap();
+        a.no_request();
     }
 
     /// The overlay's Record side starts one helper ahead, however often the sides are

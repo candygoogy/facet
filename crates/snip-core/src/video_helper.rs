@@ -7,11 +7,14 @@ use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use snip_ipc::{IpcError, VideoProtocol, VideoReply, VideoRequest, send_as_with, video_pipe_name};
+use snip_ipc::{
+    IpcError, VideoProtocol, VideoReply, VideoRequest, send_as, send_as_if, video_pipe_name,
+};
 use snip_win::WinError;
 use tracing::warn;
 use windows::Win32::Foundation::{E_FAIL, HANDLE, WAIT_OBJECT_0};
@@ -249,7 +252,36 @@ struct Job {
     pipe: String,
     request: VideoRequest,
     enqueued: Instant,
+    ended: Arc<AtomicBool>,
     reply: ReplySink,
+}
+
+/// Requests waiting for the same helper. Its replacement will listen on the
+/// same pipe, but must never receive the old Start, Stop or Discard.
+#[derive(Default)]
+pub(crate) struct VideoRequests {
+    ended: Arc<AtomicBool>,
+}
+
+impl VideoRequests {
+    pub(crate) fn retire(&mut self) {
+        std::mem::take(&mut self.ended).store(true, Ordering::Release);
+    }
+
+    pub(crate) fn send(
+        &self,
+        core_pipe: &str,
+        request: VideoRequest,
+        reply: impl FnOnce(Result<VideoReply, IpcError>, Option<u32>) + Send + 'static,
+    ) {
+        enqueue(Job {
+            pipe: video_pipe_name(core_pipe),
+            request,
+            enqueued: Instant::now(),
+            ended: Arc::clone(&self.ended),
+            reply: Box::new(reply),
+        });
+    }
 }
 
 /// Decrements a morph-aligned `bar_reveal_delay_ms` by `elapsed_ms` while preserving a
@@ -291,12 +323,10 @@ pub fn send_to_helper(
     r: VideoRequest,
     reply: impl FnOnce(Result<VideoReply, IpcError>, Option<u32>) + Send + 'static,
 ) {
-    let job = Job {
-        pipe: video_pipe_name(core_pipe),
-        request: r,
-        enqueued: Instant::now(),
-        reply: Box::new(reply),
-    };
+    VideoRequests::default().send(core_pipe, r, reply);
+}
+
+fn enqueue(job: Job) {
     let mut worker = WORKER.lock().unwrap_or_else(PoisonError::into_inner);
     let job = match worker.as_ref() {
         Some(tx) => match tx.send(job) {
@@ -333,7 +363,7 @@ pub(crate) fn ask_running_helper(
     r: &VideoRequest,
 ) -> Result<VideoReply, IpcError> {
     let pipe = video_pipe_name(core_pipe);
-    send_as_with::<VideoProtocol>(&pipe, r, send_timeout_ms(r), |_| {})
+    send_as::<VideoProtocol>(&pipe, r, send_timeout_ms(r))
 }
 
 fn deliver(job: Job) {
@@ -347,19 +377,29 @@ fn deliver(job: Job) {
         VideoRequest::OpenClip { .. } | VideoRequest::Stop
     );
     let mut retry = PIPE_RETRY_INITIAL;
+    let ended = || job.ended.load(Ordering::Acquire);
     let result = loop {
+        if ended() {
+            break Err(IpcError::NoServer);
+        }
         let req = request_after_wait(&job.request, job.enqueued.elapsed());
-        let sent = send_as_with::<VideoProtocol>(&job.pipe, &req, send_timeout_ms(&req), |pid| {
+        let sent = send_as_if::<VideoProtocol>(&job.pipe, &req, send_timeout_ms(&req), |pid| {
+            // Connecting can wait for a busy pipe. Check again before granting
+            // foreground permission or writing to the instance we actually got.
+            if ended() {
+                return false;
+            }
             server = Some(pid);
             if front {
                 // SAFETY: plain call; it fails harmlessly when Core holds no such right.
                 let _ = unsafe { AllowSetForegroundWindow(pid) };
             }
+            true
         });
         match sent {
             Err(IpcError::NoServer) if !matches!(job.request, VideoRequest::Report) => {
                 let remaining = until.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
+                if ended() || remaining.is_zero() {
                     break Err(IpcError::NoServer);
                 }
                 std::thread::sleep(retry.min(remaining));

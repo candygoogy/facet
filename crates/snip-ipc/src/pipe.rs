@@ -658,7 +658,7 @@ pub fn send_as<P: Protocol>(
     r: &P::Request,
     timeout_ms: u32,
 ) -> Result<P::Reply, IpcError> {
-    send_with_as::<P>(name, r, timeout_ms, |_| {})
+    send_as_if::<P>(name, r, timeout_ms, |_| true)
 }
 
 /// [`send_as`], calling `before` with the server's process id once the server has been
@@ -669,7 +669,10 @@ pub fn send_as_with<P: Protocol>(
     timeout_ms: u32,
     before: impl FnOnce(u32),
 ) -> Result<P::Reply, IpcError> {
-    send_with_as::<P>(name, r, timeout_ms, before)
+    send_as_if::<P>(name, r, timeout_ms, |server| {
+        before(server);
+        true
+    })
 }
 
 /// [`send`], calling `before` with the server's process id once the server has been checked
@@ -681,7 +684,7 @@ pub fn send_with(
     timeout_ms: u32,
     before: impl FnOnce(u32),
 ) -> Result<Reply, IpcError> {
-    send_with_as::<CoreProtocol>(name, r, timeout_ms, before)
+    send_as_with::<CoreProtocol>(name, r, timeout_ms, before)
 }
 
 /// [`send_with`] for a command of `facet.exe`'s command line: it also reaches a Core that runs
@@ -722,17 +725,22 @@ fn send_command_from(
     })
 }
 
-fn send_with_as<P: Protocol>(
+/// Like [`send_as_with`], but `before` can decline the checked connection.
+/// A pipe can change hands while the caller waits for a free instance.
+/// Returning false sends nothing and reports [`IpcError::NoServer`].
+pub fn send_as_if<P: Protocol>(
     name: &str,
     r: &P::Request,
     timeout_ms: u32,
-    before: impl FnOnce(u32),
+    before: impl FnOnce(u32) -> bool,
 ) -> Result<P::Reply, IpcError> {
     let encoded = try_encode_message_small(r)?;
     let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
     let me = Identity::current()?;
     let (conn, server, _) = connect(me, name, deadline, me.integrity)?;
-    before(server);
+    if !before(server) {
+        return Err(IpcError::NoServer);
+    }
     exchange::<P>(&conn, &encoded, deadline)
 }
 
