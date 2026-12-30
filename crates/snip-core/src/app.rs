@@ -2430,6 +2430,7 @@ fn freeze_window<T>(
 enum Show {
     Toast,
     Card,
+    QuitClip,
     NotifyFailure(u64),
     Failure(u64),
     SaveWarning(u64, Rect),
@@ -3166,6 +3167,9 @@ pub struct App {
     /// The next number of a recording's notice: a sequence of its own, so a clip never
     /// makes the last capture's notice older than the latest ([`CLIP_IDS`]).
     next_clip: u64,
+    /// The old helper kept this clip on Quit. Acknowledge it only
+    /// after a real card has appeared in an unlocked session.
+    quit_clip: Option<crate::record_flow::QuitClip>,
     /// The newest one's that was told of.
     newest_clip: u64,
     captures_started: u64,
@@ -3551,6 +3555,7 @@ impl App {
             last: None,
             next_capture: 1,
             next_clip: CLIP_IDS,
+            quit_clip: None,
             newest_clip: 0,
             captures_started: 0,
             last_ignored_trigger: None,
@@ -3686,6 +3691,12 @@ impl App {
             None => {}
         }
         // After the notices above: a lock from here on stops the recording found.
+        if app.overlay.is_some() {
+            let handle = app.handle();
+            app.recorder.on_quit_clip = Some(Box::new(move |clip| {
+                handle.post(move |app| app.quit_clip = Some(clip));
+            }));
+        }
         app.recorder.ask();
         // A slow graphics warm-up is not a hung capture. Arm every mailbox clone
         // together before announcing that Core can take the first command.
@@ -4727,9 +4738,20 @@ impl App {
         if next.is_some() || busy || held {
             return next;
         }
-        self.next_recovery().or_else(|| {
-            (self.held.settings_not_saved && self.toast.is_none()).then_some(Show::SettingsNotSaved)
-        })
+        self.next_recovery()
+            .or_else(|| {
+                (self.held.settings_not_saved && self.toast.is_none())
+                    .then_some(Show::SettingsNotSaved)
+            })
+            .or_else(|| {
+                (self.quit_clip.is_some()
+                    && !self.recorder.active()
+                    && self.unsaved_round.is_none()
+                    && self.clip_card.is_none()
+                    && !self.preview.as_ref().is_some_and(Preview::is_open)
+                    && !self.last.as_ref().is_some_and(|c| c.preview_open))
+                .then_some(Show::QuitClip)
+            })
     }
 
     /// Shows the next window that waits, if it may show now; logs the capture's breakdown
@@ -4774,6 +4796,7 @@ impl App {
                 }
             }
             Some(Show::Card) => self.show_waiting_card(at, started),
+            Some(Show::QuitClip) => self.offer_quit_clip(),
             Some(Show::NotifyFailure(id)) => self.notify_failure(id),
             Some(Show::Failure(id)) => self.show_failure(id),
             Some(Show::SaveWarning(id, area)) => {
@@ -6171,6 +6194,7 @@ impl App {
         }
         if self.held.settings_not_saved
             || self.waiting.card
+            || self.quit_clip.is_some()
             || !self.waiting.recovery.pending.is_empty()
         {
             self.show_waiting();
@@ -6382,14 +6406,7 @@ impl App {
                     if !preview_wanted(&note(warning), screenshots) {
                         continue;
                     }
-                    self.clips.push_back((id, path.clone()));
-                    while self.clips.len() > crate::notify::KEPT {
-                        if let Some((gone, _)) = self.clips.pop_front()
-                            && let Some(n) = self.notifier.as_mut()
-                        {
-                            n.withdraw(gone);
-                        }
-                    }
+                    self.remember_clip(id, path.clone());
                     // Auto-save off: the notice says the clip was copied, or that the copy
                     // failed; another warning in its place leaves that to the toast.
                     let told = match (copied, warning) {
@@ -6454,6 +6471,43 @@ impl App {
             mb.send(Event::Call(Box::new(move |app: &mut App| then(app, copy))));
         };
         (self.copy_file)(path, Box::new(done));
+    }
+
+    fn remember_clip(&mut self, id: u64, path: PathBuf) {
+        self.clips.push_back((id, path));
+        while self.clips.len() > crate::notify::KEPT {
+            if let Some((gone, _)) = self.clips.pop_front()
+                && let Some(n) = self.notifier.as_mut()
+            {
+                n.withdraw(gone);
+            }
+        }
+    }
+
+    /// The previous Core could neither review the clip nor copy it. Use
+    /// the corner card itself, even with error previews turned off. There
+    /// is no clipboard action until the user asks for one.
+    fn offer_quit_clip(&mut self) {
+        let Some((path, shown)) = self.quit_clip.take() else {
+            return;
+        };
+        let id = self.next_clip;
+        self.next_clip += 1;
+        let notice = ClipNotice::Saved {
+            path: path.clone(),
+            thumbnail: None,
+            warning: Some(crate::record_flow::still_here()),
+        };
+        self.show_clip_card(id, notice, false);
+        if self
+            .clip_card
+            .as_ref()
+            .is_some_and(|(shown, _)| *shown == id)
+            && self.preview.is_some()
+        {
+            self.remember_clip(id, path);
+            let _ = shown.send(());
+        }
     }
 
     /// Hands a recording's notice to the notifier, with `[screenshots] notification =
