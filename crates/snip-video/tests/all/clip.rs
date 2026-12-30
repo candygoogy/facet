@@ -26,12 +26,12 @@ use snip_video::clip_window::{
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    VIRTUAL_KEY, VK_CONTROL, VK_RETURN, VK_RIGHT, VK_SPACE,
+    GetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
+    SendInput, VIRTUAL_KEY, VK_CONTROL, VK_RETURN, VK_RIGHT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetWindowTextW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, TranslateMessage,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    DispatchMessageW, GetForegroundWindow, GetWindowTextW, MSG, PM_REMOVE, PeekMessageW,
+    PostMessageW, TranslateMessage, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
 };
 
 const FPS: u8 = 60;
@@ -273,17 +273,7 @@ fn ctrl_c_puts_the_file_on_the_clipboard() {
     assert!(run_until(&w, Duration::from_secs(2), |w| w
         .shown_counter()
         .is_some()));
-    let _ = snip_win::take_foreground(w.hwnd());
-    let c = VIRTUAL_KEY(u16::from(b'C'));
-    let keys = [
-        press(VK_CONTROL, false),
-        press(c, false),
-        press(c, true),
-        press(VK_CONTROL, true),
-    ];
-    // SAFETY: the inputs are live, complete keyboard inputs.
-    let sent = unsafe { SendInput(&keys, size_of::<INPUT>() as i32) };
-    assert_eq!(sent, 4);
+    ctrl_key(&w, b'C');
     let copied = run_until(&w, Duration::from_secs(3), |_| {
         snip_output::read_files().is_some_and(|(files, _)| files == [clip.0.clone()])
     });
@@ -380,17 +370,7 @@ fn trim_mode_drags_a_handle_and_applies() {
     assert!(run_until(&w, Duration::from_secs(2), |w| w
         .shown_counter()
         .is_some()));
-    let _ = snip_win::take_foreground(w.hwnd());
-    let e = VIRTUAL_KEY(u16::from(b'E'));
-    let keys = [
-        press(VK_CONTROL, false),
-        press(e, false),
-        press(e, true),
-        press(VK_CONTROL, true),
-    ];
-    // SAFETY: the inputs are live, complete keyboard inputs.
-    let sent = unsafe { SendInput(&keys, size_of::<INPUT>() as i32) };
-    assert_eq!(sent, 4);
+    ctrl_key(&w, b'E');
     assert!(run_until(
         &w,
         Duration::from_secs(2),
@@ -424,9 +404,38 @@ fn trim_mode_drags_a_handle_and_applies() {
     drop(w);
 }
 
-/// Sends Ctrl + `letter` to the foreground window (the clip window, brought to the front).
+fn has_keyboard(hwnd: HWND) -> bool {
+    // SAFETY: plain queries on our own thread and window.
+    unsafe { GetForegroundWindow() == hwnd && GetFocus() == hwnd }
+}
+
+fn keyboard_state(w: &ClipWindow) -> String {
+    // SAFETY: plain queries on our own thread.
+    let (fg, focus) = unsafe { (GetForegroundWindow(), GetFocus()) };
+    format!(
+        "fg={} ({fg:?}), focus={focus:?}, ours={:#x}, shown={}",
+        snip_win::front::describe_window(fg.0 as isize),
+        w.hwnd(),
+        w.shown(),
+    )
+}
+
+/// Sends Ctrl + `letter` once the clip window holds the foreground and keyboard focus after
+/// pumping any activation messages.
 fn ctrl_key(w: &ClipWindow, letter: u8) {
-    let _ = snip_win::take_foreground(w.hwnd());
+    let hwnd = HWND(w.hwnd() as *mut _);
+    let ready = run_until(w, Duration::from_secs(2), |_| {
+        if has_keyboard(hwnd) {
+            return true;
+        }
+        let _ = snip_win::take_foreground(w.hwnd());
+        false
+    });
+    assert!(
+        ready,
+        "clip window never got keyboard focus ({})",
+        keyboard_state(w)
+    );
     let k = VIRTUAL_KEY(u16::from(letter));
     let keys = [
         press(VK_CONTROL, false),
@@ -444,6 +453,7 @@ fn ctrl_key(w: &ClipWindow, letter: u8) {
 #[test]
 #[ignore = "desktop: shows a window over the test pattern and sends keys; run with --ignored when the user is away"]
 fn ctrl_g_exports_a_gif_and_says_done() {
+    log_to_test();
     let device = GraphicsDevice::new().unwrap();
     let clip = Clip::new("gif-export", 3, &device);
     snip_media::remux_to_plain(&clip.0, Duration::from_secs(30)).unwrap();
@@ -462,11 +472,11 @@ fn ctrl_g_exports_a_gif_and_says_done() {
         copy_folder: None,
     });
     ctrl_key(&w, b'G');
-    assert!(run_until(
-        &w,
-        Duration::from_secs(2),
-        ClipWindow::gif_panel_open
-    ));
+    assert!(
+        run_until(&w, Duration::from_secs(2), ClipWindow::gif_panel_open),
+        "GIF panel did not open ({})",
+        keyboard_state(&w)
+    );
     w.press_gif(ControlId::GifExport);
     let done = run_until(&w, Duration::from_secs(20), |w| {
         w.toast_text().as_deref() == Some(snip_video::clip_window::SAVED)
@@ -509,6 +519,7 @@ fn delete_for_good_removes_the_file() {
 #[test]
 #[ignore = "desktop: shows a window and uses the clipboard; run with --ignored when the user is away"]
 fn gif_copy_puts_one_gif_on_the_clipboard() {
+    log_to_test();
     let device = GraphicsDevice::new().unwrap();
     let clip = Clip::new("gif-copy", 2, &device);
     snip_media::remux_to_plain(&clip.0, Duration::from_secs(30)).unwrap();
@@ -526,11 +537,11 @@ fn gif_copy_puts_one_gif_on_the_clipboard() {
         ..GifSeams::default()
     });
     ctrl_key(&w, b'G');
-    assert!(run_until(
-        &w,
-        Duration::from_secs(2),
-        ClipWindow::gif_panel_open
-    ));
+    assert!(
+        run_until(&w, Duration::from_secs(2), ClipWindow::gif_panel_open),
+        "GIF panel did not open ({})",
+        keyboard_state(&w)
+    );
     w.press_gif(ControlId::GifCopy);
     let expected = snip_video::gif_panel::copy_path(&folder.0, &clip.0);
     let copied = run_until(&w, Duration::from_secs(20), |_| {
