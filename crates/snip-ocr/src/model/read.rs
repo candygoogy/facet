@@ -103,6 +103,7 @@ pub(super) fn lines(
             picture,
             &pending[start..end],
             batch.stride,
+            pixels,
             &mut found,
         )?;
         end = start;
@@ -162,11 +163,16 @@ fn recognise_batch(
     picture: &Bitmap,
     batch: &[(usize, Strip)],
     stride: usize,
+    finder_pixels: usize,
     found: &mut Vec<(Strip, Line)>,
 ) -> Option<()> {
     let plane = HEIGHT * stride;
     let mut data = vec![0.; batch.len() * 3 * plane];
-    for (&(w, strip), input) in batch.iter().zip(data.chunks_exact_mut(3 * plane)) {
+    let strips = batch.iter().zip(data.chunks_exact_mut(3 * plane));
+    // Do not start a pool just for a small crop enlarged by the reader.
+    let parallel =
+        finder_pixels >= super::PARALLEL_SAMPLES && batch.len() * plane >= super::PARALLEL_SAMPLES;
+    super::sample_parts(strips, parallel, |(&(w, strip), input)| {
         let dx = strip.width / w as f32;
         let dy = strip.height / HEIGHT as f32;
         let mut put = |i: usize, bgr: [f32; 3]| {
@@ -192,7 +198,7 @@ fn recognise_batch(
                 }
             }
         }
-    }
+    })?;
     let input = NdTensor::from_data([batch.len(), 3, HEIGHT, stride], data);
     let output = staged_scores(&engine.reader, &input).or_else(|| {
         // A different graph can still run end to end.

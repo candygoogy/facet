@@ -70,25 +70,41 @@ pub(super) fn find(model: &Model, b: &Bitmap) -> Option<(Vec<Strip>, usize)> {
 }
 
 fn tile(model: &Model, b: &Bitmap, grid: &Grid, top: usize, h: usize) -> Option<Tensor<f32>> {
+    probabilities(model, tile_input(b, grid, top, h)?)
+}
+
+fn tile_input(b: &Bitmap, grid: &Grid, top: usize, h: usize) -> Option<NdTensor<f32, 4>> {
     let Grid { w, dx, dy, pad, .. } = *grid;
-    if w * h > TILE_PIXELS {
+    let cells = w.checked_mul(h)?;
+    if !(1..=TILE_PIXELS).contains(&cells) {
         return None;
     }
-    let mut input = vec![0.; 3 * w * h];
-    let (blue, rest) = input.split_at_mut(w * h);
-    let (green, red) = rest.split_at_mut(w * h);
-    sample_grid(
-        b,
-        (0..w).map(|x| (x as f32 + 0.5) * dx - 0.5 - pad),
-        (top..top + h).map(|y| (y as f32 + 0.5) * dy - 0.5 - pad),
-        w,
-        |i, [b, g, r]| {
-            blue[i] = (b / 255. - 0.485) / 0.229;
-            green[i] = (g / 255. - 0.456) / 0.224;
-            red[i] = (r / 255. - 0.406) / 0.225;
-        },
-    );
-    probabilities(model, NdTensor::from_data([1, 3, h, w], input))
+    let mut input = vec![0.; 3 * cells];
+    let (blue, rest) = input.split_at_mut(cells);
+    let (green, red) = rest.split_at_mut(cells);
+    let parallel = cells >= super::PARALLEL_SAMPLES;
+    let rows = if parallel { h.div_ceil(4) } else { h };
+    let stripes = blue
+        .chunks_mut(w * rows)
+        .zip(green.chunks_mut(w * rows))
+        .zip(red.chunks_mut(w * rows))
+        .enumerate();
+    super::sample_parts(stripes, parallel, |(stripe, ((blue, green), red))| {
+        let y0 = top + stripe * rows;
+        let y1 = y0 + blue.len() / w;
+        sample_grid(
+            b,
+            (0..w).map(|x| (x as f32 + 0.5) * dx - 0.5 - pad),
+            (y0..y1).map(|y| (y as f32 + 0.5) * dy - 0.5 - pad),
+            w,
+            |i, [b, g, r]| {
+                blue[i] = (b / 255. - 0.485) / 0.229;
+                green[i] = (g / 255. - 0.456) / 0.224;
+                red[i] = (r / 255. - 0.406) / 0.225;
+            },
+        );
+    })?;
+    Some(NdTensor::from_data([1, 3, h, w], input))
 }
 
 /// The tile is no longer needed. Let RTen reuse its storage during inference.
@@ -197,6 +213,37 @@ fn fit(pixels: &[(u16, u16)], dx: f32, dy: f32, pad: f32) -> Option<Strip> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_stripe_uses_the_same_rows_as_a_single_grid() {
+        let mut b = Bitmap::new(snip_geometry::Size { w: 81, h: 79 });
+        for (i, byte) in b.bgra.iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        let grid = Grid {
+            w: 384,
+            h: 320,
+            dx: 0.25,
+            dy: 0.3,
+            pad: 6.,
+        };
+        let (top, h) = (21, 259);
+        assert!(tile_input(&b, &grid, top, 0).is_none());
+        assert!(grid.w * h >= super::super::PARALLEL_SAMPLES);
+        let input = tile_input(&b, &grid, top, h).unwrap();
+        let data = input.data().unwrap();
+        for row in 0..h {
+            for x in 0..grid.w {
+                let px = (x as f32 + 0.5) * grid.dx - 0.5 - grid.pad;
+                let py = ((top + row) as f32 + 0.5) * grid.dy - 0.5 - grid.pad;
+                let [b, g, r] = super::super::sample(&b, px, py);
+                let i = row * grid.w + x;
+                assert_eq!(data[i], (b / 255. - 0.485) / 0.229);
+                assert_eq!(data[grid.w * h + i], (g / 255. - 0.456) / 0.224);
+                assert_eq!(data[2 * grid.w * h + i], (r / 255. - 0.406) / 0.225);
+            }
+        }
+    }
 
     #[test]
     fn reusing_a_tile_preserves_every_finder_probability() {
