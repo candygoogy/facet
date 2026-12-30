@@ -99,7 +99,7 @@ fn restored(frame: &Frame, mut style: Choices) -> Choices {
 struct Request {
     revision: u64,
     choices: Choices,
-    receive: Receiver<Option<Arc<Wallpaper>>>,
+    receive: Receiver<Result<display::ReadyWallpaper, &'static str>>,
 }
 
 /// Only changes to the foreground invalidate Match. A frame revision
@@ -304,9 +304,15 @@ impl State {
             let hwnd = self.hwnd.0 as isize;
             let at = self.to_screen(Point { x: 0, y: 0 });
             let desktop = self.client_rect().translate(at.x, at.y);
+            let source = self.markup.doc.crop().unwrap_or_else(|| self.full());
+            let client = self.client;
             let load =
                 snip_output::open::wallpaper::load(self.capture_area, desktop, move |image| {
-                    if send.send(image).is_ok() {
+                    // Keep the current selection and picture intact until the first
+                    // preview is ready. This rasterisation stays on the load worker.
+                    let result = image
+                        .and_then(|image| display::ReadyWallpaper::new(s, image, source, client));
+                    if send.send(result).is_ok() {
                         answers.wake(hwnd)
                     }
                 });
@@ -319,12 +325,19 @@ impl State {
                     receive,
                 });
             } else {
-                self.wallpaper_failed();
+                self.wallpaper_failed("start worker");
             }
         }
     }
 
-    fn wallpaper_failed(&mut self) {
+    fn wallpaper_failed(&mut self, step: &'static str) {
+        warn!(step, "frame: could not load wallpaper");
+        if self.markup.doc.frame().is_none() && self.frame_style.look == Look::Wallpaper {
+            // A remembered wallpaper can fail before the first frame exists.
+            // Leave this editor able to add a frame on the next press.
+            self.frame_style.look = Look::Match;
+            self.refresh_panel();
+        }
         self.show_toast(ToastKind::Problem, "Couldn’t load the wallpaper".into());
     }
 
@@ -336,12 +349,15 @@ impl State {
             && self.markup.doc.revision() == request.revision
         {
             match request.receive.try_recv() {
-                Ok(Some(image)) => {
-                    let s = request.choices;
-                    self.commit_frame(make(s, Some(image)), s, false);
-                }
+                Ok(Ok(ready)) => match ready.upload(&self.renderer, request.choices) {
+                    Ok((frame, paper)) => {
+                        self.commit_with_paper(Some(frame), request.choices, false, Some(paper))
+                    }
+                    Err(step) => self.wallpaper_failed(step),
+                },
+                Ok(Err(step)) => self.wallpaper_failed(step),
                 Err(TryRecvError::Empty) => active.load = Some(request),
-                _ => self.wallpaper_failed(),
+                Err(TryRecvError::Disconnected) => self.wallpaper_failed("receive"),
             }
         }
         self.receive_preview();
@@ -356,6 +372,16 @@ impl State {
     }
 
     fn commit_frame(&mut self, next: Option<Frame>, s: Choices, direct: bool) {
+        self.commit_with_paper(next, s, direct, None);
+    }
+
+    fn commit_with_paper(
+        &mut self,
+        next: Option<Frame>,
+        s: Choices,
+        direct: bool,
+        paper: Option<display::Paper>,
+    ) {
         self.active_frame().load = None;
         if self.markup.doc.frame() == next.as_ref() {
             self.remember_frame(s);
@@ -379,6 +405,9 @@ impl State {
                 "This frame is too large for the picture".into(),
             );
             return;
+        }
+        if let Some(paper) = paper {
+            self.install_wallpaper(paper, now);
         }
         self.remember_frame(s);
         self.auto.note(Effect::Changed);
@@ -522,6 +551,43 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wallpaper_failure_preserves_the_picture_and_allows_the_next_click() {
+        for enabled in [false, true] {
+            let e = super::super::spotlight::tests::editor();
+            let mut s = e.state.borrow_mut();
+            if enabled {
+                s.frame_item(FrameItem::Look(1), Point::default());
+            } else {
+                // Wallpaper was remembered by a different editor.
+                s.frame_style.look = Look::Wallpaper;
+            }
+            let revision = s.markup.doc.revision();
+            let choices = Choices {
+                look: Look::Wallpaper,
+                ..s.frame_style
+            };
+            let (send, receive) = mpsc::sync_channel(1);
+            s.active_frame().load = Some(Request {
+                revision,
+                choices,
+                receive,
+            });
+            s.frame_answers();
+            assert!(s.active_frame().load.is_some());
+            assert_eq!(s.markup.doc.revision(), revision);
+            assert!(send.send(Err("decode")).is_ok());
+            s.frame_answers();
+            assert!(s.active_frame().load.is_none());
+            assert_eq!(s.markup.doc.revision(), revision);
+            assert_eq!(
+                s.frame_style.look,
+                if enabled { Look::Gradient } else { Look::Match }
+            );
+            assert_eq!(s.markup.doc.frame().is_some(), enabled);
+        }
+    }
+
     #[test]
     fn choices_round_trip_through_history_without_opening_a_wallpaper() {
         for look in LOOKS {

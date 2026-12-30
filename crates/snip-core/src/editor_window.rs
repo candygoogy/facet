@@ -8029,7 +8029,10 @@ impl State {
         if self.flyout_looks.running(now)
             && let Some(f) = &self.markup.flyout
         {
-            self.parts.push(grow(f.rect, self.px(SHADOW_REACH_DIP)));
+            self.parts.push(grow(
+                self.flyout_looks.paint_bounds(f),
+                self.px(SHADOW_REACH_DIP),
+            ));
             self.deferred = true;
         }
         // The canvas while a zoom glides or the crop tool's marks and dim come or go, and
@@ -8679,7 +8682,9 @@ impl State {
             );
         }
         if let Some(f) = &self.markup.flyout
-            && area.intersect(&grow(f.rect, reach)).is_some()
+            && area
+                .intersect(&grow(self.flyout_looks.paint_bounds(f), reach))
+                .is_some()
         {
             let mut motion = match self.flyout_appear() {
                 Some(a) => Motion::flyout_appearing(a),

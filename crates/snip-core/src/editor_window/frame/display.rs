@@ -66,9 +66,60 @@ impl Key {
     }
 }
 
-struct Paper {
+pub(super) struct Paper {
     key: Key,
     image: Option<Image>,
+}
+
+fn wallpaper_limit(client: Size) -> Size {
+    Size {
+        w: client.w.clamp(1, 2560),
+        h: client.h.clamp(1, 1600),
+    }
+}
+
+pub(super) struct ReadyWallpaper(Key, Bitmap);
+
+impl ReadyWallpaper {
+    pub(super) fn new(
+        s: Choices,
+        image: Arc<Wallpaper>,
+        source: Rect,
+        client: Size,
+    ) -> Result<Self, &'static str> {
+        let sheet = Sheet::new(source, shape(s)).ok_or("layout")?;
+        let key = Key {
+            background: Background::Wallpaper {
+                image,
+                blur: s.blur,
+            },
+            size: sheet.size(),
+            hue: None,
+            limit: wallpaper_limit(client),
+        };
+        let pixels = key.texture().ok_or("rasterise")?;
+        Ok(Self(key, pixels))
+    }
+
+    pub(super) fn upload(
+        self,
+        renderer: &Renderer,
+        choices: Choices,
+    ) -> Result<(Frame, Paper), &'static str> {
+        let Self(key, pixels) = self;
+        let image = renderer.image(&pixels).map_err(|_| "upload")?;
+        let frame = Frame {
+            background: key.background.clone(),
+            shape: shape(choices),
+        };
+        Ok((
+            frame,
+            Paper {
+                key,
+                image: Some(image),
+            },
+        ))
+    }
 }
 
 impl Paper {
@@ -124,8 +175,16 @@ pub(super) struct Display {
 
 impl Display {
     fn set_paper(&mut self, new: Paper, fade: bool, now: Instant) {
+        let start = match &self.fading {
+            Some((from, start)) if fade && from.key == new.key => {
+                let left = std::time::Duration::from_secs_f32(CHANGE)
+                    .saturating_sub(now.saturating_duration_since(*start));
+                now.checked_sub(left).unwrap_or(now)
+            }
+            _ => now,
+        };
         let old = self.paper.replace(new);
-        self.fading = old.filter(|_| fade).map(|p| (p, now));
+        self.fading = old.filter(|_| fade).map(|p| (p, start));
     }
     fn running(&self, now: Instant) -> bool {
         self.travel.is_some_and(|(_, start, out)| {
@@ -273,6 +332,18 @@ impl State {
         }
     }
 
+    pub(super) fn install_wallpaper(&mut self, paper: Paper, now: Instant) {
+        let (generation, fade) = (self.built_on, self.animations);
+        let d = &mut self.active_frame().display;
+        if d.generation != generation {
+            *d = Display {
+                generation,
+                ..Display::default()
+            };
+        }
+        d.set_paper(paper, fade, now);
+    }
+
     pub(super) fn prepare_preview(&mut self, reuse_hue: bool) {
         let Some(sheet) = self.sheet() else {
             self.reset_samples();
@@ -304,10 +375,7 @@ impl State {
             size: sheet.size(),
             hue,
             limit: if wallpaper {
-                Size {
-                    w: self.client.w.clamp(1, 2560),
-                    h: self.client.h.clamp(1, 1600),
-                }
+                wallpaper_limit(self.client)
             } else {
                 Size { w: 128, h: 128 }
             },
@@ -438,6 +506,68 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wallpaper_is_ready_before_selection_and_stale_answers_are_discarded() {
+        use snip_geometry::frame::wallpaper::Position as Fit;
+        for stale in [false, true] {
+            let e = crate::editor_window::spotlight::tests::editor();
+            let mut s = e.state.borrow_mut();
+            let source = s.full();
+            s.client = source.size();
+            let wall = Wallpaper::new(source, source, Fit::Fill, [40, 20, 10], None).unwrap();
+            let choices = Choices {
+                look: Look::Wallpaper,
+                blur: 0,
+                shadow: 0,
+                ..Choices::default()
+            };
+            let ready = ReadyWallpaper::new(choices, Arc::new(wall), source, s.client).unwrap();
+            let (send, receive) = mpsc::sync_channel(1);
+            let revision = s.markup.doc.revision();
+            s.active_frame().load = Some(Request {
+                revision,
+                choices,
+                receive,
+            });
+            s.frame_answers();
+            assert!(s.markup.doc.frame().is_none());
+            assert!(s.active_frame().display.paper.is_none());
+            assert!(send.send(Ok(ready)).is_ok());
+            if stale {
+                assert!(s.markup.doc.set_frame(make(Choices::default(), None)));
+            }
+            s.frame_answers();
+            assert_eq!(s.frame_style.look == Look::Wallpaper, !stale);
+            let d = &s.active_frame().display;
+            assert_eq!(d.paper.as_ref().is_some_and(|p| p.image.is_some()), !stale);
+            assert!(d.job.is_none());
+        }
+    }
+
+    #[test]
+    fn reversing_paper_preserves_its_blend() {
+        let surface = |i| Paper {
+            key: Key {
+                background: Background::Gradient(i),
+                size: Size::default(),
+                limit: Size::default(),
+                hue: None,
+            },
+            image: None,
+        };
+        let mut d = Display::default();
+        let now = Instant::now();
+        d.set_paper(surface(0), false, now);
+        d.set_paper(surface(1), true, now);
+        let back = now + std::time::Duration::from_millis(22);
+        d.set_paper(surface(0), true, back);
+        let (_, start) = d.fading.unwrap();
+        assert_eq!(
+            back.duration_since(start),
+            std::time::Duration::from_secs_f32(CHANGE) - std::time::Duration::from_millis(22)
+        );
+    }
+
     #[test]
     fn picture_and_corner_glide_together_and_paper_finishes_first() {
         let sheet = RectF {

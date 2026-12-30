@@ -64,7 +64,7 @@ pub struct FramePanel {
 const LOOKS: [&str; 5] = ["Match", "Gradient", "Colour", "Wallpaper", "None"];
 const RATIOS: [&str; 4] = ["Auto", "16:9", "4:3", "1:1"];
 const WIDTH: f32 = 342.;
-const HEIGHT: f32 = 383.;
+const HEIGHT: f32 = 374.;
 
 impl FrameItem {
     pub(crate) fn label(self) -> &'static str {
@@ -119,7 +119,7 @@ impl FramePanel {
         // Keep the bottom commands reachable on a low work area. The row
         // heights shrink together, independently of monitor scaling.
         let w = px(WIDTH).min(bounds.width() as i32 - px(16.)).max(1);
-        let natural = HEIGHT + if self.editing_rgb() { 90. } else { 0. };
+        let natural = HEIGHT + if self.editing_rgb() { 96. } else { 0. };
         let h = px(natural).min(bounds.height() as i32 - px(64.)).max(1);
         f.rect = sized(w, h);
         let x = |v: f32| (v * w as f32 / WIDTH).round() as i32;
@@ -142,13 +142,13 @@ impl FramePanel {
             }
             f.controls.push(c);
         };
-        add(Toggle, 8., 16., 334., 34., false);
-        let edges = [18., 72., 140., 200., 281., 324.];
+        add(Toggle, 8., 10., 334., 32., false);
+        let edges = [18., 71., 138., 196., 276., 324.];
         for (i, pair) in edges.windows(2).enumerate() {
             add(
                 Look(i as u8),
                 pair[0],
-                66.,
+                56.,
                 pair[1],
                 31.,
                 self.look == i as u8,
@@ -160,21 +160,22 @@ impl FramePanel {
             _ => 0,
         };
         for i in 0..count {
-            let left = 18. + f32::from(i) * 52.67;
-            add(Swatch(i), left, 115., left + 42., 42., i == self.swatch);
+            // The 2 DIP gap and 2 DIP ring meet the 16 DIP text margin.
+            let left = 20. + f32::from(i) * 52.4;
+            add(Swatch(i), left, 107., left + 40., 40., i == self.swatch);
         }
         if self.look == 3 {
-            add(Slider(Blur), 16., 108., 326., 28., false);
+            add(Slider(Blur), 16., 98., 326., 32., false);
         }
-        let mut top = 173.;
+        let mut top = 161.;
         if self.editing_rgb() {
             for id in [Red, Green, Blue] {
-                add(Slider(id), 16., top, 326., 28., false);
-                top += 30.;
+                add(Slider(id), 16., top, 326., 32., false);
+                top += 32.;
             }
         }
         for id in [Space, Corners, Shadow] {
-            add(Slider(id), 16., top, 326., 28., false);
+            add(Slider(id), 16., top, 326., 32., false);
             top += 40.;
         }
         for i in 0..4 {
@@ -182,17 +183,54 @@ impl FramePanel {
             add(
                 Ratio(i),
                 left,
-                top + 3.,
+                top + 4.,
                 left + 76.5,
                 31.,
                 self.shape[3] == i,
             );
         }
-        add(Reset, 256., top + 44., 326., 28., false);
+        add(Reset, 278., top + 49., 334., 32., false);
     }
 }
 
 impl Flyout {
+    // Make a paint-only layout. Input and accessibility use the destination
+    // from the first frame, as they do during the opening slide.
+    fn previous_frame(&self, old: FramePanel, rect: Rect) -> Self {
+        let mut f = self.clone();
+        f.kind = FlyoutKind::Frame(old);
+        f.controls.clear();
+        let mut available = rect;
+        available.bottom += dip_to_px(64., self.scale_percent);
+        available.right += dip_to_px(16., self.scale_percent);
+        old.layout(&mut f, available);
+        f.translate(rect.left, rect.top)
+    }
+
+    pub(super) fn resizing_frame(&self, motion: &Motion) -> Option<Self> {
+        let &(old, t, rect) = motion.frame_previous.as_deref()?;
+        let FlyoutKind::Frame(panel) = self.kind else {
+            return None;
+        };
+        if old.editing_rgb() == panel.editing_rgb() {
+            return None;
+        }
+        let previous = self.previous_frame(old, rect);
+        let mut shown = self.clone();
+        let mix = |a: i32, b: i32| a + ((b - a) as f32 * t).round() as i32;
+        let move_row = |r: &mut Rect, from: Rect| {
+            r.top = mix(from.top, r.top);
+            r.bottom = mix(from.bottom, r.bottom);
+        };
+        move_row(&mut shown.rect, rect);
+        for c in &mut shown.controls {
+            if let Some(from) = previous.controls.iter().find(|from| from.id == c.id) {
+                move_row(&mut c.rect, from.rect);
+            }
+        }
+        Some(shown)
+    }
+
     /// An independent track for each frame value, or the single slider of
     /// an ordinary flyout. Shared by mouse, keyboard, accessibility and paint.
     pub fn slider_for(&self, id: ControlId) -> Option<Slider> {
@@ -247,8 +285,25 @@ impl FlyoutPainting<'_> {
             },
             t.icon_secondary,
         );
-        let parts = slider_parts(&s, thumb_centre_px(thumb_centre_dip(c.state), scale));
+        let (from, t) = self.blend_of(c);
+        let start = thumb_centre_dip(from);
+        let centre = start + (thumb_centre_dip(c.state) - start) * t;
+        let parts = slider_parts(&s, thumb_centre_px(centre, scale));
         paint_slider(p, &parts, self.accent, self.dark, scale);
+    }
+
+    pub(super) fn panel_link(&self, p: &mut Painter<'_>, c: &Control) {
+        let mut r = RectF::from(c.rect);
+        p.fill_round_rect(r, self.px(4.), self.fill(c));
+        r.right -= self.px(8.);
+        // Reset already fades with the rest of the Frame panel.
+        let ink =
+            if c.id == ControlId::SpotItem(SpotItem::Clear) && c.state == ControlState::Disabled {
+                theme(self.dark).icon_disabled
+            } else {
+                self.on_fill(c, self.accent)
+            };
+        p.text(c.tooltip, r, &self.text(14., 400, TextAlign::End), ink);
     }
 
     pub(super) fn frame_panel(&self, p: &mut Painter<'_>, panel: FramePanel) {
@@ -261,43 +316,44 @@ impl FlyoutPainting<'_> {
             .frame_enabled
             .unwrap_or(if panel.on { 1. } else { 0. });
         let body = |p: &mut Painter<'_>| {
-            if let Some(&(old, t)) = self.motion.frame_previous.as_deref() {
-                let mut ghost = self.f.clone();
-                ghost.kind = FlyoutKind::Frame(old);
-                ghost.controls.clear();
-                let mut available = self.f.rect;
-                available.bottom += dip_to_px(64., self.f.scale_percent);
-                available.right += dip_to_px(16., self.f.scale_percent);
-                old.layout(&mut ghost, available);
-                let ghost = ghost.translate(self.f.rect.left, self.f.rect.top);
+            if let Some(&(old, t, rect)) = self.motion.frame_previous.as_deref() {
+                let ghost = self.f.previous_frame(old, rect);
                 let previous = FlyoutPainting {
                     f: &ghost,
                     focus: None,
                     motion: &Motion::SETTLED,
                     ..*self
                 };
-                p.opacity_within(self.f.rect.into(), 1. - t, |p| {
-                    previous.frame_options(p, old, true)
+                // Reveal the RGB rows only as space opens up for them.
+                let mut palette = RectF::from(self.f.rect);
+                if let Some(space) = controls
+                    .iter()
+                    .find(|c| c.id == ControlId::FrameItem(FrameItem::Slider(FrameSlider::Space)))
+                {
+                    palette.bottom = space.rect.top as f32;
+                }
+                p.clip(palette, |p| {
+                    p.opacity_within(palette, 1. - t, |p| {
+                        previous.frame_options(p, old, Some(palette))
+                    });
+                    p.opacity_within(palette, t, |p| self.frame_options(p, panel, Some(palette)));
                 });
-                p.opacity_within(self.f.rect.into(), t, |p| {
-                    self.frame_options(p, panel, true)
-                });
-                self.frame_options(p, panel, false);
+                self.frame_options(p, panel, None);
             } else {
-                self.frame_options(p, panel, false);
-                self.frame_options(p, panel, true);
+                self.frame_options(p, panel, None);
+                self.frame_options(p, panel, Some(self.f.rect.into()));
             }
         };
         p.opacity_within(self.f.rect.into(), 0.42 + 0.58 * alpha, body);
     }
 
-    fn frame_options(&self, p: &mut Painter<'_>, panel: FramePanel, choices: bool) {
+    fn frame_options(&self, p: &mut Painter<'_>, panel: FramePanel, choices: Option<RectF>) {
         use FrameItem::*;
         let t = theme(self.dark);
         let controls = &self.f.controls;
         let radius = self.px(4.);
         let label = self.text(13., 400, TextAlign::Center);
-        if !choices {
+        if choices.is_none() {
             for (ratio, at) in [
                 (
                     false,
@@ -351,7 +407,7 @@ impl FlyoutPainting<'_> {
                             | FrameSlider::Blue
                     )
             );
-            if palette != choices {
+            if palette != choices.is_some() {
                 continue;
             }
             let r = RectF::from(c.rect);
@@ -365,21 +421,26 @@ impl FlyoutPainting<'_> {
                     };
                     p.text(c.tooltip, r, &label, self.on_fill(c, ink));
                 }
-                Slider(_) => self.paint_value_row(p, c),
-                Swatch(i) => self.frame_swatch(p, c, panel, i),
-                Reset => {
-                    p.fill_round_rect(r, radius, self.fill(c));
-                    p.text(
-                        c.tooltip,
-                        r,
-                        &self.text(14., 400, TextAlign::Center),
-                        self.on_fill(c, self.accent),
-                    );
+                Slider(_) => {
+                    // A sliding boundary through the middle of a label leaves
+                    // a thin strip of text above Space. Fade the row as it fits.
+                    if let Some(area) = choices
+                        && r.bottom > area.bottom
+                    {
+                        let amount = 2. * (area.bottom - r.top) / (r.bottom - r.top).max(1.) - 1.;
+                        if amount > 0. {
+                            p.opacity_within(r, amount, |p| self.paint_value_row(p, c));
+                        }
+                        continue;
+                    }
+                    self.paint_value_row(p, c);
                 }
+                Swatch(i) => self.frame_swatch(p, c, panel, i),
+                Reset => self.panel_link(p, c),
             }
             self.focus_ring(p, c, radius);
         }
-        if !choices {
+        if choices.is_none() {
             return;
         }
         let message = match panel.look {
@@ -391,8 +452,8 @@ impl FlyoutPainting<'_> {
         let unit = (r.bottom - r.top) / HEIGHT;
         r.left += self.px(16.);
         r.right -= self.px(16.);
-        r.bottom = r.top + 161. * unit;
-        r.top += if panel.look == 3 { 136. } else { 107. } * unit;
+        r.bottom = r.top + 151. * unit;
+        r.top += if panel.look == 3 { 126. } else { 97. } * unit;
         p.text(
             message,
             r,
@@ -459,7 +520,7 @@ impl FlyoutPainting<'_> {
         });
         if chosen + over > 0. {
             p.stroke_round_rect(
-                r.grow(self.px(3.)),
+                r.grow(self.px(4.) - ring * 0.5),
                 radius + ring,
                 ring,
                 fade(t.icon, (chosen + over * 0.52).min(1.)),

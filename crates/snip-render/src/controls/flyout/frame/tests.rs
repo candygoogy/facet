@@ -7,6 +7,80 @@ use crate::{
 use snip_draw::{Tool, default_style};
 use snip_geometry::Size;
 
+#[test]
+fn panel_edges_align_with_values_and_swatch_rings() {
+    for scale in [100, 150, 200] {
+        let px = |d| dip_to_px(d, scale);
+        let (_, f) = panel(
+            scale,
+            px(960.),
+            px(670.),
+            FramePanel {
+                on: true,
+                look: 1,
+                ..Default::default()
+            },
+        );
+        let rect = |item| {
+            f.controls
+                .iter()
+                .find(|c| c.id == ControlId::FrameItem(item))
+                .unwrap()
+                .rect
+        };
+        let edge = rect(FrameItem::Slider(FrameSlider::Space));
+        assert_eq!(rect(FrameItem::Swatch(0)).left - px(4.), edge.left);
+        assert_eq!(rect(FrameItem::Swatch(5)).right + px(4.), edge.right);
+        assert_eq!(rect(FrameItem::Reset).right - px(8.), edge.right);
+        assert_eq!(
+            rect(FrameItem::Look(0)).left,
+            rect(FrameItem::Ratio(0)).left
+        );
+        assert_eq!(
+            rect(FrameItem::Look(4)).right,
+            rect(FrameItem::Ratio(3)).right
+        );
+    }
+}
+
+#[test]
+fn reversing_a_palette_change_keeps_its_shown_opacity() {
+    use std::time::{Duration, Instant};
+    let mut looks = crate::FlyoutLooks::new(true);
+    let at = Instant::now();
+    let later = at + Duration::from_millis(24);
+    let show = |look| {
+        panel(
+            100,
+            960,
+            670,
+            FramePanel {
+                look,
+                on: true,
+                swatch: 5,
+                ..Default::default()
+            },
+        )
+        .1
+    };
+    looks.update(Some(&show(1)), at);
+    looks.update(Some(&show(2)), at);
+    let mut forward = Motion::SETTLED;
+    looks.add_to(&mut forward, later);
+    let mid = show(2).resizing_frame(&forward).unwrap();
+    assert!(show(1).rect.height() < mid.rect.height() && mid.rect.height() < show(2).rect.height());
+    looks.update(Some(&show(1)), later);
+    let mut back = Motion::SETTLED;
+    looks.add_to(&mut back, later);
+    assert_eq!(show(1).resizing_frame(&back).unwrap().rect, mid.rect);
+    assert_eq!(looks.paint_bounds(&show(1)), show(2).rect);
+    assert!(
+        (forward.frame_previous.unwrap().1 + back.frame_previous.unwrap().1 - 1.).abs() < 0.001
+    );
+    looks.set_enabled(false);
+    assert!(!looks.running(later));
+}
+
 fn row(scale: u32, width: i32) -> crate::Bar {
     let bar = markup_toolbar(
         ToolbarKind::Editor,
@@ -350,6 +424,12 @@ fn spotlight_only_in_the_editor_with_two_independent_tracks() {
                 &default_style(),
             );
             assert!(fly.rect.left >= 0 && fly.rect.right <= px(w) && fly.rect.bottom <= px(h));
+            let clear = fly
+                .controls
+                .iter()
+                .find(|c| c.id == ControlId::SpotItem(SpotItem::Clear))
+                .unwrap();
+            assert_eq!(clear.rect.right - px(8.), fly.rect.right - px(16.));
             for (key, value, lo, hi) in [
                 (SpotItem::Dim, 60., 20., 90.),
                 (SpotItem::Blur, 0., 0., 100.),

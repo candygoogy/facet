@@ -1,6 +1,6 @@
 use super::*;
 
-fn editor() -> Editor {
+pub(in crate::editor_window) fn editor() -> Editor {
     let mut picture = Bitmap::new(Size { w: 256, h: 128 });
     picture.bgra.as_chunks_mut::<4>().0.fill([0, 0, 255, 255]);
     Editor::finish_open(

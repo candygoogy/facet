@@ -932,6 +932,8 @@ pub(crate) fn paint_flyout_in(
     backdrop: &Backdrop,
     under: Option<&Under<'_>>,
 ) {
+    let resized = f.resizing_frame(motion);
+    let f = resized.as_ref().unwrap_or(f);
     let paint = |p: &mut Painter<'_>| {
         FlyoutPainting {
             f,
