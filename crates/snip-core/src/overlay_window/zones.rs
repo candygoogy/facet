@@ -409,6 +409,8 @@ pub(super) struct ZoneHover {
     slop: u32,
     /// Parts of a wheel notch not yet a step.
     wheel_part: i32,
+    /// Even a partial notch or a turn at the end of the chain expresses a choice.
+    wheel_at_rest: bool,
     /// The window under the pointer at the last hit test.
     window: Option<u64>,
     /// The window and tree revision that supplied the magnetic targets.
@@ -540,6 +542,7 @@ impl ZoneHover {
         self.late = None;
         self.level.reset();
         self.wheel_part = 0;
+        self.wheel_at_rest = false;
         if std::mem::take(&mut self.warm) {
             self.pace.set_tune(FIRST_TUNE);
         }
@@ -589,6 +592,23 @@ impl ZoneHover {
         if let Some(was) = self.occluders_for.take() {
             self.recheck = Some(was);
         }
+    }
+
+    /// A duplicate move message is no reason to replace a lit control or a wheel
+    /// choice with a worker's new default. Native child windows can still gain parts.
+    fn keep_at_rest(&self, p: Point, lit: Option<Rect>) -> bool {
+        self.recheck.is_some()
+            && self.warm
+            && self.step_up.is_none()
+            && self.rest.is_some_and(|(at, _)| at == p)
+            && lit.is_some_and(|rect| {
+                self.wheel_at_rest
+                    || self.level.holds(rect)
+                    || self
+                        .chain
+                        .iter()
+                        .any(|z| z.rect == rect && z.kind == ZoneKind::Part)
+            })
     }
 
     /// Collects the bounds of `above` into `occluders` for the hit window `hit`. After a
@@ -1778,6 +1798,17 @@ impl State {
             }
             return self.light_zone(None, p, now);
         }
+        // Leave the delivery pending for the next actual move or wheel step.
+        if let Some(s) = &self.session
+            && s.zones.keep_at_rest(p, s.selection.zone())
+            && self.zone_blocked(s, p).is_none()
+            && self
+                .zone_source
+                .as_ref()
+                .is_some_and(|src| !src.card_pending_at(p))
+        {
+            return false;
+        }
         let scale = self.layout.nearest(p).scale_percent;
         let Some(s) = &mut self.session else {
             return false;
@@ -1837,6 +1868,10 @@ impl State {
         };
         if s.zones.rest.is_none_or(|(at, _)| at != p) {
             s.zones.rest = Some((p, now));
+            s.zones.wheel_at_rest = false;
+        }
+        if zone.is_none() {
+            s.zones.wheel_at_rest = false;
         }
         let eligible = (!settled || s.zones.following() || s.zones.pace.shown())
             && !matches!(
@@ -1863,6 +1898,20 @@ impl State {
             self.arm_lens_timer(now);
         }
         changed
+    }
+
+    fn zone_blocked(&self, s: &Session, p: Point) -> Option<&'static str> {
+        if s.zones.muted {
+            Some("mute")
+        } else if !self.zones_on(s) {
+            Some("inactive")
+        } else if s.bar.menu_open() || over_controls(s, p) {
+            Some("controls")
+        } else if self.ctrl_by_hand(s) {
+            Some("ctrl")
+        } else {
+            None
+        }
     }
 
     /// A press that holds a lit zone, with the pointer at `p`: once `p` is the press's slop
@@ -2101,17 +2150,7 @@ impl State {
     /// same window does neither.
     fn zone_hit(&mut self, p: Point) -> Option<(usize, u64, Rect)> {
         let s = self.session.as_ref()?;
-        let blocked = if s.zones.muted {
-            Some("mute")
-        } else if !self.zones_on(s) {
-            Some("inactive")
-        } else if s.bar.menu_open() || over_controls(s, p) {
-            Some("controls")
-        } else if self.ctrl_by_hand(s) {
-            Some("ctrl")
-        } else {
-            None
-        };
+        let blocked = self.zone_blocked(s, p);
         let s = self.session.as_mut()?;
         s.zone_log.blocked = blocked;
         if blocked.is_some() {
@@ -2423,6 +2462,7 @@ impl State {
         s.zones.wheel_part += delta;
         let notches = s.zones.wheel_part / NOTCH;
         if notches == 0 {
+            s.zones.wheel_at_rest = !unlit;
             return true;
         }
         s.zones.wheel_part -= notches * NOTCH;
@@ -2436,6 +2476,7 @@ impl State {
         };
         // Nor what the notch lit first.
         s.zones.late = None;
+        s.zones.wheel_at_rest = true;
         let held_step_up = s.zones.step_up.is_some();
         let lit = s.selection.zone();
         // A delivery invalidates the hit test but leaves the resting light alone.

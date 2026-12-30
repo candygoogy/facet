@@ -2106,6 +2106,59 @@ fn zone_wheel_can_enter_late_parts_without_a_pointer_move() {
 }
 
 #[test]
+fn duplicate_moves_after_delivery_keep_the_lit_part_until_an_explicit_step() {
+    let overlay = settled_overlay(false);
+    let mut state = overlay.state.borrow_mut();
+    let link = rect(225, 210, 300, 260);
+    let finer = ZoneTree::new(
+        window(),
+        [
+            zone(pane(), ZoneKind::Child, 0),
+            zone(button(), ZoneKind::Part, 50_006),
+            zone(link, ZoneKind::Part, 50_005),
+        ],
+    );
+    state.zone_source = Some(Box::new(app_zones(app_tree(true), Some(finer))));
+    state.on_move(ON_BUTTON, false);
+    let lit_at = Instant::now() + Duration::from_secs(1);
+    state.on_loupe_timer(lit_at);
+    assert_eq!(
+        state.session.as_ref().unwrap().selection.zone(),
+        Some(button())
+    );
+    state.take_zones_at(lit_at + Duration::from_millis(10));
+    for _ in 0..3 {
+        state.on_move(ON_BUTTON, false);
+        assert_eq!(
+            state.session.as_ref().unwrap().selection.zone(),
+            Some(button())
+        );
+    }
+    assert!(state.zone_wheel(-120));
+    assert_eq!(state.session.as_ref().unwrap().selection.zone(), Some(link));
+}
+
+#[test]
+fn duplicate_moves_after_delivery_respect_even_a_partial_or_clamped_wheel_step() {
+    for delta in [60, 120, -60, -120] {
+        let (overlay, lit_at) = window_lit_while_gathering();
+        let mut state = overlay.state.borrow_mut();
+        assert!(state.zone_wheel(delta));
+        state.take_zones_at(lit_at + Duration::from_millis(10));
+        state.on_move(ON_BUTTON, false);
+        assert_eq!(
+            state.session.as_ref().unwrap().selection.zone(),
+            Some(window())
+        );
+        assert!(state.zone_wheel(if delta == -60 { -60 } else { -120 }));
+        assert_eq!(
+            state.session.as_ref().unwrap().selection.zone(),
+            Some(pane())
+        );
+    }
+}
+
+#[test]
 fn zone_settled_changes_nothing_under_a_resting_pointer() {
     let after = |o: &Overlay, ms: u64| {
         o.state
