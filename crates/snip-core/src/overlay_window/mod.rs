@@ -1192,6 +1192,8 @@ struct Window {
     picture: Target,
     /// The picture's last frame shows the image of this session.
     picture_shown: bool,
+    /// Only this monitor-local part needs replacing on the next picture paint.
+    picture_part: Option<Rect>,
     /// How many times the picture layer was painted, for tests.
     picture_paints: u32,
     /// The top layer ([`paint_marks`]): the selection's marks, the labels and the bars,
@@ -1362,6 +1364,7 @@ impl Window {
     /// on the frozen picture and stays warm across captures until [`Overlay::trim_idle`].
     fn forget_frames(&mut self) {
         self.picture_shown = false;
+        self.picture_part = None;
         self.marks.presented = None;
         self.marks.shown_key = None;
         self.drawing_dirty.clear();
@@ -4767,6 +4770,7 @@ impl State {
                 monitor,
                 picture,
                 picture_shown: false,
+                picture_part: None,
                 picture_paints: 0,
                 marks: Layer {
                     target: marks,
@@ -6104,8 +6108,11 @@ impl State {
                     .iter_mut()
                     .find(|w| w.monitor.id == note.monitor)
             {
+                let part =
+                    paint::clean_area(w.picture_shown, w.picture.is_surface(), note.clean_fit());
                 w.backdrop.clear();
                 w.forget_frames();
+                w.picture_part = part;
                 replaced = true;
             }
         }
