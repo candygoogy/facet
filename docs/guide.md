@@ -44,14 +44,14 @@ The capture goes to the clipboard and, unless you turn off **Automatically save 
 | **Combined capture mode** | Select an area first, then copy, mark up, scan text or start recording it without switching modes. Off by default |
 | **Mouse pointer** | Adds the mouse pointer to screenshots, as it was when the screen froze. Off by default |
 | **Snap to borders** | Edges snap to nearby borders while you drag. Hold Ctrl to move an edge without snapping. Off by default |
-| **Pick windows and parts with a click** | What lights up in Rectangle mode: windows and parts, windows only, or nothing |
-| **Magnifier while selecting** | Shows while Ctrl is held, by itself when you drag slowly, or never |
+| **Pick windows and parts with a click** | What lights up in Rectangle mode: **Windows and parts**, **Windows only**, or **Off** |
+| **Magnifier while selecting** | **While Ctrl is held**, **When dragging slowly**, or **Off** |
 
 With a delay, the pointer is taken when the delay ends. In Window mode it shows only on the window it was over. Over a full-screen game it can be missing. Text recognition and the colour picker on the capture screen ignore it whenever Windows lets Facet take a picture without it.
 
 ## Quick mark-up
 
-With **Quick mark-up** on (Ctrl+E on the capture screen), a toolbar appears beside the selection. You can draw, highlight and erase, add a square, rectangle, oval, line or arrow, then move, resize or rotate it. **Select** (Ctrl+W) picks existing shapes without drawing, **Delete** removes the selected shape, **Blur** (Ctrl+U) hides areas, and undo and redo cover every step. With it off, the capture is taken when you release the mouse.
+With **Quick mark-up** on (Ctrl+E on the capture screen), a toolbar appears beside the selection. You can draw, highlight and erase, add a rectangle, oval, straight line or arrow, then move or resize it (and rotate rectangles and ovals). **Select** (Ctrl+W) picks existing shapes without drawing, **Delete** removes the selected shape, **Blur** (Ctrl+U) hides areas, and undo and redo cover every step. With it off, the capture is taken when you release the mouse.
 
 <p align="center">
   <picture>
@@ -106,7 +106,7 @@ Facet opens PNG, JPG, BMP and WebP files. WebP needs Windows' WebP Image Extensi
 
 ## Colour picker
 
-Win+Shift+C opens the colour picker. Click a pixel to copy its colour as HEX or RGB and close. Shift+click copies and keeps picking. Turn off **Copy on click** on its bar (or in Settings > Screenshots) to hold a colour on the bar before copying it. It is also under **More tools** on the capture bar.
+Win+Shift+C opens the colour picker. Click a pixel to copy its colour as HEX or RGB and close. Shift+click copies and keeps picking. Turn off **Copy on click** on its bar (or **Colour picker: copy on click** in Settings > Screenshots) to hold a colour on the bar before copying it. It is also under **More tools** on the capture bar.
 
 ## Pin to screen
 
@@ -133,7 +133,7 @@ Facet uses PP-OCRv6 by PaddlePaddle to read Latin script, Chinese and Japanese o
 
 The languages listed under Settings > Text recognition are the ones Windows has installed. **Open Windows settings** takes you to the language settings. Neither reader needs an internet connection.
 
-**Text extractor.** Press Win+Shift+T, or click **Text extractor** on the capture bar, and drag a rectangle over some text. The words in it stay highlighted. Drag over the ones you want and press Ctrl+C, or right-click them and choose **Copy text**. **Copy all text** takes everything. Two switches on its bar, which Facet remembers:
+**Text extractor.** Press Win+Shift+T, or click **Text extractor** on the capture bar, and drag a rectangle over some text. The words in it stay highlighted. Drag over the ones you want and press Ctrl+C, or right-click them and choose **Copy text**. **Copy all text in the selected area** takes everything. Two switches on its bar, which Facet remembers:
 
 - **Automatically copy text** sends the text straight to the clipboard when you release the mouse.
 - **Remove line breaks** joins the lines into one.
@@ -169,13 +169,15 @@ When you stop, the recording opens in a clip window, where you can:
 - copy the file, save it elsewhere or open its folder;
 - delete it. It goes to the Recycle Bin; if the Recycle Bin is off or can't take the file, Facet asks first.
 
+Space plays or pauses, Left and Right step one frame, M mutes, Ctrl+E trims, Ctrl+G opens the GIF panel, Ctrl+C copies, Ctrl+S saves a copy and Delete deletes the clip.
+
 <p align="center">
   <img src="images/clip.gif" width="520" alt="The clip window trimming a recording: the start and end handles are dragged along a strip of frames, with the exact time and frame number above each, and the length kept shown beside Cancel and Apply.">
 </p>
 
 ### Full-screen games
 
-In a full-screen game, Win+Shift+R starts recording at once, without a countdown and without taking you out of the game. A small badge in the corner and a soft tone tell you that it's running. Settings > Recording > **Full-screen games** turns each of these off. Even when **Automatically save screen recordings** is off, full-screen game clips still save by default unless you turn off **Save full-screen game clips** under Settings > Recording.
+In a full-screen game, Win+Shift+R starts recording at once, without a countdown and without taking you out of the game. A small badge in the corner and a soft tone tell you that it's running. Under Settings > Recording > **Full-screen games**, you can turn off **Instant recording in full-screen games**, **On-screen indicator** or **Audio cue**. Even when **Automatically save screen recordings** is off, full-screen game clips still save by default unless you turn off **Save full-screen game clips** under Settings > Recording.
 
 ## Made for Windows 11
 
@@ -191,7 +193,7 @@ If setup was cut short, Facet's window and Settings say so and offer **Finish se
 
 ### Shortcuts
 
-Each of Facet's keys has its own switch under Settings > Shortcuts, and you can change the Win+Shift ones. You can also add an extra shortcut for screenshots and one for recordings. **PrtScn takes the whole screen at once** makes plain PrtScn skip the capture screen. **Alt + PrtScn takes the active window**, on by default, captures the visible part of the front window straight to the clipboard (and your Screenshots folder when automatic save is on), with anything covering it visible and using your pointer, sound, notification and HDR settings. Turn it off to leave Alt+PrtScn to Windows.
+Each of Facet's keys has its own switch under Settings > Shortcuts, and you can change the Win+Shift ones. You can also add an extra shortcut for screenshots and one for recordings. **PrtScn takes the whole screen at once** makes plain PrtScn skip the capture screen. **Alt + PrtScn takes the active window**, on by default, captures the visible part of the front window straight to the clipboard (and your Screenshots folder when automatic save is on), with anything covering it visible and using your pointer, sound and notification settings, with HDR conversion. Turn it off to leave Alt+PrtScn to Windows.
 
 Turning off **Shortcuts** in the "…" menu pauses Facet's global shortcuts until you turn it on again, even across a restart. Ctrl+N, Ctrl+O and Ctrl+V still work in Facet's main window.
 
