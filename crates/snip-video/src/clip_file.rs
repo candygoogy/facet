@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io;
 use std::os::windows::io::AsRawHandle;
+use std::path::Path;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_DISPOSITION_INFO, FileDispositionInfo,
@@ -31,4 +32,43 @@ pub(crate) fn remove(file: &File) -> io::Result<()> {
         )
     }
     .map_err(io::Error::other)
+}
+
+/// Keep the copy open from before it is moved to the public name.
+/// A rename is allowed. A concurrent rewrite must wait for the owner.
+pub(crate) fn hold(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    };
+    File::options()
+        .read(true)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+}
+
+/// Reopen by name without sharing deletion, then delete by that handle
+/// only if the file is still the one the worker kept open.
+pub(crate) fn remove_copy(original: &File, path: &Path) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+    };
+    let current = File::options()
+        .access_mode(DELETE.0)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    let a = information(original)?;
+    let b = information(&current)?;
+    if b.nNumberOfLinks == 1
+        && b.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
+        && a.dwVolumeSerialNumber == b.dwVolumeSerialNumber
+        && a.nFileIndexHigh == b.nFileIndexHigh
+        && a.nFileIndexLow == b.nFileIndexLow
+    {
+        remove(&current)?;
+    }
+    Ok(())
 }

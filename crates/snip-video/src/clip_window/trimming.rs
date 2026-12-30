@@ -473,15 +473,7 @@ pub(super) struct PendingTrim {
 
 impl PendingTrim {
     pub(super) fn new(path: PathBuf) -> std::io::Result<Self> {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows::Win32::Storage::FileSystem::{
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        };
-        let file = std::fs::File::options()
-            .read(true)
-            .share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-            .open(&path)?;
+        let file = crate::clip_file::hold(&path)?;
         Ok(Self {
             path,
             file: Some(file),
@@ -540,35 +532,9 @@ struct RemoveOnDrop {
     file: std::fs::File,
 }
 
-impl RemoveOnDrop {
-    fn remove(&self) -> std::io::Result<()> {
-        use crate::clip_file::{information, remove};
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows::Win32::Storage::FileSystem::{
-            DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-        };
-        let current = std::fs::File::options()
-            .access_mode(DELETE.0)
-            .share_mode(FILE_SHARE_READ.0)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-            .open(&self.path)?;
-        let a = information(&self.file)?;
-        let b = information(&current)?;
-        if b.nNumberOfLinks == 1
-            && b.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
-            && a.dwVolumeSerialNumber == b.dwVolumeSerialNumber
-            && a.nFileIndexHigh == b.nFileIndexHigh
-            && a.nFileIndexLow == b.nFileIndexLow
-        {
-            remove(&current)?;
-        }
-        Ok(())
-    }
-}
-
 impl Drop for RemoveOnDrop {
     fn drop(&mut self) {
-        if let Err(e) = self.remove()
+        if let Err(e) = crate::clip_file::remove_copy(&self.file, &self.path)
             && e.kind() != std::io::ErrorKind::NotFound
         {
             warn!(

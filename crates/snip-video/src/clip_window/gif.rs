@@ -1245,11 +1245,19 @@ fn copy_into(
     let _guard = PUBLISH
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let held = match crate::clip_file::hold(&stage) {
+        Ok(file) => file,
+        Err(e) => {
+            warn!(code = e.raw_os_error(), "clip: cannot open GIF copy");
+            let _ = std::fs::remove_file(stage);
+            return GifEnd::Failed;
+        }
+    };
     match super::trimming::place_copy(&stage, folder, src, &gif_name(src), Path::exists) {
-        Ok(to) => finish_copy(to, folder, cancel, publish),
+        Ok(to) => finish_copy(to, held, folder, cancel, publish),
         Err(e) => {
             warn!(code = e.raw_os_error(), "clip: cannot place GIF copy");
-            let _ = std::fs::remove_file(stage);
+            let _ = crate::clip_file::remove_copy(&held, &stage);
             GifEnd::Failed
         }
     }
@@ -1257,9 +1265,15 @@ fn copy_into(
 
 /// Only a successful publication retires older copies. On failure the previous
 /// clipboard still points at its file, which may even be the oldest by timestamp.
-fn finish_copy(to: PathBuf, folder: &Path, cancel: &AtomicBool, clipboard: &Clipboard) -> GifEnd {
+fn finish_copy(
+    to: PathBuf,
+    held: std::fs::File,
+    folder: &Path,
+    cancel: &AtomicBool,
+    clipboard: &Clipboard,
+) -> GifEnd {
     if cancel.load(Ordering::Relaxed) {
-        let _ = std::fs::remove_file(&to);
+        let _ = crate::clip_file::remove_copy(&held, &to);
         return GifEnd::Cancelled;
     }
     match clipboard(std::slice::from_ref(&to)) {
@@ -1271,7 +1285,7 @@ fn finish_copy(to: PathBuf, folder: &Path, cancel: &AtomicBool, clipboard: &Clip
         Err(e) => {
             warn!("clip: cannot put the GIF on the clipboard: {e}");
             if e != ClipError::Unknown {
-                let _ = std::fs::remove_file(&to);
+                let _ = crate::clip_file::remove_copy(&held, &to);
             }
             if e == ClipError::Newer {
                 GifEnd::Newer
@@ -1529,7 +1543,13 @@ mod tests {
         let ended = |e: ClipError| {
             assert!(std::fs::write(&to, b"GIF89a").is_ok());
             let clipboard: Clipboard = Arc::new(move |_: &[PathBuf]| Err(e));
-            let end = finish_copy(to.clone(), &dir, &AtomicBool::new(false), &clipboard);
+            let end = finish_copy(
+                to.clone(),
+                crate::clip_file::hold(&to).unwrap(),
+                &dir,
+                &AtomicBool::new(false),
+                &clipboard,
+            );
             (end, to.exists())
         };
         let ends = [ClipError::Newer, ClipError::Busy, ClipError::Unknown].map(ended);
@@ -1542,6 +1562,33 @@ mod tests {
                 (GifEnd::Failed, true)
             ]
         );
+    }
+
+    /// A replacement may take the name while publication is in progress.
+    #[test]
+    fn refusing_a_gif_copy_does_not_remove_a_replacement() {
+        let dir = TestDir::new("gif-replacement");
+        for (i, error) in [ClipError::Busy, ClipError::Newer].into_iter().enumerate() {
+            let path = dir.join(format!("pending{i}.gif"));
+            let moved = dir.join(format!("moved{i}.gif"));
+            std::fs::write(&path, b"GIF89a").unwrap();
+            let held = crate::clip_file::hold(&path).unwrap();
+            let target = moved.clone();
+            let publish: Clipboard = Arc::new(move |paths| {
+                std::fs::rename(&paths[0], &target).unwrap();
+                std::fs::write(&paths[0], b"mine!!").unwrap();
+                Err(error)
+            });
+            let end = finish_copy(path.clone(), held, &dir, &AtomicBool::new(false), &publish);
+            let want = if error == ClipError::Newer {
+                GifEnd::Newer
+            } else {
+                GifEnd::Failed
+            };
+            assert_eq!(end, want);
+            assert_eq!(std::fs::read(path).unwrap(), b"mine!!");
+            assert_eq!(std::fs::read(moved).unwrap(), b"GIF89a");
+        }
     }
 
     /// Cancel stops a private copy. Once exported or published, the file must survive
@@ -1569,7 +1616,13 @@ mod tests {
             Ok(())
         });
         let yes = AtomicBool::new(true);
-        let copy_end = finish_copy(copied.clone(), &dir, &yes, &clipboard);
+        let copy_end = finish_copy(
+            copied.clone(),
+            crate::clip_file::hold(&copied).unwrap(),
+            &dir,
+            &yes,
+            &clipboard,
+        );
         let after_copy = (
             touched.load(Ordering::Relaxed),
             copied.exists(),
@@ -1604,7 +1657,13 @@ mod tests {
             flag.store(true, Ordering::Relaxed);
             Ok(())
         });
-        let copied_end = finish_copy(on_clipboard.clone(), &dir, &late_cancel, &clipboard);
+        let copied_end = finish_copy(
+            on_clipboard.clone(),
+            crate::clip_file::hold(&on_clipboard).unwrap(),
+            &dir,
+            &late_cancel,
+            &clipboard,
+        );
         let mut copied_sent = Vec::new();
         report_gif(copied_end.clone(), |e| {
             copied_sent.push(e);
