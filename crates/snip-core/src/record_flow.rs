@@ -1784,9 +1784,6 @@ fn remove_old_clip(path: &Path, now: SystemTime) -> std::io::Result<bool> {
     use windows::Win32::Storage::FileSystem::{
         DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
     };
-    if !recording_name(path) {
-        return std::fs::remove_file(path).map(|_| true);
-    }
     let clip = std::fs::File::options()
         .access_mode(FILE_GENERIC_READ.0 | DELETE.0)
         .share_mode(0)
@@ -1795,6 +1792,11 @@ fn remove_old_clip(path: &Path, now: SystemTime) -> std::io::Result<bool> {
     let old = |t| now.duration_since(t).is_ok_and(|age| age > TEMPORARY_KEPT);
     if !old(clip.metadata()?.modified()?) {
         return Ok(false);
+    }
+    // A trimmed copy or a dragged picture can also take an old
+    // file's name while we check the clipboard.
+    if !recording_name(path) {
+        return remove_checked(&clip).map(|_| true);
     }
     let Some(record) = quit_receipt(path, &clip, ReceiptUse::Sweep)? else {
         return remove_checked(&clip).map(|_| true);
@@ -2628,6 +2630,40 @@ pub(crate) mod tests {
         // No folder: nothing to do.
         assert_eq!(sweep_temporary(&dir.join("missing"), now, &NO_FILES), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_sweep_rechecks_a_trim_copy_after_reading_the_file_list() {
+        use std::fs;
+        let dir = record_path(&format!("sweep-reused-{}", std::process::id()));
+        fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        fs::create_dir(&dir).unwrap();
+        for name in [
+            "Screen Recording 2026-12-30 131342 (trimmed).mp4",
+            "pin.png",
+        ] {
+            let path = dir.join(name);
+            let now = SystemTime::now();
+            let old = fs::File::create_new(&path).unwrap();
+            old.set_modified(now - TEMPORARY_KEPT * 2).unwrap();
+            drop(old);
+            let read = || {
+                fs::remove_file(&path).unwrap();
+                fs::write(&path, b"new file").unwrap();
+                Some(Vec::new())
+            };
+            let clipboard = Clipboard {
+                number: &|| 1,
+                files: &read,
+            };
+            assert_eq!(sweep_temporary(&dir, now, &clipboard), 0);
+            assert_eq!(fs::read(path).unwrap(), b"new file");
+            assert_eq!(
+                sweep_temporary(&dir, now + TEMPORARY_KEPT * 2, &NO_FILES),
+                1
+            );
+        }
+        fs::remove_dir(dir).unwrap();
     }
 
     /// A file over a day old that a program still has open stays, even one opened so that
