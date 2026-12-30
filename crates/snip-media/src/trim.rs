@@ -104,14 +104,48 @@ pub fn trim_by(
     progress: impl Fn(f32) -> bool,
     smart: bool,
 ) -> Result<TrimRoute, MediaError> {
+    trim_file(src, range, dst, progress, smart, &AtomicBool::new(false))
+}
+
+/// Like [`trim`], also checking for cancellation between progress
+/// callbacks. A cancelled job leaves no copy, even if the encoder has
+/// already closed and the file is about to be flushed.
+pub fn trim_cancellable(
+    src: &Path,
+    range: TrimRange,
+    dst: &Path,
+    cancel: &AtomicBool,
+    progress: impl Fn(f32) -> bool,
+) -> Result<(), MediaError> {
+    trim_file(src, range, dst, progress, true, cancel).map(|_| ())
+}
+
+fn check_cancel(cancel: &AtomicBool) -> Result<(), MediaError> {
+    if cancel.load(Ordering::Relaxed) {
+        Err(MediaError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn trim_file(
+    src: &Path,
+    range: TrimRange,
+    dst: &Path,
+    progress: impl Fn(f32) -> bool,
+    smart: bool,
+    cancel: &AtomicBool,
+) -> Result<TrimRoute, MediaError> {
+    check_cancel(cancel)?;
+    let progress = |p| !cancel.load(Ordering::Relaxed) && progress(p);
     // Keep one Media Foundation session alive across the stream-copy probe and transcode so
     // a non-IDR fallback never pays an `MFShutdown` + `MFStartup` cycle.
     let _mf = MfRuntime::start()?;
     let mut temp = reserve_media_path(dst)?;
     let mut done = None;
     let (may_copy, writer_fps) = mp4_trim_info(src, range.first).unwrap_or((true, None));
-    if may_copy {
-        match try_stream_copy(src, range, &temp, &progress) {
+    if may_copy && !cancel.load(Ordering::Relaxed) {
+        match try_stream_copy(src, range, &temp, &progress, cancel) {
             Ok(true) => done = Some(Ok(TrimRoute::Copy)),
             Err(MediaError::Cancelled) => done = Some(Err(MediaError::Cancelled)),
             Ok(false) | Err(_) => {}
@@ -120,8 +154,8 @@ pub fn trim_by(
     // A smart trim given up may leave its output open in Media Foundation for a moment: the
     // whole encode then writes to a fresh temporary, and the old one goes at the end.
     let mut given_up = None;
-    if done.is_none() && smart {
-        match smart::try_smart(src, range, &temp, &progress, writer_fps) {
+    if done.is_none() && smart && !cancel.load(Ordering::Relaxed) {
+        match smart::try_smart(src, range, &temp, &progress, writer_fps, cancel) {
             Ok(true) => done = Some(Ok(TrimRoute::Smart)),
             Err(MediaError::Cancelled) => done = Some(Err(MediaError::Cancelled)),
             Ok(false) => {}
@@ -136,17 +170,10 @@ pub fn trim_by(
     }
     let mut result = match done {
         Some(r) => r,
+        None if cancel.load(Ordering::Relaxed) => Err(MediaError::Cancelled),
         None => transcode_with_fallback(src, range, &temp, &progress, None),
     };
-    result = result.and_then(|route| {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&temp)
-            .and_then(|f| f.sync_all())
-            .and_then(|()| std::fs::rename(&temp, dst))
-            .map(|()| route)
-            .map_err(|e| MediaError::Disk(format!("cannot write {}: {e}", dst.display())))
-    });
+    result = result.and_then(|route| keep_trim(&temp, dst, cancel).map(|()| route));
     if let Err(e) = &result {
         let _ = std::fs::remove_file(&temp);
         if !matches!(e, MediaError::Cancelled) {
@@ -157,6 +184,20 @@ pub fn trim_by(
         let _ = std::fs::remove_file(old);
     }
     result
+}
+
+/// Finalizing can take longer than a frame. A new Apply waits for this
+/// worker to finish, including the final disk flush on a successful cut.
+fn keep_trim(temp: &Path, dst: &Path, cancel: &AtomicBool) -> Result<(), MediaError> {
+    check_cancel(cancel)?;
+    let disk = |e| MediaError::Disk(format!("cannot write {}: {e}", dst.display()));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(temp)
+        .and_then(|f| f.sync_all())
+        .map_err(disk)?;
+    check_cancel(cancel)?;
+    std::fs::rename(temp, dst).map_err(disk)
 }
 
 /// What the smart trim asks of its head: the picture alone, however short.
@@ -527,6 +568,7 @@ fn try_stream_copy(
     range: TrimRange,
     out: &Path,
     progress: &dyn Fn(f32) -> bool,
+    cancel: &AtomicBool,
 ) -> Result<bool, MediaError> {
     let url = HSTRING::from(src.as_os_str());
     let mut reader = only_stream(&url, VIDEO)?;
@@ -566,6 +608,7 @@ fn try_stream_copy(
         return Ok(false);
     }
 
+    check_cancel(cancel)?;
     let mut audio = sound.open()?;
     let mut writer = Writer::open_passthrough(out, &native, audio.as_ref())?;
     // The first sample is shown at zero but may have started before the cut.
@@ -1892,6 +1935,54 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+
+    #[test]
+    fn cancellation_during_close_keeps_the_old_copy() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("facet-trim-close-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let temp = dir.join("temporary.mp4");
+        let dst = dir.join("result.mp4");
+        std::fs::write(&temp, b"finished")?;
+        std::fs::write(&dst, b"original")?;
+
+        let cancel = AtomicBool::new(true);
+        let result = keep_trim(&temp, &dst, &cancel);
+        let old = std::fs::read(&dst)?;
+        let available = temp.exists();
+        if available {
+            cancel.store(false, Ordering::Relaxed);
+            keep_trim(&temp, &dst, &cancel)?;
+        }
+        let new = std::fs::read(&dst)?;
+        std::fs::remove_file(dst)?;
+        std::fs::remove_dir(dir)?;
+
+        assert!(matches!(result, Err(MediaError::Cancelled)));
+        assert!(available);
+        assert_eq!(old, b"original");
+        assert_eq!(new, b"finished");
+        Ok(())
+    }
+
+    #[test]
+    fn a_cancelled_cut_does_not_open_the_source_or_reserve_a_file() {
+        let missing = std::env::temp_dir()
+            .join(format!("facet-trim-absent-{}", std::process::id()))
+            .join("absent.mp4");
+        let cancel = AtomicBool::new(true);
+        let result = trim_cancellable(
+            &missing,
+            TrimRange {
+                first: 0,
+                last: 300,
+            },
+            &missing,
+            &cancel,
+            |_| unreachable!(),
+        );
+        assert!(matches!(result, Err(MediaError::Cancelled)));
+        assert!(!missing.exists());
+    }
 
     #[test]
     fn a_busy_sound_reader_fails_the_trim() -> Result<(), Box<dyn std::error::Error>> {

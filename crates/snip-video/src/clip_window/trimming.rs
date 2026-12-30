@@ -274,9 +274,11 @@ pub fn run_trim(
     let (temp, reservation) = snip_media::reserve_temporary(|| trim_temp_path(src))
         .map_err(|e| MediaError::Disk(format!("cannot reserve a trimmed copy: {e}")))?;
     drop(reservation);
-    trim(src, range, &temp, trim_feedback(cancel, percent)).inspect_err(|_| {
-        let _ = std::fs::remove_file(&temp);
-    })?;
+    trim_cancellable(src, range, &temp, cancel, trim_feedback(cancel, percent)).inspect_err(
+        |_| {
+            let _ = std::fs::remove_file(&temp);
+        },
+    )?;
     if cancel.load(Ordering::Relaxed) {
         let _ = std::fs::remove_file(&temp);
         return Err(MediaError::Cancelled);

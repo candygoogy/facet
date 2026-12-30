@@ -47,7 +47,7 @@ pub use recorder::{Armed, MIN_FREE_BYTES, Recorder, RecorderHooks, Summary, THUM
 pub use remux::{remux_by_copy, remux_to_plain, remux_unless, reserve_temporary};
 pub use source::{Source, SourceEvent, expected_video_size};
 pub use timeline::*;
-pub use trim::{TrimRoute, trim, trim_by, trimmed_name};
+pub use trim::{TrimRoute, trim, trim_by, trim_cancellable, trimmed_name};
 pub use verify::{
     ClipReport, CodedFrame, FrameMarks, clip_is_fragmented, coded_frames, counter_at, inspect,
     seek_landing, texture_counter, write_pattern_clip,

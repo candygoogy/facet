@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use snip_geometry::{Bitmap, Point, PointF, Rect, RectF, Size, dip_to_px};
 use snip_media::{
     MediaError, Player, TICKS_PER_SECOND, TOO_SHORT, TrimRange, clip_is_fragmented, media_device,
-    remux_unless, strip_thumbnails, time_of, trim, trimmed_name,
+    remux_unless, strip_thumbnails, time_of, trim_cancellable, trimmed_name,
 };
 use snip_output::{ClipError, ClipTicket, unique_path};
 use snip_render::window::transient::work_area_for;
