@@ -3241,6 +3241,30 @@ fn win(context: &'static str) -> impl FnOnce(windows::core::Error) -> WinError {
     move |e| WinError::new(context, e.code().0)
 }
 
+/// Install each monitor's image before constructing the session.
+fn bind_for_show<W>(
+    windows: &mut [W],
+    slot: impl Fn(&mut W) -> &mut Option<Image>,
+    mut prepare: impl FnMut(&mut W) -> Result<Image, WinError>,
+    excluded: bool,
+    retire_noted: &mut bool,
+) -> Result<(), WinError> {
+    let result = windows.iter_mut().try_for_each(|w| {
+        let image = prepare(w)?;
+        *slot(w) = Some(image);
+        Ok(())
+    });
+    if result.is_err() {
+        // There is no session to hide on this failure. Release any earlier
+        // bindings and retire windows excluded by await_clean.
+        for w in windows {
+            *slot(w) = None;
+        }
+        *retire_noted |= excluded;
+    }
+    result
+}
+
 /// Run every release before deciding whether to submit the batch to DirectComposition.
 fn commit_idle_releases(
     results: [Result<bool, WinError>; 4],
@@ -5029,15 +5053,22 @@ impl State {
             ..
         } = pre_show;
         self.await_clean(&mut frozen);
-        for w in &mut self.windows {
-            w.forget_frames();
-            w.fade = None;
-            let texture = frozen
-                .texture(w.monitor.id)
-                .ok_or(failed("overlay: no frozen picture for a monitor"))?;
-            w.image = Some(self.renderer.texture_image(texture)?);
-            w.backdrop.clear();
-        }
+        bind_for_show(
+            &mut self.windows,
+            |w| &mut w.image,
+            |w| {
+                w.forget_frames();
+                w.fade = None;
+                let texture = frozen
+                    .texture(w.monitor.id)
+                    .ok_or(failed("overlay: no frozen picture for a monitor"))?;
+                let image = self.renderer.texture_image(texture)?;
+                w.backdrop.clear();
+                Ok(image)
+            },
+            self.capture_excluded,
+            &mut self.retire_noted,
+        )?;
         // Captured here and logged after Frame 1 paints so synchronous file logging never
         // sits on the hotkey-to-first-frame critical path.
         let freeze_notes = frozen.notes();

@@ -3,6 +3,64 @@
 use super::*;
 use snip_render::MarksSet;
 
+#[test]
+fn a_failed_show_releases_images_bound_before_the_session_exists() {
+    // Lose the software device during a sequence of real Direct2D bindings.
+    // No window or desktop is needed.
+    for fail_at in 0..=4 {
+        let renderer = Renderer::new(Backend::Software).unwrap();
+        let bounds = rect(0, 0, 96, 64);
+        let layout = single_monitor(bounds);
+        let picture = snip_geometry::Bitmap::new(bounds.size());
+        let frame = Frozen::from_pictures(&renderer.device(), &layout, &[picture]).unwrap();
+        let texture = frame.texture(layout.monitors()[0].id).unwrap();
+        let mut slots = [None, None, None, None];
+        let mut attempts = 0;
+        let mut retired = false;
+        let result = bind_for_show(
+            &mut slots,
+            |slot| slot,
+            |_| {
+                attempts += 1;
+                if attempts == fail_at {
+                    renderer.simulate_device_lost();
+                }
+                renderer.texture_image(texture)
+            },
+            false,
+            &mut retired,
+        );
+        if fail_at == 0 {
+            result.unwrap();
+            assert_eq!(attempts, 4);
+            assert!(slots.iter().all(Option::is_some));
+        } else {
+            assert!(result.is_err());
+            assert_eq!(attempts, fail_at);
+            assert!(slots.iter().all(Option::is_none), "failed at {fail_at}");
+        }
+        assert!(!retired);
+    }
+}
+
+#[test]
+fn a_failed_show_retires_excluded_windows_even_without_a_session() {
+    for excluded in [false, true] {
+        for already in [false, true] {
+            let mut retired = already;
+            let result = bind_for_show(
+                &mut [None::<Image>],
+                |slot| slot,
+                |_| Err(failed("no picture")),
+                excluded,
+                &mut retired,
+            );
+            assert!(result.is_err());
+            assert_eq!(retired, already || excluded);
+        }
+    }
+}
+
 /// Keep the graphics device across a table of cases. Each gets its own hidden windows,
 /// foreground jobs and session, even after a case that cancels a pending job.
 fn overlay_cases(bounds: Rect) -> impl Fn(bool) -> (Overlay, Layout) {
