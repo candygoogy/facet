@@ -540,6 +540,8 @@ enum Event {
     /// A binding fired; with the moment the keyboard hook's callback saw its key, when it
     /// came through the hook ([`HookEvent::Trigger`]).
     Trigger(Trigger, Option<Instant>),
+    /// A key Windows can also deliver via an ms-screenclip link.
+    ScreenClip(Shortcut, Trigger, Instant),
     /// An instant copy with the clipboard ticket and time from key-down.
     InstantCapture(InstantRequest, Instant),
     /// A key for an overlay open without the focus, from the keyboard hook.
@@ -893,6 +895,7 @@ fn hook_event(e: HookEvent, sequence: impl FnOnce() -> u32) -> Event {
         HookEvent::Trigger(Trigger::FullScreenNow, seen) => instant(None, seen),
         HookEvent::Trigger(Trigger::WindowNow, seen) => instant(Some(0), seen),
         HookEvent::Trigger(t, seen) => Event::Trigger(t, Some(seen)),
+        HookEvent::ScreenClip(key, t, seen) => Event::ScreenClip(key, t, seen),
         HookEvent::Key(k) => Event::OverlayKey(k),
         HookEvent::Prefix(held) => Event::Prefix(held),
         HookEvent::WindowCopy(seen) => Event::WindowCopy(seen),
@@ -3229,9 +3232,8 @@ pub struct App {
     /// the UI thread taking it up (the hop between the two threads), logged with the
     /// capture.
     hook_ms: Option<f64>,
-    /// When the keyboard hook last saw a key that starts something: an `ms-screenclip:`
-    /// link soon after is the same press ([`link_is_echo`]).
-    last_hook_trigger: Option<Instant>,
+    /// One time for each of Win+Shift+S, R and T. Links can arrive out of order.
+    last_hook_trigger: [Option<(Shortcut, Instant)>; 3],
     /// The keyboard hook's routing switches as Core last set them: the overlay's keys (an
     /// overlay open without the focus), and Esc only (a recording's countdown or pending game
     /// foreground acquisition).
@@ -3585,7 +3587,7 @@ impl App {
             settings_retries: 0,
             trigger_at: None,
             hook_ms: None,
-            last_hook_trigger: None,
+            last_hook_trigger: [None; 3],
             routing: RoutingState::default(),
             #[cfg(test)]
             routing_probe: None,
@@ -3761,9 +3763,6 @@ impl App {
         let now = Instant::now();
         self.trigger_at = Some(now);
         self.hook_ms = hooked.map(|h| snip_capture::ms(now.saturating_duration_since(h)));
-        if hooked.is_some() {
-            self.last_hook_trigger = hooked;
-        }
         match t {
             // During a recording the key stops it (the helper turns a stop during the
             // countdown into a discard).
@@ -4321,17 +4320,39 @@ impl App {
 
     /// An `ms-screenclip:` link Windows opened in snip, at `now`: a key the
     /// keyboard hook could not see, over an administrator window. It starts what the key
-    /// would have, under the same rules (nothing while paused). A link soon after a key the
-    /// hook took is that same press, and is dropped, so one press never opens two overlays.
+    /// would have, under the same rules (nothing while paused). Ignore a Windows key link
+    /// soon after the hook took that same combination.
     fn on_link(&mut self, request: ClipRequest, now: Instant) {
         if self.paused {
             return;
         }
-        if link_is_echo(self.last_hook_trigger, now) {
+        if self
+            .last_hook_trigger
+            .iter()
+            .flatten()
+            .any(|&(key, seen)| request.shortcut == Some(key) && link_is_echo(Some(seen), now))
+        {
             info!(?request.kind, "link: the keyboard hook already took this press");
             return;
         }
         info!(?request.kind, "link: a key the keyboard hook could not see");
+        if let Some(key) = request.shortcut
+            && let Some(&(_, trigger)) = self.keys.hooked.iter().find(|(k, _)| *k == key)
+        {
+            // A Windows key can have been reassigned to a different tool.
+            // Any program can also send this link. Never expose clipboard
+            // contents or take an instant picture on its authority.
+            match trigger {
+                Trigger::Screenshot
+                | Trigger::Record
+                | Trigger::TextExtractor
+                | Trigger::ColorPicker => self.on_trigger(trigger),
+                Trigger::PinClipboard | Trigger::WindowNow | Trigger::FullScreenNow => {
+                    info!("link: this shortcut needs a direct key press")
+                }
+            }
+            return;
+        }
         match request.kind {
             ClipKind::Screenshot if request.mode.is_none() && request.delay_seconds == 0 => {
                 self.on_trigger(Trigger::Screenshot);
@@ -4965,6 +4986,8 @@ impl App {
     /// Hands the keys back, finishes the saves under way and renders the clipboard's delayed
     /// formats. Windows settings stay as they are. Runs once; dropping the App runs it too.
     pub fn shutdown(&mut self) {
+        // Give every shortcut back before waiting for a recording or a save.
+        self.keys = Keys::default();
         self.mailbox.watch.stop();
         // A recording under way is finished and kept (at most a few seconds' wait).
         self.recorder.finish_for_quit();
@@ -5007,7 +5030,6 @@ impl App {
         self.toast_slot.borrow_mut().take();
         self.card_slot.borrow_mut().take();
         self.tray_menu_slot.borrow_mut().take();
-        self.keys = Keys::default();
         self.drop_warm(DropReason::Unused);
         self.watcher = None;
         self.tray = None;
@@ -5742,6 +5764,8 @@ impl App {
         self.mailbox.watch.stop();
         self.update_quit = update;
         self.quit = true;
+        // All questions are resolved. Cancel never gets here.
+        self.keys = Keys::default();
         // SAFETY: plain call; it ends this thread's message loop.
         unsafe { PostQuitMessage(0) };
     }
@@ -5801,6 +5825,16 @@ impl App {
     fn handle_event(&mut self, event: Event) {
         match event {
             Event::Trigger(t, hooked) => self.on_trigger_from(t, hooked),
+            Event::ScreenClip(key, t, seen) => {
+                if let Some(slot) = self
+                    .last_hook_trigger
+                    .iter_mut()
+                    .find(|slot| slot.is_none_or(|(last, _)| last == key))
+                {
+                    *slot = Some((key, seen));
+                }
+                self.on_trigger_from(t, Some(seen));
+            }
             // Esc during the countdown throws the recording away (the hook routes the keys
             // while it runs).
             Event::OverlayKey(key)
@@ -8832,7 +8866,6 @@ impl App {
         let now = Instant::now();
         self.trigger_at = Some(now);
         self.hook_ms = Some(snip_capture::ms(now.saturating_duration_since(seen)));
-        self.last_hook_trigger = Some(seen);
         if self.paused {
             self.ignored_trigger(request.trigger(), "paused");
             self.drop_warm(DropReason::Unused);
@@ -8876,9 +8909,8 @@ impl App {
 
     /// The clipboard changed. While an Alt+PrtScn the hook saw waits, the toast if it now
     /// holds a bitmap another program placed (only the formats and the owner are asked).
-    /// Otherwise the toast if it is Windows' own Alt+PrtScn of an administrator window,
-    /// whose key the hook cannot see ([`snip_win::elevated_window_copy`]: two cheap queries
-    /// for any other copy).
+    /// Otherwise, over an administrator window, acknowledge Windows' own copy.
+    /// Its size alone can never justify another capture, an overlay or a save.
     fn on_clipboard_changed(&mut self) {
         if !self.clipboard_listening || self.overlay.is_none() {
             return;
@@ -8896,9 +8928,34 @@ impl App {
                 return;
             }
         }
-        if let Some(area) = snip_win::elevated_window_copy() {
-            self.note_window_copy_hidden();
-            self.show_window_copy_toast(area, None);
+        let Some((kind, area, sequence)) = snip_win::elevated_copy(|| {
+            if self.settings.shortcuts.take_print_screen
+                && !self.delay_pending()
+                && !self.routing.escape
+                && !self.routing.keys
+            {
+                self.overlay.as_ref().map(|o| o.layout().virtual_bounds())
+            } else {
+                None
+            }
+        }) else {
+            return;
+        };
+        if !self.window_copy.first_notice(sequence) {
+            return;
+        }
+        match kind {
+            snip_win::CopyKind::Window => {
+                self.note_window_copy_hidden();
+                self.show_window_copy_toast(area, None);
+            }
+            snip_win::CopyKind::Screen => {
+                self.show_toast(area, ToastSays::Copied);
+                info!(
+                    shown = self.toast.is_some(),
+                    "prtscn: administrator screen copy notice"
+                );
+            }
         }
     }
 
@@ -8918,7 +8975,7 @@ impl App {
         );
     }
 
-    /// Listens to the clipboard while the Alt+PrtScn toast can show: `copied_toast` on, not
+    /// Listens to the clipboard while copy notices can show: `copied_toast` on, not
     /// paused, keys in use and first run done (the hook's keys stand then). Each copy then
     /// wakes Core for two format queries, so an administrator window's copy, whose key the
     /// hook cannot see, is heard too. Call after anything that changes those.
@@ -10753,6 +10810,11 @@ impl App {
             self.settings.screenshots.pins,
         );
         if hooked != self.keys.hooked {
+            // Release extras moving to the hook before its thread tries to
+            // register them for an administrator window already in front.
+            self.keys
+                .hotkeys
+                .retain(|h| registered.contains(&(h.shortcut, h.trigger)));
             self.install_hook(hooked);
             // A new hook starts with routing off (Esc-only too): set it again if an overlay
             // or a countdown needs it.
@@ -10987,6 +11049,9 @@ fn key_bindings(
     ] {
         match k {
             Some(k) if k.key == snip_settings::Key::PrintScreen => hooked.push((k, t)),
+            // Over an administrator window a permanent registration would
+            // otherwise pre-empt the earlier binding on the keyboard thread.
+            Some(k) if hooked.iter().any(|(s, _)| *s == k) => {}
             Some(k) => registered.push((k, t)),
             None => {}
         }
@@ -11694,6 +11759,7 @@ fn log_rejected_notification(args: &str) {
 
 #[cfg(test)]
 mod tests {
+    mod administrator_keys;
     mod recovery;
 
     use super::*;
@@ -16643,11 +16709,15 @@ mod tests {
         let mut app = headless_app(&dir);
         let link = ClipRequest {
             kind: ClipKind::Screenshot,
+            shortcut: Some(snip_settings::Shortcuts::default().screenshot),
             mode: None,
             delay_seconds: 0,
         };
         let pressed = Instant::now();
-        app.on_trigger_from(Trigger::Screenshot, Some(pressed));
+        app.handle_event(hook_event(
+            HookEvent::ScreenClip(link.shortcut.unwrap(), Trigger::Screenshot, pressed),
+            || panic!(),
+        ));
         app.on_link(link, pressed + Duration::from_millis(150));
         assert_eq!(app.captures_started(), 1);
         app.on_link(link, pressed + crate::command::LINK_ECHO);
@@ -17462,6 +17532,7 @@ mod tests {
         let wait = Duration::from_secs(5);
         let link = Command::Link(ClipRequest {
             kind: ClipKind::Recording,
+            shortcut: Some(snip_settings::Shortcuts::default().record),
             mode: None,
             delay_seconds: 0,
         });
@@ -17505,6 +17576,7 @@ enabled = false
         let mut app = headless_app(&dir);
         let link = ClipRequest {
             kind: ClipKind::Recording,
+            shortcut: Some(snip_settings::Shortcuts::default().record),
             mode: None,
             delay_seconds: 0,
         };

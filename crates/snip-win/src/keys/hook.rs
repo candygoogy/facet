@@ -72,7 +72,7 @@ pub(crate) struct HookShared {
 pub struct KeyRouting(Arc<HookShared>, u32);
 
 impl KeyRouting {
-    /// Start tracking Alt+PrtScn over administrator windows if bound. Call again
+    /// Start tracking shortcuts over administrator windows if bound. Call again
     /// whenever the shared capture delay starts or ends, even without a focus change.
     pub fn refresh_window_key(&self) {
         refresh_window_key(self.1);
@@ -84,12 +84,14 @@ impl KeyRouting {
     /// program, gets them and the program does not.
     pub fn set(&self, on: bool) {
         self.0.routing.store(on, Ordering::Release);
+        self.refresh_window_key();
     }
 
     /// Only Esc taken (a recording's countdown) on or off, from the next key event; every
     /// other key goes on to the program in front.
     pub fn set_escape_only(&self, on: bool) {
         self.0.escape_only.store(on, Ordering::Release);
+        self.refresh_window_key();
     }
 
     /// The overlay's keyboard selection runs, from the next key event: while routing,
@@ -110,13 +112,16 @@ pub enum HookEvent {
     /// A binding fired; the hook's callback saw its key at the [`Instant`], so the receiver
     /// can tell how long the trigger took to reach it.
     Trigger(Trigger, Instant),
+    /// A Win+Shift+S, R or T binding. Keep the actual key so only its own
+    /// Windows link can count as an echo, even after a reassignment.
+    ScreenClip(Shortcut, Trigger, Instant),
     /// Alt+PrtScn fired for a usable foreground window: its handle and when the hook saw it.
     WindowCapture(isize, Instant),
     /// A key for the overlay, while routing is on.
     Key(OverlayKey),
     /// The modifiers of a capture binding with Win started (`true`) or stopped (`false`)
     /// being held alone ([`KeyMachine::take_prefix_change`]): its key may be next. When the
-    /// binding fires, only [`HookEvent::Trigger`] comes.
+    /// binding fires, only the event for its action comes.
     Prefix(bool),
     /// Alt+PrtScn went by, handed on to Windows, which copies the active window
     /// ([`Decision::PassWindowCopy`]); the callback saw it at the [`Instant`].
@@ -127,7 +132,7 @@ pub enum HookEvent {
 struct HookThread {
     bindings: Vec<(Shortcut, Trigger)>,
     machine: KeyMachine,
-    window_key: window_key::WindowKey,
+    window_keys: Vec<window_key::WindowKey>,
     /// Only the delay before opening the capture overlay.
     capture_delay: Arc<AtomicBool>,
     /// Runs inside the hook's callback ([`KeyboardHook::install`]).
@@ -225,7 +230,7 @@ impl KeyboardHook {
         let shared = Arc::new(HookShared::default());
         let state = HookThread {
             machine: KeyMachine::new(bindings.clone()),
-            window_key: window_key::WindowKey::new(),
+            window_keys: window_key::bindings(&bindings),
             capture_delay,
             bindings,
             on_event: Box::new(on_event),
@@ -326,7 +331,7 @@ fn hook_thread(
 ) {
     let shared = Arc::clone(&state.shared);
     let delay = Arc::clone(&state.capture_delay);
-    let window_binding = window_key::wanted(&state.bindings);
+    let window_binding = !state.window_keys.is_empty();
     let mut watch = None;
     // Every key typed anywhere waits for this thread's callback, so it must run the moment
     // a key comes, even while a build keeps every core busy: TIME_CRITICAL (as keyboard
@@ -359,7 +364,7 @@ fn hook_thread(
                 watch = window_key::Watch::start();
             }
             if watch.is_some() {
-                window_key::sync(&delay);
+                window_key::sync(&shared, &delay);
             }
             continue;
         }
@@ -382,7 +387,7 @@ fn hook_thread(
                 shared.missed.store(false, Ordering::Release);
             }
             if watch.is_some() {
-                window_key::sync(&delay);
+                window_key::sync(&shared, &delay);
             }
             let _ = replies.send(result);
             continue;
@@ -474,14 +479,27 @@ fn decide(k: &KBDLLHOOKSTRUCT) -> bool {
                 false
             }
             Decision::Swallow => true,
-            Decision::SwallowAndTrigger(Trigger::WindowNow) => {
-                if state.window_key.hooked(window_hwnd, k.time) {
-                    (state.on_event)(HookEvent::WindowCapture(window_hwnd, seen));
-                }
-                true
-            }
             Decision::SwallowAndTrigger(t) => {
-                (state.on_event)(HookEvent::Trigger(t, seen));
+                let foreground = || {
+                    if window_hwnd != 0 {
+                        return window_hwnd;
+                    }
+                    // SAFETY: plain query, only while this shortcut is also registered.
+                    unsafe { GetForegroundWindow() }.0 as isize
+                };
+                if window_key::hooked(
+                    &mut state.window_keys,
+                    &state.machine,
+                    ev.vk,
+                    foreground,
+                    k.time,
+                ) {
+                    let event = match window_key::link_key(&state.machine, ev.vk) {
+                        Some(key) => HookEvent::ScreenClip(key, t, seen),
+                        None => window_key::event(t, window_hwnd, seen),
+                    };
+                    (state.on_event)(event);
+                }
                 true
             }
             Decision::SwallowAndForward(key) => {

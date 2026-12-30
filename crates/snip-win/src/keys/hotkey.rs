@@ -1,6 +1,6 @@
 //! Normal registered hotkeys (`RegisterHotKey`), for the user's own keys. A plain PrtScn
-//! hotkey fired with Alt or Win held too. The hook handles PrtScn, including its separate
-//! Alt-only registration while an administrator window has focus.
+//! hotkey fired with Alt or Win held too. The hook handles PrtScn. Its thread also
+//! registers eligible shortcuts while an administrator window has focus.
 
 use std::sync::mpsc::{self, Sender};
 use std::thread::JoinHandle;
@@ -71,7 +71,7 @@ impl Drop for HotKeys {
     }
 }
 
-fn modifiers(s: &Shortcut) -> HOT_KEY_MODIFIERS {
+pub(super) fn modifiers(s: &Shortcut) -> HOT_KEY_MODIFIERS {
     let mut m = MOD_NOREPEAT;
     for (held, flag) in [
         (s.win, MOD_WIN),

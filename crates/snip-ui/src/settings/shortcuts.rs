@@ -53,7 +53,8 @@ const FADE_IN: Duration = crate::widgets::motion::FAST;
 /// Tool's place.
 pub(crate) const PRINT_SCREEN_TITLE: &str = "Use the Print screen key to open Facet";
 /// Its description.
-pub(crate) const PRINT_SCREEN_DESCRIPTION: &str = "Off leaves PrtScn to Windows";
+pub(crate) const PRINT_SCREEN_DESCRIPTION: &str =
+    "Over administrator windows, Windows copies the whole screen";
 /// The Alt+PrtScn take-over's title.
 pub(crate) const WINDOW_KEY_TITLE: &str = "Alt + PrtScn takes the active window";
 /// Its description.
@@ -667,7 +668,10 @@ fn key_status(m: &Model) -> (bool, &'static str) {
         {
             (false, "Active everywhere, including administrator windows")
         }
-        Some(false) => (false, "Active, except over administrator windows"),
+        Some(false) if Some(shortcut) == Which::Screenshot.default_shortcut() => {
+            (false, "Active, except over administrator windows")
+        }
+        Some(false) => (false, "Active where Windows allows this shortcut"),
     }
 }
 
@@ -1186,7 +1190,7 @@ fn shortcut_card(model: &Entity<Model>, m: &Model, which: Which, cx: &App) -> An
 /// the user, a button to Default apps.
 fn always_card(model: &Entity<Model>, m: &Model) -> AnyElement {
     let title = "Always use this tool for Win + Shift + S";
-    let explain = "Open Facet with Win + Shift + S over administrator windows";
+    let explain = "Over administrator windows, Win + Shift + S, R and T open the app you choose for MS-SCREENCLIP in Default apps";
     let on = m.settings().shortcuts.always_win_shift_s;
     // Until first run is done Core changes no Windows setting: the switch waits for the
     // setup, and no step in Windows is asked for meanwhile.

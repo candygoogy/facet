@@ -439,7 +439,7 @@ impl KeyMachine {
         }
     }
 
-    fn matches(&self, s: &Shortcut, vk: u16) -> bool {
+    pub(super) fn matches(&self, s: &Shortcut, vk: u16) -> bool {
         s.key.vk() == Some(vk) && self.modifiers_match(s)
     }
 
