@@ -68,16 +68,18 @@ impl State {
             else {
                 return;
             };
+            let r = c.rect;
+            let slider = f.slider_for(id);
             self.row_focus = Some(crate::markup::flyout_owner(f.kind));
+            self.spot_cancel();
             self.flyout_focus = Some(id);
-            if let Some(s) = f.slider_for(id) {
+            if let Some(s) = slider {
                 if let Some(n) = action.checked_sub(uia::SET_RANGE)
                     && (s.min as usize..=s.max as usize).contains(&n)
                 {
                     self.panel_value(id, n as u8);
                 }
             } else if act == Some(Act::Press) {
-                let r = c.rect;
                 self.click_flyout(
                     id,
                     Point {
@@ -102,11 +104,14 @@ impl State {
             .as_ref()
             .is_some_and(|f| crate::markup::flyout_owner(f.kind) == id);
         self.row_focus = Some(id);
-        if !open || act == Act::Collapse {
+        let invoke = act == Act::Press || (act == Act::Expand && !open);
+        // Let the invoked command settle the light before closing its panel.
+        if (!open || act == Act::Collapse) && !(invoke && self.spotting()) {
+            self.leave_spot();
             self.markup.close_flyout();
             self.flyout_focus = None;
         }
-        if act == Act::Press || (act == Act::Expand && !open) {
+        if invoke {
             self.click_toolbar(id, false);
             self.markup.refresh_toolbar();
             self.focus_flyout(None);

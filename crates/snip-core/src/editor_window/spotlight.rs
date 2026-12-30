@@ -9,6 +9,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_DOWN, VK_LEFT, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 mod motion;
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone, Copy)]
 struct Drag {
@@ -137,6 +139,23 @@ impl State {
         )
     }
 
+    /// Spotlight owns the picture while its panel is open, even when the
+    /// requested tool is already selected underneath it.
+    pub(super) fn leave_spot(&mut self) {
+        if self.spotting() {
+            self.spot_cancel();
+            if self.markup.pressed() {
+                self.end_press();
+            }
+            self.markup.close_flyout();
+            self.flyout_focus = None;
+            if self.row_focus == Some(ControlId::Spotlight) {
+                self.row_focus = None;
+            }
+            self.markup.refresh_toolbar();
+        }
+    }
+
     fn spot_panel(&mut self) -> SpotPanel {
         let crop = self.visible();
         self.spot
@@ -155,6 +174,9 @@ impl State {
     }
 
     pub(super) fn toggle_spot(&mut self) {
+        if self.spotting() {
+            return self.leave_spot();
+        }
         if self.picker.is_some() {
             self.leave_picker(Tool::Select);
         }
@@ -289,8 +311,15 @@ impl State {
     }
 
     pub(super) fn spot_down(&mut self, p: Point, shift: bool) -> bool {
-        if !self.spotting() || !self.on_picture(p) {
+        if !self.spotting() {
             return false;
+        }
+        if !self.on_picture(p) {
+            self.leave_spot();
+            return true;
+        }
+        if self.spot.as_ref().is_some_and(|s| s.keyboard.is_some()) {
+            self.spot_cancel();
         }
         let at = self.spot_at(p);
         self.begin_light(at, shift);
@@ -317,6 +346,14 @@ impl State {
         self.spot.as_ref().is_some_and(|s| s.drag.is_some())
     }
 
+    // A keyboard placement can coexist with a press on a toolbar button.
+    // Only the pointer that started a light owns capture and its release.
+    pub(super) fn mouse_light(&self) -> bool {
+        self.spot
+            .as_ref()
+            .is_some_and(|s| s.drag.is_some() && s.keyboard.is_none())
+    }
+
     fn move_light(&mut self, at: Point) {
         let now = self.frame_now();
         let scale = self.spot_scale();
@@ -341,11 +378,14 @@ impl State {
     }
 
     pub(super) fn spot_move(&mut self, p: Option<Point>) {
-        if self.spot.is_none() {
+        let Some(active) = &mut self.spot else {
+            return;
+        };
+        if active.keyboard.is_some() && active.drag.is_some() {
             return;
         }
-        if let Some(active) = &mut self.spot {
-            active.keyboard = None;
+        if active.keyboard.take().is_some() {
+            self.spot_dirty();
         }
         if let Some(p) = p
             && self.spotting()
@@ -358,6 +398,8 @@ impl State {
     }
 
     pub(super) fn end_light(&mut self, at: Option<Point>, add: bool, commit: bool) {
+        // Only a live panel may turn a preview into a document edit.
+        let commit = commit && self.spotting();
         let Some(active) = &mut self.spot else {
             return;
         };
@@ -368,18 +410,21 @@ impl State {
             return;
         };
         drag.add |= add;
-        let next = active.proposed(drag);
+        let release = active.keyboard.is_none() && self.pressing;
+        let next = if commit { active.proposed(drag) } else { None };
         self.point_spot(None, drag.area.is_some());
-        if commit && let Some(next) = next {
+        if let Some(next) = next {
             self.set_lights(next, false, drag.area.is_some());
         } else if drag.area.is_some() {
             self.spot_history(true);
+        }
+        if release {
+            self.release();
         }
     }
 
     pub(super) fn spot_up(&mut self, p: Point, add: bool) {
         self.end_light(Some(self.spot_at(p)), add, true);
-        self.release();
     }
 
     pub(super) fn spot_wheel(&mut self, p: Point, delta: i32) -> bool {
@@ -431,11 +476,17 @@ impl State {
     }
 
     pub(super) fn spot_cancel(&mut self) {
+        if self.spot.is_none() {
+            return;
+        }
         self.end_light(None, false, false);
         self.point_spot(None, false);
         if let Some(active) = &mut self.spot {
-            active.keyboard = None;
             active.slider = false;
+            active.wheel = 0;
+            if active.keyboard.take().is_some() {
+                self.spot_dirty();
+            }
         }
     }
 
@@ -444,7 +495,7 @@ impl State {
     }
 
     pub(super) fn spot_keys(&mut self, vk: u16, mods: ArrowMods, repeat: bool) -> bool {
-        if !self.spotting() || mods.alt {
+        if !self.spotting() || mods.alt || self.pressing {
             return false;
         }
         let crop = self.visible();
@@ -457,9 +508,8 @@ impl State {
             y: (crop.top + crop.bottom) / 2,
         });
         if vk == VK_TAB.0 {
-            if active.keyboard.take().is_some() {
-                self.end_light(None, false, false);
-                self.point_spot(None, false);
+            if active.keyboard.is_some() {
+                self.spot_cancel();
                 self.flyout_focus = None;
                 return false;
             }

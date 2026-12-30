@@ -1,0 +1,313 @@
+use super::*;
+
+fn editor() -> Editor {
+    let mut picture = Bitmap::new(Size { w: 256, h: 128 });
+    picture.bgra.as_chunks_mut::<4>().0.fill([0, 0, 255, 255]);
+    Editor::finish_open(
+        HWND::default(),
+        Rc::new(Renderer::new(Backend::Software).unwrap()),
+        (Arc::new(picture), None),
+        None,
+        &EditorOptions {
+            show: false,
+            auto_copy: false,
+            animations: Some(false),
+            acrylic: Some(false),
+            ..Default::default()
+        },
+        Instant::now(),
+        EditorForegroundHooks::default(),
+    )
+    .unwrap()
+}
+
+fn drag(s: &mut State) -> Point {
+    let point = |x, y| {
+        let p = s.view().point(PointF { x, y });
+        Point {
+            x: p.x.floor() as i32,
+            y: p.y.floor() as i32,
+        }
+    };
+    let from = point(78., 38.);
+    let to = point(125., 90.);
+    s.left_down(from, Mods::default());
+    s.mouse_move(to, Mods::default(), MK_LBUTTON);
+    to
+}
+
+#[test]
+fn history_during_a_light_preserves_the_redaction_redo_and_copy() {
+    for key in [EditorKey::Undo, EditorKey::Redo] {
+        let e = editor();
+        let mut s = e.state.borrow_mut();
+        let redaction = snip_draw::Object::Redaction(snip_draw::Redaction {
+            rect: RectF {
+                left: 64.,
+                top: 20.,
+                right: 170.,
+                bottom: 100.,
+            },
+        });
+        s.markup.doc.add(redaction.clone());
+        s.markup.doc.add(redaction);
+        assert!(s.markup.doc.undo());
+        let revision = s.markup.doc.revision();
+        s.toggle_spot();
+        let to = drag(&mut s);
+        assert!(s.dragging_light() && s.pressing);
+        s.auto.note(Effect::Changed);
+        assert!(s.auto.settle(true, false));
+        let auto = s.auto;
+        s.key(key);
+        assert_eq!(s.markup.doc.revision(), revision);
+        assert!(s.spotting());
+        assert!(!s.dragging_light() && !s.pressing);
+        s.left_up(to, Mods::default());
+        assert_eq!(s.markup.doc.revision(), revision);
+        assert!(s.markup.doc.can_redo());
+        assert_eq!(s.auto, auto);
+        assert!(!s.auto.settle(true, false) && !s.auto.wanted());
+        let pixels = s.output_pixels().unwrap();
+        let at = (40 * 256 + 98) * 4;
+        assert_eq!(&pixels.bgra[at..at + 4], &[0, 0, 0, 255]);
+    }
+}
+
+fn keyboard_drag(s: &mut State) {
+    s.flyout_focus = Some(ControlId::SpotItem(if s.markup.doc.spotlight().is_some() {
+        SpotItem::Clear
+    } else {
+        SpotItem::Blur
+    }));
+    for key in [VK_TAB, VK_SPACE, VK_RIGHT, VK_DOWN] {
+        assert!(s.focus_key(key.0, ArrowMods::default(), false));
+    }
+    assert!(s.dragging_light());
+}
+
+#[test]
+fn keyboard_placement_does_not_intercept_a_toolbar_undo() {
+    let e = editor();
+    let mut s = e.state.borrow_mut();
+    s.toggle_spot();
+    let to = drag(&mut s);
+    s.left_up(to, Mods::default());
+    let revision = s.markup.doc.revision();
+    keyboard_drag(&mut s);
+    let undo = s
+        .markup
+        .shown_toolbar()
+        .unwrap()
+        .controls
+        .iter()
+        .find(|c| c.id == ControlId::Undo)
+        .unwrap()
+        .rect;
+    let p = Point {
+        x: (undo.left + undo.right) / 2,
+        y: (undo.top + undo.bottom) / 2,
+    };
+    s.left_down(p, Mods::default());
+    s.left_up(p, Mods::default());
+    assert!(!s.markup.pressed() && !s.pressing && !s.dragging_light());
+    assert!(s.spotting());
+    assert_eq!(s.markup.doc.revision(), revision);
+}
+
+#[test]
+fn shortcut_reselects_the_tool_under_spotlight() {
+    for key in [EditorKey::Blur, EditorKey::Select] {
+        let e = editor();
+        let mut s = e.state.borrow_mut();
+        s.key(key);
+        s.toggle_spot();
+        s.row_focus = Some(ControlId::Spotlight);
+        s.focus_flyout(None);
+        s.key(key);
+        assert!(s.row_focus.is_none() && s.flyout_focus.is_none());
+        let button = if key == EditorKey::Blur {
+            ControlId::Blur
+        } else {
+            ControlId::Select
+        };
+        assert!(
+            s.markup
+                .shown_toolbar()
+                .unwrap()
+                .controls
+                .iter()
+                .any(|c| c.id == button && c.state == ControlState::Checked)
+        );
+        let to = drag(&mut s);
+        s.left_up(to, Mods::default());
+        assert!(s.markup.doc.spotlight().is_none());
+        assert!(!s.spotting());
+        if key == EditorKey::Blur {
+            assert!(
+                s.markup
+                    .doc
+                    .objects()
+                    .any(|(_, o)| matches!(o, snip_draw::Object::Blur(_)))
+            );
+        }
+        s.toggle_spot();
+        let to = drag(&mut s);
+        assert!(s.dragging_light());
+        s.key(key);
+        s.left_up(to, Mods::default());
+        assert!(!s.pressing && !s.dragging_light() && !s.spotting());
+        assert!(s.markup.doc.spotlight().is_none());
+    }
+}
+
+#[test]
+fn dismissed_keyboard_light_cannot_reach_output() {
+    for menu in [true, false] {
+        let e = editor();
+        let mut s = e.state.borrow_mut();
+        s.toggle_spot();
+        if menu {
+            let to = drag(&mut s);
+            s.left_up(to, Mods::default());
+            assert!(s.markup.doc.spotlight().is_some());
+        }
+        let lights = s.markup.doc.spotlight().cloned();
+        keyboard_drag(&mut s);
+        if menu {
+            s.context_menu_by_key();
+        } else {
+            s.relayout();
+        }
+        assert!(!s.spotting() && !s.dragging_light());
+        s.key(EditorKey::Escape);
+        s.finish_drag();
+        assert_eq!(s.markup.doc.spotlight(), lights.as_ref());
+    }
+}
+
+#[test]
+fn interruption_clears_the_preview_and_its_input_owner() {
+    let e = editor();
+    let mut s = e.state.borrow_mut();
+    for mouse in [false, true] {
+        for msg in [
+            WM_KILLFOCUS,
+            WM_ACTIVATE,
+            WM_CANCELMODE,
+            WM_CAPTURECHANGED,
+            WM_RBUTTONUP,
+            WM_KEYDOWN,
+        ] {
+            if !s.spotting() {
+                s.toggle_spot();
+            }
+            if mouse {
+                drag(&mut s);
+            } else {
+                keyboard_drag(&mut s);
+            }
+            assert!(s.dragging_light());
+            if msg == WM_KEYDOWN {
+                s.key(EditorKey::Escape);
+            } else {
+                s.handle(msg, WPARAM(0), LPARAM(1));
+            }
+            assert!(
+                !s.dragging_light() && !s.pressing,
+                "mouse={mouse}, message={msg}"
+            );
+            let active = s.spot.as_ref().unwrap();
+            assert!(active.current.is_none() && active.keyboard.is_none());
+            s.finish_drag();
+            assert!(s.markup.doc.spotlight().is_none());
+        }
+    }
+}
+
+#[test]
+fn outputs_take_a_live_light_once_and_ignore_later_cancelled_previews() {
+    let e = editor();
+    let mut s = e.state.borrow_mut();
+    s.toggle_spot();
+    let to = drag(&mut s);
+    s.key(EditorKey::Pin);
+    assert!(matches!(s.requests.last(), Some(EditorRequest::Pin)));
+    let revision = s.markup.doc.revision();
+    s.left_up(to, Mods::default());
+    let pixels = s.output_pixels().unwrap();
+    assert_eq!(pixels.bgra[2], 102);
+    assert_eq!(pixels.bgra[(40 * 256 + 98) * 4 + 2], 255);
+    keyboard_drag(&mut s);
+    let Some(row_copy::Source::Ready(held)) = s.held_picture() else {
+        panic!()
+    };
+    assert_eq!(held.bgra, pixels.bgra);
+    assert!(s.dragging_light());
+    s.click_toolbar(ControlId::FrameOptions, false);
+    assert!(!s.dragging_light());
+    s.finish_drag();
+    assert_eq!(s.markup.doc.revision(), revision);
+    // Both Copy variants and both Save commands share these inputs.
+    let copy = s.copy_input(None).unwrap().bitmap().unwrap();
+    let save = s.save_input(revision, false).unwrap().bitmap().unwrap();
+    assert_eq!(copy.bgra, pixels.bgra);
+    assert_eq!(save.bgra, pixels.bgra);
+    drop(s);
+    let pin = e.pin_source().unwrap().framed.unwrap().bitmap().unwrap();
+    assert_eq!(pin.bgra, pixels.bgra);
+}
+
+#[test]
+fn save_as_finishes_keyboard_placement_but_closing_cancels_it() {
+    let e = editor();
+    let mut s = e.state.borrow_mut();
+    s.toggle_spot();
+    keyboard_drag(&mut s);
+    s.test_picker_cancelled = Some(false);
+    s.click_toolbar(ControlId::SaveAs, false);
+    assert_eq!(s.test_picker_cancelled, Some(true));
+    assert!(s.markup.doc.spotlight().is_some());
+    let revision = s.markup.doc.revision();
+    s.toggle_spot();
+    keyboard_drag(&mut s);
+    s.close_asked(false);
+    assert!(s.asking() && !s.dragging_light() && !s.spotting());
+    s.finish_drag();
+    assert_eq!(s.markup.doc.revision(), revision);
+}
+
+#[test]
+fn share_finishes_a_live_light_like_copy() {
+    let e = editor();
+    let mut s = e.state.borrow_mut();
+    s.toggle_spot();
+    keyboard_drag(&mut s);
+    s.click_toolbar(ControlId::Share, false);
+    assert!(s.markup.doc.spotlight().is_some());
+    assert!(!s.dragging_light() && !s.spotting());
+    assert!(s.requests.contains(&EditorRequest::Share));
+}
+
+#[test]
+fn scan_text_keeps_its_source_and_cancels_the_light() {
+    let e = editor();
+    let mut s = e.state.borrow_mut();
+    s.markup.set_text_tools(text_tools_for(true));
+    s.text = TextActions::with_submit(true, |job, _| {
+        assert_eq!(job.picture.bgra[2], 255);
+        assert!(job.crop.is_none());
+        true
+    });
+    let sink = s.text_sink();
+    let picture = s.picture.clone();
+    s.text.start_shared(picture, None, &sink).unwrap();
+    s.scan.part = Some(s.full());
+    s.toggle_spot();
+    keyboard_drag(&mut s);
+    s.click_toolbar(ControlId::ScanText, false);
+    assert!(s.markup.scan_text_on());
+    assert!(!s.spotting() && !s.dragging_light());
+    s.finish_drag();
+    assert!(s.markup.doc.spotlight().is_none());
+}

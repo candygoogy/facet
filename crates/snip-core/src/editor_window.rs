@@ -89,12 +89,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MINMAXINFO, PostMessageW, SHOW_WINDOW_CMD, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNA,
     SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, USER_TIMER_MINIMUM, WA_INACTIVE,
-    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_GETOBJECT, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER,
-    WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
+    WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE,
+    WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP,
+    WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -1572,11 +1573,18 @@ impl Editor {
     ) -> Result<Editor, WinError> {
         let since = |t: Instant| t.duration_since(opened).as_secs_f64() * 1000.0;
         let window_ms = since(Instant::now());
-        let dark = snip_win::is_dark_mode();
-        let mica = mica_or_solid(hwnd.0 as isize, dark);
-        let scale = frame_scale(hwnd.0 as isize);
-        let client = frame_client_size(hwnd.0 as isize);
-        let target = renderer.for_paced_window(hwnd.0 as isize, true)?;
+        let offscreen = cfg!(test) && hwnd == HWND::default();
+        let (dark, mica, scale, client, target) = if offscreen {
+            let size = Size { w: 1420, h: 800 };
+            (true, false, 100, size, renderer.offscreen(size)?)
+        } else {
+            let dark = snip_win::is_dark_mode();
+            let mica = mica_or_solid(hwnd.0 as isize, dark);
+            let scale = frame_scale(hwnd.0 as isize);
+            let client = frame_client_size(hwnd.0 as isize);
+            let target = renderer.for_paced_window(hwnd.0 as isize, true)?;
+            (dark, mica, scale, client, target)
+        };
         let target_ms = since(Instant::now());
         // A picture taller or wider than one bitmap of the graphics card is held in tiles,
         // each made from `picture` (kept, not copied) as it is needed.
@@ -1625,7 +1633,11 @@ impl Editor {
             layout: single_layout(client, scale)?,
             scale,
             dark,
-            accent: snip_render::contrast::accent_for_theme(dark),
+            accent: if offscreen {
+                [0; 4]
+            } else {
+                snip_render::contrast::accent_for_theme(dark)
+            },
             mica,
             client,
             zoom: Zoom { factor: 1.0 },
@@ -1669,7 +1681,11 @@ impl Editor {
             zoom_chip_until: opened,
             zoom_chip_key: None,
             tip_warm: None,
-            hover_time_ms: snip_win::mouse_hover_time().as_millis() as u32,
+            hover_time_ms: if offscreen {
+                400
+            } else {
+                snip_win::mouse_hover_time().as_millis() as u32
+            },
             contrast_seen: snip_render::contrast::generation(),
             resting: None,
             tooltip_after: None,
@@ -1701,7 +1717,11 @@ impl Editor {
             painted_zoom: 0.0,
             ink: None,
             auto: AutoCopy::default(),
-            auto_ticket: ClipTicket::now(),
+            auto_ticket: if offscreen {
+                ClipTicket::at_sequence(0)
+            } else {
+                ClipTicket::now()
+            },
             picture_notice: None,
             auto_copy: options.auto_copy,
             copy_back: None,
@@ -1818,10 +1838,12 @@ impl Editor {
             s.first_frame = Some(s.opened.elapsed());
             s.open_steps[3] = s.opened.elapsed().as_secs_f64() * 1000.0;
         }
-        let ptr = &raw const *editor.state as isize;
-        // SAFETY: `ptr` points to the boxed state, which outlives the window: the pointer
-        // is cleared before the window is destroyed and before the state is freed.
-        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr) };
+        if !offscreen {
+            let ptr = &raw const *editor.state as isize;
+            // SAFETY: `ptr` points to the boxed state, which outlives the window: the pointer
+            // is cleared before the window is destroyed and before the state is freed.
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr) };
+        }
         Ok(editor)
     }
 
@@ -2432,7 +2454,7 @@ impl Drop for Editor {
             s.join_save();
             (s.hwnd, s.closed)
         };
-        if !closed {
+        if !closed && hwnd != HWND::default() {
             // SAFETY: our window, on its own thread; the state pointer is cleared first so
             // no message reaches the state while it is destroyed.
             unsafe {
@@ -2850,6 +2872,7 @@ impl State {
         if msg == WM_ACTIVATE {
             self.pacer.clear_fixed_backoff();
             if (wp.0 & 0xffff) as u32 == WA_INACTIVE {
+                self.spot_cancel();
                 self.fire_held_copy(true);
             }
         }
@@ -2970,6 +2993,10 @@ impl State {
                 self.hide_tooltip();
                 self.hide_magnifier();
                 Some(LRESULT(0))
+            }
+            WM_KILLFOCUS | WM_CANCELMODE => {
+                self.spot_cancel();
+                None
             }
             WM_CAPTURECHANGED => {
                 if !self.releasing && lp.0 != self.hwnd.0 as isize {
@@ -3242,11 +3269,11 @@ impl State {
     /// The capture went elsewhere mid-press (another window took it, Alt+Tab): what the
     /// press was doing is dropped.
     fn capture_lost(&mut self) {
-        if !self.pressing && !self.markup.pressed() {
+        let pressed = std::mem::take(&mut self.pressing);
+        self.spot_cancel();
+        if !pressed && !self.markup.pressed() {
             return;
         }
-        self.spot_cancel();
-        self.pressing = false;
         self.press_boost = None;
         self.pacer.disarm_cooldown();
         if let Some(id) = self.scan.chip_press.take() {
@@ -3298,6 +3325,15 @@ impl State {
         }
         let on_controls = self.markup.over_controls(p);
         let flyout_open = self.markup.flyout.is_some();
+        // Pressing a panel control takes over from keyboard placement.
+        // Toolbar commands decide what to do with the light on release.
+        if on_controls
+            && let Some(f) = &self.markup.flyout
+            && matches!(f.kind, FlyoutKind::Spotlight(_))
+            && f.rect.contains(p)
+        {
+            self.spot_cancel();
+        }
         if !on_controls && self.spot_down(p, mods.shift) {
             return;
         }
@@ -3446,7 +3482,7 @@ impl State {
             self.crop_to(d, p);
             return;
         }
-        if self.dragging_light() {
+        if self.mouse_light() {
             self.spot_move(Some(p));
             return;
         }
@@ -3574,7 +3610,7 @@ impl State {
 
     fn left_up(&mut self, p: Point, mods: Mods) {
         self.note_trace_input();
-        if self.dragging_light() {
+        if self.mouse_light() {
             self.spot_up(p, mods.shift);
             return;
         }
@@ -3696,6 +3732,10 @@ impl State {
         self.hide_tooltip();
         self.row_focus = None;
         self.flyout_focus = None;
+        if self.mouse_light() {
+            return self.spot_cancel();
+        }
+        self.leave_spot();
         if self.markup.holds_tool() {
             // The right button during a stroke drops it, as on the overlay.
             let e = self.markup.cancel();
@@ -3836,10 +3876,7 @@ impl State {
         match k {
             EditorKey::Escape => {
                 if self.spotting() {
-                    self.spot_cancel();
-                    if self.pressing {
-                        self.release();
-                    }
+                    return self.leave_spot();
                 }
                 if self.markup.close_flyout() {
                     self.markup.refresh_toolbar();
@@ -3889,13 +3926,14 @@ impl State {
             EditorKey::Pin => {}
             EditorKey::Undo => self.history(true),
             EditorKey::Redo => self.history(false),
-            EditorKey::Blur => {
-                if let Some(e) = self.markup.choose_blur(&self.layout) {
-                    self.auto.note(e);
-                }
-            }
-            EditorKey::Select => {
-                if let Some(e) = self.markup.choose_select(&self.layout) {
+            EditorKey::Blur | EditorKey::Select => {
+                self.leave_spot();
+                let effect = if k == EditorKey::Blur {
+                    self.markup.choose_blur(&self.layout)
+                } else {
+                    self.markup.choose_select(&self.layout)
+                };
+                if let Some(e) = effect {
                     self.auto.note(e);
                 }
             }
@@ -3916,7 +3954,6 @@ impl State {
     fn finish_drag(&mut self) {
         if self.dragging_light() {
             self.end_light(None, false, true);
-            self.release();
         }
         let e = self.markup.finish_drag();
         if e == Effect::Changed {
@@ -3927,6 +3964,10 @@ impl State {
 
     /// Undo (`back`) or redo; a step that changed the crop shows the new part fitted.
     fn history(&mut self, back: bool) {
+        if self.dragging_light() {
+            self.spot_cancel();
+            return;
+        }
         let crop = self.markup.doc.crop();
         let old_spot = self.markup.doc.spotlight().cloned();
         let old = self.markup.doc.frame().cloned();
@@ -3963,8 +4004,15 @@ impl State {
     }
 
     fn click_toolbar(&mut self, id: ControlId, shift: bool) {
-        if self.spotting() {
-            self.spot_cancel();
+        if self.spotting() && id != ControlId::Spotlight {
+            match id {
+                ControlId::Undo | ControlId::Redo if self.dragging_light() => {
+                    return self.history(id == ControlId::Undo);
+                }
+                ControlId::Copy | ControlId::SaveAs | ControlId::Share => self.finish_drag(),
+                _ => {}
+            }
+            self.leave_spot();
         }
         if !matches!(id, ControlId::AddText | ControlId::Undo | ControlId::Redo) {
             self.auto.note(self.markup.finish_label(true));
@@ -6125,6 +6173,7 @@ impl State {
     /// an older drawing is waited for first: the question comes after it.
     fn close_asked(&mut self, ending: bool) {
         self.stop_share();
+        self.leave_spot();
         if self.asking() || self.closing || self.close_after_save() || !self.finish_saves() {
             return;
         }
@@ -6415,6 +6464,7 @@ impl State {
     // ---------- Window changes ----------
 
     fn relayout(&mut self) {
+        self.leave_spot();
         if let Ok(l) = single_layout(self.client, self.scale) {
             self.layout = l;
         }
@@ -7515,6 +7565,7 @@ impl State {
     /// everything with, and the shared renderer's device first unless another window made
     /// it already. False when they cannot be made.
     fn recover(&mut self) -> bool {
+        self.spot_cancel();
         // A failed attempt can itself make a new generation. Only a
         // new device already available at entry gets a fresh timer.
         let allow_timer = self
