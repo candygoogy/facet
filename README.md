@@ -5,7 +5,7 @@
 
 <p align="center">
   <strong>Fast screenshots and screen recording for Windows 11.</strong><br>
-  Freeze a menu with Win+Shift+S. In the editor, dim everything but one command.
+  A free, open source alternative to Snipping Tool, with the keys you already use.
 </p>
 
 <p align="center">
@@ -32,19 +32,16 @@
 
 ## Why Facet
 
-I like that Snipping Tool does what I ask and nothing else. I just wanted the screen to freeze sooner when I pressed Win+Shift+S. That's why I made Facet, a free, open source alternative.
+What I like about Snipping Tool is that it does what I ask and nothing else. What annoys me is that it is sometimes slow. So I made the same simple tool without the wait, and kept going from there.
 
-On my test PC, the capture screen appeared after **8.1 ms** with Facet 0.8.0 and **302 ms** with Snipping Tool. Those are [medians for back-to-back captures](#speed).
+- **It's fast.** On the test PC, the [median time](#speed) from Win+Shift+S to the capture screen was 8.1 ms with Facet 0.8.0 and 302 ms with Snipping Tool.
+- **You already know it.** Drag a box, draw an arrow and press Enter to copy. You choose which [shortcuts](#shortcuts) Facet takes over, and Snipping Tool stays installed.
+- **It catches what's on screen.** The picture freezes at the key press, so open menus, tooltips and notifications stay in the shot.
+- **It finds the edges for you.** Point at a window, a panel or a card on a web page and click to capture just that part.
+- **It helps you show what you mean.** Spotlight one detail or put a frame around the picture. You can also pin it on top of your windows or copy the text in it.
+- **It starts offline.** Facet asks once if it can check for updates. No account, no telemetry ([Privacy](#privacy)).
 
-You choose which [shortcuts](#shortcuts) Facet takes over. Snipping Tool stays installed. For a quick screenshot, drag a box and press Enter to copy it.
-
-Say you're copying figures from a web page into a spreadsheet. In Rectangle mode, point at the table and scroll until the part you want lights up. Press Ctrl+T to pin it over your spreadsheet, or [copy the text](#text-recognition) from the picture.
-
-If it's easier to show what you did, press Win+Shift+R to [record a window](#screen-recording). Trim the clip or turn a few seconds into a GIF.
-
-Facet [starts offline](#privacy) and asks before checking for updates. No account, no telemetry. I left out cloud uploads, online AI services and updates that install themselves.
-
-The interface is in English only. Facet doesn't yet take scrolling screenshots.
+The interface is in English only. Facet doesn't yet take scrolling screenshots. I left out cloud uploads, online AI services and updates that install themselves.
 
 ## Install
 
@@ -87,15 +84,17 @@ To remove Facet, use **Installed apps** in Windows. Facet restores the Windows s
 
 On the capture screen, **Enter** or **Ctrl+C** copies the selection, **Ctrl+Shift+C** copies it as a PNG file (paste it into a folder with Ctrl+V), **Ctrl+S** saves it and **Esc** closes the screen. [More capture keys](docs/guide.md#keys-on-the-capture-screen).
 
-You can [change or pause shortcuts](docs/guide.md#shortcuts). Most don't reach Facet when the active window runs as administrator. **Alt+PrtScn** works there when enabled. The guide shows [how to make Win+Shift+S work there too](docs/guide.md#keys-over-administrator-windows). Facet also has [commands for scripts and launchers](docs/guide.md#command-line).
+You can [change or pause shortcuts](docs/guide.md#shortcuts). Facet also has [commands for scripts and launchers](docs/guide.md#command-line).
+
+When the active window runs as administrator, **Alt+PrtScn** works if you have it enabled. For **Win+Shift+S**, **Win+Shift+R** and **Win+Shift+T** to work there too, turn on **Always use this tool for Win + Shift + S** and [choose Facet in Windows' Default apps](docs/guide.md#keys-over-administrator-windows).
 
 ## Features
 
-- <a id="screenshots" href="docs/guide.md#the-capture-screen"><strong>Screenshots</strong></a>. The screen freezes at the key press, so menus, tooltips and notifications stay in the shot. Capture a rectangle, a window, the full screen or a freeform shape, with the mouse pointer if you want it. In Rectangle mode you can also click a panel or a picture when its edges light up.
+- <a id="screenshots" href="docs/guide.md#the-capture-screen"><strong>Screenshots</strong></a>. Capture a rectangle, a window, the full screen or a freeform shape, with the mouse pointer if you want it. In Rectangle mode, scroll to select a larger or smaller part of the page, then click when the part you want lights up.
 - <a id="quick-mark-up" href="docs/guide.md#quick-mark-up"><strong>Quick mark-up</strong></a>. Draw on the selection before you copy it. For passwords and other secrets, use a black box. Even a strong blur can leave a trace of large characters.
-- <a id="open-a-picture" href="docs/guide.md#open-a-picture"><strong>Open a picture</strong></a>. Open a file or paste a picture to crop it, hide private details or copy the text in it. Save under a new name to keep the original.
+- <a id="open-a-picture" href="docs/guide.md#open-a-picture"><strong>Open a picture</strong></a>. Open a file or paste a picture to crop it, hide private details or add a caption. Save under a new name to keep the original.
 - [**Spotlight and Frame**](docs/guide.md#the-editor). In the editor, Spotlight dims everything outside the area you choose. Dimmed text can still be read. Frame adds a background around the picture, with adjustable spacing and shadow. If you choose your blurred wallpaper, it becomes part of the picture you share.
-- <a id="pin-to-screen" href="docs/guide.md#pin-to-screen"><strong>Pin to screen</strong></a>. Keep a capture on top of your other windows, right where you took it.
+- <a id="pin-to-screen" href="docs/guide.md#pin-to-screen"><strong>Pin to screen</strong></a>. Press Ctrl+T to pin the selection right where you took it. You can move it, zoom in or make it see-through.
 - <a id="text-recognition" href="docs/guide.md#text-recognition"><strong>Text recognition</strong></a>. Copy words, cover email addresses or phone numbers, or read a QR code. Facet reads Latin script, Chinese and Japanese on your PC with [PP-OCRv6](crates/snip-ocr/models/SOURCE.md) by PaddlePaddle. It falls back to Windows for other scripts, very large pictures and text it's unsure about. [How we tested](docs/speed.md#reading-text).
 - <a id="screen-recording" href="docs/guide.md#screen-recording"><strong>Screen recording</strong></a>. Record a rectangle, a window or the full screen with system sound and an optional microphone. Trim the clip to an exact frame or turn up to 30 seconds into a GIF.
 - <a id="made-for-windows-11" href="docs/guide.md#made-for-windows-11"><strong>Made for Windows 11</strong></a>. Facet follows your theme and accent colour. You can use the capture screen with the keyboard and Narrator.
