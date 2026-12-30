@@ -1,5 +1,7 @@
 //! The recognised words, and the rectangle helpers the other modules share.
 
+use std::borrow::Cow;
+
 use snip_geometry::{PointF, RectF};
 
 /// One recognised word and where it sits in the picture.
@@ -216,6 +218,14 @@ fn followed_by_prose(words: &[Word], height: f32) -> bool {
         })
 }
 
+/// Most pieces are intact words. Borrow them while checking a cover.
+fn joined_text(words: &[Word]) -> Cow<'_, str> {
+    match words {
+        [one] => Cow::Borrowed(&one.text),
+        _ => Cow::Owned(words.iter().map(|w| w.text.as_str()).collect()),
+    }
+}
+
 /// Which of the `words` of a line are one piece with the word after them: pieces of the same
 /// link, address or number the recogniser took apart, by the gaps between them. With `rest`
 /// the first word goes on with an address of the line before. And where the address begins
@@ -259,7 +269,7 @@ fn joined_words(words: &[Word], rest: bool, misread: bool) -> (Vec<bool>, Option
     let mut from = 0;
     while from < words.len() {
         let to = (from..last).find(|&i| !joined[i]).unwrap_or(last);
-        let text: String = words[from..=to].iter().map(|w| w.text.as_str()).collect();
+        let text = joined_text(&words[from..=to]);
         let address = is_address(&text, misread);
         if address || rest && from == 0 {
             let mut i = to;
@@ -397,7 +407,7 @@ fn goes_on(
     let words = rows[to].words;
     let (joined, _) = joined_words(words, false, misread);
     let first = &words[..=joined.iter().take_while(|j| **j).count()];
-    let text: String = first.iter().map(|w| w.text.as_str()).collect();
+    let text = joined_text(first);
     let email = |w: &Word| w.text.contains('@');
     let mut ending = rows[at]
         .words
@@ -435,7 +445,7 @@ fn split_start(row: &Row<'_>, next: &Row<'_>) -> Option<(usize, bool)> {
         }
         at -= 1;
     }
-    let part: String = words[at..].iter().map(|w| w.text.as_str()).collect();
+    let part = joined_text(&words[at..]);
     if head.contains('@') && !head.contains('/') {
         let local = part
             .chars()
@@ -529,7 +539,7 @@ fn query_continuation(
         return None;
     }
     if from.is_none() && !short_rest {
-        let line: String = row.words.iter().map(|w| w.text.as_str()).collect();
+        let line = joined_text(row.words);
         let lower = line.to_ascii_lowercase();
         let broken = (lower.contains("https") || lower.contains("www"))
             && lower.contains('/')
