@@ -585,6 +585,8 @@ enum Event {
         capture: u64,
         outcome: SaveOutcome,
     },
+    /// End a pin's wait for the PNG shared by a capture's failed save.
+    PinPngFailed(PinId),
     Preview {
         capture: u64,
         ticket: Option<u64>,
@@ -1465,7 +1467,7 @@ fn place_png(
 /// The worker thread that encodes and saves, one picture after the other.
 struct SaveWorker {
     under_way: Arc<UnderWay>,
-    jobs: Option<Sender<SaveJob>>,
+    jobs: Option<Sender<(SaveJob, CountedWork)>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -1475,22 +1477,38 @@ impl SaveWorker {
     }
 
     fn start_with(post: impl Fn(Event) + Send + 'static) -> Option<SaveWorker> {
-        let (tx, rx) = mpsc::channel::<SaveJob>();
+        let (tx, rx) = mpsc::channel::<(SaveJob, CountedWork)>();
         let under_way = SAVES.with(Arc::clone);
-        let done = Arc::clone(&under_way);
         let thread = std::thread::Builder::new()
             .name("snip-save".into())
             .spawn(move || {
                 let mut swept = false;
-                for job in rx {
+                for (job, pending) in rx {
                     let started = Instant::now();
                     let format = job.picture.format();
-                    let outcome = save(job.picture, &job.target, job.pin, |pin, png, thumb| {
-                        post(Event::Call(Box::new(move |app: &mut App| {
-                            app.pin_png_made(pin, png, thumb);
-                        })));
+                    // Core's crash handler must know the panic is handled. Report a
+                    // normal save failure so the card keeps its picture for a retry.
+                    let outcome = snip_win::catch_panic(std::panic::AssertUnwindSafe(|| {
+                        save(job.picture, &job.target, job.pin, |pin, png, thumb| {
+                            post(Event::Call(Box::new(move |app: &mut App| {
+                                app.pin_png_made(pin, png, thumb);
+                            })));
+                        })
+                    }))
+                    .unwrap_or_else(|_| {
+                        // A pin sharing this encode must not keep an action waiting.
+                        // A failure after the PNG arrived leaves those bytes intact.
+                        if let Some(pin) = job.pin {
+                            post(Event::PinPngFailed(pin));
+                        }
+                        SaveOutcome::NeedsOtherFolder {
+                            reason: "the saving thread could not finish this picture".into(),
+                            kind: SaveFailure::Other,
+                            stage: snip_output::SaveStage::Queue,
+                            code: None,
+                        }
                     });
-                    done.change(|n| n.saturating_sub(1));
+                    drop(pending);
                     log_save(job.capture, &job.target, format, &outcome, started);
                     if let (SaveTarget::Auto { folder, .. }, SaveOutcome::Saved(_), false) =
                         (&job.target, &outcome, swept)
@@ -1512,17 +1530,23 @@ impl SaveWorker {
         })
     }
 
+    fn send(slot: &mut Option<Self>, job: SaveJob, start: impl FnOnce() -> Option<Self>) -> bool {
+        if slot
+            .as_ref()
+            .is_none_or(|worker| worker.thread.as_ref().is_some_and(JoinHandle::is_finished))
+        {
+            *slot = start();
+        }
+        slot.as_ref().is_some_and(|s| s.queue(job))
+    }
+
     /// Whether the thread took `job`.
     fn queue(&self, job: SaveJob) -> bool {
-        self.under_way.change(|n| n + 1);
-        let sent = self
-            .jobs
-            .as_ref()
-            .is_some_and(|jobs| jobs.send(job).is_ok());
-        if !sent {
-            self.under_way.change(|n| n.saturating_sub(1));
-        }
-        sent
+        // A disconnected receiver drops the count along with every unstarted job.
+        self.jobs.as_ref().is_some_and(|jobs| {
+            jobs.send((job, CountedWork::start(&self.under_way)))
+                .is_ok()
+        })
     }
 }
 
@@ -5817,6 +5841,7 @@ impl App {
                 self.capture(Start::Overlay(mode));
             }
             Event::Saved { capture, outcome } => self.on_saved(capture, outcome),
+            Event::PinPngFailed(pin) => self.pin_png_failed(pin),
             Event::Preview {
                 capture,
                 ticket,
@@ -8239,10 +8264,9 @@ impl App {
 
     /// Hands `job` to the saving thread, started for the first one. Whether it took it.
     fn send_save(&mut self, job: SaveJob) -> bool {
-        if self.saver.is_none() {
-            self.saver = SaveWorker::start(self.mailbox.clone());
-        }
-        self.saver.as_ref().is_some_and(|s| s.queue(job))
+        SaveWorker::send(&mut self.saver, job, || {
+            SaveWorker::start(self.mailbox.clone())
+        })
     }
 
     fn new_attempt(&mut self, id: u64) {
@@ -16704,6 +16728,142 @@ mod tests {
     }
 
     #[test]
+    fn dropping_the_save_queue_releases_even_the_jobs_that_never_started() {
+        let (jobs, receiver) = mpsc::channel();
+        let pending = Arc::new(UnderWay::default());
+        let worker = SaveWorker {
+            under_way: Arc::clone(&pending),
+            jobs: Some(jobs),
+            thread: None,
+        };
+        let dir = scratch_dir("save-never-started");
+        let make = |capture| SaveJob {
+            capture,
+            picture: SavePicture::Encode(
+                Arc::new(filled(3, 5, [20, 40, 80, 255])),
+                ImageFormat::Png,
+            ),
+            target: SaveTarget::Exact(Replacement::new(dir.join(format!("{capture}.png")))),
+            pin: None,
+        };
+        assert!(worker.queue(make(1)));
+        assert!(worker.queue(make(2)));
+        assert_eq!(pending.wait(Duration::ZERO), 2);
+        drop(receiver);
+        assert_eq!(pending.wait(Duration::ZERO), 0);
+        assert!(!worker.queue(make(3)));
+        assert_eq!(pending.wait(Duration::ZERO), 0);
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn a_panicking_save_fails_once_and_the_next_picture_still_saves() {
+        let dir = scratch_dir("save-panic");
+        let old = dir.join("old.png");
+        let next = dir.join("next.png");
+        std::fs::write(&old, b"before").unwrap();
+        let pixels = Arc::new(filled(23, 17, [17, 81, 200, 255]));
+        let make = |capture, path: &Path, pin| SaveJob {
+            capture,
+            picture: SavePicture::Encode(Arc::clone(&pixels), ImageFormat::Png),
+            target: SaveTarget::Exact(Replacement::new(path.to_owned())),
+            pin,
+        };
+        let (post, events) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let worker = SaveWorker::start_with(move |event| {
+            if matches!(event, Event::Call(_)) {
+                // Both jobs are in the queue when the pin's encoder hands over its bytes.
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                panic!("pin handoff failed");
+            }
+            post.send(event).unwrap();
+        })
+        .unwrap();
+        let pending = Arc::clone(&worker.under_way);
+        assert!(worker.queue(make(1, &old, Some(PinId(1)))));
+        assert!(worker.queue(make(2, &next, None)));
+        resume.send(()).unwrap();
+        drop(worker);
+        assert_eq!(pending.wait(Duration::ZERO), 0);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::PinPngFailed(PinId(1)))
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::Saved {
+                capture: 1,
+                outcome: SaveOutcome::NeedsOtherFolder {
+                    kind: SaveFailure::Other,
+                    ..
+                },
+            })
+        ));
+        assert_eq!(std::fs::read(&old).unwrap(), b"before");
+        let Event::Saved {
+            capture: 2,
+            outcome,
+        } = events.try_recv().unwrap()
+        else {
+            panic!("missing second result");
+        };
+        assert_eq!(outcome, SaveOutcome::Saved(next.clone()));
+        assert_eq!(
+            std::fs::read(next).unwrap(),
+            snip_output::encode_for_file(&pixels, ImageFormat::Png)
+        );
+        assert!(events.try_recv().is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_first_save_after_the_worker_ended_starts_a_new_one() {
+        let dir = scratch_dir("save-ended");
+        let path = dir.join("first.png");
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || drop(rx));
+        let end = Instant::now() + Duration::from_secs(5);
+        while !thread.is_finished() {
+            assert!(Instant::now() < end);
+            std::thread::yield_now();
+        }
+        let mut saver = Some(SaveWorker {
+            under_way: SAVES.with(Arc::clone),
+            jobs: Some(tx),
+            thread: Some(thread),
+        });
+        let (post, events) = mpsc::channel();
+        let pixels = Arc::new(filled(23, 17, [17, 81, 200, 255]));
+        let job = SaveJob {
+            capture: 3,
+            picture: SavePicture::Encode(Arc::clone(&pixels), ImageFormat::Png),
+            target: SaveTarget::Exact(Replacement::new(path.clone())),
+            pin: None,
+        };
+        assert!(SaveWorker::send(&mut saver, job, || {
+            SaveWorker::start_with(move |event| post.send(event).unwrap())
+        }));
+        drop(saver);
+        assert_eq!(SAVES.with(|s| s.wait(Duration::ZERO)), 0);
+        let Event::Saved {
+            capture: 3,
+            outcome,
+        } = events.try_recv().unwrap()
+        else {
+            panic!("missing result");
+        };
+        assert_eq!(outcome, SaveOutcome::Saved(path.clone()));
+        assert_eq!(
+            std::fs::read(path).unwrap(),
+            snip_output::encode_for_file(&pixels, ImageFormat::Png)
+        );
+        assert!(events.try_recv().is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn notification_save_and_open_leave_core_free_while_encoding() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/tmp")
@@ -16726,18 +16886,17 @@ mod tests {
         let (ping, inbox) = mpsc::channel();
         let (reply, pong) = mpsc::channel();
         std::thread::scope(|scope| {
-            let jobs = worker.jobs.as_ref().unwrap();
+            let jobs = &worker;
             let targets = &paths;
             let core = scope.spawn(move || {
                 for (path, format) in targets {
                     let picture = SavePicture::notification(&kept, *format);
-                    jobs.send(SaveJob {
+                    assert!(jobs.queue(SaveJob {
                         capture: kept.id,
                         picture,
                         target: SaveTarget::Exact(Replacement::new(path.clone())),
                         pin: None,
-                    })
-                    .unwrap();
+                    }));
                 }
                 let source = kept.picture();
                 let open = std::thread::spawn(move || source.get().unwrap());
@@ -17438,7 +17597,7 @@ enabled = false
     struct SaveProbe {
         app: App,
         renderer: Renderer,
-        jobs: Receiver<SaveJob>,
+        jobs: Receiver<(SaveJob, CountedWork)>,
         notices: Receiver<Notice>,
         withdrawn: Receiver<u64>,
         toasts: Receiver<ToastSays>,
@@ -17523,7 +17682,7 @@ enabled = false
                     Stage::Answered(id, true)
                 }
             );
-            let job = self.jobs.try_recv().unwrap();
+            let job = self.jobs.try_recv().unwrap().0;
             assert_eq!(job.capture, id);
             let SavePicture::Encode(bitmap, _) = job.picture else {
                 panic!("expected an automatic bitmap save");
@@ -17610,7 +17769,7 @@ enabled = false
         assert!(second.upgrade().is_none());
         assert!(p.app.has_unsaved_picture());
         p.app.on_preview(1, PreviewAction::SaveElsewhere);
-        let job = p.jobs.try_recv().unwrap();
+        let job = p.jobs.try_recv().unwrap().0;
         assert_eq!(job.capture, 1);
         assert!(matches!(job.target, SaveTarget::Exact(_)));
         let outcome = save(job.picture, &job.target, None, |_, _, _| unreachable!());
@@ -17651,7 +17810,7 @@ enabled = false
         p.app.set_locked(false);
         p.expect_first_error();
         p.app.on_preview(1, PreviewAction::SaveElsewhere);
-        assert_eq!(p.jobs.try_recv().unwrap().capture, 1);
+        assert_eq!(p.jobs.try_recv().unwrap().0.capture, 1);
         p.expect_no_more();
         p.app.on_saved(1, disk_full());
         p.expect_first_error();
