@@ -12573,24 +12573,32 @@ fn pointer_shape(on_controls: bool, handle: Option<Handle>, starts: bool) -> Sha
 }
 
 /// Windows' cursor for `shape` (shared, never destroyed), or `None` if it cannot be loaded.
-/// Cached once per process so `WM_SETCURSOR` at 1-8 kHz never repeats `LoadCursorW`.
+/// Cache once per shape so the first show loads just the shape it needs
+/// and `WM_SETCURSOR` at 1-8 kHz never repeats `LoadCursorW`.
 fn system_cursor(shape: Shape) -> Option<HCURSOR> {
-    use std::sync::OnceLock;
-    static CACHE: OnceLock<[isize; 8]> = OnceLock::new();
-    let handles = CACHE.get_or_init(|| {
-        const IDS: [PCWSTR; 8] = [
-            IDC_ARROW,
-            IDC_CROSS,
-            IDC_IBEAM,
-            IDC_SIZENS,
-            IDC_SIZEWE,
-            IDC_SIZENESW,
-            IDC_SIZENWSE,
-            IDC_SIZEALL,
-        ];
+    static CACHE: [OnceLock<isize>; 8] = [const { OnceLock::new() }; 8];
+    let raw = cursor_handle(shape, &CACHE, |id| {
         // SAFETY: shared system cursors; plain calls; handles live for the process.
-        IDS.map(|id| unsafe { LoadCursorW(None, id) }.map_or(0, |h| h.0 as isize))
+        unsafe { LoadCursorW(None, id) }.map_or(0, |h| h.0 as isize)
     });
+    (raw != 0).then_some(HCURSOR(raw as *mut core::ffi::c_void))
+}
+
+fn cursor_handle(
+    shape: Shape,
+    cache: &[OnceLock<isize>; 8],
+    load: impl FnOnce(PCWSTR) -> isize,
+) -> isize {
+    const IDS: [PCWSTR; 8] = [
+        IDC_ARROW,
+        IDC_CROSS,
+        IDC_IBEAM,
+        IDC_SIZENS,
+        IDC_SIZEWE,
+        IDC_SIZENESW,
+        IDC_SIZENWSE,
+        IDC_SIZEALL,
+    ];
     let idx = match shape {
         Shape::Arrow => 0,
         Shape::Cross => 1,
@@ -12601,8 +12609,7 @@ fn system_cursor(shape: Shape) -> Option<HCURSOR> {
         Shape::SizeNwse => 6,
         Shape::SizeAll => 7,
     };
-    let raw = handles[idx];
-    (raw != 0).then_some(HCURSOR(raw as *mut core::ffi::c_void))
+    *cache[idx].get_or_init(|| load(IDS[idx]))
 }
 
 /// Calls Win32 `SetCursor` with a shared system cursor handle.
