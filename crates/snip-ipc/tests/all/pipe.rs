@@ -178,8 +178,14 @@ fn a_client_that_dies_mid_request_leaves_the_server_serving() {
 
 #[test]
 fn silent_client_is_dropped_after_two_seconds() {
+    assert_eq!(snip_ipc::REQUEST_TIME, Duration::from_secs(2));
+    let timeout = Duration::from_millis(120);
     let name = random_name();
-    let _server = status_server(&name);
+    let _server = Server::listen_within(&name, timeout, |r| match r {
+        Request::Status => status(),
+        _ => Reply::Ok,
+    })
+    .unwrap();
     let mut silent = raw_client(&name);
     let connected = Instant::now();
     let (tx, rx) = mpsc::channel();
@@ -188,11 +194,11 @@ fn silent_client_is_dropped_after_two_seconds() {
         let ended = silent.read(&mut buf).map_or(true, |n| n == 0);
         let _ = tx.send((ended, connected.elapsed()));
     });
-    // Closed by the server, never before the two seconds; the upper limit only stops a hang.
+    // Closed by the server, never before the request timeout; the upper limit only stops a hang.
     let (ended, after) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
     assert!(ended, "the server sent data to a silent client");
     assert!(
-        after >= Duration::from_millis(1900),
+        after >= Duration::from_millis(100),
         "closed after {after:?}"
     );
     assert_eq!(send(&name, &Request::Status, 5000), Ok(status()));

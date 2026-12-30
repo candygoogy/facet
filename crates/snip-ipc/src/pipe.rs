@@ -907,6 +907,7 @@ struct Shared {
     _published: Option<crate::published::Published>,
     descriptor: Descriptor,
     me: Identity,
+    request_time: Duration,
     handle: Handler,
     stop: OwnedHandle,
     active: Active,
@@ -1198,9 +1199,27 @@ impl Server {
         Self::listen_with_client::<P>(name, move |r, _| handle(r))
     }
 
+    /// [`Server::listen`], dropping a client that does not finish its request within
+    /// `request_time` instead of [`REQUEST_TIME`].
+    pub fn listen_within(
+        name: &str,
+        request_time: Duration,
+        handle: impl Fn(Request) -> Reply + Send + Sync + 'static,
+    ) -> Result<Server, IpcError> {
+        Self::listen_with_client_within::<CoreProtocol>(name, request_time, move |r, _| handle(r))
+    }
+
     /// Like [Self::listen_as], with a lazy probe for the requesting client.
     pub fn listen_with_client<P: Protocol>(
         name: &str,
+        handle: impl Fn(P::Request, &dyn Fn() -> Option<Client>) -> P::Reply + Send + Sync + 'static,
+    ) -> Result<Server, IpcError> {
+        Self::listen_with_client_within::<P>(name, REQUEST_TIME, handle)
+    }
+
+    fn listen_with_client_within<P: Protocol>(
+        name: &str,
+        request_time: Duration,
         handle: impl Fn(P::Request, &dyn Fn() -> Option<Client>) -> P::Reply + Send + Sync + 'static,
     ) -> Result<Server, IpcError> {
         let me = Identity::current()?.clone();
@@ -1211,6 +1230,7 @@ impl Server {
             _published: published,
             descriptor,
             me,
+            request_time,
             handle: Box::new(move |body, pipe| match P::decode_request(body) {
                 Err(e) => Served::Refused(e),
                 Ok(request) => {
@@ -1455,7 +1475,7 @@ fn serve(shared: &Shared, pipe: OwnedHandle) -> bool {
     let stop = Some(shared.stop_event());
     let mut reader = Reader {
         conn: &conn,
-        deadline: Instant::now() + REQUEST_TIME,
+        deadline: Instant::now() + shared.request_time,
         stop,
         timed_out: false,
     };
@@ -1499,14 +1519,14 @@ fn serve(shared: &Shared, pipe: OwnedHandle) -> bool {
             return true;
         }
     };
-    if let Err(e) = conn.write_all(reply.as_slice(), Instant::now() + REQUEST_TIME, stop) {
+    if let Err(e) = conn.write_all(reply.as_slice(), Instant::now() + shared.request_time, stop) {
         warn!(error = ?e, "pipe: the reply could not be sent");
         return true;
     }
     // The client reads the reply and closes its end, which ends this read. Anything it
     // sends meanwhile is not read: one request per connection.
     let mut byte = [0u8; 1];
-    let _ = conn.read(&mut byte, Some(Instant::now() + REQUEST_TIME), stop);
+    let _ = conn.read(&mut byte, Some(Instant::now() + shared.request_time), stop);
     true
 }
 
