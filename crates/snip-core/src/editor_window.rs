@@ -5012,8 +5012,15 @@ impl State {
     fn copy_by_hand(&mut self, as_file: bool) {
         self.forget_text_reply();
         self.drop_scan();
-        // Scheduling can recover the device and discard its old read-back.
-        self.schedule();
+        // An ordinary copy can go out before the button repaints at the end
+        // of this message. Recover first if the device or image was lost.
+        if as_file
+            || self.image.is_none()
+            || !uses_original_pixels(&self.markup.doc)
+            || self.needs_recovery()
+        {
+            self.schedule();
+        }
         let pending = self.take_auto_copy();
         let ticket = ClipTicket::now();
         let message = if as_file {
@@ -5074,15 +5081,19 @@ impl State {
         }
     }
 
-    /// Prefer the same edit's saved pixels or automatic read-back. Keep a
-    /// new crop or a few marks as rows until the caller chooses the format.
+    /// An untouched picture is ready to copy. For edits, prefer saved pixels
+    /// or a pending read-back, then keep new crops or marks as rows.
     fn copy_input(&mut self, pending: Option<(u64, Flattening)>) -> Option<SaveInput> {
         let saved = self.take_saved_copy();
         #[cfg(test)]
         if self.fail_flatten {
             return self.output_pixels().map(SaveInput::Ready);
         }
-        if self.image.is_some() && !self.needs_recovery() {
+        self.image.as_ref()?;
+        if uses_original_pixels(&self.markup.doc) {
+            return Some(SaveInput::Ready(Arc::clone(&self.picture)));
+        }
+        if !self.needs_recovery() {
             if saved.is_some() {
                 return saved;
             }
@@ -5090,17 +5101,15 @@ impl State {
             if let Some(input) = self.shared_output.for_save(drawing) {
                 return Some(input);
             }
-            if !uses_original_pixels(&self.markup.doc) {
-                if let Some(mut pending) = pending {
-                    match self.shared_output.finish_read_back(drawing, &mut pending) {
-                        Ok(Some(pixels)) => return Some(SaveInput::Ready(pixels)),
-                        Ok(None) => {}
-                        Err(e) => warn!("editor: cannot reuse the automatic read-back: {e}"),
-                    }
+            if let Some(mut pending) = pending {
+                match self.shared_output.finish_read_back(drawing, &mut pending) {
+                    Ok(Some(pixels)) => return Some(SaveInput::Ready(pixels)),
+                    Ok(None) => {}
+                    Err(e) => warn!("editor: cannot reuse the automatic read-back: {e}"),
                 }
-                if let Some(rows) = self.painted_rows(drawing, RowRead::Wait) {
-                    return Some(SaveInput::Rows(rows));
-                }
+            }
+            if let Some(rows) = self.painted_rows(drawing, RowRead::Wait) {
+                return Some(SaveInput::Rows(rows));
             }
         }
         self.output_pixels().map(SaveInput::Ready)
@@ -10020,6 +10029,31 @@ mod tests {
         );
         assert_eq!(*sent[0], *s.flattened().unwrap());
         assert_eq!(s.renderer.staging_textures(), 0);
+    }
+
+    #[test]
+    fn plain_manual_copy_uses_the_original_even_with_a_saved_picture() {
+        let e = auto_copying();
+        let mut s = e.state.borrow_mut();
+        let revision = s.markup.doc.revision();
+        let duplicate = Arc::new((*s.picture).clone());
+        s.shared_output.remember(revision, &duplicate);
+        for pending in [false, true] {
+            if pending {
+                s.saved_copy = Some((revision, SaveInput::Ready(Arc::clone(&duplicate))));
+            }
+            let Some(row_copy::Source::Ready(input)) = s.clipboard_picture(None) else {
+                panic!("expected the original picture");
+            };
+            assert!(s.saved_copy.is_none());
+            assert!(Arc::ptr_eq(&input, &s.picture));
+        }
+
+        let image = s.image.take();
+        assert!(s.copy_input(None).is_none());
+        s.image = image;
+        s.fail_flatten = true;
+        assert!(s.copy_input(None).is_none());
     }
 
     #[test]
