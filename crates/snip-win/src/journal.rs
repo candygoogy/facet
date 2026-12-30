@@ -60,6 +60,10 @@ pub trait Store {
     fn read_checked(&self, key: &str, value: &str) -> Result<Option<String>, WinError> {
         Ok(self.read(key, value))
     }
+    /// A damaged command is not an owner. An inaccessible one might be.
+    fn read_command(&self, key: &str) -> Result<Option<String>, WinError> {
+        self.read_checked(key, "")
+    }
     /// Reads an original for a text registration. Only a missing value may
     /// give `Ok(None)`. Stores with fallible reads or non-text values must override this.
     fn read_registration(&self, key: &str, value: &str) -> Result<Option<String>, WinError> {
@@ -123,6 +127,11 @@ pub trait Store {
 pub struct RegistryStore;
 
 impl Store for RegistryStore {
+    fn read_command(&self, key: &str) -> Result<Option<String>, WinError> {
+        let subkey = hkcu_subkey(key).ok_or_else(|| WinError::failed("invalid command key"))?;
+        Ok(reg_read_checked(subkey, "")?.and_then(|raw| journal_data(raw, false).ok()))
+    }
+
     fn prune_owned(&mut self, key: &str) -> Result<(), WinError> {
         self.remove_empty_key(key);
         if hkcu_subkey(key).and_then(key_counts) == Some((0, 0)) {

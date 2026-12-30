@@ -116,22 +116,15 @@ fn windows_review_setup_never_replays_a_saved_choice() {
     let mut shell = Desktop::default();
     register(&exe, &mut shell).unwrap();
     assert_eq!(shell.calls, ["icons", "publish"]);
-    use snip_ipc::OpenWithState::{Off, On};
-    for (on, state) in [(false, Off), (true, On), (false, Off), (true, On)] {
+    for on in [false, true, false, true] {
         let before = store.values.clone();
         register(&exe, &mut shell).unwrap();
         assert_eq!(store.values, before);
-        // A start after an update, including when Setup did not launch Core.
-        let mut live = Live::default();
-        live.apply(Some(on));
-        assert!(live.next(true).is_none());
-        assert_eq!(live.next(false), Some(on));
-        open_with::apply(&mut store, &exe, on, false, || shell.changed()).unwrap();
-        live.finish(on, state);
+        open_with::apply(&mut store, &exe, on, || shell.changed()).unwrap();
         assert_eq!(!store.values.is_empty(), on);
         let count = store.writes;
         shell.calls.clear();
-        open_with::apply(&mut store, &exe, on, false, || shell.changed()).unwrap();
+        open_with::apply(&mut store, &exe, on, || shell.changed()).unwrap();
         assert_eq!(store.writes, count);
         assert!(shell.calls.is_empty());
     }
@@ -148,14 +141,14 @@ fn windows_review_setup_never_replays_a_saved_choice() {
             refuse_at: Some(at),
             ..Default::default()
         };
-        assert!(open_with::apply(&mut store, &exe, true, false, || shell.changed()).is_err());
-        open_with::apply(&mut store, &exe, true, false, || shell.changed()).unwrap();
+        assert!(open_with::apply(&mut store, &exe, true, || shell.changed()).is_err());
+        open_with::apply(&mut store, &exe, true, || shell.changed()).unwrap();
         assert_eq!(store.values, complete);
         store.refuse_at = Some(store.writes + at);
-        remove(&exe, &mut store, &mut shell).unwrap();
-        assert_eq!(store.values.len(), 1);
+        assert!(remove(&exe, &mut store, &mut shell).unwrap());
+        assert!(store.values.is_empty(), "a transient refusal needs a retry");
         assert_eq!(shell.calls.last(), Some(&"clear"));
-        remove(&exe, &mut store, &mut shell).unwrap();
+        assert!(remove(&exe, &mut store, &mut shell).unwrap());
         assert!(store.values.is_empty());
     }
     std::fs::remove_dir(exe.parent().unwrap()).unwrap();

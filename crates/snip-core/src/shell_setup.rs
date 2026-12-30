@@ -24,9 +24,10 @@ pub fn install(exe: &Path) -> Result<(), String> {
 }
 
 /// Called after all copies have stopped. Missing files are already clean.
-pub fn uninstall(exe: &Path) -> Result<(), String> {
+/// Returns whether every Open with entry was removed.
+pub fn uninstall(exe: &Path) -> Result<bool, String> {
     if cfg!(any(test, feature = "test-hooks")) {
-        return Ok(());
+        return Ok(true);
     }
     if !open_with::normal_rights() {
         return Err("Use the normal desktop to remove Facet".into());
@@ -79,11 +80,9 @@ fn register(exe: &Path, shell: &mut dyn Shell) -> Result<(), String> {
     shell.publish(exe, &dir)
 }
 
-fn remove(exe: &Path, store: &mut dyn Store, shell: &mut dyn Shell) -> Result<(), String> {
+fn remove(exe: &Path, store: &mut dyn Store, shell: &mut dyn Shell) -> Result<bool, String> {
     let dir = exe.with_file_name(FOLDER);
-    if let Err(reason) = open_with::apply(store, exe, false, true, || shell.changed()) {
-        tracing::warn!(%reason, "Open with cleanup was incomplete");
-    }
+    let clean = (0..2).any(|_| open_with::apply(store, exe, false, || shell.changed()).is_ok());
     shell.clear()?;
     for task in Task::ALL {
         if let Err(e) = std::fs::remove_file(dir.join(task.icon()))
@@ -100,7 +99,7 @@ fn remove(exe: &Path, store: &mut dyn Store, shell: &mut dyn Shell) -> Result<()
     {
         return Err(e.to_string());
     }
-    Ok(())
+    Ok(clean)
 }
 
 // Explorer can select the exact physical size for the usual taskbar DPIs.

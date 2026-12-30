@@ -243,6 +243,7 @@ pub(crate) struct Model {
     windows_request: u64,
     open_with: Option<snip_ipc::OpenWithState>,
     open_with_request: u64,
+    refresh_open_with: bool,
     #[cfg(test)]
     held_replies: Option<Vec<(u64, Option<SettingsStatus>)>>,
     #[cfg(test)]
@@ -330,6 +331,7 @@ impl Model {
             windows_request: 0,
             open_with: None,
             open_with_request: 0,
+            refresh_open_with: true,
             #[cfg(test)]
             held_replies: None,
             #[cfg(test)]
@@ -414,6 +416,7 @@ impl Model {
         let before = self.settings().general.open_with;
         self.store.show(&change);
         if self.settings().general.open_with != before {
+            self.refresh_open_with = true;
             self.open_with_request += 1;
             self.open_with = Some(snip_ipc::OpenWithState::Pending);
         }
@@ -640,7 +643,10 @@ impl Model {
             cx.notify();
         }
         self.show_status(reply, cx);
-        if !self.core_down && matches!(self.drawn_page.get(), None | Some(Page::General)) {
+        if !self.core_down
+            && matches!(self.drawn_page.get(), None | Some(Page::General))
+            && std::mem::take(&mut self.refresh_open_with)
+        {
             self.ask_open_with(cx);
         }
 
@@ -1174,6 +1180,7 @@ impl SettingsWindow {
             } else if this.shown {
                 this.model.update(cx, |m, cx| {
                     m.reload(cx);
+                    m.refresh_open_with = true;
                     m.ask_status(false, cx);
                     m.check_notified(cx);
                 });
@@ -1243,6 +1250,7 @@ impl SettingsWindow {
         self.model.update(cx, |m, cx| {
             m.reload(cx);
             m.recording_page = shown_pages().nth(self.page_ix) == Some(Page::Recording);
+            m.refresh_open_with = true;
             m.ask_status(first, cx);
             m.check_notified(cx);
         });
@@ -1343,7 +1351,8 @@ impl SettingsWindow {
             self.model.update(cx, |m, cx| {
                 m.stop_recording(cx);
                 m.recording_page = self.shown && shown_pages().nth(ix) == Some(Page::Recording);
-                if m.recording_page || self.shown && shown_pages().nth(ix) == Some(Page::General) {
+                m.refresh_open_with = self.shown && shown_pages().nth(ix) == Some(Page::General);
+                if m.recording_page || m.refresh_open_with {
                     m.ask_status(false, cx);
                 }
             });
@@ -2413,7 +2422,9 @@ mod audio_tests {
             let text = std::fs::read_to_string(dir.join("settings.toml")).unwrap();
             assert!(text.contains(&format!("open_with = {enabled}")), "{text}");
         }
+        let before = cx.read(|cx| model.read(cx).open_with_request);
         click("setting-general.tray_icon", cx);
+        assert_eq!(cx.read(|cx| model.read(cx).open_with_request), before);
         cx.simulate_keystrokes("tab");
         draw(cx);
         let space = Keystroke::parse("space").unwrap();

@@ -143,8 +143,10 @@ pub fn normal_rights() -> bool {
 // Command lines created by Facet quote the executable. An inaccessible
 // path is not evidence that the other installation has gone away.
 fn other_copy(store: &dyn Store, base: &str, exe: &Path) -> bool {
-    let Some(cmd) = store.read(&format!(r"{base}\shell\open\command"), "") else {
-        return false;
+    let cmd = match store.read_command(&format!(r"{base}\shell\open\command")) {
+        Ok(Some(cmd)) => cmd,
+        Ok(None) => return false,
+        Err(_) => return true,
     };
     let Some((path, _)) = cmd.strip_prefix('"').and_then(|s| s.split_once('"')) else {
         return false;
@@ -155,13 +157,12 @@ fn other_copy(store: &dyn Store, base: &str, exe: &Path) -> bool {
         && !matches!(path.try_exists(), Ok(false))
 }
 
-/// Core is the only writer. Uninstall also prunes empty private keys
+/// Core is the only writer. Off also prunes empty private keys
 /// from interrupted removals, even if all the values are already gone.
 pub fn apply(
     store: &mut dyn Store,
     exe: &Path,
     on: bool,
-    uninstall: bool,
     changed: impl FnOnce(),
 ) -> Result<(), WinError> {
     let path = exe
@@ -211,7 +212,7 @@ pub fn apply(
             }
         }
     }
-    if !on && (uninstall || !changes.is_empty()) {
+    if !on {
         // RegDeleteKeyW can erase a new value after the empty check. Never
         // prune a shared extension, OpenWithProgids or Applications key.
         for key in keys(&list).into_iter().rev() {

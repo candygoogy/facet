@@ -800,7 +800,9 @@ begin
     Code := -1;
     Exit;
   end;
-  Result := Code = 0;
+  if Code = 13 then
+    Log('Some Open with entries remain after a second cleanup attempt.');
+  Result := (Code = 0) or (Code = 13);
 end;
 
 { True when the file Name holds Text. }

@@ -556,18 +556,21 @@ fn uninstall_cleanup(folders: &Folders, silent: bool) -> ExitCode {
             && wait_for_instance_free(&ui, Duration::ZERO)
             && wait_for_instance_free(&video, Duration::ZERO)
         {
-            if !test
-                && !exe
-                    .as_deref()
-                    .is_some_and(|path| snip_core::shell_setup::uninstall(path).is_ok())
-            {
+            let clean = if test {
+                Some(true)
+            } else {
+                exe.as_deref()
+                    .and_then(|path| snip_core::shell_setup::uninstall(path).ok())
+            };
+            let Some(clean) = clean else {
                 print_to_console(
                     "facet: Windows could not remove the shortcuts. Try uninstalling again.\n",
                 );
                 return ExitCode::FAILURE;
-            }
+            };
             finish_cleanup(&undone.always, handler_removed, test, silent);
-            return ExitCode::SUCCESS;
+            // Setup logs 13 as a warning and continues removing the program.
+            return ExitCode::from(if clean { 0 } else { 13 });
         }
     }
     print_to_console("facet: Facet keeps starting again; not every setting may be back\n");

@@ -218,11 +218,11 @@ class InstallerTests(unittest.TestCase):
 
     def test_missing_core_cannot_authorize_deleting_the_journal(self):
         cleanup = SCRIPT.split("function RunCleanup(", 1)[1].split("\nend;", 1)[0]
-        # A missing file, a failed launch and a nonzero exit must all stop removal,
-        # even with DeleteSettings checked or with no user to see the message.
+        # A missing file, failed launch or cleanup error still blocks removal.
+        # Only the warning about Open with can accompany a successful cleanup.
         self.assertRegex(cleanup, r"Result := False;\s+if not FileExists\(Exe\) then\s+Exit;")
         self.assertRegex(cleanup, r"if not Exec\(.*ewWaitUntilTerminated, Code\) then\s+begin")
-        self.assertRegex(cleanup, r"Code := -1;\s+Exit;\s+end;\s+Result := Code = 0;$")
+        self.assertRegex(cleanup, r"Code := -1;\s+Exit;\s+end;\s+if Code = 13 then\s+Log\('.*Open with.*'\);\s+Result := \(Code = 0\) or \(Code = 13\);$")
         steps = SCRIPT.split("usUninstall:", 1)[1]
         failure, after = steps.split("usPostUninstall:", 1)
         self.assertIn("if not RunCleanup(", failure)

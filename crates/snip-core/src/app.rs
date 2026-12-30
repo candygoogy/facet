@@ -4418,6 +4418,7 @@ impl App {
     pub fn run(&mut self) {
         // Run after the launch command. No registry access on the capture thread.
         if !cfg!(any(test, feature = "test-hooks")) {
+            self.open_with.notify = Some(self.handle());
             self.handle().post(|app| {
                 if !app.settings_unreadable {
                     app.open_with.apply(Some(app.settings.general.open_with));
@@ -5119,11 +5120,6 @@ impl App {
             && let Some(settings) = self.deferred.take()
         {
             self.apply(settings);
-        }
-        if self.open_with.queued
-            && let Some(on) = self.open_with.next(self.capture_in_progress())
-        {
-            self.open_with.start(on, self.handle());
         }
         self.sync_key_routing();
         self.sync_display_hold();
@@ -10428,8 +10424,7 @@ impl App {
         }
     }
 
-    pub(crate) fn open_with_finished(&mut self, on: bool, state: snip_ipc::OpenWithState) {
-        self.open_with.finish(on, state);
+    pub(crate) fn open_with_failed(&mut self) {
         if self.open_with.status(false) == snip_ipc::OpenWithState::Failed
             && !self.capture_in_progress()
         {

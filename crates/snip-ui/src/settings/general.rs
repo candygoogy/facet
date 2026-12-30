@@ -278,6 +278,7 @@ fn open_with_card(model: &Entity<Model>, cx: &App) -> AnyElement {
                 .setting_selector("general.open_with.retry")
                 .on_click(move |_, _, cx| {
                     model.update(cx, |m, cx| {
+                        m.refresh_open_with = true;
                         m.open_with = Some(snip_ipc::OpenWithState::Pending);
                         m.ask_status(false, cx);
                         cx.notify();

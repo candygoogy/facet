@@ -10,6 +10,7 @@ struct Memory {
     values: BTreeMap<(String, String), String>,
     fail: Option<String>,
     binary: Option<String>,
+    denied: Option<String>,
     arriving: Option<String>,
 }
 
@@ -41,7 +42,17 @@ impl Store for Memory {
         }
     }
 
+    fn read_checked(&self, key: &str, name: &str) -> Result<Option<String>, WinError> {
+        if self.denied.as_deref() == Some(key) {
+            return Err(WinError::failed("no access"));
+        }
+        Ok(self.read(key, name))
+    }
+
     fn read(&self, key: &str, name: &str) -> Option<String> {
+        if self.denied.as_deref() == Some(key) {
+            return None;
+        }
         self.values.get(&(key.into(), name.into())).cloned()
     }
 
@@ -76,7 +87,7 @@ fn upgrade_preserves_neighbours_and_shared_keys() {
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
     let exe = base.join("two Ω").join("facet.exe");
     for path in [base.join("one").join("facet.exe"), exe.clone(), exe.clone()] {
-        apply(&mut store, &path, true, true, || {}).unwrap();
+        apply(&mut store, &path, true, || {}).unwrap();
         assert_eq!(
             store.read(&cmd, ""),
             Some(format!(r#""{}" --open-with "%1""#, path.display()))
@@ -97,7 +108,7 @@ fn upgrade_preserves_neighbours_and_shared_keys() {
         );
     }
     for _ in 0..2 {
-        apply(&mut store, &exe, false, true, || {}).unwrap();
+        apply(&mut store, &exe, false, || {}).unwrap();
     }
     assert_eq!(store.values, before);
     assert!(store.has_key(&app));
@@ -114,18 +125,18 @@ fn interrupted_writes_and_removals_recover_without_a_record() {
             fail: Some(entry.key.clone()),
             ..Memory::default()
         };
-        assert!(apply(&mut store, exe, true, true, || {}).is_err());
+        assert!(apply(&mut store, exe, true, || {}).is_err());
         let mut interrupted = store.clone();
         interrupted.fail = None;
-        apply(&mut interrupted, exe, false, true, || {}).unwrap();
+        apply(&mut interrupted, exe, false, || {}).unwrap();
         assert!(interrupted.values.is_empty());
         store.fail = None;
-        apply(&mut store, exe, true, true, || {}).unwrap();
+        apply(&mut store, exe, true, || {}).unwrap();
         store.fail = Some(entry.key.clone());
-        assert!(apply(&mut store, exe, false, true, || {}).is_err());
+        assert!(apply(&mut store, exe, false, || {}).is_err());
         store.fail = None;
         store.write(&entry.key, "Added later", Some("mine"));
-        apply(&mut store, exe, false, true, || {}).unwrap();
+        apply(&mut store, exe, false, || {}).unwrap();
         assert_eq!(store.values.len(), 1);
         assert_eq!(
             store.read(&entry.key, "Added later").as_deref(),
@@ -140,16 +151,16 @@ fn windows_review_do_not_remove_a_living_installation() {
     let mut store = Memory::default();
     let exe = std::env::current_exe().unwrap();
     let other = Path::new(r"D:\Facet\facet.exe");
-    apply(&mut store, &exe, true, true, || {}).unwrap();
+    apply(&mut store, &exe, true, || {}).unwrap();
     let before = store.clone();
     for on in [false, true] {
-        assert!(apply(&mut store, other, on, true, || {}).is_err());
+        assert!(apply(&mut store, other, on, || {}).is_err());
         assert_eq!(store, before);
     }
     // A second owner protects only its branch.
     let key = format!(r"{ROOT}\{CLASS}\shell\open\command");
     store.write(&key, "", Some(r#""D:\Facet\facet.exe" --open-with "%1""#));
-    assert!(apply(&mut store, other, false, true, || {}).is_err());
+    assert!(apply(&mut store, other, false, || {}).is_err());
     let app = format!(r"{ROOT}\{APP}");
     let mut expected = before.values;
     expected.retain(|(k, _), _| k.starts_with(&app));
@@ -161,12 +172,24 @@ fn another_name_arriving_during_removal_keeps_its_key() {
     let exe = Path::new(r"D:\Facet\facet.exe");
     let key = format!(r"{ROOT}\{APP}\SupportedTypes");
     let mut store = Memory::default();
-    apply(&mut store, exe, true, true, || {}).unwrap();
+    apply(&mut store, exe, true, || {}).unwrap();
     store.arriving = Some(key.clone());
-    apply(&mut store, exe, false, true, || {}).unwrap();
+    apply(&mut store, exe, false, || {}).unwrap();
     assert!(store.has_key(&key));
     assert_eq!(store.read(&key, "Arrived").as_deref(), Some("new"));
     assert_eq!(store.values.len(), 1);
+}
+
+#[test]
+fn windows_review_an_unreadable_command_protects_its_branch() {
+    let exe = Path::new(r"D:\Facet\facet.exe");
+    let mut store = Memory::default();
+    apply(&mut store, exe, true, || {}).unwrap();
+    let mut kept = store.values.clone();
+    kept.retain(|(k, _), _| !k.starts_with(&format!(r"{ROOT}\{APP}")));
+    store.denied = Some(format!(r"{ROOT}\{CLASS}\shell\open\command"));
+    let _ = apply(&mut store, exe, false, || {});
+    assert_eq!(store.values, kept);
 }
 
 #[test]
@@ -176,10 +199,10 @@ fn windows_review_binary_preflight_and_unconditional_removal() {
     let key = format!(r"{ROOT}\.mp4\OpenWithProgids");
     store.write(&key, CLASS, Some("raw"));
     store.binary = Some(key);
-    assert!(apply(&mut store, exe, true, false, || {}).is_err());
+    assert!(apply(&mut store, exe, true, || {}).is_err());
     assert_eq!(store.values.len(), 1);
     store.write(&format!(r"{ROOT}\{CLASS}"), "", Some("old"));
-    apply(&mut store, exe, false, true, || {}).unwrap();
+    apply(&mut store, exe, false, || {}).unwrap();
     assert!(store.values.is_empty());
 }
 
@@ -187,15 +210,15 @@ fn windows_review_binary_preflight_and_unconditional_removal() {
 fn windows_review_off_without_commands_still_clears_the_rest() {
     let exe = Path::new(r"D:\Facet\facet.exe");
     let mut store = Memory::default();
-    apply(&mut store, exe, true, false, || {}).unwrap();
+    apply(&mut store, exe, true, || {}).unwrap();
     for base in [CLASS, APP] {
         store.write(&format!(r"{ROOT}\{base}\shell\open\command"), "", None);
     }
     store.fail = Some(format!(r"{ROOT}\.mp4\OpenWithProgids"));
-    assert!(apply(&mut store, exe, false, false, || {}).is_err());
+    assert!(apply(&mut store, exe, false, || {}).is_err());
     assert_eq!(store.values.len(), 1);
     store.fail = None;
-    apply(&mut store, exe, false, true, || {}).unwrap();
+    apply(&mut store, exe, false, || {}).unwrap();
     assert!(store.values.is_empty());
 }
 
