@@ -276,6 +276,8 @@ struct Job {
     enqueued: Instant,
     ended: Arc<AtomicBool>,
     reply: ReplySink,
+    #[cfg(test)]
+    already_waited: Duration,
 }
 
 /// Requests waiting for the same helper. Its replacement will listen on the
@@ -283,6 +285,9 @@ struct Job {
 #[derive(Default)]
 pub(crate) struct VideoRequests {
     ended: Arc<AtomicBool>,
+    /// Time already spent waiting for the pipe in a scripted request.
+    #[cfg(test)]
+    already_waited: Duration,
 }
 
 impl VideoRequests {
@@ -302,6 +307,8 @@ impl VideoRequests {
             enqueued: Instant::now(),
             ended: Arc::clone(&self.ended),
             reply: Box::new(reply),
+            #[cfg(test)]
+            already_waited: self.already_waited,
         });
     }
 }
@@ -390,6 +397,8 @@ pub(crate) fn ask_running_helper(
 
 fn deliver(job: Job) {
     let until = Instant::now() + PIPE_APPEARS;
+    #[cfg(test)]
+    let until = until - job.already_waited;
     let mut server = None;
     // A clip window opened for Core takes the front: Core hands the helper its right to it,
     // as the command line's forwarding does. With a Stop too (Win+Shift+R is Core's input):
@@ -541,18 +550,25 @@ mod tests {
 
     #[test]
     fn a_request_nobody_hears_is_answered_with_no_server_after_the_wait() {
+        assert_eq!(PIPE_APPEARS, Duration::from_secs(1));
+        let requests = VideoRequests {
+            already_waited: Duration::from_millis(880),
+            ..VideoRequests::default()
+        };
         let (tx, rx) = mpsc::channel();
         let started = Instant::now();
-        send_to_helper(
-            r"\\.\pipe\snip-test-nobody-listens",
+        requests.send(
+            &format!(r"\\.\pipe\snip-test-nobody-listens-{}", std::process::id()),
             VideoRequest::Stop,
-            move |r, _| {
-                let _ = tx.send(r);
+            move |r, server| {
+                let _ = tx.send((r, server, std::thread::current().id()));
             },
         );
-        let r = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (r, server, sender) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(r, Err(IpcError::NoServer));
-        assert!(started.elapsed() >= PIPE_APPEARS);
+        assert!(server.is_none());
+        assert_ne!(sender, std::thread::current().id());
+        assert!(requests.already_waited + started.elapsed() >= PIPE_APPEARS);
     }
 
     #[test]
