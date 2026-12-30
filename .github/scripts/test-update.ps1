@@ -704,6 +704,14 @@ function Invoke-UninstallAndVerify {
     if (@(Get-CoreProcesses).Count -gt 0) {
         throw "[$Context] Core still running after uninstall"
     }
+    # The uninstaller finishes in a temporary copy that keeps SetupMutex until it exits.
+    # Until then another Setup says one is running.
+    $setup = $null
+    while ([Threading.Mutex]::TryOpenExisting('Local\Facet-Setup', [ref]$setup)) {
+        $setup.Dispose()
+        if ((Get-Date) -ge $deadline) { throw "[$Context] uninstaller still running" }
+        Start-Sleep -Milliseconds 50
+    }
     Assert-SettingsPreserved -Context "$Context (after uninstall)"
     Assert-Removed "$Context-after"
 }
