@@ -1,6 +1,6 @@
 # Facet user guide
 
-The details behind the [README](../README.md), for Facet 0.9.0.
+The details behind the [README](../README.md), for Facet 0.9.1.
 
 ## The capture screen
 
@@ -10,7 +10,8 @@ Because the picture is frozen at the key press, you can also select inside the S
 
 ### Rectangle
 
-- **Click what is lit.** Point at a window, a button, a picture in an article or a row in a table. Click to take the part that lights up. Scroll to pick a larger or smaller part. For example, you can step from a picture to the column around it. A small label names the part and gives its size.
+- **Click what lights up.** Point at a window, a button, a picture in an article or a row in a table. A label shows the name and size of the part you'll capture.
+- **Pick a different part.** Before you click, scroll up for a larger part or down for a smaller one. Without moving the pointer, you can step from a picture to the column around it or choose between overlapping parts of a page.
 - **Use it without clicking.** With a part lit, Ctrl+C copies it, Ctrl+Shift+C copies it as a PNG file, Ctrl+S saves it and Ctrl+T pins it. Space lights the part under the pointer when nothing is lit, and turns the lighting off or on again after that.
 - **Or drag your own.** The rectangle has handles on its edges and corners, and a label with its size.
 - **Place it to the pixel.** Hold Ctrl while you select for a magnifier on the pixel under the corner you are placing; by default it also slows the pointer (**Slow the pointer while magnifying** in Settings > Screenshots). Ctrl+scroll switches between ×4, ×6 and ×10. The arrow keys move the pointer one pixel at a time, or ten with Shift.
@@ -35,7 +36,16 @@ The first button on the bar switches between **Rectangle**, **Window**, **Full s
 
 ### Where the picture goes
 
-The capture goes to the clipboard and, unless you turn off **Automatically save original screenshots**, to your Screenshots folder as PNG or JPG. A Windows notification follows. Under Settings > General > **Notifications**, you can turn off **Show a preview after a capture or recording** while keeping **Show a preview for errors** on, or switch **Preview style** between **Windows notification** and **Card in the corner**. With **Windows notification**, **Show during Do Not Disturb** opens Windows' notification settings; with **Card in the corner**, **Preview time** sets how long the card stays (1 to 30 seconds).
+Facet copies the picture to the clipboard. It also saves a PNG or JPG in your Screenshots folder unless you turn off **Automatically save original screenshots**.
+
+Under Settings > General > **Notifications**, choose a **Preview style**.
+
+- **Windows notification** is the default. Under **Show during Do Not Disturb**, click **Open Windows settings** to add Facet to your priority notifications.
+- **Card in the corner** lets you share straight from the preview. Set **Preview time** to choose how long the card stays (1 to 30 seconds).
+
+To see only errors, turn off **Show a preview after a capture or recording** and leave **Show a preview for errors** on.
+
+Click **Share** on the card and choose an app in the Windows share window. The app gets a copy of the screenshot as a PNG or the recording as an MP4. Facet's usual file names include the date and time. If you share a file you opened, the copy can keep its name.
 
 ### Options under Settings > Screenshots
 
@@ -90,15 +100,41 @@ With words selected, Ctrl+C copies those words. Otherwise it copies the picture,
 
 ## The editor
 
-Click the notification to open the capture in an editor window. It has the same tools, plus crop, zoom and a colour picker that copies a pixel's colour as HEX or RGB. While **Automatically copy changes** is on, each finished edit goes to the clipboard. To copy the cropped and marked-up picture as a PNG file, hold Shift while clicking **Copy**, press Ctrl+Shift+C or right-click the picture and choose **Copy as PNG file**. Later edits don't change that file. The "…" menu can save over the current file (when editing one), pin the picture, open your Screenshots folder and open Settings.
+Click the notification to open the capture in an editor window. It has the same tools, plus crop, zoom and a colour picker that copies a pixel's colour as HEX or RGB.
+
+While **Automatically copy changes** is on, each finished edit goes to the clipboard. To copy the cropped and marked-up picture as a PNG file, hold Shift while clicking **Copy**, press Ctrl+Shift+C or right-click the picture and choose **Copy as PNG file**. Later edits don't change that file.
+
+Click **Share** beside **Copy** and choose an app. It gets a PNG of the edited picture, including the crop, drawings, redactions, Spotlight and Frame.
+
+The "…" menu can save over the current file (when editing one), pin the picture, open your Screenshots folder and open Settings.
 
 ### Spotlight and Frame
 
-Click **Spotlight**, then click a part of the picture to keep it bright. Scroll up for a larger part or down for a smaller one. You can also drag an area, even on a picture you open or paste.
+Click **Spotlight** and point at a part of the screenshot. Scroll up for a larger part or down for a smaller one, then click to keep it bright. To adjust the last part you picked, use **Smaller part** (−) or **Larger part** (+).
 
-Hold Shift to add a light. A fourth replaces the oldest. Click the same part again to remove its light, or click **Clear** to remove them all. **Dim** and **Blur** change the rest of the picture. **Scan text** can still read dimmed words. Use a black box to hide private details.
+You can also drag to draw your own area. This works even on pictures you open or paste. The lit areas have slightly rounded corners.
 
-Click **Frame** to add or remove a frame. Open **Frame options** with the arrow beside it. Choose **Match**, **Gradient**, **Colour**, **Wallpaper** or **None** for a transparent border. Adjust **Space**, **Corners** and **Shadow**. If you choose **Wallpaper**, it goes with the picture when you copy, save or share it.
+- Hold Shift as you click or drag to add another light. You can have three at a time. A fourth replaces the oldest.
+- Use **Dim** to darken the rest of the picture and **Blur** to soften it.
+- Click the same part again to remove its light, or click **Clear** to remove them all.
+
+**Scan text** can still read dimmed words. To [hide private details](#hide-private-details), choose **Black box** under **Blur** on the toolbar.
+
+Click **Frame** to add a background around the picture. Click **Frame** again to open its options.
+
+| Background | What it does |
+|---|---|
+| **Match** | Uses colours from the picture |
+| **Gradient** | Lets you choose from six colour blends |
+| **Colour** | Fills the background with one colour. Choose **Custom colour** to mix **Red**, **Green** and **Blue** |
+| **Wallpaper** | Uses your desktop wallpaper. Set **Blur** to 0 to keep it sharp. The wallpaper goes with the picture when you copy, save or share it |
+| **None** | Leaves the background transparent in a PNG |
+
+Use **Space** to set the margin, **Corners** to round the picture and **Shadow** to change the strength of the shadow. Leave the shape on **Auto** for equal margins, or choose **16:9**, **4:3** or **1:1** for the finished picture.
+
+Click **Reset** to restore the default look. To remove the frame, turn off the **Frame** switch in the options, or press Ctrl+Z if you just added it. Facet remembers your choices, but each new picture starts with **Frame** off.
+
+The first time you save a framed picture, Facet opens **Save as**. Choose a new name to keep the original.
 
 ### Open a picture
 
@@ -109,6 +145,8 @@ Open Facet from the Start menu. In its main window you can:
 - Press Ctrl+V to paste a picture or a single picture file copied in File Explorer.
 
 Facet opens PNG, JPG, BMP and WebP files. WebP needs Windows' WebP Image Extension. The picture opens in a new editor window. Press Ctrl+S and choose a new name to save a copy.
+
+To open these pictures or MP4 clips from File Explorer, turn on **Show Facet in Open with** under Settings > General > **Windows integration**. It's off by default. Right-click a file and choose **Open with** > **Facet**. Turning on the switch leaves your default apps alone.
 
 <p align="center">
   <img src="images/editor.gif" width="720" alt="The editor window with a captured document: an arrow is chosen from the Shapes menu and drawn, a line of text is highlighted in yellow, then the picture is cropped.">
@@ -164,7 +202,7 @@ Win+Shift+R opens the capture screen ready to record a rectangle, a window or th
 - **Countdown.** A 3-2-1 countdown comes first, unless you turn it off.
 - **While recording.** The bar has pause, discard and stop. Win+Shift+R stops too. If you record a window and move it, the recording follows.
 - **If something interrupts.** Locking the PC, sleep or the screen turning off ends the recording and keeps the video. The file is written in fragments, so a recording cut short by a crash still plays.
-- **Where it goes.** Recordings are saved to your Screen Recordings folder. With **Automatically save screen recordings** off, each one is only copied to the clipboard, from a temporary copy that Facet deletes after a day.
+- **Where it goes.** Facet saves recordings in your Screen Recordings folder. If you turn off **Automatically save screen recordings**, use **Save as** to keep a temporary clip. Facet normally removes temporary files over a day old once they're no longer in use or on the clipboard.
 
 Encoding uses the graphics card's H.264 encoder. Windows' software encoder takes over when there is none, and for recordings under 146 by 50 pixels.
 
@@ -174,14 +212,24 @@ Encoding uses the graphics card's H.264 encoder. Windows' software encoder takes
 
 ### The clip window
 
-When you stop, the recording opens in a clip window, where you can:
+Under Settings > Recording > **After a recording**, choose **Open it for review** (the default) to open the clip window when you stop. You choose when to copy the clip. If you select **Show a notification** instead, Facet copies temporary clips to the clipboard automatically.
 
-- play it, and trim it to an exact frame. The trimmed clip is a new file beside the original;
-- make a GIF at 12 or 24 frames per second, 480, 640 or 800 pixels wide and up to 30 seconds long;
-- copy the file, save it elsewhere or open its folder;
-- delete it. It goes to the Recycle Bin; if the Recycle Bin is off or can't take the file, Facet asks first.
+In the clip window you can trim the recording to an exact frame. The trimmed clip is a new file beside the original. You can also make a GIF at 12 or 24 frames per second, 480, 640 or 800 pixels wide and up to 30 seconds long.
 
-Space plays or pauses, Left and Right step one frame, M mutes, Ctrl+E trims, Ctrl+G opens the GIF panel, Ctrl+C copies, Ctrl+S saves a copy and Delete deletes the clip.
+| To do this | Do that |
+|---|---|
+| Play or pause | Space |
+| Step one frame | Left or Right |
+| Mute | M |
+| Trim the clip | **Trim** or Ctrl+E |
+| Open the GIF panel | **Create GIF** or Ctrl+G |
+| Copy the file | **Copy** or Ctrl+C |
+| Save a copy elsewhere | **Save as** or Ctrl+S |
+| Send a copy of the current MP4 to another app | Click **Share** and choose the app in Windows |
+| Open a saved clip's folder | **Open screen recordings folder**, or **Open folder** for a clip from File Explorer |
+| Move a saved recording to the Recycle Bin | Delete. If the Recycle Bin is off or can't take the file, Facet asks first |
+
+The clip window has no **Delete** button for clips opened through **Open with**.
 
 <p align="center">
   <img src="images/clip.gif" width="520" alt="The clip window trimming a recording: the start and end handles are dragged along a strip of frames, with the exact time and frame number above each, and the length kept shown beside Cancel and Apply.">
@@ -199,9 +247,21 @@ Facet follows dark mode, light mode, contrast themes, your accent colour and Win
 
 Open Facet from the Start menu. **New** starts a capture, with a delay of 3, 5 or 10 seconds if you like. The gear at the top right opens Settings. The "…" menu has the **Shortcuts** switch and **Quit Facet**.
 
-If setup was cut short, Facet's window and Settings say so and offer **Finish setup**.
+If you haven't finished the Welcome page, click **Finish setup** in Facet's window or Settings to return to it.
 
-**Show tray icon**, off by default, adds an icon to the taskbar's notification area with a menu of the same actions.
+Right-click Facet on the taskbar and choose **New screenshot**, **New recording**, **Pick a colour** or **Settings**.
+
+For a menu in the taskbar's notification area, turn on **Show tray icon** under Settings > General > **Windows integration**. It's off by default.
+
+### Before you quit or sign out
+
+Save any picture you can still open only from a notification. Those pictures go away when Facet quits.
+
+When you choose **Quit Facet**, Facet waits for saves to finish. For each editor with unsaved changes, choose **Save**, **Don't save** or **Cancel**.
+
+If a screenshot couldn't be saved, choose **Cancel** at the warning, then **Save elsewhere** on the card. If you choose **Quit anyway**, you lose those screenshots, even if you never opened them in the editor.
+
+When you sign out of Windows, Facet warns you if a screenshot couldn't be saved or a save is taking too long. **Sign out anyway** risks losing pictures and edits. If Windows cancels the sign-out, Facet keeps the pictures it couldn't save.
 
 ### Shortcuts
 
@@ -211,26 +271,33 @@ Turning off **Shortcuts** in the "…" menu pauses Facet's global shortcuts unti
 
 ### Keys over administrator windows
 
-To use **Win+Shift+S** for screenshots, **Win+Shift+R** for recording and **Win+Shift+T** for text over an administrator window, turn on **Always use this tool for Win + Shift + S** under Settings > Shortcuts. In Windows' Default apps, choose **Facet** for **MS-SCREENCLIP**. Without that choice Windows sends all three to its current app, usually Snipping Tool.
+**Alt+PrtScn** captures the active window even when it runs as administrator, as long as **Alt + PrtScn takes the active window** is on.
 
-**PrtScn** over an administrator window copies the whole screen through Windows. With Facet's PrtScn switch and copy notices on, Facet can show “Screenshot copied to clipboard”. Windows gives Facet the same information for Shift+PrtScn and Ctrl+PrtScn, so Facet doesn't open the capture screen or save a file from that copy. Use Win+Shift+S to select part of the screen.
+Windows sends **Win+Shift+S** (screenshots), **Win+Shift+R** (recording) and **Win+Shift+T** (text) to the same app, usually Snipping Tool. You can choose Facet for all three.
 
-**Alt+PrtScn** takes the active window while **Alt + PrtScn takes the active window** is on. Facet also asks Windows for **Win+Shift+C**, your pin shortcut and other shortcuts you set. If Windows or another app holds a key, try a different combination under Settings > Shortcuts. Windows reserves F12 for the debugger and keeps Win+PrtScn by default.
+1. In Settings > Shortcuts, turn on **Always use this tool for Win + Shift + S**.
+2. If **Open Default apps** appears, click it. In Windows' Default apps, choose **Facet** for **MS-SCREENCLIP**.
+
+Press **PrtScn** and Windows copies the whole screen. Facet doesn't open the capture screen or save a file. With **Use the Print screen key to open Facet** and **Show “copied” messages** on, you may still see “Screenshot copied to clipboard”. Shift+PrtScn and Ctrl+PrtScn can show the same message if you haven't assigned them to anything.
+
+**Win+Shift+C**, your pin shortcut and other shortcuts you set work if Windows makes them available. If another app holds a key, try a different combination under Settings > Shortcuts. Windows reserves F12 for the debugger and keeps Win+PrtScn by default.
 
 For **Pin from clipboard**, choose a key other than Win+Shift+S, R or T. Facet won't read your clipboard in response to a link.
 
 ## Updating Facet
 
-Facet starts offline. The main window asks **Let Facet look for new versions?** Choose **Allow** or **No thanks**. Facet remembers your answer. You can change **Allow Facet to go online** in Settings > About. Facet never sends your pictures, recordings or recognised text.
+Facet starts offline. The main window asks **Let Facet look for new versions?** Choose **Allow** or **No thanks**. Facet remembers your answer. You can change **Allow Facet to go online** in Settings > About. Facet never uploads your pictures, recordings or recognised text.
 
 With permission, Facet checks GitHub at most once a day when you bring the main window or Settings to the front for two seconds and you're not recording. **Check for updates** starts a check right away. With permission off, that button opens the latest release in your browser instead.
 
 1. Choose **Download** when Facet offers a new version. **Not now** hides the offer in the main window. You can still find it in Settings > About.
-2. Save any picture you can still open only from a notification. Those pictures go away when Facet quits.
+2. [Save any pictures you still need](#before-you-quit-or-sign-out) before Facet quits.
 3. Choose **Install** when you're ready. Finish any capture, save or close unsaved pictures and close all pins. Stop recording and close the clip window. The update waits for you and for any saves to finish. You can choose **Cancel** while it waits.
 4. Facet closes, runs Setup silently and starts again with your settings. If you leave Facet's window open while it updates, Home opens again without taking focus and shows the new version; if you close it while the update waits, it stays closed. Updates you start from 0.8.0 or earlier don't open it again yet.
 
-You can also run Setup yourself from the [latest release](https://github.com/candygoogy/facet/releases/latest), including after an interrupted update. If the installed version is 0.7.0 or later and Facet is still in use, Setup asks you to save or close pictures and pins, stop recording and try again. An open clip also counts. Earlier versions don't have this check.
+You can also run Setup yourself from the [latest release](https://github.com/candygoogy/facet/releases/latest). If the installed version is 0.7.0 or later and Facet is still in use, Setup asks you to save or close pictures and pins, stop recording and try again. An open clip also counts. Earlier versions don't have this check.
+
+If an update stops halfway, run Setup again before opening Facet. Your settings stay.
 
 ## If Facet stops responding
 
