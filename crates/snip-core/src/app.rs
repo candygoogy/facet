@@ -90,7 +90,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::command::{Command, Switch, UiWindow, link_is_echo, mode_from_name, parse_command};
-use crate::editor_window::{Editor, EditorOptions, EditorRequest, EditorSource};
+use crate::editor_window::{Editor, EditorOptions, EditorRequest, EditorSource, SaveInput};
 use crate::frame_pacing::log_entrance_frames;
 use crate::frame_trace;
 use crate::idle_trim::{self, IdleTrim};
@@ -1376,7 +1376,7 @@ struct PngWorker {
 }
 
 struct PngJob {
-    picture: Arc<Bitmap>,
+    picture: SaveInput,
     ticket: snip_output::ClipTicket,
     done: CopyDone,
     // Updates and the bounded sign-out wait account for this file until
@@ -1414,17 +1414,16 @@ impl PngCopies {
         ticket: snip_output::ClipTicket,
         done: CopyDone,
     ) {
-        self.request(ticket, done)(picture);
+        self.request(ticket, done)(SaveInput::Ready(picture));
     }
 
-    /// Keep a place to send pixels being assembled off the UI thread.
-    /// The sender keeps the encoder running through Quit until those pixels
-    /// arrive. Reserve the work and the original ticket at the click.
+    /// Reserve the worker and the ticket at the click. The sender keeps
+    /// the encoder running through Quit until the picture arrives.
     pub(crate) fn request(
         &self,
         ticket: snip_output::ClipTicket,
         done: CopyDone,
-    ) -> impl FnOnce(Arc<Bitmap>) + Send + 'static + use<> {
+    ) -> impl FnOnce(SaveInput) + Send + 'static + use<> {
         let mut worker = self.worker.borrow_mut();
         if worker
             .as_ref()
@@ -1466,13 +1465,16 @@ fn png_failure(why: &'static str) -> snip_output::ClipError {
 
 /// Pixels for a file copy can arrive after a later copy has already won.
 fn png_copy_bytes(
-    picture: &Bitmap,
+    picture: &SaveInput,
     superseded: impl Fn() -> bool,
 ) -> Result<Vec<u8>, snip_output::ClipError> {
     if superseded() {
         return Err(snip_output::ClipError::Newer);
     }
-    let bytes = snip_output::encode::encode_png_fast(picture, &superseded);
+    let bytes = match picture {
+        SaveInput::Ready(pixels) => snip_output::encode::encode_png_fast(pixels, &superseded),
+        SaveInput::Rows(rows) => rows.encode_png_fast(&superseded),
+    };
     if superseded() {
         return Err(snip_output::ClipError::Newer);
     }
@@ -1481,7 +1483,7 @@ fn png_copy_bytes(
 
 fn place_png(
     folder: &Path,
-    picture: Arc<Bitmap>,
+    picture: SaveInput,
     ticket: snip_output::ClipTicket,
     place: &PlacePng,
 ) -> Result<(), snip_output::ClipError> {
@@ -18344,14 +18346,15 @@ enabled = false
     fn png_file_copy_stops_before_writing_an_obsolete_picture() {
         let mut picture = Bitmap::new(snip_geometry::Size { w: 17, h: 31 });
         picture.bgra.fill(255);
-        let fresh = png_copy_bytes(&picture, || false).unwrap();
+        let input = SaveInput::Ready(Arc::new(picture.clone()));
+        let fresh = png_copy_bytes(&input, || false).unwrap();
         assert_eq!(
             snip_output::encode::decode_png(&fresh),
             Some(picture.clone())
         );
         for lost_at in [1, 2] {
             let polls = Cell::new(0);
-            let result = png_copy_bytes(&picture, || {
+            let result = png_copy_bytes(&input, || {
                 polls.set(polls.get() + 1);
                 polls.get() >= lost_at
             });
@@ -18361,6 +18364,34 @@ enabled = false
                 assert_eq!(polls.get(), 1);
             }
         }
+    }
+
+    #[test]
+    fn png_file_copy_uses_the_cropped_rows_and_stops_for_a_newer_copy() {
+        let crop = Rect {
+            left: 7,
+            top: 11,
+            right: 520,
+            bottom: 1166,
+        };
+        let strip = Rect {
+            top: 154,
+            bottom: 168,
+            ..crop
+        };
+        let black = filled(strip.width(), strip.height(), [0, 0, 0, 255]);
+        let base = Arc::new(filled(531, 1170, [40, 20, 10, 128]));
+        let rows = snip_output::save::EditedPicture::new(base, crop, vec![(strip, black)]).unwrap();
+        let expected = rows.bitmap().unwrap();
+        let input = SaveInput::Rows(Arc::new(rows));
+        let fresh = png_copy_bytes(&input, || false).unwrap();
+        assert!(fresh == snip_output::encode::encode_png_fast(&expected, || false).unwrap());
+        let polls = Cell::new(0);
+        let stopped = png_copy_bytes(&input, || {
+            polls.set(polls.get() + 1);
+            polls.get() >= 3
+        });
+        assert!(matches!(stopped, Err(snip_output::ClipError::Newer)));
     }
 
     #[test]
@@ -18409,7 +18440,7 @@ enabled = false
             let (placed, receive) = mpsc::channel();
             place_png(
                 &dir,
-                Arc::new(flat.clone()),
+                SaveInput::Ready(Arc::new(flat.clone())),
                 ticket,
                 &move |paths, asked| {
                     assert_eq!(ticket, asked);
@@ -18445,7 +18476,7 @@ enabled = false
 
         let picture = filled(5, 6, [128, 22, 14, 255]);
         let pixels = Arc::new(picture.clone());
-        let build = std::thread::spawn(move || send(pixels));
+        let build = std::thread::spawn(move || send(SaveInput::Ready(pixels)));
         copies.finish();
         build.join().unwrap();
         result.try_recv().unwrap().unwrap();

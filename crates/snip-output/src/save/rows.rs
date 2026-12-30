@@ -113,6 +113,24 @@ impl EditedPicture {
         Bitmap { size, bgra }
     }
 
+    /// Copy as PNG with the same filtering and cancellation as
+    /// [`crate::encode::encode_png_fast`], reading a large crop in place.
+    pub fn encode_png_fast(&self, stop: impl Fn() -> bool) -> Option<Vec<u8>> {
+        if !crate::png_parallel::parallel_size(self.size())
+            || !crate::encode::valid_png_geometry(self.base.size, self.base.bgra.len())
+        {
+            return if stop() {
+                None
+            } else {
+                crate::encode::encode_png_fast(&self.bitmap()?, stop)
+            };
+        }
+        self.png(|colour| {
+            crate::png_parallel::encode_with_rows(&self.base, true, colour, &stop, None, Some(self))
+        })
+        .ok()
+    }
+
     /// The same bytes as [encode_for_file], borrowing the unchanged rows
     /// from the source instead of making a second full-size picture.
     pub fn encode(&self, format: ImageFormat) -> Vec<u8> {
@@ -241,6 +259,9 @@ mod tests {
         let expected = full.crop(crop).unwrap();
         let edited = EditedPicture::new(base, crop, changes).unwrap();
         assert_eq!(edited.bitmap().unwrap(), expected);
+        let fast = crate::encode::encode_png_fast(&expected, || false).unwrap();
+        assert!(edited.encode_png_fast(|| false).unwrap() == fast);
+        assert!(edited.encode_png_fast(|| true).is_none());
         for f in [ImageFormat::Png, ImageFormat::Jpg] {
             let bytes = encode_for_file(&expected, f);
             assert!(!bytes.is_empty());

@@ -399,7 +399,7 @@ pub(crate) fn encode_with_rows(
     stop_atomic: Option<&AtomicBool>,
     edited: Option<&crate::save::EditedPicture>,
 ) -> Result<Vec<u8>, Halt> {
-    if !valid_png_geometry(b.size, b.bgra.len()) || (fast && edited.is_some()) {
+    if !valid_png_geometry(b.size, b.bgra.len()) {
         return Err(Halt::Nothing);
     }
     let size = edited.map_or(b.size, crate::save::EditedPicture::size);
@@ -457,6 +457,7 @@ pub(crate) fn encode_with_rows(
                 let stripe_out = if fast {
                     encode_fast_stripe(
                         b,
+                        edited,
                         w,
                         bpp,
                         row_bytes,
@@ -533,6 +534,7 @@ pub(crate) fn encode_with_rows(
         let is_last = s + 1 == stripes;
         encode_fast_stripe(
             b,
+            edited,
             w,
             bpp,
             row_bytes,
@@ -546,7 +548,7 @@ pub(crate) fn encode_with_rows(
             stop_atomic,
         )
     })?;
-    assemble_fast_parts(b.size, colour, parts, stop_atomic)
+    assemble_fast_parts(size, colour, parts, stop_atomic)
 }
 
 fn collect_stripes(
@@ -641,6 +643,20 @@ fn run_stripes(
     Ok(())
 }
 
+/// Rows of the final crop. The first row in a stripe uses the same source
+/// for its predecessor, even when a replacement ends at that boundary.
+fn png_rows<'a>(
+    b: &'a Bitmap,
+    edited: Option<&'a crate::save::EditedPicture>,
+    w: usize,
+) -> impl Fn(usize) -> &'a [u8] {
+    let stride = w * 4;
+    move |y| match edited {
+        Some(edited) => edited.row(y),
+        None => &b.bgra[y * stride..(y + 1) * stride],
+    }
+}
+
 #[allow(clippy::too_many_arguments, reason = "stripe geometry and mode flags")]
 fn encode_default_stripe(
     b: &Bitmap,
@@ -662,11 +678,7 @@ fn encode_default_stripe(
     };
     state.prev.resize(row_bytes, 0);
     state.cur.resize(row_bytes, 0);
-    let stride = w * 4;
-    let row = |y: usize| match edited {
-        Some(edited) => edited.row(y),
-        None => &b.bgra[y * stride..(y + 1) * stride],
-    };
+    let row = png_rows(b, edited, w);
     if y0 > 0 {
         let src = row(y0 - 1);
         if rgb {
@@ -767,6 +779,7 @@ fn encode_default_stripe(
 #[allow(clippy::too_many_arguments, reason = "stripe geometry and mode flags")]
 fn encode_fast_stripe(
     b: &Bitmap,
+    edited: Option<&crate::save::EditedPicture>,
     w: usize,
     bpp: usize,
     row_bytes: usize,
@@ -781,6 +794,7 @@ fn encode_fast_stripe(
 ) -> StripeResult {
     encode_fast_stripe_rows(
         b,
+        edited,
         w,
         bpp,
         row_bytes,
@@ -800,6 +814,7 @@ fn encode_fast_stripe(
 #[inline(always)]
 fn encode_fast_stripe_rows(
     b: &Bitmap,
+    edited: Option<&crate::save::EditedPicture>,
     w: usize,
     bpp: usize,
     row_bytes: usize,
@@ -821,9 +836,9 @@ fn encode_fast_stripe_rows(
     state.prev.resize(row_bytes, 0);
     state.cur.resize(row_bytes, 0);
     state.filtered.resize(filtered_row, 0);
-    let stride = w * 4;
+    let row = png_rows(b, edited, w);
     if y0 > 0 {
-        let src = &b.bgra[(y0 - 1) * stride..y0 * stride];
+        let src = row(y0 - 1);
         if rgb {
             if !to_rgb(src, &mut state.prev) {
                 not_opaque.store(true, Ordering::Release);
@@ -860,8 +875,8 @@ fn encode_fast_stripe_rows(
         {
             return Ok(None);
         }
-        let src = &b.bgra[y * stride..(y + 1) * stride];
-        if y > 0 && src == &b.bgra[(y - 1) * stride..y * stride] {
+        let src = row(y);
+        if y > 0 && src == row(y - 1) {
             // Identical BGRA row: guaranteed opaque if `prev` was, and PNG Paeth (type 4) on
             // identical rows is `[4, 0, ..., 0]` byte-for-byte, so skip colour conversion,
             // filtering, and full-row checksum/bit-scan loops.
@@ -1869,6 +1884,7 @@ mod tests {
         let mut rows_done = 0usize;
         let stopped_stripe = encode_fast_stripe_rows(
             &opaque,
+            None,
             w as usize,
             3,
             row_bytes,

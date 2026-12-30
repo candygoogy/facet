@@ -535,9 +535,9 @@ struct SharedOutput {
     building: row_copy::Building,
 }
 
-/// Both variants are immutable snapshots of the edit when Save was asked for.
+/// An immutable snapshot of the edit at the time of a save or file copy.
 #[derive(Clone)]
-enum SaveInput {
+pub(crate) enum SaveInput {
     Ready(Arc<Bitmap>),
     Rows(Arc<snip_output::save::EditedPicture>),
 }
@@ -5017,60 +5017,69 @@ impl State {
             "Copied to clipboard"
         };
         self.picture_notice = Some((ticket, message));
-        let Some(picture) = self.manual_picture(pending) else {
-            warn!("editor: nothing copied: the picture could not be flattened");
-            self.show_toast(ToastKind::Problem, COPY_FAILED.into());
-            return;
-        };
-        self.auto.copied_by_hand();
-        let done = self.copy_reply(Some(ticket));
         if as_file {
-            if let Some(copies) = &self.png_copies {
-                self.row_copies
-                    .submit(picture, copies.request(ticket, done));
-            } else {
-                self.show_toast(ToastKind::Problem, COPY_FAILED.into());
+            if let Some(input) = self.manual_input(pending) {
+                self.auto.copied_by_hand();
+                if let Some(copies) = &self.png_copies {
+                    copies.request(ticket, self.copy_reply(Some(ticket)))(input);
+                    return;
+                }
             }
-        } else {
+        } else if let Some(picture) = self.manual_picture(pending) {
+            self.auto.copied_by_hand();
+            let done = self.copy_reply(Some(ticket));
             let copy = self.copy_image;
             self.row_copies
                 .submit(picture, move |pixels| copy(pixels, ticket, done));
+            return;
+        }
+        warn!("editor: nothing copied: the picture could not be prepared");
+        self.show_toast(ToastKind::Problem, COPY_FAILED.into());
+    }
+
+    /// The clipboard image needs contiguous pixels. A file copy can read the
+    /// individual rows on its encoder thread instead.
+    fn manual_picture(&mut self, pending: Option<(u64, Flattening)>) -> Option<row_copy::Source> {
+        match self.manual_input(pending)? {
+            SaveInput::Ready(pixels) => Some(row_copy::Source::Ready(pixels)),
+            SaveInput::Rows(rows) => self
+                .shared_output
+                .building
+                .prepare(rows)
+                .or_else(|| self.output_pixels().map(row_copy::Source::Ready)),
         }
     }
 
-    /// Prefer the same edit's saved pixels or automatic read-back. For a
-    /// new crop or a few marks, assemble the rows off the window thread.
-    fn manual_picture(&mut self, pending: Option<(u64, Flattening)>) -> Option<row_copy::Source> {
+    /// Prefer the same edit's saved pixels or automatic read-back. Keep a
+    /// new crop or a few marks as rows until the caller chooses the format.
+    fn manual_input(&mut self, pending: Option<(u64, Flattening)>) -> Option<SaveInput> {
         let saved = self.take_saved_copy();
         #[cfg(test)]
         if self.fail_flatten {
-            return self.output_pixels().map(row_copy::Source::Ready);
+            return self.output_pixels().map(SaveInput::Ready);
         }
         if self.image.is_some() && !self.needs_recovery() {
             if let Some(pixels) = saved {
-                return Some(row_copy::Source::Ready(pixels));
+                return Some(SaveInput::Ready(pixels));
             }
             let drawing = self.markup.doc.revision();
-            let rows = match self.shared_output.for_save(drawing) {
-                Some(SaveInput::Ready(pixels)) => return Some(row_copy::Source::Ready(pixels)),
-                Some(SaveInput::Rows(rows)) => Some(rows),
-                None if uses_original_pixels(&self.markup.doc) => None,
-                None => {
-                    if let Some(mut pending) = pending {
-                        match self.shared_output.finish_read_back(drawing, &mut pending) {
-                            Ok(Some(pixels)) => return Some(row_copy::Source::Ready(pixels)),
-                            Ok(None) => {}
-                            Err(e) => warn!("editor: cannot reuse the automatic read-back: {e}"),
-                        }
+            if let Some(input) = self.shared_output.for_save(drawing) {
+                return Some(input);
+            }
+            if !uses_original_pixels(&self.markup.doc) {
+                if let Some(mut pending) = pending {
+                    match self.shared_output.finish_read_back(drawing, &mut pending) {
+                        Ok(Some(pixels)) => return Some(SaveInput::Ready(pixels)),
+                        Ok(None) => {}
+                        Err(e) => warn!("editor: cannot reuse the automatic read-back: {e}"),
                     }
-                    self.painted_rows(drawing)
                 }
-            };
-            if let Some(source) = rows.and_then(|rows| self.shared_output.building.prepare(rows)) {
-                return Some(source);
+                if let Some(rows) = self.painted_rows(drawing) {
+                    return Some(SaveInput::Rows(rows));
+                }
             }
         }
-        self.output_pixels().map(row_copy::Source::Ready)
+        self.output_pixels().map(SaveInput::Ready)
     }
 
     fn arm_timer(&self, id: usize, wait: Duration) -> bool {
