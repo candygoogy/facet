@@ -14,15 +14,14 @@ use windows::Win32::Media::MediaFoundation::{
     MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MFAudioFormat_Float, MFCreateMediaType,
-    MFCreateSourceReaderFromURL, MFMediaType_Audio, MFMediaType_Video,
-    MFSampleExtension_CleanPoint, MFVideoFormat_RGB32,
+    MFMediaType_Audio, MFMediaType_Video, MFSampleExtension_CleanPoint, MFVideoFormat_RGB32,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::{GUID, HSTRING};
 
 use crate::encoder::{MfRuntime, attributes, mf};
 use crate::marks::{TONE_HZ, read_counter, read_stripe};
-use crate::{MediaError, TICKS_PER_SECOND, Ticks};
+use crate::{MediaError, TICKS_PER_SECOND, Ticks, media_file};
 
 /// What `inspect` found in a clip.
 #[derive(Debug, Clone)]
@@ -409,7 +408,7 @@ fn reader(
     unsafe {
         a.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)
             .map_err(mf("video processing"))?;
-        let r = MFCreateSourceReaderFromURL(url, &a).map_err(mf("MFCreateSourceReaderFromURL"))?;
+        let r = media_file::reader(url, Some(&a)).map_err(mf("MFCreateSourceReaderFromURL"))?;
         r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
             .map_err(mf("SetStreamSelection"))?;
         r.SetStreamSelection(stream, true)
@@ -620,9 +619,9 @@ fn read_audio(url: &HSTRING) -> Result<Option<AudioScan>, MediaError> {
 
 /// The container's duration.
 fn container_duration(url: &HSTRING) -> Option<Ticks> {
+    let r = media_file::reader(url, None).ok()?;
     // SAFETY: plain Media Foundation calls on a reader this function owns.
     unsafe {
-        let r = MFCreateSourceReaderFromURL(url, None).ok()?;
         let v = r
             .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
             .ok()?;
@@ -678,10 +677,9 @@ pub fn seek_landing(path: &Path, t: Ticks) -> Result<Option<CodedFrame>, MediaEr
 /// A reader giving the video stream's stored (compressed) samples: no type is set.
 fn coded_reader(path: &Path) -> Result<IMFSourceReader, MediaError> {
     let url = HSTRING::from(path.as_os_str());
+    let r = media_file::reader(&url, None).map_err(mf("MFCreateSourceReaderFromURL"))?;
     // SAFETY: plain Media Foundation calls on a reader this function owns.
     unsafe {
-        let r =
-            MFCreateSourceReaderFromURL(&url, None).map_err(mf("MFCreateSourceReaderFromURL"))?;
         r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
             .map_err(mf("SetStreamSelection"))?;
         r.SetStreamSelection(VIDEO, true)
@@ -774,4 +772,34 @@ pub fn counter_at(path: &Path, t: Ticks) -> Result<Option<u64>, MediaError> {
         return Ok(read_counter(&rows, row));
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verification_reads_samples_and_duration_inside_a_deep_folder()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _mf = MfRuntime::start()?;
+        let dir =
+            std::env::temp_dir().join(format!("verify-{}-{}", std::process::id(), "x".repeat(231)));
+        std::fs::create_dir(&dir)?;
+        // Two 8 kHz PCM samples, without a sound device or a video encoder.
+        let source = dir.join("sound-for-verification.wav");
+        let wav = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\
+                    \x80\x3e\0\0\x02\0\x10\0data\x04\0\0\0\0\x40\0\xc0";
+        std::fs::write(&source, wav)?;
+        let url = HSTRING::from(source.as_os_str());
+        let duration = container_duration(&url);
+        let audio = read_audio(&url);
+        std::fs::remove_file(source)?;
+        std::fs::remove_dir(dir)?;
+        assert_eq!(duration, Some(2 * TICKS_PER_SECOND / 8000));
+        let audio = audio?.ok_or("the sound track was lost")?;
+        assert_eq!(audio.rate, 8000);
+        assert_eq!(audio.start, 0);
+        assert_eq!(audio.mono, [0.5, -0.5]);
+        Ok(())
+    }
 }
