@@ -840,6 +840,9 @@ struct App {
     renderer: Rc<Renderer>,
     /// The clip windows open; the helper stays while one is.
     clips: Vec<ClipWindow>,
+    /// Keep a temporary clip at the checked name until the player takes
+    /// over. The pipe reply alone only says the worker was started.
+    opening: Vec<std::fs::File>,
     /// The clip window of a recording the user stopped, made hidden at the Stop to take the
     /// foreground while it may ([`ClipWindow::open_ahead`]); it joins `clips` once the file
     /// is closed, and goes if the clip does not open for review after all.
@@ -932,6 +935,7 @@ impl App {
         App {
             renderer,
             clips: Vec::new(),
+            opening: Vec::new(),
             ahead: None,
             session: Session::new(),
             job: None,
@@ -1311,7 +1315,7 @@ impl App {
                 self.set_sound(system_sound, microphone);
                 VideoReply::Ok
             }
-            VideoRequest::OpenClip { path } => self.open_clip(path),
+            VideoRequest::OpenClip { path } => self.open_from_core(path),
             VideoRequest::Expect { target, fps } => {
                 self.expect_size(&target, fps);
                 VideoReply::Ok
@@ -1427,6 +1431,31 @@ impl App {
             }
             _ => self.open_clip(path),
         }
+    }
+
+    fn open_from_core(&mut self, path: PathBuf) -> VideoReply {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        if !link::data_dir().is_some_and(|d| snip_ipc::is_temporary_clip(&path, &d)) {
+            return self.open_clip(path);
+        }
+        // Core still holds its checked file. Allow the player's in-place
+        // index update, but keep the name through the asynchronous load.
+        let Ok(file) = std::fs::File::options()
+            .read(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .open(&path)
+        else {
+            return VideoReply::Refused {
+                reason: "The recording is unavailable".into(),
+            };
+        };
+        let count = self.clips.len();
+        let result = self.open_clip(path);
+        if self.clips.len() > count {
+            self.opening.push(file);
+        }
+        result
     }
 
     /// Opens a clip in a clip window: from the pipe's `OpenClip`, the `clip <path>` launch
@@ -2254,6 +2283,11 @@ impl App {
             }
         }
         self.clips.retain(|c| !c.closed());
+        // A slow player can show its window before it has opened the
+        // file. The load worker stays counted until Player::open returns.
+        if !self.opening.is_empty() && crate::clip_window::temp_work_running() == 0 {
+            self.opening.clear();
+        }
         if open > 0 && self.clips.is_empty() && self.job.is_none() {
             // The last clip window closed and no recording was asked for: done.
             self.idle_exit = Some(now);
