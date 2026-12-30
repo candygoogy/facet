@@ -267,6 +267,15 @@ pub fn run_trim(
     cancel: &AtomicBool,
     percent: &dyn Fn(u32),
 ) -> Result<PathBuf, MediaError> {
+    run_pending_trim(src, range, cancel, percent).map(PendingTrim::keep)
+}
+
+fn run_pending_trim(
+    src: &Path,
+    range: TrimRange,
+    cancel: &AtomicBool,
+    percent: &dyn Fn(u32),
+) -> Result<PendingTrim, MediaError> {
     // A replacement trim waits for this worker to finish after Cancel.
     if cancel.load(Ordering::Relaxed) {
         return Err(MediaError::Cancelled);
@@ -283,12 +292,14 @@ pub fn run_trim(
         let _ = std::fs::remove_file(&temp);
         return Err(MediaError::Cancelled);
     }
-    let placed = place_trimmed(&temp, src, Path::exists).map_err(|e| {
-        let _ = std::fs::remove_file(&temp);
-        MediaError::Disk(format!("cannot place the trimmed copy: {e}"))
-    })?;
+    let placed = PendingTrim::new(temp.clone())
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&temp);
+        })
+        .and_then(|copy| copy.place(src))
+        .map_err(|e| MediaError::Disk(format!("cannot place the trimmed copy: {e}")))?;
     if cancel.load(Ordering::Relaxed) {
-        let _ = std::fs::remove_file(&placed);
+        placed.discard();
         return Err(MediaError::Cancelled);
     }
     Ok(placed)
@@ -357,35 +368,31 @@ fn long_form(path: &Path) -> PathBuf {
     }
 }
 
-/// Reports trim result `r` with `send` (false: no window is left to take it). A copy that
-/// finished as it was cancelled (`cancel`), or that no window takes, is removed: a closed
-/// window cancelled its trim.
+/// Reports trim result to the window. Until it accepts a saved copy,
+/// dropping the message cancels the trim too.
 pub(super) fn report_trim(
-    r: Result<PathBuf, MediaError>,
+    r: Result<PendingTrim, MediaError>,
     cancel: &AtomicBool,
-    send: impl FnOnce(TrimEnd) -> bool,
+    id: u64,
+    tx: &Sender<Done>,
 ) {
     let end = match r {
-        Ok(p) if cancel.load(Ordering::Relaxed) => {
-            let _ = std::fs::remove_file(&p);
+        Ok(copy) if cancel.load(Ordering::Relaxed) => {
+            copy.discard();
             TrimEnd::Cancelled
         }
-        Ok(p) => TrimEnd::Saved(p),
+        Ok(copy) => TrimEnd::Saved(copy),
         Err(MediaError::Cancelled) => TrimEnd::Cancelled,
         Err(e) => {
             warn!(cause = e.category(), "clip: cannot trim");
             TrimEnd::Failed
         }
     };
-    let saved = match &end {
-        TrimEnd::Saved(p) => Some(p.clone()),
-        _ => None,
-    };
-    if !send(end)
-        && let Some(p) = saved
+    if let Err(e) = tx.send(Done::Trimmed(id, end))
+        && let Done::Trimmed(_, TrimEnd::Saved(copy)) = e.0
     {
         info!("clip: the trim finished after its window closed; its copy goes");
-        let _ = std::fs::remove_file(p);
+        copy.discard();
     }
 }
 
@@ -397,7 +404,7 @@ pub(super) fn is_handle(id: ControlId) -> bool {
 /// How a trim job ended.
 pub(super) enum TrimEnd {
     /// The trimmed copy is there.
-    Saved(PathBuf),
+    Saved(PendingTrim),
     /// Cancelled: no file.
     Cancelled,
     /// Failed: no file.
@@ -454,16 +461,119 @@ pub(super) struct TrimJob {
     pub(super) ticket: ClipTicket,
 }
 
-/// A file removed when dropped: a trimmed copy that finished as it was cancelled, removed
-/// off the window's thread by [`drop_elsewhere`].
-pub(super) struct RemoveOnDrop(pub(super) PathBuf);
+/// Until the window accepts the result, the worker or its queued message
+/// owns the copy. Hold the file from before the public rename so a later
+/// copy cannot inherit its identity, even after a delete and recreate.
+pub(super) struct PendingTrim {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+    #[cfg(test)]
+    pub(super) cleaned: Option<Sender<()>>,
+}
+
+impl PendingTrim {
+    pub(super) fn new(path: PathBuf) -> std::io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        };
+        let file = std::fs::File::options()
+            .read(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(&path)?;
+        Ok(Self {
+            path,
+            file: Some(file),
+            #[cfg(test)]
+            cleaned: None,
+        })
+    }
+
+    pub(super) fn place(mut self, src: &Path) -> std::io::Result<Self> {
+        match place_trimmed(&self.path, src, Path::exists) {
+            Ok(path) => {
+                self.path = path;
+                Ok(self)
+            }
+            Err(e) => {
+                self.discard();
+                Err(e)
+            }
+        }
+    }
+
+    pub(super) fn keep(mut self) -> PathBuf {
+        self.file.take();
+        std::mem::take(&mut self.path)
+    }
+
+    fn removal(&mut self) -> Option<RemoveOnDrop> {
+        Some(RemoveOnDrop {
+            file: self.file.take()?,
+            path: std::mem::take(&mut self.path),
+        })
+    }
+
+    /// The worker can remove a cancelled result before it returns.
+    fn discard(mut self) {
+        drop(self.removal());
+    }
+}
+
+impl Drop for PendingTrim {
+    fn drop(&mut self) {
+        if let Some(copy) = self.removal() {
+            // The window closed with an unread result, or the job no
+            // longer matches. No disk wait on the window thread.
+            let worker = TempWorker::new();
+            #[cfg(test)]
+            let worker = (worker, self.cleaned.take());
+            drop_elsewhere("facet-clip-trim", (copy, worker));
+        }
+    }
+}
+
+/// A file removed when dropped, only while its name still belongs to it.
+struct RemoveOnDrop {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl RemoveOnDrop {
+    fn remove(&self) -> std::io::Result<()> {
+        use crate::clip_file::{information, remove};
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{
+            DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+        let current = std::fs::File::options()
+            .access_mode(DELETE.0)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(&self.path)?;
+        let a = information(&self.file)?;
+        let b = information(&current)?;
+        if b.nNumberOfLinks == 1
+            && b.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
+            && a.dwVolumeSerialNumber == b.dwVolumeSerialNumber
+            && a.nFileIndexHigh == b.nFileIndexHigh
+            && a.nFileIndexLow == b.nFileIndexLow
+        {
+            remove(&current)?;
+        }
+        Ok(())
+    }
+}
 
 impl Drop for RemoveOnDrop {
     fn drop(&mut self) {
-        if let Err(e) = std::fs::remove_file(&self.0) {
+        if let Err(e) = self.remove()
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
             warn!(
                 code = e.raw_os_error(),
-                "clip: cannot remove temporary file"
+                "clip: cannot remove cancelled trim"
             );
         }
     }
@@ -599,14 +709,14 @@ impl State {
                     let _ = tx.send(Done::TrimProgress(id, percent));
                     wake();
                 };
-                let r = run_trim(&src, range, &flag, &told);
+                let r = run_pending_trim(&src, range, &flag, &told);
                 info!(
                     ms = t0.elapsed().as_millis() as u64,
                     frames = range.last - range.first + 1,
                     ok = r.is_ok(),
                     "clip: trim ended"
                 );
-                report_trim(r, &flag, |end| tx.send(Done::Trimmed(id, end)).is_ok());
+                report_trim(r, &flag, id, &tx);
                 drop(worker);
                 wake();
             });
@@ -652,18 +762,16 @@ impl State {
         };
         let cancelled = job.cancel.load(Ordering::Relaxed);
         match end {
-            TrimEnd::Saved(path) if cancelled => {
-                // It finished as it was cancelled: no file, as cancelled.
-                drop_elsewhere("facet-clip-trim", RemoveOnDrop(path));
-            }
+            TrimEnd::Saved(_) if cancelled => {}
             // A temporary clip (auto-save off) was copied, never saved: its trimmed copy
             // takes its place on the clipboard.
-            TrimEnd::Saved(path) if self.bar_state.temporary => {
+            TrimEnd::Saved(copy) if self.bar_state.temporary => {
+                let path = copy.keep();
                 self.open_trimmed(path.clone(), now);
                 self.copy_file(path, job.ticket);
             }
-            TrimEnd::Saved(path) => {
-                self.open_trimmed(path, now);
+            TrimEnd::Saved(copy) => {
+                self.open_trimmed(copy.keep(), now);
                 self.show_toast(ToastKind::Done, SAVED);
             }
             TrimEnd::Cancelled => {}

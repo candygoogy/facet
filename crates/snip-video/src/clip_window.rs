@@ -82,7 +82,7 @@ pub use temp_work::{
 };
 use temp_work::{SaveGuard, TempWorker, copy_through_temp, say_not_saved};
 #[cfg(test)]
-use trimming::report_trim;
+use trimming::{PendingTrim, report_trim};
 use trimming::{TrimEdit, TrimEnd, TrimJob, is_handle};
 pub use trimming::{
     apply_now, drag_trim, entry_focus, exact_ms, focus_lead_for, handle_target, hold_apply,
@@ -5242,19 +5242,83 @@ mod tests {
         let (shown, gone, cancelled) = (copy(1), copy(2), copy(3));
         let no = AtomicBool::new(false);
         let yes = AtomicBool::new(true);
-        let mut sent = Vec::new();
-        report_trim(Ok(shown.clone()), &no, |e| {
-            sent.push(matches!(e, TrimEnd::Saved(_)));
-            true
-        });
-        report_trim(Ok(gone.clone()), &no, |_| false);
-        report_trim(Ok(cancelled.clone()), &yes, |e| {
-            sent.push(matches!(e, TrimEnd::Saved(_)));
-            true
-        });
+        let (tx, rx) = mpsc::channel();
+        report_trim(Ok(PendingTrim::new(shown.clone()).unwrap()), &no, 1, &tx);
+        let Ok(Done::Trimmed(1, TrimEnd::Saved(result))) = rx.try_recv() else {
+            panic!("a saved copy must be offered");
+        };
+        assert_eq!(result.keep(), shown);
+        report_trim(
+            Ok(PendingTrim::new(cancelled.clone()).unwrap()),
+            &yes,
+            3,
+            &tx,
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Done::Trimmed(3, TrimEnd::Cancelled))
+        ));
+        drop(rx);
+        report_trim(Ok(PendingTrim::new(gone.clone()).unwrap()), &no, 2, &tx);
         let exist = [shown.exists(), gone.exists(), cancelled.exists()];
-        assert_eq!(sent, [true, false]);
         assert_eq!(exist, [true, false, false]);
+    }
+
+    /// The send can succeed just before the user closes the clip window.
+    #[test]
+    fn closing_with_an_unread_trim_result_removes_only_that_copy() {
+        let dir = TestDir::new("closed-after-trim");
+        for replace in [false, true] {
+            let path = dir.join(format!("pending-{replace}.mp4"));
+            std::fs::write(&path, b"copy").unwrap();
+            let mut copy = PendingTrim::new(path.clone()).unwrap();
+            let (done, removed) = mpsc::channel();
+            copy.cleaned = Some(done);
+            let (tx, rx) = mpsc::channel();
+            let cancel = AtomicBool::new(false);
+            report_trim(Ok(copy), &cancel, 1, &tx);
+            assert!(path.exists());
+            let moved = dir.join("moved.mp4");
+            if replace {
+                std::fs::rename(&path, &moved).unwrap();
+                std::fs::write(&path, b"mine").unwrap();
+            }
+            cancel.store(true, Ordering::Relaxed);
+            drop(rx);
+            // The sender is dropped with the worker, after its file handle.
+            assert_eq!(
+                removed.recv_timeout(Duration::from_secs(5)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            );
+            if replace {
+                assert_eq!(std::fs::read(path).unwrap(), b"mine");
+                assert_eq!(std::fs::read(moved).unwrap(), b"copy");
+            } else {
+                assert!(!path.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn a_trim_cannot_delete_a_later_copy_when_the_window_is_gone() {
+        let dir = TestDir::new("replaced-trim");
+        let original = dir.join("clip.mp4");
+        let temporary = dir.join("temp.mp4");
+        std::fs::write(&temporary, b"copy").unwrap();
+        let copy = PendingTrim::new(temporary)
+            .unwrap()
+            .place(&original)
+            .unwrap();
+        let placed = dir.join("clip (trimmed).mp4");
+        assert_eq!(std::fs::read(&placed).unwrap(), b"copy");
+        let moved = dir.join("taken.mp4");
+        std::fs::rename(&placed, &moved).unwrap();
+        std::fs::write(&placed, b"mine").unwrap();
+        let (tx, rx) = mpsc::channel();
+        drop(rx);
+        report_trim(Ok(copy), &AtomicBool::new(false), 1, &tx);
+        assert_eq!(std::fs::read(placed).unwrap(), b"mine");
+        assert_eq!(std::fs::read(moved).unwrap(), b"copy");
     }
 
     /// Apply starts a trim; while a cancelled one winds down it waits for it with its place

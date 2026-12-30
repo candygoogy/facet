@@ -2668,23 +2668,7 @@ fn keep_at_quit<T>(
 /// Retire only the file we created, even if another program tries to
 /// replace it. A folder may allow writing without granting deletion.
 fn retire_quit_receipt(record: &std::fs::File) {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Storage::FileSystem::{
-        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
-    };
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
-    // SAFETY: the live file handle and a buffer of the size and type
-    // required by FileDispositionInfo. A refusal falls back to invalidation.
-    let deleted = unsafe {
-        SetFileInformationByHandle(
-            HANDLE(record.as_raw_handle()),
-            FileDispositionInfo,
-            (&raw const disposition).cast(),
-            size_of::<FILE_DISPOSITION_INFO>() as u32,
-        )
-    };
-    if deleted.is_err()
+    if crate::clip_file::remove(record).is_err()
         && let Err(e) = record.set_len(0).and_then(|()| record.sync_all())
     {
         warn!(kind = ?e.kind(), "record: cannot retire the quit receipt");
@@ -2699,11 +2683,8 @@ fn quit_receipt(path: &Path) -> std::io::Result<std::fs::File> {
     use std::fs::File;
     use std::io::{Error, ErrorKind, Write};
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, GetFileInformationByHandle,
+        DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE,
     };
 
     let invalid = || Error::from(ErrorKind::InvalidData);
@@ -2722,10 +2703,7 @@ fn quit_receipt(path: &Path) -> std::io::Result<std::fs::File> {
         .access_mode(0)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(path)?;
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: a live file handle and a writable record of the required size.
-    unsafe { GetFileInformationByHandle(HANDLE(clip.as_raw_handle()), &mut info) }
-        .map_err(Error::other)?;
+    let info = crate::clip_file::information(&clip)?;
     if info.nNumberOfLinks != 1 || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
         return Err(invalid());
     }
