@@ -80,7 +80,7 @@ To remove Facet, use **Installed apps** in Windows. Facet restores the Windows s
 | Win+Shift+R | Opens the capture screen ready to record. During a recording, it stops it |
 | Win+Shift+T | Opens Text extractor. Drag over text, select the words you want and press Ctrl+C, or turn on automatic copying |
 | Win+Shift+C | Colour picker: click a pixel to copy its colour as HEX or RGB |
-| Alt+PrtScn | Captures the active window at once, with no capture screen (copies, auto-saves if on, with your pointer setting and HDR conversion). Off in Settings leaves it to Windows |
+| Alt+PrtScn | Captures the active window at once, with no capture screen |
 
 On the capture screen, **Enter** or **Ctrl+C** copies the selection, **Ctrl+Shift+C** copies it as a PNG file (paste it into a folder with Ctrl+V), **Ctrl+S** saves it and **Esc** closes the screen. [More capture keys](docs/guide.md#keys-on-the-capture-screen).
 
