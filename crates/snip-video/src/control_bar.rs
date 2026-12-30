@@ -548,6 +548,9 @@ pub struct ControlBar {
     shown: bool,
     /// A paint failed (a graphics reset): the owner makes a new bar.
     broken: bool,
+    /// Skips vblank waits during synthetic-clock tests (`Target::present_immediate`).
+    #[cfg(test)]
+    present_immediate: bool,
     /// The device the window's swap chain was made on.
     device: usize,
     /// The button with the keyboard focus: only after the user asked for it with a click
@@ -674,6 +677,8 @@ impl ControlBar {
             meter_drawn: 0,
             shown: false,
             broken: false,
+            #[cfg(test)]
+            present_immediate: false,
             device: renderer.device().as_raw() as usize,
             focus: None,
             previous: None,
@@ -1738,8 +1743,12 @@ impl ControlBar {
             paint_record_bar(&mut p, &view);
             p.finish()
         });
+        #[cfg(test)]
+        let immediate = (visible && ready) || self.present_immediate;
+        #[cfg(not(test))]
+        let immediate = visible && ready;
         let presented = painted.and_then(|()| {
-            if visible && ready {
+            if immediate {
                 target.present_immediate()
             } else {
                 target.present()
@@ -2706,8 +2715,9 @@ mod tests {
     }
 
     /// A bar at rest on its hidden window, a second and a bit into the recording, and when.
-    fn resting_bar(renderer: &Renderer) -> (ControlBar, Instant) {
+    fn resting_bar(renderer: &Renderer, immediate: bool) -> (ControlBar, Instant) {
         let mut bar = hidden_bar(renderer, ZONE, initial_state(), DARK);
+        bar.present_immediate = immediate;
         let t0 = Instant::now();
         bar.show(t0);
         let mut ms = 0;
@@ -2752,6 +2762,7 @@ mod tests {
             &(u8::MAX, true),
             || {
                 let mut bar = hidden_bar(&renderer, ZONE, initial_state(), DARK);
+                bar.present_immediate = true;
                 let t0 = Instant::now();
                 bar.show(t0);
                 (bar, t0)
@@ -2773,7 +2784,7 @@ mod tests {
             Duration::from_millis(600),
             &true,
             || {
-                let (mut bar, now) = resting_bar(&renderer);
+                let (mut bar, now) = resting_bar(&renderer, true);
                 hover_stop(&mut bar);
                 ((bar, false), now)
             },
@@ -2795,7 +2806,7 @@ mod tests {
             Duration::from_millis(600),
             &true,
             || {
-                let (mut bar, now) = resting_bar(&renderer);
+                let (mut bar, now) = resting_bar(&renderer, true);
                 let window = Rect {
                     left: 0,
                     top: 0,
@@ -2806,6 +2817,7 @@ mod tests {
                     panic!("no tooltip layer");
                 };
                 layer.show_window = |_| {};
+                layer.present_immediate = true;
                 let tip = Tooltip {
                     text: "".into(),
                     rect: window,
@@ -2836,7 +2848,7 @@ mod tests {
                 bar.show(t);
                 (bar, t)
             } else {
-                let (mut bar, t) = resting_bar(&renderer);
+                let (mut bar, t) = resting_bar(&renderer, false);
                 hover_stop(&mut bar);
                 (bar, t)
             };
