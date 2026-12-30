@@ -199,22 +199,25 @@ fn is_part(w: &Word) -> bool {
     s.contains(|c| HOLDS.contains(c)) && s.contains(char::is_alphanumeric)
 }
 
-/// A numbered fragment can be followed by prose on the same row. Look
-/// for three separate words with ordinary spaces. A single word or a
-/// cluster of fragments could still be the end of the address.
+/// A split code can look like a word even at ordinary spacing. Only
+/// release a recognisable phrase after a numbered path, never a query
+/// assignment. Prefer hiding an extra word to exposing a code suffix.
 fn followed_by_prose(words: &[Word], height: f32) -> bool {
     let Some(run) = words.get(..4) else {
         return false;
     };
     let piece = &run[0];
     is_part(piece)
+        && !parameter(piece)
+        && matches!(run[1].text.as_str(), "for" | "in" | "on" | "to" | "with")
+        && matches!(run[2].text.as_str(), "a" | "an" | "the")
         && piece.text.contains(char::is_numeric)
         && !piece.text.ends_with(|c| HOLDS.contains(c))
         && run.windows(2).all(|pair| {
             let gap = pair[1].rect.left - pair[0].rect.right;
             (BEFORE_GAP * height..LINK_GAP * height).contains(&gap)
                 && !pair[1].text.is_empty()
-                && pair[1].text.chars().all(char::is_alphabetic)
+                && pair[1].text.chars().all(|c| c.is_ascii_lowercase())
         })
 }
 
@@ -519,6 +522,15 @@ fn parameter(word: &Word) -> bool {
         || word.text.contains('\u{2014}') && word.text.contains(char::is_alphanumeric)
 }
 
+/// A code split by OCR can contain both letters and digits, or leave
+/// a block of capitals on its own.
+fn code_piece(text: &str) -> bool {
+    !text.is_empty()
+        && (text.bytes().all(|c| c.is_ascii_uppercase())
+            || text.bytes().all(|c| c.is_ascii_alphanumeric())
+                && text.bytes().any(|c| c.is_ascii_digit()))
+}
+
 /// Even if the next piece appears to fit beside the first, the recogniser
 /// may have lost the words between them. Require address evidence on both
 /// lines before relaxing the width check.
@@ -535,7 +547,8 @@ fn query_continuation(
     let dash = last.ends_with('-');
     let short_rest = rest && row.words.len() <= 2;
     let split = short_rest && row.words.iter().any(parameter);
-    if last.contains('@') || !query && !dash && !split {
+    let code = rest && row.words.len() == 1 && code_piece(last);
+    if last.contains('@') || !query && !dash && !split && !code {
         return None;
     }
     if from.is_none() && !short_rest {
@@ -574,7 +587,7 @@ fn query_continuation(
         }
         let path = text.contains(['-', '/'])
             || !text.is_empty() && text.chars().all(|c| c.is_ascii_digit());
-        return (marked || path && (query || dash)).then_some(to);
+        return (marked || path && (query || dash) || code && code_piece(text)).then_some(to);
     }
     None
 }
@@ -590,9 +603,7 @@ fn query_end(row: &Row<'_>, joined: &[bool]) -> usize {
         let gap = word.rect.left - row.words[i].rect.right;
         let close = gap > -row.tall && gap < row.tall;
         let text = &word.text;
-        let piece = close
-            && (matches!(text.as_str(), "." | "_" | "-")
-                || !text.is_empty() && text.chars().all(|c| c.is_ascii_digit()));
+        let piece = close && (matches!(text.as_str(), "." | "_" | "-") || code_piece(text));
         let continues = (close
             || text.starts_with(['?', '&', '=', '%', '\u{2014}'])
             || text.contains('&') && parameter(&row.words[i]))
@@ -1427,6 +1438,86 @@ mod tests {
         for word in ["http/user.id/profile", "http/1.1/home", "www_:_notes/today"] {
             let r = paragraph(&[(0.0, &[(word, 210.0)]), (0.0, &[("details", 48.0)])]);
             assert_eq!(copied(&r, 0), "[REDACTED]\r\ndetails", "{word}");
+        }
+    }
+
+    #[test]
+    fn a_split_code_before_prose_stays_with_its_link() {
+        for (prefix, code, suffix, then, rest) in [
+            (
+                "https://example.test/confirm?",
+                "code=482139",
+                "ABC",
+                "then",
+                "continue",
+            ),
+            (
+                "https://example.test/confirm?code=",
+                "abc-12345",
+                "SECRET",
+                "for",
+                "Alice",
+            ),
+            (
+                "https://example.test/confirm?",
+                "code=482139",
+                "abc",
+                "then",
+                "continue",
+            ),
+        ] {
+            let tail = [code, suffix, then, rest].map(|t| (t, t.len() as f32 * 8.0));
+            let mut r = paragraph(&[(0.0, &[(prefix, prefix.len() as f32 * 8.0)]), (0.0, &tail)]);
+            for (i, w) in r.lines[1].words.iter_mut().enumerate() {
+                w.rect.left += i as f32 * 2.0;
+                w.rect.right += i as f32 * 2.0;
+            }
+            for word in r.lines.iter().flat_map(|l| &l.words).take(3) {
+                let mut cover = word.rect;
+                cover.left -= 2.0;
+                cover.right += 2.0;
+                cover.top -= 2.0;
+                cover.bottom += 2.0;
+                assert_eq!(
+                    crate::all_text(&r, &[cover]),
+                    format!("[REDACTED]\r\n[REDACTED] {then} {rest}")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_code_can_break_into_several_pieces_before_the_next_parameter() {
+        let r = paragraph(&[
+            (0.0, &[("https://example.test/confirm?", 232.0)]),
+            (
+                0.0,
+                &[
+                    ("code=482139", 88.0),
+                    ("ABC", 24.0),
+                    ("DEF", 24.0),
+                    ("XYZ", 24.0),
+                    ("&id=333", 56.0),
+                ],
+            ),
+        ]);
+        for w in r.lines.iter().flat_map(|l| &l.words) {
+            assert_eq!(crate::all_text(&r, &[w.rect]), "[REDACTED]\r\n[REDACTED]");
+        }
+    }
+
+    #[test]
+    fn a_query_code_can_span_three_rows() {
+        let r = paragraph(&[
+            (0.0, &[("https://example.test/confirm?code=", 272.0)]),
+            (0.0, &[("1234567", 56.0)]),
+            (0.0, &[("89ABC", 40.0)]),
+        ]);
+        for row in &r.lines {
+            assert_eq!(
+                crate::all_text(&r, &[row.words[0].rect]),
+                "[REDACTED]\r\n[REDACTED]\r\n[REDACTED]"
+            );
         }
     }
 
