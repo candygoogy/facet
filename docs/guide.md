@@ -35,7 +35,7 @@ The first button on the bar switches between **Rectangle**, **Window**, **Full s
 
 ### Where the picture goes
 
-The capture goes to the clipboard and, unless you turn off **Automatically save original screenshots**, to your Screenshots folder as PNG or JPG. A Windows notification follows. If you prefer a card in the corner of the screen, choose it under Settings > General > **Preview style**.
+The capture goes to the clipboard and, unless you turn off **Automatically save original screenshots**, to your Screenshots folder as PNG or JPG. A Windows notification follows. Under Settings > General > **Notifications**, you can turn off **Show a preview after a capture or recording** while keeping **Show a preview for errors** on, or switch **Preview style** between **Windows notification** and **Card in the corner**. With **Windows notification**, **Show during Do Not Disturb** opens Windows' notification settings; with **Card in the corner**, **Preview time** sets how long the card stays (1 to 30 seconds).
 
 ### Options under Settings > Screenshots
 
@@ -51,7 +51,9 @@ With a delay, the pointer is taken when the delay ends. In Window mode it shows 
 
 ## Quick mark-up
 
-With **Quick mark-up** on (Ctrl+E on the capture screen), a toolbar appears beside the selection. You can draw, highlight and erase, add a rectangle, oval, straight line or arrow, then move or resize it (and rotate rectangles and ovals). **Select** (Ctrl+W) picks existing shapes without drawing, **Delete** removes the selected shape, **Blur** (Ctrl+U) hides areas, and undo and redo cover every step. With it off, the capture is taken when you release the mouse.
+With **Quick mark-up** on (Ctrl+E on the capture screen), a toolbar appears beside the selection. You can draw, highlight and erase, add a rectangle, oval, straight line or arrow, then move, resize or rotate it. **Select** (Ctrl+W) picks existing shapes without drawing, **Delete** removes the selected shape, **Blur** (Ctrl+U) hides areas, and undo and redo cover every step. With it off, the capture is taken when you release the mouse.
+
+Hold Shift while drawing to make a straight pen or highlighter line, a square, a circle, or a 45-degree line or arrow (and while rotating a shape for 15-degree steps). With a shape selected, arrow keys move it, Shift+arrow keys resize it (1 pixel, or 10 with Ctrl) and Alt+arrow keys rotate it (1 degree, or 15 with Ctrl; on the capture screen, Alt+Down opens the mode menu instead).
 
 <p align="center">
   <picture>
@@ -106,7 +108,7 @@ Facet opens PNG, JPG, BMP and WebP files. WebP needs Windows' WebP Image Extensi
 
 ## Colour picker
 
-Win+Shift+C opens the colour picker. Click a pixel to copy its colour as HEX or RGB and close. Shift+click copies and keeps picking. Turn off **Copy on click** on its bar (or **Colour picker: copy on click** in Settings > Screenshots) to hold a colour on the bar before copying it. It is also under **More tools** on the capture bar.
+Win+Shift+C opens the colour picker. Click a pixel to copy its colour as HEX or RGB and close. Shift+click copies and keeps picking. Turn off **Copy on click** on its bar (or **Colour picker: copy on click** in Settings > Screenshots) to hold a colour on the bar before copying it. While **Colour picker: copy on click** is on, **Default colour format** under it lets you choose **Last used**, **HEX** or **RGB** (this also applies in the editor). The colour picker is also under **More tools** on the capture bar.
 
 ## Pin to screen
 
@@ -116,12 +118,14 @@ The Pin button on the Quick mark-up toolbar, or Ctrl+T, keeps a capture on top o
 |---|---|
 | Move it | Drag it, or use the arrow keys (Shift+arrow moves 10 pixels) |
 | Zoom | Ctrl+scroll, Ctrl++ / Ctrl+-, or pinch on a touchpad, up to the size of its screen (at most 800%) |
-| Make it see-through | Shift+scroll, or the mouse thumb wheel |
+| Make it see-through | Shift+scroll, the mouse thumb wheel, or right-click > **Opacity** (20% to 100%) |
 | Go back to full size and opacity | Middle-click (Ctrl+0 resets zoom to 100%) |
 | Drag it into another app as a PNG file | Ctrl+drag |
-| Copy, save, open in the editor, hide or restore closed pins | Right-click (Ctrl+Shift+T on a focused pin restores the last closed pin) |
+| Copy, save, open in the editor, hide or close all pins, or restore closed pins | Right-click (Ctrl+Shift+T on a focused pin restores the last closed pin) |
 | Let clicks through to the window below | Right-click > **Click-through**. Click the pin's badge to turn it off |
 | Close it | Double-click, or Esc |
+
+Right-click a pin and choose **Hide all pins** to tuck every pin out of sight without closing them. To show them again, pin a new picture, or turn on **Show tray icon** and use the tray menu (**Show pins**, **Hide pins**, **Turn off click-through**, **Close all pins** and **Restore closed pin**).
 
 **Pin from clipboard**, in the menu beside **New** in Facet's window, pins a picture you copied elsewhere. You can give it a key under Settings > Shortcuts.
 
@@ -138,7 +142,7 @@ The languages listed under Settings > Text recognition are the ones Windows has 
 - **Automatically copy text** sends the text straight to the clipboard when you release the mouse.
 - **Remove line breaks** joins the lines into one.
 
-**Scan text.** On a capture or a picture you opened, this button lets you select words and copy them, and open or copy what a QR code holds. **Quick redact** covers the email addresses or phone numbers it finds. Check the picture before sharing it. A misread letter or digit can leave an address or number visible.
+**Scan text.** On a capture or a picture you opened, this button lets you select words and copy them, and open or copy what a QR code holds. **Quick redact** covers the email addresses or phone numbers it finds. To cover words by hand, select them (or right-click a word) and choose **Redact text**. Right-click a covered word and choose **Remove redaction** to uncover it, or open **Quick redact options** and choose **Remove all redactions** to clear all text redactions at once. Check the picture before sharing it. A misread letter or digit can leave an address or number visible.
 
 <p align="center">
   <img src="images/extractor.gif" width="720" alt="Win+Shift+T: the screen dims, a rectangle is dragged over a paragraph, a light runs around it while Facet reads it, and with &quot;Automatically copy text&quot; on, a 'Text copied' notice appears.">
