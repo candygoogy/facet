@@ -92,6 +92,10 @@ pub const ITEM_GROUP: u16 = 52_026;
 /// Its Text child remains a separate wheel level.
 const DIALOG_PARAGRAPH: u16 = 53_026;
 
+/// The wheel can reach this picture separately from its padded tile
+/// and its inline link. See [`is_inline_picture`].
+const INLINE_PICTURE: u16 = 51_006;
+
 /// True for UI Automation's Group (`UIA_GroupControlTypeId`) and the web Groups
 /// [`LAYOUT_GROUP`] and [`ITEM_GROUP`].
 pub fn is_group(control: u16) -> bool {
@@ -239,6 +243,8 @@ fn is_bar(control: u16) -> bool {
 ///   [`ZoneKind::Covered`] zone, which the wheel reaches from a point on it.
 /// - **Empty boxes over the page** ([`ZoneKind::Layer`]): see [`find_layers`].
 /// - **Items of a repeating list** ([`ITEM_GROUP`]): see [`items_of`].
+/// - A thumbnail's link can describe a single text line. [`is_inline_picture`]
+///   recognises it without changing the clip.
 pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScale) -> Vec<Zone> {
     if root_clip.is_empty() || raw.is_empty() {
         return Vec::new();
@@ -337,6 +343,14 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
             }
             clip.wraps_layer = wraps_layer(control, parent_clip.wraps_layer);
             clip.emitted = out.len() as u32;
+            let control = if control == 50_006
+                && clip.page.is_some()
+                && is_inline_picture(raw, &clips, i, raw_rect, scale)
+            {
+                INLINE_PICTURE
+            } else {
+                control
+            };
             out.push(Zone {
                 rect,
                 kind: ZoneKind::Part,
@@ -371,6 +385,61 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
         find_layers(raw, &mut clips, &mut out);
     }
     out
+}
+
+/// An inline link's reported rectangle can be one line of text through
+/// the middle of its only picture. Trust the picture's own bounds only in
+/// a list tile it fills vertically, with no other content in that tile.
+/// The tile, row and all higher clips still apply.
+fn is_inline_picture(
+    raw: &[RawPart],
+    clips: &[Clip],
+    i: usize,
+    image: Rect,
+    scale: ZoneScale,
+) -> bool {
+    let Some(tile) = i.checked_sub(2) else {
+        return false;
+    };
+    let link = i - 1;
+    if raw[i].parent != Some(link)
+        || raw[link].control != 50_005
+        || raw[link].parent != Some(tile)
+        || raw[tile].control != LAYOUT_GROUP
+        || clips[tile].emitted == NONE
+        || raw
+            .get(i + 1)
+            .and_then(|next| next.parent)
+            .is_some_and(|p| p >= tile)
+    {
+        return false;
+    }
+    let Some(row) = raw[tile].parent.filter(|&j| j < tile) else {
+        return false;
+    };
+    let Some(list) = raw[row].parent.filter(|&j| j < row) else {
+        return false;
+    };
+    let line = clips[link].rect;
+    let block = clips[tile].rect;
+    let Some(visible) = image.intersect(&block) else {
+        return false;
+    };
+    raw[row].control == 50_007
+        && raw[list].control == 50_008
+        && line == raw[link].rect
+        && line.left == image.left
+        && line.right == image.right
+        && line.height() < scale.default_side_px
+        && scale.large_enough(&line)
+        && holds(&visible, &line)
+        && line.top.abs_diff(visible.top) >= scale.min_side_px
+        && line.bottom.abs_diff(visible.bottom) >= scale.min_side_px
+        && visible.top == block.top
+        && visible.bottom == block.bottom
+        && scale.group_kept(&visible)
+        && scale.near(&image, &visible)
+        && !scale.near(&block, &visible)
 }
 
 /// A short layout block with room for two lines and a single tall label.
@@ -711,11 +780,14 @@ pub struct Zone {
 }
 
 impl Zone {
-    /// Progress bars, scroll bars, text labels, thumbs, separators and covered parts
-    /// can be stepped to but never establish a default target.
+    /// Progress bars, scroll bars, text labels, thumbs, separators, inline
+    /// pictures and covered parts can be stepped to but never light first.
     pub fn wheel_only(&self) -> bool {
         self.kind == ZoneKind::Covered
-            || matches!(self.control, 50_012 | 50_014 | 50_020 | 50_027 | 50_038)
+            || matches!(
+                self.control,
+                50_012 | 50_014 | 50_020 | 50_027 | 50_038 | INLINE_PICTURE
+            )
     }
 
     /// The public level of an entry in the dialog's private placement.
@@ -743,7 +815,7 @@ impl Zone {
     /// window keeps its kind, and notes a picture, text box or page filling it: that is what
     /// it shows ([`Zone::shows_content`]).
     fn merge_inner(&mut self, inner: Zone) {
-        if inner.kind == ZoneKind::Covered || inner.control == 50_020 {
+        if inner.kind == ZoneKind::Covered || matches!(inner.control, 50_020 | INLINE_PICTURE) {
             return;
         }
         if self.kind == ZoneKind::Window {
@@ -779,7 +851,7 @@ impl Zone {
     /// True for a picture, text box or page (Image, Edit, Document), or a window one fills:
     /// content a picture pass must not cut up.
     pub fn shows_content(&self) -> bool {
-        matches!(self.control, 50_004 | 50_006 | 50_030)
+        matches!(self.control, 50_004 | 50_006 | 50_030 | INLINE_PICTURE)
     }
 }
 
@@ -836,6 +908,8 @@ const CONTROL_TYPES: [&str; 41] = [
 fn control_type_name(id: u16) -> &'static str {
     let id = if is_group(id) || id == DIALOG_PARAGRAPH {
         50_026
+    } else if id == INLINE_PICTURE {
+        50_006
     } else {
         id
     };
@@ -891,6 +965,54 @@ struct PageHits {
     under_layers: Option<(ZoneTree, ZoneScale)>,
     /// A web dialog's own contents, for controls placed under the page behind it.
     dialogs: Vec<ZoneTree>,
+    /// A padded tile and its inline link. Their shared bounds determine
+    /// the thumbnail, without adding a hit target over adjacent controls.
+    thumbnails: Vec<(Rect, Rect)>,
+}
+
+impl PageHits {
+    /// The extra level never takes part in hit testing, gap bridging,
+    /// placement or snapping. Keep all existing levels in their order.
+    fn add_thumbnail(&self, at: Point, chain: &mut Vec<Zone>) {
+        let (tile, link) = match chain.as_slice() {
+            [.., tile, link] if link.kind == ZoneKind::Part && link.control == 50_005 => {
+                (*tile, Some(link.rect))
+            }
+            [.., tile] => (*tile, None),
+            [] => return,
+        };
+        if tile.kind != ZoneKind::Part || tile.control != LAYOUT_GROUP {
+            return;
+        }
+        let Some((_, line)) = self
+            .thumbnails
+            .iter()
+            .find(|(t, l)| *t == tile.rect && link.is_none_or(|r| r == *l))
+        else {
+            return;
+        };
+        let rect = Rect {
+            left: line.left,
+            right: line.right,
+            ..tile.rect
+        };
+        if !rect.contains(at) {
+            return;
+        }
+        let index = chain.len() - usize::from(link.is_some());
+        if let Some(child) = chain.get_mut(index) {
+            child.depth = child.depth.saturating_add(1);
+        }
+        chain.insert(
+            index,
+            Zone {
+                rect,
+                depth: tile.depth.saturating_add(1),
+                control: INLINE_PICTURE,
+                ..tile
+            },
+        );
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1047,29 +1169,46 @@ impl ZoneTree {
         let inner = inner.into_iter();
         // Keep the worker's collected length across filtering. Most zones
         // survive the floor. Bound the reserve for arbitrary iterators.
-        let mut input = Vec::with_capacity(inner.size_hint().0.min(4096));
+        let mut input: Vec<(usize, Zone)> = Vec::with_capacity(inner.size_hint().0.min(4096));
         let mut has_dialog = false;
-        input.extend(
-            inner
-                .filter_map(|z| {
-                    let rect = z.rect.intersect(&window)?;
-                    has_dialog |= z.control == 50_032;
-                    scale.large_enough(&rect).then_some(Zone { rect, ..z })
-                })
-                .enumerate(),
-        );
+        let mut thumbnails = Vec::new();
+        for mut z in inner {
+            let Some(rect) = z.rect.intersect(&window).filter(|r| scale.large_enough(r)) else {
+                continue;
+            };
+            z.rect = rect;
+            has_dialog |= z.control == 50_032;
+            if z.control == INLINE_PICTURE {
+                // Placement sees the same clipped image as before. Recover
+                // its wheel level only beside the actual tile and link.
+                z.control = 50_006;
+                if z.kind == ZoneKind::Part
+                    && let [.., (_, tile), (_, link)] = input.as_slice()
+                    && tile.control == LAYOUT_GROUP
+                    && link.control == 50_005
+                    && link.rect == rect
+                    && holds(&tile.rect, &rect)
+                {
+                    thumbnails.push((tile.rect, rect));
+                }
+            }
+            input.push((input.len(), z));
+        }
         // The first hover seeds the cache with just the window. Avoid
         // allocating and dropping the grid on the overlay thread.
         if input.is_empty() {
             return ZoneTree::bare(root, scale);
         }
-        if !has_dialog {
-            return Self::placed(root, input, scale);
-        }
-        let dialogs = Self::dialog_contents(&input, scale);
+        let dialogs = if has_dialog {
+            Self::dialog_contents(&input, scale)
+        } else {
+            Vec::new()
+        };
         let mut tree = ZoneTree::placed(root, input, scale);
-        if !dialogs.is_empty() {
-            tree.page.get_or_insert_default().dialogs = dialogs;
+        if !dialogs.is_empty() || !thumbnails.is_empty() {
+            let page = tree.page.get_or_insert_default();
+            page.dialogs = dialogs;
+            page.thumbnails = thumbnails;
         }
         tree
     }
@@ -1126,7 +1265,7 @@ impl ZoneTree {
             let under = ZoneTree::placed(root, rest.enumerate().collect(), scale);
             Box::new(PageHits {
                 under_layers: Some((under, scale)),
-                dialogs: Vec::new(),
+                ..PageHits::default()
             })
         });
         // Larger first, so every parent is placed before its children; among equals, outer
@@ -1421,6 +1560,9 @@ impl ZoneTree {
     /// instead of bridging to a neighbour, so a control under an overlap is never cut down
     /// to the sliver beside the neighbour.
     ///
+    /// Where a tile and its inline link frame a thumbnail, the wheel also
+    /// reaches the visible picture. That level never takes part in the walk.
+    ///
     /// Returns the point the walk ended at: `p`, or the pixel of the last child it stepped
     /// into from outside. Every zone of `out` holds `p` or that point.
     pub fn chain_into(&self, p: Point, out: &mut Vec<Zone>) -> Point {
@@ -1469,6 +1611,9 @@ impl ZoneTree {
             if at == p {
                 dialog.extend_body(p, start, out);
             }
+        }
+        if !page.thumbnails.is_empty() {
+            page.add_thumbnail(at, out);
         }
         at
     }
@@ -1799,6 +1944,19 @@ impl ZoneLevel {
         for i in 0..chain.len() {
             let z = chain[i];
             if w > 0 && z.kind != ZoneKind::Window && !scale.large_enough(&z.rect) {
+                continue;
+            }
+            // A clipped thumbnail may be indistinguishable from the
+            // original link. Keep the link's hit area and control type.
+            if z.control == INLINE_PICTURE
+                && let Some(link) = chain.get(i + 1)
+                && scale.near(&z.rect, &link.rect)
+            {
+                if let Some(depth) = selected.as_deref_mut()
+                    && *depth == z.depth
+                {
+                    *depth = link.depth;
+                }
                 continue;
             }
             if w > 0 && scale.near(&chain[w - 1].rect, &z.rect) {
@@ -3102,6 +3260,94 @@ mod tests {
         let mut level = ZoneLevel::default();
         level.build(&mut chain, ZoneScale::new(150));
         assert_eq!(rects(&chain), vec![WINDOW, panel]);
+    }
+
+    #[test]
+    fn a_list_thumbnail_has_its_own_wheel_level_beyond_the_inline_link() {
+        for percent in [100, 125, 150, 175, 200, 300] {
+            let at = |r| sc(r, percent);
+            let scale = ZoneScale::new(percent);
+            let frame = at(WINDOW);
+            let tile = at(web_rect(50, 180, 154, 270));
+            let link = at(web_rect(50, 216, 142, 233));
+            let photo = at(web_rect(50, 180, 142, 272));
+            let visible = photo.intersect(&tile).unwrap();
+            let raw = [
+                raw_part(frame, None, 50_030),
+                raw_part(at(web_rect(50, 40, 800, 700)), Some(0), 50_008),
+                raw_part(at(web_rect(50, 180, 800, 270)), Some(1), 50_007),
+                raw_part(tile, Some(2), LAYOUT_GROUP),
+                raw_part(link, Some(3), 50_005),
+                raw_part(photo, Some(4), 50_006),
+            ];
+            let build = |input: &[RawPart]| {
+                ZoneTree::at_scale(frame, clip_parts_to_ancestors(frame, input, scale), scale)
+            };
+            let tree = build(&raw);
+            let old = build(&raw[..5]);
+            assert!(tree.snap_targets().eq(old.snap_targets()));
+            for y in [tile.top, link.top - 1, link.top, tile.bottom - 1] {
+                let p = Point { x: link.left, y };
+                let mut chain = tree.chain(p);
+                let mut level = ZoneLevel::default();
+                assert_eq!(level.build(&mut chain, scale).unwrap().rect, tile);
+                let picture = level.wheel(&chain, -1).unwrap();
+                assert_eq!(picture.rect, visible);
+                assert!(picture.wheel_only() && picture.shows_content());
+                assert_eq!(picture.name(), part(photo, 50_006).name());
+                assert_eq!(level.wheel(&chain, 1).unwrap().rect, tile);
+                chain.retain(|z| z.rect != visible);
+                assert_eq!(rects(&chain), rects(&old.chain(p)));
+            }
+            // A monitor edge or a foreground window can leave only the
+            // line itself and a pixel of the picture at either end.
+            let slit = Rect {
+                top: link.top - 1,
+                bottom: link.bottom + 1,
+                ..frame
+            };
+            let through = |tree: &ZoneTree| {
+                let mut chain = tree.chain(Point {
+                    x: link.left,
+                    y: link.top,
+                });
+                for z in &mut chain {
+                    z.rect = z.rect.intersect(&slit).unwrap();
+                }
+                let pick = ZoneLevel::default().build(&mut chain, scale).unwrap();
+                (pick.rect, rects(&chain))
+            };
+            assert_eq!(through(&tree), through(&old));
+            // A shallower, wide action placed across the tile used to
+            // bridge this corner. The extra wheel level must not win it.
+            let action = part(at(web_rect(50, 180, 151, 254)), 50_000);
+            let mut input = clip_parts_to_ancestors(frame, &raw, scale);
+            input.push(action);
+            let tree = ZoneTree::at_scale(frame, input, scale);
+            let p = Point {
+                x: action.rect.left,
+                y: action.rect.bottom + 2,
+            };
+            let mut chain = tree.chain(p);
+            let pick = ZoneLevel::default().build(&mut chain, scale).unwrap();
+            assert_eq!(pick.rect, action.rect);
+            // A different control, a second child or a hidden link is
+            // insufficient evidence for looking past a parent's clip.
+            let has_level =
+                |input: &[RawPart]| build(input).chain(p).iter().any(|z| z.rect == visible);
+            assert!(has_level(&raw));
+            for (id, control) in [(0, 50_033), (1, 50_026), (2, 50_029), (4, 50_000)] {
+                let mut other = raw;
+                other[id].control = control;
+                assert!(!has_level(&other));
+            }
+            let mut other = raw.to_vec();
+            other.push(raw_part(link, Some(4), 50_020));
+            assert!(!has_level(&other));
+            let mut hidden = raw;
+            hidden[4].skip = true;
+            assert!(!has_level(&hidden));
+        }
     }
 
     #[test]
