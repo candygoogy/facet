@@ -601,6 +601,9 @@ fn check_idle_watch(reply_first: bool) {
     if !reply_first {
         f.take_clean();
     }
+    // The test chooses the worker's completion, independently of the expired
+    // consumer wait. The zero-time take must find the reply already there.
+    worker.fill_for_test();
     slot.put(worker.wait_take(std::time::Instant::now()).unwrap());
     f.take_clean();
     f.settle_for_output(bounds);

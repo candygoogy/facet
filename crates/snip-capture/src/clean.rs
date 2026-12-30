@@ -93,16 +93,8 @@ impl<T> Slot<T> {
     /// The value, waiting for it until `until`; `None` if it was not put by then.
     pub(crate) fn wait_take(&self, until: Instant) -> Option<T> {
         #[cfg(any(test, feature = "test-support"))]
-        {
-            let filler = self
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .filler
-                .take();
-            if let Some(fill) = filler {
-                fill(self);
-            }
+        if Instant::now() < until {
+            self.fill_for_test();
         }
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
@@ -121,9 +113,22 @@ impl<T> Slot<T> {
         }
     }
 
-    /// Has `fill` put the value as the first [`Slot::wait_take`] begins, on the thread that
-    /// waits: a test's value that comes to whoever waits for it, never to one who does not,
-    /// however slow the run.
+    /// Deliver the simulated worker's reply now, once, outside the lock.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn fill_for_test(&self) {
+        let filler = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .filler
+            .take();
+        if let Some(fill) = filler {
+            fill(self);
+        }
+    }
+
+    /// Has `fill` put a late value when [`Slot::wait_take`] first has time to wait.
+    /// A check with an expired deadline still takes an already available value.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn on_wait(&self, fill: impl FnOnce(&Slot<T>) + Send + 'static) {
         self.state
@@ -444,6 +449,20 @@ mod tests {
         assert_eq!(probe(None).as_ref(), Some(&current));
         forget_monitors();
         assert!(probe(None).is_none());
+    }
+
+    #[test]
+    fn a_zero_wait_takes_a_ready_value_but_does_not_summon_a_late_one() {
+        let slot = Slot::<u32>::new();
+        slot.on_wait(|s| s.put(7));
+        assert_eq!(slot.wait_take(Instant::now()), None);
+        assert_eq!(
+            slot.wait_take(Instant::now() + Duration::from_secs(60)),
+            Some(7)
+        );
+        let ready = Slot::<u32>::new();
+        ready.put(9);
+        assert_eq!(ready.wait_take(Instant::now()), Some(9));
     }
 
     #[test]
