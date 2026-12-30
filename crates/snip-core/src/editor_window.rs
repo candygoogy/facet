@@ -641,6 +641,12 @@ enum CopyConfirmation {
     Colour { button: ControlId, colour: [u8; 4] },
 }
 
+/// Only explicit Save and Copy can wait for fresh painted strips.
+enum RowRead {
+    Ready,
+    Wait,
+}
+
 /// Whether a save waits for its file to be written ([`State::save_to`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Saving {
@@ -5006,8 +5012,15 @@ impl State {
     fn copy_by_hand(&mut self, as_file: bool) {
         self.forget_text_reply();
         self.drop_scan();
-        // Scheduling can recover the device and discard its old read-back.
-        self.schedule();
+        // An ordinary copy can go out before the button repaints at the end
+        // of this message. Recover first if the device or image was lost.
+        if as_file
+            || self.image.is_none()
+            || !uses_original_pixels(&self.markup.doc)
+            || self.needs_recovery()
+        {
+            self.schedule();
+        }
         let pending = self.take_auto_copy();
         let ticket = ClipTicket::now();
         let message = if as_file {
@@ -5068,15 +5081,19 @@ impl State {
         }
     }
 
-    /// Prefer the same edit's saved pixels or automatic read-back. Keep a
-    /// new crop or a few marks as rows until the caller chooses the format.
+    /// An untouched picture is ready to copy. For edits, prefer saved pixels
+    /// or a pending read-back, then keep new crops or marks as rows.
     fn copy_input(&mut self, pending: Option<(u64, Flattening)>) -> Option<SaveInput> {
         let saved = self.take_saved_copy();
         #[cfg(test)]
         if self.fail_flatten {
             return self.output_pixels().map(SaveInput::Ready);
         }
-        if self.image.is_some() && !self.needs_recovery() {
+        self.image.as_ref()?;
+        if uses_original_pixels(&self.markup.doc) {
+            return Some(SaveInput::Ready(Arc::clone(&self.picture)));
+        }
+        if !self.needs_recovery() {
             if saved.is_some() {
                 return saved;
             }
@@ -5084,17 +5101,15 @@ impl State {
             if let Some(input) = self.shared_output.for_save(drawing) {
                 return Some(input);
             }
-            if !uses_original_pixels(&self.markup.doc) {
-                if let Some(mut pending) = pending {
-                    match self.shared_output.finish_read_back(drawing, &mut pending) {
-                        Ok(Some(pixels)) => return Some(SaveInput::Ready(pixels)),
-                        Ok(None) => {}
-                        Err(e) => warn!("editor: cannot reuse the automatic read-back: {e}"),
-                    }
+            if let Some(mut pending) = pending {
+                match self.shared_output.finish_read_back(drawing, &mut pending) {
+                    Ok(Some(pixels)) => return Some(SaveInput::Ready(pixels)),
+                    Ok(None) => {}
+                    Err(e) => warn!("editor: cannot reuse the automatic read-back: {e}"),
                 }
-                if let Some(rows) = self.painted_rows(drawing) {
-                    return Some(SaveInput::Rows(rows));
-                }
+            }
+            if let Some(rows) = self.painted_rows(drawing, RowRead::Wait) {
+                return Some(SaveInput::Rows(rows));
             }
         }
         self.output_pixels().map(SaveInput::Ready)
@@ -5171,16 +5186,25 @@ impl State {
         (revision == self.markup.doc.revision()).then_some(input)
     }
 
-    /// A crop has no drawing to read back. Leave the large copy to the
-    /// same worker as a manual click, even when the editor is closing.
+    /// Use a saved edit, crop or small black boxes without waiting for
+    /// drawing. Other automatic copies still take the asynchronous path.
     fn held_picture(&mut self) -> Option<row_copy::Source> {
         if let Some(input) = self.take_saved_copy() {
             return self.source_for_copy(input);
         }
-        if self.markup.doc.picture_change() == snip_draw::PictureChange::Crop {
-            return self.clipboard_picture(None);
+        #[cfg(test)]
+        if self.fail_flatten {
+            return None;
         }
-        None
+        if uses_original_pixels(&self.markup.doc) || self.image.is_none() || self.needs_recovery() {
+            return None;
+        }
+        let drawing = self.markup.doc.revision();
+        let input = self.shared_output.for_save(drawing).or_else(|| {
+            self.painted_rows(drawing, RowRead::Ready)
+                .map(SaveInput::Rows)
+        })?;
+        self.source_for_copy(input)
     }
 
     /// Both hiding for Save and closing can be the last turn of this window.
@@ -5529,10 +5553,9 @@ impl State {
         }
     }
 
-    /// A large save usually changes only a few rows. Keep those rows and
-    /// let the writer borrow the rest from the same immutable source. If an
-    /// automatic copy is due it needs a whole bitmap, so share that instead.
-    fn save_input(&mut self, drawing: u64, original: bool, how: Saving) -> Option<SaveInput> {
+    /// Save and the close question both write the same immutable rows.
+    /// The caller decides whether to wait for the file.
+    fn save_input(&mut self, drawing: u64, original: bool) -> Option<SaveInput> {
         #[cfg(test)]
         if self.fail_flatten {
             return self.save_pixels(drawing).map(SaveInput::Ready);
@@ -5540,16 +5563,11 @@ impl State {
         // An automatic read already started can supply this save. While
         // its timer is still running the save can supply the copy instead.
         let reading = self.auto_copy && self.copy_back.is_some();
-        if how == Saving::Background
-            && !reading
-            && !original
-            && self.image.is_some()
-            && !self.needs_recovery()
-        {
+        if !reading && !original && self.image.is_some() && !self.needs_recovery() {
             if let Some(saved) = self.shared_output.for_save(drawing) {
                 return Some(saved);
             }
-            if let Some(rows) = self.painted_rows(drawing) {
+            if let Some(rows) = self.painted_rows(drawing, RowRead::Wait) {
                 return Some(SaveInput::Rows(rows));
             }
         }
@@ -5558,9 +5576,17 @@ impl State {
 
     /// The same immutable crop and replacement rows serve Save and Copy.
     /// On any failure both commands fall back to a normal flattening.
-    fn painted_rows(&mut self, drawing: u64) -> Option<Arc<snip_output::save::EditedPicture>> {
+    fn painted_rows(
+        &mut self,
+        drawing: u64,
+        timing: RowRead,
+    ) -> Option<Arc<snip_output::save::EditedPicture>> {
         let bounds = self.markup.doc.crop().unwrap_or_else(|| self.full());
-        let rows = snip_render::painted_rows(
+        let paint = match timing {
+            RowRead::Ready => snip_render::ready_rows,
+            RowRead::Wait => snip_render::painted_rows,
+        };
+        let rows = paint(
             &self.renderer,
             &self.picture,
             self.image.as_ref()?,
@@ -5623,7 +5649,7 @@ impl State {
         let drawing = self.markup.doc.revision();
         // Erase all can restore the original pixels at a different revision.
         let original = uses_original_pixels(&self.markup.doc);
-        let Some(b) = self.save_input(drawing, original, how) else {
+        let Some(b) = self.save_input(drawing, original) else {
             self.save_failed();
             return false;
         };
@@ -9794,6 +9820,60 @@ mod tests {
     }
 
     #[test]
+    fn an_automatic_black_box_can_go_straight_to_the_clipboard_owner() {
+        static SENT: Mutex<Option<(SaveInput, ClipTicket)>> = Mutex::new(None);
+        let e = editor_with_text(pattern(800, 600));
+        let mut s = e.state.borrow_mut();
+        s.copy_image = |b, ticket, done| {
+            assert!(SENT.lock().unwrap().replace((b, ticket)).is_none());
+            done(Ok(()));
+        };
+        s.auto_copy = true;
+        s.copy_hold = AUTO_COPY_HOLD;
+        redact_step(&mut s, redaction(20.0));
+        let expected = s.flattened().unwrap();
+        let before = s.renderer.copies().1;
+        let ticket = s.auto_ticket;
+        s.fire_held_copy(true);
+        poll_until_sent(&mut s);
+        s.row_copies.finish();
+        let (input, delivered) = SENT.lock().unwrap().take().unwrap();
+        assert_eq!(delivered, ticket);
+        assert_eq!(copy_pixels(input), expected);
+        assert!(s.read_answers(true));
+        assert_eq!(s.auto, AutoCopy::default());
+        assert_eq!(s.renderer.copies().1, before);
+    }
+
+    #[test]
+    fn saving_on_close_writes_the_edited_rows_without_reading_the_image_again() {
+        let dir = std::env::temp_dir().join(format!("snip-close-rows-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("held.png");
+        std::fs::write(&path, b"old file").unwrap();
+        let e = editor_with_text(pattern(800, 600));
+        let (expected, before) = {
+            let mut s = e.state.borrow_mut();
+            s.auto_copy = false;
+            s.file = Some(path.clone());
+            s.test_picker_cancelled = Some(false);
+            redact_step(&mut s, redaction(20.0));
+            let expected = s.flattened().unwrap();
+            s.ask_unsaved();
+            (expected, s.renderer.copies().1)
+        };
+        e.answer_question_for_tests(CloseChoice::Save);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let _ = std::fs::remove_dir(dir);
+        let s = e.state.borrow();
+        assert!(s.closed && !s.failed_save);
+        assert_eq!(s.test_picker_cancelled, Some(false));
+        assert_eq!(snip_output::encode::decode_png(&bytes).unwrap(), *expected);
+        assert_eq!(s.renderer.copies().1, before);
+    }
+
+    #[test]
     fn a_large_automatic_crop_is_assembled_off_the_window_thread() {
         static SENT: Mutex<Option<(SaveInput, ClipTicket, std::thread::ThreadId)>> =
             Mutex::new(None);
@@ -9949,6 +10029,31 @@ mod tests {
         );
         assert_eq!(*sent[0], *s.flattened().unwrap());
         assert_eq!(s.renderer.staging_textures(), 0);
+    }
+
+    #[test]
+    fn plain_manual_copy_uses_the_original_even_with_a_saved_picture() {
+        let e = auto_copying();
+        let mut s = e.state.borrow_mut();
+        let revision = s.markup.doc.revision();
+        let duplicate = Arc::new((*s.picture).clone());
+        s.shared_output.remember(revision, &duplicate);
+        for pending in [false, true] {
+            if pending {
+                s.saved_copy = Some((revision, SaveInput::Ready(Arc::clone(&duplicate))));
+            }
+            let Some(row_copy::Source::Ready(input)) = s.clipboard_picture(None) else {
+                panic!("expected the original picture");
+            };
+            assert!(s.saved_copy.is_none());
+            assert!(Arc::ptr_eq(&input, &s.picture));
+        }
+
+        let image = s.image.take();
+        assert!(s.copy_input(None).is_none());
+        s.image = image;
+        s.fail_flatten = true;
+        assert!(s.copy_input(None).is_none());
     }
 
     #[test]
@@ -14898,6 +15003,7 @@ mod tests {
                     if !std::mem::take(first) && !s.deferred {
                         return None;
                     }
+                    s.present_immediate_next = true;
                     s.paint_now().unwrap();
                     Some(if toast {
                         let t = s.toast_shown().unwrap();

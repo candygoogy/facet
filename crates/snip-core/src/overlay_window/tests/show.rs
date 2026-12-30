@@ -4897,6 +4897,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
     OVERLAY_HWND.set(overlay_hwnd);
     {
         let mut state = overlay.state.borrow_mut();
+        state.present_immediate = true;
         state.foreground = next_fg;
         state.owns_window = |_| {
             OWNS_COUNT.set(OWNS_COUNT.get() + 1);
@@ -8207,7 +8208,7 @@ fn p9_stalled_game_worker_closes_within_bound_unblocks_next_sessions_and_fences_
         (p.generation, p.reply.clone())
     };
     entered_rx
-        .recv_timeout(Duration::from_secs(60))
+        .recv_timeout(Duration::from_secs(5))
         .expect("worker 1 must enter stalled AttachThreadInput");
     {
         let mut st = overlay.state.borrow_mut();
@@ -8232,7 +8233,7 @@ fn p9_stalled_game_worker_closes_within_bound_unblocks_next_sessions_and_fences_
     // The reply first: frames settled before it would run the overlay's own 500 ms wait for
     // it on the real clock.
     let (desk_gen, desk_set) = posted_rx
-        .recv_timeout(Duration::from_secs(60))
+        .recv_timeout(Duration::from_secs(5))
         .expect("desktop capture must run on fresh worker while worker 1 stays stalled");
     assert!(desk_set);
     assert_eq!(helper.active_epoch(), 2);
@@ -8263,7 +8264,7 @@ fn p9_stalled_game_worker_closes_within_bound_unblocks_next_sessions_and_fences_
     overlay.set_full_screen_game(Some(Some(bounds)));
     show_grey_rectangle(&mut overlay, &layout, true, Activation::Focused);
     let (game3_gen, game3_set) = posted_rx
-        .recv_timeout(Duration::from_secs(60))
+        .recv_timeout(Duration::from_secs(5))
         .expect("next game session must not queue behind stalled worker 1");
     assert!(game3_set);
     overlay

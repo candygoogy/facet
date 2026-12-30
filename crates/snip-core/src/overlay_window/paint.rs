@@ -1013,6 +1013,13 @@ impl State {
                         picture_needs_commit = true;
                     } else {
                         let presenting = Instant::now();
+                        #[cfg(test)]
+                        if self.present_immediate {
+                            w.picture.present_immediate()?;
+                        } else {
+                            w.picture.present()?;
+                        }
+                        #[cfg(not(test))]
                         w.picture.present()?;
                         self.presenting = self.presenting.saturating_add(presenting.elapsed());
                     }
@@ -1111,6 +1118,8 @@ impl State {
                             w.presented_at.map(|at| now.saturating_duration_since(at)),
                             w.vblank.nominal_period(),
                         );
+                        #[cfg(test)]
+                        let immediate = immediate || self.present_immediate;
                         marks_immediate = immediate && !unveiling;
                         match &changed {
                             Changed::Whole => {

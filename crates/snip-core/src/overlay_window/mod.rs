@@ -2899,6 +2899,9 @@ struct State {
     /// Flushes DWM after `clear_marks()` presents a transparent frame
     /// ([`fade::dwm_flush_win32`]; tests replace it).
     dwm_flush: fn() -> bool,
+    /// Skips vblank waits during synthetic-clock / state-machine tests (`Target::present_immediate`).
+    #[cfg(test)]
+    present_immediate: bool,
     /// Opt-in policy for skipping `frame_drawn` on clean marks
     /// ([`paint::unveil_skip_enabled`]; tests replace it).
     unveil_skip: fn() -> bool,
@@ -3340,6 +3343,8 @@ impl Overlay {
             frame_drawn,
             clear_wait: fade::clear_wait_gpu,
             dwm_flush: fade::dwm_flush_win32,
+            #[cfg(test)]
+            present_immediate: false,
             unveil_skip: paint::unveil_skip_enabled,
             show_steps: None,
             focus_now,

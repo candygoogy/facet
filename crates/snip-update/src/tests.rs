@@ -7,7 +7,7 @@ use proptest::prelude::*;
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -80,10 +80,25 @@ impl Site {
         fs::write(&settings, "[general]\nonline = \"on\"").unwrap();
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
+        // Wait for shutdown between accepts, even if the client never connects.
+        // A wake-up connection can race a closed listener and wait for a TCP timeout.
+        listener.set_nonblocking(true).unwrap();
         let (done, stop) = mpsc::channel();
         let worker = thread::spawn(move || {
             for reply in replies {
-                let (mut socket, _) = listener.accept().unwrap();
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            match stop.recv_timeout(Duration::from_millis(2)) {
+                                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                _ => return,
+                            }
+                        }
+                        Err(e) => panic!("test server accept failed: {e}"),
+                    }
+                };
+                socket.set_nonblocking(false).unwrap();
                 socket
                     .set_read_timeout(Some(Duration::from_secs(3)))
                     .unwrap();
@@ -129,11 +144,15 @@ impl Site {
                     Response::Stall => {
                         let _ =
                             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{");
-                        let _ = stop.recv_timeout(Duration::from_secs(5));
+                        if stop.recv_timeout(Duration::from_secs(5)).is_ok() {
+                            return;
+                        }
                     }
                     Response::Pending(started) => {
                         started.send(()).unwrap();
-                        let _ = stop.recv_timeout(Duration::from_secs(5));
+                        if stop.recv_timeout(Duration::from_secs(5)).is_ok() {
+                            return;
+                        }
                     }
                 }
             }
@@ -163,12 +182,7 @@ impl Site {
 impl Drop for Site {
     fn drop(&mut self) {
         let _ = self.done.send(());
-        let result = self.worker.take().map(|worker| {
-            if !worker.is_finished() {
-                let _ = TcpStream::connect(("127.0.0.1", self.port));
-            }
-            worker.join()
-        });
+        let result = self.worker.take().map(thread::JoinHandle::join);
         let _ = fs::remove_dir_all(&self.dir);
         if !thread::panicking()
             && let Some(result) = result

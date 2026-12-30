@@ -25,7 +25,7 @@
     Leaves out `cargo xtask check`, for a build whose checks already ran (CI runs them as
     jobs of their own).
 .PARAMETER CiStage
-    CoreVideo and UI stage one group each. Notices writes THIRD-PARTY.txt, version.txt,
+    CoreVideo, UI and Update stage one group each. Notices writes THIRD-PARTY.txt, version.txt,
     root.txt and xtask.exe into target\ci-installer\notices. Package checks and packages
     all downloads from this CI run into target\ci-installer. Omit for local builds.
 .PARAMETER CargoLock
@@ -43,7 +43,7 @@ param(
 
     [string]$CargoLock = $env:SNIP_CARGO_LOCK,
     [switch]$SkipCheck,
-    [ValidateSet('CoreVideo', 'UI', 'Notices', 'Package')]
+    [ValidateSet('CoreVideo', 'UI', 'Update', 'Notices', 'Package')]
     [string]$CiStage
 )
 
@@ -52,7 +52,7 @@ $ErrorActionPreference = 'Stop'
 if ($CiStage -and -not $SkipCheck) {
     throw 'CI stages require -SkipCheck and separate workspace checks.'
 }
-$compileOnly = $CiStage -in @('CoreVideo', 'UI')
+$compileOnly = $CiStage -in @('CoreVideo', 'UI', 'Update')
 $skipIscc = $compileOnly -or ($CiStage -eq 'Notices')
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -453,14 +453,15 @@ try {
     }
 
     if ($compileOnly) {
-        if ($CiStage -eq 'CoreVideo') {
-            $invocations = $invocations[0,2]
-            $programs = @($programs | Where-Object { $_.Crate -ne 'snip-ui' })
+        # Select whole invocations so Cargo unifies exactly the same features as locally.
+        $index = switch ($CiStage) {
+            'CoreVideo' { 0 }
+            'UI'        { 1 }
+            'Update'    { 2 }
         }
-        else {
-            $invocations = ,$invocations[1]
-            $programs = @($programs | Where-Object { $_.Crate -eq 'snip-ui' })
-        }
+        $group = $invocations[$index]
+        $programs = @($programs | Where-Object { $_.Crate -in $group })
+        $invocations = ,$group
     }
 
     if ($CiStage -ne 'Package') {
@@ -475,7 +476,11 @@ try {
     foreach ($p in $programs) {
         $source = $exeDir
         if ($CiStage -eq 'Package') {
-            $groupName = if ($p.Crate -eq 'snip-ui') { 'UI' } else { 'CoreVideo' }
+            $groupName = switch ($p.Crate) {
+                'snip-ui'     { 'UI' }
+                'snip-update' { 'Update' }
+                default       { 'CoreVideo' }
+            }
             $source = Join-Path $env:RUNNER_TEMP "programs\$groupName"
         }
         Copy-Item -LiteralPath (Join-Path $source $p.Exe) -Destination $filesDir

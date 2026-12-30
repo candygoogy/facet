@@ -2027,6 +2027,10 @@ mod tests {
             r"\\?\GLOBALROOT\Device\Null.png",
             "a\0.png",
         ] {
+            assert!(
+                is_device_or_reserved_path(Path::new(bad)),
+                "{bad} must be rejected before opening"
+            );
             let started = std::time::Instant::now();
             assert_eq!(
                 open_picture(Path::new(bad)),
@@ -2315,6 +2319,12 @@ mod tests {
             "2 MiB zero blob after FF D8 took {:?}",
             started.elapsed()
         );
+
+        // Also check the byte limit directly, independent of how fast this PC scans.
+        blob.resize(MAX_JPEG_HEADER_SCAN as usize + 65_536, 0);
+        let mut cursor = std::io::Cursor::new(blob.as_slice());
+        assert_eq!(inspect_jpeg(&mut cursor), Err(OpenError::Broken));
+        assert!(cursor.position() <= MAX_JPEG_HEADER_SCAN + 2);
     }
 
     #[test]

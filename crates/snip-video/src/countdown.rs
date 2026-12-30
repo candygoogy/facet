@@ -508,6 +508,7 @@ mod tests {
     #[test]
     fn every_digit_and_the_ending_are_painted_frame_by_frame() {
         let (_renderer, mut c) = hidden_countdown(true);
+        c.layer.present_immediate = true;
         let t0 = Instant::now();
         c.start(t0);
         let mut painted = Vec::new();
@@ -560,6 +561,7 @@ mod tests {
     #[test]
     fn the_loop_keeps_framing_the_count_between_its_seconds() {
         let (_renderer, mut c) = hidden_countdown(true);
+        c.layer.present_immediate = true;
         let t0 = Instant::now();
         c.start(t0);
         let at = |ms: u64| t0 + Duration::from_millis(ms);

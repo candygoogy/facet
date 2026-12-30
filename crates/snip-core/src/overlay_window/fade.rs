@@ -915,7 +915,19 @@ impl State {
                 continue;
             };
             p.clear([0, 0, 0, 0]);
-            if p.finish().is_err() || w.marks.target.present().is_err() {
+            if p.finish().is_err() {
+                w.marks_clean = false;
+                continue;
+            }
+            #[cfg(test)]
+            let present_result = if self.present_immediate {
+                w.marks.target.present_immediate()
+            } else {
+                w.marks.target.present()
+            };
+            #[cfg(not(test))]
+            let present_result = w.marks.target.present();
+            if present_result.is_err() {
                 w.marks_clean = false;
                 continue;
             }

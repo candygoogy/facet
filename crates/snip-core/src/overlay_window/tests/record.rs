@@ -674,6 +674,7 @@ fn standard_mode_window_record_bar_target_matches_unclipped_bounds() {
 #[test]
 fn switch_video_preserves_hover_cancels_scan_hides_and_restores_ink_and_clears_orphan() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    overlay.state.borrow_mut().present_immediate = true;
     overlay.set_video(true, false);
     overlay.set_unified_overlay(false);
     overlay.set_text(true, TextSink::new(|_| {}));

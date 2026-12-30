@@ -79,6 +79,9 @@ pub struct Layer {
     /// How many times it has painted, for tests.
     #[cfg(test)]
     pub(crate) paints: u32,
+    /// Skips vblank waits during synthetic-clock tests (`Target::present_immediate`).
+    #[cfg(test)]
+    pub(crate) present_immediate: bool,
 }
 
 impl Layer {
@@ -104,6 +107,8 @@ impl Layer {
             show_window: transient::show,
             #[cfg(test)]
             paints: 0,
+            #[cfg(test)]
+            present_immediate: false,
         })
     }
 
@@ -172,6 +177,15 @@ impl Layer {
             f(&mut p);
             p.finish()
         });
+        #[cfg(test)]
+        let presented = painted.and_then(|()| {
+            if self.present_immediate {
+                target.present_immediate()
+            } else {
+                target.present()
+            }
+        });
+        #[cfg(not(test))]
         let presented = painted.and_then(|()| target.present());
         if presented.is_err() {
             // Useless from now on: the owner makes a new one.
@@ -204,8 +218,12 @@ impl Layer {
             f(&mut p);
             p.finish()
         });
+        #[cfg(test)]
+        let immediate = (visible && ready) || self.present_immediate;
+        #[cfg(not(test))]
+        let immediate = visible && ready;
         let presented = painted.and_then(|()| {
-            if visible && ready {
+            if immediate {
                 target.present_immediate()
             } else {
                 target.present()

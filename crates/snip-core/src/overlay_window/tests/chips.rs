@@ -458,8 +458,12 @@ fn scan_text_s_highlights_and_qr_chips_fade_in_and_out_as_tooltips() {
     // They appear when the scan is done and go when Scan text turns off, each
     // with a tooltip's fade (167 ms); at once with Windows' "Animation effects" off.
     for animations in [true, false] {
-        let mut overlay =
-            overlay_with_text_animated(Mode::Rectangle, &[at(200, 200), at(800, 600)], animations);
+        let mut overlay = overlay_with_text_animated(
+            Mode::Rectangle,
+            &[at(200, 200), at(800, 600)],
+            animations,
+            true,
+        );
         let job = scan(&mut overlay);
         overlay.text_done(snip_ocr::Done {
             token: job.token,
