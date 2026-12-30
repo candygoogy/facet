@@ -1,0 +1,335 @@
+//! Private copies for Share and read-only access for the player. Only the completed
+//! snapshot ever leaves this module. Work here belongs on a worker thread.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Storage::FileSystem::{
+    FILE_SHARE_READ, FILE_TYPE_DISK, GetDriveTypeW, GetFileType, SECURITY_ANONYMOUS,
+};
+use windows::Win32::System::WindowsProgramming::{
+    DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE,
+};
+use windows::core::PCWSTR;
+
+use crate::open_with::{Media, media};
+
+fn drive(path: &Path) -> Option<u8> {
+    let mut parts = path.components();
+    let Component::Prefix(prefix) = parts.next()? else {
+        return None;
+    };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
+        return None;
+    };
+    if parts.next()? != Component::RootDir || path.file_name().is_none() {
+        return None;
+    }
+    for component in parts {
+        let Component::Normal(name) = component else {
+            return None;
+        };
+        let name = name.to_str()?;
+        if name.ends_with([' ', '.']) || name.chars().any(|c| c < ' ' || r#"<>:"/\|?*"#.contains(c))
+        {
+            return None;
+        }
+        let base = name.split('.').next()?.trim_end().to_ascii_uppercase();
+        if matches!(
+            base.as_str(),
+            "CON" | "NUL" | "PRN" | "AUX" | "CONIN$" | "CONOUT$"
+        ) || base
+            .strip_prefix("COM")
+            .or_else(|| base.strip_prefix("LPT"))
+            .is_some_and(|s| matches!(s, "¹" | "²" | "³") || matches!(s.as_bytes(), [b'1'..=b'9']))
+        {
+            return None;
+        }
+    }
+    Some(letter)
+}
+
+/// Explorer opens local files only. Don't treat an arbitrary command line,
+/// network path, mapped network drive or device name as a user's document.
+pub fn local_document(path: &Path) -> bool {
+    drive(path).is_some_and(|letter| {
+        let root = [letter as u16, b':' as u16, b'\\' as u16, 0];
+        // SAFETY: root is a NUL-terminated drive root, live for the call.
+        matches!(
+            unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) },
+            DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_CDROM | DRIVE_RAMDISK
+        )
+    })
+}
+
+/// Held by the external clip window and its export jobs. Even an alias of
+/// this file cannot be overwritten, remuxed, renamed or deleted while open.
+pub struct ExternalClip(File);
+
+impl ExternalClip {
+    /// On the helper's worker. Validate again even when Core supplied the path.
+    pub fn open(path: &Path) -> Result<Self, &'static str> {
+        if media(path) != Some(Media::Clip) || !local_document(path) {
+            return Err("Choose an MP4 on this PC and check the drive is connected");
+        }
+        let mut file = read_only(path).map_err(|e| match e.raw_os_error() {
+            Some(32 | 33) => "Another app is using the video. Close it and try again",
+            Some(2 | 3 | 21 | 1167) => "Can’t find the video. Check the drive is connected",
+            _ => "Couldn’t open the video. Check you have permission to read it",
+        })?;
+        validate(&mut file).map_err(|e| match e.kind() {
+            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
+                "This video is damaged or hasn’t finished saving"
+            }
+            _ => "Can’t read the video. Check the drive is connected",
+        })?;
+        Ok(Self(file))
+    }
+
+    /// The player can distinguish a device loss from a codec error.
+    pub fn playback_error(&self) -> &'static str {
+        if self.0.metadata().is_err() {
+            "Can’t read the video. Check the drive is connected"
+        } else {
+            "Windows can’t play this video. Try another MP4"
+        }
+    }
+}
+
+// Read box headers only, including 64-bit lengths. Check for the movie
+// metadata and media data in either order. The player checks the codecs.
+fn validate(input: &mut File) -> io::Result<u64> {
+    let size = input.metadata()?.len();
+    let mut at = 0u64;
+    let mut movie = false;
+    let mut data = false;
+    for _ in 0..100_000 {
+        if at == size {
+            break;
+        }
+        input.seek(SeekFrom::Start(at))?;
+        let mut length = [0; 4];
+        let mut kind = [0; 4];
+        input.read_exact(&mut length)?;
+        input.read_exact(&mut kind)?;
+        if at == 0 && kind != *b"ftyp" {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let (len, header) = match u32::from_be_bytes(length) {
+            0 => (size - at, 8),
+            1 => {
+                let mut wide = [0; 8];
+                input.read_exact(&mut wide)?;
+                (u64::from_be_bytes(wide), 16)
+            }
+            n => (u64::from(n), 8),
+        };
+        if len < header || len > size - at {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        movie |= kind == *b"moov" && len > header;
+        data |= kind == *b"mdat" && len > header;
+        at += len;
+    }
+    if at != size || !movie || !data {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    input.rewind()?;
+    Ok(size)
+}
+
+/// A file in Facet's existing temporary recordings folder. A cancelled
+/// preparation deletes its file. After delivery the ordinary sweep owns it.
+pub struct Snapshot {
+    path: PathBuf,
+    reader: Option<File>,
+    delivered: bool,
+}
+
+impl Snapshot {
+    /// A new PNG. The caller supplies only the flattened save result.
+    pub fn picture(folder: &Path, png: &[u8]) -> io::Result<Self> {
+        if !png.starts_with(b"\x89PNG\r\n\x1a\n") || !png.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82") {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Self::write(folder, "Screenshot", "png", |out| out.write_all(png))
+    }
+
+    /// Take a stable copy after successful finalisation. Holding the source
+    /// read-only denies concurrent writes and renames for the entire copy.
+    pub fn clip(folder: &Path, source: &Path, cancelled: &dyn Fn() -> bool) -> io::Result<Self> {
+        if media(source) != Some(Media::Clip) || !local_document(source) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut input = read_only(source)?;
+        let size = validate(&mut input)?;
+        Self::write(folder, "Recording", "mp4", |out| {
+            let mut buffer = vec![0; 256 * 1024];
+            let mut left = size;
+            while left != 0 {
+                if cancelled() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let n = left.min(buffer.len() as u64) as usize;
+                input.read_exact(&mut buffer[..n])?;
+                out.write_all(&buffer[..n])?;
+                left -= n as u64;
+            }
+            Ok(())
+        })
+    }
+
+    fn write(
+        folder: &Path,
+        stem: &str,
+        extension: &str,
+        write: impl FnOnce(&mut File) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        std::fs::create_dir_all(folder)?;
+        for _ in 0..128 {
+            let number = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = folder.join(format!(
+                "{stem} {}-{number}.{extension}",
+                std::process::id()
+            ));
+            let output = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .share_mode(0)
+                .open(&path);
+            let mut out = match output {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            };
+            let mut copy = Self {
+                path,
+                reader: None,
+                delivered: false,
+            };
+            let result = write(&mut out).and_then(|()| out.sync_all());
+            drop(out);
+            result?;
+            copy.reader = Some(read_only(&copy.path)?);
+            return Ok(copy);
+        }
+        Err(io::ErrorKind::AlreadyExists.into())
+    }
+
+    /// Only available after the writer closed and the read lock was acquired.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The receiver may still need the path after our window or process
+    /// closes. Keep it until the existing age and open-handle checks pass.
+    pub fn delivered(&mut self) {
+        self.delivered = true;
+    }
+}
+
+fn read_only(path: &Path) -> io::Result<File> {
+    let file = File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .security_qos_flags(SECURITY_ANONYMOUS.0)
+        .open(path)?;
+    // SAFETY: file owns the handle throughout the type query.
+    if unsafe { GetFileType(HANDLE(file.as_raw_handle())) } != FILE_TYPE_DISK {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        if !self.delivered {
+            drop(self.reader.take());
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_drive_paths_and_plain_files() {
+        for name in [
+            r"\\example\files\a.mp4",
+            r"\\?\UNC\example\files\a.png",
+            r"C:a.png",
+            r"D:\a\..\b.jpg",
+            r"D:\a.png:stream.mp4",
+            r"D:\NUL.mp4",
+            r"\\.\pipe\x.png",
+            r"\\?\D:\COM¹.mp4",
+            r"D:\x\LPT2 .png",
+            r"D:\a\foo. \x.jpg",
+        ] {
+            assert_eq!(drive(Path::new(name)), None);
+        }
+        for name in [r"D:\folder\cat 🐈.jpg", r"\\?\D:\folder\ö.mp4"] {
+            assert_eq!(drive(Path::new(name)), Some(b'D'));
+        }
+    }
+
+    #[test]
+    fn failed_and_cancelled_writes_go_and_delivery_leaves_a_locked_file() -> io::Result<()> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("transfer-{}", std::process::id()));
+        assert!(
+            Snapshot::write(&dir, "Test", "png", |out| {
+                out.write_all(b"partial")?;
+                Err(io::ErrorKind::WriteZero.into())
+            })
+            .is_err()
+        );
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 0);
+        let dir = dir.canonicalize()?;
+        let source = dir.join("测试 1.mp4");
+        let clip = b"\0\0\0\x10ftypisom1234\0\0\0\x0cmoov1234\0\0\0\x0cmdat5678";
+        for end in 0..clip.len() {
+            std::fs::write(&source, &clip[..end])?;
+            assert!(Snapshot::clip(&dir, &source, &|| false).is_err());
+            assert!(ExternalClip::open(&source).is_err());
+        }
+        std::fs::write(&source, clip)?;
+        let writer = File::options().write(true).open(&source)?;
+        assert!(Snapshot::clip(&dir, &source, &|| false).is_err());
+        assert!(matches!(ExternalClip::open(&source), Err(line) if line.contains("Another app")));
+        drop(writer);
+        let lock = ExternalClip::open(&source).map_err(io::Error::other)?;
+        assert!(File::options().write(true).open(&source).is_err());
+        assert!(std::fs::rename(&source, dir.join("other.mp4")).is_err());
+        assert!(std::fs::remove_file(&source).is_err());
+        assert!(lock.playback_error().contains("Windows"));
+        assert_eq!(std::fs::read(&source)?, clip);
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 1);
+        drop(lock);
+        assert!(Snapshot::clip(&dir, &source, &|| true).is_err());
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 1);
+        let copy = Snapshot::clip(&dir, &source, &|| false)?;
+        let first = copy.path().to_owned();
+        assert_eq!(std::fs::read(&first)?, std::fs::read(&source)?);
+        assert!(File::options().write(true).open(&first).is_err());
+        drop(copy);
+        assert!(!first.exists());
+        let mut copy = Snapshot::clip(&dir, &source, &|| false)?;
+        let path = copy.path().to_owned();
+        copy.delivered();
+        drop(copy);
+        assert!(path.exists());
+        std::fs::remove_file(path)?;
+        std::fs::remove_file(source)?;
+        std::fs::remove_dir(dir)
+    }
+}

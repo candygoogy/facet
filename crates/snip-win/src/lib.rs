@@ -69,6 +69,7 @@ mod mica;
 mod mouse_trail;
 pub mod notification;
 pub mod on_top;
+pub mod open_with;
 #[cfg(feature = "test-hooks")]
 pub mod overlay_probe;
 mod pixels;
@@ -84,6 +85,7 @@ mod sound;
 mod system;
 #[cfg(feature = "test-hooks")]
 pub mod test_copy;
+pub mod transfer_file;
 mod tray;
 mod wheel_sink;
 pub mod windows_records;
