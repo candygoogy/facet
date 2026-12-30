@@ -424,6 +424,28 @@ fn leaves_gaps(bounds: Rect, parts: &[Part<'_>]) -> bool {
     covered != area(bounds)
 }
 
+/// One band from a packed mapping. The bottom-up block still needs the rows
+/// in reverse order. The regular bitmap can copy the rest of the band in
+/// one go once a non-black row has settled the check.
+fn copy_packed_band(dst: &mut [MaybeUninit<u8>], src: &[u8], row: usize, bottom_up: bool) -> bool {
+    if bottom_up {
+        for (to, from) in dst.chunks_exact_mut(row).zip(src.rchunks_exact(row)) {
+            copy_opaque_row::<false>(to, from);
+        }
+        return false;
+    }
+    for (i, from) in src.chunks_exact(row).enumerate() {
+        let end = (i + 1) * row;
+        if copy_opaque_row::<true>(&mut dst[i * row..end], from) & 0x00ff_ffff != 0 {
+            if end < src.len() {
+                copy_opaque_row::<false>(&mut dst[end..], &src[end..]);
+            }
+            return true;
+        }
+    }
+    false
+}
+
 /// Writes rows `ys` of the picture of `bounds` (counted from its top) from `parts` into
 /// `out`, which holds the whole picture, opaque as [`paste`] makes them; `bottom_up` as a
 /// DIB has them. With `gaps`, what no part covers is written as zero. Rows are written in
@@ -431,7 +453,8 @@ fn leaves_gaps(bounds: Rect, parts: &[Part<'_>]) -> bool {
 /// (top-down), returns whether any copied pixel was non-black.
 ///
 /// # Safety
-/// `out` holds `4 * w * h` writable bytes, and no one else uses these rows meanwhile.
+/// `out` holds `4 * w * h` writable bytes. The rows `ys` are within `0..h`
+/// and no one else reads or writes those rows meanwhile.
 unsafe fn write_rows(
     bounds: Rect,
     parts: &[Part<'_>],
@@ -442,6 +465,18 @@ unsafe fn write_rows(
 ) -> bool {
     let (w, h) = (bounds.width() as usize, bounds.height() as usize);
     let row = w * 4;
+    if let &[(part, data, pitch)] = parts
+        && part == bounds
+        && row != 0
+        && pitch == row
+        && let Some(src) = data.get(ys.start * row..ys.end * row)
+    {
+        let at = if bottom_up { h - ys.end } else { ys.start } * row;
+        // SAFETY: this task owns all the contiguous rows in this band, in either
+        // order. Both ranges cover exactly ys.len() * row bytes in the image.
+        let dst = unsafe { std::slice::from_raw_parts_mut(out.0.add(at).cast(), src.len()) };
+        return copy_packed_band(dst, src, row, bottom_up);
+    }
     let mut lit = false;
     let mut one = |y: usize| {
         let at = if bottom_up { h - 1 - y } else { y } * row;
@@ -971,11 +1006,22 @@ unsafe fn is_all_black_sse2(bgra: &[u8]) -> bool {
     is_all_black_scalar(&bgra[chunks * 32..])
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Calls and bytes checked for black on this thread.
+    static ROW_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// Copies `src` (a slice of 4-byte BGRA pixels) into uninitialised `dst` (same length),
 /// forcing alpha to `0xFF` and, with `CHECK`, returning the OR of all source pixels.
 #[inline]
 fn copy_opaque_row<const CHECK: bool>(dst: &mut [MaybeUninit<u8>], src: &[u8]) -> u32 {
     assert_eq!(dst.len(), src.len());
+    #[cfg(test)]
+    ROW_WORK.with(|work| {
+        let (calls, bytes) = work.get();
+        work.set((calls + 1, bytes + if CHECK { src.len() } else { 0 }));
+    });
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
@@ -1106,8 +1152,14 @@ fn paste_direct(
     let row = w * 4;
     let total = row.saturating_mul(h);
     let mut bgra: Vec<u8> = Vec::with_capacity(total);
-    const ALPHA: u32 = 0xff00_0000;
-    let mut colour = 0u32;
+    let mut lit = false;
+    let mut copy = |dst: &mut [MaybeUninit<u8>], src: &[u8]| {
+        if lit {
+            copy_opaque_row::<false>(dst, src);
+        } else {
+            lit = copy_opaque_row::<true>(dst, src) & 0x00ff_ffff != 0;
+        }
+    };
     let mut written = 0usize;
     let mut stopped = false;
     if row > 0 && pitch >= row {
@@ -1122,7 +1174,7 @@ fn paste_direct(
             let band = BAND.min(h - y);
             if contiguous {
                 let (from, to) = (y * row, (y + band) * row);
-                colour |= copy_opaque_row::<true>(&mut spare[from..to], &pixels[from..to]);
+                copy(&mut spare[from..to], &pixels[from..to]);
                 written = to;
             } else {
                 for i in y..y + band {
@@ -1132,7 +1184,7 @@ fn paste_direct(
                     let Some(dst) = spare.get_mut(written..written + row) else {
                         break 'bands;
                     };
-                    colour |= copy_opaque_row::<true>(dst, src);
+                    copy(dst, src);
                     written += row;
                 }
             }
@@ -1148,7 +1200,7 @@ fn paste_direct(
     if bgra.len() < total {
         bgra.resize(total, 0);
     }
-    Some((Bitmap { size, bgra }, colour & !ALPHA != 0))
+    Some((Bitmap { size, bgra }, lit))
 }
 
 /// Copies `pixels`, BGRA rows covering `part` and `pitch` bytes apart, into `out`, which
@@ -1373,6 +1425,85 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_packed_band_copies_all_rows_after_the_first_colour_in_one_go() {
+        let bounds = rect(-17, -100, 19, 40);
+        let row = bounds.width() as usize * 4;
+        let ys = BAND..2 * BAND;
+        let mut pixels = vec![0; byte_len(bounds)];
+        for px in pixels.chunks_exact_mut(4) {
+            px[3] = 77;
+        }
+        for colour in [None, Some(ys.end - 1), Some(ys.start + 3), Some(ys.start)] {
+            if let Some(y) = colour {
+                pixels[(y + 1) * row - 2] = 1;
+            }
+            let parts = [(bounds, pixels.as_slice(), row)];
+            for bottom_up in [true, false] {
+                let mut out = vec![84; pixels.len()];
+                let mut expected = out.clone();
+                for y in ys.clone() {
+                    let at = if bottom_up {
+                        bounds.height() as usize - 1 - y
+                    } else {
+                        y
+                    } * row;
+                    expected[at..at + row].copy_from_slice(&pixels[y * row..(y + 1) * row]);
+                    for px in expected[at..at + row].chunks_exact_mut(4) {
+                        px[3] = 255;
+                    }
+                }
+                ROW_WORK.set((0, 0));
+                // SAFETY: out holds the whole image. Only this call accesses these rows.
+                let lit = unsafe {
+                    write_rows(
+                        bounds,
+                        &parts,
+                        Rows(out.as_mut_ptr()),
+                        ys.clone(),
+                        bottom_up,
+                        false,
+                    )
+                };
+                assert_eq!(out, expected);
+                assert_eq!(lit, colour.is_some() && !bottom_up);
+                let checked = if bottom_up {
+                    0
+                } else {
+                    colour.map_or(ys.len(), |y| y + 1 - ys.start)
+                };
+                let calls = if bottom_up {
+                    ys.len()
+                } else {
+                    (checked + 1).min(ys.len())
+                };
+                assert_eq!(ROW_WORK.get(), (calls, checked * row));
+            }
+        }
+    }
+
+    #[test]
+    fn a_synchronous_copy_stops_checking_once_a_band_is_lit() {
+        let bounds = rect(2, 4, 321, 4 + 3 * BAND as i32);
+        for pad in [0, 13] {
+            let (src, pitch) = frame(bounds, pad);
+            let mut reference = Bitmap::new(bounds.size());
+            assert_eq!(
+                paste(&mut reference, bounds, bounds, &src, pitch, &never),
+                Some(true)
+            );
+            ROW_WORK.set((0, 0));
+            let (image, lit) = paste_direct(bounds, &src, pitch, &never).unwrap();
+            assert!(lit);
+            assert_eq!(image, reference);
+            let row = bounds.width() as usize * 4;
+            let bands = bounds.height() as usize / BAND;
+            let (calls, checked) = ROW_WORK.get();
+            assert_eq!(calls, if pad == 0 { bands } else { bands * BAND });
+            assert_eq!(checked, if pad == 0 { row * BAND } else { row });
         }
     }
 
