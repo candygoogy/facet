@@ -66,8 +66,7 @@ pub fn place_preview(
     let gap = snip_geometry::dip_to_px(8., layout.scale_percent);
     let clip = matches!(note, PreviewNote::ClipSaved { .. });
     let mut rect;
-    let at;
-    if clip {
+    let at = if clip {
         let [open, copy, ..] = &mut buttons[..] else {
             return;
         };
@@ -79,14 +78,14 @@ pub fn place_preview(
         copy.rect.right = rect.left - gap;
         open.rect.right = (open.rect.left + copy.rect.right - gap) / 2;
         copy.rect.left = open.rect.right + gap;
-        at = 2;
+        2
     } else {
         let [open] = &mut buttons[..] else { return };
         rect = open.rect;
         open.rect.right = (rect.left + rect.right - gap) / 2;
         rect.left = open.rect.right + gap;
-        at = 1;
-    }
+        1
+    };
     buttons.insert(
         at,
         PreviewButton {
