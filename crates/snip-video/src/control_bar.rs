@@ -72,7 +72,7 @@ const WIDEST_MS: u64 = 36_000_000;
 const TIP_REACH_DIP: f32 = 16.0;
 /// Duration of the brief in-place opacity cross-fade (`0.0 -> 1.0`) when a pre-warmed
 /// counting record bar takes over from the overlay's morphed toolbar pill.
-const MORPH_HANDOVER_MS: f32 = 36.0;
+const MORPH_HANDOVER_MS: f32 = snip_geometry::design::motion::RECORD_HANDOVER_MS as f32;
 
 /// Pending morph-aligned reveal: pre-warms the hidden window at `alpha = 0.0` (click-through)
 /// and paints once onto the visible flip-model swap chain so DWM already holds the rendered

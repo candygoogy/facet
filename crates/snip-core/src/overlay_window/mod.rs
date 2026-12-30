@@ -939,9 +939,9 @@ struct Mods {
 const CLASS: PCWSTR = w!("snip-overlay");
 // The entrance and exit timings are Snipping Tool's, measured at 240 Hz on 2026-11-22.
 /// How long the dim takes to rise ([`snipping_dim`]).
-const DIM_TIME: Duration = Duration::from_millis(341);
+const DIM_TIME: Duration = Duration::from_millis(snip_geometry::design::motion::DIM_IN_MS);
 /// How long the dim takes to fade out when the overlay closes ([`snipping_dim`]).
-const EXIT_TIME: Duration = Duration::from_millis(350);
+const EXIT_TIME: Duration = Duration::from_millis(snip_geometry::design::motion::DIM_OUT_MS);
 /// How long the dim fades out when the colour picker opens, and back in when it closes.
 const PICKER_DIM_TIME: Duration = Duration::from_millis(snip_geometry::design::motion::FAST_MS);
 /// Compositor-frame slack after [`PICKER_DIM_TIME`] before clearing the colour picker's

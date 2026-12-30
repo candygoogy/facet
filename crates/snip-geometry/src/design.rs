@@ -139,6 +139,30 @@ pub mod motion {
     /// Fluent's "fast": a command menu (the tray, New's options, "…") opening, any menu
     /// closing, a switch's knob, keycaps dimming, a fold.
     pub const FAST_MS: u64 = 167;
+    /// Popup travel and the single step of newly drawn selection dashes.
+    pub const POPUP_MS: u64 = 367;
+    /// Travel of a popup on Windows' TAS_SHOWPOPUP curve.
+    pub const POPUP: [f32; 4] = [0.1, 0.9, 0.2, 1.0];
+    /// A flyout aims half a slide past its resting place to land on whole pixels.
+    pub const FLYOUT_LAND_DIP: f32 = 4.0;
+    /// The capture dim follows Snipping Tool's measured entrance and exit.
+    pub const DIM_IN_MS: u64 = 341;
+    /// Slightly longer than the entrance.
+    pub const DIM_OUT_MS: u64 = 350;
+    /// The recording handoff keeps the morph, delayed reveal and handover in sync.
+    pub const RECORD_MORPH_MS: u64 = 220;
+    /// Delay before the recorder reveals its bar, allowing for the message in flight.
+    pub const RECORD_REVEAL_MS: u32 = 195;
+    /// Cross-fade to the live bar as the morph lands.
+    pub const RECORD_HANDOVER_MS: u64 = 36;
+    /// Measured Text extractor glow, also used by Scan text.
+    pub const GLOW_TURN_DEG_PER_MS: f32 = 0.231;
+    /// How long the glow fades over the result.
+    pub const GLOW_FADE_MS: u64 = 150;
+    /// When the glow reaches its widest stroke.
+    pub const GLOW_WIDEST_MS: u64 = 97;
+    /// When the stroke settles.
+    pub const GLOW_SETTLED_MS: u64 = 290;
     /// A list revealed from its chosen row outwards, as the overlay's mode menu.
     pub const LIST_MS: u64 = 204;
     /// Fluent's "normal": something that moves or changes size (a field growing to its
