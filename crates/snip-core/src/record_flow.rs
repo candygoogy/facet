@@ -24,7 +24,9 @@ use snip_settings::{AfterStop, Settings};
 use tracing::{error, info, warn};
 
 use crate::app::App;
-use crate::video_helper::{VideoChild, VideoLauncher, ask_running_helper, send_to_helper};
+use crate::video_helper::{
+    VideoChild, VideoLauncher, VideoRequests, ask_running_helper, send_to_helper,
+};
 
 /// The launcher, shared with the worker thread that starts the helper ahead of a job.
 type SharedLauncher = Arc<dyn Fn(&[&str]) -> Result<VideoChild, snip_win::WinError> + Send + Sync>;
@@ -288,7 +290,8 @@ pub(crate) struct Recorder {
     helper_folders: Vec<String>,
     sink: Arc<dyn Fn(VideoEvent) + Send + Sync>,
     child: Option<VideoChild>,
-    /// The number of the last child started (a late exit of an earlier one is ignored).
+    requests: VideoRequests,
+    /// The last launch. A helper it forwarded to answers that same launch's requests.
     serial: u64,
     phase: Phase,
     /// The zone of the recording under way or last made, in virtual-desktop pixels.
@@ -377,6 +380,7 @@ impl Recorder {
             helper_folders,
             sink,
             child: None,
+            requests: VideoRequests::default(),
             serial: 0,
             phase: Phase::Idle,
             area: None,
@@ -487,24 +491,31 @@ impl Recorder {
     /// even the Core that started it. The helper keeps its instance until
     /// those have finished. Do not wake an idle helper to ask about them.
     pub(crate) fn blocks_update(&mut self, helper_gone: impl FnOnce() -> bool) -> bool {
+        self.retry_watch();
         if self.unsure && !self.asked && !self.active() {
             self.ask();
         }
         self.may_record() || self.launching.is_some() || self.child.is_some() || !helper_gone()
     }
 
+    fn retry_watch(&mut self) {
+        if let Some(child) = &mut self.child {
+            child.retry_watch();
+        }
+    }
+
     /// Starts `facet-video.exe <command>` on this thread and watches its exit as the
     /// current child.
     fn launch(&mut self, command: &[&str]) -> Result<(), snip_win::WinError> {
         let child = (self.launcher)(&self.helper_args(command))?;
-        self.watch_new_child(child);
+        self.serial += 1;
+        self.watch_child(child);
         Ok(())
     }
 
-    /// Give a launched or adopted child its own number. A helper started ahead
-    /// already has one when `on_launched` runs.
-    fn watch_new_child(&mut self, mut child: VideoChild) {
-        self.serial += 1;
+    /// A launch takes a number once, even if its process forwards and exits.
+    /// The helper we then adopt may still owe us the answer to Start.
+    fn watch_child(&mut self, mut child: VideoChild) {
         let (sink, serial) = (Arc::clone(&self.sink), self.serial);
         child.watch(move |code| {
             sink(VideoEvent::Exited {
@@ -516,11 +527,12 @@ impl Recorder {
         self.adopt_wanted = false;
     }
 
-    /// The helper given the job ended (with `code`) before reporting any state for it: a
-    /// new one is started and given the same job, once. False when that is not done (the
-    /// job was resent already or reported, or no helper starts): the recording then ends
-    /// as before.
-    fn resend(&mut self, code: u32) -> bool {
+    /// The helper has really exited, as seen by its watcher or the Start sender.
+    /// Cancel its pending requests before a replacement can open the same pipe.
+    /// Only a still unreported Start gets another try, once.
+    fn retry_after_exit(&mut self, code: u32) -> bool {
+        self.requests.retire();
+        self.clip_names = ClipNames::default();
         if self.resent || self.phase != Phase::Starting {
             return false;
         }
@@ -564,7 +576,8 @@ impl Recorder {
             } else if tried && self.ahead_with_clip && !self.active() {
                 // Ordered after OpenClip, including while its launch is pending.
                 // A helper too old for this hint need not reply.
-                send_to_helper(&self.core_pipe, VideoRequest::CancelExpect, |_, _| {});
+                self.requests
+                    .send(&self.core_pipe, VideoRequest::CancelExpect, |_, _| {});
             }
             return;
         }
@@ -572,6 +585,7 @@ impl Recorder {
             return;
         }
         self.ahead_tried = true;
+        self.retry_watch();
         if self.active() || self.child.is_some() || self.launching.is_some() {
             return;
         }
@@ -662,10 +676,8 @@ impl Recorder {
         let launch_ms = asked.as_ref().map(|p| p.since.elapsed().as_millis() as u64);
         let taken = asked.is_some_and(|p| p.wake.is_none());
         match result {
-            Ok(mut c) => {
-                let sink = Arc::clone(&self.sink);
-                c.watch(move |code| sink(VideoEvent::Exited { child, code }));
-                self.child = Some(c);
+            Ok(c) => {
+                self.watch_child(c);
                 if !taken {
                     self.ahead = Some(Instant::now());
                 }
@@ -835,6 +847,7 @@ impl Recorder {
     /// Also without a child of this Core's: a Core restarted after its own crash reaches
     /// the helper that kept recording through its pipe.
     pub(crate) fn send(&mut self, r: VideoRequest) {
+        self.retry_watch();
         if matches!(
             r,
             VideoRequest::Stop | VideoRequest::Discard | VideoRequest::Finish
@@ -846,15 +859,16 @@ impl Recorder {
         let start = matches!(r, VideoRequest::Start { .. }).then_some(self.recording_number);
         let clip = matches!(r, VideoRequest::OpenClip { .. });
         let (sink, child) = (Arc::clone(&self.sink), self.serial);
-        send_to_helper(&self.core_pipe, r, move |reply, server| {
-            sink(VideoEvent::Reply {
-                child,
-                start,
-                clip,
-                reply,
-                server,
+        self.requests
+            .send(&self.core_pipe, r, move |reply, server| {
+                sink(VideoEvent::Reply {
+                    child,
+                    start,
+                    clip,
+                    reply,
+                    server,
+                });
             });
-        });
     }
 
     /// The folder arguments, then `command`.
@@ -1088,14 +1102,18 @@ impl Recorder {
         }
         self.server = None;
         self.adopt_wanted = false;
-        if self.resend(code) {
+        if self.retry_after_exit(code) {
             return Vec::new();
         }
         if !self.active() {
             info!(code, "record: facet-video.exe ended");
             return Vec::new();
         }
-        self.give_back_name();
+        // No prepare worker of this helper can reach the file any more.
+        if let Some(path) = self.taken.take() {
+            let_go_of_clip(&path);
+        }
+        self.settle_note();
         if code == DLL_NOT_FOUND_EXIT && self.phase == Phase::Starting {
             error!("record: facet-video.exe cannot start: a DLL it needs is missing");
             self.phase = Phase::Idle;
@@ -1137,17 +1155,16 @@ impl Recorder {
         reply: Result<VideoReply, IpcError>,
         server: Option<u32>,
     ) -> Vec<Ending> {
+        self.retry_watch();
         // A report can end a recording before its Start reply arrives. Even the same
         // helper may already have the next recording by then.
         if start.is_some_and(|job| job != self.recording_number) {
             return Vec::new();
         }
-        // The answer is judged first, against the child it was sent to: adopting raises the
-        // serial, and a refused Start judged after it would leave Core "starting".
-        let current = child == self.serial;
+        // Judging a failed Start may have launched a replacement.
         let mut endings = self.judge_reply(child, start.is_some(), clip, reply);
         if let Some(pid) = server
-            && current
+            && child == self.serial
         {
             self.server = Some(pid);
             // A helper Core did not start answered (the one a forwarding launch handed its
@@ -1222,7 +1239,7 @@ impl Recorder {
                     .flatten()
                     .filter(|&code| code != u32::from(HELPER_FORWARDED_EXIT));
                 if let Some(code) = ended
-                    && self.resend(code)
+                    && self.retry_after_exit(code)
                 {
                     return Vec::new();
                 }
@@ -1283,7 +1300,7 @@ impl Recorder {
                 _ => Vec::new(),
             };
         };
-        self.watch_new_child(child);
+        self.watch_child(child);
         info!(pid, "record: watching the helper that was already running");
         Vec::new()
     }
@@ -1299,9 +1316,10 @@ impl Recorder {
         }
         let answer = if self.active() {
             let (tx, rx) = mpsc::channel();
-            send_to_helper(&self.core_pipe, VideoRequest::Finish, move |r, _| {
-                let _ = tx.send(r);
-            });
+            self.requests
+                .send(&self.core_pipe, VideoRequest::Finish, move |r, _| {
+                    let _ = tx.send(r);
+                });
             rx.recv_timeout(FINISH_WAIT)
         } else {
             Ok(ask_running_helper(&self.core_pipe, &VideoRequest::Finish))
@@ -1332,20 +1350,15 @@ pub(crate) fn clip_path(folder: &Path, when: LocalTime) -> PathBuf {
 }
 
 /// A discarded countdown can still have a prepare worker on its way to the file.
-/// Keep its name taken for the rest of that clock second even when Core has
-/// already removed the empty reservation. The next second has a new name.
+/// Keep its name taken until the helper exits, even if the clock goes back
+/// after Core removed the empty reservation.
 #[derive(Default)]
 struct ClipNames {
-    when: Option<LocalTime>,
     released: Vec<PathBuf>,
 }
 
 impl ClipNames {
     fn take(&mut self, folder: &Path, when: LocalTime) -> PathBuf {
-        if self.when != Some(when) {
-            self.when = Some(when);
-            self.released.clear();
-        }
         if self.released.is_empty() {
             return clip_path(folder, when);
         }
@@ -1355,7 +1368,11 @@ impl ClipNames {
         // On a folder error the helper reports the problem as in clip_path.
         let _ = std::fs::create_dir_all(folder);
         unique_path(folder, &name, |p| {
-            if self.released.iter().any(|t| t == p) {
+            if self
+                .released
+                .iter()
+                .any(|t| snip_ipc::clip_names_may_match(t, p))
+            {
                 return true;
             }
             match std::fs::File::create_new(p) {
@@ -1964,6 +1981,59 @@ pub(crate) mod tests {
         assert!(!r.active());
     }
 
+    #[test]
+    fn a_selection_reply_does_not_orphan_start_when_the_launch_forwards() {
+        for hint_first in [true, false] {
+            for answer in [
+                Ok(VideoReply::Refused {
+                    reason: ALREADY_RUNNING.into(),
+                }),
+                Err(IpcError::Timeout),
+                Ok(VideoReply::State {
+                    state: RecState::Countdown { seconds_left: 3 },
+                }),
+            ] {
+                let mut r = quiet_recorder();
+                let (_live, exit) = mpsc::channel();
+                r.child = Some(VideoChild::simulated(exit));
+                r.adopt_wanted = false;
+                r.serial = 1;
+                r.phase = Phase::Starting;
+                // Expect and Start went out together. Expect identifies the helper
+                // already running, here the test process, before Start answers.
+                let pid = Some(std::process::id());
+                let hint = |r: &mut Recorder| {
+                    assert!(
+                        r.on_reply(1, None, false, Ok(VideoReply::Ok), pid)
+                            .is_empty()
+                    );
+                };
+                if hint_first {
+                    hint(&mut r);
+                }
+                assert!(r.on_exit(1, u32::from(HELPER_FORWARDED_EXIT)).is_empty());
+                if !hint_first {
+                    hint(&mut r);
+                }
+                assert!(r.child.is_some());
+                let accepted = matches!(answer, Ok(VideoReply::State { .. }));
+                let shown = r.on_reply(1, Some(r.recording_number), false, answer, pid);
+                if accepted {
+                    assert!(shown.is_empty() && r.counting_down());
+                } else {
+                    assert_eq!(
+                        shown,
+                        [Ending::Message {
+                            title: STOPPED_TITLE,
+                            line: FAILED,
+                        }]
+                    );
+                    assert!(!r.active());
+                }
+            }
+        }
+    }
+
     /// On Windows without its media features, facet-video.exe cannot load
     /// Media Foundation (its exit at start) or Media Foundation is not there (its report):
     /// either way Core says so in Facet's own words, not the generic message.
@@ -2103,6 +2173,60 @@ pub(crate) mod tests {
         assert_eq!(fresh, dir.join(file_name(Kind::Recording, at, "mp4")));
         std::fs::remove_file(fresh).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn a_discarded_prepare_keeps_its_name_when_the_clock_goes_back() {
+        let dir = record_path(&format!("clock-{}", std::process::id()));
+        let mut r = quiet_recorder();
+        let at = LocalTime {
+            year: 2026,
+            month: 12,
+            day: 30,
+            hour: 10,
+            minute: 5,
+            second: 6,
+        };
+        let first = r.clip_names.take(&dir, at);
+        r.clip_names.release(first.clone());
+        let later = r.clip_names.take(&dir, LocalTime { second: 7, ..at });
+        r.clip_names.release(later);
+        // A forwarding launch left the same prepare worker running.
+        assert!(r.on_exit(0, u32::from(HELPER_FORWARDED_EXIT)).is_empty());
+        let again = r.clip_names.take(&dir, at);
+        r.clip_names.release(again.clone());
+        // Once the worker's process really ended, the plain name is free again.
+        assert!(r.on_exit(0, 0).is_empty());
+        let free = r.clip_names.take(&dir, at);
+        std::fs::remove_file(&free).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert_ne!(again, first);
+        assert_eq!(free, first);
+    }
+
+    #[test]
+    fn a_second_spelling_of_the_recordings_folder_keeps_pending_names() {
+        let dir = record_path(&format!("alias-{}", std::process::id()));
+        let mut names = ClipNames::default();
+        let at = LocalTime {
+            year: 2026,
+            month: 12,
+            day: 30,
+            hour: 11,
+            minute: 49,
+            second: 0,
+        };
+        let first = names.take(&dir, at);
+        names.release(first.clone());
+        let alias = std::fs::canonicalize(&dir).unwrap();
+        let same_folder = names.take(&alias, at);
+        let other_folder = names.take(&dir.join("other"), at);
+        std::fs::remove_file(&same_folder).unwrap();
+        std::fs::remove_file(&other_folder).unwrap();
+        std::fs::remove_dir(dir.join("other")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert_ne!(same_folder.file_name(), first.file_name());
+        assert_eq!(other_folder.file_name(), first.file_name());
     }
 
     /// The same path may be free again after the user moves the previous recording.
@@ -2586,6 +2710,78 @@ pub(crate) mod tests {
                 .recv_timeout(Duration::from_secs(5))
                 .expect("no request reached the helper")
         }
+
+        /// Hold the one sender in an earlier reply until the test has delivered the exit.
+        fn hold_sender(&self) -> mpsc::Sender<()> {
+            let (release, wait) = mpsc::channel();
+            let (sent, reply) = mpsc::channel();
+            send_to_helper(
+                &self.recorder.core_pipe,
+                VideoRequest::Report,
+                move |r, _| {
+                    sent.send(r).unwrap();
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                },
+            );
+            assert_eq!(
+                reply.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Ok(VideoReply::Ok)
+            );
+            assert_eq!(self.next_request(), VideoRequest::Report);
+            release
+        }
+    }
+
+    #[test]
+    fn a_start_still_in_the_queue_reaches_the_surviving_helper_once() {
+        for (case, exit, launches) in [
+            ("retry", 0, 2),
+            ("forward", u32::from(HELPER_FORWARDED_EXIT), 1),
+        ] {
+            let mut a = Ahead::new(case);
+            let release = a.hold_sender();
+            let job = RecordJob {
+                target: target_for(&zone(r(0, 0, 400, 300))).unwrap(),
+                fps: 60,
+                system_sound: true,
+                microphone: false,
+                pointer: true,
+                countdown: true,
+                out_path: "clip.mp4".into(),
+                thumbnail_path: "clip.png".into(),
+                review: true,
+                from_start_bar: false,
+                bar_reveal_delay_ms: 0,
+                quiet_game: false,
+            };
+            let rec = &mut a.recorder;
+            rec.launch(&["record"]).unwrap();
+            rec.phase = Phase::Starting;
+            rec.unreported = Some(job.clone());
+            rec.send(VideoRequest::Start { job: job.clone() });
+            assert!(rec.on_exit(rec.serial, exit).is_empty());
+            release.send(()).unwrap();
+            assert_eq!(a.starts(), launches);
+            assert_eq!(a.next_request(), VideoRequest::Start { job });
+            a.no_request();
+        }
+    }
+
+    #[test]
+    fn queued_commands_do_not_reach_a_replacement_after_the_helper_exits() {
+        let mut a = Ahead::new("retire");
+        let release = a.hold_sender();
+        let rec = &mut a.recorder;
+        rec.launch(&["record"]).unwrap();
+        rec.ahead_tried = true;
+        rec.ahead_with_clip = true;
+        rec.sync_ahead(false, false, false);
+        rec.send(VideoRequest::Discard);
+        rec.send(VideoRequest::Finish);
+        assert!(rec.on_exit(rec.serial, 0).is_empty());
+        rec.launch(&["record"]).unwrap();
+        release.send(()).unwrap();
+        a.no_request();
     }
 
     /// The overlay's Record side starts one helper ahead, however often the sides are

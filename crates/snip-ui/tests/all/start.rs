@@ -156,6 +156,8 @@ impl Drop for KillOnDrop {
 
 /// Time the native window as well as the view. A warm open starts with the helper
 /// already running, as when the tray menu has taken the GPU ahead of the click.
+/// SNIP_UI_WARM_HEADLESS=1 also times a request that must take the GPU
+/// back and prints the recorded phases for all three routes.
 #[test]
 #[ignore = "desktop-measure: shows Home and Settings repeatedly, run by hand"]
 fn measure_main_open_on_screen() {
@@ -163,6 +165,8 @@ fn measure_main_open_on_screen() {
 }
 
 /// Memory in the same process, after GPUI has let go of the window and GPU.
+/// Set SNIP_UI_LINGER_MS to the usual 180000 to sample again after
+/// 15 seconds and wait for the real idle deadline on the last close.
 #[test]
 #[ignore = "desktop-measure: repeatedly opens Home and Settings on the desktop"]
 fn measure_main_memory_on_screen() {
@@ -222,7 +226,12 @@ fn measure_main(memory: bool) {
     })
     .unwrap();
     let instance = snip_ipc::ui_instance(Some(dir));
-    let launch = |args: &[&str]| {
+    let include_idle =
+        !memory && std::env::var("SNIP_UI_WARM_HEADLESS").is_ok_and(|value| value.trim() == "1");
+    let usual_linger = memory
+        && std::env::var("SNIP_UI_LINGER_MS")
+            .is_ok_and(|v| v.trim().parse::<u128>().ok() == Some(snip_ui::LINGER.as_millis()));
+    let launch = |args: &[&str], headless: bool| {
         let mut command = test_command_with_others(&exe, KeptApartBy::DataFolder).unwrap();
         command
             .args(args)
@@ -238,6 +247,12 @@ fn measure_main(memory: bool) {
                 Stdio::piped()
             })
             .stderr(Stdio::null());
+        if usual_linger {
+            command.env_remove("SNIP_UI_LINGER_MS");
+        }
+        if headless {
+            command.env("SNIP_UI_WARM_HEADLESS", "1");
+        }
         let at = std::time::UNIX_EPOCH.elapsed().unwrap().as_micros();
         (KillOnDrop(command.spawn().unwrap()), at)
     };
@@ -246,8 +261,9 @@ fn measure_main(memory: bool) {
         assert!(child.wait().unwrap().success());
     };
     if memory {
-        let (mut ui, _) = launch(&["home"]);
+        let (mut ui, _) = launch(&["home"], false);
         let pid = ui.0.id();
+        let mut closed = Instant::now();
         for round in 1..=12 {
             for (page, title) in [
                 ("home", snip_ui::Open::Home.title()),
@@ -256,13 +272,14 @@ fn measure_main(memory: bool) {
                 if round > 1 || page != "home" {
                     let settings = ["settings", page];
                     let args: &[&str] = if page == "home" { &["home"] } else { &settings };
-                    let (mut request, _) = launch(args);
+                    let (mut request, _) = launch(args, false);
                     finish(&mut request.0);
                 }
                 let shown = || !windows_of(&[pid], title).is_empty();
                 assert!(within_wait(shown), "opening {page} {round}");
                 let live = private_mib(&ui.0);
                 assert!(within_wait(|| !shown()), "closing {page} {round}");
+                closed = Instant::now();
                 // Allow the platform to detach before sampling the idle process.
                 std::thread::sleep(Duration::from_millis(300));
                 assert!(!ended(&mut ui.0));
@@ -270,7 +287,23 @@ fn measure_main(memory: bool) {
                 println!("round={round} page={page} open_mib={live:.2} closed_mib={idle:.2}");
             }
         }
+        if usual_linger {
+            std::thread::sleep(Duration::from_secs(15).saturating_sub(closed.elapsed()));
+            assert!(!ended(&mut ui.0));
+            println!("idle_15s_mib={:.2}", private_mib(&ui.0));
+
+            // Leave the idle interval quiet. Observe exit only near the
+            // deadline, allowing the usual WAIT on either side of it.
+            std::thread::sleep(snip_ui::LINGER.saturating_sub(closed.elapsed() + WAIT));
+            assert!(!ended(&mut ui.0), "helper exited before the idle deadline");
+            while closed.elapsed() < snip_ui::LINGER && !ended(&mut ui.0) {
+                std::thread::sleep(POLL);
+            }
+        }
         finish(&mut ui.0);
+        if usual_linger {
+            println!("idle_exit_ms={}", closed.elapsed().as_millis());
+        }
         return;
     }
     let mut pages = [
@@ -286,20 +319,24 @@ fn measure_main(memory: bool) {
         for page in pages {
             let settings = ["settings", page];
             let args: &[&str] = if page == "home" { &["home"] } else { &settings };
-            for warm in [round == 1, round != 1] {
+            for (warm, headless) in [round == 1, round != 1]
+                .map(|warm| (warm, false))
+                .into_iter()
+                .chain(include_idle.then_some((true, true)))
+            {
                 let (mut ui, at) = if warm {
-                    let (ui, _) = launch(&["warm"]);
+                    let (ui, _) = launch(&["warm"], headless);
                     assert!(within_wait(|| !snip_win::wait_for_instance_free(
                         &instance,
                         Duration::ZERO
                     )));
-                    // Give the real GPU a head start, outside the measured interval.
+                    // Allow startup to finish before the click on either warm path.
                     std::thread::sleep(Duration::from_millis(500));
-                    let (mut request, at) = launch(args);
+                    let (mut request, at) = launch(args, false);
                     finish(&mut request.0);
                     (ui, at)
                 } else {
-                    launch(args)
+                    launch(args, false)
                 };
                 finish(&mut ui.0);
                 let mut record = String::new();
@@ -327,10 +364,31 @@ fn measure_main(memory: bool) {
                 let made = ms("window_made_unix_us");
                 let first = ms("first_frame_unix_us");
                 let presented = ms("presented_unix_us");
-                println!(
-                    "round={round} page={page} {kind} ready_ms={ready:.3} made_ms={made:.3} \
-                     first_ms={first:.3} presented_ms={presented:.3}"
-                );
+                if headless {
+                    assert!(
+                        record
+                            .lines()
+                            .any(|line| line.starts_with("gpu_attached_unix_us="))
+                    );
+                } else {
+                    println!(
+                        "round={round} page={page} {kind} ready_ms={ready:.3} made_ms={made:.3} \
+                         first_ms={first:.3} presented_ms={presented:.3}"
+                    );
+                }
+                if include_idle {
+                    let route = if headless { "open=idle" } else { kind };
+                    let phases = record
+                        .lines()
+                        .filter_map(|line| {
+                            let (phase, value) = line.split_once("_unix_us=")?;
+                            let elapsed = value.parse::<u128>().ok()?.saturating_sub(at);
+                            Some(format!("{phase}_ms={:.3}", elapsed as f64 / 1000.0))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    println!("phases trial={round} page={page} {route} {phases}");
+                }
             }
         }
         pages.rotate_left(2);

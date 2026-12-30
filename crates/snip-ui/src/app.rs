@@ -224,6 +224,8 @@ pub fn run(ask: Ask, ahead: ReadAhead, guard: &InstanceGuard) {
     let linger = linger_from_env();
     measure::stamp("app_start");
     let app = gpui_platform::application();
+    #[cfg(feature = "test-hooks")]
+    measure::stamp("platform_ready");
     // A warm start (the tray menu opened) makes the GPU's device now, so the click that
     // follows within WARM_LINGER opens its window without making one; it is let go once a
     // window has opened and closed, at `cool`, or the program ends with the count.
@@ -254,8 +256,20 @@ pub fn run(ask: Ask, ahead: ReadAhead, guard: &InstanceGuard) {
         // mode also through GPUI).
         let watch = cx.background_spawn(async move { watch_colours(tx) });
         match ask {
-            Ask::Open(open) => show(open, measure, reads.settings, false, cx),
-            Ask::Updated => show(Open::Home, measure, reads.settings, true, cx),
+            Ask::Open(open) => show(
+                open,
+                measure,
+                reads.settings.map(WindowRead::Ready),
+                false,
+                cx,
+            ),
+            Ask::Updated => show(
+                Open::Home,
+                measure,
+                reads.settings.map(WindowRead::Ready),
+                true,
+                cx,
+            ),
             // The GPU stays for the count: the window it is warm for may come any moment.
             Ask::Warm | Ask::Cool => count_down(WARM_LINGER, cx),
             Ask::Uninstall => quit(cx),
@@ -292,7 +306,19 @@ fn spawn_event_loop(
         while let Ok(event) = rx.recv().await {
             match event {
                 Event::Ask(ask) => {
-                    let (open, attach) = match cx.update(|cx| take_ask(ask, cx)) {
+                    let (launch, settings) = cx.update(|cx| {
+                        // On Windows wake can attach the device inside
+                        // request_windowing, before it returns the task.
+                        let settings = read_when_opening(ask, cx).then(|| {
+                            WindowRead::Reading(cx.background_spawn(async {
+                                let read = SettingsStore::read_ahead();
+                                measure::stamp("settings_read");
+                                read
+                            }))
+                        });
+                        (take_ask(ask, cx), settings)
+                    });
+                    let (open, attach) = match launch {
                         Some(Launch::Show(open, attach)) => (open, attach),
                         Some(Launch::Warm(attach)) => {
                             // A click can already be in the queue. Finish the warm-up
@@ -311,20 +337,12 @@ fn spawn_event_loop(
                         }
                         None => continue,
                     };
-                    let settings = if let Some(attach) = attach {
-                        let read = cx.background_executor().spawn(async {
-                            let read = SettingsStore::read_ahead();
-                            measure::stamp("settings_read");
-                            read
-                        });
+                    if let Some(attach) = attach {
                         if let Err(e) = attach.await {
                             warn!("window: cannot take the GPU back: {e:#}");
                         }
                         measure::stamp("gpu_attached");
-                        Some(read.await)
-                    } else {
-                        None
-                    };
+                    }
                     cx.update(|cx| show(open, measure, settings, ask == Ask::Updated, cx));
                 }
                 Event::Colours => cx.update(|cx| {
@@ -527,6 +545,28 @@ fn can_launch(cx: &App) -> bool {
     !state.ending && !state.quit_after_writes
 }
 
+/// A cold start already has the file. On a later launch it can be read
+/// while the GPU or a new main window is being made.
+enum WindowRead {
+    Ready(SettingsRead),
+    Reading(Task<SettingsRead>),
+}
+
+/// Never read ahead of a pending save or for an existing window.
+/// Welcome needs the file before sizing, so only a GPU wake can overlap it.
+fn read_when_opening(ask: Ask, cx: &App) -> bool {
+    let kind = match ask {
+        Ask::Open(open) => open.kind(),
+        Ask::Updated => Kind::Main,
+        _ => return false,
+    };
+    let state = cx.global::<State>();
+    can_launch(cx)
+        && state.writes == 0
+        && !state.windows.contains_key(&kind)
+        && (!state.windowed || kind == Kind::Main)
+}
+
 fn take_ask(ask: Ask, cx: &mut App) -> Option<Launch> {
     if matches!(ask, Ask::Open(_) | Ask::Updated | Ask::Warm) && !can_launch(cx) {
         return None;
@@ -637,7 +677,7 @@ fn follow_theme_on_activate(cx: &mut App) {
 fn show(
     open: Open,
     measure: Option<Duration>,
-    settings: Option<SettingsRead>,
+    settings: Option<WindowRead>,
     after_update: bool,
     cx: &mut App,
 ) {
@@ -789,18 +829,35 @@ fn layout(open: Open, store: Option<&SettingsStore>) -> (f32, f32, bool) {
 fn open_window(
     open: Open,
     measure: Option<Duration>,
-    settings: Option<SettingsRead>,
+    settings: Option<WindowRead>,
     after_update: bool,
     cx: &mut App,
 ) -> Result<Opened, String> {
     // Each window reads the settings file as it opens (Core may have changed it while the
-    // program was idle), reusing a read started ahead (cold start or wake from idle) when given.
+    // program was idle), reusing a read started ahead when given.
     let core = Arc::clone(&cx.global::<State>().core);
-    let mut store = Some(settings.map_or_else(
-        || SettingsStore::load_with(Box::new((*core).clone())),
-        |ahead| SettingsStore::from_read_with(ahead, Box::new((*core).clone())),
-    ));
-    // The Welcome page's settings, read once: they size its window and fill it.
+    let mut settings = settings;
+    let mut load = |cx: &App| {
+        let tell = Box::new((*core).clone());
+        let ahead = match settings.take() {
+            Some(WindowRead::Ready(read)) => read,
+            // The background task only reads the file. It never needs
+            // this thread, even if the file is still being parsed.
+            Some(WindowRead::Reading(read)) => {
+                #[cfg(feature = "test-hooks")]
+                measure::stamp("settings_needed");
+                let settings = cx.foreground_executor().block_on(read);
+                #[cfg(feature = "test-hooks")]
+                measure::stamp("settings_joined");
+                settings
+            }
+            None => return SettingsStore::load_with(tell),
+        };
+        SettingsStore::from_read_with(ahead, tell)
+    };
+    // Only Welcome needs the file to size the window. Home and Settings
+    // can finish making the window before waiting for the background read.
+    let store = matches!(open, Open::FirstRun).then(|| load(cx));
     let (width, height, resizable) = layout(open, store.as_ref());
     let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
     let mut main = None;
@@ -857,9 +914,7 @@ fn open_window(
                 if let Some(after) = measure {
                     report_first_frames(window, after);
                 }
-                let store = store
-                    .take()
-                    .unwrap_or_else(|| SettingsStore::load_with(Box::new((*core).clone())));
+                let store = store.unwrap_or_else(|| load(cx));
                 let content: AnyView = match open {
                     Open::Home | Open::Settings(_) => {
                         let link = Arc::clone(&core) as Arc<dyn crate::client::CoreLink>;
@@ -1020,6 +1075,53 @@ mod tests {
     }
 
     #[gpui::test]
+    fn read_ahead_only_for_a_new_window_and_after_the_last_write(cx: &mut TestAppContext) {
+        let home = Ask::Open(Open::Home);
+        let settings = Ask::Open(Open::Settings(None));
+        let welcome = Ask::Open(Open::FirstRun);
+        cx.update(|cx| {
+            install(
+                Theme::standard(false, [0; 3]),
+                test_core(),
+                STAY,
+                false,
+                true,
+                cx,
+            );
+            for ask in [home, settings, welcome, Ask::Updated] {
+                assert!(read_when_opening(ask, cx));
+            }
+            for ask in [Ask::Warm, Ask::Cool, Ask::Uninstall] {
+                assert!(!read_when_opening(ask, cx));
+            }
+            cx.global_mut::<State>().windowed = true;
+            assert!(!read_when_opening(welcome, cx));
+            write_started(cx);
+            write_started(cx);
+            write_finished(true, cx);
+            assert!(!read_when_opening(home, cx));
+            assert!(!read_when_opening(Ask::Updated, cx));
+            write_finished(true, cx);
+            assert!(read_when_opening(settings, cx));
+        });
+        let handle = cx.add_window(|_, cx| WindowShell(cx.new(|_| Blank).into()));
+        cx.update(|cx| {
+            cx.global_mut::<State>().windows.insert(
+                Kind::Main,
+                Opened {
+                    handle,
+                    main: None,
+                    shown: Rc::new(Cell::new(true)),
+                    install_window: None,
+                },
+            );
+            for ask in [home, settings, Ask::Updated] {
+                assert!(!read_when_opening(ask, cx));
+            }
+        });
+    }
+
+    #[gpui::test]
     fn install_window_marker_ends_with_the_requesting_window(cx: &mut TestAppContext) {
         cx.update(|cx| {
             install(
@@ -1164,6 +1266,7 @@ mod tests {
             write_started(cx);
             take_ask(Ask::Uninstall, cx);
             assert!(!cx.global::<State>().ending);
+            assert!(!read_when_opening(Ask::Open(Open::Settings(None)), cx));
             let late = take_ask(Ask::Open(Open::Settings(None)), cx);
             write_finished(true, cx);
             assert!(cx.global::<State>().ending, "cleanup lost its exit request");

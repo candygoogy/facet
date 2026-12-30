@@ -219,6 +219,9 @@ fn trim_feedback(cancel: &AtomicBool, percent: &dyn Fn(u32)) -> impl Fn(f32) -> 
         if p > told.get() {
             told.set(p);
             percent(p);
+            // A cancellation during the last update gets no next frame to
+            // stop the writer before it finishes and flushes the file.
+            return !cancel.load(Ordering::Relaxed);
         }
         true
     }
@@ -861,6 +864,17 @@ mod tests {
         });
         assert!(matches!(result, Err(MediaError::Cancelled)));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn cancellation_during_the_last_trim_update_stops_the_writer() {
+        let cancel = AtomicBool::new(false);
+        let tell = |percent| {
+            assert_eq!(percent, 100);
+            cancel.store(true, Ordering::Relaxed);
+        };
+        let feedback = trim_feedback(&cancel, &tell);
+        assert!(!feedback(1.0));
     }
 
     #[test]

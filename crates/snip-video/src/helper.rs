@@ -470,6 +470,24 @@ pub fn reason_of(e: &MediaError) -> StopReason {
     }
 }
 
+/// Core may have restarted while this helper is still discarding an earlier
+/// job. An empty file from the new Core is not safe for that worker to open
+/// or remove. Keep the names until all outstanding prepares and ends finish.
+fn take_clip_name(path: &Path, workers: usize, pending: &mut Vec<PathBuf>) -> bool {
+    if workers == 0 {
+        pending.clear();
+    }
+    if !clip_name_is_free(path)
+        || pending
+            .iter()
+            .any(|old| snip_ipc::clip_names_may_match(old, path))
+    {
+        return false;
+    }
+    pending.push(path.to_path_buf());
+    true
+}
+
 /// The words for Core when a job is refused.
 fn job_refusal(e: JobError) -> &'static str {
     match e {
@@ -860,6 +878,7 @@ struct App {
     frame_parts: [f64; 3],
     ticks: u8,
     workers: usize,
+    pending_names: Vec<PathBuf>,
     cleanups_due: usize,
     cleanup: Option<Arc<ClipCleanup>>,
     tx: Sender<Event>,
@@ -936,6 +955,7 @@ impl App {
             frame_parts: [0.0; 3],
             ticks: 0,
             workers: 0,
+            pending_names: Vec::new(),
             cleanups_due: 0,
             cleanup: None,
             tx,
@@ -1503,7 +1523,7 @@ impl App {
         }
         // Core names a file it just made, empty, or a free name; a job naming any other file
         // would replace it, and a discard would then delete it.
-        if !clip_name_is_free(&job.out_path) {
+        if !take_clip_name(&job.out_path, self.workers, &mut self.pending_names) {
             warn!("job refused: its file exists");
             return VideoReply::Refused {
                 reason: "The recording's file exists already".into(),
@@ -2752,6 +2772,25 @@ fn geo_of(job: &RecordJob) -> Option<Geo> {
 mod tests {
     use super::*;
     use crate::test_dir::TestDir;
+
+    #[test]
+    fn a_new_core_cannot_reuse_a_name_while_an_old_prepare_can_remove_it() {
+        let dir = TestDir::new("waiting-prepare");
+        let path = dir.join("clip.mp4");
+        let other = dir.join("another.mp4");
+        let mut pending = Vec::new();
+        assert!(take_clip_name(&path, 0, &mut pending));
+        assert!(take_clip_name(&other, 1, &mut pending));
+        // The new Core took both empty names after the old one let go.
+        std::fs::File::create_new(&path).unwrap();
+        std::fs::File::create_new(&other).unwrap();
+        assert!(!take_clip_name(&path, 2, &mut pending));
+        assert!(!take_clip_name(&other, 1, &mut pending));
+        assert!(take_clip_name(&path, 0, &mut pending));
+        std::fs::write(&path, b"recorded").unwrap();
+        assert!(!take_clip_name(&path, 0, &mut pending));
+        assert_eq!(std::fs::read(path).unwrap(), b"recorded");
+    }
 
     #[test]
     fn discard_does_not_depend_on_the_worker_starting() {
