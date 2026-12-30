@@ -849,6 +849,58 @@ fn a_new_scale_gives_back_the_room_of_the_open_frame_panel() {
     assert_eq!(s.frame_area(), s.canvas());
 }
 
+/// The crop tool shows the whole picture again: a filter outside the crop applied before
+/// must look as without that crop, also once the crop is pulled out over it.
+#[test]
+fn filters_outside_the_old_crop_show_while_cropping_again() {
+    for look in [snip_draw::BlurLook::Pixelate, snip_draw::BlurLook::Blur] {
+        let mut pic = Bitmap::new(Size { w: 1200, h: 800 });
+        for (i, p) in pic.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let v = 120 + (i * 37 % 60) as u8;
+            *p = [v, v, v, 255];
+        }
+        let e = hidden_editor(Arc::new(pic), None, false);
+        // One outside the crop, one across its edge.
+        for r in [rect(100, 100, 300, 200), rect(400, 350, 600, 450)] {
+            let blur = snip_draw::Blur {
+                rect: r.into(),
+                look,
+                strength: 6,
+            };
+            e.state.borrow_mut().markup.doc.add(Object::Blur(blur));
+        }
+        let see = || {
+            e.state.borrow_mut().whole = true;
+            let shot = e.read_back().unwrap();
+            let s = e.state.borrow();
+            [(200., 150.), (450., 400.), (550., 400.)].map(|(x, y)| {
+                let q = s.view().point(PointF { x, y });
+                shot.pixel(q.x as u32, q.y as u32).unwrap()[0]
+            })
+        };
+        e.state.borrow_mut().start_crop();
+        let plain = see();
+        {
+            let mut s = e.state.borrow_mut();
+            s.crop = Some(rect(500, 300, 900, 600));
+            s.end_crop(true);
+            assert_eq!(s.markup.doc.crop(), Some(rect(500, 300, 900, 600)));
+            s.start_crop();
+        }
+        for crop in [rect(500, 300, 900, 600), rect(50, 50, 900, 600)] {
+            e.state.borrow_mut().crop = Some(crop);
+            let points = [(200, 150), (450, 400), (550, 400)];
+            for ((v, was), (x, y)) in see().into_iter().zip(plain).zip(points) {
+                // The dim outside the crop leaves about half.
+                assert!(v > 40, "{look:?} at {x},{y} black: {v}");
+                if crop.contains(Point { x, y }) {
+                    assert!(v.abs_diff(was) <= 6, "{look:?} at {x},{y}: {v}, was {was}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_mosaic_beside_a_black_box_shows_as_it_is_copied() {
     let mut pic = Bitmap::new(Size { w: 400, h: 260 });

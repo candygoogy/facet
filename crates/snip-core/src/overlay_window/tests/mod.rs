@@ -554,14 +554,15 @@ fn at(x: i32, y: i32) -> Point {
     Point { x, y }
 }
 
-/// Turns of the loop until no window waits for a frame; fails after 1 s. A held press
-/// keeps asking for frames: one [`turn`] paints its next.
+/// Turns of the loop until no window waits for a frame; fails after 5 s, which only a stuck
+/// one takes (a busy graphics card went past 1 s). A held press keeps asking for frames: one
+/// [`turn`] paints its next.
 #[track_caller]
 fn settle_frames(overlay: &mut Overlay) {
-    let settled = run_until(overlay, Duration::from_secs(1), |o| {
+    let settled = run_until(overlay, Duration::from_secs(5), |o| {
         o.frame_waits().is_none()
     });
-    assert!(settled, "frames still wanted after 1 s");
+    assert!(settled, "frames still wanted after 5 s");
 }
 
 /// Ends the compositor's fades under way now, as their timer does at their end.

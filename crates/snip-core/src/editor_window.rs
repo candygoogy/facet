@@ -8482,11 +8482,19 @@ impl State {
                 &owned_list
             }
         };
+        // Where the picture shows whole though a crop is applied, so do its filters.
+        let uncropped = (kept != self.full() && crop.is_some()).then(|| list.uncropped());
+        let whole_list = uncropped.as_ref().unwrap_or(list);
+        let list = if part == self.full() {
+            whole_list
+        } else {
+            list
+        };
         let backing = self.image.as_ref().map(|image| Backing {
             image,
             origin: Point::default(),
         });
-        let prepare = |p: &mut Painter<'_>, shown: RectF| {
+        let prepare = |p: &mut Painter<'_>, list: &PaintList<'_>, shown: RectF| {
             let mut filters = snip_render::PreparedFilters::default();
             p.clip(shown, |p| {
                 filters = list.prepare_filters(p, backing.as_ref(), view)
@@ -8494,6 +8502,7 @@ impl State {
             filters
         };
         let paint_part = |p: &mut Painter<'_>,
+                          list: &PaintList<'_>,
                           part: Rect,
                           shown: RectF,
                           filters: snip_render::PreparedFilters| {
@@ -8574,16 +8583,16 @@ impl State {
                 p.clip(pos.sheet, |p| {
                     self.paint_paper(p, pos, at);
                     if pos.radius > 0. {
-                        let filters = prepare(p, pos.picture);
+                        let filters = prepare(p, list, pos.picture);
                         p.clip_round_rect(pos.picture, pos.radius, |p| {
-                            paint_part(p, part, pos.picture, filters)
+                            paint_part(p, list, part, pos.picture, filters)
                         });
                     } else {
-                        paint_part(p, part, pos.picture, Default::default());
+                        paint_part(p, list, part, pos.picture, Default::default());
                     }
                 });
             } else {
-                paint_part(p, part, shown, Default::default());
+                paint_part(p, list, part, shown, Default::default());
             }
             self.spot_outline(p, spot_time);
             paint_picture_edge_faded(p, shown_px, 1.0 - fade, self.dark, self.scale);
@@ -8601,10 +8610,10 @@ impl State {
                     grow: 0.0,
                     marks: 0.0,
                 };
-                let filters = prepare(p, whole);
+                let filters = prepare(p, whole_list, whole);
                 p.opacity_within(RectF::from(bounds), k, |p| {
                     paint_picture_shadow(p, canvas, whole_px, 1.0, self.dark, self.scale);
-                    paint_part(p, full, whole, filters);
+                    paint_part(p, whole_list, full, whole, filters);
                     paint_picture_edge_faded(p, whole_px, 1.0, self.dark, self.scale);
                     paint_crop_with(p, whole_px, c, self.scale, dim_only);
                 });
@@ -13321,12 +13330,14 @@ mod tests {
                     },
                     false,
                 );
+                s.spot_history(true);
             }
             s.fit();
             s.start_crop();
             s.zoom_glide = None;
             let mut away = |ms| {
-                let now = Instant::now();
+                // Past Spotlight's own fade.
+                let now = Instant::now() + Duration::from_secs(9);
                 s.crop_motion = CropMotion::new(true);
                 s.crop_motion.set(true, now - Duration::from_millis(ms));
                 s.frame_clock = Some(now);

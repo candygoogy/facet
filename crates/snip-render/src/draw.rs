@@ -142,6 +142,16 @@ impl PaintList<'_> {
         self
     }
 
+    /// The same objects for a view of the whole picture, as while a crop is changed:
+    /// filters read past the crop applied before. For the screen only.
+    pub fn uncropped(&self) -> Self {
+        PaintList {
+            crop: None,
+            objects: self.objects.clone(),
+            editing: self.editing,
+        }
+    }
+
     fn boxes(&self) -> impl Iterator<Item = Rect> + '_ {
         self.objects.iter().filter_map(|d| match d.object {
             Object::Redaction(b) => Some(b.rect.whole_pixels()),
