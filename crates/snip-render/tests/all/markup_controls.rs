@@ -84,6 +84,7 @@ fn editor_toolbar_order() {
             Zoom,
             SaveAs,
             Copy,
+            Share,
             More
         ]
     );

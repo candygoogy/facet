@@ -28,6 +28,15 @@ pub(crate) fn picture(
     input: crate::editor_window::SaveInput,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<Job, &'static str> {
+    picture_with(data, move |_| input.bitmap(), wake, Prepared::from_snapshot)
+}
+
+pub(crate) fn picture_with(
+    data: &Path,
+    bitmap: impl FnOnce(&dyn Fn() -> bool) -> Option<Arc<Bitmap>> + Send + 'static,
+    wake: snip_win::Wake,
+    prepare: impl FnOnce(Snapshot) -> Result<Prepared, snip_win::WinError> + Send + 'static,
+) -> Result<Job, &'static str> {
     let folder = snip_ipc::temporary_recordings_folder(data);
     let work = crate::app::CountedWork::picture();
     Job::start(wake, move |cancelled| {
@@ -38,7 +47,7 @@ pub(crate) fn picture(
                 windows::Win32::Foundation::E_ABORT.0,
             ));
         }
-        let pixels = input.bitmap().ok_or_else(|| {
+        let pixels = bitmap(cancelled).filter(|_| !cancelled()).ok_or_else(|| {
             snip_win::WinError::new(share::FAILED, windows::Win32::Foundation::E_FAIL.0)
         })?;
         let copy = snapshot(&folder, &pixels).map_err(|_| {
@@ -50,7 +59,7 @@ pub(crate) fn picture(
                 windows::Win32::Foundation::E_ABORT.0,
             ));
         }
-        Prepared::from_snapshot(copy)
+        prepare(copy)
     })
     .map_err(|_| share::FAILED)
 }

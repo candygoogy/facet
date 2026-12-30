@@ -532,6 +532,10 @@ pub enum EditorRequest {
     /// Pin the picture as it is now to the screen ("Pin to screen" in More, Ctrl+T); the
     /// window stays open. Core reads it with [`Editor::pin_source`].
     Pin,
+    /// Share the current, flattened picture after window dispatch.
+    Share,
+    /// A worker reply or cancellation needs the editor owner.
+    PollShare,
     /// Open the screenshots folder ("Open screenshots folder" in More).
     OpenFolder,
     /// Open Facet's Settings ("Settings" in More).
@@ -807,6 +811,9 @@ fn note_kept(note: impl FnOnce(&mut Kept)) {
 
 struct State {
     automation: Option<Box<crate::uia::Uia>>,
+    share_watch: Option<sharing::Watch>,
+    #[cfg(test)]
+    share_receiver: Option<sharing::StandIn>,
     framing: Option<Box<frame::Active>>,
     frame_style: snip_settings::frame::Style,
     capture_area: Option<Rect>,
@@ -1230,6 +1237,7 @@ impl FlyoutScene {
 /// dropped: Core asks before that, see [`Editor::needs_save_on_exit`]).
 pub struct Editor {
     state: Box<RefCell<State>>,
+    share: Option<Box<(u64, snip_win::share::Job)>>,
 }
 
 fn win(context: &'static str) -> impl Fn(windows::core::Error) -> WinError {
@@ -1594,6 +1602,9 @@ impl Editor {
             .unwrap_or_else(snip_win::animations_enabled);
         let state = State {
             automation: None,
+            share_watch: None,
+            #[cfg(test)]
+            share_receiver: None,
             framing: None,
             frame_style: options.frame_style,
             capture_area: None,
@@ -1793,6 +1804,7 @@ impl Editor {
         };
         let editor = Editor {
             state: Box::new(RefCell::new(state)),
+            share: None,
         };
         {
             let mut s = editor.state.borrow_mut();
@@ -2403,6 +2415,7 @@ impl Editor {
 
 impl Drop for Editor {
     fn drop(&mut self) {
+        self.cancel_share();
         let (hwnd, closed) = {
             let mut s = self.state.borrow_mut();
             s.cancel_foreground_helper();
@@ -2820,6 +2833,9 @@ impl State {
             return Some(LRESULT(0));
         }
         self.poll_copy();
+        if msg == WM_EDITOR_WAKE && self.share_watch.is_some() {
+            self.requests.push(EditorRequest::PollShare);
+        }
         // Losing the activation comes before any paste in another window: a held copy goes
         // now. Before the unsaved question, which takes most messages while it asks.
         if msg == WM_ACTIVATE {
@@ -3139,6 +3155,7 @@ impl State {
 
     /// After each message: the automatic copy, then the frame.
     fn after_message(&mut self) {
+        self.invalidate_share();
         self.place_frame_panel();
         if self.copying_text.is_some() && !self.markup.scan_text_on() {
             self.dismiss_scan_feedback();
@@ -3980,6 +3997,7 @@ impl State {
                 self.markup.close_flyout();
                 self.copy_by_hand(self.markup.copy_as_png_file(shift));
             }
+            ControlId::Share => self.request_share(),
             _ => {
                 let crop = self.markup.doc.crop();
                 if let Some(e) = self.markup.click_toolbar(id, &self.layout) {
@@ -6083,6 +6101,7 @@ impl State {
     /// closes once the file is written; should that fail, it comes back and says so. A save of
     /// an older drawing is waited for first: the question comes after it.
     fn close_asked(&mut self, ending: bool) {
+        self.stop_share();
         if self.asking() || self.closing || self.close_after_save() || !self.finish_saves() {
             return;
         }
@@ -6336,6 +6355,7 @@ impl State {
 
     /// Closes the window, whatever its changes.
     fn close_now(&mut self) {
+        self.stop_share();
         if let Some(mut uia) = self.automation.take() {
             uia.forget(self.hwnd);
         }
