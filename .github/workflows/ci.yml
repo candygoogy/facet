@@ -419,7 +419,9 @@ jobs:
         timeout-minutes: 10
         env:
           SETUP_FILENAME: ${{ steps.smoke.outputs.filename }}
+          SETUP_SHA256: ${{ steps.smoke.outputs.sha256 }}
         run: |
+          $setupPath = Join-Path 'target\ci-installer' $env:SETUP_FILENAME
           $releases = @(
             @{
               Version = '0.7.0'
@@ -438,11 +440,14 @@ jobs:
             }
           )
           .\.github\scripts\test-update.ps1 `
-            -NewSetup (Join-Path 'target\ci-installer' $env:SETUP_FILENAME) `
+            -NewSetup $setupPath `
             -ExpectedFilesDir 'target\ci-installer\files' `
             -Xtask (Join-Path $env:RUNNER_TEMP 'programs\Notices\xtask.exe') `
             -WorkDir 'target\ci-installer\update-test' `
             -Releases $releases
+          if ((Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash -ne $env:SETUP_SHA256) {
+            throw 'Setup changed since the smoke test'
+          }
 
       - if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

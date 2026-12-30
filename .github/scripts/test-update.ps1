@@ -68,6 +68,29 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+# Reset-UserState removes the entire settings and data folders. Never let a
+# workstation invocation reach those defaults, even with -SkipTokenDrop.
+$WorkDir = [IO.Path]::GetFullPath($WorkDir)
+if ($SkipTokenDrop) {
+    $mockRoot = Split-Path -Parent $WorkDir
+    foreach ($key in 'AppDir', 'SettingsPath', 'DataDir', 'RunKeyPath', 'UninstallKeyPath') {
+        if (!$PSBoundParameters.ContainsKey($key)) { throw "Missing isolated mock path for $key" }
+        $relative = [IO.Path]::GetRelativePath($mockRoot, $PSBoundParameters[$key])
+        if ([IO.Path]::IsPathRooted($relative) -or $relative -match '^\.\.?([\\/]|$)' -or
+            ($key -eq 'SettingsPath' -and !(Split-Path -Parent $relative))) {
+            throw "Expected an isolated mock path for $key"
+        }
+    }
+    foreach ($release in $Releases) {
+        if (!$release.ContainsKey('LocalPath') -or !$release.LocalPath) {
+            throw 'Expected isolated mock installers'
+        }
+    }
+}
+elseif ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+    throw 'Update tests require a disposable GitHub-hosted runner'
+}
+
 # Exact switches used by crates/snip-update/src/install.rs (`launch`).
 $script:UpdaterSetupSwitches = @(
     '/RELAUNCH',
@@ -115,6 +138,10 @@ $script:HashedPayloadFiles = @(
     'facet-ui.exe',
     'facet-video.exe',
     'facet-update.exe',
+    'text-find.onnx',
+    'text-read.onnx',
+    'LICENSE-MIT',
+    'LICENSE-APACHE',
     'THIRD-PARTY.txt'
 )
 
@@ -391,6 +418,7 @@ function Invoke-ProgramResult {
         FilePath         = $File
         WorkingDirectory = $workDir
         PassThru         = $true
+        WindowStyle      = 'Hidden'
     }
     if ($Arguments.Count -gt 0) {
         $startParams.ArgumentList = $Arguments
@@ -569,7 +597,7 @@ function Assert-NewVersionRunningAndClean {
         throw "[$Context] old Core PID $PreviousPid is still running instead of the new version"
     }
     $procPath = $procs[0].Path
-    if ($procPath -and -not [string]::Equals([IO.Path]::GetFullPath($procPath), [IO.Path]::GetFullPath($facetExe), [StringComparison]::OrdinalIgnoreCase)) {
+    if (!$procPath -or -not [string]::Equals([IO.Path]::GetFullPath($procPath), [IO.Path]::GetFullPath($facetExe), [StringComparison]::OrdinalIgnoreCase)) {
         throw "[$Context] running Core path '$procPath' does not match '$facetExe'"
     }
     $displayVersion = Get-InstalledDisplayVersion
@@ -577,7 +605,7 @@ function Assert-NewVersionRunningAndClean {
         throw "[$Context] Uninstall DisplayVersion '$displayVersion' != expected '$ExpectedVersion'"
     }
     $fileVersion = [string](Get-Item -LiteralPath $facetExe).VersionInfo.ProductVersion
-    if ($fileVersion -and ($fileVersion -notmatch ('^' + [regex]::Escape($ExpectedVersion) + '(\.0)?$'))) {
+    if (!$fileVersion -or ($fileVersion -notmatch ('^' + [regex]::Escape($ExpectedVersion) + '(\.0)?$'))) {
         throw "[$Context] installed facet.exe ProductVersion '$fileVersion' != expected '$ExpectedVersion'"
     }
     Assert-InstalledManifestAndHashes -Context $Context -ExpectedHashes $ExpectedHashes
@@ -685,7 +713,10 @@ if ($NewVersion -notmatch '^\d+\.\d+\.\d+$') {
 
 $expectedHashes = @{}
 foreach ($name in $script:HashedPayloadFiles) {
-    $p = Join-Path $ExpectedFilesDir $name
+    $folder = if ($name -like 'LICENSE-*' -and !$SkipTokenDrop) {
+        Join-Path $PSScriptRoot '..\..'
+    } else { $ExpectedFilesDir }
+    $p = Join-Path $folder $name
     if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
         throw "Expected payload file missing: $p"
     }
@@ -767,7 +798,9 @@ Save-Snapshot -Name "$lockCtx-before"
 Write-TestSettings
 
 Invoke-Program -File $oldInstallers[$lockOldVer] -Arguments $script:FreshInstallSwitches -Seconds 60
-[void](Wait-Applied -Seconds 30)
+$beforeLock = @(Wait-Applied -Seconds 30)
+if ($beforeLock.Count -ne 1) { throw "[$lockCtx] expected one Core before the lock" }
+$beforeLockHash = (Get-FileHash -LiteralPath $facetExe).Hash
 
 $readyFile = Join-Path $WorkDir 'lock-ready.txt'
 $stopFile = Join-Path $WorkDir 'lock-stop.txt'
@@ -807,7 +840,8 @@ try {
         $script:ManualSetupSwitches
     }
     $interruptedRes = Invoke-ProgramResult -File $NewSetup -Arguments $lockSwitches -Seconds 30
-    if (-not $interruptedRes.TimedOut -and $interruptedRes.ExitCode -eq 0) {
+    if ($interruptedRes.TimedOut) { throw "[$lockCtx] Setup timed out on a locked file" }
+    if ($interruptedRes.ExitCode -eq 0) {
         throw "[$lockCtx] Setup unexpectedly succeeded while $facetExe was held open by another process"
     }
     Write-Host "[$lockCtx] Setup stopped cleanly on locked file (exit=$($interruptedRes.ExitCode), timedOut=$($interruptedRes.TimedOut))"
@@ -822,9 +856,12 @@ finally {
 # With /RELAUNCH, DeinitializeSetup must restart Core on failure; only manual Setup
 # leaves Core stopped on failure.
 if (($lockSwitches -notcontains '/RELAUNCH') -and (@(Get-CoreProcesses).Count -eq 0)) {
-    Start-Process -FilePath $facetExe | Out-Null
+    Start-Process -FilePath $facetExe -WindowStyle Hidden | Out-Null
 }
-$afterLockProcs = @(Wait-Applied -Seconds 30)
+if ((Get-FileHash -LiteralPath $facetExe).Hash -ne $beforeLockHash) {
+    throw "[$lockCtx] locked Core was replaced"
+}
+$afterLockProcs = @(Wait-Applied -Seconds 30 -ExcludePid $beforeLock[0].Id)
 if ($afterLockProcs.Count -ne 1) {
     throw "[$lockCtx] expected 1 working Core after interrupted update, found $($afterLockProcs.Count)"
 }
