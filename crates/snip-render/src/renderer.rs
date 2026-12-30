@@ -3612,18 +3612,17 @@ impl Target {
         self.signals_held_back = on;
     }
 
-    /// Waits until the display has taken a frame, however long that takes, and leaves the
-    /// signal for the next [`Target::frame_ready`] to take. False for a target not paced.
+    /// Waits up to a minute for the display to take a frame. Leaves the signal for
+    /// [`Target::frame_ready`]. False on timeout or for a target without pacing.
     #[cfg(any(test, feature = "test-support"))]
     pub fn wait_for_signal(&mut self) -> bool {
         let Some(h) = self.frame_waitable() else {
             return false;
         };
         // SAFETY: a live handle owned by this target.
-        self.signal_waited_for |=
-            unsafe { WaitForSingleObject(h, windows::Win32::System::Threading::INFINITE) }
-                == WAIT_OBJECT_0;
-        self.signal_waited_for
+        let received = unsafe { WaitForSingleObject(h, 60_000) } == WAIT_OBJECT_0;
+        self.signal_waited_for |= received;
+        received
     }
 
     /// How many `SyncInterval = 0` swap-chain presents completed on this target.

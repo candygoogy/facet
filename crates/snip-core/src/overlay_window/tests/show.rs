@@ -8113,9 +8113,10 @@ fn p9_stalled_game_worker_closes_within_bound_unblocks_next_sessions_and_fences_
                 let (lock, cv) = &*self.stall_gate;
                 let mut g = lock.lock().unwrap();
                 g.0 = true;
-                while !g.1 {
-                    g = cv.wait(g).unwrap();
-                }
+                let (g, _) = cv
+                    .wait_timeout_while(g, Duration::from_secs(60), |g| !g.1)
+                    .unwrap();
+                assert!(g.1, "the test never released the stalled worker");
             }
             true
         }
@@ -8206,7 +8207,7 @@ fn p9_stalled_game_worker_closes_within_bound_unblocks_next_sessions_and_fences_
         (p.generation, p.reply.clone())
     };
     entered_rx
-        .recv()
+        .recv_timeout(Duration::from_secs(60))
         .expect("worker 1 must enter stalled AttachThreadInput");
     {
         let mut st = overlay.state.borrow_mut();
@@ -8231,7 +8232,7 @@ fn p9_stalled_game_worker_closes_within_bound_unblocks_next_sessions_and_fences_
     // The reply first: frames settled before it would run the overlay's own 500 ms wait for
     // it on the real clock.
     let (desk_gen, desk_set) = posted_rx
-        .recv()
+        .recv_timeout(Duration::from_secs(60))
         .expect("desktop capture must run on fresh worker while worker 1 stays stalled");
     assert!(desk_set);
     assert_eq!(helper.active_epoch(), 2);
@@ -8262,7 +8263,7 @@ fn p9_stalled_game_worker_closes_within_bound_unblocks_next_sessions_and_fences_
     overlay.set_full_screen_game(Some(Some(bounds)));
     show_grey_rectangle(&mut overlay, &layout, true, Activation::Focused);
     let (game3_gen, game3_set) = posted_rx
-        .recv()
+        .recv_timeout(Duration::from_secs(60))
         .expect("next game session must not queue behind stalled worker 1");
     assert!(game3_set);
     overlay
