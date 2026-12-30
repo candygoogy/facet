@@ -117,15 +117,8 @@ impl Samples {
         if self.crop != layout.source() {
             return None;
         }
-        accent(layout, doc, |p| {
-            let index = |offset: i32, side: u32| (offset as u32 * side.min(128)) / side;
-            self.values
-                .pixel(
-                    index(p.x - self.crop.left, self.crop.width()),
-                    index(p.y - self.crop.top, self.crop.height()),
-                )
-                .unwrap_or_default()
-        })
+        let pixels = self.values.bgra.as_chunks::<4>().0;
+        snip_draw::frame::accent_samples(layout, doc, |index, _| pixels[index])
     }
 }
 
@@ -137,6 +130,33 @@ mod tests {
         spotlight::{Light, Spotlight},
     };
     use snip_geometry::Region;
+
+    #[test]
+    fn neighbouring_grid_cells_keep_their_own_colour_on_odd_sized_pictures() {
+        let size = Size { w: 129, h: 129 };
+        let crop = bounds(size);
+        let doc = Document::new(size);
+        let mut grid = Samples::new(crop);
+        let mut full = Bitmap::new(size);
+        // Only one saturated blue cell and one red. Cell zero must not
+        // get an extra vote from its neighbour when the stride is 129/128.
+        for (x, colour) in [(0, [0, 0, 255, 255]), (2, [255, 0, 0, 255])] {
+            grid.values.bgra.as_chunks_mut::<4>().0[x] = colour;
+            full.bgra.as_chunks_mut::<4>().0[x] = colour;
+        }
+        let sheet = Layout::new(
+            crop,
+            Shape {
+                corners: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            grid.hue(&doc, sheet),
+            hue(&doc, sheet, Picture::Finished(&full))
+        );
+    }
 
     #[test]
     fn picker_and_match_use_the_finished_cropped_picture() {
@@ -222,5 +242,67 @@ mod tests {
             );
         }
         assert!(crate::sample_picture(&r, &image, &doc, crop, crop).is_none());
+    }
+
+    #[test]
+    fn native_grid_discards_stale_results_and_reweights_without_rereading() {
+        let r = Renderer::new(crate::Backend::Software).unwrap();
+        let size = Size { w: 512, h: 290 };
+        let crop = Rect {
+            left: 16,
+            top: 11,
+            right: 502,
+            bottom: 283,
+        };
+        let mut base = Bitmap::new(size);
+        for (i, p) in base.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *p = if i % 512 < 158 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            };
+        }
+        let base = Arc::new(base);
+        let mut doc = Document::new(size);
+        doc.set_crop(Some(crop));
+        doc.set_spotlight(
+            Spotlight {
+                dim: 60,
+                blur: 100,
+                lights: vec![Light {
+                    rect: Rect { right: 158, ..crop },
+                    part: None,
+                }],
+            },
+            false,
+        );
+        doc.add(Object::Redaction(Redaction {
+            rect: Rect {
+                left: 16,
+                top: 11,
+                right: 158,
+                bottom: 283,
+            }
+            .into(),
+        }));
+        assert!(!Samples::independent(&doc));
+        assert!(Samples::painted(&r, &base, &doc, crop, || true).is_none());
+        let grid = Samples::painted(&r, &base, &doc, crop, || false).unwrap();
+        let full = crate::flatten(&r, &base, &doc, Point::default(), &Region::Rect(crop)).unwrap();
+        for corners in [0, 13, 32] {
+            let sheet = Layout::new(
+                crop,
+                Shape {
+                    corners,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                grid.hue(&doc, sheet),
+                hue(&doc, sheet, Picture::Finished(&full))
+            );
+        }
+        assert!(grid.values.bgra.len() <= 128 * 128 * 4);
     }
 }

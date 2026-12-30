@@ -7519,6 +7519,7 @@ impl State {
         self.target = None;
         self.image = None;
         self.picture_layer.get_mut().take();
+        self.reset_samples();
         self.painted = None;
         self.shared_output = SharedOutput::default();
         // An automatic copy on the lost device never comes: the next step copies again.

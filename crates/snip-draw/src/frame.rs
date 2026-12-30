@@ -54,11 +54,21 @@ pub fn accent(
     doc: &Document,
     mut pixel: impl FnMut(Point) -> [u8; 4],
 ) -> Option<f32> {
+    accent_samples(layout, doc, |_, point| pixel(point))
+}
+
+/// As [`accent`], with the same grid index that [`samples`] supplied.
+/// Read a cached grid directly, without rounding picture positions twice.
+pub fn accent_samples(
+    layout: Layout,
+    doc: &Document,
+    mut pixel: impl FnMut(usize, Point) -> [u8; 4],
+) -> Option<f32> {
     let mut buckets = [(0f32, 0f32); 36];
     // Bin by 10 degrees. Strong colours on small controls should beat the
     // near-white background without letting a single bright pixel decide.
-    visit(layout.source(), doc, layout.radius(), |_, p| {
-        let [b, g, r, a] = pixel(p);
+    visit(layout.source(), doc, layout.radius(), |i, p| {
+        let [b, g, r, a] = pixel(i, p);
         if a == 0 {
             return;
         }
