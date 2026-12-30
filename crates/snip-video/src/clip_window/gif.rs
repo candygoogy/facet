@@ -12,7 +12,9 @@ use super::*;
 
 use std::cell::Cell;
 
-use snip_media::{GIF_MAX_SECONDS, GifSizes, estimate_gif_sizes, export_gif, release_gif_device};
+use snip_media::{
+    GIF_MAX_SECONDS, GifSizes, estimate_gif_sizes, export_gif_to, release_gif_device,
+};
 use snip_render::{
     GIF_WIDTHS, GifPanelState, gif_too_long_dialog, paint_gif_too_long_dialog, segment_glide,
 };
@@ -298,7 +300,7 @@ fn write_gif(
     src: &Path,
     range: Option<TrimRange>,
     opts: snip_media::GifOptions,
-    to: &Path,
+    target: snip_media::Destination<'_>,
     cancel: &AtomicBool,
     percent: &dyn Fn(u8),
 ) -> GifEnd {
@@ -306,7 +308,8 @@ fn write_gif(
     if cancel.load(Ordering::Relaxed) {
         return GifEnd::Cancelled;
     }
-    let r = export_gif(src, range, opts, to, gif_feedback(cancel, percent));
+    let to = target.path();
+    let r = export_gif_to(src, range, opts, target, gif_feedback(cancel, percent));
     match r {
         Ok(()) => GifEnd::Done(to.to_path_buf()),
         Err(MediaError::Cancelled) => GifEnd::Cancelled,
@@ -1205,11 +1208,14 @@ fn export_to_chosen(
     let Some(to) = (seams.save_dialog)(owner, &gif_name(src), &folder) else {
         return GifEnd::Cancelled;
     };
+    let Ok(target) = snip_media::Destination::checked(&to) else {
+        return GifEnd::Failed;
+    };
     if external && !separate_destination(src, &to) {
         return GifEnd::Failed;
     }
     told(0);
-    write_gif(src, range, opts, &to, cancel, told)
+    write_gif(src, range, opts, target, cancel, told)
 }
 
 /// Copy to a fresh name in the data folder (the newest
@@ -1239,7 +1245,10 @@ fn copy_gif(
         return GifEnd::Failed;
     }
     copy_into(&folder, src, cancel, publish, |to| {
-        write_gif(src, range, opts, to, cancel, told)
+        let Ok(target) = snip_media::Destination::checked(to) else {
+            return GifEnd::Failed;
+        };
+        write_gif(src, range, opts, target, cancel, told)
     })
 }
 
@@ -1363,7 +1372,14 @@ mod tests {
         };
 
         // If we try to write, even reserving a file for Export would fail.
-        let export = write_gif(&src, None, opts, &dest, &cancel, &told);
+        let export = write_gif(
+            &src,
+            None,
+            opts,
+            snip_media::Destination::checked(&dest).unwrap(),
+            &cancel,
+            &told,
+        );
         assert_eq!(export, GifEnd::Cancelled);
         let copy = copy_gif(&src, None, opts, &seams, &cancel, &told, &publish);
         assert_eq!(copy, GifEnd::Cancelled);

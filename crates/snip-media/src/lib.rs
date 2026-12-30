@@ -39,12 +39,14 @@ pub use encoder::{
 #[doc(hidden)]
 pub use finish::{FinishStep, TableSample, TableTrack, finish_in_place_until, plain_tables};
 pub use gif_export::{
-    GifOptions, GifSizes, estimate_gif_bytes, estimate_gif_sizes, export_gif, release_gif_device,
-    strip_thumbnails,
+    GifOptions, GifSizes, estimate_gif_bytes, estimate_gif_sizes, export_gif, export_gif_to,
+    release_gif_device, strip_thumbnails,
 };
 pub use player::{Player, PlayerSnapshot};
 pub use recorder::{Armed, MIN_FREE_BYTES, Recorder, RecorderHooks, Summary, THUMBNAIL_MAX};
-pub use remux::{remux_by_copy, remux_to_plain, remux_unless, reserve_temporary};
+pub use remux::{
+    Destination, move_new, remux_by_copy, remux_to_plain, remux_unless, reserve_temporary,
+};
 pub use source::{Source, SourceEvent, expected_video_size};
 pub use timeline::*;
 pub use trim::{TrimRoute, trim, trim_by, trim_cancellable, trimmed_name};

@@ -600,13 +600,18 @@ fn dialog_error(stage: &'static str, error: &windows::core::Error) {
 /// Returns the chosen path, or `None` if the user cancelled or the dialog could not open.
 /// Call it on a UI thread, as [`save_as_dialog`].
 pub fn save_video_dialog(owner: isize, suggested: &str, folder: &Path) -> Option<PathBuf> {
-    save_one_type(owner, suggested, folder, "MP4 video", "*.mp4", "mp4")
+    save_one_type(owner, suggested, folder, "MP4 video", "*.mp4", "mp4", false)
+}
+
+/// A trim is a new copy. The caller asks again if the chosen name is taken.
+pub fn save_trim_dialog(owner: isize, suggested: &str, folder: &Path) -> Option<PathBuf> {
+    save_one_type(owner, suggested, folder, "MP4 video", "*.mp4", "mp4", true)
 }
 
 /// The Save as dialog for a GIF: one file type, "GIF" (`*.gif`), opened in `folder`.
 /// Returns the chosen path, or `None` if the user cancelled or the dialog could not open.
 pub fn save_gif_dialog(owner: isize, suggested: &str, folder: &Path) -> Option<PathBuf> {
-    save_one_type(owner, suggested, folder, "GIF", "*.gif", "gif")
+    save_one_type(owner, suggested, folder, "GIF", "*.gif", "gif", false)
 }
 
 fn save_one_type(
@@ -616,6 +621,7 @@ fn save_one_type(
     type_name: &str,
     spec: &str,
     extension: &str,
+    trim: bool,
 ) -> Option<PathBuf> {
     let _com = Com::init(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
     let folder_name = wide_path(folder);
@@ -646,10 +652,15 @@ fn save_one_type(
         {
             let _ = dialog.SetFolder(&item);
         }
-        let options = dialog.GetOptions().ok()?;
-        dialog
-            .SetOptions(options | FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM)
-            .ok()?;
+        let options = dialog.GetOptions().ok()? | FOS_FORCEFILESYSTEM;
+        if trim {
+            dialog
+                .SetTitle(windows::core::w!("Save trimmed video with a new name"))
+                .ok()?;
+            dialog.SetOptions(options & !FOS_OVERWRITEPROMPT).ok()?;
+        } else {
+            dialog.SetOptions(options | FOS_OVERWRITEPROMPT).ok()?;
+        }
         // Cancelling gives an error too.
         dialog.Show(parent).ok()?;
         let item = dialog.GetResult().ok()?;

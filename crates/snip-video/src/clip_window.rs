@@ -931,6 +931,57 @@ pub fn load_clip(
     play_file(path, device)
 }
 
+type ExternalSource = std::sync::OnceLock<snip_win::transfer_file::ExternalClip>;
+
+// Bound slow disk and network reads even when their windows close first.
+static VALIDATING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const MAX_VALIDATING: usize = 4;
+struct Validation;
+impl Validation {
+    fn begin() -> Result<Self, &'static str> {
+        VALIDATING
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_VALIDATING).then_some(n + 1)
+            })
+            .map(|_| Self)
+            .map_err(|_| "Other videos are opening. Try again in a moment")
+    }
+}
+impl Drop for Validation {
+    fn drop(&mut self) {
+        VALIDATING.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn load_external<T, E>(
+    guard: &ExternalSource,
+    path: &Path,
+    cancelled: &dyn Fn() -> bool,
+    play: impl FnOnce() -> Result<T, E>,
+) -> Result<T, &'static str> {
+    let opened = if guard.get().is_none() {
+        let _slot = Validation::begin()?;
+        Some(snip_win::transfer_file::ExternalClip::open_unless(
+            path, cancelled,
+        )?)
+    } else {
+        None
+    };
+    if cancelled() {
+        return Err("Opening cancelled");
+    }
+    let player = play().map_err(|_| {
+        opened
+            .as_ref()
+            .or_else(|| guard.get())
+            .map_or(OPEN_FAILED, |lock| lock.playback_error())
+    })?;
+    if let Some(lock) = opened {
+        let _ = guard.set(lock);
+    }
+    Ok(player)
+}
+
 // The external path must never enter the remux branch, even on a device reset.
 fn play_file(path: &Path, device: &ID3D11Device) -> Result<Player, MediaError> {
     let t0 = Instant::now();
@@ -1139,8 +1190,9 @@ type TrimReadoutsCache = (TrimRange, u8, [(String, String); 2]);
 struct State {
     hwnd: HWND,
     path: PathBuf,
-    external: Option<Arc<std::sync::OnceLock<snip_win::transfer_file::ExternalClip>>>,
+    external: Option<Arc<ExternalSource>>,
     sharing: Option<snip_win::share::Job>,
+    polling_share: bool,
     opening_trim: Option<Arc<std::fs::File>>,
     failed_save: bool,
     renderer: Rc<Renderer>,
@@ -1462,6 +1514,14 @@ impl ClipWindow {
 
     /// Shows it in front (another `OpenClip` for the same file).
     pub fn bring_to_front(&self) {
+        if let Ok(mut state) = self.state.try_borrow_mut()
+            && state.external.is_some()
+            && !state.loading
+            && state.player.is_none()
+            && !state.closed
+        {
+            state.load(None);
+        }
         let hwnd = self.hwnd();
         if self.state.try_borrow().is_ok_and(|s| s.shown) {
             let _ = snip_win::bring_to_front(hwnd);
@@ -1491,14 +1551,16 @@ impl ClipWindow {
             if !s.share_ready() {
                 return;
             }
+            s.polling_share = true;
             (job, s.hwnd.0 as isize)
         };
         // ShowShareUIForWindow can pump messages. Release the window borrow first.
         let result = job.poll(owner);
-        if let Ok(mut s) = self.state.try_borrow_mut()
-            && s.sharing.is_none()
-            && s.share_ready()
-        {
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            s.polling_share = false;
+            if s.sharing.is_some() || !s.share_ready() {
+                return;
+            }
             if result.is_err() {
                 s.show_toast(ToastKind::Problem, snip_win::share::FAILED);
             } else if !job.finished() {
@@ -1772,6 +1834,7 @@ impl State {
             path,
             external: external.then(Default::default),
             sharing: None,
+            polling_share: false,
             opening_trim: None,
             failed_save: false,
             built_on: renderer.generation(),
@@ -1949,16 +2012,7 @@ impl State {
                 };
                 let cancelled = || closing.load(Ordering::SeqCst);
                 let r = if let Some(guard) = external {
-                    let source = if let Some(lock) = guard.get() {
-                        Ok(lock)
-                    } else {
-                        snip_win::transfer_file::ExternalClip::open(&path)
-                            .map(|lock| guard.get_or_init(|| lock))
-                    };
-                    source
-                        .and_then(|lock| {
-                            play_file(&path, &device).map_err(|_| lock.playback_error())
-                        })
+                    load_external(&guard, &path, &cancelled, || play_file(&path, &device))
                         .map_err(str::to_owned)
                 } else {
                     load_clip(&path, &device, &remuxing, &cancelled).map_err(|e| e.to_string())
@@ -2042,6 +2096,9 @@ impl State {
                 }
             }
             Err(reason) => {
+                if self.external.is_some() {
+                    self.external = Some(Arc::default());
+                }
                 warn!("clip: cannot open");
                 if self.play_queued {
                     self.play_queued = false;
@@ -3334,6 +3391,9 @@ impl State {
 
     fn share(&mut self) {
         use snip_win::share::{Clip, FAILED, Job, PREPARING, Prepared};
+        if self.sharing.is_some() || self.polling_share {
+            return;
+        }
         if !self.share_ready() {
             self.show_toast(ToastKind::Problem, FAILED);
             return;
@@ -3346,7 +3406,6 @@ impl State {
         let path = self.path.clone();
         let guard = self.external.clone();
         let worker = TempWorker::new();
-        self.sharing = None;
         match Job::start(self.wake.clone(), move |cancelled| {
             let _worker = worker;
             let _guard = guard;
@@ -4543,6 +4602,9 @@ fn copy_clip(
     cut: &dyn Fn() -> bool,
     progressed: &dyn Fn(),
 ) -> bool {
+    let Ok(destination) = snip_media::Destination::checked(to) else {
+        return false;
+    };
     if external && !separate_destination(from, to) {
         return false;
     }
@@ -4554,7 +4616,7 @@ fn copy_clip(
         return true;
     }
     match std::fs::File::open(from) {
-        Ok(mut src) => copy_through_temp(&mut src, to, cut, progressed),
+        Ok(mut src) => copy_through_temp(&mut src, destination, cut, progressed),
         Err(e) => {
             warn!(code = e.raw_os_error(), "clip: cannot read source for save");
             false
@@ -4579,6 +4641,32 @@ pub(crate) fn hold_cancelled_strip(give_back: Option<Wake>) -> impl FnOnce() {
 mod tests {
     use super::*;
     use crate::test_dir::TestDir;
+
+    #[test]
+    fn windows_review_external_validation_has_a_limit() {
+        let mut slots: Vec<_> = (0..MAX_VALIDATING)
+            .map(|_| Validation::begin().unwrap())
+            .collect();
+        assert!(Validation::begin().is_err());
+        slots.pop();
+        assert!(Validation::begin().is_ok());
+    }
+
+    #[test]
+    fn windows_review_failed_decoder_releases_the_source_and_retries() {
+        let dir = TestDir::new("decoder-failure");
+        let path = std::path::absolute(dir.join("valid.mp4")).unwrap();
+        std::fs::write(&path, b"\0\0\0\x08ftyp\0\0\0\x09moov1\0\0\0\x09mdat2").unwrap();
+        let guard = ExternalSource::default();
+        assert!(load_external(&guard, &path, &|| false, || Err::<(), _>(())).is_err());
+        assert!(guard.get().is_none());
+        let moved = path.with_extension("tmp");
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::rename(&moved, &path).unwrap();
+        assert!(load_external(&guard, &path, &|| true, || Ok::<_, ()>(())).is_err());
+        load_external(&guard, &path, &|| false, || Ok::<_, ()>(())).unwrap();
+        assert!(guard.get().is_some());
+    }
 
     #[test]
     fn external_clip_actions_respect_the_right_edge_and_never_offer_delete() {

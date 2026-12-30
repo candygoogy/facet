@@ -281,10 +281,11 @@ pub(super) fn save_temp_path(to: &Path) -> std::path::PathBuf {
 /// file). True once `to` is written.
 pub(crate) fn copy_through_temp(
     src: &mut dyn Read,
-    to: &Path,
+    destination: snip_media::Destination<'_>,
     cut: &dyn Fn() -> bool,
     progressed: &dyn Fn(),
 ) -> bool {
+    let to = destination.path();
     let (temp, file) = match snip_media::reserve_temporary(|| save_temp_path(to)) {
         Ok(reserved) => reserved,
         Err(e) => {
@@ -295,7 +296,7 @@ pub(crate) fn copy_through_temp(
             return false;
         }
     };
-    let done = write_blocks(src, file, cut, progressed).and_then(|()| std::fs::rename(&temp, to));
+    let done = write_blocks(src, file, cut, progressed).and_then(|()| destination.place(&temp));
     if let Err(e) = &done {
         warn!(code = e.raw_os_error(), "clip: cannot save copy");
         let _ = std::fs::remove_file(&temp);
@@ -549,7 +550,7 @@ not toml = = ="
             std::fs::write(&occupied, b"someone else")?;
             assert!(copy_through_temp(
                 &mut &b"video"[..],
-                &to,
+                snip_media::Destination::checked(&to)?,
                 &|| false,
                 &|| {}
             ));
@@ -557,6 +558,30 @@ not toml = = ="
             assert_eq!(std::fs::read(occupied)?, b"someone else");
         }
         Ok(())
+    }
+
+    #[test]
+    fn windows_review_save_as_preserves_a_late_arrival() {
+        let dir = TestDir::new("save-late");
+        let to = dir.join("Recording.mp4");
+        let mut bytes = &b"new"[..];
+        let saved = copy_through_temp(
+            &mut bytes,
+            snip_media::Destination::checked(&to).unwrap(),
+            &|| false,
+            &|| {
+                std::fs::write(&to, b"later").unwrap();
+            },
+        );
+        assert!(!saved);
+        assert_eq!(std::fs::read(&to).unwrap(), b"later");
+        assert!(copy_through_temp(
+            &mut &b"confirmed"[..],
+            snip_media::Destination::checked(&to).unwrap(),
+            &|| false,
+            &|| {}
+        ));
+        assert_eq!(std::fs::read(&to).unwrap(), b"confirmed");
     }
 
     /// A Save as copy cut short leaves neither its temporary nor a part
@@ -570,7 +595,12 @@ not toml = = ="
             left: 4 << 20,
             cut: Some(&cut),
         };
-        let saved = copy_through_temp(&mut slow, &to, &|| cut.load(Ordering::SeqCst), &|| {});
+        let saved = copy_through_temp(
+            &mut slow,
+            snip_media::Destination::checked(&to).unwrap(),
+            &|| cut.load(Ordering::SeqCst),
+            &|| {},
+        );
         assert!(!saved);
         assert_eq!(files(&dir), Vec::<String>::new());
         let mut whole = Slow {
@@ -579,7 +609,12 @@ not toml = = ="
         };
         let blocks = std::cell::Cell::new(0);
         let progressed = || blocks.set(blocks.get() + 1);
-        assert!(copy_through_temp(&mut whole, &to, &|| false, &progressed));
+        assert!(copy_through_temp(
+            &mut whole,
+            snip_media::Destination::checked(&to).unwrap(),
+            &|| false,
+            &progressed
+        ));
         assert!(blocks.get() >= 2, "each block is told");
         assert_eq!(files(&dir), ["Recording.mp4"]);
         assert_eq!(std::fs::metadata(&to).map(|m| m.len()).ok(), Some(100_000));

@@ -6,7 +6,7 @@ use super::*;
 
 use std::sync::atomic::AtomicU32;
 
-use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+use snip_media::move_new;
 
 /// Trim mode's own keys: Enter applies, Esc cancels (both once per press, without Ctrl),
 /// only while `trimming`.
@@ -257,6 +257,15 @@ fn trim_feedback(cancel: &AtomicBool, percent: &dyn Fn(u32)) -> impl Fn(f32) -> 
     }
 }
 
+fn ask_for_trim(mut ask: impl FnMut() -> Option<PathBuf>) -> Option<PathBuf> {
+    loop {
+        let path = ask()?;
+        if !path.try_exists().ok()? {
+            return Some(path);
+        }
+    }
+}
+
 /// The trim job, as the window's worker runs it: frames `range` of `src` into a temporary
 /// file beside it, then placed as "<name> (trimmed).mp4" ([`place_trimmed`]);
 /// `percent` is told each time the whole percent done advances; `cancel` stops it. A
@@ -360,32 +369,6 @@ pub(super) fn place_copy(
             }
             Err(e) => return Err(e),
         }
-    }
-}
-
-/// Renames `from` to `to` in the same folder, failing (`AlreadyExists`) rather than
-/// replacing a file at `to`.
-fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
-    let (from_w, to_w) = (
-        HSTRING::from(long_form(from).as_os_str()),
-        HSTRING::from(long_form(to).as_os_str()),
-    );
-    // SAFETY: both strings are NUL-terminated and live through the call. Without
-    // MOVEFILE_REPLACE_EXISTING the move fails when `to` exists.
-    unsafe { MoveFileExW(&from_w, &to_w, MOVEFILE_WRITE_THROUGH) }
-        .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xffff))
-}
-
-/// `path` in Windows' extended-length form (`\\?\...`) near or past `MAX_PATH`, which plain
-/// Win32 calls such as `MoveFileExW` need; shorter paths as they are.
-fn long_form(path: &Path) -> PathBuf {
-    const SHORT: usize = 240;
-    if path.as_os_str().len() < SHORT {
-        return path.to_path_buf();
-    }
-    match (path.parent().map(std::fs::canonicalize), path.file_name()) {
-        (Some(Ok(folder)), Some(name)) => folder.join(name),
-        _ => path.to_path_buf(),
     }
 }
 
@@ -735,7 +718,13 @@ impl State {
                         .and_then(|n| n.to_str())
                         .unwrap_or("Trimmed video");
                     let folder = src.parent().unwrap_or(Path::new(""));
-                    match snip_output::save_video_dialog(owner, name, folder) {
+                    match ask_for_trim(|| {
+                        if flag.load(Ordering::Relaxed) {
+                            None
+                        } else {
+                            snip_output::save_trim_dialog(owner, name, folder)
+                        }
+                    }) {
                         Some(to) => write_trim(&src, range, &flag, &told, Some(&to)),
                         None => Err(MediaError::Cancelled),
                     }
@@ -1143,6 +1132,18 @@ mod tests {
                 assert_eq!(d.frame_at(&t, grab, frames), at);
             }
         }
+    }
+
+    #[test]
+    fn windows_review_trim_asks_for_an_unused_name_before_encoding() {
+        let dir = TestDir::new("trim-choice");
+        let taken = dir.join("old.mp4");
+        let fresh = dir.join("new.mp4");
+        std::fs::write(&taken, b"keep").unwrap();
+        let mut choices = [taken.clone(), fresh.clone()].into_iter();
+        assert_eq!(ask_for_trim(|| choices.next()), Some(fresh));
+        let mut cancel = [taken].into_iter();
+        assert_eq!(ask_for_trim(|| cancel.next()), None);
     }
 
     /// Placing a trimmed copy in a deep folder whose destination crosses Windows' 260-char

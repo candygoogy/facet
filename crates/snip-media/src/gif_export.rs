@@ -110,7 +110,20 @@ pub fn export_gif(
     dst: &Path,
     progress: impl Fn(f32) -> bool,
 ) -> Result<(), MediaError> {
-    place_gif(dst, |mut file| {
+    let target = crate::Destination::checked(dst).map_err(|e| MediaError::Disk(e.to_string()))?;
+    export_gif_to(src, range, opts, target, progress)
+}
+
+/// Encode using the destination checked when the Save dialog returned.
+pub fn export_gif_to(
+    src: &Path,
+    range: Option<TrimRange>,
+    opts: GifOptions,
+    target: crate::Destination<'_>,
+    progress: impl Fn(f32) -> bool,
+) -> Result<(), MediaError> {
+    let dst = target.path();
+    place_gif(target, |mut file| {
         let disk = |e: std::io::Error| MediaError::Disk(format!("{}: {e}", dst.display()));
         let write = |kept, file| -> Result<_, MediaError> {
             let mut sink = BufWriter::with_capacity(64 * 1024, file);
@@ -146,12 +159,13 @@ pub fn export_gif(
 }
 
 fn place_gif(
-    dst: &Path,
+    target: crate::Destination<'_>,
     write: impl FnOnce(std::fs::File) -> Result<(), MediaError>,
 ) -> Result<(), MediaError> {
+    let dst = target.path();
     let disk = |e: std::io::Error| MediaError::Disk(format!("{}: {e}", dst.display()));
     let (temp, file) = reserve_temporary(|| temporary_path(dst)).map_err(disk)?;
-    let result = write(file).and_then(|()| std::fs::rename(&temp, dst).map_err(disk));
+    let result = write(file).and_then(|()| target.place(&temp).map_err(disk));
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
@@ -1833,7 +1847,7 @@ mod tests {
         // Refuse the first or a later quantiser, then the writer.
         for started in 0..=3 {
             crate::clip_worker::REFUSE_AFTER.set(Some(started));
-            let result = place_gif(&dst, |mut file| {
+            let result = place_gif(crate::Destination::checked(&dst).unwrap(), |mut file| {
                 with_workers(3, 1, 1, &mut file, |_| panic!("decoder started")).map(|_| ())
             });
             assert!(matches!(result, Err(MediaError::Encoder(_))));
@@ -1910,6 +1924,26 @@ mod tests {
     }
 
     #[test]
+    fn windows_review_gif_preserves_a_late_arrival() -> std::io::Result<()> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("gif-late-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let to = dir.join("late.gif");
+        let saved = place_gif(crate::Destination::checked(&to)?, |mut out| {
+            out.write_all(b"new").unwrap();
+            std::fs::write(&to, b"later").unwrap();
+            Ok(())
+        });
+        let result = std::fs::read(&to)?;
+        std::fs::remove_file(to)?;
+        std::fs::remove_dir(dir)?;
+        assert!(saved.is_err());
+        assert_eq!(result, b"later");
+        Ok(())
+    }
+
+    #[test]
     fn occupied_gif_temporaries_survive_an_export() -> std::io::Result<()> {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/tmp")
@@ -1927,7 +1961,7 @@ mod tests {
             let occupied = format!("{prefix}-{}.facet-tmp", n + 1);
             std::fs::write(&occupied, b"someone else")?;
             std::fs::write(&to, b"original")?;
-            let result = place_gif(&to, |mut file| {
+            let result = place_gif(crate::Destination::checked(&to)?, |mut file| {
                 file.write_all(b"partial").unwrap();
                 Err(MediaError::Cancelled)
             });
