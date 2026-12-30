@@ -22,8 +22,9 @@ class InstallerTests(unittest.TestCase):
         step = SCRIPT.split("procedure CurStepChanged(", 1)[1].split("\nend;", 1)[0]
         self.assertRegex(step, r"if CurStep = ssInstall then\s+ReplacePayload\(\);")
         swap = SCRIPT.split("procedure ReplacePayload()", 1)[1].split("\nend;", 1)[0]
-        operations = ["CreateDir(", "ExtractTemporaryFile(", "CopyFile(", "FlushStaged(",
-                      "GetSHA256OfFile(", "GetSpaceOnDisk64(", "MovePayload(Dir",
+        operations = ["CreateDir(", "ExtractTemporaryFile(", "FileSize64(", "GetSpaceOnDisk64(",
+                      "CopyFile(", "FlushStaged(", "GetSHA256OfFile(", "DeleteFile(Temp)",
+                      "CheckUninstallLogs(", "MovePayload(Dir + Payload[I]",
                       "'.old'", "downto 0", "MovePayload(Work", "finally\n    if not RecoverPayload("]
         offsets = [swap.index(op) for op in operations]
         self.assertEqual(offsets, sorted(offsets))
@@ -32,10 +33,12 @@ class InstallerTests(unittest.TestCase):
     def test_interrupted_swap_is_recovered_before_using_any_installed_program(self):
         recovery = SCRIPT.split("function RecoverPayload(", 1)[1].split("\nend;", 1)[0]
         self.assertIn("if not Present(Dir + Payload[0]) then", recovery)
-        self.assertIn("downto 0", recovery)
+        order = ["for I := 0 to", "GuardImage(Dest)", "MovePayload(Dest,",
+                 "CloseHandle(Image)", "if not NeedsRepair then", "downto 0", "MovePayload(Saved"]
+        offsets = [recovery.index(op) for op in order]
+        self.assertEqual(offsets, sorted(offsets))
         # A partial staging directory alone must never retire a live file.
-        self.assertRegex(recovery, r"if Present\(Saved \+ '\.old'\) or DirExists\(Saved \+ '\.absent'\) then\s+"
-                                   r"begin\s+if Present\(Dest\) then\s+MovePayload\(Dest,")
+        self.assertRegex(recovery, r"if \(Backup or DirExists\(Saved \+ '\.absent'\)\) and Present\(Dest\) then")
         self.assertNotIn("DelTree", recovery)
         prepare = SCRIPT.split("function PrepareToInstall(", 1)[1].split("\nend;", 1)[0]
         self.assertLess(prepare.index("RecoverPayload("), prepare.index("RunUpdater("))
@@ -47,14 +50,36 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual([i for i, name in enumerate(re.findall(r"'([^']+)'", manifest))
                           if name.endswith(".exe")], list(range(4)))
         swap = SCRIPT.split("procedure ReplacePayload()", 1)[1].split("\nend;", 1)[0]
-        operations = ["for I := 0 to 3 do", "Images[I] := OpenPayload(", "MovePayload(Dir",
+        operations = ["for I := 0 to 3 do", "Images[I] := GuardImage(", "MovePayload(Dir + Payload[I]",
                       "CloseHandle(Images[I])", "MovePayload(Work"]
         offsets = [swap.index(op) for op in operations]
         self.assertEqual(offsets, sorted(offsets))
-        self.assertIn("$40000000, 4,", swap)
+        guard = SCRIPT.split("function GuardImage(", 1)[1].split("\nend;", 1)[0]
+        self.assertIn("$40000000, 4,", guard)
         recovery = SCRIPT.split("function RecoverPayload(", 1)[1].split("\nend;", 1)[0]
         self.assertLess(recovery.index("MovePayload(Saved"), recovery.index("Result := True;"))
-        self.assertLess(recovery.index("Result := True;"), recovery.index("DeleteFile("))
+        self.assertLess(recovery.index("Result := True;"), recovery.index("DiscardStage("))
+        discard = SCRIPT.split("procedure DiscardStage(", 1)[1].split("\nend;", 1)[0]
+        self.assertIn("DeleteFile(", discard)
+        self.assertNotIn("DelTree", discard)
+
+    def test_existing_uninstall_logs_need_exclusive_read_write_before_retirement(self):
+        logs = SCRIPT.split("procedure CheckUninstallLogs(", 1)[1].split("\nend;", 1)[0]
+        self.assertIn("unins???.dat", logs)
+        self.assertIn("$C0000000, 0, 0, 3", logs)
+        self.assertIn("CloseHandle(", logs)
+
+    def test_failed_restore_cannot_authorize_launching_incomplete_helpers(self):
+        prepare = SCRIPT.split("function PrepareToInstall(", 1)[1].split("\nend;", 1)[0]
+        self.assertLess(prepare.index("if NeedsRepair then"), prepare.index("RunUpdater("))
+        self.assertIn("RestartOnFailure := False;", prepare)
+        self.assertIn("if not RecoverPayload() or NeedsRepair then", SCRIPT.split("usUninstall:", 1)[1])
+        self.assertIn("Existing := NeedsRepair;", SCRIPT)
+        self.assertIn("if NeedsRepair then DiscardStage(", SCRIPT)
+        recovery = SCRIPT.split("function RecoverPayload(", 1)[1].split("\nend;", 1)[0]
+        self.assertRegex(recovery, r"if not Backup and \(not Present\(Dest\) or not Present\(Saved \+ '\.new'\)\) then\s+NeedsRepair := True;")
+        self.assertIn("Another Facet Setup is running.", SCRIPT)
+        self.assertIn("'.saved-'", SCRIPT)
 
     def test_restart_requires_a_known_complete_installation(self):
         failed = SCRIPT.split("procedure DeinitializeSetup()", 1)[1].split("\nend;", 1)[0]
@@ -80,7 +105,7 @@ class InstallerTests(unittest.TestCase):
         self.assertLess(update.index("RunUpdater('prepare')"), update.index("WaitForExit('{#CoreMutex}')"))
         self.assertIn("not Prepared", update)
         self.assertIn("snip-instance-snip-ui", update)
-        self.assertIn("'uninstall'", update)
+        self.assertIn("'uninstall'", prepare)
         self.assertNotIn("QuitCore()", update)
         self.assertIn("snip-instance-snip-video", update)
 
@@ -95,7 +120,7 @@ class InstallerTests(unittest.TestCase):
         self.assertRegex(update, r"if WindowProcess > 0 then\s+"
                                  r"ReopenWindow := CheckForMutexes\('Local\\Facet-Install-Window-\{#AppVersion\}-'"
                                  r"\s+\+ IntToStr\(WindowProcess\)\);")
-        self.assertLess(update.index("ReopenWindow := CheckForMutexes"), update.index("'uninstall'"))
+        self.assertLess(update.index("ReopenWindow := CheckForMutexes"), prepare.index("'uninstall'"))
         self.assertNotIn("ReopenWindow", manual)
         failed = SCRIPT.split("procedure DeinitializeSetup()", 1)[1].split("\nend;", 1)[0]
         self.assertIn("Exec(ExpandConstant('{app}\\facet.exe'), '', '', SW_SHOW, ewNoWait, Code);", failed)
@@ -107,7 +132,11 @@ class InstallerTests(unittest.TestCase):
         self.assertRegex(manual, r"if LegacyCore\(\) then\s+QuitCore\(\)\s+else if "
                          r"\(RunUpdater\('prepare'\) <> 0\) or not WaitForExit\('\{#CoreMutex\}'\) then\s+Exit;")
         # A clip can outlive Core, even when no Core was running to begin with.
-        self.assertRegex(manual, r"end;\s+if CheckForMutexes\('Local\\snip-instance-snip-video'\) then\s+Exit;\s+end;\s+Result := '';")
+        self.assertRegex(manual, r"end;\s+if CheckForMutexes\('Local\\snip-instance-snip-video'\) then\s+Exit;\s+end;")
+        ui = manual.split("if CheckForMutexes('Local\\snip-instance-snip-ui') then", 1)[1]
+        self.assertLess(ui.index("HandElevated()"), ui.index("'uninstall'"))
+        self.assertRegex(ui, r"'uninstall'.*?\s+ewWaitUntilTerminated, Code\) or \(Code <> 0\)")
+        self.assertRegex(ui, r"if not WaitForExit\('Local\\snip-instance-snip-ui'\) then\s+Exit;\s+end;\s+Result := '';")
         legacy = SCRIPT.split("function LegacyCore()", 1)[1].split("\nend;", 1)[0]
         self.assertIn("RegQueryStringValue(HKA, UninstallKey, 'DisplayVersion', Version)", legacy)
         self.assertIn("StrToVersion('0.6.1', Last)", legacy)
