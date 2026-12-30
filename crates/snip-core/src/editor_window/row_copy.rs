@@ -1,4 +1,4 @@
-//! Manual copies of a revision already being saved as edited rows.
+//! Manual copies assembled from the original crop and the edited rows.
 //! Only the reserved storage and immutable input go to the background
 //! thread. A change to the editor cannot change a queued copy.
 use std::sync::{Arc, LazyLock, OnceLock, Weak};

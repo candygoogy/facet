@@ -2321,7 +2321,7 @@ impl Drop for Editor {
             if !s.closed && s.saved_copy.is_some() {
                 s.flush_closing_copy();
             }
-            // A manual copy can still be preparing a save's rows.
+            // A manual copy can still be assembling its rows.
             s.row_copies.finish();
             // Core may end next: a file asked for is written first.
             s.join_save();
@@ -5038,8 +5038,8 @@ impl State {
         }
     }
 
-    /// A hold can own the last reference to the saved pixels. Otherwise
-    /// finish just this edit's read-back, or repaint if it failed.
+    /// Prefer the same edit's saved pixels or automatic read-back. For a
+    /// new crop or a few marks, assemble the rows off the window thread.
     fn manual_picture(&mut self, pending: Option<(u64, Flattening)>) -> Option<row_copy::Source> {
         let saved = self.take_saved_copy();
         #[cfg(test)]
@@ -5051,22 +5051,23 @@ impl State {
                 return Some(row_copy::Source::Ready(pixels));
             }
             let drawing = self.markup.doc.revision();
-            if let Some(shared) = self.shared_output.for_save(drawing) {
-                match shared {
-                    SaveInput::Ready(pixels) => return Some(row_copy::Source::Ready(pixels)),
-                    SaveInput::Rows(rows) => {
-                        if let Some(source) = self.shared_output.building.prepare(rows) {
-                            return Some(source);
+            let rows = match self.shared_output.for_save(drawing) {
+                Some(SaveInput::Ready(pixels)) => return Some(row_copy::Source::Ready(pixels)),
+                Some(SaveInput::Rows(rows)) => Some(rows),
+                None if uses_original_pixels(&self.markup.doc) => None,
+                None => {
+                    if let Some(mut pending) = pending {
+                        match self.shared_output.finish_read_back(drawing, &mut pending) {
+                            Ok(Some(pixels)) => return Some(row_copy::Source::Ready(pixels)),
+                            Ok(None) => {}
+                            Err(e) => warn!("editor: cannot reuse the automatic read-back: {e}"),
                         }
                     }
+                    self.painted_rows(drawing)
                 }
-            }
-            if let Some(mut pending) = pending {
-                match self.shared_output.finish_read_back(drawing, &mut pending) {
-                    Ok(Some(pixels)) => return Some(row_copy::Source::Ready(pixels)),
-                    Ok(None) => {}
-                    Err(e) => warn!("editor: cannot reuse the automatic read-back: {e}"),
-                }
+            };
+            if let Some(source) = rows.and_then(|rows| self.shared_output.building.prepare(rows)) {
+                return Some(source);
             }
         }
         self.output_pixels().map(row_copy::Source::Ready)
@@ -5498,28 +5499,37 @@ impl State {
         if how == Saving::Background
             && !copy
             && !original
-            && let Some(image) = &self.image
+            && self.image.is_some()
             && !self.needs_recovery()
         {
             if let Some(saved) = self.shared_output.for_save(drawing) {
                 return Some(saved);
             }
-            let bounds = self.markup.doc.crop().unwrap_or_else(|| self.full());
-            if let Some(rows) = snip_render::painted_rows(
-                &self.renderer,
-                &self.picture,
-                image,
-                &self.markup.doc,
-                bounds,
-            ) && let Some(picture) =
-                snip_output::save::EditedPicture::new(Arc::clone(&self.picture), bounds, rows)
-            {
-                let picture = Arc::new(picture);
-                self.shared_output.remember_rows(drawing, &picture);
-                return Some(SaveInput::Rows(picture));
+            if let Some(rows) = self.painted_rows(drawing) {
+                return Some(SaveInput::Rows(rows));
             }
         }
         self.save_pixels(drawing).map(SaveInput::Ready)
+    }
+
+    /// The same immutable crop and replacement rows serve Save and Copy.
+    /// On any failure both commands fall back to a normal flattening.
+    fn painted_rows(&mut self, drawing: u64) -> Option<Arc<snip_output::save::EditedPicture>> {
+        let bounds = self.markup.doc.crop().unwrap_or_else(|| self.full());
+        let rows = snip_render::painted_rows(
+            &self.renderer,
+            &self.picture,
+            self.image.as_ref()?,
+            &self.markup.doc,
+            bounds,
+        )?;
+        let picture = Arc::new(snip_output::save::EditedPicture::new(
+            Arc::clone(&self.picture),
+            bounds,
+            rows,
+        )?);
+        self.shared_output.remember_rows(drawing, &picture);
+        Some(picture)
     }
 
     /// The automatic copy can supply a save of the same edit. Keep its
@@ -9735,6 +9745,39 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(s.copy_back.is_none(), "the picture came back");
+    }
+
+    #[test]
+    fn large_manual_copies_share_the_clicked_crop_without_assembling_it_here() {
+        for marked in [false, true] {
+            let e = editor_with_text(pattern(800, 600));
+            let mut s = e.state.borrow_mut();
+            assert!(s.markup.doc.set_crop(Some(rect(11, 13, 781, 582))));
+            if marked {
+                redact_step(&mut s, redaction(20.0));
+            }
+            let expected = s.flattened().unwrap();
+            let first = s.manual_picture(None).unwrap();
+            let second = s.manual_picture(None).unwrap();
+            assert!(matches!(first, row_copy::Source::Pending(_)));
+            assert!(s.shared_output.building.ready().is_none());
+
+            // A later edit cannot change either request.
+            assert!(s.markup.doc.undo());
+            let (send, receive) = std::sync::mpsc::channel();
+            for picture in [first, second] {
+                let send = send.clone();
+                s.row_copies.submit(picture, move |pixels| {
+                    send.send((pixels, std::thread::current().id())).unwrap();
+                });
+            }
+            s.row_copies.finish();
+            let (a, worker) = receive.try_recv().unwrap();
+            let (b, _) = receive.try_recv().unwrap();
+            assert_ne!(worker, std::thread::current().id());
+            assert!(Arc::ptr_eq(&a, &b));
+            assert_eq!(a, expected);
+        }
     }
 
     #[test]
