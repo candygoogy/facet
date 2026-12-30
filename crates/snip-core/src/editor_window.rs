@@ -4055,11 +4055,13 @@ impl State {
                 self.markup.close_flyout();
                 self.history(id == ControlId::Undo);
             }
+            ControlId::Frame if self.markup.doc.frame().is_some() => {
+                self.toggle_flyout(FlyoutKind::Frame(self.frame_panel()));
+            }
             ControlId::Frame => {
                 self.markup.close_flyout();
                 self.frame_item(snip_render::FrameItem::Toggle, Point { x: 0, y: 0 });
             }
-            ControlId::FrameOptions => self.toggle_flyout(FlyoutKind::Frame(self.frame_panel())),
             ControlId::Zoom => self.toggle_flyout(FlyoutKind::Zoom),
             ControlId::More => self.toggle_flyout(FlyoutKind::More {
                 save: self.file.is_some(),
@@ -4084,6 +4086,12 @@ impl State {
                 }
             }
         }
+    }
+
+    fn expand_frame(&mut self) {
+        self.leave_spot();
+        self.markup
+            .open_flyout_of(FlyoutKind::Frame(self.frame_panel()), &self.layout);
     }
 
     fn toggle_flyout(&mut self, kind: FlyoutKind) {

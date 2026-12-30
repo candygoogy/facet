@@ -98,7 +98,7 @@ Click **Spotlight**, then click a part of the picture to keep it bright. Scroll 
 
 Hold Shift to add a light. A fourth replaces the oldest. Click the same part again to remove its light, or click **Clear** to remove them all. **Dim** and **Blur** change the rest of the picture. **Scan text** can still read dimmed words. Use a black box to hide private details.
 
-Click **Frame** to add or remove a frame. Open **Frame options** with the arrow beside it. Choose **Match**, **Gradient**, **Colour**, **Wallpaper** or **None** for a transparent border. Adjust **Space**, **Corners** and **Shadow**. If you choose **Wallpaper**, it goes with the picture when you copy, save or share it.
+Click **Frame** to add a frame. Click it again to open or close its options. To remove the frame, turn off the **Frame** switch in the options. Choose **Match**, **Gradient**, **Colour**, **Wallpaper** or **None** for a transparent border. Adjust **Space**, **Corners** and **Shadow**. If you choose **Wallpaper**, it goes with the picture when you copy, save or share it.
 
 ### Open a picture
 

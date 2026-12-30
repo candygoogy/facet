@@ -53,16 +53,11 @@ fn command_row_spreads_left_centre_and_right() {
         assert!(((first.left + pick.right) / 2 - px(600)).abs() <= 1);
         for c in &row.controls {
             assert_eq!((c.rect.top, c.rect.bottom), (px(4), px(44)), "{:?}", c.id);
-            let width = if c.id == ControlId::FrameOptions {
-                24
-            } else {
-                40
-            };
-            assert_eq!(c.rect.width(), px(width) as u32);
+            assert_eq!(c.rect.width(), px(40) as u32);
         }
         assert_eq!(
-            control(&row, ControlId::Frame).right,
-            control(&row, ControlId::FrameOptions).left
+            row.next_focus(Some(ControlId::Frame), false),
+            ControlId::Zoom
         );
         assert!(in_order(&row), "{scale}%");
     }
@@ -87,6 +82,49 @@ fn a_narrow_row_keeps_its_clusters_apart() {
 }
 
 #[test]
+fn narrow_editor_keeps_all_commands_when_scan_text_or_crop_opens() {
+    for (scale, hidden, minimum) in [(100, 752, 799), (150, 1137, 1209), (200, 1504, 1598)] {
+        assert_eq!(command_row_min_width(&editor_bar(scale)), hidden);
+        let toolbar = |text| {
+            markup_toolbar(
+                ToolbarKind::Editor,
+                scale,
+                Tool::Pen,
+                &default_style(),
+                true,
+                true,
+                text,
+                RecordAction::Hidden,
+            )
+        };
+        let normal = toolbar(TextTools::Off);
+        assert_eq!(command_row_min_width(&normal), minimum);
+        for bar in [normal, toolbar(TextTools::On), crop_toolbar(scale)] {
+            for width in [hidden, minimum, minimum + 1, command_row_min_width(&bar)] {
+                let row = command_row(&bar, width);
+                assert!(in_order(&row));
+                assert!(
+                    row.controls
+                        .iter()
+                        .all(|c| c.rect.left >= 0 && c.rect.right <= width)
+                );
+                assert!(
+                    bar.controls
+                        .iter()
+                        .map(|c| c.id)
+                        .eq(row.controls.iter().map(|c| c.id))
+                );
+                for c in &row.controls {
+                    if c.state != ControlState::Disabled {
+                        assert_eq!(row.hit(crate::common::centre(c.rect)), Some(c.id));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn dividers_split_groups_inside_clusters_only() {
     // A spread row keeps the three clusters apart without extra dividers.
     let row = command_row(&editor_bar(100), 1200);
@@ -98,7 +136,7 @@ fn dividers_split_groups_inside_clusters_only() {
     };
     assert!(between(ControlId::Blur, ControlId::Crop));
     assert!(between(ControlId::Crop, ControlId::ColorPick));
-    assert!(between(ControlId::FrameOptions, ControlId::Zoom));
+    assert!(between(ControlId::Frame, ControlId::Zoom));
     assert!(between(ControlId::Zoom, ControlId::SaveAs));
     for l in &lines {
         assert_eq!(l.width(), 1);

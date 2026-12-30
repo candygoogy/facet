@@ -26,12 +26,12 @@ fn panel(scale: u32, width: i32, height: i32, model: FramePanel) -> (crate::Bar,
     let anchor = bar
         .controls
         .iter()
-        .find(|c| c.id == ControlId::FrameOptions)
+        .find(|c| c.id == ControlId::Frame)
         .unwrap()
         .rect;
     if model.on {
         for c in &mut bar.controls {
-            if matches!(c.id, ControlId::Frame | ControlId::FrameOptions) {
+            if c.id == ControlId::Frame {
                 c.state = ControlState::Checked;
             }
         }
@@ -47,7 +47,7 @@ fn panel(scale: u32, width: i32, height: i32, model: FramePanel) -> (crate::Bar,
 }
 
 #[test]
-fn split_button_and_tracks_fit_and_hit_at_every_scale() {
+fn frame_button_and_tracks_fit_and_hit_at_every_scale() {
     let overlay = markup_toolbar(
         ToolbarKind::Overlay,
         100,
@@ -58,12 +58,7 @@ fn split_button_and_tracks_fit_and_hit_at_every_scale() {
         TextTools::Off,
         RecordAction::Hidden,
     );
-    assert!(
-        !overlay
-            .controls
-            .iter()
-            .any(|c| matches!(c.id, ControlId::Frame | ControlId::FrameOptions))
-    );
+    assert!(!overlay.controls.iter().any(|c| c.id == ControlId::Frame));
     for scale in [100, 125, 150, 175, 200] {
         let px = |d| dip_to_px(d, scale);
         for (w, h) in [(402., 350.), (780., 490.), (1160., 680.)] {
@@ -81,12 +76,9 @@ fn split_button_and_tracks_fit_and_hit_at_every_scale() {
                     .iter()
                     .find(|c| c.id == ControlId::Frame)
                     .unwrap();
-                let arrow = bar
-                    .controls
-                    .iter()
-                    .find(|c| c.id == ControlId::FrameOptions)
-                    .unwrap();
-                assert_eq!(main.rect.right, arrow.rect.left);
+                assert!(crate::controls::paint::has_flyout(main.id));
+                assert_eq!(main.state, ControlState::Checked);
+                assert_eq!(bar.next_focus(Some(main.id), false), ControlId::Zoom);
                 assert!(
                     fly.rect.left >= 0
                         && fly.rect.top >= 0

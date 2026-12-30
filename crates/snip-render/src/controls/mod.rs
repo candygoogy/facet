@@ -222,10 +222,8 @@ pub enum ControlId {
     SaveAs,
     /// The editor's zoom button and flyout.
     Zoom,
-    /// Switch the editor frame on or off.
+    /// Add a frame, or open its options when framed.
     Frame,
-    /// Open Frame options independently of its switch.
-    FrameOptions,
     /// An editor frame option.
     FrameItem(FrameItem),
     /// Select parts to keep bright.

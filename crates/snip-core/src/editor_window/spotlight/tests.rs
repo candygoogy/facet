@@ -21,6 +21,79 @@ fn editor() -> Editor {
     .unwrap()
 }
 
+#[test]
+fn frame_button_adds_then_opens_and_closes_without_changing_the_picture() {
+    let e = editor();
+    let mut s = e.state.borrow_mut();
+    let id = ControlId::Frame;
+    s.toggle_spot();
+    keyboard_drag(&mut s);
+    s.click_toolbar(id, false);
+    assert!(!s.dragging_light() && !s.spotting());
+    assert!(s.markup.doc.frame().is_some() && s.markup.flyout.is_none());
+    let revision = s.markup.doc.revision();
+    s.click_toolbar(id, false);
+    assert!(matches!(
+        s.markup.flyout.as_ref().map(|f| f.kind),
+        Some(FlyoutKind::Frame(_))
+    ));
+    s.click_toolbar(id, false);
+    assert!(s.markup.flyout.is_none());
+    assert_eq!(s.markup.doc.revision(), revision);
+    s.key(EditorKey::Undo);
+    assert!(s.markup.doc.frame().is_none());
+}
+
+#[test]
+fn keyboard_walks_frame_options_and_the_switch_removes_the_frame() {
+    use snip_render::FrameItem;
+    let e = editor();
+    let mut s = e.state.borrow_mut();
+    let button = ControlId::Frame;
+    let rect = s
+        .markup
+        .shown_toolbar()
+        .unwrap()
+        .controls
+        .iter()
+        .find(|c| c.id == button)
+        .unwrap()
+        .rect;
+    s.right_up(Point {
+        x: (rect.left + rect.right) / 2,
+        y: (rect.top + rect.bottom) / 2,
+    });
+    assert!(s.markup.doc.frame().is_none() && s.markup.flyout.is_none());
+    s.row_focus = Some(ControlId::Spotlight);
+    assert!(s.focus_key(VK_RIGHT.0, ArrowMods::default(), false));
+    assert_eq!(s.row_focus, Some(button));
+    assert!(s.focus_key(VK_SPACE.0, ArrowMods::default(), false));
+    assert!(s.markup.doc.frame().is_some() && s.markup.flyout.is_none());
+    assert!(s.focus_key(VK_RETURN.0, ArrowMods::default(), false));
+    let ids: Vec<_> = s
+        .markup
+        .flyout
+        .as_ref()
+        .unwrap()
+        .controls
+        .iter()
+        .map(|c| c.id)
+        .collect();
+    assert!(ids.contains(&ControlId::FrameItem(FrameItem::Reset)));
+    for id in ids {
+        assert_eq!(s.flyout_focus, Some(id));
+        assert!(s.focus_key(VK_TAB.0, ArrowMods::default(), false));
+    }
+    assert_eq!(
+        s.flyout_focus,
+        Some(ControlId::FrameItem(FrameItem::Toggle))
+    );
+    assert!(s.focus_key(VK_SPACE.0, ArrowMods::default(), false));
+    assert!(s.markup.doc.frame().is_none());
+    s.key(EditorKey::Escape);
+    assert!(s.markup.flyout.is_none());
+}
+
 fn drag(s: &mut State) -> Point {
     let point = |x, y| {
         let p = s.view().point(PointF { x, y });
@@ -244,7 +317,7 @@ fn outputs_take_a_live_light_once_and_ignore_later_cancelled_previews() {
     };
     assert_eq!(held.bgra, pixels.bgra);
     assert!(s.dragging_light());
-    s.click_toolbar(ControlId::FrameOptions, false);
+    s.expand_frame();
     assert!(!s.dragging_light());
     s.finish_drag();
     assert_eq!(s.markup.doc.revision(), revision);

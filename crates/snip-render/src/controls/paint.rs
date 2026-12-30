@@ -490,7 +490,6 @@ pub(crate) fn has_chevron(id: ControlId) -> bool {
             id,
             ControlId::ModeMenu
                 | ControlId::MoreTools
-                | ControlId::FrameOptions
                 | ControlId::RedactOptions
                 | ControlId::ColorFormat
                 | ControlId::OutlineColor
@@ -509,6 +508,7 @@ pub(crate) fn has_flyout(id: ControlId) -> bool {
             | ControlId::Shapes
             | ControlId::AddText
             | ControlId::Blur
+            | ControlId::Frame
     )
 }
 
@@ -1546,31 +1546,7 @@ impl Painting<'_> {
             self.raised(p, r, shown.raised);
         }
         if shown.fill[3] > 0 {
-            // Clip an extended round end to a square join. Painting a
-            // strip over the original fill doubles its translucent tint.
-            match c.id {
-                ControlId::Frame => p.clip(r, |p| {
-                    p.fill_round_rect(
-                        RectF {
-                            right: r.right + radius,
-                            ..r
-                        },
-                        radius,
-                        shown.fill,
-                    )
-                }),
-                ControlId::FrameOptions => p.clip(r, |p| {
-                    p.fill_round_rect(
-                        RectF {
-                            left: r.left - radius,
-                            ..r
-                        },
-                        radius,
-                        shown.fill,
-                    )
-                }),
-                _ => p.fill_round_rect(r, radius, shown.fill),
-            }
+            p.fill_round_rect(r, radius, shown.fill);
         }
         if matches!(
             c.id,
@@ -1614,7 +1590,7 @@ impl Painting<'_> {
                 bottom: r.bottom - from_bottom,
             };
             p.fill_round_rect(mark, h / 2.0, color);
-        } else if shown.mark[3] > 0 && c.id != ControlId::FrameOptions {
+        } else if shown.mark[3] > 0 {
             let reach = self
                 .mark_reach
                 .filter(|(id, _)| *id == c.id)
@@ -1683,7 +1659,7 @@ impl Painting<'_> {
                 };
                 p.stroke_round_rect(box_rect, rad * u, 1.3 * u, shown.icon);
             }
-        } else if matches!(c.id, ControlId::RedactOptions | ControlId::FrameOptions) {
+        } else if c.id == ControlId::RedactOptions {
             // The chevron beside Quick redact, as on the drop-down buttons.
             let chevron_style = TextStyle {
                 size: self.px(CHEVRON_DIP),

@@ -137,7 +137,7 @@ pub fn markup_toolbar_with_pin(
             text,
             vec![Crop],
             vec![ColorPick],
-            vec![Spotlight, Frame, FrameOptions],
+            vec![Spotlight, Frame],
             vec![Zoom],
             vec![SaveAs, Copy, Share, More],
         ],
@@ -171,7 +171,7 @@ pub fn crop_toolbar(scale_percent: u32) -> Bar {
         drawing_tools(),
         vec![Crop],
         vec![ColorPick],
-        vec![Spotlight, Frame, FrameOptions],
+        vec![Spotlight, Frame],
         vec![Zoom],
         vec![CropApply, CropCancel],
     ];
@@ -221,7 +221,6 @@ fn build(
                 .into_iter()
                 .map(|id| {
                     let width = match id {
-                        ControlId::FrameOptions => 24.,
                         ControlId::RedactOptions => REDACT_OPTIONS_DIP,
                         ControlId::RecordSelection => RECORD_LABELLED_DIP,
                         _ => BUTTON_DIP,

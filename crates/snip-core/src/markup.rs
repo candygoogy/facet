@@ -1497,7 +1497,7 @@ impl Markup {
             }
             if kind == ToolbarKind::Editor && self.doc.frame().is_some() {
                 for c in &mut bar.controls {
-                    if matches!(c.id, ControlId::Frame | ControlId::FrameOptions) {
+                    if c.id == ControlId::Frame {
                         c.state = ControlState::Checked;
                     }
                 }
@@ -2045,7 +2045,7 @@ pub(crate) fn flyout_owner(kind: FlyoutKind) -> ControlId {
         FlyoutKind::Pen => ControlId::Pen,
         FlyoutKind::Highlighter => ControlId::Highlighter,
         FlyoutKind::Eraser => ControlId::Eraser,
-        FlyoutKind::Frame(_) => ControlId::FrameOptions,
+        FlyoutKind::Frame(_) => ControlId::Frame,
         FlyoutKind::Spotlight(_) => ControlId::Spotlight,
         FlyoutKind::Zoom => ControlId::Zoom,
         FlyoutKind::More { .. } => ControlId::More,

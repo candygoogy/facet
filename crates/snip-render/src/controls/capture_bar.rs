@@ -171,7 +171,6 @@ fn face(id: ControlId) -> (&'static str, char) {
         ControlId::Spotlight => ("Spotlight", ' '),
         ControlId::SpotItem(item) => (item.label(), ' '),
         ControlId::Frame => ("Frame", ' '),
-        ControlId::FrameOptions => ("Frame options", CHEVRON),
         ControlId::FrameItem(item) => (item.label(), ' '),
         ControlId::RedactOptions => ("Quick redact options", CHEVRON),
         // `OcrRedactEMailAddressesText`, `OcrRedactPhoneNumbersText`; Mail, Phone.

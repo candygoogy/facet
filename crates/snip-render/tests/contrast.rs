@@ -128,10 +128,10 @@ fn capture_bar_and_menu_follow_the_contrast_theme() {
 #[test]
 fn markup_toolbar_and_flyouts_follow_the_contrast_theme() {
     let _one = ONE_AT_A_TIME.lock().unwrap();
-    let size = Size { w: 800, h: 420 };
+    let size = Size { w: 840, h: 420 };
     let shown = picture(NIGHT_SKY, size, SCREEN, |_, p| {
         let style = default_style();
-        let bounds = rect(0, 0, 800, 420);
+        let bounds = rect(0, 0, 840, 420);
         let bar = |kind, tool, at: i32| {
             markup_toolbar(
                 kind,

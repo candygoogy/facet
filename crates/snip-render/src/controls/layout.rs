@@ -88,11 +88,7 @@ pub(crate) fn row(
     for (group, inset) in &groups {
         count += group.len();
         let widths: i32 = group.iter().map(|(_, w)| w).sum();
-        let gaps = group
-            .iter()
-            .skip(1)
-            .filter(|(c, _)| c.id != super::ControlId::FrameOptions)
-            .count() as i32;
+        let gaps = group.len() as i32 - 1;
         content += widths + gaps * m.gap + 2 * inset;
     }
     let dividers = (groups.len() as i32 - 1).max(0);
@@ -107,7 +103,7 @@ pub(crate) fn row(
         x += inset;
         let y = top + m.padding() + inset;
         for (i, (mut c, w)) in group.into_iter().enumerate() {
-            if i > 0 && c.id != super::ControlId::FrameOptions {
+            if i > 0 {
                 x += m.gap;
             }
             c.rect = Rect {
