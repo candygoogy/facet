@@ -53,6 +53,19 @@ fn crop_limits_the_blur_source() {
 }
 
 #[test]
+fn a_monitor_selection_limits_filters_even_without_an_editor_crop() {
+    let r = Renderer::new(crate::Backend::Software).unwrap();
+    let size = Size { w: 256, h: 128 };
+    let crop = rect(64, 0, 256, 128);
+    let mut doc = Document::new(size);
+    doc.add(filter(rect(64, 20, 130, 100), BlurLook::Blur));
+    identical(pair(size, rect(0, 0, 64, 128)).map(|base| {
+        let image = r.image(&base).unwrap();
+        flatten_parts(&r, &[(&image, Point::default())], &doc, &Region::Rect(crop)).unwrap()
+    }));
+}
+
+#[test]
 fn later_black_box_limits_the_blur_source() {
     let r = Renderer::new(crate::Backend::Software).unwrap();
     let size = Size { w: 256, h: 128 };

@@ -534,6 +534,34 @@ fn no_target_larger_than_a_graphics_card_holds_on_any_renderer() {
     }
 }
 
+// A cropped output excludes the context around its edges. For a seam
+// reference, paint all of the supplied context first, then inspect the
+// same rows as in the full painting. Also check the cropped export
+// against the same crop from the complete source.
+fn reference_rows(
+    r: &Renderer,
+    full: &Bitmap,
+    piece: &Bitmap,
+    doc: &Document,
+    origin: Point,
+    out: Rect,
+    tolerance: u8,
+) -> Bitmap {
+    let cropped = flatten(r, piece, doc, origin, &Region::Rect(out)).unwrap();
+    let direct = flatten(r, full, doc, Point::default(), &Region::Rect(out)).unwrap();
+    let (diff, at) = worst(&cropped, &direct);
+    assert!(diff <= tolerance, "cropped rows differ by {diff} at {at}");
+
+    let near = rect(
+        origin.x,
+        origin.y,
+        origin.x + piece.size.w as i32,
+        origin.y + piece.size.h as i32,
+    );
+    let context = flatten(r, piece, doc, origin, &Region::Rect(near)).unwrap();
+    part(&context, out.translate(-origin.x, -origin.y))
+}
+
 #[test]
 fn a_blur_longer_than_one_bitmap_flattens_as_a_short_part_of_it_does() {
     // 19,000 rows, over what one bitmap holds, on both renderers. Round every edge between
@@ -558,7 +586,7 @@ fn a_blur_longer_than_one_bitmap_flattens_as_a_short_part_of_it_does() {
                 let out = rect(0, edge - 200, 64, edge + 200);
                 let few = part(&long, near);
                 let from = Point { x: 0, y: near.top };
-                let one = flatten(&r, &few, &d, from, &Region::Rect(out)).unwrap();
+                let one = reference_rows(&r, &long, &few, &d, from, out, 3);
                 let (diff, i) = worst(&part(&flat, out), &one);
                 assert!(
                     diff <= 3,
@@ -594,7 +622,7 @@ fn a_blur_along_the_whole_width_of_one_bitmap_is_as_a_short_part_of_it() {
                         y: near.top,
                     };
                     let few = part(&picture, near);
-                    let one = flatten(&r, &few, &d, origin, &Region::Rect(out)).unwrap();
+                    let one = reference_rows(&r, &picture, &few, &d, origin, out, 3);
                     let (diff, i) = worst(&part(&flat, out), &one);
                     assert!(
                         diff <= 3,
@@ -779,7 +807,7 @@ fn a_blur_along_a_whole_tall_picture_never_asks_for_more_than_a_card_holds() {
                         y: near.top,
                     };
                     let out = lying(across, 0, 64, edge - 200, edge + 200);
-                    let same = flatten(&r, &few, &d, at, &Region::Rect(out)).unwrap();
+                    let same = reference_rows(&r, &long, &few, &d, at, out, 3);
                     let (diff, i) = worst(&part(&flat, out), &same);
                     assert!(diff <= 3, "{what}, flattened: {diff} at pixel {i}");
                     for zoom in [1.0, 1.5, 2.5] {

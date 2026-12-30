@@ -8287,7 +8287,7 @@ impl State {
         let fade = around.unwrap_or(0.0);
         paint_canvas_faded(p, canvas, shown_px, 1.0 - fade, self.dark, self.scale);
         let spot_time = at.unwrap_or_else(|| self.frame_now());
-        let spot = self.spot_layer(p, part, spot_time);
+        let spot = self.spot_layer(p, part, framing.map_or(shown, |pos| pos.picture), spot_time);
         let owned_list;
         let list = match frame {
             Some(f) => &f.objects,

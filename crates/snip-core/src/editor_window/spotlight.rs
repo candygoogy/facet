@@ -523,7 +523,13 @@ impl State {
         }
     }
 
-    pub(super) fn spot_layer(&self, p: &mut Painter<'_>, part: Rect, now: Instant) -> bool {
+    pub(super) fn spot_layer(
+        &self,
+        p: &mut Painter<'_>,
+        part: Rect,
+        shown: RectF,
+        now: Instant,
+    ) -> bool {
         let Some(image) = &self.image else {
             return false;
         };
@@ -545,7 +551,17 @@ impl State {
         self.picture_layer
             .borrow_mut()
             .get_or_insert_with(Default::default)
-            .prepare_preview(p, image, doc, part, part, dim, blur, draft, hidden);
+            .prepare_preview(
+                p,
+                image,
+                doc,
+                part,
+                (shown, self.canvas()),
+                dim,
+                blur,
+                draft,
+                hidden,
+            );
         true
     }
 
