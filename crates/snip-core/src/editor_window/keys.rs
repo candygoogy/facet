@@ -291,6 +291,7 @@ impl State {
     /// focused (WM_CONTEXTMENU's "display the context menu at the location of the current
     /// selection").
     pub(super) fn context_menu_by_key(&mut self) {
+        self.leave_spot();
         if self.pressing || self.crop.is_some() || self.markup.holds_tool() {
             return;
         }

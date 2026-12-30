@@ -89,12 +89,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MINMAXINFO, PostMessageW, SHOW_WINDOW_CMD, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNA,
     SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, USER_TIMER_MINIMUM, WA_INACTIVE,
-    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_GETOBJECT, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER,
-    WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
+    WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE,
+    WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP,
+    WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -2846,6 +2847,7 @@ impl State {
         if msg == WM_ACTIVATE {
             self.pacer.clear_fixed_backoff();
             if (wp.0 & 0xffff) as u32 == WA_INACTIVE {
+                self.spot_cancel();
                 self.fire_held_copy(true);
             }
         }
@@ -2963,6 +2965,10 @@ impl State {
                 self.hide_tooltip();
                 self.magnifier = None;
                 Some(LRESULT(0))
+            }
+            WM_KILLFOCUS | WM_CANCELMODE => {
+                self.spot_cancel();
+                None
             }
             WM_CAPTURECHANGED => {
                 if !self.releasing && lp.0 != self.hwnd.0 as isize {
@@ -3234,11 +3240,11 @@ impl State {
     /// The capture went elsewhere mid-press (another window took it, Alt+Tab): what the
     /// press was doing is dropped.
     fn capture_lost(&mut self) {
-        if !self.pressing && !self.markup.pressed() {
+        let pressed = std::mem::take(&mut self.pressing);
+        self.spot_cancel();
+        if !pressed && !self.markup.pressed() {
             return;
         }
-        self.pressing = false;
-        self.spot_cancel();
         self.press_boost = None;
         self.pacer.disarm_cooldown();
         if let Some(id) = self.scan.chip_press.take() {
@@ -3290,6 +3296,15 @@ impl State {
         }
         let on_controls = self.markup.over_controls(p);
         let flyout_open = self.markup.flyout.is_some();
+        // Pressing a panel control takes over from keyboard placement.
+        // Toolbar commands decide what to do with the light on release.
+        if on_controls
+            && let Some(f) = &self.markup.flyout
+            && matches!(f.kind, FlyoutKind::Spotlight(_))
+            && f.rect.contains(p)
+        {
+            self.spot_cancel();
+        }
         if !on_controls && self.spot_down(p, mods.shift) {
             return;
         }
@@ -3683,6 +3698,10 @@ impl State {
         self.hide_tooltip();
         self.row_focus = None;
         self.flyout_focus = None;
+        if self.mouse_light() {
+            return self.spot_cancel();
+        }
+        self.leave_spot();
         if self.markup.holds_tool() {
             // The right button during a stroke drops it, as on the overlay.
             let e = self.markup.cancel();
@@ -3823,10 +3842,7 @@ impl State {
         match k {
             EditorKey::Escape => {
                 if self.spotting() {
-                    self.spot_cancel();
-                    if self.pressing {
-                        self.release();
-                    }
+                    return self.leave_spot();
                 }
                 if self.markup.close_flyout() {
                     self.markup.refresh_toolbar();
@@ -3954,11 +3970,15 @@ impl State {
     }
 
     fn click_toolbar(&mut self, id: ControlId, shift: bool) {
-        if self.spotting() {
-            if self.dragging_light() && matches!(id, ControlId::Undo | ControlId::Redo) {
-                return self.history(id == ControlId::Undo);
+        if self.spotting() && id != ControlId::Spotlight {
+            match id {
+                ControlId::Undo | ControlId::Redo if self.dragging_light() => {
+                    return self.history(id == ControlId::Undo);
+                }
+                ControlId::Copy | ControlId::SaveAs => self.finish_drag(),
+                _ => {}
             }
-            self.spot_cancel();
+            self.leave_spot();
         }
         if !matches!(id, ControlId::AddText | ControlId::Undo | ControlId::Redo) {
             self.auto.note(self.markup.finish_label(true));
@@ -6111,6 +6131,7 @@ impl State {
     /// closes once the file is written; should that fail, it comes back and says so. A save of
     /// an older drawing is waited for first: the question comes after it.
     fn close_asked(&mut self, ending: bool) {
+        self.leave_spot();
         if self.asking() || self.closing || self.close_after_save() || !self.finish_saves() {
             return;
         }
@@ -6400,6 +6421,7 @@ impl State {
     // ---------- Window changes ----------
 
     fn relayout(&mut self) {
+        self.leave_spot();
         if let Ok(l) = single_layout(self.client, self.scale) {
             self.layout = l;
         }
@@ -7498,6 +7520,7 @@ impl State {
     /// everything with, and the shared renderer's device first unless another window made
     /// it already. False when they cannot be made.
     fn recover(&mut self) -> bool {
+        self.spot_cancel();
         // A failed attempt can itself make a new generation. Only a
         // new device already available at entry gets a fresh timer.
         let allow_timer = self

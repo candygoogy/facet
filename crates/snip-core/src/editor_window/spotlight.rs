@@ -144,6 +144,9 @@ impl State {
     pub(super) fn leave_spot(&mut self) {
         if self.spotting() {
             self.spot_cancel();
+            if self.markup.pressed() {
+                self.end_press();
+            }
             self.markup.close_flyout();
             self.flyout_focus = None;
             if self.row_focus == Some(ControlId::Spotlight) {
@@ -171,6 +174,9 @@ impl State {
     }
 
     pub(super) fn toggle_spot(&mut self) {
+        if self.spotting() {
+            return self.leave_spot();
+        }
         if self.picker.is_some() {
             self.leave_picker(Tool::Select);
         }
@@ -305,8 +311,12 @@ impl State {
     }
 
     pub(super) fn spot_down(&mut self, p: Point, shift: bool) -> bool {
-        if !self.spotting() || !self.on_picture(p) {
+        if !self.spotting() {
             return false;
+        }
+        if !self.on_picture(p) {
+            self.leave_spot();
+            return true;
         }
         if self.spot.as_ref().is_some_and(|s| s.keyboard.is_some()) {
             self.spot_cancel();
@@ -368,14 +378,14 @@ impl State {
     }
 
     pub(super) fn spot_move(&mut self, p: Option<Point>) {
-        if self.spot.is_none() {
+        let Some(active) = &mut self.spot else {
+            return;
+        };
+        if active.keyboard.is_some() && active.drag.is_some() {
             return;
         }
-        if let Some(active) = &mut self.spot {
-            if active.keyboard.is_some() && active.drag.is_some() {
-                return;
-            }
-            active.keyboard = None;
+        if active.keyboard.take().is_some() {
+            self.spot_dirty();
         }
         if let Some(p) = p
             && self.spotting()
@@ -388,6 +398,8 @@ impl State {
     }
 
     pub(super) fn end_light(&mut self, at: Option<Point>, add: bool, commit: bool) {
+        // Only a live panel may turn a preview into a document edit.
+        let commit = commit && self.spotting();
         let Some(active) = &mut self.spot else {
             return;
         };
@@ -496,9 +508,8 @@ impl State {
             y: (crop.top + crop.bottom) / 2,
         });
         if vk == VK_TAB.0 {
-            if active.keyboard.take().is_some() {
-                self.end_light(None, false, false);
-                self.point_spot(None, false);
+            if active.keyboard.is_some() {
+                self.spot_cancel();
                 self.flyout_focus = None;
                 return false;
             }
