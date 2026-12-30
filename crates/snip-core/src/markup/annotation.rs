@@ -369,6 +369,50 @@ impl Markup {
             })
     }
 
+    pub(crate) fn label_stamp(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        if !self.label_modified() {
+            return 0;
+        }
+        let Some(d) = &self.draft else {
+            return 0;
+        };
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        1u8.hash(&mut h);
+        d.id.map(|id| id.0).hash(&mut h);
+        let l = &d.label;
+        l.text.hash(&mut h);
+        for v in [
+            l.rect.left,
+            l.rect.top,
+            l.rect.right,
+            l.rect.bottom,
+            l.angle,
+            l.min_height,
+        ] {
+            v.to_bits().hash(&mut h);
+        }
+        l.wrap.map(f32::to_bits).hash(&mut h);
+        (l.alignment as u8).hash(&mut h);
+        l.plain.hash(&mut h);
+        let hash_style = |s: &LetterStyle, h: &mut std::collections::hash_map::DefaultHasher| {
+            s.family.hash(h);
+            s.size.hash(h);
+            [s.color.r, s.color.g, s.color.b, s.color.a].hash(h);
+            s.highlight.map(|c| [c.r, c.g, c.b, c.a]).hash(h);
+            s.bold.hash(h);
+            s.italic.hash(h);
+            s.underline.hash(h);
+        };
+        hash_style(&l.style, &mut h);
+        l.changes.len().hash(&mut h);
+        for (at, style) in &l.changes {
+            at.hash(&mut h);
+            hash_style(style, &mut h);
+        }
+        h.finish()
+    }
+
     pub(crate) fn on_format_bar(&self, p: Point) -> bool {
         self.flyout
             .as_ref()

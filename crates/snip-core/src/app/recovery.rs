@@ -426,23 +426,58 @@ impl App {
             || self.waiting.recovery.pending.iter().any(|f| f.saving)
     }
 
+    /// Stamp of every unsaved picture or pending save currently known to Core.
+    pub(super) fn unsaved_stamp(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.reading.as_ref().map(|r| r.id).hash(&mut h);
+        self.last
+            .as_ref()
+            .filter(|c| c.saving)
+            .map(|c| c.id)
+            .hash(&mut h);
+        self.waiting.earlier.len().hash(&mut h);
+        for c in &self.waiting.earlier {
+            (c.id, c.saving).hash(&mut h);
+        }
+        self.pin_saves.len().hash(&mut h);
+        for (job, kept) in &self.pin_saves {
+            (job, kept.id).hash(&mut h);
+        }
+        self.waiting.recovery.pending.len().hash(&mut h);
+        for f in &self.waiting.recovery.pending {
+            (f.source.id, f.saving).hash(&mut h);
+        }
+        let mut editors = 0usize;
+        for e in &self.editors {
+            if let Some(stamp) = e.unsaved_stamp() {
+                editors += 1;
+                stamp.hash(&mut h);
+            }
+        }
+        editors.hash(&mut h);
+        h.finish()
+    }
+
     pub(super) fn confirm_loss(&mut self, action: LossAction) -> bool {
-        let r = &mut self.waiting.recovery;
-        let count = r.pending.len();
+        let count = self.waiting.recovery.pending.len();
         if count == 0 && action != LossAction::StillSaving {
             return true;
         }
+        let before = matches!(action, LossAction::SignOut | LossAction::StillSaving)
+            .then(|| self.unsaved_stamp());
         #[cfg(not(test))]
         let confirmed = snip_win::confirm_loss(count, action);
         #[cfg(test)]
         let confirmed = {
+            let r = &mut self.waiting.recovery;
             r.questions.push((count, action));
             std::mem::take(&mut r.confirm)
         };
-        if matches!(action, LossAction::SignOut | LossAction::StillSaving) {
+        if let Some(stamp) = before {
             let mut block = END_BLOCK.get();
-            if confirmed {
-                block.allow_retry(Instant::now());
+            if confirmed && self.unsaved_stamp() == stamp {
+                block.allow_retry(Instant::now(), stamp);
             } else {
                 block.retry_until = None;
             }

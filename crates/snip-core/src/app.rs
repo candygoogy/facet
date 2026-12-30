@@ -2063,11 +2063,14 @@ struct EndBlock {
     /// The question follows a veto. Allow one prompt retry for those
     /// same pictures, without giving up their recovery copies.
     retry_until: Option<Instant>,
+    /// Stamp of the unsaved work covered by `retry_until`.
+    retry_stamp: u64,
 }
 
 impl EndBlock {
-    fn allow_retry(&mut self, now: Instant) {
+    fn allow_retry(&mut self, now: Instant, stamp: u64) {
         self.retry_until = Some(now + Duration::from_secs(30));
+        self.retry_stamp = stamp;
     }
 
     fn cancel_retry() {
@@ -5555,7 +5558,11 @@ impl App {
         };
         let window = Editor::open_while(picture, file, options, still_waiting)?;
         window.set_png_copies(Rc::clone(&self.png_copies));
+        let unsaved = window.needs_save_on_exit();
         self.editors.push(window);
+        if unsaved {
+            EndBlock::protect_until_refresh();
+        }
         self.spare_pictures = None;
         // An open editor keeps the idle trim away; it reads nothing back through them. Those
         // of later captures stay: the next one is faster with them.
@@ -5685,8 +5692,8 @@ impl App {
         UNSAVED_EDITORS.set(unsaved);
         let mut block = END_BLOCK.get();
         if block.retry_until.is_some()
-            && !SAVES.with(|s| s.busy())
-            && (unsaved == 0 || self.unsaved_editors() != 0)
+            && (unsaved == 0 && !SAVES.with(|s| s.busy())
+                || self.unsaved_stamp() != block.retry_stamp)
         {
             block.retry_until = None;
         }
@@ -7951,6 +7958,7 @@ impl App {
             card: None,
             over_fade: false,
         });
+        EndBlock::protect_until_refresh();
         self.reading = Some(Reading {
             id,
             coming,

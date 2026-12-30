@@ -1824,6 +1824,24 @@ impl Editor {
         })
     }
 
+    /// Stamp of this editor's unsaved work, or `None` when it has none.
+    pub(crate) fn unsaved_stamp(&self) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        let Ok(s) = self.state.try_borrow() else {
+            return Some(u64::MAX);
+        };
+        if s.closed || !(s.is_modified() || s.needs_file(true)) {
+            return None;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (s.hwnd.0 as isize).hash(&mut h);
+        s.markup.doc.revision().hash(&mut h);
+        s.markup.label_stamp().hash(&mut h);
+        s.saves_out.hash(&mut h);
+        s.failed_save.hash(&mut h);
+        Some(h.finish())
+    }
+
     /// Brings the window forward and asks to close it when Core or the session ends.
     /// True when the window closed; false while the question asks ([`Editor::asking`]),
     /// when the user cancelled, a save failed, or the window is busy (inside a dialog of
