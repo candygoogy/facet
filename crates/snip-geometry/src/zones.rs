@@ -1968,7 +1968,17 @@ impl ZoneLevel {
         }
         for z in choices {
             if z.kind == ZoneKind::Part && z.rect.contains(p) && holds(&bounds, &z.rect) {
-                self.insert_choice(chain, scale, z);
+                // Only a wheel choice may displace a different hit of the same
+                // area. Keep its slot so every other step stays in order.
+                if z.rect == held
+                    && let Some(tied) = chain.iter_mut().find(|other| {
+                        other.kind == ZoneKind::Part && area(&other.rect) == area(&held)
+                    })
+                {
+                    *tied = z;
+                } else {
+                    self.insert_choice(chain, scale, z);
+                }
             }
         }
         self.wheel_tree = tree.revision;
@@ -2745,6 +2755,52 @@ mod tests {
             [WINDOW, page.rect, column.rect, post.rect, tab.rect]
         );
         assert_eq!(tree.chain(p).len(), 4);
+    }
+
+    #[test]
+    fn a_wheel_choice_survives_an_equal_area_hit_after_a_one_pixel_move() {
+        let page = part(rect(0, 80, 980, 800), 50_030);
+        let header = part(rect(0, 80, 965, 178), 50_026);
+        let column = part(rect(210, 80, 950, 800), LAYOUT_GROUP);
+        let post = part(rect(210, 80, 640, 280), ITEM_GROUP);
+        let tab = part(rect(170, 90, 330, 150), 50_019);
+        let link = part(rect(246, 95, 406, 155), 50_005);
+        let scale = ZoneScale::new(125);
+        let tree = ZoneTree::at_scale(WINDOW, [page, header, tab, column, post, link], scale);
+        let p = point(230, 90);
+        let q = point(231, 90);
+        for hover in [false, true] {
+            let mut level = ZoneLevel::default();
+            let mut chain = tree.chain(p);
+            let first = if hover {
+                level.build_for_hover(&mut chain, scale, p, true)
+            } else {
+                level.build(&mut chain, scale)
+            };
+            assert_eq!(first.unwrap().rect, post.rect);
+            level.expand_wheel(&tree, p, scale, &mut chain);
+            assert_eq!(
+                level.wheel_from(&chain, post.rect, -1).unwrap().rect,
+                tab.rect
+            );
+            for next in [q, p, q] {
+                let previous = level.expanded_hold(next).unwrap();
+                let mut chain = tree.chain(next);
+                if hover {
+                    level.build_for_hover(&mut chain, scale, next, false);
+                } else {
+                    level.build(&mut chain, scale);
+                }
+                let pick = level.restore_wheel(previous, &tree, next, scale, &mut chain);
+                assert_eq!(pick.unwrap().rect, tab.rect);
+                assert!(level.holds(tab.rect));
+                assert!(
+                    chain
+                        .windows(2)
+                        .all(|pair| area(&pair[0].rect) > area(&pair[1].rect))
+                );
+            }
+        }
     }
 
     #[test]
