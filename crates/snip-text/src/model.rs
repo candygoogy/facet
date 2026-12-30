@@ -452,6 +452,99 @@ fn path_end(rows: &[Row<'_>], reach: f32, at: usize) -> Option<usize> {
     ((digits || is_part(first)) && !begins(&first.text) && !first.text.contains('@')).then_some(to)
 }
 
+/// Query punctuation survives where letters (and even whole words) can
+/// be missing. The recogniser sometimes reads '=' as a long dash.
+fn parameter(word: &Word) -> bool {
+    word.text.contains(['?', '=', '&', '%'])
+        || word.text.contains('\u{2014}') && word.text.contains(char::is_alphanumeric)
+}
+
+/// Even if the next piece appears to fit beside the first, the recogniser
+/// may have lost the words between them. Require address evidence on both
+/// lines before relaxing the width check.
+fn query_continuation(
+    rows: &[Row<'_>],
+    reach: f32,
+    at: usize,
+    from: Option<f32>,
+    rest: bool,
+) -> Option<usize> {
+    let row = &rows[at];
+    let last = &row.words.last()?.text;
+    let query = last.ends_with(['?', '&', '=']);
+    let dash = last.ends_with('-');
+    let short_rest = rest && row.words.len() <= 2;
+    let split = short_rest && row.words.iter().any(parameter);
+    if last.contains('@') || !query && !dash && !split {
+        return None;
+    }
+    if from.is_none() && !short_rest {
+        let line: String = row.words.iter().map(|w| w.text.as_str()).collect();
+        let lower = line.to_ascii_lowercase();
+        let broken = (lower.contains("https") || lower.contains("www"))
+            && lower.contains('/')
+            && (lower.contains('.') || lower.matches('/').count() >= 2);
+        if !broken
+            && !row
+                .words
+                .iter()
+                .any(|w| !w.text.contains('@') && is_address(&w.text, true))
+        {
+            return None;
+        }
+    }
+    for to in below(rows, reach, at) {
+        let next = &rows[to];
+        let first = &next.words[0];
+        let overlap = row.rect.left < first.rect.right && first.rect.left < row.rect.right;
+        let marked = parameter(first)
+            || next
+                .words
+                .windows(2)
+                .take(2)
+                .take_while(|pair| pair[1].rect.left - pair[0].rect.right < next.tall)
+                .any(|pair| parameter(&pair[1]));
+        let short = next.rect.top - row.rect.bottom < 1.5 * row.tall.max(next.tall);
+        if !(row.aligns(next, from.unwrap_or(row.rect.left), None) || marked && short && overlap) {
+            continue;
+        }
+        let text = &first.text;
+        if begins(text) || text.contains('@') {
+            return None;
+        }
+        let path = text.contains(['-', '/'])
+            || !text.is_empty() && text.chars().all(|c| c.is_ascii_digit());
+        return (marked || path && (query || dash)).then_some(to);
+    }
+    None
+}
+
+/// Follow the query only through its own pieces. Ordinary text or the
+/// beginning of another address stops it, including after a wide gap.
+fn query_end(row: &Row<'_>, joined: &[bool]) -> usize {
+    for (i, &together) in joined.iter().enumerate() {
+        if together {
+            continue;
+        }
+        let word = &row.words[i + 1];
+        let gap = word.rect.left - row.words[i].rect.right;
+        let close = gap > -row.tall && gap < row.tall;
+        let text = &word.text;
+        let piece = close
+            && (matches!(text.as_str(), "." | "_" | "-")
+                || !text.is_empty() && text.chars().all(|c| c.is_ascii_digit()));
+        let continues = (close
+            || text.starts_with(['?', '&', '=', '%', '\u{2014}'])
+            || text.contains('&') && parameter(&row.words[i]))
+            && parameter(word)
+            && !is_address(text, true);
+        if !piece && !continues {
+            return i;
+        }
+    }
+    joined.len()
+}
+
 /// Follow a word to the first piece of its group, shortening the path for
 /// later lookups. Group zero holds every word under a cover.
 fn group(parent: &mut [usize], mut i: usize) -> usize {
@@ -498,6 +591,7 @@ pub(crate) fn hidden_words(lines: &[Line], redacted: &[RectF]) -> Vec<Vec<bool>>
         * 2.5;
     // As the text reads, and then with addresses the recogniser misread: these only ever hide
     // more, whatever they change in the words round them.
+    let mut query = vec![false; rows.len()];
     for misread in [false, true] {
         let mut rest = vec![false; rows.len()];
         for (at, row) in rows.iter().enumerate() {
@@ -520,6 +614,23 @@ pub(crate) fn hidden_words(lines: &[Line], redacted: &[RectF]) -> Vec<Vec<bool>>
                 join(row.first + joined.len(), rows[to].first);
                 if host && let Some(end) = path_end(&rows, reach, to) {
                     join(rows[to].first, rows[end].first);
+                }
+            }
+            if misread {
+                // Add only to the ordinary joins. A damaged query must
+                // never supersede a reading that already hides a piece.
+                let continued = rest[at] || query[at];
+                if continued {
+                    let end = query_end(row, &joined);
+                    for (i, &together) in joined[..end].iter().enumerate() {
+                        if !together {
+                            join(row.first + i, row.first + i + 1);
+                        }
+                    }
+                }
+                if let Some(to) = query_continuation(&rows, reach, at, ends, continued) {
+                    query[to] = true;
+                    join(row.first + joined.len(), rows[to].first);
                 }
             }
             let held = misread && row.words[joined.len()].text.ends_with(['-', '_', '+', '/']);
@@ -1132,6 +1243,86 @@ mod tests {
             let r = paragraph(&[(0.0, &[(first, 110.0)]), (0.0, &[(last, 110.0)])]);
             let over = [r.lines[0].words[0].rect];
             assert_eq!(crate::all_text(&r, &over), format!("[REDACTED]\r\n{last}"));
+        }
+    }
+
+    #[test]
+    fn a_short_query_after_a_wrap_can_be_missing_letters() {
+        let mut r = paragraph(&[
+            (0.0, &[("https://example.test/reset-", 220.0)]),
+            (0.0, &[("password?", 66.0)]),
+            (0.0, &[("user=an", 44.0), ("&next=home", 66.0)]),
+            (0.0, &[("Done", 40.0)]),
+        ]);
+        let tail = &mut r.lines[2].words[1].rect;
+        tail.left += 80.0;
+        tail.right += 80.0;
+        for i in 0..3 {
+            let mask = r.lines[i].words[0].rect;
+            assert_eq!(
+                crate::all_text(&r, &[mask]),
+                "[REDACTED]\r\n[REDACTED]\r\n[REDACTED]\r\nDone"
+            );
+        }
+    }
+
+    #[test]
+    fn a_damaged_query_can_start_inside_the_left_margin() {
+        for (start, end, left) in [
+            ("https:/'example.test/account?", "code=482139", 78.0),
+            ("https_/]example.test/reset-", "file-482139", 30.0),
+        ] {
+            let r = paragraph(&[
+                (30.0, &[(start, 210.0)]),
+                (left, &[(end, 81.0)]),
+                (30.0, &[("Done", 40.0)]),
+            ]);
+            for i in 0..2 {
+                let over = [r.lines[i].words[0].rect];
+                assert_eq!(
+                    crate::all_text(&r, &over),
+                    "[REDACTED]\r\n[REDACTED]\r\nDone"
+                );
+            }
+        }
+        let r = paragraph(&[(0.0, &[("Order?", 70.0)]), (0.0, &[("id=7234", 90.0)])]);
+        let over = [r.lines[0].words[0].rect];
+        assert_eq!(crate::all_text(&r, &over), "[REDACTED]\r\nid=7234");
+    }
+
+    #[test]
+    fn a_misread_equals_sign_can_precede_missing_letters() {
+        let mut r = paragraph(&[
+            (0.0, &[("https://example.test/reset-", 220.0)]),
+            (0.0, &[("password?", 66.0)]),
+            (0.0, &[("user\u{2014}anna.", 54.0), ("907&next=home", 72.0)]),
+        ]);
+        let right = &mut r.lines[2].words[1].rect;
+        right.left += 72.0;
+        right.right += 72.0;
+        for word in r.lines.iter().flat_map(|line| &line.words) {
+            assert_eq!(
+                crate::all_text(&r, &[word.rect]),
+                "[REDACTED]\r\n[REDACTED]\r\n[REDACTED]"
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_numbers_after_a_path_stay_copyable() {
+        for other in ["total=246", "2026", "tax 7%"] {
+            let mut r = paragraph(&[
+                (0.0, &[("https://example.test/download/", 280.0)]),
+                (0.0, &[("build/file", 82.0), (other, 70.0)]),
+            ]);
+            let beside = &mut r.lines[1].words[1].rect;
+            beside.left += 80.0;
+            beside.right += 80.0;
+            let over = [r.lines[0].words[0].rect];
+            assert_eq!(
+                crate::all_text(&r, &over),
+                format!("[REDACTED]\r\n[REDACTED] {other}")
+            );
         }
     }
 
