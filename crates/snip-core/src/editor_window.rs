@@ -4069,7 +4069,7 @@ impl State {
                 self.markup.close_flyout();
                 self.history(id == ControlId::Undo);
             }
-            ControlId::Frame if self.markup.doc.frame().is_some() => {
+            ControlId::Frame if self.markup.doc.frame().is_some() || self.frame_loading() => {
                 self.toggle_flyout(FlyoutKind::Frame(self.frame_panel()));
             }
             ControlId::Frame => {
