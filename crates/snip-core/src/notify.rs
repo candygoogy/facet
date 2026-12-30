@@ -589,7 +589,7 @@ pub trait Notifier {
     }
 }
 
-/// Hands back, from the notifier's thread, a notice that did not go to Windows: Windows
+/// Hands back a notice that did not go to Windows: Windows
 /// refused it (the notifier is unavailable from then on), or the session locked since the
 /// notice was given, or may have. Core decides what becomes of it.
 pub type RefusedSink = Box<dyn Fn(Notice) + Send>;
@@ -619,6 +619,20 @@ struct QueuedNotice {
     capture: u64,
     notice: Mutex<Option<Notice>>,
     withdrawn: AtomicBool,
+    on_refused: Arc<dyn Fn(Notice) + Send + Sync>,
+}
+
+impl Drop for QueuedNotice {
+    fn drop(&mut self) {
+        // If startup fails the inbox drops its jobs, and a racing send can
+        // fail too. Only notices neither taken nor withdrawn are left here.
+        // An unsubmitted save failure already returns through its receipt.
+        if let Some(n) = self.take()
+            && n.receipt.is_none()
+        {
+            (self.on_refused)(n);
+        }
+    }
 }
 
 impl QueuedNotice {
@@ -669,6 +683,7 @@ struct WindowsNotifier {
     /// Do not keep a picture alive after the worker took it or stopped.
     waiting: Vec<Weak<QueuedNotice>>,
     ended: Receiver<()>,
+    on_refused: Arc<dyn Fn(Notice) + Send + Sync>,
     available: Arc<AtomicBool>,
     gate: Arc<Gate>,
 }
@@ -753,21 +768,41 @@ impl WindowsNotifier {
         on_click: ClickSink,
         on_refused: RefusedSink,
     ) -> Option<WindowsNotifier> {
+        Self::start_with(data_dir, session, on_click, on_refused, Toasts::start)
+    }
+
+    fn start_with(
+        data_dir: &Path,
+        session: &str,
+        on_click: ClickSink,
+        on_refused: RefusedSink,
+        start: impl FnOnce() -> Result<Toasts, snip_win::WinError> + Send + 'static,
+    ) -> Option<WindowsNotifier> {
         let (jobs, inbox) = mpsc::channel();
         let (end_tx, ended) = mpsc::channel();
         let available = Arc::new(AtomicBool::new(true));
         let gate = Arc::new(Gate::default());
+        // A send to a closed inbox returns on the caller. Serialize that
+        // with returns from the worker and keep shutdown silent.
+        let on_refused = {
+            let gate = Arc::clone(&gate);
+            let sink = Mutex::new(on_refused);
+            Arc::new(move |n| {
+                if !gate.state().ending {
+                    sink.lock().unwrap_or_else(PoisonError::into_inner)(n);
+                }
+            })
+        };
         let worker = Worker {
             gate: Arc::clone(&gate),
             data_dir: data_dir.to_path_buf(),
             session: session.to_owned(),
             available: Arc::clone(&available),
-            on_refused,
         };
         let spawned = std::thread::Builder::new()
             .name("snip-notify".into())
             .spawn(move || {
-                worker.run(on_click, &inbox);
+                worker.run(on_click, inbox, start);
                 let _ = end_tx.send(());
             });
         match spawned {
@@ -775,6 +810,7 @@ impl WindowsNotifier {
                 jobs: Some(jobs),
                 waiting: Vec::new(),
                 ended,
+                on_refused,
                 available,
                 gate,
             }),
@@ -805,6 +841,7 @@ impl Notifier for WindowsNotifier {
             capture: notice.capture,
             notice: Mutex::new(Some(notice)),
             withdrawn: AtomicBool::new(false),
+            on_refused: Arc::clone(&self.on_refused),
         });
         self.waiting.push(Arc::downgrade(&queued));
         self.send(Job::Show(queued, locks));
@@ -848,15 +885,19 @@ struct Worker {
     data_dir: PathBuf,
     session: String,
     available: Arc<AtomicBool>,
-    on_refused: RefusedSink,
 }
 
 impl Worker {
-    fn run(&self, on_click: ClickSink, inbox: &Receiver<Job>) {
+    fn run(
+        &self,
+        on_click: ClickSink,
+        inbox: Receiver<Job>,
+        start: impl FnOnce() -> Result<Toasts, snip_win::WinError>,
+    ) {
         let started = Instant::now();
         let folder = self.data_dir.join(FOLDER);
         remove_pictures(&folder);
-        let mut toasts = match Toasts::start() {
+        let mut toasts = match start() {
             Ok(t) => t,
             Err(e) => {
                 warn!("notification: unavailable ({e}); the corner card shows instead");
@@ -962,7 +1003,7 @@ impl Worker {
                 info!(capture, ?pass, "notification: not shown");
                 let _ = std::fs::remove_file(&path);
                 if pass == Pass::Back {
-                    (self.on_refused)(n);
+                    (queued.on_refused)(n);
                 }
                 None
             }
@@ -990,7 +1031,7 @@ impl Worker {
                     "notification: Windows refused it ({e}); the corner card shows from now on"
                 );
                 self.available.store(false, Ordering::Release);
-                (self.on_refused)(n);
+                (queued.on_refused)(n);
                 None
             }
         }
@@ -1802,10 +1843,74 @@ mod tests {
             jobs: Some(jobs),
             waiting: Vec::new(),
             ended,
+            on_refused: Arc::new(|_| {}),
             available: Arc::new(AtomicBool::new(true)),
             gate: Arc::new(Gate::default()),
         };
         (notifier, inbox)
+    }
+
+    #[test]
+    fn an_ordinary_notice_queued_before_notifier_start_fails_is_returned_for_the_card() {
+        let dir =
+            std::env::temp_dir().join(format!("snip-notify-start-fail-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let (fail, wait) = mpsc::channel();
+        let (returned, cards) = mpsc::channel();
+        let mut notifier = WindowsNotifier::start_with(
+            &dir,
+            "test",
+            Arc::new(|_| {}),
+            Box::new(move |n| returned.send((n.capture, n.clip.is_some())).unwrap()),
+            move || {
+                let _ = wait.recv();
+                Err(snip_win::WinError::new(
+                    "test: toasts unavailable",
+                    windows::Win32::Foundation::E_FAIL.0,
+                ))
+            },
+        )
+        .unwrap();
+        let ordinary = || notice(PreviewNote::None, true);
+        notifier.show(ordinary());
+        notifier.withdraw(7);
+        notifier.show(ordinary());
+        let mut clip = ordinary();
+        clip.capture = 8;
+        clip.clip = Some(ClipNotice::Saved {
+            path: PathBuf::from("recording.mp4"),
+            thumbnail: None,
+            warning: None,
+        });
+        notifier.show(clip);
+        let (ended, receipts) = mpsc::channel();
+        let mut error = notice(
+            PreviewNote::SaveFailed {
+                reason: "full".into(),
+                kind: SaveFailure::DiskFull,
+            },
+            true,
+        );
+        error.capture = 9;
+        error.receipt = Some(Receipt::new(move |ok| ended.send(ok).unwrap()));
+        notifier.show(error);
+
+        fail.send(()).unwrap();
+        notifier.ended.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        assert!(!notifier.available());
+        assert_eq!(receipts.try_iter().collect::<Vec<_>>(), [false]);
+        // A show that checked availability just before the worker failed
+        // can also arrive after its inbox has closed.
+        let mut late = ordinary();
+        late.capture = 10;
+        notifier.show(late);
+        notifier.gate.end();
+        notifier.show(ordinary());
+        assert_eq!(
+            cards.try_iter().collect::<Vec<_>>(),
+            [(7, false), (8, true), (10, false)]
+        );
     }
 
     #[test]

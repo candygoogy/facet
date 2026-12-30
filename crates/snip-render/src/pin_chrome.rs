@@ -1348,6 +1348,8 @@ pub struct PinChrome {
     depth: IDCompositionVisual,
     depth_looks: RefCell<Option<[IDCompositionSurface; 2]>>,
     depth_shown: Cell<Option<usize>>,
+    /// Offset from the pin's corner to keep a click-through badge on screen.
+    badge_shift: Cell<Point>,
     /// The pin lets the mouse through: its badge shows the click-through glyph, dimmed.
     through: Cell<bool>,
     /// The pointer is over the pin, and the pin is dragged: how far its deeper shadow comes
@@ -1446,6 +1448,7 @@ impl Renderer {
             depth: b.depth,
             depth_looks: RefCell::new(None),
             depth_shown: Cell::new(None),
+            badge_shift: Cell::new(Point::default()),
             through: Cell::new(false),
             hovered: Cell::new(false),
             lifted: Cell::new(false),
@@ -1498,6 +1501,20 @@ impl PinChrome {
     /// Whether the pin shows the small badge and button now ([`pin_small`]).
     pub fn small(&self) -> bool {
         self.small.get()
+    }
+
+    /// Moves a click-through badge and its depth with its hit target, in whole
+    /// pixels from the usual corner. Returns whether a commit is needed.
+    pub fn shift_badge(&self, shift: Point) -> Result<bool, WinError> {
+        let was = self.badge_shift.replace(shift);
+        if was == shift {
+            return Ok(false);
+        }
+        if let Err(e) = self.place() {
+            self.badge_shift.set(was);
+            return Err(e);
+        }
+        Ok(true)
     }
 
     /// Whether the label was last shown with `text` ([`PinChrome::label`]).
@@ -1731,6 +1748,7 @@ impl PinChrome {
         let look = self.look.get();
         // A new pin takes the mouse.
         if self.through.replace(false) {
+            self.badge_shift.set(Point::default());
             self.place()?;
         }
         self.glow_fade.set_now(0.0)?;
@@ -1784,6 +1802,9 @@ impl PinChrome {
     pub fn click_through(&self, on: bool) -> Result<(), WinError> {
         if self.through.replace(on) == on {
             return Ok(());
+        }
+        if !on {
+            self.badge_shift.set(Point::default());
         }
         self.place()?;
         let target = badge_fade(on);
@@ -2059,16 +2080,18 @@ impl PinChrome {
         let button = pin_close_button(pin, scale, small).unwrap_or_default();
         // The badge scales about its circle's centre as it lands.
         let half = badge_centre_in_art(small, scale);
-        let art_at = badge_at(small, scale) as f32;
+        let shift = self.badge_shift.get();
+        let art_at = badge_at(small, scale);
+        let (x, y) = ((art_at + shift.x) as f32, (art_at + shift.y) as f32);
         let run = || -> windows::core::Result<()> {
             // SAFETY: plain values into a live visual of one device.
             unsafe {
                 self.frame_origin.SetOffsetX2(ox)?;
                 self.frame_origin.SetOffsetY2(oy)?;
-                self.badge_place.SetOffsetX2(art_at)?;
-                self.badge_place.SetOffsetY2(art_at)?;
-                self.depth_place.SetOffsetX2(art_at)?;
-                self.depth_place.SetOffsetY2(art_at)?;
+                self.badge_place.SetOffsetX2(x)?;
+                self.badge_place.SetOffsetY2(y)?;
+                self.depth_place.SetOffsetX2(x)?;
+                self.depth_place.SetOffsetY2(y)?;
                 self.badge_scale.SetCenterX2(half)?;
                 self.badge_scale.SetCenterY2(half)?;
                 self.size_scale.SetCenterX2(half)?;
@@ -2097,7 +2120,7 @@ impl PinChrome {
                 let placement = Placement {
                     art,
                     pin,
-                    clear: ring.then_some(clear),
+                    clear: (ring && shift == Point::default()).then_some(clear),
                 };
                 placement.apply(&nine.placed, |slices| -> windows::core::Result<()> {
                     for ((visual, transform), part) in

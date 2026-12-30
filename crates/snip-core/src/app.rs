@@ -37,7 +37,7 @@ use snip_capture::{
     CaptureError, FreezeOptions, FreezeTiming, Frozen, Picture, Readback, SparePictures,
     WarmDuplication, WindowProgress, start_read,
 };
-use snip_draw::Document;
+use snip_draw::{Document, PictureChange};
 use snip_geometry::{Bitmap, Layout, Mode, Point, Rect, Region};
 use snip_ipc::{AudioChanges, AudioChoice};
 use snip_output::save::Replacement;
@@ -90,7 +90,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::command::{Command, Switch, UiWindow, link_is_echo, mode_from_name, parse_command};
-use crate::editor_window::{Editor, EditorOptions, EditorRequest, EditorSource};
+use crate::editor_window::{Editor, EditorOptions, EditorRequest, EditorSource, SaveInput};
 use crate::frame_pacing::log_entrance_frames;
 use crate::frame_trace;
 use crate::idle_trim::{self, IdleTrim};
@@ -585,6 +585,8 @@ enum Event {
         capture: u64,
         outcome: SaveOutcome,
     },
+    /// End a pin's wait for the PNG shared by a capture's failed save.
+    PinPngFailed(PinId),
     Preview {
         capture: u64,
         ticket: Option<u64>,
@@ -908,6 +910,42 @@ struct System {
 }
 
 impl System {
+    fn apply_choices(&mut self, settings: &Settings, paused: bool) -> Option<AlwaysStatus> {
+        let links = settings.shortcuts.always_win_shift_s;
+        let notices = settings.screenshots.notification == Notification::Windows;
+        let startup = settings.general.start_at_sign_in;
+        let print_screen = settings.shortcuts.take_print_screen && !paused;
+        let exe = (links || notices || startup).then(std::env::current_exe);
+        if self.apply
+            && let Some(journal) = self.journal.as_mut()
+            && exe.as_ref().is_some_and(Result::is_ok)
+            && let Err(e) = journal.record_first_start(
+                self.store.as_ref(),
+                links,
+                notices,
+                startup,
+                print_screen,
+            )
+        {
+            error!("Windows settings not changed: {e}");
+            return links.then(|| AlwaysStatus::Failed(e.to_string()));
+        }
+        // The shared Print Screen value follows the durable checkpoint immediately.
+        if print_screen {
+            self.set(&PRINT_SCREEN, "0");
+        } else {
+            self.restore(&PRINT_SCREEN);
+        }
+        let always = self.screenclip(links);
+        self.notification(notices);
+        match exe.filter(|_| startup) {
+            Some(Ok(exe)) => self.set(&STARTUP, &format!("\"{}\"", exe.display())),
+            Some(Err(e)) => warn!("startup entry: the program's path is unknown: {e}"),
+            None => self.restore(&STARTUP),
+        }
+        always
+    }
+
     fn pending(&self, id: &str) -> bool {
         self.journal
             .as_ref()
@@ -1338,7 +1376,7 @@ struct PngWorker {
 }
 
 struct PngJob {
-    picture: Arc<Bitmap>,
+    picture: SaveInput,
     ticket: snip_output::ClipTicket,
     done: CopyDone,
     // Updates and the bounded sign-out wait account for this file until
@@ -1376,17 +1414,16 @@ impl PngCopies {
         ticket: snip_output::ClipTicket,
         done: CopyDone,
     ) {
-        self.request(ticket, done)(picture);
+        self.request(ticket, done)(SaveInput::Ready(picture));
     }
 
-    /// Keep a place to send pixels being assembled off the UI thread.
-    /// The sender keeps the encoder running through Quit until those pixels
-    /// arrive. Reserve the work and the original ticket at the click.
+    /// Reserve the worker and the ticket at the click. The sender keeps
+    /// the encoder running through Quit until the picture arrives.
     pub(crate) fn request(
         &self,
         ticket: snip_output::ClipTicket,
         done: CopyDone,
-    ) -> impl FnOnce(Arc<Bitmap>) + Send + 'static + use<> {
+    ) -> impl FnOnce(SaveInput) + Send + 'static + use<> {
         let mut worker = self.worker.borrow_mut();
         if worker
             .as_ref()
@@ -1428,13 +1465,16 @@ fn png_failure(why: &'static str) -> snip_output::ClipError {
 
 /// Pixels for a file copy can arrive after a later copy has already won.
 fn png_copy_bytes(
-    picture: &Bitmap,
+    picture: &SaveInput,
     superseded: impl Fn() -> bool,
 ) -> Result<Vec<u8>, snip_output::ClipError> {
     if superseded() {
         return Err(snip_output::ClipError::Newer);
     }
-    let bytes = snip_output::encode::encode_png_fast(picture, &superseded);
+    let bytes = match picture {
+        SaveInput::Ready(pixels) => snip_output::encode::encode_png_fast(pixels, &superseded),
+        SaveInput::Rows(rows) => rows.encode_png_fast(&superseded),
+    };
     if superseded() {
         return Err(snip_output::ClipError::Newer);
     }
@@ -1443,7 +1483,7 @@ fn png_copy_bytes(
 
 fn place_png(
     folder: &Path,
-    picture: Arc<Bitmap>,
+    picture: SaveInput,
     ticket: snip_output::ClipTicket,
     place: &PlacePng,
 ) -> Result<(), snip_output::ClipError> {
@@ -1465,7 +1505,7 @@ fn place_png(
 /// The worker thread that encodes and saves, one picture after the other.
 struct SaveWorker {
     under_way: Arc<UnderWay>,
-    jobs: Option<Sender<SaveJob>>,
+    jobs: Option<Sender<(SaveJob, CountedWork)>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -1475,22 +1515,38 @@ impl SaveWorker {
     }
 
     fn start_with(post: impl Fn(Event) + Send + 'static) -> Option<SaveWorker> {
-        let (tx, rx) = mpsc::channel::<SaveJob>();
+        let (tx, rx) = mpsc::channel::<(SaveJob, CountedWork)>();
         let under_way = SAVES.with(Arc::clone);
-        let done = Arc::clone(&under_way);
         let thread = std::thread::Builder::new()
             .name("snip-save".into())
             .spawn(move || {
                 let mut swept = false;
-                for job in rx {
+                for (job, pending) in rx {
                     let started = Instant::now();
                     let format = job.picture.format();
-                    let outcome = save(job.picture, &job.target, job.pin, |pin, png, thumb| {
-                        post(Event::Call(Box::new(move |app: &mut App| {
-                            app.pin_png_made(pin, png, thumb);
-                        })));
+                    // Core's crash handler must know the panic is handled. Report a
+                    // normal save failure so the card keeps its picture for a retry.
+                    let outcome = snip_win::catch_panic(std::panic::AssertUnwindSafe(|| {
+                        save(job.picture, &job.target, job.pin, |pin, png, thumb| {
+                            post(Event::Call(Box::new(move |app: &mut App| {
+                                app.pin_png_made(pin, png, thumb);
+                            })));
+                        })
+                    }))
+                    .unwrap_or_else(|_| {
+                        // A pin sharing this encode must not keep an action waiting.
+                        // A failure after the PNG arrived leaves those bytes intact.
+                        if let Some(pin) = job.pin {
+                            post(Event::PinPngFailed(pin));
+                        }
+                        SaveOutcome::NeedsOtherFolder {
+                            reason: "the saving thread could not finish this picture".into(),
+                            kind: SaveFailure::Other,
+                            stage: snip_output::SaveStage::Queue,
+                            code: None,
+                        }
                     });
-                    done.change(|n| n.saturating_sub(1));
+                    drop(pending);
                     log_save(job.capture, &job.target, format, &outcome, started);
                     if let (SaveTarget::Auto { folder, .. }, SaveOutcome::Saved(_), false) =
                         (&job.target, &outcome, swept)
@@ -1512,17 +1568,23 @@ impl SaveWorker {
         })
     }
 
+    fn send(slot: &mut Option<Self>, job: SaveJob, start: impl FnOnce() -> Option<Self>) -> bool {
+        if slot
+            .as_ref()
+            .is_none_or(|worker| worker.thread.as_ref().is_some_and(JoinHandle::is_finished))
+        {
+            *slot = start();
+        }
+        slot.as_ref().is_some_and(|s| s.queue(job))
+    }
+
     /// Whether the thread took `job`.
     fn queue(&self, job: SaveJob) -> bool {
-        self.under_way.change(|n| n + 1);
-        let sent = self
-            .jobs
-            .as_ref()
-            .is_some_and(|jobs| jobs.send(job).is_ok());
-        if !sent {
-            self.under_way.change(|n| n.saturating_sub(1));
-        }
-        sent
+        // A disconnected receiver drops the count along with every unstarted job.
+        self.jobs.as_ref().is_some_and(|jobs| {
+            jobs.send((job, CountedWork::start(&self.under_way)))
+                .is_ok()
+        })
     }
 }
 
@@ -2371,6 +2433,7 @@ enum Show {
     NotifyFailure(u64),
     Failure(u64),
     SaveWarning(u64, Rect),
+    SettingsNotSaved,
 }
 
 /// Where the last confirmed capture is on its way to the clipboard. The UI thread never
@@ -2611,6 +2674,8 @@ impl TextNotice {
 #[derive(Default)]
 struct Held {
     toast: Option<(Rect, ToastSays)>,
+    /// Told once per file version. A later toast must not displace it before unlock.
+    settings_not_saved: bool,
     /// A recording's notice, as [`App::show_clip_notice`] takes it.
     clip: Option<(u64, ClipNotice, bool)>,
 }
@@ -4662,7 +4727,9 @@ impl App {
         if next.is_some() || busy || held {
             return next;
         }
-        self.next_recovery()
+        self.next_recovery().or_else(|| {
+            (self.held.settings_not_saved && self.toast.is_none()).then_some(Show::SettingsNotSaved)
+        })
     }
 
     /// Shows the next window that waits, if it may show now; logs the capture's breakdown
@@ -4723,6 +4790,10 @@ impl App {
                 if let Some(f) = self.waiting.recovery.get_mut(id) {
                     f.warning = Some(state);
                 }
+            }
+            Some(Show::SettingsNotSaved) => {
+                self.held.settings_not_saved = false;
+                self.settings_toast(SETTINGS_NOT_SAVED);
             }
             None => self.stage_toast(),
         }
@@ -5808,6 +5879,7 @@ impl App {
                 self.capture(Start::Overlay(mode));
             }
             Event::Saved { capture, outcome } => self.on_saved(capture, outcome),
+            Event::PinPngFailed(pin) => self.pin_png_failed(pin),
             Event::Preview {
                 capture,
                 ticket,
@@ -6091,14 +6163,16 @@ impl App {
         }
         self.waiting.retry_delivery();
         self.schedule_device_retry();
-        let Held { toast, clip } = std::mem::take(&mut self.held);
-        if let Some((id, clip, auto_save)) = clip {
+        if let Some((id, clip, auto_save)) = self.held.clip.take() {
             self.show_clip_notice(id, clip, auto_save);
         }
-        if let Some((area, says)) = toast {
+        if let Some((area, says)) = self.held.toast.take() {
             self.show_toast(area, says);
         }
-        if self.waiting.card || !self.waiting.recovery.pending.is_empty() {
+        if self.held.settings_not_saved
+            || self.waiting.card
+            || !self.waiting.recovery.pending.is_empty()
+        {
             self.show_waiting();
         }
     }
@@ -8228,10 +8302,9 @@ impl App {
 
     /// Hands `job` to the saving thread, started for the first one. Whether it took it.
     fn send_save(&mut self, job: SaveJob) -> bool {
-        if self.saver.is_none() {
-            self.saver = SaveWorker::start(self.mailbox.clone());
-        }
-        self.saver.as_ref().is_some_and(|s| s.queue(job))
+        SaveWorker::send(&mut self.saver, job, || {
+            SaveWorker::start(self.mailbox.clone())
+        })
     }
 
     fn new_attempt(&mut self, id: u64) {
@@ -9604,21 +9677,24 @@ impl App {
             x: (src.shown.left + src.shown.right) / 2,
             y: (src.shown.top + src.shown.bottom) / 2,
         };
-        if crate::editor_window::uses_original_pixels(&src.drawing) {
-            self.fit_large_pin(editor, centre, LargePin::Original(src.picture));
-            return;
-        }
-        if src.drawing.objects().next().is_none() {
-            self.fit_large_pin(
-                editor,
-                centre,
-                LargePin::Crop {
-                    original: src.picture,
-                    bounds: src.part,
-                    rows: None,
-                },
-            );
-            return;
+        match src.drawing.picture_change() {
+            PictureChange::Original => {
+                self.fit_large_pin(editor, centre, LargePin::Original(src.picture));
+                return;
+            }
+            PictureChange::Crop => {
+                self.fit_large_pin(
+                    editor,
+                    centre,
+                    LargePin::Crop {
+                        original: src.picture,
+                        bounds: src.part,
+                        rows: None,
+                    },
+                );
+                return;
+            }
+            PictureChange::Paint => {}
         }
         let mut strip = None;
         let work = if let Some((area, work)) = snip_render::start_painted_strip(
@@ -10201,7 +10277,10 @@ impl App {
     /// counts.
     fn tell_not_saved(&mut self) {
         if !std::mem::replace(&mut self.not_saved_told, true) {
-            self.settings_toast(SETTINGS_NOT_SAVED);
+            self.held.settings_not_saved = self.locked == Some(true);
+            if !self.held.settings_not_saved {
+                self.settings_toast(SETTINGS_NOT_SAVED);
+            }
         }
     }
 
@@ -10557,23 +10636,9 @@ impl App {
         if !self.first_run_done || self.settings_unreadable {
             return None;
         }
-        let mut system = self.system.borrow_mut();
-        let always = system.screenclip(self.settings.shortcuts.always_win_shift_s);
-        system.notification(self.settings.screenshots.notification == Notification::Windows);
-        if self.settings.shortcuts.take_print_screen && !self.paused {
-            system.set(&PRINT_SCREEN, "0");
-        } else {
-            system.restore(&PRINT_SCREEN);
-        }
-        if self.settings.general.start_at_sign_in {
-            match std::env::current_exe() {
-                Ok(exe) => system.set(&STARTUP, &format!("\"{}\"", exe.display())),
-                Err(e) => warn!("startup entry: the program's path is unknown: {e}"),
-            }
-        } else {
-            system.restore(&STARTUP);
-        }
-        always
+        self.system
+            .borrow_mut()
+            .apply_choices(&self.settings, self.paused)
     }
 
     // ---------- Keys ----------
@@ -16072,6 +16137,94 @@ mod tests {
         }
     }
 
+    /// Record the file a restarted Core would find before and after each store write.
+    /// No registry handle, desktop notification or running Core is involved.
+    fn interrupt_installation(removing: bool) {
+        struct Cut {
+            journal: Vec<u8>,
+            values: Values,
+        }
+        struct Traced {
+            file: PathBuf,
+            values: Values,
+            cuts: Rc<RefCell<Vec<Cut>>>,
+        }
+        impl Traced {
+            fn cut(&self) {
+                self.cuts.borrow_mut().push(Cut {
+                    journal: std::fs::read(&self.file).unwrap(),
+                    values: Values(self.values.0.clone()),
+                });
+            }
+        }
+        impl Store for Traced {
+            fn read(&self, key: &str, value: &str) -> Option<String> {
+                self.values.read(key, value)
+            }
+            fn write(&mut self, key: &str, value: &str, data: Option<&str>) {
+                self.cut();
+                self.values.write(key, value, data);
+                self.cut();
+            }
+        }
+        let dir = scratch_dir("journal-interruption");
+        let file = dir.join("journal.toml");
+        let cuts = Rc::new(RefCell::new(Vec::new()));
+        let mut original = Values::default();
+        original.write(PRINT_SCREEN.key, PRINT_SCREEN.value, Some("1"));
+        original.write(STARTUP.key, STARTUP.value, Some("earlier command"));
+        original.write(STARTUP.key, "unrelated", Some("untouched"));
+        let mut system = System {
+            journal: Some(Journal::open(&file).unwrap()),
+            store: Box::new(Traced {
+                file: file.clone(),
+                values: Values(original.0.clone()),
+                cuts: Rc::clone(&cuts),
+            }),
+            apply: true,
+            notify_shell: false,
+            exited: true,
+        };
+        let mut settings = Settings::default();
+        settings.shortcuts.always_win_shift_s = true;
+        settings.screenshots.notification = Notification::Windows;
+        settings.shortcuts.take_print_screen = true;
+        settings.general.start_at_sign_in = true;
+        let status = system.apply_choices(&settings, false);
+        assert!(matches!(status, Some(AlwaysStatus::NeedsUserStep(_))));
+        let all = std::fs::read(&file).unwrap();
+        assert_eq!(Journal::open(&file).unwrap().pending().len(), 10);
+        if removing {
+            cuts.borrow_mut().clear();
+            crate::cleanup::undo_system_changes(&dir, system.store.as_mut()).unwrap();
+            assert!(Journal::open(&file).unwrap().pending().is_empty());
+        }
+        drop(system);
+        let cuts = cuts.take();
+        assert_eq!(cuts.len(), 20);
+        for (i, mut cut) in cuts.into_iter().enumerate() {
+            assert!(cut.journal == all, "missing original at step {i}");
+            std::fs::write(&file, cut.journal).unwrap();
+            crate::cleanup::undo_system_changes(&dir, &mut cut.values).unwrap();
+            assert!(
+                cut.values.0 == original.0,
+                "wrong final settings at step {i}"
+            );
+            assert!(Journal::open(&file).unwrap().pending().is_empty());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn first_start_records_every_original_before_changing_a_setting() {
+        interrupt_installation(false);
+    }
+
+    #[test]
+    fn uninstall_keeps_every_original_until_the_last_write_is_checked() {
+        interrupt_installation(true);
+    }
+
     #[test]
     fn applying_a_switch_reads_the_original_once_and_always_verifies_the_write() {
         struct Count {
@@ -16687,6 +16840,142 @@ mod tests {
     }
 
     #[test]
+    fn dropping_the_save_queue_releases_even_the_jobs_that_never_started() {
+        let (jobs, receiver) = mpsc::channel();
+        let pending = Arc::new(UnderWay::default());
+        let worker = SaveWorker {
+            under_way: Arc::clone(&pending),
+            jobs: Some(jobs),
+            thread: None,
+        };
+        let dir = scratch_dir("save-never-started");
+        let make = |capture| SaveJob {
+            capture,
+            picture: SavePicture::Encode(
+                Arc::new(filled(3, 5, [20, 40, 80, 255])),
+                ImageFormat::Png,
+            ),
+            target: SaveTarget::Exact(Replacement::new(dir.join(format!("{capture}.png")))),
+            pin: None,
+        };
+        assert!(worker.queue(make(1)));
+        assert!(worker.queue(make(2)));
+        assert_eq!(pending.wait(Duration::ZERO), 2);
+        drop(receiver);
+        assert_eq!(pending.wait(Duration::ZERO), 0);
+        assert!(!worker.queue(make(3)));
+        assert_eq!(pending.wait(Duration::ZERO), 0);
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn a_panicking_save_fails_once_and_the_next_picture_still_saves() {
+        let dir = scratch_dir("save-panic");
+        let old = dir.join("old.png");
+        let next = dir.join("next.png");
+        std::fs::write(&old, b"before").unwrap();
+        let pixels = Arc::new(filled(23, 17, [17, 81, 200, 255]));
+        let make = |capture, path: &Path, pin| SaveJob {
+            capture,
+            picture: SavePicture::Encode(Arc::clone(&pixels), ImageFormat::Png),
+            target: SaveTarget::Exact(Replacement::new(path.to_owned())),
+            pin,
+        };
+        let (post, events) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let worker = SaveWorker::start_with(move |event| {
+            if matches!(event, Event::Call(_)) {
+                // Both jobs are in the queue when the pin's encoder hands over its bytes.
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                panic!("pin handoff failed");
+            }
+            post.send(event).unwrap();
+        })
+        .unwrap();
+        let pending = Arc::clone(&worker.under_way);
+        assert!(worker.queue(make(1, &old, Some(PinId(1)))));
+        assert!(worker.queue(make(2, &next, None)));
+        resume.send(()).unwrap();
+        drop(worker);
+        assert_eq!(pending.wait(Duration::ZERO), 0);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::PinPngFailed(PinId(1)))
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::Saved {
+                capture: 1,
+                outcome: SaveOutcome::NeedsOtherFolder {
+                    kind: SaveFailure::Other,
+                    ..
+                },
+            })
+        ));
+        assert_eq!(std::fs::read(&old).unwrap(), b"before");
+        let Event::Saved {
+            capture: 2,
+            outcome,
+        } = events.try_recv().unwrap()
+        else {
+            panic!("missing second result");
+        };
+        assert_eq!(outcome, SaveOutcome::Saved(next.clone()));
+        assert_eq!(
+            std::fs::read(next).unwrap(),
+            snip_output::encode_for_file(&pixels, ImageFormat::Png)
+        );
+        assert!(events.try_recv().is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_first_save_after_the_worker_ended_starts_a_new_one() {
+        let dir = scratch_dir("save-ended");
+        let path = dir.join("first.png");
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || drop(rx));
+        let end = Instant::now() + Duration::from_secs(5);
+        while !thread.is_finished() {
+            assert!(Instant::now() < end);
+            std::thread::yield_now();
+        }
+        let mut saver = Some(SaveWorker {
+            under_way: SAVES.with(Arc::clone),
+            jobs: Some(tx),
+            thread: Some(thread),
+        });
+        let (post, events) = mpsc::channel();
+        let pixels = Arc::new(filled(23, 17, [17, 81, 200, 255]));
+        let job = SaveJob {
+            capture: 3,
+            picture: SavePicture::Encode(Arc::clone(&pixels), ImageFormat::Png),
+            target: SaveTarget::Exact(Replacement::new(path.clone())),
+            pin: None,
+        };
+        assert!(SaveWorker::send(&mut saver, job, || {
+            SaveWorker::start_with(move |event| post.send(event).unwrap())
+        }));
+        drop(saver);
+        assert_eq!(SAVES.with(|s| s.wait(Duration::ZERO)), 0);
+        let Event::Saved {
+            capture: 3,
+            outcome,
+        } = events.try_recv().unwrap()
+        else {
+            panic!("missing result");
+        };
+        assert_eq!(outcome, SaveOutcome::Saved(path.clone()));
+        assert_eq!(
+            std::fs::read(path).unwrap(),
+            snip_output::encode_for_file(&pixels, ImageFormat::Png)
+        );
+        assert!(events.try_recv().is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn notification_save_and_open_leave_core_free_while_encoding() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/tmp")
@@ -16709,18 +16998,17 @@ mod tests {
         let (ping, inbox) = mpsc::channel();
         let (reply, pong) = mpsc::channel();
         std::thread::scope(|scope| {
-            let jobs = worker.jobs.as_ref().unwrap();
+            let jobs = &worker;
             let targets = &paths;
             let core = scope.spawn(move || {
                 for (path, format) in targets {
                     let picture = SavePicture::notification(&kept, *format);
-                    jobs.send(SaveJob {
+                    assert!(jobs.queue(SaveJob {
                         capture: kept.id,
                         picture,
                         target: SaveTarget::Exact(Replacement::new(path.clone())),
                         pin: None,
-                    })
-                    .unwrap();
+                    }));
                 }
                 let source = kept.picture();
                 let open = std::thread::spawn(move || source.get().unwrap());
@@ -17421,7 +17709,7 @@ enabled = false
     struct SaveProbe {
         app: App,
         renderer: Renderer,
-        jobs: Receiver<SaveJob>,
+        jobs: Receiver<(SaveJob, CountedWork)>,
         notices: Receiver<Notice>,
         withdrawn: Receiver<u64>,
         toasts: Receiver<ToastSays>,
@@ -17506,7 +17794,7 @@ enabled = false
                     Stage::Answered(id, true)
                 }
             );
-            let job = self.jobs.try_recv().unwrap();
+            let job = self.jobs.try_recv().unwrap().0;
             assert_eq!(job.capture, id);
             let SavePicture::Encode(bitmap, _) = job.picture else {
                 panic!("expected an automatic bitmap save");
@@ -17593,7 +17881,7 @@ enabled = false
         assert!(second.upgrade().is_none());
         assert!(p.app.has_unsaved_picture());
         p.app.on_preview(1, PreviewAction::SaveElsewhere);
-        let job = p.jobs.try_recv().unwrap();
+        let job = p.jobs.try_recv().unwrap().0;
         assert_eq!(job.capture, 1);
         assert!(matches!(job.target, SaveTarget::Exact(_)));
         let outcome = save(job.picture, &job.target, None, |_, _, _| unreachable!());
@@ -17634,7 +17922,7 @@ enabled = false
         p.app.set_locked(false);
         p.expect_first_error();
         p.app.on_preview(1, PreviewAction::SaveElsewhere);
-        assert_eq!(p.jobs.try_recv().unwrap().capture, 1);
+        assert_eq!(p.jobs.try_recv().unwrap().0.capture, 1);
         p.expect_no_more();
         p.app.on_saved(1, disk_full());
         p.expect_first_error();
@@ -18058,14 +18346,15 @@ enabled = false
     fn png_file_copy_stops_before_writing_an_obsolete_picture() {
         let mut picture = Bitmap::new(snip_geometry::Size { w: 17, h: 31 });
         picture.bgra.fill(255);
-        let fresh = png_copy_bytes(&picture, || false).unwrap();
+        let input = SaveInput::Ready(Arc::new(picture.clone()));
+        let fresh = png_copy_bytes(&input, || false).unwrap();
         assert_eq!(
             snip_output::encode::decode_png(&fresh),
             Some(picture.clone())
         );
         for lost_at in [1, 2] {
             let polls = Cell::new(0);
-            let result = png_copy_bytes(&picture, || {
+            let result = png_copy_bytes(&input, || {
                 polls.set(polls.get() + 1);
                 polls.get() >= lost_at
             });
@@ -18075,6 +18364,34 @@ enabled = false
                 assert_eq!(polls.get(), 1);
             }
         }
+    }
+
+    #[test]
+    fn png_file_copy_uses_the_cropped_rows_and_stops_for_a_newer_copy() {
+        let crop = Rect {
+            left: 7,
+            top: 11,
+            right: 520,
+            bottom: 1166,
+        };
+        let strip = Rect {
+            top: 154,
+            bottom: 168,
+            ..crop
+        };
+        let black = filled(strip.width(), strip.height(), [0, 0, 0, 255]);
+        let base = Arc::new(filled(531, 1170, [40, 20, 10, 128]));
+        let rows = snip_output::save::EditedPicture::new(base, crop, vec![(strip, black)]).unwrap();
+        let expected = rows.bitmap().unwrap();
+        let input = SaveInput::Rows(Arc::new(rows));
+        let fresh = png_copy_bytes(&input, || false).unwrap();
+        assert!(fresh == snip_output::encode::encode_png_fast(&expected, || false).unwrap());
+        let polls = Cell::new(0);
+        let stopped = png_copy_bytes(&input, || {
+            polls.set(polls.get() + 1);
+            polls.get() >= 3
+        });
+        assert!(matches!(stopped, Err(snip_output::ClipError::Newer)));
     }
 
     #[test]
@@ -18123,7 +18440,7 @@ enabled = false
             let (placed, receive) = mpsc::channel();
             place_png(
                 &dir,
-                Arc::new(flat.clone()),
+                SaveInput::Ready(Arc::new(flat.clone())),
                 ticket,
                 &move |paths, asked| {
                     assert_eq!(ticket, asked);
@@ -18159,7 +18476,7 @@ enabled = false
 
         let picture = filled(5, 6, [128, 22, 14, 255]);
         let pixels = Arc::new(picture.clone());
-        let build = std::thread::spawn(move || send(pixels));
+        let build = std::thread::spawn(move || send(SaveInput::Ready(pixels)));
         copies.finish();
         build.join().unwrap();
         result.try_recv().unwrap().unwrap();
@@ -19244,6 +19561,30 @@ enabled = false
                 app.apply_reloaded_settings(reloader.load(Some((&stop, &mut seen))).unwrap());
             }
         }
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_settings_refusal_held_while_locked_survives_another_toast() {
+        let dir = scratch_dir("watch-refused-locked");
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "[general]\nfirst_run_done = true\n").unwrap();
+        let mut app = headless_app(&dir);
+        drop(app.watcher.take());
+        let (send, toasts) = std::sync::mpsc::channel();
+        app.test_toast = Some(send);
+        app.set_locked(true);
+        app.tell_not_saved();
+        app.show_toast(Rect::default(), ToastSays::Copied);
+        app.tell_not_saved();
+        assert!(toasts.try_recv().is_err());
+        app.set_locked(false);
+        app.run_pending();
+        app.show_waiting();
+        assert_eq!(toasts.try_recv().unwrap(), ToastSays::Copied);
+        assert_eq!(toasts.try_recv().unwrap().text(), SETTINGS_NOT_SAVED);
+        assert!(toasts.try_recv().is_err());
         drop(app);
         let _ = std::fs::remove_dir_all(dir);
     }

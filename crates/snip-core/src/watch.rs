@@ -3,6 +3,7 @@
 //! files there, such as the writer's own temporary, is not reported.
 
 use std::io::{self, ErrorKind};
+use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -11,8 +12,9 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Storage::FileSystem::{
-    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
-    FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
+    FILE_NOTIFY_CHANGE, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FindCloseChangeNotification,
+    FindFirstChangeNotificationW, FindNextChangeNotification,
 };
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects};
 use windows::core::PCWSTR;
@@ -97,6 +99,43 @@ impl Seen {
     }
 }
 
+/// A named directory subscription, owned by the watcher once its thread
+/// starts. The number can move between threads, like the stop event.
+struct Changes(isize);
+
+impl Changes {
+    fn new(folder: &Path, filter: FILE_NOTIFY_CHANGE) -> Option<Self> {
+        let name: Vec<_> = folder.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: the name stays NUL-terminated through the call.
+        let h =
+            unsafe { FindFirstChangeNotificationW(PCWSTR(name.as_ptr()), false, filter) }.ok()?;
+        Some(Self(h.0 as isize))
+    }
+
+    fn files(folder: &Path) -> Option<Self> {
+        Self::new(
+            folder,
+            FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
+        )
+    }
+
+    fn handle(&self) -> HANDLE {
+        HANDLE(self.0 as *mut _)
+    }
+
+    fn rearm(&self) -> bool {
+        // SAFETY: called after the wait signalled this live notification.
+        unsafe { FindNextChangeNotification(self.handle()) }.is_ok()
+    }
+}
+
+impl Drop for Changes {
+    fn drop(&mut self) {
+        // SAFETY: this is the unique owner of the change notification.
+        let _ = unsafe { FindCloseChangeNotification(self.handle()) };
+    }
+}
+
 /// The watching thread. Dropping it stops the thread.
 pub struct SettingsWatcher {
     pub(crate) seen: Seen,
@@ -115,34 +154,16 @@ impl SettingsWatcher {
         file: &Path,
         on_change: impl Fn(&AtomicBool, &mut Seen) + Send + 'static,
     ) -> Option<(SettingsWatcher, Option<Arc<str>>)> {
-        let name: Vec<u16> = file
-            .parent()?
-            .as_os_str()
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        // SAFETY: `name` is NUL-terminated and outlives the call.
-        let change = unsafe {
-            FindFirstChangeNotificationW(
-                PCWSTR(name.as_ptr()),
-                false,
-                FILE_NOTIFY_CHANGE_FILE_NAME
-                    | FILE_NOTIFY_CHANGE_LAST_WRITE
-                    | FILE_NOTIFY_CHANGE_SIZE,
-            )
-        }
-        .ok()?;
+        let folder = file.parent()?.to_owned();
+        // Arm the parent first. A root or an inaccessible parent still gets
+        // the ordinary file watch.
+        let parent = folder
+            .parent()
+            .and_then(|p| Changes::new(p, FILE_NOTIFY_CHANGE_DIR_NAME));
+        let files = Changes::files(&folder)?;
         // SAFETY: no attributes and no name: a private manual-reset event.
-        let stop = match unsafe { CreateEventW(None, true, false, PCWSTR::null()) } {
-            Ok(e) => e,
-            Err(_) => {
-                // SAFETY: `change` came from FindFirstChangeNotificationW above.
-                let _ = unsafe { FindCloseChangeNotification(change) };
-                return None;
-            }
-        };
-        let (change_n, stop_n) = (change.0 as isize, stop.0 as isize);
+        let stop = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.ok()?;
+        let stop_n = stop.0 as isize;
         let (mut seen, read) = Seen::at_start(file);
         let shared = seen.clone();
         let stopping = Arc::new(AtomicBool::new(false));
@@ -150,12 +171,10 @@ impl SettingsWatcher {
         let spawned = std::thread::Builder::new()
             .name("snip-settings-watch".into())
             .spawn(move || {
-                let (change, stop) = (HANDLE(change_n as *mut _), HANDLE(stop_n as *mut _));
-                watch(change, stop, &thread_stopping, &mut || {
+                let stop = HANDLE(stop_n as *mut _);
+                watch(&folder, files, parent, stop, &thread_stopping, &mut || {
                     on_change(&thread_stopping, &mut seen);
                 });
-                // SAFETY: the notification handle is this thread's alone from here.
-                let _ = unsafe { FindCloseChangeNotification(change) };
             });
         match spawned {
             Ok(thread) => Some((
@@ -168,11 +187,8 @@ impl SettingsWatcher {
                 read,
             )),
             Err(_) => {
-                // SAFETY: both handles came from the calls above; no thread uses them.
-                unsafe {
-                    let _ = FindCloseChangeNotification(change);
-                    let _ = CloseHandle(stop);
-                }
+                // SAFETY: the thread did not start. Its closure drops both subscriptions.
+                let _ = unsafe { CloseHandle(stop) };
                 None
             }
         }
@@ -209,34 +225,61 @@ pub(crate) fn wait_for_retry(stop: &AtomicBool, gap: Duration) {
     }
 }
 
-/// The watching loop: waits for a change, then for 100 ms without one, then reports.
-fn watch(change: HANDLE, stop: HANDLE, stopping: &AtomicBool, on_change: &mut dyn FnMut()) {
-    let handles = [stop, change];
-    let settle_ms = u32::try_from(SETTLE.as_millis()).unwrap_or(100);
-    loop {
-        // SAFETY: both handles stay open for this whole loop.
-        let first = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
-        if first != WAIT_OBJECT_0.offset(1) {
-            return;
-        }
-        loop {
-            // SAFETY: as above; the next notification is armed before waiting.
-            if unsafe { FindNextChangeNotification(change) }.is_err() {
+/// The folder watch follows the original directory through a rename. Its
+/// parent's name changes tell us when to look up the settings path again.
+fn watch(
+    folder: &Path,
+    files: Changes,
+    mut parent: Option<Changes>,
+    stop: HANDLE,
+    stopping: &AtomicBool,
+    on_change: &mut dyn FnMut(),
+) {
+    let mut files = Some(files);
+    let mut timeout = INFINITE;
+    while !stopping.load(Ordering::Acquire) {
+        // Stop always wins, then a replacement of the directory itself.
+        let handles: &[HANDLE] = match (&parent, &files) {
+            (Some(p), Some(f)) => &[stop, p.handle(), f.handle()],
+            (Some(p), None) => &[stop, p.handle()],
+            (None, Some(f)) => &[stop, f.handle()],
+            (None, None) => return,
+        };
+        // SAFETY: each owner lives across the wait.
+        let signalled = unsafe { WaitForMultipleObjects(handles, false, timeout) };
+        if signalled == WAIT_TIMEOUT {
+            if stopping.load(Ordering::Acquire) {
                 return;
             }
-            // SAFETY: as above.
-            let next = unsafe { WaitForMultipleObjects(&handles, false, settle_ms) };
-            if next == WAIT_TIMEOUT {
-                break;
+            // Creation may have been signalled before the path could be opened.
+            if files.is_none() {
+                files = Changes::files(folder);
             }
-            if next != WAIT_OBJECT_0.offset(1) {
-                return;
-            }
+            on_change();
+            timeout = INFINITE;
+            continue;
         }
-        if stopping.load(Ordering::Acquire) {
+        if signalled == WAIT_OBJECT_0.offset(1)
+            && let Some(p) = &parent
+        {
+            // Rearm before opening the new path so even a second replacement
+            // during that call cannot leave us watching the wrong directory.
+            if !p.rearm() {
+                parent = None;
+            }
+            files = Changes::files(folder);
+        } else if signalled == WAIT_OBJECT_0.offset(1 + u32::from(parent.is_some()))
+            && let Some(f) = &files
+        {
+            if !f.rearm() {
+                files = Changes::files(folder);
+            }
+        } else {
             return;
         }
-        on_change();
+        // Also check after replacement. The new file may already have been
+        // written before registration. Seen filters out unrelated changes.
+        timeout = u32::try_from(SETTLE.as_millis()).unwrap_or(100);
     }
 }
 
@@ -300,6 +343,63 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
         assert!(woke, "shutdown waited for the retry instead of waking it");
+    }
+
+    #[test]
+    fn watching_continues_after_the_settings_folder_is_renamed_and_recreated() {
+        use std::sync::mpsc;
+
+        let root = std::env::temp_dir().join(format!("watch-recreated-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let dir = root.join("sub");
+        let moved = root.join("sub-old");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, A).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let watched = path.clone();
+        let (watcher, _) = SettingsWatcher::start(&path, move |_, _| {
+            let _ = tx.send(std::fs::read_to_string(&watched).ok());
+        })
+        .unwrap();
+        let observed = |text: Option<&str>| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while let Ok(found) =
+                rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                if found.as_deref() == text {
+                    return true;
+                }
+            }
+            false
+        };
+
+        // First replace the folder in one burst. Then leave it missing for
+        // an entire notification before restoring it, and edit the file again.
+        std::fs::rename(&dir, &moved).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&path, B).unwrap();
+        let replaced = observed(Some(B));
+        let mut followed = false;
+        if replaced {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::remove_dir(&dir).unwrap();
+            let missing = observed(None);
+            std::fs::rename(&moved, &dir).unwrap();
+            let restored = observed(Some(A));
+            std::fs::write(&path, B).unwrap();
+            followed = missing && restored && observed(Some(B));
+        }
+        drop(watcher);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        if !replaced {
+            std::fs::remove_file(moved.join("settings.toml")).unwrap();
+            std::fs::remove_dir(moved).unwrap();
+        }
+        std::fs::remove_dir(root).unwrap();
+        assert!(replaced, "recreating the settings folder stopped the watch");
+        assert!(followed, "the restored folder was not kept under watch");
     }
 
     #[test]

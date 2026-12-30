@@ -1,7 +1,7 @@
 //! Flattening: the captured picture with its drawings, as one bitmap for the clipboard and
 //! the file.
 
-use snip_draw::{Document, Object};
+use snip_draw::{Document, Object, PictureChange};
 use snip_geometry::{Bitmap, Point, PointF, Rect, RectF, Region, Size};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -79,7 +79,7 @@ pub fn start_flatten_image(
     let size = bounds.size();
     let (ready, reading) = if size.w == 0 || size.h == 0 {
         (Some(Bitmap::new(size)), None)
-    } else if doc.borrow().objects().next().is_none() {
+    } else if doc.borrow().picture_change() != PictureChange::Paint {
         (Some(copy_part(base, origin, bounds)), None)
     } else if needs_bands(size) {
         // Larger than one target can be: painted and read back band by band, one band a
@@ -390,7 +390,7 @@ fn flatten_with(
     if size.w == 0 || size.h == 0 {
         return Ok(Bitmap::new(size));
     }
-    let mut flat = if doc.objects().next().is_none() {
+    let mut flat = if doc.picture_change() != PictureChange::Paint {
         copy_part(base, origin, bounds)
     } else {
         let made;
@@ -603,9 +603,13 @@ fn painted_areas(
     // An empty area needs no read-back. If the marks reach more than
     // a quarter of a band, take it whole to avoid copying most of it twice.
     let mut marked = vec![Rect::default(); parts.len()];
+    let objects = match doc.picture_change() {
+        PictureChange::Original | PictureChange::Crop => return Some(marked),
+        PictureChange::Paint => doc.objects(),
+    };
     let pixels = |r: &Rect| u64::from(r.width()) * u64::from(r.height());
     let mut remaining = parts.len();
-    for (_, object) in doc.objects() {
+    for (_, object) in objects {
         if matches!(object, Object::Text(_)) {
             return None;
         }
@@ -701,13 +705,46 @@ pub fn painted_rows(
     bounds: Rect,
 ) -> Option<Vec<(Rect, Bitmap)>> {
     let marked = row_areas(r, base, image, doc, bounds)?;
+    let boxes = doc
+        .objects()
+        .map(|(_, object)| match object {
+            Object::Redaction(r) => Some(r.rect.whole_pixels()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>();
     let mut rows = Vec::new();
     let mut surface = None;
     for (part, area) in marked {
-        let (strip, mut read) = start_strip(r, image, doc, bounds, part, area, &mut surface)?;
-        rows.push((strip, read.wait().ok()??));
+        if let Some(boxes) = &boxes {
+            let strip = Rect {
+                top: area.top,
+                bottom: area.bottom,
+                ..part
+            };
+            rows.push((strip, redacted_strip(base, strip, boxes)?));
+        } else {
+            let (strip, mut read) = start_strip(r, image, doc, bounds, part, area, &mut surface)?;
+            rows.push((strip, read.wait().ok()??));
+        }
     }
     Some(rows)
+}
+
+/// At 1:1 the painter fills a redaction's whole pixels with opaque black.
+/// Only a drawing made entirely of those boxes can skip the graphics pass.
+fn redacted_strip(base: &Bitmap, strip: Rect, boxes: &[Rect]) -> Option<Bitmap> {
+    let mut out = base.crop(strip)?;
+    let width = strip.width() as usize;
+    let pixels = out.bgra.as_chunks_mut::<4>().0;
+    for area in boxes.iter().filter_map(|b| strip.intersect(b)) {
+        let left = (area.left - strip.left) as usize;
+        let right = (area.right - strip.left) as usize;
+        for y in area.top..area.bottom {
+            let start = (y - strip.top) as usize * width;
+            pixels[start + left..start + right].fill([0, 0, 0, 255]);
+        }
+    }
+    Some(out)
 }
 
 /// Starts reading the marked rows of a large pin when a single band
@@ -1165,7 +1202,7 @@ pub fn paint_capture(
     let bounds = bounds_of(out);
     // With a drawing, the flattening's own painting (blurs read what is under them), then
     // one copy of it; without, each part is copied straight in.
-    let flat = match doc.filter(|d| d.objects().next().is_some()) {
+    let flat = match doc.filter(|d| d.picture_change() == PictureChange::Paint) {
         Some(doc) => Some(paint_parts_into(r, parts, doc, bounds)?),
         None => None,
     };
@@ -1250,6 +1287,75 @@ mod tests {
     }
 
     #[test]
+    fn saved_and_undone_edits_choose_the_same_pixels_for_copies_rows_and_pins() {
+        let r = Renderer::new(crate::Backend::Software).unwrap();
+        let size = Size { w: 640, h: 512 };
+        let base = varied(size);
+        let image = r.image(&base).unwrap();
+        let mut doc = Document::new(size);
+        let full = Rect {
+            left: 0,
+            top: 0,
+            right: 640,
+            bottom: 512,
+        };
+        let crop = Rect {
+            left: 19,
+            top: 11,
+            right: 615,
+            bottom: 480,
+        };
+        let check = |doc: &Document, bounds: Rect, marked: bool| {
+            let out = Region::Rect(bounds);
+            let origin = Point::default();
+            let copy = flatten_image(&r, &base, &image, doc, origin, &out).unwrap();
+            let snapshot = doc.copy_for_painting();
+            let mut work =
+                start_flatten_image(&r, &base, &image, &snapshot, origin, &out, None).unwrap();
+            assert_eq!(work.wait().unwrap().unwrap(), copy);
+            let mut pin = r.offscreen(bounds.size()).unwrap();
+            paint_capture(&r, &mut pin, &[(&image, origin)], Some(&snapshot), &out).unwrap();
+            assert_eq!(pin.read_back().unwrap(), copy);
+            let rows = painted_rows(&r, &base, &image, &snapshot, bounds).unwrap();
+            if marked {
+                assert_eq!(
+                    copy.pixel(40 - bounds.left as u32, 40 - bounds.top as u32),
+                    Some([0, 0, 0, 255])
+                );
+                assert_eq!(rows.len(), 1);
+                let (strip, pixels) = &rows[0];
+                assert_eq!(
+                    &copy
+                        .crop(strip.translate(-bounds.left, -bounds.top))
+                        .unwrap(),
+                    pixels
+                );
+            } else {
+                assert_eq!(copy, base.crop(bounds).unwrap());
+                assert!(rows.is_empty());
+            }
+        };
+        check(&doc, full, false);
+        assert!(doc.set_crop(Some(crop)));
+        doc.mark_saved();
+        check(&doc, crop, false);
+        doc.add(Object::Redaction(snip_draw::Redaction {
+            rect: RectF {
+                left: 30.,
+                top: 30.,
+                right: 60.,
+                bottom: 50.,
+            },
+        }));
+        doc.mark_saved();
+        check(&doc, crop, true);
+        assert!(doc.undo());
+        check(&doc, crop, false);
+        assert!(doc.undo());
+        check(&doc, full, false);
+    }
+
+    #[test]
     fn saving_a_mark_out_of_view_leaves_the_other_tiles_unmade() {
         let r = Renderer::new(crate::Backend::Software).unwrap();
         let size = Size { w: 97, h: 22_003 };
@@ -1322,6 +1428,60 @@ mod tests {
         assert!(actual == crate::thumbnail(&painted, max));
         doc.add(mark(18_530.5));
         assert!(start_painted_strip(&r, &base, &image, &doc, crop).is_none());
+    }
+
+    #[test]
+    fn solid_redactions_use_whole_source_pixels_without_a_read_back() {
+        let r = Renderer::new(crate::Backend::Software).unwrap();
+        for size in [Size { w: 817, h: 613 }, Size { w: 141, h: 17_129 }] {
+            let mut base = varied(size);
+            for p in base.bgra.as_chunks_mut::<4>().0.iter_mut().step_by(5) {
+                for c in p {
+                    *c /= 2;
+                }
+            }
+            let base = Arc::new(base);
+            let image = r.image_of(&base).unwrap();
+            let crop = Rect {
+                left: 7,
+                top: 9,
+                right: size.w as i32 - 11,
+                bottom: size.h as i32 - 8,
+            };
+            let mut doc = Document::new(size);
+            assert!(doc.set_crop(Some(crop)));
+            let cut = (crop.top
+                + if needs_bands(size) {
+                    BANDS.0 as i32
+                } else {
+                    41
+                }) as f32;
+            for (left, top, right, bottom) in [
+                (-2.5, cut - 4.5, 41.25, cut + 10.25),
+                (30., cut - 13.25, 59.5, cut + 7.),
+                (87.75, cut, size.w as f32, cut + 19.5),
+            ] {
+                doc.add(Object::Redaction(snip_draw::Redaction {
+                    rect: RectF {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    },
+                }));
+            }
+            let before = r.copies().1;
+            let strips = painted_rows(&r, &base, &image, &doc, crop).unwrap();
+            let reads = r.copies().1 - before;
+            let mut actual = base.crop(crop).unwrap();
+            for (area, rows) in strips {
+                let start = (area.top - crop.top) as usize * crop.width() as usize * 4;
+                actual.bgra[start..start + rows.bgra.len()].copy_from_slice(&rows.bgra);
+            }
+            let expected = bands_one_at_a_time(&r, size, Some(&image), &doc, crop, BANDS.0);
+            assert_eq!(actual, expected);
+            assert_eq!(reads, 0, "black boxes needed a graphics read-back");
+        }
     }
 
     #[test]

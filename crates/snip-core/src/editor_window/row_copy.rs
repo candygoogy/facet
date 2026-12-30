@@ -1,16 +1,19 @@
-//! Manual copies of a revision already being saved as edited rows.
-//! Only the reserved storage and immutable input go to the background
-//! thread. A change to the editor cannot change a queued copy.
+//! The clipboard owner can read a large crop and its replacement rows
+//! directly. If it would retain a large original for a small cutout,
+//! assemble just that cutout on the copy thread.
 use std::sync::{Arc, LazyLock, OnceLock, Weak};
 
 use snip_geometry::Bitmap;
 use snip_output::save::EditedPicture;
 use snip_win::{CopyJob, Taken, background_off_thread};
 
+use super::SaveInput;
+
 pub(super) type Picture = LazyLock<Arc<Bitmap>, Box<dyn FnOnce() -> Arc<Bitmap> + Send>>;
 
 pub(super) enum Source {
     Ready(Arc<Bitmap>),
+    Direct(Arc<EditedPicture>),
     Pending(Arc<Picture>),
 }
 
@@ -28,6 +31,9 @@ impl Building {
     }
 
     pub(super) fn prepare(&mut self, rows: Arc<EditedPicture>) -> Option<Source> {
+        if rows.can_copy_rows() {
+            return Some(Source::Direct(rows));
+        }
         if let Some(pending) = self.pending.upgrade() {
             return Some(Source::Pending(pending));
         }
@@ -60,18 +66,19 @@ impl Copies {
     pub(super) fn submit(
         &mut self,
         source: Source,
-        place: impl FnOnce(Arc<Bitmap>) + Send + 'static,
+        place: impl FnOnce(SaveInput) + Send + 'static,
     ) {
         self.reap();
         let picture = match source {
-            Source::Ready(bitmap) => return place(bitmap),
+            Source::Ready(bitmap) => return place(SaveInput::Ready(bitmap)),
+            Source::Direct(rows) => return place(SaveInput::Rows(rows)),
             Source::Pending(picture) => picture,
         };
         let work = crate::app::CountedWork::picture();
         self.0.push(background_off_thread(
             move |_| {
                 let _work = work;
-                place(Arc::clone(LazyLock::force(&picture)));
+                place(SaveInput::Ready(Arc::clone(LazyLock::force(&picture))));
             },
             None,
         ));
@@ -125,7 +132,10 @@ mod tests {
         let (send, receive) = mpsc::channel();
         for source in [first, second] {
             let tx = send.clone();
-            copies.submit(source, move |pixels| {
+            copies.submit(source, move |input| {
+                let SaveInput::Ready(pixels) = input else {
+                    panic!("the tiny crop kept its whole source");
+                };
                 tx.send((thread::current().id(), pixels)).unwrap();
             });
         }

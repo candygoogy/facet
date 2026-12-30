@@ -20,7 +20,7 @@ impl SaveProbe {
     }
 
     fn retry(&mut self, id: u64) {
-        let job = self
+        let (job, _pending) = self
             .jobs
             .try_recv()
             .expect("Save elsewhere must queue a write");
@@ -155,10 +155,11 @@ impl SaveProbe {
     }
 
     fn write_job(&mut self, success: bool) {
-        let job = self.jobs.try_recv().unwrap();
+        let (job, pending) = self.jobs.try_recv().unwrap();
         let answer = save(job.picture, &job.target, job.pin, |id, png, thumb| {
             self.app.pin_png_made(id, png, thumb);
         });
+        drop(pending);
         assert_eq!(matches!(answer, SaveOutcome::Saved(_)), success);
         self.app.on_saved(job.capture, answer);
     }
@@ -974,7 +975,7 @@ fn failed_save_model() {
                         owed.remove(&1);
                     } else {
                         p.queue_pin_write(PinId(1), p.dir.join("pin.png"));
-                        let job = p.jobs.try_recv().unwrap();
+                        let job = p.jobs.try_recv().unwrap().0;
                         p.app.on_saved(job.capture, disk_full());
                         assert_eq!(p.app.waiting.recovery.pending.len(), 1);
                     }
@@ -1210,7 +1211,7 @@ fn pin_save_as_stays_recoverable_after_the_pin_is_gone() {
         ImageFormat::Png,
         Rect::default(),
     );
-    let job = p.jobs.try_recv().unwrap().capture;
+    let job = p.jobs.try_recv().unwrap().0.capture;
     let id = p.app.pins.picture_id(pin);
     p.app.close_all_pins();
     p.app.run_pending();
@@ -1231,7 +1232,7 @@ fn pin_save_as_stays_recoverable_after_the_pin_is_gone() {
         "Couldn\u{2019}t save that image"
     );
     p.app.on_preview(id, PreviewAction::SaveElsewhere);
-    let job = p.jobs.try_recv().unwrap();
+    let job = p.jobs.try_recv().unwrap().0;
     assert_eq!(job.capture, id);
     let SavePicture::Notification(b, _) = job.picture else {
         panic!("expected retained PNG")

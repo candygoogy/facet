@@ -215,12 +215,16 @@ pub fn disable(journal: &mut Journal, store: &mut dyn Store) -> AlwaysStatus {
         }
         error
     };
-    for key in OWN_KEYS {
-        store.remove_empty_key(key);
-    }
+    remove_empty_keys(store);
     match first_error {
         Some(err) => AlwaysStatus::Failed(err.to_string()),
         None => status(store),
+    }
+}
+
+pub(crate) fn remove_empty_keys(store: &mut dyn Store) {
+    for key in OWN_KEYS {
+        store.remove_empty_key(key);
     }
 }
 

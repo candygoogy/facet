@@ -44,6 +44,7 @@ use crate::encode::{
     UNPREMUL_RECIP, decode_pasted_png, decode_png, encode_png_fast, encode_png_fast_atomic,
     is_valid, pastable, premultiply, unpremultiply,
 };
+use crate::save::EditedPicture;
 
 /// Why a copy failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -207,9 +208,27 @@ pub fn copy_image_timed(
     ticket: ClipTicket,
     done: impl FnOnce(Result<(), ClipError>, PlaceSteps) + Send + 'static,
 ) -> ClipPng {
+    copy_timed(Dib::Of(b), ticket, done)
+}
+
+/// Like [`copy_image_timed`] for an immutable crop and its replacement
+/// rows. The owner writes them directly into the clipboard block.
+pub fn copy_rows_timed(
+    rows: Arc<EditedPicture>,
+    ticket: ClipTicket,
+    done: impl FnOnce(Result<(), ClipError>, PlaceSteps) + Send + 'static,
+) -> ClipPng {
+    copy_timed(Dib::Rows(rows), ticket, done)
+}
+
+fn copy_timed(
+    dib: Dib,
+    ticket: ClipTicket,
+    done: impl FnOnce(Result<(), ClipError>, PlaceSteps) + Send + 'static,
+) -> ClipPng {
     let png = ClipPng::default();
     hand_over(
-        Payload::Direct(Content::Image(Dib::Of(b), png.clone())),
+        Payload::Direct(Content::Image(dib, png.clone())),
         ticket,
         Reply(Some(Box::new(done))),
     );
@@ -238,13 +257,7 @@ pub fn copy_dib_timed(
     ticket: ClipTicket,
     done: impl FnOnce(Result<(), ClipError>, PlaceSteps) + Send + 'static,
 ) -> ClipPng {
-    let png = ClipPng::default();
-    hand_over(
-        Payload::Direct(Content::Image(Dib::Made(block, picture), png.clone())),
-        ticket,
-        Reply(Some(Box::new(done))),
-    );
-    png
+    copy_timed(Dib::Made(block, picture), ticket, done)
 }
 
 /// The copied picture's PNG, supplied by a pin or made by `encode_png_fast`. Stays
@@ -761,8 +774,24 @@ impl Request {
     }
 }
 
+enum PngInput {
+    Bitmap(Arc<Bitmap>),
+    Rows(Arc<EditedPicture>),
+}
+
+impl PngInput {
+    fn encode(&self, stop: Option<&AtomicBool>) -> Option<Vec<u8>> {
+        match (self, stop) {
+            (Self::Bitmap(b), Some(stop)) => encode_png_fast_atomic(b, stop),
+            (Self::Bitmap(b), None) => encode_png_fast(b, || false),
+            (Self::Rows(rows), Some(stop)) => rows.encode_png_fast_atomic(stop),
+            (Self::Rows(rows), None) => rows.encode_png_fast(|| false),
+        }
+    }
+}
+
 struct LaterState {
-    bitmap: Option<Arc<Bitmap>>,
+    picture: Option<PngInput>,
     closed: bool,
     cancelled: bool,
 }
@@ -776,7 +805,7 @@ impl PictureSender {
     pub fn send(self, bitmap: Arc<Bitmap>) {
         let mut s = lock(&self.0.0);
         if !s.cancelled {
-            s.bitmap = Some(bitmap);
+            s.picture = Some(PngInput::Bitmap(bitmap));
         }
         s.closed = true;
         self.0.1.notify_all();
@@ -800,11 +829,11 @@ pub struct PictureReceiver(Arc<(Mutex<LaterState>, Condvar)>);
 impl PictureReceiver {
     /// An immediate copy starts with its pixels already in the same cancellable
     /// slot used for a picture that arrives after the DIB.
-    fn new(bitmap: Option<Arc<Bitmap>>) -> Self {
+    fn new(picture: Option<PngInput>) -> Self {
         Self(Arc::new((
             Mutex::new(LaterState {
-                closed: bitmap.is_some(),
-                bitmap,
+                closed: picture.is_some(),
+                picture,
                 cancelled: false,
             }),
             Condvar::new(),
@@ -813,10 +842,10 @@ impl PictureReceiver {
 
     /// Waits up to `timeout` for the picture, returning immediately on delivery, sender drop,
     /// or cancellation.
-    fn recv_timeout(self, timeout: Duration) -> Option<Arc<Bitmap>> {
+    fn recv_timeout(self, timeout: Duration) -> Option<PngInput> {
         let deadline = Instant::now() + timeout;
         let mut s = lock(&self.0.0);
-        while s.bitmap.is_none() && !s.closed && !s.cancelled {
+        while s.picture.is_none() && !s.closed && !s.cancelled {
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
@@ -836,11 +865,11 @@ impl PictureReceiver {
         // This was the only reader. PendingPng can keep its cancellation
         // handle for the life of the clipboard. Reject a late picture while
         // still holding the same lock as the sender.
-        if s.cancelled || s.bitmap.is_none() {
+        if s.cancelled || s.picture.is_none() {
             s.cancelled = true;
             None
         } else {
-            s.bitmap.take()
+            s.picture.take()
         }
     }
 
@@ -860,13 +889,26 @@ pub fn picture_channel() -> (PictureSender, PictureReceiver) {
 enum Dib {
     /// Written from the picture on the owner thread, which also makes the PNG from it.
     Of(Arc<Bitmap>),
+    /// A large edit, read directly into the block and the PNG.
+    Rows(Arc<EditedPicture>),
     /// Written already; the picture for the PNG comes through the receiver.
     Made(DibBlock, PictureReceiver),
+}
+
+impl Dib {
+    fn prepare(self) -> Result<(DibBlock, PngSource), ClipError> {
+        Ok(match self {
+            Self::Of(b) => (DibBlock::of(&b)?, PngSource::Ready(b)),
+            Self::Rows(rows) => (DibBlock::of_rows(&rows)?, PngSource::Rows(rows)),
+            Self::Made(block, picture) => (block, PngSource::Later(picture)),
+        })
+    }
 }
 
 /// The picture a PNG is made from.
 enum PngSource {
     Ready(Arc<Bitmap>),
+    Rows(Arc<EditedPicture>),
     /// Still on its way ([`copy_dib_then`]); `None` if it never comes or is cancelled.
     Later(PictureReceiver),
 }
@@ -1033,12 +1075,10 @@ fn png_worker() -> Option<&'static mpsc::Sender<PngWork>> {
                             // A panic in the encoder leaves the clipboard without its PNG;
                             // `catch_panic` also tells Core's crash handler that it is handled,
                             // so Core is not restarted for it.
-                            snip_win::catch_panic(AssertUnwindSafe(|| {
-                                encode_png_fast_atomic(source, &stop)
-                            }))
-                            .ok()
-                            .flatten()
-                            .map(Arc::new)
+                            snip_win::catch_panic(AssertUnwindSafe(|| source.encode(Some(&stop))))
+                                .ok()
+                                .flatten()
+                                .map(Arc::new)
                         } else {
                             None
                         };
@@ -1088,7 +1128,8 @@ impl PendingPng {
         // The worker can still be encoding an older copy. Keep even a ready
         // bitmap within reach of cancellation until the worker takes it.
         let source = match source {
-            PngSource::Ready(bitmap) => PictureReceiver::new(Some(bitmap)),
+            PngSource::Ready(bitmap) => PictureReceiver::new(Some(PngInput::Bitmap(bitmap))),
+            PngSource::Rows(rows) => PictureReceiver::new(Some(PngInput::Rows(rows))),
             PngSource::Later(rx) => rx,
         };
         let cancel = Some(Arc::clone(&source.0));
@@ -1120,7 +1161,7 @@ impl PendingPng {
             Some(PngJob::NotStarted(source, shared)) => {
                 let png = source
                     .recv_timeout(PICTURE_WAIT)
-                    .and_then(|b| encode_png_fast(&b, || false))
+                    .and_then(|picture| picture.encode(None))
                     .map(Arc::new);
                 if let Some(png) = &png {
                     shared.set(png);
@@ -1139,7 +1180,7 @@ impl Drop for PendingPng {
         if let Some(later) = &self.cancel {
             let mut s = lock(&later.0);
             s.cancelled = true;
-            s.bitmap = None;
+            s.picture = None;
             later.1.notify_all();
         }
     }
@@ -1598,10 +1639,7 @@ fn place(
     // failure never wipes what the user already had on the clipboard.
     match content {
         Content::Image(dib, shared) => {
-            let (block, source) = match dib {
-                Dib::Of(b) => (DibBlock::of(&b)?, PngSource::Ready(b)),
-                Dib::Made(block, picture) => (block, PngSource::Later(picture)),
-            };
+            let (block, source) = dib.prepare()?;
             let memory = block.into_global();
             let t = Instant::now();
             let open = open_clipboard(Some(hwnd));
@@ -1949,6 +1987,23 @@ impl DibBlock {
         Ok(block)
     }
 
+    /// As for a full bitmap, write the bottom row first. The crop and
+    /// replacement bands were validated by [`EditedPicture::new`].
+    fn of_rows(rows: &EditedPicture) -> Result<DibBlock, ClipError> {
+        let size = rows.size();
+        let stride = size.w as usize * 4;
+        let mut block = Self::new(size)?;
+        if !write_bands(block.pixels_mut(), stride, |band, first| {
+            let last = size.h as usize - first - 1;
+            for (i, dst) in band.chunks_exact_mut(stride).enumerate() {
+                copy_row_straight(rows.row(last - i), dst);
+            }
+        }) {
+            return Err(WinError::new("copy_image: the bitmap was not written", E_FAIL.0).into());
+        }
+        Ok(block)
+    }
+
     /// The pixel rows: bottom-up, `4 * w` bytes each, BGRA with straight alpha.
     pub fn pixels_mut(&mut self) -> &mut [u8] {
         &mut self.bytes()[V5_HEADER..]
@@ -2038,7 +2093,11 @@ fn write_dibv5_pixels(b: &Bitmap, pixels: &mut [u8]) -> bool {
             copy_row_straight(src, dst);
         }
     };
-    if b.bgra.len() < SPLIT_MIN {
+    write_bands(pixels, stride, rows)
+}
+
+fn write_bands(pixels: &mut [u8], stride: usize, rows: impl Fn(&mut [u8], usize) + Sync) -> bool {
+    if pixels.len() < SPLIT_MIN {
         rows(pixels, 0);
         return true;
     }
@@ -3399,6 +3458,7 @@ mod tests {
 
     /// A screenshot-like picture: flat panels, rows of glyph-like strokes and a noisy
     /// photo area, opaque.
+    #[cfg(feature = "manual-benches")]
     fn busy(w: u32, h: u32) -> Bitmap {
         let mut b = Bitmap::new(Size { w, h });
         let mut seed = 0x2545_f491_u32;
@@ -3432,6 +3492,7 @@ mod tests {
 
     /// Timings and sizes of a copy's formats (CF_DIBV5, the delayed PNG) and a save's
     /// encodes (PNG, JPEG) at 4K and 3840 x 30,000: run by hand, provisional.
+    #[cfg(feature = "manual-benches")]
     #[test]
     #[ignore = "measure: run by hand"]
     fn measure_copy_and_save_encodes() {
@@ -3461,6 +3522,85 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn edited_rows(w: u32, h: u32, opaque: bool) -> Arc<EditedPicture> {
+        use snip_geometry::Rect;
+        let mut base = crate::encode::tests::pattern(w + 9, h + 13);
+        let crop = Rect {
+            left: 3,
+            top: 5,
+            right: 3 + w as i32,
+            bottom: 5 + h as i32,
+        };
+        let mut bands = Vec::new();
+        for top in [crop.top, crop.top + 61, crop.bottom - 5] {
+            let area = Rect {
+                top,
+                bottom: top + 5,
+                ..crop
+            };
+            let mut rows = crate::encode::tests::pattern(w, 5);
+            if opaque {
+                for pixel in rows.bgra.as_chunks_mut::<4>().0 {
+                    pixel[3] = 255;
+                }
+            }
+            bands.push((area, rows));
+        }
+        if opaque {
+            for pixel in base.bgra.as_chunks_mut::<4>().0 {
+                pixel[3] = 255;
+            }
+        }
+        Arc::new(EditedPicture::new(Arc::new(base), crop, bands).unwrap())
+    }
+
+    #[test]
+    fn a_cropped_dib_and_its_delayed_png_match_the_finished_picture() {
+        for (w, h) in [(31, 77), (643, 417), (67, 16_415)] {
+            for opaque in [false, true] {
+                let rows = edited_rows(w, h, opaque);
+                let full = rows.bitmap().unwrap();
+                let expected = dibv5_reference(&full);
+                for worker in [None, png_worker()] {
+                    let (mut block, source) = Dib::Rows(Arc::clone(&rows)).prepare().unwrap();
+                    assert_eq!(block.bytes(), expected.as_slice());
+                    let shared = ClipPng::default();
+                    let pending = PendingPng::encode(source, shared.clone(), worker);
+                    let png = pending.bytes();
+                    assert_eq!(Arc::strong_count(&rows), 1);
+                    assert!(Arc::ptr_eq(&shared.get().unwrap(), &png));
+                    let expected = if worker.is_some() {
+                        encode_png_fast_atomic(&full, &AtomicBool::new(false))
+                    } else {
+                        encode_png_fast(&full, || false)
+                    };
+                    assert_eq!(png.as_slice(), expected.unwrap().as_slice());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cancelling_queued_rows_releases_the_crop_before_the_worker_starts() {
+        let rows = edited_rows(673, 401, false);
+        assert!(
+            rows.encode_png_fast_atomic(&AtomicBool::new(true))
+                .is_none()
+        );
+        let held = Arc::downgrade(&rows);
+        let (worker, queue) = mpsc::channel();
+        let (_, source) = Dib::Rows(rows).prepare().unwrap();
+        let shared = ClipPng::default();
+        let pending = PendingPng::encode(source, shared.clone(), Some(&worker));
+        assert_eq!(held.strong_count(), 1);
+        drop(pending);
+        assert_eq!(held.strong_count(), 0);
+        let job = queue.try_recv().unwrap();
+        assert!(job.stop.load(Ordering::Acquire));
+        assert!(job.source.recv_timeout(Duration::ZERO).is_none());
+        assert!(shared.get().is_none());
     }
 
     #[test]
@@ -3724,7 +3864,10 @@ mod tests {
     #[test]
     fn a_picture_arriving_after_the_png_deadline_is_released_without_a_paste() {
         fn try_now(rx: PictureReceiver) -> Option<Arc<Bitmap>> {
-            rx.recv_timeout(Duration::ZERO)
+            match rx.recv_timeout(Duration::ZERO)? {
+                PngInput::Bitmap(b) => Some(b),
+                PngInput::Rows(_) => panic!("a plain sender returned edited rows"),
+            }
         }
 
         let (tx, rx) = picture_channel();

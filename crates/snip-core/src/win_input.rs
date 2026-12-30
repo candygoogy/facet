@@ -136,8 +136,8 @@ impl<T> PendingText<T> {
     }
 }
 
-/// Synchronous for actions such as Cut that must not edit a draft unless the
-/// copy succeeded. Text tools use [`copy_text_then`] and [`PendingText`].
+/// The editor's Cut settles an automatic picture copy on success. Quick markup
+/// instead confirms the cut with [`copy_text_then`] and [`PendingText`].
 pub(crate) fn copy_text_now(who: &str, text: &str) -> bool {
     snip_output::copy_text(text)
         .map_err(|e| warn!("{who}: cannot copy the text: {e}"))
