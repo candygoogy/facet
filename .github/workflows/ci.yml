@@ -101,6 +101,19 @@ jobs:
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Use cached crates offline when complete
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo fetch --locked --offline --target x86_64-pc-windows-msvc 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            'CARGO_NET_OFFLINE=true' >> $env:GITHUB_ENV
+            Write-Host 'All crates present in restored cache: using offline mode'
+          }
+          else {
+            Write-Host 'Cache incomplete: cargo will fetch missing crates online'
+          }
+
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -164,6 +177,19 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Use cached crates offline when complete
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo fetch --locked --offline --target x86_64-pc-windows-msvc 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            'CARGO_NET_OFFLINE=true' >> $env:GITHUB_ENV
+            Write-Host 'All crates present in restored cache: using offline mode'
+          }
+          else {
+            Write-Host 'Cache incomplete: cargo will fetch missing crates online'
+          }
+
       - name: cargo nextest
         run: cargo nextest run --workspace --locked
 
@@ -196,12 +222,33 @@ jobs:
         shell: bash
         run: rustup toolchain install && cargo --version
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - id: cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.group }}
           workspaces: . -> target/crt-static
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Use cached crates offline when complete
+        shell: pwsh
+        env:
+          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+        run: |
+          if ($env:CACHE_HIT -eq 'true') {
+            'CARGO_NET_OFFLINE=true' >> $env:GITHUB_ENV
+            Write-Host 'Exact cache hit: using cached crates offline'
+            exit 0
+          }
+          $ErrorActionPreference = 'Continue'
+          cargo fetch --locked --offline --target x86_64-pc-windows-msvc 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            'CARGO_NET_OFFLINE=true' >> $env:GITHUB_ENV
+            Write-Host 'All crates present in restored cache: using offline mode'
+          }
+          else {
+            Write-Host 'Cache incomplete: cargo will fetch missing crates online'
+          }
 
       - name: Compile release programs
         run: .\installer\build.ps1 -SkipCheck -CiStage ${{ matrix.group }}
