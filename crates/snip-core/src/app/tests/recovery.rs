@@ -247,7 +247,7 @@ fn quit_counts_the_open_pin_when_its_only_write_fails() {
         }
         p.app.serve_editors();
         assert!(!path.exists() && p.app.pins.ids() == [pin]);
-        assert_eq!(p.app.waiting.recovery.questions, [(1, false)]);
+        assert_eq!(p.app.waiting.recovery.questions, [(1, LossAction::Quit)]);
         assert!(!p.app.quit && p.app.unsaved_round.is_none());
         assert_eq!(p.cards.try_recv().unwrap().0, 1);
         p.expect_no_more();
@@ -301,7 +301,7 @@ fn saving_the_plain_pin_cannot_release_a_failed_redacted_pin() {
             snip_ipc::Reply::Refused { .. }
         ));
         p.app.on_command(Command::Quit);
-        assert_eq!(p.app.waiting.recovery.questions, [(1, false)]);
+        assert_eq!(p.app.waiting.recovery.questions, [(1, LossAction::Quit)]);
         assert!(!p.app.quit);
     }
 }
@@ -377,7 +377,7 @@ fn cancel_or_install_retries_a_card_after_a_transient_failure() {
             assert!(p.app.waiting.recovery.questions.is_empty());
         } else {
             p.app.on_command(Command::Quit);
-            assert_eq!(p.app.waiting.recovery.questions, [(1, false)]);
+            assert_eq!(p.app.waiting.recovery.questions, [(1, LossAction::Quit)]);
         }
         assert!(!p.app.quit && p.app.unsaved_round.is_none());
         p.expect_first_error();
@@ -443,7 +443,7 @@ fn one_question_with_crop_open_on_an_early_edit() {
         p.app.handle_message(&msg);
     }
     assert!(!pop(&mut msg), "Quit rescheduled itself without progress");
-    assert_eq!(p.app.waiting.recovery.questions, [(1, false)]);
+    assert_eq!(p.app.waiting.recovery.questions, [(1, LossAction::Quit)]);
     assert!(!p.app.quit && p.app.unsaved_round.is_none());
     assert_eq!(p.app.editors.len(), 1);
     assert!(p.app.waiting.recovery.get(1).is_some());
@@ -473,7 +473,7 @@ fn one_question_cancel_then_save_has_no_sibling_blocking_install() {
     p.ordinary_editor_at_failure(true);
     p.app.on_command(Command::Quit);
     assert_eq!(p.app.editors.len(), 1);
-    assert_eq!(p.app.waiting.recovery.questions, [(1, false)]);
+    assert_eq!(p.app.waiting.recovery.questions, [(1, LossAction::Quit)]);
     assert!(!p.app.quit && p.app.unsaved_round.is_none());
     p.click(1, Click::Open);
     p.expect_no_more();
@@ -632,7 +632,7 @@ fn quit_asks_about_the_failure_waiting_behind_a_newer_card() {
     p.expect_no_more();
     p.app.on_command(Command::Quit);
     assert!(!p.app.quit_requested());
-    assert_eq!(p.app.waiting.recovery.questions, [(1, false)]);
+    assert_eq!(p.app.waiting.recovery.questions, [(1, LossAction::Quit)]);
     assert!(p.app.editors.is_empty() && p.app.unsaved_round.is_none());
     assert!(first.upgrade().is_some() && p.app.has_unsaved_picture());
 }
@@ -950,7 +950,7 @@ fn failed_save_model() {
                     questions += 1;
                     assert_eq!(
                         p.app.waiting.recovery.questions.last(),
-                        Some(&(owed.len(), false))
+                        Some(&(owed.len(), LossAction::Quit))
                     );
                     assert!(p.app.unsaved_round.is_none());
                 }
@@ -1105,7 +1105,7 @@ fn failed_save_model() {
                 questions += 1;
                 assert_eq!(
                     p.app.waiting.recovery.questions.last(),
-                    Some(&(owed.len(), false))
+                    Some(&(owed.len(), LossAction::Quit))
                 );
                 assert!(!p.app.quit_requested() && p.app.has_unsaved_picture());
             }
@@ -1141,7 +1141,7 @@ fn quit_waits_for_writes_then_cancel_shows_all_cards_even_with_previews_off() {
         p.app.on_saved(id, disk_full());
     }
     p.app.serve_editors();
-    assert_eq!(p.app.waiting.recovery.questions, [(2, false)]);
+    assert_eq!(p.app.waiting.recovery.questions, [(2, LossAction::Quit)]);
     assert!(!p.app.quit && p.app.editors.is_empty());
     for id in [2, 1] {
         p.app.show_waiting();
@@ -1379,6 +1379,40 @@ fn retry_tells_an_editor_that_was_waiting_for_the_file() {
 }
 
 #[test]
+fn sign_out_consent_is_only_for_one_immediate_retry() {
+    let mut block = EndBlock::default();
+    block.allow_retry(Instant::now());
+    assert_eq!(block.query(1, 0), EndAnswer::Allow);
+    assert!(matches!(block.query(1, 0), EndAnswer::Block { .. }));
+    block.allow_retry(Instant::now() - Duration::from_secs(31));
+    assert!(matches!(block.query(1, 0), EndAnswer::Block { .. }));
+}
+
+#[test]
+fn sign_out_keeps_the_picture_if_windows_cancels_after_consent() {
+    let mut p = SaveProbe::new();
+    p.app
+        .pin_saves
+        .push((PIN_SAVE, Kept::pin(1, Arc::default(), Rect::default())));
+    p.app.on_saved(PIN_SAVE, disk_full());
+    p.app.waiting.recovery.confirm = true;
+    p.app.ask_unsaved_editors(false);
+    assert_eq!(p.app.waiting.recovery.questions, [(1, LossAction::SignOut)]);
+    let mut block = END_BLOCK.get();
+    assert_eq!(block.query(UNSAVED_EDITORS.get(), 0), EndAnswer::Allow);
+    EndBlock::cancel_retry();
+    assert!(!p.app.quit);
+    assert!(p.app.waiting.recovery.get(1).is_some());
+    assert!(matches!(
+        END_BLOCK.get().query(UNSAVED_EDITORS.get(), 0),
+        EndAnswer::Block { .. }
+    ));
+    p.app
+        .resolve_capture(1, Instant::now(), Some("saved.png".into()));
+    assert!(p.app.waiting.recovery.pending.is_empty());
+}
+
+#[test]
 fn session_end_protects_a_failed_picture_until_resolved() {
     for pin in [false, true] {
         let mut p = SaveProbe::new();
@@ -1408,11 +1442,12 @@ fn session_end_protects_a_failed_picture_until_resolved() {
             EndAnswer::Block { set_reason: true }
         );
         p.app.ask_unsaved_editors(false);
-        assert_eq!(p.app.waiting.recovery.questions, [(1, false)]);
+        assert_eq!(p.app.waiting.recovery.questions, [(1, LossAction::SignOut)]);
         assert!(!p.app.quit && !block.settle(UNSAVED_EDITORS.get()));
         if pin {
             p.app.waiting.recovery.confirm = true;
             p.app.ask_unsaved_editors(false);
+            block.retry_until = END_BLOCK.get().retry_until;
         } else {
             p.app
                 .resolve_capture(1, Instant::now(), Some("saved.png".into()));
@@ -1420,7 +1455,8 @@ fn session_end_protects_a_failed_picture_until_resolved() {
         }
         assert!(block.settle(UNSAVED_EDITORS.get()));
         assert_eq!(block.query(UNSAVED_EDITORS.get(), 0), EndAnswer::Allow);
-        assert!(!p.app.quit && p.app.waiting.recovery.pending.is_empty());
+        assert!(!p.app.quit);
+        assert_eq!(p.app.waiting.recovery.pending.len(), usize::from(pin));
     }
 }
 
@@ -1432,14 +1468,14 @@ fn session_end_does_not_repeat_an_accepted_update_question() {
         .push((PIN_SAVE, Kept::pin(1, Arc::default(), Rect::default())));
     p.app.on_saved(PIN_SAVE, disk_full());
     p.app.waiting.recovery.confirm = true;
-    assert!(p.app.confirm_loss(true));
+    assert!(p.app.confirm_loss(LossAction::Install));
     p.app.serve_editors();
     assert_eq!(
         EndBlock::default().query(UNSAVED_EDITORS.get(), 0),
         EndAnswer::Allow
     );
     p.app.ask_unsaved_editors(false);
-    assert_eq!(p.app.waiting.recovery.questions, [(1, true)]);
+    assert_eq!(p.app.waiting.recovery.questions, [(1, LossAction::Install)]);
 }
 
 #[test]
@@ -1457,11 +1493,11 @@ fn session_end_counts_a_failed_capture_once_even_with_an_editor() {
     p.app.ask_unsaved_editors(false);
     assert_eq!(
         std::mem::take(&mut p.app.waiting.recovery.questions),
-        [(1, false)]
+        [(1, LossAction::SignOut)]
     );
     assert!(!p.app.editors[0].asking());
     p.app.on_command(Command::Quit);
-    assert_eq!(p.app.waiting.recovery.questions, [(1, false)]);
+    assert_eq!(p.app.waiting.recovery.questions, [(1, LossAction::Quit)]);
     assert!(!p.app.editors[0].asking());
     p.app.editors[0].mark_modified_for_tests();
     p.app.serve_editors();
@@ -1524,7 +1560,7 @@ fn refusing_an_install_makes_an_unrenderable_failure_actionable() {
     ));
     p.app.run_pending();
     assert!(p.app.editors.is_empty());
-    assert_eq!(p.app.waiting.recovery.questions, [(1, true)]);
+    assert_eq!(p.app.waiting.recovery.questions, [(1, LossAction::Install)]);
     assert!(first.upgrade().is_some());
     p.app.waiting.recovery.confirm = true;
     p.app.on_command(Command::Quit);
@@ -1658,7 +1694,7 @@ fn decoding_during_a_lock_resumes_the_quit_question_only_on_return() {
     assert!(p.app.editors.is_empty() && !p.app.quit);
     p.app.handle_event(Event::Back(CloseReason::Suspending));
     p.app.serve_editors();
-    assert_eq!(p.app.waiting.recovery.questions, [(1, false)]);
+    assert_eq!(p.app.waiting.recovery.questions, [(1, LossAction::Quit)]);
     assert!(!p.app.quit && picture.upgrade().is_some());
     p.app.waiting.recovery.confirm = true;
     p.app.on_command(Command::Quit);
@@ -1736,7 +1772,7 @@ fn repeated_card_paint_failure_never_spins_or_stalls_install() {
     p.app.run_pending();
     p.expect_no_more();
     assert!(p.app.editors.is_empty());
-    assert_eq!(p.app.waiting.recovery.questions, [(1, true)]);
+    assert_eq!(p.app.waiting.recovery.questions, [(1, LossAction::Install)]);
     assert!(p.app.has_unsaved_picture());
 }
 
@@ -1777,7 +1813,17 @@ fn quit_and_install_ask_once_for_all_failures_without_a_renderer() {
             } else {
                 p.app.on_command(Command::Quit);
             }
-            assert_eq!(p.app.waiting.recovery.questions, [(3, install)]);
+            assert_eq!(
+                p.app.waiting.recovery.questions,
+                [(
+                    3,
+                    if install {
+                        LossAction::Install
+                    } else {
+                        LossAction::Quit
+                    }
+                )]
+            );
             assert!(p.app.editors.is_empty());
             assert_eq!(
                 p.app.waiting.recovery.pending.len(),
@@ -2031,7 +2077,7 @@ fn painted_recovery_stays(install: bool) {
     }
     p.app.on_command(Command::Quit);
     assert!(!p.app.quit && p.app.editors.is_empty());
-    assert_eq!(p.app.waiting.recovery.questions, [(1, false)]);
+    assert_eq!(p.app.waiting.recovery.questions, [(1, LossAction::Quit)]);
 }
 
 #[test]

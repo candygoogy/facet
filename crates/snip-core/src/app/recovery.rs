@@ -41,7 +41,7 @@ pub(super) struct Recoveries {
     #[cfg(test)]
     pub(super) confirm: bool,
     #[cfg(test)]
-    pub(super) questions: Vec<(usize, bool)>,
+    pub(super) questions: Vec<(usize, LossAction)>,
     #[cfg(test)]
     pub(super) card_action: Option<Box<dyn Fn(PreviewAction)>>,
     pub(super) pending: Vec<Failure>,
@@ -133,6 +133,7 @@ impl App {
     }
 
     pub(super) fn recover_source(&mut self, source: Kept, note: PreviewNote, auto_save: bool) {
+        EndBlock::cancel_retry();
         let since = Instant::now();
         if self.waiting.recovery.get(source.id).is_some() {
             return;
@@ -357,7 +358,9 @@ impl App {
         }
         self.offer_cards(true);
         let pending = &self.waiting.recovery.pending;
-        if pending.iter().any(|f| f.offer == Offer::Deferred) && !self.confirm_loss(true) {
+        if pending.iter().any(|f| f.offer == Offer::Deferred)
+            && !self.confirm_loss(LossAction::Install)
+        {
             self.waiting.recovery.cancel_update = true;
         }
     }
@@ -390,20 +393,28 @@ impl App {
             || self.waiting.recovery.pending.iter().any(|f| f.saving)
     }
 
-    pub(super) fn confirm_loss(&mut self, install: bool) -> bool {
+    pub(super) fn confirm_loss(&mut self, action: LossAction) -> bool {
         let r = &mut self.waiting.recovery;
         let count = r.pending.len();
         if count == 0 {
             return true;
         }
         #[cfg(not(test))]
-        let confirmed = snip_win::confirm_loss(count, install);
+        let confirmed = snip_win::confirm_loss(count, action);
         #[cfg(test)]
         let confirmed = {
-            r.questions.push((count, install));
+            r.questions.push((count, action));
             std::mem::take(&mut r.confirm)
         };
-        if confirmed {
+        if action == LossAction::SignOut {
+            let mut block = END_BLOCK.get();
+            if confirmed {
+                block.allow_retry(Instant::now());
+            } else {
+                block.retry_until = None;
+            }
+            END_BLOCK.set(block);
+        } else if confirmed {
             while let Some(f) = self.waiting.recovery.pending.last() {
                 self.finish_recovery(f.source.id);
             }

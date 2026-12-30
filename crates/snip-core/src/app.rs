@@ -97,6 +97,7 @@ use crate::idle_trim::{self, IdleTrim};
 mod explorer;
 mod recovery;
 use recovery::Offer;
+use snip_win::LossAction;
 
 use crate::notify::{
     Click, ClipNotice, Kept, KeptCaptures, Notice, Notifier, NotifierFactory, no_notifier,
@@ -1131,7 +1132,7 @@ thread_local! {
     /// for the hidden window's WM_QUERYENDSESSION.
     static UNSAVED_EDITORS: Cell<usize> = const { Cell::new(0) };
     /// Whether the hidden window holds the end of the session back.
-    static END_BLOCK: Cell<EndBlock> = const { Cell::new(EndBlock { reason_set: false }) };
+    static END_BLOCK: Cell<EndBlock> = Cell::default();
 }
 
 /// Window procedures can run inside another message loop, without a borrow of App.
@@ -2042,13 +2043,30 @@ enum EndAnswer {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct EndBlock {
     reason_set: bool,
+    /// The question follows a veto. Allow one prompt retry for those
+    /// same pictures, without giving up their recovery copies.
+    retry_until: Option<Instant>,
 }
 
 impl EndBlock {
+    fn allow_retry(&mut self, now: Instant) {
+        self.retry_until = Some(now + Duration::from_secs(30));
+    }
+
+    fn cancel_retry() {
+        let mut block = END_BLOCK.get();
+        block.retry_until = None;
+        END_BLOCK.set(block);
+    }
+
     /// WM_QUERYENDSESSION with `unsaved` editors modified and its `lparam`: a forced end
     /// (critical) cannot be held back.
     fn query(&mut self, unsaved: usize, lparam: isize) -> EndAnswer {
-        if unsaved == 0 || lparam & ENDSESSION_CRITICAL != 0 {
+        let allowed = self
+            .retry_until
+            .take()
+            .is_some_and(|until| Instant::now() < until);
+        if unsaved == 0 || lparam & ENDSESSION_CRITICAL != 0 || allowed {
             return EndAnswer::Allow;
         }
         let set_reason = !self.reason_set;
@@ -2059,7 +2077,7 @@ impl EndBlock {
     /// The editors were served and `unsaved` of them are modified: whether the reason is to
     /// be taken back now (`ShutdownBlockReasonDestroy`).
     fn settle(&mut self, unsaved: usize) -> bool {
-        let destroy = self.reason_set && unsaved == 0;
+        let destroy = self.reason_set && (unsaved == 0 || self.retry_until.is_some());
         if destroy {
             self.reason_set = false;
         }
@@ -5588,6 +5606,11 @@ impl App {
                 .count();
         UNSAVED_EDITORS.set(unsaved);
         let mut block = END_BLOCK.get();
+        if block.retry_until.is_some()
+            && (recovery.pending.is_empty() || self.unsaved_editors() != 0)
+        {
+            block.retry_until = None;
+        }
         if block.settle(unsaved) {
             // SAFETY: Core's own window, on its thread.
             if let Err(e) = unsafe { ShutdownBlockReasonDestroy(self.hwnd) } {
@@ -5732,7 +5755,11 @@ impl App {
             || (!self.waiting.recovery.pending.is_empty() && self.away())
         {
             self.unsaved_round = Some(round);
-        } else if !self.confirm_loss(false) {
+        } else if !self.confirm_loss(if round.quit {
+            LossAction::Quit
+        } else {
+            LossAction::SignOut
+        }) {
             self.offer_cards(false);
         } else if round.quit {
             self.finish_quit(false);
@@ -11586,7 +11613,7 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             END_BLOCK.set(block);
             match answer {
                 EndAnswer::Allow => {
-                    if unsaved > 0 {
+                    if unsaved > 0 && lp.0 & ENDSESSION_CRITICAL != 0 {
                         warn!(unsaved, "session end: forced, unsaved edits are lost");
                     }
                     LRESULT(1)
@@ -11613,6 +11640,7 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
         }
         WM_ENDSESSION => {
+            EndBlock::cancel_retry();
             if wp.0 != 0 {
                 with_window_watch(Watch::stop);
                 let started = Instant::now();

@@ -113,8 +113,8 @@ pub use cursor::{
     pointer_extent, pointer_hotspot,
 };
 pub use dialog::{
-    CANCEL_LABEL, CloseChoice, DISCARD_LABEL, SAVE_LABEL, UNSAVED_TEXT, UNSAVED_TITLE, ask_unsaved,
-    confirm_loss, open_picture_dialog, show_error,
+    CANCEL_LABEL, CloseChoice, DISCARD_LABEL, LossAction, SAVE_LABEL, UNSAVED_TEXT, UNSAVED_TITLE,
+    ask_unsaved, confirm_loss, open_picture_dialog, show_error,
 };
 pub use error::WinError;
 pub use footprint::{
