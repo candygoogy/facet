@@ -4,6 +4,7 @@
 
 mod bitmap;
 pub mod design;
+pub mod frame;
 mod freeform;
 mod layout;
 pub mod magnetic;
