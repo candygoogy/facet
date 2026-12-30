@@ -33,6 +33,8 @@ pub struct General {
     pub start_at_sign_in: bool,
     /// Show an icon in the notification area. Default off.
     pub tray_icon: bool,
+    /// Offer Facet in File Explorer for pictures and MP4 videos.
+    pub open_with: bool,
     /// The first-run page has been shown. Default off.
     pub first_run_done: bool,
     /// Core's shortcuts are paused (Pause / Resume), kept across restarts. Default off.
@@ -48,6 +50,7 @@ impl Default for General {
         Self {
             start_at_sign_in: true,
             tray_icon: false,
+            open_with: false,
             first_run_done: false,
             paused: false,
             online: Online::Ask,
@@ -1049,7 +1052,10 @@ impl Reading {
         for name in &self.wrong {
             // A key, or a whole section.
             let (section, key) = name.split_once('.').unwrap_or((name, ""));
-            let kept = |k: &str| key.is_empty() || k == key;
+            // An invalid opt-in must never keep Explorer registration enabled.
+            let kept = |k: &str| {
+                (key.is_empty() || k == key) && !(section == "general" && k == "open_with")
+            };
             if let Some(Value::Table(into)) = table.get_mut(section)
                 && let Some(Value::Table(from)) = now.get(section)
             {
@@ -1138,6 +1144,7 @@ fn parse_table(table: &Table) -> Result<Settings, SettingsError> {
 struct GeneralFirstRun {
     start_at_sign_in: bool,
     tray_icon: bool,
+    open_with: bool,
     first_run_done: Option<bool>,
     paused: bool,
 }
@@ -1618,6 +1625,20 @@ mod tests {
 #[cfg(test)]
 mod read_tests {
     use super::*;
+
+    #[test]
+    fn windows_switches_open_with_requires_opt_in() {
+        let defaults = to_toml(&Settings::default());
+        assert!(defaults.contains("open_with = false"));
+        let current = parse("[general]\nopen_with = true").unwrap();
+        assert!(to_toml(&current).contains("open_with = true"));
+        let bad = read("[general]\nopen_with = 4\npaused = true").unwrap();
+        assert_eq!(bad.wrong, ["general.open_with"]);
+        assert!(to_toml(&bad.settings).contains("open_with = false"));
+        let live = bad.keeping(&current);
+        assert!(live.general.paused);
+        assert!(to_toml(&live).contains("open_with = false"));
+    }
 
     #[test]
     fn keeping_a_clean_reading_keeps_every_choice() {

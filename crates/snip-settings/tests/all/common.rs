@@ -34,15 +34,26 @@ pub fn shortcut() -> impl Strategy<Value = Shortcut> {
 
 pub fn general() -> impl Strategy<Value = General> {
     (
-        any::<[bool; 4]>(),
+        any::<[bool; 5]>(),
         prop_oneof![Just(Online::Ask), Just(Online::Off), Just(Online::On)],
         "[0-9.]{0,8}",
     )
         .prop_map(
-            |([start_at_sign_in, tray_icon, first_run_done, paused], online, update_not_now)| {
+            |(
+                [
+                    start_at_sign_in,
+                    tray_icon,
+                    open_with,
+                    first_run_done,
+                    paused,
+                ],
+                online,
+                update_not_now,
+            )| {
                 General {
                     start_at_sign_in,
                     tray_icon,
+                    open_with,
                     first_run_done,
                     paused,
                     online,

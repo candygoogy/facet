@@ -81,6 +81,7 @@ extractor_remove_line_breaks = false
         general: General {
             start_at_sign_in: false,
             tray_icon: true,
+            open_with: false,
             first_run_done: true,
             paused: false,
             // Newer than v0.1.3: not asked, so off.

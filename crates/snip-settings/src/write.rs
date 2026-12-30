@@ -465,6 +465,7 @@ pub fn edits_between(old: &Settings, new: &Settings) -> Vec<Edit> {
     diff_fields!(edits, "general", old.general, new.general;
         start_at_sign_in => toml_bool,
         tray_icon => toml_bool,
+        open_with => toml_bool,
         first_run_done => toml_bool,
         paused => toml_bool,
         online => |v: &crate::Online| toml_quoted(v.as_str()),
@@ -1033,6 +1034,7 @@ mod tests {
         let mut new = Settings::default();
         new.general.start_at_sign_in = !old.general.start_at_sign_in;
         new.general.tray_icon = !old.general.tray_icon;
+        new.general.open_with = !old.general.open_with;
         new.general.first_run_done = !old.general.first_run_done;
         new.general.paused = !old.general.paused;
         new.general.online = crate::Online::On;
