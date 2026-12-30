@@ -67,6 +67,7 @@ mod pointer;
 mod reading;
 mod rec_test;
 mod record;
+mod recovery;
 mod smooth;
 mod soak;
 mod split;
@@ -89,7 +90,7 @@ use snip_e2e::{
 };
 use snip_geometry::{Bitmap, Layout, Rect, dip_to_px};
 
-const USAGE: &str = "usage: harness e2e|bench|smooth|split|rec-test|soak|demo|memory --snip <exe> --pattern <exe> \
+const USAGE: &str = "usage: harness e2e|recovery|bench|smooth|split|rec-test|soak|demo|memory --snip <exe> --pattern <exe> \
                      --dir <dir> [--out <file>] [--runs N] [--idle-minutes M] \
                      [--tool snip|snipping-tool] [--gap-seconds N|--pause-s N] [--prefix-lead-ms N] \
                      [--grant-foreground] [--trigger keys|uri] [--scenario picker|pin] [--region full] [--only <name,...>] [--no-recorder] \
@@ -440,6 +441,7 @@ fn main() -> ExitCode {
     snip_win::set_dpi_awareness().unwrap();
     let result = match args.command.as_str() {
         "e2e" => e2e(&args),
+        "recovery" => recovery::run(args),
         "bench" => bench(&args),
         "smooth" => smooth::smooth(&args),
         "split" => split::split(&args),

@@ -34,11 +34,18 @@ fn server(pipe: &str) -> Option<u32> {
 
 /// Never run an unverified "facet quit". Ask only a pipe whose server is the
 /// child we still hold. Proc's drop kills and reaps it if it hangs on exit.
-fn quit_child(child: &mut Proc, pipe: &str, grace: Duration) -> bool {
+pub(super) fn request_quit(child: &mut Proc, pipe: &str) -> bool {
     if server(pipe) != Some(child.pid()) || !matches!(child.0.try_wait(), Ok(None)) {
         return false;
     }
     let _ = snip_ipc::send(pipe, &Request::Quit, 250);
+    true
+}
+
+fn quit_child(child: &mut Proc, pipe: &str, grace: Duration) -> bool {
+    if !request_quit(child, pipe) {
+        return false;
+    }
     snip_e2e::sys::wait_for(grace, || matches!(child.0.try_wait(), Ok(Some(_))));
     true
 }
