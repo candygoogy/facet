@@ -90,11 +90,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, USER_TIMER_MINIMUM, WA_INACTIVE,
     WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
-    WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WS_EX_APPWINDOW,
-    WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_GETOBJECT, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER,
+    WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -120,9 +120,11 @@ use crate::win_input::{
     CopyText, MK_LBUTTON, PendingText, client_point, copy_text_then, key_down, open_address_now,
 };
 
+mod frame;
 mod keys;
 #[cfg(test)]
 mod measure;
+mod narrator;
 mod row_copy;
 mod scan_glow;
 mod sharing;
@@ -410,6 +412,8 @@ pub enum EditorSource {
 /// How an editor window opens.
 #[derive(Debug, Clone)]
 pub struct EditorOptions {
+    /// The last look only. Every picture starts with its frame off.
+    pub frame_style: snip_settings::frame::Style,
     /// Show the window. Off for tests that drive it with messages and never show it; such
     /// a window also never takes the mouse capture.
     pub show: bool,
@@ -454,6 +458,7 @@ pub struct EditorOptions {
 impl Default for EditorOptions {
     fn default() -> EditorOptions {
         EditorOptions {
+            frame_style: Default::default(),
             show: true,
             source: EditorSource::Capture,
             auto_copy: true,
@@ -474,6 +479,9 @@ impl Default for EditorOptions {
 
 /// What an editor window's "Pin to screen" pins ([`Editor::pin_source`]).
 pub struct PinSource {
+    /// Set only for a framed picture. The bitmap and drawing below remain
+    /// in source coordinates and must not be used to publish this pin.
+    pub(crate) framed: Option<SaveInput>,
     /// Transparent pixels are artwork, not a capture mask.
     pub opened_picture: bool,
     /// The picture, on Core's graphics device.
@@ -490,7 +498,7 @@ pub struct PinSource {
 
 /// Only a complete, unedited output may stand in for the original capture.
 pub(crate) fn uses_original_pixels(doc: &snip_draw::Document) -> bool {
-    doc.picture_change() == snip_draw::PictureChange::Original
+    doc.frame().is_none() && doc.picture_change() == snip_draw::PictureChange::Original
 }
 
 /// HEX and RGB show the colour at full opacity, even on translucent artwork.
@@ -502,6 +510,8 @@ fn picker_colour(pixel: [u8; 4]) -> [u8; 4] {
 /// What an editor window asks Core to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorRequest {
+    /// Remember a look without enabling it on the next picture.
+    FrameStyle(snip_settings::frame::Style),
     /// A new attempt invalidates a delayed dismissal of an older failure.
     CaptureSaving(u64),
     /// Save succeeded or the user chose Don't save. Only an unchanged
@@ -539,8 +549,21 @@ struct SharedOutput {
 /// An immutable snapshot of the edit at the time of a save or copy.
 #[derive(Clone)]
 pub(crate) enum SaveInput {
+    Framed(Arc<frame::Output>),
     Ready(Arc<Bitmap>),
     Rows(Arc<snip_output::save::EditedPicture>),
+}
+
+impl SaveInput {
+    /// Resolve exactly the revision requested. Share and file consumers
+    /// should call this on their worker, after taking the snapshot on the UI.
+    pub(crate) fn bitmap(&self) -> Option<Arc<Bitmap>> {
+        match self {
+            Self::Ready(b) => Some(b.clone()),
+            Self::Rows(rows) => rows.bitmap().map(Arc::new),
+            Self::Framed(output) => output.pixels(),
+        }
+    }
 }
 
 impl SharedOutput {
@@ -571,6 +594,7 @@ impl SharedOutput {
 
     fn get(&mut self, revision: u64) -> Option<Arc<Bitmap>> {
         match self.for_save(revision)? {
+            SaveInput::Framed(output) => output.pixels(),
             SaveInput::Ready(pixels) => Some(pixels),
             SaveInput::Rows(rows) => {
                 let pixels = Arc::new(rows.bitmap()?);
@@ -770,6 +794,10 @@ fn note_kept(note: impl FnOnce(&mut Kept)) {
 }
 
 struct State {
+    automation: Option<Box<crate::uia::Uia>>,
+    framing: Option<Box<frame::Active>>,
+    frame_style: snip_settings::frame::Style,
+    capture_area: Option<Rect>,
     hwnd: HWND,
     /// Shared with the other editors and, from Core, the overlay.
     renderer: Rc<Renderer>,
@@ -1549,6 +1577,10 @@ impl Editor {
             .animations
             .unwrap_or_else(snip_win::animations_enabled);
         let state = State {
+            automation: None,
+            framing: None,
+            frame_style: options.frame_style,
+            capture_area: None,
             hwnd,
             built_on: renderer.generation(),
             recover_after: None,
@@ -1766,6 +1798,10 @@ impl Editor {
         self.state.try_borrow().is_ok_and(|s| s.is_modified())
     }
 
+    pub(crate) fn frame_capture_area(&self, area: Option<Rect>) {
+        self.state.borrow_mut().capture_area = area.filter(|r| r.width() > 0 && r.height() > 0);
+    }
+
     pub(crate) fn track_capture(&self, id: u64) {
         self.state.borrow_mut().capture = Some(id);
     }
@@ -1917,7 +1953,12 @@ impl Editor {
     /// screen now (physical pixels, as the view shows it at its zoom). `None` while the
     /// window is busy or has no picture on the graphics card.
     pub fn pin_source(&self) -> Option<PinSource> {
-        let s = self.state.try_borrow().ok()?;
+        let mut s = self.state.try_borrow_mut().ok()?;
+        let framed = if s.markup.doc.frame().is_some() {
+            Some(s.frame_input(RowRead::Wait, None)?)
+        } else {
+            None
+        };
         let image = s.image.clone()?;
         let part = s.markup.doc.crop().unwrap_or_else(|| s.full());
         let view = s.view();
@@ -1937,8 +1978,14 @@ impl Editor {
             right: origin.x + b.x.round() as i32,
             bottom: origin.y + b.y.round() as i32,
         };
+        let shown = if framed.is_some() {
+            outer_px(s.shown()).translate(origin.x, origin.y)
+        } else {
+            shown
+        };
         Some(PinSource {
-            opened_picture: s.text.opened_picture,
+            opened_picture: framed.is_some() || s.text.opened_picture,
+            framed,
             image,
             picture: Arc::clone(&s.picture),
             drawing: s.markup.doc.copy_for_painting(),
@@ -2426,11 +2473,17 @@ impl State {
     }
 
     fn shown(&self) -> RectF {
-        shown_rect(self.pan, self.zoom, self.visible().size())
+        shown_rect(self.pan, self.zoom, self.output_size())
     }
 
     /// From picture pixels to window pixels.
     fn view(&self) -> ViewTransform {
+        if let Some(v) = self.painted_view() {
+            return v;
+        }
+        if let Some(sheet) = self.sheet() {
+            return snip_render::frame::view(sheet, self.pan, self.zoom.factor);
+        }
         let v = self.visible();
         ViewTransform {
             scale: self.zoom.factor,
@@ -2455,7 +2508,11 @@ impl State {
             x: p.x as f32 + 0.5,
             y: p.y as f32 + 0.5,
         };
-        let s = self.shown();
+        let s = if self.sheet().is_some() {
+            self.on_screen(self.visible())
+        } else {
+            self.shown()
+        };
         self.canvas().contains(p)
             && at.x >= s.left
             && at.x < s.right
@@ -2502,8 +2559,8 @@ impl State {
     /// The zoom that fits the picture in the window ("Best fit").
     fn fit_zoom(&self) -> Zoom {
         Zoom::fit(
-            self.visible().size(),
-            fit_viewport(self.canvas(), self.scale),
+            self.output_size(),
+            fit_viewport(self.frame_area(), self.scale),
         )
     }
 
@@ -2521,10 +2578,9 @@ impl State {
     /// A tall picture opens fitted to the window's width with its top at the canvas's
     /// top ([`Zoom::fit_width`]). "Best fit" stays what it is.
     fn open_at_width(&mut self) {
-        let Some(zoom) = Zoom::fit_width(
-            self.visible().size(),
-            fit_viewport(self.canvas(), self.scale),
-        ) else {
+        let Some(zoom) =
+            Zoom::fit_width(self.output_size(), fit_viewport(self.canvas(), self.scale))
+        else {
             return;
         };
         self.zoom = zoom;
@@ -2591,9 +2647,9 @@ impl State {
     }
 
     fn clamp(&mut self) {
-        let v = self.visible().size();
+        let v = self.output_size();
         let shown = (v.w as f32 * self.zoom.factor, v.h as f32 * self.zoom.factor);
-        self.pan = clamp_pan(self.pan, shown, self.canvas());
+        self.pan = clamp_pan(self.pan, shown, self.frame_area());
     }
 
     /// Zooms by `n` steps around window point `around`, at once.
@@ -2689,6 +2745,7 @@ impl State {
     /// `Present1`'s scroll rectangle). A zoom
     /// gliding stops where it lands.
     fn set_view(&mut self, zoom: Zoom, pan: PointF) {
+        self.stop_frame_motion();
         self.zoom_glide = None;
         let zoomed = zoom.factor != self.zoom.factor;
         self.zoom = zoom;
@@ -2742,6 +2799,11 @@ impl State {
             return result;
         }
         let result = match msg {
+            WM_GETOBJECT => return self.automation_object(wp, lp),
+            crate::uia::WM_UIA_ACT => {
+                self.automation_act(wp.0, lp.0 as i32);
+                Some(LRESULT(0))
+            }
             WM_EDITOR_WAKE => Some(LRESULT(0)),
             WM_EDITOR_FOREGROUND_DONE => {
                 self.on_foreground_done(wp.0, lp.0 != 0);
@@ -3036,6 +3098,7 @@ impl State {
 
     /// After each message: the automatic copy, then the frame.
     fn after_message(&mut self) {
+        self.place_frame_panel();
         if self.copying_text.is_some() && !self.markup.scan_text_on() {
             self.dismiss_scan_feedback();
         }
@@ -3075,6 +3138,9 @@ impl State {
         }
         if go {
             self.auto_copy_soon();
+        }
+        if self.automation.is_some() {
+            self.sync_automation();
         }
         self.schedule();
         self.wheeled = false;
@@ -3255,6 +3321,9 @@ impl State {
                 self.click_flyout(id, p);
             }
             Route::ToFlyout(ControlId::ZoomLevel) => self.zoom_slide(p.x),
+            Route::ToFlyout(ControlId::FrameItem(item @ snip_render::FrameItem::Slider(_))) => {
+                self.frame_item(item, p)
+            }
             Route::ToText => self.select_words(p, true),
             Route::ToFlyout(_) | Route::ToSelection | Route::Swallowed => {}
         }
@@ -3325,6 +3394,9 @@ impl State {
                     self.auto.note(e);
                 }
                 Route::ToFlyout(ControlId::ZoomLevel) => self.zoom_slide(p.x),
+                Route::ToFlyout(ControlId::FrameItem(item @ snip_render::FrameItem::Slider(_))) => {
+                    self.frame_item(item, p)
+                }
                 Route::ToText => self.select_words(p, false),
                 _ => {}
             }
@@ -3750,6 +3822,9 @@ impl State {
     /// Undo (`back`) or redo; a step that changed the crop shows the new part fitted.
     fn history(&mut self, back: bool) {
         let crop = self.markup.doc.crop();
+        let old = self.markup.doc.frame().cloned();
+        let now = Instant::now();
+        let before = self.frame_before(now);
         let e = if back {
             self.markup.undo()
         } else {
@@ -3759,6 +3834,8 @@ impl State {
         self.auto.note(e);
         if self.markup.doc.crop() != crop {
             self.crop_changed(crop);
+        } else if old.as_ref() != self.markup.doc.frame() {
+            self.frame_history(before, now);
         }
     }
 
@@ -3802,6 +3879,15 @@ impl State {
                     self.open_picker();
                 }
             }
+            ControlId::Undo | ControlId::Redo if self.framing.is_some() => {
+                self.markup.close_flyout();
+                self.history(id == ControlId::Undo);
+            }
+            ControlId::Frame => {
+                self.markup.close_flyout();
+                self.frame_item(snip_render::FrameItem::Toggle, Point { x: 0, y: 0 });
+            }
+            ControlId::FrameOptions => self.toggle_flyout(FlyoutKind::Frame(self.frame_panel())),
             ControlId::Zoom => self.toggle_flyout(FlyoutKind::Zoom),
             ControlId::More => self.toggle_flyout(FlyoutKind::More {
                 save: self.file.is_some(),
@@ -3846,6 +3932,7 @@ impl State {
             s.markup.close_flyout();
         };
         match id {
+            ControlId::FrameItem(item) => self.frame_item(item, p),
             ControlId::ZoomIn => {
                 close(self);
                 self.glide(|s| s.zoom_by(1, s.canvas_centre()));
@@ -4355,7 +4442,7 @@ impl State {
         }
         self.scan.chips_for = Some(key);
         let view = self.words_view(origin);
-        let picture = outer_px(self.shown());
+        let picture = outer_px(self.on_screen(self.visible()));
         let canvas = self.canvas();
         let notice = self.toast_shown().map(|t| t.rest);
         let zoom = self.zoom_chip.as_ref().map(|t| t.rect);
@@ -4471,6 +4558,7 @@ impl State {
     // ---------- Crop ----------
 
     fn start_crop(&mut self) {
+        self.stop_frame_motion();
         // The words stay until the crop changes the picture ([`State::end_crop`]).
         self.markup.set_scan_text(false);
         let e = self.markup.choose_tool(Tool::Crop);
@@ -4501,6 +4589,11 @@ impl State {
             let new = (r != self.full()).then_some(r);
             if self.markup.doc.set_crop(new) {
                 self.auto.note(Effect::Changed);
+            } else if new != self.markup.doc.crop() {
+                self.show_toast(
+                    ToastKind::Problem,
+                    "This crop is too large with the current frame".into(),
+                );
             }
         }
         let e = self.markup.choose_tool(Tool::Select);
@@ -4933,6 +5026,9 @@ impl State {
     /// Two requests for the same edit can share the one read-back, even
     /// while one is being written to a file and the other to the clipboard.
     fn output_pixels(&mut self) -> Option<Arc<Bitmap>> {
+        if self.markup.doc.frame().is_some() {
+            return self.frame_input(RowRead::Wait, None)?.bitmap();
+        }
         let revision = self.markup.doc.revision();
         #[cfg(test)]
         if self.fail_flatten {
@@ -5064,6 +5160,7 @@ impl State {
 
     fn source_for_copy(&mut self, input: SaveInput) -> Option<row_copy::Source> {
         match input {
+            SaveInput::Framed(output) => Some(row_copy::Source::Framed(output)),
             SaveInput::Ready(pixels) => Some(row_copy::Source::Ready(pixels)),
             SaveInput::Rows(rows) => {
                 // A device recovery can reset the weak copy cache during the hold.
@@ -5083,6 +5180,9 @@ impl State {
     /// or a pending read-back, then keep new crops or marks as rows.
     fn copy_input(&mut self, pending: Option<(u64, Flattening)>) -> Option<SaveInput> {
         let saved = self.take_saved_copy();
+        if self.markup.doc.frame().is_some() {
+            return saved.or_else(|| self.frame_input(RowRead::Wait, None));
+        }
         #[cfg(test)]
         if self.fail_flatten {
             return self.output_pixels().map(SaveInput::Ready);
@@ -5181,6 +5281,9 @@ impl State {
 
     fn take_saved_copy(&mut self) -> Option<SaveInput> {
         let (revision, input) = self.saved_copy.take()?;
+        if self.markup.doc.frame().is_some() && matches!(input, SaveInput::Rows(_)) {
+            return None;
+        }
         (revision == self.markup.doc.revision()).then_some(input)
     }
 
@@ -5193,6 +5296,9 @@ impl State {
         #[cfg(test)]
         if self.fail_flatten {
             return None;
+        }
+        if self.markup.doc.frame().is_some() {
+            return self.frame_source(RowRead::Ready, None);
         }
         if uses_original_pixels(&self.markup.doc) || self.image.is_none() || self.needs_recovery() {
             return None;
@@ -5212,10 +5318,13 @@ impl State {
             return;
         }
         self.auto.held_copy_starts();
-        match self
-            .held_picture()
-            .or_else(|| self.output_pixels().map(row_copy::Source::Ready))
-        {
+        match self.held_picture().or_else(|| {
+            if self.markup.doc.frame().is_some() {
+                self.frame_source(RowRead::Wait, None)
+            } else {
+                self.output_pixels().map(row_copy::Source::Ready)
+            }
+        }) {
             Some(picture) => self.submit_picture(picture, None),
             None => {
                 self.auto.not_copied();
@@ -5337,6 +5446,23 @@ impl State {
             "editor: auto-copy read back"
         );
         let b = Arc::new(b);
+        // The staging texture is always just the finished source crop. A
+        // new frame or an undo while it was pending invalidates the reply.
+        if self.framing.is_some() && self.markup.doc.revision() != *revision {
+            self.drop_copy_back();
+            self.auto.not_copied();
+            return;
+        }
+        if self.markup.doc.frame().is_some() {
+            self.drop_copy_back();
+            if let Some(output) = self.frame_source(RowRead::Wait, Some(b)) {
+                self.submit_picture(output, None);
+            } else {
+                self.auto.not_copied();
+                self.show_toast(ToastKind::Problem, COPY_FAILED.into());
+            }
+            return;
+        }
         self.shared_output.remember(*revision, &b);
         self.drop_copy_back();
         self.send_auto_copy(b);
@@ -5404,6 +5530,7 @@ impl State {
             self.answers.pending.store(false, Ordering::Release);
         }
         self.row_copies.reap();
+        self.frame_answers();
         self.poll_text_copy();
         let texts: Vec<Done> = std::mem::take(
             &mut *self
@@ -5525,6 +5652,15 @@ impl State {
             .unwrap_or_else(|| {
                 snip_output::file_name(Kind::Screenshot, crate::app::local_now(), "png")
             });
+        let suggested = if self.markup.doc.frame().is_some() && self.frame_destination().is_none() {
+            let stem = Path::new(&suggested)
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy();
+            format!("{stem} - framed.png")
+        } else {
+            suggested
+        };
         let Some((path, format)) =
             snip_output::save_as_dialog_in(self.hwnd.0 as isize, &suggested, folder.as_deref())
         else {
@@ -5542,7 +5678,12 @@ impl State {
         if self.failed_save && how == Saving::Wait {
             return self.save_as(how);
         }
-        match self.saving_to.clone().or_else(|| self.file.clone()) {
+        let target = if self.markup.doc.frame().is_some() {
+            self.frame_destination().map(Path::to_owned)
+        } else {
+            self.saving_to.clone().or_else(|| self.file.clone())
+        };
+        match target {
             Some(path) => {
                 let format = snip_output::format_of(&path).unwrap_or(ImageFormat::Png);
                 self.save_to(path, format, how)
@@ -5554,6 +5695,9 @@ impl State {
     /// Save and the close question both write the same immutable rows.
     /// The caller decides whether to wait for the file.
     fn save_input(&mut self, drawing: u64, original: bool) -> Option<SaveInput> {
+        if self.markup.doc.frame().is_some() {
+            return self.frame_input(RowRead::Wait, None);
+        }
         #[cfg(test)]
         if self.fail_flatten {
             return self.save_pixels(drawing).map(SaveInput::Ready);
@@ -5579,6 +5723,9 @@ impl State {
         drawing: u64,
         timing: RowRead,
     ) -> Option<Arc<snip_output::save::EditedPicture>> {
+        if self.markup.doc.frame().is_some() {
+            return None;
+        }
         let bounds = self.markup.doc.crop().unwrap_or_else(|| self.full());
         let paint = match timing {
             RowRead::Ready => snip_render::ready_rows,
@@ -5651,9 +5798,14 @@ impl State {
             self.save_failed();
             return false;
         };
+        self.frame_write(drawing);
         let request = Replacement::new(path.clone());
         if self.auto_copy {
-            if let SaveInput::Ready(pixels) = &b
+            if let SaveInput::Framed(output) = &b
+                && self.drop_copy_back()
+            {
+                self.submit_picture(row_copy::Source::Framed(output.clone()), None);
+            } else if let SaveInput::Ready(pixels) = &b
                 && self.drop_copy_back()
             {
                 // The hold already ended. No reason to wait for the same pixels twice.
@@ -5733,6 +5885,7 @@ impl State {
         finished: Instant,
         newer_failed: bool,
     ) -> bool {
+        self.frame_written(drawing, &outcome);
         self.failed_save = newer_failed || !matches!(outcome, SaveOutcome::Saved(_));
         match outcome {
             SaveOutcome::Saved(saved) => {
@@ -6082,6 +6235,9 @@ impl State {
 
     /// Closes the window, whatever its changes.
     fn close_now(&mut self) {
+        if let Some(mut uia) = self.automation.take() {
+            uia.forget(self.hwnd);
+        }
         self.forget_text_reply();
         self.cancel_foreground_helper();
         // A scan under way is dropped: its result never reaches the closed window.
@@ -6145,6 +6301,7 @@ impl State {
             warn!("editor: cannot resize the swap chain: {e}");
         }
         self.relayout();
+        self.place_frame_panel();
         if self.fitted {
             self.fit();
         } else {
@@ -6218,6 +6375,9 @@ impl State {
             return;
         }
         self.animations = on;
+        if !on {
+            self.stop_frame_motion();
+        }
         self.crop_motion.set_enabled(on);
         self.chip_copies.set_enabled(on);
         self.flyout_motion.set_enabled(on);
@@ -6396,6 +6556,9 @@ impl State {
         (self.visible(), self.crop).hash(&mut h);
         (self.dark, self.mica, self.client.w, self.client.h).hash(&mut h);
         (self.accent, snip_render::contrast::generation(), self.scale).hash(&mut h);
+        if self.sheet().is_some() {
+            self.markup.doc.revision().hash(&mut h);
+        }
         self.wheeling.hash(&mut h);
         h.finish()
     }
@@ -6958,6 +7121,7 @@ impl State {
             || self.flyout_looks.running(now)
             || self.row_motion.running(now)
             || self.row_looks.running(now)
+            || self.frame_running(now)
             || self.crop_motion.running(now)
             || self.tip_motion.running(now)
             || self.zoom_chip_motion.running(now)
@@ -7303,6 +7467,7 @@ impl State {
         if self.target.is_none() {
             return Ok(());
         }
+        self.check_preview();
         let caption_tick = self.markup.step_caption(self.frame_now(), self.animations);
         if let Some((area, _)) = caption_tick {
             let r = self.view().to_target(RectF::from(area));
@@ -7390,7 +7555,9 @@ impl State {
         });
         #[cfg(test)]
         let paint_t = Instant::now();
+        self.sample_frame(now);
         let painted = self.paint_into(&mut target, parts);
+        self.finish_frame_paint();
         #[cfg(test)]
         let paint_ms = paint_t.elapsed().as_secs_f64() * 1000.0;
         (self.zoom, self.pan) = landed;
@@ -7569,7 +7736,7 @@ impl State {
         // The canvas while a zoom glides or the crop tool's marks and dim come or go, and
         // once more where they land. Round a crop of the whole picture with the view
         // still, no dim shows: its marks only.
-        if gliding || self.crop_motion.running(now) {
+        if gliding || self.frame_running(now) || self.crop_motion.running(now) {
             match self.crop_painted(Some(now)) {
                 Some((c, _))
                     if !gliding
@@ -7950,6 +8117,7 @@ impl State {
             .and_then(|now| self.words_motion.live(now))
             .map(|a| a.opacity);
         let canvas = self.canvas();
+        let framing = self.frame_position(at);
         let view = self.view();
         let crop = self.crop_painted(at);
         // While the crop tool comes on or goes round a crop applied before, the part kept
@@ -7962,7 +8130,10 @@ impl State {
             .map(|look| look.dim);
         let (part, shown) = match around {
             Some(_) => (kept, self.on_screen(kept)),
-            None => (self.visible(), self.shown()),
+            None => (
+                self.visible(),
+                framing.map_or_else(|| self.shown(), |pos| pos.sheet),
+            ),
         };
         let shown_px = outer_px(shown);
         let fade = around.unwrap_or(0.0);
@@ -8056,7 +8227,20 @@ impl State {
             }
         };
         p.clip(RectF::from(canvas), |p| {
-            paint_part(p, part, shown);
+            if let Some(pos) = framing {
+                p.clip(pos.sheet, |p| {
+                    self.paint_paper(p, pos, at);
+                    if pos.radius > 0. {
+                        p.clip_round_rect(pos.picture, pos.radius, |p| {
+                            paint_part(p, part, pos.picture)
+                        });
+                    } else {
+                        paint_part(p, part, pos.picture);
+                    }
+                });
+            } else {
+                paint_part(p, part, shown);
+            }
             paint_picture_edge_faded(p, shown_px, 1.0 - fade, self.dark, self.scale);
             // The whole picture round the part kept, dimmed, with its own shadow and edge:
             // one layer at the fade's opacity, so that over the part kept only the dim
@@ -8303,11 +8487,25 @@ fn cached_system_cursor(shape: PCWSTR) -> Option<HCURSOR> {
 }
 
 fn copy_image_now(input: SaveInput, ticket: ClipTicket, done: crate::app::CopyDone) {
-    let reply = |result, _| done(result);
     match input {
-        SaveInput::Ready(pixels) => snip_output::copy_image_timed(pixels, ticket, reply),
-        SaveInput::Rows(rows) => snip_output::copy_rows_timed(rows, ticket, reply),
-    };
+        SaveInput::Ready(pixels) => {
+            snip_output::copy_image_timed(pixels, ticket, move |r, _| done(r));
+        }
+        SaveInput::Rows(rows) => {
+            snip_output::copy_rows_timed(rows, ticket, move |r, _| done(r));
+        }
+        // This arm runs on the row-copy worker, before clipboard placement.
+        SaveInput::Framed(output) => match output.pixels() {
+            Some(pixels) => {
+                snip_output::copy_image_timed(pixels, ticket, move |r, _| done(r));
+            }
+            None => done(Err(WinError::new(
+                "could not compose the frame",
+                windows::Win32::Foundation::E_FAIL.0,
+            )
+            .into())),
+        },
+    }
 }
 
 /// What to repaint round a crop rectangle that moves from `a` to `b` (window pixels), its
@@ -8358,6 +8556,10 @@ fn write_over(b: &SaveInput, request: &Replacement, format: ImageFormat) -> Save
             request.write(&snip_output::encode_for_file(pixels, format), format)
         }
         SaveInput::Rows(rows) => rows.write(request, format),
+        SaveInput::Framed(output) => match output.pixels() {
+            Some(pixels) => request.write(&snip_output::encode_for_file(&pixels, format), format),
+            None => request.write(&[], format),
+        },
     }
 }
 
@@ -9577,6 +9779,7 @@ mod tests {
         match input {
             SaveInput::Ready(b) => b,
             SaveInput::Rows(rows) => Arc::new(rows.bitmap().unwrap()),
+            SaveInput::Framed(output) => output.pixels().unwrap(),
         }
     }
 

@@ -490,6 +490,7 @@ pub(crate) fn has_chevron(id: ControlId) -> bool {
             id,
             ControlId::ModeMenu
                 | ControlId::MoreTools
+                | ControlId::FrameOptions
                 | ControlId::RedactOptions
                 | ControlId::ColorFormat
                 | ControlId::OutlineColor
@@ -1545,7 +1546,31 @@ impl Painting<'_> {
             self.raised(p, r, shown.raised);
         }
         if shown.fill[3] > 0 {
-            p.fill_round_rect(r, radius, shown.fill);
+            // Clip an extended round end to a square join. Painting a
+            // strip over the original fill doubles its translucent tint.
+            match c.id {
+                ControlId::Frame => p.clip(r, |p| {
+                    p.fill_round_rect(
+                        RectF {
+                            right: r.right + radius,
+                            ..r
+                        },
+                        radius,
+                        shown.fill,
+                    )
+                }),
+                ControlId::FrameOptions => p.clip(r, |p| {
+                    p.fill_round_rect(
+                        RectF {
+                            left: r.left - radius,
+                            ..r
+                        },
+                        radius,
+                        shown.fill,
+                    )
+                }),
+                _ => p.fill_round_rect(r, radius, shown.fill),
+            }
         }
         if matches!(
             c.id,
@@ -1589,7 +1614,7 @@ impl Painting<'_> {
                 bottom: r.bottom - from_bottom,
             };
             p.fill_round_rect(mark, h / 2.0, color);
-        } else if shown.mark[3] > 0 {
+        } else if shown.mark[3] > 0 && c.id != ControlId::FrameOptions {
             let reach = self
                 .mark_reach
                 .filter(|(id, _)| *id == c.id)
@@ -1624,7 +1649,20 @@ impl Painting<'_> {
                 &chevron_style,
                 secondary_on(t, shown.icon),
             );
-        } else if c.id == ControlId::RedactOptions {
+        } else if c.id == ControlId::Frame {
+            let cx = (r.left + r.right) * 0.5;
+            let cy = (r.top + r.bottom) * 0.5;
+            let u = (self.bar.scale_percent as f32 / 100.).min((r.right - r.left) / 20.);
+            for (w, h, rad) in [(7.5, 7.5, 3.), (4., 3.5, 1.2)] {
+                let box_rect = RectF {
+                    left: cx - w * u,
+                    top: cy - h * u,
+                    right: cx + w * u,
+                    bottom: cy + h * u,
+                };
+                p.stroke_round_rect(box_rect, rad * u, 1.3 * u, shown.icon);
+            }
+        } else if matches!(c.id, ControlId::RedactOptions | ControlId::FrameOptions) {
             // The chevron beside Quick redact, as on the drop-down buttons.
             let chevron_style = TextStyle {
                 size: self.px(CHEVRON_DIP),

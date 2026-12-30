@@ -28,6 +28,11 @@ pub(crate) enum Step {
     Clear { held: Vec<(ObjectId, Stamped)> },
     /// The crop changed; `other` is the one not in force.
     Crop { other: Option<Rect> },
+    /// Only consecutive adjustments can amend an open frame step.
+    Frame {
+        other: Option<std::sync::Arc<crate::frame::Frame>>,
+        open: bool,
+    },
     /// Several steps as one (Redact text's boxes, Remove all redactions): undone last
     /// first. `Document::toggle` reverses the list each time, so the next toggle runs it
     /// the other way.
@@ -47,7 +52,7 @@ fn next_revision() -> u64 {
 pub(crate) struct History {
     pub(crate) done: Vec<(Step, u64)>,
     pub(crate) undone: Vec<(Step, u64)>,
-    pub(crate) saved: Option<u64>,
+    saved: u64,
 }
 
 impl History {
@@ -55,7 +60,7 @@ impl History {
         History {
             done: Vec::new(),
             undone: Vec::new(),
-            saved: Some(0),
+            saved: 0,
         }
     }
 
@@ -84,7 +89,30 @@ impl History {
         self.done.last().map_or(0, |(_, revision)| *revision)
     }
 
+    pub(crate) fn amend_frame(&mut self) -> bool {
+        if self.undone.is_empty()
+            && self.is_modified()
+            && let Some((Step::Frame { open: true, .. }, revision)) = self.done.last_mut()
+        {
+            *revision = next_revision();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn finish_frame(&mut self) {
+        if let Some((Step::Frame { open, .. }, _)) = self.done.last_mut() {
+            *open = false;
+        }
+    }
+
+    pub(crate) fn mark_saved(&mut self, revision: Option<u64>) {
+        // For an unknown save, reserve a revision that no step can ever have.
+        // One word leaves room for the optional frame without growing Document.
+        self.saved = revision.unwrap_or_else(next_revision);
+    }
+
     pub(crate) fn is_modified(&self) -> bool {
-        self.saved != Some(self.revision())
+        self.saved != self.revision()
     }
 }

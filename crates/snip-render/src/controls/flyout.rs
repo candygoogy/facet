@@ -22,12 +22,16 @@ use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT
 use crate::renderer::Image;
 use snip_text::REDACT_WARNING;
 
+mod frame;
+pub use frame::{FrameItem, FramePanel, FrameSlider};
 mod format;
 pub use format::{FormatAction, FormatBar, FormatMenu};
 
 /// Which flyout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FlyoutKind {
+    /// Frame options in the editor.
+    Frame(FramePanel),
     /// Formatting controls attached to the text tool.
     Caption(FormatBar),
     /// The pen's colours and thickness.
@@ -187,6 +191,7 @@ impl Flyout {
     /// switch rows.
     pub fn switch(&self, id: ControlId) -> Option<bool> {
         match (self.kind, id) {
+            (FlyoutKind::Frame(panel), ControlId::FrameItem(FrameItem::Toggle)) => Some(panel.on),
             (FlyoutKind::Redact { emails, .. }, ControlId::RedactEmails) => Some(emails),
             (FlyoutKind::Redact { phones, .. }, ControlId::RedactPhones) => Some(phones),
             _ => None,
@@ -305,6 +310,7 @@ pub fn flyout(
     };
     let mut y = px(PAD);
     match kind {
+        FlyoutKind::Frame(panel) => panel.layout(&mut f, bounds),
         FlyoutKind::Caption(bar) => {
             f.format_row(bar, bounds.right - bounds.left - 2 * px(EDGE_MARGIN))
         }
@@ -565,7 +571,14 @@ pub fn flyout(
         }
     }
     let size = (f.rect.right - f.rect.left, f.rect.bottom - f.rect.top);
-    let at = if matches!(
+    let at = if matches!(kind, FlyoutKind::Frame(_)) {
+        Point {
+            x: (bounds.right - px(12.) - size.0).max(bounds.left),
+            y: (anchor.bottom + px(12.))
+                .min(bounds.bottom - px(8.) - size.1)
+                .max(bounds.top),
+        }
+    } else if matches!(
         kind,
         FlyoutKind::Context { .. } | FlyoutKind::CaptionMenu { .. } | FlyoutKind::TextMenu(_)
     ) {
@@ -616,7 +629,8 @@ pub(crate) enum Across {
 pub(crate) fn is_segment(id: ControlId) -> bool {
     matches!(
         id,
-        ControlId::ShapeRectangle
+        ControlId::FrameItem(FrameItem::Look(_))
+            | ControlId::ShapeRectangle
             | ControlId::ShapeOval
             | ControlId::ShapeLine
             | ControlId::ShapeArrow
@@ -1027,6 +1041,7 @@ impl FlyoutPainting<'_> {
         };
         let first = r.top + self.px(PAD);
         match f.kind {
+            FlyoutKind::Frame(panel) => self.frame_panel(p, panel),
             FlyoutKind::Caption(bar) => self.format_row(p, bar),
             FlyoutKind::Pen | FlyoutKind::Highlighter => {
                 p.text("Colours", row(first, TITLE), &strong, t.icon);
@@ -1584,7 +1599,15 @@ impl FlyoutPainting<'_> {
         p.text(
             c.tooltip,
             label,
-            &self.text(14.0, 400, TextAlign::Start),
+            &self.text(
+                14.0,
+                if c.id == ControlId::FrameItem(FrameItem::Toggle) {
+                    600
+                } else {
+                    400
+                },
+                TextAlign::Start,
+            ),
             self.on_fill(c, t.icon),
         );
         // The switch moves as every switch does ([`crate::SwitchMotion`]): its knob swells

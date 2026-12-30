@@ -16,9 +16,11 @@ impl Editor {
             return Err(share::FAILED);
         }
         crate::sharing::can_share(state.saves_out != 0, state.failed_save)?;
+        state.finish_drag();
         state.end_press();
         let drawing = state.markup.doc.revision();
-        let pixels = state.save_pixels(drawing).ok_or(share::FAILED)?;
+        let original = super::uses_original_pixels(&state.markup.doc);
+        let pixels = state.save_input(drawing, original).ok_or(share::FAILED)?;
         let answers = Arc::clone(&state.answers);
         let owner = state.hwnd.0 as isize;
         let wake = Arc::new(move || answers.wake(owner));

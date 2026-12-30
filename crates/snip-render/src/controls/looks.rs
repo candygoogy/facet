@@ -492,6 +492,20 @@ impl BarLooks {
     }
 }
 
+#[derive(Debug, Clone)]
+struct FrameBlends {
+    values: [ScalarBlend; 2],
+    panel: super::FramePanel,
+    previous: Option<(super::FramePanel, Instant)>,
+}
+
+impl FrameBlends {
+    fn fading(&self, now: Instant) -> bool {
+        self.previous
+            .is_some_and(|(_, start)| now.saturating_duration_since(start) < RING_FADE)
+    }
+}
+
 /// The looks inside an open flyout: its rows light at once and fade out over
 /// [`ROW_FADE`]; a colour swatch's ring fades in and out over [`RING_FADE`]; a switch's
 /// knob slides over [`KNOB_SLIDE`]; the slider thumb's accent centre grows and shrinks
@@ -510,6 +524,7 @@ pub struct FlyoutLooks {
     /// Its segmented control's raised thumb, at the chosen segment's index, while it has one
     /// ([`segment_glide`]).
     segment: Option<ScalarBlend>,
+    frame: Option<Box<FrameBlends>>,
     /// The colour fields' chevrons dipping while pressed, as the bars' drop-downs.
     dips: Dips,
 }
@@ -525,6 +540,7 @@ impl FlyoutLooks {
             switches: Vec::new(),
             thumb: None,
             segment: None,
+            frame: None,
             dips: Dips::new(enabled),
         }
     }
@@ -539,6 +555,12 @@ impl FlyoutLooks {
         if !on {
             for (_, s) in &mut self.switches {
                 s.settle();
+            }
+            if let Some(blends) = &mut self.frame {
+                blends.previous = None;
+                for b in &mut blends.values {
+                    b.settle();
+                }
             }
             for b in [&mut self.thumb, &mut self.segment].into_iter().flatten() {
                 b.settle();
@@ -556,11 +578,37 @@ impl FlyoutLooks {
             self.switches.clear();
             self.thumb = None;
             self.segment = None;
+            self.frame = None;
             self.dips = Dips::new(self.enabled);
         }
         let Some(f) = flyout else { return };
         self.dips
             .update(f.controls.iter().map(|c| (c.id, c.state)), now);
+        if let FlyoutKind::Frame(panel) = f.kind {
+            let ratio = f32::from(panel.shape[3]);
+            let on = if panel.on { 1. } else { 0. };
+            let blends = self.frame.get_or_insert_with(|| {
+                Box::new(FrameBlends {
+                    values: [
+                        segment_glide(ratio),
+                        ScalarBlend::with_curve(on, RING_FADE, linear),
+                    ],
+                    panel,
+                    previous: None,
+                })
+            });
+            let rgb = |v: super::FramePanel| v.look == 2 && v.swatch == 5;
+            if self.enabled && (blends.panel.look != panel.look || rgb(blends.panel) != rgb(panel))
+            {
+                blends.previous = Some((blends.panel, now));
+            } else if blends.panel.hue != panel.hue || !blends.fading(now) {
+                // A revised source must discard its old Match swatches.
+                blends.previous = None;
+            }
+            blends.panel = panel;
+            blends.values[0].set(ratio, now, self.enabled);
+            blends.values[1].set(on, now, self.enabled);
+        }
         let slider = f.slider_id();
         let thumb = f
             .controls
@@ -593,7 +641,9 @@ impl FlyoutLooks {
         self.switches.retain(|(id, _)| shown(id));
         for c in &f.controls {
             // Swatches and segments are buttons: their own pace, not a menu row's.
-            if matches!(c.id, ControlId::Swatch(_)) || super::flyout::is_segment(c.id) {
+            if matches!(c.id, ControlId::Swatch(_) | ControlId::FrameItem(_))
+                || super::flyout::is_segment(c.id)
+            {
                 self.rings.set(c.id, c.state, now);
             } else {
                 self.rows.set(c.id, c.state, now);
@@ -634,6 +684,15 @@ impl FlyoutLooks {
             .thumb
             .filter(|b| b.running(now, self.enabled))
             .map(|b| b.at(now, self.enabled));
+        if let Some(blends) = &self.frame {
+            motion.frame_ratio = Some(blends.values[0].at(now, self.enabled));
+            motion.frame_enabled = Some(blends.values[1].at(now, self.enabled));
+            if let Some((old, start)) = blends.previous.filter(|_| blends.fading(now)) {
+                let t =
+                    now.saturating_duration_since(start).as_secs_f32() / RING_FADE.as_secs_f32();
+                motion.frame_previous = Some(Box::new((old, t)));
+            }
+        }
         motion.flyout_segment = self
             .segment
             .filter(|b| b.running(now, self.enabled))
@@ -651,6 +710,9 @@ impl FlyoutLooks {
                 .any(|(_, s)| s.running(now, self.enabled))
             || self.thumb.is_some_and(|b| b.running(now, self.enabled))
             || self.segment.is_some_and(|b| b.running(now, self.enabled))
+            || self.frame.as_ref().is_some_and(|v| {
+                v.fading(now) || v.values.iter().any(|b| b.running(now, self.enabled))
+            })
             || self.dips.running(now)
     }
 }

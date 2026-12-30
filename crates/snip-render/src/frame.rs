@@ -4,6 +4,7 @@
 
 mod effects;
 mod gradient;
+pub mod preview;
 
 use crate::ViewTransform;
 use effects::{Shadow, Wall, coverage};
@@ -236,8 +237,9 @@ impl<'a> Prepared<'a> {
         Some(())
     }
 
-    /// Fit without enlarging or allocating the full sheet. Downscaled pixels
-    /// average four samples of the exact premultiplied native composition.
+    /// Fit a completed picture in bounded space. Integrate every covered
+    /// source pixel in premultiplied space, including fractional edge pixels.
+    /// The editor itself uses the same cubic sampling as its unframed view.
     pub fn preview(&self, limit: Size) -> Option<Bitmap> {
         if limit.w == 0 || limit.h == 0 {
             return None;
@@ -252,28 +254,44 @@ impl<'a> Prepared<'a> {
             h: (s.h as f64 * scale).round().max(1.) as u32,
         };
         let mut out = blank(reduced)?;
-        let samples = |i: usize, n: u32, m: u32| {
-            [1u64, 3].map(|d| (((4 * i as u64 + d) * u64::from(n)) / (4 * u64::from(m))) as i32)
-        };
-        for (j, row) in out
-            .bgra
-            .chunks_exact_mut(reduced.w as usize * 4)
-            .enumerate()
-        {
-            let ys = samples(j, s.h, reduced.h);
-            let rows = ys.map(|y| self.source_row(y));
-            for (i, dest) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let xs = samples(i, s.w, reduced.w);
-                let mut sum = [0u16; 4];
-                for (y, src) in ys.into_iter().zip(rows) {
-                    for x in xs {
-                        for (v, c) in sum.iter_mut().zip(self.pixel(x, y, src)) {
-                            *v += u16::from(c);
-                        }
+        let mut row = vec![0; s.w as usize * 4];
+        let mut sums = vec![[0u64; 4]; reduced.w as usize];
+        let mut dst = out.bgra.as_chunks_mut::<4>().0.iter_mut();
+        let area = u64::from(s.w) * u64::from(s.h);
+        let mut remaining = s.h;
+        for y in 0..s.h {
+            self.row(y as i32, 0, &mut row)?;
+            let mut input = row.as_chunks::<4>().0.iter();
+            let mut left = 0;
+            let mut pixel = [0; 4];
+            let dy = remaining.min(reduced.h);
+            for sum in &mut sums {
+                let mut horizontal = [0u32; 4];
+                let mut span = s.w;
+                while span != 0 {
+                    if left == 0 {
+                        pixel = *input.next()?;
+                        left = reduced.w;
                     }
+                    let dx = left.min(span);
+                    for (n, v) in horizontal.iter_mut().zip(pixel) {
+                        *n += dx * u32::from(v);
+                    }
+                    span -= dx;
+                    left -= dx;
                 }
-                *dest = sum.map(|v| ((v + 2) / 4) as u8);
+                for (n, v) in sum.iter_mut().zip(horizontal) {
+                    *n += u64::from(dy) * u64::from(v);
+                }
+                if remaining == dy {
+                    *dst.next()? = sum.map(|n| ((n + area / 2) / area) as u8);
+                    *sum = horizontal.map(|v| u64::from(v) * u64::from(reduced.h - dy));
+                }
             }
+            if remaining == dy {
+                remaining += s.h;
+            }
+            remaining -= reduced.h;
         }
         Some(out)
     }
@@ -320,6 +338,19 @@ impl<'a> Prepared<'a> {
             mul(inside, mask).saturating_add(mul(outside, 255 - mask))
         })
     }
+}
+
+pub(crate) fn swatch(matched: bool, index: u8, hue: Option<u16>) -> Option<[(f32, [u8; 4]); 5]> {
+    let size = Size { w: 100, h: 100 };
+    let g = if matched {
+        Gradient::matched(size, index, hue.map(|h| f32::from(h) * 0.1))?
+    } else {
+        Gradient::preset(size, index)?
+    };
+    Some([0., 0.25, 0.5, 0.75, 1.].map(|t| {
+        let x = if matched && index == 1 { 1. - t } else { t };
+        (t, g.at(100. * x, 100. * t))
+    }))
 }
 
 fn bounds(s: Size) -> Rect {

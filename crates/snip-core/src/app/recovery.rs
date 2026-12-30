@@ -338,8 +338,11 @@ impl App {
             return;
         }
         let file = source.saved.clone();
+        let area = source.warning_area;
         match source.picture() {
-            crate::notify::Picture::Whole(picture) => self.open_notified_editor(id, picture, file),
+            crate::notify::Picture::Whole(picture) => {
+                self.open_notified_editor(id, picture, file, area)
+            }
             crate::notify::Picture::Decode(decode) => {
                 let open = move |app: &mut App, picture| {
                     if recovery && app.waiting.recovery.get(id).is_none() {
@@ -349,7 +352,7 @@ impl App {
                     if let Some(picture) = picture
                         && !app.away()
                     {
-                        app.open_notified_editor(id, picture, file);
+                        app.open_notified_editor(id, picture, file, area);
                     }
                 };
                 if self
