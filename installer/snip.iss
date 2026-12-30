@@ -745,7 +745,7 @@ end;
 const
   LogID = 'Inno Setup Uninstall Log (b) 64-bit';
   FacetID = '{B442F59C-7CA6-4B9E-86FF-1ABAFE01D65C}';
-  UninstallWarning = 'Facet is installed and works. Windows may ask for administrator permission when you remove it.';
+  UninstallWarning = 'Facet was installed, but Setup could not finish preparing the uninstaller. If removing Facet fails later, run Facet Setup again without administrator rights, then try again.';
 
 procedure ReadLogHeader(Handle: THandle; var Header: TLogHeader);
 var

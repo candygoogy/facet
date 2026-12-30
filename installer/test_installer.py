@@ -40,8 +40,8 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("RepairUninstallHeader(Handle, Name, Marked)", prepare)
         self.assertRegex(prepare, r"if Marked and not WizardSilent\(\) then\s+MsgBox\(UninstallWarning, mbInformation, MB_OK\);")
         self.assertEqual(prepare.count("MsgBox("), 1)
-        self.assertIn("Facet is installed and works.", SCRIPT)
-        self.assertIn("may ask for administrator permission", SCRIPT)
+        self.assertIn("could not finish preparing the uninstaller", SCRIPT)
+        self.assertIn("run Facet Setup again without administrator rights", SCRIPT)
 
     def test_clear_log_needs_no_write_even_at_an_unusual_path(self):
         repair = SCRIPT.split("procedure RepairUninstallHeader(", 1)[1].split("\nend;", 1)[0]
@@ -58,6 +58,26 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("WriteLogHeader(Handle, Original)", recovery)
         self.assertNotIn("OpenPayload(", recovery)
         self.assertIn("RaiseException(", recovery)
+
+    def test_header_changes_check_and_restore_stay_exactly_as_reviewed(self):
+        # The steps that can damage an uninstaller. Change them only together with a new
+        # run of the removal cases in .github/scripts/test-update.ps1.
+        repair = SCRIPT.split("procedure RepairUninstallHeader(", 1)[1].split("\nend;", 1)[0]
+        self.assertEqual(" ".join(repair.split("Original := Header;", 1)[1].split()), (
+            "Header[332] := Flags and $BE; CRC := HeaderCRC(Header); "
+            "for I := 444 to 447 do begin Header[I] := CRC and $FF; CRC := CRC shr 8; end; "
+            "try WriteLogHeader(Handle, Header); except Failure := GetExceptionMessage(); "
+            "try WriteLogHeader(Handle, Original); Failure := Failure + '. Restored original uninstall header.'; "
+            "except Failure := Failure + '. Could not restore original uninstall header: ' + GetExceptionMessage(); end; "
+            "RaiseException(Failure); end; Log('Cleared uninstall privilege flags for per-user Facet.');"))
+        write = SCRIPT.split("procedure WriteLogHeader(", 1)[1].split("\nend;", 1)[0]
+        self.assertEqual(" ".join(write.split("operation. }", 1)[1].split()), (
+            "if SeekLog(Handle, 0, 0, 0) <> 0 then RaiseException('Uninstall log seek failed'); "
+            "if not WriteLog(Handle, Header, 448, Count, 0) then RaiseException('Uninstall log write failed'); "
+            "if Count <> 448 then RaiseException('Short uninstall log write'); "
+            "if not FlushFileBuffers(Handle) then RaiseException('Uninstall log flush failed'); "
+            "ReadLogHeader(Handle, Check); "
+            "for I := 0 to 447 do if Check[I] <> Header[I] then RaiseException('Uninstall log verification failed');"))
 
     def test_only_the_per_user_facet_header_can_lose_privilege_flags(self):
         self.assertIn("#if Ver != EncodeVer(6, 7, 4)", SCRIPT.split("[Setup]", 1)[0].splitlines())
