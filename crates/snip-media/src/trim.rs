@@ -239,7 +239,9 @@ struct HeadFormat {
 impl HeadFormat {
     fn predict(native: &IMFMediaType, fps: u8) -> Option<Self> {
         let size = even_shown_size(native)?;
-        if !large_picture(size) || !uses_hardware_encoder(size) {
+        // Loading the encoder can take longer than decoding a small head, too.
+        // Only the queue limit depends on the cost of each picture in memory.
+        if size.w.checked_mul(size.h).is_none() || !uses_hardware_encoder(size) {
             return None;
         }
         // SAFETY: a plain getter on the stored stream's live media type.
@@ -2060,6 +2062,24 @@ mod tests {
                 assert!(matches!(result, Err(MediaError::DiskFull)));
             }
         }
+    }
+
+    #[test]
+    fn a_small_head_can_prepare_its_hardware_writer() -> Result<(), MediaError> {
+        let _mf = MfRuntime::start()?;
+        let fps = 60;
+        let predict = |size| {
+            video_type(&MFVideoFormat_H264, size, fps)
+                .map(|native| HeadFormat::predict(&native, fps))
+        };
+        let size = Size { w: 960, h: 540 };
+        assert!(!large_picture(size));
+        assert!(predict(size)?.is_some_and(|format| {
+            format.size == size && format.fps == fps && format.bitrate == bitrate_bps(size, fps)
+        }));
+        assert!(predict(Size { w: 64, h: 64 })?.is_none());
+        assert!(predict(Size { w: 65536, h: 65536 })?.is_none());
+        Ok(())
     }
 
     #[test]
