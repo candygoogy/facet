@@ -84,7 +84,7 @@ jobs:
     needs: paths
     if: needs.paths.outputs.desktop != 'false'
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -145,12 +145,22 @@ jobs:
           retention-days: 14
 
   # Tests that need a real desktop, a monitor or a sound device are `#[ignore]`d and don't run.
+  # Split snip-core (roughly half the test CPU time, with no workspace reverse dependents)
+  # from the rest of the workspace so both halves compile and run in parallel.
   test:
-    name: tests
+    name: tests (${{ matrix.suite }})
     needs: paths
     if: needs.paths.outputs.desktop != 'false'
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: core
+            args: -p snip-core
+          - suite: workspace
+            args: --workspace --exclude snip-core --features snip-capture/test-support
     env:
       # Use Rust's bundled linker for the test binaries only.
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
@@ -172,7 +182,7 @@ jobs:
       # cache-workspace-crates stays false so only compiled dependencies are saved.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: test
+          key: test-${{ matrix.suite }}
           cache-bin: false
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -191,13 +201,14 @@ jobs:
           }
 
       - name: cargo nextest
-        run: cargo nextest run --workspace --locked
+        shell: pwsh
+        run: cargo nextest run ${{ matrix.args }} --locked
 
       - name: Upload the JUnit report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: junit
+          name: junit-${{ matrix.suite }}
           path: target/nextest/ci/junit.xml
           if-no-files-found: warn
           retention-days: 14
@@ -208,7 +219,7 @@ jobs:
     needs: paths
     if: needs.paths.outputs.desktop != 'false'
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -222,8 +233,7 @@ jobs:
         shell: bash
         run: rustup toolchain install && cargo --version
 
-      - id: cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.group }}
           workspaces: . -> target/crt-static
@@ -232,14 +242,7 @@ jobs:
 
       - name: Use cached crates offline when complete
         shell: pwsh
-        env:
-          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
         run: |
-          if ($env:CACHE_HIT -eq 'true') {
-            'CARGO_NET_OFFLINE=true' >> $env:GITHUB_ENV
-            Write-Host 'Exact cache hit: using cached crates offline'
-            exit 0
-          }
           $ErrorActionPreference = 'Continue'
           cargo fetch --locked --offline --target x86_64-pc-windows-msvc 2>$null
           if ($LASTEXITCODE -eq 0) {
