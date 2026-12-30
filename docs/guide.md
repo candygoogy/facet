@@ -156,7 +156,7 @@ Win+Shift+R opens the capture screen ready to record a rectangle, a window or th
 - **Countdown.** A 3-2-1 countdown comes first, unless you turn it off.
 - **While recording.** The bar has pause, discard and stop. Win+Shift+R stops too. If you record a window and move it, the recording follows.
 - **If something interrupts.** Locking the PC, sleep or the screen turning off ends the recording and keeps the video. The file is written in fragments, so a recording cut short by a crash still plays.
-- **Where it goes.** Recordings are saved to your Screen Recordings folder. With **Automatically save screen recordings** off, each one is only copied to the clipboard, from a temporary copy that Facet deletes after a day.
+- **Where it goes.** Recordings are saved to your Screen Recordings folder. With **Automatically save screen recordings** off, each one is only copied to the clipboard, from a temporary copy that Facet deletes after a day. If you quit Facet while it's recording, it finishes the clip and shows it on a corner card at the next start. You then have a day to save it.
 
 Encoding uses the graphics card's H.264 encoder. Windows' software encoder takes over when there is none, and for recordings under 146 by 50 pixels.
 
