@@ -606,7 +606,7 @@ impl<'a> UnderlayPrep<'a> {
             {
                 return None;
             }
-            Some(paint_list(d.doc, d.in_progress, d.hidden))
+            Some(paint_list(d.doc, d.in_progress, d.hidden).within(clip))
         });
         UnderlayPrep { clip, drawing }
     }
@@ -650,7 +650,7 @@ impl<'a> FramePrep<'a> {
                 {
                     return None;
                 }
-                Some(paint_list(d.doc, d.in_progress, d.hidden))
+                Some(paint_list(d.doc, d.in_progress, d.hidden).within(clip))
             })
             .flatten();
         FramePrep {

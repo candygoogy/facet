@@ -116,6 +116,18 @@ impl Document {
         }
     }
 
+    /// Repaint filters that can sample changed source pixels, including
+    /// a black box drawn in front of them. A later filter can read the
+    /// result of an earlier one. Spotlight reads the original separately.
+    pub fn filter_damage(&self, area: RectF) -> RectF {
+        let through = covered_by(self.objects().map(|(_, o)| o), area);
+        if self.spotlight().is_some_and(|s| s.blur > 0) {
+            through.union(&area.grow(64.))
+        } else {
+            through
+        }
+    }
+
     /// The objects, back to front.
     pub fn objects(&self) -> impl DoubleEndedIterator<Item = (ObjectId, &Object)> {
         self.objects.iter().map(|(id, s)| (*id, &s.object))

@@ -812,6 +812,8 @@ struct State {
     capture_area: Option<Rect>,
     captured_parts: crate::overlay_window::Retained,
     spot: Option<Box<spotlight::Active>>,
+    // Shared by Spotlight and the masked source for scaled previews.
+    picture_layer: RefCell<Option<Box<snip_render::SpotlightLayer>>>,
     hwnd: HWND,
     /// Shared with the other editors and, from Core, the overlay.
     renderer: Rc<Renderer>,
@@ -1599,6 +1601,7 @@ impl Editor {
             capture_area: None,
             captured_parts: None,
             spot: None,
+            picture_layer: RefCell::default(),
             hwnd,
             built_on: renderer.generation(),
             recover_after: None,
@@ -7483,6 +7486,8 @@ impl State {
         crate::app::rebuilding_device();
         self.target = None;
         self.image = None;
+        self.picture_layer.get_mut().take();
+        self.painted = None;
         self.shared_output = SharedOutput::default();
         // An automatic copy on the lost device never comes: the next step copies again.
         if self.drop_copy_back() {

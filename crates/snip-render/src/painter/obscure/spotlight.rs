@@ -16,6 +16,8 @@ pub struct SpotlightLayer {
     dim: u8,
     blur: u8,
     protected: Vec<Rect>,
+    boxes: Vec<Rect>,
+    preview: bool,
     tiles: Vec<Tile>,
 }
 
@@ -23,6 +25,9 @@ struct Tile {
     core: Rect,
     source: Rect,
     bitmap: ID2D1Bitmap1,
+    // Interpolation must not bring hidden pixels back at the edge of a
+    // black box, even inside a bright aperture or during a fade.
+    original: Option<ID2D1Bitmap1>,
 }
 
 fn bitmap(p: &Painter<'_>, area: Rect) -> windows::core::Result<ID2D1Bitmap1> {
@@ -54,24 +59,79 @@ impl SpotlightLayer {
         blur: u8,
         draft: Option<&Object>,
     ) {
-        let masks = || {
+        self.prepare_input(p, image, doc, crop, area, dim, blur, draft, None, false);
+    }
+
+    /// Keep a masked, native-resolution source for interpolation in the editor.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "source, viewport and current edit"
+    )]
+    pub fn prepare_preview(
+        &mut self,
+        p: &mut Painter<'_>,
+        image: &Image,
+        doc: &Document,
+        crop: Rect,
+        area: Rect,
+        dim: u8,
+        blur: u8,
+        draft: Option<&Object>,
+        hidden: Option<snip_draw::ObjectId>,
+    ) {
+        self.prepare_input(p, image, doc, crop, area, dim, blur, draft, hidden, true);
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "source, viewport and current edit"
+    )]
+    fn prepare_input(
+        &mut self,
+        p: &mut Painter<'_>,
+        image: &Image,
+        doc: &Document,
+        crop: Rect,
+        area: Rect,
+        dim: u8,
+        blur: u8,
+        draft: Option<&Object>,
+        hidden: Option<snip_draw::ObjectId>,
+        preview: bool,
+    ) {
+        let visible = || {
             doc.objects()
+                .filter(|(id, _)| Some(*id) != hidden)
                 .map(|(_, o)| o)
                 .chain(draft)
+        };
+        let masks = || {
+            visible()
                 .filter_map(protected)
                 .filter_map(|r| r.intersect(&crop))
         };
-        let changed = self.input.as_ref() != Some(&image.bitmap)
+        let boxes = || {
+            visible().filter_map(|o| match o {
+                Object::Redaction(b) => b.rect.whole_pixels().intersect(&crop),
+                _ => None,
+            })
+        };
+        let changed = self.preview != preview
+            || self.input.as_ref() != Some(&image.bitmap)
             || self.crop != crop
             || self.dim != dim
             || self.blur != blur
+            || !self.boxes.iter().copied().eq(boxes())
             || (blur != 0 && !self.protected.iter().copied().eq(masks()));
         if changed {
             self.tiles.clear();
+            self.preview = preview;
             self.input = Some(image.bitmap.clone());
             self.crop = crop;
             self.dim = dim;
             self.blur = blur;
+            self.boxes.clear();
+            self.boxes.extend(boxes());
             self.protected.clear();
             if blur != 0 {
                 self.protected.extend(masks());
@@ -107,7 +167,11 @@ impl SpotlightLayer {
     }
 
     fn build(&self, p: &mut Painter<'_>, image: &Image, core: Rect) -> windows::core::Result<Tile> {
-        let margin = if self.blur > 0 { 64 } else { 4 };
+        let margin = if self.blur > 0 || !self.boxes.is_empty() || self.dim == 0 {
+            64
+        } else {
+            4
+        };
         let source = Rect {
             left: core.left - margin,
             top: core.top - margin,
@@ -120,16 +184,13 @@ impl SpotlightLayer {
             x: source.left,
             y: source.top,
         };
-        let surface = bitmap(p, source)?;
-        let raw = if self.blur == 0 && !image.is_tiled() {
-            image.bitmap.clone()
-        } else {
+        let copy = |p: &mut Painter<'_>, masks: &[Rect]| -> windows::core::Result<ID2D1Bitmap1> {
             let raw = bitmap(p, source)?;
             if !p.offscreen(&raw, origin, |p| {
                 p.bitmap(image, source, source.into());
                 // Before the filter, replace every protected pixel, including
                 // the feather. The real privacy edits draw in order later.
-                for mask in &self.protected {
+                for mask in masks {
                     if let Some(area) = mask.intersect(&source) {
                         p.fill_rect(area.into(), [0, 0, 0, 255]);
                     }
@@ -137,7 +198,49 @@ impl SpotlightLayer {
             }) {
                 return Err(E_UNEXPECTED.into());
             }
-            raw
+            Ok(raw)
+        };
+        // A physically cropped surface also keeps resampling kernels from
+        // reaching pixels on the discarded side of a crop.
+        let crop_edge = self.crop
+            != Rect {
+                left: 0,
+                top: 0,
+                right: image.size().w as i32,
+                bottom: image.size().h as i32,
+            };
+        let original = (self.preview && (crop_edge || !self.boxes.is_empty()))
+            .then(|| copy(p, &self.boxes))
+            .transpose()?;
+        if self.dim == 0
+            && self.blur == 0
+            && let Some(bitmap) = original
+        {
+            return Ok(Tile {
+                core,
+                source,
+                bitmap,
+                original: None,
+            });
+        }
+        let surface = bitmap(p, source)?;
+        let direct =
+            self.blur == 0 && !image.is_tiled() && original.is_none() && self.boxes.is_empty();
+        let raw = if direct {
+            image.bitmap.clone()
+        } else if self.blur == 0
+            && let Some(raw) = &original
+        {
+            raw.clone()
+        } else {
+            copy(
+                p,
+                if self.blur == 0 {
+                    &self.boxes
+                } else {
+                    &self.protected
+                },
+            )?
         };
         let ctx = &p.target.res.ctx;
         let matrix = effect(ctx, &CLSID_D2D1ColorMatrix)?;
@@ -170,7 +273,7 @@ impl SpotlightLayer {
                 matrix.SetInput(0, &blur.GetOutput()?, false);
             }
         } else {
-            if !image.is_tiled() {
+            if direct {
                 read = source;
             }
             // SAFETY: a bitmap of the same device, no longer a target.
@@ -195,6 +298,7 @@ impl SpotlightLayer {
             core,
             source,
             bitmap: surface,
+            original,
         })
     }
 
@@ -219,16 +323,28 @@ impl SpotlightLayer {
             bottom: shown.top + (r.bottom - part.top as f32) * sy,
         };
         let paint = |p: &mut Painter<'_>, cell: RectF, alpha: f32| {
-            p.clip(map(cell),|p|{
-                if alpha<1. {p.bitmap(image,part,shown);}
-                if alpha<=0. {return;}
+            p.clip(map(cell), |p| {
+                if alpha < 1. && self.tiles.first().is_none_or(|t|t.original.is_none()) {
+                    p.bitmap(image, part, shown);
+                }
                 for tile in &self.tiles {
-                    let Some(core)=tile.core.intersect(&part) else {continue;};
-                    p.clip(map(core.into()),|p|{
-                        let dest=rect(map(tile.source.into()));
-                        let mode=if sx==1. && sy==1. {D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR}else{windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC};
-                        // SAFETY: a prepared bitmap of this device between BeginDraw and EndDraw.
-                        unsafe {p.target.res.ctx.DrawBitmap(&tile.bitmap,Some(&dest),alpha,mode,None,None);}
+                    let Some(core) = tile.core.intersect(&part) else { continue };
+                    p.clip(map(core.into()), |p| {
+                        let dest = rect(map(tile.source.into()));
+                        let mode = if sx == 1. && sy == 1. {
+                            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+                        } else {
+                            windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
+                        };
+                        // SAFETY: prepared bitmaps of this device between BeginDraw and EndDraw.
+                        unsafe {
+                            if alpha < 1. && let Some(base)=&tile.original {
+                                p.target.res.ctx.DrawBitmap(base,Some(&dest),1.,mode,None,None);
+                            }
+                            if alpha > 0. {
+                                p.target.res.ctx.DrawBitmap(&tile.bitmap,Some(&dest),alpha,mode,None,None);
+                            }
+                        }
                     });
                 }
             })

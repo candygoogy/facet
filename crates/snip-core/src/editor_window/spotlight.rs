@@ -4,7 +4,7 @@ use super::*;
 use crate::overlay_window::{Retained, SpotPicker};
 use snip_draw::spotlight::{Light, Spotlight};
 
-use snip_render::{SpotItem, SpotPanel, SpotlightLayer};
+use snip_render::{SpotItem, SpotPanel};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_DOWN, VK_LEFT, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
@@ -28,7 +28,6 @@ pub(super) struct Active {
     pub(super) slider: bool,
     choices: Spotlight,
     motion: motion::Motion,
-    layer: std::cell::RefCell<SpotlightLayer>,
 }
 
 impl Active {
@@ -525,29 +524,28 @@ impl State {
     }
 
     pub(super) fn spot_layer(&self, p: &mut Painter<'_>, part: Rect, now: Instant) -> bool {
-        let Some(active) = &self.spot else {
-            return false;
-        };
         let Some(image) = &self.image else {
             return false;
         };
-        if active.motion.veil(now) <= 0. {
-            if active.choices.lights.is_empty() {
-                *active.layer.borrow_mut() = SpotlightLayer::default();
-            }
+        let active = self.spot.as_ref().filter(|a| a.motion.veil(now) > 0.);
+        let doc = &self.markup.doc;
+        let draft = self.markup.tools.in_progress();
+        let hidden = self.markup.tools.hidden();
+        if active.is_none()
+            && part == self.full()
+            && !matches!(draft, Some(snip_draw::Object::Redaction(_)))
+            && !doc
+                .objects()
+                .any(|(id, o)| Some(id) != hidden && matches!(o, snip_draw::Object::Redaction(_)))
+        {
+            self.picture_layer.borrow_mut().take();
             return false;
         }
-        let (dim, blur) = (active.choices.dim, active.choices.blur);
-        active.layer.borrow_mut().prepare(
-            p,
-            image,
-            &self.markup.doc,
-            part,
-            part,
-            dim,
-            blur,
-            self.markup.tools.in_progress(),
-        );
+        let (dim, blur) = active.map_or((0, 0), |a| (a.choices.dim, a.choices.blur));
+        self.picture_layer
+            .borrow_mut()
+            .get_or_insert_with(Default::default)
+            .prepare_preview(p, image, doc, part, part, dim, blur, draft, hidden);
         true
     }
 
@@ -559,10 +557,14 @@ impl State {
         shown: RectF,
         now: Instant,
     ) {
-        if let Some(active) = &self.spot {
-            active
-                .motion
-                .draw(p, &active.layer.borrow(), image, part, shown, now);
+        let layer = self.picture_layer.borrow();
+        let Some(layer) = layer.as_deref() else {
+            return;
+        };
+        if let Some(active) = self.spot.as_ref().filter(|a| a.motion.veil(now) > 0.) {
+            active.motion.draw(p, layer, image, part, shown, now);
+        } else {
+            layer.paint(p, image, part, shown, &[], 1.);
         }
     }
 

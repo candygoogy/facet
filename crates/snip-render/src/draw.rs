@@ -110,6 +110,7 @@ impl ViewTransform {
 /// Ordered drawing list built once per frame so multi-dirty-rect passes avoid rebuilding
 /// the object order vector for each dirty rectangle.
 pub struct PaintList<'a> {
+    crop: Option<Rect>,
     objects: Vec<Drawn<'a>>,
     editing: Option<(&'a TextBox, usize)>,
 }
@@ -125,8 +126,27 @@ pub fn paint_list<'a>(
         _ => None,
     };
     PaintList {
+        crop: doc.crop(),
         objects: in_order(doc, in_progress, hidden),
         editing,
+    }
+}
+
+impl PaintList<'_> {
+    /// An output band or a dirty rectangle is never the sampling boundary.
+    pub(crate) fn within(mut self, crop: Rect) -> Self {
+        self.crop = Some(
+            self.crop
+                .map_or(crop, |r| r.intersect(&crop).unwrap_or_default()),
+        );
+        self
+    }
+
+    fn boxes(&self) -> impl Iterator<Item = Rect> + '_ {
+        self.objects.iter().filter_map(|d| match d.object {
+            Object::Redaction(b) => Some(b.rect.whole_pixels()),
+            _ => None,
+        })
     }
 }
 
@@ -156,7 +176,7 @@ pub fn paint_document_list(
     });
     let shared = editing_caption.as_ref().map(|(t, c)| (*t, c));
     p.scaled(view.scale, view.offset.x, view.offset.y, |p| {
-        paint_objects(p, backing, &list.objects, cull, shared);
+        paint_objects(p, backing, list, cull, shared);
     });
     // Keep the draft frame and caret out of both blur inputs and flattened documents.
     if let Some((text, offset)) = list.editing
@@ -283,10 +303,11 @@ impl BlurResult {
 fn paint_objects(
     p: &mut Painter<'_>,
     backing: Option<&Backing<'_>>,
-    objects: &[Drawn<'_>],
+    list: &PaintList<'_>,
     cull: Option<RectF>,
     shared: Option<(&TextBox, &Caption)>,
 ) {
+    let objects = &list.objects;
     let reaches =
         |p: &mut Painter<'_>, d: Drawn<'_>| cull.is_none_or(|a| touches(bounds_of(p, d), a));
     let shown = shown_blurs(p, objects);
@@ -303,10 +324,14 @@ fn paint_objects(
         return;
     }
     // Kept from an earlier frame per blur when that blur and everything before it is as it
-    // was: an unstamped object in progress only invalidates blurs at or after it, never
-    // earlier blurs.
-    let mut results = blur_results(p, objects, &shown, backing);
-    if results.iter().any(|r| r.bitmap.is_none()) {
+    // was. Redactions also affect earlier filters through the source mask.
+    let mut results = blur_results(p, list, &shown, backing);
+    // Both direct reads and cached block means can reach beyond the output.
+    // With exclusions, build the input from the visible source first.
+    if results.iter().any(|r| r.bitmap.is_none())
+        && list.crop.is_none()
+        && list.boxes().next().is_none()
+    {
         // Fast path: any missing blur over plain backing with no prior object (or earlier
         // blur) touching its input area reads directly from the backing bitmap, avoiding a
         // scratch bitmap allocation, clear, and copy. A picture in tiles is read from the
@@ -390,9 +415,9 @@ fn paint_objects(
         if let Some(b) = backing {
             moved_blurs(p, b, objects, &shown, &mut results);
         }
-        if results.iter().any(|r| r.bitmap.is_none()) {
-            under_pass(p, backing, objects, &shown, &mut results);
-        }
+    }
+    if results.iter().any(|r| r.bitmap.is_none()) {
+        under_pass(p, backing, list, &shown, &mut results);
     }
     let mut next = shown.iter().enumerate().peekable();
     for (i, &d) in objects.iter().enumerate() {
@@ -557,11 +582,10 @@ fn prior_touches_input(p: &mut Painter<'_>, prior: &[Drawn<'_>], input: Rect) ->
 }
 
 /// Look up each visible blur as we work out its key from the picture and the
-/// stamps up to that blur. An unstamped object (being drawn or moved) only
-/// invalidates blurs at or after it.
+/// stamps up to that blur, together with all source exclusions.
 fn blur_results(
     p: &mut Painter<'_>,
-    objects: &[Drawn<'_>],
+    list: &PaintList<'_>,
     shown: &[Shown],
     backing: Option<&Backing<'_>>,
 ) -> Vec<BlurResult> {
@@ -572,6 +596,15 @@ fn blur_results(
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let origin = backing.map(|b| (b.origin.x, b.origin.y));
     origin.hash(&mut h);
+    // A black box changes the source even for earlier filters. Include
+    // draft geometry, which has no stamp, as well as committed boxes.
+    let coords = |r: Rect| (r.left, r.top, r.right, r.bottom);
+    list.crop.map(coords).hash(&mut h);
+    for area in list.boxes() {
+        Some(coords(area)).hash(&mut h);
+    }
+    None::<(i32, i32, i32, i32)>.hash(&mut h);
+    let objects = &list.objects;
     let mut start = 0;
     let mut stamped = true;
     let mut results = Vec::with_capacity(shown.len());
@@ -666,7 +699,7 @@ fn shown_blurs(p: &Painter<'_>, objects: &[Drawn<'_>]) -> Vec<Shown> {
 fn under_pass(
     p: &mut Painter<'_>,
     backing: Option<&Backing<'_>>,
-    objects: &[Drawn<'_>],
+    list: &PaintList<'_>,
     shown: &[Shown],
     results: &mut [BlurResult],
 ) {
@@ -681,14 +714,14 @@ fn under_pass(
         if let Some((area, last)) = group
             && !fits_one_pass(joined)
         {
-            under_pass_of(p, backing, objects, shown, results, area, last);
+            under_pass_of(p, backing, list, shown, results, area, last);
             group = Some((s.input, j));
         } else {
             group = Some((joined, j));
         }
     }
     if let Some((area, last)) = group {
-        under_pass_of(p, backing, objects, shown, results, area, last);
+        under_pass_of(p, backing, list, shown, results, area, last);
     }
 }
 
@@ -703,16 +736,22 @@ fn fits_one_pass(area: Rect) -> bool {
 fn under_pass_of(
     p: &mut Painter<'_>,
     backing: Option<&Backing<'_>>,
-    objects: &[Drawn<'_>],
+    list: &PaintList<'_>,
     shown: &[Shown],
     results: &mut [BlurResult],
     area: Rect,
     last_j: usize,
 ) {
+    let objects = &list.objects;
     let last_obj = shown[last_j].index;
     with_under(p, area, |p, under, at| {
-        if let Some(b) = backing {
-            paint_backing(p, b, area);
+        if let Some(b) = backing
+            && let Some(visible) = list.crop.map_or(Some(area), |crop| crop.intersect(&area))
+        {
+            paint_backing(p, b, visible);
+            for mask in list.boxes().filter_map(|r| r.intersect(&visible)) {
+                p.fill_rect(mask.into(), [0, 0, 0, 255]);
+            }
         }
         let mut next = shown.iter().enumerate().peekable();
         let area_f = RectF::from(area);

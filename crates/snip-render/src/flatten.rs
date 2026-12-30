@@ -1244,7 +1244,25 @@ fn paint_band(
         },
     };
     let backing = image.map(|image| Backing { image, origin });
-    paint_document(&mut p, backing.as_ref(), doc, None, None, view);
+    let crop = band_of.unwrap_or(bounds);
+    let mut list = crate::paint_list(doc, None, None);
+    if crop.left > origin.x
+        || crop.top > origin.y
+        || crop.right < origin.x.saturating_add(base.w as i32)
+        || crop.bottom < origin.y.saturating_add(base.h as i32)
+    {
+        list = list.within(crop);
+    }
+    crate::paint_document_list(
+        &mut p,
+        backing.as_ref(),
+        &list,
+        view,
+        None,
+        [245, 140, 38, 255],
+        false,
+        1.,
+    );
     p.finish()
 }
 
@@ -2493,3 +2511,6 @@ mod spotlight_tests {
         }));
     }
 }
+
+#[cfg(test)]
+mod privacy;
