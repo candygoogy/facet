@@ -694,8 +694,6 @@ type
     Attributes, CreatedLow, CreatedHigh, AccessLow, AccessHigh, WrittenLow, WrittenHigh,
       Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow: DWORD;
   end;
-var
-  UninstallReady: Boolean;
 
 function LogFileInfo(FileHandle: THandle; var Info: TLogFileInfo): BOOL;
 external 'GetFileInformationByHandle@kernel32.dll stdcall setuponly';
@@ -747,7 +745,7 @@ end;
 const
   LogID = 'Inno Setup Uninstall Log (b) 64-bit';
   FacetID = '{B442F59C-7CA6-4B9E-86FF-1ABAFE01D65C}';
-  UninstallRetry = 'Facet was installed, but Setup could not finish preparing the uninstaller. Close Facet and run Facet Setup again without administrator rights.';
+  UninstallWarning = 'Facet is installed and works. Windows may ask for administrator permission when you remove it.';
 
 procedure ReadLogHeader(Handle: THandle; var Header: TLogHeader);
 var
@@ -758,17 +756,32 @@ begin
   if Count <> 448 then RaiseException('Short uninstall log read');
 end;
 
-procedure RepairUninstallHeader(Handle: THandle; const Name: String);
+procedure WriteLogHeader(Handle: THandle; var Header: TLogHeader);
+var
+  Check: TLogHeader;
+  Count: DWORD;
+  I: Integer;
+begin
+  { Like Inno, write the entire sub-sector header in one operation. }
+  if SeekLog(Handle, 0, 0, 0) <> 0 then RaiseException('Uninstall log seek failed');
+  if not WriteLog(Handle, Header, 448, Count, 0) then RaiseException('Uninstall log write failed');
+  if Count <> 448 then RaiseException('Short uninstall log write');
+  if not FlushFileBuffers(Handle) then RaiseException('Uninstall log flush failed');
+  ReadLogHeader(Handle, Check);
+  for I := 0 to 447 do
+    if Check[I] <> Header[I] then RaiseException('Uninstall log verification failed');
+end;
+
+procedure RepairUninstallHeader(Handle: THandle; const Name: String; var Marked: Boolean);
 var
   Info: TLogFileInfo;
-  Path: String;
-  Header, Check: TLogHeader;
+  Path, Failure: String;
+  Header, Original: TLogHeader;
   Flags, CRC, Count: DWORD;
   I: Integer;
 begin
   if not LogFileInfo(Handle, Info) then RaiseException('Cannot inspect uninstall log');
-  if ((Info.Attributes and $410) <> 0) or (Info.Links <> 1)
-    or (Info.SizeHigh <> 0) or (Info.SizeLow <= 448) then
+  if ((Info.Attributes and $410) <> 0) or (Info.SizeHigh <> 0) or (Info.SizeLow <= 448) then
     RaiseException('Unexpected uninstall log file');
   ReadLogHeader(Handle, Header);
   { Packed TUninstallLogHeader from Setup.UninstallLog.pas.
@@ -780,12 +793,15 @@ begin
     or ((Flags and $02) <> 0) or (HeaderDWord(Header, 444) <> HeaderCRC(Header)) then
     RaiseException('Unexpected uninstall log header');
   { ufAdminInstalled and ufPowerUserInstalled both request elevation. }
-  if (Flags and $41) = 0 then Exit;
+  Marked := (Flags and $41) <> 0;
+  if not Marked then Exit;
+  if Info.Links <> 1 then RaiseException('Unexpected uninstall log link count');
   { Refuse a redirected parent before writing. Never reopen by name. }
   SetLength(Path, 32768);
   Count := FinalLogPath(Handle, Path, Length(Path), 0);
   if (Count = 0) or (Count >= 32768) or not PathSame(Copy(Path, 1, Count), Name) then
     RaiseException('Unexpected uninstall log path');
+  Original := Header;
   Header[332] := Flags and $BE;
   CRC := HeaderCRC(Header);
   for I := 444 to 447 do
@@ -793,14 +809,18 @@ begin
     Header[I] := CRC and $FF;
     CRC := CRC shr 8;
   end;
-  { Like Inno, write the entire sub-sector header in one operation. }
-  if SeekLog(Handle, 0, 0, 0) <> 0 then RaiseException('Uninstall log seek failed');
-  if not WriteLog(Handle, Header, 448, Count, 0) then RaiseException('Uninstall log write failed');
-  if Count <> 448 then RaiseException('Short uninstall log write');
-  if not FlushFileBuffers(Handle) then RaiseException('Uninstall log flush failed');
-  ReadLogHeader(Handle, Check);
-  for I := 0 to 447 do
-    if Check[I] <> Header[I] then RaiseException('Uninstall log verification failed');
+  try
+    WriteLogHeader(Handle, Header);
+  except
+    Failure := GetExceptionMessage();
+    try
+      WriteLogHeader(Handle, Original);
+      Failure := Failure + '. Restored original uninstall header.';
+    except
+      Failure := Failure + '. Could not restore original uninstall header: ' + GetExceptionMessage();
+    end;
+    RaiseException(Failure);
+  end;
   Log('Cleared uninstall privilege flags for per-user Facet.');
 end;
 
@@ -809,7 +829,10 @@ var
   Name: String;
   Handle: THandle;
   I: Integer;
+  Marked: Boolean;
 begin
+  { Inno has committed the installation. Failure here cannot undo it. }
+  Marked := False;
   try
     Name := ChangeFileExt(ExpandConstant('{uninstallexe}'), '.dat');
     if Copy(Name, 1, 4) <> '\\?\' then
@@ -819,26 +842,20 @@ begin
     begin
       Handle := OpenPayload(Name, $C0000000, 0, 0, 3, $200000, 0);
       if Handle <> $FFFFFFFF then Break;
-      if (DLLGetLastError <> 32) or (I = 20) then RaiseException('Cannot open uninstall log');
+      if (DLLGetLastError <> 32) or (I = 20) then
+        RaiseException('Cannot open uninstall log: ' + SysErrorMessage(DLLGetLastError));
       Sleep(100);
     end;
     try
-      RepairUninstallHeader(Handle, Name);
+      RepairUninstallHeader(Handle, Name, Marked);
     finally
       CloseHandle(Handle);
     end;
-    UninstallReady := True;
   except
-    Log(GetExceptionMessage());
-    Log(UninstallRetry);
-    if not WizardSilent() then MsgBox(UninstallRetry, mbError, MB_OK);
+    Log('Could not prepare per-user uninstall: ' + GetExceptionMessage());
+    if Marked and not WizardSilent() then
+      MsgBox(UninstallWarning, mbInformation, MB_OK);
   end;
-end;
-
-{ Inno catches ssPostInstall exceptions and has already committed the files. }
-function GetCustomSetupExitCode(): Integer;
-begin
-  if UninstallReady then Result := 0 else Result := 10;
 end;
 
 { A failed silent upgrade can leave the old copy ready to retry. After a Setup the user

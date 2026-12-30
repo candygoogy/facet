@@ -745,19 +745,21 @@ function Invoke-AdminInstall([switch]$Upgrade) {
     $old = @(Wait-Applied)
     if ($old.Count -ne 1 -or (Get-InstalledDisplayVersion) -ne $version) { throw "[$case] bad starting install" }
     Assert-UninstallPrivileges $case $Upgrade.IsPresent
-    if (!$Upgrade -and !(Select-String -LiteralPath $log -SimpleMatch 'Cleared uninstall privilege flags' -Quiet)) {
-        throw "[$case] missing evidence of a marked fresh install"
-    }
     $quit = Start-Process -FilePath $facetExe -WindowStyle Hidden -PassThru -ArgumentList 'quit'
     if (!$quit.WaitForExit(15000) -or $quit.ExitCode) { throw "[$case] quit failed" }
     Wait-CoreStopped
     Clear-PreviousRun
     if ($Upgrade) {
-        Invoke-Program -File $NewSetup -Arguments $script:ManualSetupSwitches
+        $log = Join-Path $WorkDir "$case-update.log"
+        Invoke-Program -File $NewSetup -Arguments ($script:ManualSetupSwitches + @("/LOG=$log"))
         Assert-UninstallPrivileges "$case-updated" $false
     }
     else {
         [void][FacetUpdateTokenHelper]::RunLua($facetExe, (Format-CommandLine -FilePath $facetExe), $AppDir, 0)
+    }
+    # Setup can succeed even if its final uninstall log repair was blocked.
+    if (!(Select-String -LiteralPath $log -SimpleMatch 'Cleared uninstall privilege flags' -Quiet)) {
+        throw "[$case] missing evidence of a marked log and verified repair"
     }
     Assert-NewVersionRunningAndClean -Context $case -ExpectedVersion $NewVersion -ExpectedHashes $expectedHashes -PreviousPid $old[0].Id
     Invoke-UninstallAndVerify -Context $case -Registered

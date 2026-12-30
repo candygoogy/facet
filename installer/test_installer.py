@@ -21,12 +21,43 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("ChangeFileExt(ExpandConstant('{uninstallexe}'), '.dat')", prepare)
         self.assertNotIn("HandElevated", prepare)
         self.assertNotIn("Exec(", prepare)
-        order = ["OpenPayload(Name, $C0000000, 0, 0, 3, $200000, 0)", "RepairUninstallHeader(Handle, Name)",
-                 "CloseHandle(Handle)", "UninstallReady := True;", "except", "Log(UninstallRetry)"]
+        order = ["OpenPayload(Name, $C0000000, 0, 0, 3, $200000, 0)", "RepairUninstallHeader(Handle, Name",
+                 "CloseHandle(Handle)", "except", "Log("]
         offsets = [prepare.index(op) for op in order]
         self.assertEqual(offsets, sorted(offsets))
-        self.assertRegex(SCRIPT, r"function GetCustomSetupExitCode\(\): Integer;\s+begin\s+"
-                                 r"if UninstallReady then Result := 0 else Result := [1-9]\d*;")
+
+    def test_log_repair_failure_preserves_the_committed_setup_result(self):
+        events = [line for line in SCRIPT.splitlines() if "GetCustomSetupExitCode" in line]
+        self.assertEqual(events, [])
+        prepare = SCRIPT.split("procedure PreparePerUserUninstall()", 1)[1].split("\nend;", 1)[0]
+        failure = prepare.split("except", 1)[1]
+        self.assertRegex(failure, r"Log\(.*GetExceptionMessage\(\)")
+        self.assertNotRegex(failure, "Abort|RaiseException")
+
+    def test_only_a_known_mark_can_warn_an_interactive_user(self):
+        prepare = SCRIPT.split("procedure PreparePerUserUninstall()", 1)[1].split("\nend;", 1)[0]
+        self.assertRegex(prepare, r"Marked := False;\s+try")
+        self.assertIn("RepairUninstallHeader(Handle, Name, Marked)", prepare)
+        self.assertRegex(prepare, r"if Marked and not WizardSilent\(\) then\s+MsgBox\(UninstallWarning, mbInformation, MB_OK\);")
+        self.assertEqual(prepare.count("MsgBox("), 1)
+        self.assertIn("Facet is installed and works.", SCRIPT)
+        self.assertIn("may ask for administrator permission", SCRIPT)
+
+    def test_clear_log_needs_no_write_even_at_an_unusual_path(self):
+        repair = SCRIPT.split("procedure RepairUninstallHeader(", 1)[1].split("\nend;", 1)[0]
+        self.assertRegex(repair, r"Marked := \(Flags and \$41\) <> 0;\s+if not Marked then Exit;")
+        for action in ("Info.Links <> 1", "FinalLogPath(", "WriteLogHeader("):
+            self.assertLess(repair.index("if not Marked then Exit;"), repair.index(action))
+
+    def test_failed_write_or_verification_restores_original_on_the_same_handle(self):
+        repair = SCRIPT.split("procedure RepairUninstallHeader(", 1)[1].split("\nend;", 1)[0]
+        self.assertIn("Original := Header;", repair)
+        self.assertLess(repair.index("Original := Header;"), repair.index("Header[332] :="))
+        self.assertRegex(repair, r"try\s+WriteLogHeader\(Handle, Header\);\s+except")
+        recovery = repair.split("except", 1)[1]
+        self.assertIn("WriteLogHeader(Handle, Original)", recovery)
+        self.assertNotIn("OpenPayload(", recovery)
+        self.assertIn("RaiseException(", recovery)
 
     def test_only_the_per_user_facet_header_can_lose_privilege_flags(self):
         self.assertIn("#if Ver != EncodeVer(6, 7, 4)", SCRIPT.split("[Setup]", 1)[0].splitlines())
@@ -39,13 +70,17 @@ class InstallerTests(unittest.TestCase):
                       "(Flags and $80) <> 0", "(Flags and $02) <> 0", "Info.Attributes and $410",
                       "not PathSame(Copy(Path, 1, Count), Name)", "HeaderDWord(Header, 444) <> HeaderCRC(Header)"):
             self.assertLess(repair.index(field), repair.index("Header[332] :="))
-        order = ["Info.Links <> 1", "ReadLogHeader(Handle, Header)", "Flags := Header[332]",
-                 "if (Flags and $41) = 0 then Exit", "Header[332] := Flags and $BE",
-                 "CRC := HeaderCRC(Header)", "SeekLog(Handle", "WriteLog(Handle, Header, 448",
-                 "FlushFileBuffers(", "ReadLogHeader(Handle, Check)", "Check[I] <> Header[I]"]
+        order = ["ReadLogHeader(Handle, Header)", "Flags := Header[332]", "if not Marked then Exit",
+                 "Info.Links <> 1", "Header[332] := Flags and $BE", "CRC := HeaderCRC(Header)",
+                 "WriteLogHeader(Handle, Header)"]
         offsets = [repair.index(op) for op in order]
         self.assertEqual(offsets, sorted(offsets))
-        self.assertEqual(repair.count("WriteLog("), 1)
+        write = SCRIPT.split("procedure WriteLogHeader(", 1)[1].split("\nend;", 1)[0]
+        order = ["SeekLog(Handle", "WriteLog(Handle, Header, 448", "FlushFileBuffers(",
+                 "ReadLogHeader(Handle, Check)", "Check[I] <> Header[I]"]
+        offsets = [write.index(op) for op in order]
+        self.assertEqual(offsets, sorted(offsets))
+        self.assertEqual(write.count("WriteLog("), 1)
 
     def test_hand_elevated_uninstall_still_stops_before_cleanup(self):
         init = SCRIPT.split("function InitializeUninstall()", 1)[1].split("\nend;", 1)[0]
