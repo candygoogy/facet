@@ -231,7 +231,9 @@ impl SpotlightLayer {
         }
         self.tiles
             .retain(|tile| tile.core.intersect(&area).is_some());
-        if self.dim != dim {
+        let retained = self.tiles.len();
+        let dim_changed = self.dim != dim;
+        if dim_changed {
             self.dim = dim;
             for tile in &self.tiles {
                 if let Some(matrix) = &tile.shade
@@ -279,6 +281,18 @@ impl SpotlightLayer {
                         return;
                     }
                 }
+            }
+        }
+        // High-quality scaling can read the last blurred tile before its
+        // new pixels land. Finish the batch once, only on a preview update.
+        if blur != 0
+            && (dim_changed || self.tiles.len() != retained)
+            && preview_scale.is_some_and(|scale| scale != 1.)
+        {
+            // SAFETY: all tile targets have been detached from this drawing context.
+            if let Err(e) = unsafe { p.target.res.ctx.Flush(None, None) } {
+                self.input = None;
+                p.fail(win("render: Spotlight flush")(e));
             }
         }
     }
@@ -948,6 +962,48 @@ mod tests {
                 a.bgra.iter().zip(&b.bgra).filter(|(x, y)| x != y).count(),
                 0,
                 "blur {blur}"
+            );
+        }
+    }
+
+    #[test]
+    fn scaled_spotlight_blur_shows_the_current_dim_on_the_first_paint() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let crop = Rect {
+            right: 200,
+            bottom: 100,
+            ..Rect::default()
+        };
+        let canvas = Rect {
+            right: 168,
+            bottom: 84,
+            ..Rect::default()
+        };
+        let mut src = Bitmap::new(crop.size());
+        src.bgra.fill(255);
+        let image = r.image(&src).unwrap();
+        let mut target = r.offscreen(canvas.size()).unwrap();
+        let mut layer = SpotlightLayer::default();
+        let doc = Document::new(crop.size());
+        for (dim, grey) in [(60, 102), (80, 51)] {
+            let mut p = target.begin().unwrap();
+            p.clear([0; 4]);
+            layer.prepare_preview(
+                &mut p,
+                &image,
+                &doc,
+                crop,
+                (canvas.into(), canvas),
+                dim,
+                20,
+                None,
+                None,
+            );
+            layer.paint(&mut p, &image, crop, canvas.into(), &[], 1.);
+            p.finish().unwrap();
+            assert_eq!(
+                target.read_back().unwrap().pixel(40, 40),
+                Some([grey, grey, grey, 255])
             );
         }
     }
