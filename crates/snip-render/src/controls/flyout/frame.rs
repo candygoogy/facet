@@ -119,7 +119,7 @@ impl FramePanel {
         // Keep the bottom commands reachable on a low work area. The row
         // heights shrink together, independently of monitor scaling.
         let w = px(WIDTH).min(bounds.width() as i32 - px(16.)).max(1);
-        let natural = HEIGHT + if self.editing_rgb() { 96. } else { 0. };
+        let natural = HEIGHT + if self.editing_rgb() { 104. } else { 0. };
         let h = px(natural).min(bounds.height() as i32 - px(64.)).max(1);
         f.rect = sized(w, h);
         let x = |v: f32| (v * w as f32 / WIDTH).round() as i32;
@@ -173,6 +173,8 @@ impl FramePanel {
                 add(Slider(id), 16., top, 326., 32., false);
                 top += 32.;
             }
+            // The colour's rows are a group of their own.
+            top += 8.;
         }
         for id in [Space, Corners, Shadow] {
             add(Slider(id), 16., top, 326., 32., false);
