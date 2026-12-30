@@ -207,6 +207,7 @@ fn write_levels(out: &mut String, tree: &ZoneTree, p: Point, scale: u32, first: 
     let mut chain = tree.chain(p);
     let mut level = ZoneLevel::default();
     let pick = level.build_for_hover(&mut chain, ZoneScale::new(scale), p, first);
+    level.expand_wheel(tree, p, ZoneScale::new(scale), &mut chain);
     let at = pick.and_then(|z| chain.iter().position(|c| c.rect == z.rect));
     let _ = write!(out, "{}", at.map_or(-1, |a| a as i32));
     for z in &chain {
@@ -405,11 +406,71 @@ fn the_wheel_reaches_links_and_the_first_row_inside_a_placed_dialog_body() {
     }
 }
 
+fn check_overlap(text: &str, at: [i32; 2], wanted: &[[i32; 4]]) {
+    for scale in [100, 150, 200] {
+        let layout = layout_with("overlap", text, true, scale);
+        let raw = raw_of(&layout, scale);
+        for tree in [
+            page_tree_of(&layout, &raw, scale).unwrap(),
+            window_tree(&layout, &raw, scale),
+        ] {
+            let p = to_point([at[0], at[1] + RENDERER[1]], scale);
+            for &[l, t, r, b] in wanted {
+                let want = to_rect([l, t + RENDERER[1], r, b + RENDERER[1]], scale);
+                assert!(reaches(&tree, want, p, scale), "{scale}% {want:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn wheel_keeps_both_the_header_tab_and_the_crossing_posts_button() {
+    // Swapping the two paint orders leaves exactly the same numeric tree.
+    check_overlap(
+        "-1 50030 16 0 0 0 160000 92000
+          0 50026  0 0 0 0 160000 8800
+          1 50019 16 0 16000 1200 34000 7200
+          0 50026  2 0 20000 2000 36400 38000
+          3 50000 16 0 21000 3000 28000 7000",
+        [230, 50],
+        &[[160, 12, 340, 72], [210, 30, 280, 70]],
+    );
+}
+
+#[test]
+fn wheel_reaches_a_link_extending_above_the_map() {
+    check_overlap(
+        "-1 50030 16 0 0 0 160000 92000
+          0 50026  2 0 0 5500 35000 48500
+          1 50005 16 0 30400 6300 34200 9700
+          0 50026  2 0 0 6500 160000 92000
+          3 50000 16 0 150000 12000 154000 16000",
+        [310, 70],
+        &[[304, 63, 342, 97]],
+    );
+}
+
+#[test]
+fn wheel_reaches_a_post_below_a_layer_even_with_an_offscreen_body() {
+    check_overlap(
+        "-1 50030 16 0 0 0 160000 92000
+          0 50026  3 0 0 -138000 160000 -46000
+          1 50026  0 0 91000 0 149000 220000
+          2 50026  0 0 95000 69000 147000 89000
+          3 50020  0 0 97000 80000 144000 83500
+          1 50026  0 0 1000 1000 159000 87600",
+        [1250, 760],
+        &[[950, 690, 1470, 890]],
+    );
+}
+
 /// Whether a level of the chain the wheel walks at `p` is `v` whole (or one level with it).
 fn reaches(tree: &ZoneTree, v: Rect, p: Point, scale: u32) -> bool {
     let z = ZoneScale::new(scale);
     let mut chain = tree.chain(p);
-    let _ = ZoneLevel::default().build(&mut chain, z);
+    let mut level = ZoneLevel::default();
+    level.build(&mut chain, z);
+    level.expand_wheel(tree, p, z, &mut chain);
     chain
         .iter()
         .any(|l| l.rect == v || z.near(&l.rect, &v) && l.rect.contains(p))

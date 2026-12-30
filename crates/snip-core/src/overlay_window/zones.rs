@@ -2541,6 +2541,7 @@ impl State {
         }
         let first = !s.zones.following();
         let zones = &mut s.zones;
+        let held = zones.level.expanded_hold(p);
         let picked = if hover {
             zones
                 .level
@@ -2548,6 +2549,18 @@ impl State {
         } else {
             zones.level.build(&mut zones.chain, scale)
         };
+        // A wheel choice on another branch is absent from the ordinary
+        // walk. Check it again only while the pointer stays inside it.
+        if let Some(previous) = held
+            && zones.occluders.is_empty()
+            && let Some(tree) = tree
+            && let Some(choice) =
+                zones
+                    .level
+                    .restore_wheel(previous, tree, p, scale, &mut zones.chain)
+        {
+            return Some(choice.rect);
+        }
         picked.map(|z| z.rect)
     }
 
@@ -2679,6 +2692,21 @@ impl State {
         let Some(s) = &mut self.session else {
             return false;
         };
+        // Keep the repaired chain under other windows and the special
+        // first upward step from a held child. Else an explicit notch can
+        // reach whole page parts that cross the ordinary nested chain.
+        if !held_step_up
+            && self.rectangle_zones == RectangleZones::Parts
+            && s.zones.occluders.is_empty()
+            && let (Some(id), Some(p), Some(src)) =
+                (s.zones.window, s.last_pointer, &self.zone_source)
+            && let Some(tree) = zone_tree(&s.card_trees, src.as_ref(), id)
+        {
+            let scale = s.zones.scale_for(self.layout.nearest(p).scale_percent);
+            s.zones
+                .level
+                .expand_wheel(tree, p, scale, &mut s.zones.chain);
+        }
         let picked = match lit {
             Some(r) if held_step_up && !s.zones.chain.iter().any(|z| z.rect == r) => {
                 if notches > 0 {
