@@ -211,3 +211,53 @@ fn preview_drops_old_filter_results_on_crop_and_redo() {
         assert_eq!(show(&doc), 0);
     }
 }
+
+#[test]
+fn rounded_frame_paints_new_and_changed_filters_on_a_cold_target() {
+    let r = Renderer::new(crate::Backend::Software).unwrap();
+    let size = Size { w: 256, h: 128 };
+    let area = rect(0, 0, 256, 128);
+    let source = pair(size, rect(0, 0, 115, 128))[1].clone();
+    for look in [BlurLook::Blur, BlurLook::Pixelate] {
+        let mut doc = Document::new(size);
+        for fresh in [true, false] {
+            let image = r.image(&source).unwrap();
+            let mut target = r.offscreen(size).unwrap();
+            for left in [90, 95] {
+                doc.add(filter(rect(left, 20, 140, 80), look));
+                let backing = Backing {
+                    image: &image,
+                    origin: Point::default(),
+                };
+                let mut p = target.begin().unwrap();
+                p.clear([0; 4]);
+                let list = crate::paint_list(&doc, None, None);
+                let filters = list.prepare_filters(&mut p, Some(&backing), ViewTransform::IDENTITY);
+                p.clip_round_rect(area.into(), 12., |p| {
+                    p.bitmap(&image, area, area.into());
+                    filters.paint(
+                        p,
+                        Some(&backing),
+                        &list,
+                        ViewTransform::IDENTITY,
+                        None,
+                        [0; 4],
+                        false,
+                        1.,
+                    );
+                });
+                p.finish().unwrap();
+                let got = target.read_back().unwrap();
+                let expected =
+                    flatten(&r, &source, &doc, Point::default(), &Region::Rect(area)).unwrap();
+                assert_eq!(got.pixel(0, 0), Some([0; 4]));
+                assert_eq!(got.pixel(114, 55), expected.pixel(114, 55));
+                assert!(doc.undo());
+            }
+            if fresh {
+                r.simulate_device_lost();
+                r.recover_if_lost().unwrap();
+            }
+        }
+    }
+}

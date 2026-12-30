@@ -166,32 +166,75 @@ pub fn paint_document_list(
     dark: bool,
     opacity: f32,
 ) {
-    // Share one transient DirectWrite layout between painting the active draft's glyphs
-    // and hit-testing its caret/selection in this frame; dropped before returning.
-    let editing_caption = list.editing.and_then(|(text, _)| {
-        cull.is_none_or(|area| touches(text.edit_bounds(), area))
-            .then(|| p.make_caption(text))
-            .flatten()
-            .map(|c| (text, c))
-    });
-    let shared = editing_caption.as_ref().map(|(t, c)| (*t, c));
-    p.scaled(view.scale, view.offset.x, view.offset.y, |p| {
-        paint_objects(p, backing, list, cull, shared);
-    });
-    // Keep the draft frame and caret out of both blur inputs and flattened documents.
-    if let Some((text, offset)) = list.editing
-        && cull.is_none_or(|area| touches(text.edit_bounds(), area))
-    {
-        paint_text_edit(
-            p,
-            text,
-            offset,
-            view,
-            accent,
-            dark,
-            opacity,
-            editing_caption.as_ref().map(|(_, c)| c),
-        );
+    PreparedFilters::default().paint(p, backing, list, view, cull, accent, dark, opacity);
+}
+
+/// The surfaces for one drawing pass. These must be built before entering
+/// a rounded clip or opacity layer, where the target cannot be changed.
+#[derive(Default)]
+pub struct PreparedFilters(Option<(Vec<Shown>, Vec<BlurResult>)>);
+
+impl PaintList<'_> {
+    /// Prepare just the visible filters with the same view and backing
+    /// that will be used to paint this list inside a layer.
+    pub fn prepare_filters(
+        &self,
+        p: &mut Painter<'_>,
+        backing: Option<&Backing<'_>>,
+        view: ViewTransform,
+    ) -> PreparedFilters {
+        let mut prepared = PreparedFilters::default();
+        p.scaled(view.scale, view.offset.x, view.offset.y, |p| {
+            prepared.0 = Some(prepare_filters(p, backing, self));
+        });
+        prepared
+    }
+}
+
+impl PreparedFilters {
+    /// Draw the objects once, consuming the surfaces prepared outside the layer.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "drawing view and editor frame appearance"
+    )]
+    pub fn paint(
+        self,
+        p: &mut Painter<'_>,
+        backing: Option<&Backing<'_>>,
+        list: &PaintList<'_>,
+        view: ViewTransform,
+        cull: Option<RectF>,
+        accent: [u8; 4],
+        dark: bool,
+        opacity: f32,
+    ) {
+        // Share one transient DirectWrite layout between painting the active draft's glyphs
+        // and hit-testing its caret/selection in this frame; dropped before returning.
+        let editing_caption = list.editing.and_then(|(text, _)| {
+            cull.is_none_or(|area| touches(text.edit_bounds(), area))
+                .then(|| p.make_caption(text))
+                .flatten()
+                .map(|c| (text, c))
+        });
+        let shared = editing_caption.as_ref().map(|(t, c)| (*t, c));
+        p.scaled(view.scale, view.offset.x, view.offset.y, |p| {
+            paint_objects(p, backing, list, cull, shared, self);
+        });
+        // Keep the draft frame and caret out of both blur inputs and flattened documents.
+        if let Some((text, offset)) = list.editing
+            && cull.is_none_or(|area| touches(text.edit_bounds(), area))
+        {
+            paint_text_edit(
+                p,
+                text,
+                offset,
+                view,
+                accent,
+                dark,
+                opacity,
+                editing_caption.as_ref().map(|(_, c)| c),
+            );
+        }
     }
 }
 
@@ -306,11 +349,14 @@ fn paint_objects(
     list: &PaintList<'_>,
     cull: Option<RectF>,
     shared: Option<(&TextBox, &Caption)>,
+    prepared: PreparedFilters,
 ) {
     let objects = &list.objects;
     let reaches =
         |p: &mut Painter<'_>, d: Drawn<'_>| cull.is_none_or(|a| touches(bounds_of(p, d), a));
-    let shown = shown_blurs(p, objects);
+    let (shown, mut results) = prepared
+        .0
+        .unwrap_or_else(|| prepare_filters(p, backing, list));
     if shown.is_empty() {
         // The last blur is gone: so are the averages of the picture, and the hold on it.
         if !objects.iter().any(|d| matches!(d.object, Object::Blur(_))) {
@@ -322,6 +368,36 @@ fn paint_objects(
             }
         }
         return;
+    }
+    let mut next = shown.iter().enumerate().peekable();
+    for (i, &d) in objects.iter().enumerate() {
+        let mut blurred = false;
+        while let Some((j, _)) = next.next_if(|(_, s)| s.index == i) {
+            blurred = true;
+            if let Some(r) = results[j].bitmap.take() {
+                p.draw_obscured(&r);
+                match results[j].reuse {
+                    Reuse::Cached => {}
+                    Reuse::Keep(k) => p.keep_blur(k, backing.map(|b| b.image.bitmap.clone()), r),
+                    Reuse::Scratch => r.release(p),
+                }
+            }
+        }
+        if !blurred && !matches!(d.object, Object::Blur(_)) && reaches(p, d) {
+            paint_in_picture_with(p, d, shared);
+        }
+    }
+}
+
+fn prepare_filters(
+    p: &mut Painter<'_>,
+    backing: Option<&Backing<'_>>,
+    list: &PaintList<'_>,
+) -> (Vec<Shown>, Vec<BlurResult>) {
+    let objects = &list.objects;
+    let shown = shown_blurs(p, objects);
+    if shown.is_empty() {
+        return (shown, Vec::new());
     }
     // Kept from an earlier frame per blur when that blur and everything before it is as it
     // was. Redactions also affect earlier filters through the source mask.
@@ -419,24 +495,7 @@ fn paint_objects(
     if results.iter().any(|r| r.bitmap.is_none()) {
         under_pass(p, backing, list, &shown, &mut results);
     }
-    let mut next = shown.iter().enumerate().peekable();
-    for (i, &d) in objects.iter().enumerate() {
-        let mut blurred = false;
-        while let Some((j, _)) = next.next_if(|(_, s)| s.index == i) {
-            blurred = true;
-            if let Some(r) = results[j].bitmap.take() {
-                p.draw_obscured(&r);
-                match results[j].reuse {
-                    Reuse::Cached => {}
-                    Reuse::Keep(k) => p.keep_blur(k, backing.map(|b| b.image.bitmap.clone()), r),
-                    Reuse::Scratch => r.release(p),
-                }
-            }
-        }
-        if !blurred && !matches!(d.object, Object::Blur(_)) && reaches(p, d) {
-            paint_in_picture_with(p, d, shared);
-        }
-    }
+    (shown, results)
 }
 
 /// The still-missing blurs of `shown` that are being drawn or moved over finished marks: from

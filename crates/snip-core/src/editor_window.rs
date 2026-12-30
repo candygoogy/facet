@@ -63,10 +63,10 @@ use snip_render::{
     bar_appearing, bar_toast, cells_around, chip_tooltip, command_row_min_height,
     command_row_min_width, crop_marks_reach, editor_picker_bar, flatten_image, magnifier,
     measure_toast_text, paint_bar_toast, paint_bar_with, paint_canvas_faded, paint_chip_with,
-    paint_command_row, paint_crop_with, paint_document_list, paint_flyout_with, paint_list,
-    paint_magnifier, paint_picture_edge_faded, paint_picture_shadow, paint_selection_frame,
-    paint_text_layer_faded, paint_tooltip_tabular, paint_tooltip_with, start_flatten_image,
-    toast_gone, toast_leaves, toast_moving, tooltip_above, tooltip_for,
+    paint_command_row, paint_crop_with, paint_flyout_with, paint_list, paint_magnifier,
+    paint_picture_edge_faded, paint_picture_shadow, paint_selection_frame, paint_text_layer_faded,
+    paint_tooltip_tabular, paint_tooltip_with, start_flatten_image, toast_gone, toast_leaves,
+    toast_moving, tooltip_above, tooltip_for,
 };
 use snip_settings::{ImageFormat, PickerCopyFormat};
 use snip_text::{QR_TEXT_COPIED, Recognised, WordIndex};
@@ -8255,7 +8255,33 @@ impl State {
         paint_canvas_faded(p, canvas, shown_px, 1.0 - fade, self.dark, self.scale);
         let spot_time = at.unwrap_or_else(|| self.frame_now());
         let spot = self.spot_layer(p, part, spot_time);
-        let paint_part = |p: &mut Painter<'_>, part: Rect, shown: RectF| {
+        let owned_list;
+        let list = match frame {
+            Some(f) => &f.objects,
+            None => {
+                owned_list = paint_list(
+                    &self.markup.doc,
+                    self.markup.tools.in_progress(),
+                    self.markup.tools.hidden(),
+                );
+                &owned_list
+            }
+        };
+        let backing = self.image.as_ref().map(|image| Backing {
+            image,
+            origin: Point::default(),
+        });
+        let prepare = |p: &mut Painter<'_>, shown: RectF| {
+            let mut filters = snip_render::PreparedFilters::default();
+            p.clip(shown, |p| {
+                filters = list.prepare_filters(p, backing.as_ref(), view)
+            });
+            filters
+        };
+        let paint_part = |p: &mut Painter<'_>,
+                          part: Rect,
+                          shown: RectF,
+                          filters: snip_render::PreparedFilters| {
             if let Some(image) = &self.image {
                 // A wheel burst, or a zoom gliding: the quick interpolation until it settles
                 // (a panel's glass shows where the zoom lands from its start).
@@ -8266,10 +8292,6 @@ impl State {
                 } else {
                     p.bitmap(image, part, shown);
                 }
-                let backing = Backing {
-                    image,
-                    origin: Point { x: 0, y: 0 },
-                };
                 p.clip(shown, |p| {
                     // Scan text's highlights lie on the picture, under the drawing; those
                     // that went fade out under those shown.
@@ -8306,22 +8328,10 @@ impl State {
                             bottom: tl.y.max(br.y),
                         }
                     });
-                    let owned_list;
-                    let list = match frame {
-                        Some(f) => &f.objects,
-                        None => {
-                            owned_list = paint_list(
-                                &self.markup.doc,
-                                self.markup.tools.in_progress(),
-                                self.markup.tools.hidden(),
-                            );
-                            &owned_list
-                        }
-                    };
                     let frame = self.markup.caption_frame();
-                    paint_document_list(
+                    filters.paint(
                         p,
-                        Some(&backing),
+                        backing.as_ref(),
                         list,
                         view,
                         cull,
@@ -8349,15 +8359,16 @@ impl State {
                 p.clip(pos.sheet, |p| {
                     self.paint_paper(p, pos, at);
                     if pos.radius > 0. {
+                        let filters = prepare(p, pos.picture);
                         p.clip_round_rect(pos.picture, pos.radius, |p| {
-                            paint_part(p, part, pos.picture)
+                            paint_part(p, part, pos.picture, filters)
                         });
                     } else {
-                        paint_part(p, part, pos.picture);
+                        paint_part(p, part, pos.picture, Default::default());
                     }
                 });
             } else {
-                paint_part(p, part, shown);
+                paint_part(p, part, shown, Default::default());
             }
             self.spot_outline(p, spot_time);
             paint_picture_edge_faded(p, shown_px, 1.0 - fade, self.dark, self.scale);
@@ -8375,9 +8386,10 @@ impl State {
                     grow: 0.0,
                     marks: 0.0,
                 };
+                let filters = prepare(p, whole);
                 p.opacity_within(RectF::from(bounds), k, |p| {
                     paint_picture_shadow(p, canvas, whole_px, 1.0, self.dark, self.scale);
-                    paint_part(p, full, whole);
+                    paint_part(p, full, whole, filters);
                     paint_picture_edge_faded(p, whole_px, 1.0, self.dark, self.scale);
                     paint_crop_with(p, whole_px, c, self.scale, dim_only);
                 });
