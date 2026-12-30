@@ -66,7 +66,7 @@ Hold Shift while drawing to make a straight pen or highlighter line, a square, a
 
 The Blur button offers **Blur**, **Pixelate** and **Black box**. For passwords, numbers and anything that must stay secret, use the black box. Even a strong blur can leave a trace of large characters.
 
-**Scan text** replaces covered words with `[REDACTED]` when you copy text and hides the buttons for covered QR codes. By default, a solid pen line hides each word it crosses too, if it is at least about a third as thick as the text is tall, and any solid line on a QR code hides that code's buttons. To keep reading under pen lines, turn off **Hide words under pen lines** in Settings > Text recognition. Black boxes, blur and pixelation still hide words and QR codes. When you cover part of a link or an email address, the rest of it is hidden too, and sometimes a nearby word with it. Cover every line of an address and check the copied text before you share it.
+**Scan text** replaces covered words with `[REDACTED]` when you copy text and hides the buttons for covered QR codes. By default, a solid pen line hides each word it crosses too, if it is at least about a third as thick as the text is tall, and any solid line on a QR code hides that code's buttons. To keep reading under pen lines, turn off **Hide words under pen lines** in Settings > Text recognition. Black boxes, blur and pixelation still hide words and QR codes. When you cover part of a link or an email address, Facet tries to hide the rest of it too, and sometimes hides a nearby word with it. It can miss a piece, for example when the address wraps to the next line. Cover every line of an address and check the copied text before you share it.
 
 ### Add text
 
