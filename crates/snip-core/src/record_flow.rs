@@ -59,6 +59,12 @@ pub(crate) const HELPER_CRASHED: &str =
     "Something happened, and we\u{2019}ve stopped recording. Your progress was saved.";
 pub(crate) const FAILED: &str =
     "Something happened, and we\u{2019}ve stopped recording. Wait a bit, then try again.";
+/// Earlier helpers either refuse the empty reservation or close the
+/// connection on a Start they cannot read. Neither says recording stopped.
+const START_REFUSED_TITLE: &str = "Recording didn\u{2019}t start";
+const START_REFUSED: &str = "Close any open clips and try again.";
+const START_UNCERTAIN_TITLE: &str = "Recording status unknown";
+const START_UNCERTAIN: &str = "Check the recording controls before trying again.";
 /// Windows without its media features (an "N" edition without the Media Feature Pack):
 /// Facet's own message, as Snipping Tool's is not known.
 pub(crate) const NO_MEDIA_TITLE: &str = "Screen recording isn\u{2019}t available";
@@ -1163,15 +1169,16 @@ impl Recorder {
 
     /// The recording is over and no report told how.
     fn ended_unreported(&mut self) -> Vec<Ending> {
+        self.end_with_message(STOPPED_TITLE, FAILED)
+    }
+
+    fn end_with_message(&mut self, title: &'static str, line: &'static str) -> Vec<Ending> {
         self.give_back_name();
         self.phase = Phase::Idle;
         self.quiet_game = false;
         self.copy_saved = false;
         // No clip is known: nothing claims the progress was kept.
-        vec![Ending::Message {
-            title: STOPPED_TITLE,
-            line: FAILED,
-        }]
+        vec![Ending::Message { title, line }]
     }
 
     /// The answer to a request sent to the helper started as `child`. A Start refused, or
@@ -1235,10 +1242,16 @@ impl Recorder {
                     Vec::new()
                 }
             }
-            Ok(VideoReply::Refused { .. }) => {
+            Ok(VideoReply::Refused { reason }) => {
                 warn!(start, "record: the helper refused a request");
                 if !start || child != self.serial || self.phase == Phase::Idle {
                     return Vec::new();
+                }
+                // Up to 0.5 the helper rejects the empty file that Core
+                // reserves. Closing its last clip lets that helper leave.
+                if self.phase == Phase::Starting && reason == "The recording's file exists already"
+                {
+                    return self.end_with_message(START_REFUSED_TITLE, START_REFUSED);
                 }
                 // Of a recording Core did not know of, the helper may have told already:
                 // that one is what is live, until its own end, and the job is over.
@@ -1272,16 +1285,18 @@ impl Recorder {
                 {
                     return Vec::new();
                 }
-                self.start_failed(child, start)
+                if !start || child != self.serial || self.phase != Phase::Starting {
+                    return Vec::new();
+                }
+                // A helper that did not understand Start and one that
+                // started but lost its reply both close the connection.
+                if matches!(e, IpcError::Truncated) {
+                    self.end_with_message(START_UNCERTAIN_TITLE, START_UNCERTAIN)
+                } else {
+                    self.ended_unreported()
+                }
             }
         }
-    }
-
-    fn start_failed(&mut self, child: u64, start: bool) -> Vec<Ending> {
-        if !start || child != self.serial || self.phase != Phase::Starting {
-            return Vec::new();
-        }
-        self.ended_unreported()
     }
 
     /// The recording ended without a clip: the empty file that held its name goes.
@@ -2156,6 +2171,8 @@ pub(crate) mod tests {
             (STOPPED_TITLE, ENCODER_FAILED),
             (STOPPED_TITLE, HELPER_CRASHED),
             (STOPPED_TITLE, FAILED),
+            (START_REFUSED_TITLE, START_REFUSED),
+            (START_UNCERTAIN_TITLE, START_UNCERTAIN),
             (NO_MEDIA_TITLE, NO_MEDIA),
             (WITHOUT_SOUND_TITLE, WITHOUT_SOUND),
             (COPY_FAILED_TITLE, COPY_FAILED),
@@ -2702,6 +2719,61 @@ pub(crate) mod tests {
             }]
         );
         assert!(!r.active());
+    }
+
+    #[test]
+    fn an_old_helper_rejecting_start_does_not_say_a_recording_stopped() {
+        // The helper sent no Report. Old readers then either reject
+        // the reserved name explicitly or cannot read the new fields.
+        for (reply, title, line) in [
+            (
+                Ok(VideoReply::Refused {
+                    reason: "The recording's file exists already".into(),
+                }),
+                START_REFUSED_TITLE,
+                START_REFUSED,
+            ),
+            (
+                Err(IpcError::Truncated),
+                START_UNCERTAIN_TITLE,
+                START_UNCERTAIN,
+            ),
+        ] {
+            let mut r = quiet_recorder();
+            r.asked = true;
+            assert!(r.on_found(Err(IpcError::Truncated), None).is_empty());
+            r.phase = Phase::Starting;
+            r.recording_number = 72;
+            assert!(
+                r.on_reply(r.serial, Some(71), false, Err(IpcError::Truncated), None)
+                    .is_empty()
+            );
+            assert!(r.active());
+            let shown = r.on_reply(r.serial, Some(72), false, reply, None);
+            assert_eq!(shown, [Ending::Message { title, line }]);
+            assert_ne!(title, STOPPED_TITLE);
+            assert!(!r.active());
+            // If that helper was already recording, a lock or Quit must
+            // still reach it.
+            assert!(r.may_record());
+        }
+        let mut r = quiet_recorder();
+        r.phase = Phase::Starting;
+        let _ = r.on_state(RecState::Recording {
+            elapsed_ms: 1000,
+            mic: MicState::Off,
+        });
+        assert!(
+            r.on_reply(
+                r.serial,
+                Some(r.recording_number),
+                false,
+                Err(IpcError::Truncated),
+                None
+            )
+            .is_empty()
+        );
+        assert!(r.active());
     }
 
     #[test]
