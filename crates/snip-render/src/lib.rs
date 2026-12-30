@@ -19,6 +19,7 @@ mod draw;
 mod drr;
 mod easing;
 mod flatten;
+pub mod frame;
 #[cfg(any(test, feature = "test-support"))]
 mod last_frame;
 mod overlay;

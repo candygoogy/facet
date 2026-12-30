@@ -1,0 +1,251 @@
+use super::*;
+use snip_draw::{Blur, Redaction};
+use snip_geometry::RectF;
+use snip_geometry::frame::{
+    Ratio, Shape,
+    wallpaper::{Position, Wallpaper},
+};
+use std::sync::Arc;
+
+fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+    Rect {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+fn sample(w: u32, h: u32) -> Bitmap {
+    let mut b = Bitmap::new(Size { w, h });
+    for (i, p) in b.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let a = if i % 17 == 0 { 100 } else { 255 };
+        *p = [(i % 71) as u8, (i % 95) as u8, (i % 32) as u8, a];
+    }
+    b
+}
+
+fn wallpaper(b: Bitmap, blur: u8) -> Background {
+    let area = rect(0, 0, b.size.w as i32, b.size.h as i32);
+    let image = Wallpaper::new(area, area, Position::Fill, [0, 0, 0], Some(b)).unwrap();
+    Background::Wallpaper {
+        image: Arc::new(image),
+        blur,
+    }
+}
+
+#[test]
+fn shared_pixels_for_preview_tiles_and_painted_strips() {
+    let source = sample(181, 105);
+    let crop = rect(7, 13, 165, 99);
+    let mut doc = Document::new(source.size);
+    let strip = rect(7, 44, 165, 57);
+    doc.add(snip_draw::Object::Redaction(Redaction {
+        rect: strip.into(),
+    }));
+    let mut flat = source.crop(crop).unwrap();
+    let black = Bitmap {
+        size: strip.size(),
+        bgra: [0, 0, 0, 255].repeat(158 * 13),
+    };
+    let start = (strip.top - crop.top) as usize * 158 * 4;
+    flat.bgra[start..start + black.bgra.len()].copy_from_slice(&black.bgra);
+    let strips = [(strip, black)];
+    let looks = [
+        Background::None,
+        Background::Colour([10, 20, 30]),
+        Background::Gradient(2),
+        Background::Match(0),
+        wallpaper(sample(110, 65), 0),
+        wallpaper(sample(110, 65), 35),
+    ];
+    for background in looks {
+        let frame = Frame {
+            background,
+            shape: Shape {
+                ratio: Ratio::Standard,
+                ..Shape::default()
+            },
+        };
+        let native = Prepared::new(&frame, &doc, crop, Picture::Finished(&flat)).unwrap();
+        let other = Prepared::new(
+            &frame,
+            &doc,
+            crop,
+            Picture::Rows {
+                base: &source,
+                strips: &strips,
+            },
+        )
+        .unwrap();
+        let full = native.render().unwrap();
+        assert_eq!(native.preview(full.size).unwrap(), full);
+        let reduced = other.preview(Size { w: 64, h: 64 }).unwrap();
+        assert_eq!(reduced.size, Size { w: 64, h: 48 });
+        for (x0, x1) in [(0, 47), (47, 132), (132, full.size.w as i32)] {
+            for (y0, y1) in [(0, 42), (42, 71), (71, 178), (178, full.size.h as i32)] {
+                let area = rect(x0, y0, x1, y1);
+                assert_eq!(other.tile(area).unwrap(), full.crop(area).unwrap());
+            }
+        }
+        let p = native.layout.picture();
+        assert_eq!(
+            full.pixel((p.left + 3) as u32, (p.top + 33) as u32),
+            Some([0, 0, 0, 255])
+        );
+        if matches!(frame.background, Background::None) {
+            assert_eq!(full.pixel(0, 0), Some([0; 4]));
+            assert!(
+                full.pixel((p.left - 1) as u32, (p.top + 50) as u32)
+                    .unwrap()[3]
+                    > 0
+            );
+            let interior = rect(p.left + 12, p.top, p.right - 12, p.bottom);
+            assert_eq!(
+                full.crop(interior),
+                flat.crop(interior.translate(-p.left, -p.top))
+            );
+        } else {
+            assert!(full.bgra.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+        }
+    }
+}
+
+#[test]
+fn off_returns_the_same_buffer_without_validating_or_preparing_a_frame() {
+    let input = sample(18, 9);
+    let ptr = input.bgra.as_ptr();
+    let b = compose(
+        input,
+        &Document::new(Size::default()),
+        Rect::default(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(ptr, b.bgra.as_ptr());
+    assert_eq!(b, sample(18, 9));
+}
+
+#[test]
+fn incomplete_redactions_and_invalid_views_fail_closed() {
+    let base = sample(180, 120);
+    let crop = rect(3, 5, 173, 104);
+    let mut doc = Document::new(base.size);
+    doc.add(snip_draw::Object::Blur(Blur {
+        rect: RectF::from(rect(6, 7, 10, 14)),
+        strength: 3,
+        ..Blur::default()
+    }));
+    let frame = Frame {
+        shape: Shape::default(),
+        background: Background::Match(1),
+    };
+    assert!(
+        Prepared::new(
+            &frame,
+            &doc,
+            crop,
+            Picture::Rows {
+                base: &base,
+                strips: &[]
+            }
+        )
+        .is_none()
+    );
+    assert!(Prepared::new(&frame, &doc, crop, Picture::Finished(&base)).is_none());
+    let layout = Layout::new(crop, frame.shape).unwrap();
+    let origin = PointF { x: 13., y: -124. };
+    for zoom in [0.125, 1., 1.5, 2., 4.] {
+        let view = view(layout, origin, zoom);
+        let point = PointF { x: 62., y: 18. };
+        let drawn = view.point(point);
+        assert_eq!(view.to_picture(drawn), point);
+        assert_eq!(drawn.x, origin.x + (62. - 3. + 52.) * zoom);
+    }
+}
+
+#[test]
+fn maximum_rounding_and_shadow_do_not_break_tiny_pictures() {
+    for w in 1..=4 {
+        let b = sample(w, 1);
+        let frame = Frame {
+            background: Background::None,
+            shape: Shape {
+                corners: 32,
+                shadow: 100,
+                space: 0,
+                ratio: Ratio::Auto,
+            },
+        };
+        let doc = Document::new(b.size);
+        let out = compose(b, &doc, rect(0, 0, w as i32, 1), Some(&frame)).unwrap();
+        assert!(
+            out.bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[3] > 0 && p[..3].iter().all(|&b| b <= p[3]))
+        );
+    }
+}
+
+#[test]
+fn every_swatch_and_blur_setting_has_native_pixels() {
+    let source = sample(51, 37);
+    let doc = Document::new(source.size);
+    let crop = bounds(source.size);
+    let mut prefix = Vec::new();
+    let mut looks = (0..6)
+        .map(Background::Gradient)
+        .chain((0..3).map(Background::Match))
+        .collect::<Vec<_>>();
+    looks.extend([0, 1, 35, 100].map(|blur| wallpaper(sample(124, 92), blur)));
+    for background in looks {
+        let frame = Frame {
+            background,
+            shape: Shape {
+                space: 16,
+                shadow: 0,
+                ..Shape::default()
+            },
+        };
+        let paint = Prepared::new(&frame, &doc, crop, Picture::Finished(&source)).unwrap();
+        let top = paint.tile(rect(0, 0, 83, 4)).unwrap();
+        assert!(!prefix.contains(&top));
+        prefix.push(top);
+        assert!(paint.tile(rect(-1, 0, 10, 10)).is_none());
+        assert!(paint.row(0, 82, &mut [0; 8]).is_none());
+        assert!(paint.row(0, 82, &mut [0; 3]).is_none());
+    }
+}
+
+#[test]
+fn opaque_fast_rows_match_the_pixel_path_across_a_4096_cut() {
+    let mut b = sample(4140, 51);
+    for p in b.bgra.as_chunks_mut::<4>().0 {
+        p[3] = 255;
+    }
+    let doc = Document::new(b.size);
+    let frame = Frame {
+        background: wallpaper(sample(124, 92), 35),
+        shape: Shape {
+            space: 28,
+            corners: 25,
+            shadow: 100,
+            ratio: Ratio::Auto,
+        },
+    };
+    let prep = Prepared::new(&frame, &doc, bounds(b.size), Picture::Finished(&b)).unwrap();
+    let width = prep.layout.size().w;
+    for y in [0, 27, 28, 31, 53, 78, 79, 106] {
+        let src = prep.source_row(y);
+        let expected = (0..width as i32)
+            .flat_map(|x| prep.pixel(x, y, src))
+            .collect::<Vec<_>>();
+        let mut row = vec![0; width as usize * 4];
+        let (a, b) = row.split_at_mut(4096 * 4);
+        prep.row(y, 0, a).unwrap();
+        prep.row(y, 4096, b).unwrap();
+        assert_eq!(row, expected);
+    }
+}
