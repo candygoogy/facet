@@ -9,6 +9,7 @@ mod controls;
 mod draw;
 mod editor_controls;
 mod flatten;
+mod frame_spotlight_cases;
 mod lens;
 mod markup_controls;
 #[cfg(feature = "manual-benches")]

@@ -123,6 +123,8 @@ use crate::win_input::{
 mod frame;
 mod keys;
 #[cfg(test)]
+mod cases_tests;
+#[cfg(test)]
 mod measure;
 mod narrator;
 mod row_copy;

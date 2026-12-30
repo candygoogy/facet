@@ -1,6 +1,6 @@
 # Facet user guide
 
-The details behind the [README](../README.md), for Facet 0.9.0.
+The details behind the [README](../README.md), for Facet 0.9.1.
 
 ## The capture screen
 
@@ -35,7 +35,7 @@ The first button on the bar switches between **Rectangle**, **Window**, **Full s
 
 ### Where the picture goes
 
-The capture goes to the clipboard and, unless you turn off **Automatically save original screenshots**, to your Screenshots folder as PNG or JPG. A Windows notification follows. Under Settings > General > **Notifications**, you can turn off **Show a preview after a capture or recording** while keeping **Show a preview for errors** on, or switch **Preview style** between **Windows notification** and **Card in the corner**. With **Windows notification**, **Show during Do Not Disturb** opens Windows' notification settings; with **Card in the corner**, **Preview time** sets how long the card stays (1 to 30 seconds).
+The capture goes to the clipboard and, unless you turn off **Automatically save original screenshots**, to your Screenshots folder as PNG or JPG. A Windows notification follows. Under Settings > General > **Notifications**, you can turn off **Show a preview after a capture or recording** while keeping **Show a preview for errors** on, or switch **Preview style** between **Windows notification** and **Card in the corner**. With **Windows notification**, **Show during Do Not Disturb** opens Windows' notification settings; with **Card in the corner**, **Preview time** sets how long the card stays (1 to 30 seconds), and the card includes a **Share** button for Windows Share.
 
 ### Options under Settings > Screenshots
 
@@ -51,7 +51,7 @@ With a delay, the pointer is taken when the delay ends. In Window mode it shows 
 
 ## Quick mark-up
 
-With **Quick mark-up** on (Ctrl+E on the capture screen), a toolbar appears beside the selection. You can draw, highlight and erase, add a rectangle, oval, straight line or arrow, then move, resize or rotate it. **Select** (Ctrl+W) picks existing shapes without drawing, **Delete** removes the selected shape, **Blur** (Ctrl+U) hides areas, and undo and redo cover every step. With it off, the capture is taken when you release the mouse.
+With **Quick mark-up** on (Ctrl+E on the capture screen), a toolbar appears beside the selection. You can draw, highlight and erase, add a rectangle, oval, straight line or arrow, then move or resize it (and rotate rectangles and ovals). **Select** (Ctrl+W) picks existing shapes without drawing, **Delete** removes the selected shape, **Blur** (Ctrl+U) hides areas, and undo and redo cover every step. With it off, the capture is taken when you release the mouse.
 
 Hold Shift while drawing to make a straight pen or highlighter line, a square, a circle, or a 45-degree line or arrow (and while rotating a shape for 15-degree steps). With a shape selected, arrow keys move it, Shift+arrow keys resize it (1 pixel, or 10 with Ctrl) and Alt+arrow keys rotate it (1 degree, or 15 with Ctrl; on the capture screen, Alt+Down opens the mode menu instead).
 
@@ -94,11 +94,13 @@ Click the notification to open the capture in an editor window. It has the same 
 
 ### Spotlight and Frame
 
-Click **Spotlight**, then click a part of the picture to keep it bright. Scroll up for a larger part or down for a smaller one. You can also drag an area, even on a picture you open or paste.
+Click **Spotlight**, then click a part of the picture to keep it bright. Scroll up for a larger part or down for a smaller one, or use the **Smaller part** and **Larger part** buttons in the panel. You can also drag an area, even on a picture you open or paste.
 
-Hold Shift to add a light. A fourth replaces the oldest. Click the same part again to remove its light, or click **Clear** to remove them all. **Dim** and **Blur** change the rest of the picture. **Scan text** can still read dimmed words. Use a black box to hide private details.
+Hold Shift to add a light (up to three). A fourth replaces the oldest. Click the same part again to remove its light, or click **Clear** to remove them all. **Dim** and **Blur** change the rest of the picture. Spotlight is for drawing attention, not for hiding private details: **Scan text** can still read dimmed words, so use **Black box** under **Blur** for anything private.
 
-Click **Frame** to add or remove a frame. Open **Frame options** with the arrow beside it. Choose **Match**, **Gradient**, **Colour**, **Wallpaper** or **None** for a transparent border. Adjust **Space**, **Corners** and **Shadow**. If you choose **Wallpaper**, it goes with the picture when you copy, save or share it.
+Click **Frame** to add or remove a frame. Open **Frame options** with the arrow beside it. Choose **Match**, **Gradient**, **Colour** (including **Custom colour** with **Red**, **Green** and **Blue** sliders), **Wallpaper** (with its own **Blur** slider; 0 keeps it sharp) or **None** for a transparent border in a PNG. Adjust **Space**, **Corners**, **Shadow** and the aspect (**Auto**, **16:9**, **4:3** or **1:1**), or click **Reset** for the default look.
+
+Facet remembers your last frame look, while new pictures start with Frame off. The first save of a framed picture offers **Save as** so the original file stays untouched. If you choose **Wallpaper**, your desktop wallpaper becomes part of the picture and shows to whoever gets the copy or file.
 
 ### Open a picture
 
@@ -107,6 +109,8 @@ Open Facet from the Start menu. In its main window you can:
 - Click **Open a picture** next to the gear, press Ctrl+O or choose **Open a picture** from the menu beside **New**.
 - Drop one picture file onto the window.
 - Press Ctrl+V to paste a picture or a single picture file copied in File Explorer.
+
+You can also turn on **Show Facet in Open with** under Settings > General > **Windows integration** (off by default) to open PNG, JPG, BMP, WebP pictures or MP4 clips in Facet from File Explorer's Open with menu.
 
 Facet opens PNG, JPG, BMP and WebP files. WebP needs Windows' WebP Image Extension. The picture opens in a new editor window. Press Ctrl+S and choose a new name to save a copy.
 
@@ -164,7 +168,7 @@ Win+Shift+R opens the capture screen ready to record a rectangle, a window or th
 - **Countdown.** A 3-2-1 countdown comes first, unless you turn it off.
 - **While recording.** The bar has pause, discard and stop. Win+Shift+R stops too. If you record a window and move it, the recording follows.
 - **If something interrupts.** Locking the PC, sleep or the screen turning off ends the recording and keeps the video. The file is written in fragments, so a recording cut short by a crash still plays.
-- **Where it goes.** Recordings are saved to your Screen Recordings folder. With **Automatically save screen recordings** off, each one is only copied to the clipboard, from a temporary copy that Facet deletes after a day. If you quit Facet while it's recording, it finishes the clip and shows it on a corner card at the next start. You then have a day to save it.
+- **Where it goes.** Recordings are saved to your Screen Recordings folder. With **Automatically save screen recordings** off, each one is only copied to the clipboard, from a temporary copy that Facet deletes after a day.
 
 Encoding uses the graphics card's H.264 encoder. Windows' software encoder takes over when there is none, and for recordings under 146 by 50 pixels.
 
@@ -178,7 +182,7 @@ When you stop, the recording opens in a clip window, where you can:
 
 - play it, and trim it to an exact frame. The trimmed clip is a new file beside the original;
 - make a GIF at 12 or 24 frames per second, 480, 640 or 800 pixels wide and up to 30 seconds long;
-- copy the file, save it elsewhere or open its folder;
+- copy the file, click **Share** for Windows Share, save it elsewhere or open its folder;
 - delete it. It goes to the Recycle Bin; if the Recycle Bin is off or can't take the file, Facet asks first.
 
 Space plays or pauses, Left and Right step one frame, M mutes, Ctrl+E trims, Ctrl+G opens the GIF panel, Ctrl+C copies, Ctrl+S saves a copy and Delete deletes the clip.
@@ -201,7 +205,7 @@ Open Facet from the Start menu. **New** starts a capture, with a delay of 3, 5 o
 
 If setup was cut short, Facet's window and Settings say so and offer **Finish setup**.
 
-**Show tray icon**, off by default, adds an icon to the taskbar's notification area with a menu of the same actions.
+Under Settings > General > **Windows integration**, **Show tray icon** (off by default) adds an icon to the taskbar's notification area with a menu of the same actions, and **Show Facet in Open with** (off by default) adds Facet to File Explorer's Open with menu. Right-clicking Facet on the taskbar offers **New screenshot**, **New recording**, **Pick a colour** and **Settings**.
 
 ### Shortcuts
 

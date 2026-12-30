@@ -96,6 +96,8 @@ use crate::frame_trace;
 use crate::idle_trim::{self, IdleTrim};
 mod explorer;
 mod recovery;
+#[cfg(test)]
+mod cases_tests;
 use recovery::Offer;
 use snip_win::LossAction;
 
