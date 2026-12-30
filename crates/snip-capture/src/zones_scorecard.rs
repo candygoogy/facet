@@ -125,8 +125,14 @@ struct Layout {
 /// Window origin on the virtual screen, in pixels, off zero to catch offset slips.
 const ORIGIN: [i32; 2] = [37, 23];
 
+// A recorded scroll extent can fit in i32 while the intermediate product does not.
+fn rescale(v: i32, from: u32, to: u32) -> i32 {
+    let scaled = (i64::from(v) * i64::from(to)).div_euclid(i64::from(from));
+    i32::try_from(scaled).expect("recorded coordinate out of range")
+}
+
 fn px(v: i32, scale: u32) -> i32 {
-    (v * scale as i32).div_euclid(100)
+    rescale(v, 100, scale)
 }
 
 fn to_rect(r: [i32; 4], scale: u32) -> Rect {

@@ -182,13 +182,25 @@ fn layout_with(name: &'static str, text: &str, peek: bool, scale: u32) -> Layout
 
 /// A rectangle back in page DIP.
 fn page_dip(r: Rect, scale: u32) -> [i32; 4] {
-    let back = |v: i32, o: i32| ((v - o) * 100).div_euclid(scale as i32);
+    let back = |v: i32, o: i32| rescale(v - o, scale, 100);
     [
         back(r.left, ORIGIN[0]),
         back(r.top, ORIGIN[1]) - RENDERER[1],
         back(r.right, ORIGIN[0]),
         back(r.bottom, ORIGIN[1]) - RENDERER[1],
     ]
+}
+
+#[test]
+fn distant_recorded_edges_scale_without_wrapping() {
+    // Tall scroll areas in recorded pages exceed 16 million DIP.
+    assert_eq!(px(16_777_318, 150), 25_165_977);
+    assert_eq!(px(-16_777_319, 150), -25_165_979);
+
+    let page = [-16_777_319, -16_777_318, 16_777_318, 16_777_319];
+    let [l, t, r, b] = page;
+    let rect = to_rect([l, t + RENDERER[1], r, b + RENDERER[1]], 200);
+    assert_eq!(page_dip(rect, 200), page);
 }
 
 fn write_levels(out: &mut String, tree: &ZoneTree, p: Point, scale: u32) {
