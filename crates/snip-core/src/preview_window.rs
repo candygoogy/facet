@@ -2055,6 +2055,37 @@ mod tests {
         )
     }
 
+    fn during_preparation(menu: bool) {
+        let (shared, got) = card_state(false, SHARE_RECT, HWND::default(), None);
+        clicked(&shared, PreviewAction::Share);
+        let card = Preview::of(Rc::clone(&shared));
+        let (release, stalled) = mpsc::channel::<()>();
+        let job = snip_win::share::Job::start(std::sync::Arc::new(|| {}), move |_| {
+            let _ = stalled.recv_timeout(Duration::from_secs(5));
+            Err(WinError::new("stall", windows::Win32::Foundation::E_FAIL.0))
+        })
+        .unwrap();
+        card.set_share(Some(job));
+        if menu {
+            let _ = sharing::pause(&shared);
+        } else {
+            clicked(&shared, PreviewAction::Share);
+        }
+        shared.hwnd.take();
+        drop(release);
+        assert!(shared.share.borrow().is_some());
+        assert_eq!(*got.borrow(), [PreviewAction::Share]);
+    }
+
+    #[test]
+    fn windows_review_menu_keeps_an_unsent_share() {
+        during_preparation(true);
+    }
+    #[test]
+    fn windows_review_another_click_keeps_the_same_preparation() {
+        during_preparation(false);
+    }
+
     #[test]
     fn share_keeps_the_card_and_resumes_after_failure_without_a_window() {
         for animate in [false, true] {
@@ -2066,17 +2097,7 @@ mod tests {
             assert_eq!(shared.inner.borrow().phase, Phase::Shown);
             let card = Preview::of(Rc::clone(&shared));
             // Hover suppresses the timer. Neither branch uses a real HWND.
-            let (release, stalled) = mpsc::channel::<()>();
             let failed = || WinError::new("share stand-in", windows::Win32::Foundation::E_FAIL.0);
-            let job = snip_win::share::Job::start(std::sync::Arc::new(|| {}), move |_| {
-                let _ = stalled.recv_timeout(Duration::from_secs(5));
-                Err(failed())
-            })
-            .unwrap();
-            card.set_share(Some(job));
-            clicked(&shared, PreviewAction::Share);
-            drop(release);
-            assert!(shared.share.borrow().is_none());
             let (done, ready) = mpsc::channel();
             let wake = std::sync::Arc::new(move || {
                 let _ = done.send(());
@@ -2089,7 +2110,7 @@ mod tests {
             assert!(shared.share.borrow().is_none());
             assert!(!shared.stay_timer.suspended.get());
             assert!(share_key(&shared));
-            assert_eq!(*got.borrow(), [PreviewAction::Share; 3]);
+            assert_eq!(*got.borrow(), [PreviewAction::Share; 2]);
             assert!(!shared.done.get());
             shared.hwnd.take();
         }

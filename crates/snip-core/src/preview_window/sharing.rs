@@ -18,7 +18,7 @@ pub(super) fn anchor(layout: &PreviewLayout) -> Option<Point> {
     })
 }
 
-fn pause(shared: &Shared) -> Option<(HWND, Point)> {
+pub(super) fn pause(shared: &Shared) -> Option<(HWND, Point)> {
     let hwnd = shared.hwnd.get()?;
     if shared.done.get() {
         return None;
@@ -28,13 +28,11 @@ fn pause(shared: &Shared) -> Option<(HWND, Point)> {
     // incoming capture while the old one is still visible.
     if inner.replacing.is_some()
         || inner.broken
-        || (shared.stay_timer.suspended.get()
-            && !shared.share.borrow().as_ref().is_some_and(Job::can_restart))
+        || (shared.stay_timer.suspended.get() && shared.share.borrow().is_none())
     {
         return None;
     }
     let button = anchor(&inner.layout)?;
-    shared.share.take();
     shared.stay_timer.suspended.set(true);
     shared.stay_timer.cancel(hwnd);
     hide_tip(&mut inner, hwnd, &shared.tip_timer);
@@ -63,6 +61,13 @@ fn resume(shared: &Shared) {
 
 pub(super) fn request(shared: &Shared) {
     if pause(shared).is_some() {
+        choose(shared);
+    }
+}
+
+fn choose(shared: &Shared) {
+    if !shared.done.get() && shared.share.borrow().as_ref().is_none_or(Job::can_restart) {
+        shared.share.take();
         (shared.on_action)(PreviewAction::Share);
     }
 }
@@ -137,9 +142,9 @@ pub(super) fn handle(shared: &Shared, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 return false;
             };
             let at = if lp.0 == -1 { button } else { client_point(lp) };
-            if popup(hwnd, at).unwrap_or(false) && !shared.done.get() {
-                (shared.on_action)(PreviewAction::Share);
-            } else {
+            if popup(hwnd, at).unwrap_or(false) {
+                choose(shared);
+            } else if shared.share.borrow().is_none() {
                 resume(shared);
             }
             true
