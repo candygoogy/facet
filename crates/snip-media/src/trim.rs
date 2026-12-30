@@ -189,6 +189,15 @@ fn trim_file(
 /// Finalizing can take longer than a frame. A new Apply waits for this
 /// worker to finish, including the final disk flush on a successful cut.
 fn keep_trim(temp: &Path, dst: &Path, cancel: &AtomicBool) -> Result<(), MediaError> {
+    keep_trim_with(temp, dst, cancel, || {})
+}
+
+fn keep_trim_with(
+    temp: &Path,
+    dst: &Path,
+    cancel: &AtomicBool,
+    after_sync: impl FnOnce(),
+) -> Result<(), MediaError> {
     check_cancel(cancel)?;
     let disk = |e| MediaError::Disk(format!("cannot write {}: {e}", dst.display()));
     std::fs::OpenOptions::new()
@@ -196,6 +205,7 @@ fn keep_trim(temp: &Path, dst: &Path, cancel: &AtomicBool) -> Result<(), MediaEr
         .open(temp)
         .and_then(|f| f.sync_all())
         .map_err(disk)?;
+    after_sync();
     check_cancel(cancel)?;
     std::fs::rename(temp, dst).map_err(disk)
 }
@@ -1947,6 +1957,15 @@ mod tests {
 
         let cancel = AtomicBool::new(true);
         let result = keep_trim(&temp, &dst, &cancel);
+        assert!(matches!(result, Err(MediaError::Cancelled)));
+        assert!(temp.exists());
+        assert_eq!(std::fs::read(&dst)?, b"original");
+
+        cancel.store(false, Ordering::Relaxed);
+        let result = keep_trim_with(&temp, &dst, &cancel, || {
+            cancel.store(true, Ordering::Relaxed)
+        });
+        assert!(cancel.load(Ordering::Relaxed));
         let old = std::fs::read(&dst)?;
         let available = temp.exists();
         if available {
