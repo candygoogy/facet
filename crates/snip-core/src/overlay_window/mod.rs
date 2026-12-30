@@ -70,8 +70,7 @@ use crate::frame_pacing::{DragFrames, FadeFrames, HighlightTiming};
 use crate::frame_trace::{self, FrameTrace, GuardLook};
 use crate::late_latch::{self, LatchTimer, Plan};
 use crate::markup::{
-    CaptionCopy, InkTrail, Markup, PointerKind, Route, StripStep, TipTarget, strip_step,
-    text_tools_for,
+    InkTrail, Markup, PointerKind, Route, StripStep, TipTarget, strip_step, text_tools_for,
 };
 use crate::picker::Picker;
 use crate::pointer_watch::{Look, PointerWatch};
@@ -11265,7 +11264,7 @@ impl State {
         if repaint || effect != Effect::None || changed {
             self.redraw();
         }
-        if let Some(CaptionCopy::Selected(text)) = caption {
+        if let Some(text) = caption {
             self.copy_in_place(&text, scan::Confirmation::Caption);
         }
     }

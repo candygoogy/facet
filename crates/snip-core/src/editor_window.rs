@@ -106,7 +106,7 @@ use crate::editor::{
     window_size, window_title, zoom_at_slider, zoom_slider_position,
 };
 use crate::frame_trace::{EditorTrace, EditorTraceKind, EditorTraceRow, EditorTrigger};
-use crate::markup::{CaptionCopy, InkTrail, Markup, PointerKind, Route, TipTarget, text_tools_for};
+use crate::markup::{InkTrail, Markup, PointerKind, Route, TipTarget, text_tools_for};
 use crate::picker::{BarKey, bar_again, bar_key, copy_format, show_colour};
 use crate::scan_state::{self, AfterScan, QuickRedact, ScanState, remove_redactions_at};
 use crate::text_actions::{
@@ -3102,17 +3102,8 @@ impl State {
         if self.copying_text.is_some() && !self.markup.scan_text_on() {
             self.dismiss_scan_feedback();
         }
-        match self.markup.take_caption_copy() {
-            Some(CaptionCopy::Selected(text)) => {
-                self.ask_text_copy(&text, CopyConfirmation::Caption);
-            }
-            Some(CaptionCopy::Cut) => {
-                self.picture_notice = None;
-                self.forget_text_reply();
-                self.cancel_pending_picture();
-                self.auto.copied_by_hand();
-            }
-            None => {}
+        if let Some(text) = self.markup.take_caption_copy() {
+            self.ask_text_copy(&text, CopyConfirmation::Caption);
         }
         self.sync_handle_scale();
         let pressed = self.markup.pressed() || self.crop_drag.is_some();
@@ -4265,6 +4256,9 @@ impl State {
             }
         }
         match feedback {
+            Some(CopyConfirmation::Caption) => {
+                self.markup.caption_copied();
+            }
             Some(CopyConfirmation::Words) if self.markup.scan_text_on() => {
                 self.show_toast(ToastKind::Done, QR_TEXT_COPIED.into());
             }
@@ -4286,7 +4280,7 @@ impl State {
     }
 
     /// The requested copy still goes ahead. Drop its reply when this
-    /// window closes or a manual picture or cut takes its place.
+    /// window closes or a manual picture takes its place.
     fn forget_text_reply(&mut self) {
         self.copying_text = None;
         self.text_feedback = None;
@@ -9738,13 +9732,9 @@ mod tests {
         true
     }
 
-    fn record_copy(text: &str) -> bool {
-        COPIED.with(|c| c.borrow_mut().push(text.to_owned()));
-        true
-    }
-
     fn record_text(text: &str, answer: crate::win_input::TextAnswer) {
-        answer(record_copy(text));
+        COPIED.with(|c| c.borrow_mut().push(text.to_owned()));
+        answer(true);
     }
 
     fn record_open(address: &str) -> bool {
@@ -11848,13 +11838,44 @@ mod tests {
     }
 
     #[test]
+    fn caption_cut_waits_for_success_and_drops_the_reply_on_close() {
+        thread_local! {
+            static REPLY: RefCell<Option<crate::win_input::TextAnswer>> = const { RefCell::new(None) };
+        }
+        for close in [false, true] {
+            let e = editor_with_text(pattern(300, 200));
+            e.state.borrow_mut().copy_text = |text, reply| {
+                assert_eq!(text, "hello");
+                REPLY.set(Some(reply));
+            };
+            click(&e, ControlId::AddText);
+            write_at(&e, over(&e, 120.0, 100.0), "hello");
+            for key in *b"AX" {
+                press_with(&e, VIRTUAL_KEY(key.into()), &[VK_CONTROL], false, false);
+            }
+            let mut s = e.state.borrow_mut();
+            assert!(s.markup.label_modified());
+            let reply = REPLY.take().unwrap();
+            if close {
+                s.close_now();
+                assert!(s.copying_text.is_none());
+                reply(true);
+                assert!(!s.answers.pending.load(Ordering::Acquire));
+            } else {
+                reply(true);
+                s.read_answers(false);
+                assert!(!s.markup.label_modified());
+            }
+        }
+    }
+
+    #[test]
     fn annotation_copy_supersedes_older_picture_work_only_on_success() {
         for readback in [false, true] {
             let e = held_auto_copying();
             let point = over(&e, 120.0, 100.0);
             {
                 let mut s = e.state.borrow_mut();
-                s.markup.copy_caption = |_| false;
                 s.copy_text = |_, reply| reply(false);
                 redact_step(&mut s, redaction(20.0));
             }
@@ -11878,7 +11899,6 @@ mod tests {
                     // Not ready before the text is copied: it would rightly go out first.
                     s.hold_read_back = true;
                 }
-                s.markup.copy_caption = record_copy;
                 s.copy_text = record_text;
                 s.auto.note(Effect::Changed);
             }

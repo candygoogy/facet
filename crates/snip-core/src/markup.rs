@@ -243,14 +243,6 @@ impl Press {
     }
 }
 
-/// The selection to hand to the clipboard owner, or a Cut the editor
-/// has already copied and must keep ahead of pending picture copies.
-#[derive(Debug, Clone)]
-pub(crate) enum CaptionCopy {
-    Selected(String),
-    Cut,
-}
-
 /// Quick markup's state for one overlay session.
 #[derive(Debug, Clone)]
 pub struct Markup {
@@ -264,8 +256,8 @@ pub struct Markup {
     caption_fade: Option<Box<annotation::FrameFade>>,
     text_click: Option<annotation::Click>,
     menu_space: bool,
-    pub(crate) copy_caption: fn(&str) -> bool,
-    caption_copy: Option<CaptionCopy>,
+    read_clipboard_text: fn() -> Option<String>,
+    caption_copy: Option<String>,
     /// The caption strip stays painted behind its menu. Only the top
     /// flyout receives input until the menu is dismissed.
     pinned_format: Option<Box<Flyout>>,
@@ -430,7 +422,7 @@ impl Markup {
             caption_fade: None,
             text_click: None,
             menu_space: false,
-            copy_caption: |text| crate::win_input::copy_text_now("annotation", text),
+            read_clipboard_text: snip_output::clipboard::read_text,
             caption_copy: None,
             pinned_format: None,
             format: Default::default(),
@@ -2190,7 +2182,6 @@ mod tests {
         for kind in [PointerKind::Down, PointerKind::Up] {
             m.route_pointer(&sel, at(350, 350), kind, NO);
         }
-        m.copy_caption = |_| panic!("a Quick caption must not wait for the clipboard");
         for unit in "one".encode_utf16() {
             m.label_char(unit);
         }
@@ -2207,10 +2198,7 @@ mod tests {
         let mut m = quick_caption();
         for key in *b"CX" {
             m.label_key(key.into(), true, false, false);
-            assert!(matches!(
-                m.take_caption_copy(),
-                Some(CaptionCopy::Selected(text)) if text == "one\r\n私🌱"
-            ));
+            assert_eq!(m.take_caption_copy().as_deref(), Some("one\r\n私🌱"));
             assert!(m.take_caption_copy().is_none());
             assert_eq!(draft(&m).text, "one\n私🌱");
             assert_eq!(draft(&m).selection, Some(0));
@@ -2221,10 +2209,7 @@ mod tests {
     fn a_quick_caption_cut_applies_only_to_the_unchanged_selection() {
         let cut = |m: &mut Markup| {
             m.label_key(b'X'.into(), true, false, false);
-            assert!(matches!(
-                m.take_caption_copy(),
-                Some(CaptionCopy::Selected(_))
-            ));
+            assert!(m.take_caption_copy().is_some());
         };
         let mut m = quick_caption();
         cut(&mut m);
@@ -2253,8 +2238,7 @@ mod tests {
         assert_eq!(draft(&m).text, "z");
     }
 
-    #[test]
-    fn editor_caption_copy_never_waits_and_a_failed_cut_keeps_the_selection() {
+    fn editor_caption() -> Markup {
         let mut m = Markup::for_editor(MONITOR, default_style(), 100, MONITOR.right);
         m.choose_tool(Tool::Text);
         let point = at(180, 260);
@@ -2268,29 +2252,79 @@ mod tests {
             m.label_char(unit);
         }
         m.label_key(0x41, true, false, false);
-        m.copy_caption = |text| {
-            assert_eq!(text, "one\r\n私🌱");
-            false
-        };
-        m.label_key(0x58, true, false, false);
-        assert_eq!(draft(&m).text, "one\n私🌱");
-        assert_eq!(draft(&m).selection, Some(0));
+        m
+    }
 
-        assert!(m.take_caption_copy().is_none());
-        m.copy_caption = |_| panic!("Copy must not wait on the clipboard");
-        m.label_key(0x43, true, false, false);
-        assert_eq!(draft(&m).text, "one\n私🌱");
-        assert!(matches!(
-            m.take_caption_copy(),
-            Some(CaptionCopy::Selected(text)) if text == "one\r\n私🌱"
-        ));
-        assert!(m.take_caption_copy().is_none());
+    #[test]
+    fn editor_caption_paste_replaces_the_selection_and_undo_restores_it() {
+        let mut m = editor_caption();
+        let selected = draft(&m);
+        m.read_clipboard_text = || Some("first\r\nsecond\r🌱".into());
+        m.label_key(b'V'.into(), true, false, false);
+        assert_eq!(draft(&m).text, "first\nsecond\n🌱");
+        m.label_key(b'Z'.into(), true, false, false);
+        assert_eq!(draft(&m), selected);
+    }
 
-        m.copy_caption = |_| true;
-        m.label_key(0x58, true, false, false);
-        assert!(matches!(m.take_caption_copy(), Some(CaptionCopy::Cut)));
-        m.label_key(0x5a, true, false, false);
-        assert_eq!(draft(&m).text, "one\n私🌱");
+    #[test]
+    fn editor_caption_copy_and_cut_return_before_the_clipboard_answers() {
+        use crate::win_input::PendingText;
+
+        for (key, ok) in [(b'C', true), (b'X', false), (b'X', true)] {
+            let mut m = editor_caption();
+            let selected = draft(&m);
+            assert_eq!(
+                m.label_key(key.into(), true, false, false),
+                Some(Effect::None)
+            );
+            let Some(text) = m.take_caption_copy() else {
+                panic!("{} did not queue the selection", char::from(key));
+            };
+            assert!(m.take_caption_copy().is_none());
+            let mut answer = None;
+            let mut pending = Some(PendingText::ask(
+                |text, reply| {
+                    assert_eq!(text, "one\r\n私🌱");
+                    answer = Some(reply);
+                },
+                &text,
+                (),
+                None,
+            ));
+            assert!(PendingText::take(&mut pending).is_none());
+            assert_eq!(draft(&m), selected);
+            answer.unwrap()(ok);
+            if PendingText::take(&mut pending).is_some() {
+                m.caption_copied();
+            }
+            if key == b'X' && ok {
+                assert!(draft(&m).text.is_empty());
+                m.label_key(b'Z'.into(), true, false, false);
+            }
+            assert_eq!(draft(&m), selected);
+        }
+    }
+
+    #[test]
+    fn editor_caption_menu_cut_cannot_remove_later_typing_or_a_finished_caption() {
+        for finish in [false, true] {
+            let mut m = editor_caption();
+            assert!(m.caption_menu_by_key(snip_render::ViewTransform::IDENTITY, &layout(), None));
+            m.caption_command(snip_render::CaptionCommand::Cut);
+            assert!(m.take_caption_copy().is_some());
+            if finish {
+                m.finish_label(true);
+                assert_eq!(m.caption_copied(), Effect::None);
+                assert!(
+                    matches!(m.doc.objects().next(), Some((_, Object::Text(t))) if t.text == "one\n私🌱")
+                );
+            } else {
+                m.label_char(b'z'.into());
+                m.label_key(b'A'.into(), true, false, false);
+                assert_eq!(m.caption_copied(), Effect::None);
+                assert_eq!(draft(&m).text, "z");
+            }
+        }
     }
 
     #[test]
