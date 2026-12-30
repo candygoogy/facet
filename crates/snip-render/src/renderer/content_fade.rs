@@ -12,8 +12,7 @@ use windows::Win32::Graphics::DirectComposition::{
 use windows::core::Interface;
 
 use super::{Target, is_loss, set_opacity, win};
-use crate::easing::CubicCurve;
-use crate::pin_chrome::decelerate_curve;
+use crate::easing::{CubicCurve, linear_curve};
 use crate::pin_layer::compositor_animation;
 
 /// The opacity played on a window's root visual: where it was sent and when, so a change
@@ -38,7 +37,7 @@ impl ContentFade {
 
 impl Target {
     /// Takes the opacity of all this window shows (its swap chain and what is over it) to
-    /// `to` from `now`, on the compositor: from where it is on Fluent's decelerate curve
+    /// `to` from `now`, on the compositor: evenly from where it is
     /// over `ms`, or at once with `ms` 0. It commits; nothing is painted or presented, and
     /// a paint after it keeps the opacity. Each part is multiplied by it as it is composed,
     /// which is a group's opacity only where they do not overlap: for a window whose
@@ -71,7 +70,7 @@ impl Target {
                 })
             }
         };
-        if fade.target == to {
+        if fade.target == to && (ms != 0 || fade.curve.is_none()) {
             return Ok(true);
         }
         let from = fade.at(now);
@@ -79,7 +78,7 @@ impl Target {
             fade.curve = None;
             set_opacity(&c.visual, &fade.effect, to)
         } else {
-            let curve = decelerate_curve(ms as f64 / 1000.0).lerp(from, to);
+            let curve = linear_curve(ms as f64 / 1000.0).lerp(from, to);
             let played = compositor_animation(&c.device, &curve).and_then(|a| {
                 // SAFETY: plain calls on live objects of one device; the animation is copied.
                 unsafe {

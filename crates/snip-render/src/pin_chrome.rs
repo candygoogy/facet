@@ -879,6 +879,13 @@ enum Ease {
     Linear,
 }
 
+/// The close button and ring follow the pointer together, in both directions.
+const HOVER_FADE: (u64, Ease) = (motion::FASTER_MS, Ease::In);
+
+fn button_fade_ms(pressed: bool) -> u64 {
+    if pressed { 0 } else { HOVER_FADE.0 }
+}
+
 /// One opacity the compositor plays: where it was sent and when, so a fade turned back
 /// halfway starts from where it is.
 struct Fade {
@@ -947,7 +954,7 @@ impl Fade {
         if self.target.get() == to && (self.curve.borrow().is_none() || (from - to).abs() < 1e-3) {
             return Ok(());
         }
-        if !animate || (from - to).abs() < 1e-3 {
+        if !animate || ms == 0 || (from - to).abs() < 1e-3 {
             return self.set_now(to);
         }
         let seconds = ms as f64 / 1000.0 * f64::from((to - from).abs());
@@ -1684,17 +1691,14 @@ impl PinChrome {
     pub fn show(&self, lit: bool, button: bool) -> Result<(), WinError> {
         let look = self.look.get();
         let fade = |f: &Fade, on: bool| {
-            if on {
-                f.to(&self.device, 1.0, motion::FASTER_MS, Ease::In, look.animate)
-            } else {
-                f.to(
-                    &self.device,
-                    0.0,
-                    motion::FAST_MS,
-                    Ease::Linear,
-                    look.animate,
-                )
-            }
+            let (ms, ease) = HOVER_FADE;
+            f.to(
+                &self.device,
+                if on { 1.0 } else { 0.0 },
+                ms,
+                ease,
+                look.animate,
+            )
         };
         fade(&self.glow_fade, lit && !look.high_contrast)?;
         if self.hovered.replace(button) != button {
@@ -1904,7 +1908,7 @@ impl PinChrome {
         usize::from(small) + 2 * usize::from(self.through.get())
     }
 
-    /// The close button is under the pointer (`hot`) and held (`pressed`): its looks blend
+    /// The close button presses at once. Its hover and release blend
     /// over [`motion::FASTER_MS`]. While the button leaves or is gone they stay as they are
     /// and fade with it ([`PinChrome::show`]).
     pub fn button_state(&self, hot: bool, pressed: bool) -> Result<(), WinError> {
@@ -1912,18 +1916,22 @@ impl PinChrome {
             return Ok(());
         }
         let animate = self.look.get().animate;
+        // A fast click can beat the button's own entrance.
+        if pressed && self.button.now() < 1.0 {
+            self.button.set_now(1.0)?;
+        }
         let target = |on: bool| if on { 1.0 } else { 0.0 };
         self.hot.to(
             &self.device,
             target(hot && !pressed),
-            motion::FASTER_MS,
+            button_fade_ms(pressed),
             Ease::In,
             animate,
         )?;
         self.pressed.to(
             &self.device,
             target(pressed),
-            motion::FASTER_MS,
+            button_fade_ms(pressed),
             Ease::In,
             animate,
         )
@@ -1964,7 +1972,7 @@ impl PinChrome {
     /// A capture's overlay comes over the pin (`covered`): the whole chrome, which the
     /// overlay's frozen picture leaves out, fades out over [`motion::FAST_MS`] evenly,
     /// as when the pin closes; or the overlay goes: it fades back in over the
-    /// same on decelerate. From where it is, should it turn halfway; at once with
+    /// same time evenly. From where it is, should it turn halfway; at once with
     /// animations off. Shown from the next commit. Back in whole, the chrome lets go of the
     /// fade ([`PinChrome::settle_cover`]): how long the fade back in has left before then.
     pub fn cover(&self, covered: bool) -> Result<Option<Duration>, WinError> {
@@ -1978,7 +1986,7 @@ impl PinChrome {
                     .to(&self.device, 0.0, motion::FAST_MS, Ease::Linear, animate)
                     .map(|()| None);
             }
-            fade.to(&self.device, 1.0, motion::FAST_MS, Ease::In, animate)?;
+            fade.to(&self.device, 1.0, motion::FAST_MS, Ease::Linear, animate)?;
         }
         self.settle_cover()
     }
@@ -2526,6 +2534,13 @@ impl PinChrome {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn motion_pass_close_press_is_immediate_and_hover_is_symmetric() {
+        assert_eq!(button_fade_ms(true), 0);
+        assert_eq!(button_fade_ms(false), motion::FASTER_MS);
+        assert_eq!(HOVER_FADE, (motion::FASTER_MS, Ease::In));
+    }
 
     /// A click-through turn never lands the badge again from 1.35 times its size: at rest
     /// it stays (no bounce, no fade from nothing); still landing, it goes on from what

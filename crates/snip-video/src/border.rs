@@ -191,8 +191,8 @@ impl Border {
     /// One frame at `now`, in the accent `accent` (`[b, g, r, a]`).
     pub fn frame(&mut self, now: Instant, accent: [u8; 4]) -> Result<(), WinError> {
         if self.played != Some(self.paused) {
-            // Half or full, from where it is: the whole way (half to full) over 250 ms on
-            // decelerate, a part of it in its share; at once at the countdown's start and
+            // Half or full, from where it is: the whole way (half to full) evenly
+            // over 167 ms, a part of it in its share; at once at the countdown's start and
             // with "Animation effects" off.
             let to = border_opacity(self.paused, None, false);
             let from = self.layer.content_opacity(now);

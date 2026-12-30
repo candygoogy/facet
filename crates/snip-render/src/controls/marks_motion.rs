@@ -860,6 +860,27 @@ impl SelectionAnimations {
         }
     }
 
+    /// Finish at the current selection. Turning effects back on must keep a lit
+    /// zone in place until the pointer chooses another.
+    pub fn set_enabled(&mut self, on: bool, now: Instant) {
+        if self.enabled == on {
+            return;
+        }
+        self.enabled = on;
+        if !on {
+            self.line = None;
+            self.light_run = None;
+            self.commit = None;
+            self.label_in = None;
+            self.ghost = None;
+            self.closed = None;
+            self.drawn.set(None);
+            self.landed.set(None);
+        } else if let Truth::Hover(rect) = self.truth {
+            self.fly_line(rect, now, false, None);
+        }
+    }
+
     /// With `on` (the default), a highlight that comes back while the last one still fades
     /// where it went takes that one on: its line flies on to the window from where it is,
     /// at the opacity it has, and the light with it. Off, it comes in as from nothing, in
@@ -1852,6 +1873,21 @@ mod tests {
     #[track_caller]
     fn zone(a: &SelectionAnimations, now: Instant) -> ZoneLineView {
         a.zone_line(now).expect("a zone line")
+    }
+
+    #[test]
+    fn effects_change_settles_the_zone_without_replaying() {
+        let now = Instant::now();
+        let mut marks = SelectionAnimations::new(true);
+        marks.show(Truth::Hover(LEFT), 100, now);
+        marks.show(Truth::Hover(RIGHT), 100, now);
+        assert!(marks.running(now));
+        marks.set_enabled(false, now);
+        assert_eq!(zone(&marks, now).rect, RIGHT);
+        assert!(!marks.running(now));
+        marks.set_enabled(true, now);
+        assert_eq!(zone(&marks, now).rect, RIGHT);
+        assert!(!marks.running(now));
     }
 
     #[test]

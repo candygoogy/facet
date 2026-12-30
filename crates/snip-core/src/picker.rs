@@ -93,15 +93,79 @@ pub(crate) struct Picker {
     /// Opened from the capture bar's More tools: Back (and Esc) return to it. Opened by its
     /// own key there is no capture bar to return to: no Back, and Esc closes the overlay.
     pub(crate) can_return: bool,
-    /// The magnifier's first appearance: opened by its key it fades in ([`LOUPE`]); from
-    /// More tools it rides the dim's fade and shows at once.
-    entrance: Presence,
+    /// Fade only on crossing between the bar and the picture, never on a move.
+    fade: MagnifierFade,
     /// One compositor refresh of the bar's monitor: used as a one-refresh head start for
     /// the key-opened magnifier's fade-in so the frame its pixels arrive already paints it.
     frame_period: Duration,
     /// Timestamp recorded when the magnifier first appeared (for deterministic tests).
     #[cfg(test)]
     magnifier_first_at: Option<Instant>,
+}
+
+/// Only the last 11 by 11 cells stay for the exit. Hit testing and sampling use
+/// the live cells alone. The editor and capture screen share this transition.
+pub(crate) struct MagnifierFade {
+    presence: Presence,
+    leaving: Option<(Magnifier, Bitmap)>,
+}
+
+impl MagnifierFade {
+    pub(crate) fn new(animations: bool) -> Self {
+        Self {
+            presence: Presence::new(LOUPE, animations),
+            leaving: None,
+        }
+    }
+
+    pub(crate) fn set_enabled(&mut self, on: bool) {
+        self.presence.set_enabled(on);
+        if !on {
+            self.leaving = None;
+        }
+    }
+
+    pub(crate) fn enter(&mut self, now: Instant, lead: Duration) {
+        // Give the first pixels a head start, but never backdate a reversal.
+        let since = if self.presence.running(now) {
+            now
+        } else {
+            now.checked_sub(lead).unwrap_or(now)
+        };
+        self.leaving = None;
+        self.presence.set(true, since);
+    }
+
+    pub(crate) fn leave(&mut self, image: (Magnifier, Bitmap), now: Instant) {
+        self.presence.set(false, now);
+        self.leaving = self.running(now).then_some(image);
+    }
+
+    pub(crate) fn running(&self, now: Instant) -> bool {
+        self.presence.running(now)
+    }
+
+    pub(crate) fn view<'a>(
+        &'a self,
+        live: Option<&'a (Magnifier, Bitmap)>,
+        now: Instant,
+    ) -> Option<MagnifierView<'a>> {
+        let (m, cells) = live.or(self.leaving.as_ref())?;
+        let opacity = match self.presence.at(now) {
+            Some(pose) => pose.opacity,
+            None if live.is_some() => 1.0,
+            None => return None,
+        };
+        if cells.size.w != snip_render::MAGNIFIER_CELLS {
+            return None;
+        }
+        Some(MagnifierView {
+            magnifier: *m,
+            cells: Cells::Pixels(cells),
+            readout: Readout::Colour,
+            opacity,
+        })
+    }
 }
 
 impl Picker {
@@ -141,11 +205,25 @@ impl Picker {
             around: None,
             at: None,
             can_return: true,
-            entrance: Presence::shown_at_once(LOUPE, false),
+            fade: MagnifierFade::new(false),
             frame_period: Duration::ZERO,
             #[cfg(test)]
             magnifier_first_at: None,
         }
+    }
+
+    /// A picker opened in place may be returning before its last fade finished.
+    pub(crate) fn resume(
+        &mut self,
+        on: bool,
+        period: Duration,
+        leaving: Option<Box<MagnifierFade>>,
+    ) {
+        if let Some(fade) = leaving {
+            self.fade = *fade;
+        }
+        self.fade.set_enabled(on);
+        self.frame_period = period;
     }
 
     /// Opens the picker by its own key, with the overlay over `frozen` just frozen: no Back
@@ -175,7 +253,7 @@ impl Picker {
             around,
             at,
             can_return: false,
-            entrance: Presence::new(LOUPE, animations),
+            fade: MagnifierFade::new(animations),
             frame_period,
             ..Picker::with(layout, capture_bar, blank, format, Pixels::Later)
         };
@@ -355,15 +433,17 @@ impl Picker {
             });
             let changed = next != self.shown;
             if self.shown.is_none() && next.is_some() {
-                // Its first appearance only: set again while shown, it stays as it is.
-                // Start one refresh earlier so the frame its pixels arrive already paints it.
                 let now = Instant::now();
-                let since = now.checked_sub(self.frame_period).unwrap_or(now);
-                self.entrance.set(true, since);
+                self.fade.enter(now, self.frame_period);
                 #[cfg(test)]
                 {
                     self.magnifier_first_at = Some(now);
                 }
+            }
+            if next.is_none()
+                && let Some(old) = self.shown.take()
+            {
+                self.fade.leave(old, Instant::now());
             }
             self.shown = next;
             changed
@@ -401,19 +481,27 @@ impl Picker {
 
     /// The magnifier as the overlay paints it at `now`, while it shows.
     pub(crate) fn view(&self, now: Instant) -> Option<MagnifierView<'_>> {
-        let opacity = self.entrance.at(now).map_or(1.0, |a| a.opacity);
-        self.shown.as_ref().map(|(m, cells)| MagnifierView {
-            magnifier: *m,
-            cells: Cells::Pixels(cells),
-            readout: Readout::Colour,
-            opacity,
-        })
+        self.fade.view(self.shown.as_ref(), now)
     }
 
-    /// Whether the magnifier still fades in at `now`, or its pixels are on their way: it
+    pub(crate) fn set_enabled(&mut self, on: bool) {
+        self.fade.set_enabled(on);
+    }
+
+    /// Back to the capture bar. Keep only the fading cells, never the desktop.
+    pub(crate) fn take_fade(&mut self, now: Instant) -> Option<Box<MagnifierFade>> {
+        if let Some(old) = self.shown.take() {
+            self.fade.leave(old, now);
+        }
+        self.fade
+            .running(now)
+            .then(|| Box::new(std::mem::replace(&mut self.fade, MagnifierFade::new(false))))
+    }
+
+    /// Whether the magnifier still fades at `now`, or its pixels are on their way: it
     /// needs a frame at every refresh.
     pub(crate) fn magnifier_moving(&self, now: Instant) -> bool {
-        (self.shown.is_some() && self.entrance.running(now))
+        self.fade.running(now)
             || matches!(self.around, Some((_, Around::Reading { .. })))
             || self.waits_for_desktop()
     }
@@ -744,6 +832,48 @@ mod tests {
             Picker::with(&layout, bar, blank, format, Pixels::Ready(desktop)),
             layout,
         )
+    }
+
+    #[test]
+    fn magnifier_turns_from_live_opacity_and_stops_with_effects_off() {
+        let (mut picker, layout) = ready();
+        let lead = Duration::from_secs_f64(1.0 / 60.0);
+        picker.resume(true, lead, None);
+        let point = Some(Point { x: 60, y: 30 });
+        picker.follow(point, &layout, None);
+        let start = picker.magnifier_first_at().unwrap();
+        let first = picker.view(start).unwrap().opacity;
+        assert_eq!(
+            first,
+            lead.as_secs_f32() / snip_render::MOVING_FADE.as_secs_f32()
+        );
+        let leaving = start + snip_render::MOVING_FADE;
+        let fade = picker.take_fade(leaving).unwrap();
+        let halfway = leaving + snip_render::CLOSE / 2;
+        assert_eq!(fade.view(None, halfway).unwrap().opacity, 0.5);
+        picker.resume(true, lead, Some(fade));
+        picker.fade.enter(halfway, lead);
+        assert_eq!(picker.fade.presence.at(halfway).unwrap().opacity, 0.5);
+        picker.fade.set_enabled(false);
+        assert!(!picker.fade.running(halfway));
+        assert!(picker.fade.view(None, halfway).is_none());
+    }
+
+    #[test]
+    fn motion_pass_picker_leaves_a_paint_only_image_over_the_bar() {
+        let (mut picker, layout) = ready();
+        picker.fade.set_enabled(true);
+        let at = Point { x: 60, y: 30 };
+        picker.follow(Some(at), &layout, None);
+        picker.fade.presence = Presence::shown_at_once(LOUPE, true);
+        let start = Instant::now();
+        assert!(picker.follow(None, &layout, None));
+        let end = Instant::now() + snip_render::CLOSE;
+        assert!(picker.shown.is_none());
+        assert!(picker.magnifier_moving(start));
+        assert_eq!(picker.view(start).unwrap().opacity, 1.0);
+        assert!(picker.view(end).is_none());
+        assert!(!picker.magnifier_moving(end));
     }
 
     #[test]

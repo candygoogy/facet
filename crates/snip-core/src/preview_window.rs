@@ -65,7 +65,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, Tr
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, EVENT_OBJECT_NAMECHANGE, GWLP_USERDATA, GetWindowLongPtrW, KillTimer, SetTimer,
     SetWindowLongPtrW, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY,
-    WM_PAINT, WM_TIMER,
+    WM_PAINT, WM_SETTINGCHANGE, WM_TIMER,
 };
 use windows::core::{PCWSTR, w};
 
@@ -1245,6 +1245,10 @@ fn handle(
     }
     let handled = Some(LRESULT(0));
     match msg {
+        WM_SETTINGCHANGE => {
+            set_motion(&mut inner, animations_enabled());
+            (None, None)
+        }
         WM_TIMER if shared.stay_timer.matches(wp.0) => {
             shared.stay_timer.cancel(hwnd);
             if inner.hovered || inner.phase != Phase::Shown {
@@ -1434,6 +1438,22 @@ fn hide_tip(inner: &mut Inner, hwnd: HWND, timer: &CardTimer) {
     }
 }
 
+fn set_motion(inner: &mut Inner, on: bool) {
+    if inner.animate == on {
+        return;
+    }
+    inner.animate = on;
+    inner.tip.motion.set_enabled(on);
+    if !on {
+        inner.picture_since = None;
+        inner.tip.moving = false;
+        inner.looks = PreviewLooks::default();
+        inner.looks_moving = false;
+        sync_looks(inner);
+        inner.stale = true;
+    }
+}
+
 /// The buttons' looks follow the pointer's hover and press: a change starts their blend.
 fn sync_looks(inner: &mut Inner) {
     let now = Instant::now();
@@ -1489,7 +1509,10 @@ fn advance_blend(inner: &mut Inner, now: Instant) {
     // arrive after the fade; repainted at each frame and once at the end.
     let picture_ready = inner.coming.is_none() && inner.arrived.is_none();
     if let Some(r) = inner.replacing.as_mut() {
-        if picture_ready && r.since.is_none() {
+        if picture_ready && !inner.animate {
+            // Keep the old card until the first successful paint of its replacement.
+            r.since = Some(now.checked_sub(PREVIEW_BLEND).unwrap_or(now));
+        } else if picture_ready && r.since.is_none() {
             r.since = Some(now);
         }
         inner.stale |= r.since.is_some();
@@ -1926,6 +1949,21 @@ mod tests {
             done: Cell::new(false),
         });
         (shared, got)
+    }
+
+    #[test]
+    fn motion_pass_card_settles_without_replaying_the_picture_or_hover() {
+        let (shared, _) = card_state(true, SHARE_RECT, HWND::default(), None);
+        let mut inner = shared.inner.borrow_mut();
+        inner.looks_moving = true;
+        inner.tip.moving = true;
+        inner.picture_since = Some(Instant::now());
+        set_motion(&mut inner, false);
+        assert!(inner.stale && !inner.animate);
+        assert!(!inner.looks_moving && !inner.tip.moving && inner.picture_since.is_none());
+        inner.stale = false;
+        set_motion(&mut inner, true);
+        assert!(inner.animate && !inner.stale);
     }
 
     const SHARE_RECT: Rect = Rect {

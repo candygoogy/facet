@@ -3,6 +3,16 @@
 use super::*;
 
 #[test]
+fn motion_pass_picker_dim_tracks_the_compositor_linearly() {
+    let since = Instant::now();
+    for (from, to) in [(0.75, 0.0), (0.25, 1.0)] {
+        let dim = PickerDim { from, to, since };
+        assert_eq!(dim.at(since + PICKER_DIM_TIME / 2), (from + to) / 2.0);
+        assert_eq!(dim.at(since + PICKER_DIM_TIME), to);
+    }
+}
+
+#[test]
 fn a_colour_pick_waits_only_for_its_own_display() {
     let (layout, mut frozen) = pending_displays();
     let bar = snip_render::color_picker_bar(&layout.monitors()[0], [0; 4], ColorFormat::Hex, false);

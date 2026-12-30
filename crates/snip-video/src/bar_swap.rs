@@ -7,8 +7,8 @@
 //! where the shown one's is, shown transparent directly under it and painted
 //! ([`Step::Prepare`]); on the next frame it turns opaque ([`Step::Reveal`]); on the one
 //! after, the old window turns click-through, hands the keyboard focus on
-//! ([`Step::Hand`]) and fades out on top of the new one over [`FAST_MS`] on
-//! [`decelerate`] ([`Step::Fade`]), then hides ([`Step::Hide`]) and is the next spare.
+//! ([`Step::Hand`]) and fades out on top of the new one evenly over [`FAST_MS`]
+//! ([`Step::Fade`]), then hides ([`Step::Hide`]) and is the next spare.
 //! Their right parts, Stop included, are the same pixels, so only the front slot changes
 //! under the fade. With Windows' "Animation effects" off the old window hides at once on
 //! the hand-over. At the Start the first window shows the Start bar, still, and the same
@@ -19,7 +19,6 @@
 use std::time::Instant;
 
 use snip_geometry::design::motion::FAST_MS;
-use snip_render::decelerate;
 
 /// One thing to do to the bar's windows, by their index (0 or 1).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -149,7 +148,7 @@ impl Swap {
                 } else {
                     vec![Step::Fade {
                         old,
-                        opacity: 1.0 - decelerate(t),
+                        opacity: 1.0 - t,
                     }]
                 }
             }
@@ -182,7 +181,7 @@ mod tests {
 
     /// A change of width: the spare is prepared under the front and becomes the front; it
     /// is revealed on the next frame, then the old one is handed over (click-through, the
-    /// focus moved) and fades out over 167 ms on decelerate, then hides. The next change
+    /// focus moved) and fades out evenly over 167 ms, then hides. The next change
     /// uses the old window as its spare.
     #[test]
     fn the_spare_is_prepared_under_then_the_old_window_fades_and_the_roles_swap() {
@@ -212,9 +211,14 @@ mod tests {
             assert!(opacity < last && opacity > 0.0, "{opacity} at {at} ms");
             last = opacity;
         }
-        // Decelerate: most of the fade is done by half its time.
-        let steps = s.frame(t0 + ms(4 + 83), true);
-        assert!(matches!(steps[..], [Step::Fade { opacity, .. }] if opacity < 0.2));
+        let steps = s.frame(t0 + ms(4) + ms(FAST_MS) / 2, true);
+        assert_eq!(
+            steps,
+            [Step::Fade {
+                old: 0,
+                opacity: 0.5
+            }]
+        );
         assert!(!s.still());
         assert_eq!(s.frame(t0 + ms(4 + 167), true), [Step::Hide { old: 0 }]);
         assert!(s.still());

@@ -70,7 +70,7 @@ pub fn flyout_opening(elapsed: Duration, enabled: bool) -> Option<f32> {
 /// data, which WinUI's `PopupThemeTransition` plays): a translate over 367 ms on
 /// `cubic-bezier(0.1, 0.9, 0.2, 1)` ([`popup_slide`]). A bar's slide lands sooner, aimed past
 /// its place ([`BAR`]).
-pub const TOOLBAR_SLIDE: Duration = Duration::from_millis(367);
+pub const TOOLBAR_SLIDE: Duration = Duration::from_millis(table::POPUP_MS);
 /// How long a bar takes to fade in, linear: the popup entrance's opacity step, 83 ms.
 /// Windows starts it 83 ms in; snip starts it at once, so the bar shows from its first
 /// frame (speed first).
@@ -97,7 +97,8 @@ pub(crate) fn landed_left(t: f32, way: f32) -> f32 {
 
 /// Windows' popup entrance curve, `cubic-bezier(0.1, 0.9, 0.2, 1)`.
 pub(crate) fn popup_slide(t: f32) -> f32 {
-    cubic_bezier(0.1, 0.9, 0.2, 1.0, t)
+    let [x1, y1, x2, y2] = table::POPUP;
+    cubic_bezier(x1, y1, x2, y2, t)
 }
 
 fn linear(t: f32) -> f32 {
@@ -179,7 +180,7 @@ pub const MENU: Category = Category {
 };
 
 /// How far past its place a flyout's opening slide aims, in DIPs: half its slide.
-const FLYOUT_LAND_DIP: f32 = 4.0;
+const FLYOUT_LAND_DIP: f32 = table::FLYOUT_LAND_DIP;
 
 /// A flyout (tools, colours, "…", the text menu, the clip window's volume flyout and GIF
 /// panel): fades in over 83 ms, linear, and slides from its button's side over [`FLYOUT_OPEN`], its slide
@@ -984,7 +985,7 @@ impl Dips {
 
 /// How long the standing mark-up toolbar takes to morph into the counting record bar during
 /// combined capture mode's recording hand-off, on [`glide`].
-pub const RECORD_MORPH_MS: u64 = 220;
+pub const RECORD_MORPH_MS: u64 = table::RECORD_MORPH_MS;
 
 /// How far that morph is `elapsed_ms` after it began, on [`glide`]: 1.0 once there.
 pub fn record_morph_share(elapsed_ms: f32) -> f32 {
@@ -993,7 +994,7 @@ pub fn record_morph_share(elapsed_ms: f32) -> f32 {
 
 /// How long the selection outline, brackets and pills take to fade out into the arriving
 /// accent recording border during a recording hand-off.
-pub const MARKS_EXIT_MS: u64 = 167;
+pub const MARKS_EXIT_MS: u64 = table::FAST_MS;
 
 /// The standing mark-up toolbar morphing into the counting record bar during combined capture
 /// mode's recording hand-off.

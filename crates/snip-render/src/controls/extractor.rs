@@ -9,18 +9,19 @@
 
 use std::time::{Duration, Instant};
 
+use snip_geometry::design::motion as table;
 use snip_geometry::{Rect, RectF, dip_to_px};
 
 use crate::painter::Painter;
 
 /// How fast the glow's colours turn, clockwise, in degrees per millisecond: one turn in
 /// 1.56 s.
-pub const GLOW_TURN_DEG_PER_MS: f32 = 0.231;
+pub const GLOW_TURN_DEG_PER_MS: f32 = table::GLOW_TURN_DEG_PER_MS;
 /// How long the glow takes to fade out over the words found.
-pub const GLOW_FADE: Duration = Duration::from_millis(150);
+pub const GLOW_FADE: Duration = Duration::from_millis(table::GLOW_FADE_MS);
 /// How long a Scan text scan reads before its glow shows (`FAST_MS`): a quick scan never
 /// shows it.
-pub const SCAN_GLOW_DELAY: Duration = Duration::from_millis(snip_geometry::design::motion::FAST_MS);
+pub const SCAN_GLOW_DELAY: Duration = Duration::from_millis(table::FAST_MS);
 /// The glow's width at its widest, in DIPs (10 px at 150 %): how far it reaches past the
 /// rectangle's edge.
 pub const GLOW_WIDEST_DIP: f32 = 10.0 / 1.5;
@@ -29,8 +30,8 @@ const GLOW_START_DIP: f32 = 8.0 / 1.5;
 const GLOW_SETTLED_DIP: f32 = 9.0 / 1.5;
 /// When the glow is widest, and when it has settled, after the release. Snipping Tool
 /// steps its width at about 21 Hz; here it eases between these.
-const GLOW_WIDEST_AT: Duration = Duration::from_millis(97);
-const GLOW_SETTLED_AT: Duration = Duration::from_millis(290);
+const GLOW_WIDEST_AT: Duration = Duration::from_millis(table::GLOW_WIDEST_MS);
+const GLOW_SETTLED_AT: Duration = Duration::from_millis(table::GLOW_SETTLED_MS);
 
 /// The gradient's stops, by angle clockwise from its pink, `[b, g, r, a]`: pink #F67090,
 /// violet #D060FF at 45 degrees either side, blue-violet #4E50EC opposite.

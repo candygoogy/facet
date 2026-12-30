@@ -462,6 +462,15 @@ impl LensMotion {
         }
     }
 
+    /// A live change of Animation effects finishes both the zoom and the entrance.
+    pub fn set_enabled(&mut self, on: bool) {
+        self.enabled = on;
+        self.presence.set_enabled(on);
+        if !on {
+            self.zoom_from = None;
+        }
+    }
+
     /// At `now`, the lens shows on the pixel `at` (it appears, or follows it exactly), or
     /// goes (`None`: it leaves from the last pixel).
     pub fn show(&mut self, at: Option<Point>, now: Instant) {
@@ -687,6 +696,20 @@ mod tests {
         assert_eq!(l.pixel, RectF::from(rect(996, 496, 1005, 505)));
         assert_eq!(l.label.top, 620.0 + 12.0);
         assert_eq!(l.label.bottom - l.label.top, 36.0);
+    }
+
+    #[test]
+    fn effects_change_settles_the_lens_without_replaying() {
+        let start = Instant::now();
+        let mut lens = LensMotion::new(LensZoom::X6, true);
+        lens.show(Some(Point::default()), start);
+        let now = start + Duration::from_millis(table::FASTER_MS) / 2;
+        assert!(lens.running(now));
+        lens.set_enabled(false);
+        assert!(!lens.running(now));
+        assert_eq!(lens.look(100, now).unwrap().opacity, 1.0);
+        lens.set_enabled(true);
+        assert!(!lens.running(now));
     }
 
     #[test]

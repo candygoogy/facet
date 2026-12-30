@@ -56,7 +56,7 @@ const RECORD_HANDOFF_MAX: Duration = Duration::from_millis(320);
 /// Milliseconds `facet-video.exe` waits before cross-fading its pre-warmed record bar into
 /// place during the 220 ms pill morph (~15 ms IPC + 195 ms delay = ~210 ms, landing right as
 /// the morph settles and finishing its 36 ms fade right as `end_hold` clears the overlay pill).
-const RECORD_BAR_REVEAL_DELAY_MS: u32 = 195;
+const RECORD_BAR_REVEAL_DELAY_MS: u32 = snip_geometry::design::motion::RECORD_REVEAL_MS;
 
 /// How the hand-back makes a fading window a pixel shorter, and the hide makes it whole
 /// again: the size only, nothing else changes.
@@ -1013,7 +1013,7 @@ impl State {
         self.settle_entrance(true);
     }
 
-    fn settle_entrance(&mut self, complete: bool) {
+    pub(super) fn settle_entrance(&mut self, complete: bool) {
         let Some(s) = self.session.as_mut() else {
             return;
         };

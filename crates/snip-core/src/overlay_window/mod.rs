@@ -939,9 +939,9 @@ struct Mods {
 const CLASS: PCWSTR = w!("snip-overlay");
 // The entrance and exit timings are Snipping Tool's, measured at 240 Hz on 2026-11-22.
 /// How long the dim takes to rise ([`snipping_dim`]).
-const DIM_TIME: Duration = Duration::from_millis(341);
+const DIM_TIME: Duration = Duration::from_millis(snip_geometry::design::motion::DIM_IN_MS);
 /// How long the dim takes to fade out when the overlay closes ([`snipping_dim`]).
-const EXIT_TIME: Duration = Duration::from_millis(350);
+const EXIT_TIME: Duration = Duration::from_millis(snip_geometry::design::motion::DIM_OUT_MS);
 /// How long the dim fades out when the colour picker opens, and back in when it closes.
 const PICKER_DIM_TIME: Duration = Duration::from_millis(snip_geometry::design::motion::FAST_MS);
 /// Compositor-frame slack after [`PICKER_DIM_TIME`] before clearing the colour picker's
@@ -2047,12 +2047,7 @@ impl MagneticState {
     ) -> Option<SnapGuides> {
         let pulse = self.pulse_u8(now, animations);
         if let Some(vis) = &self.drag_visual {
-            let eased = if animations {
-                snip_render::decelerate(vis.presence)
-            } else {
-                vis.presence
-            };
-            let fade = (eased * 255.0).round().clamp(0.0, 255.0) as u8;
+            let fade = (vis.presence * 255.0).round().clamp(0.0, 255.0) as u8;
             return (fade > 0).then_some(SnapGuides {
                 pulse,
                 fade,
@@ -2075,12 +2070,7 @@ impl MagneticState {
             });
         }
         if let Some(vis) = &self.hover_visual {
-            let eased = if animations {
-                snip_render::decelerate(vis.presence)
-            } else {
-                vis.presence
-            };
-            let fade = (eased * 255.0).round().clamp(0.0, 255.0) as u8;
+            let fade = (vis.presence * 255.0).round().clamp(0.0, 255.0) as u8;
             let pos_qpx = Some([
                 (vis.pos.x * 4.0).round() as i32,
                 (vis.pos.y * 4.0).round() as i32,
@@ -2143,6 +2133,7 @@ struct Session {
     /// Stored separately from [`SessionMode::Picker`] because the fade-back continues after
     /// closing the picker returns to [`SessionMode::Snip`].
     picker_dim: Option<PickerDim>,
+    picker_leaving: Option<Box<crate::picker::MagnifierFade>>,
     /// The tooltip of the control under the pointer.
     tip: Tip,
     /// The access keys' tips, while Alt shows them.
@@ -2268,7 +2259,7 @@ struct Session {
     #[cfg(feature = "test-hooks")]
     copy_ignored: bool,
     stage: Stage,
-    /// Windows' "Animation effects" when the overlay opened.
+    /// Windows' current "Animation effects" setting.
     animations: bool,
     /// The bar's, its menu's and the buttons' animations.
     motion: BarAnimations,
@@ -2646,7 +2637,7 @@ enum Stage {
     Settled,
 }
 
-/// The colour picker's smooth dim fade (`open` curve over [`PICKER_DIM_TIME`]).
+/// The colour picker's linear dim fade (over [`PICKER_DIM_TIME`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct PickerDim {
     from: f32,
@@ -2662,8 +2653,7 @@ impl PickerDim {
         if raw >= 1.0 {
             return self.to;
         }
-        let t = snip_render::open(raw);
-        self.from + (self.to - self.from) * t
+        self.from + (self.to - self.from) * raw
     }
 
     /// True while the curve has not reached [`PICKER_DIM_TIME`] yet.
@@ -5271,6 +5261,7 @@ impl State {
             markup,
             mode: session_mode,
             picker_dim: None,
+            picker_leaving: None,
             tip: Tip::default(),
             access: AccessKeys::default(),
             lens: LensMotion::new(self.lens_zoom, animating),
@@ -6378,6 +6369,44 @@ impl State {
             "overlay bars prepared"
         );
         Ok(())
+    }
+
+    /// Settle the active capture without disturbing shell handoffs or a pending exit.
+    fn refresh_motion(&mut self, on: bool) {
+        let Some(s) = &mut self.session else { return };
+        if s.animations == on {
+            return;
+        }
+        s.animations = on;
+        s.motion.set_enabled(on);
+        s.flyout_looks.set_enabled(on);
+        s.label_shown.set_enabled(on);
+        s.lens.set_enabled(on);
+        s.marks_motion.set_enabled(on, Instant::now());
+        if let SessionMode::Picker { picker, .. } = &mut s.mode {
+            picker.set_enabled(on);
+        }
+        if !on {
+            s.picker_leaving = None;
+            s.magnetic.pulse_since = None;
+            let dim = s.picker_dim.take().map(|fade| fade.to);
+            let entering = matches!(s.stage, Stage::Entering { .. });
+            if entering {
+                self.stop_fade_timer();
+                self.settle_entrance(false);
+            }
+            for w in &mut self.windows {
+                if let Some(to) = dim {
+                    if w.stack.set_dim(to).is_err() {
+                        self.cancel_by(Cancel::Broken("the colour picker's dim failed"));
+                        return;
+                    }
+                    w.commit_pending = true;
+                }
+                w.forget_marks();
+            }
+            self.redraw();
+        }
     }
 
     /// Applies a live dark/light theme flip while a session is open: switches the
@@ -9506,6 +9535,12 @@ impl State {
             | WM_THEMECHANGED
             | WM_POWERBROADCAST => {
                 self.system_look = None;
+                if msg == WM_SETTINGCHANGE && self.session.is_some() {
+                    let on = self
+                        .animations_override
+                        .unwrap_or_else(snip_win::animations_enabled);
+                    self.refresh_motion(on);
+                }
                 // A contrast theme turned on, off or changed: the colours this process
                 // paints with are read again here, never on the way to a frame.
                 let contrast = snip_render::contrast::heard(msg, &mut self.contrast_seen);
