@@ -156,6 +156,25 @@ pub mod motion {
     /// 95 % of the way in 85 ms, within a pixel of a 1000-pixel jump in 180 ms. At 120 the flight
     /// read as a jump on a 240 Hz screen, and 60 was still a little quick.
     pub const SPRING_PER_S: f32 = 48.0;
+
+    /// How far the outline can reach when flying between peer zones.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct ZoneReach {
+        /// Natural frequency of the leading edge, per second.
+        pub front_per_s: f32,
+        /// Natural frequency of the trailing edge, per second.
+        pub back_per_s: f32,
+        /// Extra width or height beyond the larger zone, in DIPs.
+        pub cap_dip: f32,
+    }
+
+    /// The peer motion. A zero cap keeps the ordinary spring on every edge.
+    pub const ZONE_REACH: ZoneReach = ZoneReach {
+        front_per_s: 64.0,
+        back_per_s: 44.0,
+        cap_dip: 40.0,
+    };
+
     /// How far a drop-down's chevron dips while its button is pressed, in DIPs (WinUI's
     /// DropDownButton and ComboBox chevron): down over [`FASTER_MS`], back over [`FAST_MS`],
     /// on [`DECELERATE`] both ways. The same on the bars, the flyouts and the windows.

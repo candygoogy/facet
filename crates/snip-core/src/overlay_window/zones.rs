@@ -1996,6 +1996,12 @@ impl State {
                 Some("ctrl" | "controls" | "mute" | "inactive" | "game")
             );
         let changed = s.selection.set_zone(zone);
+        if changed
+            && let (Some(id), Some(lit), Some((scale, _))) =
+                (s.zones.window, s.selection.zone(), s.zones.scale)
+        {
+            s.marks_motion.zone_hover(id, lit, &s.zones.chain, scale);
+        }
         s.zone_log
             .observe(now, eligible, s.selection.zone().is_some());
         s.zones.lit_is(s.selection.zone(), settled);
