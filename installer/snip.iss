@@ -397,7 +397,20 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Dir: String;
+  Code: Integer;
 begin
+  { The Start shortcut and files now exist. Register once per install or
+    update, never on a normal launch. Core owns the journal and removal. }
+  if (CurStep = ssPostInstall) and not HandElevated() then
+  begin
+    if not Exec(ExpandConstant('{app}\facet.exe'), '--register-shell', '',
+      SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+    begin
+      Log('Facet shell registration failed (' + IntToStr(Code) + ').');
+      if not WizardSilent() then
+        MsgBox('Facet was installed, but Windows couldn''t add all its shortcuts. Run Setup again to retry.', mbError, MB_OK);
+    end;
+  end;
   if (CurStep = ssPostInstall) and not Relaunch and not HandElevated() then
   begin
     Dir := UpdatesDir();

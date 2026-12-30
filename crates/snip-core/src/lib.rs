@@ -23,6 +23,7 @@ mod prefix_warm;
 mod preview_window;
 mod record_flow;
 mod scan_state;
+pub mod shell_setup;
 mod sound;
 mod text_actions;
 mod tool_memory;

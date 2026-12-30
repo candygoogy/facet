@@ -83,6 +83,7 @@ mod session;
 mod shell_surface;
 mod sound;
 mod system;
+pub mod taskbar;
 #[cfg(feature = "test-hooks")]
 pub mod test_copy;
 pub mod transfer_file;
