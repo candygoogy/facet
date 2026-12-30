@@ -134,17 +134,26 @@ const BEFORE_GAP: f32 = 0.5;
 /// What addresses are held together by.
 const HOLDS: &str = ":/.-_?=&@#%+~";
 
+/// Literal and Misread are the two 0.9.0 interpretations. Keep their row
+/// and spacing rules intact when teaching Extended about new OCR errors.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    Literal,
+    Misread,
+    Extended,
+}
+
 /// Whether `s`, in small letters, begins with `www.`, `http://` or `https://` as the
 /// recogniser often misreads it: a colon with more punctuation or a host right behind it, or
 /// two slashes ("https:/[example.com", "https:Vexample.com", "https-//example.com"). What
 /// stands in ordinary text is none: "HTTP/1.1", "http(s)", "http_proxy", "http:80".
-fn has_misread_scheme(s: &str) -> bool {
+fn has_misread_scheme(s: &str, extended: bool) -> bool {
     let s = s.trim_start_matches(|c: char| !c.is_alphanumeric());
     let host_path = |tail: &str| {
         tail.split_once('/')
             .is_some_and(|(host, path)| !path.is_empty() && is_host(host))
     };
-    if let Some(after) = s.strip_prefix("www") {
+    if extended && let Some(after) = s.strip_prefix("www") {
         let host = after.trim_start_matches(|c: char| !c.is_alphanumeric());
         return host.len() < after.len() && host_path(host);
     }
@@ -162,7 +171,7 @@ fn has_misread_scheme(s: &str) -> bool {
     // Require both a host and a path when reading such a prefix.
     let broken =
         marks.contains('/') && (marks.contains([':', ';']) || marks.matches('/').count() >= 2);
-    colon || marks.contains("//") && !host.is_empty() || broken && host_path(host)
+    colon || marks.contains("//") && !host.is_empty() || extended && broken && host_path(host)
 }
 
 /// A host ending in a dot and at least two letters, with an optional port.
@@ -172,12 +181,12 @@ fn is_host(h: &str) -> bool {
 }
 
 /// Whether `s`, a word or the pieces of one, reads as an address: a link with its scheme or
-/// `www.`, an email address, or a host with a path; with `misread` also a link whose scheme the
-/// recogniser misread.
-fn is_address(s: &str, misread: bool) -> bool {
+/// `www.`, an email address, or a host with a path. The two tolerant readings also accept
+/// a link whose scheme the recogniser misread.
+fn is_address(s: &str, reading: Reading) -> bool {
     let s = s.to_ascii_lowercase();
     s.contains("://")
-        || misread && has_misread_scheme(&s)
+        || reading != Reading::Literal && has_misread_scheme(&s, reading == Reading::Extended)
         || s.contains("www.")
         || s.contains('@')
         || s.split_once('/').is_some_and(|(h, _)| is_host(h))
@@ -199,9 +208,9 @@ fn is_part(w: &Word) -> bool {
     s.contains(|c| HOLDS.contains(c)) && s.contains(char::is_alphanumeric)
 }
 
-/// A split code can look like a word even at ordinary spacing. Only
-/// release a recognisable phrase after a numbered path, never a query
-/// assignment. Prefer hiding an extra word to exposing a code suffix.
+/// Only the extended reading can stop at prose. A query assignment on
+/// an earlier line can make even a short ordinary word part of the code.
+/// The original readings keep that whole group together independently.
 fn followed_by_prose(words: &[Word], height: f32) -> bool {
     let Some(run) = words.get(..4) else {
         return false;
@@ -232,8 +241,8 @@ fn joined_text(words: &[Word]) -> Cow<'_, str> {
 /// Which of the `words` of a line are one piece with the word after them: pieces of the same
 /// link, address or number the recogniser took apart, by the gaps between them. With `rest`
 /// the first word goes on with an address of the line before. And where the address begins
-/// that the line ends in. `misread` as for [`is_address`].
-fn joined_words(words: &[Word], rest: bool, misread: bool) -> (Vec<bool>, Option<f32>) {
+/// that the line ends in.
+fn joined_words(words: &[Word], rest: bool, reading: Reading) -> (Vec<bool>, Option<f32>) {
     let tallest = tallest(words);
     let near = |i: usize, most: f32| {
         let gap = words[i + 1].rect.left - words[i].rect.right;
@@ -246,7 +255,7 @@ fn joined_words(words: &[Word], rest: bool, misread: bool) -> (Vec<bool>, Option
             let (a, b) = (&words[i].text, &words[i + 1].text);
             // A colon and the first slash in "https : / /" can be
             // almost a space apart. Require the scheme directly before it.
-            if misread
+            if reading == Reading::Extended
                 && b.starts_with('/')
                 && let Some(prefix) = a.strip_suffix(':')
             {
@@ -273,11 +282,15 @@ fn joined_words(words: &[Word], rest: bool, misread: bool) -> (Vec<bool>, Option
     while from < words.len() {
         let to = (from..last).find(|&i| !joined[i]).unwrap_or(last);
         let text = joined_text(&words[from..=to]);
-        let address = is_address(&text, misread);
+        let address = is_address(&text, reading);
         if address || rest && from == 0 {
             let mut i = to;
             while i < last && (i == to && near(i, LINK_GAP) || more(i, LINK_GAP, &joined)) {
-                if !address && i == to && followed_by_prose(&words[i..], tallest) {
+                if reading == Reading::Extended
+                    && !address
+                    && i == to
+                    && followed_by_prose(&words[i..], tallest)
+                {
                     break;
                 }
                 joined[i] = true;
@@ -386,20 +399,23 @@ fn visual_span(rows: &[Row<'_>], at: usize) -> (RectF, f32) {
 /// `from`, goes on in: the next one of its column, beginning under the row's beginning or the
 /// address's (or both rows in the middle), unless its first word had found room behind the
 /// address, as wide as the rows round there are, or begins an address of its own. No row is
-/// next to one that begins `reach` away. With `misread` ([`is_address`]) row `at` may also end
+/// next to one that begins `reach` away. In the tolerant readings row `at` may also end
 /// in what is no address by itself (`half`: "anna.smith-"): the next one has to read as one.
 fn goes_on(
     rows: &[Row<'_>],
     reach: f32,
     at: usize,
     (from, half): (f32, bool),
-    misread: bool,
+    reading: Reading,
 ) -> Option<usize> {
     let close = |a: usize, b: usize| (rows[a].rect.top - rows[b].rect.top).abs() <= reach;
     // A neighbouring column can start a little higher. Prefer the
     // address's own column and measure its width using only that column.
     let after = |a, from| below(rows, reach, a).find(|&b| rows[a].aligns(&rows[b], from, None));
     let to = after(at, from).or_else(|| {
+        if reading != Reading::Extended {
+            return None;
+        }
         // A larger label may have been read as a separate line on the left.
         // Look for its left edge once, only if there is another line below.
         let mut candidates = below(rows, reach, at).peekable();
@@ -408,7 +424,7 @@ fn goes_on(
         candidates.find(|&b| rows[at].aligns(&rows[b], from, Some(span)))
     })?;
     let words = rows[to].words;
-    let (joined, _) = joined_words(words, false, misread);
+    let (joined, _) = joined_words(words, false, reading);
     let first = &words[..=joined.iter().take_while(|j| **j).count()];
     let text = joined_text(first);
     let email = |w: &Word| w.text.contains('@');
@@ -416,7 +432,7 @@ fn goes_on(
         .words
         .iter()
         .filter(|w| !half || w.rect.left >= from);
-    if half && !is_address(&text, misread)
+    if half && !is_address(&text, reading)
         || begins(&text)
         || ending.any(email) && first.iter().any(email)
     {
@@ -561,7 +577,7 @@ fn query_continuation(
             && !row
                 .words
                 .iter()
-                .any(|w| !w.text.contains('@') && is_address(&w.text, true))
+                .any(|w| !w.text.contains('@') && is_address(&w.text, Reading::Extended))
         {
             return None;
         }
@@ -608,7 +624,7 @@ fn query_end(row: &Row<'_>, joined: &[bool]) -> usize {
             || text.starts_with(['?', '&', '=', '%', '\u{2014}'])
             || text.contains('&') && parameter(&row.words[i]))
             && parameter(word)
-            && !is_address(text, true);
+            && !is_address(text, Reading::Extended);
         if !piece && !continues {
             return i;
         }
@@ -630,12 +646,23 @@ fn group(parent: &mut [usize], mut i: usize) -> usize {
 /// part, and with it all pieces of the same link, address or number ([`joined_words`]), in the
 /// next line too ([`goes_on`]).
 pub(crate) fn hidden_words(lines: &[Line], redacted: &[RectF]) -> Vec<Vec<bool>> {
+    // A new reading can change which row or box follows an address.
+    // Always include both 0.9.0 readings with their own continuation state.
+    // The extra edges can merge their groups, never split them.
+    hidden_with(
+        lines,
+        redacted,
+        &[Reading::Literal, Reading::Misread, Reading::Extended],
+    )
+}
+
+fn hidden_with(lines: &[Line], redacted: &[RectF], readings: &[Reading]) -> Vec<Vec<bool>> {
     let under = |l: &Line| l.words.iter().map(|w| is_redacted(w, redacted)).collect();
     let mut hidden: Vec<Vec<bool>> = lines.iter().map(under).collect();
     if !hidden.iter().flatten().any(|h| *h) {
         return hidden;
     }
-    // The two readings can give a piece two different continuations.
+    // Different readings can give a piece two different continuations.
     // Joining whole groups keeps both hidden whichever part was covered.
     let mut parent = Vec::with_capacity(1 + hidden.iter().map(Vec::len).sum::<usize>());
     parent.push(0);
@@ -663,10 +690,10 @@ pub(crate) fn hidden_words(lines: &[Line], redacted: &[RectF]) -> Vec<Vec<bool>>
     // As the text reads, and then with addresses the recogniser misread: these only ever hide
     // more, whatever they change in the words round them.
     let mut query = vec![false; rows.len()];
-    for misread in [false, true] {
+    for &reading in readings {
         let mut rest = vec![false; rows.len()];
         for (at, row) in rows.iter().enumerate() {
-            let (joined, ends) = joined_words(row.words, rest[at], misread);
+            let (joined, ends) = joined_words(row.words, rest[at], reading);
             for (i, &together) in joined.iter().enumerate() {
                 if together {
                     join(row.first + i, row.first + i + 1);
@@ -674,7 +701,7 @@ pub(crate) fn hidden_words(lines: &[Line], redacted: &[RectF]) -> Vec<Vec<bool>>
             }
             // A line may break inside an address before the part that shows it to be one.
             let begun = joined.iter().rposition(|j| !j).map_or(0, |i| i + 1);
-            if misread
+            if reading == Reading::Extended
                 && let Some(to) = below(&rows, reach, at)
                     .find(|&b| row.aligns(&rows[b], row.words[begun].rect.left, None))
                 && let Some((start, host)) = split_start(row, &rows[to])
@@ -687,7 +714,7 @@ pub(crate) fn hidden_words(lines: &[Line], redacted: &[RectF]) -> Vec<Vec<bool>>
                     join(rows[to].first, rows[end].first);
                 }
             }
-            if misread {
+            if reading == Reading::Extended {
                 // Add only to the ordinary joins. A damaged query must
                 // never supersede a reading that already hides a piece.
                 let continued = rest[at] || query[at];
@@ -704,10 +731,11 @@ pub(crate) fn hidden_words(lines: &[Line], redacted: &[RectF]) -> Vec<Vec<bool>>
                     join(row.first + joined.len(), rows[to].first);
                 }
             }
-            let held = misread && row.words[joined.len()].text.ends_with(['-', '_', '+', '/']);
+            let held = reading != Reading::Literal
+                && row.words[joined.len()].text.ends_with(['-', '_', '+', '/']);
             let half = held.then(|| (row.words[begun].rect.left, true));
             let ends = ends.map(|from| (from, false)).or(half);
-            if let Some(to) = ends.and_then(|ends| goes_on(&rows, reach, at, ends, misread)) {
+            if let Some(to) = ends.and_then(|ends| goes_on(&rows, reach, at, ends, reading)) {
                 rest[to] = true;
                 join(row.first + joined.len(), rows[to].first);
             }
@@ -1442,6 +1470,142 @@ mod tests {
     }
 
     #[test]
+    fn a_cover_on_either_side_of_a_wrap_protects_the_query_in_both_copy_modes() {
+        let mut r = paragraph(&[
+            (0.0, &[("https://example.test/confirm?code=", 272.0)]),
+            (
+                0.0,
+                &[
+                    ("abc-12345", 72.0),
+                    ("for", 24.0),
+                    ("the", 24.0),
+                    ("log", 24.0),
+                ],
+            ),
+        ]);
+        for (i, w) in r.lines[1].words.iter_mut().enumerate() {
+            w.rect.left += i as f32 * 2.0;
+            w.rect.right += i as f32 * 2.0;
+        }
+        for word in r.lines.iter().flat_map(|l| &l.words).take(3) {
+            let mut cover = word.rect;
+            cover.left -= 2.0;
+            cover.right += 2.0;
+            cover.top -= 2.0;
+            cover.bottom += 2.0;
+            assert_eq!(
+                crate::all_text(&r, &[cover]),
+                "[REDACTED]\r\n[REDACTED] the log"
+            );
+            for (line, word) in [(0, 0), (1, 0), (1, 1)] {
+                let at = crate::WordIndex { line, word };
+                assert_eq!(crate::text_of(&r, (at, at), &[cover]), "[REDACTED]");
+            }
+        }
+    }
+
+    fn wrapped_lines(rows: &[Vec<String>], tail: &str, height: f32, gap: f32) -> Vec<Line> {
+        let mut lines = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            let mut words = row.clone();
+            if i + 1 == rows.len() {
+                words.extend(tail.split_whitespace().map(str::to_owned));
+            }
+            let mut left = 0.0;
+            let top = i as f32 * (height + 8.0);
+            let mut line = Line::default();
+            for text in words {
+                let right = left + text.len() as f32 * 8.0;
+                let rect = RectF {
+                    left,
+                    top,
+                    right,
+                    bottom: top + height,
+                };
+                line.words.push(Word {
+                    text,
+                    rect,
+                    height: None,
+                });
+                left = right + gap;
+            }
+            lines.push(line);
+        }
+        lines
+    }
+
+    #[test]
+    fn wrapped_addresses_never_reveal_a_box_hidden_in_090() {
+        // Each boundary can stay inside a box, split the box or start a new row.
+        // Cover every box, including each word that looks like prose after a wrap.
+        let mut totals = (0, 0, 0);
+        for pieces in [
+            [
+                "https://example.test/",
+                "confirm?",
+                "code=",
+                "abc-12345",
+                "XYZ",
+            ],
+            ["https:/[example.org/", "report=", "new-", "user-", "482139"],
+            ["https", ":", "//example.test/", "?code=", "abc-12345"],
+            ["www.example.test/", "orders/", "123", "item-", "42"],
+            ["anna.", "smith-", "x@", "example.", "test"],
+        ] {
+            for mut layout in 0..3_usize.pow(4) {
+                let mut rows = vec![vec![pieces[0].to_owned()]];
+                for piece in pieces.iter().skip(1) {
+                    match layout % 3 {
+                        0 => rows.last_mut().unwrap().last_mut().unwrap().push_str(piece),
+                        1 => rows.last_mut().unwrap().push((*piece).into()),
+                        _ => rows.push(vec![(*piece).into()]),
+                    }
+                    layout /= 3;
+                }
+                if !(2..=3).contains(&rows.len()) {
+                    continue;
+                }
+                for (height, gap) in [
+                    (12.0, 7.0),
+                    (16.0, 3.0),
+                    (20.0, 10.0),
+                    (10.0, 11.0),
+                    (18.0, 8.0),
+                ] {
+                    for tail in [
+                        "",
+                        "for the log",
+                        "in the log",
+                        "to a friend",
+                        "ABC then continue",
+                    ] {
+                        let lines = wrapped_lines(&rows, tail, height, gap);
+                        for word in lines.iter().flat_map(|l| &l.words) {
+                            let cover = [word.rect];
+                            let old =
+                                hidden_with(&lines, &cover, &[Reading::Literal, Reading::Misread]);
+                            totals.0 += 1;
+                            totals.1 += old.iter().flatten().count();
+                            totals.2 += old.iter().flatten().filter(|h| **h).count();
+                            let new = hidden_words(&lines, &cover);
+                            assert!(
+                                old.iter()
+                                    .flatten()
+                                    .zip(new.iter().flatten())
+                                    .all(|(&a, &b)| !a || b),
+                                "{rows:?} {height}/{gap} {tail} cover {word:?}: {old:?} -> {new:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Recorded directly with 597ab3e4: covers, word decisions and hidden words.
+        // Guard against accidentally changing both sides of the comparison together.
+        assert_eq!(totals, (42_800, 276_700, 108_802));
+    }
+
+    #[test]
     fn a_split_code_before_prose_stays_with_its_link() {
         for (prefix, code, suffix, then, rest) in [
             (
@@ -1540,9 +1704,20 @@ mod tests {
             w.rect.right += i as f32 * 4.0;
         }
         let cover = r.lines[0].words[0].rect;
+        // At this gap 0.9.0 included "for" in the possible code. The other
+        // words remain copyable, and a distinct gap keeps the whole phrase.
+        let mut separate = r.clone();
+        for word in &mut separate.lines[1].words[1..] {
+            word.rect.left += 4.0;
+            word.rect.right += 4.0;
+        }
+        assert_eq!(
+            crate::all_text(&separate, &[cover]),
+            "[REDACTED]\r\n[REDACTED] for the log"
+        );
         assert_eq!(
             crate::all_text(&r, &[cover]),
-            "[REDACTED]\r\n[REDACTED] for the log"
+            "[REDACTED]\r\n[REDACTED] the log"
         );
         r.lines[1].words[1].text = "part=2".into();
         assert!(!crate::all_text(&r, &[cover]).contains("part=2"));
