@@ -11,7 +11,8 @@
          switches from crates/snip-update/src/install.rs (`launch`).
       2. Update with Facet closed.
       3. Interrupted update with facet.exe held open by another process.
-      4. In the repair trials, administrator installs followed by non-admin removal.
+      4. In the repair trials, administrator installs followed by non-admin removal, and
+         installer/test_markers.py.
 
     When running under an elevated UAC-off account (such as GitHub Actions' runneradmin),
     normally spawns Setup, Facet and the uninstaller under a standard-user restricted token
@@ -1276,6 +1277,10 @@ if ($FaultTrials) {
         $script:LastAppDir = $AppDir
     }
     if ($FaultGroup -in 'all', 'repairs') {
+        # The installer's own file code on text markers, with the same compiler. Installs nothing.
+        $env:FACET_ISCC = Join-Path $env:RUNNER_TEMP 'inno\ISCC.exe'
+        python -I -B (Join-Path $PSScriptRoot '..\..\installer\test_markers.py') -v
+        if ($LASTEXITCODE) { throw 'Installer marker tests failed' }
         $interrupt = New-InterruptedSetup
         Invoke-UpdateFault -Case kill-stage -Candidate $interrupt
         Invoke-UpdateFault -Case kill-swap -Candidate $interrupt

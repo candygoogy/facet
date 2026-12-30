@@ -126,7 +126,9 @@ class InstallerTests(unittest.TestCase):
         operations = ["CreateDir(", "ExtractTemporaryFile(", "FileSize64(", "GetSpaceOnDisk64(",
                       "CopyFile(", "FlushStaged(", "GetSHA256OfFile(", "DeleteFile(Temp)",
                       "CheckUninstallLogs(", "MovePayload(Dir + Payload[I]",
-                      "'.old'", "downto 0", "MovePayload(Work", "finally\n    if not RecoverPayload("]
+                      "'.old'", "downto 0", "MovePayload(Work", "Failure := GetExceptionMessage();",
+                      "if not RecoverPayload() or NeedsRepair then", "RaiseException(RecoveryMessage)",
+                      "if Failure <> '' then RaiseException(Failure);"]
         offsets = [swap.index(op) for op in operations]
         self.assertEqual(offsets, sorted(offsets))
         self.assertIn("RestartOnFailure := False;", swap)
@@ -173,10 +175,9 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("run Facet Setup again", guard)
         recovery = SCRIPT.split("function RecoverPayload(", 1)[1].split("\nend;", 1)[0]
         self.assertLess(recovery.index("MovePayload(Saved"), recovery.index("Result := True;"))
-        self.assertLess(recovery.index("Result := True;"), recovery.index("DiscardStage("))
-        discard = SCRIPT.split("procedure DiscardStage(", 1)[1].split("\nend;", 1)[0]
-        self.assertIn("DeleteFile(", discard)
-        self.assertNotIn("DelTree", discard)
+        self.assertLess(recovery.index("Result := True;"), recovery.index("SweepStages(Dir, False)"))
+        for name in ("function EmptyStage(", "function SweepStages("):
+            self.assertNotIn("DelTree", SCRIPT.split(name, 1)[1].split("\nend;", 1)[0])
 
     def test_existing_uninstall_logs_need_exclusive_read_write_before_retirement(self):
         logs = SCRIPT.split("procedure CheckUninstallLogs(", 1)[1].split("\nend;", 1)[0]
@@ -192,14 +193,16 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("if not RecoverPayload() or NeedsRepair then", SCRIPT.split("usUninstall:", 1)[1])
         self.assertIn("Existing := NeedsRepair;", SCRIPT)
         swap = SCRIPT.split("procedure ReplacePayload()", 1)[1].split("\nend;", 1)[0]
-        self.assertNotIn("DiscardStage(", swap)
+        # Only a folder without one original can be emptied before the new set is live.
+        self.assertIn("(not Disposable(Dir, Work) or not EmptyStage(Work))", swap)
+        self.assertNotIn("SweepStages(", swap)
         self.assertLess(swap.index("MovePayload(Dir + StageFolder"), swap.index("ExtractTemporaryFile("))
         recovery = SCRIPT.split("function RecoverPayload(", 1)[1].split("\nend;", 1)[0]
         self.assertRegex(recovery, r"if not Recorded and \(not Present\(Dest\) or not Present\(Saved \+ '\.new'\)\) then\s+NeedsRepair := True;")
         self.assertIn("Another Facet Setup is running.", SCRIPT)
-        self.assertLess(recovery.index("if NeedsRepair then Exit;"), recovery.index("DiscardStage("))
-        self.assertIn("if not FileExists(Dir + Payload[0]) then NeedsRepair := True", recovery)
-        self.assertIn("Entry.Attributes and $410", recovery)
+        self.assertLess(recovery.index("if NeedsRepair then Exit;"), recovery.index("SweepStages("))
+        self.assertIn("if SweepStages(Dir, False) and not FileExists(Dir + Payload[0]) then NeedsRepair := True;", recovery)
+        self.assertIn("Entry.Attributes and $410", SCRIPT.split("function SweepStages(", 1)[1].split("\nend;", 1)[0])
         self.assertIn("'.saved-'", SCRIPT)
 
     def test_cancel_cannot_split_the_swap_from_the_apps_entry(self):
@@ -207,9 +210,16 @@ class InstallerTests(unittest.TestCase):
 
     def test_saved_stages_are_cleaned_up_even_without_an_active_stage(self):
         # Otherwise a leftover backup folder stays behind after removal.
-        recovery = SCRIPT.split("function RecoverPayload(", 1)[1].split("\nend;", 1)[0]
-        self.assertRegex(recovery, r"if not FileExists\(Dir \+ Payload\[0\]\) then NeedsRepair := True\s+"
-                                   r"else DiscardStage\(AddBackslash\(Dir \+ Entry\.Name\)\);")
+        sweep = SCRIPT.split("function SweepStages(", 1)[1].split("\nend;", 1)[0]
+        self.assertIn("if Removed or (FileExists(Dir + Payload[0]) and Disposable(Dir, Work)) then", sweep)
+        removed = SCRIPT.split("usPostUninstall:", 1)[1]
+        self.assertLess(removed.index("SweepStages(ExpandConstant('{app}\\'), True);"), removed.index("RemoveDir(ExpandConstant('{app}'))"))
+
+    def test_saved_originals_wait_for_the_files_every_release_has(self):
+        # 0.1.0 to 0.6.1 shipped only these six. Later releases added the updater and both models.
+        shared = SCRIPT.split("Shared := [", 1)[1].split("];", 1)[0]
+        self.assertEqual(re.findall(r"'([^']+)'", shared), ["facet.exe", "facet-ui.exe", "facet-video.exe",
+                                                            "THIRD-PARTY.txt", "LICENSE-MIT", "LICENSE-APACHE"])
 
     def test_restart_requires_a_known_complete_installation(self):
         failed = SCRIPT.split("procedure DeinitializeSetup()", 1)[1].split("\nend;", 1)[0]
@@ -228,8 +238,13 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("'/RELAUNCH'", SCRIPT)
         setup = SCRIPT.split("function InitializeSetup()", 1)[1].split("\nend;", 1)[0]
         self.assertIn("not IsAdmin()", setup)
-        self.assertIn("ComparePackedVersion(After, Before) > 0", setup)
+        self.assertIn("and NewerThanInstalled()", setup)
+        self.assertIn("ComparePackedVersion(After, Before) > 0",
+                      SCRIPT.split("function NewerThanInstalled(", 1)[1].split("\nend;", 1)[0])
         prepare = SCRIPT.split("function PrepareToInstall(", 1)[1].split("\nend;", 1)[0]
+        # Another session can finish a newer update between InitializeSetup and the folder's mutex.
+        self.assertLess(prepare.index("RecoverPayload("), prepare.index("or not NewerThanInstalled()) then Exit;"))
+        self.assertLess(prepare.index("or not NewerThanInstalled()) then Exit;"), prepare.index("RunUpdater("))
         update = prepare.split("\n  else\n", 1)[0]
         self.assertIn("Prepared := RunUpdater('prepare') = 0;", update)
         self.assertLess(update.index("RunUpdater('prepare')"), update.index("WaitForExit('{#CoreMutex}')"))
