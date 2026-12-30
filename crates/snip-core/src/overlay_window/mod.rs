@@ -2972,6 +2972,8 @@ struct State {
     /// The hidden windows raised at the capture key's prefix, each with the window that was
     /// above it, to put back if no capture follows ([`Overlay::raise_ahead`]).
     raised_ahead: Vec<(HWND, Option<HWND>)>,
+    /// Laid out during a successful warm paint and consumed by the next show.
+    prepared_bar: Option<prefix::PreparedBar>,
     /// The priorities taken at the capture key's prefix for the show that follows
     /// ([`Overlay::boost_ahead`]), given back if no capture follows.
     boost_ahead: Option<Boost>,
@@ -3307,6 +3309,7 @@ impl Overlay {
             cursor_fresh: Cell::new(false),
             fade_end: None,
             raised_ahead: Vec::new(),
+            prepared_bar: None,
             boost_ahead: None,
             paints: 0,
             test_mode: false,
@@ -4362,6 +4365,7 @@ impl Overlay {
     /// zones, once the renderer goes idle.
     pub fn trim_idle(&self) {
         let mut state = self.state.borrow_mut();
+        state.prepared_bar = None;
         for w in &mut state.windows {
             w.backdrop.trim_idle();
             commit_idle_releases(
@@ -4844,6 +4848,7 @@ impl State {
     }
 
     fn destroy_windows(&mut self) {
+        self.prepared_bar = None;
         self.cancel_foreground_helper(true);
         self.restore_gate.cancel();
         self.cancelled_foreground.clear();
@@ -4957,6 +4962,7 @@ impl State {
         self.show_steps = None;
         // A capture followed the prefix: its raise stays ([`Overlay::raise_ahead`]).
         self.raised_ahead.clear();
+        let prepared = self.prepared_bar.take();
         // Cancel any queued or waiting foreground helper retries or restores from an earlier
         // session before reusing these HWNDs.
         self.pending_game_pointer = None;
@@ -5085,15 +5091,23 @@ impl State {
                 self.picker_copy_on_click,
                 false,
             ),
-            None => capture_bar(
-                &monitor,
-                mode,
-                quick_markup,
-                self.video_available && !self.unified_overlay,
-                video,
-                self.text.enabled(),
-            )
-            .with_tool_keys(&self.tool_keys, &monitor),
+            None => {
+                let available = self.video_available && !self.unified_overlay;
+                let text = self.text.enabled();
+                prepared
+                    .filter(|_| {
+                        !video
+                            && !over_game
+                            && !game_check_unverified
+                            && full_screen_app.is_none()
+                            && full_screen_game.is_none()
+                    })
+                    .and_then(|bar| bar.for_show(&monitor, mode, quick_markup, available, text))
+                    .unwrap_or_else(|| {
+                        capture_bar(&monitor, mode, quick_markup, available, video, text)
+                    })
+                    .with_tool_keys(&self.tool_keys, &monitor)
+            }
         };
         let reach = dip_to_px(HANDLE_REACH_DIP, monitor.scale_percent);
         let look = *self.system_look.get_or_insert_with(SystemLook::query);
