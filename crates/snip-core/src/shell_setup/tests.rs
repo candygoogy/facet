@@ -96,7 +96,9 @@ fn each_task_has_a_distinct_readable_icon_at_each_scale() {
             assert!(
                 picture
                     .bgra
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .any(|p| p[2] > 170 && p[3] == 255)
             );
             assert!(!images.contains(&picture));
@@ -115,12 +117,22 @@ fn each_task_has_a_distinct_readable_icon_at_each_scale() {
 }
 
 #[test]
-fn the_installer_calls_core_before_starting_it_and_only_at_normal_rights() {
+fn only_successful_setup_registers_the_shell_at_normal_rights() {
     let iss = include_str!("../../../../installer/snip.iss");
     assert_eq!(iss.matches(INSTALL).count(), 1);
-    let registration = iss.split_once("procedure CurStepChanged").unwrap().1;
+    let registration = iss
+        .split_once("<event('CurStepChanged')>")
+        .unwrap()
+        .1
+        .split_once("procedure RegisterFacetShell(CurStep: TSetupStep);")
+        .unwrap()
+        .1
+        .split_once("\nend;")
+        .unwrap()
+        .0;
     let (guard, call) = registration.split_once(INSTALL).unwrap();
-    assert!(guard.contains("(CurStep = ssPostInstall) and not HandElevated()"));
+    assert!(guard.contains("(CurStep = ssDone) and not HandElevated()"));
+    assert!(!guard.contains("ssPostInstall"));
     assert!(call.contains("SW_HIDE, ewWaitUntilTerminated"));
     assert!(!iss.contains("[Registry]"));
 }
