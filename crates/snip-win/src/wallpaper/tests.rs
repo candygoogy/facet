@@ -46,3 +46,34 @@ fn reject_network_and_device_paths_before_io() {
     }
     assert!(drive_and_parts(Path::new(r"D:\wall.png")).is_some());
 }
+
+#[test]
+fn a_monitor_that_was_attached_before_is_passed_over() {
+    use windows::Win32::Foundation::E_FAIL;
+    let on = RECT {
+        left: 0,
+        top: 0,
+        right: 3840,
+        bottom: 2160,
+    };
+    assert_eq!(attached(Ok(on)).map(|r| r.right), Some(3840));
+    assert_eq!(attached(Err(E_FAIL.into())), None);
+    assert_eq!(attached(Ok(RECT::default())), None);
+}
+
+/// Reads this PC's real wallpaper settings, changes nothing.
+#[test]
+#[ignore = "asks Windows for this PC's wallpaper"]
+fn this_pc_s_wallpaper_is_found() {
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    // SAFETY: this test's own thread, which ends with the test.
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.unwrap();
+    let editor = Rect {
+        left: 0,
+        top: 0,
+        right: 800,
+        bottom: 600,
+    };
+    let found = current(None, editor).expect("Windows answers for the attached monitors");
+    assert!(found.monitor.width() > 0 && found.file.is_none_or(|f| local_image(&f)));
+}

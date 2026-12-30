@@ -5228,6 +5228,8 @@ impl State {
             x: area.left,
             y: area.top,
         };
+        #[cfg(test)]
+        let pixels = pixels.filter(|_| !self.fail_flatten);
         let b = Arc::new(pixels.unwrap_or_else(|| {
             self.show_toast(ToastKind::Problem, PICKING_FAILED.into());
             Bitmap::new(Size::default())

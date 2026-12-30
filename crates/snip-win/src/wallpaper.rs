@@ -6,6 +6,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf, Prefix};
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
     FILE_ATTRIBUTE_REPARSE_POINT, GetDriveTypeW,
@@ -55,17 +56,11 @@ pub fn current(capture: Option<Rect>, editor: Rect) -> Option<Source> {
             if id.0.is_null() {
                 return None;
             }
-            // S_FALSE for a detached monitor leaves an empty RECT in the binding.
-            let r = shell.GetMonitorRECT(PCWSTR(id.0.0)).ok()?;
-            displays.push((
-                id,
-                Rect {
-                    left: r.left,
-                    top: r.top,
-                    right: r.right,
-                    bottom: r.bottom,
-                },
-            ));
+            // Windows also lists monitors that were attached before. It answers S_FALSE
+            // with an empty RECT or E_FAIL for those: only the attached ones count.
+            if let Some(rect) = attached(shell.GetMonitorRECT(PCWSTR(id.0.0))) {
+                displays.push((id, rect));
+            }
         }
         let (id, monitor, desktop) = choose(&displays, capture, editor)?;
         let [r, g, b, _] = shell.GetBackgroundColor().ok()?.0.to_le_bytes();
@@ -96,6 +91,16 @@ pub fn current(capture: Option<Rect>, editor: Rect) -> Option<Source> {
             file,
         })
     }
+}
+
+fn attached(answer: windows::core::Result<RECT>) -> Option<Rect> {
+    let r = answer.ok()?;
+    (r.right > r.left && r.bottom > r.top).then_some(Rect {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    })
 }
 
 fn choose<T>(
