@@ -137,7 +137,7 @@ struct Session {
     // The watcher owns the pipes between reads. An idle or abandoned
     // worker must release both handles and the read buffer with the child.
     pipes: Weak<Mutex<Pipes>>,
-    control: mpsc::Sender<Signal>,
+    control: mpsc::SyncSender<Signal>,
 }
 
 /// Own the worker from the moment it starts, including while its watcher
@@ -163,6 +163,12 @@ enum Signal {
 }
 
 impl Session {
+    fn signals() -> (mpsc::SyncSender<Signal>, mpsc::Receiver<Signal>) {
+        // A Start must reach the watcher. Queuing it between a timeout and
+        // the receiver's drop would send a picture to a retiring worker.
+        mpsc::sync_channel(0)
+    }
+
     fn acquire(previous: Option<Self>, interest: Option<&Weak<()>>) -> Option<Self> {
         if !memory_available() {
             return None;
@@ -193,7 +199,7 @@ impl Session {
         let mut child = WorkerProcess(child);
         let input = child.0.stdin.take()?;
         let output = BufReader::new(child.0.stdout.take()?);
-        let (control, rx) = mpsc::channel();
+        let (control, rx) = Self::signals();
         let pipes = Arc::new(Mutex::new(Pipes { input, output }));
         let session = Self {
             pipes: Arc::downgrade(&pipes),
@@ -247,6 +253,21 @@ fn supervise(
 mod tests {
     use super::*;
     use std::os::windows::io::AsHandle;
+
+    #[test]
+    fn a_timed_out_watch_cannot_accept_a_new_scan_in_its_inbox() {
+        let (control, rx) = Session::signals();
+        assert!(matches!(
+            rx.recv_timeout(Duration::ZERO),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(matches!(
+            control.try_send(Signal::Start(None)),
+            Err(mpsc::TrySendError::Full(_))
+        ));
+        drop(rx);
+        assert!(control.send(Signal::Start(None)).is_err());
+    }
 
     #[test]
     fn the_worker_reserves_stdout_for_replies() {
