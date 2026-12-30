@@ -567,6 +567,9 @@ struct Ctx {
     /// Signalled each time an armed recorder waits after losing the target.
     #[cfg(test)]
     on_countdown_wait: Option<Sender<()>>,
+    /// Time already recorded before a script reaches the first disk check.
+    #[cfg(test)]
+    recorded: Duration,
 }
 
 /// A texture handed from the frame thread to the owner.
@@ -859,6 +862,10 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
     // at the end does not cut the video track short.
     let mut latest: Option<F::Frame> = None;
     let mut next_free = Instant::now() + FREE_CHECK_EVERY;
+    #[cfg(test)]
+    {
+        next_free -= ctx.recorded;
+    }
     let folder = ctx.path.parent().unwrap_or(Path::new("")).to_path_buf();
     let free_low = || (ctx.free_bytes)(&folder) < MIN_FREE_BYTES;
     let failed = |e: &MediaError| {
@@ -2119,6 +2126,8 @@ impl Recorder {
             on_sound_wait: None,
             #[cfg(test)]
             on_countdown_wait: None,
+            #[cfg(test)]
+            recorded: Duration::ZERO,
         };
         let (d, j) = (device.device().clone(), job.clone());
         let thread = std::thread::Builder::new()
@@ -2649,6 +2658,7 @@ mod tests {
                 first: Arc::new(Mutex::new(None)),
                 on_sound_wait: None,
                 on_countdown_wait: None,
+                recorded: Duration::ZERO,
             },
             tx,
             sound,
@@ -2657,6 +2667,14 @@ mod tests {
     }
 
     impl Rig {
+        /// Start with 880 ms of the same still picture already recorded.
+        /// The real frame wait and disk check run through the deadline.
+        fn near_disk_check(&mut self) -> Ticks {
+            assert_eq!(FREE_CHECK_EVERY, Duration::from_secs(1));
+            self.ctx.recorded = Duration::from_millis(880);
+            audio::now() - 880 * MS
+        }
+
         fn start(&self, at: Ticks) -> Step {
             let stops = Arc::clone(&self.stops);
             Step::Send(ToFrames::Start(
@@ -3083,11 +3101,13 @@ mod tests {
 
     #[test]
     fn low_free_space_stops_with_disk_full_within_two_seconds() {
-        let r = rig(100 * 1024 * 1024);
-        let s = audio::now();
+        let mut r = rig(100 * 1024 * 1024);
+        let s = r.near_disk_check();
         let t0 = Instant::now();
         let (out, done) = r.kept(vec![r.start(s), Step::Frame(s)]);
-        assert!(t0.elapsed() < Duration::from_secs(2));
+        let elapsed = r.ctx.recorded + t0.elapsed();
+        assert!(elapsed >= FREE_CHECK_EVERY);
+        assert!(elapsed < Duration::from_secs(2));
         assert_eq!(done.reason, StopReason::DiskFull);
         assert_eq!(*r.stops.lock().unwrap(), vec![StopReason::DiskFull]);
         // The screen stayed still: its frame goes in again at the end, so the video track
@@ -3249,10 +3269,12 @@ mod tests {
     #[test]
     fn zero_frame_stops_carry_disk_full_and_write_failed_reasons() {
         // Low free space triggers DiskFull with zero video frames captured.
-        let r = rig(100 * 1024 * 1024);
-        let s = audio::now();
+        let mut r = rig(100 * 1024 * 1024);
+        let s = r.near_disk_check();
         let mut out = Written::default();
+        let t0 = Instant::now();
         let ended = r.try_run(vec![r.start(s)], &mut out);
+        assert!(r.ctx.recorded + t0.elapsed() >= FREE_CHECK_EVERY);
         assert_eq!(*r.stops.lock().unwrap(), vec![StopReason::DiskFull]);
         assert!(
             matches!(ended, Err(MediaError::DiskFull)),
