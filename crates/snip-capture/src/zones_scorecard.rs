@@ -319,7 +319,10 @@ fn page_tree_of(layout: &Layout, raw: &Raw, scale: u32) -> Option<ZoneTree> {
 /// The default pick at `p` and every level the wheel can reach.
 fn pick_at(tree: &ZoneTree, p: Point, scale: u32) -> (Option<Rect>, Vec<Rect>) {
     let mut chain = tree.chain(p);
-    let pick = ZoneLevel::default().build(&mut chain, ZoneScale::new(scale));
+    let mut level = ZoneLevel::default();
+    let rules = ZoneScale::new(scale);
+    let pick = level.build(&mut chain, rules);
+    level.expand_wheel(tree, p, rules, &mut chain);
     (pick.map(|z| z.rect), chain.iter().map(|z| z.rect).collect())
 }
 
@@ -1805,13 +1808,15 @@ fn wheel_path(tree: &ZoneTree, at: [i32; 2], notch: i32) -> Vec<[i32; 4]> {
             r.bottom - ORIGIN[1],
         ]
     };
-    let mut chain = tree.chain(to_point(at, 100));
+    let p = to_point(at, 100);
+    let mut chain = tree.chain(p);
     let mut level = ZoneLevel::default();
     let mut path: Vec<[i32; 4]> = level
         .build(&mut chain, ZoneScale::new(100))
         .map(|z| dip(z.rect))
         .into_iter()
         .collect();
+    level.expand_wheel(tree, p, ZoneScale::new(100), &mut chain);
     for _ in 0..20 {
         match level.wheel(&chain, notch).map(|z| dip(z.rect)) {
             Some(r) if path.last() != Some(&r) => path.push(r),

@@ -2109,6 +2109,45 @@ fn a_first_light_in_the_gap_picks_the_list_but_following_still_bridges_to_the_ro
 }
 
 #[test]
+fn wheel_steps_between_crossing_page_parts_and_a_click_takes_the_held_tab() {
+    let page = zone(rect(110, 150, 880, 580), ZoneKind::Part, 50_030);
+    let header = zone(rect(110, 150, 880, 260), ZoneKind::Part, 50_026);
+    let tab = zone(rect(160, 192, 340, 252), ZoneKind::Part, 50_019);
+    let post = zone(rect(200, 200, 364, 560), ZoneKind::Part, 50_026);
+    let action = zone(rect(210, 210, 280, 250), ZoneKind::Part, 50_000);
+    let link = zone(rect(290, 215, 350, 285), ZoneKind::Part, 50_005);
+    let tree = ZoneTree::new(window(), [page, header, tab, post, action, link]);
+    let overlay = settled_overlay(true);
+    let mut state = overlay.state.borrow_mut();
+    state.zone_source = Some(Box::new(app_zones(tree, None)));
+    let lit = |state: &State| state.session.as_ref().unwrap().selection.zone();
+    state.on_move(ON_BUTTON, false);
+    state.on_loupe_timer(Instant::now() + Duration::from_secs(1));
+    assert_eq!(lit(&state), Some(post.rect));
+    for (delta, want) in [
+        (-120, tab),
+        (-120, action),
+        (120, tab),
+        (120, post),
+        (-120, tab),
+    ] {
+        assert!(state.zone_wheel(delta));
+        assert_eq!(lit(&state), Some(want.rect));
+    }
+    // Another link in the post now wins the ordinary walk.
+    let next = at(310, 230);
+    state.on_move(next, false);
+    assert_eq!(lit(&state), Some(tab.rect));
+    state.on_down(next);
+    state.on_up(next);
+    drop(state);
+    assert_eq!(
+        selection_and_strip(&overlay).0,
+        Some(Region::Rect(tab.rect))
+    );
+}
+
+#[test]
 fn zone_settled_click_before_the_light_takes_the_zone_only_where_the_selection_stands() {
     // Quick markup: a click on an unlit button takes it; a drag from there draws.
     let overlay = settled_overlay(true);

@@ -1130,6 +1130,13 @@ impl ZoneTree {
         self.revision
     }
 
+    fn alternate_at(&self, p: Point) -> Option<&Self> {
+        self.alternate
+            .iter()
+            .find(|(regions, _)| regions.iter().any(|r| r.contains(p)))
+            .map(|(_, tree)| tree)
+    }
+
     /// [`ZoneTree::at_scale`] at 100 %.
     pub fn new(window: Rect, inner: impl IntoIterator<Item = Zone>) -> ZoneTree {
         ZoneTree::at_scale(window, inner, ZoneScale::new(100))
@@ -1633,10 +1640,8 @@ impl ZoneTree {
                 return at;
             }
         }
-        for (bounds, tree) in &self.alternate {
-            if bounds.iter().any(|r| r.contains(p)) {
-                return tree.chain_into(p, out);
-            }
+        if let Some(tree) = self.alternate_at(p) {
+            return tree.chain_into(p, out);
         }
         out.clear();
         let Some(page) = &self.page else {
@@ -1916,12 +1921,155 @@ pub struct ZoneLevel {
     default: usize,
     /// A first-light choice still under the pointer as it drifts.
     settled: Option<Rect>,
+    /// The placement checked on a wheel step and its extra node indices.
+    /// Zero means unchecked or absent (node zero is always the window).
+    wheel_tree: u64,
+    extra: [u32; 2],
 }
 
 impl ZoneLevel {
     /// Whether a wheel step is keeping this level above or below the default.
     pub fn holds(&self, rect: Rect) -> bool {
         self.held == Some(rect)
+    }
+
+    /// Remember the alternate branch only while a wheel choice is held.
+    pub fn expanded_hold(&self, p: Point) -> Option<Self> {
+        if self.wheel_tree != 0 && self.extra[0] != 0 && self.held.is_some_and(|r| r.contains(p)) {
+            Some(*self)
+        } else {
+            None
+        }
+    }
+
+    /// A move within a held tab may now hit a different control behind it.
+    /// Reuse at most two nodes, only in the same immutable placement.
+    pub fn restore_wheel(
+        &mut self,
+        previous: Self,
+        tree: &ZoneTree,
+        p: Point,
+        scale: ZoneScale,
+        chain: &mut Vec<Zone>,
+    ) -> Option<Zone> {
+        let held = previous.held?;
+        let tree = tree.alternate_at(p).unwrap_or(tree);
+        if tree.revision != previous.wheel_tree || !held.contains(p) {
+            return None;
+        }
+        let bounds = Self::page_bounds(chain)?;
+        let choices = previous.extra.map(|i| tree.nodes[i as usize].zone);
+        if !holds(&bounds, &held)
+            || !choices
+                .iter()
+                .any(|z| z.kind == ZoneKind::Part && z.rect == held)
+        {
+            return None;
+        }
+        for z in choices {
+            if z.kind == ZoneKind::Part && z.rect.contains(p) && holds(&bounds, &z.rect) {
+                self.insert_choice(chain, scale, z);
+            }
+        }
+        self.wheel_tree = tree.revision;
+        self.extra = previous.extra;
+        self.held = Some(held);
+        self.pick(chain)
+    }
+
+    // A renderer or wrapper can have absorbed the Document. Stay inside
+    // the visible page, including its monitor clip. Leave dialogs alone.
+    fn page_bounds(chain: &[Zone]) -> Option<Rect> {
+        if chain
+            .iter()
+            .any(|z| z.kind == ZoneKind::Covered || matches!(z.control, 50_009 | 50_032))
+        {
+            return None;
+        }
+        chain
+            .iter()
+            .find(|z| z.kind == ZoneKind::Part && (z.control == 50_030 || is_group(z.control)))
+            .map(|z| z.rect)
+    }
+
+    fn insert_choice(&mut self, chain: &mut Vec<Zone>, scale: ZoneScale, z: Zone) -> bool {
+        let size = area(&z.rect);
+        let at = chain.partition_point(|level| area(&level.rect) > size);
+        if at == 0
+            || scale.near(&chain[at - 1].rect, &z.rect)
+            || chain
+                .get(at)
+                .is_some_and(|next| area(&next.rect) == size || scale.near(&z.rect, &next.rect))
+        {
+            return false;
+        }
+        chain.insert(at, z);
+        if at <= self.default {
+            self.default += 1;
+        }
+        true
+    }
+
+    /// A page can put two surfaces under the same point without telling us
+    /// which was painted last. Only an explicit wheel step visits the other
+    /// branch. Add at most two whole hits, smallest first (e.g. a button
+    /// inside a tab). Sort by area without changing the order or the default
+    /// of the already built levels. The hover path itself stays nested.
+    pub fn expand_wheel(
+        &mut self,
+        tree: &ZoneTree,
+        p: Point,
+        scale: ZoneScale,
+        chain: &mut Vec<Zone>,
+    ) {
+        if self.wheel_tree != 0 || tree.native.is_some() {
+            return;
+        }
+        let Some(lit) = chain.get(self.default) else {
+            return;
+        };
+        if lit.kind != ZoneKind::Part
+            || !is_group(lit.control)
+            || !chain.last().is_some_and(|z| z.rect.contains(p))
+        {
+            return;
+        }
+        let Some(bounds) = Self::page_bounds(chain) else {
+            return;
+        };
+        let web = |z: &Zone| matches!(z.control, 50_030 | LAYOUT_GROUP | ITEM_GROUP);
+        let in_page = chain.iter().any(web);
+        let tree = tree.alternate_at(p).unwrap_or(tree);
+        self.wheel_tree = tree.revision;
+        self.extra = [0; 2];
+        let mut smallest_area = None;
+        for &index in tree.placed.iter().rev() {
+            let z = tree.nodes[index as usize].zone;
+            if z.kind != ZoneKind::Part
+                || !z.rect.contains(p)
+                || !holds(&bounds, &z.rect)
+                || !(in_page || web(&z))
+                || !(is_group(z.control) || matches!(z.control, 50_000 | 50_004 | 50_005 | 50_019))
+                || !scale.worth_default(&z)
+            {
+                continue;
+            }
+            // Keep a close frame around a control, but do not make a
+            // large container another stop on the way to a small action.
+            if let Some(inner) = smallest_area
+                && is_group(z.control)
+                && inner < area(&z.rect).div_ceil(2)
+            {
+                break;
+            }
+            if !self.insert_choice(chain, scale, z) {
+                continue;
+            }
+            self.extra[usize::from(smallest_area.is_some())] = index;
+            if smallest_area.replace(area(&z.rect)).is_some() {
+                break;
+            }
+        }
     }
 
     /// Follow the same wheel choice when a cover changes its visible bounds.
@@ -2023,6 +2171,7 @@ impl ZoneLevel {
         scale: ZoneScale,
         mut selected: Option<&mut u16>,
     ) -> Option<Zone> {
+        self.wheel_tree = 0;
         self.settled = None;
         let mut w = 0usize;
         for i in 0..chain.len() {
@@ -2233,6 +2382,7 @@ impl ZoneLevel {
 
     /// Back to the default level, as at the start of a session.
     pub fn reset(&mut self) {
+        self.wheel_tree = 0;
         self.held = None;
         self.settled = None;
     }
@@ -2565,6 +2715,71 @@ mod tests {
         right: 1000,
         bottom: 800,
     };
+
+    #[test]
+    fn crossing_choices_leave_the_default_and_every_previous_wheel_step_in_order() {
+        let page = part(rect(0, 80, 980, 800), 50_030);
+        let header = part(rect(0, 80, 965, 178), 50_026);
+        let column = part(rect(210, 80, 950, 800), LAYOUT_GROUP);
+        let post = part(rect(210, 80, 640, 210), ITEM_GROUP);
+        let tab = part(rect(170, 90, 300, 150), 50_019);
+        let p = point(240, 110);
+        let tree = ZoneTree::new(WINDOW, [page, header, tab, column, post]);
+        let mut chain = tree.chain(p);
+        let mut level = ZoneLevel::default();
+        let scale = ZoneScale::new(100);
+        let lit = level.build(&mut chain, scale).unwrap();
+        assert_eq!(lit.rect, post.rect);
+        assert_eq!(rects(&chain), [WINDOW, page.rect, column.rect, post.rect]);
+        for _ in 0..2 {
+            level.expand_wheel(&tree, p, scale, &mut chain);
+            assert_eq!(level.pick(&chain), Some(lit));
+            assert_eq!(level.wheel(&chain, i32::MAX), Some(chain[0]));
+            for z in &chain[1..] {
+                assert_eq!(level.wheel(&chain, -1), Some(*z));
+            }
+            assert_eq!(level.wheel(&chain, 1), Some(lit));
+        }
+        assert_eq!(
+            rects(&chain),
+            [WINDOW, page.rect, column.rect, post.rect, tab.rect]
+        );
+        assert_eq!(tree.chain(p).len(), 4);
+    }
+
+    #[test]
+    fn a_wheel_choice_stays_inside_the_visible_page_and_its_original_tree() {
+        let page = part(rect(0, 80, 980, 800), 50_030);
+        let column = part(rect(220, 80, 950, 800), 50_026);
+        let header = part(rect(0, 80, 965, 178), 50_026);
+        let tree = ZoneTree::new(WINDOW, [page, header, column]);
+        let scale = ZoneScale::new(100);
+        let p = point(350, 125);
+        let mut chain = tree.chain(p);
+        let mut level = ZoneLevel::default();
+        let lit = level.build(&mut chain, scale).unwrap();
+        level.expand_wheel(&tree, p, scale, &mut chain);
+        assert_eq!(level.wheel(&chain, -1).unwrap().rect, header.rect);
+        let prior = level.expanded_hold(p).unwrap();
+        assert!(level.expanded_hold(point(350, 178)).is_none());
+        for next in [tree.clone(), ZoneTree::new(WINDOW, [page, column])] {
+            let mut chain = next.chain(p);
+            if next.revision() == tree.revision() {
+                for z in &mut chain {
+                    z.rect.left = z.rect.left.max(200);
+                }
+            }
+            let mut level = ZoneLevel::default();
+            assert_eq!(level.build(&mut chain, scale), Some(lit));
+            assert!(
+                level
+                    .restore_wheel(prior, &next, p, scale, &mut chain)
+                    .is_none()
+            );
+            level.expand_wheel(&next, p, scale, &mut chain);
+            assert_eq!(level.wheel(&chain, -1), Some(lit));
+        }
+    }
 
     #[test]
     fn zones_run_from_largest_to_smallest_even_across_branches() {
