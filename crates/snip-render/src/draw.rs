@@ -331,6 +331,8 @@ enum Reuse {
 
 /// One entry per visible blur, with its cache decision and its pixels once ready.
 struct BlurResult {
+    // Exclusions to carry forward when another filter reads this one.
+    exclusions: Option<u64>,
     reuse: Reuse,
     bitmap: Option<Obscured>,
 }
@@ -641,7 +643,7 @@ fn prior_touches_input(p: &mut Painter<'_>, prior: &[Drawn<'_>], input: Rect) ->
 }
 
 /// Look up each visible blur as we work out its key from the picture and the
-/// stamps up to that blur, together with all source exclusions.
+/// stamps up to that blur, together with the exclusions reaching its input.
 fn blur_results(
     p: &mut Painter<'_>,
     list: &PaintList<'_>,
@@ -655,14 +657,10 @@ fn blur_results(
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let origin = backing.map(|b| (b.origin.x, b.origin.y));
     origin.hash(&mut h);
-    // A black box changes the source even for earlier filters. Include
-    // draft geometry, which has no stamp, as well as committed boxes.
-    let coords = |r: Rect| (r.left, r.top, r.right, r.bottom);
-    list.crop.map(coords).hash(&mut h);
-    for area in list.boxes() {
-        Some(coords(area)).hash(&mut h);
-    }
-    None::<(i32, i32, i32, i32)>.hash(&mut h);
+    let boxes = list.boxes().next().is_some();
+    // Never share the unrestricted block-means path with a masked input.
+    let masked = boxes || list.crop.is_some();
+    masked.hash(&mut h);
     let objects = &list.objects;
     let mut start = 0;
     let mut stamped = true;
@@ -670,6 +668,11 @@ fn blur_results(
     let under = backing.map(|b| &b.image.bitmap);
     for s in shown {
         for d in &objects[start..=s.index] {
+            // Boxes are fully described by their pixel bounds and order
+            // below, including a moving box without a stamp.
+            if matches!(d.object, Object::Redaction(_)) {
+                continue;
+            }
             if let Some(st) = d.stamp {
                 if stamped {
                     st.hash(&mut h);
@@ -678,13 +681,15 @@ fn blur_results(
                 stamped = false;
             }
         }
-        let key = stamped.then(|| match s.cut {
-            None => h.finish(),
-            Some(cut) => {
-                let mut piece = h.clone();
-                (cut.left, cut.top).hash(&mut piece);
-                piece.finish()
-            }
+        let exclusions = if stamped && masked {
+            filter_exclusions(list, boxes, s, shown, &results)
+        } else {
+            None
+        };
+        let key = stamped.then(|| {
+            let mut piece = h.clone();
+            (exclusions, s.cut.map(|r| (r.left, r.top))).hash(&mut piece);
+            piece.finish()
         });
         let bitmap = key.and_then(|k| p.kept_blur(k, under, s.out));
         let reuse = match key {
@@ -692,10 +697,57 @@ fn blur_results(
             Some(k) => Reuse::Keep(k),
             None => Reuse::Scratch,
         };
-        results.push(BlurResult { reuse, bitmap });
+        results.push(BlurResult {
+            exclusions,
+            reuse,
+            bitmap,
+        });
         start = s.index + 1;
     }
     results
+}
+
+/// A selection edge matters only where the filter reads. An earlier
+/// filter may relay an exclusion outside that rectangle, even through
+/// several intervening filters. Its own key already covers that chain.
+fn filter_exclusions(
+    list: &PaintList<'_>,
+    boxes: bool,
+    s: &Shown,
+    shown: &[Shown],
+    prior: &[BlurResult],
+) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut hash: Option<std::hash::DefaultHasher> = None;
+    let visible = list.crop.map_or(Some(s.input), |c| c.intersect(&s.input));
+    if visible != Some(s.input) {
+        (0u8, visible).hash(hash.get_or_insert_default());
+    }
+    if boxes {
+        let mut order = 0usize;
+        for (i, d) in list.objects.iter().enumerate() {
+            let Object::Redaction(b) = d.object else {
+                order += 1;
+                continue;
+            };
+            // A later box masks only the backing. An earlier one also
+            // paints over marks in sequence, even beyond the crop.
+            let before = i < s.index;
+            let area = if before { Some(s.input) } else { visible };
+            if let Some(r) = area.and_then(|a| a.intersect(&b.rect.whole_pixels())) {
+                (1u8, before.then_some(order), r).hash(hash.get_or_insert_default());
+            }
+        }
+    }
+    for (prev, result) in shown.iter().zip(prior) {
+        if let Some(key) = result.exclusions
+            && prev.index < s.index
+            && prev.cut.unwrap_or(prev.out).intersect(&s.input).is_some()
+        {
+            (2u8, list.objects[prev.index].stamp, prev.cut, key).hash(hash.get_or_insert_default());
+        }
+    }
+    hash.map(|h| h.finish())
 }
 
 /// The blurs that show in the painter's visible area, front to back worked out (a blur
@@ -2209,6 +2261,135 @@ mod tests {
             look: BlurLook::Pixelate,
             strength,
         })
+    }
+
+    #[test]
+    fn resizing_a_distant_selection_keeps_the_blur() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let size = Size { w: 640, h: 128 };
+        let image = r.image(&patterned_bitmap(size.w, size.h)).unwrap();
+        let backing = Backing {
+            image: &image,
+            origin: Point::default(),
+        };
+        for before in [false, true] {
+            let mut target = r.offscreen(size).unwrap();
+            let mut doc = Document::new(size);
+            let mask = |x| {
+                Object::Redaction(snip_draw::Redaction {
+                    rect: RectF {
+                        left: x,
+                        top: 25.,
+                        right: x + 25.,
+                        bottom: 70.,
+                    },
+                })
+            };
+            let hidden = before.then(|| doc.add(mask(405.)));
+            doc.add(blur_obj(20., 20., 120., 100., BlurLook::Blur));
+            for right in [640, 639, 480] {
+                let clip = Rect {
+                    left: 0,
+                    top: 0,
+                    right,
+                    bottom: 128,
+                };
+                let mut p = target.begin().unwrap();
+                p.clear([0; 4]);
+                let draft = mask(right as f32 - 40.);
+                let list = paint_list(&doc, before.then_some(&draft), hidden).within(clip);
+                paint_document_list(
+                    &mut p,
+                    Some(&backing),
+                    &list,
+                    ViewTransform::IDENTITY,
+                    None,
+                    [0; 4],
+                    false,
+                    1.,
+                );
+                p.finish().unwrap();
+                assert_eq!(
+                    target.res.scratch.made(),
+                    1,
+                    "right {right}, earlier box {before}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn crop_and_draft_box_changes_reach_through_a_chain_of_filters() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let size = Size { w: 256, h: 64 };
+        let mut src = Bitmap::new(size);
+        for (i, p) in src.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *p = [
+                0,
+                0,
+                if (120..135).contains(&(i % 256)) {
+                    255
+                } else {
+                    0
+                },
+                255,
+            ];
+        }
+        let image = r.image(&src).unwrap();
+        let backing = Backing {
+            image: &image,
+            origin: Point::default(),
+        };
+        let mut doc = Document::new(size);
+        // Each block reads half of the previous block. Only the first
+        // touches the secret, and the third never touches the first.
+        for x in [120., 135., 150.] {
+            doc.add(blur_obj(x, 10., x + 30., 40., BlurLook::Pixelate));
+        }
+        for boxed in [false, true] {
+            let mut target = r.offscreen(size).unwrap();
+            for left in [10, 11, 135, 12, 135] {
+                let clip = Rect {
+                    left: if boxed { 0 } else { left },
+                    top: 0,
+                    right: 256,
+                    bottom: 64,
+                };
+                let mask = Object::Redaction(snip_draw::Redaction {
+                    rect: Rect {
+                        left: 0,
+                        right: left,
+                        ..clip
+                    }
+                    .into(),
+                });
+                let list = paint_list(&doc, boxed.then_some(&mask), None).within(clip);
+                let paint = |target: &mut Target| {
+                    let mut p = target.begin().unwrap();
+                    p.clear([0; 4]);
+                    paint_document_list(
+                        &mut p,
+                        Some(&backing),
+                        &list,
+                        ViewTransform::IDENTITY,
+                        None,
+                        [0; 4],
+                        false,
+                        1.,
+                    );
+                    p.finish().unwrap();
+                    target.read_back().unwrap()
+                };
+                let result = paint(&mut target);
+                assert_eq!(
+                    result,
+                    paint(&mut r.offscreen(size).unwrap()),
+                    "left {left}, box {boxed}"
+                );
+                assert_eq!(result.pixel(165, 25).unwrap()[2] == 0, left == 135);
+                assert_eq!(target.res.scratch.made(), if left < 12 { 3 } else { 6 });
+            }
+        }
     }
 
     #[test]
