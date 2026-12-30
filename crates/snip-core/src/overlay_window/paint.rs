@@ -2393,8 +2393,10 @@ mod key_tests {
         let mut next = first.clone();
         for (i, (a, b)) in first
             .bgra
-            .chunks_exact_mut(4)
-            .zip(next.bgra.chunks_exact_mut(4))
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(next.bgra.as_chunks_mut::<4>().0)
             .enumerate()
         {
             let (x, y) = (i % 320, i / 320);

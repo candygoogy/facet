@@ -1434,7 +1434,7 @@ mod tests {
         let row = bounds.width() as usize * 4;
         let ys = BAND..2 * BAND;
         let mut pixels = vec![0; byte_len(bounds)];
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             px[3] = 77;
         }
         for colour in [None, Some(ys.end - 1), Some(ys.start + 3), Some(ys.start)] {
@@ -1452,7 +1452,7 @@ mod tests {
                         y
                     } * row;
                     expected[at..at + row].copy_from_slice(&pixels[y * row..(y + 1) * row]);
-                    for px in expected[at..at + row].chunks_exact_mut(4) {
+                    for px in expected[at..at + row].as_chunks_mut::<4>().0 {
                         px[3] = 255;
                     }
                 }
