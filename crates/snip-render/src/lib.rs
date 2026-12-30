@@ -161,7 +161,8 @@ pub use painter::{
     Backdrop, Dashes, ICON_FONT, Painter, SpotlightLayer, TextAlign, TextStyle, UI_FONT,
 };
 pub use painter::{
-    CaptionCaret, CaptionHit, CaptionMove, caption_fonts, caption_hit, caption_move, caption_size,
+    CaptionCaret, CaptionHit, CaptionMove, caption_caret, caption_fonts, caption_hit, caption_move,
+    caption_size,
 };
 #[cfg(feature = "test-support")]
 pub use picture_test::{assert_picture, write_picture};
