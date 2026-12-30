@@ -11,7 +11,7 @@ use snip_ipc::OpenFailure;
 use snip_render::{ToastKind, ToastSays};
 use snip_win::open_with::{Media, media};
 use snip_win::taskbar::Task;
-use snip_win::transfer_file::local_document;
+use snip_win::transfer_file::document_path;
 
 use super::{App, Start, UiWindow};
 use crate::open_picture::{OPEN_BUSY, OpenedPicture, finish_cold_open, read_picture_file};
@@ -61,8 +61,8 @@ thread_local! {
 }
 
 fn prepare(path: &Path) -> Opened {
-    if !local_document(path) {
-        return Opened::Problem("Choose a file on this PC");
+    if !document_path(path) {
+        return Opened::Problem("Choose a picture and check the drive is connected");
     }
     match media(path) {
         Some(Media::Picture) => Opened::Picture(read_picture_file(path)),

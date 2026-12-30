@@ -13,19 +13,43 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_TYPE_DISK, GetDriveTypeW, GetFileType, SECURITY_ANONYMOUS,
 };
 use windows::Win32::System::WindowsProgramming::{
-    DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE,
+    DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOTE, DRIVE_REMOVABLE,
 };
 use windows::core::PCWSTR;
 
 use crate::open_with::{Media, media};
 
-fn drive(path: &Path) -> Option<u8> {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Root {
+    Drive(u8),
+    Share,
+}
+
+fn document_root(path: &Path) -> Option<Root> {
     let mut parts = path.components();
     let Component::Prefix(prefix) = parts.next()? else {
         return None;
     };
-    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
-        return None;
+    let root = match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Root::Drive(letter),
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+            for part in [server.to_str()?, share.to_str()?] {
+                if part.is_empty()
+                    || part.ends_with([' ', '.'])
+                    || part.chars().any(|c| c < ' ' || r#"<>:"/\|?*"#.contains(c))
+                {
+                    return None;
+                }
+            }
+            if share.eq_ignore_ascii_case("pipe")
+                || share.eq_ignore_ascii_case("mailslot")
+                || share.eq_ignore_ascii_case("IPC$")
+            {
+                return None;
+            }
+            Root::Share
+        }
+        _ => return None,
     };
     if parts.next()? != Component::RootDir || path.file_name().is_none() {
         return None;
@@ -51,20 +75,35 @@ fn drive(path: &Path) -> Option<u8> {
             return None;
         }
     }
-    Some(letter)
+    Some(root)
 }
 
-/// Explorer opens local files only. Don't treat an arbitrary command line,
-/// network path, mapped network drive or device name as a user's document.
-pub fn local_document(path: &Path) -> bool {
-    drive(path).is_some_and(|letter| {
+/// Only ordinary file paths from an explicit user choice. Drive queries
+/// and file access belong on a worker, never the launching UI thread.
+pub fn document_path(path: &Path) -> bool {
+    document_root(path).is_some_and(|root| {
+        let Root::Drive(letter) = root else {
+            return true;
+        };
         let root = [letter as u16, b':' as u16, b'\\' as u16, 0];
-        // SAFETY: root is a NUL-terminated drive root, live for the call.
         matches!(
+            // SAFETY: root is a NUL-terminated drive root, live for the call.
             unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) },
-            DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_CDROM | DRIVE_RAMDISK
+            DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_CDROM | DRIVE_RAMDISK | DRIVE_REMOTE
         )
     })
+}
+
+fn opening_error(e: &io::Error) -> &'static str {
+    match e.raw_os_error() {
+        Some(32 | 33) => "Another app is using the video. Close it and try again",
+        Some(2 | 3 | 15 | 21 | 1167) => "Can’t find the video. Check the drive is connected",
+        Some(53 | 54 | 59 | 64 | 67 | 121 | 1201 | 1222 | 1231 | 1232 | 2250) => {
+            "Can’t reach the video. Check your network connection"
+        }
+        Some(5) => "Couldn’t open the video. Check you have permission to read it",
+        _ => "Can’t read the video. Check the drive or network connection",
+    }
 }
 
 /// Held by the external clip window and its export jobs. Even an alias of
@@ -74,14 +113,10 @@ pub struct ExternalClip(File);
 impl ExternalClip {
     /// On the helper's worker. Validate again even when Core supplied the path.
     pub fn open(path: &Path) -> Result<Self, &'static str> {
-        if media(path) != Some(Media::Clip) || !local_document(path) {
-            return Err("Choose an MP4 on this PC and check the drive is connected");
+        if media(path) != Some(Media::Clip) || !document_path(path) {
+            return Err("Choose an MP4 and check the drive is connected");
         }
-        let mut file = read_only(path).map_err(|e| match e.raw_os_error() {
-            Some(32 | 33) => "Another app is using the video. Close it and try again",
-            Some(2 | 3 | 21 | 1167) => "Can’t find the video. Check the drive is connected",
-            _ => "Couldn’t open the video. Check you have permission to read it",
-        })?;
+        let mut file = read_only(path).map_err(|e| opening_error(&e))?;
         validate(&mut file).map_err(|e| match e.kind() {
             io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
                 "This video is damaged or hasn’t finished saving"
@@ -163,7 +198,7 @@ impl Snapshot {
     /// Take a stable copy after successful finalisation. Holding the source
     /// read-only denies concurrent writes and renames for the entire copy.
     pub fn clip(folder: &Path, source: &Path, cancelled: &dyn Fn() -> bool) -> io::Result<Self> {
-        if media(source) != Some(Media::Clip) || !local_document(source) {
+        if media(source) != Some(Media::Clip) || !document_path(source) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let mut input = read_only(source)?;
@@ -261,10 +296,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_drive_paths_and_plain_files() {
+    fn only_drive_or_share_paths_and_plain_files() {
         for name in [
-            r"\\example\files\a.mp4",
-            r"\\?\UNC\example\files\a.png",
+            r"\\example\films\my clip.mp4",
+            r"\\?\UNC\example\films\ö.mp4",
+        ] {
+            assert_eq!(document_root(Path::new(name)), Some(Root::Share));
+        }
+        for code in [53, 64, 67, 1231] {
+            assert!(opening_error(&io::Error::from_raw_os_error(code)).contains("network"));
+        }
+        for code in [2, 21, 1167] {
+            assert!(opening_error(&io::Error::from_raw_os_error(code)).contains("drive"));
+        }
+        for name in [
+            r"\\example\pipe\a.mp4",
+            r"\\?\UNC\example\IPC$\a.png",
             r"C:a.png",
             r"D:\a\..\b.jpg",
             r"D:\a.png:stream.mp4",
@@ -274,10 +321,10 @@ mod tests {
             r"D:\x\LPT2 .png",
             r"D:\a\foo. \x.jpg",
         ] {
-            assert_eq!(drive(Path::new(name)), None);
+            assert_eq!(document_root(Path::new(name)), None);
         }
         for name in [r"D:\folder\cat 🐈.jpg", r"\\?\D:\folder\ö.mp4"] {
-            assert_eq!(drive(Path::new(name)), Some(b'D'));
+            assert_eq!(document_root(Path::new(name)), Some(Root::Drive(b'D')));
         }
     }
 
