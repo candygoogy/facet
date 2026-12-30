@@ -56,6 +56,10 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: bash .github/scripts/desktop-changes.sh >> "$GITHUB_OUTPUT"
 
+      - name: Test installer script safety
+        if: steps.changes.outputs.desktop != 'false'
+        run: python3 installer/test_installer.py -v
+
   fmt:
     name: rustfmt
     needs: paths
@@ -80,7 +84,7 @@ jobs:
     needs: paths
     if: needs.paths.outputs.desktop != 'false'
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -133,7 +137,7 @@ jobs:
     needs: paths
     if: needs.paths.outputs.desktop != 'false'
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     env:
       # Use Rust's bundled linker for the test binaries only.
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
@@ -148,7 +152,7 @@ jobs:
 
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
-          tool: nextest
+          tool: nextest@0.9.152
 
       # Install nextest first so an early download failure cannot save an empty
       # cache under the primary key. save-if restricts writes to main, and
@@ -170,6 +174,7 @@ jobs:
           name: junit
           path: target/nextest/ci/junit.xml
           if-no-files-found: warn
+          retention-days: 14
 
   # Independent runners keep GPUI's feature set separate and avoid serialising
   # two full release links on one Cargo target directory.
@@ -177,7 +182,7 @@ jobs:
     needs: paths
     if: needs.paths.outputs.desktop != 'false'
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -215,7 +220,7 @@ jobs:
     needs: [paths, clippy, programs]
     if: ${{ !cancelled() && needs.paths.result == 'success' && needs.paths.outputs.desktop != 'false' }}
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 15
     outputs:
       filename: ${{ steps.smoke.outputs.filename }}
       sha256: ${{ steps.smoke.outputs.sha256 }}
@@ -243,12 +248,14 @@ jobs:
 
       - name: Package with Inno Setup 6.7.4
         shell: pwsh
+        timeout-minutes: 10
         run: |
+          $ProgressPreference = 'SilentlyContinue'
           $url = 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe'
           $expected = 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c'
           $download = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
           $inno = Join-Path $env:RUNNER_TEMP 'inno'
-          Invoke-WebRequest -Uri $url -OutFile $download
+          Invoke-WebRequest -Uri $url -OutFile $download -TimeoutSec 120
           if ((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ne $expected) {
             throw 'Inno Setup 6.7.4 download failed SHA-256 verification'
           }
@@ -305,7 +312,7 @@ jobs:
             while ((Get-Date) -lt $deadline) {
               $run = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
               if ($run -and (Get-Core) -and ($run.PSObject.Properties.Value -contains "`"$facetExe`"")) { return }
-              Start-Sleep -Milliseconds 200
+              Start-Sleep -Milliseconds 50
             }
             Get-ChildItem (Join-Path $data 'logs') -ErrorAction SilentlyContinue |
               ForEach-Object { Get-Content -LiteralPath $_.FullName -Tail 40 } | Out-Host
@@ -344,7 +351,7 @@ jobs:
           Wait-Applied
           Invoke-Program $facetExe @('quit') 15
           $deadline = (Get-Date).AddSeconds(15)
-          while ((Get-Core) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
+          while ((Get-Core) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 50 }
           if (Get-Core) { throw 'Core still runs 15 s after quit' }
           Save-Snapshot 'quit'
           if (Test-Restored 'quit') { throw 'Core changed no Windows setting the second time' }
@@ -357,7 +364,7 @@ jobs:
           Invoke-Program (Join-Path $appDir 'unins000.exe') @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') 60
           $deadline = (Get-Date).AddSeconds(15)
           while ((Test-Path -LiteralPath $appDir) -and (Get-Date) -lt $deadline) {
-            Start-Sleep -Milliseconds 200
+            Start-Sleep -Milliseconds 50
           }
           if (Test-Path -LiteralPath $facetExe) {
             throw 'facet.exe still present after uninstall'
