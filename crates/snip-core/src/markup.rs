@@ -243,8 +243,8 @@ impl Press {
     }
 }
 
-/// In the editor, Copy hands off the selection. Cut has already
-/// copied it successfully before the draft can be changed.
+/// The selection to hand to the clipboard owner, or a Cut the editor
+/// has already copied and must keep ahead of pending picture copies.
 #[derive(Debug, Clone)]
 pub(crate) enum CaptionCopy {
     Selected(String),
@@ -2163,6 +2163,76 @@ mod tests {
         m.enable_labels(false);
         assert_eq!(state_of(&m, ControlId::AddText), ControlState::Disabled);
         assert_ne!(m.tools.tool(), Tool::Text);
+    }
+
+    fn quick_caption() -> Markup {
+        let sel = selected(at(100, 100), at(1200, 700));
+        let mut m = markup_for(&sel);
+        click(&mut m, &sel, ControlId::AddText);
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            m.route_pointer(&sel, at(350, 350), kind, NO);
+        }
+        m.copy_caption = |_| panic!("a Quick caption must not wait for the clipboard");
+        for unit in "one".encode_utf16() {
+            m.label_char(unit);
+        }
+        m.label_key(0x0d, false, true, false);
+        for unit in "私🌱".encode_utf16() {
+            m.label_char(unit);
+        }
+        m.label_key(0x41, true, false, false);
+        m
+    }
+
+    #[test]
+    fn quick_caption_copy_and_cut_leave_the_selection_until_the_owner_answers() {
+        let mut m = quick_caption();
+        for key in [b'C', b'X'] {
+            m.label_key(key.into(), true, false, false);
+            assert!(matches!(
+                m.take_caption_copy(),
+                Some(CaptionCopy::Selected(text)) if text == "one\r\n私🌱"
+            ));
+            assert!(m.take_caption_copy().is_none());
+            assert_eq!(draft(&m).text, "one\n私🌱");
+            assert_eq!(draft(&m).selection, Some(0));
+        }
+    }
+
+    #[test]
+    fn a_quick_caption_cut_applies_only_to_the_unchanged_selection() {
+        let cut = |m: &mut Markup| {
+            m.label_key(b'X'.into(), true, false, false);
+            assert!(matches!(
+                m.take_caption_copy(),
+                Some(CaptionCopy::Selected(_))
+            ));
+        };
+        let mut m = quick_caption();
+        cut(&mut m);
+        m.label_key(0x25, false, true, false); // Shift+Left, a different selection.
+        let changed = draft(&m);
+        assert_eq!(m.caption_copied(), Effect::None);
+        assert_eq!(draft(&m), changed);
+
+        m.label_key(b'A'.into(), true, false, false);
+        cut(&mut m);
+        m.label_key(b'C'.into(), true, false, false);
+        assert!(m.take_caption_copy().is_some());
+        assert_eq!(m.caption_copied(), Effect::None);
+        assert_eq!(draft(&m).text, "one\n私🌱");
+
+        cut(&mut m);
+        assert_eq!(m.caption_copied(), Effect::Redraw);
+        assert!(draft(&m).text.is_empty());
+        m.label_key(b'Z'.into(), true, false, false);
+        assert_eq!(draft(&m).text, "one\n私🌱");
+        assert_eq!(draft(&m).selection, Some(0));
+
+        cut(&mut m);
+        m.label_char(b'z'.into());
+        assert_eq!(m.caption_copied(), Effect::None);
+        assert_eq!(draft(&m).text, "z");
     }
 
     #[test]
