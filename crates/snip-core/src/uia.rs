@@ -670,7 +670,7 @@ pub(crate) struct View {
 /// What a provider asks the overlay to do (`wParam` of [`WM_UIA_ACT`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Act {
-    /// Invoke or Toggle: as Enter on the focused control.
+    /// Invoke: as Enter on the focused control.
     Press,
     /// Focus moves to it.
     Focus,
@@ -678,15 +678,18 @@ pub(crate) enum Act {
     Expand,
     /// Its menu closes.
     Collapse,
+    /// Toggle: switches a toggle button's checked state.
+    Toggle,
 }
 
 impl Act {
-    fn wparam(self) -> usize {
+    pub(crate) fn wparam(self) -> usize {
         match self {
             Act::Press => 0,
             Act::Focus => 1,
             Act::Expand => 2,
             Act::Collapse => 3,
+            Act::Toggle => 4,
         }
     }
 
@@ -697,6 +700,7 @@ impl Act {
             1 => Act::Focus,
             2 => Act::Expand,
             3 => Act::Collapse,
+            4 => Act::Toggle,
             _ => return None,
         })
     }
@@ -1189,7 +1193,7 @@ impl IRangeValueProvider_Impl for Node_Impl {
 
 impl IToggleProvider_Impl for Node_Impl {
     fn Toggle(&self) -> windows::core::Result<()> {
-        self.act(Act::Press)
+        self.act(Act::Toggle)
     }
 
     fn ToggleState(&self) -> windows::core::Result<ToggleState> {
@@ -1392,6 +1396,28 @@ impl Uia {
     pub(crate) fn key_of(&self, uid: i32) -> Option<Key> {
         let m = self.shared.lock().ok()?;
         m.tree.by_uid(uid).map(|i| m.tree.elements[i].key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn toggle_provider(&self, hwnd: HWND, uid: i32) -> IToggleProvider {
+        use windows::core::Interface;
+        let simple: IRawElementProviderSimple = node(&self.shared, hwnd.0 as isize, uid).into();
+        // SAFETY: Node_Impl::GetPatternProvider returns a live IToggleProvider when supported.
+        unsafe { simple.GetPatternProvider(UIA_TogglePatternId) }
+            .unwrap()
+            .cast()
+            .unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expand_collapse_provider(&self, hwnd: HWND, uid: i32) -> IExpandCollapseProvider {
+        use windows::core::Interface;
+        let simple: IRawElementProviderSimple = node(&self.shared, hwnd.0 as isize, uid).into();
+        // SAFETY: Node_Impl::GetPatternProvider returns a live IExpandCollapseProvider when supported.
+        unsafe { simple.GetPatternProvider(UIA_ExpandCollapsePatternId) }
+            .unwrap()
+            .cast()
+            .unwrap()
     }
 
     /// The overlay as it is now (`settle`: a drag or a key just ended). The model takes

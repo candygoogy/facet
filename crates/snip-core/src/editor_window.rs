@@ -4108,6 +4108,16 @@ impl State {
             .open_flyout_of(FlyoutKind::Frame(self.frame_panel()), &self.layout);
     }
 
+    pub(super) fn toggle_frame(&mut self) {
+        if self.spotting() {
+            self.leave_spot();
+            self.markup.close_flyout();
+            self.flyout_focus = None;
+        }
+        self.auto.note(self.markup.finish_label(true));
+        self.frame_item(snip_render::FrameItem::Toggle, Point { x: 0, y: 0 });
+    }
+
     fn toggle_flyout(&mut self, kind: FlyoutKind) {
         let same = self
             .markup

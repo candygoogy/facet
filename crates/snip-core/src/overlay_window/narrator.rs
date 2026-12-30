@@ -177,8 +177,8 @@ impl State {
                 let key = match act {
                     Act::Focus => None,
                     Act::Expand if !open => Some(MenuKey::Enter),
-                    Act::Collapse | Act::Press if open => Some(MenuKey::Escape),
-                    Act::Press => Some(MenuKey::Enter),
+                    Act::Collapse | Act::Press | Act::Toggle if open => Some(MenuKey::Escape),
+                    Act::Press | Act::Toggle => Some(MenuKey::Enter),
                     Act::Expand | Act::Collapse => return,
                 };
                 s.focus = Some(id);
@@ -194,7 +194,7 @@ impl State {
                 if act == Act::Focus {
                     s.focus = Some(id);
                     self.redraw();
-                } else if act == Act::Press {
+                } else if matches!(act, Act::Press | Act::Toggle) {
                     self.activate(id);
                 }
             }
@@ -202,7 +202,7 @@ impl State {
                 if act == Act::Focus {
                     s.focus = Some(id);
                     self.redraw();
-                } else if act == Act::Press {
+                } else if matches!(act, Act::Press | Act::Toggle) {
                     self.press_toolbar(id);
                 } else if id == ControlId::RedactOptions {
                     let open = s
