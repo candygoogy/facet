@@ -32,6 +32,12 @@ pub(crate) fn picture(
     let work = crate::app::CountedWork::picture();
     Job::start(wake, move |cancelled| {
         let _work = work;
+        if cancelled() {
+            return Err(snip_win::WinError::new(
+                share::FAILED,
+                windows::Win32::Foundation::E_ABORT.0,
+            ));
+        }
         let copy = snapshot(&folder, &pixels).map_err(|_| {
             snip_win::WinError::new(share::FAILED, windows::Win32::Foundation::E_FAIL.0)
         })?;

@@ -1916,6 +1916,48 @@ mod tests {
     }
 
     #[test]
+    fn windows_review_share_waits_for_the_picture_and_ignores_repeat_presses() {
+        let rect = Rect {
+            left: 0,
+            top: 0,
+            right: 360,
+            bottom: 340,
+        };
+        let hwnd = HWND::default();
+        let (shared, got) = card_state(true, rect, hwnd, None);
+        shared.inner.borrow_mut().hover = Some(PreviewAction::Share);
+        for since in [None, Some(Instant::now())] {
+            shared.inner.borrow_mut().replacing = Some(Replaced {
+                layout: preview_layout(rect, 100, &PreviewNote::None),
+                note: PreviewNote::None,
+                auto_save: false,
+                thumb: None,
+                dark: false,
+                accent: [0; 4],
+                dy: 0.,
+                since,
+            });
+            clicked(&shared, PreviewAction::Share);
+            sharing::handle(
+                &shared,
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN,
+                WPARAM(usize::from(
+                    windows::Win32::UI::Input::KeyboardAndMouse::VK_SPACE.0,
+                )),
+                LPARAM(0),
+            );
+            assert!(got.borrow().is_empty());
+            assert!(!shared.stay_timer.suspended.get());
+        }
+        shared.inner.borrow_mut().replacing = None;
+        clicked(&shared, PreviewAction::Share);
+        clicked(&shared, PreviewAction::Share);
+        assert_eq!(*got.borrow(), [PreviewAction::Share]);
+        shared.hwnd.take();
+    }
+
+    #[test]
     fn share_keeps_the_card_and_resumes_after_failure_without_a_window() {
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
         for animate in [false, true] {

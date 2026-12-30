@@ -104,6 +104,7 @@ fn opening_error(e: &io::Error) -> &'static str {
         Some(53 | 54 | 59 | 64 | 67 | 121 | 1201 | 1222 | 1231 | 1232 | 2250) => {
             "Can’t reach the video. Check your network connection"
         }
+        Some(206) => "The video path is too long. Try a shorter name or folder",
         Some(5) => "Couldn’t open the video. Check you have permission to read it",
         _ => "Can’t read the video. Check the drive or network connection",
     }
@@ -116,11 +117,19 @@ pub struct ExternalClip(File);
 impl ExternalClip {
     /// On the helper's worker. Validate again even when Core supplied the path.
     pub fn open(path: &Path) -> Result<Self, &'static str> {
+        Self::open_unless(path, &|| false)
+    }
+
+    /// Check for a closed window before disk access and between MP4 boxes.
+    pub fn open_unless(path: &Path, cancelled: &dyn Fn() -> bool) -> Result<Self, &'static str> {
+        if cancelled() {
+            return Err("Opening cancelled");
+        }
         if media(path) != Some(Media::Clip) || !document_path(path) {
             return Err("Choose an MP4 and check the drive is connected");
         }
         let mut file = read_only(path).map_err(|e| opening_error(&e))?;
-        validate(&mut file).map_err(|e| match e.kind() {
+        validate(&mut file, cancelled).map_err(|e| match e.kind() {
             io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
                 "This video is damaged or hasn’t finished saving"
             }
@@ -141,12 +150,15 @@ impl ExternalClip {
 
 // Read box headers only, including 64-bit lengths. Check for the movie
 // metadata and media data in either order. The player checks the codecs.
-fn validate(input: &mut File) -> io::Result<u64> {
+fn validate(input: &mut File, cancelled: &dyn Fn() -> bool) -> io::Result<u64> {
     let size = input.metadata()?.len();
     let mut at = 0u64;
     let mut movie = false;
     let mut data = false;
     for _ in 0..100_000 {
+        if cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         if at == size {
             break;
         }
@@ -205,8 +217,14 @@ impl Snapshot {
         if media(source) != Some(Media::Clip) || !document_path(source) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        if cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let mut input = read_only(source)?;
-        let size = validate(&mut input)?;
+        let size = validate(&mut input, cancelled)?;
+        if cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         Self::write(folder, "Recording", "mp4", |out| {
             let mut buffer = vec![0; 256 * 1024];
             let mut left = size;
@@ -332,8 +350,10 @@ mod tests {
 
     #[test]
     fn cancelled_share_never_removes_a_replacement() -> io::Result<()> {
-        let dir = std::env::temp_dir().join(format!("share-replaced-{}", std::process::id()));
-        std::fs::create_dir(&dir)?;
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("share-replaced-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
         let mut copy = Snapshot::write(&dir, "Screenshot", "png", |out| out.write_all(b"mine"))?;
         let path = copy.path().to_owned();
         let other = dir.join("moved.png");
@@ -351,6 +371,17 @@ mod tests {
         std::fs::remove_dir(dir)?;
         assert_eq!(kept.as_deref(), Some(b"later".as_slice()));
         Ok(())
+    }
+
+    #[test]
+    fn windows_review_cancel_before_opening_and_report_long_paths() {
+        let result = Snapshot::clip(
+            Path::new("unused"),
+            Path::new(r"D:\missing\clip.mp4"),
+            &|| true,
+        );
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::Interrupted);
+        assert!(opening_error(&io::Error::from_raw_os_error(206)).contains("shorter"));
     }
 
     #[test]

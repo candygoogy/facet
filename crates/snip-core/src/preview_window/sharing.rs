@@ -24,6 +24,11 @@ fn pause(shared: &Shared) -> Option<(HWND, Point)> {
         return None;
     }
     let mut inner = shared.inner.try_borrow_mut().ok()?;
+    // Until the last frame of the blend the action would refer to the
+    // incoming capture while the old one is still visible.
+    if inner.replacing.is_some() || shared.stay_timer.suspended.get() {
+        return None;
+    }
     let button = anchor(&inner.layout)?;
     shared.stay_timer.suspended.set(true);
     shared.stay_timer.cancel(hwnd);
@@ -53,7 +58,6 @@ fn resume(shared: &Shared) {
 
 pub(super) fn request(shared: &Shared) {
     if pause(shared).is_some() {
-        shared.share.take();
         (shared.on_action)(PreviewAction::Share);
     }
 }
@@ -128,8 +132,8 @@ pub(super) fn handle(shared: &Shared, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 return false;
             };
             let at = if lp.0 == -1 { button } else { client_point(lp) };
-            if popup(hwnd, at).unwrap_or(false) {
-                request(shared);
+            if popup(hwnd, at).unwrap_or(false) && !shared.done.get() {
+                (shared.on_action)(PreviewAction::Share);
             } else {
                 resume(shared);
             }

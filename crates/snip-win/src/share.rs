@@ -95,25 +95,11 @@ impl Prepared {
     }
 
     fn supply(
-        mut self,
+        self,
         data: &DataPackage,
         released: Arc<dyn Fn() + Send + Sync>,
     ) -> windows::core::Result<()> {
         use windows::ApplicationModel::DataTransfer::ShareCompletedEventArgs;
-        let done = released.clone();
-        data.ShareCompleted(
-            &TypedEventHandler::<DataPackage, ShareCompletedEventArgs>::new(move |_, _| {
-                done();
-                Ok(())
-            }),
-        )?;
-        let cancelled = released.clone();
-        data.ShareCanceled(&TypedEventHandler::<DataPackage, IInspectable>::new(
-            move |_, _| {
-                cancelled();
-                Ok(())
-            },
-        ))?;
         let title = match self.kind {
             Media::Picture => "Screenshot",
             Media::Clip => "Screen recording",
@@ -128,10 +114,30 @@ impl Prepared {
         }
         // Keep a read lock as long as Windows keeps the package. A receiver
         // can keep reading even after the source window has been destroyed.
-        self.copy.delivered();
-        let lease = Mutex::new(Some(self.copy));
+        let lease = Arc::new(Mutex::new(Some(self.copy)));
+        let copy = Arc::clone(&lease);
+        let done = released.clone();
+        data.ShareCompleted(
+            &TypedEventHandler::<DataPackage, ShareCompletedEventArgs>::new(move |_, _| {
+                accepted(&copy);
+                done();
+                Ok(())
+            }),
+        )?;
+        let copy = Arc::clone(&lease);
+        let cancelled = released.clone();
+        data.ShareCanceled(&TypedEventHandler::<DataPackage, IInspectable>::new(
+            move |_, _| {
+                cancel_supply(&copy);
+                cancelled();
+                Ok(())
+            },
+        ))?;
         data.Destroyed(&TypedEventHandler::<DataPackage, IInspectable>::new(
             move |_, _| {
+                // In the absence of an explicit cancellation, a target may
+                // still be reading. Leave cleanup to the ordinary sweep.
+                accepted(&lease);
                 lock(&lease).take();
                 released();
                 Ok(())
@@ -139,6 +145,17 @@ impl Prepared {
         ))?;
         Ok(())
     }
+}
+
+fn accepted(lease: &Mutex<Option<Snapshot>>) {
+    if let Some(copy) = lock(lease).as_mut() {
+        copy.delivered();
+    }
+}
+
+fn cancel_supply(lease: &Mutex<Option<Snapshot>>) {
+    let copy = lock(lease).take();
+    drop(copy);
 }
 
 /// Clip commands must not accidentally share an old file while saving a trim.
@@ -340,6 +357,28 @@ impl Drop for Job {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn windows_review_cancellation_releases_the_copy_before_destruction() -> std::io::Result<()> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("share-lease-{}", std::process::id()));
+        for sent in [false, true] {
+            let copy = Snapshot::picture(&dir, b"\x89PNG\r\n\x1a\n\0\0\0\0IEND\xaeB\x60\x82")?;
+            let path = copy.path().to_owned();
+            let lease = Mutex::new(Some(copy));
+            if sent {
+                accepted(&lease);
+            }
+            cancel_supply(&lease);
+            assert_eq!(path.try_exists()?, sent);
+            if sent {
+                std::fs::remove_file(path)?;
+            }
+        }
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn one_click_supplies_only_its_snapshot_even_on_reentry_or_failure() {
