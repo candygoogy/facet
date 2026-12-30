@@ -59,7 +59,8 @@ impl<'a> Picture<'a> {
         let Self::Rows { base, strips } = self else {
             return matches!(self,Self::Finished(b) if b.size==crop.size() && valid(b));
         };
-        if !valid(base)
+        if doc.spotlight().is_some()
+            || !valid(base)
             || base.size != doc.canvas()
             || bounds(base.size).intersect(&crop) != Some(crop)
         {

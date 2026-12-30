@@ -127,8 +127,8 @@ pub use controls::{
     TrayResponse, paint_tray_menu, pin_opacity_thumb_state, place_tray_menu, tray_menu,
 };
 pub use draw::{
-    Backing, PaintList, ViewTransform, annotation_width, paint_caption_frame, paint_document,
-    paint_document_list, paint_list, paint_selection_frame,
+    Backing, PaintList, PreparedFilters, ViewTransform, annotation_width, paint_caption_frame,
+    paint_document, paint_document_list, paint_list, paint_selection_frame,
 };
 pub use drr::{ClockBoost, disable_vblank_virtualization};
 pub use easing::{
@@ -138,7 +138,7 @@ pub use easing::{
 };
 pub use flatten::{
     FlattenDrawing, Flattening, flatten, flatten_image, flatten_parts, paint_capture, painted_rows,
-    ready_rows, start_flatten_image, start_flatten_parts, start_painted_strip,
+    ready_rows, sample_picture, start_flatten_image, start_flatten_parts, start_painted_strip,
 };
 #[cfg(feature = "test-support")]
 pub use last_frame::assert_last_frame_is_settled;

@@ -274,7 +274,10 @@ impl State {
     }
 
     pub(super) fn prepare_preview(&mut self, reuse_hue: bool) {
-        let Some(sheet) = self.sheet() else { return };
+        let Some(sheet) = self.sheet() else {
+            self.reset_samples();
+            return;
+        };
         let Some(frame) = self.markup.doc.frame().cloned() else {
             return;
         };
@@ -283,7 +286,8 @@ impl State {
         let now = Instant::now();
         let matched = matches!(frame.background, Background::Match(_));
         let old = self.framing.as_ref().map(|a| &a.display);
-        let unchanged = old.is_some_and(|d| d.current == Some(rev));
+        let unchanged =
+            old.is_some_and(|d| d.current == Some(rev) && d.generation == self.built_on);
         let was_match = old
             .and_then(|d| d.paper.as_ref())
             .is_some_and(|p| matches!(p.key.background, Background::Match(_)));

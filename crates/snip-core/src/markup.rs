@@ -706,6 +706,9 @@ impl Markup {
     /// [`Markup::take_dirty`] as the few rectangles it is kept in. Their list stays
     /// allocated for the next changes: a stroke's moves take them without allocating.
     pub(crate) fn take_dirty_parts(&mut self) -> std::vec::Drain<'_, Rect> {
+        for area in &mut self.dirty {
+            *area = self.doc.filter_damage((*area).into()).whole_pixels();
+        }
         self.dirty.drain(..)
     }
 
@@ -4047,5 +4050,40 @@ mod tests {
             "click_toolbar(RedactOptions) dropped Effect::Changed from finish_label(true)"
         );
         assert_eq!(m.doc.objects().count(), 1);
+    }
+
+    #[test]
+    fn a_new_box_repaints_the_blur_that_reads_it_even_on_redo() {
+        let (sel, mut m) = with_tool(ControlId::Blur);
+        click(&mut m, &sel, ControlId::Blur);
+        flyout_click(&mut m, &sel, ControlId::BlurLookBlackBox);
+        m.close_flyout();
+        let area = Rect {
+            left: 301,
+            top: 150,
+            right: 460,
+            bottom: 250,
+        };
+        m.doc.add(Object::Blur(snip_draw::Blur {
+            rect: area.into(),
+            look: snip_draw::BlurLook::Blur,
+            strength: 5,
+        }));
+        drop(m.take_dirty_parts());
+        assert_eq!(
+            drag(&mut m, &sel, at(150, 150), at(300, 250)),
+            Route::ToTool(Effect::Changed)
+        );
+        let check = |m: &mut Markup| {
+            assert!(
+                m.take_dirty_parts()
+                    .any(|d| d.intersect(&area) == Some(area))
+            )
+        };
+        check(&mut m);
+        m.undo();
+        check(&mut m);
+        m.redo();
+        check(&mut m);
     }
 }

@@ -1182,6 +1182,38 @@ fn paint_into(
     Ok(target)
 }
 
+/// A native foreground sample. Limit both the read-back and Spotlight's
+/// working area. Ordinary filters keep their picture-space block origins.
+pub fn sample_picture(
+    r: &Renderer,
+    image: &Image,
+    doc: &Document,
+    crop: Rect,
+    area: Rect,
+) -> Option<Bitmap> {
+    if area.width() > 128 || area.height() > 128 || crop.intersect(&area) != Some(area) {
+        return None;
+    }
+    let mut target = r.offscreen(area.size()).ok()?;
+    paint_region(
+        &mut target,
+        image.size(),
+        Some(image),
+        doc,
+        Point::default(),
+        area,
+        Extent::Sample(crop),
+    )
+    .ok()?;
+    target.read_back().ok()
+}
+
+enum Extent {
+    Whole,
+    Band(Rect),
+    Sample(Rect),
+}
+
 /// Paints [`paint`]'s picture of `bounds` into `target`, which has its size: all of it, or
 /// (`band_of`) the part of the painting of `band_of` that `bounds` is.
 fn paint_band(
@@ -1193,16 +1225,57 @@ fn paint_band(
     bounds: Rect,
     band_of: Option<Rect>,
 ) -> Result<(), WinError> {
+    paint_region(
+        target,
+        base,
+        image,
+        doc,
+        origin,
+        bounds,
+        band_of.map_or(Extent::Whole, Extent::Band),
+    )
+}
+
+fn paint_region(
+    target: &mut Target,
+    base: Size,
+    image: Option<&Image>,
+    doc: &Document,
+    origin: Point,
+    bounds: Rect,
+    extent: Extent,
+) -> Result<(), WinError> {
     let mut p = target.begin()?;
-    if let Some(whole) = band_of {
-        p.set_band_of(whole);
-    }
+    let crop = match extent {
+        Extent::Whole => bounds,
+        Extent::Band(whole) => {
+            p.set_band_of(whole);
+            whole
+        }
+        Extent::Sample(crop) => crop,
+    };
     p.clear([0, 0, 0, 0]);
     if let Some(image) = image {
         let left = (origin.x - bounds.left) as f32;
         let top = (origin.y - bounds.top) as f32;
         if let Some(spot) = doc.spotlight() {
-            let crop = band_of.unwrap_or(bounds);
+            let crop = if matches!(extent, Extent::Sample(_)) {
+                // Keep the 64-pixel filter border and align its origin to
+                // the same reduction grid as a full Spotlight tile.
+                let halo = if spot.blur > 0 { 64 } else { 0 };
+                Rect {
+                    left: crop
+                        .left
+                        .max(crop.left + ((bounds.left - crop.left) / 16) * 16 - halo),
+                    top: crop
+                        .top
+                        .max(crop.top + ((bounds.top - crop.top) / 16) * 16 - halo),
+                    right: crop.right.min(bounds.right + halo),
+                    bottom: crop.bottom.min(bounds.bottom + halo),
+                }
+            } else {
+                crop
+            };
             let mut layer = crate::SpotlightLayer::default();
             layer.prepare(&mut p, image, doc, crop, bounds, spot.dim, spot.blur, None);
             let holes: Vec<_> = spot
@@ -1244,7 +1317,24 @@ fn paint_band(
         },
     };
     let backing = image.map(|image| Backing { image, origin });
-    paint_document(&mut p, backing.as_ref(), doc, None, None, view);
+    let mut list = crate::paint_list(doc, None, None);
+    if crop.left > origin.x
+        || crop.top > origin.y
+        || crop.right < origin.x.saturating_add(base.w as i32)
+        || crop.bottom < origin.y.saturating_add(base.h as i32)
+    {
+        list = list.within(crop);
+    }
+    crate::paint_document_list(
+        &mut p,
+        backing.as_ref(),
+        &list,
+        view,
+        matches!(extent, Extent::Sample(_)).then(|| bounds.into()),
+        [245, 140, 38, 255],
+        false,
+        1.,
+    );
     p.finish()
 }
 
@@ -2493,3 +2583,6 @@ mod spotlight_tests {
         }));
     }
 }
+
+#[cfg(test)]
+mod privacy;

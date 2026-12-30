@@ -3,7 +3,10 @@
 //! high-quality cubic filter, tile cache and incremental ink rendering.
 
 use super::*;
+
+mod samples;
 use crate::{Image, Painter};
+pub use samples::Samples;
 use snip_geometry::RectF;
 use snip_geometry::frame::{Ratio, Shape};
 

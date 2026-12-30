@@ -63,10 +63,10 @@ use snip_render::{
     bar_appearing, bar_toast, cells_around, chip_tooltip, command_row_min_height,
     command_row_min_width, crop_marks_reach, editor_picker_bar, flatten_image, magnifier,
     measure_toast_text, paint_bar_toast, paint_bar_with, paint_canvas_faded, paint_chip_with,
-    paint_command_row, paint_crop_with, paint_document_list, paint_flyout_with, paint_list,
-    paint_picture_edge_faded, paint_picture_shadow, paint_selection_frame, paint_text_layer_faded,
-    paint_tooltip_tabular, paint_tooltip_with, start_flatten_image, toast_gone, toast_leaves,
-    toast_moving, tooltip_above, tooltip_for,
+    paint_command_row, paint_crop_with, paint_flyout_with, paint_list, paint_picture_edge_faded,
+    paint_picture_shadow, paint_selection_frame, paint_text_layer_faded, paint_tooltip_tabular,
+    paint_tooltip_with, start_flatten_image, toast_gone, toast_leaves, toast_moving, tooltip_above,
+    tooltip_for,
 };
 use snip_settings::{ImageFormat, PickerCopyFormat};
 use snip_text::{QR_TEXT_COPIED, Recognised, WordIndex};
@@ -830,6 +830,8 @@ struct State {
     capture_area: Option<Rect>,
     captured_parts: crate::overlay_window::Retained,
     spot: Option<Box<spotlight::Active>>,
+    // Shared by Spotlight and the masked source for scaled previews.
+    picture_layer: RefCell<Option<Box<snip_render::SpotlightLayer>>>,
     hwnd: HWND,
     /// Shared with the other editors and, from Core, the overlay.
     renderer: Rc<Renderer>,
@@ -1627,6 +1629,7 @@ impl Editor {
             capture_area: None,
             captured_parts: None,
             spot: None,
+            picture_layer: RefCell::default(),
             hwnd,
             built_on: renderer.generation(),
             recover_after: None,
@@ -3598,7 +3601,7 @@ impl State {
                 right: self.client.w as i32,
                 bottom: self.client.h as i32,
             };
-            let (pixels, origin) = self.painted();
+            let (pixels, origin) = self.painted(px);
             let mut cells = cells_around(&pixels, origin, px);
             // Only the loupe needs opaque swatches. Leave empty cells clear.
             for cell in cells.bgra.as_chunks_mut::<4>().0 {
@@ -5092,7 +5095,14 @@ impl State {
     /// showing: the bar no longer shows what was copied.
     fn pick(&mut self, p: Point) {
         let at = self.picture_at(p);
-        let (pixels, origin) = self.painted();
+        let px = Point {
+            x: at.x.floor() as i32,
+            y: at.y.floor() as i32,
+        };
+        if !self.visible().contains(px) {
+            return;
+        }
+        let (pixels, origin) = self.painted(px);
         let (x, y) = (
             at.x.floor() - origin.x as f32,
             at.y.floor() - origin.y as f32,
@@ -5167,36 +5177,61 @@ impl State {
         self.markup.over_controls(p) || self.picker.as_ref().is_some_and(|k| over_bar(&k.bar, p))
     }
 
-    /// The pixels the colour picker reads and where their top-left is, in picture pixels:
-    /// the picture itself while nothing is drawn, else the picture as painted, so it never
-    /// shows what a blur hides. Made again only when the drawing or the crop changed.
-    fn painted(&mut self) -> (Arc<Bitmap>, Point) {
-        let origin = Point { x: 0, y: 0 };
-        if !self.markup.has_drawing() {
-            return (Arc::clone(&self.picture), origin);
+    /// Cache a small native patch around the loupe. Its outer five cells
+    /// provide room to move without a read-back. Never sample past the crop.
+    fn painted(&mut self, at: Point) -> (Arc<Bitmap>, Point) {
+        let doc = &self.markup.doc;
+        if !doc.paints_foreground() && doc.crop().is_none() {
+            return (Arc::clone(&self.picture), Point::default());
         }
         let key = PaintedKey {
-            revision: self.markup.revision(),
-            crop: self.markup.doc.crop(),
+            revision: doc.revision(),
+            crop: doc.crop(),
+        };
+        let crop = key.crop.unwrap_or_else(|| self.full());
+        let around = |half: i32| {
+            Rect {
+                left: at.x - half,
+                top: at.y - half,
+                right: at.x + half + 1,
+                bottom: at.y + half + 1,
+            }
+            .intersect(&crop)
         };
         if let Some((k, b, o)) = &self.painted
             && *k == key
         {
-            return (Arc::clone(b), *o);
+            let held = Rect {
+                left: o.x,
+                top: o.y,
+                right: o.x + b.size.w as i32,
+                bottom: o.y + b.size.h as i32,
+            };
+            if b.size.w == 0
+                || around((snip_render::MAGNIFIER_CELLS / 2) as i32)
+                    .is_some_and(|r| held.intersect(&r) == Some(r))
+            {
+                return (Arc::clone(b), *o);
+            }
         }
-        let Some(b) = self.flattened() else {
-            // Nothing to show rather than what the drawing hides, kept for this drawing
-            // and crop: it says so once, not at every move.
-            let blank = Arc::new(Bitmap::new(self.picture.size));
-            self.painted = Some((key, Arc::clone(&blank), origin));
-            self.show_toast(ToastKind::Problem, PICKING_FAILED.into());
-            return (blank, origin);
+        let Some(area) = around(63) else {
+            return (Arc::new(Bitmap::new(Size::default())), Point::default());
         };
-        let crop = key.crop.unwrap_or_else(|| self.full());
+        let pixels = if doc.paints_foreground() {
+            self.image.as_ref().and_then(|image| {
+                snip_render::sample_picture(&self.renderer, image, doc, crop, area)
+            })
+        } else {
+            self.picture.crop(area)
+        };
         let origin = Point {
-            x: crop.left,
-            y: crop.top,
+            x: area.left,
+            y: area.top,
         };
+        let b = Arc::new(pixels.unwrap_or_else(|| {
+            self.show_toast(ToastKind::Problem, PICKING_FAILED.into());
+            Bitmap::new(Size::default())
+        }));
         self.painted = Some((key, Arc::clone(&b), origin));
         (b, origin)
     }
@@ -7601,6 +7636,9 @@ impl State {
         crate::app::rebuilding_device();
         self.target = None;
         self.image = None;
+        self.picture_layer.get_mut().take();
+        self.reset_samples();
+        self.painted = None;
         self.shared_output = SharedOutput::default();
         // An automatic copy on the lost device never comes: the next step copies again.
         if self.drop_copy_back() {
@@ -8374,8 +8412,34 @@ impl State {
         let fade = around.unwrap_or(0.0);
         paint_canvas_faded(p, canvas, shown_px, 1.0 - fade, self.dark, self.scale);
         let spot_time = at.unwrap_or_else(|| self.frame_now());
-        let spot = self.spot_layer(p, part, spot_time);
-        let paint_part = |p: &mut Painter<'_>, part: Rect, shown: RectF| {
+        let spot = self.spot_layer(p, part, framing.map_or(shown, |pos| pos.picture), spot_time);
+        let owned_list;
+        let list = match frame {
+            Some(f) => &f.objects,
+            None => {
+                owned_list = paint_list(
+                    &self.markup.doc,
+                    self.markup.tools.in_progress(),
+                    self.markup.tools.hidden(),
+                );
+                &owned_list
+            }
+        };
+        let backing = self.image.as_ref().map(|image| Backing {
+            image,
+            origin: Point::default(),
+        });
+        let prepare = |p: &mut Painter<'_>, shown: RectF| {
+            let mut filters = snip_render::PreparedFilters::default();
+            p.clip(shown, |p| {
+                filters = list.prepare_filters(p, backing.as_ref(), view)
+            });
+            filters
+        };
+        let paint_part = |p: &mut Painter<'_>,
+                          part: Rect,
+                          shown: RectF,
+                          filters: snip_render::PreparedFilters| {
             if let Some(image) = &self.image {
                 // A wheel burst, or a zoom gliding: the quick interpolation until it settles
                 // (a panel's glass shows where the zoom lands from its start).
@@ -8386,10 +8450,6 @@ impl State {
                 } else {
                     p.bitmap(image, part, shown);
                 }
-                let backing = Backing {
-                    image,
-                    origin: Point { x: 0, y: 0 },
-                };
                 p.clip(shown, |p| {
                     // Scan text's highlights lie on the picture, under the drawing; those
                     // that went fade out under those shown.
@@ -8426,22 +8486,10 @@ impl State {
                             bottom: tl.y.max(br.y),
                         }
                     });
-                    let owned_list;
-                    let list = match frame {
-                        Some(f) => &f.objects,
-                        None => {
-                            owned_list = paint_list(
-                                &self.markup.doc,
-                                self.markup.tools.in_progress(),
-                                self.markup.tools.hidden(),
-                            );
-                            &owned_list
-                        }
-                    };
                     let frame = self.markup.caption_frame();
-                    paint_document_list(
+                    filters.paint(
                         p,
-                        Some(&backing),
+                        backing.as_ref(),
                         list,
                         view,
                         cull,
@@ -8469,15 +8517,16 @@ impl State {
                 p.clip(pos.sheet, |p| {
                     self.paint_paper(p, pos, at);
                     if pos.radius > 0. {
+                        let filters = prepare(p, pos.picture);
                         p.clip_round_rect(pos.picture, pos.radius, |p| {
-                            paint_part(p, part, pos.picture)
+                            paint_part(p, part, pos.picture, filters)
                         });
                     } else {
-                        paint_part(p, part, pos.picture);
+                        paint_part(p, part, pos.picture, Default::default());
                     }
                 });
             } else {
-                paint_part(p, part, shown);
+                paint_part(p, part, shown, Default::default());
             }
             self.spot_outline(p, spot_time);
             paint_picture_edge_faded(p, shown_px, 1.0 - fade, self.dark, self.scale);
@@ -8495,9 +8544,10 @@ impl State {
                     grow: 0.0,
                     marks: 0.0,
                 };
+                let filters = prepare(p, whole);
                 p.opacity_within(RectF::from(bounds), k, |p| {
                     paint_picture_shadow(p, canvas, whole_px, 1.0, self.dark, self.scale);
-                    paint_part(p, full, whole);
+                    paint_part(p, full, whole, filters);
                     paint_picture_edge_faded(p, whole_px, 1.0, self.dark, self.scale);
                     paint_crop_with(p, whole_px, c, self.scale, dim_only);
                 });

@@ -2,7 +2,7 @@
 //! its source rows reach a clipboard, file or pin as the finished picture.
 //! Workers can share one immutable revision without keeping an editor alive.
 use super::*;
-use snip_render::frame::Prepared;
+use snip_render::frame::{Picture, Prepared};
 
 enum Input {
     Strips {

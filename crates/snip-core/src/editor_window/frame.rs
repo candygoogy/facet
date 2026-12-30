@@ -5,10 +5,7 @@
 use super::*;
 use snip_draw::frame::{Background, COLOURS, Frame};
 use snip_geometry::frame::{Layout as Sheet, Ratio as Aspect, Shape, wallpaper::Wallpaper};
-use snip_render::{
-    FrameItem, FramePanel, FrameSlider,
-    frame::{Picture, preview},
-};
+use snip_render::{FrameItem, FramePanel, FrameSlider, frame::preview};
 use snip_settings::frame::{Look, Ratio, Style as Choices};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
@@ -105,10 +102,37 @@ struct Request {
     receive: Receiver<Option<Arc<Wallpaper>>>,
 }
 
+/// Only changes to the foreground invalidate Match. A frame revision
+/// (including a Corners drag) can still reuse the same native samples.
+#[derive(PartialEq, Eq)]
+struct Source {
+    crop: Rect,
+    objects: Vec<u64>,
+    spotlight: Option<snip_draw::spotlight::Spotlight>,
+}
+
+impl Source {
+    fn new(doc: &snip_draw::Document, crop: Rect) -> Self {
+        Self {
+            crop,
+            objects: doc.stamped().map(|(_, stamp, _)| stamp).collect(),
+            spotlight: doc.spotlight().cloned(),
+        }
+    }
+}
+
+struct Sampling {
+    source: Source,
+    live: Option<Arc<()>>,
+    receive: Receiver<Option<preview::Samples>>,
+}
+
 #[derive(Default)]
 pub(super) struct Active {
     load: Option<Request>,
     display: display::Display,
+    samples: Option<(Source, Option<preview::Samples>)>,
+    sampling: Option<Sampling>,
     reserved: i32,
     exports: output::Exports,
 }
@@ -321,6 +345,7 @@ impl State {
             }
         }
         self.receive_preview();
+        self.receive_samples();
     }
 
     fn remember_frame(&mut self, s: Choices) {
@@ -396,36 +421,101 @@ impl State {
         self.under.push(self.canvas());
     }
 
-    fn sample_hue(&self, sheet: Sheet) -> Option<f32> {
+    fn sample_hue(&mut self, sheet: Sheet) -> Option<f32> {
         let doc = &self.markup.doc;
-        if doc.objects().next().is_none() {
-            return preview::hue(
-                doc,
-                sheet,
-                Picture::Rows {
-                    base: &self.picture,
-                    strips: &[],
-                },
-            );
+        let crop = sheet.source();
+        let source = Source::new(doc, crop);
+        if let Some(active) = &mut self.framing {
+            if let Some(job) = &mut active.sampling
+                && job.source != source
+            {
+                job.live = None;
+            }
+            if let Some((old, grid)) = &active.samples
+                && *old == source
+            {
+                return grid.as_ref()?.hue(doc, sheet);
+            }
+            active.samples = None;
         }
-        if let Some(strips) = snip_render::painted_rows(
-            &self.renderer,
-            &self.picture,
-            self.image.as_ref()?,
-            doc,
-            sheet.source(),
+        if preview::Samples::independent(doc) {
+            let grid = preview::Samples::gather(&self.renderer, &self.picture, doc, crop)?;
+            let hue = grid.hue(doc, sheet);
+            self.active_frame().samples = Some((source, Some(grid)));
+            return hue;
+        }
+        // One in flight, with no pending queue. On a stale reply, start
+        // only the latest requested picture. Never use an old protected hue.
+        if self.framing.as_ref().is_some_and(|a| a.sampling.is_some()) {
+            return None;
+        }
+        let (send, receive) = mpsc::sync_channel(1);
+        let live = Arc::new(());
+        let check = Arc::downgrade(&live);
+        let (answers, hwnd) = (Arc::clone(&self.answers), self.hwnd.0 as isize);
+        let base = Arc::clone(&self.picture);
+        let snapshot = doc.copy_for_painting();
+        let backend = self.renderer.backend();
+        std::thread::Builder::new()
+            .name("frame-colours".into())
+            .spawn(move || {
+                let grid = Renderer::new(backend).ok().and_then(|r| {
+                    preview::Samples::painted(&r, &base, &snapshot, crop, || {
+                        check.strong_count() == 0
+                    })
+                });
+                if send.send(grid).is_ok() {
+                    answers.wake(hwnd);
+                }
+            })
+            .ok()?;
+        self.active_frame().sampling = Some(Sampling {
+            source,
+            live: Some(live),
+            receive,
+        });
+        None
+    }
+
+    pub(super) fn reset_samples(&mut self) {
+        if let Some(active) = &mut self.framing {
+            active.samples = None;
+            if let Some(job) = &mut active.sampling {
+                job.live = None;
+            }
+        }
+    }
+
+    fn receive_samples(&mut self) {
+        let Some(active) = &mut self.framing else {
+            return;
+        };
+        let Some(job) = active.sampling.take() else {
+            return;
+        };
+        let answer = match job.receive.try_recv() {
+            Ok(answer) => answer,
+            Err(TryRecvError::Empty) => {
+                active.sampling = Some(job);
+                return;
+            }
+            Err(TryRecvError::Disconnected) => None,
+        };
+        let doc = &self.markup.doc;
+        let Some(sheet) = doc.frame_layout() else {
+            return;
+        };
+        if !matches!(
+            doc.frame().map(|f| &f.background),
+            Some(Background::Match(_))
         ) {
-            preview::hue(
-                doc,
-                sheet,
-                Picture::Rows {
-                    base: &self.picture,
-                    strips: &strips,
-                },
-            )
-        } else {
-            preview::hue(doc, sheet, Picture::Finished(self.flattened()?.as_ref()))
+            return;
         }
+        if job.live.is_some() && job.source == Source::new(doc, sheet.source()) {
+            active.samples = Some((job.source, answer));
+        }
+        active.display.current = None;
+        self.check_preview();
     }
 }
 
