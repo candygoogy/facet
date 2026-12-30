@@ -127,6 +127,112 @@ fn wheel_selected_tab_survives_pointer_and_keyboard_placement() {
     }
 }
 
+fn sample_box_edge(s: &mut State, hidden: Rect, zoom: f32) -> Bitmap {
+    s.zoom_slider_to(zoom);
+    let view = s.view();
+    // Cut six picture pixels off the left of the box.
+    let pan = PointF {
+        x: s.pan.x
+            - view
+                .point(PointF {
+                    x: (hidden.left + 6) as f32,
+                    y: 0.,
+                })
+                .x,
+        y: s.pan.y + s.canvas().top as f32 - view.offset.y,
+    };
+    let z = s.zoom;
+    s.set_view(z, pan);
+    let box_on_screen = s.on_screen(hidden);
+    assert!(box_on_screen.left < 0. && box_on_screen.right > 0.);
+    let area = box_on_screen
+        .grow(6.)
+        .whole_pixels()
+        .intersect(&s.canvas())
+        .unwrap();
+    assert!(area.top < box_on_screen.top as i32);
+    paint(s).crop(area).unwrap()
+}
+
+fn moved_box_views(
+    red: u8,
+    frame: bool,
+    blur: bool,
+    spot: Option<u8>,
+) -> (Bitmap, Bitmap, [Bitmap; 4]) {
+    use snip_draw::{Blur, BlurLook, Object, Redaction};
+    let hidden = rect(50, 23, 81, 91);
+    let redaction = |r: Rect| Object::Redaction(Redaction { rect: r.into() });
+    let mut picture = Bitmap::new(Size { w: 1024, h: 128 });
+    picture.bgra.as_chunks_mut::<4>().0.fill([0, 0, 0, 255]);
+    for y in hidden.top..hidden.bottom {
+        for x in hidden.left..hidden.right {
+            picture.bgra[((y * 1024 + x) * 4 + 2) as usize] = red;
+        }
+    }
+    let e = with_picture(picture);
+    let mut s = e.state.borrow_mut();
+    s.client = Size { w: 540, h: 520 };
+    s.target = Some(s.renderer.offscreen(s.client).unwrap());
+    s.relayout();
+    if frame {
+        s.frame_style.shadow = 0;
+        s.frame_item(snip_render::FrameItem::Toggle, Point::default());
+        assert!(s.markup.doc.frame().is_some());
+    }
+    if blur {
+        s.markup.doc.add(Object::Blur(Blur {
+            rect: rect(81, 23, 147, 91).into(),
+            strength: 5,
+            look: BlurLook::Blur,
+        }));
+    }
+    if let Some(blur) = spot {
+        s.markup.doc.set_spotlight(
+            Spotlight {
+                dim: 60,
+                blur,
+                lights: vec![Light {
+                    rect: rect(37, 13, 105, 73),
+                    part: None,
+                }],
+            },
+            false,
+        );
+        s.spot_history(true);
+    }
+    let id = s.markup.doc.add(redaction(rect(187, 3, 218, 71)));
+    assert!(s.markup.doc.replace(id, redaction(hidden)));
+    let moved = sample_box_edge(&mut s, hidden, 2.);
+    s.key(EditorKey::Undo);
+    let uncovered = sample_box_edge(&mut s, hidden, 2.);
+    s.zoom_slider_to(1.);
+    s.key(EditorKey::Redo);
+    (
+        uncovered,
+        moved,
+        [2., 1.5, 3., 4.].map(|z| sample_box_edge(&mut s, hidden, z)),
+    )
+}
+
+#[test]
+fn zoomed_canvas_edge_never_samples_under_a_moved_black_box() {
+    for frame in [false, true] {
+        for blur in [false, true] {
+            for spot in [None, Some(0), Some(100)] {
+                let (black, moved_black, redo_black) = moved_box_views(0, frame, blur, spot);
+                let (red, moved_red, redo_red) = moved_box_views(255, frame, blur, spot);
+                assert!(black != red, "Undo must expose the control patch");
+                assert!(moved_black == moved_red);
+                assert!(
+                    redo_black == redo_red,
+                    "frame={frame} blur={blur} spot={spot:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn transfer_names_follow_save_as_without_making_the_import_a_target() {
     let e = editor();
