@@ -1563,11 +1563,18 @@ impl Editor {
     ) -> Result<Editor, WinError> {
         let since = |t: Instant| t.duration_since(opened).as_secs_f64() * 1000.0;
         let window_ms = since(Instant::now());
-        let dark = snip_win::is_dark_mode();
-        let mica = mica_or_solid(hwnd.0 as isize, dark);
-        let scale = frame_scale(hwnd.0 as isize);
-        let client = frame_client_size(hwnd.0 as isize);
-        let target = renderer.for_paced_window(hwnd.0 as isize, true)?;
+        let offscreen = cfg!(test) && hwnd == HWND::default();
+        let (dark, mica, scale, client, target) = if offscreen {
+            let size = Size { w: 1420, h: 800 };
+            (true, false, 100, size, renderer.offscreen(size)?)
+        } else {
+            let dark = snip_win::is_dark_mode();
+            let mica = mica_or_solid(hwnd.0 as isize, dark);
+            let scale = frame_scale(hwnd.0 as isize);
+            let client = frame_client_size(hwnd.0 as isize);
+            let target = renderer.for_paced_window(hwnd.0 as isize, true)?;
+            (dark, mica, scale, client, target)
+        };
         let target_ms = since(Instant::now());
         // A picture taller or wider than one bitmap of the graphics card is held in tiles,
         // each made from `picture` (kept, not copied) as it is needed.
@@ -1613,7 +1620,11 @@ impl Editor {
             layout: single_layout(client, scale)?,
             scale,
             dark,
-            accent: snip_render::contrast::accent_for_theme(dark),
+            accent: if offscreen {
+                [0; 4]
+            } else {
+                snip_render::contrast::accent_for_theme(dark)
+            },
             mica,
             client,
             zoom: Zoom { factor: 1.0 },
@@ -1656,7 +1667,11 @@ impl Editor {
             zoom_chip_until: opened,
             zoom_chip_key: None,
             tip_warm: None,
-            hover_time_ms: snip_win::mouse_hover_time().as_millis() as u32,
+            hover_time_ms: if offscreen {
+                400
+            } else {
+                snip_win::mouse_hover_time().as_millis() as u32
+            },
             contrast_seen: snip_render::contrast::generation(),
             resting: None,
             tooltip_after: None,
@@ -1688,7 +1703,11 @@ impl Editor {
             painted_zoom: 0.0,
             ink: None,
             auto: AutoCopy::default(),
-            auto_ticket: ClipTicket::now(),
+            auto_ticket: if offscreen {
+                ClipTicket::at_sequence(0)
+            } else {
+                ClipTicket::now()
+            },
             picture_notice: None,
             auto_copy: options.auto_copy,
             copy_back: None,
@@ -1804,10 +1823,12 @@ impl Editor {
             s.first_frame = Some(s.opened.elapsed());
             s.open_steps[3] = s.opened.elapsed().as_secs_f64() * 1000.0;
         }
-        let ptr = &raw const *editor.state as isize;
-        // SAFETY: `ptr` points to the boxed state, which outlives the window: the pointer
-        // is cleared before the window is destroyed and before the state is freed.
-        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr) };
+        if !offscreen {
+            let ptr = &raw const *editor.state as isize;
+            // SAFETY: `ptr` points to the boxed state, which outlives the window: the pointer
+            // is cleared before the window is destroyed and before the state is freed.
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr) };
+        }
         Ok(editor)
     }
 
@@ -2417,7 +2438,7 @@ impl Drop for Editor {
             s.join_save();
             (s.hwnd, s.closed)
         };
-        if !closed {
+        if !closed && hwnd != HWND::default() {
             // SAFETY: our window, on its own thread; the state pointer is cleared first so
             // no message reaches the state while it is destroyed.
             unsafe {
@@ -3216,8 +3237,8 @@ impl State {
         if !self.pressing && !self.markup.pressed() {
             return;
         }
-        self.spot_cancel();
         self.pressing = false;
+        self.spot_cancel();
         self.press_boost = None;
         self.pacer.disarm_cooldown();
         if let Some(id) = self.scan.chip_press.take() {
@@ -3417,7 +3438,7 @@ impl State {
             self.crop_to(d, p);
             return;
         }
-        if self.dragging_light() {
+        if self.mouse_light() {
             self.spot_move(Some(p));
             return;
         }
@@ -3540,7 +3561,7 @@ impl State {
 
     fn left_up(&mut self, p: Point, mods: Mods) {
         self.note_trace_input();
-        if self.dragging_light() {
+        if self.mouse_light() {
             self.spot_up(p, mods.shift);
             return;
         }
@@ -3882,7 +3903,6 @@ impl State {
     fn finish_drag(&mut self) {
         if self.dragging_light() {
             self.end_light(None, false, true);
-            self.release();
         }
         let e = self.markup.finish_drag();
         if e == Effect::Changed {
@@ -3893,6 +3913,10 @@ impl State {
 
     /// Undo (`back`) or redo; a step that changed the crop shows the new part fitted.
     fn history(&mut self, back: bool) {
+        if self.dragging_light() {
+            self.spot_cancel();
+            return;
+        }
         let crop = self.markup.doc.crop();
         let old_spot = self.markup.doc.spotlight().cloned();
         let old = self.markup.doc.frame().cloned();
@@ -3930,6 +3954,9 @@ impl State {
 
     fn click_toolbar(&mut self, id: ControlId, shift: bool) {
         if self.spotting() {
+            if self.dragging_light() && matches!(id, ControlId::Undo | ControlId::Redo) {
+                return self.history(id == ControlId::Undo);
+            }
             self.spot_cancel();
         }
         if !matches!(id, ControlId::AddText | ControlId::Undo | ControlId::Redo) {
