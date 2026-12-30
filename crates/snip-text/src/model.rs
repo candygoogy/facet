@@ -200,6 +200,21 @@ fn joined_words(words: &[Word], rest: bool, misread: bool) -> (Vec<bool>, Option
     let mut joined: Vec<bool> = (0..last)
         .map(|i| {
             let (a, b) = (&words[i].text, &words[i + 1].text);
+            // A colon and the first slash in "https : / /" can be
+            // almost a space apart. Require the scheme directly before it.
+            if misread
+                && b.starts_with('/')
+                && let Some(prefix) = a.strip_suffix(':')
+            {
+                let scheme = if prefix.is_empty() && i > 0 {
+                    &words[i - 1].text
+                } else {
+                    prefix
+                };
+                if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") {
+                    return near(i, BEFORE_GAP);
+                }
+            }
             let held = holds(a.chars().next_back()) || holds(b.chars().next());
             near(i, if held { ADDRESS_GAP } else { PIECE_GAP })
         })
@@ -1324,6 +1339,28 @@ mod tests {
                 format!("[REDACTED]\r\n[REDACTED] {other}")
             );
         }
+    }
+
+    #[test]
+    fn a_space_before_the_slashes_does_not_expose_the_next_line() {
+        let mut r = paragraph(&[(0.0, &[]), (0.0, &[("abc12/join", 85.0)])]);
+        r.lines[0] = spaced(&[
+            ("https", 38.0, 3.0),
+            (":", 3.0, 5.0),
+            ("/", 4.0, 3.0),
+            ("/", 4.0, 3.0),
+            ("example.test/invite/9", 120.0, 0.0),
+        ])
+        .lines
+        .remove(0);
+        for word in r.lines.iter().flat_map(|line| &line.words) {
+            assert_eq!(
+                crate::all_text(&r, &[word.rect]),
+                "[REDACTED]\r\n[REDACTED]"
+            );
+        }
+        let note = spaced(&[("Note:", 40.0, 5.0), ("/tmp", 60.0, 0.0)]);
+        assert_eq!(copied(&note, 1), "Note: [REDACTED]");
     }
 
     /// What has "http" in it and is no link is a word like others: covered, it hides nothing
