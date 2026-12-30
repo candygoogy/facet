@@ -113,7 +113,7 @@ impl State {
                 self.close_now();
             }
             CloseChoice::Save => {
-                if self.file.is_none() {
+                if self.save_destination(Saving::Wait).is_none() {
                     // Save as's own dialog opens next: the question goes at once, so the
                     // frame under that dialog no longer shows it.
                     self.question_motion =

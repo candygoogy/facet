@@ -59,8 +59,6 @@ pub(super) struct Exports {
     revision: u64,
     pending: Weak<Output>,
     pixels: Option<Arc<OnceLock<Weak<Bitmap>>>>,
-    saves: std::collections::VecDeque<u64>,
-    destination: Option<PathBuf>,
 }
 
 impl Exports {
@@ -86,16 +84,6 @@ impl Exports {
         self.pending = Arc::downgrade(&next);
         self.pixels = Some(published);
         SaveInput::Framed(next)
-    }
-
-    fn answer(&mut self, revision: u64, outcome: &SaveOutcome) {
-        if self.saves.front() != Some(&revision) {
-            return;
-        }
-        self.saves.pop_front();
-        if let SaveOutcome::Saved(path) = outcome {
-            self.destination = Some(path.clone());
-        }
     }
 }
 
@@ -148,23 +136,6 @@ impl State {
     ) -> Option<row_copy::Source> {
         let input = self.frame_input(timing, flat)?;
         self.source_for_copy(input)
-    }
-
-    pub(in crate::editor_window) fn frame_destination(&self) -> Option<&Path> {
-        self.framing.as_ref()?.exports.destination.as_deref()
-    }
-
-    pub(in crate::editor_window) fn frame_write(&mut self, revision: u64) {
-        if self.markup.doc.frame().is_some() {
-            self.active_frame().exports.saves.push_back(revision);
-            self.markup.doc.finish_frame();
-        }
-    }
-
-    pub(in crate::editor_window) fn frame_written(&mut self, revision: u64, outcome: &SaveOutcome) {
-        if let Some(active) = &mut self.framing {
-            active.exports.answer(revision, outcome)
-        }
     }
 }
 
@@ -247,18 +218,5 @@ mod tests {
         let saved = output.pixels().unwrap();
         assert_eq!(saved.pixel(1, 1), Some([10, 40, 70, 255]));
         assert!(Arc::ptr_eq(&t.join().unwrap(), &saved));
-    }
-
-    #[test]
-    fn first_frame_destination_belongs_only_to_a_successful_framed_save() {
-        let mut out = Exports::default();
-        out.saves.extend([9, 13]);
-        out.answer(7, &SaveOutcome::Saved("original.png".into()));
-        assert!(out.destination.is_none());
-        out.answer(9, &SaveOutcome::Saved("framed.png".into()));
-        out.answer(11, &SaveOutcome::Saved("late.png".into()));
-        assert_eq!(out.destination.as_deref(), Some(Path::new("framed.png")));
-        out.answer(13, &SaveOutcome::Saved("next.png".into()));
-        assert_eq!(out.destination.as_deref(), Some(Path::new("next.png")));
     }
 }

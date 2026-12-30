@@ -125,6 +125,8 @@ mod keys;
 #[cfg(test)]
 mod measure;
 mod narrator;
+#[cfg(test)]
+mod output_tests;
 mod row_copy;
 mod scan_glow;
 mod sharing;
@@ -639,6 +641,15 @@ impl SharedOutput {
     }
 }
 
+/// Keep the output kind with its revision, even if the user toggles Frame
+/// or undoes an edit before the writer answers.
+#[derive(Clone, Copy)]
+struct SaveRevision {
+    drawing: u64,
+    original: bool,
+    framed: bool,
+}
+
 /// The workers leave copy, recognition and save results here for the
 /// editor to read at its next message.
 #[derive(Default)]
@@ -650,9 +661,8 @@ struct Answers {
     list: Mutex<Vec<(Option<ClipTicket>, CopyEnd)>>,
     /// The recognitions finished and not yet read ([`State::text_sink`]).
     texts: Mutex<Vec<Done>>,
-    /// Revision, whether it used the original pixels, result and completion time.
     /// A reply can be read after Core learns of an automatic save failure.
-    saves: Mutex<Vec<(u64, bool, SaveOutcome, Instant)>>,
+    saves: Mutex<Vec<(SaveRevision, SaveOutcome, Instant)>>,
 }
 
 impl Answers {
@@ -824,6 +834,8 @@ struct State {
     image: Option<Image>,
     picture: Arc<Bitmap>,
     file: Option<PathBuf>,
+    /// Whether `file` was written with Frame on.
+    file_framed: bool,
     source: EditorSource,
     capture: Option<u64>,
     markup: Markup,
@@ -1034,17 +1046,13 @@ struct State {
     first_frame: Option<Duration>,
     /// The newest background save's thread, which first waits for the one before it.
     save_running: Option<std::thread::JoinHandle<()>>,
-    /// The newest request's pending file. None if it failed before queuing,
+    /// The newest request and its snapshot. None if it failed before queuing,
     /// even while older writers still have answers to send.
-    saving_to: Option<PathBuf>,
-    /// The newest in-flight request, so a follow-up Save inherits its new-name rule.
-    saving_request: Option<Replacement>,
+    saving_to: Option<(Replacement, SaveRevision)>,
     /// The background saves whose answer is not read yet.
     saves_out: usize,
     /// WM_CLOSE can drain a failed answer just before it asks whether to close.
     failed_save: bool,
-    /// The drawing the newest background save took ([`snip_draw::Document::revision`]).
-    saving_drawing: u64,
     /// The user closed the window while a save of its drawing as it is still ran: it is
     /// hidden, and closes once the file is written ([`State::finish_closing`]).
     closing: bool,
@@ -1563,11 +1571,18 @@ impl Editor {
     ) -> Result<Editor, WinError> {
         let since = |t: Instant| t.duration_since(opened).as_secs_f64() * 1000.0;
         let window_ms = since(Instant::now());
-        let dark = snip_win::is_dark_mode();
-        let mica = mica_or_solid(hwnd.0 as isize, dark);
-        let scale = frame_scale(hwnd.0 as isize);
-        let client = frame_client_size(hwnd.0 as isize);
-        let target = renderer.for_paced_window(hwnd.0 as isize, true)?;
+        let offscreen = cfg!(test) && hwnd == HWND::default();
+        let (dark, mica, scale, client, target) = if offscreen {
+            let size = Size { w: 1420, h: 800 };
+            (true, false, 100, size, renderer.offscreen(size)?)
+        } else {
+            let dark = snip_win::is_dark_mode();
+            let mica = mica_or_solid(hwnd.0 as isize, dark);
+            let scale = frame_scale(hwnd.0 as isize);
+            let client = frame_client_size(hwnd.0 as isize);
+            let target = renderer.for_paced_window(hwnd.0 as isize, true)?;
+            (dark, mica, scale, client, target)
+        };
         let target_ms = since(Instant::now());
         // A picture taller or wider than one bitmap of the graphics card is held in tiles,
         // each made from `picture` (kept, not copied) as it is needed.
@@ -1607,13 +1622,18 @@ impl Editor {
             image: Some(image),
             picture,
             file,
+            file_framed: false,
             source: options.source,
             capture: None,
             markup,
             layout: single_layout(client, scale)?,
             scale,
             dark,
-            accent: snip_render::contrast::accent_for_theme(dark),
+            accent: if offscreen {
+                [0; 4]
+            } else {
+                snip_render::contrast::accent_for_theme(dark)
+            },
             mica,
             client,
             zoom: Zoom { factor: 1.0 },
@@ -1656,7 +1676,11 @@ impl Editor {
             zoom_chip_until: opened,
             zoom_chip_key: None,
             tip_warm: None,
-            hover_time_ms: snip_win::mouse_hover_time().as_millis() as u32,
+            hover_time_ms: if offscreen {
+                400
+            } else {
+                snip_win::mouse_hover_time().as_millis() as u32
+            },
             contrast_seen: snip_render::contrast::generation(),
             resting: None,
             tooltip_after: None,
@@ -1688,7 +1712,11 @@ impl Editor {
             painted_zoom: 0.0,
             ink: None,
             auto: AutoCopy::default(),
-            auto_ticket: ClipTicket::now(),
+            auto_ticket: if offscreen {
+                ClipTicket::at_sequence(0)
+            } else {
+                ClipTicket::now()
+            },
             picture_notice: None,
             auto_copy: options.auto_copy,
             copy_back: None,
@@ -1714,10 +1742,8 @@ impl Editor {
             first_frame: None,
             save_running: None,
             saving_to: None,
-            saving_request: None,
             saves_out: 0,
             failed_save: false,
-            saving_drawing: 0,
             closing: false,
             open_steps: [window_ms, target_ms, image_ms, 0.0],
             #[cfg(test)]
@@ -1804,10 +1830,12 @@ impl Editor {
             s.first_frame = Some(s.opened.elapsed());
             s.open_steps[3] = s.opened.elapsed().as_secs_f64() * 1000.0;
         }
-        let ptr = &raw const *editor.state as isize;
-        // SAFETY: `ptr` points to the boxed state, which outlives the window: the pointer
-        // is cleared before the window is destroyed and before the state is freed.
-        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr) };
+        if !offscreen {
+            let ptr = &raw const *editor.state as isize;
+            // SAFETY: `ptr` points to the boxed state, which outlives the window: the pointer
+            // is cleared before the window is destroyed and before the state is freed.
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr) };
+        }
         Ok(editor)
     }
 
@@ -2200,6 +2228,7 @@ impl Editor {
                 return;
             }
             s.file = Some(path);
+            s.file_framed = false;
             s.hwnd
         };
         let title = HSTRING::from(self.title());
@@ -2417,7 +2446,7 @@ impl Drop for Editor {
             s.join_save();
             (s.hwnd, s.closed)
         };
-        if !closed {
+        if !closed && hwnd != HWND::default() {
             // SAFETY: our window, on its own thread; the state pointer is cleared first so
             // no message reaches the state while it is destroyed.
             unsafe {
@@ -5680,11 +5709,10 @@ impl State {
         self.saves_out = self.saves_out.saturating_sub(saves.len());
         if self.saves_out == 0 {
             self.saving_to = None;
-            self.saving_request = None;
         }
         let mut all = true;
-        for (drawing, original, outcome, finished) in saves {
-            all &= self.saved(drawing, original, outcome, finished, newer_failed);
+        for (revision, outcome, finished) in saves {
+            all &= self.saved(revision, outcome, finished, newer_failed);
         }
         all
     }
@@ -5708,7 +5736,7 @@ impl State {
         if self.saves_out != 0 {
             self.markup.doc.mark_saved_revision(None);
         }
-        (self.saving_to, self.saving_request, self.saves_out) = (None, None, 0);
+        (self.saving_to, self.saves_out) = (None, 0);
         all
     }
 
@@ -5738,7 +5766,7 @@ impl State {
             .unwrap_or_else(|| {
                 snip_output::file_name(Kind::Screenshot, crate::app::local_now(), "png")
             });
-        let suggested = if self.markup.doc.frame().is_some() && self.frame_destination().is_none() {
+        let suggested = if self.markup.doc.frame().is_some() && !self.file_framed {
             let stem = Path::new(&suggested)
                 .file_stem()
                 .unwrap_or_default()
@@ -5755,32 +5783,42 @@ impl State {
         self.save_with(Replacement::checked(path), format, how)
     }
 
-    /// "Save" in More: over the open file, or the one a Save as is still writing (its save
-    /// goes first, so nothing waits, and the file open before stays as it is should that one
-    /// fail). Without one, Save as.
-    fn save_over_file(&mut self, how: Saving) -> bool {
+    /// Where Save (or Save in the close question) writes without opening Save as: always
+    /// the newest in-flight Save as or the editor's current file, never an older one, and
+    /// never letting a framed picture silently replace an unframed file.
+    fn save_destination(&self, how: Saving) -> Option<&Path> {
         // After a failed Save as, accepting the close question must never
         // redirect the failed write to the original file.
         if self.failed_save && how == Saving::Wait {
-            return self.save_as(how);
+            return None;
         }
-        let target = if self.markup.doc.frame().is_some() {
-            self.frame_destination().map(Path::to_owned)
+        let (path, framed) = if self.saves_out > 0 {
+            // A newer request may have failed before an older writer finished.
+            let (request, revision) = self.saving_to.as_ref()?;
+            (request.path(), revision.framed)
         } else {
-            self.saving_to.clone().or_else(|| self.file.clone())
+            (self.file.as_deref()?, self.file_framed)
         };
-        match target {
-            Some(path) => {
-                let format = snip_output::format_of(&path).unwrap_or(ImageFormat::Png);
-                // Behind a Save as that is still writing, this keeps its rule for a new name.
-                let request = match &self.saving_request {
-                    Some(running) if running.path() == path => running.follow(),
-                    _ => Replacement::new(path),
-                };
-                self.save_with(request, format, how)
-            }
-            None => self.save_as(how),
+        if self.markup.doc.frame().is_some() && !framed {
+            return None;
         }
+        Some(path)
+    }
+
+    /// "Save" in More: over the open file, or the one a Save as is still writing (its save
+    /// goes first, so nothing waits, and the file open before stays as it is should that one
+    /// fail). Without an eligible one, Save as.
+    fn save_over_file(&mut self, how: Saving) -> bool {
+        let Some(path) = self.save_destination(how) else {
+            return self.save_as(how);
+        };
+        let format = snip_output::format_of(path).unwrap_or(ImageFormat::Png);
+        // Follow the pending request so a late arrival at a new name stays safe.
+        let request = match &self.saving_to {
+            Some((running, _)) => running.follow(),
+            None => Replacement::new(path.to_owned()),
+        };
+        self.save_with(request, format, how)
     }
 
     /// Save and the close question both write the same immutable rows.
@@ -5883,19 +5921,24 @@ impl State {
             self.requests.push(EditorRequest::CaptureSaving(id));
         }
         self.saving_to = None;
-        self.saving_request = None;
         if request.path().file_name().is_none() {
             self.save_failed();
             return false;
         }
         let drawing = self.markup.doc.revision();
-        // Erase all can restore the original pixels at a different revision.
-        let original = uses_original_pixels(&self.markup.doc);
-        let Some(b) = self.save_input(drawing, original) else {
+        let revision = SaveRevision {
+            drawing,
+            // Erase all can restore the original pixels at a different revision.
+            original: uses_original_pixels(&self.markup.doc),
+            framed: self.markup.doc.frame().is_some(),
+        };
+        let Some(b) = self.save_input(drawing, revision.original) else {
             self.save_failed();
             return false;
         };
-        self.frame_write(drawing);
+        if revision.framed {
+            self.markup.doc.finish_frame();
+        }
         if self.auto_copy {
             if let SaveInput::Framed(output) = &b
                 && self.drop_copy_back()
@@ -5946,7 +5989,7 @@ impl State {
                     .saves
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .push((drawing, original, outcome, finished));
+                    .push((revision, outcome, finished));
                 // The file is written even if the window closed in the meantime.
                 answers.wake(hwnd);
             };
@@ -5956,9 +5999,7 @@ impl State {
             {
                 Ok(running) => {
                     self.save_running = Some(running);
-                    self.saving_to = Some(request.path().to_path_buf());
-                    self.saving_request = Some(request);
-                    self.saving_drawing = drawing;
+                    self.saving_to = Some((request, revision));
                     self.saves_out += 1;
                     return true;
                 }
@@ -5969,34 +6010,33 @@ impl State {
         }
         self.finish_saves();
         let outcome = write_over(&b, &request, format);
-        self.saved(drawing, original, outcome, Instant::now(), false)
+        self.saved(revision, outcome, Instant::now(), false)
     }
 
     /// A successful write moves the clean point to its own revision, wherever
     /// Undo or Redo took the drawing while it ran. A failure leaves it alone.
     fn saved(
         &mut self,
-        drawing: u64,
-        original: bool,
+        revision: SaveRevision,
         outcome: SaveOutcome,
         finished: Instant,
         newer_failed: bool,
     ) -> bool {
-        self.frame_written(drawing, &outcome);
         self.failed_save = newer_failed || !matches!(outcome, SaveOutcome::Saved(_));
         match outcome {
             SaveOutcome::Saved(saved) => {
                 info!("editor: saved");
                 if let Some(id) = self.capture {
-                    let path = original.then(|| saved.clone());
+                    let path = revision.original.then(|| saved.clone());
                     self.requests
                         .push(EditorRequest::CaptureResolved(id, finished, path));
                 }
                 if !newer_failed {
                     self.show_toast(ToastKind::Done, "File saved".into());
                 }
-                self.markup.doc.mark_saved_revision(Some(drawing));
+                self.markup.doc.mark_saved_revision(Some(revision.drawing));
                 self.file = Some(saved);
+                self.file_framed = revision.framed;
                 let title = HSTRING::from(window_title(self.file.as_deref()));
                 // SAFETY: our window; the string lives through the call.
                 let _ = unsafe { SetWindowTextW(self.hwnd, &title) };
@@ -6117,7 +6157,10 @@ impl State {
         if !running
             || self.saves_out == 0
             || self.markup.label_modified()
-            || self.markup.doc.revision() != self.saving_drawing
+            || self
+                .saving_to
+                .as_ref()
+                .is_none_or(|(_, revision)| self.markup.doc.revision() != revision.drawing)
         {
             return false;
         }
@@ -9711,8 +9754,11 @@ mod tests {
             let mut s = e.state.borrow_mut();
             s.saves_out = 1;
             s.answers.saves.lock().unwrap().push((
-                s.markup.doc.revision(),
-                false,
+                SaveRevision {
+                    drawing: s.markup.doc.revision(),
+                    original: false,
+                    framed: false,
+                },
                 SaveOutcome::NeedsOtherFolder {
                     stage: snip_output::SaveStage::Write,
                     kind: snip_win::SaveFailure::DiskFull,
@@ -9735,11 +9781,15 @@ mod tests {
             e.mark_modified_for_tests();
             {
                 let mut s = e.state.borrow_mut();
-                s.saving_to = Some("first-export.png".into());
+                let revision = SaveRevision {
+                    drawing: first,
+                    original: false,
+                    framed: false,
+                };
+                s.saving_to = Some((Replacement::new("first-export.png".into()), revision));
                 s.saves_out = 1;
                 s.answers.saves.lock().unwrap().push((
-                    first,
-                    false,
+                    revision,
                     SaveOutcome::Saved("first-export.png".into()),
                     Instant::now(),
                 ));
