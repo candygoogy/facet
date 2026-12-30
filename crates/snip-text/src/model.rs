@@ -241,7 +241,8 @@ pub(crate) fn tallest(words: &[Word]) -> f32 {
 
 /// A line with the box round it and its tallest word's height.
 struct Row<'a> {
-    line: usize,
+    /// Index of its first word before sorting the lines.
+    first: usize,
     words: &'a [Word],
     rect: RectF,
     tall: f32,
@@ -249,11 +250,11 @@ struct Row<'a> {
 
 impl<'a> Row<'a> {
     /// `None` for a line without words.
-    fn of((line, Line { words }): (usize, &'a Line)) -> Option<Row<'a>> {
+    fn of(first: usize, Line { words }: &'a Line) -> Option<Row<'a>> {
         let rect = union_all(words.iter().map(|w| &w.rect))?;
         let tall = tallest(words);
         Some(Row {
-            line,
+            first,
             words,
             rect,
             tall,
@@ -348,6 +349,16 @@ fn goes_on(
     (end > rights.fold(f32::MIN, f32::max)).then_some(to)
 }
 
+/// Follow a word to the first piece of its group, shortening the path for
+/// later lookups. Group zero holds every word under a cover.
+fn group(parent: &mut [usize], mut i: usize) -> usize {
+    while i != parent[i] {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+    }
+    i
+}
+
 /// Which words of `lines` are hidden by the `redacted` rectangles: each one covered in any
 /// part, and with it all pieces of the same link, address or number ([`joined_words`]), in the
 /// next line too ([`goes_on`]).
@@ -357,23 +368,42 @@ pub(crate) fn hidden_words(lines: &[Line], redacted: &[RectF]) -> Vec<Vec<bool>>
     if !hidden.iter().flatten().any(|h| *h) {
         return hidden;
     }
+    // The two readings can give a piece two different continuations.
+    // Joining whole groups keeps both hidden whichever part was covered.
+    let mut parent = Vec::with_capacity(1 + hidden.iter().map(Vec::len).sum::<usize>());
+    parent.push(0);
+    let mut rows = Vec::new();
+    for (line, covered) in lines.iter().zip(&hidden) {
+        if let Some(row) = Row::of(parent.len(), line) {
+            rows.push(row);
+        }
+        for &under in covered {
+            parent.push(if under { 0 } else { parent.len() });
+        }
+    }
+    let mut join = |a, b| {
+        let a = group(&mut parent, a);
+        let b = group(&mut parent, b);
+        parent[a.max(b)] = a.min(b);
+    };
     // From the top down, so that a line's rest is known before the line it goes on in.
-    let mut rows: Vec<Row<'_>> = lines.iter().enumerate().filter_map(Row::of).collect();
     rows.sort_by(|a, b| a.rect.top.total_cmp(&b.rect.top));
     let reach = rows
         .iter()
         .map(|r| r.rect.bottom - r.rect.top)
         .fold(0.0, f32::max)
         * 2.5;
-    let mut joins = Vec::new();
     // As the text reads, and then with addresses the recogniser misread: these only ever hide
     // more, whatever they change in the words round them.
     for misread in [false, true] {
         let mut rest = vec![false; rows.len()];
         for (at, row) in rows.iter().enumerate() {
             let (joined, ends) = joined_words(row.words, rest[at], misread);
-            let pairs = joined.iter().enumerate().filter(|(_, j)| **j);
-            joins.extend(pairs.map(|(i, _)| ((at, i), (at, i + 1))));
+            for (i, &together) in joined.iter().enumerate() {
+                if together {
+                    join(row.first + i, row.first + i + 1);
+                }
+            }
             // A line may break inside an address before the part that shows it to be one.
             let begun = joined.iter().rposition(|j| !j).map_or(0, |i| i + 1);
             let held = misread && row.words[joined.len()].text.ends_with(['-', '_', '+', '/']);
@@ -381,17 +411,12 @@ pub(crate) fn hidden_words(lines: &[Line], redacted: &[RectF]) -> Vec<Vec<bool>>
             let ends = ends.map(|from| (from, false)).or(half);
             if let Some(to) = ends.and_then(|ends| goes_on(&rows, reach, at, ends, misread)) {
                 rest[to] = true;
-                joins.push(((at, joined.len()), (to, 0)));
+                join(row.first + joined.len(), rows[to].first);
             }
         }
     }
-    // In the order of the text: hidden spreads down through one join after the other, then up.
-    joins.sort_unstable();
-    for &((a, i), (b, j)) in &joins {
-        hidden[rows[b].line][j] |= hidden[rows[a].line][i];
-    }
-    for &((a, i), (b, j)) in joins.iter().rev() {
-        hidden[rows[a].line][i] |= hidden[rows[b].line][j];
+    for (i, covered) in hidden.iter_mut().flatten().enumerate() {
+        *covered = group(&mut parent, i + 1) == 0;
     }
     hidden
 }
@@ -812,6 +837,35 @@ mod tests {
         assert!(!text.contains("SECRET"), "{text:?}");
         let text = crate::all_text(&r, &[r.lines[1].words[0].rect]);
         assert!(!text.contains("anna"), "{text:?}");
+    }
+
+    /// Two parts of a continuation, read right first. The ordinary pass
+    /// follows the host, the misread scheme follows the start of the line.
+    #[test]
+    fn covering_either_continuation_hides_the_whole_address() {
+        let mut r = paragraph(&[
+            (0.0, &[]),
+            (149.0, &[("part-two", 70.0)]),
+            (0.0, &[("code=part-one-", 145.0)]),
+            (0.0, &[("Done", 40.0)]),
+        ]);
+        r.lines[0] = spaced(&[
+            ("https:Vhost.test", 110.0, 7.0),
+            ("go/", 25.0, 7.0),
+            ("example.test/r?", 100.0, 0.0),
+        ])
+        .lines
+        .remove(0);
+        let left = &mut r.lines[2].words[0].rect;
+        left.top = 21.0;
+        left.bottom = 33.0;
+        for (line, word) in [(0, 2), (1, 0), (2, 0)] {
+            let over = r.lines[line].words[word].rect;
+            assert_eq!(
+                crate::all_text(&r, &[over]),
+                "[REDACTED]\r\n[REDACTED]\r\n[REDACTED]\r\nDone"
+            );
+        }
     }
 
     /// What has "http" in it and is no link is a word like others: covered, it hides nothing
