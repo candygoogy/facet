@@ -141,6 +141,10 @@ $script:ExpectedInstalledFiles = @(
     'unins000.exe'
 )
 
+# Setup from 0.9.1 on makes these for the tasks on the taskbar icon.
+$script:TaskFolder = 'Facet.Shell'
+$script:TaskIcons = @('colour.ico', 'recording.ico', 'screenshot.ico', 'settings.ico')
+
 $script:HashedPayloadFiles = @(
     'facet.exe',
     'facet-ui.exe',
@@ -615,13 +619,15 @@ function Set-TestScreenclip([string]$Context, [bool]$Enabled) {
 function Assert-InstalledManifestAndHashes {
     param(
         [Parameter(Mandatory = $true)][string]$Context,
-        [Parameter(Mandatory = $true)][hashtable]$ExpectedHashes
+        [Parameter(Mandatory = $true)][hashtable]$ExpectedHashes,
+        # Off for a release from before the taskbar tasks: it has no folder for them.
+        [switch]$Tasks
     )
     if (-not (Test-Path -LiteralPath $AppDir -PathType Container)) {
         throw "[$Context] app directory missing: $AppDir"
     }
     $actualNames = @(Get-ChildItem -LiteralPath $AppDir -Force | Select-Object -ExpandProperty Name | Sort-Object)
-    $expectedNames = @($script:ExpectedInstalledFiles | Sort-Object)
+    $expectedNames = @($script:ExpectedInstalledFiles + @(if ($Tasks) { $script:TaskFolder }) | Sort-Object)
     $missing = @($expectedNames | Where-Object { $_ -notin $actualNames })
     $extra = @($actualNames | Where-Object { $_ -notin $expectedNames })
     if ($missing.Count -gt 0) {
@@ -629,6 +635,14 @@ function Assert-InstalledManifestAndHashes {
     }
     if ($extra.Count -gt 0) {
         throw "[$Context] unexpected/old file(s) left in ${AppDir}: $($extra -join ', ')"
+    }
+    if ($Tasks) {
+        $icons = @(Get-ChildItem -LiteralPath (Join-Path $AppDir $script:TaskFolder) -Force |
+            Where-Object { !$_.PSIsContainer -and $_.Length } | ForEach-Object Name)
+        $all = @(Get-ChildItem -LiteralPath (Join-Path $AppDir $script:TaskFolder) -Force)
+        if ($all.Count -ne $icons.Count -or (Compare-Object $script:TaskIcons $icons)) {
+            throw "[$Context] unexpected taskbar icons: $($all -join ', ')"
+        }
     }
     foreach ($name in $script:HashedPayloadFiles) {
         $installedPath = Join-Path $AppDir $name
@@ -671,7 +685,7 @@ function Assert-NewVersionRunningAndClean {
     if (!$fileVersion -or ($fileVersion -notmatch ('^' + [regex]::Escape($ExpectedVersion) + '(\.0)?$'))) {
         throw "[$Context] installed facet.exe ProductVersion '$fileVersion' != expected '$ExpectedVersion'"
     }
-    Assert-InstalledManifestAndHashes -Context $Context -ExpectedHashes $ExpectedHashes
+    Assert-InstalledManifestAndHashes -Context $Context -ExpectedHashes $ExpectedHashes -Tasks
     Assert-SettingsPreserved -Context "$Context (after update)"
 
     # Some retry cases start with a handler from the old version. Verify it
