@@ -3,9 +3,56 @@
 //! a fraction of the time. The network's 256 neurons are compared and moved several at a time
 //! (AVX2 where the processor has it), and a colour looked up before is remembered.
 //!
-//! NeuQuant Neural-Net Quantization Algorithm by Anthony Dekker, 1994. The order of every
-//! rounding step follows `color_quant` 1.1.0, Copyright (c) 2014 The Piston Developers, MIT
-//! licence.
+//! The order of every rounding step follows `color_quant` 1.1.0, whose notice is below.
+
+// NeuQuant Neural-Net Quantization Algorithm by Anthony Dekker, 1994.
+// See "Kohonen neural networks for optimal colour quantization"
+// in "Network: Computation in Neural Systems" Vol. 5 (1994) pp 351-367.
+// for a discussion of the algorithm.
+// See also http://members.ozemail.com.au/~dekker/NEUQUANT.HTML
+//
+// Incorporated bugfixes and alpha channel handling from pngnq
+// http://pngnq.sourceforge.net
+//
+// Copyright (c) 2014 The Piston Developers
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+//
+// NeuQuant Neural-Net Quantization Algorithm
+// ------------------------------------------
+//
+// Copyright (c) 1994 Anthony Dekker
+//
+// NEUQUANT Neural-Net quantization algorithm by Anthony Dekker, 1994.
+// See "Kohonen neural networks for optimal colour quantization"
+// in "Network: Computation in Neural Systems" Vol. 5 (1994) pp 351-367.
+// for a discussion of the algorithm.
+// See also  http://members.ozemail.com.au/~dekker/NEUQUANT.HTML
+//
+// Any party obtaining a copy of these files from the author, directly or
+// indirectly, is granted, free of charge, a full and unrestricted irrevocable,
+// world-wide, paid up, royalty-free, nonexclusive right and license to deal
+// in this software and documentation files (the "Software"), including without
+// limitation the rights to use, copy, modify, merge, publish, distribute, sublicense,
+// and/or sell copies of the Software, and to permit persons who receive
+// copies from any such party to do so, with the only requirement being
+// that this copyright notice remain intact.
 
 #![allow(unsafe_code)]
 
@@ -314,6 +361,40 @@ mod tests {
         *seed ^= *seed >> 7;
         *seed ^= *seed << 17;
         *seed
+    }
+
+    /// Neurons whose biased distances differ by their rounding only: the winner is the one
+    /// `color_quant`'s order of comparisons gives, not simply the least.
+    #[test]
+    fn a_near_tie_is_won_as_in_the_library() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15;
+        let mut told = 0;
+        for _ in 0..2000 {
+            let mut n = || random(&mut seed).wrapping_mul(0x2545_f491_4f6c_dd1d) >> 32;
+            let colour = [
+                (n() % 256) as f64,
+                (n() % 256) as f64,
+                (n() % 256) as f64,
+                255.0,
+            ];
+            let mut net = Net::new();
+            let (mut part, mut dist, mut biased) = ([0.0; N], [0.0; N], [0.0; N]);
+            for i in 0..N {
+                net.b[i] = n() as f64 / 1.7e7;
+                net.r[i] = n() as f64 / 1.7e7;
+                net.g[i] = colour[1];
+                net.a[i] = 255.0;
+                part[i] = (net.b[i] - colour[0]).abs() + (net.r[i] - colour[2]).abs();
+                dist[i] = part[i];
+                let bias = dist[i] - 10.0;
+                net.bias[i] = [bias, bias.next_up(), bias.next_down()][(n() % 3) as usize];
+                biased[i] = dist[i] - net.bias[i];
+            }
+            let theirs = net.contest_in_order(&part, &dist);
+            told += usize::from(theirs != first_at_most(&biased, least(&biased)));
+            assert_eq!(net.contest(colour), theirs);
+        }
+        assert!(told > 0, "no tie that the order decides");
     }
 
     /// Every kind of picture must come out byte for byte as from the library, also without

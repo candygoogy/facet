@@ -67,7 +67,7 @@ fn installation(name: &str) -> std::path::PathBuf {
 }
 
 #[test]
-fn setup_replaces_the_list_and_failed_cleanup_remains_retryable() {
+fn setup_replaces_the_list_and_one_that_stays_does_not_keep_facet_installed() {
     let exe = installation("retry");
     let dir = exe.with_file_name(FOLDER);
     let mut store = Memory::default();
@@ -81,12 +81,13 @@ fn setup_replaces_the_list_and_failed_cleanup_remains_retryable() {
     assert_eq!(shell.calls, ["icons", "publish", "icons", "publish"]);
     shell.calls.clear();
     shell.fail_at = Some("clear");
-    assert!(remove(&exe, &mut store, &mut shell).is_err());
-    assert!(existing.is_file());
+    assert_eq!(remove(&exe, &mut store, &mut shell), Ok(false));
+    assert!(!existing.exists());
     shell.fail_at = None;
-    remove(&exe, &mut store, &mut shell).unwrap();
-    remove(&exe, &mut store, &mut shell).unwrap();
-    assert_eq!(shell.calls, ["clear", "clear", "clear"]);
+    for _ in 0..2 {
+        assert_eq!(remove(&exe, &mut store, &mut shell), Ok(true));
+    }
+    assert_eq!(shell.calls, ["clear"; 4]);
     assert!(store.values.is_empty() && !dir.exists());
     std::fs::remove_dir(exe.parent().unwrap()).unwrap();
 }

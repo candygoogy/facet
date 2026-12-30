@@ -24,7 +24,7 @@ pub fn install(exe: &Path) -> Result<(), String> {
 }
 
 /// Called after all copies have stopped. Missing files are already clean.
-/// Returns whether every Open with entry and icon was removed.
+/// Returns whether every Open with entry, the taskbar's list and every icon was removed.
 pub fn uninstall(exe: &Path) -> Result<bool, String> {
     if cfg!(any(test, feature = "test-hooks")) {
         return Ok(true);
@@ -83,12 +83,13 @@ fn register(exe: &Path, shell: &mut dyn Shell) -> Result<(), String> {
 fn remove(exe: &Path, store: &mut dyn Store, shell: &mut dyn Shell) -> Result<bool, String> {
     let dir = exe.with_file_name(FOLDER);
     let mut clean = (0..2).any(|_| open_with::apply(store, exe, false, || shell.changed()).is_ok());
-    shell.clear()?;
+    // What Windows or another program holds on to must not keep Facet installed.
+    clean &= (0..2).any(|_| shell.clear().is_ok());
     for task in Task::ALL {
         if let Err(e) = std::fs::remove_file(dir.join(task.icon()))
             && e.kind() != io::ErrorKind::NotFound
         {
-            // Another program can hold one. It must not keep Facet installed.
+            // Another program can hold one.
             clean = false;
         }
     }
