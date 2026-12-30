@@ -11284,7 +11284,8 @@ impl State {
     /// The right button went down at `p`: in Rectangle and Freeform modes the selection, the
     /// toolbar and any drag of the selection under way go, as when the overlay opened; the
     /// overlay stays open ([`Selection::clear`]). The left button's release then does
-    /// nothing. With something drawn, that takes a second right-click while the first one's
+    /// nothing. A resize with ink returns to its starting rectangle with the drawing intact.
+    /// Otherwise, with something drawn, it takes a second right-click while the first one's
     /// hint shows ([`State::feedback`]), or one while a held-back press's hint does. During
     /// a stroke it drops the stroke. On the bar or the toolbar, while the menu is open, and
     /// during a press on them, it does nothing: they take only the main button.
@@ -11325,7 +11326,19 @@ impl State {
             return;
         }
         match s.press {
-            Some(Press::Selection) => {}
+            Some(Press::Selection) => {
+                if s.is_snip()
+                    && s.markup.has_drawing()
+                    && let Some((handle, start, _)) = s.selection.adjusting_state()
+                    && handle != Handle::Body
+                {
+                    // End at the press origin, bypassing magnetic snap on the real release.
+                    // This restores the original rectangle without touching the drawing.
+                    self.hide_hint();
+                    self.on_lost_release(start);
+                    return;
+                }
+            }
             Some(Press::Markup) => {
                 if s.markup.holds_tool() {
                     let effect = s.markup.cancel();

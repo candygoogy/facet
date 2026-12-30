@@ -331,6 +331,60 @@ fn outside_a_drawn_on_selection_the_pointer_is_the_arrow() {
 }
 
 #[test]
+fn right_click_cancels_only_the_resize_of_a_selection_with_ink() {
+    let (mut overlay, _layout) = overlay_with_the_pen();
+    draw_a_line(&mut overlay);
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'W'), CTRL));
+    let before = drawing_state(&overlay);
+    let Some(Region::Rect(r)) = before.0 else {
+        panic!()
+    };
+    let revision = || {
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .markup
+            .doc
+            .revision()
+    };
+    let ink = revision();
+    for (start, end) in [
+        (
+            at(r.right - 1, r.bottom - 1),
+            at(r.right + 49, r.bottom + 49),
+        ),
+        (at(r.left, 400), at(r.left + 130, 400)),
+    ] {
+        overlay.state.borrow_mut().on_down(start);
+        overlay.state.borrow_mut().on_move(end, true);
+        assert_ne!(drawing_state(&overlay).0, before.0);
+        overlay.state.borrow_mut().on_right_down(end);
+        assert_eq!(drawing_state(&overlay), before);
+        assert_eq!(revision(), ink);
+        assert!(!hint_shown(&overlay));
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        assert!(s.press.is_none());
+        assert!(s.selection.adjusting().is_none());
+        drop(state);
+        overlay.state.borrow_mut().on_move(end, true);
+        overlay.state.borrow_mut().on_up(end);
+        assert_eq!(drawing_state(&overlay), before);
+        assert_eq!(revision(), ink);
+        assert!(overlay.is_open());
+    }
+    assert!(overlay.take_result().is_none());
+    // Undo still reaches the stroke. Cancelling the resize added no history.
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'Z'), CTRL));
+    assert_eq!(objects(&overlay), 0);
+    assert_eq!(drawing_state(&overlay).0, before.0);
+    settle_frames(&mut overlay);
+}
+
+#[test]
 fn with_a_drawing_a_body_drag_moves_nothing_but_the_corners_still_resize() {
     // Once something is drawn,
     // the selection no longer moves (the drawing would leave the frame).
