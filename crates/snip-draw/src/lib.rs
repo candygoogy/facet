@@ -8,6 +8,7 @@ mod arrow;
 mod caption;
 pub use caption::{Alignment, CAPTION_FONTS, LetterStyle};
 mod document;
+pub mod frame;
 mod history;
 mod hit;
 mod ink;
