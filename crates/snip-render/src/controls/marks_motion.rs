@@ -1089,7 +1089,12 @@ impl SelectionAnimations {
             .line
             .zip(self.landed.get())
             .is_some_and(|(l, (at, since))| since == l.spring.since && at >= now);
-        let flying = !shown_landed && self.flying(now).is_some();
+        // Testing the flight by drawing it again can spend its final pixel
+        // between frames. Keep the last frame's marks until one actually lands.
+        let shown_flying = self.line.zip(self.drawn.get()).is_some_and(|(l, d)| {
+            l.entrance.is_none() && d.at >= l.spring.since && d.drawn != l.spring.to
+        });
+        let flying = !shown_landed && (shown_flying || self.flying(now).is_some());
         match &mut self.line {
             Some(l) => {
                 if !flying {
@@ -2176,6 +2181,34 @@ mod tests {
                 let at = moved + FRAME * n;
                 assert_eq!(a.zone_line(at).map(|z| z.rect), Some(to));
                 assert!(!a.running(at), "{d} px, phase {phase}: still running");
+            }
+        }
+    }
+
+    #[test]
+    fn turning_before_the_last_pixel_keeps_the_marks_on_the_last_painted_window() {
+        let start = Instant::now();
+        let hop = start + Duration::from_secs(1);
+        let to = LEFT.translate(700, 0);
+        for reach in [Some(150), None] {
+            let mut a = SelectionAnimations::new(true);
+            a.show(Truth::Hover(LEFT), 150, start);
+            a.fly_line(to, hop, true, reach);
+            for n in 1..=240 {
+                let at = hop + FRAME * n;
+                let frame = a.motion(at);
+                if frame.light.is_none() {
+                    assert!(n > 1);
+                    break;
+                }
+                assert!(n < 240);
+                // The next input arrives just after the last sample. Only
+                // the next frame may take the line through its final pixel.
+                let mut turn = a.clone();
+                let next = at + Duration::from_nanos(1);
+                turn.fly_line(to.translate(700, 0), next, true, reach);
+                let changed = turn.motion(next + FRAME);
+                assert_eq!(changed.bars_light, Some(LEFT), "frame {n}, reach {reach:?}");
             }
         }
     }
