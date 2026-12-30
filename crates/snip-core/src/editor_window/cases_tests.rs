@@ -848,3 +848,41 @@ fn a_new_scale_gives_back_the_room_of_the_open_frame_panel() {
     assert!(s.markup.flyout.is_none());
     assert_eq!(s.frame_area(), s.canvas());
 }
+
+#[test]
+fn a_mosaic_beside_a_black_box_shows_as_it_is_copied() {
+    let mut pic = Bitmap::new(Size { w: 400, h: 260 });
+    for (i, p) in pic.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let v = 120 + (i * 37 % 60) as u8;
+        *p = [v, v, v, 255];
+    }
+    let e = hidden_editor(Arc::new(pic), None, false);
+    {
+        let mut s = e.state.borrow_mut();
+        s.markup.doc.add(Object::Blur(snip_draw::Blur {
+            rect: rect(140, 100, 260, 160).into(),
+            look: snip_draw::BlurLook::Pixelate,
+            strength: 6,
+        }));
+        s.markup.doc.add(Object::Redaction(Redaction {
+            rect: rect(50, 100, 110, 160).into(),
+        }));
+    }
+    let at = |x: f32| PointF { x, y: 130. };
+    for zoom in [0.25, 0.5, 0.75, 1.] {
+        e.state.borrow_mut().zoom_slider_to(zoom);
+        let shot = e.read_back().unwrap();
+        let mut s = e.state.borrow_mut();
+        let copy = s.output_pixels().unwrap();
+        for (x, black) in [(200., false), (80., true)] {
+            let on_screen = s.view().point(at(x));
+            let seen = shot.pixel(on_screen.x as u32, on_screen.y as u32).unwrap()[0];
+            let copied = copy.pixel(x as u32, 130).unwrap()[0];
+            assert_eq!(copied == 0, black);
+            assert!(
+                seen.abs_diff(copied) <= 12,
+                "{zoom}: {seen}, copied {copied}"
+            );
+        }
+    }
+}

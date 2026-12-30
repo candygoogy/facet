@@ -2447,6 +2447,47 @@ mod spotlight_tests {
         doc
     }
     #[test]
+    fn a_pixelated_area_keeps_its_mosaic_under_a_blurred_spotlight() {
+        let size = Size { w: 300, h: 200 };
+        let mut base = Bitmap::new(size);
+        for (i, p) in base.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let v = 120 + (i * 37 % 60) as u8;
+            *p = [v, v, v, 255];
+        }
+        let whole = Region::Rect(Rect {
+            left: 0,
+            top: 0,
+            right: 300,
+            bottom: 200,
+        });
+        for backend in [crate::Backend::Hardware, crate::Backend::Software] {
+            // A PC without a graphics card still checks the software renderer.
+            let Ok(r) = Renderer::new(backend) else {
+                continue;
+            };
+            let mosaic = |blur| {
+                let mut doc = lit(size, blur);
+                doc.add(Object::Blur(Blur {
+                    rect: Rect {
+                        left: 150,
+                        top: 100,
+                        right: 240,
+                        bottom: 140,
+                    }
+                    .into(),
+                    look: BlurLook::Pixelate,
+                    strength: 6,
+                }));
+                let out = flatten(&r, &base, &doc, Point::default(), &whole).unwrap();
+                out.pixel(195, 120).unwrap()[0]
+            };
+            let plain = mosaic(0);
+            for blur in [1, 20, 100].repeat(4) {
+                assert!(mosaic(blur).abs_diff(plain) <= 3, "{backend:?} blur {blur}");
+            }
+        }
+    }
+    #[test]
     fn rounded_light_corners_are_smooth_and_preserve_transparency() {
         let r = Renderer::new(crate::Backend::Software).unwrap();
         let size = Size { w: 200, h: 100 };

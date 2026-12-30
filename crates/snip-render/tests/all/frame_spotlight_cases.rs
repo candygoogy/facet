@@ -441,12 +441,16 @@ fn light_over_black_box_blur_and_pixelate_keeps_secrets_hidden() {
 
     let mut base_a = solid_bitmap(size, [180, 120, 60, 255]);
     let mut base_b = base_a.clone();
-    // Put completely different secret pixels inside `box_area` in base_a vs base_b.
+    // Put completely different secret pixels inside `box_area` in base_a vs base_b, two
+    // colours in turn: a blur or mosaic of one flat colour is rightly that colour.
+    let secret_a = [[0, 0, 255, 255], [255, 0, 0, 255]];
+    let secret_b = [[255, 255, 0, 255], [0, 255, 255, 255]];
     for y in box_area.top..box_area.bottom {
         for x in box_area.left..box_area.right {
             let i = (y as usize * size.w as usize + x as usize) * 4;
-            base_a.bgra[i..i + 4].copy_from_slice(&[0, 0, 255, 255]);
-            base_b.bgra[i..i + 4].copy_from_slice(&[255, 255, 0, 255]);
+            let turn = (x + y) as usize % 2;
+            base_a.bgra[i..i + 4].copy_from_slice(&secret_a[turn]);
+            base_b.bgra[i..i + 4].copy_from_slice(&secret_b[turn]);
         }
     }
 
@@ -508,8 +512,19 @@ fn light_over_black_box_blur_and_pixelate_keeps_secrets_hidden() {
                 "{look:?} at ({x},{y})"
             );
         }
-        // Inside the blur box, output must not match raw unblurred secret pixels.
-        assert_ne!(out_a.pixel(85, 60), Some([0, 0, 255, 255]));
+        // Inside the blur box, no pixel is a raw secret one, nor black instead of a blur.
+        for y in box_area.top + 12..box_area.bottom - 12 {
+            for x in box_area.left + 12..box_area.right - 12 {
+                for (out, secret) in [(&out_a, secret_a), (&out_b, secret_b)] {
+                    let px = out.pixel(x as u32, y as u32).unwrap();
+                    assert!(!secret.contains(&px), "{look:?} at ({x},{y}): {px:?}");
+                    assert!(
+                        px[..3].iter().any(|&c| c > 60),
+                        "{look:?} at ({x},{y}) black"
+                    );
+                }
+            }
+        }
     }
 }
 

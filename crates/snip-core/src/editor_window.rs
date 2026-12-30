@@ -8464,7 +8464,12 @@ impl State {
         let fade = around.unwrap_or(0.0);
         paint_canvas_faded(p, canvas, shown_px, 1.0 - fade, self.dark, self.scale);
         let spot_time = at.unwrap_or_else(|| self.frame_now());
-        let spot = self.spot_layer(p, part, framing.map_or(shown, |pos| pos.picture), spot_time);
+        // While the rest fades round the part kept, both are drawn from the whole picture's.
+        let (whole, whole_shown) = match around {
+            Some(_) => (self.full(), self.on_screen(self.full())),
+            None => (part, framing.map_or(shown, |pos| pos.picture)),
+        };
+        let spot = self.spot_layer(p, whole, whole_shown, spot_time);
         let owned_list;
         let list = match frame {
             Some(f) => &f.objects,
@@ -8495,7 +8500,7 @@ impl State {
             if let Some(image) = &self.image {
                 // A wheel burst, or a zoom gliding: the quick interpolation until it settles
                 // (a panel's glass shows where the zoom lands from its start).
-                if spot && part == self.visible() {
+                if spot {
                     self.draw_spot(p, image, part, shown, spot_time);
                 } else if self.wheeling || (at.is_some() && self.zoom_glide.is_some()) {
                     p.bitmap_quick(image, part, shown);
@@ -13294,6 +13299,59 @@ mod tests {
         assert_eq!(s.crop_painted(Some(start)).map(|(_, l)| l), Some(None));
         s.end_crop(false);
         assert_eq!(s.crop_painted(Some(start)), None);
+    }
+
+    /// Opening Crop on a cropped picture brings the rest in step by step, not at the end,
+    /// and with a Spotlight dimmed as it lands.
+    #[test]
+    fn the_rest_of_a_cropped_picture_fades_in_with_the_crop_tool() {
+        for spot in [false, true] {
+            let e = animated_editor_with_text(true);
+            let mut s = e.state.borrow_mut();
+            s.markup.doc.set_crop(Some(rect(400, 250, 800, 550)));
+            if spot {
+                s.markup.doc.set_spotlight(
+                    snip_draw::spotlight::Spotlight {
+                        dim: 60,
+                        blur: 0,
+                        lights: vec![snip_draw::spotlight::Light {
+                            rect: rect(500, 300, 700, 500),
+                            part: None,
+                        }],
+                    },
+                    false,
+                );
+            }
+            s.fit();
+            s.start_crop();
+            s.zoom_glide = None;
+            let mut away = |ms| {
+                let now = Instant::now();
+                s.crop_motion = CropMotion::new(true);
+                s.crop_motion.set(true, now - Duration::from_millis(ms));
+                s.frame_clock = Some(now);
+                s.whole = true;
+                let mut target = s.target.take().unwrap();
+                s.paint_into(&mut target, None).unwrap();
+                let shot = target.read_back().unwrap();
+                s.target = Some(target);
+                let at = |x, y| {
+                    let q = s.view().point(PointF { x, y });
+                    shot.pixel(q.x as u32, q.y as u32).unwrap()
+                };
+                [at(150., 120.), at(1050., 690.)]
+            };
+            let shots = [0, 110].map(&mut away);
+            let end = away(1000);
+            let left = |shot: [[u8; 4]; 2]| -> i32 {
+                let all = shot.as_flattened().iter().zip(end.as_flattened());
+                all.map(|(a, b)| i32::from(a.abs_diff(*b))).sum()
+            };
+            let [first, late] = shots.map(left);
+            assert!(first > 60, "spot {spot}: the canvas looks like the picture");
+            // Bare canvas would come about halfway by the dim alone.
+            assert!(late * 4 < first, "spot {spot}: {first} then {late}");
+        }
     }
 
     /// The crop tool's marks come in on the display's frames, each repainting round the

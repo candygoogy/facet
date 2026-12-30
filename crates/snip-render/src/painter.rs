@@ -1426,8 +1426,8 @@ pub struct Painter<'a> {
     /// The size of the bitmap being painted into instead of the target, inside
     /// [`Painter::offscreen`]: what is skipped as unseen is measured against it.
     offscreen_size: Option<snip_geometry::Size>,
-    /// Whether a picture drawn scaled by the high-quality filter may still be waiting in
-    /// Direct2D's batch ([`Painter::settle_filtered`]).
+    /// Whether a picture drawn scaled by the high-quality filter, or Spotlight's layer, may
+    /// still be waiting in Direct2D's batch ([`Painter::settle_filtered`]).
     filtered: bool,
 }
 

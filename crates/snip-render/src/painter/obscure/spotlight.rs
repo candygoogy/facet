@@ -353,6 +353,7 @@ impl SpotlightLayer {
             }
             let small = bitmap(p, reduced(source, self.reduction))?;
             let dest = rect(reduced(source, self.reduction).into());
+            p.filtered = true;
             if !p.paint_bitmap(&small, Point::default(), |ctx| {
                 // SAFETY: the source has been detached and masked, on this device.
                 unsafe {
@@ -692,6 +693,7 @@ fn render_effect(
 ) -> windows::core::Result<()> {
     // SAFETY: the connected graph lives until drawing completes.
     let result = unsafe { matrix.GetOutput()? };
+    p.filtered = true;
     if !p.paint_bitmap(surface, Point::default(), |ctx| {
         draw_part(
             ctx,
@@ -716,6 +718,8 @@ impl Tile {
         layer: &SpotlightLayer,
     ) {
         let dest = rect(dest);
+        // Scaled or shaded, it waits in the batch: a pixelation comes after.
+        p.filtered = true;
         if layer.needs_original(alpha)
             && let Some(base) = &self.original
         {
