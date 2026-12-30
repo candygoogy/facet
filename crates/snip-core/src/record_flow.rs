@@ -895,7 +895,10 @@ impl Recorder {
             self.unreported = None;
         }
         let start = matches!(r, VideoRequest::Start { .. }).then_some(self.recording_number);
-        let clip = matches!(r, VideoRequest::OpenClip { .. });
+        let clip = matches!(
+            r,
+            VideoRequest::OpenClip { .. } | VideoRequest::OpenExternalClip { .. }
+        );
         let (sink, child) = (Arc::clone(&self.sink), self.serial);
         self.requests
             .send(&self.core_pipe, r, move |reply, server| {
@@ -922,6 +925,14 @@ impl Recorder {
     /// runs, else by starting `facet-video.exe clip <path>`.
     /// A helper that cannot be started says so with a problem toast.
     pub(crate) fn open_clip(&mut self, path: &Path) -> Vec<Ending> {
+        self.open_video(path, false)
+    }
+
+    pub(crate) fn open_external_clip(&mut self, path: &Path) -> Vec<Ending> {
+        self.open_video(path, true)
+    }
+
+    fn open_video(&mut self, path: &Path, external: bool) -> Vec<Ending> {
         if self.child.is_some() || self.launching.is_some() {
             // The helper holds a clip window now: no longer one to end at the overlay's close.
             if self.ahead.take().is_some()
@@ -933,13 +944,17 @@ impl Recorder {
             if let Some(pending) = &mut self.launching {
                 pending.claim();
             }
-            self.send(VideoRequest::OpenClip {
-                path: path.to_path_buf(),
+            let path = path.to_path_buf();
+            self.send(if external {
+                VideoRequest::OpenExternalClip { path }
+            } else {
+                VideoRequest::OpenClip { path }
             });
             return Vec::new();
         }
         let path = path.to_string_lossy().into_owned();
-        match self.launch(&["clip", &path]) {
+        let command = if external { "external-clip" } else { "clip" };
+        match self.launch(&[command, &path]) {
             Ok(()) => Vec::new(),
             Err(e) => {
                 error!("clip: cannot start facet-video.exe: {e}");
@@ -3914,6 +3929,18 @@ pub(crate) mod tests {
         assert_eq!(a.starts(), 1);
         assert!(a.recorder.ahead.is_none());
         assert_eq!(a.next_request(), VideoRequest::OpenClip { path });
+    }
+
+    #[test]
+    fn an_external_clip_preserves_read_only_intent_on_a_warm_launch() {
+        let mut a = Ahead::new("ahead-external-clip");
+        a.recorder.launch_ahead(Duration::from_secs(60));
+        let path = PathBuf::from(r"D:\Film clips\Una città.mp4");
+        assert!(a.recorder.open_external_clip(&path).is_empty());
+        a.take_launch();
+        assert_eq!(a.starts(), 1);
+        assert!(a.recorder.ahead.is_none());
+        assert_eq!(a.next_request(), VideoRequest::OpenExternalClip { path });
     }
 
     #[test]

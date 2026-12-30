@@ -353,6 +353,8 @@ pub enum ControlId {
     ClipCopy,
     /// Saves the clip elsewhere (Ctrl + S).
     ClipSaveAs,
+    /// Share the completed video through Windows.
+    ClipShare,
     /// Opens the screen recordings folder.
     ClipFolder,
     /// Moves the clip's file to the Recycle Bin and closes the window (Delete).

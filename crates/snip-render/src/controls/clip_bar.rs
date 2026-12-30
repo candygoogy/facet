@@ -66,6 +66,7 @@ pub(crate) fn clip_face(id: ControlId) -> (&'static str, char) {
         ControlId::ClipTrim => ("Video trim (Ctrl + E)", '\u{E78A}'),
         ControlId::ClipGif => ("Create GIF (Ctrl + G)", '\u{F4A9}'),
         ControlId::ClipCopy => ("Copy (Ctrl + C)", '\u{E8C8}'),
+        ControlId::ClipShare => (snip_win::share::LABEL, '\u{E72D}'),
         ControlId::ClipSaveAs => ("Save as (Ctrl + S)", '\u{E792}'),
         ControlId::ClipFolder => ("Open screen recordings folder", '\u{E838}'),
         // Delete, the record bar's Discard glyph.
@@ -283,7 +284,7 @@ pub fn clip_bar(area: Rect, scale_percent: u32, state: &ClipBarState) -> Bar {
     controls.push(volume);
 
     // From the right edge: Delete, a divider, the folder, Save as and Copy, a divider,
-    // Create GIF and Trim. A temporary clip starts at Save as.
+    // Create GIF and Trim. A temporary clip starts at Share.
     let mut right = area.right;
     let divider_room = Metrics::at(scale_percent).divider_room();
     let mut tail = Vec::new();
@@ -298,10 +299,15 @@ pub fn clip_bar(area: Rect, scale_percent: u32, state: &ClipBarState) -> Bar {
         right -= icon + divider_room;
     }
     let icons: &[ControlId] = if state.temporary {
-        &[ControlId::ClipSaveAs, ControlId::ClipCopy]
+        &[
+            ControlId::ClipShare,
+            ControlId::ClipSaveAs,
+            ControlId::ClipCopy,
+        ]
     } else {
         &[
             ControlId::ClipFolder,
+            ControlId::ClipShare,
             ControlId::ClipSaveAs,
             ControlId::ClipCopy,
         ]
@@ -921,23 +927,24 @@ mod tests {
         let ids = |bar: &Bar| bar.controls.iter().map(|c| c.id).collect::<Vec<_>>();
         use ControlId::*;
         let order = [
-            ClipPlay, ClipVolume, ClipTrim, ClipGif, ClipCopy, ClipSaveAs, ClipFolder, ClipDelete,
+            ClipPlay, ClipVolume, ClipTrim, ClipGif, ClipCopy, ClipSaveAs, ClipShare, ClipFolder,
+            ClipDelete,
         ];
         assert_eq!(ids(&bar), order, "saved clip");
         assert_eq!(bar.controls[0].rect.left, 16);
         // Delete at the right end, a divider's room apart from the folder, as Copy is from
         // Create GIF.
         let room = Metrics::at(100).divider_room();
-        assert_eq!(bar.controls[7].rect.right, 666);
-        assert_eq!(bar.controls[7].rect.left - bar.controls[6].rect.right, room);
+        assert_eq!(bar.controls[8].rect.right, 666);
+        assert_eq!(bar.controls[8].rect.left - bar.controls[7].rect.right, room);
         assert_eq!(bar.controls[4].rect.left - bar.controls[3].rect.right, room);
-        assert_eq!(bar.controls[7].tooltip, "Delete (Del)");
+        assert_eq!(bar.controls[8].tooltip, "Delete (Del)");
         assert!(
             bar.controls
                 .windows(2)
                 .all(|w| w[0].rect.right <= w[1].rect.left)
         );
-        // A temporary clip ends at Save as. The controls before it keep their positions.
+        // A temporary clip ends at Share. The controls before it keep their positions.
         let temporary = clip_bar(
             area,
             100,
@@ -946,8 +953,8 @@ mod tests {
                 ..state()
             },
         );
-        assert_eq!(ids(&temporary), order[..6], "temporary clip");
-        assert_eq!(temporary.controls[5].rect.right, 666);
+        assert_eq!(ids(&temporary), order[..7], "temporary clip");
+        assert_eq!(temporary.controls[6].rect.right, 666);
         assert_eq!(
             temporary.controls[4].rect.left - temporary.controls[3].rect.right,
             room

@@ -381,6 +381,11 @@ pub enum VideoRequest {
         /// The clip's file.
         path: PathBuf,
     },
+    /// A video selected explicitly in Explorer. Always read only.
+    OpenExternalClip {
+        /// An MP4 selected in Explorer, validated again by the helper.
+        path: PathBuf,
+    },
     /// Core is quitting: stop and keep the file.
     Finish,
     /// What Start would record now (the overlay's settled selection), sent to a helper

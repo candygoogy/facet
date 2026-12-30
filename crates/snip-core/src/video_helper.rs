@@ -405,7 +405,7 @@ fn deliver(job: Job) {
     // the helper opens the clip it stops for review.
     let front = matches!(
         job.request,
-        VideoRequest::OpenClip { .. } | VideoRequest::Stop
+        VideoRequest::OpenClip { .. } | VideoRequest::OpenExternalClip { .. } | VideoRequest::Stop
     );
     let mut retry = PIPE_RETRY_INITIAL;
     let ended = || job.ended.load(Ordering::Acquire);

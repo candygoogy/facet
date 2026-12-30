@@ -245,6 +245,8 @@ pub enum Launch {
     Record,
     /// `clip <path>`: open a clip in the player. Takes a `Start` too.
     Clip(PathBuf),
+    /// A user-selected file opened read only.
+    ExternalClip(PathBuf),
 }
 
 fn log_ready(launch: &Launch, main_started: Instant) {
@@ -252,7 +254,7 @@ fn log_ready(launch: &Launch, main_started: Instant) {
         ready_ms = main_started.elapsed().as_millis() as u64,
         process_ms = process_age_ms(),
         launch = match launch {
-            Launch::Clip(_) => "clip",
+            Launch::Clip(_) | Launch::ExternalClip(_) => "clip",
             Launch::Record => "record",
         },
         "facet-video ready"
@@ -289,6 +291,7 @@ pub fn parse_command(args: &[String]) -> Result<(link::Folders, Launch), String>
 pub fn parse_args(args: &[String]) -> Result<Launch, String> {
     match args {
         [cmd] if cmd == "record" => Ok(Launch::Record),
+        [cmd, path] if cmd == "external-clip" => Ok(Launch::ExternalClip(PathBuf::from(path))),
         [cmd, path] if cmd == "clip" => Ok(Launch::Clip(PathBuf::from(path))),
         _ => Err(format!("unknown arguments: {}", args.join(" "))),
     }
@@ -590,12 +593,12 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
     let (ui_ready, ui_ready_rx) = mpsc::channel::<()>();
     let (prewarm, expect) = match launch {
         Launch::Record => spawn_prewarm_thread(Some(ui_ready_rx)).unzip(),
-        Launch::Clip(_) => (None, None),
+        Launch::Clip(_) | Launch::ExternalClip(_) => (None, None),
     };
     let renderer = match GraphicsDevice::new()
         .map_err(|e| e.to_string())
         .and_then(|g| {
-            if matches!(launch, Launch::Clip(_)) {
+            if matches!(launch, Launch::Clip(_) | Launch::ExternalClip(_)) {
                 // Start the player's device while the renderer and window are
                 // being made. The clip worker takes it or retries as usual if
                 // either the thread or the device could not start.
@@ -620,12 +623,13 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
     drop(ui_ready);
     log_ready(&launch, main_started);
     let clip = match &launch {
-        Launch::Clip(path) => Some(path.clone()),
+        Launch::Clip(path) => Some((path.clone(), false)),
+        Launch::ExternalClip(path) => Some((path.clone(), true)),
         Launch::Record => None,
     };
     let mut app = App::new(Rc::new(renderer), tx, rx, waker, main_started);
-    if let Some(path) = clip {
-        let answer = app.open_clip(path);
+    if let Some((path, external)) = clip {
+        let answer = app.open_video(path, external);
         info!(accepted = matches!(answer, VideoReply::Ok), "clip launch");
     } else {
         // The media device and the encoder warming since the start,
@@ -1254,6 +1258,9 @@ impl App {
                 }
                 Event::Args(a) => match parse_command(&a).map(|(_, l)| l) {
                     // A second `clip <path>`: as the pipe's OpenClip.
+                    Ok(Launch::ExternalClip(path)) => {
+                        let _ = self.open_video(path, true);
+                    }
                     Ok(Launch::Clip(path)) => {
                         let answer = self.open_clip(path);
                         info!(
@@ -1302,6 +1309,7 @@ impl App {
                 VideoReply::Ok
             }
             VideoRequest::OpenClip { path } => self.open_clip(path),
+            VideoRequest::OpenExternalClip { path } => self.open_video(path, true),
             VideoRequest::Expect { target, fps } => {
                 self.expect_size(&target, fps);
                 VideoReply::Ok
@@ -1423,20 +1431,37 @@ impl App {
     /// or a second one. Only a clip of the recordings folder (or of the temporary one) that
     /// exists opens; one already open comes to the front. A recording may run alongside.
     fn open_clip(&mut self, path: PathBuf) -> VideoReply {
-        let allowed = clip_allowed(&path) && path.is_file();
+        self.open_video(path, false)
+    }
+
+    fn open_video(&mut self, path: PathBuf, external: bool) -> VideoReply {
+        let allowed = if external {
+            snip_win::open_with::media(&path) == Some(snip_win::open_with::Media::Clip)
+        } else {
+            clip_allowed(&path) && path.is_file()
+        };
         if !allowed {
             warn!("open clip: refused");
             return VideoReply::Refused {
                 reason: "The clip is not a recording in the recordings folder".into(),
             };
         }
-        if let Some(open) = self.clips.iter().find(|c| !c.closed() && c.path() == path) {
+        if let Some(open) = self
+            .clips
+            .iter()
+            .find(|c| !c.closed() && c.path() == path && c.external() == external)
+        {
             open.bring_to_front();
             return VideoReply::Ok;
         }
         let waker = self.waker;
         let wake: crate::clip_window::Wake = Arc::new(move || waker.wake());
-        match ClipWindow::open(Rc::clone(&self.renderer), path, wake) {
+        let create = if external {
+            ClipWindow::open_external
+        } else {
+            ClipWindow::open
+        };
+        match create(Rc::clone(&self.renderer), path, wake) {
             Ok(w) => {
                 self.clips.push(w);
                 self.idle_exit = None;
@@ -3312,6 +3337,16 @@ mod tests {
     #[test]
     fn forwarded_has_an_exit_code_nothing_else_uses() {
         assert!(![0, 1, 2, 3, 101].contains(&u32::from(FORWARDED_EXIT)));
+    }
+
+    #[test]
+    fn an_explorer_launch_is_a_separate_read_only_request() {
+        let path = r"D:\Film clips\Una città.mp4";
+        assert_eq!(
+            parse_args(&["external-clip".into(), path.into()]),
+            Ok(Launch::ExternalClip(PathBuf::from(path)))
+        );
+        assert!(parse_args(&["external-clip".into(), path.into(), "record".into()]).is_err());
     }
 
     #[test]

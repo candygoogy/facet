@@ -5477,6 +5477,17 @@ impl App {
         Ok(())
     }
 
+    /// The external callback for shell_launch::Action::run. Never send
+    /// Explorer's file through the normal, mutable recording path.
+    pub fn external_clip(&mut self, path: PathBuf) -> Result<(), &'static str> {
+        if self.quit || self.unsaved_round.as_ref().is_some_and(|round| round.quit) {
+            return Err("Facet is closing. Try again in a moment");
+        }
+        let endings = self.recorder.open_external_clip(&path);
+        self.show_endings(endings);
+        Ok(())
+    }
+
     /// Handles `facet open <file>` when this launch started Core cold: decodes off the UI
     /// thread and opens the editor (or shows a short problem toast if the file cannot open).
     fn open_picture_command(&mut self, path: PathBuf) {
