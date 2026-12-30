@@ -3672,15 +3672,19 @@ impl App {
         // recording. Only a later return to on may retry a graphics device.
         // SAFETY: our own window, on this thread; the GUID is a static the call only reads.
         // Unregistered before the window is destroyed.
-        match unsafe {
-            RegisterPowerSettingNotification(
-                HANDLE(app.hwnd.0),
-                &GUID_SESSION_DISPLAY_STATUS,
-                DEVICE_NOTIFY_WINDOW_HANDLE,
-            )
-        } {
-            Ok(h) => app.display_notify = Some(h),
-            Err(e) => warn!("display notices: cannot register ({e})"),
+        // A run without windows leaves it out: registering reports the state at once, and
+        // with the PC's display off every card of a headless test would wait for it.
+        if windows {
+            match unsafe {
+                RegisterPowerSettingNotification(
+                    HANDLE(app.hwnd.0),
+                    &GUID_SESSION_DISPLAY_STATUS,
+                    DEVICE_NOTIFY_WINDOW_HANDLE,
+                )
+            } {
+                Ok(h) => app.display_notify = Some(h),
+                Err(e) => warn!("display notices: cannot register ({e})"),
+            }
         }
         // After the lock state is known: on the lock screen these wait too.
         app.tell_wrong(&file.wrong);
