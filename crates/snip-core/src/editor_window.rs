@@ -3528,7 +3528,7 @@ impl State {
                 right: self.client.w as i32,
                 bottom: self.client.h as i32,
             };
-            let (pixels, origin) = self.painted();
+            let (pixels, origin) = self.painted(px);
             let mut cells = cells_around(&pixels, origin, px);
             // Only the loupe needs opaque swatches. Leave empty cells clear.
             for cell in cells.bgra.as_chunks_mut::<4>().0 {
@@ -4998,7 +4998,14 @@ impl State {
     /// showing: the bar no longer shows what was copied.
     fn pick(&mut self, p: Point) {
         let at = self.picture_at(p);
-        let (pixels, origin) = self.painted();
+        let px = Point {
+            x: at.x.floor() as i32,
+            y: at.y.floor() as i32,
+        };
+        if !self.visible().contains(px) {
+            return;
+        }
+        let (pixels, origin) = self.painted(px);
         let (x, y) = (
             at.x.floor() - origin.x as f32,
             at.y.floor() - origin.y as f32,
@@ -5073,36 +5080,61 @@ impl State {
         self.markup.over_controls(p) || self.picker.as_ref().is_some_and(|k| over_bar(&k.bar, p))
     }
 
-    /// The pixels the colour picker reads and where their top-left is, in picture pixels:
-    /// the picture itself while nothing is drawn, else the picture as painted, so it never
-    /// shows what a blur hides. Made again only when the drawing or the crop changed.
-    fn painted(&mut self) -> (Arc<Bitmap>, Point) {
-        let origin = Point { x: 0, y: 0 };
-        if !self.markup.has_drawing() {
-            return (Arc::clone(&self.picture), origin);
+    /// Cache a small native patch around the loupe. Its outer five cells
+    /// provide room to move without a read-back. Never sample past the crop.
+    fn painted(&mut self, at: Point) -> (Arc<Bitmap>, Point) {
+        let doc = &self.markup.doc;
+        if !doc.paints_foreground() && doc.crop().is_none() {
+            return (Arc::clone(&self.picture), Point::default());
         }
         let key = PaintedKey {
-            revision: self.markup.revision(),
-            crop: self.markup.doc.crop(),
+            revision: doc.revision(),
+            crop: doc.crop(),
+        };
+        let crop = key.crop.unwrap_or_else(|| self.full());
+        let around = |half: i32| {
+            Rect {
+                left: at.x - half,
+                top: at.y - half,
+                right: at.x + half + 1,
+                bottom: at.y + half + 1,
+            }
+            .intersect(&crop)
         };
         if let Some((k, b, o)) = &self.painted
             && *k == key
         {
-            return (Arc::clone(b), *o);
+            let held = Rect {
+                left: o.x,
+                top: o.y,
+                right: o.x + b.size.w as i32,
+                bottom: o.y + b.size.h as i32,
+            };
+            if b.size.w == 0
+                || around((snip_render::MAGNIFIER_CELLS / 2) as i32)
+                    .is_some_and(|r| held.intersect(&r) == Some(r))
+            {
+                return (Arc::clone(b), *o);
+            }
         }
-        let Some(b) = self.flattened() else {
-            // Nothing to show rather than what the drawing hides, kept for this drawing
-            // and crop: it says so once, not at every move.
-            let blank = Arc::new(Bitmap::new(self.picture.size));
-            self.painted = Some((key, Arc::clone(&blank), origin));
-            self.show_toast(ToastKind::Problem, PICKING_FAILED.into());
-            return (blank, origin);
+        let Some(area) = around(63) else {
+            return (Arc::new(Bitmap::new(Size::default())), Point::default());
         };
-        let crop = key.crop.unwrap_or_else(|| self.full());
+        let pixels = if doc.paints_foreground() {
+            self.image.as_ref().and_then(|image| {
+                snip_render::sample_picture(&self.renderer, image, doc, crop, area)
+            })
+        } else {
+            self.picture.crop(area)
+        };
         let origin = Point {
-            x: crop.left,
-            y: crop.top,
+            x: area.left,
+            y: area.top,
         };
+        let b = Arc::new(pixels.unwrap_or_else(|| {
+            self.show_toast(ToastKind::Problem, PICKING_FAILED.into());
+            Bitmap::new(Size::default())
+        }));
         self.painted = Some((key, Arc::clone(&b), origin));
         (b, origin)
     }

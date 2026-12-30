@@ -88,10 +88,16 @@ impl Document {
         self.canvas
     }
 
+    /// Whether a pixel inside the crop must be sampled from the painted
+    /// foreground. Frame itself surrounds that picture.
+    pub fn paints_foreground(&self) -> bool {
+        self.spotlight.is_some() || !self.objects.is_empty()
+    }
+
     /// Saving keeps the marks editable. Conversely, erasing the last one may
     /// restore the source at a new revision. Check the visible edits themselves.
     pub fn picture_change(&self) -> PictureChange {
-        if self.frame.is_some() || self.spotlight.is_some() || !self.objects.is_empty() {
+        if self.frame.is_some() || self.paints_foreground() {
             PictureChange::Paint
         } else if self.crop.is_some() {
             PictureChange::Crop

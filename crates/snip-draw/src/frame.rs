@@ -54,11 +54,45 @@ pub fn accent(
     doc: &Document,
     mut pixel: impl FnMut(Point) -> [u8; 4],
 ) -> Option<f32> {
-    let crop = layout.source();
     let mut buckets = [(0f32, 0f32); 36];
-    let (nx, ny) = (crop.width().min(128), crop.height().min(128));
     // Bin by 10 degrees. Strong colours on small controls should beat the
     // near-white background without letting a single bright pixel decide.
+    visit(layout.source(), doc, layout.radius(), |_, p| {
+        let [b, g, r, a] = pixel(p);
+        if a == 0 {
+            return;
+        }
+        let hi = r.max(g).max(b);
+        let chroma = hi - r.min(g).min(b);
+        if chroma <= 8 {
+            return;
+        }
+        let delta = |a, b| (f32::from(a) - f32::from(b)) / f32::from(chroma);
+        let sector = if hi == r {
+            delta(g, b)
+        } else if hi == g {
+            2. + delta(b, r)
+        } else {
+            4. + delta(r, g)
+        };
+        let hue = (sector * 60.).rem_euclid(360.);
+        let weight = f32::from(chroma - 8).powi(2);
+        let bucket = &mut buckets[(hue as usize / 10).min(35)];
+        bucket.0 += weight;
+        bucket.1 += hue * weight;
+    });
+    let (weight, total) = buckets.into_iter().max_by(|a, b| a.0.total_cmp(&b.0))?;
+    (weight > 0.).then(|| total / weight)
+}
+
+/// The exact Match grid before rounding the picture corners. Only
+/// unprotected positions are offered to the sampler.
+pub fn samples(crop: Rect, doc: &Document, take: impl FnMut(usize, Point)) {
+    visit(crop, doc, 0., take);
+}
+
+fn visit(crop: Rect, doc: &Document, r: f32, mut take: impl FnMut(usize, Point)) {
+    let (nx, ny) = (crop.width().min(128), crop.height().min(128));
     for j in 0..ny {
         let y = sample(j, ny, crop.height());
         let mut hidden = [false; 128];
@@ -74,7 +108,6 @@ pub fn accent(
                 }
             }
         }
-        let r = layout.radius();
         let dy = (r - (y.min(crop.height() as i32 - 1 - y) as f32 + 0.5)).max(0.);
         for (i, skip) in hidden[..nx as usize].iter().enumerate() {
             if *skip {
@@ -85,35 +118,15 @@ pub fn accent(
             if dx * dx + dy * dy > r * r {
                 continue;
             }
-            let [b, g, r, a] = pixel(Point {
-                x: crop.left + x,
-                y: crop.top + y,
-            });
-            if a == 0 {
-                continue;
-            }
-            let hi = r.max(g).max(b);
-            let chroma = hi - r.min(g).min(b);
-            if chroma <= 8 {
-                continue;
-            }
-            let delta = |a, b| (f32::from(a) - f32::from(b)) / f32::from(chroma);
-            let sector = if hi == r {
-                delta(g, b)
-            } else if hi == g {
-                2. + delta(b, r)
-            } else {
-                4. + delta(r, g)
-            };
-            let hue = (sector * 60.).rem_euclid(360.);
-            let weight = f32::from(chroma - 8).powi(2);
-            let bucket = &mut buckets[(hue as usize / 10).min(35)];
-            bucket.0 += weight;
-            bucket.1 += hue * weight;
+            take(
+                j as usize * nx as usize + i,
+                Point {
+                    x: crop.left + x,
+                    y: crop.top + y,
+                },
+            );
         }
     }
-    let (weight, total) = buckets.into_iter().max_by(|a, b| a.0.total_cmp(&b.0))?;
-    (weight > 0.).then(|| total / weight)
 }
 
 /// Pixels excluded from source sampling by Match and Spotlight.

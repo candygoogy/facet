@@ -398,15 +398,9 @@ impl State {
 
     fn sample_hue(&self, sheet: Sheet) -> Option<f32> {
         let doc = &self.markup.doc;
-        if doc.objects().next().is_none() {
-            return preview::hue(
-                doc,
-                sheet,
-                Picture::Rows {
-                    base: &self.picture,
-                    strips: &[],
-                },
-            );
+        if preview::Samples::independent(doc) {
+            return preview::Samples::gather(&self.renderer, &self.picture, doc, sheet.source())?
+                .hue(doc, sheet);
         }
         if let Some(strips) = snip_render::painted_rows(
             &self.renderer,
