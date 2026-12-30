@@ -85,6 +85,7 @@ mod system;
 #[cfg(feature = "test-hooks")]
 pub mod test_copy;
 mod tray;
+pub mod wallpaper;
 mod wheel_sink;
 pub mod windows_records;
 

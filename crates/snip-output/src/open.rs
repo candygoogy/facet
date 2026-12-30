@@ -35,6 +35,8 @@ use windows::core::{Interface, w};
 use crate::com::Com;
 use crate::encode::{MAX_DECODED_BYTES, pastable};
 
+pub mod wallpaper;
+
 /// The most bytes a decoded picture may take (1 GiB of BGRA pixels = 268,435,456 pixels),
 /// matching [`crate::encode::MAX_DECODED_BYTES`] and the editor's tiled renderer.
 pub const MAX_OPEN_BYTES: u64 = MAX_DECODED_BYTES;
