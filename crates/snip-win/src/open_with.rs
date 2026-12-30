@@ -173,11 +173,9 @@ pub fn apply(
     let keep_class = other_copy(store, &class, exe);
     let keep_app = other_copy(store, &app, exe);
     let mut result = Ok(());
-    if keep_class || keep_app {
-        result = Err(WinError::failed("Another installation owns Open with"));
-        if on {
-            return result;
-        }
+    // Off leaves the other copy's entries alone. This one has none there.
+    if on && (keep_class || keep_app) {
+        return Err(WinError::failed("Another installation owns Open with"));
     }
     let list = entries(path);
     let mut changes = Vec::new();

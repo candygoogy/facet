@@ -1034,7 +1034,7 @@ begin
     Exit;
   end;
   if Code = 13 then
-    Log('Some Open with entries remain after a second cleanup attempt.');
+    Log('Some Open with entries or taskbar icons remain after the cleanup.');
   Result := (Code = 0) or (Code = 13);
 end;
 

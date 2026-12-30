@@ -880,11 +880,6 @@ impl State {
             return;
         };
         let shown = work.percent.map(|p| (work.copying, p));
-        match &end {
-            GifEnd::Done(_) => self.failed_save = false,
-            GifEnd::Failed if !work.copying => self.failed_save = true,
-            _ => {}
-        }
         match end {
             GifEnd::Done(_) | GifEnd::Copied(_) => {
                 // The video's own words: saved for Export, copied for Copy.

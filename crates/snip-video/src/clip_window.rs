@@ -1214,7 +1214,6 @@ struct State {
     opening_trim: Option<Arc<std::fs::File>>,
     /// The clip a request asked for, held at its name until the next [`State::load`] ends.
     opening_held: Option<std::fs::File>,
-    failed_save: bool,
     renderer: Rc<Renderer>,
     /// The renderer's generation the swap chain was made on.
     built_on: u64,
@@ -1871,7 +1870,6 @@ impl State {
             polling_share: false,
             opening_trim: None,
             opening_held: None,
-            failed_save: false,
             built_on: renderer.generation(),
             renderer,
             target: Some(target),
@@ -3432,7 +3430,6 @@ impl State {
             && !self.preparing()
             && self.player.is_some()
             && !self.saving
-            && !self.failed_save
             && !self.deleting
             && self.trim.is_none()
             && !self.trim_running()
@@ -3677,13 +3674,11 @@ impl State {
                 Done::Copied(Err(_)) => self.show_toast(ToastKind::Problem, COPY_FAILED),
                 Done::Missing => self.show_toast(ToastKind::Problem, OPEN_FAILED),
                 Done::Saved(Some(true)) => {
-                    self.failed_save = false;
                     self.saving = false;
                     self.relayout_bar();
                     self.show_toast(ToastKind::Done, SAVED);
                 }
                 Done::Saved(Some(false)) => {
-                    self.failed_save = true;
                     self.saving = false;
                     self.relayout_bar();
                     self.show_toast(ToastKind::Problem, SAVE_FAILED);

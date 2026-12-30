@@ -92,6 +92,30 @@ fn setup_replaces_the_list_and_failed_cleanup_remains_retryable() {
 }
 
 #[test]
+fn an_icon_in_use_does_not_keep_facet_installed() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let exe = installation("held");
+    let dir = exe.with_file_name(FOLDER);
+    std::fs::create_dir_all(&dir).unwrap();
+    for task in Task::ALL {
+        std::fs::write(dir.join(task.icon()), b"icon").unwrap();
+    }
+    let icon = dir.join(Task::Colour.icon());
+    let held = std::fs::File::options()
+        .read(true)
+        .share_mode(1)
+        .open(&icon)
+        .unwrap();
+    let left = || remove(&exe, &mut Memory::default(), &mut Desktop::default());
+    assert_eq!(left(), Ok(false));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    drop(held);
+    assert_eq!(left(), Ok(true));
+    assert!(!dir.exists());
+    std::fs::remove_dir(exe.parent().unwrap()).unwrap();
+}
+
+#[test]
 fn unused_icon_names_are_created_exclusively() {
     let exe = installation("icons");
     let dir = exe.with_file_name(FOLDER);

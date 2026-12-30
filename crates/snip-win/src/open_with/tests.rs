@@ -154,13 +154,14 @@ fn windows_review_do_not_remove_a_living_installation() {
     apply(&mut store, &exe, true, || {}).unwrap();
     let before = store.clone();
     for on in [false, true] {
-        assert!(apply(&mut store, other, on, || {}).is_err());
+        // Off has nothing of its own to remove, so it is done.
+        assert_eq!(apply(&mut store, other, on, || {}).is_ok(), !on);
         assert_eq!(store, before);
     }
     // A second owner protects only its branch.
     let key = format!(r"{ROOT}\{CLASS}\shell\open\command");
     store.write(&key, "", Some(r#""D:\Facet\facet.exe" --open-with "%1""#));
-    assert!(apply(&mut store, other, false, || {}).is_err());
+    apply(&mut store, other, false, || {}).unwrap();
     let app = format!(r"{ROOT}\{APP}");
     let mut expected = before.values;
     expected.retain(|(k, _), _| k.starts_with(&app));

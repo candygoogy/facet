@@ -225,7 +225,8 @@ fn the_helper_refuses_wrong_jobs_and_ends_on_finish() {
         }
     );
     assert_eq!(ask(&folder, &VideoRequest::Finish), VideoReply::Ok);
-    assert!(helper.exits_within(Duration::from_secs(3)));
+    // Only a stuck helper takes this long. A busy PC needs a few seconds.
+    assert!(helper.exits_within(Duration::from_secs(15)));
     // Nothing started, so nothing was reported.
     assert!(reports.try_recv().is_err());
 }

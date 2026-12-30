@@ -811,7 +811,6 @@ impl State {
                     self.parts.push(self.timeline_area());
                 }
                 if !cancelled && matches!(end, TrimEnd::Failed) {
-                    self.failed_save = true;
                     self.show_toast(ToastKind::Problem, SAVE_FAILED);
                 }
             }
@@ -838,7 +837,6 @@ impl State {
         let shown = self.shown_image;
         self.images.retain(|(k, _)| Some(*k) == shown);
         self.path = path;
-        self.failed_save = false;
         if self.external.is_some() {
             self.external = Some(Default::default());
         }
