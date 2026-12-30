@@ -5544,10 +5544,9 @@ impl State {
         }
     }
 
-    /// A large save usually changes only a few rows. Keep those rows and
-    /// let the writer borrow the rest from the same immutable source. If an
-    /// automatic copy is due it needs a whole bitmap, so share that instead.
-    fn save_input(&mut self, drawing: u64, original: bool, how: Saving) -> Option<SaveInput> {
+    /// Save and the close question both write the same immutable rows.
+    /// The caller decides whether to wait for the file.
+    fn save_input(&mut self, drawing: u64, original: bool) -> Option<SaveInput> {
         #[cfg(test)]
         if self.fail_flatten {
             return self.save_pixels(drawing).map(SaveInput::Ready);
@@ -5555,12 +5554,7 @@ impl State {
         // An automatic read already started can supply this save. While
         // its timer is still running the save can supply the copy instead.
         let reading = self.auto_copy && self.copy_back.is_some();
-        if how == Saving::Background
-            && !reading
-            && !original
-            && self.image.is_some()
-            && !self.needs_recovery()
-        {
+        if !reading && !original && self.image.is_some() && !self.needs_recovery() {
             if let Some(saved) = self.shared_output.for_save(drawing) {
                 return Some(saved);
             }
@@ -5646,7 +5640,7 @@ impl State {
         let drawing = self.markup.doc.revision();
         // Erase all can restore the original pixels at a different revision.
         let original = uses_original_pixels(&self.markup.doc);
-        let Some(b) = self.save_input(drawing, original, how) else {
+        let Some(b) = self.save_input(drawing, original) else {
             self.save_failed();
             return false;
         };
@@ -9839,6 +9833,34 @@ mod tests {
         assert_eq!(copy_pixels(input), expected);
         assert!(s.read_answers(true));
         assert_eq!(s.auto, AutoCopy::default());
+        assert_eq!(s.renderer.copies().1, before);
+    }
+
+    #[test]
+    fn saving_on_close_writes_the_edited_rows_without_reading_the_image_again() {
+        let dir = std::env::temp_dir().join(format!("snip-close-rows-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("held.png");
+        std::fs::write(&path, b"old file").unwrap();
+        let e = editor_with_text(pattern(800, 600));
+        let (expected, before) = {
+            let mut s = e.state.borrow_mut();
+            s.auto_copy = false;
+            s.file = Some(path.clone());
+            s.test_picker_cancelled = Some(false);
+            redact_step(&mut s, redaction(20.0));
+            let expected = s.flattened().unwrap();
+            s.ask_unsaved();
+            (expected, s.renderer.copies().1)
+        };
+        e.answer_question_for_tests(CloseChoice::Save);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let _ = std::fs::remove_dir(dir);
+        let s = e.state.borrow();
+        assert!(s.closed && !s.failed_save);
+        assert_eq!(s.test_picker_cancelled, Some(false));
+        assert_eq!(snip_output::encode::decode_png(&bytes).unwrap(), *expected);
         assert_eq!(s.renderer.copies().1, before);
     }
 
