@@ -112,7 +112,12 @@ impl State {
             self.flyout_focus = None;
         }
         if invoke {
-            self.click_toolbar(id, false);
+            if id == ControlId::Frame && act == Act::Expand {
+                // Expanding the options must not edit an unframed picture.
+                self.expand_frame();
+            } else {
+                self.click_toolbar(id, false);
+            }
             self.markup.refresh_toolbar();
             self.focus_flyout(None);
         }
@@ -126,7 +131,7 @@ mod tests {
     use snip_render::{FrameItem, FramePanel, FrameSlider, RecordAction, TextTools, ToolbarKind};
     #[test]
     fn frame_provider_tracks_switch_range_focus_and_negative_monitor_origin() {
-        let bar = snip_render::markup_toolbar(
+        let mut bar = snip_render::markup_toolbar(
             ToolbarKind::Editor,
             150,
             Tool::Select,
@@ -136,8 +141,10 @@ mod tests {
             TextTools::Off,
             RecordAction::Hidden,
         );
-        let owner = ControlId::FrameOptions;
-        let anchor = bar.controls.iter().find(|c| c.id == owner).unwrap().rect;
+        let owner = ControlId::Frame;
+        let frame = bar.controls.iter_mut().find(|c| c.id == owner).unwrap();
+        frame.state = ControlState::Checked;
+        let anchor = frame.rect;
         let panel = FramePanel {
             on: true,
             look: 3,
@@ -165,6 +172,9 @@ mod tests {
             focus: Some(owner),
             window: None,
         });
+        let button = tree.find(Key::Control(Group::Toolbar, owner)).unwrap();
+        assert_eq!(tree.elements[button].checked, Some(true));
+        assert_eq!(tree.elements[button].expanded, Some(false));
         tree.editor(&bar, Some(&fly), Some(id), Point { x: -1680, y: 24 });
         let find = |id| tree.find(Key::Control(Group::Toolbar, id)).unwrap();
         let slider = &tree.elements[find(id)];

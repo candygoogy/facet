@@ -120,7 +120,7 @@ You can also drag to draw your own area. This works even on pictures you open or
 
 **Scan text** can still read dimmed words. To [hide private details](#hide-private-details), choose **Black box** under **Blur** on the toolbar.
 
-Click **Frame** to add a background around the picture. Click **Frame** again to open its options.
+Click **Frame** to add a background around the picture. Click **Frame** again to open or close its options.
 
 | Background | What it does |
 |---|---|

@@ -1388,6 +1388,7 @@ struct PngWorker {
 }
 
 struct PngJob {
+    name: Option<Arc<str>>,
     picture: SaveInput,
     ticket: snip_output::ClipTicket,
     done: CopyDone,
@@ -1413,7 +1414,13 @@ impl PngCopies {
             .name("facet-copy-png".into())
             .spawn(move || {
                 for job in rx {
-                    let result = place_png(&folder, job.picture, job.ticket, &*place);
+                    let result = place_png(
+                        &folder,
+                        job.name.as_deref(),
+                        job.picture,
+                        job.ticket,
+                        &*place,
+                    );
                     (job.done)(result);
                 }
             })?;
@@ -1426,13 +1433,14 @@ impl PngCopies {
         ticket: snip_output::ClipTicket,
         done: CopyDone,
     ) {
-        self.request(ticket, done)(SaveInput::Ready(picture));
+        self.request(None, ticket, done)(SaveInput::Ready(picture));
     }
 
     /// Reserve the worker and the ticket at the click. The sender keeps
     /// the encoder running through Quit until the picture arrives.
     pub(crate) fn request(
         &self,
+        name: Option<Arc<str>>,
         ticket: snip_output::ClipTicket,
         done: CopyDone,
     ) -> impl FnOnce(SaveInput) + Send + 'static + use<> {
@@ -1451,6 +1459,7 @@ impl PngCopies {
                 return;
             };
             let job = PngJob {
+                name,
                 picture,
                 ticket,
                 done,
@@ -1498,11 +1507,12 @@ fn png_copy_bytes(
 
 fn place_png(
     folder: &Path,
+    source: Option<&str>,
     picture: SaveInput,
     ticket: snip_output::ClipTicket,
     place: &PlacePng,
 ) -> Result<(), snip_output::ClipError> {
-    let name = file_name(Kind::Screenshot, local_now(), "png");
+    let name = crate::sharing::png_name(folder, source);
     let bytes = png_copy_bytes(&picture, || ticket.superseded())?;
     drop(picture);
     let path = snip_output::write_unique(folder, &name, &bytes)
@@ -2951,14 +2961,14 @@ const FAST_READ_POLL_WINDOW: Duration = Duration::from_millis(2);
 const READ_LIMIT: Duration = Duration::from_secs(1);
 
 /// A large pin can finish after the editor that requested it has closed.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct PinEditor {
+    name: Option<Arc<str>>,
     hwnd: isize,
     opened_picture: bool,
 }
 
 /// What a flattening of an editor's picture for a pin is for ([`App::poll_pin_flattens`]).
-#[derive(Clone, Copy)]
 enum PinFlat {
     /// The pin's PNG, for its menu.
     Png(PinId),
@@ -5506,16 +5516,16 @@ impl App {
         file: Option<PathBuf>,
         near: Option<Rect>,
     ) -> Result<(), WinError> {
-        self.open_editor_while(picture, file, near, EditorSource::Capture, &|| true)
+        self.open_editor_while(picture, file, near, EditorSource::Capture, None, &|| true)
     }
 
     /// File and paste opens have no save target. Their alpha belongs to the artwork.
     pub(crate) fn open_picture_while(
         &mut self,
-        (picture, source): crate::open_picture::OpenedPicture,
+        (picture, source, name): crate::open_picture::OpenedPicture,
         still_waiting: &dyn Fn() -> bool,
     ) -> Result<(), WinError> {
-        self.open_editor_while(picture, None, None, source, still_waiting)
+        self.open_editor_while(picture, None, None, source, name, still_waiting)
     }
 
     fn open_editor_while(
@@ -5524,6 +5534,7 @@ impl App {
         file: Option<PathBuf>,
         near: Option<Rect>,
         source: EditorSource,
+        imported_name: Option<Arc<str>>,
         still_waiting: &dyn Fn() -> bool,
     ) -> Result<(), WinError> {
         // A decoded paste can be queued behind Quit. Once the unsaved
@@ -5553,6 +5564,7 @@ impl App {
             pins: self.settings.screenshots.pins,
         };
         let window = Editor::open_while(picture, file, options, still_waiting)?;
+        window.set_imported_name(imported_name);
         window.set_png_copies(Rc::clone(&self.png_copies));
         let unsaved = window.needs_save_on_exit();
         self.editors.push(window);
@@ -8534,6 +8546,7 @@ impl App {
             self.finish_recovery(id);
         }
         let Some(path) = original else { return };
+        self.pins.saved_name(id, &path);
         for (_, pin) in &mut self.pin_saves {
             if pin.id == id {
                 pin.saved = Some(path.clone());
@@ -8555,6 +8568,9 @@ impl App {
 
     fn on_saved(&mut self, capture: u64, outcome: SaveOutcome) {
         EndBlock::cancel_retry();
+        if let SaveOutcome::Saved(path) = &outcome {
+            self.pins.saved_name(capture, path);
+        }
         if let Some(f) = self.waiting.recovery.get_mut(capture).filter(|f| f.saving) {
             f.saving = false;
             match outcome {
@@ -9738,11 +9754,11 @@ impl App {
         }
         let started = Instant::now();
         let folder = snip_ipc::temporary_recordings_folder(&self.data_dir);
-        let name = snip_output::file_name(snip_output::Kind::Screenshot, local_now(), "png");
+        let name = crate::sharing::png_name(&folder, self.pins.transfer_name(id).as_deref());
         let path = match snip_output::write_unique(&folder, &name, png.as_slice()) {
             Ok(path) => path,
             Err(e) => {
-                warn!("pin: cannot write its picture to drag it out: {e}");
+                warn!(kind=?e.kind(), "pin: cannot write its picture to drag it out");
                 self.say_drag_failed(id);
                 return;
             }
@@ -9920,8 +9936,10 @@ impl App {
         } else {
             EditorSource::Capture
         };
+        let name = self.pins.transfer_name(pin);
         self.decode_pin(png, move |app, bitmap| {
-            if let Err(e) = app.open_editor_while(bitmap, None, Some(area), source, &|| true) {
+            if let Err(e) = app.open_editor_while(bitmap, None, Some(area), source, name, &|| true)
+            {
                 warn!("pin: cannot open the editor: {e}");
             } else if let Some(editor) = app.editors.last() {
                 editor.track_capture(id);
@@ -10013,6 +10031,7 @@ impl App {
     /// Scales a picture too large for a pin down to fit ([`fit_bitmap_side`], on a worker
     /// thread) and pins it ([`App::on_large_editor_pin`]).
     fn fit_large_pin(&mut self, editor: PinEditor, centre: Point, picture: LargePin) {
+        let ready = editor.clone();
         let spawned = self.spawn_picture(
             "snip-pin-fit",
             move || {
@@ -10046,7 +10065,7 @@ impl App {
                 );
                 fitted
             },
-            move |app, fitted| app.on_large_editor_pin(editor, fitted, centre),
+            move |app, fitted| app.on_large_editor_pin(ready, fitted, centre),
         );
         if let Err(e) = spawned {
             self.editor_pin_failed(editor, &e);
@@ -10107,6 +10126,7 @@ impl App {
                 return;
             }
         };
+        self.pins.set_transfer_name(id, editor.name);
         self.pins.set_opened_picture(id, editor.opened_picture);
         info!(pin = id.0, zoom, "editor: pinned, scaled down");
         if self.settings.screenshots.copied_toast
@@ -10173,6 +10193,7 @@ impl App {
                 return;
             }
         };
+        self.pins.set_transfer_name(id, editor.name);
         self.pins.set_opened_picture(id, true);
         if self.settings.screenshots.copied_toast
             && let Some(e) = self.editors.iter().find(|e| e.hwnd() == editor.hwnd)
@@ -10198,13 +10219,15 @@ impl App {
         };
         let Some(src) = dispatch_editor_pin(window, |input, shown, fitted| {
             let editor = PinEditor {
+                name: window.transfer_name(),
                 hwnd: window.hwnd(),
                 opened_picture: true,
             };
+            let ready = editor.clone();
             if let Err(e) = self.spawn_picture(
                 "frame-pin",
                 move || framed_pin_pixels(input, fitted),
-                move |app, pixels| app.show_framed_pin(editor, shown, fitted, pixels),
+                move |app, pixels| app.show_framed_pin(ready, shown, fitted, pixels),
             ) {
                 self.editor_pin_failed(editor, &e);
             }
@@ -10212,6 +10235,7 @@ impl App {
             return;
         };
         let editor = PinEditor {
+            name: window.transfer_name(),
             hwnd: window.hwnd(),
             opened_picture: src.opened_picture,
         };
@@ -10241,6 +10265,7 @@ impl App {
                 return;
             }
         };
+        self.pins.set_transfer_name(id, editor.name);
         self.pins.set_opened_picture(id, editor.opened_picture);
         info!(pin = id.0, "editor: pinned");
         // The editor stays: its own toast under its command row says it, as its Copy does.
@@ -10286,15 +10311,20 @@ impl App {
     fn poll_pin_flattens_at(&mut self, now: Instant) {
         let mut i = 0;
         while let Some(pin) = self.pin_flattens.get_mut(i) {
-            let what = pin.what;
-            match (pin.take(now), what) {
-                (Ok(None), _) => i += 1,
-                (Ok(Some(bitmap)), PinFlat::Png(id)) => {
-                    self.pin_flattens.swap_remove(i);
+            let result = match pin.take(now) {
+                Ok(None) => {
+                    i += 1;
+                    continue;
+                }
+                Ok(Some(bitmap)) => Ok(bitmap),
+                Err(e) => Err(e),
+            };
+            let pin = self.pin_flattens.swap_remove(i);
+            match (result, pin.what) {
+                (Ok(bitmap), PinFlat::Png(id)) => {
                     self.encode_pin_png(id, Arc::new(bitmap));
                 }
-                (Ok(Some(bitmap)), PinFlat::Large { editor, centre }) => {
-                    let pin = self.pin_flattens.swap_remove(i);
+                (Ok(bitmap), PinFlat::Large { editor, centre }) => {
                     let picture = match pin.strip {
                         Some(strip) => LargePin::Crop {
                             original: strip.original,
@@ -10306,12 +10336,10 @@ impl App {
                     self.fit_large_pin(editor, centre, picture);
                 }
                 (Err(e), PinFlat::Png(id)) => {
-                    self.pin_flattens.swap_remove(i);
                     warn!(pin = id.0, "pin: no PNG for its menu: {e}");
                     self.pin_png_failed(id);
                 }
                 (Err(e), PinFlat::Large { editor, .. }) => {
-                    self.pin_flattens.swap_remove(i);
                     self.editor_pin_failed(editor, &e);
                 }
             }
@@ -15229,7 +15257,7 @@ mod tests {
         for artwork in [true, false] {
             let picture = Arc::new(picture.clone());
             if artwork {
-                app.open_picture_while((picture, EditorSource::Artwork), &|| true)
+                app.open_picture_while((picture, EditorSource::Artwork, None), &|| true)
                     .unwrap();
             } else {
                 app.open_editor(picture, None, None).unwrap();
@@ -15382,6 +15410,7 @@ mod tests {
         let mut pin = app.pin_flattens.pop().unwrap();
         pin.what = PinFlat::Large {
             editor: PinEditor {
+                name: None,
                 hwnd: editor.hwnd(),
                 opened_picture: false,
             },
@@ -15468,6 +15497,7 @@ mod tests {
         app.editors.push(editor);
         app.on_large_editor_pin(
             PinEditor {
+                name: None,
                 hwnd,
                 opened_picture: false,
             },
@@ -15736,7 +15766,7 @@ mod tests {
             crate::open_picture::serve_open_with(&handle, None, end, || {
                 entered.send(()).unwrap();
                 wait.recv().unwrap();
-                Ok((Arc::new(filled(4, 4, [255; 4])), EditorSource::Paste))
+                Ok((Arc::new(filled(4, 4, [255; 4])), EditorSource::Paste, None))
             })
         });
         next_call(&app)(&mut app);
@@ -15764,6 +15794,7 @@ mod tests {
         app.edit_pin(PinId(1), png, Rect::default());
         app.fit_large_pin(
             PinEditor {
+                name: None,
                 hwnd: 0,
                 opened_picture: true,
             },
@@ -17185,7 +17216,11 @@ mod tests {
         app.on_command(Command::Quit);
         assert!(app.quit && UNSAVED_EDITORS.get() == 0);
         let before = app.editors.len();
-        let late = (Arc::new(filled(64, 48, [255; 4])), EditorSource::Paste);
+        let late = (
+            Arc::new(filled(64, 48, [255; 4])),
+            EditorSource::Paste,
+            None,
+        );
         assert!(app.open_picture_while(late, &|| true).is_err());
         assert_eq!(app.editors.len(), before);
         assert_eq!(app.unsaved_editors(), 0);
@@ -19155,6 +19190,7 @@ enabled = false
             let (placed, receive) = mpsc::channel();
             place_png(
                 &dir,
+                None,
                 SaveInput::Ready(Arc::new(flat.clone())),
                 ticket,
                 &move |paths, asked| {
@@ -19177,15 +19213,20 @@ enabled = false
     fn png_file_copy_counts_even_while_waiting_for_the_editor_pixels() {
         let dir = scratch_dir("png-rows");
         let mut copies = PngCopies::new(&dir);
-        let ticket = snip_output::ClipTicket::now();
+        let ticket = snip_output::ClipTicket::at_sequence(42);
         let (placed, read) = mpsc::channel();
         copies.place = Arc::new(move |paths, asked| {
+            assert_eq!(paths[0].file_name().unwrap(), "Città.png");
             assert_eq!(asked, ticket);
             placed.send(std::fs::read(&paths[0]).unwrap()).unwrap();
             Ok(())
         });
         let (reply, result) = mpsc::channel();
-        let send = copies.request(ticket, Box::new(move |answer| reply.send(answer).unwrap()));
+        let send = copies.request(
+            Some(Arc::from("Città.jpg")),
+            ticket,
+            Box::new(move |answer| reply.send(answer).unwrap()),
+        );
         assert!(!finish_saves_for_session_end(Duration::ZERO));
         assert!(read.try_recv().is_err());
 

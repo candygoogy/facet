@@ -470,7 +470,9 @@ pub fn write_unique(folder: &Path, name: &str, bytes: &[u8]) -> std::io::Result<
     std::fs::create_dir_all(folder)?;
     let mut tried: Vec<PathBuf> = Vec::new();
     loop {
-        let to = crate::unique_path(folder, name, |p| tried.iter().any(|t| t == p) || p.exists());
+        let to = crate::unique_path(folder, name, |p| {
+            tried.iter().any(|t| t == p) || p.symlink_metadata().is_ok()
+        });
         match std::fs::File::create_new(&to) {
             Ok(mut file) => {
                 if let Err(e) = file.write_all(bytes) {

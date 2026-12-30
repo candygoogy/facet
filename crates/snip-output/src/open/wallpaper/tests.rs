@@ -46,9 +46,9 @@ fn the_worker_freezes_one_slide_and_refuses_bad_files() {
     .unwrap();
     let frozen = rx.recv().unwrap().unwrap();
     std::fs::write(&path, b"broken").unwrap();
-    assert!(resolve(fixture(Some(path.clone()))).is_none());
+    assert_eq!(resolve(fixture(Some(path.clone()))).err(), Some("decode"));
     std::fs::remove_file(&path).unwrap();
-    assert!(resolve(fixture(Some(path))).is_none());
+    assert!(resolve(fixture(Some(path))).is_err());
     assert_eq!(frozen.sample(0.5, 0.5), [10, 20, 30, 255]);
     assert_eq!(
         resolve(fixture(None)).unwrap().sample(1., 1.),
@@ -59,11 +59,11 @@ fn the_worker_freezes_one_slide_and_refuses_bad_files() {
 #[test]
 fn failed_query_is_distinct_from_solid_colour() {
     let (tx, rx) = std::sync::mpsc::channel();
-    spawn(|| None, move |r| tx.send(r.is_none()).unwrap())
+    spawn(|| None, move |r| tx.send(r.err()).unwrap())
         .unwrap()
         .join()
         .unwrap();
-    assert!(rx.recv().unwrap());
+    assert_eq!(rx.recv().unwrap(), Some("query"));
 }
 
 #[test]

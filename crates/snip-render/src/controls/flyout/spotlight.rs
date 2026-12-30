@@ -49,7 +49,7 @@ pub struct SpotPanel {
 }
 
 const WIDTH: f32 = 266.;
-const HEIGHT: f32 = 284.;
+const HEIGHT: f32 = 288.;
 
 impl SpotPanel {
     pub(super) fn layout(self, f: &mut Flyout, bounds: Rect) {
@@ -61,11 +61,11 @@ impl SpotPanel {
         let y = |v: f32| (v * h as f32 / HEIGHT).round() as i32;
         use SpotItem::*;
         for (id, left, top, right, enabled) in [
-            (Smaller, 180., 50., 212., self.steps[0]),
-            (Larger, 216., 50., 248., self.steps[1]),
-            (Dim, 16., 94., 250., true),
-            (Blur, 16., 134., 250., true),
-            (Clear, 183., 238., 250., self.count != 0),
+            (Smaller, 182., 53., 214., self.steps[0]),
+            (Larger, 218., 53., 250., self.steps[1]),
+            (Dim, 16., 100., 250., true),
+            (Blur, 16., 140., 250., true),
+            (Clear, 202., 244., 258., self.count != 0),
         ] {
             let state = if enabled {
                 ControlState::Normal
@@ -99,7 +99,7 @@ impl FlyoutPainting<'_> {
         p.text(
             "Spotlight",
             row(12., 28.),
-            &self.text(16., 600, TextAlign::Start),
+            &self.text(14., 600, TextAlign::Start),
             t.icon,
         );
         p.text(
@@ -108,10 +108,10 @@ impl FlyoutPainting<'_> {
             &self.text(13., 400, TextAlign::End),
             t.icon_secondary,
         );
-        for top in [49., 88.] {
+        for top in [48., 90.] {
             p.fill_rect(row(top, 1.), t.divider_strong);
         }
-        let mut label = row(50., 32.);
+        let mut label = row(53., 32.);
         label.right -= self.px(74.);
         let name = if panel.size.w > 0 {
             format!("{} · {} × {}", panel.label, panel.size.w, panel.size.h)
@@ -135,7 +135,7 @@ impl FlyoutPainting<'_> {
         for (i, line) in help.iter().enumerate() {
             p.text(
                 line,
-                row(175. + i as f32 * 18., 18.),
+                row(182. + i as f32 * 18., 18.),
                 &self.text(13., 400, TextAlign::Start),
                 t.icon_secondary,
             );
@@ -148,21 +148,19 @@ impl FlyoutPainting<'_> {
             let r = RectF::from(c.rect);
             if self.f.slider_for(c.id).is_some() {
                 self.paint_value_row(p, c);
+            } else if item == SpotItem::Clear {
+                self.panel_link(p, c);
             } else {
-                let (name, colour, size) = match item {
-                    SpotItem::Larger => ("+", t.icon, 18.),
-                    SpotItem::Smaller => ("−", t.icon, 18.),
-                    _ => ("Clear", self.accent, 14.),
-                };
+                let name = if item == SpotItem::Larger { "+" } else { "−" };
                 p.fill_round_rect(r, radius, self.fill(c));
                 p.text(
                     name,
                     r,
-                    &self.text(size, 400, TextAlign::Center),
+                    &self.text(18., 400, TextAlign::Center),
                     if c.state == ControlState::Disabled {
                         t.icon_disabled
                     } else {
-                        self.on_fill(c, colour)
+                        self.on_fill(c, t.icon)
                     },
                 );
             }

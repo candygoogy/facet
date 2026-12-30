@@ -3147,6 +3147,7 @@ pub(crate) mod tests {
         let moved = data.join("moved.mp4");
         assert!(fs::rename(&path, &moved).is_err());
         let mut share = Snapshot::clip(&folder, &path, &|| false).unwrap();
+        assert_eq!(share.path().file_name(), path.file_name());
         share.delivered();
         assert!(!r.may_record() && r.blocks_update(|| true));
         r.finish_for_quit();

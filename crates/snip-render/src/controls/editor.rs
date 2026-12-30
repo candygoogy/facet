@@ -58,7 +58,6 @@ fn cluster_of(id: ControlId) -> Cluster {
         ControlId::Undo | ControlId::Redo => Cluster::Left,
         ControlId::Spotlight
         | ControlId::Frame
-        | ControlId::FrameOptions
         | ControlId::Zoom
         | ControlId::SaveAs
         | ControlId::Copy
@@ -90,7 +89,7 @@ pub fn command_row_min_width(bar: &Bar) -> i32 {
         .into_iter()
         .map(|(left, right)| right - left)
         .sum();
-    // At the minimum, keep full gaps and the split buttons' chevrons.
+    // At the minimum, keep full gaps and Quick redact's chevron.
     // This also measures an already fitted row, e.g. after a DPI change.
     if bar.controls.iter().any(|c| c.id == ControlId::Share) {
         let compact = dip_to_px(COMPACT_BUTTON_DIP, bar.scale_percent);

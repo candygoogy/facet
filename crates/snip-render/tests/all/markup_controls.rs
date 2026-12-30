@@ -80,7 +80,6 @@ fn editor_toolbar_order() {
             ColorPick,
             Spotlight,
             Frame,
-            FrameOptions,
             Zoom,
             SaveAs,
             Copy,
@@ -113,13 +112,11 @@ fn text_button_fits_both_bars_with_and_without_ocr() {
                     ToolbarKind::Overlay => bar,
                 };
                 assert!(bar.controls.iter().all(|c| inside(c.rect, bar.rect)));
-                assert!(bar.controls.windows(2).all(|w| {
-                    if w[0].id == Frame && w[1].id == FrameOptions {
-                        w[0].rect.right == w[1].rect.left
-                    } else {
-                        w[0].rect.right < w[1].rect.left
-                    }
-                }));
+                assert!(
+                    bar.controls
+                        .windows(2)
+                        .all(|w| w[0].rect.right < w[1].rect.left)
+                );
                 let button = anchor_of(&bar, AddText);
                 assert_eq!(bar.hit(crate::common::centre(button)), Some(AddText));
                 assert_eq!(button.width(), anchor_of(&bar, Pen).width());
@@ -460,7 +457,7 @@ fn select_button_picture_dark_and_light() {
     let r = Renderer::new(Backend::Software).unwrap();
     let over = toolbar(ToolbarKind::Overlay, Tool::Select, true, false).translate(8, 8);
     let ed = toolbar(ToolbarKind::Editor, Tool::Select, false, true).translate(8, 64);
-    pictures(&r, "select-button", Size { w: 800, h: 120 }, |p, dark| {
+    pictures(&r, "select-button", Size { w: 840, h: 120 }, |p, dark| {
         paint_bar(p, &over, dark, ACCENT, None);
         paint_bar(p, &ed, dark, ACCENT, None);
     });
@@ -471,7 +468,7 @@ fn select_button_picture_dark_and_light() {
 fn controls_pictures(r: &Renderer, scale: u32) {
     let px = |dip: i32| dip * scale as i32 / 100;
     let size = Size {
-        w: px(800) as u32,
+        w: px(840) as u32,
         h: px(420) as u32,
     };
     let style = default_style();
@@ -682,6 +679,7 @@ fn buttons_with_a_flyout_show_a_chevron() {
                         | ControlId::Shapes
                         | ControlId::AddText
                         | ControlId::Blur
+                        | ControlId::Frame
                 );
                 assert_eq!(
                     marks > 4,

@@ -844,6 +844,8 @@ struct State {
     image: Option<Image>,
     picture: Arc<Bitmap>,
     file: Option<PathBuf>,
+    /// Name only, from an imported file or pin. Never a replacement target.
+    imported_name: Option<Arc<str>>,
     /// Whether `file` was written with Frame on.
     file_framed: bool,
     source: EditorSource,
@@ -1323,6 +1325,14 @@ impl Editor {
         self.state.borrow_mut().start_crop();
     }
 
+    pub(crate) fn set_imported_name(&self, name: Option<Arc<str>>) {
+        self.state.borrow_mut().imported_name = name;
+    }
+
+    pub(crate) fn transfer_name(&self) -> Option<Arc<str>> {
+        self.state.try_borrow().ok()?.transfer_name()
+    }
+
     pub(crate) fn set_png_copies(&self, copies: Rc<crate::app::PngCopies>) {
         self.state.borrow_mut().png_copies = Some(copies);
     }
@@ -1639,6 +1649,7 @@ impl Editor {
             picture,
             file,
             file_framed: false,
+            imported_name: None,
             source: options.source,
             capture: None,
             markup,
@@ -4055,11 +4066,13 @@ impl State {
                 self.markup.close_flyout();
                 self.history(id == ControlId::Undo);
             }
+            ControlId::Frame if self.markup.doc.frame().is_some() => {
+                self.toggle_flyout(FlyoutKind::Frame(self.frame_panel()));
+            }
             ControlId::Frame => {
                 self.markup.close_flyout();
                 self.frame_item(snip_render::FrameItem::Toggle, Point { x: 0, y: 0 });
             }
-            ControlId::FrameOptions => self.toggle_flyout(FlyoutKind::Frame(self.frame_panel())),
             ControlId::Zoom => self.toggle_flyout(FlyoutKind::Zoom),
             ControlId::More => self.toggle_flyout(FlyoutKind::More {
                 save: self.file.is_some(),
@@ -4084,6 +4097,12 @@ impl State {
                 }
             }
         }
+    }
+
+    fn expand_frame(&mut self) {
+        self.leave_spot();
+        self.markup
+            .open_flyout_of(FlyoutKind::Frame(self.frame_panel()), &self.layout);
     }
 
     fn toggle_flyout(&mut self, kind: FlyoutKind) {
@@ -5318,6 +5337,13 @@ impl State {
         pending
     }
 
+    fn transfer_name(&self) -> Option<Arc<str>> {
+        match &self.file {
+            Some(path) => crate::sharing::leaf(path),
+            None => self.imported_name.clone(),
+        }
+    }
+
     /// Both manual commands commit the same flattened crop. Cancel a pending
     /// automatic copy before taking the ticket, even if flattening takes time.
     fn copy_by_hand(&mut self, as_file: bool) {
@@ -5344,7 +5370,9 @@ impl State {
             if let Some(input) = self.copy_input(pending) {
                 self.auto.copied_by_hand();
                 if let Some(copies) = &self.png_copies {
-                    copies.request(ticket, self.copy_reply(Some(ticket)))(input);
+                    copies.request(self.transfer_name(), ticket, self.copy_reply(Some(ticket)))(
+                        input,
+                    );
                     return;
                 }
             }
@@ -8001,7 +8029,10 @@ impl State {
         if self.flyout_looks.running(now)
             && let Some(f) = &self.markup.flyout
         {
-            self.parts.push(grow(f.rect, self.px(SHADOW_REACH_DIP)));
+            self.parts.push(grow(
+                self.flyout_looks.paint_bounds(f),
+                self.px(SHADOW_REACH_DIP),
+            ));
             self.deferred = true;
         }
         // The canvas while a zoom glides or the crop tool's marks and dim come or go, and
@@ -8651,7 +8682,9 @@ impl State {
             );
         }
         if let Some(f) = &self.markup.flyout
-            && area.intersect(&grow(f.rect, reach)).is_some()
+            && area
+                .intersect(&grow(self.flyout_looks.paint_bounds(f), reach))
+                .is_some()
         {
             let mut motion = match self.flyout_appear() {
                 Some(a) => Motion::flyout_appearing(a),

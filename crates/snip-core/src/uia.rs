@@ -219,7 +219,7 @@ impl Tree {
         let owner = crate::markup::flyout_owner(f.kind);
         if matches!(
             owner,
-            ControlId::RedactOptions | ControlId::FrameOptions | ControlId::Spotlight
+            ControlId::RedactOptions | ControlId::Frame | ControlId::Spotlight
         ) && let Some(i) = self.find(Key::Control(Group::Toolbar, owner))
         {
             self.elements[i].expanded = Some(true);
@@ -249,7 +249,7 @@ impl Tree {
     }
 
     /// The editor is a single ordinary window. Frame controls are children
-    /// of the disclosure button, with physical coordinates as drawn.
+    /// of the Frame button, with physical coordinates as drawn.
     pub(crate) fn editor(
         &mut self,
         bar: &Bar,
@@ -396,10 +396,9 @@ fn role_of(c: &Control, group: Group, dropdown: bool) -> (Role, Option<bool>) {
     }
     match c.id {
         ControlId::ModeMenu => (Role::ComboBox, None),
-        ControlId::MoreTools
-        | ControlId::Spotlight
-        | ControlId::FrameOptions
-        | ControlId::RedactOptions => (Role::MenuButton, None),
+        ControlId::MoreTools | ControlId::Spotlight | ControlId::RedactOptions => {
+            (Role::MenuButton, None)
+        }
         _ if dropdown => (Role::MenuButton, None),
         ControlId::QuickMarkup
         | ControlId::Frame
@@ -469,7 +468,7 @@ fn element(c: &Control, group: Group, parent: usize, video: bool, bar: &Bar) -> 
         name = format!("{name}, {}", item.tooltip).into();
     }
     let key = Key::Control(group, c.id);
-    let expanded = matches!(role, Role::ComboBox | Role::MenuButton)
+    let expanded = (matches!(role, Role::ComboBox | Role::MenuButton) || c.id == ControlId::Frame)
         .then(|| bar.menu.open && bar.menu.button == c.id);
     Element {
         key,
@@ -1030,10 +1029,12 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
     }
 
     fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> windows::core::Result<IUnknown> {
-        let role = self.with(|m, i| m.tree.elements[i].role)?;
+        let (role, expands) = self.with(|m, i| {
+            let e = &m.tree.elements[i];
+            (e.role, e.expanded.is_some())
+        })?;
         let invokes = matches!(role, Role::Button | Role::MenuItem);
         let toggles = role == Role::Toggle;
-        let expands = matches!(role, Role::ComboBox | Role::MenuButton);
         match pattern {
             UIA_RangeValuePatternId if matches!(role, Role::Slider(..)) => {
                 Ok(self.to_interface::<IRangeValueProvider>().into())
