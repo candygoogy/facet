@@ -581,7 +581,7 @@ impl SharedOutput {
 
     /// Use a read-back that already belongs to this edit. A different edit
     /// leaves the pending copy untouched.
-    fn finish_for_save(
+    fn finish_read_back(
         &mut self,
         drawing: u64,
         (revision, work): &mut (u64, Flattening),
@@ -4983,17 +4983,23 @@ impl State {
         }
     }
 
-    // A newer copy by hand, of the picture or of text, supersedes both the hold timer and GPU readback.
-    // Leave an already submitted copy in flight until its answer arrives.
     fn cancel_pending_picture(&mut self) {
         self.saved_copy = None;
+        drop(self.take_auto_copy());
+    }
+
+    /// Stop the hold and read-back timers. A manual picture can still use
+    /// the work. Leave a submitted copy in flight until its answer arrives.
+    fn take_auto_copy(&mut self) -> Option<(u64, Flattening)> {
         if self.auto.wanted() {
             self.auto.copied_by_hand();
         }
         let held = self.cancel_held_copy();
-        if self.drop_copy_back() || held {
+        let pending = self.take_copy_back();
+        if pending.is_some() || held {
             self.auto.not_copied();
         }
+        pending
     }
 
     /// Both manual commands commit the same flattened crop. Cancel a pending
@@ -5001,8 +5007,9 @@ impl State {
     fn copy_by_hand(&mut self, as_file: bool) {
         self.forget_text_reply();
         self.drop_scan();
-        self.cancel_pending_picture();
+        // Scheduling can recover the device and discard its old read-back.
         self.schedule();
+        let pending = self.take_auto_copy();
         let ticket = ClipTicket::now();
         let message = if as_file {
             snip_render::TOAST_TEXT_PNG_FILE
@@ -5010,7 +5017,7 @@ impl State {
             "Copied to clipboard"
         };
         self.picture_notice = Some((ticket, message));
-        let Some(picture) = self.manual_picture() else {
+        let Some(picture) = self.manual_picture(pending) else {
             warn!("editor: nothing copied: the picture could not be flattened");
             self.show_toast(ToastKind::Problem, COPY_FAILED.into());
             return;
@@ -5031,24 +5038,34 @@ impl State {
         }
     }
 
-    /// During Save, assemble the saved rows off the window thread. Keep the
-    /// synchronous path for other edits, device recovery or allocation failure.
-    fn manual_picture(&mut self) -> Option<row_copy::Source> {
+    /// A hold can own the last reference to the saved pixels. Otherwise
+    /// finish just this edit's read-back, or repaint if it failed.
+    fn manual_picture(&mut self, pending: Option<(u64, Flattening)>) -> Option<row_copy::Source> {
+        let saved = self.take_saved_copy();
         #[cfg(test)]
         if self.fail_flatten {
             return self.output_pixels().map(row_copy::Source::Ready);
         }
-        if self.shared_output.rows.strong_count() != 0
-            && self.image.is_some()
-            && !self.needs_recovery()
-            && let Some(shared) = self.shared_output.for_save(self.markup.doc.revision())
-        {
-            match shared {
-                SaveInput::Ready(pixels) => return Some(row_copy::Source::Ready(pixels)),
-                SaveInput::Rows(rows) => {
-                    if let Some(pending) = self.shared_output.building.prepare(rows) {
-                        return Some(pending);
+        if self.image.is_some() && !self.needs_recovery() {
+            if let Some(pixels) = saved {
+                return Some(row_copy::Source::Ready(pixels));
+            }
+            let drawing = self.markup.doc.revision();
+            if let Some(shared) = self.shared_output.for_save(drawing) {
+                match shared {
+                    SaveInput::Ready(pixels) => return Some(row_copy::Source::Ready(pixels)),
+                    SaveInput::Rows(rows) => {
+                        if let Some(source) = self.shared_output.building.prepare(rows) {
+                            return Some(source);
+                        }
                     }
+                }
+            }
+            if let Some(mut pending) = pending {
+                match self.shared_output.finish_read_back(drawing, &mut pending) {
+                    Ok(Some(pixels)) => return Some(row_copy::Source::Ready(pixels)),
+                    Ok(None) => {}
+                    Err(e) => warn!("editor: cannot reuse the automatic read-back: {e}"),
                 }
             }
         }
@@ -5259,15 +5276,16 @@ impl State {
         self.send_auto_copy(b);
     }
 
-    /// Drops the automatic copy on its way back from the graphics card, with its staging
-    /// texture, and its timer; whether there was one.
-    fn drop_copy_back(&mut self) -> bool {
-        if self.copy_back.take().is_none() {
-            return false;
-        }
+    /// Take the automatic read-back and stop polling it.
+    fn take_copy_back(&mut self) -> Option<(u64, Flattening)> {
+        let pending = self.copy_back.take()?;
         // SAFETY: our window and timer; a timer already gone only makes the call fail.
         let _ = unsafe { KillTimer(Some(self.hwnd), COPY_TIMER) };
-        true
+        Some(pending)
+    }
+
+    fn drop_copy_back(&mut self) -> bool {
+        self.take_copy_back().is_some()
     }
 
     /// Deliver this edit with the ticket from when it was made. An automatic
@@ -5516,7 +5534,7 @@ impl State {
             && !self.needs_recovery()
             && let Some(pending) = &mut self.copy_back
         {
-            match self.shared_output.finish_for_save(drawing, pending) {
+            match self.shared_output.finish_read_back(drawing, pending) {
                 Ok(Some(pixels)) => return Some(pixels),
                 Ok(None) => {}
                 Err(e) => {
@@ -9720,6 +9738,85 @@ mod tests {
     }
 
     #[test]
+    fn manual_copy_finishes_the_same_read_once_with_its_own_ticket() {
+        thread_local! {
+            static SENT: Cell<Option<ClipTicket>> = const { Cell::new(None) };
+        }
+        let e = auto_copying();
+        let mut s = e.state.borrow_mut();
+        s.copy_image = |b, ticket, done| {
+            SENT.set(Some(ticket));
+            keep_image(b, ticket, done);
+        };
+        let before = s.renderer.copies().1;
+        redact_step(&mut s, redaction(20.0));
+        assert!(s.copy_back.is_some());
+        s.copy_by_hand(false);
+        s.poll_copy();
+        assert_ne!(SENT.take().unwrap(), s.auto_ticket);
+        assert!(s.copy_back.is_none());
+        assert_eq!(s.auto, AutoCopy::default());
+        let sent = pictures();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            s.renderer.copies().1 - before,
+            1,
+            "read the same edit twice"
+        );
+        assert_eq!(*sent[0], *s.flattened().unwrap());
+        assert_eq!(s.renderer.staging_textures(), 0);
+    }
+
+    #[test]
+    fn manual_copy_reuses_saved_pixels_only_for_the_same_edit() {
+        for changed in [true, false] {
+            let e = held_auto_copying();
+            let mut s = e.state.borrow_mut();
+            redact_step(&mut s, redaction(20.0));
+            assert!(s.copy_due);
+            let revision = s.markup.doc.revision();
+            let pixels = s.save_pixels(revision).unwrap();
+            let held = Arc::downgrade(&pixels);
+            s.saved_copy = Some((revision, pixels));
+            if changed {
+                assert!(s.markup.doc.set_crop(Some(rect(5, 6, 125, 160))));
+            }
+            s.copy_by_hand(false);
+            s.fire_held_copy(true);
+            assert!(!s.copy_due && s.saved_copy.is_none());
+            let sent = pictures();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(*sent[0], *s.flattened().unwrap());
+            assert_eq!(
+                held.upgrade().is_some_and(|p| Arc::ptr_eq(&p, &sent[0])),
+                !changed
+            );
+        }
+    }
+
+    #[test]
+    fn manual_copy_repaints_after_a_different_or_missing_read_back() {
+        for changed in [false, true] {
+            let e = auto_copying();
+            let mut s = e.state.borrow_mut();
+            redact_step(&mut s, redaction(20.0));
+            if changed {
+                assert!(s.markup.doc.set_crop(Some(rect(10, 10, 140, 180))));
+            } else {
+                let (_, read) = s.copy_back.as_mut().unwrap();
+                assert!(read.wait().unwrap().is_some());
+            }
+            s.copy_by_hand(false);
+            s.poll_copy();
+            let sent = pictures();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(*sent[0], *s.flattened().unwrap());
+            assert_eq!(s.auto, AutoCopy::default());
+            assert!(s.copy_back.is_none());
+        }
+    }
+
+    #[test]
     fn a_save_can_finish_the_automatic_read_back_only_for_its_edit() {
         let r = Renderer::new(snip_render::Backend::Software).unwrap();
         for size in [Size { w: 132, h: 148 }, Size { w: 132, h: 18_023 }] {
@@ -9742,13 +9839,13 @@ mod tests {
             assert!(doc.set_crop(Some(rect(5, 6, 62, 70))));
             assert!(
                 shared
-                    .finish_for_save(doc.revision(), &mut pending)
+                    .finish_read_back(doc.revision(), &mut pending)
                     .unwrap()
                     .is_none()
             );
             assert!(doc.undo());
             let pixels = shared
-                .finish_for_save(doc.revision(), &mut pending)
+                .finish_read_back(doc.revision(), &mut pending)
                 .unwrap()
                 .unwrap();
             assert_eq!(pixels.size, size);
@@ -9766,7 +9863,7 @@ mod tests {
             if size.h > 16_384 {
                 let mut stuck = make(&doc);
                 stuck.1.hang_for_tests();
-                assert!(shared.finish_for_save(doc.revision(), &mut stuck).is_err());
+                assert!(shared.finish_read_back(doc.revision(), &mut stuck).is_err());
                 assert!(shared.get(doc.revision()).is_none());
             }
         }
