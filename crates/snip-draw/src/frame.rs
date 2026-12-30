@@ -2,8 +2,8 @@
 //! frame needs no samples, background image or render resources.
 
 use crate::{BlurLook, Document, Object, blur_feather};
-use snip_geometry::frame::{Layout, Shape};
 use snip_geometry::frame::wallpaper::Wallpaper;
+use snip_geometry::frame::{Layout, Shape};
 use snip_geometry::{Point, Rect};
 use std::sync::Arc;
 

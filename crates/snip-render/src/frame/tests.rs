@@ -106,7 +106,7 @@ fn shared_pixels_for_preview_tiles_and_painted_strips() {
                 flat.crop(interior.translate(-p.left, -p.top))
             );
         } else {
-            assert!(full.bgra.chunks_exact(4).all(|p| p[3] == 255));
+            assert!(full.bgra.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
         }
     }
 }
@@ -181,7 +181,9 @@ fn maximum_rounding_and_shadow_do_not_break_tiny_pictures() {
         let out = compose(b, &doc, rect(0, 0, w as i32, 1), Some(&frame)).unwrap();
         assert!(
             out.bgra
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .all(|p| p[3] > 0 && p[..3].iter().all(|&b| b <= p[3]))
         );
     }
@@ -220,7 +222,7 @@ fn every_swatch_and_blur_setting_has_native_pixels() {
 #[test]
 fn opaque_fast_rows_match_the_pixel_path_across_a_4096_cut() {
     let mut b = sample(4140, 51);
-    for p in b.bgra.chunks_exact_mut(4) {
+    for p in b.bgra.as_chunks_mut::<4>().0 {
         p[3] = 255;
     }
     let doc = Document::new(b.size);
