@@ -359,6 +359,9 @@ struct Inner {
     tracking: bool,
     /// What Narrator was last told.
     described: Described,
+    /// Skips vblank waits during synthetic-clock tests (`Target::present_immediate`).
+    #[cfg(test)]
+    present_immediate: bool,
 }
 
 impl Inner {
@@ -623,6 +626,8 @@ impl TrayMenuWindow {
                 unactivated_foreground: None,
                 tracking: false,
                 described: Described::Menu,
+                #[cfg(test)]
+                present_immediate: false,
             }),
             on_pick: Box::new(on_pick),
             slot: Rc::clone(slot),
@@ -904,6 +909,15 @@ fn paint(inner: &mut Inner, now: Instant) -> Result<(), WinError> {
         paint_tray_menu(&mut p, &view);
         p.finish()
     });
+    #[cfg(test)]
+    let presented = painted.and_then(|()| {
+        if inner.present_immediate {
+            target.present_immediate()
+        } else {
+            target.present()
+        }
+    });
+    #[cfg(not(test))]
     let presented = painted.and_then(|()| target.present());
     if presented.is_err() {
         inner.broken = true;
@@ -1504,6 +1518,7 @@ mod tests {
             unactivated_foreground: None,
             tracking: false,
             described: Described::Menu,
+            present_immediate: false,
         };
         TrayMenuWindow {
             shared: Rc::new(Shared {
@@ -1618,6 +1633,7 @@ mod tests {
                     {
                         let mut inner = menu.shared.inner.borrow_mut();
                         let inner = &mut *inner;
+                        inner.present_immediate = true;
                         inner.animate = true;
                         inner.looks = Looks::new(true, row_pace);
                         if turned {

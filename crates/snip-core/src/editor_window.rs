@@ -14898,6 +14898,7 @@ mod tests {
                     if !std::mem::take(first) && !s.deferred {
                         return None;
                     }
+                    s.present_immediate_next = true;
                     s.paint_now().unwrap();
                     Some(if toast {
                         let t = s.toast_shown().unwrap();
