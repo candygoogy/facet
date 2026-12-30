@@ -308,16 +308,16 @@ impl State {
         let Some(active) = self.framing.as_mut() else {
             return;
         };
-        if let Some(request) = active.load.take() {
-            if self.markup.doc.revision() == request.revision {
-                match request.receive.try_recv() {
-                    Ok(Some(image)) => {
-                        let s = request.choices;
-                        self.commit_frame(make(s, Some(image)), s, false);
-                    }
-                    Err(TryRecvError::Empty) => active.load = Some(request),
-                    _ => self.wallpaper_failed(),
+        if let Some(request) = active.load.take()
+            && self.markup.doc.revision() == request.revision
+        {
+            match request.receive.try_recv() {
+                Ok(Some(image)) => {
+                    let s = request.choices;
+                    self.commit_frame(make(s, Some(image)), s, false);
                 }
+                Err(TryRecvError::Empty) => active.load = Some(request),
+                _ => self.wallpaper_failed(),
             }
         }
         self.receive_preview();

@@ -3678,11 +3678,11 @@ impl App {
         app.watch_the_session();
         // The display turning off (WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE) stops a
         // recording. Only a later return to on may retry a graphics device.
-        // SAFETY: our own window, on this thread; the GUID is a static the call only reads.
-        // Unregistered before the window is destroyed.
         // A run without windows leaves it out: registering reports the state at once, and
         // with the PC's display off every card of a headless test would wait for it.
         if windows {
+            // SAFETY: our own window, on this thread. The call only reads the static GUID.
+            // We unregister the notification before destroying this window.
             match unsafe {
                 RegisterPowerSettingNotification(
                     HANDLE(app.hwnd.0),
