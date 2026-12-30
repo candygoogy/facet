@@ -80,6 +80,7 @@ pub mod run_log;
 mod save_failure;
 pub mod screenclip;
 mod session;
+pub mod share;
 mod shell_surface;
 mod sound;
 mod system;

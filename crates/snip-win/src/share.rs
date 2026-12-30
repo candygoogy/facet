@@ -1,0 +1,366 @@
+//! Windows Share for an unpackaged desktop window. Do all disk and WinRT file
+//! work before showing the picker, so there is no outstanding request deferral
+//! to complete if the window closes. Nothing here runs until a Share click.
+
+use std::marker::PhantomData;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+use windows::ApplicationModel::DataTransfer::{
+    DataPackage, DataRequestedEventArgs, DataTransferManager,
+};
+use windows::Foundation::TypedEventHandler;
+use windows::Storage::Streams::RandomAccessStreamReference;
+use windows::Storage::{IStorageItem, StorageFile};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::WinRT::{
+    RO_INIT_MULTITHREADED, RO_INIT_SINGLETHREADED, RO_INIT_TYPE, RoInitialize, RoUninitialize,
+};
+use windows::Win32::UI::Shell::IDataTransferManagerInterop;
+use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+use windows::core::{AgileReference, HSTRING, IInspectable, Interface};
+
+use crate::open_with::{Media, media};
+use crate::transfer_file::Snapshot;
+use crate::{WinError, lock};
+
+/// Name, tooltip and accessible label for the three surfaces.
+pub const LABEL: &str = "Share";
+/// Segoe Fluent Icons, Share.
+pub const GLYPH: &str = "\u{E72D}";
+/// Show immediately, while the worker is preparing the file.
+pub const PREPARING: &str = "Preparing to share…";
+/// No original or earlier save is substituted on failure.
+pub const FAILED: &str = "Couldn’t share this file. Try again in a moment";
+
+struct Apartment(PhantomData<Rc<()>>);
+
+impl Apartment {
+    fn enter(kind: RO_INIT_TYPE) -> windows::core::Result<Self> {
+        // SAFETY: this guard balances every success on the same thread.
+        unsafe { RoInitialize(kind)? };
+        Ok(Self(PhantomData))
+    }
+}
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        // SAFETY: constructed only after successful RoInitialize. Not Send.
+        unsafe { RoUninitialize() };
+    }
+}
+
+/// A completed temporary file, ready to hand to the UI thread.
+pub struct Prepared {
+    file: AgileReference<StorageFile>,
+    copy: Snapshot,
+    kind: Media,
+}
+
+impl Prepared {
+    /// Run on the preparation worker. A picture has no source path, only
+    /// the PNG of the current flattened document.
+    pub fn from_snapshot(copy: Snapshot) -> Result<Self, WinError> {
+        let kind = media(copy.path()).ok_or_else(|| WinError::failed(FAILED))?;
+        let path = copy
+            .path()
+            .to_str()
+            .filter(|_| copy.path().is_absolute())
+            .ok_or_else(|| WinError::failed(FAILED))?
+            .replace('/', "\\");
+        let _apartment =
+            Apartment::enter(RO_INIT_MULTITHREADED).map_err(|e| WinError::from_win(FAILED, &e))?;
+        let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_str()))
+            .and_then(|op| op.join())
+            .map_err(|e| WinError::from_win(FAILED, &e))?;
+        let file = AgileReference::new(&file).map_err(|e| WinError::from_win(FAILED, &e))?;
+        Ok(Self { file, copy, kind })
+    }
+
+    /// The clip player calls this on its worker only after loading,
+    /// finalisation and any outstanding save or replacement have succeeded.
+    pub fn clip(
+        folder: &std::path::Path,
+        state: Clip,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, WinError> {
+        let Clip::Ready(path) = state else {
+            return Err(WinError::failed(FAILED));
+        };
+        let snapshot =
+            Snapshot::clip(folder, &path, cancelled).map_err(|e| WinError::from_io(FAILED, &e))?;
+        Self::from_snapshot(snapshot)
+    }
+
+    fn supply(mut self, data: &DataPackage) -> windows::core::Result<()> {
+        let title = match self.kind {
+            Media::Picture => "Screenshot",
+            Media::Clip => "Screen recording",
+        };
+        data.Properties()?.SetTitle(&HSTRING::from(title))?;
+        let file = self.file.resolve()?;
+        let item: IStorageItem = file.cast()?;
+        // Option<&T> lets the binding infer IIterable<IStorageItem>.
+        data.SetStorageItems(Some(&vec![Some(item)].into()), true)?;
+        if self.kind == Media::Picture {
+            data.SetBitmap(&RandomAccessStreamReference::CreateFromFile(&file)?)?;
+        }
+        // Keep a read lock as long as Windows keeps the package. A receiver
+        // can keep reading even after the source window has been destroyed.
+        self.copy.delivered();
+        let lease = Mutex::new(Some(self.copy));
+        data.Destroyed(&TypedEventHandler::<DataPackage, IInspectable>::new(
+            move |_, _| {
+                lock(&lease).take();
+                Ok(())
+            },
+        ))?;
+        Ok(())
+    }
+}
+
+/// Clip commands must not accidentally share an old file while saving a trim.
+pub enum Clip {
+    /// Loading, remuxing, trimming or writing.
+    Busy,
+    /// The last save or preparation failed.
+    Failed,
+    /// The complete file represented by the clip window.
+    Ready(PathBuf),
+}
+
+/// The owner keeps one registration until it closes or starts a new Share.
+/// Dropping it also discards an unused file, even if unregistration fails.
+pub struct Session {
+    manager: DataTransferManager,
+    token: i64,
+    pending: Arc<Mutex<Option<Prepared>>>,
+    _apartment: Apartment,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        lock(&self.pending).take();
+        let _ = self.manager.RemoveDataRequested(self.token);
+    }
+}
+
+fn deliver<T, E>(pending: &Mutex<Option<T>>, supply: impl FnOnce(T) -> Result<(), E>) -> bool {
+    let ready = lock(pending).take();
+    ready.is_some_and(|item| supply(item).is_ok())
+}
+
+/// Call on the window thread, with the live editor, preview or clip HWND.
+/// Drop any previous session first. The failure callback posts to the
+/// window's mailbox and must never retain the window or access it directly.
+pub fn show(
+    owner: isize,
+    ready: Prepared,
+    failed: impl Fn() + Send + 'static,
+) -> Result<Session, WinError> {
+    show_inner(HWND(owner as *mut _), ready, failed).map_err(|e| WinError::from_win(FAILED, &e))
+}
+
+fn show_inner(
+    hwnd: HWND,
+    ready: Prepared,
+    failed: impl Fn() + Send + 'static,
+) -> windows::core::Result<Session> {
+    // SAFETY: these queries take no pointers to caller data. A stale HWND returns zero.
+    if hwnd.is_invalid() || unsafe { GetWindowThreadProcessId(hwnd, None) != GetCurrentThreadId() }
+    {
+        return Err(windows::Win32::Foundation::E_INVALIDARG.into());
+    }
+    let apartment = Apartment::enter(RO_INIT_SINGLETHREADED)?;
+    let interop = windows::core::factory::<DataTransferManager, IDataTransferManagerInterop>()?;
+    // SAFETY: the live top-level owner belongs to this UI thread. The projection
+    // passes DataTransferManager's default interface IID and owns the result.
+    let manager: DataTransferManager = unsafe { interop.GetForWindow(hwnd)? };
+    let pending = Arc::new(Mutex::new(Some(ready)));
+    let next = Arc::clone(&pending);
+    let token = manager.DataRequested(&TypedEventHandler::<
+        DataTransferManager,
+        DataRequestedEventArgs,
+    >::new(move |_, args| {
+        let request = args.ok().and_then(|args| args.Request());
+        if let Ok(request) = request {
+            if deliver(&next, |ready| ready.supply(&request.Data()?)) {
+                return Ok(());
+            }
+            let _ = request.FailWithDisplayText(&HSTRING::from(FAILED));
+        }
+        failed();
+        Ok(())
+    }))?;
+    let session = Session {
+        manager,
+        token,
+        pending,
+        _apartment: apartment,
+    };
+    // SAFETY: the exact HWND used by GetForWindow. On failure Session::drop
+    // removes the handler before the apartment is released.
+    unsafe { interop.ShowShareUIForWindow(hwnd)? };
+    Ok(session)
+}
+
+/// A window's optional Share job. Drop on close, replacement or a changed
+/// document. The worker never owns the window and never waits on the UI.
+pub struct Job {
+    replies: std::sync::mpsc::Receiver<Reply>,
+    send: std::sync::mpsc::Sender<Reply>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    session: Option<Session>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+enum Reply {
+    Ready(Prepared),
+    Failed,
+}
+
+impl Job {
+    /// Start after the click, passing a wake that only posts to the owner.
+    /// The closure must use the click's immutable image or finalised clip.
+    pub fn start(
+        wake: Arc<dyn Fn() + Send + Sync>,
+        prepare: impl FnOnce(&dyn Fn() -> bool) -> Result<Prepared, WinError> + Send + 'static,
+    ) -> Result<Self, WinError> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (send, replies) = std::sync::mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = cancelled.clone();
+        let done = send.clone();
+        let post = wake.clone();
+        std::thread::Builder::new()
+            .name("facet-share".into())
+            .spawn(move || {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                let reply = match crate::catch_panic(std::panic::AssertUnwindSafe(|| {
+                    prepare(&|| stop.load(Ordering::Acquire))
+                })) {
+                    Ok(Ok(ready)) => Reply::Ready(ready),
+                    _ => Reply::Failed,
+                };
+                if !stop.load(Ordering::Acquire) && done.send(reply).is_ok() {
+                    post();
+                }
+            })
+            .map_err(|e| WinError::from_io(FAILED, &e))?;
+        Ok(Self {
+            replies,
+            send,
+            wake,
+            session: None,
+            cancelled,
+        })
+    }
+
+    /// Called by the owner's wake handler. True once, when Windows opens.
+    /// On error drop the job and show FAILED using the owner's usual toast.
+    pub fn poll(&mut self, owner: isize) -> Result<bool, WinError> {
+        let Ok(reply) = self.replies.try_recv() else {
+            return Ok(false);
+        };
+        let Reply::Ready(ready) = reply else {
+            return Err(WinError::failed(FAILED));
+        };
+        let failed = self.send.clone();
+        let wake = self.wake.clone();
+        self.session = Some(show(owner, ready, move || {
+            if failed.send(Reply::Failed).is_ok() {
+                wake();
+            }
+        })?);
+        Ok(true)
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn one_click_supplies_only_its_snapshot_even_on_reentry_or_failure() {
+        let pending = Mutex::new(Some("edited"));
+        assert!(!deliver(&pending, |item| {
+            assert_eq!(item, "edited");
+            assert!(!deliver(&pending, |_| Ok::<_, ()>(())));
+            Err(())
+        }));
+        assert!(!deliver(&pending, |_| Ok::<_, ()>(())));
+        let pending = Mutex::new(Some("clip"));
+        assert!(deliver(&pending, |item| if item == "clip" {
+            Ok(())
+        } else {
+            Err(())
+        }));
+        assert!(!deliver(&pending, |_| Ok::<_, ()>(())));
+    }
+
+    #[test]
+    fn busy_and_failed_clips_never_reach_windows() {
+        for state in [Clip::Busy, Clip::Failed] {
+            assert!(Prepared::clip(Path::new("unused"), state, &|| false).is_err());
+        }
+    }
+
+    #[test]
+    fn closing_during_preparation_discards_the_reply_and_the_wake() -> Result<(), WinError> {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let (wake, wakes) = channel();
+        let (enter, entered) = channel();
+        let (send, go) = channel();
+        let wait = Duration::from_secs(5);
+        let job = Job::start(
+            Arc::new(move || {
+                let _ = wake.send(());
+            }),
+            move |_| {
+                let _ = enter.send(());
+                let _ = go.recv_timeout(wait);
+                Err(WinError::failed(FAILED))
+            },
+        )?;
+        assert!(entered.recv_timeout(wait).is_ok());
+        drop(job);
+        assert!(send.send(()).is_ok());
+        assert_eq!(
+            wakes.recv_timeout(wait),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_failure_is_reported_once_without_showing_anything() -> Result<(), WinError> {
+        let (wake, wakes) = std::sync::mpsc::channel();
+        let mut job = Job::start(
+            Arc::new(move || {
+                let _ = wake.send(());
+            }),
+            |_| Err(WinError::failed(FAILED)),
+        )?;
+        assert!(
+            wakes
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_ok()
+        );
+        assert!(job.poll(0).is_err());
+        assert!(!job.poll(0)?);
+        Ok(())
+    }
+}

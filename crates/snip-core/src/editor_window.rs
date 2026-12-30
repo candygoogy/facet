@@ -125,6 +125,7 @@ mod keys;
 mod measure;
 mod row_copy;
 mod scan_glow;
+mod sharing;
 mod unsaved;
 
 const CLASS: PCWSTR = w!("snip editor");
