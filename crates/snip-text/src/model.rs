@@ -197,6 +197,25 @@ fn is_part(w: &Word) -> bool {
     s.contains(|c| HOLDS.contains(c)) && s.contains(char::is_alphanumeric)
 }
 
+/// A numbered fragment can be followed by prose on the same row. Look
+/// for three separate words with ordinary spaces. A single word or a
+/// cluster of fragments could still be the end of the address.
+fn followed_by_prose(words: &[Word], height: f32) -> bool {
+    let Some(run) = words.get(..4) else {
+        return false;
+    };
+    let piece = &run[0];
+    is_part(piece)
+        && piece.text.contains(char::is_numeric)
+        && !piece.text.ends_with(|c| HOLDS.contains(c))
+        && run.windows(2).all(|pair| {
+            let gap = pair[1].rect.left - pair[0].rect.right;
+            (BEFORE_GAP * height..LINK_GAP * height).contains(&gap)
+                && !pair[1].text.is_empty()
+                && pair[1].text.chars().all(char::is_alphabetic)
+        })
+}
+
 /// Which of the `words` of a line are one piece with the word after them: pieces of the same
 /// link, address or number the recogniser took apart, by the gaps between them. With `rest`
 /// the first word goes on with an address of the line before. And where the address begins
@@ -241,9 +260,13 @@ fn joined_words(words: &[Word], rest: bool, misread: bool) -> (Vec<bool>, Option
     while from < words.len() {
         let to = (from..last).find(|&i| !joined[i]).unwrap_or(last);
         let text: String = words[from..=to].iter().map(|w| w.text.as_str()).collect();
-        if is_address(&text, misread) || rest && from == 0 {
+        let address = is_address(&text, misread);
+        if address || rest && from == 0 {
             let mut i = to;
             while i < last && (i == to && near(i, LINK_GAP) || more(i, LINK_GAP, &joined)) {
+                if !address && i == to && followed_by_prose(&words[i..], tallest) {
+                    break;
+                }
                 joined[i] = true;
                 i += 1;
             }
@@ -1395,6 +1418,42 @@ mod tests {
             let r = paragraph(&[(0.0, &[(word, 210.0)]), (0.0, &[("details", 48.0)])]);
             assert_eq!(copied(&r, 0), "[REDACTED]\r\ndetails", "{word}");
         }
+    }
+
+    #[test]
+    fn text_after_the_last_part_of_a_damaged_link_stays_copyable() {
+        let mut r = paragraph(&[
+            (0.0, &[("https:/[example.org/report=", 270.0)]),
+            (
+                0.0,
+                &[
+                    ("new-user-482139", 112.0),
+                    ("for", 24.0),
+                    ("the", 24.0),
+                    ("log", 24.0),
+                ],
+            ),
+        ]);
+        for (i, w) in r.lines[1].words.iter_mut().enumerate() {
+            w.rect.left += i as f32 * 4.0;
+            w.rect.right += i as f32 * 4.0;
+        }
+        let cover = r.lines[0].words[0].rect;
+        assert_eq!(
+            crate::all_text(&r, &[cover]),
+            "[REDACTED]\r\n[REDACTED] for the log"
+        );
+        r.lines[1].words[1].text = "part=2".into();
+        assert!(!crate::all_text(&r, &[cover]).contains("part=2"));
+
+        // The last word of the address may itself be in three pieces.
+        for (i, t) in ["con", "ti", "nue"].into_iter().enumerate() {
+            let w = &mut r.lines[1].words[1 + i];
+            w.text = t.into();
+            w.rect.left -= i as f32 * 8.0;
+            w.rect.right -= i as f32 * 8.0;
+        }
+        assert_eq!(crate::all_text(&r, &[cover]), "[REDACTED]\r\n[REDACTED]");
     }
 
     /// What has "http" in it and is no link is a word like others: covered, it hides nothing
