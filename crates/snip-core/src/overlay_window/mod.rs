@@ -4898,6 +4898,9 @@ impl State {
         // until a Windows broadcast invalidates it.
         let look = SystemLook::query();
         self.system_look = Some(look);
+        for w in &mut self.windows {
+            late_latch::warm_monitor_hz(&mut w.refresh_hz, || (self.monitor_hz)(w.hwnd));
+        }
         hand_back::start();
         drop(snip_win::raise_priority());
         if let Some(p) = self.renderer.gpu_priority() {

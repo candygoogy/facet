@@ -189,6 +189,17 @@ impl Drop for LatchTimer {
     }
 }
 
+/// Fill the window's nominal rate cache during the startup or display-change warm-up.
+pub(crate) fn warm_monitor_hz(
+    cached: &mut Option<Option<f64>>,
+    lookup: impl FnOnce() -> Option<f64>,
+) {
+    // A hidden window can have no rate yet. Let the first show try again.
+    if cached.is_none() {
+        *cached = lookup().map(Some);
+    }
+}
+
 /// The refresh rate of the monitor that holds most of `hwnd`, in hertz (its display mode,
 /// `EnumDisplaySettingsW`); `None` when Windows cannot say.
 pub(crate) fn monitor_hz(hwnd: HWND) -> Option<f64> {
@@ -228,6 +239,31 @@ mod tests {
     use windows::Win32::Foundation::WAIT_OBJECT_0;
 
     use super::*;
+
+    #[test]
+    fn a_warmed_rate_is_ready_for_the_first_show_until_the_display_changes() {
+        let mut cached = None;
+        warm_monitor_hz(&mut cached, || Some(240.0));
+        warm_monitor_hz(&mut cached, || panic!("already warmed"));
+        assert_eq!(
+            *cached.get_or_insert_with(|| panic!("on the key path")),
+            Some(240.0)
+        );
+        cached = None;
+        warm_monitor_hz(&mut cached, || Some(60.0));
+        assert_eq!(cached, Some(Some(60.0)));
+    }
+
+    #[test]
+    fn a_failed_early_rate_lookup_allows_the_normal_show_to_retry() {
+        let mut cached = None;
+        warm_monitor_hz(&mut cached, || None);
+        assert_eq!(*cached.get_or_insert_with(|| Some(144.0)), Some(144.0));
+        // A show that has already asked and failed keeps its usual cached answer.
+        cached = Some(None);
+        warm_monitor_hz(&mut cached, || panic!("the show already tried"));
+        assert_eq!(cached, Some(None));
+    }
 
     const P240: Duration = Duration::from_nanos(4_166_667);
 
