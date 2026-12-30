@@ -1,5 +1,5 @@
-//! Serialize Open with changes on one short-lived worker. Quit joins it
-//! after it has seen the last choice, without waiting on the UI loop.
+//! Serialize Open with changes on one short-lived worker. Quit waits for
+//! it to finish the last choice, without waiting on the UI loop.
 use super::*;
 use snip_ipc::OpenWithState as State;
 use std::sync::{Arc, Mutex};
@@ -54,9 +54,11 @@ impl Live {
         c.state = Some(State::Pending);
         let shared = self.choice.clone();
         let notify = self.notify.clone();
+        let work = crate::app::CountedWork::open_with();
         let started = std::thread::Builder::new()
             .name("facet-open-with".into())
             .spawn(move || {
+                let _work = work;
                 loop {
                     let state =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(next)))
@@ -85,11 +87,23 @@ impl Live {
     }
 }
 
-impl Drop for Live {
-    fn drop(&mut self) {
-        if let Some(worker) = self.worker.take() {
+/// How long Quit waits for a change under way, which takes milliseconds. A drive that does
+/// not answer can hold one up. Setup and an uninstall give up on Core after 5 seconds.
+const QUIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+impl Live {
+    fn finish(&mut self, limit: std::time::Duration) {
+        if let Some(worker) = self.worker.take()
+            && crate::app::finish_open_with(limit)
+        {
             let _ = worker.join();
         }
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.finish(QUIT_LIMIT);
     }
 }
 
@@ -143,6 +157,23 @@ mod tests {
         release.send(()).unwrap();
         drop(live);
         assert_eq!(received.into_iter().collect::<Vec<_>>(), [true, false]);
+    }
+
+    #[test]
+    fn quitting_leaves_a_stuck_change_behind() {
+        let (release, stalled) = channel::<()>();
+        let (send, ended) = channel();
+        let mut live = Live::default();
+        live.request(Some(true), false, move |_| {
+            let _ = stalled.recv_timeout(std::time::Duration::from_secs(5));
+            send.send(()).unwrap();
+            State::On
+        });
+        live.finish(std::time::Duration::ZERO);
+        assert!(ended.try_recv().is_err(), "waited for the stuck change");
+        release.send(()).unwrap();
+        ended.recv().unwrap();
+        assert!(crate::app::finish_open_with(QUIT_LIMIT));
     }
 
     #[test]
