@@ -29,6 +29,8 @@ struct FakeZones {
     /// A tree a worker delivers at the next poll.
     later: Option<(u64, ZoneTree)>,
     refining_child: bool,
+    /// The reply is queued already. Otherwise it comes with the worker wake.
+    queued_at_rest: bool,
     /// A window of `windows` whose bounds that poll changes in place: the list keeps its
     /// address and length.
     moves: Option<(usize, Rect)>,
@@ -89,6 +91,9 @@ impl ZoneProvider for FakeZones {
     }
     fn refining_child(&self, id: u64) -> bool {
         self.refining_child && id == 77
+    }
+    fn poll_ready_parts(&mut self, id: u64) -> bool {
+        id == 77 && self.queued_at_rest && self.poll()
     }
     fn needs_panels(&self, id: u64) -> bool {
         self.get(id).is_some_and(|tree| tree.len() == 1)
@@ -3781,6 +3786,34 @@ fn duplicate_moves_during_a_warm_crossing_do_not_flash_a_native_pane() {
         state.on_loupe_timer(time(100));
         assert_eq!(state.session.as_ref().unwrap().selection.zone(), Some(want));
         assert_eq!(state.zones_light_due(), None);
+    }
+}
+
+#[test]
+fn the_first_timer_can_beat_the_wake_for_a_completed_control() {
+    for (reply, want) in [
+        (app_tree(true), button()),
+        (ZoneTree::new(window(), []), pane()),
+        (
+            ZoneTree::new(
+                window(),
+                [zone(rect(120, 130, 400, 300), ZoneKind::Part, 50_000)],
+            ),
+            pane(),
+        ),
+    ] {
+        let overlay = settled_overlay(false);
+        let mut source = app_zones(app_tree(false), Some(reply));
+        source.queued_at_rest = true;
+        let mut state = overlay.state.borrow_mut();
+        state.zone_source = Some(Box::new(source));
+        state.on_move(ON_BUTTON, false);
+        let due = state.zones_light_due().unwrap();
+        assert_eq!(state.session.as_ref().unwrap().selection.zone(), None);
+        state.on_loupe_timer(due);
+        assert_eq!(state.session.as_ref().unwrap().selection.zone(), Some(want));
+        state.take_zones_at(due + Duration::from_millis(1));
+        assert_eq!(state.session.as_ref().unwrap().selection.zone(), Some(want));
     }
 }
 

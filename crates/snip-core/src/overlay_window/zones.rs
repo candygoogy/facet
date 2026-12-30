@@ -214,6 +214,8 @@ pub(crate) trait ZoneProvider {
     fn prefetch(&mut self, _id: u64, _window: Rect) {}
     /// Takes in what came in; true when the overlay should hit test again.
     fn poll(&mut self) -> bool;
+    /// Poll without waiting if the window still has a reply outstanding.
+    fn poll_ready_parts(&mut self, id: u64) -> bool;
     /// The best tree of window `id` so far.
     fn get(&self, id: u64) -> Option<&ZoneTree>;
     fn refining_child(&self, _id: u64) -> bool {
@@ -276,6 +278,9 @@ impl ZoneProvider for ZoneSource {
     }
     fn poll(&mut self) -> bool {
         ZoneSource::poll(self)
+    }
+    fn poll_ready_parts(&mut self, id: u64) -> bool {
+        self.pending(id) && self.poll()
     }
     fn get(&self, id: u64) -> Option<&ZoneTree> {
         ZoneSource::get(self, id)
@@ -1396,16 +1401,20 @@ impl State {
         self.take_zones_at(Instant::now());
     }
 
+    /// A worker reply was taken, by a wake or just before the first light.
+    fn note_zone_delivery(&mut self) {
+        if let Some(s) = &mut self.session {
+            s.zones.delivered();
+        }
+        if self.sync_window_list() {
+            self.redraw();
+        }
+    }
+
     /// [`State::take_zones`], what came in taken at `now`.
     pub(super) fn take_zones_at(&mut self, now: Instant) {
-        let changed = self.zone_source.as_mut().is_some_and(|src| src.poll());
-        if changed {
-            if let Some(s) = &mut self.session {
-                s.zones.delivered();
-            }
-            if self.sync_window_list() {
-                self.redraw();
-            }
+        if self.zone_source.as_mut().is_some_and(|src| src.poll()) {
+            self.note_zone_delivery();
             self.zones_came(now);
             self.prefetch_zones();
             self.zones_to_snap();
@@ -1832,7 +1841,7 @@ impl State {
             return self.zone_at(p);
         };
         let (window, root, child, level) = (zones.window, *root, *child, zones.level);
-        let picked = self.zone_at(p)?;
+        let picked = self.pick_zone(p, !zones.following())?;
         let zones = &mut self.session.as_mut()?.zones;
         if zones.window == window
             && zones.occluders.is_empty()
@@ -2143,7 +2152,22 @@ impl State {
         if !s.zones.pace.tick(now) {
             return false;
         }
-        let zone = self.follow_zone(p);
+        let mut zone = self.follow_zone(p);
+        // A completed parts read can be in the queue while its wake is
+        // still behind this timer. A native pane, once lit, stays put.
+        // Check before committing it, without waiting or polling on moves.
+        if let Some(s) = &self.session
+            && matches!(s.zones.chain.as_slice(), [_, child]
+                if child.kind == ZoneKind::Child && Some(child.rect) == zone && child.rect.contains(p))
+            && s.zones.occluders.is_empty()
+            && let (Some(id), Some(src)) = (s.zones.window, &mut self.zone_source)
+            && src.poll_ready_parts(id)
+        {
+            self.note_zone_delivery();
+            zone = self.refine_native(p);
+            self.prefetch_zones();
+            self.zones_to_snap();
+        }
         self.light_zone(zone, p, now)
     }
 
