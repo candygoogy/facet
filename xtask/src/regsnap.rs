@@ -79,7 +79,12 @@ mod tests {
     #[test]
     fn windows_review_ignore_only_new_empty_shared_keys() {
         let base = r"HKCU\Software\Classes";
-        for key in [r".png", r".webp\OpenWithProgids", r".mp4\OpenWithProgids"] {
+        for key in [
+            r"Applications",
+            r".png",
+            r".webp\OpenWithProgids",
+            r".mp4\OpenWithProgids",
+        ] {
             let line = format!(r"{base}\{key} = <empty>");
             assert!(!diff("", &line.replace("<empty>", "<exists>")).is_empty());
             assert!(diff("", &line).is_empty());

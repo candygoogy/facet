@@ -91,11 +91,12 @@ fn keys(entries: &[Entry]) -> Vec<&str> {
     paths.into_iter().collect()
 }
 
-/// Shared extension keys that may remain empty after uninstall.
+/// Shared keys that may remain empty after uninstall.
 pub fn shared_key(key: &str) -> bool {
-    TYPES.iter().any(|(ext, _)| {
-        key == format!(r"{ROOT}\{ext}") || key == format!(r"{ROOT}\{ext}\OpenWithProgids")
-    })
+    key == format!(r"{ROOT}\Applications")
+        || TYPES.iter().any(|(ext, _)| {
+            key == format!(r"{ROOT}\{ext}") || key == format!(r"{ROOT}\{ext}\OpenWithProgids")
+        })
 }
 
 /// Include every key and value in regsnap, including the shared extension keys.
@@ -139,79 +140,87 @@ pub fn normal_rights() -> bool {
     }
 }
 
-/// Check before any write. Facet creates its commands first and removes
-/// them last, so a failed run still identifies its installation on retry.
-fn commands(store: &dyn Store, exe: &Path) -> Result<Option<bool>, WinError> {
-    let mut present = false;
-    for base in [CLASS, APP] {
-        let key = format!(r"{ROOT}\{base}\shell\open\command");
-        if let Some(command) = store.read_registration(&key, "")? {
-            let other = command
-                .strip_prefix('"')
-                .and_then(|s| s.split_once('"'))
-                .map(|(p, _)| Path::new(p))
-                .filter(|p| p.is_absolute());
-            if !other.is_some_and(|p| {
-                p.as_os_str().eq_ignore_ascii_case(exe.as_os_str())
-                    || matches!(p.try_exists(), Ok(false))
-            }) {
-                return Ok(None);
-            }
-            present = true;
-        }
-    }
-    Ok(Some(present))
+// Command lines created by Facet quote the executable. An inaccessible
+// path is not evidence that the other installation has gone away.
+fn other_copy(store: &dyn Store, base: &str, exe: &Path) -> bool {
+    let Some(cmd) = store.read(&format!(r"{base}\shell\open\command"), "") else {
+        return false;
+    };
+    let Some((path, _)) = cmd.strip_prefix('"').and_then(|s| s.split_once('"')) else {
+        return false;
+    };
+    let path = Path::new(path);
+    path.is_absolute()
+        && !path.as_os_str().eq_ignore_ascii_case(exe.as_os_str())
+        && !matches!(path.try_exists(), Ok(false))
 }
 
-/// Set or remove only Facet's values. Setup also cleans up empty private
-/// keys left by an interrupted removal. Ordinary startup does no such work.
+/// Core is the only writer. Uninstall also prunes empty private keys
+/// from interrupted removals, even if all the values are already gone.
 pub fn apply(
     store: &mut dyn Store,
     exe: &Path,
     on: bool,
-    setup: bool,
+    uninstall: bool,
     changed: impl FnOnce(),
 ) -> Result<(), WinError> {
     let path = exe
         .to_str()
         .filter(|s| exe.is_absolute() && !s.contains(['"', '\0']))
         .ok_or_else(|| WinError::failed("Open with: invalid application path"))?;
-    let present = match commands(store, exe)? {
-        None if on => return Err(WinError::failed("Another installation owns Open with")),
-        None => return Ok(()),
-        Some(false) if !on && !setup => return Ok(()),
-        Some(present) => present,
-    };
-    let mut list = entries(path);
-    if !on {
-        list.reverse();
+    let [class, app] = [CLASS, APP].map(|base| format!(r"{ROOT}\{base}"));
+    let keep_class = other_copy(store, &class, exe);
+    let keep_app = other_copy(store, &app, exe);
+    let mut result = Ok(());
+    if keep_class || keep_app {
+        result = Err(WinError::failed("Another installation owns Open with"));
+        if on {
+            return result;
+        }
     }
-    let mut wrote = false;
-    let result = (|| {
-        for e in list.iter().filter(|_| on || present) {
-            let want = on.then_some(e.data.as_str());
-            if store.read_registration(&e.key, e.name)?.as_deref() == want {
-                continue;
-            }
-            wrote = true;
-            store.write(&e.key, e.name, want);
-            if store.read_registration(&e.key, e.name)?.as_deref() != want {
-                return Err(WinError::failed("Windows refused the Open with change"));
+    let list = entries(path);
+    let mut changes = Vec::new();
+    for e in &list {
+        // The extension ProgIDs refer to the class, not the application branch.
+        let application = e.key.starts_with(&app);
+        if (application && keep_app) || (!application && keep_class) {
+            continue;
+        }
+        let current = store.read_registration(&e.key, e.name);
+        // Preflight every slot before enabling. Off accepts even unreadable
+        // or non-text data in our own names, and never needs a command.
+        let needed = match current {
+            Ok(data) => data.as_deref() != on.then_some(e.data.as_str()),
+            Err(error) if on => return Err(error),
+            Err(_) => true,
+        };
+        if needed {
+            changes.push(e);
+        }
+    }
+    if !on {
+        changes.reverse();
+    }
+    for e in &changes {
+        let want = on.then_some(e.data.as_str());
+        store.write(&e.key, e.name, want);
+        if !matches!(store.read_registration(&e.key, e.name), Ok(data) if data.as_deref() == want) {
+            result = Err(WinError::failed("Windows refused the Open with change"));
+            if on {
+                break;
             }
         }
-        if !on {
-            // RegDeleteKeyW removes a value that arrived after an empty check.
-            // Never prune a shared extension, OpenWithProgids or Applications.
-            let owned = [CLASS, APP].map(|base| format!(r"{ROOT}\{base}"));
-            for key in keys(&list).into_iter().rev() {
-                if owned.iter().any(|prefix| key.starts_with(prefix)) {
-                    store.prune_owned(key)?;
-                }
+    }
+    if !on && (uninstall || !changes.is_empty()) {
+        // RegDeleteKeyW can erase a new value after the empty check. Never
+        // prune a shared extension, OpenWithProgids or Applications key.
+        for key in keys(&list).into_iter().rev() {
+            if (!keep_class && key.starts_with(&class)) || (!keep_app && key.starts_with(&app)) {
+                result = result.and(store.prune_owned(key));
             }
         }
-        Ok(())
-    })();
-    if wrote {
+    }
+    if !changes.is_empty() {
         changed();
     }
     result

@@ -9,6 +9,7 @@ struct Memory {
     keys: BTreeSet<String>,
     values: BTreeMap<(String, String), String>,
     fail: Option<String>,
+    binary: Option<String>,
     arriving: Option<String>,
 }
 
@@ -29,6 +30,14 @@ impl Store for Memory {
             && !self.keys.iter().any(|k| k.starts_with(&format!(r"{key}\")))
         {
             self.keys.remove(key);
+        }
+    }
+
+    fn read_registration(&self, key: &str, name: &str) -> Result<Option<String>, WinError> {
+        if self.binary.as_deref() == Some(key) && self.read(key, name).is_some() {
+            Err(WinError::failed("unsupported type"))
+        } else {
+            Ok(self.read(key, name))
         }
     }
 
@@ -131,18 +140,20 @@ fn windows_review_do_not_remove_a_living_installation() {
     let mut store = Memory::default();
     let exe = std::env::current_exe().unwrap();
     let other = Path::new(r"D:\Facet\facet.exe");
-    apply(&mut store, other, true, true, || {}).unwrap();
-    let cmd = format!(r"{ROOT}\{APP}\shell\open\command");
-    for value in [
-        format!(r#""{}" --open-with "%1""#, exe.display()),
-        "unrecognised".into(),
-    ] {
-        store.write(&cmd, "", Some(&value));
-        let before = store.clone();
-        apply(&mut store, other, false, true, || {}).unwrap();
-        assert!(apply(&mut store, other, true, true, || {}).is_err());
+    apply(&mut store, &exe, true, true, || {}).unwrap();
+    let before = store.clone();
+    for on in [false, true] {
+        assert!(apply(&mut store, other, on, true, || {}).is_err());
         assert_eq!(store, before);
     }
+    // A second owner protects only its branch.
+    let key = format!(r"{ROOT}\{CLASS}\shell\open\command");
+    store.write(&key, "", Some(r#""D:\Facet\facet.exe" --open-with "%1""#));
+    assert!(apply(&mut store, other, false, true, || {}).is_err());
+    let app = format!(r"{ROOT}\{APP}");
+    let mut expected = before.values;
+    expected.retain(|(k, _), _| k.starts_with(&app));
+    assert_eq!(store.values, expected);
 }
 
 #[test]
@@ -156,6 +167,36 @@ fn another_name_arriving_during_removal_keeps_its_key() {
     assert!(store.has_key(&key));
     assert_eq!(store.read(&key, "Arrived").as_deref(), Some("new"));
     assert_eq!(store.values.len(), 1);
+}
+
+#[test]
+fn windows_review_binary_preflight_and_unconditional_removal() {
+    let exe = Path::new(r"D:\Facet\facet.exe");
+    let mut store = Memory::default();
+    let key = format!(r"{ROOT}\.mp4\OpenWithProgids");
+    store.write(&key, CLASS, Some("raw"));
+    store.binary = Some(key);
+    assert!(apply(&mut store, exe, true, false, || {}).is_err());
+    assert_eq!(store.values.len(), 1);
+    store.write(&format!(r"{ROOT}\{CLASS}"), "", Some("old"));
+    apply(&mut store, exe, false, true, || {}).unwrap();
+    assert!(store.values.is_empty());
+}
+
+#[test]
+fn windows_review_off_without_commands_still_clears_the_rest() {
+    let exe = Path::new(r"D:\Facet\facet.exe");
+    let mut store = Memory::default();
+    apply(&mut store, exe, true, false, || {}).unwrap();
+    for base in [CLASS, APP] {
+        store.write(&format!(r"{ROOT}\{base}\shell\open\command"), "", None);
+    }
+    store.fail = Some(format!(r"{ROOT}\.mp4\OpenWithProgids"));
+    assert!(apply(&mut store, exe, false, false, || {}).is_err());
+    assert_eq!(store.values.len(), 1);
+    store.fail = None;
+    apply(&mut store, exe, false, true, || {}).unwrap();
+    assert!(store.values.is_empty());
 }
 
 #[test]
