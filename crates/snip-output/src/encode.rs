@@ -393,37 +393,39 @@ fn png_bytes(
         return None;
     }
     let stride = b.size.w as usize * 4;
-    png_from_edges(
+    png_from_rows(
         b.size,
-        &b.bgra[..stride],
-        &b.bgra[b.bgra.len() - stride..],
+        |y| &b.bgra[y * stride..(y + 1) * stride],
+        stop_atomic,
         |colour| encode_png_with(b, fast, colour, stop, stop_atomic),
     )
     .ok()
 }
 
-/// First and last BGRA rows of a validated image, after cropping and edits.
-/// A gap between monitors can reach the bottom without touching a corner.
-/// Catch it before compressing a nearly complete RGB stream for nothing.
-pub(crate) fn png_from_edges<T>(
+/// Choose the first PNG attempt from the final BGRA rows, after cropping and edits.
+/// A single translucent pixel proves the need for RGBA. RGB conversion still checks
+/// every unsampled pixel and can restart as usual.
+pub(crate) fn png_from_rows<'a, T>(
     size: Size,
-    first: &[u8],
-    last: &[u8],
+    row: impl Fn(usize) -> &'a [u8],
+    stop: Option<&AtomicBool>,
     encode: impl Fn(png::ColorType) -> Result<T, Halt>,
 ) -> Result<T, Halt> {
+    let height = size.h as usize;
+    let first = row(0);
+    let last = row(height - 1);
     let corners = [first, last]
         .iter()
         .all(|row| row[3] == 255 && row[row.len() - 1] == 255);
-    // Only scan tall pictures, where two rows cost at most 1/2048 of
-    // a full pass. Keep the four corners for small and very wide pictures.
+    // Keep the four corners for small and very wide pictures.
     let scan_rows = size.h >= 4096
         && u64::from(size.w) * u64::from(size.h) >= 1024 * 1024
         && last.len() <= 256 * 1024;
     if corners
         && (!scan_rows
-            || [first, last]
-                .iter()
-                .all(|row| row.as_chunks::<4>().0.iter().all(|p| p[3] == 255)))
+            || (opaque_row(first)
+                && opaque_row(last)
+                && opaque_inside(height, last.len(), row, stop)?))
     {
         match encode(png::ColorType::Rgb) {
             Err(Halt::NotOpaque) => {}
@@ -431,6 +433,40 @@ pub(crate) fn png_from_edges<T>(
         }
     }
     encode(png::ColorType::Rgba)
+}
+
+fn opaque_row(row: &[u8]) -> bool {
+    // Fold four BGRA pixels at a time without testing each channel separately.
+    const ALPHA: u128 = 0xff00_0000_ff00_0000_ff00_0000_ff00_0000;
+    let (quads, tail) = row.as_chunks::<16>();
+    let bits = quads
+        .iter()
+        .fold(u128::MAX, |a, b| a & u128::from_le_bytes(*b));
+    bits & ALPHA == ALPHA && tail.as_chunks::<4>().0.iter().all(|p| p[3] == 255)
+}
+
+/// Look just above the bottom edge where a late restart costs the most, and
+/// across the height for gaps between monitors. Each part visits at most
+/// 1 MiB, 256 rows and 1/128 of the height, even for a very narrow crop.
+fn opaque_inside<'a>(
+    height: usize,
+    stride: usize,
+    row: impl Fn(usize) -> &'a [u8],
+    stop: Option<&AtomicBool>,
+) -> Result<bool, Halt> {
+    let count = (height / 128).min((1024 * 1024) / stride).min(256);
+    let last = height - 1;
+    let end = last - count;
+    let spaced = (1..end).step_by((end - 1).div_ceil(count));
+    for y in (end..last).rev().chain(spaced) {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return Err(Halt::Nothing);
+        }
+        if !opaque_row(row(y)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Why [`encode_png_with`] gave no PNG.
@@ -1215,14 +1251,27 @@ pub(crate) mod tests {
         let mut last = row.clone();
         let attempts = |h, first: &[u8], last: &[u8]| {
             let count = Cell::new(0);
-            let result = png_from_edges(Size { h, ..size }, first, last, |colour| {
-                count.set(count.get() + 1);
-                match colour {
-                    // Simulate a transparent pixel further inside the picture.
-                    png::ColorType::Rgb => Err(Halt::NotOpaque),
-                    _ => Ok(colour),
-                }
-            });
+            let result = png_from_rows(
+                Size { h, ..size },
+                |y| {
+                    if y == 0 {
+                        first
+                    } else if y + 1 == h as usize {
+                        last
+                    } else {
+                        &row
+                    }
+                },
+                None,
+                |colour| {
+                    count.set(count.get() + 1);
+                    match colour {
+                        // Simulate a transparent pixel further inside the picture.
+                        png::ColorType::Rgb => Err(Halt::NotOpaque),
+                        _ => Ok(colour),
+                    }
+                },
+            );
             assert!(matches!(result, Ok(png::ColorType::Rgba)));
             count.get()
         };
@@ -1231,6 +1280,54 @@ pub(crate) mod tests {
         assert_eq!(attempts(size.h, &row, &last), 1);
         assert_eq!(attempts(size.h, &last, &row), 1);
         assert_eq!(attempts(size.h - 1, &row, &last), 2);
+    }
+
+    #[test]
+    fn narrow_png_alpha_checks_have_a_fixed_row_budget() {
+        let size = Size {
+            w: 1,
+            h: MAX_PNG_DIM,
+        };
+        let row = [255; 4];
+        let checked = Cell::new(0);
+        let result = png_from_rows(
+            size,
+            |y| {
+                assert!(y < size.h as usize);
+                checked.set(checked.get() + 1);
+                &row
+            },
+            None,
+            Ok,
+        );
+        assert!(matches!(result, Ok(png::ColorType::Rgb)));
+        assert!(
+            checked.get() <= 2 + 2 * 256,
+            "visited {} rows",
+            checked.get()
+        );
+    }
+
+    #[test]
+    fn a_superseded_copy_stops_while_checking_for_alpha() {
+        let size = Size { w: 1024, h: 4096 };
+        let row = vec![255; size.w as usize * 4];
+        let checked = Cell::new(0);
+        let stop = AtomicBool::new(false);
+        let result = png_from_rows(
+            size,
+            |_| {
+                checked.set(checked.get() + 1);
+                if checked.get() == 9 {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                &row
+            },
+            Some(&stop),
+            Ok,
+        );
+        assert!(matches!(result, Err(Halt::Nothing)));
+        assert_eq!(checked.get(), 9);
     }
 
     #[test]

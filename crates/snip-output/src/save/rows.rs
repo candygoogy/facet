@@ -195,7 +195,7 @@ impl EditedPicture {
 
     fn png<T>(&self, encode: impl Fn(png::ColorType) -> Result<T, Halt>) -> Result<T, Halt> {
         let size = self.size();
-        crate::encode::png_from_edges(size, self.row(0), self.row(size.h as usize - 1), encode)
+        crate::encode::png_from_rows(size, |y| self.row(y), None, encode)
     }
 }
 
@@ -326,6 +326,41 @@ mod tests {
             let error = png.write(FailAfter(limit)).unwrap_err();
             assert_eq!(error.raw_os_error(), Some(expected));
         }
+    }
+
+    #[test]
+    fn a_late_transparent_pixel_selects_rgba_only_when_visible() {
+        use png::ColorType::{Rgb, Rgba};
+
+        let crop = Rect {
+            left: 3,
+            top: 5,
+            right: 260,
+            bottom: 4102,
+        };
+        let row = Rect {
+            top: crop.bottom - 13,
+            bottom: crop.bottom - 12,
+            ..crop
+        };
+        let mut base = sample(Size { w: 263, h: 4105 }, 57, false);
+        let at = (row.top as usize * base.size.w as usize + crop.left as usize) * 4;
+        // Outside the crop, then in a row of paint.
+        base.bgra[at - 4..at].fill(0);
+        let first = |b: &Bitmap, bands| {
+            let picture = EditedPicture::new(Arc::new(b.clone()), crop, bands).unwrap();
+            picture.png(Ok).ok()
+        };
+        assert_eq!(first(&base, vec![]), Some(Rgb));
+        let mut edit = sample(row.size(), 97, false);
+        edit.bgra[36..40].copy_from_slice(&[11, 0, 0, 127]);
+        assert_eq!(first(&base, vec![(row, edit)]), Some(Rgba));
+
+        // The inverse. An opaque edit covers the only transparent pixel.
+        base.bgra[at + 36..at + 40].fill(0);
+        assert_eq!(first(&base, vec![]), Some(Rgba));
+        let cover = sample(row.size(), 97, false);
+        assert_eq!(first(&base, vec![(row, cover)]), Some(Rgb));
     }
 
     #[test]
