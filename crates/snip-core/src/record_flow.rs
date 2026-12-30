@@ -323,6 +323,9 @@ pub(crate) struct Recorder {
     /// or anything newer: a report, a job of this Core's. What ends a recording is sent
     /// meanwhile too: it reaches the helper after the question.
     asked: bool,
+    /// A previous helper finished a Quit while the startup Report
+    /// was in flight. A live answer then needs one fresh look.
+    quit_before_report: bool,
     /// A helper from before [`VideoRequest::Report`] runs: it may be recording, and cannot
     /// say so. Until it reports or ends, a lock and a quit tell it to stop all the same.
     unsure: bool,
@@ -402,6 +405,7 @@ impl Recorder {
             server: None,
             adopt_wanted: true,
             asked: false,
+            quit_before_report: false,
             unsure: false,
             launching: None,
             ahead: None,
@@ -427,9 +431,10 @@ impl Recorder {
     /// now on. The answer comes as [`VideoEvent::Found`]; with no helper, nothing happens.
     pub(crate) fn ask(&mut self) {
         if let (Some(folder), Some(show)) = (self.temporary.clone(), self.on_quit_clip.take()) {
-            self.quit_scan = Some(offer_after_quit(folder, show));
+            self.quit_scan = Some(QuitScan::new(folder, show));
         }
         if self.core_pipe.is_empty() {
+            self.check_quit_clips();
             return;
         }
         self.asked = true;
@@ -450,6 +455,11 @@ impl Recorder {
         reply: Result<VideoReply, IpcError>,
         server: Option<u32>,
     ) -> Vec<Ending> {
+        // The helper could have left a receipt while we were asking.
+        // Look even for a live or unknown helper and even when a report
+        // has already overtaken this answer.
+        self.check_quit_clips();
+        let overtaken = std::mem::take(&mut self.quit_before_report);
         if !std::mem::take(&mut self.asked) || self.active() {
             if matches!(self.phase, Phase::Live(_)) && server.is_some() {
                 self.server = server;
@@ -477,6 +487,13 @@ impl Recorder {
                     self.settle_note();
                     return shown;
                 }
+                if overtaken {
+                    // The live answer may describe the clip just kept,
+                    // or a newer recording. Do not lose either.
+                    self.unsure = true;
+                    self.ask();
+                    return shown;
+                }
                 info!("record: a recording of an earlier run is under way; taken over");
                 shown = self.on_state(state);
             }
@@ -500,6 +517,12 @@ impl Recorder {
     /// must end it, does.
     pub(crate) fn may_record(&self) -> bool {
         self.active() || self.unsure || self.asked
+    }
+
+    fn check_quit_clips(&self) {
+        if let Some(scan) = &self.quit_scan {
+            scan.look();
+        }
     }
 
     /// A temporary review, Save as or export can outlive the recording and
@@ -964,10 +987,14 @@ impl Recorder {
                     .is_some_and(|d| snip_ipc::clip_path_allowed(path, d))
                 && left_at_quit(path);
             if from_quit {
-                if let Some(scan) = &self.quit_scan {
-                    scan.look();
-                }
-                if !matches!(self.phase, Phase::Live(RecState::Finishing)) {
+                // Only the first answer can need confirmation. While
+                // unsure we are already asking a second time.
+                self.quit_before_report |= self.asked && !self.unsure;
+                self.check_quit_clips();
+                // The helper sends only its latest report. Finished
+                // can replace Finishing while we watch a recording we
+                // took over. Only such a recording can end here.
+                if self.taken.is_some() || !matches!(self.phase, Phase::Live(_)) {
                     return shown;
                 }
             }
@@ -1139,6 +1166,11 @@ impl Recorder {
         self.adopt_wanted = false;
         if self.retry_after_exit(code) {
             return Vec::new();
+        }
+        if self.taken.is_none() && self.active() {
+            // The previous helper may have died after writing its
+            // receipt and before it could report Finished.
+            self.check_quit_clips();
         }
         if !self.active() {
             info!(code, "record: facet-video.exe ended");
@@ -1340,7 +1372,10 @@ impl Recorder {
             self.server = None;
             self.unsure = false;
             return match self.phase {
-                Phase::Live(_) => self.ended_unreported(),
+                Phase::Live(_) => {
+                    self.check_quit_clips();
+                    self.ended_unreported()
+                }
                 _ => Vec::new(),
             };
         };
@@ -1852,20 +1887,18 @@ struct QuitSearch {
     again: bool,
 }
 
-fn offer_after_quit(folder: PathBuf, show: OfferClip) -> QuitScan {
-    let scan = QuitScan {
-        folder,
-        state: Arc::new(std::sync::Mutex::new(QuitSearch {
-            show: Some(show),
-            running: false,
-            again: false,
-        })),
-    };
-    scan.look();
-    scan
-}
-
 impl QuitScan {
+    fn new(folder: PathBuf, show: OfferClip) -> Self {
+        Self {
+            folder,
+            state: Arc::new(std::sync::Mutex::new(QuitSearch {
+                show: Some(show),
+                running: false,
+                again: false,
+            })),
+        }
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, QuitSearch> {
         self.state
             .lock()
@@ -2416,22 +2449,104 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_quit_report_can_replace_finishing_or_beat_the_live_answer() {
+        let (dir, path, _) = quit_fixture("reorder");
+        let mut end = finished(StopReason::User, false, false);
+        let RecState::Finished { path: out, .. } = &mut end else {
+            unreachable!()
+        };
+        *out = path;
+        for state in [
+            RecState::Recording {
+                elapsed_ms: 2200,
+                mic: MicState::Off,
+            },
+            RecState::Paused {
+                elapsed_ms: 9500,
+                mic: MicState::Off,
+            },
+            RecState::Finishing,
+        ] {
+            let answer = || {
+                Ok(VideoReply::State {
+                    state: state.clone(),
+                })
+            };
+            for report_first in [false, true] {
+                let mut r = quiet_recorder();
+                r.core_pipe.clear(); // supply the fresh answer below
+                r.temporary = Some(dir.clone());
+                r.asked = true;
+                if report_first {
+                    assert!(r.on_state(end.clone()).is_empty());
+                }
+                assert!(r.on_found(answer(), None).is_empty());
+                if !report_first {
+                    assert!(r.active());
+                    assert!(r.on_state(end.clone()).is_empty());
+                }
+                assert!(!r.active(), "a stale live state would hold the card");
+                if report_first {
+                    // A fresh answer may confirm another recording.
+                    assert!(r.may_record());
+                    r.asked = true;
+                    assert!(r.on_state(end.clone()).is_empty());
+                    assert!(r.on_found(answer(), None).is_empty());
+                    assert!(r.active());
+                }
+            }
+        }
+        let mut r = quiet_recorder();
+        r.temporary = Some(dir.clone());
+        r.taken = Some(dir.join("newer.mp4"));
+        r.phase = Phase::Live(RecState::Finishing);
+        assert!(r.on_state(end).is_empty());
+        assert!(r.active());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_quit_receipt_is_checked_even_if_the_previous_helper_cannot_answer() {
+        for answer in [
+            Err(IpcError::NoServer),
+            Err(IpcError::Truncated),
+            Ok(VideoReply::State {
+                state: RecState::Idle,
+            }),
+            Ok(VideoReply::State {
+                state: RecState::Finishing,
+            }),
+        ] {
+            let scan = QuitScan::new(PathBuf::new(), Box::new(|_| unreachable!()));
+            // The scan's worker has just read its last entry.
+            scan.state().running = true;
+            let mut r = quiet_recorder();
+            r.core_pipe.clear();
+            r.quit_scan = Some(scan.clone());
+            r.asked = true;
+            assert!(r.on_found(answer, None).is_empty());
+            assert!(std::mem::take(&mut scan.state().again));
+            if r.active() {
+                let _ = r.on_exit(r.serial, 1);
+                assert!(scan.state().again, "the previous helper died during Quit");
+            }
+        }
+    }
+
+    #[test]
     fn a_quit_report_during_the_startup_scan_is_offered_once() {
         let (dir, path, _) = quit_fixture("late");
         let (tx, rx) = mpsc::channel();
         // The worker has just looked at the directory, before the helper
         // put the file there. It has not yet retired from the scan.
-        let scan = QuitScan {
-            folder: dir.clone(),
-            state: Arc::new(std::sync::Mutex::new(QuitSearch {
-                show: Some(Box::new(move |(path, shown)| {
-                    tx.send(path).unwrap();
-                    shown.send(()).unwrap();
-                })),
-                running: true,
-                again: false,
-            })),
-        };
+        let scan = QuitScan::new(
+            dir.clone(),
+            Box::new(move |(path, shown)| {
+                tx.send(path).unwrap();
+                shown.send(()).unwrap();
+            }),
+        );
+        scan.state().running = true;
         let mut r = quiet_recorder();
         r.temporary = Some(dir.clone());
         r.quit_scan = Some(scan.clone());
