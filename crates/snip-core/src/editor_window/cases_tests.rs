@@ -14,7 +14,7 @@ use snip_settings::frame::{Look, Style as FrameChoices};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, mpsc};
 use windows::Win32::UI::WindowsAndMessaging::{
-    SendMessageW, WM_CLOSE, WM_DISPLAYCHANGE, WM_SETTINGCHANGE, WM_THEMECHANGED,
+    SendMessageW, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE, WM_THEMECHANGED,
 };
 
 fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
@@ -810,4 +810,41 @@ fn match_frame_with_spotlight_preview_hue_matches_output() {
         preview_hue, output_hue,
         "editor preview Match hue ({preview_hue:?}) must match exported output hue ({output_hue:?}) when Spotlight is active"
     );
+}
+
+#[test]
+fn a_new_scale_gives_back_the_room_of_the_open_frame_panel() {
+    let e = hidden_editor(solid(200, 120, [100, 150, 200, 255]), None, false);
+    let hwnd = {
+        let mut s = e.state.borrow_mut();
+        s.scale = 100;
+        s.client = Size { w: 1000, h: 600 };
+        s.relayout();
+        s.frame_item(FrameItem::Toggle, Point::default());
+        let panel = s.frame_panel();
+        s.toggle_flyout(FlyoutKind::Frame(panel));
+        s.place_frame_panel();
+        assert!(s.frame_area().right < s.canvas().right);
+        s.hwnd
+    };
+    // A rectangle on no screen: the window keeps its size, so no WM_SIZE lays it out.
+    let place = windows::Win32::Foundation::RECT {
+        left: -1_000_000,
+        top: -1_000_000,
+        right: -999_000,
+        bottom: -999_400,
+    };
+    // SAFETY: sent to our own hidden test window on its thread; `place` outlives the call.
+    unsafe {
+        SendMessageW(
+            hwnd,
+            WM_DPICHANGED,
+            Some(WPARAM(216 | (216 << 16))),
+            Some(LPARAM(&raw const place as isize)),
+        );
+    }
+    let s = e.state.borrow();
+    assert_eq!(s.scale, 225);
+    assert!(s.markup.flyout.is_none());
+    assert_eq!(s.frame_area(), s.canvas());
 }

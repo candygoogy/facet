@@ -6612,6 +6612,8 @@ impl State {
     fn dpi_changed(&mut self) {
         self.pacer.invalidate_display();
         self.relayout();
+        // As in `resized`: the panel closed, and without a new size nothing else gives its room back.
+        self.place_frame_panel();
         self.whole = true;
     }
 
