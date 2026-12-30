@@ -4,8 +4,8 @@
 </h1>
 
 <p align="center">
-  <strong>A free, open source replacement for Windows 11's Snipping Tool.</strong><br>
-  Take screenshots and screen recordings with the keys you already use, without the wait.
+  <strong>Fast screenshots and screen recording for Windows 11.</strong><br>
+  A free, open source alternative to Snipping Tool, with the keys you already use.
 </p>
 
 <p align="center">
@@ -32,15 +32,20 @@
 
 ## Why Facet
 
-What I like about Snipping Tool is that it does what I ask and nothing else. What annoys me is that it is sometimes slow. So I made the same simple tool without the wait, and tried to do a little better where Snipping Tool falls short.
+What I like about Snipping Tool is that it does what I ask and nothing else. What annoys me is that it is sometimes slow. So I made the same simple tool without the wait, and kept going from there.
 
-- **It's fast.** On the test PC, Facet's capture screen was up 8.1 ms after Win+Shift+S. Snipping Tool's took 302 ms ([measurements](#speed)).
-- **You already know it.** The keys and the quick editing are the ones you're used to. You choose which keys Facet takes over, and Snipping Tool stays installed.
+- **It's fast.** On the test PC, the [median time](#speed) from Win+Shift+S to the capture screen was 8.1 ms with Facet 0.8.0 and 302 ms with Snipping Tool.
+- **You already know it.** Drag a box, draw an arrow and press Enter to copy. You choose which [shortcuts](#shortcuts) Facet takes over, and Snipping Tool stays installed.
 - **It catches what's on screen.** The picture freezes at the key press, so open menus, tooltips and notifications stay in the shot.
 - **It finds the edges for you.** Point at a window, a panel or a card on a web page and click to capture just that part.
-- **It starts offline.** Facet asks once if it can check for updates. It never sends your captures. No account, no telemetry ([Privacy](#privacy)).
+- **It helps you show what you mean.** Spotlight one detail or put a frame around the picture. You can also pin it on top of your windows or copy the text in it.
+- **It starts offline.** Facet asks once if it can check for updates. No account, no telemetry ([Privacy](#privacy)).
 
-The interface is in English only. Facet doesn't yet take scrolling screenshots. I left out cloud upload, sharing, online AI services and updates that install themselves.
+<p align="center">
+  <img src="docs/images/spotlight-frame.png" width="800" alt="Facet's editor with a screenshot of a walking website. Spotlight keeps one walk in the list bright and dims the rest. Frame adds a blue-green background around the picture.">
+</p>
+
+The interface is in English only. Facet doesn't yet take scrolling screenshots. I left out cloud uploads, online AI services and updates that install themselves.
 
 ## Install
 
@@ -58,9 +63,7 @@ Search for **Facet** on [Rustyard](https://rustyard.store/apps/facet/) and click
 
 ### First run and settings
 
-On the Welcome page, choose which keys Facet takes over and whether it starts at sign-in. Click **Done**, then press Win+Shift+S.
-
-Facet takes no key and changes no Windows setting until you click **Done** or close the Welcome page, which also saves your choices.
+On the Welcome page, choose which keys Facet takes over and whether it starts at sign-in. Facet saves and applies those choices only when you click **Done** or close the page. Try Win+Shift+S if you chose it.
 
 For **Settings**, open Facet from the Start menu and click the gear at the top right.
 
@@ -68,9 +71,9 @@ For **Settings**, open Facet from the Start menu and click the gear at the top r
 
 When Facet offers an [update](docs/guide.md#updating-facet), choose **Download**. Save pictures you can still open only from a notification. They go away when Facet quits. Choose **Install** when you're ready.
 
-To update offline or finish an interrupted installation, run the installer again. You can get it from the [releases](https://github.com/candygoogy/facet/releases). Your settings stay.
+To update offline, run the [installer](https://github.com/candygoogy/facet/releases). If an installation stops halfway, run the installer again before opening Facet. Your settings stay.
 
-To remove Facet, use **Installed apps** in Windows. Every Windows setting Facet changes goes back to its old value when you switch the feature off or uninstall. The uninstaller asks whether to delete your Facet settings too.
+To remove Facet, use **Installed apps** in Windows. Facet restores the Windows settings it changed when you switch the feature off or uninstall. Uninstalling also removes Facet's taskbar tasks and its entry in **Open with**. The uninstaller asks whether to delete your Facet settings too.
 
 ## Shortcuts
 
@@ -79,23 +82,30 @@ To remove Facet, use **Installed apps** in Windows. Every Windows setting Facet 
 | Win+Shift+S | Opens the capture screen: the frozen screen, with a bar at the top to choose what to capture |
 | PrtScn | The same. A setting makes it take the whole screen at once instead |
 | Win+Shift+R | Opens the capture screen ready to record. During a recording, it stops it |
-| Win+Shift+T | Text extractor: drag over some text to copy it |
+| Win+Shift+T | Opens Text extractor. Drag over text, select the words you want and press Ctrl+C, or turn on automatic copying |
 | Win+Shift+C | Colour picker: click a pixel to copy its colour as HEX or RGB |
-| Alt+PrtScn | Captures the active window at once, with no capture screen (copies, auto-saves if on, with your pointer setting and HDR conversion). Off in Settings leaves it to Windows |
+| Alt+PrtScn | Captures the active window at once, with no capture screen |
 
 On the capture screen, **Enter** or **Ctrl+C** copies the selection, **Ctrl+Shift+C** copies it as a PNG file (paste it into a folder with Ctrl+V), **Ctrl+S** saves it and **Esc** closes the screen. [More capture keys](docs/guide.md#keys-on-the-capture-screen).
 
-You can [change or pause shortcuts](docs/guide.md#shortcuts). Keys pressed over a window that runs as administrator don't reach Facet. The guide shows [how to make Win+Shift+S work there too](docs/guide.md#keys-over-administrator-windows). Facet also has [commands for scripts and launchers](docs/guide.md#command-line).
+You can [change or pause shortcuts](docs/guide.md#shortcuts). Facet also has [commands for scripts and launchers](docs/guide.md#command-line).
+
+When the active window runs as administrator, **Alt+PrtScn** works if you have it enabled. For **Win+Shift+S**, **Win+Shift+R** and **Win+Shift+T** to work there too, turn on **Always use this tool for Win + Shift + S** and [choose Facet in Windows' Default apps](docs/guide.md#keys-over-administrator-windows).
 
 ## Features
 
-- <a id="screenshots" href="docs/guide.md#the-capture-screen"><strong>Screenshots</strong></a>. Capture a rectangle, a window, the full screen or a freeform shape, with the mouse pointer if you want it.
+- <a id="screenshots" href="docs/guide.md#the-capture-screen"><strong>Screenshots</strong></a>. Capture a rectangle, a window, the full screen or a freeform shape, with the mouse pointer if you want it. In Rectangle mode, scroll to select a larger or smaller part of the page, then click when the part you want lights up.
 - <a id="quick-mark-up" href="docs/guide.md#quick-mark-up"><strong>Quick mark-up</strong></a>. Draw on the selection before you copy it. For passwords and other secrets, use a black box. Even a strong blur can leave a trace of large characters.
-- <a id="open-a-picture" href="docs/guide.md#open-a-picture"><strong>Open a picture</strong></a>. Open a file or paste a picture to crop it, hide private details or copy the text in it. Save under a new name to keep the original.
-- <a id="pin-to-screen" href="docs/guide.md#pin-to-screen"><strong>Pin to screen</strong></a>. Keep a capture on top of your other windows, right where you took it.
+- <a id="open-a-picture" href="docs/guide.md#open-a-picture"><strong>Open a picture</strong></a>. Open a file or paste a picture to crop it, hide private details or add a caption. Save under a new name to keep the original.
+- [**Spotlight and Frame**](docs/guide.md#spotlight-and-frame). In the editor, Spotlight dims everything outside the area you choose. Dimmed text can still be read. Frame adds a background around the picture, with adjustable spacing and shadow. If you choose your wallpaper, it becomes part of the picture you share.
+- <a id="pin-to-screen" href="docs/guide.md#pin-to-screen"><strong>Pin to screen</strong></a>. Press Ctrl+T to pin the selection right where you took it. You can move it, zoom in or make it see-through.
 - <a id="text-recognition" href="docs/guide.md#text-recognition"><strong>Text recognition</strong></a>. Copy words, cover email addresses or phone numbers, or read a QR code. Facet reads Latin script, Chinese and Japanese on your PC with [PP-OCRv6](crates/snip-ocr/models/SOURCE.md) by PaddlePaddle. It falls back to Windows for other scripts, very large pictures and text it's unsure about. [How we tested](docs/speed.md#reading-text).
 - <a id="screen-recording" href="docs/guide.md#screen-recording"><strong>Screen recording</strong></a>. Record a rectangle, a window or the full screen with system sound and an optional microphone. Trim the clip to an exact frame or turn up to 30 seconds into a GIF.
 - <a id="made-for-windows-11" href="docs/guide.md#made-for-windows-11"><strong>Made for Windows 11</strong></a>. Facet follows your theme and accent colour. You can use the capture screen with the keyboard and Narrator.
+
+Right-click Facet on the taskbar to take a screenshot, start a recording, pick a colour or open Settings. To open pictures and MP4 clips from File Explorer, turn on **Show Facet in Open with** in Settings > General. It's off by default.
+
+**Share** opens the Windows share window with a copy of your picture or clip. You choose the app that gets it.
 
 Watch the [demos](https://facet.candygoogy.dev/#features) or read the [user guide](docs/guide.md).
 
@@ -133,7 +143,7 @@ Both ran at normal priority on all cores on the same idle PC (AMD Ryzen 7 9800X3
 
 Facet starts offline. Its main window asks once whether to look for new versions. Choose **Allow** or **No thanks**. You can change **Allow Facet to go online** in Settings > About. When it's on, Facet checks GitHub automatically at most once a day, while the main window or Settings is in front and you're not recording. You can also choose **Check for updates**. When the switch is off, that button opens the latest release in your browser.
 
-Facet never sends your captures, recognised text, telemetry or crash reports. It keeps no capture history. A QR code's link opens in your browser only when you click it.
+Facet never uploads your captures or recognised text. It sends no telemetry or crash reports and keeps no capture history. If you use **Share**, the app you choose can send the copy. If you save to a synced folder, your sync service can upload the file. A QR code's link opens in your browser only when you click it.
 
 <details>
 <summary>What Facet keeps on your PC</summary>
@@ -144,7 +154,7 @@ Facet never sends your captures, recognised text, telemetry or crash reports. It
 | `%LOCALAPPDATA%\Facet\journal.toml` | The old value of each Windows setting Facet changed, so it can be put back |
 | `%LOCALAPPDATA%\Facet\logs` | Diagnostic logs for the last five app runs and five video helper runs, plus crash records. Review logs before sharing them |
 | `%LOCALAPPDATA%\Facet\notifications` | The picture a Windows notification shows, deleted when Facet exits |
-| `%LOCALAPPDATA%\Facet\Recordings (temporary)` | Unsaved recordings (when automatic save is off) and temporary PNG files from Copy as PNG file or Ctrl+drag on a pin, which the clipboard or drag holds as files. Each is deleted after a day once no longer on the clipboard |
+| `%LOCALAPPDATA%\Facet\Recordings (temporary)` | Unsaved recordings (when automatic save is off), PNG files from Copy as PNG file or Ctrl+drag on a pin, and copies made for Share. Facet normally removes files over a day old once they're no longer in use or on the clipboard |
 | `%LOCALAPPDATA%\Facet\gif` | The last three GIFs you copied from a clip window, because the clipboard holds them as files |
 | `%LOCALAPPDATA%\Facet\updates` | The last check time, update result and signed checksums. A completed download can stay here when you switch updates off. Uninstall removes these files. |
 | Your Screenshots folder, and `Videos\Screen Recordings` | Screenshots (if auto-save is on) and recordings. Both folders can be changed in Settings |
@@ -156,10 +166,11 @@ Facet never sends your captures, recognised text, telemetry or crash reports. It
 
 All of them are for your user only:
 
-- the switch that gives PrtScn to Snipping Tool;
-- a start-up entry;
-- the handler for Facet's own notifications;
-- the handler for Windows' `ms-screenclip:` links, while "Always use this tool for Win + Shift + S" is on.
+- The switch that gives PrtScn to Snipping Tool.
+- A start-up entry.
+- The handler for Facet's own notifications.
+- The handler for Windows' `ms-screenclip:` links, while "Always use this tool for Win + Shift + S" is on.
+- Tasks on Facet's taskbar menu and an optional entry in **Open with**. Facet doesn't make itself the default for any file type.
 
 </details>
 

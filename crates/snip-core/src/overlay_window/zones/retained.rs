@@ -172,6 +172,18 @@ impl Picker {
 
 #[cfg(test)]
 impl Parts {
+    /// The parts of one window, `tree`, on a monitor at `scale` percent.
+    pub(crate) fn of(tree: ZoneTree, scale: u32) -> Arc<Self> {
+        let bounds = tree.window().rect;
+        Arc::new(Self {
+            windows: vec![Window {
+                bounds,
+                tree: Some(tree),
+            }],
+            monitors: vec![(bounds, scale)],
+        })
+    }
+
     pub(crate) fn sample() -> Arc<Self> {
         let bounds = Rect {
             left: 0,

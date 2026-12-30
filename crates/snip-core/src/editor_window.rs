@@ -130,6 +130,8 @@ mod measure;
 mod narrator;
 #[cfg(test)]
 mod output_tests;
+#[cfg(test)]
+pub(crate) mod readme_stills;
 mod row_copy;
 mod scan_glow;
 mod sharing;

@@ -554,6 +554,39 @@ impl State {
 }
 
 #[cfg(test)]
+impl State {
+    /// Shows the look `choices` with `image` in place of the desktop's own wallpaper,
+    /// through the same request and reply as the worker's.
+    pub(super) fn answer_wallpaper(&mut self, choices: Choices, image: Wallpaper) {
+        let source = self.markup.doc.crop().unwrap_or_else(|| self.full());
+        let ready = display::ReadyWallpaper::new(choices, Arc::new(image), source, self.client);
+        let (send, receive) = mpsc::sync_channel(1);
+        let revision = self.markup.doc.revision();
+        self.active_frame().load = Some(Request {
+            revision,
+            choices,
+            receive,
+        });
+        assert!(send.send(ready).is_ok());
+        self.frame_answers();
+    }
+
+    /// Takes the workers' replies until the frame is drawn in full.
+    pub(super) fn finish_frame(&mut self) {
+        let start = Instant::now();
+        while self
+            .framing
+            .as_ref()
+            .is_some_and(|a| a.sampling.is_some() || a.display.working())
+        {
+            assert!(start.elapsed().as_secs() < 30, "the frame's workers answer");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            self.frame_answers();
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]

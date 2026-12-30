@@ -174,6 +174,11 @@ pub(super) struct Display {
 }
 
 impl Display {
+    #[cfg(test)]
+    pub(super) fn working(&self) -> bool {
+        self.job.is_some()
+    }
+
     fn set_paper(&mut self, new: Paper, fade: bool, now: Instant) {
         let start = match &self.fading {
             Some((from, start)) if fade && from.key == new.key => {
