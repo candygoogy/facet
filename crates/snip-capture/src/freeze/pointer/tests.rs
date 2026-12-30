@@ -241,6 +241,39 @@ fn a_cancelled_pointer_copy_cannot_seed_a_later_clean_read() {
 }
 
 #[test]
+fn a_partial_scan_followed_by_cancelled_drags_keeps_the_other_background() {
+    let _serial = crate::staging::tests::SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let left = rect(-640, 0, 0, 512);
+    let right = rect(0, 0, 640, 512);
+    let mark = rect(-64, 16, -32, 48);
+    let mut f = frozen(&[left, right], &[picture(left, None), picture(right, None)]);
+    include(&mut f, cursor(mark));
+    // Two equal-sized slots, with only the first one holding useful pixels.
+    let old = f.stage_parts(right, true).unwrap();
+    let spare = f.stage_parts(left, false).unwrap();
+    crate::freeze::tests::check_rows(&old[0].1, &picture(right, None));
+    drop(old);
+    drop(spare);
+
+    // The scan takes all of the left display and only part of the right.
+    // Then two paused drags queue a copy each without mapping it.
+    luma(&f, rect(-640, 0, 512, 512));
+    drop(f.stage_parts(rect(10, 10, 20, 20), false).unwrap());
+    drop(f.stage_parts(rect(-512, 0, 0, 512), false).unwrap());
+    // Each subsequent crop is just below the pool threshold. A miss means
+    // another allocation and almost a megabyte copied every time.
+    let corner = rect(-635, 4, -124, 512);
+    for _ in 0..3 {
+        let next = f.stage_parts(corner, true).unwrap();
+        crate::freeze::tests::check_rows(&next[0].1, &picture(corner, None));
+        assert_eq!(next[0].1.cached, Some((5 * 4, 4)));
+    }
+    crate::staging::release_of(&f.device);
+}
+
+#[test]
 fn a_pointer_on_one_display_leaves_the_other_displays_analysis_ready() {
     let _serial = crate::staging::tests::SERIAL
         .lock()

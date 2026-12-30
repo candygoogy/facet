@@ -645,10 +645,11 @@ impl Frozen {
                 continue;
             };
             let area = pointer::area(part, m.bounds);
-            // Among interchangeable spares, leave the last monitor its completed
-            // pixels if both reads would use a large texture anyway.
+            // Only a final screenshot can use two large parts without a later
+            // read of this freeze. Reordering an analysis can evict a useful
+            // background on the next drag. Speculative drags fit in 1 MiB total.
             let last = match &self.monitors[index + 1..] {
-                [next] => next
+                [next] if !clean => next
                     .bounds
                     .intersect(&bounds)
                     .filter(|r| staging::large_bgra(*r))
