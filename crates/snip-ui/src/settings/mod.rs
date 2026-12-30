@@ -232,6 +232,14 @@ struct Writing(gpui::WeakEntity<Model>);
 
 impl gpui::Global for Writing {}
 
+/// Whether a change that could not be saved still waits for Try again. Its model goes with
+/// the window, so closing that gives the change up.
+pub(crate) fn save_waits(cx: &App) -> bool {
+    cx.try_global::<Writing>()
+        .and_then(|w| w.0.upgrade())
+        .is_some_and(|m| m.read(cx).retry.is_some())
+}
+
 /// The settings, Core's state and what the pages show besides.
 pub(crate) struct Model {
     store: SettingsStore,
@@ -488,12 +496,13 @@ impl Model {
                         .await;
                 }
             }
+            let saved = result.is_ok();
             model.update(cx, |m, cx| {
-                let saved = result.is_ok();
                 m.written(result, cx);
                 drop(written);
-                crate::app::write_finished(saved, cx);
             });
+            // Not inside the update: it can end the program, which looks at the model.
+            cx.update(|cx| crate::app::write_finished(saved, cx));
         })
         .detach();
     }
@@ -576,7 +585,7 @@ impl Model {
 
     /// Try again: the changes the failed write held are shown and written again, before any
     /// made since. The bar stays until a write succeeds.
-    fn retry_write(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn retry_write(&mut self, cx: &mut Context<Self>) {
         let Some(mut batch) = self.retry.take() else {
             return;
         };

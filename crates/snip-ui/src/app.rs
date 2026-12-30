@@ -534,6 +534,14 @@ pub(crate) fn quit(cx: &mut App) {
         state.quit_after_writes = true;
         return;
     }
+    // As when the write fails after the request: the window stays with its Try again, and
+    // the next request finds it saved or closed. With no window left nothing holds this up.
+    if !cx.windows().is_empty() && crate::settings::save_waits(cx) {
+        tracing::info!("staying open: a setting could not be saved yet");
+        cx.global_mut::<State>().quit_after_writes = false;
+        return;
+    }
+    let state = cx.global_mut::<State>();
     state.ending = true;
     state.colour_watch_alive = false;
     drop(state.colour_watch.take());
@@ -1324,6 +1332,72 @@ mod tests {
             take_ask(Ask::Uninstall, cx);
         });
         assert!(state(cx).2);
+    }
+
+    /// A save that failed keeps its Try again whether the request to quit came before or
+    /// after the failure. Saving it, or closing the window, lets the program end.
+    #[gpui::test]
+    fn quitting_keeps_a_failed_save_for_its_retry(cx: &mut TestAppContext) {
+        let dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(format!("quit-failed-save-{}", std::process::id()));
+        let path = dir.join("settings.toml");
+        for quit_first in [true, false] {
+            // A folder by the file's name: the write fails.
+            std::fs::create_dir_all(&path).unwrap();
+            let store = SettingsStore::open(Some(path.clone()), Box::new((*test_core()).clone()));
+            cx.update(|cx| {
+                install(
+                    Theme::standard(false, [0; 3]),
+                    test_core(),
+                    STAY,
+                    false,
+                    false,
+                    cx,
+                );
+            });
+            let window = cx.add_window(|_, _| Blank);
+            let model = cx.update(|cx| {
+                let model = cx.new(|_| crate::settings::Model::new(test_core(), store));
+                model.update(cx, |m, cx| m.set(|s| s.general.tray_icon = true, cx));
+                if quit_first {
+                    take_ask(Ask::Uninstall, cx);
+                }
+                model
+            });
+            cx.run_until_parked();
+            for _ in 0..2 {
+                cx.update(|cx| {
+                    assert!(crate::settings::save_waits(cx));
+                    if !quit_first {
+                        take_ask(Ask::Uninstall, cx);
+                    }
+                    assert!(!cx.global::<State>().ending, "quit first: {quit_first}");
+                    assert!(can_launch(cx));
+                });
+            }
+            if quit_first {
+                std::fs::remove_dir(&path).unwrap();
+                cx.update(|cx| {
+                    model.update(cx, |m, cx| m.retry_write(cx));
+                    take_ask(Ask::Uninstall, cx);
+                });
+                cx.run_until_parked();
+                let saved = snip_settings::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+                assert!(saved.general.tray_icon);
+                std::fs::remove_file(&path).unwrap();
+                assert!(state(cx).2);
+                close(cx, window);
+            } else {
+                close(cx, window);
+                cx.update(|cx| take_ask(Ask::Uninstall, cx));
+                assert!(state(cx).2);
+            }
+            drop(model);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[gpui::test]
