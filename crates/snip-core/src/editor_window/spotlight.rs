@@ -139,6 +139,20 @@ impl State {
         )
     }
 
+    /// Spotlight owns the picture while its panel is open, even when the
+    /// requested tool is already selected underneath it.
+    pub(super) fn leave_spot(&mut self) {
+        if self.spotting() {
+            self.spot_cancel();
+            self.markup.close_flyout();
+            self.flyout_focus = None;
+            if self.row_focus == Some(ControlId::Spotlight) {
+                self.row_focus = None;
+            }
+            self.markup.refresh_toolbar();
+        }
+    }
+
     fn spot_panel(&mut self) -> SpotPanel {
         let crop = self.visible();
         self.spot

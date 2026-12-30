@@ -3876,13 +3876,14 @@ impl State {
             EditorKey::Pin => {}
             EditorKey::Undo => self.history(true),
             EditorKey::Redo => self.history(false),
-            EditorKey::Blur => {
-                if let Some(e) = self.markup.choose_blur(&self.layout) {
-                    self.auto.note(e);
-                }
-            }
-            EditorKey::Select => {
-                if let Some(e) = self.markup.choose_select(&self.layout) {
+            EditorKey::Blur | EditorKey::Select => {
+                self.leave_spot();
+                let effect = if k == EditorKey::Blur {
+                    self.markup.choose_blur(&self.layout)
+                } else {
+                    self.markup.choose_select(&self.layout)
+                };
+                if let Some(e) = effect {
                     self.auto.note(e);
                 }
             }

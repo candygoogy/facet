@@ -114,3 +114,49 @@ fn keyboard_placement_does_not_intercept_a_toolbar_undo() {
     assert!(s.spotting());
     assert_eq!(s.markup.doc.revision(), revision);
 }
+
+#[test]
+fn shortcut_reselects_the_tool_under_spotlight() {
+    for key in [EditorKey::Blur, EditorKey::Select] {
+        let e = editor();
+        let mut s = e.state.borrow_mut();
+        s.key(key);
+        s.toggle_spot();
+        s.row_focus = Some(ControlId::Spotlight);
+        s.focus_flyout(None);
+        s.key(key);
+        assert!(s.row_focus.is_none() && s.flyout_focus.is_none());
+        let button = if key == EditorKey::Blur {
+            ControlId::Blur
+        } else {
+            ControlId::Select
+        };
+        assert!(
+            s.markup
+                .shown_toolbar()
+                .unwrap()
+                .controls
+                .iter()
+                .any(|c| c.id == button && c.state == ControlState::Checked)
+        );
+        let to = drag(&mut s);
+        s.left_up(to, Mods::default());
+        assert!(s.markup.doc.spotlight().is_none());
+        assert!(!s.spotting());
+        if key == EditorKey::Blur {
+            assert!(
+                s.markup
+                    .doc
+                    .objects()
+                    .any(|(_, o)| matches!(o, snip_draw::Object::Blur(_)))
+            );
+        }
+        s.toggle_spot();
+        let to = drag(&mut s);
+        assert!(s.dragging_light());
+        s.key(key);
+        s.left_up(to, Mods::default());
+        assert!(!s.pressing && !s.dragging_light() && !s.spotting());
+        assert!(s.markup.doc.spotlight().is_none());
+    }
+}
