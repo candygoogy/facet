@@ -58,6 +58,7 @@ mod error;
 mod footprint;
 mod frame;
 pub mod front;
+mod graphics_ahead;
 pub mod hang;
 mod hidden_window;
 mod instance;
@@ -124,6 +125,7 @@ pub use frame::{
     ClientRect, client_rect, fit_work_area, primary_scale, set_client_rect, show_first_time,
     show_without_activation,
 };
+pub use graphics_ahead::{GraphicsAhead, list_graphics_ahead};
 pub use hidden_window::{
     HiddenWindow, Hides, Shown, foreground_hides, hidden_window_over, hidden_window_over_any,
     hiding_over,
