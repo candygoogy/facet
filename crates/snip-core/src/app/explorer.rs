@@ -115,8 +115,8 @@ impl App {
 
     fn finish_document(&mut self, near: Rect, opened: Opened) {
         let result = self.accepting_shell().and_then(|()| match opened {
-            Opened::Picture(decoded) => finish_cold_open(decoded, |(pixels, source)| {
-                self.open_editor_while(pixels, None, Some(near), source, &|| true)
+            Opened::Picture(decoded) => finish_cold_open(decoded, |(pixels, source, name)| {
+                self.open_editor_while(pixels, None, Some(near), source, name, &|| true)
             }),
             Opened::Problem(line) => Err(line),
         });
@@ -242,6 +242,7 @@ impl App {
         crate::sharing::can_share(last.saving, last.save_failed.is_some())?;
         crate::sharing::picture(
             &self.data_dir,
+            last.saved.as_deref().and_then(crate::sharing::leaf),
             super::SaveInput::Ready(last.bitmap.clone()),
             wake,
         )
@@ -295,7 +296,9 @@ mod tests {
         let mut image = snip_geometry::Bitmap::new(snip_geometry::Size { w: 2, h: 2 });
         image.bgra.fill(255);
         fs::write(&png, snip_output::encode_png(&image))?;
-        assert!(matches!(prepare(&png), Opened::Picture(Ok((b, _))) if *b == image));
+        assert!(
+            matches!(prepare(&png), Opened::Picture(Ok((b, _, name))) if *b == image && name.as_deref()==Some("Città 画像.PNG"))
+        );
         fs::write(&png, b"broken")?;
         assert!(matches!(prepare(&png), Opened::Picture(Err(_))));
         fs::remove_file(&png)?;

@@ -155,6 +155,7 @@ impl State {
         self.shareable()?;
         self.end_press();
         let source = self.share_source().ok_or(share::FAILED)?;
+        let name = self.transfer_name();
         let revision = self.markup.doc.revision();
         let answers = self.answers.clone();
         let owner = self.hwnd.0 as isize;
@@ -167,6 +168,7 @@ impl State {
             let woke = receiver.woke.take();
             let job = crate::sharing::picture_with(
                 data,
+                name,
                 move |cancelled| {
                     if let Some((entered, gate)) = gate {
                         entered.send(()).ok()?;
@@ -193,7 +195,8 @@ impl State {
             )?;
             return Ok((revision, job));
         }
-        let job = crate::sharing::picture_with(data, bitmap, wake, share::Prepared::from_snapshot)?;
+        let job =
+            crate::sharing::picture_with(data, name, bitmap, wake, share::Prepared::from_snapshot)?;
         Ok((revision, job))
     }
 }
@@ -403,6 +406,7 @@ mod tests {
         assert!(received.try_recv().is_err());
         let decode =
             |path: &Path| snip_output::encode::decode_png(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(copy.path().file_name(), saved.file_name());
         let got = decode(copy.path());
         assert_eq!(got, decode(&saved));
         assert_eq!(got.size, Size { w: 144, h: 104 });

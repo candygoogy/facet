@@ -403,7 +403,11 @@ mod tests {
             .join("../../target/tmp")
             .join(format!("share-lease-{}", std::process::id()));
         for sent in [false, true] {
-            let copy = Snapshot::picture(&dir, b"\x89PNG\r\n\x1a\n\0\0\0\0IEND\xaeB\x60\x82")?;
+            let copy = Snapshot::picture(
+                &dir,
+                "Test.png",
+                b"\x89PNG\r\n\x1a\n\0\0\0\0IEND\xaeB\x60\x82",
+            )?;
             let path = copy.path().to_owned();
             let lease = Mutex::new(Some(copy));
             if sent {

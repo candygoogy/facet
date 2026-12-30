@@ -16,7 +16,7 @@ use crate::app::{AppHandle, CountedWork};
 use crate::editor_window::EditorSource;
 
 /// A copied file has the same source as Open. Only raw clipboard pixels are a paste.
-pub(crate) type OpenedPicture = (Arc<Bitmap>, EditorSource);
+pub(crate) type OpenedPicture = (Arc<Bitmap>, EditorSource, Option<Arc<str>>);
 
 /// Maximum time Core spends opening a picture for an IPC caller before giving up, leaving a
 /// 1 s margin inside Home's and the CLI's 30 s pipe timeout so nothing opens after the caller
@@ -86,7 +86,11 @@ fn read_picture_file_unlocked(path: &Path) -> Result<OpenedPicture, OpenFailure>
                 ms = started.elapsed().as_secs_f64() * 1000.0,
                 "open: picture decoded"
             );
-            Ok((Arc::new(bitmap), EditorSource::Artwork))
+            Ok((
+                Arc::new(bitmap),
+                EditorSource::Artwork,
+                crate::sharing::leaf(path),
+            ))
         }
         Err(err) => {
             warn!(
@@ -118,7 +122,7 @@ pub(crate) fn read_clipboard_picture_unlocked(
                 ms = started.elapsed().as_secs_f64() * 1000.0,
                 "open: clipboard picture decoded"
             );
-            Ok((Arc::new(bitmap), EditorSource::Paste))
+            Ok((Arc::new(bitmap), EditorSource::Paste, None))
         }
         Ok(Pasted::File(path))
             if !is_unc_path(&path) && snip_output::supported_extension(&path) =>
@@ -174,13 +178,13 @@ where
         deadline,
         still_waiting,
         decode,
-        move |(bitmap, source), remaining, check| match app.call_within(
+        move |(bitmap, source, name), remaining, check| match app.call_within(
             move |a| {
                 if !check() {
                     return Err(None);
                 }
                 let bitmap = bitmap.upgrade().ok_or(None)?;
-                a.open_picture_while((bitmap, source), &*check)
+                a.open_picture_while((bitmap, source, name), &*check)
                     .map_err(|e| check().then_some(e))
             },
             remaining,
@@ -218,7 +222,7 @@ fn serve_open_inner<W, D, O>(
 where
     W: Fn() -> bool + Send + Sync + 'static,
     D: FnOnce() -> Result<OpenedPicture, OpenFailure>,
-    O: FnOnce((Weak<Bitmap>, EditorSource), Duration, Arc<W>) -> Reply,
+    O: FnOnce((Weak<Bitmap>, EditorSource, Option<Arc<str>>), Duration, Arc<W>) -> Reply,
 {
     if !still_waiting() {
         return Reply::Refused {
@@ -230,7 +234,7 @@ where
             reason: CLOSING.to_owned(),
         };
     };
-    let (bitmap, source) = match decode() {
+    let (bitmap, source, name) = match decode() {
         Ok(bitmap) => bitmap,
         Err(error) => return Reply::OpenFailed { error },
     };
@@ -242,7 +246,11 @@ where
     }
     // Keep the pixels on the waiting thread. A timed-out UI call can stay queued
     // indefinitely, but call_within waits for any call that actually starts.
-    open_editor((Arc::downgrade(&bitmap), source), remaining, still_waiting)
+    open_editor(
+        (Arc::downgrade(&bitmap), source, name),
+        remaining,
+        still_waiting,
+    )
 }
 
 /// Formats `n` with commas (e.g. `30,000`).
@@ -320,7 +328,7 @@ mod tests {
     #[test]
     fn cold_open_reports_a_failed_editor_and_preserves_read_errors() {
         let picture = Arc::new(Bitmap::new(snip_geometry::Size { w: 1, h: 1 }));
-        let failed = finish_cold_open(Ok((picture, EditorSource::Artwork)), |_| {
+        let failed = finish_cold_open(Ok((picture, EditorSource::Artwork, None)), |_| {
             Err(snip_win::WinError::new("editor unavailable", 1))
         });
         assert_eq!(
@@ -400,6 +408,7 @@ mod tests {
                 Ok((
                     Arc::new(Bitmap::new(snip_geometry::Size { w: 1, h: 1 })),
                     EditorSource::Artwork,
+                    None,
                 ))
             },
             move |_, _, _| {
@@ -433,6 +442,7 @@ mod tests {
                 Ok((
                     Arc::new(Bitmap::new(snip_geometry::Size { w: 1, h: 1 })),
                     EditorSource::Artwork,
+                    None,
                 ))
             },
             move |_, _, _| {
@@ -459,8 +469,8 @@ mod tests {
             &Mutex::new(()),
             Instant::now() + OPEN_BUDGET,
             Arc::new(|| true),
-            || Ok((picture, EditorSource::Artwork)),
-            |(pending, _), _, _| {
+            || Ok((picture, EditorSource::Artwork, None)),
+            |(pending, _, _), _, _| {
                 assert!(Weak::ptr_eq(&pending, &pixels));
                 assert!(pending.upgrade().is_some(), "still waiting for the UI");
                 queued = Some(pending);

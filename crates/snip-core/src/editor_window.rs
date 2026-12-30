@@ -844,6 +844,8 @@ struct State {
     image: Option<Image>,
     picture: Arc<Bitmap>,
     file: Option<PathBuf>,
+    /// Name only, from an imported file or pin. Never a replacement target.
+    imported_name: Option<Arc<str>>,
     /// Whether `file` was written with Frame on.
     file_framed: bool,
     source: EditorSource,
@@ -1323,6 +1325,14 @@ impl Editor {
         self.state.borrow_mut().start_crop();
     }
 
+    pub(crate) fn set_imported_name(&self, name: Option<Arc<str>>) {
+        self.state.borrow_mut().imported_name = name;
+    }
+
+    pub(crate) fn transfer_name(&self) -> Option<Arc<str>> {
+        self.state.try_borrow().ok()?.transfer_name()
+    }
+
     pub(crate) fn set_png_copies(&self, copies: Rc<crate::app::PngCopies>) {
         self.state.borrow_mut().png_copies = Some(copies);
     }
@@ -1639,6 +1649,7 @@ impl Editor {
             picture,
             file,
             file_framed: false,
+            imported_name: None,
             source: options.source,
             capture: None,
             markup,
@@ -5326,6 +5337,13 @@ impl State {
         pending
     }
 
+    fn transfer_name(&self) -> Option<Arc<str>> {
+        match &self.file {
+            Some(path) => crate::sharing::leaf(path),
+            None => self.imported_name.clone(),
+        }
+    }
+
     /// Both manual commands commit the same flattened crop. Cancel a pending
     /// automatic copy before taking the ticket, even if flattening takes time.
     fn copy_by_hand(&mut self, as_file: bool) {
@@ -5352,7 +5370,9 @@ impl State {
             if let Some(input) = self.copy_input(pending) {
                 self.auto.copied_by_hand();
                 if let Some(copies) = &self.png_copies {
-                    copies.request(ticket, self.copy_reply(Some(ticket)))(input);
+                    copies.request(self.transfer_name(), ticket, self.copy_reply(Some(ticket)))(
+                        input,
+                    );
                     return;
                 }
             }

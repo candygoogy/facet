@@ -1476,6 +1476,7 @@ fn sign_out_consent_for_a_stalled_save_ends_on_a_new_edit() {
             (
                 Arc::new(filled(32, 24, [2, 20, 30, 255])),
                 EditorSource::Paste,
+                None,
             ),
             &|| true,
         )

@@ -3,10 +3,10 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
@@ -26,6 +26,72 @@ pub mod identity;
 enum Root {
     Drive(u8),
     Share,
+}
+
+fn plain_name(name: &str) -> bool {
+    if name.ends_with([' ', '.']) || name.chars().any(|c| c < ' ' || r#"<>:"/\|?*"#.contains(c)) {
+        return false;
+    }
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    if matches!(
+        base.as_str(),
+        "CON" | "NUL" | "PRN" | "AUX" | "CONIN$" | "CONOUT$"
+    ) || base
+        .strip_prefix("COM")
+        .or_else(|| base.strip_prefix("LPT"))
+        .is_some_and(|s| matches!(s, "¹" | "²" | "³") || matches!(s.as_bytes(), [b'1'..=b'9']))
+    {
+        return false;
+    }
+    !name.is_empty()
+}
+
+/// Keep a single file name, never a path. Allow for the numbered copy and
+/// a terminating NUL for recipients that still use a MAX_PATH buffer.
+fn transfer_name(folder: &Path, name: &str, extension: &str) -> Option<String> {
+    if !plain_name(name) {
+        return None;
+    }
+    let file = Path::new(name);
+    let ext = file
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| e.eq_ignore_ascii_case(extension))
+        .unwrap_or(extension);
+    let stem = file.file_stem()?.to_str()?;
+    let room = 259usize.saturating_sub(folder.as_os_str().encode_wide().count() + 1);
+    // Long-form directories can already exceed MAX_PATH. The volume's
+    // component limit still applies, even to a verbatim path.
+    let suffix = " (128).".len() + ext.len();
+    let mut left = if room < suffix + 2 {
+        255
+    } else {
+        room.min(255)
+    } - suffix;
+    let end = stem
+        .char_indices()
+        .find_map(|(i, c)| {
+            if c.len_utf16() > left {
+                return Some(i);
+            }
+            left -= c.len_utf16();
+            None
+        })
+        .unwrap_or(stem.len());
+    let stem = &stem[..end];
+    let leaf = format!("{stem}.{ext}");
+    (!stem.is_empty() && plain_name(&leaf)).then_some(leaf)
+}
+
+/// A source's base name for PNG file copies, drags and Share. Invalid
+/// names use the caller's ordinary timestamped screenshot name instead.
+pub fn picture_name(folder: &Path, name: &str) -> Option<String> {
+    transfer_name(folder, name, "png")
 }
 
 fn document_root(path: &Path) -> Option<Root> {
@@ -62,19 +128,7 @@ fn document_root(path: &Path) -> Option<Root> {
             return None;
         };
         let name = name.to_str()?;
-        if name.ends_with([' ', '.']) || name.chars().any(|c| c < ' ' || r#"<>:"/\|?*"#.contains(c))
-        {
-            return None;
-        }
-        let base = name.split('.').next()?.trim_end().to_ascii_uppercase();
-        if matches!(
-            base.as_str(),
-            "CON" | "NUL" | "PRN" | "AUX" | "CONIN$" | "CONOUT$"
-        ) || base
-            .strip_prefix("COM")
-            .or_else(|| base.strip_prefix("LPT"))
-            .is_some_and(|s| matches!(s, "¹" | "²" | "³") || matches!(s.as_bytes(), [b'1'..=b'9']))
-        {
+        if !plain_name(name) {
             return None;
         }
     }
@@ -204,11 +258,11 @@ pub struct Snapshot {
 
 impl Snapshot {
     /// A new PNG. The caller supplies only the flattened save result.
-    pub fn picture(folder: &Path, png: &[u8]) -> io::Result<Self> {
+    pub fn picture(folder: &Path, name: &str, png: &[u8]) -> io::Result<Self> {
         if !png.starts_with(b"\x89PNG\r\n\x1a\n") || !png.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82") {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Self::write(folder, "Screenshot", "png", |out| out.write_all(png))
+        Self::write(folder, name, "png", |out| out.write_all(png))
     }
 
     /// Take a stable copy after successful finalisation. Holding the source
@@ -225,7 +279,11 @@ impl Snapshot {
         if cancelled() {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        Self::write(folder, "Recording", "mp4", |out| {
+        let name = source
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        Self::write(folder, name, "mp4", |out| {
             let mut buffer = vec![0; 256 * 1024];
             let mut left = size;
             while left != 0 {
@@ -243,23 +301,25 @@ impl Snapshot {
 
     fn write(
         folder: &Path,
-        stem: &str,
+        name: &str,
         extension: &str,
         write: impl FnOnce(&mut File) -> io::Result<()>,
     ) -> io::Result<Self> {
         use windows::Win32::Storage::FileSystem::{
             DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
         };
-        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let name = transfer_name(folder, name, extension).ok_or(io::ErrorKind::InvalidInput)?;
+        let (stem, ext) = name.rsplit_once('.').ok_or(io::ErrorKind::InvalidInput)?;
         std::fs::create_dir_all(folder)?;
-        for _ in 0..128 {
-            let number = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = folder.join(format!(
-                "{stem} {}-{number}.{extension}",
-                std::process::id()
-            ));
+        for number in 1..=128 {
+            let path = if number == 1 {
+                folder.join(&name)
+            } else {
+                folder.join(format!("{stem} ({number}).{ext}"))
+            };
             let output = OpenOptions::new()
                 .create_new(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
                 .write(true)
                 .access_mode(FILE_GENERIC_WRITE.0 | DELETE.0)
                 .security_qos_flags(SECURITY_ANONYMOUS.0)
@@ -267,7 +327,13 @@ impl Snapshot {
                 .open(&path);
             let mut out = match output {
                 Ok(file) => file,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e)
+                    if e.kind() == io::ErrorKind::AlreadyExists
+                        || (e.kind() == io::ErrorKind::PermissionDenied
+                            && path.symlink_metadata().is_ok()) =>
+                {
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
             // An attributes-only handle can coexist with the exclusive writer.
@@ -347,6 +413,80 @@ impl Drop for Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfer_names_are_single_components_with_room_for_a_number() {
+        let folder = Path::new(r"D:\Temporary recordings");
+        for bad in [
+            "",
+            ".",
+            "..",
+            "aux.jpg",
+            "COM¹.png",
+            "nul .foo.jpg",
+            "c:foo",
+            r"dir\out.png",
+            "../bad",
+            "out.png:stream",
+            "a?",
+            "a\0b",
+            "b.",
+        ] {
+            assert_eq!(picture_name(folder, bad), None);
+        }
+        assert_eq!(
+            picture_name(folder, "A.v2.PNG").as_deref(),
+            Some("A.v2.PNG")
+        );
+        assert_eq!(
+            picture_name(folder, "A..v2..png").as_deref(),
+            Some("A..v2..png")
+        );
+        for n in 1..=270 {
+            let stem = "🍎a".repeat(n);
+            let name = picture_name(folder, &format!("{stem}.jpeg")).unwrap();
+            let kept = name.strip_suffix(".png").unwrap();
+            assert!(stem.starts_with(kept));
+            assert!(
+                folder
+                    .join(format!("{kept} (128).png"))
+                    .as_os_str()
+                    .encode_wide()
+                    .count()
+                    < 260
+            );
+            assert_eq!(picture_name(folder, &name), Some(name));
+        }
+    }
+
+    #[test]
+    fn simultaneous_png_shares_skip_existing_files_and_folders() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("share-pair-{}", std::process::id()));
+        let name = "Screenshot 2026-12-30 191500.png";
+        let occupied = dir.join("Screenshot 2026-12-30 191500 (2).png");
+        std::fs::create_dir_all(&occupied)?;
+        File::create_new(dir.join(name))?.write_all(b"mine")?;
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\0IEND\xaeB\x60\x82";
+        let pair = std::thread::scope(|s| {
+            let one = s.spawn(|| Snapshot::picture(&dir, name, png));
+            let two = Snapshot::picture(&dir, name, png);
+            [one.join().unwrap().unwrap(), two.unwrap()]
+        });
+        let mut paths = pair.each_ref().map(|copy| copy.path());
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                dir.join("Screenshot 2026-12-30 191500 (3).png"),
+                dir.join("Screenshot 2026-12-30 191500 (4).png")
+            ]
+        );
+        drop(pair);
+        assert_eq!(std::fs::read(dir.join(name))?, b"mine");
+        std::fs::remove_file(dir.join(name))?;
+        std::fs::remove_dir(occupied)?;
+        std::fs::remove_dir(dir)
+    }
 
     #[test]
     fn cancelled_share_never_removes_a_replacement() -> io::Result<()> {
@@ -455,6 +595,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir)?.count(), 1);
         let copy = Snapshot::clip(&dir, &source, &|| false)?;
         let first = copy.path().to_owned();
+        assert_eq!(first.file_name().unwrap(), "测试 1 (2).mp4");
         assert_eq!(std::fs::read(&first)?, std::fs::read(&source)?);
         assert!(File::options().write(true).open(&first).is_err());
         drop(copy);

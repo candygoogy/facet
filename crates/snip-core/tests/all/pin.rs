@@ -637,6 +637,7 @@ fn a_closed_pin_comes_back_no_larger_than_its_monitor() {
     // Closed at 200 %, from the desktop's origin.
     let view = rect(0, 0, 8000, 4);
     let closed = snip_core::ClosedPin {
+        transfer_name: None,
         capture: None,
         png,
         opened_picture: false,

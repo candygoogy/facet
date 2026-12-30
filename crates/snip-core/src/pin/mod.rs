@@ -199,6 +199,8 @@ pub struct ClosedPin {
     pub png: Arc<Vec<u8>>,
     /// The picture came from a file or the clipboard, so its alpha is part of the artwork.
     pub opened_picture: bool,
+    /// File name to suggest on transfer, without the original directory.
+    pub transfer_name: Option<Arc<str>>,
     /// Its view on the virtual desktop as it closed: the whole picture at its zoom, its
     /// window unless it was zoomed in past its monitor.
     pub rect: Rect,
@@ -216,6 +218,7 @@ struct Pin {
     capture: Option<u64>,
     window: PinWindow,
     opened_picture: bool,
+    transfer_name: Option<Arc<str>>,
     /// The picture as a PNG, for copying, saving or opening it in the editor; it comes a
     /// little after the pin, from a worker thread ([`PinManager::set_png`]).
     png: PinPng,
@@ -604,6 +607,7 @@ impl PinManager {
             capture: None,
             window,
             opened_picture: false,
+            transfer_name: None,
             png: PinPng::default(),
             thumb: None,
         });
@@ -1243,6 +1247,7 @@ impl PinManager {
             p.capture = closed.capture;
             p.thumb = closed.thumb;
             p.opened_picture = closed.opened_picture;
+            p.transfer_name = closed.transfer_name;
             window::keep_on_screen(p.window.hwnd, &p.window.state);
         }
         self.show_all();
@@ -1267,6 +1272,31 @@ impl PinManager {
     pub(crate) fn set_opened_picture(&mut self, id: PinId, opened: bool) {
         if let Some(pin) = self.find_mut(id) {
             pin.opened_picture = opened;
+        }
+    }
+
+    pub(crate) fn transfer_name(&self, id: PinId) -> Option<Arc<str>> {
+        self.find(id)?.transfer_name.clone()
+    }
+
+    pub(crate) fn set_transfer_name(&mut self, id: PinId, name: Option<Arc<str>>) {
+        if let Some(pin) = self.find_mut(id) {
+            pin.transfer_name = name;
+        }
+    }
+
+    pub(crate) fn saved_name(&mut self, capture: u64, path: &std::path::Path) {
+        for pin in &mut self.pins {
+            if pin.capture == Some(capture) {
+                pin.transfer_name = crate::sharing::leaf(path);
+            }
+        }
+        if let Some(pin) = self
+            .closed
+            .as_mut()
+            .filter(|pin| pin.capture == Some(capture))
+        {
+            pin.transfer_name = crate::sharing::leaf(path);
         }
     }
 
@@ -1538,6 +1568,7 @@ impl PinManager {
                             capture: pin.capture,
                             png,
                             opened_picture: pin.opened_picture,
+                            transfer_name: pin.transfer_name,
                             rect: s.placed.get().view,
                             zoom: s.zoom.get(),
                             opacity: s.opacity.get(),

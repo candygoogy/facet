@@ -22,6 +22,16 @@ fn editor() -> Editor {
 }
 
 #[test]
+fn transfer_names_follow_save_as_without_making_the_import_a_target() {
+    let e = editor();
+    e.set_imported_name(Some(Arc::from("旅.jpg")));
+    assert_eq!(e.transfer_name().as_deref(), Some("旅.jpg"));
+    assert!(e.state.borrow().file.is_none());
+    e.state.borrow_mut().file = Some("folder/saved.png".into());
+    assert_eq!(e.transfer_name().as_deref(), Some("saved.png"));
+}
+
+#[test]
 fn frame_button_adds_then_opens_and_closes_without_changing_the_picture() {
     let e = editor();
     let mut s = e.state.borrow_mut();
