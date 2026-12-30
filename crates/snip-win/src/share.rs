@@ -305,6 +305,14 @@ impl Job {
         })
     }
 
+    /// A fresh click may replace a preparation or an abandoned picker,
+    /// until DataRequested takes the package for a receiver.
+    pub fn can_restart(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_none_or(|s| lock(&s.pending).is_some())
+    }
+
     /// A target accepted the data, Windows cancelled, or the package was released.
     pub fn finished(&self) -> bool {
         self.finished

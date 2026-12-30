@@ -7,7 +7,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_CONTEXTMENU, WM_KEYDOWN,
 };
 
-fn anchor(layout: &PreviewLayout) -> Option<Point> {
+pub(super) fn anchor(layout: &PreviewLayout) -> Option<Point> {
     let share = layout
         .buttons
         .iter()
@@ -26,10 +26,15 @@ fn pause(shared: &Shared) -> Option<(HWND, Point)> {
     let mut inner = shared.inner.try_borrow_mut().ok()?;
     // Until the last frame of the blend the action would refer to the
     // incoming capture while the old one is still visible.
-    if inner.replacing.is_some() || shared.stay_timer.suspended.get() {
+    if inner.replacing.is_some()
+        || inner.broken
+        || (shared.stay_timer.suspended.get()
+            && !shared.share.borrow().as_ref().is_some_and(Job::can_restart))
+    {
         return None;
     }
     let button = anchor(&inner.layout)?;
+    shared.share.take();
     shared.stay_timer.suspended.set(true);
     shared.stay_timer.cancel(hwnd);
     hide_tip(&mut inner, hwnd, &shared.tip_timer);
@@ -127,7 +132,7 @@ fn popup(hwnd: HWND, at: Point) -> windows::core::Result<bool> {
 pub(super) fn handle(shared: &Shared, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_RETURN, VK_SPACE};
     match msg {
-        WM_CONTEXTMENU if !shared.stay_timer.suspended.get() => {
+        WM_CONTEXTMENU => {
             let Some((_, button)) = pause(shared) else {
                 return false;
             };

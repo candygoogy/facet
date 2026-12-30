@@ -3391,7 +3391,7 @@ impl State {
 
     fn share(&mut self) {
         use snip_win::share::{Clip, FAILED, Job, PREPARING, Prepared};
-        if self.sharing.is_some() || self.polling_share {
+        if self.polling_share || self.sharing.as_ref().is_some_and(|job| !job.can_restart()) {
             return;
         }
         if !self.share_ready() {
@@ -3405,6 +3405,7 @@ impl State {
         let folder = snip_ipc::temporary_recordings_folder(&data);
         let path = self.path.clone();
         let guard = self.external.clone();
+        self.sharing = None;
         let worker = TempWorker::new();
         match Job::start(self.wake.clone(), move |cancelled| {
             let _worker = worker;

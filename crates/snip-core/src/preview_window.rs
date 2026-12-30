@@ -1354,7 +1354,10 @@ fn handle(
         }
         WM_LBUTTONDOWN => {
             hide_tip(&mut inner, hwnd, &shared.tip_timer);
-            inner.pressed = inner.layout.hit(client_point(lp));
+            inner.pressed = inner
+                .layout
+                .hit(client_point(lp))
+                .filter(|action| *action != PreviewAction::Share || inner.replacing.is_none());
             inner.stale = true;
             sync_looks(&mut inner);
             (handled, None)
@@ -1527,6 +1530,18 @@ fn confirm_visible(
     }
 }
 
+fn advance_blend(inner: &mut Inner, now: Instant) {
+    // The old card's content cross-fades out once the new picture is made, so it does not
+    // arrive after the fade; repainted at each frame and once at the end.
+    let picture_ready = inner.coming.is_none() && inner.arrived.is_none();
+    if let Some(r) = inner.replacing.as_mut() {
+        if picture_ready && r.since.is_none() {
+            r.since = Some(now);
+        }
+        inner.stale |= r.since.is_some();
+    }
+}
+
 /// One frame. Losing the renderer must not count as dismissing a failed save.
 fn tick(
     inner: &mut Inner,
@@ -1536,20 +1551,7 @@ fn tick(
 ) -> Option<FrameEnd> {
     let now = Instant::now();
     take_picture(inner, renderer);
-    // The old card's content cross-fades out once the new picture is made, so it does not
-    // arrive after the fade; repainted at each frame and once at the end.
-    let picture_ready = inner.coming.is_none() && inner.arrived.is_none();
-    if let Some(r) = inner.replacing.as_mut() {
-        if picture_ready && r.since.is_none() {
-            r.since = Some(now);
-        }
-        if let Some(since) = r.since {
-            inner.stale = true;
-            if now.saturating_duration_since(since) >= PREVIEW_BLEND {
-                inner.replacing = None;
-            }
-        }
-    }
+    advance_blend(inner, now);
     // The picture fades in: painted at each frame, and once more at its end.
     if let Some(since) = inner.picture_since {
         inner.stale = true;
@@ -1595,8 +1597,19 @@ fn tick(
             .as_mut()
             .and_then(Host::target_mut)
             .is_none_or(|t| t.frame_waitable().is_none() || t.frame_ready());
-        if should_paint_frame(ready, &mut inner.deferred) && paint(inner).is_err() {
-            return Some(FrameEnd::PaintFailed);
+        if should_paint_frame(ready, &mut inner.deferred) {
+            if paint(inner).is_err() {
+                return Some(FrameEnd::PaintFailed);
+            }
+            // A paced target can defer the last frame past the blend duration.
+            if inner
+                .replacing
+                .as_ref()
+                .and_then(|r| r.since)
+                .is_some_and(|since| now.saturating_duration_since(since) >= PREVIEW_BLEND)
+            {
+                inner.replacing = None;
+            }
         }
     }
     // With effects off, the entrance still needs its first visible present.
@@ -1980,14 +1993,16 @@ mod tests {
         }
     }
 
+    const SHARE_RECT: Rect = Rect {
+        left: 0,
+        top: 0,
+        right: 360,
+        bottom: 340,
+    };
+
     #[test]
-    fn windows_review_share_waits_for_the_picture_and_ignores_repeat_presses() {
-        let rect = Rect {
-            left: 0,
-            top: 0,
-            right: 360,
-            bottom: 340,
-        };
+    fn windows_review_share_waits_for_the_replacement_to_paint() {
+        let rect = SHARE_RECT;
         let hwnd = HWND::default();
         let (shared, got) = card_state(true, rect, hwnd, None);
         shared.inner.borrow_mut().hover = Some(PreviewAction::Share);
@@ -2003,73 +2018,78 @@ mod tests {
                 since,
             });
             clicked(&shared, PreviewAction::Share);
-            sharing::handle(
-                &shared,
-                hwnd,
-                windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN,
-                WPARAM(usize::from(
-                    windows::Win32::UI::Input::KeyboardAndMouse::VK_SPACE.0,
-                )),
-                LPARAM(0),
-            );
+            assert!(share_key(&shared));
             assert!(got.borrow().is_empty());
             assert!(!shared.stay_timer.suspended.get());
         }
-        shared.inner.borrow_mut().replacing = None;
+        let button = sharing::anchor(&shared.inner.borrow().layout).unwrap();
+        let point = LPARAM(((button.y - 1) << 16 | (button.x + 1)) as isize);
+        handle(&shared, hwnd, WM_LBUTTONDOWN, WPARAM(0), point);
+        {
+            let mut inner = shared.inner.borrow_mut();
+            advance_blend(&mut inner, Instant::now() + PREVIEW_BLEND);
+            assert!(!should_paint_frame(false, &mut inner.deferred));
+            assert!(inner.replacing.is_some());
+            inner.replacing = None;
+        }
+        assert_eq!(
+            handle(&shared, hwnd, WM_LBUTTONUP, WPARAM(0), point).1,
+            None
+        );
         clicked(&shared, PreviewAction::Share);
         clicked(&shared, PreviewAction::Share);
         assert_eq!(*got.borrow(), [PreviewAction::Share]);
         shared.hwnd.take();
     }
 
+    fn share_key(shared: &Shared) -> bool {
+        use windows::Win32::UI::{
+            Input::KeyboardAndMouse::VK_SPACE, WindowsAndMessaging::WM_KEYDOWN,
+        };
+        sharing::handle(
+            shared,
+            HWND::default(),
+            WM_KEYDOWN,
+            WPARAM(VK_SPACE.0.into()),
+            LPARAM(0),
+        )
+    }
+
     #[test]
     fn share_keeps_the_card_and_resumes_after_failure_without_a_window() {
-        use windows::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
         for animate in [false, true] {
-            let rect = Rect {
-                left: 0,
-                top: 0,
-                right: 360,
-                bottom: 340,
-            };
-            let hwnd = HWND::default();
-            let (shared, got) = card_state(animate, rect, hwnd, None);
-            {
-                let mut state = shared.inner.borrow_mut();
-                state.hover = Some(PreviewAction::Share);
-            }
+            let (shared, got) = card_state(animate, SHARE_RECT, HWND::default(), None);
+            shared.inner.borrow_mut().hover = Some(PreviewAction::Share);
             clicked(&shared, PreviewAction::Share);
             assert!(shared.stay_timer.suspended.get());
             assert!(!shared.done.get());
             assert_eq!(shared.inner.borrow().phase, Phase::Shown);
             let card = Preview::of(Rc::clone(&shared));
             // Hover suppresses the timer. Neither branch uses a real HWND.
-            let (done, ready) = std::sync::mpsc::channel();
-            let job = snip_win::share::Job::start(
-                std::sync::Arc::new(move || {
-                    let _ = done.send(());
-                }),
-                |_| {
-                    Err(WinError::new(
-                        "share stand-in",
-                        windows::Win32::Foundation::E_FAIL.0,
-                    ))
-                },
-            )
+            let (release, stalled) = mpsc::channel::<()>();
+            let failed = || WinError::new("share stand-in", windows::Win32::Foundation::E_FAIL.0);
+            let job = snip_win::share::Job::start(std::sync::Arc::new(|| {}), move |_| {
+                let _ = stalled.recv_timeout(Duration::from_secs(5));
+                Err(failed())
+            })
             .unwrap();
             card.set_share(Some(job));
+            clicked(&shared, PreviewAction::Share);
+            drop(release);
+            assert!(shared.share.borrow().is_none());
+            let (done, ready) = mpsc::channel();
+            let wake = std::sync::Arc::new(move || {
+                let _ = done.send(());
+            });
+            card.set_share(Some(
+                snip_win::share::Job::start(wake, move |_| Err(failed())).unwrap(),
+            ));
             ready.recv_timeout(Duration::from_secs(5)).unwrap();
             assert!(card.poll_share().is_err());
             assert!(shared.share.borrow().is_none());
             assert!(!shared.stay_timer.suspended.get());
-            assert!(sharing::handle(
-                &shared,
-                hwnd,
-                windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN,
-                WPARAM(usize::from(VK_SPACE.0)),
-                LPARAM(0)
-            ));
-            assert_eq!(*got.borrow(), [PreviewAction::Share, PreviewAction::Share]);
+            assert!(share_key(&shared));
+            assert_eq!(*got.borrow(), [PreviewAction::Share; 3]);
             assert!(!shared.done.get());
             shared.hwnd.take();
         }
