@@ -49,7 +49,7 @@ use snip_geometry::{
 };
 use snip_ocr::Done;
 use snip_output::save::Replacement;
-use snip_output::{ClipError, ClipTicket, Kind, SaveOutcome};
+use snip_output::{ClipTicket, Kind, SaveOutcome};
 use snip_render::window::transient::{primary_work_area, work_area_for};
 use snip_render::window::{
     frame_client_size, frame_outer_for, frame_scale, mica_or_solid, register_frame_class,
@@ -535,7 +535,7 @@ struct SharedOutput {
     building: row_copy::Building,
 }
 
-/// An immutable snapshot of the edit at the time of a save or file copy.
+/// An immutable snapshot of the edit at the time of a save or copy.
 #[derive(Clone)]
 pub(crate) enum SaveInput {
     Ready(Arc<Bitmap>),
@@ -1147,10 +1147,9 @@ struct Scan {
     chip_press: Option<ControlId>,
 }
 
-/// Hands a flattened picture, its copy asked for at the ticket, to the clipboard's thread,
-/// `done` called there once it is on the clipboard or could not be put there;
-/// `snip_output::copy_image_timed`, which tests replace.
-type CopyImage = fn(Arc<Bitmap>, ClipTicket, Box<dyn FnOnce(Result<(), ClipError>) + Send>);
+/// Hands the requested snapshot and its original ticket to the clipboard owner.
+/// Tests replace [`copy_image_now`] to check the handoff without a clipboard.
+type CopyImage = fn(SaveInput, ClipTicket, crate::app::CopyDone);
 
 /// The canvas under an open flyout, painted off-screen once, for the flyout's acrylic.
 struct FlyoutScene {
@@ -5042,8 +5041,8 @@ impl State {
             .submit(picture, move |pixels| copy(pixels, ticket, done));
     }
 
-    /// The clipboard image needs contiguous pixels. A file copy can read the
-    /// individual rows on its encoder thread instead.
+    /// Choose which pixels the owner can read directly and which crops
+    /// to assemble first so a tiny cutout need not keep its source.
     fn clipboard_picture(
         &mut self,
         pending: Option<(u64, Flattening)>,
@@ -5336,7 +5335,7 @@ impl State {
     /// Deliver this edit with the ticket from when it was made. An automatic
     /// reply releases the next copy without showing a manual confirmation.
     fn send_auto_copy(&self, b: Arc<Bitmap>) {
-        (self.copy_image)(b, self.auto_ticket, self.copy_reply(None));
+        (self.copy_image)(SaveInput::Ready(b), self.auto_ticket, self.copy_reply(None));
     }
 
     fn copy_reply(&self, manual: Option<ClipTicket>) -> crate::app::CopyDone {
@@ -8279,13 +8278,12 @@ fn cached_system_cursor(shape: PCWSTR) -> Option<HCURSOR> {
     unsafe { LoadCursorW(None, shape) }.ok()
 }
 
-/// [`snip_output::copy_image_timed`].
-fn copy_image_now(
-    b: Arc<Bitmap>,
-    ticket: ClipTicket,
-    done: Box<dyn FnOnce(Result<(), ClipError>) + Send>,
-) {
-    snip_output::copy_image_timed(b, ticket, |result, _| done(result));
+fn copy_image_now(input: SaveInput, ticket: ClipTicket, done: crate::app::CopyDone) {
+    let reply = |result, _| done(result);
+    match input {
+        SaveInput::Ready(pixels) => snip_output::copy_image_timed(pixels, ticket, reply),
+        SaveInput::Rows(rows) => snip_output::copy_rows_timed(rows, ticket, reply),
+    };
 }
 
 /// What to repaint round a crop rectangle that moves from `a` to `b` (window pixels), its
@@ -9528,11 +9526,7 @@ mod tests {
         true
     }
 
-    fn record_image(
-        _: Arc<Bitmap>,
-        _: ClipTicket,
-        _: Box<dyn FnOnce(Result<(), ClipError>) + Send>,
-    ) {
+    fn record_image(_: SaveInput, _: ClipTicket, _: crate::app::CopyDone) {
         IMAGES.with(|n| n.set(n.get() + 1));
     }
 
@@ -9555,8 +9549,15 @@ mod tests {
         static PICTURES: RefCell<Vec<Arc<Bitmap>>> = const { RefCell::new(Vec::new()) };
     }
 
-    fn keep_image(b: Arc<Bitmap>, _: ClipTicket, _: Box<dyn FnOnce(Result<(), ClipError>) + Send>) {
-        PICTURES.with(|p| p.borrow_mut().push(b));
+    fn copy_pixels(input: SaveInput) -> Arc<Bitmap> {
+        match input {
+            SaveInput::Ready(b) => b,
+            SaveInput::Rows(rows) => Arc::new(rows.bitmap().unwrap()),
+        }
+    }
+
+    fn keep_image(input: SaveInput, _: ClipTicket, _: crate::app::CopyDone) {
+        PICTURES.with(|p| p.borrow_mut().push(copy_pixels(input)));
     }
 
     fn pictures() -> Vec<Arc<Bitmap>> {
@@ -9794,38 +9795,45 @@ mod tests {
 
     #[test]
     fn a_large_automatic_crop_is_assembled_off_the_window_thread() {
-        static SENT: Mutex<Option<(Arc<Bitmap>, ClipTicket, std::thread::ThreadId)>> =
+        static SENT: Mutex<Option<(SaveInput, ClipTicket, std::thread::ThreadId)>> =
             Mutex::new(None);
-        let e = editor_with_text(pattern(800, 600));
-        let mut s = e.state.borrow_mut();
-        s.copy_image = |b, ticket, done| {
-            let previous = SENT
-                .lock()
-                .unwrap()
-                .replace((b, ticket, std::thread::current().id()));
-            assert!(previous.is_none());
-            done(Ok(()));
-        };
-        s.auto_copy = true;
-        s.copy_hold = AUTO_COPY_HOLD;
-        assert!(s.markup.doc.set_crop(Some(rect(11, 13, 781, 582))));
-        s.auto.note(Effect::Changed);
-        s.after_message();
-        let ticket = s.auto_ticket;
-        assert!(s.copy_due);
-        s.fire_held_copy(true);
-        s.row_copies.finish();
-        let (actual, issued, worker) = SENT.lock().unwrap().take().unwrap();
-        assert_ne!(worker, std::thread::current().id());
-        assert_eq!(ticket, issued);
-        assert_eq!(actual, s.flattened().unwrap());
-        assert!(s.read_answers(true));
-        assert_eq!(s.auto, AutoCopy::default());
+        for (w, h) in [(800, 600), (1600, 1200)] {
+            let e = editor_with_text(pattern(w, h));
+            let mut s = e.state.borrow_mut();
+            s.copy_image = |b, ticket, done| {
+                let previous =
+                    SENT.lock()
+                        .unwrap()
+                        .replace((b, ticket, std::thread::current().id()));
+                assert!(previous.is_none());
+                done(Ok(()));
+            };
+            s.auto_copy = true;
+            s.copy_hold = AUTO_COPY_HOLD;
+            assert!(s.markup.doc.set_crop(Some(rect(11, 13, 781, 582))));
+            s.auto.note(Effect::Changed);
+            s.after_message();
+            let ticket = s.auto_ticket;
+            assert!(s.copy_due);
+            s.fire_held_copy(true);
+            s.row_copies.finish();
+            let (actual, issued, worker) = SENT.lock().unwrap().take().unwrap();
+            assert_eq!(ticket, issued);
+            if w == 800 {
+                assert!(matches!(actual, SaveInput::Rows(_)));
+            } else {
+                assert!(matches!(actual, SaveInput::Ready(_)));
+                assert_ne!(worker, std::thread::current().id());
+            }
+            assert_eq!(copy_pixels(actual), s.flattened().unwrap());
+            assert!(s.read_answers(true));
+            assert_eq!(s.auto, AutoCopy::default());
+        }
     }
 
     #[test]
     fn a_background_save_keeps_its_rows_through_the_automatic_hold() {
-        static SENT: Mutex<Option<(Arc<Bitmap>, ClipTicket)>> = Mutex::new(None);
+        static SENT: Mutex<Option<(SaveInput, ClipTicket)>> = Mutex::new(None);
         let dir = std::env::temp_dir().join(format!("snip-held-rows-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("held.png");
@@ -9857,15 +9865,23 @@ mod tests {
         s.image = None;
         s.fire_held_copy(true);
         s.row_copies.finish();
-        assert_eq!(SENT.lock().unwrap().take().unwrap(), (expected, ticket));
+        let (input, issued) = SENT.lock().unwrap().take().unwrap();
+        assert_eq!(issued, ticket);
+        assert!(matches!(input, SaveInput::Rows(_)));
+        assert_eq!(copy_pixels(input), expected);
         assert!(s.read_answers(true));
         assert_eq!(s.auto, AutoCopy::default());
     }
 
     #[test]
     fn large_manual_copies_share_the_clicked_crop_without_assembling_it_here() {
-        for marked in [false, true] {
-            let e = editor_with_text(pattern(800, 600));
+        for (w, h, marked) in [
+            (800, 600, false),
+            (800, 600, true),
+            (1600, 1200, false),
+            (1600, 1200, true),
+        ] {
+            let e = editor_with_text(pattern(w, h));
             let mut s = e.state.borrow_mut();
             assert!(s.markup.doc.set_crop(Some(rect(11, 13, 781, 582))));
             if marked {
@@ -9874,7 +9890,11 @@ mod tests {
             let expected = s.flattened().unwrap();
             let first = s.clipboard_picture(None).unwrap();
             let second = s.clipboard_picture(None).unwrap();
-            assert!(matches!(first, row_copy::Source::Pending(_)));
+            if w == 800 {
+                assert!(matches!(first, row_copy::Source::Direct(_)));
+            } else {
+                assert!(matches!(first, row_copy::Source::Pending(_)));
+            }
             assert!(s.shared_output.building.ready().is_none());
 
             // A later edit cannot change either request.
@@ -9889,9 +9909,15 @@ mod tests {
             s.row_copies.finish();
             let (a, worker) = receive.try_recv().unwrap();
             let (b, _) = receive.try_recv().unwrap();
-            assert_ne!(worker, std::thread::current().id());
-            assert!(Arc::ptr_eq(&a, &b));
-            assert_eq!(a, expected);
+            match (&a, &b) {
+                (SaveInput::Rows(a), SaveInput::Rows(b)) => assert!(Arc::ptr_eq(a, b)),
+                (SaveInput::Ready(a), SaveInput::Ready(b)) => {
+                    assert_ne!(worker, std::thread::current().id());
+                    assert!(Arc::ptr_eq(a, b));
+                }
+                _ => panic!("the same requests used different pictures"),
+            }
+            assert_eq!(copy_pixels(a), expected);
         }
     }
 

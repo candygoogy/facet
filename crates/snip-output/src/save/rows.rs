@@ -1,6 +1,7 @@
 //! Encoding the rows of an edited picture without making another whole picture.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use snip_geometry::{Bitmap, Rect, Size};
 use snip_settings::ImageFormat;
@@ -113,21 +114,55 @@ impl EditedPicture {
         Bitmap { size, bgra }
     }
 
+    fn can_encode_rows(&self) -> bool {
+        crate::png_parallel::parallel_size(self.size())
+            && crate::encode::valid_png_geometry(self.base.size, self.base.bgra.len())
+    }
+
+    /// The delayed clipboard PNG can borrow these rows too. For a small
+    /// cutout, keep just the cutout alive instead of the whole original.
+    pub fn can_copy_rows(&self) -> bool {
+        let size = self.size();
+        let pixels = size.w as usize * size.h as usize;
+        self.can_encode_rows() && pixels >= (self.base.bgra.len() / 4).div_ceil(2)
+    }
+
     /// Copy as PNG with the same filtering and cancellation as
     /// [`crate::encode::encode_png_fast`], reading a large crop in place.
     pub fn encode_png_fast(&self, stop: impl Fn() -> bool) -> Option<Vec<u8>> {
-        if !crate::png_parallel::parallel_size(self.size())
-            || !crate::encode::valid_png_geometry(self.base.size, self.base.bgra.len())
-        {
-            return if stop() {
-                None
-            } else {
-                crate::encode::encode_png_fast(&self.bitmap()?, stop)
+        self.png_for_copy(stop, None)
+    }
+
+    pub(crate) fn encode_png_fast_atomic(&self, stop: &AtomicBool) -> Option<Vec<u8>> {
+        self.png_for_copy(|| stop.load(Ordering::Relaxed), Some(stop))
+    }
+
+    fn png_for_copy(&self, stop: impl Fn() -> bool, flag: Option<&AtomicBool>) -> Option<Vec<u8>> {
+        if !self.can_encode_rows() {
+            if stop() {
+                return None;
+            }
+            let pixels = self.bitmap()?;
+            return match flag {
+                Some(cancel) => crate::encode::encode_png_fast_atomic(&pixels, cancel),
+                None => crate::encode::encode_png_fast(&pixels, stop),
             };
         }
-        self.png(|colour| {
-            crate::png_parallel::encode_with_rows(&self.base, true, colour, &stop, None, Some(self))
-        })
+        crate::encode::png_from_rows(
+            self.size(),
+            |y| self.row(y),
+            flag,
+            |colour| {
+                crate::png_parallel::encode_with_rows(
+                    &self.base,
+                    true,
+                    colour,
+                    &stop,
+                    flag,
+                    Some(self),
+                )
+            },
+        )
         .ok()
     }
 
@@ -346,6 +381,27 @@ mod tests {
                     .unwrap();
             let error = png.write(FailAfter(limit)).unwrap_err();
             assert_eq!(error.raw_os_error(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn retain_a_large_source_only_when_the_copy_uses_most_of_it() {
+        let base = Arc::new(sample(Size { w: 1024, h: 1024 }, 69, true));
+        for (w, h, borrow) in [
+            (511, 1024, false),
+            (512, 1024, true),
+            (1024, 1024, true),
+            (1024, 63, false),
+            (7, 9, false),
+        ] {
+            let crop = Rect {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
+            let rows = EditedPicture::new(Arc::clone(&base), crop, vec![]).unwrap();
+            assert_eq!(rows.can_copy_rows(), borrow);
         }
     }
 
