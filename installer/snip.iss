@@ -195,19 +195,68 @@ begin
   end;
 end;
 
-procedure DiscardStage(const Work: String);
+{ Only .old files can bring a previous copy back. They stay until the six files that
+  every release has are live, so Core alone never proves a finished repair. A folder
+  without them holds only incoming copies: each Setup carries its own and reads none back. }
+function Disposable(const Dir, Work: String): Boolean;
+var
+  I: Integer;
+  Shared: TArrayOfString;
+begin
+  Result := True;
+  for I := 0 to GetArrayLength(Payload) - 1 do
+    if FileAttributes(Work + Payload[I] + '.old') <> $FFFFFFFF then Result := False;
+  if Result then Exit;
+  Result := True;
+  Shared := ['facet.exe', 'facet-ui.exe', 'facet-video.exe', 'THIRD-PARTY.txt', 'LICENSE-MIT', 'LICENSE-APACHE'];
+  for I := 0 to GetArrayLength(Shared) - 1 do
+    if not FileExists(Dir + Shared[I]) then Result := False;
+end;
+
+{ False when one of Setup's own names is still there. Unknown files stay and don't count. }
+function EmptyStage(const Work: String): Boolean;
 var
   I: Integer;
   Saved: String;
 begin
+  Result := True;
   for I := 0 to GetArrayLength(Payload) - 1 do
   begin
     Saved := Work + Payload[I];
     DeleteFile(Saved + '.new');
     DeleteFile(Saved + '.old');
     RemoveDir(Saved + '.absent');
+    if (FileAttributes(Saved + '.new') <> $FFFFFFFF) or (FileAttributes(Saved + '.old') <> $FFFFFFFF)
+      or (FileAttributes(Saved + '.absent') <> $FFFFFFFF) then Result := False;
   end;
-  RemoveDir(RemoveBackslashUnlessRoot(Work));
+end;
+
+{ Removes each stage that is no longer needed, or every one after an uninstall.
+  True when there was a numbered one. Without Core they all stay. }
+function SweepStages(const Dir: String; Removed: Boolean): Boolean;
+var
+  I: Integer;
+  Numbered: Boolean;
+  Work: String;
+  Entry: TFindRec;
+begin
+  Result := False;
+  if not FindFirst(Dir + StageFolder + '*', Entry) then Exit;
+  repeat
+    I := StrToIntDef(Copy(Entry.Name, Length(SavedPrefix) + 1, Length(Entry.Name)), 0);
+    Numbered := (I > 0) and (Entry.Name = SavedPrefix + IntToStr(I));
+    if (Numbered or (Entry.Name = StageFolder)) and ((Entry.Attributes and $410) = $10) then
+    begin
+      Result := Result or Numbered;
+      Work := AddBackslash(Dir + Entry.Name);
+      if Removed or (FileExists(Dir + Payload[0]) and Disposable(Dir, Work)) then
+      begin
+        EmptyStage(Work);
+        RemoveDir(Dir + Entry.Name);
+      end;
+    end;
+  until not FindNext(Entry);
+  FindClose(Entry);
 end;
 
 function RecoverPayload(): Boolean;
@@ -217,7 +266,6 @@ var
   I: Integer;
   Recorded: Boolean;
   Guard: THandle;
-  Entry: TFindRec;
 begin
   Result := False;
   NeedsRepair := False;
@@ -254,7 +302,10 @@ begin
         Saved := Work + Payload[I];
         { A working layout always had Core, even before the updater shipped. }
         Recorded := Present(Saved + '.old') or ((I <> 0) and DirExists(Saved + '.absent'));
-        if Recorded and Present(Dest) then
+        { Someone put this file back by hand. Keep both. A whole new set replaces them. }
+        if Recorded and Present(Dest) and Present(Saved + '.new') then
+          NeedsRepair := True
+        else if Recorded and Present(Dest) then
         begin
           Guard := GuardFile(Dest);
           MovePayload(Dest, Saved + '.new');
@@ -274,22 +325,12 @@ begin
     end;
     Result := True;
     if NeedsRepair then Exit;
-    { A repair can stop between moving the previous stage and creating a new one.
-      Core is published last: once it is live, no saved stage is needed. }
-    if FindFirst(Dir + SavedPrefix + '*', Entry) then
-    begin
-      repeat
-        I := StrToIntDef(Copy(Entry.Name, Length(SavedPrefix) + 1, Length(Entry.Name)), 0);
-        if (I > 0) and (Entry.Name = SavedPrefix + IntToStr(I)) and ((Entry.Attributes and $410) = $10) then
-          if not FileExists(Dir + Payload[0]) then NeedsRepair := True
-          else DiscardStage(AddBackslash(Dir + Entry.Name));
-      until not FindNext(Entry);
-      FindClose(Entry);
-    end;
-    if Attr <> $FFFFFFFF then DiscardStage(Work);
+    { A repair can stop between moving the previous stage and creating a new one. }
+    if SweepStages(Dir, False) and not FileExists(Dir + Payload[0]) then NeedsRepair := True;
   except
     if Guard <> 0 then CloseHandle(Guard);
     Log(GetExceptionMessage());
+    if RecoveryMessage = RepairMessage then RecoveryMessage := GetExceptionMessage() + #13#10#13#10 + RepairMessage;
   end;
 end;
 
@@ -324,7 +365,7 @@ end;
 
 procedure ReplacePayload();
 var
-  Dir, Work, Temp, Staged: String;
+  Dir, Work, Temp, Staged, Failure: String;
   I: Integer;
   Free, Total, Size: Int64;
   Existing: Boolean;
@@ -337,14 +378,15 @@ begin
     if Present(Dir + Payload[I]) then Existing := True;
   if not Existing then Exit;
   Work := AddBackslash(Dir + StageFolder);
-  { Keep the previous stage until the replacement is live. }
-  if DirExists(Dir + StageFolder) then
+  { Keep originals until the replacement is live. Reuse a folder without any, in place:
+    failed repairs can't fill the disk, and without Core it still asks for a repair. }
+  if DirExists(Dir + StageFolder) and (not Disposable(Dir, Work) or not EmptyStage(Work)) then
   begin
     I := 1;
     while FileAttributes(Dir + SavedPrefix + IntToStr(I)) <> $FFFFFFFF do I := I + 1;
     MovePayload(Dir + StageFolder, Dir + SavedPrefix + IntToStr(I));
   end;
-  if not CreateDir(Dir + StageFolder) then
+  if not DirExists(Dir + StageFolder) and not CreateDir(Dir + StageFolder) then
     RaiseException('Setup could not prepare the Facet update folder.');
   try
     { Reserve space for the whole new set by writing it beside the old one.
@@ -381,14 +423,20 @@ begin
     end;
     for I := GetArrayLength(Payload) - 1 downto 0 do
       MovePayload(Work + Payload[I] + '.new', Dir + Payload[I]);
-  finally
-    if not RecoverPayload() or NeedsRepair then
-    begin
-      RestartOnFailure := False;
-      RaiseException(RecoveryMessage);
-    end;
-    if DirExists(Dir + StageFolder) then Log('Facet update cleanup deferred.');
+  except
+    Failure := GetExceptionMessage();
+    if Failure = '' then Failure := 'Setup could not replace Facet.';
+    Log(Failure);
   end;
+  if not RecoverPayload() or NeedsRepair then
+  begin
+    RestartOnFailure := False;
+    if (Failure <> '') and (RecoveryMessage = RepairMessage) then
+      RecoveryMessage := Failure + #13#10#13#10 + RepairMessage;
+    RaiseException(RecoveryMessage);
+  end;
+  if Failure <> '' then RaiseException(Failure);
+  if DirExists(Dir + StageFolder) then Log('Facet update cleanup deferred.');
 end;
 
 { True when Setup or the uninstaller was started with "Run as administrator" (or from an
@@ -1123,6 +1171,7 @@ begin
           the already present payload. Remove only those exact names. }
         for I := 0 to GetArrayLength(Payload) - 1 do
           DeleteFile(ExpandConstant('{app}\') + Payload[I]);
+        SweepStages(ExpandConstant('{app}\'), True);
         RemoveDir(ExpandConstant('{app}'));
         { At every uninstall, also with the settings kept. }
         DeleteTemporaryFiles(ExpandConstant('{localappdata}\Facet'));
