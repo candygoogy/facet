@@ -402,10 +402,17 @@ fn prepare_filters(
     // Kept from an earlier frame per blur when that blur and everything before it is as it
     // was. Redactions also affect earlier filters through the source mask.
     let mut results = blur_results(p, list, &shown, backing);
-    // Both direct reads and cached block means can reach beyond the output.
+    // A selection covering the backing can feed a single blur directly
+    // when the entire sampling margin is inside the picture.
+    let full_selection = matches!((list.crop, backing, shown.as_slice()),
+        (Some(clip), Some(b), [s]) if objects.len() == 1
+            && matches!(objects[0].object, Object::Blur(blur) if blur.look == BlurLook::Blur)
+            && !b.image.is_tiled()
+            && placed(b) == clip
+            && clip.intersect(&s.input) == Some(s.input));
     // With exclusions, build the input from the visible source first.
     if results.iter().any(|r| r.bitmap.is_none())
-        && list.crop.is_none()
+        && (list.crop.is_none() || full_selection)
         && list.boxes().next().is_none()
     {
         // Fast path: any missing blur over plain backing with no prior object (or earlier
@@ -456,7 +463,8 @@ fn prepare_filters(
             }
         } else if let Some(b) = backing {
             let mut backing_img: Option<ID2D1Image> = None;
-            let plain = Some(Averaged::plain(&b.image.bitmap, b.origin));
+            // Keep the selection's existing grid. Cached means round differently.
+            let plain = (!full_selection).then(|| Averaged::plain(&b.image.bitmap, b.origin));
             for (j, s) in shown.iter().enumerate() {
                 if results[j].bitmap.is_some() {
                     continue;
@@ -1417,6 +1425,56 @@ mod tests {
             look,
             strength: 5,
         })
+    }
+
+    #[test]
+    fn only_a_full_selection_without_exclusions_can_skip_the_blur_underlay() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let size = Size { w: 1536, h: 896 };
+        let image = r.image(&patterned_bitmap(size.w, size.h)).unwrap();
+        let backing = Backing {
+            image: &image,
+            origin: Point { x: 27, y: 30 },
+        };
+        let full = placed(&backing);
+        let mut doc = Document::new(size);
+        doc.add(blur_obj(400., 420., 1040., 680., BlurLook::Blur));
+        let paint = |doc: &Document, clip| {
+            let mut target = r.offscreen(size).unwrap();
+            let mut p = target.begin().unwrap();
+            p.clear([0; 4]);
+            paint_document_list(
+                &mut p,
+                Some(&backing),
+                &paint_list(doc, None, None).within(clip),
+                ViewTransform::IDENTITY,
+                None,
+                [0; 4],
+                false,
+                1.,
+            );
+            p.finish().unwrap();
+            (target.res.scratch.created(), target.read_back().unwrap())
+        };
+        let (direct, first) = paint(&doc, full);
+        let (masked, second) = paint(
+            &doc,
+            Rect {
+                left: full.left + 1,
+                ..full
+            },
+        );
+        assert!(first.bgra == second.bgra);
+        assert_eq!(direct + 1, masked);
+        doc.add(Object::Redaction(snip_draw::Redaction {
+            rect: RectF {
+                left: 390.,
+                top: 420.,
+                right: 400.,
+                bottom: 680.,
+            },
+        }));
+        assert_eq!(paint(&doc, full).0, masked);
     }
 
     #[test]
