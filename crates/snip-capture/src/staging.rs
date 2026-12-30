@@ -21,13 +21,20 @@ use std::cell::Cell;
 use std::num::NonZeroU64;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BOX, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
 /// A small part uses a kept texture only if the pixels are already there.
 /// Otherwise its own texture is quick to make and should not hold a large one up.
 const KEEP_MIN: usize = 1 << 20;
+
+/// Whether a BGRA read borrows a spare even without a match.
+pub(crate) fn large_bgra(part: snip_geometry::Rect) -> bool {
+    u64::from(part.width()) * u64::from(part.height()) >= (KEEP_MIN / 4) as u64
+}
 
 /// How many textures of one device stay kept at most: one per monitor of a two-monitor read, and the edge
 /// read's.
@@ -36,6 +43,28 @@ const KEPT: usize = 3;
 /// Identity of one monitor in one freeze. Only assigned for a whole, immutable picture.
 /// A texture address would also identify the next freeze if its destination is reused.
 pub(crate) type Frame = OnceLock<NonZeroU64>;
+
+/// How this read relates to a completed analysis of one frozen monitor.
+pub(crate) enum Read<'a> {
+    Independent,
+    Background(&'a Frame),
+    WithPointer(NonZeroU64, D3D11_BOX),
+}
+
+impl<'a> Read<'a> {
+    pub(crate) fn exact(&self) -> Option<&'a Frame> {
+        match self {
+            Self::Background(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) enum Transfer {
+    Ready,
+    Pointer(D3D11_BOX),
+    Copy,
+}
 
 /// What a kept texture fits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -100,15 +129,17 @@ static KEPT_TEXTURES: Mutex<Cache> = Mutex::new(Cache {
 });
 
 /// Prefer a completed read of this frame, otherwise take the smallest texture that fits.
-/// Only `whole` reads can establish a match for a later selection. The last result says
-/// whether the contents matched, so the caller can skip the copy. A small miss
-/// leaves the cache alone and uses a one-off texture.
+/// Only `whole` reads can establish a match for a later selection. A small miss
+/// leaves the cache alone and uses a one-off texture. A visible pointer never
+/// changes the choice of texture, only how much of it needs overwriting.
 pub(crate) fn take(
     mut need: Shape,
-    frame: Option<&Frame>,
+    read: Read<'_>,
     whole: bool,
     bytes: usize,
-) -> Option<(Shape, Option<ID3D11Texture2D>, bool)> {
+    last: Option<&Frame>,
+) -> Option<(Shape, Option<ID3D11Texture2D>, Transfer)> {
+    let frame = read.exact();
     let large = bytes >= KEEP_MIN;
     if !large {
         // Most small reads have no earlier edge read. Avoid the cache lock then.
@@ -124,20 +155,38 @@ pub(crate) fn take(
         id.get().copied()
     });
     need.frame = if whole { wanted } else { None };
+    // Break only a tie between two interchangeable textures. Both have to pass
+    // `holds` below. Taking a different shape can force a later allocation.
+    let reserved = match cache.kept.as_slice() {
+        [a, b] if large && (a.0.w, a.0.h) == (b.0.w, b.0.h) => last.and_then(Frame::get).copied(),
+        _ => None,
+    };
     if let Some(at) = cache
         .kept
         .iter()
         .enumerate()
         .filter(|(_, k)| k.0.holds(&need) && (large || k.0.frame == wanted))
-        .min_by_key(|(_, k)| (wanted.is_none() || k.0.frame != wanted, k.0.area()))
+        .min_by_key(|(_, k)| {
+            (
+                wanted.is_none() || k.0.frame != wanted,
+                k.0.area(),
+                reserved.is_some() && k.0.frame == reserved,
+            )
+        })
         .map(|(i, _)| i)
     {
         let Kept(mut shape, texture) = cache.kept.swap_remove(at);
-        let same = wanted.is_some() && shape.frame == wanted;
-        if !same {
-            shape.frame = need.frame;
-        }
-        return Some((shape, Some(texture), same));
+        let transfer = if wanted.is_some() && shape.frame == wanted {
+            Transfer::Ready
+        } else {
+            // Forget the old identity before any write, even if the read is cancelled.
+            let previous = std::mem::replace(&mut shape.frame, need.frame);
+            match read {
+                Read::WithPointer(id, area) if previous == Some(id) => Transfer::Pointer(area),
+                _ => Transfer::Copy,
+            }
+        };
+        return Some((shape, Some(texture), transfer));
     }
     if !large {
         return None;
@@ -149,7 +198,7 @@ pub(crate) fn take(
         need.generation = cache.next;
         cache.devices.push((need.device, need.generation));
     }
-    Some((need, None, false))
+    Some((need, None, Transfer::Copy))
 }
 
 /// Lets go of the kept textures of `device`, which each hold it, as its owner goes.
@@ -253,14 +302,6 @@ impl Lease {
             // Cancelling a speculative read that queued no copy leaves the
             // previous read's completed pixels intact.
             mapped: Cell::new(completed),
-        }
-    }
-
-    /// A texture that is not kept: released with its last reference, as before.
-    pub(crate) fn none() -> Self {
-        Lease {
-            keep: None,
-            mapped: Cell::new(false),
         }
     }
 

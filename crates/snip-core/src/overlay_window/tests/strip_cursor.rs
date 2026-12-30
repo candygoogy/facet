@@ -79,6 +79,38 @@ fn pointer_is_the_arrow_except_on_the_selection() {
 }
 
 #[test]
+fn the_first_show_loads_only_the_cursor_shape_it_uses() {
+    let shapes = [
+        (Shape::Cross, IDC_CROSS),
+        (Shape::Arrow, IDC_ARROW),
+        (Shape::SizeAll, IDC_SIZEALL),
+        (Shape::SizeWe, IDC_SIZEWE),
+        (Shape::SizeNs, IDC_SIZENS),
+        (Shape::SizeNesw, IDC_SIZENESW),
+        (Shape::SizeNwse, IDC_SIZENWSE),
+        (Shape::IBeam, IDC_IBEAM),
+    ];
+    let cache = Default::default();
+    let mut loads = 0;
+    for (i, (shape, expected)) in shapes.into_iter().enumerate() {
+        // Use the resource numbers as fake handles, including one failed load.
+        let value = if shape == Shape::IBeam {
+            0
+        } else {
+            expected.0 as isize
+        };
+        for _ in 0..8 {
+            let handle = cursor_handle(shape, &cache, |id| {
+                loads += 1;
+                if id == IDC_IBEAM { 0 } else { id.0 as isize }
+            });
+            assert_eq!(handle, value);
+            assert_eq!(loads, i + 1);
+        }
+    }
+}
+
+#[test]
 fn every_shape_is_a_system_cursor() {
     let shapes = [
         Shape::Arrow,

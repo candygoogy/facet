@@ -2236,8 +2236,8 @@ fn late_pointer_free_picture_commits_atomically_with_line_and_bands() {
     }
     let paints_before = overlay.state.borrow().windows[0].picture_paints;
     ready
-        .recv()
-        .expect("the replacement picture's thread ended without one");
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the replacement picture did not arrive");
     overlay.state.borrow_mut().take_clean();
     assert!(
         overlay.state.borrow().windows[0].picture_paints > paints_before,

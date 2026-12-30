@@ -73,6 +73,58 @@ use crate::late_latch;
 use crate::text_actions::TextState;
 use crate::vblank_guard;
 
+/// The part of an already painted monitor that a settled clean picture changed.
+pub(super) fn clean_area(
+    shown: bool,
+    surface: bool,
+    fit: Option<snip_capture::CleanFit>,
+) -> Option<Rect> {
+    // The first paint and any unpainted earlier change need the whole picture.
+    // A swap-chain buffer cannot be assumed to contain the last frame either.
+    match fit {
+        Some(snip_capture::CleanFit::Pointer([a, b])) if shown && surface => Some(a.union(&b)),
+        _ => None,
+    }
+}
+
+/// Paint the bottom layer. A whole paint returns no subrectangle.
+fn paint_bottom(
+    picture: &mut Target,
+    image: &snip_render::Image,
+    origin: Rect,
+    part: Option<Rect>,
+) -> Result<Option<Rect>, WinError> {
+    if let Some(area) = part {
+        let size = picture.size();
+        if size == origin.size()
+            && size == image.size()
+            && !area.is_empty()
+            && area.size() != size
+            && area.left >= 0
+            && area.top >= 0
+            && area.right as u32 <= size.w
+            && area.bottom as u32 <= size.h
+        {
+            // Both the image and the surface use monitor pixels. BeginDraw may
+            // place the update anywhere in its atlas. begin_area handles that offset.
+            let result = picture.begin_area(area).and_then(|mut p| {
+                p.bitmap(image, area, RectF::from(area));
+                p.finish()
+            });
+            if result.is_ok() {
+                return Ok(Some(area));
+            }
+        }
+    }
+    // A failed partial update takes the original full-draw path as well.
+    let mut p = picture.begin()?;
+    p.translate(-origin.left as f32, -origin.top as f32, |p| {
+        paint_picture(p, image, origin);
+    });
+    p.finish()?;
+    Ok(None)
+}
+
 impl State {
     /// Paints every window and presents it.
     pub(super) fn paint(&mut self) -> Result<(), WinError> {
@@ -953,11 +1005,7 @@ impl State {
                 let mut marks_immediate = false;
                 let mut present_returned: Option<Instant> = None;
                 if picture_due {
-                    let mut p = w.picture.begin()?;
-                    p.translate(-origin.left as f32, -origin.top as f32, |p| {
-                        paint_picture(p, image, origin);
-                    });
-                    p.finish()?;
+                    let part = paint_bottom(&mut w.picture, image, origin, w.picture_part.take())?;
                     // The picture surface lives on `w.stack`'s DirectComposition device: defer
                     // its submission to the single `w.stack.commit()` below so a replacement
                     // picture never commits a newer SelectionLine ahead of dim bands / underlay.
@@ -972,8 +1020,8 @@ impl State {
                     w.picture_shown = true;
                     self.paints += 1;
                     painted = true;
-                    whole = true;
-                    let size = w.picture.size();
+                    whole = part.is_none();
+                    let size = part.map_or_else(|| w.picture.size(), |r| r.size());
                     dirty += u64::from(size.w) * u64::from(size.h);
                 }
                 if let Some(key) = marks_key {
@@ -2313,6 +2361,121 @@ mod key_tests {
     use super::*;
     use crate::fixtures::rect;
     use snip_geometry::{Monitor, MonitorId};
+
+    #[test]
+    fn only_a_shown_picture_surface_can_take_the_clean_patch() {
+        use snip_capture::CleanFit;
+
+        let a = rect(10, 7, 37, 45);
+        let b = rect(70, 65, 103, 87);
+        let patch = Some(CleanFit::Pointer([a, b]));
+        assert_eq!(clean_area(false, true, patch), None);
+        assert_eq!(clean_area(true, false, patch), None);
+        assert_eq!(clean_area(true, true, None), None);
+        assert_eq!(clean_area(true, true, Some(CleanFit::Whole("HDR"))), None);
+        assert_eq!(clean_area(true, true, patch), Some(a.union(&b)));
+        assert_eq!(
+            clean_area(true, true, Some(CleanFit::Pointer([a, Rect::default()]))),
+            Some(a)
+        );
+    }
+
+    #[test]
+    fn a_picture_repair_paints_monitor_pixels_and_keeps_everything_outside() {
+        use snip_geometry::Bitmap;
+        use snip_render::{Backend, Renderer};
+
+        let renderer = Renderer::new(Backend::Software).unwrap();
+        let origin = rect(-420, -19, -100, 221);
+        let area = rect(173, 64, 302, 193);
+        let mut target = renderer.offscreen(origin.size()).unwrap();
+        let mut first = Bitmap::new(origin.size());
+        let mut next = first.clone();
+        for (i, (a, b)) in first
+            .bgra
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(next.bgra.as_chunks_mut::<4>().0)
+            .enumerate()
+        {
+            let (x, y) = (i % 320, i / 320);
+            a.copy_from_slice(&[x as u8, y as u8, 92, 255]);
+            b.copy_from_slice(&[y as u8, x as u8, 193, 255]);
+        }
+        let image = renderer.image(&first).unwrap();
+        assert_eq!(
+            paint_bottom(&mut target, &image, origin, None).unwrap(),
+            None
+        );
+        assert_eq!(target.read_back().unwrap(), first);
+        let image = renderer.image(&next).unwrap();
+        let drawn = paint_bottom(&mut target, &image, origin, Some(area)).unwrap();
+        for y in area.top..area.bottom {
+            let start = (y as usize * 320 + area.left as usize) * 4;
+            let end = start + area.width() as usize * 4;
+            first.bgra[start..end].copy_from_slice(&next.bgra[start..end]);
+        }
+        assert_eq!(target.read_back().unwrap(), first);
+        assert_eq!(drawn, Some(area));
+
+        // An invalid update falls back to the full image.
+        let outside = rect(-1, 0, 40, 100);
+        assert_eq!(
+            paint_bottom(&mut target, &image, origin, Some(outside)).unwrap(),
+            None
+        );
+        assert_eq!(target.read_back().unwrap(), next);
+        check_repaired_view(&renderer, &mut target, origin, &next);
+    }
+
+    // Keep the original Direct2D view while Capture patches its texture in place.
+    fn check_repaired_view(
+        renderer: &snip_render::Renderer,
+        target: &mut Target,
+        bounds: Rect,
+        scene: &snip_geometry::Bitmap,
+    ) {
+        use snip_capture::{CleanRequest, Frozen, read_region};
+
+        let id = MonitorId(7);
+        let layout = Layout::new(vec![Monitor {
+            id,
+            bounds,
+            scale_percent: 150,
+            hdr: false,
+        }])
+        .unwrap();
+        for area in [
+            rect(0, 0, 17, 7),
+            rect(73, 89, 202, 218),
+            rect(311, 221, 320, 240),
+        ] {
+            let mut first = scene.clone();
+            for y in area.top..area.bottom {
+                let i = (y as usize * bounds.width() as usize + area.left as usize) * 4;
+                first.bgra[i..i + area.width() as usize * 4].fill(255);
+            }
+            let mut frozen =
+                Frozen::from_pictures(&renderer.device(), &layout, std::slice::from_ref(&first))
+                    .unwrap();
+            frozen
+                .clean_later_over(0, scene.clone(), None, area)
+                .unwrap();
+            let view = renderer.texture_image(frozen.texture(id).unwrap()).unwrap();
+            paint_bottom(target, &view, bounds, None).unwrap();
+            assert_eq!(target.read_back().unwrap(), first);
+            let settled = frozen.refresh_display(CleanRequest::Wait, |_, _| {
+                panic!("a patch keeps the first picture's texture")
+            });
+            assert_eq!(settled, [id]);
+            let part = clean_area(true, true, frozen.notes()[0].clean_fit());
+            assert_eq!(part, Some(area));
+            assert_eq!(paint_bottom(target, &view, bounds, part).unwrap(), part);
+            assert_eq!(target.read_back().unwrap(), *scene);
+            assert_eq!(read_region(&frozen, &Region::Rect(bounds)).unwrap(), *scene);
+        }
+    }
 
     fn rectangle_frame() -> (Selection, Bar) {
         let monitor = Monitor {

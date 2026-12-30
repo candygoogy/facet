@@ -3,6 +3,64 @@
 use super::*;
 use snip_render::MarksSet;
 
+#[test]
+fn a_failed_show_releases_images_bound_before_the_session_exists() {
+    // Lose the software device during a sequence of real Direct2D bindings.
+    // No window or desktop is needed.
+    for fail_at in 0..=4 {
+        let renderer = Renderer::new(Backend::Software).unwrap();
+        let bounds = rect(0, 0, 96, 64);
+        let layout = single_monitor(bounds);
+        let picture = snip_geometry::Bitmap::new(bounds.size());
+        let frame = Frozen::from_pictures(&renderer.device(), &layout, &[picture]).unwrap();
+        let texture = frame.texture(layout.monitors()[0].id).unwrap();
+        let mut slots = [None, None, None, None];
+        let mut attempts = 0;
+        let mut retired = false;
+        let result = bind_for_show(
+            &mut slots,
+            |slot| slot,
+            |_| {
+                attempts += 1;
+                if attempts == fail_at {
+                    renderer.simulate_device_lost();
+                }
+                renderer.texture_image(texture)
+            },
+            false,
+            &mut retired,
+        );
+        if fail_at == 0 {
+            result.unwrap();
+            assert_eq!(attempts, 4);
+            assert!(slots.iter().all(Option::is_some));
+        } else {
+            assert!(result.is_err());
+            assert_eq!(attempts, fail_at);
+            assert!(slots.iter().all(Option::is_none), "failed at {fail_at}");
+        }
+        assert!(!retired);
+    }
+}
+
+#[test]
+fn a_failed_show_retires_excluded_windows_even_without_a_session() {
+    for excluded in [false, true] {
+        for already in [false, true] {
+            let mut retired = already;
+            let result = bind_for_show(
+                &mut [None::<Image>],
+                |slot| slot,
+                |_| Err(failed("no picture")),
+                excluded,
+                &mut retired,
+            );
+            assert!(result.is_err());
+            assert_eq!(retired, already || excluded);
+        }
+    }
+}
+
 /// Keep the graphics device across a table of cases. Each gets its own hidden windows,
 /// foreground jobs and session, even after a case that cancels a pending job.
 fn overlay_cases(bounds: Rect) -> impl Fn(bool) -> (Overlay, Layout) {
@@ -8055,9 +8113,10 @@ fn p9_stalled_game_worker_closes_within_bound_unblocks_next_sessions_and_fences_
                 let (lock, cv) = &*self.stall_gate;
                 let mut g = lock.lock().unwrap();
                 g.0 = true;
-                while !g.1 {
-                    g = cv.wait(g).unwrap();
-                }
+                let (g, _) = cv
+                    .wait_timeout_while(g, Duration::from_secs(60), |g| !g.1)
+                    .unwrap();
+                assert!(g.1, "the test never released the stalled worker");
             }
             true
         }
@@ -8148,7 +8207,7 @@ fn p9_stalled_game_worker_closes_within_bound_unblocks_next_sessions_and_fences_
         (p.generation, p.reply.clone())
     };
     entered_rx
-        .recv()
+        .recv_timeout(Duration::from_secs(60))
         .expect("worker 1 must enter stalled AttachThreadInput");
     {
         let mut st = overlay.state.borrow_mut();
@@ -8173,7 +8232,7 @@ fn p9_stalled_game_worker_closes_within_bound_unblocks_next_sessions_and_fences_
     // The reply first: frames settled before it would run the overlay's own 500 ms wait for
     // it on the real clock.
     let (desk_gen, desk_set) = posted_rx
-        .recv()
+        .recv_timeout(Duration::from_secs(60))
         .expect("desktop capture must run on fresh worker while worker 1 stays stalled");
     assert!(desk_set);
     assert_eq!(helper.active_epoch(), 2);
@@ -8204,7 +8263,7 @@ fn p9_stalled_game_worker_closes_within_bound_unblocks_next_sessions_and_fences_
     overlay.set_full_screen_game(Some(Some(bounds)));
     show_grey_rectangle(&mut overlay, &layout, true, Activation::Focused);
     let (game3_gen, game3_set) = posted_rx
-        .recv()
+        .recv_timeout(Duration::from_secs(60))
         .expect("next game session must not queue behind stalled worker 1");
     assert!(game3_set);
     overlay

@@ -15,12 +15,35 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::logging::{log_fade, log_highlight};
+use super::zones::PANEL_TIMER;
 use super::{
     Cancel, Closing, CommitToken, DIM_TIME, EXIT_TIME, EXTRACT_TIMER, Exit, FADE_TIMER, Go,
     HINT_TIMER, LOUPE_TIMER, Overlay, OverlayResult, SHELL_TIMER, Session, SessionMode, Stage,
     State, TOOLTIP_TIMER, Taker, WATCH_TIMER,
 };
 use crate::frame_pacing::FadeFrames;
+
+/// Only shell dismissal can use the focus window. All other session timers,
+/// including a pending panel read, are armed on the first window.
+fn session_input_timers(first: bool, tip_armed: bool) -> impl Iterator<Item = usize> {
+    let timers: &[usize] = if first {
+        &[
+            WATCH_TIMER,
+            TOOLTIP_TIMER,
+            HINT_TIMER,
+            EXTRACT_TIMER,
+            LOUPE_TIMER,
+            PANEL_TIMER,
+            SHELL_TIMER,
+        ]
+    } else {
+        &[SHELL_TIMER]
+    };
+    timers
+        .iter()
+        .copied()
+        .filter(move |&timer| timer != TOOLTIP_TIMER || tip_armed)
+}
 
 /// How long after a fade's curve ends its layers change or the windows hide: the
 /// compositor's frame at the end, with room.
@@ -516,18 +539,13 @@ impl State {
     /// Unregister raw input and stop the session's timers before pumping messages again.
     fn stop_session_input(&mut self) {
         self.raw_input.remove();
-        for w in &self.windows {
-            // SAFETY: our own window. Killing a timer it does not have fails harmlessly.
-            unsafe {
-                let _ = KillTimer(Some(w.hwnd), WATCH_TIMER);
-                let _ = KillTimer(Some(w.hwnd), TOOLTIP_TIMER);
-                let _ = KillTimer(Some(w.hwnd), HINT_TIMER);
-                let _ = KillTimer(Some(w.hwnd), EXTRACT_TIMER);
-                let _ = KillTimer(Some(w.hwnd), LOUPE_TIMER);
-                let _ = KillTimer(Some(w.hwnd), SHELL_TIMER);
+        let tip_armed = self.tip_timer_armed.replace(false);
+        for (index, w) in self.windows.iter().enumerate() {
+            for timer in session_input_timers(index == 0, tip_armed) {
+                // SAFETY: our own window. Killing a timer it does not have fails harmlessly.
+                let _ = unsafe { KillTimer(Some(w.hwnd), timer) };
             }
         }
-        self.tip_timer_armed.set(false);
         if let Some(clock) = &mut self.lens_clock {
             clock.disarm();
         }
@@ -1090,4 +1108,37 @@ pub(super) fn fades_out(
             OverlayResult::Record(..) => record_fades,
             _ => true,
         }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_stops_the_pending_panel_poll_with_the_other_session_timers() {
+        let timers: Vec<_> = session_input_timers(true, true).collect();
+        for id in [
+            PANEL_TIMER,
+            WATCH_TIMER,
+            TOOLTIP_TIMER,
+            HINT_TIMER,
+            EXTRACT_TIMER,
+            LOUPE_TIMER,
+            SHELL_TIMER,
+        ] {
+            assert!(timers.contains(&id), "missing timer {id:#x}");
+        }
+        assert!(!timers.contains(&FADE_TIMER));
+        assert!(
+            session_input_timers(true, false)
+                .eq(timers.into_iter().filter(|&t| t != TOOLTIP_TIMER))
+        );
+    }
+
+    #[test]
+    fn only_shell_dismissal_can_arm_a_session_timer_on_another_window() {
+        for tip_armed in [true, false] {
+            assert!(session_input_timers(false, tip_armed).eq([SHELL_TIMER]));
+        }
+    }
 }

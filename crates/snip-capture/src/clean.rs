@@ -93,16 +93,8 @@ impl<T> Slot<T> {
     /// The value, waiting for it until `until`; `None` if it was not put by then.
     pub(crate) fn wait_take(&self, until: Instant) -> Option<T> {
         #[cfg(any(test, feature = "test-support"))]
-        {
-            let filler = self
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .filler
-                .take();
-            if let Some(fill) = filler {
-                fill(self);
-            }
+        if Instant::now() < until {
+            self.fill_for_test();
         }
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
@@ -121,9 +113,22 @@ impl<T> Slot<T> {
         }
     }
 
-    /// Has `fill` put the value as the first [`Slot::wait_take`] begins, on the thread that
-    /// waits: a test's value that comes to whoever waits for it, never to one who does not,
-    /// however slow the run.
+    /// Deliver the simulated worker's reply now, once, outside the lock.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn fill_for_test(&self) {
+        let filler = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .filler
+            .take();
+        if let Some(fill) = filler {
+            fill(self);
+        }
+    }
+
+    /// Has `fill` put a late value when [`Slot::wait_take`] first has time to wait.
+    /// A check with an expired deadline still takes an already available value.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn on_wait(&self, fill: impl FnOnce(&Slot<T>) + Send + 'static) {
         self.state
@@ -250,7 +255,7 @@ fn run(rx: Receiver<Work>) {
             #[cfg(test)]
             Work::Inspect(check) => check(&mut cache),
             Work::Clean(waiting) => {
-                let Some((slot, job)) = begin(waiting) else {
+                let Some((mut slot, job)) = begin(waiting) else {
                     continue;
                 };
                 // Not the context's own thread: only copies run on it here.
@@ -275,12 +280,23 @@ fn run(rx: Receiver<Work>) {
                 // Off the open's path: the pointer's size takes a few system calls, and the
                 // comparison of the two pictures a small readback.
                 let shot = shot.map(|(method, shot)| {
-                    let parts = parts(&job, &gpu, shot.texture());
+                    let parts = parts_if_needed(&mut slot, || parts(&job, &gpu, shot.texture()));
                     (method, shot, parts)
                 });
                 slot.put(shot);
             }
         }
+    }
+}
+
+/// A capture can end while the worker waits for the second picture. Only
+/// skip the comparison when no reader can take the result, even via a weak
+/// handle. The worker still puts its reply and calls the usual notifier.
+fn parts_if_needed(slot: &mut Arc<CleanSlot>, compare: impl FnOnce() -> CleanParts) -> CleanParts {
+    if Arc::get_mut(slot).is_some() {
+        Err(CleanFit::Kept("capture ended"))
+    } else {
+        compare()
     }
 }
 
@@ -306,6 +322,49 @@ mod tests {
 
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
+
+    #[test]
+    fn a_cancelled_cleanup_needs_no_pixel_comparison_after_the_worker_returns() {
+        let patch = [Rect::default(); 2];
+        for cancel in [false, true] {
+            let mut worker = CleanSlot::new();
+            let mut reader = Some(Arc::clone(&worker));
+            let calls = Arc::new(AtomicU32::new(0));
+            let count = Arc::clone(&calls);
+            worker.on_put(Arc::new(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+            }));
+            if cancel {
+                drop(reader.take());
+            }
+            let mut compared = 0;
+            let result = parts_if_needed(&mut worker, || {
+                compared += 1;
+                Ok(patch)
+            });
+            assert_eq!(compared, usize::from(!cancel));
+            if cancel {
+                assert!(matches!(result, Err(CleanFit::Kept(_))));
+            } else {
+                assert_eq!(result, Ok(patch));
+            }
+            // Completing a job that already started still signals its listener.
+            worker.put(Err(CaptureError::Unsupported));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            if let Some(reader) = reader {
+                assert!(matches!(
+                    reader.take(),
+                    Some(Err(CaptureError::Unsupported))
+                ));
+            }
+        }
+
+        // A possible reader is enough, even if it has no strong handle yet.
+        let mut worker = CleanSlot::new();
+        let pending = Arc::downgrade(&worker);
+        assert_eq!(parts_if_needed(&mut worker, || Ok(patch)), Ok(patch));
+        assert!(pending.upgrade().is_some());
+    }
 
     #[test]
     fn only_a_wanted_cleanup_keeps_its_picture_until_the_worker_starts() {
@@ -390,6 +449,20 @@ mod tests {
         assert_eq!(probe(None).as_ref(), Some(&current));
         forget_monitors();
         assert!(probe(None).is_none());
+    }
+
+    #[test]
+    fn a_zero_wait_takes_a_ready_value_but_does_not_summon_a_late_one() {
+        let slot = Slot::<u32>::new();
+        slot.on_wait(|s| s.put(7));
+        assert_eq!(slot.wait_take(Instant::now()), None);
+        assert_eq!(
+            slot.wait_take(Instant::now() + Duration::from_secs(60)),
+            Some(7)
+        );
+        let ready = Slot::<u32>::new();
+        ready.put(9);
+        assert_eq!(ready.wait_take(Instant::now()), Some(9));
     }
 
     #[test]
