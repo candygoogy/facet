@@ -35,6 +35,7 @@ pub(super) fn try_smart(
     out: &Path,
     progress: &dyn Fn(f32) -> bool,
     writer_fps: Option<u8>,
+    cancel: &super::AtomicBool,
 ) -> Result<bool, MediaError> {
     let url = HSTRING::from(src.as_os_str());
     let reader = only_stream(&url, VIDEO)?;
@@ -52,6 +53,7 @@ pub(super) fn try_smart(
     let mut before = Ticks::MIN;
     let mut head_times = vec![0];
     let (key_time, key_sample) = loop {
+        super::check_cancel(cancel)?;
         let Some((t, s)) = read_stored(&reader)? else {
             return Ok(false);
         };
@@ -71,6 +73,7 @@ pub(super) fn try_smart(
         }
     };
 
+    super::check_cancel(cancel)?;
     let head_path = reserve_media_path(out)?;
     // The head's share of the bar is its share of the time.
     let share = (key_time - t0) as f64 / (t1 - t0) as f64;
@@ -86,6 +89,7 @@ pub(super) fn try_smart(
     };
     let result = transcode_with_fallback(src, range, &head_path, &head_progress, Some(head))
         .and_then(|_| {
+            super::check_cancel(cancel)?;
             let tail = Tail {
                 reader,
                 key: (key_time, key_sample),

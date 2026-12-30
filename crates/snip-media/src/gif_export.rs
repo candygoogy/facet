@@ -130,7 +130,8 @@ pub fn export_gif(
                 use std::io::Seek;
                 file.set_len(0).map_err(disk)?;
                 file.rewind().map_err(disk)?;
-                write(KeptDevice::replacement(generation)?, file)?
+                let fresh = prepare(&progress, || KeptDevice::replacement(generation))?;
+                write(fresh, file)?
             }
             r => r?,
         };
@@ -179,16 +180,8 @@ fn estimate(
     opts: GifOptions,
     cancel: &dyn Fn() -> bool,
 ) -> Result<Done, MediaError> {
-    // Changing width or closing the panel can cancel a queued estimate before
-    // it takes the last good device, or during creation of a new one.
-    if cancel() {
-        return Err(MediaError::Cancelled);
-    }
     let progress = |_| !cancel();
-    let kept = KeptDevice::take()?;
-    if !kept.reused && cancel() {
-        return Err(MediaError::Cancelled);
-    }
+    let kept = prepare(&progress, KeptDevice::take)?;
     let (reused, generation) = (kept.reused, kept.generation);
     match encode(
         src,
@@ -204,7 +197,7 @@ fn estimate(
                 kind = e.category(),
                 "GIF: estimate failed on the kept device, retrying"
             );
-            let fresh = KeptDevice::replacement(generation)?;
+            let fresh = prepare(&progress, || KeptDevice::replacement(generation))?;
             encode(
                 src,
                 range,
@@ -217,6 +210,22 @@ fn estimate(
         }
         r => r,
     }
+}
+
+/// A width change or a panel close can come before or during setup. In
+/// particular, do not open the clip again on a replacement device after Cancel.
+fn prepare<T>(
+    progress: &dyn Fn(f32) -> bool,
+    make: impl FnOnce() -> Result<T, MediaError>,
+) -> Result<T, MediaError> {
+    if !progress(0.0) {
+        return Err(MediaError::Cancelled);
+    }
+    let ready = make()?;
+    if !progress(0.0) {
+        return Err(MediaError::Cancelled);
+    }
+    Ok(ready)
 }
 
 /// The bytes of a GIF of `frames` frames, from the frames `done` made (one in
@@ -381,7 +390,7 @@ type Made = (usize, Option<gif::Frame<'static>>, u16);
 
 /// Makes the GIF into `sink` on `kept`'s device, writing GIF frames 0, `every`,
 /// 2 `every`, … (every one decoded with `every` 1, else sampled at key frames). The device is
-/// kept for the next run when this one went well. Borrowing the sink until the
+/// kept after a success or a cancelled estimate. Borrowing the sink until the
 /// threads finish lets estimates and exports share one copy of the encoder.
 fn encode(
     src: &Path,
@@ -399,9 +408,13 @@ fn encode(
     }
     // This thread's COM and Media Foundation start (the kept device's may be another's).
     let _mf = MfRuntime::start()?;
-    let done = encode_on(src, range, opts, every, sink, progress, &kept.kept.device)?;
-    kept.keep();
-    Ok(done)
+    let done = encode_on(src, range, opts, every, sink, progress, &kept.kept.device);
+    // A new width can cancel a healthy estimate. Its decoder and workers
+    // have finished, and keep still checks the panel's generation.
+    if done.is_ok() || (every > 1 && matches!(done, Err(MediaError::Cancelled))) {
+        kept.keep();
+    }
+    done
 }
 
 fn encode_on(
@@ -418,7 +431,12 @@ fn encode_on(
     let size = gif_size(video.shown, opts.width);
     let w16 = u16::try_from(size.w).map_err(|_| MediaError::Unsupported("GIF too wide"))?;
     let h16 = u16::try_from(size.h).map_err(|_| MediaError::Unsupported("GIF too tall"))?;
-    let mut scaler = Scaler::new(device.device(), size)?;
+    let scale = || Scaler::new(device.device(), size);
+    let mut scaler = if every > 1 {
+        prepare(progress, scale)?
+    } else {
+        scale()?
+    };
 
     let gif_fps = opts.quality.fps();
     let fps = video.fps;
@@ -1824,6 +1842,24 @@ mod tests {
         }
         std::fs::remove_file(dst).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn cancellation_before_or_during_gif_setup_prevents_the_next_step() {
+        let cancelled = std::cell::Cell::new(true);
+        let progress = |_| !cancelled.get();
+        let skipped = prepare::<()>(&progress, || panic!("started a cancelled retry"));
+        assert!(matches!(skipped, Err(MediaError::Cancelled)));
+
+        cancelled.set(false);
+        let late = prepare(&progress, || {
+            cancelled.set(true);
+            Ok(())
+        });
+        assert!(matches!(late, Err(MediaError::Cancelled)));
+
+        cancelled.set(false);
+        assert_eq!(prepare(&progress, || Ok(42)).unwrap(), 42);
     }
 
     #[test]

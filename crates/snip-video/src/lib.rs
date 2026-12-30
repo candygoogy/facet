@@ -8,6 +8,7 @@
 
 pub mod bar_swap;
 pub mod border;
+mod clip_file;
 pub mod clip_window;
 pub mod control_bar;
 pub mod countdown;

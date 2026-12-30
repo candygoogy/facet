@@ -15,18 +15,19 @@ use snip_geometry::Size;
 use snip_geometry::video::uses_hardware_encoder;
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, IMF2DBuffer2, IMFMediaBuffer,
-    IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
-    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
-    MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
-    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_PD_DURATION,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
-    MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-    MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
-    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_TRANSCODE_CONTAINERTYPE,
-    MF2DBuffer_LockFlags_Read, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Audio, MFMediaType_Video,
-    MFSampleExtension_CleanPoint, MFTranscodeContainerType_MPEG4, MFVideoFormat_H264,
-    MFVideoFormat_NV12, eAVEncH264VProfile_High,
+    IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader, MF_E_INVALIDSTREAMNUMBER,
+    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
+    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
+    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG2_PROFILE,
+    MF_MT_SUBTYPE, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
+    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
+    MF_SOURCE_READERF_ERROR, MF_TRANSCODE_CONTAINERTYPE, MF2DBuffer_LockFlags_Read,
+    MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFMediaType_Audio, MFMediaType_Video, MFSampleExtension_CleanPoint,
+    MFTranscodeContainerType_MPEG4, MFVideoFormat_H264, MFVideoFormat_NV12,
+    eAVEncH264VProfile_High,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::{GUID, HSTRING, Interface};
@@ -103,14 +104,48 @@ pub fn trim_by(
     progress: impl Fn(f32) -> bool,
     smart: bool,
 ) -> Result<TrimRoute, MediaError> {
+    trim_file(src, range, dst, progress, smart, &AtomicBool::new(false))
+}
+
+/// Like [`trim`], also checking for cancellation between progress
+/// callbacks. A cancelled job leaves no copy, even if the encoder has
+/// already closed and the file is about to be flushed.
+pub fn trim_cancellable(
+    src: &Path,
+    range: TrimRange,
+    dst: &Path,
+    cancel: &AtomicBool,
+    progress: impl Fn(f32) -> bool,
+) -> Result<(), MediaError> {
+    trim_file(src, range, dst, progress, true, cancel).map(|_| ())
+}
+
+fn check_cancel(cancel: &AtomicBool) -> Result<(), MediaError> {
+    if cancel.load(Ordering::Relaxed) {
+        Err(MediaError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn trim_file(
+    src: &Path,
+    range: TrimRange,
+    dst: &Path,
+    progress: impl Fn(f32) -> bool,
+    smart: bool,
+    cancel: &AtomicBool,
+) -> Result<TrimRoute, MediaError> {
+    check_cancel(cancel)?;
+    let progress = |p| !cancel.load(Ordering::Relaxed) && progress(p);
     // Keep one Media Foundation session alive across the stream-copy probe and transcode so
     // a non-IDR fallback never pays an `MFShutdown` + `MFStartup` cycle.
     let _mf = MfRuntime::start()?;
     let mut temp = reserve_media_path(dst)?;
     let mut done = None;
     let (may_copy, writer_fps) = mp4_trim_info(src, range.first).unwrap_or((true, None));
-    if may_copy {
-        match try_stream_copy(src, range, &temp, &progress) {
+    if may_copy && !cancel.load(Ordering::Relaxed) {
+        match try_stream_copy(src, range, &temp, &progress, cancel) {
             Ok(true) => done = Some(Ok(TrimRoute::Copy)),
             Err(MediaError::Cancelled) => done = Some(Err(MediaError::Cancelled)),
             Ok(false) | Err(_) => {}
@@ -119,8 +154,8 @@ pub fn trim_by(
     // A smart trim given up may leave its output open in Media Foundation for a moment: the
     // whole encode then writes to a fresh temporary, and the old one goes at the end.
     let mut given_up = None;
-    if done.is_none() && smart {
-        match smart::try_smart(src, range, &temp, &progress, writer_fps) {
+    if done.is_none() && smart && !cancel.load(Ordering::Relaxed) {
+        match smart::try_smart(src, range, &temp, &progress, writer_fps, cancel) {
             Ok(true) => done = Some(Ok(TrimRoute::Smart)),
             Err(MediaError::Cancelled) => done = Some(Err(MediaError::Cancelled)),
             Ok(false) => {}
@@ -135,17 +170,10 @@ pub fn trim_by(
     }
     let mut result = match done {
         Some(r) => r,
+        None if cancel.load(Ordering::Relaxed) => Err(MediaError::Cancelled),
         None => transcode_with_fallback(src, range, &temp, &progress, None),
     };
-    result = result.and_then(|route| {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&temp)
-            .and_then(|f| f.sync_all())
-            .and_then(|()| std::fs::rename(&temp, dst))
-            .map(|()| route)
-            .map_err(|e| MediaError::Disk(format!("cannot write {}: {e}", dst.display())))
-    });
+    result = result.and_then(|route| keep_trim(&temp, dst, cancel).map(|()| route));
     if let Err(e) = &result {
         let _ = std::fs::remove_file(&temp);
         if !matches!(e, MediaError::Cancelled) {
@@ -156,6 +184,20 @@ pub fn trim_by(
         let _ = std::fs::remove_file(old);
     }
     result
+}
+
+/// Finalizing can take longer than a frame. A new Apply waits for this
+/// worker to finish, including the final disk flush on a successful cut.
+fn keep_trim(temp: &Path, dst: &Path, cancel: &AtomicBool) -> Result<(), MediaError> {
+    check_cancel(cancel)?;
+    let disk = |e| MediaError::Disk(format!("cannot write {}: {e}", dst.display()));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(temp)
+        .and_then(|f| f.sync_all())
+        .map_err(disk)?;
+    check_cancel(cancel)?;
+    std::fs::rename(temp, dst).map_err(disk)
 }
 
 /// What the smart trim asks of its head: the picture alone, however short.
@@ -526,6 +568,7 @@ fn try_stream_copy(
     range: TrimRange,
     out: &Path,
     progress: &dyn Fn(f32) -> bool,
+    cancel: &AtomicBool,
 ) -> Result<bool, MediaError> {
     let url = HSTRING::from(src.as_os_str());
     let mut reader = only_stream(&url, VIDEO)?;
@@ -565,6 +608,7 @@ fn try_stream_copy(
         return Ok(false);
     }
 
+    check_cancel(cancel)?;
     let mut audio = sound.open()?;
     let mut writer = Writer::open_passthrough(out, &native, audio.as_ref())?;
     // The first sample is shown at zero but may have started before the cut.
@@ -1455,7 +1499,7 @@ fn native_aac(reader: &IMFSourceReader) -> Option<IMFMediaType> {
 fn enable_audio(reader: &IMFSourceReader, native: &IMFMediaType, t0: Ticks) -> Option<AudioIn> {
     // SAFETY: local reader, before its first read. Both handles stay on this thread.
     unsafe { reader.SetStreamSelection(AUDIO, true) }.ok()?;
-    AudioIn::on_reader(reader.clone(), native, t0).ok()?
+    AudioIn::on_reader(reader.clone(), native, t0).ok()
 }
 
 /// The source's sound, decoded to 16-bit PCM, from a little before the cut.
@@ -1474,21 +1518,24 @@ struct AudioIn {
 impl AudioIn {
     /// `None` when the clip has no sound track.
     fn open(url: &HSTRING, t0: Ticks) -> Result<Option<AudioIn>, MediaError> {
-        let Ok(reader) = only_stream(url, AUDIO) else {
-            return Ok(None);
-        };
+        // The picture reader can still be open when opening a second
+        // reader fails. Only an absent track permits a silent copy.
+        let reader = media_file::reader(url, None).map_err(mf("open trim sound"))?;
         // SAFETY: plain query on the reader just opened.
-        let Ok(native) = (unsafe { reader.GetNativeMediaType(AUDIO, 0) }) else {
-            return Ok(None);
+        let native = match unsafe { reader.GetNativeMediaType(AUDIO, 0) } {
+            Ok(t) => t,
+            Err(e) if e.code() == MF_E_INVALIDSTREAMNUMBER => return Ok(None),
+            Err(e) => return Err(mf("trim sound type")(e)),
         };
-        Self::on_reader(reader, &native, t0)
+        select_only(&reader, AUDIO)?;
+        Self::on_reader(reader, &native, t0).map(Some)
     }
 
     fn on_reader(
         reader: IMFSourceReader,
         native: &IMFMediaType,
         t0: Ticks,
-    ) -> Result<Option<AudioIn>, MediaError> {
+    ) -> Result<AudioIn, MediaError> {
         // SAFETY: plain Media Foundation calls on objects this function owns.
         unsafe {
             let aac_bytes = native
@@ -1516,10 +1563,12 @@ impl AudioIn {
                 .GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)
                 .map_err(mf("channels"))?;
             if rate == 0 || channels == 0 {
-                return Ok(None);
+                return Err(MediaError::Unsupported(
+                    "invalid sound rate or channel count",
+                ));
             }
             seek(&reader, (t0 - AUDIO_LEAD).max(0))?;
-            Ok(Some(AudioIn {
+            Ok(AudioIn {
                 reader,
                 pcm,
                 rate,
@@ -1527,7 +1576,7 @@ impl AudioIn {
                 aac_bytes,
                 held: None,
                 done: false,
-            }))
+            })
         }
     }
 
@@ -1650,15 +1699,18 @@ fn only_stream_with_hw(
     } else {
         None
     };
-    // SAFETY: plain Media Foundation calls on objects this function owns.
+    let r = media_file::reader(url, attrs.as_ref()).map_err(mf("MFCreateSourceReaderFromURL"))?;
+    select_only(&r, stream)?;
+    Ok(r)
+}
+
+fn select_only(r: &IMFSourceReader, stream: u32) -> Result<(), MediaError> {
+    // SAFETY: the reader is live and no reads are in flight.
     unsafe {
-        let r =
-            media_file::reader(url, attrs.as_ref()).map_err(mf("MFCreateSourceReaderFromURL"))?;
         r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
             .map_err(mf("SetStreamSelection"))?;
         r.SetStreamSelection(stream, true)
-            .map_err(mf("SetStreamSelection"))?;
-        Ok(r)
+            .map_err(mf("SetStreamSelection"))
     }
 }
 
@@ -1883,6 +1935,73 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+
+    #[test]
+    fn cancellation_during_close_keeps_the_old_copy() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("facet-trim-close-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let temp = dir.join("temporary.mp4");
+        let dst = dir.join("result.mp4");
+        std::fs::write(&temp, b"finished")?;
+        std::fs::write(&dst, b"original")?;
+
+        let cancel = AtomicBool::new(true);
+        let result = keep_trim(&temp, &dst, &cancel);
+        let old = std::fs::read(&dst)?;
+        let available = temp.exists();
+        if available {
+            cancel.store(false, Ordering::Relaxed);
+            keep_trim(&temp, &dst, &cancel)?;
+        }
+        let new = std::fs::read(&dst)?;
+        std::fs::remove_file(dst)?;
+        std::fs::remove_dir(dir)?;
+
+        assert!(matches!(result, Err(MediaError::Cancelled)));
+        assert!(available);
+        assert_eq!(old, b"original");
+        assert_eq!(new, b"finished");
+        Ok(())
+    }
+
+    #[test]
+    fn a_cancelled_cut_does_not_open_the_source_or_reserve_a_file() {
+        let missing = std::env::temp_dir()
+            .join(format!("facet-trim-absent-{}", std::process::id()))
+            .join("absent.mp4");
+        let cancel = AtomicBool::new(true);
+        let result = trim_cancellable(
+            &missing,
+            TrimRange {
+                first: 0,
+                last: 300,
+            },
+            &missing,
+            &cancel,
+            |_| unreachable!(),
+        );
+        assert!(matches!(result, Err(MediaError::Cancelled)));
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn a_busy_sound_reader_fails_the_trim() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let _mf = MfRuntime::start()?;
+        let path =
+            std::env::temp_dir().join(format!("facet-trim-sound-{}.mp4", std::process::id()));
+        let exclusive = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&path)?;
+        let result = AudioIn::open(&HSTRING::from(path.as_os_str()), 0);
+        drop(exclusive);
+        std::fs::remove_file(path)?;
+        assert!(result.is_err(), "a refused reader must fail the trim");
+        Ok(())
+    }
 
     #[test]
     fn a_trim_needs_a_decoder_that_started_and_finished() {
