@@ -5325,7 +5325,7 @@ mod tests {
     /// on the clipboard, and while one runs it does nothing. A clip shorter than a trim can keep has Apply disabled.
     #[test]
     fn apply_waits_for_a_cancelled_trim_and_holds_for_a_short_clip() {
-        let (asked, mut queued) = (ClipTicket::now(), None);
+        let (asked, mut queued) = (ClipTicket::at_sequence(7), None);
         assert!(apply_now(None, asked, &mut queued));
         assert!(!apply_now(Some(false), asked, &mut queued) && queued.is_none());
         assert!(!apply_now(Some(true), asked, &mut queued));
