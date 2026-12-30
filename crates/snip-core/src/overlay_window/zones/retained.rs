@@ -192,6 +192,10 @@ impl Parts {
             control: 50000,
         };
         let tree = ZoneTree::new(bounds, [part(40, 40, 520, 260), part(80, 60, 240, 128)]);
+        Self::from_tree(bounds, tree)
+    }
+
+    pub(crate) fn from_tree(bounds: Rect, tree: ZoneTree) -> Arc<Self> {
         Arc::new(Self {
             windows: vec![Window {
                 bounds,

@@ -3,6 +3,10 @@ use super::*;
 pub(in crate::editor_window) fn editor() -> Editor {
     let mut picture = Bitmap::new(Size { w: 256, h: 128 });
     picture.bgra.as_chunks_mut::<4>().0.fill([0, 0, 255, 255]);
+    with_picture(picture)
+}
+
+fn with_picture(picture: Bitmap) -> Editor {
     Editor::finish_open(
         HWND::default(),
         Rc::new(Renderer::new(Backend::Software).unwrap()),
@@ -19,6 +23,108 @@ pub(in crate::editor_window) fn editor() -> Editor {
         EditorForegroundHooks::default(),
     )
     .unwrap()
+}
+
+fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+    Rect {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+fn paint(s: &mut State) -> Bitmap {
+    s.check_preview();
+    let mut target = s.target.take().unwrap();
+    s.paint_into(&mut target, None).unwrap();
+    let pixels = target.read_back().unwrap();
+    s.target = Some(target);
+    pixels
+}
+
+#[test]
+fn wheel_selected_tab_survives_pointer_and_keyboard_placement() {
+    use snip_geometry::{Zone, ZoneKind, ZoneTree};
+    let bounds = rect(0, 0, 1000, 800);
+    let tab = rect(170, 90, 300, 150);
+    let post = rect(210, 80, 640, 210);
+    let part = |rect, control| Zone {
+        rect,
+        control,
+        kind: ZoneKind::Part,
+        depth: 0,
+        raw_depth: 0,
+    };
+    // The tab crosses the post and only appears in the expanded wheel list.
+    let tree = ZoneTree::new(
+        bounds,
+        [
+            part(rect(0, 80, 980, 800), 50_030),
+            part(rect(0, 80, 965, 178), 50_026),
+            part(tab, 50_019),
+            part(rect(210, 80, 950, 800), 51_026),
+            part(post, 52_026),
+        ],
+    );
+    let parts = crate::overlay_window::Parts::from_tree(bounds, tree);
+    for (keyboard, key) in [
+        (false, None),
+        (true, Some(VK_RETURN)),
+        (true, Some(VK_SPACE)),
+        (true, None),
+    ] {
+        let mut picture = Bitmap::new(bounds.size());
+        picture.bgra.fill(255);
+        let e = with_picture(picture);
+        let mut s = e.state.borrow_mut();
+        s.captured_parts = Some(parts.clone());
+        s.toggle_spot();
+        s.place_frame_panel();
+        s.zoom_slider_to(1.);
+        let view = s.view();
+        let point = |x, y| {
+            let q = view.point(PointF { x, y });
+            Point {
+                x: q.x.floor() as i32,
+                y: q.y.floor() as i32,
+            }
+        };
+        let p = point(240.5, 110.5);
+        let size = |s: &State| match s.markup.flyout.as_ref().unwrap().kind {
+            FlyoutKind::Spotlight(panel) => panel.size,
+            _ => panic!(),
+        };
+        s.spot_move(Some(p));
+        assert_eq!(size(&s), post.size());
+        if keyboard {
+            s.flyout_focus = Some(ControlId::SpotItem(SpotItem::Blur));
+            assert!(s.focus_key(VK_TAB.0, ArrowMods::default(), false));
+            assert!(s.spot.as_ref().unwrap().keyboard.is_some());
+        }
+        assert!(s.spot_wheel(p, -120));
+        assert_eq!(size(&s), tab.size());
+        assert_eq!(s.spot.as_ref().unwrap().current.unwrap().rect, tab);
+        if let Some(key) = key {
+            assert!(s.focus_key(key.0, ArrowMods::default(), false));
+            if key == VK_SPACE {
+                assert!(s.focus_key(key.0, ArrowMods::default(), false));
+            }
+        } else {
+            s.left_down(p, Mods::default());
+            s.left_up(p, Mods::default());
+        }
+        assert_eq!(s.markup.doc.spotlight().unwrap().lights[0].rect, tab);
+        assert_eq!(size(&s), tab.size());
+        let canvas = paint(&mut s);
+        let png = snip_output::encode_png(&s.output_pixels().unwrap());
+        let output = snip_output::encode::decode_png(&png).unwrap();
+        for (x, expected) in [(190, 255), (500, 102)] {
+            let q = point(x as f32 + 0.5, 120.5);
+            assert_eq!(canvas.pixel(q.x as u32, q.y as u32).unwrap()[2], expected);
+            assert_eq!(output.pixel(x, 120).unwrap()[2], expected);
+        }
+    }
 }
 
 #[test]
