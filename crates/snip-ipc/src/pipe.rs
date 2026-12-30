@@ -720,7 +720,7 @@ fn send_command_from(
             Reply::Refused { .. } | Reply::OpenFailed { .. } => Reply::Refused {
                 reason: String::new(),
             },
-            Reply::Ok | Reply::Status { .. } => Reply::Ok,
+            Reply::Ok | Reply::OpenWith { .. } | Reply::Status { .. } => Reply::Ok,
         }
     })
 }

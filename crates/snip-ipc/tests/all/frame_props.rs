@@ -192,7 +192,7 @@ fn seeded_all_protocol_messages_round_trip_and_timestamps_never_overflow() {
         }
 
         // 2. Every Core Request variant round-trips.
-        let req = match case % 16 {
+        let req = match case % 17 {
             0 => Request::Capture {
                 mode: modes[rng.next_u32() as usize % modes.len()],
                 delay_seconds: delays[rng.next_u32() as usize % delays.len()],
@@ -222,6 +222,9 @@ fn seeded_all_protocol_messages_round_trip_and_timestamps_never_overflow() {
             12 => Request::Status,
             13 => Request::SettingsStatus(changes),
             14 => Request::FirstNotification,
+            15 => Request::OpenWithStatus {
+                retry: rng.next_bool(),
+            },
             _ => Request::RecordingState {
                 state: RecState::Finished {
                     job_id: rng.next_bool().then(|| format!("s-clip-id-{case}")),
@@ -244,10 +247,10 @@ fn seeded_all_protocol_messages_round_trip_and_timestamps_never_overflow() {
         );
 
         // 3. Every Core Reply variant round-trips.
-        // Each reply kind gets one turn per group of four. Cycle its nested values
+        // Each reply kind gets one turn per group of five. Cycle its nested values
         // independently of the remainder that selected the reply itself.
-        let turn = case / 4;
-        let reply = match case % 4 {
+        let turn = case / 5;
+        let reply = match case % 5 {
             0 => Reply::Ok,
             1 => Reply::Status {
                 audio: rng.next_bool().then(|| RecordingAudio {
@@ -274,6 +277,12 @@ fn seeded_all_protocol_messages_round_trip_and_timestamps_never_overflow() {
             2 => Reply::Refused {
                 reason: format!("reason-{case}"),
             },
+            3 => {
+                use snip_ipc::OpenWithState::*;
+                Reply::OpenWith {
+                    state: [On, Off, Pending, Failed, Unavailable][turn % 5],
+                }
+            }
             _ => Reply::OpenFailed {
                 error: match turn % 8 {
                     0 => OpenFailure::UnsupportedKind,

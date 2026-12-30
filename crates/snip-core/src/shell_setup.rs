@@ -1,5 +1,5 @@
-//! Setup's local shell registration command. No ordinary launch touches
-//! COM, the registry, the renderer or these files on behalf of this module.
+//! Setup publishes the taskbar menu. The optional Open with entry can
+//! also change on a worker when Core reads the user's preferences.
 
 use std::io;
 use std::path::Path;
@@ -9,38 +9,58 @@ use snip_render::{Backend, ICON_FONT, Renderer, TextAlign, TextStyle};
 use snip_win::taskbar::{self, Task};
 use snip_win::{Store, open_with, screenclip};
 
+mod live;
+pub(crate) use live::Live;
+
 /// This argument is consumed before normal command dispatch, never forwarded.
 pub const INSTALL: &str = "--register-shell";
-const JOURNAL: &str = "open-with.toml";
 const FOLDER: &str = "Facet.Shell";
 
-/// Called by Setup alone. Keep the journal beside the installed files so
-/// registering before first launch cannot obstruct legacy data migration.
+/// Read before Core's migration. Never create either data folder. A missing
+/// preference is off. An unreadable file leaves the registration alone.
+fn preference(roaming: &Path) -> Option<bool> {
+    let mut file = snip_settings::settings_file(roaming);
+    let empty = match std::fs::read_dir(file.parent()?) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Err(_) => return None,
+    };
+    if empty {
+        file = snip_settings::legacy_settings_dir(roaming).join("settings.toml");
+    }
+    match std::fs::read_to_string(&file) {
+        Ok(text) => Some(snip_settings::read(&text).ok()?.settings.general.open_with),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
+fn saved_choice() -> Option<bool> {
+    std::env::var_os("APPDATA").and_then(|root| preference(Path::new(&root)))
+}
+
+/// Called by Setup alone.
 pub fn install(exe: &Path) -> Result<(), String> {
     if cfg!(any(test, feature = "test-hooks")) || !open_with::normal_rights() {
         return Err("Shell registration requires the installed program".into());
     }
-    let dir = exe
-        .parent()
-        .ok_or("Missing application folder")?
-        .join(FOLDER);
-    let mut store = crate::system_store();
-    let mut shell = Windows;
-    register(exe, &dir, store.as_mut(), &mut shell)
+    register(
+        exe,
+        saved_choice(),
+        crate::system_store().as_mut(),
+        &mut Windows,
+    )
 }
 
-/// Call from uninstall-cleanup after all Facet processes have stopped.
-/// Never delete the journal or icons if Windows refuses cleanup.
+/// Called after all copies have stopped. Missing files are already clean.
 pub fn uninstall(exe: &Path) -> Result<(), String> {
     if cfg!(any(test, feature = "test-hooks")) {
         return Ok(());
     }
-    let dir = exe
-        .parent()
-        .ok_or("Missing application folder")?
-        .join(FOLDER);
-    let mut store = crate::system_store();
-    remove(&dir, store.as_mut(), &mut Windows)
+    if !open_with::normal_rights() {
+        return Err("Use the normal desktop to remove Facet".into());
+    }
+    remove(exe, crate::system_store().as_mut(), &mut Windows)
 }
 
 trait Shell {
@@ -56,18 +76,7 @@ impl Shell for Windows {
     fn icons(&mut self, dir: &Path) -> Result<(), String> {
         let renderer = Renderer::new(Backend::Software).map_err(|e| e.to_string())?;
         for task in Task::ALL {
-            let bytes = icon(&renderer, task)?;
-            let name = task.icon();
-            let temp = dir.join(format!("{name}.tmp"));
-            let write = || -> io::Result<()> {
-                use std::io::Write;
-                let mut file = std::fs::File::create(&temp)?;
-                file.write_all(&bytes)?;
-                file.sync_all()?;
-                drop(file);
-                std::fs::rename(&temp, dir.join(name))
-            };
-            write().map_err(|e| e.to_string())?;
+            put_icon(dir, &task.icon(), &icon(&renderer, task)?).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -85,55 +94,59 @@ impl Shell for Windows {
     }
 }
 
+fn put_icon(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let temp = snip_output::write_unique(dir, &format!("{name}.tmp"), bytes)?;
+    std::fs::rename(&temp, dir.join(name)).inspect_err(|_| {
+        let _ = std::fs::remove_file(temp);
+    })
+}
+
+fn associate(
+    exe: &Path,
+    store: &mut dyn Store,
+    shell: &mut dyn Shell,
+    on: bool,
+    setup: bool,
+) -> Result<(), String> {
+    open_with::apply(store, exe, on, setup, || shell.changed()).map_err(|e| e.to_string())
+}
+
 fn register(
     exe: &Path,
-    dir: &Path,
+    choice: Option<bool>,
     store: &mut dyn Store,
     shell: &mut dyn Shell,
 ) -> Result<(), String> {
-    let journal = dir.join(JOURNAL);
-    if dir.try_exists().map_err(|e| e.to_string())?
-        && !journal.try_exists().map_err(|e| e.to_string())?
-    {
-        return Err("The shell folder is already in use".into());
-    }
-    let result = open_with::install(&journal, store, exe);
-    shell.changed();
-    result.map_err(|e| e.to_string())?;
-    shell.icons(dir)?;
-    shell.publish(exe, dir)
+    let dir = exe.with_file_name(FOLDER);
+    let result = choice
+        .map(|on| associate(exe, store, shell, on, true))
+        .transpose();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    shell.icons(&dir)?;
+    shell.publish(exe, &dir)?;
+    result.map(|_| ())
 }
 
-fn remove(dir: &Path, store: &mut dyn Store, shell: &mut dyn Shell) -> Result<(), String> {
-    let journal = dir.join(JOURNAL);
-    if !journal.try_exists().map_err(|e| e.to_string())? {
-        return Ok(());
-    }
+fn remove(exe: &Path, store: &mut dyn Store, shell: &mut dyn Shell) -> Result<(), String> {
+    let dir = exe.with_file_name(FOLDER);
+    let result = associate(exe, store, shell, false, true);
     shell.clear()?;
     for task in Task::ALL {
-        let name = task.icon();
-        for path in [dir.join(&name), dir.join(format!("{name}.tmp"))] {
-            if let Err(e) = std::fs::remove_file(path)
-                && e.kind() != io::ErrorKind::NotFound
-            {
-                return Err(e.to_string());
-            }
-        }
-    }
-    let restored = open_with::uninstall(&journal, store);
-    shell.changed();
-    restored.map_err(|e| e.to_string())?;
-    match std::fs::remove_dir(dir) {
-        Err(e)
-            if !matches!(
-                e.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
-            ) =>
+        if let Err(e) = std::fs::remove_file(dir.join(task.icon()))
+            && e.kind() != io::ErrorKind::NotFound
         {
-            Err(e.to_string())
+            return Err(e.to_string());
         }
-        _ => Ok(()),
     }
+    if let Err(e) = std::fs::remove_dir(dir)
+        && !matches!(
+            e.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+        )
+    {
+        return Err(e.to_string());
+    }
+    result
 }
 
 // Explorer can select the exact physical size for the usual taskbar DPIs.

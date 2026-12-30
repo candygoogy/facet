@@ -29,6 +29,11 @@ pub fn diff(before: &str, after: &str) -> Vec<String> {
     for entry in entries {
         let x = b.get(entry).copied().unwrap_or(ABSENT);
         let y = a.get(entry).copied().unwrap_or(ABSENT);
+        // Facet never removes shared extension keys. Only additions that
+        // regsnap actually inspected and found empty are harmless.
+        if x == ABSENT && y == "<empty>" && snip_win::open_with::shared_key(entry) {
+            continue;
+        }
         if x != y {
             out.push(format!("- {entry} = {x}"));
             out.push(format!("+ {entry} = {y}"));
@@ -70,6 +75,26 @@ mod tests {
     use super::*;
 
     const BEFORE: &str = "HKCU\\A = <exists>\nHKCU\\A\\x = dword:1\nHKCU\\A\\y = sz:hi\n";
+
+    #[test]
+    fn windows_review_ignore_only_new_empty_shared_keys() {
+        let base = r"HKCU\Software\Classes";
+        for key in [r".png", r".webp\OpenWithProgids", r".mp4\OpenWithProgids"] {
+            let line = format!(r"{base}\{key} = <empty>");
+            assert!(!diff("", &line.replace("<empty>", "<exists>")).is_empty());
+            assert!(diff("", &line).is_empty());
+            assert!(!diff(&line, "").is_empty());
+            assert!(!diff("", &format!("{line}\n{base}\\{key}\\Facet.Media = sz:")).is_empty());
+        }
+        for key in [
+            r".gif",
+            r"Facet.Media",
+            r"Applications\facet.exe",
+            r".png\other",
+        ] {
+            assert!(!diff("", &format!(r"{base}\{key} = <empty>")).is_empty());
+        }
+    }
 
     #[test]
     fn a_changed_value_is_reported_with_both_sides() {

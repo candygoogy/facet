@@ -96,6 +96,11 @@ pub trait Store {
     /// Deletes `key` itself if it holds no value and no subkey, so a key a feature created
     /// goes once its values are put back. A store that only holds values does nothing.
     fn remove_empty_key(&mut self, _key: &str) {}
+    /// Leave other people's contents alone. Report a refused empty-key removal.
+    fn prune_owned(&mut self, key: &str) -> Result<(), WinError> {
+        self.remove_empty_key(key);
+        Ok(())
+    }
     /// The names of `key`'s direct subkeys (none when it is missing). A store that only
     /// holds values has none.
     fn subkeys(&self, _key: &str) -> Vec<String> {
@@ -118,6 +123,16 @@ pub trait Store {
 pub struct RegistryStore;
 
 impl Store for RegistryStore {
+    fn prune_owned(&mut self, key: &str) -> Result<(), WinError> {
+        self.remove_empty_key(key);
+        if hkcu_subkey(key).and_then(key_counts) == Some((0, 0)) {
+            return Err(WinError::failed(
+                "Windows could not remove an empty application key",
+            ));
+        }
+        Ok(())
+    }
+
     fn read_original(&self, key: &str, value: &str, numbers: bool) -> Result<Original, WinError> {
         let subkey = hkcu_subkey(key).ok_or_else(|| WinError::failed("invalid journal key"))?;
         journal_original(reg_read_checked(subkey, value)?, numbers)
@@ -128,8 +143,10 @@ impl Store for RegistryStore {
     }
 
     fn read_registration(&self, key: &str, value: &str) -> Result<Option<String>, WinError> {
-        // A command written over a DWORD would change its type to REG_SZ.
-        self.read_original(key, value, false).map(|(data, _)| data)
+        let subkey =
+            hkcu_subkey(key).ok_or_else(|| WinError::failed("invalid registration key"))?;
+        let prog_id = key.ends_with(r"\OpenWithProgids") && !value.is_empty();
+        registration_data(reg_read_checked(subkey, value)?, prog_id)
     }
 
     fn read(&self, key: &str, value: &str) -> Option<String> {
@@ -502,6 +519,16 @@ fn registry_write(
             .ok_or_else(|| WinError::failed("journal: the value does not fit its registry type"))
     })
     .transpose()
+}
+
+// Explorer accepts an empty REG_NONE for an OpenWithProgids name only.
+fn registration_data(raw: Option<RawValue>, prog_id: bool) -> Result<Option<String>, WinError> {
+    match raw {
+        Some((windows::Win32::System::Registry::REG_NONE, data)) if prog_id && data.is_empty() => {
+            Ok(Some(String::new()))
+        }
+        raw => journal_original(raw, false).map(|(data, _)| data),
+    }
 }
 
 /// Keep read errors distinct from absent values, both before a change and when
@@ -1057,6 +1084,18 @@ mod tests {
         j.restore(&mut store, "print-screen").unwrap();
         assert_eq!(store.read(KEY, VALUE).as_deref(), Some("1"));
         assert!(Journal::open(&file.0).unwrap().pending().is_empty());
+    }
+
+    #[test]
+    fn windows_review_only_empty_prog_ids_allow_reg_none() {
+        use windows::Win32::System::Registry::{REG_BINARY, REG_MULTI_SZ, REG_NONE};
+        let raw = Some((REG_NONE, Vec::new()));
+        assert!(journal_original(raw.clone(), false).is_err());
+        assert!(registration_data(raw.clone(), false).is_err());
+        assert_eq!(registration_data(raw, true).unwrap().as_deref(), Some(""));
+        for ty in [REG_NONE, REG_BINARY, REG_MULTI_SZ, REG_DWORD, REG_QWORD] {
+            assert!(registration_data(Some((ty, vec![0; 8])), true).is_err());
+        }
     }
 
     /// Raw registry values in memory. All calls use the production conversions.

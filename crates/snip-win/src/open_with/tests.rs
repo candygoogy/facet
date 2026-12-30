@@ -9,6 +9,7 @@ struct Memory {
     keys: BTreeSet<String>,
     values: BTreeMap<(String, String), String>,
     fail: Option<String>,
+    arriving: Option<String>,
 }
 
 impl Store for Memory {
@@ -17,6 +18,13 @@ impl Store for Memory {
     }
 
     fn remove_empty_key(&mut self, key: &str) {
+        if self.arriving.as_deref() == Some(key) {
+            self.write(key, "Arrived", Some("new"));
+        }
+        assert!(
+            !shared_key(key),
+            "shared keys are never deletion candidates"
+        );
         if !self.values.keys().any(|(k, _)| k == key)
             && !self.keys.iter().any(|k| k.starts_with(&format!(r"{key}\")))
         {
@@ -46,29 +54,23 @@ impl Store for Memory {
     }
 }
 
-fn journal(name: &str) -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/tmp")
-        .join(format!("open-with-{name}-{}.toml", std::process::id()))
-}
-
 #[test]
-fn upgrade_preserves_first_originals_and_shared_keys() {
-    let file = journal("upgrade");
+fn upgrade_preserves_neighbours_and_shared_keys() {
     let mut store = Memory::default();
     let png = format!(r"{ROOT}\.png");
+    let app = format!(r"{ROOT}\{APP}");
     store.write(&png, "", Some("original"));
+    store.write(&app, "Other", Some("untouched"));
     store.write(&format!(r"{png}\OpenWithProgids"), "Example", Some(""));
-    store.keys.insert(format!(r"{ROOT}\.bmp"));
-    let cmd = format!(r"{ROOT}\{APP}\shell\open\command");
-    store.write(&cmd, "", Some("旧"));
-    let before = store.clone();
-    for dir in ["one", "two Ω", "two Ω"] {
-        let exe = format!(r"D:\{dir}\Facet\facet.exe");
-        install(&file, &mut store, Path::new(&exe)).unwrap();
+    let before = store.values.clone();
+    let cmd = format!(r"{app}\shell\open\command");
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+    let exe = base.join("two Ω").join("facet.exe");
+    for path in [base.join("one").join("facet.exe"), exe.clone(), exe.clone()] {
+        apply(&mut store, &path, true, true, || {}).unwrap();
         assert_eq!(
             store.read(&cmd, ""),
-            Some(format!(r#""{exe}" --open-with "%1""#))
+            Some(format!(r#""{}" --open-with "%1""#, path.display()))
         );
         assert_eq!(store.read(&png, "").as_deref(), Some("original"));
         let mut fp = Footprint::default();
@@ -85,32 +87,75 @@ fn upgrade_preserves_first_originals_and_shared_keys() {
                 .any(|(key, name)| key == &png && name.is_empty())
         );
     }
-    uninstall(&file, &mut store).unwrap();
-    uninstall(&file, &mut store).unwrap();
-    assert_eq!(store, before);
+    for _ in 0..2 {
+        apply(&mut store, &exe, false, true, || {}).unwrap();
+    }
+    assert_eq!(store.values, before);
+    assert!(store.has_key(&app));
+    assert!(store.has_key(&format!(r"{ROOT}\.bmp\OpenWithProgids")));
+    assert!(!store.has_key(&format!(r"{ROOT}\{CLASS}")));
+    assert!(!store.has_key(&cmd));
 }
 
 #[test]
-fn failed_write_rolls_back_and_a_failed_removal_survives_restart() {
-    let file = journal("failure");
-    let mut store = Memory::default();
+fn interrupted_writes_and_removals_recover_without_a_record() {
     let exe = Path::new(r"D:\Facet\facet.exe");
-    let key = format!(r"{ROOT}\.webp\OpenWithProgids");
-    store.fail = Some(key.clone());
-    assert!(install(&file, &mut store, exe).is_err());
-    assert!(store.keys.is_empty());
-    assert!(store.values.is_empty());
-    store.fail = None;
-    install(&file, &mut store, exe).unwrap();
-    store.fail = Some(key.clone());
-    assert!(uninstall(&file, &mut store).is_err());
-    assert!(file.is_file());
-    store.fail = None;
-    store.write(&key, "Added later", Some(""));
-    uninstall(&file, &mut store).unwrap();
+    for entry in entries("") {
+        let mut store = Memory {
+            fail: Some(entry.key.clone()),
+            ..Memory::default()
+        };
+        assert!(apply(&mut store, exe, true, true, || {}).is_err());
+        let mut interrupted = store.clone();
+        interrupted.fail = None;
+        apply(&mut interrupted, exe, false, true, || {}).unwrap();
+        assert!(interrupted.values.is_empty());
+        store.fail = None;
+        apply(&mut store, exe, true, true, || {}).unwrap();
+        store.fail = Some(entry.key.clone());
+        assert!(apply(&mut store, exe, false, true, || {}).is_err());
+        store.fail = None;
+        store.write(&entry.key, "Added later", Some("mine"));
+        apply(&mut store, exe, false, true, || {}).unwrap();
+        assert_eq!(store.values.len(), 1);
+        assert_eq!(
+            store.read(&entry.key, "Added later").as_deref(),
+            Some("mine")
+        );
+        assert!(store.has_key(&entry.key));
+    }
+}
+
+#[test]
+fn windows_review_do_not_remove_a_living_installation() {
+    let mut store = Memory::default();
+    let exe = std::env::current_exe().unwrap();
+    let other = Path::new(r"D:\Facet\facet.exe");
+    apply(&mut store, other, true, true, || {}).unwrap();
+    let cmd = format!(r"{ROOT}\{APP}\shell\open\command");
+    for value in [
+        format!(r#""{}" --open-with "%1""#, exe.display()),
+        "unrecognised".into(),
+    ] {
+        store.write(&cmd, "", Some(&value));
+        let before = store.clone();
+        apply(&mut store, other, false, true, || {}).unwrap();
+        assert!(apply(&mut store, other, true, true, || {}).is_err());
+        assert_eq!(store, before);
+    }
+}
+
+#[test]
+fn another_name_arriving_during_removal_keeps_its_key() {
+    let exe = Path::new(r"D:\Facet\facet.exe");
+    let key = format!(r"{ROOT}\{APP}\SupportedTypes");
+    let mut store = Memory::default();
+    apply(&mut store, exe, true, true, || {}).unwrap();
+    store.arriving = Some(key.clone());
+    apply(&mut store, exe, false, true, || {}).unwrap();
+    assert!(store.has_key(&key));
+    assert_eq!(store.read(&key, "Arrived").as_deref(), Some("new"));
     assert_eq!(store.values.len(), 1);
-    assert_eq!(store.read(&key, "Added later").as_deref(), Some(""));
-    assert_eq!(store.keys.len(), 2);
 }
 
 #[test]

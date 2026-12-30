@@ -3197,6 +3197,7 @@ pub struct App {
     /// The settings file could not be read at the start, nor since: the defaults are in use
     /// with automatic saving off, and no Windows setting is touched.
     settings_unreadable: bool,
+    pub(crate) open_with: crate::shell_setup::Live,
     /// It could be read, at the start or since.
     settings_read: bool,
     /// The `last_tool` it named when it was last read, and the one Core gave to be written
@@ -3570,6 +3571,7 @@ impl App {
             session_refused: 0,
             held: Held::default(),
             settings_unreadable,
+            open_with: Default::default(),
             settings_read: !settings_unreadable,
             tool_said: (last_tool, None),
             settings_failing: false,
@@ -4408,6 +4410,15 @@ impl App {
     /// ([`Overlay::poll_text`]). Its toast and card show on turns of their own,
     /// once the copy has answered, over the overlay's exit fade ([`next_show`]).
     pub fn run(&mut self) {
+        // Run after the launch command. No registry access on the capture thread.
+        if !cfg!(any(test, feature = "test-hooks")) {
+            self.open_with.notify = Some(self.handle());
+            self.handle().post(|app| {
+                if !app.settings_unreadable {
+                    app.open_with.apply(app.settings.general.open_with);
+                }
+            });
+        }
         // A key's trigger waits for this thread to take it up, so under load (a build on
         // every core) it should not queue behind normal threads. ABOVE_NORMAL, one step:
         // this thread also paints and follows drags, and raising it further would let a
@@ -10185,7 +10196,13 @@ impl App {
             SettingsFound::Missing if self.settings_unreadable => {
                 self.apply_reading(SettingsRead::default(), Arc::default());
             }
-            SettingsFound::Missing => {}
+            SettingsFound::Missing => {
+                self.open_with.apply(false);
+                self.settings.general.open_with = false;
+                if let Some(waiting) = self.deferred.as_mut() {
+                    waiting.general.open_with = false;
+                }
+            }
             SettingsFound::Failed => self.settings_failed(),
         }
         self.retry_failed_keys();
@@ -10285,6 +10302,7 @@ impl App {
     /// read at the start also brings what waited for it ([`App::apply_now`]).
     fn apply_reading(&mut self, reading: SettingsRead, text: Arc<str>) {
         self.tell_wrong(&reading.wrong);
+        self.open_with.apply(reading.settings.general.open_with);
         self.keep_reading(reading, text);
     }
 
@@ -10370,6 +10388,14 @@ impl App {
             if !self.held.settings_not_saved {
                 self.settings_toast(SETTINGS_NOT_SAVED);
             }
+        }
+    }
+
+    pub(crate) fn open_with_failed(&mut self) {
+        if self.open_with.status(false) == snip_ipc::OpenWithState::Failed
+            && !self.capture_in_progress()
+        {
+            self.settings_toast("Couldn’t update Open with. Try again in Settings");
         }
     }
 

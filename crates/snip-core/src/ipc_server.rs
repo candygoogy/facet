@@ -316,6 +316,11 @@ pub(crate) fn answer_client(
             Some(false) => refused("Windows notifications are unavailable"),
             None => refused(CLOSING),
         },
+        Request::OpenWithStatus { retry } => app
+            .call(move |a| Reply::OpenWith {
+                state: a.open_with.status(retry),
+            })
+            .unwrap_or_else(|| refused(CLOSING)),
         Request::SettingsStatus(audio) => {
             // Off takes effect in its turn, before any recording asked for later, also when
             // Core is in a dialog and nobody waits for this answer any more.

@@ -67,6 +67,11 @@ pub enum Request {
     Status,
     /// Apply any explicit Settings clicks and report the live defaults.
     SettingsStatus(AudioChanges),
+    /// Read the result of applying the saved Explorer preference.
+    OpenWithStatus {
+        /// Retry the last failed change. The caller cannot select a new preference.
+        retry: bool,
+    },
     /// Show one plain notification if Windows has never had one from Facet, so Windows
     /// lists Facet in its notification settings; answered `Ok` once it is handed to
     /// Windows, `Refused` when Core can't show notifications.
@@ -166,12 +171,32 @@ pub struct RecordingAudio {
     pub system_sound: bool,
 }
 
+/// Whether Windows has applied the Open with preference.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum OpenWithState {
+    /// The listed file types are registered.
+    On,
+    /// This installation has no registration.
+    Off,
+    /// Checking or applying the latest change.
+    Pending,
+    /// Windows failed to apply the preference, possibly part way through.
+    Failed,
+    /// Settings are unreadable or this is not an installed copy.
+    Unavailable,
+}
+
 /// Core's answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, tag = "type")]
 pub enum Reply {
     /// Done.
     Ok,
+    /// Answer to OpenWithStatus.
+    OpenWith {
+        /// The last verified result.
+        state: OpenWithState,
+    },
     /// Core's state.
     Status {
         /// Live defaults, only for SettingsStatus. Older clients reject extra fields.

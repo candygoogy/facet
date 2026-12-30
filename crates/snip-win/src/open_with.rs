@@ -1,9 +1,8 @@
-//! Per-user Open with entries. Setup asks Core to write them once, after replacing
-//! the files. A separate journal keeps upgrades out of a running Core's settings.
+//! Per-user Open with entries, independent of default applications.
 
 use std::path::Path;
 
-use crate::{Footprint, Journal, Store, WinError};
+use crate::{Footprint, Store, WinError};
 
 /// What Explorer can hand us. Each document gets its own launch and window.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -52,12 +51,6 @@ struct Entry {
     data: String,
 }
 
-impl Entry {
-    fn id(&self) -> String {
-        format!("{}:{}", self.key, self.name)
-    }
-}
-
 fn entries(exe: &str) -> Vec<Entry> {
     let mut list = Vec::new();
     let mut add = |key: &str, name, data: &str| {
@@ -67,24 +60,17 @@ fn entries(exe: &str) -> Vec<Entry> {
             data: data.to_owned(),
         });
     };
+    let command = format!(r#""{exe}" --open-with "%1""#);
+    let icon = format!(r#""{exe}",0"#);
+    for base in [CLASS, APP] {
+        add(&format!(r"{base}\shell\open\command"), "", &command);
+    }
     add(CLASS, "", "Facet media");
     add(APP, "FriendlyAppName", "Facet");
     for base in [CLASS, APP] {
-        add(
-            &format!(r"{base}\DefaultIcon"),
-            "",
-            &format!(r#""{exe}",0"#),
-        );
-        add(
-            &format!(r"{base}\shell\open"),
-            "MultiSelectModel",
-            "Document",
-        );
-        add(
-            &format!(r"{base}\shell\open\command"),
-            "",
-            &format!(r#""{exe}" --open-with "%1""#),
-        );
+        add(&format!(r"{base}\DefaultIcon"), "", &icon);
+        let verb = format!(r"{base}\shell\open");
+        add(&verb, "MultiSelectModel", "Document");
     }
     for &(ext, _) in TYPES {
         add(&format!(r"{APP}\SupportedTypes"), ext, "");
@@ -93,23 +79,23 @@ fn entries(exe: &str) -> Vec<Entry> {
     list
 }
 
-// Include intermediate keys created by RegSetKeyValueW. An empty .png or shell
-// key that existed before install must still exist afterwards.
+// Include intermediate keys created by RegSetKeyValueW.
 fn keys(entries: &[Entry]) -> Vec<&str> {
-    let mut keys = Vec::new();
+    let mut paths = std::collections::BTreeSet::new();
     for entry in entries {
         let mut key = entry.key.as_str();
-        while key != ROOT {
-            keys.push(key);
-            let Some((parent, _)) = key.rsplit_once('\\') else {
-                break;
-            };
-            key = parent;
+        while key != ROOT && paths.insert(key) {
+            key = key.rsplit_once('\\').map_or(ROOT, |(parent, _)| parent);
         }
     }
-    keys.sort_unstable();
-    keys.dedup();
-    keys
+    paths.into_iter().collect()
+}
+
+/// Shared extension keys that may remain empty after uninstall.
+pub fn shared_key(key: &str) -> bool {
+    TYPES.iter().any(|(ext, _)| {
+        key == format!(r"{ROOT}\{ext}") || key == format!(r"{ROOT}\{ext}\OpenWithProgids")
+    })
 }
 
 /// Include every key and value in regsnap, including the shared extension keys.
@@ -153,88 +139,82 @@ pub fn normal_rights() -> bool {
     }
 }
 
-/// Register an installed executable. Never run this on a normal launch.
-/// The caller notifies Explorer after success or rollback.
-pub fn install(file: &Path, store: &mut dyn Store, exe: &Path) -> Result<(), WinError> {
-    let exe = exe
+/// Check before any write. Facet creates its commands first and removes
+/// them last, so a failed run still identifies its installation on retry.
+fn commands(store: &dyn Store, exe: &Path) -> Result<Option<bool>, WinError> {
+    let mut present = false;
+    for base in [CLASS, APP] {
+        let key = format!(r"{ROOT}\{base}\shell\open\command");
+        if let Some(command) = store.read_registration(&key, "")? {
+            let other = command
+                .strip_prefix('"')
+                .and_then(|s| s.split_once('"'))
+                .map(|(p, _)| Path::new(p))
+                .filter(|p| p.is_absolute());
+            if !other.is_some_and(|p| {
+                p.as_os_str().eq_ignore_ascii_case(exe.as_os_str())
+                    || matches!(p.try_exists(), Ok(false))
+            }) {
+                return Ok(None);
+            }
+            present = true;
+        }
+    }
+    Ok(Some(present))
+}
+
+/// Set or remove only Facet's values. Setup also cleans up empty private
+/// keys left by an interrupted removal. Ordinary startup does no such work.
+pub fn apply(
+    store: &mut dyn Store,
+    exe: &Path,
+    on: bool,
+    setup: bool,
+    changed: impl FnOnce(),
+) -> Result<(), WinError> {
+    let path = exe
         .to_str()
         .filter(|s| exe.is_absolute() && !s.contains(['"', '\0']))
         .ok_or_else(|| WinError::failed("Open with: invalid application path"))?;
-    let mut journal = Journal::open(file)?;
-    let list = entries(exe);
-    let mut changes = Vec::new();
-    for e in &list {
-        let old = store.read_original(&e.key, e.name, false)?;
-        if journal.recorded(&e.id()).is_none() || old.0.as_ref() != Some(&e.data) {
-            changes.push((e.id(), e, old));
+    let present = match commands(store, exe)? {
+        None if on => return Err(WinError::failed("Another installation owns Open with")),
+        None => return Ok(()),
+        Some(false) if !on && !setup => return Ok(()),
+        Some(present) => present,
+    };
+    let mut list = entries(path);
+    if !on {
+        list.reverse();
+    }
+    let mut wrote = false;
+    let result = (|| {
+        for e in list.iter().filter(|_| on || present) {
+            let want = on.then_some(e.data.as_str());
+            if store.read_registration(&e.key, e.name)?.as_deref() == want {
+                continue;
+            }
+            wrote = true;
+            store.write(&e.key, e.name, want);
+            if store.read_registration(&e.key, e.name)?.as_deref() != want {
+                return Err(WinError::failed("Windows refused the Open with change"));
+            }
         }
-    }
-    // Record key ownership as metadata, never as a value in a shared key.
-    // The entire set, including typed originals, reaches disk before the first write.
-    let absent: Vec<_> = keys(&list)
-        .into_iter()
-        .filter(|key| !store.has_key(key))
-        .collect();
-    let originals = changes
-        .iter_mut()
-        .map(|(id, e, old)| (id.as_str(), e.key.as_str(), e.name, std::mem::take(old)));
-    let markers = absent
-        .iter()
-        .map(|key| (*key, "absent", *key, (None, None)));
-    journal.record_originals(originals.chain(markers))?;
-    for (id, e, _) in changes {
-        if let Err(error) = journal.change(store, &id, &e.key, e.name, Some(&e.data)) {
-            restore(&mut journal, store)?;
-            return Err(error);
+        if !on {
+            // RegDeleteKeyW removes a value that arrived after an empty check.
+            // Never prune a shared extension, OpenWithProgids or Applications.
+            let owned = [CLASS, APP].map(|base| format!(r"{ROOT}\{base}"));
+            for key in keys(&list).into_iter().rev() {
+                if owned.iter().any(|prefix| key.starts_with(prefix)) {
+                    store.prune_owned(key)?;
+                }
+            }
         }
+        Ok(())
+    })();
+    if wrote {
+        changed();
     }
-    Ok(())
-}
-
-/// Restore first-install values after any number of upgrades. A failed
-/// restoration leaves its entry and the key ownership records for a retry.
-pub fn uninstall(file: &Path, store: &mut dyn Store) -> Result<(), WinError> {
-    let mut journal = Journal::open(file)?;
-    restore(&mut journal, store)?;
-    match std::fs::remove_file(file) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(WinError::from_io("Open with: remove journal", &e)),
-    }
-}
-
-fn restore(journal: &mut Journal, store: &mut dyn Store) -> Result<(), WinError> {
-    let list = entries("");
-    let keys = keys(&list);
-    let mut values = Vec::new();
-    let mut absent = Vec::new();
-    for id in journal.pending() {
-        let target = journal.recorded(&id);
-        if keys.contains(&id.as_str()) && target == Some(("absent", id.as_str())) {
-            absent.push(id);
-        } else if list
-            .iter()
-            .any(|e| e.id() == id && target == Some((&e.key, e.name)))
-        {
-            values.push(id);
-        } else {
-            return Err(WinError::failed("Open with: unknown journal entry"));
-        }
-    }
-    journal.restore_together(store, values.iter().rev().map(String::as_str))?;
-    absent.sort_unstable();
-    for key in absent.iter().rev() {
-        store.remove_empty_key(key);
-    }
-    // Retire the metadata only after all real values have been restored.
-    struct Markers;
-    impl Store for Markers {
-        fn read(&self, _: &str, _: &str) -> Option<String> {
-            None
-        }
-        fn write(&mut self, _: &str, _: &str, _: Option<&str>) {}
-    }
-    journal.restore_together(&mut Markers, absent.iter().map(String::as_str))
+    result
 }
 
 #[cfg(test)]

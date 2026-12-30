@@ -141,8 +141,24 @@ pub fn snapshot() -> String {
     let fp = registry_footprint();
     let mut lines: Vec<String> = Vec::new();
     for key in fp.keys() {
-        let exists = hkcu_subkey(key).is_some_and(|s| key_counts(s).is_some());
-        let state = if exists { "<exists>" } else { "<absent>" };
+        let counts = hkcu_subkey(key).and_then(key_counts);
+        let state = match counts {
+            None => "<absent>",
+            Some((0, 0)) if crate::open_with::shared_key(key) => "<empty>",
+            // A new extension can contain just the empty shared child.
+            Some((1, 0))
+                if crate::open_with::shared_key(key)
+                    && key
+                        .rsplit_once('\\')
+                        .is_some_and(|(_, leaf)| leaf.starts_with('.'))
+                    && hkcu_subkey(key)
+                        .and_then(|s| key_counts(&format!(r"{s}\OpenWithProgids")))
+                        == Some((0, 0)) =>
+            {
+                "<empty>"
+            }
+            _ => "<exists>",
+        };
         lines.push(format!("{key} = {state}"));
     }
     for (key, value) in fp.values() {
