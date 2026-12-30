@@ -186,7 +186,7 @@ fn summary(model: &Entity<Model>, m: &Model) -> AnyElement {
 
 impl Model {
     // Only poll a change that is still in flight, and never replay an old click.
-    pub(super) fn ask_open_with(&mut self, retry: bool, cx: &mut gpui::Context<Self>) {
+    pub(super) fn ask_open_with(&mut self, cx: &mut gpui::Context<Self>) {
         use snip_ipc::{OpenWithState, Reply, Request};
         self.open_with_request += 1;
         let request = self.open_with_request;
@@ -198,7 +198,7 @@ impl Model {
                     .background_executor()
                     .spawn(async move {
                         core.send(Request::OpenWithStatus {
-                            retry: retry && attempt == 0,
+                            retry: attempt == 0,
                         })
                     })
                     .await;
@@ -233,29 +233,30 @@ impl Model {
     }
 }
 
-fn open_with_card(model: &Entity<Model>, cx: &App) -> AnyElement {
+pub(super) fn open_with_line(m: &Model) -> (&'static str, bool) {
     use snip_ipc::OpenWithState::*;
-    let m = model.read(cx);
     let on = m.settings().general.open_with;
     let state = m.open_with;
-    let saving = m.writing.is_some() || !m.queued.is_empty();
-    let failure = !saving
-        && (state == Some(Failed) || matches!((state, on), (Some(On), false) | (Some(Off), true)));
-    let line = if m.core_down {
-        "Facet will apply this setting when it starts"
-    } else if failure {
-        if on {
-            "Saved as on. Windows couldn’t add Facet"
-        } else {
-            "Saved as off. Windows couldn’t remove Facet"
-        }
-    } else if state == Some(Unavailable) {
-        "Couldn’t check Open with in Windows"
-    } else if state == Some(Pending) {
-        "Updating Open with…"
-    } else {
-        "For pictures and MP4 videos. Your default apps stay the same"
-    };
+    if on != m.store.saved().general.open_with {
+        return ("Saving Open with…", false);
+    }
+    if m.core_down {
+        return ("Facet will apply this setting when it starts", false);
+    }
+    match (state, on) {
+        (Some(Pending), _) => ("Updating Open with…", false),
+        (Some(Unavailable), _) => ("Couldn’t check Open with in Windows", true),
+        (Some(Failed | Off), true) => ("Saved as on. Windows couldn’t add Facet", true),
+        (Some(Failed | On), false) => ("Saved as off. Windows couldn’t remove Facet", true),
+        _ => (
+            "For pictures and MP4 videos. Your default apps stay the same",
+            false,
+        ),
+    }
+}
+
+fn open_with_card(model: &Entity<Model>, cx: &App) -> AnyElement {
+    let (line, retry) = open_with_line(model.read(cx));
     let mut card = switch_card(
         model,
         "general.open_with",
@@ -266,14 +267,22 @@ fn open_with_card(model: &Entity<Model>, cx: &App) -> AnyElement {
     )
     .icon(glyph::FOLDER_OPEN)
     .wrap_narrow()
+    .fresh(line)
     .description(line);
-    if !m.core_down && (failure || state == Some(Unavailable)) {
+    if retry {
         let model = model.clone();
         card = card.child(
             PushButton::new("general.open_with.retry")
                 .label(TRY_AGAIN)
+                .accessible_label("Try updating Open with again")
                 .setting_selector("general.open_with.retry")
-                .on_click(move |_, _, cx| model.update(cx, |m, cx| m.ask_open_with(true, cx))),
+                .on_click(move |_, _, cx| {
+                    model.update(cx, |m, cx| {
+                        m.open_with = Some(snip_ipc::OpenWithState::Pending);
+                        m.ask_status(false, cx);
+                        cx.notify();
+                    })
+                }),
         );
     }
     card.into_any_element()

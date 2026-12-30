@@ -411,7 +411,12 @@ impl Model {
 
     fn queue(&mut self, change: Change, cx: &mut Context<Self>) {
         let online = self.store.get().general.online;
+        let before = self.settings().general.open_with;
         self.store.show(&change);
+        if self.settings().general.open_with != before {
+            self.open_with_request += 1;
+            self.open_with = Some(snip_ipc::OpenWithState::Pending);
+        }
         let next = self.store.get().general.online;
         if next != online {
             updates::shared(cx).update(cx, |u, cx| {
@@ -636,7 +641,7 @@ impl Model {
         }
         self.show_status(reply, cx);
         if !self.core_down && matches!(self.drawn_page.get(), None | Some(Page::General)) {
-            self.ask_open_with(false, cx);
+            self.ask_open_with(cx);
         }
 
         if deferred && self.recording_page {
@@ -2312,19 +2317,18 @@ mod audio_tests {
     fn windows_switches_open_with_on_general(cx: &mut TestAppContext) {
         use gpui::{KeyUpEvent, Keystroke};
         use snip_ipc::OpenWithState;
-        struct Explorer(std::sync::atomic::AtomicBool);
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Explorer(Arc<AtomicBool>);
         impl CoreLink for Explorer {
             fn send(&self, request: Request) -> Result<Reply, IpcError> {
                 if let Request::OpenWithStatus { retry } = request {
-                    let applied = retry || self.0.load(std::sync::atomic::Ordering::Relaxed);
-                    self.0.store(applied, std::sync::atomic::Ordering::Relaxed);
-                    return Ok(Reply::OpenWith {
-                        state: if applied {
-                            OpenWithState::On
-                        } else {
-                            OpenWithState::Failed
-                        },
-                    });
+                    let applied = retry && self.0.load(Ordering::Relaxed);
+                    let state = if applied {
+                        OpenWithState::On
+                    } else {
+                        OpenWithState::Failed
+                    };
+                    return Ok(Reply::OpenWith { state });
                 }
                 Fake.send(request)
             }
@@ -2341,9 +2345,10 @@ mod audio_tests {
             crate::app::init_keyboard(cx);
             cx.set_reduce_motion(true);
         });
+        let allowed = Arc::new(AtomicBool::new(false));
         let (view, cx) = cx.add_window_view(|window, cx| {
             SettingsWindow::new_hidden(
-                Arc::new(Explorer(Default::default())),
+                Arc::new(Explorer(allowed.clone())),
                 store,
                 Some(Page::General),
                 window,
@@ -2379,6 +2384,17 @@ mod audio_tests {
                 }
             }
         }
+        model.update(cx, |m, _| {
+            m.open_with = Some(OpenWithState::Failed);
+            m.writing = Some(vec![Model::turn_off()]);
+            assert!(general::open_with_line(m).1);
+            m.store
+                .show(&Change::Other(Arc::new(|s| s.general.open_with = true)));
+            assert!(general::open_with_line(m).0.starts_with("Saving"));
+            m.store.settle(None, &[]);
+            m.writing = None;
+            m.open_with = None;
+        });
         let click = |key: &'static str, cx: &mut VisualTestContext| {
             let at = cx.debug_bounds(key).expect(key).center();
             cx.simulate_click(at, Modifiers::default());
@@ -2386,15 +2402,11 @@ mod audio_tests {
         };
         click("setting-general.open_with", cx);
         assert!(cx.read(|cx| model.read(cx).settings().general.open_with));
-        assert_eq!(
-            cx.read(|cx| model.read(cx).open_with),
-            Some(OpenWithState::Failed)
-        );
+        let status = |cx: &mut VisualTestContext| cx.read(|cx| model.read(cx).open_with);
+        assert_eq!(status(cx), Some(OpenWithState::Failed));
+        allowed.store(true, Ordering::Relaxed);
         click("setting-general.open_with.retry", cx);
-        assert_eq!(
-            cx.read(|cx| model.read(cx).open_with),
-            Some(OpenWithState::On)
-        );
+        assert_eq!(status(cx), Some(OpenWithState::On));
         assert!(cx.debug_bounds("setting-general.open_with.retry").is_none());
         for enabled in [false, true] {
             click("setting-general.open_with", cx);

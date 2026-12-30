@@ -69,7 +69,7 @@ pub enum Request {
     SettingsStatus(AudioChanges),
     /// Read the result of applying the saved Explorer preference.
     OpenWithStatus {
-        /// Retry the last failed change. The caller cannot select a new preference.
+        /// Recheck the saved choice, even after success. The caller cannot select a new preference.
         retry: bool,
     },
     /// Show one plain notification if Windows has never had one from Facet, so Windows
