@@ -213,9 +213,8 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-  # Independent runners keep GPUI's feature set separate, keep snip-update off
-  # Core's critical path, and avoid contending two Fat LTO release links on one
-  # 4-core runner.
+  # One runner per local release invocation. Keep Core and Video together:
+  # splitting them changes the features Cargo enables on shared dependencies.
   programs:
     needs: paths
     if: needs.paths.outputs.desktop != 'false'
@@ -224,7 +223,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [Core, VideoUpdate, UI]
+        group: [CoreVideo, UI, Update]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -287,12 +286,12 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: programs-Core
-          path: ${{ runner.temp }}/programs/Core
+          name: programs-CoreVideo
+          path: ${{ runner.temp }}/programs/CoreVideo
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: programs-VideoUpdate
-          path: ${{ runner.temp }}/programs/VideoUpdate
+          name: programs-Update
+          path: ${{ runner.temp }}/programs/Update
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: programs-UI
