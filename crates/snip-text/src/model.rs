@@ -261,6 +261,38 @@ impl<'a> Row<'a> {
     }
 }
 
+/// The visual line holding `rows[at]`, extended left across any adjacent row that overlaps
+/// it vertically: the recogniser splits a large word from a normal-size link beside it into
+/// two lines, while a wrapped continuation begins back under the visual line's left edge (or
+/// centred under the whole visual line).
+fn visual_span(rows: &[Row<'_>], at: usize) -> (RectF, f32) {
+    let base = rows[at].rect;
+    let mut span = base;
+    let mut tall = rows[at].tall;
+    loop {
+        let prev = rows
+            .iter()
+            .enumerate()
+            .filter(|&(i, s)| {
+                i != at
+                    && s.rect.top < base.bottom
+                    && s.rect.bottom > base.top
+                    && s.rect.left < span.left
+                    && s.rect.right <= span.left + tall
+                    && span.left - s.rect.right < 2.0 * tall.max(s.tall)
+            })
+            .max_by(|(_, a), (_, b)| a.rect.right.total_cmp(&b.rect.right));
+        let Some((_, s)) = prev else {
+            break;
+        };
+        span.left = s.rect.left;
+        span.top = span.top.min(s.rect.top);
+        span.bottom = span.bottom.max(s.rect.bottom);
+        tall = tall.max(s.tall);
+    }
+    (span, tall)
+}
+
 /// The one of `rows` (from the top down) that row `at`, which ends in an address begun at
 /// `from`, goes on in: the next one of its column, beginning under the row's beginning or the
 /// address's (or both rows in the middle), unless its first word had found room behind the
@@ -276,11 +308,15 @@ fn goes_on(
 ) -> Option<usize> {
     let next = |a: usize, b: usize, from: f32| {
         let (p, q) = (&rows[a].rect, &rows[b].rect);
-        let tall = rows[a].tall.max(rows[b].tall);
+        let (pa, ta) = visual_span(rows, a);
+        let tall = ta.max(rows[b].tall);
         let near = |x: f32, y: f32| (x - y).abs() < 2.0 * tall;
-        let below = q.top > (p.top + p.bottom) / 2.0 && q.top - p.bottom < 1.5 * tall;
-        let centred = near(p.left + p.right, q.left + q.right);
-        below && (near(p.left, q.left) || near(from, q.left) || centred)
+        let below = q.top > (p.top + p.bottom) / 2.0
+            && q.top > (pa.top + pa.bottom) / 2.0
+            && q.top - pa.bottom < 1.5 * tall;
+        let centred =
+            near(p.left + p.right, q.left + q.right) || near(pa.left + pa.right, q.left + q.right);
+        below && (near(p.left, q.left) || near(pa.left, q.left) || near(from, q.left) || centred)
     };
     let close = |a: usize, b: usize| (rows[a].rect.top - rows[b].rect.top).abs() <= reach;
     let after = |a: usize, from: f32| {
@@ -870,6 +906,121 @@ mod tests {
             want[at] = "[REDACTED]";
             assert_eq!(copied(&r, at), want.join(" "));
         }
+    }
+
+    /// A link standing behind larger text on the same visual line (which OCR splits into
+    /// two lines) is followed into the wrapped line below, both left-aligned and centred,
+    /// while a distant column on the left is not joined.
+    #[test]
+    fn a_link_behind_larger_text_is_followed_into_the_next_line() {
+        let word = |text: &str, left: f32, top: f32, right: f32, bottom: f32| Word {
+            text: text.to_owned(),
+            rect: RectF {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            height: None,
+        };
+        // Left-aligned: large word on the left, normal link beside it, continuation under the
+        // large word's left edge.
+        let left_aligned = Recognised {
+            lines: vec![
+                Line {
+                    words: vec![word("Notice", 20.0, 10.0, 180.0, 42.0)],
+                },
+                Line {
+                    words: vec![word(
+                        "https://portal.example.com/reset?",
+                        192.0,
+                        24.0,
+                        460.0,
+                        38.0,
+                    )],
+                },
+                Line {
+                    words: vec![
+                        word(
+                            "user=anna_smith&code=48213907&next=home",
+                            20.0,
+                            46.0,
+                            360.0,
+                            60.0,
+                        ),
+                        word("or", 368.0, 46.0, 384.0, 60.0),
+                        word("call", 392.0, 46.0, 420.0, 60.0),
+                        word("me.", 428.0, 46.0, 452.0, 60.0),
+                    ],
+                },
+            ],
+        };
+        for over in [
+            left_aligned.lines[1].words[0].rect,
+            left_aligned.lines[2].words[0].rect,
+        ] {
+            let text = crate::all_text(&left_aligned, &[over]);
+            assert!(!text.contains("portal.example.com"), "{text:?}");
+            assert!(!text.contains("anna_smith"), "{text:?}");
+            assert!(!text.contains("48213907"), "{text:?}");
+            assert!(text.contains("Notice"), "{text:?}");
+            assert!(text.contains("call me."), "{text:?}");
+        }
+
+        // Centred, with generous line height: large word + link span 100..520 (centre 310),
+        // continuation spans 160..460 (centre 310).
+        let centred = Recognised {
+            lines: vec![
+                Line {
+                    words: vec![word("Reset", 100.0, 10.0, 210.0, 50.0)],
+                },
+                Line {
+                    words: vec![word(
+                        "https://portal.example.com/reset?",
+                        222.0,
+                        23.0,
+                        520.0,
+                        37.0,
+                    )],
+                },
+                Line {
+                    words: vec![word(
+                        "user=anna_smith&code=48213907&next=home",
+                        160.0,
+                        58.0,
+                        460.0,
+                        72.0,
+                    )],
+                },
+            ],
+        };
+        for over in [
+            centred.lines[1].words[0].rect,
+            centred.lines[2].words[0].rect,
+        ] {
+            let text = crate::all_text(&centred, &[over]);
+            assert!(!text.contains("portal.example.com"), "{text:?}");
+            assert!(!text.contains("48213907"), "{text:?}");
+            assert!(text.contains("Reset"), "{text:?}");
+        }
+
+        // Separate column far to the left: must not be joined into the right column's link.
+        let two_columns = Recognised {
+            lines: vec![
+                Line {
+                    words: vec![word("Sidebar", 20.0, 10.0, 100.0, 40.0)],
+                },
+                Line {
+                    words: vec![word("https://example.com/", 300.0, 22.0, 560.0, 36.0)],
+                },
+                Line {
+                    words: vec![word("account", 20.0, 46.0, 220.0, 60.0)],
+                },
+            ],
+        };
+        let text = crate::all_text(&two_columns, &[two_columns.lines[1].words[0].rect]);
+        assert!(text.contains("Sidebar"), "{text:?}");
+        assert!(text.contains("account"), "{text:?}");
     }
 
     #[test]
