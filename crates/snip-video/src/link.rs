@@ -12,7 +12,6 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use snip_ipc::{RecState, Request};
-use snip_win::transfer_file::recording::ClipFolder;
 use tracing::{info, warn};
 
 /// Core's `SNIP_DATA_DIR`: when set, Core's settings, data and pipe are that folder's own.
@@ -146,9 +145,6 @@ pub fn core_pipe() -> Option<String> {
 #[derive(Default)]
 struct Pending {
     state: Option<RecState>,
-    /// A normal Stop may have just missed the departing Core. Retain the
-    /// job until Core processes the report, or let the next start offer it.
-    delivery: Option<Arc<ClipFolder>>,
     /// Counts the reports; `sent` is the last one Core took.
     made: u64,
     sent: u64,
@@ -178,40 +174,14 @@ pub fn init(core_pipe: String) {
     });
 }
 
-fn delivered(folder: &ClipFolder) {
-    if let Err(e) = folder.shown(std::time::SystemTime::now()) {
-        warn!(kind = ?e.kind(), "record: cannot retire the temporary recording");
-    }
-}
-
-pub(crate) fn report_for_core(
-    state: &RecState,
-    folder: Option<Arc<ClipFolder>>,
-    quitting: bool,
-) -> (RecState, Option<Arc<ClipFolder>>) {
-    if let (RecState::Finished { opened, path, .. }, Some(folder)) = (state, folder) {
-        if *opened {
-            delivered(&folder);
-        } else if quitting {
-            return (RecState::Kept { path: path.clone() }, None);
-        } else {
-            return (state.clone(), Some(folder));
-        }
-    }
-    (state.clone(), None)
-}
-
-/// Tells Core the latest state. An offer has no ordinary Finished
-/// report, so it can never trigger automatic copying on restart.
-pub fn report(state: &RecState, folder: Option<Arc<ClipFolder>>, quitting: bool) {
-    let (state, delivery) = report_for_core(state, folder, quitting);
+/// Tells Core `state`, off the caller's thread; replaces a report not yet sent.
+pub fn report(state: &RecState) {
     let Some(Some(link)) = LINK.get() else {
         return;
     };
     let (lock, wake) = &*link.shared;
     let mut p = lock.lock().unwrap_or_else(PoisonError::into_inner);
-    p.state = Some(state);
-    p.delivery = delivery;
+    p.state = Some(state.clone());
     p.made += 1;
     wake.notify_all();
 }
@@ -256,12 +226,12 @@ fn send_loop(pipe: &str, shared: &(Mutex<Pending>, Condvar)) {
     let (lock, wake) = shared;
     let mut failing = false;
     loop {
-        let (state, number, delivery) = {
+        let (state, number) = {
             let mut p = lock.lock().unwrap_or_else(PoisonError::into_inner);
             while p.sent == p.made {
                 p = wake.wait(p).unwrap_or_else(PoisonError::into_inner);
             }
-            (p.state.clone(), p.made, p.delivery.take())
+            (p.state.clone(), p.made)
         };
         let Some(state) = state else {
             continue;
@@ -271,11 +241,6 @@ fn send_loop(pipe: &str, shared: &(Mutex<Pending>, Condvar)) {
         };
         let answer = snip_ipc::send(pipe, &request, SEND_TIMEOUT_MS);
         let ok = heard(&answer);
-        if ok && let Some(folder) = &delivery {
-            delivered(folder);
-        }
-        let recover = delivery.is_some() && !ok;
-        drop(delivery);
         if !ok && !failing {
             warn!("report to Core failed ({answer:?}); trying again every 2 s");
         }
@@ -290,14 +255,6 @@ fn send_loop(pipe: &str, shared: &(Mutex<Pending>, Condvar)) {
                 wake.notify_all();
             }
         } else {
-            if recover
-                && p.made == number
-                && let RecState::Finished { path, .. } = state
-            {
-                // A restart may already be asking about the finished
-                // job. Retry only the request to look in the folder.
-                p.state = Some(RecState::Kept { path });
-            }
             failing = true;
             // Wait for the retry time, or for a newer state to send at once.
             let _ = wake
