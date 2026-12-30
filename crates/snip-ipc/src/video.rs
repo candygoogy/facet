@@ -176,6 +176,27 @@ pub fn clip_name_is_free(path: &Path) -> bool {
     std::fs::symlink_metadata(path).map_or(true, |m| m.is_file() && m.len() == 0)
 }
 
+/// Could an earlier worker opening or removing `old` reach `new`? The files
+/// need not exist yet. Resolve the folders only for matching file names,
+/// and keep the name taken if we cannot tell the folders apart.
+pub fn clip_names_may_match(old: &Path, new: &Path) -> bool {
+    if old == new {
+        return true;
+    }
+    if !old
+        .file_name()
+        .zip(new.file_name())
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+    {
+        return false;
+    }
+    let folder = |p: &Path| p.parent().and_then(|d| d.canonicalize().ok());
+    match (folder(old), folder(new)) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
 /// The folder, inside Facet's data folder, of the recordings made while `[recording]
 /// auto_save` is off: they are copied to the clipboard instead of saved, and removed once
 /// they are a day old.

@@ -1,10 +1,13 @@
 //! Measuring runs for recording (ignored; numbers only, nothing asserted beyond sanity):
 //! making the writer when the one made ahead is for another size, the cost of each recorded
 //! frame and the memory while recording, Stop until the file is plain, opening the clip and
-//! trimming it. Generated frames, no screen and no sound device. Each test once per process:
-//! the writer made ahead is the process's.
+//! trimming it. Generated frames and sound, no capture. Each test uses the GPU.
+//! Both recording_at_4k60 and what_a_closed_clip_leaves_on_the_media_device open
+//! a player before muting it and can use the playback device.
 //!
-//! `cargo test --release -p snip-media --test all measure:: -- --ignored --nocapture --exact <name>`
+//! List the names with `cargo test --release -p snip-media --test all -- --ignored --list measure::`.
+//! Run just one per process, since the writer made ahead belongs to the process.
+//! `cargo test --release -p snip-media --test all -- --ignored --nocapture --exact measure::recording_at_4k60`
 
 #![allow(unsafe_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 

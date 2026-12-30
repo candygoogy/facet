@@ -26,12 +26,12 @@ pub use frame::{
 pub use message::{Always, AudioChanges, AudioChoice, OpenFailure, RecordingAudio, Reply, Request};
 pub use pipe::{
     Client, MAX_CONNECTIONS, REQUEST_TIME, Server, data_dir_instance, own_session_and_user,
-    pipe_name, send, send_as, send_as_with, send_command, send_with, session_pipe_name,
+    pipe_name, send, send_as, send_as_if, send_as_with, send_command, send_with, session_pipe_name,
     ui_instance,
 };
 pub use video::{
     ALREADY_RUNNING, HELPER_DATA_ARG, HELPER_FORWARDED_EXIT, HELPER_SETTINGS_ARG, JobError,
     MicState, PixelRect, RecState, RecordJob, StopReason, TEMPORARY_RECORDINGS, Target, VideoReply,
-    VideoRequest, clip_name_is_free, clip_path_allowed, is_temporary_clip,
+    VideoRequest, clip_name_is_free, clip_names_may_match, clip_path_allowed, is_temporary_clip,
     temporary_recordings_folder, validate, video_pipe_name,
 };

@@ -70,7 +70,8 @@ use crate::frame_pacing::{DragFrames, FadeFrames, HighlightTiming};
 use crate::frame_trace::{self, FrameTrace, GuardLook};
 use crate::late_latch::{self, LatchTimer, Plan};
 use crate::markup::{
-    InkTrail, Markup, PointerKind, Route, StripStep, TipTarget, strip_step, text_tools_for,
+    CaptionCopy, InkTrail, Markup, PointerKind, Route, StripStep, TipTarget, strip_step,
+    text_tools_for,
 };
 use crate::picker::Picker;
 use crate::pointer_watch::{Look, PointerWatch};
@@ -1191,6 +1192,8 @@ struct Window {
     picture: Target,
     /// The picture's last frame shows the image of this session.
     picture_shown: bool,
+    /// Only this monitor-local part needs replacing on the next picture paint.
+    picture_part: Option<Rect>,
     /// How many times the picture layer was painted, for tests.
     picture_paints: u32,
     /// The top layer ([`paint_marks`]): the selection's marks, the labels and the bars,
@@ -1361,6 +1364,7 @@ impl Window {
     /// on the frozen picture and stays warm across captures until [`Overlay::trim_idle`].
     fn forget_frames(&mut self) {
         self.picture_shown = false;
+        self.picture_part = None;
         self.marks.presented = None;
         self.marks.shown_key = None;
         self.drawing_dirty.clear();
@@ -2968,6 +2972,8 @@ struct State {
     /// The hidden windows raised at the capture key's prefix, each with the window that was
     /// above it, to put back if no capture follows ([`Overlay::raise_ahead`]).
     raised_ahead: Vec<(HWND, Option<HWND>)>,
+    /// Laid out during a successful warm paint and consumed by the next show.
+    prepared_bar: Option<prefix::PreparedBar>,
     /// The priorities taken at the capture key's prefix for the show that follows
     /// ([`Overlay::boost_ahead`]), given back if no capture follows.
     boost_ahead: Option<Boost>,
@@ -3240,6 +3246,30 @@ fn win(context: &'static str) -> impl FnOnce(windows::core::Error) -> WinError {
     move |e| WinError::new(context, e.code().0)
 }
 
+/// Install each monitor's image before constructing the session.
+fn bind_for_show<W>(
+    windows: &mut [W],
+    slot: impl Fn(&mut W) -> &mut Option<Image>,
+    mut prepare: impl FnMut(&mut W) -> Result<Image, WinError>,
+    excluded: bool,
+    retire_noted: &mut bool,
+) -> Result<(), WinError> {
+    let result = windows.iter_mut().try_for_each(|w| {
+        let image = prepare(w)?;
+        *slot(w) = Some(image);
+        Ok(())
+    });
+    if result.is_err() {
+        // There is no session to hide on this failure. Release any earlier
+        // bindings and retire windows excluded by await_clean.
+        for w in windows {
+            *slot(w) = None;
+        }
+        *retire_noted |= excluded;
+    }
+    result
+}
+
 /// Run every release before deciding whether to submit the batch to DirectComposition.
 fn commit_idle_releases(
     results: [Result<bool, WinError>; 4],
@@ -3279,6 +3309,7 @@ impl Overlay {
             cursor_fresh: Cell::new(false),
             fade_end: None,
             raised_ahead: Vec::new(),
+            prepared_bar: None,
             boost_ahead: None,
             paints: 0,
             test_mode: false,
@@ -4334,6 +4365,7 @@ impl Overlay {
     /// zones, once the renderer goes idle.
     pub fn trim_idle(&self) {
         let mut state = self.state.borrow_mut();
+        state.prepared_bar = None;
         for w in &mut state.windows {
             w.backdrop.trim_idle();
             commit_idle_releases(
@@ -4742,6 +4774,7 @@ impl State {
                 monitor,
                 picture,
                 picture_shown: false,
+                picture_part: None,
                 picture_paints: 0,
                 marks: Layer {
                     target: marks,
@@ -4815,6 +4848,7 @@ impl State {
     }
 
     fn destroy_windows(&mut self) {
+        self.prepared_bar = None;
         self.cancel_foreground_helper(true);
         self.restore_gate.cancel();
         self.cancelled_foreground.clear();
@@ -4897,6 +4931,9 @@ impl State {
         // until a Windows broadcast invalidates it.
         let look = SystemLook::query();
         self.system_look = Some(look);
+        for w in &mut self.windows {
+            late_latch::warm_monitor_hz(&mut w.refresh_hz, || (self.monitor_hz)(w.hwnd));
+        }
         hand_back::start();
         drop(snip_win::raise_priority());
         if let Some(p) = self.renderer.gpu_priority() {
@@ -4925,6 +4962,7 @@ impl State {
         self.show_steps = None;
         // A capture followed the prefix: its raise stays ([`Overlay::raise_ahead`]).
         self.raised_ahead.clear();
+        let prepared = self.prepared_bar.take();
         // Cancel any queued or waiting foreground helper retries or restores from an earlier
         // session before reusing these HWNDs.
         self.pending_game_pointer = None;
@@ -5025,15 +5063,22 @@ impl State {
             ..
         } = pre_show;
         self.await_clean(&mut frozen);
-        for w in &mut self.windows {
-            w.forget_frames();
-            w.fade = None;
-            let texture = frozen
-                .texture(w.monitor.id)
-                .ok_or(failed("overlay: no frozen picture for a monitor"))?;
-            w.image = Some(self.renderer.texture_image(texture)?);
-            w.backdrop.clear();
-        }
+        bind_for_show(
+            &mut self.windows,
+            |w| &mut w.image,
+            |w| {
+                w.forget_frames();
+                w.fade = None;
+                let texture = frozen
+                    .texture(w.monitor.id)
+                    .ok_or(failed("overlay: no frozen picture for a monitor"))?;
+                let image = self.renderer.texture_image(texture)?;
+                w.backdrop.clear();
+                Ok(image)
+            },
+            self.capture_excluded,
+            &mut self.retire_noted,
+        )?;
         // Captured here and logged after Frame 1 paints so synchronous file logging never
         // sits on the hotkey-to-first-frame critical path.
         let freeze_notes = frozen.notes();
@@ -5046,15 +5091,23 @@ impl State {
                 self.picker_copy_on_click,
                 false,
             ),
-            None => capture_bar(
-                &monitor,
-                mode,
-                quick_markup,
-                self.video_available && !self.unified_overlay,
-                video,
-                self.text.enabled(),
-            )
-            .with_tool_keys(&self.tool_keys, &monitor),
+            None => {
+                let available = self.video_available && !self.unified_overlay;
+                let text = self.text.enabled();
+                prepared
+                    .filter(|_| {
+                        !video
+                            && !over_game
+                            && !game_check_unverified
+                            && full_screen_app.is_none()
+                            && full_screen_game.is_none()
+                    })
+                    .and_then(|bar| bar.for_show(&monitor, mode, quick_markup, available, text))
+                    .unwrap_or_else(|| {
+                        capture_bar(&monitor, mode, quick_markup, available, video, text)
+                    })
+                    .with_tool_keys(&self.tool_keys, &monitor)
+            }
         };
         let reach = dip_to_px(HANDLE_REACH_DIP, monitor.scale_percent);
         let look = *self.system_look.get_or_insert_with(SystemLook::query);
@@ -6069,8 +6122,11 @@ impl State {
                     .iter_mut()
                     .find(|w| w.monitor.id == note.monitor)
             {
+                let part =
+                    paint::clean_area(w.picture_shown, w.picture.is_surface(), note.clean_fit());
                 w.backdrop.clear();
                 w.forget_frames();
+                w.picture_part = part;
                 replaced = true;
             }
         }
@@ -11200,8 +11256,12 @@ impl State {
         }
         let changed = !dirty.as_slice().is_empty();
         drop(dirty);
+        let caption = s.markup.take_caption_copy();
         if repaint || effect != Effect::None || changed {
             self.redraw();
+        }
+        if let Some(CaptionCopy::Selected(text)) = caption {
+            self.copy_in_place(&text, scan::Confirmation::Caption);
         }
     }
 
@@ -11224,7 +11284,8 @@ impl State {
     /// The right button went down at `p`: in Rectangle and Freeform modes the selection, the
     /// toolbar and any drag of the selection under way go, as when the overlay opened; the
     /// overlay stays open ([`Selection::clear`]). The left button's release then does
-    /// nothing. With something drawn, that takes a second right-click while the first one's
+    /// nothing. A resize with ink returns to its starting rectangle with the drawing intact.
+    /// Otherwise, with something drawn, it takes a second right-click while the first one's
     /// hint shows ([`State::feedback`]), or one while a held-back press's hint does. During
     /// a stroke it drops the stroke. On the bar or the toolbar, while the menu is open, and
     /// during a press on them, it does nothing: they take only the main button.
@@ -11265,7 +11326,19 @@ impl State {
             return;
         }
         match s.press {
-            Some(Press::Selection) => {}
+            Some(Press::Selection) => {
+                if s.is_snip()
+                    && s.markup.has_drawing()
+                    && let Some((handle, start, _)) = s.selection.adjusting_state()
+                    && handle != Handle::Body
+                {
+                    // End at the press origin, bypassing magnetic snap on the real release.
+                    // This restores the original rectangle without touching the drawing.
+                    self.hide_hint();
+                    self.on_lost_release(start);
+                    return;
+                }
+            }
             Some(Press::Markup) => {
                 if s.markup.holds_tool() {
                     let effect = s.markup.cancel();
@@ -12527,24 +12600,32 @@ fn pointer_shape(on_controls: bool, handle: Option<Handle>, starts: bool) -> Sha
 }
 
 /// Windows' cursor for `shape` (shared, never destroyed), or `None` if it cannot be loaded.
-/// Cached once per process so `WM_SETCURSOR` at 1-8 kHz never repeats `LoadCursorW`.
+/// Cache once per shape so the first show loads just the shape it needs
+/// and `WM_SETCURSOR` at 1-8 kHz never repeats `LoadCursorW`.
 fn system_cursor(shape: Shape) -> Option<HCURSOR> {
-    use std::sync::OnceLock;
-    static CACHE: OnceLock<[isize; 8]> = OnceLock::new();
-    let handles = CACHE.get_or_init(|| {
-        const IDS: [PCWSTR; 8] = [
-            IDC_ARROW,
-            IDC_CROSS,
-            IDC_IBEAM,
-            IDC_SIZENS,
-            IDC_SIZEWE,
-            IDC_SIZENESW,
-            IDC_SIZENWSE,
-            IDC_SIZEALL,
-        ];
+    static CACHE: [OnceLock<isize>; 8] = [const { OnceLock::new() }; 8];
+    let raw = cursor_handle(shape, &CACHE, |id| {
         // SAFETY: shared system cursors; plain calls; handles live for the process.
-        IDS.map(|id| unsafe { LoadCursorW(None, id) }.map_or(0, |h| h.0 as isize))
+        unsafe { LoadCursorW(None, id) }.map_or(0, |h| h.0 as isize)
     });
+    (raw != 0).then_some(HCURSOR(raw as *mut core::ffi::c_void))
+}
+
+fn cursor_handle(
+    shape: Shape,
+    cache: &[OnceLock<isize>; 8],
+    load: impl FnOnce(PCWSTR) -> isize,
+) -> isize {
+    const IDS: [PCWSTR; 8] = [
+        IDC_ARROW,
+        IDC_CROSS,
+        IDC_IBEAM,
+        IDC_SIZENS,
+        IDC_SIZEWE,
+        IDC_SIZENESW,
+        IDC_SIZENWSE,
+        IDC_SIZEALL,
+    ];
     let idx = match shape {
         Shape::Arrow => 0,
         Shape::Cross => 1,
@@ -12555,8 +12636,7 @@ fn system_cursor(shape: Shape) -> Option<HCURSOR> {
         Shape::SizeNwse => 6,
         Shape::SizeAll => 7,
     };
-    let raw = handles[idx];
-    (raw != 0).then_some(HCURSOR(raw as *mut core::ffi::c_void))
+    *cache[idx].get_or_init(|| load(IDS[idx]))
 }
 
 /// Calls Win32 `SetCursor` with a shared system cursor handle.

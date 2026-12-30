@@ -121,8 +121,8 @@ fn read(source: Source<'_>, owner: Option<&Weak<()>>) -> Result<Recognised, OcrE
 }
 
 /// [`recognise`], cutting `b` into `count` bands however large it is (one when it is too
-/// short for them). For tests that compare band counts.
-#[cfg(feature = "test-support")]
+/// short for them). For manual benchmarks that compare band counts.
+#[cfg(feature = "manual-benches")]
 pub fn recognise_in_bands(b: &Bitmap, count: usize) -> Result<Recognised, OcrError> {
     recognise_with(Source::Borrowed(b), any_language, count, None)
 }

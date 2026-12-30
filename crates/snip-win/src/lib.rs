@@ -89,6 +89,7 @@ pub mod taskbar;
 pub mod test_copy;
 pub mod transfer_file;
 mod tray;
+pub mod wallpaper;
 mod wheel_sink;
 pub mod windows_records;
 

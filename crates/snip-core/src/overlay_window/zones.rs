@@ -173,6 +173,9 @@ pub(super) const STEP_UP_HOLD: Duration = Duration::from_millis(80);
 /// resting pointer, once ([`State::late_parts`]). Later, nothing changes under a resting
 /// pointer: the outline has been read by then.
 pub(super) const LATE_PARTS: Duration = Duration::from_millis(250);
+/// A lone native pane can arrive just ahead of the actual control. While
+/// the window is already lit, give that read three 125 Hz reports to finish.
+const NATIVE_GRACE: Duration = Duration::from_millis(24);
 /// At most this many windows are asked for ahead, front to back.
 const PREFETCH_MOST: usize = 8;
 /// A window smaller than this on either side is not asked for ahead, in pixels. Under the
@@ -211,8 +214,13 @@ pub(crate) trait ZoneProvider {
     fn prefetch(&mut self, _id: u64, _window: Rect) {}
     /// Takes in what came in; true when the overlay should hit test again.
     fn poll(&mut self) -> bool;
+    /// Check for a queued reply before lighting a window or native child.
+    fn poll_ready_parts(&mut self, id: u64, current: ZoneKind, p: Point) -> bool;
     /// The best tree of window `id` so far.
     fn get(&self, id: u64) -> Option<&ZoneTree>;
+    fn refining_child(&self, _id: u64) -> bool {
+        false
+    }
     fn needs_panels(&self, _id: u64) -> bool {
         false
     }
@@ -271,8 +279,18 @@ impl ZoneProvider for ZoneSource {
     fn poll(&mut self) -> bool {
         ZoneSource::poll(self)
     }
+    fn poll_ready_parts(&mut self, id: u64, current: ZoneKind, p: Point) -> bool {
+        match current {
+            ZoneKind::Window => self.poll_before_window(id, p),
+            ZoneKind::Child => self.pending(id) && self.poll(),
+            _ => false,
+        }
+    }
     fn get(&self, id: u64) -> Option<&ZoneTree> {
         ZoneSource::get(self, id)
+    }
+    fn refining_child(&self, id: u64) -> bool {
+        ZoneSource::refining_child(self, id)
     }
     fn needs_panels(&self, id: u64) -> bool {
         ZoneSource::needs_panels(self, id)
@@ -359,8 +377,16 @@ impl std::hash::Hasher for ZoneHasher {
 struct LateParts {
     window: Rect,
     since: Instant,
+    wait: LateWait,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LateWait {
+    Delivery,
     /// A delivery came while travelling. Revisit it once when the pointer rests.
-    waiting: bool,
+    Rest,
+    /// The window stays lit over a provisional native child until this instant.
+    Native(Instant),
 }
 
 /// A session's zone hover.
@@ -409,6 +435,9 @@ pub(super) struct ZoneHover {
     slop: u32,
     /// Parts of a wheel notch not yet a step.
     wheel_part: i32,
+    /// A wheel choice (including a partial or clamped notch), or the native
+    /// pane kept when a follow-up read supplied no matching control.
+    chosen_at_rest: bool,
     /// The window under the pointer at the last hit test.
     window: Option<u64>,
     /// The window and tree revision that supplied the magnetic targets.
@@ -540,6 +569,7 @@ impl ZoneHover {
         self.late = None;
         self.level.reset();
         self.wheel_part = 0;
+        self.chosen_at_rest = false;
         if std::mem::take(&mut self.warm) {
             self.pace.set_tune(FIRST_TUNE);
         }
@@ -589,6 +619,28 @@ impl ZoneHover {
         if let Some(was) = self.occluders_for.take() {
             self.recheck = Some(was);
         }
+    }
+
+    /// A duplicate move message is no reason to replace a lit control or a wheel
+    /// choice with a worker's new default. Native child windows can still gain parts.
+    fn keep_at_rest(&self, p: Point, lit: Option<Rect>) -> bool {
+        if !self.warm || self.step_up.is_some() || self.rest.is_none_or(|(at, _)| at != p) {
+            return false;
+        }
+        let Some(rect) = lit else { return false };
+        if self.chosen_at_rest
+            || self
+                .late
+                .is_some_and(|late| matches!(late.wait, LateWait::Native(_)))
+        {
+            return true;
+        }
+        self.recheck.is_some()
+            && (self.level.holds(rect)
+                || self
+                    .chain
+                    .iter()
+                    .any(|z| z.rect == rect && z.kind == ZoneKind::Part))
     }
 
     /// Collects the bounds of `above` into `occluders` for the hit window `hit`. After a
@@ -990,7 +1042,7 @@ fn arm_late_parts(s: &mut Session, zone: Option<Rect>, parts: bool, now: Instant
     s.zones.late = lit.filter(|_| bare && parts).map(|window| LateParts {
         window,
         since: now,
-        waiting: false,
+        wait: LateWait::Delivery,
     });
 }
 
@@ -1353,16 +1405,20 @@ impl State {
         self.take_zones_at(Instant::now());
     }
 
+    /// A worker reply was taken, by a wake or just before the first light.
+    fn note_zone_delivery(&mut self) {
+        if let Some(s) = &mut self.session {
+            s.zones.delivered();
+        }
+        if self.sync_window_list() {
+            self.redraw();
+        }
+    }
+
     /// [`State::take_zones`], what came in taken at `now`.
     pub(super) fn take_zones_at(&mut self, now: Instant) {
-        let changed = self.zone_source.as_mut().is_some_and(|src| src.poll());
-        if changed {
-            if let Some(s) = &mut self.session {
-                s.zones.delivered();
-            }
-            if self.sync_window_list() {
-                self.redraw();
-            }
+        if self.zone_source.as_mut().is_some_and(|src| src.poll()) {
+            self.note_zone_delivery();
             self.zones_came(now);
             self.prefetch_zones();
             self.zones_to_snap();
@@ -1576,6 +1632,13 @@ impl State {
                 return;
             }
         }
+        if lit.is_none()
+            && let Some(p) = self.session.as_ref().and_then(|s| s.last_pointer)
+            && self.light_due_control(p, now)
+        {
+            self.redraw_timer();
+            return;
+        }
         self.refresh_zone();
     }
 
@@ -1690,7 +1753,7 @@ impl State {
 
     fn defer_late_parts(&mut self, now: Instant) {
         if let Some(late) = self.session.as_mut().and_then(|s| s.zones.late.as_mut()) {
-            late.waiting = true;
+            late.wait = LateWait::Rest;
             self.arm_lens_timer(now);
         }
     }
@@ -1713,26 +1776,90 @@ impl State {
             s.zones.late = None;
             return false;
         }
-        late.waiting = false;
+        let wait = std::mem::replace(&mut late.wait, LateWait::Delivery);
         if s.press.is_some() {
             return false;
         }
-        if !(s.zones.pace.shown() || s.zones.pace.tick(now)) {
+        // A duplicate may already have scheduled the native pane. Its
+        // deadline and any intervening reply now belong to that same stop.
+        if !matches!(wait, LateWait::Native(_)) && !s.zones.pace.shown() && !s.zones.pace.tick(now)
+        {
             self.defer_late_parts(now);
             return false;
         }
         let Some(p) = s.last_pointer else {
             return false;
         };
-        let zone = self.zone_at(p);
+        let zone = match wait {
+            LateWait::Native(_) => self.refine_native(p),
+            _ => self.zone_at(p),
+        };
         // Parts not in yet for this window (another window's came): still armed.
         let Some(part) = zone.filter(|z| *z != window && window.intersect(z) == Some(*z)) else {
             return false;
         };
+        if self.defer_native(p, part, now, wait) {
+            return false;
+        }
         if let Some(s) = &mut self.session {
             s.zones.late = None;
         }
         self.light_zone(Some(part), p, now)
+    }
+
+    /// The window can gain the native pane either at rest or on a
+    /// duplicate move before the rest timer. Allow the same single wait.
+    fn defer_native(&mut self, p: Point, part: Rect, now: Instant, wait: LateWait) -> bool {
+        let Some(s) = &mut self.session else {
+            return false;
+        };
+        let until = match wait {
+            LateWait::Native(at) => at,
+            _ => now + NATIVE_GRACE,
+        };
+        // Only in the first half of the original allowance, with room for
+        // a late timer. Another delivery never extends the wait.
+        if let Some(late) = &mut s.zones.late
+            && now < until
+            && until <= late.since + LATE_PARTS / 2
+            && s.zones.occluders.is_empty()
+            && part.contains(p)
+            && matches!(s.zones.chain.as_slice(), [root, child]
+                if root.rect == late.window && child.kind == ZoneKind::Child && child.rect == part)
+            && let (Some(id), Some(src)) = (s.zones.window, &self.zone_source)
+            && src.refining_child(id)
+        {
+            late.wait = LateWait::Native(until);
+            self.arm_lens_timer(now);
+            return true;
+        }
+        false
+    }
+
+    /// The last hit was the window and its single native child. Only a
+    /// control inside that pane can improve it. On an empty or crossing
+    /// reply keep the pane and leave the new tree for a real move or step.
+    fn refine_native(&mut self, p: Point) -> Option<Rect> {
+        let zones = &self.session.as_ref()?.zones;
+        let [root, child] = zones.chain.as_slice() else {
+            return self.zone_at(p);
+        };
+        let (window, root, child, level) = (zones.window, *root, *child, zones.level);
+        let picked = self.pick_zone(p, !zones.following())?;
+        let zones = &mut self.session.as_mut()?.zones;
+        if zones.window == window
+            && zones.occluders.is_empty()
+            && zones.chain.first() == Some(&root)
+            && !(picked.contains(p) && child.rect.intersect(&picked) == Some(picked))
+        {
+            zones.chain.clear();
+            zones.chain.extend([root, child]);
+            zones.level = level;
+            zones.delivered();
+            zones.chosen_at_rest = true;
+            return Some(child.rect);
+        }
+        Some(picked)
     }
 
     /// Lights the zone under `p` with no button held, or none; true when that changed what
@@ -1778,6 +1905,20 @@ impl State {
             }
             return self.light_zone(None, p, now);
         }
+        // Leave the delivery pending for the next actual move or wheel step.
+        if let Some(s) = &self.session
+            && s.zones.keep_at_rest(p, s.selection.zone())
+            && self.zone_blocked(s, p).is_none()
+            && self
+                .zone_source
+                .as_ref()
+                .is_some_and(|src| !src.card_pending_at(p))
+        {
+            return false;
+        }
+        if !self.move_warped && self.light_due_control(p, now) {
+            return true;
+        }
         let scale = self.layout.nearest(p).scale_percent;
         let Some(s) = &mut self.session else {
             return false;
@@ -1796,8 +1937,19 @@ impl State {
             s.zones.pace.sample(p, scale, now);
         }
         if s.zones.following() {
+            let retry = s
+                .zones
+                .late
+                .is_some_and(|l| matches!(l.wait, LateWait::Rest))
+                && s.zones.rest.is_some_and(|(at, _)| at == p);
             let zone = self.follow_zone(p);
             let zone = self.held_step_up(zone, now);
+            if retry
+                && let Some(part) = zone
+                && self.defer_native(p, part, now, LateWait::Rest)
+            {
+                return false;
+            }
             return self.light_zone(zone, p, now);
         }
         let settled = s.zones.pace.shown();
@@ -1809,9 +1961,39 @@ impl State {
         changed
     }
 
-    /// Warm with follow: the zone under the pointer at `p`, as [`State::zone_at`] finds it.
+    /// A duplicate move or worker wake can run ahead of an already due timer.
+    /// Use that deadline before another pace sample can restart the dwell.
+    /// A provisional child or window must keep its full chance of gaining parts.
+    fn light_due_control(&mut self, p: Point, now: Instant) -> bool {
+        let Some(s) = &self.session else { return false };
+        if s.zones.following()
+            || s.zones.opened_at.is_some()
+            || s.zones.rest.is_none_or(|(at, _)| at != p)
+            || self.zones_light_due().is_none_or(|due| now < due)
+        {
+            return false;
+        }
+        let Some(zone) = self.follow_zone(p) else {
+            return false;
+        };
+        let Some(s) = &mut self.session else {
+            return false;
+        };
+        if !s
+            .zones
+            .chain
+            .iter()
+            .any(|z| z.rect == zone && z.kind == ZoneKind::Part)
+            || !s.zones.pace.tick(now)
+        {
+            return false;
+        }
+        self.light_zone(Some(zone), p, now)
+    }
+
+    /// A Settled hover, from its first light through the moves that follow.
     fn follow_zone(&mut self, p: Point) -> Option<Rect> {
-        self.zone_at(p)
+        self.pick_zone(p, true)
     }
 
     /// The zone the pointer at `p` lights at `now` with [`ZonesLight::Settled`]: when `settled`, the one under it as [`State::zone_at`]
@@ -1821,7 +2003,7 @@ impl State {
     fn settled_zone(&mut self, p: Point, settled: bool) -> Option<Rect> {
         let lit = self.session.as_ref()?.selection.zone();
         if settled {
-            return self.zone_at(p);
+            return self.follow_zone(p);
         }
         self.zone_hit(p)?;
         lit.filter(|zone| zone.contains(p))
@@ -1837,6 +2019,15 @@ impl State {
         };
         if s.zones.rest.is_none_or(|(at, _)| at != p) {
             s.zones.rest = Some((p, now));
+            s.zones.chosen_at_rest = false;
+            if let Some(late) = &mut s.zones.late
+                && matches!(late.wait, LateWait::Native(_))
+            {
+                late.wait = LateWait::Delivery;
+            }
+        }
+        if zone.is_none() {
+            s.zones.chosen_at_rest = false;
         }
         let eligible = (!settled || s.zones.following() || s.zones.pace.shown())
             && !matches!(
@@ -1844,6 +2035,12 @@ impl State {
                 Some("ctrl" | "controls" | "mute" | "inactive" | "game")
             );
         let changed = s.selection.set_zone(zone);
+        if changed
+            && let (Some(id), Some(lit), Some((scale, _))) =
+                (s.zones.window, s.selection.zone(), s.zones.scale)
+        {
+            s.marks_motion.zone_hover(id, lit, &s.zones.chain, scale);
+        }
         s.zone_log
             .observe(now, eligible, s.selection.zone().is_some());
         s.zones.lit_is(s.selection.zone(), settled);
@@ -1863,6 +2060,20 @@ impl State {
             self.arm_lens_timer(now);
         }
         changed
+    }
+
+    fn zone_blocked(&self, s: &Session, p: Point) -> Option<&'static str> {
+        if s.zones.muted {
+            Some("mute")
+        } else if !self.zones_on(s) {
+            Some("inactive")
+        } else if s.bar.menu_open() || over_controls(s, p) {
+            Some("controls")
+        } else if self.ctrl_by_hand(s) {
+            Some("ctrl")
+        } else {
+            None
+        }
     }
 
     /// A press that holds a lit zone, with the pointer at `p`: once `p` is the press's slop
@@ -1919,11 +2130,13 @@ impl State {
         }
         if s.zones.following() {
             let late = s.zones.late?;
-            return s.zones.pace.due().filter(|&due| {
-                late.waiting
-                    && s.selection.zone() == Some(late.window)
-                    && due <= late.since + LATE_PARTS
-            });
+            let due = match late.wait {
+                LateWait::Delivery => return None,
+                LateWait::Rest => s.zones.pace.due()?,
+                LateWait::Native(until) => until,
+            };
+            return (s.selection.zone() == Some(late.window) && due <= late.since + LATE_PARTS)
+                .then_some(due);
         }
         s.zones.pace.due()
     }
@@ -1943,7 +2156,33 @@ impl State {
         if !s.zones.pace.tick(now) {
             return false;
         }
-        let zone = self.zone_at(p);
+        let mut zone = self.follow_zone(p);
+        // A completed parts read can be in the queue while its wake is
+        // still behind this timer. Use it before lighting a window or
+        // committing to a native pane, without waiting or polling on moves.
+        if self.rectangle_zones == RectangleZones::Parts
+            && let Some(s) = &self.session
+            && s.zones.occluders.is_empty()
+            && let Some(last) = s.zones.chain.last()
+            && Some(last.rect) == zone
+            && last.rect.contains(p)
+            && matches!(
+                (s.zones.chain.len(), last.kind),
+                (1, ZoneKind::Window) | (2, ZoneKind::Child)
+            )
+            && let (Some(id), Some(src)) = (s.zones.window, &mut self.zone_source)
+            && src.poll_ready_parts(id, last.kind, p)
+        {
+            let bare = last.kind == ZoneKind::Window;
+            self.note_zone_delivery();
+            zone = if bare {
+                self.follow_zone(p)
+            } else {
+                self.refine_native(p)
+            };
+            self.prefetch_zones();
+            self.zones_to_snap();
+        }
         self.light_zone(zone, p, now)
     }
 
@@ -2101,17 +2340,7 @@ impl State {
     /// same window does neither.
     fn zone_hit(&mut self, p: Point) -> Option<(usize, u64, Rect)> {
         let s = self.session.as_ref()?;
-        let blocked = if s.zones.muted {
-            Some("mute")
-        } else if !self.zones_on(s) {
-            Some("inactive")
-        } else if s.bar.menu_open() || over_controls(s, p) {
-            Some("controls")
-        } else if self.ctrl_by_hand(s) {
-            Some("ctrl")
-        } else {
-            None
-        };
+        let blocked = self.zone_blocked(s, p);
         let s = self.session.as_mut()?;
         s.zone_log.blocked = blocked;
         if blocked.is_some() {
@@ -2240,6 +2469,12 @@ impl State {
     /// ([`ZoneLevel::build`]), or the wheel's level, in the window [`State::zone_hit`]
     /// finds. "Windows only" lights the top-level window alone.
     fn zone_at(&mut self, p: Point) -> Option<Rect> {
+        self.pick_zone(p, false)
+    }
+
+    /// First-light choices belong to settled hovers alone. Always, Space, a
+    /// wheel step from dark and a click before the light use the usual pick.
+    fn pick_zone(&mut self, p: Point, hover: bool) -> Option<Rect> {
         let (_, id, bounds) = self.zone_hit(p)?;
         let monitor = self
             .layout
@@ -2304,10 +2539,16 @@ impl State {
             s.zones.uncovered_at = near;
             s.zones.clip_chain(id, p, scale, None);
         }
-        s.zones
-            .level
-            .build(&mut s.zones.chain, scale)
-            .map(|z| z.rect)
+        let first = !s.zones.following();
+        let zones = &mut s.zones;
+        let picked = if hover {
+            zones
+                .level
+                .build_for_hover(&mut zones.chain, scale, p, first)
+        } else {
+            zones.level.build(&mut zones.chain, scale)
+        };
+        picked.map(|z| z.rect)
     }
 
     /// Tests the hover again where the pointer last was, with no move (zones came in,
@@ -2411,6 +2652,7 @@ impl State {
         s.zones.wheel_part += delta;
         let notches = s.zones.wheel_part / NOTCH;
         if notches == 0 {
+            s.zones.chosen_at_rest = !unlit;
             return true;
         }
         s.zones.wheel_part -= notches * NOTCH;
@@ -2424,6 +2666,7 @@ impl State {
         };
         // Nor what the notch lit first.
         s.zones.late = None;
+        s.zones.chosen_at_rest = true;
         let held_step_up = s.zones.step_up.is_some();
         let lit = s.selection.zone();
         // A delivery invalidates the hit test but leaves the resting light alone.

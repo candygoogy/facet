@@ -567,6 +567,9 @@ struct Ctx {
     /// Signalled each time an armed recorder waits after losing the target.
     #[cfg(test)]
     on_countdown_wait: Option<Sender<()>>,
+    /// Time already recorded before a script reaches the first disk check.
+    #[cfg(test)]
+    recorded: Duration,
 }
 
 /// A texture handed from the frame thread to the owner.
@@ -859,6 +862,10 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
     // at the end does not cut the video track short.
     let mut latest: Option<F::Frame> = None;
     let mut next_free = Instant::now() + FREE_CHECK_EVERY;
+    #[cfg(test)]
+    {
+        next_free -= ctx.recorded;
+    }
     let folder = ctx.path.parent().unwrap_or(Path::new("")).to_path_buf();
     let free_low = || (ctx.free_bytes)(&folder) < MIN_FREE_BYTES;
     let failed = |e: &MediaError| {
@@ -1085,6 +1092,9 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
     if duration >= TOO_SHORT && accepted > 0 && ctx.ending.mode.load(Ordering::SeqCst) == KEEP {
         out.finishing();
     }
+    // Quit can still be writing a recovery receipt. The sound and frame clocks
+    // have already stopped, but the file must stay open until that write ends.
+    drop(ctx.ending.hold_finish());
     let finalizing = Instant::now();
     let finished = out.finish(duration);
     let video_samples = out.video_samples();
@@ -1676,6 +1686,7 @@ fn remove_clip(path: &Path, removed: &AtomicBool) {
 
 struct EndState {
     mode: AtomicU8,
+    before_finish: Mutex<()>,
     clip_removed: AtomicBool,
     thumbnail_removed: AtomicBool,
 }
@@ -1684,9 +1695,16 @@ impl EndState {
     fn new() -> Self {
         Self {
             mode: AtomicU8::new(KEEP),
+            before_finish: Mutex::new(()),
             clip_removed: AtomicBool::new(false),
             thumbnail_removed: AtomicBool::new(false),
         }
+    }
+
+    fn hold_finish(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.before_finish
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Removes the clip and any thumbnail (waiting for its writer thread first) when a recording
@@ -2002,9 +2020,13 @@ impl Link {
 
     /// Stops and finishes the file without remuxing or writing a thumbnail, returning the
     /// frame thread's real result.
-    fn stop_without_remux(&mut self) -> Result<Summary, MediaError> {
-        self.ending.mode.store(FINISH_ONLY, Ordering::SeqCst);
-        self.stop_at(audio::now());
+    fn stop_without_remux(&mut self, before_finish: impl FnOnce()) -> Result<Summary, MediaError> {
+        {
+            let _hold = self.ending.hold_finish();
+            self.ending.mode.store(FINISH_ONLY, Ordering::SeqCst);
+            self.stop_at(audio::now());
+            before_finish();
+        }
         self.join()
     }
 }
@@ -2119,6 +2141,8 @@ impl Recorder {
             on_sound_wait: None,
             #[cfg(test)]
             on_countdown_wait: None,
+            #[cfg(test)]
+            recorded: Duration::ZERO,
         };
         let (d, j) = (device.device().clone(), job.clone());
         let thread = std::thread::Builder::new()
@@ -2286,11 +2310,21 @@ impl Recorder {
     ///
     /// Used on shutdown (Core's `Finish`) so the fragmented clip closes quickly while still
     /// reporting `TooShort` or failure when no clip was kept.
-    pub fn stop_without_remux(mut self) -> Result<Summary, MediaError> {
+    pub fn stop_without_remux(self) -> Result<Summary, MediaError> {
+        self.stop_without_remux_after(|| {})
+    }
+
+    /// Like [`Self::stop_without_remux`], with a hook after stopping both clocks and
+    /// before the frame thread closes the clip in response. The hook must never
+    /// wait for the frame thread.
+    pub fn stop_without_remux_after(
+        mut self,
+        before_finish: impl FnOnce(),
+    ) -> Result<Summary, MediaError> {
         let Some(mut l) = self.link.take() else {
             return Err(MediaError::Cancelled);
         };
-        l.stop_without_remux()
+        l.stop_without_remux(before_finish)
     }
 
     /// Stops and deletes the clip.
@@ -2308,7 +2342,7 @@ impl Drop for Recorder {
     /// open can remux it. Bounded by the sound wait (at most 5 s) and the file's finish.
     fn drop(&mut self) {
         if let Some(mut l) = self.link.take() {
-            let _ = l.stop_without_remux();
+            let _ = l.stop_without_remux(|| {});
         }
     }
 }
@@ -2649,6 +2683,7 @@ mod tests {
                 first: Arc::new(Mutex::new(None)),
                 on_sound_wait: None,
                 on_countdown_wait: None,
+                recorded: Duration::ZERO,
             },
             tx,
             sound,
@@ -2657,6 +2692,14 @@ mod tests {
     }
 
     impl Rig {
+        /// Start with 880 ms of the same still picture already recorded.
+        /// The real frame wait and disk check run through the deadline.
+        fn near_disk_check(&mut self) -> Ticks {
+            assert_eq!(FREE_CHECK_EVERY, Duration::from_secs(1));
+            self.ctx.recorded = Duration::from_millis(880);
+            audio::now() - 880 * MS
+        }
+
         fn start(&self, at: Ticks) -> Step {
             let stops = Arc::clone(&self.stops);
             Step::Send(ToFrames::Start(
@@ -3083,11 +3126,13 @@ mod tests {
 
     #[test]
     fn low_free_space_stops_with_disk_full_within_two_seconds() {
-        let r = rig(100 * 1024 * 1024);
-        let s = audio::now();
+        let mut r = rig(100 * 1024 * 1024);
+        let s = r.near_disk_check();
         let t0 = Instant::now();
         let (out, done) = r.kept(vec![r.start(s), Step::Frame(s)]);
-        assert!(t0.elapsed() < Duration::from_secs(2));
+        let elapsed = r.ctx.recorded + t0.elapsed();
+        assert!(elapsed >= FREE_CHECK_EVERY);
+        assert!(elapsed < Duration::from_secs(2));
         assert_eq!(done.reason, StopReason::DiskFull);
         assert_eq!(*r.stops.lock().unwrap(), vec![StopReason::DiskFull]);
         // The screen stayed still: its frame goes in again at the end, so the video track
@@ -3249,10 +3294,12 @@ mod tests {
     #[test]
     fn zero_frame_stops_carry_disk_full_and_write_failed_reasons() {
         // Low free space triggers DiskFull with zero video frames captured.
-        let r = rig(100 * 1024 * 1024);
-        let s = audio::now();
+        let mut r = rig(100 * 1024 * 1024);
+        let s = r.near_disk_check();
         let mut out = Written::default();
+        let t0 = Instant::now();
         let ended = r.try_run(vec![r.start(s)], &mut out);
+        assert!(r.ctx.recorded + t0.elapsed() >= FREE_CHECK_EVERY);
         assert_eq!(*r.stops.lock().unwrap(), vec![StopReason::DiskFull]);
         assert!(
             matches!(ended, Err(MediaError::DiskFull)),
@@ -3640,12 +3687,9 @@ mod tests {
         std::fs::remove_file(thumb).unwrap();
     }
 
-    #[test]
-    fn stop_freezes_both_tracks_before_the_review_worker_joins() {
-        let r = rig(u64::MAX);
-        let at = audio::now() - S;
-        let link = Link {
-            frames: r.tx,
+    fn stopping_link(r: &Rig) -> Link {
+        Link {
+            frames: r.tx.clone(),
             wake: None,
             sound: r.ctx.sound.clone(),
             thread: None,
@@ -3657,7 +3701,38 @@ mod tests {
             thumbnail_path: r.ctx.path.clone(),
             ending: Arc::clone(&r.ctx.ending),
             first: Arc::clone(&r.ctx.first),
+        }
+    }
+
+    #[test]
+    fn quit_stops_both_tracks_before_writing_a_receipt_and_holds_the_file_open() {
+        let r = rig(u64::MAX);
+        let recorder = Recorder {
+            link: Some(stopping_link(&r)),
+            timing: Stamper::new(audio::now() - S),
+            mic_level: MicLevel::default(),
         };
+        let mut wrote = false;
+        let _ = recorder.stop_without_remux_after(|| {
+            let Ok(ToFrames::Stop(at)) = r.ctx.rx.try_recv() else {
+                panic!("still capturing during the receipt write");
+            };
+            assert!(matches!(r.sound.try_recv(), Ok(ToSound::Stop(t)) if t == at));
+            assert_eq!(r.ctx.ending.mode.load(Ordering::SeqCst), FINISH_ONLY);
+            assert!(r.ctx.ending.before_finish.try_lock().is_err());
+            wrote = true;
+        });
+        assert!(wrote);
+        assert!(r.ctx.ending.before_finish.try_lock().is_ok());
+        assert!(r.ctx.rx.try_recv().is_err());
+        assert!(r.sound.try_recv().is_err());
+    }
+
+    #[test]
+    fn stop_freezes_both_tracks_before_the_review_worker_joins() {
+        let r = rig(u64::MAX);
+        let at = audio::now() - S;
+        let link = stopping_link(&r);
         link.stop_at(at);
         assert!(matches!(r.ctx.rx.try_recv(), Ok(ToFrames::Stop(t)) if t == at));
         assert!(matches!(r.sound.try_recv(), Ok(ToSound::Stop(t)) if t == at));

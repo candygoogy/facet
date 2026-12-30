@@ -25,7 +25,7 @@ use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use snip_geometry::design::motion as table;
-use snip_geometry::{Rect, RectF, Region, Selection, dip_to_px};
+use snip_geometry::{Rect, RectF, Region, Selection, Zone, ZoneKind, dip_to_px};
 
 use super::motion::{CLOSE, TOOLBAR_SLIDE, popup_slide};
 use crate::easing::{CubicCurve, CubicPiece, decelerate};
@@ -57,15 +57,44 @@ const SEATED_PX: f32 = 0.5;
 /// for the last few pixels, which it covers some 40 ms sooner.
 const LAND_PX: f32 = 4.0;
 
-/// Four edges of a rectangle, each on its own critically damped spring of natural frequency
-/// `ω` ([`table::SPRING_PER_S`]), worked out in closed form at any moment: the same path at
-/// 60, 144 or 240 frames a second. On a new target each edge gets a push towards it of
-/// `ω × distance ÷ 2`, added to the speed it has, so a turn in flight keeps its speed; its
-/// speed towards the target is then capped at `ω × distance`, so it never passes the target.
-/// Each edge aims [`LAND_PX`] past its target and stops on it, so it lands at a steady pace.
+/// A pair of edges travelling together. The front stops gaining at the
+/// size limit and travels at the back's speed for as long as it binds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Reach {
+    forward: bool,
+    stretch: bool,
+    min_span: f32,
+    max_span: f32,
+}
+
+impl Reach {
+    fn limit(self, edges: &mut [(f32, f32); 4], axis: usize) {
+        let (lead, trail, sign) = if self.forward {
+            (axis + 2, axis, 1.)
+        } else {
+            (axis, axis + 2, -1.)
+        };
+        let (back, speed) = edges[trail];
+        let span = (edges[lead].0 - back) * sign;
+        if span > self.max_span {
+            edges[lead] = (back + sign * self.max_span, speed);
+        } else if span < self.min_span {
+            edges[trail] = (edges[lead].0 - sign * self.min_span, edges[lead].1);
+        }
+    }
+}
+
+/// Four edges on separate springs, worked out in closed form at any moment
+/// for the same path at 60, 144 or 240 frames a second. The ordinary spring
+/// is critically damped at `ω` ([`table::SPRING_PER_S`]). A new target adds
+/// `ω × distance ÷ 2` to the speed towards it, capped at `ω × distance`.
+/// A peer already passing that speed on the way to a nearer target brakes
+/// instead. Each edge aims [`LAND_PX`] past its target and stops on it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Spring {
     omega: f32,
+    /// Horizontal and vertical reach on this leg only.
+    reach: Option<[Reach; 2]>,
     /// Where each edge was at `since` (left, top, right, bottom), in pixels.
     from: [f32; 4],
     /// How fast each edge moved at `since`, in pixels a second.
@@ -83,6 +112,7 @@ impl Spring {
         let edges = edges(at);
         Spring {
             omega,
+            reach: None,
             from: edges,
             speed: [0.0; 4],
             to: edges,
@@ -93,15 +123,61 @@ impl Spring {
 
     /// Sends it to `to` from `now`, from where it is and with the speed it has.
     pub fn retarget(&mut self, to: RectF, now: Instant) {
-        let sample = self.moving_edges(now);
+        self.aim_at(to, now, 0.);
+    }
+
+    /// Fly between peers. Only an axis on which both edges move in the
+    /// same direction reaches ahead. A shared edge stays on its spring.
+    pub fn retarget_peer(&mut self, to: RectF, scale_percent: u32, now: Instant) {
+        let cap = dip_to_px(table::ZONE_REACH.cap_dip, scale_percent);
+        self.aim_at(to, now, cap as f32);
+    }
+
+    fn aim_at(&mut self, to: RectF, now: Instant, cap: f32) {
+        let sample = self
+            .moving_edges(now)
+            .unwrap_or_else(|| self.to.map(|x| (x, 0.)));
         let to = edges(to);
+        // A quick turn can catch the outline still wider than its old
+        // target. Include that remaining stretch in the push towards the
+        // next peer, with the same speed limit as a hop from rest.
+        let remaining = if cap > 0. && self.reach.is_some() {
+            [0, 1].map(|i| {
+                let current = sample[i + 2].0 - sample[i].0;
+                let old = self.to[i + 2] - self.to[i];
+                (current - old).clamp(0., cap)
+            })
+        } else {
+            [0.; 2]
+        };
+        self.reach = (cap > 0.).then(|| {
+            [0, 1].map(|i| {
+                let j = i + 2;
+                // After a quick reversal the new card can still be ahead of
+                // the outline. Its current position decides which edge leads.
+                let d = to[i] - sample[i].0;
+                let stretch = d * (to[j] - sample[j].0) > 0.
+                    && (to[i] - self.to[i]) * (to[j] - self.to[j]) > 0.;
+                let current = sample[j].0 - sample[i].0;
+                let target = to[j] - to[i];
+                let span = (self.to[j] - self.to[i]).max(target);
+                // Retarget without snapping back from a wider flight or letting
+                // a faster trailing edge fold the outline to a sliver.
+                Reach {
+                    forward: d > 0.,
+                    stretch,
+                    min_span: current.min(target),
+                    max_span: (span + cap).max(current),
+                }
+            })
+        });
         for i in 0..4 {
-            let (x, mut v) = sample.map_or((self.to[i], 0.0), |edges| edges[i]);
+            let (x, mut v) = sample[i];
             let d = to[i] - x;
             // Keep momentum when continuing toward the new target, but zero opposing
             // velocity on mid-flight reversals so fast Window-mode sweeps turn immediately
             // instead of continuing away from the hovered window for a refresh or two.
-            if v * d < 0.0 {
+            if v * d < 0.0 || (d == 0.0 && self.reach.is_some()) {
                 v = 0.0;
             }
             let aim = if d == 0.0 {
@@ -110,9 +186,18 @@ impl Spring {
                 to[i] + LAND_PX.copysign(d)
             };
             let d = aim - x;
-            let most = self.omega * d.abs();
-            v += KICK * self.omega * d;
-            v = if d >= 0.0 { v.min(most) } else { v.max(-most) };
+            let w = self.rate(i);
+            let most = w * d.abs();
+            if cap > 0. && v.abs() > most && (self.to[i] - to[i]) * d > 0. {
+                // A nearer peer is still ahead, but we're already going fast
+                // enough. Keep up to three times the usual speed without a
+                // new push. Ease that allowance away over the last cap of travel.
+                let limit = most * (1. + 2. * (d.abs() / cap).min(1.));
+                v = v.abs().min(limit).copysign(v);
+            } else {
+                v += KICK * w * (d + remaining[i % 2].copysign(d));
+                v = if d >= 0.0 { v.min(most) } else { v.max(-most) };
+            }
             self.from[i] = x;
             self.speed[i] = v;
             self.aim[i] = aim;
@@ -147,25 +232,88 @@ impl Spring {
         let seated = edges
             .iter()
             .zip(self.to)
-            .all(|(&(x, v), to)| (x - to).abs() <= SEATED_PX && v.abs() <= SEATED_PX * self.omega);
+            .enumerate()
+            .all(|(i, (&(x, v), to))| {
+                (x - to).abs() <= SEATED_PX && v.abs() <= SEATED_PX * self.rate(i)
+            });
         (!seated).then_some(edges)
     }
 
-    /// The elapsed time and exponential decay are common to all four edges.
+    fn rate(&self, i: usize) -> f32 {
+        let Some(axes) = &self.reach else {
+            return self.omega;
+        };
+        let axis = axes[i % 2];
+        if !axis.stretch {
+            self.omega
+        } else if axis.forward == (i >= 2) {
+            table::ZONE_REACH.front_per_s
+        } else {
+            table::ZONE_REACH.back_per_s
+        }
+    }
+
+    /// Rounding each edge can add a pixel to the span at the cap. A
+    /// turn may inherit a wider outline. It can keep that width, not grow.
+    fn cap_pixels(&self, mut drawn: [f32; 4], before: Option<[f32; 4]>) -> [f32; 4] {
+        if let Some(axes) = &self.reach {
+            for (i, reach) in axes.iter().enumerate() {
+                let j = i + 2;
+                let width = before.map_or(0., |prev| prev[j] - prev[i]);
+                let limit = reach.max_span.floor().max(width);
+                if drawn[j] - drawn[i] > limit {
+                    if reach.forward {
+                        drawn[j] = drawn[i] + limit;
+                    } else {
+                        drawn[i] = drawn[j] - limit;
+                    }
+                }
+            }
+        }
+        drawn
+    }
+
+    /// The ordinary spring shares a decay. Each reaching edge needs the
+    /// exponential of its own rate, including when a turn samples its speed.
     fn edges_at(&self, now: Instant) -> [(f32, f32); 4] {
         let t = now.saturating_duration_since(self.since).as_secs_f32();
-        let e = (-self.omega * t).exp();
-        [0, 1, 2, 3].map(|i| self.edge(i, t, e))
+        if t == 0. && self.reach.is_some() {
+            return [0, 1, 2, 3].map(|i| (self.from[i], self.speed[i]));
+        }
+        let common = (-self.omega * t).exp();
+        let mut edges = [0, 1, 2, 3].map(|i| {
+            let w = self.rate(i);
+            let e = if w == self.omega {
+                common
+            } else {
+                (-w * t).exp()
+            };
+            self.edge(i, t, w, e)
+        });
+        if let Some(axes) = &self.reach {
+            for (axis, reach) in axes.iter().enumerate() {
+                reach.limit(&mut edges, axis);
+            }
+        }
+        edges
     }
 
     /// Edge `i`'s position and speed after `t` seconds, at rest once it reaches its target.
-    fn edge(&self, i: usize, t: f32, e: f32) -> (f32, f32) {
-        let w = self.omega;
+    fn edge(&self, i: usize, t: f32, w: f32, e: f32) -> (f32, f32) {
         let (to, aim) = (self.to[i], self.aim[i]);
         let c1 = self.from[i] - aim;
         let c2 = self.speed[i] + w * c1;
-        let x = aim + (c1 + c2 * t) * e;
-        let v = (c2 - w * (c1 + c2 * t)) * e;
+        let (x, v) = if c1 * c2 < 0. {
+            // With excess incoming speed the ordinary solution would pass
+            // the aim. Lose the excess in proportion to the distance left.
+            // At t = 0 the derivative is the incoming speed. Near the aim
+            // it tends to the usual ω times the remaining distance.
+            let extra = -c2 / (w * c1);
+            let left = e / (1. + extra * (1. - e));
+            (aim + c1 * left, -w * c1 * left * (1. + extra * left))
+        } else {
+            (aim + (c1 + c2 * t) * e, (c2 - w * (c1 + c2 * t)) * e)
+        };
         // It nears its aim without passing it, so it reaches its target once and stops there,
         // from half a pixel before: where it is drawn on whole pixels already.
         if aim != to && (x - to) * (aim - to).signum() >= -SEATED_PX {
@@ -546,6 +694,61 @@ impl SelectionMotion {
     }
 }
 
+/// Just enough of the picked chain to recognise another row, card, or
+/// matching control in a neighbouring card. No chain storage on the paint path.
+#[derive(Debug, Clone, Copy)]
+struct ZoneTarget {
+    window: u64,
+    zone: Zone,
+    parent: Zone,
+    group: Option<Rect>,
+    scale_percent: u32,
+}
+
+impl ZoneTarget {
+    fn at(window: u64, lit: Rect, chain: &[Zone], scale_percent: u32) -> Option<Self> {
+        let i = chain.iter().position(|z| z.rect == lit)?;
+        let (&parent, above) = chain[..i].split_last()?;
+        let zone = chain[i];
+        matches!(zone.kind, ZoneKind::Child | ZoneKind::Part).then(|| Self {
+            window,
+            zone,
+            parent,
+            group: above.last().map(|z| z.rect),
+            scale_percent,
+        })
+    }
+
+    fn peer(&self, next: &Self) -> bool {
+        let (a, b) = (self.zone, next.zone);
+        if self.window != next.window
+            || a.kind != b.kind
+            || a.control != b.control
+            || a.rect.intersect(&b.rect).is_some()
+        {
+            return false;
+        }
+        let (p, q) = (self.parent, next.parent);
+        if p.rect == q.rect {
+            return true;
+        }
+        // Cards can be different widths. Match a common corner within
+        // one physical pixel of rounding, without requiring the same size.
+        let aligned = |x: i32, px: i32, y: i32, py: i32| {
+            (i64::from(x) - i64::from(px)).abs_diff(i64::from(y) - i64::from(py)) <= 1
+        };
+        p.control != 0
+            && p.control == q.control
+            && p.rect.intersect(&q.rect).is_none()
+            && self.group.is_some()
+            && self.group == next.group
+            && (aligned(a.rect.left, p.rect.left, b.rect.left, q.rect.left)
+                || aligned(a.rect.right, p.rect.right, b.rect.right, q.rect.right))
+            && (aligned(a.rect.top, p.rect.top, b.rect.top, q.rect.top)
+                || aligned(a.rect.bottom, p.rect.bottom, b.rect.bottom, q.rect.bottom))
+    }
+}
+
 /// The running animations of the selection's marks. Tell it the selection before each frame
 /// ([`SelectionAnimations::update`]), then paint [`SelectionAnimations::motion`].
 #[derive(Debug, Clone)]
@@ -553,6 +756,10 @@ pub struct SelectionAnimations {
     enabled: bool,
     omega: f32,
     truth: Truth,
+    /// Compare the next hit to the last frame's target. More than one hit
+    /// can arrive before a frame, and the wheel need not use the hit at all.
+    shown_zone: Option<ZoneTarget>,
+    next_zone: Option<ZoneTarget>,
     /// The zone line, while there is one: shown, or leaving where it went.
     line: Option<LineState>,
     /// When a rectangle was selected, and whether by a click on a window (its line opens
@@ -624,6 +831,8 @@ impl SelectionAnimations {
             enabled,
             omega: table::SPRING_PER_S,
             truth: Truth::None,
+            shown_zone: None,
+            next_zone: None,
             line: None,
             commit: None,
             label_in: None,
@@ -654,9 +863,19 @@ impl SelectionAnimations {
         }
     }
 
+    /// A pointer hover lit `lit` on this monitor. Only a matching frame
+    /// consumes it. Wheel steps and Window mode keep the ordinary spring.
+    pub fn zone_hover(&mut self, window: u64, lit: Rect, chain: &[Zone], scale_percent: u32) {
+        self.next_zone = ZoneTarget::at(window, lit, chain, scale_percent);
+    }
+
     /// The selection is `selection` at `now`, at the bar's `scale_percent`: the marks set
     /// off after any change of what it shows.
     pub fn update(&mut self, selection: &Selection, scale_percent: u32, now: Instant) {
+        if selection.zone().is_none() {
+            self.shown_zone = None;
+            self.next_zone = None;
+        }
         self.show(Truth::of(selection), scale_percent, now);
     }
 
@@ -709,10 +928,10 @@ impl SelectionAnimations {
             None => None,
             Some(d) if d.at == now => d.before,
             Some(d) if d.at < now => Some(d.drawn),
-            Some(_) => return Some(rect(spring)),
+            Some(_) => return Some(rect(l.spring.cap_pixels(spring, None))),
         };
         let to = edges(on_pixels(l.spring.target()));
-        let drawn = drawn_edges(spring, before, to);
+        let drawn = l.spring.cap_pixels(drawn_edges(spring, before, to), before);
         self.drawn.set(Some(DrawnFlight {
             at: now,
             before,
@@ -746,9 +965,22 @@ impl SelectionAnimations {
     /// The selection shows `to` from `now`.
     fn show(&mut self, to: Truth, scale_percent: u32, now: Instant) {
         let from = self.truth;
+        let next = self
+            .next_zone
+            .take()
+            .filter(|z| to == Truth::Hover(z.zone.rect));
         if to == from {
+            if next.is_some() {
+                self.shown_zone = next;
+            }
             return;
         }
+        let reach = self
+            .shown_zone
+            .zip(next)
+            .filter(|(a, b)| a.peer(b))
+            .map(|(_, b)| b.scale_percent);
+        self.shown_zone = next;
         self.truth = to;
         if !self.enabled {
             self.line = None;
@@ -790,9 +1022,9 @@ impl SelectionAnimations {
             // Window to window, or back while the line that went still fades: it flies on
             // from where it is, with the speed it has; one that went turns back from the
             // opacity it got to.
-            (Truth::Hover(_), Truth::Hover(r)) => self.fly_line(r, now, true),
+            (Truth::Hover(_), Truth::Hover(r)) => self.fly_line(r, now, true, reach),
             (_, Truth::Hover(r)) if back => {
-                self.fly_line(r, now, false);
+                self.fly_line(r, now, false, None);
                 if let Some(l) = &mut self.line {
                     l.opacity = l.opacity.towards(1.0, now);
                 }
@@ -852,18 +1084,27 @@ impl SelectionAnimations {
     /// frame already drew landed has landed, though `now` comes before that frame's
     /// moment (frames sample a refresh ahead): the bars' acrylic was repainted round its
     /// window then, so it holds that one.
-    fn fly_line(&mut self, r: Rect, now: Instant, from_window: bool) {
+    fn fly_line(&mut self, r: Rect, now: Instant, from_window: bool, reach: Option<u32>) {
         let shown_landed = self
             .line
             .zip(self.landed.get())
             .is_some_and(|(l, (at, since))| since == l.spring.since && at >= now);
-        let flying = !shown_landed && self.flying(now).is_some();
+        // Testing the flight by drawing it again can spend its final pixel
+        // between frames. Keep the last frame's marks until one actually lands.
+        let shown_flying = self.line.zip(self.drawn.get()).is_some_and(|(l, d)| {
+            l.entrance.is_none() && d.at >= l.spring.since && d.drawn != l.spring.to
+        });
+        let flying = !shown_landed && (shown_flying || self.flying(now).is_some());
         match &mut self.line {
             Some(l) => {
                 if !flying {
                     l.bars = from_window.then(|| whole(l.spring.target()));
                 }
-                l.spring.retarget(RectF::from(r), now);
+                if let Some(scale) = reach {
+                    l.spring.retarget_peer(RectF::from(r), scale, now);
+                } else {
+                    l.spring.retarget(RectF::from(r), now);
+                }
                 l.entrance = None;
             }
             None => {
@@ -1284,6 +1525,162 @@ mod tests {
     }
 
     #[test]
+    fn peer_edges_use_their_own_decay_and_turn_from_the_capped_span() {
+        let start = Instant::now();
+        let from = r(40., 80., 160., 148.);
+        let to = r(240., 80., 360., 148.);
+        let mut peer = Spring::new(table::SPRING_PER_S, from, start);
+        peer.retarget_peer(to, 100, start);
+        let reference = |rate| {
+            let mut s = Spring::new(rate, from, start);
+            s.retarget(to, start);
+            s
+        };
+        let front = reference(table::ZONE_REACH.front_per_s);
+        let back = reference(table::ZONE_REACH.back_per_s);
+        for ms in 0..=240 {
+            let t = start + Duration::from_millis(ms);
+            let at = peer.at(t);
+            assert_eq!(at.left, back.at(t).left);
+            assert_eq!(at.right, front.at(t).right);
+            assert_eq!((at.top, at.bottom), (from.top, from.bottom));
+        }
+
+        for scale in [100, 125, 150, 175, 200, 300] {
+            let mut jump = Spring::new(table::SPRING_PER_S, from, start);
+            jump.retarget_peer(r(1240., 80., 1360., 148.), scale, start);
+            let turn = start + Duration::from_millis(30);
+            let at = jump.at(turn);
+            let cap = dip_to_px(table::ZONE_REACH.cap_dip, scale) as f32;
+            assert!((at.right - at.left - 120. - cap).abs() < 0.001);
+            let edges = jump.edges_at(turn);
+            assert_eq!(edges[0].1, edges[2].1);
+            jump.retarget_peer(from, scale, turn);
+            let again = jump.at(turn);
+            assert!((again.left - at.left).abs() < 0.001);
+            assert!((again.right - at.right).abs() < 0.001);
+            let first = jump.at(turn + FRAME);
+            assert!(first.left < again.left && first.right < again.right);
+            assert_eq!(jump.at(turn + Duration::from_secs(1)), from);
+        }
+    }
+
+    #[test]
+    fn a_reversal_still_ahead_of_the_outline_does_not_fold_it_to_a_sliver() {
+        let start = Instant::now();
+        let card = |x| r(x, 36., x + 60., 72.);
+        let mut spring = Spring::new(table::SPRING_PER_S, card(-1800.), start);
+        spring.retarget_peer(card(1800.), 100, start);
+        let turn = start + Duration::from_millis(8);
+        let target = card(1690.);
+        assert!(spring.at(turn).right < target.left);
+        spring.retarget_peer(target, 100, turn);
+        let mut last = spring.at(turn);
+        for n in 1..=240 {
+            let at = spring.at(turn + Duration::from_millis(n));
+            assert!(at.left >= last.left && at.right >= last.right);
+            let width = at.right - at.left;
+            let limit = 60. + table::ZONE_REACH.cap_dip + 0.001;
+            assert!((59.5..=limit).contains(&width), "at {n} ms: {at:?}");
+            last = at;
+        }
+        assert_eq!(last, target);
+    }
+
+    #[test]
+    fn turning_onto_the_middle_card_spends_the_remaining_reach() {
+        let start = Instant::now();
+        let card = |n: f32| r(n * 208., 0., n * 208. + 190., 123.);
+        let turn = start + Duration::from_millis(26);
+        let target = card(1.);
+        let crossing = |peer: bool| {
+            let mut s = Spring::new(table::SPRING_PER_S, card(0.), start);
+            if peer {
+                s.retarget_peer(card(2.), 100, start);
+                s.retarget_peer(target, 100, turn);
+            } else {
+                s.retarget(card(2.), start);
+                s.retarget(target, turn);
+            }
+            let left = |at: RectF| {
+                (target.left - at.left)
+                    .abs()
+                    .max((target.right - at.right).abs())
+            };
+            let travel = left(s.at(turn));
+            (0..=200)
+                .find(|ms| left(s.at(turn + Duration::from_millis(*ms))) <= travel * 0.05)
+                .expect("crosses 95%")
+        };
+        let plain = crossing(false);
+        let peer = crossing(true);
+        assert!(peer <= plain + 10, "peer {peer} ms, plain {plain} ms");
+    }
+
+    #[test]
+    fn braking_onto_a_nearer_peer_keeps_up_and_lands_softly() {
+        let start = Instant::now();
+        for (size, far, near, ms) in [(440., 5., 3., 30), (1280., 5., 2., 18), (208., 2., 1., 19)] {
+            let at = |i: f32| r(i * size, 60., (i + 1.) * size - 4., 112.);
+            let turn = start + Duration::from_millis(ms);
+            let goal = at(near);
+            let remaining = |line: RectF| {
+                (line.left - goal.left)
+                    .abs()
+                    .max((line.right - goal.right).abs())
+            };
+            let mut plain = Spring::new(table::SPRING_PER_S, at(0.), start);
+            plain.retarget(at(far), start);
+            plain.retarget(goal, turn);
+            let mut peer = Spring::new(table::SPRING_PER_S, at(0.), start);
+            peer.retarget_peer(at(far), 100, start);
+            let before = peer.at(turn);
+            peer.retarget_peer(goal, 100, turn);
+            assert_eq!(peer.at(turn), before);
+
+            let crossing = |line: &Spring| {
+                let tolerance = 0.05 * remaining(line.at(turn));
+                (0..=2000)
+                    .find(|n| {
+                        remaining(line.at(turn + Duration::from_micros(n * 100))) <= tolerance
+                    })
+                    .unwrap()
+            };
+            let (old, new) = (crossing(&plain), crossing(&peer));
+            assert!(
+                new <= old + 100,
+                "{size} DIP, in tenths of a ms: {old} to {new}"
+            );
+
+            let end = (0..=2000)
+                .map(|n| turn + Duration::from_micros(n * 100))
+                .find(|&at| peer.seated(at))
+                .unwrap();
+            let last = peer.at(end - Duration::from_secs_f32(1. / 240.));
+            assert!(
+                remaining(last).round() <= 2.,
+                "{size} DIP, {last:?} to {goal:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ordinary_retarget_after_a_peer_uses_the_original_spring() {
+        let now = Instant::now();
+        let from = r(0., 0., 100., 100.);
+        let to = r(400., 0., 500., 100.);
+        let mut spring = Spring::new(table::SPRING_PER_S, from, now);
+        spring.retarget_peer(to, 150, now);
+        let back = now + Duration::from_secs(1);
+        spring.retarget(from, back);
+        let mut plain = Spring::new(table::SPRING_PER_S, to, back);
+        plain.retarget(from, back);
+        for n in 0..=50 {
+            assert_eq!(spring.at(back + FRAME * n), plain.at(back + FRAME * n));
+        }
+    }
+
+    #[test]
     fn the_spring_moves_monotonically_never_overshoots_and_seats() {
         let now = Instant::now();
         let mut s = Spring::new(table::SPRING_PER_S, r(0.0, 0.0, 400.0, 300.0), now);
@@ -1410,6 +1807,110 @@ mod tests {
     #[track_caller]
     fn zone(a: &SelectionAnimations, now: Instant) -> ZoneLineView {
         a.zone_line(now).expect("a zone line")
+    }
+
+    #[test]
+    fn only_a_hover_between_peers_reaches_and_it_uses_the_destination_scale() {
+        let start = Instant::now();
+        let hop = start + Duration::from_millis(300);
+        let at = hop + Duration::from_millis(30);
+        let part = |rect, control| Zone {
+            rect,
+            control,
+            kind: ZoneKind::Part,
+            depth: 0,
+            raw_depth: 0,
+        };
+        let row = part(LEFT.union(&RIGHT), 50_008);
+        let a = part(LEFT, 50_007);
+        let b = part(RIGHT, 50_007);
+        let mut marks = SelectionAnimations::new(true);
+        marks.zone_hover(1, a.rect, &[row, a], 100);
+        marks.show(Truth::Hover(a.rect), 100, start);
+        assert!(zone(&marks, start).entrance.is_some());
+
+        let width = |mut m: SelectionAnimations, to: Rect| {
+            m.show(Truth::Hover(to), 100, hop);
+            let f = m.motion(at);
+            let drawn = f.zone.unwrap().rect;
+            assert_eq!(f.light, Some(drawn));
+            drawn.width()
+        };
+        // Wheel steps, other roles and other windows take the ordinary spring.
+        assert_eq!(width(marks.clone(), b.rect), a.rect.width());
+        for (window, target) in [(2, b), (1, part(RIGHT, 50_000))] {
+            let mut other = marks.clone();
+            other.zone_hover(window, target.rect, &[row, target], 200);
+            assert_eq!(width(other, target.rect), a.rect.width());
+        }
+        // An intervening hit was never painted. Leave from the last frame's row.
+        marks.zone_hover(2, b.rect, &[row, b], 100);
+        marks.zone_hover(1, b.rect, &[row, b], 200);
+        let extra = dip_to_px(table::ZONE_REACH.cap_dip, 200) as u32;
+        assert_eq!(width(marks, b.rect), a.rect.width() + extra);
+    }
+
+    #[test]
+    fn rounding_the_two_edges_cannot_add_a_pixel_to_the_reach() {
+        let start = Instant::now();
+        let hop = start + Duration::from_millis(300);
+        let mut m = SelectionAnimations::new(true);
+        let from = Rect {
+            left: 30,
+            right: 165,
+            top: 375,
+            bottom: 555,
+        };
+        m.show(Truth::Hover(from), 150, start);
+        m.fly_line(from.translate(480, 0), hop, true, Some(150));
+        // Sample each time as the first frame after the hop, including
+        // places where one edge is either side of the rounding boundary.
+        for n in 1..=1_000 {
+            let frame = m.clone().motion(hop + Duration::from_micros(n * 100));
+            let ink = frame.zone.unwrap().rect;
+            let max = from.width() + dip_to_px(table::ZONE_REACH.cap_dip, 150) as u32;
+            assert!(ink.width() <= max, "{n} tenths of a ms: {ink:?}");
+        }
+    }
+
+    #[test]
+    fn matching_controls_in_neighbouring_cards_reach_but_unrelated_groups_do_not() {
+        let start = Instant::now();
+        let hop = start + Duration::from_millis(300);
+        let part = |rect, control| Zone {
+            rect,
+            control,
+            kind: ZoneKind::Part,
+            depth: 0,
+            raw_depth: 0,
+        };
+        let grid = part(LEFT.union(&RIGHT), 50_026);
+        let a = part(
+            Rect {
+                bottom: 200,
+                ..LEFT
+            },
+            50_005,
+        );
+        let b = part(
+            Rect {
+                bottom: 300,
+                ..RIGHT
+            },
+            50_005,
+        );
+        let mut marks = SelectionAnimations::new(true);
+        marks.zone_hover(1, a.rect, &[grid, part(LEFT, 50_026), a], 100);
+        marks.show(Truth::Hover(a.rect), 100, start);
+
+        let cap = dip_to_px(table::ZONE_REACH.cap_dip, 100) as u32;
+        for (parent, extra) in [(50_026, cap), (50_008, 0)] {
+            let mut m = marks.clone();
+            m.zone_hover(1, b.rect, &[grid, part(RIGHT, parent), b], 100);
+            m.show(Truth::Hover(b.rect), 100, hop);
+            let at = zone(&m, hop + Duration::from_millis(30)).rect;
+            assert_eq!(at.width(), a.rect.width() + extra);
+        }
     }
 
     #[test]
@@ -1680,6 +2181,34 @@ mod tests {
                 let at = moved + FRAME * n;
                 assert_eq!(a.zone_line(at).map(|z| z.rect), Some(to));
                 assert!(!a.running(at), "{d} px, phase {phase}: still running");
+            }
+        }
+    }
+
+    #[test]
+    fn turning_before_the_last_pixel_keeps_the_marks_on_the_last_painted_window() {
+        let start = Instant::now();
+        let hop = start + Duration::from_secs(1);
+        let to = LEFT.translate(700, 0);
+        for reach in [Some(150), None] {
+            let mut a = SelectionAnimations::new(true);
+            a.show(Truth::Hover(LEFT), 150, start);
+            a.fly_line(to, hop, true, reach);
+            for n in 1..=240 {
+                let at = hop + FRAME * n;
+                let frame = a.motion(at);
+                if frame.light.is_none() {
+                    assert!(n > 1);
+                    break;
+                }
+                assert!(n < 240);
+                // The next input arrives just after the last sample. Only
+                // the next frame may take the line through its final pixel.
+                let mut turn = a.clone();
+                let next = at + Duration::from_nanos(1);
+                turn.fly_line(to.translate(700, 0), next, true, reach);
+                let changed = turn.motion(next + FRAME);
+                assert_eq!(changed.bars_light, Some(LEFT), "frame {n}, reach {reach:?}");
             }
         }
     }

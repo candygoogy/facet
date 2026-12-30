@@ -807,6 +807,7 @@ impl SelectionLine {
 /// Replay the handle template cache off screen, isolating its paints from changes
 /// to the dash strips. Check the proposed one-paint scale at the corner joint,
 /// the most favourable pivot because it keeps the arms on the outline.
+#[cfg(feature = "manual-benches")]
 #[test]
 #[ignore = "measurement of handle paints and a rejected compositor transform"]
 fn handle_grow_paints_and_corner_coverage() -> Result<(), WinError> {

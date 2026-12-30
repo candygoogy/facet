@@ -445,7 +445,8 @@ fn the_editor_s_toast_blurs_the_canvas_under_it_once_while_it_moves() {
 /// is under it off-screen, blurring it and painting the toast once, minus that frame with
 /// the acrylic kept, each read back so the graphics card has finished. On the graphics
 /// card when there is one. A measurement for a person; run by hand with
-/// `--run-ignored only --no-capture`. Agents' runs on this PC are provisional.
+/// `--features manual-benches --run-ignored only --no-capture`.
+#[cfg(feature = "manual-benches")]
 #[test]
 #[ignore = "a measurement, printed"]
 fn the_editor_s_toast_acrylic_costs_little_to_make_again() {

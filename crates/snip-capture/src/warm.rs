@@ -26,7 +26,9 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::{IDXGIOutput5, IDXGIOutputDuplication};
 use windows::core::Interface;
 
-use crate::freeze::{DUPLICATION_FORMATS, Gpu, Use, adapter_outputs, screen_of};
+use crate::freeze::{
+    DUPLICATION_FORMATS, Gpu, Use, adapter_outputs, outputs_by_monitor, screen_of,
+};
 
 /// Values kept per monitor, each found once by the monitor's handle and bounds.
 #[derive(Debug)]
@@ -126,22 +128,21 @@ impl WarmDuplication {
     /// Call it on the thread that freezes with `device`.
     pub fn make(device: &ID3D11Device, layout: &Layout) -> WarmDuplication {
         let started = Instant::now();
-        let outputs = adapter_outputs(device, true);
+        let mut outputs = adapter_outputs(device, true).peekable();
         let mut sessions = WarmSet::default();
         // An adapter with no usable output cannot match any monitor.
-        let monitors = if outputs.is_empty() {
+        let monitors = if outputs.peek().is_none() {
             &[]
         } else {
             layout.monitors()
         };
+        let mut find_output = outputs_by_monitor(outputs);
         for m in monitors {
             let Ok(screen) = screen_of(m.bounds) else {
                 continue;
             };
-            let Some(output) = outputs
-                .iter()
-                .find(|(handle, _)| *handle == screen.handle)
-                .and_then(|(_, o)| o.cast::<IDXGIOutput5>().ok())
+            let Some(output) =
+                find_output(screen.handle).and_then(|o| o.cast::<IDXGIOutput5>().ok())
             else {
                 continue;
             };

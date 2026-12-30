@@ -1,0 +1,48 @@
+use super::*;
+
+#[test]
+fn greatest_capture_overlap_then_editor_ignores_detached_monitors() {
+    let a = Rect {
+        left: -1920,
+        top: 0,
+        right: 0,
+        bottom: 1080,
+    };
+    let b = Rect {
+        left: 0,
+        top: -600,
+        right: 1920,
+        bottom: 1080,
+    };
+    let displays = [(0, a), (1, Rect::default()), (2, b)];
+    let pick =
+        |capture| choose(&displays, capture, b).map(|(key, rect, desktop)| (*key, rect, desktop));
+    let union = a.union(&b);
+    assert_eq!(pick(None), Some((2, b, union)));
+    assert_eq!(pick(Some(Rect { right: 100, ..a })), Some((0, a, union)));
+    assert_eq!(
+        pick(Some(Rect {
+            left: 6000,
+            right: 7000,
+            ..a
+        })),
+        Some((2, b, union))
+    );
+    assert!(choose(&displays, None, Rect::default()).is_none());
+}
+
+#[test]
+fn reject_network_and_device_paths_before_io() {
+    for s in [
+        r"\\host\share\x.jpg",
+        r"\\?\UNC\host\share\x.jpg",
+        r"\\.\disk",
+        r"//host/share/x.jpg",
+        r"x.jpg",
+        r"C:x.jpg",
+        r"C:\a\..\b.jpg",
+    ] {
+        assert!(drive_and_parts(Path::new(s)).is_none());
+    }
+    assert!(drive_and_parts(Path::new(r"D:\wall.png")).is_some());
+}

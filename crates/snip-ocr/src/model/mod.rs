@@ -204,6 +204,33 @@ fn sample(b: &Bitmap, x: f32, y: f32) -> [f32; 3] {
     )
 }
 
+// Leave small grids on the caller to avoid waking the pool for a few strips.
+const PARALLEL_SAMPLES: usize = 96 * 1024;
+
+/// Divide the output into disjoint slices. Only claiming a slice takes the
+/// lock. The worker's own background pool finishes before the picture goes.
+fn sample_parts<I>(parts: I, parallel: bool, draw: impl Fn(I::Item) + Sync) -> Option<()>
+where
+    I: ExactSizeIterator + Send,
+{
+    let count = parts.len();
+    if count < 2 || !parallel {
+        parts.for_each(draw);
+        return Some(());
+    }
+    let parts = std::sync::Mutex::new(parts);
+    snip_win::split_background(count, &|_| {
+        let next = parts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .next();
+        if let Some(part) = next {
+            draw(part);
+        }
+    })
+    .then_some(())
+}
+
 /// For a rectangular grid the source columns and their weights are the
 /// same on every row. Keep the interpolation order used for sloping lines.
 fn sample_grid(

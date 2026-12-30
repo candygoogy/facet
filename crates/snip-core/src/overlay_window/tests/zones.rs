@@ -28,6 +28,9 @@ struct FakeZones {
     desktop_checks: Option<Rc<RefCell<Vec<u64>>>>,
     /// A tree a worker delivers at the next poll.
     later: Option<(u64, ZoneTree)>,
+    refining_child: bool,
+    /// The reply is queued already. Otherwise it comes with the worker wake.
+    queued_at_rest: bool,
     /// A window of `windows` whose bounds that poll changes in place: the list keeps its
     /// address and length.
     moves: Option<(usize, Rect)>,
@@ -85,6 +88,18 @@ impl ZoneProvider for FakeZones {
     }
     fn get(&self, id: u64) -> Option<&ZoneTree> {
         self.trees.get(&id)
+    }
+    fn refining_child(&self, id: u64) -> bool {
+        self.refining_child && id == 77
+    }
+    fn poll_ready_parts(&mut self, id: u64, current: ZoneKind, _p: Point) -> bool {
+        id == 77
+            && self.queued_at_rest
+            && (current == ZoneKind::Child
+                || self.later.as_ref().is_some_and(|(window, tree)| {
+                    *window == id && tree.len() > tree.child_count() + 1
+                }))
+            && self.poll()
     }
     fn needs_panels(&self, id: u64) -> bool {
         self.get(id).is_some_and(|tree| tree.len() == 1)
@@ -1983,6 +1998,117 @@ fn zone_settled_lens_clock_is_set_for_the_dwell_itself() {
 }
 
 #[test]
+fn a_duplicate_or_delivery_that_beats_the_timer_lights_an_already_due_control() {
+    for worker in [false, true] {
+        let overlay = settled_overlay(false);
+        let mut state = overlay.state.borrow_mut();
+        if worker {
+            state.zone_source = Some(Box::new(app_zones(
+                ZoneTree::new(window(), []),
+                Some(app_tree(true)),
+            )));
+        }
+        state.on_move(ON_BUTTON, false);
+        let due = state.zones_light_due().unwrap();
+        if worker {
+            state.take_zones_at(due + Duration::from_millis(2));
+        } else {
+            assert!(state.hover_zone_at(ON_BUTTON, due));
+        }
+        assert_eq!(
+            state.session.as_ref().unwrap().selection.zone(),
+            Some(button())
+        );
+        assert_eq!(state.zones_light_due(), None);
+    }
+}
+
+#[test]
+fn a_duplicate_with_no_control_ready_does_not_start_the_late_parts_clock() {
+    let overlay = settled_overlay(false);
+    let mut state = overlay.state.borrow_mut();
+    state.zone_source = Some(Box::new(app_zones(
+        ZoneTree::new(window(), []),
+        Some(app_tree(true)),
+    )));
+    state.on_move(ON_BUTTON, false);
+    let due = state.zones_light_due().unwrap();
+    state.hover_zone_at(ON_BUTTON, due);
+    assert_eq!(state.session.as_ref().unwrap().selection.zone(), None);
+    let next = state.zones_light_due().unwrap();
+    state.on_loupe_timer(next);
+    assert_eq!(
+        state.session.as_ref().unwrap().selection.zone(),
+        Some(window())
+    );
+    state.take_zones_at(next + LATE_PARTS);
+    assert_eq!(
+        state.session.as_ref().unwrap().selection.zone(),
+        Some(button())
+    );
+}
+
+#[test]
+fn the_first_light_on_a_small_icon_takes_the_button_through_to_release() {
+    let group = zone(pane(), ZoneKind::Part, 50_026);
+    let button = zone(rect(238, 218, 262, 242), ZoneKind::Part, 50_000);
+    let icon = zone(rect(242, 222, 258, 238), ZoneKind::Part, 50_006);
+    let overlay = settled_overlay(true);
+    let mut state = overlay.state.borrow_mut();
+    state.zone_source = Some(Box::new(app_zones(
+        ZoneTree::new(window(), [group, button, icon]),
+        None,
+    )));
+    state.on_move(ON_BUTTON, false);
+    let due = state.zones_light_due().unwrap();
+    state.on_loupe_timer(due);
+    let lit = |state: &State| state.session.as_ref().unwrap().selection.zone();
+    assert_eq!(lit(&state), Some(button.rect));
+    state.on_move(at(251, 230), false);
+    state.on_move(at(240, 230), false);
+    assert_eq!(lit(&state), Some(button.rect));
+    assert!(state.zone_wheel(-120));
+    assert_eq!(lit(&state), Some(icon.rect));
+    assert!(state.zone_wheel(120));
+    assert_eq!(lit(&state), Some(button.rect));
+    state.on_down(at(240, 230));
+    state.on_up(at(240, 230));
+    drop(state);
+    assert_eq!(
+        selection_and_strip(&overlay).0,
+        Some(Region::Rect(button.rect))
+    );
+}
+
+#[test]
+fn a_first_light_in_the_gap_picks_the_list_but_following_still_bridges_to_the_row() {
+    let list = zone(pane(), ZoneKind::Part, 50_008);
+    let row = zone(button(), ZoneKind::Part, 50_007);
+    let overlay = settled_overlay(true);
+    let mut state = overlay.state.borrow_mut();
+    state.zone_source = Some(Box::new(app_zones(
+        ZoneTree::new(window(), [list, row]),
+        None,
+    )));
+    let lit = |state: &State| state.session.as_ref().unwrap().selection.zone();
+    let gap = at(250, 193);
+    state.on_move(gap, false);
+    assert_eq!(lit(&state), None);
+    state.on_loupe_timer(Instant::now() + Duration::from_secs(1));
+    assert_eq!(lit(&state), Some(list.rect));
+    state.on_move(at(251, 193), false);
+    assert_eq!(lit(&state), Some(list.rect));
+    assert!(state.zone_wheel(-120));
+    assert_eq!(lit(&state), Some(row.rect));
+    assert!(state.zone_wheel(120));
+    assert_eq!(lit(&state), Some(list.rect));
+    state.on_move(ON_BUTTON, false);
+    assert_eq!(lit(&state), Some(row.rect));
+    state.on_move(gap, false);
+    assert_eq!(lit(&state), Some(row.rect));
+}
+
+#[test]
 fn zone_settled_click_before_the_light_takes_the_zone_only_where_the_selection_stands() {
     // Quick markup: a click on an unlit button takes it; a drag from there draws.
     let overlay = settled_overlay(true);
@@ -2075,6 +2201,59 @@ fn zone_wheel_can_enter_late_parts_without_a_pointer_move() {
         state.session.as_ref().unwrap().selection.zone(),
         Some(button())
     );
+}
+
+#[test]
+fn duplicate_moves_after_delivery_keep_the_lit_part_until_an_explicit_step() {
+    let overlay = settled_overlay(false);
+    let mut state = overlay.state.borrow_mut();
+    let link = rect(225, 210, 300, 260);
+    let finer = ZoneTree::new(
+        window(),
+        [
+            zone(pane(), ZoneKind::Child, 0),
+            zone(button(), ZoneKind::Part, 50_006),
+            zone(link, ZoneKind::Part, 50_005),
+        ],
+    );
+    state.zone_source = Some(Box::new(app_zones(app_tree(true), Some(finer))));
+    state.on_move(ON_BUTTON, false);
+    let lit_at = Instant::now() + Duration::from_secs(1);
+    state.on_loupe_timer(lit_at);
+    assert_eq!(
+        state.session.as_ref().unwrap().selection.zone(),
+        Some(button())
+    );
+    state.take_zones_at(lit_at + Duration::from_millis(10));
+    for _ in 0..3 {
+        state.on_move(ON_BUTTON, false);
+        assert_eq!(
+            state.session.as_ref().unwrap().selection.zone(),
+            Some(button())
+        );
+    }
+    assert!(state.zone_wheel(-120));
+    assert_eq!(state.session.as_ref().unwrap().selection.zone(), Some(link));
+}
+
+#[test]
+fn duplicate_moves_after_delivery_respect_even_a_partial_or_clamped_wheel_step() {
+    for delta in [60, 120, -60, -120] {
+        let (overlay, lit_at) = window_lit_while_gathering();
+        let mut state = overlay.state.borrow_mut();
+        assert!(state.zone_wheel(delta));
+        state.take_zones_at(lit_at + Duration::from_millis(10));
+        state.on_move(ON_BUTTON, false);
+        assert_eq!(
+            state.session.as_ref().unwrap().selection.zone(),
+            Some(window())
+        );
+        assert!(state.zone_wheel(if delta == -60 { -60 } else { -120 }));
+        assert_eq!(
+            state.session.as_ref().unwrap().selection.zone(),
+            Some(pane())
+        );
+    }
 }
 
 #[test]
@@ -3595,6 +3774,161 @@ fn warm_crossing_rechecks_fast_parts_at_rest_unless_the_wheel_took_over() {
         );
         assert_eq!(overlay.state.borrow().zones_light_due(), None);
     }
+}
+
+#[test]
+fn duplicate_moves_during_a_warm_crossing_do_not_flash_a_native_pane() {
+    let target = rect(930, 100, 1250, 600);
+    let pane = zone(rect(940, 140, 1230, 500), ZoneKind::Child, 0);
+    let button = zone(rect(960, 200, 1120, 320), ZoneKind::Part, 50_000);
+    let source = |tree, later, refining_child| FakeZones {
+        windows: vec![zone_window(77, target)],
+        trees: HashMap::from([(77, tree)]),
+        later: Some((77, later)),
+        refining_child,
+        ..Default::default()
+    };
+    for (reply, want) in [
+        (ZoneTree::new(target, [pane, button]), button.rect),
+        (ZoneTree::new(target, []), pane.rect),
+    ] {
+        let overlay = settled_overlay(false);
+        let start = Instant::now();
+        first_light(&overlay, start);
+        let mut state = overlay.state.borrow_mut();
+        let p = at(1000, 230);
+        let time = |ms: u64| start + Duration::from_millis(160 + ms);
+        state.zone_source = Some(Box::new(source(
+            ZoneTree::new(target, []),
+            ZoneTree::new(target, [pane]),
+            true,
+        )));
+        state.session.as_mut().unwrap().last_pointer = Some(p);
+        for ms in [0, 8, 16] {
+            state.hover_zone_at(p, time(ms));
+        }
+        state.take_zones_at(time(20));
+        for ms in [24, 32, 40] {
+            state.hover_zone_at(p, time(ms));
+            assert_eq!(
+                state.session.as_ref().unwrap().selection.zone(),
+                Some(target)
+            );
+        }
+        state.zone_source = Some(Box::new(source(
+            ZoneTree::new(target, [pane]),
+            reply,
+            false,
+        )));
+        state.take_zones_at(time(45));
+        state.on_loupe_timer(time(100));
+        assert_eq!(state.session.as_ref().unwrap().selection.zone(), Some(want));
+        assert_eq!(state.zones_light_due(), None);
+    }
+}
+
+#[test]
+fn the_first_timer_uses_a_queued_control_before_lighting_a_bare_window() {
+    let overlay = settled_overlay(false);
+    let mut source = app_zones(ZoneTree::new(window(), []), Some(app_tree(true)));
+    source.queued_at_rest = true;
+    let mut state = overlay.state.borrow_mut();
+    state.zone_source = Some(Box::new(source));
+    state.on_move(ON_BUTTON, false);
+    let due = state.zones_light_due().unwrap();
+    let lit = |state: &State| state.session.as_ref().unwrap().selection.zone();
+    assert_eq!(lit(&state), None);
+    state.on_loupe_timer(due);
+    assert_eq!(lit(&state), Some(button()));
+    state.take_zones_at(due + Duration::from_millis(1));
+    assert_eq!(lit(&state), Some(button()));
+    assert_eq!(state.zones_light_due(), None);
+}
+
+#[test]
+fn the_first_timer_can_beat_the_wake_for_a_completed_control() {
+    for (reply, want) in [
+        (app_tree(true), button()),
+        (ZoneTree::new(window(), []), pane()),
+        (
+            ZoneTree::new(
+                window(),
+                [zone(rect(120, 130, 400, 300), ZoneKind::Part, 50_000)],
+            ),
+            pane(),
+        ),
+    ] {
+        let overlay = settled_overlay(false);
+        let mut source = app_zones(app_tree(false), Some(reply));
+        source.queued_at_rest = true;
+        let mut state = overlay.state.borrow_mut();
+        state.zone_source = Some(Box::new(source));
+        state.on_move(ON_BUTTON, false);
+        let due = state.zones_light_due().unwrap();
+        assert_eq!(state.session.as_ref().unwrap().selection.zone(), None);
+        state.on_loupe_timer(due);
+        assert_eq!(state.session.as_ref().unwrap().selection.zone(), Some(want));
+        state.take_zones_at(due + Duration::from_millis(1));
+        assert_eq!(state.session.as_ref().unwrap().selection.zone(), Some(want));
+    }
+}
+
+#[test]
+fn a_late_native_pane_gives_an_active_read_one_chance_to_finish() {
+    for (reply, picked) in [
+        (Some(app_tree(true)), button()),
+        (Some(ZoneTree::new(window(), [])), pane()),
+        (None, pane()),
+    ] {
+        let (overlay, lit_at) = window_lit_while_gathering();
+        let mut state = overlay.state.borrow_mut();
+        let mut source = app_zones(ZoneTree::new(window(), []), Some(app_tree(false)));
+        source.refining_child = true;
+        state.zone_source = Some(Box::new(source));
+        let arrived = lit_at + Duration::from_millis(10);
+        state.take_zones_at(arrived);
+        state.on_move(ON_BUTTON, false);
+        assert_eq!(
+            state.session.as_ref().unwrap().selection.zone(),
+            Some(window())
+        );
+        let due = state.zones_light_due().unwrap();
+        assert!(due > arrived && due < lit_at + LATE_PARTS);
+        if let Some(tree) = reply {
+            state.zone_source = Some(Box::new(app_zones(app_tree(false), Some(tree))));
+            state.take_zones_at(arrived + Duration::from_millis(12));
+        }
+        state.on_loupe_timer(due);
+        assert_eq!(
+            state.session.as_ref().unwrap().selection.zone(),
+            Some(picked)
+        );
+        assert_eq!(state.zones_light_due(), None);
+    }
+}
+
+#[test]
+fn the_wheel_takes_the_late_pane_before_its_timer_or_the_next_delivery() {
+    let (overlay, lit_at) = window_lit_while_gathering();
+    let mut state = overlay.state.borrow_mut();
+    let mut source = app_zones(ZoneTree::new(window(), []), Some(app_tree(false)));
+    source.refining_child = true;
+    state.zone_source = Some(Box::new(source));
+    state.take_zones_at(lit_at + Duration::from_millis(10));
+    assert!(state.zone_wheel(-120));
+    assert_eq!(state.zones_light_due(), None);
+    state.zone_source = Some(Box::new(app_zones(app_tree(false), Some(app_tree(true)))));
+    state.take_zones_at(lit_at + Duration::from_millis(20));
+    state.on_move(ON_BUTTON, false);
+    assert_eq!(
+        state.session.as_ref().unwrap().selection.zone(),
+        Some(pane())
+    );
+    assert!(state.zone_wheel(-120));
+    assert_eq!(
+        state.session.as_ref().unwrap().selection.zone(),
+        Some(button())
+    );
 }
 
 /// Parts that come late light the part under a resting pointer once; not after 250 ms, and

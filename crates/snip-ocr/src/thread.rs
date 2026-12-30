@@ -307,13 +307,22 @@ impl Work {
         recognise: impl FnOnce(&Arc<Bitmap>) -> Result<Recognised, OcrError>,
         read: fn(&Bitmap) -> Vec<QrHit>,
     ) {
+        self.run_with_grace(recognise, read, QrGrace::DEFAULT);
+    }
+
+    fn run_with_grace(
+        self,
+        recognise: impl FnOnce(&Arc<Bitmap>) -> Result<Recognised, OcrError>,
+        read: fn(&Bitmap) -> Vec<QrHit>,
+        grace: QrGrace,
+    ) {
         // Check once at dequeue, before cropping, whitening or starting QR.
         // An already running scan still delivers its result with its token.
         if self.interest.is_some_and(|owner| owner.upgrade().is_none()) {
             return;
         }
         let deliver = self.done;
-        let (done, late) = work_with(self.job, self.opaque, recognise, read);
+        let (done, late) = work_with_grace(self.job, self.opaque, recognise, read, grace);
         let token = done.token;
         deliver(done);
         if let Some(answer) = late {
@@ -409,11 +418,22 @@ fn work_shared(
 /// Reads `job`'s words with `recognise` and its codes with `read`, on a second thread at the
 /// same time ([`Work::run`]). With the words, where the codes will come when they were not
 /// read in time.
+#[cfg(test)]
 fn work_with(
+    job: Job,
+    opaque: bool,
+    recognise: impl FnOnce(&Arc<Bitmap>) -> Result<Recognised, OcrError>,
+    read: fn(&Bitmap) -> Vec<QrHit>,
+) -> (Done, Option<QrAnswer>) {
+    work_with_grace(job, opaque, recognise, read, QrGrace::DEFAULT)
+}
+
+fn work_with_grace(
     mut job: Job,
     mut opaque: bool,
     recognise: impl FnOnce(&Arc<Bitmap>) -> Result<Recognised, OcrError>,
     read: fn(&Bitmap) -> Vec<QrHit>,
+    qr_grace_budget: QrGrace,
 ) -> (Done, Option<QrAnswer>) {
     // The overlay hands off its entire readback. Whiten it once after dequeue, before
     // sharing with QR. A retained editor image still uses the copy-on-write path below.
@@ -448,7 +468,7 @@ fn work_with(
             // Words never wait long for the codes: past the grace the read is left to finish
             // on its own (bounded by `qr::MAX_FINDERS`) and its codes come after. Without
             // words nobody waits for those, and "nothing found" must not be said too soon.
-            let grace = qr_grace(&text);
+            let grace = qr_grace_budget.for_text(&text);
             answer.codes.recv_timeout(grace).unwrap_or_else(|e| {
                 tracing::warn!(
                     token = job.token,
@@ -471,12 +491,30 @@ fn work_with(
     (done, late)
 }
 
-fn qr_grace(text: &Result<Recognised, OcrError>) -> std::time::Duration {
-    if text.as_ref().is_ok_and(|t| !t.is_empty()) {
-        QR_GRACE
-    } else {
-        QR_GRACE_ALONE
+#[derive(Clone, Copy)]
+struct QrGrace {
+    with_words: std::time::Duration,
+    alone: std::time::Duration,
+}
+
+impl QrGrace {
+    const DEFAULT: Self = Self {
+        with_words: QR_GRACE,
+        alone: QR_GRACE_ALONE,
+    };
+
+    fn for_text(self, text: &Result<Recognised, OcrError>) -> std::time::Duration {
+        if text.as_ref().is_ok_and(|t| !t.is_empty()) {
+            self.with_words
+        } else {
+            self.alone
+        }
     }
+}
+
+#[cfg(test)]
+fn qr_grace(text: &Result<Recognised, OcrError>) -> std::time::Duration {
+    QrGrace::DEFAULT.for_text(text)
 }
 
 /// How long after the words are read their delivery may wait for the QR codes. A 4K
@@ -811,7 +849,11 @@ mod tests {
                 }),
             };
             let answer = words.clone();
-            work.run(
+            let short = QrGrace {
+                with_words: Duration::from_millis(25),
+                alone: Duration::from_millis(250),
+            };
+            work.run_with_grace(
                 |_| {
                     if grace == QR_GRACE_ALONE {
                         release.send(()).unwrap();
@@ -819,6 +861,7 @@ mod tests {
                     answer
                 },
                 gated_read,
+                short,
             );
             // Ends when the last sender is gone: nothing more can come.
             let got: Vec<Done> = rx.iter().collect();
@@ -837,6 +880,7 @@ mod tests {
     #[test]
     fn words_do_not_wait_for_a_qr_read_that_does_not_end() {
         let _worker = QR_WORKER.lock().unwrap();
+        RELEASE.store(false, Ordering::Release);
         let job = Job {
             token: 9,
             picture: Arc::new(code_picture("https://example.com/stuck")),
@@ -844,12 +888,16 @@ mod tests {
             opened_picture: false,
             qr: true,
         };
+        let short = QrGrace {
+            with_words: std::time::Duration::from_millis(25),
+            alone: std::time::Duration::from_millis(250),
+        };
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(work_with(job, false, |_| Ok(a_word()), stuck_read).0);
+            let _ = tx.send(work_with_grace(job, false, |_| Ok(a_word()), stuck_read, short).0);
         });
         // Far past the grace, far short of never.
-        let done = rx.recv_timeout(QR_GRACE * 10);
+        let done = rx.recv_timeout(std::time::Duration::from_secs(2));
         RELEASE.store(true, Ordering::Release);
         let done = done.expect("the words waited for the codes");
         assert_eq!(

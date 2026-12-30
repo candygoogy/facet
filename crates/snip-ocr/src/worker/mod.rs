@@ -137,7 +137,7 @@ struct Session {
     // The watcher owns the pipes between reads. An idle or abandoned
     // worker must release both handles and the read buffer with the child.
     pipes: Weak<Mutex<Pipes>>,
-    control: mpsc::Sender<Signal>,
+    control: mpsc::SyncSender<Signal>,
 }
 
 /// Own the worker from the moment it starts, including while its watcher
@@ -163,6 +163,12 @@ enum Signal {
 }
 
 impl Session {
+    fn signals() -> (mpsc::SyncSender<Signal>, mpsc::Receiver<Signal>) {
+        // A Start must reach the watcher. Queuing it between a timeout and
+        // the receiver's drop would send a picture to a retiring worker.
+        mpsc::sync_channel(0)
+    }
+
     fn acquire(previous: Option<Self>, interest: Option<&Weak<()>>) -> Option<Self> {
         if !memory_available() {
             return None;
@@ -173,20 +179,27 @@ impl Session {
         }
     }
 
-    fn start(interest: Option<Weak<()>>) -> Option<Self> {
-        let exe = std::env::current_exe().ok()?;
-        let child = Command::new(exe)
+    fn command() -> io::Result<Command> {
+        let mut command = Command::new(std::env::current_exe()?);
+        command
             .arg(SWITCH)
+            // RTen writes these diagnostics to stdout, our binary reply pipe.
+            .env_remove("RTEN_TIMING")
+            .env_remove("RTEN_OPTIMIZER_DEBUG")
+            .env_remove("RTEN_INFER_SHAPES_DEBUG")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .ok()?;
+            .creation_flags(CREATE_NO_WINDOW);
+        Ok(command)
+    }
+
+    fn start(interest: Option<Weak<()>>) -> Option<Self> {
+        let child = Self::command().ok()?.spawn().ok()?;
         let mut child = WorkerProcess(child);
         let input = child.0.stdin.take()?;
         let output = BufReader::new(child.0.stdout.take()?);
-        let (control, rx) = mpsc::channel();
+        let (control, rx) = Self::signals();
         let pipes = Arc::new(Mutex::new(Pipes { input, output }));
         let session = Self {
             pipes: Arc::downgrade(&pipes),
@@ -240,6 +253,36 @@ fn supervise(
 mod tests {
     use super::*;
     use std::os::windows::io::AsHandle;
+
+    #[test]
+    fn a_timed_out_watch_cannot_accept_a_new_scan_in_its_inbox() {
+        let (control, rx) = Session::signals();
+        assert!(matches!(
+            rx.recv_timeout(Duration::ZERO),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(matches!(
+            control.try_send(Signal::Start(None)),
+            Err(mpsc::TrySendError::Full(_))
+        ));
+        drop(rx);
+        assert!(control.send(Signal::Start(None)).is_err());
+    }
+
+    #[test]
+    fn the_worker_reserves_stdout_for_replies() {
+        let command = Session::command().unwrap();
+        for key in [
+            "RTEN_TIMING",
+            "RTEN_OPTIMIZER_DEBUG",
+            "RTEN_INFER_SHAPES_DEBUG",
+        ] {
+            assert!(
+                command.get_envs().any(|(k, v)| k == key && v.is_none()),
+                "{key}"
+            );
+        }
+    }
 
     #[test]
     fn checking_for_a_waiting_picture_leaves_its_request_id_in_the_pipe() -> io::Result<()> {

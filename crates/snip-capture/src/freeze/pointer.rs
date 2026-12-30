@@ -286,13 +286,10 @@ impl Layer {
         self.views = Some(views);
     }
 
-    /// Would a screenshot of this area differ from the analysis picture?
-    pub(super) fn drawn_in(&self, part: Rect) -> bool {
-        self.shown
-            && self
-                .views
-                .as_ref()
-                .is_some_and(|v| v.bounds.intersect(&part).is_some())
+    /// Where can this screenshot differ from the analysis picture?
+    pub(super) fn drawn_in(&self, part: Rect) -> Option<Rect> {
+        self.shown.then_some(())?;
+        self.views.as_ref()?.bounds.intersect(&part)
     }
 
     pub(super) fn clean_read(

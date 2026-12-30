@@ -658,7 +658,7 @@ pub fn send_as<P: Protocol>(
     r: &P::Request,
     timeout_ms: u32,
 ) -> Result<P::Reply, IpcError> {
-    send_with_as::<P>(name, r, timeout_ms, |_| {})
+    send_as_if::<P>(name, r, timeout_ms, |_| true)
 }
 
 /// [`send_as`], calling `before` with the server's process id once the server has been
@@ -669,7 +669,10 @@ pub fn send_as_with<P: Protocol>(
     timeout_ms: u32,
     before: impl FnOnce(u32),
 ) -> Result<P::Reply, IpcError> {
-    send_with_as::<P>(name, r, timeout_ms, before)
+    send_as_if::<P>(name, r, timeout_ms, |server| {
+        before(server);
+        true
+    })
 }
 
 /// [`send`], calling `before` with the server's process id once the server has been checked
@@ -681,7 +684,7 @@ pub fn send_with(
     timeout_ms: u32,
     before: impl FnOnce(u32),
 ) -> Result<Reply, IpcError> {
-    send_with_as::<CoreProtocol>(name, r, timeout_ms, before)
+    send_as_with::<CoreProtocol>(name, r, timeout_ms, before)
 }
 
 /// [`send_with`] for a command of `facet.exe`'s command line: it also reaches a Core that runs
@@ -722,17 +725,22 @@ fn send_command_from(
     })
 }
 
-fn send_with_as<P: Protocol>(
+/// Like [`send_as_with`], but `before` can decline the checked connection.
+/// A pipe can change hands while the caller waits for a free instance.
+/// Returning false sends nothing and reports [`IpcError::NoServer`].
+pub fn send_as_if<P: Protocol>(
     name: &str,
     r: &P::Request,
     timeout_ms: u32,
-    before: impl FnOnce(u32),
+    before: impl FnOnce(u32) -> bool,
 ) -> Result<P::Reply, IpcError> {
     let encoded = try_encode_message_small(r)?;
     let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
     let me = Identity::current()?;
     let (conn, server, _) = connect(me, name, deadline, me.integrity)?;
-    before(server);
+    if !before(server) {
+        return Err(IpcError::NoServer);
+    }
     exchange::<P>(&conn, &encoded, deadline)
 }
 
@@ -907,6 +915,7 @@ struct Shared {
     _published: Option<crate::published::Published>,
     descriptor: Descriptor,
     me: Identity,
+    request_time: Duration,
     handle: Handler,
     stop: OwnedHandle,
     active: Active,
@@ -1198,9 +1207,27 @@ impl Server {
         Self::listen_with_client::<P>(name, move |r, _| handle(r))
     }
 
+    /// [`Server::listen`], dropping a client that does not finish its request within
+    /// `request_time` instead of [`REQUEST_TIME`].
+    pub fn listen_within(
+        name: &str,
+        request_time: Duration,
+        handle: impl Fn(Request) -> Reply + Send + Sync + 'static,
+    ) -> Result<Server, IpcError> {
+        Self::listen_with_client_within::<CoreProtocol>(name, request_time, move |r, _| handle(r))
+    }
+
     /// Like [Self::listen_as], with a lazy probe for the requesting client.
     pub fn listen_with_client<P: Protocol>(
         name: &str,
+        handle: impl Fn(P::Request, &dyn Fn() -> Option<Client>) -> P::Reply + Send + Sync + 'static,
+    ) -> Result<Server, IpcError> {
+        Self::listen_with_client_within::<P>(name, REQUEST_TIME, handle)
+    }
+
+    fn listen_with_client_within<P: Protocol>(
+        name: &str,
+        request_time: Duration,
         handle: impl Fn(P::Request, &dyn Fn() -> Option<Client>) -> P::Reply + Send + Sync + 'static,
     ) -> Result<Server, IpcError> {
         let me = Identity::current()?.clone();
@@ -1211,6 +1238,7 @@ impl Server {
             _published: published,
             descriptor,
             me,
+            request_time,
             handle: Box::new(move |body, pipe| match P::decode_request(body) {
                 Err(e) => Served::Refused(e),
                 Ok(request) => {
@@ -1455,7 +1483,7 @@ fn serve(shared: &Shared, pipe: OwnedHandle) -> bool {
     let stop = Some(shared.stop_event());
     let mut reader = Reader {
         conn: &conn,
-        deadline: Instant::now() + REQUEST_TIME,
+        deadline: Instant::now() + shared.request_time,
         stop,
         timed_out: false,
     };
@@ -1499,14 +1527,14 @@ fn serve(shared: &Shared, pipe: OwnedHandle) -> bool {
             return true;
         }
     };
-    if let Err(e) = conn.write_all(reply.as_slice(), Instant::now() + REQUEST_TIME, stop) {
+    if let Err(e) = conn.write_all(reply.as_slice(), Instant::now() + shared.request_time, stop) {
         warn!(error = ?e, "pipe: the reply could not be sent");
         return true;
     }
     // The client reads the reply and closes its end, which ends this read. Anything it
     // sends meanwhile is not read: one request per connection.
     let mut byte = [0u8; 1];
-    let _ = conn.read(&mut byte, Some(Instant::now() + REQUEST_TIME), stop);
+    let _ = conn.read(&mut byte, Some(Instant::now() + shared.request_time), stop);
     true
 }
 

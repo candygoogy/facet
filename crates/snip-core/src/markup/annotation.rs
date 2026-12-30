@@ -41,6 +41,8 @@ pub(super) struct Draft {
     cursor: CaptionCaret,
     mark: usize,
     high: Option<u16>,
+    /// Cut only this draft's current selection after the clipboard accepts it.
+    cut_on_copy: bool,
     drag: Option<Drag>,
     last_click: Option<Click>,
 }
@@ -475,6 +477,7 @@ impl Markup {
             cursor,
             mark: cursor.offset,
             high: None,
+            cut_on_copy: false,
             last_click: (id.is_some() && !shift).then(|| Click::first(p, Instant::now())),
             drag,
         });
@@ -540,6 +543,8 @@ impl Markup {
         let Some(d) = self.draft.as_mut() else {
             return Effect::None;
         };
+        // A new selection, edit or undo retires a pending Cut.
+        d.cut_on_copy = false;
         if layout {
             d.layout();
         }
@@ -802,6 +807,19 @@ impl Markup {
         self.caption_copy.take()
     }
 
+    /// Called only on success for the latest caption copy.
+    pub(crate) fn caption_copied(&mut self) -> Effect {
+        let Some(d) = &mut self.draft else {
+            return Effect::None;
+        };
+        if !std::mem::take(&mut d.cut_on_copy) || d.range().is_empty() {
+            return Effect::None;
+        }
+        d.checkpoint(Edit::Single, self.format.style);
+        d.insert("", self.format.style);
+        self.show_label(true)
+    }
+
     pub(crate) fn label_key(
         &mut self,
         vk: u16,
@@ -874,22 +892,18 @@ impl Markup {
                 // Ctrl+C keeps copying the picture unless text is selected.
                 0x43 | 0x58 if !d.range().is_empty() => {
                     let text = d.label.text[d.range()].replace('\n', "\r\n");
-                    if vk == 0x43 && self.row_width.is_some() {
+                    d.cut_on_copy = vk == 0x58;
+                    if !d.cut_on_copy || self.row_width.is_none() {
                         self.caption_copy = Some(CaptionCopy::Selected(text));
                         return Some(Effect::None);
                     }
+                    // The editor settles its automatic picture copy on a successful Cut.
                     if !(self.copy_caption)(&text) {
+                        d.cut_on_copy = false;
                         return Some(Effect::None);
                     }
-                    if vk == 0x58 {
-                        if self.row_width.is_some() {
-                            self.caption_copy = Some(CaptionCopy::Cut);
-                        }
-                        d.checkpoint(Edit::Single, self.format.style);
-                        d.insert("", self.format.style);
-                        return Some(self.show_label(true));
-                    }
-                    return Some(Effect::None);
+                    self.caption_copy = Some(CaptionCopy::Cut);
+                    return Some(self.caption_copied());
                 }
                 0x56 => {
                     if let Some(text) =

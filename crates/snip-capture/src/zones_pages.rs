@@ -182,7 +182,7 @@ fn layout_with(name: &'static str, text: &str, peek: bool, scale: u32) -> Layout
 
 /// A rectangle back in page DIP.
 fn page_dip(r: Rect, scale: u32) -> [i32; 4] {
-    let back = |v: i32, o: i32| ((v - o) * 100).div_euclid(scale as i32);
+    let back = |v: i32, o: i32| rescale(v - o, scale, 100);
     [
         back(r.left, ORIGIN[0]),
         back(r.top, ORIGIN[1]) - RENDERER[1],
@@ -191,21 +191,36 @@ fn page_dip(r: Rect, scale: u32) -> [i32; 4] {
     ]
 }
 
-fn write_levels(out: &mut String, tree: &ZoneTree, p: Point, scale: u32) {
+#[test]
+fn distant_recorded_edges_scale_without_wrapping() {
+    // Tall scroll areas in recorded pages exceed 16 million DIP.
+    assert_eq!(px(16_777_318, 150), 25_165_977);
+    assert_eq!(px(-16_777_319, 150), -25_165_979);
+
+    let page = [-16_777_319, -16_777_318, 16_777_318, 16_777_319];
+    let [l, t, r, b] = page;
+    let rect = to_rect([l, t + RENDERER[1], r, b + RENDERER[1]], 200);
+    assert_eq!(page_dip(rect, 200), page);
+}
+
+fn write_levels(out: &mut String, tree: &ZoneTree, p: Point, scale: u32, first: bool) -> ZoneLevel {
     let mut chain = tree.chain(p);
     let mut level = ZoneLevel::default();
-    let pick = level.build(&mut chain, ZoneScale::new(scale));
+    let pick = level.build_for_hover(&mut chain, ZoneScale::new(scale), p, first);
     let at = pick.and_then(|z| chain.iter().position(|c| c.rect == z.rect));
     let _ = write!(out, "{}", at.map_or(-1, |a| a as i32));
     for z in &chain {
         let r = page_dip(z.rect, scale);
         let _ = write!(out, " {} {} {} {} {}", r[0], r[1], r[2], r[3], z.control);
     }
+    level
 }
 
 /// Every recording `*.tree` in `SNIP_ZONE_PAGES` through both readers at 100, 150 and 200 %:
 /// for each point of a 20 DIP grid, the default level's index and the chain (page DIP and
-/// control), into `<name>.<scale>.out`; and the read times into `times.txt`.
+/// control), into `<name>.<scale>.out`, and the read times into `times.txt`.
+/// Set `SNIP_ZONE_FIRST_LIGHT=1` for settled first picks. The 5 DIP move
+/// follows each pick, including a list chosen between rows.
 #[test]
 #[ignore = "offline measurement: reads recorded pages from SNIP_ZONE_PAGES"]
 fn zone_pages() {
@@ -213,6 +228,7 @@ fn zone_pages() {
         return;
     };
     let dir = Path::new(&dir);
+    let first = std::env::var_os("SNIP_ZONE_FIRST_LIGHT").is_some_and(|v| v == "1");
     let mut times = String::new();
     let mut names: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
@@ -248,13 +264,13 @@ fn zone_pages() {
                     let at = [10 + gx * 20, 10 + gy * 20 + RENDERER[1]];
                     let p = to_point(at, scale);
                     let _ = write!(out, "{} {} |", at[0], at[1] - RENDERER[1]);
-                    write_levels(&mut out, &page, p, scale);
+                    let mut level = write_levels(&mut out, &page, p, scale, first);
                     out.push_str(" |");
-                    write_levels(&mut out, &whole, p, scale);
+                    write_levels(&mut out, &whole, p, scale, first);
                     // A small move: the page reader's pick 5 DIP right and down.
                     let q = to_point([at[0] + 5, at[1] + 5], scale);
                     let mut chain = page.chain(q);
-                    match ZoneLevel::default().build(&mut chain, ZoneScale::new(scale)) {
+                    match level.build_for_hover(&mut chain, ZoneScale::new(scale), q, false) {
                         Some(z) => {
                             let r = page_dip(z.rect, scale);
                             let _ = write!(out, " | {} {} {} {}", r[0], r[1], r[2], r[3]);
@@ -364,6 +380,29 @@ fn recorded_pages_light_what_a_person_would_capture_at_every_scale() {
         }
     }
     assert!(misses.is_empty(), "\n{misses}");
+}
+
+#[test]
+fn the_wheel_reaches_links_and_the_first_row_inside_a_placed_dialog_body() {
+    let text = include_str!("zones_pages/video-consent-dialog.tree");
+    for scale in [100, 150, 200] {
+        let layout = layout_with("video-consent-dialog", text, true, scale);
+        let raw = raw_of(&layout, scale);
+        for tree in [
+            page_tree_of(&layout, &raw, scale).unwrap(),
+            window_tree(&layout, &raw, scale),
+        ] {
+            for ([x, y], [l, t, r, b]) in [
+                ([610, 210], [588, 202, 710, 222]),
+                ([570, 270], [546, 258, 596, 278]),
+                ([550, 310], [498, 294, 1102, 318]),
+            ] {
+                let p = to_point([x, y + RENDERER[1]], scale);
+                let want = to_rect([l, t + RENDERER[1], r, b + RENDERER[1]], scale);
+                assert!(reaches(&tree, want, p, scale), "{scale}% {x},{y}");
+            }
+        }
+    }
 }
 
 /// Whether a level of the chain the wheel walks at `p` is `v` whole (or one level with it).

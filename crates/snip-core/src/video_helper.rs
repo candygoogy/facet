@@ -7,11 +7,14 @@ use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use snip_ipc::{IpcError, VideoProtocol, VideoReply, VideoRequest, send_as_with, video_pipe_name};
+use snip_ipc::{
+    IpcError, VideoProtocol, VideoReply, VideoRequest, send_as, send_as_if, video_pipe_name,
+};
 use snip_win::WinError;
 use tracing::warn;
 use windows::Win32::Foundation::{E_FAIL, HANDLE, WAIT_OBJECT_0};
@@ -83,6 +86,8 @@ pub struct VideoChild {
     handle: Option<OwnedHandle>,
     /// What the watching thread waits on.
     exit: Option<Exit>,
+    /// Kept only if neither the thread nor the pool took the wait.
+    deferred: Option<ExitWait>,
 }
 
 impl std::fmt::Debug for VideoChild {
@@ -90,6 +95,8 @@ impl std::fmt::Debug for VideoChild {
         f.write_str("VideoChild")
     }
 }
+
+type ExitWait = Box<dyn FnOnce() + Send>;
 
 enum Exit {
     Process(Child),
@@ -105,6 +112,7 @@ impl VideoChild {
         VideoChild {
             handle,
             exit: Some(Exit::Process(child)),
+            deferred: None,
         }
     }
 
@@ -116,6 +124,7 @@ impl VideoChild {
         Some(VideoChild {
             handle: None,
             exit: Some(Exit::Adopted(handle)),
+            deferred: None,
         })
     }
 
@@ -125,6 +134,7 @@ impl VideoChild {
         VideoChild {
             handle: None,
             exit: Some(Exit::Simulated(exit)),
+            deferred: None,
         }
     }
 
@@ -146,56 +156,70 @@ impl VideoChild {
     /// Waits for the helper's exit on a thread of its own and calls `on_exit` there with its
     /// exit code. Once per child; a second call does nothing.
     pub(crate) fn watch(&mut self, on_exit: impl FnOnce(u32) + Send + 'static) {
+        if self.prepare_watch(on_exit) {
+            self.retry_watch();
+        }
+    }
+
+    fn prepare_watch(&mut self, on_exit: impl FnOnce(u32) + Send + 'static) -> bool {
         let Some(exit) = self.exit.take() else {
-            return;
+            return false;
         };
-        let spawned = std::thread::Builder::new()
-            .name("snip-video-watch".into())
-            .spawn(exit_task(move || {
-                let code = match exit {
-                    Exit::Process(mut child) => match child.wait() {
-                        // An NTSTATUS such as 0xC0000005 comes back as a negative i32.
-                        Ok(status) => status.code().map_or(u32::MAX, |c| c as u32),
-                        Err(_) => u32::MAX,
-                    },
-                    Exit::Adopted(handle) => snip_win::wait_for_exit(&handle),
-                    Exit::Simulated(rx) => match rx.recv() {
-                        Ok(code) => code,
-                        // The test dropped its sender: no exit to report.
-                        Err(_) => return,
-                    },
-                };
-                on_exit(code);
-            }));
-        if let Err(e) = spawned {
-            warn!("video: cannot start the helper watch thread ({e}), tried the thread pool");
+        self.deferred = Some(Box::new(move || {
+            let code = match exit {
+                Exit::Process(mut child) => match child.wait() {
+                    // An NTSTATUS such as 0xC0000005 comes back as a negative i32.
+                    Ok(status) => status.code().map_or(u32::MAX, |c| c as u32),
+                    Err(_) => u32::MAX,
+                },
+                Exit::Adopted(handle) => snip_win::wait_for_exit(&handle),
+                Exit::Simulated(rx) => match rx.recv() {
+                    Ok(code) => code,
+                    // The test dropped its sender: no exit to report.
+                    Err(_) => return,
+                },
+            };
+            on_exit(code);
+        }));
+        true
+    }
+
+    /// Transient resource pressure can prevent both submissions. Keep the
+    /// real exit and notification together until a worker accepts them.
+    pub(crate) fn retry_watch(&mut self) {
+        self.try_watch(spawn_exit_wait, queue_exit_wait);
+    }
+
+    fn try_watch(
+        &mut self,
+        thread: impl FnOnce(ExitWait) -> Result<(), ExitWait>,
+        pool: impl FnOnce(ExitWait) -> Result<(), ExitWait>,
+    ) {
+        if let Some(wait) = self.deferred.take() {
+            self.deferred = thread(wait).or_else(pool).err();
         }
     }
 }
 
-/// Dropping the launch closure on a failed spawn must not lose the exit.
-/// Otherwise Core keeps a dead helper and waits for it even before updates.
-/// Only a failed spawn uses the pool. Never wait here on Core's UI thread.
-fn exit_task(wait: impl FnOnce() + Send + 'static) -> impl FnOnce() {
-    struct Pending<F: FnOnce() + Send + 'static>(Option<F>);
-
-    impl<F: FnOnce() + Send + 'static> Drop for Pending<F> {
-        fn drop(&mut self) {
-            if let Some(wait) = self.0.take() {
-                queue_exit_wait(wait);
+/// Give the thread the process only once it has started. A failed spawn
+/// drops its closure, so moving the wait into it would lose the exit.
+fn spawn_exit_wait(wait: ExitWait) -> Result<(), ExitWait> {
+    let (tx, rx) = mpsc::channel::<ExitWait>();
+    let spawned = std::thread::Builder::new()
+        .name("snip-video-watch".into())
+        .spawn(move || {
+            if let Ok(wait) = rx.recv() {
+                wait();
             }
-        }
+        });
+    if let Err(e) = spawned {
+        warn!("video: cannot start the helper watch thread ({e}), trying the thread pool");
+        return Err(wait);
     }
-
-    let mut pending = Pending(Some(wait));
-    move || {
-        if let Some(wait) = pending.0.take() {
-            wait();
-        }
-    }
+    tx.send(wait).map_err(|e| e.0)
 }
 
-fn queue_exit_wait<F: FnOnce() + Send + 'static>(wait: F) {
+fn queue_exit_wait<F: FnOnce() + Send + 'static>(wait: F) -> Result<(), F> {
     use std::ffi::c_void;
     use windows::Win32::System::Threading::{QueueUserWorkItem, WT_EXECUTELONGFUNCTION};
 
@@ -213,10 +237,11 @@ fn queue_exit_wait<F: FnOnce() + Send + 'static>(wait: F) {
     let queued =
         unsafe { QueueUserWorkItem(Some(run::<F>), Some(ptr.cast()), WT_EXECUTELONGFUNCTION) };
     if let Err(e) = queued {
-        // SAFETY: no callback was queued. The box is still ours.
-        drop(unsafe { Box::from_raw(ptr) });
         warn!("video: cannot watch the helper's exit ({e})");
+        // SAFETY: no callback was queued. The box is still ours.
+        return Err(*unsafe { Box::from_raw(ptr) });
     }
+    Ok(())
 }
 
 /// Starts `facet-video.exe <args>` from facet.exe's folder, its handle kept.
@@ -249,7 +274,43 @@ struct Job {
     pipe: String,
     request: VideoRequest,
     enqueued: Instant,
+    ended: Arc<AtomicBool>,
     reply: ReplySink,
+    #[cfg(test)]
+    already_waited: Duration,
+}
+
+/// Requests waiting for the same helper. Its replacement will listen on the
+/// same pipe, but must never receive the old Start, Stop or Discard.
+#[derive(Default)]
+pub(crate) struct VideoRequests {
+    ended: Arc<AtomicBool>,
+    /// Time already spent waiting for the pipe in a scripted request.
+    #[cfg(test)]
+    already_waited: Duration,
+}
+
+impl VideoRequests {
+    pub(crate) fn retire(&mut self) {
+        std::mem::take(&mut self.ended).store(true, Ordering::Release);
+    }
+
+    pub(crate) fn send(
+        &self,
+        core_pipe: &str,
+        request: VideoRequest,
+        reply: impl FnOnce(Result<VideoReply, IpcError>, Option<u32>) + Send + 'static,
+    ) {
+        enqueue(Job {
+            pipe: video_pipe_name(core_pipe),
+            request,
+            enqueued: Instant::now(),
+            ended: Arc::clone(&self.ended),
+            reply: Box::new(reply),
+            #[cfg(test)]
+            already_waited: self.already_waited,
+        });
+    }
 }
 
 /// Decrements a morph-aligned `bar_reveal_delay_ms` by `elapsed_ms` while preserving a
@@ -291,12 +352,10 @@ pub fn send_to_helper(
     r: VideoRequest,
     reply: impl FnOnce(Result<VideoReply, IpcError>, Option<u32>) + Send + 'static,
 ) {
-    let job = Job {
-        pipe: video_pipe_name(core_pipe),
-        request: r,
-        enqueued: Instant::now(),
-        reply: Box::new(reply),
-    };
+    VideoRequests::default().send(core_pipe, r, reply);
+}
+
+fn enqueue(job: Job) {
     let mut worker = WORKER.lock().unwrap_or_else(PoisonError::into_inner);
     let job = match worker.as_ref() {
         Some(tx) => match tx.send(job) {
@@ -333,11 +392,13 @@ pub(crate) fn ask_running_helper(
     r: &VideoRequest,
 ) -> Result<VideoReply, IpcError> {
     let pipe = video_pipe_name(core_pipe);
-    send_as_with::<VideoProtocol>(&pipe, r, send_timeout_ms(r), |_| {})
+    send_as::<VideoProtocol>(&pipe, r, send_timeout_ms(r))
 }
 
 fn deliver(job: Job) {
     let until = Instant::now() + PIPE_APPEARS;
+    #[cfg(test)]
+    let until = until - job.already_waited;
     let mut server = None;
     // A clip window opened for Core takes the front: Core hands the helper its right to it,
     // as the command line's forwarding does. With a Stop too (Win+Shift+R is Core's input):
@@ -347,19 +408,29 @@ fn deliver(job: Job) {
         VideoRequest::OpenClip { .. } | VideoRequest::Stop
     );
     let mut retry = PIPE_RETRY_INITIAL;
+    let ended = || job.ended.load(Ordering::Acquire);
     let result = loop {
+        if ended() {
+            break Err(IpcError::NoServer);
+        }
         let req = request_after_wait(&job.request, job.enqueued.elapsed());
-        let sent = send_as_with::<VideoProtocol>(&job.pipe, &req, send_timeout_ms(&req), |pid| {
+        let sent = send_as_if::<VideoProtocol>(&job.pipe, &req, send_timeout_ms(&req), |pid| {
+            // Connecting can wait for a busy pipe. Check again before granting
+            // foreground permission or writing to the instance we actually got.
+            if ended() {
+                return false;
+            }
             server = Some(pid);
             if front {
                 // SAFETY: plain call; it fails harmlessly when Core holds no such right.
                 let _ = unsafe { AllowSetForegroundWindow(pid) };
             }
+            true
         });
         match sent {
             Err(IpcError::NoServer) if !matches!(job.request, VideoRequest::Report) => {
                 let remaining = until.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
+                if ended() || remaining.is_zero() {
                     break Err(IpcError::NoServer);
                 }
                 std::thread::sleep(retry.min(remaining));
@@ -382,22 +453,59 @@ mod tests {
         for started in [false, true] {
             let (tx, rx) = mpsc::channel();
             let caller = std::thread::current().id();
-            let task = exit_task(move || {
-                tx.send(std::thread::current().id()).unwrap();
-            });
-            if started {
-                task();
-            } else {
-                // A failed spawn drops the closure without running it.
-                drop(task);
-            }
-            let reported = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let (finish, exit) = mpsc::channel();
+            let mut child = VideoChild::simulated(exit);
+            finish.send(17).unwrap();
+            assert!(
+                child.prepare_watch(move |code| tx
+                    .send((code, std::thread::current().id()))
+                    .unwrap())
+            );
+            child.try_watch(
+                |wait| {
+                    if !started {
+                        return Err(wait);
+                    }
+                    wait();
+                    Ok(())
+                },
+                queue_exit_wait,
+            );
+            let (code, reported) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(code, 17);
             assert_eq!(reported == caller, started);
             assert_eq!(
                 rx.recv_timeout(Duration::from_secs(10)),
                 Err(mpsc::RecvTimeoutError::Disconnected)
             );
         }
+    }
+
+    #[test]
+    fn refusing_both_workers_keeps_the_wait_for_the_next_check() {
+        let (tx, rx) = mpsc::channel();
+        let caller = std::thread::current().id();
+        let (finish, exit) = mpsc::channel();
+        let mut child = VideoChild::simulated(exit);
+        assert!(
+            child.prepare_watch(move |code| tx.send((code, std::thread::current().id())).unwrap())
+        );
+        child.try_watch(Err, Err);
+        child.watch(|_| panic!("a second watch must not replace the first"));
+        finish.send(0xc0000005).unwrap();
+        for _ in 0..2 {
+            child.try_watch(Err, Err);
+            assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        }
+        child.retry_watch();
+        child.retry_watch();
+        let (code, reported) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(code, 0xc0000005);
+        assert_ne!(reported, caller);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
     }
 
     /// Core waits up to its `FINISH_WAIT` for the helper's `Finish` as it quits; the
@@ -442,18 +550,25 @@ mod tests {
 
     #[test]
     fn a_request_nobody_hears_is_answered_with_no_server_after_the_wait() {
+        assert_eq!(PIPE_APPEARS, Duration::from_secs(1));
+        let requests = VideoRequests {
+            already_waited: Duration::from_millis(880),
+            ..VideoRequests::default()
+        };
         let (tx, rx) = mpsc::channel();
         let started = Instant::now();
-        send_to_helper(
-            r"\\.\pipe\snip-test-nobody-listens",
+        requests.send(
+            &format!(r"\\.\pipe\snip-test-nobody-listens-{}", std::process::id()),
             VideoRequest::Stop,
-            move |r, _| {
-                let _ = tx.send(r);
+            move |r, server| {
+                let _ = tx.send((r, server, std::thread::current().id()));
             },
         );
-        let r = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (r, server, sender) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(r, Err(IpcError::NoServer));
-        assert!(started.elapsed() >= PIPE_APPEARS);
+        assert!(server.is_none());
+        assert_ne!(sender, std::thread::current().id());
+        assert!(requests.already_waited + started.elapsed() >= PIPE_APPEARS);
     }
 
     #[test]

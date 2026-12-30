@@ -91,11 +91,41 @@ pub fn strip_frames(frames: u64) -> [u64; STRIP_CELLS] {
 /// numbered when `exists` says the name is taken.
 pub fn trimmed_path_with(original: &Path, exists: impl Fn(&Path) -> bool) -> PathBuf {
     let dir = original.parent().unwrap_or(Path::new(""));
-    let name = original
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    unique_path(dir, &trimmed_name(&name), exists)
+    let name = trimmed_name(&original.file_name().unwrap_or_default().to_string_lossy());
+    clip_copy_path(dir, original, &name, exists)
+}
+
+/// Keep the extension, trim marker and number. The extended Windows path
+/// prefix lifts the limit on the whole path, not on a single file name.
+fn clip_copy_path(
+    dir: &Path,
+    original: &Path,
+    name: &str,
+    exists: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    const LIMIT: usize = 255;
+    // UTF-8 bytes bound UTF-16 units from above, even with the longest
+    // counter that unique_path can append.
+    if name.len() + " (4294967295)".len() <= LIMIT {
+        return unique_path(dir, name, exists);
+    }
+    let stem = original.file_stem().unwrap_or_default().to_string_lossy();
+    let fit = |candidate: &Path| {
+        let file = candidate.file_name().unwrap_or_default().to_string_lossy();
+        let Some(suffix) = file.strip_prefix(stem.as_ref()) else {
+            return candidate.to_owned();
+        };
+        let mut budget = LIMIT.saturating_sub(suffix.encode_utf16().count());
+        for (i, c) in stem.char_indices() {
+            let Some(left) = budget.checked_sub(c.len_utf16()) else {
+                return dir.join(format!("{}{suffix}", &stem[..i]));
+            };
+            budget = left;
+        }
+        candidate.to_owned()
+    };
+    // Test the same shortened name that we will actually try to create.
+    fit(&unique_path(dir, name, |p| exists(&fit(p))))
 }
 
 /// [`trimmed_path_with`] on the disk.
@@ -219,6 +249,9 @@ fn trim_feedback(cancel: &AtomicBool, percent: &dyn Fn(u32)) -> impl Fn(f32) -> 
         if p > told.get() {
             told.set(p);
             percent(p);
+            // A cancellation during the last update gets no next frame to
+            // stop the writer before it finishes and flushes the file.
+            return !cancel.load(Ordering::Relaxed);
         }
         true
     }
@@ -234,6 +267,15 @@ pub fn run_trim(
     cancel: &AtomicBool,
     percent: &dyn Fn(u32),
 ) -> Result<PathBuf, MediaError> {
+    run_pending_trim(src, range, cancel, percent).map(PendingTrim::keep)
+}
+
+fn run_pending_trim(
+    src: &Path,
+    range: TrimRange,
+    cancel: &AtomicBool,
+    percent: &dyn Fn(u32),
+) -> Result<PendingTrim, MediaError> {
     // A replacement trim waits for this worker to finish after Cancel.
     if cancel.load(Ordering::Relaxed) {
         return Err(MediaError::Cancelled);
@@ -241,19 +283,23 @@ pub fn run_trim(
     let (temp, reservation) = snip_media::reserve_temporary(|| trim_temp_path(src))
         .map_err(|e| MediaError::Disk(format!("cannot reserve a trimmed copy: {e}")))?;
     drop(reservation);
-    trim(src, range, &temp, trim_feedback(cancel, percent)).inspect_err(|_| {
-        let _ = std::fs::remove_file(&temp);
-    })?;
+    trim_cancellable(src, range, &temp, cancel, trim_feedback(cancel, percent)).inspect_err(
+        |_| {
+            let _ = std::fs::remove_file(&temp);
+        },
+    )?;
     if cancel.load(Ordering::Relaxed) {
         let _ = std::fs::remove_file(&temp);
         return Err(MediaError::Cancelled);
     }
-    let placed = place_trimmed(&temp, src, Path::exists).map_err(|e| {
-        let _ = std::fs::remove_file(&temp);
-        MediaError::Disk(format!("cannot place the trimmed copy: {e}"))
-    })?;
+    let placed = PendingTrim::new(temp.clone())
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&temp);
+        })
+        .and_then(|copy| copy.place(src))
+        .map_err(|e| MediaError::Disk(format!("cannot place the trimmed copy: {e}")))?;
     if cancel.load(Ordering::Relaxed) {
-        let _ = std::fs::remove_file(&placed);
+        placed.discard();
         return Err(MediaError::Cancelled);
     }
     Ok(placed)
@@ -268,9 +314,24 @@ pub fn place_trimmed(
     original: &Path,
     exists: impl Fn(&Path) -> bool,
 ) -> std::io::Result<PathBuf> {
+    let dir = original.parent().unwrap_or(Path::new(""));
+    let name = trimmed_name(&original.file_name().unwrap_or_default().to_string_lossy());
+    place_copy(temp, dir, original, &name, exists)
+}
+
+/// Trim and GIF copies share the same no-replace move and retry on a race.
+pub(super) fn place_copy(
+    temp: &Path,
+    dir: &Path,
+    original: &Path,
+    name: &str,
+    exists: impl Fn(&Path) -> bool,
+) -> std::io::Result<PathBuf> {
     let mut tried: Vec<PathBuf> = Vec::new();
     loop {
-        let to = trimmed_path_with(original, |p| exists(p) || tried.contains(&p.to_path_buf()));
+        let to = clip_copy_path(dir, original, name, |p| {
+            exists(p) || tried.iter().any(|t| t == p)
+        });
         match move_new(temp, &to) {
             Ok(()) => return Ok(to),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tried.len() < 1000 => {
@@ -283,7 +344,7 @@ pub fn place_trimmed(
 
 /// Renames `from` to `to` in the same folder, failing (`AlreadyExists`) rather than
 /// replacing a file at `to`.
-pub(super) fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
+fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
     let (from_w, to_w) = (
         HSTRING::from(long_form(from).as_os_str()),
         HSTRING::from(long_form(to).as_os_str()),
@@ -307,35 +368,31 @@ fn long_form(path: &Path) -> PathBuf {
     }
 }
 
-/// Reports trim result `r` with `send` (false: no window is left to take it). A copy that
-/// finished as it was cancelled (`cancel`), or that no window takes, is removed: a closed
-/// window cancelled its trim.
+/// Reports trim result to the window. Until it accepts a saved copy,
+/// dropping the message cancels the trim too.
 pub(super) fn report_trim(
-    r: Result<PathBuf, MediaError>,
+    r: Result<PendingTrim, MediaError>,
     cancel: &AtomicBool,
-    send: impl FnOnce(TrimEnd) -> bool,
+    id: u64,
+    tx: &Sender<Done>,
 ) {
     let end = match r {
-        Ok(p) if cancel.load(Ordering::Relaxed) => {
-            let _ = std::fs::remove_file(&p);
+        Ok(copy) if cancel.load(Ordering::Relaxed) => {
+            copy.discard();
             TrimEnd::Cancelled
         }
-        Ok(p) => TrimEnd::Saved(p),
+        Ok(copy) => TrimEnd::Saved(copy),
         Err(MediaError::Cancelled) => TrimEnd::Cancelled,
         Err(e) => {
             warn!(cause = e.category(), "clip: cannot trim");
             TrimEnd::Failed
         }
     };
-    let saved = match &end {
-        TrimEnd::Saved(p) => Some(p.clone()),
-        _ => None,
-    };
-    if !send(end)
-        && let Some(p) = saved
+    if let Err(e) = tx.send(Done::Trimmed(id, end))
+        && let Done::Trimmed(_, TrimEnd::Saved(copy)) = e.0
     {
         info!("clip: the trim finished after its window closed; its copy goes");
-        let _ = std::fs::remove_file(p);
+        copy.discard();
     }
 }
 
@@ -347,7 +404,7 @@ pub(super) fn is_handle(id: ControlId) -> bool {
 /// How a trim job ended.
 pub(super) enum TrimEnd {
     /// The trimmed copy is there.
-    Saved(PathBuf),
+    Saved(PendingTrim),
     /// Cancelled: no file.
     Cancelled,
     /// Failed: no file.
@@ -404,16 +461,85 @@ pub(super) struct TrimJob {
     pub(super) ticket: ClipTicket,
 }
 
-/// A file removed when dropped: a trimmed copy that finished as it was cancelled, removed
-/// off the window's thread by [`drop_elsewhere`].
-pub(super) struct RemoveOnDrop(pub(super) PathBuf);
+/// Until the window accepts the result, the worker or its queued message
+/// owns the copy. Hold the file from before the public rename so a later
+/// copy cannot inherit its identity, even after a delete and recreate.
+pub(super) struct PendingTrim {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+    #[cfg(test)]
+    pub(super) cleaned: Option<Sender<()>>,
+}
+
+impl PendingTrim {
+    pub(super) fn new(path: PathBuf) -> std::io::Result<Self> {
+        let file = crate::clip_file::hold(&path)?;
+        Ok(Self {
+            path,
+            file: Some(file),
+            #[cfg(test)]
+            cleaned: None,
+        })
+    }
+
+    pub(super) fn place(mut self, src: &Path) -> std::io::Result<Self> {
+        match place_trimmed(&self.path, src, Path::exists) {
+            Ok(path) => {
+                self.path = path;
+                Ok(self)
+            }
+            Err(e) => {
+                self.discard();
+                Err(e)
+            }
+        }
+    }
+
+    pub(super) fn keep(mut self) -> PathBuf {
+        self.file.take();
+        std::mem::take(&mut self.path)
+    }
+
+    fn removal(&mut self) -> Option<RemoveOnDrop> {
+        Some(RemoveOnDrop {
+            file: self.file.take()?,
+            path: std::mem::take(&mut self.path),
+        })
+    }
+
+    /// The worker can remove a cancelled result before it returns.
+    fn discard(mut self) {
+        drop(self.removal());
+    }
+}
+
+impl Drop for PendingTrim {
+    fn drop(&mut self) {
+        if let Some(copy) = self.removal() {
+            // The window closed with an unread result, or the job no
+            // longer matches. No disk wait on the window thread.
+            let worker = TempWorker::new();
+            #[cfg(test)]
+            let worker = (worker, self.cleaned.take());
+            drop_elsewhere("facet-clip-trim", (copy, worker));
+        }
+    }
+}
+
+/// A file removed when dropped, only while its name still belongs to it.
+struct RemoveOnDrop {
+    path: PathBuf,
+    file: std::fs::File,
+}
 
 impl Drop for RemoveOnDrop {
     fn drop(&mut self) {
-        if let Err(e) = std::fs::remove_file(&self.0) {
+        if let Err(e) = crate::clip_file::remove_copy(&self.file, &self.path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
             warn!(
                 code = e.raw_os_error(),
-                "clip: cannot remove temporary file"
+                "clip: cannot remove cancelled trim"
             );
         }
     }
@@ -549,14 +675,14 @@ impl State {
                     let _ = tx.send(Done::TrimProgress(id, percent));
                     wake();
                 };
-                let r = run_trim(&src, range, &flag, &told);
+                let r = run_pending_trim(&src, range, &flag, &told);
                 info!(
                     ms = t0.elapsed().as_millis() as u64,
                     frames = range.last - range.first + 1,
                     ok = r.is_ok(),
                     "clip: trim ended"
                 );
-                report_trim(r, &flag, |end| tx.send(Done::Trimmed(id, end)).is_ok());
+                report_trim(r, &flag, id, &tx);
                 drop(worker);
                 wake();
             });
@@ -602,18 +728,16 @@ impl State {
         };
         let cancelled = job.cancel.load(Ordering::Relaxed);
         match end {
-            TrimEnd::Saved(path) if cancelled => {
-                // It finished as it was cancelled: no file, as cancelled.
-                drop_elsewhere("facet-clip-trim", RemoveOnDrop(path));
-            }
+            TrimEnd::Saved(_) if cancelled => {}
             // A temporary clip (auto-save off) was copied, never saved: its trimmed copy
             // takes its place on the clipboard.
-            TrimEnd::Saved(path) if self.bar_state.temporary => {
+            TrimEnd::Saved(copy) if self.bar_state.temporary => {
+                let path = copy.keep();
                 self.open_trimmed(path.clone(), now);
                 self.copy_file(path, job.ticket);
             }
-            TrimEnd::Saved(path) => {
-                self.open_trimmed(path, now);
+            TrimEnd::Saved(copy) => {
+                self.open_trimmed(copy.keep(), now);
                 self.show_toast(ToastKind::Done, SAVED);
             }
             TrimEnd::Cancelled => {}
@@ -864,6 +988,17 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_during_the_last_trim_update_stops_the_writer() {
+        let cancel = AtomicBool::new(false);
+        let tell = |percent| {
+            assert_eq!(percent, 100);
+            cancel.store(true, Ordering::Relaxed);
+        };
+        let feedback = trim_feedback(&cancel, &tell);
+        assert!(!feedback(1.0));
+    }
+
+    #[test]
     fn trim_feedback_stays_in_order_when_the_encoder_starts_again() {
         let cancel = AtomicBool::new(false);
         let seen = std::cell::RefCell::new(Vec::new());
@@ -953,6 +1088,29 @@ mod tests {
             .as_ref()
             .is_ok_and(|p| p.exists() && std::fs::read(p).ok().as_deref() == Some(b"trimmed"));
         assert!(ok, "place_trimmed failed past MAX_PATH: {placed:?}");
+    }
+
+    #[test]
+    fn trim_and_its_number_fit_a_full_length_clip_name() -> std::io::Result<()> {
+        let dir = TestDir::new("trim-name");
+        let original = dir.join(format!("a{}.mp4", "\u{1f3a5}".repeat(125)));
+        std::fs::write(&original, b"source")?;
+        let temp = dir.join("part");
+        std::fs::write(&temp, b"first")?;
+        let first = place_trimmed(&temp, &original, Path::exists)?;
+        assert!(first.to_string_lossy().ends_with(" (trimmed).mp4"));
+        std::fs::write(&temp, b"second")?;
+        // A second worker may have placed the first file after our check.
+        let second = place_trimmed(&temp, &original, |_| false)?;
+        assert!(second.to_string_lossy().ends_with(" (trimmed) (2).mp4"));
+        for path in [&first, &second] {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert!(name.starts_with("a\u{1f3a5}") && name.encode_utf16().count() <= 255);
+        }
+        assert_eq!(std::fs::read(original)?, b"source");
+        assert_eq!(std::fs::read(first)?, b"first");
+        assert_eq!(std::fs::read(second)?, b"second");
+        Ok(())
     }
 
     #[test]

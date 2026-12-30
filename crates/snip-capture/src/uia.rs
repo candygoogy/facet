@@ -595,8 +595,50 @@ fn icon_row(parent: &Zone, group: &Zone, following: &[Zone], scale: ZoneScale) -
     false
 }
 
+/// Some web inputs report only a caret-width edit or drop-down. A
+/// compact row containing just that input and its label gives the field
+/// bounds a person can select. Only the outer wrapper is useful.
+fn compact_field(previous: &Zone, group: &Zone, following: &[Zone], scale: ZoneScale) -> bool {
+    if group.control != LAYOUT_GROUP
+        || group.rect.width() <= group.rect.height()
+        || !scale.worth_default(group)
+        || (previous.depth < group.depth
+            && is_group(previous.control)
+            && !scale.group_kept(&previous.rect)
+            && previous.rect.intersect(&group.rect) == Some(group.rect))
+    {
+        return false;
+    }
+    let y = group.rect.top.midpoint(group.rect.bottom);
+    let mut label = false;
+    let mut input = false;
+    for (i, z) in following.iter().enumerate() {
+        if z.depth <= group.depth {
+            break;
+        }
+        // Bound each look-ahead even with many nested layout wrappers.
+        if i >= 8 || z.rect.top > y || z.rect.bottom <= y {
+            return false;
+        }
+        match z.control {
+            LAYOUT_GROUP => {}
+            50_020 if !label && scale.large_enough(&z.rect) => label = true,
+            50_003 | 50_004
+                if !input
+                    && z.rect.width() < z.rect.height()
+                    && !scale.large_enough(&z.rect)
+                    && z.rect.height() >= group.rect.height().div_ceil(2) =>
+            {
+                input = true;
+            }
+            _ => return false,
+        }
+    }
+    label && input
+}
+
 /// A div around a single line can span the whole card. Keep substantial
-/// groups and compact icon rows inside documents. Filter after clipping so the
+/// groups, compact icon rows and labelled inputs. Filter after clipping so the
 /// wrapper still clips its contents and its buttons and labels stay reachable.
 /// Outside a document, a layout wrapper or a list item is a plain Group again.
 pub(crate) fn filter_web_groups(parts: &mut Vec<Zone>, children: &[Zone], scale: u32) {
@@ -618,11 +660,13 @@ pub(crate) fn filter_web_groups(parts: &mut Vec<Zone>, children: &[Zone], scale:
                 // Inside a document there is always a preceding node. In
                 // pre-order it is the parent only for the first child.
                 let following = &parts[i + 1..];
-                if !icon_row(&parts[i - 1], &z, following, scale) {
+                if compact_field(&parts[kept - 1], &z, following, scale) {
+                    z = z.as_field_row();
+                } else if !icon_row(&parts[i - 1], &z, following, scale) {
                     continue;
                 }
-                // A row becomes a layer. Only add it when every overlapping
-                // part can nest in it or hold it, including native children.
+                // A row must fit around or inside every overlapping part,
+                // including native children.
                 if parts[..kept]
                     .iter()
                     .chain(following)
@@ -1225,6 +1269,118 @@ mod tests {
             ..part(1, 0, rect(300, 30, 350, 50))
         };
         assert!(!kept(menu.to_vec(), &[badge]));
+    }
+
+    #[test]
+    fn a_label_and_a_narrow_input_keep_one_compact_field_on_the_wheel() {
+        let part = |depth, control, rect| Zone {
+            depth,
+            raw_depth: depth,
+            control,
+            rect,
+            kind: ZoneKind::Part,
+        };
+        let page = part(1, 50_030, rect(0, 0, 800, 600));
+        let form = part(2, LAYOUT_GROUP, rect(40, 100, 760, 580));
+        let row = part(3, LAYOUT_GROUP, rect(40, 200, 760, 238));
+        let label = part(4, 50_020, rect(50, 210, 135, 229));
+        let caret = part(4, 50_003, rect(268, 207, 274, 231));
+        let field = [page, form, row, label, caret];
+        let keep = |mut parts: Vec<Zone>, children: &[Zone]| {
+            filter_web_groups(&mut parts, children, 100);
+            parts
+        };
+        let mut marked = field;
+        marked[2] = row.as_field_row();
+        assert_eq!(keep(field.to_vec(), &[]), marked);
+        let mut edit = field;
+        edit[4].control = 50_004;
+        assert_eq!(keep(edit.to_vec(), &[])[2], row.as_field_row());
+
+        // A nearby edit may win the original gap walk. A field hint
+        // belongs only where the existing levels can nest around it.
+        let edit = part(3, 50_004, rect(260, 154, 500, 192));
+        let mut nearby = field.to_vec();
+        nearby.insert(2, edit);
+        let tree = snip_geometry::ZoneTree::new(page.rect, keep(nearby, &[]));
+        let at = |x, y| {
+            let mut chain = tree.chain(snip_geometry::Point { x, y });
+            snip_geometry::ZoneLevel::default()
+                .build(&mut chain, ZoneScale::new(100))
+                .unwrap()
+                .rect
+        };
+        assert_eq!(at(300, 201), edit.rect);
+        assert_eq!(at(200, 201), row.rect);
+        assert_eq!(at(55, 215), row.rect);
+        assert_eq!(at(200, 242), form.rect);
+        assert!(!tree.snap_targets().any(|r| r == row.rect));
+        // A cover can leave the right side of the form and the bottom
+        // of the field. Keep the form's existing visible piece.
+        let mut cut = tree.chain(snip_geometry::Point { x: 200, y: 205 });
+        for z in &mut cut {
+            if z.rect == row.rect {
+                z.rect.top += 2;
+            } else {
+                z.rect.left = 100;
+            }
+        }
+        let pick = snip_geometry::ZoneLevel::default()
+            .build(&mut cut, ZoneScale::new(100))
+            .unwrap();
+        assert_eq!(
+            pick.rect,
+            Rect {
+                left: 100,
+                ..form.rect
+            }
+        );
+        let mut nested = field;
+        nested[3].depth += 1;
+        nested[4].depth += 1;
+        let mut wrapped = nested.to_vec();
+        wrapped.insert(3, part(4, LAYOUT_GROUP, rect(42, 201, 736, 237)));
+        nested[2] = row.as_field_row();
+        assert_eq!(keep(wrapped, &[]), nested);
+
+        // A text line, a full-sized field or another action in the row
+        // does not need an extra level. A crossing window takes priority.
+        for other in [
+            part(4, 50_020, caret.rect),
+            part(4, 50_000, caret.rect),
+            part(4, 50_003, rect(268, 207, 520, 231)),
+            part(4, 50_003, rect(268, 200, 274, 212)),
+            part(3, 50_003, caret.rect),
+        ] {
+            let mut parts = field;
+            parts[4] = other;
+            assert!(!keep(parts.to_vec(), &[]).iter().any(|z| z.rect == row.rect));
+        }
+        let flat = part(3, LAYOUT_GROUP, rect(40, 200, 760, 222));
+        let stripe = [
+            page,
+            form,
+            flat,
+            part(4, 50_020, rect(50, 201, 140, 220)),
+            part(4, 50_004, rect(270, 205, 530, 216)),
+        ];
+        assert!(
+            !keep(stripe.to_vec(), &[])
+                .iter()
+                .any(|z| z.rect == flat.rect)
+        );
+        let mut actions = field.to_vec();
+        actions.push(part(4, 50_005, rect(570, 207, 670, 232)));
+        assert!(!keep(actions, &[]).iter().any(|z| z.rect == row.rect));
+        let crossing = Zone {
+            kind: ZoneKind::Child,
+            ..part(1, 0, rect(330, 170, 390, 212))
+        };
+        assert!(
+            !keep(field.to_vec(), &[crossing])
+                .iter()
+                .any(|z| z.rect == row.rect)
+        );
     }
 
     #[test]

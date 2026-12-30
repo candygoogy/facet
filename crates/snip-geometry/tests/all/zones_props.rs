@@ -339,6 +339,41 @@ proptest! {
     }
 
     #[test]
+    fn first_light_in_a_list_preserves_the_chain_and_warm_pick(
+        scale in prop::sample::select(&SCALES[..]),
+        offset in -6000i32..6000,
+        x in 164i32..836,
+        distance in -10i32..42,
+        above in any::<bool>(),
+    ) {
+        let shifted = |left, top, right, bottom| Rect { left, top, right, bottom }.translate(offset, -offset);
+        let list = shifted(80, 80, 920, 720);
+        let row = shifted(200, 220, 800, 416);
+        let rules = ZoneScale::new(scale);
+        let tree = ZoneTree::at_scale(
+            shifted(0, 0, 1000, 800),
+            [zone(list, false, 50_008), zone(row, false, 50_007)],
+            rules,
+        );
+        let y = if above { row.top - distance } else { row.bottom - 1 + distance };
+        let p = Point { x: x + offset, y };
+        let mut ordinary = tree.chain(p);
+        let normal = ZoneLevel::default().build(&mut ordinary, rules).unwrap();
+        let mut chain = tree.chain(p);
+        let mut level = ZoneLevel::default();
+        prop_assert_eq!(level.build_for_hover(&mut chain, rules, p, false), Some(normal));
+        let cold = level.build_for_hover(&mut chain, rules, p, true).unwrap();
+        prop_assert_eq!(&chain, &ordinary);
+        let gap = (row.left..row.right).contains(&p.x)
+            && distance > (scale * 2).div_ceil(100) as i32;
+        prop_assert_eq!(cold.rect, if gap { list } else { normal.rect });
+        prop_assert_eq!(level.wheel(&chain, i32::MAX), Some(chain[0]));
+        for z in &chain[1..] {
+            prop_assert_eq!(level.wheel(&chain, -1), Some(*z));
+        }
+    }
+
+    #[test]
     fn tree_chains_pass_the_floor_and_hold_no_near_levels(
         zones in prop::collection::vec(
             (0i32..900, 0i32..700, 1i32..400, 1i32..400, 0u8..3, 50_000u16..50_041),

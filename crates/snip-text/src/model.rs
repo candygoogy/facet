@@ -1,5 +1,7 @@
 //! The recognised words, and the rectangle helpers the other modules share.
 
+use std::borrow::Cow;
+
 use snip_geometry::{PointF, RectF};
 
 /// One recognised word and where it sits in the picture.
@@ -132,12 +134,20 @@ const BEFORE_GAP: f32 = 0.5;
 /// What addresses are held together by.
 const HOLDS: &str = ":/.-_?=&@#%+~";
 
-/// Whether `s`, in small letters, begins with a link's `http://` or `https://` as the
+/// Whether `s`, in small letters, begins with `www.`, `http://` or `https://` as the
 /// recogniser often misreads it: a colon with more punctuation or a host right behind it, or
 /// two slashes ("https:/[example.com", "https:Vexample.com", "https-//example.com"). What
 /// stands in ordinary text is none: "HTTP/1.1", "http(s)", "http_proxy", "http:80".
 fn has_misread_scheme(s: &str) -> bool {
     let s = s.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let host_path = |tail: &str| {
+        tail.split_once('/')
+            .is_some_and(|(host, path)| !path.is_empty() && is_host(host))
+    };
+    if let Some(after) = s.strip_prefix("www") {
+        let host = after.trim_start_matches(|c: char| !c.is_alphanumeric());
+        return host.len() < after.len() && host_path(host);
+    }
     let Some(s) = s.strip_prefix("http") else {
         return false;
     };
@@ -148,7 +158,17 @@ fn has_misread_scheme(s: &str) -> bool {
         Some(more) => !more.starts_with(':') && !host.is_empty(),
         None => false,
     };
-    colon || marks.contains("//") && !host.is_empty()
+    // The colon and slashes can be separated by other punctuation.
+    // Require both a host and a path when reading such a prefix.
+    let broken =
+        marks.contains('/') && (marks.contains([':', ';']) || marks.matches('/').count() >= 2);
+    colon || marks.contains("//") && !host.is_empty() || broken && host_path(host)
+}
+
+/// A host ending in a dot and at least two letters, with an optional port.
+fn is_host(h: &str) -> bool {
+    let end = h.split(':').next().and_then(|h| h.rsplit_once('.'));
+    end.is_some_and(|(_, e)| e.len() > 1 && e.chars().all(|c| c.is_ascii_alphabetic()))
 }
 
 /// Whether `s`, a word or the pieces of one, reads as an address: a link with its scheme or
@@ -156,15 +176,11 @@ fn has_misread_scheme(s: &str) -> bool {
 /// recogniser misread.
 fn is_address(s: &str, misread: bool) -> bool {
     let s = s.to_ascii_lowercase();
-    let host = |h: &str| {
-        let end = h.split(':').next().and_then(|h| h.rsplit_once('.'));
-        end.is_some_and(|(_, e)| e.len() > 1 && e.chars().all(|c| c.is_ascii_alphabetic()))
-    };
     s.contains("://")
         || misread && has_misread_scheme(&s)
         || s.contains("www.")
         || s.contains('@')
-        || s.split_once('/').is_some_and(|(h, _)| host(h))
+        || s.split_once('/').is_some_and(|(h, _)| is_host(h))
 }
 
 /// Whether address `s` is there from its beginning: nothing before it belongs to it. Only a
@@ -183,6 +199,33 @@ fn is_part(w: &Word) -> bool {
     s.contains(|c| HOLDS.contains(c)) && s.contains(char::is_alphanumeric)
 }
 
+/// A numbered fragment can be followed by prose on the same row. Look
+/// for three separate words with ordinary spaces. A single word or a
+/// cluster of fragments could still be the end of the address.
+fn followed_by_prose(words: &[Word], height: f32) -> bool {
+    let Some(run) = words.get(..4) else {
+        return false;
+    };
+    let piece = &run[0];
+    is_part(piece)
+        && piece.text.contains(char::is_numeric)
+        && !piece.text.ends_with(|c| HOLDS.contains(c))
+        && run.windows(2).all(|pair| {
+            let gap = pair[1].rect.left - pair[0].rect.right;
+            (BEFORE_GAP * height..LINK_GAP * height).contains(&gap)
+                && !pair[1].text.is_empty()
+                && pair[1].text.chars().all(char::is_alphabetic)
+        })
+}
+
+/// Most pieces are intact words. Borrow them while checking a cover.
+fn joined_text(words: &[Word]) -> Cow<'_, str> {
+    match words {
+        [one] => Cow::Borrowed(&one.text),
+        _ => Cow::Owned(words.iter().map(|w| w.text.as_str()).collect()),
+    }
+}
+
 /// Which of the `words` of a line are one piece with the word after them: pieces of the same
 /// link, address or number the recogniser took apart, by the gaps between them. With `rest`
 /// the first word goes on with an address of the line before. And where the address begins
@@ -198,6 +241,21 @@ fn joined_words(words: &[Word], rest: bool, misread: bool) -> (Vec<bool>, Option
     let mut joined: Vec<bool> = (0..last)
         .map(|i| {
             let (a, b) = (&words[i].text, &words[i + 1].text);
+            // A colon and the first slash in "https : / /" can be
+            // almost a space apart. Require the scheme directly before it.
+            if misread
+                && b.starts_with('/')
+                && let Some(prefix) = a.strip_suffix(':')
+            {
+                let scheme = if prefix.is_empty() && i > 0 {
+                    &words[i - 1].text
+                } else {
+                    prefix
+                };
+                if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") {
+                    return near(i, BEFORE_GAP);
+                }
+            }
             let held = holds(a.chars().next_back()) || holds(b.chars().next());
             near(i, if held { ADDRESS_GAP } else { PIECE_GAP })
         })
@@ -211,10 +269,14 @@ fn joined_words(words: &[Word], rest: bool, misread: bool) -> (Vec<bool>, Option
     let mut from = 0;
     while from < words.len() {
         let to = (from..last).find(|&i| !joined[i]).unwrap_or(last);
-        let text: String = words[from..=to].iter().map(|w| w.text.as_str()).collect();
-        if is_address(&text, misread) || rest && from == 0 {
+        let text = joined_text(&words[from..=to]);
+        let address = is_address(&text, misread);
+        if address || rest && from == 0 {
             let mut i = to;
             while i < last && (i == to && near(i, LINK_GAP) || more(i, LINK_GAP, &joined)) {
+                if !address && i == to && followed_by_prose(&words[i..], tallest) {
+                    break;
+                }
                 joined[i] = true;
                 i += 1;
             }
@@ -241,7 +303,8 @@ pub(crate) fn tallest(words: &[Word]) -> f32 {
 
 /// A line with the box round it and its tallest word's height.
 struct Row<'a> {
-    line: usize,
+    /// Index of its first word before sorting the lines.
+    first: usize,
     words: &'a [Word],
     rect: RectF,
     tall: f32,
@@ -249,16 +312,71 @@ struct Row<'a> {
 
 impl<'a> Row<'a> {
     /// `None` for a line without words.
-    fn of((line, Line { words }): (usize, &'a Line)) -> Option<Row<'a>> {
+    fn of(first: usize, Line { words }: &'a Line) -> Option<Row<'a>> {
         let rect = union_all(words.iter().map(|w| &w.rect))?;
         let tall = tallest(words);
         Some(Row {
-            line,
+            first,
             words,
             rect,
             tall,
         })
     }
+
+    /// Whether the next line aligns with the left edge, the centre or the address.
+    /// The visible line can include a separate larger label on the left.
+    fn aligns(&self, other: &Row<'_>, from: f32, span: Option<(RectF, f32)>) -> bool {
+        let (p, q) = (self.rect, other.rect);
+        let (pa, ta) = span.unwrap_or((p, self.tall));
+        let tall = ta.max(other.tall);
+        let near = |x: f32, y: f32| (x - y).abs() < 2.0 * tall;
+        let below = q.top > (p.top + p.bottom) / 2.0
+            && q.top > (pa.top + pa.bottom) / 2.0
+            && q.top - pa.bottom < 1.5 * tall;
+        let centred =
+            near(p.left + p.right, q.left + q.right) || near(pa.left + pa.right, q.left + q.right);
+        below && (near(p.left, q.left) || near(pa.left, q.left) || near(from, q.left) || centred)
+    }
+}
+
+/// Nearby lines beginning below the middle of this one, in order from the top.
+fn below(rows: &[Row<'_>], reach: f32, at: usize) -> impl Iterator<Item = usize> {
+    let p = rows[at].rect;
+    (at + 1..rows.len())
+        .take_while(move |&b| rows[b].rect.top - p.top <= reach)
+        .filter(move |&b| rows[b].rect.top > (p.top + p.bottom) / 2.0)
+}
+
+/// The visual line holding `rows[at]`, extended left across any adjacent row that overlaps
+/// it vertically: the recogniser splits a large word from a normal-size link beside it into
+/// two lines, while a wrapped continuation begins back under the visual line's left edge (or
+/// centred under the whole visual line).
+fn visual_span(rows: &[Row<'_>], at: usize) -> (RectF, f32) {
+    let base = rows[at].rect;
+    let mut span = base;
+    let mut tall = rows[at].tall;
+    loop {
+        let prev = rows
+            .iter()
+            .enumerate()
+            .filter(|&(i, s)| {
+                i != at
+                    && s.rect.top < base.bottom
+                    && s.rect.bottom > base.top
+                    && s.rect.left < span.left
+                    && s.rect.right <= span.left + tall
+                    && span.left - s.rect.right < 2.0 * tall.max(s.tall)
+            })
+            .max_by(|(_, a), (_, b)| a.rect.right.total_cmp(&b.rect.right));
+        let Some((_, s)) = prev else {
+            break;
+        };
+        span.left = s.rect.left;
+        span.top = span.top.min(s.rect.top);
+        span.bottom = span.bottom.max(s.rect.bottom);
+        tall = tall.max(s.tall);
+    }
+    (span, tall)
 }
 
 /// The one of `rows` (from the top down) that row `at`, which ends in an address begun at
@@ -274,24 +392,22 @@ fn goes_on(
     (from, half): (f32, bool),
     misread: bool,
 ) -> Option<usize> {
-    let next = |a: usize, b: usize, from: f32| {
-        let (p, q) = (&rows[a].rect, &rows[b].rect);
-        let tall = rows[a].tall.max(rows[b].tall);
-        let near = |x: f32, y: f32| (x - y).abs() < 2.0 * tall;
-        let below = q.top > (p.top + p.bottom) / 2.0 && q.top - p.bottom < 1.5 * tall;
-        let centred = near(p.left + p.right, q.left + q.right);
-        below && (near(p.left, q.left) || near(from, q.left) || centred)
-    };
     let close = |a: usize, b: usize| (rows[a].rect.top - rows[b].rect.top).abs() <= reach;
-    let after = |a: usize, from: f32| {
-        let mut below = (a + 1..rows.len()).take_while(|&b| close(a, b));
-        below.find(|&b| next(a, b, from))
-    };
-    let to = after(at, from)?;
+    // A neighbouring column can start a little higher. Prefer the
+    // address's own column and measure its width using only that column.
+    let after = |a, from| below(rows, reach, a).find(|&b| rows[a].aligns(&rows[b], from, None));
+    let to = after(at, from).or_else(|| {
+        // A larger label may have been read as a separate line on the left.
+        // Look for its left edge once, only if there is another line below.
+        let mut candidates = below(rows, reach, at).peekable();
+        candidates.peek()?;
+        let span = visual_span(rows, at);
+        candidates.find(|&b| rows[at].aligns(&rows[b], from, Some(span)))
+    })?;
     let words = rows[to].words;
     let (joined, _) = joined_words(words, false, misread);
     let first = &words[..=joined.iter().take_while(|j| **j).count()];
-    let text: String = first.iter().map(|w| w.text.as_str()).collect();
+    let text = joined_text(first);
     let email = |w: &Word| w.text.contains('@');
     let mut ending = rows[at]
         .words
@@ -304,12 +420,199 @@ fn goes_on(
         return None;
     }
     let mut above = (0..at).rev().take_while(|&b| close(at, b));
-    let before = above.find(|&b| next(b, at, rows[b].rect.left));
+    let before = above.find(|&b| rows[b].aligns(&rows[at], rows[b].rect.left, None));
     let around = [before, Some(at), Some(to), after(to, rows[to].rect.left)];
     let rights = around.iter().flatten().map(|&i| rows[i].rect.right);
     let wide = union_all(first.iter().map(|w| &w.rect)).map_or(0.0, |b| b.right - b.left);
     let end = rows[at].rect.right + wide + rows[to].tall / 2.0;
     (end > rights.fold(f32::MIN, f32::max)).then_some(to)
+}
+
+/// A wrap before the recognisable part of an address. Return where the
+/// first piece starts, and whether two full lines cut a host in half.
+fn split_start(row: &Row<'_>, next: &Row<'_>) -> Option<(usize, bool)> {
+    let head = &next.words[0].text;
+    if !head.contains(['@', '/']) || row.words.last()?.text.contains('@') {
+        return None;
+    }
+    let words = row.words;
+    let mut at = words.len() - 1;
+    // The dot in "anna." "smith-" can have a little space after it.
+    while at > 0 && words[at - 1].text.ends_with('.') {
+        let gap = words[at].rect.left - words[at - 1].rect.right;
+        if gap <= -row.tall || gap >= BEFORE_GAP * row.tall {
+            break;
+        }
+        at -= 1;
+    }
+    let part = joined_text(&words[at..]);
+    if head.contains('@') && !head.contains('/') {
+        let local = part
+            .chars()
+            .all(|c| c.is_alphanumeric() || ".-_+".contains(c));
+        // A dot on its own is common in amounts, versions and file names.
+        let incomplete = part.ends_with(['-', '+']) || part.contains('_');
+        return (local && incomplete && !part.ends_with('.')).then_some((at, false));
+    }
+    // A cut inside "https://" can make the second line look like a new scheme.
+    if !part.is_empty()
+        && ["http://", "https://"].iter().any(|scheme| {
+            let Some((before, after)) = scheme.split_at_checked(part.len()) else {
+                return false;
+            };
+            !after.is_empty()
+                && before.eq_ignore_ascii_case(&part)
+                && head
+                    .get(..after.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(after))
+        })
+    {
+        return Some((at, false));
+    }
+    let (p, q) = (row.rect, next.rect);
+    let margin = row.tall.max(next.tall) * 0.5;
+    let (rest, _) = head.split_once('/')?;
+    let full = (p.right - q.right).abs() < margin;
+    // A cut inside the last label can leave neither half a host
+    // ("example.t" and "est/path"). The path may end mid-line.
+    let cut = !part.ends_with('.') && !is_host(&part) && !is_host(rest);
+    if (p.left - q.left).abs() >= margin
+        || !full && !cut
+        || part.len() < 2
+        || begins(&part)
+        || begins(head)
+    {
+        return None;
+    }
+    let host = part + rest;
+    let valid = host.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    });
+    (valid && is_host(&host)).then_some((at, full))
+}
+
+/// A host split across full lines may have a path running on to a
+/// third line. A short last piece can be read separately from the text
+/// beside it. Look directly under the left margin, even in that case.
+fn path_end(rows: &[Row<'_>], reach: f32, at: usize) -> Option<usize> {
+    let row = &rows[at];
+    if row.words.len() > 2 {
+        return None;
+    }
+    let to = below(rows, reach, at).find(|&b| {
+        let q = &rows[b];
+        let h = row.tall.max(q.tall);
+        q.rect.top - row.rect.bottom < 1.5 * h && (row.rect.left - q.rect.left).abs() < h * 0.5
+    })?;
+    let first = &rows[to].words[0];
+    let digits = !first.text.is_empty() && first.text.chars().all(|c| c.is_ascii_digit());
+    ((digits || is_part(first)) && !begins(&first.text) && !first.text.contains('@')).then_some(to)
+}
+
+/// Query punctuation survives where letters (and even whole words) can
+/// be missing. The recogniser sometimes reads '=' as a long dash.
+fn parameter(word: &Word) -> bool {
+    word.text.contains(['?', '=', '&', '%'])
+        || word.text.contains('\u{2014}') && word.text.contains(char::is_alphanumeric)
+}
+
+/// Even if the next piece appears to fit beside the first, the recogniser
+/// may have lost the words between them. Require address evidence on both
+/// lines before relaxing the width check.
+fn query_continuation(
+    rows: &[Row<'_>],
+    reach: f32,
+    at: usize,
+    from: Option<f32>,
+    rest: bool,
+) -> Option<usize> {
+    let row = &rows[at];
+    let last = &row.words.last()?.text;
+    let query = last.ends_with(['?', '&', '=']);
+    let dash = last.ends_with('-');
+    let short_rest = rest && row.words.len() <= 2;
+    let split = short_rest && row.words.iter().any(parameter);
+    if last.contains('@') || !query && !dash && !split {
+        return None;
+    }
+    if from.is_none() && !short_rest {
+        let line = joined_text(row.words);
+        let lower = line.to_ascii_lowercase();
+        let broken = (lower.contains("https") || lower.contains("www"))
+            && lower.contains('/')
+            && (lower.contains('.') || lower.matches('/').count() >= 2);
+        if !broken
+            && !row
+                .words
+                .iter()
+                .any(|w| !w.text.contains('@') && is_address(&w.text, true))
+        {
+            return None;
+        }
+    }
+    for to in below(rows, reach, at) {
+        let next = &rows[to];
+        let first = &next.words[0];
+        let overlap = row.rect.left < first.rect.right && first.rect.left < row.rect.right;
+        let marked = parameter(first)
+            || next
+                .words
+                .windows(2)
+                .take(2)
+                .take_while(|pair| pair[1].rect.left - pair[0].rect.right < next.tall)
+                .any(|pair| parameter(&pair[1]));
+        let short = next.rect.top - row.rect.bottom < 1.5 * row.tall.max(next.tall);
+        if !(row.aligns(next, from.unwrap_or(row.rect.left), None) || marked && short && overlap) {
+            continue;
+        }
+        let text = &first.text;
+        if begins(text) || text.contains('@') {
+            return None;
+        }
+        let path = text.contains(['-', '/'])
+            || !text.is_empty() && text.chars().all(|c| c.is_ascii_digit());
+        return (marked || path && (query || dash)).then_some(to);
+    }
+    None
+}
+
+/// Follow the query only through its own pieces. Ordinary text or the
+/// beginning of another address stops it, including after a wide gap.
+fn query_end(row: &Row<'_>, joined: &[bool]) -> usize {
+    for (i, &together) in joined.iter().enumerate() {
+        if together {
+            continue;
+        }
+        let word = &row.words[i + 1];
+        let gap = word.rect.left - row.words[i].rect.right;
+        let close = gap > -row.tall && gap < row.tall;
+        let text = &word.text;
+        let piece = close
+            && (matches!(text.as_str(), "." | "_" | "-")
+                || !text.is_empty() && text.chars().all(|c| c.is_ascii_digit()));
+        let continues = (close
+            || text.starts_with(['?', '&', '=', '%', '\u{2014}'])
+            || text.contains('&') && parameter(&row.words[i]))
+            && parameter(word)
+            && !is_address(text, true);
+        if !piece && !continues {
+            return i;
+        }
+    }
+    joined.len()
+}
+
+/// Follow a word to the first piece of its group, shortening the path for
+/// later lookups. Group zero holds every word under a cover.
+fn group(parent: &mut [usize], mut i: usize) -> usize {
+    while i != parent[i] {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+    }
+    i
 }
 
 /// Which words of `lines` are hidden by the `redacted` rectangles: each one covered in any
@@ -321,41 +624,86 @@ pub(crate) fn hidden_words(lines: &[Line], redacted: &[RectF]) -> Vec<Vec<bool>>
     if !hidden.iter().flatten().any(|h| *h) {
         return hidden;
     }
+    // The two readings can give a piece two different continuations.
+    // Joining whole groups keeps both hidden whichever part was covered.
+    let mut parent = Vec::with_capacity(1 + hidden.iter().map(Vec::len).sum::<usize>());
+    parent.push(0);
+    let mut rows = Vec::new();
+    for (line, covered) in lines.iter().zip(&hidden) {
+        if let Some(row) = Row::of(parent.len(), line) {
+            rows.push(row);
+        }
+        for &under in covered {
+            parent.push(if under { 0 } else { parent.len() });
+        }
+    }
+    let mut join = |a, b| {
+        let a = group(&mut parent, a);
+        let b = group(&mut parent, b);
+        parent[a.max(b)] = a.min(b);
+    };
     // From the top down, so that a line's rest is known before the line it goes on in.
-    let mut rows: Vec<Row<'_>> = lines.iter().enumerate().filter_map(Row::of).collect();
     rows.sort_by(|a, b| a.rect.top.total_cmp(&b.rect.top));
     let reach = rows
         .iter()
         .map(|r| r.rect.bottom - r.rect.top)
         .fold(0.0, f32::max)
         * 2.5;
-    let mut joins = Vec::new();
     // As the text reads, and then with addresses the recogniser misread: these only ever hide
     // more, whatever they change in the words round them.
+    let mut query = vec![false; rows.len()];
     for misread in [false, true] {
         let mut rest = vec![false; rows.len()];
         for (at, row) in rows.iter().enumerate() {
             let (joined, ends) = joined_words(row.words, rest[at], misread);
-            let pairs = joined.iter().enumerate().filter(|(_, j)| **j);
-            joins.extend(pairs.map(|(i, _)| ((at, i), (at, i + 1))));
+            for (i, &together) in joined.iter().enumerate() {
+                if together {
+                    join(row.first + i, row.first + i + 1);
+                }
+            }
             // A line may break inside an address before the part that shows it to be one.
             let begun = joined.iter().rposition(|j| !j).map_or(0, |i| i + 1);
+            if misread
+                && let Some(to) = below(&rows, reach, at)
+                    .find(|&b| row.aligns(&rows[b], row.words[begun].rect.left, None))
+                && let Some((start, host)) = split_start(row, &rows[to])
+            {
+                for i in start..joined.len() {
+                    join(row.first + i, row.first + i + 1);
+                }
+                join(row.first + joined.len(), rows[to].first);
+                if host && let Some(end) = path_end(&rows, reach, to) {
+                    join(rows[to].first, rows[end].first);
+                }
+            }
+            if misread {
+                // Add only to the ordinary joins. A damaged query must
+                // never supersede a reading that already hides a piece.
+                let continued = rest[at] || query[at];
+                if continued {
+                    let end = query_end(row, &joined);
+                    for (i, &together) in joined[..end].iter().enumerate() {
+                        if !together {
+                            join(row.first + i, row.first + i + 1);
+                        }
+                    }
+                }
+                if let Some(to) = query_continuation(&rows, reach, at, ends, continued) {
+                    query[to] = true;
+                    join(row.first + joined.len(), rows[to].first);
+                }
+            }
             let held = misread && row.words[joined.len()].text.ends_with(['-', '_', '+', '/']);
             let half = held.then(|| (row.words[begun].rect.left, true));
             let ends = ends.map(|from| (from, false)).or(half);
             if let Some(to) = ends.and_then(|ends| goes_on(&rows, reach, at, ends, misread)) {
                 rest[to] = true;
-                joins.push(((at, joined.len()), (to, 0)));
+                join(row.first + joined.len(), rows[to].first);
             }
         }
     }
-    // In the order of the text: hidden spreads down through one join after the other, then up.
-    joins.sort_unstable();
-    for &((a, i), (b, j)) in &joins {
-        hidden[rows[b].line][j] |= hidden[rows[a].line][i];
-    }
-    for &((a, i), (b, j)) in joins.iter().rev() {
-        hidden[rows[a].line][i] |= hidden[rows[b].line][j];
+    for (i, covered) in hidden.iter_mut().flatten().enumerate() {
+        *covered = group(&mut parent, i + 1) == 0;
     }
     hidden
 }
@@ -778,6 +1126,346 @@ mod tests {
         assert!(!text.contains("anna"), "{text:?}");
     }
 
+    /// Two parts of a continuation, read right first. The ordinary pass
+    /// follows the host, the misread scheme follows the start of the line.
+    #[test]
+    fn covering_either_continuation_hides_the_whole_address() {
+        let mut r = paragraph(&[
+            (0.0, &[]),
+            (149.0, &[("part-two", 70.0)]),
+            (0.0, &[("code=part-one-", 145.0)]),
+            (0.0, &[("Done", 40.0)]),
+        ]);
+        r.lines[0] = spaced(&[
+            ("https:Vhost.test", 110.0, 7.0),
+            ("go/", 25.0, 7.0),
+            ("example.test/r?", 100.0, 0.0),
+        ])
+        .lines
+        .remove(0);
+        let left = &mut r.lines[2].words[0].rect;
+        left.top = 21.0;
+        left.bottom = 33.0;
+        for (line, word) in [(0, 2), (1, 0), (2, 0)] {
+            let over = r.lines[line].words[word].rect;
+            assert_eq!(
+                crate::all_text(&r, &[over]),
+                "[REDACTED]\r\n[REDACTED]\r\n[REDACTED]\r\nDone"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wrapped_address_prefers_its_own_column() {
+        let mut r = paragraph(&[
+            (0.0, &[("Owner", 84.0)]),
+            (96.0, &[("https://example.test/download?", 200.0)]),
+            (0.0, &[("Alice", 50.0)]),
+            (96.0, &[("code=1234", 90.0)]),
+        ]);
+        for (i, line) in r.lines.iter_mut().enumerate() {
+            let rect = &mut line.words[0].rect;
+            rect.top = (i / 2) as f32 * 20.0;
+            rect.bottom = rect.top + 12.0;
+        }
+        for i in [1, 3] {
+            let over = r.lines[i].words[0].rect;
+            assert_eq!(
+                crate::all_text(&r, &[over]),
+                "Owner\r\n[REDACTED]\r\nAlice\r\n[REDACTED]"
+            );
+        }
+    }
+
+    #[test]
+    fn a_neighbouring_column_does_not_make_an_address_line_wider() {
+        let mut r = paragraph(&[
+            (0.0, &[("www.example.test/orders/", 210.0)]),
+            (0.0, &[("2026/december/482139/d", 205.0)]),
+            (0.0, &[("etails", 30.0)]),
+            (224.0, &[("Alice", 50.0)]),
+        ]);
+        let beside = &mut r.lines[3].words[0].rect;
+        beside.top = 8.0;
+        beside.bottom = 20.0;
+        for i in 0..3 {
+            let over = r.lines[i].words[0].rect;
+            assert_eq!(
+                crate::all_text(&r, &[over]),
+                "[REDACTED]\r\n[REDACTED]\r\n[REDACTED]\r\nAlice"
+            );
+        }
+    }
+
+    #[test]
+    fn a_host_cut_at_the_margin_stays_hidden_with_its_path() {
+        for (start, end) in [
+            ("exam", "ple.test/share/1234"),
+            ("example.te", "st/share/1234"),
+            ("htt", "ps://example.test/share"),
+        ] {
+            let r = paragraph(&[
+                (0.0, &[("See", 30.0), (start, 65.0)]),
+                (0.0, &[(end, 100.0)]),
+            ]);
+            for (line, word) in [(0, 1), (1, 0)] {
+                let over = r.lines[line].words[word].rect;
+                assert_eq!(crate::all_text(&r, &[over]), "See [REDACTED]\r\n[REDACTED]");
+            }
+        }
+        let r = paragraph(&[
+            (0.0, &[("Please", 38.0), ("open", 28.0)]),
+            (0.0, &[("example.test/share", 144.0)]),
+        ]);
+        let over = r.lines[1].words[0].rect;
+        assert_eq!(crate::all_text(&r, &[over]), "Please open\r\n[REDACTED]");
+    }
+
+    #[test]
+    fn a_host_cut_in_its_last_label_can_end_on_a_short_line() {
+        for (start, end, hidden) in [
+            ("example.t", "est/path", true),
+            ("report.pdf", "notes/date", false),
+            ("End.", "notes/date", false),
+            ("Open", "example.test/path", false),
+        ] {
+            let r = paragraph(&[(0.0, &[(start, 136.0)]), (0.0, &[(end, 95.0)])]);
+            for i in 0..2 {
+                let over = [r.lines[i].words[0].rect];
+                let other = crate::WordIndex {
+                    line: 1 - i,
+                    word: 0,
+                };
+                assert_eq!(
+                    crate::text_of(&r, (other, other), &over) == "[REDACTED]",
+                    hidden,
+                    "{start}, {end}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_dot_read_apart_and_a_misread_hyphen_stay_with_the_email() {
+        for pieces in [
+            &[("anna.", 40.0), ("smith-", 45.0)][..],
+            &[("anna_smith", 90.0)],
+        ] {
+            let r = paragraph(&[(0.0, pieces), (0.0, &[("jones@example.test", 125.0)])]);
+            for word in r.lines.iter().flat_map(|l| &l.words) {
+                assert_eq!(
+                    crate::all_text(&r, &[word.rect]),
+                    "[REDACTED]\r\n[REDACTED]"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_can_wrap_again_after_the_host() {
+        let mut r = paragraph(&[
+            (0.0, &[("See", 30.0), ("example.", 40.0), ("co", 20.0)]),
+            (0.0, &[("m/share/48213", 100.0)]),
+            (14.0, &[("to", 16.0), ("continue", 58.0)]),
+            (0.0, &[("9", 8.0)]),
+        ]);
+        let digit = &mut r.lines[3].words[0].rect;
+        digit.top = 41.0;
+        digit.bottom = 53.0;
+        for (line, word) in [(0, 1), (0, 2), (1, 0), (3, 0)] {
+            let over = [r.lines[line].words[word].rect];
+            assert_eq!(
+                crate::all_text(&r, &over),
+                "See [REDACTED]\r\n[REDACTED]\r\nto continue\r\n[REDACTED]"
+            );
+            let at = |line, word| crate::WordIndex { line, word };
+            assert_eq!(
+                crate::text_of(&r, (at(3, 0), at(3, 0)), &over),
+                "[REDACTED]"
+            );
+        }
+    }
+
+    #[test]
+    fn two_separate_addresses_and_a_note_stay_copyable() {
+        for (first, last) in [
+            ("End.", "alice@example.test"),
+            ("Alice", "alice@example.test"),
+            ("h", "example.test/orders"),
+            ("...", "example.test/orders"),
+            ("work-in-progress", "https://example.test"),
+            ("well-known", "alice@example.test"),
+            ("report.pdf", "alice@example.test"),
+            ("10.80", "alice@example.test"),
+            ("v1.2.3", "alice@example.test"),
+            ("https://first.test?", "https://second.test?key=value"),
+        ] {
+            let r = paragraph(&[(0.0, &[(first, 110.0)]), (0.0, &[(last, 110.0)])]);
+            let over = [r.lines[0].words[0].rect];
+            assert_eq!(crate::all_text(&r, &over), format!("[REDACTED]\r\n{last}"));
+        }
+    }
+
+    #[test]
+    fn a_short_query_after_a_wrap_can_be_missing_letters() {
+        let mut r = paragraph(&[
+            (0.0, &[("https://example.test/reset-", 220.0)]),
+            (0.0, &[("password?", 66.0)]),
+            (0.0, &[("user=an", 44.0), ("&next=home", 66.0)]),
+            (0.0, &[("Done", 40.0)]),
+        ]);
+        let tail = &mut r.lines[2].words[1].rect;
+        tail.left += 80.0;
+        tail.right += 80.0;
+        for i in 0..3 {
+            let mask = r.lines[i].words[0].rect;
+            assert_eq!(
+                crate::all_text(&r, &[mask]),
+                "[REDACTED]\r\n[REDACTED]\r\n[REDACTED]\r\nDone"
+            );
+        }
+    }
+
+    #[test]
+    fn a_damaged_query_can_start_inside_the_left_margin() {
+        for (start, end, left) in [
+            ("https:/'example.test/account?", "code=482139", 78.0),
+            ("https_/]example.test/reset-", "file-482139", 30.0),
+        ] {
+            let r = paragraph(&[
+                (30.0, &[(start, 210.0)]),
+                (left, &[(end, 81.0)]),
+                (30.0, &[("Done", 40.0)]),
+            ]);
+            for i in 0..2 {
+                let over = [r.lines[i].words[0].rect];
+                assert_eq!(
+                    crate::all_text(&r, &over),
+                    "[REDACTED]\r\n[REDACTED]\r\nDone"
+                );
+            }
+        }
+        let r = paragraph(&[(0.0, &[("Order?", 70.0)]), (0.0, &[("id=7234", 90.0)])]);
+        let over = [r.lines[0].words[0].rect];
+        assert_eq!(crate::all_text(&r, &over), "[REDACTED]\r\nid=7234");
+    }
+
+    #[test]
+    fn a_misread_equals_sign_can_precede_missing_letters() {
+        let mut r = paragraph(&[
+            (0.0, &[("https://example.test/reset-", 220.0)]),
+            (0.0, &[("password?", 66.0)]),
+            (0.0, &[("user\u{2014}anna.", 54.0), ("907&next=home", 72.0)]),
+        ]);
+        let right = &mut r.lines[2].words[1].rect;
+        right.left += 72.0;
+        right.right += 72.0;
+        for word in r.lines.iter().flat_map(|line| &line.words) {
+            assert_eq!(
+                crate::all_text(&r, &[word.rect]),
+                "[REDACTED]\r\n[REDACTED]\r\n[REDACTED]"
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_numbers_after_a_path_stay_copyable() {
+        for other in ["total=246", "2026", "tax 7%"] {
+            let mut r = paragraph(&[
+                (0.0, &[("https://example.test/download/", 280.0)]),
+                (0.0, &[("build/file", 82.0), (other, 70.0)]),
+            ]);
+            let beside = &mut r.lines[1].words[1].rect;
+            beside.left += 80.0;
+            beside.right += 80.0;
+            let over = [r.lines[0].words[0].rect];
+            assert_eq!(
+                crate::all_text(&r, &over),
+                format!("[REDACTED]\r\n[REDACTED] {other}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_space_before_the_slashes_does_not_expose_the_next_line() {
+        let mut r = paragraph(&[(0.0, &[]), (0.0, &[("abc12/join", 85.0)])]);
+        r.lines[0] = spaced(&[
+            ("https", 38.0, 3.0),
+            (":", 3.0, 5.0),
+            ("/", 4.0, 3.0),
+            ("/", 4.0, 3.0),
+            ("example.test/invite/9", 120.0, 0.0),
+        ])
+        .lines
+        .remove(0);
+        for word in r.lines.iter().flat_map(|line| &line.words) {
+            assert_eq!(
+                crate::all_text(&r, &[word.rect]),
+                "[REDACTED]\r\n[REDACTED]"
+            );
+        }
+        let note = spaced(&[("Note:", 40.0, 5.0), ("/tmp", 60.0, 0.0)]);
+        assert_eq!(copied(&note, 1), "Note: [REDACTED]");
+    }
+
+    #[test]
+    fn punctuation_in_a_web_prefix_does_not_expose_a_wrapped_path() {
+        for prefix in [
+            "https_;/]cdn.example.org/services/",
+            "HTTPS/_/_cdn.example.org/services/",
+            "www_:_example.org/orders/",
+        ] {
+            let r = paragraph(&[(0.0, &[(prefix, 270.0)]), (0.0, &[("details", 48.0)])]);
+            for row in &r.lines {
+                assert_eq!(
+                    crate::all_text(&r, &[row.words[0].rect]),
+                    "[REDACTED]\r\n[REDACTED]",
+                    "{prefix}"
+                );
+            }
+        }
+        for word in ["http/user.id/profile", "http/1.1/home", "www_:_notes/today"] {
+            let r = paragraph(&[(0.0, &[(word, 210.0)]), (0.0, &[("details", 48.0)])]);
+            assert_eq!(copied(&r, 0), "[REDACTED]\r\ndetails", "{word}");
+        }
+    }
+
+    #[test]
+    fn text_after_the_last_part_of_a_damaged_link_stays_copyable() {
+        let mut r = paragraph(&[
+            (0.0, &[("https:/[example.org/report=", 270.0)]),
+            (
+                0.0,
+                &[
+                    ("new-user-482139", 112.0),
+                    ("for", 24.0),
+                    ("the", 24.0),
+                    ("log", 24.0),
+                ],
+            ),
+        ]);
+        for (i, w) in r.lines[1].words.iter_mut().enumerate() {
+            w.rect.left += i as f32 * 4.0;
+            w.rect.right += i as f32 * 4.0;
+        }
+        let cover = r.lines[0].words[0].rect;
+        assert_eq!(
+            crate::all_text(&r, &[cover]),
+            "[REDACTED]\r\n[REDACTED] for the log"
+        );
+        r.lines[1].words[1].text = "part=2".into();
+        assert!(!crate::all_text(&r, &[cover]).contains("part=2"));
+
+        // The last word of the address may itself be in three pieces.
+        for (i, t) in ["con", "ti", "nue"].into_iter().enumerate() {
+            let w = &mut r.lines[1].words[1 + i];
+            w.text = t.into();
+            w.rect.left -= i as f32 * 8.0;
+            w.rect.right -= i as f32 * 8.0;
+        }
+        assert_eq!(crate::all_text(&r, &[cover]), "[REDACTED]\r\n[REDACTED]");
+    }
+
     /// What has "http" in it and is no link is a word like others: covered, it hides nothing
     /// beside it or in the next line, and nothing beside it hides it.
     #[test]
@@ -870,6 +1558,121 @@ mod tests {
             want[at] = "[REDACTED]";
             assert_eq!(copied(&r, at), want.join(" "));
         }
+    }
+
+    /// A link standing behind larger text on the same visual line (which OCR splits into
+    /// two lines) is followed into the wrapped line below, both left-aligned and centred,
+    /// while a distant column on the left is not joined.
+    #[test]
+    fn a_link_behind_larger_text_is_followed_into_the_next_line() {
+        let word = |text: &str, left: f32, top: f32, right: f32, bottom: f32| Word {
+            text: text.to_owned(),
+            rect: RectF {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            height: None,
+        };
+        // Left-aligned: large word on the left, normal link beside it, continuation under the
+        // large word's left edge.
+        let left_aligned = Recognised {
+            lines: vec![
+                Line {
+                    words: vec![word("Notice", 20.0, 10.0, 180.0, 42.0)],
+                },
+                Line {
+                    words: vec![word(
+                        "https://portal.example.com/reset?",
+                        192.0,
+                        24.0,
+                        460.0,
+                        38.0,
+                    )],
+                },
+                Line {
+                    words: vec![
+                        word(
+                            "user=anna_smith&code=48213907&next=home",
+                            20.0,
+                            46.0,
+                            360.0,
+                            60.0,
+                        ),
+                        word("or", 368.0, 46.0, 384.0, 60.0),
+                        word("call", 392.0, 46.0, 420.0, 60.0),
+                        word("me.", 428.0, 46.0, 452.0, 60.0),
+                    ],
+                },
+            ],
+        };
+        for over in [
+            left_aligned.lines[1].words[0].rect,
+            left_aligned.lines[2].words[0].rect,
+        ] {
+            let text = crate::all_text(&left_aligned, &[over]);
+            assert!(!text.contains("portal.example.com"), "{text:?}");
+            assert!(!text.contains("anna_smith"), "{text:?}");
+            assert!(!text.contains("48213907"), "{text:?}");
+            assert!(text.contains("Notice"), "{text:?}");
+            assert!(text.contains("call me."), "{text:?}");
+        }
+
+        // Centred, with generous line height: large word + link span 100..520 (centre 310),
+        // continuation spans 160..460 (centre 310).
+        let centred = Recognised {
+            lines: vec![
+                Line {
+                    words: vec![word("Reset", 100.0, 10.0, 210.0, 50.0)],
+                },
+                Line {
+                    words: vec![word(
+                        "https://portal.example.com/reset?",
+                        222.0,
+                        23.0,
+                        520.0,
+                        37.0,
+                    )],
+                },
+                Line {
+                    words: vec![word(
+                        "user=anna_smith&code=48213907&next=home",
+                        160.0,
+                        58.0,
+                        460.0,
+                        72.0,
+                    )],
+                },
+            ],
+        };
+        for over in [
+            centred.lines[1].words[0].rect,
+            centred.lines[2].words[0].rect,
+        ] {
+            let text = crate::all_text(&centred, &[over]);
+            assert!(!text.contains("portal.example.com"), "{text:?}");
+            assert!(!text.contains("48213907"), "{text:?}");
+            assert!(text.contains("Reset"), "{text:?}");
+        }
+
+        // Separate column far to the left: must not be joined into the right column's link.
+        let two_columns = Recognised {
+            lines: vec![
+                Line {
+                    words: vec![word("Sidebar", 20.0, 10.0, 100.0, 40.0)],
+                },
+                Line {
+                    words: vec![word("https://example.com/", 300.0, 22.0, 560.0, 36.0)],
+                },
+                Line {
+                    words: vec![word("account", 20.0, 46.0, 220.0, 60.0)],
+                },
+            ],
+        };
+        let text = crate::all_text(&two_columns, &[two_columns.lines[1].words[0].rect]);
+        assert!(text.contains("Sidebar"), "{text:?}");
+        assert!(text.contains("account"), "{text:?}");
     }
 
     #[test]

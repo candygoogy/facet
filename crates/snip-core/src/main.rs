@@ -447,9 +447,15 @@ fn uninstall_cleanup(folders: &Folders, silent: bool) -> ExitCode {
     let exe = std::env::current_exe().ok();
     let mut handler_removed = false;
     for _ in 0..CLEANUP_TRIES {
-        if let Err(code) =
-            prepare_removal(instance, &ui, &video, silent, clip_window_open, quit_core)
-        {
+        if let Err(code) = prepare_removal(
+            instance,
+            &ui,
+            &video,
+            silent,
+            QUIT_WAIT,
+            clip_window_open,
+            quit_core,
+        ) {
             return ExitCode::from(code);
         }
         // Interactive removal can end a lingering helper once its clips are closed.
@@ -520,6 +526,7 @@ fn prepare_removal(
     ui: &str,
     video: &str,
     silent: bool,
+    ui_wait: Duration,
     clip_open: impl Fn() -> bool,
     quit: impl FnOnce(&str) -> bool,
 ) -> Result<(), u8> {
@@ -538,7 +545,7 @@ fn prepare_removal(
         if !end_instance(
             ui,
             &["facet-ui.exe", "snip-ui.exe"],
-            QUIT_WAIT.saturating_sub(start.elapsed()),
+            ui_wait.saturating_sub(start.elapsed()),
         ) {
             print_to_console("facet: Facet settings are still open\n");
             return Err(SETTINGS_OPEN);
@@ -1068,6 +1075,7 @@ mod tests {
                     &ui,
                     &video,
                     silent,
+                    QUIT_WAIT,
                     || false,
                     |_| {
                         asked += 1;
@@ -1085,6 +1093,7 @@ mod tests {
                 &ui,
                 &video,
                 true,
+                QUIT_WAIT,
                 || false,
                 |name| {
                     drop(core);
@@ -1113,6 +1122,7 @@ mod tests {
                 &ui,
                 &video,
                 silent,
+                QUIT_WAIT,
                 || true,
                 |_| panic!("unexpected Quit"),
             );
@@ -1138,6 +1148,7 @@ mod tests {
                 &ui,
                 &video,
                 true,
+                QUIT_WAIT,
                 || false,
                 |_| {
                     drop(core);
@@ -1166,17 +1177,24 @@ mod tests {
             let _ = tx.send(args);
         });
         let unexpected = |_: &str| -> bool { panic!("unexpected Quit") };
-        assert_eq!(
-            prepare_removal(&instance, &ui, &video, true, || false, unexpected),
-            Err(SETTINGS_OPEN)
-        );
+        // This helper acknowledges synchronously and never exits. We can
+        // check both the refusal and the live instance without a grace period.
+        let try_remove = || {
+            prepare_removal(
+                &instance,
+                &ui,
+                &video,
+                true,
+                Duration::ZERO,
+                || false,
+                unexpected,
+            )
+        };
+        assert_eq!(try_remove(), Err(SETTINGS_OPEN));
         assert_eq!(rx.try_recv().unwrap(), ["uninstall"]);
         assert!(!wait_for_instance_free(&ui, Duration::ZERO));
         drop(settings);
-        assert_eq!(
-            prepare_removal(&instance, &ui, &video, true, || false, unexpected),
-            Ok(())
-        );
+        assert_eq!(try_remove(), Ok(()));
     }
 
     /// The preload's call loads UI Automation's DLL, and it stays loaded.

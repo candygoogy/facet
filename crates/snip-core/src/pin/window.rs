@@ -1122,7 +1122,9 @@ pub(super) fn uncover(hwnd: HWND, s: &PinState, pointer: Option<Point>) {
         };
     }
     drop(chrome);
-    sync_badge(hwnd, s);
+    if sync_badge(hwnd, s) {
+        s.commit("its badge");
+    }
     regain_pointer(hwnd, s, pointer);
 }
 
@@ -1845,12 +1847,12 @@ fn move_view_traced(
         let ps = trace_kind
             .filter(|_| s.trace_on())
             .map(|_| vblank_guard::qpc_now());
-        place(hwnd, s, placed.window, placed.chrome, resize);
+        changed |= place(hwnd, s, placed.window, placed.chrome, resize);
         let pe = ps.map(|_| vblank_guard::qpc_now());
         place_qpc = ps.zip(pe);
-    } else if changed && s.through.get() {
-        // The badge moved with the picture inside a window that stayed.
-        sync_badge(hwnd, s);
+    } else if s.through.get() {
+        // Even when the window stays, the picture or the monitors may have moved.
+        changed |= sync_badge(hwnd, s);
     }
     let mut commit_qpc = None;
     if changed {
@@ -2030,15 +2032,45 @@ pub(super) fn click_through(hwnd: HWND, s: &PinState, on: bool) {
     s.note(PinEvent::ClickThrough { id: s.id.get(), on });
 }
 
+/// Keep the usual corner, even across a monitor boundary. If the badge would be
+/// cut off, put it on the visible chrome of the monitor showing most of the pin.
+/// A zoomed view cut to one monitor already has its chrome cut to it as well.
+fn badge_target(placed: &Placed, screens: Option<&Layout>, corner: Rect) -> Rect {
+    if placed.around.is_some() {
+        return corner.clamp_to(&placed.chrome);
+    }
+    let screen = if let Some(layout) = screens {
+        // Layout excludes overlaps, so shared edges count once and gaps never count.
+        let area = |r: Rect| u64::from(r.width()) * u64::from(r.height());
+        let shown: u64 = layout
+            .monitors()
+            .iter()
+            .filter_map(|m| m.bounds.intersect(&corner))
+            .map(area)
+            .sum();
+        if shown == area(corner) {
+            return corner;
+        }
+        most_of(layout, placed.window).map_or(placed.screen, |m| m.bounds)
+    } else {
+        placed.screen
+    };
+    let room = placed.chrome.intersect(&screen).unwrap_or(placed.chrome);
+    corner.clamp_to(&room)
+}
+
 /// Puts the window over a click-through pin's badge (made the first time) where the badge
 /// is, directly above the chrome, shown while the pin shows; hides it otherwise. It is the
 /// one part of such a pin that takes the mouse: a plain window, not layered or transparent
 /// and with nothing to show, so Windows hit-tests it by its rect, over any program's
 /// windows. (The chrome's own window cannot be that part: it spans the pin and its
 /// shadow, and `HTTRANSPARENT` passes the mouse on only to windows of its own thread.)
-pub(super) fn sync_badge(hwnd: HWND, s: &PinState) {
+/// Returns whether its art moved and needs a commit.
+pub(super) fn sync_badge(hwnd: HWND, s: &PinState) -> bool {
     let chrome = s.chrome.borrow();
-    let Some(c) = chrome.as_ref() else { return };
+    let Some(c) = chrome.as_ref() else {
+        return false;
+    };
     let want = s.through.get() && !s.closing.get() && !s.hidden.get() && !s.covered.get();
     let badge = match c.badge.get() {
         Some(b) => b,
@@ -2049,10 +2081,10 @@ pub(super) fn sync_badge(hwnd: HWND, s: &PinState) {
             }
             Err(e) => {
                 warn!("pin: cannot make its badge's window: {e}");
-                return;
+                return false;
             }
         },
-        None => return,
+        None => return false,
     };
     // SAFETY: plain queries of our windows.
     let (shown, pin_shown) = unsafe {
@@ -2066,19 +2098,22 @@ pub(super) fn sync_badge(hwnd: HWND, s: &PinState) {
             // SAFETY: our window, on this thread.
             let _ = unsafe { ShowWindow(badge, SW_HIDE) };
         }
-        return;
+        return false;
     }
-    // At the view's top-left corner; off a cut view's windows (off its monitor), it shows
-    // nothing there, so it takes no mouse there either.
     let placed = s.placed.get();
-    let r = pin_badge(scale_of(hwnd), c.layer.small()).translate(placed.view.left, placed.view.top);
-    if placed.around.is_some() && r.intersect(&placed.chrome).is_none() {
-        if shown {
-            // SAFETY: our window, on this thread.
-            let _ = unsafe { ShowWindow(badge, SW_HIDE) };
-        }
-        return;
-    }
+    let corner =
+        pin_badge(scale_of(hwnd), c.layer.small()).translate(placed.view.left, placed.view.top);
+    let r = badge_target(&placed, s.screens.borrow().as_ref(), corner);
+    let moved = c
+        .layer
+        .shift_badge(Point {
+            x: r.left - corner.left,
+            y: r.top - corner.top,
+        })
+        .unwrap_or_else(|e| {
+            s.failed("its badge", &e);
+            false
+        });
     // Directly above the chrome (the window above it goes first), unless it is already.
     // SAFETY: a plain query; none above gives an error.
     let above = unsafe { GetWindow(c.hwnd, GW_HWNDPREV) }
@@ -2106,6 +2141,7 @@ pub(super) fn sync_badge(hwnd: HWND, s: &PinState) {
             SWP_NOACTIVATE | z | visibility,
         )
     };
+    moved
 }
 
 /// The window over the badge of the pin whose chrome is `c`, once made ([`sync_badge`]).
@@ -3094,11 +3130,10 @@ fn drag_to(hwnd: HWND, s: &PinState, mut drag: Drag, client: Point) {
 /// focus, with its follower ([`PinState::follower`]) to `chrome` in the same window call so
 /// both move in the same frame. A move alone is one cheap call: the content is
 /// DirectComposition's and moves with the window.
-fn place(hwnd: HWND, s: &PinState, rect: Rect, chrome: Rect, resize: bool) {
+/// Returns whether the badge moved inside the chrome and needs a commit.
+fn place(hwnd: HWND, s: &PinState, rect: Rect, chrome: Rect, resize: bool) -> bool {
     place_windows(hwnd, s, rect, chrome, resize);
-    if s.through.get() {
-        sync_badge(hwnd, s);
-    }
+    s.through.get() && sync_badge(hwnd, s)
 }
 
 /// [`place`]'s window calls.
@@ -3302,6 +3337,56 @@ mod tests {
             top,
             right: left + w,
             bottom: top + h,
+        }
+    }
+
+    #[test]
+    fn a_click_through_badge_stays_reachable_on_the_visible_part_of_the_pin() {
+        for screen in [SCREEN, SCREEN.translate(-1600, -600)] {
+            for scale in [100, 150, 225, 300] {
+                for (dx, dy, w, h, zoom) in [
+                    (180, 130, 320, 240, 1.0),
+                    (-130, 30, 320, 240, 1.0),
+                    (60, -55, 320, 240, 1.0),
+                    (-580, -225, 1600, 1200, 2.0),
+                    (-2000, -1900, 4000, 3100, 6.0),
+                    (0, 0, 30, 20, 1.0),
+                ] {
+                    let view = rect(screen.left + dx, screen.top + dy, w, h);
+                    let placed =
+                        place_view(view, screen, snip_render::pin_chrome_margin(scale), zoom);
+                    let corner = pin_badge(scale, w == 30).translate(view.left, view.top);
+                    let target = badge_target(&placed, None, corner);
+                    let visible = placed.chrome.intersect(&screen).unwrap();
+                    assert_eq!(target.size(), corner.size());
+                    assert_eq!(target.intersect(&visible), Some(target), "{placed:?}");
+                    assert_eq!(target, corner.clamp_to(&visible));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_badge_stays_over_the_corner_across_monitors_but_out_of_a_gap() {
+        let monitor = |id, bounds| Monitor {
+            id: MonitorId(id),
+            bounds,
+            scale_percent: 100,
+            hdr: false,
+        };
+        let left = SCREEN.translate(-800, 0);
+        let layout = Layout::new(vec![monitor(1, left), monitor(2, SCREEN)]).unwrap();
+        let gap =
+            Layout::new(vec![monitor(1, left.translate(-80, 0)), monitor(2, SCREEN)]).unwrap();
+        for x in [-50, 0] {
+            let view = rect(x, 100, 400, 200);
+            let placed = place_view(view, SCREEN, snip_render::pin_chrome_margin(100), 1.0);
+            let corner = pin_badge(100, false).translate(x, 100);
+            assert_eq!(badge_target(&placed, Some(&layout), corner), corner);
+            assert_eq!(
+                badge_target(&placed, Some(&gap), corner),
+                corner.clamp_to(&SCREEN)
+            );
         }
     }
 

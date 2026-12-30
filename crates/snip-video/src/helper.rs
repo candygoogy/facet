@@ -470,6 +470,24 @@ pub fn reason_of(e: &MediaError) -> StopReason {
     }
 }
 
+/// Core may have restarted while this helper is still discarding an earlier
+/// job. An empty file from the new Core is not safe for that worker to open
+/// or remove. Keep the names until all outstanding prepares and ends finish.
+fn take_clip_name(path: &Path, workers: usize, pending: &mut Vec<PathBuf>) -> bool {
+    if workers == 0 {
+        pending.clear();
+    }
+    if !clip_name_is_free(path)
+        || pending
+            .iter()
+            .any(|old| snip_ipc::clip_names_may_match(old, path))
+    {
+        return false;
+    }
+    pending.push(path.to_path_buf());
+    true
+}
+
 /// The words for Core when a job is refused.
 fn job_refusal(e: JobError) -> &'static str {
     match e {
@@ -860,6 +878,7 @@ struct App {
     frame_parts: [f64; 3],
     ticks: u8,
     workers: usize,
+    pending_names: Vec<PathBuf>,
     cleanups_due: usize,
     cleanup: Option<Arc<ClipCleanup>>,
     tx: Sender<Event>,
@@ -936,6 +955,7 @@ impl App {
             frame_parts: [0.0; 3],
             ticks: 0,
             workers: 0,
+            pending_names: Vec::new(),
             cleanups_due: 0,
             cleanup: None,
             tx,
@@ -1503,7 +1523,7 @@ impl App {
         }
         // Core names a file it just made, empty, or a free name; a job naming any other file
         // would replace it, and a discard would then delete it.
-        if !clip_name_is_free(&job.out_path) {
+        if !take_clip_name(&job.out_path, self.workers, &mut self.pending_names) {
             warn!("job refused: its file exists");
             return VideoReply::Refused {
                 reason: "The recording's file exists already".into(),
@@ -2048,12 +2068,24 @@ impl App {
             return Some(Cmd::Failed(StopReason::EncoderFailed));
         };
         let (tx, waker, id) = (self.tx.clone(), self.waker, self.job_id);
+        let kind = self.quitting.stop_kind();
+        let quit_path = self
+            .job
+            .as_ref()
+            .filter(|_| kind == StopKind::DropForQuit)
+            .map(|job| job.out_path.clone());
         let stop = stop_worker(
             id,
-            self.quitting.stop_kind(),
+            kind,
             recorder,
             Recorder::stop,
-            Recorder::stop_without_remux,
+            move |r| {
+                keep_at_quit(
+                    quit_path.as_deref(),
+                    link::data_dir().as_deref(),
+                    |reserve| r.stop_without_remux_after(reserve),
+                )
+            },
             move |event| {
                 let _ = tx.send(event);
                 waker.wake();
@@ -2598,6 +2630,112 @@ impl App {
     }
 }
 
+/// The recording a departing Core asked us to keep has no review window
+/// or copy. Publish a receipt on the stop worker, before finishing the file.
+/// A countdown and a discard never enter this path.
+fn keep_at_quit<T>(
+    path: Option<&Path>,
+    data: Option<&Path>,
+    finish: impl FnOnce(&mut dyn FnMut()) -> Result<T, MediaError>,
+) -> Result<T, MediaError> {
+    let mut pending = None;
+    let result = finish(&mut || {
+        pending = path
+            .filter(|p| {
+                data.is_some_and(|d| {
+                    p.parent() == Some(snip_ipc::temporary_recordings_folder(d).as_path())
+                        && snip_ipc::is_temporary_clip(p, d)
+                })
+            })
+            .and_then(|p| match quit_receipt(p) {
+                Ok(f) => Some(f),
+                Err(e) => {
+                    warn!(kind = ?e.kind(), "record: cannot note a clip at Quit");
+                    None
+                }
+            });
+    });
+    if let Some(record) = pending
+        && result.is_err()
+    {
+        // Even a refused removal of the rejected recording must not turn
+        // it into a clip for the next Core to offer.
+        retire_quit_receipt(&record);
+    }
+    result
+}
+
+/// Retire only the file we created, even if another program tries to
+/// replace it. A folder may allow writing without granting deletion.
+fn retire_quit_receipt(record: &std::fs::File) {
+    if crate::clip_file::remove(record).is_err()
+        && let Err(e) = record.set_len(0).and_then(|()| record.sync_all())
+    {
+        warn!(kind = ?e.kind(), "record: cannot retire the quit receipt");
+    }
+}
+
+/// The volume, file ID and creation time distinguish a later recording of
+/// the same name. Keep the receipt locked until the stop worker returns.
+/// The matching reader lives in Core's record_flow.
+fn quit_receipt(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::ffi::OsStr;
+    use std::fs::File;
+    use std::io::{Error, ErrorKind, Write};
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE,
+    };
+
+    let invalid = || Error::from(ErrorKind::InvalidData);
+    let name = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or_else(invalid)?;
+    let folder = path.parent().ok_or_else(invalid)?.join("Offers");
+    std::fs::create_dir_all(&folder)?;
+    let dir = std::fs::symlink_metadata(&folder)?;
+    if !dir.is_dir() || dir.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(invalid());
+    }
+    // Query metadata without requesting access to the encoder's open bytes.
+    let clip = File::options()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    let info = crate::clip_file::information(&clip)?;
+    if info.nNumberOfLinks != 1 || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(invalid());
+    }
+    let id = format!(
+        "{:08x}{:08x}{:08x}{:016x}",
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+        clip.metadata()?.creation_time()
+    );
+    let file = folder.join(format!("{id}.clip"));
+    let mut take = File::options();
+    take.create_new(true).write(true).share_mode(0);
+    let mut record = match take
+        .access_mode(FILE_GENERIC_WRITE.0 | DELETE.0)
+        .open(&file)
+    {
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            take.access_mode(FILE_GENERIC_WRITE.0).open(&file)?
+        }
+        result => result?,
+    };
+    // Reserve the time and its complement even on a nearly full disk.
+    let mut bytes = format!("Facet quit 1\n{name}\n{id}\n").into_bytes();
+    bytes.extend_from_slice(&[0; 16]);
+    if let Err(e) = record.write_all(&bytes).and_then(|()| record.sync_all()) {
+        retire_quit_receipt(&record);
+        return Err(e);
+    }
+    Ok(record)
+}
+
 /// How a recording's stop ends its recorder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StopKind {
@@ -2752,6 +2890,25 @@ fn geo_of(job: &RecordJob) -> Option<Geo> {
 mod tests {
     use super::*;
     use crate::test_dir::TestDir;
+
+    #[test]
+    fn a_new_core_cannot_reuse_a_name_while_an_old_prepare_can_remove_it() {
+        let dir = TestDir::new("waiting-prepare");
+        let path = dir.join("clip.mp4");
+        let other = dir.join("another.mp4");
+        let mut pending = Vec::new();
+        assert!(take_clip_name(&path, 0, &mut pending));
+        assert!(take_clip_name(&other, 1, &mut pending));
+        // The new Core took both empty names after the old one let go.
+        std::fs::File::create_new(&path).unwrap();
+        std::fs::File::create_new(&other).unwrap();
+        assert!(!take_clip_name(&path, 2, &mut pending));
+        assert!(!take_clip_name(&other, 1, &mut pending));
+        assert!(take_clip_name(&path, 0, &mut pending));
+        std::fs::write(&path, b"recorded").unwrap();
+        assert!(!take_clip_name(&path, 0, &mut pending));
+        assert_eq!(std::fs::read(path).unwrap(), b"recorded");
+    }
 
     #[test]
     fn discard_does_not_depend_on_the_worker_starting() {
@@ -3353,6 +3510,71 @@ mod tests {
         // A file containing a software-only size is ignored when reading back.
         std::fs::write(dir.join(RECORD_SIZE_FILE), "96 48 60").unwrap();
         assert_eq!(last_record_size_in(&dir), None);
+    }
+
+    #[test]
+    fn only_a_kept_temporary_clip_leaves_a_receipt_at_quit() {
+        use std::fs;
+        let data = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap()
+            .join("target")
+            .join("tmp")
+            .join(format!("quit-receipt-{}", std::process::id()));
+        fs::create_dir_all(data.parent().unwrap()).unwrap();
+        fs::create_dir(&data).unwrap();
+        let dir = snip_ipc::temporary_recordings_folder(&data);
+        fs::create_dir(&dir).unwrap();
+        let name = "Screen Recording 2026-12-30 131342.mp4";
+        let saved = data.join(name);
+        fs::write(&saved, b"saved").unwrap();
+        keep_at_quit(Some(&saved), Some(&data), |reserve| {
+            reserve();
+            Ok(())
+        })
+        .unwrap();
+        assert!(!data.join("Offers").exists());
+        let path = dir.join(name);
+        fs::write(&path, b"recording").unwrap();
+        let offers = dir.join("Offers");
+        let mut receipt = None;
+        keep_at_quit(Some(&path), Some(&data), |reserve| {
+            reserve();
+            // The writer is still closing. The note already exists, but
+            // another Core cannot claim the clip yet.
+            let record = fs::read_dir(&offers)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            assert!(fs::File::open(&record).is_err());
+            receipt = Some(record);
+            Ok(())
+        })
+        .unwrap();
+        let record = receipt.unwrap();
+        let id = record.file_stem().unwrap().to_str().unwrap();
+        assert_eq!(id.len(), 40);
+        let mut bytes = format!("Facet quit 1\n{name}\n{id}\n").into_bytes();
+        bytes.extend_from_slice(&[0; 16]);
+        assert_eq!(fs::read(&record).unwrap(), bytes);
+        fs::write(&record, b"unrelated").unwrap();
+        keep_at_quit(Some(&path), Some(&data), |reserve| {
+            reserve();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read(&record).unwrap(), b"unrelated");
+        fs::remove_file(&record).unwrap();
+        let result = keep_at_quit(Some(&path), Some(&data), |reserve| {
+            reserve();
+            Err::<(), _>(MediaError::TooShort)
+        });
+        assert!(matches!(result, Err(MediaError::TooShort)));
+        assert!(!record.exists());
+        fs::remove_dir_all(data).unwrap();
     }
 
     /// Bug 3: on shutdown (`StopKind::DropForQuit`), a zero-sample clip that was rejected

@@ -81,7 +81,7 @@ To remove Facet, use **Installed apps** in Windows. Every Windows setting Facet 
 | Win+Shift+R | Opens the capture screen ready to record. During a recording, it stops it |
 | Win+Shift+T | Text extractor: drag over some text to copy it |
 | Win+Shift+C | Colour picker: click a pixel to copy its colour as HEX or RGB |
-| Alt+PrtScn | Captures the active window at once, with no capture screen (copies, auto-saves if on, pointer and HDR settings). Off in Settings leaves it to Windows |
+| Alt+PrtScn | Captures the active window at once, with no capture screen (copies, auto-saves if on, with your pointer setting and HDR conversion). Off in Settings leaves it to Windows |
 
 On the capture screen, **Enter** or **Ctrl+C** copies the selection, **Ctrl+Shift+C** copies it as a PNG file (paste it into a folder with Ctrl+V), **Ctrl+S** saves it and **Esc** closes the screen. [More capture keys](docs/guide.md#keys-on-the-capture-screen).
 
@@ -199,7 +199,7 @@ Each release lists the SHA256 hash of its installer in `SHA256SUMS.txt`, signed 
 
 If the release notes say a release was signed with the backup key, use [`packaging/keys/release-backup.pub`](packaging/keys/release-backup.pub) instead.
 
-From 0.6.0 on, the [GitHub CLI](https://cli.github.com/) can also check that Facet's CI built your installer on `main` from the tagged commit. Replace `0.8.0` with your version.
+From 0.6.0 on, the [GitHub CLI](https://cli.github.com/) can also check that Facet's CI built your installer on `main` from the tagged commit. Replace `0.9.0` with your version.
 
 ```powershell
 $version = '0.9.0'

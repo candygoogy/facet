@@ -1011,6 +1011,12 @@ impl From<Settings> for Reading {
 }
 
 impl Reading {
+    /// Last editor frame choices. Absent or invalid on disk means keep the current
+    /// choices, or use defaults at startup. Never enables Frame on a new picture.
+    pub fn frame_style(&self) -> Option<crate::frame::Style> {
+        crate::frame::Style::from_value(self.says(("screenshots", "frame"))?)
+    }
+
     /// The `last_tool` the text names.
     pub fn last_tool(&self) -> Option<ToolName> {
         let tool = self.settings.screenshots.last_tool;

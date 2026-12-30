@@ -190,6 +190,11 @@ pub(crate) fn ring_around(part: Rect, w: u32, h: u32) -> Rect {
     .unwrap_or_default()
 }
 
+#[cfg(test)]
+thread_local! {
+    static TABLE_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether the pointer-free picture still shows what the frozen one did in `outer`, outside
 /// the pointer's `footprints`: no [`BLOCK`]-sided square of those pixels, at any offset, has
 /// [`MIN_MOVED`] or more of them moved further than [`TOLERANCE`] and more than half. So a
@@ -203,18 +208,29 @@ pub(crate) fn outside_agrees(
     footprints: &[Rect],
 ) -> bool {
     let (w, h) = (outer.width() as usize, outer.height() as usize);
-    // Keep both counts together: one summed-area table with a zero row and column.
+    // Keep only the rows of the summed-area table needed by the current block.
+    // Each row has a zero left column. Its predecessor is read before reuse.
     #[derive(Clone, Copy, Default)]
     struct Counts {
         seen: u32,
         moved: u32,
     }
     let stride = w + 1;
-    let mut table = vec![Counts::default(); stride * (h + 1)];
+    let height = h.min(BLOCK);
+    let mut table = vec![Counts::default(); stride * (height + 1)];
+    #[cfg(test)]
+    TABLE_CELLS.set(table.len());
+    let next = |at| {
+        if at == height * stride {
+            0
+        } else {
+            at + stride
+        }
+    };
+    let mut bottom = 0;
     for row in 0..h {
-        let (before, after) = table.split_at_mut((row + 1) * stride);
-        let above = &before[row * stride + 1..];
-        let here = &mut after[1..stride];
+        let above = bottom;
+        bottom = next(above);
         let (mut seen_row, mut moved_row) = (0u32, 0u32);
         for col in 0..w {
             let at = Point {
@@ -230,21 +246,21 @@ pub(crate) fn outside_agrees(
                     moved_row += 1;
                 }
             }
-            here[col] = Counts {
-                seen: above[col].seen + seen_row,
-                moved: above[col].moved + moved_row,
+            let prior = table[above + col + 1];
+            table[bottom + col + 1] = Counts {
+                seen: prior.seen + seen_row,
+                moved: prior.moved + moved_row,
             };
         }
-    }
-    // Only after validating all the rows: no block can have more moved
-    // pixels than the entire area.
-    if table[h * stride + w].moved < MIN_MOVED {
-        return true;
-    }
-    for y0 in 0..=h.saturating_sub(BLOCK) {
-        let y1 = (y0 + BLOCK).min(h);
-        let top = &table[y0 * stride..][..stride];
-        let bottom = &table[y1 * stride..][..stride];
+        if row + 1 < height {
+            continue;
+        }
+        // The next row to be overwritten is exactly one block above this one.
+        let top = &table[next(bottom)..][..stride];
+        let bottom = &table[bottom..][..stride];
+        if bottom[w].moved - top[w].moved < MIN_MOVED {
+            continue;
+        }
         for x0 in 0..=w.saturating_sub(BLOCK) {
             let x1 = (x0 + BLOCK).min(w);
             let m = bottom[x1].moved + top[x0].moved - top[x1].moved - bottom[x0].moved;
@@ -456,6 +472,31 @@ mod tests {
             );
         }
         assert!(verdicts.iter().all(|n| *n > 0));
+    }
+
+    #[test]
+    fn the_last_block_is_checked_with_only_one_block_of_prefix_rows() {
+        let w = 135;
+        // Cross the row wrap at different offsets, including the final block.
+        for h in [8, 9, 10, 16, 17, 18, 19, 135] {
+            let outer = rect(11, 5, 11 + w as i32, 5 + h as i32);
+            let pitch = w * 4 + 7;
+            let frozen = vec![0; h * pitch];
+            let mut clean = frozen.clone();
+            let check = |data: &[u8]| outside_agrees((&frozen, pitch), (data, pitch), outer, &[]);
+            assert!(check(&clean));
+            assert!(!check(&clean[..(h - 1) * pitch + w * 4 - 2]));
+            for y in h - 7..h {
+                for x in w - 5..w {
+                    clean[y * pitch + x * 4 + 2] = TOLERANCE + 1;
+                }
+            }
+            // Until the last row there are only 30 changes in any 8 x 8 block.
+            assert!(!check(&clean));
+            clean[(h - 1) * pitch..].fill(0);
+            assert!(check(&clean));
+            assert_eq!(TABLE_CELLS.get(), (w + 1) * (h.min(BLOCK) + 1));
+        }
     }
 
     #[test]

@@ -27,6 +27,7 @@ use crate::text_actions::{
 
 /// What acknowledges an in-place copy, as long as it still belongs to this view.
 pub(super) enum Confirmation {
+    Caption,
     Words { extractor: bool },
     Code(ControlId),
     Colour { button: ControlId, colour: [u8; 4] },
@@ -525,6 +526,11 @@ impl State {
             return;
         };
         let button = match feedback {
+            Confirmation::Caption => {
+                let effect = s.markup.caption_copied();
+                self.drawn(effect, false);
+                return;
+            }
             Confirmation::Words { extractor } => {
                 if extractor == s.is_extractor()
                     && !s.is_picker()

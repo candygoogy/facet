@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use snip_win::test_copy::{KeptApartBy, test_command};
+use snip_win::test_copy::{KeptApartBy, test_command_with_others};
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
 use windows::Win32::Foundation::{HANDLE, STILL_ACTIVE, UNICODE_STRING};
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -78,7 +78,7 @@ impl Family {
     fn command(&self, args: &[&str]) -> Command {
         // Require the debug-only marker even for the restarted copy. This also chooses
         // headless Options, with no keyboard, renderer or clipboard owner.
-        let mut c = test_command(Path::new(EXE), KeptApartBy::TestRegistry)
+        let mut c = test_command_with_others(Path::new(EXE), KeptApartBy::TestRegistry)
             .unwrap_or_else(|why| panic!("{why}"));
         c.args(args)
             .env("SNIP_DATA_DIR", &self.dir)

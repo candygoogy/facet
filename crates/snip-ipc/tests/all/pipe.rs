@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use snip_ipc::{
     Always, CoreProtocol, IpcError, Reply, Request, Server, VideoProtocol, VideoReply,
-    VideoRequest, encode_request, pipe_name, send, send_as,
+    VideoRequest, encode_request, pipe_name, send, send_as, send_as_if,
 };
 
 /// A name nobody else uses: this process, the time and a counter.
@@ -178,8 +178,14 @@ fn a_client_that_dies_mid_request_leaves_the_server_serving() {
 
 #[test]
 fn silent_client_is_dropped_after_two_seconds() {
+    assert_eq!(snip_ipc::REQUEST_TIME, Duration::from_secs(2));
+    let timeout = Duration::from_millis(120);
     let name = random_name();
-    let _server = status_server(&name);
+    let _server = Server::listen_within(&name, timeout, |r| match r {
+        Request::Status => status(),
+        _ => Reply::Ok,
+    })
+    .unwrap();
     let mut silent = raw_client(&name);
     let connected = Instant::now();
     let (tx, rx) = mpsc::channel();
@@ -188,11 +194,11 @@ fn silent_client_is_dropped_after_two_seconds() {
         let ended = silent.read(&mut buf).map_or(true, |n| n == 0);
         let _ = tx.send((ended, connected.elapsed()));
     });
-    // Closed by the server, never before the two seconds; the upper limit only stops a hang.
+    // Closed by the server, never before the request timeout; the upper limit only stops a hang.
     let (ended, after) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
     assert!(ended, "the server sent data to a silent client");
     assert!(
-        after >= Duration::from_millis(1900),
+        after >= Duration::from_millis(100),
         "closed after {after:?}"
     );
     assert_eq!(send(&name, &Request::Status, 5000), Ok(status()));
@@ -229,6 +235,30 @@ fn a_name_that_exists_cannot_be_listened_on_again() {
     let name = random_name();
     let _first = status_server(&name);
     assert!(Server::listen(&name, |_| Reply::Ok).is_err());
+}
+
+#[test]
+fn a_caller_can_decline_the_connected_server_before_sending() {
+    let name = random_name();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    let _server = Server::listen_as::<VideoProtocol>(&name, move |r| {
+        log.lock().unwrap().push(r);
+        VideoReply::Ok
+    })
+    .unwrap();
+    let mut checked = None;
+    let aborted = send_as_if::<VideoProtocol>(&name, &VideoRequest::Discard, 2000, |pid| {
+        checked = Some(pid);
+        false
+    });
+    assert_eq!(checked, Some(std::process::id()));
+    assert_eq!(aborted, Err(IpcError::NoServer));
+    let reply = send_as_if::<VideoProtocol>(&name, &VideoRequest::Report, 2000, |pid| {
+        Some(pid) == checked
+    });
+    assert_eq!(reply, Ok(VideoReply::Ok));
+    assert_eq!(*seen.lock().unwrap(), [VideoRequest::Report]);
 }
 
 #[test]
