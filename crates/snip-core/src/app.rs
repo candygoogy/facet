@@ -94,6 +94,7 @@ use crate::editor_window::{Editor, EditorOptions, EditorRequest, EditorSource};
 use crate::frame_pacing::log_entrance_frames;
 use crate::frame_trace;
 use crate::idle_trim::{self, IdleTrim};
+mod explorer;
 mod recovery;
 use recovery::Offer;
 
