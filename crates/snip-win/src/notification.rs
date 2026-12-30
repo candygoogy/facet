@@ -119,10 +119,14 @@ pub fn disable(journal: &mut Journal, store: &mut dyn Store) -> Result<(), Strin
             first_error.get_or_insert(err);
         }
     }
+    remove_empty_keys(store);
+    first_error.map_or(Ok(()), |e| Err(e.to_string()))
+}
+
+pub(crate) fn remove_empty_keys(store: &mut dyn Store) {
     for key in OWN_KEYS {
         store.remove_empty_key(key);
     }
-    first_error.map_or(Ok(()), |e| Err(e.to_string()))
 }
 
 /// Whether snip's activator is registered (its command line is there).

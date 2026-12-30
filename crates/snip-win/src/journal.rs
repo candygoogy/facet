@@ -17,8 +17,8 @@ use windows::Win32::System::Registry::{
 };
 use windows::core::{Owned, PCWSTR, PWSTR};
 
-use crate::WinError;
 use crate::system::wide;
+use crate::{PRINT_SCREEN, STARTUP, SystemSetting, WinError};
 
 /// The registry types whose original bytes the journal can reconstruct from text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -635,6 +635,37 @@ pub struct Journal {
     entries: Vec<Entry>,
 }
 
+/// Distinct targets in removal order. The link handler owns and cleans its
+/// keys itself. Track whether other keys were created, including the Run key.
+/// Print Screen is shared with Windows, so restore it immediately before the
+/// checkpoint and take its original last on installation.
+fn installation(
+    links: bool,
+    notices: bool,
+    startup: bool,
+    print_screen: bool,
+) -> Vec<(SystemSetting, bool)> {
+    let mut targets = Vec::new();
+    if links {
+        for (id, key, value) in crate::screenclip::targets() {
+            targets.push((SystemSetting { id, key, value }, false));
+        }
+        targets.reverse();
+    }
+    if notices {
+        for (id, key, value) in crate::notification::targets() {
+            targets.push((SystemSetting { id, key, value }, true));
+        }
+    }
+    if startup {
+        targets.push((STARTUP, true));
+    }
+    if print_screen {
+        targets.push((PRINT_SCREEN, true));
+    }
+    targets
+}
+
 /// Verify both fields from a single read. A journal written before types were
 /// recorded can only verify the text.
 fn write_and_verify(
@@ -682,6 +713,59 @@ impl Journal {
             file: file.to_path_buf(),
             entries,
         })
+    }
+
+    /// Before changing several settings on first start, save all their originals
+    /// in one durable write. A previous installation keeps its original entries.
+    /// If one value cannot be read, leave the independent checks to each switch.
+    /// A failed journal write must stop the installation before any store write.
+    pub fn record_first_start(
+        &mut self,
+        store: &dyn Store,
+        links: bool,
+        notices: bool,
+        startup: bool,
+        print_screen: bool,
+    ) -> Result<(), WinError> {
+        if !self.entries.is_empty()
+            || [links, notices, startup, print_screen]
+                .into_iter()
+                .filter(|on| *on)
+                .count()
+                < 2
+        {
+            return Ok(());
+        }
+        let mut originals = Vec::new();
+        for (setting, track_key) in installation(links, notices, startup, print_screen) {
+            let SystemSetting { id, key, value } = setting;
+            let Ok(old) = store.read_original(key, value, id == PRINT_SCREEN.id) else {
+                // In particular, do not treat an unreadable command as absent. The
+                // normal per-feature path still checks it before changing anything.
+                return Ok(());
+            };
+            let new_key = track_key && old.0.is_none() && !store.has_key(key);
+            originals.push((id, key, value, old, new_key));
+        }
+        self.record(originals.into_iter())
+    }
+
+    /// Restore a current installation at uninstall. All originals stay on disk
+    /// through the last verification. Return `None` if an old or unrelated entry
+    /// needs its own checkpoint and ordering instead.
+    pub fn restore_installation(&mut self, store: &mut dyn Store) -> Option<Result<(), WinError>> {
+        let targets: Vec<_> = installation(true, true, true, true)
+            .into_iter()
+            .filter_map(|(s, _)| (self.recorded(s.id) == Some((s.key, s.value))).then_some(s.id))
+            .collect();
+        // One exact match per entry also excludes duplicate ids in a hand-edited file.
+        if targets.len() != self.entries.len() {
+            return None;
+        }
+        let restored = self.restore_together(store, targets);
+        crate::screenclip::remove_empty_keys(store);
+        crate::notification::remove_empty_keys(store);
+        Some(restored)
     }
 
     /// Save a feature's originals together before its first write. After a crash the
@@ -778,9 +862,9 @@ impl Journal {
         self.restore_together(store, [id])
     }
 
-    /// Put back a feature's own distinct values, in order. All originals
-    /// stay on disk until the last verification. A crash can replay earlier
-    /// writes, so never group an unrelated or shared setting with these.
+    /// Restore distinct values in order. A crash can replay earlier writes,
+    /// so only Facet-owned values may precede the final setting. Keep every
+    /// original on disk until the last verification.
     pub(crate) fn restore_together<'a>(
         &mut self,
         store: &mut dyn Store,
@@ -1093,6 +1177,86 @@ mod tests {
         assert_eq!(store.0[&at].0, REG_SZ);
         j.restore(&mut store, "switch").unwrap();
         assert_eq!(store.0[&at], original);
+    }
+
+    #[test]
+    fn first_start_and_removal_keep_original_types_and_survive_failed_checkpoints() {
+        let file = TempFile::new("first-start");
+        let mut j = Journal::open(&file.0).unwrap();
+        let mut store = TypedStore::default();
+        for (i, (s, _)) in installation(true, true, true, true).into_iter().enumerate() {
+            let raw = if s.id == PRINT_SCREEN.id {
+                registry_data(Some(REG_QWORD), "4294967297")
+            } else if i % 2 == 0 {
+                registry_data(Some(REG_SZ), "1")
+            } else {
+                registry_data(Some(REG_EXPAND_SZ), r"%USERPROFILE%\old")
+            };
+            store.0.insert((s.key.into(), s.value.into()), raw.unwrap());
+        }
+        let originals = store.0.clone();
+        let tmp = file.0.with_extension("toml.tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert!(
+            j.record_first_start(&store, true, true, true, true)
+                .is_err()
+        );
+        assert!(j.pending().is_empty());
+        assert!(!file.0.exists());
+        assert_eq!(store.0, originals);
+        std::fs::remove_dir(&tmp).unwrap();
+        j.record_first_start(&store, true, true, true, true)
+            .unwrap();
+        let order = j.pending();
+        assert_eq!(order.len(), 10);
+        let all = std::fs::read(&file.0).unwrap();
+        store.0.clear();
+        // Another start must not replace the first originals with missing values.
+        j.record_first_start(&store, true, true, true, true)
+            .unwrap();
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(j.restore_installation(&mut store).unwrap().is_err());
+        assert_eq!(store.0, originals);
+        assert_eq!(j.pending(), order);
+        assert_eq!(std::fs::read(&file.0).unwrap(), all);
+        std::fs::remove_dir(&tmp).unwrap();
+        // A conflicting type blocks only this restore. Keep it recorded for retry.
+        let at = (STARTUP.key.to_owned(), STARTUP.value.to_owned());
+        let different = registry_data(Some(REG_DWORD), "1").unwrap();
+        store.0.clear();
+        store.0.insert(at.clone(), different.clone());
+        let mut j = Journal::open(&file.0).unwrap();
+        assert!(j.restore_installation(&mut store).unwrap().is_err());
+        assert_eq!(j.pending(), [STARTUP.id]);
+        assert_eq!(store.0.remove(&at), Some(different));
+        assert_eq!(store.0.len(), originals.len() - 1);
+        let mut j = Journal::open(&file.0).unwrap();
+        j.restore_installation(&mut store).unwrap().unwrap();
+        assert_eq!(store.0, originals);
+        assert!(Journal::open(&file.0).unwrap().pending().is_empty());
+    }
+
+    #[test]
+    fn a_partial_or_legacy_journal_cannot_be_replaced_by_first_start() {
+        let file = TempFile::new("older-keys");
+        let mut j = Journal::open(&file.0).unwrap();
+        let mut store = FakeStore::default();
+        j.change(
+            &mut store,
+            STARTUP.id,
+            "old key",
+            "old value",
+            Some("prior"),
+        )
+        .unwrap();
+        let before = std::fs::read(&file.0).unwrap();
+        j.record_first_start(&store, true, true, true, true)
+            .unwrap();
+        assert!(j.restore_installation(&mut store).is_none());
+        assert_eq!(std::fs::read(&file.0).unwrap(), before);
+        assert_eq!(store.read("old key", "old value").as_deref(), Some("prior"));
+        j.restore_all(&mut store).unwrap();
+        assert!(store.0.is_empty());
     }
 
     #[test]

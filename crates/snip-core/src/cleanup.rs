@@ -20,7 +20,9 @@ pub struct Undone {
     pub handler_removed: bool,
 }
 
-/// Puts back every Windows setting recorded in the journal of `data_dir`, in `store`: first
+/// Puts back every Windows setting recorded in the journal of `data_dir`, in `store`.
+/// A current installation keeps all originals through one final checkpoint.
+/// Older or mixed journals use the original order and individual checkpoints. First
 /// the "always" switch's values ([`screenclip::disable`], which also removes the keys it
 /// created, as [`Journal::restore_all`] alone would not), then everything else (the PrtScn
 /// setting, the startup entry), restored by the keys they were recorded for, the names of
@@ -32,6 +34,14 @@ pub struct Undone {
 pub fn undo_system_changes(data_dir: &Path, store: &mut dyn Store) -> Result<Undone, String> {
     let mut journal = Journal::open(&data_dir.join("journal.toml")).map_err(|e| e.to_string())?;
     let registered = screenclip::is_registered(store);
+    if let Some(result) = journal.restore_installation(store) {
+        legacy::remove_legacy_keys(store);
+        result.map_err(|e| e.to_string())?;
+        return Ok(Undone {
+            always: screenclip::status(store),
+            handler_removed: registered && !screenclip::is_registered(store),
+        });
+    }
     let always = screenclip::disable(&mut journal, store);
     // The notification's click handler, which also removes the keys it created.
     let notification = notification::disable(&mut journal, store);

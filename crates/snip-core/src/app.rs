@@ -910,6 +910,42 @@ struct System {
 }
 
 impl System {
+    fn apply_choices(&mut self, settings: &Settings, paused: bool) -> Option<AlwaysStatus> {
+        let links = settings.shortcuts.always_win_shift_s;
+        let notices = settings.screenshots.notification == Notification::Windows;
+        let startup = settings.general.start_at_sign_in;
+        let print_screen = settings.shortcuts.take_print_screen && !paused;
+        let exe = (links || notices || startup).then(std::env::current_exe);
+        if self.apply
+            && let Some(journal) = self.journal.as_mut()
+            && exe.as_ref().is_some_and(Result::is_ok)
+            && let Err(e) = journal.record_first_start(
+                self.store.as_ref(),
+                links,
+                notices,
+                startup,
+                print_screen,
+            )
+        {
+            error!("Windows settings not changed: {e}");
+            return links.then(|| AlwaysStatus::Failed(e.to_string()));
+        }
+        // The shared Print Screen value follows the durable checkpoint immediately.
+        if print_screen {
+            self.set(&PRINT_SCREEN, "0");
+        } else {
+            self.restore(&PRINT_SCREEN);
+        }
+        let always = self.screenclip(links);
+        self.notification(notices);
+        match exe.filter(|_| startup) {
+            Some(Ok(exe)) => self.set(&STARTUP, &format!("\"{}\"", exe.display())),
+            Some(Err(e)) => warn!("startup entry: the program's path is unknown: {e}"),
+            None => self.restore(&STARTUP),
+        }
+        always
+    }
+
     fn pending(&self, id: &str) -> bool {
         self.journal
             .as_ref()
@@ -10598,23 +10634,9 @@ impl App {
         if !self.first_run_done || self.settings_unreadable {
             return None;
         }
-        let mut system = self.system.borrow_mut();
-        let always = system.screenclip(self.settings.shortcuts.always_win_shift_s);
-        system.notification(self.settings.screenshots.notification == Notification::Windows);
-        if self.settings.shortcuts.take_print_screen && !self.paused {
-            system.set(&PRINT_SCREEN, "0");
-        } else {
-            system.restore(&PRINT_SCREEN);
-        }
-        if self.settings.general.start_at_sign_in {
-            match std::env::current_exe() {
-                Ok(exe) => system.set(&STARTUP, &format!("\"{}\"", exe.display())),
-                Err(e) => warn!("startup entry: the program's path is unknown: {e}"),
-            }
-        } else {
-            system.restore(&STARTUP);
-        }
-        always
+        self.system
+            .borrow_mut()
+            .apply_choices(&self.settings, self.paused)
     }
 
     // ---------- Keys ----------
@@ -16111,6 +16133,94 @@ mod tests {
                 None => self.0.remove(&k),
             };
         }
+    }
+
+    /// Record the file a restarted Core would find before and after each store write.
+    /// No registry handle, desktop notification or running Core is involved.
+    fn interrupt_installation(removing: bool) {
+        struct Cut {
+            journal: Vec<u8>,
+            values: Values,
+        }
+        struct Traced {
+            file: PathBuf,
+            values: Values,
+            cuts: Rc<RefCell<Vec<Cut>>>,
+        }
+        impl Traced {
+            fn cut(&self) {
+                self.cuts.borrow_mut().push(Cut {
+                    journal: std::fs::read(&self.file).unwrap(),
+                    values: Values(self.values.0.clone()),
+                });
+            }
+        }
+        impl Store for Traced {
+            fn read(&self, key: &str, value: &str) -> Option<String> {
+                self.values.read(key, value)
+            }
+            fn write(&mut self, key: &str, value: &str, data: Option<&str>) {
+                self.cut();
+                self.values.write(key, value, data);
+                self.cut();
+            }
+        }
+        let dir = scratch_dir("journal-interruption");
+        let file = dir.join("journal.toml");
+        let cuts = Rc::new(RefCell::new(Vec::new()));
+        let mut original = Values::default();
+        original.write(PRINT_SCREEN.key, PRINT_SCREEN.value, Some("1"));
+        original.write(STARTUP.key, STARTUP.value, Some("earlier command"));
+        original.write(STARTUP.key, "unrelated", Some("untouched"));
+        let mut system = System {
+            journal: Some(Journal::open(&file).unwrap()),
+            store: Box::new(Traced {
+                file: file.clone(),
+                values: Values(original.0.clone()),
+                cuts: Rc::clone(&cuts),
+            }),
+            apply: true,
+            notify_shell: false,
+            exited: true,
+        };
+        let mut settings = Settings::default();
+        settings.shortcuts.always_win_shift_s = true;
+        settings.screenshots.notification = Notification::Windows;
+        settings.shortcuts.take_print_screen = true;
+        settings.general.start_at_sign_in = true;
+        let status = system.apply_choices(&settings, false);
+        assert!(matches!(status, Some(AlwaysStatus::NeedsUserStep(_))));
+        let all = std::fs::read(&file).unwrap();
+        assert_eq!(Journal::open(&file).unwrap().pending().len(), 10);
+        if removing {
+            cuts.borrow_mut().clear();
+            crate::cleanup::undo_system_changes(&dir, system.store.as_mut()).unwrap();
+            assert!(Journal::open(&file).unwrap().pending().is_empty());
+        }
+        drop(system);
+        let cuts = cuts.take();
+        assert_eq!(cuts.len(), 20);
+        for (i, mut cut) in cuts.into_iter().enumerate() {
+            assert!(cut.journal == all, "missing original at step {i}");
+            std::fs::write(&file, cut.journal).unwrap();
+            crate::cleanup::undo_system_changes(&dir, &mut cut.values).unwrap();
+            assert!(
+                cut.values.0 == original.0,
+                "wrong final settings at step {i}"
+            );
+            assert!(Journal::open(&file).unwrap().pending().is_empty());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn first_start_records_every_original_before_changing_a_setting() {
+        interrupt_installation(false);
+    }
+
+    #[test]
+    fn uninstall_keeps_every_original_until_the_last_write_is_checked() {
+        interrupt_installation(true);
     }
 
     #[test]
