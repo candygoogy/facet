@@ -30,6 +30,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       desktop: ${{ steps.changes.outputs.desktop }}
+      faults: ${{ steps.changes.outputs.faults }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -241,6 +242,131 @@ jobs:
           compression-level: 1
           retention-days: 14
 
+  # A separate runner builds the disposable candidate while the regular
+  # release jobs run. Neither its version nor its files go to packaging.
+  fault-build:
+    name: Build a newer candidate for update tests
+    needs: paths
+    if: needs.paths.outputs.faults != 'false'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        shell: bash
+        run: rustup toolchain install && cargo --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: update-tests
+          workspaces: . -> target/crt-static
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build a newer candidate
+        shell: pwsh
+        run: |
+          .\.github\scripts\update-inno.ps1
+          # Before the release bump, /RELAUNCH would refuse the 0.9.0
+          # starting installation. Build all the disposable programs together.
+          $manifest = [IO.File]::ReadAllText('Cargo.toml')
+          if ($manifest -match '(?m)^version = "0\.9\.0"\r?$') {
+            $manifest = $manifest -replace '(?m)^version = "0\.9\.0"(?=\r?$)', 'version = "0.9.1"'
+            [IO.File]::WriteAllText('Cargo.toml', $manifest)
+            $lock = [IO.File]::ReadAllText('Cargo.lock')
+            $lock = $lock -replace '(name = "(?:snip-[^"]+|xtask)"\r?\nversion = ")0\.9\.0"', '${1}0.9.1"'
+            [IO.File]::WriteAllText('Cargo.lock', $lock)
+          }
+          .\installer\build.ps1 -SkipCheck -Iscc (Join-Path $env:RUNNER_TEMP 'inno\ISCC.exe')
+
+      - name: Check the update assertions with file fixtures
+        shell: pwsh
+        run: |
+          .\.github\scripts\test-update-state.ps1 -Xtask 'target\debug\xtask.exe' -WorkDir (Join-Path $env:RUNNER_TEMP 'state-tests')
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: update-test-inputs
+          path: |
+            target/installer/facet-setup-*.exe
+            target/installer/files/*
+            target/debug/xtask.exe
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 1
+          retention-days: 1
+
+  faults:
+    name: Installer faults (${{ matrix.group }})
+    needs: fault-build
+    runs-on: windows-latest
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [locks, repairs]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: update-test-inputs
+          path: target
+
+      - name: Prepare the compiler for termination checkpoints
+        if: matrix.group == 'repairs'
+        run: .\.github\scripts\update-inno.ps1
+
+      - name: Prepare an isolated volume for the disk space refusal
+        if: matrix.group == 'locks'
+        timeout-minutes: 2
+        run: |
+          $image = Join-Path $env:RUNNER_TEMP 'trial.vhd'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or (Test-Path 'V:\') -or (Test-Path $image)) {
+            throw 'Unsafe trial environment'
+          }
+          $plan = Join-Path $env:RUNNER_TEMP 'create.txt'
+          @(
+            "create vdisk file=`"$image`" maximum=512 type=expandable"
+            "select vdisk file=`"$image`""
+            'attach vdisk'
+            'create partition primary'
+            'format fs=ntfs quick label=FacetTrial'
+            'assign letter=V'
+          ) | Set-Content -LiteralPath $plan -Encoding ascii
+          diskpart.exe /s $plan
+          if ($LASTEXITCODE -or !(Test-Path 'V:\')) { throw 'Could not mount trial disk' }
+
+      - name: Test interruptions, retries and removal
+        timeout-minutes: 14
+        env:
+          FAULT_GROUP: ${{ matrix.group }}
+        run: |
+          $setups = @(Get-ChildItem 'target\installer\facet-setup-*.exe' -File)
+          if ($setups.Count -ne 1) { throw 'Expected one test candidate' }
+          .\.github\scripts\test-update.ps1 -FaultTrials -FaultGroup $env:FAULT_GROUP `
+            -NewSetup $setups[0].FullName -ExpectedFilesDir 'target\installer\files' `
+            -Xtask 'target\debug\xtask.exe' -WorkDir (Join-Path $env:RUNNER_TEMP 'faults')
+
+      - name: Detach the trial volume
+        if: always() && matrix.group == 'locks'
+        timeout-minutes: 2
+        run: |
+          $image = Join-Path $env:RUNNER_TEMP 'trial.vhd'
+          if (!(Test-Path -LiteralPath $image)) { return }
+          $plan = Join-Path $env:RUNNER_TEMP 'detach.txt'
+          @("select vdisk file=`"$image`"", 'detach vdisk') | Set-Content -LiteralPath $plan -Encoding ascii
+          diskpart.exe /s $plan
+          if ($LASTEXITCODE) { throw 'Could not detach trial disk' }
+
   # This is the release installer. Test the same file we keep for the maintainer.
   installer:
     name: installer
@@ -281,19 +407,8 @@ jobs:
         shell: pwsh
         timeout-minutes: 10
         run: |
-          $ProgressPreference = 'SilentlyContinue'
-          $url = 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe'
-          $expected = 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c'
-          $download = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
-          $inno = Join-Path $env:RUNNER_TEMP 'inno'
-          Invoke-WebRequest -Uri $url -OutFile $download -TimeoutSec 120
-          if ((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ne $expected) {
-            throw 'Inno Setup 6.7.4 download failed SHA-256 verification'
-          }
-          $options = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', '/PORTABLE=1', "/DIR=`"$inno`""
-          $install = Start-Process -FilePath $download -ArgumentList $options -WindowStyle Hidden -Wait -PassThru
-          if ($install.ExitCode -ne 0) { throw "Inno Setup failed ($($install.ExitCode))" }
-          .\installer\build.ps1 -SkipCheck -CiStage Package -Iscc (Join-Path $inno 'ISCC.exe')
+          .\.github\scripts\update-inno.ps1
+          .\installer\build.ps1 -SkipCheck -CiStage Package -Iscc (Join-Path $env:RUNNER_TEMP 'inno\ISCC.exe')
 
       # The runner's account has no lower level (User Account Control is off there), so Setup
       # starts Core and the uninstaller cleans up, as on a PC where neither was started with
@@ -445,8 +560,11 @@ jobs:
   # Only the name and digest cross into the job with write access. No checkout or executable.
   attest:
     name: Attest the tested installer
-    needs: [fmt, clippy, test, installer]
+    needs: [paths, fmt, clippy, test, installer, faults]
     if: >-
+      !cancelled() && needs.paths.result == 'success' && needs.fmt.result == 'success' &&
+      needs.clippy.result == 'success' && needs.test.result == 'success' && needs.installer.result == 'success' &&
+      (needs.faults.result == 'success' || (needs.paths.outputs.faults == 'false' && needs.faults.result == 'skipped')) &&
       github.repository == 'candygoogy/facet' && github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
