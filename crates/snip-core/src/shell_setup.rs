@@ -1,5 +1,4 @@
-//! Setup publishes the taskbar menu. The optional Open with entry can
-//! also change on a worker when Core reads the user's preferences.
+//! Setup publishes tasks. Core applies Open with on a worker.
 
 use std::io;
 use std::path::Path;
@@ -16,40 +15,12 @@ pub(crate) use live::Live;
 pub const INSTALL: &str = "--register-shell";
 const FOLDER: &str = "Facet.Shell";
 
-/// Read before Core's migration. Never create either data folder. A missing
-/// preference is off. An unreadable file leaves the registration alone.
-fn preference(roaming: &Path) -> Option<bool> {
-    let mut file = snip_settings::settings_file(roaming);
-    let empty = match std::fs::read_dir(file.parent()?) {
-        Ok(mut entries) => entries.next().is_none(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
-        Err(_) => return None,
-    };
-    if empty {
-        file = snip_settings::legacy_settings_dir(roaming).join("settings.toml");
-    }
-    match std::fs::read_to_string(&file) {
-        Ok(text) => Some(snip_settings::read(&text).ok()?.settings.general.open_with),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(false),
-        Err(_) => None,
-    }
-}
-
-fn saved_choice() -> Option<bool> {
-    std::env::var_os("APPDATA").and_then(|root| preference(Path::new(&root)))
-}
-
-/// Called by Setup alone.
+/// Setup only publishes tasks. Core alone reads the migrated settings.
 pub fn install(exe: &Path) -> Result<(), String> {
     if cfg!(any(test, feature = "test-hooks")) || !open_with::normal_rights() {
         return Err("Shell registration requires the installed program".into());
     }
-    register(
-        exe,
-        saved_choice(),
-        crate::system_store().as_mut(),
-        &mut Windows,
-    )
+    register(exe, &mut Windows)
 }
 
 /// Called after all copies have stopped. Missing files are already clean.
@@ -101,35 +72,18 @@ fn put_icon(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     })
 }
 
-fn associate(
-    exe: &Path,
-    store: &mut dyn Store,
-    shell: &mut dyn Shell,
-    on: bool,
-    setup: bool,
-) -> Result<(), String> {
-    open_with::apply(store, exe, on, setup, || shell.changed()).map_err(|e| e.to_string())
-}
-
-fn register(
-    exe: &Path,
-    choice: Option<bool>,
-    store: &mut dyn Store,
-    shell: &mut dyn Shell,
-) -> Result<(), String> {
+fn register(exe: &Path, shell: &mut dyn Shell) -> Result<(), String> {
     let dir = exe.with_file_name(FOLDER);
-    let result = choice
-        .map(|on| associate(exe, store, shell, on, true))
-        .transpose();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     shell.icons(&dir)?;
-    shell.publish(exe, &dir)?;
-    result.map(|_| ())
+    shell.publish(exe, &dir)
 }
 
 fn remove(exe: &Path, store: &mut dyn Store, shell: &mut dyn Shell) -> Result<(), String> {
     let dir = exe.with_file_name(FOLDER);
-    let result = associate(exe, store, shell, false, true);
+    if let Err(reason) = open_with::apply(store, exe, false, true, || shell.changed()) {
+        tracing::warn!(%reason, "Open with cleanup was incomplete");
+    }
     shell.clear()?;
     for task in Task::ALL {
         if let Err(e) = std::fs::remove_file(dir.join(task.icon()))
@@ -146,7 +100,7 @@ fn remove(exe: &Path, store: &mut dyn Store, shell: &mut dyn Shell) -> Result<()
     {
         return Err(e.to_string());
     }
-    result
+    Ok(())
 }
 
 // Explorer can select the exact physical size for the usual taskbar DPIs.

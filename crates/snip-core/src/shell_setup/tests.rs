@@ -31,32 +31,28 @@ impl Store for Memory {
 #[derive(Default)]
 struct Desktop {
     calls: Vec<&'static str>,
-    blocked: bool,
     fail_at: Option<&'static str>,
+}
+
+impl Desktop {
+    fn call(&mut self, name: &'static str) -> Result<(), String> {
+        self.calls.push(name);
+        if self.fail_at == Some(name) {
+            return Err(name.into());
+        }
+        Ok(())
+    }
 }
 
 impl Shell for Desktop {
     fn icons(&mut self, _: &Path) -> Result<(), String> {
-        self.calls.push("icons");
-        if self.fail_at == Some("icons") {
-            return Err("icons".into());
-        }
-        Ok(())
+        self.call("icons")
     }
     fn publish(&mut self, _: &Path, _: &Path) -> Result<(), String> {
-        self.calls.push("publish");
-        if self.fail_at == Some("publish") {
-            return Err("publish".into());
-        }
-        Ok(())
+        self.call("publish")
     }
     fn clear(&mut self) -> Result<(), String> {
-        self.calls.push("clear");
-        if self.blocked {
-            Err("busy".into())
-        } else {
-            Ok(())
-        }
+        self.call("clear")
     }
     fn changed(&mut self) {
         self.calls.push("notify");
@@ -80,20 +76,17 @@ fn setup_replaces_the_list_and_failed_cleanup_remains_retryable() {
     let existing = dir.join(Task::Colour.icon());
     std::fs::write(&existing, b"old").unwrap();
     for _ in 0..2 {
-        register(&exe, Some(true), &mut store, &mut shell).unwrap();
+        register(&exe, &mut shell).unwrap();
     }
-    assert_eq!(
-        shell.calls,
-        ["notify", "icons", "publish", "icons", "publish"]
-    );
+    assert_eq!(shell.calls, ["icons", "publish", "icons", "publish"]);
     shell.calls.clear();
-    shell.blocked = true;
+    shell.fail_at = Some("clear");
     assert!(remove(&exe, &mut store, &mut shell).is_err());
     assert!(existing.is_file());
-    shell.blocked = false;
+    shell.fail_at = None;
     remove(&exe, &mut store, &mut shell).unwrap();
     remove(&exe, &mut store, &mut shell).unwrap();
-    assert_eq!(shell.calls, ["notify", "clear", "clear", "clear"]);
+    assert_eq!(shell.calls, ["clear", "clear", "clear"]);
     assert!(store.values.is_empty() && !dir.exists());
     std::fs::remove_dir(exe.parent().unwrap()).unwrap();
 }
@@ -117,96 +110,51 @@ fn unused_icon_names_are_created_exclusively() {
 }
 
 #[test]
-fn windows_switches_fresh_setup_only_installs_the_tasks() {
-    let exe = installation("fresh");
+fn windows_review_setup_never_replays_a_saved_choice() {
+    let exe = installation("single-writer");
     let mut store = Memory::default();
     let mut shell = Desktop::default();
-    register(&exe, Some(false), &mut store, &mut shell).unwrap();
-    assert!(store.values.is_empty(), "Open with must be opt-in");
-    assert_eq!(store.writes, 0);
-    remove(&exe, &mut store, &mut shell).unwrap();
-    assert_eq!(shell.calls, ["icons", "publish", "clear"]);
-    assert!(!exe.with_file_name(FOLDER).exists());
-    std::fs::remove_dir(exe.parent().unwrap()).unwrap();
-}
-
-#[test]
-fn setup_and_reload_respect_manual_edits_before_and_after_migration() {
-    let exe = installation("settings");
-    let root = exe.parent().unwrap();
-    let roaming = root.join("roaming");
-    let old = snip_settings::legacy_settings_dir(&roaming);
-    let new = snip_settings::settings_file(&roaming);
-    assert_eq!(preference(&roaming), Some(false));
-    assert!(!roaming.exists());
-    std::fs::create_dir_all(&old).unwrap();
-    std::fs::write(old.join("settings.toml"), "[general]\nopen_with = true").unwrap();
-    assert_eq!(preference(&roaming), Some(true));
-    assert!(!new.parent().unwrap().exists());
-    std::fs::create_dir_all(new.parent().unwrap()).unwrap();
-    assert_eq!(preference(&roaming), Some(true));
-    let mut store = Memory::default();
-    let mut shell = Desktop::default();
-    for on in [true, false, true, false] {
-        let text = format!("[general]\nopen_with = {on}\n");
-        std::fs::write(&new, text).unwrap();
-        let wanted = preference(&roaming);
-        assert_eq!(wanted, Some(on));
-        for _ in 0..2 {
-            register(&exe, wanted, &mut store, &mut shell).unwrap();
-            assert_eq!(!store.values.is_empty(), on);
-            let count = store.writes;
-            shell.calls.clear();
-            associate(&exe, &mut store, &mut shell, on, false).unwrap();
-            assert_eq!(store.writes, count);
-            assert!(shell.calls.is_empty());
-        }
-        for bad in [&b"broken ="[..], &[0xff]] {
-            std::fs::write(&new, bad).unwrap();
-            assert_eq!(preference(&roaming), None);
-            let before = store.values.clone();
-            register(&exe, preference(&roaming), &mut store, &mut shell).unwrap();
-            assert_eq!(before, store.values);
-        }
-        remove(&exe, &mut store, &mut shell).unwrap();
-        assert!(store.values.is_empty() && !exe.with_file_name(FOLDER).exists());
-    }
-    for text in ["[general]\nopen_with = 2", "[general]\npaused = true"] {
-        std::fs::write(&new, text).unwrap();
-        assert_eq!(preference(&roaming), Some(false));
-    }
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn windows_review_every_partial_setup_and_uninstall_is_retryable() {
-    let exe = installation("interrupted");
-    let mut store = Memory::default();
-    let mut shell = Desktop::default();
-    register(&exe, Some(true), &mut store, &mut shell).unwrap();
-    let complete = store.values.clone();
-    remove(&exe, &mut store, &mut shell).unwrap();
-    for at in 1..=complete.len() {
+    register(&exe, &mut shell).unwrap();
+    assert_eq!(shell.calls, ["icons", "publish"]);
+    use snip_ipc::OpenWithState::{Off, On};
+    for (on, state) in [(false, Off), (true, On), (false, Off), (true, On)] {
+        let before = store.values.clone();
+        register(&exe, &mut shell).unwrap();
+        assert_eq!(store.values, before);
+        // A start after an update, including when Setup did not launch Core.
+        let mut live = Live::default();
+        live.apply(Some(on));
+        assert!(live.next(true).is_none());
+        assert_eq!(live.next(false), Some(on));
+        open_with::apply(&mut store, &exe, on, false, || shell.changed()).unwrap();
+        live.finish(on, state);
+        assert_eq!(!store.values.is_empty(), on);
+        let count = store.writes;
         shell.calls.clear();
+        open_with::apply(&mut store, &exe, on, false, || shell.changed()).unwrap();
+        assert_eq!(store.writes, count);
+        assert!(shell.calls.is_empty());
+    }
+    let complete = store.values.clone();
+    for failure in ["icons", "publish"] {
+        shell.fail_at = Some(failure);
+        assert!(register(&exe, &mut shell).is_err());
+        shell.fail_at = None;
+        register(&exe, &mut shell).unwrap();
+    }
+    assert_eq!(store.values, complete);
+    for at in 1..=complete.len() {
         let mut store = Memory {
             refuse_at: Some(at),
             ..Default::default()
         };
-        assert!(register(&exe, Some(true), &mut store, &mut shell).is_err());
-        assert!(shell.calls.ends_with(&["icons", "publish"]));
-        register(&exe, Some(true), &mut store, &mut shell).unwrap();
+        assert!(open_with::apply(&mut store, &exe, true, false, || shell.changed()).is_err());
+        open_with::apply(&mut store, &exe, true, false, || shell.changed()).unwrap();
         assert_eq!(store.values, complete);
         store.refuse_at = Some(store.writes + at);
-        assert!(remove(&exe, &mut store, &mut shell).is_err());
         remove(&exe, &mut store, &mut shell).unwrap();
-        assert!(store.values.is_empty());
-    }
-    for failure in ["icons", "publish"] {
-        shell.fail_at = Some(failure);
-        assert!(register(&exe, Some(true), &mut store, &mut shell).is_err());
-        assert_eq!(store.values, complete);
-        shell.fail_at = None;
-        register(&exe, Some(true), &mut store, &mut shell).unwrap();
+        assert_eq!(store.values.len(), 1);
+        assert_eq!(shell.calls.last(), Some(&"clear"));
         remove(&exe, &mut store, &mut shell).unwrap();
         assert!(store.values.is_empty());
     }

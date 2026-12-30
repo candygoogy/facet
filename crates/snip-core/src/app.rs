@@ -4418,10 +4418,9 @@ impl App {
     pub fn run(&mut self) {
         // Run after the launch command. No registry access on the capture thread.
         if !cfg!(any(test, feature = "test-hooks")) {
-            self.open_with.notify = Some(self.handle());
             self.handle().post(|app| {
                 if !app.settings_unreadable {
-                    app.open_with.apply(app.settings.general.open_with);
+                    app.open_with.apply(Some(app.settings.general.open_with));
                 }
             });
         }
@@ -5120,6 +5119,11 @@ impl App {
             && let Some(settings) = self.deferred.take()
         {
             self.apply(settings);
+        }
+        if self.open_with.queued
+            && let Some(on) = self.open_with.next(self.capture_in_progress())
+        {
+            self.open_with.start(on, self.handle());
         }
         self.sync_key_routing();
         self.sync_display_hold();
@@ -10228,7 +10232,7 @@ impl App {
                 self.apply_reading(SettingsRead::default(), Arc::default());
             }
             SettingsFound::Missing => {
-                self.open_with.apply(false);
+                self.open_with.apply(Some(false));
                 self.settings.general.open_with = false;
                 if let Some(waiting) = self.deferred.as_mut() {
                     waiting.general.open_with = false;
@@ -10258,6 +10262,7 @@ impl App {
     /// is read once more a second after the last such read, and the user hears of it only
     /// if it still cannot be ([`App::tell_unreadable`]). Nothing more once they were told.
     fn settings_failed(&mut self) {
+        self.open_with.apply(None);
         if self.unreadable_told {
             return;
         }
@@ -10333,7 +10338,8 @@ impl App {
     /// read at the start also brings what waited for it ([`App::apply_now`]).
     fn apply_reading(&mut self, reading: SettingsRead, text: Arc<str>) {
         self.tell_wrong(&reading.wrong);
-        self.open_with.apply(reading.settings.general.open_with);
+        self.open_with
+            .apply(Some(reading.settings.general.open_with));
         self.keep_reading(reading, text);
     }
 
@@ -10422,7 +10428,8 @@ impl App {
         }
     }
 
-    pub(crate) fn open_with_failed(&mut self) {
+    pub(crate) fn open_with_finished(&mut self, on: bool, state: snip_ipc::OpenWithState) {
+        self.open_with.finish(on, state);
         if self.open_with.status(false) == snip_ipc::OpenWithState::Failed
             && !self.capture_in_progress()
         {
