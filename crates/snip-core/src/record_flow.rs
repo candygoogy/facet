@@ -288,7 +288,7 @@ pub(crate) struct Recorder {
     helper_folders: Vec<String>,
     sink: Arc<dyn Fn(VideoEvent) + Send + Sync>,
     child: Option<VideoChild>,
-    /// The number of the last child started (a late exit of an earlier one is ignored).
+    /// The last launch. A helper it forwarded to answers that same launch's requests.
     serial: u64,
     phase: Phase,
     /// The zone of the recording under way or last made, in virtual-desktop pixels.
@@ -497,14 +497,14 @@ impl Recorder {
     /// current child.
     fn launch(&mut self, command: &[&str]) -> Result<(), snip_win::WinError> {
         let child = (self.launcher)(&self.helper_args(command))?;
-        self.watch_new_child(child);
+        self.serial += 1;
+        self.watch_child(child);
         Ok(())
     }
 
-    /// Give a launched or adopted child its own number. A helper started ahead
-    /// already has one when `on_launched` runs.
-    fn watch_new_child(&mut self, mut child: VideoChild) {
-        self.serial += 1;
+    /// A launch takes a number once, even if its process forwards and exits.
+    /// The helper we then adopt may still owe us the answer to Start.
+    fn watch_child(&mut self, mut child: VideoChild) {
         let (sink, serial) = (Arc::clone(&self.sink), self.serial);
         child.watch(move |code| {
             sink(VideoEvent::Exited {
@@ -662,10 +662,8 @@ impl Recorder {
         let launch_ms = asked.as_ref().map(|p| p.since.elapsed().as_millis() as u64);
         let taken = asked.is_some_and(|p| p.wake.is_none());
         match result {
-            Ok(mut c) => {
-                let sink = Arc::clone(&self.sink);
-                c.watch(move |code| sink(VideoEvent::Exited { child, code }));
-                self.child = Some(c);
+            Ok(c) => {
+                self.watch_child(c);
                 if !taken {
                     self.ahead = Some(Instant::now());
                 }
@@ -1142,12 +1140,10 @@ impl Recorder {
         if start.is_some_and(|job| job != self.recording_number) {
             return Vec::new();
         }
-        // The answer is judged first, against the child it was sent to: adopting raises the
-        // serial, and a refused Start judged after it would leave Core "starting".
-        let current = child == self.serial;
+        // Judging a failed Start may have launched a replacement.
         let mut endings = self.judge_reply(child, start.is_some(), clip, reply);
         if let Some(pid) = server
-            && current
+            && child == self.serial
         {
             self.server = Some(pid);
             // A helper Core did not start answered (the one a forwarding launch handed its
@@ -1283,7 +1279,7 @@ impl Recorder {
                 _ => Vec::new(),
             };
         };
-        self.watch_new_child(child);
+        self.watch_child(child);
         info!(pid, "record: watching the helper that was already running");
         Vec::new()
     }
@@ -1962,6 +1958,59 @@ pub(crate) mod tests {
             }]
         );
         assert!(!r.active());
+    }
+
+    #[test]
+    fn a_selection_reply_does_not_orphan_start_when_the_launch_forwards() {
+        for hint_first in [true, false] {
+            for answer in [
+                Ok(VideoReply::Refused {
+                    reason: ALREADY_RUNNING.into(),
+                }),
+                Err(IpcError::Timeout),
+                Ok(VideoReply::State {
+                    state: RecState::Countdown { seconds_left: 3 },
+                }),
+            ] {
+                let mut r = quiet_recorder();
+                let (_live, exit) = mpsc::channel();
+                r.child = Some(VideoChild::simulated(exit));
+                r.adopt_wanted = false;
+                r.serial = 1;
+                r.phase = Phase::Starting;
+                // Expect and Start went out together. Expect identifies the helper
+                // already running, here the test process, before Start answers.
+                let pid = Some(std::process::id());
+                let hint = |r: &mut Recorder| {
+                    assert!(
+                        r.on_reply(1, None, false, Ok(VideoReply::Ok), pid)
+                            .is_empty()
+                    );
+                };
+                if hint_first {
+                    hint(&mut r);
+                }
+                assert!(r.on_exit(1, u32::from(HELPER_FORWARDED_EXIT)).is_empty());
+                if !hint_first {
+                    hint(&mut r);
+                }
+                assert!(r.child.is_some());
+                let accepted = matches!(answer, Ok(VideoReply::State { .. }));
+                let shown = r.on_reply(1, Some(r.recording_number), false, answer, pid);
+                if accepted {
+                    assert!(shown.is_empty() && r.counting_down());
+                } else {
+                    assert_eq!(
+                        shown,
+                        [Ending::Message {
+                            title: STOPPED_TITLE,
+                            line: FAILED,
+                        }]
+                    );
+                    assert!(!r.active());
+                }
+            }
+        }
     }
 
     /// On Windows without its media features, facet-video.exe cannot load
