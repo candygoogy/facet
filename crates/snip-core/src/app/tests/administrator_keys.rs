@@ -94,6 +94,7 @@ fn quit_releases_the_keys_before_any_finish_wait_and_cancel_keeps_them() {
     app.unsaved_round = Some(UnsavedRound {
         quit: true,
         asked: Vec::new(),
+        save_deadline: None,
     });
     crate::editor_window::KEPT.set(crate::editor_window::Kept {
         cancelled: true,
