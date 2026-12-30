@@ -96,10 +96,13 @@ const DIALOG_PARAGRAPH: u16 = 53_026;
 /// and its inline link. See [`is_inline_picture`].
 const INLINE_PICTURE: u16 = 51_006;
 
+/// A field whose control is too narrow to supply a level of its own.
+const COMPACT_FIELD: u16 = 54_026;
+
 /// True for UI Automation's Group (`UIA_GroupControlTypeId`) and the web Groups
-/// [`LAYOUT_GROUP`] and [`ITEM_GROUP`].
+/// [`LAYOUT_GROUP`], [`ITEM_GROUP`] and compact input rows.
 pub fn is_group(control: u16) -> bool {
-    matches!(control, 50_026 | LAYOUT_GROUP | ITEM_GROUP)
+    matches!(control, 50_026 | LAYOUT_GROUP | ITEM_GROUP | COMPACT_FIELD)
 }
 
 /// True when `r` is large enough for a worker to offer: at least [`MIN_ZONE_SIDE_PX`] px on
@@ -780,6 +783,15 @@ pub struct Zone {
 }
 
 impl Zone {
+    /// Keep a labelled input's wrapper for a direct hit, outside ordinary
+    /// placement. Its padding must not steal a bridge to another input.
+    pub fn as_field_row(self) -> Self {
+        Self {
+            control: COMPACT_FIELD,
+            ..self
+        }
+    }
+
     /// Progress bars, scroll bars, text labels, thumbs, separators, inline
     /// pictures and covered parts can be stepped to but never light first.
     pub fn wheel_only(&self) -> bool {
@@ -968,6 +980,8 @@ struct PageHits {
     /// A padded tile and its inline link. Their shared bounds determine
     /// the thumbnail, without adding a hit target over adjacent controls.
     thumbnails: Vec<(Rect, Rect)>,
+    /// Compact rows of a label and an input narrower than the level floor.
+    fields: Vec<Rect>,
 }
 
 impl PageHits {
@@ -999,7 +1013,41 @@ impl PageHits {
         if !rect.contains(at) {
             return;
         }
-        let index = chain.len() - usize::from(link.is_some());
+        Self::insert_level(chain, tile, link.is_some(), rect, INLINE_PICTURE);
+    }
+
+    /// The pointer and the original walk must agree on the row. This
+    /// leaves an edit reached just across a gap on its original branch.
+    fn add_field(&self, p: Point, at: Point, chain: &mut Vec<Zone>, near: u32) {
+        let (form, label) = match chain.as_slice() {
+            [.., form, label] if label.kind == ZoneKind::Part && label.control == 50_020 => {
+                (*form, Some(label.rect))
+            }
+            [.., form] => (*form, None),
+            [] => return,
+        };
+        if form.kind != ZoneKind::Part || !matches!(form.control, 50_026 | LAYOUT_GROUP | 50_030) {
+            return;
+        }
+        if let Some(&rect) = self.fields.iter().find(|r| {
+            r.contains(p)
+                && r.contains(at)
+                && holds(&form.rect, r)
+                && !near_within(near, &form.rect, r)
+                && label.is_none_or(|l| holds(r, &l) && !near_within(near, r, &l))
+        }) {
+            Self::insert_level(chain, form, label.is_some(), rect, COMPACT_FIELD);
+        }
+    }
+
+    fn insert_level(
+        chain: &mut Vec<Zone>,
+        parent: Zone,
+        has_child: bool,
+        rect: Rect,
+        control: u16,
+    ) {
+        let index = chain.len() - usize::from(has_child);
         if let Some(child) = chain.get_mut(index) {
             child.depth = child.depth.saturating_add(1);
         }
@@ -1007,9 +1055,9 @@ impl PageHits {
             index,
             Zone {
                 rect,
-                depth: tile.depth.saturating_add(1),
-                control: INLINE_PICTURE,
-                ..tile
+                depth: parent.depth.saturating_add(1),
+                control,
+                ..parent
             },
         );
     }
@@ -1172,10 +1220,17 @@ impl ZoneTree {
         let mut input: Vec<(usize, Zone)> = Vec::with_capacity(inner.size_hint().0.min(4096));
         let mut has_dialog = false;
         let mut thumbnails = Vec::new();
+        let mut fields = Vec::new();
         for mut z in inner {
             let Some(rect) = z.rect.intersect(&window).filter(|r| scale.large_enough(r)) else {
                 continue;
             };
+            if z.control == COMPACT_FIELD {
+                if z.kind == ZoneKind::Part {
+                    fields.push(rect);
+                }
+                continue;
+            }
             z.rect = rect;
             has_dialog |= z.control == 50_032;
             if z.control == INLINE_PICTURE {
@@ -1205,10 +1260,11 @@ impl ZoneTree {
             Vec::new()
         };
         let mut tree = ZoneTree::placed(root, input, scale);
-        if !dialogs.is_empty() || !thumbnails.is_empty() {
+        if !dialogs.is_empty() || !thumbnails.is_empty() || !fields.is_empty() {
             let page = tree.page.get_or_insert_default();
             page.dialogs = dialogs;
             page.thumbnails = thumbnails;
+            page.fields = fields;
         }
         tree
     }
@@ -1561,7 +1617,8 @@ impl ZoneTree {
     /// to the sliver beside the neighbour.
     ///
     /// Where a tile and its inline link frame a thumbnail, the wheel also
-    /// reaches the visible picture. That level never takes part in the walk.
+    /// reaches the visible picture. Inside a form a narrow input can supply
+    /// its own labelled row. Neither level takes part in the walk.
     ///
     /// Returns the point the walk ended at: `p`, or the pixel of the last child it stepped
     /// into from outside. Every zone of `out` holds `p` or that point.
@@ -1614,6 +1671,9 @@ impl ZoneTree {
         }
         if !page.thumbnails.is_empty() {
             page.add_thumbnail(at, out);
+        }
+        if !page.fields.is_empty() {
+            page.add_field(p, at, out, self.near_px);
         }
         at
     }
@@ -1942,22 +2002,32 @@ impl ZoneLevel {
         self.gap = None;
         let mut w = 0usize;
         for i in 0..chain.len() {
-            let z = chain[i];
+            let mut z = chain[i];
             if w > 0 && z.kind != ZoneKind::Window && !scale.large_enough(&z.rect) {
                 continue;
             }
-            // A clipped thumbnail may be indistinguishable from the
-            // original link. Keep the link's hit area and control type.
-            if z.control == INLINE_PICTURE
-                && let Some(link) = chain.get(i + 1)
-                && scale.near(&z.rect, &link.rect)
-            {
-                if let Some(depth) = selected.as_deref_mut()
-                    && *depth == z.depth
-                {
-                    *depth = link.depth;
+            // A cover can leave crossing pieces or just the link or
+            // label. Extra page levels must still fit the original walk.
+            if w > 0 && matches!(z.control, INLINE_PICTURE | COMPACT_FIELD) {
+                if !holds(&chain[w - 1].rect, &z.rect) {
+                    continue;
                 }
-                continue;
+                if let Some(child) = chain.get(i + 1) {
+                    if !holds(&z.rect, &child.rect) {
+                        continue;
+                    }
+                    if scale.near(&z.rect, &child.rect) {
+                        if let Some(depth) = selected.as_deref_mut()
+                            && *depth == z.depth
+                        {
+                            *depth = child.depth;
+                        }
+                        continue;
+                    }
+                }
+                if z.control == COMPACT_FIELD {
+                    z.control = LAYOUT_GROUP;
+                }
             }
             if w > 0 && scale.near(&chain[w - 1].rect, &z.rect) {
                 if let Some(depth) = selected.as_deref_mut()
