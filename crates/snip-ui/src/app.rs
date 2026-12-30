@@ -224,6 +224,8 @@ pub fn run(ask: Ask, ahead: ReadAhead, guard: &InstanceGuard) {
     let linger = linger_from_env();
     measure::stamp("app_start");
     let app = gpui_platform::application();
+    #[cfg(feature = "test-hooks")]
+    measure::stamp("platform_ready");
     // A warm start (the tray menu opened) makes the GPU's device now, so the click that
     // follows within WARM_LINGER opens its window without making one; it is let go once a
     // window has opened and closed, at `cool`, or the program ends with the count.
@@ -841,7 +843,14 @@ fn open_window(
             Some(WindowRead::Ready(read)) => read,
             // The background task only reads the file. It never needs
             // this thread, even if the file is still being parsed.
-            Some(WindowRead::Reading(read)) => cx.foreground_executor().block_on(read),
+            Some(WindowRead::Reading(read)) => {
+                #[cfg(feature = "test-hooks")]
+                measure::stamp("settings_needed");
+                let settings = cx.foreground_executor().block_on(read);
+                #[cfg(feature = "test-hooks")]
+                measure::stamp("settings_joined");
+                settings
+            }
             None => return SettingsStore::load_with(tell),
         };
         SettingsStore::from_read_with(ahead, tell)
