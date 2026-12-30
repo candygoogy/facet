@@ -11,7 +11,8 @@
          switches from crates/snip-update/src/install.rs (`launch`).
       2. Update with Facet closed.
       3. Interrupted update with facet.exe held open by another process.
-      4. In the repair trials, administrator installs followed by non-admin removal.
+      4. In the repair trials, administrator installs followed by non-admin removal, updates of
+         a copy outside the usual folder, and installer/test_markers.py.
 
     When running under an elevated UAC-off account (such as GitHub Actions' runneradmin),
     normally spawns Setup, Facet and the uninstaller under a standard-user restricted token
@@ -1157,6 +1158,32 @@ function Invoke-ManualWindow {
     Reset-UserState
 }
 
+function Invoke-CustomFolder {
+    # Installed once with /DIR. No later Setup gets that switch.
+    $case = 'custom-folder'
+    $usual = $AppDir
+    $AppDir = Join-Path $env:LOCALAPPDATA 'Programs\Facet elsewhere'
+    $script:LastAppDir = $AppDir
+    Write-Host "== $case from 0.9.0"
+    Reset-UserState
+    Assert-Removed "$case-before"
+    Write-TestSettings
+    Invoke-Program -File $oldInstallers['0.9.0'] -Arguments ($script:FreshInstallSwitches + @("/DIR=$AppDir"))
+    $running = @(Wait-Applied)
+    if ($running.Count -ne 1 -or (Get-InstalledDisplayVersion) -ne '0.9.0') { throw "[$case] bad starting install" }
+    # The in-app update, then a Setup opened by hand.
+    foreach ($switches in $script:UpdaterSetupSwitches, $script:ManualSetupSwitches) {
+        Clear-PreviousRun
+        Invoke-Program -File $NewSetup -Arguments $switches
+        if (Test-Path -LiteralPath $usual) { throw "[$case] Setup made a second copy in $usual" }
+        Assert-NewVersionRunningAndClean -Context $case -ExpectedVersion $NewVersion -ExpectedHashes $expectedHashes -PreviousPid $running[0].Id
+        $running = @(Get-CoreProcesses)
+    }
+    Invoke-UninstallAndVerify -Context $case -Registered
+    if (Test-Path -LiteralPath $AppDir) { throw "[$case] install folder survived uninstall" }
+    Reset-UserState
+}
+
 function Invoke-LegacyLock {
     $case = 'locked-legacy-license'
     $script:LastAppDir = $AppDir
@@ -1276,6 +1303,10 @@ if ($FaultTrials) {
         $script:LastAppDir = $AppDir
     }
     if ($FaultGroup -in 'all', 'repairs') {
+        # The installer's own file code on text markers, with the same compiler. Installs nothing.
+        $env:FACET_ISCC = Join-Path $env:RUNNER_TEMP 'inno\ISCC.exe'
+        python -I -B (Join-Path $PSScriptRoot '..\..\installer\test_markers.py') -v
+        if ($LASTEXITCODE) { throw 'Installer marker tests failed' }
         $interrupt = New-InterruptedSetup
         Invoke-UpdateFault -Case kill-stage -Candidate $interrupt
         Invoke-UpdateFault -Case kill-swap -Candidate $interrupt
@@ -1288,6 +1319,8 @@ if ($FaultTrials) {
         Invoke-UpdateFault -Case uninstall-interrupted -From $NewVersion -Candidate $interrupt
         Invoke-AdminInstall -Upgrade
         Invoke-AdminInstall
+        Invoke-CustomFolder
+        $script:LastAppDir = $AppDir
     }
     if ($FaultGroup -ne 'all') {
         if ((Get-FileHash -LiteralPath $NewSetup -Algorithm SHA256).Hash -ne $newSetupHash) {
