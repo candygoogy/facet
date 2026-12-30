@@ -573,7 +573,9 @@ impl SpotlightLayer {
         }
         let cell = RectF::from(bounds);
         p.clip(map(cell), |p| {
-            p.opacity_within(map(cell), 1., |p| draw(p, cell))
+            // The aliased clip assigns each pixel to one band or this layer.
+            // Fractional layer bounds would attenuate its last row or column.
+            p.opacity_within(map(cell).whole_pixels().into(), 1., |p| draw(p, cell))
         });
     }
 
@@ -1005,6 +1007,83 @@ mod tests {
                 target.read_back().unwrap().pixel(40, 40),
                 Some([grey, grey, grey, 255])
             );
+        }
+    }
+
+    #[test]
+    fn preview_covers_fractional_band_and_tile_edges_once() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let crop = Rect {
+            right: 1153,
+            bottom: 1117,
+            ..Rect::default()
+        };
+        let canvas = Rect {
+            right: 240,
+            bottom: 175,
+            ..Rect::default()
+        };
+        let mut target = r.offscreen(canvas.size()).unwrap();
+        let doc = Document::new(crop.size());
+        let mut src = Bitmap::new(crop.size());
+        // The lights straddle the join of four tiles. The row and column
+        // through that join cross the layer bounds but miss both lights.
+        let a = Rect {
+            left: 943,
+            top: 968,
+            right: 981,
+            bottom: 999,
+        };
+        let lights = [(a.into(), 1.), (a.translate(87, 58).into(), 0.5)];
+        for (blur, alpha) in [(20, 255), (0, 128)] {
+            src.bgra.as_chunks_mut::<4>().0.fill([125, 75, 50, alpha]);
+            let image = r.image(&src).unwrap();
+            let mut layer = SpotlightLayer::default();
+            for zoom in [0.84, 0.33, 0.5, 1.25, 1.5, 2.37] {
+                let left = 112.35 - 1024. * zoom;
+                let top = 88.75 - 1024. * zoom;
+                let shown = RectF {
+                    left,
+                    top,
+                    right: left + crop.width() as f32 * zoom,
+                    bottom: top + crop.height() as f32 * zoom,
+                };
+                let mut p = target.begin().unwrap();
+                p.clear([0; 4]);
+                layer.prepare_preview(
+                    &mut p,
+                    &image,
+                    &doc,
+                    crop,
+                    (shown, canvas),
+                    60,
+                    blur,
+                    None,
+                    None,
+                );
+                p.clip_round_rect(shown, 12., |p| {
+                    layer.paint(p, &image, crop, shown, &lights, 1.);
+                });
+                p.finish().unwrap();
+                let result = target.read_back().unwrap();
+                let check = |x, y| {
+                    assert_eq!(
+                        result.pixel(x, y),
+                        Some([50, 30, 20, alpha]),
+                        "zoom={zoom} blur={blur} at {x},{y}"
+                    );
+                };
+                for x in 0..canvas.width() {
+                    if (x as f32 - 112.).abs() < 90. * zoom {
+                        check(x, 88);
+                    }
+                }
+                for y in 0..canvas.height() {
+                    if (y as f32 - 88.).abs() < 68. * zoom {
+                        check(112, y);
+                    }
+                }
+            }
         }
     }
 
