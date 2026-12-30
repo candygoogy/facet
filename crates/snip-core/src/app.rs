@@ -9546,7 +9546,10 @@ impl App {
         };
         let (_, source) = self.pin_saves.swap_remove(i);
         match outcome {
-            SaveOutcome::Saved(path) => self.resolve_capture(source.id, Instant::now(), Some(path)),
+            SaveOutcome::Saved(path) => {
+                info!("pin: saved");
+                self.resolve_capture(source.id, Instant::now(), Some(path));
+            }
             SaveOutcome::NeedsOtherFolder { .. } if source.saved.is_some() => {
                 self.show_toast(
                     source.warning_area.unwrap_or_default(),
