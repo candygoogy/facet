@@ -307,9 +307,8 @@ fn goes_on(
     (from, half): (f32, bool),
     misread: bool,
 ) -> Option<usize> {
-    let next = |a: usize, b: usize, from: f32| {
+    let next = |a: usize, b: usize, from: f32, (pa, ta): (RectF, f32)| {
         let (p, q) = (&rows[a].rect, &rows[b].rect);
-        let (pa, ta) = visual_span(rows, a);
         let tall = ta.max(rows[b].tall);
         let near = |x: f32, y: f32| (x - y).abs() < 2.0 * tall;
         let below = q.top > (p.top + p.bottom) / 2.0
@@ -320,11 +319,25 @@ fn goes_on(
         below && (near(p.left, q.left) || near(pa.left, q.left) || near(from, q.left) || centred)
     };
     let close = |a: usize, b: usize| (rows[a].rect.top - rows[b].rect.top).abs() <= reach;
+    // A neighbouring column can start a little higher. Prefer the
+    // address's own column and measure its width using only that column.
+    let direct = |a: usize, b, from| next(a, b, from, (rows[a].rect, rows[a].tall));
     let after = |a: usize, from: f32| {
         let mut below = (a + 1..rows.len()).take_while(|&b| close(a, b));
-        below.find(|&b| next(a, b, from))
+        below.find(|&b| direct(a, b, from))
     };
-    let to = after(at, from)?;
+    let to = after(at, from).or_else(|| {
+        // A larger label may have been read as a separate line on the left.
+        // Look for its left edge once, only if there is another line below.
+        let p = rows[at].rect;
+        let mut below = (at + 1..rows.len())
+            .take_while(|&b| close(at, b))
+            .filter(|&b| rows[b].rect.top > (p.top + p.bottom) / 2.0)
+            .peekable();
+        below.peek()?;
+        let span = visual_span(rows, at);
+        below.find(|&b| next(at, b, from, span))
+    })?;
     let words = rows[to].words;
     let (joined, _) = joined_words(words, false, misread);
     let first = &words[..=joined.iter().take_while(|j| **j).count()];
@@ -341,7 +354,7 @@ fn goes_on(
         return None;
     }
     let mut above = (0..at).rev().take_while(|&b| close(at, b));
-    let before = above.find(|&b| next(b, at, rows[b].rect.left));
+    let before = above.find(|&b| direct(b, at, rows[b].rect.left));
     let around = [before, Some(at), Some(to), after(to, rows[to].rect.left)];
     let rights = around.iter().flatten().map(|&i| rows[i].rect.right);
     let wide = union_all(first.iter().map(|w| &w.rect)).map_or(0.0, |b| b.right - b.left);
@@ -864,6 +877,48 @@ mod tests {
             assert_eq!(
                 crate::all_text(&r, &[over]),
                 "[REDACTED]\r\n[REDACTED]\r\n[REDACTED]\r\nDone"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wrapped_address_prefers_its_own_column() {
+        let mut r = paragraph(&[
+            (0.0, &[("Owner", 84.0)]),
+            (96.0, &[("https://example.test/download?", 200.0)]),
+            (0.0, &[("Alice", 50.0)]),
+            (96.0, &[("code=1234", 90.0)]),
+        ]);
+        for (i, line) in r.lines.iter_mut().enumerate() {
+            let rect = &mut line.words[0].rect;
+            rect.top = (i / 2) as f32 * 20.0;
+            rect.bottom = rect.top + 12.0;
+        }
+        for i in [1, 3] {
+            let over = r.lines[i].words[0].rect;
+            assert_eq!(
+                crate::all_text(&r, &[over]),
+                "Owner\r\n[REDACTED]\r\nAlice\r\n[REDACTED]"
+            );
+        }
+    }
+
+    #[test]
+    fn a_neighbouring_column_does_not_make_an_address_line_wider() {
+        let mut r = paragraph(&[
+            (0.0, &[("www.example.test/orders/", 210.0)]),
+            (0.0, &[("2026/december/482139/d", 205.0)]),
+            (0.0, &[("etails", 30.0)]),
+            (224.0, &[("Alice", 50.0)]),
+        ]);
+        let beside = &mut r.lines[3].words[0].rect;
+        beside.top = 8.0;
+        beside.bottom = 20.0;
+        for i in 0..3 {
+            let over = r.lines[i].words[0].rect;
+            assert_eq!(
+                crate::all_text(&r, &[over]),
+                "[REDACTED]\r\n[REDACTED]\r\n[REDACTED]\r\nAlice"
             );
         }
     }
