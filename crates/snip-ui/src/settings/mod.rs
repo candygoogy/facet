@@ -413,13 +413,7 @@ impl Model {
 
     fn queue(&mut self, change: Change, cx: &mut Context<Self>) {
         let online = self.store.get().general.online;
-        let before = self.settings().general.open_with;
         self.store.show(&change);
-        if self.settings().general.open_with != before {
-            self.refresh_open_with = true;
-            self.open_with_request += 1;
-            self.open_with = Some(snip_ipc::OpenWithState::Pending);
-        }
         let next = self.store.get().general.online;
         if next != online {
             updates::shared(cx).update(cx, |u, cx| {
@@ -520,6 +514,7 @@ impl Model {
         }
         let batch = self.writing.take();
         let read = std::mem::take(&mut self.read_during_write);
+        let before = self.store.saved().general.open_with;
         match result {
             Ok((settings, status)) => {
                 if settings.general.online == Online::Off {
@@ -530,6 +525,7 @@ impl Model {
                 let recheck = read && self.store.saved() != &settings;
                 self.store
                     .settle((!recheck).then_some(settings), &self.queued);
+                self.open_with_saved(before);
                 self.problem = None;
                 self.retry = None;
                 let request = self.next_status_request();
@@ -537,6 +533,7 @@ impl Model {
             }
             Err(e) => {
                 self.store.settle(None, &self.queued);
+                self.open_with_saved(before);
                 self.not_written(&e, batch);
                 self.ask_status(false, cx);
             }
@@ -607,12 +604,23 @@ impl Model {
         let before = self.store.get().clone();
         // The user can restore exactly the bytes from before this write.
         self.read_during_write |= self.writing.is_some();
+        let saved = self.store.saved().general.open_with;
         self.store.reload();
+        self.open_with_saved(saved);
         self.show_pending();
         if *self.store.get() != before {
             cx.notify();
         }
         self.follow_updates(cx);
+    }
+
+    // A queued click can be ahead of the file. Retry can write without a click.
+    fn open_with_saved(&mut self, before: bool) {
+        if self.store.saved().general.open_with != before {
+            self.refresh_open_with = true;
+            self.open_with_request += 1;
+            self.open_with = Some(snip_ipc::OpenWithState::Pending);
+        }
     }
 
     fn receive_status(
@@ -2436,6 +2444,17 @@ mod audio_tests {
         cx.simulate_event(KeyUpEvent { keystroke: space });
         draw(cx);
         assert!(!cx.read(|cx| model.read(cx).settings().general.open_with));
+
+        // Retry bypasses the switch click. The old Off reply has already arrived.
+        model.update(cx, |m, cx| {
+            let on = Change::Other(Arc::new(|s| s.general.open_with = true));
+            m.not_written(&unknown_folder(), Some(vec![on]));
+            m.open_with = Some(OpenWithState::Off);
+            m.retry_write(cx);
+        });
+        draw(cx);
+        assert!(cx.read(|cx| model.read(cx).store.saved().general.open_with));
+        assert_eq!(status(cx), Some(OpenWithState::On));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
