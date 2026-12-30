@@ -135,7 +135,14 @@ fn main() -> ExitCode {
             windows::Win32::System::Diagnostics::Debug::SEM_FAILCRITICALERRORS,
         );
     }
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let Ok(mut args) = std::env::args_os()
+        .skip(1)
+        .map(std::ffi::OsString::into_string)
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        message("Facet couldn’t read the file name. Rename the file and try again");
+        return ExitCode::FAILURE;
+    };
     if let Some(status) = snip_ocr::worker_main(&args) {
         return status;
     }
@@ -388,6 +395,13 @@ fn launch(
     }
 }
 
+fn shell_send_error(error: IpcError) -> &'static str {
+    match error {
+        IpcError::TooLarge => "The file path is too long. Try a shorter name or folder",
+        _ => "Facet is busy or closing. Try again in a moment",
+    }
+}
+
 /// Sends a later launch's `request` to the running Core over its pipe, and returns how the
 /// launch ends. `None` when no Core listens there that this launch trusts (none runs, or one
 /// is still starting): the launch then goes on as before, starting Core or handing it the
@@ -418,8 +432,8 @@ fn send_to_core(request: &snip_ipc::Request, command: &Command) -> Option<ExitCo
             });
             Some(ExitCode::FAILURE)
         }
-        Err(_) if matches!(command, Command::Shell(_)) => {
-            message("Facet is busy or closing. Try again in a moment");
+        Err(error) if matches!(command, Command::Shell(_)) => {
+            message(shell_send_error(error));
             Some(ExitCode::FAILURE)
         }
         Ok(Reply::OpenFailed { error }) => {
@@ -994,6 +1008,22 @@ mod tests {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
     use super::*;
+
+    #[test]
+    fn windows_review_oversize_unicode_file_has_a_path_error() {
+        let path = format!(
+            r"D:\{}pic.png",
+            format!("{}\\", "像".repeat(100)).repeat(230)
+        );
+        assert!(path.encode_utf16().count() < 32767);
+        let frame = snip_ipc::encode_request(&Request::Shell {
+            args: ["--open-with".into(), path],
+        });
+        let error = snip_ipc::read_frame(&mut frame.as_slice()).unwrap_err();
+        assert_eq!(error, IpcError::TooLarge);
+        assert!(shell_send_error(error).contains("shorter"));
+        assert!(shell_send_error(IpcError::Timeout).contains("busy"));
+    }
 
     #[test]
     fn ordinary_start_and_capture_never_prepare_the_shell() {
