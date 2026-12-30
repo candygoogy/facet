@@ -310,6 +310,8 @@ pub(crate) struct Recorder {
     mic_told: bool,
     /// Identifies each recording for its thumbnail and its Start reply.
     recording_number: u64,
+    /// The Discard reply can arrive after Core has stopped pumping events.
+    discard: Arc<AtomicBool>,
     /// The thumbnail file the recording under way was asked for: a report naming any other
     /// file is not read.
     thumbnail: Option<PathBuf>,
@@ -401,6 +403,7 @@ impl Recorder {
             area: None,
             mic_told: false,
             recording_number: 0,
+            discard: Arc::default(),
             thumbnail: None,
             server: None,
             adopt_wanted: true,
@@ -787,6 +790,7 @@ impl Recorder {
         };
         let out_path = self.clip_names.take(&folder, crate::app::local_now());
         self.recording_number += 1;
+        self.discard = Arc::default();
         let thumbnail_path = data_dir
             .join("notifications")
             .join(format!("{session}-clip-id-{}.png", self.recording_number));
@@ -896,9 +900,19 @@ impl Recorder {
         }
         let start = matches!(r, VideoRequest::Start { .. }).then_some(self.recording_number);
         let clip = matches!(r, VideoRequest::OpenClip { .. });
+        let discard = matches!(r, VideoRequest::Discard).then(|| {
+            self.discard.store(true, Ordering::Release);
+            Arc::clone(&self.discard)
+        });
         let (sink, child) = (Arc::clone(&self.sink), self.serial);
         self.requests
             .send(&self.core_pipe, r, move |reply, server| {
+                if let Some(discard) = discard
+                    && matches!(reply, Ok(VideoReply::Refused { .. }))
+                {
+                    // Stop won. The serialized Finish can keep its result.
+                    discard.store(false, Ordering::Release);
+                }
                 sink(VideoEvent::Reply {
                     child,
                     start,
@@ -1426,7 +1440,7 @@ impl Recorder {
             Ok(Err(e)) => warn!(?e, "record: the helper did not finish as Core ends"),
             Err(_) => warn!("record: the helper took too long to finish as Core ends"),
         }
-        self.settle_note(keep);
+        self.settle_note(keep && !self.discard.load(Ordering::Acquire));
         if let Some(path) = self.taken.take() {
             self.clip_names.release(path);
         }
@@ -2436,10 +2450,22 @@ pub(crate) mod tests {
         let pipe = format!(r"\\.\pipe\snip-quit-{}-{tag}", std::process::id());
         let target = path.clone();
         let remux = tag == "closing";
+        let refuse_discard = tag == "old-refused";
         let (tx, rx) = mpsc::channel();
         let _server = snip_ipc::Server::listen_as::<snip_ipc::VideoProtocol>(
             &snip_ipc::video_pipe_name(&pipe),
             move |request| {
+                if request == VideoRequest::Discard {
+                    return if refuse_discard {
+                        VideoReply::Refused {
+                            reason: "Stop already won".into(),
+                        }
+                    } else {
+                        VideoReply::State {
+                            state: RecState::Discarded,
+                        }
+                    };
+                }
                 assert_eq!(request, VideoRequest::Finish);
                 if remux {
                     // The copy remux replaces the original reservation.
@@ -2465,6 +2491,9 @@ pub(crate) mod tests {
             r.taken = Some(path.clone());
             r.on_state(phase);
         }
+        if matches!(tag, "old-discard" | "old-refused") {
+            r.send(VideoRequest::Discard);
+        }
         r.finish_for_quit();
         rx.try_recv().unwrap();
         assert!(!data.join(CLIP_NOTE).exists());
@@ -2476,7 +2505,7 @@ pub(crate) mod tests {
             fs::remove_file(offers).unwrap();
         }
         let claim = || next_quit_clip(&folder, &mut false);
-        if matches!(tag, "discarded" | "reviewed" | "rejected") {
+        if matches!(tag, "old-discard" | "discarded" | "reviewed" | "rejected") {
             assert!(claim().is_none());
         } else {
             let later = SystemTime::now() + Duration::from_secs(25 * 3600);
@@ -2563,6 +2592,18 @@ pub(crate) mod tests {
             VideoReply::Ok,
             false,
         );
+    }
+
+    #[test]
+    fn quit_order_discard_before_old_helper_reply_is_pumped() {
+        for tag in ["old-discard", "old-refused"] {
+            finish_without_receipt(
+                tag,
+                RecState::Countdown { seconds_left: 1 },
+                VideoReply::Ok,
+                false,
+            );
+        }
     }
 
     #[test]

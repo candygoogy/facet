@@ -1241,6 +1241,14 @@ impl App {
                             "recording stop: the file is closed"
                         );
                     }
+                    if self.quitting.waiting()
+                        && self.quitting.closing
+                        && let Ok(kept) = &r
+                        && let Some(data) = link::data_dir()
+                        && let Err(e) = quit_receipt(&kept.path, Some(&data))
+                    {
+                        warn!(kind = ?e.kind(), "record: cannot note a late stop");
+                    }
                     let cmd = cmd_for_stop(r);
                     let _ = self.apply(cmd);
                 }
@@ -1458,6 +1466,7 @@ impl App {
         // Core quits, or the overlay closed without using a helper started ahead (idle).
         info!(state = %state_name(self.session.state()), "Core asks the helper to finish");
         self.quitting.ask(reply);
+        self.quitting.closing = matches!(self.session.state(), RecState::Finishing);
         match self.session.state() {
             RecState::Countdown { .. } => {
                 let _ = self.apply(Cmd::Discard);
@@ -2649,8 +2658,8 @@ fn keep_at_quit<T>(
                         && snip_ipc::is_temporary_clip(p, d)
                 })
             })
-            .and_then(|p| match quit_receipt(p) {
-                Ok(f) => Some(f),
+            .and_then(|p| match quit_receipt(p, None) {
+                Ok(f) => f,
                 Err(e) => {
                     warn!(kind = ?e.kind(), "record: cannot note a clip at Quit");
                     None
@@ -2680,7 +2689,7 @@ fn retire_quit_receipt(record: &std::fs::File) {
 /// The volume, file ID and creation time distinguish a later recording of
 /// the same name. Keep the receipt locked until the stop worker returns.
 /// The matching reader lives in Core's record_flow.
-fn quit_receipt(path: &Path) -> std::io::Result<std::fs::File> {
+fn quit_receipt(path: &Path, late: Option<&Path>) -> std::io::Result<Option<std::fs::File>> {
     use std::ffi::OsStr;
     use std::fs::File;
     use std::io::{Error, ErrorKind, Write};
@@ -2690,15 +2699,15 @@ fn quit_receipt(path: &Path) -> std::io::Result<std::fs::File> {
     };
 
     let invalid = || Error::from(ErrorKind::InvalidData);
-    let name = path
-        .file_name()
-        .and_then(OsStr::to_str)
-        .ok_or_else(invalid)?;
-    let folder = path.parent().ok_or_else(invalid)?.join("Offers");
-    std::fs::create_dir_all(&folder)?;
-    let dir = std::fs::symlink_metadata(&folder)?;
-    if !dir.is_dir() || dir.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-        return Err(invalid());
+    // A copy remux can replace the file after Core's wait has expired.
+    // Leave the final identity before reporting Finished, only if Core
+    // has already taken its unfinished note and missed this file.
+    if let Some(data) = late
+        && (path.parent() != Some(&snip_ipc::temporary_recordings_folder(data))
+            || !snip_ipc::is_temporary_clip(path, data)
+            || data.join("unfinished-recording.txt").try_exists()?)
+    {
+        return Ok(None);
     }
     // Query metadata without requesting access to the encoder's open bytes.
     let clip = File::options()
@@ -2716,7 +2725,32 @@ fn quit_receipt(path: &Path) -> std::io::Result<std::fs::File> {
         info.nFileIndexLow,
         clip.metadata()?.creation_time()
     );
-    let file = folder.join(format!("{id}.clip"));
+    let (file, mut bytes) = if let Some(data) = late {
+        let file = data.join(format!("quit-{id}.clip"));
+        if file.try_exists()? {
+            return Ok(None);
+        }
+        let made = clip.metadata()?.creation_time();
+        (
+            file,
+            format!("{made}\n{}", path.to_str().ok_or_else(invalid)?).into_bytes(),
+        )
+    } else {
+        let name = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or_else(invalid)?;
+        let folder = path.parent().ok_or_else(invalid)?.join("Offers");
+        std::fs::create_dir_all(&folder)?;
+        let dir = std::fs::symlink_metadata(&folder)?;
+        if !dir.is_dir() || dir.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err(invalid());
+        }
+        (
+            folder.join(format!("{id}.clip")),
+            format!("Facet quit 1\n{name}\n{id}\n").into_bytes(),
+        )
+    };
     let mut take = File::options();
     take.create_new(true).write(true).share_mode(0);
     let mut record = match take
@@ -2729,13 +2763,12 @@ fn quit_receipt(path: &Path) -> std::io::Result<std::fs::File> {
         result => result?,
     };
     // Reserve the time and its complement even on a nearly full disk.
-    let mut bytes = format!("Facet quit 1\n{name}\n{id}\n").into_bytes();
     bytes.extend_from_slice(&[0; 16]);
     if let Err(e) = record.write_all(&bytes).and_then(|()| record.sync_all()) {
         retire_quit_receipt(&record);
         return Err(e);
     }
-    Ok(record)
+    Ok(Some(record))
 }
 
 /// How a recording's stop ends its recorder.
@@ -2794,6 +2827,8 @@ fn cmd_for_stop(result: Result<Summary, MediaError>) -> Cmd {
 struct Quitting {
     reply: Option<Sender<VideoReply>>,
     for_quit: bool,
+    /// An ordinary Stop was already remuxing when Core asked.
+    closing: bool,
 }
 
 impl Quitting {
@@ -3583,6 +3618,49 @@ mod tests {
         // A file containing a software-only size is ignored when reading back.
         std::fs::write(dir.join(RECORD_SIZE_FILE), "96 48 60").unwrap();
         assert_eq!(last_record_size_in(&dir), None);
+    }
+
+    #[test]
+    fn finish_after_core_left_records_the_remux_even_with_offers_blocked() {
+        use std::fs;
+        use std::os::windows::fs::MetadataExt;
+        let data = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap()
+            .join("target/tmp")
+            .join(format!("quit-late-{}", std::process::id()));
+        let dir = snip_ipc::temporary_recordings_folder(&data);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Screen Recording 2026-12-30 131342.mp4");
+        fs::write(&path, b"fragmented").unwrap();
+        fs::write(dir.join("Offers"), b"occupied").unwrap();
+        let note = data.join("unfinished-recording.txt");
+        fs::write(&note, b"reserved").unwrap();
+        assert!(quit_receipt(&path, Some(&data)).unwrap().is_none());
+        fs::remove_file(note).unwrap();
+        let temp = path.with_extension("tmp");
+        fs::write(&temp, b"closed").unwrap();
+        fs::rename(temp, &path).unwrap();
+        let receipt = quit_receipt(&path, Some(&data)).unwrap().unwrap();
+        assert!(quit_receipt(&path, Some(&data)).unwrap().is_none());
+        drop(receipt);
+        let record = fs::read_dir(&data)
+            .unwrap()
+            .flatten()
+            .find(|f| f.file_type().unwrap().is_file())
+            .unwrap();
+        let made = path.metadata().unwrap().creation_time();
+        let mut bytes = format!("{made}\n{}", path.display()).into_bytes();
+        bytes.extend_from_slice(&[0; 16]);
+        assert_eq!(fs::read(record.path()).unwrap(), bytes);
+        assert_eq!(fs::read(dir.join("Offers")).unwrap(), b"occupied");
+        assert!(
+            quit_receipt(&data.join("saved.mp4"), Some(&data))
+                .unwrap()
+                .is_none()
+        );
+        fs::remove_dir_all(data).unwrap();
     }
 
     #[test]
