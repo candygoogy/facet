@@ -842,14 +842,20 @@ fn take_jobs() -> Vec<snip_ocr::Job> {
 /// and `shape` drawn as its selection: a rectangle from the first point to the last,
 /// or a freeform shape through them all.
 fn overlay_with_text(mode: Mode, shape: &[Point]) -> Overlay {
-    overlay_with_text_animated(mode, shape, false)
+    overlay_with_text_animated(mode, shape, false, false)
 }
 
 /// [`overlay_with_text`], with Windows' "Animation effects" as `animations`.
-fn overlay_with_text_animated(mode: Mode, shape: &[Point], animations: bool) -> Overlay {
+fn overlay_with_text_animated(
+    mode: Mode,
+    shape: &[Point],
+    animations: bool,
+    present_immediate: bool,
+) -> Overlay {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), animations);
     {
         let mut state = overlay.state.borrow_mut();
+        state.present_immediate = present_immediate;
         state.text = TextActions::with_submit(true, keep_job);
         state.text_sink = Some(TextSink::new(|_| {}));
     }

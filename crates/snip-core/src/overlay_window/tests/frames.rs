@@ -417,9 +417,16 @@ fn during_a_drag_a_move_leaves_a_waiting_frame_signal_for_the_frame() {
     overlay.on_frame(Some(h));
     assert_eq!(paints(&overlay), before + 1);
     assert!(!overlay.state.borrow().windows[0].signal_taken);
-    // The display takes it (a hidden window's frame is taken too): its signal waits,
-    // not yet seen by the loop.
-    std::thread::sleep(Duration::from_millis(200));
+    // The display takes it (a hidden window's frame is taken too): wait for the GPU work
+    // and DWM composition to retire the frame without consuming the waitable signal `h`.
+    assert!(
+        overlay.state.borrow_mut().windows[0]
+            .marks
+            .target
+            .wait_for_gpu(Duration::from_secs(5)),
+        "drag frame never finished on the GPU"
+    );
+    assert!(super::super::fade::dwm_flush_win32());
     // A move handled before the loop's wait looks: it presents nothing and leaves the
     // signal where it is.
     let drawn = paints(&overlay);
