@@ -62,6 +62,8 @@ param(
             Sha256  = 'ca551f549c0cda44f43871104ffe11fa3eec48af50f08c7f1ac06919be777f78'
         }
     ),
+    # On a hosted runner with the trial compiler and disposable V: volume.
+    [switch]$FaultTrials,
     [switch]$SkipTokenDrop
 )
 
@@ -185,11 +187,14 @@ using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Security.AccessControl;
+using System.Security.Principal;
 
 public static class FacetUpdateTokenHelper
 {
     private const uint TOKEN_ASSIGN_PRIMARY = 0x0001;
     private const uint TOKEN_DUPLICATE = 0x0002;
+    private const uint TOKEN_ADJUST_DEFAULT = 0x0080;
     private const uint TOKEN_QUERY = 0x0008;
     private const uint LUA_TOKEN = 0x0004;
     private const int TokenElevation = 20;
@@ -287,6 +292,75 @@ public static class FacetUpdateTokenHelper
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr hObject);
 
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool SetTokenInformation(IntPtr token, int kind, IntPtr value, int size);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetTokenInformation(IntPtr token, int kind, IntPtr value, int size, out int returned);
+
+    private const int TokenOwner = 4, TokenDefaultDacl = 6, TokenElevationType = 18, TokenIntegrityLevel = 25;
+    private static bool described;
+
+    private static void Describe(string stage, IntPtr token)
+    {
+        if (described) return;
+        IntPtr data = Marshal.AllocHGlobal(256);
+        try
+        {
+            if (!GetTokenInformation(token, TokenElevationType, data, 256, out _))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            int elevation = Marshal.ReadInt32(data);
+            if (!GetTokenInformation(token, TokenIntegrityLevel, data, 256, out _))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            var level = new SecurityIdentifier(Marshal.ReadIntPtr(data));
+            using var who = new WindowsIdentity(token);
+            Console.WriteLine($"{stage} elevation type {elevation}, integrity {level}, user {who.User}, owner {who.Owner}");
+        }
+        finally { Marshal.FreeHGlobal(data); }
+    }
+
+    private static void SetDefault(IntPtr token, int kind, byte[] value)
+    {
+        // TOKEN_OWNER and TOKEN_DEFAULT_DACL contain one pointer.
+        // TOKEN_MANDATORY_LABEL contains a SID_AND_ATTRIBUTES.
+        int header = kind == TokenIntegrityLevel ? IntPtr.Size * 2 : IntPtr.Size;
+        IntPtr data = Marshal.AllocHGlobal(header + value.Length);
+        try
+        {
+            IntPtr body = IntPtr.Add(data, header);
+            Marshal.Copy(value, 0, body, value.Length);
+            Marshal.WriteIntPtr(data, body);
+            if (kind == TokenIntegrityLevel)
+                Marshal.WriteInt32(data, IntPtr.Size, 0x20); // SE_GROUP_INTEGRITY
+            if (!SetTokenInformation(token, kind, data, kind == TokenIntegrityLevel ? header + value.Length : header))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "SetTokenInformation " + kind);
+        }
+        finally { Marshal.FreeHGlobal(data); }
+    }
+
+    private static byte[] SidBytes(SecurityIdentifier sid)
+    {
+        var bytes = new byte[sid.BinaryLength];
+        sid.GetBinaryForm(bytes, 0);
+        return bytes;
+    }
+
+    private static void ConfigureChild(IntPtr token)
+    {
+        // Change only this disposable restricted token. Objects created by
+        // the child must be usable by its user without the Administrators SID.
+        Describe("Restricted token before", token);
+        using var who = new WindowsIdentity(token);
+        SetDefault(token, TokenOwner, SidBytes(who.User));
+        var acl = new RawSecurityDescriptor("D:(A;;GA;;;SY)(A;;GA;;;" + who.User.Value + ")").DiscretionaryAcl;
+        var bytes = new byte[acl.BinaryLength];
+        acl.GetBinaryForm(bytes, 0);
+        SetDefault(token, TokenDefaultDacl, bytes);
+        SetDefault(token, TokenIntegrityLevel, SidBytes(new SecurityIdentifier("S-1-16-8192")));
+        Describe("Restricted token after", token);
+        described = true;
+    }
+
     public static bool IsCurrentProcessElevated()
     {
         IntPtr token;
@@ -314,12 +388,13 @@ public static class FacetUpdateTokenHelper
     {
         public bool TimedOut;
         public int ExitCode;
+        public int ProcessId;
     }
 
     public static RunResult RunLua(string applicationName, string commandLine, string workingDirectory, int timeoutMs)
     {
         IntPtr currentToken;
-        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY, out currentToken))
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT, out currentToken))
         {
             throw new Win32Exception(Marshal.GetLastWin32Error(), "OpenProcessToken failed");
         }
@@ -331,6 +406,7 @@ public static class FacetUpdateTokenHelper
             {
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateRestrictedToken(LUA_TOKEN) failed");
             }
+            ConfigureChild(luaToken);
             STARTUPINFO si = new STARTUPINFO();
             si.cb = Marshal.SizeOf<STARTUPINFO>();
             StringBuilder cmd = new StringBuilder(commandLine);
@@ -349,6 +425,8 @@ public static class FacetUpdateTokenHelper
             {
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateProcessAsUserW failed for " + applicationName);
             }
+            // The explicit restart and sleep-only fixture run asynchronously.
+            if (timeoutMs == 0) return new RunResult { ProcessId = pi.dwProcessId };
             uint wait = WaitForSingleObject(pi.hProcess, (uint)timeoutMs);
             if (wait == WAIT_TIMEOUT)
             {
@@ -377,6 +455,51 @@ public static class FacetUpdateTokenHelper
     }
 }
 '@
+}
+
+$script:LastAppDir = $AppDir
+$script:UnsafeToStart = $false
+if ($FaultTrials) {
+    if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $SkipTokenDrop) {
+        throw 'Fault trials require a disposable GitHub runner'
+    }
+}
+trap {
+    if ($FaultTrials) {
+        try { Show-UpdateFailure } catch { Write-Host "Diagnostic error $_" }
+    }
+    break
+}
+
+function Show-UpdateFailure {
+    $ErrorActionPreference = 'Continue'
+    $folder = $script:LastAppDir
+    $exe = Join-Path $folder 'facet.exe'
+    Write-Host "App directory $folder exists=$(Test-Path -LiteralPath $folder)"
+    Get-ChildItem -LiteralPath $folder -Force -Recurse -ErrorAction SilentlyContinue |
+        Select-Object FullName, Length | Format-Table -AutoSize | Out-Host
+    Get-ChildItem -LiteralPath $script:WorkDir -Filter '*.log' -File -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 2 | ForEach-Object {
+            Write-Host "Setup log $($_.Name)"
+            Get-Content -LiteralPath $_.FullName -Tail 55 | Out-Host
+        }
+    Write-Host "Expected sign-in command '$exe'. Matching Run values follow"
+    @(Get-RunKeyValues) | Where-Object { $_ -like '*facet.exe*' } | Out-Host
+    $running = @(Get-Process -Name facet,facet-ui,facet-video,facet-update -ErrorAction SilentlyContinue)
+    Write-Host "Facet processes $($running.Count)"
+    $running | Select-Object Id, ProcessName, Path, SessionId, HasExited, ExitCode | Format-Table | Out-Host
+    if ((Test-Path -LiteralPath $exe -PathType Leaf) -and !$script:UnsafeToStart) {
+        try {
+            $direct = Invoke-ProgramResult -File $exe -Seconds 5
+            Write-Host "Direct Core launch exit=$($direct.ExitCode), timedOut=$($direct.TimedOut)"
+        }
+        catch { Write-Host "Direct Core launch failed $_" }
+    }
+    else { Write-Host 'No direct start of a missing or potentially mixed release.' }
+    $logs = Join-Path $DataDir 'logs'
+    Write-Host "Facet logs $logs exists=$(Test-Path -LiteralPath $logs)"
+    Get-ChildItem -LiteralPath $logs -File -ErrorAction SilentlyContinue |
+        ForEach-Object { Write-Host $_.Name; Get-Content -LiteralPath $_.FullName -Tail 45 } | Out-Host
 }
 
 function Format-CommandLine {
@@ -408,11 +531,17 @@ function Invoke-ProgramResult {
         [string[]]$Arguments = @(),
         [int]$Seconds = 60
     )
+    if ($FaultTrials -and ($File -match '(facet-setup-[\d.]+|kill-trial|unins\d+)\.exe$') -and !($Arguments -like '/LOG=*')) {
+        $logPath = Join-Path $script:WorkDir ("setup-{0}.log" -f [guid]::NewGuid())
+        $Arguments += "/LOG=$logPath"
+    }
     $workDir = Split-Path -Parent $File
     if (-not $workDir) { $workDir = $PWD.Path }
     if ($script:UseLuaToken) {
         $cmdLine = Format-CommandLine -FilePath $File -Arguments $Arguments
-        return [FacetUpdateTokenHelper]::RunLua($File, $cmdLine, $workDir, $Seconds * 1000)
+        $result = [FacetUpdateTokenHelper]::RunLua($File, $cmdLine, $workDir, $Seconds * 1000)
+        if ($FaultTrials) { Write-Host "Program $File exit=$($result.ExitCode), timeout=$($result.TimedOut)" }
+        return $result
     }
     $startParams = @{
         FilePath         = $File
@@ -686,6 +815,214 @@ function Get-OldInstallers {
     return $paths
 }
 
+function New-InterruptedSetup {
+    # Two checkpoints, only in the disposable trial build.
+    $source = [IO.File]::ReadAllText((Resolve-Path 'installer/snip.iss'))
+    $stage = "RaiseException('Setup could not stage ' + Payload[I] + '. Check free disk space.');"
+    $swap = "MovePayload(Work + Payload[I] + '.new', Dir + Payload[I]);"
+    foreach ($checkpoint in 'procedure ReplacePayload();', $stage, $swap) {
+        if ([regex]::Matches($source, [regex]::Escape($checkpoint)).Count -ne 1) {
+            throw "Missing unique checkpoint $checkpoint"
+        }
+    }
+    $hook = @"
+function KillSelf(Process: THandle; Code: DWORD): BOOL; external 'TerminateProcess@kernel32.dll stdcall';
+procedure TrialStop(const Point: String);
+begin
+  if GetEnv('TRIAL_CASE') = Point then
+  begin
+    if not SaveStringToFile(GetEnv('TRIAL_MARKER'), AnsiString(Point), False) then
+      RaiseException('Could not write checkpoint');
+    KillSelf(GetCurrentProcess(), 71);
+    RaiseException('Could not terminate the trial');
+  end;
+end;
+procedure ReplacePayload();
+"@
+    $copy = $source.Replace('procedure ReplacePayload();', $hook)
+    $copy = $copy.Replace($stage, "$stage if I = 4 then TrialStop('kill-stage');")
+    $copy = $copy.Replace($swap, "begin $swap if I = 4 then TrialStop('kill-swap'); end;")
+    $trial = Join-Path (Resolve-Path 'installer') 'kill-trial.iss'
+    $compiler = Join-Path $env:RUNNER_TEMP 'inno\ISCC.exe'
+    if (Test-Path -LiteralPath $trial) { throw 'Unexpected trial script' }
+    try {
+        [IO.File]::WriteAllText($trial, $copy)
+        & $compiler /Q "/DAppVersion=$NewVersion" "/DFilesDir=$ExpectedFilesDir" "/O$WorkDir" /Fkill-trial $trial | Out-Host
+        if ($LASTEXITCODE) { throw "Trial compile failed ($LASTEXITCODE)" }
+    }
+    finally { Remove-Item -LiteralPath $trial -Force }
+    return Join-Path $WorkDir 'kill-trial.exe'
+}
+
+function Invoke-UpdateFault {
+    param([string]$Case, [string]$Lock, [string]$From = '0.9.0', [string]$Candidate = $NewSetup)
+    $control = $Case -eq 'released-control'
+    $disk = $Case -eq 'disk-full'
+    $kill = $Case -in 'kill-stage','kill-swap'
+    $extra = @()
+    if ($disk) {
+        $volume = [IO.DriveInfo]::new('V')
+        if ($volume.VolumeLabel -ne 'FacetTrial' -or $volume.TotalSize -gt 512MB) {
+            throw 'The small trial volume was not mounted'
+        }
+        $AppDir = 'V:\Facet'
+        $extra = @("/DIR=$AppDir")
+    }
+    $script:LastAppDir = $AppDir
+    $exe = Join-Path $AppDir 'facet.exe'
+    Write-Host "== $Case from $From"
+    Reset-UserState
+    Save-Snapshot -Name "$Case-before"
+    Write-TestSettings
+    Invoke-Program -File $oldInstallers[$From] -Arguments ($script:FreshInstallSwitches + $extra)
+    $old = @(Wait-Applied)
+    if ($old.Count -ne 1 -or (Get-InstalledDisplayVersion) -ne $From) { throw "[$Case] bad starting install" }
+    $original = @{}
+    foreach ($name in $script:ExpectedInstalledFiles) {
+        $original[$name] = (Get-FileHash -LiteralPath (Join-Path $AppDir $name)).Hash
+    }
+    $held = $null
+    $sleeper = $null
+    $log = Join-Path $WorkDir "$Case.log"
+    $env:TRIAL_CASE = $Case
+    $env:TRIAL_MARKER = Join-Path $WorkDir "$Case.entered"
+    if (Test-Path -LiteralPath $env:TRIAL_MARKER) { throw 'Stale checkpoint' }
+    try {
+        if ($Case -eq 'running-ui') {
+            # No UI mutex. Exercise a genuine mapped image, without a reader lock.
+            $compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+            $src = Join-Path $WorkDir 'sleep.cs'
+            $fixture = Join-Path $WorkDir 'sleep.exe'
+            'public static class Sleep { public static void Main() { System.Threading.Thread.Sleep(90000); } }' |
+                Set-Content -LiteralPath $src -Encoding ascii
+            & $compiler /nologo /target:winexe "/out:$fixture" $src | Out-Host
+            if ($LASTEXITCODE) { throw 'Could not build sleep fixture' }
+            $helper = Join-Path $AppDir $Lock
+            $savedHelper = Join-Path $WorkDir 'original-ui.bin'
+            Copy-Item -LiteralPath $helper -Destination $savedHelper
+            Copy-Item -LiteralPath $fixture -Destination $helper -Force
+            $started = [FacetUpdateTokenHelper]::RunLua($helper, (Format-CommandLine -FilePath $helper), $AppDir, 0)
+            $sleeper = Get-Process -Id $started.ProcessId -ErrorAction Stop
+            if ($sleeper.WaitForExit(250)) { throw 'The substitute helper exited' }
+        }
+        elseif ($Lock) {
+            $held = [IO.File]::Open((Join-Path $AppDir $Lock), 'Open', 'Read', 'Read')
+        }
+        if ($disk) {
+            $filler = Join-Path $AppDir 'space.bin'
+            $held = [IO.File]::Open($filler, 'CreateNew', 'Write', 'None')
+            $held.SetLength($volume.AvailableFreeSpace - 1MB)
+            if ($volume.AvailableFreeSpace -gt 2MB) { throw 'Volume still has space' }
+        }
+        $switches = $script:UpdaterSetupSwitches + $extra + @("/LOG=$log")
+        $script:UnsafeToStart = $control
+        $result = Invoke-ProgramResult -File $Candidate -Arguments $switches -Seconds 60
+        if ($result.TimedOut -or $result.ExitCode -eq 0) { throw "[$Case] expected a prompt failure, got $($result.ExitCode)" }
+        if ($sleeper -and ($sleeper.HasExited -or
+                (Get-FileHash -LiteralPath $helper).Hash -ne (Get-FileHash -LiteralPath $fixture).Hash)) {
+            throw 'The running helper was closed or replaced'
+        }
+        if ($kill -and ([IO.File]::ReadAllText($env:TRIAL_MARKER) -ne $Case -or $result.ExitCode -ne 71)) {
+            throw "Missed checkpoint $Case"
+        }
+        if ($disk -and !(Select-String -LiteralPath $log -Pattern 'disk space|free space|space available|space required' -Quiet)) {
+            throw 'No evidence of a disk space refusal'
+        }
+        if ($Lock -and !$control -and !(Select-String -LiteralPath $log -SimpleMatch "$Lock`:" -Quiet)) {
+            throw "[$Case] did not fail at $Lock"
+        }
+    }
+    finally {
+        if ($sleeper) {
+            if (!$sleeper.HasExited) { $sleeper.Kill() }
+            if (!$sleeper.WaitForExit(5000)) { throw 'The substitute helper did not exit' }
+            Copy-Item -LiteralPath $savedHelper -Destination $helper -Force
+        }
+        if ($held) { $held.Dispose() }
+        if ($disk -and $held) { Remove-Item -LiteralPath $filler -Force }
+        Remove-Item Env:TRIAL_MARKER, Env:TRIAL_CASE
+    }
+    if ((Get-InstalledDisplayVersion) -ne $From) { throw "[$Case] Apps version changed" }
+    Assert-SettingsPreserved -Context $Case
+    if ($control) {
+        if ((Get-FileHash -LiteralPath $exe).Hash -eq $original['facet.exe'] -or
+            (Get-FileHash -LiteralPath (Join-Path $AppDir $Lock)).Hash -ne $original[$Lock]) {
+            throw 'Released Setup did not reproduce the mixed installation'
+        }
+        Write-Host 'Reproduced with released Setup. Core changed, the locked helper and Apps stayed old.'
+        # Repair before asking this copy to do anything else.
+        Invoke-Program -File $Candidate -Arguments $script:ManualSetupSwitches
+        $script:UnsafeToStart = $false
+        [void](Wait-Applied)
+    }
+    elseif ($Case -eq 'kill-swap') {
+        $stage = Join-Path $AppDir '.facet-update-B442F59C'
+        if (@(Get-CoreProcesses).Count) { throw 'Core started with an incomplete payload' }
+        foreach ($name in $original.Keys) {
+            if ($name -like 'unins*') { $saved = Join-Path $AppDir $name }
+            else { $saved = Join-Path $stage "$name.old" }
+            if ((Get-FileHash -LiteralPath $saved).Hash -ne $original[$name]) {
+                throw "[$Case] damaged original $name"
+            }
+            if ($name -like 'unins*') { continue }
+            $incoming = Join-Path $AppDir $name
+            if ($name -like '*.exe') {
+                if (Test-Path -LiteralPath $incoming) { throw "[$Case] live program $name" }
+                $incoming = Join-Path $stage "$name.new"
+            }
+            $folder = if ($name -like 'LICENSE-*') { $PWD.Path } else { $ExpectedFilesDir }
+            if ((Get-FileHash -LiteralPath $incoming).Hash -ne (Get-FileHash -LiteralPath (Join-Path $folder $name)).Hash) {
+                throw "[$Case] wrong staged or published file $name"
+            }
+        }
+        # The updater is retired. The user reruns ordinary Setup with Core closed.
+        Invoke-Program -File $NewSetup -Arguments $script:ManualSetupSwitches
+        Assert-NewVersionRunningAndClean -Context $Case -ExpectedVersion $NewVersion -ExpectedHashes $expectedHashes -PreviousPid $old[0].Id
+    }
+    else {
+        if ($Case -eq 'kill-stage') {
+            $staged = @(Get-ChildItem -LiteralPath (Join-Path $AppDir '.facet-update-B442F59C') -Force)
+            if ($staged.Count -ne 5 -or @($staged | Where-Object Extension -ne '.new').Count) {
+                throw 'Expected five staged files and no backups'
+            }
+        }
+        else { Assert-InstalledManifestAndHashes -Context $Case -ExpectedHashes $original }
+        foreach ($name in $original.Keys) {
+            if ((Get-FileHash -LiteralPath (Join-Path $AppDir $name)).Hash -ne $original[$name]) {
+                throw "[$Case] changed $name"
+            }
+        }
+        # A killed Setup cannot restart Core. Inno can also decline a full
+        # volume before PrepareToInstall, leaving the first process alive.
+        if ($kill -or ($disk -and @(Get-CoreProcesses).Count -eq 0)) {
+            if ($kill -and @(Get-CoreProcesses).Count -ne 0) { throw 'Core ran after a kill' }
+            if ($script:UseLuaToken) {
+                [void][FacetUpdateTokenHelper]::RunLua($exe, (Format-CommandLine -FilePath $exe), $AppDir, 0)
+            }
+            else { Start-Process -FilePath $exe -WindowStyle Hidden | Out-Null }
+        }
+        $excluded = if ($disk) { 0 } else { $old[0].Id }
+        $running = @(Wait-Applied -ExcludePid $excluded)
+        if ($running.Count -ne 1) { throw "[$Case] no working original Core" }
+        Invoke-Program -File $exe -Arguments @('screenclip','on') -Seconds 15
+        Invoke-Program -File $NewSetup -Arguments ($script:UpdaterSetupSwitches + $extra)
+        Assert-NewVersionRunningAndClean -Context $Case -ExpectedVersion $NewVersion -ExpectedHashes $expectedHashes -PreviousPid $running[0].Id
+    }
+    if (!$control) {
+        foreach ($name in $original.Keys) {
+            if ($name -like 'unins*') { continue }
+            $folder = if ($name -like 'LICENSE-*') { $PWD.Path } else { $ExpectedFilesDir }
+            $wanted = (Get-FileHash -LiteralPath (Join-Path $folder $name)).Hash
+            if ((Get-FileHash -LiteralPath (Join-Path $AppDir $name)).Hash -ne $wanted) {
+                throw "[$Case] retry left the wrong $name"
+            }
+        }
+    }
+    Invoke-UninstallAndVerify -Context $Case
+    if (Test-Path -LiteralPath $AppDir) { throw "[$Case] install folder survived uninstall" }
+    Reset-UserState
+}
+
 # --- Main ---
 
 New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
@@ -725,6 +1062,20 @@ foreach ($name in $script:HashedPayloadFiles) {
 
 $oldInstallers = Get-OldInstallers -CacheDir (Join-Path $WorkDir 'downloads')
 $facetExe = Join-Path $AppDir 'facet.exe'
+
+if ($FaultTrials) {
+    $WorkDir = [IO.Path]::GetFullPath($WorkDir)
+    Invoke-UpdateFault -Case released-control -From '0.8.0' -Candidate $oldInstallers['0.9.0'] -Lock 'facet-ui.exe'
+    Invoke-UpdateFault -Case first -Lock 'facet.exe'
+    Invoke-UpdateFault -Case middle -Lock 'text-find.onnx'
+    Invoke-UpdateFault -Case last -Lock 'LICENSE-APACHE'
+    Invoke-UpdateFault -Case running-ui -Lock 'facet-ui.exe'
+    $interrupt = New-InterruptedSetup
+    Invoke-UpdateFault -Case kill-stage -Candidate $interrupt
+    Invoke-UpdateFault -Case kill-swap -Candidate $interrupt
+    Invoke-UpdateFault -Case disk-full
+    $script:LastAppDir = $AppDir
+}
 
 # 1. Live update with Facet running from each released version (0.7.0, 0.8.0, 0.9.0).
 foreach ($rel in $Releases) {
