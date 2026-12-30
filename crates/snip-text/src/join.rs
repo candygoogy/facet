@@ -44,7 +44,7 @@ pub(crate) fn join_lines(
 ) -> String {
     let mut out = String::with_capacity(capacity);
     // Of all the lines whole: what is hidden outside the ranges can hide a part of them.
-    let hidden = hidden_words(lines, redacted);
+    let hidden = (!redacted.is_empty()).then(|| hidden_words(lines, redacted));
     for (i, (line, range)) in ranges.into_iter().enumerate() {
         if i > 0 {
             out.push_str("\r\n");
@@ -52,7 +52,7 @@ pub(crate) fn join_lines(
         let mut in_run = false;
         let start = range.start;
         for j in range {
-            let hidden = hidden[line][j];
+            let hidden = hidden.as_ref().is_some_and(|h| h[line][j]);
             if hidden && in_run {
                 continue;
             }
