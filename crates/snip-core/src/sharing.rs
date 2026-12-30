@@ -46,59 +46,6 @@ pub(crate) fn picture(
     .map_err(|_| share::FAILED)
 }
 
-/// Place Share on the existing action row. The outside edges, height,
-/// status, artwork, close and folder positions are unchanged. Supply the
-/// dedicated Share action so focus, names, clicks and motion use one layout.
-pub fn place_preview(
-    layout: &mut snip_render::PreviewLayout,
-    note: &snip_render::PreviewNote,
-    action: snip_render::PreviewAction,
-) {
-    use snip_render::{PreviewAction, PreviewButton, PreviewNote};
-    if matches!(
-        note,
-        PreviewNote::SaveFailed { .. } | PreviewNote::ClipMessage(_)
-    ) || layout.buttons.iter().any(|b| b.action == action)
-    {
-        return;
-    }
-    let buttons = &mut layout.buttons;
-    let gap = snip_geometry::dip_to_px(8., layout.scale_percent);
-    let clip = matches!(note, PreviewNote::ClipSaved { .. });
-    let mut rect;
-    let at = if clip {
-        let [open, copy, ..] = &mut buttons[..] else {
-            return;
-        };
-        if open.action != PreviewAction::Open || copy.action != PreviewAction::Copy {
-            return;
-        }
-        rect = copy.rect;
-        rect.left = rect.right - (rect.bottom - rect.top);
-        copy.rect.right = rect.left - gap;
-        open.rect.right = (open.rect.left + copy.rect.right - gap) / 2;
-        copy.rect.left = open.rect.right + gap;
-        2
-    } else {
-        let [open] = &mut buttons[..] else { return };
-        rect = open.rect;
-        open.rect.right = (rect.left + rect.right - gap) / 2;
-        rect.left = open.rect.right + gap;
-        1
-    };
-    buttons.insert(
-        at,
-        PreviewButton {
-            action,
-            rect,
-            accent: false,
-            label: share::LABEL,
-            glyph: Some(share::GLYPH),
-            icon_only: clip,
-        },
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

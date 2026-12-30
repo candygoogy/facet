@@ -1501,7 +1501,7 @@ impl ClipWindow {
         {
             if result.is_err() {
                 s.show_toast(ToastKind::Problem, snip_win::share::FAILED);
-            } else {
+            } else if !job.finished() {
                 s.sharing = Some(job);
             }
         }

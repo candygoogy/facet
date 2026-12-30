@@ -1,8 +1,7 @@
 //! Share placements, offscreen only. Separate binary for process-wide contrast.
-//! The existing action IDs here are paint-only stand-ins until the UI join.
+//! Only the editor toolbar uses a stand-in until Frame is joined.
 #![allow(clippy::unwrap_used)]
 
-use snip_core::sharing::place_preview;
 use snip_draw::{Tool, default_style};
 use snip_geometry::{Point, Rect, dip_to_px};
 use snip_render::contrast::{self, DESERT, NIGHT_SKY};
@@ -15,26 +14,34 @@ use snip_render::{
 use snip_win::share;
 
 const BUTTON: ControlId = ControlId::MenuCopyPngFile;
-const ACTION: PreviewAction = PreviewAction::SaveElsewhere;
+const ACTION: PreviewAction = PreviewAction::Share;
 
 fn card(scale: u32, note: &PreviewNote, left: i32) -> PreviewLayout {
     let rect = preview_rect(Rect::default(), scale, note);
-    let mut layout = preview_layout(rect.translate(left - rect.left, -rect.top), scale, note);
-    let before = layout.clone();
-    place_preview(&mut layout, note, ACTION);
-    assert_eq!(before.card, layout.card);
-    assert_eq!(before.buttons[0].rect.left, layout.buttons[0].rect.left);
+    let bounds = rect.translate(left - rect.left, -rect.top);
+    let layout = preview_layout(bounds, scale, note);
+    let (count, row) = match note {
+        PreviewNote::ClipSaved { temporary, .. } => (if *temporary { 3 } else { 4 }, 288.),
+        _ => (2, 268.),
+    };
+    assert_eq!(layout.card, bounds);
+    assert_eq!(layout.buttons.len(), count);
+    assert_eq!(layout.buttons.capacity(), count);
+    assert_eq!(layout.buttons[0].rect.left, left + dip_to_px(16., scale));
     assert_eq!(
-        before.buttons.last().unwrap().rect.right,
-        layout.buttons.last().unwrap().rect.right
+        layout.buttons.last().unwrap().rect.right,
+        left + dip_to_px(344., scale)
     );
-    assert_eq!(layout.buttons.len(), before.buttons.len() + 1);
+    assert_eq!(
+        layout.buttons.iter().filter(|b| b.action == ACTION).count(),
+        1
+    );
     let mut end = left;
     for button in &layout.buttons {
         let r = button.rect;
         assert!(r.left >= end && r.right < layout.card.right && r.bottom < layout.card.bottom);
-        assert_eq!(r.top, before.buttons[0].rect.top);
-        assert_eq!(r.bottom, before.buttons[0].rect.bottom);
+        assert_eq!(r.top, dip_to_px(row, scale));
+        assert_eq!(r.bottom, dip_to_px(row + 32., scale));
         if button.icon_only {
             assert!(r.width().abs_diff(r.height()) <= 1);
         } else {
@@ -51,7 +58,8 @@ fn card(scale: u32, note: &PreviewNote, left: i32) -> PreviewLayout {
             assert_eq!(button.glyph, Some(share::GLYPH));
             assert_eq!(layout.tip_at(point).is_some(), button.icon_only);
         } else if button.action == PreviewAction::Folder {
-            assert_eq!(Some(button), before.buttons.last());
+            assert_eq!(Some(button), layout.buttons.last());
+            assert_eq!(r.left, left + dip_to_px(312., scale));
         }
         end = r.right + dip_to_px(7., scale);
     }

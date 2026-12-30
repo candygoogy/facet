@@ -1,11 +1,12 @@
 //! The corner card window.
 //!
 //! A topmost transient window ([`snip_render::window::transient`]) at the bottom right of
-//! the primary monitor's work area, with Windows' acrylic behind it, that never takes
-//! keyboard focus.
+//! the primary monitor's work area. Showing it leaves keyboard focus alone. Only an
+//! explicit context menu asks for the foreground, for keyboard navigation.
 //! It rises 12 DIPs over 250 ms on decelerate while fading in over 167 ms, as the toast
 //! enters ([`snip_render::window::transient::CARD_MOTION`]), stays `seconds` and for as
-//! long as the pointer is over it, then fades out while dropping 8 DIPs over 167 ms. A click
+//! long as the pointer is over it, then fades out while dropping 8 DIPs over 167 ms.
+//! Share pauses the stay until the picker closes. Any other click
 //! reports its action at once and plays the same leave, the pointer going through the card
 //! meanwhile ([`clicked`]). With Windows' "Animation effects" off it appears and goes at once.
 //!
@@ -79,6 +80,8 @@ const NAME: PCWSTR = w!("Captured screen area");
 /// The name of a recording's card.
 const CLIP_NAME: PCWSTR = w!("Screen recording");
 
+mod sharing;
+
 /// The state the window procedure changes.
 struct Inner {
     /// The window and its swap chain, until the card ends and gives them back.
@@ -138,7 +141,7 @@ struct Inner {
     through: bool,
 }
 
-/// The tooltip of the icon button the pointer rests on (the recording card's folder): it
+/// The tooltip of the icon button the pointer rests on (Share or Folder on a recording): it
 /// shows after Windows' hover time, fades in and out ([`TIP`]), and goes on leaving the
 /// button or on a press.
 struct CardTip {
@@ -217,6 +220,7 @@ struct Carry {
 /// a fresh id. Zero means that nothing is pending.
 #[derive(Default)]
 struct CardTimer {
+    suspended: Cell<bool>,
     id: Cell<usize>,
     /// Only a refused Windows timer needs the frame clock.
     fallback: Cell<Option<Instant>>,
@@ -242,6 +246,9 @@ impl CardTimer {
 
     fn start(&self, hwnd: HWND, ms: u32) {
         self.cancel(hwnd);
+        if self.suspended.get() {
+            return;
+        }
         let id = self.reserve();
         // SAFETY: this card's window on its owning thread.
         if unsafe { SetTimer(Some(hwnd), id, ms, None) } == 0 {
@@ -266,6 +273,7 @@ impl CardTimer {
 
 /// Shared between the [`Preview`] handle and the window procedure.
 struct Shared {
+    share: RefCell<Option<snip_win::share::Job>>,
     inner: RefCell<Inner>,
     stay_timer: CardTimer,
     tip_timer: CardTimer,
@@ -274,7 +282,7 @@ struct Shared {
     slot: HostSlot,
     /// The window, until the card ends.
     hwnd: Cell<Option<HWND>>,
-    /// The action has been reported, or the handle dropped: nothing more is reported. A
+    /// A terminal action has been reported or the handle was dropped. A
     /// card clicked keeps its window for its leave meanwhile ([`clicked`]).
     done: Cell<bool>,
 }
@@ -467,6 +475,7 @@ impl Preview {
         )?;
         let hwnd = host.hwnd();
         let shared = Rc::new(Shared {
+            share: RefCell::default(),
             stay_timer: CardTimer::default(),
             tip_timer: CardTimer::default(),
             inner: RefCell::new(Inner {
@@ -602,6 +611,7 @@ impl Preview {
         let hwnd = host.hwnd();
         old.dy += (top - card.top) as f32;
         let shared = Rc::new(Shared {
+            share: RefCell::default(),
             stay_timer: CardTimer::default(),
             tip_timer: CardTimer::default(),
             inner: RefCell::new(Inner {
@@ -1023,6 +1033,7 @@ fn detach(shared: &Shared) {
 /// newer card ([`Preview::give_up`]).
 fn release(shared: &Shared) -> Option<(Host, bool)> {
     let hwnd = shared.hwnd.take()?;
+    shared.share.take();
     shared.stay_timer.cancel(hwnd);
     shared.tip_timer.cancel(hwnd);
     let taken = shared.inner.try_borrow_mut().ok().and_then(|mut inner| {
@@ -1172,6 +1183,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         Rc::increment_strong_count(raw);
         Rc::from_raw(raw)
     };
+    if sharing::handle(&shared, hwnd, msg, wp, lp) {
+        return LRESULT(0);
+    }
     let (result, finished) = handle(&shared, hwnd, msg, wp, lp);
     match finished {
         Some(action) if msg == WM_LBUTTONUP => clicked(&shared, action),
@@ -1558,11 +1572,16 @@ fn finish(shared: &Shared, action: PreviewAction) {
     }
 }
 
-/// A click ends the card with `action`: reported at once (the editor must not wait for the
+/// Except for Share, a click ends the card at once (the editor must not wait for the
 /// card), while the card plays its own leave ([`leave_now`]) and then lets its window go
 /// with nothing more reported ([`finish`]). At once without a leave. No borrow of the state
 /// may be held.
 fn clicked(shared: &Shared, action: PreviewAction) {
+    if action == PreviewAction::Share {
+        sharing::request(shared);
+        return;
+    }
+    shared.share.take();
     if shared.done.replace(true) {
         return;
     }
@@ -1838,10 +1857,20 @@ mod tests {
             Some(h) => h.hwnd(),
             None => transient::create_window(CLASS, NAME, Some(wndproc), rect, 0.0).unwrap(),
         };
+        card_state(animate, rect, hwnd, host)
+    }
+
+    fn card_state(
+        animate: bool,
+        rect: Rect,
+        hwnd: HWND,
+        host: Option<Host>,
+    ) -> (Rc<Shared>, Rc<RefCell<Vec<PreviewAction>>>) {
         let note = PreviewNote::None;
         let got = Rc::new(RefCell::new(Vec::new()));
         let sink = Rc::clone(&got);
         let shared = Rc::new(Shared {
+            share: RefCell::default(),
             stay_timer: CardTimer::default(),
             tip_timer: CardTimer::default(),
             inner: RefCell::new(Inner {
@@ -1884,6 +1913,62 @@ mod tests {
             done: Cell::new(false),
         });
         (shared, got)
+    }
+
+    #[test]
+    fn share_keeps_the_card_and_resumes_after_failure_without_a_window() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
+        for animate in [false, true] {
+            let rect = Rect {
+                left: 0,
+                top: 0,
+                right: 360,
+                bottom: 340,
+            };
+            let hwnd = HWND::default();
+            let (shared, got) = card_state(animate, rect, hwnd, None);
+            {
+                let mut state = shared.inner.borrow_mut();
+                state.hover = Some(PreviewAction::Share);
+            }
+            clicked(&shared, PreviewAction::Share);
+            assert!(shared.stay_timer.suspended.get());
+            assert!(!shared.done.get());
+            assert_eq!(shared.inner.borrow().phase, Phase::Shown);
+            let card = Preview {
+                shared: shared.clone(),
+                gone: RefCell::default(),
+            };
+            // Hover suppresses the timer. Neither branch uses a real HWND.
+            let (done, ready) = std::sync::mpsc::channel();
+            let job = snip_win::share::Job::start(
+                std::sync::Arc::new(move || {
+                    let _ = done.send(());
+                }),
+                |_| {
+                    Err(WinError::new(
+                        "share stand-in",
+                        windows::Win32::Foundation::E_FAIL.0,
+                    ))
+                },
+            )
+            .unwrap();
+            card.set_share(Some(job));
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(card.poll_share().is_err());
+            assert!(shared.share.borrow().is_none());
+            assert!(!shared.stay_timer.suspended.get());
+            assert!(sharing::handle(
+                &shared,
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN,
+                WPARAM(usize::from(VK_SPACE.0)),
+                LPARAM(0)
+            ));
+            assert_eq!(*got.borrow(), [PreviewAction::Share, PreviewAction::Share]);
+            assert!(!shared.done.get());
+            shared.hwnd.take();
+        }
     }
 
     fn replace_hidden(first: Preview, animate: bool, top: i32) -> Preview {

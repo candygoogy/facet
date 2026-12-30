@@ -6652,10 +6652,14 @@ impl App {
         self.clip_card.clone()
     }
 
-    /// A recording's corner card ended with `action` (its window reports it through the
+    /// Share keeps a recording's corner card open. Other actions end it (reported through the
     /// mailbox; tests call it): Open plays the clip, Folder shows it in Explorer, Copy puts
     /// its file on the clipboard, as the notification's buttons do.
     pub fn on_clip_card(&mut self, id: u64, action: PreviewAction) {
+        if action == PreviewAction::Share {
+            self.begin_card_share(id, true);
+            return;
+        }
         if self
             .clip_card
             .as_ref()
@@ -6671,7 +6675,9 @@ impl App {
             PreviewAction::Open => Click::Clip,
             PreviewAction::Folder => Click::Folder,
             PreviewAction::Copy => Click::CopyFile,
-            PreviewAction::Dismissed | PreviewAction::SaveElsewhere => return,
+            PreviewAction::Dismissed | PreviewAction::SaveElsewhere | PreviewAction::Share => {
+                return;
+            }
         };
         self.on_clip_click(id, click);
     }
@@ -8936,7 +8942,7 @@ impl App {
                         self.retire_offer(capture);
                         self.save_elsewhere(capture);
                     }
-                    PreviewAction::Folder | PreviewAction::Copy => {}
+                    PreviewAction::Folder | PreviewAction::Copy | PreviewAction::Share => {}
                 }
             }
             return;
@@ -8944,6 +8950,10 @@ impl App {
         let Some(last) = self.capture_mut(capture) else {
             return;
         };
+        if action == PreviewAction::Share {
+            self.begin_card_share(capture, false);
+            return;
+        }
         let from = (action == PreviewAction::Open).then(|| editor_from_card(last));
         last.preview_open = false;
         // The capture's card has ended; a clicked one plays its leave and lets its window go
@@ -8953,7 +8963,10 @@ impl App {
             self.preview = None;
         }
         match action {
-            PreviewAction::Dismissed | PreviewAction::Folder | PreviewAction::Copy => {}
+            PreviewAction::Dismissed
+            | PreviewAction::Folder
+            | PreviewAction::Copy
+            | PreviewAction::Share => {}
             PreviewAction::Open => {
                 let Some(from) = from else { return };
                 if from.file_coming || self.kept.get(capture).is_some() {

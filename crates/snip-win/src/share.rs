@@ -94,7 +94,26 @@ impl Prepared {
         Self::from_snapshot(snapshot)
     }
 
-    fn supply(mut self, data: &DataPackage) -> windows::core::Result<()> {
+    fn supply(
+        mut self,
+        data: &DataPackage,
+        released: Arc<dyn Fn() + Send + Sync>,
+    ) -> windows::core::Result<()> {
+        use windows::ApplicationModel::DataTransfer::ShareCompletedEventArgs;
+        let done = released.clone();
+        data.ShareCompleted(
+            &TypedEventHandler::<DataPackage, ShareCompletedEventArgs>::new(move |_, _| {
+                done();
+                Ok(())
+            }),
+        )?;
+        let cancelled = released.clone();
+        data.ShareCanceled(&TypedEventHandler::<DataPackage, IInspectable>::new(
+            move |_, _| {
+                cancelled();
+                Ok(())
+            },
+        ))?;
         let title = match self.kind {
             Media::Picture => "Screenshot",
             Media::Clip => "Screen recording",
@@ -114,6 +133,7 @@ impl Prepared {
         data.Destroyed(&TypedEventHandler::<DataPackage, IInspectable>::new(
             move |_, _| {
                 lock(&lease).take();
+                released();
                 Ok(())
             },
         ))?;
@@ -155,18 +175,21 @@ fn deliver<T, E>(pending: &Mutex<Option<T>>, supply: impl FnOnce(T) -> Result<()
 /// Call on the window thread, with the live editor, preview or clip HWND.
 /// Drop any previous session first. The failure callback posts to the
 /// window's mailbox and must never retain the window or access it directly.
-pub fn show(
+fn show(
     owner: isize,
     ready: Prepared,
     failed: impl Fn() + Send + 'static,
+    released: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<Session, WinError> {
-    show_inner(HWND(owner as *mut _), ready, failed).map_err(|e| WinError::from_win(FAILED, &e))
+    show_inner(HWND(owner as *mut _), ready, failed, released)
+        .map_err(|e| WinError::from_win(FAILED, &e))
 }
 
 fn show_inner(
     hwnd: HWND,
     ready: Prepared,
     failed: impl Fn() + Send + 'static,
+    released: Arc<dyn Fn() + Send + Sync>,
 ) -> windows::core::Result<Session> {
     // SAFETY: these queries take no pointers to caller data. A stale HWND returns zero.
     if hwnd.is_invalid() || unsafe { GetWindowThreadProcessId(hwnd, None) != GetCurrentThreadId() }
@@ -186,7 +209,9 @@ fn show_inner(
     >::new(move |_, args| {
         let request = args.ok().and_then(|args| args.Request());
         if let Ok(request) = request {
-            if deliver(&next, |ready| ready.supply(&request.Data()?)) {
+            if deliver(&next, |ready| {
+                ready.supply(&request.Data()?, released.clone())
+            }) {
                 return Ok(());
             }
             let _ = request.FailWithDisplayText(&HSTRING::from(FAILED));
@@ -213,11 +238,13 @@ pub struct Job {
     send: std::sync::mpsc::Sender<Reply>,
     wake: Arc<dyn Fn() + Send + Sync>,
     session: Option<Session>,
+    finished: bool,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 enum Reply {
     Ready(Prepared),
+    Released,
     Failed,
 }
 
@@ -256,8 +283,14 @@ impl Job {
             send,
             wake,
             session: None,
+            finished: false,
             cancelled,
         })
+    }
+
+    /// A target accepted the data, Windows cancelled, or the package was released.
+    pub fn finished(&self) -> bool {
+        self.finished
     }
 
     /// Called by the owner's wake handler. True once, when Windows opens.
@@ -266,16 +299,32 @@ impl Job {
         let Ok(reply) = self.replies.try_recv() else {
             return Ok(false);
         };
+        if matches!(reply, Reply::Released) {
+            self.finished = true;
+            return Ok(false);
+        }
         let Reply::Ready(ready) = reply else {
             return Err(WinError::failed(FAILED));
         };
         let failed = self.send.clone();
         let wake = self.wake.clone();
-        self.session = Some(show(owner, ready, move || {
-            if failed.send(Reply::Failed).is_ok() {
-                wake();
+        let ended = self.send.clone();
+        let post = self.wake.clone();
+        let released = Arc::new(move || {
+            if ended.send(Reply::Released).is_ok() {
+                post();
             }
-        })?);
+        });
+        self.session = Some(show(
+            owner,
+            ready,
+            move || {
+                if failed.send(Reply::Failed).is_ok() {
+                    wake();
+                }
+            },
+            released,
+        )?);
         Ok(true)
     }
 }
@@ -342,6 +391,27 @@ mod tests {
             wakes.recv_timeout(wait),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_package_release_completes_the_click_without_opening_a_second_picker()
+    -> Result<(), WinError> {
+        let (resume, wait) = std::sync::mpsc::channel::<()>();
+        let mut job = Job::start(
+            Arc::new(|| panic!("closed worker woke the window")),
+            move |_| {
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(5));
+                Err(WinError::failed(FAILED))
+            },
+        )?;
+        assert!(!job.finished());
+        assert!(!job.poll(0)?);
+        assert!(job.send.send(Reply::Released).is_ok());
+        assert!(!job.poll(0)?);
+        assert!(job.finished());
+        drop(job);
+        drop(resume);
         Ok(())
     }
 

@@ -157,9 +157,63 @@ impl App {
 }
 
 impl App {
+    fn current_card(&self, id: u64, clip: bool) -> bool {
+        if clip {
+            matches!(&self.clip_card, Some((shown, snip_render::PreviewNote::ClipSaved { .. })) if *shown == id)
+        } else {
+            self.clip_card.is_none()
+                && self
+                    .last
+                    .as_ref()
+                    .is_some_and(|last| last.id == id && last.preview_open)
+        }
+    }
+
+    pub(super) fn begin_card_share(&mut self, id: u64, clip: bool) {
+        use snip_win::share::{FAILED, PREPARING};
+        let Some(card) = self
+            .preview
+            .as_ref()
+            .filter(|_| self.current_card(id, clip))
+        else {
+            return;
+        };
+        let area = card.share_area();
+        let handle = self.handle();
+        let wake = std::sync::Arc::new(move || {
+            handle.post(move |app| {
+                let Some(card) = app.preview.as_ref().filter(|_| app.current_card(id, clip)) else {
+                    return;
+                };
+                if app.accepting_shell().is_err() {
+                    card.set_share(None);
+                    return;
+                }
+                // A save can start or fail before the worker hands its
+                // result back. Never fall back to an earlier file.
+                if !clip
+                    && let Some(last) = &app.last
+                    && let Err(why) =
+                        crate::sharing::can_share(last.saving, last.save_failed.is_some())
+                {
+                    card.set_share(None);
+                    app.show_toast(area, ToastSays::Say(ToastKind::Problem, why));
+                } else if card.poll_share().is_err() {
+                    app.show_toast(area, ToastSays::Say(ToastKind::Problem, FAILED));
+                }
+            });
+        });
+        let (job, says) = match self.share_preview(id, clip, wake) {
+            Ok(job) => (Some(job), ToastSays::Say(ToastKind::Note, PREPARING)),
+            Err(why) => (None, ToastSays::Say(ToastKind::Problem, why)),
+        };
+        card.set_share(job);
+        self.show_toast(area, says);
+    }
+
     /// A preview Share is non-terminal. Keep the card alive while the
     /// request is in flight and never use a different capture's pixels.
-    pub fn share_preview(
+    fn share_preview(
         &self,
         id: u64,
         clip: bool,
@@ -168,10 +222,6 @@ impl App {
         use snip_win::share::{Clip, FAILED, Job, Prepared};
         self.accepting_shell()?;
         if clip {
-            if !matches!(&self.clip_card, Some((shown, snip_render::PreviewNote::ClipSaved { .. })) if *shown == id)
-            {
-                return Err(FAILED);
-            }
             let (_, path) = self.clips.iter().find(|(i, _)| *i == id).ok_or(FAILED)?;
             let temp = snip_ipc::temporary_recordings_folder(&self.data_dir);
             let folder = self.settings.recording.folder.clone();
@@ -192,11 +242,7 @@ impl App {
             })
             .map_err(|_| FAILED);
         }
-        let last = self
-            .last
-            .as_ref()
-            .filter(|last| self.clip_card.is_none() && last.id == id && last.preview_open)
-            .ok_or(FAILED)?;
+        let last = self.last.as_ref().ok_or(FAILED)?;
         crate::sharing::can_share(last.saving, last.save_failed.is_some())?;
         crate::sharing::picture(&self.data_dir, last.bitmap.clone(), wake)
     }
