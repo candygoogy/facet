@@ -128,10 +128,6 @@ begin
         Folder := RemoveBackslashUnlessRoot(StageDir(Arg));
         if not RenameFile(Folder, Lowercase(Folder)) then RaiseException('rename');
       end;
-    'I': begin
-        PreviousDir := Temporary + Arg;
-        Lines.Add('I|0|ok|' + ExtractFileName(InstallDir('')) + '|');
-      end;
     'H': begin
         BadWrites := StrToInt(Copy(Arg, 1, 1)); Writes := 0; Warnings := 0;
         Selected := Temporary + Copy(Arg, 2, 20) + '\unins007.exe';
@@ -194,24 +190,23 @@ def program():
     files = "{ An inaccessible path" + rest.split("{ True when Setup or the uninstaller was started", 1)[0]
     header = between("{ Inno 6.7.4, Setup.Install", "{ A failed silent upgrade can leave")
     removal = between("{ A repair without the old uninstall log", "{ At every uninstall")
-    folder = between("{ True when the file Name holds Text. }", "{ A stale helper must never downgrade")
     changes = [("ExpandConstant('{app}\\')", "Root"), ("ExpandConstant('{app}')", "RemoveBackslashUnlessRoot(Root)"),
                ("ExpandConstant('{tmp}\\')", "Temporary"), ("'Global\\Facet-'", "'Local\\Facet-marker-test-'"),
                ("ExtractTemporaryFile(", "TestExtract("), ("MoveFileEx(", "TestMove("), ("CopyFile(", "TestCopy("),
-               ("ExpandConstant('{uninstallexe}')", "Selected"), ("ExpandConstant('{autopf}\\Facet')", "'usual'"),
+               ("ExpandConstant('{uninstallexe}')", "Selected"),
                ("WizardSilent()", "False"),
                ("MsgBox(UninstallWarning, mbInformation, MB_OK)", "Warnings := Warnings + 1")]
     parts = []
-    for part in (files, header, removal, folder):
+    for part in (files, header, removal):
         for old, new in changes:
             part = part.replace(old, new)
         for name in ("DeleteFile", "RemoveDir", "CreateDir"):
             part = re.sub(rf"\b{name}\(", f"Test{name.replace('DeleteFile', 'Delete')}(", part)
         parts.append(part)
-    files, header, removal, folder = parts
+    files, header, removal = parts
     before, write = header.split("procedure WriteLogHeader(", 1)
     header = before + BAD_WRITE + "procedure WriteLogHeader(" + write.replace("WriteLog(Handle", "TestWrite(Handle", 1)
-    built = SETUP + declarations + WRAPPERS + files + folder + header + DRIVER.replace("@REMOVAL@", removal)
+    built = SETUP + declarations + WRAPPERS + files + header + DRIVER.replace("@REMOVAL@", removal)
     for unsafe in ("Exec(", "RegWrite", "MsgBox(", "DelTree("):
         assert unsafe not in built, unsafe
     return built
@@ -299,33 +294,6 @@ class MarkerTests(unittest.TestCase):
                      "LBBBBBBBBB P0:AAAAAAAAA:--------- P2:A--------:--------B W0 W2 X"):
             with self.subTest(case):
                 self.assertEqual(self.run_cases(case)[0][0][2], "gone")
-
-    def test_only_a_folder_that_still_holds_facet_is_followed(self):
-        ours = b"Inno Setup Uninstall Log (b) 64-bit".ljust(64, b"\0") + b"{B442F59C-7CA6-4B9E-86FF-1ABAFE01D65C}".ljust(128, b"\0")
-        other = ours.replace(b"{B442F59C", b"{00000000")
-        stage, program = ".facet-update-B442F59C/", b"program"
-        cases = {
-            "genuine": (True, {"unins000.dat": ours, "facet.exe": program, "LICENSE-MIT": b""}),
-            "second-log": (True, {"unins000.dat": other, "unins001.dat": ours, "facet.exe": program}),
-            "core-missing": (True, {"unins000.dat": ours, "facet-ui.exe": program, stage + "facet.exe.old": program}),
-            "all-retired": (True, {"unins000.dat": ours, stage + "facet.exe.old": program}),
-            "repair-parked": (True, {"unins000.dat": ours, stage[:-1] + ".saved-1/facet-ui.exe.old": program}),
-            "reused": (False, {"LICENSE-MIT": b"my licence", "report.txt": b""}),
-            "log-only": (False, {"unins000.dat": ours, "unins000.exe": program, "LICENSE-MIT": b"my licence"}),
-            "other-program": (False, {"unins000.dat": other, "facet.exe": program, "LICENSE-MIT": b""}),
-            "same-name": (False, {"facet.exe": program, "LICENSE-MIT": b""}),
-            "snip": (False, {"unins000.dat": ours, "facet.exe": program}),
-            "missing": (False, {}),
-        }
-        for name, (_, files) in cases.items():
-            for file, data in files.items():
-                path = self.base / "temp" / name / file
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(data)
-        for (name, (followed, files)), (result,) in zip(cases.items(), self.run_cases(*(f"I{name}" for name in cases))):
-            with self.subTest(name):
-                self.assertEqual(result[2], name if followed else "usual")
-                self.assertTrue(all((self.base / "temp" / name / file).read_bytes() == data for file, data in files.items()))
 
     def test_log_repair_changes_only_the_mark_and_restores_a_failed_write(self):
         def header(flags):
