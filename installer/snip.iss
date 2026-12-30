@@ -410,6 +410,25 @@ begin
   CloseHandle(Token);
 end;
 
+{ Only a successful Setup reaches ssDone. Until then an update can still
+  roll back, so leave the previous version's shell entries alone. }
+<event('CurStepChanged')>
+procedure RegisterFacetShell(CurStep: TSetupStep);
+var
+  Code: Integer;
+begin
+  if (CurStep = ssDone) and not HandElevated() then
+  begin
+    if not Exec(ExpandConstant('{app}\facet.exe'), '--register-shell', '',
+      SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+    begin
+      Log('Facet shell registration failed (' + IntToStr(Code) + ').');
+      if not WizardSilent() then
+        MsgBox('Facet was installed, but Windows couldn''t add all its shortcuts. Run Setup again to retry.', mbError, MB_OK);
+    end;
+  end;
+end;
+
 function InitializeSetup(): Boolean;
 var
   I: Integer;

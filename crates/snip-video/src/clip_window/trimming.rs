@@ -276,12 +276,23 @@ fn run_pending_trim(
     cancel: &AtomicBool,
     percent: &dyn Fn(u32),
 ) -> Result<PendingTrim, MediaError> {
+    write_trim(src, range, cancel, percent, None)
+}
+
+pub(super) fn write_trim(
+    src: &Path,
+    range: TrimRange,
+    cancel: &AtomicBool,
+    percent: &dyn Fn(u32),
+    destination: Option<&Path>,
+) -> Result<PendingTrim, MediaError> {
     // A replacement trim waits for this worker to finish after Cancel.
     if cancel.load(Ordering::Relaxed) {
         return Err(MediaError::Cancelled);
     }
-    let (temp, reservation) = snip_media::reserve_temporary(|| trim_temp_path(src))
-        .map_err(|e| MediaError::Disk(format!("cannot reserve a trimmed copy: {e}")))?;
+    let (temp, reservation) =
+        snip_media::reserve_temporary(|| trim_temp_path(destination.unwrap_or(src)))
+            .map_err(|e| MediaError::Disk(format!("cannot reserve a trimmed copy: {e}")))?;
     drop(reservation);
     trim_cancellable(src, range, &temp, cancel, trim_feedback(cancel, percent)).inspect_err(
         |_| {
@@ -296,7 +307,17 @@ fn run_pending_trim(
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&temp);
         })
-        .and_then(|copy| copy.place(src))
+        .and_then(|mut copy| {
+            let Some(to) = destination else {
+                return copy.place(src);
+            };
+            if let Err(error) = move_new(&copy.path, to) {
+                copy.discard();
+                return Err(error);
+            }
+            copy.path = to.to_path_buf();
+            Ok(copy)
+        })
         .map_err(|e| MediaError::Disk(format!("cannot place the trimmed copy: {e}")))?;
     if cancel.load(Ordering::Relaxed) {
         placed.discard();
@@ -381,7 +402,13 @@ pub(super) fn report_trim(
             copy.discard();
             TrimEnd::Cancelled
         }
-        Ok(copy) => TrimEnd::Saved(copy),
+        Ok(copy) => match copy.pin() {
+            Ok(ready) => TrimEnd::Saved(ready),
+            Err(error) => {
+                warn!(kind = ?error.kind(), "clip: trim changed before opening");
+                TrimEnd::Failed
+            }
+        },
         Err(MediaError::Cancelled) => TrimEnd::Cancelled,
         Err(e) => {
             warn!(cause = e.category(), "clip: cannot trim");
@@ -404,7 +431,7 @@ pub(super) fn is_handle(id: ControlId) -> bool {
 /// How a trim job ended.
 pub(super) enum TrimEnd {
     /// The trimmed copy is there.
-    Saved(PendingTrim),
+    Saved(ReadyTrim),
     /// Cancelled: no file.
     Cancelled,
     /// Failed: no file.
@@ -471,7 +498,31 @@ pub(super) struct PendingTrim {
     pub(super) cleaned: Option<Sender<()>>,
 }
 
+/// The lock is dropped first so cleanup can reopen the verified name
+/// with DELETE access, even if an unread result dies in the queue.
+pub(super) struct ReadyTrim {
+    pin: Arc<std::fs::File>,
+    copy: PendingTrim,
+}
+
+impl ReadyTrim {
+    pub(super) fn keep(self) -> PathBuf {
+        self.copy.keep()
+    }
+
+    fn discard(self) {
+        drop(self.pin);
+        self.copy.discard();
+    }
+}
+
 impl PendingTrim {
+    fn pin(self) -> std::io::Result<ReadyTrim> {
+        let held = self.file.as_ref().ok_or(std::io::ErrorKind::NotFound)?;
+        let pin = Arc::new(crate::clip_file::pin(held, &self.path)?);
+        Ok(ReadyTrim { pin, copy: self })
+    }
+
     pub(super) fn new(path: PathBuf) -> std::io::Result<Self> {
         let file = crate::clip_file::hold(&path)?;
         Ok(Self {
@@ -661,6 +712,8 @@ impl State {
             return;
         };
         let (src, range) = (self.path.clone(), t.range);
+        let guard = self.external.clone();
+        let owner = self.hwnd.0 as isize;
         self.jobs += 1;
         let id = self.jobs;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -675,7 +728,21 @@ impl State {
                     let _ = tx.send(Done::TrimProgress(id, percent));
                     wake();
                 };
-                let r = run_pending_trim(&src, range, &flag, &told);
+                let r = if guard.is_some() {
+                    let suggestion = trimmed_path(&src);
+                    let name = suggestion
+                        .file_stem()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Trimmed video");
+                    let folder = src.parent().unwrap_or(Path::new(""));
+                    match snip_output::save_video_dialog(owner, name, folder) {
+                        Some(to) => write_trim(&src, range, &flag, &told, Some(&to)),
+                        None => Err(MediaError::Cancelled),
+                    }
+                } else {
+                    run_pending_trim(&src, range, &flag, &told)
+                };
+                drop(guard);
                 info!(
                     ms = t0.elapsed().as_millis() as u64,
                     frames = range.last - range.first + 1,
@@ -731,24 +798,28 @@ impl State {
             TrimEnd::Saved(_) if cancelled => {}
             // A temporary clip (auto-save off) was copied, never saved: its trimmed copy
             // takes its place on the clipboard.
-            TrimEnd::Saved(copy) if self.bar_state.temporary => {
+            TrimEnd::Saved(copy) => {
+                // Both consumers run asynchronously. Hold the verified name
+                // until the last of them has opened or published it.
+                self.opening_trim = Some(Arc::clone(&copy.pin));
                 let path = copy.keep();
                 self.open_trimmed(path.clone(), now);
-                self.copy_file(path, job.ticket);
+                if self.bar_state.temporary {
+                    self.copy_file(path, job.ticket);
+                } else {
+                    self.show_toast(ToastKind::Done, SAVED);
+                }
             }
-            TrimEnd::Saved(copy) => {
-                self.open_trimmed(copy.keep(), now);
-                self.show_toast(ToastKind::Done, SAVED);
-            }
-            TrimEnd::Cancelled => {}
-            TrimEnd::Failed => {
+            TrimEnd::Cancelled if cancelled => {}
+            TrimEnd::Failed | TrimEnd::Cancelled => {
                 if self.trim.is_some() {
                     self.set_busy(None, now);
                     self.relayout_bar();
                     self.sync_timeline_motion(now);
                     self.parts.push(self.timeline_area());
                 }
-                if !cancelled {
+                if !cancelled && matches!(end, TrimEnd::Failed) {
+                    self.failed_save = true;
                     self.show_toast(ToastKind::Problem, SAVE_FAILED);
                 }
             }
@@ -775,6 +846,10 @@ impl State {
         let shown = self.shown_image;
         self.images.retain(|(k, _)| Some(*k) == shown);
         self.path = path;
+        self.failed_save = false;
+        if self.external.is_some() {
+            self.external = Some(Default::default());
+        }
         let title = HSTRING::from(clip_title(&self.path));
         // SAFETY: our window, on its thread; the string lives through the call. The
         // WM_SETTEXT it sends finds the state borrowed and goes to the default handling.

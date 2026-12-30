@@ -3,11 +3,11 @@
 //!
 //! The look is a picture card:
 //! the capture on top, below it a status icon (built like a WinUI InfoBar's), two lines of
-//! text and a close button, then "Mark up", a standard button (and "Save elsewhere" first,
-//! the one accent button, when the save failed). Sizes are DIPs.
+//! text and a close button, then Mark up and Share. A failed save offers Save elsewhere
+//! in the accent colour followed by Mark up. Sizes are DIPs.
 //!
 //! A saved screen recording has the same card in a recording layout: its
-//! thumbnail, "Screen recording saved", and Open, Copy and the folder ("Open screen
+//! thumbnail, "Screen recording saved", and Open, Copy, Share and the folder ("Open screen
 //! recordings folder", an icon button with that tooltip) in one row.
 //! A recording that ended with a message shows only the status, its title and its line. Colours are WinUI 3 (Fluent)
 //! theme resources, named beside each, as `[b, g, r, a]` with straight alpha.
@@ -66,14 +66,14 @@ pub enum PreviewNote {
         black: bool,
     },
     /// A screen recording was saved: the card shows its thumbnail and offers
-    /// Open, Copy and "Open screen recordings folder". With a warning (the recording
+    /// Open, Copy, Share and "Open screen recordings folder". With a warning (the recording
     /// stopped early, or has no sound) the card says it, with the caution mark, instead of
     /// "Screen recording saved"; the picture and the buttons stay, as the file exists.
     ClipSaved {
         /// What went wrong while it recorded, if anything.
         warning: Option<ClipWarning>,
         /// The clip is a temporary copy (auto-save off): it was copied, never saved, so the
-        /// card offers Open and Copy only, in one row.
+        /// card offers Open, Copy and Share in one row.
         temporary: bool,
     },
     /// A recording ended with a message: its title and line, with no picture
@@ -119,7 +119,7 @@ impl ClipWarning {
     }
 }
 
-/// What became of a card. Each card ends with exactly one.
+/// Share keeps the card open. Every other action ends it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewAction {
     /// "Mark up", or a click on the card outside its buttons (as Snipping
@@ -131,6 +131,8 @@ pub enum PreviewAction {
     Folder,
     /// A recording's "Copy": the clip's file on the clipboard.
     Copy,
+    /// Hand a completed screenshot or video to Windows.
+    Share,
     /// Closed with its close button, or timed out.
     Dismissed,
 }
@@ -404,7 +406,7 @@ fn has_media(note: &PreviewNote) -> bool {
 fn button_rows(note: &PreviewNote) -> u8 {
     match note {
         PreviewNote::ClipMessage { .. } => 0,
-        // Open, Copy and the folder as an icon button share one row.
+        // Open, Copy and the icon buttons share one row.
         _ => 1,
     }
 }
@@ -1051,15 +1053,13 @@ pub fn preview_layout(card: Rect, scale_percent: u32, note: &PreviewNote) -> Pre
     let buttons = if matches!(note, PreviewNote::ClipMessage { .. }) {
         Vec::new()
     } else if let PreviewNote::ClipSaved { temporary, .. } = note {
-        // Open and Copy share the row equally; the folder, when there is one, is a square
-        // icon button at its end. Nothing is accent: the clip is already saved.
-        let end = if *temporary {
-            right
-        } else {
-            right - BUTTON_HEIGHT_DIP - BUTTON_GAP_DIP
-        };
+        // Open and Copy divide the space before the square icon buttons.
+        let slot = BUTTON_HEIGHT_DIP + BUTTON_GAP_DIP;
+        let share_right = if *temporary { right } else { right - slot };
+        let end = share_right - slot;
         let middle = (left + end) / 2.0;
-        let mut buttons = vec![
+        let mut buttons = Vec::with_capacity(3 + usize::from(!temporary));
+        buttons.extend([
             button(
                 PreviewAction::Open,
                 left,
@@ -1076,7 +1076,18 @@ pub fn preview_layout(card: Rect, scale_percent: u32, note: &PreviewNote) -> Pre
                 CLIP_COPY,
                 None,
             ),
-        ];
+            PreviewButton {
+                icon_only: true,
+                ..button(
+                    PreviewAction::Share,
+                    share_right - BUTTON_HEIGHT_DIP,
+                    share_right,
+                    false,
+                    snip_win::share::LABEL,
+                    Some(snip_win::share::GLYPH),
+                )
+            },
+        ]);
         if !temporary {
             buttons.push(PreviewButton {
                 icon_only: true,
@@ -1111,16 +1122,24 @@ pub fn preview_layout(card: Rect, scale_percent: u32, note: &PreviewNote) -> Pre
             ),
         ]
     } else {
-        // A standard button: nothing on the card needs the user, the capture is already
-        // copied (and saved).
-        vec![button(
-            PreviewAction::Open,
-            left,
-            right,
-            false,
-            MARKUP_AND_SHARE,
-            Some(PEN_GLYPH),
-        )]
+        vec![
+            button(
+                PreviewAction::Open,
+                left,
+                middle - BUTTON_GAP_DIP / 2.0,
+                false,
+                MARKUP_AND_SHARE,
+                Some(PEN_GLYPH),
+            ),
+            button(
+                PreviewAction::Share,
+                middle + BUTTON_GAP_DIP / 2.0,
+                right,
+                false,
+                snip_win::share::LABEL,
+                Some(snip_win::share::GLYPH),
+            ),
+        ]
     };
     let media = if has_media(note) {
         at(
@@ -1958,8 +1977,11 @@ mod tests {
         assert_eq!(l.title, rect(44, 212, 308, 232));
         assert_eq!(l.message, rect(44, 232, 308, 252));
         assert_eq!(l.close, rect(320, 206, 352, 238));
-        assert_eq!(l.buttons.len(), 1);
-        assert_eq!(l.buttons[0].rect, rect(16, 268, 344, 300));
+        assert_eq!(l.buttons.len(), 2);
+        assert_eq!(l.buttons[0].rect, rect(16, 268, 176, 300));
+        assert_eq!(l.buttons[1].rect, rect(184, 268, 344, 300));
+        assert_eq!(l.buttons[1].action, PreviewAction::Share);
+        assert!(!l.buttons[1].accent);
         assert_eq!(l.buttons[0].action, PreviewAction::Open);
         // A standard button: accent is kept for a failed save's "Save elsewhere".
         assert!(!l.buttons[0].accent);
@@ -1984,11 +2006,11 @@ mod tests {
         );
     }
 
-    /// A saved recording's card has its picture, and Open, Copy and the folder ("Open screen
+    /// A saved recording's card has its picture, and Open, Copy, Share and the folder ("Open screen
     /// recordings folder", an icon button) in one row, none of them accent; a click
     /// elsewhere opens the clip.
     #[test]
-    fn a_saved_recording_has_three_buttons() {
+    fn a_saved_recording_has_four_buttons() {
         let saved = PreviewNote::ClipSaved {
             warning: None,
             temporary: false,
@@ -2006,15 +2028,21 @@ mod tests {
             vec![
                 (
                     PreviewAction::Open,
-                    rect(16, 288, 156, 320),
+                    rect(16, 288, 136, 320),
                     false,
                     CLIP_OPEN
                 ),
                 (
                     PreviewAction::Copy,
-                    rect(164, 288, 304, 320),
+                    rect(144, 288, 264, 320),
                     false,
                     CLIP_COPY
+                ),
+                (
+                    PreviewAction::Share,
+                    rect(272, 288, 304, 320),
+                    false,
+                    snip_win::share::LABEL
                 ),
                 (
                     PreviewAction::Folder,
@@ -2026,7 +2054,12 @@ mod tests {
         );
         assert_eq!(l.hit(Point { x: 100, y: 100 }), Some(PreviewAction::Open));
         assert_eq!(l.hit(Point { x: 330, y: 300 }), Some(PreviewAction::Folder));
-        // Only the folder is an icon button, named and tipped by its label.
+        // Both icon buttons have names and tips.
+        assert_eq!(
+            l.tip_at(Point { x: 288, y: 300 }).map(|b| b.label),
+            Some("Share")
+        );
+        assert_eq!(l.name_at(Point { x: 288, y: 300 }), Some("Share"));
         let tipped = l.tip_at(Point { x: 330, y: 300 }).map(|b| b.label);
         assert_eq!(tipped, Some(CLIP_FOLDER));
         assert_eq!(l.name_at(Point { x: 330, y: 300 }), Some(CLIP_FOLDER));
@@ -2055,7 +2088,7 @@ mod tests {
         }
     }
 
-    /// A temporary recording's card (auto-save off: copied, never saved) has Open and Copy
+    /// A temporary recording's card (auto-save off: copied, never saved) has Open, Copy and Share
     /// side by side as a saved one has, and no "Open screen recordings folder": one row of
     /// buttons, the card as tall.
     #[test]
@@ -2071,8 +2104,9 @@ mod tests {
         assert_eq!(
             got,
             [
-                (PreviewAction::Open, rect(16, 288, 176, 320)),
-                (PreviewAction::Copy, rect(184, 288, 344, 320)),
+                (PreviewAction::Open, rect(16, 288, 156, 320)),
+                (PreviewAction::Copy, rect(164, 288, 304, 320)),
+                (PreviewAction::Share, rect(312, 288, 344, 320)),
             ]
         );
         assert_eq!(l.hit(Point { x: 100, y: 330 }), Some(PreviewAction::Open));
@@ -2083,7 +2117,7 @@ mod tests {
                         word word word word word word word word word word word word word word \
                         word word word word word word word word word word word word word word";
 
-    /// The review of 7a-card: a clip saved after a problem keeps its picture and its three
+    /// The review of 7a-card: a clip saved after a problem keeps its picture and its four
     /// buttons, and says the problem with the caution mark.
     #[test]
     fn a_saved_recording_with_a_warning_keeps_its_buttons() {
@@ -2105,6 +2139,7 @@ mod tests {
             [
                 PreviewAction::Open,
                 PreviewAction::Copy,
+                PreviewAction::Share,
                 PreviewAction::Folder
             ]
         );
@@ -2199,6 +2234,7 @@ mod tests {
         let at = |x, y| l.name_at(Point { x, y });
         assert_eq!(at(330, 220), Some("Close"));
         assert_eq!(at(100, 280), Some(MARKUP_AND_SHARE));
+        assert_eq!(at(270, 280), Some("Share"));
         assert_eq!(at(100, 100), None);
         let l = preview_layout(rect(0, 0, 360, 336), 100, &failed_save());
         assert_eq!(l.name_at(Point { x: 100, y: 300 }), Some(SAVE_ELSEWHERE));

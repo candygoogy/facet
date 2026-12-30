@@ -8,7 +8,6 @@
 
 pub mod bar_swap;
 pub mod border;
-mod clip_file;
 pub mod clip_window;
 pub mod control_bar;
 pub mod countdown;
@@ -22,5 +21,7 @@ pub mod link;
 pub mod session;
 #[cfg(test)]
 mod test_dir;
+
+use snip_win::transfer_file::identity as clip_file;
 
 pub use helper::{Launch, USAGE, parse_args, parse_command, run};

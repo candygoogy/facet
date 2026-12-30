@@ -94,6 +94,7 @@ use crate::editor_window::{Editor, EditorOptions, EditorRequest, EditorSource, S
 use crate::frame_pacing::log_entrance_frames;
 use crate::frame_trace;
 use crate::idle_trim::{self, IdleTrim};
+mod explorer;
 mod recovery;
 use recovery::Offer;
 
@@ -4286,6 +4287,14 @@ impl App {
             // A launch starts the helper itself; this is for one handed over to Core.
             Command::Window(window) => self.open_ui(window),
             Command::Open(path) => self.open_picture_command(path),
+            Command::Shell(action) => {
+                if let Err(why) = action.run(self, App::external_clip) {
+                    self.show_toast(
+                        self.toast_area(),
+                        ToastSays::Say(snip_render::ToastKind::Problem, why),
+                    );
+                }
+            }
             // Its own launch does the work, after ending Core; one handed over is dropped.
             Command::UninstallCleanup => info!("uninstall-cleanup: not done by Core"),
         }
@@ -5480,6 +5489,17 @@ impl App {
         Ok(())
     }
 
+    /// The external callback for shell_launch::Action::run. Never send
+    /// Explorer's file through the normal, mutable recording path.
+    pub fn external_clip(&mut self, path: PathBuf) -> Result<(), &'static str> {
+        if self.quit || self.unsaved_round.as_ref().is_some_and(|round| round.quit) {
+            return Err("Facet is closing. Try again in a moment");
+        }
+        let endings = self.recorder.open_external_clip(&path);
+        self.show_endings(endings);
+        Ok(())
+    }
+
     /// Handles `facet open <file>` when this launch started Core cold: decodes off the UI
     /// thread and opens the editor (or shows a short problem toast if the file cannot open).
     fn open_picture_command(&mut self, path: PathBuf) {
@@ -6636,10 +6656,14 @@ impl App {
         self.clip_card.clone()
     }
 
-    /// A recording's corner card ended with `action` (its window reports it through the
+    /// Share keeps a recording's corner card open. Other actions end it (reported through the
     /// mailbox; tests call it): Open plays the clip, Folder shows it in Explorer, Copy puts
     /// its file on the clipboard, as the notification's buttons do.
     pub fn on_clip_card(&mut self, id: u64, action: PreviewAction) {
+        if action == PreviewAction::Share {
+            self.begin_card_share(id, true);
+            return;
+        }
         if self
             .clip_card
             .as_ref()
@@ -6655,7 +6679,9 @@ impl App {
             PreviewAction::Open => Click::Clip,
             PreviewAction::Folder => Click::Folder,
             PreviewAction::Copy => Click::CopyFile,
-            PreviewAction::Dismissed | PreviewAction::SaveElsewhere => return,
+            PreviewAction::Dismissed | PreviewAction::SaveElsewhere | PreviewAction::Share => {
+                return;
+            }
         };
         self.on_clip_click(id, click);
     }
@@ -8920,7 +8946,7 @@ impl App {
                         self.retire_offer(capture);
                         self.save_elsewhere(capture);
                     }
-                    PreviewAction::Folder | PreviewAction::Copy => {}
+                    PreviewAction::Folder | PreviewAction::Copy | PreviewAction::Share => {}
                 }
             }
             return;
@@ -8928,6 +8954,10 @@ impl App {
         let Some(last) = self.capture_mut(capture) else {
             return;
         };
+        if action == PreviewAction::Share {
+            self.begin_card_share(capture, false);
+            return;
+        }
         let from = (action == PreviewAction::Open).then(|| editor_from_card(last));
         last.preview_open = false;
         // The capture's card has ended; a clicked one plays its leave and lets its window go
@@ -8937,7 +8967,10 @@ impl App {
             self.preview = None;
         }
         match action {
-            PreviewAction::Dismissed | PreviewAction::Folder | PreviewAction::Copy => {}
+            PreviewAction::Dismissed
+            | PreviewAction::Folder
+            | PreviewAction::Copy
+            | PreviewAction::Share => {}
             PreviewAction::Open => {
                 let Some(from) = from else { return };
                 if from.file_coming || self.kept.get(capture).is_some() {

@@ -125,6 +125,7 @@ mod keys;
 mod measure;
 mod row_copy;
 mod scan_glow;
+mod sharing;
 mod unsaved;
 
 const CLASS: PCWSTR = w!("snip editor");
@@ -1407,6 +1408,9 @@ impl Editor {
         };
         let mut show_ms = None;
         if options.show {
+            if let Err(e) = snip_win::taskbar::identify(hwnd.0 as isize) {
+                warn!("editor: cannot group taskbar button: {e}");
+            }
             let show_started = Instant::now();
             // Full-screen verdict and verified HWND travel together (`Option<isize>`) and
             // are validated through the shared `decide_editor_foreground` guard so a switch

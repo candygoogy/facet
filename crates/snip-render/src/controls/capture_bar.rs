@@ -213,6 +213,7 @@ fn face(id: ControlId) -> (&'static str, char) {
         | ControlId::ClipGif
         | ControlId::ClipCopy
         | ControlId::ClipSaveAs
+        | ControlId::ClipShare
         | ControlId::ClipFolder
         | ControlId::ClipDelete
         | ControlId::TrimApply

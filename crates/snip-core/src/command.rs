@@ -43,6 +43,8 @@ pub enum Command {
     Window(UiWindow),
     /// `open <file>`: open a PNG, JPG, BMP or WebP picture in the editor.
     Open(PathBuf),
+    /// An Explorer document or an explicit taskbar task.
+    Shell(crate::shell_launch::Action),
     /// `uninstall-cleanup`: what the uninstaller runs first. Ends the
     /// running Core, puts back every Windows setting the journal records, and exits. Run by
     /// its own launch, never handed to Core.
@@ -124,6 +126,7 @@ pub fn window_may_carry(command: &Command) -> bool {
             | Command::Resume
             | Command::Quit
             | Command::Open(_)
+            | Command::Shell(_)
             | Command::Screenclip(Switch::On | Switch::Off)
     )
 }
@@ -133,6 +136,9 @@ pub fn parse_command(args: &[String]) -> Result<Command, String> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         [] => Ok(Command::Start),
+        ["--task" | "--open-with", ..] => crate::shell_launch::Action::parse(args)
+            .map(Command::Shell)
+            .map_err(String::from),
         // A click on a notification while Core is not running: Windows starts the
         // activator's command line, and COM adds `-Embedding`. Core starts and registers
         // the activator; Windows then hands it the click.

@@ -163,6 +163,9 @@ pub fn request_for(command: &Command) -> Option<Request> {
             delay_seconds: delay.unwrap_or(0),
         },
         Command::Record { mode } => Request::Record { mode: *mode },
+        Command::Shell(action) => Request::Shell {
+            args: action.arguments(),
+        },
         Command::Open(path) => Request::OpenPicture {
             path: path.to_string_lossy().into_owned(),
         },
@@ -214,6 +217,17 @@ pub(crate) fn answer_client(
             Some(false) => refused("Pin to screen is off in the settings"),
             None => refused(CLOSING),
         },
+        Request::Shell { args } => {
+            let action = match crate::shell_launch::Action::parse(&args) {
+                Ok(action) => action,
+                Err(reason) => return refused(reason),
+            };
+            match app.call(move |a| action.run(a, App::external_clip)) {
+                Some(Ok(())) => Reply::Ok,
+                Some(Err(reason)) => refused(reason),
+                None => refused(CLOSING),
+            }
+        }
         Request::OpenPicture { path } => {
             crate::open_picture::serve_open_picture(app, Path::new(&path), client())
         }
@@ -392,6 +406,38 @@ mod tests {
         }
         assert_eq!(update_permission(false, true), refused("unsaved"));
         assert_eq!(update_permission(false, false), Reply::Ok);
+    }
+
+    #[test]
+    fn explorer_requests_use_only_the_checked_pipe_and_round_trip_without_path_loss() {
+        use crate::shell_launch::Action;
+        use crate::{parse_command, window_may_carry};
+        for args in [
+            [
+                "--open-with".into(),
+                format!(r"D:\{}Foto è 画像.png", "one folder\\".repeat(55)),
+            ],
+            [
+                "--open-with".into(),
+                r"\\Server\Shared folder\Fête.MP4".into(),
+            ],
+            ["--task".into(), "screenshot".into()],
+            ["--task".into(), "recording".into()],
+            ["--task".into(), "colour".into()],
+            ["--task".into(), "settings".into()],
+        ] {
+            let cmd = parse_command(&args).unwrap();
+            assert!(!window_may_carry(&cmd));
+            let request = request_for(&cmd).unwrap();
+            let wire = snip_ipc::encode_request(&request);
+            let body = snip_ipc::read_frame(&mut wire.as_slice()).unwrap();
+            let Request::Shell { args: received } = snip_ipc::decode_request(&body).unwrap() else {
+                panic!("unexpected command");
+            };
+            assert_eq!(received, args);
+            assert_eq!(cmd, Command::Shell(Action::parse(&received).unwrap()));
+        }
+        assert!(parse_command(&["--register-shell".into()]).is_err());
     }
 
     #[test]

@@ -108,6 +108,21 @@ fn take_update(args: &mut Vec<String>, restarted: bool) -> bool {
     show
 }
 
+/// Only shell launches may wait for the taskbar menu. Settings starts
+/// the helper directly, without starting Core or showing Home first.
+fn prepare_launch(
+    command: Command,
+    before: impl FnOnce(&snip_core::shell_launch::Action) -> Result<(), &'static str>,
+) -> Result<Command, &'static str> {
+    if let Command::Shell(action) = &command {
+        before(action)?;
+        if *action == snip_core::shell_launch::Action::Task(snip_win::taskbar::Task::Settings) {
+            return Ok(Command::Window(UiWindow::Settings));
+        }
+    }
+    Ok(command)
+}
+
 fn main() -> ExitCode {
     snip_win::mark_test_hooks!();
     // Windows' own error boxes stay away (Microsoft's advice for every program): a helper
@@ -123,6 +138,14 @@ fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(status) = snip_ocr::worker_main(&args) {
         return status;
+    }
+    // Setup can run after [Run] has already started Core. Registration is
+    // local to this exact invocation, before the instance or data folder.
+    if args == [snip_core::shell_setup::INSTALL] {
+        return match std::env::current_exe() {
+            Ok(exe) if snip_core::shell_setup::install(&exe).is_ok() => ExitCode::SUCCESS,
+            _ => ExitCode::FAILURE,
+        };
     }
     let restarted = args.first().is_some_and(|a| a == RESTARTED);
     if restarted {
@@ -148,7 +171,21 @@ fn main() -> ExitCode {
             let resolved = std::path::absolute(&path).unwrap_or(path);
             Command::Open(resolved)
         }
-        Ok(c) => c,
+        Ok(c) => match prepare_launch(c, snip_core::shell_launch::Action::before_launch) {
+            Ok(command) => command,
+            Err(why) => {
+                message(why);
+                return ExitCode::FAILURE;
+            }
+        },
+        Err(e)
+            if args
+                .first()
+                .is_some_and(|s| matches!(s.as_str(), "--task" | "--open-with")) =>
+        {
+            message(&e);
+            return ExitCode::from(2);
+        }
         // A link comes from outside: its text is never shown back.
         Err(e) if args.first().is_some_and(|a| a == "--uri") => {
             print_to_console(&format!("facet: {e}\n"));
@@ -232,7 +269,7 @@ fn main() -> ExitCode {
     let mut options = Options::core();
     options.ran_before = ran_before;
     // A start after a crash shows nothing; the first-run page waits for the next start.
-    options.first_run_page = !restarted;
+    options.first_run_page = !restarted && !matches!(command, Command::Shell(_));
     let windows = options.windows;
     let mut app = match App::start_with(settings_path, data_dir, options) {
         Ok(app) => app,
@@ -316,7 +353,11 @@ fn launch(
             }
             let delay = pipe_poll(started.elapsed());
             if delay.is_zero() {
-                print_to_console("Facet did not answer\n");
+                if matches!(command, Command::Shell(_)) {
+                    message("Facet is busy or closing. Try again in a moment");
+                } else {
+                    print_to_console("Facet did not answer\n");
+                }
                 return Err(ExitCode::FAILURE);
             }
             std::thread::sleep(delay);
@@ -369,6 +410,18 @@ fn send_to_core(request: &snip_ipc::Request, command: &Command) -> Option<ExitCo
     };
     match snip_ipc::send_command(&name, request, timeout, allow_front) {
         Err(IpcError::NoServer) => None,
+        Ok(Reply::Refused { reason }) if matches!(command, Command::Shell(_)) => {
+            message(if reason.is_empty() {
+                "Facet couldn’t do that"
+            } else {
+                &reason
+            });
+            Some(ExitCode::FAILURE)
+        }
+        Err(_) if matches!(command, Command::Shell(_)) => {
+            message("Facet is busy or closing. Try again in a moment");
+            Some(ExitCode::FAILURE)
+        }
         Ok(Reply::OpenFailed { error }) => {
             if let Command::Open(path) = command {
                 print_to_console(&format!("facet: {}\n", cli_error_message(path, &error)));
@@ -489,6 +542,16 @@ fn uninstall_cleanup(folders: &Folders, silent: bool) -> ExitCode {
             && wait_for_instance_free(&ui, Duration::ZERO)
             && wait_for_instance_free(&video, Duration::ZERO)
         {
+            if !test
+                && !exe
+                    .as_deref()
+                    .is_some_and(|path| snip_core::shell_setup::uninstall(path).is_ok())
+            {
+                print_to_console(
+                    "facet: Windows could not remove the shortcuts. Try uninstalling again.\n",
+                );
+                return ExitCode::FAILURE;
+            }
             finish_cleanup(&undone.always, handler_removed, test, silent);
             return ExitCode::SUCCESS;
         }
@@ -931,6 +994,38 @@ mod tests {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
     use super::*;
+
+    #[test]
+    fn ordinary_start_and_capture_never_prepare_the_shell() {
+        let calls = std::cell::Cell::new(0);
+        let prepare = |words: &[&str]| {
+            let args = words.iter().map(|s| (*s).into()).collect::<Vec<_>>();
+            prepare_launch(parse_command(&args).unwrap(), |_| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            })
+        };
+        for words in [
+            &[][..],
+            &["capture"],
+            &["record"],
+            &["capture", "window"],
+            &["settings"],
+        ] {
+            assert!(prepare(words).is_ok());
+        }
+        assert_eq!(calls.get(), 0);
+        assert_eq!(
+            prepare(&["--task", "settings"]),
+            Ok(Command::Window(UiWindow::Settings))
+        );
+        assert_eq!(calls.get(), 1);
+        assert!(matches!(
+            prepare(&["--task", "screenshot"]),
+            Ok(Command::Shell(_))
+        ));
+        assert_eq!(calls.get(), 2);
+    }
 
     #[test]
     fn install_relaunch_is_local_and_bound_to_the_running_version() {
