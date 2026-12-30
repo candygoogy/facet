@@ -249,6 +249,7 @@ fn submit_delivers_the_jobs_token() {
 }
 
 /// Made-up words for [`dense_4k`].
+#[cfg(feature = "manual-benches")]
 const WORDS: [&str; 40] = [
     "maple", "lantern", "orchard", "river", "copper", "window", "quiet", "seven", "harbour",
     "folder", "update", "between", "garden", "signal", "morning", "ticket", "silver", "number",
@@ -260,6 +261,7 @@ const WORDS: [&str; 40] = [
 /// A 3840×2160 white picture full of made-up text in black, as a dense screen of text at
 /// 100 %: three columns of lines in the system UI font at 14, 15 and 16 px, a line every
 /// size + 6 px. Also the number of words drawn. The same picture every run.
+#[cfg(feature = "manual-benches")]
 fn dense_4k() -> (Bitmap, usize) {
     const SIZE: Size = Size { w: 3840, h: 2160 };
     const MARGIN: f32 = 24.0;
@@ -304,11 +306,13 @@ fn dense_4k() -> (Bitmap, usize) {
     (t.read_back().unwrap(), drawn)
 }
 
+#[cfg(feature = "manual-benches")]
 fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
 /// The median and the 95th percentile (nearest rank) of `v`, which is not empty.
+#[cfg(feature = "manual-benches")]
 fn median_p95(mut v: Vec<f64>) -> (f64, f64) {
     v.sort_by(f64::total_cmp);
     let n = v.len();
@@ -328,8 +332,9 @@ fn median_p95(mut v: Vec<f64>) -> (f64, f64) {
 /// (`work` in `thread.rs`), from the submit to the result. The picture is drawn by the
 /// software renderer, so the app's readback of a capture from the graphics card is not in
 /// these times. Valid only in a release build at Normal priority on a quiet PC:
-/// `cargo test -p snip-ocr --release --test all -- --ignored
+/// `cargo test -p snip-ocr --release --features manual-benches --test all -- --ignored
 /// recognise::recognition_time_4k_dense_text --nocapture`. Every result line starts `ocr-timing:`.
+#[cfg(feature = "manual-benches")]
 #[test]
 #[ignore = "a timing: run in the away session, release build, Normal priority"]
 fn recognition_time_4k_dense_text() {
@@ -420,6 +425,7 @@ fn recognition_time_4k_dense_text() {
 }
 
 /// This process's working set and private bytes, in MB.
+#[cfg(feature = "manual-benches")]
 fn memory_mb() -> (f64, f64) {
     use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows::Win32::System::Threading::GetCurrentProcess;
@@ -441,8 +447,9 @@ fn memory_mb() -> (f64, f64) {
 /// recognition thread and its helpers have ended after 30 s without work and dropped their
 /// engines. The scan is a 4K picture of dense text with QR, through [`submit`], as the app
 /// runs it. Run alone, in a process of its own:
-/// `cargo test -p snip-ocr --release --test all -- --ignored --exact
+/// `cargo test -p snip-ocr --release --features manual-benches --test all -- --ignored --exact
 /// recognise::memory_returns_after_idle --nocapture`.
+#[cfg(feature = "manual-benches")]
 #[test]
 #[ignore = "a measurement: takes 35 s, run by hand, alone"]
 fn memory_returns_after_idle() {
@@ -493,8 +500,8 @@ fn memory_returns_after_idle() {
 }
 
 /// Measurements for the band rule (`band_count` in `bands.rs`), with `--features
-/// test-support`.
-#[cfg(feature = "test-support")]
+/// manual-benches`.
+#[cfg(feature = "manual-benches")]
 mod bands {
     use super::*;
     use snip_ocr::recognise_in_bands;
