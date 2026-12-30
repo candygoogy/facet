@@ -1120,8 +1120,9 @@ pub struct Motion {
     pub frame_ratio: Option<f32>,
     /// Opacity of Frame options while the switch changes.
     pub frame_enabled: Option<f32>,
-    /// Swatches and options leaving during an 83 ms change.
-    pub frame_previous: Option<Box<(super::FramePanel, f32, Rect)>>,
+    /// Swatches and options leaving during an 83 ms change, with progress `0.0..=1.0`,
+    /// previous bounds, and whether the fade reversed mid-flight (keeping layer order).
+    pub frame_previous: Option<Box<(super::FramePanel, f32, Rect, bool)>>,
     /// The pen and highlighter buttons whose ink bar still blends into a new ink: each with
     /// the ink it had and how far the change is, 0.0 to 1.0 (eased).
     pub ink_fades: Vec<(ControlId, [u8; 4], f32)>,
