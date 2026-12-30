@@ -305,14 +305,6 @@ impl Lease {
         }
     }
 
-    /// A texture that is not kept: released with its last reference, as before.
-    pub(crate) fn none() -> Self {
-        Lease {
-            keep: None,
-            mapped: Cell::new(false),
-        }
-    }
-
     /// Only keep a frame match after a successful map. A cancelled read can
     /// drop its lease before a fresh copy has even been flushed.
     pub(crate) fn set_mapped(&self, mapped: bool) {

@@ -2705,13 +2705,14 @@ impl Gpu<'_> {
             };
             (
                 texture.clone(),
-                staging::Lease::keep(shape, texture, copy.is_none()),
+                Some(Rc::new(staging::Lease::keep(
+                    shape,
+                    texture,
+                    copy.is_none(),
+                ))),
             )
         } else {
-            (
-                self.texture(w, h, format, Use::Staging, None)?,
-                staging::Lease::none(),
-            )
+            (self.texture(w, h, format, Use::Staging, None)?, None)
         };
         if let Some((ref source, x, y)) = copy {
             // SAFETY: different, unmapped textures on our device with the same format.
@@ -2733,7 +2734,7 @@ impl Gpu<'_> {
             copied: copy.map(|(source, ..)| source),
             rows: h as usize,
             row,
-            lease: Rc::new(lease),
+            lease,
         }))
     }
 }
@@ -2754,8 +2755,8 @@ pub(crate) struct Staged {
     rows: usize,
     /// Bytes of one row of pixels.
     row: usize,
-    /// Shared with every map of it: the texture is kept for a later read once all let go.
-    lease: Rc<staging::Lease>,
+    /// Only pooled textures need to coordinate their return with the last map.
+    lease: Option<Rc<staging::Lease>>,
 }
 
 impl Staged {
@@ -2780,7 +2781,9 @@ impl Staged {
             D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32
         };
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        self.lease.set_mapped(false);
+        if let Some(lease) = &self.lease {
+            lease.set_mapped(false);
+        }
         // SAFETY: a staging texture with CPU read access, not mapped: each map's `Mapped`
         // unmaps it as it drops, and callers keep at most one at a time. Without DO_NOT_WAIT,
         // Map waits for the copy.
@@ -2803,7 +2806,7 @@ impl Staged {
         let m = Mapped {
             context: self.context.clone(),
             texture: self.texture.clone(),
-            _lease: Rc::clone(&self.lease),
+            _lease: self.lease.clone(),
             rows: MappedRows {
                 data: mapped.pData.cast::<u8>().cast_const().wrapping_add(offset),
                 len: if usable {
@@ -2819,7 +2822,9 @@ impl Staged {
             drop(m);
             return Err(CaptureError::Unsupported);
         }
-        self.lease.set_mapped(true);
+        if let Some(lease) = &self.lease {
+            lease.set_mapped(true);
+        }
         Ok(Some(m))
     }
 }
@@ -2831,7 +2836,7 @@ pub(crate) struct Mapped {
     texture: ID3D11Texture2D,
     /// Dropped after the unmap ([`Drop`] runs before the fields drop), so a kept texture goes
     /// back only once nothing reads it.
-    _lease: Rc<staging::Lease>,
+    _lease: Option<Rc<staging::Lease>>,
     rows: MappedRows,
 }
 
@@ -3087,6 +3092,40 @@ mod tests {
         assert_eq!(again[0].1.cached, Some((0, 0)));
         check_rows(&again[0].1, &earlier);
         drop(again);
+        staging::release_of(&device);
+    }
+
+    #[test]
+    fn a_map_needs_a_shared_lease_only_for_a_pooled_texture() {
+        let _serial = staging::tests::SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (device, _) = staging::tests::software_device();
+        let bounds = rect(0, 0, 512, 512);
+        let (frame, image) = frame_at(&device, 19, bounds);
+        let cursor = rect(73, 82, 105, 114);
+        for (area, pooled) in [
+            (cursor, false),
+            (rect(1, 0, 512, 512), false),
+            (bounds, true),
+            (cursor, true),
+        ] {
+            let staged = frame.stage_parts(area, true).unwrap().pop().unwrap().1;
+            let mapped = staged.map(true).unwrap().unwrap();
+            let shared = staged.lease.is_some();
+            drop(staged);
+            assert_eq!(staging::kept_on(&device), 0);
+            // Even a one-off map owns its texture until the unmap.
+            let expected = image.crop(area).unwrap();
+            let row = area.width() as usize * 4;
+            for (y, bytes) in expected.bgra.chunks_exact(row).enumerate() {
+                let at = y * mapped.pitch();
+                assert_eq!(&mapped.data()[at..at + row], bytes);
+            }
+            assert_eq!(shared, pooled);
+            drop(mapped);
+            assert_eq!(staging::kept_on(&device), usize::from(pooled));
+        }
         staging::release_of(&device);
     }
 
