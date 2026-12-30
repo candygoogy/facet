@@ -86,6 +86,8 @@ pub struct VideoChild {
     handle: Option<OwnedHandle>,
     /// What the watching thread waits on.
     exit: Option<Exit>,
+    /// Kept only if neither the thread nor the pool took the wait.
+    deferred: Option<ExitWait>,
 }
 
 impl std::fmt::Debug for VideoChild {
@@ -93,6 +95,8 @@ impl std::fmt::Debug for VideoChild {
         f.write_str("VideoChild")
     }
 }
+
+type ExitWait = Box<dyn FnOnce() + Send>;
 
 enum Exit {
     Process(Child),
@@ -108,6 +112,7 @@ impl VideoChild {
         VideoChild {
             handle,
             exit: Some(Exit::Process(child)),
+            deferred: None,
         }
     }
 
@@ -119,6 +124,7 @@ impl VideoChild {
         Some(VideoChild {
             handle: None,
             exit: Some(Exit::Adopted(handle)),
+            deferred: None,
         })
     }
 
@@ -128,6 +134,7 @@ impl VideoChild {
         VideoChild {
             handle: None,
             exit: Some(Exit::Simulated(exit)),
+            deferred: None,
         }
     }
 
@@ -149,56 +156,70 @@ impl VideoChild {
     /// Waits for the helper's exit on a thread of its own and calls `on_exit` there with its
     /// exit code. Once per child; a second call does nothing.
     pub(crate) fn watch(&mut self, on_exit: impl FnOnce(u32) + Send + 'static) {
+        if self.prepare_watch(on_exit) {
+            self.retry_watch();
+        }
+    }
+
+    fn prepare_watch(&mut self, on_exit: impl FnOnce(u32) + Send + 'static) -> bool {
         let Some(exit) = self.exit.take() else {
-            return;
+            return false;
         };
-        let spawned = std::thread::Builder::new()
-            .name("snip-video-watch".into())
-            .spawn(exit_task(move || {
-                let code = match exit {
-                    Exit::Process(mut child) => match child.wait() {
-                        // An NTSTATUS such as 0xC0000005 comes back as a negative i32.
-                        Ok(status) => status.code().map_or(u32::MAX, |c| c as u32),
-                        Err(_) => u32::MAX,
-                    },
-                    Exit::Adopted(handle) => snip_win::wait_for_exit(&handle),
-                    Exit::Simulated(rx) => match rx.recv() {
-                        Ok(code) => code,
-                        // The test dropped its sender: no exit to report.
-                        Err(_) => return,
-                    },
-                };
-                on_exit(code);
-            }));
-        if let Err(e) = spawned {
-            warn!("video: cannot start the helper watch thread ({e}), tried the thread pool");
+        self.deferred = Some(Box::new(move || {
+            let code = match exit {
+                Exit::Process(mut child) => match child.wait() {
+                    // An NTSTATUS such as 0xC0000005 comes back as a negative i32.
+                    Ok(status) => status.code().map_or(u32::MAX, |c| c as u32),
+                    Err(_) => u32::MAX,
+                },
+                Exit::Adopted(handle) => snip_win::wait_for_exit(&handle),
+                Exit::Simulated(rx) => match rx.recv() {
+                    Ok(code) => code,
+                    // The test dropped its sender: no exit to report.
+                    Err(_) => return,
+                },
+            };
+            on_exit(code);
+        }));
+        true
+    }
+
+    /// Transient resource pressure can prevent both submissions. Keep the
+    /// real exit and notification together until a worker accepts them.
+    pub(crate) fn retry_watch(&mut self) {
+        self.try_watch(spawn_exit_wait, queue_exit_wait);
+    }
+
+    fn try_watch(
+        &mut self,
+        thread: impl FnOnce(ExitWait) -> Result<(), ExitWait>,
+        pool: impl FnOnce(ExitWait) -> Result<(), ExitWait>,
+    ) {
+        if let Some(wait) = self.deferred.take() {
+            self.deferred = thread(wait).or_else(pool).err();
         }
     }
 }
 
-/// Dropping the launch closure on a failed spawn must not lose the exit.
-/// Otherwise Core keeps a dead helper and waits for it even before updates.
-/// Only a failed spawn uses the pool. Never wait here on Core's UI thread.
-fn exit_task(wait: impl FnOnce() + Send + 'static) -> impl FnOnce() {
-    struct Pending<F: FnOnce() + Send + 'static>(Option<F>);
-
-    impl<F: FnOnce() + Send + 'static> Drop for Pending<F> {
-        fn drop(&mut self) {
-            if let Some(wait) = self.0.take() {
-                queue_exit_wait(wait);
+/// Give the thread the process only once it has started. A failed spawn
+/// drops its closure, so moving the wait into it would lose the exit.
+fn spawn_exit_wait(wait: ExitWait) -> Result<(), ExitWait> {
+    let (tx, rx) = mpsc::channel::<ExitWait>();
+    let spawned = std::thread::Builder::new()
+        .name("snip-video-watch".into())
+        .spawn(move || {
+            if let Ok(wait) = rx.recv() {
+                wait();
             }
-        }
+        });
+    if let Err(e) = spawned {
+        warn!("video: cannot start the helper watch thread ({e}), trying the thread pool");
+        return Err(wait);
     }
-
-    let mut pending = Pending(Some(wait));
-    move || {
-        if let Some(wait) = pending.0.take() {
-            wait();
-        }
-    }
+    tx.send(wait).map_err(|e| e.0)
 }
 
-fn queue_exit_wait<F: FnOnce() + Send + 'static>(wait: F) {
+fn queue_exit_wait<F: FnOnce() + Send + 'static>(wait: F) -> Result<(), F> {
     use std::ffi::c_void;
     use windows::Win32::System::Threading::{QueueUserWorkItem, WT_EXECUTELONGFUNCTION};
 
@@ -216,10 +237,11 @@ fn queue_exit_wait<F: FnOnce() + Send + 'static>(wait: F) {
     let queued =
         unsafe { QueueUserWorkItem(Some(run::<F>), Some(ptr.cast()), WT_EXECUTELONGFUNCTION) };
     if let Err(e) = queued {
-        // SAFETY: no callback was queued. The box is still ours.
-        drop(unsafe { Box::from_raw(ptr) });
         warn!("video: cannot watch the helper's exit ({e})");
+        // SAFETY: no callback was queued. The box is still ours.
+        return Err(*unsafe { Box::from_raw(ptr) });
     }
+    Ok(())
 }
 
 /// Starts `facet-video.exe <args>` from facet.exe's folder, its handle kept.
@@ -422,22 +444,59 @@ mod tests {
         for started in [false, true] {
             let (tx, rx) = mpsc::channel();
             let caller = std::thread::current().id();
-            let task = exit_task(move || {
-                tx.send(std::thread::current().id()).unwrap();
-            });
-            if started {
-                task();
-            } else {
-                // A failed spawn drops the closure without running it.
-                drop(task);
-            }
-            let reported = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let (finish, exit) = mpsc::channel();
+            let mut child = VideoChild::simulated(exit);
+            finish.send(17).unwrap();
+            assert!(
+                child.prepare_watch(move |code| tx
+                    .send((code, std::thread::current().id()))
+                    .unwrap())
+            );
+            child.try_watch(
+                |wait| {
+                    if !started {
+                        return Err(wait);
+                    }
+                    wait();
+                    Ok(())
+                },
+                queue_exit_wait,
+            );
+            let (code, reported) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(code, 17);
             assert_eq!(reported == caller, started);
             assert_eq!(
                 rx.recv_timeout(Duration::from_secs(10)),
                 Err(mpsc::RecvTimeoutError::Disconnected)
             );
         }
+    }
+
+    #[test]
+    fn refusing_both_workers_keeps_the_wait_for_the_next_check() {
+        let (tx, rx) = mpsc::channel();
+        let caller = std::thread::current().id();
+        let (finish, exit) = mpsc::channel();
+        let mut child = VideoChild::simulated(exit);
+        assert!(
+            child.prepare_watch(move |code| tx.send((code, std::thread::current().id())).unwrap())
+        );
+        child.try_watch(Err, Err);
+        child.watch(|_| panic!("a second watch must not replace the first"));
+        finish.send(0xc0000005).unwrap();
+        for _ in 0..2 {
+            child.try_watch(Err, Err);
+            assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        }
+        child.retry_watch();
+        child.retry_watch();
+        let (code, reported) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(code, 0xc0000005);
+        assert_ne!(reported, caller);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
     }
 
     /// Core waits up to its `FINISH_WAIT` for the helper's `Finish` as it quits; the

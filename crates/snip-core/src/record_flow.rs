@@ -491,10 +491,17 @@ impl Recorder {
     /// even the Core that started it. The helper keeps its instance until
     /// those have finished. Do not wake an idle helper to ask about them.
     pub(crate) fn blocks_update(&mut self, helper_gone: impl FnOnce() -> bool) -> bool {
+        self.retry_watch();
         if self.unsure && !self.asked && !self.active() {
             self.ask();
         }
         self.may_record() || self.launching.is_some() || self.child.is_some() || !helper_gone()
+    }
+
+    fn retry_watch(&mut self) {
+        if let Some(child) = &mut self.child {
+            child.retry_watch();
+        }
     }
 
     /// Starts `facet-video.exe <command>` on this thread and watches its exit as the
@@ -578,6 +585,7 @@ impl Recorder {
             return;
         }
         self.ahead_tried = true;
+        self.retry_watch();
         if self.active() || self.child.is_some() || self.launching.is_some() {
             return;
         }
@@ -839,6 +847,7 @@ impl Recorder {
     /// Also without a child of this Core's: a Core restarted after its own crash reaches
     /// the helper that kept recording through its pipe.
     pub(crate) fn send(&mut self, r: VideoRequest) {
+        self.retry_watch();
         if matches!(
             r,
             VideoRequest::Stop | VideoRequest::Discard | VideoRequest::Finish
@@ -1146,6 +1155,7 @@ impl Recorder {
         reply: Result<VideoReply, IpcError>,
         server: Option<u32>,
     ) -> Vec<Ending> {
+        self.retry_watch();
         // A report can end a recording before its Start reply arrives. Even the same
         // helper may already have the next recording by then.
         if start.is_some_and(|job| job != self.recording_number) {
