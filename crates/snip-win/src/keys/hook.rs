@@ -24,12 +24,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetClassNameW, GetForegroundWindow, GetMessageW,
     GetWindowDisplayAffinity, GetWindowRect, HC_ACTION, HHOOK, IsIconic, IsWindowVisible,
     KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_UP, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_QUIT,
-    WM_USER,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_HOTKEY,
+    WM_QUIT, WM_USER,
 };
 
 use super::machine::{DUMMY_VK, Decision, KeyEvent, KeyMachine, OverlayKey, Trigger, is_modifier};
 use crate::WinError;
+
+mod window_key;
 
 /// `dwExtraInfo` of the keys we inject ourselves ("SNID"): the dummy key, and the Esc that
 /// closes a shell surface the overlay opened over ([`send_own_key`]). The hook hands them on.
@@ -38,6 +40,7 @@ const DUMMY_TAG: usize = 0x534E_4944;
 pub(crate) const SELFTEST_TAG: usize = 0x534E_4950;
 /// Asks the hook thread to remove and install the hook again.
 const WM_REINSTALL: u32 = WM_APP + 1;
+const WM_REFRESH_WINDOW_KEY: u32 = WM_APP + 2;
 /// How long [`KeyboardHook::reinstall`] waits for the hook thread.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -66,9 +69,15 @@ pub(crate) struct HookShared {
 /// Turns the forwarding of the overlay's keys on and off from any thread (see
 /// [`KeyRouting::set`]).
 #[derive(Clone)]
-pub struct KeyRouting(Arc<HookShared>);
+pub struct KeyRouting(Arc<HookShared>, u32);
 
 impl KeyRouting {
+    /// Start tracking Alt+PrtScn over administrator windows if bound. Call again
+    /// whenever the shared capture delay starts or ends, even without a focus change.
+    pub fn refresh_window_key(&self) {
+        refresh_window_key(self.1);
+    }
+
     /// Routing on or off, from the next key event. While on, the keys the overlay uses
     /// (Esc, Enter, Tab, Ctrl+C...) are swallowed and handed to `on_event` as
     /// [`HookEvent::Key`], so an overlay opened without the focus, over a full-screen
@@ -118,6 +127,7 @@ pub enum HookEvent {
 struct HookThread {
     bindings: Vec<(Shortcut, Trigger)>,
     machine: KeyMachine,
+    window_key: window_key::WindowKey,
     /// Only the delay before opening the capture overlay.
     capture_delay: Arc<AtomicBool>,
     /// Runs inside the hook's callback ([`KeyboardHook::install`]).
@@ -215,6 +225,7 @@ impl KeyboardHook {
         let shared = Arc::new(HookShared::default());
         let state = HookThread {
             machine: KeyMachine::new(bindings.clone()),
+            window_key: window_key::WindowKey::new(),
             capture_delay,
             bindings,
             on_event: Box::new(on_event),
@@ -273,7 +284,7 @@ impl KeyboardHook {
     /// ([`KeyRouting::set`]) that needs no lock on the hook (the watchdog may hold it for a
     /// while).
     pub fn key_routing(&self) -> KeyRouting {
-        KeyRouting(Arc::clone(&self.shared))
+        KeyRouting(Arc::clone(&self.shared), self.thread_id)
     }
 
     pub(crate) fn shared(&self) -> Arc<HookShared> {
@@ -303,12 +314,20 @@ fn install() -> Result<HHOOK, WinError> {
     Ok(hook)
 }
 
+fn refresh_window_key(thread_id: u32) {
+    // SAFETY: a pointer-free wakeup for the keyboard hook's message loop.
+    let _ = unsafe { PostThreadMessageW(thread_id, WM_REFRESH_WINDOW_KEY, WPARAM(0), LPARAM(0)) };
+}
+
 fn hook_thread(
     state: HookThread,
     ready: &Sender<Result<u32, WinError>>,
     replies: &Sender<Result<(), WinError>>,
 ) {
     let shared = Arc::clone(&state.shared);
+    let delay = Arc::clone(&state.capture_delay);
+    let window_binding = window_key::wanted(&state.bindings);
+    let mut watch = None;
     // Every key typed anywhere waits for this thread's callback, so it must run the moment
     // a key comes, even while a build keeps every core busy: TIME_CRITICAL (as keyboard
     // tools usually set their hook threads) puts it above every normal thread's dynamic
@@ -335,6 +354,19 @@ fn hook_thread(
 
     // SAFETY: `msg` is valid for each call; the loop ends on WM_QUIT (0) or an error (-1).
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+        if msg.hwnd.is_invalid() && msg.message == WM_REFRESH_WINDOW_KEY {
+            if window_binding && watch.is_none() {
+                watch = window_key::Watch::start();
+            }
+            if watch.is_some() {
+                window_key::sync(&delay);
+            }
+            continue;
+        }
+        if msg.message == WM_HOTKEY {
+            window_key::dispatch(&msg);
+            continue;
+        }
         if msg.hwnd.is_invalid() && msg.message == WM_REINSTALL {
             if let Some(h) = hook.take() {
                 unhook(h);
@@ -349,6 +381,9 @@ fn hook_thread(
             if result.is_ok() {
                 shared.missed.store(false, Ordering::Release);
             }
+            if watch.is_some() {
+                window_key::sync(&delay);
+            }
             let _ = replies.send(result);
             continue;
         }
@@ -358,6 +393,7 @@ fn hook_thread(
             DispatchMessageW(&msg);
         }
     }
+    drop(watch);
     if let Some(h) = hook {
         unhook(h);
     }
@@ -439,7 +475,9 @@ fn decide(k: &KBDLLHOOKSTRUCT) -> bool {
             }
             Decision::Swallow => true,
             Decision::SwallowAndTrigger(Trigger::WindowNow) => {
-                (state.on_event)(HookEvent::WindowCapture(window_hwnd, seen));
+                if state.window_key.hooked(window_hwnd, k.time) {
+                    (state.on_event)(HookEvent::WindowCapture(window_hwnd, seen));
+                }
                 true
             }
             Decision::SwallowAndTrigger(t) => {

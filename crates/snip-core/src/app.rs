@@ -4227,6 +4227,9 @@ impl App {
         match delay {
             Some(seconds) if !self.busy() => {
                 self.delay_pending.store(true, Ordering::Release);
+                if let Some(routing) = &self.keys.routing {
+                    routing.refresh_window_key();
+                }
                 self.delay_id += 1;
                 let id = self.delay_id;
                 let mb = self.mailbox.clone();
@@ -6184,7 +6187,11 @@ impl App {
 
     /// No delayed capture waits any more.
     fn cancel_delay(&mut self) {
-        self.delay_pending.store(false, Ordering::Release);
+        if self.delay_pending.swap(false, Ordering::AcqRel)
+            && let Some(routing) = &self.keys.routing
+        {
+            routing.refresh_window_key();
+        }
         self.delay_cancel = None;
     }
 
@@ -10776,7 +10783,9 @@ impl App {
         ) {
             Ok(hook) => {
                 self.keys.hooked = hooked;
-                self.keys.routing = Some(hook.key_routing());
+                let routing = hook.key_routing();
+                routing.refresh_window_key();
+                self.keys.routing = Some(routing);
                 let hook = Arc::new(Mutex::new(hook));
                 let watched = Arc::clone(&hook);
                 self.keys.watchdog = Some(Watchdog::start(Arc::clone(&hook), move || {

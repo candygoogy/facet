@@ -475,24 +475,23 @@ fn modifier_held() -> bool {
 pub(crate) fn foreground_is_elevated() -> bool {
     // SAFETY: plain call.
     let fg = unsafe { GetForegroundWindow() };
-    if fg.is_invalid() {
-        return false;
-    }
+    !fg.is_invalid() && window_elevation(fg).unwrap_or(true)
+}
+
+/// Unknown elevation stops a watchdog probe, but cannot justify claiming a hotkey.
+pub(super) fn window_elevation(fg: HWND) -> Option<bool> {
     let mut pid = 0u32;
     // SAFETY: `pid` is a valid out pointer.
     unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
     // SAFETY: plain call; the handle is closed below.
-    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
-    else {
-        return true;
-    };
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let mut token = HANDLE::default();
     // SAFETY: `process` is valid; `token` is a valid out pointer.
     let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.is_ok();
     // SAFETY: `process` came from OpenProcess and is not used afterwards.
     let _ = unsafe { CloseHandle(process) };
     if !opened {
-        return true;
+        return None;
     }
     let mut elevation = TOKEN_ELEVATION::default();
     let mut size = 0u32;
@@ -508,7 +507,7 @@ pub(crate) fn foreground_is_elevated() -> bool {
     };
     // SAFETY: `token` came from OpenProcessToken and is not used afterwards.
     let _ = unsafe { CloseHandle(token) };
-    read.is_err() || elevation.TokenIsElevated != 0
+    read.ok().map(|()| elevation.TokenIsElevated != 0)
 }
 
 #[cfg(test)]
