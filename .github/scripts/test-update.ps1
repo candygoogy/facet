@@ -1179,6 +1179,15 @@ function Invoke-CustomFolder {
         Assert-NewVersionRunningAndClean -Context $case -ExpectedVersion $NewVersion -ExpectedHashes $expectedHashes -PreviousPid $running[0].Id
         $running = @(Get-CoreProcesses)
     }
+    $apps = Get-ItemProperty -LiteralPath $UninstallKeyPath
+    if ($apps.'Inno Setup: App Path' -ne $AppDir -or $apps.InstallLocation -ne "$AppDir\") {
+        throw "[$case] Apps points to '$($apps.'Inno Setup: App Path')' and '$($apps.InstallLocation)'"
+    }
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut(
+        (Join-Path ([Environment]::GetFolderPath('Programs')) 'Facet.lnk'))
+    if ($link.TargetPath -ne (Join-Path $AppDir 'facet-ui.exe') -or $link.Arguments -ne 'home') {
+        throw "[$case] the Start menu opens '$($link.TargetPath)' $($link.Arguments)"
+    }
     Invoke-UninstallAndVerify -Context $case -Registered
     if (Test-Path -LiteralPath $AppDir) { throw "[$case] install folder survived uninstall" }
     Reset-UserState
