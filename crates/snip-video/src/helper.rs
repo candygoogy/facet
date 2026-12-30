@@ -1277,7 +1277,9 @@ impl App {
             && self.quitting.waiting()
         {
             // Clip windows stay open after Core has gone; the helper ends with the last.
-            self.quit = self.quitting.answer(!self.clips.is_empty());
+            self.quit = self
+                .quitting
+                .answer(!self.clips.is_empty(), self.session.state());
         }
     }
 
@@ -2625,7 +2627,7 @@ impl App {
         self.follow = None;
         self.ahead = None;
         self.clips.clear();
-        self.quitting.answer(false);
+        self.quitting.answer(false, self.session.state());
         info!(state = %state_name(self.session.state()), "facet-video ends");
     }
 }
@@ -2809,11 +2811,22 @@ impl Quitting {
     /// Answers Core, if it waits. True when the helper leaves now: no clip window open
     /// (`clips_open` false). Staying for its clips, the helper is Core's again: should Core
     /// start and record through it, that stop finishes the file as usual.
-    fn answer(&mut self, clips_open: bool) -> bool {
+    fn answer(&mut self, clips_open: bool, state: &RecState) -> bool {
         let Some(reply) = self.reply.take() else {
             return false;
         };
-        let _ = reply.send(VideoReply::Ok);
+        // Core's event loop has stopped. A discard (even if deletion
+        // failed) or a review that beat Quit must reach it in this reply.
+        let answer = match state {
+            RecState::Discarded
+            | RecState::TooShort
+            | RecState::Failed { .. }
+            | RecState::Finished { opened: true, .. } => VideoReply::State {
+                state: state.clone(),
+            },
+            _ => VideoReply::Ok,
+        };
+        let _ = reply.send(answer);
         if clips_open {
             self.for_quit = false;
         }
@@ -3360,7 +3373,7 @@ mod tests {
         // A recording stopped by the Finish itself is dropped, for a quick answer.
         assert_eq!(q.stop_kind(), StopKind::DropForQuit);
         assert!(q.waiting());
-        let leaves = q.answer(true);
+        let leaves = q.answer(true, &RecState::Idle);
         assert!(!leaves, "a clip window keeps the helper");
         assert_eq!(rx.try_recv(), Ok(VideoReply::Ok));
         assert!(!q.waiting());
@@ -3369,7 +3382,67 @@ mod tests {
         // With no clip open the helper leaves once Core is answered.
         let (tx, _rx) = mpsc::channel();
         q.ask(tx);
-        assert!(q.answer(false));
+        assert!(q.answer(false, &RecState::Idle));
+    }
+
+    #[test]
+    fn quit_during_the_ordinary_stop_worker_keeps_the_unreviewed_result() {
+        let mut job = clip_job();
+        job.review = true;
+        let mut session = Session::new();
+        session.on(Cmd::Start(job)).unwrap();
+        session.on(Cmd::Prepared).unwrap();
+        assert_eq!(session.on(Cmd::Stop).unwrap(), RecState::Finishing);
+        let mut q = Quitting::default();
+        let (tx, rx) = mpsc::channel();
+        let mut event = None;
+        stop_worker(
+            7,
+            q.stop_kind(),
+            (),
+            |()| {
+                q.ask(tx);
+                assert!(rx.try_recv().is_err());
+                Ok(summary())
+            },
+            |()| unreachable!("Stop chose its worker before Quit"),
+            |e| event = Some(e),
+        )();
+        let Some(Event::Stopped(7, result)) = event else {
+            panic!("no stop")
+        };
+        session.on(cmd_for_stop(result)).unwrap();
+        assert!(q.waiting() && session.to_review().is_some());
+        assert!(q.answer(false, session.state()));
+        assert_eq!(rx.try_recv(), Ok(VideoReply::Ok));
+    }
+
+    #[test]
+    fn finish_reports_a_discard_or_review_that_beat_quit() {
+        for discarded in [false, true] {
+            let mut session = Session::new();
+            let mut job = clip_job();
+            job.review = true;
+            session.on(Cmd::Start(job)).unwrap();
+            session.on(Cmd::Prepared).unwrap();
+            let mut q = Quitting::default();
+            let (tx, rx) = mpsc::channel();
+            if discarded {
+                session.on(Cmd::Discard).unwrap();
+            } else {
+                session.on(Cmd::Stop).unwrap();
+                session.on(Cmd::Finished(summary())).unwrap();
+                session.opened();
+            }
+            q.ask(tx);
+            q.answer(!discarded, session.state());
+            assert_eq!(
+                rx.try_recv(),
+                Ok(VideoReply::State {
+                    state: session.state().clone()
+                })
+            );
+        }
     }
 
     #[test]

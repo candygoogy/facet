@@ -471,7 +471,7 @@ impl Recorder {
         match reply {
             Err(IpcError::NoServer) => {
                 self.unsure = false;
-                self.settle_note();
+                self.settle_note(false);
                 return shown;
             }
             Ok(VideoReply::State { state }) => {
@@ -484,7 +484,7 @@ impl Recorder {
                 );
                 if !live {
                     self.unsure = false;
-                    self.settle_note();
+                    self.settle_note(false);
                     return shown;
                 }
                 if overtaken {
@@ -1180,7 +1180,7 @@ impl Recorder {
         if let Some(path) = self.taken.take() {
             let_go_of_clip(&path);
         }
-        self.settle_note();
+        self.settle_note(false);
         if code == DLL_NOT_FOUND_EXIT && self.phase == Phase::Starting {
             error!("record: facet-video.exe cannot start: a DLL it needs is missing");
             self.phase = Phase::Idle;
@@ -1336,22 +1336,36 @@ impl Recorder {
         if let Some(path) = self.taken.take() {
             self.clip_names.release(path);
         }
-        self.settle_note();
+        self.settle_note(false);
     }
 
-    /// No recording is under way: the file noted for one ([`note_clip`]) goes if it is still
-    /// the empty one Core made, and so does the note.
-    fn settle_note(&self) {
+    /// Release an empty reservation. Only Quit can turn its note into a
+    /// fallback for an unseen clip. Superseded jobs have no claim on it.
+    fn settle_note(&self, quitting: bool) {
         let Some(note) = &self.note else { return };
         let Ok(text) = std::fs::read_to_string(note) else {
             return;
         };
         if let Some((made, path)) = text.split_once('\n') {
             let path = Path::new(path);
-            // Another file of the same name was not made by Core.
-            if path.extension().is_some_and(|e| e == "mp4")
-                && created(path).is_some_and(|c| c.to_string() == made)
+            let original = path.extension().is_some_and(|e| e == "mp4")
+                && created(path).is_some_and(|c| c.to_string() == made);
+            if quitting
+                && self.taken.as_deref().map_or(original, |p| p == path)
+                && let Some(folder) = &self.temporary
+                && path.parent() == Some(folder)
+                && recording_name(path)
+                && snip_ipc::clip_path_allowed(path, folder)
             {
+                match keep_unseen(note, path) {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(e) => {
+                        warn!(kind = ?e.kind(), "record: cannot keep the unfinished note at Quit")
+                    }
+                }
+            }
+            if original {
                 let_go_of_clip(path);
             }
         }
@@ -1403,13 +1417,19 @@ impl Recorder {
         } else {
             Ok(ask_running_helper(&self.core_pipe, &VideoRequest::Finish))
         };
+        // An older helper answers Ok even though it writes no receipt.
+        // On timeout the writer can still be closing. Do not wait again.
+        let keep = matches!(answer, Ok(Ok(VideoReply::Ok)) | Err(_) | Ok(Err(_)));
         match answer {
             Ok(Err(IpcError::NoServer)) if !self.active() => {}
             Ok(Ok(_)) => info!("record: finished as Core ends"),
             Ok(Err(e)) => warn!(?e, "record: the helper did not finish as Core ends"),
             Err(_) => warn!("record: the helper took too long to finish as Core ends"),
         }
-        self.give_back_name();
+        self.settle_note(keep);
+        if let Some(path) = self.taken.take() {
+            self.clip_names.release(path);
+        }
         self.phase = Phase::Idle;
         (self.asked, self.unsure) = (false, false);
         self.quiet_game = false;
@@ -1496,6 +1516,37 @@ fn let_go_of_clip(path: &Path) {
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == 0) {
         let _ = std::fs::remove_file(path);
     }
+}
+
+/// Reuse Core's existing note if the helper couldn't leave a receipt.
+/// This is a rename in the data folder, with no new write or flush at
+/// shutdown. A new recording can then take its own unfinished note.
+fn keep_unseen(note: &Path, path: &Path) -> std::io::Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, MOVE_FILE_FLAGS, MoveFileExW,
+    };
+    use windows::core::HSTRING;
+
+    let file = std::fs::File::options()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    if file.metadata()?.len() == 0
+        || matches!(quit_receipt(path, &file, ReceiptUse::Read), Ok(Some(_)))
+    {
+        return Ok(false);
+    }
+    let (Some(id), Some(dir)) = (quit_clip_id(&file)?, note.parent()) else {
+        return Ok(false);
+    };
+    let root = dir.canonicalize()?;
+    let from = HSTRING::from(root.join(CLIP_NOTE).as_os_str());
+    let to = HSTRING::from(root.join(format!("quit-{id}.clip")).as_os_str());
+    // SAFETY: both strings live through the call. A destination that
+    // already exists is never overwritten.
+    unsafe { MoveFileExW(&from, &to, MOVE_FILE_FLAGS(0)) }.map_err(std::io::Error::other)?;
+    Ok(true)
 }
 
 /// A recording left by Quit is offered by exactly one Core. Its worker
@@ -1683,16 +1734,25 @@ fn quit_receipt(
     clip: &std::fs::File,
     action: ReceiptUse,
 ) -> std::io::Result<Option<QuitReceipt>> {
-    use std::io::{Read, Seek, SeekFrom};
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    use windows::Win32::Storage::FileSystem::{
-        DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-        FILE_SHARE_READ,
-    };
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
     let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(OsStr::to_str)) else {
         return Ok(None);
     };
+    let Some(id) = quit_clip_id(clip)? else {
+        return Ok(None);
+    };
+    // A copy remux can change the file's creation time. The fallback's
+    // name binds the final file ID, its contents bind the original path.
+    // Consult it even when the helper's Offers directory is inaccessible.
+    if let (Some(root), Some(path)) = (dir.parent(), path.to_str())
+        && dir == snip_ipc::temporary_recordings_folder(root)
+        && let Some(receipt) =
+            read_receipt(&root.join(format!("quit-{id}.clip")), action, path, true)?
+    {
+        return Ok(Some(receipt));
+    }
     let folder = dir.join("Offers");
     let meta = match std::fs::symlink_metadata(&folder) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1701,8 +1761,21 @@ fn quit_receipt(
     if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
         return Ok(None);
     }
-    let Some(id) = quit_clip_id(clip)? else {
-        return Ok(None);
+    let header = format!("Facet quit 1\n{name}\n{id}\n");
+    read_receipt(&folder.join(format!("{id}.clip")), action, &header, false)
+}
+
+fn read_receipt(
+    record: &Path,
+    action: ReceiptUse,
+    expected: &str,
+    fallback: bool,
+) -> std::io::Result<Option<QuitReceipt>> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+        FILE_SHARE_READ,
     };
     let mut options = std::fs::File::options();
     options
@@ -1719,8 +1792,7 @@ fn quit_receipt(
                 .share_mode(FILE_SHARE_READ.0);
         }
     }
-    let record = folder.join(format!("{id}.clip"));
-    match std::fs::symlink_metadata(&record) {
+    match std::fs::symlink_metadata(record) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Ok(m) if !m.is_file() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 => {
             return Ok(None);
@@ -1733,18 +1805,34 @@ fn quit_receipt(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         r => r?,
     };
-    let header = format!("Facet quit 1\n{name}\n{id}\n");
-    if quit_clip_id(&file)?.is_none() {
+    let len = file.metadata()?.len();
+    // The fallback begins with a decimal u64 creation time and newline.
+    let max = expected.len() + 16 + if fallback { 21 } else { 0 };
+    if len > max as u64 || quit_clip_id(&file)?.is_none() {
         return Ok(None);
     }
-    if file.metadata()?.len() != header.len() as u64 + 16 {
-        return Ok(None);
-    }
-    let mut bytes = vec![0; header.len() + 16];
+    let mut bytes = vec![0; len as usize];
     file.read_exact(&mut bytes)?;
-    let Some(stamp) = bytes.strip_prefix(header.as_bytes()) else {
+    let mut rest = bytes.as_slice();
+    if fallback {
+        let Some(n) = rest.iter().position(|b| *b == b'\n') else {
+            return Ok(None);
+        };
+        if !(1..=20).contains(&n) || !rest[..n].iter().all(u8::is_ascii_digit) {
+            return Ok(None);
+        }
+        rest = &rest[n + 1..];
+    }
+    let Some(stamp) = rest.strip_prefix(expected.as_bytes()) else {
         return Ok(None);
     };
+    if fallback && stamp.len() < 16 {
+        file.seek(SeekFrom::Start(len - stamp.len() as u64))?;
+        return Ok(Some(QuitReceipt {
+            file,
+            offered: None,
+        }));
+    }
     let ([clock, check], []) = stamp.as_chunks::<8>() else {
         return Ok(None);
     };
@@ -1754,7 +1842,7 @@ fn quit_receipt(
     } else {
         SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs))
     };
-    file.seek(SeekFrom::Start(header.len() as u64))?;
+    file.seek(SeekFrom::Start(len - 16))?;
     Ok(Some(QuitReceipt { file, offered }))
 }
 
@@ -1827,9 +1915,6 @@ fn next_quit_clip(folder: &Path, busy: &mut bool) -> Option<PendingClip> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
 
-    if !folder.join("Offers").is_dir() {
-        return None;
-    }
     std::fs::read_dir(folder)
         .ok()?
         .flatten()
@@ -2315,6 +2400,219 @@ pub(crate) mod tests {
         bytes.extend_from_slice(&[0; 16]);
         fs::write(&record, bytes).unwrap();
         (dir, path, record)
+    }
+
+    const MOVIE: &[u8] = b"\0\0\0\x0cftypisom\0\0\0\x0cmoovhead\0\0\0\x0cmdatdata";
+
+    // A private helper endpoint. Finish closes the file, with no Finished
+    // event delivered to Core's stopped event loop. 0.9.0 sends just Ok.
+    fn finish_without_receipt(tag: &str, phase: RecState, reply: VideoReply, adopted: bool) {
+        use std::fs;
+        let data = record_path(&format!("quit-order-{tag}-{}", std::process::id()));
+        let folder = snip_ipc::temporary_recordings_folder(&data);
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("Screen Recording 2026-12-30 131342.mp4");
+        fs::write(&path, b"").unwrap();
+        note_clip(&data.join(CLIP_NOTE), &path);
+        let id = quit_clip_id(&fs::File::open(&path).unwrap())
+            .unwrap()
+            .unwrap();
+        let offers = folder.join("Offers");
+        let record = offers.join(format!("{id}.clip"));
+        if tag == "direct" {
+            fs::create_dir(&offers).unwrap();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let mut receipt = format!("Facet quit 1\n{name}\n{id}\n").into_bytes();
+            receipt.extend_from_slice(&[0; 16]);
+            fs::write(&record, receipt).unwrap();
+        }
+        if tag == "blocked" {
+            fs::write(&offers, b"unrelated").unwrap();
+        }
+        if tag == "occupied" {
+            fs::create_dir(&offers).unwrap();
+            fs::write(&record, b"unrelated").unwrap();
+        }
+        let pipe = format!(r"\\.\pipe\snip-quit-{}-{tag}", std::process::id());
+        let target = path.clone();
+        let remux = tag == "closing";
+        let (tx, rx) = mpsc::channel();
+        let _server = snip_ipc::Server::listen_as::<snip_ipc::VideoProtocol>(
+            &snip_ipc::video_pipe_name(&pipe),
+            move |request| {
+                assert_eq!(request, VideoRequest::Finish);
+                if remux {
+                    // The copy remux replaces the original reservation.
+                    let copy = target.with_extension("tmp");
+                    fs::write(&copy, MOVIE).unwrap();
+                    fs::rename(copy, &target).unwrap();
+                } else {
+                    fs::write(&target, MOVIE).unwrap();
+                }
+                tx.send(()).unwrap();
+                reply.clone()
+            },
+        )
+        .unwrap();
+        let mut r = quiet_recorder();
+        r.core_pipe = pipe;
+        r.note = Some(data.join(CLIP_NOTE));
+        r.temporary = Some(folder.clone());
+        if adopted {
+            r.asked = true;
+            r.on_found(Ok(VideoReply::State { state: phase }), None);
+        } else {
+            r.taken = Some(path.clone());
+            r.on_state(phase);
+        }
+        r.finish_for_quit();
+        rx.try_recv().unwrap();
+        assert!(!data.join(CLIP_NOTE).exists());
+        if tag == "direct" {
+            assert!(!data.join(format!("quit-{id}.clip")).exists());
+        }
+        if tag == "blocked" {
+            assert_eq!(fs::read(&offers).unwrap(), b"unrelated");
+            fs::remove_file(offers).unwrap();
+        }
+        let claim = || next_quit_clip(&folder, &mut false);
+        if matches!(tag, "discarded" | "reviewed" | "rejected") {
+            assert!(claim().is_none());
+        } else {
+            let later = SystemTime::now() + Duration::from_secs(25 * 3600);
+            let found = claim().is_some();
+            let removed = sweep_temporary(&folder, later, &NO_FILES);
+            assert_eq!((found, removed), (true, 0), "{tag}");
+            let pending = claim().unwrap();
+            assert_eq!(pending.path, path);
+            assert!(claim().is_none());
+            pending.record.offered(later).unwrap();
+            drop(pending._clip);
+            assert!(claim().is_none());
+            assert_eq!(
+                sweep_temporary(&folder, later + TEMPORARY_KEPT, &NO_FILES),
+                0
+            );
+            assert_eq!(
+                sweep_temporary(&folder, later + TEMPORARY_KEPT * 2, &NO_FILES),
+                1
+            );
+            if tag == "occupied" {
+                assert_eq!(fs::read(record).unwrap(), b"unrelated");
+            }
+        }
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn quit_order_direct_with_receipt() {
+        finish_without_receipt(
+            "direct",
+            RecState::Recording {
+                elapsed_ms: 4000,
+                mic: MicState::Off,
+            },
+            VideoReply::Ok,
+            false,
+        );
+    }
+
+    #[test]
+    fn quit_order_no_guesses_about_previously_reviewed_or_discarded_clips() {
+        let data = record_path(&format!("quit-history-{}", std::process::id()));
+        let dir = snip_ipc::temporary_recordings_folder(&data);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..8 {
+            let path = dir.join(format!("Screen Recording 2026-12-30 13134{i}.mp4"));
+            std::fs::write(&path, MOVIE).unwrap();
+            let mut r = quiet_recorder();
+            r.temporary = Some(dir.clone());
+            r.note = Some(data.join(CLIP_NOTE));
+            note_clip(r.note.as_ref().unwrap(), &path);
+            r.taken = Some(path.clone());
+            if i % 2 == 0 {
+                let mut end = finished(StopReason::User, false, true);
+                let RecState::Finished { path: p, .. } = &mut end else {
+                    unreachable!()
+                };
+                *p = path;
+                assert!(r.on_state(end).is_empty());
+            } else {
+                assert!(r.on_state(RecState::Discarded).is_empty());
+            }
+        }
+        assert!(next_quit_clip(&dir, &mut false).is_none());
+        let later = SystemTime::now() + TEMPORARY_KEPT * 2;
+        assert_eq!(sweep_temporary(&dir, later, &NO_FILES), 8);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn quit_order_stop_already_closing() {
+        finish_without_receipt("closing", RecState::Finishing, VideoReply::Ok, false);
+    }
+
+    #[test]
+    fn quit_order_old_helper() {
+        finish_without_receipt(
+            "old",
+            RecState::Recording {
+                elapsed_ms: 4000,
+                mic: MicState::Off,
+            },
+            VideoReply::Ok,
+            false,
+        );
+    }
+
+    #[test]
+    fn quit_order_old_helper_already_recording() {
+        finish_without_receipt(
+            "adopted",
+            RecState::Recording {
+                elapsed_ms: 4000,
+                mic: MicState::Off,
+            },
+            VideoReply::Ok,
+            true,
+        );
+    }
+
+    #[test]
+    fn quit_order_blocked_receipt_folder() {
+        finish_without_receipt(
+            "blocked",
+            RecState::Paused {
+                elapsed_ms: 4000,
+                mic: MicState::Off,
+            },
+            VideoReply::Ok,
+            false,
+        );
+    }
+
+    #[test]
+    fn quit_order_occupied_receipt_file() {
+        finish_without_receipt(
+            "occupied",
+            RecState::Recording {
+                elapsed_ms: 4000,
+                mic: MicState::Off,
+            },
+            VideoReply::Ok,
+            false,
+        );
+    }
+
+    #[test]
+    fn quit_order_a_discard_or_review_is_final_even_when_the_file_remains() {
+        for (tag, state) in [
+            ("discarded", RecState::Discarded),
+            ("reviewed", finished(StopReason::User, false, true)),
+            ("rejected", RecState::TooShort),
+        ] {
+            finish_without_receipt(tag, RecState::Finishing, VideoReply::State { state }, false);
+        }
     }
 
     #[test]
