@@ -138,6 +138,18 @@ impl Spring {
             .moving_edges(now)
             .unwrap_or_else(|| self.to.map(|x| (x, 0.)));
         let to = edges(to);
+        // A quick turn can catch the outline still wider than its old
+        // target. Include that remaining stretch in the push towards the
+        // next peer, with the same speed limit as a hop from rest.
+        let remaining = if cap > 0. && self.reach.is_some() {
+            [0, 1].map(|i| {
+                let current = sample[i + 2].0 - sample[i].0;
+                let old = self.to[i + 2] - self.to[i];
+                (current - old).clamp(0., cap)
+            })
+        } else {
+            [0.; 2]
+        };
         self.reach = (cap > 0.).then(|| {
             [0, 1].map(|i| {
                 let j = i + 2;
@@ -176,7 +188,7 @@ impl Spring {
             let d = aim - x;
             let w = self.rate(i);
             let most = w * d.abs();
-            v += KICK * w * d;
+            v += KICK * w * (d + remaining[i % 2].copysign(d));
             v = if d >= 0.0 { v.min(most) } else { v.max(-most) };
             self.from[i] = x;
             self.speed[i] = v;
@@ -1551,6 +1563,36 @@ mod tests {
             last = at;
         }
         assert_eq!(last, target);
+    }
+
+    #[test]
+    fn turning_onto_the_middle_card_spends_the_remaining_reach() {
+        let start = Instant::now();
+        let card = |n: f32| r(n * 208., 0., n * 208. + 190., 123.);
+        let turn = start + Duration::from_millis(26);
+        let target = card(1.);
+        let crossing = |peer: bool| {
+            let mut s = Spring::new(table::SPRING_PER_S, card(0.), start);
+            if peer {
+                s.retarget_peer(card(2.), 100, start);
+                s.retarget_peer(target, 100, turn);
+            } else {
+                s.retarget(card(2.), start);
+                s.retarget(target, turn);
+            }
+            let left = |at: RectF| {
+                (target.left - at.left)
+                    .abs()
+                    .max((target.right - at.right).abs())
+            };
+            let travel = left(s.at(turn));
+            (0..=200)
+                .find(|ms| left(s.at(turn + Duration::from_millis(*ms))) <= travel * 0.05)
+                .expect("crosses 95%")
+        };
+        let plain = crossing(false);
+        let peer = crossing(true);
+        assert!(peer <= plain + 10, "peer {peer} ms, plain {plain} ms");
     }
 
     #[test]
