@@ -20,7 +20,7 @@ use snip_ipc::{
     VideoRequest, send_as, session_pipe_name, video_pipe_name,
 };
 use snip_media::test_programs::{VIDEO_PATTERN_TITLE, windows_of};
-use snip_win::test_copy::{KeptApartBy, test_command};
+use snip_win::test_copy::{KeptApartBy, test_command_with_others};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
@@ -77,6 +77,45 @@ impl Drop for Folder {
     }
 }
 
+/// Check the exact helper and the Facet programs beside it before
+/// starting anything. An older binary can ignore the test folder.
+fn helper_command(program: &Path, folder: &Path) -> Result<Command, String> {
+    let mut command = test_command_with_others(program, KeptApartBy::DataFolder)?;
+    command
+        .arg("record")
+        .env("SNIP_DATA_DIR", folder)
+        .env("SNIP_NO_SYSTEM_CHANGES", "1");
+    Ok(command)
+}
+
+#[test]
+fn the_recording_test_rejects_an_unisolated_neighbour() {
+    // Just the marker bytes. No processes start in this check.
+    let folder = Folder::new("programs");
+    let program = folder.0.join("facet-video.exe");
+    std::fs::write(&program, snip_win::TEST_HOOKS_MARKER).unwrap();
+    let command = helper_command(&program, &folder.0).unwrap();
+    let value = |name: &str| {
+        command
+            .get_envs()
+            .find(|(k, _)| *k == name)
+            .and_then(|(_, v)| v)
+    };
+    assert_eq!(value("SNIP_DATA_DIR"), Some(folder.0.as_os_str()));
+    assert_eq!(
+        value("SNIP_NO_SYSTEM_CHANGES"),
+        Some(std::ffi::OsStr::new("1"))
+    );
+    for sibling in ["facet.exe", "facet-ui.exe"] {
+        let path = folder.0.join(sibling);
+        std::fs::write(&path, b"no test hooks").unwrap();
+        let why = helper_command(&program, &folder.0).unwrap_err();
+        assert!(why.contains(sibling), "{why}");
+        std::fs::write(&path, snip_win::TEST_HOOKS_MARKER).unwrap();
+        assert!(helper_command(&program, &folder.0).is_ok());
+    }
+}
+
 /// The helper's process, killed if a test fails before it exits.
 struct Helper(Child);
 
@@ -90,15 +129,10 @@ impl Drop for Helper {
 impl Helper {
     fn start(folder: &Folder) -> Helper {
         Helper(
-            test_command(
-                Path::new(env!("CARGO_BIN_EXE_facet-video")),
-                KeptApartBy::DataFolder,
-            )
-            .unwrap_or_else(|why| panic!("{why}"))
-            .arg("record")
-            .env("SNIP_DATA_DIR", &folder.0)
-            .spawn()
-            .unwrap(),
+            helper_command(Path::new(env!("CARGO_BIN_EXE_facet-video")), &folder.0)
+                .unwrap_or_else(|why| panic!("{why}"))
+                .spawn()
+                .unwrap(),
         )
     }
 
