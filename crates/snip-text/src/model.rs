@@ -132,12 +132,20 @@ const BEFORE_GAP: f32 = 0.5;
 /// What addresses are held together by.
 const HOLDS: &str = ":/.-_?=&@#%+~";
 
-/// Whether `s`, in small letters, begins with a link's `http://` or `https://` as the
+/// Whether `s`, in small letters, begins with `www.`, `http://` or `https://` as the
 /// recogniser often misreads it: a colon with more punctuation or a host right behind it, or
 /// two slashes ("https:/[example.com", "https:Vexample.com", "https-//example.com"). What
 /// stands in ordinary text is none: "HTTP/1.1", "http(s)", "http_proxy", "http:80".
 fn has_misread_scheme(s: &str) -> bool {
     let s = s.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let host_path = |tail: &str| {
+        tail.split_once('/')
+            .is_some_and(|(host, path)| !path.is_empty() && is_host(host))
+    };
+    if let Some(after) = s.strip_prefix("www") {
+        let host = after.trim_start_matches(|c: char| !c.is_alphanumeric());
+        return host.len() < after.len() && host_path(host);
+    }
     let Some(s) = s.strip_prefix("http") else {
         return false;
     };
@@ -148,7 +156,11 @@ fn has_misread_scheme(s: &str) -> bool {
         Some(more) => !more.starts_with(':') && !host.is_empty(),
         None => false,
     };
-    colon || marks.contains("//") && !host.is_empty()
+    // The colon and slashes can be separated by other punctuation.
+    // Require both a host and a path when reading such a prefix.
+    let broken =
+        marks.contains('/') && (marks.contains([':', ';']) || marks.matches('/').count() >= 2);
+    colon || marks.contains("//") && !host.is_empty() || broken && host_path(host)
 }
 
 /// A host ending in a dot and at least two letters, with an optional port.
@@ -1361,6 +1373,28 @@ mod tests {
         }
         let note = spaced(&[("Note:", 40.0, 5.0), ("/tmp", 60.0, 0.0)]);
         assert_eq!(copied(&note, 1), "Note: [REDACTED]");
+    }
+
+    #[test]
+    fn punctuation_in_a_web_prefix_does_not_expose_a_wrapped_path() {
+        for prefix in [
+            "https_;/]cdn.example.org/services/",
+            "HTTPS/_/_cdn.example.org/services/",
+            "www_:_example.org/orders/",
+        ] {
+            let r = paragraph(&[(0.0, &[(prefix, 270.0)]), (0.0, &[("details", 48.0)])]);
+            for row in &r.lines {
+                assert_eq!(
+                    crate::all_text(&r, &[row.words[0].rect]),
+                    "[REDACTED]\r\n[REDACTED]",
+                    "{prefix}"
+                );
+            }
+        }
+        for word in ["http/user.id/profile", "http/1.1/home", "www_:_notes/today"] {
+            let r = paragraph(&[(0.0, &[(word, 210.0)]), (0.0, &[("details", 48.0)])]);
+            assert_eq!(copied(&r, 0), "[REDACTED]\r\ndetails", "{word}");
+        }
     }
 
     /// What has "http" in it and is no link is a word like others: covered, it hides nothing
