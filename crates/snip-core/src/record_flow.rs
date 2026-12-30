@@ -889,6 +889,10 @@ impl Recorder {
     /// Also without a child of this Core's: a Core restarted after its own crash reaches
     /// the helper that kept recording through its pipe.
     pub(crate) fn send(&mut self, r: VideoRequest) {
+        self.send_held(r, None);
+    }
+
+    fn send_held(&mut self, r: VideoRequest, held: Option<std::fs::File>) {
         self.retry_watch();
         if matches!(
             r,
@@ -913,6 +917,7 @@ impl Recorder {
                     // Stop won. The serialized Finish can keep its result.
                     discard.store(false, Ordering::Release);
                 }
+                drop(held);
                 sink(VideoEvent::Reply {
                     child,
                     start,
@@ -932,38 +937,48 @@ impl Recorder {
             .collect()
     }
 
-    /// Asks the helper to open the clip at `path` in its player: through its pipe when it
-    /// runs, else by starting `facet-video.exe clip <path>`.
+    /// Ask the player over the pipe for an existing helper or a held file.
+    /// Other cold opens start `facet-video.exe clip <path>` directly.
     /// A helper that cannot be started says so with a problem toast.
-    pub(crate) fn open_clip(&mut self, path: &Path) -> Vec<Ending> {
-        if self.child.is_some() || self.launching.is_some() {
-            // The helper holds a clip window now: no longer one to end at the overlay's close.
-            if self.ahead.take().is_some()
-                || self.launching.as_ref().is_some_and(|p| p.wake.is_some())
-            {
-                self.ahead_with_clip = true;
-                self.ahead_tried = true;
-            }
-            if let Some(pending) = &mut self.launching {
-                pending.claim();
-            }
-            self.send(VideoRequest::OpenClip {
-                path: path.to_path_buf(),
-            });
-            return Vec::new();
-        }
-        let path = path.to_string_lossy().into_owned();
-        match self.launch(&["clip", &path]) {
-            Ok(()) => Vec::new(),
-            Err(e) => {
+    pub(crate) fn open_clip(&mut self, path: &Path, held: Option<std::fs::File>) -> Vec<Ending> {
+        // A command-line launch returns before the helper receives the
+        // path. For a recovered clip keep it stable through the pipe reply.
+        if self.child.is_none() && self.launching.is_none() {
+            let name = path.to_string_lossy();
+            let command: &[&str] = if held.is_some() {
+                &["record"]
+            } else {
+                &["clip", &name]
+            };
+            if let Err(e) = self.launch(command) {
                 error!("clip: cannot start facet-video.exe: {e}");
-                vec![Ending::Toast {
+                return vec![Ending::Toast {
                     problem: true,
                     text: CANNOT_OPEN,
                     quiet_game: false,
-                }]
+                }];
+            }
+            if held.is_none() {
+                return Vec::new();
             }
         }
+
+        // The helper holds a clip window now: no longer one to end at the overlay's close.
+        if self.ahead.take().is_some() || self.launching.as_ref().is_some_and(|p| p.wake.is_some())
+        {
+            self.ahead_with_clip = true;
+            self.ahead_tried = true;
+        }
+        if let Some(pending) = &mut self.launching {
+            pending.claim();
+        }
+        self.send_held(
+            VideoRequest::OpenClip {
+                path: path.to_path_buf(),
+            },
+            held,
+        );
+        Vec::new()
     }
 
     /// The helper's report: the new state, and what shows for it when the recording ended.
@@ -1565,7 +1580,7 @@ fn keep_unseen(note: &Path, path: &Path) -> std::io::Result<bool> {
 
 /// A recording left by Quit is offered by exactly one Core. Its worker
 /// owns the receipt until the card acknowledges delivery or this Core exits.
-pub(crate) type QuitClip = (PathBuf, mpsc::Sender<()>);
+pub(crate) type QuitClip = (PathBuf, String, mpsc::Sender<()>);
 type OfferClip = Box<dyn FnOnce(QuitClip) + Send>;
 
 struct QuitReceipt {
@@ -1738,6 +1753,27 @@ fn quit_clip_id(file: &std::fs::File) -> std::io::Result<Option<String>> {
         info.nFileIndexLow,
         file.metadata()?.creation_time()
     )))
+}
+
+/// Keep the verified name stable through publication. The player can
+/// update the MP4 index in place, while Copy only needs a reader.
+pub(crate) fn hold_offer(path: &Path, expected: &str, player: bool) -> Option<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let share = if player {
+        FILE_SHARE_READ | FILE_SHARE_WRITE
+    } else {
+        FILE_SHARE_READ
+    };
+    let file = std::fs::File::options()
+        .read(true)
+        .share_mode(share.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+        .ok()?;
+    (quit_clip_id(&file).ok()?? == expected).then_some(file)
 }
 
 /// Check the record against the clip held open here. Only a direct child
@@ -1919,7 +1955,7 @@ fn remove_old_clip(path: &Path, now: SystemTime) -> std::io::Result<bool> {
 
 struct PendingClip {
     path: PathBuf,
-    _clip: std::fs::File,
+    clip: std::fs::File,
     record: QuitReceipt,
 }
 
@@ -1954,7 +1990,7 @@ fn next_quit_clip(folder: &Path, busy: &mut bool) -> Option<PendingClip> {
                 }
                 Ok(Some(PendingClip {
                     path: path.clone(),
-                    _clip: clip,
+                    clip,
                     record,
                 }))
             };
@@ -2052,8 +2088,11 @@ impl QuitScan {
         let Some(show) = self.state().show.take() else {
             return;
         };
+        let Ok(Some(identity)) = quit_clip_id(&pending.clip) else {
+            return;
+        };
         let (seen, delivered) = mpsc::channel();
-        show((pending.path, seen));
+        show((pending.path, identity, seen));
         if delivered.recv().is_ok()
             && let Err(e) = pending.record.offered(SystemTime::now())
         {
@@ -2516,7 +2555,7 @@ pub(crate) mod tests {
             assert_eq!(pending.path, path);
             assert!(claim().is_none());
             pending.record.offered(later).unwrap();
-            drop(pending._clip);
+            drop(pending.clip);
             assert!(claim().is_none());
             assert_eq!(
                 sweep_temporary(&folder, later + TEMPORARY_KEPT, &NO_FILES),
@@ -2654,6 +2693,33 @@ pub(crate) mod tests {
         ] {
             finish_without_receipt(tag, RecState::Finishing, VideoReply::State { state }, false);
         }
+    }
+
+    #[test]
+    fn a_quit_clip_cannot_change_at_open_or_copy() {
+        use std::fs;
+        let (dir, path, _) = quit_fixture("handoff");
+        let a = dir.join("original.mp4");
+        let pending = next_quit_clip(&dir, &mut false).unwrap();
+        let id = quit_clip_id(&pending.clip).unwrap().unwrap();
+        pending.record.offered(SystemTime::now()).unwrap();
+        drop(pending.clip);
+        for player in [false, true] {
+            let held = hold_offer(&path, &id, player).unwrap();
+            assert!(fs::rename(&path, &a).is_err(), "held through delivery");
+            assert_eq!(fs::File::options().write(true).open(&path).is_ok(), player);
+            drop(held);
+            fs::rename(&path, &a).unwrap();
+            assert!(hold_offer(&path, &id, player).is_none());
+            fs::copy(&a, &path).unwrap();
+            assert!(
+                hold_offer(&path, &id, player).is_none(),
+                "same name and bytes"
+            );
+            fs::remove_file(&path).unwrap();
+            fs::rename(&a, &path).unwrap();
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2882,7 +2948,11 @@ pub(crate) mod tests {
         // put the file there. It has not yet retired from the scan.
         let scan = QuitScan::new(
             dir.clone(),
-            Box::new(move |(path, shown)| {
+            Box::new(move |(path, identity, shown)| {
+                assert_eq!(
+                    quit_clip_id(&std::fs::File::open(&path).unwrap()).unwrap(),
+                    Some(identity)
+                );
                 tx.send(path).unwrap();
                 shown.send(()).unwrap();
             }),
@@ -4248,7 +4318,7 @@ pub(crate) mod tests {
         let mut a = Ahead::new("ahead-clip");
         a.recorder.launch_ahead(Duration::from_secs(60));
         let path = PathBuf::from("clip.mp4");
-        assert!(a.recorder.open_clip(&path).is_empty());
+        assert!(a.recorder.open_clip(&path, None).is_empty());
         a.take_launch();
         assert_eq!(a.starts(), 1);
         assert!(a.recorder.ahead.is_none());
@@ -4260,7 +4330,7 @@ pub(crate) mod tests {
         let mut a = Ahead::new("ahead-clip-close");
         a.recorder.launch_ahead(Duration::from_secs(60));
         let path = PathBuf::from("clip.mp4");
-        assert!(a.recorder.open_clip(&path).is_empty());
+        assert!(a.recorder.open_clip(&path, None).is_empty());
         // Close before the launch result reaches Core. Report marks the end
         // of the ordered requests, without relying on a timeout for absence.
         a.recorder.sync_ahead(false, false, true);
@@ -4280,7 +4350,7 @@ pub(crate) mod tests {
         a.recorder.sync_ahead(true, true, true);
         a.take_launch();
         let path = PathBuf::from("clip.mp4");
-        assert!(a.recorder.open_clip(&path).is_empty());
+        assert!(a.recorder.open_clip(&path, None).is_empty());
         assert_eq!(a.next_request(), VideoRequest::OpenClip { path });
         a.recorder.expect(Some(&selection), 60);
         let expected = VideoRequest::Expect {

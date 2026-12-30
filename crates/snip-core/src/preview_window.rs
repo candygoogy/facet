@@ -285,6 +285,8 @@ struct Shared {
 /// [`Preview::frame_waits`] gives `Some`, call [`Preview::on_frame`].
 pub struct Preview {
     shared: Rc<Shared>,
+    /// Dropping an unseen card releases the receipt without stamping it.
+    first_visible: Cell<Option<Sender<()>>>,
     /// The card this one took the place of while it was leaving (clicked, or lent to a
     /// capture's overlay), kept until its leave ends ([`Preview::show`]).
     gone: RefCell<Option<Box<Preview>>>,
@@ -518,6 +520,7 @@ impl Preview {
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize) };
         let preview = Preview {
             shared,
+            first_visible: Cell::new(None),
             gone: RefCell::new(gone),
         };
 
@@ -726,8 +729,13 @@ impl Preview {
     fn of(shared: Rc<Shared>) -> Preview {
         Preview {
             shared,
+            first_visible: Cell::new(None),
             gone: RefCell::new(None),
         }
+    }
+
+    pub(crate) fn when_visible(&self, shown: Sender<()>) {
+        self.first_visible.set(Some(shown));
     }
 
     /// Whether the card plays its leave: clicked, or lent to a capture's overlay.
@@ -854,7 +862,15 @@ impl Preview {
             if !needs_frame(&inner) {
                 return false;
             }
-            tick(&mut inner, hwnd, renderer, &self.shared.stay_timer)
+            let end = tick(&mut inner, hwnd, renderer, &self.shared.stay_timer);
+            confirm_visible(
+                &self.first_visible,
+                self.shared.done.get(),
+                inner.placed.alpha,
+                !inner.stale && !inner.broken && inner.replacing.is_none(),
+                end.as_ref(),
+            );
+            end
         };
         if finished.is_some() {
             finish(&self.shared, PreviewAction::Dismissed);
@@ -1465,6 +1481,25 @@ fn take_picture(inner: &mut Inner, renderer: Option<&Renderer>) {
 enum FrameEnd {
     Left,
     PaintFailed,
+}
+
+// A hidden first present, a deferred repaint and a leave after cover()
+// all have a window, but none proves that the new card was visible.
+fn confirm_visible(
+    pending: &Cell<Option<Sender<()>>>,
+    dismissed: bool,
+    alpha: u8,
+    painted: bool,
+    end: Option<&FrameEnd>,
+) {
+    if !dismissed
+        && alpha > 0
+        && painted
+        && end.is_none()
+        && let Some(shown) = pending.take()
+    {
+        let _ = shown.send(());
+    }
 }
 
 /// One frame. Losing the renderer must not count as dismissing a failed save.
@@ -2186,6 +2221,29 @@ mod tests {
         drop(shared);
         // SAFETY: our window, on this thread.
         unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+
+    #[test]
+    fn a_quit_card_waits_for_a_visible_present_before_acknowledgement() {
+        for alpha in [0, 1, 128, 255] {
+            for dismissed in [true, false] {
+                for painted in [true, false] {
+                    for end in [None, Some(&FrameEnd::PaintFailed), Some(&FrameEnd::Left)] {
+                        let (tx, rx) = mpsc::channel();
+                        let pending = Cell::new(Some(tx));
+                        confirm_visible(&pending, dismissed, alpha, painted, end);
+                        let seen = rx.try_recv().is_ok();
+                        assert_eq!(seen, painted && alpha != 0 && !dismissed && end.is_none());
+                        if !dismissed && end.is_none() {
+                            confirm_visible(&pending, false, 255, true, None);
+                            assert_eq!(rx.try_recv().is_ok(), !seen);
+                        }
+                        drop(pending);
+                        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
