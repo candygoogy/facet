@@ -12,6 +12,7 @@ mod device;
 mod encoder;
 mod finish;
 mod gif_export;
+mod gif_palette;
 mod keyframes;
 pub mod marks;
 mod media_file;

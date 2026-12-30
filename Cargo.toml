@@ -182,8 +182,10 @@ opt-level = 3
 [profile.dev.package.rqrr]
 opt-level = 3
 
-# GIF export likewise: unoptimised, the palette search (NeuQuant) and LZW make a debug
-# facet-video and the GIF tests many times slower.
+# GIF export likewise: unoptimised, the palette search (NeuQuant, snip-media's `gif_palette`)
+# and LZW make a debug facet-video and the GIF tests many times slower.
+[profile.dev.package.snip-media]
+opt-level = 3
 [profile.dev.package.color_quant]
 opt-level = 3
 [profile.dev.package.gif]

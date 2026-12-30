@@ -4,8 +4,8 @@
 //! The clip is decoded on the graphics card (Media Foundation's source reader on
 //! `GraphicsDevice`'s device manager); only the frames the GIF shows are scaled and turned
 //! into BGRA by the D3D11 video processor and read back. Each GIF frame gets its own palette
-//! (`gif::Frame::from_rgba_speed`: exact when the frame has at most 256 colours, as screen
-//! content often has, else NeuQuant), and quantising and LZW run on several threads while
+//! (exact when the frame has at most 256 colours, as screen content often has, else
+//! NeuQuant's, [`crate::gif_palette`]), and quantising and LZW run on several threads while
 //! this one decodes; a writer thread puts the frames in order.
 //!
 //! GIF frame k shows source frame `gif_frames(..)[k]` (counted from the range's first
@@ -54,6 +54,7 @@ use windows::core::{GUID, HSTRING, Interface};
 
 use crate::device::{GraphicsDevice, MediaError, dev_err};
 use crate::encoder::{MfRuntime, attributes, mf};
+use crate::gif_palette;
 use crate::keyframes::KeyFrames;
 use crate::media_file;
 use crate::remux::{reserve_temporary, temporary_path};
@@ -85,8 +86,6 @@ impl Default for GifOptions {
     }
 }
 
-/// NeuQuant's sampling step (1 best and slowest, 30 fastest); 10 is the crate's own advice.
-const QUANT_SPEED: i32 = 10;
 /// The estimate encodes one GIF frame in this many.
 const ESTIMATE_EVERY: usize = 10;
 /// Most quantising threads (the decoding stays the slower side).
@@ -933,23 +932,17 @@ fn quantise(
             Ok(rx) => rx.recv(),
             Err(_) => return,
         };
-        let Ok((seq, mut px, delay)) = job else {
+        let Ok((seq, px, delay)) = job else {
             return;
         };
         if stop.load(Ordering::Acquire) {
             return;
         }
-        let mut frame = if let Some(exact) = exact_palette_from_bgra(w, h, &px) {
-            exact
-        } else {
-            for p in px.as_chunks_mut::<4>().0 {
-                p.swap(0, 2);
-                p[3] = 255;
-            }
-            // `px` holds exactly w * h pixels (the scaler's output) and the speed is in 1..=30,
-            // the two conditions `from_rgba_speed` checks.
-            gif::Frame::from_rgba_speed(w, h, &mut px, QUANT_SPEED)
-        };
+        let mut frame = exact_palette_from_bgra(w, h, &px).unwrap_or_else(|| {
+            let (palette, indices) = gif_palette::quantise(px.as_chunks::<4>().0);
+            // One index for each of the scaler's w * h pixels, the size this checks.
+            gif::Frame::from_palette_pixels(w, h, indices, palette, None)
+        });
         // Recycle the pixel buffer right after quantisation (before LZW) to avoid reallocating
         // and zero-filling megabytes per frame.
         if let Ok(mut pool) = buf_pool.lock()
