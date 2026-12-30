@@ -173,16 +173,23 @@ impl Session {
         }
     }
 
-    fn start(interest: Option<Weak<()>>) -> Option<Self> {
-        let exe = std::env::current_exe().ok()?;
-        let child = Command::new(exe)
+    fn command() -> io::Result<Command> {
+        let mut command = Command::new(std::env::current_exe()?);
+        command
             .arg(SWITCH)
+            // RTen writes these diagnostics to stdout, our binary reply pipe.
+            .env_remove("RTEN_TIMING")
+            .env_remove("RTEN_OPTIMIZER_DEBUG")
+            .env_remove("RTEN_INFER_SHAPES_DEBUG")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .ok()?;
+            .creation_flags(CREATE_NO_WINDOW);
+        Ok(command)
+    }
+
+    fn start(interest: Option<Weak<()>>) -> Option<Self> {
+        let child = Self::command().ok()?.spawn().ok()?;
         let mut child = WorkerProcess(child);
         let input = child.0.stdin.take()?;
         let output = BufReader::new(child.0.stdout.take()?);
@@ -240,6 +247,21 @@ fn supervise(
 mod tests {
     use super::*;
     use std::os::windows::io::AsHandle;
+
+    #[test]
+    fn the_worker_reserves_stdout_for_replies() {
+        let command = Session::command().unwrap();
+        for key in [
+            "RTEN_TIMING",
+            "RTEN_OPTIMIZER_DEBUG",
+            "RTEN_INFER_SHAPES_DEBUG",
+        ] {
+            assert!(
+                command.get_envs().any(|(k, v)| k == key && v.is_none()),
+                "{key}"
+            );
+        }
+    }
 
     #[test]
     fn checking_for_a_waiting_picture_leaves_its_request_id_in_the_pipe() -> io::Result<()> {
