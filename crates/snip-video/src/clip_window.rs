@@ -270,7 +270,7 @@ impl StateBlend {
         if state == self.to {
             return false;
         }
-        if !animate {
+        if !animate || snip_render::button_pace(self.to, state).is_zero() {
             self.snap(state);
             return true;
         }
@@ -1070,16 +1070,20 @@ impl Fade {
             return to;
         }
         let t = now.saturating_duration_since(self.since).as_secs_f32() / MARK_FADE.as_secs_f32();
-        self.from + (to - self.from) * t.clamp(0.0, 1.0)
+        if self.shown {
+            (self.from + t).min(1.0)
+        } else {
+            (self.from - t).max(0.0)
+        }
     }
 
     fn running(&self, now: Instant, animate: bool) -> bool {
-        animate && now.saturating_duration_since(self.since) < MARK_FADE
+        animate && self.at(now, true) != if self.shown { 1.0 } else { 0.0 }
     }
 }
 
 /// The first frame of a window shown before it (a slow open): it fades into the black
-/// plate over [`FAST_EASE`] on `decelerate`, at once with Windows' "Animation effects" off.
+/// plate evenly over [`FAST_EASE`], at once with Windows' "Animation effects" off.
 /// The usual open (the window shown with its frame) has no fade.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum FirstImage {
@@ -1098,7 +1102,7 @@ impl FirstImage {
         match self {
             FirstImage::Since(t) if animate => {
                 let k = now.saturating_duration_since(t).as_secs_f32() / FAST_EASE.as_secs_f32();
-                decelerate(k.min(1.0))
+                k.min(1.0)
             }
             _ => 1.0,
         }
@@ -2718,6 +2722,15 @@ impl State {
             return;
         }
         self.animate = on;
+        if !on {
+            self.mark.from = self.mark.at(Instant::now(), false);
+            if matches!(self.first_image, FirstImage::Since(_)) {
+                self.first_image = FirstImage::Settled;
+            }
+            for handle in &mut self.handle_blends {
+                handle.snap(handle.state());
+            }
+        }
         self.anims.set_enabled(on);
         self.bar_swap.set_enabled(on);
         self.busy_presence.set_enabled(on);
@@ -4649,6 +4662,35 @@ mod tests {
     use crate::test_dir::TestDir;
 
     #[test]
+    fn motion_pass_handle_press_interrupts_hover_at_once() {
+        let t = Instant::now();
+        let mut look = StateBlend::new(ControlState::Normal);
+        look.set(ControlState::Hovered, t, true);
+        let down = t + STATE_BLEND / 4;
+        assert!(look.set(ControlState::Pressed, down, true));
+        assert!(!look.running(down, true));
+        look.set(ControlState::Hovered, down, true);
+        assert_eq!(
+            look.blend_at(down, true),
+            Some((ControlState::Pressed, 0.0))
+        );
+        assert!(!look.running(down + STATE_BLEND, true));
+    }
+
+    #[test]
+    fn motion_pass_play_mark_reverses_at_the_same_speed() {
+        let t = Instant::now();
+        let mark = Fade {
+            shown: false,
+            from: 0.5,
+            since: t,
+        };
+        assert_eq!(mark.at(t + MARK_FADE / 4, true), 0.25);
+        assert!(!mark.running(t + MARK_FADE / 2, true));
+        assert_eq!(mark.at(t, false), 0.0);
+    }
+
+    #[test]
     fn windows_review_external_validation_has_a_limit() {
         let mut slots: Vec<_> = (0..MAX_VALIDATING)
             .map(|_| Validation::begin().unwrap())
@@ -4954,7 +4996,7 @@ mod tests {
         assert_eq!(t.frame(at(504)), None);
     }
 
-    /// After a slow open the first frame fades in over 167 ms on decelerate; a window shown
+    /// After a slow open the first frame fades in evenly over 167 ms; a window shown
     /// with its frame, or with animations off, shows it at once.
     #[test]
     fn a_first_frame_after_the_empty_plate_fades_in() {
@@ -4963,7 +5005,10 @@ mod tests {
         let fading = FirstImage::Since(t0);
         assert_eq!(fading.opacity(t0, true), 0.0);
         let mid = fading.opacity(at(40), true);
-        assert!(mid > 0.5 && mid < 1.0, "{mid}");
+        assert_eq!(
+            mid,
+            Duration::from_millis(40).as_secs_f32() / FAST_EASE.as_secs_f32()
+        );
         assert!(fading.running(at(166), true));
         assert_eq!(fading.opacity(at(167), true), 1.0);
         assert!(!fading.running(at(167), true));
