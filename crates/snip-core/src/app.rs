@@ -5941,6 +5941,7 @@ impl App {
                 ) {
                     self.waiting.recovery.pause(reason);
                     self.waiting.interrupt_warning();
+                    self.defer_quit_clip();
                 }
                 if self.waiting.recovery.card_open() {
                     self.preview = Preview::rest(self.take_preview());
@@ -6313,6 +6314,7 @@ impl App {
         }
         info!(?locked, "session");
         if locked == Some(true) {
+            self.defer_quit_clip();
             self.waiting.interrupt_warning();
         }
         if locked == Some(true) && self.waiting.recovery.card_open() {
@@ -6621,6 +6623,19 @@ impl App {
         }
     }
 
+    /// A frame can still complete while Windows locks or turns the display
+    /// off. Take the acknowledgement back before letting the card go.
+    fn defer_quit_clip(&mut self) {
+        if let Some((id, _)) = &self.clip_card
+            && let Some(identity) = self.offer_identity(*id)
+            && let Some((_, path)) = self.clips.iter().find(|(i, _)| i == id)
+            && let Some(shown) = self.preview.as_ref().and_then(Preview::take_unseen)
+        {
+            self.quit_clip = Some((path.clone(), identity, shown));
+            self.preview = Preview::rest(self.take_preview());
+        }
+    }
+
     /// The previous Core could neither review the clip nor copy it. Use
     /// the corner card itself, even with error previews turned off. There
     /// is no clipboard action until the user asks for one.
@@ -6774,15 +6789,27 @@ impl App {
     /// mailbox; tests call it): Open plays the clip, Folder shows it in Explorer, Copy puts
     /// its file on the clipboard, as the notification's buttons do.
     pub fn on_clip_card(&mut self, id: u64, action: PreviewAction) {
+        let current = self
+            .clip_card
+            .as_ref()
+            .is_some_and(|(active, _)| *active == id);
+        if current
+            && matches!(
+                action,
+                PreviewAction::Open
+                    | PreviewAction::Copy
+                    | PreviewAction::Folder
+                    | PreviewAction::Share
+            )
+            && let Some(seen) = self.preview.as_ref().and_then(Preview::take_unseen)
+        {
+            let _ = seen.send(());
+        }
         if action == PreviewAction::Share {
             self.begin_card_share(id, true);
             return;
         }
-        if self
-            .clip_card
-            .as_ref()
-            .is_some_and(|(shown, _)| *shown == id)
-        {
+        if current {
             self.clip_card = None;
             // A click: the card plays its leave and lets its window go by itself.
             if !self.preview.as_ref().is_some_and(Preview::is_open) {

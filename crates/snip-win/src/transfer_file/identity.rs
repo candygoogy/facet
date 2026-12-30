@@ -19,8 +19,8 @@ pub fn information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     Ok(info)
 }
 
-/// Persisted recording receipts outlive their handles. Also bind creation
-/// time in case a file index is reused. Do not recover links or redirects.
+/// Bind this Core's card to the movie it showed, including creation time
+/// in case a file index is reused. Do not recover links or redirects.
 pub fn recording_id(file: &File) -> io::Result<Option<String>> {
     use std::os::windows::fs::MetadataExt;
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
