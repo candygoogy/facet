@@ -122,7 +122,7 @@ fn share_on_the_three_surfaces_uses_the_same_glyph_in_each_theme() {
         let area = Rect {
             left: 0,
             top: 0,
-            right: px(1104.),
+            right: px(1200.),
             bottom: px(445.),
         };
         let mut target = renderer.offscreen(area.size()).unwrap();
