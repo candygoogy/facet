@@ -312,6 +312,15 @@ impl Contents<'_> {
     }
 }
 
+/// Only the last step can find the chosen name taken. Before it, "already exists" is about
+/// the folder (a file in its place) or a temporary name, which another name does not cure.
+fn kind_at(stage: SaveStage, e: &std::io::Error) -> SaveFailure {
+    match SaveFailure::of(e) {
+        SaveFailure::AlreadyExists if stage != SaveStage::Replace => SaveFailure::Other,
+        kind => kind,
+    }
+}
+
 fn save(
     contents: Contents<'_>,
     folder: &Path,
@@ -322,7 +331,7 @@ fn save(
     std::fs::create_dir_all(folder).map_err(|e| {
         let reason = format!("cannot create the folder {}: {e}", folder.display());
         SaveOutcome::NeedsOtherFolder {
-            kind: SaveFailure::of(&e),
+            kind: kind_at(SaveStage::Folder, &e),
             reason,
             stage: SaveStage::Folder,
             code: e.raw_os_error(),
@@ -338,7 +347,7 @@ fn save(
     }
     let target = folder.join(name);
     let failure = |stage, e: std::io::Error| SaveOutcome::NeedsOtherFolder {
-        kind: SaveFailure::of(&e),
+        kind: kind_at(stage, &e),
         reason: format!("cannot write {}: {e}", target.display()),
         stage,
         code: e.raw_os_error(),
