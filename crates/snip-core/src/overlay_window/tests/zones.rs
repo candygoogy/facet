@@ -1983,6 +1983,34 @@ fn zone_settled_lens_clock_is_set_for_the_dwell_itself() {
 }
 
 #[test]
+fn a_first_light_in_the_gap_picks_the_list_but_following_still_bridges_to_the_row() {
+    let list = zone(pane(), ZoneKind::Part, 50_008);
+    let row = zone(button(), ZoneKind::Part, 50_007);
+    let overlay = settled_overlay(true);
+    let mut state = overlay.state.borrow_mut();
+    state.zone_source = Some(Box::new(app_zones(
+        ZoneTree::new(window(), [list, row]),
+        None,
+    )));
+    let lit = |state: &State| state.session.as_ref().unwrap().selection.zone();
+    let gap = at(250, 193);
+    state.on_move(gap, false);
+    assert_eq!(lit(&state), None);
+    state.on_loupe_timer(Instant::now() + Duration::from_secs(1));
+    assert_eq!(lit(&state), Some(list.rect));
+    state.on_move(at(251, 193), false);
+    assert_eq!(lit(&state), Some(list.rect));
+    assert!(state.zone_wheel(-120));
+    assert_eq!(lit(&state), Some(row.rect));
+    assert!(state.zone_wheel(120));
+    assert_eq!(lit(&state), Some(list.rect));
+    state.on_move(ON_BUTTON, false);
+    assert_eq!(lit(&state), Some(row.rect));
+    state.on_move(gap, false);
+    assert_eq!(lit(&state), Some(row.rect));
+}
+
+#[test]
 fn zone_settled_click_before_the_light_takes_the_zone_only_where_the_selection_stands() {
     // Quick markup: a click on an unlit button takes it; a drag from there draws.
     let overlay = settled_overlay(true);

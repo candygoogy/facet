@@ -45,6 +45,10 @@ pub const NEAR_RECT_PX: u32 = 2;
 /// either: it belongs to the nearest child ([`ZoneTree::chain_into`]).
 pub const MIN_LEVEL_SIDE_DIP: u32 = 12;
 
+/// A first hover this close to a list row still aims at the row. Beyond
+/// that rim, the list itself can light between rows.
+const ROW_EDGE_DIP: u32 = 2;
+
 /// Nested levels whose four edges each differ by at most this many DIP, and by at most
 /// [`NEAR_LEVEL_PERCENT`] of the outer one's shorter side, are one level.
 pub const NEAR_LEVEL_DIP: u32 = 6;
@@ -109,6 +113,8 @@ pub struct ZoneScale {
     min_side_px: u32,
     /// [`NEAR_LEVEL_DIP`], rounded down.
     near_px: u32,
+    /// Two DIP around a list row still belong to that row on first light.
+    row_edge_px: u32,
     /// [`DEFAULT_LEVEL_SIDE_DIP`], rounded up.
     default_side_px: u32,
     /// [`BAR_LEVEL_SIDE_DIP`], rounded up.
@@ -133,6 +139,7 @@ impl ZoneScale {
         ZoneScale {
             min_side_px: (MIN_LEVEL_SIDE_DIP as u64 * s).div_ceil(100) as u32,
             near_px: (NEAR_LEVEL_DIP as u64 * s / 100) as u32,
+            row_edge_px: (ROW_EDGE_DIP as u64 * s).div_ceil(100) as u32,
             default_side_px: (DEFAULT_LEVEL_SIDE_DIP as u64 * s).div_ceil(100) as u32,
             bar_side_px: (BAR_LEVEL_SIDE_DIP as u64 * s).div_ceil(100) as u32,
             default_area_px: (DEFAULT_LEVEL_AREA_DIP2 * s * s).div_ceil(100 * 100),
@@ -1702,6 +1709,8 @@ pub struct ZoneLevel {
     held: Option<Rect>,
     /// Index of the default level in the chain [`ZoneLevel::build`] last built.
     default: usize,
+    /// A list picked on first light while the pointer is still between its rows.
+    gap: Option<Rect>,
 }
 
 impl ZoneLevel {
@@ -1716,6 +1725,9 @@ impl ZoneLevel {
         if self.holds(old) {
             self.held = visible;
         }
+        if self.gap == Some(old) {
+            self.gap = visible;
+        }
     }
 
     /// Makes `chain` (largest first, as [`ZoneTree::chain`] gives it, after occlusion
@@ -1728,6 +1740,52 @@ impl ZoneLevel {
         self.build_tracking(chain, scale, None)
     }
 
+    /// As [`Self::build`] for a settled hover. On first light in the space
+    /// above or below a row, prefer the list under the actual pointer `p`.
+    /// A slight drift in that gap keeps it. An ordinary sweep still follows
+    /// the nearest row, and all the bridged levels stay on the wheel.
+    pub fn build_for_hover(
+        &mut self,
+        chain: &mut Vec<Zone>,
+        scale: ZoneScale,
+        p: Point,
+        first: bool,
+    ) -> Option<Zone> {
+        let previous = self.gap;
+        let picked = self.build(chain, scale)?;
+        if (first || previous.is_some())
+            && self.held.is_none()
+            && !picked.rect.contains(p)
+            && let Some(i) = chain[..self.default]
+                .iter()
+                .rposition(|z| z.rect.contains(p))
+        {
+            let list = chain[i];
+            let row = chain[i + 1];
+            let in_gap = if first {
+                p.y.abs_diff(nearest_inside(&row.rect, p).y) > scale.row_edge_px
+            } else {
+                previous == Some(list.rect)
+            };
+            if in_gap
+                && list.kind == ZoneKind::Part
+                && list.control == 50_008
+                && scale.worth_default(&list)
+                && row.kind == ZoneKind::Part
+                && row.control == 50_007
+                && (row.rect.left..row.rect.right).contains(&p.x)
+                && chain[i + 2..=self.default]
+                    .iter()
+                    .all(|z| z.kind == ZoneKind::Part && is_group(z.control))
+            {
+                self.default = i;
+                self.gap = Some(list.rect);
+                return Some(list);
+            }
+        }
+        Some(picked)
+    }
+
     /// Like [`Self::build`], following one source depth through level merges.
     /// A discarded level has no successor and stays absent from the result.
     pub fn build_tracking(
@@ -1736,6 +1794,7 @@ impl ZoneLevel {
         scale: ZoneScale,
         mut selected: Option<&mut u16>,
     ) -> Option<Zone> {
+        self.gap = None;
         let mut w = 0usize;
         for i in 0..chain.len() {
             let z = chain[i];
@@ -1923,6 +1982,7 @@ impl ZoneLevel {
     /// Back to the default level, as at the start of a session.
     pub fn reset(&mut self) {
         self.held = None;
+        self.gap = None;
     }
 }
 
@@ -3260,6 +3320,80 @@ mod tests {
             vec![Some(row), Some(icons[1])],
             "row to icon, never the panel, the bar or the sidebar"
         );
+    }
+
+    #[test]
+    fn the_first_light_in_a_list_gap_keeps_the_row_on_the_wheel() {
+        for percent in [100, 125, 150, 175, 200, 300] {
+            let scale = ZoneScale::new(percent);
+            let list = sc(web_rect(100, 100, 800, 700), percent);
+            let row = sc(web_rect(120, 200, 780, 300), percent);
+            let tree = ZoneTree::at_scale(
+                sc(WINDOW, percent),
+                [part(list, 50_008), part(row, 50_007)],
+                scale,
+            );
+            let edge = (2 * percent).div_ceil(100) as i32;
+            for (inside, dir) in [(row.top, -1), (row.bottom - 1, 1)] {
+                let p = Point {
+                    x: row.left + 20,
+                    y: inside + dir * (edge + 1),
+                };
+                let mut level = ZoneLevel::default();
+                let pick = |level: &mut ZoneLevel, p, first| {
+                    level
+                        .build_for_hover(&mut tree.chain(p), scale, p, first)
+                        .unwrap()
+                        .rect
+                };
+                assert_eq!(pick(&mut level, p, false), row);
+                assert_eq!(pick(&mut level, p, true), list);
+                let mut chain = tree.chain(p);
+                level.build_for_hover(&mut chain, scale, p, false);
+                assert_eq!(level.wheel(&chain, -1).unwrap().rect, row);
+                assert_eq!(level.wheel(&chain, 1).unwrap().rect, list);
+                level.reset();
+
+                // The first pick protects the edge. Slight drift inside a gap
+                // keeps a chosen list until a real row hit resumes following.
+                let rim = Point { y: p.y - dir, ..p };
+                assert_eq!(pick(&mut level, rim, true), row);
+                assert_eq!(pick(&mut level, p, true), list);
+                assert_eq!(pick(&mut level, rim, false), list);
+                assert_eq!(pick(&mut level, Point { y: inside, ..p }, false), row);
+                assert_eq!(pick(&mut level, p, false), row);
+                assert_eq!(
+                    pick(
+                        &mut level,
+                        Point {
+                            x: row.left - 1,
+                            ..p
+                        },
+                        true
+                    ),
+                    row
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_gap_cannot_replace_a_control_or_a_wheel_choice() {
+        let scale = ZoneScale::new(100);
+        let list = part(web_rect(100, 100, 800, 700), 50_008);
+        let row = part(web_rect(120, 200, 780, 300), 50_007);
+        let p = Point { x: 250, y: 194 };
+        for control in [50_000, 50_004, 50_005] {
+            let action = part(web_rect(220, 200, 340, 244), control);
+            let tree = ZoneTree::new(WINDOW, [list, row, action]);
+            let mut chain = tree.chain(p);
+            let mut level = ZoneLevel::default();
+            let pick = level.build_for_hover(&mut chain, scale, p, true).unwrap();
+            assert_eq!(pick.rect, action.rect);
+            assert_eq!(level.wheel(&chain, 1).unwrap().rect, row.rect);
+            let held = level.build_for_hover(&mut chain, scale, p, true).unwrap();
+            assert_eq!(held.rect, row.rect);
+        }
     }
 
     #[test]

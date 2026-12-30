@@ -1809,9 +1809,9 @@ impl State {
         changed
     }
 
-    /// Warm with follow: the zone under the pointer at `p`, as [`State::zone_at`] finds it.
+    /// A Settled hover, from its first light through the moves that follow.
     fn follow_zone(&mut self, p: Point) -> Option<Rect> {
-        self.zone_at(p)
+        self.pick_zone(p, true)
     }
 
     /// The zone the pointer at `p` lights at `now` with [`ZonesLight::Settled`]: when `settled`, the one under it as [`State::zone_at`]
@@ -1821,7 +1821,7 @@ impl State {
     fn settled_zone(&mut self, p: Point, settled: bool) -> Option<Rect> {
         let lit = self.session.as_ref()?.selection.zone();
         if settled {
-            return self.zone_at(p);
+            return self.follow_zone(p);
         }
         self.zone_hit(p)?;
         lit.filter(|zone| zone.contains(p))
@@ -1943,7 +1943,7 @@ impl State {
         if !s.zones.pace.tick(now) {
             return false;
         }
-        let zone = self.zone_at(p);
+        let zone = self.follow_zone(p);
         self.light_zone(zone, p, now)
     }
 
@@ -2240,6 +2240,12 @@ impl State {
     /// ([`ZoneLevel::build`]), or the wheel's level, in the window [`State::zone_hit`]
     /// finds. "Windows only" lights the top-level window alone.
     fn zone_at(&mut self, p: Point) -> Option<Rect> {
+        self.pick_zone(p, false)
+    }
+
+    /// The gap choice belongs to settled hovers alone. Always, Space, a
+    /// wheel step from dark and a click before the light use the usual pick.
+    fn pick_zone(&mut self, p: Point, hover: bool) -> Option<Rect> {
         let (_, id, bounds) = self.zone_hit(p)?;
         let monitor = self
             .layout
@@ -2304,10 +2310,16 @@ impl State {
             s.zones.uncovered_at = near;
             s.zones.clip_chain(id, p, scale, None);
         }
-        s.zones
-            .level
-            .build(&mut s.zones.chain, scale)
-            .map(|z| z.rect)
+        let first = !s.zones.following();
+        let zones = &mut s.zones;
+        let picked = if hover && near != p {
+            zones
+                .level
+                .build_for_hover(&mut zones.chain, scale, p, first)
+        } else {
+            zones.level.build(&mut zones.chain, scale)
+        };
+        picked.map(|z| z.rect)
     }
 
     /// Tests the hover again where the pointer last was, with no move (zones came in,

@@ -203,21 +203,24 @@ fn distant_recorded_edges_scale_without_wrapping() {
     assert_eq!(page_dip(rect, 200), page);
 }
 
-fn write_levels(out: &mut String, tree: &ZoneTree, p: Point, scale: u32) {
+fn write_levels(out: &mut String, tree: &ZoneTree, p: Point, scale: u32, first: bool) -> ZoneLevel {
     let mut chain = tree.chain(p);
     let mut level = ZoneLevel::default();
-    let pick = level.build(&mut chain, ZoneScale::new(scale));
+    let pick = level.build_for_hover(&mut chain, ZoneScale::new(scale), p, first);
     let at = pick.and_then(|z| chain.iter().position(|c| c.rect == z.rect));
     let _ = write!(out, "{}", at.map_or(-1, |a| a as i32));
     for z in &chain {
         let r = page_dip(z.rect, scale);
         let _ = write!(out, " {} {} {} {} {}", r[0], r[1], r[2], r[3], z.control);
     }
+    level
 }
 
 /// Every recording `*.tree` in `SNIP_ZONE_PAGES` through both readers at 100, 150 and 200 %:
 /// for each point of a 20 DIP grid, the default level's index and the chain (page DIP and
-/// control), into `<name>.<scale>.out`; and the read times into `times.txt`.
+/// control), into `<name>.<scale>.out`, and the read times into `times.txt`.
+/// Set `SNIP_ZONE_FIRST_LIGHT=1` for settled first picks. The 5 DIP move
+/// follows each pick, including a list chosen between rows.
 #[test]
 #[ignore = "offline measurement: reads recorded pages from SNIP_ZONE_PAGES"]
 fn zone_pages() {
@@ -225,6 +228,7 @@ fn zone_pages() {
         return;
     };
     let dir = Path::new(&dir);
+    let first = std::env::var_os("SNIP_ZONE_FIRST_LIGHT").is_some_and(|v| v == "1");
     let mut times = String::new();
     let mut names: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
@@ -260,13 +264,13 @@ fn zone_pages() {
                     let at = [10 + gx * 20, 10 + gy * 20 + RENDERER[1]];
                     let p = to_point(at, scale);
                     let _ = write!(out, "{} {} |", at[0], at[1] - RENDERER[1]);
-                    write_levels(&mut out, &page, p, scale);
+                    let mut level = write_levels(&mut out, &page, p, scale, first);
                     out.push_str(" |");
-                    write_levels(&mut out, &whole, p, scale);
+                    write_levels(&mut out, &whole, p, scale, first);
                     // A small move: the page reader's pick 5 DIP right and down.
                     let q = to_point([at[0] + 5, at[1] + 5], scale);
                     let mut chain = page.chain(q);
-                    match ZoneLevel::default().build(&mut chain, ZoneScale::new(scale)) {
+                    match level.build_for_hover(&mut chain, ZoneScale::new(scale), q, false) {
                         Some(z) => {
                             let r = page_dip(z.rect, scale);
                             let _ = write!(out, " | {} {} {} {}", r[0], r[1], r[2], r[3]);
