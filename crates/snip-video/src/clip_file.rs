@@ -48,6 +48,35 @@ pub(crate) fn hold(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+/// Take the public name out of circulation before passing it to another
+/// worker. The staging handle allows the rename into place. It alone
+/// cannot stop a later rename, so match the new handle while both live.
+pub(crate) fn pin(original: &File, path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+    };
+    let current = File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    if information(&current)?.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+        || !same_file(original, &current)?
+    {
+        return Err(io::Error::other("the saved copy has changed"));
+    }
+    Ok(current)
+}
+
+pub(crate) fn same_file(a: &File, b: &File) -> io::Result<bool> {
+    let a = information(a)?;
+    let b = information(b)?;
+    Ok(a.dwVolumeSerialNumber == b.dwVolumeSerialNumber
+        && a.nFileIndexHigh == b.nFileIndexHigh
+        && a.nFileIndexLow == b.nFileIndexLow)
+}
+
 /// Reopen by name without sharing deletion, then delete by that handle
 /// only if the file is still the one the worker kept open.
 pub(crate) fn remove_copy(original: &File, path: &Path) -> io::Result<()> {

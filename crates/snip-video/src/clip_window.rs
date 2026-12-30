@@ -1141,6 +1141,7 @@ struct State {
     path: PathBuf,
     external: Option<Arc<std::sync::OnceLock<snip_win::transfer_file::ExternalClip>>>,
     sharing: Option<snip_win::share::Job>,
+    opening_trim: Option<Arc<std::fs::File>>,
     failed_save: bool,
     renderer: Rc<Renderer>,
     /// The renderer's generation the swap chain was made on.
@@ -1771,6 +1772,7 @@ impl State {
             path,
             external: external.then(Default::default),
             sharing: None,
+            opening_trim: None,
             failed_save: false,
             built_on: renderer.generation(),
             renderer,
@@ -1920,6 +1922,7 @@ impl State {
         self.awaiting = true;
         self.sharing = None;
         let external = self.external.clone();
+        let trim = self.opening_trim.clone();
         if external.is_some() {
             self.set_busy(Some("Opening video…".to_owned()), Instant::now());
             self.relayout_bar();
@@ -1939,6 +1942,7 @@ impl State {
             .name("facet-clip-open".into())
             .spawn(move || {
                 let started = Instant::now();
+                let _trim = trim;
                 let remuxing = || {
                     let _ = tx.send(Done::Remuxing);
                     wake();
@@ -1992,6 +1996,7 @@ impl State {
             return;
         }
         self.loading = false;
+        self.opening_trim = None;
         self.not_ready = false;
         self.set_busy(None, now);
         match r {
@@ -3302,7 +3307,9 @@ impl State {
     /// Puts `path` on the clipboard as a file, its copy asked for at `ticket`; the toast says
     /// how it went; nothing when something copied since stays.
     pub(super) fn copy_file(&mut self, path: PathBuf, ticket: ClipTicket) {
+        let trim = self.opening_trim.clone();
         let _ = self.spawn("facet-clip-copy", move || {
+            let _trim = trim;
             copy_to_clipboard(path, |paths| snip_output::copy_files_asked(paths, ticket))
         });
     }
@@ -4513,7 +4520,6 @@ fn copy_to_clipboard(
 /// A different name can refer to the same file. Refuse an unreadable
 /// destination too, since we cannot establish that it is safe to replace.
 fn separate_destination(src: &Path, to: &Path) -> bool {
-    use crate::clip_file::information;
     let target = match std::fs::File::open(to) {
         Ok(file) => file,
         Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
@@ -4521,12 +4527,7 @@ fn separate_destination(src: &Path, to: &Path) -> bool {
     let Ok(source) = std::fs::File::open(src) else {
         return false;
     };
-    let (Ok(a), Ok(b)) = (information(&source), information(&target)) else {
-        return false;
-    };
-    a.dwVolumeSerialNumber != b.dwVolumeSerialNumber
-        || a.nFileIndexHigh != b.nFileIndexHigh
-        || a.nFileIndexLow != b.nFileIndexLow
+    matches!(crate::clip_file::same_file(&source, &target), Ok(false))
 }
 
 /// Save as: the clip copied to `to` as it is (no re-encode), through a temporary file in
@@ -5630,12 +5631,24 @@ mod tests {
             copy.cleaned = Some(done);
             let (tx, rx) = mpsc::channel();
             let cancel = AtomicBool::new(false);
-            report_trim(Ok(copy), &cancel, 1, &tx);
-            assert!(path.exists());
             let moved = dir.join("moved.mp4");
             if replace {
                 std::fs::rename(&path, &moved).unwrap();
                 std::fs::write(&path, b"mine").unwrap();
+            }
+            report_trim(Ok(copy), &cancel, 1, &tx);
+            assert!(path.exists());
+            if replace {
+                assert!(matches!(
+                    rx.try_recv(),
+                    Ok(Done::Trimmed(1, TrimEnd::Failed))
+                ));
+            } else {
+                // A queued result keeps the name until the window accepts or drops it.
+                assert_eq!(
+                    std::fs::rename(&path, &moved).unwrap_err().raw_os_error(),
+                    Some(32)
+                );
             }
             cancel.store(true, Ordering::Relaxed);
             drop(rx);
@@ -5651,6 +5664,38 @@ mod tests {
                 assert!(!path.exists());
             }
         }
+    }
+
+    #[test]
+    fn accepting_a_trim_never_publishes_a_replacement() {
+        let dir = TestDir::new("accept-replaced-trim");
+        let source = dir.join("clip.mp4");
+        let stage = dir.join("stage.mp4");
+        let placed = dir.join("clip (trimmed).mp4");
+        let moved = dir.join("kept.mp4");
+        std::fs::write(&source, b"source").unwrap();
+        std::fs::write(&stage, b"the trim").unwrap();
+        let copy = PendingTrim::new(stage).unwrap().place(&source).unwrap();
+        let (tx, rx) = mpsc::channel();
+        report_trim(Ok(copy), &AtomicBool::new(false), 1, &tx);
+        match std::fs::rename(&placed, &moved) {
+            Ok(()) => std::fs::write(&placed, b"a later file").unwrap(),
+            Err(e) => assert_eq!(e.raw_os_error(), Some(32)),
+        }
+        let Done::Trimmed(1, trimming::TrimEnd::Saved(copy)) = rx.recv().unwrap() else {
+            panic!("expected the queued trim");
+        };
+        let mut published = None;
+        let _ = copy_to_clipboard(copy.keep(), |paths| {
+            published = Some(std::fs::read(&paths[0]).unwrap());
+            Ok(())
+        });
+        assert_eq!(std::fs::read(source).unwrap(), b"source");
+        if moved.exists() {
+            assert_eq!(std::fs::read(moved).unwrap(), b"the trim");
+            assert_eq!(std::fs::read(placed).unwrap(), b"a later file");
+        }
+        assert!(published.is_none_or(|bytes| bytes == b"the trim"));
     }
 
     #[test]

@@ -402,7 +402,13 @@ pub(super) fn report_trim(
             copy.discard();
             TrimEnd::Cancelled
         }
-        Ok(copy) => TrimEnd::Saved(copy),
+        Ok(copy) => match copy.pin() {
+            Ok(ready) => TrimEnd::Saved(ready),
+            Err(error) => {
+                warn!(kind = ?error.kind(), "clip: trim changed before opening");
+                TrimEnd::Failed
+            }
+        },
         Err(MediaError::Cancelled) => TrimEnd::Cancelled,
         Err(e) => {
             warn!(cause = e.category(), "clip: cannot trim");
@@ -425,7 +431,7 @@ pub(super) fn is_handle(id: ControlId) -> bool {
 /// How a trim job ended.
 pub(super) enum TrimEnd {
     /// The trimmed copy is there.
-    Saved(PendingTrim),
+    Saved(ReadyTrim),
     /// Cancelled: no file.
     Cancelled,
     /// Failed: no file.
@@ -492,7 +498,31 @@ pub(super) struct PendingTrim {
     pub(super) cleaned: Option<Sender<()>>,
 }
 
+/// The lock is dropped first so cleanup can reopen the verified name
+/// with DELETE access, even if an unread result dies in the queue.
+pub(super) struct ReadyTrim {
+    pin: Arc<std::fs::File>,
+    copy: PendingTrim,
+}
+
+impl ReadyTrim {
+    pub(super) fn keep(self) -> PathBuf {
+        self.copy.keep()
+    }
+
+    fn discard(self) {
+        drop(self.pin);
+        self.copy.discard();
+    }
+}
+
 impl PendingTrim {
+    fn pin(self) -> std::io::Result<ReadyTrim> {
+        let held = self.file.as_ref().ok_or(std::io::ErrorKind::NotFound)?;
+        let pin = Arc::new(crate::clip_file::pin(held, &self.path)?);
+        Ok(ReadyTrim { pin, copy: self })
+    }
+
     pub(super) fn new(path: PathBuf) -> std::io::Result<Self> {
         let file = crate::clip_file::hold(&path)?;
         Ok(Self {
@@ -768,14 +798,17 @@ impl State {
             TrimEnd::Saved(_) if cancelled => {}
             // A temporary clip (auto-save off) was copied, never saved: its trimmed copy
             // takes its place on the clipboard.
-            TrimEnd::Saved(copy) if self.bar_state.temporary => {
+            TrimEnd::Saved(copy) => {
+                // Both consumers run asynchronously. Hold the verified name
+                // until the last of them has opened or published it.
+                self.opening_trim = Some(Arc::clone(&copy.pin));
                 let path = copy.keep();
                 self.open_trimmed(path.clone(), now);
-                self.copy_file(path, job.ticket);
-            }
-            TrimEnd::Saved(copy) => {
-                self.open_trimmed(copy.keep(), now);
-                self.show_toast(ToastKind::Done, SAVED);
+                if self.bar_state.temporary {
+                    self.copy_file(path, job.ticket);
+                } else {
+                    self.show_toast(ToastKind::Done, SAVED);
+                }
             }
             TrimEnd::Cancelled if cancelled => {}
             TrimEnd::Failed | TrimEnd::Cancelled => {
