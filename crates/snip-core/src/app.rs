@@ -1126,7 +1126,7 @@ thread_local! {
     /// Where the picture of the capture whose block is on the clipboard goes for its PNG
     /// ([`ClipFeed::handed`]), for the hidden window's end of session.
     static DUE_PICTURE: RefCell<std::rc::Weak<DuePicture>> = const { RefCell::new(std::rc::Weak::new()) };
-    /// How many editors on this thread need a save question, as of its last turn,
+    /// How many pictures need a save question, including pending recoveries,
     /// for the hidden window's WM_QUERYENDSESSION.
     static UNSAVED_EDITORS: Cell<usize> = const { Cell::new(0) };
     /// Whether the hidden window holds the end of the session back.
@@ -5548,11 +5548,18 @@ impl App {
         self.serve_editor_requests();
         self.advance_unsaved();
         self.editors.retain(Editor::is_open);
-        let unsaved = self
-            .editors
-            .iter()
-            .filter(|e| e.blocks_session_end())
-            .count();
+        // A recovery can outlive its editor or have no editor at all.
+        // Count a capture just once if the editor also has unsaved edits.
+        let recovery = &self.waiting.recovery;
+        let unsaved = recovery.pending.len()
+            + self
+                .editors
+                .iter()
+                .filter(|e| {
+                    e.needs_save_on_exit()
+                        && e.capture_id().and_then(|id| recovery.get(id)).is_none()
+                })
+                .count();
         UNSAVED_EDITORS.set(unsaved);
         let mut block = END_BLOCK.get();
         if block.settle(unsaved) {
@@ -5660,18 +5667,9 @@ impl App {
                 return;
             }
             // A save just settled or a synchronous answer may have resolved a capture.
-            if round.quit {
-                self.serve_editor_requests();
-            }
+            self.serve_editor_requests();
             // One that only waits for its save closes by itself (the session's end).
-            let needs_question = |e: &&Editor| {
-                !e.is_closing()
-                    && if round.quit {
-                        e.needs_save_on_exit()
-                    } else {
-                        e.blocks_session_end()
-                    }
-            };
+            let needs_question = |e: &&Editor| !e.is_closing() && e.needs_save_on_exit();
             let kept = self
                 .editors
                 .iter()
@@ -5696,7 +5694,7 @@ impl App {
         }
         let unsaved = self.unsaved_editors();
         info!(unsaved, quit = round.quit, "editors asked");
-        if !round.quit {
+        if !round.quit && self.waiting.recovery.pending.is_empty() {
             return;
         }
         if !may_quit(unsaved) {
@@ -5708,10 +5706,10 @@ impl App {
             || (!self.waiting.recovery.pending.is_empty() && self.away())
         {
             self.unsaved_round = Some(round);
-        } else if self.confirm_loss(false) {
-            self.finish_quit(false);
-        } else {
+        } else if !self.confirm_loss(false) {
             self.offer_cards(false);
+        } else if round.quit {
+            self.finish_quit(false);
         }
     }
 
@@ -11513,10 +11511,8 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             // WM_POWERBROADCAST).
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
-        // Unsaved editor edits hold the end back: the answer is
-        // FALSE with a reason Windows shows, and each modified editor asks once this message
-        // has returned (no window may show while Windows waits for the answer). The reason
-        // goes once none is left modified (`App::serve_editors`).
+        // Ask about unsaved pictures only after returning FALSE to Windows.
+        // The reason goes once all are resolved (`App::serve_editors`).
         WM_QUERYENDSESSION => {
             let unsaved = UNSAVED_EDITORS.get();
             let mut block = END_BLOCK.get();
@@ -11532,9 +11528,8 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 EndAnswer::Block { set_reason } => {
                     if set_reason {
                         // SAFETY: our own top-level window; the string is static.
-                        let made = unsafe {
-                            ShutdownBlockReasonCreate(hwnd, w!("Unsaved screenshot edits"))
-                        };
+                        let made =
+                            unsafe { ShutdownBlockReasonCreate(hwnd, w!("Unsaved screenshots")) };
                         if let Err(e) = made {
                             warn!("session end: cannot set the block's reason: {e}");
                         }
