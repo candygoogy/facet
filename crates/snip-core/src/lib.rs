@@ -9,6 +9,7 @@ mod editor_window;
 mod frame_pacing;
 mod frame_trace;
 mod idle_trim;
+mod ime;
 mod ipc_server;
 mod late_latch;
 pub mod logging;

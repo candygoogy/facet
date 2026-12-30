@@ -2329,6 +2329,9 @@ pub(super) fn keep_on_screen(hwnd: HWND, s: &PinState) -> bool {
 
 /// The window procedure.
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let Some(lp) = crate::ime::focus(hwnd, msg, wp, lp) else {
+        return LRESULT(0);
+    };
     // SAFETY: GWLP_USERDATA holds the pointer `PinWindow::new` stored, alive until
     // WM_NCDESTROY takes it back; zero before.
     let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const PinState;

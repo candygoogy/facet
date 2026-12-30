@@ -2218,6 +2218,90 @@ mod tests {
     }
 
     #[test]
+    fn ime_escape_and_enter_belong_to_the_composition_first() {
+        for key in [0x1b, 0x0d] {
+            let mut m = quick_caption();
+            // A WM_IME_STARTCOMPOSITION followed by an unconverted key.
+            m.start_composition();
+            m.compose("", "ni", 2);
+            m.label_key(key, false, false, false);
+            assert!(m.editing_label(), "key {key} ended the label");
+            assert_eq!(draft(&m).text, if key == 0x1b { "one\n私🌱" } else { "ni" });
+            assert!(!m.composing());
+        }
+    }
+
+    #[test]
+    fn ime_preedit_survives_a_tool_change() {
+        let mut m = quick_caption();
+        // WM_IME_COMPOSITION carries GCS_COMPSTR, no WM_CHAR yet.
+        m.compose("", "ni", 2);
+        assert_eq!(draft(&m).text, "ni");
+        m.click_toolbar(ControlId::Pen, &layout());
+        let (_, Object::Text(label)) = m.doc.objects().next().unwrap() else {
+            panic!()
+        };
+        assert_eq!(label.text, "ni");
+    }
+
+    #[test]
+    fn ime_partial_result_then_cancel_and_undo_restore_rich_selection() {
+        let mut m = quick_caption();
+        let original = draft(&m);
+        m.start_composition();
+        m.start_composition();
+        m.compose("", "ni", 2);
+        m.compose("你", "🌱hao", 1);
+        assert_eq!(draft(&m).caret, Some("你".len()));
+        m.compose("", "🌱hao", 3);
+        assert_eq!(draft(&m).text, "你🌱hao");
+        assert_eq!(draft(&m).caret, Some("你🌱h".len()));
+        m.compose("", "", 0);
+        assert_eq!(draft(&m).text, "你");
+        assert_eq!(m.compose("", "", 0), Effect::None);
+        m.label_key(0x5a, true, false, false);
+        assert_eq!(draft(&m), original);
+        m.label_key(0x59, true, false, false);
+        assert_eq!(draft(&m).text, "你");
+        m.compose("好", "", 0);
+        m.compose("", "", 0);
+        assert_eq!(draft(&m).text, "你好");
+        assert!(!m.doc.can_undo());
+    }
+
+    #[test]
+    fn ime_interrupted_draft_keeps_text_without_leaking_the_caret() {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        for msg in [
+            WM_KILLFOCUS,
+            WM_ACTIVATE,
+            WM_DISPLAYCHANGE,
+            WM_INPUTLANGCHANGE,
+            WM_CLOSE,
+            WM_IME_SETCONTEXT,
+            WM_LBUTTONDOWN,
+            crate::uia::WM_UIA_ACT,
+        ] {
+            let mut m = quick_caption();
+            m.compose("", "にほん", 2);
+            assert!(m.ime_caret().is_some());
+            assert_eq!(
+                crate::ime::message(HWND::default(), &mut m, msg, WPARAM(0), LPARAM(0)),
+                None
+            );
+            assert!(!m.composing());
+            m.compose("", "", 0);
+            let doc = m.take_drawing().unwrap();
+            let (_, Object::Text(t)) = doc.objects().next().unwrap() else {
+                panic!()
+            };
+            assert_eq!(t.text, "にほん");
+            assert_eq!((t.caret, t.selection), (None, None));
+        }
+    }
+
+    #[test]
     fn quick_caption_copy_and_cut_leave_the_selection_until_the_owner_answers() {
         let mut m = quick_caption();
         for key in *b"CX" {

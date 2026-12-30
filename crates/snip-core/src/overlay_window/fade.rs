@@ -457,6 +457,9 @@ impl State {
     /// longer handled. The windows still show it.
     fn end_session(&mut self, result: Option<&OverlayResult>) -> Option<Session> {
         let mut session = self.session.take()?;
+        for w in &self.windows {
+            crate::ime::leave(w.hwnd);
+        }
         self.cancel_foreground_helper(false);
         self.last_hidden_scan_clear = session.hidden_scan_clear;
         let now = Instant::now();

@@ -4601,6 +4601,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 ///
 /// Called only by the overlay's window procedure, on the thread that owns `hwnd`.
 unsafe fn handle_window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let Some(lp) = crate::ime::focus(hwnd, msg, wp, lp) else {
+        return LRESULT(0);
+    };
     // SAFETY: GWLP_USERDATA is 0 or the pointer `Overlay` stored: its `RefCell<State>`, which
     // outlives the window (the pointer is cleared and the window destroyed before the state
     // is freed). All of this runs on the thread that owns the window and the state.
@@ -4621,9 +4624,28 @@ unsafe fn handle_window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<State>;
         if let Some(cell) = ptr.as_ref()
             && let Ok(mut state) = cell.try_borrow_mut()
-            && let Some(result) = state.handle(hwnd, msg, wp, lp)
         {
-            return result;
+            let result = state.handle(hwnd, msg, wp, lp);
+            if let Some(s) = &state.session {
+                crate::ime::sync(hwnd, &s.markup, msg, wp, || {
+                    let origin = state
+                        .windows
+                        .iter()
+                        .find(|w| w.hwnd == hwnd)
+                        .map(|w| w.monitor.bounds)
+                        .unwrap_or_default();
+                    snip_render::ViewTransform {
+                        scale: 1.,
+                        offset: PointF {
+                            x: -(origin.left as f32),
+                            y: -(origin.top as f32),
+                        },
+                    }
+                });
+            }
+            if let Some(result) = result {
+                return result;
+            }
         }
         DefWindowProcW(hwnd, msg, wp, lp)
     }
@@ -9408,6 +9430,12 @@ impl State {
     }
 
     fn handle_message(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        if let Some(s) = &mut self.session
+            && let Some(effect) = crate::ime::message(hwnd, &mut s.markup, msg, wp, lp)
+        {
+            self.drawn(effect, false);
+            return Some(LRESULT(0));
+        }
         match msg {
             WM_ERASEBKGND => return Some(LRESULT(1)),
             WM_GETOBJECT => return self.uia_object(hwnd, wp, lp),

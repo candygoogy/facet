@@ -59,6 +59,7 @@ fn occasional_dlls_are_delay_loaded_and_forbidden_dlls_are_absent() {
     for dll in [
         "uiautomationcore.dll",
         "winmm.dll",
+        "imm32.dll",
         "d3d11.dll",
         "dxgi.dll",
         "d2d1.dll",
