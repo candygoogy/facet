@@ -267,8 +267,11 @@ fn open_with_card(model: &Entity<Model>, cx: &App) -> AnyElement {
     )
     .icon(glyph::FOLDER_OPEN)
     .wrap_narrow()
-    .fresh(line)
     .description(line);
+    // Adopt the first answer immediately, as the summary card does.
+    if model.read(cx).open_with.is_some() {
+        card = card.fresh(line);
+    }
     if retry {
         let model = model.clone();
         card = card.child(
@@ -279,6 +282,7 @@ fn open_with_card(model: &Entity<Model>, cx: &App) -> AnyElement {
                 .on_click(move |_, _, cx| {
                     model.update(cx, |m, cx| {
                         m.refresh_open_with = true;
+                        m.open_with_request += 1;
                         m.open_with = Some(snip_ipc::OpenWithState::Pending);
                         m.ask_status(false, cx);
                         cx.notify();

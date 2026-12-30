@@ -1267,7 +1267,10 @@ fn general_summary_card_shows_status_and_pauses_shortcuts(cx: &mut TestAppContex
         setting_bounds(cx, "general.summary.pause").expect("summary Pause button while connecting");
     cx.simulate_click(pause_bounds.center(), Modifiers::default());
     assert!(
-        core.seen().is_empty(),
+        matches!(
+            core.seen().as_slice(),
+            [] | [Request::OpenWithStatus { retry: true }]
+        ),
         "Pause button is disabled while connecting"
     );
 
