@@ -872,6 +872,8 @@ struct State {
     zoom_chip_key: Option<(u32, Rect, u32)>,
     /// The button the pointer rests on, waiting for the tooltip's time.
     resting: Option<TipTarget>,
+    /// Earliest an armed timer may show the current button's tip.
+    tooltip_after: Option<Instant>,
     /// The toolbar (or chip) a tooltip showed on, while the pointer stays over it: another
     /// button's there shows at once, without the hover time, as WinUI's do.
     tip_warm: Option<Rect>,
@@ -1006,6 +1008,8 @@ struct State {
     /// For tests: making the flattened picture fails, as a graphics error makes it.
     #[cfg(test)]
     fail_flatten: bool,
+    #[cfg(test)]
+    fail_timer: Option<usize>,
     #[cfg(test)]
     test_picker_cancelled: Option<bool>,
     #[cfg(test)]
@@ -1597,6 +1601,7 @@ impl Editor {
             hover_time_ms: snip_win::mouse_hover_time().as_millis() as u32,
             contrast_seen: snip_render::contrast::generation(),
             resting: None,
+            tooltip_after: None,
             tracking_leave: false,
             last: None,
             parts: Vec::new(),
@@ -1660,6 +1665,8 @@ impl Editor {
             lose_paints: (0, 0),
             #[cfg(test)]
             fail_flatten: false,
+            #[cfg(test)]
+            fail_timer: None,
             #[cfg(test)]
             test_picker_cancelled: None,
             #[cfg(test)]
@@ -2842,7 +2849,16 @@ impl State {
                 Some(LRESULT(0))
             }
             WM_TIMER if wp.0 == TOOLTIP_TIMER => {
-                self.show_tooltip();
+                if let Some(after) = self.tooltip_after {
+                    let wait = after.saturating_duration_since(self.frame_now());
+                    if wait.is_zero() {
+                        self.show_tooltip();
+                    } else {
+                        // A previous button's tick survived KillTimer. Even if restarting
+                        // fails, never show this button's tip before its own hover time.
+                        self.arm_timer(TOOLTIP_TIMER, wait);
+                    }
+                }
                 Some(LRESULT(0))
             }
             WM_TIMER if wp.0 == ZOOM_CHIP_TIMER => {
@@ -3365,8 +3381,9 @@ impl State {
                 // A tooltip showed on this bar: the next one replaces it at once.
                 self.show_tooltip();
             } else if on.is_some() {
-                // SAFETY: our window and timer.
-                unsafe { SetTimer(Some(self.hwnd), TOOLTIP_TIMER, self.hover_time_ms, None) };
+                let wait = Duration::from_millis(self.hover_time_ms.into());
+                let after = self.frame_now() + wait;
+                self.tooltip_after = self.arm_timer(TOOLTIP_TIMER, wait).then_some(after);
             }
         }
         let picking = self.markup.tools.tool() == Tool::ColorPicker;
@@ -5040,6 +5057,10 @@ impl State {
     }
 
     fn arm_timer(&self, id: usize, wait: Duration) -> bool {
+        #[cfg(test)]
+        if self.fail_timer == Some(id) {
+            return false;
+        }
         let ms = u32::try_from(wait.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX);
         // SAFETY: our window and timer, on its thread.
         unsafe { SetTimer(Some(self.hwnd), id, ms, None) != 0 }
@@ -6517,6 +6538,7 @@ impl State {
     // ---------- Tooltips ----------
 
     fn show_tooltip(&mut self) {
+        self.tooltip_after = None;
         // SAFETY: our window and timer.
         let _ = unsafe { KillTimer(Some(self.hwnd), TOOLTIP_TIMER) };
         let Some(target) = self.resting else {
@@ -6549,6 +6571,7 @@ impl State {
     }
 
     fn hide_tooltip(&mut self) {
+        self.tooltip_after = None;
         self.tooltip = None;
         self.tip_warm = None;
         if self.resting.take().is_some() {
@@ -10655,6 +10678,81 @@ mod tests {
         assert_eq!(e.toast(), None);
         assert!(e.state.borrow().scan.chips[0].copy.copied);
         assert!(opened().is_empty());
+    }
+
+    #[test]
+    fn a_queued_hover_waits_for_the_latest_cold_button() {
+        let e = editor_with_text(pattern(400, 300));
+        let pen = centre(e.control_rect(ControlId::Pen).unwrap());
+        let next = centre(e.control_rect(ControlId::Highlighter).unwrap());
+        let start = Instant::now();
+        let hover = Duration::from_millis(400);
+        let move_at = start + hover + Duration::from_millis(1);
+        {
+            let mut s = e.state.borrow_mut();
+            s.hover_time_ms = 400;
+            s.frame_clock = Some(start);
+        }
+        send(&e, WM_MOUSEMOVE, 0, pen);
+        e.state.borrow_mut().frame_clock = Some(move_at);
+        // A timer for Pen was already queued. Move to Highlighter before it is dispatched.
+        send(&e, WM_MOUSEMOVE, 0, next);
+        assert!(e.state.borrow().tooltip.is_none());
+        let tick = || send(&e, WM_TIMER, TOOLTIP_TIMER, next);
+        tick();
+        assert!(e.state.borrow().tooltip.is_none());
+        e.state.borrow_mut().frame_clock = Some(move_at + hover - Duration::from_millis(1));
+        tick();
+        assert!(e.state.borrow().tooltip.is_none());
+        e.state.borrow_mut().frame_clock = Some(move_at + hover);
+        tick();
+        let s = e.state.borrow();
+        assert!(s.tooltip.is_some());
+        assert_eq!(s.resting, Some(TipTarget::Markup(ControlId::Highlighter)));
+    }
+
+    #[test]
+    fn a_queued_hover_waits_again_after_leaving_to_the_picture() {
+        let e = editor_with_text(pattern(400, 300));
+        let pen = centre(e.control_rect(ControlId::Pen).unwrap());
+        let picture = over(&e, 200.0, 150.0);
+        let start = Instant::now();
+        let hover = Duration::from_millis(400);
+        let return_at = start + hover + Duration::from_millis(1);
+        {
+            let mut s = e.state.borrow_mut();
+            s.hover_time_ms = 400;
+            s.frame_clock = Some(start);
+        }
+        send(&e, WM_MOUSEMOVE, 0, pen);
+        e.state.borrow_mut().frame_clock = Some(return_at);
+        // Leave to the picture and return to Pen before the queued timer is dispatched.
+        send(&e, WM_MOUSEMOVE, 0, picture);
+        send(&e, WM_MOUSEMOVE, 0, pen);
+        assert!(e.state.borrow().tooltip.is_none());
+        let tick = || send(&e, WM_TIMER, TOOLTIP_TIMER, pen);
+        // Failing to restart on an early tick must not skip the new wait.
+        e.state.borrow_mut().fail_timer = Some(TOOLTIP_TIMER);
+        tick();
+        assert!(e.state.borrow().tooltip.is_none());
+        e.state.borrow_mut().frame_clock = Some(return_at + hover - Duration::from_millis(1));
+        tick();
+        assert!(e.state.borrow().tooltip.is_none());
+        e.state.borrow_mut().frame_clock = Some(return_at + hover);
+        tick();
+        assert!(e.state.borrow().tooltip.is_some());
+        assert_eq!(
+            e.state.borrow().resting,
+            Some(TipTarget::Markup(ControlId::Pen))
+        );
+
+        // This time even arming the timer fails. A leftover tick after the
+        // new hover time must not show a tip for which no timer was armed.
+        send(&e, WM_MOUSEMOVE, 0, picture);
+        send(&e, WM_MOUSEMOVE, 0, pen);
+        e.state.borrow_mut().frame_clock = Some(return_at + hover + hover);
+        tick();
+        assert!(e.state.borrow().tooltip.is_none());
     }
 
     #[test]
