@@ -2631,7 +2631,7 @@ impl State {
         } else {
             self.shown()
         };
-        self.canvas().contains(p)
+        self.picture_area().contains(p)
             && at.x >= s.left
             && at.x < s.right
             && at.y >= s.top
@@ -2676,10 +2676,19 @@ impl State {
 
     /// The zoom that fits the picture in the window ("Best fit").
     fn fit_zoom(&self) -> Zoom {
-        Zoom::fit(
-            self.output_size(),
-            fit_viewport(self.frame_area(), self.scale),
-        )
+        let area = self.frame_area();
+        let picture = self.output_size();
+        let mut viewport = fit_viewport(area, self.scale);
+        if self.narrow_panel() {
+            // The reservation includes the gap on the panel side. Even a
+            // panorama wider than the manual zoom floor allows must fit.
+            viewport.w = (area.right - area.left - self.px(12.)).max(1) as u32;
+            let across = viewport.w as f32 / picture.w.max(1) as f32;
+            return Zoom {
+                factor: Zoom::fit(picture, viewport).factor.min(across),
+            };
+        }
+        Zoom::fit(picture, viewport)
     }
 
     /// Zooms to fit the window and centres the picture, at once.
@@ -2689,6 +2698,7 @@ impl State {
         self.fitted = true;
         self.pan = PointF { x: 0.0, y: 0.0 };
         self.clamp();
+        self.spot_view_changed();
         self.whole = true;
         self.sync_zoom_slider();
     }
@@ -2767,12 +2777,23 @@ impl State {
     fn clamp(&mut self) {
         let v = self.output_size();
         let shown = (v.w as f32 * self.zoom.factor, v.h as f32 * self.zoom.factor);
-        self.pan = clamp_pan(self.pan, shown, self.frame_area());
+        let area = self.frame_area();
+        self.pan = clamp_pan(self.pan, shown, area);
+        if self.narrow_panel() && shown.0 <= area.width() as f32 {
+            // Leave a small image where it was. Move a larger one only
+            // until its right edge clears the panel.
+            let centred = clamp_pan(self.pan, shown, self.canvas());
+            self.pan.x = centred.x.min((area.right as f32 - shown.0).floor());
+        }
     }
 
     /// Zooms by `n` steps around window point `around`, at once.
     fn zoom_by(&mut self, n: i32, around: PointF) {
         let (z, pan) = self.zoom.step(n, around, self.pan);
+        if n < 0 && z.factor > self.zoom.factor {
+            // Zoom out from an automatic fit below the manual minimum.
+            return;
+        }
         self.set_view(z, pan);
     }
 
@@ -2866,10 +2887,16 @@ impl State {
         self.stop_frame_motion();
         self.zoom_glide = None;
         let zoomed = zoom.factor != self.zoom.factor;
+        let previous = self.pan;
         self.zoom = zoom;
         self.pan = pan;
-        self.fitted = false;
         self.clamp();
+        // A wheel turn against an edge must not strand the picture at
+        // the panel's fit when it closes.
+        self.fitted &= !zoomed
+            && self.narrow_panel()
+            && (self.pan == previous || zoom.factor < crate::editor::MIN_ZOOM);
+        self.spot_view_changed();
         self.parts.push(self.canvas());
         self.sync_zoom_slider();
         if zoomed {
@@ -8593,7 +8620,7 @@ impl State {
                 });
             }
         };
-        p.clip(RectF::from(canvas), |p| {
+        p.clip(RectF::from(self.picture_area()), |p| {
             if let Some(pos) = framing {
                 p.clip(pos.sheet, |p| {
                     self.paint_paper(p, pos, at);
@@ -8610,7 +8637,8 @@ impl State {
                 paint_part(p, list, part, shown, Default::default());
             }
             self.spot_outline(p, spot_time);
-            paint_picture_edge_faded(p, shown_px, 1.0 - fade, self.dark, self.scale);
+            let edge = framing.map_or_else(|| RectF::from(shown_px), |pos| pos.sheet);
+            paint_picture_edge_faded(p, edge, 1.0 - fade, self.dark, self.scale);
             // The whole picture round the part kept, dimmed, with its own shadow and edge:
             // one layer at the fade's opacity, so that over the part kept only the dim
             // changes.

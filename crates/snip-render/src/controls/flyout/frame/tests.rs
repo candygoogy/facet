@@ -8,6 +8,110 @@ use snip_draw::{Tool, default_style};
 use snip_geometry::Size;
 
 #[test]
+fn narrow_panel_custom_colour_keeps_corners_and_shadow_apart() {
+    use std::time::{Duration, Instant};
+    let at = Instant::now();
+    for height in [393, 394, 420, 437, 438] {
+        let show = |swatch| {
+            panel(
+                100,
+                806,
+                height,
+                FramePanel {
+                    look: 2,
+                    on: true,
+                    swatch,
+                    ..Default::default()
+                },
+            )
+            .1
+        };
+        for (a, b) in [(0, 5), (5, 0)] {
+            let mut looks = crate::FlyoutLooks::new(true);
+            let f = show(b);
+            looks.update(Some(&show(a)), at);
+            looks.update(Some(&f), at);
+            let mut motion = Motion::SETTLED;
+            looks.add_to(&mut motion, at + Duration::from_millis(41));
+            let shown = f.resizing_frame(&motion).unwrap();
+            let row = |key| {
+                shown
+                    .controls
+                    .iter()
+                    .find(|c| c.id == ControlId::FrameItem(FrameItem::Slider(key)))
+                    .unwrap()
+                    .rect
+            };
+            assert!(
+                row(FrameSlider::Corners)
+                    .intersect(&row(FrameSlider::Shadow))
+                    .is_none(),
+                "{height} to {b}"
+            );
+        }
+    }
+}
+
+#[test]
+fn narrow_panels_keep_stacked_tracks_and_reachable_controls() {
+    for scale in [100, 125, 150, 175, 200, 225, 250] {
+        let px = |d| dip_to_px(d, scale);
+        let w = px(806.);
+        let min = crate::command_row_min_height(&row(scale, w));
+        for h in min..=px(615.) {
+            for look in 0..5 {
+                let (_, f) = panel(
+                    scale,
+                    w,
+                    h,
+                    FramePanel {
+                        on: true,
+                        look,
+                        swatch: 5,
+                        custom: [255; 3],
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(f.rect.width(), px(232.) as u32);
+                assert!(f.rect.bottom <= h && f.rect.top >= px(48.));
+                assert!(f.controls[3].rect.bottom <= f.controls[4].rect.top);
+                for (i, c) in f.controls.iter().enumerate() {
+                    let r = c.rect;
+                    assert!(
+                        f.controls[..i]
+                            .iter()
+                            .all(|other| r.intersect(&other.rect).is_none()),
+                        "{scale} {h} {look} {c:?}"
+                    );
+                    assert_eq!(r.intersect(&f.rect), Some(r));
+                    assert_eq!(
+                        f.hit(Point {
+                            x: (r.left + r.right) / 2,
+                            y: (r.top + r.bottom) / 2
+                        }),
+                        Some(c.id)
+                    );
+                    if let Some(slider) = f.slider_for(c.id) {
+                        assert!(
+                            slider.thumb.top >= r.top + px(15.),
+                            "{scale} {h} {look} {c:?}"
+                        );
+                        assert!(slider.thumb.bottom <= r.bottom);
+                        assert_eq!(
+                            f.hit(Point {
+                                x: slider.track.left,
+                                y: slider.track.top
+                            }),
+                            Some(c.id)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn panel_edges_align_with_values_and_swatch_rings() {
     for scale in [100, 150, 200] {
         let px = |d| dip_to_px(d, scale);
@@ -484,9 +588,9 @@ fn spotlight_only_in_the_editor_with_two_independent_tracks() {
             .iter()
             .any(|c| c.id == ControlId::Spotlight)
     );
-    for scale in [100, 150, 200] {
+    for scale in [100, 125, 150, 175, 200, 225, 250] {
         let px = |d| dip_to_px(d, scale);
-        for (w, h) in [(402., 350.), (720., 490.), (1160., 680.)] {
+        for (w, h) in [(402., 350.), (720., 490.), (806., 336.), (1160., 680.)] {
             let bar = row(scale, px(w));
             let i = bar
                 .controls
@@ -511,6 +615,10 @@ fn spotlight_only_in_the_editor_with_two_independent_tracks() {
                 &default_style(),
             );
             assert!(fly.rect.left >= 0 && fly.rect.right <= px(w) && fly.rect.bottom <= px(h));
+            assert_eq!(
+                fly.rect.width(),
+                px(if w < 980. { 232. } else { 266. }) as u32
+            );
             let clear = fly
                 .controls
                 .iter()
@@ -525,6 +633,10 @@ fn spotlight_only_in_the_editor_with_two_independent_tracks() {
                 let slider = fly.slider_for(id).unwrap();
                 assert_eq!((slider.value, slider.min, slider.max), (value, lo, hi));
                 let r = fly.controls.iter().find(|c| c.id == id).unwrap().rect;
+                if fly.narrow_panel() {
+                    assert!(slider.thumb.top >= r.top + px(15.));
+                    assert!(slider.thumb.bottom <= r.bottom);
+                }
                 assert_eq!(
                     fly.hit(Point {
                         x: (r.left + r.right) / 2,

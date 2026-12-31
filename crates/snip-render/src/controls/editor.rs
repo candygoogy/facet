@@ -380,10 +380,11 @@ pub fn paint_picture_edge(p: &mut Painter<'_>, picture: Rect, dark: bool, scale:
     paint_picture_edge_faded(p, picture, 1.0, dark, scale);
 }
 
-/// [`paint_picture_edge`] at `opacity`.
+/// [`paint_picture_edge`] at `opacity`. Keep the outside aligned with the
+/// shadow and the inside aligned with the sheet's aliased clip.
 pub fn paint_picture_edge_faded(
     p: &mut Painter<'_>,
-    picture: Rect,
+    picture: impl Into<RectF>,
     opacity: f32,
     dark: bool,
     scale: u32,
@@ -393,9 +394,18 @@ pub fn paint_picture_edge_faded(
         return;
     }
     let w = (dip_to_px(1.0, scale) as f32).max(1.0);
-    let r = RectF::from(picture);
+    let r = picture.into();
+    let outer = RectF::from(r.whole_pixels()).grow(w);
+    // The clip includes a pixel when its centre is in [start, end).
+    let boundary = |v: f32| (v - 0.5).ceil();
+    let inner = RectF {
+        left: boundary(r.left),
+        top: boundary(r.top),
+        right: boundary(r.right),
+        bottom: boundary(r.bottom),
+    };
     let edge = crate::contrast::current().map_or(PICTURE_STROKE, |c| c.text);
-    p.fill_around(r.grow(w), r, faded(edge, opacity));
+    p.fill_around(outer, inner, faded(edge, opacity));
 }
 
 /// Paints the crop tool over the picture shown at `picture`: the parts outside `crop`

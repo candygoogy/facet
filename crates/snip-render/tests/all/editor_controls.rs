@@ -308,6 +308,53 @@ fn editor_pictures() {
 }
 
 #[test]
+fn short_narrow_panels() {
+    use snip_render::{FramePanel, SpotPanel, command_row_min_height};
+    let renderer = Renderer::new(Backend::Software).unwrap();
+    let row = command_row(&editor_bar(100), 806);
+    let height = command_row_min_height(&row);
+    let frame = |look| {
+        FlyoutKind::Frame(FramePanel {
+            on: true,
+            look,
+            swatch: 5,
+            custom: [255; 3],
+            blur: 100,
+            shape: [100, 32, 100, 1],
+            ..Default::default()
+        })
+    };
+    let spot = FlyoutKind::Spotlight(SpotPanel {
+        label: "Column header",
+        size: Size { w: 65536, h: 65536 },
+        count: 3,
+        parts: false,
+        steps: [true; 2],
+        dim: 90,
+        blur: 100,
+    });
+    let size = Size {
+        w: 1024,
+        h: height as u32,
+    };
+    let shown = paint_offscreen(&renderer, size, |p| {
+        p.clear(mica(false));
+        for (i, kind) in [frame(2), frame(3), frame(4), spot].into_iter().enumerate() {
+            let right = (i as i32 + 1) * 256;
+            let bounds = rect(right - 806, 0, right, height);
+            let owner = if kind == spot {
+                ControlId::Spotlight
+            } else {
+                ControlId::Frame
+            };
+            let fly = flyout(kind, control(&row, owner), bounds, 100, &default_style());
+            paint_flyout(p, &fly, false, window_accent(false), None, &Motion::SETTLED);
+        }
+    });
+    assert_picture("editor-narrow-short", &shown);
+}
+
+#[test]
 fn right_click_menu_pictures() {
     let r = Renderer::new(Backend::Software).unwrap();
     let bounds = rect(0, 0, 332, 266);

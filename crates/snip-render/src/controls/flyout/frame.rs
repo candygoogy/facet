@@ -65,6 +65,9 @@ const LOOKS: [&str; 5] = ["Match", "Gradient", "Colour", "Wallpaper", "None"];
 const RATIOS: [&str; 4] = ["Auto", "16:9", "4:3", "1:1"];
 const WIDTH: f32 = 342.;
 const HEIGHT: f32 = 374.;
+const NARROW_HEIGHT: f32 = 418.;
+const SHORT_HEIGHT: f32 = 268.;
+const RGB_ROW: f32 = 44.;
 
 impl FrameItem {
     pub(crate) fn label(self) -> &'static str {
@@ -111,19 +114,42 @@ impl FramePanel {
         self.look == 2 && self.swatch == 5
     }
 
-    pub(super) fn layout(self, f: &mut Flyout, bounds: Rect) {
+    fn swatches(self) -> u8 {
+        match self.look {
+            0 => 3,
+            1 | 2 => 6,
+            _ => 0,
+        }
+    }
+
+    pub(super) fn layout(self, f: &mut Flyout, bounds: Rect, narrow: bool) {
         use FrameItem::*;
         use FrameSlider::*;
         let scale = f.scale_percent;
         let px = |dip| dip_to_px(dip, scale);
         // Keep the bottom commands reachable on a low work area. The row
         // heights shrink together, independently of monitor scaling.
-        let w = px(WIDTH).min(bounds.width() as i32 - px(16.)).max(1);
-        let natural = HEIGHT + if self.editing_rgb() { 104. } else { 0. };
-        let h = px(natural).min(bounds.height() as i32 - px(64.)).max(1);
+        let width = if narrow { NARROW_PANEL } else { WIDTH };
+        let w = px(width).min(bounds.width() as i32 - px(16.)).max(1);
+        let room = (bounds.height() as i32 - px(64.)).max(1);
+        let natural = if narrow {
+            NARROW_HEIGHT + if self.editing_rgb() { 3. * RGB_ROW } else { 0. }
+        } else {
+            HEIGHT + if self.editing_rgb() { 104. } else { 0. }
+        };
+        let h = px(natural).min(room);
+        let height = h as f32 * 100. / scale as f32;
         f.rect = sized(w, h);
-        let x = |v: f32| (v * w as f32 / WIDTH).round() as i32;
-        let y = |v: f32| (v * h as f32 / natural).round() as i32;
+        let x = |v: f32| (v * w as f32 / width).round() as i32;
+        let y = |v: f32| {
+            if narrow {
+                // A transient size during a DPI change can be below the
+                // minimum the editor normally enforces.
+                px(v * (height / SHORT_HEIGHT).min(1.))
+            } else {
+                (v * h as f32 / natural).round() as i32
+            }
+        };
         let mut add = |item: FrameItem, l, top: f32, right, height, checked| {
             let state = if !self.on && item != Toggle {
                 ControlState::Disabled
@@ -142,6 +168,10 @@ impl FramePanel {
             }
             f.controls.push(c);
         };
+        if narrow {
+            self.narrow_rows(height.max(SHORT_HEIGHT), add);
+            return;
+        }
         add(Toggle, 8., 10., 334., 32., false);
         let edges = [18., 71., 138., 196., 276., 324.];
         for (i, pair) in edges.windows(2).enumerate() {
@@ -154,12 +184,7 @@ impl FramePanel {
                 self.look == i as u8,
             );
         }
-        let count = match self.look {
-            0 => 3,
-            1 | 2 => 6,
-            _ => 0,
-        };
-        for i in 0..count {
+        for i in 0..self.swatches() {
             // The 2 DIP gap and 2 DIP ring meet the 16 DIP text margin.
             let left = 20. + f32::from(i) * 52.4;
             add(Swatch(i), left, 107., left + 40., 40., i == self.swatch);
@@ -193,6 +218,127 @@ impl FramePanel {
         }
         add(Reset, 278., top + 49., 334., 32., false);
     }
+
+    // Keep type and thumbs at full size. First give up vertical gaps,
+    // then share rows on the shortest work areas, in the same tab order.
+    fn narrow_rows(self, h: f32, mut add: impl FnMut(FrameItem, f32, f32, f32, f32, bool)) {
+        use FrameItem::*;
+        use FrameSlider::*;
+        let rgb = self.editing_rgb();
+        // 330 DIP fits all three shape sliders on separate rows.
+        let stacked_rgb = rgb && h >= 330. + 3. * RGB_ROW;
+        // Keep Corners and Shadow on the same rows when the custom
+        // swatch opens or closes, including during the palette blend.
+        let short = h < 330. + RGB_ROW;
+        let extra = if stacked_rgb {
+            3. * RGB_ROW
+        } else if rgb && !short {
+            RGB_ROW
+        } else {
+            0.
+        };
+        let t = ((h - extra - SHORT_HEIGHT) / (NARROW_HEIGHT - SHORT_HEIGHT)).clamp(0., 1.);
+        let space = |low: f32, high: f32| low + (high - low) * t;
+        add(Toggle, 4., space(3., 10.), 228., space(22., 32.), false);
+        let top = space(30., 52.);
+        let row = space(20., 30.);
+        for i in 0..5 {
+            let (col, count, y) = if i < 3 {
+                (i, 3., top)
+            } else {
+                (i - 3, 2., top + row + 2.)
+            };
+            let step = 204. / count;
+            let left = 14. + f32::from(col) * step;
+            add(Look(i), left, y, left + step, row, self.look == i);
+        }
+        let palette = top + 2. * row + 2.;
+        let sliders = if short {
+            space(143., 195.)
+        } else {
+            space(126., 177.) + extra
+        };
+        let size = space(22., 26.);
+        // Anchor Colour's swatches above the space for RGB. A fading
+        // preset must not cover the incoming channel labels.
+        let swatches_end = if self.look == 2 && short {
+            sliders - 40.
+        } else {
+            sliders - extra
+        };
+        for i in 0..self.swatches() {
+            let left = 16. + f32::from(i) * ((200. - size) / 5.);
+            add(
+                Swatch(i),
+                left,
+                (palette + swatches_end - size) / 2.,
+                left + size,
+                size,
+                i == self.swatch,
+            );
+        }
+        if self.look == 3 {
+            add(
+                Slider(Blur),
+                12.,
+                palette + 2.,
+                220.,
+                sliders - palette - 19.,
+                false,
+            );
+        }
+        if rgb {
+            for (i, id) in [Red, Green, Blue].into_iter().enumerate() {
+                if stacked_rgb {
+                    add(
+                        Slider(id),
+                        12.,
+                        sliders - extra + i as f32 * RGB_ROW,
+                        220.,
+                        42.,
+                        false,
+                    );
+                } else {
+                    let left = 12. + i as f32 * 72.;
+                    add(Slider(id), left, sliders - 40., left + 64., 38., false);
+                }
+            }
+        }
+        let sliders = if short && self.look == 2 && !rgb {
+            swatches_end + 8.
+        } else {
+            sliders
+        };
+        let ratio = h - space(46., 86.);
+        let pitch = (ratio - space(4., 8.) - sliders) / if short { 2. } else { 3. };
+        add(Slider(Space), 12., sliders, 220., pitch, false);
+        if short {
+            add(Slider(Corners), 12., sliders + pitch, 110., pitch, false);
+            add(Slider(Shadow), 122., sliders + pitch, 220., pitch, false);
+        } else {
+            add(Slider(Corners), 12., sliders + pitch, 220., pitch, false);
+            add(
+                Slider(Shadow),
+                12.,
+                sliders + 2. * pitch,
+                220.,
+                pitch,
+                false,
+            );
+        }
+        for i in 0..4 {
+            let left = 14. + f32::from(i) * 51.;
+            add(Ratio(i), left, ratio, left + 51., row, self.shape[3] == i);
+        }
+        add(
+            Reset,
+            172.,
+            h - space(23., 42.),
+            228.,
+            space(21., 32.),
+            false,
+        );
+    }
 }
 
 impl Flyout {
@@ -205,7 +351,7 @@ impl Flyout {
         let mut available = rect;
         available.bottom += dip_to_px(64., self.scale_percent);
         available.right += dip_to_px(16., self.scale_percent);
-        old.layout(&mut f, available);
+        old.layout(&mut f, available, self.narrow_panel());
         f.translate(rect.left, rect.top)
     }
 
@@ -221,6 +367,8 @@ impl Flyout {
         let mut shown = self.clone();
         let mix = |a: i32, b: i32| a + ((b - a) as f32 * t).round() as i32;
         let move_row = |r: &mut Rect, from: Rect| {
+            r.left = mix(from.left, r.left);
+            r.right = mix(from.right, r.right);
             r.top = mix(from.top, r.top);
             r.bottom = mix(from.bottom, r.bottom);
         };
@@ -251,10 +399,15 @@ impl Flyout {
         };
         let r = self.controls.iter().find(|c| c.id == id)?.rect;
         let px = |d| dip_to_px(d, self.scale_percent);
-        let cy = (r.top + r.bottom) / 2;
+        let stacked = self.narrow_panel();
+        let cy = if stacked {
+            r.bottom - (px(THUMB) + 1) / 2 - px(1.)
+        } else {
+            (r.top + r.bottom) / 2
+        };
         let track = Rect {
-            left: r.left + px(68.),
-            right: r.right - px(40.),
+            left: r.left + px(if stacked { THUMB / 2. } else { 68. }),
+            right: r.right - px(if stacked { THUMB / 2. } else { 40. }),
             top: cy - px(2.),
             bottom: cy + px(2.),
         };
@@ -272,11 +425,19 @@ impl FlyoutPainting<'_> {
     pub(super) fn paint_value_row(&self, p: &mut Painter<'_>, c: &Control) {
         let scale = self.f.scale_percent;
         let t = theme(self.dark);
-        let r = RectF::from(c.rect);
+        let mut r = RectF::from(c.rect);
         let Some(s) = self.f.slider_for(c.id) else {
             return;
         };
-        let body = self.text(14., 400, TextAlign::Start);
+        if self.f.narrow_panel() {
+            r.bottom = s.thumb.top as f32;
+        }
+        let size = if self.f.narrow_panel() && r.right - r.left < self.px(80.) {
+            13.
+        } else {
+            14.
+        };
+        let body = self.text(size, 400, TextAlign::Start);
         p.text(c.tooltip, r, &body, t.icon);
         p.text_tabular(
             &(s.value as u8).to_string(),
@@ -389,6 +550,7 @@ impl FlyoutPainting<'_> {
                     p.fill_round_rect(
                         RectF::from(Rect {
                             right: b.right,
+                            bottom: b.bottom,
                             ..a
                         })
                         .grow(self.px(2.)),
@@ -462,6 +624,29 @@ impl FlyoutPainting<'_> {
             _ => return,
         };
         let mut r = RectF::from(self.f.rect);
+        if self.f.narrow_panel() {
+            r.left += self.px(12.);
+            r.right -= self.px(12.);
+            let row = |id| {
+                controls
+                    .iter()
+                    .find(|c| c.id == ControlId::FrameItem(id))
+                    .map(|c| c.rect)
+            };
+            if let Some(space) = row(Slider(FrameSlider::Space)) {
+                r.bottom = space.top as f32;
+                let style = self.text(13., 400, TextAlign::Start);
+                if let Some(blur) = row(Slider(FrameSlider::Blur)) {
+                    r.top = blur.bottom as f32;
+                    p.text(message, r, &style, t.icon_secondary);
+                } else if let Some(last) = row(Look(4)) {
+                    r.top = (last.bottom as f32 + r.bottom) * 0.5 - self.px(18.);
+                    r.bottom = r.top + self.px(36.);
+                    p.text_lines(message, r, &style, t.icon_secondary, 2);
+                }
+            }
+            return;
+        }
         let unit = (r.bottom - r.top) / HEIGHT;
         r.left += self.px(16.);
         r.right -= self.px(16.);

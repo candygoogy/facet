@@ -511,6 +511,80 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn half_pixel_border_leaves_every_sheet_pixel_intact() {
+        let e = crate::editor_window::spotlight::tests::editor();
+        let s = e.state.borrow();
+        let mut target = s.renderer.offscreen(Size { w: 500, h: 400 }).unwrap();
+        let sheet = RectF {
+            left: 100.5,
+            top: 150.5,
+            right: 400.5,
+            bottom: 350.5,
+        };
+        let red = [0, 0, 255, 255];
+        for scale in [100, 125, 150, 175, 200, 225, 250] {
+            let mut p = target.begin().unwrap();
+            p.clear([255; 4]);
+            p.clip(sheet, |p| p.fill_rect(sheet.grow(2.), red));
+            paint_picture_edge_faded(&mut p, sheet, 1., false, scale);
+            p.finish().unwrap();
+            let image = target.read_back().unwrap();
+            for ((x, y), (a, b)) in [
+                ((100, 240), (99, 240)),
+                ((399, 240), (400, 240)),
+                ((200, 150), (200, 149)),
+                ((200, 349), (200, 350)),
+            ] {
+                assert_eq!(image.pixel(x, y), Some(red), "{scale}% at {x},{y}");
+                let edge = image.pixel(a, b).unwrap();
+                assert!(
+                    edge[2] < 210 && edge[1] == edge[2],
+                    "{scale}% at {a},{b}: {edge:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_panel_frame_border_meets_the_sheet_on_all_four_sides() {
+        let e = crate::editor_window::spotlight::tests::editor();
+        let mut s = e.state.borrow_mut();
+        s.client = Size { w: 600, h: 500 };
+        s.dark = false;
+        s.frame_style.look = Look::Colour;
+        s.frame_style.colour = 5;
+        s.frame_style.custom = [255, 0, 0];
+        s.frame_style.space = 52;
+        s.toggle_frame();
+        s.finish_frame();
+        let mut target = s.renderer.offscreen(s.client).unwrap();
+        for scale in [100, 125, 150, 175, 200, 225, 250] {
+            s.scale = scale;
+            s.zoom = Zoom { factor: 1.001 };
+            s.pan = PointF {
+                x: 100.75,
+                y: 180.9,
+            };
+            let r = round_px(s.shown());
+            let mut p = target.begin().unwrap();
+            p.fill_rect(RectF::from(s.canvas()), [255; 4]);
+            s.paint_canvas_layer(&mut p, None, None, None);
+            p.finish().unwrap();
+            let pixels = target.read_back().unwrap();
+            for (x, y) in [
+                (r.left - 1, 240),
+                (r.right, 240),
+                (230, r.top - 1),
+                (230, r.bottom),
+            ] {
+                let pixel = pixels.pixel(x as u32, y as u32).unwrap();
+                assert!(pixel[2] < 210, "{scale}% {x},{y}: {pixel:?}");
+            }
+        }
+    }
+
     #[test]
     fn wallpaper_is_ready_before_selection_and_stale_answers_are_discarded() {
         use snip_geometry::frame::wallpaper::Position as Fit;

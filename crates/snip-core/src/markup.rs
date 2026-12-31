@@ -227,6 +227,9 @@ enum Held {
     Label,
     Toolbar(ControlId),
     Flyout(ControlId),
+    /// A panel thumb held at its original x. Several exact values can
+    /// share a pixel, so start converting x to a value only on motion.
+    Thumb(ControlId, i32),
     Text,
     Swallowed,
 }
@@ -676,6 +679,7 @@ impl Markup {
             Some(
                 Held::Tool
                     | Held::Label
+                    | Held::Thumb(..)
                     | Held::Flyout(
                         ControlId::Thickness
                             | ControlId::BlurStrength
@@ -897,6 +901,11 @@ impl Markup {
                 }
                 Some(Held::Selection) | None => Route::ToSelection,
                 Some(Held::Toolbar(id)) => Route::ToToolbar(id),
+                Some(Held::Thumb(_, x)) if x == p.x => Route::Swallowed,
+                Some(Held::Thumb(id, _)) => {
+                    self.held = Some(Held::Flyout(id));
+                    Route::ToFlyout(id)
+                }
                 Some(Held::Flyout(id)) => Route::ToFlyout(id),
                 Some(Held::Text) => Route::ToText,
                 Some(Held::Swallowed) => Route::Swallowed,
@@ -912,6 +921,13 @@ impl Markup {
                         Route::ToToolbar(id)
                     } else {
                         Route::Swallowed
+                    }
+                }
+                Some(Held::Thumb(id, x)) => {
+                    if x == p.x {
+                        Route::Swallowed
+                    } else {
+                        Route::ToFlyout(id)
                     }
                 }
                 Some(Held::Flyout(
@@ -951,6 +967,13 @@ impl Markup {
         if let Some(f) = &self.flyout {
             if f.rect.contains(p) {
                 return match f.hit(p) {
+                    Some(id)
+                        if matches!(f.kind, FlyoutKind::Frame(_) | FlyoutKind::Spotlight(_))
+                            && f.slider_for(id).is_some_and(|s| s.thumb.contains(p)) =>
+                    {
+                        self.held = Some(Held::Thumb(id, p.x));
+                        Route::Swallowed
+                    }
                     Some(id) => {
                         self.held = Some(Held::Flyout(id));
                         Route::ToFlyout(id)
@@ -1790,7 +1813,8 @@ impl Markup {
             if !is_slider && !switch {
                 continue;
             }
-            let holds = held == Some(Held::Flyout(c.id));
+            let holds = held == Some(Held::Flyout(c.id))
+                || matches!(held, Some(Held::Thumb(id, _)) if id == c.id);
             if holds && (is_slider || p.is_none() || hit == Some(c.id)) {
                 c.state = ControlState::Pressed;
             } else if c.state == ControlState::Pressed {

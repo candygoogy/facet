@@ -29,6 +29,8 @@ pub use spotlight::{SpotItem, SpotPanel};
 mod format;
 pub use format::{FormatAction, FormatBar, FormatMenu};
 
+const NARROW_PANEL: f32 = 232.;
+
 /// Which flyout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FlyoutKind {
@@ -172,6 +174,12 @@ impl std::hash::Hash for Flyout {
 }
 
 impl Flyout {
+    /// Whether this panel uses stacked sliders and the smaller canvas margin.
+    pub fn narrow_panel(&self) -> bool {
+        matches!(self.kind, FlyoutKind::Frame(_) | FlyoutKind::Spotlight(_))
+            && self.rect.width() as i32 <= dip_to_px(NARROW_PANEL, self.scale_percent)
+    }
+
     /// What is under `p`: an enabled control or swatch, or the slider's row.
     pub fn hit(&self, p: Point) -> Option<ControlId> {
         if let Some(c) = self
@@ -313,9 +321,10 @@ pub fn flyout(
         below: true,
     };
     let mut y = px(PAD);
+    let narrow = bounds.width() < px(980.) as u32;
     match kind {
-        FlyoutKind::Spotlight(panel) => panel.layout(&mut f, bounds),
-        FlyoutKind::Frame(panel) => panel.layout(&mut f, bounds),
+        FlyoutKind::Spotlight(panel) => panel.layout(&mut f, bounds, narrow),
+        FlyoutKind::Frame(panel) => panel.layout(&mut f, bounds, narrow),
         FlyoutKind::Caption(bar) => {
             f.format_row(bar, bounds.right - bounds.left - 2 * px(EDGE_MARGIN))
         }

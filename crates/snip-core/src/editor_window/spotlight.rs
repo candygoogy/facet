@@ -290,13 +290,57 @@ impl State {
         self.set_lights(next, false, false);
     }
 
+    // Map the paint and hit-test clip back into source pixels. An area
+    // drawn by hand stays inside it. A picked part is lit whole, so
+    // picking it again after a pan still finds the same light.
+    fn spot_bounds(&self) -> Rect {
+        let area = self.picture_area();
+        let view = self.view();
+        let start = view.to_picture(PointF {
+            x: area.left as f32,
+            y: area.top as f32,
+        });
+        let end = view.to_picture(PointF {
+            x: area.right as f32,
+            y: area.bottom as f32,
+        });
+        // An edge that lies exactly on the clip can map back a little short.
+        let slack = 1. / 64.;
+        let bounds = Rect {
+            left: (start.x - slack).ceil() as i32,
+            top: (start.y - slack).ceil() as i32,
+            right: (end.x + slack).floor() as i32,
+            bottom: (end.y + slack).floor() as i32,
+        };
+        bounds.intersect(&self.visible()).unwrap_or_default()
+    }
+
     fn spot_at(&self, p: Point) -> Point {
         let at = self.picture_at(p);
-        let r = self.visible();
+        let r = self.spot_bounds();
         Point {
             x: (at.x.floor() as i32).clamp(r.left, r.right),
             y: (at.y.floor() as i32).clamp(r.top, r.bottom),
         }
+    }
+
+    // Panning or zooming can hide a drawn draft while the pointer is
+    // captured. Never turn that stale preview into an edit on release.
+    pub(super) fn spot_view_changed(&mut self) {
+        if !self.spotting() {
+            return;
+        }
+        let bounds = self.spot_bounds();
+        if self.spot.as_ref().is_some_and(|s| {
+            s.keyboard.is_some_and(|at| !bounds.contains(at))
+                || s.drag.is_some_and(|d| {
+                    !bounds.contains(d.at)
+                        || d.area.is_some_and(|a| a.intersect(&bounds) != Some(a))
+                })
+        }) {
+            self.spot_cancel();
+        }
+        self.refresh_spot();
     }
 
     fn point_spot(&mut self, pick: Option<Light>, direct: bool) {
@@ -517,7 +561,10 @@ impl State {
         if !self.spotting() || mods.alt || self.pressing {
             return false;
         }
-        let crop = self.visible();
+        let crop = self.spot_bounds();
+        if crop.is_empty() {
+            return false;
+        }
         let Some(active) = &mut self.spot else {
             return false;
         };
