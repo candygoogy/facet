@@ -427,6 +427,14 @@ begin
     end;
 
     CheckUninstallLogs(Dir);
+    { Unpacking takes a moment. If other files came into the folder meanwhile, take back only
+      what was just put there. }
+    if FolderChanged() then
+    begin
+      for I := 0 to GetArrayLength(Payload) - 1 do DeleteFile(Work + Payload[I] + '.new');
+      RemoveDir(Dir + StageFolder);
+      RaiseException(ChangedMessage);
+    end;
     SetArrayLength(Guards, GetArrayLength(Payload));
     try
       for I := 0 to GetArrayLength(Payload) - 1 do
@@ -1054,6 +1062,8 @@ var
   Code, I: Integer;
 begin
   if not RestartOnFailure or CheckForMutexes('{#CoreMutex}') then Exit;
+  { A folder that changed can hold somebody else's facet.exe. }
+  if Followed and not IsFacet(ExpandConstant('{app}\facet.exe')) then Exit;
   for I := 0 to GetArrayLength(Payload) - 1 do
     if (FileAttributes(ExpandConstant('{app}\') + Payload[I]) and $410) <> 0 then Exit;
   Exec(ExpandConstant('{app}\facet.exe'), '', '', SW_SHOW, ewNoWait, Code);

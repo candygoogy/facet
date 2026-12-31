@@ -234,11 +234,17 @@ class InstallerTests(unittest.TestCase):
         self.assertLess(prepare.index("FolderChanged("), prepare.index("RecoverPayload("))
         swap = SCRIPT.split("procedure ReplacePayload()", 1)[1].split("\nend;", 1)[0]
         self.assertLess(swap.index("if FolderChanged() then RaiseException(ChangedMessage);"), swap.index("{app}"))
+        # Again once everything is unpacked, before the first installed file is taken.
+        again = swap.rindex("if FolderChanged() then")
+        self.assertLess(swap.index("ExtractTemporaryFile("), again)
+        self.assertLess(again, swap.index("GuardFile("))
 
     def test_restart_requires_a_known_complete_installation(self):
         failed = SCRIPT.split("procedure DeinitializeSetup()", 1)[1].split("\nend;", 1)[0]
         self.assertIn("not RestartOnFailure or CheckForMutexes('{#CoreMutex}')", failed)
         self.assertLess(failed.index("if (FileAttributes("), failed.index("Exec("))
+        self.assertLess(failed.index("if Followed and not IsFacet(ExpandConstant('{app}\\facet.exe')) then Exit;"),
+                        failed.index("Exec("))
 
     def test_relaunch_is_an_ordinary_silent_upgrade_after_a_safe_quit(self):
         for line in SCRIPT.splitlines():

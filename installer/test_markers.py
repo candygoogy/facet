@@ -41,7 +41,7 @@ OutputBaseFilename=markers
 # Every operation that changes a file goes through Step.
 WRAPPERS = r"""
 var
-  Root, Temporary, Selected: String;
+  Root, Temporary, Selected, Restored: String;
   Steps, StopAt, FailAt, BadWrites, Writes, Warnings: Integer;
   Dead: Boolean;
   Lines: TStringList;
@@ -62,8 +62,16 @@ begin Result := Step() and CreateDir(Name); end;
 function TestCopy(const Source, Dest: String; Fail: Boolean): Boolean;
 begin Result := Step() and CopyFile(Source, Dest, Fail); end;
 procedure TestExtract(const Name: String);
+var I: Integer;
 begin
   if (FailAt >= 0) and (Name = Payload[FailAt]) then RaiseException('Simulated full disk');
+  { Another program puts other files in the folder while Setup unpacks. }
+  if (Restored <> '') and (Name = Payload[8]) then
+    for I := 0 to 8 do
+    begin
+      DeleteFile(Root + Payload[I]);
+      if Restored[I + 1] <> '-' then SaveStringToFile(Root + Payload[I], AnsiString(Restored[I + 1]), False);
+    end;
   SaveStringToFile(Temporary + Name, 'B', False);
 end;
 """
@@ -126,7 +134,8 @@ begin
   if Followed then CloseHandle(FolderHandle);
   Followed := False; FolderHandle := 0;
 end;
-{ R<stop> recovers, S<stop> runs Setup, X uninstalls. F<file> fails an extraction. I<line> chooses the folder
+{ R<stop> recovers, S<stop> runs Setup, X uninstalls. F<file> fails an extraction. T<files> replaces the
+  files while the next Setup unpacks. I<line> chooses the folder
   for the copy registered in that line of folders.txt, or in the case's own folder. The rest makes markers. }
 procedure Act(const Kind, Arg: String);
 var Good: Boolean; Message, Folder: String; I: Integer; Registered: TArrayOfString;
@@ -134,6 +143,7 @@ begin
   Dead := False; Steps := 0; StopAt := -1; Good := False; Message := '';
   case Kind of
     'F': FailAt := StrToInt(Arg);
+    'T': Restored := Arg;
     'L': for I := 0 to 8 do
         if Arg[I + 1] <> '-' then SaveStringToFile(Root + Payload[I], AnsiString(Arg[I + 1]), False);
     'P': begin
@@ -210,7 +220,7 @@ begin
   for I := 0 to GetArrayLength(Cases) - 1 do
   begin
     Root := Base + IntToStr(I) + '\'; CreateDir(Base + IntToStr(I));
-    FailAt := -1; StopAt := -1; Dead := False;
+    FailAt := -1; StopAt := -1; Dead := False; Restored := '';
     LetGo();
     RecoverPayload();
     Lines.Add('case');
@@ -568,6 +578,16 @@ class MarkerTests(unittest.TestCase):
         self.assertEqual(replaced[1][1:3], ["failed", "ZAAAAAAMA"])
         self.assertIn("has changed", replaced[1][3])
         self.assertEqual([free[0][2], free[1][2]], ["usual", "free"])
+
+    def test_a_folder_replaced_while_setup_unpacks_is_left_alone(self):
+        for restored in ("-------Z-", "Z------Z-", "ZAAAAAAZA"):
+            with self.subTest(restored):
+                _, stopped, later = self.run_cases(f"D LAAAAAAAAA I T{restored} S I")[0]
+                # Nothing of Setup's own stays either.
+                self.assertEqual(stopped[1:3], ["failed", restored])
+                self.assertIn("has changed", stopped[3])
+                self.assertNotIn("could not restore", stopped[3])
+                self.assertEqual(later[2], "usual")
 
     def test_a_folder_too_deep_for_the_swap_is_not_followed(self):
         # A new folder can have 247 characters. A saved stage makes the longest one.
