@@ -15,7 +15,7 @@ const theater = one('dialog');
 const player = one('.player');
 const demos = all('[data-demo]');
 const format = video.canPlayType('video/mp4; codecs="avc1.42E01E"') ? 'mp4' : 'webm';
-let visible = false, autoPlay = !reduced.matches;
+let visible = false, enoughVisible = false, requestedPlay = false, autoPlay = !reduced.matches;
 let currentDemo = demos[0];
 
 function asset(path) { return path; }
@@ -88,6 +88,8 @@ function prepareNext() {
   next.muted = true;
   next.preload = 'auto';
   aimed = NaN;
+  // Bound the entire upgrade, including a stalled download or paused seek.
+  giveUpAt = performance.now() + (video.duration || 0) * 1000 + 8000;
   stage = 'load';
   const element = next;
   element.onerror = () => {
@@ -111,16 +113,17 @@ function playNext() {
 // each seek and each change of speed, so it does those as seldom as it can.
 function matchNext(element) {
   if (next !== element) return;
+  const now = performance.now();
+  if (now > giveUpAt) return stopTrying();
   requestAnimationFrame(() => matchNext(element));
   if (!next.readyState || video.seeking) return;
   if (video.paused) return matchStill();
   aimed = NaN;
-  const now = performance.now(), length = next.duration;
+  const length = next.duration;
   if (stage === 'load') {
     // Some players load no more than the first frame before they are started.
     if (next.paused) playNext();
     if (next.readyState < 3) return;
-    giveUpAt = now + length * 1000 + 8000;
     next.pause();
     if (next.playbackRate !== 1) next.playbackRate = 1;
     next.currentTime = (video.currentTime + lead) % length;
@@ -128,8 +131,6 @@ function matchNext(element) {
     stage = 'seek';
     return;
   }
-  // Too slow for a second video: the copy plays on alone.
-  if (now > giveUpAt) return stopTrying();
   if (next.seeking || next.readyState < 2) return;
   if (stage === 'seek') {
     // Leave the next demo as much time as this one took, and some more.
@@ -234,7 +235,8 @@ function startVideo() {
 }
 
 function syncPlayback() {
-  if (autoPlay && (visible || theater.open) && !document.hidden) startVideo();
+  const inView = visible && (!phone.matches || enoughVisible || requestedPlay);
+  if (autoPlay && (inView || theater.open) && !document.hidden) startVideo();
   else {
     video.pause();
     next?.pause();
@@ -263,7 +265,7 @@ function progress() {
 one('.replay').onclick = () => {
   loadDemo();
   moveTo(0);
-  autoPlay = true;
+  requestedPlay = autoPlay = true;
   syncPlayback();
 };
 
@@ -279,7 +281,8 @@ seek.onpointerleave = seek.onpointercancel = () => {
 };
 seek.oninput = () => {
   seek.style.setProperty('--played', seek.value / 10 + '%');
-  if (video.dataset.loaded) moveTo(seek.value / seek.max);
+  if (!video.dataset.loaded) loadDemo();
+  moveTo(seek.value / seek.max);
 };
 let frame, frameVideo;
 function stopFollow() {
@@ -300,7 +303,7 @@ function followPlayback() {
   }
 }
 movie.onclick = () => {
-  autoPlay = video.paused;
+  requestedPlay = autoPlay = video.paused;
   syncPlayback();
 };
 
@@ -362,7 +365,7 @@ function failDemo() {
   // Nothing to play: back to the poster, as before the first Play. The next one asks again.
   stopFollow();
   dropNext();
-  autoPlay = fullFailed = false;
+  requestedPlay = autoPlay = fullFailed = false;
   delete video.dataset.loaded;
   video.removeAttribute('src');
   video.load();
@@ -410,6 +413,7 @@ for (const [index, button] of demos.entries()) {
     if (currentDemo === button) return;
     coverVideo();
     currentDemo = button;
+    requestedPlay = autoPlay;
     fullFailed = false;
     for (const other of demos) other.setAttribute('aria-pressed', other === button);
     button.parentElement.style.setProperty('--demo-index', index);
@@ -446,25 +450,53 @@ theater.onclose = () => {
 };
 new IntersectionObserver(entries => {
   // Reflow can move the player out and back in during one observer batch.
-  visible = entries.at(-1).isIntersecting;
-  if (visible && !reduced.matches) loadDemo();
+  const entry = entries.at(-1);
+  visible = entry.isIntersecting;
+  enoughVisible = entry.intersectionRatio >= .5;
+  if (!visible && !theater.open) requestedPlay = false;
   syncPlayback();
-}).observe(player);
+}, {threshold:[0,.5]}).observe(player);
 document.addEventListener('visibilitychange', syncPlayback);
 
-function motion() {
-  root.classList.toggle('motion', !reduced.matches);
-  const first = one('nav a');
-  first.href = reduced.matches ? '#top' : '#capture';
+// Reserve the full scroll distance before a resize or anchor jump can
+// reach the demos, even while the renderer is still downloading.
+const storyTiming = (() => {
+  // Stretch the two moves after the desk, keeping the previous stops in place.
+  const duration = 1.68, deskStop = .905, stretch = 1.23;
+  const scrollAt = t => t <= deskStop ? t : deskStop + (t-deskStop)*stretch;
+  const sceneAt = s => s <= deskStop ? s : deskStop + (s-deskStop)/stretch;
+  return {duration,deskStop,scrollAt,sceneAt,scrollLength:scrollAt(duration)};
+})();
+one('.story').style.setProperty('--duration',storyTiming.scrollLength);
+
+// Phones go straight from the headline to the demos. Load the scroll
+// story once, only when a larger layout actually needs it.
+let storyLoaded = false;
+function layoutStory() {
+  root.classList.toggle('motion', !reduced.matches && !root.classList.contains('story-failed'));
+  if (!phone.matches && !storyLoaded) {
+    storyLoaded = true;
+    const script = document.createElement('script');
+    script.src = one('#story-script').href;
+    script.onerror = () => {
+      root.classList.add('story-failed');
+      root.classList.remove('motion');
+      setOverviewLink();
+    };
+    document.head.append(script);
+  }
+}
+phone.addEventListener('change', layoutStory);
+layoutStory();
+reduced.onchange = () => {
+  layoutStory();
   if (reduced.matches) {
     stopFollow();
     clearCover();
-    autoPlay = false;
+    requestedPlay = autoPlay = false;
     video.pause();
   }
-}
-reduced.onchange = motion;
-motion();
+};
 
 // Median times in milliseconds. Each pair is [warm, after 15 seconds idle].
 const timings = JSON.parse(one('#timing-data').textContent);
@@ -475,17 +507,26 @@ const readings = all('.reading strong');
 const narrative = one('#speed .intro p');
 let metric = 0;
 
+// Stack the four readings in one grid cell so the longest one sets the
+// height at the current width. Switching metrics never moves the controls.
+const conditions = ['In back-to-back captures', 'After a 15-second pause'];
+const readingsText = timings.flatMap(({values}, index) => conditions.map((condition, pause) => {
+  const sentence = document.createElement('span');
+  const action = index ? 'the image reached the clipboard' : 'the capture screen appeared';
+  sentence.append(condition + ', ' + action + ' in ');
+  values.forEach((pair,i) => {
+    const number = document.createElement('strong');
+    number.textContent = pair[pause] + ' ms';
+    sentence.append(number, i ? ' with Snipping Tool.' : ' with Facet and ');
+  });
+  return sentence;
+}));
+narrative.replaceChildren(...readingsText);
+
 function compare() {
   const {caption,limit,values} = timings[metric];
-  const condition = idle.checked ? 'After a 15-second pause' : 'In warm runs';
-  const action = metric ? 'the image reached the clipboard' : 'the capture screen appeared';
-  const times = values.map(pair => pair[Number(idle.checked)] + ' ms');
-  narrative.replaceChildren(condition + ', ' + action + ' in ');
-  times.forEach((time,i) => {
-    const number = document.createElement('strong');
-    number.textContent = time;
-    narrative.append(number, i ? ' with Snipping Tool.' : ' with Facet and ');
-  });
+  const selected = metric * conditions.length + Number(idle.checked);
+  readingsText.forEach((sentence,i) => sentence.style.visibility = i === selected ? 'visible' : 'hidden');
   one('.results p').textContent = caption;
   one('.axis').replaceChildren(...Array.from({length:5}, (_, i) => {
     const tick = document.createElement('span');
@@ -496,8 +537,9 @@ function compare() {
     for (const animation of line.getAnimations()) {
       if (animation.id === 'enter-bars') animation.cancel();
     }
-    readings[i].textContent = times[i];
-    line.style.transform = 'scaleX(' + values[i][Number(idle.checked)]/limit + ')';
+    const time = values[i][Number(idle.checked)];
+    readings[i].textContent = time + ' ms';
+    line.style.transform = 'scaleX(' + time/limit + ')';
   });
 }
 metrics.forEach((button, index) => {
@@ -511,12 +553,30 @@ metrics.forEach((button, index) => {
 idle.onchange = compare;
 compare();
 
-// Only one answer can be open. Measure the paragraphs in a single grid cell
-// at the real column width, using the bottom padding for the space they need.
+// On desktop use the bottom padding to keep the download section steady.
+// On phones a wrapped answer can be much taller than the section padding.
 const faq = one('#faq');
 const questions = one('.questions');
 const summaries = all('.questions summary');
+// An answer remains visible while folding away. Its links must leave the
+// tab order immediately, including when a different question opens.
+new MutationObserver(records => {
+  for (const {target} of records) {
+    const answer = target.querySelector('p');
+    answer.inert = !target.open;
+    if (target.open) continue;
+    // Restore native find-in-page once the closing transition finishes.
+    const animations = target.getAnimations({subtree:true});
+    Promise.allSettled(animations.map(a => a.finished)).then(() => {
+      // Only another fold can keep the answer inert. Hover may still be fading.
+      const moving = target.getAnimations({subtree:true}).some(a => a.transitionProperty === 'grid-template-rows');
+      if (!moving) answer.inert = false;
+    });
+  }
+}).observe(questions, {subtree:true,attributes:true,attributeFilter:['open']});
+
 function sizeQuestions() {
+  if (compact.matches) return;
   const sample = document.createElement('div');
   sample.className = 'answer-measure';
   sample.inert = true;

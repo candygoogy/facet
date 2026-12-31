@@ -331,9 +331,105 @@ function registerSharedEngineTests(engine, pool) {
       ['light',0,0]);
   });
 
+  test(engine.name() + ' falls back to one screen if the story script fails', async t => {
+    const {page} = await openPage(t, pool, {viewport:{width:1440,height:900}});
+    await page.addInitScript(() => {
+      const proto = HTMLScriptElement.prototype;
+      const src = Object.getOwnPropertyDescriptor(proto,'src');
+      Object.defineProperty(proto,'src',{...src, set(url) {
+        src.set.call(this, url.includes('/motion.') ? 'missing.js' : url);
+      }});
+    });
+    await page.goto(file('index.html'));
+    await page.waitForFunction(() => document.documentElement.classList.contains('story-failed'));
+    assert.equal(await page.locator('.rail').isVisible(),false);
+    assert.equal(await page.locator('nav a').first().getAttribute('href'),'#top');
+    assert.equal(await page.locator('nav a').first().innerText(),'Overview');
+    assert.equal(await page.locator('.story').evaluate(el => el.offsetHeight),900);
+  });
+
+  test(engine.name() + ' keeps the phone hero in normal flow without loading the shortcut scene', async t => {
+    const {page} = await openPage(t, pool, {viewport:{width:402,height:674},hasTouch:true});
+    const assets = [];
+    page.on('request', request => {
+      if (/\/(motion\.|hardware\.|three\.|shortcut[-.])/.test(request.url())) assets.push(request.url());
+    });
+    await page.goto(file('index.html'));
+    await page.evaluate(() => document.fonts.ready);
+    const measure = () => page.evaluate(() => {
+      const box = selector => document.querySelector(selector).getBoundingClientRect();
+      const title = box('h1'), style = getComputedStyle(document.querySelector('h1'));
+      return {
+        lines:Math.round((title.height - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom)) / parseFloat(style.lineHeight)),
+        top:title.top, header:box('header').bottom, end:box('#features').top,
+        visible:box('.stage .primary').height >= 44 && box('.stage .source').height >= 44 &&
+          box('.stage .version').bottom <= box('#features').top,
+        fits:document.documentElement.scrollWidth <= innerWidth && box('.stage .source').right <= innerWidth,
+        static:getComputedStyle(document.querySelector('.stage')).position === 'static',
+        hidden:['.rail','.visual','.stage article:nth-of-type(2)'].every(s => !box(s).width)
+      };
+    });
+    const first = await measure();
+    assert.ok(first.end < 450,'demo section starts at ' + first.end);
+    for (const [width,height] of [[402,757],[402,674],[320,568],[375,633],[390,844],[430,932],
+      [500,420],[568,320],[667,375],[844,390],[932,430],[402,674]]) {
+      await page.setViewportSize({width,height});
+      const layout = await measure();
+      assert.equal(layout.lines,2,width + 'px title');
+      assert.ok(layout.top >= layout.header && layout.visible && layout.fits && layout.static && layout.hidden,
+        width + 'x' + height + ' ' + JSON.stringify(layout));
+      if (width === 402) assert.deepEqual(layout,first);
+      if (width >= 550 && width > height) assert.ok(await page.evaluate(() => {
+        const size = s => parseFloat(getComputedStyle(document.querySelector(s)).fontSize);
+        return size('#features-title') < size('h1') && size('#features-title') <= 32;
+      }));
+    }
+    await page.evaluate(() => scrollTo({top:125,behavior:'instant'}));
+    assert.equal((await measure()).top,first.top-125);
+    assert.deepEqual(assets,[]);
+    await page.locator('#menu').click();
+    const overview = page.locator('nav a').first();
+    assert.equal(await overview.innerText(),'Overview');
+    assert.equal(await overview.getAttribute('href'),'#top');
+    await overview.click();
+    await page.waitForFunction(() => scrollY === 0);
+    await page.goto(file('how-we-tested.html'));
+    assert.equal(await overview.getAttribute('href'),'index.html#top');
+  });
+
+  test(engine.name() + ' restores the intro when switching between a phone and tablet', async t => {
+    const {page} = await openPage(t, pool, {viewport:{width:402,height:674},hasTouch:true});
+    await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
+    await page.goto(file('index.html'));
+    for (let i=0;i<2;i++) {
+      await page.setViewportSize({width:768,height:1024});
+      await page.waitForFunction(() => document.getElementById('copied').offsetTop > 0);
+      assert.equal(await page.locator('nav a').first().getAttribute('href'),'#capture');
+      await page.locator('.steps a').last().tap();
+      await page.waitForSelector('.visual.copied');
+      await page.setViewportSize({width:402,height:674});
+      await page.waitForFunction(() => scrollY === 0);
+      await page.locator('h1').waitFor();
+      assert.equal(await page.locator('.stage article').first().evaluate(el => el.inert),false);
+      assert.equal(await page.locator('.rail').isVisible(),false);
+    }
+    await page.evaluate(() => document.getElementById('features').scrollIntoView({behavior:'instant'}));
+    await page.waitForFunction(() => document.querySelector('nav [aria-current]')?.hash === '#features');
+    await page.setViewportSize({width:768,height:1024});
+    await page.waitForFunction(() => Math.abs(document.getElementById('features').getBoundingClientRect().top -
+      document.querySelector('header').offsetHeight) <= 1);
+    await page.evaluate(() => document.getElementById('text').scrollIntoView({behavior:'instant'}));
+    for (const [width,height] of [[390,844],[768,1024]]) {
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      await page.setViewportSize({width,height});
+      await page.waitForFunction(() => Math.abs(document.getElementById('text').getBoundingClientRect().top -
+        document.querySelector('header').offsetHeight) <= 1, null, {timeout:3000});
+    }
+  });
+
   if (engine === chromium || engine === webkit) {
-    test(engine.name() + ' keeps the step controls at the visible bottom as phone toolbars hide', async t => {
-      const {page} = await openPage(t, pool, {viewport:{width:384,height:672},isMobile:true,hasTouch:true});
+    test(engine.name() + ' keeps the step controls at the visible bottom on a narrow scrolling layout', async t => {
+      const {page} = await openPage(t, pool, {viewport:{width:384,height:672}});
       await page.goto(file('index.html'));
       await page.evaluate(() => document.fonts.ready);
       await page.waitForFunction(() => document.querySelector('#copied').offsetTop > 0);
@@ -407,10 +503,30 @@ function registerSharedEngineTests(engine, pool) {
         assert.ok(Math.abs(now.next - pinned.next - offset) < 1);
         assert.equal(now.steps,now.next);
       }
+      // The compositor can scroll the page before JS gets the scroll event.
+      // Even then the strip must travel with the following section in both directions.
+      const gaps = await page.evaluate(async () => {
+        const rail = document.querySelector('.rail'), features = document.querySelector('#features');
+        const start = scrollY;
+        const hold = event => event.stopImmediatePropagation();
+        window.addEventListener('scroll',hold,true);
+        const gaps = [];
+        try {
+          for (const offset of [0,64,195,126,0]) {
+            scrollTo({top:start + offset,behavior:'instant'});
+            await new Promise(requestAnimationFrame);
+            gaps.push(features.getBoundingClientRect().top - rail.getBoundingClientRect().bottom);
+          }
+        } finally {
+          window.removeEventListener('scroll',hold,true);
+        }
+        return gaps;
+      });
+      assert.ok(Math.max(...gaps) - Math.min(...gaps) <= 1, 'strip drifted ' + gaps);
     });
 
     test(engine.name() + ' reveals focused controls and updates the sticky offset on short screens', async t => {
-      const {page} = await openPage(t, pool, {viewport:{width:844,height:260},isMobile:true,hasTouch:true});
+      const {page} = await openPage(t, pool, {viewport:{width:844,height:260}});
       await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
       await page.goto(file('index.html'));
       await page.evaluate(() => document.fonts.ready);
@@ -436,8 +552,8 @@ function registerSharedEngineTests(engine, pool) {
       },null,{timeout:3000});
     });
 
-    test(engine.name() + ' keeps the intro controls in view on wide landscape phones', async t => {
-      const {page} = await openPage(t, pool, {viewport:{width:932,height:390},isMobile:true,hasTouch:true});
+    test(engine.name() + ' keeps the intro controls in view in wide compact windows', async t => {
+      const {page} = await openPage(t, pool, {viewport:{width:890,height:390}});
       await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
       await page.goto(file('index.html'));
       await page.evaluate(() => document.fonts.ready);
@@ -447,14 +563,14 @@ function registerSharedEngineTests(engine, pool) {
       });
       const [bar,title,buttons,top,bottom] = bounds;
       assert.ok(bar <= title && buttons <= top && bottom <= 390, 'intro fits ' + bounds);
-      await page.locator('.steps a').last().tap();
+      await page.locator('.steps a').last().click();
       await page.waitForSelector('.visual.copied');
       await page.evaluate(() => scrollBy({top:innerHeight * .8,behavior:'instant'}));
       await page.waitForSelector('.rail.faded');
     });
 
-    test(engine.name() + ' fades the map and step links only as the phone intro scrolls away', async t => {
-      const {page} = await openPage(t, pool, {viewport:{width:402,height:680},isMobile:true,hasTouch:true});
+    test(engine.name() + ' fades the map and step links only as the narrow intro scrolls away', async t => {
+      const {page} = await openPage(t, pool, {viewport:{width:402,height:680}});
       await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
       await page.goto(file('index.html'));
       await page.waitForFunction(() => document.querySelector('#copied').offsetTop > 0);
@@ -474,7 +590,7 @@ function registerSharedEngineTests(engine, pool) {
       await page.locator('.steps a').last().focus();
       assert.equal(await page.locator('.rail').evaluate(el => getComputedStyle(el).opacity),'1');
       assert.deepEqual(await leave(0),[1,1,'auto']);
-      await page.locator('.next').tap();
+      await page.locator('.next').click();
       await page.waitForURL(/#features$/);
     });
   }
@@ -699,7 +815,7 @@ function registerSharedEngineTests(engine, pool) {
   test(engine.name() + ' 3D story layout, canvas framing and step transitions', async t => {
     // The headless shell renders WebGL in software. Chromium's new headless
     // mode uses the GPU where there is one, without opening a window.
-    const {page} = await openPage(t, pool, { viewport: {width:440,height:956}, hasTouch:true });
+    const {page} = await openPage(t, pool, { viewport: {width:440,height:956}, hasTouch:false });
     page.setDefaultTimeout(20000);
     const step = trackSteps(page);
     const errors = [];
@@ -720,13 +836,13 @@ function registerSharedEngineTests(engine, pool) {
     await step('goto index.html', () => page.goto(file('index.html')));
     await step('fonts ready', () => page.evaluate(() => document.fonts.ready));
     await atStep('press');
-    await step('measure phone layout gaps', async () => {
+    await step('measure narrow layout gaps', async () => {
       const space = await page.evaluate(() => {
         const box = selector => document.querySelector(selector).getBoundingClientRect();
         const text = box('.stage article:not([inert])');
         return [text.top - box('header').bottom, box('.visual').top - text.bottom];
       });
-      for (const gap of space) assert.ok(gap > 10 && gap < 120, 'phone gap ' + gap);
+      for (const gap of space) assert.ok(gap > 10 && gap < 120, 'narrow gap ' + gap);
       // The 3D reaches into the space under a short caption, but not behind its text.
       const reach = await page.evaluate(() => document.querySelector('.stage article:not([inert]) > :last-child').getBoundingClientRect().bottom
         - document.querySelector('.visual canvas').getBoundingClientRect().top);
@@ -792,6 +908,58 @@ function registerSharedEngineTests(engine, pool) {
       }
     });
     await step('check console and page errors', () => { assert.deepEqual(errors, []); });
+  });
+
+  test(engine.name() + ' waits for half the phone player before autoplay and honors an explicit play', async t => {
+    const {page} = await openPage(t, pool, {viewport:{width:402,height:674},hasTouch:true});
+    await page.goto(file('index.html'));
+    await page.evaluate(() => document.fonts.ready);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const box = await page.locator('.player').boundingBox();
+    assert.ok(box.y < 674 && box.y + box.height / 2 > 674);
+    assert.ok(await page.locator('video').evaluate(v => v.paused && !v.currentSrc && !v.src));
+    await page.evaluate(() => document.querySelector('.movie').click());
+    await page.waitForFunction(() => document.querySelector('video').currentTime > 0);
+    await page.evaluate(() => document.querySelector('#speed').scrollIntoView({behavior:'instant'}));
+    await page.waitForFunction(() => document.querySelector('video').paused);
+    await page.evaluate(() => document.querySelector('#features').scrollIntoView({behavior:'instant'}));
+    await page.waitForFunction(() => !document.querySelector('video').paused);
+  });
+
+  test(engine.name() + ' remembers the first seek before playback with reduced motion', async t => {
+    const {page} = await openPage(t, pool, {viewport:{width:402,height:757},hasTouch:true,reducedMotion:'reduce'});
+    await page.goto(file('index.html') + '#features');
+    await page.locator('.transport input').tap();
+    await page.waitForFunction(() => {
+      const v = document.querySelector('video');
+      return v.paused && Math.abs(v.currentTime / v.duration - .5) < .02;
+    }, null, {timeout:5000});
+    await page.locator('.movie').tap();
+    await page.waitForFunction(() => !document.querySelector('video').paused);
+    assert.ok(await page.locator('video').evaluate(v => v.currentTime >= v.duration * .48));
+  });
+
+  test(engine.name() + ' keeps the speed controls still for every reading', async t => {
+    const {page} = await openPage(t, pool, {viewport:{width:430,height:932},hasTouch:true});
+    await page.goto(file('index.html') + '#speed');
+    await page.evaluate(() => document.fonts.ready);
+    for (const width of [320,375,390,392,402,430,480,600,844,1440]) {
+      await page.setViewportSize({width,height:844});
+      const result = await page.evaluate(() => {
+        const toggle = document.querySelector('.settings input');
+        const metric = document.querySelector('.metric');
+        const positions = [];
+        for (const control of [metric.firstElementChild,toggle,metric.lastElementChild,toggle,metric.firstElementChild]) {
+          control.click();
+          const rect = toggle.getBoundingClientRect();
+          positions.push(rect.top + scrollY);
+        }
+        return {positions, fits:document.documentElement.scrollWidth <= innerWidth,
+          aligned:Math.abs(metric.getBoundingClientRect().top - toggle.parentElement.getBoundingClientRect().top) < 6};
+      });
+      assert.equal(new Set(result.positions).size,1,width + 'px ' + JSON.stringify(result));
+      assert.ok(result.fits && result.aligned, width + 'px ' + JSON.stringify(result));
+    }
   });
 
   test(engine.name() + ' navigation, demos, speed comparison and methodology page', async t => {
@@ -868,11 +1036,23 @@ function registerSharedEngineTests(engine, pool) {
       assert.ok(await page.locator('video').evaluate(video => video.paused));
     });
     await step('check speed comparison idle clipboard metric', async () => {
+      await page.setViewportSize({width:402,height:757});
       await jump('speed');
+      // A phone browser can give checkboxes a fixed height even with appearance:none.
+      await page.addStyleTag({content:':where(.settings input) {height:16px}'});
+      const fitsSwitch = () => page.locator('.settings input').evaluate(input => {
+        const thumb = getComputedStyle(input,'::before');
+        const track = getComputedStyle(input);
+        return input.offsetHeight === parseFloat(thumb.height) + parseFloat(track.paddingTop) + parseFloat(track.paddingBottom);
+      });
+      assert.ok(await fitsSwitch());
       await page.locator('.settings label').click();
+      assert.ok(await fitsSwitch());
       await page.locator('.metric button:last-child').click();
       const idle = [comparison.copyIdleFacet,comparison.copyIdleSnip].map(ms => ms + ' ms');
       assert.deepEqual(await page.locator('.reading strong').allTextContents(), idle);
+      await page.setViewportSize({width:1440,height:900});
+      assert.ok(await fitsSwitch());
     });
     await step('check FAQ accordion', async () => {
       await jump('faq');
@@ -1029,6 +1209,30 @@ function registerSharedEngineTests(engine, pool) {
     }));
     assert.ok(seen.gap < .1, 'gap ' + seen.gap);
     assert.deepEqual({...seen, gap:0}, {gap:0, blank:0, paused:false, name:'zones', labels:['Pause demonstration']});
+  });
+
+  test(engine.name() + ' abandons an HD upgrade that never gets metadata', async t => {
+    const {page} = await openPage(t, pool, {viewport:{width:1440,height:900}});
+    await page.addInitScript(() => {
+      const proto = HTMLMediaElement.prototype;
+      const src = Object.getOwnPropertyDescriptor(proto,'src');
+      Object.defineProperty(proto,'src',{...src, set(url) {
+        if (!this.classList.contains('next-size')) src.set.call(this,url);
+      }});
+    });
+    await page.goto(file('index.html') + '#features');
+    await page.waitForFunction(() => document.querySelector('video').currentTime > .1);
+    await page.locator('.expand').click();
+    await page.waitForFunction(() => document.querySelector('.next-size'));
+    const start = await page.evaluate(() => {
+      const now = performance.now.bind(performance);
+      performance.now = () => now() + 60000;
+      return document.querySelector('video').currentTime;
+    });
+    await page.waitForFunction(start => {
+      const v = document.querySelector('video');
+      return !document.querySelector('.next-size') && !v.paused && v.currentTime !== start && v.currentSrc.includes('zones-720.');
+    },start,{timeout:4000});
   });
 
   test(engine.name() + ' changes to the full demo on a slow player, and plays on alone if that never starts', async t => {
@@ -1294,7 +1498,7 @@ function registerSharedEngineTests(engine, pool) {
     }
   });
 
-  test(engine.name() + ' keeps the download section still as FAQ answers change', async t => {
+  test(engine.name() + ' keeps the download section steady on desktop and snug against the FAQ on phones', async t => {
     const {page} = await openPage(t, pool, {reducedMotion:'reduce'});
     await page.goto(file('index.html') + '#faq');
     await page.evaluate(() => document.fonts.ready);
@@ -1305,21 +1509,100 @@ function registerSharedEngineTests(engine, pool) {
         const questions = [...document.querySelectorAll('.questions summary')];
         const last = questions.at(-1);
         const top = () => document.querySelector('#get').getBoundingClientRect().top;
+        const faq = document.querySelector('#faq');
+        const compact = matchMedia('(max-width:900px)').matches;
+        const padding = parseFloat(getComputedStyle(faq).paddingTop);
+        const spare = () => compact ? Math.abs(top() - last.parentElement.getBoundingClientRect().bottom - padding) : 0;
         await paint();
         last.scrollIntoView({block:'center', behavior:'instant'});
         await paint();
         const start = top(), offset = scrollY;
-        let movement = 0;
+        let movement = spare();
         for (const question of [last, ...questions, last]) {
           question.click();
           await paint();
-          // Check both the document position and the visible edge after scroll anchoring.
-          movement = Math.max(movement, Math.abs(top() - start), Math.abs(top() + scrollY - start - offset));
+          // On phones only the open paragraph should move the download section.
+          const answer = compact && faq.querySelector('details[open] p');
+          const expected = start + (answer ? answer.getBoundingClientRect().height : 0);
+          movement = Math.max(movement, spare(), Math.abs(top() - expected), Math.abs(top() + scrollY - expected - offset));
         }
         return movement;
       });
       assert.ok(gap <= 1, 'download section moved ' + gap + 'px at ' + width + 'px');
     }
+  });
+
+  test(engine.name() + ' animates FAQ answers in both directions on phones', async t => {
+    const {page} = await openPage(t, pool, {viewport:{width:402,height:674},hasTouch:true});
+    await page.goto(file('index.html') + '#faq');
+    await page.evaluate(() => document.fonts.ready);
+    const heights = await page.evaluate(async () => {
+      const item = document.querySelector('details:last-of-type');
+      const summary = item.querySelector('summary');
+      const height = () => item.getBoundingClientRect().height;
+      summary.scrollIntoView({block:'center',behavior:'instant'});
+      const closed = height(), samples = [];
+      for (const open of [true,false]) {
+        item.open = open;
+        // getAnimations() can report only the plus sign, which finishes first.
+        const start = await new Promise(requestAnimationFrame);
+        const frames = [];
+        do {
+          frames.push(height());
+        } while (await new Promise(requestAnimationFrame) - start < 500);
+        frames.push(height());
+        samples.push(frames);
+      }
+      return {closed,opening:samples[0],closing:samples[1]};
+    });
+    const {closed,opening,closing} = heights;
+    const open = opening.at(-1);
+    const between = h => closed < h && h < open;
+    assert.ok(opening.some(between) && closing.some(between), 'FAQ heights ' + JSON.stringify(heights));
+    assert.equal(closing.at(-1),closed);
+  });
+
+  test(engine.name() + ' skips links in a closing FAQ answer', async t => {
+    const {page} = await openPage(t, pool, {viewport:{width:402,height:674}});
+    await page.goto(file('index.html') + '#faq');
+    const focusable = await page.evaluate(async () => {
+      const item = document.querySelector('details:last-of-type');
+      const link = item.querySelector('a');
+      const summary = item.querySelector('summary');
+      const results = [];
+      for (const open of [true,false,true]) {
+        summary.focus({preventScroll:true});
+        item.open = open;
+        await new Promise(requestAnimationFrame);
+        link.focus({preventScroll:true});
+        results.push(document.activeElement === link);
+      }
+      return results;
+    });
+    assert.deepEqual(focusable,[true,false,true]);
+    const question = page.locator('details').nth(7);
+    await question.evaluate(el => el.open = true);
+    await page.waitForFunction(() => document.querySelectorAll('details')[7].offsetHeight > 90);
+    await question.evaluate(el => el.open = false);
+    await page.waitForFunction(() => !document.querySelectorAll('details')[7].querySelector('p').inert);
+    if (engine === chromium || engine === webkit) {
+      assert.ok(await page.evaluate(() => window.find('pins and unsaved edits',false,false,true)));
+    }
+  });
+
+  test(engine.name() + ' releases the closed answer when hover changes during the fold', async t => {
+    const {page} = await openPage(t, pool, {viewport:{width:1440,height:900}});
+    await page.goto(file('index.html') + '#faq');
+    const question = page.locator('details').nth(7);
+    const summary = question.locator('summary');
+    await summary.evaluate(el => el.scrollIntoView({block:'center',behavior:'instant'}));
+    await summary.click();
+    await page.waitForTimeout(420);
+    await summary.click();
+    await page.waitForTimeout(200);
+    await page.mouse.move(10,300);
+    await page.waitForFunction(() => !document.querySelectorAll('details')[7].querySelector('p').inert,null,{timeout:2000});
+    assert.equal(await question.evaluate(el => el.open),false);
   });
 
   test(engine.name() + ' keeps Shift+Tab focus clear of the fixed header with reduced motion', async t => {
@@ -1435,7 +1718,7 @@ describe('site', {concurrency: false}, () => {
           const updated = readme.replace(/(→ capture screen visible\*\* \(warm, [0-9]+ presses\) \| \*\*)[\d.]+ ms/, (_, prefix) => prefix + ms + ' ms');
           const result = render(updated, release('1.2.3'));
           assert.ok(result['index.html'].includes('<strong>' + ms + ' ms</strong> with Facet'));
-          assert.ok(result['how-we-tested.html'].includes('Warm</span></th><td>' + ms + ' ms</td>'));
+          assert.ok(result['how-we-tested.html'].includes('Capture <span>Back-to-back</span></th><td>' + ms + ' ms</td>'));
           const [opening] = JSON.parse(benchmarkData(updated).timings);
           assert.equal(opening.values[0][0], ms);
           assert.ok(opening.limit >= ms);
@@ -1649,8 +1932,8 @@ describe('site', {concurrency: false}, () => {
         }
       });
 
-      test('phone links share one row and keep their positions through the last step', async t => {
-        const {page} = await openPage(t, pool, {viewport:{width:320,height:568},isMobile:true,hasTouch:true});
+      test('narrow desktop links share one row and keep their positions through the last step', async t => {
+        const {page} = await openPage(t, pool, {viewport:{width:320,height:568}});
         await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
         await page.goto(file('index.html'));
         await page.evaluate(() => document.fonts.ready);
@@ -1675,16 +1958,16 @@ describe('site', {concurrency: false}, () => {
         const start = await row();
         assert.equal(await next.innerText(),'Next');
         assert.equal(await next.getAttribute('aria-description'),'Shortcut');
-        await links.nth(4).tap();
+        await links.nth(4).click();
         await page.waitForSelector('.steps [href="#select"][aria-current]');
         assert.equal(await next.getAttribute('aria-description'),'Clipboard');
         assert.deepEqual(await row(),start);
-        await next.tap();
+        await next.click();
         await page.waitForSelector('.steps [href="#copied"][aria-current]');
         assert.equal(await next.innerText(),'Features');
         assert.equal(await next.getAttribute('aria-description'),null);
         assert.deepEqual(await row(),start);
-        await next.tap();
+        await next.click();
         await page.waitForURL(/#features$/);
       });
 
@@ -1854,7 +2137,7 @@ describe('site', {concurrency: false}, () => {
       });
 
       test('a toolbar resize neither clears the drawing nor skips the camera movement', async t => {
-        const {page} = await openPage(t, pool, {viewport:{width:402,height:680},isMobile:true,hasTouch:true});
+        const {page} = await openPage(t, pool, {viewport:{width:402,height:680}});
         await page.goto(file('index.html'));
         await page.evaluate(() => document.fonts.ready);
         if (await hasWebGL2(page))
@@ -2102,14 +2385,17 @@ describe('site', {concurrency: false}, () => {
         await page.goto(file('index.html'));
         await page.evaluate(() => document.fonts.ready);
         const tabs = page.locator('.choices');
-        const before = await tabs.boundingBox();
+        // The translated entrance animation can round the two screen edges
+        // differently in WebKit. Compare the exact layout height before transforms.
+        const height = () => tabs.evaluate(el => parseFloat(getComputedStyle(el).height));
+        const before = await height();
         await page.setViewportSize({width:320,height:844});
-        const resized = await tabs.boundingBox();
+        const resized = await height();
         // The text recognition description gains a third line at this width.
-        assert.ok(resized.height > before.height);
+        assert.ok(resized > before);
         assert.ok(await tabs.evaluate(row => [...row.querySelectorAll('p')].every(p => p.scrollHeight <= p.clientHeight)));
         await tabs.locator('[data-demo=extractor]').tap();
-        assert.equal((await tabs.boundingBox()).height,resized.height);
+        assert.equal(await height(),resized);
       });
 
       registerSharedEngineTests(webkit, pool);

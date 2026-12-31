@@ -17,16 +17,10 @@
   const pullExtra = .25;
   const zoomStart = .916, zoomEnd = 1.285;
   const liftStart = 1.326, liftEnd = 1.623;
-  const duration = 1.68;
+  const {duration,deskStop,scrollLength,scrollAt,sceneAt} = storyTiming;
   // The next wheel notch after the clipboard should move the page immediately.
-  const stops = [0, .29, .41, .905, 1.305, duration];
+  const stops = [0, .29, .41, deskStop, 1.305, duration];
   const boundaries = [0, .177, .349, .678, 1.055, 1.46];
-  // Stretch the two moves after the desk, keeping the previous stops in place.
-  const deskStop = stops[3], stretch = 1.23;
-  const scrollAt = t => t <= deskStop ? t : deskStop + (t-deskStop)*stretch;
-  const sceneAt = s => s <= deskStop ? s : deskStop + (s-deskStop)/stretch;
-  const scrollLength = scrollAt(duration);
-  story.style.setProperty('--duration',scrollLength);
   const clamp = x => Math.max(0, Math.min(1, x));
   function ease(t, a, b) {
     const x = clamp((t - a) / (b - a));
@@ -735,7 +729,7 @@
     glide = null;
   }
   function wheel(event) {
-    if (reduced.matches || event.defaultPrevented || !event.cancelable ||
+    if (phone.matches || !positions || reduced.matches || event.defaultPrevented || !event.cancelable ||
         event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ||
         header.classList.contains('open')) return;
 
@@ -780,6 +774,7 @@
   function tick(now) {
     if (glide) advance(now);
     frame = 0;
+    if (phone.matches) return;
     // Exact critically damped spring, in seconds, so fast reversals preserve velocity.
     const dt = Math.min(.09,Math.max(0,(now-lastTime)/1000));
     lastTime = now;
@@ -821,26 +816,23 @@
       frame = requestAnimationFrame(tick);
     }
   }
-  function followStage(amount) {
+  function fadeStage(amount) {
     if (exit === amount) return;
     exit = amount;
-    rail.style.setProperty('--rail-shift',-amount);
     view.style.opacity = 1-ease(amount,.16,.56);
     const opacity = 1-ease(amount,.32,.76);
     rail.style.setProperty('--rail-opacity',opacity);
     rail.classList.toggle('faded',opacity === 0);
   }
   function scroll() {
+    if (phone.matches || !positions) return;
     // How far the reader is through the intro, to find the same spot in a new layout.
     // Past the last stop, the stage scrolls away over the rest of its height.
     // Rounding must not add up when the window is dragged through many sizes.
     const along = ((positions.find(y => Math.abs(y-scrollY) <= 1) ?? scrollY)-start)/distance;
     const pastLast = clamp((scrollY-start-distance)/stageHeight);
     if (!reduced.matches) place = scrollY >= end ? 0 : along <= 1 ? along : 1+pastLast;
-    // On short screens the stage can scroll up a little before it sticks.
-    // After the last stop, the links leave with the picture.
-    const before = Math.min(0,Math.max(0,scrollY)-start)/stageHeight;
-    followStage(mobile.matches && !reduced.matches ? before + pastLast : 0);
+    fadeStage(mobile.matches && !reduced.matches ? pastLast : 0);
     const value = reduced.matches ? 0 : sceneAt(clamp((scrollY-start)/distance)*scrollLength)/duration;
     const past = scrollY >= end;
     if(value===target && past===offscreen) return;
@@ -854,6 +846,7 @@
   }
   const stickyOffset = () => Math.max(0,-parseFloat(getComputedStyle(stage).top)||0);
   function measure() {
+    if (phone.matches) return;
     offset=stickyOffset();
     const before=[start,distance].join();
     measureRaises();
@@ -863,6 +856,9 @@
     stageWidth=stage.offsetWidth;
     stageHeight=stage.offsetHeight;
     distance=Math.max(1,story.offsetHeight-stageHeight);
+    // On very short screens the stage itself scrolls before it sticks.
+    rail.classList.toggle('pinned',offset === 0);
+    rail.style.setProperty('--last-stop',start + distance + 'px');
     positions = stops.map(t => start + distance*(scrollAt(t)/scrollLength));
     for(const [i,mark] of [...story.querySelectorAll('.mark')].entries())
       mark.style.top=(positions[i+1]-start+offset)+'px';
@@ -895,7 +891,7 @@
     });
   }
   async function load() {
-    if (scene || pending || reduced.matches) return;
+    if (phone.matches || scene || pending || reduced.matches) return;
     pending=true;
     lost=false;
     let gl;
@@ -908,7 +904,7 @@
         window.FacetThree || script('media/three.js'),
         window.facetHardware || script('media/hardware.js')
       ]);
-      if (gl.isContextLost() || reduced.matches) return;
+      if (phone.matches || gl.isContextLost() || reduced.matches) return;
       const built=await createScene(gl);
       // The context can go while the scene is built. The stills stay then.
       if (lost) return built.dispose();
@@ -958,6 +954,19 @@
         story.offsetHeight !== stageHeight + distance || stickyOffset() !== offset) return measure();
     resizePending=true;
     schedule();
+  });
+  phone.addEventListener('change',() => {
+    cancelGlide();
+    jump = null;
+    place = 0;
+    if (phone.matches) {
+      captions[0].inert = false;
+      active = -1;
+      progress = target = velocity = 0;
+    } else {
+      measure();
+      load();
+    }
   });
   const sizes = new ResizeObserver(measure);
   for (const el of [story, stage, view, canvas, rail, ...captions]) sizes.observe(el);

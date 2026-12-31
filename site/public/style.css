@@ -235,18 +235,26 @@ html:not(.motion) .rail {display:none}
   .stage .links {margin-top:20px;gap:18px}
   .stage .primary {font-size:clamp(14px,2.4vw,16px);padding:12px 16px}
   .stage .source {font-size:clamp(14px,2.4vw,16px);min-height:44px;margin-block:0}
-  /* The browser moves fixed controls with its bars, even when dvh is stale.
-     Only the stage moving on or off screen offsets them from that edge. */
+  /* Travel with the sticky stage even between scroll events. */
   .rail {
-    position:fixed;bottom:var(--rail-gap);opacity:var(--rail-opacity,1);
-    translate:0 calc(var(--rail-shift,0) * var(--stage-height))
+    bottom:var(--rail-gap);opacity:var(--rail-opacity,1);
+    translate:0 calc(100dvh - 100lvh)
   }
-  .rail.faded {position:absolute;translate:none;pointer-events:none}
-  /* Let the browser scroll offscreen keyboard targets into view, including
-     on phones shorter than the minimum height of the stage. */
-  .rail:has(:focus-visible) {
-    position:absolute;translate:0 calc(100dvh - 100lvh);opacity:1;pointer-events:auto
+  /* Fixed controls track the browser bars even while dvh is stale. After
+     the last stop let the browser scroll them away with the picture. */
+  @supports (animation-timeline:scroll(root)) and (animation-range:1px 2px) {
+    @keyframes leave-stage {
+      from {translate:0 0}
+      to {translate:0 calc(-1 * var(--stage-height))}
+    }
+    .rail.pinned:not(:has(:focus-visible)) {
+      position:fixed;translate:none;animation:leave-stage linear both;
+      animation-timeline:scroll(root);
+      animation-range:var(--last-stop) calc(var(--last-stop) + var(--stage-height))
+    }
   }
+  .rail.faded {pointer-events:none}
+  .rail:has(:focus-visible) {opacity:1;pointer-events:auto}
   .next {gap:6px}
 }
 @media (width <= 600px) {
@@ -484,7 +492,7 @@ dialog video {box-shadow:none;background:transparent}
 .metric button {border-radius:40px;padding:.56em 1.38em;width:8.1em;transition:color .18s ease}
 .metric [aria-pressed=true] {color:var(--bg)}
 .settings label {gap:10px;cursor:pointer;min-height:44px}
-.settings input {appearance:none;margin:0;border-radius:22px;border:0;padding:3px;width:40px;cursor:pointer;background:color-mix(in srgb,var(--ink) 44%,var(--bg));transition:background .18s ease}
+.settings input {appearance:none;margin:0;border-radius:22px;border:0;padding:3px;width:40px;height:23px;cursor:pointer;background:color-mix(in srgb,var(--ink) 44%,var(--bg));transition:background .18s ease}
 .settings input:checked {background:var(--blue)}
 .settings input:before {content:"";display:block;border-radius:50%;width:17px;height:17px;background:var(--paper);box-shadow:0 1px 3px #0002;transition:transform .22s var(--ease)}
 .settings input:checked:before {transform:translateX(17px)}
@@ -509,10 +517,13 @@ dialog video {box-shadow:none;background:transparent}
   .track {background:Canvas;outline:1px solid GrayText}
 }
 .note {display:block;margin-top:28px;max-width:48em}
-#faq {overflow-anchor:none;padding-block-end:max(24px,calc(var(--block-space) - var(--answer,0px)))}
+#faq {overflow-anchor:none}
 .answers {max-width:960px}
 .answers h2 {margin-bottom:clamp(32px,3.8vw,64px);font-size:clamp(40px,3.8vw,64px)}
-.questions {position:relative;min-block-size:calc(var(--rows,0px) + var(--answer,0px))}
+@media (width > 900px) {
+  #faq {padding-block-end:max(24px,calc(var(--block-space) - var(--answer,0px)))}
+  .questions {position:relative;min-block-size:calc(var(--rows,0px) + var(--answer,0px))}
+}
 .questions details:last-of-type {border-bottom:1px solid var(--line)}
 .answer-measure {position:absolute;inset:0 0 auto;visibility:hidden;display:grid;grid-template-columns:100%}
 .answer-measure p {grid-area:1/1}
@@ -531,10 +542,18 @@ details[open] summary::before,details[open] summary::after {color:var(--blue)}
 }
 .questions p {max-width:41em;padding:0 3% 1.65em 0;font-size:clamp(16px,1.15vw,20px)}
 details a {text-decoration:underline;text-underline-offset:.2em;color:var(--ink)}
-@supports (interpolate-size:allow-keywords) {
-  details {interpolate-size:allow-keywords}
-  details::details-content {height:0;opacity:0;overflow:clip;transition:height .38s var(--ease),opacity .28s,content-visibility .38s allow-discrete}
-  details[open]::details-content {height:auto;opacity:1}
+@supports selector(::details-content) {
+  /* WebKit hides the answer immediately on close. Keep it laid out until
+     the grid row folds away. */
+  details::details-content {
+    display:grid;grid-template-rows:0fr;opacity:0;
+    transition:grid-template-rows .32s var(--ease),opacity .2s
+  }
+  details:has(p[inert])::details-content {content-visibility:visible}
+  details[open]::details-content {grid-template-rows:1fr;opacity:1}
+  .questions details p {min-height:0;padding-bottom:0}
+  .questions details[open] p,.questions p[inert] {overflow:hidden}
+  .questions details p::after {content:"";display:block;height:1.65em}
 }
 .download {align-items:center;grid-template-columns:48fr 44fr}
 #get h2 {font-size:clamp(52px,5.3vw,94px)}
@@ -548,6 +567,8 @@ details a {text-decoration:underline;text-underline-offset:.2em;color:var(--ink)
 }
 @media (max-width:900px) {
   .version {margin-top:10px;font-size:12px}
+  /* Do not anchor the viewport to the content the answer pushes down. */
+  #get,main:has(#get) + footer {overflow-anchor:none}
   a.version {margin-top:7px}
   .block,#features {--block-space:clamp(44px,9vw,68px);padding-block:var(--block-space)}
   .block h2,#features-title,#get h2 {font-size:clamp(29px,8vw,46px);line-height:1.12;letter-spacing:-.034em}
@@ -590,6 +611,7 @@ details a {text-decoration:underline;text-underline-offset:.2em;color:var(--ink)
   .settings {font-size:13px;gap:6px}
   .metric button {padding:.6em .5em;width:clamp(5.8em,23vw,6.6em)}
   .settings label {gap:6px}
+  @media (max-width:390px) {.settings label span span {display:none}}
   .reading {gap:6px;font-size:16px}
   .reading small {font-size:11px}
   .reading strong {font-size:23px}
@@ -617,7 +639,8 @@ footer .brand {margin-right:1.3vw;font-size:22px}
 #speed .source svg {transform:rotate(-90deg);width:1.05em}
 #speed .intro h2 {max-width:9em}
 .intro strong {color:var(--ink);font-weight:680;white-space:nowrap}
-#speed .intro p {max-width:22em;min-height:4.56em}
+#speed .intro p {display:grid;max-width:22em;min-height:4.56em}
+#speed .intro p > span {grid-area:1/1}
 .visual.still-map img {
   height:100%;width:100%;object-fit:contain;mask-image:none;mix-blend-mode:normal
 }
@@ -829,10 +852,42 @@ footer .brand {margin-right:1.3vw;font-size:22px}
   .choices p {padding:0}
   .choices p:after {display:none}
 }
-@media (prefers-reduced-motion:reduce) {
-  :root {scroll-behavior:auto}
+/* Phones go directly from the introduction to the demos. */
+@media (pointer:coarse) and ((max-width:600px) or (max-height:500px)) {
+  .motion .story,.story {height:auto}
+  .stage {position:static;display:block;height:auto;padding:calc(var(--header) + 30px) 0 32px}
+  .stage .visual,.stage .rail,.stage article:not(:first-of-type),.story .mark {display:none}
+  .stage article:first-of-type {
+    display:grid;position:static;transform:none;width:min(var(--content),520px);margin-inline:auto;transition:none
+  }
+  .stage h1 {font-size:min(11.15vw,64px);font-weight:730;letter-spacing:-.047em;line-height:1.04}
+  .stage p {width:100%;max-width:none;margin-top:16px;font-size:clamp(15px,3.95vw,18px);line-height:1.48}
+  .stage .links {margin-top:20px;gap:clamp(16px,5vw,24px)}
+  .stage .primary,.stage .source {font-size:clamp(14px,3.65vw,16px);min-height:46px}
+  .stage .primary {padding:12px 17px}
+  .stage .version[href="#get"] {display:inline-block;justify-self:start;margin-top:6px}
+  #features {padding-top:32px}
+  @media (min-width:550px) and (orientation:landscape) {
+    .stage {padding-block:calc(var(--header) + 20px) 24px}
+    .stage article:first-of-type {
+      width:var(--content);grid-template-columns:46% 1fr;column-gap:5%;align-items:center
+    }
+    #features-title {font-size:min(4.5vw,32px)}
+    .stage h1 {grid-row:1/4;font-size:min(4.95vw,54px)}
+    .stage p {margin-top:0;font-size:clamp(14px,2.1vw,15px)}
+    .stage .links {margin-top:12px;gap:14px}
+    .stage .primary,.stage .source {font-size:clamp(13px,2.1vw,14px)}
+    .stage .primary {padding-inline:13px}
+  }
+}
+.story-failed nav a:first-child span:first-child {display:none}
+.story-failed nav a:first-child span + span {display:inline}
+@media (prefers-reduced-motion:reduce), (pointer:coarse) and ((max-width:600px) or (max-height:500px)) {
   nav a:first-child span:first-child {display:none}
   nav a:first-child span + span {display:inline}
+}
+@media (prefers-reduced-motion:reduce) {
+  :root {scroll-behavior:auto}
   details::details-content {transition:none}
   *,*::before,*::after {animation:none!important;transition:none!important}
   .choices button:hover svg {scale:none}

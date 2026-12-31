@@ -94,13 +94,14 @@
       <caption>Time in milliseconds</caption>
       <thead><tr><th scope="col">Measurement</th><th scope="col">Facet</th><th scope="col">Snipping Tool</th></tr></thead>
       <tbody>
-        <tr><th scope="row">Capture <span>Warm</span></th><td>{{warmFacet}} ms</td><td>{{warmSnip}} ms</td></tr>
-        <tr><th scope="row">Capture <span>After 15 s idle</span></th><td>{{idleFacet}} ms</td><td>{{idleSnip}} ms</td></tr>
-        <tr><th scope="row">Clipboard <span>Warm</span></th><td>{{copyFacet}} ms</td><td>{{copySnip}} ms</td></tr>
-        <tr><th scope="row">Clipboard <span>After 15 s idle</span></th><td>{{copyIdleFacet}} ms</td><td>{{copyIdleSnip}} ms</td></tr>
+        <tr><th scope="row">Capture <span>Back-to-back</span></th><td>{{warmFacet}} ms</td><td>{{warmSnip}} ms</td></tr>
+        <tr><th scope="row">Capture <span>After a 15 s pause</span></th><td>{{idleFacet}} ms</td><td>{{idleSnip}} ms</td></tr>
+        <tr><th scope="row">Clipboard <span>Back-to-back</span></th><td>{{copyFacet}} ms</td><td>{{copySnip}} ms</td></tr>
+        <tr><th scope="row">Clipboard <span>After a 15 s pause</span></th><td>{{copyIdleFacet}} ms</td><td>{{copyIdleSnip}} ms</td></tr>
       </tbody>
     </table>
-    <p>We also looked at the slower captures. Across warm runs, 95% of capture screens appeared within {{p95Facet}} ms in Facet and {{p95Snip}} ms in Snipping Tool. After a 15-second pause, those figures were {{p95IdleFacet}} ms and {{p95IdleSnip}} ms.</p>
+    <p>We timed Facet on a virtual display and Snipping Tool on a physical monitor. These results don’t isolate the effect of that difference.</p>
+    <p>In back-to-back captures, 95% of capture screens appeared within {{p95Facet}} ms in Facet and {{p95Snip}} ms in Snipping Tool. After a 15-second pause, those figures were {{p95IdleFacet}} ms and {{p95IdleSnip}} ms.</p>
   </section>
   <section aria-labelledby="timers-title">
     <h2 id="timers-title">What the timers include</h2>
@@ -119,7 +120,7 @@
     </dl>
     <p>Both apps ran at normal priority with all cores available. The PC was otherwise idle. Facet used its defaults. Snipping Tool used Rectangle mode with Quick markup off and automatic copying on.</p>
     <h3>Warm and idle runs</h3>
-    <p>Warm runs repeated the shortcut in succession. Idle runs left 15 seconds between presses. We pooled {{warmRuns}} warm runs and {{idleRuns}} idle runs for Facet. Snipping Tool completed {{snipWarmRuns}} warm and {{snipIdleRuns}} idle runs. Both tools captured on every press.</p>
+    <p>We repeated the shortcut back-to-back for warm runs and left 15 seconds between presses for idle runs. We pooled {{warmRuns}} warm runs and {{idleRuns}} idle runs for Facet. Snipping Tool completed {{snipWarmRuns}} warm and {{snipIdleRuns}} idle runs. Both tools captured on every press.</p>
     <p>Hardware, display settings and background activity can all affect these times. To inspect the test, look for <code>cargo xtask bench</code> in the <a href="https://github.com/candygoogy/facet/tree/v{{tested}}">source for the tested release</a>.</p>
   </section>
   <a class="source" href="index.html#speed"><svg aria-hidden="true"><use href="#down"/></svg>Back to the comparison</a>

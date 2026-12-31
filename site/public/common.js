@@ -2,6 +2,7 @@ const one = selector => document.querySelector(selector);
 const all = selector => [...document.querySelectorAll(selector)];
 const root = document.documentElement;
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+const phone = matchMedia('(pointer:coarse) and ((max-width:600px) or (max-height:500px))');
 const compact = matchMedia('(max-width: 900px)');
 const header = one('header');
 const menu = one('#menu');
@@ -81,14 +82,14 @@ addEventListener('pageshow', event => {
 });
 applyTheme(root.dataset.choice);
 
-if (one('.method')) {
-  const overview = one('nav a');
-  function setOverviewLink() {
-    overview.href = reduced.matches ? 'index.html#top' : 'index.html#capture';
-  }
-  reduced.addEventListener('change', setOverviewLink);
-  setOverviewLink();
+function setOverviewLink() {
+  const page = one('.method') ? 'index.html' : '';
+  const overview = phone.matches || reduced.matches || root.classList.contains('story-failed');
+  one('nav a').href = page + (overview ? '#top' : '#capture');
 }
+reduced.addEventListener('change', setOverviewLink);
+phone.addEventListener('change', setOverviewLink);
+setOverviewLink();
 
 const navigation = all('nav a');
 const nav = one('nav');
@@ -144,12 +145,31 @@ if (sections.length) {
   for (const link of navigation) labels.observe(link);
   // Measure only when layout changes, including FAQ and demo expansion.
   // Scroll events only compare numbers, even while the model is moving.
+  const intro = one('.stage');
+  // A navigation item can span both the player and the parcel slip.
+  // Cache local reading positions separately, without measuring on scroll.
+  const landmarks = all('main > section, #text, .questions details, footer');
+  let wasPhone = phone.matches, previousTops, lastY = scrollY;
+  addEventListener('scroll', () => { lastY = scrollY; }, {passive:true});
   function measureSections() {
     const threshold = Math.max(header.offsetHeight + 1, innerHeight * .35);
     sectionStarts = sections.map(section => section.getBoundingClientRect().top + scrollY - threshold);
     // On tall displays the download section can stop below the threshold.
     const bottom = root.scrollHeight - innerHeight;
     if (bottom > 0) sectionStarts[sections.length - 1] = Math.min(sectionStarts.at(-1), bottom - 1);
+    const shortIntro = getComputedStyle(intro).position === 'static';
+    const tops = landmarks.map(el => el.getBoundingClientRect().top + scrollY - header.offsetHeight);
+    // Keep the same line below the header across the change in intro height.
+    // Leave an explicit jump made in the new layout alone.
+    if (previousTops && wasPhone !== shortIntro && lastY > 0 &&
+        (Math.abs(scrollY-lastY) <= 1 || scrollY >= bottom-1)) {
+      const i = previousTops.findLastIndex(top => top <= lastY + 1);
+      const top = i > 0 ? tops[i] + lastY - previousTops[i] : 0;
+      scrollTo({top:Math.round(top),behavior:'instant'});
+    }
+    previousTops = tops;
+    lastY = scrollY;
+    wasPhone = shortIntro;
     updateHeader();
   }
   const layout = new ResizeObserver(measureSections);

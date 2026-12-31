@@ -48,7 +48,7 @@
   </script>
   <link rel="apple-touch-icon" href="media/facet.png">
   <link rel="icon" href="media/facet.ico">
-  <link rel="preload" as="image" href="media/shortcut.webp" imagesrcset="media/shortcut-1200.webp 1200w, media/shortcut.webp 1612w" imagesizes="(min-width: 480px) and (max-width: 900px) and (min-aspect-ratio: 5/4) 52vw, (max-width: 900px) min(100vw, 760px), min(53vw, 1011px)" fetchpriority="high">
+  <link rel="preload" as="image" media="not all and (pointer:coarse) and ((max-width:600px) or (max-height:500px))" href="media/shortcut.webp" imagesrcset="media/shortcut-1200.webp 1200w, media/shortcut.webp 1612w" imagesizes="(min-width: 480px) and (max-width: 900px) and (min-aspect-ratio: 5/4) 52vw, (max-width: 900px) min(100vw, 760px), min(53vw, 1011px)" fetchpriority="high">
   <script>
     (() => {
       const root = document.documentElement;
@@ -63,7 +63,7 @@
   <script defer src="common.js"></script>
   <script type="application/json" id="timing-data">{{timings}}</script>
   <script defer src="site.js"></script>
-  <script defer src="motion.js"></script>
+  <link rel="preload" as="script" id="story-script" href="motion.js" media="not all and (pointer:coarse) and ((max-width:600px) or (max-height:500px))">
 </head>
 <body>
 <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -80,7 +80,7 @@
   <symbol id="alder" viewBox="0 0 24 24"><path d="M5 19h14M12 19V9m0 0-5-5m5 5 5-5"/><circle cx="12" cy="9" r="2" fill="currentColor" stroke="none"/></symbol>
   <symbol id="inspect" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M7.5 12h9M12 7.5v9"/></symbol>
 </svg>
-<a class="skip" href="#features">Skip animation</a>
+<a class="skip" href="#features">Skip to features</a>
 <header>
   <button class="dismiss" type="button" aria-label="Dismiss navigation" tabindex="-1"></button>
   <div class="wrap bar">
@@ -106,7 +106,10 @@
 <section class="story" aria-label="How Facet works">
     <div class="stage">
       <div class="visual" aria-hidden="true">
-        <div class="still"><img src="media/shortcut.webp" srcset="media/shortcut-1200.webp 1200w, media/shortcut.webp 1612w" sizes="(min-width: 480px) and (max-width: 900px) and (min-aspect-ratio: 5/4) 52vw, (max-width: 900px) min(100vw, 760px), min(53vw, 1011px)" data-pose="shortcut" alt="" width="1612" height="1144" fetchpriority="high"></div>
+        <picture class="still">
+          <source media="(pointer:coarse) and ((max-width:600px) or (max-height:500px))" srcset="data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=">
+          <img src="media/shortcut.webp" srcset="media/shortcut-1200.webp 1200w, media/shortcut.webp 1612w" sizes="(min-width: 480px) and (max-width: 900px) and (min-aspect-ratio: 5/4) 52vw, (max-width: 900px) min(100vw, 760px), min(53vw, 1011px)" data-pose="shortcut" alt="" width="1612" height="1144" fetchpriority="high">
+        </picture>
         <canvas></canvas>
         <span class="receipt">
           <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="7.5"/><path d="m5 8 2 2 4-4"/></svg>
@@ -253,7 +256,7 @@ Pickup code: 739 418 (Bay C3)</output>
     <div class="wrap split">
       <div class="intro">
         <h2 id="speed-title">How fast is Facet?</h2>
-        <p>In warm runs, the capture screen appeared in <strong>{{warmFacet}} ms</strong> with Facet and <strong>{{warmSnip}} ms</strong> with Snipping Tool.</p>
+        <p><span>In back-to-back captures, the capture screen appeared in <strong>{{warmFacet}} ms</strong> with Facet and <strong>{{warmSnip}} ms</strong> with Snipping Tool.</span></p>
         <a class="source" href="how-we-tested.html">How we tested <svg aria-hidden="true"><use href="#down"/></svg></a>
       </div>
       <div class="benchmark">
@@ -262,7 +265,7 @@ Pickup code: 739 418 (Bay C3)</output>
             <button type="button" aria-pressed="true">Capture</button>
             <button type="button" aria-pressed="false">Clipboard</button>
           </div>
-          <label><input type="checkbox">15 s idle</label>
+          <label><input type="checkbox"><span><span>After a </span>15 s pause</span></label>
         </div>
         <div class="results" aria-live="polite" aria-atomic="true">
           <p>Shortcut to first dimmed frame</p>
