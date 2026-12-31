@@ -121,6 +121,11 @@ var I: Integer;
 begin
 @REMOVAL@
 end;
+procedure LetGo();
+begin
+  if Followed then CloseHandle(FolderHandle);
+  Followed := False; FolderHandle := 0;
+end;
 { R<stop> recovers, S<stop> runs Setup, X uninstalls. F<file> fails an extraction. I<line> chooses the folder
   for the copy registered in that line of folders.txt, or in the case's own folder. The rest makes markers. }
 procedure Act(const Kind, Arg: String);
@@ -145,6 +150,17 @@ begin
         if not RenameFile(Folder, Lowercase(Folder)) then RaiseException('rename');
       end;
     'D': if not CopyFile(Temporary + 'facet.dat', Root + 'unins000.dat', True) then RaiseException('log');
+    { Other lengths need another folder. Moves the case there. }
+    'N': begin
+        Root := Root + StringOfChar('x', StrToInt(Arg) - Length(Root)) + '\';
+        CreateDir(Root);
+      end;
+    'M': begin
+        Folder := RemoveBackslashUnlessRoot(Root);
+        if not RenameFile(Folder, Folder + '-moved') then Message := 'held'
+        else if RenameFile(Folder + '-moved', Folder) then Message := 'free';
+        Lines.Add('M|0|ok|' + Message + '|');
+      end;
     'I': begin
         PreviousDir := Root;
         if Arg <> '' then
@@ -154,7 +170,7 @@ begin
         end;
         { As InitializeSetup does. }
         PreviousDir := RemoveBackslashUnlessRoot(PreviousDir);
-        Followed := False;
+        LetGo();
         Folder := InstallDir('');
         if Followed and (Folder = PreviousDir) then Message := 'followed'
         else if not Followed and (Folder = Temporary + 'usual') then Message := 'usual';
@@ -195,6 +211,7 @@ begin
   begin
     Root := Base + IntToStr(I) + '\'; CreateDir(Base + IntToStr(I));
     FailAt := -1; StopAt := -1; Dead := False;
+    LetGo();
     RecoverPayload();
     Lines.Add('case');
     Rest := Cases[I] + ' ';
@@ -247,9 +264,9 @@ def program():
     return built
 
 
-def uninstall_log(app=b"{B442F59C-7CA6-4B9E-86FF-1ABAFE01D65C}", flags=0x2020, records=b"undo record / " * 80):
+def uninstall_log(app=b"{B442F59C-7CA6-4B9E-86FF-1ABAFE01D65C}", flags=0x2020, records=b"undo record / " * 80, end=None):
     data = struct.pack("<64s128s128sIIII108s", b"Inno Setup Uninstall Log (b) 64-bit", app, b"Facet", 1054, 1,
-                       448 + len(records), flags, bytes(range(108)))
+                       448 + len(records) if end is None else end, flags, bytes(range(108)))
     return data + struct.pack("<I", zlib.crc32(data)) + records
 
 
@@ -423,7 +440,6 @@ class MarkerTests(unittest.TestCase):
         cases = {
             "nine files": installed,
             "six files": six,
-            "stopped": self.STOPPED,
             "with {app} braces": installed,
             "\u622a\u56fe \u5de5\u5177": installed,
             "administrator": {**installed, "unins000.dat": uninstall_log(flags=0x2061)},
@@ -432,6 +448,8 @@ class MarkerTests(unittest.TestCase):
             # Inno ignores what an interrupted Setup wrote behind the last complete record.
             "longer log": {**self.WHOLE, "unins000.dat": log + b"half a record"},
             "own files too": {**installed, "report.txt": b"my report"},
+            "stopped before the first move": {**installed, STAGE + "/facet.exe.new": True, STAGE + "/text-find.onnx.absent": None},
+            "stopped while cleaning up": {**installed, STAGE + "/LICENSE-APACHE.old": b"text"},
         }
         folders = [self.place(name, files) for name, files in cases.items()]
         folders += [f"{folders[0]}\\", str(folders[0]).upper()]
@@ -475,11 +493,16 @@ class MarkerTests(unittest.TestCase):
             "folders as programs": {**logged, "facet.exe": None, "facet-ui.exe": None, "facet-video.exe": None},
             "folder as log": {**whole, "unins000.dat": None},
             "Core missing": without(installed, "facet.exe"),
-            "stage without incoming files": {name: data for name, data in stopped.items() if not name.endswith(".new")},
-            "own licence beside a stopped update": {**stopped, "LICENSE-MIT": b"my licence"},
-            "stopped early and emptied": {**without(stopped, *(f"{STAGE}/{name}.old" for name in NAMES[2:])), "LICENSE-MIT": b"my licence"},
-            "other programs set aside": {**stopped, STAGE + "/facet.exe.old": False},
+            "Core and window missing": without(installed, "facet.exe", "facet-ui.exe"),
+            "stopped": stopped,
+            # Both licences were already in place. Then a project came back into the folder.
+            "own licence restored after a stop": {**without(stopped, f"{STAGE}/LICENSE-MIT.new", f"{STAGE}/LICENSE-APACHE.new"),
+                                                  **project, "LICENSE-APACHE": b"text"},
             "originals in a saved stage": {name.replace(STAGE, saved): data for name, data in stopped.items()},
+            "sign in log name": {**whole, "unins+01.dat": log},
+            "space in log name": {**whole, "unins 01.dat": log},
+            "hexadecimal log name": {**whole, "unins$01.dat": log},
+            "log that ends in its header": {**whole, "unins000.dat": uninstall_log(end=447)},
             "snip": installed,
             "usual target": installed,
         }
@@ -490,17 +513,11 @@ class MarkerTests(unittest.TestCase):
         target = self.place("link target", {"Facet/" + name: data for name, data in installed.items()})
         junction(str(target), str(self.base / "folders" / "linked parent"))
         folders["linked parent"] = self.base / "folders" / "linked parent" / "Facet"
-        outside = self.place("stage target", {name.split("/")[1]: data for name, data in stopped.items() if "/" in name})
-        folders["linked stage"] = self.place("linked stage", {"unins000.dat": log})
-        junction(str(outside), str(folders["linked stage"] / STAGE))
         # Making a symbolic link can need a right.
         with contextlib.suppress(OSError):
             link = self.base / "folders" / "symbolic link"
             os.symlink(folders["link"].resolve(), link, True)
             folders["symbolic link"] = link
-            stage = self.place("symbolic stage", {"unins000.dat": log})
-            os.symlink(outside, stage / STAGE, True)
-            folders["symbolic stage"] = stage
         folders["gone"] = self.base / "folders" / "gone"
         free = next(letter for letter in "QRSTUVWXYZ" if not os.path.exists(f"{letter}:\\"))
         folders["missing drive"] = f"{free}:\\Facet"
@@ -527,19 +544,40 @@ class MarkerTests(unittest.TestCase):
             for root in (large, junk):
                 os.truncate(root / "unins000.dat", 0)
 
-    def test_a_custom_folder_is_followed_from_every_stop_of_an_update(self):
+    def test_a_stopped_update_is_followed_only_with_every_program_in_place(self):
         for old in ("AA-A--AAA", "AAAAAAAAA"):
             steps = int(self.run_cases(f"D L{old} S")[0][0][0])
-            stops = [f"D L{old} S{stop} I R I S I" for stop in range(steps)]
-            # Every original is set aside, or half of the new files are live. Then the recovery stops as well.
-            for stop in (steps - 32, steps - 28, steps - 24) if "-" not in old else ():
-                again = int(self.run_cases(f"D L{old} S{stop} R")[0][1][0])
-                stops += [f"D L{old} S{stop} R{second} I R I S I" for second in range(again)]
-            for case, results in zip(stops, self.run_cases(*stops)):
-                with self.subTest(case):
-                    self.assertEqual([result[2] for result in results[-5::2]], ["followed"] * 3)
-                    self.assertIn(results[-4][2], (old, "BBBBBBBBB"))
-                    self.assertEqual(results[-2][1:3], ["ok", "BBBBBBBBB"])
+            results = self.run_cases(*(f"D L{old} S{stop} I S" for stop in range(steps + 1)))
+            choices = []
+            for stop, (stopped, choice, finished) in enumerate(results):
+                with self.subTest(old=old, stop=stop):
+                    live = stopped[2].split()[0]
+                    whole = "-" not in (live[0], live[1], live[3])
+                    self.assertEqual(choice[2], "followed" if whole else "usual")
+                    self.assertIn(live, (old, "BBBBBBBBB") if whole else (live,))
+                    if whole:
+                        self.assertEqual(finished[1:3], ["ok", "BBBBBBBBB"])
+                    choices.append((choice[2], live))
+            # Before the first move, in between, and during the clean-up.
+            self.assertLessEqual({("followed", old), ("usual", "---------"), ("followed", "BBBBBBBBB")}, set(choices))
+
+    def test_a_followed_folder_stays_and_is_proven_again_before_the_swap(self):
+        kept, replaced, free = self.run_cases("D LAAAAAAAAA I M S", "D LAAAAAAAAA I LZ------M- S", "D LZAAAAAAAA I M")
+        self.assertEqual([kept[0][2], kept[1][2], kept[2][2]], ["followed", "held", "BBBBBBBBB"])
+        self.assertEqual(replaced[0][2], "followed")
+        self.assertEqual(replaced[1][1:3], ["failed", "ZAAAAAAMA"])
+        self.assertIn("has changed", replaced[1][3])
+        self.assertEqual([free[0][2], free[1][2]], ["usual", "free"])
+
+    def test_a_folder_too_deep_for_the_swap_is_not_followed(self):
+        # A new folder can have 247 characters. A saved stage makes the longest one.
+        limit = 247 - len(f"\\{STAGE}.saved-99\\{max(NAMES, key=len)}.absent")
+        saved = "P0:AAAAAAAAA:---------"
+        for old in ("AA-A--AAA", "AAAAAAAAA", f"AA-A--A-A {saved}"):
+            with self.subTest(old):
+                deep, deeper = self.run_cases(f"N{limit} D L{old} I S", f"N{limit + 1} D L{old} I")
+                self.assertEqual([deep[0][2], deep[1][1:3]], ["followed", ["ok", "BBBBBBBBB"]])
+                self.assertEqual(deeper[0][2], "usual")
 
     def test_log_repair_changes_only_the_mark_and_restores_a_failed_write(self):
         def header(flags):

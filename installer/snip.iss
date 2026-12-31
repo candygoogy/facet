@@ -132,12 +132,14 @@ const
   SavedPrefix = StageFolder + '.saved-';
   RepairMessage = 'Setup could not restore Facet, so run Setup again before opening Facet.';
   CloseMessage = 'Close Facet and any open clips, then try again.';
+  ChangedMessage = 'The folder Facet was installed in has changed. Run Facet Setup again.';
 
 var
   DeleteSettings: Boolean;
   Relaunch, RestartOnFailure, ReopenWindow: Boolean;
-  { Setup chose the folder of the copy installed before (InstallDir). }
+  { Setup chose the folder of the copy installed before (InstallDir) and keeps it open. }
   Followed: Boolean;
+  FolderHandle: THandle;
   { The folder of the copy installed before this Setup ran, from its uninstall entry, without
     a trailing backslash; empty when there is none. }
   PreviousDir: String;
@@ -371,6 +373,14 @@ begin
   CloseHandle(Handle);
 end;
 
+function HoldsFacet(const Dir: String): Boolean; forward;
+
+{ Asked before each step that changes the folder Setup followed. }
+function FolderChanged(): Boolean;
+begin
+  Result := Followed and PathSame(PreviousDir, ExpandConstant('{app}')) and not HoldsFacet(PreviousDir);
+end;
+
 procedure ReplacePayload();
 var
   Dir, Work, Temp, Staged, Failure: String;
@@ -379,6 +389,8 @@ var
   Existing: Boolean;
   Guards: array of THandle;
 begin
+  { Setup can also have waited for other programs to close. }
+  if FolderChanged() then RaiseException(ChangedMessage);
   Dir := ExpandConstant('{app}\');
   if not DirExists(Dir) then Exit;
   Existing := NeedsRepair;
@@ -668,19 +680,14 @@ begin
     Result := '--after-update={#AppVersion}';
 end;
 
-function HoldsFacet(Dir: String): Boolean; forward;
-
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code, WindowProcess: Integer;
   Prepared: Boolean;
 begin
-  { Setup can wait at its last page for hours. Look again before touching that folder. }
-  if Followed and PathSame(PreviousDir, ExpandConstant('{app}')) and not HoldsFacet(PreviousDir) then
-  begin
-    Result := 'The folder Facet was installed in has changed. Run Facet Setup again.';
-    Exit;
-  end;
+  { Setup can wait at its last page for hours. }
+  Result := ChangedMessage;
+  if FolderChanged() then Exit;
   if not RecoverPayload() then
   begin
     Result := RecoveryMessage;
@@ -961,13 +968,13 @@ begin
   Handle := OpenPayload(Name, $80000000, 7, 0, 3, $200000, 0);
   if Handle = $FFFFFFFF then Exit;
   try
-    if not LogFileInfo(Handle, Info) then Exit;
-    if ((Info.Attributes and $410) <> 0) or (Info.SizeHigh <> 0) then Exit;
     ReadLogHeader(Handle, Header);
-    Result := HeaderMatches(Header, 0, LogID) and HeaderMatches(Header, 64, FacetID)
-      and (HeaderDWord(Header, 328) <= Info.SizeLow) and (HeaderDWord(Header, 444) = HeaderCRC(Header));
+    if LogFileInfo(Handle, Info) then
+      Result := ((Info.Attributes and $410) = 0) and (Info.SizeHigh = 0) and HeaderMatches(Header, 0, LogID)
+        and HeaderMatches(Header, 64, FacetID) and (HeaderDWord(Header, 328) >= 448)
+        and (HeaderDWord(Header, 328) <= Info.SizeLow) and (HeaderDWord(Header, 444) = HeaderCRC(Header));
   except
-    Log(Name + ': ' + GetExceptionMessage());
+    { Unreadable or shorter than a header. }
   finally
     CloseHandle(Handle);
   end;
@@ -975,57 +982,29 @@ end;
 
 { True when Dir still holds an installed Facet: its uninstall log, and its three programs that
   carry version information. Names alone prove nothing. Changes nothing and follows no link.
-  An update can have stopped halfway there. Then the programs it set aside count too, if each
-  of the nine files is where such a stop leaves it. }
-function HoldsFacet(Dir: String): Boolean;
+  After an update that stopped halfway a program is missing, and what lies there is in doubt. }
+function HoldsFacet(const Dir: String): Boolean;
 var
-  Handle: THandle;
-  Path, Work, Name: String;
-  Count: DWORD;
-  I, Places: Integer;
-  Whole: Boolean;
-  Entry: TFindRec;
+  Path: String;
+  I: Integer;
 begin
   Result := False;
-  { Opened through any links. The real path then differs from the registered one. }
-  Handle := OpenPayload('\\?\' + Dir, 0, 7, 0, 3, $2000000, 0);
-  if Handle = $FFFFFFFF then Exit;
+  { Nobody can move or replace the folder while it is open to list it, without sharing DELETE.
+    Opened through any links. The real path then differs from the registered one. }
+  if FolderHandle = 0 then FolderHandle := OpenPayload('\\?\' + Dir, 1, 3, 0, 3, $2000000, 0);
   SetLength(Path, 32768);
-  Count := FinalLogPath(Handle, Path, Length(Path), 0);
-  CloseHandle(Handle);
-  if (Count = 0) or (Count >= 32768) or not PathSame(Copy(Path, 1, Count), '\\?\' + Dir) then Exit;
-
+  SetLength(Path, FinalLogPath(FolderHandle, Path, Length(Path), 0));
+  if not PathSame(Path, '\\?\' + Dir) then Exit;
   NamePayload();
-  Dir := AddBackslash(Dir);
-  { Core is the first file an update takes away and the last it puts back. }
-  Whole := FileAttributes(Dir + Payload[0]) <> $FFFFFFFF;
-  if not Whole and ((FileAttributes(Dir + StageFolder) and $410) <> $10) then Exit;
-  Work := AddBackslash(Dir + StageFolder);
   for I := 0 to GetArrayLength(Payload) - 1 do
   begin
-    if not Whole then
-    begin
-      { Two of three: in place, incoming, and the record of the original or of its absence. }
-      Places := 0;
-      if FileExists(Dir + Payload[I]) then Places := Places + 1;
-      if FileExists(Work + Payload[I] + '.new') then Places := Places + 1;
-      if FileExists(Work + Payload[I] + '.old') or DirExists(Work + Payload[I] + '.absent') then Places := Places + 1;
-      if Places <> 2 then Exit;
-    end;
-    Name := Dir + Payload[I];
-    if not Whole and (FileAttributes(Name) = $FFFFFFFF) then Name := Work + Payload[I] + '.old';
-    if ((I < 2) or (I = 3)) and not IsFacet(Name) then Exit;
+    { The longest name the swap uses. Windows allows a new folder 247 characters. }
+    if Length(AddBackslash(Dir) + SavedPrefix + '99\' + Payload[I] + '.absent') > 247 then Exit;
+    if ((I < 2) or (I = 3)) and not IsFacet(AddBackslash(Dir) + Payload[I]) then Exit;
   end;
 
-  if not FindFirst(Dir + 'unins???.dat', Entry) then Exit;
-  try
-    repeat
-      if (Length(Entry.Name) = 12) and (StrToIntDef(Copy(Entry.Name, 6, 3), -1) >= 0) then
-        Result := IsFacetLog(Dir + Entry.Name);
-    until Result or not FindNext(Entry);
-  finally
-    FindClose(Entry);
-  end;
+  for I := 0 to 999 do
+    if not Result then Result := IsFacetLog(AddBackslash(Dir) + Format('unins%.3d.dat', [I]));
 end;
 
 { DefaultDirName. A copy installed with /DIR stays the only one when a later Setup comes without
@@ -1036,8 +1015,14 @@ begin
   if (PreviousDir = '') or PathSame(PreviousDir, Result)
     or SameText(ExtractFileName(PreviousDir), LegacyFolderName) then Exit;
   Followed := HoldsFacet(PreviousDir);
-  if Followed then Result := PreviousDir
-  else Log('No proof that Facet is still installed there. Using ' + Result);
+  if Followed then
+    Result := PreviousDir
+  else
+  begin
+    CloseHandle(FolderHandle);
+    FolderHandle := 0;
+    Log('No proof that Facet is still installed there. Using ' + Result);
+  end;
 end;
 
 { A failed silent upgrade can leave the old copy ready to retry. After a Setup the user

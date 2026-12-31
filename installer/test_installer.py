@@ -226,12 +226,14 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("DefaultDirName={code:InstallDir}", SCRIPT.split("\n[InstallDelete]", 1)[0].splitlines())
         choice = SCRIPT.split("function InstallDir(", 1)[1].split("\nend;", 1)[0]
         self.assertEqual(choice.count("Result := PreviousDir"), 1)
-        self.assertRegex(choice, r"Followed := HoldsFacet\(PreviousDir\);\s+if Followed then Result := PreviousDir\s")
+        self.assertRegex(choice, r"Followed := HoldsFacet\(PreviousDir\);\s+if Followed then\s+Result := PreviousDir\s")
         # The usual folder needs no proof, so an ordinary update reads nothing more than before.
         self.assertLess(choice.index("PathSame(PreviousDir, Result)"), choice.index("HoldsFacet("))
         prepare = SCRIPT.split("function PrepareToInstall(", 1)[1].split("\nend;", 1)[0]
-        self.assertRegex(prepare, r"if Followed and [^;]*not HoldsFacet\(PreviousDir\) then\s+begin\s+Result := '[^']+';\s+Exit;")
-        self.assertLess(prepare.index("HoldsFacet("), prepare.index("RecoverPayload("))
+        self.assertRegex(prepare, r"Result := ChangedMessage;\s+if FolderChanged\(\) then Exit;")
+        self.assertLess(prepare.index("FolderChanged("), prepare.index("RecoverPayload("))
+        swap = SCRIPT.split("procedure ReplacePayload()", 1)[1].split("\nend;", 1)[0]
+        self.assertLess(swap.index("if FolderChanged() then RaiseException(ChangedMessage);"), swap.index("{app}"))
 
     def test_restart_requires_a_known_complete_installation(self):
         failed = SCRIPT.split("procedure DeinitializeSetup()", 1)[1].split("\nend;", 1)[0]
