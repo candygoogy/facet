@@ -132,6 +132,7 @@ impl SpotlightLayer {
         draft: Option<&Object>,
     ) {
         self.prepare_input(p, image, doc, crop, area, dim, blur, draft, None, None);
+        self.discard_failed(p);
     }
 
     /// Bound editor textures by the canvas, retaining the crop as the filter boundary.
@@ -167,6 +168,15 @@ impl SpotlightLayer {
             hidden,
             Some((shown.right - shown.left) / crop.width() as f32),
         );
+        self.discard_failed(p);
+    }
+
+    /// Keep no tile of a frame that failed. A picture part that could not be
+    /// loaded is only recorded on the painter and leaves its tile unpainted.
+    fn discard_failed(&mut self, p: &Painter<'_>) {
+        if p.error.is_some() {
+            self.input = None;
+        }
     }
 
     #[allow(
@@ -242,7 +252,6 @@ impl SpotlightLayer {
             self.blur = blur;
             for tile in &self.tiles {
                 if let Err(e) = self.retouch(p, tile, dim_changed, blur_changed) {
-                    self.input = None;
                     p.fail(win("render: Spotlight strength")(e));
                     return;
                 }
@@ -270,7 +279,6 @@ impl SpotlightLayer {
                     Ok(tile) => self.tiles.push(tile),
                     Err(e) => {
                         p.fail(win("render: Spotlight")(e));
-                        self.input = None;
                         return;
                     }
                 }
@@ -280,7 +288,6 @@ impl SpotlightLayer {
             && (dim_changed || blur_changed || self.tiles.len() != retained)
             && let Err(e) = self.finish_preview(p, retained, scale)
         {
-            self.input = None;
             p.fail(win("render: Spotlight preview")(e));
         }
     }
@@ -1097,6 +1104,37 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn a_failed_frame_leaves_no_tile_behind() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let crop = Rect {
+            right: 300,
+            bottom: 200,
+            ..Rect::default()
+        };
+        let mut src = Bitmap::new(crop.size());
+        src.bgra.fill(255);
+        let image = r.image(&src).unwrap();
+        let doc = Document::new(src.size);
+        let mut target = r.offscreen(src.size).unwrap();
+        let mut layer = SpotlightLayer::default();
+        let mut frame = |blur, fails| {
+            let mut p = target.begin().unwrap();
+            if fails {
+                // As a tile of the picture that could not be uploaded does.
+                p.fail(WinError::new("test: upload", E_UNEXPECTED.0));
+            }
+            let view = (crop.into(), crop);
+            layer.prepare_preview(&mut p, &image, &doc, crop, view, 60, blur, None, None);
+            assert_eq!(p.finish().is_err(), fails);
+            layer.tiles[0].bitmap.clone()
+        };
+        let failed = frame(40, true);
+        let whole = frame(41, false);
+        assert!(whole != failed);
+        assert!(frame(42, false) == whole);
     }
 
     #[test]
