@@ -150,7 +150,12 @@ if (sections.length) {
   // Cache local reading positions separately, without measuring on scroll.
   const landmarks = all('main > section, #text, .questions details, footer');
   let wasPhone = phone.matches, previousTops, lastY = scrollY;
-  addEventListener('scroll', () => { lastY = scrollY; }, {passive:true});
+  let measuredWidth = innerWidth, measuredHeight = innerHeight;
+  // WebKit can clamp the scroll position to the new document bottom and
+  // dispatch scroll before resize. Keep the position from the old layout.
+  addEventListener('scroll', () => {
+    if (innerWidth === measuredWidth && innerHeight === measuredHeight) lastY = scrollY;
+  }, {passive:true});
   function measureSections() {
     const threshold = Math.max(header.offsetHeight + 1, innerHeight * .35);
     sectionStarts = sections.map(section => section.getBoundingClientRect().top + scrollY - threshold);
@@ -160,13 +165,17 @@ if (sections.length) {
     const shortIntro = getComputedStyle(intro).position === 'static';
     const tops = landmarks.map(el => el.getBoundingClientRect().top + scrollY - header.offsetHeight);
     // Keep the same line below the header across the change in intro height.
-    // Leave an explicit jump made in the new layout alone.
+    // The old position may now lie beyond the end of the shorter page.
     if (previousTops && wasPhone !== shortIntro && lastY > 0 &&
-        (Math.abs(scrollY-lastY) <= 1 || scrollY >= bottom-1)) {
+        (Math.abs(scrollY-lastY) <= 1 || lastY > bottom)) {
       const i = previousTops.findLastIndex(top => top <= lastY + 1);
-      const top = i > 0 ? tops[i] + lastY - previousTops[i] : 0;
+      // A native anchor jump can round a fractional pixel in either direction.
+      const offset = lastY - previousTops[i];
+      const top = i > 0 ? tops[i] + (Math.abs(offset) <= 1 ? 0 : offset) : 0;
       scrollTo({top:Math.round(top),behavior:'instant'});
     }
+    measuredWidth = innerWidth;
+    measuredHeight = innerHeight;
     previousTops = tops;
     lastY = scrollY;
     wasPhone = shortIntro;

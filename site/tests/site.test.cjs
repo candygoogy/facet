@@ -419,7 +419,9 @@ function registerSharedEngineTests(engine, pool) {
     await page.waitForFunction(() => Math.abs(document.getElementById('features').getBoundingClientRect().top -
       document.querySelector('header').offsetHeight) <= 1);
     await page.evaluate(() => document.getElementById('text').scrollIntoView({behavior:'instant'}));
-    for (const [width,height] of [[390,844],[768,1024]]) {
+    // Repeat across widths with different line wraps and fractional anchor
+    // positions. WebKit can deliver the clamped scroll event before resize.
+    for (const [width,height] of [[390,844],[768,1024],[368,844],[768,1024],[372,844],[768,1024]]) {
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       await page.setViewportSize({width,height});
       await page.waitForFunction(() => Math.abs(document.getElementById('text').getBoundingClientRect().top -
