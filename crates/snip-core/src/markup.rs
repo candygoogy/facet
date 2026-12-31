@@ -295,6 +295,7 @@ pub struct Markup {
     /// In the editor: the width of the window's command row, which the toolbar spans
     /// ([`snip_render::command_row`]); `None` on the overlay.
     row_width: Option<i32>,
+    panel_layout: snip_render::PanelLayout,
     /// The tool last chosen, shared with the overlay and the editors.
     memory: ToolMemory,
     /// The toolbar's text tools: hidden with `[text] enabled = false`.
@@ -446,6 +447,7 @@ impl Markup {
             dirty: Vec::new(),
             revision: 0,
             row_width: None,
+            panel_layout: Default::default(),
             memory: ToolMemory::default(),
             text_tools: TextTools::Hidden,
             record_action: RecordAction::Hidden,
@@ -621,6 +623,7 @@ impl Markup {
     pub(crate) fn set_row(&mut self, scale: u32, width: i32) {
         self.caption_shifted = false;
         self.row_width = Some(width);
+        self.panel_layout.resize(width, scale);
         self.toolbar_monitor = None;
         let old = self.toolbar.take();
         let mut bar = self.toolbar_bar(scale);
@@ -1122,6 +1125,7 @@ impl Markup {
         fresh.format_bounds = self.format_bounds;
         fresh.labels_enabled = self.labels_enabled;
         fresh.row_width = self.row_width;
+        fresh.panel_layout = self.panel_layout;
         fresh.memory = self.memory.clone();
         // Its words go with the selection: Scan text mode ends.
         fresh.text_tools = match self.text_tools {
@@ -1755,7 +1759,7 @@ impl Markup {
     pub(crate) fn show_flyout(&mut self, kind: FlyoutKind, anchor: Rect, layout: &Layout) {
         let scale = self.shown_toolbar().map_or(100, |b| b.scale_percent);
         self.clear_font_preview();
-        self.flyout = Some(flyout(
+        self.flyout = Some(self.panel_layout.flyout(
             kind,
             anchor,
             monitor_bounds(layout, anchor),

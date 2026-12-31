@@ -629,8 +629,12 @@ impl FlyoutLooks {
                     _ => (now, false),
                 };
                 blends.previous = Some((blends.panel, start, blends.bounds, reversed));
-            } else if blends.panel.hue != panel.hue || !blends.fading(now) {
-                // A revised source must discard its old Match swatches.
+            } else if blends.panel.hue != panel.hue
+                || blends.bounds != f.rect
+                || !blends.fading(now)
+            {
+                // A revised source invalidates the old Match swatches. A resize
+                // invalidates the old palette's position and row layout.
                 blends.previous = None;
             }
             blends.bounds = f.rect;

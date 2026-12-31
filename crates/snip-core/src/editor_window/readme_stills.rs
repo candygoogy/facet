@@ -342,6 +342,51 @@ fn lights(e: &Editor) -> usize {
     s.markup.doc.spotlight().map_or(0, |l| l.lights.len())
 }
 
+/// At 150%, the board's 809 by 615 window has a 1209 by 875 px client.
+/// Give the synthetic page the same framed aspect ratio as the board.
+#[test]
+fn narrow_panel_pictures() {
+    let e = editor(806, 583);
+    {
+        let mut s = e.state.borrow_mut();
+        s.client = Size { w: 1209, h: 875 };
+        s.target = Some(s.renderer.offscreen(s.client).unwrap());
+        s.dpi_changing(150);
+        s.dpi_changed();
+        s.fit();
+        s.frame_style.space = 76;
+        s.click_toolbar(ControlId::Frame, false);
+        s.finish_frame();
+    }
+    for (name, id) in [
+        ("frame", ControlId::Frame),
+        ("spotlight", ControlId::Spotlight),
+    ] {
+        {
+            let mut s = e.state.borrow_mut();
+            s.click_toolbar(id, false);
+            s.markup.refresh_toolbar();
+            s.place_frame_panel();
+            assert_eq!(s.markup.flyout.as_ref().unwrap().rect.width(), 348);
+        }
+        for (theme, dark) in [("light", false), ("dark", true)] {
+            {
+                let mut s = e.state.borrow_mut();
+                s.dark = dark;
+                s.accent = if dark {
+                    [0xff, 0xc2, 0x4c, 0xff]
+                } else {
+                    ACCENT
+                };
+            }
+            snip_render::assert_picture(
+                &format!("editor-narrow-{name}-{theme}"),
+                &e.read_back().unwrap(),
+            );
+        }
+    }
+}
+
 /// `docs\images\spotlight-frame.png`, for the README: one part lit and a frame around.
 #[test]
 #[ignore = "writes docs/images with SNIP_README_STILLS=1"]

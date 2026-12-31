@@ -7,7 +7,7 @@ use std::path::Path;
 use snip_draw::{Effect, KeyEdit};
 use snip_geometry::{Handle, Point, PointF, Rect, RectF, Size, dip_to_px};
 
-/// The smallest and largest zoom.
+/// The smallest and largest manual zoom.
 pub const MIN_ZOOM: f32 = 0.1;
 /// See [`MIN_ZOOM`].
 pub const MAX_ZOOM: f32 = 8.0;
@@ -65,7 +65,8 @@ const TALL_WHOLE: f32 = 0.25;
 /// How far the picture is enlarged on screen: screen pixels per picture pixel.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Zoom {
-    /// From [`MIN_ZOOM`] to [`MAX_ZOOM`].
+    /// From [`MIN_ZOOM`] to [`MAX_ZOOM`]. An automatic fit beside a
+    /// narrow editor panel can temporarily go lower for a wide picture.
     pub factor: f32,
 }
 

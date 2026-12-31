@@ -50,22 +50,42 @@ pub struct SpotPanel {
 
 const WIDTH: f32 = 266.;
 const HEIGHT: f32 = 288.;
+const NARROW_HEIGHT: f32 = 328.;
 
 impl SpotPanel {
-    pub(super) fn layout(self, f: &mut Flyout, bounds: Rect) {
+    pub(super) fn layout(self, f: &mut Flyout, bounds: Rect, narrow: bool) {
         let px = |d| dip_to_px(d, f.scale_percent);
-        let w = px(WIDTH).min(bounds.width() as i32 - px(16.)).max(1);
-        let h = px(HEIGHT).min(bounds.height() as i32 - px(64.)).max(1);
+        let (width, height) = if narrow {
+            (NARROW_PANEL, NARROW_HEIGHT)
+        } else {
+            (WIDTH, HEIGHT)
+        };
+        let w = px(width).min(bounds.width() as i32 - px(16.)).max(1);
+        let h = px(height).min(bounds.height() as i32 - px(64.)).max(1);
         f.rect = sized(w, h);
-        let x = |v: f32| (v * w as f32 / WIDTH).round() as i32;
-        let y = |v: f32| (v * h as f32 / HEIGHT).round() as i32;
+        let x = |v: f32| (v * w as f32 / width).round() as i32;
+        let y = |v: f32| (v * h as f32 / height).round() as i32;
         use SpotItem::*;
-        for (id, left, top, right, enabled) in [
-            (Smaller, 182., 53., 214., self.steps[0]),
-            (Larger, 218., 53., 250., self.steps[1]),
-            (Dim, 16., 100., 250., true),
-            (Blur, 16., 140., 250., true),
-            (Clear, 202., 244., 258., self.count != 0),
+        let (step, dim, blur, slider) = if narrow {
+            (58., 105., 154., 47.)
+        } else {
+            (53., 100., 140., 32.)
+        };
+        let edge = if narrow { 12. } else { 16. };
+        let right = width - edge;
+        for (id, left, top, right, tall, enabled) in [
+            (Smaller, right - 68., step, right - 36., 32., self.steps[0]),
+            (Larger, right - 32., step, right, 32., self.steps[1]),
+            (Dim, edge, dim, right, slider, true),
+            (Blur, edge, blur, right, slider, true),
+            (
+                Clear,
+                width - 64.,
+                height - 44.,
+                width - 8.,
+                32.,
+                self.count != 0,
+            ),
         ] {
             let state = if enabled {
                 ControlState::Normal
@@ -77,7 +97,7 @@ impl SpotPanel {
                 left: x(left),
                 right: x(right),
                 top: y(top),
-                bottom: y(top + 32.),
+                bottom: y(top + tall),
             };
             f.controls.push(c);
         }
@@ -88,8 +108,9 @@ impl FlyoutPainting<'_> {
     pub(super) fn spot_panel(&self, p: &mut Painter<'_>, panel: SpotPanel) {
         let t = theme(self.dark);
         let rect = RectF::from(self.f.rect);
-        let u = (rect.bottom - rect.top) / HEIGHT;
-        let x = self.px(16.);
+        let narrow = self.f.narrow_panel();
+        let u = (rect.bottom - rect.top) / if narrow { NARROW_HEIGHT } else { HEIGHT };
+        let x = self.px(if narrow { 12. } else { 16. });
         let row = |y: f32, h: f32| RectF {
             left: rect.left + x,
             right: rect.right - x,
@@ -108,37 +129,60 @@ impl FlyoutPainting<'_> {
             &self.text(13., 400, TextAlign::End),
             t.icon_secondary,
         );
-        for top in [48., 90.] {
+        for top in [48., if narrow { 100. } else { 90. }] {
             p.fill_rect(row(top, 1.), t.divider_strong);
         }
-        let mut label = row(53., 32.);
+        let mut label = if narrow { row(54., 40.) } else { row(53., 32.) };
         label.right -= self.px(74.);
-        let name = if panel.size.w > 0 {
-            format!("{} · {} × {}", panel.label, panel.size.w, panel.size.h)
-        } else {
-            panel.label.to_owned()
-        };
-        p.text(&name, label, &self.text(13., 400, TextAlign::Start), t.icon);
-        let help = if panel.parts {
-            [
-                "Scroll up for a larger part or down",
-                "for a smaller one. Shift adds a light.",
-                "A fourth replaces the oldest.",
-            ]
-        } else {
-            [
-                "Drag to draw a light, or Shift-drag",
-                "to add another. Click a light again",
-                "to remove it.",
-            ]
-        };
-        for (i, line) in help.iter().enumerate() {
+        let style = self.text(13., 400, TextAlign::Start);
+        if panel.size.w == 0 {
+            p.text(panel.label, label, &style, t.icon);
+        } else if narrow {
+            let mid = (label.top + label.bottom) * 0.5;
             p.text(
-                line,
-                row(182. + i as f32 * 18., 18.),
-                &self.text(13., 400, TextAlign::Start),
-                t.icon_secondary,
+                panel.label,
+                RectF {
+                    bottom: mid,
+                    ..label
+                },
+                &style,
+                t.icon,
             );
+            let size = format!("{} × {}", panel.size.w, panel.size.h);
+            p.text(&size, RectF { top: mid, ..label }, &style, t.icon_secondary);
+        } else {
+            let name = format!("{} · {} × {}", panel.label, panel.size.w, panel.size.h);
+            p.text(&name, label, &style, t.icon);
+        }
+        if narrow {
+            let help = if panel.parts {
+                "Scroll up for a larger part or down for a smaller one. Shift adds a light. A fourth replaces the oldest."
+            } else {
+                "Drag to draw a light, or Shift-drag to add another. Click a light again to remove it."
+            };
+            p.text_lines(help, row(211., 72.), &style, t.icon_secondary, 4);
+        } else {
+            let help = if panel.parts {
+                [
+                    "Scroll up for a larger part or down",
+                    "for a smaller one. Shift adds a light.",
+                    "A fourth replaces the oldest.",
+                ]
+            } else {
+                [
+                    "Drag to draw a light, or Shift-drag",
+                    "to add another. Click a light again",
+                    "to remove it.",
+                ]
+            };
+            for (i, line) in help.iter().enumerate() {
+                p.text(
+                    line,
+                    row(182. + i as f32 * 18., 18.),
+                    &self.text(13., 400, TextAlign::Start),
+                    t.icon_secondary,
+                );
+            }
         }
         let radius = self.px(4.);
         for c in &self.f.controls {

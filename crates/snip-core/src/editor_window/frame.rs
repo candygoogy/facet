@@ -157,11 +157,28 @@ impl State {
         area
     }
 
+    pub(super) fn narrow_panel(&self) -> bool {
+        self.markup
+            .flyout
+            .as_ref()
+            .is_some_and(|f| f.narrow_panel())
+    }
+
+    // At a manual zoom (or the editor's minimum zoom), the user can
+    // pan to either edge. The panel side is outside the picture viewport.
+    pub(super) fn picture_area(&self) -> Rect {
+        if self.narrow_panel() && self.shown().right > self.frame_area().right as f32 {
+            self.frame_area()
+        } else {
+            self.canvas()
+        }
+    }
+
     pub(super) fn place_frame_panel(&mut self) {
         let reserved = match self.markup.flyout.as_ref() {
             Some(f)
                 if matches!(f.kind, FlyoutKind::Frame(_) | FlyoutKind::Spotlight(_))
-                    && self.canvas().width() as i32 >= self.px(640.) =>
+                    && f.rect.left > self.canvas().left + self.px(12.) =>
             {
                 self.canvas().right - f.rect.left + self.px(12.)
             }
@@ -170,7 +187,7 @@ impl State {
         if self.framing.as_ref().map_or(0, |a| a.reserved) == reserved {
             return;
         }
-        let now = Instant::now();
+        let now = self.frame_now();
         let before = self.frame_before(now);
         self.active_frame().reserved = reserved;
         if self.fitted {

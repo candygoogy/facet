@@ -43,6 +43,250 @@ fn paint(s: &mut State) -> Bitmap {
     pixels
 }
 
+// The board's 809 by 615 window has an 806 by 583 client, and a
+// 778 by 648 capture with 52 source pixels of frame on each side.
+#[test]
+fn narrow_panels_share_the_full_fitted_picture() {
+    let e = with_picture(Bitmap::new(Size { w: 882, h: 752 }));
+    let mut s = e.state.borrow_mut();
+    s.scale = 150;
+    s.client = Size { w: 1209, h: 875 };
+    s.relayout();
+    s.fit();
+    let closed = s.shown();
+    assert_eq!(((closed.right - closed.left) / 1.5).round(), 515.);
+    s.expand_frame();
+    s.place_frame_panel();
+    let frame = s.shown();
+    assert_eq!(frame.right - frame.left, closed.right - closed.left);
+    assert_eq!(frame.top, closed.top);
+    assert!(frame.left >= 0. && frame.left < closed.left);
+    let panel = s.markup.flyout.as_ref().unwrap().rect;
+    assert_eq!(frame.right.ceil() as i32, panel.left - s.px(12.));
+    assert_eq!(panel.width(), 348);
+    s.toggle_spot();
+    s.place_frame_panel();
+    assert_eq!(s.markup.flyout.as_ref().unwrap().rect.left, panel.left);
+    assert_eq!(s.shown(), frame);
+    assert!(!s.frame_running(Instant::now()));
+    s.leave_spot();
+    s.place_frame_panel();
+    assert_eq!(s.shown(), closed);
+}
+
+#[test]
+fn narrow_panel_resize_keeps_the_tool_and_does_not_chatter() {
+    let e = with_picture(Bitmap::new(Size { w: 1600, h: 900 }));
+    let mut s = e.state.borrow_mut();
+    s.scale = 100;
+    s.client = Size { w: 1200, h: 720 };
+    s.relayout();
+    let wide = |s: &State, width| {
+        let area = rect(0, 48, 1200 - width - 24, 720);
+        assert_eq!(s.frame_area(), area);
+        let zoom = Zoom::fit(s.output_size(), fit_viewport(area, 100));
+        let extent = (1600. * zoom.factor, 900. * zoom.factor);
+        assert_eq!(s.zoom, zoom);
+        assert_eq!(s.pan, clamp_pan(PointF::default(), extent, area));
+    };
+    s.toggle_spot();
+    s.place_frame_panel();
+    wide(&s, 266);
+    s.expand_frame();
+    s.place_frame_panel();
+    wide(&s, 342);
+    for (width, panel) in [
+        (948, 342),
+        (947, 232),
+        (948, 232),
+        (979, 232),
+        (980, 342),
+        (979, 342),
+        (809, 232),
+        (600, 232),
+    ] {
+        s.client.w = width;
+        s.relayout();
+        s.place_frame_panel();
+        s.fit();
+        let fly = s.markup.flyout.as_ref().expect("panel stays open");
+        assert_eq!(fly.rect.width(), panel, "at {width}");
+        assert!(s.shown().right <= (fly.rect.left - 12) as f32);
+        assert!(s.shown().left >= 0.);
+        if panel == 232 {
+            assert_eq!(
+                s.shown().right.round() - s.shown().left,
+                (width - 268) as f32
+            );
+        }
+    }
+}
+
+#[test]
+fn narrow_panel_switch_does_not_restart_the_picture_motion() {
+    let e = with_picture(Bitmap::new(Size { w: 600, h: 400 }));
+    let mut s = e.state.borrow_mut();
+    s.scale = 100;
+    s.client = Size { w: 806, h: 583 };
+    s.relayout();
+    s.fit();
+    let closed = s.shown();
+    let start = Instant::now();
+    s.frame_clock = Some(start);
+    s.animations_changed(true);
+    s.expand_frame();
+    s.place_frame_panel();
+    s.collect_changes();
+    let open = s.shown();
+    assert_eq!(s.frame_before(start).sheet, closed);
+    let mid = start + Duration::from_millis(75);
+    let moving = s.frame_before(mid).sheet;
+    assert!(open.left < moving.left && moving.left < closed.left);
+    s.frame_clock = Some(mid);
+    s.toggle_spot();
+    s.place_frame_panel();
+    s.collect_changes();
+    assert_eq!(s.frame_before(mid).sheet, moving);
+    assert!(s.flyout_motion.ghost(mid).is_some());
+    assert!(s.flyout_motion.running(mid));
+    let end = start + Duration::from_millis(170);
+    assert!(!s.frame_running(end));
+    assert_eq!(s.shown(), open);
+    s.frame_clock = Some(end);
+    s.leave_spot();
+    s.place_frame_panel();
+    assert!(s.frame_running(end));
+    s.animations_changed(false);
+    assert!(!s.frame_running(end));
+    assert_eq!(s.frame_before(end).sheet, closed);
+}
+
+#[test]
+fn narrow_panel_keeps_small_pictures_centred_and_zoomed_pictures_clear() {
+    let e = editor();
+    let mut s = e.state.borrow_mut();
+    s.scale = 100;
+    s.client = Size { w: 806, h: 583 };
+    s.relayout();
+    s.fit();
+    let small = s.shown();
+    s.toggle_spot();
+    s.place_frame_panel();
+    assert_eq!(s.shown(), small);
+    s.zoom_slider_to(3.);
+    let edge = s.frame_area().right;
+    let y = (s.canvas().top + s.canvas().bottom) / 2;
+    // Sample the canvas before painting the flyout's translucent shadow.
+    let mut target = s.renderer.offscreen(s.client).unwrap();
+    let mut p = target.begin().unwrap();
+    s.paint_canvas_layer(&mut p, None, None, None);
+    p.finish().unwrap();
+    let pixels = target.read_back().unwrap();
+    for (x, visible) in [(edge - 1, true), (edge + 1, false)] {
+        assert_eq!(s.on_picture(Point { x, y }), visible);
+        assert_eq!(
+            pixels.pixel(x as u32, y as u32).unwrap() == [0, 0, 255, 255],
+            visible
+        );
+    }
+}
+
+#[test]
+fn narrow_panel_fits_a_panorama_even_below_the_manual_zoom_floor() {
+    let e = with_picture(Bitmap::new(Size { w: 6144, h: 256 }));
+    let mut s = e.state.borrow_mut();
+    s.scale = 100;
+    s.client = Size { w: 806, h: 583 };
+    s.relayout();
+    s.fit();
+    let closed = s.shown();
+    s.toggle_spot();
+    s.place_frame_panel();
+    let beside = s.shown();
+    assert_eq!(beside.left, 12.);
+    assert_eq!(beside.right, 550.);
+    // Neither zooming out further nor scrolling a picture that fits
+    // should lose the automatic fit or increase the zoom.
+    let centre = s.canvas_centre();
+    s.zoom_by(-1, centre);
+    let zoom = s.zoom;
+    s.set_view(zoom, PointF::default());
+    assert_eq!(s.shown(), beside);
+    s.leave_spot();
+    s.place_frame_panel();
+    assert_eq!(s.shown(), closed);
+}
+
+#[test]
+fn narrow_panel_spotlight_tracks_follow_resize_focus_and_pointer() {
+    let e = editor();
+    let mut s = e.state.borrow_mut();
+    s.scale = 100;
+    s.client = Size { w: 1200, h: 600 };
+    s.relayout();
+    s.toggle_spot();
+    s.place_frame_panel();
+    let id = ControlId::SpotItem(SpotItem::Blur);
+    s.flyout_focus = Some(id);
+    s.client = Size { w: 806, h: 336 };
+    s.relayout();
+    s.place_frame_panel();
+    assert!(s.spotting());
+    assert_eq!(s.flyout_focus, Some(id));
+    let slider = |s: &State| s.markup.flyout.as_ref().unwrap().slider_for(id).unwrap();
+    let track = slider(&s).track;
+    let p = Point {
+        x: track.right,
+        y: track.top,
+    };
+    s.left_down(p, Mods::default());
+    s.left_up(p, Mods::default());
+    assert_eq!(slider(&s).value, 100.);
+    s.flyout_focus = Some(id);
+    assert!(s.focus_key(VK_LEFT.0, ArrowMods::default(), false));
+    assert_eq!(slider(&s).value, 99.);
+    assert!(!s.spot_wheel(p, 120));
+}
+
+#[test]
+fn narrow_panels_keep_the_same_tab_order_tooltips_and_spoken_names() {
+    let e = editor();
+    let mut s = e.state.borrow_mut();
+    s.scale = 100;
+    for id in [ControlId::Frame, ControlId::Spotlight] {
+        s.client = Size { w: 1200, h: 720 };
+        s.relayout();
+        if id == ControlId::Frame {
+            s.frame_style.look = snip_settings::frame::Look::Colour;
+            s.frame_style.colour = 5;
+            s.click_toolbar(id, false);
+        }
+        s.click_toolbar(id, false);
+        let order = |s: &State| {
+            s.markup
+                .flyout
+                .as_ref()
+                .unwrap()
+                .controls
+                .iter()
+                .map(|c| (c.id, c.state, c.tooltip, crate::uia::spoken(c, false)))
+                .collect::<Vec<_>>()
+        };
+        let wide = order(&s);
+        s.client = Size { w: 806, h: 336 };
+        s.relayout();
+        assert_eq!(order(&s), wide);
+        s.focus_flyout(None);
+        for (item, state, _, (name, _)) in wide {
+            assert!(!name.is_empty());
+            if state != ControlState::Disabled {
+                assert_eq!(s.flyout_focus, Some(item));
+                assert!(s.focus_key(VK_TAB.0, ArrowMods::default(), false));
+            }
+        }
+    }
+}
+
 #[test]
 fn wheel_selected_tab_survives_pointer_and_keyboard_placement() {
     use snip_geometry::{Zone, ZoneKind, ZoneTree};
