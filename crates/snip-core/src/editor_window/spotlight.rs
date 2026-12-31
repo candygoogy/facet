@@ -49,11 +49,6 @@ impl Active {
     }
 
     fn level(&mut self, parts: &Retained, crop: Rect, light: Light, n: i32) -> Option<Light> {
-        // A light saved before a pan or zoom can extend out of view. Leave
-        // it intact until its whole part is available to the picker again.
-        if light.rect.intersect(&crop) != Some(light.rect) {
-            return None;
-        }
         let (p, _) = light.part?;
         let z = self
             .picker
@@ -171,7 +166,7 @@ impl State {
         {
             self.markup.doc.set_capture_scale(scale);
         }
-        let crop = self.spot_bounds();
+        let crop = self.visible();
         self.spot
             .get_or_insert_with(Default::default)
             .panel(&self.captured_parts, crop)
@@ -263,7 +258,7 @@ impl State {
     }
 
     pub(super) fn spot_item(&mut self, item: SpotItem, p: Point) {
-        let crop = self.spot_bounds();
+        let crop = self.visible();
         let Some(active) = &mut self.spot else {
             return;
         };
@@ -295,8 +290,9 @@ impl State {
         self.set_lights(next, false, false);
     }
 
-    // Map the paint and hit-test clip back into source pixels. Only a
-    // complete pixel may become part of a newly placed light.
+    // Map the paint and hit-test clip back into source pixels. An area
+    // drawn by hand stays inside it. A picked part is lit whole, so
+    // picking it again after a pan still finds the same light.
     fn spot_bounds(&self) -> Rect {
         let area = self.picture_area();
         let view = self.view();
@@ -336,8 +332,6 @@ impl State {
         if self.spot.as_ref().is_some_and(|s| {
             s.keyboard.is_some_and(|at| !bounds.contains(at))
                 || s.drag.is_some_and(|d| !bounds.contains(d.at))
-                || s.current
-                    .is_some_and(|l| l.rect.intersect(&bounds) != Some(l.rect))
         }) {
             self.spot_cancel();
         }
@@ -389,7 +383,7 @@ impl State {
     }
 
     fn begin_light(&mut self, at: Point, add: bool) {
-        let crop = self.spot_bounds();
+        let crop = self.visible();
         let Some(active) = &mut self.spot else {
             return;
         };
@@ -418,7 +412,7 @@ impl State {
     fn move_light(&mut self, at: Point) {
         let now = self.frame_now();
         let scale = self.spot_scale();
-        let crop = self.spot_bounds();
+        let crop = self.visible();
         let Some(active) = &mut self.spot else {
             return;
         };
@@ -511,7 +505,7 @@ impl State {
     }
 
     fn step_light(&mut self, at: Point, n: i32) {
-        let crop = self.spot_bounds();
+        let crop = self.visible();
         let Some(active) = &mut self.spot else {
             return;
         };

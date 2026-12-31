@@ -100,7 +100,7 @@ fn resize_closes_both_panels_and_reopening_uses_the_current_width() {
 }
 
 #[test]
-fn reopening_spotlight_checks_steps_after_reserving_its_space() {
+fn a_part_partly_behind_the_narrow_panel_stays_whole_and_repeats() {
     use snip_geometry::{Zone, ZoneKind, ZoneTree};
     let bounds = rect(0, 0, 1200, 900);
     let part = |rect, control| Zone {
@@ -111,6 +111,7 @@ fn reopening_spotlight_checks_steps_after_reserving_its_space() {
         raw_depth: 0,
     };
     let section = rect(350, 110, 680, 320);
+    let tab = rect(215, 350, 312, 435);
     let tree = ZoneTree::new(
         bounds,
         [
@@ -118,6 +119,7 @@ fn reopening_spotlight_checks_steps_after_reserving_its_space() {
             part(rect(160, 80, 900, 520), 50_026),
             part(section, 52_026),
             part(rect(420, 130, 515, 210), 50_019),
+            part(tab, 50_019),
         ],
     );
     let e = with_picture(Bitmap::new(bounds.size()));
@@ -128,13 +130,39 @@ fn reopening_spotlight_checks_steps_after_reserving_its_space() {
     s.relayout();
     s.toggle_spot();
     s.place_frame_panel();
+    let click = |s: &mut State, x, y, shift| {
+        let (at, mods) = (Point { x, y }, Mods { shift });
+        s.mouse_move(at, mods, Default::default());
+        s.left_down(at, mods);
+        s.left_up(at, mods);
+        s.place_frame_panel();
+    };
+    let lights = |s: &State| -> Vec<Rect> {
+        let spot = s.markup.doc.spotlight();
+        spot.map_or_else(Vec::new, |l| l.lights.iter().map(|l| l.rect).collect())
+    };
     let zoom = Zoom { factor: 1. };
-    s.set_view(zoom, PointF { x: -180., y: 48. });
-    let at = Point { x: 210, y: 330 };
-    s.left_down(at, Mods::default());
-    s.left_up(at, Mods::default());
-    assert_eq!(s.markup.doc.spotlight().unwrap().lights[0].rect, section);
-    s.set_view(zoom, PointF { x: 0., y: 48. });
+    let (all, behind) = (PointF { x: -180., y: 48. }, PointF { x: 0., y: 48. });
+    for shift in [false, true] {
+        // Chosen in full view, picked again while the panel covers its end.
+        s.set_view(zoom, all);
+        click(&mut s, 80, 430, false);
+        click(&mut s, 210, 330, true);
+        assert_eq!(lights(&s), [tab, section]);
+        s.set_view(zoom, behind);
+        click(&mut s, 390, 330, shift);
+        assert_eq!(lights(&s), [tab]);
+        // The other way round.
+        click(&mut s, 390, 330, true);
+        assert_eq!(lights(&s), [tab, section]);
+        s.set_view(zoom, all);
+        click(&mut s, 210, 330, shift);
+        assert_eq!(lights(&s), [tab]);
+        s.spot_item(SpotItem::Clear, Point::default());
+    }
+    // An enabled step still works after the panel is opened again.
+    s.set_view(zoom, behind);
+    click(&mut s, 390, 330, false);
     s.leave_spot();
     s.place_frame_panel();
     s.toggle_spot();
@@ -142,8 +170,9 @@ fn reopening_spotlight_checks_steps_after_reserving_its_space() {
     let FlyoutKind::Spotlight(panel) = s.markup.flyout.as_ref().unwrap().kind else {
         panic!()
     };
-    assert_eq!(panel.steps, [false, false]);
-    assert_eq!(s.markup.doc.spotlight().unwrap().lights[0].rect, section);
+    assert!(panel.steps[1]);
+    s.spot_item(SpotItem::Larger, Point::default());
+    assert_eq!(lights(&s), [rect(160, 80, 900, 520)]);
 }
 
 #[test]
