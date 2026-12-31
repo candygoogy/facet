@@ -25,7 +25,7 @@ classify_changes() {
         case "$path" in
             site/?*|docs/?*|README.md|RELEASING.md|CONTRIBUTING.md|SECURITY.md|.github/workflows/site.yml)
                 continue ;;
-            installer/*|crates/snip-update/*|.github/scripts/test-update*.ps1|.github/scripts/update-*|\
+            Cargo.toml|installer/*|crates/snip-update/*|.github/scripts/test-update*.ps1|.github/scripts/update-*|\
             .github/scripts/*desktop-changes.sh|.github/actions/*|.github/workflows/ci.yml)
                 faults=true ;;
         esac
