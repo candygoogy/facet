@@ -322,7 +322,7 @@ impl State {
         }
     }
 
-    // Panning or zooming can hide a draft's anchor while the pointer is
+    // Panning or zooming can hide a drawn draft while the pointer is
     // captured. Never turn that stale preview into an edit on release.
     pub(super) fn spot_view_changed(&mut self) {
         if !self.spotting() {
@@ -331,7 +331,10 @@ impl State {
         let bounds = self.spot_bounds();
         if self.spot.as_ref().is_some_and(|s| {
             s.keyboard.is_some_and(|at| !bounds.contains(at))
-                || s.drag.is_some_and(|d| !bounds.contains(d.at))
+                || s.drag.is_some_and(|d| {
+                    !bounds.contains(d.at)
+                        || d.area.is_some_and(|a| a.intersect(&bounds) != Some(a))
+                })
         }) {
             self.spot_cancel();
         }

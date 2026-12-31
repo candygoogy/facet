@@ -199,6 +199,30 @@ fn narrow_panel_spotlight_clips_the_draft_and_release_to_the_viewport() {
         assert_eq!(s.markup.doc.spotlight().unwrap().lights[0].rect, expected);
         s.spot_item(SpotItem::Clear, Point::default());
     }
+    // A pan or zoom that hides only the far end of the draft cancels it,
+    // whether the button is let go or the drag ends for a copy or save.
+    for output in [false, true] {
+        for zoom in [false, true] {
+            s.set_view(Zoom { factor: 1. }, PointF { x: -180., y: 48. });
+            let end = Point { x: 540, y: 530 };
+            s.left_down(Point { x: 300, y: 420 }, Mods::default());
+            s.mouse_move(end, Mods::default(), MK_LBUTTON);
+            assert!(s.spot.as_ref().unwrap().drag.unwrap().area.is_some());
+            if zoom {
+                s.set_view(Zoom { factor: 1.2 }, PointF { x: -180., y: 48. });
+            } else {
+                s.set_view(Zoom { factor: 1. }, PointF { x: -84., y: 48. });
+            }
+            if output {
+                s.finish_drag();
+            } else {
+                s.left_up(end, Mods::default());
+            }
+            assert!(!s.dragging_light());
+            assert!(s.markup.doc.spotlight().is_none());
+        }
+    }
+    s.set_view(Zoom { factor: 1. }, PointF { x: 0., y: 48. });
     // A zoom that moves the anchor out of sight cancels the draft.
     s.left_down(start, Mods::default());
     s.mouse_move(end, Mods::default(), MK_LBUTTON);
