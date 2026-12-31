@@ -5,12 +5,14 @@ use snip_geometry::Size;
 
 type Rgb = [f32; 3];
 
+#[derive(Clone, Copy)]
 struct Light {
     rgb: Rgb,
     centre: [f32; 2],
     reach: [f32; 2],
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Gradient {
     start: Rgb,
     middle: Option<Rgb>,

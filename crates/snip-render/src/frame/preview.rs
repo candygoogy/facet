@@ -150,14 +150,28 @@ pub fn paper(background: &Background, size: Size, hue: Option<f32>, limit: Size)
             };
             let wall = Wall::scaled(image, reduced, *blur, factor)?;
             let mut out = blank(reduced)?;
-            for (j, row) in out
-                .bgra
-                .chunks_exact_mut(reduced.w as usize * 4)
-                .enumerate()
-            {
-                for (i, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    *p = wall.at(i as f32 + 0.5, j as f32 + 0.5);
+            let row = reduced.w as usize;
+            let paint = |wall: &Wall<'_>, first: usize, rows: &mut [[u8; 4]]| {
+                for (j, line) in rows.chunks_exact_mut(row).enumerate() {
+                    for (i, p) in line.iter_mut().enumerate() {
+                        *p = wall.at(i as f32 + 0.5, (first + j) as f32 + 0.5);
+                    }
                 }
+            };
+            let pixels = out.bgra.as_chunks_mut::<4>().0;
+            let walls = (0..PAINTERS).map(|_| wall.share()).collect();
+            let shared = Option::<Vec<_>>::and_then(walls, |walls| {
+                let walls = Mutex::new(walls);
+                split_rows(pixels, row, |first, rows| {
+                    let lock = || walls.lock().unwrap_or_else(PoisonError::into_inner);
+                    let wall = lock().pop()?;
+                    paint(&wall, first, rows);
+                    lock().push(wall);
+                    Some(())
+                })
+            });
+            if shared.is_none() {
+                paint(&wall, 0, out.bgra.as_chunks_mut::<4>().0);
             }
             return Some(out);
         }

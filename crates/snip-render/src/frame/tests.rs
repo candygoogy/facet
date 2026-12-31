@@ -290,3 +290,74 @@ fn opaque_fast_rows_match_the_pixel_path_across_a_4096_cut() {
         assert_eq!(row, expected);
     }
 }
+
+#[test]
+fn a_frame_shared_between_threads_matches_its_single_rows() {
+    let mut source = sample(700, 520);
+    let clear = source.bgra.len() / 2;
+    for p in source.bgra[..clear].as_chunks_mut::<4>().0 {
+        p[3] = 255;
+    }
+    let doc = Document::new(source.size);
+    let looks = [
+        Background::None,
+        Background::Colour([10, 20, 30]),
+        Background::Gradient(4),
+        Background::Match(1),
+        wallpaper(sample(310, 165), 0),
+        wallpaper(sample(310, 165), 4),
+        wallpaper(sample(310, 165), 35),
+    ];
+    for background in looks {
+        let frame = Frame {
+            background,
+            shape: Shape::default(),
+        };
+        let crop = bounds(source.size);
+        let prep = Prepared::new(&frame, &doc, crop, Picture::Finished(&source)).unwrap();
+        let full = prep.render().unwrap();
+        assert!(full.bgra.len() > SPLIT_BYTES);
+        assert_eq!(full.bgra.len(), byte_len(full.size).unwrap());
+        let mut row = vec![0; full.size.w as usize * 4];
+        for (y, shared) in full.bgra.chunks_exact(row.len()).enumerate() {
+            row.fill(0);
+            prep.row(y as i32, 0, &mut row).unwrap();
+            assert!(row == shared, "{:?} row {y}", frame.background);
+        }
+    }
+}
+
+#[test]
+fn threads_share_a_tall_wallpaper_too_large_to_blur_at_once() {
+    let frame = Frame {
+        background: wallpaper(sample(310, 165), 1),
+        shape: Shape::default(),
+    };
+    for (size, shared) in [
+        (Size { w: 400, h: 40_000 }, true),
+        (Size { w: 40_000, h: 400 }, false),
+    ] {
+        let source = Bitmap::new(size);
+        let doc = Document::new(size);
+        let crop = bounds(size);
+        let prep = Prepared::new(&frame, &doc, crop, Picture::Finished(&source)).unwrap();
+        assert!(matches!(prep.paint, Paint::Wallpaper(Wall::Tiled(_))));
+        assert_eq!(prep.share().is_some(), shared);
+        // The far corner, across a border between two rows of tiles.
+        let size = prep.layout.size();
+        let (right, bottom) = (size.w as i32, size.h as i32);
+        let area = rect(
+            (right - 3000).max(0),
+            bottom - 280_000 / right.min(3000),
+            right,
+            bottom,
+        );
+        let tile = prep.tile(area).unwrap();
+        assert!(tile.bgra.len() > SPLIT_BYTES);
+        let mut row = vec![0; area.width() as usize * 4];
+        for (y, drawn) in (area.top..).zip(tile.bgra.chunks_exact(row.len())) {
+            prep.row(y, area.left, &mut row).unwrap();
+            assert!(row == drawn, "row {y}");
+        }
+    }
+}

@@ -13,6 +13,8 @@ use snip_draw::frame::{Background, Frame, accent};
 use snip_draw::{Document, Object};
 use snip_geometry::frame::{Layout, byte_len};
 use snip_geometry::{Bitmap, PointF, Rect, Size};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// The existing invertible drawing transform with the outer sheet fitted at
 /// `pan`. Use the same transform for tool input, text and zone rectangles.
@@ -121,6 +123,42 @@ impl<'a> Picture<'a> {
     }
 }
 
+/// Bytes from which work on pixels is shared between threads.
+const SPLIT_BYTES: usize = 1 << 20;
+/// Pieces of shared work. More than the threads, so a slow one holds up little.
+const SHARES: usize = 16;
+/// The calling thread and its helpers.
+const PAINTERS: usize = 4;
+
+/// Runs `task` for every index on this thread and the background helpers.
+/// None if any of them failed.
+fn split_all(count: usize, task: impl Fn(usize) -> Option<()> + Sync) -> Option<()> {
+    let failed = AtomicBool::new(false);
+    let ran = snip_win::split_background(count, &|i| {
+        if !failed.load(Ordering::Relaxed) && task(i).is_none() {
+            failed.store(true, Ordering::Relaxed);
+        }
+    });
+    (ran && !failed.into_inner()).then_some(())
+}
+
+/// Hands out whole rows of `w` pixels with the number of the first one.
+fn split_rows<T: Send>(
+    pixels: &mut [T],
+    w: usize,
+    task: impl Fn(usize, &mut [T]) -> Option<()> + Sync,
+) -> Option<()> {
+    if w == 0 || std::mem::size_of_val(pixels) < SPLIT_BYTES {
+        return task(0, pixels);
+    }
+    let share = (pixels.len() / w).div_ceil(SHARES);
+    let parts: Vec<_> = pixels.chunks_mut(share * w).map(Mutex::new).collect();
+    split_all(parts.len(), |i| {
+        let mut part = parts[i].lock().unwrap_or_else(PoisonError::into_inner);
+        task(i * share, &mut part)
+    })
+}
+
 enum Paint<'a> {
     None,
     Solid([u8; 4]),
@@ -134,7 +172,7 @@ pub struct Prepared<'a> {
     layout: Layout,
     picture: Picture<'a>,
     paint: Paint<'a>,
-    shadow: Option<Shadow>,
+    shadow: Option<Arc<Shadow>>,
 }
 
 impl<'a> Prepared<'a> {
@@ -161,7 +199,7 @@ impl<'a> Prepared<'a> {
             }
         };
         let shadow = if layout.shadow() > 0. {
-            Some(Shadow::new(layout)?)
+            Some(Arc::new(Shadow::new(layout)?))
         } else {
             None
         };
@@ -188,13 +226,65 @@ impl<'a> Prepared<'a> {
         if bounds(self.layout.size()).intersect(&area) != Some(area) {
             return None;
         }
-        let mut out = blank(area.size())?;
-        for (y, row) in
-            (area.top..area.bottom).zip(out.bgra.chunks_exact_mut(area.width() as usize * 4))
+        let width = area.width() as usize * 4;
+        let size = area.size();
+        let len = byte_len(size)?;
+        let mut bgra = Vec::<u8>::new();
+        bgra.try_reserve_exact(len).ok()?;
+        // Every thread touches its own rows first: on a tall page getting the
+        // memory from Windows takes longer than drawing.
+        if len >= SPLIT_BYTES
+            && let Some(painters) = (0..PAINTERS)
+                .map(|_| self.share())
+                .collect::<Option<Vec<_>>>()
         {
+            let painters = Mutex::new(painters);
+            let done = split_rows(
+                &mut bgra.spare_capacity_mut()[..len],
+                width,
+                |first, rows| {
+                    let lock = || painters.lock().unwrap_or_else(PoisonError::into_inner);
+                    let painter = lock().pop()?;
+                    let drawn = (area.top + first as i32..)
+                        .zip(rows.chunks_exact_mut(width))
+                        .try_for_each(|(y, row)| {
+                            for byte in row.iter_mut() {
+                                byte.write(0);
+                            }
+                            // SAFETY: every byte of the row was just written.
+                            painter.row(y, area.left, unsafe { row.assume_init_mut() })
+                        });
+                    lock().push(painter);
+                    drawn
+                },
+            );
+            if done.is_some() {
+                // SAFETY: the shares cover all `len` bytes and each wrote every row.
+                unsafe { bgra.set_len(len) };
+                return Some(Bitmap { size, bgra });
+            }
+        }
+        // Small, or a helper failed: all of it on this thread.
+        bgra.resize(len, 0);
+        for (y, row) in (area.top..area.bottom).zip(bgra.chunks_exact_mut(width)) {
             self.row(y, area.left, row)?;
         }
-        Some(out)
+        Some(Bitmap { size, bgra })
+    }
+
+    /// The same frame for another thread.
+    fn share(&self) -> Option<Self> {
+        Some(Self {
+            layout: self.layout,
+            picture: self.picture,
+            paint: match &self.paint {
+                Paint::None => Paint::None,
+                Paint::Solid(colour) => Paint::Solid(*colour),
+                Paint::Gradient(g) => Paint::Gradient(*g),
+                Paint::Wallpaper(w) => Paint::Wallpaper(w.share()?),
+            },
+            shadow: self.shadow.clone(),
+        })
     }
 
     /// Paint a contiguous run of pixels into a caller-owned BGRA row.
