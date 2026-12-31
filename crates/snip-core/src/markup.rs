@@ -298,7 +298,6 @@ pub struct Markup {
     /// In the editor: the width of the window's command row, which the toolbar spans
     /// ([`snip_render::command_row`]); `None` on the overlay.
     row_width: Option<i32>,
-    panel_layout: snip_render::PanelLayout,
     /// The tool last chosen, shared with the overlay and the editors.
     memory: ToolMemory,
     /// The toolbar's text tools: hidden with `[text] enabled = false`.
@@ -450,7 +449,6 @@ impl Markup {
             dirty: Vec::new(),
             revision: 0,
             row_width: None,
-            panel_layout: Default::default(),
             memory: ToolMemory::default(),
             text_tools: TextTools::Hidden,
             record_action: RecordAction::Hidden,
@@ -626,7 +624,6 @@ impl Markup {
     pub(crate) fn set_row(&mut self, scale: u32, width: i32) {
         self.caption_shifted = false;
         self.row_width = Some(width);
-        self.panel_layout.resize(width, scale);
         self.toolbar_monitor = None;
         let old = self.toolbar.take();
         let mut bar = self.toolbar_bar(scale);
@@ -1148,7 +1145,6 @@ impl Markup {
         fresh.format_bounds = self.format_bounds;
         fresh.labels_enabled = self.labels_enabled;
         fresh.row_width = self.row_width;
-        fresh.panel_layout = self.panel_layout;
         fresh.memory = self.memory.clone();
         // Its words go with the selection: Scan text mode ends.
         fresh.text_tools = match self.text_tools {
@@ -1782,7 +1778,7 @@ impl Markup {
     pub(crate) fn show_flyout(&mut self, kind: FlyoutKind, anchor: Rect, layout: &Layout) {
         let scale = self.shown_toolbar().map_or(100, |b| b.scale_percent);
         self.clear_font_preview();
-        self.flyout = Some(self.panel_layout.flyout(
+        self.flyout = Some(flyout(
             kind,
             anchor,
             monitor_bounds(layout, anchor),
@@ -1848,18 +1844,6 @@ impl Markup {
         };
         let anchor = self.flyout_anchor(kind).unwrap_or(f.rect);
         self.show_flyout(kind, anchor, layout);
-    }
-
-    /// The narrow layout while a widening panel waits for the picture.
-    pub(crate) fn narrow_flyout(&self, kind: FlyoutKind, layout: &Layout) -> Option<Flyout> {
-        let anchor = self.flyout_anchor(kind)?;
-        Some(snip_render::PanelLayout::default().flyout(
-            kind,
-            anchor,
-            monitor_bounds(layout, anchor),
-            self.shown_toolbar()?.scale_percent,
-            self.tools.style(),
-        ))
     }
 
     /// The button a flyout of `kind` hangs from.

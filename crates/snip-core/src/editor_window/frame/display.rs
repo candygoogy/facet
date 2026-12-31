@@ -170,7 +170,6 @@ pub(super) struct Display {
     shadow: Option<(preview::Edge, Image)>,
     job: Option<Receiver<(Option<Atlas>, Option<Wall>)>>,
     travel: Option<(Position, Instant, bool)>,
-    pub(super) widening: bool,
     painting: Option<Position>,
 }
 
@@ -232,7 +231,6 @@ impl State {
         let travel =
             (self.animations && !direct && before != to).then_some((before, now, to.amount == 0.));
         self.active_frame().display.travel = travel;
-        self.active_frame().display.widening = false;
     }
 
     pub(in crate::editor_window) fn stop_frame_motion(&mut self) {
@@ -280,24 +278,6 @@ impl State {
             return Some(sample);
         }
         self.sheet().map(|_| self.destination())
-    }
-
-    // Keep the entire narrow panel at the right margin until the moving
-    // picture has made room for the wide one. Use the current height and
-    // choices even if the window keeps resizing during the glide.
-    pub(in crate::editor_window) fn panel_during_resize(
-        &self,
-        f: &snip_render::Flyout,
-    ) -> Option<snip_render::Flyout> {
-        let display = &self.framing.as_ref()?.display;
-        if !display.widening
-            || display.travel.is_none()
-            || display.painting?.sheet.right <= self.frame_area().right as f32
-            || !matches!(f.kind, FlyoutKind::Frame(_) | FlyoutKind::Spotlight(_))
-        {
-            return None;
-        }
-        self.markup.narrow_flyout(f.kind, &self.layout)
     }
 
     pub(in crate::editor_window) fn painted_view(&self) -> Option<ViewTransform> {
@@ -531,6 +511,41 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn half_pixel_border_leaves_every_sheet_pixel_intact() {
+        let e = crate::editor_window::spotlight::tests::editor();
+        let s = e.state.borrow();
+        let mut target = s.renderer.offscreen(Size { w: 500, h: 400 }).unwrap();
+        let sheet = RectF {
+            left: 100.5,
+            top: 150.5,
+            right: 400.5,
+            bottom: 350.5,
+        };
+        let red = [0, 0, 255, 255];
+        for scale in [100, 125, 150, 175, 200, 225, 250] {
+            let mut p = target.begin().unwrap();
+            p.clear([255; 4]);
+            p.clip(sheet, |p| p.fill_rect(sheet.grow(2.), red));
+            paint_picture_edge_faded(&mut p, sheet, 1., false, scale);
+            p.finish().unwrap();
+            let image = target.read_back().unwrap();
+            for ((x, y), (a, b)) in [
+                ((100, 240), (99, 240)),
+                ((399, 240), (400, 240)),
+                ((200, 150), (200, 149)),
+                ((200, 349), (200, 350)),
+            ] {
+                assert_eq!(image.pixel(x, y), Some(red), "{scale}% at {x},{y}");
+                let edge = image.pixel(a, b).unwrap();
+                assert!(
+                    edge[2] < 210 && edge[1] == edge[2],
+                    "{scale}% at {a},{b}: {edge:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn narrow_panel_frame_border_meets_the_sheet_on_all_four_sides() {

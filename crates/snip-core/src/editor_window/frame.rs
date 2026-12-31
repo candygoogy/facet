@@ -134,7 +134,6 @@ pub(super) struct Active {
     samples: Option<(Source, Option<preview::Samples>)>,
     sampling: Option<Sampling>,
     reserved: i32,
-    narrow: bool,
     exports: output::Exports,
 }
 
@@ -185,26 +184,18 @@ impl State {
             }
             _ => 0,
         };
-        let previous = self.framing.as_ref().map_or(0, |a| a.reserved);
-        if previous == reserved {
+        if self.framing.as_ref().map_or(0, |a| a.reserved) == reserved {
             return;
         }
         let now = self.frame_now();
         let before = self.frame_before(now);
-        let narrow = self.narrow_panel();
-        let resizing = previous != 0
-            && reserved != 0
-            && self.framing.as_ref().is_some_and(|a| a.narrow != narrow);
-        self.active_frame().narrow = narrow;
         self.active_frame().reserved = reserved;
         if self.fitted {
             self.fit();
+            self.retarget_frame(before, now, false);
         } else {
             self.clamp();
-        }
-        if self.fitted || resizing {
-            self.retarget_frame(before, now, false);
-            self.active_frame().display.widening = resizing && !narrow;
+            self.spot_view_changed();
         }
         self.invalidate_frame();
     }

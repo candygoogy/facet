@@ -90,12 +90,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, USER_TIMER_MINIMUM, WA_INACTIVE,
     WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
-    WM_GETMINMAXINFO, WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE,
-    WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WS_EX_APPWINDOW,
-    WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
+    WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE,
+    WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP,
+    WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -1156,7 +1156,6 @@ struct State {
     acrylic: bool,
     /// The acrylic was fixed by [`EditorOptions::acrylic`]: Windows' changes leave it.
     acrylic_fixed: bool,
-    sizing: bool,
     /// What the window shows under the open flyout (and round it, by the blur's reach),
     /// for its acrylic: made when it opens and again when that changes.
     flyout_scene: Option<FlyoutScene>,
@@ -1842,7 +1841,6 @@ impl Editor {
             }),
             acrylic: options.acrylic.unwrap_or_else(snip_win::acrylic_allowed),
             acrylic_fixed: options.acrylic.is_some(),
-            sizing: false,
             flyout_scene: None,
             pinned_scene: None,
             pinned_backdrop: snip_render::Backdrop::new(0.0),
@@ -2992,18 +2990,7 @@ impl State {
                 self.pacer.invalidate_display();
                 None
             }
-            WM_ENTERSIZEMOVE => {
-                self.sizing = true;
-                None
-            }
             WM_EXITSIZEMOVE => {
-                self.sizing = false;
-                if self.acrylic
-                    && let Some(f) = &self.markup.flyout
-                    && self.canvas_scene_stale(self.scene_area(), self.flyout_scene.as_ref(), &[])
-                {
-                    self.parts.push(f.rect);
-                }
                 self.pacer.check_monitor_changed(self.hwnd);
                 None
             }
@@ -6613,19 +6600,7 @@ impl State {
     // ---------- Window changes ----------
 
     fn relayout(&mut self) {
-        // A live placement belongs to the old transform. Keep the existing
-        // cancellation path for it, including capture and keyboard ownership.
-        if self.dragging_light() {
-            self.leave_spot();
-        } else if self.spotting() {
-            self.spot_cancel();
-        }
-        let panel = self
-            .markup
-            .flyout
-            .as_ref()
-            .map(|f| f.kind)
-            .filter(|kind| matches!(kind, FlyoutKind::Frame(_) | FlyoutKind::Spotlight(_)));
+        self.leave_spot();
         if let Ok(l) = single_layout(self.client, self.scale) {
             self.layout = l;
         }
@@ -6634,14 +6609,10 @@ impl State {
                 self.markup.flyout.as_ref().map(|f| f.kind),
                 Some(FlyoutKind::Caption(_))
             );
-        if panel.is_none() {
-            self.markup.close_flyout();
-        }
+        self.markup.close_flyout();
         self.hide_tooltip();
         self.markup.set_row(self.scale, self.client.w as i32);
-        if let Some(kind) = panel {
-            self.markup.open_flyout_of(kind, &self.layout);
-        } else if formatting {
+        if formatting {
             self.markup.open_format_bar(&self.layout);
         }
         self.picker_bar_again();
@@ -6684,15 +6655,8 @@ impl State {
     /// size): laid out again at the new scale.
     fn dpi_changed(&mut self) {
         self.pacer.invalidate_display();
-        self.leave_spot();
-        if matches!(
-            self.markup.flyout.as_ref().map(|f| f.kind),
-            Some(FlyoutKind::Frame(_))
-        ) {
-            self.markup.close_flyout();
-        }
         self.relayout();
-        // Without a new size nothing else gives the closed panel's room back.
+        // As in `resized`: the panel closed, and without a new size nothing else gives its room back.
         self.place_frame_panel();
         self.whole = true;
     }
@@ -7223,11 +7187,7 @@ impl State {
             flyout: self.markup.flyout.as_ref().map(|f| {
                 // Which flyout and where: one that only shows something else (a new pick,
                 // a switch turned, another shape) has not opened again.
-                // Docked panels move with the edge while resizing. Reuse
-                // their resources instead of preparing a new entrance.
-                let at = (!matches!(f.kind, FlyoutKind::Frame(_) | FlyoutKind::Spotlight(_)))
-                    .then_some((f.rect.left, f.rect.top));
-                let which = (std::mem::discriminant(&f.kind), at);
+                let which = (std::mem::discriminant(&f.kind), f.rect.left, f.rect.top);
                 (
                     print_of(&(f, self.flyout_focus), f.rect),
                     print_of(&which, f.rect).hash,
@@ -7673,11 +7633,7 @@ impl State {
             if let Some(rect) = self.markup.flyout.as_ref().map(|f| f.rect)
                 && self.canvas_scene_stale(self.scene_area(), self.flyout_scene.as_ref(), &under)
             {
-                // While dragging a window edge, carry the existing blur
-                // with the panel. Keep its old key for the final repaint.
-                if self.sizing_origin().is_none() {
-                    self.make_flyout_scene();
-                }
+                self.make_flyout_scene();
                 self.parts.push(grow(rect, reach));
             }
             if self.toast.is_some()
@@ -8273,18 +8229,6 @@ impl State {
         grow(rect, self.px(ACRYLIC_REACH_DIP)).intersect(&client)
     }
 
-    fn sizing_origin(&self) -> Option<Point> {
-        if !self.sizing || self.frame_area() == self.canvas() {
-            return None;
-        }
-        let scene = self.flyout_scene.as_ref()?;
-        let area = self.scene_area()?;
-        (scene.area().size() == area.size() && scene.origin.x != area.left).then_some(Point {
-            x: area.left,
-            y: area.top,
-        })
-    }
-
     /// Paints what the window shows under the open flyout (and round it, by the blur's reach),
     /// for its acrylic. None without acrylic.
     fn make_flyout_scene(&mut self) {
@@ -8823,20 +8767,17 @@ impl State {
                 None => Motion::SETTLED,
             };
             self.flyout_looks.add_to(&mut motion, self.frame_now());
-            let scene = self.flyout_scene.as_ref().map(|s| {
-                (
-                    s.target.as_image(),
-                    self.sizing_origin().unwrap_or(s.origin),
-                )
-            });
+            let scene = self
+                .flyout_scene
+                .as_ref()
+                .map(|s| (s.target.as_image(), s.origin));
             let behind = scene.as_ref().map(|(image, origin)| Behind {
                 image,
                 origin: *origin,
             });
-            let narrow = self.panel_during_resize(f);
             paint_flyout_with(
                 p,
-                narrow.as_ref().unwrap_or(f),
+                f,
                 self.dark,
                 self.accent,
                 self.flyout_focus,

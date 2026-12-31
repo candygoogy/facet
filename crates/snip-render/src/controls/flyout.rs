@@ -31,32 +31,6 @@ pub use format::{FormatAction, FormatBar, FormatMenu};
 
 const NARROW_PANEL: f32 = 232.;
 
-/// Frame and Spotlight share a breakpoint. Keep a little slack on the
-/// way down so a resize around the boundary can't repeatedly refit the image.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct PanelLayout {
-    wide: bool,
-}
-
-impl PanelLayout {
-    /// Track the editor client width in physical pixels at the given scale percent.
-    pub fn resize(&mut self, width: i32, scale: u32) {
-        self.wide = width >= dip_to_px(if self.wide { 948. } else { 980. }, scale);
-    }
-
-    /// As [`flyout`], using the editor row's current layout.
-    pub fn flyout(
-        self,
-        kind: FlyoutKind,
-        anchor: Rect,
-        bounds: Rect,
-        scale: u32,
-        style: &Style,
-    ) -> Flyout {
-        layout_flyout(kind, anchor, bounds, scale, style, !self.wide)
-    }
-}
-
 /// Which flyout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FlyoutKind {
@@ -332,19 +306,6 @@ pub fn flyout(
     scale_percent: u32,
     style: &Style,
 ) -> Flyout {
-    let mut layout = PanelLayout::default();
-    layout.resize(bounds.width() as i32, scale_percent);
-    layout.flyout(kind, anchor, bounds, scale_percent, style)
-}
-
-fn layout_flyout(
-    kind: FlyoutKind,
-    anchor: Rect,
-    bounds: Rect,
-    scale_percent: u32,
-    style: &Style,
-    narrow: bool,
-) -> Flyout {
     let px = |dip: f32| dip_to_px(dip, scale_percent);
     let width = px(2.0 * PAD) + px(COLUMNS as f32 * SWATCH + (COLUMNS - 1) as f32 * SWATCH_GAP);
     let inner = width - 2 * px(PAD);
@@ -360,6 +321,7 @@ fn layout_flyout(
         below: true,
     };
     let mut y = px(PAD);
+    let narrow = bounds.width() < px(980.) as u32;
     match kind {
         FlyoutKind::Spotlight(panel) => panel.layout(&mut f, bounds, narrow),
         FlyoutKind::Frame(panel) => panel.layout(&mut f, bounds, narrow),
