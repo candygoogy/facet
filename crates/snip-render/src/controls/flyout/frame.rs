@@ -227,7 +227,9 @@ impl FramePanel {
         let rgb = self.editing_rgb();
         // 330 DIP fits all three shape sliders on separate rows.
         let stacked_rgb = rgb && h >= 330. + 3. * RGB_ROW;
-        let short = h < 330. + if rgb { RGB_ROW } else { 0. };
+        // Keep Corners and Shadow on the same rows when the custom
+        // swatch opens or closes, including during the palette blend.
+        let short = h < 330. + RGB_ROW;
         let extra = if stacked_rgb {
             3. * RGB_ROW
         } else if rgb && !short {
@@ -257,7 +259,9 @@ impl FramePanel {
             space(126., 177.) + extra
         };
         let size = space(22., 26.);
-        let swatches_end = if rgb && short {
+        // Anchor Colour's swatches above the space for RGB. A fading
+        // preset must not cover the incoming channel labels.
+        let swatches_end = if self.look == 2 && short {
             sliders - 40.
         } else {
             sliders - extra
@@ -300,6 +304,11 @@ impl FramePanel {
                 }
             }
         }
+        let sliders = if short && self.look == 2 && !rgb {
+            swatches_end + 8.
+        } else {
+            sliders
+        };
         let ratio = h - space(46., 86.);
         let pitch = (ratio - space(4., 8.) - sliders) / if short { 2. } else { 3. };
         add(Slider(Space), 12., sliders, 220., pitch, false);

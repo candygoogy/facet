@@ -8,6 +8,51 @@ use snip_draw::{Tool, default_style};
 use snip_geometry::Size;
 
 #[test]
+fn narrow_panel_custom_colour_keeps_corners_and_shadow_apart() {
+    use std::time::{Duration, Instant};
+    let at = Instant::now();
+    for height in [393, 394, 420, 437, 438] {
+        let show = |swatch| {
+            panel(
+                100,
+                806,
+                height,
+                FramePanel {
+                    look: 2,
+                    on: true,
+                    swatch,
+                    ..Default::default()
+                },
+            )
+            .1
+        };
+        for (a, b) in [(0, 5), (5, 0)] {
+            let mut looks = crate::FlyoutLooks::new(true);
+            let f = show(b);
+            looks.update(Some(&show(a)), at);
+            looks.update(Some(&f), at);
+            let mut motion = Motion::SETTLED;
+            looks.add_to(&mut motion, at + Duration::from_millis(41));
+            let shown = f.resizing_frame(&motion).unwrap();
+            let row = |key| {
+                shown
+                    .controls
+                    .iter()
+                    .find(|c| c.id == ControlId::FrameItem(FrameItem::Slider(key)))
+                    .unwrap()
+                    .rect
+            };
+            assert!(
+                row(FrameSlider::Corners)
+                    .intersect(&row(FrameSlider::Shadow))
+                    .is_none(),
+                "{height} to {b}"
+            );
+        }
+    }
+}
+
+#[test]
 fn narrow_panels_keep_stacked_tracks_and_reachable_controls() {
     for scale in [100, 125, 150, 175, 200, 225, 250] {
         let px = |d| dip_to_px(d, scale);

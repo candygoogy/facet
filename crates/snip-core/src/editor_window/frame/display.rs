@@ -170,6 +170,7 @@ pub(super) struct Display {
     shadow: Option<(preview::Edge, Image)>,
     job: Option<Receiver<(Option<Atlas>, Option<Wall>)>>,
     travel: Option<(Position, Instant, bool)>,
+    pub(super) widening: bool,
     painting: Option<Position>,
 }
 
@@ -231,6 +232,7 @@ impl State {
         let travel =
             (self.animations && !direct && before != to).then_some((before, now, to.amount == 0.));
         self.active_frame().display.travel = travel;
+        self.active_frame().display.widening = false;
     }
 
     pub(in crate::editor_window) fn stop_frame_motion(&mut self) {
@@ -278,6 +280,24 @@ impl State {
             return Some(sample);
         }
         self.sheet().map(|_| self.destination())
+    }
+
+    // Keep the entire narrow panel at the right margin until the moving
+    // picture has made room for the wide one. Use the current height and
+    // choices even if the window keeps resizing during the glide.
+    pub(in crate::editor_window) fn panel_during_resize(
+        &self,
+        f: &snip_render::Flyout,
+    ) -> Option<snip_render::Flyout> {
+        let display = &self.framing.as_ref()?.display;
+        if !display.widening
+            || display.travel.is_none()
+            || display.painting?.sheet.right <= self.frame_area().right as f32
+            || !matches!(f.kind, FlyoutKind::Frame(_) | FlyoutKind::Spotlight(_))
+        {
+            return None;
+        }
+        self.markup.narrow_flyout(f.kind, &self.layout)
     }
 
     pub(in crate::editor_window) fn painted_view(&self) -> Option<ViewTransform> {

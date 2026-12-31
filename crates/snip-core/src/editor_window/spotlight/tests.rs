@@ -43,6 +43,276 @@ fn paint(s: &mut State) -> Bitmap {
     pixels
 }
 
+#[test]
+fn narrow_panel_acrylic_follows_a_resize_without_resampling_every_width() {
+    let e = editor();
+    let mut s = e.state.borrow_mut();
+    s.scale = 100;
+    s.client = Size { w: 806, h: 610 };
+    s.acrylic = true;
+    s.relayout();
+    s.toggle_spot();
+    s.place_frame_panel();
+    s.collect_changes();
+    s.refresh_glass();
+    let count = s.flyout_scenes.get();
+    assert!(count > 0);
+    s.handle(WM_ENTERSIZEMOVE, WPARAM(0), LPARAM(0));
+    for w in 807..813 {
+        s.client.w = w;
+        s.relayout();
+        s.place_frame_panel();
+        s.fit();
+        s.collect_changes();
+        s.refresh_glass();
+        assert_eq!(s.sizing_origin().unwrap().x, s.scene_area().unwrap().left);
+    }
+    assert_eq!(s.flyout_scenes.get(), count);
+    s.handle(WM_EXITSIZEMOVE, WPARAM(0), LPARAM(0));
+    s.refresh_glass();
+    assert_eq!(s.flyout_scenes.get(), count + 1);
+    assert_eq!(
+        s.flyout_scene.as_ref().unwrap().key,
+        s.canvas_key(s.scene_area().unwrap())
+    );
+}
+
+#[test]
+fn narrow_panel_spotlight_clips_the_draft_and_release_to_the_viewport() {
+    let e = with_picture(Bitmap::new(Size { w: 1200, h: 900 }));
+    let mut s = e.state.borrow_mut();
+    s.scale = 100;
+    s.client = Size { w: 806, h: 610 };
+    s.relayout();
+    s.toggle_spot();
+    s.place_frame_panel();
+    s.set_view(Zoom { factor: 1. }, PointF { x: 0., y: 48. });
+    let start = Point { x: 510, y: 420 };
+    let end = Point { x: 670, y: 500 };
+    assert!(!s.on_picture(end));
+    let expected = rect(510, 372, 550, 452);
+    for moved in [false, true] {
+        s.left_down(start, Mods::default());
+        if moved {
+            s.mouse_move(end, Mods::default(), MK_LBUTTON);
+            assert_eq!(s.spot.as_ref().unwrap().drag.unwrap().area, Some(expected));
+        }
+        s.left_up(end, Mods::default());
+        assert_eq!(s.markup.doc.spotlight().unwrap().lights[0].rect, expected);
+        s.spot_item(SpotItem::Clear, Point::default());
+    }
+    // A zoom that moves the anchor out of sight cancels the draft.
+    s.left_down(start, Mods::default());
+    s.mouse_move(end, Mods::default(), MK_LBUTTON);
+    s.set_view(Zoom { factor: 2. }, PointF { x: 0., y: 48. });
+    s.left_up(end, Mods::default());
+    assert!(!s.dragging_light());
+    assert!(s.markup.doc.spotlight().is_none());
+}
+
+#[test]
+fn narrow_panel_spotlight_keyboard_uses_the_visible_source() {
+    let e = with_picture(Bitmap::new(Size { w: 1200, h: 900 }));
+    let mut s = e.state.borrow_mut();
+    s.scale = 100;
+    s.client = Size { w: 806, h: 610 };
+    s.relayout();
+    s.toggle_spot();
+    s.place_frame_panel();
+    s.set_view(Zoom { factor: 1. }, PointF { x: 0., y: 48. });
+    s.flyout_focus = Some(ControlId::SpotItem(SpotItem::Blur));
+    assert!(s.focus_key(VK_TAB.0, ArrowMods::default(), false));
+    let at = s.spot.as_ref().unwrap().keyboard.unwrap();
+    assert_eq!(at, Point { x: 275, y: 281 });
+    assert!(s.focus_key(VK_SPACE.0, ArrowMods::default(), false));
+    for _ in 0..32 {
+        for key in [VK_RIGHT, VK_DOWN] {
+            assert!(s.focus_key(
+                key.0,
+                ArrowMods {
+                    ctrl: true,
+                    ..Default::default()
+                },
+                false
+            ));
+        }
+    }
+    let expected = rect(275, 281, 549, 561);
+    assert_eq!(s.spot.as_ref().unwrap().drag.unwrap().area, Some(expected));
+    assert!(s.focus_key(VK_SPACE.0, ArrowMods::default(), false));
+    assert_eq!(s.markup.doc.spotlight().unwrap().lights[0].rect, expected);
+    // Changing the view may hide a saved light but never rewrites it.
+    s.set_view(Zoom { factor: 2. }, PointF { x: 0., y: 48. });
+    assert_eq!(s.markup.doc.spotlight().unwrap().lights[0].rect, expected);
+    assert!(s.spot.as_ref().unwrap().keyboard.is_none());
+}
+
+#[test]
+fn narrow_panel_thumb_press_preserves_an_exact_keyboard_value() {
+    use snip_render::{FrameItem, FrameSlider};
+    for w in [806, 1200] {
+        let e = editor();
+        let mut s = e.state.borrow_mut();
+        s.scale = 100;
+        s.client = Size { w, h: 420 };
+        s.relayout();
+        s.fit();
+        s.frame_style.look = snip_settings::frame::Look::Colour;
+        s.frame_style.colour = 5;
+        s.frame_style.custom = [254, 211, 213];
+        s.toggle_frame();
+        s.expand_frame();
+        s.place_frame_panel();
+        let id = ControlId::FrameItem(FrameItem::Slider(FrameSlider::Red));
+        let slider = s.markup.flyout.as_ref().unwrap().slider_for(id).unwrap();
+        let r = slider.thumb;
+        for x in [(r.left + r.right) / 2, r.left + 1] {
+            let p = Point {
+                x,
+                y: (r.top + r.bottom) / 2,
+            };
+            s.left_down(p, Mods::default());
+            if x == r.left + 1 {
+                s.mouse_move(p, Mods::default(), MK_LBUTTON);
+            }
+            s.left_up(p, Mods::default());
+            assert_eq!(s.frame_style.custom[0], 254, "width {w}, x={x}");
+        }
+        let p = Point {
+            x: slider.track.left,
+            y: slider.track.top,
+        };
+        s.left_down(
+            Point {
+                x: (r.left + r.right) / 2,
+                y: p.y,
+            },
+            Mods::default(),
+        );
+        s.left_up(p, Mods::default());
+        assert_eq!(s.frame_style.custom[0], 0);
+        s.toggle_spot();
+        s.place_frame_panel();
+        let id = ControlId::SpotItem(SpotItem::Dim);
+        let dim = |s: &State| s.markup.flyout.as_ref().unwrap().slider_for(id).unwrap();
+        let original = dim(&s);
+        let p = Point {
+            x: original.thumb.left + 1,
+            y: original.track.top,
+        };
+        s.left_down(p, Mods::default());
+        s.left_up(p, Mods::default());
+        assert_eq!(dim(&s).value, original.value);
+    }
+}
+
+fn check_panel_crossing(fitted: bool) {
+    for spot in [false, true] {
+        let mut picture = Bitmap::new(if fitted {
+            Size { w: 1200, h: 700 }
+        } else {
+            Size { w: 256, h: 128 }
+        });
+        picture.bgra.as_chunks_mut::<4>().0.fill([0, 0, 255, 255]);
+        let e = with_picture(picture);
+        let s = &mut *e.state.borrow_mut();
+        s.scale = 100;
+        s.client = Size { w: 806, h: 610 };
+        s.relayout();
+        s.fit();
+        s.frame_style.look = snip_settings::frame::Look::Colour;
+        s.frame_style.colour = 5;
+        s.frame_style.custom = [255, 0, 0];
+        s.frame_style.space = 52;
+        s.toggle_frame();
+        if !fitted {
+            s.key(EditorKey::ZoomIn);
+        }
+        if spot {
+            s.toggle_spot();
+        } else {
+            s.expand_frame();
+        }
+        s.place_frame_panel();
+        s.collect_changes();
+        s.finish_frame();
+        s.animations_changed(true);
+        let resize = |s: &mut State, width| {
+            s.client.w = width;
+            s.relayout();
+            s.place_frame_panel();
+            if s.fitted {
+                s.fit()
+            } else {
+                s.clamp()
+            }
+            s.collect_changes();
+        };
+        let mut start = Instant::now();
+        for (from, to) in [(979, 980), (948, 947)] {
+            s.frame_clock = Some(start);
+            resize(s, from);
+            let before = s.shown();
+            resize(s, to);
+            let after = s.shown();
+            assert_ne!(before, after);
+            assert_eq!(s.frame_before(start).sheet, before);
+            let mut target = s.renderer.offscreen(s.client).unwrap();
+            for ms in [0, 16, 41, 84, 166, 251] {
+                let now = start + Duration::from_millis(ms);
+                s.frame_clock = Some(now);
+                s.flyout_looks.update(s.markup.flyout.as_ref(), now);
+                s.sample_frame(now);
+                let sheet = s.frame_position(Some(now)).unwrap().sheet;
+                let f = s.markup.flyout.as_ref().unwrap();
+                let panel = s.panel_during_resize(f).as_ref().unwrap_or(f).rect;
+                assert_eq!(panel.right, to as i32 - 12);
+                assert!(sheet.right < panel.left as f32);
+                s.paint_into(&mut target, None).unwrap();
+                s.finish_frame_paint();
+                let image = target.read_back().unwrap();
+                let y = ((sheet.top + sheet.bottom) / 2.) as u32;
+                let x = sheet.right.floor() as u32 - 2;
+                let pixel = image.pixel(x, y).unwrap();
+                assert_ne!(
+                    image.pixel((panel.right - 6) as u32, y),
+                    image.pixel(to - 1, y)
+                );
+                assert!(
+                    pixel[2] > 200 && pixel[1] < 20,
+                    "spot {spot} {to} at {ms} ms: sheet {sheet:?} under panel at {x},{y}: {pixel:?}"
+                );
+                if ms == 41 {
+                    assert!(
+                        sheet.right > before.right.min(after.right)
+                            && sheet.right < before.right.max(after.right)
+                    );
+                }
+                if ms == 251 {
+                    assert_eq!(sheet, after);
+                }
+            }
+            start += Duration::from_millis(300);
+        }
+        s.animations_changed(false);
+        for width in [980, 947] {
+            resize(s, width);
+            assert!(!s.frame_running(start));
+            assert_eq!(s.frame_before(start).sheet, s.shown());
+        }
+    }
+}
+
+#[test]
+fn narrow_panel_crossing_keeps_the_fitted_sheet_clear() {
+    check_panel_crossing(true);
+}
+
+#[test]
+fn narrow_panel_crossing_moves_a_manually_zoomed_sheet_smoothly() {
+    check_panel_crossing(false);
+}
+
 // The board's 809 by 615 window has an 806 by 583 client, and a
 // 778 by 648 capture with 52 source pixels of frame on each side.
 #[test]
