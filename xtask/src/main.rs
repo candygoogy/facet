@@ -2,18 +2,20 @@
 //!
 //! `cargo xtask check` runs the formatter check, the lints (the workspace's every target,
 //! then the shipped programs without their tests' `test-hooks` feature), the tests, the
-//! licence check, the boundary check, the local-path check, the tools' build check (built
-//! as `cargo xtask e2e` builds them, the programs hold the test hooks' marker) and the
+//! licence check, the boundary check, the local-path check, the size check, the tools'
+//! build check (built as `cargo xtask e2e` builds them, the programs hold the test hooks' marker) and the
 //! shipped-programs check (`shipped.rs`: built as the installer builds them, they hold
 //! neither that marker nor any developer or test variable's name), in that order, and stops
 //! at the first failure. The tests run under cargo-nextest
 //! (one process per test, in parallel) when it is installed, else under `cargo test`; doc
 //! tests are skipped either way, as the workspace has none.
-//! `cargo xtask quick` runs through the local-path check for the edit loop.
+//! `cargo xtask quick` runs through the size check for the edit loop.
 //! The global shortcut tests and the two release builds still run in `check` before every commit.
 //!
 //! `cargo xtask boundaries` checks crate dependency boundaries (`boundaries.rs`),
 //! `cargo xtask paths` scans tracked files for local workspace paths (`paths.rs`),
+//! `cargo xtask sizes [--update]` keeps files, functions and copied blocks from growing
+//! (`sizes.rs`),
 //! `cargo xtask shipped` runs the shipped-programs check alone (`shipped.rs`), and
 //! `cargo xtask bench-diff <base> <new> [--fail-pct <N>]` compares two benchmark reports
 //! (`bench_diff.rs`).
@@ -47,9 +49,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
-use xtask::{bench_diff, boundaries, licences, paths, regsnap, shipped, uselog};
+use xtask::{bench_diff, boundaries, licences, paths, regsnap, shipped, sizes, uselog};
 
-const USAGE: &str = "usage: cargo xtask check | quick | licences | boundaries | paths | shipped | check-payload [<folder>] | bench-diff <base> <new> [--fail-pct <N>] | regsnap <file> | regdiff <before> <after> | e2e [--debug] [--unfocused] [--only <groups>] [--dir <folder>] [--build-only] \n                     | bench [--runs N] [--idle-minutes M] [--tool snip|snipping-tool] \n                     [--unfocused] [--gap-seconds N|--pause-s N] [--prefix-lead-ms N] [--grant-foreground] [--scenario picker|pin] [--region full]
+const USAGE: &str = "usage: cargo xtask check | quick | licences | boundaries | paths | sizes [--update] | shipped | check-payload [<folder>] | bench-diff <base> <new> [--fail-pct <N>] | regsnap <file> | regdiff <before> <after> | e2e [--debug] [--unfocused] [--only <groups>] [--dir <folder>] [--build-only] \n                     | bench [--runs N] [--idle-minutes M] [--tool snip|snipping-tool] \n                     [--unfocused] [--gap-seconds N|--pause-s N] [--prefix-lead-ms N] [--grant-foreground] [--scenario picker|pin] [--region full]
                      [--out <file>] [--dir <folder>] | uselog [--since <date>] [--log <path>] | hidden [nextest args] | smooth [--only <name,...>] [--no-recorder] \n                     [--unfocused] [--split] [--out <file>] [--dir <folder>] [--help] \n                     | rec-test [--seconds N] [--countdown-runs N] [--out <file>] [--dir <folder>] [--help] 
                      | soak --active|--passive --hours N [--interval-minutes M] 
                      [--with-recording] [--with-ui] [--with-editor] [--out <file>] [--help] 
@@ -85,6 +87,8 @@ fn main() -> ExitCode {
             check_boundaries(&metadata)
         })),
         ["paths"] => report(workspace_root().and_then(|root| check_paths(&root))),
+        ["sizes"] => report(workspace_root().and_then(|root| check_sizes(&root))),
+        ["sizes", "--update"] => report(workspace_root().and_then(|root| update_sizes(&root))),
         ["shipped"] => report(workspace_root().and_then(|root| check_shipped(&cargo(), &root))),
         ["check-payload"] => report(
             workspace_root()
@@ -159,6 +163,7 @@ enum Step {
     Licences,
     Boundaries,
     Paths,
+    Sizes,
     Hooks,
     Shipped,
 }
@@ -199,6 +204,7 @@ const STEPS: &[(&str, Step)] = &[
     ("licences", Step::Licences),
     ("boundaries", Step::Boundaries),
     ("paths", Step::Paths),
+    ("sizes", Step::Sizes),
     ("hooks", Step::Hooks),
     ("shipped", Step::Shipped),
 ];
@@ -245,6 +251,7 @@ fn check(quick: bool) -> Result<(), String> {
                     .and_then(check_boundaries)
             }
             Step::Paths => check_paths(&root),
+            Step::Sizes => check_sizes(&root),
             Step::Hooks => check_hooks(&cargo, &root),
             Step::Shipped => check_shipped(&cargo, &root),
         };
@@ -537,6 +544,50 @@ fn check_paths(root: &Path) -> Result<(), String> {
         "{} local workspace path leak(s) in tracked files",
         leaks.len()
     ))
+}
+
+fn read_sizes(root: &Path) -> Result<sizes::Sizes, String> {
+    let list = std::fs::read_to_string(root.join(sizes::LIST))
+        .map_err(|e| format!("cannot read {}: {e}", sizes::LIST))?;
+    sizes::Sizes::parse(&list).map_err(|e| format!("{}: {e}", sizes::LIST))
+}
+
+fn check_sizes(root: &Path) -> Result<(), String> {
+    let list = read_sizes(root)?;
+    let now = sizes::Sizes::measure(&sizes::read(root)?);
+    let problems = list.problems(&now);
+    let outdated = list.outdated(&now);
+    for line in problems.iter().chain(&outdated) {
+        eprintln!("  {line}");
+    }
+    if !problems.is_empty() {
+        return Err(format!(
+            "{} place(s) over the size limits. If you moved or split listed code, \
+             run `cargo xtask sizes --update`",
+            problems.len()
+        ));
+    }
+    if !outdated.is_empty() {
+        return Err(format!(
+            "{} listed place(s) got smaller: run `cargo xtask sizes --update` to keep it so",
+            outdated.len()
+        ));
+    }
+    Ok(())
+}
+
+fn update_sizes(root: &Path) -> Result<(), String> {
+    let now = sizes::Sizes::measure(&sizes::read(root)?);
+    let list = read_sizes(root)?.updated(&now).map_err(|refused| {
+        for line in &refused {
+            eprintln!("  {line}");
+        }
+        format!("{} is unchanged: it never lets code grow", sizes::LIST)
+    })?;
+    std::fs::write(root.join(sizes::LIST), list.to_string())
+        .map_err(|e| format!("cannot write {}: {e}", sizes::LIST))?;
+    println!("xtask: wrote {}", sizes::LIST);
+    Ok(())
 }
 
 #[cfg(test)]

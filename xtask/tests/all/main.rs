@@ -6,3 +6,4 @@ mod bench_diff;
 mod boundaries;
 mod licences;
 mod paths;
+mod sizes;

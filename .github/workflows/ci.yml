@@ -121,6 +121,10 @@ jobs:
       - name: cargo xtask boundaries
         run: cargo xtask boundaries
 
+      # Files, functions and copied blocks don't grow back (xtask/src/sizes.rs).
+      - name: cargo xtask sizes
+        run: cargo xtask sizes
+
       # Generate THIRD-PARTY.txt and stage xtask.exe while release builds are still running,
       # so the installer job needs no Rust toolchain or cargo cache of its own.
       - name: Stage packaging notices and xtask

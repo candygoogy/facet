@@ -6,6 +6,7 @@ pub mod licences;
 pub mod paths;
 pub mod regsnap;
 pub mod shipped;
+pub mod sizes;
 pub mod uselog;
 
 /// The folder for measurement reports written without `--out`: `SNIP_RESULTS_DIR` when it
