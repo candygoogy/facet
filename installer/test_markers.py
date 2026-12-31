@@ -42,7 +42,7 @@ OutputBaseFilename=markers
 WRAPPERS = r"""
 var
   Root, Temporary, Selected, Restored: String;
-  Steps, StopAt, FailAt, BadWrites, Writes, Warnings, Waits, Lingers: Integer;
+  Steps, StopAt, FailAt, BadWrites, Writes, Warnings, Waits, Waited, Lingers: Integer;
   Lingering: THandle;
   Dead: Boolean;
   Lines: TStringList;
@@ -80,7 +80,7 @@ end;
 { Core has ended, but its program stays in use for this many waits. }
 procedure TestSleep(Milliseconds: Integer);
 begin
-  Waits := Waits + 1;
+  Waits := Waits + 1; Waited := Waited + Milliseconds;
   if (Waits = Lingers) and (Lingering <> 0) then
   begin
     CloseHandle(Lingering); Lingering := 0;
@@ -147,7 +147,7 @@ begin
   Followed := False; FolderHandle := 0;
 end;
 { R<stop> recovers, S<stop> runs Setup, X uninstalls. F<file> fails an extraction. T<files> replaces the
-  files while the next Setup unpacks. G<waits> keeps Core's program in use. I<line> chooses the folder
+  files while the next Setup unpacks. G<file><waits> keeps a program in use, Q tells how long Setup waited. I<line> chooses the folder
   for the copy registered in that line of folders.txt, or in the case's own folder. The rest makes markers. }
 procedure Act(const Kind, Arg: String);
 var Good: Boolean; Message, Folder: String; I: Integer; Registered: TArrayOfString;
@@ -158,10 +158,11 @@ begin
     'T': Restored := Arg;
     'G': begin
         { As Windows does for a running program: others can read and rename it, not write. }
-        Waits := 0; Lingers := StrToInt(Arg);
-        Lingering := OpenPayload(Root + Payload[0], $80000000, 5, 0, 3, 0, 0);
+        Lingers := StrToInt(Copy(Arg, 2, 9));
+        Lingering := OpenPayload(Root + Payload[StrToInt(Copy(Arg, 1, 1))], $80000000, 5, 0, 3, 0, 0);
         if Lingering = $FFFFFFFF then RaiseException('linger');
       end;
+    'Q': Lines.Add('Q|0|ok|' + IntToStr(Waited) + '|');
     'L': for I := 0 to 8 do
         if Arg[I + 1] <> '-' then SaveStringToFile(Root + Payload[I], AnsiString(Arg[I + 1]), False);
     'P': begin
@@ -238,7 +239,7 @@ begin
   for I := 0 to GetArrayLength(Cases) - 1 do
   begin
     Root := Base + IntToStr(I) + '\'; CreateDir(Base + IntToStr(I));
-    FailAt := -1; StopAt := -1; Dead := False; Restored := '';
+    FailAt := -1; StopAt := -1; Dead := False; Restored := ''; Waits := 0; Waited := 0;
     LetGo();
     RecoverPayload();
     Lines.Add('case');
@@ -393,12 +394,27 @@ class MarkerTests(unittest.TestCase):
                     self.assertEqual(again[1:3], ["ok", "BBBBBBBBB"])
 
     def test_a_program_that_is_still_ending_is_waited_for(self):
-        short, long, free = self.run_cases("LAAAAAAAAA G30 S", "LAAAAAAAAA G100000 S", "LAAAAAAAAA S")
-        self.assertEqual(short[0][1:3], ["ok", "BBBBBBBBB"])
+        programs = [i for i, name in enumerate(NAMES) if name.endswith(".exe")]
+        self.assertEqual(len(programs), 4)
+        for file, (swap, waited) in zip(programs, self.run_cases(*(f"LAAAAAAAAA G{i}30 S Q" for i in programs))):
+            with self.subTest(ending=NAMES[file]):
+                self.assertEqual(swap[1:3], ["ok", "BBBBBBBBB"])
+                self.assertEqual(waited[2], "3000")
         # One that never ends leaves the old release as it was.
-        self.assertEqual(long[0][1:3], ["failed", "AAAAAAAAA"])
-        self.assertTrue(long[0][3].startswith("facet.exe: File in use."), long[0][3])
-        self.assertEqual(free[0][1:3], ["ok", "BBBBBBBBB"])
+        for file, (swap, waited) in zip(programs, self.run_cases(*(f"LAAAAAAAAA G{i}99999 S Q" for i in programs))):
+            with self.subTest(running=NAMES[file]):
+                self.assertEqual(swap[1:3], ["failed", "AAAAAAAAA"])
+                self.assertTrue(swap[3].startswith(f"{NAMES[file]}: File in use."), swap[3])
+                self.assertEqual(waited[2], "15000")
+
+    def test_nothing_else_is_waited_for(self):
+        """Neither free programs, nor missing ones, nor a data file in use."""
+        data = NAMES.index("LICENSE-MIT")
+        missing = "".join("-" if name.endswith(".exe") and i else "A" for i, name in enumerate(NAMES))
+        for case, result in (("LAAAAAAAAA", "ok"), (f"L{missing}", "ok"), (f"LAAAAAAAAA G{data}99999", "failed")):
+            with self.subTest(case):
+                swap, waited = self.run_cases(f"{case} S Q")[0]
+                self.assertEqual((swap[1], waited[2]), (result, "0"))
 
     def test_failed_repairs_give_the_reason_and_leave_one_partial_copy(self):
         damaged = "L----BBBBB P0:AA-AA-AAA:BBBB-----"

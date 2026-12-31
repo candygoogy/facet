@@ -449,8 +449,9 @@ begin
       if not DeleteFile(Temp) then Log('Temporary cleanup deferred for ' + Payload[I]);
     end;
 
-    CheckUninstallLogs(Dir);
+    { Wait first: whatever is checked before it can change meanwhile. }
     WaitForPrograms(Dir);
+    CheckUninstallLogs(Dir);
     { Unpacking takes a moment. Other files can have come into the folder meanwhile. }
     if FolderChanged() then RaiseException(ChangedMessage);
     SetArrayLength(Guards, GetArrayLength(Payload));
