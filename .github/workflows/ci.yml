@@ -183,10 +183,11 @@ jobs:
       # cache-workspace-crates stays false so only compiled dependencies are saved.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: test-${{ matrix.suite }}
+          # Both suites compile the same crates, so they share the core suite's cache.
+          key: test-core
           cache-bin: false
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.suite == 'core' }}
 
       - name: Use cached crates offline when complete
         shell: pwsh
