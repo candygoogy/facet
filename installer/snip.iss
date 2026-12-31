@@ -381,6 +381,28 @@ begin
   Result := Followed and PathSame(PreviousDir, ExpandConstant('{app}')) and not HoldsFacet(PreviousDir);
 end;
 
+{ A program can hold its file for some seconds after it has let go of its mutex: Core up to
+  0.9.0 can crash as it ends. Waits up to 15 s in all. GuardFile then takes the files, or
+  says which one is in use. }
+procedure WaitForPrograms(const Dir: String);
+var
+  I, Waited: Integer;
+  Handle: THandle;
+begin
+  Waited := 0;
+  for I := 0 to GetArrayLength(Payload) - 1 do
+    while SameText(ExtractFileExt(Payload[I]), '.exe') do
+    begin
+      Handle := OpenPayload(Dir + Payload[I], $40000000, 4, 0, 3, $200000, 0);
+      if Handle <> $FFFFFFFF then CloseHandle(Handle);
+      { 32: in use. Waiting helps against nothing else. }
+      if (Handle <> $FFFFFFFF) or (DLLGetLastError <> 32) or (Waited >= 15000) then Break;
+      if Waited = 0 then Log('Waiting for ' + Payload[I] + ' to end');
+      Sleep(100);
+      Waited := Waited + 100;
+    end;
+end;
+
 procedure ReplacePayload();
 var
   Dir, Work, Temp, Staged, Failure: String;
@@ -427,6 +449,8 @@ begin
       if not DeleteFile(Temp) then Log('Temporary cleanup deferred for ' + Payload[I]);
     end;
 
+    { Wait first: whatever is checked before it can change meanwhile. }
+    WaitForPrograms(Dir);
     CheckUninstallLogs(Dir);
     { Unpacking takes a moment. Other files can have come into the folder meanwhile. }
     if FolderChanged() then RaiseException(ChangedMessage);

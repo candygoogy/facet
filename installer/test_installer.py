@@ -236,7 +236,9 @@ class InstallerTests(unittest.TestCase):
         self.assertLess(swap.index("if FolderChanged() then RaiseException(ChangedMessage);"), swap.index("{app}"))
         # Again once everything is unpacked, before the first installed file is taken.
         again = swap.rindex("if FolderChanged() then RaiseException(ChangedMessage);")
-        self.assertLess(swap.index("ExtractTemporaryFile("), again)
+        self.assertLess(swap.index("ExtractTemporaryFile("), swap.index("WaitForPrograms("))
+        self.assertLess(swap.index("WaitForPrograms("), swap.index("CheckUninstallLogs("))
+        self.assertLess(swap.index("CheckUninstallLogs("), again)
         self.assertLess(again, swap.index("GuardFile("))
 
     def test_restart_requires_a_known_complete_installation(self):
