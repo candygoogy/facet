@@ -150,15 +150,28 @@ pub fn paper(background: &Background, size: Size, hue: Option<f32>, limit: Size)
             };
             let wall = Wall::scaled(image, reduced, *blur, factor)?;
             let mut out = blank(reduced)?;
-            for (j, row) in out
-                .bgra
-                .chunks_exact_mut(reduced.w as usize * 4)
-                .enumerate()
-            {
-                for (i, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    *p = wall.at(i as f32 + 0.5, j as f32 + 0.5);
-                }
-            }
+            let row = reduced.w as usize;
+            let paint = |first: usize, rows: &mut [[u8; 4]]| {
+                let mut brush = Brush::default();
+                let area = Rect {
+                    left: 0,
+                    top: first as i32,
+                    right: reduced.w as i32,
+                    bottom: (first + rows.len() / row) as i32,
+                };
+                wall.parts(area, |part| {
+                    for y in part.top..part.bottom {
+                        let line = &mut rows[(y as usize - first) * row..][..row];
+                        for x in part.left..part.right {
+                            line[x as usize] = wall.at(&mut brush, x as f32 + 0.5, y as f32 + 0.5);
+                        }
+                    }
+                    (!brush.failed).then_some(())
+                })
+            };
+            let pixels = out.bgra.as_chunks_mut::<4>().0;
+            let cut = |end: usize| wall.rows_end(end as i32 - 1, reduced.h as i32) as usize;
+            split_rows(pixels, row, cut, paint).or_else(|| paint(0, pixels))?;
             return Some(out);
         }
         _ => return None,
