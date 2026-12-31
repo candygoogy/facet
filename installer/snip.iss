@@ -53,9 +53,10 @@ SetupIconFile=..\assets\snip.ico
 VersionInfoVersion={#AppVersion}
 ; Per user even if started as administrator. {autopf} is {userpf}.
 PrivilegesRequired=lowest
-DefaultDirName={autopf}\Facet
-; Not the folder of the copy installed before: an upgrade of snip moves from Programs\snip to
-; Programs\Facet, and [InstallDelete] empties the old folder.
+; Programs\Facet, or the folder of the copy installed before once InstallDir has proven that it
+; still holds Facet. Never on Inno's own word: the folder can belong to something else by now,
+; and an upgrade of snip moves from Programs\snip, which [InstallDelete] empties.
+DefaultDirName={code:InstallDir}
 UsePreviousAppDir=no
 DisableDirPage=yes
 DisableProgramGroupPage=yes
@@ -131,10 +132,14 @@ const
   SavedPrefix = StageFolder + '.saved-';
   RepairMessage = 'Setup could not restore Facet, so run Setup again before opening Facet.';
   CloseMessage = 'Close Facet and any open clips, then try again.';
+  ChangedMessage = 'The folder Facet was installed in has changed. Run Facet Setup again.';
 
 var
   DeleteSettings: Boolean;
   Relaunch, RestartOnFailure, ReopenWindow: Boolean;
+  { Setup chose the folder of the copy installed before (InstallDir) and keeps it open. }
+  Followed: Boolean;
+  FolderHandle: THandle;
   { The folder of the copy installed before this Setup ran, from its uninstall entry, without
     a trailing backslash; empty when there is none. }
   PreviousDir: String;
@@ -259,6 +264,12 @@ begin
   FindClose(Entry);
 end;
 
+procedure NamePayload();
+begin
+  Payload := ['facet.exe', 'facet-ui.exe', 'facet-update.exe', 'facet-video.exe',
+    'text-find.onnx', 'text-read.onnx', 'THIRD-PARTY.txt', 'LICENSE-MIT', 'LICENSE-APACHE'];
+end;
+
 function RecoverPayload(): Boolean;
 var
   Dir, Work, Dest, Saved: String;
@@ -270,8 +281,7 @@ begin
   Result := False;
   NeedsRepair := False;
   RecoveryMessage := RepairMessage;
-  Payload := ['facet.exe', 'facet-ui.exe', 'facet-update.exe', 'facet-video.exe',
-    'text-find.onnx', 'text-read.onnx', 'THIRD-PARTY.txt', 'LICENSE-MIT', 'LICENSE-APACHE'];
+  NamePayload();
   Dir := ExpandConstant('{app}\');
   { SetupMutex covers one session. Hold this folder's mutex across sessions until exit. }
   if PayloadMutex = 0 then
@@ -363,16 +373,27 @@ begin
   CloseHandle(Handle);
 end;
 
+function HoldsFacet(const Dir: String): Boolean; forward;
+
+{ Asked before each step that changes the folder Setup followed. }
+function FolderChanged(): Boolean;
+begin
+  Result := Followed and PathSame(PreviousDir, ExpandConstant('{app}')) and not HoldsFacet(PreviousDir);
+end;
+
 procedure ReplacePayload();
 var
   Dir, Work, Temp, Staged, Failure: String;
   I: Integer;
   Free, Total, Size: Int64;
-  Existing: Boolean;
+  Existing, Taken: Boolean;
   Guards: array of THandle;
 begin
+  { Setup can also have waited for other programs to close. }
+  if FolderChanged() then RaiseException(ChangedMessage);
   Dir := ExpandConstant('{app}\');
   if not DirExists(Dir) then Exit;
+  Taken := False;
   Existing := NeedsRepair;
   for I := 0 to GetArrayLength(Payload) - 1 do
     if Present(Dir + Payload[I]) then Existing := True;
@@ -407,6 +428,8 @@ begin
     end;
 
     CheckUninstallLogs(Dir);
+    { Unpacking takes a moment. Other files can have come into the folder meanwhile. }
+    if FolderChanged() then RaiseException(ChangedMessage);
     SetArrayLength(Guards, GetArrayLength(Payload));
     try
       for I := 0 to GetArrayLength(Payload) - 1 do
@@ -414,6 +437,7 @@ begin
           Guards[I] := GuardFile(Dir + Payload[I])
         else if not CreateDir(Work + Payload[I] + '.absent') then
           RaiseException('Setup could not record missing file ' + Payload[I]);
+      Taken := True;
       { Retire Core and the Start menu target first. Publish them last. }
       for I := 0 to GetArrayLength(Payload) - 1 do
         if Guards[I] <> 0 then MovePayload(Dir + Payload[I], Work + Payload[I] + '.old');
@@ -427,6 +451,14 @@ begin
     Failure := GetExceptionMessage();
     if Failure = '' then Failure := 'Setup could not replace Facet.';
     Log(Failure);
+  end;
+  { Nothing installed was taken yet, and what is there now isn't ours to recover. Take back
+    only the new files. }
+  if (Failure <> '') and not Taken and FolderChanged() then
+  begin
+    for I := 0 to GetArrayLength(Payload) - 1 do DeleteFile(Work + Payload[I] + '.new');
+    RemoveDir(Dir + StageFolder);
+    RaiseException(Failure);
   end;
   if not RecoverPayload() or NeedsRepair then
   begin
@@ -665,6 +697,9 @@ var
   Code, WindowProcess: Integer;
   Prepared: Boolean;
 begin
+  { Setup can wait at its last page for hours. }
+  Result := ChangedMessage;
+  if FolderChanged() then Exit;
   if not RecoverPayload() then
   begin
     Result := RecoveryMessage;
@@ -911,6 +946,97 @@ begin
   end;
 end;
 
+function VersionInfoSize(const Name: String; var Zero: DWORD): DWORD;
+external 'GetFileVersionInfoSizeW@version.dll stdcall setuponly';
+function ReadVersionInfo(const Name: String; Zero, Size: DWORD; Data: String): BOOL;
+external 'GetFileVersionInfoW@version.dll stdcall setuponly';
+
+{ True for a program whose version information names the product Facet. facet-update.exe has none.
+  The name and its value are UTF-16 with a zero after each and one more to align the value. }
+function IsFacet(const Name: String): Boolean;
+var
+  Size, Zero: DWORD;
+  Data: String;
+begin
+  Result := False;
+  { A missing name, a folder or a link. }
+  if (FileAttributes(Name) and $410) <> 0 then Exit;
+  Size := VersionInfoSize(Name, Zero);
+  if (Size = 0) or (Size > 65536) then Exit;
+  SetLength(Data, Size div 2 + 1);
+  if ReadVersionInfo(Name, 0, Size, Data) then
+    Result := Pos('ProductName'#0#0'Facet'#0, Data) > 0;
+end;
+
+{ True for a whole Inno uninstall log of Facet. Only the header is read, whatever the size. Inno
+  ignores what follows EndOffset, the remains of an interrupted Setup. }
+function IsFacetLog(const Name: String): Boolean;
+var
+  Handle: THandle;
+  Info: TLogFileInfo;
+  Header: TLogHeader;
+begin
+  Result := False;
+  Handle := OpenPayload(Name, $80000000, 7, 0, 3, $200000, 0);
+  if Handle = $FFFFFFFF then Exit;
+  try
+    ReadLogHeader(Handle, Header);
+    if LogFileInfo(Handle, Info) then
+      Result := ((Info.Attributes and $410) = 0) and (Info.SizeHigh = 0) and HeaderMatches(Header, 0, LogID)
+        and HeaderMatches(Header, 64, FacetID) and (HeaderDWord(Header, 328) >= 448)
+        and (HeaderDWord(Header, 328) <= Info.SizeLow) and (HeaderDWord(Header, 444) = HeaderCRC(Header));
+  except
+    { Unreadable or shorter than a header. }
+  finally
+    CloseHandle(Handle);
+  end;
+end;
+
+{ True when Dir still holds an installed Facet: its uninstall log, and its three programs that
+  carry version information. Names alone prove nothing. Changes nothing and follows no link.
+  After an update that stopped halfway a program is missing, and what lies there is in doubt. }
+function HoldsFacet(const Dir: String): Boolean;
+var
+  Path: String;
+  I: Integer;
+begin
+  Result := False;
+  { Nobody can move or replace the folder while it is open to list it, without sharing DELETE.
+    Opened through any links. The real path then differs from the registered one. }
+  if FolderHandle = 0 then FolderHandle := OpenPayload('\\?\' + Dir, 1, 3, 0, 3, $2000000, 0);
+  SetLength(Path, 32768);
+  SetLength(Path, FinalLogPath(FolderHandle, Path, Length(Path), 0));
+  if not PathSame(Path, '\\?\' + Dir) then Exit;
+  NamePayload();
+  for I := 0 to GetArrayLength(Payload) - 1 do
+  begin
+    { The longest name the swap uses. Windows allows a new folder 247 characters. }
+    if Length(AddBackslash(Dir) + SavedPrefix + '99\' + Payload[I] + '.absent') > 247 then Exit;
+    if ((I < 2) or (I = 3)) and not IsFacet(AddBackslash(Dir) + Payload[I]) then Exit;
+  end;
+
+  for I := 0 to 999 do
+    if not Result then Result := IsFacetLog(AddBackslash(Dir) + Format('unins%.3d.dat', [I]));
+end;
+
+{ DefaultDirName. A copy installed with /DIR stays the only one when a later Setup comes without
+  it. In any doubt Facet goes to its usual folder and the other one stays as it is. }
+function InstallDir(Param: String): String;
+begin
+  Result := ExpandConstant('{autopf}\Facet');
+  if (PreviousDir = '') or PathSame(PreviousDir, Result)
+    or SameText(ExtractFileName(PreviousDir), LegacyFolderName) then Exit;
+  Followed := HoldsFacet(PreviousDir);
+  if Followed then
+    Result := PreviousDir
+  else
+  begin
+    CloseHandle(FolderHandle);
+    FolderHandle := 0;
+    Log('No proof that Facet is still installed there. Using ' + Result);
+  end;
+end;
+
 { A failed silent upgrade can leave the old copy ready to retry. After a Setup the user
   started, a download has no more use: offline, nothing else would remove it. }
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -940,6 +1066,8 @@ var
   Code, I: Integer;
 begin
   if not RestartOnFailure or CheckForMutexes('{#CoreMutex}') then Exit;
+  { A folder that changed can hold somebody else's facet.exe. }
+  if Followed and not IsFacet(ExpandConstant('{app}\facet.exe')) then Exit;
   for I := 0 to GetArrayLength(Payload) - 1 do
     if (FileAttributes(ExpandConstant('{app}\') + Payload[I]) and $410) <> 0 then Exit;
   Exec(ExpandConstant('{app}\facet.exe'), '', '', SW_SHOW, ewNoWait, Code);

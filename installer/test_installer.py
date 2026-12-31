@@ -221,10 +221,30 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(re.findall(r"'([^']+)'", shared), ["facet.exe", "facet-ui.exe", "facet-video.exe",
                                                             "THIRD-PARTY.txt", "LICENSE-MIT", "LICENSE-APACHE"])
 
+    def test_only_a_proven_custom_folder_is_used_and_it_is_proven_again_before_any_change(self):
+        # test_markers.py runs the proof itself.
+        self.assertIn("DefaultDirName={code:InstallDir}", SCRIPT.split("\n[InstallDelete]", 1)[0].splitlines())
+        choice = SCRIPT.split("function InstallDir(", 1)[1].split("\nend;", 1)[0]
+        self.assertEqual(choice.count("Result := PreviousDir"), 1)
+        self.assertRegex(choice, r"Followed := HoldsFacet\(PreviousDir\);\s+if Followed then\s+Result := PreviousDir\s")
+        # The usual folder needs no proof, so an ordinary update reads nothing more than before.
+        self.assertLess(choice.index("PathSame(PreviousDir, Result)"), choice.index("HoldsFacet("))
+        prepare = SCRIPT.split("function PrepareToInstall(", 1)[1].split("\nend;", 1)[0]
+        self.assertRegex(prepare, r"Result := ChangedMessage;\s+if FolderChanged\(\) then Exit;")
+        self.assertLess(prepare.index("FolderChanged("), prepare.index("RecoverPayload("))
+        swap = SCRIPT.split("procedure ReplacePayload()", 1)[1].split("\nend;", 1)[0]
+        self.assertLess(swap.index("if FolderChanged() then RaiseException(ChangedMessage);"), swap.index("{app}"))
+        # Again once everything is unpacked, before the first installed file is taken.
+        again = swap.rindex("if FolderChanged() then RaiseException(ChangedMessage);")
+        self.assertLess(swap.index("ExtractTemporaryFile("), again)
+        self.assertLess(again, swap.index("GuardFile("))
+
     def test_restart_requires_a_known_complete_installation(self):
         failed = SCRIPT.split("procedure DeinitializeSetup()", 1)[1].split("\nend;", 1)[0]
         self.assertIn("not RestartOnFailure or CheckForMutexes('{#CoreMutex}')", failed)
         self.assertLess(failed.index("if (FileAttributes("), failed.index("Exec("))
+        self.assertLess(failed.index("if Followed and not IsFacet(ExpandConstant('{app}\\facet.exe')) then Exit;"),
+                        failed.index("Exec("))
 
     def test_relaunch_is_an_ordinary_silent_upgrade_after_a_safe_quit(self):
         for line in SCRIPT.splitlines():
