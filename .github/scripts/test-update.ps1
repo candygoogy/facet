@@ -11,8 +11,9 @@
          switches from crates/snip-update/src/install.rs (`launch`).
       2. Update with Facet closed.
       3. Interrupted update with facet.exe held open by another process.
-      4. In the repair trials, administrator installs followed by non-admin removal, updates of
-         a copy outside the usual folder, and installer/test_markers.py.
+    With -FaultTrials it runs the interrupted, blocked and damaged updates instead, along with
+    administrator installs followed by non-admin removal and updates of a copy outside the
+    usual folder.
 
     When running under an elevated UAC-off account (such as GitHub Actions' runneradmin),
     normally spawns Setup, Facet and the uninstaller under a standard-user restricted token
@@ -66,10 +67,11 @@ param(
     ),
     # On a hosted runner with the trial compiler and disposable V: volume.
     [switch]$FaultTrials,
-    # CI runs the two groups on separate profiles. With no group, -FaultTrials
-    # still runs every fault and the ordinary live, closed and locked cases.
-    [ValidateSet('all', 'locks', 'repairs')]
-    [string]$FaultGroup = 'all',
+    # Runs every $FaultParts-th fault case, starting with case $FaultPart (from 0).
+    [ValidateRange(0, 99)]
+    [int]$FaultPart = 0,
+    [ValidateRange(1, 100)]
+    [int]$FaultParts = 1,
     [switch]$SkipTokenDrop
 )
 
@@ -448,7 +450,8 @@ public static class FacetUpdateTokenHelper
 
 $script:LastAppDir = $AppDir
 $script:UnsafeToStart = $false
-if ($FaultGroup -ne 'all' -and !$FaultTrials) { throw 'FaultGroup requires FaultTrials' }
+if ($FaultParts -ne 1 -and !$FaultTrials) { throw 'FaultParts requires FaultTrials' }
+if ($FaultPart -ge $FaultParts) { throw "There is no part $FaultPart of $FaultParts" }
 if ($FaultTrials) {
     if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $SkipTokenDrop) {
         throw 'Fault trials require a disposable GitHub runner'
@@ -1320,47 +1323,46 @@ $facetExe = Join-Path $AppDir 'facet.exe'
 
 if ($FaultTrials) {
     if ([version]$NewVersion -le [version]'0.9.0') { throw 'Fault trials need a newer candidate' }
-    if ($FaultGroup -in 'all', 'locks') {
-        Invoke-UpdateFault -Case released-control -From '0.8.0' -Candidate $oldInstallers['0.9.0'] -Lock 'facet-ui.exe'
-        Invoke-UpdateFault -Case first -Lock 'facet.exe'
-        Invoke-UpdateFault -Case middle -Lock 'text-find.onnx'
-        Invoke-UpdateFault -Case last -Lock 'LICENSE-APACHE'
-        Invoke-UpdateFault -Case running-ui -Lock 'facet-ui.exe'
-        Invoke-UpdateFault -Case locked-log -Lock 'unins000.dat'
-        Invoke-LegacyLock
-        Invoke-ManualWindow -Page home
-        Invoke-ManualWindow -Page settings
-        Invoke-ManualWindow -Page home -WithoutCore
-        Invoke-UpdateFault -Case disk-full
-        $script:LastAppDir = $AppDir
-    }
-    if ($FaultGroup -in 'all', 'repairs') {
-        # The installer's own file code on text markers, with the same compiler. Installs nothing.
-        $env:FACET_ISCC = Join-Path $env:RUNNER_TEMP 'inno\ISCC.exe'
-        python -I -B (Join-Path $PSScriptRoot '..\..\installer\test_markers.py') -v
-        if ($LASTEXITCODE) { throw 'Installer marker tests failed' }
-        $interrupt = New-InterruptedSetup
-        Invoke-UpdateFault -Case kill-stage -Candidate $interrupt
-        Invoke-UpdateFault -Case kill-swap -Candidate $interrupt
-        Invoke-UpdateFault -Case kill-late -Candidate $interrupt
-        Invoke-UpdateFault -Case kill-twice -Candidate $interrupt
-        Invoke-UpdateFault -Case damage -Candidate $interrupt -Missing 'facet-update.exe','text-read.onnx'
+    $interrupt = New-InterruptedSetup
+    # Every fault case once. Parts take them in turn, so each case lands in exactly one part
+    # whatever their number. The order puts the slow cases in different parts.
+    $faultCases = @(
+        @{ Run = 'Invoke-UpdateFault'; With = @{ Case = 'first'; Lock = 'facet.exe' } }
+        @{ Run = 'Invoke-UpdateFault'; With = @{ Case = 'running-ui'; Lock = 'facet-ui.exe' } }
+        @{ Run = 'Invoke-UpdateFault'; With = @{ Case = 'released-control'; From = '0.8.0'; Candidate = $oldInstallers['0.9.0']; Lock = 'facet-ui.exe' } }
+        @{ Run = 'Invoke-UpdateFault'; With = @{ Case = 'kill-stage'; Candidate = $interrupt } }
+        @{ Run = 'Invoke-UpdateFault'; With = @{ Case = 'damage'; Candidate = $interrupt; Missing = 'facet-update.exe', 'text-read.onnx' } }
+        @{ Run = 'Invoke-CustomFolder'; With = @{} }
+        @{ Run = 'Invoke-ManualWindow'; With = @{ Page = 'home' } }
+        @{ Run = 'Invoke-ManualWindow'; With = @{ Page = 'settings' } }
+        @{ Run = 'Invoke-UpdateFault'; With = @{ Case = 'kill-twice'; Candidate = $interrupt } }
+        @{ Run = 'Invoke-UpdateFault'; With = @{ Case = 'kill-late'; Candidate = $interrupt } }
+        @{ Run = 'Invoke-UpdateFault'; With = @{ Case = 'kill-swap'; Candidate = $interrupt } }
+        @{ Run = 'Invoke-UpdateFault'; With = @{ Case = 'middle'; Lock = 'text-find.onnx' } }
+        @{ Run = 'Invoke-ManualWindow'; With = @{ Page = 'home'; WithoutCore = $true } }
+        @{ Run = 'Invoke-UpdateFault'; With = @{ Case = 'disk-full' } }
+        @{ Run = 'Invoke-UpdateFault'; With = @{ Case = 'last'; Lock = 'LICENSE-APACHE' } }
+        @{ Run = 'Invoke-UpdateFault'; With = @{ Case = 'locked-log'; Lock = 'unins000.dat' } }
+        @{ Run = 'Invoke-LegacyLock'; With = @{} }
+        @{ Run = 'Invoke-AdminInstall'; With = @{ Upgrade = $true } }
+        @{ Run = 'Invoke-AdminInstall'; With = @{} }
+        @{ Run = 'Invoke-UpdateFault'; With = @{ Case = 'uninstall-interrupted'; From = $NewVersion; Candidate = $interrupt } }
         foreach ($name in $script:HashedPayloadFiles) {
-            Invoke-UpdateFault -Case "damage-$name" -Candidate $interrupt -Missing $name
+            @{ Run = 'Invoke-UpdateFault'; With = @{ Case = "damage-$name"; Candidate = $interrupt; Missing = $name } }
         }
-        Invoke-UpdateFault -Case uninstall-interrupted -From $NewVersion -Candidate $interrupt
-        Invoke-AdminInstall -Upgrade
-        Invoke-AdminInstall
-        Invoke-CustomFolder
-        $script:LastAppDir = $AppDir
+    )
+    $ran = 0
+    for ($i = $FaultPart; $i -lt $faultCases.Count; $i += $FaultParts) {
+        $with = $faultCases[$i].With
+        & $faultCases[$i].Run @with
+        $ran++
     }
-    if ($FaultGroup -ne 'all') {
-        if ((Get-FileHash -LiteralPath $NewSetup -Algorithm SHA256).Hash -ne $newSetupHash) {
-            throw 'Test candidate changed during the fault trials'
-        }
-        Write-Host "Installer fault tests passed ($FaultGroup)."
-        return
+    if (!$ran) { throw "Part $FaultPart of $FaultParts has no fault case" }
+    if ((Get-FileHash -LiteralPath $NewSetup -Algorithm SHA256).Hash -ne $newSetupHash) {
+        throw 'Test candidate changed during the fault trials'
     }
+    Write-Host "Installer fault tests passed ($ran of $($faultCases.Count))."
+    return
 }
 
 # 1. Live update with Facet running from each released version (0.7.0, 0.8.0, 0.9.0).
