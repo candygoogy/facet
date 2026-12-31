@@ -126,6 +126,8 @@ impl<'a> Picture<'a> {
 
 /// Bytes from which work on pixels is shared between threads.
 const SPLIT_BYTES: usize = 1 << 20;
+/// What sharing a blur between threads may take in working memory.
+const SCRATCH_BYTES: usize = 3 << 20;
 /// Pieces of shared work. More than the threads, so a slow one holds up little.
 const SHARES: usize = 16;
 /// The calling thread and its helpers.

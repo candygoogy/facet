@@ -151,6 +151,15 @@ fn a_wallpaper_takes_no_more_memory_than_one_thread_did() {
         ),
         (10, 65_536, 255, 14, TIGHT, 4_981_672, 3_015_792),
         (400, 16_384, 255, 16, TIGHT, 33_272_420, 13_619_620),
+        (
+            128,
+            65_432,
+            255,
+            14,
+            Shape::default(),
+            77_789_269,
+            21_603_061,
+        ),
     ];
     let mut over = Vec::new();
     for (w, h, alpha, blur, shape, full, fitted) in cases {

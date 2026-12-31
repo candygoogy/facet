@@ -8,7 +8,7 @@ use snip_geometry::frame::{
 };
 use snip_geometry::{Bitmap, Rect, Size};
 
-use super::{PAINTERS, SHARES, SPLIT_BYTES, blank, split_all, split_rows};
+use super::{PAINTERS, SCRATCH_BYTES, SHARES, SPLIT_BYTES, blank, split_all, split_rows};
 
 /// Antialiased rounded rectangle in native pixel coordinates.
 pub(super) fn coverage(rect: Rect, r: f32, x: i32, y: i32) -> u8 {
@@ -165,9 +165,10 @@ fn soften<const N: usize>(pixels: &mut [[u8; N]], w: usize, sigma: f32) -> Optio
     let bytes = pixels.as_flattened_mut();
     let stride = w * N;
     let blocks = stride.div_ceil(LANES);
-    // Every thread holds two lines of LANES bytes a row. On a narrow, tall
-    // picture all of them together would need more than the picture.
-    let alone = bytes.len() < SPLIT_BYTES || stride < PAINTERS * 2 * LANES;
+    // Every thread holds two lines of LANES bytes a row, which adds up on a
+    // very tall picture.
+    let scratch = PAINTERS * 2 * LANES * (bytes.len() / stride);
+    let alone = bytes.len() < SPLIT_BYTES || scratch > SCRATCH_BYTES;
     let share = blocks.div_ceil(if alone { 1 } else { SHARES });
     let columns = Columns::new(bytes, stride);
     split_all(blocks.div_ceil(share), |i| {
@@ -397,7 +398,7 @@ impl Tiles<'_> {
     fn at(&self, brush: &mut Brush, x: f32, y: f32) -> [u8; 4] {
         let (u, v) = (self.grid(x), self.grid(y));
         let cell = (u as usize / TILE_W, v as usize / TILE_H);
-        if brush.cell != Some(cell) && self.load(brush, cell).is_none() {
+        if brush.failed || (brush.cell != Some(cell) && self.load(brush, cell).is_none()) {
             brush.failed = true;
             return [0; 4];
         }
