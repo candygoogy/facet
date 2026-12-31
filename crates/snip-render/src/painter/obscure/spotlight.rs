@@ -35,6 +35,8 @@ struct Tile {
     source: Rect,
     bitmap: ID2D1Bitmap1,
     shade: Option<ID2D1Effect>,
+    // Feeds the shade of a blurred preview from the masked source.
+    soft: Option<ID2D1Effect>,
     // Interpolation must not bring hidden pixels back at the edge of a
     // black box, even inside a bright aperture or during a fade.
     original: Option<ID2D1Bitmap1>,
@@ -211,7 +213,7 @@ impl SpotlightLayer {
             || self.input.as_ref() != Some(&image.bitmap)
             || self.crop != crop
             || (self.dim != dim && (!preview || self.dim == 0 || dim == 0))
-            || self.blur != blur
+            || (self.blur != blur && (!preview || self.blur == 0 || blur == 0))
             || !self.boxes.iter().copied().eq(boxes())
             || (blur != 0 && !self.protected.iter().copied().eq(masks()));
         if changed {
@@ -232,25 +234,14 @@ impl SpotlightLayer {
         self.tiles
             .retain(|tile| tile.core.intersect(&area).is_some());
         let retained = self.tiles.len();
-        let dim_changed = self.dim != dim;
-        if dim_changed {
+        let (dim_changed, blur_changed) = (self.dim != dim, self.blur != blur);
+        if dim_changed || blur_changed {
             self.dim = dim;
+            self.blur = blur;
             for tile in &self.tiles {
-                if let Some(matrix) = &tile.shade
-                    && let Err(e) = set_dim(matrix, f32::from(dim)).and_then(|()| {
-                        if self.blur == 0 {
-                            return Ok(());
-                        }
-                        render_effect(
-                            p,
-                            &tile.bitmap,
-                            matrix,
-                            reduced(tile.source, self.reduction),
-                        )
-                    })
-                {
+                if let Err(e) = self.retouch(p, tile, dim_changed, blur_changed) {
                     self.input = None;
-                    p.fail(win("render: Spotlight dim")(e));
+                    p.fail(win("render: Spotlight strength")(e));
                     return;
                 }
             }
@@ -286,7 +277,7 @@ impl SpotlightLayer {
         // High-quality scaling can read the last blurred tile before its
         // new pixels land. Finish the batch once, only on a preview update.
         if blur != 0
-            && (dim_changed || self.tiles.len() != retained)
+            && (dim_changed || blur_changed || self.tiles.len() != retained)
             && preview_scale.is_some_and(|scale| scale != 1.)
         {
             // SAFETY: all tile targets have been detached from this drawing context.
@@ -295,6 +286,38 @@ impl SpotlightLayer {
                 p.fail(win("render: Spotlight flush")(e));
             }
         }
+    }
+
+    /// Draw a kept tile again with the new strengths. Its masked source stays.
+    fn retouch(
+        &self,
+        p: &mut Painter<'_>,
+        tile: &Tile,
+        dim: bool,
+        blur: bool,
+    ) -> windows::core::Result<()> {
+        let Some(matrix) = &tile.shade else {
+            return Ok(());
+        };
+        if dim {
+            set_dim(matrix, f32::from(self.dim))?;
+        }
+        if blur && let Some(soft) = &tile.soft {
+            self.set_blur(soft)?;
+        }
+        if self.blur == 0 {
+            return Ok(());
+        }
+        let area = reduced(tile.source, self.reduction);
+        render_effect(p, &tile.bitmap, matrix, area)
+    }
+
+    fn set_blur(&self, soft: &ID2D1Effect) -> windows::core::Result<()> {
+        set_float(
+            soft,
+            D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0,
+            f32::from(self.blur) * 0.12 / self.reduction as f32,
+        )
     }
 
     fn build(&self, p: &mut Painter<'_>, image: &Image, core: Rect) -> windows::core::Result<Tile> {
@@ -384,6 +407,7 @@ impl SpotlightLayer {
                 bitmap,
                 original: None,
                 shade: None,
+                soft: None,
             });
         }
         let direct = !self.preview && self.blur == 0 && !image.is_tiled() && self.boxes.is_empty();
@@ -406,13 +430,10 @@ impl SpotlightLayer {
         let ctx = &p.target.res.ctx;
         let matrix = dim_matrix(ctx, self.dim)?;
         let mut read = reduced(source, self.reduction);
+        let mut soft = None;
         if self.blur != 0 {
             let blur = effect(ctx, &CLSID_D2D1GaussianBlur)?;
-            set_float(
-                &blur,
-                D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0,
-                f32::from(self.blur) * 0.12 / self.reduction as f32,
-            )?;
+            self.set_blur(&blur)?;
             set_enum(
                 &blur,
                 D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0,
@@ -423,6 +444,7 @@ impl SpotlightLayer {
                 blur.SetInput(0, &raw, false);
                 matrix.SetInput(0, &blur.GetOutput()?, false);
             }
+            soft = self.preview.then_some(blur);
         } else {
             if direct {
                 read = source;
@@ -447,6 +469,7 @@ impl SpotlightLayer {
             bitmap,
             original,
             shade: self.preview.then_some(matrix),
+            soft,
         })
     }
 
@@ -921,6 +944,76 @@ mod tests {
             assert_eq!(image.tiles_made(), count);
         }
         p.finish().unwrap();
+    }
+
+    #[test]
+    fn a_new_blur_keeps_the_tiles_and_matches_a_fresh_layer() {
+        for backend in [Backend::Hardware, Backend::Software] {
+            // A PC without a graphics card has only the second.
+            if let Ok(r) = Renderer::new(backend) {
+                new_blurs_match(&r);
+            }
+        }
+    }
+
+    fn new_blurs_match(r: &Renderer) {
+        let size = Size { w: 1300, h: 300 };
+        let crop = Rect {
+            right: 1300,
+            bottom: 300,
+            ..Rect::default()
+        };
+        let mut src = Bitmap::new(size);
+        for (i, p) in src.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *p = [(i * 11) as u8, (i / 17) as u8, (i * 83) as u8, 255];
+        }
+        let image = r.image(&src).unwrap();
+        let mut doc = Document::new(size);
+        doc.add(Object::Redaction(snip_draw::Redaction {
+            rect: Rect {
+                left: 200,
+                top: 100,
+                right: 400,
+                bottom: 200,
+            }
+            .into(),
+        }));
+        let hole = Rect {
+            left: 180,
+            top: 80,
+            right: 300,
+            bottom: 150,
+        };
+        let paint = |layer: &mut SpotlightLayer, shown: Rect, dim, blur| {
+            let mut target = r.offscreen(shown.size()).unwrap();
+            let mut p = target.begin().unwrap();
+            p.clear([0; 4]);
+            let view = (shown.into(), shown);
+            layer.prepare_preview(&mut p, &image, &doc, crop, view, dim, blur, None, None);
+            layer.paint(&mut p, &image, crop, shown.into(), &[(hole.into(), 1.)], 1.);
+            p.finish().unwrap();
+            target.read_back().unwrap()
+        };
+        let half = Rect {
+            right: 650,
+            bottom: 150,
+            ..crop
+        };
+        for shown in [crop, half] {
+            let mut kept = SpotlightLayer::default();
+            paint(&mut kept, shown, 60, 5);
+            let tiles: Vec<_> = kept.tiles.iter().map(|t| t.bitmap.clone()).collect();
+            assert_eq!(tiles.len(), 2);
+            for (dim, blur) in [(60, 6), (60, 100), (80, 40), (80, 1)] {
+                let live = paint(&mut kept, shown, dim, blur);
+                assert!(kept.tiles.iter().map(|t| &t.bitmap).eq(&tiles));
+                let fresh = paint(&mut SpotlightLayer::default(), shown, dim, blur);
+                assert!(live == fresh, "dim {dim} blur {blur} at {shown:?}");
+            }
+            // Without blur the source is masked differently, so nothing is kept.
+            let plain = paint(&mut kept, shown, 80, 0);
+            assert!(plain == paint(&mut SpotlightLayer::default(), shown, 80, 0));
+        }
     }
 
     #[test]
