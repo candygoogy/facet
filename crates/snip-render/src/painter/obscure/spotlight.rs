@@ -5,7 +5,9 @@ use super::*;
 use crate::renderer::Image;
 use snip_draw::{Document, Object, frame::protected};
 use windows::Win32::Graphics::Direct2D::{
-    Common::D2D1_BORDER_MODE_HARD, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    Common::D2D1_BORDER_MODE_HARD, D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED,
+    D2D1_GAUSSIANBLUR_OPTIMIZATION_QUALITY, D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
 };
 use windows::Win32::Graphics::Direct2D::{
     Common::D2D1_FILL_MODE_WINDING, D2D1_PRIMITIVE_BLEND_COPY, D2D1_PRIMITIVE_BLEND_SOURCE_OVER,
@@ -274,21 +276,41 @@ impl SpotlightLayer {
                 }
             }
         }
-        // High-quality scaling can read the last blurred tile before its
-        // new pixels land. Finish the batch once, only on a preview update.
-        if blur != 0
+        if let Some(scale) = preview_scale
             && (dim_changed || blur_changed || self.tiles.len() != retained)
-            && preview_scale.is_some_and(|scale| scale != 1.)
+            && let Err(e) = self.finish_preview(p, retained, scale)
         {
-            // SAFETY: all tile targets have been detached from this drawing context.
-            if let Err(e) = unsafe { p.target.res.ctx.Flush(None, None) } {
-                self.input = None;
-                p.fail(win("render: Spotlight flush")(e));
-            }
+            self.input = None;
+            p.fail(win("render: Spotlight preview")(e));
         }
     }
 
-    /// Draw a kept tile again with the new strengths. Its masked source stays.
+    fn finish_preview(
+        &self,
+        p: &mut Painter<'_>,
+        retained: usize,
+        scale: f32,
+    ) -> windows::core::Result<()> {
+        // Direct2D can sample a small target's previous contents (the clear)
+        // when a filter reads it in the same batch. Finish all new sources
+        // together before blur or draw-time dimming. Kept tiles are ready.
+        let fresh = &self.tiles[retained..];
+        if !fresh.is_empty() {
+            finish_batch(p)?;
+            if self.blur != 0 {
+                for tile in fresh {
+                    self.retouch(p, tile, false, false)?;
+                }
+            }
+        }
+        // High-quality scaling must likewise see the finished blur.
+        if self.blur != 0 && scale != 1. {
+            finish_batch(p)?;
+        }
+        Ok(())
+    }
+
+    /// Render a preview tile from its masked source, updating changed strengths.
     fn retouch(
         &self,
         p: &mut Painter<'_>,
@@ -313,11 +335,18 @@ impl SpotlightLayer {
     }
 
     fn set_blur(&self, soft: &ID2D1Effect) -> windows::core::Result<()> {
-        set_float(
-            soft,
-            D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0,
-            f32::from(self.blur) * 0.12 / self.reduction as f32,
-        )
+        let sigma = f32::from(self.blur) * 0.12 / self.reduction as f32;
+        // From Blur 84 (sigma >= 10) the balanced filter loses a one-pixel
+        // axis. Quality avoids that pre-scaling on both hardware and WARP.
+        if self.crop.width().min(self.crop.height()) == 1 {
+            let mode = if sigma >= 10. {
+                D2D1_GAUSSIANBLUR_OPTIMIZATION_QUALITY
+            } else {
+                D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED
+            };
+            set_enum(soft, D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0, mode.0)?;
+        }
+        set_float(soft, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0, sigma)
     }
 
     fn build(&self, p: &mut Painter<'_>, image: &Image, core: Rect) -> windows::core::Result<Tile> {
@@ -374,6 +403,9 @@ impl SpotlightLayer {
             if self.reduction == 1 {
                 return Ok(raw);
             }
+            // The cubic reduction is itself a filter. It must see the
+            // completed crop and masks before this temporary surface goes.
+            finish_batch(p)?;
             let small = bitmap(p, reduced(source, self.reduction))?;
             let dest = rect(reduced(source, self.reduction).into());
             p.filtered = true;
@@ -460,7 +492,11 @@ impl SpotlightLayer {
             raw
         } else {
             let surface = bitmap(p, read)?;
-            render_effect(p, &surface, &matrix, read)?;
+            // Preview sources stay in the graph until finish_preview.
+            // Native output consumes one full-resolution tile at a time.
+            if !self.preview {
+                render_effect(p, &surface, &matrix, read)?;
+            }
             surface
         };
         Ok(Tile {
@@ -708,6 +744,11 @@ impl SpotlightLayer {
     }
 }
 
+fn finish_batch(p: &Painter<'_>) -> windows::core::Result<()> {
+    // SAFETY: drawing is active and the tile targets have been detached.
+    unsafe { p.target.res.ctx.Flush(None, None) }
+}
+
 fn render_effect(
     p: &mut Painter<'_>,
     surface: &ID2D1Bitmap1,
@@ -946,14 +987,121 @@ mod tests {
         p.finish().unwrap();
     }
 
+    fn on_both_backends(check: impl Fn(&Renderer)) {
+        for requested in [Backend::Software, Backend::Hardware] {
+            let r = Renderer::new(requested).unwrap();
+            eprintln!("Spotlight requested {requested:?}, using {:?}", r.backend());
+            // Hardware falls back to WARP on a PC without a graphics card.
+            if requested == Backend::Hardware && r.backend() == Backend::Software {
+                continue;
+            }
+            assert_eq!(r.backend(), requested);
+            check(&r);
+        }
+    }
+
+    #[test]
+    fn reduced_preview_keeps_the_corner_opaque_when_blur_changes() {
+        on_both_backends(|r| {
+            // Just over the reduction limit, with a narrow final column.
+            let crop = Rect {
+                right: 3200,
+                bottom: 2700,
+                ..Rect::default()
+            };
+            let shown = Rect {
+                right: crop.right / 4,
+                bottom: crop.bottom / 4,
+                ..crop
+            };
+            let mut src = Bitmap::new(crop.size());
+            src.bgra.fill(255);
+            let image = r.image(&src).unwrap();
+            let mut doc = Document::new(src.size);
+            let mut target = r.offscreen(shown.size()).unwrap();
+            let mut check = |doc: &Document| {
+                let mut layer = SpotlightLayer::default();
+                for blur in [1, 100, 0, 100, 99, 100] {
+                    let mut p = target.begin().unwrap();
+                    p.clear([0; 4]);
+                    let view = (shown.into(), shown);
+                    layer.prepare_preview(&mut p, &image, doc, crop, view, 60, blur, None, None);
+                    assert_eq!(layer.reduction, 2);
+                    layer.paint(&mut p, &image, crop, shown.into(), &[], 1.);
+                    p.finish().unwrap();
+                    let pixels = target.read_back().unwrap();
+                    // The last column can lose one tile or all three. The
+                    // dim-only filter softens the very edge of the picture.
+                    let inset = if blur == 0 { 4 } else { 1 };
+                    let x = shown.width() - inset;
+                    for y in [128, 384, shown.height() - inset] {
+                        assert_eq!(
+                            pixels.pixel(x, y),
+                            Some([102, 102, 102, 255]),
+                            "{:?} blur {blur} at {x},{y}",
+                            r.backend()
+                        );
+                    }
+                }
+            };
+            check(&doc);
+            doc.add(Object::Redaction(snip_draw::Redaction {
+                rect: Rect {
+                    left: 105,
+                    top: 55,
+                    right: 225,
+                    bottom: 209,
+                }
+                .into(),
+            }));
+            check(&doc);
+        });
+    }
+
+    #[test]
+    fn strong_blur_keeps_a_one_pixel_strip_in_preview_and_output() {
+        on_both_backends(|r| {
+            for (right, bottom) in [(1, 64), (64, 1)] {
+                let crop = Rect {
+                    right,
+                    bottom,
+                    ..Rect::default()
+                };
+                let mut src = Bitmap::new(crop.size());
+                src.bgra.fill(255);
+                let image = r.image(&src).unwrap();
+                let doc = Document::new(src.size);
+                let mut target = r.offscreen(src.size).unwrap();
+                for preview in [false, true] {
+                    let mut layer = SpotlightLayer::default();
+                    for blur in [83, 84, 100, 83] {
+                        let mut p = target.begin().unwrap();
+                        p.clear([0; 4]);
+                        if preview {
+                            let view = (crop.into(), crop);
+                            layer.prepare_preview(
+                                &mut p, &image, &doc, crop, view, 60, blur, None, None,
+                            );
+                        } else {
+                            layer.prepare(&mut p, &image, &doc, crop, crop, 60, blur, None);
+                        }
+                        layer.paint(&mut p, &image, crop, crop.into(), &[], 1.);
+                        p.finish().unwrap();
+                        let pixels = target.read_back().unwrap();
+                        assert_eq!(
+                            pixels.pixel(0, 0),
+                            Some([102, 102, 102, 255]),
+                            "preview {preview} blur {blur}"
+                        );
+                    }
+                }
+            }
+        });
+    }
+
     #[test]
     fn a_new_blur_keeps_the_tiles_and_matches_a_fresh_layer() {
-        for backend in [Backend::Hardware, Backend::Software] {
-            // A PC without a graphics card has only the second.
-            if let Ok(r) = Renderer::new(backend) {
-                new_blurs_match(&r);
-            }
-        }
+        on_both_backends(new_blurs_match);
     }
 
     fn new_blurs_match(r: &Renderer) {
