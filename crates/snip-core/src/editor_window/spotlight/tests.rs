@@ -222,6 +222,21 @@ fn narrow_panel_spotlight_clips_the_draft_and_release_to_the_viewport() {
             assert!(s.markup.doc.spotlight().is_none());
         }
     }
+    // One whose edge lands exactly on the viewport's edge is still in view,
+    // also where zooming about the pointer left the pan at a fraction.
+    for step in 0..50 {
+        s.set_view(Zoom { factor: 1. }, PointF { x: 0., y: 48. });
+        let x = 33 + step * 11;
+        s.zoom_by(
+            1,
+            PointF {
+                x: x as f32,
+                y: 250.,
+            },
+        );
+        assert_eq!(s.zoom.factor, 1.1);
+        assert_eq!(s.spot_bounds().right, 500 + x / 11, "from {x}");
+    }
     s.set_view(Zoom { factor: 1. }, PointF { x: 0., y: 48. });
     // A zoom that moves the anchor out of sight cancels the draft.
     s.left_down(start, Mods::default());

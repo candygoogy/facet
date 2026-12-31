@@ -304,11 +304,13 @@ impl State {
             x: area.right as f32,
             y: area.bottom as f32,
         });
+        // An edge that lies exactly on the clip can map back a little short.
+        let slack = 1. / 64.;
         let bounds = Rect {
-            left: start.x.ceil() as i32,
-            top: start.y.ceil() as i32,
-            right: end.x.floor() as i32,
-            bottom: end.y.floor() as i32,
+            left: (start.x - slack).ceil() as i32,
+            top: (start.y - slack).ceil() as i32,
+            right: (end.x + slack).floor() as i32,
+            bottom: (end.y + slack).floor() as i32,
         };
         bounds.intersect(&self.visible()).unwrap_or_default()
     }
