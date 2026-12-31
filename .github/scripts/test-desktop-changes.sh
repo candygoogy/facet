@@ -20,7 +20,7 @@ check() {
 }
 
 mkdir -p site .github/workflows
-echo core > Cargo.toml
+echo core > rust-toolchain.toml
 git add .
 git commit -qm base
 base=$(git rev-parse HEAD)
@@ -40,18 +40,18 @@ git switch -qc site-merge "$base"
 git merge -q --no-ff -m site "$site"
 check false pull_request "$base"
 
-git mv Cargo.toml site/moved
+git mv rust-toolchain.toml site/moved
 git commit -qm rename
 check true push "$site"
 check true push "$base" # mixed, across several commits
 
 renamed=$(git rev-parse HEAD)
-git mv site/moved Cargo.toml
+git mv site/moved rust-toolchain.toml
 git commit -qm restore
 restored=$(git rev-parse HEAD)
 git switch -qc revert-merge "$renamed"
 git merge -q --no-ff -m restore "$restored"
-# The PR restores Cargo.toml. A stale base sees only the earlier site changes.
+# The PR restores rust-toolchain.toml. A stale base sees only the earlier site changes.
 check true pull_request "$base" true
 check true pull_request "$renamed"
 
@@ -95,7 +95,7 @@ for path in installer/snip.iss crates/snip-update/src/install.rs .github/scripts
             .github/scripts/update-state.ps1 .github/scripts/update-settings.py .github/scripts/update-inno.ps1 \
             .github/scripts/test-update-state.ps1 .github/scripts/desktop-changes.sh \
             .github/scripts/test-desktop-changes.sh .github/actions/package-installer/action.yml \
-            .github/workflows/ci.yml; do
+            .github/workflows/ci.yml Cargo.toml; do
     before=$(git rev-parse HEAD)
     mkdir -p "$(dirname "$path")"
     touch "$path"
@@ -104,6 +104,15 @@ for path in installer/snip.iss crates/snip-update/src/install.rs .github/scripts
     check true push "$before" true
 done
 check true push "$before_code" true
+
+# A release raises only the version, and its installer is the one people get.
+before=$(git rev-parse HEAD)
+echo 'version = "1.0.0"' > Cargo.toml
+touch Cargo.lock README.md
+git add .
+git commit -qm 'raise the version'
+check true push "$before" true
+
 before=$(git rev-parse HEAD)
 git mv installer/snip.iss docs/old.iss
 git commit -qm moved
