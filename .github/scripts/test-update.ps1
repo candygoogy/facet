@@ -1480,7 +1480,7 @@ try {
     else {
         $script:ManualSetupSwitches
     }
-    $interruptedRes = Invoke-ProgramResult -File $NewSetup -Arguments $lockSwitches -Seconds 30
+    $interruptedRes = Invoke-ProgramResult -File $NewSetup -Arguments $lockSwitches -Seconds 45
     if ($interruptedRes.TimedOut) { throw "[$lockCtx] Setup timed out on a locked file" }
     if ($interruptedRes.ExitCode -eq 0) {
         throw "[$lockCtx] Setup unexpectedly succeeded while $facetExe was held open by another process"

@@ -42,7 +42,8 @@ OutputBaseFilename=markers
 WRAPPERS = r"""
 var
   Root, Temporary, Selected, Restored: String;
-  Steps, StopAt, FailAt, BadWrites, Writes, Warnings: Integer;
+  Steps, StopAt, FailAt, BadWrites, Writes, Warnings, Waits, Lingers: Integer;
+  Lingering: THandle;
   Dead: Boolean;
   Lines: TStringList;
 function Step(): Boolean;
@@ -75,6 +76,15 @@ begin
     end;
   if (FailAt >= 0) and (Name = Payload[FailAt]) then RaiseException('Simulated full disk');
   SaveStringToFile(Temporary + Name, 'B', False);
+end;
+{ Core has ended, but its program stays in use for this many waits. }
+procedure TestSleep(Milliseconds: Integer);
+begin
+  Waits := Waits + 1;
+  if (Waits = Lingers) and (Lingering <> 0) then
+  begin
+    CloseHandle(Lingering); Lingering := 0;
+  end;
 end;
 """
 # 1 stores only 400 bytes, 2 also stores nothing on the way back, 3 stores a wrong byte and reports success.
@@ -137,7 +147,7 @@ begin
   Followed := False; FolderHandle := 0;
 end;
 { R<stop> recovers, S<stop> runs Setup, X uninstalls. F<file> fails an extraction. T<files> replaces the
-  files while the next Setup unpacks. I<line> chooses the folder
+  files while the next Setup unpacks. G<waits> keeps Core's program in use. I<line> chooses the folder
   for the copy registered in that line of folders.txt, or in the case's own folder. The rest makes markers. }
 procedure Act(const Kind, Arg: String);
 var Good: Boolean; Message, Folder: String; I: Integer; Registered: TArrayOfString;
@@ -146,6 +156,12 @@ begin
   case Kind of
     'F': FailAt := StrToInt(Arg);
     'T': Restored := Arg;
+    'G': begin
+        { As Windows does for a running program: others can read and rename it, not write. }
+        Waits := 0; Lingers := StrToInt(Arg);
+        Lingering := OpenPayload(Root + Payload[0], $80000000, 5, 0, 3, 0, 0);
+        if Lingering = $FFFFFFFF then RaiseException('linger');
+      end;
     'L': for I := 0 to 8 do
         if Arg[I + 1] <> '-' then SaveStringToFile(Root + Payload[I], AnsiString(Arg[I + 1]), False);
     'P': begin
@@ -234,6 +250,8 @@ begin
       Delete(Rest, 1, Space);
     end;
     CloseHandle(PayloadMutex); PayloadMutex := 0;
+    if Lingering <> 0 then CloseHandle(Lingering);
+    Lingering := 0;
   end;
   Lines.Add('complete');
   Lines.SaveToFile(Base + 'result.txt');
@@ -266,6 +284,7 @@ def program():
             part = re.sub(rf"\b{name}\(", f"Test{name.replace('DeleteFile', 'Delete')}(", part)
         parts.append(part)
     files, header, removal = parts
+    files = files.replace("Sleep(", "TestSleep(")
     before, write = header.split("procedure WriteLogHeader(", 1)
     header = before + BAD_WRITE + "procedure WriteLogHeader(" + write.replace("WriteLog(Handle", "TestWrite(Handle", 1)
     mark = "{ True when Dir still holds"
@@ -372,6 +391,14 @@ class MarkerTests(unittest.TestCase):
                     self.assertEqual(after[1], "ok")
                     self.assertIn(after[2], (old, "BBBBBBBBB"))
                     self.assertEqual(again[1:3], ["ok", "BBBBBBBBB"])
+
+    def test_a_program_that_is_still_ending_is_waited_for(self):
+        short, long, free = self.run_cases("LAAAAAAAAA G30 S", "LAAAAAAAAA G100000 S", "LAAAAAAAAA S")
+        self.assertEqual(short[0][1:3], ["ok", "BBBBBBBBB"])
+        # One that never ends leaves the old release as it was.
+        self.assertEqual(long[0][1:3], ["failed", "AAAAAAAAA"])
+        self.assertTrue(long[0][3].startswith("facet.exe: File in use."), long[0][3])
+        self.assertEqual(free[0][1:3], ["ok", "BBBBBBBBB"])
 
     def test_failed_repairs_give_the_reason_and_leave_one_partial_copy(self):
         damaged = "L----BBBBB P0:AA-AA-AAA:BBBB-----"
