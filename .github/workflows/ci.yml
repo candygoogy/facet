@@ -250,9 +250,29 @@ jobs:
           compression-level: 1
           retention-days: 14
 
-  # The same programs as the installer job's, packaged the same way.
+  # The installer's own file code on text markers. Needs the compiler, not the programs.
+  markers:
+    name: Installer markers
+    needs: paths
+    if: needs.paths.outputs.faults != 'false'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test the installer's file code on markers
+        shell: pwsh
+        run: |
+          .\.github\scripts\update-inno.ps1
+          $env:FACET_ISCC = Join-Path $env:RUNNER_TEMP 'inno\ISCC.exe'
+          python -I -B installer\test_markers.py -v
+
+  # The same programs as the installer job's, packaged the same way. The script deals its
+  # cases out by position, so the parts together always run every case once.
   faults:
-    name: Installer faults (${{ matrix.group }})
+    name: Installer faults (${{ matrix.part }})
     needs: [paths, clippy, programs]
     if: needs.paths.outputs.faults != 'false'
     runs-on: windows-latest
@@ -260,7 +280,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [locks, repairs]
+        part: [1, 2, 3, 4, 5, 6]
     defaults:
       run:
         shell: pwsh
@@ -273,7 +293,6 @@ jobs:
         timeout-minutes: 10
 
       - name: Prepare an isolated volume for the disk space refusal
-        if: matrix.group == 'locks'
         timeout-minutes: 2
         run: |
           $image = Join-Path $env:RUNNER_TEMP 'trial.vhd'
@@ -295,16 +314,17 @@ jobs:
       - name: Test interruptions, retries and removal
         timeout-minutes: 14
         env:
-          FAULT_GROUP: ${{ matrix.group }}
+          FAULT_PART: ${{ strategy.job-index }}
+          FAULT_PARTS: ${{ strategy.job-total }}
         run: |
           $setups = @(Get-ChildItem 'target\ci-installer\facet-setup-*.exe' -File)
           if ($setups.Count -ne 1) { throw 'Expected one test candidate' }
-          .\.github\scripts\test-update.ps1 -FaultTrials -FaultGroup $env:FAULT_GROUP `
+          .\.github\scripts\test-update.ps1 -FaultTrials -FaultPart $env:FAULT_PART -FaultParts $env:FAULT_PARTS `
             -NewSetup $setups[0].FullName -ExpectedFilesDir 'target\ci-installer\files' `
             -Xtask (Join-Path $env:RUNNER_TEMP 'programs\Notices\xtask.exe') -WorkDir (Join-Path $env:RUNNER_TEMP 'faults')
 
       - name: Detach the trial volume
-        if: always() && matrix.group == 'locks'
+        if: always()
         timeout-minutes: 2
         run: |
           $image = Join-Path $env:RUNNER_TEMP 'trial.vhd'
@@ -487,11 +507,12 @@ jobs:
   # Only the name and digest cross into the job with write access. No checkout or executable.
   attest:
     name: Attest the tested installer
-    needs: [paths, fmt, clippy, test, installer, faults]
+    needs: [paths, fmt, clippy, test, installer, markers, faults]
     if: >-
       !cancelled() && needs.paths.result == 'success' && needs.fmt.result == 'success' &&
       needs.clippy.result == 'success' && needs.test.result == 'success' && needs.installer.result == 'success' &&
-      (needs.faults.result == 'success' || (needs.paths.outputs.faults == 'false' && needs.faults.result == 'skipped')) &&
+      ((needs.markers.result == 'success' && needs.faults.result == 'success') ||
+      (needs.paths.outputs.faults == 'false' && needs.markers.result == 'skipped' && needs.faults.result == 'skipped')) &&
       github.repository == 'candygoogy/facet' && github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
