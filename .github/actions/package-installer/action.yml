@@ -1,0 +1,28 @@
+name: Package the installer
+description: Packages the programs this run built into target\ci-installer, as the release installer is made.
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: programs-CoreVideo
+        path: ${{ runner.temp }}/programs/CoreVideo
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: programs-Update
+        path: ${{ runner.temp }}/programs/Update
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: programs-UI
+        path: ${{ runner.temp }}/programs/UI
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: packaging-notices
+        path: ${{ runner.temp }}/programs/Notices
+
+    - name: Package with Inno Setup 6.7.4
+      shell: pwsh
+      run: |
+        .\.github\scripts\update-inno.ps1
+        .\installer\build.ps1 -SkipCheck -CiStage Package -Iscc (Join-Path $env:RUNNER_TEMP 'inno\ISCC.exe')

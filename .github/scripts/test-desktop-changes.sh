@@ -94,7 +94,8 @@ check false push "$before_delete"
 for path in installer/snip.iss crates/snip-update/src/install.rs .github/scripts/test-update.ps1 \
             .github/scripts/update-state.ps1 .github/scripts/update-settings.py .github/scripts/update-inno.ps1 \
             .github/scripts/test-update-state.ps1 .github/scripts/desktop-changes.sh \
-            .github/scripts/test-desktop-changes.sh .github/workflows/ci.yml; do
+            .github/scripts/test-desktop-changes.sh .github/actions/package-installer/action.yml \
+            .github/workflows/ci.yml; do
     before=$(git rev-parse HEAD)
     mkdir -p "$(dirname "$path")"
     touch "$path"
