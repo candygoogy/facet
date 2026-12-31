@@ -235,7 +235,7 @@ class InstallerTests(unittest.TestCase):
         swap = SCRIPT.split("procedure ReplacePayload()", 1)[1].split("\nend;", 1)[0]
         self.assertLess(swap.index("if FolderChanged() then RaiseException(ChangedMessage);"), swap.index("{app}"))
         # Again once everything is unpacked, before the first installed file is taken.
-        again = swap.rindex("if FolderChanged() then")
+        again = swap.rindex("if FolderChanged() then RaiseException(ChangedMessage);")
         self.assertLess(swap.index("ExtractTemporaryFile("), again)
         self.assertLess(again, swap.index("GuardFile("))
 

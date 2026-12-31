@@ -386,13 +386,14 @@ var
   Dir, Work, Temp, Staged, Failure: String;
   I: Integer;
   Free, Total, Size: Int64;
-  Existing: Boolean;
+  Existing, Taken: Boolean;
   Guards: array of THandle;
 begin
   { Setup can also have waited for other programs to close. }
   if FolderChanged() then RaiseException(ChangedMessage);
   Dir := ExpandConstant('{app}\');
   if not DirExists(Dir) then Exit;
+  Taken := False;
   Existing := NeedsRepair;
   for I := 0 to GetArrayLength(Payload) - 1 do
     if Present(Dir + Payload[I]) then Existing := True;
@@ -427,14 +428,8 @@ begin
     end;
 
     CheckUninstallLogs(Dir);
-    { Unpacking takes a moment. If other files came into the folder meanwhile, take back only
-      what was just put there. }
-    if FolderChanged() then
-    begin
-      for I := 0 to GetArrayLength(Payload) - 1 do DeleteFile(Work + Payload[I] + '.new');
-      RemoveDir(Dir + StageFolder);
-      RaiseException(ChangedMessage);
-    end;
+    { Unpacking takes a moment. Other files can have come into the folder meanwhile. }
+    if FolderChanged() then RaiseException(ChangedMessage);
     SetArrayLength(Guards, GetArrayLength(Payload));
     try
       for I := 0 to GetArrayLength(Payload) - 1 do
@@ -442,6 +437,7 @@ begin
           Guards[I] := GuardFile(Dir + Payload[I])
         else if not CreateDir(Work + Payload[I] + '.absent') then
           RaiseException('Setup could not record missing file ' + Payload[I]);
+      Taken := True;
       { Retire Core and the Start menu target first. Publish them last. }
       for I := 0 to GetArrayLength(Payload) - 1 do
         if Guards[I] <> 0 then MovePayload(Dir + Payload[I], Work + Payload[I] + '.old');
@@ -455,6 +451,14 @@ begin
     Failure := GetExceptionMessage();
     if Failure = '' then Failure := 'Setup could not replace Facet.';
     Log(Failure);
+  end;
+  { Nothing installed was taken yet, and what is there now isn't ours to recover. Take back
+    only the new files. }
+  if (Failure <> '') and not Taken and FolderChanged() then
+  begin
+    for I := 0 to GetArrayLength(Payload) - 1 do DeleteFile(Work + Payload[I] + '.new');
+    RemoveDir(Dir + StageFolder);
+    RaiseException(Failure);
   end;
   if not RecoverPayload() or NeedsRepair then
   begin

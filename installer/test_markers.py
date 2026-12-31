@@ -64,14 +64,16 @@ begin Result := Step() and CopyFile(Source, Dest, Fail); end;
 procedure TestExtract(const Name: String);
 var I: Integer;
 begin
-  if (FailAt >= 0) and (Name = Payload[FailAt]) then RaiseException('Simulated full disk');
   { Another program puts other files in the folder while Setup unpacks. }
   if (Restored <> '') and (Name = Payload[8]) then
     for I := 0 to 8 do
     begin
       DeleteFile(Root + Payload[I]);
       if Restored[I + 1] <> '-' then SaveStringToFile(Root + Payload[I], AnsiString(Restored[I + 1]), False);
+      { The originals of another update that stopped, when their letters follow. }
+      if Length(Restored) > 9 then SaveStringToFile(Root + StageFolder + '\' + Payload[I] + '.old', AnsiString(Restored[I + 10]), False);
     end;
+  if (FailAt >= 0) and (Name = Payload[FailAt]) then RaiseException('Simulated full disk');
   SaveStringToFile(Temporary + Name, 'B', False);
 end;
 """
@@ -586,6 +588,16 @@ class MarkerTests(unittest.TestCase):
                 # Nothing of Setup's own stays either.
                 self.assertEqual(stopped[1:3], ["failed", restored])
                 self.assertIn("has changed", stopped[3])
+                self.assertNotIn("could not restore", stopped[3])
+                self.assertEqual(later[2], "usual")
+        # With the stage of another stopped update the recovery would have work to do. A name taken
+        # in that stage fails the unpacking itself, before the last check.
+        for failure in ("", "F8 "):
+            with self.subTest(failure):
+                _, stopped, later = self.run_cases(f"D LAAAAAAAAA I {failure}T-------Z-AAAAAAAAA S I")[0]
+                self.assertEqual(stopped[2].split()[0], "-------Z-")
+                self.assertIn(":AAAAAAAAA:---------", stopped[2])
+                self.assertIn("full disk" if failure else "has changed", stopped[3])
                 self.assertNotIn("could not restore", stopped[3])
                 self.assertEqual(later[2], "usual")
 
