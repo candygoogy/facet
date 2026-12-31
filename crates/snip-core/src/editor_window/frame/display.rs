@@ -511,6 +511,45 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_panel_frame_border_meets_the_sheet_on_all_four_sides() {
+        let e = crate::editor_window::spotlight::tests::editor();
+        let mut s = e.state.borrow_mut();
+        s.client = Size { w: 600, h: 500 };
+        s.dark = false;
+        s.frame_style.look = Look::Colour;
+        s.frame_style.colour = 5;
+        s.frame_style.custom = [255, 0, 0];
+        s.frame_style.space = 52;
+        s.toggle_frame();
+        s.finish_frame();
+        let mut target = s.renderer.offscreen(s.client).unwrap();
+        for scale in [100, 125, 150, 175, 200, 225, 250] {
+            s.scale = scale;
+            s.zoom = Zoom { factor: 1.001 };
+            s.pan = PointF {
+                x: 100.75,
+                y: 180.9,
+            };
+            let r = round_px(s.shown());
+            let mut p = target.begin().unwrap();
+            p.fill_rect(RectF::from(s.canvas()), [255; 4]);
+            s.paint_canvas_layer(&mut p, None, None, None);
+            p.finish().unwrap();
+            let pixels = target.read_back().unwrap();
+            for (x, y) in [
+                (r.left - 1, 240),
+                (r.right, 240),
+                (230, r.top - 1),
+                (230, r.bottom),
+            ] {
+                let pixel = pixels.pixel(x as u32, y as u32).unwrap();
+                assert!(pixel[2] < 210, "{scale}% {x},{y}: {pixel:?}");
+            }
+        }
+    }
+
     #[test]
     fn wallpaper_is_ready_before_selection_and_stale_answers_are_discarded() {
         use snip_geometry::frame::wallpaper::Position as Fit;

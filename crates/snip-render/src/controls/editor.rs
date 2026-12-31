@@ -380,10 +380,12 @@ pub fn paint_picture_edge(p: &mut Painter<'_>, picture: Rect, dark: bool, scale:
     paint_picture_edge_faded(p, picture, 1.0, dark, scale);
 }
 
-/// [`paint_picture_edge`] at `opacity`.
+/// [`paint_picture_edge`] at `opacity`. A fractional sheet clips to the
+/// nearest pixel. Keep the outside aligned with the shadow, and extend
+/// the inside to that clip so no strip of canvas shows between them.
 pub fn paint_picture_edge_faded(
     p: &mut Painter<'_>,
-    picture: Rect,
+    picture: impl Into<RectF>,
     opacity: f32,
     dark: bool,
     scale: u32,
@@ -393,9 +395,16 @@ pub fn paint_picture_edge_faded(
         return;
     }
     let w = (dip_to_px(1.0, scale) as f32).max(1.0);
-    let r = RectF::from(picture);
+    let r = picture.into();
+    let outer = RectF::from(r.whole_pixels()).grow(w);
+    let inner = RectF {
+        left: r.left.round(),
+        top: r.top.round(),
+        right: r.right.round(),
+        bottom: r.bottom.round(),
+    };
     let edge = crate::contrast::current().map_or(PICTURE_STROKE, |c| c.text);
-    p.fill_around(r.grow(w), r, faded(edge, opacity));
+    p.fill_around(outer, inner, faded(edge, opacity));
 }
 
 /// Paints the crop tool over the picture shown at `picture`: the parts outside `crop`

@@ -8662,7 +8662,8 @@ impl State {
                 paint_part(p, list, part, shown, Default::default());
             }
             self.spot_outline(p, spot_time);
-            paint_picture_edge_faded(p, shown_px, 1.0 - fade, self.dark, self.scale);
+            let edge = framing.map_or_else(|| RectF::from(shown_px), |pos| pos.sheet);
+            paint_picture_edge_faded(p, edge, 1.0 - fade, self.dark, self.scale);
             // The whole picture round the part kept, dimmed, with its own shadow and edge:
             // one layer at the fade's opacity, so that over the part kept only the dim
             // changes.
