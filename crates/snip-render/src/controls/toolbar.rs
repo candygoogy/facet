@@ -310,7 +310,7 @@ mod tests {
     }
 
     #[test]
-    fn both_picture_copy_buttons_name_the_png_shortcut() {
+    fn both_picture_copy_buttons_name_only_copy() {
         for kind in [ToolbarKind::Overlay, ToolbarKind::Editor] {
             let bar = markup_toolbar(
                 kind,
@@ -327,10 +327,7 @@ mod tests {
                 .iter()
                 .find(|c| c.id == ControlId::Copy)
                 .unwrap();
-            assert_eq!(
-                button.tooltip,
-                "Copy (Ctrl + C) · Copy as PNG file (Ctrl + Shift + C)"
-            );
+            assert_eq!(button.tooltip, "Copy (Ctrl + C)");
         }
     }
 

@@ -11801,6 +11801,32 @@ mod tests {
         assert_eq!(tip(&e), None);
     }
 
+    #[test]
+    fn a_tooltip_never_covers_an_open_flyout() {
+        let e = editor_with_text(pattern(400, 300));
+        let tip = |id| {
+            let at = centre(e.control_rect(id).unwrap());
+            send(&e, WM_MOUSEMOVE, 0, at);
+            let mut s = e.state.borrow_mut();
+            s.show_tooltip();
+            s.tooltip.clone()
+        };
+        assert!(tip(ControlId::Eraser).is_some());
+        {
+            let mut s = e.state.borrow_mut();
+            s.click_toolbar(ControlId::Eraser, false);
+            s.click_toolbar(ControlId::Eraser, false);
+            assert!(s.markup.flyout.is_some());
+        }
+        assert_eq!(tip(ControlId::Eraser), None);
+        assert_eq!(tip(ControlId::Highlighter), None);
+        // One that has its own room still shows.
+        let share = tip(ControlId::Share).unwrap();
+        let s = e.state.borrow();
+        let flyout = s.markup.flyout.as_ref().unwrap().rect;
+        assert_eq!(share.rect.intersect(&flyout), None);
+    }
+
     /// A hidden editor on `picture`, its flyouts and toast acrylic, with Windows'
     /// "Animation effects" as `animations`.
     fn acrylic_editor(picture: Arc<Bitmap>, animations: bool) -> Editor {

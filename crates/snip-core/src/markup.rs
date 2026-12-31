@@ -65,7 +65,13 @@ impl Markup {
         match target {
             TipTarget::Markup(id) => {
                 let b = self.shown_toolbar()?;
-                snip_render::tooltip_for(b, id, bounds).map(|t| (t, b.rect))
+                let tip = snip_render::tooltip_for(b, id, bounds)?;
+                // Never over an open flyout, which says more about the tool than its name.
+                let covers = |f: &Flyout| f.rect.intersect(&tip.rect).is_some();
+                if self.flyout.as_ref().is_some_and(covers) {
+                    return None;
+                }
+                Some((tip, b.rect))
             }
             TipTarget::Format(id) => {
                 let f = self.flyout.as_ref()?;

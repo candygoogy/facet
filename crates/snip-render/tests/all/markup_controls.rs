@@ -383,8 +383,12 @@ fn tooltip_stays_inside_the_bounds() {
     let t = tooltip_for(&bar, ControlId::Discard, bounds).unwrap();
     assert!(inside(t.rect, bounds), "{:?}", t.rect);
     let t = tooltip_for(&bar, ControlId::Undo, rect(0, 0, 2000, 2000)).unwrap();
-    let undo = anchor_of(&bar, ControlId::Undo);
-    assert_eq!(t.rect.top, undo.bottom + 6);
+    // Clear of the bar, not only of its button.
+    assert!(anchor_of(&bar, ControlId::Undo).bottom < bar.rect.bottom);
+    assert_eq!(t.rect.top, bar.rect.bottom + 6);
+    let low = bar.translate(0, 800 - bar.rect.bottom);
+    let t = tooltip_for(&low, ControlId::Undo, rect(0, 0, 2000, 804)).unwrap();
+    assert_eq!(t.rect.bottom, low.rect.top - 6);
 }
 
 /// A bar button's tooltip is WinUI's ToolTip around its measured text: 9 DIP of padding
@@ -427,10 +431,8 @@ fn tooltip_texts_match_the_reference() {
     let bar = toolbar(ToolbarKind::Overlay, Tool::Pen, true, true);
     assert_eq!(text(&bar, ControlId::Undo), "Undo (Ctrl + Z)");
     assert_eq!(text(&bar, ControlId::Redo), "Redo (Ctrl + Y)");
-    assert_eq!(
-        text(&bar, ControlId::Copy),
-        "Copy (Ctrl + C) · Copy as PNG file (Ctrl + Shift + C)"
-    );
+    // One command a tooltip: the guide has Copy as PNG file's keys.
+    assert_eq!(text(&bar, ControlId::Copy), "Copy (Ctrl + C)");
     assert_eq!(text(&bar, ControlId::Shapes), "Shapes");
     assert_eq!(text(&bar, ControlId::AddText), "Add text");
     assert_eq!(text(&bar, ControlId::Blur), "Blur (Ctrl + U)");

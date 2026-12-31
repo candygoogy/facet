@@ -48,10 +48,7 @@ fn face(id: ControlId) -> (&'static str, char) {
         // `CloseScreenshotOverlayToolbarTooltip`; Cancel.
         ControlId::Close => ("Close (Esc)", '\u{E711}'),
         // `CopyButton/ToolTipService/ToolTip`; Copy.
-        ControlId::Copy => (
-            "Copy (Ctrl + C) · Copy as PNG file (Ctrl + Shift + C)",
-            '\u{E8C8}',
-        ),
+        ControlId::Copy => ("Copy (Ctrl + C)", '\u{E8C8}'),
         ControlId::Share => (
             snip_win::share::LABEL,
             snip_win::share::GLYPH.chars().next().unwrap_or_default(),

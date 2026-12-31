@@ -575,38 +575,35 @@ fn paint_hint_body(
     p.text_runs(parts, text, Some(divider));
 }
 
-/// The tooltip of `hovered` on `bar`, centred 6 DIPs below it (above it when it does not
-/// fit below), kept inside `bounds`, as wide as its measured text and WinUI's padding. A tool
+/// The tooltip of `hovered` on `bar`, centred on the button, 6 DIPs below the bar (above it
+/// when it does not fit below), kept inside `bounds`, as wide as its measured text and WinUI's padding. A tool
 /// that opens from anywhere has its key after its name ([`Bar::with_tool_keys`]).
 /// `None` for a control without text.
 pub fn tooltip_for(bar: &Bar, hovered: ControlId, bounds: Rect) -> Option<Tooltip> {
     let c = bar.controls.iter().find(|c| c.id == hovered)?;
-    match bar.tool_shortcut(hovered) {
-        Some(keys) => Some(control_tip(
-            format!("{} ({keys})", c.tooltip).into(),
-            c.rect,
-            true,
-            bar.scale_percent,
-            bounds,
-        )),
-        None => tooltip_below(c, bar.scale_percent, bounds),
-    }
+    // Anchor to the bar's edge: from the button's the tip would touch the bar.
+    let rect = Rect {
+        left: c.rect.left,
+        right: c.rect.right,
+        ..bar.rect
+    };
+    let text = match bar.tool_shortcut(hovered) {
+        Some(keys) => format!("{} ({keys})", c.tooltip).into(),
+        None => tip_text(c)?,
+    };
+    Some(control_tip(text, rect, true, bar.scale_percent, bounds))
 }
 
-/// The tooltip of control `c` at `scale` percent, placed as [`tooltip_for`] places a bar
-/// button's. `None` when it has no text.
-pub(crate) fn tooltip_below(c: &Control, scale: u32, bounds: Rect) -> Option<Tooltip> {
+/// What the tooltip of `c` says; `None` for a control without text.
+fn tip_text(c: &Control) -> Option<Cow<'static, str>> {
     let text = if c.copied { COPIED_TIP } else { c.tooltip };
-    if text.is_empty() {
-        return None;
-    }
-    Some(control_tip(
-        Cow::Borrowed(text),
-        c.rect,
-        true,
-        scale,
-        bounds,
-    ))
+    (!text.is_empty()).then_some(Cow::Borrowed(text))
+}
+
+/// The tooltip of control `c` at `scale` percent, placed by the control as [`tooltip_for`]
+/// places a button's by its bar. `None` when it has no text.
+pub(crate) fn tooltip_below(c: &Control, scale: u32, bounds: Rect) -> Option<Tooltip> {
+    Some(control_tip(tip_text(c)?, c.rect, true, scale, bounds))
 }
 
 /// Prefer the side away from the adjacent toolbar and flip if it won't fit.
