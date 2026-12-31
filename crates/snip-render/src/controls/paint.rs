@@ -497,8 +497,8 @@ pub(crate) fn has_chevron(id: ControlId) -> bool {
         )
 }
 
-/// Whether the toolbar button `id` opens a flyout (a second click on the chosen tool):
-/// it shows a small chevron at its bottom right, on both bars.
+/// Whether the toolbar button `id` opens a flyout (a second click on the chosen tool;
+/// Spotlight's opens on the first): it shows a small chevron at its bottom right, on both bars.
 pub(crate) fn has_flyout(id: ControlId) -> bool {
     matches!(
         id,
@@ -508,6 +508,7 @@ pub(crate) fn has_flyout(id: ControlId) -> bool {
             | ControlId::Shapes
             | ControlId::AddText
             | ControlId::Blur
+            | ControlId::Spotlight
             | ControlId::Frame
     )
 }
