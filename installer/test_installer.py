@@ -221,6 +221,18 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(re.findall(r"'([^']+)'", shared), ["facet.exe", "facet-ui.exe", "facet-video.exe",
                                                             "THIRD-PARTY.txt", "LICENSE-MIT", "LICENSE-APACHE"])
 
+    def test_only_a_proven_custom_folder_is_used_and_it_is_proven_again_before_any_change(self):
+        # test_markers.py runs the proof itself.
+        self.assertIn("DefaultDirName={code:InstallDir}", SCRIPT.split("\n[InstallDelete]", 1)[0].splitlines())
+        choice = SCRIPT.split("function InstallDir(", 1)[1].split("\nend;", 1)[0]
+        self.assertEqual(choice.count("Result := PreviousDir"), 1)
+        self.assertRegex(choice, r"Followed := HoldsFacet\(PreviousDir\);\s+if Followed then Result := PreviousDir\s")
+        # The usual folder needs no proof, so an ordinary update reads nothing more than before.
+        self.assertLess(choice.index("PathSame(PreviousDir, Result)"), choice.index("HoldsFacet("))
+        prepare = SCRIPT.split("function PrepareToInstall(", 1)[1].split("\nend;", 1)[0]
+        self.assertRegex(prepare, r"if Followed and [^;]*not HoldsFacet\(PreviousDir\) then\s+begin\s+Result := '[^']+';\s+Exit;")
+        self.assertLess(prepare.index("HoldsFacet("), prepare.index("RecoverPayload("))
+
     def test_restart_requires_a_known_complete_installation(self):
         failed = SCRIPT.split("procedure DeinitializeSetup()", 1)[1].split("\nend;", 1)[0]
         self.assertIn("not RestartOnFailure or CheckForMutexes('{#CoreMutex}')", failed)
