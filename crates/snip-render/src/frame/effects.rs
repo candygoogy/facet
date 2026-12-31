@@ -2,15 +2,13 @@
 //! them. Wallpaper blur is prepared once in sheet coordinates, with three
 //! standard deviations of overscan. Neither kernel ever ends at a tile edge.
 
-use std::sync::Arc;
-
 use snip_geometry::frame::{
     Layout,
     wallpaper::{Sampler, Wallpaper},
 };
 use snip_geometry::{Bitmap, Rect, Size};
 
-use super::{SHARES, SPLIT_BYTES, blank, split_all, split_rows};
+use super::{PAINTERS, SHARES, SPLIT_BYTES, blank, split_all, split_rows};
 
 /// Antialiased rounded rectangle in native pixel coordinates.
 pub(super) fn coverage(rect: Rect, r: f32, x: i32, y: i32) -> u8 {
@@ -105,12 +103,14 @@ impl Layer {
         };
         let mut mask = Vec::new();
         mask.try_reserve_exact(x.len * y.len).ok()?;
-        for j in 0..y.len {
-            for i in 0..x.len {
-                mask.push([coverage(rect, r, i as i32, j as i32)]);
+        mask.resize(x.len * y.len, [0]);
+        fill_and_soften(&mut mask, x.len, sigma, |first, rows| {
+            for (j, row) in (first..).zip(rows.chunks_exact_mut(x.len)) {
+                for (i, v) in row.iter_mut().enumerate() {
+                    *v = [coverage(rect, r, i as i32, j as i32)];
+                }
             }
-        }
-        soften(&mut mask, x.len, sigma)?;
+        })?;
         for v in &mut mask {
             v[0] = (f32::from(v[0]) * opacity + 0.5) as u8;
         }
@@ -125,49 +125,73 @@ impl Layer {
     }
 }
 
+/// Fills `pixels` with `fill`, given the first row of each part, and blurs
+/// them. After any failure both start over on this thread with one line of
+/// scratch each way, because a half-blurred buffer must not be blurred again.
+fn fill_and_soften<const N: usize>(
+    pixels: &mut [[u8; N]],
+    w: usize,
+    sigma: f32,
+    fill: impl Fn(usize, &mut [[u8; N]]) + Sync,
+) -> Option<()> {
+    let task = |first, rows: &mut [[u8; N]]| {
+        fill(first, rows);
+        Some(())
+    };
+    split_rows(pixels, w, |end| end, task)
+        .and_then(|()| soften(pixels, w, sigma))
+        .or_else(|| {
+            fill(0, pixels);
+            let (mut across, mut down) = (Lines::default(), Lines::<N>::default());
+            soften_with(pixels, w, &Kernel::new(sigma), &mut across, &mut down)
+        })
+}
+
 /// Three separable box passes. Split the two outer samples fractionally so
 /// narrow blurs change smoothly. Each pass has variance sigma²/3.
+/// On failure the pixels are left partly blurred.
 fn soften<const N: usize>(pixels: &mut [[u8; N]], w: usize, sigma: f32) -> Option<()> {
     let kernel = Kernel::new(sigma);
-    split_rows(pixels, w, |_, rows| {
-        let mut lines = Lines::default();
-        for row in rows.chunks_exact_mut(w) {
-            kernel.across(row, &mut lines)?;
-        }
-        Some(())
-    })?;
+    split_rows(
+        pixels,
+        w,
+        |end| end,
+        |_, rows| {
+            let mut lines = Lines::default();
+            rows.chunks_exact_mut(w)
+                .try_for_each(|row| kernel.across(row, &mut lines))
+        },
+    )?;
     let bytes = pixels.as_flattened_mut();
     let stride = w * N;
     let blocks = stride.div_ceil(LANES);
-    if bytes.len() < SPLIT_BYTES {
-        let columns = Columns::new(bytes, stride);
-        let mut lines = Lines::default();
-        // SAFETY: one block at a time, on this thread.
-        return (0..blocks).try_for_each(|b| unsafe { kernel.down(&columns, b, &mut lines) });
-    }
+    // Every thread holds two lines of LANES bytes a row. On a narrow, tall
+    // picture all of them together would need more than the picture.
+    let alone = bytes.len() < SPLIT_BYTES || stride < PAINTERS * 2 * LANES;
+    let share = blocks.div_ceil(if alone { 1 } else { SHARES });
     let columns = Columns::new(bytes, stride);
-    let share = blocks.div_ceil(SHARES);
     split_all(blocks.div_ceil(share), |i| {
-        let mut lines = Lines::default();
+        let mut lines = Lines::<LANES>::default();
         (i * share..((i + 1) * share).min(blocks))
             // SAFETY: every share has its own blocks, so no byte has two writers.
             .try_for_each(|b| unsafe { kernel.down(&columns, b, &mut lines) })
     })
 }
 
-fn soften_with<const N: usize>(
+/// The same on this thread alone, `L` bytes of the columns at a time.
+fn soften_with<const N: usize, const L: usize>(
     pixels: &mut [[u8; N]],
     w: usize,
     kernel: &Kernel,
     across: &mut Lines<N>,
-    down: &mut Lines<LANES>,
+    down: &mut Lines<L>,
 ) -> Option<()> {
     for row in pixels.chunks_exact_mut(w) {
         kernel.across(row, across)?;
     }
     let columns = Columns::new(pixels.as_flattened_mut(), w * N);
     // SAFETY: one block at a time, on this thread.
-    (0..(w * N).div_ceil(LANES)).try_for_each(|b| unsafe { kernel.down(&columns, b, down) })
+    (0..(w * N).div_ceil(L)).try_for_each(|b| unsafe { kernel.down(&columns, b, down) })
 }
 
 /// Bytes of neighbouring columns blurred together. The channels are
@@ -252,14 +276,19 @@ impl Kernel {
         Some(())
     }
 
-    /// Blur block `b` of the columns.
+    /// Blur block `b` of the columns, each `L` bytes wide.
     ///
     /// # Safety
     /// No other thread may use the same block of `columns` meanwhile.
-    unsafe fn down(&self, columns: &Columns<'_>, b: usize, lines: &mut Lines<LANES>) -> Option<()> {
+    unsafe fn down<const L: usize>(
+        &self,
+        columns: &Columns<'_>,
+        b: usize,
+        lines: &mut Lines<L>,
+    ) -> Option<()> {
         lines.fit(columns.height)?;
-        let left = b * LANES;
-        let n = LANES.min(columns.stride - left);
+        let left = b * L;
+        let n = L.min(columns.stride - left);
         for (y, line) in lines.0.iter_mut().enumerate() {
             // SAFETY: row `y` and `left..left + n` lie inside the borrowed buffer.
             let row = unsafe {
@@ -306,87 +335,76 @@ const TILE_W: usize = 128;
 const TILE_H: usize = 64;
 
 /// A nearly sharp wallpaper must not be sampled on a coarser grid just to
-/// fit working storage, and most of it lies behind the picture. Retain one row of overlapping tiles.
-/// An opaque picture usually leaves only the first and last tile to draw.
+/// fit working storage, and most of it lies behind the picture. Each thread
+/// blurs the overlapping tiles it draws, one at a time.
 pub(super) struct Tiles<'a> {
     cover: Cover<'a>,
     size: Size,
     /// End the blur at the edge of the grid, as a blur of all of it does.
     /// Beyond 16 million samples it reads on past that edge.
     whole: bool,
-    sigma: f32,
     step: f32,
     margin: f32,
     kernel: Kernel,
     apron: usize,
-    cache: std::cell::RefCell<Band>,
 }
 
-struct Band {
-    columns: Vec<(usize, Bitmap)>,
+/// The one tile a thread works on. It takes no memory until a pixel of a
+/// tiled wallpaper is drawn.
+pub(super) struct Brush {
+    /// There was no memory for a tile, so pixels drawn with it are wrong.
+    /// Look once after many pixels: a result for each one costs more.
+    pub(super) failed: bool,
+    cell: Option<(usize, usize)>,
+    left: f32,
+    top: f32,
+    tile: Bitmap,
     across: Lines<4>,
     down: Lines<LANES>,
 }
 
-impl<'a> Tiles<'a> {
-    /// None for a very wide sheet: a row of tiles for every thread would take
-    /// more memory than the time is worth.
-    fn share(&self) -> Option<Self> {
-        if self.size.w > 16_384 {
-            return None;
+impl Default for Brush {
+    fn default() -> Self {
+        Self {
+            failed: false,
+            cell: None,
+            left: 0.,
+            top: 0.,
+            tile: Bitmap {
+                size: Size::default(),
+                bgra: Vec::new(),
+            },
+            across: Lines::default(),
+            down: Lines::default(),
         }
-        Self::new(
-            self.cover,
-            self.size,
-            self.whole,
-            self.step,
-            self.margin,
-            self.sigma,
-        )
+    }
+}
+
+impl Tiles<'_> {
+    fn grid(&self, p: f32) -> f32 {
+        (p + self.margin) / self.step
     }
 
-    fn new(
-        cover: Cover<'a>,
-        size: Size,
-        whole: bool,
-        step: f32,
-        margin: f32,
-        native: f32,
-    ) -> Option<Self> {
-        let sigma = native / step;
-        // Full support of three box passes plus bilinear reconstruction.
-        let apron = 3 * sigma.ceil() as usize + 2;
-        let tile = Size {
-            w: (TILE_W + 2 * apron) as u32,
-            h: (TILE_H + 2 * apron) as u32,
-        };
-        let (mut across, mut down) = (Lines::default(), Lines::default());
-        across.fit(tile.w as usize)?;
-        down.fit(tile.h as usize)?;
-        let mut columns = Vec::new();
-        for _ in 0..(size.w as usize).div_ceil(TILE_W) {
-            columns.push((usize::MAX, blank(tile)?));
-        }
-        Some(Self {
-            cover,
-            size,
-            whole,
-            sigma: native,
-            step,
-            margin,
-            kernel: Kernel::new(sigma),
-            apron,
-            cache: std::cell::RefCell::new(Band {
-                columns,
-                across,
-                down,
-            }),
-        })
+    /// The first pixel after `p` that lies in another tile, `end` at most.
+    fn next(&self, p: i32, end: i32, side: usize) -> i32 {
+        let cell = |p: i32| self.grid(p as f32 + 0.5) as usize / side;
+        let here = cell(p);
+        (p + 1..end).find(|&q| cell(q) != here).unwrap_or(end)
     }
 
-    fn at(&self, x: f32, y: f32) -> [u8; 4] {
-        let (u, v) = ((x + self.margin) / self.step, (y + self.margin) / self.step);
-        let (col, row) = (u as usize / TILE_W, v as usize / TILE_H);
+    // Apart from the plain wallpaper, whose loop it would slow by a third.
+    #[inline(never)]
+    fn at(&self, brush: &mut Brush, x: f32, y: f32) -> [u8; 4] {
+        let (u, v) = (self.grid(x), self.grid(y));
+        let cell = (u as usize / TILE_W, v as usize / TILE_H);
+        if brush.cell != Some(cell) && self.load(brush, cell).is_none() {
+            brush.failed = true;
+            return [0; 4];
+        }
+        Sampler::new(&brush.tile).map_or([0; 4], |s| s.at(u - brush.left, v - brush.top))
+    }
+
+    fn load(&self, brush: &mut Brush, cell: (usize, usize)) -> Option<()> {
         let span = |start: usize, side: usize, end: u32| {
             let (from, to) = (start as i32 - self.apron as i32, start + side + self.apron);
             if self.whole {
@@ -395,38 +413,31 @@ impl<'a> Tiles<'a> {
                 (from, to as i32)
             }
         };
-        let (left, right) = span(col * TILE_W, TILE_W, self.size.w);
-        let (top, bottom) = span(row * TILE_H, TILE_H, self.size.h);
-        let (left, top, w, h) = (left as f32, top as f32, right - left, bottom - top);
-        let mut band = self.cache.borrow_mut();
-        let Band {
-            columns,
-            across,
-            down,
-        } = &mut *band;
-        let (tag, tile) = &mut columns[col];
-        if *tag != row {
-            // Never more than the full tile reserved at the start.
-            tile.size = Size {
-                w: w as u32,
-                h: h as u32,
-            };
-            let w = w as usize;
-            tile.bgra.resize(w * h as usize * 4, 0);
-            let pixels = tile.bgra.as_chunks_mut::<4>().0;
-            for (j, scan) in pixels.chunks_exact_mut(w).enumerate() {
-                let py = (top + j as f32 + 0.5) * self.step - self.margin;
-                for (i, p) in scan.iter_mut().enumerate() {
-                    *p = self
-                        .cover
-                        .at((left + i as f32 + 0.5) * self.step - self.margin, py);
-                }
+        let (left, right) = span(cell.0 * TILE_W, TILE_W, self.size.w);
+        let (top, bottom) = span(cell.1 * TILE_H, TILE_H, self.size.h);
+        let (w, h) = ((right - left) as usize, (bottom - top) as usize);
+        brush.cell = None;
+        (brush.left, brush.top) = (left as f32, top as f32);
+        brush.tile.size = Size {
+            w: w as u32,
+            h: h as u32,
+        };
+        let bgra = &mut brush.tile.bgra;
+        let len = w * h * 4;
+        bgra.try_reserve_exact(len.saturating_sub(bgra.len()))
+            .ok()?;
+        bgra.resize(len, 0);
+        let pixels = bgra.as_chunks_mut::<4>().0;
+        for (j, scan) in pixels.chunks_exact_mut(w).enumerate() {
+            let y = (brush.top + j as f32 + 0.5) * self.step - self.margin;
+            for (i, p) in scan.iter_mut().enumerate() {
+                let x = (brush.left + i as f32 + 0.5) * self.step - self.margin;
+                *p = self.cover.at(x, y);
             }
-            // The lines were reserved with the tiles and never grow.
-            let _ = soften_with(pixels, w, &self.kernel, across, down);
-            *tag = row;
         }
-        Sampler::new(tile).map_or([0; 4], |s| s.at(u - left, v - top))
+        soften_with(pixels, w, &self.kernel, &mut brush.across, &mut brush.down)?;
+        brush.cell = Some(cell);
+        Some(())
     }
 }
 
@@ -434,7 +445,7 @@ pub(super) enum Wall<'a> {
     Sharp(Cover<'a>),
     Tiled(Tiles<'a>),
     Soft {
-        bitmap: Arc<Bitmap>,
+        bitmap: Bitmap,
         step: f32,
         margin: f32,
     },
@@ -504,53 +515,76 @@ impl<'a> Wall<'a> {
         let whole = u64::from(reduced.w) * u64::from(reduced.h) <= 16_000_000
             && reduced.w.max(reduced.h) <= 65536;
         if !whole || (lazy && step == 1.) {
-            let tiles = Tiles::new(cover, reduced, whole, step, margin, sigma)?;
-            return Some(Self::Tiled(tiles));
+            let sigma = sigma / step;
+            return Some(Self::Tiled(Tiles {
+                cover,
+                size: reduced,
+                whole,
+                step,
+                margin,
+                kernel: Kernel::new(sigma),
+                // Full support of three box passes plus bilinear reconstruction.
+                apron: 3 * sigma.ceil() as usize + 2,
+            }));
         }
         let mut bitmap = blank(reduced)?;
         let row = reduced.w as usize;
-        split_rows(bitmap.bgra.as_chunks_mut::<4>().0, row, |first, rows| {
-            for (j, line) in rows.chunks_exact_mut(row).enumerate() {
-                let y = ((first + j) as f32 + 0.5) * step - margin;
+        let pixels = bitmap.bgra.as_chunks_mut::<4>().0;
+        fill_and_soften(pixels, row, sigma / step, |first, rows| {
+            for (j, line) in (first..).zip(rows.chunks_exact_mut(row)) {
+                let y = (j as f32 + 0.5) * step - margin;
                 for (i, p) in line.iter_mut().enumerate() {
                     *p = cover.at((i as f32 + 0.5) * step - margin, y);
                 }
             }
-            Some(())
         })?;
-        soften(
-            bitmap.bgra.as_chunks_mut::<4>().0,
-            reduced.w as usize,
-            sigma / step,
-        )?;
         Some(Self::Soft {
-            bitmap: Arc::new(bitmap),
+            bitmap,
             step,
             margin,
         })
     }
 
-    /// The same wallpaper for another thread. Only the working tiles are its own.
-    pub(super) fn share(&self) -> Option<Self> {
-        Some(match self {
-            Self::Sharp(cover) => Self::Sharp(*cover),
-            Self::Tiled(tiles) => Self::Tiled(tiles.share()?),
-            Self::Soft {
-                bitmap,
-                step,
-                margin,
-            } => Self::Soft {
-                bitmap: Arc::clone(bitmap),
-                step: *step,
-                margin: *margin,
-            },
-        })
+    /// The end of the tiles that row `y` crosses, or the row after it when
+    /// there are none. Shares of rows end here, so no tile is made twice.
+    pub(super) fn rows_end(&self, y: i32, bottom: i32) -> i32 {
+        match self {
+            Self::Tiled(tiles) => tiles.next(y, bottom, TILE_H),
+            _ => y + 1,
+        }
     }
 
-    pub(super) fn at(&self, x: f32, y: f32) -> [u8; 4] {
+    /// Hands out `area` in parts that each need one tile at most. Any other
+    /// order gives the same pixels but makes tiles again.
+    pub(super) fn parts(&self, area: Rect, mut draw: impl FnMut(Rect) -> Option<()>) -> Option<()> {
+        let Self::Tiled(tiles) = self else {
+            return draw(area);
+        };
+        let mut top = area.top;
+        while top < area.bottom {
+            let bottom = tiles.next(top, area.bottom, TILE_H);
+            let mut left = area.left;
+            while left < area.right {
+                let right = tiles.next(left, area.right, TILE_W);
+                draw(Rect {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                })?;
+                left = right;
+            }
+            top = bottom;
+        }
+        Some(())
+    }
+
+    /// Check [`Brush::failed`] once the pixels are drawn.
+    #[inline(always)]
+    pub(super) fn at(&self, brush: &mut Brush, x: f32, y: f32) -> [u8; 4] {
         match self {
             Self::Sharp(cover) => cover.at(x, y),
-            Self::Tiled(tiles) => tiles.at(x, y),
+            Self::Tiled(tiles) => tiles.at(brush, x, y),
             Self::Soft {
                 bitmap,
                 step,
@@ -658,9 +692,11 @@ mod tests {
                 let tiles = Wall::new(&wallpaper, size, blur).unwrap();
                 let whole = Wall::scaled(&wallpaper, size, blur, 1.).unwrap();
                 assert!(matches!(tiles, Wall::Tiled(_)) && matches!(whole, Wall::Soft { .. }));
+                let mut brush = Brush::default();
                 for y in 0..size.h {
                     for x in 0..size.w {
-                        let at = |w: &Wall<'_>| w.at(x as f32 + 0.5, y as f32 + 0.5);
+                        let mut at =
+                            |w: &Wall<'_>| w.at(&mut brush, x as f32 + 0.5, y as f32 + 0.5);
                         assert_eq!(at(&tiles), at(&whole), "blur {blur} at {x}, {y}");
                     }
                 }

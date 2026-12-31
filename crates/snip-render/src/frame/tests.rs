@@ -5,7 +5,24 @@ use snip_geometry::frame::{
     Ratio, Shape,
     wallpaper::{Position, Wallpaper},
 };
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
+
+thread_local! {
+    /// The shares of each piece of work this thread has split.
+    static SPLITS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    /// The split, from 0, in which one share is to fail.
+    static BROKEN: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// Notes a split and names the share that must fail in it.
+pub(super) fn next_split(count: usize) -> Option<usize> {
+    let n = SPLITS.with_borrow_mut(|splits| {
+        splits.push(count);
+        splits.len() - 1
+    });
+    (BROKEN.get() == Some(n)).then_some(count / 2)
+}
 
 fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
     Rect {
@@ -58,8 +75,9 @@ fn low_blur_preserves_detail_across_a_very_wide_wallpaper() {
     };
     let image = Wallpaper::new(monitor, monitor, Position::Tile, [0; 3], Some(stripes)).unwrap();
     let wall = Wall::new(&image, Size { w: 65535, h: 96 }, 1).unwrap();
-    let a = wall.at(512.5, 50.5)[0];
-    let b = wall.at(513.5, 50.5)[0];
+    let mut brush = Brush::default();
+    let a = wall.at(&mut brush, 512.5, 50.5)[0];
+    let b = wall.at(&mut brush, 513.5, 50.5)[0];
     assert!(
         a.abs_diff(b) > 100,
         "neighbouring stripes blurred to {a}, {b}"
@@ -281,7 +299,7 @@ fn opaque_fast_rows_match_the_pixel_path_across_a_4096_cut() {
     for y in [0, 27, 28, 31, 53, 78, 79, 106] {
         let src = prep.source_row(y);
         let expected = (0..width as i32)
-            .flat_map(|x| prep.pixel(x, y, src))
+            .flat_map(|x| prep.pixel(&mut Brush::default(), x, y, src))
             .collect::<Vec<_>>();
         let mut row = vec![0; width as usize * 4];
         let (a, b) = row.split_at_mut(4096 * 4);
@@ -328,21 +346,17 @@ fn a_frame_shared_between_threads_matches_its_single_rows() {
 }
 
 #[test]
-fn threads_share_a_tall_wallpaper_too_large_to_blur_at_once() {
+fn threads_share_a_wallpaper_too_large_to_blur_at_once() {
     let frame = Frame {
         background: wallpaper(sample(310, 165), 1),
         shape: Shape::default(),
     };
-    for (size, shared) in [
-        (Size { w: 400, h: 40_000 }, true),
-        (Size { w: 40_000, h: 400 }, false),
-    ] {
+    for size in [Size { w: 400, h: 40_000 }, Size { w: 40_000, h: 400 }] {
         let source = Bitmap::new(size);
         let doc = Document::new(size);
         let crop = bounds(size);
         let prep = Prepared::new(&frame, &doc, crop, Picture::Finished(&source)).unwrap();
         assert!(matches!(prep.paint, Paint::Wallpaper(Wall::Tiled(_))));
-        assert_eq!(prep.share().is_some(), shared);
         // The far corner, across a border between two rows of tiles.
         let size = prep.layout.size();
         let (right, bottom) = (size.w as i32, size.h as i32);
@@ -352,12 +366,74 @@ fn threads_share_a_tall_wallpaper_too_large_to_blur_at_once() {
             right,
             bottom,
         );
+        SPLITS.take();
         let tile = prep.tile(area).unwrap();
-        assert!(tile.bgra.len() > SPLIT_BYTES);
+        assert!(SPLITS.take()[0] > 1);
         let mut row = vec![0; area.width() as usize * 4];
         for (y, drawn) in (area.top..).zip(tile.bgra.chunks_exact(row.len())) {
             prep.row(y, area.left, &mut row).unwrap();
             assert!(row == drawn, "row {y}");
+        }
+    }
+}
+
+#[test]
+fn split_work_runs_on_more_than_one_thread() {
+    if std::thread::available_parallelism().map_or(1, usize::from) == 1 {
+        return;
+    }
+    let seen = Mutex::new(std::collections::HashSet::new());
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    // Nobody moves on before a second thread has come.
+    split_all(SHARES, |_| {
+        seen.lock().unwrap().insert(std::thread::current().id());
+        while seen.lock().unwrap().len() < 2 && std::time::Instant::now() < end {
+            std::thread::yield_now();
+        }
+        Some(())
+    })
+    .unwrap();
+    assert!(seen.into_inner().unwrap().len() > 1);
+}
+
+#[test]
+fn a_failure_in_any_phase_still_gives_the_same_picture() {
+    let source = sample(1100, 1000);
+    let doc = Document::new(source.size);
+    let crop = bounds(source.size);
+    let native = |frame: &Frame| {
+        Prepared::new(frame, &doc, crop, Picture::Finished(&source)).and_then(|p| p.render())
+    };
+    let paper = |frame: &Frame| preview::paper(&frame.background, crop.size(), None, crop.size());
+    type Draw<'a> = &'a dyn Fn(&Frame) -> Option<Bitmap>;
+    // Sampling, blur across, blur down and the final paint. Behind the
+    // picture a nearly sharp wallpaper is made during the paint.
+    let cases: [(u8, Draw<'_>, usize); 4] = [
+        (14, &native, 4),
+        (5, &native, 1),
+        (14, &paper, 4),
+        (5, &paper, 4),
+    ];
+    for (blur, draw, phases) in cases {
+        let frame = Frame {
+            background: wallpaper(sample(310, 165), blur),
+            shape: Shape::default(),
+        };
+        SPLITS.take();
+        let expected = draw(&frame).unwrap();
+        let splits = SPLITS.take();
+        assert_eq!(splits.len(), phases, "blur {blur}: {splits:?}");
+        assert!(splits.iter().all(|&n| n > 1), "blur {blur}: {splits:?}");
+        for phase in 0..phases {
+            BROKEN.set(Some(phase));
+            let result = draw(&frame);
+            BROKEN.set(None);
+            SPLITS.take();
+            assert!(
+                result.as_ref() == Some(&expected),
+                "blur {blur}, failure in phase {phase}: some {}",
+                result.is_some()
+            );
         }
     }
 }

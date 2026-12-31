@@ -7,14 +7,15 @@ mod gradient;
 pub mod preview;
 
 use crate::ViewTransform;
-use effects::{Shadow, Wall, coverage};
+use effects::{Brush, Shadow, Wall, coverage};
 use gradient::Gradient;
 use snip_draw::frame::{Background, Frame, accent};
 use snip_draw::{Document, Object};
 use snip_geometry::frame::{Layout, byte_len};
 use snip_geometry::{Bitmap, PointF, Rect, Size};
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 /// The existing invertible drawing transform with the outer sheet fitted at
 /// `pan`. Use the same transform for tool input, text and zone rectangles.
@@ -133,8 +134,15 @@ const PAINTERS: usize = 4;
 /// Runs `task` for every index on this thread and the background helpers.
 /// None if any of them failed.
 fn split_all(count: usize, task: impl Fn(usize) -> Option<()> + Sync) -> Option<()> {
+    if count <= 1 {
+        return (0..count).try_for_each(task);
+    }
+    #[cfg(test)]
+    let broken = tests::next_split(count);
     let failed = AtomicBool::new(false);
     let ran = snip_win::split_background(count, &|i| {
+        #[cfg(test)]
+        assert!(broken != Some(i), "injected failure");
         if !failed.load(Ordering::Relaxed) && task(i).is_none() {
             failed.store(true, Ordering::Relaxed);
         }
@@ -143,19 +151,30 @@ fn split_all(count: usize, task: impl Fn(usize) -> Option<()> + Sync) -> Option<
 }
 
 /// Hands out whole rows of `w` pixels with the number of the first one.
+/// `cut` moves the end of a share to the nearest good one at or after it.
 fn split_rows<T: Send>(
     pixels: &mut [T],
     w: usize,
+    cut: impl Fn(usize) -> usize,
     task: impl Fn(usize, &mut [T]) -> Option<()> + Sync,
 ) -> Option<()> {
     if w == 0 || std::mem::size_of_val(pixels) < SPLIT_BYTES {
         return task(0, pixels);
     }
-    let share = (pixels.len() / w).div_ceil(SHARES);
-    let parts: Vec<_> = pixels.chunks_mut(share * w).map(Mutex::new).collect();
+    let rows = pixels.len() / w;
+    let share = rows.div_ceil(SHARES);
+    let mut parts = Vec::new();
+    parts.try_reserve_exact(SHARES).ok()?;
+    let (mut first, mut rest) = (0, pixels);
+    while first < rows {
+        let end = cut((first + share).min(rows));
+        let (part, after) = rest.split_at_mut((end - first) * w);
+        parts.push(Mutex::new((first, part)));
+        (first, rest) = (end, after);
+    }
     split_all(parts.len(), |i| {
         let mut part = parts[i].lock().unwrap_or_else(PoisonError::into_inner);
-        task(i * share, &mut part)
+        task(part.0, part.1)
     })
 }
 
@@ -172,7 +191,7 @@ pub struct Prepared<'a> {
     layout: Layout,
     picture: Picture<'a>,
     paint: Paint<'a>,
-    shadow: Option<Arc<Shadow>>,
+    shadow: Option<Shadow>,
 }
 
 impl<'a> Prepared<'a> {
@@ -199,7 +218,7 @@ impl<'a> Prepared<'a> {
             }
         };
         let shadow = if layout.shadow() > 0. {
-            Some(Arc::new(Shadow::new(layout)?))
+            Some(Shadow::new(layout)?)
         } else {
             None
         };
@@ -233,62 +252,66 @@ impl<'a> Prepared<'a> {
         bgra.try_reserve_exact(len).ok()?;
         // Every thread touches its own rows first: on a tall page getting the
         // memory from Windows takes longer than drawing.
-        if len >= SPLIT_BYTES
-            && let Some(painters) = (0..PAINTERS)
-                .map(|_| self.share())
-                .collect::<Option<Vec<_>>>()
-        {
-            let painters = Mutex::new(painters);
-            let done = split_rows(
-                &mut bgra.spare_capacity_mut()[..len],
-                width,
-                |first, rows| {
-                    let lock = || painters.lock().unwrap_or_else(PoisonError::into_inner);
-                    let painter = lock().pop()?;
-                    let drawn = (area.top + first as i32..)
-                        .zip(rows.chunks_exact_mut(width))
-                        .try_for_each(|(y, row)| {
-                            for byte in row.iter_mut() {
-                                byte.write(0);
-                            }
-                            // SAFETY: every byte of the row was just written.
-                            painter.row(y, area.left, unsafe { row.assume_init_mut() })
-                        });
-                    lock().push(painter);
-                    drawn
-                },
-            );
-            if done.is_some() {
-                // SAFETY: the shares cover all `len` bytes and each wrote every row.
-                unsafe { bgra.set_len(len) };
-                return Some(Bitmap { size, bgra });
+        let pixels = &mut bgra.spare_capacity_mut()[..len];
+        let cut = |end: usize| match &self.paint {
+            Paint::Wallpaper(w) => {
+                (w.rows_end(area.top + end as i32 - 1, area.bottom) - area.top) as usize
             }
-        }
-        // Small, or a helper failed: all of it on this thread.
-        bgra.resize(len, 0);
-        for (y, row) in (area.top..area.bottom).zip(bgra.chunks_exact_mut(width)) {
-            self.row(y, area.left, row)?;
-        }
+            _ => end,
+        };
+        let paint = |first: usize, rows: &mut [MaybeUninit<u8>]| {
+            let top = area.top + first as i32;
+            let bottom = top + (rows.len() / width) as i32;
+            self.paint(
+                Rect {
+                    top,
+                    bottom,
+                    ..area
+                },
+                rows,
+            )
+        };
+        // After a failure, all of it again on this thread.
+        split_rows(pixels, width, cut, paint).or_else(|| paint(0, pixels))?;
+        // SAFETY: a paint that succeeds has written every byte of its rows, and
+        // the rows handed out are all `len` bytes.
+        unsafe { bgra.set_len(len) };
         Some(Bitmap { size, bgra })
     }
 
-    /// The same frame for another thread.
-    fn share(&self) -> Option<Self> {
-        Some(Self {
-            layout: self.layout,
-            picture: self.picture,
-            paint: match &self.paint {
-                Paint::None => Paint::None,
-                Paint::Solid(colour) => Paint::Solid(*colour),
-                Paint::Gradient(g) => Paint::Gradient(*g),
-                Paint::Wallpaper(w) => Paint::Wallpaper(w.share()?),
-            },
-            shadow: self.shadow.clone(),
-        })
+    /// Writes every byte of `out`, the rows of `area`, unless it fails.
+    fn paint(&self, area: Rect, out: &mut [MaybeUninit<u8>]) -> Option<()> {
+        let width = area.width() as usize * 4;
+        let mut brush = Brush::default();
+        let mut draw = |part: Rect| {
+            let (from, to) = (part.left - area.left, part.right - area.left);
+            let rows = out.chunks_exact_mut(width);
+            for (y, row) in (area.top..part.bottom)
+                .zip(rows)
+                .skip((part.top - area.top) as usize)
+            {
+                let run = &mut row[from as usize * 4..to as usize * 4];
+                for byte in run.iter_mut() {
+                    byte.write(0);
+                }
+                // SAFETY: every byte of the run was just written.
+                self.run(&mut brush, y, part.left, unsafe { run.assume_init_mut() })?;
+            }
+            Some(())
+        };
+        match &self.paint {
+            Paint::Wallpaper(wall) => wall.parts(area, draw),
+            _ => draw(area),
+        }
     }
 
-    /// Paint a contiguous run of pixels into a caller-owned BGRA row.
+    /// Paint a contiguous run of pixels into a caller-owned BGRA row. For
+    /// many rows [`Self::tile`] is far quicker behind a nearly sharp wallpaper.
     pub fn row(&self, y: i32, left: i32, out: &mut [u8]) -> Option<()> {
+        self.run(&mut Brush::default(), y, left, out)
+    }
+
+    fn run(&self, brush: &mut Brush, y: i32, left: i32, out: &mut [u8]) -> Option<()> {
         let (pixels, tail) = out.as_chunks_mut::<4>();
         let size = self.layout.size();
         if !tail.is_empty()
@@ -308,24 +331,23 @@ impl<'a> Prepared<'a> {
         let inset = self.layout.radius().ceil() as i32;
         let begin = left.max(p.left + inset);
         let end = right.min(p.right - inset);
-        let paint = |dest: &mut [[u8; 4]], start: i32| {
+        let mut paint = |dest: &mut [[u8; 4]], start: i32| {
             for (i, pixel) in dest.iter_mut().enumerate() {
-                *pixel = self.pixel(start + i as i32, y, source);
+                *pixel = self.pixel(brush, start + i as i32, y, source);
             }
+            (!brush.failed).then_some(())
         };
         if !source.is_empty() && begin < end {
             let src = &source[(begin - p.left) as usize..(end - p.left) as usize];
             if matches!(self.paint, Paint::None) || src.iter().all(|p| p[3] == 255) {
                 let (before, rest) = pixels.split_at_mut((begin - left) as usize);
                 let (centre, after) = rest.split_at_mut(src.len());
-                paint(before, left);
+                paint(before, left)?;
                 centre.copy_from_slice(src);
-                paint(after, end);
-                return Some(());
+                return paint(after, end);
             }
         }
-        paint(pixels, left);
-        Some(())
+        paint(pixels, left)
     }
 
     /// Fit a completed picture in bounded space. Integrate every covered
@@ -345,13 +367,36 @@ impl<'a> Prepared<'a> {
             h: (s.h as f64 * scale).round().max(1.) as u32,
         };
         let mut out = blank(reduced)?;
-        let mut row = vec![0; s.w as usize * 4];
+        let width = s.w as usize * 4;
+        let mut strip: Option<Bitmap> = None;
+        let (mut from, mut to) = (0, 0);
         let mut sums = vec![[0u64; 4]; reduced.w as usize];
         let mut dst = out.bgra.as_chunks_mut::<4>().0.iter_mut();
         let area = u64::from(s.w) * u64::from(s.h);
         let mut remaining = s.h;
         for y in 0..s.h {
-            self.row(y as i32, 0, &mut row)?;
+            if y == to {
+                // One row, or the few that share tiles if there is memory for
+                // them. Free the last ones first.
+                drop(strip.take());
+                (from, to) = (y, y + 1);
+                if let Paint::Wallpaper(wall) = &self.paint {
+                    to = (wall.rows_end(y as i32, s.h as i32) as u32).min(y + 64);
+                }
+                let rows = |to: u32| {
+                    self.tile(Rect {
+                        left: 0,
+                        top: y as i32,
+                        right: s.w as i32,
+                        bottom: to as i32,
+                    })
+                };
+                strip = rows(to).or_else(|| {
+                    to = y + 1;
+                    rows(to)
+                });
+            }
+            let row = &strip.as_ref()?.bgra[(y - from) as usize * width..][..width];
             let mut input = row.as_chunks::<4>().0.iter();
             let mut left = 0;
             let mut pixel = [0; 4];
@@ -396,7 +441,7 @@ impl<'a> Prepared<'a> {
         self.picture.row(crop, crop.top + (y - p.top))
     }
 
-    fn pixel(&self, x: i32, y: i32, row: &[[u8; 4]]) -> [u8; 4] {
+    fn pixel(&self, brush: &mut Brush, x: i32, y: i32, row: &[[u8; 4]]) -> [u8; 4] {
         let p = self.layout.picture();
         let mask = coverage(p, self.layout.radius(), x, y);
         let fg = if mask == 0 {
@@ -413,7 +458,7 @@ impl<'a> Prepared<'a> {
             Paint::None => [0; 4],
             Paint::Solid(colour) => *colour,
             Paint::Gradient(g) => g.at(u, v),
-            Paint::Wallpaper(w) => w.at(u, v),
+            Paint::Wallpaper(w) => w.at(brush, u, v),
         };
         // Box shadows are clipped out of the picture, even through transparent
         // source pixels. At the antialiased edge mix the two complete layers.
