@@ -197,6 +197,31 @@ fn icons(renderer: &Renderer, scale: u32) -> Option<Rc<Icons>> {
     Some(made)
 }
 
+/// Lets go of the icons and, with them, of their graphics device. Left to the end of the
+/// process, they go after Windows has ended the other threads, and the graphics driver's
+/// own can be among them: releasing the device then crashed on its software one.
+pub(crate) fn drop_icons() {
+    ICONS.set(None);
+}
+
+/// Keeps icons as an opened menu does, and says whether they are still there.
+#[cfg(test)]
+pub(crate) fn keep_test_icons(renderer: &Renderer) -> impl Fn() -> bool + use<> {
+    let image = || {
+        let pixel = snip_geometry::Size { w: 1, h: 1 };
+        renderer.image(&snip_geometry::Bitmap::new(pixel)).unwrap()
+    };
+    let made = Rc::new(Icons {
+        device: 0,
+        scale: 100,
+        normal: image(),
+        paused: image(),
+    });
+    let kept = Rc::downgrade(&made);
+    ICONS.set(Some(made));
+    move || kept.strong_count() != 0
+}
+
 /// What Narrator is told about the menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Described {

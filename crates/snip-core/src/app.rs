@@ -5115,6 +5115,7 @@ impl App {
         self.toast_slot.borrow_mut().take();
         self.card_slot.borrow_mut().take();
         self.tray_menu_slot.borrow_mut().take();
+        crate::tray_menu::drop_icons();
         self.drop_warm(DropReason::Unused);
         self.watcher = None;
         self.tray = None;
@@ -12530,6 +12531,24 @@ mod tests {
         }]);
         assert!(app.clip_card().is_some());
         app.shutdown();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the menu keeps for its next opening ends with Core, not with the process: by
+    /// then the graphics device can no longer be released safely.
+    #[test]
+    fn shutdown_lets_go_of_the_menu_icons() {
+        let dir = app_test_path("menu-icons");
+        let _ = std::fs::remove_dir_all(&dir);
+        let options = Options::headless(Box::new(Values::default()));
+        let mut app =
+            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
+        let kept = crate::tray_menu::keep_test_icons(&renderer);
+        assert!(kept());
+        app.shutdown();
+        assert!(!kept());
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
