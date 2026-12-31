@@ -1080,6 +1080,9 @@ struct State {
     /// paints were tried.
     #[cfg(test)]
     lose_paints: (u32, u32),
+    /// For tests: the next paint fails with the device still there.
+    #[cfg(test)]
+    fail_paint: bool,
     /// For tests: making the flattened picture fails, as a graphics error makes it.
     #[cfg(test)]
     fail_flatten: bool,
@@ -1783,6 +1786,8 @@ impl Editor {
             open_steps: [window_ms, target_ms, image_ms, 0.0],
             #[cfg(test)]
             lose_paints: (0, 0),
+            #[cfg(test)]
+            fail_paint: false,
             #[cfg(test)]
             fail_flatten: false,
             #[cfg(test)]
@@ -7868,6 +7873,16 @@ impl State {
         let paint_t = Instant::now();
         self.sample_frame(now);
         let painted = self.paint_into(&mut target, parts);
+        #[cfg(test)]
+        let painted = if std::mem::take(&mut self.fail_paint) {
+            Err(WinError::new("test: paint", -1))
+        } else {
+            painted
+        };
+        if painted.is_err() {
+            // Spotlight's kept tiles may lack what this frame did not draw.
+            self.picture_layer.get_mut().take();
+        }
         self.finish_frame_paint();
         #[cfg(test)]
         let paint_ms = paint_t.elapsed().as_secs_f64() * 1000.0;
@@ -13388,6 +13403,33 @@ mod tests {
             assert!(first > 60, "spot {spot}: the canvas looks like the picture");
             // Bare canvas would come about halfway by the dim alone.
             assert!(late * 4 < first, "spot {spot}: {first} then {late}");
+        }
+    }
+
+    #[test]
+    fn a_failed_frame_drops_the_spotlight_tiles() {
+        let e = animated_editor_with_text(false);
+        let mut s = e.state.borrow_mut();
+        s.markup.doc.set_spotlight(
+            snip_draw::spotlight::Spotlight {
+                dim: 60,
+                blur: 40,
+                lights: vec![snip_draw::spotlight::Light {
+                    rect: rect(500, 300, 700, 500),
+                    part: None,
+                }],
+            },
+            false,
+        );
+        s.spot_history(true);
+        // Past Spotlight's own fade.
+        s.frame_clock = Some(Instant::now() + Duration::from_secs(9));
+        for fails in [false, true, false] {
+            s.fail_paint = fails;
+            s.whole = true;
+            s.paint_logged(false);
+            assert!(!s.fail_paint);
+            assert_eq!(s.picture_layer.get_mut().is_none(), fails);
         }
     }
 
