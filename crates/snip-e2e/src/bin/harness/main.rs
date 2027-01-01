@@ -2965,7 +2965,7 @@ fn log_word<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 
 /// For a step line without `activated_in_show` (Facet before 2026-12-11): a
 /// `take_foreground_ms` under this means the overlay was in front already, activated inside
-/// the show (as `cargo xtask uselog` splits older real opens).
+/// the show.
 const ACTIVATED_IN_SHOW_MS: f64 = 0.5;
 
 /// Where an open's foreground switch happened.
