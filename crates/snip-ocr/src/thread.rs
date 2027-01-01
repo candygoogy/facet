@@ -11,9 +11,6 @@ use snip_text::Recognised;
 use crate::pool::Workers;
 use crate::{OcrError, QrHit, read_qr};
 
-/// Recognitions and QR reads so far in this process.
-static CALLS: AtomicUsize = AtomicUsize::new(0);
-
 /// A picture to read. The recognition thread prepares [`Job::part`] so the window
 /// that asks copies nothing on its own thread.
 #[derive(Debug, Clone)]
@@ -353,17 +350,6 @@ pub fn submit(job: Job, done: Deliver) -> bool {
         done,
     }
     .queue()
-}
-
-/// How many recognitions and QR reads have run in this process.
-#[cfg(feature = "test-support")]
-pub fn calls() -> usize {
-    CALLS.load(Ordering::Relaxed)
-}
-
-/// Counts one recognition or QR read, for [`calls`].
-pub(crate) fn count_call() {
-    CALLS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// The recognition thread, which starts on the first job and ends after a while without

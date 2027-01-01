@@ -42,7 +42,6 @@ const REGIONS_KEPT: usize = 251;
 /// the normal pass come first. A code that does not decode is left out. Blocks for
 /// a moment on a large picture, so the app calls it through [`crate::submit`].
 pub fn read_qr(b: &Bitmap) -> Vec<QrHit> {
-    crate::thread::count_call();
     let Some((w, h)) = check_bitmap(b) else {
         return Vec::new();
     };

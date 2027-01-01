@@ -91,8 +91,6 @@ pub struct HintLayer {
     placed: Option<Placement>,
     /// Key of the pixels currently in the virtual surface; `None` when cleared/forgotten.
     painted: Option<PaintKey>,
-    /// How many times the hint surface was painted, for tests.
-    paints: u32,
     /// The window's targets, last ([`Targets`]).
     _targets: Targets,
 }
@@ -114,7 +112,6 @@ impl Renderer {
             size,
             placed: None,
             painted: None,
-            paints: 0,
             _targets: layers.targets.clone(),
         })
     }
@@ -240,7 +237,6 @@ impl HintLayer {
         self.place_visual(placement)?;
         self.placed = Some(placement);
         self.painted = Some(key);
-        self.paints = self.paints.saturating_add(1);
         Ok(true)
     }
 
@@ -285,11 +281,6 @@ impl HintLayer {
     /// Where the hint's panel is currently placed (window pixels), if shown, for tests.
     pub fn panel(&self) -> Option<Rect> {
         self.placed.map(|p| p.panel_local)
-    }
-
-    /// How many times the hint surface has been painted, for tests.
-    pub fn paints(&self) -> u32 {
-        self.paints
     }
 
     /// Marks the painted pixels stale (frozen picture or theme changed).

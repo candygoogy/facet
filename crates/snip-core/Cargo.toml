@@ -83,8 +83,6 @@ proptest.workspace = true
 # This crate's own tests, and the facet.exe they start, with the test hooks on.
 snip-core = { path = ".", features = ["test-hooks"] }
 snip-capture = { path = "../snip-capture", features = ["test-support"] }
-# `calls`: tests check that no recognition ran.
-snip-ocr = { path = "../snip-ocr", features = ["test-support"] }
 snip-render = { path = "../snip-render", features = ["test-support"] }
 snip-win = { path = "../snip-win", features = ["test-support"] }
 

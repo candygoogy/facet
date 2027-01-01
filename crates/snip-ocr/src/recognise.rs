@@ -92,7 +92,6 @@ pub(crate) fn recognise_shared(
             }
             return Ok(words);
         }
-        crate::thread::count_call();
         return Ok(words);
     }
     if !crate::worker::wanted(owner) {
@@ -125,7 +124,6 @@ fn recognise_with(
     bands: usize,
     max_side_override: Option<u32>,
 ) -> Result<Recognised, OcrError> {
-    crate::thread::count_call();
     if !valid_pixels(b) {
         return Err(OcrError::Failed(WinError::new(
             "ocr: bitmap size",
