@@ -65,10 +65,6 @@ enum Drag {
     Resize(Resize),
 }
 
-fn place_text(label: &mut TextBox, anchor: PointF, clip: Rect, width: f32, height: f32) {
-    guides::place(label, anchor, clip, width, height);
-}
-
 impl Draft {
     fn layout(&mut self) {
         let (width, height) = caption_size(&self.label, self.clip.width() as f32);
@@ -76,7 +72,7 @@ impl Draft {
     }
 
     fn place(&mut self, width: f32, height: f32) {
-        place_text(&mut self.label, self.anchor, self.clip, width, height);
+        guides::place(&mut self.label, self.anchor, self.clip, width, height);
     }
 
     fn preview(&self, scale: f32) -> TextBox {

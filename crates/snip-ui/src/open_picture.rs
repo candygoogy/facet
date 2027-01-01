@@ -222,11 +222,9 @@ pub fn short_file_name(name: &str) -> String {
         let ext_len = ext.chars().count();
         if !stem.is_empty() && (1..=8).contains(&ext_len) {
             // Leave room for `\u{2026}` + `.` + `ext`.
-            let keep = MAX_FILE_NAME_CHARS.saturating_sub(ext_len + 2);
-            if keep > 0 {
-                let prefix: String = stem.chars().take(keep).collect();
-                return format!("{prefix}\u{2026}.{ext}");
-            }
+            let keep = MAX_FILE_NAME_CHARS - ext_len - 2;
+            let prefix: String = stem.chars().take(keep).collect();
+            return format!("{prefix}\u{2026}.{ext}");
         }
     }
     let prefix: String = name.chars().take(MAX_FILE_NAME_CHARS - 1).collect();
@@ -276,9 +274,6 @@ pub fn paint_drop_frame(
     p: &Palette,
     window: &mut Window,
 ) {
-    if alpha <= 0.001 {
-        return;
-    }
     let (x, y, w, h) = rect;
     let stroke_colour = if p.high_contrast { p.text } else { p.accent };
     let mut accent = stroke_colour;
@@ -293,13 +288,7 @@ pub fn paint_drop_frame(
     }
 
     // 2. 2 px marching dashed outline (6 DIP dash, 4 DIP gap, clockwise).
-    paint_rect_dashes(
-        origin,
-        (x, y, w, h),
-        phase % DROP_DASH_PERIOD,
-        accent,
-        window,
-    );
+    paint_rect_dashes(origin, (x, y, w, h), phase, accent, window);
 
     // 3. Four corner L-arms: 18 DIP arms, 4 px thick, rounded caps.
     paint_corner_arms(origin, (x, y, w, h), accent, window);
@@ -314,9 +303,6 @@ fn paint_rect_dashes(
 ) {
     let t = DROP_STROKE;
     let perimeter = 2.0 * (w + h);
-    if perimeter <= 0.0 {
-        return;
-    }
     let piece = |from: f32, to: f32| -> Bounds<Pixels> {
         let (x, y, pw, ph) = if from < w {
             (from, 0.0, to - from, t)

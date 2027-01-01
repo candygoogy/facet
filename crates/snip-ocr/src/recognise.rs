@@ -103,16 +103,6 @@ pub(crate) fn recognise_shared(
     recognise_with(b, any_language, band_count(b.size, parallelism()), None)
 }
 
-/// The recogniser's maximum side length, cached once queried from WinRT.
-fn max_image_dimension() -> Result<u32, OcrError> {
-    static MAX_SIDE: OnceLock<u32> = OnceLock::new();
-    if let Some(&side) = MAX_SIDE.get() {
-        return Ok(side);
-    }
-    let side = OcrEngine::MaxImageDimension().map_err(failed("OcrEngine::MaxImageDimension"))?;
-    Ok(*MAX_SIDE.get_or_init(|| side))
-}
-
 /// How many threads can run at once on this PC.
 fn parallelism() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
@@ -145,7 +135,7 @@ fn recognise_with(
     let engine = engine(has_language)?;
     let max_side = match max_side_override {
         Some(side) => side,
-        None => max_image_dimension()?,
+        None => OcrEngine::MaxImageDimension().map_err(failed("OcrEngine::MaxImageDimension"))?,
     };
     // Tiles leave room for the full margin, when the recogniser's limit allows it.
     let planned = max_side
@@ -723,7 +713,7 @@ mod tests {
 
     #[test]
     fn recogniser_accepts_sides_of_at_least_1000_pixels() {
-        assert!(max_image_dimension().unwrap() >= 1000);
+        assert!(OcrEngine::MaxImageDimension().unwrap() >= 1000);
     }
 
     #[test]

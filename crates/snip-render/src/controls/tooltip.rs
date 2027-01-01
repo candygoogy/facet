@@ -333,38 +333,10 @@ pub(crate) fn paint_hint_with(
     backdrop: &Backdrop,
     under: Option<&Under<'_>>,
 ) {
-    paint_hint_at(
-        p,
-        t,
-        t.rect,
-        dark,
-        accent,
-        scale_percent,
-        opacity,
-        backdrop,
-        under,
-    );
-}
-
-/// [`paint_hint_with`], painting `t`'s body, acrylic, and shadow at `rect` instead of
-/// `t.rect` without cloning `t.text` (for gliding breadcrumbs whose surface is painted once
-/// at the landing spot and moved by visual offset).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn paint_hint_at(
-    p: &mut Painter<'_>,
-    t: &Tooltip,
-    rect: Rect,
-    dark: bool,
-    accent: [u8; 4],
-    scale_percent: u32,
-    opacity: f32,
-    backdrop: &Backdrop,
-    under: Option<&Under<'_>>,
-) {
     paint_hint_in(
         p,
         t,
-        rect,
+        t.rect,
         dark,
         accent,
         scale_percent,
@@ -375,9 +347,12 @@ pub(crate) fn paint_hint_at(
     );
 }
 
-/// [`paint_hint_at`], its digits in tabular figures when `tabular`.
+/// [`paint_hint_with`], painting `t`'s body, acrylic, and shadow at `rect` instead of
+/// `t.rect` without cloning `t.text` (for gliding breadcrumbs whose surface is painted once
+/// at the landing spot and moved by visual offset).
+/// Uses tabular figures for digits when `tabular`.
 #[allow(clippy::too_many_arguments)]
-fn paint_hint_in(
+pub(crate) fn paint_hint_in(
     p: &mut Painter<'_>,
     t: &Tooltip,
     rect: Rect,
@@ -1397,7 +1372,7 @@ mod tests {
 
         use crate::controls::capture_bar;
         use crate::controls::motion::Motion;
-        use crate::overlay::{MarkupView, OverlayView, prepare_overlay};
+        use crate::overlay::{MarkupView, OverlayView, prepare_overlay_with};
 
         let r = Renderer::new(Backend::Software).unwrap();
         let size = Size { w: 800, h: 600 };
@@ -1440,7 +1415,7 @@ mod tests {
                 markup: MarkupView::default(),
             };
             let mut p = t.begin().unwrap();
-            prepare_overlay(&mut p, &img, &view);
+            prepare_overlay_with(&mut p, &img, &view, crate::RecordAction::Hidden);
             p.finish().unwrap();
             let after_prepare = backdrop.shadows_made();
 

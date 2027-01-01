@@ -3,8 +3,8 @@
 use proptest::prelude::*;
 use snip_geometry::{PointF, RectF};
 use snip_text::{
-    Line, Recognised, Sensitive, Word, all_text, find_sensitive, is_hidden_char, line_label,
-    qr_kind, qr_target, select_range, text_of,
+    Line, Recognised, Sensitive, Word, all_text, find_sensitive, is_hidden_char, one_line, qr_kind,
+    qr_target, select_range, text_of,
 };
 
 /// Word texts: any Unicode, or pieces that look like addresses and numbers.
@@ -121,7 +121,7 @@ proptest! {
             let plain = !open.chars().any(|c| c.is_ascii_whitespace() || c.is_ascii_control() || REFUSED.contains(c));
             prop_assert!(plain, "{:?}", open);
         }
-        let label = line_label(&text);
+        let label = one_line(&text, 60);
         prop_assert!(label.chars().count() <= 60);
         prop_assert!(!label.chars().any(char::is_control));
         // Matches the simple two-pass reference on arbitrary Unicode.

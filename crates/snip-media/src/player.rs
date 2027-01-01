@@ -171,7 +171,10 @@ impl Player {
         let worker = std::thread::Builder::new()
             .name("facet-player".into())
             .spawn(move || worker_main(job, &ready_tx))
-            .map_err(|e| MediaError::Unsupported(thread_error(&e)))?;
+            .map_err(|e| {
+                tracing::warn!("player thread: {e}");
+                MediaError::Unsupported("no player thread")
+            })?;
         match ready_rx.recv() {
             Ok(Ok(info)) => Ok(Player {
                 queue,
@@ -355,11 +358,6 @@ impl Drop for Player {
     }
 }
 
-fn thread_error(e: &std::io::Error) -> &'static str {
-    tracing::warn!("player thread: {e}");
-    "no player thread"
-}
-
 fn lock(m: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -477,8 +475,7 @@ struct Timer(HANDLE);
 
 impl Timer {
     fn new() -> Result<Timer, MediaError> {
-        // SAFETY: no security attributes, no name. High resolution needs Windows 10 1803;
-        // the plain timer is the fallback.
+        // SAFETY: no security attributes, no name.
         let h = unsafe {
             CreateWaitableTimerExW(
                 None,
@@ -487,10 +484,6 @@ impl Timer {
                 TIMER_ALL_ACCESS.0,
             )
         }
-        .or_else(|_| {
-            // SAFETY: as above.
-            unsafe { CreateWaitableTimerExW(None, PCWSTR::null(), 0, TIMER_ALL_ACCESS.0) }
-        })
         .map_err(|e| dev_err("CreateWaitableTimerExW(player)", &e))?;
         Ok(Timer(h))
     }

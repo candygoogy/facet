@@ -201,8 +201,8 @@ pub(crate) fn take(
     Some((need, None, Transfer::Copy))
 }
 
-/// Lets go of the kept textures of `device`, which each hold it, as its owner goes.
-pub(crate) fn release_of(device: &ID3D11Device) {
+/// Releases only the staging textures kept for `device` so the overlay can drop the device.
+pub fn release_of(device: &ID3D11Device) {
     let address = device.as_raw() as usize;
     let mut cache = KEPT_TEXTURES.lock().unwrap_or_else(PoisonError::into_inner);
     cache.devices.retain(|(device, _)| *device != address);
@@ -247,12 +247,10 @@ fn take_all() -> Vec<Kept> {
     std::mem::take(&mut cache.kept)
 }
 
-/// Lets go of every kept texture, as [`trim_idle`], and has their devices free them now:
-/// Direct3D frees a texture only at its device's next flush, and nothing may be drawn for a
-/// long time. Call on the thread that owns the devices' contexts ([`Gpu::owns_context`]).
-///
-/// [`Gpu::owns_context`]: crate::freeze::Gpu::owns_context
-pub(crate) fn release_now() {
+/// Releases all kept staging textures and flushes their devices. Direct3D waits for the
+/// next flush to free them, and an editor or recording can delay idle trim for a long time.
+/// Call on the renderer thread that owns the devices' contexts.
+pub fn release_now() {
     let gone = take_all();
     let mut contexts: Vec<(usize, ID3D11DeviceContext)> = Vec::new();
     for Kept(shape, texture) in gone {

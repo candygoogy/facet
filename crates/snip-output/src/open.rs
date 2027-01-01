@@ -607,8 +607,8 @@ fn inspect_png_chunks<R: Read + Seek>(r: &mut R, total_len: u64) -> (ExtraMetada
     // A large PNG can have thousands of IDATs before eXIf and IEND. Every chunk takes at
     // least 12 bytes, so the file's length bounds the walk.
     let mut metadata_left = 512_usize;
-    while let Some(min_end) = pos.checked_add(12) {
-        if min_end > total_len || r.read_exact(&mut hdr).is_err() {
+    while pos + 12 <= total_len {
+        if r.read_exact(&mut hdr).is_err() {
             break;
         }
         let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
@@ -619,9 +619,7 @@ fn inspect_png_chunks<R: Read + Seek>(r: &mut R, total_len: u64) -> (ExtraMetada
                 len == 0 && r.read_exact(&mut crc).is_ok() && crc == [0xAE, 0x42, 0x60, 0x82];
             return (extra, complete);
         }
-        let Some(next) = min_end.checked_add(u64::from(len)) else {
-            break;
-        };
+        let next = pos + 12 + u64::from(len);
         if next > total_len || !tag.iter().all(u8::is_ascii_alphabetic) {
             break;
         }
@@ -650,32 +648,21 @@ fn inspect_webp_extras<R: Read + Seek>(r: &mut R, total_len: u64) -> ExtraMetada
     if r.seek(SeekFrom::Start(4)).is_err() || r.read_exact(&mut riff_buf).is_err() {
         return extra;
     }
-    let Some(riff_end) = u64::from(u32::from_le_bytes(riff_buf))
-        .checked_add(8)
-        .map(|n| n.min(total_len))
-    else {
-        return extra;
-    };
+    let riff_end = (u64::from(u32::from_le_bytes(riff_buf)) + 8).min(total_len);
     if r.seek(SeekFrom::Start(12)).is_err() {
         return extra;
     }
     let mut pos: u64 = 12;
     let mut hdr = [0u8; 8];
     for _ in 0..512 {
-        let Some(hdr_end) = pos.checked_add(8) else {
-            break;
-        };
+        let hdr_end = pos + 8;
         if hdr_end > riff_end || r.read_exact(&mut hdr).is_err() {
             break;
         }
         let fourcc = [hdr[0], hdr[1], hdr[2], hdr[3]];
         let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-        let Some(data_end) = hdr_end.checked_add(u64::from(len)) else {
-            break;
-        };
-        let Some(next) = data_end.checked_add(u64::from(len & 1)) else {
-            break;
-        };
+        let data_end = hdr_end + u64::from(len);
+        let next = data_end + u64::from(len & 1);
         if data_end > riff_end {
             break;
         }
@@ -1170,13 +1157,7 @@ fn try_zeroed_vec(len: usize) -> Option<Vec<u8>> {
 /// Allocates a `w x h` BGRA [`Bitmap`] fallibly, returning [`OpenError::TooLarge`] instead
 /// of aborting Core when memory is short.
 fn try_alloc_bitmap(w: u32, h: u32) -> Result<Bitmap, OpenError> {
-    let len = (w as usize)
-        .checked_mul(h as usize)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or(OpenError::TooLarge {
-            width: w,
-            height: h,
-        })?;
+    let len = w as usize * h as usize * 4;
     let bgra = try_zeroed_vec(len).ok_or(OpenError::TooLarge {
         width: w,
         height: h,
@@ -1232,8 +1213,6 @@ unsafe fn apply_color_profile(
         }
         if src_ctx.is_none()
             && let Some(icc) = fallback_icc
-            && !icc.is_empty()
-            && icc.len() <= u32::MAX as usize
             && let Ok(ctx) = factory.CreateColorContext()
             && ctx.InitializeFromMemory(icc).is_ok()
         {

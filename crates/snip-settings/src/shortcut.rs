@@ -49,10 +49,6 @@ impl Key {
         }
     }
 
-    fn is_valid(&self) -> bool {
-        self.vk().is_some()
-    }
-
     /// `PrtScn` and F1 to F24 may stand alone; letters and digits need a modifier.
     fn may_stand_alone(&self) -> bool {
         matches!(self, Key::PrintScreen | Key::F(_))
@@ -161,7 +157,7 @@ fn parse_key(text: &str) -> Option<Key> {
         return None;
     }
     let key = Key::F(number.parse().ok()?);
-    key.is_valid().then_some(key)
+    key.vk().is_some().then_some(key)
 }
 
 impl TryFrom<String> for Shortcut {

@@ -73,9 +73,7 @@ pub(super) fn run(ctx: &Ctx, pid: u32, report: &mut impl FnMut(String, Result<()
             "preview card dismisses on time, stays on hover/re-hover and resets on replacement",
         ),
     ] {
-        if case == Case::TextExtractorThenScreenshot {
-            pattern = None;
-        } else if pattern.is_none() {
+        if case != Case::TextExtractorThenScreenshot && pattern.is_none() {
             match ctx.start_pattern(&[]) {
                 Ok(p) => pattern = Some(p),
                 Err(why) => {

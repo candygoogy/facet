@@ -225,7 +225,7 @@ fn recording_at_4k60() {
     let (mem_end, faults_end) = memory();
     let dropped = w.dropped_busy();
     let t = Instant::now();
-    let (finished, samples) = w.finish_counting();
+    let (finished, samples) = w.finish_counting_at(0);
     finished.unwrap();
     let finish = t.elapsed();
     let bytes = std::fs::metadata(&clip.0).map_or(0, |m| m.len());

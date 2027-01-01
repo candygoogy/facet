@@ -173,11 +173,7 @@ fn read_gif(path: &Path) -> Gif {
 }
 
 fn opts(quality: GifQuality, width: u32) -> GifOptions {
-    GifOptions {
-        quality,
-        width,
-        max_seconds: GIF_MAX_SECONDS,
-    }
+    GifOptions { quality, width }
 }
 
 fn export(clip: &Clip, range: Option<TrimRange>, o: GifOptions) -> (Clip, Gif) {
@@ -289,7 +285,7 @@ fn left_out_frames_repeat_the_picture() {
 fn estimate_is_near_the_result() {
     let clip = make_clip("estimate", FULL_HD, 10, Pattern::Gradient);
     let o = opts(GifQuality::High, 640);
-    let sizes = estimate_gif_sizes(&clip.0, None, 640, GIF_MAX_SECONDS, || false).unwrap();
+    let sizes = estimate_gif_sizes(&clip.0, None, 640, || false).unwrap();
     let estimate = sizes.high;
     let (out, _g) = export(&clip, None, o);
     let real = std::fs::metadata(&out.0).unwrap().len();
@@ -298,7 +294,7 @@ fn estimate_is_near_the_result() {
         estimate.abs_diff(real) * 10 <= real * 3,
         "estimate {estimate} vs {real}"
     );
-    let cancelled = estimate_gif_sizes(&clip.0, None, 640, GIF_MAX_SECONDS, || true);
+    let cancelled = estimate_gif_sizes(&clip.0, None, 640, || true);
     assert!(
         matches!(cancelled, Err(MediaError::Cancelled)),
         "{cancelled:?}"
@@ -322,16 +318,16 @@ fn estimate_of_a_clip_with_left_out_frames_is_near_the_result() {
     let clip = make_clip_every("estimate-still", FULL_HD, 10, Pattern::Stripes, 10);
     let range = None;
     let o = opts(GifQuality::High, 640);
-    let estimate = estimate_gif_sizes(&clip.0, range, 640, GIF_MAX_SECONDS, || false)
+    let estimate = estimate_gif_sizes(&clip.0, range, 640, || false)
         .unwrap()
         .high;
-    let again = estimate_gif_sizes(&clip.0, range, 640, GIF_MAX_SECONDS, || false)
+    let again = estimate_gif_sizes(&clip.0, range, 640, || false)
         .unwrap()
         .high;
     release_gif_device();
     assert_eq!(again, estimate);
     let long = clip.long_copy("gif-estimate");
-    let deep = estimate_gif_sizes(&long.0, range, 640, GIF_MAX_SECONDS, || false)
+    let deep = estimate_gif_sizes(&long.0, range, 640, || false)
         .unwrap()
         .high;
     assert_eq!(deep, estimate);
@@ -349,7 +345,7 @@ fn estimate_of_a_clip_with_left_out_frames_is_near_the_result() {
 fn a_cancelled_estimate_does_not_try_to_open_a_missing_clip() {
     let absent = Clip::new("cancelled-estimate");
     assert!(!absent.0.exists());
-    let sizes = estimate_gif_sizes(&absent.0, None, 640, 30, || true);
+    let sizes = estimate_gif_sizes(&absent.0, None, 640, || true);
     assert!(matches!(sizes, Err(MediaError::Cancelled)), "{sizes:?}");
 }
 
@@ -378,7 +374,7 @@ fn cancel_leaves_no_file() {
     assert!(!out.0.exists());
     assert!(out.temporaries().is_empty(), "{:?}", out.temporaries());
 
-    let r = estimate_gif_sizes(&clip.0, None, 640, GIF_MAX_SECONDS, || true);
+    let r = estimate_gif_sizes(&clip.0, None, 640, || true);
     assert!(matches!(r, Err(MediaError::Cancelled)), "{r:?}");
 }
 

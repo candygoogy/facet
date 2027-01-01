@@ -92,7 +92,7 @@ impl SpotPanel {
             } else {
                 ControlState::Disabled
             };
-            let mut c = new_control(ControlId::SpotItem(id), state);
+            let mut c = control(ControlId::SpotItem(id), state);
             c.rect = Rect {
                 left: x(left),
                 right: x(right),

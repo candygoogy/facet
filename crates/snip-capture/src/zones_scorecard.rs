@@ -326,20 +326,7 @@ fn pick_at(tree: &ZoneTree, p: Point, scale: u32) -> (Option<Rect>, Vec<Rect>) {
     (pick.map(|z| z.rect), chain.iter().map(|z| z.rect).collect())
 }
 
-#[derive(Default, Clone, Copy)]
-struct Score {
-    first: (usize, usize),
-    wheel: (usize, usize),
-    readers: (usize, usize),
-    stable: (usize, usize),
-}
-
-fn add(a: &mut (usize, usize), ok: bool) {
-    a.0 += usize::from(ok);
-    a.1 += 1;
-}
-
-fn score(layout: &Layout, scale: u32, misses: &mut String) -> Vec<(&'static str, Score)> {
+fn score(layout: &Layout, scale: u32, misses: &mut String) {
     let raw = raw_of(layout, scale);
     let page = page_tree_of(layout, &raw, scale);
     let whole = window_tree(layout, &raw, scale);
@@ -348,15 +335,24 @@ fn score(layout: &Layout, scale: u32, misses: &mut String) -> Vec<(&'static str,
         readers.push(("page", page));
     }
     readers.push(("window", &whole));
-    let mut out = Vec::new();
-    for &(name, tree) in &readers {
-        let mut s = Score::default();
+    assert!(!layout.checks.is_empty(), "{} has no checks", layout.name);
+    assert!(
+        layout.kind != Kind::Browser || page.is_some(),
+        "{} {scale}% has no page reader",
+        layout.name
+    );
+    for (name, tree) in readers {
         for &(at, want) in &layout.checks {
             let p = to_point(at, scale);
             let want = to_rect(want, scale);
             let (got, levels) = pick_at(tree, p, scale);
-            add(&mut s.first, got == Some(want));
-            add(&mut s.wheel, levels.contains(&want));
+            if !levels.contains(&want) {
+                let _ = writeln!(
+                    misses,
+                    "  {} {scale}% {name} at {at:?} cannot reach {want:?} by wheel",
+                    layout.name
+                );
+            }
             if got != Some(want) {
                 let _ = writeln!(
                     misses,
@@ -364,10 +360,13 @@ fn score(layout: &Layout, scale: u32, misses: &mut String) -> Vec<(&'static str,
                     layout.name, scale
                 );
             }
-            if let Some(page) = &page {
-                add(
-                    &mut s.readers,
-                    pick_at(page, p, scale).0 == pick_at(&whole, p, scale).0,
+            if let Some(page) = &page
+                && pick_at(page, p, scale).0 != pick_at(&whole, p, scale).0
+            {
+                let _ = writeln!(
+                    misses,
+                    "  {} {scale}% readers disagree at {at:?}",
+                    layout.name
                 );
             }
         }
@@ -376,11 +375,15 @@ fn score(layout: &Layout, scale: u32, misses: &mut String) -> Vec<(&'static str,
                 .iter()
                 .map(|&at| pick_at(tree, to_point(at, scale), scale).0)
                 .collect();
-            add(&mut s.stable, picks.windows(2).all(|w| w[0] == w[1]));
+            if picks.windows(2).any(|w| w[0] != w[1]) {
+                let _ = writeln!(
+                    misses,
+                    "  {} {scale}% {name} changed within {group:?}",
+                    layout.name
+                );
+            }
         }
-        out.push((name, s));
     }
-    out
 }
 
 // --- Layouts ----------------------------------------------------------------------------
@@ -1754,49 +1757,6 @@ fn layouts() -> Vec<Layout> {
     ]
 }
 
-fn cell(out: &mut String, (ok, of): (usize, usize)) {
-    if of == 0 {
-        let _ = write!(out, " {:>7} |", "-");
-    } else {
-        let _ = write!(out, " {:>3}/{:<3} |", ok, of);
-    }
-}
-
-/// One row of the scorecard: layout, scale, reader and its score.
-type Row = (&'static str, u32, &'static str, Score);
-
-/// What the scorecard is missing: a reader's row of a layout, a row with no checks, or a
-/// browser layout whose two readers were never compared.
-fn gaps(rows: &[Row]) -> Vec<String> {
-    let mut gaps = Vec::new();
-    for layout in layouts() {
-        let browser = layout.kind == Kind::Browser;
-        let readers: &[&str] = if browser {
-            &["page", "window"]
-        } else {
-            &["window"]
-        };
-        for scale in [100, 150] {
-            for &reader in readers {
-                let row = rows
-                    .iter()
-                    .find(|r| r.0 == layout.name && r.1 == scale && r.2 == reader);
-                match row {
-                    None => gaps.push(format!("{} {scale}% {reader}: no row", layout.name)),
-                    Some((.., s)) if s.first.1 == 0 || (browser && s.readers.1 == 0) => {
-                        gaps.push(format!(
-                            "{} {scale}% {reader}: nothing compared",
-                            layout.name
-                        ));
-                    }
-                    Some(_) => {}
-                }
-            }
-        }
-    }
-    gaps
-}
-
 /// Every rectangle the wheel lights at `at` (DIP, at 100%), from the default one notch at
 /// a time in the direction of `notch`, in DIP.
 fn wheel_path(tree: &ZoneTree, at: [i32; 2], notch: i32) -> Vec<[i32; 4]> {
@@ -1824,33 +1784,6 @@ fn wheel_path(tree: &ZoneTree, at: [i32; 2], notch: i32) -> Vec<[i32; 4]> {
         }
     }
     path
-}
-
-/// The scorecard as a table, and the misses.
-fn scorecard() -> (String, String, Vec<Row>) {
-    let mut table = String::from(
-        "| layout | scale | reader | first light | by wheel | both readers | stable in post | picture pass |\n|---|---|---|---|---|---|---|---|\n",
-    );
-    let mut misses = String::new();
-    let mut rows = Vec::new();
-    for layout in layouts() {
-        for scale in [100, 150] {
-            for (reader, s) in score(&layout, scale, &mut misses) {
-                let _ = write!(table, "| {} | {scale} | {reader} |", layout.name);
-                for v in [s.first, s.wheel, s.readers, s.stable] {
-                    cell(&mut table, v);
-                }
-                let pass = if reader == "window" {
-                    picture_pass(&layout, &raw_of(&layout, scale), scale)
-                } else {
-                    "-"
-                };
-                let _ = writeln!(table, " {pass} |");
-                rows.push((layout.name, scale, reader, s));
-            }
-        }
-    }
-    (table, misses, rows)
 }
 
 #[test]
@@ -1930,13 +1863,9 @@ const WHEEL_AVATAR: WheelPath = (
     &[[460, 272, 500, 312]],
 );
 
-/// The scorecard; `--no-capture` shows its table.
 #[test]
 fn every_layout_lights_the_right_zone_and_only_a_sparse_or_drawn_window_gets_a_picture_pass() {
-    let (table, misses, rows) = scorecard();
-    println!("{table}\nmisses:\n{misses}");
-    assert_eq!(gaps(&rows), Vec::<String>::new(), "\n{table}");
-    let full = |(ok, of): (usize, usize)| ok == of;
+    let mut misses = String::new();
     for layout in layouts() {
         let want = match layout.name {
             "terminal" => "sparse",
@@ -1945,15 +1874,11 @@ fn every_layout_lights_the_right_zone_and_only_a_sparse_or_drawn_window_gets_a_p
         };
         for scale in [100, 150] {
             let pass = picture_pass(&layout, &raw_of(&layout, scale), scale);
+            score(&layout, scale, &mut misses);
             assert_eq!(pass, want, "{} {scale}%", layout.name);
         }
     }
-    for (name, scale, reader, s) in rows {
-        assert!(
-            full(s.first) && full(s.wheel) && full(s.readers) && full(s.stable),
-            "{name} {scale}% {reader}\n{table}\n{misses}"
-        );
-    }
+    assert!(misses.is_empty(), "\n{misses}");
 }
 
 #[path = "zones_pages.rs"]

@@ -18,16 +18,6 @@ fn lens_overlay(mode: Mode, magnifier: MagnifierMode) -> Overlay {
     overlay
 }
 
-/// The overlay of the tests that came before the lens: *Auto* with `on`, else *Off*.
-fn loupe_overlay(mode: Mode, on: bool) -> Overlay {
-    let magnifier = if on {
-        MagnifierMode::Auto
-    } else {
-        MagnifierMode::Off
-    };
-    lens_overlay(mode, magnifier)
-}
-
 fn loupe_at(overlay: &Overlay) -> Option<Point> {
     overlay.state.borrow().lens_at()
 }
@@ -85,7 +75,7 @@ fn hover(overlay: &mut Overlay, p: Point) {
 
 #[test]
 fn it_shows_only_while_a_drag_counts() {
-    let mut overlay = loupe_overlay(Mode::Rectangle, true);
+    let mut overlay = lens_overlay(Mode::Rectangle, MagnifierMode::Auto);
     // Hovering over the picture with the crosshair: never.
     hover(&mut overlay, at(600, 400));
     assert_eq!(loupe_at(&overlay), None);
@@ -131,16 +121,16 @@ fn never_in_window_mode_nor_with_the_setting_off() {
         rest(overlay);
         timer
     };
-    let mut window = loupe_overlay(Mode::Window, true);
+    let mut window = lens_overlay(Mode::Window, MagnifierMode::Auto);
     assert!(!drag(&mut window));
     assert_eq!(loupe_at(&window), None);
     assert!(!loupe_showing(&window));
-    let mut off = loupe_overlay(Mode::Rectangle, false);
+    let mut off = lens_overlay(Mode::Rectangle, MagnifierMode::Off);
     assert!(!drag(&mut off));
     assert_eq!(loupe_at(&off), None);
     assert!(!loupe_showing(&off));
     // Freeform has it, as Rectangle.
-    let mut freeform = loupe_overlay(Mode::Freeform, true);
+    let mut freeform = lens_overlay(Mode::Freeform, MagnifierMode::Auto);
     assert!(drag(&mut freeform));
     assert_eq!(loupe_at(&freeform), Some(at(700, 500)));
     assert!(loupe_showing(&freeform));
@@ -177,7 +167,7 @@ fn it_reads_the_pointer_s_pixel_of_the_whole_desktop() {
 /// Speed: with no magnifier on hover, a hover move over the picture paints nothing.
 #[test]
 fn a_hover_move_paints_nothing() {
-    let mut overlay = loupe_overlay(Mode::Rectangle, true);
+    let mut overlay = lens_overlay(Mode::Rectangle, MagnifierMode::Auto);
     hover(&mut overlay, at(600, 400));
     overlay.state.borrow_mut().marks_px = 0;
     hover(&mut overlay, at(610, 405));
@@ -186,7 +176,7 @@ fn a_hover_move_paints_nothing() {
 
 #[test]
 fn a_resize_reads_the_moving_corner_and_a_move_hides_it() {
-    let mut overlay = loupe_overlay(Mode::Rectangle, true);
+    let mut overlay = lens_overlay(Mode::Rectangle, MagnifierMode::Auto);
     standing(&mut overlay);
     // The bottom-right corner grabbed 3 px off it: nothing on the press alone, then the
     // corner's pixel, not the pointer's.

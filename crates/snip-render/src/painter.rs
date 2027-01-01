@@ -319,20 +319,8 @@ impl SharedFormats {
     /// (`fit` `None`, as [`Painter::text`]) or fitted (as [`Painter::text_lines`]). Made
     /// once and kept while it is used: among the [`PASSING`] texts that change from frame
     /// to frame when `passing`, else among the [`LAYOUTS`] others.
+    /// When `tabular` is set, digits are as wide as "0" (OpenType `tnum`).
     pub(crate) fn layout(
-        &mut self,
-        s: &str,
-        style: &TextStyle,
-        fit: Option<Fit>,
-        max: (f32, f32),
-        passing: bool,
-    ) -> Result<IDWriteTextLayout, WinError> {
-        self.layout_in(s, style, fit, max, passing, false)
-    }
-
-    /// [`SharedFormats::layout`], its digits in tabular figures (OpenType `tnum`, all as
-    /// wide as "0") when `tabular`.
-    pub(crate) fn layout_in(
         &mut self,
         s: &str,
         style: &TextStyle,
@@ -420,7 +408,8 @@ impl SharedFormats {
                 format
             }
         };
-        self.make_layout(s, &format, f32::MAX, height, false)
+        self.make_layout_counted(s, &format, f32::MAX, height, false)
+            .map(|(layout, _)| layout)
     }
 
     fn caption_layout(
@@ -481,18 +470,6 @@ impl SharedFormats {
             }
         };
         self.make_layout_counted(&t.text, &format, width.max(1.), f32::MAX, false)
-    }
-
-    fn make_layout(
-        &mut self,
-        s: &str,
-        format: &IDWriteTextFormat,
-        max_w: f32,
-        max_h: f32,
-        tabular: bool,
-    ) -> Result<IDWriteTextLayout, WinError> {
-        self.make_layout_counted(s, format, max_w, max_h, tabular)
-            .map(|(layout, _)| layout)
     }
 
     fn make_layout_counted(
@@ -583,7 +560,9 @@ impl SharedFormats {
             None => self.get(style)?,
             Some((lines, height)) => self.get_fitted(style, lines, f32::from_bits(height))?,
         };
-        let layout = self.make_layout(s, &format, max_w, max_h, tabular)?;
+        let layout = self
+            .make_layout_counted(s, &format, max_w, max_h, tabular)?
+            .0;
         let list = if passing {
             &mut self.passing
         } else {
@@ -897,20 +876,6 @@ impl FormatCache {
         Ok(made)
     }
 
-    fn layout(
-        &mut self,
-        s: &str,
-        style: &TextStyle,
-        fit: Option<Fit>,
-        max: (f32, f32),
-        passing: bool,
-        tabular: bool,
-    ) -> Result<IDWriteTextLayout, WinError> {
-        self.shared
-            .borrow_mut()
-            .layout_in(s, style, fit, max, passing, tabular)
-    }
-
     /// Cached two-stop linear gradient brush for `(top, bottom)`.
     fn vgrad(
         &mut self,
@@ -998,21 +963,14 @@ impl FormatCache {
                 a: alpha.clamp(0.0, 1.0),
             },
         };
-        let mut stack_stops = [D2D1_GRADIENT_STOP::default(); 20];
-        let heap_stops: Vec<D2D1_GRADIENT_STOP>;
-        let d2d_stops: &[D2D1_GRADIENT_STOP] = if stops.len() <= stack_stops.len() {
-            for (dst, s) in stack_stops.iter_mut().zip(stops) {
-                *dst = to_stop(s);
-            }
-            &stack_stops[..stops.len()]
-        } else {
-            heap_stops = stops.iter().map(to_stop).collect();
-            &heap_stops
-        };
+        let d2d_stops: Vec<_> = stops.iter().map(to_stop).collect();
         // SAFETY: live device context; `d2d_stops` outlive `CreateGradientStopCollection`.
         let brushes = unsafe {
-            let collection =
-                rt.CreateGradientStopCollection(d2d_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+            let collection = rt.CreateGradientStopCollection(
+                &d2d_stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )?;
             let linear = rt.CreateLinearGradientBrush(
                 &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                     startPoint: vec2!(0.0, 0.0),
@@ -1085,21 +1043,14 @@ impl FormatCache {
             c.a = norm_alpha(bgra[3]);
             D2D1_GRADIENT_STOP { position, color: c }
         };
-        let mut stack = [D2D1_GRADIENT_STOP::default(); 8];
-        let heap: Vec<D2D1_GRADIENT_STOP>;
-        let d2d_stops: &[D2D1_GRADIENT_STOP] = if stops.len() <= stack.len() {
-            for (dst, s) in stack.iter_mut().zip(stops) {
-                *dst = to_stop(s);
-            }
-            &stack[..stops.len()]
-        } else {
-            heap = stops.iter().map(to_stop).collect();
-            &heap
-        };
+        let d2d_stops: Vec<_> = stops.iter().map(to_stop).collect();
         // SAFETY: live device context; `d2d_stops` outlive `CreateGradientStopCollection`.
         let brush = unsafe {
-            let collection =
-                rt.CreateGradientStopCollection(d2d_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+            let collection = rt.CreateGradientStopCollection(
+                &d2d_stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )?;
             rt.CreateLinearGradientBrush(
                 &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                     startPoint: vec2!(0.0, 0.0),
@@ -1271,23 +1222,6 @@ impl FormatCache {
         };
         self.dash_tiles.push((key, made.clone()));
         Ok(made)
-    }
-
-    fn geometry(
-        &mut self,
-        factory: &ID2D1Factory1,
-        key: GeometryKey,
-        make: impl FnOnce(&ID2D1Factory1) -> windows::core::Result<ID2D1Geometry>,
-    ) -> Result<ID2D1Geometry, WinError> {
-        self.shared.borrow_mut().geometry(factory, key, make)
-    }
-
-    fn dashed(
-        &mut self,
-        factory: &ID2D1Factory1,
-        dashes: Dashes,
-    ) -> Result<ID2D1StrokeStyle, WinError> {
-        self.shared.borrow_mut().dashed(factory, dashes)
     }
 }
 
@@ -1828,7 +1762,8 @@ impl<'a> Painter<'a> {
         closed: bool,
     ) {
         let res = &mut self.target.res;
-        match res.formats.dashed(&res.factory, dashes) {
+        let made = res.formats.shared.borrow_mut().dashed(&res.factory, dashes);
+        match made {
             Ok(style) => self.stroke_path(&[points], width, bgra, closed, &style),
             Err(e) => self.fail(e),
         }
@@ -2455,21 +2390,6 @@ impl<'a> Painter<'a> {
         };
     }
 
-    /// The layout [`Painter::text`] draws `s` with in `style`, in a box of `max_w` by
-    /// `max_h` pixels. Kept by the target while it is used, so asking again for the same
-    /// costs no new layout. `None` when it cannot be made (reported by
-    /// [`Painter::finish`]).
-    #[cfg(test)]
-    pub(crate) fn text_layout(
-        &mut self,
-        s: &str,
-        style: &TextStyle,
-        max_w: f32,
-        max_h: f32,
-    ) -> Option<IDWriteTextLayout> {
-        self.layout_of(s, style, None, (max_w, max_h), (false, false))
-    }
-
     fn layout_of(
         &mut self,
         s: &str,
@@ -2483,6 +2403,8 @@ impl<'a> Painter<'a> {
             .target
             .res
             .formats
+            .shared
+            .borrow_mut()
             .layout(s, style, fit, size, passing, tabular);
         match made {
             Ok(layout) => Some(layout),
@@ -2574,7 +2496,12 @@ impl<'a> Painter<'a> {
         make: impl FnOnce(&ID2D1Factory1) -> windows::core::Result<ID2D1Geometry>,
     ) -> Option<ID2D1Geometry> {
         let res = &mut self.target.res;
-        match res.formats.geometry(&res.factory, key, make) {
+        let made = res
+            .formats
+            .shared
+            .borrow_mut()
+            .geometry(&res.factory, key, make);
+        match made {
             Ok(g) => Some(g),
             Err(e) => {
                 self.fail(e);
@@ -2696,22 +2623,10 @@ impl<'a> Painter<'a> {
     /// Paints with `f`, keeping only what falls inside `r` with its corners rounded to
     /// `radius`, with smooth edges. Should the clip shape fail, `f` paints unclipped and
     /// [`Painter::finish`] reports it.
+    /// The mask is cached by size and corner radius and moved with `maskTransform`,
+    /// so moving panels such as the Ctrl-lens reuse one geometry during a drag.
     pub fn clip_round_rect(&mut self, r: RectF, radius: f32, f: impl FnOnce(&mut Painter<'a>)) {
-        self.clip_round_rect_alpha(r, radius, 1.0, f);
-    }
-
-    /// Paints with `f`, clipped to `r` with corners rounded to `radius` and composited at
-    /// `opacity` (`0.0..=1.0`) in a single Direct2D layer. The mask geometry is cached by
-    /// size and corner radius `(w, h, radius)` and translated via `maskTransform`, so moving
-    /// panels (such as the Ctrl-lens during drags) reuse one geometry without rebuilding it.
-    pub fn clip_round_rect_alpha(
-        &mut self,
-        r: RectF,
-        radius: f32,
-        opacity: f32,
-        f: impl FnOnce(&mut Painter<'a>),
-    ) {
-        self.clip_round_rect_on(r, radius, opacity, None, f);
+        self.clip_round_rect_on(r, radius, 1.0, None, f);
     }
 
     pub(crate) fn clip_button(&mut self, r: RectF, radius: f32, f: impl FnOnce(&mut Painter<'a>)) {
@@ -3107,7 +3022,9 @@ mod tests {
         let mut t = r.offscreen(Size { w: 8, h: 8 }).unwrap();
         let mut p = t.begin().unwrap();
         let raw = |p: &mut Painter<'_>, s: &str, w: f32| {
-            p.text_layout(s, &STYLE, w, 20.0).unwrap().as_raw()
+            p.layout_of(s, &STYLE, None, (w, 20.0), (false, false))
+                .unwrap()
+                .as_raw()
         };
         let copy = raw(&mut p, "Copy", 40.0);
         assert_eq!(raw(&mut p, "Copy", 40.0), copy);
@@ -3131,7 +3048,10 @@ mod tests {
         let r = Renderer::new(Backend::Software).unwrap();
         let mut t = r.offscreen(Size { w: 8, h: 8 }).unwrap();
         let mut p = t.begin().unwrap();
-        let copy = p.text_layout("Copy", &STYLE, 40.0, 20.0).unwrap().as_raw();
+        let copy = p
+            .layout_of("Copy", &STYLE, None, (40.0, 20.0), (false, false))
+            .unwrap()
+            .as_raw();
         // A drag's size label and "x, y", a new value each frame, the bar not painted.
         let r = RectF {
             left: 0.0,
@@ -3149,7 +3069,9 @@ mod tests {
             assert_eq!(shared.layouts.len(), 1);
         }
         assert_eq!(
-            p.text_layout("Copy", &STYLE, 40.0, 20.0).unwrap().as_raw(),
+            p.layout_of("Copy", &STYLE, None, (40.0, 20.0), (false, false))
+                .unwrap()
+                .as_raw(),
             copy
         );
         p.finish().unwrap();
@@ -3315,7 +3237,7 @@ mod tests {
         let first = {
             let mut p = warm.begin().unwrap();
             let raw = p
-                .text_layout("Shared", &STYLE, 60.0, 20.0)
+                .layout_of("Shared", &STYLE, None, (60.0, 20.0), (false, false))
                 .unwrap()
                 .as_raw();
             p.finish().unwrap();
@@ -3325,7 +3247,7 @@ mod tests {
         let mut real = r.offscreen(Size { w: 8, h: 8 }).unwrap();
         let mut p = real.begin().unwrap();
         let second = p
-            .text_layout("Shared", &STYLE, 60.0, 20.0)
+            .layout_of("Shared", &STYLE, None, (60.0, 20.0), (false, false))
             .unwrap()
             .as_raw();
         p.finish().unwrap();
@@ -3504,11 +3426,11 @@ mod tests {
         let mut formats = t.res.formats.shared.borrow_mut();
         assert!(formats.tabular_typography.is_none());
         let l1 = formats
-            .layout_in("00:01", &style, None, (128.0, 64.0), true, true)
+            .layout("00:01", &style, None, (128.0, 64.0), true, true)
             .unwrap();
         let first_ptr = formats.tabular_typography.clone().unwrap();
         let l2 = formats
-            .layout_in("00:02", &style, None, (128.0, 64.0), true, true)
+            .layout("00:02", &style, None, (128.0, 64.0), true, true)
             .unwrap();
         assert_eq!(formats.tabular_typography.as_ref(), Some(&first_ptr));
         // Both layouts carry the tabular figures typography.

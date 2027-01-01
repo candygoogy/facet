@@ -6,14 +6,14 @@
 //! Layout is pure and final from the first frame; opening only changes painting.
 
 use snip_draw::{BLUR_STRENGTHS, BlurToolLook, Color, PALETTE, ShapeKind, Style, TRANSPARENT};
-use snip_geometry::design::{keycap, menu};
+use snip_geometry::design::{keycap, menu, motion as table};
 use snip_geometry::{Point, PointF, Rect, RectF, dip_to_px};
 
-use super::capture_bar::{CHEVRON, menu_keys, new_control};
+use super::capture_bar::{CHEVRON, control, menu_keys};
 use super::looks::thumb_centre_dip;
-use super::motion::{DIP_DIP, FLYOUT_SLIDE_DIP, Motion};
+use super::motion::{FLYOUT_SLIDE_DIP, Motion};
 use super::paint::{
-    SWITCH_TRACK_DIP, SliderParts, SwitchLook, fade, focus_ring_around, glyph, mix, paint_keycaps,
+    SWITCH_TRACK_DIP, SliderParts, SwitchLook, fade, glyph, mix, paint_focus_ring, paint_keycaps,
     paint_slider, paint_switch, panel, theme,
 };
 use super::slider::Slider;
@@ -289,7 +289,6 @@ const SHAPE_RANGE: (f32, f32) = (1.0, 12.0);
 const SWITCH_ROW: f32 = 32.0;
 const SWITCH_GAP: f32 = 4.0;
 const SWITCH_REACH: f32 = 8.0;
-const SWITCH_TRACK: (f32, f32) = SWITCH_TRACK_DIP;
 /// The reminder under "Remove all redactions": the space above it and its two lines.
 const WARNING_GAP: f32 = 12.0;
 const WARNING_LINE: f32 = 16.0;
@@ -362,7 +361,7 @@ pub fn flyout(
             let each = (inner - 2 * pad - 3 * pad) / 4;
             for (i, (id, shape)) in shapes.into_iter().enumerate() {
                 let left = px(PAD) + pad + i as i32 * (each + pad);
-                let mut c = new_control(id, checked_if(shape == current));
+                let mut c = control(id, checked_if(shape == current));
                 c.rect = Rect {
                     left,
                     top: y + pad,
@@ -373,7 +372,7 @@ pub fn flyout(
             }
             y += px(SHAPES_TRACK + SECTION_GAP);
             for id in [ControlId::OutlineColor, ControlId::FillColor] {
-                let mut c = new_control(id, ControlState::Normal);
+                let mut c = control(id, ControlState::Normal);
                 c.rect = Rect {
                     left: width - px(PAD) - px(COLOR_BUTTON),
                     top: y,
@@ -405,7 +404,7 @@ pub fn flyout(
             .enumerate()
             {
                 let left = px(PAD) + pad + i as i32 * (each + pad);
-                let mut c = new_control(id, checked_if(look == style.blur.look));
+                let mut c = control(id, checked_if(look == style.blur.look));
                 c.rect = Rect {
                     left,
                     top: y + pad,
@@ -428,7 +427,7 @@ pub fn flyout(
             f.rect = sized(width, y);
         }
         FlyoutKind::Eraser => {
-            let mut c = new_control(ControlId::EraseAll, ControlState::Normal);
+            let mut c = control(ControlId::EraseAll, ControlState::Normal);
             c.rect = Rect {
                 left: px(PAD),
                 top: y,
@@ -447,7 +446,7 @@ pub fn flyout(
                 if i > 0 {
                     y += px(SWITCH_GAP);
                 }
-                let mut c = new_control(id, ControlState::Normal);
+                let mut c = control(id, ControlState::Normal);
                 c.rect = Rect {
                     left: px(PAD) - reach,
                     top: y,
@@ -458,7 +457,7 @@ pub fn flyout(
                 y += px(SWITCH_ROW);
             }
             y += px(SECTION_GAP);
-            let mut c = new_control(ControlId::RemoveAllRedactions, ControlState::Normal);
+            let mut c = control(ControlId::RemoveAllRedactions, ControlState::Normal);
             c.rect = Rect {
                 left: px(PAD),
                 top: y,
@@ -570,7 +569,7 @@ pub fn flyout(
                 } else {
                     ControlState::Disabled
                 };
-                let mut c = new_control(id, state);
+                let mut c = control(id, state);
                 c.rect = Rect {
                     left: px(MENU_PAD),
                     top: y,
@@ -749,7 +748,7 @@ impl Flyout {
                 Some(c) => i != TRANSPARENT_INDEX && (c.r, c.g, c.b) == (color.r, color.g, color.b),
                 None => i == TRANSPARENT_INDEX,
             };
-            let mut c = new_control(ControlId::Swatch(i), checked_if(is_current));
+            let mut c = control(ControlId::Swatch(i), checked_if(is_current));
             c.rect = r;
             self.controls.push(c);
             self.swatches.push((ControlId::Swatch(i), color, r));
@@ -780,7 +779,7 @@ impl Flyout {
         };
         self.slider = Some(Slider::new(track, px(THUMB), min, max, value));
         let top = y + px((SLIDER_ROW - THUMB) / 2.0);
-        let mut c = new_control(self.slider_id(), ControlState::Normal);
+        let mut c = control(self.slider_id(), ControlState::Normal);
         c.rect = Rect {
             left: px(PAD),
             top,
@@ -1205,7 +1204,7 @@ impl FlyoutPainting<'_> {
     fn focus_ring(&self, p: &mut Painter<'_>, c: &Control, radius: f32) {
         if self.focus == Some(c.id) {
             let r = RectF::from(c.rect);
-            focus_ring_around(p, r, radius, self.f.scale_percent, self.dark);
+            paint_focus_ring(p, r, radius, self.f.scale_percent, self.dark);
         }
     }
 
@@ -1537,7 +1536,8 @@ impl FlyoutPainting<'_> {
             1,
         );
         // The chevron dips while the field is pressed, as the bars' drop-downs.
-        let dip = self.motion.dip(c.id, c.state == ControlState::Pressed) * self.px(DIP_DIP);
+        let dip =
+            self.motion.dip(c.id, c.state == ControlState::Pressed) * self.px(table::CHEVRON_DIP);
         let chevron = RectF {
             left: r.right - self.px(24.0),
             right: r.right - self.px(6.0),
@@ -1599,7 +1599,7 @@ impl FlyoutPainting<'_> {
             p.fill_round_rect(r, radius, fill);
         }
         let reach = self.px(SWITCH_REACH);
-        let (tw, th) = (self.px(SWITCH_TRACK.0), self.px(SWITCH_TRACK.1));
+        let (tw, th) = (self.px(SWITCH_TRACK_DIP.0), self.px(SWITCH_TRACK_DIP.1));
         let top = ((r.top + r.bottom) / 2.0 - th / 2.0).round();
         let track = RectF {
             left: r.right - reach - tw,

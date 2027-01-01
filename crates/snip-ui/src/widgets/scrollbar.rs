@@ -100,13 +100,7 @@ pub fn thumb_geometry(
     lane_top: f32,
     lane_height: f32,
 ) -> Option<(f32, f32)> {
-    if !viewport_height.is_finite()
-        || !max_scroll.is_finite()
-        || !lane_height.is_finite()
-        || max_scroll <= SCROLLABLE_EPSILON
-        || viewport_height <= 0.0
-        || lane_height <= 0.0
-    {
+    if max_scroll <= SCROLLABLE_EPSILON || viewport_height <= 0.0 || lane_height <= 0.0 {
         return None;
     }
     let content_height = viewport_height + max_scroll;
@@ -128,7 +122,7 @@ pub fn scroll_offset_for_thumb_top(
     thumb_height: f32,
     max_scroll: f32,
 ) -> f32 {
-    if !max_scroll.is_finite() || max_scroll <= SCROLLABLE_EPSILON {
+    if max_scroll <= SCROLLABLE_EPSILON {
         return 0.0;
     }
     let travel = (lane_height - thumb_height).max(0.0);
@@ -771,10 +765,6 @@ impl RenderOnce for ScrollBar {
                 })
             }
         };
-
-        if max_scroll <= SCROLLABLE_EPSILON {
-            return div().id(self.id).size_0();
-        }
 
         if snapshot.is_animating {
             window.request_animation_frame();

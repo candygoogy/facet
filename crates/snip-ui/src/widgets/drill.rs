@@ -78,17 +78,11 @@ impl Pose {
 }
 
 fn progress(since: Duration, span: Duration) -> f32 {
-    if span.is_zero() {
-        return 1.0;
-    }
     (since.as_secs_f32() / span.as_secs_f32()).clamp(0.0, 1.0)
 }
 
 /// How far below its place a view that came from `from` DIPs down is `since` into its rise.
 pub fn rise(from: f32, since: Duration) -> f32 {
-    if from <= 0.0 {
-        return 0.0;
-    }
     from * (1.0 - open_at(progress(since, RISE_SPAN)))
 }
 

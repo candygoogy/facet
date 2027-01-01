@@ -343,7 +343,7 @@ impl WindowProgress {
         let start = Instant::now();
         let _ = self.0.requested.set(start);
         let _ = self.0.started.set(start);
-        let (windows, hug, ok) = crate::windows::window_snapshot_status();
+        let (windows, hug, ok, _) = crate::windows::enumerate_windows(false);
         let now = Instant::now();
         let _ = self.0.ready.set((
             now,
@@ -362,16 +362,6 @@ impl WindowProgress {
         let result = snip_win::with_mta(|| hug.run_on(&mut None, || true, &self.0.popup));
         let _ = self.0.popup_end.set((Instant::now(), result.0.len()));
         result
-    }
-
-    /// Count accepted fits separately from rejected cards.
-    pub fn cards(&self, look: &mut crate::Hugged, cards: crate::Hugged) {
-        let count = cards.0.len();
-        let accepted = look.apply_cards(cards);
-        let _ = self
-            .0
-            .cards
-            .set((Instant::now(), accepted, count - accepted));
     }
 
     /// Window mode selects the union. Keep the individual cards of an
@@ -394,7 +384,13 @@ impl WindowProgress {
         let unions = found
             .iter()
             .filter_map(|(id, cards)| Some((*id, crate::windows::cards_union(cards)?)));
-        self.cards(look, crate::Hugged(unions.collect()));
+        let cards = crate::Hugged(unions.collect());
+        let count = cards.0.len();
+        let accepted = look.apply_cards(cards);
+        let _ = self
+            .0
+            .cards
+            .set((Instant::now(), accepted, count - accepted));
         found.retain(|(id, cards)| {
             cards.len() > 1
                 && crate::windows::cards_union(cards)

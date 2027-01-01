@@ -19,7 +19,7 @@ pub const DATA_DIR_VAR: &str = "SNIP_DATA_DIR";
 
 /// How long one request to Core may take, the wait for a free pipe instance included.
 const REQUEST_TIMEOUT_MS: u32 = 2000;
-/// How long [`CoreClient::start_core_if_needed`] waits for a Core it started to answer.
+/// How long [`CoreLink::start_if_needed`] waits for a Core it started to answer.
 const CORE_START_WAIT: Duration = Duration::from_secs(5);
 /// Ask more often around the usual ~100 ms start, then back off for a slow start.
 fn core_start_poll(elapsed: Duration) -> Duration {
@@ -200,10 +200,21 @@ impl CoreClient {
     pub fn on_pipe(name: String) -> CoreClient {
         CoreClient { pipe: Some(name) }
     }
+}
 
-    /// Core's state, or `None` when no Core answers (or it answers with something else).
-    pub fn status(&self) -> Option<Reply> {
-        CoreLink::status(self)
+impl CoreLink for CoreClient {
+    fn settings_status(&self, changed: bool) -> Option<SettingsStatus> {
+        match self.send(Request::SettingsStatus(AudioChanges::default())) {
+            Ok(reply @ Reply::Status { .. }) => Some(SettingsStatus::live(reply)),
+            // An older Core rejects unknown messages. Ordinary status still works,
+            // but the audio defaults are unknown.
+            _ => {
+                if changed {
+                    let _ = self.send(Request::SettingsChanged);
+                }
+                self.status().map(SettingsStatus::ordinary)
+            }
+        }
     }
 
     /// Sends `r` to Core and waits for its answer, at most 2 s. Blocks: not for a frame.
@@ -211,22 +222,22 @@ impl CoreClient {
     /// Core gets this program's right to bring a window to the front first, as `facet.exe`
     /// gives it: the overlay of a capture asked for here must take the focus, after the
     /// window that asked has closed.
-    pub fn send(&self, r: Request) -> Result<Reply, IpcError> {
+    fn send(&self, r: Request) -> Result<Reply, IpcError> {
         self.send_with_timeout(r, REQUEST_TIMEOUT_MS)
     }
 
     /// Sends `r` to Core and waits up to `timeout_ms` for its answer.
-    pub fn send_with_timeout(&self, r: Request, timeout_ms: u32) -> Result<Reply, IpcError> {
+    fn send_with_timeout(&self, r: Request, timeout_ms: u32) -> Result<Reply, IpcError> {
         let Some(pipe) = &self.pipe else {
             return Err(IpcError::NoServer);
         };
-        snip_ipc::send_with(pipe, &r, timeout_ms, allow_front)
+        snip_ipc::send_with(pipe, &r, timeout_ms, snip_win::allow_foreground)
     }
 
     /// True when Core answers, after starting it if it did not: `facet.exe` from snip-ui's
     /// own folder, never from a path found elsewhere, then up to 5 s for it to answer.
     /// Blocks meanwhile: call it off the UI thread.
-    pub fn start_core_if_needed(&self) -> bool {
+    fn start_if_needed(&self) -> bool {
         if self.status().is_some() {
             return true;
         }
@@ -251,34 +262,6 @@ impl CoreClient {
     }
 }
 
-impl CoreLink for CoreClient {
-    fn settings_status(&self, changed: bool) -> Option<SettingsStatus> {
-        match self.send(Request::SettingsStatus(AudioChanges::default())) {
-            Ok(reply @ Reply::Status { .. }) => Some(SettingsStatus::live(reply)),
-            // An older Core rejects unknown messages. Ordinary status still works,
-            // but the audio defaults are unknown.
-            _ => {
-                if changed {
-                    let _ = self.send(Request::SettingsChanged);
-                }
-                self.status().map(SettingsStatus::ordinary)
-            }
-        }
-    }
-
-    fn send(&self, request: Request) -> Result<Reply, IpcError> {
-        CoreClient::send(self, request)
-    }
-
-    fn send_with_timeout(&self, request: Request, timeout_ms: u32) -> Result<Reply, IpcError> {
-        CoreClient::send_with_timeout(self, request, timeout_ms)
-    }
-
-    fn start_if_needed(&self) -> bool {
-        self.start_core_if_needed()
-    }
-}
-
 impl Tell for CoreClient {
     /// Sends on a thread of its own, so a busy Core never holds up a frame.
     fn tell(&self, request: Request) {
@@ -294,11 +277,6 @@ impl Tell for CoreClient {
             warn!("pipe: cannot start the thread that sends a request");
         }
     }
-}
-
-/// Lets the process `pid` bring a window to the front.
-fn allow_front(pid: u32) {
-    snip_win::allow_foreground(pid);
 }
 
 /// `facet.exe` in facet-ui.exe's folder.

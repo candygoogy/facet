@@ -583,7 +583,7 @@ fn moved_blurs(
                 if !matches!(d.object, Object::Blur(_))
                     && touches(bounds_of(p, d), RectF::from(area))
                 {
-                    paint_in_picture(p, d);
+                    paint_in_picture_with(p, d, None);
                 }
             }
             results[j].bitmap = paint_obscured(
@@ -909,7 +909,7 @@ fn under_pass_of(
                     }
                 }
             } else if touches(bounds_of(p, d), area_f) {
-                paint_in_picture(p, d);
+                paint_in_picture_with(p, d, None);
             }
         }
     });
@@ -1055,12 +1055,6 @@ pub fn annotation_width(text: &str, size: f32) -> f32 {
             annotation_advance(line, &style).unwrap_or_else(|| line.chars().count() as f32 * size)
         })
         .fold(0.0, f32::max)
-}
-
-fn paint_annotation(p: &mut Painter<'_>, text: &TextBox, prebuilt: Option<&Caption>) {
-    p.rotated(text.angle, text.frame().centre(), |p| {
-        p.caption_with(text, prebuilt)
-    });
 }
 
 #[allow(
@@ -1395,10 +1389,6 @@ fn upright_box(p: &mut Painter<'_>, s: &Shape, r: RectF, outline: [u8; 4]) {
     }
 }
 
-fn paint_in_picture(p: &mut Painter<'_>, d: Drawn<'_>) {
-    paint_in_picture_with(p, d, None);
-}
-
 fn paint_in_picture_with(p: &mut Painter<'_>, d: Drawn<'_>, shared: Option<(&TextBox, &Caption)>) {
     match d.object {
         Object::Stroke(s) => p.ink_stamped(
@@ -1445,7 +1435,9 @@ fn paint_in_picture_with(p: &mut Painter<'_>, d: Drawn<'_>, shared: Option<(&Tex
         }
         Object::Text(text) => {
             let prebuilt = shared.and_then(|(t, c)| std::ptr::eq(t, text).then_some(c));
-            paint_annotation(p, text, prebuilt);
+            p.rotated(text.angle, text.frame().centre(), |p| {
+                p.caption_with(text, prebuilt)
+            });
         }
         // Whole pixels: none at its edge shows a part of what is under it.
         Object::Redaction(r) => p.fill_rect(r.rect.whole_pixels().into(), [0, 0, 0, 255]),
@@ -2065,7 +2057,17 @@ mod tests {
                 };
                 let mut p = target.begin().unwrap();
                 p.clear([0; 4]);
-                paint_text_edit(&mut p, &text, 0, view, [245, 140, 38, 255], false, 1., None);
+                let caption = p.make_caption(&text).unwrap();
+                paint_text_edit(
+                    &mut p,
+                    &text,
+                    0,
+                    view,
+                    [245, 140, 38, 255],
+                    false,
+                    1.,
+                    Some(&caption),
+                );
                 p.finish().unwrap();
                 let image = target.read_back().unwrap();
                 let pad = (8. * density) as u32;

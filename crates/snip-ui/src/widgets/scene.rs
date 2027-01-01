@@ -463,26 +463,22 @@ fn freeform_loop() -> &'static [(f32, f32)] {
 }
 
 /// The scene's outline with its 12-DIP corners, clockwise from the top left.
-/// Cached once since the scene geometry is constant.
-fn rounded_outline() -> &'static [(f32, f32)] {
-    static OUTLINE: OnceLock<Vec<(f32, f32)>> = OnceLock::new();
-    OUTLINE.get_or_init(|| {
-        let r = RADIUS_SCENE;
-        let corners = [
-            (r, r, std::f32::consts::PI),
-            (SCENE_W - r, r, -std::f32::consts::FRAC_PI_2),
-            (SCENE_W - r, SCENE_H - r, 0.0),
-            (r, SCENE_H - r, std::f32::consts::FRAC_PI_2),
-        ];
-        let mut out = Vec::with_capacity(4 * 7);
-        for (cx, cy, start) in corners {
-            for i in 0..=6 {
-                let a = start + std::f32::consts::FRAC_PI_2 * (i as f32 / 6.0);
-                out.push((cx + r * a.cos(), cy + r * a.sin()));
-            }
+fn rounded_outline() -> Vec<(f32, f32)> {
+    let r = RADIUS_SCENE;
+    let corners = [
+        (r, r, std::f32::consts::PI),
+        (SCENE_W - r, r, -std::f32::consts::FRAC_PI_2),
+        (SCENE_W - r, SCENE_H - r, 0.0),
+        (r, SCENE_H - r, std::f32::consts::FRAC_PI_2),
+    ];
+    let mut out = Vec::with_capacity(4 * 7);
+    for (cx, cy, start) in corners {
+        for i in 0..=6 {
+            let a = start + std::f32::consts::FRAC_PI_2 * (i as f32 / 6.0);
+            out.push((cx + r * a.cos(), cy + r * a.sin()));
         }
-        out
-    })
+    }
+    out
 }
 
 /// Cached tessellated [`Path`]s (`Arc<[PathCurve]>`) for the Freeform preview at one scene

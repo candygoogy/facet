@@ -127,10 +127,8 @@ impl Family {
         // SAFETY: `entry` is valid with its size set, for each call.
         let mut more = unsafe { Process32FirstW(snap, &mut entry) }.is_ok();
         while more {
-            let name = until_nul(&entry.szExeFile);
             let pid = entry.th32ProcessID;
-            if name.eq_ignore_ascii_case("facet.exe")
-                && self.seen.iter().any(|c| c.pid == entry.th32ParentProcessID)
+            if self.seen.iter().any(|c| c.pid == entry.th32ParentProcessID)
                 && self.seen.iter().all(|c| c.pid != pid)
                 && let Some(handle) = open(pid)
                 && image_path(&handle).is_some_and(|p| p.eq_ignore_ascii_case(&self.exe))
@@ -270,11 +268,6 @@ fn image_path(process: &OwnedHandle) -> Option<String> {
 fn plain_path(p: &Path) -> String {
     let s = p.to_string_lossy();
     s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
-}
-
-fn until_nul(chars: &[u16]) -> String {
-    let n = chars.iter().position(|c| *c == 0).unwrap_or(chars.len());
-    String::from_utf16_lossy(&chars[..n])
 }
 
 /// Starts a copy that fails with `kind`. Within 5 s of the crash exactly one copy

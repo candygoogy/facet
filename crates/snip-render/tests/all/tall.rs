@@ -408,19 +408,13 @@ fn drawing_across_the_edges(size: Size, on_cut: bool) -> Document {
     d
 }
 
-/// The long picture with `doc` flattened whole (in bands, from tiles), and the same
-/// drawing over only the rows round the band edges, placed where they are (one pass, small
-/// enough for one target), both cut to the rows the small one has all the blurs' input for
-/// (they read at most ~100 rows round them); the largest difference.
-fn banded_against_one_pass(doc: &Document) -> (u8, usize) {
-    let (banded, one) = banded_and_one_pass(doc);
-    worst(&banded, &one)
-}
-
 /// The first row of the pictures of [`banded_and_one_pass`].
 const FIRST_ROW: i32 = 12_288 - 250;
 
-/// The two pictures [`banded_against_one_pass`] compares: in bands, and in one pass.
+/// The long picture with `doc` flattened whole (in bands, from tiles), and the same
+/// drawing over only the rows round the band edges, placed where they are (one pass, small
+/// enough for one target), both cut to the rows the small one has all the blurs' input for
+/// (they read at most ~100 rows round them).
 fn banded_and_one_pass(doc: &Document) -> (Bitmap, Bitmap) {
     let r = Renderer::new(Backend::Software).unwrap();
     let long = striped(20_000, false);
@@ -474,7 +468,8 @@ fn a_blur_across_the_tile_edge_flattens_within_a_few_levels_of_one_pass() {
     // so more or less from such a picture than from the picture's own bitmap: 2 at most
     // for one bitmap alone, measured), as the screen does.
     let doc = drawing_across_the_edges(Size { w: 64, h: 20_000 }, true);
-    let (diff, at) = banded_against_one_pass(&doc);
+    let (banded, one) = banded_and_one_pass(&doc);
+    let (diff, at) = worst(&banded, &one);
     assert!(diff <= 4, "{diff} at pixel {at}");
 }
 

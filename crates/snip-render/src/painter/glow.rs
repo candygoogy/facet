@@ -112,23 +112,9 @@ impl Painter<'_> {
             (rect_of(ri, b, ri + w, b + w), point(ri, b)),
         ];
         let shows = |band: &Rect| !band.is_empty() && self.visible(RectF::from(*band));
-        let mut sides_len = 0;
-        let mut sides_vis = [(Rect::default(), vec2!(0.0, 0.0), vec2!(0.0, 0.0)); 4];
-        for s in sides {
-            if shows(&s.0) {
-                sides_vis[sides_len] = s;
-                sides_len += 1;
-            }
-        }
-        let mut corners_len = 0;
-        let mut corners_vis = [(Rect::default(), vec2!(0.0, 0.0)); 4];
-        for c in corners {
-            if shows(&c.0) {
-                corners_vis[corners_len] = c;
-                corners_len += 1;
-            }
-        }
-        if sides_len == 0 && corners_len == 0 {
+        let sides_vis = sides.each_ref().map(|s| shows(&s.0));
+        let corners_vis = corners.each_ref().map(|c| shows(&c.0));
+        if !sides_vis.contains(&true) && !corners_vis.contains(&true) {
             return;
         }
         let ctx = self.target.res.ctx.clone();
@@ -143,7 +129,10 @@ impl Painter<'_> {
         // SAFETY: plain calls on live cached brushes of this device between BeginDraw and EndDraw.
         unsafe {
             brushes.linear.SetOpacity(alpha);
-            for &(band, start, end) in &sides_vis[..sides_len] {
+            for ((band, start, end), visible) in sides.into_iter().zip(sides_vis) {
+                if !visible {
+                    continue;
+                }
                 brushes.linear.SetStartPoint(start);
                 brushes.linear.SetEndPoint(end);
                 ctx.FillRectangle(&rect(RectF::from(band)), &brushes.linear);
@@ -151,7 +140,10 @@ impl Painter<'_> {
             brushes.radial.SetOpacity(alpha);
             brushes.radial.SetRadiusX(f(w));
             brushes.radial.SetRadiusY(f(w));
-            for &(square, centre) in &corners_vis[..corners_len] {
+            for ((square, centre), visible) in corners.into_iter().zip(corners_vis) {
+                if !visible {
+                    continue;
+                }
                 brushes.radial.SetCenter(centre);
                 ctx.FillRectangle(&rect(RectF::from(square)), &brushes.radial);
             }

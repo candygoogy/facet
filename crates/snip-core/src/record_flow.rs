@@ -188,7 +188,7 @@ pub enum RecordRefusal {
 /// Starts recording `selection`: the job goes to the helper (started first when none runs)
 /// on a worker thread; this returns at once. The overlay has closed by then.
 pub fn start_recording(app: &mut App, selection: RecordSelection) -> Result<(), RecordRefusal> {
-    app.start_recording(selection)
+    app.start_recording_with(selection, RecordOptions::default())
 }
 
 /// What the helper's threads hand to Core's UI thread.
@@ -728,7 +728,7 @@ impl Recorder {
         options: RecordOptions,
     ) -> Result<(), RecordRefusal> {
         let started = Instant::now();
-        if !settings.recording_offered() {
+        if !settings.recording.enabled {
             return Err(RecordRefusal::Off);
         }
         let r = &settings.recording;
@@ -1457,17 +1457,6 @@ pub(crate) const TEMPORARY_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
 /// after its day is up.
 pub(crate) const SWEEP_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 
-/// Whether another program, or Facet itself, has `path` open: opening it with no sharing
-/// at all is refused while any handle reads, writes or deletes it.
-fn in_use(path: &Path) -> bool {
-    use std::os::windows::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(0)
-        .open(path)
-        .is_err()
-}
-
 fn old_enough(now: SystemTime, written: SystemTime) -> bool {
     now.duration_since(written)
         .is_ok_and(|age| age > TEMPORARY_KEPT)
@@ -1609,8 +1598,7 @@ pub(crate) fn sweep_temporary(folder: &Path, now: SystemTime, clipboard: &Clipbo
             .and_then(|m| m.modified())
             .is_ok_and(|written| old_enough(now, written));
         let path = entry.path();
-        if !old || !made_by_facet(&entry.file_name(), look_at(&path).ok().as_ref()) || in_use(&path)
-        {
+        if !old || !made_by_facet(&entry.file_name(), look_at(&path).ok().as_ref()) {
             continue;
         }
         match clipboard.holds(&entry.file_name(), &mut read) {

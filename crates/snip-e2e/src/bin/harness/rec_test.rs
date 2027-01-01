@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use snip_e2e::rec_check::{
     RecCase, describe, drop_times_line, dropped_frames, expected_size, field_u64, judge,
-    judge_kill, pattern_rate_refusal, result_line, result_name, verdict,
+    judge_kill, pattern_rate_refusal, result_line, verdict,
 };
 use snip_e2e::rec_guard::{run_then_clean, run_until_halted};
 use snip_e2e::sys;
@@ -62,7 +62,7 @@ pub(super) fn rec_test(args: &Args) -> Result<bool, String> {
     }
     let out = args.out.clone().unwrap_or_else(|| {
         let (y, mo, d, h, mi) = sys::local_minute();
-        snip_e2e::results_dir().join(result_name(y, mo, d, h, mi))
+        snip_e2e::results_dir().join(format!("stage-5-rec-{y:04}{mo:02}{d:02}-{h:02}{mi:02}.txt"))
     });
     let mut lines = Vec::new();
     let countdown = args.countdown_runs > 0;

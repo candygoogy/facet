@@ -225,7 +225,7 @@ const PLAIN_PRINT_SCREEN: Shortcut = Shortcut {
 /// recognition is off, and the recording keys are while recording is off.
 pub fn conflicts(s: &Settings) -> Vec<(String, String)> {
     let k = &s.shortcuts;
-    let recording = s.recording_offered();
+    let recording = s.recording.enabled;
     let live = |on: bool, key: Shortcut| on.then_some(key);
     let shortcuts = [
         ("screenshot", live(k.take_screenshot_key, k.screenshot)),

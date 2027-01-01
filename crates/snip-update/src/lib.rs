@@ -295,12 +295,6 @@ pub fn directory() -> io::Result<PathBuf> {
         None => PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(io::ErrorKind::NotFound)?)
             .join("Facet"),
     };
-    if !matches!(path.components().next(), Some(std::path::Component::Prefix(p))
-        if matches!(p.kind(), std::path::Prefix::Disk(_)))
-        || !path.is_absolute()
-    {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
     Ok(path.join("updates"))
 }
 

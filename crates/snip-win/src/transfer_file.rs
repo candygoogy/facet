@@ -178,7 +178,7 @@ impl ExternalClip {
         if media(path) != Some(Media::Clip) || !document_path(path) {
             return Err("Choose an MP4 and check the drive is connected");
         }
-        let mut file = read_only(path).map_err(|e| opening_error(&e))?;
+        let mut file = read_locked(path, 0).map_err(|e| opening_error(&e))?;
         validate(&mut file, cancelled).map_err(|e| match e.kind() {
             io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
                 "This video is damaged or hasn’t finished saving"
@@ -270,7 +270,7 @@ impl Snapshot {
         if cancelled() {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let mut input = read_only(source)?;
+        let mut input = read_locked(source, 0)?;
         let size = validate(&mut input, cancelled)?;
         if cancelled() {
             return Err(io::ErrorKind::Interrupted.into());
@@ -379,10 +379,6 @@ impl Snapshot {
     pub fn delivered(&mut self) {
         self.delivered = true;
     }
-}
-
-fn read_only(path: &Path) -> io::Result<File> {
-    read_locked(path, 0)
 }
 
 fn read_locked(path: &Path, flags: u32) -> io::Result<File> {

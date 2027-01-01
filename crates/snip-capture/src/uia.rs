@@ -90,7 +90,7 @@ impl TimeoutCache {
 pub(crate) struct Client {
     pub(crate) reads: Option<std::sync::Arc<crate::zone_progress::Reads>>,
     uia: IUIAutomation,
-    uia2: Option<IUIAutomation2>,
+    uia2: IUIAutomation2,
     timeout_ms: TimeoutCache,
     cache: IUIAutomationCacheRequest,
     group_cache: IUIAutomationCacheRequest,
@@ -104,33 +104,22 @@ fn remaining_timeout_ms(now: Instant, deadline: Instant) -> Option<u32> {
     if remaining.is_zero() {
         return None;
     }
-    let max_ms = DEADLINE.as_millis() as u32;
-    // Round up so a fresh `now + DEADLINE` stays at `DEADLINE` (no redundant COM timeout call).
-    let ms = remaining
-        .as_nanos()
-        .saturating_add(999_999)
-        .div_euclid(1_000_000)
-        .min(u128::from(max_ms)) as u32;
-    Some(ms.max(1))
+    Some(
+        remaining
+            .as_nanos()
+            .div_ceil(1_000_000)
+            .min(DEADLINE.as_millis()) as u32,
+    )
 }
 
 impl Client {
-    /// Makes the client, with its time-outs at [`DEADLINE`] where Windows offers them
-    /// (`IUIAutomation2`, Windows 8 and later). Call it on a thread inside COM.
+    /// Call on a thread inside COM.
     pub(crate) fn new() -> windows::core::Result<Client> {
-        let ms = DEADLINE.as_millis() as u32;
         // SAFETY: plain COM calls on this thread, which is in COM's multithreaded apartment.
         unsafe {
             let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
-            let uia2 = uia.cast::<IUIAutomation2>().ok();
+            let uia2 = uia.cast::<IUIAutomation2>()?;
             let timeout_ms = TimeoutCache::new();
-            if let Some(uia2) = &uia2 {
-                timeout_ms.apply(
-                    ms,
-                    |ms| uia2.SetConnectionTimeout(ms),
-                    |ms| uia2.SetTransactionTimeout(ms),
-                );
-            }
             // Concurrent first calls in one process can return E_FAIL and
             // leave a worker without UIA for its lifetime. Only serialize
             // this initialization call, never a window snapshot.
@@ -184,15 +173,13 @@ impl Client {
     }
 
     fn set_timeout_ms(&self, ms: u32) {
-        if let Some(uia2) = &self.uia2 {
-            self.timeout_ms.apply(
-                ms,
-                // SAFETY: plain COM call on the MTA thread that created `uia2`.
-                |ms| unsafe { uia2.SetConnectionTimeout(ms) },
-                // SAFETY: plain COM call on the MTA thread that created `uia2`.
-                |ms| unsafe { uia2.SetTransactionTimeout(ms) },
-            );
-        }
+        self.timeout_ms.apply(
+            ms,
+            // SAFETY: plain COM call on the MTA thread that created `uia2`.
+            |ms| unsafe { self.uia2.SetConnectionTimeout(ms) },
+            // SAFETY: plain COM call on the MTA thread that created `uia2`.
+            |ms| unsafe { self.uia2.SetTransactionTimeout(ms) },
+        );
     }
 
     /// The parts of top-level window `hwnd` clipped to every UIA ancestor's rect and to

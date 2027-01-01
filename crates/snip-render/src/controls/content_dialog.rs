@@ -12,7 +12,7 @@
 use snip_geometry::{Rect, RectF, dip_to_px};
 
 use super::clip_bar::{ClipLook, clip_control, paint_panel, plain_bar};
-use super::paint::{focus_ring_around, theme};
+use super::paint::{paint_focus_ring, theme};
 use super::preview::paint_push_button_blended;
 use super::{Bar, ControlId, ControlState};
 use crate::painter::{Painter, TextAlign, TextStyle, UI_FONT};
@@ -209,12 +209,12 @@ fn paint_dialog(p: &mut Painter<'_>, bar: &Bar, content: &DialogContent, look: &
             None,
             (i == 0).then_some(look.accent),
             c.state,
-            look.motion.blend(c.id),
+            look.motion.blend(c.id).map(|b| (b.from, b.t)),
             look.dark,
             scale,
         );
         if look.focus == Some(c.id) {
-            focus_ring_around(p, r, px(BUTTON_RADIUS_DIP), scale, look.dark);
+            paint_focus_ring(p, r, px(BUTTON_RADIUS_DIP), scale, look.dark);
         }
     }
 }

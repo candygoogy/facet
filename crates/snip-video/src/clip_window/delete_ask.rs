@@ -94,7 +94,6 @@ impl State {
         a.resume = Some(resume);
         a.pressed = None;
         a.shown.set(true, now);
-        a.backdrop = Backdrop::new(0.0);
         self.relayout_delete_ask();
         let mut anims = BarAnimations::new(self.animate);
         if let Some(d) = &self.delete_ask.bar {

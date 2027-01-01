@@ -78,14 +78,52 @@ impl Overlay {
     /// [`Overlay::undo_raise_ahead`]. Nothing while the overlay is open or fading out. How
     /// many windows it raised.
     pub fn raise_ahead(&mut self) -> usize {
-        self.state.borrow_mut().raise_ahead()
+        let state = &mut *self.state.borrow_mut();
+        state.raised_ahead.clear();
+        if state.session.is_some() || state.exit.is_some() || state.test_mode {
+            return 0;
+        }
+        for w in &state.windows {
+            // SAFETY: plain queries of our window; none above gives an error.
+            let (shown, above) = unsafe {
+                (
+                    IsWindowVisible(w.hwnd).as_bool(),
+                    GetWindow(w.hwnd, GW_HWNDPREV).ok(),
+                )
+            };
+            if shown {
+                continue;
+            }
+            // SAFETY: our window, on this thread; plain values. It stays hidden.
+            if unsafe { SetWindowPos(w.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, Z_ONLY) }.is_ok() {
+                state.raised_ahead.push((w.hwnd, above));
+            }
+        }
+        state.raised_ahead.len()
     }
 
     /// No capture followed the prefix: the windows [`Overlay::raise_ahead`] raised and that
     /// are still hidden go back under the window that was above each (when it is still
     /// there). How many it put back.
     pub fn undo_raise_ahead(&mut self) -> usize {
-        self.state.borrow_mut().undo_raise_ahead()
+        let state = &mut *self.state.borrow_mut();
+        let mut put_back = 0;
+        for (hwnd, above) in std::mem::take(&mut state.raised_ahead) {
+            // SAFETY: plain queries; a window gone since only gives false.
+            let still = unsafe {
+                IsWindow(Some(hwnd)).as_bool()
+                    && !IsWindowVisible(hwnd).as_bool()
+                    && above.is_some_and(|a| IsWindow(Some(a)).as_bool())
+            };
+            if !still || !state.windows.iter().any(|w| w.hwnd == hwnd) {
+                continue;
+            }
+            // SAFETY: our window, on this thread; plain values. It stays hidden.
+            if unsafe { SetWindowPos(hwnd, above, 0, 0, 0, 0, Z_ONLY) }.is_ok() {
+                put_back += 1;
+            }
+        }
+        put_back
     }
 
     /// At the capture key's prefix: the priorities the overlay raises while it is open (the
@@ -133,7 +171,48 @@ impl Overlay {
     /// released at idle ([`snip_render::warm_marks`]). Nothing happens while the
     /// overlay is open or fading out. The ms it took, or why it did nothing.
     pub fn prefix_warm(&mut self, mode: Mode, quick_markup: bool) -> Result<f64, &'static str> {
-        self.state.borrow_mut().prefix_warm(mode, quick_markup)
+        let state = &mut *self.state.borrow_mut();
+        let started = Instant::now();
+        state.prepared_bar = None;
+        if state.session.is_some() || state.exit.is_some() {
+            return Err("the overlay is in use");
+        }
+        // Windows on a device lost since are made again by the capture itself.
+        if state.built_on != state.renderer.generation() || state.renderer.device_lost() {
+            return Err("the windows are out of date");
+        }
+        let monitor = (state.pointer_now)()
+            .and_then(|p| state.layout.monitor_at(p))
+            .or_else(|| state.layout.monitors().first())
+            .cloned()
+            .ok_or("no monitor")?;
+        let window = state
+            .windows
+            .iter_mut()
+            .find(|w| w.monitor.id == monitor.id)
+            .ok_or("no window for the monitor")?;
+        // The look the show reads, queried here if a broadcast let it go.
+        let look = *state.system_look.get_or_insert_with(SystemLook::query);
+        let prepared = PreparedBar::new(
+            monitor,
+            mode,
+            quick_markup,
+            state.video_available && !state.unified_overlay,
+            state.text.enabled(),
+        );
+        let transparency = look.transparency_effects && !look.energy_saver;
+        warm_marks(
+            &state.renderer,
+            &mut window.marks.target,
+            &prepared.bar,
+            look.dark,
+            look.accent,
+            transparency,
+            &window.backdrop,
+        )
+        .map_err(|_| "painting failed")?;
+        state.prepared_bar = Some(prepared);
+        Ok(snip_capture::ms(started.elapsed()))
     }
 }
 
@@ -153,97 +232,6 @@ impl State {
             gpu_priority_before,
             gpu_priority,
         }
-    }
-
-    /// [`Overlay::raise_ahead`].
-    fn raise_ahead(&mut self) -> usize {
-        self.raised_ahead.clear();
-        if self.session.is_some() || self.exit.is_some() || self.test_mode {
-            return 0;
-        }
-        for w in &self.windows {
-            // SAFETY: plain queries of our window; none above gives an error.
-            let (shown, above) = unsafe {
-                (
-                    IsWindowVisible(w.hwnd).as_bool(),
-                    GetWindow(w.hwnd, GW_HWNDPREV).ok(),
-                )
-            };
-            if shown {
-                continue;
-            }
-            // SAFETY: our window, on this thread; plain values. It stays hidden.
-            if unsafe { SetWindowPos(w.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, Z_ONLY) }.is_ok() {
-                self.raised_ahead.push((w.hwnd, above));
-            }
-        }
-        self.raised_ahead.len()
-    }
-
-    /// [`Overlay::undo_raise_ahead`].
-    fn undo_raise_ahead(&mut self) -> usize {
-        let mut put_back = 0;
-        for (hwnd, above) in std::mem::take(&mut self.raised_ahead) {
-            // SAFETY: plain queries; a window gone since only gives false.
-            let still = unsafe {
-                IsWindow(Some(hwnd)).as_bool()
-                    && !IsWindowVisible(hwnd).as_bool()
-                    && above.is_some_and(|a| IsWindow(Some(a)).as_bool())
-            };
-            if !still || !self.windows.iter().any(|w| w.hwnd == hwnd) {
-                continue;
-            }
-            // SAFETY: our window, on this thread; plain values. It stays hidden.
-            if unsafe { SetWindowPos(hwnd, above, 0, 0, 0, 0, Z_ONLY) }.is_ok() {
-                put_back += 1;
-            }
-        }
-        put_back
-    }
-
-    /// [`Overlay::prefix_warm`].
-    fn prefix_warm(&mut self, mode: Mode, quick_markup: bool) -> Result<f64, &'static str> {
-        let started = Instant::now();
-        self.prepared_bar = None;
-        if self.session.is_some() || self.exit.is_some() {
-            return Err("the overlay is in use");
-        }
-        // Windows on a device lost since are made again by the capture itself.
-        if self.built_on != self.renderer.generation() || self.renderer.device_lost() {
-            return Err("the windows are out of date");
-        }
-        let monitor = (self.pointer_now)()
-            .and_then(|p| self.layout.monitor_at(p))
-            .or_else(|| self.layout.monitors().first())
-            .cloned()
-            .ok_or("no monitor")?;
-        let window = self
-            .windows
-            .iter_mut()
-            .find(|w| w.monitor.id == monitor.id)
-            .ok_or("no window for the monitor")?;
-        // The look the show reads, queried here if a broadcast let it go.
-        let look = *self.system_look.get_or_insert_with(SystemLook::query);
-        let prepared = PreparedBar::new(
-            monitor,
-            mode,
-            quick_markup,
-            self.video_available && !self.unified_overlay,
-            self.text.enabled(),
-        );
-        let transparency = look.transparency_effects && !look.energy_saver;
-        warm_marks(
-            &self.renderer,
-            &mut window.marks.target,
-            &prepared.bar,
-            look.dark,
-            look.accent,
-            transparency,
-            &window.backdrop,
-        )
-        .map_err(|_| "painting failed")?;
-        self.prepared_bar = Some(prepared);
-        Ok(snip_capture::ms(started.elapsed()))
     }
 }
 

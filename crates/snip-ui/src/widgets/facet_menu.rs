@@ -345,10 +345,6 @@ impl MenuMetrics {
         }
     }
 
-    fn surface_radius(self) -> f32 {
-        m::RADIUS
-    }
-
     fn label_bare_pl(self) -> f32 {
         match self {
             MenuMetrics::Facet => m::LABEL_BARE,
@@ -684,15 +680,7 @@ fn render_row(
         focused,
         active_descendant,
     } = row;
-    const ROW_IDS: [&str; 16] = [
-        "row-0", "row-1", "row-2", "row-3", "row-4", "row-5", "row-6", "row-7", "row-8", "row-9",
-        "row-10", "row-11", "row-12", "row-13", "row-14", "row-15",
-    ];
-    let row_key: SharedString = ROW_IDS
-        .get(ix)
-        .copied()
-        .map(SharedString::new_static)
-        .unwrap_or_else(|| SharedString::from(format!("row-{ix}")));
+    let row_key = SharedString::from(format!("row-{ix}"));
     let row_id = ElementId::from((id.clone(), row_key));
     let disabled = item.disabled;
     let over = hovered && !disabled && !leaving;
@@ -995,7 +983,6 @@ pub(crate) fn render_surface(
     let slot_out = slot.clone();
     let disabled: Vec<bool> = item_meta.iter().map(|(d, _, _)| *d).collect();
 
-    let surface_radius = metrics.surface_radius();
     let surface_stroke = match metrics {
         MenuMetrics::Facet => p.fly_stroke,
         MenuMetrics::SettingsCombo => p.flyout_stroke,
@@ -1008,7 +995,7 @@ pub(crate) fn render_surface(
         .w(px(width))
         .px(px(metrics.pad_x()))
         .py(px(metrics.pad_y()))
-        .rounded(px(surface_radius))
+        .rounded(px(m::RADIUS))
         .bg(p.fly)
         .shadow(fly_shadows(&p, strength * strength * strength))
         .font_family(FONT_TEXT)
@@ -1073,7 +1060,7 @@ pub(crate) fn render_surface(
             div()
                 .absolute()
                 .inset_0()
-                .rounded(px(surface_radius))
+                .rounded(px(m::RADIUS))
                 .border_1()
                 .border_color(surface_stroke),
         );
@@ -1125,7 +1112,7 @@ pub(crate) fn render_surface(
                     .h(px(bottom - top))
                     .opacity(pose.alpha)
                     .overflow_hidden()
-                    .rounded(px(surface_radius))
+                    .rounded(px(m::RADIUS))
                     .child(div().relative().top(px(-top)).child(body)),
             }
         }

@@ -58,14 +58,12 @@ pub struct RectF {
 impl Rect {
     /// The smallest rectangle that includes both corner pixels, whatever their order.
     pub fn from_points(a: Point, b: Point) -> Rect {
-        let r = Rect {
+        Rect {
             left: a.x.min(b.x),
             top: a.y.min(b.y),
             right: a.x.max(b.x).saturating_add(1),
             bottom: a.y.max(b.y).saturating_add(1),
-        };
-        debug_assert!(r.left <= r.right && r.top <= r.bottom);
-        r
+        }
     }
 
     /// Width in pixels; 0 when empty.
@@ -104,12 +102,7 @@ impl Rect {
             right: self.right.min(o.right),
             bottom: self.bottom.min(o.bottom),
         };
-        if r.is_empty() {
-            None
-        } else {
-            debug_assert!(r.left < r.right && r.top < r.bottom);
-            Some(r)
-        }
+        if r.is_empty() { None } else { Some(r) }
     }
 
     /// The smallest rectangle holding both. An empty rectangle adds nothing.
@@ -143,14 +136,12 @@ impl Rect {
     pub fn clamp_to(&self, bounds: &Rect) -> Rect {
         let (left, right) = clamp_axis(self.left, self.right, bounds.left, bounds.right);
         let (top, bottom) = clamp_axis(self.top, self.bottom, bounds.top, bounds.bottom);
-        let r = Rect {
+        Rect {
             left,
             top,
             right,
             bottom,
-        };
-        debug_assert!(r.left <= r.right && r.top <= r.bottom);
-        r
+        }
     }
 }
 

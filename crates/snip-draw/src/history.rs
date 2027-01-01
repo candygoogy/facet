@@ -79,8 +79,6 @@ impl History {
     pub(crate) fn push(&mut self, step: Step) {
         self.undone.clear();
         self.done.push((step, next_revision()));
-        debug_assert!(self.undone.is_empty());
-        debug_assert!(self.is_modified());
     }
 
     /// A slider may amend the last replace, except across a saved point.

@@ -14,7 +14,7 @@ use super::flyout::{Behind, slider_parts, thumb_centre_px};
 use super::layout::Metrics;
 use super::menu::Menu;
 use super::motion::{FLYOUT_SLIDE_DIP, Motion};
-use super::paint::{button_look, fade, focus_ring_around, glyph, paint_slider, panel, theme};
+use super::paint::{button_look, fade, glyph, paint_focus_ring, paint_slider, panel, theme};
 use super::preview::paint_push_button_blended;
 use super::record_bar::ElapsedText;
 use super::slider::Slider;
@@ -359,12 +359,6 @@ fn icon_style(scale: u32) -> TextStyle {
     }
 }
 
-/// The old and new glyph opacities for a cross-fade at `k` (0.0 to 1.0).
-fn glyph_cross_fade_alphas(k: f32) -> (f32, f32) {
-    let k = k.clamp(0.0, 1.0);
-    (1.0 - k, k)
-}
-
 /// Paints an icon or labelled button `c` of `bar` (subtle: no fill at rest), with the
 /// focus ring when `look` gives it the focus; an entry in `glyph_fades` matching `c.id`
 /// cross-fades the old glyph into the current one.
@@ -386,12 +380,9 @@ pub(crate) fn paint_subtle_button(
     if label.is_empty() {
         let style = icon_style(scale);
         if let Some(&(_, old, k)) = glyph_fades.iter().find(|g| g.0 == c.id && g.2 < 1.0) {
-            let (out_a, in_a) = glyph_cross_fade_alphas(k);
-            if out_a > 0.0 {
-                glyph(p, old, r, &style, fade(ink, out_a));
-            }
-            if in_a > 0.0 {
-                glyph(p, c.icon, r, &style, fade(ink, in_a));
+            glyph(p, old, r, &style, fade(ink, 1.0 - k));
+            if k > 0.0 {
+                glyph(p, c.icon, r, &style, fade(ink, k));
             }
         } else {
             glyph(p, c.icon, r, &style, ink);
@@ -420,7 +411,7 @@ pub(crate) fn paint_subtle_button(
         p.text(label, text_r, &style, ink);
     }
     if look.focus == Some(c.id) {
-        focus_ring_around(p, r, radius, scale, look.dark);
+        paint_focus_ring(p, r, radius, scale, look.dark);
     }
 }
 
@@ -441,13 +432,13 @@ pub(crate) fn paint_text_button(
         None,
         accent.then_some(look.accent),
         c.state,
-        look.motion.blend(c.id),
+        look.motion.blend(c.id).map(|b| (b.from, b.t)),
         look.dark,
         scale,
     );
     if look.focus == Some(c.id) {
         let radius = px_f(BUTTON_RADIUS_DIP, scale);
-        focus_ring_around(p, r, radius, scale, look.dark);
+        paint_focus_ring(p, r, radius, scale, look.dark);
     }
 }
 
@@ -969,14 +960,5 @@ mod tests {
             "trimming"
         );
         assert_eq!(trimming.controls[2].state, ControlState::Disabled);
-    }
-
-    #[test]
-    fn glyph_cross_fade_amounts() {
-        assert_eq!(glyph_cross_fade_alphas(0.0), (1.0, 0.0));
-        assert_eq!(glyph_cross_fade_alphas(0.25), (0.75, 0.25));
-        assert_eq!(glyph_cross_fade_alphas(1.0), (0.0, 1.0));
-        assert_eq!(glyph_cross_fade_alphas(-0.5), (1.0, 0.0));
-        assert_eq!(glyph_cross_fade_alphas(1.5), (0.0, 1.0));
     }
 }

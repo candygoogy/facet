@@ -110,7 +110,7 @@ use crate::overlay_window::{
     paints_first,
 };
 use crate::pin::{PinEvent, PinId, PinManager, PinOptions, PinRequest};
-use crate::prefix_warm::{self, PrefixWarm};
+use crate::prefix_warm::PrefixWarm;
 use crate::preview_window::Preview;
 use crate::record_flow::{
     ALREADY_RUNNING, Ending, RECORDING_OFF, RecordOptions, RecordRefusal, RecordSelection,
@@ -1526,7 +1526,7 @@ fn place_png(
     let file = snip_output::write_unique_tracked(folder, &name, &bytes)
         .map_err(|_| png_failure("cannot write PNG copy"))?;
     drop(bytes);
-    let result = place(std::slice::from_ref(file.path_buf()), ticket);
+    let result = place(std::slice::from_ref(file.path()), ticket);
     // Unknown means the owner may already have published this path. Leave it
     // to the usual sweep, which protects files the clipboard still references.
     if !matches!(result, Ok(()) | Err(snip_output::ClipError::Unknown)) {
@@ -2166,12 +2166,6 @@ struct UnsavedRound {
     save_deadline: Option<Instant>,
 }
 
-/// Whether Core quits (`snip quit`) once each modified editor was asked and `unsaved` of
-/// them are still modified (the user cancelled one).
-fn may_quit(unsaved: usize) -> bool {
-    unsaved == 0
-}
-
 /// The bounds of `region`, physical pixels on the virtual desktop.
 fn region_bounds(region: &Region) -> Rect {
     match region {
@@ -2237,13 +2231,6 @@ fn zone_game_window(check: Option<&FullScreenCheck>, activation: Activation) -> 
     check
         .filter(|c| activation == Activation::Unfocused && c.is_full_screen_game())
         .and_then(|c| c.foreground)
-}
-
-/// Whether holding the screenshot prefix (`Win+Shift`) may open Desktop Duplication ahead
-/// of `S`: only when no full-screen app or game is in front, so holding `Win+Shift` in a
-/// game never disturbs Independent Flip or causes a frame hitch.
-fn should_warm_duplication(full_screen_app: bool) -> bool {
-    !full_screen_app
 }
 
 /// Interactivity and the full-screen verdict at the start of the shortcut.
@@ -3826,7 +3813,7 @@ impl App {
 
     /// Starts a capture for `t`. Ignored while the overlay is open, while a delayed capture
     /// waits, and while Core is paused. `Trigger::Record` is ignored with recording off
-    /// ([`Settings::recording_offered`]), unless it stops the recording under way.
+    /// (`recording.enabled`), unless it stops the recording under way.
     pub fn on_trigger(&mut self, t: Trigger) {
         self.on_trigger_from(t, None);
     }
@@ -3844,7 +3831,7 @@ impl App {
                 info!("record key: stop");
                 self.recorder.send(snip_ipc::VideoRequest::Stop);
             }
-            Trigger::Record if self.paused || !self.settings.recording_offered() => {
+            Trigger::Record if self.paused || !self.settings.recording.enabled => {
                 self.ignored_trigger(t, if self.paused { "paused" } else { "disabled" });
                 self.drop_warm(DropReason::Unused);
             }
@@ -3920,9 +3907,9 @@ impl App {
         if full_screen_app {
             debug!("warm duplication skipped: full-screen app in front");
         }
-        let allowed = ready && should_warm_duplication(full_screen_app);
-        // Holding Win+Shift over a game must submit no GPU work.
-        let paint = ready && !full_screen_app && self.prefix_warm.on_prefix(Instant::now());
+        // Holding Win+Shift over a game must not disturb Independent Flip or submit GPU work.
+        let allowed = ready && !full_screen_app;
+        let paint = allowed && self.prefix_warm.on_prefix(Instant::now());
         let overlay = &mut self.overlay;
         let mut make_sessions = || {
             if !allowed {
@@ -4066,10 +4053,10 @@ impl App {
             _ => None,
         };
         let hdr_ms = ms_since(hdr);
-        let done = overlay.warm_up();
+        let queries_ms = overlay.warm_up();
         info!(
             why,
-            queries_ms = check_ms + done.queries_ms,
+            queries_ms = check_ms + queries_ms,
             duplication_ms,
             sessions,
             hdr_converter,
@@ -4444,7 +4431,7 @@ impl App {
             ClipKind::TextExtractor => self.on_trigger(Trigger::TextExtractor),
             // Win+Shift+R is not Facet's then, but the link is: it says why
             // nothing happens, as a Record request does.
-            ClipKind::Recording if !self.settings.recording_offered() => {
+            ClipKind::Recording if !self.settings.recording.enabled => {
                 info!("link: recording is off");
                 self.drop_warm(DropReason::Unused);
                 let area = self.toast_area();
@@ -5873,7 +5860,7 @@ impl App {
         if !round.quit && self.waiting.recovery.pending.is_empty() {
             return;
         }
-        if !may_quit(unsaved) {
+        if unsaved != 0 {
             info!(unsaved, "quit: cancelled, edits are unsaved");
             return;
         }
@@ -6068,7 +6055,7 @@ impl App {
             Event::Tray(command) => self.on_tray(command),
             Event::TrayMenu(command) => {
                 let can_record =
-                    self.settings.recording_offered() && !self.recording() && !self.busy();
+                    self.settings.recording.enabled && !self.recording() && !self.busy();
                 if menu_capture(command, can_record) {
                     self.clear_for_menu_capture();
                 }
@@ -6242,14 +6229,6 @@ impl App {
         self.sync_key_routing();
     }
 
-    /// Starts recording what the overlay chose ([`crate::start_recording`]).
-    pub(crate) fn start_recording(
-        &mut self,
-        selection: RecordSelection,
-    ) -> Result<(), RecordRefusal> {
-        self.start_recording_with(selection, RecordOptions::default())
-    }
-
     /// Starts recording `selection` with per-start [`RecordOptions`].
     pub(crate) fn start_recording_with(
         &mut self,
@@ -6294,7 +6273,7 @@ impl App {
     /// Record side. Refused with recording off, and while a recording runs (with the top
     /// toast).
     pub(crate) fn record_request(&mut self, mode: Option<ModeName>) -> Result<(), &'static str> {
-        if !self.settings.recording_offered() {
+        if !self.settings.recording.enabled {
             return Err(RECORDING_OFF);
         }
         if self.recorder.active() {
@@ -6437,7 +6416,7 @@ impl App {
         let (open, record_ready) = self.overlay.as_ref().map_or((false, false), |o| {
             (o.is_open(), o.on_record_side() || o.can_record_selection())
         });
-        let offered = self.settings.recording_offered();
+        let offered = self.settings.recording.enabled;
         self.recorder.sync_ahead(open, record_ready, offered);
         if open && record_ready && offered {
             let settled = self
@@ -6987,7 +6966,7 @@ impl App {
             start,
             check.as_ref(),
             self.recorder.active(),
-            self.settings.recording_offered(),
+            self.settings.recording.enabled,
             self.settings.recording.game_mode,
         ) {
             let monitors = snip_win::monitors()
@@ -7053,12 +7032,12 @@ impl App {
             defer_clean: should_defer_clean(check.as_ref()),
             pointer: screenshot_pointer(start, &self.settings.screenshots),
         };
-        // Without the prefix's sessions, after a quiet spell: the sessions are made now,
-        // after everything that changes the screen went (the last overlay, the toast, the
-        // menus), and the first frame is painted ahead while they wait for the compositor's
-        // first frame; the freeze then takes it from them ([`prefix_warm::cold_open_overlaps`]).
-        let overlap = prefix_warm::cold_open_overlaps(warm.is_some(), check.is_some())
-            && self.prefix_warm.on_prefix(Instant::now());
+        // Once the overlay, toast and menus close, paint while new duplication sessions wait
+        // for the compositor's first frame (about 5.5 ms). Over a game, wait for the
+        // final key, when duplication would open anyway. On 2026-12-11 this cut median
+        // shown_ms from 8.28/8.73 ms to 7.39/7.79 ms after 20 s idle.
+        let overlap =
+            warm.is_none() && check.is_some() && self.prefix_warm.on_prefix(Instant::now());
         let (mode, quick_markup) =
             capture_choices(start, self.remembered, &self.settings.screenshots);
         let mut cold_warm_ms = None;
@@ -7362,7 +7341,7 @@ impl App {
             );
         }
         for (index, note) in notes.iter().enumerate() {
-            log_freeze_timing(index, note.timing());
+            log_freeze_timing(index, note.timing);
         }
         // After the open and its log: the chromes the overlay holds fade out over it.
         if self.pins.is_covered() {
@@ -7778,7 +7757,7 @@ impl App {
         if frozen.clean_pending() {
             let settled = frozen.settle_for_output(region_bounds(&region));
             for (index, note) in frozen.notes().iter().enumerate() {
-                let clean = note.clean();
+                let clean = note.clean;
                 if settled.contains(&note.monitor) {
                     info!(
                         monitor = index,
@@ -9208,7 +9187,7 @@ impl App {
                 .clone()
                 .map(|path| (path, ImageFormat::Png));
         }
-        snip_output::save_as_dialog(0, suggested)
+        snip_output::save_as_dialog_in(0, suggested, None)
     }
 
     // ---------- Pins ----------
@@ -9258,7 +9237,7 @@ impl App {
     }
 
     /// "Pin from clipboard" (Home's New options, the tray menu, its key): the picture on the
-    /// clipboard, read and decoded off this thread ([`snip_output::paste_image`]), then
+    /// clipboard, read and decoded off this thread ([`snip_output::clipboard::paste_result`]), then
     /// pinned ([`App::on_clipboard_picture`]). False, and nothing done, while Pin to screen
     /// is off.
     pub(crate) fn pin_clipboard(&mut self) -> bool {
@@ -9851,7 +9830,7 @@ impl App {
             extension(self.settings.screenshots.format),
         );
         let owner = self.pins.hwnd(id).unwrap_or(0);
-        let Some((path, format)) = snip_output::save_as_dialog(owner, &suggested) else {
+        let Some((path, format)) = snip_output::save_as_dialog_in(owner, &suggested, None) else {
             return;
         };
         self.save_pin_to(id, png, path, format, area);
@@ -11044,7 +11023,7 @@ impl App {
         let (hooked, registered) = key_bindings(
             &self.settings.shortcuts,
             self.settings.text.enabled,
-            self.settings.recording_offered(),
+            self.settings.recording.enabled,
             self.settings.screenshots.pins,
         );
         if hooked != self.keys.hooked {
@@ -11141,11 +11120,11 @@ fn changed_choices(s: &Screenshots, mode: ModeName, quick_markup: bool) -> (bool
 }
 
 /// The capture bar's Snip and Record switch for the capture `start` opens: offered while
-/// recording is on ([`Settings::recording_offered`], read at each capture, so a change made
+/// recording is on (`recording.enabled`, read at each capture, so a change made
 /// while Core runs shows at the next one), on its Record side for a Record trigger.
 fn offer_video(overlay: &mut Overlay, settings: &Settings, start: Start) {
     overlay.set_video(
-        settings.recording_offered(),
+        settings.recording.enabled,
         matches!(start, Start::Record(_)),
     );
     overlay.set_record_countdown(settings.recording.countdown);
@@ -11269,7 +11248,7 @@ type Bindings = Vec<(Shortcut, Trigger)>;
 /// (`pins`, `[screenshots] pins`).
 ///
 /// The recording keys (Win+Shift+R with its takeover switch, and the extra recording key)
-/// are bound only while recording is on (`record`, [`Settings::recording_offered`]):
+/// are bound only while recording is on (`record`, `recording.enabled`):
 /// otherwise Windows keeps Win+Shift+R, and no failed shortcut names the hidden recording
 /// rows. A change made during a recording waits for its end, as every setting does, so the
 /// key that stops it stays bound until then.
@@ -11377,17 +11356,17 @@ fn log_freeze_notes(frozen: &Frozen) {
     let ms = |d: Option<Duration>| d.map(snip_capture::ms);
     for (index, note) in frozen.notes().iter().enumerate() {
         let pointer = note.duplication_pointer;
-        let t = note.timing();
+        let t = note.timing;
         info!(
             monitor = index,
             method = ?note.method,
             dda_pointer_updated = pointer.map(|p| p.updated),
             dda_pointer_separate = pointer.map(|p| p.separate),
             pointer_drawn_here = pointer.map(|p| p.drawn_here),
-            pointer_in_picture = note.pointer_in_picture(),
-            pointer_avoided = note.pointer_avoided(),
-            clean_ms = note.clean().ms(),
-            replaced = note.clean().ms().is_some(),
+            pointer_in_picture = note.pointer_in_picture,
+            pointer_avoided = note.pointer_avoided,
+            clean_ms = note.clean.ms(),
+            replaced = note.clean.ms().is_some(),
             warm = t.warm,
             warm_failed = t.warm_failed,
             session_ms = ms(t.session),
@@ -14381,10 +14360,6 @@ mod tests {
         );
     }
 
-    fn prt_scn(text: &str) -> Shortcut {
-        text.parse().unwrap()
-    }
-
     #[test]
     fn prt_scn_takes_the_whole_screen_at_once() {
         let layout = two_monitors();
@@ -14746,12 +14721,6 @@ mod tests {
     }
 
     #[test]
-    fn warm_duplication_is_skipped_over_full_screen_app() {
-        assert!(!should_warm_duplication(true));
-        assert!(should_warm_duplication(false));
-    }
-
-    #[test]
     fn the_prefix_prepares_the_current_capture_choices_after_an_unrelated_session() {
         // Recording, standalone extraction and colour picking report no capture choices.
         let mut saved = Screenshots {
@@ -15018,7 +14987,7 @@ mod tests {
     fn plain_prt_scn_opens_the_overlay_by_default_and_full_screen_behind_its_switch() {
         let (hooked, registered) =
             key_bindings(&snip_settings::Shortcuts::default(), true, false, true);
-        assert!(hooked.contains(&(prt_scn("PrtScn"), Trigger::Screenshot)));
+        assert!(hooked.contains(&("PrtScn".parse().unwrap(), Trigger::Screenshot)));
         assert!(hooked.contains(&("Win+Shift+S".parse().unwrap(), Trigger::Screenshot)));
         assert!(hooked.iter().all(|(_, t)| *t != Trigger::FullScreenNow));
         // Plain PrtScn goes to the hook, never to a registered hotkey.
@@ -15032,7 +15001,7 @@ mod tests {
             ..snip_settings::Shortcuts::default()
         };
         let (hooked, _) = key_bindings(&s, true, false, true);
-        assert!(hooked.contains(&(prt_scn("PrtScn"), Trigger::FullScreenNow)));
+        assert!(hooked.contains(&("PrtScn".parse().unwrap(), Trigger::FullScreenNow)));
         assert_eq!(
             hooked
                 .iter()
@@ -15085,11 +15054,11 @@ mod tests {
         };
         let (hooked, registered) = key_bindings(&s, true, false, true);
         assert!(
-            !hooked.iter().any(|(k, _)| *k == prt_scn("PrtScn")),
+            !hooked.iter().any(|(k, _)| *k == "PrtScn".parse().unwrap()),
             "plain PrtScn left to Windows"
         );
         assert!(
-            hooked.contains(&(prt_scn("Alt+PrtScn"), Trigger::WindowNow)),
+            hooked.contains(&("Alt+PrtScn".parse().unwrap(), Trigger::WindowNow)),
             "Alt+PrtScn stays on by default independently of plain PrtScn"
         );
         assert!(
@@ -15116,7 +15085,7 @@ mod tests {
             ..snip_settings::Shortcuts::default()
         };
         let (hooked, _) = key_bindings(&window_off, true, false, true);
-        assert!(hooked.contains(&(prt_scn("PrtScn"), Trigger::Screenshot)));
+        assert!(hooked.contains(&("PrtScn".parse().unwrap(), Trigger::Screenshot)));
         assert!(hooked.iter().all(|(_, t)| *t != Trigger::WindowNow));
     }
 
@@ -15552,12 +15521,12 @@ mod tests {
     #[test]
     fn an_extra_key_on_prt_scn_goes_to_the_hook_too() {
         let s = snip_settings::Shortcuts {
-            extra_screenshot: Some(prt_scn("Ctrl+PrtScn")),
+            extra_screenshot: Some("Ctrl+PrtScn".parse().unwrap()),
             extra_record: Some("Ctrl+Alt+F10".parse().unwrap()),
             ..snip_settings::Shortcuts::default()
         };
         let (hooked, _) = key_bindings(&s, true, false, true);
-        assert!(hooked.contains(&(prt_scn("Ctrl+PrtScn"), Trigger::Screenshot)));
+        assert!(hooked.contains(&("Ctrl+PrtScn".parse().unwrap(), Trigger::Screenshot)));
         let extra_screenshot = snip_settings::Shortcuts {
             extra_screenshot: Some("Ctrl+Alt+F9".parse().unwrap()),
             ..snip_settings::Shortcuts::default()

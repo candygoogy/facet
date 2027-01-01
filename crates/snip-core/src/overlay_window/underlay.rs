@@ -57,28 +57,25 @@ impl OverlayUnderlay {
 impl Window {
     /// Starts the compositor exit fade on the underlay layer when shown, matching `marks` and
     /// `SelectionLine`.
-    pub(super) fn underlay_exit(&mut self, curve: &CubicCurve) -> Result<bool, WinError> {
+    pub(super) fn underlay_exit(&mut self, curve: &CubicCurve) -> Result<(), WinError> {
         if self.stack.underlay_set() == MarksSet::Held(0.0) && self.stack.underlay_clip().is_none()
         {
-            return Ok(false);
+            return Ok(());
         }
-        self.stack.fade_underlay(curve)?;
-        Ok(true)
+        self.stack.fade_underlay(curve)
     }
 
     /// The overlay hid: hides the underlay layer and trims its realized tiles and scratch
     /// memory.
-    pub(super) fn underlay_hidden(&mut self) -> Result<bool, WinError> {
+    pub(super) fn underlay_hidden(&mut self) -> Result<(), WinError> {
         if let Some(l) = &mut self.underlay.layer {
-            l.hide(&self.stack)
+            l.hide(&self.stack)?;
         } else if self.stack.underlay_set() != MarksSet::Held(0.0)
             || self.stack.underlay_clip().is_some()
         {
             self.stack.hide_underlay()?;
-            Ok(true)
-        } else {
-            Ok(false)
         }
+        Ok(())
     }
 
     /// Releases the underlay layer's virtual surface, Direct2D target/context, and visual

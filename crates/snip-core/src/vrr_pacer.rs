@@ -558,13 +558,6 @@ enum SampleVerdict {
     Unavailable,
 }
 
-/// Snapshot captured once when an active VRR interaction settles, used on the next interaction
-/// after [`VRR_IDLE_RECHECK`] to tell whether the display returned to fixed rate while idle.
-#[derive(Debug, Clone, Copy)]
-struct IdleSnap {
-    comp: DetailedCounts,
-}
-
 /// Per-window VRR detector and input-after-gap immediate-present gate.
 pub(crate) struct VrrPacer {
     /// Cached monitor handle (`HMONITOR` as raw integer) for cheap monitor-change checks.
@@ -605,7 +598,7 @@ pub(crate) struct VrrPacer {
     /// animations stay paced by `frame_waitable` (`SyncInterval = 1`).
     vrr_active: bool,
     /// Snapshot captured when the last VRR burst settled (for idle return-to-fixed checks).
-    idle_snap: Option<IdleSnap>,
+    idle_snap: Option<DetailedCounts>,
     /// Last time an active VRR drag re-checked compositor refresh statistics.
     active_recheck_at: Option<Instant>,
     /// Prior compositor snapshot for periodic mid-drag return-to-fixed checks.
@@ -1191,7 +1184,7 @@ impl VrrPacer {
         if now_comp.vblank_duration > 0
             && (now_comp.vblank_duration as f64) > nominal_ticks * VRR_PERIOD_FACTOR
         {
-            self.idle_snap = Some(IdleSnap { comp: now_comp });
+            self.idle_snap = Some(now_comp);
             self.active_recheck_at = Some(now);
             self.active_snap = Some(now_comp);
             self.active_swap_snap = None;
@@ -1200,12 +1193,12 @@ impl VrrPacer {
         }
         if let Some(prev) = self.idle_snap
             && let Some(measured) =
-                measured_ticks_from_comp(prev.comp, now_comp, MIN_IDLE_REFRESHES, u32::MAX / 2)
+                measured_ticks_from_comp(prev, now_comp, MIN_IDLE_REFRESHES, u32::MAX / 2)
         {
             if measured <= nominal_ticks * FIXED_PERIOD_FACTOR {
                 self.clear_vrr();
             } else {
-                self.idle_snap = Some(IdleSnap { comp: now_comp });
+                self.idle_snap = Some(now_comp);
                 self.active_recheck_at = Some(now);
                 self.active_snap = Some(now_comp);
                 self.active_swap_snap = None;
@@ -1321,7 +1314,7 @@ impl VrrPacer {
         if self.vrr_active
             && let Some(comp) = comp
         {
-            self.idle_snap = Some(IdleSnap { comp });
+            self.idle_snap = Some(comp);
         }
     }
 

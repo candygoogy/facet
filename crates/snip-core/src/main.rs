@@ -38,13 +38,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use snip_core::logging::CrashLog;
 use snip_core::{
     App, Command, Options, Switch, USAGE, UiWindow, cleanup, cli_error_message, core_pipe_name,
     keep_ipc, logging, parse_command, ran_before, request_for, start_ui, system_store,
     test_registry, video_helper_path, warm_capture_sound, window_may_carry,
 };
 use snip_ipc::{IpcError, Reply, Request, data_dir_instance};
+use snip_win::CrashLog;
 use snip_win::legacy::{self, FolderMove};
 use snip_win::screenclip::{self, AlwaysStatus};
 use snip_win::{
@@ -254,7 +254,7 @@ fn main() -> ExitCode {
     //    without a settings file from a fresh one.
     let ran_before = ran_before(&data_dir);
     let logs_dir = data_dir.join("logs");
-    let _log = logging::init(&logs_dir);
+    let _log = snip_win::run_log::init(&logs_dir, snip_win::run_log::Role::Core);
     logging::log_panics(&logs_dir);
     log_moves(&moves);
     // 3. `App::start_with` opens the journal and takes snip's entries over

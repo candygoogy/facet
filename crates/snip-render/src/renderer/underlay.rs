@@ -12,7 +12,7 @@ use windows::Win32::Graphics::DirectComposition::IDCompositionVisual;
 
 use super::{Image, Layers, MarksSet, Renderer, Target, Targets};
 use crate::overlay::{
-    OverlayView, UnderlayFootprint, UnderlayPrep, drawing_content_bounds, paint_underlay_part,
+    OverlayView, UnderlayFootprint, UnderlayPrep, drawing_content_bounds, paint_underlay_in,
     underlay_footprint, underlay_surface_parts,
 };
 
@@ -154,7 +154,7 @@ impl UnderlayLayer {
                     }
                     let mut p = target.begin_area(local)?;
                     p.translate(-origin.left as f32, -origin.top as f32, |p| {
-                        paint_underlay_part(p, frozen_part, view, *part, &prep);
+                        paint_underlay_in(p, frozen_part, view, Some(*part), &prep);
                     });
                     p.finish()?;
                     painted_px += u64::from(local.width()) * u64::from(local.height());

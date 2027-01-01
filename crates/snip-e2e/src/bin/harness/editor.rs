@@ -358,13 +358,7 @@ impl CopyKind {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Case {
-    TallCopyDuringSave,
-    HeldClipboardTextColourCaption,
-    UndoRedoClose,
-    ReservedDeviceOpen,
-}
+type Case = fn(&Ctx, u32) -> Result<(), String>;
 
 pub(super) fn run(ctx: &Ctx, pid: u32, report: &mut impl FnMut(String, Result<(), String>)) {
     let mut pattern = match ctx.start_pattern(&[]) {
@@ -375,25 +369,30 @@ pub(super) fn run(ctx: &Ctx, pid: u32, report: &mut impl FnMut(String, Result<()
         }
     };
 
-    for (case, name) in [
+    let cases: [(&str, Case, bool); 4] = [
         (
-            Case::TallCopyDuringSave,
             "tall save: Copy, Copy as PNG file and menu Copy while saving (guards 536e2011, 3bf1abc6)",
+            case_tall_copy_during_save,
+            true,
         ),
         (
-            Case::HeldClipboardTextColourCaption,
             "words, colour and caption copied while clipboard held; failed cut intact (guards 88664ab8, 76d933e6)",
+            case_held_clipboard_text_colour_caption,
+            false,
         ),
         (
-            Case::UndoRedoClose,
             "undo, redo and closing right after (guards 536e2011, eddb024c)",
+            case_undo_redo_close,
+            true,
         ),
         (
-            Case::ReservedDeviceOpen,
             "reserved Windows device stems refused on open (guards 175bcd94)",
+            case_reserved_device_open,
+            true,
         ),
-    ] {
-        if case == Case::HeldClipboardTextColourCaption {
+    ];
+    for (name, case, needs_pattern) in cases {
+        if !needs_pattern {
             pattern = None;
         } else if pattern.is_none() {
             match ctx.start_pattern(&[]) {
@@ -404,14 +403,7 @@ pub(super) fn run(ctx: &Ctx, pid: u32, report: &mut impl FnMut(String, Result<()
                 }
             }
         }
-        let result = match case {
-            Case::TallCopyDuringSave => case_tall_copy_during_save(ctx, pid),
-            Case::HeldClipboardTextColourCaption => {
-                case_held_clipboard_text_colour_caption(ctx, pid)
-            }
-            Case::UndoRedoClose => case_undo_redo_close(ctx, pid),
-            Case::ReservedDeviceOpen => case_reserved_device_open(ctx, pid),
-        };
+        let result = case(ctx, pid);
         if result.is_err() {
             close_all_snip_windows(pid);
             drop_saved_files(ctx);

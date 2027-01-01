@@ -1292,8 +1292,8 @@ impl State {
                 dim,
                 dark: s.dark,
             };
-            let done = w.put_line(&self.renderer, want, look)?;
-            if done.changed {
+            let line_changed = w.put_line(&self.renderer, want, look)?;
+            if line_changed {
                 commit = true;
                 // The line changed on screen, though the marks may not.
                 highlight_painted = true;
@@ -1330,7 +1330,7 @@ impl State {
             // A highlight crossing whose marks frame key stayed identical (e.g. `bars_light`
             // held acrylic steady while the zone line started flying) bypassed the marks
             // swap chain completely: clear any armed latch/deferral and record its timing.
-            if !highlight_recorded && changes_highlight && (done.changed || bands_due) {
+            if !highlight_recorded && changes_highlight && (line_changed || bands_due) {
                 let deferred = w.deferred.take();
                 let prev_latch = w.latch.take();
                 latch_cleared |= prev_latch.is_some();
@@ -2447,7 +2447,7 @@ mod key_tests {
                 panic!("a patch keeps the first picture's texture")
             });
             assert_eq!(settled, [id]);
-            let part = clean_area(true, true, frozen.notes()[0].clean_fit());
+            let part = clean_area(true, true, frozen.notes()[0].clean_fit);
             assert_eq!(part, Some(area));
             assert_eq!(paint_bottom(target, &view, bounds, part).unwrap(), part);
             assert_eq!(target.read_back().unwrap(), *scene);

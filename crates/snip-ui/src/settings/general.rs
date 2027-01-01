@@ -3,6 +3,7 @@
 //! live under `[screenshots]` in the settings file, but a saved recording's notice follows
 //! them too.
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Entity, InteractiveElement as _, IntoElement as _, ParentElement as _,
     SharedString, Styled as _, div,
@@ -64,64 +65,40 @@ const NOTIFICATIONS: [(Notification, &str); 2] = [
     (Notification::Card, "Card in the corner"),
 ];
 
-/// Facet's status for the General summary card.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum GeneralState {
-    /// Core answered and shortcuts are active.
-    Running,
-    /// Core answered and shortcuts are paused.
-    Paused,
-    /// Core is unreachable.
-    Down,
-    /// Waiting for Core's first answer.
-    Connecting,
-}
-
 /// Title, subtitle, visual state and test-selector tag for General's summary card.
 fn summary_status(
     core_down: bool,
     answered: bool,
     paused: Option<bool>,
-) -> (&'static str, &'static str, GeneralState, &'static str) {
+) -> (&'static str, &'static str, Option<HeroState>, &'static str) {
     if core_down {
         (
             NOT_RUNNING_TITLE,
             NOT_RUNNING_LINE,
-            GeneralState::Down,
+            Some(HeroState::Attention),
             "down",
         )
     } else if !answered {
         (
             "Connecting\u{2026}",
             "Checking Facet\u{2019}s status",
-            GeneralState::Connecting,
+            None,
             "connecting",
         )
     } else if paused == Some(true) {
         (
             "Shortcuts are paused",
             "Shortcuts stay off until you resume them",
-            GeneralState::Paused,
+            Some(HeroState::Paused),
             "paused",
         )
     } else {
         (
             "Facet is running",
             "Shortcuts are on",
-            GeneralState::Running,
+            Some(HeroState::Active),
             "running",
         )
-    }
-}
-
-/// How General's summary card looks in `state`; `None` while connecting, which keeps the
-/// state last known.
-pub(super) fn hero_state(state: GeneralState) -> Option<HeroState> {
-    match state {
-        GeneralState::Running => Some(HeroState::Active),
-        GeneralState::Paused => Some(HeroState::Paused),
-        GeneralState::Down => Some(HeroState::Attention),
-        GeneralState::Connecting => None,
     }
 }
 
@@ -150,7 +127,7 @@ fn summary(model: &Entity<Model>, m: &Model) -> AnyElement {
     // While Facet isn't running, Try again takes Pause's place (each unfolds where the
     // other folds away) and starts it; while it starts, its words swap to "Starting…" and
     // it greys.
-    let down = state == GeneralState::Down;
+    let down = m.core_down;
     // Until Core has answered once, what it says lands at once, as a first frame does.
     let first_answer = !m.answered;
     let start_model = model.clone();
@@ -165,7 +142,7 @@ fn summary(model: &Entity<Model>, m: &Model) -> AnyElement {
 
     SummaryCard::new("general.summary", title)
         .tile(glyph::SETTINGS)
-        .state(hero_state(state))
+        .state(state)
         .setting_selector("general.summary")
         .description(status)
         .line_text(subtitle)
@@ -390,17 +367,18 @@ fn notifications(model: &Entity<Model>, cx: &App) -> AnyElement {
                 .dependent()
                 .disabled(!previews)
                 .description(style_line)
-                .child(select_control(
-                    model,
-                    "screenshots.notification",
-                    "Preview style",
-                    &NOTIFICATIONS,
-                    sh.notification,
-                    |s, v| s.screenshots.notification = v,
-                    None,
-                    None,
-                    !previews,
-                )),
+                .child(
+                    select_control(
+                        model,
+                        "screenshots.notification",
+                        "Preview style",
+                        &NOTIFICATIONS,
+                        sh.notification,
+                        |s, v| s.screenshots.notification = v,
+                        None,
+                    )
+                    .disabled(!previews),
+                ),
             previews,
         )
         .row_if(
@@ -446,9 +424,9 @@ fn notifications(model: &Entity<Model>, cx: &App) -> AnyElement {
                         sh.preview_seconds,
                         |s, v| s.screenshots.preview_seconds = v,
                         None,
-                        odd_seconds,
-                        !(previews && card_style),
                     )
+                    .when_some(odd_seconds, |this, p| this.placeholder(p))
+                    .disabled(!(previews && card_style))
                     .tnum(),
                 ),
             previews && card_style,
@@ -459,7 +437,7 @@ fn notifications(model: &Entity<Model>, cx: &App) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::NOT_RUNNING_LINE;
-    use super::{GeneralState, summary_status};
+    use super::{HeroState, summary_status};
     use crate::home::NOT_RUNNING_TITLE;
 
     #[test]
@@ -469,7 +447,7 @@ mod tests {
             (
                 "Connecting\u{2026}",
                 "Checking Facet\u{2019}s status",
-                GeneralState::Connecting,
+                None,
                 "connecting"
             )
         );
@@ -478,7 +456,7 @@ mod tests {
             (
                 "Facet is running",
                 "Shortcuts are on",
-                GeneralState::Running,
+                Some(HeroState::Active),
                 "running"
             )
         );
@@ -487,7 +465,7 @@ mod tests {
             (
                 "Shortcuts are paused",
                 "Shortcuts stay off until you resume them",
-                GeneralState::Paused,
+                Some(HeroState::Paused),
                 "paused"
             )
         );
@@ -496,7 +474,7 @@ mod tests {
             (
                 NOT_RUNNING_TITLE,
                 NOT_RUNNING_LINE,
-                GeneralState::Down,
+                Some(HeroState::Attention),
                 "down"
             )
         );

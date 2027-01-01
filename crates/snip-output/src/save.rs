@@ -73,23 +73,7 @@ pub enum SaveOutcome {
     },
 }
 
-/// Saves `b` as `folder\name` in `format`, creating `folder` if it is missing.
-///
-/// `name` is the whole file name with its extension, picked with
-/// [`unique_path`](crate::unique_path). An existing file is never replaced: should one
-/// appear under the name meanwhile (another program saving in the same second, a sync
-/// client, another PC on a shared folder), the next free number is taken, and
-/// [`SaveOutcome::Saved`] gives the name used. Save as, which asked the user, replaces with
-/// [`save_encoded_replacing`]. The file is written under a temporary name in the same
-/// folder and moved to its name once complete, so a half-written picture never carries the
-/// real name. Every failure (folder not creatable or not writable, disk full, encoding)
-/// gives [`SaveOutcome::NeedsOtherFolder`] with its kind ([`SaveFailure::of`] for a file
-/// error, `Other` for encoding), and no temporary file is left behind.
-pub fn auto_save(b: &Bitmap, folder: &Path, name: &str, format: ImageFormat) -> SaveOutcome {
-    save_encoded(&encode_for_file(b, format), folder, name, format)
-}
-
-/// The bytes [`auto_save`] writes for `b` in `format`: [`encode_png`], or JPEG at the
+/// The bytes to save for `b` in `format`: [`encode_png`], or JPEG at the
 /// saved files' quality. Empty if `b` cannot be encoded.
 pub fn encode_for_file(b: &Bitmap, format: ImageFormat) -> Vec<u8> {
     match format {
@@ -98,24 +82,24 @@ pub fn encode_for_file(b: &Bitmap, format: ImageFormat) -> Vec<u8> {
     }
 }
 
-/// [`auto_save`] of a picture already encoded by [`encode_for_file`] as `format`, so the
-/// same bytes can serve elsewhere (a pin's PNG) without a second encode.
-/// Never replaces a file ([`auto_save`]).
+/// Saves the bytes from [`encode_for_file`] as `folder\name`, creating `folder` if missing.
+/// A pin can reuse its PNG without encoding it twice.
+///
+/// `name` is the whole file name with its extension, picked with
+/// [`unique_path`](crate::unique_path). An existing file is never replaced: should one
+/// appear under the name meanwhile (another program saving in the same second, a sync
+/// client, another PC on a shared folder), the next free number is taken, and
+/// [`SaveOutcome::Saved`] gives the name used. Save as, which asked the user, replaces with
+/// [`Replacement::write`]. The file is written under a temporary name in the same
+/// folder and moved to its name once complete, so a half-written picture never carries the
+/// real name. Every failure (folder not creatable or not writable, disk full, encoding)
+/// gives [`SaveOutcome::NeedsOtherFolder`] with its kind ([`SaveFailure::of`] for a file
+/// error, `Other` for encoding), and no temporary file is left behind.
 pub fn save_encoded(bytes: &[u8], folder: &Path, name: &str, format: ImageFormat) -> SaveOutcome {
     match save(Contents::Bytes(bytes), folder, name, format, None) {
         Ok(path) => SaveOutcome::Saved(path),
         Err(outcome) => outcome,
     }
-}
-
-/// [`save_encoded`] for Save as: the file the user chose is replaced (the dialog asked).
-pub fn save_encoded_replacing(
-    bytes: &[u8],
-    folder: &Path,
-    name: &str,
-    format: ImageFormat,
-) -> SaveOutcome {
-    Replacement::new(folder.join(name)).write(bytes, format)
 }
 
 /// The last successful request per destination. Only overlapping requests
@@ -472,12 +456,7 @@ pub struct UniqueFile {
 
 impl UniqueFile {
     /// The file's path.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// The file's path as a [`PathBuf`], for APIs taking `&[PathBuf]`.
-    pub fn path_buf(&self) -> &PathBuf {
+    pub fn path(&self) -> &PathBuf {
         &self.path
     }
 
@@ -656,12 +635,7 @@ fn create_temporary(folder: &Path, name: &str) -> std::io::Result<(PathBuf, std:
 /// Returns the chosen path and the format its extension names (the chosen file type if the
 /// extension names neither), or `None` if the user cancelled or the dialog could not open.
 /// Call it on a UI thread: COM is set up there as single-threaded if it is not yet.
-pub fn save_as_dialog(owner: isize, suggested: &str) -> Option<(PathBuf, ImageFormat)> {
-    save_as_dialog_in(owner, suggested, None)
-}
-
-/// [`save_as_dialog`] opened in `folder` when there is one (the editor's open file's
-/// folder); otherwise where the dialog opened last.
+/// Opens in `folder` when supplied, otherwise where the dialog opened last.
 pub fn save_as_dialog_in(
     owner: isize,
     suggested: &str,
@@ -770,7 +744,7 @@ const MP4: (&str, &str, &str) = ("MP4 video", "*.mp4", "mp4");
 
 /// The Save as dialog for a video: one file type, "MP4 video" (`*.mp4`), opened in `folder`.
 /// Returns the chosen path, or `None` if the user cancelled or the dialog could not open.
-/// Call it on a UI thread, as [`save_as_dialog`].
+/// Call it on a UI thread, as [`save_as_dialog_in`].
 pub fn save_video_dialog(owner: isize, suggested: &str, folder: &Path) -> Option<PathBuf> {
     save_one_type(owner, suggested, folder, MP4, None)
 }
@@ -875,6 +849,10 @@ mod tests {
     use snip_settings::ImageFormat;
     use std::path::{Path, PathBuf};
 
+    fn auto_save(b: &Bitmap, folder: &Path, name: &str, format: ImageFormat) -> SaveOutcome {
+        save_encoded(&encode_for_file(b, format), folder, name, format)
+    }
+
     /// An empty folder for one test under the workspace's `target\tmp` (never on C:).
     fn fresh_dir(test: &str) -> PathBuf {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -957,7 +935,7 @@ mod tests {
         assert_eq!(std::fs::read(dir.join(name)).unwrap(), theirs);
         assert_eq!(std::fs::read(&numbered).unwrap(), b"ours");
 
-        let replaced = save_encoded_replacing(b"chosen", &dir, name, ImageFormat::Png);
+        let replaced = Replacement::new(dir.join(name)).write(b"chosen", ImageFormat::Png);
         assert_eq!(replaced, SaveOutcome::Saved(dir.join(name)));
         assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"chosen");
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
@@ -1182,7 +1160,7 @@ mod tests {
                 })
                 .collect();
             let outcome = if replace {
-                save_encoded_replacing(b"ours", &dir, name, ImageFormat::Png)
+                Replacement::new(dir.join(name)).write(b"ours", ImageFormat::Png)
             } else {
                 save_encoded(b"ours", &dir, name, ImageFormat::Png)
             };

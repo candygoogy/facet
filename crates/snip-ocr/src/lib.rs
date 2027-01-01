@@ -25,7 +25,7 @@ pub use qr::read_qr;
 pub use recognise::{OcrError, error_message, recognise};
 #[cfg(feature = "test-support")]
 pub use thread::calls;
-pub use thread::{Deliver, Done, Job, prepare, submit, submit_opaque};
+pub use thread::{Deliver, Done, Job, prepare, submit};
 pub use worker::worker_main;
 
 /// A QR code found in a picture.

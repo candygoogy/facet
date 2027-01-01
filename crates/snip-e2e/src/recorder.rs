@@ -96,7 +96,7 @@ pub struct Job {
 }
 
 /// One frame as recorded.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Frame {
     /// Its present time (QueryPerformanceCounter).
     pub qpc: i64,
@@ -387,30 +387,27 @@ impl Dup {
         };
         let began = self.clock.now();
         let result = match (picture, resource) {
-            (Some((qpc, accumulated)), Some(resource)) => self
-                .read(a, &resource)
-                .map(|read| Some((qpc, accumulated, read))),
+            (Some(picture), Some(resource)) => {
+                self.read(a, &resource).map(|frame| Some((picture, frame)))
+            }
             _ => Ok(None),
         };
         self.release();
-        if let Some((qpc, accumulated, read)) = result? {
+        if let Some(((qpc, accumulated), frame)) = result? {
             let busy = self.clock.ms(began, self.clock.now());
             a.rec.frames.push(Frame {
                 qpc,
                 accumulated,
-                hashes: read.hashes,
-                runs: read.runs,
-                beside: read.beside,
-                edges: read.edges,
-                means: read.means,
                 busy_us: (busy * 1000.0) as u32,
+                ..frame
             });
         }
         Ok(())
     }
 
-    /// Hashes the job's strips of the frame and finds the probe's runs.
-    fn read(&self, a: &mut Active, resource: &IDXGIResource) -> Result<Read, String> {
+    /// Hashes the job's strips of the frame and finds the probe's runs. The caller adds the
+    /// frame's times.
+    fn read(&self, a: &mut Active, resource: &IDXGIResource) -> Result<Frame, String> {
         let texture: ID3D11Texture2D = resource.cast().map_err(err("desktop picture"))?;
         if !a.format_checked {
             let mut d = D3D11_TEXTURE2D_DESC::default();
@@ -491,7 +488,6 @@ impl Dup {
                     }
                 }
                 if let Some(p) = &a.job.probe {
-                    let px = || bytes.as_chunks::<4>().0;
                     if p.strip == i {
                         runs = strip_runs(px(), &p.expected, &p.spec);
                     }
@@ -504,21 +500,13 @@ impl Dup {
             }
             self.context.Unmap(&a.staging, 0);
         }
-        Ok(Read {
+        Ok(Frame {
             hashes,
             runs,
             beside,
             edges,
             means,
+            ..Frame::default()
         })
     }
-}
-
-/// What [`Dup::read`] found in one frame.
-struct Read {
-    hashes: Vec<u64>,
-    runs: Vec<(u32, u32)>,
-    beside: Vec<Vec<(u32, u32)>>,
-    edges: Vec<[EdgeRead; 2]>,
-    means: Vec<f64>,
 }

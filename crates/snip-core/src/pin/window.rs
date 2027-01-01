@@ -382,7 +382,7 @@ impl PinBoostGate {
         };
         let nominal_ticks = qpc_freq as f64 * period.as_secs_f64();
         let threshold = nominal_ticks * PIN_VRR_PERIOD_FACTOR;
-        if now_comp.vblank_duration > 0 && (now_comp.vblank_duration as f64) > threshold {
+        if (now_comp.vblank_duration as f64) > threshold {
             self.comp_snap = Some(now_comp);
             self.last_stretched = true;
             return true;
@@ -471,7 +471,7 @@ pub(super) struct ChromeWindow {
     pub(super) layer: PinChrome,
     /// The window over the badge that takes the mouse while the pin lets it through, made
     /// the first time it does ([`sync_badge`]).
-    badge: Cell<Option<HWND>>,
+    pub(super) badge: Cell<Option<HWND>>,
 }
 
 impl Drop for ChromeWindow {
@@ -1407,7 +1407,7 @@ pub(super) fn create_chrome_window() -> Result<HWND, WinError> {
 }
 
 /// Whether `hwnd` is a chrome window ([`create_chrome_window`]).
-pub(super) fn is_chrome_window(hwnd: HWND) -> bool {
+pub(crate) fn is_chrome_window(hwnd: HWND) -> bool {
     let mut buf = [0u16; 32];
     // SAFETY: the stack buffer is valid for its slice length, which the call is given.
     let n = unsafe { GetClassNameW(hwnd, &mut buf) };
@@ -2144,11 +2144,6 @@ pub(super) fn sync_badge(hwnd: HWND, s: &PinState) -> bool {
     moved
 }
 
-/// The window over the badge of the pin whose chrome is `c`, once made ([`sync_badge`]).
-pub(super) fn badge_of(c: &ChromeWindow) -> Option<HWND> {
-    c.badge.get()
-}
-
 /// The window over a click-through pin's badge ([`sync_badge`]), owned by its chrome
 /// `chrome` (so above it), handing its mouse to the pin's window `pin`; hidden.
 fn create_badge_window(chrome: HWND, pin: HWND) -> Result<HWND, WinError> {
@@ -2630,9 +2625,6 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
         // The spare window (no pin, or a closed one) only takes the default handling.
         WM_DPICHANGED | WM_DISPLAYCHANGE if s.closing.get() || id.0 == 0 => None,
         WM_DPICHANGED => {
-            let mut gate = s.boost_gate.get();
-            gate.invalidate_display();
-            s.boost_gate.set(gate);
             let dpi = u32::from((wp.0 & 0xffff) as u16);
             s.note(PinEvent::DpiChanged {
                 id,
@@ -2641,9 +2633,6 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             Some(LRESULT(0))
         }
         WM_DISPLAYCHANGE => {
-            let mut gate = s.boost_gate.get();
-            gate.invalidate_display();
-            s.boost_gate.set(gate);
             keep_on_screen(hwnd, s);
             None
         }

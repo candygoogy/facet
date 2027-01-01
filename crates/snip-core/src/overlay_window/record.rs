@@ -161,9 +161,6 @@ impl State {
         s.markup.close_flyout();
         s.magnetic.end_drag();
         let mode = s.bar.mode;
-        let Some(s) = self.session.as_mut() else {
-            return;
-        };
         if mode != s.selection.mode() {
             let outcome = s.selection.set_mode(mode);
             self.apply(outcome);

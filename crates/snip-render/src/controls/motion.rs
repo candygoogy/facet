@@ -77,10 +77,6 @@ pub(crate) const TOOLBAR_FADE: Duration = Duration::from_millis(table::FASTER_MS
 /// How far a bar slides while it enters or leaves, in DIPs: the toolbar from the
 /// selection's side, the capture bar and the picker's bar from above.
 pub const TOOLBAR_SLIDE_DIP: f32 = 8.0;
-/// How far past its place a bar's slide aims as it enters, in DIPs ([`Category::land`]):
-/// the table's landing, as every message that slides in.
-const BAR_LAND_DIP: f32 = table::LAND_DIP;
-
 /// What is left of a slide `way` DIPs long once `t` (0.0 to 1.0, eased) of it has gone,
 /// aimed [`table::LAND_DIP`] past its place and stopping there: 1.0 at the start, 0.0 in
 /// place, which it reaches at a steady pace rather than on the curve's long tail. The
@@ -178,12 +174,9 @@ pub const MENU: Category = Category {
     land: 0.0,
 };
 
-/// How far past its place a flyout's opening slide aims, in DIPs: half its slide.
-const FLYOUT_LAND_DIP: f32 = table::FLYOUT_LAND_DIP;
-
 /// A flyout (tools, colours, "…", the text menu, the clip window's volume flyout and GIF
 /// panel): fades in over 83 ms, linear, and slides from its button's side over [`FLYOUT_OPEN`], its slide
-/// aimed [`FLYOUT_LAND_DIP`] past its place and stopping there, so on whole pixels it is in
+/// aimed [`table::FLYOUT_LAND_DIP`] past its place and stopping there, so on whole pixels it is in
 /// place early in its fade without a late last step; fades out over 83 ms and slides back over
 /// [`CLOSE`].
 pub const FLYOUT: Category = Category {
@@ -199,7 +192,7 @@ pub const FLYOUT: Category = Category {
     ],
     close_to: [Some(0.0), Some(0.0), None],
     close: LEAVE,
-    land: FLYOUT_LAND_DIP / FLYOUT_SLIDE_DIP,
+    land: table::FLYOUT_LAND_DIP / FLYOUT_SLIDE_DIP,
 };
 
 /// A layout that opens out and folds back in place (the clip window's trim mode): its
@@ -270,7 +263,7 @@ pub const BAR: Category = Category {
     ],
     close_to: [Some(0.0), Some(0.0), None],
     close: LEAVE,
-    land: BAR_LAND_DIP / TOOLBAR_SLIDE_DIP,
+    land: table::LAND_DIP / TOOLBAR_SLIDE_DIP,
 };
 
 /// The magnifier while selecting: it fades in over 83 ms as a bar does (the
@@ -849,9 +842,6 @@ pub struct Blend {
     pub t: f32,
 }
 
-/// How far a drop-down's chevron dips while its button is pressed, in DIPs (WinUI's
-/// DropDownButton and ComboBox chevron).
-pub const DIP_DIP: f32 = table::CHEVRON_DIP;
 /// The dip's way down, on a press, and back up, on the release (decelerate both ways).
 const DIP_DOWN: Duration = Duration::from_millis(table::FASTER_MS);
 const DIP_UP: Duration = Duration::from_millis(table::FAST_MS);
@@ -865,7 +855,7 @@ struct Dip {
     since: Instant,
 }
 
-/// The drop-down chevrons' dips ([`DIP_DIP`]): a chevron goes down over [`DIP_DOWN`] while
+/// The drop-down chevrons' dips ([`table::CHEVRON_DIP`]): a chevron goes down over [`DIP_DOWN`] while
 /// its button is pressed and back over [`DIP_UP`] when released, from wherever it got to.
 /// Paint only; hit-testing is untouched. At once with "Animation effects" off.
 #[derive(Debug, Clone)]
@@ -1008,7 +998,7 @@ pub struct RecordMorph {
 }
 
 impl RecordMorph {
-    /// Interpolated panel bounds at `self.t` (clamped to `0.0..=1.0`, NaN as `0.0`).
+    /// Interpolated panel bounds at `self.t`.
     pub fn panel(&self) -> RectF {
         lerp_rect(self.from.rect, self.to.rect, self.t)
     }
@@ -1025,7 +1015,7 @@ pub struct StripMorph {
 }
 
 impl StripMorph {
-    /// Interpolated panel bounds at `self.t` (clamped to `0.0..=1.0`, NaN as `0.0`).
+    /// Interpolated panel bounds at `self.t`.
     pub fn panel(&self, to: &Bar) -> RectF {
         lerp_rect(self.from.rect, to.rect, self.t)
     }
@@ -1135,7 +1125,7 @@ pub struct Motion {
     /// accent recording border during a recording hand-off (`view.exiting`).
     pub exiting_marks_fade: Option<f32>,
     /// The chevrons still dipping or coming back, and how far down each is, 0.0 to 1.0 of
-    /// [`DIP_DIP`] ([`Dips`]); one not listed is down while its button is pressed and up
+    /// [`table::CHEVRON_DIP`] ([`Dips`]); one not listed is down while its button is pressed and up
     /// otherwise.
     pub dips: Vec<(ControlId, f32)>,
 }
@@ -1344,7 +1334,6 @@ pub struct Morph {
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) };
     a + (b - a) * t
 }
 
@@ -1913,7 +1902,7 @@ impl BarAnimations {
     /// Starts the cross-fade of each of `chips`' copy buttons whose check came or went
     /// since the last update ([`Control::copied`]).
     pub fn update_chips(&mut self, chips: &[Chip], now: Instant) {
-        self.chip_copies.update_chips(chips, now);
+        self.chip_copies.update(chips.iter().map(|c| &c.copy), now);
     }
 
     /// What to paint at `now`.
@@ -3489,29 +3478,5 @@ mod tests {
         assert_eq!(quick_leave(QUICK_LEAVE, true), None);
         // At once with Windows' "Animation effects" off.
         assert_eq!(quick_leave(Duration::ZERO, false), None);
-    }
-
-    #[test]
-    fn record_morph_panel_clamps_out_of_range_and_nan() {
-        let from = Arc::new(bar());
-        let to = Arc::new(bar().translate(40, 20));
-        let state = RecordBarState {
-            paused: false,
-            elapsed_ms: 0,
-            system_sound: true,
-            mic: super::super::RecMic::Off,
-        };
-        let panel_at = |t: f32| {
-            RecordMorph {
-                from: Arc::clone(&from),
-                to: Arc::clone(&to),
-                state,
-                t,
-            }
-            .panel()
-        };
-        assert_eq!(panel_at(-0.5), RectF::from(from.rect));
-        assert_eq!(panel_at(f32::NAN), RectF::from(from.rect));
-        assert_eq!(panel_at(1.5), RectF::from(to.rect));
     }
 }

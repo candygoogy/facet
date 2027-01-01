@@ -93,7 +93,7 @@ use snip_geometry::{Bitmap, Layout, Rect, dip_to_px};
 
 const USAGE: &str = "usage: harness e2e|recovery|bench|smooth|split|rec-test|soak|demo|memory --snip <exe> --pattern <exe> \
                      --dir <dir> [--out <file>] [--runs N] [--idle-minutes M] \
-                     [--tool snip|snipping-tool] [--gap-seconds N|--pause-s N] [--prefix-lead-ms N] \
+                     [--tool snip|snipping-tool] [--gap-seconds N] [--prefix-lead-ms N] \
                      [--grant-foreground] [--trigger keys|uri] [--scenario picker|pin] [--region full] [--only <name,...>] [--no-recorder] \
                      [--unfocused] [--seconds N] [--countdown-runs N] [--rounds N] [--rest-seconds N] [--active|--passive] [--hours N] \
                      [--interval-minutes M] [--with-recording] [--with-ui] [--with-editor] [--wide]";
@@ -330,8 +330,7 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
                 explicit_idle = true;
                 args.idle_minutes = value.parse().map_err(|_| "--idle-minutes takes a number")?;
             }
-            // `--pause-s` is the same idle before each press, under the name the audit used.
-            "--gap-seconds" | "--pause-s" => {
+            "--gap-seconds" => {
                 args.gap_seconds = value
                     .parse()
                     .map_err(|_| format!("{flag} takes a whole number of seconds"))?;
@@ -3427,7 +3426,7 @@ mod tests {
         let real = parse(&[
             "--prefix-lead-ms",
             "160",
-            "--pause-s",
+            "--gap-seconds",
             "600",
             "--grant-foreground",
         ])

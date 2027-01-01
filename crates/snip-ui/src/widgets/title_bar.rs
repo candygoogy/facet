@@ -262,9 +262,6 @@ fn render_nav_button(
 /// Snaps a DIP dimension to the nearest physical pixel boundary at `scale_factor` so caption
 /// buttons stay razor-sharp across 100 %–200 % DPI without sub-pixel gaps.
 pub(crate) fn snap_px(value: f32, scale_factor: f32) -> f32 {
-    if scale_factor <= 0.0 {
-        return value;
-    }
     (value * scale_factor).round() / scale_factor
 }
 

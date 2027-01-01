@@ -1044,7 +1044,6 @@ fn encode(
                     break;
                 }
                 if !progress((frame.until as f64 / span as f64).clamp(0.0, 1.0) as f32) {
-                    cancelled.store(true, Ordering::Release);
                     loop_result = Err(MediaError::Cancelled);
                     break;
                 }

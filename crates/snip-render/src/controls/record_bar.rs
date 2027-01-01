@@ -24,8 +24,8 @@ use snip_geometry::design::motion as table;
 use snip_geometry::video::{even_size, recording_zone};
 use snip_geometry::{Mode, Rect, RectF, Size, dip_to_px};
 
-use super::capture_bar::{CANCEL_RECORDING, PAUSE_GLYPH, START_LABEL, STRIP_GAP_DIP, new_control};
-use super::chip::paint_accent_button_from;
+use super::capture_bar::{CANCEL_RECORDING, PAUSE_GLYPH, START_LABEL, STRIP_GAP_DIP, control};
+use super::chip::paint_accent_button;
 use super::layout::{BUTTON_DIP, Group, place_toolbar, row};
 use super::paint::{
     BAR_RADIUS_DIP, GlyphFade, Insides, Theme, acrylic_layers, fade, glyph, labelled_fill,
@@ -122,9 +122,6 @@ const TEXT_RAISE_DIP: f32 = 1.0;
 const DOT_DIP: f32 = 8.0;
 const HALO_DIP: f32 = 3.0;
 const HALO_ALPHA: f32 = 0.22;
-/// The dot's pulse, the bar's one looping motion: the table's pulse, opacity 1 to
-/// [`table::PULSE_LOW`] and back over [`table::PULSE_MS`], easing in and out.
-const PULSE_LOW: f32 = table::PULSE_LOW;
 /// While paused: the mark (`F8AE`, a filled pause) and the word that takes
 /// turns with the time, each shown 1 s, cross-fading over the table's fast 167 ms.
 const PAUSED_MARK: char = '\u{F8AE}';
@@ -348,10 +345,6 @@ pub fn paint_border(p: &mut Painter<'_>, rect: Rect, scale_percent: u32, accent:
 /// The compositor blends between the recording and paused opacities.
 pub fn border_opacity(paused: bool) -> f32 {
     if paused { 0.5 } else { 1.0 }
-}
-
-fn control(id: ControlId, state: ControlState) -> Control {
-    new_control(id, state)
 }
 
 /// The record bar ("Recording toolbar") for `zone`, kept inside `area` (the monitor's work
@@ -794,8 +787,7 @@ pub(crate) fn paint_start_to_record_morph(
     };
     let fill = labelled_fill(stop_shifted, scale);
     p.clip(button, |p| {
-        let ink =
-            paint_accent_button_from(p, fill, None, ControlState::Normal, accent, dark, scale);
+        let ink = paint_accent_button(p, fill, None, ControlState::Normal, accent, dark, scale);
         if out_alpha > 0.0 {
             if out_alpha >= 1.0 {
                 paint_labelled_insides(p, fill, start_ctrl.icon, START_LABEL, ink, scale);
@@ -1024,7 +1016,7 @@ pub fn record_dot(view: &RecordBarView<'_>, pulse_from: Instant) -> Option<Dot> 
         DotOpacity::Pulse {
             since: pulse_from,
             period: Duration::from_millis(table::PULSE_MS),
-            low: PULSE_LOW,
+            low: table::PULSE_LOW,
         }
     } else if pulsing {
         DotOpacity::Held(dot * pulse_at(view.since_ms))
@@ -1044,12 +1036,12 @@ pub fn record_dot(view: &RecordBarView<'_>, pulse_from: Instant) -> Option<Dot> 
     })
 }
 
-/// The dot's pulse `since_ms` into it, 1.0 to [`PULSE_LOW`] and back.
+/// The dot's pulse `since_ms` into it, 1.0 to [`table::PULSE_LOW`] and back.
 fn pulse_at(since_ms: u64) -> f32 {
     pulse_opacity(
         Duration::from_millis(since_ms),
         Duration::from_millis(table::PULSE_MS),
-        PULSE_LOW,
+        table::PULSE_LOW,
     )
 }
 

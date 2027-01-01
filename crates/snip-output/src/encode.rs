@@ -503,8 +503,8 @@ fn encode_png_with(
     stop: &impl Fn() -> bool,
     stop_atomic: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, Halt> {
-    if crate::png_parallel::should_parallelize(b, fast) {
-        return crate::png_parallel::encode_parallel(b, fast, colour, stop, stop_atomic);
+    if crate::png_parallel::parallel_size(b.size) {
+        return crate::png_parallel::encode_with_rows(b, fast, colour, stop, stop_atomic, None);
     }
     let w = b.size.w as usize;
     let band_bgra = w
@@ -869,7 +869,7 @@ pub fn encode_jpg(b: &Bitmap, quality: u8) -> Vec<u8> {
     if !is_valid(b) {
         return Vec::new();
     }
-    jpg_bytes(b, quality).unwrap_or_default()
+    jpg_with_rows(b, quality, None).unwrap_or_default()
 }
 
 /// A failure with no Windows code of its own.
@@ -936,10 +936,6 @@ fn bgra_to_bgr_over_white_scalar(bgra: &[u8], bgr: &mut [u8]) {
             pr.saturating_add(white),
         ];
     }
-}
-
-fn jpg_bytes(b: &Bitmap, quality: u8) -> WinResult<Vec<u8>> {
-    jpg_with_rows(b, quality, None)
 }
 
 pub(crate) fn jpg_with_rows(

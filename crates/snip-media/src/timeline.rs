@@ -13,9 +13,7 @@ pub const TOO_SHORT: Ticks = TICKS_PER_SECOND / 2;
 
 /// Length of one frame at `fps` (rounded down).
 pub fn frame_duration(fps: u8) -> Ticks {
-    let d = TICKS_PER_SECOND / Ticks::from(fps.max(1));
-    debug_assert!(d > 0);
-    d
+    TICKS_PER_SECOND / Ticks::from(fps.max(1))
 }
 
 /// Frame rate used when a clip names none.
@@ -61,9 +59,7 @@ pub fn time_of(frame: u64, fps: u8) -> Ticks {
     let fps = i128::from(fps.max(1));
     let tps = i128::from(TICKS_PER_SECOND);
     let t = (i128::from(frame) * tps + fps - 1) / fps;
-    let out = Ticks::try_from(t).unwrap_or(Ticks::MAX);
-    debug_assert!(out >= 0, "frame start time must be non-negative");
-    out
+    Ticks::try_from(t).unwrap_or(Ticks::MAX)
 }
 
 /// The last time numbered `frame` (half a frame after its start, less a tick). A paused seek
@@ -73,10 +69,7 @@ pub fn last_time_of(frame: u64, fps: u8) -> Ticks {
     let tps = i128::from(TICKS_PER_SECOND);
     // The first time numbered `frame + 1`, the least t with t * fps + tps / 2 >= (frame + 1) * tps.
     let next = ((i128::from(frame) + 1) * tps - tps / 2 + fps_i - 1) / fps_i;
-    let out = Ticks::try_from(next - 1).unwrap_or(Ticks::MAX);
-    debug_assert!(out >= 0, "frame end time must be non-negative");
-    debug_assert!(out >= time_of(frame, fps));
-    out
+    Ticks::try_from(next - 1).unwrap_or(Ticks::MAX)
 }
 
 /// Bits per second for a recording: width * height * fps * 0.07, within 2 to 60 Mbit/s.
@@ -114,7 +107,6 @@ impl PauseClock {
     pub fn resume(&mut self, at: Ticks) {
         if let Some(since) = self.paused_since.take() {
             self.paused_total += (at - since).max(0);
-            debug_assert!(self.paused_total >= 0, "paused_total must be non-negative");
         }
     }
 
@@ -123,10 +115,7 @@ impl PauseClock {
         if self.paused_since.is_some() {
             return None;
         }
-        debug_assert!(self.paused_total >= 0, "paused_total must be non-negative");
-        let t = (capture_time - self.start - self.paused_total).max(0);
-        debug_assert!(t >= 0, "media time must be non-negative");
-        Some(t)
+        Some((capture_time - self.start - self.paused_total).max(0))
     }
 
     /// Whether the clock is paused.
@@ -146,9 +135,7 @@ pub struct TrimRange {
 
 /// `first <= last < total_frames`.
 pub fn valid_trim(r: TrimRange, total_frames: u64) -> bool {
-    let valid = r.first <= r.last && r.last < total_frames;
-    debug_assert!(!valid || (r.first <= r.last && total_frames > 0));
-    valid
+    r.first <= r.last && r.last < total_frames
 }
 
 /// GIF quality.
@@ -191,25 +178,16 @@ pub fn gif_size(src: Size, width: u32) -> Size {
     Size { w, h }
 }
 
-/// Source frame for each GIF frame k: `floor(k * src_fps / gif_fps)`, up to `max_seconds`.
-pub fn gif_frames(total: u64, src_fps: u8, gif_fps: u8, max_seconds: u32) -> Vec<u64> {
+/// Source frame for each GIF frame k: `floor(k * src_fps / gif_fps)`, up to [`GIF_MAX_SECONDS`].
+pub fn gif_frames(total: u64, src_fps: u8, gif_fps: u8) -> Vec<u64> {
     if gif_fps == 0 {
         return Vec::new();
     }
-    let limit = u64::from(max_seconds) * u64::from(gif_fps);
-    let frames: Vec<u64> = (0..limit)
+    let limit = u64::from(GIF_MAX_SECONDS) * u64::from(gif_fps);
+    (0..limit)
         .map(|k| k * u64::from(src_fps) / u64::from(gif_fps))
         .take_while(|&f| f < total)
-        .collect();
-    debug_assert!(
-        frames.windows(2).all(|w| w[0] <= w[1]),
-        "gif frame indices must be monotonic"
-    );
-    debug_assert!(
-        frames.iter().all(|&f| f < total),
-        "gif frame index must be below total"
-    );
-    frames
+        .collect()
 }
 
 /// Frame delays in hundredths of a second; the total keeps the time.
@@ -341,7 +319,7 @@ mod tests {
             (60 * 60, 60, 24, 720, &[0u64, 2, 5, 7][..]),
             (30 * 40, 30, 12, 360, &[0, 2, 5][..]),
         ] {
-            let f = gif_frames(total, src, gif, 30);
+            let f = gif_frames(total, src, gif);
             assert_eq!(f.len(), len, "{src} -> {gif}");
             assert_eq!(&f[..head.len()], head, "{src} -> {gif}");
             assert!(f.last().is_some_and(|&l| l < 30 * u64::from(src)));

@@ -168,22 +168,19 @@ impl State {
                 return;
             }
             let from = session_dim_opacity(s, now);
-            let (mut picker, quick_markup, unified_overlay) = match std::mem::replace(
+            let SessionMode::Picker {
+                mut picker,
+                quick_markup,
+                unified_overlay,
+            } = std::mem::replace(
                 &mut s.mode,
                 SessionMode::Snip {
                     quick_markup: false,
                     unified_overlay: false,
                 },
-            ) {
-                SessionMode::Picker {
-                    picker,
-                    quick_markup,
-                    unified_overlay,
-                } => (picker, quick_markup, unified_overlay),
-                other => {
-                    s.mode = other;
-                    return;
-                }
+            )
+            else {
+                return;
             };
             s.mode = SessionMode::Snip {
                 quick_markup,

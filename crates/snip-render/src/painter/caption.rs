@@ -520,18 +520,8 @@ impl Painter<'_> {
         let Some(before) = t.text.get(..offset) else {
             return;
         };
-        let owned;
-        let c = match prebuilt {
-            Some(c) => c,
-            None => {
-                match with_measuring(|cache| Caption::new(cache, t, t.rect.right - t.rect.left)) {
-                    Some(c) => {
-                        owned = c;
-                        &owned
-                    }
-                    None => return,
-                }
-            }
+        let Some(c) = prebuilt else {
+            return;
         };
         let pos = units(before);
         let em = t.em();

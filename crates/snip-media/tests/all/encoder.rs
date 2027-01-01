@@ -90,7 +90,7 @@ fn round_trip(clip: &Clip, mut writer: VideoWriter, device: &GraphicsDevice) {
         (FrameTiming::Fixed, EncoderKind::Software) => 1,
     };
     assert_eq!(writer.video_samples(), 120 - deferred);
-    let (finished, submitted) = writer.finish_counting();
+    let (finished, submitted) = writer.finish_counting_at(0);
     finished.unwrap();
     assert_eq!(submitted, 120);
     let fragmented = inspect(&clip.0).unwrap();

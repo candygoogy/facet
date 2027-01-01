@@ -592,15 +592,11 @@ fn has_useful_interior(items: impl IntoIterator<Item = (Zone, Rect)>) -> bool {
 /// True when `tree` contains at least one UI Automation part beyond near-full window/page
 /// surfaces or a bare `Document`.
 fn has_real_parts(tree: &ZoneTree) -> bool {
-    tree.zones()
-        .skip(1)
-        .any(|z| real_part(tree.window().rect, &z))
-}
-
-fn real_part(area: Rect, zone: &Zone) -> bool {
-    matches!(zone.kind, ZoneKind::Part | ZoneKind::Layer)
-        && zone.control != 50_030
-        && !fills_client(area, zone.rect)
+    tree.zones().skip(1).any(|z| {
+        matches!(z.kind, ZoneKind::Part | ZoneKind::Layer)
+            && z.control != 50_030
+            && !fills_client(tree.window().rect, z.rect)
+    })
 }
 
 /// Ignore title-bar controls and near-full client surfaces when deciding
@@ -1408,7 +1404,6 @@ impl ZoneSource {
                     let mut list = list.clone();
                     narrowed.apply(&mut list);
                     self.windows = Some(list);
-                    changed = true;
                 }
                 continue;
             }

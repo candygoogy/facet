@@ -327,12 +327,6 @@ pub fn field_u64(line: &str, key: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-/// The result file's name for a run started at this local time:
-/// `stage-5-rec-<yyyymmdd-hhmm>.txt`.
-pub fn result_name(year: u16, month: u16, day: u16, hour: u16, minute: u16) -> String {
-    format!("stage-5-rec-{year:04}{month:02}{day:02}-{hour:02}{minute:02}.txt")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,13 +575,5 @@ mod tests {
         assert_eq!(field_u64(line, "frames"), Some(240));
         assert_eq!(field_u64(line, "ms"), None);
         assert_eq!(field_u64("x remux_ms=?", "remux_ms"), None);
-    }
-
-    #[test]
-    fn result_file_name() {
-        assert_eq!(
-            result_name(2026, 12, 3, 9, 5),
-            "stage-5-rec-20261203-0905.txt"
-        );
     }
 }

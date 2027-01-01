@@ -10,8 +10,7 @@
 //! The overlay opens focused, as in real use; `--unfocused` has it open as over a
 //! full-screen program, without the focus (as earlier runs did).
 //! `--gap-seconds N` leaves N idle seconds, with no input, before each key press, so each
-//! press comes after Core's idle trim (10 s after the last drawing). `--pause-s N` is the
-//! same option under another name.
+//! press comes after Core's idle trim (10 s after the last drawing).
 //! `--prefix-lead-ms N` holds Win+Shift N ms before the S (default 5, as every earlier run;
 //! real presses hold them about 80 to 500 ms, `cargo xtask uselog`), so work Facet does at
 //! the prefix shows. `--grant-foreground` has the pattern, in front, let Facet take the
@@ -20,7 +19,7 @@
 //! open took (`activation in_show= in_take_foreground=`).
 //! `--trigger uri` opens the overlay with `facet.exe --uri ms-screenclip:...` (what Windows
 //! runs for PrtScn's link; no Default apps setting needed) instead of Win+Shift+S: no
-//! prefix, so with `--pause-s 15` or more each open is a cold one. `key_to_overlay_ms` then
+//! prefix, so with `--gap-seconds 15` or more each open is a cold one. `key_to_overlay_ms` then
 //! counts from the launch; `shown_ms` is Core's own time from the request. Each run prints
 //! `warm_sessions`, `cold_sessions` and `cold_warm_ms`. Facet's logs of the run stay in
 //! `<dir>\data\logs`.
@@ -35,7 +34,7 @@ use std::path::{Path, PathBuf};
 use crate::e2e;
 
 const USAGE: &str = "usage: cargo xtask bench [--runs N] [--idle-minutes M] \
-                     [--tool snip|snipping-tool] [--unfocused] [--gap-seconds N|--pause-s N] \
+                     [--tool snip|snipping-tool] [--unfocused] [--gap-seconds N] \
                      [--prefix-lead-ms N] [--grant-foreground] [--trigger keys|uri] \
                      [--scenario picker|pin] [--region full] [--out <file>] [--dir <folder>]";
 
@@ -56,12 +55,12 @@ pub fn bench(cargo: &OsString, root: &Path, args: &[String]) -> Result<(), Strin
             .next()
             .ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))?;
         match flag.as_str() {
-            "--runs" | "--idle-minutes" | "--gap-seconds" | "--pause-s" | "--prefix-lead-ms" => {
+            "--runs" | "--idle-minutes" | "--gap-seconds" | "--prefix-lead-ms" => {
                 let n = value
                     .parse::<u32>()
                     .map_err(|_| format!("{flag} takes a number"))?;
                 match flag.as_str() {
-                    "--gap-seconds" | "--pause-s" => gap = n,
+                    "--gap-seconds" => gap = n,
                     "--prefix-lead-ms" => lead = n,
                     _ => {}
                 }

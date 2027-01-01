@@ -8,7 +8,7 @@
 use snip_geometry::{Point, Rect, RectF, dip_to_px};
 use snip_text::{QrKind, qr_buttons};
 
-use super::capture_bar::new_control;
+use super::capture_bar::control;
 use super::paint::{fade, glyph, mix, panel, theme};
 use super::tooltip::{Tooltip, tooltip_below};
 use super::{Control, ControlId, ControlState, CopyFade, paint_copy_glyph};
@@ -193,15 +193,7 @@ impl Chip {
         let width = chips.iter().map(|c| wide(c.rect) + gap).sum::<i32>() - gap;
         // A page full of text can leave no blank band. The grouped fallback can
         // cover words in that case, but never a code or another control.
-        let group = |w, y| {
-            slot(w, y, words).or_else(|| {
-                if words.is_empty() {
-                    None
-                } else {
-                    slot(w, y, &[])
-                }
-            })
-        };
+        let group = |w, y| slot(w, y, words).or_else(|| slot(w, y, &[]));
         if let Some((mut x, y)) = group(width, top) {
             for chip in chips.iter_mut() {
                 chip.translate(x - chip.rect.left, y - chip.rect.top);
@@ -358,7 +350,7 @@ pub fn qr_chip(
     let top = rect.top + (h - px(COPY)) / 2;
     let bottom = top + px(COPY);
     let copy_left = rect.right - px(PAD) - px(COPY);
-    let mut copy = new_control(ControlId::QrCopy(index), ControlState::Normal);
+    let mut copy = control(ControlId::QrCopy(index), ControlState::Normal);
     copy.tooltip = buttons.copy;
     copy.rect = Rect {
         left: copy_left,
@@ -367,7 +359,7 @@ pub fn qr_chip(
         bottom,
     };
     let primary = buttons.primary.map(|text| {
-        let mut c = new_control(ControlId::QrPrimary(index), ControlState::Normal);
+        let mut c = control(ControlId::QrPrimary(index), ControlState::Normal);
         c.tooltip = text;
         c.icon = kind_glyph(kind);
         let right = copy_left - divider_room;
@@ -552,21 +544,10 @@ fn link_parts(label: &str) -> (&str, &str, &str) {
 /// `scale` percent): the accent fill (Secondary when hovered, Tertiary when pressed), its
 /// 1-DIP edge and its darker bottom line; returns the colour of its text. A chip's primary
 /// button and the recording's Start.
-pub(crate) fn paint_accent_button(
-    p: &mut Painter<'_>,
-    r: RectF,
-    state: ControlState,
-    accent: [u8; 4],
-    dark: bool,
-    scale: u32,
-) -> [u8; 4] {
-    paint_accent_button_from(p, r, None, state, accent, dark, scale)
-}
-
-/// [`paint_accent_button`] blending from the look of state `from.0` into `state`, `from.1`
+/// Blends from the look of state `from.0` into `state`, `from.1`
 /// of the way (0.0 to 1.0): its fill, its edge and its text's colour mix as a bar button's
 /// look does ([`super::Blend`]).
-pub(crate) fn paint_accent_button_from(
+pub(crate) fn paint_accent_button(
     p: &mut Painter<'_>,
     r: RectF,
     from: Option<(ControlState, f32)>,
@@ -760,7 +741,7 @@ pub(crate) fn paint_chip_in(
     if let Some(b) = &c.primary {
         let br = RectF::from(b.rect);
         let state = shown(b, hovered);
-        let text = paint_accent_button(p, br, state, accent, dark, c.scale_percent);
+        let text = paint_accent_button(p, br, None, state, accent, dark, c.scale_percent);
         let centred = TextStyle {
             align: TextAlign::Center,
             ..body

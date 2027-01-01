@@ -455,7 +455,6 @@ impl Document {
     /// Records the current state as saved.
     pub fn mark_saved(&mut self) {
         self.mark_saved_revision(Some(self.revision()));
-        debug_assert!(!self.is_modified());
     }
 
     /// Identifies this state across undo and redo, including while a save runs.

@@ -492,7 +492,7 @@ impl LowChild {
         unsafe {
             CreateProcessAsUserW(
                 Some(raw(&token)),
-                pcwstr(&app),
+                PCWSTR(app.as_ptr()),
                 Some(PWSTR(line.as_mut_ptr())),
                 None,
                 None,
@@ -550,12 +550,6 @@ pub fn wide(name: &str) -> Vec<u16> {
     name.encode_utf16().chain([0]).collect()
 }
 
-/// `PCWSTR` for a buffer from [`wide`].
-#[doc(hidden)]
-pub fn pcwstr(wide: &[u16]) -> PCWSTR {
-    PCWSTR(wide.as_ptr())
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -572,8 +566,8 @@ mod tests {
         assert_eq!(wide.last(), Some(&0));
         // SAFETY: `wide` is NUL-terminated; the handles are closed below.
         unsafe {
-            let a = CreateMutexW(None, false, pcwstr(&wide)).unwrap();
-            let b = CreateMutexW(None, false, pcwstr(&wide)).unwrap();
+            let a = CreateMutexW(None, false, PCWSTR(wide.as_ptr())).unwrap();
+            let b = CreateMutexW(None, false, PCWSTR(wide.as_ptr())).unwrap();
             assert_eq!(GetLastError(), ERROR_ALREADY_EXISTS, "the same object");
             let _ = CloseHandle(a);
             let _ = CloseHandle(b);

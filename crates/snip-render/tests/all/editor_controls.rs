@@ -392,16 +392,7 @@ fn stripes() -> Bitmap {
 /// Paints what the editor shows under its panels at 150 %, as its window paints it for
 /// their acrylic: Mica (a flat colour here), the canvas and the picture high in it, so the
 /// toast lies over it; `mark` (if any) a red square drawn on it, as an edit.
-fn editor_canvas_150(
-    p: &mut snip_render::Painter<'_>,
-    image: &snip_render::Image,
-    dark: bool,
-    mark: Option<Rect>,
-) {
-    editor_canvas_in(p, image, dark, mark, CANVAS_150);
-}
-
-/// [`editor_canvas_150`] with the canvas `canvas` (its window as wide, as low).
+/// The window is as wide as `canvas` and ends at its bottom edge.
 fn editor_canvas_in(
     p: &mut snip_render::Painter<'_>,
     image: &snip_render::Image,
@@ -474,7 +465,7 @@ fn the_editor_s_toast_blurs_the_canvas_under_it_once_while_it_moves() {
     let scene = |mark: Option<Rect>| {
         let mut s = r.offscreen(EDITOR_150).unwrap();
         let mut p = s.begin().unwrap();
-        editor_canvas_150(&mut p, &image, true, mark);
+        editor_canvas_in(&mut p, &image, true, mark, CANVAS_150);
         p.finish().unwrap();
         s
     };
@@ -516,83 +507,6 @@ fn the_editor_s_toast_blurs_the_canvas_under_it_once_while_it_moves() {
     );
 }
 
-/// What making the toast's acrylic again costs at 150 % (an edit under it): painting what
-/// is under it off-screen, blurring it and painting the toast once, minus that frame with
-/// the acrylic kept, each read back so the graphics card has finished. On the graphics
-/// card when there is one. A measurement for a person; run by hand with
-/// `--features manual-benches --run-ignored only --no-capture`.
-#[cfg(feature = "manual-benches")]
-#[test]
-#[ignore = "a measurement, printed"]
-fn the_editor_s_toast_acrylic_costs_little_to_make_again() {
-    let (r, backend) = match Renderer::new(Backend::Hardware) {
-        Ok(r) => (r, "graphics card"),
-        Err(_) => (Renderer::new(Backend::Software).unwrap(), "software"),
-    };
-    let image = r.image(&stripes()).unwrap();
-    let toast = editor_toast_at(&r, 1000, "File saved").unwrap();
-    // As the window does: where it rests, grown by the blur's reach (90 DIPs).
-    let reach = snip_geometry::dip_to_px(90.0, 150);
-    let area = Rect {
-        left: (toast.rest.left - reach).max(0),
-        top: (toast.rest.top - reach).max(0),
-        right: (toast.rest.right + reach).min(1080),
-        bottom: (toast.rest.bottom + reach).min(480),
-    };
-    let backdrop = snip_render::Backdrop::new(0.0);
-    let mut t = r.offscreen(toast.area().size()).unwrap();
-    let make_scene = || {
-        let mut s = r.offscreen(area.size()).unwrap();
-        let mut p = s.begin().unwrap();
-        p.translate(-area.left as f32, -area.top as f32, |p| {
-            editor_canvas_150(p, &image, true, None);
-        });
-        p.finish().unwrap();
-        s
-    };
-    let mut frame = |under: &snip_render::Image| {
-        let behind = snip_render::Behind {
-            image: under,
-            origin: snip_geometry::Point {
-                x: area.left,
-                y: area.top,
-            },
-        };
-        let at = toast.area();
-        let mut p = t.begin().unwrap();
-        p.translate(-at.left as f32, -at.top as f32, |p| {
-            snip_render::paint_bar_toast(p, &toast, true, &backdrop, Some(behind));
-        });
-        p.finish().unwrap();
-        t.read_back().unwrap()
-    };
-    let mut kept = Vec::new();
-    let mut made = Vec::new();
-    frame(&make_scene().as_image());
-    for _ in 0..30 {
-        let started = std::time::Instant::now();
-        let scene = make_scene();
-        frame(&scene.as_image());
-        made.push(started.elapsed());
-        let started = std::time::Instant::now();
-        frame(&scene.as_image());
-        kept.push(started.elapsed());
-    }
-    kept.sort();
-    made.sort();
-    let (kept, made) = (kept[kept.len() / 2], made[made.len() / 2]);
-    eprintln!(
-        "toast acrylic at 150 % ({backend}), {}x{} pixels read: a frame with it kept {:?}, \
-         made again {:?}, so making it costs {:?} (medians of 30)",
-        area.width(),
-        area.height(),
-        kept,
-        made,
-        made.saturating_sub(kept)
-    );
-    assert_eq!(backdrop.made(), 31);
-}
-
 #[test]
 fn the_editor_s_toast_comes_out_from_under_its_command_row() {
     let r = Renderer::new(Backend::Software).unwrap();
@@ -603,7 +517,7 @@ fn the_editor_s_toast_comes_out_from_under_its_command_row() {
         let at = |ms| {
             let toast = editor_toast_at(&r, ms, "File saved");
             let shown = paint_offscreen(&r, EDITOR_150, |p| {
-                editor_canvas_150(p, &image, dark, None);
+                editor_canvas_in(p, &image, dark, None, CANVAS_150);
                 if let Some(toast) = &toast {
                     let backdrop = snip_render::Backdrop::new(0.0);
                     p.clip(CANVAS_150.into(), |p| {

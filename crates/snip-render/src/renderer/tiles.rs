@@ -76,23 +76,23 @@ pub(crate) fn needs_tiles(size: Size) -> bool {
 }
 
 /// The spans of a side `len` long: one for the whole side when it fits in [`MAX_SIDE`],
-/// else tile `k` holding from `k * step` and owning from `overlap` further on (the first
-/// from 0), each holding `overlap` past the end of its core.
-pub(crate) fn spans(len: u32, step: u32, overlap: u32) -> Vec<Span> {
-    if len <= MAX_SIDE || step == 0 {
+/// else tile `k` holding from `k * STEP` and owning from `OVERLAP` further on (the first
+/// from 0), each holding `OVERLAP` past the end of its core.
+pub(crate) fn spans(len: u32) -> Vec<Span> {
+    if len <= MAX_SIDE {
         return vec![Span {
             core: (0, len),
             held: (0, len),
         }];
     }
-    let starts = |k: u32| if k == 0 { 0 } else { k * step + overlap };
-    let mut out = Vec::with_capacity(len.div_ceil(step) as usize);
+    let starts = |k: u32| if k == 0 { 0 } else { k * STEP + OVERLAP };
+    let mut out = Vec::with_capacity(len.div_ceil(STEP) as usize);
     let mut k = 0;
     while starts(k) < len {
         let core = (starts(k), starts(k + 1).min(len));
         out.push(Span {
             core,
-            held: (k * step, core.1.saturating_add(overlap).min(len)),
+            held: (k * STEP, core.1.saturating_add(OVERLAP).min(len)),
         });
         k += 1;
     }
@@ -125,8 +125,8 @@ pub(crate) struct Tiles {
 impl Tiles {
     /// The tiles of a picture of `size`, none made yet.
     pub(crate) fn new(size: Size, source: Option<Arc<Bitmap>>) -> Tiles {
-        let cols = spans(size.w, STEP, OVERLAP);
-        let rows = spans(size.h, STEP, OVERLAP);
+        let cols = spans(size.w);
+        let rows = spans(size.h);
         let n = cols.len() * rows.len();
         Tiles {
             cols,
@@ -469,7 +469,7 @@ mod tests {
     fn a_side_within_the_limit_is_one_span() {
         for len in [1, 4000, MAX_SIDE] {
             assert_eq!(
-                spans(len, STEP, OVERLAP),
+                spans(len),
                 vec![Span {
                     core: (0, len),
                     held: (0, len)
@@ -488,7 +488,7 @@ mod tests {
             4 * STEP + OVERLAP + 1,
             100_000,
         ] {
-            let s = spans(len, STEP, OVERLAP);
+            let s = spans(len);
             assert!(s.len() >= 2, "{len}");
             assert_eq!(s[0].core.0, 0);
             assert_eq!(s.last().unwrap().core.1, len);

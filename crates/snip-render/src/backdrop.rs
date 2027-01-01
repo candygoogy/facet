@@ -25,32 +25,21 @@ pub const VIGNETTE_SIZE: Size = Size { w: 256, h: 144 };
 const VIGNETTE_GAMMA: f32 = 1.927;
 
 /// 4×4 ordered Bayer dither offsets in `(-0.5..0.5) / 255.0` for 8-bit gradient dithering.
-const BAYER_DITHER: [[f32; 4]; 4] = [
-    [
-        ((0.0 + 0.5) / 16.0 - 0.5) / 255.0,
-        ((8.0 + 0.5) / 16.0 - 0.5) / 255.0,
-        ((2.0 + 0.5) / 16.0 - 0.5) / 255.0,
-        ((10.0 + 0.5) / 16.0 - 0.5) / 255.0,
-    ],
-    [
-        ((12.0 + 0.5) / 16.0 - 0.5) / 255.0,
-        ((4.0 + 0.5) / 16.0 - 0.5) / 255.0,
-        ((14.0 + 0.5) / 16.0 - 0.5) / 255.0,
-        ((6.0 + 0.5) / 16.0 - 0.5) / 255.0,
-    ],
-    [
-        ((3.0 + 0.5) / 16.0 - 0.5) / 255.0,
-        ((11.0 + 0.5) / 16.0 - 0.5) / 255.0,
-        ((1.0 + 0.5) / 16.0 - 0.5) / 255.0,
-        ((9.0 + 0.5) / 16.0 - 0.5) / 255.0,
-    ],
-    [
-        ((15.0 + 0.5) / 16.0 - 0.5) / 255.0,
-        ((7.0 + 0.5) / 16.0 - 0.5) / 255.0,
-        ((13.0 + 0.5) / 16.0 - 0.5) / 255.0,
-        ((5.0 + 0.5) / 16.0 - 0.5) / 255.0,
-    ],
-];
+const BAYER_DITHER: [[f32; 4]; 4] = {
+    let mut offsets = [
+        [0.0, 8.0, 2.0, 10.0],
+        [12.0, 4.0, 14.0, 6.0],
+        [3.0, 11.0, 1.0, 9.0],
+        [15.0, 7.0, 13.0, 5.0],
+    ];
+    let mut i = 0;
+    while i < 16 {
+        let n = &mut offsets[i / 4][i % 4];
+        *n = ((*n + 0.5) / 16.0 - 0.5) / 255.0;
+        i += 1;
+    }
+    offsets
+};
 
 /// Center dim opacity for the active theme (`true` for dark, `false` for light).
 pub fn dim_for_theme(dark: bool) -> f32 {
@@ -64,7 +53,7 @@ pub fn dim_for_theme(dark: bool) -> f32 {
 /// Edge dim opacity paired with `center`: `0.0` when `center <= 0.0`, otherwise
 /// `(center + DIM_VIGNETTE_BOOST).min(0.92)`.
 pub fn dim_edge(center: f32) -> f32 {
-    if !center.is_finite() || center <= 0.0 {
+    if center <= 0.0 {
         0.0
     } else {
         (center + DIM_VIGNETTE_BOOST).min(0.92)
@@ -83,9 +72,6 @@ pub fn dim_bgra(alpha: u8) -> [u8; 4] {
 /// monotonically without a kink.
 pub fn vignette_t(u: f32, v: f32) -> f32 {
     let d = ((u - 0.50) / 0.84).hypot((v - 0.48) / 0.82);
-    if !d.is_finite() {
-        return 0.0;
-    }
     d.clamp(0.0, 1.0).powf(VIGNETTE_GAMMA)
 }
 
@@ -130,27 +116,17 @@ fn dim_premul_lut() -> &'static [[u8; 4]; 256] {
 /// nearest inner edge pixel so DirectComposition linear filtering never samples adjacent
 /// atlas surfaces.
 pub fn vignette_bitmap(size: Size, center: f32, edge: f32, pad: u32) -> Bitmap {
-    if size.w == 0 || size.h == 0 {
-        return Bitmap::new(Size { w: 0, h: 0 });
-    }
     let out_w = size.w.saturating_add(pad.saturating_mul(2));
     let out_h = size.h.saturating_add(pad.saturating_mul(2));
     let mut bitmap = Bitmap::new(Size { w: out_w, h: out_h });
     let inv_w = 1.0 / size.w as f32;
     let inv_h = 1.0 / size.h as f32;
     let span = edge - center;
-    let finite_params = center.is_finite() && edge.is_finite();
     let stride = out_w as usize * 4;
     let pad_usize = pad as usize;
     let w_usize = size.w as usize;
     let h_usize = size.h as usize;
     let premul = dim_premul_lut();
-
-    if !finite_params {
-        // Non-finite parameters produce base_a = 0.0; only the Bayer dither can move alpha
-        // above 0, which still rounds to 0 since |BAYER_DITHER| < 0.5 / 255.0.
-        return bitmap;
-    }
 
     // Precompute horizontal normalized ellipse coordinates once across all rows.
     let dx2: Vec<f32> = (0..w_usize)

@@ -245,9 +245,6 @@ fn email_matches(text: &str) -> Vec<(usize, usize)> {
 /// height, as for hiding parts of an address.
 fn split_emails(words: &[Word]) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
-    if words.len() < 2 || !words.iter().any(|w| w.text.contains('@')) {
-        return ranges;
-    }
     let height = tallest(words);
     let parts = words.chunk_by(|a, b| {
         let gap = b.rect.left - a.rect.right;
@@ -292,10 +289,6 @@ fn split_emails(words: &[Word]) -> Vec<Range<usize>> {
 fn join_into(words: &[Word], text: &mut String, spans: &mut Vec<(usize, usize)>) {
     text.clear();
     spans.clear();
-    let needed: usize =
-        words.iter().map(|w| w.text.len()).sum::<usize>() + words.len().saturating_sub(1);
-    text.reserve(needed.saturating_sub(text.capacity()));
-    spans.reserve(words.len().saturating_sub(spans.capacity()));
     for (i, w) in words.iter().enumerate() {
         if i > 0 {
             text.push(' ');

@@ -274,28 +274,22 @@ where
             };
             s.policy = policy;
             s.from = sampled.clone();
-            s.target = target.clone();
+            s.target = target;
             s.started_at = now;
             s.reversing_factor = reversing_factor;
             s.duration = duration;
         });
-        let (initial, still_running) = policy.progress(Duration::ZERO, duration);
-        if still_running {
-            window.request_animation_frame();
-        }
-        sampled.interpolate(&target, policy.easing.sample(initial))
-    } else if running {
-        window.request_animation_frame();
-        sampled
-    } else {
+    } else if !running {
         // Settled: lock `from = target` so future renders hit the zero-update fast-path.
         state.update(cx, |s, _| {
             s.from = target.clone();
             s.reversing_adjusted_start = target.clone();
             s.reversing_factor = 1.0;
         });
-        target
+        return target;
     }
+    window.request_animation_frame();
+    sampled
 }
 
 /// One animated value that keeps its own curve, as each part of the renderer's `Presence`:

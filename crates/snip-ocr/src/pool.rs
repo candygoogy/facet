@@ -43,9 +43,7 @@ impl<T: Send + 'static> Workers<T> {
         if queues.len() <= index {
             queues.resize_with(index + 1, || None);
         }
-        let Some(slot) = queues.get_mut(index) else {
-            return Err(item);
-        };
+        let slot = &mut queues[index];
         // A thread takes its queue out before it ends, under this lock, so a queue found
         // here is read, unless its thread panicked.
         let item = match slot.as_ref() {

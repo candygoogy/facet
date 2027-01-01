@@ -12,7 +12,7 @@ use snip_render::{
     Painter, Renderer, START_OVER_HINT, assert_picture, bar_key_tips, capture_bar, dim_bands,
     dim_edge, dim_for_theme, handles_template_for, hint_beside, hint_text_width, line_pieces,
     paint_dash_strip, paint_marks, paint_overlay, paint_picture, paint_selection_base,
-    paint_selection_handles, paint_selection_snap, paint_underlay, prepare_overlay,
+    paint_selection_handles, paint_selection_snap, paint_underlay, prepare_overlay_with,
     selection_base_template_for, selection_dash_pieces, selection_dash_spec,
     selection_handle_pieces, selection_line_of, selection_snap_pieces, selection_snap_template,
     selection_strip, vignette_alpha,
@@ -1691,7 +1691,7 @@ fn the_toast_comes_out_from_under_its_bar_which_stays_whole() {
             // 4 ms in, it is still partly behind the bar: the bar's pixels (but for its
             // rounded corners) are the bar's alone, the toast shows under it, just
             // beginning to.
-            let early = toast_at_view(r, view, 4);
+            let early = extractor_toast(r, view.bar, 4).unwrap();
             assert!(early.now().top < bar.bottom);
             let v = with_toast(view, Some(early));
             let picture = paint(r, MONITOR, |p| paint_overlay(p, image, &v));
@@ -1706,11 +1706,6 @@ fn the_toast_comes_out_from_under_its_bar_which_stays_whole() {
             assert!(picture != plain);
         },
     );
-}
-
-/// The extractor's toast of `view` `t` ms after it appeared.
-fn toast_at_view(r: &Renderer, view: &OverlayView<'_>, t: u64) -> snip_render::BarToast<'static> {
-    extractor_toast(r, view.bar, t).unwrap()
 }
 
 /// The Scan text scenes' monitor, wide enough for Quick markup's toolbar at 150 %, and the
@@ -2178,7 +2173,7 @@ fn the_warm_up_leaves_the_bars_shadows_made() {
     let image = r.image(&pattern()).unwrap();
     let v = view(&selection, &bar, &monitor, &backdrop, None);
     paint(&r, v.monitor, |p| {
-        prepare_overlay(p, &image, &v);
+        prepare_overlay_with(p, &image, &v, snip_render::RecordAction::Hidden);
         paint_overlay(p, &image, &v);
     });
     assert_eq!(backdrop.shadows_made(), made);
@@ -2271,10 +2266,12 @@ fn the_warm_up_and_each_opening_make_the_magnifiers_shadow() {
     // A window's backdrop without the warm-up: the opening's preparation makes it.
     let fresh = Backdrop::new(0.6);
     let v = view(&selection, &bar, &monitor, &fresh, None);
-    paint(&r, monitor.bounds, |p| prepare_overlay(p, &image, &v));
+    paint(&r, monitor.bounds, |p| {
+        prepare_overlay_with(p, &image, &v, snip_render::RecordAction::Hidden)
+    });
     let made = fresh.shadows_made();
     shown(&fresh);
-    assert_eq!(fresh.shadows_made(), made, "after prepare_overlay");
+    assert_eq!(fresh.shadows_made(), made, "after prepare_overlay_with");
 }
 
 /// One refresh at 240 Hz.

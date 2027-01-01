@@ -1175,8 +1175,11 @@ fn popups_narrowed_after_the_show_are_hovered_by_what_they_show() {
         s.hug = Some(rx);
     }
     assert_eq!(hovered(&overlay), Some(7));
-    tx.send(snip_capture::Hugged(vec![(7, rect(200, 200, 500, 500))]).into())
-        .unwrap();
+    tx.send(hug::PopupLook {
+        narrowed: snip_capture::Hugged(vec![(7, rect(200, 200, 500, 500))]),
+        trees: Vec::new(),
+    })
+    .unwrap();
     overlay.state.borrow_mut().take_hug();
     assert_eq!(hovered(&overlay), Some(8), "the pointer is in the margin");
     assert!(
@@ -3110,7 +3113,7 @@ fn cooldown_timer_stays_in_frame_waits_and_paints_after_release_into_quick_marku
 
 /// Timer callbacks on an unfocused game output after an idle gap: the
 /// tooltip timer (`show_tip`), and the lens timer (`lens_moment`) for the nudge's end,
-/// unfocused Ctrl release polling, Ctrl hold expiry (`ctrl_showed`), and hint creation
+/// unfocused Ctrl release polling, Ctrl hold expiry (`ctrl_showed_from`), and hint creation
 /// (`show_ctrl_hint`, `show_zones_hint`) must redraw with `Taker::Timer` and never trigger
 /// `Present(0)`.
 #[test]
@@ -3202,7 +3205,7 @@ fn timer_redraws_never_trigger_immediate_present() {
         .borrow_mut()
         .on_move(Point { x: 200, y: 180 }, false);
 
-    // 1. Ctrl hold expiry (`ctrl.tick` -> `ctrl_showed`) via `on_loupe_timer`:
+    // 1. Ctrl hold expiry (`ctrl.tick` -> `ctrl_showed_from`) via `on_loupe_timer`:
     let t0 = Instant::now();
     CTRL_DOWN.set(true);
     overlay.state.borrow_mut().set_ctrl(true, t0);
@@ -8867,19 +8870,14 @@ fn p10_unverified_game_hint_declines_acquisition_and_never_uses_desktop_worker()
     }
     let bounds = rect(0, 0, 1280, 720);
 
-    #[derive(Clone, Copy, Debug)]
-    enum HintCase {
-        ZeroHintOverOther,
-        OverlayHwndHintOverOverlay,
-        FacetEditorHintOverOther,
-        NoneOpenCheckWithGameHintOverZero,
-    }
-
-    for case in [
-        HintCase::ZeroHintOverOther,
-        HintCase::OverlayHwndHintOverOverlay,
-        HintCase::FacetEditorHintOverOther,
-        HintCase::NoneOpenCheckWithGameHintOverZero,
+    for (case, foreground_and_check) in [
+        ("zero hint over other", Some((OTHER_APP, Some(0)))),
+        ("overlay hint over overlay", None),
+        (
+            "editor hint over other",
+            Some((OTHER_APP, Some(FACET_EDITOR))),
+        ),
+        ("game hint without open check", Some((0, None))),
     ] {
         let (mut overlay, layout) = hidden_overlay(bounds, false);
         let overlay_hwnd = overlay.state.borrow().windows[0].hwnd.0 as isize;
@@ -8903,48 +8901,30 @@ fn p10_unverified_game_hint_declines_acquisition_and_never_uses_desktop_worker()
                 FREE_CLIP_CALLS.set(FREE_CLIP_CALLS.get() + 1);
             };
         }
-        match case {
-            HintCase::ZeroHintOverOther => {
-                FG.set(OTHER_APP);
-                overlay.set_full_screen_open_check(Some((0, true)));
-                overlay.set_full_screen_game(Some(None));
-            }
-            HintCase::OverlayHwndHintOverOverlay => {
-                FG.set(overlay_hwnd);
-                overlay.set_full_screen_open_check(Some((overlay_hwnd, true)));
-                overlay.set_full_screen_game(Some(None));
-            }
-            HintCase::FacetEditorHintOverOther => {
-                FG.set(OTHER_APP);
-                overlay.set_full_screen_open_check(Some((FACET_EDITOR, true)));
-                overlay.set_full_screen_game(Some(None));
-            }
-            HintCase::NoneOpenCheckWithGameHintOverZero => {
-                FG.set(0);
-                overlay.set_full_screen_open_check(None);
-                overlay.set_full_screen_game(Some(None));
-            }
-        }
+        let (front, check) = foreground_and_check.unwrap_or((overlay_hwnd, Some(overlay_hwnd)));
+        FG.set(front);
+        overlay.set_full_screen_open_check(check.map(|hwnd| (hwnd, true)));
+        overlay.set_full_screen_game(Some(None));
         show_grey_rectangle(&mut overlay, &layout, true, Activation::Focused);
         assert_eq!(
             HELPER_CALLS.get(),
             0,
-            "{case:?}: unverified game hint must never queue desktop or game helper worker"
+            "{case}: unverified game hint must never queue desktop or game helper worker"
         );
         assert_eq!(
             SYNC_TAKE_CALLS.get(),
             0,
-            "{case:?}: unverified game hint must never call synchronous take_foreground"
+            "{case}: unverified game hint must never call synchronous take_foreground"
         );
         assert_eq!(
             FREE_CLIP_CALLS.get(),
             0,
-            "{case:?}: unverified game hint must never release clip"
+            "{case}: unverified game hint must never release clip"
         );
         assert_eq!(
             overlay.activation(),
             Some(Activation::Unfocused),
-            "{case:?}: unverified game hint must decline acquisition and stay unfocused"
+            "{case}: unverified game hint must decline acquisition and stay unfocused"
         );
         {
             let mut st = overlay.state.borrow_mut();
@@ -8966,7 +8946,7 @@ fn p10_unverified_game_hint_declines_acquisition_and_never_uses_desktop_worker()
                     ForegroundPurpose::Show,
                     false,
                 ),
-                "{case:?}: queue_foreground_on_helper must decline while game check is unverified"
+                "{case}: queue_foreground_on_helper must decline while game check is unverified"
             );
             st.promote_to_focused();
             assert_eq!(HELPER_CALLS.get(), 0);
@@ -8975,7 +8955,7 @@ fn p10_unverified_game_hint_declines_acquisition_and_never_uses_desktop_worker()
         overlay.on_hook_key(hooked_key(VK_ESCAPE.0, NO_MODS));
         assert!(
             !overlay.is_open(),
-            "{case:?}: hook Esc must still close cleanly"
+            "{case}: hook Esc must still close cleanly"
         );
         assert!(matches!(
             overlay.take_result(),

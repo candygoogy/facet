@@ -468,11 +468,6 @@ impl TrayMenu {
         }
     }
 
-    /// The pin menu's opacity now, in percent.
-    pub fn pin_opacity(&self) -> Option<u8> {
-        self.content.pin_opacity
-    }
-
     /// Where the opacity slider takes the pointer: its track and the thumb's reach either
     /// side, the thumb's height across.
     fn on_slider(&self, p: Point) -> bool {
@@ -587,9 +582,6 @@ impl TrayMenu {
     /// A key.
     pub fn key(&mut self, key: TrayKey) -> TrayResponse {
         let n = self.rows.len();
-        if n == 0 {
-            return TrayResponse::None;
-        }
         let at = self
             .highlight
             .and_then(|h| self.rows.iter().position(|(i, _)| *i == h));
@@ -1145,22 +1137,22 @@ mod tests {
             y: mid_y,
         };
         assert_eq!(m.press(at), TrayResponse::Picked(PinOpacity));
-        assert_eq!(m.pin_opacity(), Some(20));
+        assert_eq!(m.content.pin_opacity, Some(20));
         let mid = Point {
             x: (s.track.left + s.track.right) / 2,
             y: mid_y,
         };
         assert_eq!(m.drag(mid), TrayResponse::Picked(PinOpacity));
-        assert_eq!(m.pin_opacity(), Some(60));
+        assert_eq!(m.content.pin_opacity, Some(60));
         assert_eq!(m.release(mid), TrayResponse::Changed);
         assert_eq!(m.drag(at), TrayResponse::None);
         // The arrows on the lit row, kept in the range.
         assert_eq!(m.key(TrayKey::Right), TrayResponse::Picked(PinOpacity));
-        assert_eq!(m.pin_opacity(), Some(70));
+        assert_eq!(m.content.pin_opacity, Some(70));
         for _ in 0..5 {
             m.key(TrayKey::Right);
         }
-        assert_eq!(m.pin_opacity(), Some(100));
+        assert_eq!(m.content.pin_opacity, Some(100));
         assert_eq!(m.key(TrayKey::Enter), TrayResponse::None);
         m.key(TrayKey::End);
         assert_eq!(m.key(TrayKey::Enter), TrayResponse::Picked(PinCloseAll));

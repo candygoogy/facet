@@ -85,10 +85,9 @@ use temp_work::{SaveGuard, TempWorker, copy_through_temp, say_not_saved};
 use trimming::{PendingTrim, report_trim};
 use trimming::{TrimEdit, TrimEnd, TrimJob, is_handle};
 pub use trimming::{
-    apply_now, drag_trim, entry_focus, exact_ms, focus_lead_for, handle_target, hold_apply,
-    kept_of, min_kept_frames, place_trimmed, run_trim, seek_frame_at, strip_frames,
-    too_short_to_trim, trim_key, trim_progress, trim_readouts, trimmed_path, trimmed_path_with,
-    trimming_text,
+    apply_now, drag_trim, exact_ms, focus_lead_for, hold_apply, kept_of, min_kept_frames,
+    place_trimmed, run_trim, seek_frame_at, strip_frames, too_short_to_trim, trim_key,
+    trim_progress, trim_readouts, trimmed_path, trimmed_path_with, trimming_text,
 };
 
 /// The clip opens paused on its first frame, at full volume.
@@ -112,8 +111,6 @@ pub const COPY_FAILED: &str = "Couldn\u{2019}t copy to clipboard";
 pub const DELETE_FAILED: &str = "Couldn\u{2019}t delete that video";
 /// The clip bar's busy text while a fragmented clip is remuxed before it plays (Facet's).
 pub const PREPARING: &str = "Preparing…";
-/// The clip bar's busy text while a trim runs ("{0}": the percent done).
-pub const TRIMMING: &str = "Trimming {0}%";
 /// The trim handles' names (their tooltips).
 pub const START_HANDLE: &str = "Start trim handle";
 /// See [`START_HANDLE`].
@@ -157,7 +154,6 @@ const MARK_DIP: f32 = 48.0;
 const MARK_GLYPH_DIP: f32 = 20.0;
 const MARK_FADE: Duration = FAST_EASE;
 const MARK_DISC: [u8; 4] = [0x20, 0x20, 0x20, 0xb3];
-const PLAY_GLYPH: char = '\u{F5B0}';
 /// Clip bar icon glyphs for cross-fade tracking (matching `snip_render::clip_bar`).
 const PLAY_ICON: char = '\u{F5B0}';
 const PAUSE_ICON: char = '\u{F8AE}';
@@ -356,7 +352,7 @@ fn paint_play_mark_opaque(p: &mut Painter<'_>, c: PointF, r: f32, glyph: f32) {
     };
     let mut buf = [0u8; 4];
     p.text(
-        PLAY_GLYPH.encode_utf8(&mut buf),
+        PLAY_ICON.encode_utf8(&mut buf),
         RectF {
             left: c.x - r,
             top: c.y - r,
@@ -375,12 +371,6 @@ pub(super) fn settled_presence(category: Category, animate: bool, now: Instant) 
     let past = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
     p.set(true, past);
     p
-}
-
-/// How far `p` is into its opening as `ClipLook`'s motion wants it: `None` once settled
-/// in, 0.0 once gone.
-fn reveal_of(p: &Presence, now: Instant) -> Option<f32> {
-    appear_of(p, now).map(|a| a.opacity)
 }
 
 /// How a flyout of `p` looks at `now` while it opens or closes: its opacity and its slide
@@ -402,54 +392,6 @@ fn set_flyout_motion(m: &mut Motion, p: &Presence, now: Instant) {
     let a = appear_of(p, now);
     m.flyout_reveal = a.map(|a| a.opacity);
     m.flyout_slide = a.map(|a| a.slide);
-}
-
-/// A flyout that slides on whole pixels as it opens (the volume flyout, the GIF panel): a
-/// [`FLYOUT`] presence, whose opening slide lands as every flyout's does (4 DIPs past its
-/// place, stopping there), in place about 35 ms in, early in its fade. The landing lives in
-/// the presence, so a flyout closed half-way leaves from the slide it showed.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct SlideFlyout {
-    presence: Presence,
-}
-
-impl SlideFlyout {
-    /// Not shown. `animate` is Windows' "Animation effects" setting.
-    pub(super) fn new(animate: bool) -> SlideFlyout {
-        SlideFlyout {
-            presence: Presence::new(FLYOUT, animate),
-        }
-    }
-
-    /// Its presence, for what reads its opacity alone.
-    pub(super) fn presence(&self) -> &Presence {
-        &self.presence
-    }
-
-    /// Whether it shows (or is on its way in).
-    pub(super) fn shown(&self) -> bool {
-        self.presence.shown()
-    }
-
-    /// Windows' "Animation effects" turned `on` or off ([`Presence::set_enabled`]).
-    pub(super) fn set_enabled(&mut self, on: bool) {
-        self.presence.set_enabled(on);
-    }
-
-    /// Whether it still moves at `now`.
-    pub(super) fn running(&self, now: Instant) -> bool {
-        self.presence.running(now)
-    }
-
-    /// It begins to open (`true`) or to close at `now`, from how it looks then.
-    pub(super) fn set(&mut self, shown: bool, now: Instant) {
-        self.presence.set(shown, now);
-    }
-
-    /// Sets `m`'s flyout motion to how it looks at `now` ([`set_flyout_motion`]).
-    pub(super) fn set_motion(&self, m: &mut Motion, now: Instant) {
-        set_flyout_motion(m, &self.presence, now);
-    }
 }
 
 /// Wakes the helper's loop from a worker thread.
@@ -1273,7 +1215,7 @@ struct State {
     handle_hover: Option<ControlId>,
     handle_blends: [StateBlend; 2],
     flyout: Option<VolumeFlyout>,
-    flyout_presence: SlideFlyout,
+    flyout_presence: Presence,
     flyout_anims: BarAnimations,
     volume_slider_hover: bool,
     volume_thumb: ScalarBlend,
@@ -1912,7 +1854,7 @@ impl State {
             handle_hover: None,
             handle_blends: [StateBlend::new(ControlState::Normal); 2],
             flyout: None,
-            flyout_presence: SlideFlyout::new(animate),
+            flyout_presence: Presence::new(FLYOUT, animate),
             flyout_anims: BarAnimations::new(animate),
             volume_slider_hover: false,
             volume_thumb: ScalarBlend::new(6.0, STATE_BLEND),
@@ -2721,10 +2663,6 @@ impl State {
             warn!("clip: cannot resize the swap chain: {e}");
         }
         self.relayout();
-        self.backdrop = Backdrop::new(0.0);
-        self.toast_backdrop = Backdrop::new(0.0);
-        self.gif.new_backdrops();
-        self.delete_ask.new_backdrop();
         if self.shown {
             // Painted at once, so a drag of the window's edge shows each size.
             self.paint(Instant::now());
@@ -2775,11 +2713,6 @@ impl State {
         self.dark = snip_win::is_dark_mode();
         self.accent = snip_render::contrast::accent_for_theme(self.dark);
         self.mica = mica_or_solid(self.hwnd.0 as isize, self.dark);
-        self.backdrop = Backdrop::new(0.0);
-        self.toast_backdrop = Backdrop::new(0.0);
-        self.tip_backdrop = Backdrop::new(0.0);
-        self.gif.new_backdrops();
-        self.delete_ask.new_backdrop();
         self.tip = None;
         self.whole = true;
     }
@@ -3086,7 +3019,7 @@ impl State {
         if self.tip_warm.is_some_and(|r| !r.contains(p)) {
             self.tip_warm = None;
         }
-        let mut tip = None;
+        let mut tip;
         let open = self.flyout_presence.shown();
         if let Some(f) = self.flyout.as_mut().filter(|_| open) {
             if f.bar.hover(Some(p)) {
@@ -3112,9 +3045,7 @@ impl State {
             if self.bar.hover(Some(p)) {
                 self.parts.push(self.time_area());
             }
-            if tip.is_none() {
-                tip = self.bar.hit(p);
-            }
+            tip = self.bar.hit(p);
         }
         let over = !self.flyout_open() && self.on_timeline(p);
         let handle = if over { self.handle_at(p) } else { None };
@@ -3353,7 +3284,6 @@ impl State {
             self.set_focus(Some(ControlId::ClipMute));
         }
         self.bar.hover(None);
-        self.backdrop = Backdrop::new(0.0);
         if let Some(r) = self.flyout_area() {
             self.parts.push(r);
         }
@@ -4222,6 +4152,9 @@ impl State {
                 self.whole = true;
                 self.backdrop = Backdrop::new(0.0);
                 self.toast_backdrop = Backdrop::new(0.0);
+                self.tip_backdrop = Backdrop::new(0.0);
+                self.gif.new_backdrops();
+                self.delete_ask.new_backdrop();
                 self.tip = None;
                 if resume.is_some() {
                     info!("clip: graphics device recovered; the player opens again");
@@ -4514,7 +4447,7 @@ impl State {
             }
             if need_flyout && let Some(f) = &self.flyout {
                 let mut m = self.flyout_anims.motion(now);
-                self.flyout_presence.set_motion(&mut m, now);
+                set_flyout_motion(&mut m, &self.flyout_presence, now);
                 let look = ClipLook { motion: &m, ..look };
                 let vol_thumb = self.volume_thumb.at(now, self.animate);
                 let mute_fade = self
@@ -5061,15 +4994,15 @@ mod tests {
     #[test]
     fn an_opening_flyout_lands_on_whole_pixels_without_a_late_last_step() {
         let frame = Duration::from_nanos(1_000_000_000 / 240);
-        let slide_at = |f: &SlideFlyout, at: Instant| {
+        let slide_at = |f: &Presence, at: Instant| {
             let mut m = Motion::SETTLED;
-            f.set_motion(&mut m, at);
+            set_flyout_motion(&mut m, f, at);
             m.flyout_slide
         };
         for scale in [100, 125, 150, 200, 250] {
             let px = dip_to_px(snip_render::FLYOUT_SLIDE_DIP, scale) as f32;
             let t0 = Instant::now();
-            let mut f = SlideFlyout::new(true);
+            let mut f = Presence::new(FLYOUT, true);
             f.set(true, t0);
             let mut shown = None;
             let mut steps = Vec::new();
@@ -5089,7 +5022,7 @@ mod tests {
             );
         }
         let t0 = Instant::now();
-        let mut f = SlideFlyout::new(true);
+        let mut f = Presence::new(FLYOUT, true);
         f.set(true, t0);
         let out = t0 + Duration::from_millis(400);
         f.set(false, out);
@@ -5109,16 +5042,16 @@ mod tests {
     /// at any point during opening or closing.
     #[test]
     fn a_flyout_turned_half_way_goes_on_from_the_slide_it_showed() {
-        let slide_at = |f: &SlideFlyout, at: Instant| {
+        let slide_at = |f: &Presence, at: Instant| {
             let mut m = Motion::SETTLED;
-            f.set_motion(&mut m, at);
+            set_flyout_motion(&mut m, f, at);
             m.flyout_slide.unwrap_or(1.0)
         };
         for hz in [60u64, 240] {
             let frame = Duration::from_nanos(1_000_000_000 / hz);
             for turn in [1u32, 2, 4, 10] {
                 let t0 = Instant::now();
-                let mut f = SlideFlyout::new(true);
+                let mut f = Presence::new(FLYOUT, true);
                 f.set(true, t0);
                 let at = t0 + frame * turn;
                 let before = slide_at(&f, at);
@@ -5659,25 +5592,6 @@ mod tests {
         assert_eq!(trimming_text(40), "Trimming 40%");
     }
 
-    /// While a trim runs the handles are locked: a drag (mouse or keys) moves nothing, so
-    /// what shows is the range being written.
-    #[test]
-    fn handles_do_not_move_while_a_trim_runs() {
-        use ControlId::TrimStart;
-        let r = TrimRange {
-            first: 100,
-            last: 400,
-        };
-        assert_eq!(
-            handle_target(r, false, TrimStart, 137, 600, 30),
-            Some(TrimRange {
-                first: 137,
-                last: 400
-            })
-        );
-        assert_eq!(handle_target(r, true, TrimStart, 137, 600, 30), None);
-    }
-
     /// The timeline's tooltip names the frame a click there seeks to: in trim mode, held
     /// inside the kept part.
     #[test]
@@ -5923,8 +5837,7 @@ mod tests {
     }
 
     /// The focus before the clip bar: the thumb with a clip loaded; in trim mode the two
-    /// handles, none while a trim runs. Trim mode opened from the keyboard puts the focus
-    /// on the start handle; from the mouse, nowhere.
+    /// handles, none while a trim runs.
     #[test]
     fn trim_mode_focus_goes_through_the_handles() {
         use ControlId::*;
@@ -5955,8 +5868,6 @@ mod tests {
                 TrimStart, TrimEnd, ClipPlay, TrimCancel, TrimApply, TrimStart
             ]
         );
-        assert_eq!(entry_focus(true), Some(TrimStart));
-        assert_eq!(entry_focus(false), None);
     }
 
     /// A player's drop waits for its thread: it happens elsewhere, never on the window's.

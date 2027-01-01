@@ -91,11 +91,6 @@ pub fn backdrop_type(hwnd: isize) -> Option<i32> {
 /// colour, changes.
 const THEME_AREA: &str = "ImmersiveColorSet";
 
-/// Whether a `WM_SETTINGCHANGE` naming `area` is a theme change.
-pub fn is_theme_area(area: &str) -> bool {
-    area == THEME_AREA
-}
-
 /// Whether the window message `msg` with `lparam` tells that the theme (dark or light) or
 /// the accent colour changed: `WM_SETTINGCHANGE` naming "ImmersiveColorSet". A window that
 /// follows the theme reads it again ([`crate::is_dark_mode`]) and calls [`set_dark_frame`].
@@ -109,7 +104,7 @@ pub fn is_theme_change(msg: u32, lparam: isize) -> bool {
     // SAFETY: for WM_SETTINGCHANGE a non-zero lParam points to a NUL-terminated string that
     // lives while the message is handled (Windows' documentation of the message).
     let area = unsafe { PCWSTR(lparam as *const u16).to_string() };
-    area.is_ok_and(|a| is_theme_area(&a))
+    area.is_ok_and(|a| a == THEME_AREA)
 }
 
 #[cfg(test)]

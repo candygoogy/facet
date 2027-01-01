@@ -198,7 +198,7 @@ struct HdrConverter {
     /// The caller device these objects belong to.
     device: ID3D11Device,
     context1: ID3D11DeviceContext1,
-    multithread: Option<ID3D11Multithread>,
+    multithread: ID3D11Multithread,
     state: ID3DDeviceContextState,
     params: ID3D11Buffer,
     /// The white scale `params` holds, to skip the upload when it has not changed.
@@ -217,22 +217,19 @@ static CONVERTER: Mutex<Option<HdrConverter>> = Mutex::new(None);
 /// Holds the device's `ID3D11Multithread` lock and swaps in the converter's context state;
 /// swaps the caller's state back and releases the lock on drop (early returns included).
 struct ContextScope<'a> {
-    multithread: Option<&'a ID3D11Multithread>,
+    multithread: &'a ID3D11Multithread,
     context1: &'a ID3D11DeviceContext1,
     previous: Option<ID3DDeviceContextState>,
 }
 
 impl<'a> ContextScope<'a> {
     fn enter(
-        multithread: Option<&'a ID3D11Multithread>,
+        multithread: &'a ID3D11Multithread,
         context1: &'a ID3D11DeviceContext1,
         state: &ID3DDeviceContextState,
     ) -> ContextScope<'a> {
-        if let Some(mt) = multithread {
-            // SAFETY: a live interface on the device's immediate context; paired with `Leave`
-            // in `Drop`.
-            unsafe { mt.Enter() };
-        }
+        // SAFETY: a live interface on the immediate context, paired with `Leave` in `Drop`.
+        unsafe { multithread.Enter() };
         let mut previous = None;
         // SAFETY: `context1` and `state` belong to the same device; `previous` is a valid out
         // pointer, swapped back in `Drop` under the same lock.
@@ -252,10 +249,8 @@ impl Drop for ContextScope<'_> {
             // lock; restoring it returns the caller's state as it was.
             unsafe { self.context1.SwapDeviceContextState(&prev, None) };
         }
-        if let Some(mt) = self.multithread {
-            // SAFETY: matches `Enter` in `ContextScope::enter`.
-            unsafe { mt.Leave() };
-        }
+        // SAFETY: matches `Enter` in `ContextScope::enter`.
+        unsafe { self.multithread.Leave() };
     }
 }
 
@@ -265,7 +260,7 @@ impl HdrConverter {
     fn create_for(gpu: &Gpu<'_>) -> Option<Self> {
         let device1: ID3D11Device1 = gpu.device.cast().ok()?;
         let context1: ID3D11DeviceContext1 = gpu.context.cast().ok()?;
-        let multithread = gpu.context.cast::<ID3D11Multithread>().ok();
+        let multithread = gpu.context.cast::<ID3D11Multithread>().ok()?;
         let (mut vs, mut ps, mut params, mut state) = (None, None, None, None);
         let cb_desc = D3D11_BUFFER_DESC {
             ByteWidth: 16,
@@ -301,7 +296,7 @@ impl HdrConverter {
         }
         let (vs, ps, params, state) = (vs?, ps?, params?, state?);
         {
-            let _scope = ContextScope::enter(multithread.as_ref(), &context1, &state);
+            let _scope = ContextScope::enter(&multithread, &context1, &state);
             // SAFETY: every object is live on this device; the bindings stay in `state`, which
             // starts out with default state, for every later draw.
             unsafe {
@@ -420,7 +415,7 @@ pub(crate) fn convert_hdr_to_sdr(
     };
     {
         // The copy of a frame without shader binding, if any, runs under the same lock.
-        let _scope = ContextScope::enter(conv.multithread.as_ref(), &conv.context1, &conv.state);
+        let _scope = ContextScope::enter(&conv.multithread, &conv.context1, &conv.state);
         let srv = source_view(gpu, src)?;
         // SAFETY: every object is live on `gpu.device`; the constant data is the 16 bytes of
         // `params`; the views are unbound again before `_scope` restores the caller's state.
@@ -471,10 +466,9 @@ const WARM_SIDE: u32 = 8;
 /// Makes the converter on `device` ahead of the first HDR capture, so that capture does not
 /// make its shaders, buffer and context state on the key's path, then converts one tiny
 /// picture without waiting. Drivers finish a shader at its first draw. Call this on
-/// the thread that draws on
-/// the device's immediate context (the pipeline is bound there, inside the converter's own
-/// context state). True when the converter is ready.
-pub(crate) fn warm(device: &ID3D11Device) -> bool {
+/// the thread that draws with the device's immediate context. The pipeline is bound
+/// there, inside the converter's own context state. True when the converter is ready.
+pub fn warm(device: &ID3D11Device) -> bool {
     // SAFETY: a plain getter on a live device.
     let Ok(context) = (unsafe { device.GetImmediateContext() }) else {
         return false;
@@ -484,24 +478,17 @@ pub(crate) fn warm(device: &ID3D11Device) -> bool {
         context: &context,
         owns_context: true,
     };
-    let made = {
-        let mut guard = CONVERTER.lock().unwrap_or_else(PoisonError::into_inner);
-        converter_for(&mut guard, &gpu).is_some()
-    };
     let black = [0u8; (WARM_SIDE * WARM_SIDE * 8) as usize];
-    made && gpu
-        .texture(
-            WARM_SIDE,
-            WARM_SIDE,
-            DXGI_FORMAT_R16G16B16A16_FLOAT,
-            Use::Shown,
-            Some(&black),
-        )
-        .ok()
-        .and_then(|src| {
-            convert_hdr_to_sdr(&gpu, &src, WARM_SIDE, WARM_SIDE, 80.0, false, &mut None)
-        })
-        .is_some()
+    gpu.texture(
+        WARM_SIDE,
+        WARM_SIDE,
+        DXGI_FORMAT_R16G16B16A16_FLOAT,
+        Use::Shown,
+        Some(&black),
+    )
+    .ok()
+    .and_then(|src| convert_hdr_to_sdr(&gpu, &src, WARM_SIDE, WARM_SIDE, 80.0, false, &mut None))
+    .is_some()
 }
 
 /// Drops the converter when its device was removed, so a lost device is not kept alive until

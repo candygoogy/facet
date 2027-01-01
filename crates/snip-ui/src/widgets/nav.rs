@@ -111,7 +111,7 @@ impl NavItem {
 
     /// Prefixed test selector (`<prefix><body>`), formatted lazily inside `debug_selector`.
     pub(crate) fn prefixed_selector(mut self, prefix: &'static str, body: &'static str) -> NavItem {
-        self.selector = Some(DebugSelector::Prefixed(prefix, body));
+        self.selector = Some(DebugSelector::PrefixedSuffixed(prefix, body, ""));
         self
     }
 

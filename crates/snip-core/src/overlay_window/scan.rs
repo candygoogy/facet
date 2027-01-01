@@ -18,7 +18,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_NULL};
 
 use super::extractor::ToastOn;
-use super::{Cancel, PendingText, Scan, Session, State, TEXT_COPIED, region_bounds};
+use super::{Cancel, PendingText, Scan, Session, State, region_bounds};
 use crate::scan_state::{self, AfterScan, QuickRedact, remove_redactions_at};
 use crate::text_actions::{
     DRAG_TO_SELECT, QrClick, ScanMask, TextActions, TextState, chip_of, qr_click, qr_hidden,
@@ -536,7 +536,7 @@ impl State {
                     && !s.is_picker()
                     && (extractor || s.markup.scan_text_on())
                 {
-                    self.show_note(ToastKind::Done, TEXT_COPIED.into());
+                    self.show_note(ToastKind::Done, snip_text::QR_TEXT_COPIED.into());
                 }
                 return;
             }

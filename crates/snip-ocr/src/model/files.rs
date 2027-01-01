@@ -32,9 +32,6 @@ pub(super) const READER: Weights = Weights {
 
 impl Weights {
     fn accepts(&self, data: &[u8]) -> bool {
-        if data.len() != self.bytes {
-            return false;
-        }
         let mut digest = [0; 32];
         // SAFETY: Windows 10+ SHA-256 pseudo-handle, no key, bounded input,
         // and a writable buffer of exactly the SHA-256 output size.

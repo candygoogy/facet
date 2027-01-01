@@ -267,7 +267,7 @@ fn watch(
         if signalled == WAIT_TIMEOUT {
             continue;
         }
-        if signalled == WAIT_OBJECT_0.offset(1)
+        if signalled == wait_object(1)
             && let Some(p) = &parent
         {
             // Rearm before opening the new path so even a second replacement
@@ -279,7 +279,7 @@ fn watch(
             // The new file may predate registration. Schedule a look, but
             // a sibling rename must never move a pending deadline.
             due.get_or_insert_with(|| Instant::now() + SETTLE);
-        } else if signalled == WAIT_OBJECT_0.offset(1 + u32::from(parent.is_some()))
+        } else if signalled == wait_object(1 + u32::from(parent.is_some()))
             && let Some(f) = &files
         {
             if !f.rearm() {
@@ -293,14 +293,8 @@ fn watch(
 }
 
 /// `WAIT_OBJECT_0 + n`.
-trait Offset {
-    fn offset(self, n: u32) -> Self;
-}
-
-impl Offset for windows::Win32::Foundation::WAIT_EVENT {
-    fn offset(self, n: u32) -> Self {
-        windows::Win32::Foundation::WAIT_EVENT(self.0 + n)
-    }
+fn wait_object(n: u32) -> windows::Win32::Foundation::WAIT_EVENT {
+    windows::Win32::Foundation::WAIT_EVENT(WAIT_OBJECT_0.0 + n)
 }
 
 #[cfg(test)]

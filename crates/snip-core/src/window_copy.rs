@@ -44,17 +44,13 @@ pub(crate) fn window_frame_from(raw: Rect, extended: Option<Rect>) -> Option<Rec
     if raw.is_empty() {
         return None;
     }
-    let frame = extended.filter(|r| !r.is_empty()).unwrap_or(raw);
-    (!frame.is_empty()).then_some(frame)
+    Some(extended.filter(|r| !r.is_empty()).unwrap_or(raw))
 }
 
 /// Cuts `frame` to the monitors of `layout`: the bounding rectangle of every part of `frame`
 /// that actually lies on a monitor. Returns `None` if `frame` is empty or does not intersect
 /// any monitor (including a dead corner of a mixed-size virtual screen).
 pub(crate) fn clip_window_to_screens(frame: Rect, layout: &Layout) -> Option<Rect> {
-    if frame.is_empty() {
-        return None;
-    }
     let mut clipped: Option<Rect> = None;
     for monitor in layout.monitors() {
         if let Some(part) = frame.intersect(&monitor.bounds) {
@@ -64,7 +60,7 @@ pub(crate) fn clip_window_to_screens(frame: Rect, layout: &Layout) -> Option<Rec
             });
         }
     }
-    clipped.filter(|r| !r.is_empty())
+    clipped
 }
 
 /// Reads the visible frame (`DWMWA_EXTENDED_FRAME_BOUNDS`, falling back to `GetWindowRect`)

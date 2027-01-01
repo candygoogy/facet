@@ -9,8 +9,8 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AccessibleAction, Anchor, AnyElement, App, Div, Edges, ElementId, Hsla, InteractiveElement,
     Interactivity, IntoElement, KeyDownEvent, MouseButton, ParentElement, RenderOnce, Role,
-    SharedString, Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled, Window,
-    anchored, canvas, deferred, div, point, px,
+    SharedString, Stateful, StatefulInteractiveElement, StyleRefinement, Styled, Window, anchored,
+    canvas, deferred, div, point, px,
 };
 
 use crate::theme::{RADIUS_CONTROL, palette};
@@ -40,6 +40,7 @@ pub enum MenuButtonKind {
 /// A button that opens a unified Facet menu through [`MenuButton::facet_menu`].
 #[derive(IntoElement)]
 pub struct MenuButton {
+    id: ElementId,
     base: Stateful<Div>,
     kind: MenuButtonKind,
     glyph: &'static str,
@@ -58,8 +59,10 @@ impl MenuButton {
         code: &'static str,
         name: impl Into<SharedString>,
     ) -> MenuButton {
+        let id = id.into();
         MenuButton {
-            base: div().id(id.into()),
+            base: div().id(id.clone()),
+            id,
             kind: MenuButtonKind::Subtle,
             glyph: code,
             glyph_size: 16.0,
@@ -94,16 +97,6 @@ impl MenuButton {
         if kind == MenuButtonKind::SplitAccent {
             self.glyph_size = 10.0;
         }
-        self
-    }
-
-    /// Registers a handler for an AccessKit action on this menu trigger button.
-    pub(crate) fn on_a11y_action(
-        mut self,
-        action: AccessibleAction,
-        listener: impl FnMut(Option<&gpui::accesskit::ActionData>, &mut Window, &mut App) + 'static,
-    ) -> MenuButton {
-        self.base = self.base.on_a11y_action(action, listener);
         self
     }
 
@@ -150,13 +143,7 @@ fn initial_enabled_ix(entries: &[MenuEntry], from_end: bool) -> Option<usize> {
 
 impl RenderOnce for FacetMenuButton {
     fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let id = self
-            .button
-            .base
-            .interactivity()
-            .element_id
-            .clone()
-            .unwrap_or_else(|| ElementId::from("menu-button"));
+        let id = self.button.id.clone();
         let slot =
             window.use_keyed_state(ElementId::from((id.clone(), "menu-slot")), cx, |_, cx| {
                 PopupSlot::new(cx)
@@ -279,6 +266,7 @@ impl InteractiveElement for MenuButton {
     }
 }
 
+impl StatefulInteractiveElement for MenuButton {}
 impl ParentElement for MenuButton {
     fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
         self.children.extend(elements);
@@ -286,14 +274,9 @@ impl ParentElement for MenuButton {
 }
 
 impl RenderOnce for MenuButton {
-    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = palette(cx);
-        let id = self
-            .base
-            .interactivity()
-            .element_id
-            .clone()
-            .unwrap_or_else(|| ElementId::from("menu-button"));
+        let id = self.id;
         let slot =
             window.use_keyed_state(ElementId::from((id.clone(), "menu-slot")), cx, |_, cx| {
                 PopupSlot::new(cx)

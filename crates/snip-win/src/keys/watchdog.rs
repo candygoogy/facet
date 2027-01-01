@@ -305,8 +305,6 @@ unsafe extern "system" fn watchdog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         WM_DESTROY => {
             // SAFETY: `hwnd` is this thread's window, being destroyed.
             unsafe {
-                let _ = KillTimer(Some(hwnd), TIMER_SELFTEST);
-                let _ = KillTimer(Some(hwnd), TIMER_CHECK);
                 let _ = WTSUnRegisterSessionNotification(hwnd);
                 PostQuitMessage(0);
             }
@@ -337,7 +335,7 @@ const NOW: Now = Now {
     session_locked: session_is_locked,
     desktop_interactive: desktop_is_interactive,
     foreground_elevated: foreground_is_elevated,
-    full_screen_app: foreground_is_full_screen,
+    full_screen_app: || full_screen_game_monitor().is_full_screen_app(),
     modifier_held,
 };
 
@@ -449,11 +447,6 @@ fn reinstall(hwnd: HWND) {
             (d.on_reinstall)();
         }
     });
-}
-
-/// True when a full-screen app (such as a game) is in front.
-fn foreground_is_full_screen() -> bool {
-    full_screen_game_monitor().is_full_screen_app()
 }
 
 /// True when any Win, Ctrl, Alt or Shift key is down.

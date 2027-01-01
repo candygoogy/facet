@@ -156,7 +156,7 @@ impl FramePanel {
             } else {
                 checked_if(checked)
             };
-            let mut c = new_control(ControlId::FrameItem(item), state);
+            let mut c = control(ControlId::FrameItem(item), state);
             c.rect = Rect {
                 left: x(l),
                 top: y(top),

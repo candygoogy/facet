@@ -229,13 +229,13 @@ pub fn place_toolbar(selection: Rect, toolbar: Size, monitor: Rect, gap_px: i32)
 
 #[test]
 fn laying_out_a_bar_allocates_only_the_final_control_list() {
-    use super::{ControlState, capture_bar::new_control};
+    use super::{ControlState, capture_bar::control};
     use ControlId::*;
 
     let group = |ids: &[ControlId]| Group {
         controls: ids
             .iter()
-            .map(|&id| (new_control(id, ControlState::Normal), BUTTON_DIP))
+            .map(|&id| (control(id, ControlState::Normal), BUTTON_DIP))
             .collect(),
         track: false,
     };

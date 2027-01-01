@@ -49,15 +49,13 @@ use gpui::SharedString;
 pub(crate) enum DebugSelector {
     /// An already-built selector string.
     Text(SharedString),
-    /// `prefix` + `body` (for example `"setting-"` + `"general.tray_icon"`).
-    Prefixed(&'static str, &'static str),
     /// `prefix` + `body` + `suffix` (for example `"setting-"` + key + `".cancel"`).
     PrefixedSuffixed(&'static str, &'static str, &'static str),
 }
 
 impl DebugSelector {
     pub(crate) fn setting(key: &'static str) -> Self {
-        Self::Prefixed("setting-", key)
+        Self::setting_suffix(key, "")
     }
 
     pub(crate) fn setting_suffix(key: &'static str, suffix: &'static str) -> Self {
@@ -70,14 +68,7 @@ impl DebugSelector {
 
     pub(crate) fn format_with(&self, extra: &str) -> String {
         match self {
-            Self::Text(s) => {
-                if extra.is_empty() {
-                    s.to_string()
-                } else {
-                    format!("{s}{extra}")
-                }
-            }
-            Self::Prefixed(prefix, body) => format!("{prefix}{body}{extra}"),
+            Self::Text(s) => format!("{s}{extra}"),
             Self::PrefixedSuffixed(prefix, body, suffix) => {
                 format!("{prefix}{body}{suffix}{extra}")
             }

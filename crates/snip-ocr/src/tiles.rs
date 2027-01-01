@@ -90,12 +90,9 @@ fn spans(len: u32, limit: u32, overlap: u32) -> Option<Vec<(i32, i32)>> {
     let span_len = (u64::from(len) + (count - 1) * u64::from(overlap)).div_ceil(count);
     let span_len = i32::try_from(span_len).ok()?;
     let step = span_len - overlap_i32;
-    if step <= 0 {
-        return None;
-    }
     let mut out = Vec::with_capacity(count_usize);
     for k in 0..count_usize {
-        let start = i32::try_from(k).ok()?.checked_mul(step)?;
+        let start = k as i32 * step;
         let end = if k + 1 == count_usize {
             len_i32
         } else {
@@ -120,9 +117,6 @@ pub(crate) fn subdivide_for_parallelism(
         return tiles;
     }
     let factor = target_count / tiles.len();
-    if factor < 2 {
-        return tiles;
-    }
     let single_row = tiles
         .iter()
         .all(|t| t.source.top == 0 && t.source.bottom == size.h as i32);
@@ -132,16 +126,10 @@ pub(crate) fn subdivide_for_parallelism(
             return tiles;
         }
         let max_row = (u64::from(size.h) + (rows_count as u64 - 1) * u64::from(overlap))
-            .div_ceil(rows_count as u64);
-        let Ok(max_row) = u32::try_from(max_row) else {
-            return tiles;
-        };
+            .div_ceil(rows_count as u64) as u32;
         let Some(rows) = spans(size.h, max_row, overlap) else {
             return tiles;
         };
-        if rows.len() < 2 || rows.len().saturating_mul(tiles.len()) > MOST_TILES {
-            return tiles;
-        }
         let mut grid = Vec::with_capacity(rows.len() * tiles.len());
         for &(top, bottom) in &rows {
             for col in &tiles {
@@ -272,17 +260,8 @@ fn join_or_add(
     has_side_by_side: bool,
 ) {
     let (top, bottom) = span(&words);
-    if !has_side_by_side {
-        lines.push(Joined {
-            words,
-            tiles: vec![me],
-            top,
-            bottom,
-        });
-        return;
-    }
     let beside = |t: &usize| matches!((sources.get(*t), sources.get(me)), (Some(a), Some(b)) if side_by_side(a, b));
-    let target = lines.iter_mut().find(|l| {
+    let target = lines.iter_mut().take_while(|_| has_side_by_side).find(|l| {
         !l.tiles.contains(&me)
             && l.tiles.iter().any(beside)
             && bottom.min(l.bottom) - top.max(l.top) > (bottom - top).min(l.bottom - l.top) / 2.0

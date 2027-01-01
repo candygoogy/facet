@@ -169,8 +169,7 @@ fn ask(folder: &Folder, r: &VideoRequest) -> VideoReply {
     loop {
         match send_as::<VideoProtocol>(&pipe, r, 12_000) {
             Ok(reply) => return reply,
-            Err(e) if Instant::now() < end => {
-                let _ = e;
+            Err(_) if Instant::now() < end => {
                 thread::sleep(Duration::from_millis(50));
             }
             Err(e) => panic!("the helper does not answer: {e:?}"),

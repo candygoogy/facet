@@ -980,20 +980,11 @@ impl ControlBar {
         }
     }
 
-    /// The front slot's width the bar should have: the time's.
-    fn wanted_px(&self) -> i32 {
-        self.fit_px
-    }
-
-    /// The bar's rectangle at rest on the screen, as laid out.
-    fn screen_rect(&self) -> Rect {
-        self.bar.rect.translate(self.origin.x, self.origin.y)
-    }
-
     /// Whether the front window is not the bar it should be: another slot width, or a
     /// layout whose rectangle the window does not have yet.
     fn reshape_wanted(&self) -> bool {
-        self.wanted_px() != self.slot_px || self.screen_rect() != self.front().rect
+        self.fit_px != self.slot_px
+            || self.bar.rect.translate(self.origin.x, self.origin.y) != self.front().rect
     }
 
     /// Lays the bar out again at `now` for its state and zone, and the tooltip fades out
@@ -1003,7 +994,7 @@ impl ControlBar {
     fn layout(&mut self, now: Instant) {
         self.fit_slot(false);
         if !self.shown {
-            self.slot_px = self.wanted_px();
+            self.slot_px = self.fit_px;
         }
         let rect = self.relay(self.slot_px);
         let was = self.front().rect;
@@ -1047,7 +1038,7 @@ impl ControlBar {
                 rect: self.wide,
             });
         }
-        let px = self.wanted_px();
+        let px = self.fit_px;
         let rect = self.relay(px);
         let dark = self.dark;
         let spare = &mut self.wins[self.swap.other()];

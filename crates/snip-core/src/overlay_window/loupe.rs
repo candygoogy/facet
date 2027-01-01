@@ -653,7 +653,7 @@ impl State {
         // and the hint's end is still to be recorded.
         let newly = moved && s.ctrl.moved();
         if newly || (s.ctrl.shown() && self.magnifier_hint_shown < HINT_TIMES) {
-            self.ctrl_showed();
+            self.ctrl_showed_from(super::Taker::Input);
         }
         self.arm_lens_timer(now);
     }
@@ -747,13 +747,6 @@ impl State {
         if let Some(s) = &mut self.session {
             s.ctrl.chord();
         }
-    }
-
-    /// Ctrl began to show the lens: in *Ctrl* mode, where it shows, the hint about it is
-    /// done with for good (its count becomes [`HINT_TIMES`], for Core to write) and fades out
-    /// if it shows.
-    fn ctrl_showed(&mut self) -> bool {
-        self.ctrl_showed_from(super::Taker::Input)
     }
 
     fn ctrl_showed_from(&mut self, taker: super::Taker) -> bool {

@@ -97,7 +97,6 @@ pub mod windows_records;
 pub use banner_click::{BannerClick, BannerWindow, FeedMessages, find_banner, unpack_point};
 pub use capture_exclusion::{
     DEMO_SHOW_CHROME_VAR, demo_show_chrome, leave_out_of_captures, leave_out_of_captures_unless,
-    show_chrome_from,
 };
 pub use clipboard_watch::{
     CopyKind, active_window_area, clipboard_has_foreign_bitmap, clipboard_has_picture,
@@ -138,8 +137,7 @@ pub use keys::{
     KeyboardHook, OverlayKey, Trigger, Watchdog, remove_keyboard_hooks,
 };
 pub use mica::{
-    MICA_ALT_BACKDROP, MICA_BACKDROP, apply_mica, backdrop_type, is_theme_area, is_theme_change,
-    set_dark_frame,
+    MICA_ALT_BACKDROP, MICA_BACKDROP, apply_mica, backdrop_type, is_theme_change, set_dark_frame,
 };
 pub use mouse_trail::{MOVE_HISTORY, MovePoint, MoveTrail, message_time, move_history_into};
 pub use pixels::sum_rows_u16;
@@ -164,17 +162,16 @@ pub use system::{
     ForegroundReplySlot, ForegroundRequest, ForegroundToken, ForegroundTry, FullScreenCheck,
     HighContrastColors, MMCSS_TASK, NotificationState, ObservedHwnds, PriorityBoost,
     RestoreForegroundRequest, RestoreReply, RestoreReplySlot, RestoreRevoke,
-    accent_color_for_theme, accent_text_colors_for_theme, acrylic_allowed, allow_foreground,
-    allow_foreground_once_ready, animations_enabled, bring_to_front, desktop_is_interactive,
-    display_target_for_monitor, energy_saver_on, full_screen_app_hwnd, full_screen_game_monitor,
-    high_contrast_colors, invalidate_monitors_cache, invalidate_monitors_if_changed, is_dark_mode,
-    is_full_screen_app, local_date_time, monitor_bounds_of, monitors, mouse_hover_time,
-    ocr_languages, open_address, opt_out_of_power_throttling, print_to_console,
-    process_created_unix_us, raise_priority, recordings_folder, recordings_path,
-    release_timer_resolution, restore_foreground_on_helper, scale_percent_of, screenshots_folder,
-    set_dpi_awareness, show_in_folder, take_foreground, take_foreground_on_helper,
-    theme_accent_colors, transparency_effects_enabled, try_foreground, videos_folder, with_mta,
-    work_area_of,
+    accent_color_for_theme, acrylic_allowed, allow_foreground, allow_foreground_once_ready,
+    animations_enabled, bring_to_front, desktop_is_interactive, display_target_for_monitor,
+    energy_saver_on, full_screen_app_hwnd, full_screen_game_monitor, high_contrast_colors,
+    invalidate_monitors_cache, invalidate_monitors_if_changed, is_dark_mode, is_full_screen_app,
+    local_date_time, monitor_bounds_of, monitors, mouse_hover_time, ocr_languages, open_address,
+    opt_out_of_power_throttling, print_to_console, process_created_unix_us, raise_priority,
+    recordings_folder, recordings_path, release_timer_resolution, restore_foreground_on_helper,
+    scale_percent_of, screenshots_folder, set_dpi_awareness, show_in_folder, take_foreground,
+    take_foreground_on_helper, theme_accent_colors, transparency_effects_enabled, try_foreground,
+    videos_folder, with_mta, work_area_of,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use system::{

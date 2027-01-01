@@ -174,7 +174,7 @@ impl Flyout {
         let mut right = 0;
         let limit = available.max(px(192.));
         let mut add = |action: FormatAction, w: i32, x: i32, y: i32, checked: bool| {
-            let mut c = new_control(ControlId::Format(action), checked_if(checked));
+            let mut c = control(ControlId::Format(action), checked_if(checked));
             c.rect = Rect {
                 left: x,
                 top: y,

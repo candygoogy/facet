@@ -267,6 +267,19 @@ pub struct Blur {
 /// step the painter blows a blur's blocks up by.
 const BLOCKS: [u32; 10] = [24, 24, 27, 27, 30, 30, 33, 36, 39, 42];
 
+/// Maximum side in pixels of a blur or pixelation block.
+pub const MAX_BLOCK_SIDE: usize = {
+    let mut max = 0;
+    let mut i = 0;
+    while i < BLOCKS.len() {
+        if BLOCKS[i] > max {
+            max = BLOCKS[i];
+        }
+        i += 1;
+    }
+    max as usize
+};
+
 /// The side of a pixelation block, in picture pixels, by [`BLOCKS`].
 /// Strengths outside 1 to 10 count as the nearest end.
 pub fn pixel_block(strength: u8) -> u32 {

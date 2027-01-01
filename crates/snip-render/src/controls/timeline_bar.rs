@@ -11,7 +11,7 @@ use snip_geometry::{Point, PointF, Rect, RectF, dip_to_px};
 
 use super::ControlId;
 use super::ControlState;
-use super::paint::{SliderParts, fade, focus_ring_around, paint_label_panel, paint_slider, theme};
+use super::paint::{SliderParts, fade, paint_focus_ring, paint_label_panel, paint_slider, theme};
 use crate::painter::{Painter, TextAlign, TextStyle, UI_FONT};
 use crate::renderer::Image;
 
@@ -256,7 +256,7 @@ fn paint_track(
             right: x + r,
             bottom: mid + r,
         };
-        focus_ring_around(p, thumb, r, scale, view.dark);
+        paint_focus_ring(p, thumb, r, scale, view.dark);
     }
 }
 
@@ -425,7 +425,7 @@ fn paint_strip(
                 );
             }
             if view.focus == Some(id) {
-                focus_ring_around(p, r, radius, scale, view.dark);
+                paint_focus_ring(p, r, radius, scale, view.dark);
             }
         }
     }

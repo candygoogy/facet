@@ -111,7 +111,7 @@ pub(crate) fn take_picture(
 }
 
 /// Desktop Duplication sessions made ahead for the monitors of a layout, for the next
-/// [`crate::freeze_quick_with_defer`]. Dropping it ends them.
+/// [`crate::freeze_quick`]. Dropping it ends them.
 pub struct WarmDuplication {
     pub(crate) device: ID3D11Device,
     pub(crate) sessions: WarmSet<IDXGIOutputDuplication>,

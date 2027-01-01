@@ -1,11 +1,6 @@
 //! Run logs and crash records. Never include captured content or file paths.
-use snip_win::run_log::{self, Role};
+use snip_win::CrashLog;
 use std::path::Path;
-
-/// Start Core's writer, keeping the returned guard until normal shutdown.
-pub fn init(logs_dir: &Path) -> Option<impl Drop> {
-    run_log::init(logs_dir, Role::Core)
-}
 
 /// Keep caught panics distinct from fatal records written by the restart handler.
 pub fn log_panics(logs_dir: &Path) {
@@ -16,9 +11,6 @@ pub fn log_panics(logs_dir: &Path) {
         default(info);
     }));
 }
-
-/// Synchronous, preopened crash records shared with the UI and video processes.
-pub use snip_win::CrashLog;
 
 #[cfg(test)]
 pub(crate) use snip_win::run_log::events;

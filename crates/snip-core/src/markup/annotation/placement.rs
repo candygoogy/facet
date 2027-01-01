@@ -2,7 +2,7 @@
 //! nor the position of the controls changes the document.
 
 use super::{
-    ControlId, Effect, FlyoutKind, FormatAction, Markup, Rect, caption_size, flyout, place_text,
+    ControlId, Effect, FlyoutKind, FormatAction, Markup, Rect, caption_size, flyout, guides,
 };
 use crate::markup::Held;
 use snip_geometry::dip_to_px;
@@ -42,7 +42,7 @@ impl Markup {
             preview.format(range, |s| s.family = name);
             let (width, height) = caption_size(&preview, d.clip.width() as f32);
             let height = height.max(preview.min_height);
-            place_text(&mut preview, d.anchor, d.clip, width, height);
+            guides::place(&mut preview, d.anchor, d.clip, width, height);
         }
         self.tools.preview_text(&self.doc, d.id, preview);
         self.absorb(Effect::Redraw, None);

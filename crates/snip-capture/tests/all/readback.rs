@@ -538,18 +538,18 @@ fn a_capture_confirmed_before_the_pointer_free_picture_waits_for_it() {
         .clean_later(0, Some(clean), Duration::from_millis(40))
         .unwrap();
     assert!(frozen.clean_pending());
-    assert_eq!(frozen.notes()[0].clean(), CleanPicture::Pending);
-    assert!(frozen.notes()[0].pointer_in_picture());
+    assert_eq!(frozen.notes()[0].clean, CleanPicture::Pending);
+    assert!(frozen.notes()[0].pointer_in_picture);
     // Not in yet: nothing changes without waiting.
     assert!(frozen.take_clean().is_empty());
     let settled = frozen.settle();
     assert_eq!(settled, vec![MonitorId(1)]);
     assert!(!frozen.clean_pending());
     let note = frozen.notes()[0];
-    assert!(matches!(note.clean(), CleanPicture::Replaced(_)));
-    assert!(!note.pointer_in_picture() && note.pointer_avoided());
+    assert!(matches!(note.clean, CleanPicture::Replaced(_)));
+    assert!(!note.pointer_in_picture && note.pointer_avoided);
     // The second monitor needed nothing.
-    assert_eq!(frozen.notes()[1].clean(), CleanPicture::NotNeeded);
+    assert_eq!(frozen.notes()[1].clean, CleanPicture::NotNeeded);
     let picture = read_region(&frozen, &Region::Rect(rect(10, 10, 11, 11))).unwrap();
     assert_eq!(picture.pixel(0, 0), Some([200, 10, 50, 255]));
 }
@@ -584,9 +584,9 @@ fn without_a_pointer_free_picture_the_first_one_stays() {
     frozen.clean_later(0, None, Duration::ZERO).unwrap();
     assert_eq!(frozen.settle(), vec![MonitorId(1)]);
     let note = frozen.notes()[0];
-    assert_eq!(note.clean(), CleanPicture::NotDelivered);
+    assert_eq!(note.clean, CleanPicture::NotDelivered);
     // A capture with the pointer beats none.
-    assert!(note.pointer_in_picture() && !note.pointer_avoided());
+    assert!(note.pointer_in_picture && !note.pointer_avoided);
     let picture = read_region(&frozen, &Region::Rect(rect(10, 10, 11, 11))).unwrap();
     assert_eq!(picture.pixel(0, 0), Some([10, 10, 50, 255]));
 }
@@ -607,12 +607,12 @@ fn only_the_pointers_part_of_the_pointer_free_picture_is_taken() {
         .unwrap();
     assert_eq!(frozen.settle(), vec![MonitorId(2)]);
     let note = frozen.notes()[1];
-    assert!(matches!(note.clean(), CleanPicture::Replaced(_)));
+    assert!(matches!(note.clean, CleanPicture::Replaced(_)));
     assert_eq!(
-        note.clean_fit(),
+        note.clean_fit,
         Some(CleanFit::Pointer([part, Rect::default()]))
     );
-    assert!(!note.pointer_in_picture() && note.pointer_avoided());
+    assert!(!note.pointer_in_picture && note.pointer_avoided);
     let at = |x, y| {
         read_region(&frozen, &Region::Rect(rect(x, y, x + 1, y + 1)))
             .unwrap()
@@ -645,9 +645,9 @@ fn a_pointer_free_picture_that_differs_around_the_pointer_is_not_pasted_in() {
         .unwrap();
     assert_eq!(frozen.settle(), vec![MonitorId(2)]);
     let note = frozen.notes()[1];
-    assert_eq!(note.clean(), CleanPicture::NotDelivered);
-    assert!(matches!(note.clean_fit(), Some(CleanFit::Kept(_))));
-    assert!(note.pointer_in_picture() && !note.pointer_avoided());
+    assert_eq!(note.clean, CleanPicture::NotDelivered);
+    assert!(matches!(note.clean_fit, Some(CleanFit::Kept(_))));
+    assert!(note.pointer_in_picture && !note.pointer_avoided);
     let picture = read_region(&frozen, &Region::Rect(rect(64 + 4, 4, 64 + 5, 5))).unwrap();
     assert_eq!(picture.pixel(0, 0), Some([68, 4, 100, 255]));
 }

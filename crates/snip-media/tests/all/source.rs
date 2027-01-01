@@ -92,7 +92,7 @@ fn zone_frames_arrive_and_count_up() {
             }
         }
     }
-    source.close();
+    drop(source);
     assert!(counters.len() >= 120, "{} frames in 3 s", counters.len());
     assert!(
         counters.windows(2).all(|w| w[1] > w[0]),
@@ -133,7 +133,7 @@ fn window_keeps_its_size_after_a_resize() {
             seen += 1;
         }
     }
-    source.close();
+    drop(source);
     assert!(seen > 0, "no frame after the resize");
 }
 
@@ -148,7 +148,7 @@ fn closing_the_window_reports_target_closed() {
     unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
     let got = next_notice(&mut source, Duration::from_secs(1));
     assert!(matches!(got, Some(SourceEvent::TargetClosed)), "{got:?}");
-    source.close();
+    drop(source);
 }
 
 #[test]
@@ -166,5 +166,5 @@ fn minimising_and_restoring_are_reported() {
     let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
     let got = next_notice(&mut source, Duration::from_secs(1));
     assert!(matches!(got, Some(SourceEvent::TargetRestored)), "{got:?}");
-    source.close();
+    drop(source);
 }

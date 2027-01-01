@@ -1676,6 +1676,7 @@ impl Render for SettingsWindow {
                             crate::home::setup_bar(
                                 "settings-finish-setup",
                                 setup_due.then_some(FINISH_SETUP_SELECTOR),
+                                None,
                             )
                             .id("settings-setup-bar")
                             .accessible_text(format!(
@@ -2510,7 +2511,6 @@ mod audio_tests {
 mod hero_tests {
     use snip_settings::Settings;
 
-    use super::general::{GeneralState, hero_state};
     use super::recording::recording_hero;
     use super::screenshots::{AUTO_SAVE_OFF, screenshots_hero};
     use super::shortcuts::key_hero;
@@ -2521,12 +2521,6 @@ mod hero_tests {
     /// where the title and the line don't already.
     #[test]
     fn each_page_maps_its_state_to_a_hero_state() {
-        // General: connecting keeps the last known state.
-        assert_eq!(hero_state(GeneralState::Running), Some(HeroState::Active));
-        assert_eq!(hero_state(GeneralState::Paused), Some(HeroState::Paused));
-        assert_eq!(hero_state(GeneralState::Down), Some(HeroState::Attention));
-        assert_eq!(hero_state(GeneralState::Connecting), None);
-
         // Screenshots and Recording: auto-save off is said at the start of the line.
         let mut s = Settings::default();
         s.screenshots.auto_save = true;

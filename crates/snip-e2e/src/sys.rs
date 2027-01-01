@@ -43,6 +43,7 @@ use windows::Win32::System::Threading::{
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_READ, QueryFullProcessImageNameW,
     TerminateProcess, WaitForSingleObject,
 };
+use windows::Win32::System::Time::FileTimeToSystemTime;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
@@ -626,18 +627,12 @@ pub fn windows_of(pid: u32, class: &str) -> Vec<isize> {
 /// `pid` take the foreground ([`crate::PATTERN_GRANT_FOREGROUND`]). True when it did; the
 /// right lasts until the next input not meant for `pid` (`AllowSetForegroundWindow`).
 pub fn ask_grant_foreground(hwnd: isize, pid: u32) -> bool {
-    ask_window(hwnd, crate::PATTERN_GRANT_FOREGROUND, pid as usize, 0) == 1
+    send_window_cmd(hwnd, crate::PATTERN_GRANT_FOREGROUND, pid as usize, 0) == 1
 }
 
 /// The test overlay's answer, or zero when busy or gone.
 pub fn overlay_probe(hwnd: isize, question: usize, arg: isize) -> usize {
-    ask_window(hwnd, snip_win::overlay_probe::MESSAGE, question, arg)
-}
-
-/// Sends a synchronous command or query to a `pattern.exe` window (`WM_APP + ...`), returning
-/// its `LRESULT` or 0 on timeout/failure.
-pub fn send_window_cmd(hwnd: isize, msg: u32, wp: usize, lp: isize) -> usize {
-    ask_window(hwnd, msg, wp, lp)
+    send_window_cmd(hwnd, snip_win::overlay_probe::MESSAGE, question, arg)
 }
 
 /// Measures a synchronous `WM_NULL` round-trip to `hwnd` (in milliseconds) without changing
@@ -864,7 +859,8 @@ impl Drop for ClipboardHold {
     }
 }
 
-fn ask_window(hwnd: isize, msg: u32, wp: usize, lp: isize) -> usize {
+/// Sends a synchronous command or query, returning its `LRESULT` or 0 on timeout or failure.
+pub fn send_window_cmd(hwnd: isize, msg: u32, wp: usize, lp: isize) -> usize {
     let mut result = 0usize;
     // SAFETY: a plain call; the result is written to a live local. A vanished window makes
     // it return 0.
@@ -1358,8 +1354,11 @@ fn path_and_start(pid: u32) -> (Option<String>, Option<String>) {
     // SAFETY: the times are live locals; `h` is a valid process handle.
     let started = unsafe { GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) }
         .ok()
-        .map(|()| {
-            crate::filetime_utc((u64::from(c.dwHighDateTime) << 32) | u64::from(c.dwLowDateTime))
+        .and_then(|()| {
+            let mut utc = SYSTEMTIME::default();
+            // SAFETY: the creation time and the output buffer are live locals.
+            unsafe { FileTimeToSystemTime(&c, &mut utc) }.ok()?;
+            Some(utc_iso(utc))
         });
     // SAFETY: `h` came from OpenProcess and is not used afterwards.
     let _ = unsafe { CloseHandle(h) };
@@ -1561,6 +1560,10 @@ pub fn windows_build() -> String {
 pub fn utc_now_iso() -> String {
     // SAFETY: plain call.
     let t: SYSTEMTIME = unsafe { GetSystemTime() };
+    utc_iso(t)
+}
+
+fn utc_iso(t: SYSTEMTIME) -> String {
     format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond

@@ -160,7 +160,7 @@ fn the_overlay_opens_before_the_pointer_free_picture_and_swaps_it_in() {
     assert!(state.capture_excluded);
     assert_eq!(affinity(state.windows[0].hwnd), WDA_EXCLUDEFROMCAPTURE.0);
     let frozen = state.session.as_ref().and_then(|s| s.frozen.as_ref());
-    let note = frozen.map(|f| f.notes()[0].clean());
+    let note = frozen.map(|f| f.notes()[0].clean);
     assert!(matches!(note, Some(CleanPicture::Replaced(_))), "{note:?}");
 }
 

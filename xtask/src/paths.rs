@@ -17,10 +17,7 @@ pub struct Leak {
     pub text: String,
 }
 
-/// First half of the workspace folder name, split so this file never matches itself.
-const WORK_PREFIX: &[u8] = b"work";
-/// Second half of the workspace folder name, split so this file never matches itself.
-const WORK_SUFFIX: &[u8] = b"space";
+const WORKSPACE: &str = "workspace";
 
 /// Returns `(line_number, trimmed_line)` for every line in `text` that contains a local
 /// drive-letter workspace path (case-insensitive, with `\` or `/`).
@@ -32,7 +29,7 @@ pub fn scan_text(text: &str) -> Vec<(usize, String)> {
     }
     let mut hits = Vec::new();
     for (idx, line) in text.lines().enumerate() {
-        if line_has_leak(line.as_bytes()) {
+        if line_has_leak(line) {
             hits.push((idx + 1, line.trim().to_owned()));
         }
     }
@@ -91,28 +88,13 @@ pub fn check_repo(root: &Path) -> Result<Vec<Leak>, String> {
     Ok(leaks)
 }
 
-/// True when `bytes` contains `d:` followed by one or more `\` or `/` and the workspace
+/// True when `line` contains `d:` followed by one or more `\` or `/` and the workspace
 /// folder name (ASCII case-insensitive).
-fn line_has_leak(bytes: &[u8]) -> bool {
-    let word_len = WORK_PREFIX.len() + WORK_SUFFIX.len();
-    let mut i = 0;
-    while i + 2 + word_len <= bytes.len() {
-        if bytes[i].eq_ignore_ascii_case(&b'd') && bytes[i + 1] == b':' {
-            let mut j = i + 2;
-            while j < bytes.len() && (bytes[j] == b'\\' || bytes[j] == b'/') {
-                j += 1;
-            }
-            if j > i + 2
-                && j + word_len <= bytes.len()
-                && bytes[j..j + WORK_PREFIX.len()].eq_ignore_ascii_case(WORK_PREFIX)
-                && bytes[j + WORK_PREFIX.len()..j + word_len].eq_ignore_ascii_case(WORK_SUFFIX)
-            {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
+fn line_has_leak(line: &str) -> bool {
+    line.to_ascii_lowercase().split("d:").skip(1).any(|s| {
+        let folder = s.trim_start_matches(['/', '\\']);
+        folder.len() < s.len() && folder.starts_with(WORKSPACE)
+    })
 }
 
 #[cfg(test)]
@@ -127,7 +109,7 @@ mod tests {
                 let expected: Vec<_> = text
                     .lines()
                     .enumerate()
-                    .filter(|(_, line)| line_has_leak(line.as_bytes()))
+                    .filter(|(_, line)| line_has_leak(line))
                     .map(|(i, line)| (i + 1, line.trim().to_owned()))
                     .collect();
                 assert_eq!(scan_text(&text), expected);

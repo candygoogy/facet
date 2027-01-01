@@ -288,69 +288,32 @@ impl AccentTextColors {
     }
 }
 
-/// Reads Windows' WinUI 3 accent colour (as BGRA) and accent text shades for `dark` mode in
-/// a single `UISettings` query. Falls back to Windows' default blue when `UISettings` is
-/// unavailable.
-pub fn theme_accent_colors(dark: bool) -> ([u8; 4], AccentTextColors) {
+/// Reads Windows' WinUI 3 accent text shades in a single `UISettings` query.
+/// Falls back to Windows' default blue shades when `UISettings` is unavailable.
+pub fn theme_accent_colors(dark: bool) -> AccentTextColors {
     let fallback_text = AccentTextColors::fallback(dark);
-    let fallback_bgra = if dark {
-        [0xFF, 0xC2, 0x4C, 0xFF]
-    } else {
-        [0xB8, 0x5F, 0x00, 0xFF]
-    };
     let Ok(settings) = UISettings::new() else {
-        return (fallback_bgra, fallback_text);
+        return fallback_text;
     };
     let read_rgb = |kind: UIColorType, def: [u8; 3]| -> [u8; 3] {
         settings
             .GetColorValue(kind)
             .map_or(def, |c| [c.R, c.G, c.B])
     };
-    let read_bgra_and_rgb = |kind: UIColorType, def_bgra: [u8; 4], def_rgb: [u8; 3]| {
-        settings
-            .GetColorValue(kind)
-            .map_or((def_bgra, def_rgb), |c| {
-                ([c.B, c.G, c.R, c.A], [c.R, c.G, c.B])
-            })
-    };
     if dark {
         let light3 = read_rgb(UIColorType::AccentLight3, fallback_text.primary);
-        let (bgra, light2) = read_bgra_and_rgb(
-            UIColorType::AccentLight2,
-            fallback_bgra,
-            fallback_text.tertiary,
-        );
-        (
-            bgra,
-            AccentTextColors {
-                primary: light3,
-                secondary: light3,
-                tertiary: light2,
-            },
-        )
+        AccentTextColors {
+            primary: light3,
+            secondary: light3,
+            tertiary: read_rgb(UIColorType::AccentLight2, fallback_text.tertiary),
+        }
     } else {
-        let primary = read_rgb(UIColorType::AccentDark2, fallback_text.primary);
-        let secondary = read_rgb(UIColorType::AccentDark3, fallback_text.secondary);
-        let (bgra, tertiary) = read_bgra_and_rgb(
-            UIColorType::AccentDark1,
-            fallback_bgra,
-            fallback_text.tertiary,
-        );
-        (
-            bgra,
-            AccentTextColors {
-                primary,
-                secondary,
-                tertiary,
-            },
-        )
+        AccentTextColors {
+            primary: read_rgb(UIColorType::AccentDark2, fallback_text.primary),
+            secondary: read_rgb(UIColorType::AccentDark3, fallback_text.secondary),
+            tertiary: read_rgb(UIColorType::AccentDark1, fallback_text.tertiary),
+        }
     }
-}
-
-/// Reads Windows' WinUI 3 accent text shades for `dark` mode in a single `UISettings` query.
-/// Falls back to Windows' default blue shades when `UISettings` is unavailable.
-pub fn accent_text_colors_for_theme(dark: bool) -> AccentTextColors {
-    theme_accent_colors(dark).1
 }
 
 /// Active Windows High Contrast system colours, each as `[r, g, b]`.
@@ -1195,8 +1158,7 @@ pub fn full_screen_app_hwnd() -> Option<isize> {
         }
         NotificationState::Busy => {
             let (fg, _, covered) = foreground_window_monitor_and_cover();
-            (covered && !fg.is_invalid() && !is_shell_surface_over_monitor(state, fg))
-                .then_some(fg.0 as isize)
+            (covered && !is_shell_surface_over_monitor(state, fg)).then_some(fg.0 as isize)
         }
         _ => None,
     }
@@ -1208,9 +1170,7 @@ pub fn full_screen_app_hwnd() -> Option<isize> {
 /// the way of: the overlay opens focused over it, as over Start, and its zones stay. Only
 /// asked once the foreground covers its monitor (one cached process lookup).
 fn is_shell_surface_over_monitor(state: NotificationState, foreground: HWND) -> bool {
-    state == NotificationState::Busy
-        && !foreground.is_invalid()
-        && crate::shell_surface_of(foreground.0 as isize).is_some()
+    state == NotificationState::Busy && crate::shell_surface_of(foreground.0 as isize).is_some()
 }
 
 /// Fast check for whether a full-screen program is currently in front.
@@ -1371,10 +1331,8 @@ pub fn full_screen_game_monitor() -> FullScreenCheck {
     // normal desktop windows or `QUNS_RUNNING_D3D_FULL_SCREEN`, `is_full_screen_game()`
     // ignores `non_game_app`, so skipping `OpenProcess` + `QueryFullProcessImageNameW`
     // avoids two kernel calls on every regular desktop capture.
-    let non_game_app = state == NotificationState::Busy
-        && covers_monitor
-        && !foreground.is_invalid()
-        && is_known_non_game_window(foreground);
+    let non_game_app =
+        state == NotificationState::Busy && covers_monitor && is_known_non_game_window(foreground);
     FullScreenCheck {
         state,
         covers_monitor,
@@ -3616,12 +3574,10 @@ mod tests {
     }
 
     #[test]
-    fn theme_accent_colors_matches_individual_queries() {
+    fn tertiary_matches_the_theme_accent() {
         for dark in [false, true] {
-            let (bgra, text) = theme_accent_colors(dark);
-            assert_eq!(bgra, accent_color_for_theme(dark));
-            assert_eq!(text, accent_text_colors_for_theme(dark));
-            assert_eq!([bgra[2], bgra[1], bgra[0]], text.tertiary);
+            let [b, g, r, _] = accent_color_for_theme(dark);
+            assert_eq!([r, g, b], theme_accent_colors(dark).tertiary);
         }
     }
 

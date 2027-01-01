@@ -13,11 +13,7 @@ pub const GIF_CAP_BYTES: u64 = 6 * 1024 * 1024;
 /// The tries, in order: 800, 640, then 480 pixels wide at 24 frames a second, then 480 at
 /// 12. The first under the cap is kept.
 pub fn tries() -> [GifOptions; 4] {
-    let at = |width, quality| GifOptions {
-        quality,
-        width,
-        max_seconds: 30,
-    };
+    let at = |width, quality| GifOptions { quality, width };
     [
         at(800, GifQuality::High),
         at(640, GifQuality::High),
@@ -41,28 +37,23 @@ pub struct Made {
 /// the last one, marked over the cap, when none does.
 pub fn make_gif(mp4: &Path, gif: &Path, cap: u64) -> Result<Made, String> {
     let all = tries();
-    let mut last = None;
-    for options in all {
+    let mut i = 0;
+    loop {
+        let options = all[i];
+        i += 1;
         export_gif(mp4, None, options, gif, |_| true)
             .map_err(|e| format!("GIF of {}: {e}", mp4.display()))?;
         let bytes = std::fs::metadata(gif)
             .map_err(|e| format!("{}: {e}", gif.display()))?
             .len();
-        if bytes <= cap {
+        if bytes <= cap || i == all.len() {
             return Ok(Made {
                 options,
                 bytes,
-                over_cap: false,
+                over_cap: bytes > cap,
             });
         }
-        last = Some((options, bytes));
     }
-    let (options, bytes) = last.ok_or("no GIF try")?;
-    Ok(Made {
-        options,
-        bytes,
-        over_cap: true,
-    })
 }
 
 #[cfg(test)]

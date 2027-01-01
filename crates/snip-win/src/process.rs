@@ -36,9 +36,6 @@ pub(crate) fn open(pid: u32) -> Option<OwnedHandle> {
 /// recording helper it did not start (one that outlived an earlier Core). `None` when it
 /// has ended already or cannot be opened.
 pub fn open_to_wait(pid: u32) -> Option<OwnedHandle> {
-    if pid == 0 {
-        return None;
-    }
     let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
     // SAFETY: plain call; the handle is owned below.
     let h = unsafe { OpenProcess(access, false, pid) }.ok()?;

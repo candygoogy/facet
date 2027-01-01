@@ -198,20 +198,6 @@ fn deliver<T, E>(
         && !cancelled.load(Ordering::Acquire)
 }
 
-/// Call on the window thread, with the live editor, preview or clip HWND.
-/// Drop any previous session first. The failure callback posts to the
-/// window's mailbox and must never retain the window or access it directly.
-fn show(
-    owner: isize,
-    ready: Prepared,
-    cancelled: Arc<AtomicBool>,
-    failed: impl Fn() + Send + 'static,
-    released: Arc<dyn Fn() + Send + Sync>,
-) -> Result<Session, WinError> {
-    show_inner(HWND(owner as *mut _), ready, cancelled, failed, released)
-        .map_err(|e| WinError::from_win(FAILED, &e))
-}
-
 fn show_inner(
     hwnd: HWND,
     ready: Prepared,
@@ -349,7 +335,8 @@ impl Job {
         self.finished
     }
 
-    /// Called by the owner's wake handler. True once, when Windows opens.
+    /// Call from the owner's wake handler on the window thread with its live HWND.
+    /// Drop the previous session first. True once, when Windows opens.
     /// On error drop the job and show FAILED using the owner's usual toast.
     pub fn poll(&mut self, owner: isize) -> Result<bool, WinError> {
         let Ok(reply) = self.replies.try_recv() else {
@@ -371,17 +358,20 @@ impl Job {
                 post();
             }
         });
-        self.session = Some(show(
-            owner,
-            ready,
-            self.cancelled.clone(),
-            move || {
-                if failed.send(Reply::Failed).is_ok() {
-                    wake();
-                }
-            },
-            released,
-        )?);
+        self.session = Some(
+            show_inner(
+                HWND(owner as *mut _),
+                ready,
+                self.cancelled.clone(),
+                move || {
+                    if failed.send(Reply::Failed).is_ok() {
+                        wake();
+                    }
+                },
+                released,
+            )
+            .map_err(|e| WinError::from_win(FAILED, &e))?,
+        );
         Ok(true)
     }
 }

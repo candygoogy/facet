@@ -6,7 +6,6 @@
 //! are Snipping Tool's where it has the setting (the tool names
 //! and the colour formats as snip's capture bar has them).
 
-use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Anchor, AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, PathPromptOptions, SharedString, Styled as _, div,
@@ -104,8 +103,6 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                 sh.mode,
                 |s, v: ModeName| s.screenshots.mode = v,
                 Some(mode_icon),
-                None,
-                false,
             ))
             .into_any_element(),
         switch_card(
@@ -136,8 +133,6 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                     sh.selection_magnifier,
                     |s, v| s.screenshots.selection_magnifier = v,
                     None,
-                    None,
-                    false,
                 )),
             )
             // Only Ctrl's lens slows the pointer: the row folds away in the other modes.
@@ -184,8 +179,6 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                     sh.rectangle_zones,
                     |s, v| s.screenshots.rectangle_zones = v,
                     None,
-                    None,
-                    false,
                 )),
             )
             // With zones off there is nothing to light: the row folds away.
@@ -222,8 +215,6 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                 sh.start_tool,
                 |s, v| s.screenshots.start_tool = v,
                 None,
-                None,
-                false,
             ))
             .into_any_element(),
     ];
@@ -247,17 +238,18 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                 .dependent()
                 .disabled(!sh.auto_save)
                 .description("How screenshots are saved")
-                .child(select_control(
-                    model,
-                    "screenshots.format",
-                    "File format",
-                    &FORMATS,
-                    sh.format,
-                    |s, v| s.screenshots.format = v,
-                    None,
-                    None,
-                    !sh.auto_save,
-                )),
+                .child(
+                    select_control(
+                        model,
+                        "screenshots.format",
+                        "File format",
+                        &FORMATS,
+                        sh.format,
+                        |s, v| s.screenshots.format = v,
+                        None,
+                    )
+                    .disabled(!sh.auto_save),
+                ),
             sh.auto_save,
         );
 
@@ -283,17 +275,18 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             .disabled(!sh.picker_copy_on_click)
             .wrap_narrow()
             .description("Format copied on click")
-            .child(select_control(
-                model,
-                "screenshots.picker_copy_format",
-                "Default colour format",
-                &PICKER_FORMATS,
-                sh.picker_copy_format,
-                |s, v| s.screenshots.picker_copy_format = v,
-                None,
-                None,
-                !sh.picker_copy_on_click,
-            )),
+            .child(
+                select_control(
+                    model,
+                    "screenshots.picker_copy_format",
+                    "Default colour format",
+                    &PICKER_FORMATS,
+                    sh.picker_copy_format,
+                    |s, v| s.screenshots.picker_copy_format = v,
+                    None,
+                )
+                .disabled(!sh.picker_copy_on_click),
+            ),
             sh.picker_copy_on_click,
         );
 
@@ -376,11 +369,7 @@ pub(super) fn folder_title(path: &str) -> String {
         (None, Some(b)) => b.to_string_lossy().into_owned(),
         _ => path.to_owned(),
     };
-    if raw.contains(" > ") {
-        raw.replace(" > ", " \u{203a} ")
-    } else {
-        raw
-    }
+    raw.replace(" > ", " \u{203a} ")
 }
 
 /// What the status line says first while auto-save is off.
@@ -579,7 +568,6 @@ fn a_folder_error_leaves_try_again_for_an_unsaved_change(cx: &mut gpui::TestAppC
 
 /// A Facet drop-down bound to one setting, opening directly over its field. Items are built
 /// lazily only while the list is open (zero `Vec<MenuItem>` / closure allocations while closed).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn select_control<T: Copy + PartialEq + Send + Sync + 'static>(
     model: &Entity<Model>,
     key: &'static str,
@@ -588,8 +576,6 @@ pub(super) fn select_control<T: Copy + PartialEq + Send + Sync + 'static>(
     current: T,
     set: fn(&mut Settings, T),
     svg_for: Option<fn(T) -> &'static [u8]>,
-    placeholder: Option<SharedString>,
-    disabled: bool,
 ) -> FacetSelect {
     let selected = options.iter().position(|(v, _)| *v == current);
     let label = selected.map(|ix| SharedString::new_static(options[ix].1));
@@ -597,9 +583,7 @@ pub(super) fn select_control<T: Copy + PartialEq + Send + Sync + 'static>(
     FacetSelect::new(key, title)
         .width(SELECT_WIDTH)
         .selected(selected)
-        .disabled(disabled)
         .setting_selector(key)
-        .when_some(placeholder, |this, p| this.placeholder(p))
         .lazy_items(label, move |_| {
             options
                 .iter()

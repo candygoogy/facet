@@ -277,13 +277,6 @@ fn scrgb_white(c: Colours) -> f32 {
     }
 }
 
-/// Whether `follow()` should re-query display HDR state (`colours_of`, which runs
-/// `QueryDisplayConfig`): only when the capture's size changed or a captured window moved
-/// onto a different monitor, never on a periodic timer on the capture thread.
-pub(crate) fn should_recheck_colours(size_changed: bool, monitor_changed: bool) -> bool {
-    size_changed || monitor_changed
-}
-
 /// Whether a captured frame at `frame_time` can skip GPU copy / HDR shader work because it
 /// falls before the recorder's next open frame slot (`min_capture_time`). The first frame
 /// (`!has_last`) is never skipped.
@@ -520,18 +513,6 @@ fn is_cloaked(h: HWND) -> bool {
         )
     };
     read.is_ok() && cloaked != 0
-}
-
-/// Now, in the clock of Graphics Capture's `SystemRelativeTime` (QPC, 100 ns).
-fn now_ticks() -> Ticks {
-    crate::audio::now()
-}
-
-fn size_of_rect(r: Rect) -> Size {
-    Size {
-        w: r.width(),
-        h: r.height(),
-    }
 }
 
 /// Give Stop and the deadline a turn even when Windows keeps filling the pool
@@ -889,7 +870,7 @@ impl Source {
                     && let Some(last) = &self.last
                 {
                     return Some(SourceEvent::Frame(SourceFrame {
-                        capture_time: now_ticks(),
+                        capture_time: crate::audio::now(),
                         ..last.clone()
                     }));
                 }
@@ -918,11 +899,6 @@ impl Source {
             self.converter = Some(Converter::new(&self.device)?);
         }
         Ok(())
-    }
-
-    /// Ends the capture.
-    pub fn close(self) {
-        drop(self);
     }
 
     fn check(&mut self) -> Option<Notice> {
@@ -992,10 +968,11 @@ impl Source {
             self.pool_size
         };
         let size_changed = size != self.pool_size;
+        // Query display colours only on size or monitor changes, never on a timer.
         let mut want = self.colours;
         match &mut self.kind {
             Kind::Zone { on, .. } => {
-                if should_recheck_colours(size_changed, false) {
+                if size_changed {
                     want = colours_of(*on);
                 }
             }
@@ -1003,7 +980,7 @@ impl Source {
                 // SAFETY: a plain query.
                 let now_on = unsafe { MonitorFromWindow(*hwnd, MONITOR_DEFAULTTONEAREST) };
                 let monitor_changed = now_on != *on;
-                if should_recheck_colours(size_changed, monitor_changed) {
+                if size_changed || monitor_changed {
                     *on = now_on;
                     want = colours_of(now_on);
                 }
@@ -1042,7 +1019,7 @@ impl Source {
         let full = rect_at(0, 0, self.video);
         let p = match &self.kind {
             Kind::Zone { monitor, crop, .. } => {
-                match zone_placement(size_of_rect(*monitor), *crop, shown, self.video) {
+                match zone_placement(monitor.size(), *crop, shown, self.video) {
                     Some(p) => p,
                     None => return Ok(None),
                 }
@@ -1517,13 +1494,5 @@ mod tests {
             assert!(pool.update(wanted, false, || panic!("moved back")).is_ok());
             assert!(pool.retry_at.is_none());
         }
-    }
-
-    #[test]
-    fn colour_recheck_only_triggers_on_size_or_monitor_change() {
-        assert!(!should_recheck_colours(false, false));
-        assert!(should_recheck_colours(true, false));
-        assert!(should_recheck_colours(false, true));
-        assert!(should_recheck_colours(true, true));
     }
 }

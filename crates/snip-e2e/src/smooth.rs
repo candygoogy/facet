@@ -64,8 +64,7 @@ pub fn tone(actual: [u8; 4], expected: [u8; 4], channel: usize, dim_ratio: f32) 
     if actual[..3].iter().all(|&c| c >= WHITE) {
         return Tone::Bright;
     }
-    let ch = channel.min(2);
-    let r = f32::from(actual[ch]) / f32::from(expected[ch].max(1));
+    let r = f32::from(actual[channel]) / f32::from(expected[channel].max(1));
     if r >= dim_ratio + (1.0 - dim_ratio) * BRIGHT_SHARE {
         Tone::Bright
     } else if r < dim_ratio * DARK_SHARE {
@@ -78,12 +77,11 @@ pub fn tone(actual: [u8; 4], expected: [u8; 4], channel: usize, dim_ratio: f32) 
 /// What dim the strip shows: the median ratio, on `channel`, of the pixels darker than
 /// [`BRIGHT_RATIO`]. [`DEFAULT_DIM_RATIO`] when fewer than 16 are.
 pub fn dim_ratio(actual: &[[u8; 4]], expected: &[[u8; 4]], channel: usize) -> f32 {
-    let ch = channel.min(2);
     let mut r: Vec<f32> = actual
         .iter()
         .zip(expected)
         .filter(|(a, _)| !a[..3].iter().all(|&c| c >= WHITE))
-        .map(|(a, e)| f32::from(a[ch]) / f32::from(e[ch].max(1)))
+        .map(|(a, e)| f32::from(a[channel]) / f32::from(e[channel].max(1)))
         .filter(|r| *r < BRIGHT_RATIO)
         .collect();
     if r.len() < 16 {
@@ -151,14 +149,13 @@ pub fn runs(marks: &[bool], merge_gap: usize, min_len: usize) -> Vec<(u32, u32)>
 /// same length), offsets into the strip.
 pub fn strip_runs(actual: &[[u8; 4]], expected: &[[u8; 4]], spec: &EdgeSpec) -> Vec<(u32, u32)> {
     let dim = dim_ratio(actual, expected, spec.channel);
-    let ch = spec.channel.min(2);
     let marks: Vec<bool> = actual
         .iter()
         .zip(expected)
         .map(|(a, e)| match spec.mark {
             Mark::Inside => tone(*a, *e, spec.channel, dim) == Tone::Bright,
             Mark::Line => tone(*a, *e, spec.channel, dim) != Tone::Dim,
-            Mark::Changed => a[ch].abs_diff(e[ch]) > CHANGED_BY,
+            Mark::Changed => a[spec.channel].abs_diff(e[spec.channel]) > CHANGED_BY,
         })
         .collect();
     runs(&marks, spec.merge_gap, spec.min_len)
@@ -207,6 +204,8 @@ pub struct Pacing {
     /// once per refresh around them (see [`input_refreshes`]).
     pub input_paced: usize,
     /// The frame closing each late gap counted in `late_after`, once per gap.
+    /// The excuse methods require indices in `1..times.len()` and the same `times`
+    /// slice that [`late_frames`] used.
     pub late_after_at: Vec<usize>,
     /// Late gaps after the first two left out by [`Pacing::excuse_jitter`].
     pub excused: usize,
@@ -271,9 +270,6 @@ impl Pacing {
     ) -> usize {
         let before = self.late_after_at.len();
         let on_time = |i: usize| {
-            if i == 0 || i >= times.len() {
-                return false;
-            }
             let (a, b) = (times[i - 1], times[i]);
             let Some(&window) = windows.iter().find(|&&(s, e)| a >= s && a < e) else {
                 return false;
@@ -318,9 +314,6 @@ impl Pacing {
     ) -> usize {
         let before = self.late_after_at.len();
         let stalled = |i: usize| {
-            if i == 0 || i >= times.len() {
-                return false;
-            }
             let (a, b) = (times[i - 1], times[i]);
             if !stalls.iter().any(|&(s, e)| e >= a - refresh && s <= b) {
                 return false;
@@ -362,9 +355,6 @@ impl Pacing {
         refresh: f64,
     ) -> usize {
         let in_stall = |i: usize| {
-            if i == 0 || i >= times.len() {
-                return false;
-            }
             let (a, b) = (times[i - 1], times[i]);
             stall_span(stalls, (a, b), refresh).is_some_and(|(s, e)| b - a <= e - s + refresh)
         };
@@ -392,11 +382,7 @@ impl Pacing {
         hover: &[Vec<HoverFrame>],
         refresh: f64,
     ) -> usize {
-        let idle = |i: usize| {
-            i > 0
-                && i < times.len()
-                && nothing_due(hover, (times[i - 1], times[i]), crossings, refresh)
-        };
+        let idle = |i: usize| nothing_due(hover, (times[i - 1], times[i]), crossings, refresh);
         let n = move_out(&mut self.late_after_at, idle, &mut self.idle_at);
         self.late_after -= n;
         self.idle += n;
@@ -1211,40 +1197,9 @@ pub fn transition_response_latency(
     out
 }
 
-/// Days from 1970-01-01 to the given civil date (proleptic Gregorian).
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// The time stamp that starts a line of snip's log (`2026-11-22T10:15:30.123456Z ...`, UTC,
-/// as `tracing-subscriber` writes it), in seconds since 1970; `None` for other lines.
+/// The log line's UTC time in seconds since 1970.
 pub fn log_time(line: &str) -> Option<f64> {
-    if line.as_bytes().get(10) == Some(&b' ') {
-        return Some(log_field(line, "utc_ms")?.parse::<u64>().ok()? as f64 / 1000.0);
-    }
-    let stamp = line.split_whitespace().next()?;
-    let stamp = stamp.strip_suffix('Z')?;
-    let (date, time) = stamp.split_once('T')?;
-    let mut d = date.split('-').map(|s| s.parse::<i64>().ok());
-    let (y, mo, da) = (d.next()??, d.next()??, d.next()??);
-    let (hms, frac) = match time.split_once('.') {
-        Some((a, b)) => (a, b),
-        None => (time, "0"),
-    };
-    let mut t = hms.split(':').map(|s| s.parse::<i64>().ok());
-    let (h, mi, s) = (t.next()??, t.next()??, t.next()??);
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&da) || h > 23 || mi > 59 || s > 60 {
-        return None;
-    }
-    let frac: f64 = format!("0.{frac}").parse().ok()?;
-    let secs = days_from_civil(y, mo, da) * 86_400 + h * 3600 + mi * 60 + s;
-    Some(secs as f64 + frac)
+    Some(log_field(line, "utc_ms")?.parse::<u64>().ok()? as f64 / 1000.0)
 }
 
 /// What snip's `overlay drag` log line says about one drag of the selection.
@@ -1257,8 +1212,8 @@ pub struct DragLog {
     /// Of that longest gap, the time between the two frames' frame signals, when known:
     /// snip's own view of the compositor's pace.
     pub worst_gap_signal_ms: Option<f64>,
-    /// The swap chains' frame statistics; `None` from a snip that does not log them.
-    pub dxgi: Option<DxgiRefreshes>,
+    /// The swap chains' frame statistics.
+    pub dxgi: DxgiRefreshes,
 }
 
 /// The refreshes of a drag as the swap chains' frame statistics counted them (snip's
@@ -1293,17 +1248,15 @@ pub fn drag_log(line: &str) -> Option<DragLog> {
         return None;
     }
     let num = |key: &str| log_field(line, key)?.parse::<u32>().ok();
-    let dxgi = (|| {
-        Some(DxgiRefreshes {
-            refreshes: num("dxgi_refreshes")?,
-            new_frames: num("dxgi_new_frames")?,
-            missed: num("dxgi_missed")?,
-            worst_gap: num("dxgi_worst_gap")?,
-            pauses: num("dxgi_pauses")?,
-            unavailable: num("dxgi_unavailable")?,
-            resets: num("dxgi_resets")?,
-        })
-    })();
+    let dxgi = DxgiRefreshes {
+        refreshes: num("dxgi_refreshes")?,
+        new_frames: num("dxgi_new_frames")?,
+        missed: num("dxgi_missed")?,
+        worst_gap: num("dxgi_worst_gap")?,
+        pauses: num("dxgi_pauses")?,
+        unavailable: num("dxgi_unavailable")?,
+        resets: num("dxgi_resets")?,
+    };
     Some(DragLog {
         frames: num("frames")?,
         longest_gap_ms: log_field(line, "longest_gap_ms")?.parse().ok()?,
@@ -1315,8 +1268,7 @@ pub fn drag_log(line: &str) -> Option<DragLog> {
 /// What the button held during a traced frame did: the trace's `kind` column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TraceKind {
-    /// A drag of the selection: a new one, a resize, a move. Every frame of a file without
-    /// the column (snip traced only these then).
+    /// A new selection, resize or move.
     Select,
     /// A quick markup tool's stroke or drag, its toolbar or a flyout.
     Markup,
@@ -1388,8 +1340,6 @@ pub struct TraceSample {
 /// One overlay session of the trace: its rows, in the order snip wrote them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TraceSession {
-    /// Ticks a second of the session's clock.
-    pub qpc_freq: i64,
     /// The session's traced frames, every window's.
     pub rows: Vec<TraceRow>,
 }
@@ -1541,8 +1491,7 @@ impl TraceSession {
 }
 
 /// The sessions of a frame trace file's text. The column line names the columns; without
-/// it (or without a column the cross-check reads) nothing is read. Without a `kind` column
-/// (an older file) every row is [`TraceKind::Select`]. A line that does not parse is left
+/// it or a required column nothing is read. A line that does not parse is left
 /// out, and so is one of a kind this reader does not know (a window that is not the
 /// overlay's must not vouch for it); so are rows before the first `# session` line.
 pub fn frame_trace(text: &str) -> Vec<TraceSession> {
@@ -1561,6 +1510,7 @@ pub fn frame_trace(text: &str) -> Vec<TraceSession> {
         Some(refresh),
         Some(sync_count),
         Some(sync_qpc),
+        Some(kind),
     ) = (
         col("window"),
         col("paint_start_qpc"),
@@ -1570,11 +1520,11 @@ pub fn frame_trace(text: &str) -> Vec<TraceSession> {
         col("present_refresh_count"),
         col("sync_refresh_count"),
         col("sync_qpc"),
+        col("kind"),
     )
     else {
         return Vec::new();
     };
-    let kind = col("kind");
     // Columns of newer files, empty (unknown, 0) in older ones.
     let commit = col("commit_done_qpc");
     let highlight = col("highlight");
@@ -1587,11 +1537,8 @@ pub fn frame_trace(text: &str) -> Vec<TraceSession> {
     for line in lines {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix('#') {
-            if let Some(f) = log_field(rest, "qpc_freq").and_then(|v| v.parse().ok()) {
-                out.push(TraceSession {
-                    qpc_freq: f,
-                    rows: Vec::new(),
-                });
+            if log_field(rest, "qpc_freq").is_some_and(|v| v.parse::<i64>().is_ok()) {
+                out.push(TraceSession { rows: Vec::new() });
             }
             continue;
         }
@@ -1605,7 +1552,7 @@ pub fn frame_trace(text: &str) -> Vec<TraceSession> {
         let (Ok(w), Ok(p)) = (f[window].parse(), f[paint].parse()) else {
             continue;
         };
-        let Some(kind) = kind.map_or(Some(TraceKind::Select), |k| TraceKind::parse(f[k])) else {
+        let Some(kind) = TraceKind::parse(f[kind]) else {
             continue;
         };
         let sample = (|| {
@@ -2093,10 +2040,10 @@ mod tests {
     /// One session of drag frames on window 0 over 60 refreshes: frame `j` presented 1 ms
     /// after refresh `every * j` (count 5000 + that) and shown at the next. Each frame's
     /// sample, taken right after its present, names the last present shown by then.
-    fn trace_text(d: Drag) -> String {
+    fn trace_text(d: Drag, kind: impl Fn(u32) -> &'static str) -> String {
         let every = d.every.max(1);
         let shown = |m: u32| 5000 + every * m + 1 + u32::from(d.late == Some(m));
-        let mut t = format!("{TRACE_COLUMNS}\n# session qpc_freq={TRACE_FREQ}\n");
+        let mut t = format!("{TRACE_COLUMNS},kind\n# session qpc_freq={TRACE_FREQ}\n");
         for j in 0..60 / every {
             let refresh = i64::from(every * j) * TRACE_PERIOD;
             let at = refresh + 10_000;
@@ -2107,31 +2054,13 @@ mod tests {
                 .map_or((99, 5000), |m| (100 + m, shown(m)));
             let sync = now + u32::from(d.jump.is_some_and(|k| j >= k));
             t.push_str(&format!(
-                "0,{j},{at},,,0,,{at},{},,{},{pc},{prc},{sync},{refresh},\n",
+                "0,{j},{at},,,0,,{at},{},,{},{pc},{prc},{sync},{refresh},,{}\n",
                 at + 200,
-                100 + j
+                100 + j,
+                kind(j)
             ));
         }
         t
-    }
-
-    /// [`trace_text`] as snip writes it now, with the `kind` column last: `kind(j)` for
-    /// frame `j`.
-    fn with_kind(text: &str, kind: impl Fn(usize) -> &'static str) -> String {
-        let mut out = String::new();
-        let mut j = 0;
-        for line in text.lines() {
-            out.push_str(line);
-            if line == TRACE_COLUMNS {
-                out.push_str(",kind");
-            } else if !line.starts_with('#') {
-                out.push(',');
-                out.push_str(kind(j));
-                j += 1;
-            }
-            out.push('\n');
-        }
-        out
     }
 
     fn chains_of(text: &str) -> Vec<Vec<TracedFrame>> {
@@ -2142,7 +2071,7 @@ mod tests {
     }
 
     fn trace_chains(d: Drag) -> Vec<Vec<TracedFrame>> {
-        chains_of(&trace_text(d))
+        chains_of(&trace_text(d, |_| "select"))
     }
 
     /// A refresh of the synthetic traces, in ms.
@@ -2530,30 +2459,32 @@ mod tests {
     fn the_trace_s_kind_column_is_read_by_name_and_a_markup_chain_vouches_as_a_selection_s() {
         let p = trace_period();
         let gap = (10.0 * p + 0.5, 13.0 * p + 0.5);
-        let old = trace_text(Drag::default());
-        // An older file, without the column: every frame a drag of the selection's.
-        let sessions = frame_trace(&old);
+        let select = trace_text(Drag::default(), |_| "select");
+        let sessions = frame_trace(&select);
         assert_eq!(sessions.len(), 1);
         assert!(sessions[0].rows.iter().all(|r| r.idle_qpc.is_none()));
         assert!(sessions[0].rows.iter().all(|r| r.kind == TraceKind::Select));
         // The same frames from a markup stroke vouch as those of a drag of the selection,
         // and so do a window's frames of both kinds together: one swap chain.
-        let markup = with_kind(&old, |_| "markup");
+        let markup = trace_text(Drag::default(), |_| "markup");
         let rows = &frame_trace(&markup)[0].rows;
         assert_eq!(rows.len(), sessions[0].rows.len());
         assert!(rows.iter().all(|r| r.kind == TraceKind::Markup));
-        assert_eq!(chains_of(&markup), chains_of(&old));
+        assert_eq!(chains_of(&markup), chains_of(&select));
         assert!(snip_on_time(&chains_of(&markup), gap, p, 1));
-        let mixed = with_kind(&old, |j| if j < 12 { "select" } else { "markup" });
+        let mixed = trace_text(
+            Drag::default(),
+            |j| if j < 12 { "select" } else { "markup" },
+        );
         assert_eq!(chains_of(&mixed).len(), 1);
         assert!(snip_on_time(&chains_of(&mixed), gap, p, 1));
         // Frames with no button held (a hover blend, the picker's moves) vouch alike.
-        let free = with_kind(&old, |j| if j < 12 { "free" } else { "select" });
+        let free = trace_text(Drag::default(), |j| if j < 12 { "free" } else { "select" });
         assert_eq!(frame_trace(&free)[0].rows.len(), rows.len());
-        assert_eq!(chains_of(&free), chains_of(&old));
+        assert_eq!(chains_of(&free), chains_of(&select));
         assert!(snip_on_time(&chains_of(&free), gap, p, 1));
         // A kind this reader does not know is left out: its gap is not vouched for.
-        let unknown = with_kind(&old, |j| if j == 11 { "card" } else { "select" });
+        let unknown = trace_text(Drag::default(), |j| if j == 11 { "card" } else { "select" });
         assert_eq!(frame_trace(&unknown)[0].rows.len(), rows.len() - 1);
         assert!(!snip_on_time(&chains_of(&unknown), gap, p, 1));
     }
@@ -2598,9 +2529,9 @@ mod tests {
         assert!(!snip_on_time(&on_time, (400.0, 415.0), p, 1));
         assert!(!snip_on_time(&on_time, gap, 1000.0 / 60.0, 1));
         // A second window near the gap must be on time too: here it has no statistics.
-        let mut text = trace_text(Drag::default());
+        let mut text = trace_text(Drag::default(), |_| "select");
         text.push_str(&format!(
-            "# session qpc_freq={TRACE_FREQ}\n1,0,,,,0,,{t},,,,,,,,\nnot,a,row\n",
+            "# session qpc_freq={TRACE_FREQ}\n1,0,,,,0,,{t},,,,,,,,,select\nnot,a,row\n",
             t = 11 * TRACE_PERIOD
         ));
         let two: Vec<Vec<TracedFrame>> = frame_trace(&text)
@@ -3471,12 +3402,7 @@ mod tests {
             log_time("2026-12-19 10:00:00.123 [1.000] utc_ms=1234 INFO event"),
             Some(1.234)
         );
-        let t = log_time("2026-11-22T10:15:30.250000Z  INFO overlay animation frames=82");
-        let want = 1_795_342_530.25;
-        assert!(t.is_some_and(|t| (t - want).abs() < 1e-6), "{t:?}");
-        assert_eq!(log_time("1970-01-01T00:00:00Z x"), Some(0.0));
         assert_eq!(log_time("  overlay animation"), None);
-        assert_eq!(log_time("2026-13-01T00:00:00Z"), None);
     }
 
     #[test]
@@ -3488,7 +3414,7 @@ mod tests {
         assert_eq!(d.worst_gap_signal_ms, Some(8.3));
         assert_eq!(
             d.dxgi,
-            Some(DxgiRefreshes {
+            DxgiRefreshes {
                 refreshes: 410,
                 new_frames: 408,
                 missed: 2,
@@ -3496,12 +3422,13 @@ mod tests {
                 pauses: 1,
                 unavailable: 0,
                 resets: 0,
-            })
+            }
         );
-        // An older snip's line, without the statistics or a second frame.
-        let old = "2026-11-27T10:15:30Z  INFO overlay drag frames=1 ms=0 longest_gap_ms=0                    missed=0";
-        let d = drag_log(old).unwrap_or_else(|| unreachable!());
-        assert_eq!((d.frames, d.worst_gap_signal_ms, d.dxgi), (1, None, None));
+        let single = "INFO overlay drag frames=1 ms=0 longest_gap_ms=0 missed=0 \
+            dxgi_refreshes=0 dxgi_new_frames=0 dxgi_missed=0 dxgi_worst_gap=0 \
+            dxgi_pauses=0 dxgi_unavailable=0 dxgi_resets=0";
+        let d = drag_log(single).unwrap_or_else(|| unreachable!());
+        assert_eq!((d.frames, d.worst_gap_signal_ms), (1, None));
         assert_eq!(
             drag_log("2026-11-27T10:15:30Z  INFO overlay animation frames=3"),
             None

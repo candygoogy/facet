@@ -32,9 +32,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-#[cfg(feature = "test-support")]
-mod memory;
-
 /// One desktop test at a time: they share the screen.
 static DESKTOP: Mutex<()> = Mutex::new(());
 
@@ -379,7 +376,7 @@ fn screenshot_pointer_matches_windows_before_and_after_cleaning() {
             monitor.hdr,
             note.method,
             note.duplication_pointer.map(|p| (p.updated, p.separate)),
-            note.pointer_in_picture(),
+            note.pointer_in_picture,
             different(&clean, &expected)
         );
         results.push([changed, wrong, flicker, hide, restore, pattern_errors]);

@@ -66,36 +66,17 @@ struct CollectRectsState {
 ///
 /// Titles are not read: [`title_of`] reads the one a caller shows.
 pub fn window_snapshot() -> Vec<WindowInfo> {
-    let (mut windows, hug) = window_snapshot_quick();
+    let (mut windows, hug, _, _) = enumerate_windows(false);
     if let Some(hug) = hug {
         hug.run().apply(&mut windows);
     }
     windows
 }
 
-/// [`window_snapshot`] without its look at what frameless popups show: such a window keeps
-/// its own bounds, and the [`Hug`] that narrows it comes along (`None` when there is none),
-/// to be run off the caller's thread so the look (up to 150 ms per window, from other
-/// processes) holds up nothing.
-///
-/// A shell band window (the Search panel, Start, a jump list: [`shell_band_windows`]) is
-/// narrowed instead to the card it shows in the frozen picture (`find_cards`); until
-/// then it keeps its box, but for one spanning its monitor ([`listed_bounds`]).
-///
-/// No title is read (each one a `GetWindowTextW` and a `String` before the first frame):
-/// [`title_of`] reads the one the breadcrumb or Narrator asks for.
-pub fn window_snapshot_quick() -> (Vec<WindowInfo>, Option<Hug>) {
-    let (list, hug, _) = window_snapshot_status();
-    (list, hug)
-}
-
-/// Keep partial enumeration results usable while reporting a failed enumeration.
-pub(crate) fn window_snapshot_status() -> (Vec<WindowInfo>, Option<Hug>, bool) {
-    let (list, hug, ok, _) = enumerate_windows(false);
-    (list, hug, ok)
-}
-
-/// Only the asynchronous zones workers need the original window identities.
+/// Keep partial results on failure. Only asynchronous zones workers need window identities.
+/// Run `Hug` off the calling thread when possible. A frameless popup can take up to 150 ms.
+/// Shell band windows keep their box until the frozen picture shows the card bounds.
+/// Read titles only on demand with [`title_of`].
 pub(crate) fn enumerate_windows(
     track_frames: bool,
 ) -> (Vec<WindowInfo>, Option<Hug>, bool, WindowFrames) {
@@ -159,7 +140,7 @@ pub(crate) fn enumerate_windows(
     (windows, hug, ok, frames.unwrap_or_default())
 }
 
-/// The frameless popups of a [`window_snapshot_quick`] that may show less than their bounds
+/// The frameless popups in a window snapshot that may show less than their bounds
 /// (each by id, with those bounds), for [`Hug::run`], and its shell band windows, each by
 /// id with its box, for `find_cards`.
 #[derive(Debug, Clone, PartialEq, Eq)]

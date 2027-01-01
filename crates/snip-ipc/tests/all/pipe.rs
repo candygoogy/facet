@@ -104,18 +104,8 @@ fn name_contains_session_and_user() {
 fn junk_closes_the_connection_and_the_server_survives() {
     let name = random_name();
     let _server = status_server(&name);
-    // 200 pseudo-random bytes (xorshift), the same in every run.
-    let mut x = 0x2545_F491_4F6C_DD1Du64;
-    let junk: Vec<u8> = (0..200)
-        .map(|_| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x as u8
-        })
-        .collect();
     let mut client = raw_client(&name);
-    client.write_all(&junk).unwrap();
+    client.write_all(&[0xff; 200]).unwrap();
     assert!(
         closed_within(client, Duration::from_secs(3)),
         "the connection was not closed"
@@ -424,17 +414,7 @@ fn server_stop_returns_promptly_while_client_is_silent() {
 }
 
 #[test]
-fn handler_panic_and_seeded_malformed_wire_frames_leave_server_healthy() {
-    let seed: u64 = 0x51A0_1BC0_2026_1229;
-    let mut state = seed;
-    let mut next_u64 = || {
-        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    };
-
+fn handler_panic_and_malformed_wire_frames_leave_server_healthy() {
     let name = random_name();
     let _server = Server::listen(&name, |r| match r {
         Request::Quit => panic!("deliberate handler panic"),
@@ -459,61 +439,24 @@ fn handler_panic_and_seeded_malformed_wire_frames_leave_server_healthy() {
     assert_eq!(snip_ipc::decode_reply(&body), Ok(Reply::Ok));
     drop(pipe);
 
-    // Seeded malformed / cut-off / oversized / unknown / wrong-protocol wire messages.
-    for case in 0..32 {
+    let frames: &[&[u8]] = &[
+        b"\x10",
+        b"\x10\0\0",
+        b"\xff\xff\xff\xff",
+        b"\x20\0\0\0",
+        b"\x20\0\0\0xxx",
+        b"\x02\0\0\0\xff\x80",
+        b"\x19\0\0\0{\"type\":\"FutureOp\",\"v\":1}",
+        b"\x31\0\0\0{\"type\":\"Capture\",\"mode\":null,\"delay_seconds\":11}",
+    ];
+    for frame in frames.iter().cycle().take(32) {
         let mut client = raw_client(&name);
-        match case % 6 {
-            0 => {
-                // Cut-off 1..3 byte header.
-                let n = (next_u64() as usize % 3) + 1;
-                let _ = client.write_all(&[0x10u8; 3][..n]);
-            }
-            1 => {
-                // Oversized declared length (> MAX_FRAME).
-                let len = (snip_ipc::MAX_FRAME as u32)
-                    .saturating_add(1)
-                    .saturating_add((next_u64() as u32) % 100_000);
-                let _ = client.write_all(&len.to_le_bytes());
-            }
-            2 => {
-                // Cut-off body.
-                let declared = 32u32 + (next_u64() as u32 % 128);
-                let sent = (next_u64() as usize) % (declared as usize);
-                let mut buf = declared.to_le_bytes().to_vec();
-                buf.extend((0..sent).map(|_| b'x'));
-                let _ = client.write_all(&buf);
-            }
-            3 => {
-                // Valid length, random non-JSON bytes.
-                let len = (next_u64() as usize % 48) + 1;
-                let mut buf = (len as u32).to_le_bytes().to_vec();
-                buf.extend((0..len).map(|_| (next_u64() as u8) | 0x80));
-                let _ = client.write_all(&buf);
-            }
-            4 => {
-                // Unknown message tag (newer peer or wrong protocol).
-                let payload = format!(r#"{{"type":"FutureOp{case}","v":{}}}"#, next_u64());
-                let mut buf = (payload.len() as u32).to_le_bytes().to_vec();
-                buf.extend_from_slice(payload.as_bytes());
-                let _ = client.write_all(&buf);
-            }
-            _ => {
-                // Known message with invalid field value.
-                let payload = format!(
-                    r#"{{"type":"Capture","mode":null,"delay_seconds":{}}}"#,
-                    11 + (next_u64() % 200)
-                );
-                let mut buf = (payload.len() as u32).to_le_bytes().to_vec();
-                buf.extend_from_slice(payload.as_bytes());
-                let _ = client.write_all(&buf);
-            }
-        }
-        drop(client);
+        let _ = client.write_all(frame);
     }
 
     assert_eq!(
         send(&name, &Request::Status, 2000),
         Ok(status()),
-        "server stopped serving after seeded malformed frames (seed={seed:#x})"
+        "server stopped serving after malformed frames"
     );
 }

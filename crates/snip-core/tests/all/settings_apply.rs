@@ -129,8 +129,10 @@ fn modifiers(s: Shortcut) -> HOT_KEY_MODIFIERS {
     m
 }
 
-/// Registers `s` on this thread; true when it could be (it is then let go at once).
-fn try_register(s: Shortcut, id: i32) -> bool {
+/// Whether some program (Core, in these tests) holds `text` registered.
+fn is_held(text: &str) -> bool {
+    let s = shortcut(text);
+    let id = 0x5A01;
     let vk = u32::from(s.key.vk().unwrap());
     // SAFETY: no window: the hotkey belongs to this thread, which lets it go right away.
     let ok = unsafe { RegisterHotKey(None, id, modifiers(s), vk) }.is_ok();
@@ -138,12 +140,7 @@ fn try_register(s: Shortcut, id: i32) -> bool {
         // SAFETY: registered just above, on this thread.
         let _ = unsafe { UnregisterHotKey(None, id) };
     }
-    ok
-}
-
-/// Whether some program (Core, in these tests) holds `text` registered.
-fn is_held(text: &str) -> bool {
-    !try_register(shortcut(text), 0x5A01)
+    !ok
 }
 
 /// Another program holding a key: a thread of this test with the key registered, until it

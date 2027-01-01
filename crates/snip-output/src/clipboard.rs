@@ -366,7 +366,7 @@ pub fn clipboard_files() -> Option<Vec<PathBuf>> {
 /// (the bitmap stays). Blocks until a pending PNG is encoded and placed. A later copy starts
 /// a new owner thread. Returns false if the owner could not be closed cleanly.
 pub fn flush_clipboard() -> bool {
-    flush_owner(|| close_owner(&OWNER))
+    flush_owner(|| close_owner_with(&OWNER, post))
 }
 
 fn flush_owner(mut close: impl FnMut() -> Option<Closing>) -> bool {
@@ -393,7 +393,8 @@ fn flush_owner(mut close: impl FnMut() -> Option<Closing>) -> bool {
 /// in time.
 pub fn flush_clipboard_within(limit: Duration) -> bool {
     let at = Instant::now();
-    close_owner(&OWNER).is_none_or(|closing| closing.within(limit.saturating_sub(at.elapsed())))
+    close_owner_with(&OWNER, post)
+        .is_none_or(|closing| closing.within(limit.saturating_sub(at.elapsed())))
 }
 
 /// Only a refused post leaves a live owner for a second attempt.
@@ -426,10 +427,6 @@ impl Closing {
 
 /// Has the owner window close, if there is one: Windows sends WM_RENDERALLFORMATS before it
 /// goes. Its thread ends then.
-fn close_owner(service: &Mutex<Service>) -> Option<Closing> {
-    close_owner_with(service, post)
-}
-
 fn close_owner_with(
     service: &Mutex<Service>,
     post: impl FnOnce(isize, u32) -> Result<(), WinError>,
@@ -470,15 +467,6 @@ pub fn read_image() -> Option<Bitmap> {
     }
 }
 
-/// The picture on the clipboard as a premultiplied bitmap, for "Pin from clipboard": its
-/// "PNG" when there is one (it keeps transparency exactly), else its CF_DIBV5, else its
-/// CF_DIB (Windows makes these from a CF_BITMAP). `None` if the clipboard cannot be opened
-/// or holds no picture this reads. It may wait for another program to render a delayed
-/// format, and decodes the whole picture: call it off the UI thread.
-pub fn paste_image() -> Option<Bitmap> {
-    paste_result().ok().map(|(b, _)| b)
-}
-
 /// The last useful reason no supported format yielded an image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PasteFailure {
@@ -494,7 +482,11 @@ pub enum PasteFailure {
     Invalid,
 }
 
-/// Read lazily, preserving the original PNG, DIBV5 and DIB preference.
+/// The picture on the clipboard as a premultiplied bitmap, for "Pin from clipboard": its
+/// "PNG" when there is one (it keeps transparency exactly), else its CF_DIBV5, else its
+/// CF_DIB (Windows makes these from a CF_BITMAP). Returns the format alongside the picture.
+/// A delayed format may wait on another program, and the whole picture is decoded.
+/// Call this off the UI thread.
 pub fn paste_result() -> Result<(Bitmap, &'static str), PasteFailure> {
     read_image_formats(&open_for_paste()?)
 }
@@ -811,18 +803,12 @@ impl PictureReceiver {
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
-            if rem.is_zero() {
-                break;
-            }
-            let (guard, wait) = self
+            let (guard, _) = self
                 .0
                 .1
                 .wait_timeout(s, rem)
                 .unwrap_or_else(PoisonError::into_inner);
             s = guard;
-            if wait.timed_out() {
-                break;
-            }
         }
         // This was the only reader. PendingPng can keep its cancellation
         // handle for the life of the clipboard. Reject a late picture while
@@ -1192,20 +1178,12 @@ fn send_asked(content: Content, ticket: ClipTicket) -> Result<(), ClipError> {
             let _ = answer.send(result);
         }))),
     );
-    wait_for_answer(&answered, &waiting, ANSWER_TIMEOUT)
+    wait_for_reply(&waiting, || answered.recv_timeout(ANSWER_TIMEOUT).ok())
 }
 
-/// The answer to a copy, or an error after `timeout`: then the copy never comes, and a file
+/// The answer to a copy, or an error on timeout: then the copy never comes, and a file
 /// made for it may go. One being placed by then gets that time once more to say how it went;
 /// after that nobody knows ([`ClipError::Unknown`]).
-fn wait_for_answer(
-    answered: &Receiver<Result<(), ClipError>>,
-    waiting: &Mutex<Option<Content>>,
-    timeout: Duration,
-) -> Result<(), ClipError> {
-    wait_for_reply(waiting, || answered.recv_timeout(timeout).ok())
-}
-
 fn wait_for_reply(
     waiting: &Mutex<Option<Content>>,
     mut receive: impl FnMut() -> Option<Result<(), ClipError>>,
@@ -1233,7 +1211,7 @@ fn hand_over(content: Payload, ticket: ClipTicket, answer: Reply) {
         asked: Instant::now(),
         started_owner: false,
     };
-    if enqueue(&OWNER, request) {
+    if enqueue_with(&OWNER, request, post) {
         // Cold copy before preload, or a previous owner ended. Keep startup and its
         // deadline off the caller's thread. No extra thread survives startup.
         let launch = std::thread::Builder::new()
@@ -1250,10 +1228,6 @@ fn hand_over(content: Payload, ticket: ClipTicket, answer: Reply) {
 }
 
 /// Transfer a request. True makes this caller responsible for starting the owner.
-fn enqueue(service: &Mutex<Service>, request: Request) -> bool {
-    enqueue_with(service, request, post)
-}
-
 fn enqueue_with(
     service: &Mutex<Service>,
     mut request: Request,
@@ -1634,12 +1608,7 @@ fn place(
             steps.png_ms = ms_since(t);
         }
         Content::Text(s) => {
-            let bytes = s
-                .encode_utf16()
-                .count()
-                .checked_add(1)
-                .and_then(|n| n.checked_mul(2))
-                .ok_or_else(|| WinError::new("copy_text: text too large", E_INVALIDARG.0))?;
+            let bytes = (s.encode_utf16().count() + 1) * 2;
             let memory = global_with(bytes, |out| {
                 for (pair, unit) in out
                     .as_chunks_mut::<2>()
@@ -2018,8 +1987,7 @@ fn write_dibv5_header(size: Size, out: &mut [u8]) {
         0, // profile size
         0, // reserved
     ];
-    let len = V5_HEADER.min(out.len());
-    let header = &mut out[..len];
+    let header = &mut out[..V5_HEADER];
     for (slot, field) in header.as_chunks_mut::<4>().0.iter_mut().zip(fields) {
         *slot = field.to_le_bytes();
     }
@@ -2036,9 +2004,6 @@ const SPLIT_ROWS: usize = 64;
 /// failed (a panic), leaving rows unwritten.
 fn write_dibv5_pixels(b: &Bitmap, pixels: &mut [u8]) -> bool {
     let stride = b.size.w as usize * 4;
-    if stride == 0 {
-        return true;
-    }
     let rows = |dst: &mut [u8], first: usize| {
         for (dst, src) in dst
             .chunks_exact_mut(stride)
@@ -2670,7 +2635,7 @@ mod tests {
             );
             send.send(result).unwrap();
         })));
-        assert!(enqueue(&service, text_request(1, reply)));
+        assert!(enqueue_with(&service, text_request(1, reply), post));
         let (again, wake) = mpsc::channel();
         let (sent, received) = mpsc::channel();
         let owner = Owner::start_with(limit, move |ready, inbox| {
@@ -2769,7 +2734,7 @@ mod tests {
             let again = text_request(2, Reply(None));
             assert!(!enqueue_with(&next, again, |_, _| panic!("already awake")));
         })));
-        assert!(enqueue(&service, text_request(1, reply)));
+        assert!(enqueue_with(&service, text_request(1, reply), post));
         let owner = Owner::start_with(limit, move |ready, inbox| {
             ready.send(Ok(7)).unwrap();
             wake.recv_timeout(limit).unwrap();
@@ -2794,7 +2759,7 @@ mod tests {
         let reply = Reply(Some(Box::new(move |result, _| {
             let _ = answer.send(result);
         })));
-        assert!(enqueue(&service, text_request(1, reply)));
+        assert!(enqueue_with(&service, text_request(1, reply), post));
 
         let (send, posted) = mpsc::channel();
         let mut owner = Some(Owner::start_with(limit, move |ready, inbox| {
@@ -2946,7 +2911,7 @@ mod tests {
                 let service = Mutex::new(Service::Idle);
                 assert!(lock(&service).begin());
                 let close = || {
-                    let closing = close_owner(&service);
+                    let closing = close_owner_with(&service, post);
                     if startup_failed {
                         let error = WinError::new("test: startup failed", E_FAIL.0);
                         started(&service, Err(error), |_, _| panic!("no window"));
@@ -3024,9 +2989,9 @@ mod tests {
             let reply = Reply(Some(Box::new(move |result, timing| {
                 tx.send((i, result, timing.started_owner)).unwrap();
             })));
-            assert_eq!(enqueue(&service, text_request(i, reply)), i == 1);
+            assert_eq!(enqueue_with(&service, text_request(i, reply), post), i == 1);
         }
-        let Some(Closing::Starting(end)) = close_owner(&service) else {
+        let Some(Closing::Starting(end)) = close_owner_with(&service, post) else {
             panic!("must flush queued copies before closing");
         };
         assert!(replies.try_recv().is_err());
@@ -3084,7 +3049,7 @@ mod tests {
             );
             answer.send(result).unwrap();
         })));
-        assert!(!enqueue(&service, text_request(1, notify)));
+        assert!(!enqueue_with(&service, text_request(1, notify), post));
         let err = WinError::new("test: startup failed", E_FAIL.0);
         started(&service, Err(err), |_, _| panic!("no window"));
         assert_eq!(reply.try_recv(), Ok(Err(err.into())));
@@ -3184,7 +3149,7 @@ mod tests {
             started_owner: false,
         };
         assert!(matches!(
-            wait_for_answer(&answered, &waiting, Duration::ZERO),
+            wait_for_reply(&waiting, || answered.recv_timeout(Duration::ZERO).ok()),
             Err(ClipError::Win(_))
         ));
         assert_eq!((pixels.strong_count(), bytes.strong_count()), (0, 0));
@@ -3223,7 +3188,7 @@ mod tests {
             started_owner: false,
         };
         let late = request(&waiting, answer);
-        assert!(wait_for_answer(&answered, &waiting, Duration::ZERO).is_err());
+        assert!(wait_for_reply(&waiting, || answered.recv_timeout(Duration::ZERO).ok()).is_err());
         late.serve(|_, _, _| panic!("placed after it was given up"));
 
         let (answer, answered) = mpsc::channel();
@@ -3266,7 +3231,9 @@ mod tests {
             });
         });
         assert!(begun.recv().is_ok());
-        let waited = wait_for_answer(&answered, &waiting, Duration::from_millis(5));
+        let waited = wait_for_reply(&waiting, || {
+            answered.recv_timeout(Duration::from_millis(5)).ok()
+        });
         assert_eq!(waited, Err(ClipError::Unknown), "it may still come");
         drop(release);
         assert!(owner.join().is_ok());

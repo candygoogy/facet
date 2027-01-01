@@ -75,12 +75,10 @@ pub(crate) fn control_bevel(p: &Palette) -> Vec<BoxShadow> {
 /// split New): flat accent, a faint 1 px edge and a crisp 1 px darker bevel along its bottom
 /// (omitted in Windows High Contrast).
 pub fn accent_surface<E: Styled>(this: E, p: &Palette) -> E {
-    let this = this.bg(p.accent).border_1().border_color(p.on_accent_edge);
-    if p.high_contrast {
-        this
-    } else {
-        this.shadow(accent_lip(p))
-    }
+    this.bg(p.accent)
+        .border_1()
+        .border_color(p.on_accent_edge)
+        .shadow(accent_lip(p))
 }
 
 /// The darker line along the bottom of an accent surface (empty in High Contrast).
@@ -221,9 +219,6 @@ const KNOB_MORPH: Duration = HOVER_FADE;
 ///   inside the 1 px border), shifting inward by `1.5 * stretch` when stretched to stay well
 ///   inside the pill ends.
 fn knob_geometry(t: f32, grow: f32, stretch: f32) -> (f32, f32, f32) {
-    let t = t.clamp(0.0, 1.0);
-    let grow = grow.clamp(0.0, 1.0);
-    let stretch = stretch.clamp(0.0, 1.0);
     let height = lerp(12.0, 14.0, grow);
     let width = height + 3.0 * stretch;
     let centre_x = lerp(9.5 + 1.5 * stretch, 29.5 - 1.5 * stretch, t);

@@ -207,19 +207,11 @@ impl ClosedPath {
                     );
                 }
             };
-            let n = crossings.len();
-            let mut i = 0;
-            if n % 2 == 1 {
-                // Defensive fallback if an odd crossing count ever occurs (impossible for a
-                // finite closed polygon with non-vertex scanline `y + 0.5`).
-                run(b.left, first_gt(crossings[0], b.left, b.right));
-                i = 1;
-            }
-            while i + 1 < n {
-                let lo = first_gt(crossings[i], b.left, b.right);
-                let hi = first_gt(crossings[i + 1], b.left, b.right);
-                run(lo, hi);
-                i += 2;
+            for &[left, right] in crossings.as_chunks::<2>().0 {
+                run(
+                    first_gt(left, b.left, b.right),
+                    first_gt(right, b.left, b.right),
+                );
             }
         }
     }

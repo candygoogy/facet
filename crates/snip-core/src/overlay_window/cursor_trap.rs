@@ -111,10 +111,6 @@ impl SnapState {
 }
 
 impl CursorTrap {
-    pub(super) fn new() -> Self {
-        Self::default()
-    }
-
     /// Records a cursor position observed during `WM_MOUSEMOVE`; returns `true` once a
     /// foreground game's `SetCursorPos(center)` snap-back loop is detected.
     pub(super) fn on_move(&mut self, pos: Point, now: Instant) -> bool {
@@ -213,11 +209,6 @@ impl CursorTrap {
     pub(super) fn snapped_back(&self) -> bool {
         self.snapped_back
     }
-
-    #[cfg(test)]
-    fn reset(&mut self) {
-        *self = Self::default();
-    }
 }
 
 fn within_box(a: Point, b: Point, tol: i64) -> bool {
@@ -239,7 +230,7 @@ mod tests {
     }
 
     fn timed_trap() -> (CursorTrap, impl Fn(u64) -> Instant) {
-        let trap = CursorTrap::new();
+        let trap = CursorTrap::default();
         let start = Instant::now();
         (trap, move |ms| start + Duration::from_millis(ms))
     }
@@ -258,13 +249,13 @@ mod tests {
         assert!(trap.on_move(pt(960, 540), ms(140))); // return 3 -> breakout
 
         // After reset, the same detector starts clean and requires 3 fresh returns.
-        trap.reset();
+        trap = CursorTrap::default();
         assert!(!trap.on_move(pt(960, 540), ms(150)));
         assert!(!trap.on_move(pt(985, 540), ms(160)));
         assert!(!trap.on_move(pt(960, 540), ms(170)));
 
         // Starting mid-excursion still locks onto the center pixel and breaks out.
-        trap.reset();
+        trap = CursorTrap::default();
         assert!(!trap.on_move(pt(975, 540), ms(200)));
         assert!(!trap.on_move(pt(985, 540), ms(205)));
         assert!(!trap.on_move(pt(960, 540), ms(215)));
@@ -294,7 +285,7 @@ mod tests {
         );
 
         // A single huge flick on an unpinned cursor must not fire before a second pinned report.
-        trap.reset();
+        trap = CursorTrap::default();
         assert!(!trap.on_raw_delta(60, 0, pt(500, 500), ms(200)));
         assert!(!trap.on_raw_delta(5, 0, pt(565, 500), ms(205)));
     }
@@ -318,7 +309,7 @@ mod tests {
         }
 
         // Very slow 1 px per step drag across 80 px: raw anchor resets every > 3 px.
-        trap.reset();
+        trap = CursorTrap::default();
         for step in 0..80 {
             let p = pt(300 + step, 300);
             let now = ms(500 + step as u64 * 4);
@@ -351,7 +342,7 @@ mod tests {
         }
 
         // Slow back-and-forth > 400 ms between returns.
-        trap.reset();
+        trap = CursorTrap::default();
         let mut t = 0u64;
         assert!(!trap.on_move(pt(960, 540), ms(t)));
         for cycle in 0..6 {
@@ -365,14 +356,14 @@ mod tests {
         }
 
         // Small raw deltas spread > 300 ms apart never accumulate to 50 counts.
-        trap.reset();
+        trap = CursorTrap::default();
         for i in 0..10 {
             assert!(!trap.on_raw_delta(10, 0, pt(960, 540), ms(i * 350)));
         }
 
         // High-DPI / low-gain micro-jitter back-and-forth within ±3 px cancels out in net
         // displacement and must never false-trigger focus theft.
-        trap.reset();
+        trap = CursorTrap::default();
         for i in 0..20 {
             let dir = if i % 2 == 0 { 15 } else { -15 };
             let x = if i % 2 == 0 { 962 } else { 958 };
@@ -423,7 +414,7 @@ mod tests {
             assert_eq!((trap.snapped_back(), broke), expected, "{p:?} at {t} ms");
         }
         // A plain drag has none.
-        trap.reset();
+        trap = CursorTrap::default();
         for step in 0..20 {
             let _ = trap.on_move(pt(100 + step * 10, 200), ms(100 + step as u64 * 8));
             assert!(!trap.snapped_back(), "step {step}");

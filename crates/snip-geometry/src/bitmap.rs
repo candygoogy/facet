@@ -27,7 +27,6 @@ impl Bitmap {
             "Bitmap::new dimensions overflowed byte length"
         );
         let bgra = vec![0; len];
-        debug_assert_eq!(bgra.len(), len);
         Bitmap { size, bgra }
     }
 
@@ -65,11 +64,6 @@ impl Bitmap {
             let start = row as usize * stride + x as usize * 4;
             bgra.extend_from_slice(self.bgra.get(start..start + row_len)?);
         }
-        debug_assert_eq!(
-            bgra.len(),
-            row_len * size.h as usize,
-            "cropped bitmap byte length must equal width * height * 4"
-        );
         Some(Bitmap { size, bgra })
     }
 }

@@ -508,29 +508,20 @@ impl AudioCapture {
         let s1 = self.lanes[1].peek(len);
         let (have0, have1) = (s0.len(), s1.len());
         let both = have0.min(have1);
-        if both > 0 {
-            out.extend(
-                s0[..both]
-                    .iter()
-                    .zip(&s1[..both])
-                    .map(|(&a, &b)| (a + b).clamp(-1.0, 1.0)),
-            );
-        }
+        out.extend(
+            s0[..both]
+                .iter()
+                .zip(&s1[..both])
+                .map(|(&a, &b)| (a + b).clamp(-1.0, 1.0)),
+        );
         if have0 > both {
             out.extend(s0[both..have0].iter().map(|&v| v.clamp(-1.0, 1.0)));
         } else if have1 > both {
             out.extend(s1[both..have1].iter().map(|&v| v.clamp(-1.0, 1.0)));
         }
-        let written = have0.max(have1);
-        if written < len {
-            out.resize(len, 0.0);
-        }
-        if have0 > 0 {
-            self.lanes[0].consume(have0);
-        }
-        if have1 > 0 {
-            self.lanes[1].consume(have1);
-        }
+        out.resize(len, 0.0);
+        self.lanes[0].consume(have0);
+        self.lanes[1].consume(have1);
     }
 
     /// Advances the read position to `until` without allocating, copying, or mixing output
@@ -548,9 +539,7 @@ impl AudioCapture {
         self.pending_losses.retain(|span| span.end > end);
         for lane in &mut self.lanes {
             let have = len.min(lane.buf.len() - lane.head);
-            if have > 0 {
-                lane.consume(have);
-            }
+            lane.consume(have);
         }
     }
 
@@ -710,10 +699,10 @@ pub fn now() -> Ticks {
 const BUFFER: i64 = 2_000_000;
 /// How often a polled capture thread (system sound) empties WASAPI's buffer. The sound is
 /// read [`READ_BEHIND`] late and the buffer holds [`BUFFER`], so a long poll loses nothing;
-/// at Stop the thread is woken at once and polls every [`HURRY_POLL`].
-const POLL: Duration = Duration::from_millis(40);
+/// at Stop the thread is woken at once and polls every [`HURRY_POLL_MS`] ms.
+const POLL_MS: u32 = 40;
 /// A hurried capture thread's poll ([`AudioStream::hurry`]).
-const HURRY_POLL: Duration = Duration::from_millis(5);
+const HURRY_POLL_MS: u32 = 5;
 /// Safety wake timeout on an event-driven WASAPI stream so device loss is still caught promptly.
 const EVENT_WAIT_MS: u32 = 100;
 /// Cap on recycled WASAPI packet buffer capacity (`f32` samples, ~64 KB) to avoid retaining
@@ -1173,7 +1162,7 @@ fn open_client(
 
     // Event-driven capture on microphone endpoints eliminates 100 Hz timer polling; loopback
     // render endpoints do not support `EVENTCALLBACK` in shared mode on Windows, so they wait
-    // on the stop and hurry events for `POLL` (still waking in 0 ms on Stop/Drop or a hurry).
+    // on the stop and hurry events for `POLL_MS` ms (still waking in 0 ms on Stop/Drop or a hurry).
     let try_init =
         |use_event: bool| -> Result<(IAudioClient, Option<WinEvent>), windows::core::Error> {
             // SAFETY: no activation parameters; a blocked microphone fails with E_ACCESSDENIED.
@@ -1243,8 +1232,6 @@ fn capture_thread(source: Source, ends: &Ends<'_>) {
         }
     };
     let _ = ready.send(Ok(()));
-    let poll_ms = u32::try_from(POLL.as_millis()).unwrap_or(40);
-    let hurry_ms = u32::try_from(HURRY_POLL.as_millis()).unwrap_or(5);
     while !stop.load(Ordering::Acquire) {
         if let Some(ev) = &data_event {
             let handles = [stop_event.0, ev.0, hurry.wake.0];
@@ -1252,9 +1239,9 @@ fn capture_thread(source: Source, ends: &Ends<'_>) {
             let _ = unsafe { WaitForMultipleObjects(&handles, false, EVENT_WAIT_MS) };
         } else {
             let wait = if hurry.on.load(Ordering::Acquire) {
-                hurry_ms
+                HURRY_POLL_MS
             } else {
-                poll_ms
+                POLL_MS
             };
             let handles = [stop_event.0, hurry.wake.0];
             // SAFETY: both handles live across the call.

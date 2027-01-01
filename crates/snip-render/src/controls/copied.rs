@@ -12,7 +12,7 @@ use snip_geometry::RectF;
 
 use super::paint::{fade, glyph};
 use super::toast::ToastKind;
-use super::{Chip, Control, ControlId};
+use super::{Control, ControlId};
 use crate::easing::{accelerate, decelerate};
 use crate::painter::{Painter, TextStyle};
 
@@ -168,11 +168,6 @@ impl CopyFades {
         self.seen = seen;
     }
 
-    /// The chips' copy buttons, for [`CopyFades::update`].
-    pub fn update_chips(&mut self, chips: &[Chip], now: Instant) {
-        self.update(chips.iter().map(|c| &c.copy), now);
-    }
-
     /// The fades at `now`.
     pub fn fades(&self, now: Instant) -> Vec<CopyFade> {
         self.seen
@@ -237,10 +232,10 @@ pub(crate) fn paint_copy_glyph(
 mod tests {
     use super::*;
     use crate::controls::ControlState;
-    use crate::controls::capture_bar::new_control;
+    use crate::controls::capture_bar::control;
 
     fn value(copied: bool) -> Control {
-        let mut c = new_control(ControlId::HexValue, ControlState::Normal);
+        let mut c = control(ControlId::HexValue, ControlState::Normal);
         c.copied = copied;
         c
     }
@@ -266,9 +261,9 @@ mod tests {
         // Only the copy button showing it is marked, until its time is over.
         check.copied(ControlId::QrCopy(1), now);
         let mut buttons = [
-            new_control(ControlId::QrCopy(0), ControlState::Normal),
-            new_control(ControlId::QrCopy(1), ControlState::Normal),
-            new_control(ControlId::Close, ControlState::Normal),
+            control(ControlId::QrCopy(0), ControlState::Normal),
+            control(ControlId::QrCopy(1), ControlState::Normal),
+            control(ControlId::Close, ControlState::Normal),
         ];
         check.mark(&mut buttons, now);
         let marked: Vec<bool> = buttons.iter().map(|c| c.copied).collect();
@@ -278,7 +273,7 @@ mod tests {
         assert_eq!(check.id(), None);
         // A button no longer shown ends its check at once.
         check.copied(ControlId::HexValue, now);
-        let mut rgb = [new_control(ControlId::RgbValue, ControlState::Normal)];
+        let mut rgb = [control(ControlId::RgbValue, ControlState::Normal)];
         check.mark(&mut rgb, now);
         assert!(!rgb[0].copied);
         assert_eq!(check.id(), None);
@@ -331,7 +326,7 @@ mod tests {
     fn only_copy_buttons_are_followed() {
         let now = Instant::now();
         let mut f = CopyFades::new(true);
-        let mut other = new_control(ControlId::CopyOnClick, ControlState::Normal);
+        let mut other = control(ControlId::CopyOnClick, ControlState::Normal);
         f.update([&other], now);
         other.copied = true;
         f.update([&other], now);

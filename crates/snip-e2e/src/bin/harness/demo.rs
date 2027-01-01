@@ -165,6 +165,7 @@ struct Demo<'a> {
     /// `--wide`: every take in [`Demo::wide_crop`].
     wide: bool,
     pid: u32,
+    ui_pid: Option<u32>,
     m: Monitor,
     l: DemoLayout,
     filmer: Filmer,
@@ -191,7 +192,7 @@ pub(super) fn demo(args: &Args) -> Result<bool, String> {
         Some(out) => out.clone(),
         None => {
             let (y, mo, day, _, _) = sys::local_minute();
-            demo_root().join(demo::out_folder_name(&format!("{y:04}-{mo:02}-{day:02}")))
+            demo_root().join(format!("demo-{y:04}-{mo:02}-{day:02}"))
         }
     };
     if let Some((image, pid)) = sys::find_core() {
@@ -241,6 +242,7 @@ fn run(
         ctx,
         wide,
         pid: snip.pid(),
+        ui_pid: None,
         l: DemoLayout::new(m.bounds, m.scale_percent),
         m,
         filmer: Filmer::start()?,
@@ -313,7 +315,7 @@ fn tidy(d: &Demo) {
     for h in clip_windows(d.pid) {
         sys::close_window(h);
     }
-    if let Some(ui) = ui_process() {
+    if let Some(ui) = d.ui_pid {
         for h in sys::windows_of(ui, UI_CLASS) {
             sys::close_window(h);
         }
@@ -578,14 +580,6 @@ fn clip_windows(core: u32) -> Vec<isize> {
         })
         .unwrap_or_default()
 }
-
-/// The windows helper the settings take started (`facet.exe home`), if any.
-fn ui_process() -> Option<u32> {
-    Some(UI_PID.load(Ordering::SeqCst)).filter(|&p| p != 0)
-}
-
-/// The windows helper the settings take started.
-static UI_PID: AtomicU32 = AtomicU32::new(0);
 
 // ---------- The takes ----------
 
@@ -1000,7 +994,7 @@ fn settings_take(d: &mut Demo) -> Result<(), String> {
             .unwrap_or(0);
         ui != 0
     })?;
-    UI_PID.store(ui, Ordering::SeqCst);
+    d.ui_pid = Some(ui);
     let mut home = None;
     super::wait::until(Duration::from_secs(10), "the Home window", || {
         home = sys::windows_of(ui, UI_CLASS)

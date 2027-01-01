@@ -51,7 +51,7 @@ use std::time::Instant;
 
 use xtask::{bench_diff, boundaries, licences, paths, regsnap, shipped, sizes, uselog};
 
-const USAGE: &str = "usage: cargo xtask check | quick | licences | boundaries | paths | sizes [--update] | shipped | check-payload [<folder>] | bench-diff <base> <new> [--fail-pct <N>] | regsnap <file> | regdiff <before> <after> | e2e [--debug] [--unfocused] [--only <groups>] [--dir <folder>] [--build-only] \n                     | bench [--runs N] [--idle-minutes M] [--tool snip|snipping-tool] \n                     [--unfocused] [--gap-seconds N|--pause-s N] [--prefix-lead-ms N] [--grant-foreground] [--scenario picker|pin] [--region full]
+const USAGE: &str = "usage: cargo xtask check | quick | licences | boundaries | paths | sizes [--update] | shipped | check-payload <folder> | bench-diff <base> <new> [--fail-pct <N>] | regsnap <file> | regdiff <before> <after> | e2e [--debug] [--unfocused] [--only <groups>] [--dir <folder>] [--build-only] \n                     | bench [--runs N] [--idle-minutes M] [--tool snip|snipping-tool] \n                     [--unfocused] [--gap-seconds N] [--prefix-lead-ms N] [--grant-foreground] [--scenario picker|pin] [--region full]
                      [--out <file>] [--dir <folder>] | uselog [--since <date>] [--log <path>] | hidden [nextest args] | smooth [--only <name,...>] [--no-recorder] \n                     [--unfocused] [--split] [--out <file>] [--dir <folder>] [--help] \n                     | rec-test [--seconds N] [--countdown-runs N] [--out <file>] [--dir <folder>] [--help] 
                      | soak --active|--passive --hours N [--interval-minutes M] 
                      [--with-recording] [--with-ui] [--with-editor] [--out <file>] [--help] 
@@ -90,10 +90,6 @@ fn main() -> ExitCode {
         ["sizes"] => report(workspace_root().and_then(|root| check_sizes(&root))),
         ["sizes", "--update"] => report(workspace_root().and_then(|root| update_sizes(&root))),
         ["shipped"] => report(workspace_root().and_then(|root| check_shipped(&cargo(), &root))),
-        ["check-payload"] => report(
-            workspace_root()
-                .and_then(|root| scan_shipped(&root, &root.join("target/ci-installer/files"))),
-        ),
         ["check-payload", dir] => {
             report(workspace_root().and_then(|root| scan_shipped(&root, Path::new(dir))))
         }

@@ -96,11 +96,6 @@ pub fn raise_shown(hwnd: isize) -> Raise {
     }
 }
 
-/// `hwnd` as "class exe", for the log; "none" for no window.
-pub fn describe_window(hwnd: isize) -> String {
-    describe(hwnd)
-}
-
 /// Up to three other programs' windows above `window` in the z-order that overlap it, as
 /// "class exe", nearest first: shown, not minimized, not cloaked, not always on top (those
 /// stay above any window) and not click-through.
@@ -132,7 +127,7 @@ fn covering(window: HWND) -> Vec<String> {
             continue;
         }
         if frame(above).is_some_and(|r| r.intersect(&mine).is_some()) {
-            found.push(describe(above.0 as isize));
+            found.push(describe_window(above.0 as isize));
             if found.len() == 3 {
                 break;
             }
@@ -148,7 +143,7 @@ fn frame(h: HWND) -> Option<Rect> {
 }
 
 /// `hwnd` as "class exe", for the log; "none" for no window.
-fn describe(hwnd: isize) -> String {
+pub fn describe_window(hwnd: isize) -> String {
     if hwnd == 0 {
         return "none".to_owned();
     }

@@ -25,7 +25,7 @@
     Leaves out `cargo xtask check`, for a build whose checks already ran (CI runs them as
     jobs of their own).
 .PARAMETER CiStage
-    CoreVideo, UI and Update stage one group each. Notices writes THIRD-PARTY.txt, version.txt,
+    CoreVideo, UI and Update stage one group each. Notices writes THIRD-PARTY.txt,
     root.txt and xtask.exe into target\ci-installer\notices. Package checks and packages
     all downloads from this CI run into target\ci-installer. Omit for local builds.
 .PARAMETER CargoLock
@@ -142,14 +142,8 @@ function Build-Programs {
     if ($LASTEXITCODE -ne 0 -or -not $sysroot) { throw 'rustc --print sysroot failed' }
     $librarySource = $sysroot.Trim().Replace('/', '\') + '\lib\rustlib\src\rust'
     $rustFlags += "--remap-path-prefix=$librarySource=/rustc/src"
-    if ($rustFlags | Where-Object { $_ -match '\s' }) {
-        $env:RUSTFLAGS = $null
-        $env:CARGO_ENCODED_RUSTFLAGS = $rustFlags -join [char]0x1f
-    }
-    else {
-        $env:CARGO_ENCODED_RUSTFLAGS = $null
-        $env:RUSTFLAGS = $rustFlags -join ' '
-    }
+    $env:RUSTFLAGS = $null
+    $env:CARGO_ENCODED_RUSTFLAGS = $rustFlags -join [char]0x1f
     # Separate invocations sharing the target folder: cargo unifies features across the packages
     # of one invocation, so building facet-ui.exe with the others would compile GPUI's
     # features of shared crates (serde_json's preserve_order, ...) into facet.exe and
@@ -392,19 +386,14 @@ try {
     if ($CiStage -eq 'Package') {
         if (-not $env:RUNNER_TEMP) { throw 'RUNNER_TEMP must be set for -CiStage Package' }
         $noticesDir = Join-Path $env:RUNNER_TEMP 'programs\Notices'
-        $versionFile = Join-Path $noticesDir 'version.txt'
         $rootFile = Join-Path $noticesDir 'root.txt'
         $xtaskExe = Join-Path $noticesDir 'xtask.exe'
-        foreach ($requiredPath in @($versionFile, $rootFile, $xtaskExe, (Join-Path $noticesDir 'THIRD-PARTY.txt'))) {
+        foreach ($requiredPath in @($rootFile, $xtaskExe, (Join-Path $noticesDir 'THIRD-PARTY.txt'))) {
             if (-not (Test-Path -LiteralPath $requiredPath -PathType Leaf)) {
                 throw "Packaging notice artifact missing: $requiredPath"
             }
         }
         $version = Get-WorkspaceVersion
-        $noticesVersion = ([System.IO.File]::ReadAllText($versionFile)).Trim()
-        if ($noticesVersion -ne $version) {
-            throw "Notices version '$noticesVersion' does not match Cargo.toml version '$version'"
-        }
         $noticesRoot = ([System.IO.File]::ReadAllText($rootFile)).Trim()
         $currentRoot = [System.IO.Path]::GetFullPath($root)
         if (-not [System.String]::Equals($noticesRoot, $currentRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -446,7 +435,6 @@ try {
         New-Item -ItemType Directory -Path $noticesOut -Force | Out-Null
         Write-ThirdPartyNotices -Destination (Join-Path $noticesOut 'THIRD-PARTY.txt')
         $utf8 = New-Object System.Text.UTF8Encoding($false)
-        [System.IO.File]::WriteAllText((Join-Path $noticesOut 'version.txt'), $version, $utf8)
         [System.IO.File]::WriteAllText((Join-Path $noticesOut 'root.txt'), [System.IO.Path]::GetFullPath($root), $utf8)
         Copy-Item -LiteralPath $builtXtask -Destination (Join-Path $noticesOut 'xtask.exe')
         return

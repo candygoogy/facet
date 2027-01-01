@@ -31,7 +31,6 @@ use snip_render::{
     prepare_flyout, prepare_overlay_with, prepare_picker_overlay, warm_up,
 };
 use snip_settings::{MagnifierMode, PickerCopyFormat, RectangleZones, ZonesLight};
-use snip_text::QR_TEXT_COPIED;
 use snip_win::{MovePoint, OverlayKey, PriorityBoost, WinError};
 
 use tracing::{info, warn};
@@ -68,7 +67,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::frame_pacing::{DragFrames, FadeFrames, HighlightTiming};
 use crate::frame_trace::{self, FrameTrace, GuardLook};
-use crate::late_latch::{self, LatchTimer, Plan};
+use crate::late_latch::{self, LatchTimer};
 use crate::markup::{
     InkTrail, Markup, PointerKind, Route, StripStep, TipTarget, strip_step, text_tools_for,
 };
@@ -825,13 +824,6 @@ struct PendingRestore {
     reply: snip_win::RestoreReplySlot,
 }
 
-/// What [`Overlay::warm_up`] did, for the log.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct WarmedUp {
-    /// The queries a show makes (theme, accent, transparency, priorities), ms.
-    pub queries_ms: f64,
-}
-
 /// Where one show of the overlay spent its time, from [`State::show`]'s start to its end,
 /// in ms: for the log line "overlay: shown, step by step".
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -954,8 +946,6 @@ const HINT_SHOWS: Duration = Duration::from_secs(2);
 /// A hint's text, its breadcrumb runs ([`snip_render::Tooltip::crumb`]), the monitor's
 /// scale and the text's measured width in pixels.
 type HintWidth = (String, Option<snip_render::Crumb>, u32, f32);
-/// Scan text's toast once text is copied: the QR chip's words for every text copy, so it tells from a capture's.
-const TEXT_COPIED: &str = QR_TEXT_COPIED;
 /// How far from a selection edge a handle can be grabbed, in DIPs.
 pub(crate) const HANDLE_REACH_DIP: f32 = 8.0;
 /// What the overlay raises while it is open: the process's and the UI thread's priorities
@@ -1499,27 +1489,7 @@ fn latch_at(
     }
     let now = Instant::now();
     let target = late_latch::upcoming(clock.next, clock.period, now)?;
-    match late_latch::plan(now, target, clock.period, margin) {
-        Plan::Latch { at } => Some(at),
-        Plan::Now => None,
-    }
-}
-
-/// The late latch of a hover's frame on `w`, whose frame signal was just taken
-/// ([`late_latch`]): painted `margin` before the compositor's next frame (`clock`, from the
-/// window's DirectComposition device). `None`, and the frame is painted now as without late
-/// latching, when [`latch_at`] returns `None`.
-fn latch_window(
-    w: &mut Window,
-    clock: Option<CompositorClock>,
-    margin: Duration,
-    monitor_hz: fn(HWND) -> Option<f64>,
-) -> Option<Latch> {
-    latch_at(w, clock, margin, monitor_hz).map(|at| Latch {
-        at,
-        due: false,
-        kind: LatchKind::Hover,
-    })
+    late_latch::plan(now, target, clock.period, margin)
 }
 
 /// Where the main button went down.
@@ -4231,8 +4201,9 @@ impl Overlay {
     /// 12, measured 2026-11-26): the queries a show makes. The windows are not shown: a
     /// window shown and hidden unseen (never activated) left other programs' pop-ups unable
     /// to open until snip ended (Windows Terminal's new-tab menu and right-click paste, File
-    /// Explorer's address bar), and the first capture opens as fast without it.
-    pub fn warm_up(&mut self) -> WarmedUp {
+    /// Explorer's address bar), and the first capture opens as fast without it. Returns
+    /// the time spent on the queries in milliseconds.
+    pub fn warm_up(&mut self) -> f64 {
         self.state.borrow_mut().warm_up()
     }
 
@@ -4777,7 +4748,7 @@ impl State {
                 marks_waiting: false,
                 fade: None,
                 line: line::HighlightLine::new(),
-                selection_line: selection_line::SelectionOutline::new(),
+                selection_line: selection_line::SelectionOutline::default(),
                 underlay: underlay::OverlayUnderlay::new(),
                 hint: hint::OverlayHint::new(),
                 veiled: false,
@@ -4911,7 +4882,7 @@ impl State {
     }
 
     /// [`Overlay::warm_up`].
-    fn warm_up(&mut self) -> WarmedUp {
+    fn warm_up(&mut self) -> f64 {
         let started = Instant::now();
         // What a show asks Windows: the first UISettings costs 2.4 to 3.1 ms, the next ones
         // 1 µs (review A); MMCSS and the priorities are joined and left at once. Caching the
@@ -4927,9 +4898,7 @@ impl State {
         if let Some(p) = self.renderer.gpu_priority() {
             let _ = self.renderer.set_gpu_priority(p);
         }
-        WarmedUp {
-            queries_ms: snip_capture::ms(started.elapsed()),
-        }
+        snip_capture::ms(started.elapsed())
     }
 
     #[allow(
@@ -4977,7 +4946,7 @@ impl State {
             if let Some(zones) = self.zone_source.as_mut() {
                 zones.drop_ahead();
             }
-            self.commit_cancelled(frozen);
+            self.result.commit_cancelled(frozen);
             info!(
                 "overlay: foreground switched to a foreign app during freeze; cancelling before show"
             );
@@ -5011,12 +4980,8 @@ impl State {
             let over_game = pre_show.over_game;
             let game_check_unverified = pre_show.game_check_unverified;
             let monitors: Vec<Rect> = self.layout.monitors().iter().map(|m| m.bounds).collect();
-            let bounds = monitor
-                .bounds
-                .intersect(&self.layout.virtual_bounds())
-                .unwrap_or(monitor.bounds);
             let selection = crate::record_flow::RecordSelection::Zone {
-                zone: bounds,
+                zone: monitor.bounds,
                 monitors,
             };
             if let Err(frozen) =
@@ -5027,7 +4992,7 @@ impl State {
                 if let Some(zones) = self.zone_source.as_mut() {
                     zones.drop_ahead();
                 }
-                self.commit_cancelled(frozen);
+                self.result.commit_cancelled(frozen);
                 info!(
                     bound = bound_foreground != 0,
                     over_game,
@@ -5129,9 +5094,9 @@ impl State {
                     dda_pointer_updated = pointer.map(|p| p.updated),
                     dda_pointer_separate = pointer.map(|p| p.separate),
                     pointer_drawn_here = pointer.map(|p| p.drawn_here),
-                    pointer_in_picture = note.pointer_in_picture(),
-                    pointer_avoided = note.pointer_avoided(),
-                    clean_pending = note.clean() == CleanPicture::Pending,
+                    pointer_in_picture = note.pointer_in_picture,
+                    pointer_avoided = note.pointer_avoided,
+                    clean_pending = note.clean == CleanPicture::Pending,
                     "overlay freeze"
                 );
             }
@@ -5313,7 +5278,8 @@ impl State {
             deferred_times: None,
             post_show_pending: false,
             handover: None,
-            cursor_trap: (activation == Activation::Unfocused).then(cursor_trap::CursorTrap::new),
+            cursor_trap: (activation == Activation::Unfocused)
+                .then(cursor_trap::CursorTrap::default),
             last_pointer: cursor,
             windows_deferred,
             hug: None,
@@ -5542,10 +5508,6 @@ impl State {
                 let confirm_fg = (self.foreground)();
                 activated_confirm_fg = Some(confirm_fg);
                 self.confirm_foreground_ownership_with(confirm_fg, None)
-            } else if sync_took_focus {
-                focus_window.is_some_and(|hwnd| {
-                    self.confirm_foreground_ownership_with(hwnd.0 as isize, None)
-                })
             } else {
                 false
             };
@@ -6072,7 +6034,7 @@ impl State {
             if !settled.contains(&note.monitor) {
                 continue;
             }
-            let clean = note.clean();
+            let clean = note.clean;
             let swapped = matches!(clean, CleanPicture::Replaced(_));
             swapped_any |= swapped;
             if swapped {
@@ -6081,7 +6043,7 @@ impl State {
                     restart |=
                         invalidate_analysis(&mut s.magnetic, &mut s.scan, &mut self.text, bounds);
                 };
-                if let Some(snip_capture::CleanFit::Pointer(parts)) = note.clean_fit() {
+                if let Some(snip_capture::CleanFit::Pointer(parts)) = note.clean_fit {
                     for part in parts.into_iter().filter(|r| !r.is_empty()) {
                         invalidate(part.translate(monitor.left, monitor.top));
                     }
@@ -6094,8 +6056,8 @@ impl State {
                 method = ?note.method,
                 clean_ms = clean.ms(),
                 replaced = swapped,
-                fit = ?note.clean_fit(),
-                pointer_in_picture = note.pointer_in_picture(),
+                fit = ?note.clean_fit,
+                pointer_in_picture = note.pointer_in_picture,
                 "overlay clean picture"
             );
             if swapped
@@ -6105,7 +6067,7 @@ impl State {
                     .find(|w| w.monitor.id == note.monitor)
             {
                 let part =
-                    paint::clean_area(w.picture_shown, w.picture.is_surface(), note.clean_fit());
+                    paint::clean_area(w.picture_shown, w.picture.is_surface(), note.clean_fit);
                 w.backdrop.clear();
                 w.forget_frames();
                 w.picture_part = part;
@@ -6202,7 +6164,7 @@ impl State {
             return Ok(());
         };
         // Share the per-window refresh-rate cache (`Window::refresh_hz`) with `State::show`
-        // and `latch_window`: on ordinary desktop opens, reuse `bar_window`'s already-cached
+        // and `latch_at`: on ordinary desktop opens, reuse `bar_window`'s already-cached
         // rate with zero extra Win32 queries; over a full-screen game, ensure every output's
         // nominal rate is populated once before the first drag.
         if !self.test_mode {
@@ -7023,22 +6985,6 @@ impl State {
         WorkerSlotsStatus::CleanAndReady
     }
 
-    /// Single choke point for writing a non-`Cancelled` [`OverlayResult`] into `self.result`.
-    /// Requires a [`CommitToken`] that only the foreground guard inside `fg_tokens` can mint.
-    pub(super) fn commit_result(
-        &mut self,
-        result: OverlayResult,
-        source: CaptureSource,
-        token: CommitToken,
-    ) {
-        self.result.commit_result(result, source, token);
-    }
-
-    /// Single choke point for writing `OverlayResult::Cancelled` into `self.result`.
-    pub(super) fn commit_cancelled(&mut self, frozen: Frozen) {
-        self.result.commit_cancelled(frozen);
-    }
-
     /// Inspects every HWND in a worker's `observed` log against `bound_hwnd`, returning
     /// `true` if ANY observed window classifies as `BoundForeground::Foreign(_)`.
     /// On non-game desktop opens (`!over_game`), compares HWNDs directly before falling back
@@ -7474,17 +7420,11 @@ impl State {
     /// Discards any buffered game pointer press unless preserved explicitly for a clean final
     /// `Show` refusal via [`State::fallback_to_unfocused_keeping_pointer`].
     fn fallback_to_unfocused(&mut self) {
-        self.fallback_to_unfocused_inner(false);
+        self.pending_game_pointer = None;
+        self.fallback_to_unfocused_keeping_pointer();
     }
 
     fn fallback_to_unfocused_keeping_pointer(&mut self) {
-        self.fallback_to_unfocused_inner(true);
-    }
-
-    fn fallback_to_unfocused_inner(&mut self, keep_pending_pointer: bool) {
-        if !keep_pending_pointer {
-            self.pending_game_pointer = None;
-        }
         self.cancel_foreground_helper(true);
         // Release any active slow-pointer ClipCursor before switching raw input away from
         // foreground-only mode.
@@ -7497,7 +7437,7 @@ impl State {
         if let Some(s) = self.session.as_mut() {
             s.had_focus = false;
             if s.cursor_trap.is_none() {
-                s.cursor_trap = Some(cursor_trap::CursorTrap::new());
+                s.cursor_trap = Some(cursor_trap::CursorTrap::default());
             }
         }
         self.start_cursor_trap_raw_input();
@@ -7882,7 +7822,6 @@ impl State {
         let repair = match self.session.as_ref() {
             None => {
                 if exit_restore_allowed
-                    && cancelled.session_id == self.current_session_id
                     && cancelled.shown_over != 0
                     && !is_ours(cancelled.shown_over)
                 {
@@ -8065,9 +8004,7 @@ impl State {
         let current = (self.foreground)();
         let status = self.bound_check_with(p.shown_over, current);
         if self.session.is_none() {
-            if matches!(status, BoundForeground::Foreign(_))
-                && p.session_id == self.current_session_id
-            {
+            if matches!(status, BoundForeground::Foreign(_)) {
                 self.revoke_all_restore();
                 return;
             }
@@ -8077,7 +8014,6 @@ impl State {
                     e.session.session_id == p.session_id && e.session.restore_allowed
                 });
             if exit_restore_allowed
-                && p.session_id == self.current_session_id
                 && matches!(status, BoundForeground::Facet { overlay: true, .. })
                 && p.shown_over != 0
                 && !self.is_overlay_hwnd(p.shown_over)
@@ -8521,7 +8457,7 @@ impl State {
             }
         }
         if let Some(s) = self.session.as_mut() {
-            s.cursor_trap = Some(cursor_trap::CursorTrap::new());
+            s.cursor_trap = Some(cursor_trap::CursorTrap::default());
             s.had_focus = false;
         }
         self.start_cursor_trap_raw_input();
@@ -9186,7 +9122,7 @@ impl State {
                 info!("overlay: preparing the bars failed: {e}");
             }
             self.ensure_magnetic_rects();
-            self.begin_hover();
+            self.begin_zones();
         } else if let Some(first) = self.windows.first() {
             // SAFETY: posting to our own live window on this thread.
             let _ = unsafe {
@@ -9343,7 +9279,7 @@ impl State {
             return;
         }
         // A press that holds a lit zone lets it go here too, once it is a drag.
-        let released = self.release_target(p);
+        let released = self.let_go_zone(p);
         let Some(s) = &mut self.session else { return };
         let (effective, guides_changed) = if s.press == Some(Press::Selection) {
             self.magnetic_snap_point(p, SnapTrigger::Move)
@@ -9382,18 +9318,6 @@ impl State {
             }
         }
         result
-    }
-
-    fn begin_hover(&mut self) {
-        self.begin_zones();
-    }
-
-    fn release_target(&mut self, p: Point) -> bool {
-        self.let_go_zone(p)
-    }
-
-    fn hover_target(&mut self, p: Point) -> bool {
-        self.hover_zone(p)
     }
 
     fn handle_message(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
@@ -9585,7 +9509,7 @@ impl State {
                         info!("overlay: preparing the bars failed: {e}");
                     }
                     self.ensure_magnetic_rects();
-                    self.begin_hover();
+                    self.begin_zones();
                 }
                 return Some(LRESULT(0));
             }
@@ -10310,7 +10234,7 @@ impl State {
         };
         // Rectangle mode's zone under the pointer, before the selection takes the move: a
         // press that holds one lets it go once it is a drag.
-        hover_changed |= self.hover_target(p);
+        hover_changed |= self.hover_zone(p);
         self.zones_to_snap();
         let Some(s) = &mut self.session else { return };
         let (effective, guides_changed) =
@@ -10318,7 +10242,6 @@ impl State {
                 self.magnetic_snap_point(p, SnapTrigger::Move)
             } else if s.press.is_none() {
                 let allow = to_selection
-                    && !s.is_picker()
                     && !holds_back(s, p)
                     && s.selection.mode() == Mode::Rectangle
                     && s.selection.zone().is_none()
@@ -10632,7 +10555,7 @@ impl State {
         }
         // A release past the drag threshold from a press on a lit zone is a drag; within
         // it, a zone remembered unseen at the press is taken as a lit one would be.
-        self.release_target(p);
+        self.let_go_zone(p);
         self.take_unseen_zone(p);
         let Some(s) = &mut self.session else { return };
         s.ink = None;
@@ -11240,8 +11163,7 @@ impl State {
             }
         } else if let Some(p) = last_pointer {
             let allow = self.session.as_ref().is_some_and(|s| {
-                !s.is_picker()
-                    && !over_controls(s, p)
+                !over_controls(s, p)
                     && !holds_back(s, p)
                     && (s.selection.region().is_none() || s.selection.press_restarts(p))
             });
@@ -11457,7 +11379,7 @@ impl State {
     fn on_lost_release(&mut self, p: Point) {
         self.pending_game_pointer = None;
         self.cursor_fresh.set(false);
-        self.release_target(p);
+        self.let_go_zone(p);
         let Some(s) = &mut self.session else { return };
         s.ink = None;
         let press = s.press.take();
@@ -11830,7 +11752,7 @@ impl State {
     /// While a Window-mode hover late-latches ([`late_latch`], [`State::hover_latches`]), a
     /// window whose frame signal comes with a frame to paint does not paint it now: it waits
     /// for the latch timer, set for the compositor's next frame less the margin
-    /// ([`latch_window`]); moves meanwhile only mark it stale. When the timer fires, the
+    /// ([`latch_at`]); moves meanwhile only mark it stale. When the timer fires, the
     /// pointer is sampled and the frame painted.
     fn on_frame(&mut self, signalled: Option<HANDLE>) {
         // The lens's clock, waited on with the frame signals while something animates: its
@@ -11957,7 +11879,11 @@ impl State {
                     && w.latch.is_none()
                 {
                     let clock = compositor_clock(&w.stack);
-                    w.latch = latch_window(w, clock, margin, monitor_hz);
+                    w.latch = latch_at(w, clock, margin, monitor_hz).map(|at| Latch {
+                        at,
+                        due: false,
+                        kind: LatchKind::Hover,
+                    });
                     held_now |= w.latch.is_some();
                 }
             }
@@ -12360,7 +12286,7 @@ impl State {
             if let Some(s) = &mut self.session {
                 s.markup.set_scan_text(false);
                 // The Text extractor's glow and words go with them.
-                s.extraction = s.extraction.cleared();
+                s.extraction = Extraction::default();
             }
         }
         let Some(s) = &mut self.session else { return };
@@ -12634,16 +12560,7 @@ fn cursor_handle(
         IDC_SIZENWSE,
         IDC_SIZEALL,
     ];
-    let idx = match shape {
-        Shape::Arrow => 0,
-        Shape::Cross => 1,
-        Shape::IBeam => 2,
-        Shape::SizeNs => 3,
-        Shape::SizeWe => 4,
-        Shape::SizeNesw => 5,
-        Shape::SizeNwse => 6,
-        Shape::SizeAll => 7,
-    };
+    let idx = shape as usize;
     *cache[idx].get_or_init(|| load(IDS[idx]))
 }
 

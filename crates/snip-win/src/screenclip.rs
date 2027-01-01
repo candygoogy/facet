@@ -177,8 +177,8 @@ pub fn enable(journal: &mut Journal, store: &mut dyn Store, exe: &str) -> Always
     // including when an older version stopped partway through registration.
     let targets = changes
         .iter_mut()
-        .map(|(e, old)| (e.id, e.key, e.value, std::mem::take(old)));
-    if let Err(err) = journal.record_originals(targets) {
+        .map(|(e, old)| (e.id, e.key, e.value, std::mem::take(old), false));
+    if let Err(err) = journal.record(targets) {
         return AlwaysStatus::Failed(err.to_string());
     }
     for (e, _) in changes {

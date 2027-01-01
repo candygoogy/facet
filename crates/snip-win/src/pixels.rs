@@ -17,20 +17,20 @@ pub fn sum_rows_u16(rows: &[&[u8]], dst: &mut [u16]) {
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: runtime-checked AVX2 support above.
+            // SAFETY: AVX2 and every row length were checked above.
             unsafe { sum_rows_u16_avx2(rows, dst) };
             return;
         }
-        if std::arch::is_x86_feature_detected!("sse2") {
-            // SAFETY: runtime-checked SSE2 support above.
-            unsafe { sum_rows_u16_sse2(rows, dst) };
-            return;
-        }
+        // SAFETY: x86_64 has SSE2 and the assertion above checks every row length.
+        unsafe { sum_rows_u16_sse2(rows, dst) };
     }
+    #[cfg(not(target_arch = "x86_64"))]
     sum_rows_u16_scalar(rows, dst);
 }
 
 #[cfg(target_arch = "x86_64")]
+/// # Safety
+/// The CPU must support AVX2 and every row must have at least `dst.len()` bytes.
 #[target_feature(enable = "avx2")]
 unsafe fn sum_rows_u16_avx2(rows: &[&[u8]], dst: &mut [u16]) {
     use std::arch::x86_64::{
@@ -45,7 +45,6 @@ unsafe fn sum_rows_u16_avx2(rows: &[&[u8]], dst: &mut [u16]) {
     let (quads, rem) = rows.as_chunks::<4>();
 
     for &[r0, r1, r2, r3] in quads {
-        debug_assert!(r0.len() >= len && r1.len() >= len && r2.len() >= len && r3.len() >= len);
         let (p0, p1, p2, p3) = (r0.as_ptr(), r1.as_ptr(), r2.as_ptr(), r3.as_ptr());
         if first {
             for k in 0..blocks {
@@ -97,7 +96,6 @@ unsafe fn sum_rows_u16_avx2(rows: &[&[u8]], dst: &mut [u16]) {
     }
 
     for &r in rem {
-        debug_assert!(r.len() >= len);
         let p = r.as_ptr();
         if first {
             for k in 0..blocks {
@@ -133,6 +131,8 @@ unsafe fn sum_rows_u16_avx2(rows: &[&[u8]], dst: &mut [u16]) {
 }
 
 #[cfg(target_arch = "x86_64")]
+/// # Safety
+/// The CPU must support SSE2 and every row must have at least `dst.len()` bytes.
 #[target_feature(enable = "sse2")]
 unsafe fn sum_rows_u16_sse2(rows: &[&[u8]], dst: &mut [u16]) {
     use std::arch::x86_64::{
@@ -147,7 +147,6 @@ unsafe fn sum_rows_u16_sse2(rows: &[&[u8]], dst: &mut [u16]) {
     let mut first = true;
 
     for &r in rows {
-        debug_assert!(r.len() >= len);
         let p = r.as_ptr();
         if first {
             for k in 0..blocks {
@@ -194,6 +193,7 @@ unsafe fn sum_rows_u16_sse2(rows: &[&[u8]], dst: &mut [u16]) {
     }
 }
 
+#[cfg(any(test, not(target_arch = "x86_64")))]
 fn sum_rows_u16_scalar(rows: &[&[u8]], dst: &mut [u16]) {
     let Some((&first, rest)) = rows.split_first() else {
         dst.fill(0);
@@ -224,13 +224,13 @@ mod tests {
         #[cfg(target_arch = "x86_64")]
         {
             fn sse2(rows: &[&[u8]], dst: &mut [u16]) {
-                // SAFETY: SSE2 is part of x86_64.
+                // SAFETY: SSE2 is part of x86_64. All test rows and dst have the same length.
                 unsafe { sum_rows_u16_sse2(rows, dst) }
             }
             levels.push(("sse2", sse2));
             if std::arch::is_x86_feature_detected!("avx2") {
                 fn avx2(rows: &[&[u8]], dst: &mut [u16]) {
-                    // SAFETY: the caller checked for AVX2.
+                    // SAFETY: the caller checked for AVX2. All test rows and dst have the same length.
                     unsafe { sum_rows_u16_avx2(rows, dst) }
                 }
                 levels.push(("avx2", avx2));

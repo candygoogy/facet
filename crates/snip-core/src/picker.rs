@@ -148,9 +148,6 @@ impl MagnifierFade {
             None if live.is_some() => 1.0,
             None => return None,
         };
-        if cells.size.w != snip_render::MAGNIFIER_CELLS {
-            return None;
-        }
         Some(MagnifierView {
             magnifier: *m,
             cells: Cells::Pixels(cells),
@@ -302,11 +299,7 @@ impl Picker {
             }
             return self.follow(self.at, layout, None);
         }
-        if self.shown.is_none()
-            && self.at.is_some()
-            && matches!(self.pixels, Pixels::Reading(_) | Pixels::Ready(_))
-            && self.desktop(false).is_some()
-        {
+        if self.shown.is_none() && self.at.is_some() && self.desktop(false).is_some() {
             return self.follow(self.at, layout, None);
         }
         false

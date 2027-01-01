@@ -13,7 +13,7 @@ use snip_win::WinError;
 use tracing::warn;
 
 use super::Window;
-use super::line::{LineDone, LineLook};
+use super::line::LineLook;
 
 /// Result of [`Window::put_selection_line`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +29,7 @@ pub(super) enum SelectionLineDone {
 }
 
 /// One window's rectangle selection line and what it shows.
+#[derive(Default)]
 pub(super) struct SelectionOutline {
     /// Its drawer, made on first use or during post-show warm-up.
     pieces: Option<snip_render::SelectionLine>,
@@ -51,19 +52,6 @@ pub(super) struct SelectionOutline {
 }
 
 impl SelectionOutline {
-    pub(super) const fn new() -> SelectionOutline {
-        SelectionOutline {
-            pieces: None,
-            shown: None,
-            look: None,
-            repaint: false,
-            fallback_marks: false,
-            fallback_pending: false,
-            #[cfg(test)]
-            fail_next_show: false,
-        }
-    }
-
     /// What the selection line currently shows (virtual-desktop pixels), if anything.
     #[cfg(test)]
     pub(super) fn shown(&self) -> Option<SelectionLineView> {
@@ -156,7 +144,7 @@ impl Window {
                 right: v.rect.right + out,
                 bottom: v.rect.bottom + out,
             };
-            reach.intersect(&origin).is_some_and(|r| !r.is_empty())
+            reach.intersect(&origin).is_some()
         });
         let want_look = want.map(|_| (look.scale, look.dim.to_bits(), look.dark));
         let from = self.selection_line.shown;
@@ -216,11 +204,9 @@ impl Window {
         let origin = self.monitor.bounds;
         let local = v.rect.translate(-origin.left, -origin.top);
         let monitor_size = origin.size();
-        if self.selection_line.pieces.is_none() {
-            self.selection_line.pieces = Some(renderer.selection_line(&self.stack)?);
-        }
-        let Some(pieces) = self.selection_line.pieces.as_mut() else {
-            return Ok(());
+        let pieces = match &mut self.selection_line.pieces {
+            Some(pieces) => pieces,
+            slot @ None => slot.insert(renderer.selection_line(&self.stack)?),
         };
         if self.selection_line.repaint {
             pieces.forget();
@@ -243,12 +229,11 @@ impl Window {
 
     /// Starts the compositor exit fade on the selection line, matching the marks layer's
     /// exit curve (`marks_leave()`).
-    pub(super) fn selection_line_exit(&mut self, curve: &CubicCurve) -> Result<LineDone, WinError> {
+    pub(super) fn selection_line_exit(&mut self, curve: &CubicCurve) -> Result<(), WinError> {
         if self.selection_line.shown.is_none() {
-            return Ok(LineDone::default());
+            return Ok(());
         }
-        self.stack.fade_selection(curve)?;
-        Ok(LineDone { changed: true })
+        self.stack.fade_selection(curve)
     }
 
     /// Pre-creates the selection line's visuals and paints its dragging base and dash strips
@@ -264,11 +249,9 @@ impl Window {
         if self.selection_line.fallback_marks || self.selection_line.fallback_pending {
             return Ok(());
         }
-        if self.selection_line.pieces.is_none() {
-            self.selection_line.pieces = Some(renderer.selection_line(&self.stack)?);
-        }
-        let Some(pieces) = self.selection_line.pieces.as_mut() else {
-            return Ok(());
+        let pieces = match &mut self.selection_line.pieces {
+            Some(pieces) => pieces,
+            slot @ None => slot.insert(renderer.selection_line(&self.stack)?),
         };
         let warm = SelectionLineView {
             rect: Rect::default(),

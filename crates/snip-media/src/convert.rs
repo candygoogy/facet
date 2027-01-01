@@ -35,7 +35,7 @@ struct Aligned<B: ?Sized>(B);
 
 /// The constant buffer, laid out as `Params` (three 16-byte registers).
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct Params {
     origin: [f32; 2],
     step: [f32; 2],
@@ -44,25 +44,6 @@ struct Params {
     src_end: [f32; 2],
     white: f32,
     filtered: f32,
-}
-
-impl Params {
-    fn to_bits(self) -> [u32; 12] {
-        [
-            self.origin[0].to_bits(),
-            self.origin[1].to_bits(),
-            self.step[0].to_bits(),
-            self.step[1].to_bits(),
-            self.dst_origin[0].to_bits(),
-            self.dst_origin[1].to_bits(),
-            self.src_size[0].to_bits(),
-            self.src_size[1].to_bits(),
-            self.src_end[0].to_bits(),
-            self.src_end[1].to_bits(),
-            self.white.to_bits(),
-            self.filtered.to_bits(),
-        ]
-    }
 }
 
 /// The scRGB value that is SDR white for `sdr_white_nits`; a value that is not a positive
@@ -134,7 +115,7 @@ pub(crate) struct Converter {
     ps: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
     params: ID3D11Buffer,
-    last_params: Cell<Option<[u32; 12]>>,
+    last_params: Cell<Option<Params>>,
     #[cfg(test)]
     params_uploads: Cell<usize>,
 }
@@ -278,8 +259,7 @@ impl Converter {
             self.context1.as_ref(),
             self.state.as_ref(),
         );
-        let bits = p.to_bits();
-        let needs_upload = self.last_params.get() != Some(bits);
+        let needs_upload = self.last_params.get() != Some(p);
         // SAFETY: every object is live and made on this device; the constant data is a
         // `Params` of the buffer's size; the views are unbound again before `_scope` drops
         // and restores the prior device context state and releases the multithread lock.
@@ -287,7 +267,7 @@ impl Converter {
             let c = &self.context;
             if needs_upload {
                 c.UpdateSubresource(&self.params, 0, None, (&raw const p).cast(), 0, 0);
-                self.last_params.set(Some(bits));
+                self.last_params.set(Some(p));
                 #[cfg(test)]
                 self.params_uploads.set(self.params_uploads.get() + 1);
             }

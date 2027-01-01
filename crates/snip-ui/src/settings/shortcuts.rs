@@ -137,7 +137,7 @@ impl Which {
     /// The shortcuts the page shows: the recording ones only while recording is on, Pin
     /// from clipboard's only while Pin to screen is on.
     fn shown(s: &Settings) -> impl Iterator<Item = Which> + use<> {
-        let recording = s.recording_offered();
+        let recording = s.recording.enabled;
         let pins = s.screenshots.pins;
         Which::ALL.into_iter().filter(move |w| match w {
             Which::Record | Which::ExtraRecord => recording,
@@ -379,7 +379,7 @@ pub(crate) struct Recording {
     /// Tells the keys of this recording from those of an earlier one still on their way.
     id: u64,
     recorder: Recorder,
-    listening: Option<Box<dyn Listening>>,
+    listening: Box<dyn Listening>,
 }
 
 impl Model {
@@ -422,17 +422,15 @@ impl Model {
             which,
             id,
             recorder: Recorder::new(which.get(self.settings())),
-            listening: Some(listening),
+            listening,
         });
         cx.notify();
     }
 
     /// Stops listening, if it was; the value stays as it is.
     pub(super) fn stop_recording(&mut self, cx: &mut Context<Self>) {
-        if let Some(mut r) = self.recording.take() {
-            if let Some(listening) = r.listening.take() {
-                listening.end();
-            }
+        if let Some(r) = self.recording.take() {
+            r.listening.end();
             cx.notify();
         }
     }
@@ -1252,30 +1250,6 @@ fn always_card(model: &Entity<Model>, m: &Model) -> AnyElement {
         .into_any_element()
 }
 
-/// "Reset all shortcuts", a WinUI 3 `HyperlinkButton` at the page's foot; greyed while every
-/// key is its default.
-#[derive(IntoElement)]
-struct ResetAll {
-    model: Entity<Model>,
-    enabled: bool,
-}
-
-impl RenderOnce for ResetAll {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        let model = self.model;
-        div().flex().pt(px(8.0)).pl(px(5.0)).child(
-            PushButton::new("shortcuts.reset_all")
-                .kind(ButtonKind::Hyperlink)
-                .label("Reset all shortcuts")
-                .disabled(!self.enabled)
-                .setting_selector("shortcuts.reset_all")
-                .on_click(move |_, _, cx| {
-                    model.update(cx, |m, cx| m.reset_all_shortcuts(cx));
-                }),
-        )
-    }
-}
-
 pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     let m = model.read(cx);
     let s = m.settings();
@@ -1351,12 +1325,23 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     out.push(always_card(model, m));
 
     let changed = Which::shown(s).any(|w| w.get(s) != w.default_shortcut());
+    let model = model.clone();
     out.push(
-        ResetAll {
-            model: model.clone(),
-            enabled: changed,
-        }
-        .into_any_element(),
+        div()
+            .flex()
+            .pt(px(8.0))
+            .pl(px(5.0))
+            .child(
+                PushButton::new("shortcuts.reset_all")
+                    .kind(ButtonKind::Hyperlink)
+                    .label("Reset all shortcuts")
+                    .disabled(!changed)
+                    .setting_selector("shortcuts.reset_all")
+                    .on_click(move |_, _, cx| {
+                        model.update(cx, |m, cx| m.reset_all_shortcuts(cx));
+                    }),
+            )
+            .into_any_element(),
     );
     out
 }

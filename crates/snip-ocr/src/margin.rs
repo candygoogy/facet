@@ -2,7 +2,7 @@
 //! that touches the picture's edge.
 
 use snip_geometry::{Bitmap, Rect, RectF};
-use snip_text::{Line, Recognised, Word};
+use snip_text::Recognised;
 
 /// The margin wanted on each side of a tile, in the recognised bitmap's pixels.
 pub(crate) const MARGIN: u32 = 40;
@@ -93,38 +93,30 @@ fn median(counts: &[u32; 256], total: u32) -> u8 {
 /// `found`, read from a bitmap of `w` × `h` with `margin` pixels added on each side, moved
 /// back into the bitmap's own pixels. Rectangles reaching into the margin are cut at the
 /// bitmap's edge.
-pub(crate) fn remove_margin(found: Recognised, margin: u32, w: u32, h: u32) -> Recognised {
+pub(crate) fn remove_margin(mut found: Recognised, margin: u32, w: u32, h: u32) -> Recognised {
     if margin == 0 {
         return found;
     }
     let m = margin as f32;
     let (w, h) = (w as f32, h as f32);
-    let lines = found
-        .lines
-        .into_iter()
-        .map(|line| Line {
-            words: line
-                .words
-                .into_iter()
-                .map(|word| Word {
-                    rect: RectF {
-                        left: (word.rect.left - m).clamp(0.0, w),
-                        top: (word.rect.top - m).clamp(0.0, h),
-                        right: (word.rect.right - m).clamp(0.0, w),
-                        bottom: (word.rect.bottom - m).clamp(0.0, h),
-                    },
-                    ..word
-                })
-                .collect(),
-        })
-        .collect();
-    Recognised { lines }
+    for line in &mut found.lines {
+        for word in &mut line.words {
+            word.rect = RectF {
+                left: (word.rect.left - m).clamp(0.0, w),
+                top: (word.rect.top - m).clamp(0.0, h),
+                right: (word.rect.right - m).clamp(0.0, w),
+                bottom: (word.rect.bottom - m).clamp(0.0, h),
+            };
+        }
+    }
+    found
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use snip_geometry::Size;
+    use snip_text::{Line, Word};
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
         Rect {

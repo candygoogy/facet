@@ -33,8 +33,7 @@ use windows::core::Interface;
 use crate::easing::{CubicCurve, accelerate_curve, linear_curve, open_curve};
 use crate::pin_chrome::decelerate_curve;
 use crate::renderer::{
-    Renderer, SurfaceLayer, Target, Targets, begin_time, composition_device, is_loss, set_opacity,
-    win,
+    Renderer, SurfaceLayer, Target, Targets, begin_time, composition_device, set_opacity, win,
 };
 
 /// How far a closing pin shrinks, about its centre, as it fades (board: 1 to 0.96).
@@ -524,13 +523,7 @@ impl PinLayer {
     /// Shows every change since the last commit, together, in one compositor frame.
     pub fn commit(&self) -> Result<(), WinError> {
         // SAFETY: a plain call on a live device.
-        unsafe { self.device.Commit() }.map_err(|e| {
-            if is_loss(e.code().0) {
-                WinError::new("render: graphics device lost", e.code().0)
-            } else {
-                win("render: PinLayer::commit")(e)
-            }
-        })
+        unsafe { self.device.Commit() }.map_err(win("render: PinLayer::commit"))
     }
 
     /// Takes the picture away (the window shows nothing from the next commit), giving its
@@ -654,14 +647,7 @@ pub(crate) fn lerp_animation(
     unsafe {
         let animation = device.CreateAnimation()?;
         if let Ok(stats) = device.GetFrameStatistics() {
-            let rate = stats.currentCompositionRate;
-            let begin = begin_time(
-                stats.currentTime,
-                stats.timeFrequency,
-                (rate.Numerator, rate.Denominator),
-                0,
-            );
-            let _ = animation.SetAbsoluteBeginTime(begin);
+            let _ = animation.SetAbsoluteBeginTime(stats.currentTime);
         }
         for p in &unit.pieces {
             animation.AddCubic(

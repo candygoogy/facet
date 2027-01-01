@@ -548,7 +548,7 @@ struct Ctx {
     fps: u8,
     /// [`KEEP`], [`FINISH_ONLY`] or [`DISCARD`], set by the owner.
     ending: Arc<EndState>,
-    /// The first frame written, for the owner ([`Recorder::first_frame`]).
+    /// The first frame written, for the owner ([`Recorder::first_frame_on`]).
     first: Arc<Mutex<Option<SharedTexture>>>,
     /// Signalled once when `run` enters the post-stop `sound_done` wait loop.
     #[cfg(test)]
@@ -1859,7 +1859,7 @@ fn frame_thread(
     };
     let _ = ready.send(Ok((size, kind, phases, source.interrupter())));
     let ended = run(&mut source, &mut out, &ctx, primed);
-    source.close();
+    drop(source);
     let thumbnail = out.thumbnail.take();
     drop(out);
     let unkept = |error, thumbnail| {
@@ -2225,20 +2225,15 @@ impl Recorder {
         self.timing.peek_elapsed(audio::now().min(stopped))
     }
 
-    /// The first frame written, once it is: a BGRA texture on the recording's graphics
-    /// device that shaders can read, the clip's size. The clip opens on this frame, so it
-    /// stands in for the clip until the clip can play.
-    pub fn first_frame(&self) -> Option<ID3D11Texture2D> {
-        let l = self.link.as_ref()?;
-        let first = l.first.lock().unwrap_or_else(PoisonError::into_inner);
-        first.as_ref().map(|t| t.0.clone())
-    }
-
     /// The first frame written, opened on `target`: returns the texture directly when
     /// `target` is the recorder's own device, or opens its DXGI shared handle on `target`
     /// when the recorder runs on a separate D3D11 device.
     pub fn first_frame_on(&self, target: &ID3D11Device) -> Option<ID3D11Texture2D> {
-        let texture = self.first_frame()?;
+        let l = self.link.as_ref()?;
+        let texture = {
+            let first = l.first.lock().unwrap_or_else(PoisonError::into_inner);
+            first.as_ref()?.0.clone()
+        };
         open_texture_on(&texture, target)
     }
 

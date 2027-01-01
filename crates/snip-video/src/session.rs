@@ -29,9 +29,6 @@ pub const NOT_RECORDING: &str = "No recording is running";
 /// late countdown second).
 pub const NOT_NOW: &str = "Not possible now";
 
-/// How many seconds the countdown counts: the record controls' own.
-pub const COUNTDOWN_SECONDS: u8 = snip_render::COUNTDOWN_SECONDS;
-
 /// What happens to a session.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cmd {
@@ -122,7 +119,11 @@ impl Session {
                 } else {
                     MicState::Off
                 };
-                let seconds_left = if job.countdown { COUNTDOWN_SECONDS } else { 0 };
+                let seconds_left = if job.countdown {
+                    snip_render::COUNTDOWN_SECONDS
+                } else {
+                    0
+                };
                 S::Countdown { seconds_left }
             }
             (Cmd::Start(_), _) => return Err(ALREADY_RUNNING),

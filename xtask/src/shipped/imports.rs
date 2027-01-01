@@ -24,7 +24,8 @@ const NETWORK: &[&str] = &[
     "libcurl",
 ];
 
-pub(super) fn check(name: &str, bytes: &[u8]) -> Result<(), String> {
+/// Check both normal and delay-load PE imports of a program that must stay offline.
+pub fn check(name: &str, bytes: &[u8]) -> Result<(), String> {
     let libraries =
         imports(bytes).ok_or_else(|| format!("{name}: invalid PE import directories"))?;
     for library in libraries {

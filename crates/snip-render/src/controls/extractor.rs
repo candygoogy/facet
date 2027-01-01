@@ -14,9 +14,6 @@ use snip_geometry::{Rect, RectF, dip_to_px};
 
 use crate::painter::Painter;
 
-/// How fast the glow's colours turn, clockwise, in degrees per millisecond: one turn in
-/// 1.56 s.
-pub const GLOW_TURN_DEG_PER_MS: f32 = table::GLOW_TURN_DEG_PER_MS;
 /// How long the glow takes to fade out over the words found.
 pub const GLOW_FADE: Duration = Duration::from_millis(table::GLOW_FADE_MS);
 /// How long a Scan text scan reads before its glow shows (`FAST_MS`): a quick scan never
@@ -80,7 +77,7 @@ pub fn extractor_glow(
     };
     let ms = since.as_secs_f32() * 1000.0;
     Some(ExtractorGlow {
-        turn_deg: (ms * GLOW_TURN_DEG_PER_MS).rem_euclid(360.0),
+        turn_deg: (ms * table::GLOW_TURN_DEG_PER_MS).rem_euclid(360.0),
         width_dip: glow_width(since),
         opacity,
     })

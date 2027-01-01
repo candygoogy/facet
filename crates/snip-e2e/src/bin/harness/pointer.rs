@@ -62,7 +62,7 @@ pub(super) fn run(ctx: &Ctx, pid: u32, report: &mut impl FnMut(String, Result<()
             at: (left + 200, top + 150),
         };
         let reference = shot.full_screen()?;
-        shot.check_reference(&reference)?;
+        shot.check_pointer_at(&reference, shot.at)?;
         Ok::<_, String>((pattern, shot, reference))
     })();
     let (_pattern, shot, reference) = match setup {
@@ -200,10 +200,6 @@ impl Shot<'_> {
 
     /// The pointer starts at its hotspot, reaches no further than an arrow does, and the
     /// rest of the screen is the pattern.
-    fn check_reference(&self, whole: &Bitmap) -> Result<(), String> {
-        self.check_pointer_at(whole, self.at)
-    }
-
     fn check_pointer_at(&self, whole: &Bitmap, at: (i32, i32)) -> Result<(), String> {
         let p = self.ctx.primary().bounds;
         if whole.size != p.size() {

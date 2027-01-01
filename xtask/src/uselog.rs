@@ -1,6 +1,6 @@
 //! `cargo xtask uselog [--since <YYYY-MM-DD>] [--log <file or folder>]`: reads the logs the
 //! installed Facet writes while the user really uses it (`%LOCALAPPDATA%\Facet\logs`, the
-//! Core and helper run files, including their legacy daily files) and prints the real-use tables of
+//! Core and helper run files) and prints the real-use tables of
 //! the 2026-12-11 audit: the open's steps by time since the previous capture, which step
 //! the foreground switch landed in, how long Win+Shift was held before the letter, the
 //! Windows notification's wait, the toast's hold-timer warnings and the clip window's open.
@@ -14,12 +14,6 @@ use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage: cargo xtask uselog [--since <YYYY-MM-DD>] [--log <file or folder>]";
 
-/// For a step line without `activated_in_show` (Facet before 2026-12-11): a
-/// `take_foreground_ms` under this means the overlay found itself in front already, the
-/// switch having happened inside the show's `SetWindowPos`. Newer lines say so in their
-/// fields: a switch handed to the helper thread is short too, and is no activation.
-const ACTIVATED_IN_SHOW_MS: f64 = 0.5;
-
 /// Where an open's foreground switch happened.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Activated {
@@ -28,8 +22,7 @@ enum Activated {
     InTakeForeground,
 }
 
-/// The path of the step line `line`: from its `activated_in_show` and
-/// `foreground_on_helper` fields, or for an older line from `take_foreground_ms`.
+/// Where the overlay took focus, as recorded on the step line.
 fn activation_path(line: &str) -> Option<Activated> {
     match (
         word(line, "activated_in_show"),
@@ -38,13 +31,7 @@ fn activation_path(line: &str) -> Option<Activated> {
         (Some("true"), _) => Some(Activated::InShow),
         (Some(_), Some("true")) => Some(Activated::OnHelper),
         (Some(_), _) => Some(Activated::InTakeForeground),
-        (None, _) => number(line, "take_foreground_ms").map(|t| {
-            if t < ACTIVATED_IN_SHOW_MS {
-                Activated::InShow
-            } else {
-                Activated::InTakeForeground
-            }
-        }),
+        (None, _) => None,
     }
 }
 
@@ -77,7 +64,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             .map(|d| Path::new(&d).join(r"Facet\logs"))
             .ok_or("LOCALAPPDATA is not set; pass --log")?,
     };
-    let (core, helper) = read_logs(&log, since.as_deref())?;
+    let (core, helper) = read_logs(&log)?;
     if core.is_empty() && helper.is_empty() {
         return Err(format!("no Facet log files in {}", log.display()));
     }
@@ -86,8 +73,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
 }
 
 /// The texts of Core's and the helper's log files under `path` (one file, or every file of a
-/// folder), oldest first, leaving out files dated before `since`.
-fn read_logs(path: &Path, since: Option<&str>) -> Result<(Vec<String>, Vec<String>), String> {
+/// folder), oldest first.
+fn read_logs(path: &Path) -> Result<(Vec<String>, Vec<String>), String> {
     let mut files: Vec<PathBuf> = if path.is_dir() {
         std::fs::read_dir(path)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?
@@ -105,18 +92,6 @@ fn read_logs(path: &Path, since: Option<&str>) -> Result<(Vec<String>, Vec<Strin
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        // `facet.2026-12-10.log`: the date sits before the extension.
-        let date = name
-            .trim_end_matches(".log")
-            .rsplit('.')
-            .next()
-            .unwrap_or("");
-        if let Some(s) = since
-            && is_date(date)
-            && date < s
-        {
-            continue;
-        }
         let into = if snip_win::run_log::Role::Helper.matches(&name) {
             &mut helper
         } else if snip_win::run_log::Role::Core.matches(&name) {
@@ -326,8 +301,7 @@ pub fn report(core: &[String], helper: &[String], since: Option<&str>) -> String
     // Where the foreground switch was paid.
     let _ = writeln!(
         out,
-        "\nfocused opens by where the window was activated (the step line's fields; older lines: \
-         take_fg < {ACTIVATED_IN_SHOW_MS} ms is inside the show), ms p50/p90/max"
+        "\nfocused opens by where the window was activated, ms p50/p90/max"
     );
     let _ = writeln!(
         out,
@@ -454,33 +428,8 @@ fn word<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     Some(&rest[..rest.find([' ', ',']).unwrap_or(rest.len())])
 }
 
-/// The line's time stamp (`2026-12-10T12:22:06.259018Z`) in seconds from an arbitrary origin.
 fn seconds(line: &str) -> Option<f64> {
-    if let Some(utc) = word(line, "utc_ms").and_then(|ms| ms.parse::<u64>().ok()) {
-        return Some(utc as f64 / 1000.0);
-    }
-    let end = match line.as_bytes().get(10)? {
-        b'T' => 26,
-        b' ' => 23,
-        _ => return None,
-    };
-    let b = line.get(..end)?;
-    let n = |r: std::ops::Range<usize>| b.get(r)?.parse::<i64>().ok();
-    let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
-    let (hh, mm) = (n(11..13)?, n(14..16)?);
-    let ss: f64 = b.get(17..end)?.parse().ok()?;
-    if !ss.is_finite() || !(0.0..61.0).contains(&ss) {
-        return None;
-    }
-    // Days from a fixed origin (the civil-from-days algorithm run backwards).
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe;
-    Some((days * 86_400 + hh * 3600 + mm * 60) as f64 + ss)
+    Some(word(line, "utc_ms")?.parse::<u64>().ok()? as f64 / 1000.0)
 }
 
 /// The `p` quantile of `v` (nearest rank; 0 is the minimum, 1 the maximum).
@@ -518,12 +467,23 @@ mod tests {
     #[test]
     fn trim_breaks_the_gap_even_with_a_date_filter() {
         let mut log = String::new();
-        for (i, time) in ["09:00:00", "12:00:00", "12:00:02"].iter().enumerate() {
+        for (i, (time, utc_ms)) in [
+            ("09:00:00", 1797670800000_u64),
+            ("12:00:00", 1797681600000),
+            ("12:00:02", 1797681602000),
+        ]
+        .iter()
+        .enumerate()
+        {
             if i == 1 {
                 log.push_str("[... earlier log entries omitted ...]\n");
             }
-            let head = format!("2026-12-19 {time}.000 [1.000] INFO capture{{id={i}}}:");
-            let _ = writeln!(log, "{head} overlay: shown, step by step total_ms=3");
+            let head =
+                format!("2026-12-19 {time}.000 [1.000] INFO utc_ms={utc_ms} capture{{id={i}}}:");
+            let _ = writeln!(
+                log,
+                "{head} overlay: shown, step by step total_ms=3 activated_in_show=false foreground_on_helper=false"
+            );
             let _ = writeln!(log, "{head} capture: overlay shown shown_ms=4");
         }
         let r = report(&[log], &[], Some("2026-12-19"));
@@ -538,10 +498,10 @@ mod tests {
 
     #[test]
     fn local_run_includes_deferred_and_unpaired_opens() {
-        let log = "2026-12-19 10:00:00.123 [0.010] INFO capture{id=1}: capture: overlay prepared deferred=true shown_ms=6
-2026-12-19 10:00:01.123 [1.010] INFO capture{id=2}: capture: overlay shown shown_ms=10
-2026-12-19 10:00:02.123 [2.010] INFO capture{id=3}: overlay: shown, step by step total_ms=3
-2026-12-19 10:00:02.124 [2.011] INFO capture{id=3}: capture: overlay shown shown_ms=4";
+        let log = "2026-12-19 10:00:00.123 [0.010] INFO utc_ms=1797674400123 capture{id=1}: capture: overlay prepared deferred=true shown_ms=6
+2026-12-19 10:00:01.123 [1.010] INFO utc_ms=1797674401123 capture{id=2}: capture: overlay shown shown_ms=10
+2026-12-19 10:00:02.123 [2.010] INFO utc_ms=1797674402123 capture{id=3}: overlay: shown, step by step total_ms=3 activated_in_show=false foreground_on_helper=false
+2026-12-19 10:00:02.124 [2.011] INFO utc_ms=1797674402124 capture{id=3}: capture: overlay shown shown_ms=4";
         let r = report(&[log.into()], &[], None);
         assert!(r.starts_with("uselog: 3 opens"), "{r}");
         assert!(r.contains("normal=1 deferred=1 missing_steps=1"), "{r}");
@@ -549,22 +509,22 @@ mod tests {
     }
 
     const CORE: &str = "\
-2026-12-09T23:00:00.000000Z  INFO capture{id=1}: overlay: shown, step by step setup_ms=9.0 show_windows_ms=9.0 take_foreground_ms=9.0 paint_ms=9.0 present_ms=9.0 total_ms=99.0 activation=Focused
-2026-12-09T23:00:00.000100Z  INFO capture{id=1}: capture: overlay shown hook_ms=0.03 shown_ms=99.0 warm_sessions=0 activation=Focused
-2026-12-10T12:00:00.000500Z  INFO warm-up: duplication sessions made ahead sessions=1 monitors=1 made_ms=0.5
-2026-12-10T12:00:00.209500Z  INFO capture{id=2}: overlay: shown, step by step setup_ms=0.7 show_windows_ms=4.4 take_foreground_ms=0.1 paint_ms=1.0 present_ms=0.3 total_ms=6.6 first_frame_ms=6.5 first_frame_early=true activation=Focused
-2026-12-10T12:00:00.210000Z  INFO capture{id=2}: capture: overlay shown hook_ms=0.03 shown_ms=10.0 warm_sessions=1 activation=Focused
-2026-12-10T12:00:01.000000Z  INFO capture: after confirm read_ms=1.0 copy_ms=2.0
-2026-12-10T12:00:01.380000Z  INFO notification: shown capture=2 built_ms=10.0 state_first=2 state=5 waited_ms=360.0 show_ms=6.0 after_clipboard_ms=380.0 bytes=1
-2026-12-10T12:00:01.300000Z  INFO transient animation what=\"toast\" frames=61 ms=250.0 longest_gap_ms=4.5
-2026-12-10T12:00:02.000000Z  WARN transient: the toast's hold timer did not wake the loop; it leaves now
-2026-12-10T12:00:30.012000Z  INFO capture{id=3}: overlay: shown, step by step setup_ms=0.8 show_windows_ms=2.0 take_foreground_ms=6.0 paint_ms=1.2 present_ms=0.5 total_ms=11.0 activation=Focused
-2026-12-10T12:00:30.012000Z  INFO capture{id=3}: capture: overlay shown hook_ms=0.03 shown_ms=12.0 warm_sessions=1 activation=Focused
+2026-12-09T23:00:00.000000Z  INFO utc_ms=1796857200000 capture{id=1}: overlay: shown, step by step setup_ms=9.0 show_windows_ms=9.0 take_foreground_ms=9.0 paint_ms=9.0 present_ms=9.0 total_ms=99.0 activation=Focused activated_in_show=false foreground_on_helper=false
+2026-12-09T23:00:00.000100Z  INFO utc_ms=1796857200000 capture{id=1}: capture: overlay shown hook_ms=0.03 shown_ms=99.0 warm_sessions=0 activation=Focused
+2026-12-10T12:00:00.001000Z  INFO utc_ms=1796904000001 warm-up: duplication sessions made ahead sessions=1 monitors=1 made_ms=1.0
+2026-12-10T12:00:00.209000Z  INFO utc_ms=1796904000209 capture{id=2}: overlay: shown, step by step setup_ms=0.7 show_windows_ms=4.4 take_foreground_ms=0.1 paint_ms=1.0 present_ms=0.3 total_ms=6.6 first_frame_ms=6.5 first_frame_early=true activation=Focused activated_in_show=true foreground_on_helper=false
+2026-12-10T12:00:00.210000Z  INFO utc_ms=1796904000210 capture{id=2}: capture: overlay shown hook_ms=0.03 shown_ms=10.0 warm_sessions=1 activation=Focused
+2026-12-10T12:00:01.000000Z  INFO utc_ms=1796904001000 capture: after confirm read_ms=1.0 copy_ms=2.0
+2026-12-10T12:00:01.380000Z  INFO utc_ms=1796904001380 notification: shown capture=2 built_ms=10.0 state_first=2 state=5 waited_ms=360.0 show_ms=6.0 after_clipboard_ms=380.0 bytes=1
+2026-12-10T12:00:01.300000Z  INFO utc_ms=1796904001300 transient animation what=\"toast\" frames=61 ms=250.0 longest_gap_ms=4.5
+2026-12-10T12:00:02.000000Z  WARN utc_ms=1796904002000 transient: the toast's hold timer did not wake the loop; it leaves now
+2026-12-10T12:00:30.012000Z  INFO utc_ms=1796904030012 capture{id=3}: overlay: shown, step by step setup_ms=0.8 show_windows_ms=2.0 take_foreground_ms=6.0 paint_ms=1.2 present_ms=0.5 total_ms=11.0 activation=Focused activated_in_show=false foreground_on_helper=false
+2026-12-10T12:00:30.012000Z  INFO utc_ms=1796904030012 capture{id=3}: capture: overlay shown hook_ms=0.03 shown_ms=12.0 warm_sessions=1 activation=Focused
 ";
 
     const HELPER: &str = "\
-2026-12-10T13:09:00.100000Z  INFO clip: player opened ms=242 ok=true
-2026-12-10T13:09:00.110000Z  INFO clip: first frame, playable ms=253 since_stop_ms=370
+2026-12-10T13:09:00.100000Z  INFO utc_ms=1796908140100 clip: player opened ms=242 ok=true
+2026-12-10T13:09:00.110000Z  INFO utc_ms=1796908140110 clip: first frame, playable ms=253 since_stop_ms=370
 2026-12-10T13:09:00.400000Z  INFO clip: open traced frames=78 longest_gap_ms=189.5 playable=true
 ";
 
@@ -579,15 +539,14 @@ mod tests {
             ("facet-2026-12-09_23-00-00-10.log", "later"),
             ("facet-2026-12-09_23-00-00-9.log", CORE),
             ("facet-helper-2026-12-10_00-00-01.log", HELPER),
-            ("video-helper.2026-12-10.log", "legacy"),
             ("panic.log", "not a run"),
             ("facet-extra.log", "unrelated"),
         ] {
             std::fs::write(dir.join(name), text)?;
         }
-        let (core, helper) = read_logs(&dir, Some("2026-12-10")).map_err(std::io::Error::other)?;
+        let (core, helper) = read_logs(&dir).map_err(std::io::Error::other)?;
         assert_eq!(core, [CORE, "later"]);
-        assert_eq!(helper, ["legacy", HELPER]);
+        assert_eq!(helper, [HELPER]);
         assert!(report(&core, &helper, Some("2026-12-10")).starts_with("uselog: 2 opens"));
         std::fs::remove_dir_all(dir)
     }
@@ -624,7 +583,7 @@ mod tests {
             row("activated_in_take_fg")[1..4],
             ["1", "2.00/2.00/2.00", "6.00/6.00/6.00"]
         );
-        // Prefix at 12:00:00.0000 (made_ms 0.5 before its line), trigger 10 ms before the
+        // Prefix at 12:00:00.0000 (made_ms 1 before its line), trigger 10 ms before the
         // capture line at .2100: a 200 ms lead. The third open had no new prefix.
         assert!(
             r.contains("p50=200.00 p90=200.00 max=200.00 n=1 (opens without a measured prefix: 1)"),
@@ -648,8 +607,8 @@ mod tests {
         // A newer line says where the switch went: a quick hand-off to the helper thread is
         // not an activation in the show, whatever `take_foreground_ms` says.
         let newer = "\
-2026-12-11T12:00:00.000000Z  INFO capture{id=1}: overlay: shown, step by step setup_ms=0.7 show_windows_ms=1.0 take_foreground_ms=0.05 paint_ms=1.0 present_ms=0.3 total_ms=3.5 first_frame_ms=3.0 first_frame_early=true activated_in_show=false foreground_on_helper=true activation=Focused
-2026-12-11T12:00:00.000100Z  INFO capture{id=1}: capture: overlay shown shown_ms=5.0 warm_sessions=0 activation=Focused
+2026-12-11T12:00:00.000000Z  INFO utc_ms=1796990400000 capture{id=1}: overlay: shown, step by step setup_ms=0.7 show_windows_ms=1.0 take_foreground_ms=0.05 paint_ms=1.0 present_ms=0.3 total_ms=3.5 first_frame_ms=3.0 first_frame_early=true activated_in_show=false foreground_on_helper=true activation=Focused
+2026-12-11T12:00:00.000100Z  INFO utc_ms=1796990400000 capture{id=1}: capture: overlay shown shown_ms=5.0 warm_sessions=0 activation=Focused
 ";
         let r = report(&[newer.to_owned()], &[], None);
         let n = |name: &str| {

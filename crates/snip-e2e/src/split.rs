@@ -56,8 +56,7 @@ pub fn classify(actual: [u8; 4], expected: [u8; 4], channel: usize) -> Px {
             Px::White
         };
     }
-    let ch = channel.min(2);
-    let r = f32::from(actual[ch]) / f32::from(expected[ch].max(1));
+    let r = f32::from(actual[channel]) / f32::from(expected[channel].max(1));
     if r >= LIT_RATIO { Px::Lit } else { Px::Dim }
 }
 

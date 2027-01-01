@@ -18,8 +18,6 @@ const format = video.canPlayType('video/mp4; codecs="avc1.42E01E"') ? 'mp4' : 'w
 let visible = false, enoughVisible = false, requestedPlay = false, autoPlay = !reduced.matches;
 let currentDemo = demos[0];
 
-function asset(path) { return path; }
-
 // Where the player is small, a 1280 px copy of the demo looks the same. When it needs more,
 // the full file gets ready behind the copy and takes over at the same moment. If it fails,
 // the copy plays on.
@@ -40,7 +38,7 @@ function moveTo(place) {
 }
 
 function source(full) {
-  return asset('media/' + currentDemo.dataset.demo + (full ? '.' : '-720.') + format);
+  return 'media/' + currentDemo.dataset.demo + (full ? '.' : '-720.') + format;
 }
 
 function openDemo(full, place) {
@@ -397,7 +395,7 @@ for (const [index, button] of demos.entries()) {
     fullFailed = false;
     for (const other of demos) other.setAttribute('aria-pressed', other === button);
     button.parentElement.style.setProperty('--demo-index', index);
-    video.poster = asset('media/' + button.dataset.demo + '.webp');
+    video.poster = 'media/' + button.dataset.demo + '.webp';
     video.setAttribute('aria-label', button.querySelector('span').textContent);
     video.setAttribute('aria-describedby', button.getAttribute('aria-describedby'));
     seekHint.textContent = '';

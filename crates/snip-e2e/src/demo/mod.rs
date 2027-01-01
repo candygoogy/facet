@@ -245,11 +245,6 @@ pub fn union(rects: &[Rect]) -> Option<Rect> {
     }))
 }
 
-/// The output folder's default name for a run on `date` (`YYYY-MM-DD`).
-pub fn out_folder_name(date: &str) -> String {
-    format!("demo-{date}")
-}
-
 /// The demo's settings. Only the zones take lights parts and copies on the first click.
 /// The other takes keep Quick markup on for drawing and pinning. The picker copies HEX
 /// on click. No auto-save, sound or countdown, and every notice stays on the corner card.
@@ -412,6 +407,5 @@ mod tests {
             zones.screenshots.rectangle_zones,
             snip_settings::RectangleZones::Parts
         );
-        assert_eq!(out_folder_name("2026-12-05"), "demo-2026-12-05");
     }
 }

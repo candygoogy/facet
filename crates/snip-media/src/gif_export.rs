@@ -1,4 +1,4 @@
-//! GIF export: up to the first `max_seconds` of a clip (or of a trim range), at 24 or 12
+//! GIF export: up to the first 30 seconds of a clip (or of a trim range), at 24 or 12
 //! frames a second, scaled to 480, 640 or 800 pixels wide, looping forever (D2).
 //!
 //! The clip is decoded on the graphics card (Media Foundation's source reader on
@@ -59,9 +59,9 @@ use crate::keyframes::KeyFrames;
 use crate::media_file;
 use crate::remux::{reserve_temporary, temporary_path};
 use crate::timeline::{
-    FALLBACK_FPS, GIF_DEFAULT_QUALITY, GIF_DEFAULT_WIDTH, GIF_MAX_SECONDS, GifQuality, Ticks,
-    TrimRange, fps_from_ratio, frame_count, frame_duration, gif_delays, gif_frames, gif_size,
-    last_time_of, nearest_frame, time_of,
+    FALLBACK_FPS, GIF_DEFAULT_QUALITY, GIF_DEFAULT_WIDTH, GifQuality, Ticks, TrimRange,
+    fps_from_ratio, frame_count, frame_duration, gif_delays, gif_frames, gif_size, last_time_of,
+    nearest_frame, time_of,
 };
 use crate::verify::picture_layout;
 
@@ -72,8 +72,6 @@ pub struct GifOptions {
     pub quality: GifQuality,
     /// Wanted width in pixels (480, 640 or 800); a narrower clip keeps its own size.
     pub width: u32,
-    /// The longest GIF, in seconds (`GIF_MAX_SECONDS`).
-    pub max_seconds: u32,
 }
 
 impl Default for GifOptions {
@@ -81,7 +79,6 @@ impl Default for GifOptions {
         GifOptions {
             quality: GIF_DEFAULT_QUALITY,
             width: GIF_DEFAULT_WIDTH,
-            max_seconds: GIF_MAX_SECONDS,
         }
     }
 }
@@ -253,13 +250,11 @@ pub fn estimate_gif_sizes(
     src: &Path,
     range: Option<TrimRange>,
     width: u32,
-    max_seconds: u32,
     cancel: impl Fn() -> bool,
 ) -> Result<GifSizes, MediaError> {
     let opts = GifOptions {
         quality: GifQuality::High,
         width,
-        max_seconds,
     };
     let done = estimate(src, range, opts, &cancel)?;
     let frames = done.frames as u64;
@@ -451,7 +446,7 @@ fn encode_on(
     let count = range
         .map_or(u64::MAX, |r| (r.last - r.first).saturating_add(1))
         .min(in_clip);
-    let picks: Vec<u64> = gif_frames(count, fps, gif_fps, opts.max_seconds)
+    let picks: Vec<u64> = gif_frames(count, fps, gif_fps)
         .into_iter()
         .map(|f| first + f)
         .collect();

@@ -717,11 +717,7 @@ fn snap_luma_axis(
         let mut span_neg: u32 = 0;
         let mut span_total: u32 = 0;
         for i in 0..probes {
-            let along = if probes == 1 {
-                inner_lo
-            } else {
-                inner_lo + i * (inner_len - 1) / (probes - 1)
-            } as i32;
+            let along = (inner_lo + i * (inner_len - 1) / (probes - 1)) as i32;
             if let (Some(a), Some(b)) = (sample_at(c, along), sample_at(c_out, along)) {
                 span_total += 1;
                 let diff = i16::from(a) - i16::from(b);
@@ -770,11 +766,7 @@ fn snap_luma_axis(
         let mut neg_hits: u32 = 0;
         let mut total: u32 = 0;
         for i in 0..probes {
-            let along = if probes == 1 {
-                inner_lo
-            } else {
-                inner_lo + i * (inner_len - 1) / (probes - 1)
-            } as i32;
+            let along = (inner_lo + i * (inner_len - 1) / (probes - 1)) as i32;
             if let (Some(a), Some(b)) = (sample_at(c, along), sample_at(c1, along)) {
                 total += 1;
                 let diff1 = i16::from(a) - i16::from(b);

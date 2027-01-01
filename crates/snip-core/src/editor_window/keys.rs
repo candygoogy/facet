@@ -137,15 +137,14 @@ impl State {
     /// step it instead and Home and End send it to its ends (as a slider's keys do), live
     /// as a drag; Enter and Space do nothing there.
     fn flyout_key(&mut self, vk: u16, mods: ArrowMods) -> bool {
-        let Some(slider) = self
-            .markup
-            .flyout
-            .as_ref()
-            .map(|f| self.flyout_focus.filter(|&id| f.slider_for(id).is_some()))
-        else {
-            return false;
-        };
-        if slider.is_some() && self.flyout_focus == slider && self.slider_key(vk) {
+        if let Some(id) = self.flyout_focus
+            && self
+                .markup
+                .flyout
+                .as_ref()
+                .is_some_and(|f| f.slider_for(id).is_some())
+            && self.slider_key(vk)
+        {
             return true;
         }
         let Some(f) = &self.markup.flyout else {

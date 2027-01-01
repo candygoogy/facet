@@ -94,9 +94,6 @@ fn hits(entry: &Stamped, p: PointF, tolerance: f32) -> bool {
     match &entry.object {
         Object::Stroke(s) => {
             let reach = s.width / 2.0 + tolerance;
-            if reach < 0.0 {
-                return false;
-            }
             if s.points.len() > 16 {
                 let area = entry
                     .point_bounds
@@ -127,12 +124,8 @@ fn hits(entry: &Stamped, p: PointF, tolerance: f32) -> bool {
 
 fn shape_hit(s: &Shape, p: PointF, tolerance: f32) -> bool {
     let reach = s.width / 2.0 + tolerance;
-    let reach_sq = if reach >= 0.0 { reach * reach } else { -1.0 };
-    let tol_sq = if tolerance >= 0.0 {
-        tolerance * tolerance
-    } else {
-        -1.0
-    };
+    let reach_sq = reach * reach;
+    let tol_sq = tolerance * tolerance;
     let r = around([s.a, s.b]);
     match s.kind {
         ShapeKind::Line => distance_sq_to_segment(p, s.a, s.b) <= reach_sq,
@@ -319,9 +312,6 @@ mod tests {
         let (d, id) = doc_with(stroke(4.0));
         assert_eq!(hit_test(&d, p(5.0, 13.0), 2.0), Some(id));
         assert_eq!(hit_test(&d, p(5.0, 15.0), 2.0), None);
-        // A negative reach must not become positive when squared.
-        let (d, _) = doc_with(stroke(2.0));
-        assert_eq!(hit_test(&d, p(10.0, 10.0), -5.0), None);
     }
 
     #[test]

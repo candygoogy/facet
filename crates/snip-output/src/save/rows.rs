@@ -114,17 +114,12 @@ impl EditedPicture {
         Bitmap { size, bgra }
     }
 
-    fn can_encode_rows(&self) -> bool {
-        crate::png_parallel::parallel_size(self.size())
-            && crate::encode::valid_png_geometry(self.base.size, self.base.bgra.len())
-    }
-
     /// The delayed clipboard PNG can borrow these rows too. For a small
     /// cutout, keep just the cutout alive instead of the whole original.
     pub fn can_copy_rows(&self) -> bool {
         let size = self.size();
         let pixels = size.w as usize * size.h as usize;
-        self.can_encode_rows() && pixels >= (self.base.bgra.len() / 4).div_ceil(2)
+        crate::png_parallel::parallel_size(size) && pixels >= (self.base.bgra.len() / 4).div_ceil(2)
     }
 
     /// Copy as PNG with the same filtering and cancellation as
@@ -138,7 +133,7 @@ impl EditedPicture {
     }
 
     fn png_for_copy(&self, stop: impl Fn() -> bool, flag: Option<&AtomicBool>) -> Option<Vec<u8>> {
-        if !self.can_encode_rows() {
+        if !crate::png_parallel::parallel_size(self.size()) {
             if stop() {
                 return None;
             }

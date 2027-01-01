@@ -18,11 +18,6 @@ use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCL
 /// The environment variable of the demo switch.
 pub const DEMO_SHOW_CHROME_VAR: &str = "SNIP_DEMO_SHOW_CHROME";
 
-/// Whether the demo switch's value `value` turns it on: only `1` does.
-pub fn show_chrome_from(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim() == "1")
-}
-
 /// Whether this process runs with the demo switch on ([`DEMO_SHOW_CHROME_VAR`]), read once.
 /// Never without the `test-hooks` feature.
 #[cfg(not(feature = "test-hooks"))]
@@ -35,7 +30,7 @@ pub fn demo_show_chrome() -> bool {
 pub fn demo_show_chrome() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = show_chrome_from(std::env::var(DEMO_SHOW_CHROME_VAR).ok().as_deref());
+        let on = std::env::var(DEMO_SHOW_CHROME_VAR).is_ok_and(|v| v == "1");
         if on {
             tracing::info!(
                 "{DEMO_SHOW_CHROME_VAR}=1: Facet's own windows stay capturable (demos only)"
@@ -69,16 +64,6 @@ mod tests {
         WS_POPUP,
     };
     use windows::core::w;
-
-    #[test]
-    fn the_switch_is_off_unless_it_says_1() {
-        assert!(!show_chrome_from(None));
-        assert!(!show_chrome_from(Some("")));
-        assert!(!show_chrome_from(Some("0")));
-        assert!(!show_chrome_from(Some("yes")));
-        assert!(show_chrome_from(Some("1")));
-        assert!(show_chrome_from(Some(" 1 ")));
-    }
 
     fn affinity(hwnd: HWND) -> u32 {
         let mut a = 0u32;

@@ -1134,16 +1134,7 @@ fn build_shadow_alpha(pic_size: Size, x0: u32, y0: u32, coverage: &Coverage) -> 
     let mut tmp = vec![0f32; w * h];
     let mut col_sum = vec![0f32; w];
     for _ in 0..3 {
-        (row_lo, row_hi) = box_blur_active(
-            &mut shadow,
-            &mut tmp,
-            &mut col_sum,
-            w,
-            h,
-            SHADOW_BLUR,
-            row_lo,
-            row_hi,
-        );
+        (row_lo, row_hi) = box_blur_active(&mut shadow, &mut tmp, &mut col_sum, row_lo, row_hi);
     }
     let alpha = shadow[row_lo * w..row_hi * w]
         .iter()
@@ -1361,11 +1352,8 @@ const BADGE_CENTRE: (f32, f32) = (
 /// disc with a light rim and a soft shadow, a white triangle. Blends only the badge's
 /// square with a premultiplied, anti-aliased mask made once; nothing allocated after the
 /// first call.
-pub(crate) fn draw_play_badge(hero: &mut Bitmap) {
+fn draw_play_badge(hero: &mut Bitmap) {
     static MASK: OnceLock<Vec<u8>> = OnceLock::new();
-    if hero.size != HERO {
-        return;
-    }
     let mask = MASK.get_or_init(badge_mask);
     let side = BADGE_SIDE as usize;
     let x0 = BADGE_CENTRE.0 as usize - side / 2;
@@ -1470,20 +1458,14 @@ fn corner_coverage(x: u32, y: u32, w: u32, h: u32) -> f32 {
 /// in the horizontal pass without re-blurring, and fuses the vertical sliding-window update
 /// and multiply into one pass per row (preserving the exact IEEE-754 operation order of
 /// [`box_blur`]).
-#[allow(clippy::too_many_arguments)]
 fn box_blur_active(
     a: &mut [f32],
     tmp: &mut [f32],
     col_sum: &mut [f32],
-    w: usize,
-    h: usize,
-    r: usize,
     row_lo: usize,
     row_hi: usize,
 ) -> (usize, usize) {
-    if w == 0 || h == 0 || row_lo >= row_hi {
-        return (row_lo, row_hi);
-    }
+    let (w, h, r) = (HERO.w as usize, HERO.h as usize, SHADOW_BLUR);
     let inv_n = 1.0 / (2 * r + 1) as f32;
     for y in row_lo..row_hi {
         let row = &a[y * w..(y + 1) * w];
@@ -1493,31 +1475,19 @@ fn box_blur_active(
             continue;
         }
         let dst = &mut tmp[y * w..(y + 1) * w];
-        let mut sum: f32 = row[..=r.min(w - 1)].iter().sum();
+        let mut sum: f32 = row[..=r].iter().sum();
         dst[0] = sum * inv_n;
-        if w > 2 * r + 1 {
-            for x in 1..=r {
-                sum += row[x + r];
-                dst[x] = sum * inv_n;
-            }
-            for x in (r + 1)..(w - r) {
-                sum += row[x + r] - row[x - r - 1];
-                dst[x] = sum * inv_n;
-            }
-            for x in (w - r)..w {
-                sum -= row[x - r - 1];
-                dst[x] = sum * inv_n;
-            }
-        } else {
-            for x in 1..w {
-                if let Some(&add) = row.get(x + r) {
-                    sum += add;
-                }
-                if x > r {
-                    sum -= row[x - r - 1];
-                }
-                dst[x] = sum * inv_n;
-            }
+        for x in 1..=r {
+            sum += row[x + r];
+            dst[x] = sum * inv_n;
+        }
+        for x in (r + 1)..(w - r) {
+            sum += row[x + r] - row[x - r - 1];
+            dst[x] = sum * inv_n;
+        }
+        for x in (w - r)..w {
+            sum -= row[x - r - 1];
+            dst[x] = sum * inv_n;
         }
     }
     let out_lo = row_lo.saturating_sub(r);
@@ -1577,44 +1547,30 @@ fn box_blur_active(
 /// using a sliding window sum and caller-supplied scratch buffers `tmp` (`w * h`) and
 /// `col_sum` (`w`). Kept for the reference test.
 #[cfg(test)]
-fn box_blur(a: &mut [f32], tmp: &mut [f32], col_sum: &mut [f32], w: usize, h: usize, r: usize) {
-    if w == 0 || h == 0 {
-        return;
-    }
+fn box_blur(a: &mut [f32], tmp: &mut [f32], col_sum: &mut [f32]) {
+    let (w, h, r) = (HERO.w as usize, HERO.h as usize, SHADOW_BLUR);
     let inv_n = 1.0 / (2 * r + 1) as f32;
     for y in 0..h {
         let row = &a[y * w..(y + 1) * w];
         let dst = &mut tmp[y * w..(y + 1) * w];
-        let mut sum: f32 = row[..=r.min(w - 1)].iter().sum();
+        let mut sum: f32 = row[..=r].iter().sum();
         dst[0] = sum * inv_n;
-        if w > 2 * r + 1 {
-            for x in 1..=r {
-                sum += row[x + r];
-                dst[x] = sum * inv_n;
-            }
-            for x in (r + 1)..(w - r) {
-                sum += row[x + r] - row[x - r - 1];
-                dst[x] = sum * inv_n;
-            }
-            for x in (w - r)..w {
-                sum -= row[x - r - 1];
-                dst[x] = sum * inv_n;
-            }
-        } else {
-            for x in 1..w {
-                if let Some(&add) = row.get(x + r) {
-                    sum += add;
-                }
-                if x > r {
-                    sum -= row[x - r - 1];
-                }
-                dst[x] = sum * inv_n;
-            }
+        for x in 1..=r {
+            sum += row[x + r];
+            dst[x] = sum * inv_n;
+        }
+        for x in (r + 1)..(w - r) {
+            sum += row[x + r] - row[x - r - 1];
+            dst[x] = sum * inv_n;
+        }
+        for x in (w - r)..w {
+            sum -= row[x - r - 1];
+            dst[x] = sum * inv_n;
         }
     }
     let cols = &mut col_sum[..w];
     cols.fill(0.0);
-    for yy in 0..=r.min(h - 1) {
+    for yy in 0..=r {
         let row = &tmp[yy * w..(yy + 1) * w];
         for (s, &v) in cols.iter_mut().zip(row) {
             *s += v;
@@ -2346,7 +2302,7 @@ mod tests {
         let mut tmp = vec![0f32; w * h];
         let mut col_sum = vec![0f32; w];
         for _ in 0..3 {
-            box_blur(&mut shadow, &mut tmp, &mut col_sum, w, h, SHADOW_BLUR);
+            box_blur(&mut shadow, &mut tmp, &mut col_sum);
         }
         let mut out = Bitmap::new(HERO);
         for (i, a) in shadow.iter().enumerate() {

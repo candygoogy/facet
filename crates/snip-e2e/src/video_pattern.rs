@@ -183,7 +183,6 @@ pub fn default_interval(refresh_hz: u32) -> u32 {
 
 /// Frames presented per second at `refresh_hz` with `interval`.
 pub fn frames_per_second(refresh_hz: u32, interval: u32) -> u32 {
-    let interval = interval.max(1);
     ((refresh_hz + interval / 2) / interval).max(1)
 }
 
@@ -247,12 +246,6 @@ pub fn pacing_line(p: &Pacing) -> String {
     format!("pacing {} {} {}", p.presents, p.slips, p.unjudged)
 }
 
-/// The log line written when the pacing settles ([`Pacing`]), `secs` after the loop began:
-/// `settled <s>`.
-pub fn settled_line(secs: f64) -> String {
-    format!("settled {secs:.2}")
-}
-
 /// The log line of the display's measured refresh rate ([`Pacing::measured_hz`]), written
 /// each time it is measured again: `refresh <Hz>`.
 pub fn refresh_line(hz: f64) -> String {
@@ -264,11 +257,6 @@ pub fn measured_refresh(log: &str) -> Option<f64> {
     log.lines()
         .filter_map(|l| l.strip_prefix("refresh ")?.trim().parse().ok())
         .next_back()
-}
-
-/// The log line of a tone.
-pub fn tone_line(qpc: i64) -> String {
-    format!("tone {qpc}")
 }
 
 /// When a frame was (or will be) on the screen, from the newest frame statistics: `sync` is
@@ -286,7 +274,6 @@ pub fn display_time(sync: i64, stats_present_count: u32, id: u32, period: f64) -
 /// is its first (the content changes).
 pub fn present_shows(k: u64, warm_up: u64, per_frame: u64) -> Option<(u64, bool)> {
     let shown = k.checked_sub(warm_up)?;
-    let per_frame = per_frame.max(1);
     Some((shown / per_frame, shown % per_frame == 0))
 }
 
@@ -483,10 +470,7 @@ impl Pacing {
             }
             return None;
         }
-        let Some((total_r, total_t)) = self.measured else {
-            self.measured = Some((u64::from(refreshes), time));
-            return None;
-        };
+        let (total_r, total_t) = self.measured?;
         let measured = total_t as f64 / total_r as f64;
         if (each - measured).abs() <= measured * RATE_TOLERANCE {
             self.measured = Some((total_r + u64::from(refreshes), total_t + time));
@@ -584,7 +568,6 @@ impl Log {
             && let Ok(mut f) = f.lock()
         {
             let _ = writeln!(f, "{s}");
-            let _ = f.flush();
         }
     }
 }
@@ -899,7 +882,10 @@ fn audio_thread(
                     {
                         pending = None;
                         playing = Some(f);
-                        log.line(&tone_line(play_time(pos_frames, pos_qpc, f, TONE_RATE)));
+                        log.line(&format!(
+                            "tone {}",
+                            play_time(pos_frames, pos_qpc, f, TONE_RATE)
+                        ));
                     }
                     let mut s = 0.0;
                     if let Some(start) = playing {
@@ -962,10 +948,7 @@ pub fn run(
     // PC's full-screen path (4,4,4,4,1,1,1,1,16 refreshes, measured 2026-12-03), while
     // every present of interval 1 keeps its one refresh.
     let refresh = primary_refresh_hz();
-    let per_frame = args
-        .interval
-        .unwrap_or_else(|| default_interval(refresh))
-        .max(1);
+    let per_frame = args.interval.unwrap_or_else(|| default_interval(refresh));
     let fps = frames_per_second(refresh, per_frame);
     let (hwnd, mut w, mut h) =
         create_window(args, monitor, cover_owner).map_err(|e| format!("window: {e}"))?;
@@ -1168,7 +1151,7 @@ pub fn run(
                     pacing.measured_hz().unwrap_or(0.0),
                     pacing.startup_misses
                 );
-                log.line(&settled_line(secs));
+                log.line(&format!("settled {secs:.2}"));
             }
             if let Some(hz) = pacing.measured_hz()
                 && logged_hz != Some(hz)
@@ -1655,6 +1638,5 @@ mod tests {
         assert_eq!(speaker_frame(1000, 576), 424.0);
         assert_eq!(frames_for_seconds(3, 60), 180);
         assert_eq!(stripe_line(7, 99), "stripe 7 99");
-        assert_eq!(tone_line(99), "tone 99");
     }
 }

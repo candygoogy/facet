@@ -147,7 +147,7 @@ fn every_failed_save_text_fits_the_card() {
 #[test]
 fn preview_pictures() {
     let save_failed = PreviewNote::SaveFailed {
-        // As `snip_output::auto_save` words it for a folder it may not write to; the card
+        // As `snip_output::save_encoded` words it for a folder it may not write to; the card
         // shows the longest of the four texts, not this.
         reason: "Access is denied. (os error 5)".to_string(),
         kind: SaveFailure::NoPermission,

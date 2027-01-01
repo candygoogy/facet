@@ -230,35 +230,6 @@ impl Kind {
         }
     }
 
-    /// Whether the scenario has a speed.
-    fn moves(self) -> bool {
-        matches!(
-            self,
-            Kind::HoverBar
-                | Kind::NewSmall
-                | Kind::NewLarge
-                | Kind::ResizeCorner
-                | Kind::ResizeEdge
-                | Kind::MoveBody
-                | Kind::BlurDrag
-                | Kind::PenStroke
-                | Kind::PenScribble
-                | Kind::LineDrag
-                | Kind::ExtractorDrag
-                | Kind::RegionAfterStill
-                | Kind::ExtractorAfterStill
-                | Kind::ExtractorDuringCard
-                | Kind::RegionSecondDrag
-                | Kind::Freeform
-                | Kind::WindowSweep
-                | Kind::ZonesHover
-                | Kind::ZonesSettle
-                | Kind::PickerMove
-                | Kind::PinDrag
-                | Kind::EditorPen
-        )
-    }
-
     /// When Rectangle mode's zones light (`[screenshots] zones_light`).
     fn zones_light(self) -> &'static str {
         match self {
@@ -309,7 +280,7 @@ struct Scenario {
 
 impl Scenario {
     fn name(&self) -> String {
-        if !self.kind.moves() {
+        if self.speed == 0.0 {
             return self.kind.label().to_owned();
         }
         let s = if self.speed <= SLOW { "slow" } else { "fast" };
@@ -704,9 +675,6 @@ fn note_input(clock: &Qpc, out: &mut Outcome, played: &Played, paced: bool) {
 /// When the pointer, moving along a row from x `start` through `moves` (`(t, x)`), crossed
 /// any vertical boundary in `edges` (sorted, deduplicated virtual-desktop x coordinates).
 fn edges_crossings(edges: &[i32], start: i32, moves: &[(i64, i32)]) -> Vec<i64> {
-    if edges.is_empty() {
-        return Vec::new();
-    }
     let slot = |x: i32| edges.partition_point(|&e| e <= x);
     let mut last = slot(start);
     let mut out = Vec::new();
@@ -720,57 +688,10 @@ fn edges_crossings(edges: &[i32], start: i32, moves: &[(i64, i32)]) -> Vec<i64> 
     out
 }
 
-/// Fallback crossings when the frame trace does not report actual target boundaries
-/// (`highlight_left`/`highlight_right`): outer edges of `parts` plus `pattern_pixel`'s
-/// 256-px vertical seams that `snip-capture`'s panel detector (`panels.rs`) can actually cut
-/// (keeping the `48 * scale / 100` vertical cut margin and `80 * scale / 100` minimum span so
-/// seams right next to a window edge, such as 1792 beside 1804 at 150%, are dropped).
-fn zone_crossings(
-    parts: &[Rect],
-    origin_x: i32,
-    scale: u32,
-    start: i32,
-    moves: &[(i64, i32, i32)],
-) -> Vec<i64> {
-    let margin = (48 * scale / 100) as i32;
-    let min_span = (80 * scale / 100) as i32;
-    let mut edges = Vec::new();
-    for r in parts {
-        edges.push(r.left);
-        edges.push(r.right);
-        let width = r.right - r.left;
-        let height = r.bottom - r.top;
-        if width < 2 * margin || height < min_span {
-            continue;
-        }
-        let lo = r.left + margin;
-        let hi = r.right - margin;
-        let first_k = (lo - origin_x).div_euclid(256);
-        let mut x = origin_x + first_k * 256;
-        if x < lo {
-            x += 256;
-        }
-        while x <= hi {
-            edges.push(x);
-            x += 256;
-        }
-    }
-    edges.sort_unstable();
-    edges.dedup();
-    let xs: Vec<(i64, i32)> = moves.iter().map(|&(t, x, _)| (t, x)).collect();
-    edges_crossings(&edges, start, &xs)
-}
-
-/// Crossings for a `ZonesHover` sweep: prefers the real vertical target boundaries recorded
-/// in `trace` (`highlight_left`/`highlight_right`), falling back to `fallback` (from
-/// [`zone_crossings`]) when the trace carries no target bounds.
-fn trace_or_fallback_crossings(
-    trace: &[TraceSession],
-    sweep: Option<&(i32, Vec<(i64, i32)>)>,
-    fallback: &[i64],
-) -> Vec<i64> {
+/// Crossings of the vertical target boundaries recorded during a `ZonesHover` sweep.
+fn trace_crossings(trace: &[TraceSession], sweep: Option<&(i32, Vec<(i64, i32)>)>) -> Vec<i64> {
     let Some((start, moves)) = sweep else {
-        return fallback.to_vec();
+        return Vec::new();
     };
     let mut edges: Vec<i32> = trace
         .iter()
@@ -778,11 +699,7 @@ fn trace_or_fallback_crossings(
         .collect();
     edges.sort_unstable();
     edges.dedup();
-    if edges.is_empty() {
-        fallback.to_vec()
-    } else {
-        edges_crossings(&edges, *start, moves)
-    }
+    edges_crossings(&edges, *start, moves)
 }
 
 /// Puts the pointer at `at` and lets the picture settle.
@@ -962,10 +879,6 @@ struct Outcome {
     moves: Vec<i64>,
     /// The moves' `SendInput` calls over [`STALL_MS`]: when each began and returned (ticks).
     stalls: Vec<(i64, i64)>,
-    /// When the pointer crossed the edge of one of the pattern's windows (ticks; the zones
-    /// sweeps): fallback when the trace does not carry target boundaries
-    /// ([`an::Pacing::excuse_nothing_due`]).
-    crossings: Vec<i64>,
     /// Start x and `(t, x)` moves of a `ZonesHover` sweep so real target boundaries from
     /// `trace` can compute exact crossings after the trace is loaded.
     zone_sweep: Option<(i32, Vec<(i64, i32)>)>,
@@ -996,7 +909,6 @@ impl Outcome {
             motion: Vec::new(),
             moves: Vec::new(),
             stalls: Vec::new(),
-            crossings: Vec::new(),
             zone_sweep: None,
             judge: Judge::Bursts,
             notes: Vec::new(),
@@ -1845,8 +1757,6 @@ impl Run<'_> {
                 let played = play(clock, a, &[Step::Move(b, speed)], sc.rate);
                 self.end(out, 300)?;
                 note_input(clock, out, &played, false);
-                out.crossings =
-                    zone_crossings(&geo.parts, geo.vb.left, geo.scale, a.0, &played.moves);
                 out.zone_sweep =
                     Some((a.0, played.moves.iter().map(|&(t, x, _)| (t, x)).collect()));
             }
@@ -2058,7 +1968,7 @@ struct Series {
     moves: Vec<f64>,
     /// The harness's `SendInput` calls over [`STALL_MS`]: start and return, ms.
     stalls: Vec<(f64, f64)>,
-    /// When the pointer crossed a window's edge, ms (zones sweeps; empty for the others).
+    /// When the pointer crossed a traced target edge in a zones sweep, in ms.
     crossings: Vec<f64>,
     quiet: f64,
 }
@@ -2098,7 +2008,7 @@ impl Series {
             windows,
             moves: o.moves.iter().map(|&q| ms(q)).collect(),
             stalls: o.stalls.iter().map(|&(a, b)| (ms(a), ms(b))).collect(),
-            crossings: trace_or_fallback_crossings(&o.trace, o.zone_sweep.as_ref(), &o.crossings)
+            crossings: trace_crossings(&o.trace, o.zone_sweep.as_ref())
                 .into_iter()
                 .map(ms)
                 .collect(),
@@ -2822,23 +2732,19 @@ fn drag_detail(d: &DragLog) -> String {
         "Facet: {} frames, longest gap {:.1} ms (signal to signal {signal})",
         d.frames, d.longest_gap_ms
     );
-    match d.dxgi {
-        Some(x) => {
-            let _ = write!(
-                t,
-                "; DXGI frame statistics: {} refreshes, {} with a new frame, {} missed, worst \
+    let x = d.dxgi;
+    let _ = write!(
+        t,
+        "; DXGI frame statistics: {} refreshes, {} with a new frame, {} missed, worst \
                  gap {} refreshes ({} pauses left out, {} samples without statistics, {} resets)",
-                x.refreshes, x.new_frames, x.missed, x.worst_gap, x.pauses, x.unavailable, x.resets
-            );
-        }
-        None => t.push_str("; no DXGI frame statistics in its log"),
-    }
+        x.refreshes, x.new_frames, x.missed, x.worst_gap, x.pauses, x.unavailable, x.resets
+    );
     t
 }
 
 /// The table's DXGI cell: refreshes missed of those counted, and the worst gap.
 fn dxgi_cell(d: Option<&DragLog>) -> String {
-    match d.and_then(|d| d.dxgi) {
+    match d.map(|d| d.dxgi) {
         Some(x) => format!("{} of {} ({})", x.missed, x.refreshes, x.worst_gap),
         None => "-".to_owned(),
     }
@@ -3015,7 +2921,7 @@ fn run_all(
         return Err(e);
     }
     attach_logs(&ctx.data.join("logs"), &mut outcomes);
-    let traced = attach_trace(&trace_file, &ctx.clock, &mut outcomes);
+    let traced = attach_trace(&trace_file, &mut outcomes);
 
     // The refresh interval: the compositor's, or the frames' own cadence.
     let cadence = {
@@ -3071,14 +2977,10 @@ fn run_all(
 }
 
 /// Gives each outcome the sessions of snip's frame trace (`file`) with a traced frame
-/// during it, and says in a line what was read. A session on another clock than `clock` (its
-/// `qpc_freq` differs) is left out: its times could not be compared with the recording's.
-fn attach_trace(file: &Path, clock: &Qpc, outcomes: &mut [Outcome]) -> String {
+/// during it, and says in a line what was read.
+fn attach_trace(file: &Path, outcomes: &mut [Outcome]) -> String {
     let text = std::fs::read_to_string(file).unwrap_or_default();
-    let all = an::frame_trace(&text);
-    let freq = clock.ticks(1000.0);
-    let (sessions, other_clock): (Vec<TraceSession>, Vec<TraceSession>) =
-        all.into_iter().partition(|s| s.qpc_freq == freq);
+    let sessions = an::frame_trace(&text);
     for o in outcomes.iter_mut() {
         let (from, to) = o.span;
         o.trace = sessions
@@ -3098,13 +3000,6 @@ fn attach_trace(file: &Path, clock: &Qpc, outcomes: &mut [Outcome]) -> String {
     );
     if text.is_empty() {
         line.push_str(" (no trace written: a Facet build without it, or no press)");
-    }
-    if !other_clock.is_empty() {
-        let _ = write!(
-            line,
-            "; {} sessions on another clock left out",
-            other_clock.len()
-        );
     }
     line
 }
@@ -3631,23 +3526,7 @@ mod tests {
     }
 
     #[test]
-    fn zones_hover_unfocused_crossings_include_pattern_panel_seams() {
-        // W1 on 3840x2160 at 150%: [1190, 1804). At 150% `panels.rs` uses a 72 px vertical
-        // cut margin (48 * 150 / 100), so internal 256-px seams 1280 and 1536 can be cut,
-        // while 1792 (only 12 px from 1804) must NOT count as a panel seam.
-        let parts = [Rect {
-            left: 1190,
-            top: 907,
-            right: 1804,
-            bottom: 1339,
-        }];
-        let moves: Vec<(i64, i32, i32)> = (1000..=1820).map(|x| (i64::from(x), x, 1123)).collect();
-        let got = zone_crossings(&parts, 0, 150, 1000, &moves);
-        assert_eq!(got, vec![1190, 1280, 1536, 1804]);
-    }
-
-    #[test]
-    fn trace_target_edges_override_fallback_panel_seams() {
+    fn zones_hover_crossings_follow_traced_target_edges() {
         let csv = "window,frame,signal_qpc,guard_next_vblank_qpc,guard_check_qpc,guard_waited,\
                    guard_until_qpc,paint_start_qpc,present_done_qpc,commit_done_qpc,present_id,\
                    present_count,present_refresh_count,sync_refresh_count,sync_qpc,\
@@ -3658,10 +3537,7 @@ mod tests {
                    0,1,,,,,,200,,210,,,,,,,free,,,1,1,,210,1536,1804\n";
         let trace = an::frame_trace(csv);
         let sweep: Vec<(i64, i32)> = (1000..=1820).map(|x| (i64::from(x), x)).collect();
-        let fallback = vec![1190, 1280, 1536, 1804];
-        // Real traced targets only split at 1536 (not 1280 or 1792), so crossings match the
-        // actual traced boundaries rather than fallback seam heuristics.
-        let got = trace_or_fallback_crossings(&trace, Some(&(1000, sweep)), &fallback);
+        let got = trace_crossings(&trace, Some(&(1000, sweep)));
         assert_eq!(got, vec![1190, 1536, 1804]);
     }
 

@@ -143,38 +143,28 @@ pub fn check_value(metadata: &Value) -> Result<Vec<Violation>, String> {
 }
 
 fn parse_edges(node: &Value) -> Result<Vec<Edge<'_>>, String> {
-    if let Some(deps) = node.get("deps").and_then(Value::as_array) {
-        let mut edges = Vec::with_capacity(deps.len());
-        for dep in deps {
-            let pkg = dep
-                .get("pkg")
-                .and_then(Value::as_str)
-                .ok_or("a resolve `deps` entry has no `pkg`")?;
-            let dev_only = dep
-                .get("dep_kinds")
-                .and_then(Value::as_array)
-                .is_some_and(|kinds| {
-                    !kinds.is_empty()
-                        && kinds
-                            .iter()
-                            .all(|k| k.get("kind").and_then(Value::as_str) == Some("dev"))
-                });
-            edges.push(Edge { pkg, dev_only });
-        }
-        return Ok(edges);
+    let deps = node
+        .get("deps")
+        .and_then(Value::as_array)
+        .ok_or("a resolve node has no `deps` array")?;
+    let mut edges = Vec::with_capacity(deps.len());
+    for dep in deps {
+        let pkg = dep
+            .get("pkg")
+            .and_then(Value::as_str)
+            .ok_or("a resolve `deps` entry has no `pkg`")?;
+        let dev_only = dep
+            .get("dep_kinds")
+            .and_then(Value::as_array)
+            .is_some_and(|kinds| {
+                !kinds.is_empty()
+                    && kinds
+                        .iter()
+                        .all(|k| k.get("kind").and_then(Value::as_str) == Some("dev"))
+            });
+        edges.push(Edge { pkg, dev_only });
     }
-    if let Some(deps) = node.get("dependencies").and_then(Value::as_array) {
-        let edges = deps
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|pkg| Edge {
-                pkg,
-                dev_only: false,
-            })
-            .collect();
-        return Ok(edges);
-    }
-    Ok(Vec::new())
+    Ok(edges)
 }
 
 /// BFS from `root_id`, returning `(target_name, shortest_chain)` for every distinct

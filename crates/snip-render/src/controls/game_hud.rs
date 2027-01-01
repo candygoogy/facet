@@ -18,8 +18,7 @@ use snip_geometry::{PointF, Rect, RectF, Size, dip_to_px};
 
 use super::motion::landed_left;
 use super::paint::{
-    BAR_RADIUS_DIP, SHADOW_REACH_DIP, fade, glyph, keycap_style, keycap_width, paint_keycap,
-    shadow_layers, theme,
+    BAR_RADIUS_DIP, SHADOW_REACH_DIP, fade, glyph, keycap_style, paint_keycap, shadow_layers, theme,
 };
 use super::toast::{
     HEIGHT_DIP as TOAST_HEIGHT_DIP, TOAST_ENTER_FADE, TOAST_ENTER_MOTION, TOAST_ENTER_MOVE,
@@ -1364,9 +1363,6 @@ fn paint_pill(
     };
     let pill_w = (pill.right - pill.left).max(0.0);
     let pill_h = (pill.bottom - pill.top).max(0.0);
-    if pill_w < 1.0 || pill_h < 1.0 {
-        return;
-    }
 
     let radius = px(BAR_RADIUS_DIP).min(pill_w / 2.0).min(pill_h / 2.0);
     let layers = shadow_layers(t.shadow, scale);
@@ -1396,38 +1392,36 @@ fn paint_pill(
     p.fill_round_rect(pill, radius, surface_fill);
 
     let inner = pill.grow(-1.0);
-    if inner.right > inner.left && inner.bottom > inner.top {
-        p.clip(inner, |p| {
-            paint_icon_slot(p, pill, frame, scale, dark, palette);
-            paint_start_content(p, pill, metrics, frame, shortcut_caps, dark, palette);
-            paint_outcome_content(p, pill, metrics, frame, palette);
-        });
+    p.clip(inner, |p| {
+        paint_icon_slot(p, pill, frame, scale, dark, palette);
+        paint_start_content(p, pill, metrics, frame, shortcut_caps, dark, palette);
+        paint_outcome_content(p, pill, metrics, frame, palette);
+    });
 
-        // Subtle WinUI 3 `ControlElevationBorderBrush` top-edge highlight rim, inset
-        // inside the outer 1 px perimeter stroke so the surface catches light like native
-        // Windows 11 Flyouts without allocating per-frame geometries during morphs.
-        let rim_color = match t.contrast {
-            Some(_) => [0, 0, 0, 0],
-            None if dark => TOP_RIM_DARK,
-            None => TOP_RIM_LIGHT,
-        };
-        let inner_radius = (radius - 1.0).max(0.0);
-        let rim_w = (scale as f32 / 100.0).clamp(1.0, 1.5);
-        let top_band = RectF {
-            left: inner.left,
-            top: inner.top,
-            right: inner.right,
-            bottom: (inner.top + rim_w.ceil()).min(inner.bottom),
-        };
-        p.clip(top_band, |p| {
-            p.stroke_round_rect(
-                inner.grow(-rim_w / 2.0),
-                (inner_radius - rim_w / 2.0).max(0.0),
-                rim_w,
-                rim_color,
-            );
-        });
-    }
+    // Subtle WinUI 3 `ControlElevationBorderBrush` top-edge highlight rim, inset
+    // inside the outer 1 px perimeter stroke so the surface catches light like native
+    // Windows 11 Flyouts without allocating per-frame geometries during morphs.
+    let rim_color = match t.contrast {
+        Some(_) => [0, 0, 0, 0],
+        None if dark => TOP_RIM_DARK,
+        None => TOP_RIM_LIGHT,
+    };
+    let inner_radius = (radius - 1.0).max(0.0);
+    let rim_w = (scale as f32 / 100.0).clamp(1.0, 1.5);
+    let top_band = RectF {
+        left: inner.left,
+        top: inner.top,
+        right: inner.right,
+        bottom: (inner.top + rim_w.ceil()).min(inner.bottom),
+    };
+    p.clip(top_band, |p| {
+        p.stroke_round_rect(
+            inner.grow(-rim_w / 2.0),
+            (inner_radius - rim_w / 2.0).max(0.0),
+            rim_w,
+            rim_color,
+        );
+    });
 
     // 1 px, as the board has it; 2 DIPs in a contrast theme.
     let w = if t.contrast.is_some() {
@@ -1651,12 +1645,7 @@ fn paint_start_content(
             let cap_gap = px(keycap::GAP);
             let mut x = text_left + label_w + px(CAPS_GAP_DIP);
 
-            for (i, cap) in shortcut_caps.iter().enumerate() {
-                let cap_w = metrics
-                    .cap_widths
-                    .get(i)
-                    .copied()
-                    .unwrap_or_else(|| keycap_width(p, cap, k, scale));
+            for (cap, &cap_w) in shortcut_caps.iter().zip(&metrics.cap_widths) {
                 let left = x.round();
                 let cap_rect = RectF {
                     left,

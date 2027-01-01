@@ -113,14 +113,9 @@ pub fn enable(journal: &mut Journal, store: &mut dyn Store, exe: &str) -> Result
 /// Puts back every value [`enable`] wrote and removes the keys it created once they are
 /// empty.
 pub fn disable(journal: &mut Journal, store: &mut dyn Store) -> Result<(), String> {
-    let mut first_error = None;
-    for id in journal_ids() {
-        if let Err(err) = journal.restore(store, id) {
-            first_error.get_or_insert(err);
-        }
-    }
+    let result = journal.restore(store, SERVER_ID);
     remove_empty_keys(store);
-    first_error.map_or(Ok(()), |e| Err(e.to_string()))
+    result.map_err(|e| e.to_string())
 }
 
 pub(crate) fn remove_empty_keys(store: &mut dyn Store) {

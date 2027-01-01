@@ -356,25 +356,20 @@ enum Shape<'a> {
 
 impl<'a> Shape<'a> {
     fn of(s: &'a Selection) -> Shape<'a> {
-        // Kept by the selection as the shape grows, so asking costs nothing.
-        let freeform = |points: &[Point]| s.freeform_bounds().or_else(|| bounds(points));
         if let Some(region) = s.region() {
             return match region {
                 Region::Rect(r) => Shape::Rect(*r, true),
-                Region::Path(path) => {
-                    let points = path.points();
-                    match freeform(points) {
-                        Some(b) => Shape::Path(points, b),
-                        None => Shape::None,
-                    }
-                }
+                Region::Path(path) => match s.freeform_bounds() {
+                    Some(b) => Shape::Path(path.points(), b),
+                    None => Shape::None,
+                },
             };
         }
         if let Some(r) = s.dragging_rect() {
             return Shape::Rect(r, false);
         }
         if let Some(points) = s.drawing_points() {
-            return match freeform(points) {
+            return match s.freeform_bounds() {
                 Some(b) => Shape::Drawing(points, b),
                 None => Shape::None,
             };
@@ -2509,19 +2504,9 @@ pub fn paint_underlay_parts(
     }
 }
 
-/// Paints a single already-clipped dirty `part` (virtual-desktop pixels) into an underlay
-/// surface using a precomputed [`UnderlayPrep`].
-pub(crate) fn paint_underlay_part(
-    p: &mut Painter<'_>,
-    frozen_part: &Image,
-    view: &OverlayView<'_>,
-    part: Rect,
-    prep: &UnderlayPrep<'_>,
-) {
-    paint_underlay_in(p, frozen_part, view, Some(part), prep);
-}
-
-fn paint_underlay_in(
+/// Paints the underlay with a precomputed [`UnderlayPrep`]. When given, `only` is an
+/// already-clipped dirty part in virtual-desktop pixels.
+pub(crate) fn paint_underlay_in(
     p: &mut Painter<'_>,
     frozen_part: &Image,
     view: &OverlayView<'_>,
@@ -2529,9 +2514,6 @@ fn paint_underlay_in(
     prep: &UnderlayPrep<'_>,
 ) {
     p.clear([0, 0, 0, 0]);
-    if view.exiting || !underlay_owns_markup(view.markup.extractor.as_ref()) {
-        return;
-    }
     let Some(clip) = prep.clip else {
         return;
     };
@@ -3142,9 +3124,7 @@ fn paint_overlay_in(
             });
         }
     }
-    if !view.exiting
-        && let Some(c) = &view.markup.chips
-    {
+    if let Some(c) = &view.markup.chips {
         if let Some(code) = c.outline.filter(|_| !c.chips.is_empty())
             && touches(outline_area(code, scale))
         {
@@ -3597,20 +3577,14 @@ fn with_under(frozen_part: &Image, view: &OverlayView<'_>, f: impl FnOnce(Option
     f(view.transparency.then_some(&under));
 }
 
-/// Makes, ahead of time, what the bars' first frames would otherwise make while the user
-/// waits: the mode menu's and the More tools menu's blurred backdrops and shadows (for the
-/// bar of `view`, with each menu open), the shadows of the Quick markup toolbar, at each
-/// of its widths (text tools hidden, off and on), and the magnifier's shadow. Paints nothing. Call it once the
-/// overlay shows, on the bar's monitor, with the painter of its window.
+/// Warms the mode and More tools menus' blurred backdrops and shadows for the bar of
+/// `view`, the Quick markup toolbar's shadows at each width (text tools hidden, off and
+/// on), and the magnifier's shadow. Pass the session's active [`RecordAction`] for the
+/// wider toolbar in combined capture mode.
 ///
-/// The toolbar's first frame blurs its backdrop because the area depends on where
-/// the selection ends.
-pub fn prepare_overlay(p: &mut Painter<'_>, frozen_part: &Image, view: &OverlayView<'_>) {
-    prepare_overlay_with(p, frozen_part, view, RecordAction::Hidden);
-}
-
-/// Like [`prepare_overlay`], passing the session's active [`RecordAction`] so combined
-/// capture mode warms the exact wider Quick markup toolbar shadows too.
+/// Paints nothing. Call once the overlay shows, on the bar's monitor, with the painter
+/// of its window. The toolbar's first frame blurs its backdrop because the area depends
+/// on where the selection ends.
 pub fn prepare_overlay_with(
     p: &mut Painter<'_>,
     frozen_part: &Image,
@@ -4948,13 +4922,6 @@ pub fn chips_motion_hash(m: &Motion, h: &mut DefaultHasher) {
     }
 }
 
-/// The copy buttons' cross-fades of `motion` into `h`: the bar's and the chips'.
-fn copy_fades_hash(motion: &Motion, h: &mut DefaultHasher) {
-    for f in &motion.copy_fades {
-        (f.id, f.copy.to_bits(), f.check.to_bits()).hash(h);
-    }
-}
-
 /// How far the selection's marks and outer cutout lift shadow reach outward from its edge,
 /// in pixels at `scale`.
 fn marks_reach(scale: u32) -> i32 {
@@ -5049,7 +5016,9 @@ pub fn footprint(view: &OverlayView<'_>) -> Footprint {
     let mut remember = |chip: &Chip, hovered: Option<ControlId>, opacity: Option<f32>| {
         let mut h = DefaultHasher::new();
         (chip, hovered, opacity.map(f32::to_bits)).hash(&mut h);
-        copy_fades_hash(m, &mut h);
+        for f in &m.copy_fades {
+            (f.id, f.copy.to_bits(), f.check.to_bits()).hash(&mut h);
+        }
         chips.push((h.finish(), chip_area(chip)));
     };
     for (chip, o) in &m.chips_ghost {
@@ -5821,11 +5790,6 @@ fn mark_parts_bands(
     }
 }
 
-#[cfg(test)]
-fn mark_parts(a: &Mark, b: &Mark, reach: i32, bars: &[Option<Rect>], parts: &mut Vec<Rect>) {
-    mark_parts_bands(a, b, reach, reach, bars, parts);
-}
-
 /// The undimmed hole of `mark`, as far as the bars' acrylic can tell: a rectangle's, or a
 /// selected freeform shape's bounds (inside which its hole lies). `None` without one.
 fn mark_hole(mark: &Mark) -> Option<Rect> {
@@ -6003,7 +5967,7 @@ fn merge(mut parts: Vec<Rect>) -> Vec<Rect> {
 /// the `dark` or light theme, so the overlay's first frame on a monitor of that scale does
 /// not wait for Direct2D to prepare the effects behind acrylic (measured at 7 to 15 ms the
 /// first time, once per blur size), nor its first opening for the bars' shadows
-/// ([`prepare_overlay`]): `backdrop` (the monitor's window's) keeps them (2026-11-29: about
+/// ([`prepare_overlay_with`]): `backdrop` (the monitor's window's) keeps them (2026-11-29: about
 /// 2 ms of the first opening). Call it whenever the overlay's windows are made, once per
 /// window.
 pub fn warm_up(
@@ -6057,7 +6021,7 @@ pub fn warm_up(
     };
     let mut p = target.begin()?;
     paint_overlay(&mut p, &image, &view);
-    prepare_overlay(&mut p, &image, &view);
+    prepare_overlay_with(&mut p, &image, &view, RecordAction::Hidden);
     // Blur and pixelate at the starting strength, so the first blur drawn does not wait
     // for Direct2D to prepare their effects either.
     let mut doc = Document::new(size);
@@ -6545,7 +6509,6 @@ fn paint_frame(
     }
     if let Some((_, guides, accent)) = snap
         && brackets_shown
-        && guides.fade > 0
     {
         let east = guides.corner.x >= guides.anchor.x;
         let south = guides.corner.y >= guides.anchor.y;
@@ -6755,9 +6718,6 @@ fn paint_snap_tails(
     accent: [u8; 4],
     px: &impl Fn(f32) -> f32,
 ) {
-    if (guides.x.is_none() && guides.y.is_none()) || guides.fade == 0 {
-        return;
-    }
     let fade = f32::from(guides.fade) / 255.0;
     let [b, g, red, _] = accent;
     let alpha_u8 = |a: f32| (a.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -6785,9 +6745,6 @@ fn paint_snap_edges(
     accent: [u8; 4],
     px: &impl Fn(f32) -> f32,
 ) {
-    if (guides.x.is_none() && guides.y.is_none()) || guides.fade == 0 {
-        return;
-    }
     let fade = f32::from(guides.fade) / 255.0;
     let pulse = f32::from(guides.pulse) / 255.0;
     let [b, g, red, _] = accent;
@@ -6887,9 +6844,6 @@ fn paint_snap_point(
     accent: [u8; 4],
     px: &impl Fn(f32) -> f32,
 ) {
-    if (guides.x.is_none() && guides.y.is_none()) || guides.fade == 0 {
-        return;
-    }
     let fade = f32::from(guides.fade) / 255.0;
     let pulse = f32::from(guides.pulse) / 255.0;
     let [b, g, red, _] = accent;
@@ -7301,7 +7255,14 @@ mod tests {
         let reach = marks_reach(150);
         let (from, to) = (rect(0, 0, 1600, 1000), rect(2000, 900, 3600, 1900));
         let mut parts = Vec::new();
-        mark_parts(&Mark::Rect(from), &Mark::Rect(to), reach, &[], &mut parts);
+        mark_parts_bands(
+            &Mark::Rect(from),
+            &Mark::Rect(to),
+            reach,
+            reach,
+            &[],
+            &mut parts,
+        );
         assert!(parts.is_empty(), "{parts:?}");
     }
 
@@ -7566,9 +7527,10 @@ mod tests {
         let far = line(100 + TAIL as i32);
         assert!(grew(&stroke(&a, false), &stroke(&far, false)).is_none());
         let mut parts = Vec::new();
-        mark_parts(
+        mark_parts_bands(
             &Mark::Points(stroke(&a, false)),
             &Mark::Points(stroke(&far, false)),
+            2,
             2,
             &[None, None, None],
             &mut parts,
@@ -7727,7 +7689,7 @@ mod tests {
             y in -20..620i32,
         ) {
             let mut parts = Vec::new();
-            mark_parts(&Mark::Rect(a), &Mark::Rect(b), reach, &[Some(bar), None, None], &mut parts);
+            mark_parts_bands(&Mark::Rect(a), &Mark::Rect(b), reach, reach, &[Some(bar), None, None], &mut parts);
             let p = Point { x, y };
             // On the marks layer, a rectangular selection's outline, shadow and handles live
             // in the compositor's selection line, so only pixels under the bar where the hole

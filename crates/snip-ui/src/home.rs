@@ -101,9 +101,6 @@ impl Hide for Dwm {
     }
 }
 
-/// How far the InfoBar slides as it comes and goes (a command menu's slide).
-const BAR_SLIDE: f32 = menu::SLIDE;
-
 /// The primary button: a new screenshot (`NewCaptureButtonTextBlock`).
 pub const NEW: &str = "New";
 /// The Settings card that pauses snip's shortcuts (snip's own; Snipping Tool has none).
@@ -202,8 +199,6 @@ const NEW_OPTIONS: &str = "New screenshot options";
 /// The "…" menu's name.
 const MORE_NAME: &str = "More options";
 
-/// How long a message takes to fade in or out.
-const FADE_IN: Duration = crate::widgets::motion::FAST;
 /// Top border thickness of Home's full-bleed `LayerOnMicaBaseAlt` stage sheet.
 const SHEET_BORDER_T: f32 = 1.0;
 /// Balanced command bar height on the Mica Alt header band right below the title bar (6 px
@@ -755,7 +750,7 @@ impl Home {
     /// Takes what the window shows from the settings.
     fn show_settings(&mut self, cx: &mut Context<Self>) {
         let s = self.store.get();
-        self.recording = s.recording_offered();
+        self.recording = s.recording.enabled;
         self.text = s.text.enabled;
         self.pins = s.screenshots.pins;
         self.menu_keys = Rc::new(s.shortcuts.menu_keys());
@@ -1080,10 +1075,8 @@ impl Home {
 
     /// A delay chosen here, in the delay list or in New's options.
     fn choose_delay(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if ix < DELAYS.len() {
-            self.delay_ix = ix;
-            cx.notify();
-        }
+        self.delay_ix = ix;
+        cx.notify();
     }
 
     /// Chosen delay in seconds.
@@ -1435,7 +1428,7 @@ impl Home {
     /// Pauses or resumes the shortcuts: shows the new state at once, sends `Pause` or
     /// `Resume`, then shows the state Core reports.
     fn set_paused(&mut self, pause: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_paused(Some(pause), cx);
+        self.change(|home| home.paused = Some(pause), cx);
         let (generation, command) =
             Pauses::change(Arc::clone(&self.core), pause, |core| core.status(), cx);
         let request = HomeRequest::Pause(generation);
@@ -1450,11 +1443,6 @@ impl Home {
             });
         })
         .detach();
-    }
-
-    /// Shows `paused`; the bar fades out when the shortcuts come back.
-    fn show_paused(&mut self, paused: Option<bool>, cx: &mut Context<Self>) {
-        self.change(|home| home.paused = paused, cx);
     }
 
     /// Shows Core's state, or that Core can't be reached.
@@ -1855,7 +1843,7 @@ impl Home {
         let keys_alpha = transition(
             "home-keys-dim",
             if paused { keycap::PAUSED } else { 1.0 },
-            Transition::new(FADE_IN).easing(decelerate()),
+            Transition::new(FAST).easing(decelerate()),
             window,
             cx,
         );
@@ -1970,7 +1958,7 @@ impl Home {
             } else {
                 0.0
             },
-            Transition::new(FADE_IN).easing(decelerate()),
+            Transition::new(FAST).easing(decelerate()),
             window,
             cx,
         );
@@ -2077,9 +2065,9 @@ impl Home {
     fn bar(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let current = self.current_bar();
         let policy = if current.is_some() {
-            Transition::new(FADE_IN).easing(crate::widgets::motion::open())
+            Transition::new(FAST).easing(crate::widgets::motion::open())
         } else {
-            Transition::new(FADE_IN).easing(crate::widgets::motion::move_curve())
+            Transition::new(FAST).easing(crate::widgets::motion::move_curve())
         };
         let shown = transition(
             "home-info-bar",
@@ -2135,7 +2123,7 @@ impl Home {
             div()
                 .debug_selector(|| INFO_BAR_SELECTOR.into())
                 .when(shown < 1.0 || faded_in < 1.0, |this| {
-                    this.opacity(faded_in).top(px(-BAR_SLIDE * (1.0 - shown)))
+                    this.opacity(faded_in).top(px(-menu::SLIDE * (1.0 - shown)))
                 })
                 .child(content)
                 .into_any_element(),
@@ -2176,13 +2164,13 @@ impl Home {
                         .action(retry),
                 )
             }
-            Bar::Setup => told(showing, false, SETUP_SELECTOR, SETUP_TITLE, SETUP_MESSAGE).child(
-                setup_bar_with_focus(
+            Bar::Setup => {
+                told(showing, false, SETUP_SELECTOR, SETUP_TITLE, SETUP_MESSAGE).child(setup_bar(
                     "finish-setup",
                     showing.then_some(FINISH_SETUP_SELECTOR),
                     showing.then_some(&self.bar_focus[0]),
-                ),
-            ),
+                ))
+            }
             Bar::Paused => {
                 let resume = PushButton::new("resume")
                     .label(RESUME)
@@ -2377,11 +2365,7 @@ impl Home {
 /// The InfoBar while first run isn't done, with "Finish setup", which opens the Welcome
 /// page; Home and Settings show the same. Its button is found by tests as `selector`, and
 /// takes no input without one (the bar fading away under another).
-pub(crate) fn setup_bar(id: &'static str, selector: Option<&'static str>) -> InfoBar {
-    setup_bar_with_focus(id, selector, None)
-}
-
-fn setup_bar_with_focus(
+pub(crate) fn setup_bar(
     id: &'static str,
     selector: Option<&'static str>,
     focus: Option<&FocusHandle>,

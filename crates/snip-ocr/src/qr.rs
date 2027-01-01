@@ -921,9 +921,6 @@ fn threshold_both_parallel(
     let ok = snip_win::split_background(PARALLEL_STRIPES, &|si| {
         let y0 = (si * stride_h).min(h);
         let y1 = ((si + 1) * stride_h).min(h);
-        if y0 >= y1 {
-            return;
-        }
         let mut row_luma = vec![0u8; w];
         let mut row_avg0 = vec![0u32; w];
         let mut row_avg1 = vec![0u32; w];
@@ -931,12 +928,10 @@ fn threshold_both_parallel(
         let mut row_black1 = vec![0u8; w];
         let mut avg0 = (0u32, 0u32);
         let mut avg1 = (0u32, 0u32);
-        if y0 > 0 {
-            let warm_start = y0.saturating_sub(2);
-            for y in warm_start..y0 {
-                fill_luma_row(&bgra[y * w * 4..(y + 1) * w * 4], &mut row_luma);
-                warmup_row_both_u32(&row_luma, y, m, &mut avg0, &mut avg1);
-            }
+        let warm_start = y0.saturating_sub(2);
+        for y in warm_start..y0 {
+            fill_luma_row(&bgra[y * w * 4..(y + 1) * w * 4], &mut row_luma);
+            warmup_row_both_u32(&row_luma, y, m, &mut avg0, &mut avg1);
         }
         let rows = y1 - y0;
         let mut row_starts0 = Vec::with_capacity(rows);
@@ -1308,9 +1303,6 @@ impl Regions {
             finders: 0,
             painted: 0,
         };
-        if self.places.is_empty() {
-            return work;
-        }
         // The regions remembered, each with when it was last looked at; those taken as a
         // finder's ring are never measured again.
         let mut kept: HashMap<u32, usize> = HashMap::new();

@@ -46,21 +46,11 @@ fn open(
     core: Arc<dyn CoreLink>,
     store: SettingsStore,
 ) -> &mut VisualTestContext {
-    open_hiding(cx, core, store, None)
+    open_with(cx, core, store, None, false)
 }
 
 /// [`open`], New taking the window out of the picture with `hide` when given.
-fn open_hiding(
-    cx: &mut TestAppContext,
-    core: Arc<dyn CoreLink>,
-    store: SettingsStore,
-    hide: Option<Arc<dyn Hide>>,
-) -> &mut VisualTestContext {
-    open_with(cx, core, store, hide, false)
-}
-
-/// [`open_hiding`], the clipboard holding a picture (`picture`) or not: the user's own
-/// clipboard is never looked at.
+/// The clipboard holds a picture if `picture` is true. The real clipboard is never read.
 fn open_with(
     cx: &mut TestAppContext,
     core: Arc<dyn CoreLink>,
@@ -173,11 +163,12 @@ fn enter_on_new_hides_the_window_then_sends_the_capture(cx: &mut TestAppContext)
 fn new_with_the_cloak_sends_at_once_then_closes(cx: &mut TestAppContext) {
     let core = FakeCore::start();
     let cloak = Arc::new(Cloak::default());
-    let cx = open_hiding(
+    let cx = open_with(
         cx,
         core.link(),
         settings("cloak", false),
         Some(cloak.clone()),
+        false,
     );
 
     press(cx, "enter");

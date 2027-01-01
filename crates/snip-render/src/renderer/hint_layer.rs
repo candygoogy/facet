@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::DirectComposition::IDCompositionVisual;
 
 use super::{Image, Layers, Renderer, Target, Targets, win};
-use crate::controls::{SelectionMotion, Tooltip, hint_shadow_reach_px, paint_hint_at};
+use crate::controls::{SelectionMotion, Tooltip, hint_shadow_reach_px, paint_hint_in};
 use crate::overlay::{Hole, marks_hole};
 use crate::painter::{Backdrop, Under};
 
@@ -103,19 +103,15 @@ impl Renderer {
     pub fn hint_layer(&self, layers: &Layers) -> Result<HintLayer, WinError> {
         self.dev().check()?;
         let size = layers.window_size;
-        let surf_size = Size {
-            w: size.w.max(1),
-            h: size.h.max(1),
-        };
         let (target, _) =
-            self.virtual_surface_target(layers, surf_size, std::slice::from_ref(&layers.hint))?;
+            self.virtual_surface_target(layers, size, std::slice::from_ref(&layers.hint))?;
         // SAFETY: plain call on a live visual.
         unsafe { layers.hint.SetClip2(&D2D_RECT_F::default()) }
             .map_err(win("render: hint SetClip2"))?;
         Ok(HintLayer {
             visual: layers.hint.clone(),
             target,
-            size: surf_size,
+            size,
             placed: None,
             painted: None,
             paints: 0,
@@ -142,9 +138,6 @@ impl HintLayer {
             return self.hide();
         };
         let local = visible.translate(-view.monitor.left, -view.monitor.top);
-        if local.is_empty() {
-            return self.hide();
-        }
         let panel_local = view
             .tooltip
             .rect
@@ -241,7 +234,7 @@ impl HintLayer {
         let mut p = self.target.begin_area(draw_rect)?;
         p.clear([0, 0, 0, 0]);
         p.translate(-origin_vd.0 as f32, -origin_vd.1 as f32, |p| {
-            paint_hint_at(
+            paint_hint_in(
                 p,
                 view.tooltip,
                 paint_rect,
@@ -251,6 +244,7 @@ impl HintLayer {
                 1.0,
                 view.backdrop,
                 under,
+                false,
             );
         });
         p.finish()?;

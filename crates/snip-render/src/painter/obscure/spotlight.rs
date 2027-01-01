@@ -94,12 +94,6 @@ fn reduction(area: Rect) -> u32 {
     by
 }
 
-fn dim_matrix(ctx: &ID2D1DeviceContext, dim: u8) -> windows::core::Result<ID2D1Effect> {
-    let matrix = effect(ctx, &CLSID_D2D1ColorMatrix)?;
-    set_dim(&matrix, f32::from(dim))?;
-    Ok(matrix)
-}
-
 fn set_dim(matrix: &ID2D1Effect, dim: f32) -> windows::core::Result<()> {
     let k = 1. - dim / 100.;
     let values = [
@@ -467,7 +461,8 @@ impl SpotlightLayer {
             )?
         };
         let ctx = &p.target.res.ctx;
-        let matrix = dim_matrix(ctx, self.dim)?;
+        let matrix = effect(ctx, &CLSID_D2D1ColorMatrix)?;
+        set_dim(&matrix, f32::from(self.dim))?;
         let mut read = reduced(source, self.reduction);
         let mut soft = None;
         if self.blur != 0 {

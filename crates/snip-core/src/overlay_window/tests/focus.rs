@@ -236,7 +236,7 @@ fn an_overlay_opened_under_start_dismisses_it_then_takes_the_foreground() {
 /// with no dismissal, a focus loss cancels as before.
 #[test]
 fn a_focus_loss_during_the_shell_handover_takes_the_foreground_back_instead_of_cancelling() {
-    use super::shell::{HANDOVER_GRACE, in_handover};
+    use super::shell::{HANDOVER_GRACE, Handover};
     assert_eq!(
         step_in(Activation::Focused, true, OTHER, false, true).0,
         WatchStep::Retake
@@ -264,9 +264,14 @@ fn a_focus_loss_during_the_shell_handover_takes_the_foreground_back_instead_of_c
         step_in(Activation::Focused, true, OTHER, false, false).0,
         WatchStep::FocusLeft
     );
-    assert!(in_handover(Duration::ZERO));
-    assert!(in_handover(Duration::from_millis(421)));
-    assert!(!in_handover(HANDOVER_GRACE));
+    let since = std::time::Instant::now();
+    let handover = Handover {
+        target: OTHER,
+        since,
+    };
+    assert!(handover.on(since));
+    assert!(handover.on(since + Duration::from_millis(421)));
+    assert!(!handover.on(since + HANDOVER_GRACE));
 }
 
 /// Esc closes the overlay and says where it came from: the keyboard hook for an overlay

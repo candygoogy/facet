@@ -91,13 +91,7 @@ pub(super) fn check_pin_memory_return(with_10_mb: f64, after_close_mb: f64) -> R
     Ok(returned)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Case {
-    MarkedPinActions,
-    CroppedPin,
-    TallPin,
-    TenPinsMemoryAndLastClose,
-}
+type Case = fn(&Ctx, u32) -> Result<(), String>;
 
 pub(super) fn run(ctx: &Ctx, pid: u32, report: &mut impl FnMut(String, Result<(), String>)) {
     let pattern = match ctx.start_pattern(&[]) {
@@ -108,30 +102,26 @@ pub(super) fn run(ctx: &Ctx, pid: u32, report: &mut impl FnMut(String, Result<()
         }
     };
 
-    for (case, name) in [
+    let cases: [(&str, Case); 4] = [
         (
-            Case::MarkedPinActions,
-            "marked pin: right shown pixels, copy, save and drag-ready (guards dc4f5813, 49deef0f, 45aa3dc8)",
+            "marked pin: right shown pixels, copy, save and drag-ready",
+            case_marked_pin_actions,
         ),
         (
-            Case::CroppedPin,
-            "cropped pin from editor: right shown and copied pixels (guards dc4f5813)",
+            "cropped pin from editor: right shown and copied pixels",
+            case_cropped_pin,
         ),
         (
-            Case::TallPin,
-            "tall pin (>16384 px): right scaled bands, exact copy/save and drag-ready (guards 49deef0f, dc4f5813)",
+            "tall pin (>16384 px): right scaled bands, exact copy/save and drag-ready",
+            case_tall_pin,
         ),
         (
-            Case::TenPinsMemoryAndLastClose,
-            "ten pins opened and closed return memory; closing last rearms trim (guards 883164d6)",
+            "ten pins opened and closed return memory, closing last rearms trim",
+            case_ten_pins_memory,
         ),
-    ] {
-        let result = match case {
-            Case::MarkedPinActions => case_marked_pin_actions(ctx, pid),
-            Case::CroppedPin => case_cropped_pin(ctx, pid),
-            Case::TallPin => case_tall_pin(ctx, pid),
-            Case::TenPinsMemoryAndLastClose => case_ten_pins_memory(ctx, pid),
-        };
+    ];
+    for (name, case) in cases {
+        let result = case(ctx, pid);
         if result.is_err() && !ctx.halt.is_set() {
             close_all_pins(pid);
             close_all_snip_windows(pid);
@@ -398,14 +388,9 @@ fn wait_for_pin_pixels(
     }
 }
 
-fn focus_pin(pin_h: isize) -> Result<Rect, String> {
+fn focus_pin(pin_h: isize) -> Result<(), String> {
     let r = rect_of(sys::window_rect(pin_h).ok_or("pin has no rect")?);
     let (cx, cy) = centre_of(r);
-    click_uncaptured_or_focus(pin_h, cx, cy)?;
-    Ok(r)
-}
-
-fn click_uncaptured_or_focus(pin_h: isize, cx: i32, cy: i32) -> Result<(), String> {
     super::click_uncaptured(cx, cy)?;
     if sys::foreground_window() != pin_h {
         let _ = sys::take_foreground_attached(pin_h);

@@ -1030,23 +1030,9 @@ fn pixelated(
 
 /// Sets `fx.across` and `fx.down` to the mean of the `n` pixels around each, one way.
 fn set_windows(fx: &Effects, n: i32) -> windows::core::Result<()> {
-    let mut ones_stack = [0u8; 64 * 4];
-    let ones_heap: Vec<u8>;
-    let ones_bytes: &[u8] = if (n as usize) <= 64 {
-        let one = 1.0f32.to_ne_bytes();
-        for chunk in ones_stack[..(n as usize) * 4].as_chunks_mut::<4>().0 {
-            *chunk = one;
-        }
-        &ones_stack[..(n as usize) * 4]
-    } else {
-        let one = 1.0f32.to_ne_bytes();
-        let mut v = Vec::with_capacity((n as usize) * 4);
-        for _ in 0..n as usize {
-            v.extend_from_slice(&one);
-        }
-        ones_heap = v;
-        &ones_heap
-    };
+    const ONES: [[u8; 4]; snip_draw::MAX_BLOCK_SIDE] =
+        [1.0f32.to_ne_bytes(); snip_draw::MAX_BLOCK_SIDE];
+    let ones_bytes = ONES[..n as usize].as_flattened();
     // With an even side the window centred on a pixel falls between pixels: half a pixel
     // on, it lands on pixels again, `(n - 1) / 2` before the pixel and `n / 2` after.
     let shift = if n % 2 == 0 { 0.5 } else { 0.0 };

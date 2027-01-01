@@ -271,11 +271,7 @@ const RECORDING_AREA: &str = "Recording area";
 pub(crate) const CANCEL_RECORDING: &str = "Cancel recording (Esc)";
 
 /// A control of `id` in `state`, with its tooltip and icon.
-pub(crate) fn new_control(id: ControlId, state: ControlState) -> Control {
-    control(id, state)
-}
-
-fn control(id: ControlId, state: ControlState) -> Control {
+pub(crate) fn control(id: ControlId, state: ControlState) -> Control {
     let (tooltip, icon) = face(id);
     Control {
         id,

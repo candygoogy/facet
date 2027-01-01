@@ -119,11 +119,7 @@ impl State {
             return false;
         };
         let mut hint = match (anchor, zone_rect) {
-            (HintAnchor::Pointer(p), _) => {
-                let mut h = hint_beside(text, text_px, p, bounds, scale);
-                h.crumb = crumb;
-                h
-            }
+            (HintAnchor::Pointer(p), _) => hint_beside(text, text_px, p, bounds, scale),
             (HintAnchor::Zone(r), current) => {
                 hint_at_zone(text, text_px, crumb, current.unwrap_or(r), bounds, scale)
             }

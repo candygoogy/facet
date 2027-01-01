@@ -17,10 +17,7 @@
 
 mod imports;
 
-/// Check both normal and delay-load PE imports of a program that must stay offline.
-pub fn check_offline(program: &str, bytes: &[u8]) -> Result<(), String> {
-    imports::check(program, bytes)
-}
+pub use imports::check as check_offline;
 
 /// The offline programs, also used in the test harness with hooks enabled.
 pub const PROGRAMS: [&str; 3] = ["facet.exe", "facet-ui.exe", "facet-video.exe"];

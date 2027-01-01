@@ -1631,7 +1631,7 @@ fn leave_now(shared: &Shared) -> bool {
     }
     shared.stay_timer.cancel(hwnd);
     hide_tip(&mut inner, hwnd, &shared.tip_timer);
-    transient::click_through(hwnd);
+    transient::set_click_through(hwnd, true);
     inner.through = true;
     if !matches!(inner.phase, Phase::Leaving { .. }) {
         inner.phase = Phase::Leaving {

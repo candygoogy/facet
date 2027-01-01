@@ -107,13 +107,6 @@ impl GameHud {
         self.layer.usable_with(renderer)
     }
 
-    /// Hides the HUD window immediately.
-    pub fn hide(&mut self) {
-        self.layer.hide();
-        self.painted = None;
-        self.stale = false;
-    }
-
     /// Paints and presents one frame at `now` in theme `dark`, or hides the layer when the
     /// clock yields no frame.
     pub fn frame(&mut self, now: Instant, dark: bool) -> Result<(), WinError> {

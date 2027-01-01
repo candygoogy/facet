@@ -601,7 +601,7 @@ impl Host {
     ) -> Result<Host, WinError> {
         let hwnd = create_window(class, name, wndproc, rect)?;
         if click_through {
-            self::click_through(hwnd);
+            set_click_through(hwnd, true);
         }
         let dark = snip_win::is_dark_mode();
         let backdrop = apply_material(hwnd, dark);
@@ -791,15 +791,10 @@ impl Drop for Host {
     }
 }
 
-/// Lets the pointer go through `hwnd` (made by [`create_window`], so layered) to whatever
+/// When `on`, lets the pointer go through `hwnd` (made by [`create_window`], so layered) to whatever
 /// is under it, in any program: Windows skips a layered window with `WS_EX_TRANSPARENT`
 /// when it looks for the window under the pointer.
-pub fn click_through(hwnd: HWND) {
-    set_click_through(hwnd, true);
-}
-
-/// Lets the pointer go through `hwnd` (`on`, as [`click_through`]) or makes it take the
-/// pointer again.
+/// Turning it off makes the window take the pointer again.
 pub fn set_click_through(hwnd: HWND, on: bool) {
     // SAFETY: our window, on this thread; only its extended style changes.
     unsafe {

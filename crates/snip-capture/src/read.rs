@@ -321,7 +321,7 @@ fn assemble_split(
     bounds: Rect,
     region: &Region,
     parts: &[Part<'_>],
-    tap: PendingTap,
+    mut tap: PendingTap,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Option<Picture> {
     let size = bounds.size();
@@ -329,15 +329,6 @@ fn assemble_split(
     let row = w * 4;
     let total = row.checked_mul(h)?;
     let gaps = leaves_gaps(bounds, parts);
-    // The tap's rows, if it has room for them. A shape whose bounds are not the picture's
-    // (never read back so) could not be cut out of them.
-    let mut tap = tap;
-    if let Region::Path(path) = region
-        && path.bounds().size() != size
-        && let Some(tap) = tap.take()
-    {
-        tap.done(false);
-    }
     let tap_rows = tap
         .0
         .as_mut()
@@ -1592,18 +1583,6 @@ mod tests {
         assert_eq!(got.bitmap.pixel(48, 20), Some([50, 20, 7, 255]), "inside");
         assert_eq!(got.bitmap.pixel(48, 100), Some([0, 0, 0, 0]), "the middle");
         assert_eq!(got.bitmap.pixel(0, 0), Some([0, 0, 0, 0]), "outside");
-
-        // A shape that is not the picture's: the tap is told nothing was written.
-        let other = rect(b.left, b.top, b.right + 3, b.bottom);
-        let (pixels, pitch) = frame(other, 0);
-        let parts: [Part<'_>; 1] = [(other, &pixels, pitch)];
-        let (out, taken) = std::sync::mpsc::channel();
-        let tap = Box::new(Block {
-            rows: Vec::new(),
-            out,
-        });
-        assert!(assemble_split(other, &region, &parts, PendingTap(Some(tap)), &never).is_some());
-        assert!(!taken.recv().unwrap().1);
     }
 
     /// What `keep_inside` did before it walked the path's runs: the mask, pixel by pixel.

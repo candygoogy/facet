@@ -3,7 +3,7 @@
 use snip_draw::{Color, PALETTE, Style, TRANSPARENT, Tool};
 use snip_geometry::Mode;
 
-use super::capture_bar::new_control;
+use super::capture_bar::control;
 use super::layout::{BUTTON_DIP, Group, row};
 use super::{Bar, ControlId, ControlState, Menu};
 
@@ -221,7 +221,7 @@ fn build(
                         ControlId::RecordSelection => RECORD_LABELLED_DIP,
                         _ => BUTTON_DIP,
                     };
-                    (new_control(id, state(id)), width)
+                    (control(id, state(id)), width)
                 })
                 .collect(),
             track: false,

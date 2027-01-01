@@ -373,7 +373,7 @@ fn read_marked(target: &Target, base: &Bitmap, bounds: Rect, area: Rect) -> Opti
     let rows = read.map_rows(true).ok()??;
     // SAFETY: all workers finish before the texture is unmapped below.
     let copied = unsafe { copy_rows_into(BandRows::Mapped(rows), dst, stride, &|| false) };
-    read.unmap_rows();
+    read.unmap();
     copied.then_some(flat)
 }
 
@@ -1158,7 +1158,7 @@ impl<D: std::borrow::Borrow<Document>> Bands<D> {
     /// A band's copy into the picture is over (its job ended) with `got`.
     fn copied(&mut self, rb: Option<ReadBack>, got: Option<Vec<u8>>) -> Result<(), WinError> {
         if let Some(mut rb) = rb {
-            rb.unmap_rows();
+            rb.unmap();
             self.spare.push(rb);
         }
         let flat = got.ok_or(WinError::new("render: read-back copy", 0))?;

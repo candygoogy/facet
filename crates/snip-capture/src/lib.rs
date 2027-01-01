@@ -29,10 +29,11 @@ pub use zone_progress::{WindowProgress, ZoneReport};
 pub use clean::forget_monitors;
 pub use freeze::{
     CleanPicture, CleanRequest, DuplicationPointer, FreezeNote, FreezeOptions, FreezeTiming,
-    Frozen, freeze, freeze_quick, freeze_quick_with_defer, freeze_with, ms, release_kept_staging,
-    release_replaced_device, release_staging_of, sdr_white_level, trim_idle, warm_hdr,
+    Frozen, freeze, freeze_quick, freeze_with, ms, release_replaced_device, sdr_white_level,
+    trim_idle,
 };
 pub use hdr::scrgb_to_srgb8;
+pub use hdr_gpu::warm as warm_hdr;
 pub use patch::CleanFit;
 pub use read::{
     LumaGrid, LumaReadback, Picture, Readback, Tap, is_all_black, read_region, start_luma_read,
@@ -40,10 +41,9 @@ pub use read::{
 };
 #[cfg(feature = "test-support")]
 pub use staging::kept_on as kept_staging;
+pub use staging::{release_now as release_kept_staging, release_of as release_staging_of};
 pub use warm::{SparePictures, WarmDuplication};
-pub use windows::{
-    Hug, Hugged, title_of, window_rects_snapshot, window_snapshot, window_snapshot_quick,
-};
+pub use windows::{Hug, Hugged, title_of, window_rects_snapshot, window_snapshot};
 pub use zones::{Wake, ZoneSource};
 
 /// Why a capture failed.

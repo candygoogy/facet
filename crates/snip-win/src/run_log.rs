@@ -48,17 +48,15 @@ impl Role {
 
     fn daily(self, name: &str) -> bool {
         let stamp = match self {
-            Self::Core => name
-                .strip_prefix("facet.")
-                .or_else(|| name.strip_prefix("snip.")),
+            Self::Core => name.strip_prefix("facet."),
             Self::Helper => name.strip_prefix("video-helper."),
         };
         stamp.and_then(|s| s.strip_suffix(".log")).is_some_and(date)
     }
 
-    /// Includes the previous daily format for the test and speed readers.
+    /// Whether `name` is one of this role's run logs.
     pub fn matches(self, name: &str) -> bool {
-        self.key(name).is_some() || self.daily(name)
+        self.key(name).is_some()
     }
 
     /// Local stamp and numeric tie breaker, so -10 sorts after -9.
@@ -82,7 +80,7 @@ impl Role {
     }
 }
 
-/// Old daily files precede run logs. Sort same-second runs numerically.
+/// Sort same-second runs numerically.
 pub fn compare_files(a: &Path, b: &Path) -> std::cmp::Ordering {
     fn key(p: &Path) -> Option<(&str, u32)> {
         let n = p.file_name()?.to_str()?;

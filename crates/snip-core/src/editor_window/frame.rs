@@ -255,7 +255,7 @@ impl State {
         let mut s = self.frame_style;
         match item {
             Toggle if self.markup.doc.frame().is_some() || self.frame_loading() => {
-                self.commit_frame(None, s, false);
+                self.commit_with_paper(None, s, false, None);
                 return;
             }
             Toggle => {}
@@ -318,7 +318,7 @@ impl State {
             _ => None,
         });
         if let Some(next) = make(s, image) {
-            self.commit_frame(Some(next), s, direct);
+            self.commit_with_paper(Some(next), s, direct, None);
         } else {
             // Dropping the previous receiver invalidates that exact request,
             // even if the document later returns to its former revision.
@@ -392,10 +392,6 @@ impl State {
             self.frame_style = s;
             self.requests.push(EditorRequest::FrameStyle(s));
         }
-    }
-
-    fn commit_frame(&mut self, next: Option<Frame>, s: Choices, direct: bool) {
-        self.commit_with_paper(next, s, direct, None);
     }
 
     fn commit_with_paper(

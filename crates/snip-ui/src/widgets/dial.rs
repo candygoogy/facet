@@ -73,16 +73,6 @@ fn center_bits(center: Point<Pixels>) -> CenterBits {
     (f32::from(center.x).to_bits(), f32::from(center.y).to_bits())
 }
 
-fn fraction_bits(f: f32) -> u32 {
-    if f <= 0.01 {
-        0.0_f32.to_bits()
-    } else if f >= 0.999 {
-        1.0_f32.to_bits()
-    } else {
-        f.to_bits()
-    }
-}
-
 /// Thread-local cache of tessellated [`Path`]s (`Arc<[PathCurve]>`) for the invariant dial ring
 /// and resting/static fractions, avoiding per-frame `lyon` tessellation on idle redraws.
 struct DialCache {
@@ -217,7 +207,7 @@ fn dial_paths(center: Point<Pixels>, f: f32, animating: bool) -> (Option<Path>, 
     let inner = if animating {
         build_inner(center, f)
     } else {
-        let key = (c_key, fraction_bits(f));
+        let key = (c_key, f.to_bits());
         DIAL_CACHE.with(|cell| {
             let mut cache = cell.borrow_mut();
             if let Some((_, path)) = cache.inners.iter().find(|(k, _)| *k == key) {

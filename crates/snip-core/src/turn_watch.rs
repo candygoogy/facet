@@ -66,17 +66,13 @@ impl Activity {
     pub(crate) fn message(&mut self, key: u32, time: Duration) {
         self.procs = self.procs.saturating_add(time);
         self.messages = self.messages.saturating_add(1);
-        self.kind(key, time);
+        self.nested(key, time);
     }
 
     /// Counts a message handled inside another (sent while it was handled, such as the
     /// focus's and the input method's inside an activation) among the kinds only: its
     /// time is in the outer one's already.
     pub(crate) fn nested(&mut self, key: u32, time: Duration) {
-        self.kind(key, time);
-    }
-
-    fn kind(&mut self, key: u32, time: Duration) {
         let slot = match self.kinds.iter().position(|k| k.count > 0 && k.key == key) {
             Some(i) => i,
             None => match self.kinds.iter().position(|k| k.count == 0) {

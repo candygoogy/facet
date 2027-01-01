@@ -60,8 +60,6 @@ pub const INTRO: &str = "Choose which keys Facet takes over. To change them late
 pub const KEYS: &str = "Keys";
 /// The second group's header.
 pub const EVERYWHERE: &str = "Everywhere";
-/// The Print screen key's row.
-pub const PRINT_SCREEN: &str = PRINT_SCREEN_TITLE;
 /// The one-time offer (`[shortcuts] always_win_shift_s`), a switch.
 pub const OFFER: &str = "Always use this tool for Win + Shift + S";
 /// The line under it.
@@ -116,7 +114,7 @@ const PAD_X: f32 = 36.0;
 
 /// The key rows, in the Shortcuts page's order; Record only while recording is on.
 fn key_rows(s: &Settings) -> impl Iterator<Item = Which> + use<> {
-    let recording = s.recording_offered();
+    let recording = s.recording.enabled;
     [
         Which::Screenshot,
         Which::Record,
@@ -448,7 +446,7 @@ impl Render for FirstRunPage {
             );
         }
         keys.push(
-            SettingsCard::new("shortcuts.take_print_screen", PRINT_SCREEN)
+            SettingsCard::new("shortcuts.take_print_screen", PRINT_SCREEN_TITLE)
                 .icon(glyph::MONITOR)
                 .description(PRINT_SCREEN_DESCRIPTION)
                 .child(caps(

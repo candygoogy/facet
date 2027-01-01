@@ -472,7 +472,7 @@ impl Renderer {
         let layout = self
             .shared_formats
             .borrow_mut()
-            .layout(s, style, fit, box_size, false)?;
+            .layout(s, style, fit, box_size, false, false)?;
         let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
         // SAFETY: `metrics` is a live local the call fills in.
         unsafe { layout.GetMetrics(&mut metrics) }.map_err(win("render: wrapped_lines"))?;
@@ -726,7 +726,63 @@ impl Renderer {
     /// [`Target::frame_waitable`] signals when the next frame can be painted, once per
     /// display refresh while frames keep coming.
     pub fn for_paced_window(&self, hwnd: isize, transparent: bool) -> Result<Target, WinError> {
-        self.window_target(hwnd, transparent)
+        self.dev().check()?;
+        let hwnd = HWND(hwnd as *mut c_void);
+        let size = client_size(hwnd)?;
+        let dev = self.dev();
+        let d3d = &dev.d3d;
+        let dxgi: IDXGIDevice = d3d.cast().map_err(win("render: IDXGIDevice"))?;
+        let flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        if transparent {
+            let swap = composition_swap_chain(d3d, &dxgi, size, flags)?;
+            // SAFETY: live devices and swap chain; `hwnd` was checked by GetClientRect.
+            let composition = unsafe {
+                let comp = composition_device(&dxgi)?;
+                let target = comp
+                    .CreateTargetForHwnd(hwnd, true)
+                    .map_err(win("render: CreateTargetForHwnd"))?;
+                let visual = comp.CreateVisual().map_err(win("render: CreateVisual"))?;
+                visual
+                    .SetContent(&swap)
+                    .and_then(|()| target.SetRoot(&visual))
+                    .and_then(|()| comp.Commit())
+                    .map_err(win("render: DirectComposition setup"))?;
+                Composition {
+                    device: comp,
+                    visual,
+                    dot: None,
+                    fade: None,
+                    _targets: Targets::new(target),
+                }
+            };
+            return self.swap_chain_target(swap, size, true, flags, true, Some(composition));
+        }
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: size.w,
+            Height: size.h,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            Flags: flags.0 as u32,
+            ..Default::default()
+        };
+        // SAFETY: `desc` and the devices are live; `hwnd` was checked by GetClientRect.
+        let swap = unsafe {
+            let factory: IDXGIFactory2 = dxgi
+                .GetAdapter()
+                .and_then(|a| a.GetParent())
+                .map_err(win("render: IDXGIFactory2"))?;
+            factory
+                .CreateSwapChainForHwnd(d3d, hwnd, &desc, None, None)
+                .map_err(win("render: CreateSwapChainForHwnd"))?
+        };
+        self.swap_chain_target(swap, size, false, flags, true, None)
     }
 
     /// The layers of the window `hwnd` (its client area), stacked by DirectComposition,
@@ -1029,67 +1085,6 @@ impl Renderer {
         }
         kept.push((key, Rc::clone(&made)));
         made
-    }
-
-    /// [`Renderer::for_paced_window`]'s target.
-    fn window_target(&self, hwnd: isize, transparent: bool) -> Result<Target, WinError> {
-        self.dev().check()?;
-        let hwnd = HWND(hwnd as *mut c_void);
-        let size = client_size(hwnd)?;
-        let dev = self.dev();
-        let d3d = &dev.d3d;
-        let dxgi: IDXGIDevice = d3d.cast().map_err(win("render: IDXGIDevice"))?;
-        let flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-        if transparent {
-            let swap = composition_swap_chain(d3d, &dxgi, size, flags)?;
-            // SAFETY: live devices and swap chain; `hwnd` was checked by GetClientRect.
-            let composition = unsafe {
-                let comp = composition_device(&dxgi)?;
-                let target = comp
-                    .CreateTargetForHwnd(hwnd, true)
-                    .map_err(win("render: CreateTargetForHwnd"))?;
-                let visual = comp.CreateVisual().map_err(win("render: CreateVisual"))?;
-                visual
-                    .SetContent(&swap)
-                    .and_then(|()| target.SetRoot(&visual))
-                    .and_then(|()| comp.Commit())
-                    .map_err(win("render: DirectComposition setup"))?;
-                Composition {
-                    device: comp,
-                    visual,
-                    dot: None,
-                    fade: None,
-                    _targets: Targets::new(target),
-                }
-            };
-            return self.swap_chain_target(swap, size, true, flags, true, Some(composition));
-        }
-        let desc = DXGI_SWAP_CHAIN_DESC1 {
-            Width: size.w,
-            Height: size.h,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: 2,
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-            Flags: flags.0 as u32,
-            ..Default::default()
-        };
-        // SAFETY: `desc` and the devices are live; `hwnd` was checked by GetClientRect.
-        let swap = unsafe {
-            let factory: IDXGIFactory2 = dxgi
-                .GetAdapter()
-                .and_then(|a| a.GetParent())
-                .map_err(win("render: IDXGIFactory2"))?;
-            factory
-                .CreateSwapChainForHwnd(d3d, hwnd, &desc, None, None)
-                .map_err(win("render: CreateSwapChainForHwnd"))?
-        };
-        self.swap_chain_target(swap, size, false, flags, true, None)
     }
 
     /// A target painting into `swap`, made with `flags`: transparent (premultiplied,
@@ -4058,7 +4053,7 @@ impl ReadBack {
     /// For a caller that copies the pixels out itself ([`copy_rows_into`]): the staging
     /// texture mapped, once the graphics card has copied into it, else `None` (ask again;
     /// with `wait`, waits for the card instead). The rows stay valid until
-    /// [`ReadBack::unmap_rows`], which the caller calls once nothing reads them any more.
+    /// [`ReadBack::unmap`], which the caller calls once nothing reads them any more.
     pub(crate) fn map_rows(&mut self, wait: bool) -> Result<Option<MappedRows>, WinError> {
         if !self.pending || self.mapped || self.copy.is_some() {
             return Ok(None);
@@ -4074,7 +4069,7 @@ impl ReadBack {
         };
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: a staging texture with CPU read access on this context, not mapped
-        // (checked above). Either the caller unmaps with `unmap_rows`, or `take`
+        // (checked above). Either the caller unmaps with `unmap`, or `take`
         // unmaps after the last copy, including one running on the copy thread.
         // Without DO_NOT_WAIT, Map waits.
         let result = unsafe {
@@ -4108,13 +4103,8 @@ impl ReadBack {
         }))
     }
 
-    /// Undoes [`ReadBack::map_rows`]: only once nothing reads its rows any more.
-    pub(crate) fn unmap_rows(&mut self) {
-        self.unmap();
-    }
-
     /// Unmaps the staging texture if it is mapped. Only once nothing reads it any more.
-    fn unmap(&mut self) {
+    pub(crate) fn unmap(&mut self) {
         if std::mem::take(&mut self.mapped) {
             // SAFETY: the texture was mapped by `take`, and the copy thread is done with it
             // (every caller took its result or stopped it first).

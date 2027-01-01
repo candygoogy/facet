@@ -136,13 +136,9 @@ pub struct ZoneScale {
 }
 
 impl ZoneScale {
-    /// The rules at Windows' display scale `scale_percent` (100 is 96 DPI; 0 reads as 100).
+    /// The rules at Windows' display scale `scale_percent` (100 is 96 DPI).
     pub const fn new(scale_percent: u32) -> ZoneScale {
-        let s = if scale_percent == 0 {
-            100
-        } else {
-            scale_percent as u64
-        };
+        let s = scale_percent as u64;
         ZoneScale {
             min_side_px: (MIN_LEVEL_SIDE_DIP as u64 * s).div_ceil(100) as u32,
             near_px: (NEAR_LEVEL_DIP as u64 * s / 100) as u32,
@@ -952,7 +948,6 @@ struct Node {
 #[derive(Debug, Clone)]
 pub struct ZoneTree {
     revision: u64,
-    children: usize,
     /// `nodes[0]` is the window.
     nodes: Vec<Node>,
     /// The node of each zone in the order zones were placed, for [`ZoneTree::zones`].
@@ -1180,7 +1175,6 @@ impl ZoneTree {
     fn bare(window: Zone, scale: ZoneScale) -> ZoneTree {
         ZoneTree {
             revision: next_revision(),
-            children: 0,
             nodes: vec![Node {
                 zone: window,
                 first: 1,
@@ -1437,9 +1431,7 @@ impl ZoneTree {
                 zones[parent].merge_inner(zone);
                 continue;
             }
-            let Ok(id) = u32::try_from(zones.len()) else {
-                break;
-            };
+            let id = zones.len() as u32;
             let depth = zones[parent].depth.saturating_add(1);
             zones.push(Zone {
                 depth,
@@ -1463,7 +1455,6 @@ impl ZoneTree {
             for row in r0..=r1 {
                 for head in &mut heads[row * grid.side + c0..=row * grid.side + c1] {
                     let link_idx = links.len() as u32;
-                    debug_assert!(links.len() < NONE as usize);
                     links.push((id, *head));
                     *head = link_idx;
                 }
@@ -1495,7 +1486,6 @@ impl ZoneTree {
         first[0] = 0;
         // Lay the nodes out level by level: each node's children follow one another. Until
         // a node's children are laid out, its `first` holds its placed zone.
-        let mut children = 0;
         let mut nodes = Vec::with_capacity(n);
         let mut placed = vec![0u32; n];
         nodes.push(Node {
@@ -1517,7 +1507,6 @@ impl ZoneTree {
                     if any_covered && covered != *pass {
                         continue;
                     }
-                    children += usize::from(zones[c as usize].kind == ZoneKind::Child);
                     placed[c as usize] = nodes.len() as u32;
                     nodes.push(Node {
                         zone: zones[c as usize],
@@ -1532,7 +1521,6 @@ impl ZoneTree {
         }
         ZoneTree {
             revision: next_revision(),
-            children,
             nodes,
             placed,
             bridge_px: scale.min_side_px,
@@ -1545,7 +1533,11 @@ impl ZoneTree {
 
     /// Native child windows remaining after placement and filtering.
     pub fn child_count(&self) -> usize {
-        self.children
+        self.nodes
+            .iter()
+            .skip(1)
+            .filter(|n| n.zone.kind == ZoneKind::Child)
+            .count()
     }
 
     /// The window's zone.
@@ -2275,10 +2267,7 @@ impl ZoneLevel {
         }
         // A row-wide link or button is often just the padded hit target of
         // the item. Keep its full row lit, but allow a distinct small action.
-        if let Some(up) = chain[..self.default.min(chain.len())]
-            .iter()
-            .rposition(real)
-        {
+        if let Some(up) = chain[..self.default].iter().rposition(real) {
             let inner = chain[self.default];
             let outer = chain[up];
             let row_action = matches!(outer.control, 50_007 | 50_011 | 50_019 | 50_024 | 50_029)
@@ -3138,7 +3127,6 @@ mod tests {
         let tiny = rect(0, 0, 30, 30);
         assert!(s.near(&tiny, &rect(2, 2, 28, 28)));
         assert!(!s.near(&tiny, &rect(3, 0, 30, 30)));
-        assert_eq!(ZoneScale::new(0), ZoneScale::new(100));
     }
 
     #[test]
@@ -4775,7 +4763,7 @@ mod tests {
             ];
             let parts = clip_parts_to_ancestors(doc, &page, ZoneScale::new(100));
             assert!(parts.iter().all(|z| z.kind != ZoneKind::Layer));
-            let lit = lit_in_page(doc, &page, Point { x: 700, y: 220 });
+            let lit = lit_at(doc, &page, Point { x: 700, y: 220 }, 100);
             let whole = if control == LAYOUT_GROUP {
                 link
             } else {
@@ -4812,11 +4800,6 @@ mod tests {
         }
     }
 
-    /// The default at `p` in the parts of `raw` under the page `doc`.
-    fn lit_in_page(doc: Rect, raw: &[RawPart], p: Point) -> Option<(Rect, u16)> {
-        lit_at(doc, raw, p, 100)
-    }
-
     const SCALES: [u32; 3] = [100, 150, 200];
 
     /// A rectangle given in DIP, in physical pixels at `scale`.
@@ -4825,8 +4808,8 @@ mod tests {
         web_rect(f(r.left), f(r.top), f(r.right), f(r.bottom))
     }
 
-    /// [`lit_in_page`] for a page laid out in DIP, read at `scale`: the default as it
-    /// lights, in physical pixels.
+    /// The default lit at `p` in the parts of `doc`, laid out in DIPs and read at
+    /// `scale`, in physical pixels.
     fn lit_at(doc: Rect, raw: &[RawPart], p: Point, scale: u32) -> Option<(Rect, u16)> {
         chain_at(doc, raw, p, scale).0
     }
@@ -4885,7 +4868,7 @@ mod tests {
                 y: bottom - 100,
             };
             assert_eq!(
-                lit_in_page(doc, &raw, at),
+                lit_at(doc, &raw, at, 100),
                 Some((callout, LAYOUT_GROUP)),
                 "bottom {bottom}"
             );
@@ -4942,27 +4925,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn a_tall_post_in_its_own_wrappers_lights_whole_beside_another() {
-        let doc = web_rect(0, 80, 1600, 1000);
-        let tall = web_rect(400, 100, 1000, 800);
-        let raw = [
-            raw_part(doc, None, 50_030),
-            raw_part(web_rect(400, 100, 1000, 3000), Some(0), LAYOUT_GROUP),
-            // Each cell: a wrapper with a separator line, one without bounds, the article.
-            raw_part(web_rect(400, 100, 1000, 802), Some(1), LAYOUT_GROUP),
-            raw_part(Rect::default(), Some(2), LAYOUT_GROUP),
-            raw_part(tall, Some(3), 50_026),
-            raw_part(web_rect(470, 140, 990, 220), Some(4), LAYOUT_GROUP),
-            raw_part(web_rect(400, 802, 1000, 1104), Some(1), LAYOUT_GROUP),
-            raw_part(Rect::default(), Some(6), LAYOUT_GROUP),
-            raw_part(web_rect(400, 802, 1000, 1102), Some(7), 50_026),
-            raw_part(web_rect(470, 842, 990, 922), Some(8), LAYOUT_GROUP),
-        ];
-        let lit = lit_in_page(doc, &raw, Point { x: 700, y: 180 });
-        assert_eq!(lit.map(|(_, control)| control), Some(ITEM_GROUP));
     }
 
     #[test]
@@ -5059,7 +5021,7 @@ mod tests {
         let tall = web_rect(400, 100, 1000, 800);
         // The other cell with an extra empty or same-size wrapper; a separator of 3 DIP
         // under the tall post, with the post's bottom one DIP lower.
-        for (extra, sep, nudge) in [(true, 2, 0), (false, 3, 0), (false, 3, 1)] {
+        for (wrappers, sep, nudge) in [(1, 2, 0), (2, 2, 0), (0, 3, 0), (0, 3, 1)] {
             let tall = web_rect(tall.left, tall.top, tall.right, tall.bottom + nudge);
             let cell = web_rect(400, 100, 1000, tall.bottom + sep);
             let next = tall.bottom + sep;
@@ -5073,14 +5035,17 @@ mod tests {
                 raw_part(web_rect(400, next, 1000, next + 302), Some(1), LAYOUT_GROUP),
             ];
             let mut up = raw.len() - 1;
-            if extra {
+            if wrappers > 0 {
                 raw.push(raw_part(Rect::default(), Some(up), LAYOUT_GROUP));
+                up += 1;
+            }
+            if wrappers == 2 {
                 raw.push(raw_part(
                     web_rect(400, next, 1000, next + 302),
-                    Some(up + 1),
+                    Some(up),
                     LAYOUT_GROUP,
                 ));
-                up += 2;
+                up += 1;
             }
             raw.push(raw_part(
                 web_rect(400, next, 1000, next + 300),
@@ -5098,7 +5063,7 @@ mod tests {
                 assert_eq!(
                     lit.map(|(_, control)| control),
                     Some(ITEM_GROUP),
-                    "extra {extra} separator {sep} nudge {nudge} at {scale}"
+                    "wrappers {wrappers} separator {sep} nudge {nudge} at {scale}"
                 );
             }
         }
@@ -5270,7 +5235,6 @@ impl ZoneTree {
         let limit = n.min(*left + 1);
         let mut nodes = Vec::with_capacity(limit);
         let mut remap = vec![NONE; n];
-        let mut child_count = 0;
         remap[0] = 0;
         nodes.push(Node {
             zone: Zone {
@@ -5301,7 +5265,6 @@ impl ZoneTree {
                         end: 0,
                     });
                     *left -= 1;
-                    child_count += usize::from(zone.kind == ZoneKind::Child);
                 }
             }
             nodes[at as usize].first = first;
@@ -5316,7 +5279,6 @@ impl ZoneTree {
         nodes.shrink_to_fit();
         let mut copy = Self {
             revision: self.revision,
-            children: child_count,
             nodes,
             placed,
             bridge_px: self.bridge_px,

@@ -53,9 +53,6 @@ use crate::session::{ALREADY_RUNNING, Cmd, Session};
 /// The command line.
 pub const USAGE: &str =
     "usage: facet-video [--data <folder>] [--settings <file>] record | clip <path>";
-/// The exit code after handing the arguments to the helper already running
-/// ([`snip_ipc::HELPER_FORWARDED_EXIT`]).
-const FORWARDED_EXIT: u8 = snip_ipc::HELPER_FORWARDED_EXIT;
 /// How long a request waits for the UI thread's answer.
 const REPLY_WAIT: Duration = Duration::from_millis(1500);
 /// How long a `Finish` waits for the file to be closed.
@@ -595,7 +592,7 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
                     return 1;
                 }
             }
-            return FORWARDED_EXIT;
+            return snip_ipc::HELPER_FORWARDED_EXIT;
         }
         Ok(InstanceLaunch::First(g)) => g,
         Err(e) => {
@@ -698,7 +695,7 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
         app.warm_due = true;
         app.watch_due = true;
     }
-    // Deferred past `open_clip` so clip cold open does not contend with the leftover sweep.
+    // Deferred past `open_video` so clip cold open does not contend with the leftover sweep.
     sweep_leftovers();
     app.run();
     server.stop();
@@ -1358,7 +1355,7 @@ impl App {
                 self.set_sound(system_sound, microphone);
                 VideoReply::Ok
             }
-            VideoRequest::OpenClip { path } => self.open_clip(path),
+            VideoRequest::OpenClip { path } => self.open_video(path, false),
             VideoRequest::OpenExternalClip { path } => self.open_video(path, true),
             VideoRequest::Expect { target, fps } => {
                 self.expect_size(&target, fps);
@@ -1452,7 +1449,7 @@ impl App {
     }
 
     /// Opens the clip the user stopped for review: in the window made at the Stop when it is
-    /// this clip's, otherwise as any clip ([`App::open_clip`]).
+    /// this clip's, otherwise as any clip ([`App::open_video`]).
     fn open_review(&mut self, path: PathBuf) -> VideoReply {
         if self.review_suppressed || self.quiet_game() {
             return VideoReply::Refused {
@@ -1473,17 +1470,12 @@ impl App {
                 self.idle_exit = None;
                 VideoReply::Ok
             }
-            _ => self.open_clip(path),
+            _ => self.open_video(path, false),
         }
     }
 
-    /// Opens a clip in a clip window: from the pipe's `OpenClip`, the `clip <path>` launch
-    /// or a second one. Only a clip of the recordings folder (or of the temporary one) that
-    /// exists opens; one already open comes to the front. A recording may run alongside.
-    fn open_clip(&mut self, path: PathBuf) -> VideoReply {
-        self.open_video(path, false)
-    }
-
+    /// Bring an open clip to the front or open it alongside any recording.
+    /// Internal requests require an existing file in the recordings or temporary folder.
     fn open_video(&mut self, path: PathBuf, external: bool) -> VideoReply {
         let allowed = if external {
             snip_win::open_with::media(&path) == Some(snip_win::open_with::Media::Clip)
@@ -1815,12 +1807,8 @@ impl App {
         self.away = false;
         // The count begins once the border and the record bar have had their first frame
         // ([`App::start_count`]).
+        self.geo = geo_of(&job);
         if job.quiet_game {
-            self.geo = geo_of(&job);
-            self.follow = None;
-            self.border = None;
-            self.countdown = None;
-            self.bar = None;
             let settings = link::settings();
             self.game_sound_cue = settings.recording.game_sound_cue;
             if self.game_sound_cue {
@@ -1850,9 +1838,6 @@ impl App {
                 GameHudMode::Off => None,
             };
         } else {
-            self.game_hud = None;
-            self.game_sound_cue = false;
-            self.geo = geo_of(&job);
             if let Target::Window { hwnd, .. } = job.target {
                 self.follow = Follow::start(hwnd);
             }
@@ -2267,7 +2252,7 @@ impl App {
     fn turn(&mut self) {
         let now = Instant::now();
         if let Some(start) = self.count_start {
-            while self.ticks < crate::session::COUNTDOWN_SECONDS
+            while self.ticks < snip_render::COUNTDOWN_SECONDS
                 && now >= start + SECOND * u32::from(self.ticks + 1)
             {
                 self.ticks += 1;
@@ -2402,7 +2387,7 @@ impl App {
         let clip = self.clip_windows().filter_map(|c| c.next_due(now)).min();
         let tick = self
             .count_start
-            .filter(|_| self.ticks < crate::session::COUNTDOWN_SECONDS)
+            .filter(|_| self.ticks < snip_render::COUNTDOWN_SECONDS)
             .map(|s| s + SECOND * u32::from(self.ticks + 1));
         [
             tick,
@@ -2676,11 +2661,7 @@ impl App {
         self.bar = None;
         self.border = None;
         self.countdown = None;
-        if let Some(h) = &mut self.game_hud {
-            h.hide();
-        }
         self.game_hud = None;
-        self.game_sound_cue = false;
         self.follow = None;
         self.ahead = None;
         self.clips.clear();
@@ -3287,7 +3268,7 @@ mod tests {
     /// panic out of `main` (101). Core reads a crash as one.
     #[test]
     fn forwarded_has_an_exit_code_nothing_else_uses() {
-        assert!(![0, 1, 2, 3, 101].contains(&u32::from(FORWARDED_EXIT)));
+        assert!(![0, 1, 2, 3, 101].contains(&u32::from(snip_ipc::HELPER_FORWARDED_EXIT)));
     }
 
     #[test]

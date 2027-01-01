@@ -8,8 +8,7 @@ function Save-Snapshot([string]$Name) {
 }
 
 function Test-Restored([string]$CurrentName) {
-    $BaselineName = 'before'
-    $base = Join-Path $WorkDir "reg-$BaselineName.txt"
+    $base = Join-Path $WorkDir "reg-before.txt"
     $current = Join-Path $WorkDir "reg-$CurrentName.txt"
     # xtask returns 1 for both a difference and an I/O error. Only complete
     # minus/plus pairs and the corresponding summary establish a difference.
@@ -21,7 +20,7 @@ function Test-Restored([string]$CurrentName) {
     $count = $pairs.Count
     if ($code -ne 1 -or !$count -or $count % 2 -or $lines.Count -ne $count + 1 -or
         $lines -cnotcontains "xtask: $count differing line(s)") {
-        throw "regdiff $BaselineName -> $CurrentName failed ($code)"
+        throw "regdiff before -> $CurrentName failed ($code)"
     }
     for ($i = 0; $i -lt $count; $i += 2) {
         $key = ($pairs[$i] -split ' = ', 2)[0]

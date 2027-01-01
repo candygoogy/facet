@@ -260,26 +260,13 @@ fn run(
         if pass == 1 {
             costs.print(name);
         }
-        if down_at.is_some() {
-            let last = path(from, step, per, n)
-                .last()
-                .unwrap()
-                .last()
-                .copied()
-                .unwrap();
+        if let Some(down) = down_at {
             // Back to where the drag began, so the second pass repeats the first.
-            overlay
-                .state
-                .borrow_mut()
-                .on_move(d_or(down_at, last), true);
-            overlay.state.borrow_mut().on_up(d_or(down_at, last));
+            overlay.state.borrow_mut().on_move(down, true);
+            overlay.state.borrow_mut().on_up(down);
         }
         settle_frames(overlay);
     }
-}
-
-fn d_or(down_at: Option<Point>, other: Point) -> Point {
-    down_at.unwrap_or(other)
 }
 
 fn selection(overlay: &mut Overlay) {

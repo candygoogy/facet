@@ -164,11 +164,6 @@ fn take_default_stripe_scratch() -> ReturnStripeScratch {
     ReturnStripeScratch(Some(state))
 }
 
-/// Returns whether `b` should use the parallel stripe encoder.
-pub(crate) fn should_parallelize(b: &Bitmap, _fast: bool) -> bool {
-    parallel_size(b.size)
-}
-
 pub(crate) fn parallel_size(size: Size) -> bool {
     let w = size.w as usize;
     let h = size.h as usize;
@@ -217,7 +212,6 @@ impl<W: std::io::Write> StreamState<W> {
                     .write_chunk(png::chunk::IDAT, chunk)
                     .map_err(|_| ())?;
             }
-            drop(bytes);
             self.next_write += 1;
         }
         Ok(())
@@ -258,22 +252,9 @@ fn assemble_fast_parts(
         .saturating_add(total_idat)
         .saturating_add(idat_chunks.saturating_mul(12));
     let mut out = Vec::with_capacity(exact_len);
-    write_fast_parts(size, colour, parts, &mut out, stop_atomic)?;
+    write_parts(size, colour, parts, &mut out, stop_atomic)?;
     debug_assert_eq!(out.len(), exact_len);
-    trim_spare(&mut out);
     Ok(out)
-}
-
-/// Writes already-finalized `fast` stripes into `out`, polling `stop_atomic` before every `IDAT`
-/// chunk and before writing `IEND`.
-fn write_fast_parts<W: std::io::Write>(
-    size: Size,
-    colour: png::ColorType,
-    parts: Vec<StripeOut>,
-    out: W,
-    stop_atomic: Option<&AtomicBool>,
-) -> Result<(), Halt> {
-    write_parts(size, colour, parts, out, stop_atomic).map_err(Halt::from)
 }
 
 fn write_parts(
@@ -294,7 +275,6 @@ fn write_parts(
             }
             writer.write_chunk(png::chunk::IDAT, chunk)?;
         }
-        drop(bytes);
     }
     if stop_atomic.is_some_and(|flag| flag.load(Ordering::Acquire)) {
         return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
@@ -378,17 +358,6 @@ fn save_stripes(pixels: usize) -> usize {
         // Medium saves use four stripes to halve compressor setup costs.
         4
     }
-}
-
-/// Encodes `b` as a PNG in parallel row stripes.
-pub(crate) fn encode_parallel(
-    b: &Bitmap,
-    fast: bool,
-    colour: png::ColorType,
-    stop: &impl Fn() -> bool,
-    stop_atomic: Option<&AtomicBool>,
-) -> Result<Vec<u8>, Halt> {
-    encode_with_rows(b, fast, colour, stop, stop_atomic, None)
 }
 
 pub(crate) fn encode_with_rows(
@@ -705,11 +674,7 @@ fn encode_default_stripe(
         .min((y1 - y0).max(1));
     let batch_cap = filtered_row * batch_rows;
     state.band_filtered.clear();
-    if state.band_filtered.capacity() < batch_cap {
-        state
-            .band_filtered
-            .reserve(batch_cap - state.band_filtered.len());
-    }
+    state.band_filtered.reserve(batch_cap);
     let scratch_len = row_bytes * 4;
     if state.scratch.len() < scratch_len {
         state.scratch.resize(scratch_len, 0);
@@ -883,9 +848,7 @@ fn encode_fast_stripe_rows(
             adler = adler32_paeth_zero_row(adler, row_bytes);
             raw_len += filtered_row;
             bw.write_bits(u64::from(tables.codes[4]), tables.lens[4]);
-            if row_bytes > 0 {
-                bw.write_zero_run(row_bytes, tables);
-            }
+            bw.write_zero_run(row_bytes, tables);
         } else {
             if rgb {
                 if !to_rgb(src, &mut state.cur) {
@@ -1854,16 +1817,11 @@ mod tests {
         let row1_mid = ((w + w / 2) * 4) as usize;
         transparent.bgra[row1_mid..row1_mid + 4].copy_from_slice(&[20, 40, 60, 128]);
         let calls = Cell::new(0);
-        let res = encode_parallel(
-            &transparent,
-            true,
-            png::ColorType::Rgb,
-            &|| {
-                calls.set(calls.get() + 1);
-                calls.get() >= 2
-            },
-            None,
-        );
+        let stop = || {
+            calls.set(calls.get() + 1);
+            calls.get() >= 2
+        };
+        let res = encode_with_rows(&transparent, true, png::ColorType::Rgb, &stop, None, None);
         assert!(
             matches!(res, Err(Halt::NotOpaque)),
             "expected wave 0 to run and detect non-opaque row 1 before poll 2"
@@ -2060,7 +2018,7 @@ mod tests {
                 "atomic {w}x{h}"
             );
             assert!(
-                encode_parallel(&bad, true, png::ColorType::Rgba, &|| false, None).is_err(),
+                encode_with_rows(&bad, true, png::ColorType::Rgba, &|| false, None, None).is_err(),
                 "parallel {w}x{h}"
             );
         }
@@ -2075,7 +2033,6 @@ mod tests {
 
         // Both default and fast modes parallelize uniformly from `PARALLEL_PIXELS` and
         // `MIN_PARALLEL_HEIGHT`, and stay serial below either threshold.
-        let mut b = Bitmap::new(Size { w: 0, h: 0 });
         for (w, h, expected) in [
             (511, 512, false),
             (4096, 63, false),
@@ -2086,12 +2043,8 @@ mod tests {
             (768, 512, true),
             (1024, 512, true),
         ] {
-            b.size = Size { w, h };
-            b.bgra.resize((w * h * 4) as usize, 255);
-            assert_eq!(should_parallelize(&b, false), expected, "{w}x{h} default");
-            assert_eq!(should_parallelize(&b, true), expected, "{w}x{h} fast");
+            assert_eq!(parallel_size(Size { w, h }), expected, "{w}x{h}");
         }
-        drop(b);
 
         // Straight-sample decode oracle + multi-IDAT verification across edge sizes and alpha.
         let mut rng = 0x1735_9ABDu32;
@@ -2224,7 +2177,7 @@ mod tests {
         //    never written.
         let stop_fast = AtomicBool::new(false);
         let mut out_fast = Vec::new();
-        let fast_res = write_fast_parts(
+        let fast_res = write_parts(
             size,
             png::ColorType::Rgba,
             vec![multi_chunk_stripe()],
@@ -2235,7 +2188,7 @@ mod tests {
             },
             Some(&stop_fast),
         );
-        assert!(matches!(fast_res, Err(Halt::Nothing)));
+        assert!(matches!(fast_res.map_err(Halt::from), Err(Halt::Nothing)));
         assert!(stop_fast.load(Ordering::Acquire));
         assert_eq!(
             count_idat_chunks(&out_fast),
@@ -2354,7 +2307,7 @@ mod tests {
         with_overlapping_copies(|| {
             let mut flat = Bitmap::new(Size { w: 512, h: 512 });
             flat.bgra.fill(255);
-            assert!(should_parallelize(&flat, false));
+            assert!(parallel_size(flat.size));
 
             // Start the limit in the worker. A late receiver must still catch a
             // slow job, and starting the thread isn't part of the job.

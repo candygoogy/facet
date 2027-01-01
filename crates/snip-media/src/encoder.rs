@@ -245,10 +245,6 @@ pub(crate) fn attributes(n: u32) -> Result<IMFAttributes, MediaError> {
     ))
 }
 
-fn even(s: Size) -> Size {
-    even_size(s)
-}
-
 fn pack(hi: u32, lo: u32) -> u64 {
     (u64::from(hi) << 32) | u64::from(lo)
 }
@@ -300,18 +296,6 @@ enum Output<'a> {
     Stream(&'a IMFByteStream),
 }
 
-/// A sink writer for a fragmented MP4 with an H.264 and an AAC stream. With `manager`, it may
-/// load a hardware encoder and takes GPU samples; without, only software encoders, in
-/// low-latency mode (no frames held back for look-ahead).
-fn sink_writer(
-    path: &Path,
-    size: Size,
-    fps: u8,
-    manager: Option<&IMFDXGIDeviceManager>,
-) -> Result<(IMFSinkWriter, u32, u32), MediaError> {
-    sink_writer_into(Output::File(path), size, fps, manager)
-}
-
 /// The size and rate of the writer [`warm_writer`] makes.
 const WARM_SIZE: Size = Size { w: 1920, h: 1080 };
 const WARM_FPS: u8 = 60;
@@ -336,7 +320,7 @@ pub(crate) fn warm_writer(
 ) -> Result<bool, MediaError> {
     let runtime = MfRuntime::start()?;
     if let Some((size, fps)) = keep {
-        return keep_warm_writer(device, even(size), fps, runtime);
+        return keep_warm_writer(device, even_size(size), fps, runtime);
     }
     // SAFETY: a stream on a block it allocates and frees itself when released.
     let bytes = unsafe {
@@ -674,7 +658,9 @@ fn let_go(warm: Warm) {
     drop(spawned);
 }
 
-/// [`sink_writer`] into `out`.
+/// A sink writer for a fragmented MP4 with an H.264 and an AAC stream. With `manager`, it may
+/// load a hardware encoder and takes GPU samples; without, only software encoders, in
+/// low-latency mode (no frames held back for look-ahead).
 fn sink_writer_into(
     into: Output<'_>,
     size: Size,
@@ -1087,7 +1073,7 @@ fn reusable_buffer(
     pool: &mut Vec<IMFMediaBuffer>,
     len: u32,
 ) -> windows::core::Result<IMFMediaBuffer> {
-    if let Some(b) = pool.iter().find(|b| sole_reference(b)) {
+    if let Some(b) = pool.iter().find(|b| references_left(*b, 1)) {
         return Ok(b.clone());
     }
     // SAFETY: plain Media Foundation allocation of `len` bytes.
@@ -1148,14 +1134,9 @@ fn reusable_audio_sample(
     Ok((s, b, true))
 }
 
-/// Whether `buf` has no reference but this one: no sample, and so neither the sink writer
-/// nor the encoder, holds it. COM reference counts are atomic, and with only this reference
-/// nobody else can take a new one.
-fn sole_reference(buf: &IMFMediaBuffer) -> bool {
-    references_left(buf, 1)
-}
-
-/// Whether `obj` has exactly `n` references (see [`sole_reference`]).
+/// Whether `obj` has exactly `n` references. COM reference counts are atomic.
+/// With only our reference, no sample or encoder holds the buffer and nobody
+/// else can take a new reference.
 fn references_left(obj: &impl Interface, n: u32) -> bool {
     let raw = obj.as_raw();
     // SAFETY: `obj` is a live COM interface, and every COM interface's table begins with
@@ -1251,7 +1232,7 @@ impl VideoWriter {
         device: &GraphicsDevice,
         hardware: bool,
     ) -> Result<VideoWriter, MediaError> {
-        let size = even(size);
+        let size = even_size(size);
         if size.w == 0 || size.h == 0 || fps == 0 {
             return Err(MediaError::Unsupported("empty video size or rate"));
         }
@@ -1286,7 +1267,10 @@ impl VideoWriter {
             let kept = take_warm(path, size, fps, device);
             let reused = kept.is_some();
             let gpu = kept
-                .map_or_else(|| sink_writer(path, size, fps, Some(device.manager())), Ok)
+                .map_or_else(
+                    || sink_writer_into(Output::File(path), size, fps, Some(device.manager())),
+                    Ok,
+                )
                 .and_then(|w| {
                     if !loaded_hardware_encoder(&w.0, w.1) {
                         return Err(MediaError::Unsupported("no hardware H.264 encoder"));
@@ -1338,7 +1322,7 @@ impl VideoWriter {
             )
         };
         let staging = [staging()?, staging()?];
-        let w = sink_writer(path, size, fps, None)?;
+        let w = sink_writer_into(Output::File(path), size, fps, None)?;
         Ok(make(
             w,
             EncoderKind::Software,
@@ -1473,14 +1457,7 @@ impl VideoWriter {
 
     /// Writes the last frame, fills missing sound at the end with silence and closes the file.
     pub fn finish(self) -> Result<(), MediaError> {
-        self.finish_counting().0
-    }
-
-    /// Like [`VideoWriter::finish`], also returning how many video samples were actually
-    /// submitted to the sink writer (including any flushed during finalization).
-    #[doc(hidden)]
-    pub fn finish_counting(self) -> (Result<(), MediaError>, u64) {
-        self.finish_counting_at(0)
+        self.finish_counting_at(0).0
     }
 
     /// Keep the last accepted picture through the recording's elapsed end.
@@ -1758,7 +1735,8 @@ mod tests {
         std::fs::create_dir(&dir)?;
         let path = dir.join("reserved-recording.mp4");
         std::fs::File::create_new(&path)?;
-        let opened = sink_writer(&path, Size { w: 640, h: 360 }, 30, None).map(drop);
+        let opened =
+            sink_writer_into(Output::File(&path), Size { w: 640, h: 360 }, 30, None).map(drop);
         std::fs::remove_file(path)?;
         std::fs::remove_dir(dir)?;
         opened?;

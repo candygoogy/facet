@@ -26,15 +26,6 @@ pub(super) struct PopupLook {
     pub trees: Vec<(u64, ZoneTree)>,
 }
 
-impl From<Hugged> for PopupLook {
-    fn from(narrowed: Hugged) -> Self {
-        Self {
-            narrowed,
-            trees: Vec::new(),
-        }
-    }
-}
-
 impl Overlay {
     /// Starts the look `hug` for the session just shown, on a thread of its own; the
     /// windows it narrows are narrowed in the selection when it ends. Nothing without a
@@ -56,7 +47,10 @@ impl Overlay {
         let spawned = std::thread::Builder::new()
             .name("snip-hug".into())
             .spawn(move || {
-                let mut look = PopupLook::from(progress.narrow(hug));
+                let mut look = PopupLook {
+                    narrowed: progress.narrow(hug),
+                    trees: Vec::new(),
+                };
                 // No picture (a failed read, the session over): panels keep their boxes.
                 if let Some(cards) = cards
                     && let Ok(grid) = picture_rx.recv()

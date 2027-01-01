@@ -9,17 +9,14 @@ use super::*;
 
 use std::cell::Cell;
 
-use snip_media::{
-    GIF_MAX_SECONDS, GifSizes, estimate_gif_sizes, export_gif_to, release_gif_device,
-};
+use snip_media::{GifSizes, estimate_gif_sizes, export_gif_to, release_gif_device};
 use snip_render::{
     GIF_WIDTHS, GifPanelState, gif_too_long_dialog, paint_gif_too_long_dialog, segment_glide,
 };
 
 use super::temp_work::TempWorker;
 use crate::gif_panel::{
-    COPIES_KEPT, COPY_FOLDER, GIF_FAILED, GifPanel, copy_path, gif_name, keep_newest, remember,
-    remembered,
+    COPIES_KEPT, COPY_FOLDER, GIF_FAILED, GifPanel, gif_name, keep_newest, remember, remembered,
 };
 
 /// Size estimates a window keeps (clip, range and width each).
@@ -57,12 +54,6 @@ impl Default for GifSeams {
             }),
             copy_folder: None,
         }
-    }
-}
-
-impl GifSeams {
-    fn request_copy(&self) -> Clipboard {
-        (self.clipboard)()
     }
 }
 
@@ -120,7 +111,7 @@ pub(super) struct GifUi {
     bar: Option<Bar>,
     /// The too-long dialog's controls, placed.
     dialog: Option<Bar>,
-    shown: SlideFlyout,
+    shown: Presence,
     dialog_shown: Presence,
     /// Button, radio-card and chip blends inside the panel and the too-long dialog.
     panel_anims: BarAnimations,
@@ -184,7 +175,7 @@ impl GifUi {
             panel: None,
             bar: None,
             dialog: None,
-            shown: SlideFlyout::new(animate),
+            shown: Presence::new(FLYOUT, animate),
             dialog_shown: Presence::new(DIALOG, animate),
             panel_anims: BarAnimations::new(animate),
             dialog_anims: BarAnimations::new(animate),
@@ -279,13 +270,6 @@ impl GifUi {
             || self.radio_dots[1].running(now, animate)
             || self.width_pill.running(now, animate)
             || self.progress_chase.running(now, animate)
-    }
-
-    /// The too-long dialog's Continue at `now`: the dialog fades out and the panel opens at
-    /// once, under it (it is painted first), as a flyout replaced by another does.
-    fn dialog_continues(&mut self, now: Instant) {
-        self.dialog_shown.set(false, now);
-        self.shown.set(true, now);
     }
 
     /// The too-long dialog's motion at `now`: its buttons' blends, and its opacity and its
@@ -446,7 +430,6 @@ impl State {
         self.gif.work_ghost = None;
         if asking {
             self.gif.dialog_shown.set(true, now);
-            self.gif.dialog_backdrop = Backdrop::new(0.0);
             self.focus = from_keys.then_some(ControlId::GifContinue);
             self.relayout_gif();
             let mut anims = BarAnimations::new(self.animate);
@@ -481,7 +464,6 @@ impl State {
             dot.snap(6.0);
         }
         self.gif.shown.set(true, now);
-        self.gif.backdrop = Backdrop::new(0.0);
         self.focus = if from_keys {
             self.gif
                 .panel
@@ -552,8 +534,6 @@ impl State {
         match panel.answer(go_on) {
             Some(p) => {
                 self.gif.panel = Some(p);
-                // At once, under the leaving dialog and its smoke.
-                self.gif.dialog_continues(now);
                 self.show_gif_panel(now, from_keys);
             }
             None => {
@@ -683,9 +663,7 @@ impl State {
         let spawned = self.spawn("facet-clip-gif-size", move || {
             let t0 = Instant::now();
             let cancel = Arc::clone(&job.cancel);
-            let r = estimate_gif_sizes(&src, range, job.width, GIF_MAX_SECONDS, || {
-                cancel.load(Ordering::Relaxed)
-            });
+            let r = estimate_gif_sizes(&src, range, job.width, || cancel.load(Ordering::Relaxed));
             match &r {
                 Ok(s) => info!(
                     ms = t0.elapsed().as_millis() as u64,
@@ -790,7 +768,7 @@ impl State {
         let (src, range, opts) = (self.path.clone(), g.range, g.options());
         let seams = self.gif.seams.clone();
         let guard = self.external.clone();
-        let publish = copying.then(|| seams.request_copy());
+        let publish = copying.then(|| (seams.clipboard)());
         let owner = self.hwnd.0 as isize;
         let (tx, wake) = (self.tx.clone(), self.wake.clone());
         // Counted from here, so the helper does not end before a cancelled job has removed
@@ -1179,12 +1157,11 @@ impl State {
         let (Some(bar), Some(view)) = (self.gif.bar.as_ref(), self.gif_view(now)) else {
             return;
         };
-        let reveal = reveal_of(self.gif.shown.presence(), now);
-        if reveal.is_some_and(|r| r <= 0.0) {
+        if appear_of(&self.gif.shown, now).is_some_and(|a| a.opacity <= 0.0) {
             return;
         }
         let mut m = self.gif.panel_anims.motion(now);
-        self.gif.shown.set_motion(&mut m, now);
+        set_flyout_motion(&mut m, &self.gif.shown, now);
         let look = ClipLook {
             motion: &m,
             backdrop: &self.gif.backdrop,
@@ -1326,7 +1303,7 @@ fn copy_into(
     write: impl FnOnce(&Path) -> GifEnd,
 ) -> GifEnd {
     // Keep in-flight candidates out of the GIF sweep, even across a clock change.
-    let target = copy_path(folder, src);
+    let target = folder.join(gif_name(src));
     let Ok((stage, file)) =
         snip_media::reserve_temporary(|| super::temp_work::save_temp_path(&target))
     else {
@@ -1482,26 +1459,6 @@ mod tests {
         assert!(events.contains("exported") && events.contains("copied"));
     }
 
-    /// Continue on the too-long dialog: the panel opens at once under the leaving dialog,
-    /// as a flyout replaced by another does, rather than after its 83 ms fade.
-    /// At the next frame the dialog still fades out and the panel shows.
-    #[test]
-    fn the_panel_shows_in_the_frame_after_the_dialog_begins_to_leave() {
-        let t0 = Instant::now();
-        let mut g = GifUi::new(true);
-        g.dialog_shown.set(true, t0);
-        let left = t0 + std::time::Duration::from_millis(500);
-        g.dialog_continues(left);
-        let next = left + std::time::Duration::from_millis(4);
-        assert!(g.dialog_shown.running(next), "the dialog still leaves");
-        assert!(!g.dialog_shown.shown());
-        assert!(g.shown.shown());
-        assert!(
-            GifUi::amount(g.shown.presence(), next) > 0.0,
-            "the panel shows"
-        );
-    }
-
     /// A second width chosen mid-fade: the size more visible on screen stays as the ghost at
     /// the opacity it had, rather than the one fading in snapping to full and the new
     /// fade starting from nothing.
@@ -1585,7 +1542,7 @@ mod tests {
             }),
             ..GifSeams::default()
         };
-        let publish = seams.request_copy();
+        let publish = (seams.clipboard)();
         newer.store(true, Ordering::Relaxed);
         assert_eq!(publish(&[]), Err(ClipError::Newer));
     }
@@ -1594,7 +1551,7 @@ mod tests {
     fn a_full_length_gif_name_still_leaves_room_for_a_second_copy() -> std::io::Result<()> {
         let dir = TestDir::new("gif-name");
         let src = dir.join(format!("{}.mp4", "x".repeat(251)));
-        let first = copy_path(&dir, &src);
+        let first = dir.join(gif_name(&src));
         std::fs::write(&first, b"first")?;
         let second = dir.join(format!("{} (2).gif", "x".repeat(247)));
         let expected = second.clone();
@@ -1616,7 +1573,7 @@ mod tests {
     fn a_second_gif_copy_does_not_break_the_previous_paste() -> std::io::Result<()> {
         let dir = TestDir::new("gif-repeat");
         let src = dir.join("clip.mp4");
-        let first = copy_path(&dir, &src);
+        let first = dir.join(gif_name(&src));
         std::fs::write(&first, b"first")?;
         let publish: Clipboard = Arc::new(|_| Err(ClipError::Busy));
         let result = copy_into(&dir, &src, &AtomicBool::new(true), &publish, |_| {

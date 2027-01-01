@@ -203,7 +203,8 @@ impl Names {
     fn with_namespace(name: &str, private: impl FnOnce(&str) -> Option<String>) -> Names {
         const LOCAL: &str = "Local\\";
         let label = if name.contains('\\') {
-            format!("snip-instance-{}", safe_name(name))
+            // A kernel object name may hold no backslash past its namespace.
+            format!("snip-instance-{}", name.replace('\\', "_"))
         } else {
             format!("snip-instance-{name}")
         };
@@ -326,13 +327,6 @@ fn instance_window(class: &[u16]) -> Option<HWND> {
         after = Some(hwnd);
     }
     None
-}
-
-/// `name` with no backslash, which a kernel object name may not hold past its namespace.
-fn safe_name(name: &str) -> String {
-    name.chars()
-        .map(|c| if c == '\\' { '_' } else { c })
-        .collect()
 }
 
 /// How often [`wait_for_instance_free`] looks again.

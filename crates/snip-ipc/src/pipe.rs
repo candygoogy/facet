@@ -190,14 +190,6 @@ impl Identity {
         })
     }
 
-    /// The process id of the server at the other end of `pipe`, when it runs as this
-    /// identity's user, in its session, at an integrity level no lower than its own (a lower
-    /// one could be a sandboxed program that made the name first). Anything that cannot be
-    /// checked counts as not.
-    fn trusted_server(&self, pipe: HANDLE) -> Option<u32> {
-        self.server_at(pipe, self.integrity).map(|(pid, _)| pid)
-    }
-
     /// The process id and the integrity level of the server at the other end of `pipe`, when
     /// it runs as this identity's user, in its session, at `lowest` or above.
     fn server_at(&self, pipe: HANDLE, lowest: u32) -> Option<(u32, u32)> {
@@ -655,20 +647,6 @@ pub fn send_as<P: Protocol>(
     send_as_if::<P>(name, r, timeout_ms, |_| true)
 }
 
-/// [`send_as`], calling `before` with the server's process id once the server has been
-/// checked and before the request goes: Core learns which helper process it talks to.
-pub fn send_as_with<P: Protocol>(
-    name: &str,
-    r: &P::Request,
-    timeout_ms: u32,
-    before: impl FnOnce(u32),
-) -> Result<P::Reply, IpcError> {
-    send_as_if::<P>(name, r, timeout_ms, |server| {
-        before(server);
-        true
-    })
-}
-
 /// [`send`], calling `before` with the server's process id once the server has been checked
 /// and before the request goes: `facet.exe` hands Core its right to bring a window to the
 /// front there, for the overlay a capture opens.
@@ -678,7 +656,10 @@ pub fn send_with(
     timeout_ms: u32,
     before: impl FnOnce(u32),
 ) -> Result<Reply, IpcError> {
-    send_as_with::<CoreProtocol>(name, r, timeout_ms, before)
+    send_as_if::<CoreProtocol>(name, r, timeout_ms, |server| {
+        before(server);
+        true
+    })
 }
 
 /// [`send_with`] for a command of `facet.exe`'s command line: it also reaches a Core that runs
@@ -719,7 +700,7 @@ fn send_command_from(
     })
 }
 
-/// Like [`send_as_with`], but `before` can decline the checked connection.
+/// Like [`send_as`], but `before` can decline the checked connection.
 /// A pipe can change hands while the caller waits for a free instance.
 /// Returning false sends nothing and reports [`IpcError::NoServer`].
 pub fn send_as_if<P: Protocol>(
@@ -1338,7 +1319,7 @@ fn held_by_stranger(me: &Identity, name: &HSTRING) -> bool {
             Ok(h) => {
                 // SAFETY: CreateFileW succeeded; nothing else owns the handle.
                 let h = unsafe { OwnedHandle::from_raw_handle(h.0) };
-                return me.trusted_server(raw(&h)).is_none();
+                return me.server_at(raw(&h), me.integrity).is_none();
             }
             Err(e) if e.code() == ERROR_PIPE_BUSY.to_hresult() => {
                 if Instant::now() >= deadline {

@@ -888,8 +888,6 @@ struct State {
     foreground_gen: usize,
     /// Active off-thread foreground acquisition when opened over a full-screen game.
     foreground_pending: Option<EditorForegroundPending>,
-    /// Recycled Take reply slot reused across editor foreground requests.
-    reusable_reply: Option<ForegroundReplySlot>,
     /// Platform foreground/visibility/clip hooks (replaced in unit tests).
     fg_hooks: EditorForegroundHooks,
     /// The compositor's clock boosted while a VRR/DRR animation runs without a held press.
@@ -1295,18 +1293,6 @@ fn single_layout(client: Size, scale: u32) -> Result<Layout, WinError> {
     .map_err(|_| WinError::new("editor: layout", windows::Win32::Foundation::E_FAIL.0))
 }
 
-fn picture_blocks_update(open: bool, has_file: bool, modified: bool) -> bool {
-    open && (!has_file || modified)
-}
-
-#[test]
-fn update_waits_for_a_file_even_before_the_first_edit() {
-    assert!(picture_blocks_update(true, false, false));
-    assert!(picture_blocks_update(true, true, true));
-    assert!(!picture_blocks_update(true, true, false));
-    assert!(!picture_blocks_update(false, false, false));
-}
-
 impl Editor {
     #[cfg(test)]
     pub(crate) fn remove_mark_for_tests(&self, undo: bool) {
@@ -1347,15 +1333,13 @@ impl Editor {
         let Ok(s) = self.state.try_borrow() else {
             return true;
         };
-        picture_blocks_update(
-            !s.closed,
-            s.file.is_some(),
-            s.is_modified()
+        !s.closed
+            && (s.file.is_none()
+                || s.is_modified()
                 || s.markup.editing_label()
                 || s.markup.pressed()
                 || s.markup.tools.in_progress().is_some()
-                || s.crop.is_some(),
-        )
+                || s.crop.is_some())
     }
 
     /// Makes the renderer the editor windows opened without one share
@@ -1680,7 +1664,6 @@ impl Editor {
             foreground_gate: ForegroundGate::new(),
             foreground_gen: 0,
             foreground_pending: None,
-            reusable_reply: None,
             fg_hooks,
             anim_boost: None,
             releasing: false,
@@ -6091,7 +6074,7 @@ impl State {
         }
         self.saving_to = None;
         if request.path().file_name().is_none() {
-            self.save_failed();
+            self.save_failed_with(SAVE_FAILED);
             return false;
         }
         let drawing = self.markup.doc.revision();
@@ -6102,7 +6085,7 @@ impl State {
             framed: self.markup.doc.frame().is_some(),
         };
         let Some(b) = self.save_input(drawing, revision.original) else {
-            self.save_failed();
+            self.save_failed_with(SAVE_FAILED);
             return false;
         };
         if revision.framed {
@@ -6228,10 +6211,6 @@ impl State {
     }
 
     /// A save failed: it says so in the toast, as every message of the window.
-    fn save_failed(&mut self) {
-        self.save_failed_with(SAVE_FAILED);
-    }
-
     fn save_failed_with(&mut self, text: &'static str) {
         self.failed_save = true;
         note_kept(|k| k.save_failed = true);
@@ -6388,21 +6367,6 @@ impl State {
         self.foreground_pending = None;
     }
 
-    fn take_or_alloc_reply(&mut self) -> ForegroundReplySlot {
-        if let Some(mut slot) = self.reusable_reply.take()
-            && slot.try_reset()
-        {
-            return slot;
-        }
-        ForegroundReplySlot::new()
-    }
-
-    fn recycle_reply(&mut self, mut slot: ForegroundReplySlot) {
-        if slot.try_reset() || self.reusable_reply.is_none() {
-            self.reusable_reply = Some(slot);
-        }
-    }
-
     /// Initial requests and retries each need a fresh token and generation.
     fn submit_foreground_request(
         &mut self,
@@ -6411,7 +6375,7 @@ impl State {
         self.foreground_gen = self.foreground_gen.wrapping_add(1).max(1);
         let generation = self.foreground_gen;
         let token = self.foreground_gate.next_token();
-        let reply = self.take_or_alloc_reply();
+        let reply = ForegroundReplySlot::new();
         let req = ForegroundRequest {
             hwnd: self.hwnd.0 as isize,
             msg: WM_EDITOR_FOREGROUND_DONE,
@@ -6423,7 +6387,6 @@ impl State {
             over_game: true,
         };
         if !(self.fg_hooks.take_foreground_on_helper)(req) {
-            self.recycle_reply(reply);
             self.foreground_gate.cancel();
             return None;
         }
@@ -6467,7 +6430,6 @@ impl State {
         // Inspect every HWND observed by the worker during backoff/attach/settle;
         // any foreign observation aborts takeover even if the game returned before dispatch.
         let worker_reply = p.reply.take();
-        self.recycle_reply(p.reply);
         if let Some(reply) = worker_reply
             && reply.observed.iter().any(|&worker_fg| {
                 worker_fg != 0
@@ -7859,7 +7821,7 @@ impl State {
         } else {
             &[]
         };
-        self.chip_copies.update_chips(chips, now);
+        self.chip_copies.update(chips.iter().map(|c| &c.copy), now);
         self.chips_motion.update(chips, now);
         let highlights = self.shown_highlights();
         self.words_motion.update(highlights.as_ref(), now);
@@ -8863,12 +8825,9 @@ fn cached_system_cursor(shape: PCWSTR) -> Option<HCURSOR> {
         // SAFETY: shared system cursors; plain calls; handles live for the process.
         IDS.map(|id| unsafe { LoadCursorW(None, id) }.map_or(0, |h| h.0 as isize))
     });
-    if let Some(i) = IDS.iter().position(|id| id.0 == shape.0) {
-        let raw = handles[i];
-        return (raw != 0).then_some(HCURSOR(raw as *mut core::ffi::c_void));
-    }
-    // SAFETY: a system cursor; plain call.
-    unsafe { LoadCursorW(None, shape) }.ok()
+    let i = IDS.iter().position(|id| id.0 == shape.0)?;
+    let raw = handles[i];
+    (raw != 0).then_some(HCURSOR(raw as *mut core::ffi::c_void))
 }
 
 fn copy_image_now(input: SaveInput, ticket: ClipTicket, done: crate::app::CopyDone) {
@@ -10029,6 +9988,7 @@ mod tests {
     fn failed_save_as_then_save_at_close_asks_for_a_target_again() {
         let e = plain_editor(Some("original.jpg".into()), false);
         e.mark_modified_for_tests();
+        assert!(e.blocks_update());
         failed_write_at_close(&e);
         assert!(e.asking());
         {
@@ -10079,6 +10039,7 @@ mod tests {
         let discard = e.state.borrow().question.as_ref().unwrap().bar.controls[1].rect;
         click_at(&e, centre(discard));
         assert!(!e.is_open(), "closed without saving");
+        assert!(!e.blocks_update());
     }
 
     /// Enter is Save: with a file, the picture is saved over it and the window closes.

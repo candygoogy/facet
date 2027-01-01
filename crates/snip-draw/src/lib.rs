@@ -18,15 +18,15 @@ mod rotate;
 pub mod spotlight;
 mod tools;
 
-pub use arrow::{arrow_head, constrain, head_half_width, head_length};
+pub use arrow::{arrow_head, constrain};
 pub use document::{Document, PictureChange};
 pub use hit::{bounds, covered_reach, hit_test};
 pub use ink::{Ink, solid_line};
 pub use object::{
-    BLUR_DEFAULT_STRENGTH, BLUR_STRENGTHS, Blur, BlurLook, Color, INK_CHUNK, InkPoints, Object,
-    ObjectId, Redaction, Shape, ShapeKind, Stroke, TextBox, TextFeedback, blur_block,
-    blur_block_sigma, blur_feather, blur_margin_blocks, blur_reach, blur_sigma, ink_hash,
-    pixel_block,
+    BLUR_DEFAULT_STRENGTH, BLUR_STRENGTHS, Blur, BlurLook, Color, INK_CHUNK, InkPoints,
+    MAX_BLOCK_SIDE, Object, ObjectId, Redaction, Shape, ShapeKind, Stroke, TextBox, TextFeedback,
+    blur_block, blur_block_sigma, blur_feather, blur_margin_blocks, blur_reach, blur_sigma,
+    ink_hash, pixel_block,
 };
 pub use palette::{HIGHLIGHTER_ALPHA, NamedColor, PALETTE, TRANSPARENT, default_style};
 pub use rotate::{

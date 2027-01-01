@@ -4,16 +4,6 @@ use snip_geometry::PointF;
 
 use crate::object::ShapeKind;
 
-/// The arrow head's length along the line for a line `width` wide.
-pub fn head_length(width: f32) -> f32 {
-    (4.0 * width).max(12.0)
-}
-
-/// The arrow head's half-width across the line for a line `width` wide.
-pub fn head_half_width(width: f32) -> f32 {
-    (2.0 * width).max(6.0)
-}
-
 /// The three corners of the head of an arrow from `a` to `b`: the tip at `b`, then the two
 /// back corners. A zero-length arrow has all three at `b`.
 pub fn arrow_head(a: PointF, b: PointF, width: f32) -> [PointF; 3] {
@@ -23,7 +13,7 @@ pub fn arrow_head(a: PointF, b: PointF, width: f32) -> [PointF; 3] {
         return [b, b, b];
     }
     let (ux, uy) = (dx / len, dy / len);
-    let (l, h) = (head_length(width), head_half_width(width));
+    let (l, h) = ((4.0 * width).max(12.0), (2.0 * width).max(6.0));
     let back = PointF {
         x: b.x - ux * l,
         y: b.y - uy * l,

@@ -150,11 +150,9 @@ struct Pending {
     sent: u64,
 }
 
-struct Link {
-    shared: Arc<(Mutex<Pending>, Condvar)>,
-}
+type Link = (Mutex<Pending>, Condvar);
 
-static LINK: OnceLock<Option<Link>> = OnceLock::new();
+static LINK: OnceLock<Option<Arc<Link>>> = OnceLock::new();
 
 /// Starts the reports to Core's pipe `core_pipe` (once; later calls do nothing).
 pub fn init(core_pipe: String) {
@@ -165,7 +163,7 @@ pub fn init(core_pipe: String) {
             .name("facet-video-report".into())
             .spawn(move || send_loop(&core_pipe, &thread_shared));
         match spawned {
-            Ok(_) => Some(Link { shared }),
+            Ok(_) => Some(shared),
             Err(e) => {
                 warn!("no report thread: {e}; Core will not hear the recording's state");
                 None
@@ -179,7 +177,7 @@ pub fn report(state: &RecState) {
     let Some(Some(link)) = LINK.get() else {
         return;
     };
-    let (lock, wake) = &*link.shared;
+    let (lock, wake) = link.as_ref();
     let mut p = lock.lock().unwrap_or_else(PoisonError::into_inner);
     p.state = Some(state.clone());
     p.made += 1;
@@ -192,7 +190,7 @@ pub fn flush(limit: Duration) -> bool {
     let Some(Some(link)) = LINK.get() else {
         return true;
     };
-    let (lock, wake) = &*link.shared;
+    let (lock, wake) = link.as_ref();
     let end = Instant::now() + limit;
     let mut p = lock.lock().unwrap_or_else(PoisonError::into_inner);
     while p.sent != p.made {
@@ -222,7 +220,7 @@ fn a_refused_report_is_not_heard() {
     assert!(heard(&Ok(snip_ipc::Reply::Ok)));
 }
 
-fn send_loop(pipe: &str, shared: &(Mutex<Pending>, Condvar)) {
+fn send_loop(pipe: &str, shared: &Link) {
     let (lock, wake) = shared;
     let mut failing = false;
     loop {

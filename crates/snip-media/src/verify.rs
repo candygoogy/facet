@@ -206,8 +206,7 @@ fn pattern_texture(
 
 /// Decodes the clip at `path` and reports its frames, marks and sound.
 pub fn inspect(path: &Path) -> Result<ClipReport, MediaError> {
-    let fragmented = is_fragmented(path)
-        .map_err(|e| MediaError::Disk(format!("cannot read {}: {e}", path.display())))?;
+    let fragmented = clip_is_fragmented(path)?;
     let _mf = MfRuntime::start()?;
     let url = HSTRING::from(path.as_os_str());
     let video = read_video(&url)?;

@@ -1426,29 +1426,25 @@ pub fn appear_curves(window: Rect, out: f32) -> (CubicCurve, CubicCurve) {
     let kick = f64::from(KICK);
     let f = move |t: f64| (1.0 + w * (1.0 - kick) * t) * (-w * t).exp();
     let df = move |t: f64| (w * (1.0 - kick) - w * (1.0 + w * (1.0 - kick) * t)) * (-w * t).exp();
-    let out = f64::from(out.max(0.0));
+    let out = f64::from(out);
     let land = f64::from(LAND_PX);
     let reach = out + land;
     // On the window when what is left of the way to its aim is `LAND_PX` (the marks' spring,
     // drawn on whole pixels, stops half a pixel sooner): `f` falls from 1 to 0, so halve the
     // bracket.
-    let mut end = 0.0;
-    if out > 0.0 {
-        let (mut lo, mut hi) = (0.0, 1.0);
-        for _ in 0..40 {
-            let mid = (lo + hi) / 2.0;
-            if reach * f(mid) > land {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..40 {
+        let mid = (lo + hi) / 2.0;
+        if reach * f(mid) > land {
+            lo = mid;
+        } else {
+            hi = mid;
         }
-        end = hi;
     }
     let scale = |size: u32| {
         let k = 2.0 / f64::from(size.max(1));
         hermite(
-            end,
+            hi,
             12,
             |t| 1.0 + k * (reach * f(t) - land).max(0.0),
             |t| k * reach * df(t),
@@ -1465,26 +1461,21 @@ fn hermite(
     value: impl Fn(f64) -> f64,
     slope: impl Fn(f64) -> f64,
 ) -> CubicCurve {
-    let n = n.max(1);
     let h = duration / n as f64;
-    let pieces = if duration > 0.0 {
-        (0..n)
-            .map(|i| {
-                let t0 = i as f64 * h;
-                let (p0, p1) = (value(t0), value(t0 + h));
-                let (m0, m1) = (slope(t0), slope(t0 + h));
-                CubicPiece {
-                    begin: t0,
-                    constant: p0 as f32,
-                    linear: m0 as f32,
-                    quadratic: ((3.0 * (p1 - p0) / h - 2.0 * m0 - m1) / h) as f32,
-                    cubic: ((2.0 * (p0 - p1) / h + m0 + m1) / (h * h)) as f32,
-                }
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let pieces = (0..n)
+        .map(|i| {
+            let t0 = i as f64 * h;
+            let (p0, p1) = (value(t0), value(t0 + h));
+            let (m0, m1) = (slope(t0), slope(t0 + h));
+            CubicPiece {
+                begin: t0,
+                constant: p0 as f32,
+                linear: m0 as f32,
+                quadratic: ((3.0 * (p1 - p0) / h - 2.0 * m0 - m1) / h) as f32,
+                cubic: ((2.0 * (p0 - p1) / h + m0 + m1) / (h * h)) as f32,
+            }
+        })
+        .collect();
     CubicCurve {
         pieces,
         duration,

@@ -135,7 +135,7 @@ pub fn trimmed_path(original: &Path) -> PathBuf {
 
 /// The clip bar's text while a trim runs.
 pub fn trimming_text(percent: u32) -> String {
-    TRIMMING.replace("{0}", &percent.to_string())
+    format!("Trimming {percent}%")
 }
 
 /// How long the strip's frames take to fade in ([`FAST_EASE`]).
@@ -151,19 +151,6 @@ pub fn trim_progress(p: &Presence, now: Instant) -> f32 {
         None if p.shown() => 1.0,
         None => 0.0,
     }
-}
-
-/// [`drag_trim`], or `None` while a trim runs (`running`): the handles are locked then, so
-/// what shows is the range being written.
-pub fn handle_target(
-    range: TrimRange,
-    running: bool,
-    handle: ControlId,
-    frame: u64,
-    frames: u64,
-    min_kept: u64,
-) -> Option<TrimRange> {
-    (!running).then(|| drag_trim(range, handle, frame, frames, min_kept))
 }
 
 /// The frame a click or a drag at `x` on timeline `t` (of `frames` frames) seeks to, held
@@ -210,12 +197,6 @@ pub fn focus_lead_for(trimming: bool, running: bool, loaded: bool) -> &'static [
         (false, _) if loaded => &[ControlId::ClipTimeline],
         (false, _) => &[],
     }
-}
-
-/// Where the focus goes as trim mode opens: on the start handle from the keyboard
-/// (`from_keys`), nowhere from the mouse.
-pub fn entry_focus(from_keys: bool) -> Option<ControlId> {
-    from_keys.then_some(ControlId::TrimStart)
 }
 
 /// Temporary file path beside `src` for a trim job, bounded below Windows' `MAX_PATH` while
@@ -279,16 +260,7 @@ pub fn run_trim(
     cancel: &AtomicBool,
     percent: &dyn Fn(u32),
 ) -> Result<PathBuf, MediaError> {
-    run_pending_trim(src, range, cancel, percent).map(PendingTrim::keep)
-}
-
-fn run_pending_trim(
-    src: &Path,
-    range: TrimRange,
-    cancel: &AtomicBool,
-    percent: &dyn Fn(u32),
-) -> Result<PendingTrim, MediaError> {
-    write_trim(src, range, cancel, percent, None)
+    write_trim(src, range, cancel, percent, None).map(PendingTrim::keep)
 }
 
 pub(super) fn write_trim(
@@ -608,7 +580,7 @@ impl State {
         self.bar_state.trimming = true;
         self.set_busy(None, now);
         self.kept_changed();
-        self.focus = entry_focus(from_keys);
+        self.focus = from_keys.then_some(ControlId::TrimStart);
         self.rest_on(None, now);
         self.relayout();
         self.sync_bar_swap(now);
@@ -732,7 +704,7 @@ impl State {
                         None => Err(MediaError::Cancelled),
                     }
                 } else {
-                    run_pending_trim(&src, range, &flag, &told)
+                    write_trim(&src, range, &flag, &told, None)
                 };
                 drop(guard);
                 info!(
@@ -890,10 +862,10 @@ impl State {
             return;
         };
         let min = min_kept_frames(self.fps());
-        let Some(r) = handle_target(t.range, self.trim_running(), id, frame, self.frames, min)
-        else {
+        if self.trim_running() {
             return;
-        };
+        }
+        let r = drag_trim(t.range, id, frame, self.frames, min);
         if r != t.range {
             if let Some(e) = self.trim.as_mut() {
                 e.range = r;

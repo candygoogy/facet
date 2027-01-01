@@ -209,7 +209,6 @@ fn the_clip_window_opens_plays_steps_and_mutes() {
 
     key(&w, u16::from(b'M'));
     assert!(run_until(&w, Duration::from_secs(1), ClipWindow::is_muted));
-    drop(w);
 }
 
 /// Graphics card resets: the clip window makes its renderer's device again and
@@ -280,15 +279,6 @@ fn ctrl_c_puts_the_file_on_the_clipboard() {
     assert!(copied, "{:?}", snip_output::read_files());
 }
 
-/// A file the test makes beside a clip, deleted (with any temporaries) when dropped.
-struct Made(PathBuf);
-
-impl Drop for Made {
-    fn drop(&mut self) {
-        drop(Clip(self.0.clone()));
-    }
-}
-
 /// The trim job as the window runs it: frames 30 to 89 of a 2 s clip into
 /// "<name> (trimmed).mp4" beside it, the percent told rising to 100; a second trim of the
 /// same clip numbers its name; a trim cancelled at its first percent leaves no file and
@@ -306,7 +296,7 @@ fn the_trim_job_writes_a_trimmed_copy_beside_the_original() {
     let name = clip.0.file_stem().unwrap().to_string_lossy().into_owned();
     let told = Mutex::new(Vec::new());
     let started = Instant::now();
-    let dst = Made(
+    let dst = Clip(
         run_trim(&clip.0, range, &AtomicBool::new(false), &|p| {
             told.lock().unwrap().push(p)
         })
@@ -328,7 +318,7 @@ fn the_trim_job_writes_a_trimmed_copy_beside_the_original() {
     assert!(clip.0.exists(), "the original stays");
 
     // The name is taken now: the next copy is numbered.
-    let second = Made(run_trim(&clip.0, range, &AtomicBool::new(false), &|_| {}).unwrap());
+    let second = Clip(run_trim(&clip.0, range, &AtomicBool::new(false), &|_| {}).unwrap());
     assert_eq!(
         second.0,
         clip.0.with_file_name(format!("{name} (trimmed) (2).mp4"))
@@ -391,7 +381,7 @@ fn trim_mode_drags_a_handle_and_applies() {
     }));
     assert_eq!(w.position_frame(), 137);
 
-    let trimmed = Made(trimmed_path(&clip.0));
+    let trimmed = Clip(trimmed_path(&clip.0));
     key(&w, VK_RETURN.0);
     let title = clip_title(&trimmed.0);
     let done = run_until(&w, Duration::from_secs(20), |w| {
@@ -457,7 +447,7 @@ fn ctrl_g_exports_a_gif_and_says_done() {
     let device = GraphicsDevice::new().unwrap();
     let clip = Clip::new("gif-export", 3, &device);
     snip_media::remux_to_plain(&clip.0, Duration::from_secs(30)).unwrap();
-    let out = Made(clip.0.with_extension("gif"));
+    let out = Clip(clip.0.with_extension("gif"));
     let (w, _) = window_on(&clip);
     assert!(run_until(&w, Duration::from_secs(2), |w| w
         .shown_counter()
@@ -485,7 +475,6 @@ fn ctrl_g_exports_a_gif_and_says_done() {
     assert!(run_until(&w, Duration::from_secs(1), |w| !w.gif_panel_open()));
     let bytes = std::fs::read(&out.0).unwrap();
     assert!(bytes.starts_with(b"GIF89a"), "not a GIF");
-    drop(w);
 }
 
 /// A scratch folder the test makes, deleted (with what is in it) when dropped.
@@ -543,7 +532,7 @@ fn gif_copy_puts_one_gif_on_the_clipboard() {
         keyboard_state(&w)
     );
     w.press_gif(ControlId::GifCopy);
-    let expected = snip_video::gif_panel::copy_path(&folder.0, &clip.0);
+    let expected = folder.0.join(snip_video::gif_panel::gif_name(&clip.0));
     let copied = run_until(&w, Duration::from_secs(20), |_| {
         snip_output::read_files().is_some_and(|(files, _)| files == [expected.clone()])
     });
@@ -552,5 +541,4 @@ fn gif_copy_puts_one_gif_on_the_clipboard() {
         w.toast_text().as_deref() == Some(snip_video::clip_window::COPIED)
     }));
     assert!(std::fs::read(&expected).unwrap().starts_with(b"GIF89a"));
-    drop(w);
 }

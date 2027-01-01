@@ -136,12 +136,7 @@ const DESKTOP: u64 = 1;
 /// stand-in's zones and the setting as `setting`; zones light under every move
 /// ([`ZonesLight::Always`]).
 fn overlay_with_zones(quick_markup: bool, setting: RectangleZones) -> Overlay {
-    overlay_with(quick_markup, setting, false)
-}
-
-/// [`overlay_with_zones`], with magnetic edges on when `magnetic` is set.
-fn overlay_with(quick_markup: bool, setting: RectangleZones, magnetic: bool) -> Overlay {
-    overlay_lit(quick_markup, setting, magnetic, ZonesLight::Always)
+    overlay_lit(quick_markup, setting, false, ZonesLight::Always)
 }
 
 /// [`overlay_with_zones`] with parts, zones lighting once the pointer settles (the
@@ -468,7 +463,7 @@ fn the_watch_resumes_edge_snapping_after_a_lost_clean_message() {
     state.watch();
     let session = state.session.as_mut().unwrap();
     let frozen = session.frozen.as_ref().unwrap();
-    assert_eq!(frozen.notes()[0].clean(), CleanPicture::Pending);
+    assert_eq!(frozen.notes()[0].clean, CleanPicture::Pending);
     session.magnetic.start_pixels(frozen, bounds);
     assert!(matches!(
         session.magnetic.pixels,
@@ -478,7 +473,7 @@ fn the_watch_resumes_edge_snapping_after_a_lost_clean_message() {
     state.watch();
     let session = state.session.as_mut().unwrap();
     let frozen = session.frozen.as_ref().unwrap();
-    assert_eq!(frozen.notes()[0].clean(), CleanPicture::NotDelivered);
+    assert_eq!(frozen.notes()[0].clean, CleanPicture::NotDelivered);
     session.magnetic.start_pixels(frozen, bounds);
     assert!(matches!(
         session.magnetic.pixels,
@@ -500,7 +495,7 @@ fn deferred_windows_keep_zone_targets_after_the_monitors_until_the_next_tree() {
 
 #[test]
 fn zone_drag_from_a_lit_zone_snaps_its_start_corner_as_without_one() {
-    let overlay = overlay_with(true, RectangleZones::Parts, true);
+    let overlay = overlay_lit(true, RectangleZones::Parts, true, ZonesLight::Always);
     // On the button, 3 px in from its top-left corner: the zone is lit, the corner's
     // viewfinder is not.
     let press = at(203, 203);
@@ -1503,8 +1498,11 @@ fn a_cover_narrowed_by_the_hug_trims_zones_by_what_it_shows() {
     assert_eq!(lit(&overlay), Some(rect(200, 200, 240, 310)));
     let (tx, rx) = std::sync::mpsc::channel();
     overlay.state.borrow_mut().session.as_mut().unwrap().hug = Some(rx);
-    tx.send(snip_capture::Hugged(vec![(99, rect(300, 100, 400, 600))]).into())
-        .unwrap();
+    tx.send(hug::PopupLook {
+        narrowed: snip_capture::Hugged(vec![(99, rect(300, 100, 400, 600))]),
+        trees: Vec::new(),
+    })
+    .unwrap();
     overlay.state.borrow_mut().take_hug();
     overlay.state.borrow_mut().on_move(at(225, 230), false);
     assert_eq!(lit(&overlay), Some(rect(200, 200, 300, 310)));
@@ -3384,7 +3382,7 @@ fn magnetic_edges_never_break_a_lit_or_unseen_zone_click() {
 
     // 2. Lit zone click with Magnetic edges that slips 3 px (within 4 DIP slop) toward a
     // button edge: release-time magnetic snap must not pull the release past click slop.
-    let overlay2 = overlay_with(true, RectangleZones::Parts, true);
+    let overlay2 = overlay_lit(true, RectangleZones::Parts, true, ZonesLight::Always);
     let press = at(208, 208);
     let slip = at(205, 205);
     overlay2.state.borrow_mut().on_move(press, false);

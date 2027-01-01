@@ -12,7 +12,7 @@ use crate::object::{
 use crate::rotate::{ROTATION_HANDLE_REACH_DIP, rotate_about, rotated_by_drag, rotation_handle};
 
 /// The active tool.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
     /// Ballpoint pen.
     Pen,
@@ -23,6 +23,7 @@ pub enum Tool {
     /// Draws the shape; a press on an existing shape selects it instead.
     Shape(ShapeKind),
     /// Selects and moves objects other than ink. Shapes and blurs can also be resized.
+    #[default]
     Select,
     /// Text placement and editing are handled by the owner.
     Text,
@@ -36,7 +37,7 @@ pub enum Tool {
 }
 
 /// Colours and widths of the drawing tools.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Style {
     /// Pen colour and width.
     pub pen: (Color, f32),
@@ -112,18 +113,6 @@ impl BlurStyle {
     /// The look and strength a blur drawn now takes; `None` for a black box.
     pub fn blur(&self) -> Option<(BlurLook, u8)> {
         self.look.blur_look().map(|l| (l, self.strength_of(l)))
-    }
-}
-
-impl Default for Style {
-    fn default() -> Style {
-        Style {
-            pen: (Color::default(), 0.0),
-            highlighter: (Color::default(), 0.0),
-            shape_outline: (Color::default(), 0.0),
-            shape_fill: None,
-            blur: BlurStyle::default(),
-        }
     }
 }
 
@@ -2152,10 +2141,6 @@ mod tests {
         (a.x - b.x).abs() <= by && (a.y - b.y).abs() <= by
     }
 
-    fn degrees(d: f32) -> f32 {
-        d.to_radians()
-    }
-
     /// A rectangle from 20,30 to 80,70 (centre 50,50, outline 4 px), selected, with the
     /// Select tool on. Its rotation handle is 20 DIPs (here pixels) above the outline's
     /// outer edge: at 50,8.
@@ -2168,7 +2153,7 @@ mod tests {
 
     /// The point `r` pixels from 50,50, `deg` degrees clockwise from straight up.
     fn around_centre(deg: f32, r: f32) -> PointF {
-        let a = degrees(deg);
+        let a = deg.to_radians();
         p(50.0 + r * a.sin(), 50.0 - r * a.cos())
     }
 
@@ -2196,7 +2181,11 @@ mod tests {
         );
         assert_eq!(d.objects().count(), 1);
         let s = shape(&d);
-        assert!((s.angle - degrees(90.0)).abs() < 1e-4, "{}", s.angle);
+        assert!(
+            (s.angle - 90.0_f32.to_radians()).abs() < 1e-4,
+            "{}",
+            s.angle
+        );
         // Turned, not moved or resized.
         assert_eq!((s.a, s.b), (p(20.0, 30.0), p(80.0, 70.0)));
         assert_eq!(t.undo(&mut d), Effect::Changed);
@@ -2212,12 +2201,16 @@ mod tests {
         t.on_input(&mut d, Input::Move(around_centre(37.0, 42.0)), SHIFT);
         t.on_input(&mut d, Input::Up(around_centre(37.0, 42.0)), SHIFT);
         let s = shape(&d);
-        assert!((s.angle - degrees(30.0)).abs() < 1e-4, "{}", s.angle);
+        assert!(
+            (s.angle - 30.0_f32.to_radians()).abs() < 1e-4,
+            "{}",
+            s.angle
+        );
         // Without Shift, the angle follows the pointer.
         let (mut t, mut d) = selected_rectangle();
         t.on_input(&mut d, Input::Down(p(50.0, 8.0)), NO);
         t.on_input(&mut d, Input::Up(around_centre(37.0, 42.0)), NO);
-        assert!((shape(&d).angle - degrees(37.0)).abs() < 1e-4);
+        assert!((shape(&d).angle - 37.0_f32.to_radians()).abs() < 1e-4);
     }
 
     #[test]
@@ -2230,7 +2223,7 @@ mod tests {
             outline: Color::default(),
             width: 4.0,
             fill: None,
-            angle: degrees(30.0),
+            angle: 30.0_f32.to_radians(),
         }));
         let [_, top_right, _, bottom_left] = shape(&d).corners();
         // Select it by its outline (the top-right corner), then drag that corner.
@@ -2248,7 +2241,7 @@ mod tests {
             "{bl:?} moved from {bottom_left:?}"
         );
         assert!(near(tr, to, 0.01), "{tr:?} is not under the pointer {to:?}");
-        assert!((s.angle - degrees(30.0)).abs() < 1e-6);
+        assert!((s.angle - 30.0_f32.to_radians()).abs() < 1e-6);
     }
 
     #[test]
@@ -2304,7 +2297,7 @@ mod tests {
         t.on_input(&mut d, Input::Move(around_centre(45.0, 42.0)), NO);
         let a = t.changed_area().unwrap_or_default();
         // Turned 45 deg, the 60 x 40 rectangle's corners reach 50 + 50 * cos(45 - 33.7).
-        let reach = 36.06 * degrees(45.0 - 33.69).cos() + 2.0;
+        let reach = 36.06 * (45.0_f32 - 33.69).to_radians().cos() + 2.0;
         assert!(a.right >= 50.0 + reach - 0.5, "{a:?}");
         assert!(a.top <= 50.0 - reach + 0.5, "{a:?}");
     }
@@ -2366,14 +2359,14 @@ mod tests {
         d.undo();
         assert_eq!(shape(&d).b, p(86.0, 90.0));
         t.key_edit(&mut d, KeyEdit::Rotate { degrees: 15.0 }, false);
-        assert!((shape(&d).angle - degrees(15.0)).abs() < 1e-5);
+        assert!((shape(&d).angle - 15.0_f32.to_radians()).abs() < 1e-5);
         // Turned, a resize follows the shape's own sides: its top-left corner stays put.
         let corner = shape(&d).corners()[0];
         t.key_edit(&mut d, KeyEdit::Resize { dw: 10.0, dh: 0.0 }, false);
         let s = shape(&d);
         assert!(near(s.corners()[0], corner, 1e-3), "{:?}", s.corners());
         assert!((s.b.x - s.a.x - 75.0).abs() < 1e-3, "{s:?}");
-        assert!((s.angle - degrees(15.0)).abs() < 1e-5);
+        assert!((s.angle - 15.0_f32.to_radians()).abs() < 1e-5);
         // Nothing selected: the keys do nothing.
         t.set_tool(Tool::Pen);
         assert_eq!(

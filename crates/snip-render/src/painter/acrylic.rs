@@ -67,7 +67,7 @@ const KEEP: usize = 8;
 /// `CreateBitmap` / `CreateBitmapBrush` allocations; released on [`Backdrop::trim_idle`].
 const POOL_KEEP: usize = 4;
 /// How many shadows a [`Backdrop`] keeps: the bars, menus and toolbars made ahead
-/// ([`crate::prepare_overlay`], about ten), and room for the tooltips and flyouts used
+/// ([`crate::prepare_overlay_with`], about ten), and room for the tooltips and flyouts used
 /// lately. At 4K, 150 %, the largest is about 0.5 MB.
 const KEEP_SHADOWS: usize = 16;
 /// Marks the geometries of [`Painter::fill_round_band`] among those a target keeps.
@@ -488,7 +488,7 @@ impl Painter<'_> {
                             contentBounds: rect(shape),
                             geometricMask: ManuallyDrop::new(Some(mask)),
                             maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                            maskTransform: brush_properties(1.0, (0.0, 0.0)).transform,
+                            maskTransform: brush_properties_scaled(1.0, (0.0, 0.0), 1.0).transform,
                             opacity: k,
                             opacityBrush: ManuallyDrop::new(None),
                             layerOptions: D2D1_LAYER_OPTIONS1_NONE,
@@ -737,11 +737,6 @@ impl Painter<'_> {
     }
 }
 
-/// Brush properties: `opacity`, the brush's top-left moved to `at`.
-fn brush_properties(opacity: f32, at: (f32, f32)) -> D2D1_BRUSH_PROPERTIES {
-    brush_properties_scaled(opacity, at, 1.0)
-}
-
 /// Brush properties: `opacity`, scaled uniformly by `scale` and translated to `at`.
 fn brush_properties_scaled(opacity: f32, at: (f32, f32), scale: f32) -> D2D1_BRUSH_PROPERTIES {
     let mut p = D2D1_BRUSH_PROPERTIES {
@@ -768,13 +763,7 @@ fn bitmap_brush(
         interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
     };
     // SAFETY: a bitmap of this device; the properties outlive the call.
-    unsafe {
-        ctx.CreateBitmapBrush(
-            bitmap,
-            Some(&props),
-            Some(&brush_properties(1.0, (0.0, 0.0))),
-        )
-    }
+    unsafe { ctx.CreateBitmapBrush(bitmap, Some(&props), None) }
 }
 
 /// The rectangle `polygon` is, when it is one: four corners on whole pixels, as

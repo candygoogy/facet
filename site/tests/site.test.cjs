@@ -23,8 +23,8 @@ function withTimeout(promise, ms, label) {
   ]).finally(() => clearTimeout(timer));
 }
 
-async function closeBrowser(browser, ms = 15000) {
-  await withTimeout(browser.close(), ms, 'browser.close');
+async function closeBrowser(browser) {
+  await withTimeout(browser.close(), 15000, 'browser.close');
 }
 
 // Check WebGL2 support and release the throwaway probe context immediately so
@@ -137,8 +137,7 @@ function createBrowserPool(engine, launchOptions = {}) {
       }
       return browser;
     },
-    reset,
-    closeAll: reset
+    reset
   };
 }
 
@@ -1872,7 +1871,7 @@ describe('site', {concurrency: false}, () => {
   if (wantBrowser('chromium')) {
     describe('chromium', {concurrency: false}, () => {
       const pool = createBrowserPool(chromium, {channel:'chromium'});
-      after(() => pool.closeAll());
+      after(() => pool.reset());
 
       test('intro steps stay put and clear of the next link when jumping by keyboard', async t => {
         const {page} = await openPage(t, pool);
@@ -2396,7 +2395,7 @@ describe('site', {concurrency: false}, () => {
   if (wantBrowser('firefox')) {
     describe('firefox', {concurrency: false}, () => {
       const pool = createBrowserPool(firefox);
-      after(() => pool.closeAll());
+      after(() => pool.reset());
       registerSharedEngineTests(firefox, pool);
     });
   }
@@ -2404,7 +2403,7 @@ describe('site', {concurrency: false}, () => {
   if (wantBrowser('webkit')) {
     describe('webkit', {concurrency: false}, () => {
       const pool = createBrowserPool(webkit);
-      after(() => pool.closeAll());
+      after(() => pool.reset());
 
       test('WebKit reserves room for every demo description after a phone resize', async t => {
         const {page} = await openPage(t, pool, {viewport:{width:390,height:844},isMobile:true,hasTouch:true});

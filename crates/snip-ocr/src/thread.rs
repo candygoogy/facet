@@ -33,8 +33,8 @@ pub struct Job {
 }
 
 impl Job {
-    /// Like [`submit_opaque`], but skip this job if its owner drops the last
-    /// strong reference to `interest` before recognition starts.
+    /// Like [`submit`], but skip this job if its owner drops the last
+    /// strong reference to `interest` before recognition starts. `opaque` skips the transparency scan.
     pub fn submit_while_wanted(self, opaque: bool, interest: Weak<()>, done: Deliver) -> bool {
         Work {
             job: self,
@@ -346,14 +346,9 @@ impl Work {
 /// recognition thread or the QR reader. Post each result to the window's thread without
 /// touching the window here. Returns false if the thread cannot start.
 pub fn submit(job: Job, done: Deliver) -> bool {
-    submit_opaque(job, false, done)
-}
-
-/// Like [`submit`], skipping the full-bitmap transparency scan when `opaque` is true.
-pub fn submit_opaque(job: Job, opaque: bool, done: Deliver) -> bool {
     Work {
         job,
-        opaque,
+        opaque: false,
         interest: None,
         done,
     }
@@ -412,20 +407,7 @@ fn work_shared(
     opaque: bool,
     recognise: impl FnOnce(&Arc<Bitmap>) -> Result<Recognised, OcrError>,
 ) -> Done {
-    work_with(job, opaque, recognise, read_qr).0
-}
-
-/// Reads `job`'s words with `recognise` and its codes with `read`, on a second thread at the
-/// same time ([`Work::run`]). With the words, where the codes will come when they were not
-/// read in time.
-#[cfg(test)]
-fn work_with(
-    job: Job,
-    opaque: bool,
-    recognise: impl FnOnce(&Arc<Bitmap>) -> Result<Recognised, OcrError>,
-    read: fn(&Bitmap) -> Vec<QrHit>,
-) -> (Done, Option<QrAnswer>) {
-    work_with_grace(job, opaque, recognise, read, QrGrace::DEFAULT)
+    work_with_grace(job, opaque, recognise, read_qr, QrGrace::DEFAULT).0
 }
 
 fn work_with_grace(
@@ -510,11 +492,6 @@ impl QrGrace {
             self.alone
         }
     }
-}
-
-#[cfg(test)]
-fn qr_grace(text: &Result<Recognised, OcrError>) -> std::time::Duration {
-    QrGrace::DEFAULT.for_text(text)
 }
 
 /// How long after the words are read their delivery may wait for the QR codes. A 4K
@@ -632,13 +609,9 @@ mod tests {
     static QR_WORKER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// A white picture with a code for `text`, 4-pixel modules, 16 pixels of quiet zone.
+    #[allow(clippy::unwrap_used)]
     fn code_picture(text: &str) -> Bitmap {
-        let Ok(code) = QrCode::encode_text(text, QrCodeEcc::Medium) else {
-            return Bitmap {
-                size: Size { w: 0, h: 0 },
-                bgra: Vec::new(),
-            };
-        };
+        let code = QrCode::encode_text(text, QrCodeEcc::Medium).unwrap();
         let side = (code.size() + 8) * 4;
         let mut bgra = vec![255; (side * side * 4) as usize];
         for y in 0..side {
@@ -828,7 +801,7 @@ mod tests {
             (Ok(Recognised::default()), Duration::from_secs(3), vec![1]),
             (Err(OcrError::NoLanguage), Duration::from_secs(3), vec![1]),
         ] {
-            assert_eq!(qr_grace(&words), grace);
+            assert_eq!(QrGrace::DEFAULT.for_text(&words), grace);
             let (release, ready) = mpsc::channel();
             *NEXT.lock().unwrap() = Some(ready);
             let delivered = release.clone();

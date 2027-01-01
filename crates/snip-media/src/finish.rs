@@ -1212,7 +1212,6 @@ fn sample_tables(out: &mut Vec<u8>, s: &Samples) -> Result<(), InPlace> {
         u32::try_from(s.sizes.len()).map_err(|_| InPlace::Refused("over 2^32 samples".into()))?;
     let at = full_box(out, b"stts", 0, 0);
     put32(out, s.duration_runs.len() as u32);
-    out.reserve(s.duration_runs.len() * 8);
     for &(n, d) in &s.duration_runs {
         put32(out, n);
         put32(out, d);
@@ -1221,7 +1220,6 @@ fn sample_tables(out: &mut Vec<u8>, s: &Samples) -> Result<(), InPlace> {
     if !s.cto_runs.is_empty() {
         let at = full_box(out, b"ctts", u8::from(s.has_negative_cto), 0);
         put32(out, s.cto_runs.len() as u32);
-        out.reserve(s.cto_runs.len() * 8);
         for &(n, c) in &s.cto_runs {
             put32(out, n);
             put32(out, c as u32);
@@ -1256,7 +1254,6 @@ fn sample_tables(out: &mut Vec<u8>, s: &Samples) -> Result<(), InPlace> {
     let wide = s.chunks.iter().any(|&(o, _)| o > u64::from(u32::MAX));
     let at = full_box(out, if wide { b"co64" } else { b"stco" }, 0, 0);
     put32(out, s.chunks.len() as u32);
-    out.reserve(s.chunks.len() * if wide { 8 } else { 4 });
     if wide {
         for &(o, _) in &s.chunks {
             out.extend_from_slice(&o.to_be_bytes());
@@ -1270,7 +1267,6 @@ fn sample_tables(out: &mut Vec<u8>, s: &Samples) -> Result<(), InPlace> {
     if s.has_non_sync {
         let at = full_box(out, b"stss", 0, 0);
         put32(out, s.sync_samples.len() as u32);
-        out.reserve(s.sync_samples.len() * 4);
         for &(k, _) in &s.sync_samples {
             put32(out, k + 1);
         }

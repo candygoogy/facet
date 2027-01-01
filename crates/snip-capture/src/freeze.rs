@@ -6,14 +6,14 @@
 //! is converted once, here.
 //!
 //! When Desktop Duplication's picture may hold the pointer, the next methods run on a worker
-//! thread ([`crate::clean`]) if allowed. [`freeze_quick_with_defer`] returns with that picture
+//! thread ([`crate::clean`]) if allowed. [`freeze_quick`] returns with that picture
 //! and the pointer-free one replaces it when it arrives ([`Frozen::take_clean`], [`Frozen::settle`]).
 
 mod pointer;
 
 use std::fmt;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use snip_geometry::{Layout, MonitorId, Rect};
@@ -914,43 +914,9 @@ pub fn freeze_with(
     layout: &Layout,
     methods: &[Method],
 ) -> Result<Frozen, CaptureError> {
-    let mut frozen = freeze_methods(device, layout, methods, CleanPolicy::Defer, None, false)?;
+    let mut frozen = freeze_methods(device, layout, methods, true, None, false)?;
     frozen.settle();
     Ok(frozen)
-}
-
-/// [`freeze`] without waiting for pointer-free pictures. With `defer_clean` set, if Desktop
-/// Duplication's picture may hold the pointer, keep that picture and try Graphics Capture
-/// and screen copy on a worker when possible ([`Frozen::clean_pending`]). The possible
-/// pointer sits under the real one, so the picture can be shown at once. Call
-/// [`Frozen::settle`] before keeping a result from pixels that can still change.
-///
-/// Pass `false` over a full-screen game so Desktop Duplication's immediate frame stays
-/// final, without recapturing after focus changes, toggling `WDA_EXCLUDEFROMCAPTURE`
-/// or blocking [`Frozen::settle`] for [`CLEAN_WAIT`].
-///
-/// `device`'s immediate context must be protected for use from more than one thread
-/// (`ID3D11Multithread::SetMultithreadProtected`), as the renderer's is: the worker copies
-/// with it.
-///
-/// `warm`, Desktop Duplication sessions made ahead on `device` ([`WarmDuplication::make`]),
-/// spares making them: a monitor with one only acquires its frame. A session made ahead
-/// that fails is dropped and a new one made, as without it; those not used end here.
-pub fn freeze_quick_with_defer(
-    device: &ID3D11Device,
-    layout: &Layout,
-    warm: Option<WarmDuplication>,
-    defer_clean: bool,
-) -> Result<Frozen, CaptureError> {
-    freeze_quick(
-        device,
-        layout,
-        warm,
-        FreezeOptions {
-            defer_clean,
-            pointer: false,
-        },
-    )
 }
 
 /// Choices made at the instant a screenshot is taken.
@@ -962,30 +928,37 @@ pub struct FreezeOptions {
     pub pointer: bool,
 }
 
-/// [`freeze_quick_with_defer`] with the option to freeze the mouse pointer as well.
+/// [`freeze`] without waiting for pointer-free pictures. With `options.defer_clean` set, if Desktop
+/// Duplication's picture may hold the pointer, keep that picture and try Graphics Capture
+/// and screen copy on a worker when possible ([`Frozen::clean_pending`]). The possible
+/// pointer sits under the real one, so the picture can be shown at once. Call
+/// [`Frozen::settle`] before keeping a result from pixels that can still change.
+///
+/// Set `options.defer_clean` to `false` over a full-screen game so the immediate frame stays
+/// final, without recapturing after focus changes, toggling `WDA_EXCLUDEFROMCAPTURE`
+/// or blocking [`Frozen::settle`] for `CLEAN_WAIT`.
+///
+/// `device`'s immediate context must be protected for use from more than one thread
+/// (`ID3D11Multithread::SetMultithreadProtected`), as the renderer's is: the worker copies
+/// with it.
+///
+/// `warm`, Desktop Duplication sessions made ahead on `device` ([`WarmDuplication::make`]),
+/// spares making them: a monitor with one only acquires its frame. A session made ahead
+/// that fails is dropped and a new one made, as without it; those not used end here.
 pub fn freeze_quick(
     device: &ID3D11Device,
     layout: &Layout,
     warm: Option<WarmDuplication>,
     options: FreezeOptions,
 ) -> Result<Frozen, CaptureError> {
-    let policy = if options.defer_clean {
-        CleanPolicy::Defer
-    } else {
-        CleanPolicy::KeepImmediate
-    };
-    freeze_methods(device, layout, &Method::ALL, policy, warm, options.pointer)
-}
-
-/// How [`freeze_methods`] handles a captured picture that may hold the pointer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CleanPolicy {
-    /// Fetch a pointer-free picture with the next method (on the worker when allowed, else
-    /// inline).
-    Defer,
-    /// Keep the first captured picture as final: no worker job (`clean_pending() == false`)
-    /// and no later method tried just to scrub the pointer.
-    KeepImmediate,
+    freeze_methods(
+        device,
+        layout,
+        &Method::ALL,
+        options.defer_clean,
+        warm,
+        options.pointer,
+    )
 }
 
 /// What [`freeze_methods`] does with a captured frame that may hold the pointer.
@@ -1009,13 +982,15 @@ fn defers(method: Method, rest: &[Method], allowed: bool) -> bool {
 fn pointer_action(
     method: Method,
     rest: &[Method],
-    policy: CleanPolicy,
+    defer_clean: bool,
     multithread_ok: bool,
 ) -> PointerAction {
-    match policy {
-        CleanPolicy::KeepImmediate => PointerAction::KeepFinal,
-        CleanPolicy::Defer if defers(method, rest, multithread_ok) => PointerAction::DeferToWorker,
-        CleanPolicy::Defer => PointerAction::TryNextSync,
+    if !defer_clean {
+        PointerAction::KeepFinal
+    } else if defers(method, rest, multithread_ok) {
+        PointerAction::DeferToWorker
+    } else {
+        PointerAction::TryNextSync
     }
 }
 
@@ -1023,7 +998,7 @@ fn freeze_methods(
     device: &ID3D11Device,
     layout: &Layout,
     methods: &[Method],
-    policy: CleanPolicy,
+    defer_clean: bool,
     warm: Option<WarmDuplication>,
     include_pointer: bool,
 ) -> Result<Frozen, CaptureError> {
@@ -1054,8 +1029,7 @@ fn freeze_methods(
     };
     // The worker shares the immediate context, which only a protected device allows.
     // A separate or hidden pointer needs no worker. Ask at most once per freeze.
-    let multithread_ok =
-        std::cell::LazyCell::new(|| policy == CleanPolicy::Defer && multithread_protected(device));
+    let multithread_ok = std::cell::LazyCell::new(|| defer_clean && multithread_protected(device));
     let hidden_bounds = std::cell::LazyCell::new(|| live.and_then(|c| c.image_bounds()));
     let queue_clean = |screen: &Screen,
                        bounds: Rect,
@@ -1189,7 +1163,7 @@ fn freeze_methods(
                             // pointer. Duplication needs the other outputs' reports.
                             None => {
                                 shot.cursor_drawn
-                                    && policy == CleanPolicy::Defer
+                                    && defer_clean
                                     && hidden_bounds
                                         .is_some_and(|r| r.intersect(&m.bounds).is_some())
                             }
@@ -1206,7 +1180,7 @@ fn freeze_methods(
                         // keep Desktop Duplication's immediate frame final so a later live
                         // capture never overwrites it or stalls instant capture.
                         let rest = &order.as_slice()[index + 1..];
-                        match pointer_action(method, rest, policy, *multithread_ok) {
+                        match pointer_action(method, rest, defer_clean, *multithread_ok) {
                             PointerAction::KeepFinal => {
                                 with_pointer = Some((method, shot));
                                 break;
@@ -1267,7 +1241,7 @@ fn freeze_methods(
     drop(warm);
     if let Some(cursor) = cursor {
         cursor.include(&gpu, &mut monitors);
-    } else if policy == CleanPolicy::Defer
+    } else if defer_clean
         && monitors.len() > 1
         && let Some(live) = live
     {
@@ -1482,41 +1456,19 @@ pub struct FreezeNote {
     /// What Desktop Duplication said about the pointer, when it delivered a frame (also when
     /// its picture was then left for another method's).
     pub duplication_pointer: Option<DuplicationPointer>,
-    pointer_in_picture: bool,
-    pointer_avoided: bool,
-    clean: CleanPicture,
-    clean_fit: Option<CleanFit>,
-    timing: FreezeTiming,
-}
-
-impl FreezeNote {
+    /// The kept picture may hold the pointer: every method that delivered a picture drew it
+    /// in, and a capture with the pointer beats none.
+    pub pointer_in_picture: bool,
+    /// A picture held the pointer and a later method's, without it, was kept instead.
+    pub pointer_avoided: bool,
+    /// Whether the first picture, which may hold the pointer, waits for a pointer-free one
+    /// from the worker, and what came of it ([`freeze_quick`]).
+    pub clean: CleanPicture,
     /// How the pointer-free picture was used once it came: only over the pointer, or in
     /// place of the whole picture and why. `None` while there is none.
-    pub fn clean_fit(&self) -> Option<CleanFit> {
-        self.clean_fit
-    }
-
+    pub clean_fit: Option<CleanFit>,
     /// Where this monitor's freeze spent its time.
-    pub fn timing(&self) -> FreezeTiming {
-        self.timing
-    }
-
-    /// Whether the first picture, which may hold the pointer, waits for a pointer-free one
-    /// from the worker, and what came of it ([`freeze_quick_with_defer`]).
-    pub fn clean(&self) -> CleanPicture {
-        self.clean
-    }
-
-    /// The kept picture may hold the pointer: every method that delivered a picture drew it
-    /// in ([`holds_pointer`]), and a capture with the pointer beats none.
-    pub fn pointer_in_picture(&self) -> bool {
-        self.pointer_in_picture
-    }
-
-    /// A picture held the pointer and a later method's, without it, was kept instead.
-    pub fn pointer_avoided(&self) -> bool {
-        self.pointer_avoided
-    }
+    pub timing: FreezeTiming,
 }
 
 /// A monitor as Windows knows it now.
@@ -1847,18 +1799,6 @@ fn graphics_capture_with(
     cache: &mut WgcCache,
 ) -> Result<Shot, CaptureError> {
     let err = |context: &'static str| move |e: windows::core::Error| capture_error(context, &e);
-    static WGC_SUPPORTED: OnceLock<bool> = OnceLock::new();
-    let supported = match WGC_SUPPORTED.get() {
-        Some(&v) => v,
-        None => {
-            let v = GraphicsCaptureSession::IsSupported().map_err(err("GraphicsCaptureSession"))?;
-            let _ = WGC_SUPPORTED.set(v);
-            v
-        }
-    };
-    if !supported {
-        return Err(CaptureError::Unsupported);
-    }
     let item = cache.item(screen, bounds)?;
     let size = item.Size().map_err(err("GraphicsCaptureItem::Size"))?;
     if i64::from(size.Width) != i64::from(bounds.width())
@@ -2079,10 +2019,7 @@ fn blit(gpu: &Gpu<'_>, screen: HDC, bounds: Rect) -> Result<Shot, CaptureError> 
             let shot = copied
                 .map_err(|e| capture_error("BitBlt", &e))
                 .and_then(|()| {
-                    let len = (w as usize)
-                        .checked_mul(h as usize)
-                        .and_then(|n| n.checked_mul(4))
-                        .ok_or(CaptureError::Unsupported)?;
+                    let len = w as usize * h as usize * 4;
                     if bits.is_null() {
                         return Err(CaptureError::Unsupported);
                     }
@@ -2272,15 +2209,9 @@ fn hdr_to_sdr(
     // protected context's lock, and the UI thread's drawing with it, until the copy is done.
     gpu.wait()?;
     let table = HalfToSrgb8::for_white_level(nits);
-    let dst_row = (w as usize)
-        .checked_mul(4)
-        .ok_or(CaptureError::Unsupported)?;
-    let total_bytes = dst_row
-        .checked_mul(h as usize)
-        .ok_or(CaptureError::Unsupported)?;
-    let src_row = (w as usize)
-        .checked_mul(8)
-        .ok_or(CaptureError::Unsupported)?;
+    let dst_row = w as usize * 4;
+    let total_bytes = dst_row * h as usize;
+    let src_row = w as usize * 8;
     let bgra = staged
         .map_rows(true, |data, pitch| {
             let mut bgra = vec![0u8; total_bytes];
@@ -2349,15 +2280,6 @@ fn fits(t: &ID3D11Texture2D, w: u32, h: u32) -> bool {
         && desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 != 0
 }
 
-/// Makes the HDR converter's shaders and state on `device` ahead of the first HDR capture
-/// (start, display change), off the capture key's path: about 5 ms here and 0.6 MB that the
-/// first HDR capture would take anyway, for about 3 ms of CPU and 1.4 ms of graphics-card
-/// time off that capture. Call it on the thread that draws with `device` (the renderer's).
-/// True when the converter is ready.
-pub fn warm_hdr(device: &ID3D11Device) -> bool {
-    crate::hdr_gpu::warm(device)
-}
-
 /// Releases cached GPU HDR conversion buffers and kept staging textures when idle, so none
 /// stays resident at rest.
 pub fn trim_idle() {
@@ -2365,26 +2287,13 @@ pub fn trim_idle() {
     crate::staging::trim_idle();
 }
 
-/// Lets go of the staging textures kept for the next read back, as [`trim_idle`] does, and
-/// has the device free them: for work that keeps Core's idle trim away for long (an editor,
-/// a recording) and reads none. Call on the renderer's thread.
-pub fn release_kept_staging() {
-    crate::staging::release_now();
-}
-
 /// Release references to the previous graphics device on renderer recovery.
 /// The clean worker might never be needed again. Its cached device must go
 /// even if no more captures use Graphics Capture. Keep the monitor items.
 pub fn release_replaced_device(current: &ID3D11Device) {
-    release_kept_staging();
+    crate::staging::release_now();
     crate::hdr_gpu::trim_idle();
     crate::clean::keep_device(current);
-}
-
-/// Lets go of the staging textures kept for the next read back from `device`, and so of the
-/// device itself: for the overlay that read from it, as it goes. Those of other devices stay.
-pub fn release_staging_of(device: &ID3D11Device) {
-    crate::staging::release_of(device);
 }
 
 /// The monitor's SDR white level in nits ("SDR content brightness"), or 80 when it cannot be
@@ -3570,17 +3479,15 @@ mod tests {
         use PointerAction::{DeferToWorker, KeepFinal, TryNextSync};
 
         // Full-screen games keep the immediate picture even on a protected device.
-        let game = |method, rest: &[Method], protected| {
-            pointer_action(method, rest, CleanPolicy::KeepImmediate, protected)
-        };
+        let game =
+            |method, rest: &[Method], protected| pointer_action(method, rest, false, protected);
         assert_eq!(game(D, &[G, S], true), KeepFinal);
         assert_eq!(game(D, &[G, S], false), KeepFinal);
         assert_eq!(game(G, &[S], true), KeepFinal);
 
         // Only a protected duplication device with Graphics Capture left may use the worker.
-        let desktop = |method, rest: &[Method], protected| {
-            pointer_action(method, rest, CleanPolicy::Defer, protected)
-        };
+        let desktop =
+            |method, rest: &[Method], protected| pointer_action(method, rest, true, protected);
         assert_eq!(desktop(D, &[G, S], true), DeferToWorker);
         assert_eq!(desktop(D, &[G], true), DeferToWorker);
         assert_eq!(desktop(D, &[G, S], false), TryNextSync);

@@ -98,12 +98,6 @@ pub(super) struct Extraction {
 }
 
 impl Extraction {
-    /// A new drag's, or the selection changed: the glow, the words and what was found go
-    /// (a toast stays its time: it is the session's).
-    pub(super) fn cleared(&self) -> Extraction {
-        Extraction::default()
-    }
-
     /// Scan text's scan started at `now`: its glow shows if it still reads after
     /// [`snip_render::SCAN_GLOW_DELAY`].
     pub(super) fn scan_started(&mut self, now: Instant) {
@@ -630,7 +624,7 @@ impl State {
     pub(super) fn extract(&mut self) {
         if let Some(s) = &mut self.session {
             set_state(&mut s.bar, ControlId::CopyAllText, ControlState::Disabled);
-            s.extraction = s.extraction.cleared();
+            s.extraction = Extraction::default();
             s.extraction.glow = Some(Instant::now());
         }
         self.start_scan();
@@ -755,18 +749,12 @@ impl State {
             dismissed: None,
         });
         self.hide_hint();
-        self.prepare_toast(now);
+        if let Some(s) = &self.session {
+            let toast = session_toast(s, &self.layout, now);
+            prepare_toasts(s, &mut self.windows, toast);
+        }
         self.arm_extract_timer(now);
         self.redraw();
-    }
-
-    /// Makes, before the toast's first frame, its shadow and blurred backdrop where it rests,
-    /// on each window it shows on ([`prepare_toast`]): its entrance then only moves and fades
-    /// pictures already made.
-    fn prepare_toast(&mut self, now: Instant) {
-        let Some(s) = &self.session else { return };
-        let toast = session_toast(s, &self.layout, now);
-        prepare_toasts(s, &mut self.windows, toast);
     }
 
     /// Before each frame of the overlay, at `now`: the one rule of its messages, the

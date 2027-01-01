@@ -807,19 +807,8 @@ impl Journal {
     /// Save a feature's originals together before its first write. After a crash the
     /// journal can include values not reached yet. Putting their originals back is
     /// harmless for a group of distinct values owned by that feature.
-    pub(crate) fn record_originals<'a>(
-        &mut self,
-        targets: impl IntoIterator<Item = (&'a str, &'a str, &'a str, Original)>,
-    ) -> Result<(), WinError> {
-        self.record(
-            targets
-                .into_iter()
-                .map(|(id, key, value, old)| (id, key, value, old, false)),
-        )
-    }
-
-    /// [`Journal::record_originals`], with whether the key is missing too.
-    fn record<'a>(
+    /// Set the last flag only if the key was missing. Restore may delete that key.
+    pub(crate) fn record<'a>(
         &mut self,
         targets: impl Iterator<Item = (&'a str, &'a str, &'a str, Original, bool)>,
     ) -> Result<(), WinError> {

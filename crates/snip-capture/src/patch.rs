@@ -95,7 +95,6 @@ pub(crate) fn copy_parts(
     }
     let boxes: Vec<D3D11_BOX> = parts
         .iter()
-        .filter(|r| !r.is_empty())
         .filter_map(|r| box_of(*r, a.Width, a.Height))
         .collect();
     if boxes.is_empty() {

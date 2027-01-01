@@ -16,7 +16,7 @@ use snip_geometry::{Bitmap, Size};
 pub fn assert_picture(name: &str, actual: &Bitmap) {
     let path = pictures_dir().join(format!("{name}.png"));
     if std::env::var_os("SNIP_BLESS").is_some_and(|v| v == "1") {
-        if let Err(e) = write_png(&path, actual) {
+        if let Err(e) = write_picture(&path, actual) {
             panic!("cannot write {}: {e}", path.display());
         }
         return;
@@ -32,7 +32,7 @@ pub fn assert_picture(name: &str, actual: &Bitmap) {
         return;
     }
     let saved = failure_path(name)
-        .and_then(|p| write_png(&p, actual).ok().map(|()| p))
+        .and_then(|p| write_picture(&p, actual).ok().map(|()| p))
         .map_or_else(|| "not saved".to_string(), |p| p.display().to_string());
     if expected.size != actual.size {
         panic!(
@@ -51,11 +51,6 @@ pub fn assert_picture(name: &str, actual: &Bitmap) {
         actual.pixel(x, y),
         expected.pixel(x, y)
     );
-}
-
-/// Writes `b` to `path` as a PNG, for pictures a person looks at (previews).
-pub fn write_picture(path: &Path, b: &Bitmap) -> Result<(), String> {
-    write_png(path, b)
 }
 
 fn pictures_dir() -> PathBuf {
@@ -86,7 +81,8 @@ fn swap_red_blue(bytes: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-fn write_png(path: &Path, b: &Bitmap) -> Result<(), String> {
+/// Writes `b` to `path` as a PNG, for pictures a person looks at (previews).
+pub fn write_picture(path: &Path, b: &Bitmap) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }

@@ -183,7 +183,7 @@ pub(crate) struct Element {
     /// Its shortcut, from the tooltip's brackets ("Ctrl + C") or the bar's
     /// [`Bar::tool_shortcut`].
     pub accelerator: Option<Cow<'static, str>>,
-    /// Its access key, as Windows writes a key tip sequence ("Alt, E, R").
+    /// Key tip letters, formatted only when Windows requests the access key.
     pub access_key: Option<&'static str>,
     pub role: Role,
     /// For a toggle or a menu item: on or not.
@@ -299,10 +299,6 @@ impl Tree {
         for item in &mut self.elements {
             item.rect = item.rect.translate(origin.x, origin.y);
         }
-    }
-
-    fn is_editor(&self) -> bool {
-        self.editor_window
     }
 
     pub(crate) fn find(&self, key: Key) -> Option<usize> {
@@ -422,29 +418,17 @@ fn role_of(c: &Control, group: Group, dropdown: bool) -> (Role, Option<bool>) {
     }
 }
 
-/// An access key as Windows writes a key tip sequence: "Alt, Q", "Alt, E, R".
-fn access_key_text(keys: &str) -> Option<&'static str> {
-    match keys {
-        "A" => Some("Alt, A"),
-        "B" => Some("Alt, B"),
-        "C" => Some("Alt, C"),
-        "ER" => Some("Alt, E, R"),
-        "H" => Some("Alt, H"),
-        "I" => Some("Alt, I"),
-        "M" => Some("Alt, M"),
-        "P" => Some("Alt, P"),
-        "Q" => Some("Alt, Q"),
-        "R" => Some("Alt, R"),
-        "S" => Some("Alt, S"),
-        "TA" => Some("Alt, T, A"),
-        "TC" => Some("Alt, T, C"),
-        "TE" => Some("Alt, T, E"),
-        "TQ" => Some("Alt, T, Q"),
-        "TY" => Some("Alt, T, Y"),
-        "U" => Some("Alt, U"),
-        "V" => Some("Alt, V"),
-        "X" => Some("Alt, X"),
-        _ => None,
+impl Element {
+    /// An access key as Windows writes a key tip sequence: "Alt, Q", "Alt, E, R".
+    fn access_key_text(&self) -> Option<String> {
+        let keys = self.access_key?;
+        let mut text = String::with_capacity(3 + 3 * keys.len());
+        text.push_str("Alt");
+        for key in keys.chars() {
+            text.push_str(", ");
+            text.push(key);
+        }
+        Some(text)
     }
 }
 
@@ -481,7 +465,7 @@ fn element(c: &Control, group: Group, parent: usize, video: bool, bar: &Bar) -> 
             .map(Cow::Borrowed)
             .or_else(|| bar.tool_shortcut(c.id).map(Cow::Owned)),
         access_key: (group != Group::Menu && bar.menu.button != ControlId::ColorFormat)
-            .then(|| access_keys(c.id).and_then(access_key_text))
+            .then(|| access_keys(c.id))
             .flatten(),
         role,
         checked,
@@ -671,26 +655,20 @@ pub(crate) struct View {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Act {
     /// Invoke: as Enter on the focused control.
-    Press,
+    Press = 0,
     /// Focus moves to it.
-    Focus,
+    Focus = 1,
     /// Its menu opens.
-    Expand,
+    Expand = 2,
     /// Its menu closes.
-    Collapse,
+    Collapse = 3,
     /// Toggle: switches a toggle button's checked state.
-    Toggle,
+    Toggle = 4,
 }
 
 impl Act {
     pub(crate) fn wparam(self) -> usize {
-        match self {
-            Act::Press => 0,
-            Act::Focus => 1,
-            Act::Expand => 2,
-            Act::Collapse => 3,
-            Act::Toggle => 4,
-        }
+        self as usize
     }
 
     /// The act of a [`WM_UIA_ACT`]'s `wParam`.
@@ -864,7 +842,7 @@ impl IRawElementProviderSimple_Impl for Root_Impl {
     }
 
     fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> windows::core::Result<IUnknown> {
-        if pattern == UIA_WindowPatternId && !lock(&self.shared)?.tree.is_editor() {
+        if pattern == UIA_WindowPatternId && !lock(&self.shared)?.tree.editor_window {
             Ok(self.to_interface::<IWindowProvider>().into())
         } else {
             none()
@@ -874,7 +852,7 @@ impl IRawElementProviderSimple_Impl for Root_Impl {
     fn GetPropertyValue(&self, property: UIA_PROPERTY_ID) -> windows::core::Result<VARIANT> {
         Ok(match property {
             UIA_ControlTypePropertyId => variant_i4(UIA_WindowControlTypeId.0),
-            UIA_HelpTextPropertyId if !lock(&self.shared)?.tree.is_editor() => {
+            UIA_HelpTextPropertyId if !lock(&self.shared)?.tree.editor_window => {
                 variant_str(SELECTION_PANE_HELP)
             }
             // The rest (its name, the window's title) from the window.
@@ -1064,7 +1042,11 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
                     .as_deref()
                     .map(variant_str)
                     .unwrap_or_default(),
-                UIA_AccessKeyPropertyId => e.access_key.map(variant_str).unwrap_or_default(),
+                UIA_AccessKeyPropertyId => e
+                    .access_key_text()
+                    .as_deref()
+                    .map(variant_str)
+                    .unwrap_or_default(),
                 UIA_AutomationIdPropertyId => variant_str(&automation_id(e.key)),
                 UIA_IsEnabledPropertyId => variant_bool(e.enabled),
                 UIA_IsKeyboardFocusablePropertyId => variant_bool(e.role.focusable() && e.enabled),
@@ -1721,7 +1703,7 @@ mod tests {
         assert!(t.elements[1..].iter().all(|e| e.parent == Some(0)));
         let mode = get(&t, "Screenshot Area Drop-down Menu");
         assert_eq!((mode.role, mode.expanded), (Role::ComboBox, Some(false)));
-        assert_eq!(mode.access_key, Some("Alt, A"));
+        assert_eq!(mode.access_key_text().as_deref(), Some("Alt, A"));
         let quick = get(&t, "Quick mark-up");
         assert_eq!((quick.role, quick.checked), (Role::Toggle, Some(true)));
         assert_eq!(quick.accelerator.as_deref(), Some("Ctrl + E"));
@@ -1737,7 +1719,7 @@ mod tests {
             .unwrap();
         assert_eq!((close.role, close.rect), (Role::Button, drawn.rect));
         assert_eq!(close.accelerator.as_deref(), Some("Esc"));
-        assert_eq!(close.access_key, Some("Alt, X"));
+        assert_eq!(close.access_key_text().as_deref(), Some("Alt, X"));
         assert_eq!(t.focus, None);
     }
 
@@ -1844,15 +1826,21 @@ mod tests {
         assert_eq!(t.elements[top].name, MARKUP_TOOLBAR);
         let pen = get(&t, "Ballpoint pen");
         assert_eq!((pen.role, pen.checked), (Role::Toggle, Some(true)));
-        assert_eq!(pen.access_key, Some("Alt, B"));
-        assert_eq!(get(&t, "Pin to screen").access_key, Some("Alt, I"));
-        assert_eq!(get(&t, "Eraser").access_key, Some("Alt, E, R"));
+        assert_eq!(pen.access_key_text().as_deref(), Some("Alt, B"));
+        assert_eq!(
+            get(&t, "Pin to screen").access_key_text().as_deref(),
+            Some("Alt, I")
+        );
+        assert_eq!(
+            get(&t, "Eraser").access_key_text().as_deref(),
+            Some("Alt, E, R")
+        );
         let add_text = get(&t, "Add text");
         assert_eq!(
             (add_text.role, add_text.checked),
             (Role::Toggle, Some(false))
         );
-        assert_eq!(add_text.access_key, Some("Alt, T, A"));
+        assert_eq!(add_text.access_key_text().as_deref(), Some("Alt, T, A"));
         assert_eq!(get(&t, "Highlighter").checked, Some(false));
         let undo = get(&t, "Undo");
         assert_eq!(
@@ -1888,7 +1876,7 @@ mod tests {
             .expect("Start recording button in UIA tree");
         assert_eq!(t.elements[rec].name, "Start recording");
         assert_eq!(t.elements[rec].role, Role::Button);
-        assert_eq!(t.elements[rec].access_key, Some("Alt, V"));
+        assert_eq!(t.elements[rec].access_key_text().as_deref(), Some("Alt, V"));
         assert!(t.elements[rec].enabled);
     }
 
@@ -2025,7 +2013,7 @@ mod tests {
         let t = tree(&inputs(Some(&cap), None, false));
         let btn = get(&t, "Text extractor");
         assert_eq!(btn.role, Role::Button);
-        assert_eq!(btn.access_key, Some("Alt, T, E"));
+        assert_eq!(btn.access_key_text().as_deref(), Some("Alt, T, E"));
 
         let ext = snip_render::extractor_bar(&monitor(), false, true, false, true);
         let t = tree(&inputs(Some(&ext), None, false));

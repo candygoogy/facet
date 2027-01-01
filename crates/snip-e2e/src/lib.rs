@@ -291,30 +291,6 @@ pub fn foreign_core_message(foreign: &[&CoreProcess]) -> String {
     )
 }
 
-/// A `FILETIME` (100 ns steps since 1601-01-01 UTC) as `yyyy-mm-ddThh:mm:ssZ`.
-pub fn filetime_utc(filetime: u64) -> String {
-    // 1601-01-01 to 1970-01-01.
-    const UNIX_FROM_1601_S: u64 = 11_644_473_600;
-    let secs = (filetime / 10_000_000).saturating_sub(UNIX_FROM_1601_S);
-    let (days, rest) = (secs / 86_400, secs % 86_400);
-    // Days to a civil date (Howard Hinnant's `civil_from_days`), for dates from 1970 on.
-    let z = days + 719_468;
-    let era = z / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + u64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        rest / 3600,
-        rest / 60 % 60,
-        rest % 60
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,20 +379,6 @@ mod tests {
         assert!(foreign_cores(&running[..1], own).is_empty());
         let why = foreign_core_message(&foreign[..1]);
         assert!(why.contains(r"Programs\Facet\facet.exe (pid 2, started at an unknown time)"));
-    }
-
-    #[test]
-    fn filetimes_read_as_utc() {
-        // 1970-01-01, and 2026-12-11 14:44:14 UTC (Unix 1797000254).
-        assert_eq!(
-            filetime_utc(116_444_736_000_000_000),
-            "1970-01-01T00:00:00Z"
-        );
-        let t = (1_797_000_254 + 11_644_473_600) * 10_000_000;
-        assert_eq!(filetime_utc(t), "2026-12-11T14:44:14Z");
-        // 2024-02-29 (a leap day), Unix 1709164800.
-        let leap = (1_709_164_800 + 11_644_473_600) * 10_000_000;
-        assert_eq!(filetime_utc(leap), "2024-02-29T00:00:00Z");
     }
 
     #[test]

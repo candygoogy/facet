@@ -14,7 +14,7 @@ use super::clip_bar::{
 };
 use super::content_dialog::{DialogContent, content_dialog, paint_content_dialog};
 use super::looks::segment_thumb_rect;
-use super::paint::{fade, focus_ring_around, glyph, mix, theme};
+use super::paint::{fade, glyph, mix, paint_focus_ring, theme};
 use super::preview::accent_disabled;
 use super::{Bar, ControlId, ControlState};
 use crate::painter::{ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT};
@@ -617,7 +617,7 @@ fn radio_card(
         secondary,
     );
     if look.focus == Some(c.id) {
-        focus_ring_around(p, r, radius, scale, look.dark);
+        paint_focus_ring(p, r, radius, scale, look.dark);
     }
 }
 
@@ -690,7 +690,7 @@ fn width_chips(p: &mut Painter<'_>, bar: &Bar, dim: f32, pill_pos: f32, look: &C
             color,
         );
         if look.focus == Some(c.id) {
-            focus_ring_around(p, r, radius, scale, look.dark);
+            paint_focus_ring(p, r, radius, scale, look.dark);
         }
     }
 }

@@ -50,8 +50,8 @@ fn check_fallback_scan(scan: &mut Scan, frozen: &Frozen) {
 fn clean_scan_starts_immediately_on_a_game_frame_with_no_clean_job() {
     let (mut frozen, _) = pointer_fixture();
     frozen.keep_immediate_pointer(0);
-    assert!(frozen.notes()[0].pointer_in_picture());
-    assert_eq!(frozen.notes()[0].clean(), CleanPicture::NotNeeded);
+    assert!(frozen.notes()[0].pointer_in_picture);
+    assert_eq!(frozen.notes()[0].clean, CleanPicture::NotNeeded);
     let mut scan = Scan::default();
     scan.begin_read(&frozen, Region::Rect(rect(12, 4, 33, 24)), None)
         .unwrap();
@@ -77,7 +77,7 @@ fn clean_scan_and_edges_use_the_initial_picture_when_the_worker_fails() {
     assert!(magnetic.ready_luma().is_none());
 
     frozen.settle();
-    assert_eq!(frozen.notes()[0].clean(), CleanPicture::NotDelivered);
+    assert_eq!(frozen.notes()[0].clean, CleanPicture::NotDelivered);
     check_fallback_scan(&mut scan, &frozen);
     magnetic.start_pixels(&frozen, bounds);
     magnetic.poll_pixels(true);
@@ -242,7 +242,7 @@ fn clean_scan_picker_uses_the_shown_frame_when_a_patch_is_rejected() {
     assert_eq!(picker.live(), Some([255; 4]));
     assert!(frozen.clean_pending());
     frozen.settle();
-    assert_eq!(frozen.notes()[0].clean(), CleanPicture::NotDelivered);
+    assert_eq!(frozen.notes()[0].clean, CleanPicture::NotDelivered);
     assert_eq!(picker.fix(at(39, 31), Some(&frozen), layout), Some(true));
     assert!(picker.value().is_some());
     assert_eq!(picker.fix(at(72, 43), Some(&frozen), layout), Some(false));

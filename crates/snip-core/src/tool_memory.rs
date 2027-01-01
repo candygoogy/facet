@@ -16,21 +16,11 @@ use crate::text_actions::RedactOptions;
 #[derive(Debug, Clone, Default)]
 pub struct ToolMemory(Rc<Memory>);
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Memory {
     setting: Cell<StartTool>,
     last: Cell<Tool>,
     redact: Cell<RedactOptions>,
-}
-
-impl Default for Memory {
-    fn default() -> Memory {
-        Memory {
-            setting: Cell::new(StartTool::Last),
-            last: Cell::new(Tool::Select),
-            redact: Cell::new(RedactOptions::default()),
-        }
-    }
 }
 
 impl ToolMemory {

@@ -301,14 +301,10 @@ fn make_row(metric: &'static str, unit: &'static str, base: f64, new: f64) -> Ro
 }
 
 fn find_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    for token in line.split_whitespace() {
-        if let Some((k, v)) = token.split_once('=')
-            && k == key
-        {
-            return Some(v);
-        }
-    }
-    None
+    line.split_whitespace().find_map(|token| {
+        let (k, v) = token.split_once('=')?;
+        (k == key).then_some(v)
+    })
 }
 
 fn parse_req_f64(line: &str, key: &str, ctx: &str) -> Result<f64, String> {

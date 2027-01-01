@@ -91,7 +91,7 @@ pub(crate) fn menu_content(settings: &Settings, paused: bool) -> TrayMenuContent
     let keys = settings.shortcuts.menu_keys();
     TrayMenuContent {
         paused,
-        recording: settings.recording_offered(),
+        recording: settings.recording.enabled,
         text_extractor: settings.text.enabled,
         screenshot_keys: keys.screenshot,
         record_keys: keys.record,
@@ -1214,7 +1214,7 @@ fn handle(shared: &Shared, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Outc
                 | TrayItem::ShowPins
                 | TrayItem::PinHideAll => inner.leave(),
             }
-            out.picked = Some((item, inner.menu.pin_opacity()));
+            out.picked = Some((item, inner.menu.content.pin_opacity));
         }
     }
     let now = inner.description();

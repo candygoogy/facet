@@ -41,8 +41,8 @@ fn prune_only_complete_names_and_preserve_current_on_rollback() -> io::Result<()
         "facet-2026-12-19_10-00-00-1.log",
         "facet-2026-12-19_24-00-00.log",
         "facet.notes.log",
-        "snip.2026-02-29.log",
-        "snip.2026-11-30.notes.log",
+        "facet.2026-02-29.log",
+        "facet.2026-11-30.notes.log",
         "facet-helper-2026-12-19_10-00-00.log",
         "video-helper.2026-12-18.log",
         "panic.log",
@@ -51,7 +51,6 @@ fn prune_only_complete_names_and_preserve_current_on_rollback() -> io::Result<()
         fs::write(path.join(name), b"keep")?;
     }
     fs::write(path.join("facet.2026-12-18.log"), b"legacy")?;
-    fs::write(path.join("snip.2026-11-30.log"), b"migrated")?;
     fs::write(path.join("facet-2026-12-17_10-00-00.log.trim"), b"temp")?;
     for _ in 0..12 {
         Run::create(path, Role::Core, STAMP)?;
@@ -59,7 +58,6 @@ fn prune_only_complete_names_and_preserve_current_on_rollback() -> io::Result<()
     let current = Run::create(path, Role::Core, "2026-12-18_10-00-00")?;
     assert!(current.path.exists());
     assert!(!path.join("facet.2026-12-18.log").exists());
-    assert!(!path.join("snip.2026-11-30.log").exists());
     assert!(!path.join("facet-2026-12-17_10-00-00.log.trim").exists());
     for name in unrelated {
         assert_eq!(fs::read(path.join(name))?, b"keep");

@@ -64,13 +64,10 @@ impl CaptureState {
     }
 
     pub(crate) fn on_event(&mut self, vk: u32, down: bool, injected: bool) -> Action {
-        let Ok(index) = usize::try_from(vk) else {
+        let Some(held) = self.held.get_mut(vk as usize) else {
             return Action::Pass;
         };
-        let Some(held) = self.held.get_mut(index) else {
-            return Action::Pass;
-        };
-        let vk = u16::try_from(vk).unwrap_or(0);
+        let vk = vk as u16;
         if injected {
             return Action::Pass;
         }

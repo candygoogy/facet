@@ -31,18 +31,7 @@ const HIDES_FROM_SCREENSHOTS: &[&str] =
 /// Number of timed warm Alt+PrtScn presses.
 const TIMING_RUNS: usize = 20;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Case {
-    VisibleFrameAndCover,
-    PartlyOffScreen,
-    Maximised,
-    AutoSave,
-    AltKeysAndRepeats,
-    Pointer,
-    SwitchOff,
-    HiddenTarget,
-    Timing,
-}
+type Case<'a> = fn(&WindowRig<'a>) -> Result<(), String>;
 
 struct WindowRig<'a> {
     ctx: &'a Ctx,
@@ -75,24 +64,37 @@ pub(super) fn run(ctx: &Ctx, pid: u32, report: &mut impl FnMut(String, Result<()
         }
     };
 
-    for (case, name) in [
+    let cases: [(&str, Case<'_>); 9] = [
         (
-            Case::VisibleFrameAndCover,
             "visible frame, no border, overlapping corner, focus and menu untouched",
+            WindowRig::case_visible_frame_and_cover,
         ),
-        (Case::PartlyOffScreen, "partly off-screen cut at edge"),
-        (Case::Maximised, "maximised exact"),
-        (Case::AutoSave, "auto-save on and off"),
         (
-            Case::AltKeysAndRepeats,
-            "left and right Alt, key held once, two presses twice",
+            "partly off-screen cut at edge",
+            WindowRig::case_partly_off_screen,
         ),
-        (Case::Pointer, "mouse pointer on and off"),
-        (Case::SwitchOff, "switch off leaves key to Windows, no save"),
-        (Case::HiddenTarget, "target hiding from capture, no save"),
-        (Case::Timing, "timing, 20 presses, key to clipboard"),
-    ] {
-        let result = rig.run_case(case);
+        ("maximised exact", WindowRig::case_maximised),
+        ("auto-save on and off", WindowRig::case_auto_save),
+        (
+            "left and right Alt, key held once, two presses twice",
+            WindowRig::case_alt_keys_and_repeats,
+        ),
+        ("mouse pointer on and off", WindowRig::case_pointer),
+        (
+            "switch off leaves key to Windows, no save",
+            WindowRig::case_switch_off,
+        ),
+        (
+            "target hiding from capture, no save",
+            WindowRig::case_hidden_target,
+        ),
+        (
+            "timing, 20 presses, key to clipboard",
+            WindowRig::case_timing,
+        ),
+    ];
+    for (name, case) in cases {
+        let result = case(&rig);
         if result.is_err() {
             // Always restore affinity and state so a failure does not poison later cases.
             let _ = sys::send_window_cmd(rig.target, PATTERN_WINDOW_SET_AFFINITY, 0, 0);
@@ -363,20 +365,6 @@ impl WindowRig<'_> {
             ));
         }
         Ok(())
-    }
-
-    fn run_case(&self, case: Case) -> Result<(), String> {
-        match case {
-            Case::VisibleFrameAndCover => self.case_visible_frame_and_cover(),
-            Case::PartlyOffScreen => self.case_partly_off_screen(),
-            Case::Maximised => self.case_maximised(),
-            Case::AutoSave => self.case_auto_save(),
-            Case::AltKeysAndRepeats => self.case_alt_keys_and_repeats(),
-            Case::Pointer => self.case_pointer(),
-            Case::SwitchOff => self.case_switch_off(),
-            Case::HiddenTarget => self.case_hidden_target(),
-            Case::Timing => self.case_timing(),
-        }
     }
 
     fn case_visible_frame_and_cover(&self) -> Result<(), String> {
@@ -675,7 +663,7 @@ impl WindowRig<'_> {
             .ok_or("switch-off Alt+PrtScn was refused")?;
         wait::clipboard_change(seq0, CLIPBOARD_LIMIT)?;
         // Windows' own Alt+PrtScn places CF_BITMAP (synthesised as CF_DIB/CF_DIBV5) with no
-        // clipboard owner; use `paste_image` so CF_DIB is accepted too.
+        // clipboard owner; use `paste_result` so CF_DIB is accepted too.
         let win_bmp = wait_pasted_bitmap(CLIPBOARD_LIMIT)?;
         if win_bmp.size.w == 0 || win_bmp.size.h == 0 {
             return Err("Windows' Alt+PrtScn produced an empty bitmap".to_owned());
@@ -784,7 +772,7 @@ fn wait_pasted_bitmap(limit: Duration) -> Result<Bitmap, String> {
     let end = Instant::now() + limit;
     loop {
         if sys::clipboard_has_bitmap()
-            && let Some(b) = snip_output::paste_image()
+            && let Ok((b, _)) = snip_output::clipboard::paste_result()
         {
             return Ok(b);
         }

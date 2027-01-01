@@ -6,7 +6,7 @@
 //! Labels are Snipping Tool's where it has the setting, else
 //! Facet's.
 
-use gpui::{AnyElement, App, Entity, IntoElement as _, ParentElement as _, SharedString};
+use gpui::{AnyElement, App, Entity, IntoElement as _, ParentElement as _};
 use snip_ipc::AudioChoice;
 use snip_settings::{AfterStop, GameHudMode, Settings, Shortcuts};
 
@@ -72,9 +72,6 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     let r = &m.settings().recording;
     let off = !r.enabled;
     let show_game_children = r.game_mode;
-    // `fps` is checked to be 30 or 60 when the file is read; this only keeps the list honest.
-    let odd_rate = (!FRAME_RATES.iter().any(|(v, _)| *v == r.fps))
-        .then(|| SharedString::from(format!("{} frames/second", r.fps)));
 
     let custom = !r.folder.is_empty();
     let (title, path) = m.recordings_folder_display();
@@ -191,9 +188,8 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                 r.fps,
                 |s, v| s.recording.fps = v,
                 None,
-                odd_rate,
-                off,
             )
+            .disabled(off)
             .tnum(),
         );
     let pointer = switch_card_disabled(
@@ -229,17 +225,18 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         } else {
             "Open for review when you stop recording"
         })
-        .child(select_control(
-            model,
-            "recording.after_stop",
-            "After a recording",
-            &AFTER_STOP,
-            r.after_stop,
-            |s, v| s.recording.after_stop = v,
-            None,
-            None,
-            off,
-        ));
+        .child(
+            select_control(
+                model,
+                "recording.after_stop",
+                "After a recording",
+                &AFTER_STOP,
+                r.after_stop,
+                |s, v| s.recording.after_stop = v,
+                None,
+            )
+            .disabled(off),
+        );
 
     let game_mode = CardGroup::new()
         .row(
@@ -262,17 +259,18 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                 .dependent()
                 .disabled(off || !r.game_mode)
                 .description(game_hud_description(r.game_hud))
-                .child(select_control(
-                    model,
-                    "recording.game_hud",
-                    "On-screen indicator",
-                    &GAME_HUD_MODES,
-                    r.game_hud,
-                    |s, v| s.recording.game_hud = v,
-                    None,
-                    None,
-                    off || !r.game_mode,
-                )),
+                .child(
+                    select_control(
+                        model,
+                        "recording.game_hud",
+                        "On-screen indicator",
+                        &GAME_HUD_MODES,
+                        r.game_hud,
+                        |s, v| s.recording.game_hud = v,
+                        None,
+                    )
+                    .disabled(off || !r.game_mode),
+                ),
             show_game_children,
         )
         .row_if(

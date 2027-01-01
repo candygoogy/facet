@@ -77,13 +77,6 @@ pub(super) struct LineLook {
     pub(super) dark: bool,
 }
 
-/// What a [`Window::put_line`] did.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct LineDone {
-    /// The layer changed: the window commits.
-    pub(super) changed: bool,
-}
-
 impl HighlightLine {
     pub(super) const fn new() -> HighlightLine {
         HighlightLine {
@@ -140,7 +133,7 @@ impl Window {
         renderer: &Renderer,
         want: Option<ZoneLineView>,
         look: LineLook,
-    ) -> Result<LineDone, WinError> {
+    ) -> Result<bool, WinError> {
         let origin = self.monitor.bounds;
         let out = line_template(look.scale).out;
         let want = want.filter(|v| {
@@ -154,16 +147,16 @@ impl Window {
         });
         let from = self.line.shown;
         if want == from && !self.line.repaint {
-            return Ok(LineDone::default());
+            return Ok(false);
         }
         let now = Instant::now();
         let Some(v) = want else {
             if from.is_some() {
                 self.stack.hide_highlight()?;
                 self.line.shown = None;
-                return Ok(LineDone { changed: true });
+                return Ok(true);
             }
-            return Ok(LineDone::default());
+            return Ok(false);
         };
         match self.show_line(renderer, from, &v, look, now) {
             Ok(()) => {
@@ -178,7 +171,7 @@ impl Window {
                 let _ = self.stack.hide_highlight();
             }
         }
-        Ok(LineDone { changed: true })
+        Ok(true)
     }
 
     /// Sets what differs between `from` and `v` on the zone line.
@@ -236,9 +229,9 @@ impl Window {
 
     /// The exit's fade began: the line leaves where it is as marks that go, from the
     /// opacity it has.
-    pub(super) fn line_exit(&mut self) -> Result<LineDone, WinError> {
+    pub(super) fn line_exit(&mut self) -> Result<(), WinError> {
         let Some(mut v) = self.line.shown else {
-            return Ok(LineDone::default());
+            return Ok(());
         };
         let now = Instant::now();
         v.opacity = LineOpacity {
@@ -249,7 +242,7 @@ impl Window {
         self.stack
             .fade_highlight(&v.opacity.curve(), Duration::ZERO)?;
         self.line.shown = Some(v);
-        Ok(LineDone { changed: true })
+        Ok(())
     }
 
     /// Pre-creates the zone line's visuals and paints its small template off the open

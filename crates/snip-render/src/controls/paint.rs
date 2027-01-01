@@ -5,16 +5,16 @@
 //! "Transparency effects" off, or with nothing under them, they are the acrylic's tint,
 //! opaque.
 
-use snip_geometry::design::{keycap, menu};
+use snip_geometry::design::{keycap, menu, motion as table};
 use snip_geometry::{PointF, Rect, RectF, dip_to_px};
 
 use super::capture_bar::{CHEVRON, RECORD_LABEL, START_LABEL};
-use super::chip::paint_accent_button_from;
+use super::chip::paint_accent_button;
 use super::flyout::Behind;
 use super::layout::Metrics;
 use super::magnifier::ColorFormat;
 use super::motion::{
-    DIP_DIP, Entrance, Morph, Motion, RecordMorph, StripMorph, TOOLBAR_SLIDE_DIP, menu_item_state,
+    Entrance, Morph, Motion, RecordMorph, StripMorph, TOOLBAR_SLIDE_DIP, menu_item_state,
     shown_state,
 };
 use super::record_bar::{
@@ -471,7 +471,7 @@ impl Look {
 }
 
 /// Whether `id`'s button carries a drop-down chevron, which dips while it is pressed
-/// ([`super::motion::DIP_DIP`]).
+/// ([`table::CHEVRON_DIP`]).
 pub(crate) fn has_chevron(id: ControlId) -> bool {
     has_flyout(id)
         || matches!(
@@ -1514,7 +1514,7 @@ impl Painting<'_> {
                 if self.focus == Some(c.id) {
                     let scale = self.bar.scale_percent;
                     let fill = labelled_fill(r, scale);
-                    paint_focus_ring(p, fill, radius, scale, t);
+                    paint_focus_ring(p, fill, radius, scale, t.dark);
                 }
                 return;
             }
@@ -1583,7 +1583,7 @@ impl Painting<'_> {
         }
         // The chevron dips while its button is pressed.
         let pressed = c.state == ControlState::Pressed;
-        let dip = self.motion.dip(c.id, pressed) * self.px(DIP_DIP);
+        let dip = self.motion.dip(c.id, pressed) * self.px(table::CHEVRON_DIP);
         let dipped = |r: RectF| RectF {
             top: r.top + dip,
             bottom: r.bottom + dip,
@@ -1724,7 +1724,7 @@ impl Painting<'_> {
         let state = shown_state(self.bar, c);
         // Hover and press blend in as every bar button's look does.
         let from = self.motion.blend(c.id).map(|b| (b.from, b.t));
-        let ink = paint_accent_button_from(
+        let ink = paint_accent_button(
             p,
             r,
             from,
@@ -1753,7 +1753,7 @@ impl Painting<'_> {
                 RectF::from(c.rect),
                 radius,
                 self.bar.scale_percent,
-                self.t,
+                self.t.dark,
             );
         }
     }
@@ -1815,7 +1815,7 @@ impl Painting<'_> {
             };
             p.text(name, label, &label_style, color);
             let pressed = c.state == ControlState::Pressed;
-            let dip = self.motion.dip(c.id, pressed) * self.px(DIP_DIP);
+            let dip = self.motion.dip(c.id, pressed) * self.px(table::CHEVRON_DIP);
             let chevron = RectF {
                 left: r.right - self.px(26.0),
                 right: r.right - self.px(8.0),
@@ -1966,7 +1966,8 @@ impl Painting<'_> {
 /// WinUI's `FocusVisualMargin` of -3 places it: a 2-DIP outer line (FocusStrokeColorOuter)
 /// from 1 to 3 DIPs out and a 1-DIP inner line (FocusStrokeColorInner) just outside the
 /// edge.
-fn paint_focus_ring(p: &mut Painter<'_>, r: RectF, radius: f32, scale: u32, t: &Theme) {
+pub(crate) fn paint_focus_ring(p: &mut Painter<'_>, r: RectF, radius: f32, scale: u32, dark: bool) {
+    let t = theme(dark);
     let w = (dip_to_px(1.0, scale) as f32).max(1.0);
     p.stroke_round_rect(r.grow(2.0 * w), radius + 2.0 * w, 2.0 * w, t.focus.0);
     p.stroke_round_rect(r.grow(w / 2.0), radius + w / 2.0, w, t.focus.1);
@@ -2119,18 +2120,6 @@ fn lit_knob(accent: [u8; 4], dark: bool) -> [[u8; 4]; 2] {
     } else {
         [[0xff, 0xff, 0xff, 0xff], [0xf5, 0xf2, 0xf1, 0xff]]
     }
-}
-
-/// The bars' focus visual around `r` (corners `radius`) in theme `dark`, for controls
-/// painted outside a bar's own painting (the clip window's).
-pub(crate) fn focus_ring_around(
-    p: &mut Painter<'_>,
-    r: RectF,
-    radius: f32,
-    scale: u32,
-    dark: bool,
-) {
-    paint_focus_ring(p, r, radius, scale, theme(dark));
 }
 
 /// The fill and icon colour a bar button `c` of `bar` shows now at a moment of `motion`,

@@ -74,29 +74,25 @@ fn samples_for_ms(ms: u32) -> usize {
 
 /// Appends one sine note with a smooth raised-cosine attack and release envelope.
 fn append_note(out: &mut Vec<f32>, freq_hz: f32, len: usize) {
-    if len == 0 {
-        return;
-    }
-    let attack = samples_for_ms(ATTACK_MS).min(len / 2);
-    let release = samples_for_ms(RELEASE_MS).min(len / 2);
+    let attack = samples_for_ms(ATTACK_MS);
+    let release = samples_for_ms(RELEASE_MS);
     let sr = SAMPLE_RATE as f32;
     for i in 0..len {
         let env = envelope(i, len, attack, release);
         let phase = TAU * freq_hz * (i as f32) / sr;
-        let sample = (phase.sin() * env * PEAK_AMPLITUDE).clamp(-1.0, 1.0);
-        out.push(if sample.is_finite() { sample } else { 0.0 });
+        out.push(phase.sin() * env * PEAK_AMPLITUDE);
     }
 }
 
 /// Smooth raised-cosine attack/release envelope in `0.0..=1.0`, zero at both endpoints.
 fn envelope(i: usize, len: usize, attack: usize, release: usize) -> f32 {
-    let in_gain = if attack > 0 && i < attack {
+    let in_gain = if i < attack {
         0.5 * (1.0 - (PI * (i as f32) / (attack as f32)).cos())
     } else {
         1.0
     };
-    let tail = len.saturating_sub(1).saturating_sub(i);
-    let out_gain = if release > 0 && tail < release {
+    let tail = len - 1 - i;
+    let out_gain = if tail < release {
         0.5 * (1.0 - (PI * (tail as f32) / (release as f32)).cos())
     } else {
         1.0
@@ -106,8 +102,8 @@ fn envelope(i: usize, len: usize, attack: usize, release: usize) -> f32 {
 
 /// Encodes normalized mono samples as a 44.1 kHz 16-bit PCM RIFF/WAVE byte buffer.
 fn encode_wav(samples: &[f32]) -> Vec<u8> {
-    let data_bytes = u32::try_from(samples.len().saturating_mul(2)).unwrap_or(u32::MAX);
-    let riff_size = data_bytes.saturating_add(36);
+    let data_bytes = samples.len() as u32 * 2;
+    let riff_size = data_bytes + 36;
     let byte_rate = SAMPLE_RATE * 2;
     let mut wav = Vec::with_capacity(44 + samples.len() * 2);
     wav.extend_from_slice(b"RIFF");
@@ -125,14 +121,8 @@ fn encode_wav(samples: &[f32]) -> Vec<u8> {
     wav.extend_from_slice(&data_bytes.to_le_bytes());
     let scale = f32::from(i16::MAX);
     for &s in samples {
-        let clamped = if s.is_finite() {
-            (s * scale)
-                .round()
-                .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
-        } else {
-            0
-        };
-        wav.extend_from_slice(&clamped.to_le_bytes());
+        let pcm = (s * scale).round() as i16;
+        wav.extend_from_slice(&pcm.to_le_bytes());
     }
     wav
 }

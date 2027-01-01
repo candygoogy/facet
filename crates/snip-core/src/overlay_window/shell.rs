@@ -120,14 +120,8 @@ pub(super) struct Handover {
 impl Handover {
     /// Whether a focus loss at `now` still belongs to the handover.
     pub(super) fn on(self, now: std::time::Instant) -> bool {
-        in_handover(now.saturating_duration_since(self.since))
+        now.saturating_duration_since(self.since) < HANDOVER_GRACE
     }
-}
-
-/// Whether a focus loss `since_in_front` after the overlay came in front, past a
-/// dismissal, belongs to the shell's handover.
-pub(super) fn in_handover(since_in_front: Duration) -> bool {
-    since_in_front < HANDOVER_GRACE
 }
 
 /// Where the dismissal of a shell surface is, for one open overlay.

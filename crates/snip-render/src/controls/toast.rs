@@ -481,11 +481,7 @@ pub fn bar_toast_rect(anchor: ToastAnchor, area: Rect, scale: u32, text: ToastTe
 }
 
 /// How long a toast takes to come in: its travel, and its fade within it.
-const TOAST_ENTRANCE: Duration = if TOAST_ENTER_MOVE.as_nanos() > TOAST_ENTER_FADE.as_nanos() {
-    TOAST_ENTER_MOVE
-} else {
-    TOAST_ENTER_FADE
-};
+const TOAST_ENTRANCE: Duration = TOAST_ENTER_MOVE;
 
 /// How long a toast's entrance moves: its fade, as its travel lands within it
 /// ([`landed_left`]). Its hold still counts from [`TOAST_ENTRANCE`].

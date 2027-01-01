@@ -360,7 +360,7 @@ pub fn qr_target(text: &str) -> QrTarget {
     }
     QrTarget {
         kind: QrKind::Text,
-        label: line_label(text),
+        label: one_line(text, LABEL_MAX),
         copy: text.to_string(),
         open: None,
     }
@@ -376,14 +376,9 @@ pub fn qr_label(text: &str) -> String {
     qr_target(text).label
 }
 
-/// `text` as one line of at most 60 characters, ending in "…" when cut. Each run of
-/// whitespace (line breaks and tabs included) becomes one space, control and hidden
-/// characters ([`is_hidden_char`]) are removed, and the ends are trimmed.
-pub fn line_label(text: &str) -> String {
-    one_line(text, LABEL_MAX)
-}
-
-/// `text` as one line of at most `max` characters (at least 2), as [`line_label`].
+/// Limit `text` to one line of at most `max` characters, ending in "…" when cut.
+/// Limits below 2 count as 2. Each run of whitespace (including tabs and line breaks)
+/// becomes one space. Remove control and hidden characters ([`is_hidden_char`]) and trim both ends.
 pub fn one_line(text: &str, max: usize) -> String {
     let max = max.max(2);
     let mut line = String::with_capacity(text.len().min(max.saturating_mul(4)));

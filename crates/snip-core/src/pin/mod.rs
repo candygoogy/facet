@@ -33,11 +33,7 @@ use windows::Win32::Foundation::HWND;
 
 use window::{Note, Notes, PinWindow};
 
-/// Whether `hwnd` is a pin's chrome window (which a capture's overlay may hold,
-/// [`PinManager::cover`]).
-pub(crate) fn is_chrome_window(hwnd: HWND) -> bool {
-    window::is_chrome_window(hwnd)
-}
+pub(crate) use window::is_chrome_window;
 
 /// How many times in all the pins' hint ([`snip_render::PIN_HINT`]) shows; never again once a
 /// pin has been zoomed (`[screenshots] pin_hint_shown` counts them).
@@ -958,7 +954,14 @@ impl PinManager {
         at: Point,
     ) -> Result<PinId, WinError> {
         let image = renderer.image(bitmap)?;
-        self.pin_image(renderer, &image, at)
+        let size = image.size();
+        let region = Region::Rect(Rect {
+            left: at.x,
+            top: at.y,
+            right: at.x + size.w as i32,
+            bottom: at.y + size.h as i32,
+        });
+        self.pin(renderer, &[(&image, at)], None, &region, &[])
     }
 
     /// Pins `bitmap` (a picture in memory: the clipboard's) as a new pin, with its window's
@@ -1003,25 +1006,6 @@ impl PinManager {
         self.next_id += 1;
         self.show_all();
         Ok(id)
-    }
-
-    /// Pins `image`, a picture already on `renderer`'s device (the editor's), with its
-    /// top-left pixel at `at` on the virtual desktop, as [`PinManager::pin`] does: copied on
-    /// the graphics card.
-    pub fn pin_image(
-        &mut self,
-        renderer: &Renderer,
-        image: &Image,
-        at: Point,
-    ) -> Result<PinId, WinError> {
-        let size = image.size();
-        let region = Region::Rect(Rect {
-            left: at.x,
-            top: at.y,
-            right: at.x + size.w as i32,
-            bottom: at.y + size.h as i32,
-        });
-        self.pin(renderer, &[(image, at)], None, &region, &[])
     }
 
     /// How many pins there are (closing ones included until they are gone).
@@ -1113,7 +1097,7 @@ impl PinManager {
     pub fn badge_hwnd(&self, id: PinId) -> Option<isize> {
         let p = self.find(id)?;
         let chrome = p.window.state.chrome.borrow();
-        window::badge_of(chrome.as_ref()?).map(|h| h.0 as isize)
+        chrome.as_ref()?.badge.get().map(|h| h.0 as isize)
     }
 
     /// Whether the pin lets the mouse through.

@@ -516,10 +516,7 @@ fn an_expired_worker_allows_reads_of_the_original_frame() {
     assert!(f.take_clean_for(Some(away)).is_empty());
     assert_eq!(f.take_clean_for(Some(bounds)), [MonitorId(1)]);
     assert!(!f.clean_pending_in(mark));
-    assert_eq!(
-        f.notes()[0].clean(),
-        super::super::CleanPicture::NotDelivered
-    );
+    assert_eq!(f.notes()[0].clean, super::super::CleanPicture::NotDelivered);
     assert_eq!(analysis(&f, bounds), shown);
     assert_eq!(luma(&f, bounds), expected);
 }
@@ -552,10 +549,10 @@ fn hdr_screenshot_and_analysis_keep_the_same_scene_outside_the_pointer() {
     f.settle();
     let note = f.notes()[0];
     assert!(
-        matches!(note.clean_fit(), Some(CleanFit::Whole(_))),
+        matches!(note.clean_fit, Some(CleanFit::Whole(_))),
         "fit {:?}, clean {:?}",
-        note.clean_fit(),
-        note.clean()
+        note.clean_fit,
+        note.clean
     );
     let scan = analysis(&f, far);
     assert_eq!(scan.pixel(0, 0), Some([202, 202, 202, 255]));
@@ -608,19 +605,11 @@ fn check_idle_watch(reply_first: bool) {
     f.take_clean();
     f.settle_for_output(bounds);
     let saved = read_region(&f, &Region::Rect(bounds)).unwrap();
-    let wrong = saved
-        .bgra
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(clean.bgra.as_chunks::<4>().0)
-        .filter(|(a, b)| a != b)
-        .count();
     assert_eq!(
-        wrong,
-        0,
+        saved,
+        clean,
         "reply first {reply_first}, {:?}",
-        f.notes()[0].clean()
+        f.notes()[0].clean
     );
     assert_eq!(analysis(&f, bounds), clean);
 }
@@ -674,15 +663,7 @@ fn check_crossing(from: i32, to: i32, separate: bool) {
     f.settle_for_output(a.union(&b));
     let right = read_region(&f, &Region::Rect(b)).unwrap();
     let expected = picture(b, Some(mark));
-    let wrong = right
-        .bgra
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(expected.bgra.as_chunks::<4>().0)
-        .filter(|(a, b)| a != b)
-        .count();
-    assert_eq!(wrong, 0, "wrong pixels on the second monitor");
+    assert_eq!(right, expected, "wrong pixels on the second monitor");
     assert_eq!(analysis(&f, b), picture(b, None));
     assert_eq!(
         read_region(&f, &Region::Rect(a.union(&b))).unwrap(),
@@ -751,7 +732,7 @@ fn an_incomplete_patch_cannot_invert_the_tip_of_the_pointer_twice() {
     let actual = read_region(&f, &Region::Rect(mark)).unwrap();
     let tip = picture(mark, Some(mark));
     assert_eq!(actual, tip);
-    assert!(matches!(f.notes()[0].clean_fit(), Some(CleanFit::Kept(_))));
+    assert!(matches!(f.notes()[0].clean_fit, Some(CleanFit::Kept(_))));
 }
 
 #[test]
@@ -769,10 +750,7 @@ fn missing_or_rejected_background_keeps_the_embedded_frame_for_all_reads() {
         include(&mut f, cursor(mark));
         f.show_pointer(false);
         f.settle();
-        assert_eq!(
-            f.notes()[0].clean(),
-            super::super::CleanPicture::NotDelivered
-        );
+        assert_eq!(f.notes()[0].clean, super::super::CleanPicture::NotDelivered);
         assert_eq!(read_region(&f, &Region::Rect(bounds)).unwrap(), shown);
         assert_eq!(analysis(&f, away), picture(away, None));
         assert!(!f.clean_pending_in(mark));
@@ -864,17 +842,14 @@ fn a_failed_redraw_cannot_erase_an_embedded_pointer() {
         assert_eq!(attempts, 2);
         assert!(f.pointer_draw_failed());
         assert_eq!(
-            f.notes()[0].clean_fit(),
+            f.notes()[0].clean_fit,
             Some(CleanFit::Kept("pointer drawing failed"))
         );
         assert_eq!(
             read_region(&f, &Region::Rect(mark)).unwrap(),
             picture(mark, Some(mark))
         );
-        assert_eq!(
-            f.notes()[0].clean(),
-            super::super::CleanPicture::NotDelivered
-        );
+        assert_eq!(f.notes()[0].clean, super::super::CleanPicture::NotDelivered);
         assert_eq!(read_region(&f, &Region::Rect(bounds)).unwrap(), shown);
     }
 }
@@ -937,7 +912,7 @@ fn check_embedded_pointer(present: bool) {
             }
             assert_eq!(f.settle(), [MonitorId(1)]);
             assert_eq!(
-                matches!(f.notes()[0].clean_fit(), Some(CleanFit::Whole(_))),
+                matches!(f.notes()[0].clean_fit, Some(CleanFit::Whole(_))),
                 hdr
             );
             assert_eq!(analysis(&f, bounds), clean);

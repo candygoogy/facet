@@ -23,7 +23,6 @@ use std::time::{Duration, Instant};
 use snip_geometry::{Bitmap, Point, Rect, RectF, Size, dip_to_px};
 
 use super::ControlState;
-use super::motion::Blend;
 use super::paint::{acrylic_layers, mix};
 use crate::easing::{decelerate, decelerate_inverse};
 use crate::painter::{ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT};
@@ -555,14 +554,14 @@ pub fn thumbnail(src: &Bitmap, max: Size) -> Bitmap {
         right: i32::try_from(src.size.w).unwrap_or(0),
         bottom: i32::try_from(src.size.h).unwrap_or(0),
     };
-    thumbnail_of(src, all, max)
+    thumbnail_with_strip(src, all, None, max)
 }
 
 /// Maximum source pixel count per output pixel for which the 54-bit ceiling reciprocal
 /// `((s + count / 2) * ceil(2^54 / count)) >> 54` is algebraically exact for all `s <= 255 * count`.
 const MAX_THUMB_RECIP_COUNT: u64 = 8_000_000;
 
-/// Minimum source pixel area (`sw * sh`) before [`thumbnail_of`] fans output bands across
+/// Minimum source pixel area (`sw * sh`) before [`thumbnail_with_strip`] fans output bands across
 /// worker threads via [`snip_win::split`].
 const THUMB_SPLIT_MIN_PIXELS: u64 = 512 * 1024;
 
@@ -677,12 +676,6 @@ fn small_boxes(spans: &[(usize, usize)], top: &[u8], bottom: &[u8], out: &mut [u
         let rounded = ((sum + 0x0002_0002_0002_0002) >> 2) & BYTES;
         *pixel = ((rounded | (rounded >> 24)) as u32).to_ne_bytes();
     }
-}
-
-/// [`thumbnail`] of the part `part` of `src` (inside it), read in place: a 4K capture is
-/// not copied first.
-fn thumbnail_of(src: &Bitmap, part: Rect, max: Size) -> Bitmap {
-    thumbnail_with_strip(src, part, None, max)
 }
 
 /// Fits a crop to a pin, taking its edited rows from one full-width strip.
@@ -931,7 +924,7 @@ pub fn cover(src: &Bitmap, room: Size) -> Bitmap {
         right: i32::try_from(left + cw).unwrap_or(i32::MAX),
         bottom: i32::try_from(top + ch).unwrap_or(i32::MAX),
     };
-    thumbnail_of(src, part, room)
+    thumbnail_with_strip(src, part, None, room)
 }
 
 /// A button on the card.
@@ -1662,7 +1655,7 @@ fn paint_content(p: &mut Painter<'_>, view: &PreviewView<'_>) {
     for b in &l.buttons {
         let state = state_of(look(view, b.action));
         let accent = b.accent.then_some(view.accent);
-        paint_push_button_mixed(
+        paint_push_button_blended(
             p,
             RectF::from(b.rect),
             if b.icon_only { "" } else { b.label },
@@ -1790,24 +1783,6 @@ fn contrast_push_button(
 /// Fill, border and label blend from `blend` into `state`.
 #[allow(clippy::too_many_arguments, reason = "one button's full description")]
 pub(crate) fn paint_push_button_blended(
-    p: &mut Painter<'_>,
-    r: RectF,
-    label: &str,
-    glyph: Option<&str>,
-    accent: Option<[u8; 4]>,
-    state: ControlState,
-    blend: Option<&Blend>,
-    dark: bool,
-    scale: u32,
-) {
-    let blend = blend.map(|b| (b.from, b.t));
-    paint_push_button_mixed(p, r, label, glyph, accent, state, blend, dark, scale);
-}
-
-/// [`paint_push_button_blended`], blending fill, border and label from the look `blend` gives
-/// into `state`, `blend`'s share of the way.
-#[allow(clippy::too_many_arguments, reason = "one button's full description")]
-fn paint_push_button_mixed(
     p: &mut Painter<'_>,
     r: RectF,
     label: &str,
@@ -2398,14 +2373,14 @@ mod tests {
             rect(5, 5, 9, 200),
         ] {
             assert_eq!(
-                thumbnail_of(&src, part, max),
+                thumbnail_with_strip(&src, part, None, max),
                 reference_thumbnail(&src, part, max),
                 "{part:?}"
             );
         }
         // A part outside the source gives nothing.
         assert_eq!(
-            thumbnail_of(&src, rect(500, 0, 600, 10), max).size,
+            thumbnail_with_strip(&src, rect(500, 0, 600, 10), None, max).size,
             Size { w: 0, h: 0 }
         );
     }
@@ -2426,7 +2401,7 @@ mod tests {
                 for h in [1, 14, 15, 16, 29, 31] {
                     let max = Size { w, h };
                     assert_eq!(
-                        thumbnail_of(&src, part, max),
+                        thumbnail_with_strip(&src, part, None, max),
                         reference_thumbnail(&src, part, max),
                         "{part:?} into {max:?}"
                     );
@@ -2445,7 +2420,7 @@ mod tests {
         for w in 736..=739 {
             let max = Size { w, h: 715 };
             assert_eq!(
-                thumbnail_of(&src, part, max),
+                thumbnail_with_strip(&src, part, None, max),
                 reference_thumbnail(&src, part, max),
                 "{w}"
             );

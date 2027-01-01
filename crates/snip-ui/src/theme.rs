@@ -42,11 +42,11 @@ impl Theme {
 /// Windows' current mode, accent shades and High Contrast state.
 pub fn theme_from_system() -> Theme {
     let dark = snip_win::is_dark_mode();
-    let ([b, g, r, _], accent_text) = snip_win::theme_accent_colors(dark);
+    let accent_text = snip_win::theme_accent_colors(dark);
     let high_contrast = snip_win::high_contrast_colors();
     Theme {
         dark,
-        accent: [r, g, b],
+        accent: accent_text.tertiary,
         accent_text,
         high_contrast,
     }

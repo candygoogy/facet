@@ -67,27 +67,22 @@ pub(crate) fn upcoming(next: Instant, period: Duration, now: Instant) -> Option<
     now.checked_add(Duration::from_nanos(u64::try_from(ahead).ok()?))
 }
 
-/// What a frame-driven window does with its frame signal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Plan {
-    /// Paint now, as without late latching.
-    Now,
-    /// Paint `at`, for the compositor's next frame.
-    Latch { at: Instant },
-}
-
 /// When to paint the frame for the compositor's frame at `target` (the first after `now`,
-/// from [`upcoming`]), `margin` before it. At once when the margin is wider than
+/// from [`upcoming`]), `margin` before it. `None` to paint at once when the margin is wider than
 /// [`MAX_SHARE`] of the `period`, or when its time is less than [`MIN_SLEEP`] away (the
 /// signal came late in the refresh).
-pub(crate) fn plan(now: Instant, target: Instant, period: Duration, margin: Duration) -> Plan {
+pub(crate) fn plan(
+    now: Instant,
+    target: Instant,
+    period: Duration,
+    margin: Duration,
+) -> Option<Instant> {
     if margin.as_secs_f64() > MAX_SHARE * period.as_secs_f64() {
-        return Plan::Now;
+        return None;
     }
-    match target.checked_sub(margin) {
-        Some(at) if at >= now + MIN_SLEEP => Plan::Latch { at },
-        _ => Plan::Now,
-    }
+    target
+        .checked_sub(margin)
+        .filter(|&at| at >= now + MIN_SLEEP)
 }
 
 /// Whether a monitor refreshing at `monitor_hz` follows a compositor that makes a frame
@@ -299,10 +294,10 @@ mod tests {
         // The 1.5 ms margin can start in the past, too soon to sleep, or far enough
         // ahead to latch exactly that margin before the compositor's frame.
         for (target_us, expected) in [
-            (1000, Plan::Now),
-            (1600, Plan::Now),
-            (1800, Plan::Latch { at: now + us(300) }),
-            (4000, Plan::Latch { at: now + us(2500) }),
+            (1000, None),
+            (1600, None),
+            (1800, Some(now + us(300))),
+            (4000, Some(now + us(2500))),
         ] {
             assert_eq!(
                 plan(now, now + us(target_us), P240, us(1500)),
@@ -317,17 +312,11 @@ mod tests {
         let now = Instant::now();
         let target = now + P240;
         // 60 % of 4.17 ms is 2.5 ms.
-        assert!(matches!(
-            plan(now, target, P240, us(2400)),
-            Plan::Latch { .. }
-        ));
-        assert_eq!(plan(now, target, P240, us(2600)), Plan::Now);
+        assert!(plan(now, target, P240, us(2400)).is_some());
+        assert_eq!(plan(now, target, P240, us(2600)), None);
         // At 60 Hz the same margin is fine.
         let p60 = Duration::from_nanos(16_666_667);
-        assert!(matches!(
-            plan(now, now + p60, p60, us(2600)),
-            Plan::Latch { .. }
-        ));
+        assert!(plan(now, now + p60, p60, us(2600)).is_some());
     }
 
     #[test]

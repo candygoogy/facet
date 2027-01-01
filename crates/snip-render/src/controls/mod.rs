@@ -62,8 +62,7 @@ pub use editor::{
 };
 pub(crate) use extractor::conic_pixels;
 pub use extractor::{
-    ExtractorGlow, GLOW_FADE, GLOW_TURN_DEG_PER_MS, GLOW_WIDEST_DIP, conic_colour, extractor_glow,
-    glow_colour,
+    ExtractorGlow, GLOW_FADE, GLOW_WIDEST_DIP, conic_colour, extractor_glow, glow_colour,
 };
 pub use extractor::{SCAN_GLOW_DELAY, glow_reach_px, paint_extractor_glow, scan_glow};
 pub(crate) use flyout::paint_flyout_in;
@@ -139,7 +138,7 @@ pub use tooltip::{
     hint_runs_width, hint_text_width, paint_tooltip, paint_tooltip_tabular, paint_tooltip_with,
     pin_rect_at_zone, prepare_hint, tooltip_above, tooltip_for,
 };
-pub(crate) use tooltip::{hint_shadow_reach_px, paint_hint_at, paint_hint_with};
+pub(crate) use tooltip::{hint_shadow_reach_px, paint_hint_in, paint_hint_with};
 pub use tray_menu::{
     TRAY_MENU_GAP_DIP, TRAY_MENU_TITLE, TrayItem, TrayKey, TrayMenu, TrayMenuContent, TrayMenuView,
     TrayResponse, paint_tray_menu, pin_opacity_thumb_state, place_tray_menu, tray_menu,

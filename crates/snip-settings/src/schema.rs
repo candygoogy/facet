@@ -512,8 +512,8 @@ impl PickerCopyFormat {
 /// What Rectangle mode offers under the pointer, written `parts`, `windows` or `off`.
 ///
 /// An unknown word reads as the default, so a file from a later version still opens.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", from = "String")]
 pub enum RectangleZones {
     /// Windows, child windows and the UI Automation parts of the window under the pointer.
     #[default]
@@ -534,31 +534,21 @@ impl RectangleZones {
     }
 }
 
-impl<'de> Deserialize<'de> for RectangleZones {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl serde::de::Visitor<'_> for Visitor {
-            type Value = RectangleZones;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("`parts`, `windows` or `off`")
-            }
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<RectangleZones, E> {
-                Ok(match v {
-                    "windows" => RectangleZones::Windows,
-                    "off" => RectangleZones::Off,
-                    _ => RectangleZones::Parts,
-                })
-            }
+impl From<String> for RectangleZones {
+    fn from(value: String) -> Self {
+        match value.as_str() {
+            "windows" => Self::Windows,
+            "off" => Self::Off,
+            _ => Self::Parts,
         }
-        d.deserialize_str(Visitor)
     }
 }
 
 /// When a zone lights in Rectangle mode, written `settled` or `always`.
 ///
 /// An unknown word reads as the default, so a file from a later version still opens.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", from = "String")]
 pub enum ZonesLight {
     /// Once the pointer slows down on it or rests: travelling lights nothing.
     #[default]
@@ -576,22 +566,12 @@ impl ZonesLight {
     }
 }
 
-impl<'de> Deserialize<'de> for ZonesLight {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl serde::de::Visitor<'_> for Visitor {
-            type Value = ZonesLight;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("`settled` or `always`")
-            }
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<ZonesLight, E> {
-                Ok(match v {
-                    "always" => ZonesLight::Always,
-                    _ => ZonesLight::Settled,
-                })
-            }
+impl From<String> for ZonesLight {
+    fn from(value: String) -> Self {
+        match value.as_str() {
+            "always" => Self::Always,
+            _ => Self::Settled,
         }
-        d.deserialize_str(Visitor)
     }
 }
 
@@ -1061,13 +1041,7 @@ pub fn read(text: &str) -> Result<Reading, SettingsError> {
     let says = parse_toml(text)?;
     let mut table = std::borrow::Cow::Borrowed(&says);
     let mut wrong = Vec::new();
-    // One wrong value at a time, as `parse_table` names the first it meets; at most one turn
-    // for each key there is.
-    let keys: usize = table
-        .values()
-        .map(|v| 1 + v.as_table().map_or(0, Table::len))
-        .sum();
-    for _ in 0..=keys {
+    loop {
         match parse_table(&table) {
             Ok(settings) => {
                 return Ok(Reading {
@@ -1093,10 +1067,6 @@ pub fn read(text: &str) -> Result<Reading, SettingsError> {
             Err(e) => return Err(e),
         }
     }
-    Err(SettingsError::Invalid {
-        key: String::new(),
-        message: "no value could be read".to_owned(),
-    })
 }
 
 fn validate(mut settings: Settings) -> Result<Settings, SettingsError> {
@@ -1230,15 +1200,6 @@ pub fn to_toml(s: &Settings) -> String {
     // Every field is a bool, an integer, a string, a unit enum or a shortcut written as a
     // string, which the TOML writer always accepts; the round-trip property test guards this.
     toml::to_string(s).unwrap_or_default()
-}
-
-impl Settings {
-    /// Recording is offered: while `[recording] enabled` is on. The one condition for every
-    /// way in: the tray menu's and Home's New recording, the capture bar's Snip and Record
-    /// switch, Core's recording keys (Win+Shift+R and the extra one) and its Record requests.
-    pub fn recording_offered(&self) -> bool {
-        self.recording.enabled
-    }
 }
 
 /// The keys a menu shows beside its commands (the tray menu, Home's New options), each as its

@@ -73,7 +73,7 @@ fn clamp_offset(offset: f32, max_scroll: f32) -> f32 {
 
 /// Pure 1D smooth scroll animator along one axis (GPUI offset convention: `0.0` at the top,
 /// `-max_scroll` at the bottom).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ScrollAnimator {
     position: f32,
     velocity: f32,
@@ -82,24 +82,7 @@ pub struct ScrollAnimator {
     updated_at: Option<Instant>,
 }
 
-impl Default for ScrollAnimator {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl ScrollAnimator {
-    /// Creates an idle animator resting at offset `0.0`.
-    pub fn new() -> Self {
-        Self {
-            position: 0.0,
-            velocity: 0.0,
-            target: 0.0,
-            active: false,
-            updated_at: None,
-        }
-    }
-
     /// Current animated scroll offset in logical pixels.
     pub fn position(&self) -> f32 {
         self.position
@@ -143,12 +126,7 @@ impl ScrollAnimator {
             self.velocity = 0.0;
         }
 
-        let base_target = if self.active {
-            self.target
-        } else {
-            self.position
-        };
-        let new_target = clamp_offset(base_target + delta, max_scroll);
+        let new_target = clamp_offset(self.target + delta, max_scroll);
 
         if reduce_motion {
             let moved = (new_target - self.position).abs() > MOVE_EPSILON;
@@ -637,7 +615,7 @@ mod tests {
     #[test]
     fn target_accumulates_per_notch_and_first_frame_moves() {
         let t0 = Instant::now();
-        let mut anim = ScrollAnimator::new();
+        let mut anim = ScrollAnimator::default();
 
         assert!(anim.add_wheel_delta(-60.0, 1000.0, t0, false));
         assert_eq!(anim.target(), -60.0);
@@ -666,7 +644,7 @@ mod tests {
     #[test]
     fn retarget_preserves_position_and_velocity_continuity() {
         let t0 = Instant::now();
-        let mut anim = ScrollAnimator::new();
+        let mut anim = ScrollAnimator::default();
 
         anim.add_wheel_delta(-100.0, 1000.0, t0, false);
         let t1 = t0 + Duration::from_millis(40);
@@ -714,7 +692,7 @@ mod tests {
     fn clamps_at_both_ends_without_overshoot() {
         let t0 = Instant::now();
         let max_scroll = 150.0;
-        let mut anim = ScrollAnimator::new();
+        let mut anim = ScrollAnimator::default();
 
         // Already at top: scrolling up does nothing and stays idle.
         assert!(!anim.add_wheel_delta(60.0, max_scroll, t0, false));
@@ -758,7 +736,7 @@ mod tests {
     #[test]
     fn pixel_deltas_apply_directly_and_cancel_wheel_motion() {
         let t0 = Instant::now();
-        let mut anim = ScrollAnimator::new();
+        let mut anim = ScrollAnimator::default();
 
         // Direct 1:1 from rest.
         assert!(anim.apply_pixel_delta(-37.5, 500.0, t0));
@@ -790,7 +768,7 @@ mod tests {
     #[test]
     fn reduced_motion_scrolls_immediately() {
         let t0 = Instant::now();
-        let mut anim = ScrollAnimator::new();
+        let mut anim = ScrollAnimator::default();
 
         assert!(anim.add_wheel_delta(-90.0, 500.0, t0, true));
         assert_eq!(anim.position(), -90.0);

@@ -166,7 +166,7 @@ impl State {
             return;
         };
         if let Some(frozen) = session.frozen.take() {
-            self.commit_cancelled(frozen);
+            self.result.commit_cancelled(frozen);
         }
         log_highlight(&session, self);
         if fade {
@@ -223,7 +223,7 @@ impl State {
         // shape just as the pin's windows show (suspected cause of a pin's rare 9.4 ms more).
         let click_through_now = !matches!(result, OverlayResult::Pin(..));
         if let Some(frozen) = session.frozen.take() {
-            self.commit_result(
+            self.result.commit_result(
                 result,
                 super::CaptureSource {
                     parts: session.captured_parts.take(),
@@ -259,7 +259,7 @@ impl State {
             return;
         };
         if let Some(frozen) = session.frozen.take() {
-            self.commit_result(result, frozen.into(), token);
+            self.result.commit_result(result, frozen.into(), token);
         }
         log_highlight(&session, self);
         self.hide(session);
@@ -283,7 +283,7 @@ impl State {
             return;
         };
         if let Some(frozen) = session.frozen.take() {
-            self.commit_result(result, frozen.into(), token);
+            self.result.commit_result(result, frozen.into(), token);
         }
         log_highlight(&session, self);
         self.start_exit(session, Some(until), None, false, true, None, false, true);
@@ -327,7 +327,7 @@ impl State {
             return;
         };
         if let Some(frozen) = session.frozen.take() {
-            self.commit_result(result, frozen.into(), token);
+            self.result.commit_result(result, frozen.into(), token);
         }
         log_highlight(&session, self);
         let now = Instant::now();

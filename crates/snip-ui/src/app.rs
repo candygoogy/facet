@@ -36,7 +36,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use snip_win::{ColourWatch, GraphicsAhead, InstanceGuard};
 use tracing::warn;
 
-use crate::client::{CoreClient, SettingsRead, SettingsStore};
+use crate::client::{CoreClient, CoreLink as _, SettingsRead, SettingsStore};
 use crate::first_run::FirstRunPage;
 use crate::main_window::{self, MainWindow};
 use crate::measure;
@@ -223,7 +223,6 @@ pub fn run(ask: Ask, mut ahead: ReadAhead, guard: &InstanceGuard) {
     let linger = linger_from_env();
     measure::stamp("app_start");
     let app = gpui_platform::application();
-    #[cfg(feature = "test-hooks")]
     measure::stamp("platform_ready");
     // A warm start (the tray menu opened) makes the GPU's device now, so the click that
     // follows within WARM_LINGER opens its window without making one; it is let go once a
@@ -855,10 +854,8 @@ fn open_window(
             // The background task only reads the file. It never needs
             // this thread, even if the file is still being parsed.
             Some(WindowRead::Reading(read)) => {
-                #[cfg(feature = "test-hooks")]
                 measure::stamp("settings_needed");
                 let settings = cx.foreground_executor().block_on(read);
-                #[cfg(feature = "test-hooks")]
                 measure::stamp("settings_joined");
                 settings
             }

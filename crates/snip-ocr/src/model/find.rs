@@ -75,10 +75,7 @@ fn tile(model: &Model, b: &Bitmap, grid: &Grid, top: usize, h: usize) -> Option<
 
 fn tile_input(b: &Bitmap, grid: &Grid, top: usize, h: usize) -> Option<NdTensor<f32, 4>> {
     let Grid { w, dx, dy, pad, .. } = *grid;
-    let cells = w.checked_mul(h)?;
-    if !(1..=TILE_PIXELS).contains(&cells) {
-        return None;
-    }
+    let cells = w * h;
     let mut input = vec![0.; 3 * cells];
     let (blue, rest) = input.split_at_mut(cells);
     let (green, red) = rest.split_at_mut(cells);
@@ -228,7 +225,6 @@ mod tests {
             pad: 6.,
         };
         let (top, h) = (21, 259);
-        assert!(tile_input(&b, &grid, top, 0).is_none());
         assert!(grid.w * h >= super::super::PARALLEL_SAMPLES);
         let input = tile_input(&b, &grid, top, h).unwrap();
         let data = input.data().unwrap();

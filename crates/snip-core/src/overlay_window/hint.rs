@@ -293,9 +293,9 @@ impl Window {
     }
 
     /// Starts fading the hint layer out when the overlay exits, matching `fade_marks`.
-    pub(super) fn hint_exit(&mut self, curve: &CubicCurve) -> Result<HintDone, WinError> {
+    pub(super) fn hint_exit(&mut self, curve: &CubicCurve) -> Result<(), WinError> {
         if !self.hint.shown {
-            return Ok(HintDone::default());
+            return Ok(());
         }
         let now = Instant::now();
         let current = self.hint.opacity.map_or(1.0, |o| o.at(now));
@@ -306,10 +306,7 @@ impl Window {
         };
         self.stack.fade_hint(&exit_curve, Duration::ZERO)?;
         self.hint.opacity = None;
-        Ok(HintDone {
-            changed: true,
-            shown: true,
-        })
+        Ok(())
     }
 
     /// The overlay hid: hide the hint layer and clear its painted state, keeping the virtual

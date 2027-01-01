@@ -299,7 +299,6 @@ impl GifPanel {
         GifOptions {
             quality: self.choice.quality,
             width: self.choice.width,
-            max_seconds: GIF_MAX_SECONDS,
         }
     }
 
@@ -388,11 +387,6 @@ pub fn gif_name(clip: &Path) -> String {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| crate::clip_window::SUGGESTED_NAME.to_owned());
     format!("{stem}.gif")
-}
-
-/// Where Copy writes the GIF of `clip`: [`gif_name`] in `folder`.
-pub fn copy_path(folder: &Path, clip: &Path) -> PathBuf {
-    folder.join(gif_name(clip))
 }
 
 /// Removes all but the newest `keep` GIFs in `folder` (by their last change). `written`, the

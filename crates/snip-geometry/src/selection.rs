@@ -385,11 +385,6 @@ impl Selection {
                             && anchor.y.abs_diff(current.y) >= MIN_DRAG_PX.unsigned_abs();
                         if dragged_far_enough {
                             let rect = Rect::from_points(anchor, current);
-                            debug_assert!(
-                                rect.width() >= MIN_SIZE_PX as u32
-                                    && rect.height() >= MIN_SIZE_PX as u32,
-                                "dragged selection rect must meet minimum size"
-                            );
                             self.select(Region::Rect(rect))
                         } else {
                             // A click or a tiny drag selects nothing.
@@ -977,10 +972,7 @@ impl Selection {
 
     fn select_monitor(&mut self, p: Point) -> Outcome {
         let bounds = self.layout.nearest(p).bounds;
-        match bounds.intersect(&self.layout.virtual_bounds()) {
-            Some(r) => self.select(Region::Rect(r)),
-            None => Outcome::None,
-        }
+        self.select(Region::Rect(bounds))
     }
 
     fn window_at(&self, p: Point) -> Option<usize> {
