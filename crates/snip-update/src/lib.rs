@@ -120,7 +120,6 @@ pub enum Failure {
 
 /// Last known state. Sizes are bytes and timestamps are Unix seconds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(missing_docs, reason = "field names and units given on the enum")]
 #[serde(deny_unknown_fields, tag = "type")]
 pub enum State {
     Checking,
@@ -168,10 +167,6 @@ pub struct Known {
 
 /// A failed look belongs to the running version, the two clicks to their targets.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(
-    missing_docs,
-    reason = "matches Job, with the version involved in each case"
-)]
 #[serde(deny_unknown_fields, tag = "job")]
 pub enum FailedJob {
     Daily { version: String },
