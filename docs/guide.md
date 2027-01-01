@@ -45,7 +45,7 @@ Facet copies the picture to the clipboard. It also saves a PNG or JPG in your Sc
 
 Under Settings > General > **Notifications**, choose a **Preview style**.
 
-- **Windows notification** is the default. Under **Show during Do Not Disturb**, click **Open Windows settings** to add Facet to your priority notifications. Over a full-screen browser or video, Windows puts them in the notification center without showing them. After a recording there, a short message at the top says how it went.
+- **Windows notification** is the default. Under **Show during Do Not Disturb**, click **Open Windows settings** to add Facet to your priority notifications. Windows hides them over full-screen apps, so after a recording over a full-screen browser or video, a short message at the top says how it went. To see the notifications there too, go to **System** > **Notifications** > **Turn on do not disturb automatically** in Windows Settings and turn off **When using an app in full-screen mode**. Notifications from other apps can then show there as well.
 - **Card in the corner** lets you share straight from the preview. Set **Preview time** to choose how long the card stays (1 to 30 seconds).
 
 To see only errors, turn off **Show a preview after a capture or recording** and leave **Show a preview for errors** on.
