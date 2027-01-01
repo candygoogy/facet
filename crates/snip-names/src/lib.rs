@@ -269,8 +269,30 @@ fn raw(h: &OwnedHandle) -> HANDLE {
     HANDLE(h.as_raw_handle())
 }
 
+/// The mutex for a path prepared by the caller, in Facet's namespace when available.
+pub fn path_lock_name(path: &std::path::Path, prefix: &str) -> String {
+    let session = session_lock_name(path, prefix);
+    private(session.strip_prefix(r"Local\").unwrap_or(&session)).unwrap_or(session)
+}
+
+fn session_lock_name(path: &std::path::Path, prefix: &str) -> String {
+    let normalized = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .chars()
+        .flat_map(char::to_lowercase)
+        .collect::<String>();
+    // FNV-1a stays the same across builds, so different versions take the same lock.
+    let hash = normalized
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, b| {
+            (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+    format!(r"Local\{prefix}-{hash:016x}")
+}
+
 /// The token of `process`, for queries.
-fn process_token(process: HANDLE) -> windows::core::Result<OwnedHandle> {
+pub fn process_token(process: HANDLE) -> windows::core::Result<OwnedHandle> {
     let mut token = HANDLE::default();
     // SAFETY: `process` is a live process handle with query access; `token` a live local.
     unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }?;
@@ -279,7 +301,7 @@ fn process_token(process: HANDLE) -> windows::core::Result<OwnedHandle> {
 }
 
 /// Calls `f` with an aligned buffer `GetTokenInformation` filled for `class`.
-fn with_token_info<R>(
+pub fn with_token_info<R>(
     token: HANDLE,
     class: TOKEN_INFORMATION_CLASS,
     f: impl FnOnce(*const u64) -> windows::core::Result<R>,
@@ -305,7 +327,7 @@ fn with_token_info<R>(
 }
 
 /// The user SID of `token`, copied into aligned words.
-fn token_user(token: HANDLE) -> windows::core::Result<Vec<u32>> {
+pub fn token_user(token: HANDLE) -> windows::core::Result<Vec<u32>> {
     with_token_info(token, TokenUser, |ptr| {
         // SAFETY: the buffer at `ptr` holds a TOKEN_USER whose SID points into it.
         let sid = unsafe { (*ptr.cast::<TOKEN_USER>()).User.Sid };
@@ -329,7 +351,7 @@ fn token_user(token: HANDLE) -> windows::core::Result<Vec<u32>> {
 }
 
 /// The integrity level of `token`: the last sub-authority of its label's SID.
-fn token_integrity(token: HANDLE) -> windows::core::Result<u32> {
+pub fn token_integrity(token: HANDLE) -> windows::core::Result<u32> {
     with_token_info(token, TokenIntegrityLevel, |ptr| {
         // SAFETY: the buffer at `ptr` holds a TOKEN_MANDATORY_LABEL whose SID points into
         // it; the sub-authority read is within the count the SID gives.
@@ -557,6 +579,22 @@ mod tests {
     use super::*;
     use windows::Win32::Foundation::{CloseHandle, GetLastError};
     use windows::Win32::System::Threading::CreateMutexW;
+
+    #[test]
+    fn the_name_is_the_files_whatever_its_case_or_slashes() {
+        use std::path::Path;
+        let name = |path: &Path| session_lock_name(path, "Facet-settings");
+        let a = name(Path::new(r"C:\Users\u\AppData\Roaming\Facet\settings.toml"));
+        assert_eq!(
+            a,
+            name(Path::new("c:/users/U/AppData/Roaming/Facet/settings.toml"))
+        );
+        assert_ne!(
+            a,
+            name(Path::new(r"C:\Users\v\AppData\Roaming\Facet\settings.toml"))
+        );
+        assert!(a.starts_with(r"Local\Facet-settings-") && !a[6..].contains('\\'));
+    }
 
     #[test]
     fn this_users_names_are_in_the_private_namespace_of_this_session() {

@@ -20,8 +20,8 @@ use windows::Win32::Devices::Display::{
     QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_CLASS_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, FILETIME,
-    HANDLE, HWND, LPARAM, RECT, WIN32_ERROR, WPARAM,
+    ERROR_CLASS_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, FILETIME, HANDLE, HWND,
+    LPARAM, RECT, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     COLOR_3DFACE, COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT,
@@ -29,9 +29,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, GetSysColor, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MONITORINFOEXW, MonitorFromRect, MonitorFromWindow, SYS_COLOR_INDEX,
 };
-use windows::Win32::System::Com::{
-    COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
-};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoTaskMemFree};
 use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, FreeConsole, GetStdHandle, STD_OUTPUT_HANDLE,
 };
@@ -47,10 +45,9 @@ use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, AvSetMmThreadPriority,
     BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread, GetCurrentThreadId,
     GetPriorityClass, GetProcessTimes, GetThreadPriority, IDLE_PRIORITY_CLASS,
-    NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_CREATION_FLAGS, PROCESS_NAME_WIN32,
-    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-    PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION, ProcessPowerThrottling,
-    QueryFullProcessImageNameW, SetPriorityClass, SetProcessInformation, SetThreadPriority,
+    NORMAL_PRIORITY_CLASS, PROCESS_CREATION_FLAGS, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+    ProcessPowerThrottling, SetPriorityClass, SetProcessInformation, SetThreadPriority,
     THREAD_PRIORITY, THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
@@ -87,11 +84,20 @@ pub fn class_is(hwnd: HWND, names: &[&str]) -> bool {
     let mut buf = [0u16; 32];
     // SAFETY: the stack buffer is valid for its slice length.
     let n = unsafe { GetClassNameW(hwnd, &mut buf) };
-    n > 0
-        && (n as usize) < buf.len() - 1
-        && names
-            .iter()
-            .any(|name| buf[..n as usize].iter().copied().eq(name.encode_utf16()))
+    n > 0 && (n as usize) < buf.len() - 1 && class_matches(&buf[..n as usize], names)
+}
+
+fn class_matches(class: &[u16], names: &[&str]) -> bool {
+    names
+        .iter()
+        .any(|name| class.iter().copied().eq(name.encode_utf16()))
+}
+
+const DESKTOP_CLASSES: &[&str] = &["Progman", "WorkerW"];
+
+/// The shell's desktop windows span every monitor and cannot be captured as individual windows.
+pub fn is_shell_desktop(h: HWND) -> bool {
+    class_is(h, DESKTOP_CLASSES)
 }
 
 /// Makes the process per-monitor DPI aware (version 2), so every coordinate is in physical
@@ -174,15 +180,8 @@ pub fn mouse_hover_time() -> std::time::Duration {
 /// left after it: for a thread of snip's own that reads WinRT (`UISettings`) before any
 /// other code on it has chosen an apartment. A thread already in an apartment keeps it.
 pub fn with_mta<T>(f: impl FnOnce() -> T) -> T {
-    // SAFETY: plain call; balanced by CoUninitialize below when it succeeded.
-    let joined = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-    let out = f();
-    if joined {
-        // SAFETY: matches the successful CoInitializeEx above, on this thread; `f` has
-        // returned, and what it made of COM's is gone with it.
-        unsafe { CoUninitialize() };
-    }
-    out
+    let _com = crate::Com::init(COINIT_MULTITHREADED).ok();
+    f()
 }
 
 /// When this process was created, in microseconds since 1970 (the clock
@@ -531,17 +530,13 @@ fn address_is_plain(address: &str) -> bool {
 /// on the calling thread for the call (single-threaded, as the shell wants); run it on a
 /// worker thread: Explorer may take a moment to answer.
 pub fn show_in_folder(file: &std::path::Path) -> Result<(), WinError> {
-    use windows::Win32::System::Com::{
-        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
-    };
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
     use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
     let name = HSTRING::from(file.as_os_str());
-    // SAFETY: plain call; balanced by CoUninitialize below when it succeeded.
-    let com =
-        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_ok();
+    let _com = crate::Com::init(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok();
     // SAFETY: `name` is a live NUL-terminated wide string for the call; the item list made
     // is freed once with ILFree. With no child items, the list names the one item to select.
-    let done = unsafe {
+    unsafe {
         let item = ILCreateFromPathW(&name);
         if item.is_null() {
             Err(WinError::failed("ILCreateFromPathW"))
@@ -551,12 +546,7 @@ pub fn show_in_folder(file: &std::path::Path) -> Result<(), WinError> {
             ILFree(Some(item.cast_const()));
             r
         }
-    };
-    if com {
-        // SAFETY: matches the successful CoInitializeEx above, on this thread.
-        unsafe { CoUninitialize() };
     }
-    done
 }
 
 /// Writes `text` to the console of the program that started this one (a terminal running
@@ -1052,16 +1042,9 @@ pub fn desktop_is_interactive() -> bool {
     read.is_ok() && wide_eq_ignore_ascii_case(&name, b"Default")
 }
 
-/// Compares a NUL-terminated (or slice-bounded) UTF-16 buffer against an ASCII byte string
-/// case-insensitively without heap allocation.
 fn wide_eq_ignore_ascii_case(wide: &[u16], ascii: &[u8]) -> bool {
     let end = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
-    let slice = &wide[..end];
-    slice.len() == ascii.len()
-        && slice
-            .iter()
-            .zip(ascii)
-            .all(|(&w, &a)| u8::try_from(w).is_ok_and(|b| b.eq_ignore_ascii_case(&a)))
+    crate::process::wide_eq_ignore_ascii_case(&wide[..end], ascii)
 }
 
 /// What `SHQueryUserNotificationState` reports, by the name of its `QUNS_*` value.
@@ -1402,26 +1385,6 @@ const NON_GAME_EXES: &[&str] = &[
     "photos.exe",
 ];
 
-/// True when `image_path` (UTF-16) has an executable basename matching [`NON_GAME_EXES`]
-/// (ASCII case-insensitive), with zero heap allocation.
-fn is_non_game_exe_utf16(image_path: &[u16]) -> bool {
-    let base = match image_path
-        .iter()
-        .rposition(|&u| u == u16::from(b'\\') || u == u16::from(b'/'))
-    {
-        Some(pos) => &image_path[pos + 1..],
-        None => image_path,
-    };
-    NON_GAME_EXES.iter().any(|&exe| {
-        let bytes = exe.as_bytes();
-        base.len() == bytes.len()
-            && base
-                .iter()
-                .zip(bytes)
-                .all(|(&u, &b)| u <= 0x7F && (u as u8).eq_ignore_ascii_case(&b))
-    })
-}
-
 /// True when `hwnd`'s process image is a known non-game desktop app. If the process cannot
 /// be queried (for example, a kernel anti-cheat-protected game stripping
 /// `PROCESS_QUERY_LIMITED_INFORMATION`), returns `false` so the game is still recognised.
@@ -1432,29 +1395,15 @@ fn is_known_non_game_window(hwnd: HWND) -> bool {
     if pid == 0 {
         return false;
     }
-    // SAFETY: plain query; handle is closed before returning.
-    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
-    else {
-        return false;
-    };
     let mut buf = [0u16; 512];
-    let mut len = buf.len() as u32;
-    // SAFETY: `process` is a valid handle; `buf` holds `len` UTF-16 code units.
-    let ok = unsafe {
-        QueryFullProcessImageNameW(
-            process,
-            PROCESS_NAME_WIN32,
-            windows::core::PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-    }
-    .is_ok();
-    // SAFETY: `process` came from `OpenProcess` and is not used afterwards.
-    let _ = unsafe { CloseHandle(process) };
-    if !ok {
-        return false;
-    }
-    buf.get(..len as usize).is_some_and(is_non_game_exe_utf16)
+    crate::process::image_name(pid, &mut buf).is_some_and(is_non_game_exe_utf16)
+}
+
+fn is_non_game_exe_utf16(path: &[u16]) -> bool {
+    let name = crate::process::file_name(path);
+    NON_GAME_EXES
+        .iter()
+        .any(|exe| crate::process::wide_eq_ignore_ascii_case(name, exe.as_bytes()))
 }
 
 /// Whether the pointer is hidden the way a game hides it: `GetCursorInfo`'s flags are neither
@@ -1752,36 +1701,48 @@ pub struct ForegroundReply {
     pub observed_foreground: isize,
 }
 
-/// Reply slot attached to a [`ForegroundRequest`] so the helper thread publishes
-/// [`ForegroundReply`] (including every observed HWND) before posting the completion
-/// message back to the UI window. Polling an unfinished slot is a single atomic load;
-/// dispatch consumes the reply via [`Self::take`] and reuses the slot via [`Self::try_reset`].
-#[derive(Clone, Debug, Default)]
-pub struct ForegroundReplySlot {
-    inner: Arc<(AtomicBool, Mutex<Option<ForegroundReply>>)>,
+/// Reply published before the helper posts its completion message to the UI window.
+pub type ForegroundReplySlot = ReplySlot<ForegroundReply>;
+
+/// The restore helper publishes every observed HWND before posting its completion message.
+pub type RestoreReplySlot = ReplySlot<RestoreReply>;
+
+/// Polling an unfinished slot is a single atomic load. Dispatch consumes the reply via
+/// [`Self::take`] and reuses the slot via [`Self::try_reset`].
+#[derive(Clone, Debug)]
+pub struct ReplySlot<T> {
+    inner: Arc<(AtomicBool, Mutex<Option<T>>)>,
 }
 
-impl ForegroundReplySlot {
+impl<T> Default for ReplySlot<T> {
+    fn default() -> Self {
+        Self {
+            inner: Arc::default(),
+        }
+    }
+}
+
+impl<T: Copy> ReplySlot<T> {
     /// Creates an empty reply slot.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// True once the helper worker has published its final [`ForegroundReply`] (single
+    /// True once the helper worker has published its final reply (single
     /// acquire atomic load, no lock).
     pub fn is_ready(&self) -> bool {
         self.inner.0.load(Ordering::Acquire)
     }
 
     /// Publishes `reply` with release semantics before notifying the UI thread.
-    pub fn store(&self, reply: ForegroundReply) {
+    pub fn store(&self, reply: T) {
         *crate::lock(&self.inner.1) = Some(reply);
         self.inner.0.store(true, Ordering::Release);
     }
 
-    /// Borrows the published [`ForegroundReply`] under the lock without cloning, or returns
+    /// Borrows the published reply under the lock without cloning, or returns
     /// `None` if nothing has been published yet.
-    pub fn inspect<R>(&self, f: impl FnOnce(&ForegroundReply) -> R) -> Option<R> {
+    pub fn inspect<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
         if !self.inner.0.load(Ordering::Acquire) {
             return None;
         }
@@ -1789,9 +1750,9 @@ impl ForegroundReplySlot {
         guard.as_ref().map(f)
     }
 
-    /// Consumes and returns the published [`ForegroundReply`] on dispatch, clearing the slot
+    /// Consumes and returns the published reply on dispatch, clearing the slot
     /// so it can be recycled by a subsequent helper request.
-    pub fn take(&self) -> Option<ForegroundReply> {
+    pub fn take(&self) -> Option<T> {
         if !self.inner.0.load(Ordering::Acquire) {
             return None;
         }
@@ -1800,9 +1761,9 @@ impl ForegroundReplySlot {
         reply
     }
 
-    /// Reads the published [`ForegroundReply`] without consuming it, or `None` if nothing has
+    /// Reads the published reply without consuming it, or `None` if nothing has
     /// been stored yet.
-    pub fn load(&self) -> Option<ForegroundReply> {
+    pub fn load(&self) -> Option<T> {
         if !self.inner.0.load(Ordering::Acquire) {
             return None;
         }
@@ -1819,12 +1780,6 @@ impl ForegroundReplySlot {
         } else {
             false
         }
-    }
-
-    /// True when `self` and `other` share the same underlying slot allocation.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn ptr_eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     /// Underlying allocation address for test-only reuse assertions without retaining a clone.
@@ -1844,85 +1799,6 @@ pub struct RestoreReply {
     /// Every foreground HWND observed by the restore worker during this job (inline, zero
     /// heap allocations).
     pub observed: ObservedHwnds,
-}
-
-/// Reply slot attached to a [`RestoreForegroundRequest`] so the restore helper publishes
-/// [`RestoreReply`] before posting its completion message. Polling an unfinished slot is
-/// a single atomic load; dispatch consumes via [`Self::take`] and reuses via [`Self::try_reset`].
-#[derive(Clone, Debug, Default)]
-pub struct RestoreReplySlot {
-    inner: Arc<(AtomicBool, Mutex<Option<RestoreReply>>)>,
-}
-
-impl RestoreReplySlot {
-    /// Creates an empty restore reply slot.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// True once the restore worker has published its final [`RestoreReply`].
-    pub fn is_ready(&self) -> bool {
-        self.inner.0.load(Ordering::Acquire)
-    }
-
-    /// Publishes `reply` with release semantics before notifying the UI thread.
-    pub fn store(&self, reply: RestoreReply) {
-        *crate::lock(&self.inner.1) = Some(reply);
-        self.inner.0.store(true, Ordering::Release);
-    }
-
-    /// Borrows the published [`RestoreReply`] under the lock without cloning, or returns
-    /// `None` if nothing has been published yet.
-    pub fn inspect<R>(&self, f: impl FnOnce(&RestoreReply) -> R) -> Option<R> {
-        if !self.inner.0.load(Ordering::Acquire) {
-            return None;
-        }
-        let guard = crate::lock(&self.inner.1);
-        guard.as_ref().map(f)
-    }
-
-    /// Consumes and returns the published [`RestoreReply`] on dispatch.
-    pub fn take(&self) -> Option<RestoreReply> {
-        if !self.inner.0.load(Ordering::Acquire) {
-            return None;
-        }
-        let reply = crate::lock(&self.inner.1).take();
-        self.inner.0.store(false, Ordering::Release);
-        reply
-    }
-
-    /// Reads the published [`RestoreReply`] without consuming it, or `None` if nothing has
-    /// been stored yet.
-    pub fn load(&self) -> Option<RestoreReply> {
-        if !self.inner.0.load(Ordering::Acquire) {
-            return None;
-        }
-        *crate::lock(&self.inner.1)
-    }
-
-    /// Resets this slot in place when no restore worker still holds a clone (`Arc::get_mut`),
-    /// avoiding a heap allocation on the next restore request. Returns `true` if reused.
-    pub fn try_reset(&mut self) -> bool {
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            *inner.0.get_mut() = false;
-            *inner.1.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// True when `self` and `other` share the same underlying slot allocation.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn ptr_eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner)
-    }
-
-    /// Underlying allocation address for test-only reuse assertions without retaining a clone.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn ptr_addr(&self) -> usize {
-        Arc::as_ptr(&self.inner) as usize
-    }
 }
 
 /// Arguments for a foreground switch executed off the UI thread
@@ -3079,6 +2955,19 @@ pub(crate) fn run_message_loop() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn desktop_classes() {
+        let desktop = |name: &str| {
+            super::class_matches(
+                &name.encode_utf16().collect::<Vec<_>>(),
+                super::DESKTOP_CLASSES,
+            )
+        };
+        assert!(desktop("Progman"));
+        assert!(desktop("WorkerW"));
+        assert!(!desktop("Shell_TrayWnd"));
+        assert!(!desktop("Notepad"));
+    }
 
     #[test]
     fn a_monitor_without_an_area_does_not_cost_the_others() {

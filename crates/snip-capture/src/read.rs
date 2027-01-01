@@ -176,18 +176,11 @@ impl Readback {
     }
 
     fn step(&mut self, wait: bool) -> Result<Option<Picture>, CaptureError> {
-        if let Some(mut copy) = self.copy.take() {
-            let got = if wait {
-                copy.wait().flatten()
-            } else {
-                match copy.try_take() {
-                    Taken::Running => {
-                        self.copy = Some(copy);
-                        return Ok(None);
-                    }
-                    Taken::Done(picture) => picture,
-                    Taken::Lost => None,
-                }
+        if let Some(result) = CopyJob::take_from(&mut self.copy, wait) {
+            let got = match result {
+                Taken::Running => return Ok(None),
+                Taken::Done(data) => data,
+                Taken::Lost => None,
             };
             // The copy thread is done with them.
             self.mapped.clear();
@@ -626,18 +619,11 @@ impl LumaReadback {
 
     fn step(&mut self, wait: bool) -> Result<Option<LumaGrid>, CaptureError> {
         let size = self.bounds.size();
-        if let Some(mut copy) = self.copy.take() {
-            let got = if wait {
-                copy.wait().flatten()
-            } else {
-                match copy.try_take() {
-                    Taken::Running => {
-                        self.copy = Some(copy);
-                        return Ok(None);
-                    }
-                    Taken::Done(luma) => luma,
-                    Taken::Lost => None,
-                }
+        if let Some(result) = CopyJob::take_from(&mut self.copy, wait) {
+            let got = match result {
+                Taken::Running => return Ok(None),
+                Taken::Done(data) => data,
+                Taken::Lost => None,
             };
             // The copy thread is done with them.
             self.mapped.clear();

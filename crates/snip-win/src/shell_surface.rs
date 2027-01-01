@@ -3,14 +3,10 @@
 //! it opened over. They live in a z-band above every desktop window, so the overlay's
 //! frozen picture of them can only be selected once they are gone.
 
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::Win32::Foundation::{HANDLE, HWND};
-use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RWIN,
 };
@@ -18,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowThreadProcessId, SPI_GETCLIENTAREAANIMATION,
     SPI_SETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
-use windows::core::{BOOL, PWSTR};
+use windows::core::BOOL;
 
 /// A shell surface, by the program that draws it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,23 +41,10 @@ impl ShellSurface {
     /// Matches a UTF-16 full path or file name against the known ASCII shell executables
     /// without allocating a `String`.
     fn from_path_utf16(path: &[u16]) -> Option<ShellSurface> {
-        let file = match path
-            .iter()
-            .rposition(|&u| u == u16::from(b'\\') || u == u16::from(b'/'))
-        {
-            Some(pos) => &path[pos + 1..],
-            None => path,
-        };
+        let file = crate::process::file_name(path);
         Self::SURFACES
             .iter()
-            .find(|(name, _)| {
-                let bytes = name.as_bytes();
-                file.len() == bytes.len()
-                    && file
-                        .iter()
-                        .zip(bytes)
-                        .all(|(&u, &b)| u <= 0x7F && (u as u8).eq_ignore_ascii_case(&b))
-            })
+            .find(|(name, _)| crate::process::wide_eq_ignore_ascii_case(file, name.as_bytes()))
             .map(|(_, s)| *s)
     }
 
@@ -117,25 +100,8 @@ pub fn shell_surface_of(hwnd: isize) -> Option<ShellSurface> {
 }
 
 fn query_shell_surface_pid(pid: u32) -> Option<ShellSurface> {
-    // SAFETY: plain call; the handle is owned below. Query access only, which any process
-    // of this user's session (packaged ones included) grants.
-    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    // SAFETY: a handle just returned, owned by nothing else.
-    let process = unsafe { OwnedHandle::from_raw_handle(h.0) };
     let mut buf = [0u16; 1024];
-    let mut len = u32::try_from(buf.len()).ok()?;
-    // SAFETY: `process` has query access; the buffer holds `len` units, which the call is
-    // told, and it writes the length back.
-    unsafe {
-        QueryFullProcessImageNameW(
-            HANDLE(process.as_raw_handle()),
-            PROCESS_NAME_WIN32,
-            PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-    }
-    .ok()?;
-    ShellSurface::from_path_utf16(buf.get(..len as usize)?)
+    ShellSurface::from_path_utf16(crate::process::image_name(pid, &mut buf)?)
 }
 
 /// Whether Win, Ctrl or Alt is down now (Windows' own key state): an Esc sent then would be

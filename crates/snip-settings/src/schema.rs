@@ -75,16 +75,6 @@ pub enum Online {
     On,
 }
 
-impl Online {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Online::Ask => "ask",
-            Online::Off => "off",
-            Online::On => "on",
-        }
-    }
-}
-
 impl<'de> Deserialize<'de> for Online {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         Ok(match toml::Value::deserialize(d)?.as_str() {
@@ -432,15 +422,6 @@ pub enum Notification {
     Card,
 }
 
-impl Notification {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Notification::Windows => "windows",
-            Notification::Card => "card",
-        }
-    }
-}
-
 /// What follows a recording the user stopped, written `review` or `notify`. A recording
 /// that stopped by itself always ends with its message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -451,15 +432,6 @@ pub enum AfterStop {
     Review,
     /// The notice "Screen recording saved", as `[screenshots] notification` says.
     Notify,
-}
-
-impl AfterStop {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            AfterStop::Review => "review",
-            AfterStop::Notify => "notify",
-        }
-    }
 }
 
 /// On-screen status indicator during a full-screen game recording, written `indicator`,
@@ -476,16 +448,6 @@ pub enum GameHudMode {
     Off,
 }
 
-impl GameHudMode {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            GameHudMode::Indicator => "indicator",
-            GameHudMode::Toast => "toast",
-            GameHudMode::Off => "off",
-        }
-    }
-}
-
 /// The colour format "Copy on click" copies in, written `last`, `hex` or `rgb`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -497,16 +459,6 @@ pub enum PickerCopyFormat {
     Hex,
     /// Always RGB, `rgb(r, g, b)`.
     Rgb,
-}
-
-impl PickerCopyFormat {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            PickerCopyFormat::Last => "last",
-            PickerCopyFormat::Hex => "hex",
-            PickerCopyFormat::Rgb => "rgb",
-        }
-    }
 }
 
 /// What Rectangle mode offers under the pointer, written `parts`, `windows` or `off`.
@@ -522,16 +474,6 @@ pub enum RectangleZones {
     Windows,
     /// No zones: Rectangle mode only draws.
     Off,
-}
-
-impl RectangleZones {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            RectangleZones::Parts => "parts",
-            RectangleZones::Windows => "windows",
-            RectangleZones::Off => "off",
-        }
-    }
 }
 
 impl From<String> for RectangleZones {
@@ -557,15 +499,6 @@ pub enum ZonesLight {
     Always,
 }
 
-impl ZonesLight {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            ZonesLight::Settled => "settled",
-            ZonesLight::Always => "always",
-        }
-    }
-}
-
 impl From<String> for ZonesLight {
     fn from(value: String) -> Self {
         match value.as_str() {
@@ -589,16 +522,6 @@ pub enum MagnifierMode {
     Ctrl,
     /// By itself, when the pointer slows down during a drag.
     Auto,
-}
-
-impl MagnifierMode {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            MagnifierMode::Off => "off",
-            MagnifierMode::Ctrl => "ctrl",
-            MagnifierMode::Auto => "auto",
-        }
-    }
 }
 
 impl<'de> Deserialize<'de> for MagnifierMode {
@@ -691,17 +614,24 @@ impl StartTool {
             StartTool::Blur => Some(ToolName::Blur),
         }
     }
+}
 
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            StartTool::Last => "last",
-            StartTool::Select => "select",
-            StartTool::Pen => "pen",
-            StartTool::Highlighter => "highlighter",
-            StartTool::Shapes => "shapes",
-            StartTool::Blur => "blur",
+fn locate_key(text: &str, section: &str, key: &str) -> (Option<usize>, Option<usize>) {
+    let mut last = None;
+    for (i, line) in text.lines().enumerate() {
+        if last.is_none() {
+            if is_header(line, section) {
+                last = Some(i);
+            }
+        } else if line.trim_start().starts_with('[') {
+            break;
+        } else if is_key(line, key) {
+            return (Some(i), last);
+        } else if !line.trim().is_empty() {
+            last = Some(i);
         }
     }
+    (None, last)
 }
 
 /// `text` (a settings file) with `key = value` in `[section]`: the key's line rewritten
@@ -711,27 +641,7 @@ impl StartTool {
 /// (`true`, `"hex"`).
 pub fn set_value(text: &str, section: &str, key: &str, value: &str) -> String {
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut in_section = false;
-    let mut found_section = false;
-    let mut replace_at = None;
-    let mut insert_after = 0usize;
-    let mut last_non_empty = false;
-    for (i, l) in text.lines().enumerate() {
-        last_non_empty = !l.trim().is_empty();
-        if in_section {
-            if l.trim_start().starts_with('[') {
-                in_section = false;
-            } else if replace_at.is_none() && is_key(l, key) {
-                replace_at = Some(i);
-            } else if last_non_empty {
-                insert_after = i;
-            }
-        } else if !found_section && is_header(l, section) {
-            found_section = true;
-            in_section = true;
-            insert_after = i;
-        }
-    }
+    let (replace_at, insert_after) = locate_key(text, section, key);
     let mut out = String::with_capacity(text.len() + section.len() + key.len() + value.len() + 16);
     let write_kv = |out: &mut String| {
         out.push_str(key);
@@ -749,14 +659,18 @@ pub fn set_value(text: &str, section: &str, key: &str, value: &str) -> String {
         } else {
             out.push_str(l);
             out.push_str(newline);
-            if found_section && replace_at.is_none() && i == insert_after {
+            if replace_at.is_none() && insert_after == Some(i) {
                 write_kv(&mut out);
                 out.push_str(newline);
             }
         }
     }
-    if !found_section {
-        if last_non_empty {
+    if insert_after.is_none() {
+        if text
+            .lines()
+            .next_back()
+            .is_some_and(|line| !line.trim().is_empty())
+        {
             out.push_str(newline);
         }
         out.push('[');
@@ -773,24 +687,7 @@ pub fn set_value(text: &str, section: &str, key: &str, value: &str) -> String {
 /// none. Every other line, comment and blank stays as it was and the line endings are kept;
 /// text without the key comes back unchanged.
 pub fn remove_value(text: &str, section: &str, key: &str) -> String {
-    let mut in_section = false;
-    let mut found_section = false;
-    let mut remove_at = None;
-    for (i, l) in text.lines().enumerate() {
-        if in_section {
-            if l.trim_start().starts_with('[') {
-                break;
-            }
-            if is_key(l, key) {
-                remove_at = Some(i);
-                break;
-            }
-        } else if !found_section && is_header(l, section) {
-            found_section = true;
-            in_section = true;
-        }
-    }
-    let Some(remove_at) = remove_at else {
+    let (Some(remove_at), _) = locate_key(text, section, key) else {
         return text.to_owned();
     };
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
@@ -903,15 +800,6 @@ pub enum ImageFormat {
     Png,
     /// JPEG.
     Jpg,
-}
-
-impl ImageFormat {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            ImageFormat::Png => "png",
-            ImageFormat::Jpg => "jpg",
-        }
-    }
 }
 
 /// Why the settings text could not be used.
@@ -1303,6 +1191,10 @@ mod tests {
         assert!(!s.screenshots.pointer && s.recording.pointer);
         assert!(!s.screenshots.unified_overlay);
         assert!(!s.screenshots.magnetic_edges);
+        assert_eq!(s.screenshots.rectangle_zones, RectangleZones::Parts);
+        assert_eq!(s.screenshots.zones_light, ZonesLight::Settled);
+        assert_eq!(s.screenshots.selection_magnifier, MagnifierMode::Ctrl);
+        assert_eq!(s.screenshots.magnifier_hint_shown, 0);
         assert_eq!(s.shortcuts.screenshot.to_string(), "Win+Shift+S");
         assert_eq!(s.shortcuts.record.to_string(), "Win+Shift+R");
         assert!(s.shortcuts.take_print_screen);
@@ -1481,45 +1373,22 @@ mod tests {
     }
 
     #[test]
-    fn rectangle_zones_defaults_to_parts_round_trips_and_reads_unknown_words_as_default() {
-        assert_eq!(
-            Settings::default().screenshots.rectangle_zones,
-            RectangleZones::Parts
-        );
-        for zones in [
-            RectangleZones::Parts,
-            RectangleZones::Windows,
-            RectangleZones::Off,
+    fn zone_settings_round_trip_and_unknown_words_use_the_defaults() {
+        for (key, wire) in [
+            ("rectangle_zones", "parts"),
+            ("rectangle_zones", "windows"),
+            ("rectangle_zones", "off"),
+            ("zones_light", "settled"),
+            ("zones_light", "always"),
         ] {
-            let mut s = Settings::default();
-            s.screenshots.rectangle_zones = zones;
+            let assignment = format!("{key} = \"{wire}\"");
+            let s = parse(&format!("[screenshots]\n{assignment}\n")).unwrap();
             let text = to_toml(&s);
-            assert!(
-                text.contains(&format!("rectangle_zones = \"{}\"", zones.as_str())),
-                "{text}"
-            );
+            assert!(text.contains(&assignment), "{text}");
             assert_eq!(parse(&text), Ok(s));
         }
         let unknown = parse("[screenshots]\nrectangle_zones = \"elements\"\n").unwrap();
         assert_eq!(unknown.screenshots.rectangle_zones, RectangleZones::Parts);
-    }
-
-    #[test]
-    fn zones_light_defaults_to_settled_round_trips_and_reads_unknown_words_as_default() {
-        assert_eq!(
-            Settings::default().screenshots.zones_light,
-            ZonesLight::Settled
-        );
-        for light in [ZonesLight::Settled, ZonesLight::Always] {
-            let mut s = Settings::default();
-            s.screenshots.zones_light = light;
-            let text = to_toml(&s);
-            assert!(
-                text.contains(&format!("zones_light = \"{}\"", light.as_str())),
-                "{text}"
-            );
-            assert_eq!(parse(&text), Ok(s));
-        }
         let unknown = parse("[screenshots]\nzones_light = \"dwell\"\n").unwrap();
         assert_eq!(unknown.screenshots.zones_light, ZonesLight::Settled);
     }
@@ -1733,22 +1602,6 @@ mod first_run_tests {
 #[cfg(test)]
 mod picker_tests {
     use super::*;
-
-    #[test]
-    fn selection_magnifier_writes_its_name_and_preserves_the_hint_counter() {
-        // Ctrl by default.
-        let d = Settings::default().screenshots;
-        assert_eq!(d.selection_magnifier, MagnifierMode::Ctrl);
-        // Written as its name, never as a bool.
-        let mut s = Settings::default();
-        s.screenshots.selection_magnifier = MagnifierMode::Auto;
-        s.screenshots.magnifier_hint_shown = 2;
-        let text = to_toml(&s);
-        assert!(text.contains("selection_magnifier = \"auto\""), "{text}");
-        // The hint counter: 0 by default, read back as written.
-        assert_eq!(d.magnifier_hint_shown, 0);
-        assert_eq!(parse(&text), Ok(s));
-    }
 
     #[test]
     fn set_value_rewrites_adds_or_appends_and_keeps_the_rest() {

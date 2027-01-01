@@ -44,6 +44,7 @@ pub use player::{Player, PlayerSnapshot};
 pub use recorder::{Armed, MIN_FREE_BYTES, Recorder, RecorderHooks, Summary, THUMBNAIL_MAX};
 pub use remux::{
     Destination, move_new, remux_by_copy, remux_to_plain, remux_unless, reserve_temporary,
+    temporary_path,
 };
 pub use source::{Source, SourceEvent, expected_video_size};
 pub use timeline::*;

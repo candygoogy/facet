@@ -16,10 +16,7 @@
 //! editor opens) is left as it is, with no call added. Nothing is watched or done later.
 
 use snip_geometry::Rect;
-use windows::Win32::Foundation::{CloseHandle, HWND};
-use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
     GW_HWNDPREV, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW,
     GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindowVisible, SWP_NOMOVE, SWP_NOSIZE,
@@ -167,33 +164,12 @@ fn exe_name(hwnd: isize) -> String {
     if pid == 0 {
         return String::new();
     }
-    // SAFETY: plain query; the handle is closed before returning.
-    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
-    else {
-        return String::new();
-    };
     let mut buf = [0u16; 512];
-    let mut len = buf.len() as u32;
-    // SAFETY: `process` is a valid handle; `buf` holds `len` UTF-16 code units.
-    let ok = unsafe {
-        QueryFullProcessImageNameW(
-            process,
-            PROCESS_NAME_WIN32,
-            windows::core::PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-    }
-    .is_ok();
-    // SAFETY: `process` came from `OpenProcess` and is not used afterwards.
-    let _ = unsafe { CloseHandle(process) };
-    if !ok {
-        return String::new();
-    }
-    let path = String::from_utf16_lossy(buf.get(..len as usize).unwrap_or_default());
-    path.rsplit(['\\', '/'])
-        .next()
-        .unwrap_or_default()
-        .to_owned()
+    String::from_utf16_lossy(
+        crate::process::image_name(pid, &mut buf)
+            .map(crate::process::file_name)
+            .unwrap_or_default(),
+    )
 }
 
 #[cfg(test)]

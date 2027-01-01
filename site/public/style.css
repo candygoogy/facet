@@ -749,15 +749,15 @@ footer .brand {margin-right:1.3vw;font-size:22px}
 .inspect[aria-expanded=true] svg {rotate:45deg}
 .inspect[aria-expanded=true] {color:var(--blue)}
 .merchant {
-  user-select:none;-webkit-user-select:none;display:flex;align-items:center;gap:1.6cqi;padding:0 3.6cqi;height:8.6cqi;border-bottom:1px solid #e4e0d6;
+  user-select:none;-webkit-user-select:none;display:flex;align-items:center;gap:1.6cqi;grid-area:1/1;padding:0 4.7cqi;min-height:9cqi;border-bottom:1px solid #e4e0d6;
   background:#f3f0e8;color:#171a1f;font-weight:740;font-size:3.4cqi;letter-spacing:-.03em;line-height:1
 }
 .merchant svg {width:1.12em;height:1.12em;color:#1f7a54}
 .merchant span {margin-left:auto;font-size:2.35cqi;font-weight:630;letter-spacing:0;color:#545b66}
 .caption {
-  position:absolute;z-index:1;bottom:0;left:0;right:0;display:flex;align-items:center;gap:1em;
-  padding:clamp(12px,1.35vw,22px) 5%;background:#12243a;color:white;
-  font-size:clamp(1rem,1.25vw,1.3125rem);line-height:1.45;font-weight:560;letter-spacing:-.01em;
+  position:relative;grid-area:1/1;z-index:1;display:flex;align-items:center;gap:1em;
+  padding:.38em 4.7%;background:#12243a;color:white;
+  font-size:clamp(.875rem,1.08vw,1.125rem);line-height:1.35;font-weight:560;letter-spacing:-.01em;
   opacity:1;visibility:visible;transition:opacity .16s,visibility 0s
 }
 .caption[inert] {opacity:0;visibility:hidden;transition-delay:0s,.16s;pointer-events:none}
@@ -765,26 +765,21 @@ footer .brand {margin-right:1.3vw;font-size:22px}
 .caption div span {grid-area:1/1;text-wrap:pretty;transition:opacity .15s,visibility 0s}
 .caption div span[aria-hidden=true] {opacity:0;visibility:hidden;transition-delay:0s,.15s}
 .caption button {
-  display:flex;gap:.7em;align-items:center;justify-content:center;min-height:44px;
+  display:flex;gap:.45em;align-items:center;justify-content:center;min-height:44px;
   font-variant-numeric:tabular-nums;font-weight:660;font-size:clamp(.875rem,1.05vw,1.125rem)
 }
-.caption button svg {rotate:-90deg;width:2.5em;height:2.5em;background:#ffffff20;border-radius:50%;padding:.55em}
+.caption button svg {rotate:-90deg;width:2em;height:2em;background:#ffffff20;border-radius:50%;padding:.35em}
 .example[data-step="2"] .caption button svg {rotate:90deg}
 .caption button:hover svg {background:#ffffff40}
-.caption button:focus-visible {outline-color:white}
+.caption button:focus-visible {outline-color:white;outline-offset:0}
 
 #text .comparison {margin-top:1.4em;font-size:clamp(.875rem,1vw,1.0625rem);max-width:29em}
 .comparison a {color:var(--ink);white-space:nowrap;font-weight:640;text-decoration:underline;text-underline-offset:.2em;text-decoration-color:var(--sub)}
 .sample {container-type:inline-size}
-#reading {position:relative;grid-area:1/1;font-size:clamp(.875rem,1.08vw,1.125rem);padding:.38em 4.7%;line-height:1.35}
-#reading button {flex-direction:row;gap:.45em}
-#reading button svg {width:2em;height:2em;padding:.35em}
-#reading button:focus-visible {outline-offset:0}
 .slip {
   display:grid;grid-template-columns:100%;position:relative;overflow:hidden;border-radius:6px;box-shadow:0 14px 34px -16px #10182738,0 2px 6px #10182712;
   background:white;border:1px solid #1723371c
 }
-.slip .merchant {grid-area:1/1;min-height:9cqi;height:auto;padding-inline:4.7cqi}
 .merchant i {
   height:3.8cqi;width:9cqi;margin-left:1.5cqi;opacity:.5;
   background:repeating-linear-gradient(90deg,currentColor 0 .8cqi,transparent .8cqi 1.3cqi,currentColor 1.3cqi 1.7cqi,transparent 1.7cqi 2.2cqi)
@@ -820,14 +815,13 @@ footer .brand {margin-right:1.3vw;font-size:22px}
 }
 @media (width <= 600px) {
   .transcript {font-size:clamp(.8125rem,4cqi,1rem);gap:.45em}
-  .caption {padding:3% 4%;font-size:.875rem;gap:.6em}
-  .caption button {gap:.12em;flex-direction:column-reverse;font-size:.8125rem;min-width:44px}
-  .caption button svg {width:2em;height:2em;padding:.35em}
-  .slip .merchant span {font-size:3cqi}
-  .slip .merchant {font-size:4.3cqi}
+  .caption {gap:.6em}
+  .caption button {font-size:.8125rem;min-width:44px}
+  .merchant span {font-size:3cqi}
+  .merchant {font-size:4.3cqi}
 }
 @container (width < 341px) {
-  #reading button {flex-direction:column-reverse;gap:0}
+  .caption button {flex-direction:column-reverse;gap:0}
   .transcript > svg {display:none}
   .transcript {grid-template-columns:0 minmax(0,1fr) auto;column-gap:.25em}
 }

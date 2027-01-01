@@ -284,6 +284,12 @@ fn enum_wire_names_stay_stable() {
         ))
         .unwrap();
         assert_eq!(s.screenshots.selection_magnifier, want);
+        let text = to_toml(&s);
+        assert!(
+            text.contains(&format!("selection_magnifier = \"{wire}\"")),
+            "{text}"
+        );
+        assert_eq!(parse(&text), Ok(s));
     }
 
     for (wire, want) in [

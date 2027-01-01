@@ -209,30 +209,7 @@ thread_local! {
 /// `on_crash`; the program may be broken, so `on_crash` should do as little as it can.
 /// Panic hooks set before this call still run first.
 pub fn install_crash_handlers(on_crash: impl Fn(&str) + Send + Sync + 'static) {
-    if ON_CRASH.set(Box::new(on_crash)).is_err() {
-        return;
-    }
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let caught = panic_is_caught();
-        if !caught {
-            // Before the earlier hooks, which may take a while symbolising a backtrace: on
-            // the keyboard hook's own thread every key would wait for them.
-            remove_keyboard_hooks();
-        }
-        previous(info);
-        if caught {
-            return;
-        }
-        let mut buf = [0u8; REASON_BYTES];
-        let mut out = Cursor::new(&mut buf[..]);
-        let _ = write!(out, "panic");
-        write_stack(&mut out);
-        crash(written(&out), PANIC_EXIT_CODE);
-    }));
-    // SAFETY: `exception_filter` has the signature of a top-level exception filter and lives
-    // as long as the program. The previous filter is replaced on purpose.
-    let _ = unsafe { SetUnhandledExceptionFilter(Some(exception_filter)) };
+    install(on_crash, true);
 }
 
 /// Like [`install_crash_handlers`], for a program that is not restarted (facet-ui): calls
@@ -241,23 +218,45 @@ pub fn install_crash_handlers(on_crash: impl Fn(&str) + Send + Sync + 'static) {
 /// panic that nothing catches ends its thread (the process from the main thread), and
 /// Windows handles an exception as it does any program's: its error report and memory dump.
 pub fn install_crash_records(on_crash: impl Fn(&str) + Send + Sync + 'static) {
+    install(on_crash, false);
+}
+
+fn install(on_crash: impl Fn(&str) + Send + Sync + 'static, restarts: bool) {
     if ON_CRASH.set(Box::new(on_crash)).is_err() {
         return;
     }
-    LEAVE_TO_WINDOWS.store(true, Ordering::Release);
+    if !restarts {
+        LEAVE_TO_WINDOWS.store(true, Ordering::Release);
+    }
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        previous(info);
-        if panic_is_caught() {
-            return;
+        if restarts {
+            let caught = panic_is_caught();
+            if !caught {
+                // Remove the hooks before a slow backtrace can hold up every key.
+                remove_keyboard_hooks();
+            }
+            previous(info);
+            if caught {
+                return;
+            }
+        } else {
+            previous(info);
+            if panic_is_caught() {
+                return;
+            }
         }
         let mut buf = [0u8; REASON_BYTES];
         let mut out = Cursor::new(&mut buf[..]);
         let _ = write!(out, "panic");
         write_stack(&mut out);
+        if restarts {
+            crash(written(&out), PANIC_EXIT_CODE);
+        }
         record_once(written(&out));
     }));
-    // SAFETY: as in `install_crash_handlers`.
+    // SAFETY: `exception_filter` has the signature of a top-level exception filter and lives
+    // as long as the program. The previous filter is replaced on purpose.
     let _ = unsafe { SetUnhandledExceptionFilter(Some(exception_filter)) };
 }
 

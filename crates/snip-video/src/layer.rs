@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use snip_geometry::{Rect, Size};
 use snip_render::window::transient;
-use snip_render::{Painter, Renderer, Target};
+use snip_render::{Backdrop, Painter, Presence, Renderer, Target, Tooltip, paint_tooltip_with};
 use snip_win::{WinError, on_top};
 use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
@@ -163,47 +163,27 @@ impl Layer {
 
     /// Paints it anew: cleared, then `f` in window coordinates (0, 0 at its top-left).
     pub fn paint(&mut self, f: impl FnOnce(&mut Painter<'_>)) -> Result<(), WinError> {
-        let Some(target) = self.target.as_mut() else {
-            return Ok(());
-        };
-        let _ = target.frame_ready();
-        self.deferred = 0;
-        #[cfg(test)]
-        {
-            self.paints += 1;
-        }
-        let painted = target.begin().and_then(|mut p| {
-            p.clear([0, 0, 0, 0]);
-            f(&mut p);
-            p.finish()
-        });
-        #[cfg(test)]
-        let presented = painted.and_then(|()| {
-            if self.present_immediate {
-                target.present_immediate()
-            } else {
-                target.present()
-            }
-        });
-        #[cfg(not(test))]
-        let presented = painted.and_then(|()| target.present());
-        if presented.is_err() {
-            // Useless from now on: the owner makes a new one.
-            self.target = None;
-        }
-        presented
+        self.paint_frame(false, f).map(|_| ())
     }
 
     /// Paints and presents only if the visible swap chain's waitable object is ready (or
     /// after [`MAX_FRAME_DEFERS`] consecutive defers), avoiding blocking `Present(1, 0)`
     /// stalls on multi-window vblank ticks. Returns `Ok(false)` when deferred to next tick.
     pub fn paint_if_ready(&mut self, f: impl FnOnce(&mut Painter<'_>)) -> Result<bool, WinError> {
+        self.paint_frame(true, f)
+    }
+
+    fn paint_frame(
+        &mut self,
+        defer: bool,
+        f: impl FnOnce(&mut Painter<'_>),
+    ) -> Result<bool, WinError> {
         let Some(target) = self.target.as_mut() else {
             return Ok(true);
         };
         let ready = target.frame_ready();
         // SAFETY: plain query on our own window handle.
-        let visible = self.shown && unsafe { IsWindowVisible(self.hwnd) }.as_bool();
+        let visible = defer && self.shown && unsafe { IsWindowVisible(self.hwnd) }.as_bool();
         if visible && !ready && self.deferred < MAX_FRAME_DEFERS {
             self.deferred += 1;
             return Ok(false);
@@ -291,6 +271,38 @@ impl Layer {
     }
 }
 
+pub(crate) fn tooltip_layer(
+    renderer: &Renderer,
+    previous: Option<Layer>,
+    tip: &Tooltip,
+    dark: bool,
+    scale: u32,
+    backdrop: &Backdrop,
+) -> Result<(Tooltip, Layer), WinError> {
+    const TIP_REACH_DIP: f32 = 16.0;
+    let reach = snip_geometry::dip_to_px(TIP_REACH_DIP, scale);
+    let window = Rect {
+        left: tip.rect.left - reach,
+        top: tip.rect.top - reach,
+        right: tip.rect.right + reach,
+        bottom: tip.rect.bottom + reach,
+    };
+    let mut layer = match previous {
+        Some(mut l) if l.usable_with(renderer) => {
+            l.place(window)?;
+            l
+        }
+        _ => Layer::new(renderer, w!("Facet tooltip"), window)?,
+    };
+    let local = Tooltip {
+        text: tip.text.clone(),
+        rect: tip.rect.translate(-window.left, -window.top),
+        crumb: tip.crumb,
+    };
+    layer.paint(|p| paint_tooltip_with(p, &local, dark, scale, 1.0, backdrop))?;
+    Ok((local, layer))
+}
+
 impl Drop for Layer {
     fn drop(&mut self) {
         on_top::hidden(self.hwnd);
@@ -349,8 +361,7 @@ fn create(name: PCWSTR, rect: Rect) -> Result<HWND, WinError> {
     // A layered window shows nothing until its opacity is set.
     transient::set_opacity(hwnd, 0.0);
     // Never in a capture, above all never in the recording itself (unless the demo switch
-    // keeps it capturable, `snip_win::demo_show_chrome`). Best effort: before Windows 10
-    // 2004 the call fails (Facet needs Windows 11).
+    // keeps it capturable, `snip_win::demo_show_chrome`).
     let _ = snip_win::leave_out_of_captures(hwnd);
     Ok(hwnd)
 }
@@ -367,113 +378,6 @@ unsafe extern "system" fn layer_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
-/// A fade of a whole layer: in and out evenly over [`FADE_MS`] (the
-/// border fades in with the "3" and out after Stop over 167 ms; the way out is even as
-/// every fade out); at once with "Animation effects" off.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Fade {
-    shown: bool,
-    /// When it last turned, and its opacity then.
-    since: Option<(std::time::Instant, f32)>,
-    animate: bool,
-}
-
-/// How long a layer's fade takes, in milliseconds: the renderer's [`snip_render::CLOSE`].
-pub const FADE_MS: f32 = snip_render::CLOSE.as_millis() as f32;
-
-impl Fade {
-    /// Not shown.
-    pub fn new(animate: bool) -> Fade {
-        Fade {
-            shown: false,
-            since: None,
-            animate,
-        }
-    }
-
-    /// Shown, settled: it fades only once turned out.
-    pub fn shown_at_once(animate: bool) -> Fade {
-        Fade {
-            shown: true,
-            since: None,
-            animate,
-        }
-    }
-
-    /// Windows' "Animation effects" turned `on` or off: turned off, it is where it goes at
-    /// once; turned on, nothing replays.
-    pub fn set_enabled(&mut self, on: bool) {
-        self.animate = on;
-        if !on {
-            self.since = None;
-        }
-    }
-
-    /// Turns it in (`true`) or out at `now`, from where it is.
-    pub fn set(&mut self, shown: bool, now: std::time::Instant) {
-        if shown == self.shown {
-            return;
-        }
-        let from = self.opacity(now);
-        self.shown = shown;
-        self.since = self.animate.then_some((now, from));
-    }
-
-    /// Whether it is (going) in.
-    pub fn shown(&self) -> bool {
-        self.shown
-    }
-
-    /// The opacity at `now`.
-    pub fn opacity(&self, now: std::time::Instant) -> f32 {
-        let end = if self.shown { 1.0 } else { 0.0 };
-        let Some((start, from)) = self.since else {
-            return end;
-        };
-        let t = (now.saturating_duration_since(start).as_secs_f32() * 1000.0 / FADE_MS).min(1.0);
-        from + (end - from) * t
-    }
-
-    /// Whether it still moves at `now`.
-    pub fn moving(&self, now: std::time::Instant) -> bool {
-        self.since.is_some_and(|(start, _)| {
-            now.saturating_duration_since(start).as_secs_f32() * 1000.0 < FADE_MS
-        })
-    }
-
-    /// Whether it is out and done fading.
-    pub fn gone(&self, now: std::time::Instant) -> bool {
-        !self.shown && !self.moving(now)
-    }
-}
-
-/// One part of what a window shows that comes and goes: its own fade, or one it is
-/// multiplied by (the border's and the record bar's "away while minimised").
-pub trait Fading {
-    /// Whether it is (going) in.
-    fn wanted(&self) -> bool;
-    /// Whether it still moves at `now`.
-    fn moving(&self, now: std::time::Instant) -> bool;
-}
-
-impl Fading for Fade {
-    fn wanted(&self) -> bool {
-        self.shown
-    }
-    fn moving(&self, now: std::time::Instant) -> bool {
-        Fade::moving(self, now)
-    }
-}
-
-impl Fading for snip_render::Presence {
-    fn wanted(&self) -> bool {
-        self.shown()
-    }
-    fn moving(&self, now: std::time::Instant) -> bool {
-        self.running(now)
-    }
-}
-
 /// Whether a window that fades needs a frame at `now` for its `parts`: while one moves, and
 /// once more while it is still on screen (`on_screen`) though one is out, the frame that
 /// hides it, or not there whole yet (`whole`: what the last frame left on screen is at rest)
@@ -484,11 +388,11 @@ impl Fading for snip_render::Presence {
 pub fn fade_due(
     on_screen: bool,
     whole: bool,
-    parts: &[&dyn Fading],
+    parts: &[&Presence],
     now: std::time::Instant,
 ) -> bool {
-    parts.iter().any(|p| p.moving(now))
-        || on_screen && (!whole || parts.iter().any(|p| !p.wanted()))
+    parts.iter().any(|p| p.running(now))
+        || on_screen && (!whole || parts.iter().any(|p| !p.shown()))
 }
 
 #[cfg(test)]
@@ -550,7 +454,7 @@ mod tests {
         let t0 = Instant::now();
         let after = t0 + Duration::from_millis(400);
         for animate in [true, false] {
-            let mut fade = Fade::shown_at_once(animate);
+            let mut fade = Presence::shown_at_once(crate::border::BORDER, animate);
             let mut away = snip_render::Presence::shown_at_once(snip_render::BAR, animate);
             assert!(!fade_due(true, true, &[&fade, &away], after));
             away.set(false, t0);
@@ -572,33 +476,26 @@ mod tests {
     }
 
     #[test]
-    fn a_fade_goes_in_and_out_evenly_from_where_it_got_to() {
-        let t0 = Instant::now();
-        let mut f = Fade::new(true);
-        assert_eq!(f.opacity(t0), 0.0);
-        f.set(true, t0);
-        let half = f.opacity(t0 + Duration::from_micros(83_500));
-        assert!((half - 0.5).abs() < 0.01, "{half}");
-        assert_eq!(f.opacity(t0 + Duration::from_millis(200)), 1.0);
-        let t1 = t0 + Duration::from_millis(500);
-        f.set(false, t1);
-        // Evenly: half gone at half the time.
-        let out = f.opacity(t1 + Duration::from_micros(83_500));
-        assert!((out - 0.5).abs() < 0.01, "{out}");
-        assert!(f.gone(t1 + Duration::from_millis(170)));
-        // Turned back halfway out: in again from there.
-        let t2 = t1 + Duration::from_millis(500);
-        f.set(true, t2);
-        let t3 = t2 + Duration::from_millis(500);
-        f.set(false, t3);
-        let mid = t3 + Duration::from_micros(83_500);
-        let reached = f.opacity(mid);
-        f.set(true, mid);
-        assert!((reached - 0.5).abs() < 0.01, "{reached}");
-        assert_eq!(f.opacity(mid), reached);
-        let mut off = Fade::new(false);
-        off.set(true, t0);
-        assert_eq!(off.opacity(t0), 1.0);
-        assert!(!off.moving(t0));
+    fn border_fade_is_linear_and_still_hides_on_an_immediate_reversal() {
+        let start = Instant::now();
+        let half = Duration::from_micros(83_500);
+        let mut fade = Presence::new(crate::border::BORDER, true);
+        fade.set(true, start);
+        fade.set(false, start);
+        assert!(fade_due(true, true, &[&fade], start));
+        assert!(!fade_due(false, true, &[&fade], start));
+
+        fade.set(true, start);
+        let end = start + half + half;
+        assert_eq!(fade.at(start + half).unwrap().opacity, 0.5);
+        assert!(!fade.running(end));
+        fade.set(false, end);
+        let mid = end + half;
+        assert_eq!(fade.at(mid).unwrap().opacity, 0.5);
+        assert!(!fade.running(mid + half));
+        fade.set(true, mid);
+        assert_eq!(fade.at(mid).unwrap().opacity, 0.5);
+        fade.set_enabled(false);
+        assert!(fade.shown() && !fade.running(mid));
     }
 }

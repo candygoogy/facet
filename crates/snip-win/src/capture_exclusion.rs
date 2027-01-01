@@ -47,7 +47,7 @@ pub fn leave_out_of_captures(hwnd: HWND) -> bool {
 }
 
 /// [`leave_out_of_captures`] with the switch given: with `show_chrome` the window is left
-/// as it is (false). Best effort: before Windows 10 2004 the call fails (false).
+/// as it is (false).
 pub fn leave_out_of_captures_unless(hwnd: HWND, show_chrome: bool) -> bool {
     if show_chrome {
         return false;

@@ -19,19 +19,7 @@ pub type Version = [u32; 3];
 
 /// Only canonical decimal x.y.z can enter a URL, comparison or UI state.
 pub fn version(text: &str) -> Result<Version> {
-    let mut parts = text.split('.');
-    let mut result = [0; 3];
-    for component in &mut result {
-        let field = parts.next().ok_or(InvalidRelease)?;
-        *component = field.parse().map_err(|_| InvalidRelease)?;
-        if component.to_string() != field {
-            return Err(InvalidRelease);
-        }
-    }
-    if parts.next().is_some() {
-        return Err(InvalidRelease);
-    }
-    Ok(result)
+    snip_update::version_parts(text).ok_or(InvalidRelease)
 }
 
 #[derive(Deserialize)]

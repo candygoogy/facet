@@ -4,17 +4,14 @@ use std::borrow::Cow;
 
 use crate::LumaGrid;
 use snip_geometry::{Rect, WindowInfo};
-use snip_win::ShellSurface;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
-};
+use snip_win::{ShellSurface, is_cloaked, is_shell_desktop};
+use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetSystemMetrics,
-    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT,
-    WS_POPUP, WS_THICKFRAME,
+    GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    WS_CAPTION, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT, WS_POPUP,
+    WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -109,22 +106,8 @@ pub(crate) fn enumerate_windows(
             Some((id, bounds.intersect(&work)?))
         })
         .collect();
-    let band: Vec<(HWND, Rect)> = shell_band_windows(shell)
-        .filter(|&h| shown(h))
-        .filter_map(|h| {
-            let (raw, bounds) = describe(h, virtual_screen)?;
-            if let Some(frames) = &mut frames {
-                frames.insert(h.0 as usize as u64, WindowFrame::read(h, raw));
-            }
-            Some((h, bounds))
-        })
-        .collect();
-    let helpers = start_helpers(&band, |h| snip_win::shell_surface_of(h.0 as isize));
-    let band = band
-        .into_iter()
-        .zip(helpers)
-        .filter(|&(_, helper)| !helper)
-        .map(|((h, bounds), _)| {
+    let band = shell_band(shell, virtual_screen, frames.as_mut())
+        .map(|(h, bounds)| {
             let id = h.0 as usize as u64;
             // UI Automation has nothing on these: the picture narrows them.
             cards.push((id, bounds));
@@ -351,22 +334,35 @@ pub fn window_rects_snapshot() -> Vec<Rect> {
         virtual_screen,
         mut rects,
     } = state;
-    let band: Vec<(HWND, Rect)> = shell_band_windows(shell_in_front())
-        .filter(|&h| shown(h))
-        .filter_map(|h| describe(h, virtual_screen).map(|(_, bounds)| (h, bounds)))
-        .collect();
-    let helpers = start_helpers(&band, |h| snip_win::shell_surface_of(h.0 as isize));
-    let band = band
-        .into_iter()
-        .zip(helpers)
-        .filter(|&((_, bounds), helper)| {
-            !helper && !spans_its_monitor(bounds, snip_win::monitor_bounds_of(bounds))
-        })
-        .map(|((_, bounds), _)| bounds)
+    let band = shell_band(shell_in_front(), virtual_screen, None)
+        .map(|(_, bounds)| bounds)
+        .filter(|&bounds| !spans_its_monitor(bounds, snip_win::monitor_bounds_of(bounds)))
         .collect::<Vec<_>>();
     // Equal bounds give the same magnetic edges, so they serve to leave a repeat out.
     put_in_front(&mut rects, band, |a, b| a == b);
     rects
+}
+
+fn shell_band(
+    shell: bool,
+    virtual_screen: Option<Rect>,
+    mut frames: Option<&mut WindowFrames>,
+) -> impl Iterator<Item = (HWND, Rect)> {
+    let band: Vec<(HWND, Rect)> = shell_band_windows(shell)
+        .filter(|&h| shown(h))
+        .filter_map(|h| {
+            let (raw, bounds) = describe(h, virtual_screen)?;
+            if let Some(frames) = &mut frames {
+                frames.insert(h.0 as usize as u64, WindowFrame::read(h, raw));
+            }
+            Some((h, bounds))
+        })
+        .collect();
+    let helpers = start_helpers(&band, |h| snip_win::shell_surface_of(h.0 as isize));
+    band.into_iter()
+        .zip(helpers)
+        .filter(|&(_, helper)| !helper)
+        .map(|(window, _)| window)
 }
 
 /// The top-level `Windows.UI.Core.CoreWindow`s, front to back: the shell's surfaces in the
@@ -544,16 +540,7 @@ pub(crate) fn may_be_clear_margin(h: HWND, raw: Rect, bounds: Rect) -> bool {
 /// The window's own bounds and its visible frame bounds, or `None` if it should not be
 /// offered. A window closed since the enumeration makes the calls fail and is left out.
 fn describe(h: HWND, virtual_screen: Option<Rect>) -> Option<(Rect, Rect)> {
-    let mut raw = RECT::default();
-    // SAFETY: `raw` is a valid out pointer; fast win32k read that lets us skip DWM RPCs
-    // and title queries for dead, zero-area, and wholly off-screen helper windows.
-    unsafe { GetWindowRect(h, &mut raw) }.ok()?;
-    let raw_bounds = Rect {
-        left: raw.left,
-        top: raw.top,
-        right: raw.right,
-        bottom: raw.bottom,
-    };
+    let raw_bounds = snip_win::window_rect(h)?;
     if !rect_on_virtual_screen(raw_bounds, virtual_screen) {
         return None;
     }
@@ -567,7 +554,7 @@ fn describe(h: HWND, virtual_screen: Option<Rect>) -> Option<(Rect, Rect)> {
     if is_cloaked(h) {
         return None;
     }
-    let bounds = frame_bounds(h, raw_bounds);
+    let bounds = snip_win::extended_frame(h).unwrap_or(raw_bounds);
     if !rect_on_virtual_screen(bounds, virtual_screen) {
         return None;
     }
@@ -607,50 +594,6 @@ fn shown_bounds(window: Rect, parts: impl IntoIterator<Item = Rect>) -> Option<R
         .filter(|r| *r != window)
         .reduce(|a, b| a.union(&b))?;
     (union != window && snip_geometry::zone_large_enough(&union)).then_some(union)
-}
-
-/// True for the shell's desktop windows (`Progman`, "Program Manager", and `WorkerW`, which
-/// hold the wallpaper and the icons' `SHELLDLL_DefView`): they span every monitor, so they
-/// are never a zone of their own.
-pub(crate) fn is_shell_desktop(h: HWND) -> bool {
-    snip_win::class_is(h, &["Progman", "WorkerW"])
-}
-
-pub(crate) fn is_cloaked(h: HWND) -> bool {
-    let mut cloaked = 0u32;
-    // SAFETY: DWMWA_CLOAKED writes one u32 to the pointer, whose size is given.
-    let read = unsafe {
-        DwmGetWindowAttribute(
-            h,
-            DWMWA_CLOAKED,
-            (&raw mut cloaked).cast(),
-            size_of::<u32>() as u32,
-        )
-    };
-    read.is_ok() && cloaked != 0
-}
-
-pub(crate) fn frame_bounds(h: HWND, fallback: Rect) -> Rect {
-    let mut r = RECT::default();
-    // SAFETY: DWMWA_EXTENDED_FRAME_BOUNDS writes one RECT to the pointer, whose size is given.
-    let dwm = unsafe {
-        DwmGetWindowAttribute(
-            h,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            (&raw mut r).cast(),
-            size_of::<RECT>() as u32,
-        )
-    };
-    if dwm.is_ok() {
-        Rect {
-            left: r.left,
-            top: r.top,
-            right: r.right,
-            bottom: r.bottom,
-        }
-    } else {
-        fallback
-    }
 }
 
 /// The title of listed window `w`: the one the list carries, else (the snapshots here list

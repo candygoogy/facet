@@ -4,8 +4,6 @@
 
 use super::*;
 
-use std::sync::atomic::AtomicU32;
-
 use snip_media::move_new;
 
 /// Trim mode's own keys: Enter applies, Esc cancels (both once per press, without Ctrl),
@@ -189,20 +187,10 @@ pub fn focus_lead_for(trimming: bool, running: bool, loaded: bool) -> &'static [
 /// Temporary file path beside `src` for a trim job, bounded below Windows' `MAX_PATH` while
 /// remaining recognizable to [`super::temp_work::temp_owner`].
 fn trim_temp_path(src: &Path) -> PathBuf {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let name = src
+    let trimmed = src
         .file_name()
-        .map(|f| trimmed_name(&f.to_string_lossy()))
-        .unwrap_or_default();
-    if !name.is_empty() && name.len() <= 64 && !name.starts_with('~') {
-        let candidate = src.with_file_name(format!("~{name}.{pid}-{n}.facet-trim"));
-        if candidate.as_os_str().len() <= 240 {
-            return candidate;
-        }
-    }
-    src.with_file_name(format!("~facet.{pid}-{n}.facet-trim"))
+        .map(|name| src.with_file_name(trimmed_name(&name.to_string_lossy())));
+    snip_media::temporary_path(trimmed.as_deref().unwrap_or(src), "facet-trim")
 }
 
 pub(super) fn trim_feedback(cancel: &AtomicBool, percent: impl Fn(u32)) -> impl Fn(f32) -> bool {

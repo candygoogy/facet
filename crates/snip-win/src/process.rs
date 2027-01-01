@@ -96,6 +96,12 @@ pub fn wait_for_exit(process: &OwnedHandle) -> u32 {
 /// The full path of the process's program file.
 pub(crate) fn image_path(process: &OwnedHandle) -> Option<PathBuf> {
     let mut buf = vec![0u16; 32_768];
+    Some(PathBuf::from(String::from_utf16_lossy(image_path_into(
+        process, &mut buf,
+    )?)))
+}
+
+fn image_path_into<'a>(process: &OwnedHandle, buf: &'a mut [u16]) -> Option<&'a [u16]> {
     let mut len = u32::try_from(buf.len()).ok()?;
     // SAFETY: `process` has query access; the buffer holds `len` units, which the call is
     // told, and it writes the length back.
@@ -108,8 +114,26 @@ pub(crate) fn image_path(process: &OwnedHandle) -> Option<PathBuf> {
         )
     }
     .ok()?;
-    buf.truncate(len as usize);
-    Some(PathBuf::from(String::from_utf16_lossy(&buf)))
+    buf.get(..len as usize)
+}
+
+pub(crate) fn image_name(pid: u32, buf: &mut [u16]) -> Option<&[u16]> {
+    let process = open_with(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+    image_path_into(&process, buf)
+}
+
+pub(crate) fn file_name(path: &[u16]) -> &[u16] {
+    path.rsplit(|&u| u == u16::from(b'\\') || u == u16::from(b'/'))
+        .next()
+        .unwrap_or_default()
+}
+
+pub(crate) fn wide_eq_ignore_ascii_case(wide: &[u16], ascii: &[u8]) -> bool {
+    wide.len() == ascii.len()
+        && wide
+            .iter()
+            .zip(ascii)
+            .all(|(&w, &a)| u8::try_from(w).is_ok_and(|b| b.eq_ignore_ascii_case(&a)))
 }
 
 /// Whether the process's program file has one of `names` (without regard to case); `None`

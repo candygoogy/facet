@@ -19,17 +19,16 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, KillTimer, LLKHF_INJECTED, LLKHF_UP,
-    MSG, PM_NOREMOVE, PeekMessageW, PostQuitMessage, PostThreadMessageW, SetTimer,
-    SetWindowsHookExW, WH_KEYBOARD_LL, WM_APP, WM_QUIT, WM_TIMER, WM_USER,
+    MSG, PM_NOREMOVE, PeekMessageW, PostQuitMessage, PostThreadMessageW, SetTimer, WM_APP, WM_QUIT,
+    WM_TIMER, WM_USER,
 };
 
-use super::hook::{remember, unhook};
+use super::hook::{install, unhook};
 use crate::WinError;
 
 /// After [`KeyCapture::end`], the longest the hook waits for the keys it took to come up.
@@ -129,20 +128,13 @@ impl KeyCapture {
             .name("snip-key-capture".into())
             .spawn(move || capture_thread(on_key, &ready_tx))
             .map_err(|_| WinError::failed("key capture: start the hook thread"))?;
-        match ready_rx.recv() {
-            Ok(Ok(thread_id)) => Ok(KeyCapture {
-                thread_id,
-                thread: Some(thread),
-            }),
-            Ok(Err(e)) => {
-                let _ = thread.join();
-                Err(e)
-            }
-            Err(_) => {
-                let _ = thread.join();
-                Err(WinError::failed("key capture: the hook thread ended"))
-            }
-        }
+        let (thread_id, thread) = super::wait_ready(ready_rx, thread, || {
+            WinError::failed("key capture: the hook thread ended")
+        })?;
+        Ok(KeyCapture {
+            thread_id,
+            thread: Some(thread),
+        })
     }
 
     /// Stops taking keys; the hook goes once the keys it took are up (at most [`END_WAIT`]),
@@ -190,27 +182,13 @@ fn capture_thread(
     // SAFETY: `msg` is valid. Peeking creates this thread's message queue, so that
     // PostThreadMessageW works from the start.
     let _ = unsafe { PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE) };
-    // SAFETY: no module name means this program's own module, which holds `capture_proc`.
-    let module = match unsafe { GetModuleHandleW(None) } {
-        Ok(m) => m,
-        Err(e) => {
-            let _ = ready.send(Err(WinError::from_win("GetModuleHandleW", &e)));
-            return;
-        }
-    };
-    // SAFETY: `capture_proc` has the signature a WH_KEYBOARD_LL hook needs and lives as
-    // long as the program.
-    let hook = match unsafe {
-        SetWindowsHookExW(WH_KEYBOARD_LL, Some(capture_proc), Some(module.into()), 0)
-    } {
+    let hook = match install(Some(capture_proc)) {
         Ok(h) => h,
         Err(e) => {
-            let _ = ready.send(Err(WinError::from_win("SetWindowsHookExW", &e)));
+            let _ = ready.send(Err(e));
             return;
         }
     };
-    // Listed for `remove_keyboard_hooks`, so a crash hands the keys back at once.
-    remember(hook);
     // SAFETY: plain call.
     let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
 

@@ -1270,7 +1270,7 @@ fn copy_into(
     // Keep in-flight candidates out of the GIF sweep, even across a clock change.
     let target = folder.join(gif_name(src));
     let Ok((stage, file)) =
-        snip_media::reserve_temporary(|| super::temp_work::save_temp_path(&target))
+        snip_media::reserve_temporary(|| snip_media::temporary_path(&target, "facet-tmp"))
     else {
         return GifEnd::Failed;
     };

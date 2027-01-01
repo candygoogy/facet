@@ -38,21 +38,20 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use snip_names::{process_token, token_integrity, token_user, with_token_info};
 use tracing::{error, warn};
 use windows::Win32::Foundation::{
-    E_FAIL, ERROR_ACCESS_DENIED, ERROR_BAD_PATHNAME, ERROR_FILE_NOT_FOUND,
-    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_NAME, ERROR_IO_PENDING, ERROR_NO_DATA,
-    ERROR_PATH_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_SEM_TIMEOUT, GENERIC_READ,
-    GENERIC_WRITE, HANDLE, HLOCAL, LocalFree, WAIT_EVENT, WAIT_OBJECT_0,
+    E_FAIL, ERROR_ACCESS_DENIED, ERROR_BAD_PATHNAME, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME,
+    ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PATH_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+    ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree, WAIT_EVENT,
+    WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{
-    EqualSid, GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
-    IsValidSid, PSECURITY_DESCRIPTOR, PSID, RevertToSelf, SECURITY_ATTRIBUTES,
-    TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel,
-    TokenUser,
+    EqualSid, PSECURITY_DESCRIPTOR, PSID, RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+    TOKEN_USER, TokenUser,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE,
@@ -69,8 +68,7 @@ use windows::Win32::System::Pipes::{
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, INFINITE, OpenProcess,
-    OpenProcessToken, OpenThreadToken, PROCESS_QUERY_LIMITED_INFORMATION, SetEvent,
-    WaitForMultipleObjects,
+    OpenThreadToken, PROCESS_QUERY_LIMITED_INFORMATION, SetEvent, WaitForMultipleObjects,
 };
 use windows::core::{HRESULT, HSTRING, PCWSTR, PWSTR};
 
@@ -133,6 +131,14 @@ pub fn ui_instance(dir: Option<&Path>) -> String {
     }
 }
 
+/// The recording helper's single instance for the user or a test data directory.
+pub fn video_instance(dir: Option<&Path>) -> String {
+    match dir {
+        Some(dir) => format!("snip-video-{}", data_dir_instance(dir)),
+        None => "snip-video".to_owned(),
+    }
+}
+
 /// FNV-1a, 64 bits.
 pub(super) fn fnv1a64(bytes: impl IntoIterator<Item = u8>) -> u64 {
     bytes.into_iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
@@ -180,13 +186,13 @@ impl Identity {
         unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }
             .map_err(|e| windows_error(&e))?;
         // SAFETY: the pseudo-handle of this process, which needs no closing.
-        let token = process_token(unsafe { GetCurrentProcess() })?;
+        let token = process_token(unsafe { GetCurrentProcess() }).map_err(|e| windows_error(&e))?;
         let (user, user_sid) = token_user_and_sid(raw(&token))?;
         Ok(Identity {
             session,
             user,
             user_sid,
-            integrity: token_integrity(raw(&token))?,
+            integrity: token_integrity(raw(&token)).map_err(|e| windows_error(&e))?,
         })
     }
 
@@ -265,83 +271,20 @@ pub(super) fn raw(h: &OwnedHandle) -> HANDLE {
     HANDLE(h.as_raw_handle())
 }
 
-/// The token of `process`, for queries.
-fn process_token(process: HANDLE) -> Result<OwnedHandle, IpcError> {
-    let mut token = HANDLE::default();
-    // SAFETY: `process` is a live process handle with query access; `token` is a live local.
-    unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.map_err(|e| windows_error(&e))?;
-    // SAFETY: OpenProcessToken succeeded; nothing else owns the handle.
-    Ok(unsafe { OwnedHandle::from_raw_handle(token.0) })
-}
-
-/// Calls `f` with a pointer-aligned buffer filled by `GetTokenInformation` for `class`.
-/// Uses an in-place stack buffer for the typical <= 128-byte response (one syscall, no heap
-/// allocation), falling back to a heap `Vec<u64>` when larger. Because `GetTokenInformation`
-/// writes self-referential pointers (`Sid`) into the buffer, the buffer never moves before
-/// `f` returns.
-fn with_token_info<R>(
-    token: HANDLE,
-    class: TOKEN_INFORMATION_CLASS,
-    f: impl FnOnce(*const u64) -> Result<R, IpcError>,
-) -> Result<R, IpcError> {
-    let mut stack = [0u64; 16];
-    let mut len = 0u32;
-    let cap = size_of_val(&stack) as u32;
-    // SAFETY: `stack` is pointer-aligned, holds `cap` bytes, stays at the same address
-    // through `f`, and outlives both calls.
-    match unsafe {
-        GetTokenInformation(token, class, Some(stack.as_mut_ptr().cast()), cap, &mut len)
-    } {
-        Ok(()) => return f(stack.as_ptr()),
-        Err(e) if e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {}
-        Err(e) => return Err(windows_error(&e)),
-    }
-    if len == 0 || len > 1024 {
-        return Err(IpcError::Windows(E_FAIL.0));
-    }
-    let mut buf = vec![0u64; (len as usize).div_ceil(8)];
-    // SAFETY: `buf` holds at least `len` bytes and outlives both calls.
-    unsafe { GetTokenInformation(token, class, Some(buf.as_mut_ptr().cast()), len, &mut len) }
-        .map_err(|e| windows_error(&e))?;
-    f(buf.as_ptr())
-}
-
 /// The user SID of `token`, both as text (for pipe naming and SDDL) and as aligned binary
 /// SID bytes (for zero-allocation `EqualSid` checks on each connection).
 fn token_user_and_sid(token: HANDLE) -> Result<(String, Vec<u32>), IpcError> {
-    with_token_info(token, TokenUser, |ptr| {
-        // SAFETY: GetTokenInformation filled the aligned buffer at `ptr` with a TOKEN_USER;
-        // its SID points into that unmoved buffer, which lives until this closure returns.
-        let sid = unsafe { (*ptr.cast::<TOKEN_USER>()).User.Sid };
-        // SAFETY: `sid` points to the SID returned by `GetTokenInformation`.
-        if !unsafe { IsValidSid(sid) }.as_bool() {
-            return Err(IpcError::Windows(E_FAIL.0));
-        }
-        // SAFETY: `sid` was just validated by `IsValidSid`.
-        let sid_len = unsafe { GetLengthSid(sid) } as usize;
-        if sid_len == 0 || sid_len > 1024 {
-            return Err(IpcError::Windows(E_FAIL.0));
-        }
-        let mut sid_words = vec![0u32; sid_len.div_ceil(4)];
-        // SAFETY: `sid.0` holds `sid_len` readable bytes inside the unmoved token buffer,
-        // and `sid_words` holds at least `sid_len` writable bytes with no overlap.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                sid.0.cast::<u8>(),
-                sid_words.as_mut_ptr().cast::<u8>(),
-                sid_len,
-            );
-        }
-        let mut text = PWSTR::null();
-        // SAFETY: `sid` is a valid SID; `text` receives a string allocated with LocalAlloc.
-        unsafe { ConvertSidToStringSidW(sid, &mut text) }.map_err(|e| windows_error(&e))?;
-        // SAFETY: `text` is the NUL-terminated string Windows just made.
-        let user = unsafe { text.to_string() };
-        // SAFETY: `text` came from LocalAlloc and is not used again.
-        let _ = unsafe { LocalFree(Some(HLOCAL(text.0.cast()))) };
-        let user = user.map_err(|_| IpcError::Windows(E_FAIL.0))?;
-        Ok((user, sid_words))
-    })
+    let sid_words = token_user(token).map_err(|e| windows_error(&e))?;
+    let sid = PSID(sid_words.as_ptr().cast_mut().cast());
+    let mut text = PWSTR::null();
+    // SAFETY: `sid` is a valid SID; `text` receives a string allocated with LocalAlloc.
+    unsafe { ConvertSidToStringSidW(sid, &mut text) }.map_err(|e| windows_error(&e))?;
+    // SAFETY: `text` is the NUL-terminated string Windows just made.
+    let user = unsafe { text.to_string() };
+    // SAFETY: `text` came from LocalAlloc and is not used again.
+    let _ = unsafe { LocalFree(Some(HLOCAL(text.0.cast()))) };
+    let user = user.map_err(|_| IpcError::Windows(E_FAIL.0))?;
+    Ok((user, sid_words))
 }
 
 /// True when `token`'s user SID equals `expected_sid` using `EqualSid` directly on the
@@ -360,23 +303,6 @@ fn token_user_matches(token: HANDLE, expected_sid: &[u32]) -> bool {
         Ok(unsafe { EqualSid(sid, expected) }.is_ok())
     })
     .unwrap_or(false)
-}
-
-/// The integrity level of `token`: the last sub-authority of its label's SID.
-fn token_integrity(token: HANDLE) -> Result<u32, IpcError> {
-    with_token_info(token, TokenIntegrityLevel, |ptr| {
-        // SAFETY: GetTokenInformation filled the aligned buffer at `ptr` with a
-        // TOKEN_MANDATORY_LABEL; its SID points into that unmoved buffer, which lives until
-        // this closure returns. The sub-authority read is within the count the SID gives.
-        unsafe {
-            let sid = (*ptr.cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
-            let count = *GetSidSubAuthorityCount(sid);
-            if count == 0 {
-                return Err(IpcError::Windows(E_FAIL.0));
-            }
-            Ok(*GetSidSubAuthority(sid, u32::from(count) - 1))
-        }
-    })
 }
 
 /// The pipe's descriptor as SDDL. `D:P`: a protected DACL, one entry allowing GENERIC_ALL

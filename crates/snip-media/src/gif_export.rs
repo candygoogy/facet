@@ -25,12 +25,9 @@ use snip_geometry::Size;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE, D3D11_USAGE_DEFAULT,
-    D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
-    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_QUALITY, ID3D11Device,
     ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext1, ID3D11VideoDevice,
     ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
     ID3D11VideoProcessorOutputView,
@@ -42,17 +39,14 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer2, IMFDXGIBuffer, IMFSample, IMFSourceReader, MF_LOW_LATENCY, MF_MT_FRAME_RATE,
     MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
-    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF2DBuffer_LockFlags_Read,
-    MFCreateMediaType, MFMediaType_Video, MFSampleExtension_CleanPoint, MFVideoFormat_H264,
-    MFVideoFormat_NV12,
+    MF_SOURCE_READER_D3D_MANAGER, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
+    MF2DBuffer_LockFlags_Read, MFCreateMediaType, MFMediaType_Video, MFSampleExtension_CleanPoint,
+    MFVideoFormat_H264, MFVideoFormat_NV12,
 };
-use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::Variant::VT_I8;
-use windows::core::{GUID, HSTRING, Interface};
+use windows::core::{HSTRING, Interface};
 
-use crate::device::{GraphicsDevice, MediaError, dev_err};
+use crate::device::{GraphicsDevice, MediaDevice, MediaError, dev_err};
 use crate::encoder::{MfRuntime, attributes, mf};
 use crate::gif_palette;
 use crate::keyframes::KeyFrames;
@@ -160,7 +154,7 @@ fn place_gif(
 ) -> Result<(), MediaError> {
     let dst = target.path();
     let disk = |e: std::io::Error| MediaError::Disk(format!("{}: {e}", dst.display()));
-    let (temp, file) = reserve_temporary(|| temporary_path(dst)).map_err(disk)?;
+    let (temp, file) = reserve_temporary(|| temporary_path(dst, "facet-tmp")).map_err(disk)?;
     let result = write(file).and_then(|()| target.place(&temp).map_err(disk));
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
@@ -275,36 +269,13 @@ static KEPT: Mutex<Slot> = Mutex::new(Slot {
 /// What [`KEPT`] holds: the device, and how many times one was let go
 /// ([`release_gif_device`]); a run that started before the last release keeps nothing.
 struct Slot {
-    kept: Option<Kept>,
+    kept: Option<MediaDevice>,
     generation: u64,
-}
-
-/// A device and a Media Foundation start, which keeps the device manager's runtime up while
-/// the device waits in [`KEPT`].
-struct Kept {
-    // Before `_mf`: fields drop in order, and Media Foundation shuts down last.
-    device: GraphicsDevice,
-    _mf: MfRuntime,
-}
-
-// SAFETY: the device is multithread-protected and the DXGI device manager is free-threaded;
-// only one run at a time holds a `Kept` (it is taken out of `KEPT`), and `MfRuntime` holds no
-// state of the thread that made it (`MFShutdown` may run on any thread).
-unsafe impl Send for Kept {}
-
-impl Kept {
-    fn new() -> Result<Kept, MediaError> {
-        let mf = MfRuntime::start()?;
-        Ok(Kept {
-            device: GraphicsDevice::new()?,
-            _mf: mf,
-        })
-    }
 }
 
 /// The device a GIF run uses: the kept one, else a new one.
 struct KeptDevice {
-    kept: Kept,
+    kept: MediaDevice,
     /// It was kept from an earlier run.
     reused: bool,
     /// [`Slot::generation`] when the run took it.
@@ -313,10 +284,12 @@ struct KeptDevice {
 
 impl KeptDevice {
     fn take() -> Result<KeptDevice, MediaError> {
-        Self::take_with(Kept::new)
+        Self::take_with(MediaDevice::new)
     }
 
-    fn take_with(create: impl FnOnce() -> Result<Kept, MediaError>) -> Result<Self, MediaError> {
+    fn take_with(
+        create: impl FnOnce() -> Result<MediaDevice, MediaError>,
+    ) -> Result<Self, MediaError> {
         // The panel can close while the worker creates a device. Remember
         // the start of this run even when the slot is empty.
         let (taken, generation) = KEPT
@@ -335,7 +308,7 @@ impl KeptDevice {
     /// A retry belongs to the same run even if the panel has since closed.
     fn replacement(generation: u64) -> Result<Self, MediaError> {
         Ok(Self {
-            kept: Kept::new()?,
+            kept: MediaDevice::new()?,
             reused: false,
             generation,
         })
@@ -402,7 +375,7 @@ fn encode(
     }
     // This thread's COM and Media Foundation start (the kept device's may be another's).
     let _mf = MfRuntime::start()?;
-    let done = encode_on(src, range, opts, every, sink, progress, &kept.kept.device);
+    let done = encode_on(src, range, opts, every, sink, progress, kept.kept.device());
     // A new width can cancel a healthy estimate. Its decoder and workers
     // have finished, and keep still checks the panel's generation.
     if done.is_ok() || (every > 1 && matches!(done, Err(MediaError::Cancelled))) {
@@ -832,18 +805,9 @@ fn stored_pictures(
     progress: &dyn Fn(f32) -> bool,
 ) -> Result<Vec<Stored>, MediaError> {
     let url = HSTRING::from(path.as_os_str());
-    // SAFETY: plain Media Foundation calls on a reader this function owns.
-    let reader = unsafe {
-        let reader = media_file::reader(&url, None)
-            .map_err(|e| MediaError::Disk(format!("{}: {e}", path.display())))?;
-        reader
-            .SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
-            .map_err(mf("SetStreamSelection"))?;
-        reader
-            .SetStreamSelection(VIDEO, true)
-            .map_err(mf("SetStreamSelection"))?;
-        reader
-    };
+    let reader = media_file::reader(&url, None)
+        .map_err(|e| MediaError::Disk(format!("{}: {e}", path.display())))?;
+    crate::trim::select_only(&reader, VIDEO)?;
     if from > 0 {
         seek_reader(&reader, from);
     }
@@ -852,23 +816,7 @@ fn stored_pictures(
         if stored.len() % 64 == 0 && !progress(0.0) {
             return Err(MediaError::Cancelled);
         }
-        let (mut flags, mut time) = (0u32, 0i64);
-        let mut sample: Option<IMFSample> = None;
-        // SAFETY: every out pointer is valid for the call.
-        unsafe {
-            reader.ReadSample(
-                VIDEO,
-                0,
-                None,
-                Some(&mut flags),
-                Some(&mut time),
-                Some(&mut sample),
-            )
-        }
-        .map_err(mf("ReadSample"))?;
-        if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
-            return Err(MediaError::Encoder("the source reader failed".into()));
-        }
+        let (flags, time, sample) = crate::trim::read_sample(&reader, VIDEO)?;
         if let Some(sample) = sample {
             // SAFETY: plain getters on a live sample.
             let (d, key) = unsafe {
@@ -1195,32 +1143,23 @@ fn decode_strip(
             last_sample = None;
         }
         let mut chosen: Option<Decoded> = last_sample.take();
-        if need_seek && keyframe_snap {
-            if let Some(first_idr) = video.read()? {
+        let read_to_target = if need_seek && keyframe_snap {
+            chosen = video.read()?;
+            chosen.as_ref().is_some_and(|first_idr| {
                 let fresh = prev_submitted_time.is_none_or(|pt| first_idr.time > pt);
                 let within_gop = target.saturating_sub(first_idr.time) <= crate::TICKS_PER_SECOND;
-                chosen = Some(first_idr);
-                if !(fresh && within_gop) {
-                    while chosen.as_ref().is_none_or(|d| d.end <= target) {
-                        if cancelled() {
-                            return Err(MediaError::Cancelled);
-                        }
-                        match video.read()? {
-                            Some(d) => chosen = Some(d),
-                            None => break,
-                        }
-                    }
-                }
-            }
+                !(fresh && within_gop)
+            })
         } else {
-            while chosen.as_ref().is_none_or(|d| d.end <= target) {
-                if cancelled() {
-                    return Err(MediaError::Cancelled);
-                }
-                match video.read()? {
-                    Some(d) => chosen = Some(d),
-                    None => break,
-                }
+            true
+        };
+        while read_to_target && chosen.as_ref().is_none_or(|d| d.end <= target) {
+            if cancelled() {
+                return Err(MediaError::Cancelled);
+            }
+            match video.read()? {
+                Some(d) => chosen = Some(d),
+                None => break,
             }
         }
         if let Some(d) = chosen {
@@ -1255,16 +1194,7 @@ fn decode_strip(
 
 /// Moves `reader` to the key frame at or before `t`; on failure it reads on from where it is.
 fn seek_reader(reader: &IMFSourceReader, t: Ticks) {
-    let mut at = PROPVARIANT::default();
-    // SAFETY: sets the tag and its matching member of a zeroed PROPVARIANT; the reader is
-    // live and the value outlives the call.
-    let r = unsafe {
-        let v = &mut *at.Anonymous.Anonymous;
-        v.vt = VT_I8;
-        v.Anonymous.hVal = t;
-        reader.SetCurrentPosition(&GUID::zeroed(), &at)
-    };
-    if let Err(e) = r {
+    if let Err(e) = crate::trim::seek(reader, t) {
         tracing::warn!("GIF: seek failed ({e}); decoding from the start");
     }
 }
@@ -1308,12 +1238,7 @@ impl Video {
             }
             let reader = media_file::reader(&url, Some(&a))
                 .map_err(|e| MediaError::Disk(format!("{}: {e}", path.display())))?;
-            reader
-                .SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
-                .map_err(mf("SetStreamSelection"))?;
-            reader
-                .SetStreamSelection(VIDEO, true)
-                .map_err(mf("SetStreamSelection"))?;
+            crate::trim::select_only(&reader, VIDEO)?;
             let native = reader
                 .GetNativeMediaType(VIDEO, 0)
                 .map_err(mf("GetNativeMediaType"))?;
@@ -1369,23 +1294,7 @@ impl Video {
     /// The next picture; `None` at the end.
     fn read(&mut self) -> Result<Option<Decoded>, MediaError> {
         loop {
-            let (mut flags, mut time) = (0u32, 0i64);
-            let mut sample = None;
-            // SAFETY: every out pointer is valid for the call.
-            unsafe {
-                self.reader.ReadSample(
-                    VIDEO,
-                    0,
-                    None,
-                    Some(&mut flags),
-                    Some(&mut time),
-                    Some(&mut sample),
-                )
-            }
-            .map_err(mf("ReadSample"))?;
-            if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
-                return Err(MediaError::Encoder("the source reader failed".into()));
-            }
+            let (flags, time, sample) = crate::trim::read_sample(&self.reader, VIDEO)?;
             if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
                 // SAFETY: plain getter on a live reader.
                 let t = unsafe { self.reader.GetCurrentMediaType(VIDEO) }
@@ -1550,13 +1459,7 @@ impl Scaler {
             right: self.out.w as i32,
             bottom: self.out.h as i32,
         };
-        let ov = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
-            },
-        };
-        // SAFETY: `desc`, `ov` and the rectangle outlive the calls; the out pointer is valid;
+        // SAFETY: The description and rectangle outlive the calls, and
         // the processor and target are live.
         let (e, p, o) = unsafe {
             let e = self
@@ -1567,11 +1470,7 @@ impl Scaler {
                 .vdev
                 .CreateVideoProcessor(&e, 0)
                 .map_err(|e| dev_err("CreateVideoProcessor", &e))?;
-            let mut o = None;
-            self.vdev
-                .CreateVideoProcessorOutputView(&self.target, &e, &ov, Some(&mut o))
-                .map_err(|e| dev_err("CreateVideoProcessorOutputView", &e))?;
-            let o = o.ok_or(MediaError::Unsupported("no output view"))?;
+            let o = crate::encoder::video_output_view(&self.vdev, &e, &self.target)?;
             let v = &self.vctx;
             v.VideoProcessorSetStreamFrameFormat(&p, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
             v.VideoProcessorSetStreamAutoProcessingMode(&p, 0, false);
@@ -1608,24 +1507,7 @@ impl Scaler {
         {
             Some((_, _, v)) => v.clone(),
             None => {
-                let vd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                    FourCC: 0,
-                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                    Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                        Texture2D: D3D11_TEX2D_VPIV {
-                            MipSlice: 0,
-                            ArraySlice: slice,
-                        },
-                    },
-                };
-                let mut v = None;
-                // SAFETY: `vd` and the out pointer are valid; `e` made the processor.
-                unsafe {
-                    self.vdev
-                        .CreateVideoProcessorInputView(&input, &e, &vd, Some(&mut v))
-                }
-                .map_err(|e| dev_err("CreateVideoProcessorInputView", &e))?;
-                let v = v.ok_or(MediaError::Unsupported("no input view"))?;
+                let v = crate::encoder::video_input_view(&self.vdev, &e, &input, slice)?;
                 if self.views.len() >= VIEW_CACHE {
                     self.views.clear();
                 }
@@ -1922,7 +1804,7 @@ mod tests {
         std::fs::create_dir_all(&dir)?;
         for name in ["clip.gif".to_owned(), format!("{}.gif", "v".repeat(70))] {
             let to = dir.join(name);
-            let sample = temporary_path(&to);
+            let sample = temporary_path(&to, "facet-tmp");
             let text = sample.to_string_lossy();
             let (prefix, tail) = text
                 .trim_end_matches(".facet-tmp")
@@ -1956,7 +1838,7 @@ mod tests {
         let opening = KeptDevice::take_with(|| {
             // The panel closes while the worker is making its first device.
             release_gif_device();
-            Kept::new()
+            MediaDevice::new()
         })
         .unwrap();
         opening.keep();

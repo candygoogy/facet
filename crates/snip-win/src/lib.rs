@@ -50,6 +50,7 @@ mod banner_click;
 mod capture_exclusion;
 mod clipboard_watch;
 mod cloak;
+mod com;
 mod copier;
 mod cover_window;
 mod cursor;
@@ -102,7 +103,8 @@ pub use clipboard_watch::{
     CopyKind, active_window_area, clipboard_has_foreign_bitmap, clipboard_has_picture,
     clipboard_number, elevated_copy, listen_to_clipboard,
 };
-pub use cloak::{cloak_window, wait_for_composition};
+pub use cloak::{cloak_window, is_cloaked, wait_for_composition};
+pub use com::Com;
 pub use copier::{
     CopyJob, Taken, Wake, background_off_thread, copy_off_thread, split, split_background,
     start_copy_threads, wait_if_copy_active,
@@ -120,8 +122,8 @@ pub use footprint::{
     Footprint, PRINT_SCREEN, STARTUP, SystemSetting, registry_footprint, snapshot,
 };
 pub use frame::{
-    ClientRect, client_rect, fit_work_area, primary_scale, set_client_rect, show_first_time,
-    show_without_activation,
+    ClientRect, client_rect, extended_frame, fit_work_area, primary_scale, set_client_rect,
+    show_first_time, show_without_activation, window_rect,
 };
 pub use graphics_ahead::{GraphicsAhead, list_graphics_ahead};
 pub use hidden_window::{
@@ -166,8 +168,8 @@ pub use system::{
     allow_foreground_once_ready, animations_enabled, bring_to_front, class_is,
     desktop_is_interactive, display_target_for_monitor, energy_saver_on, full_screen_app_hwnd,
     full_screen_game_monitor, high_contrast_colors, invalidate_monitors_cache,
-    invalidate_monitors_if_changed, is_dark_mode, is_full_screen_app, local_date_time,
-    monitor_bounds_of, monitors, mouse_hover_time, ocr_languages, open_address,
+    invalidate_monitors_if_changed, is_dark_mode, is_full_screen_app, is_shell_desktop,
+    local_date_time, monitor_bounds_of, monitors, mouse_hover_time, ocr_languages, open_address,
     opt_out_of_power_throttling, print_to_console, process_created_unix_us, raise_priority,
     recordings_folder, recordings_path, release_timer_resolution, restore_foreground_on_helper,
     scale_percent_of, screenshots_folder, set_dpi_awareness, show_in_folder, source_name,

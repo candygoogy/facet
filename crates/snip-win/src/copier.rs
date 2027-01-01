@@ -156,6 +156,19 @@ where
 }
 
 impl<T> CopyJob<T> {
+    /// Takes the job's result, leaving a running job in its slot so its mappings stay live.
+    pub fn take_from(slot: &mut Option<Self>, wait: bool) -> Option<Taken<T>> {
+        let mut job = slot.take()?;
+        if wait {
+            return Some(job.wait().map_or(Taken::Lost, Taken::Done));
+        }
+        let result = job.try_take();
+        if matches!(result, Taken::Running) {
+            *slot = Some(job);
+        }
+        Some(result)
+    }
+
     /// The result if the job has ended, without waiting.
     pub fn try_take(&mut self) -> Taken<T> {
         if self.over {
@@ -481,23 +494,13 @@ pub fn split_background(count: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
         return true;
     }
     if in_copy() {
-        return run_inline(count, task);
+        return split_on(&[], count, task, None);
     }
     let copy_wait = Arc::new(OnceLock::new());
     if COPY_ACTIVE.load(Ordering::Acquire) > 0 {
         wait_for_copy_until(&copy_wait, None, 0);
     }
     split_on(background_helpers(), count, task, Some(copy_wait))
-}
-
-fn run_inline(count: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
-    let mut ok = true;
-    for i in 0..count {
-        if crate::catch_panic(AssertUnwindSafe(|| task(i))).is_err() {
-            ok = false;
-        }
-    }
-    ok
 }
 
 fn split_on(

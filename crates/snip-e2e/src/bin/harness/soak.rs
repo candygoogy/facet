@@ -111,11 +111,7 @@ pub(super) fn soak(args: &Args) -> Result<bool, String> {
         &mut Vec::new(),
         |_| active(s, &out, ctx, snip),
         || {
-            sys::empty_clipboard();
-            match &backup {
-                Some(b) if sys::restore_clipboard(b) => {}
-                _ => eprintln!("harness: the clipboard could not be put back"),
-            }
+            super::put_clipboard_back(backup.as_ref());
             remove_scratch(&args.dir);
         },
     )

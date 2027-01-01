@@ -646,18 +646,26 @@ impl Ctx {
     /// in front. The moves are over and the pointer back in place before the key goes: they
     /// never reach the overlay. On any error no key may be pressed.
     fn ready_to_trigger(&self) -> Result<isize, String> {
+        self.ready_with_focus("pattern", || self.hold_foreground())
+    }
+
+    fn ready_with_focus(
+        &self,
+        what: &str,
+        focus: impl FnOnce() -> Result<isize, String>,
+    ) -> Result<isize, String> {
         if self.halt.is_set() {
             return Err(self.halt.why());
         }
         self.stop_on_foreign_core()?;
-        let focus = self.hold_foreground()?;
+        let focus = focus()?;
         if !sys::nudge_mouse() {
             eprintln!("harness: the mouse nudge was not seen; the pointer may stay suppressed");
         }
         self.pattern_shown()?;
         if sys::foreground_window() != focus {
             return Err(format!(
-                "the pattern lost the foreground before the key ({}); no key \
+                "the {what} lost the foreground before the key ({}); no key \
                  was pressed",
                 foreground_owner()
             ));
@@ -694,22 +702,10 @@ impl Ctx {
     /// `pattern --window-target`'s framed window): same safety checks as
     /// [`Ctx::ready_to_trigger`], keeping `target` in the foreground.
     fn ready_to_trigger_window(&self, target: isize) -> Result<isize, String> {
-        if self.halt.is_set() {
-            return Err(self.halt.why());
-        }
-        self.stop_on_foreign_core()?;
-        self.hold_foreground_window(target, false)?;
-        if !sys::nudge_mouse() {
-            eprintln!("harness: the mouse nudge was not seen; the pointer may stay suppressed");
-        }
-        self.pattern_shown()?;
-        if sys::foreground_window() != target {
-            return Err(format!(
-                "the pattern target lost the foreground before the key ({}); no key was pressed",
-                foreground_owner()
-            ));
-        }
-        Ok(target)
+        self.ready_with_focus("pattern target", || {
+            self.hold_foreground_window(target, false)?;
+            Ok(target)
+        })
     }
 
     /// Windows restricts who can take the foreground. Until [`FOREGROUND_LIMIT`],
@@ -1173,6 +1169,13 @@ fn remove_entry(path: &Path) {
     } else {
         std::fs::remove_file(path)
     };
+}
+
+fn put_clipboard_back(backup: Option<&sys::ClipboardBackup>) {
+    sys::empty_clipboard();
+    if !backup.is_some_and(sys::restore_clipboard) {
+        eprintln!("harness: the clipboard could not be put back");
+    }
 }
 
 /// Delete the scratch folder unless `SNIP_E2E_KEEP` is nonempty and differs from `0`.

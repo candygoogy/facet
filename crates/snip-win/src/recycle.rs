@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use windows::Win32::Foundation::E_ABORT;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
-    CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::UI::Shell::{
     FOF_ALLOWUNDO, FOF_NO_UI, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FileOperation,
@@ -43,16 +42,8 @@ pub enum RecycleError {
 /// would delete it for good instead of recycling it, and with [`RecycleError::Failed`] when
 /// the file is in use or the move fails for any other reason.
 pub fn recycle_file(path: &Path) -> Result<(), RecycleError> {
-    // SAFETY: plain call; balanced by CoUninitialize below when it succeeded. The shell's
-    // file operation works only in a single-threaded apartment.
-    let com =
-        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_ok();
-    let r = recycle_in_apartment(path);
-    if com {
-        // SAFETY: matches the successful CoInitializeEx above, on this thread.
-        unsafe { CoUninitialize() };
-    }
-    r
+    let _com = crate::Com::init(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok();
+    recycle_in_apartment(path)
 }
 
 fn recycle_in_apartment(path: &Path) -> Result<(), RecycleError> {

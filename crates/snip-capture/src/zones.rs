@@ -14,19 +14,17 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use snip_geometry::{Point, Rect, WindowInfo, Zone, ZoneKind, ZoneScale, ZoneTree};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use snip_win::{is_shell_desktop, window_rect};
+use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, FindWindowExW, GWL_STYLE, GetClassNameW, GetParent, GetSystemMetrics,
-    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, SM_CMONITORS,
-    WS_VISIBLE,
+    GetWindowLongW, GetWindowThreadProcessId, IsWindowVisible, SM_CMONITORS, WS_VISIBLE,
 };
 use windows::core::{BOOL, w};
 
 use crate::LumaGrid;
 use crate::uia::{ReadError, Snapshot, View};
-use crate::windows::{
-    WindowFrame, WindowFrames, frame_bounds, is_shell_desktop, virtual_screen_bounds,
-};
+use crate::windows::{WindowFrame, WindowFrames, virtual_screen_bounds};
 use crate::zone_progress::{Progress, Reads, ZoneReport};
 
 /// The smallest child window offered, in pixels on each side.
@@ -76,18 +74,6 @@ fn collect_children(
         )
     };
     state.finish()
-}
-
-fn window_rect(hwnd: HWND) -> Option<Rect> {
-    let mut r = RECT::default();
-    // SAFETY: `r` is a valid out pointer.
-    unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
-    Some(Rect {
-        left: r.left,
-        top: r.top,
-        right: r.right,
-        bottom: r.bottom,
-    })
 }
 
 struct ChildState {
@@ -304,7 +290,7 @@ impl Job {
         let Some(raw) = window_rect(hwnd) else {
             return false;
         };
-        let visible = frame_bounds(hwnd, raw);
+        let visible = snip_win::extended_frame(hwnd).unwrap_or(raw);
         visible == self.window
             || (visible.intersect(&self.window) == Some(self.window)
                 && crate::windows::may_be_clear_margin(hwnd, raw, visible))
@@ -628,6 +614,31 @@ fn sparse(tree: &ZoneTree) -> bool {
     sparse_interior(tree, false)
 }
 
+// Keep the common x and y intervals independently. An empty interval
+// means two targets are separate, even with a wrapper around both.
+fn target_rects(
+    window: Rect,
+    zones: impl Iterator<Item = Zone>,
+    common: &mut Rect,
+) -> impl Iterator<Item = Rect> {
+    zones.filter_map(move |z| {
+        let r = z.rect;
+        if z.wheel_only()
+            || fills_client(window, r)
+            || page_surface(window, &z)
+            || r.bottom.abs_diff(window.top) <= window.height() / 8
+            || r.top.abs_diff(window.bottom) <= window.height() / 8
+        {
+            return None;
+        }
+        common.left = common.left.max(r.left);
+        common.top = common.top.max(r.top);
+        common.right = common.right.min(r.right);
+        common.bottom = common.bottom.min(r.bottom);
+        Some(r)
+    })
+}
+
 // A toolbar or sidebar can be the only native part of a drawn workspace.
 // Require separate targets spanning at least a third of one edge, all
 // inside its outer quarter. This never triggers another provider read.
@@ -645,27 +656,12 @@ fn edge_controls(window: Rect, zones: impl Iterator<Item = Zone>) -> Option<Rect
             <= window.height() / 4
     };
     let mut bounds: Option<Rect> = None;
-    // Keep the common x and y intervals independently. An empty interval
-    // means two targets are separate, even with a wrapper around both.
     let mut common = window;
-    for z in zones {
-        let r = z.rect;
-        if z.wheel_only()
-            || fills_client(window, r)
-            || page_surface(window, &z)
-            || r.bottom.abs_diff(window.top) <= window.height() / 8
-            || r.top.abs_diff(window.bottom) <= window.height() / 8
-        {
-            continue;
-        }
+    for r in target_rects(window, zones, &mut common) {
         let span = bounds.map_or(r, |b| b.union(&r));
         if !vertical(span) && !horizontal(span) {
             return None;
         }
-        common.left = common.left.max(r.left);
-        common.top = common.top.max(r.top);
-        common.right = common.right.min(r.right);
-        common.bottom = common.bottom.min(r.bottom);
         bounds = Some(span);
     }
     bounds.filter(|&b| {
@@ -713,26 +709,8 @@ fn native_targets(
 
 // Separate targets anywhere that leave a free third of the window in one piece.
 fn separate_targets(window: Rect, zones: impl Iterator<Item = Zone>) -> Option<Rect> {
-    let mut targets: Vec<Rect> = Vec::new();
-    // Keep the common x and y intervals independently. An empty interval
-    // means two targets are separate, even with a wrapper around both.
     let mut common = window;
-    for z in zones {
-        let r = z.rect;
-        if z.wheel_only()
-            || fills_client(window, r)
-            || page_surface(window, &z)
-            || r.bottom.abs_diff(window.top) <= window.height() / 8
-            || r.top.abs_diff(window.bottom) <= window.height() / 8
-        {
-            continue;
-        }
-        common.left = common.left.max(r.left);
-        common.top = common.top.max(r.top);
-        common.right = common.right.min(r.right);
-        common.bottom = common.bottom.min(r.bottom);
-        targets.push(r);
-    }
+    let targets: Vec<_> = target_rects(window, zones, &mut common).collect();
     if common.right > common.left && common.bottom > common.top {
         return None;
     }

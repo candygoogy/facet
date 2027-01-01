@@ -650,7 +650,8 @@ fn coded(sample: &IMFSample, time: Ticks) -> Result<CodedFrame, MediaError> {
             .map_err(mf("ConvertToContiguousBuffer"))?;
         let (mut p, mut len) = (std::ptr::null_mut::<u8>(), 0u32);
         buf.Lock(&mut p, None, Some(&mut len)).map_err(mf("Lock"))?;
-        let nal_types = nal_types(std::slice::from_raw_parts(p, len as usize));
+        let nal_types =
+            crate::remux::nal_types(std::slice::from_raw_parts(p, len as usize)).collect();
         buf.Unlock().map_err(mf("Unlock"))?;
         Ok(CodedFrame {
             time,
@@ -658,33 +659,6 @@ fn coded(sample: &IMFSample, time: Ticks) -> Result<CodedFrame, MediaError> {
             nal_types,
         })
     }
-}
-
-/// The NAL unit types in an H.264 sample: start-code delimited (Annex B), else with 4-byte
-/// lengths.
-fn nal_types(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    if data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1]) {
-        let mut i = 0;
-        while i + 3 < data.len() {
-            if data[i..i + 3] == [0, 0, 1] {
-                out.push(data[i + 3] & 0x1f);
-                i += 3;
-            } else {
-                i += 1;
-            }
-        }
-    } else {
-        let mut i = 0;
-        while let Some(l) = data.get(i..i + 4) {
-            let len = u32::from_be_bytes([l[0], l[1], l[2], l[3]]) as usize;
-            if let Some(&h) = data.get(i + 4) {
-                out.push(h & 0x1f);
-            }
-            i += 4 + len;
-        }
-    }
-    out
 }
 
 /// Seeks to `t` as a player does and gives the frame counter of the frame shown at `t`

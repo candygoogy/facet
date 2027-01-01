@@ -22,9 +22,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowDisplayAffinity,
-    GetWindowRect, HC_ACTION, HHOOK, IsIconic, IsWindowVisible, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
-    LLKHF_UP, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_HOTKEY, WM_QUIT, WM_USER,
+    GetWindowRect, HC_ACTION, HHOOK, HOOKPROC, IsIconic, IsWindowVisible, KBDLLHOOKSTRUCT,
+    LLKHF_INJECTED, LLKHF_UP, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_HOTKEY,
+    WM_QUIT, WM_USER,
 };
 
 use super::machine::{DUMMY_VK, Decision, KeyEvent, KeyMachine, OverlayKey, Trigger, is_modifier};
@@ -169,7 +170,7 @@ pub fn remove_keyboard_hooks() -> usize {
 }
 
 /// Lists `h` for [`remove_keyboard_hooks`].
-pub(super) fn remember(h: HHOOK) {
+fn remember(h: HHOOK) {
     let value = h.0 as isize;
     for slot in &INSTALLED {
         if slot
@@ -234,22 +235,15 @@ impl KeyboardHook {
             .name("snip-hook".into())
             .spawn(move || hook_thread(state, &ready_tx, &reply_tx))
             .map_err(|_| WinError::failed("keyboard hook: start the hook thread"))?;
-        match ready_rx.recv() {
-            Ok(Ok(thread_id)) => Ok(KeyboardHook {
-                thread_id,
-                thread: Some(thread),
-                replies: reply_rx,
-                shared,
-            }),
-            Ok(Err(e)) => {
-                let _ = thread.join();
-                Err(e)
-            }
-            Err(_) => {
-                let _ = thread.join();
-                Err(WinError::failed("keyboard hook: the hook thread ended"))
-            }
-        }
+        let (thread_id, thread) = super::wait_ready(ready_rx, thread, || {
+            WinError::failed("keyboard hook: the hook thread ended")
+        })?;
+        Ok(KeyboardHook {
+            thread_id,
+            thread: Some(thread),
+            replies: reply_rx,
+            shared,
+        })
     }
 
     /// True while the hook thread runs, the hook is installed and the watchdog's last
@@ -299,13 +293,12 @@ impl Drop for KeyboardHook {
     }
 }
 
-fn install() -> Result<HHOOK, WinError> {
-    // SAFETY: no module name means this program's own module, which holds `ll_proc`.
+pub(super) fn install(proc: HOOKPROC) -> Result<HHOOK, WinError> {
+    // SAFETY: no module name means this program's own module, which holds the hook procedure.
     let module = unsafe { GetModuleHandleW(None) }
         .map_err(|e| WinError::from_win("GetModuleHandleW", &e))?;
-    // SAFETY: `ll_proc` has the signature a WH_KEYBOARD_LL hook needs and lives as long as
-    // the program.
-    let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_proc), Some(module.into()), 0) }
+    // SAFETY: Both hook procedures live for the lifetime of the program.
+    let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, proc, Some(module.into()), 0) }
         .map_err(|e| WinError::from_win("SetWindowsHookExW", &e))?;
     remember(hook);
     Ok(hook)
@@ -338,7 +331,7 @@ fn hook_thread(
     // SAFETY: `msg` is valid. Peeking creates this thread's message queue, so that
     // PostThreadMessageW works from the start.
     let _ = unsafe { PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE) };
-    let mut hook = match install() {
+    let mut hook = match install(Some(ll_proc)) {
         Ok(h) => Some(h),
         Err(e) => {
             let _ = ready.send(Err(e));
@@ -373,7 +366,7 @@ fn hook_thread(
                     s.machine = KeyMachine::new(s.bindings.clone());
                 }
             });
-            let result = install().map(|h| hook = Some(h));
+            let result = install(Some(ll_proc)).map(|h| hook = Some(h));
             shared.installed.store(result.is_ok(), Ordering::Release);
             if result.is_ok() {
                 shared.missed.store(false, Ordering::Release);

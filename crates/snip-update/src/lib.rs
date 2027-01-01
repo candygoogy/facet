@@ -12,6 +12,17 @@ use std::{
 use serde::{Deserialize, Serialize};
 use snip_ipc::{IpcError, Protocol};
 
+/// The three numbers of a version as Facet's releases carry it ("0.7.1"), and nothing else.
+pub fn version_parts(version: &str) -> Option<[u32; 3]> {
+    let mut parts = version.split('.').map(|part| {
+        let plain =
+            part.bytes().all(|b| b.is_ascii_digit()) && (part.len() == 1 || !part.starts_with('0'));
+        plain.then(|| part.parse().ok()).flatten()
+    });
+    let version = [parts.next()??, parts.next()??, parts.next()??];
+    parts.next().is_none().then_some(version)
+}
+
 /// A single allowed job. Both processes check consent. Never start a job while
 /// offline, and only start Download and Install on separate explicit clicks.
 pub enum Job {

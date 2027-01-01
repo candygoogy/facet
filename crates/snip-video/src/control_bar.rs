@@ -55,8 +55,6 @@ const NAME: PCWSTR = w!("Recording toolbar");
 /// A recording's length whose time takes the widest front slot ("10:00:00"): the bar's
 /// windows' buffers are made that wide, so no change of width resizes them.
 const WIDEST_MS: u64 = 36_000_000;
-/// Room around a tooltip for its shadow, in DIPs.
-const TIP_REACH_DIP: f32 = 16.0;
 /// Duration of the brief in-place opacity cross-fade (`0.0 -> 1.0`) when a pre-warmed
 /// counting record bar takes over from the overlay's morphed toolbar pill.
 const MORPH_HANDOVER_MS: f32 = snip_geometry::design::motion::RECORD_HANDOVER_MS as f32;
@@ -1710,27 +1708,14 @@ impl ControlBar {
         {
             let screen_bar = self.bar.translate(self.origin.x, self.origin.y);
             if let Some(t) = tooltip_for(&screen_bar, id, self.area) {
-                let reach = snip_geometry::dip_to_px(TIP_REACH_DIP, self.scale_percent);
-                let window = Rect {
-                    left: t.rect.left - reach,
-                    top: t.rect.top - reach,
-                    right: t.rect.right + reach,
-                    bottom: t.rect.bottom + reach,
-                };
-                let mut layer = match self.tip.take() {
-                    Some((_, mut l)) if l.usable_with(renderer) => {
-                        l.place(window)?;
-                        l
-                    }
-                    _ => Layer::new(renderer, w!("Facet tooltip"), window)?,
-                };
-                let local = Tooltip {
-                    text: t.text.clone(),
-                    rect: t.rect.translate(-window.left, -window.top),
-                    crumb: t.crumb,
-                };
-                let (dark, scale, backdrop) = (self.dark, self.scale_percent, &self.tip_backdrop);
-                layer.paint(|p| paint_tooltip_with(p, &local, dark, scale, 1.0, backdrop))?;
+                let (local, layer) = crate::layer::tooltip_layer(
+                    renderer,
+                    self.tip.take().map(|(_, layer)| layer),
+                    &t,
+                    self.dark,
+                    self.scale_percent,
+                    &self.tip_backdrop,
+                )?;
                 self.tip = Some((local, layer));
                 self.tip_stale = false;
                 self.tip_presence.set(true, now);

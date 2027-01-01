@@ -14,3 +14,20 @@ pub use hotkey::HotKeys;
 pub use machine::{DUMMY_VK, Decision, KeyEvent, KeyMachine, OverlayKey, Trigger};
 pub use watchdog::Watchdog;
 pub(crate) use watchdog::window_elevation;
+
+fn wait_ready<E>(
+    ready: std::sync::mpsc::Receiver<Result<u32, E>>,
+    thread: std::thread::JoinHandle<()>,
+    ended: impl FnOnce() -> E,
+) -> Result<(u32, std::thread::JoinHandle<()>), E> {
+    let error = match ready.recv() {
+        Ok(Ok(id)) => return Ok((id, thread)),
+        Ok(Err(error)) => error,
+        Err(_) => {
+            let _ = thread.join();
+            return Err(ended());
+        }
+    };
+    let _ = thread.join();
+    Err(error)
+}

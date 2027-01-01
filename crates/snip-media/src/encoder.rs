@@ -935,24 +935,7 @@ impl Converter {
         let input = match self.inputs.iter().find(|(t, _)| t == src) {
             Some((_, v)) => v.clone(),
             None => {
-                let vd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                    FourCC: 0,
-                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                    Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                        Texture2D: D3D11_TEX2D_VPIV {
-                            MipSlice: 0,
-                            ArraySlice: 0,
-                        },
-                    },
-                };
-                let mut v = None;
-                // SAFETY: `vd` and the out pointer are valid; `e` made the processor.
-                unsafe {
-                    self.vdev
-                        .CreateVideoProcessorInputView(src, &e, &vd, Some(&mut v))
-                }
-                .map_err(d3d("CreateVideoProcessorInputView"))?;
-                let v = v.ok_or(MediaError::Unsupported("no input view"))?;
+                let v = video_input_view(&self.vdev, &e, src, 0)?;
                 if self.inputs.len() >= 8 {
                     self.inputs.clear();
                 }
@@ -963,20 +946,7 @@ impl Converter {
         let output = match self.outputs.iter().find(|(t, _)| t == dst) {
             Some((_, v)) => v.clone(),
             None => {
-                let vd = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                    ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                    Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                        Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
-                    },
-                };
-                let mut v = None;
-                // SAFETY: `vd` and the out pointer are valid; `e` made the processor.
-                unsafe {
-                    self.vdev
-                        .CreateVideoProcessorOutputView(dst, &e, &vd, Some(&mut v))
-                }
-                .map_err(d3d("CreateVideoProcessorOutputView"))?;
-                let v = v.ok_or(MediaError::Unsupported("no output view"))?;
+                let v = video_output_view(&self.vdev, &e, dst)?;
                 if self.outputs.len() >= 2 * GPU_SAMPLES as usize {
                     self.outputs.clear();
                 }
@@ -1003,18 +973,60 @@ impl Converter {
     }
 }
 
-/// A memory buffer of `len` bytes from `pool` that nothing else holds any more (the encoder
-/// let its sample go), or a new one, kept in `pool` while it has fewer than [`CPU_BUFFERS`].
-fn reusable_buffer(
+pub(crate) fn video_input_view(
+    vdev: &ID3D11VideoDevice,
+    e: &ID3D11VideoProcessorEnumerator,
+    src: &ID3D11Texture2D,
+    slice: u32,
+) -> Result<ID3D11VideoProcessorInputView, MediaError> {
+    let vd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+        FourCC: 0,
+        ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+            Texture2D: D3D11_TEX2D_VPIV {
+                MipSlice: 0,
+                ArraySlice: slice,
+            },
+        },
+    };
+    let mut v = None;
+    // SAFETY: `vd` and the out pointer are valid; `e` made the processor.
+    unsafe { vdev.CreateVideoProcessorInputView(src, e, &vd, Some(&mut v)) }
+        .map_err(d3d("CreateVideoProcessorInputView"))?;
+    v.ok_or(MediaError::Unsupported("no input view"))
+}
+
+pub(crate) fn video_output_view(
+    vdev: &ID3D11VideoDevice,
+    e: &ID3D11VideoProcessorEnumerator,
+    dst: &ID3D11Texture2D,
+) -> Result<ID3D11VideoProcessorOutputView, MediaError> {
+    let vd = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+        ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+            Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+        },
+    };
+    let mut v = None;
+    // SAFETY: `vd` and the out pointer are valid; `e` made the processor.
+    unsafe { vdev.CreateVideoProcessorOutputView(dst, e, &vd, Some(&mut v)) }
+        .map_err(d3d("CreateVideoProcessorOutputView"))?;
+    v.ok_or(MediaError::Unsupported("no output view"))
+}
+
+/// Reuses a buffer once the encoder releases it. Each pool holds up to `cap`
+/// buffers, all of the same fixed length.
+pub(crate) fn reusable_buffer(
     pool: &mut Vec<IMFMediaBuffer>,
     len: u32,
+    cap: usize,
 ) -> windows::core::Result<IMFMediaBuffer> {
     if let Some(b) = pool.iter().find(|b| references_left(*b, 1)) {
         return Ok(b.clone());
     }
     // SAFETY: plain Media Foundation allocation of `len` bytes.
     let b = unsafe { MFCreateMemoryBuffer(len) }?;
-    if pool.len() < CPU_BUFFERS {
+    if pool.len() < cap {
         pool.push(b.clone());
     }
     Ok(b)
@@ -1518,7 +1530,7 @@ impl VideoWriter {
                     windows::Win32::Foundation::E_UNEXPECTED,
                 ))
             } else {
-                reusable_buffer(&mut self.cpu_buffers, bytes as u32).and_then(|buf| {
+                reusable_buffer(&mut self.cpu_buffers, bytes as u32, CPU_BUFFERS).and_then(|buf| {
                     let mut p = std::ptr::null_mut();
                     buf.Lock(&mut p, None, None)?;
                     let src = m.pData as *const u8;

@@ -16,7 +16,9 @@ use snip_render::{
 use snip_win::WinError;
 use windows::core::w;
 
-use crate::layer::{Fade, Layer, fade_due};
+use crate::layer::{Layer, fade_due};
+use snip_render::Presence;
+pub(crate) use snip_render::TIP as BORDER;
 
 /// Where the border's window goes and where the border is inside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +58,7 @@ pub struct Border {
     layer: Layer,
     place: BorderPlace,
     scale_percent: u32,
-    fade: Fade,
+    fade: Presence,
     paused: bool,
     /// Whether the compositor was last given half (`true`) or full; `None`: neither yet.
     played: Option<bool>,
@@ -66,7 +68,7 @@ pub struct Border {
     animate: bool,
     /// Out while the recorded window is minimised: it fades out and back in as it does
     /// at the start and the end.
-    here: Fade,
+    here: Presence,
     stale: bool,
     /// Pending window move/resize from [`Border::follow`], applied once per vblank frame.
     moved: bool,
@@ -87,12 +89,12 @@ impl Border {
             layer,
             place,
             scale_percent,
-            fade: Fade::new(animate),
+            fade: Presence::new(BORDER, animate),
             paused: false,
             played: None,
             blend: false,
             animate,
-            here: Fade::shown_at_once(animate),
+            here: Presence::shown_at_once(BORDER, animate),
             stale: true,
             moved: false,
         })
@@ -185,7 +187,7 @@ impl Border {
 
     /// Whether it has faded out.
     pub fn gone(&self, now: Instant) -> bool {
-        self.fade.gone(now)
+        !self.fade.shown() && !self.fade.running(now)
     }
 
     /// One frame at `now`, in the accent `accent` (`[b, g, r, a]`).
@@ -204,12 +206,15 @@ impl Border {
             self.layer.fade_content(to, ms, now)?;
             self.played = Some(self.paused);
         }
-        let opacity = self.fade.opacity(now) * self.here.opacity(now);
-        if opacity <= 0.0 && (self.fade.gone(now) || self.here.gone(now)) {
+        let opacity = |part: &Presence| match part.at(now) {
+            Some(a) => Some(a.opacity),
+            None => part.shown().then_some(1.0),
+        };
+        let Some((fade, here)) = opacity(&self.fade).zip(opacity(&self.here)) else {
             self.layer.hide();
             self.stale = false;
             return Ok(());
-        }
+        };
         if self.moved {
             self.moved = false;
             self.layer.place(self.place.window)?;
@@ -226,7 +231,7 @@ impl Border {
                 return Ok(());
             }
         }
-        self.layer.set_opacity(opacity);
+        self.layer.set_opacity(fade * here);
         let first = !self.layer.shown();
         self.layer.show();
         if first {

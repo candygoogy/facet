@@ -31,7 +31,6 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11ShaderResourceView,
     ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
 };
@@ -476,22 +475,6 @@ fn colours_of(h: HMONITOR) -> Colours {
     colours(hdr, || snip_capture::sdr_white_level(h.0 as isize))
 }
 
-/// True when DWM keeps window `h` cloaked (hidden while still a window); false when the
-/// read fails.
-fn is_cloaked(h: HWND) -> bool {
-    let mut cloaked = 0u32;
-    // SAFETY: DWMWA_CLOAKED writes one u32 to the pointer, whose size is given.
-    let read = unsafe {
-        DwmGetWindowAttribute(
-            h,
-            DWMWA_CLOAKED,
-            (&raw mut cloaked).cast(),
-            size_of::<u32>() as u32,
-        )
-    };
-    read.is_ok() && cloaked != 0
-}
-
 /// Give Stop and the deadline a turn even when Windows keeps filling the pool
 /// with unusable frames. A full batch can still have more frames behind it.
 struct ReadBatch {
@@ -583,7 +566,7 @@ impl Source {
                 // A cloaked window shows nothing, as gone as a closed one: a taskbar jump list
                 // picked in Window mode hides itself as the overlay opens.
                 // SAFETY: a plain query; any value is accepted.
-                if !unsafe { IsWindow(Some(hwnd)) }.as_bool() || is_cloaked(hwnd) {
+                if !unsafe { IsWindow(Some(hwnd)) }.as_bool() || snip_win::is_cloaked(hwnd) {
                     return Err(MediaError::TargetGone);
                 }
                 // SAFETY: `hwnd` is a window, checked above.
@@ -618,6 +601,16 @@ impl Source {
             .and_then(|d| d.cast())
             .map_err(err("CreateDirect3D11DeviceFromDXGIDevice"))?;
         let pool_size = item.Size().map_err(err("GraphicsCaptureItem::Size"))?;
+        // SAFETY: a plain getter on a live device.
+        let context =
+            unsafe { d3d.GetImmediateContext() }.map_err(|e| dev_err("GetImmediateContext", &e))?;
+        let ring = (0..RING)
+            .map(|_| {
+                let t = frame_texture(&d3d, video)?;
+                let v = target_view(&d3d, &t)?;
+                Ok((t, v))
+            })
+            .collect::<Result<Vec<_>, MediaError>>()?;
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &winrt_device,
             pixel_format(colours),
@@ -649,30 +642,6 @@ impl Source {
                 );
             }
         }
-        // SAFETY: a plain getter on a live device.
-        let context = match unsafe { d3d.GetImmediateContext() } {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = session.Close();
-                let _ = pool.Close();
-                return Err(dev_err("GetImmediateContext", &e));
-            }
-        };
-        let ring = match (0..RING)
-            .map(|_| {
-                let t = frame_texture(&d3d, video)?;
-                let v = target_view(&d3d, &t)?;
-                Ok((t, v))
-            })
-            .collect::<Result<Vec<_>, MediaError>>()
-        {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = session.Close();
-                let _ = pool.Close();
-                return Err(e);
-            }
-        };
         // Register events only once all fallible D3D setup has succeeded so Source's Drop
         // always unregisters tokens and closes session/pool on any later failure.
         let (wake, woken) = mpsc::sync_channel::<()>(1);
@@ -790,36 +759,31 @@ impl Source {
                     continue;
                 }
                 let content = frame.ContentSize();
-                if paused
+                let skip_paused = paused
                     && self
                         .last_paused_copy
                         .is_some_and(|t| t.elapsed() < PAUSED_KEEP_EVERY)
                     // Resume may have arrived while waiting or draining. Pass
                     // this frame to the recorder, which checks its timestamp.
-                    && !self.interrupt.load(Ordering::SeqCst)
-                {
+                    && !self.interrupt.load(Ordering::SeqCst);
+                let time = (!skip_paused)
+                    .then(|| frame.SystemRelativeTime())
+                    .filter(|time| {
+                        paused
+                            || !time.as_ref().is_ok_and(|t| {
+                                should_skip_frame(self.last.is_some(), min_capture_time, t.Duration)
+                            })
+                    });
+                let Some(time) = time else {
                     let _ = frame.Close();
                     if let Ok(c) = content
                         && let Err(e) = self.follow(c)
                     {
-                        tracing::warn!("paused frame pool follow failed: {e}");
+                        let reason = if paused { "paused" } else { "skipped" };
+                        tracing::warn!("{reason} frame pool follow failed: {e}");
                     }
                     continue;
-                }
-                let time = frame.SystemRelativeTime();
-                if !paused
-                    && time.as_ref().is_ok_and(|t| {
-                        should_skip_frame(self.last.is_some(), min_capture_time, t.Duration)
-                    })
-                {
-                    let _ = frame.Close();
-                    if let Ok(c) = content
-                        && let Err(e) = self.follow(c)
-                    {
-                        tracing::warn!("skipped frame pool follow failed: {e}");
-                    }
-                    continue;
-                }
+                };
                 let made = self.take(&frame, content, time);
                 let _ = frame.Close();
                 publish_read(&made, &mut self.next_slot, &mut self.last);

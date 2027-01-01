@@ -679,6 +679,32 @@ fn case_held_clipboard_text_colour_caption(ctx: &Ctx, pid: u32) -> Result<(), St
     let result = (|| {
         let (client, scale, row_off) = focus_editor(ctx, h, "the editor in front")?;
         let mut held_pings = Vec::with_capacity(3);
+        let mut copy_held = |action: &str,
+                             copy: &dyn Fn() -> Result<(), String>,
+                             log: Option<&[&str]>|
+         -> Result<String, String> {
+            sys::empty_clipboard();
+            let sequence = sys::clipboard_sequence();
+            let before = log.map(|parts| (parts, ctx.log.mark()));
+            let hold = sys::ClipboardHold::acquire()?;
+            let held_at = Instant::now();
+            copy()?;
+            let ping = sys::ping_window(h, 500, &ctx.clock).ok_or_else(|| {
+                format!("editor did not answer WM_NULL while clipboard held during {action}")
+            })?;
+            held_pings.push(ping);
+            // Release within RETRY_GAPS' 103.75 ms so the retry lands.
+            let left = Duration::from_millis(BUSY_HOLD_MS).saturating_sub(held_at.elapsed());
+            if !left.is_zero() {
+                std::thread::sleep(left);
+            }
+            hold.release();
+            if let Some((parts, mark)) = before {
+                ctx.log.wait_for_more(parts, &mark, wait::LIMIT)?;
+            }
+            wait::clipboard_change(sequence, Duration::from_secs(3))?;
+            super::reading::read_clipboard_text(Duration::from_secs(2))
+        };
 
         // 1. Copied words while clipboard is held.
         let before_scan = ctx.log.mark();
@@ -689,23 +715,11 @@ fn case_held_clipboard_text_colour_caption(ctx: &Ctx, pid: u32) -> Result<(), St
         let (_, _, row_on) = editor_row_with(ctx, h, TextTools::On)?;
         let copy_all_btn = centre_of(row_button(&row_on, ControlId::CopyAllText)?);
 
-        sys::empty_clipboard();
-        let seq0 = sys::clipboard_sequence();
-        let hold = sys::ClipboardHold::acquire()?;
-        let held_at = Instant::now();
-        click(copy_all_btn.0, copy_all_btn.1)?;
-        let ping_words = sys::ping_window(h, 500, &ctx.clock)
-            .ok_or("editor did not answer WM_NULL while clipboard held during Copy all text")?;
-        held_pings.push(ping_words);
-        // Release after BUSY_HOLD_MS (well within RETRY_GAPS' 103.75 ms) so the retry lands.
-        let left = Duration::from_millis(BUSY_HOLD_MS).saturating_sub(held_at.elapsed());
-        if !left.is_zero() {
-            std::thread::sleep(left);
-        }
-        hold.release();
-
-        wait::clipboard_change(seq0, Duration::from_secs(3))?;
-        let copied_words = super::reading::read_clipboard_text(Duration::from_secs(2))?;
+        let copied_words = copy_held(
+            "Copy all text",
+            &|| click(copy_all_btn.0, copy_all_btn.1),
+            None,
+        )?;
         let got = squeeze(&copied_words);
         for want_line in snip_e2e::text_patch::LINES {
             if !got.contains(&squeeze(want_line)) {
@@ -754,25 +768,11 @@ fn case_held_clipboard_text_colour_caption(ctx: &Ctx, pid: u32) -> Result<(), St
                 .translate(client.left, client.top),
         );
 
-        sys::empty_clipboard();
-        let seq1 = sys::clipboard_sequence();
-        let before_colour_copy = ctx.log.mark();
-        let hold = sys::ClipboardHold::acquire()?;
-        let held_at = Instant::now();
-        click(hex_btn.0, hex_btn.1)?;
-        let ping_colour = sys::ping_window(h, 500, &ctx.clock)
-            .ok_or("editor did not answer WM_NULL while clipboard held during colour copy")?;
-        held_pings.push(ping_colour);
-        let left = Duration::from_millis(BUSY_HOLD_MS).saturating_sub(held_at.elapsed());
-        if !left.is_zero() {
-            std::thread::sleep(left);
-        }
-        hold.release();
-
-        ctx.log
-            .wait_for_more(EDITOR_COLOUR_COPIED, &before_colour_copy, wait::LIMIT)?;
-        wait::clipboard_change(seq1, Duration::from_secs(3))?;
-        let got_hex = super::reading::read_clipboard_text(Duration::from_secs(2))?;
+        let got_hex = copy_held(
+            "colour copy",
+            &|| click(hex_btn.0, hex_btn.1),
+            Some(EDITOR_COLOUR_COPIED),
+        )?;
         if got_hex != want_hex {
             return Err("copied colour did not match the sampled pixel".to_owned());
         }
@@ -790,24 +790,16 @@ fn case_held_clipboard_text_colour_caption(ctx: &Ctx, pid: u32) -> Result<(), St
             return Err("Ctrl+A in caption was refused".to_owned());
         }
 
-        sys::empty_clipboard();
-        let seq2 = sys::clipboard_sequence();
-        let hold = sys::ClipboardHold::acquire()?;
-        let held_at = Instant::now();
-        if !sys::press_ctrl(u16::from(b'C')) {
-            return Err("Ctrl+C in caption was refused".to_owned());
-        }
-        let ping_caption = sys::ping_window(h, 500, &ctx.clock)
-            .ok_or("editor did not answer WM_NULL while clipboard held during caption copy")?;
-        held_pings.push(ping_caption);
-        let left = Duration::from_millis(BUSY_HOLD_MS).saturating_sub(held_at.elapsed());
-        if !left.is_zero() {
-            std::thread::sleep(left);
-        }
-        hold.release();
-
-        wait::clipboard_change(seq2, Duration::from_secs(3))?;
-        let got_caption = super::reading::read_clipboard_text(Duration::from_secs(2))?;
+        let got_caption = copy_held(
+            "caption copy",
+            &|| {
+                if !sys::press_ctrl(u16::from(b'C')) {
+                    return Err("Ctrl+C in caption was refused".to_owned());
+                }
+                Ok(())
+            },
+            None,
+        )?;
         if got_caption != "FACET" {
             return Err("caption copy did not match the selected text".to_owned());
         }

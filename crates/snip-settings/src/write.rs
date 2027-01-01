@@ -400,38 +400,20 @@ impl Drop for Temporary {
     }
 }
 
-fn toml_bool(v: &bool) -> String {
-    if *v { "true" } else { "false" }.to_owned()
-}
-
-fn toml_u8(v: &u8) -> String {
-    v.to_string()
-}
-
-fn toml_quoted(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    out.push_str(s);
-    out.push('"');
-    out
-}
-
-fn toml_string(s: &str) -> String {
-    toml::Value::String(s.to_owned()).to_string()
-}
-
-fn toml_shortcut(s: &crate::Shortcut) -> String {
-    format!("\"{s}\"")
+fn toml_value(value: &impl serde::Serialize) -> String {
+    toml::Value::try_from(value)
+        .map(|v| v.to_string())
+        .unwrap_or_default()
 }
 
 macro_rules! diff_fields {
-    ($edits:expr, $section:literal, $old:expr, $new:expr; $($field:ident => $fmt:expr),* $(,)?) => {
+    ($edits:expr, $section:literal, $old:expr, $new:expr; $($field:ident),* $(,)?) => {
         $(
             if $old.$field != $new.$field {
                 $edits.push(Edit::Set {
                     section: $section,
                     key: stringify!($field),
-                    value: ($fmt)(&$new.$field),
+                    value: toml_value(&$new.$field),
                 });
             }
         )*
@@ -446,7 +428,7 @@ macro_rules! diff_opt_shortcuts {
                     Some(v) => Edit::Set {
                         section: $section,
                         key: stringify!($field),
-                        value: toml_shortcut(&v),
+                        value: toml_value(&v),
                     },
                     None => Edit::Remove {
                         section: $section,
@@ -463,28 +445,28 @@ macro_rules! diff_opt_shortcuts {
 pub fn edits_between(old: &Settings, new: &Settings) -> Vec<Edit> {
     let mut edits = Vec::new();
     diff_fields!(edits, "general", old.general, new.general;
-        start_at_sign_in => toml_bool,
-        tray_icon => toml_bool,
-        open_with => toml_bool,
-        first_run_done => toml_bool,
-        paused => toml_bool,
-        online => |v: &crate::Online| toml_quoted(v.as_str()),
-        update_not_now => toml_string,
+        start_at_sign_in,
+        tray_icon,
+        open_with,
+        first_run_done,
+        paused,
+        online,
+        update_not_now,
     );
     diff_fields!(edits, "shortcuts", old.shortcuts, new.shortcuts;
-        screenshot => toml_shortcut,
-        record => toml_shortcut,
-        text_extractor => toml_shortcut,
-        color_picker => toml_shortcut,
-        take_screenshot_key => toml_bool,
-        take_record_key => toml_bool,
-        take_print_screen => toml_bool,
-        print_screen_full_screen => toml_bool,
-        take_window_key => toml_bool,
-        take_text_key => toml_bool,
-        take_picker_key => toml_bool,
-        take_pin_clipboard_key => toml_bool,
-        always_win_shift_s => toml_bool,
+        screenshot,
+        record,
+        text_extractor,
+        color_picker,
+        take_screenshot_key,
+        take_record_key,
+        take_print_screen,
+        print_screen_full_screen,
+        take_window_key,
+        take_text_key,
+        take_picker_key,
+        take_pin_clipboard_key,
+        always_win_shift_s,
     );
     diff_opt_shortcuts!(edits, "shortcuts", old.shortcuts, new.shortcuts;
         extra_screenshot,
@@ -492,56 +474,54 @@ pub fn edits_between(old: &Settings, new: &Settings) -> Vec<Edit> {
         pin_clipboard,
     );
     diff_fields!(edits, "screenshots", old.screenshots, new.screenshots;
-        mode => |v: &crate::ModeName| toml_quoted(v.as_str()),
-    );
-    diff_fields!(edits, "screenshots", old.screenshots, new.screenshots;
-        quick_markup => toml_bool,
-        pointer => toml_bool,
-        auto_save => toml_bool,
-        folder => toml_string,
-        format => |v: &crate::ImageFormat| toml_quoted(v.as_str()),
-        preview_seconds => toml_u8,
-        preview => toml_bool,
-        preview_errors => toml_bool,
-        notification => |v: &crate::Notification| toml_quoted(v.as_str()),
-        sound => toml_bool,
-        copied_toast => toml_bool,
-        auto_copy_edits => toml_bool,
-        picker_copy_on_click => toml_bool,
-        picker_copy_format => |v: &crate::PickerCopyFormat| toml_quoted(v.as_str()),
-        selection_magnifier => |v: &crate::MagnifierMode| toml_quoted(v.as_str()),
-        magnifier_slow_pointer => toml_bool,
-        magnifier_hint_shown => toml_u8,
-        start_tool => |v: &crate::StartTool| toml_quoted(v.as_str()),
-        last_tool => |v: &crate::ToolName| toml_quoted(v.as_str()),
-        unified_overlay => toml_bool,
-        magnetic_edges => toml_bool,
-        rectangle_zones => |v: &crate::RectangleZones| toml_quoted(v.as_str()),
-        zones_light => |v: &crate::ZonesLight| toml_quoted(v.as_str()),
-        zones_hint_shown => toml_u8,
-        pin_hint_shown => toml_u8,
-        pins => toml_bool,
+        mode,
+        quick_markup,
+        pointer,
+        auto_save,
+        folder,
+        format,
+        preview_seconds,
+        preview,
+        preview_errors,
+        notification,
+        sound,
+        copied_toast,
+        auto_copy_edits,
+        picker_copy_on_click,
+        picker_copy_format,
+        selection_magnifier,
+        magnifier_slow_pointer,
+        magnifier_hint_shown,
+        start_tool,
+        last_tool,
+        unified_overlay,
+        magnetic_edges,
+        rectangle_zones,
+        zones_light,
+        zones_hint_shown,
+        pin_hint_shown,
+        pins,
     );
     diff_fields!(edits, "recording", old.recording, new.recording;
-        enabled => toml_bool,
-        fps => toml_u8,
-        system_sound => toml_bool,
-        microphone => toml_bool,
-        pointer => toml_bool,
-        countdown => toml_bool,
-        auto_save => toml_bool,
-        folder => toml_string,
-        after_stop => |v: &crate::AfterStop| toml_quoted(v.as_str()),
-        game_mode => toml_bool,
-        game_hud => |v: &crate::GameHudMode| toml_quoted(v.as_str()),
-        game_sound_cue => toml_bool,
-        game_always_save => toml_bool,
+        enabled,
+        fps,
+        system_sound,
+        microphone,
+        pointer,
+        countdown,
+        auto_save,
+        folder,
+        after_stop,
+        game_mode,
+        game_hud,
+        game_sound_cue,
+        game_always_save,
     );
     diff_fields!(edits, "text", old.text, new.text;
-        enabled => toml_bool,
-        extractor_auto_copy => toml_bool,
-        extractor_remove_line_breaks => toml_bool,
-        pen_hides_words => toml_bool,
+        enabled,
+        extractor_auto_copy,
+        extractor_remove_line_breaks,
+        pen_hides_words,
     );
     edits
 }

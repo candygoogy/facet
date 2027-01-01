@@ -87,10 +87,9 @@ fn long_form(path: &Path) -> PathBuf {
     }
 }
 
-/// A temporary beside `path`, named as `snip-output` names its temporaries:
-/// `~<name>.<pid>-<n>.facet-tmp`, falling back to `~facet.<pid>-<n>.facet-tmp` when the name
-/// is long, already a temporary, or would push the path near Windows' `MAX_PATH`.
-pub(crate) fn temporary_path(path: &Path) -> PathBuf {
+/// A temporary beside `path`, named `~<name>.<pid>-<n>.<extension>`. Uses `~facet`
+/// when the name is long, already a temporary, or near Windows' `MAX_PATH`.
+pub fn temporary_path(path: &Path, extension: &str) -> PathBuf {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
@@ -99,12 +98,12 @@ pub(crate) fn temporary_path(path: &Path) -> PathBuf {
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_default();
     if !name.is_empty() && name.len() <= 64 && !name.starts_with('~') {
-        let candidate = path.with_file_name(format!("~{name}.{pid}-{n}.facet-tmp"));
+        let candidate = path.with_file_name(format!("~{name}.{pid}-{n}.{extension}"));
         if candidate.as_os_str().len() <= 240 {
             return candidate;
         }
     }
-    path.with_file_name(format!("~facet.{pid}-{n}.facet-tmp"))
+    path.with_file_name(format!("~facet.{pid}-{n}.{extension}"))
 }
 
 /// Own a fresh sibling before writing or arming cleanup. A name from a counter can
@@ -124,7 +123,7 @@ pub fn reserve_temporary(next: impl Fn() -> PathBuf) -> std::io::Result<(PathBuf
 /// Media Foundation opens the file by name. Reserve it first and leave the empty
 /// file in place for the sink to overwrite.
 pub(crate) fn reserve_media_path(dst: &Path) -> Result<PathBuf, MediaError> {
-    reserve_temporary(|| temporary_path(dst))
+    reserve_temporary(|| temporary_path(dst, "facet-tmp"))
         .map(|(path, _)| path)
         .map_err(|e| MediaError::Disk(format!("cannot reserve a video file: {e}")))
 }
@@ -230,16 +229,7 @@ impl Drop for RemuxLock {
 /// case (FNV-1a, the same in every build and process), since a name holds no `\`.
 fn lock_name(path: &Path) -> String {
     let full = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for c in full.to_string_lossy().chars().flat_map(char::to_lowercase) {
-        let c = if c == '/' { '\\' } else { c };
-        let mut buf = [0u8; 4];
-        for &b in c.encode_utf8(&mut buf).as_bytes() {
-            hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-        }
-    }
-    let short = format!("facet-remux-{hash:016x}");
-    snip_names::private(&short).unwrap_or_else(|| format!("Local\\{short}"))
+    snip_names::path_lock_name(&full, "facet-remux")
 }
 
 /// The copy through Media Foundation alone, never in place: the reference the in-place pass is
@@ -475,32 +465,25 @@ pub(crate) const IDR_SLICE: u8 = 5;
 /// delimited (Annex B) or with 4-byte lengths. Stops there: the units before it (delimiter,
 /// parameter sets, SEI) are short, so this reads a few dozen bytes of a frame.
 pub(crate) fn first_slice_type(data: &[u8]) -> Option<u8> {
-    let is_slice = |t: u8| (1..=5).contains(&t);
-    if data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1]) {
-        let mut i = 0;
-        while i + 3 < data.len() {
-            if data[i..i + 3] == [0, 0, 1] {
-                let t = data[i + 3] & 0x1f;
-                if is_slice(t) {
-                    return Some(t);
-                }
-                i += 3;
-            } else {
-                i += 1;
-            }
+    nal_types(data).find(|t| (1..=5).contains(t))
+}
+
+/// The NAL unit types in an H.264 sample: start-code delimited (Annex B), else with 4-byte
+/// lengths.
+pub(crate) fn nal_types(data: &[u8]) -> impl Iterator<Item = u8> {
+    let annex_b = data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1]);
+    let mut i = 0usize;
+    std::iter::from_fn(move || {
+        if annex_b {
+            let offset = data.get(i..)?.windows(3).position(|w| w == [0, 0, 1])?;
+            i += offset + 3;
+            return Some(data.get(i)? & 0x1f);
         }
-    } else {
-        let mut i = 0usize;
-        while let Some(l) = data.get(i..i + 4) {
-            let t = data.get(i + 4)? & 0x1f;
-            if is_slice(t) {
-                return Some(t);
-            }
-            let nal_len = u32::from_be_bytes([l[0], l[1], l[2], l[3]]) as usize;
-            i = i.checked_add(4)?.checked_add(nal_len)?;
-        }
-    }
-    None
+        let len = u32::from_be_bytes(data.get(i..)?.get(..4)?.try_into().ok()?) as usize;
+        let t = data.get(i + 4)? & 0x1f;
+        i = i.saturating_add(4).saturating_add(len);
+        Some(t)
+    })
 }
 
 #[cfg(test)]
@@ -613,7 +596,7 @@ mod tests {
         let pid = std::process::id();
         // Normal short path keeps `~<name>.<pid>-<n>.facet-tmp`.
         let short = std::path::PathBuf::from(r"D:\clips\Screen Recording 1.mp4");
-        let t_short = super::temporary_path(&short);
+        let t_short = super::temporary_path(&short, "facet-tmp");
         let short_name = t_short.file_name().unwrap().to_string_lossy();
         assert!(
             short_name.starts_with(&format!("~Screen Recording 1.mp4.{pid}-"))
@@ -630,7 +613,7 @@ mod tests {
         );
         let clip = std::path::Path::new(&deep_dir).join("Screen Recording 2026-12-25 123456.mp4");
         assert!(clip.as_os_str().len() < 260);
-        let t_deep = super::temporary_path(&clip);
+        let t_deep = super::temporary_path(&clip, "facet-tmp");
         assert!(
             t_deep.as_os_str().len() < 260,
             "temporary path overflowed MAX_PATH ({} chars): {}",
@@ -651,12 +634,22 @@ mod tests {
         let (_, tail) = stem.rsplit_once('.').unwrap();
         assert_eq!(tail.split_once('-').unwrap().0.parse::<u32>().unwrap(), pid);
 
+        let trimmed = clip.with_file_name(crate::trimmed_name(
+            &clip.file_name().unwrap().to_string_lossy(),
+        ));
+        let t_trim = super::temporary_path(&trimmed, "facet-trim");
+        assert!(t_trim.as_os_str().len() < 260);
+        let trim_name = t_trim.file_name().unwrap().to_string_lossy();
+        assert!(
+            trim_name.starts_with(&format!("~facet.{pid}-")) && trim_name.ends_with(".facet-trim")
+        );
+
         // Chained temporaries (run_trim -> trim -> smart::head_path) must never double-wrap.
         let trim_temp = clip.with_file_name(format!(
             "~Screen Recording 2026-12-25 123456 (trimmed).mp4.{pid}-0.facet-trim"
         ));
-        let t2 = super::temporary_path(&trim_temp);
-        let t3 = super::temporary_path(&t2);
+        let t2 = super::temporary_path(&trim_temp, "facet-tmp");
+        let t3 = super::temporary_path(&t2, "facet-tmp");
         for t in [&t2, &t3] {
             let name = t.file_name().unwrap().to_string_lossy();
             assert!(!name.starts_with("~~"), "double-wrapped temp name: {name}");

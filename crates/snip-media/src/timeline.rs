@@ -118,6 +118,18 @@ impl PauseClock {
         Some((capture_time - self.start - self.paused_total).max(0))
     }
 
+    pub(crate) fn capture_time_for_media(&self, min_media: Ticks) -> Option<Ticks> {
+        if self.is_paused() || min_media < 0 {
+            return None;
+        }
+        let t = self
+            .start
+            .checked_add(self.paused_total)?
+            .checked_add(min_media)?;
+        debug_assert_eq!(self.media_time(t), Some(min_media));
+        Some(t)
+    }
+
     /// Whether the clock is paused.
     pub fn is_paused(&self) -> bool {
         self.paused_since.is_some()

@@ -570,7 +570,10 @@ fn clip_request(launch: Launch) -> Option<VideoRequest> {
 /// Runs the helper until it is done; the process's exit code.
 pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
     let _ = snip_win::set_dpi_awareness();
-    let guard = match single_instance(&link::instance_name(), instance_args(&launch, args)) {
+    let guard = match single_instance(
+        &snip_ipc::video_instance(link::data_dir_override().as_deref()),
+        instance_args(&launch, args),
+    ) {
         // Not 0: Core tells this apart from a crash and watches the running helper instead.
         Ok(InstanceLaunch::Forwarded) => {
             // A helper can outlive Core. Re-send this launch on the checked pipe.

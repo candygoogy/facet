@@ -8,8 +8,7 @@ use windows::Win32::Foundation::{HWND, PROPERTYKEY};
 use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_Title};
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-    CoUninitialize,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
 };
 use windows::Win32::UI::Shell::Common::{IObjectArray, IObjectCollection};
 use windows::Win32::UI::Shell::PropertiesSystem::{
@@ -148,17 +147,7 @@ pub fn identify(owner: isize) -> Result<()> {
 }
 
 fn with_list(run: impl FnOnce(&ICustomDestinationList) -> Result<()>) -> Result<()> {
-    // SAFETY: Setup's short-lived command runs on its own thread. Match only
-    // successful calls, after dropping all interfaces on that thread.
-    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
-    struct Sta;
-    impl Drop for Sta {
-        fn drop(&mut self) {
-            // SAFETY: matched by the successful initialization above.
-            unsafe { CoUninitialize() };
-        }
-    }
-    let _sta = Sta;
+    let _sta = crate::Com::init(COINIT_APARTMENTTHREADED)?;
     // SAFETY: no aggregation. The projected interface determines the IID.
     let list = unsafe { CoCreateInstance(&DestinationList, None, CLSCTX_INPROC_SERVER)? };
     run(&list)

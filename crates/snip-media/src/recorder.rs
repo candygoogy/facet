@@ -188,11 +188,6 @@ struct Stamper {
     clock: PauseClock,
     /// Media time at the last pause.
     held: Ticks,
-    /// Mirrors `PauseClock::paused_since` so `capture_time_for_media` can invert media time
-    /// without widening `PauseClock`'s API.
-    paused_since: Option<Ticks>,
-    /// Mirrors `PauseClock::paused_total`.
-    paused_total: Ticks,
     pending: VecDeque<(Ticks, Toggle)>,
     last_event: Ticks,
 }
@@ -203,8 +198,6 @@ impl Stamper {
             start,
             clock: PauseClock::start(start),
             held: 0,
-            paused_since: None,
-            paused_total: 0,
             pending: VecDeque::new(),
             last_event: start,
         }
@@ -232,15 +225,9 @@ impl Stamper {
                     if let Some(m) = self.clock.media_time(at) {
                         self.held = m;
                     }
-                    if self.paused_since.is_none() {
-                        self.paused_since = Some(at.max(self.start));
-                    }
                     self.clock.pause(at);
                 }
                 Toggle::Resume => {
-                    if let Some(since) = self.paused_since.take() {
-                        self.paused_total += (at - since).max(0);
-                    }
                     self.clock.resume(at);
                 }
             }
@@ -250,15 +237,10 @@ impl Stamper {
     /// Earliest capture time whose media time reaches `min_media`, or `None` while paused or
     /// when pause/resume events are still pending.
     fn capture_time_for_media(&self, min_media: Ticks) -> Option<Ticks> {
-        if self.clock.is_paused() || !self.pending.is_empty() || min_media < 0 {
+        if !self.pending.is_empty() {
             return None;
         }
-        let t = self
-            .start
-            .checked_add(self.paused_total)?
-            .checked_add(min_media)?;
-        debug_assert_eq!(self.clock.media_time(t), Some(min_media));
-        Some(t)
+        self.clock.capture_time_for_media(min_media)
     }
 
     /// Media time of capture time `t`; `None` before the start or while paused.
@@ -1808,23 +1790,17 @@ fn frame_thread(
             );
             (made, Some(primed))
         });
-        let writer = match made {
-            Ok(w) => w.0,
-            Err(e) => {
+        let (out, kind) = made
+            .and_then(|w| {
+                let writer = w.0;
+                let kind = writer.kind();
+                let first = Arc::clone(&ctx.first);
+                WriterOut::new(writer, &g, first, job.thumbnail_path.clone()).map(|out| (out, kind))
+            })
+            .inspect_err(|_| {
                 // The name Core took for this recording, empty or partly written: it goes.
                 remove_clip(&job.out_path, &ctx.ending.clip_removed);
-                return Err(e);
-            }
-        };
-        let kind = writer.kind();
-        let first = Arc::clone(&ctx.first);
-        let out = match WriterOut::new(writer, &g, first, job.thumbnail_path.clone()) {
-            Ok(o) => o,
-            Err(e) => {
-                remove_clip(&job.out_path, &ctx.ending.clip_removed);
-                return Err(e);
-            }
-        };
+            })?;
         Ok((
             source,
             out,
@@ -1861,11 +1837,10 @@ fn frame_thread(
     drop(mmcss);
     // Discarded while the clip was being finished: no remux, no thumbnail.
     if ending() == DISCARD || ctx.rx.try_iter().any(|m| matches!(m, ToFrames::Discard)) {
-        remove_clip(&job.out_path, &ctx.ending.clip_removed);
-        if let Some(t) = thumbnail {
-            let _ = t.join();
-            remove_clip(&job.thumbnail_path, &ctx.ending.thumbnail_removed);
+        if thumbnail.is_some() {
+            return unkept(MediaError::Cancelled, thumbnail);
         }
+        remove_clip(&job.out_path, &ctx.ending.clip_removed);
         return Err(MediaError::Cancelled);
     }
     let t0 = Instant::now();
@@ -1885,9 +1860,7 @@ fn frame_thread(
         _ => None,
     };
     if ending() == DISCARD {
-        remove_clip(&job.out_path, &ctx.ending.clip_removed);
-        remove_clip(&job.thumbnail_path, &ctx.ending.thumbnail_removed);
-        return Err(MediaError::Cancelled);
+        return unkept(MediaError::Cancelled, None);
     }
     tracing::info!(
         reason = ?done.reason,

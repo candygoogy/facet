@@ -30,10 +30,10 @@ use crate::uia::{Client, ProbePart};
 /// The visible frame of top-level window `hwnd`, or `None` when it is gone or cloaked.
 pub(super) fn top_level_bounds(hwnd: HWND) -> Option<Rect> {
     let raw = window_rect(hwnd)?;
-    if crate::windows::is_cloaked(hwnd) {
+    if snip_win::is_cloaked(hwnd) {
         return None;
     }
-    let bounds = frame_bounds(hwnd, raw);
+    let bounds = snip_win::extended_frame(hwnd).unwrap_or(raw);
     (!bounds.is_empty()).then_some(bounds)
 }
 

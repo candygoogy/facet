@@ -15,9 +15,6 @@ use snip_geometry::Rect;
 use snip_win::WinError;
 use tracing::warn;
 use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
-};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
 };
@@ -25,8 +22,8 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWi
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-    OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    EVENT_SYSTEM_MINIMIZESTART, GetWindowThreadProcessId, IsIconic, IsWindow, OBJID_WINDOW,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
 thread_local! {
@@ -154,50 +151,12 @@ pub fn spot(hwnd: u64) -> Spot {
         return Spot::Gone;
     }
     // SAFETY: as above.
-    if unsafe { IsIconic(h) }.as_bool() || cloaked(h) {
+    if unsafe { IsIconic(h) }.as_bool() || snip_win::is_cloaked(h) {
         return Spot::Hidden;
     }
-    bounds(h).map_or(Spot::Gone, Spot::At)
-}
-
-fn cloaked(h: HWND) -> bool {
-    let mut cloaked = 0u32;
-    // SAFETY: DWMWA_CLOAKED writes one DWORD to the pointer, whose size is given.
-    let read = unsafe {
-        DwmGetWindowAttribute(
-            h,
-            DWMWA_CLOAKED,
-            (&raw mut cloaked).cast(),
-            size_of::<u32>() as u32,
-        )
-    };
-    read.is_ok() && cloaked != 0
-}
-
-/// The window's visible frame (without the invisible resize borders), as the recording
-/// sees it; the whole window rectangle when DWM cannot say.
-fn bounds(h: HWND) -> Option<Rect> {
-    let mut r = RECT::default();
-    // SAFETY: DWMWA_EXTENDED_FRAME_BOUNDS writes one RECT to the pointer, whose size is
-    // given.
-    let dwm = unsafe {
-        DwmGetWindowAttribute(
-            h,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            (&raw mut r).cast(),
-            size_of::<RECT>() as u32,
-        )
-    };
-    if dwm.is_err() {
-        // SAFETY: `r` is a valid out pointer.
-        unsafe { GetWindowRect(h, &mut r) }.ok()?;
-    }
-    Some(Rect {
-        left: r.left,
-        top: r.top,
-        right: r.right,
-        bottom: r.bottom,
-    })
+    snip_win::extended_frame(h)
+        .or_else(|| snip_win::window_rect(h))
+        .map_or(Spot::Gone, Spot::At)
 }
 
 /// The monitor that holds most of `area` (or the nearest one).

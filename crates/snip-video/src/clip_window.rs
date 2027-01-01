@@ -44,9 +44,8 @@ use snip_render::{
     Renderer, TIP, Target, TextAlign, TextStyle, TimelineBar, TimelineView, ToastAnchor, ToastKind,
     ToastMessage, ToastSide, ToastText, Tooltip, UNFOLD, VolumeFlyout, bar_toast, bar_toast_rect,
     bar_toast_replaced, clip_bar, decelerate, decelerate_inverse, format_elapsed, format_exact,
-    measure_toast_text, paint_bar_toast, paint_bar_toast_replacing, paint_tooltip_with,
-    replace_progress, timeline_bar, toast_gone, toast_leaves, toast_moving, tooltip_above,
-    tooltip_for, volume_flyout,
+    measure_toast_text, paint_bar_toast, paint_bar_toast_replacing, replace_progress, timeline_bar,
+    toast_gone, toast_leaves, toast_moving, tooltip_above, tooltip_for, volume_flyout,
 };
 use snip_win::{RecycleError, WinError};
 use tracing::{info, warn};
@@ -173,98 +172,34 @@ const TOAST_INSET_DIP: f32 = 4.0;
 /// renderer's flyouts.
 pub(super) use snip_render::ScalarBlend;
 
-/// One icon button's glyph cross-fading over [`STATE_BLEND`] (83 ms decelerate).
+/// A glyph or control state blending over [`STATE_BLEND`] (83 ms decelerate), reversible.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct GlyphSwap {
-    from: char,
-    to: char,
+struct Swap<S> {
+    from: S,
+    to: S,
     since: Option<Instant>,
 }
 
-impl GlyphSwap {
-    pub(super) const fn new(glyph: char) -> GlyphSwap {
-        GlyphSwap {
-            from: glyph,
-            to: glyph,
-            since: None,
-        }
-    }
-
-    pub(super) fn snap(&mut self, glyph: char) {
-        self.from = glyph;
-        self.to = glyph;
-        self.since = None;
-    }
-
-    pub(super) fn set(&mut self, glyph: char, now: Instant, animate: bool) {
-        if glyph == self.to {
-            return;
-        }
-        if !animate {
-            self.snap(glyph);
-            return;
-        }
-        let since = match self.since {
-            Some(s) if glyph == self.from => {
-                let elapsed = now.saturating_duration_since(s);
-                if elapsed < STATE_BLEND {
-                    let reached = decelerate(elapsed.as_secs_f32() / STATE_BLEND.as_secs_f32());
-                    let back = STATE_BLEND.mul_f32(decelerate_inverse(1.0 - reached));
-                    now.checked_sub(back).unwrap_or(now)
-                } else {
-                    now
-                }
-            }
-            _ => now,
-        };
-        self.from = self.to;
-        self.to = glyph;
-        self.since = Some(since);
-    }
-
-    pub(super) fn fade_at(&self, now: Instant, animate: bool) -> Option<(char, f32)> {
-        let since = self.since.filter(|_| animate && self.from != self.to)?;
-        let elapsed = now.saturating_duration_since(since);
-        if elapsed >= STATE_BLEND {
-            return None;
-        }
-        let k = decelerate(elapsed.as_secs_f32() / STATE_BLEND.as_secs_f32());
-        (k < 1.0).then_some((self.from, k))
-    }
-
-    pub(super) fn running(&self, now: Instant, animate: bool) -> bool {
-        self.fade_at(now, animate).is_some()
-    }
-}
-
-/// One control's look blending over [`STATE_BLEND`] (83 ms decelerate), reversible.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct StateBlend {
-    from: ControlState,
-    to: ControlState,
-    since: Option<Instant>,
-}
-
-impl StateBlend {
-    pub(super) const fn new(state: ControlState) -> StateBlend {
-        StateBlend {
+impl<S: Copy + PartialEq> Swap<S> {
+    const fn new(state: S) -> Self {
+        Swap {
             from: state,
             to: state,
             since: None,
         }
     }
 
-    pub(super) fn snap(&mut self, state: ControlState) {
+    fn snap(&mut self, state: S) {
         self.from = state;
         self.to = state;
         self.since = None;
     }
 
-    pub(super) fn set(&mut self, state: ControlState, now: Instant, animate: bool) -> bool {
+    fn set(&mut self, state: S, now: Instant, animate: bool) -> bool {
         if state == self.to {
             return false;
         }
-        if !animate || snip_render::button_pace(self.to, state).is_zero() {
+        if !animate {
             self.snap(state);
             return true;
         }
@@ -287,11 +222,11 @@ impl StateBlend {
         true
     }
 
-    pub(super) fn state(&self) -> ControlState {
+    fn state(&self) -> S {
         self.to
     }
 
-    pub(super) fn blend_at(&self, now: Instant, animate: bool) -> Option<(ControlState, f32)> {
+    fn fade_at(&self, now: Instant, animate: bool) -> Option<(S, f32)> {
         let since = self.since.filter(|_| animate && self.from != self.to)?;
         let elapsed = now.saturating_duration_since(since);
         if elapsed >= STATE_BLEND {
@@ -301,8 +236,18 @@ impl StateBlend {
         (k < 1.0).then_some((self.from, k))
     }
 
-    pub(super) fn running(&self, now: Instant, animate: bool) -> bool {
-        self.blend_at(now, animate).is_some()
+    fn running(&self, now: Instant, animate: bool) -> bool {
+        self.fade_at(now, animate).is_some()
+    }
+}
+
+impl Swap<ControlState> {
+    fn set_state(&mut self, state: ControlState, now: Instant, animate: bool) -> bool {
+        self.set(
+            state,
+            now,
+            animate && !snip_render::button_pace(self.to, state).is_zero(),
+        )
     }
 }
 
@@ -1183,8 +1128,8 @@ struct State {
     busy_presence: Presence,
     busy_ghost: Option<String>,
     /// Play/Pause and Volume/Mute glyph cross-fades (83 ms decelerate).
-    play_glyph: GlyphSwap,
-    mute_glyph: GlyphSwap,
+    play_glyph: Swap<char>,
+    mute_glyph: Swap<char>,
     pointer: Option<Point>,
     tracking_leave: bool,
     pressed: Option<ControlId>,
@@ -1196,7 +1141,7 @@ struct State {
     timeline_thumb: ScalarBlend,
     /// Hovered trim handle, and per-handle hover/press blends (`[TrimStart, TrimEnd]`).
     handle_hover: Option<ControlId>,
-    handle_blends: [StateBlend; 2],
+    handle_blends: [Swap<ControlState>; 2],
     flyout: Option<VolumeFlyout>,
     flyout_presence: Presence,
     flyout_anims: BarAnimations,
@@ -1825,8 +1770,8 @@ impl State {
             bar_fed,
             busy_presence: Presence::new(TIP, animate),
             busy_ghost: None,
-            play_glyph: GlyphSwap::new(PLAY_ICON),
-            mute_glyph: GlyphSwap::new(VOLUME_ICON),
+            play_glyph: Swap::new(PLAY_ICON),
+            mute_glyph: Swap::new(VOLUME_ICON),
             pointer: None,
             tracking_leave: false,
             pressed: None,
@@ -1835,7 +1780,7 @@ impl State {
             timeline_track: ScalarBlend::new(4.0, STATE_BLEND),
             timeline_thumb: ScalarBlend::new(6.0, STATE_BLEND),
             handle_hover: None,
-            handle_blends: [StateBlend::new(ControlState::Normal); 2],
+            handle_blends: [Swap::new(ControlState::Normal); 2],
             flyout: None,
             flyout_presence: Presence::new(FLYOUT, animate),
             flyout_anims: BarAnimations::new(animate),
@@ -2442,7 +2387,7 @@ impl State {
             } else {
                 ControlState::Normal
             };
-            dirty |= self.handle_blends[i].set(state, now, self.animate);
+            dirty |= self.handle_blends[i].set_state(state, now, self.animate);
         }
         if dirty {
             self.parts.push(self.timeline_area());
@@ -4042,22 +3987,14 @@ impl State {
             self.tip_presence.set(true, now);
             return Ok(());
         }
-        let reach = self.px(SHADOW_DIP);
-        let window = grow(t.rect, reach);
-        let mut layer = match self.tip.take() {
-            Some(mut l) if l.usable_with(&self.renderer) => {
-                l.place(window)?;
-                l
-            }
-            _ => Layer::new(&self.renderer, w!("Facet tooltip"), window)?,
-        };
-        let local = Tooltip {
-            text: t.text.clone(),
-            rect: t.rect.translate(-window.left, -window.top),
-            crumb: t.crumb,
-        };
-        let (dark, scale, backdrop) = (self.dark, self.scale, &self.tip_backdrop);
-        layer.paint(|p| paint_tooltip_with(p, &local, dark, scale, 1.0, backdrop))?;
+        let (_, layer) = crate::layer::tooltip_layer(
+            &self.renderer,
+            self.tip.take(),
+            &t,
+            self.dark,
+            self.scale,
+            &self.tip_backdrop,
+        )?;
         self.tip = Some(layer);
         self.tip_shown = Some(t);
         self.tip_presence.set(true, now);
@@ -4293,7 +4230,7 @@ impl State {
             let handle_looks = [0, 1].map(|i| {
                 (
                     self.handle_blends[i].state(),
-                    self.handle_blends[i].blend_at(now, self.animate),
+                    self.handle_blends[i].fade_at(now, self.animate),
                 )
             });
             let faded =
@@ -4547,16 +4484,13 @@ mod tests {
     #[test]
     fn motion_pass_handle_press_interrupts_hover_at_once() {
         let t = Instant::now();
-        let mut look = StateBlend::new(ControlState::Normal);
-        look.set(ControlState::Hovered, t, true);
+        let mut look = Swap::new(ControlState::Normal);
+        look.set_state(ControlState::Hovered, t, true);
         let down = t + STATE_BLEND / 4;
-        assert!(look.set(ControlState::Pressed, down, true));
+        assert!(look.set_state(ControlState::Pressed, down, true));
         assert!(!look.running(down, true));
-        look.set(ControlState::Hovered, down, true);
-        assert_eq!(
-            look.blend_at(down, true),
-            Some((ControlState::Pressed, 0.0))
-        );
+        look.set_state(ControlState::Hovered, down, true);
+        assert_eq!(look.fade_at(down, true), Some((ControlState::Pressed, 0.0)));
         assert!(!look.running(down + STATE_BLEND, true));
     }
 
@@ -5840,7 +5774,7 @@ mod tests {
     fn glyph_swap_cross_fades_over_83_ms_and_reverses_smoothly() {
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
-        let mut g = GlyphSwap::new(PLAY_ICON);
+        let mut g = Swap::new(PLAY_ICON);
         assert_eq!(g.fade_at(t0, true), None);
         g.set(PAUSE_ICON, t0, true);
         assert_eq!(g.fade_at(t0, true), Some((PLAY_ICON, 0.0)));

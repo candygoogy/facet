@@ -24,9 +24,7 @@ use windows::Win32::Media::Audio::{
     IAudioClient, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
     MMDeviceEnumerator, WAVEFORMATEX, eCapture, eConsole, eRender,
 };
-use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
-};
+use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, GetCurrentThread,
@@ -845,25 +843,6 @@ impl Drop for MmcssGuard {
     }
 }
 
-/// COM for the current thread (multithreaded apartment), undone on drop if it was done.
-struct Com(bool);
-
-impl Com {
-    fn mta() -> Com {
-        // SAFETY: called on a thread this module owns; balanced by `CoUninitialize` on drop.
-        Com(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
-    }
-}
-
-impl Drop for Com {
-    fn drop(&mut self) {
-        if self.0 {
-            // SAFETY: balances the successful `CoInitializeEx` on this same thread.
-            unsafe { CoUninitialize() };
-        }
-    }
-}
-
 /// A thread that keeps an `IMMNotificationClient` registered until dropped.
 struct Watch {
     stop: Option<mpsc::Sender<()>>,
@@ -900,7 +879,7 @@ impl Drop for Watch {
 }
 
 fn watch_thread(changed: Arc<[AtomicBool; 2]>, stopped: mpsc::Receiver<()>) {
-    let _com = Com::mta();
+    let _com = snip_win::Com::init(COINIT_MULTITHREADED).ok();
     let registered = (|| -> windows::core::Result<(IMMDeviceEnumerator, IMMNotificationClient)> {
         // SAFETY: COM is initialised on this thread; the CLSID is the system enumerator's.
         let en: IMMDeviceEnumerator =
@@ -997,34 +976,19 @@ struct Hurry {
 struct PendingStream {
     source: Source,
     ready_rx: mpsc::Receiver<Result<(), Silent>>,
-    rx: mpsc::Receiver<Msg>,
-    recycle_tx: mpsc::SyncSender<Vec<f32>>,
-    stop: Arc<AtomicBool>,
-    stop_event: Arc<WinEvent>,
-    hurry: Arc<Hurry>,
-    thread: JoinHandle<()>,
+    stream: WasapiStream,
 }
 
 impl PendingStream {
-    fn finish(self, deadline: std::time::Instant) -> Result<WasapiStream, Silent> {
+    fn finish(mut self, deadline: std::time::Instant) -> Result<WasapiStream, Silent> {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         match self.ready_rx.recv_timeout(left) {
-            Ok(Ok(())) => Ok(WasapiStream {
-                rx: self.rx,
-                recycle_tx: self.recycle_tx,
-                stop: self.stop,
-                stop_event: self.stop_event,
-                hurry: self.hurry,
-                thread: Some(self.thread),
-            }),
-            Ok(Err(why)) => {
-                let _ = self.thread.join();
-                Err(why)
-            }
+            Ok(Ok(())) => Ok(self.stream),
+            Ok(Err(why)) => Err(why),
             Err(_) => {
                 // A device that hangs: let its thread finish on its own.
-                self.stop.store(true, Ordering::Release);
-                self.stop_event.set();
+                drop(self.stream.thread.take());
+                drop(self.stream);
                 tracing::warn!(source = ?self.source, "opening the sound device timed out");
                 Err(Silent::NoDevice)
             }
@@ -1064,12 +1028,14 @@ impl WasapiStream {
         Ok(PendingStream {
             source,
             ready_rx,
-            rx,
-            recycle_tx,
-            stop,
-            stop_event,
-            hurry,
-            thread,
+            stream: WasapiStream {
+                rx,
+                recycle_tx,
+                stop,
+                stop_event,
+                hurry,
+                thread: Some(thread),
+            },
         })
     }
 
@@ -1220,7 +1186,7 @@ fn capture_thread(source: Source, ends: &Ends<'_>) {
         stop_event,
         hurry,
     } = *ends;
-    let _com = Com::mta();
+    let _com = snip_win::Com::init(COINIT_MULTITHREADED).ok();
     let _mmcss = MmcssGuard::enter(w!("Pro Audio"));
     let (client, capture, data_event) = match open_client(source) {
         Ok(c) => c,

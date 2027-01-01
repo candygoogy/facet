@@ -103,11 +103,7 @@ pub(super) fn memory(args: &Args) -> Result<bool, String> {
         &mut lines,
         |lines| run_phases(args, &ctx, snip, lines),
         || {
-            sys::empty_clipboard();
-            match &backup {
-                Some(b) if sys::restore_clipboard(b) => {}
-                _ => eprintln!("harness: the clipboard could not be put back"),
-            }
+            super::put_clipboard_back(backup.as_ref());
             keep_only_logs(&args.dir);
         },
     );

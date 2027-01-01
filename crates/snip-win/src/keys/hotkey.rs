@@ -44,20 +44,11 @@ impl HotKeys {
         else {
             return Err(all);
         };
-        match rx.recv() {
-            Ok(Ok(thread_id)) => Ok(HotKeys {
-                thread_id,
-                thread: Some(thread),
-            }),
-            Ok(Err(taken)) => {
-                let _ = thread.join();
-                Err(taken)
-            }
-            Err(_) => {
-                let _ = thread.join();
-                Err(all)
-            }
-        }
+        let (thread_id, thread) = super::wait_ready(rx, thread, || all)?;
+        Ok(HotKeys {
+            thread_id,
+            thread: Some(thread),
+        })
     }
 }
 

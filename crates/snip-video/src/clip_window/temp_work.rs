@@ -259,26 +259,6 @@ pub(crate) fn say_not_saved(to: &Path) {
 /// asks whether to stop.
 const COPY_BLOCK: usize = 256 * 1024;
 
-/// Temporary file path beside `to` for a Save as copy, bounded below Windows' `MAX_PATH`
-/// while remaining recognizable to [`temp_owner`].
-pub(super) fn save_temp_path(to: &Path) -> std::path::PathBuf {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let name = to
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if !name.is_empty() && name.len() <= 64 && !name.starts_with('~') {
-        let candidate = to.with_file_name(format!("~{name}.{pid}-{n}.facet-tmp"));
-        if candidate.as_os_str().len() <= 240 {
-            return candidate;
-        }
-    }
-    // Not the name snip-media falls back to: both count for themselves.
-    to.with_file_name(format!("~facet-copy.{pid}-{n}.facet-tmp"))
-}
-
 /// Save as from `src` to `to` through a temporary file in `to`'s folder, so a failed or
 /// cut copy leaves nothing half-written: in blocks, each told to `progressed`, stopping when
 /// `cut` says so; then synced and moved over `to` (the dialog asked before replacing a
@@ -290,16 +270,17 @@ pub(crate) fn copy_through_temp(
     progressed: &dyn Fn(),
 ) -> bool {
     let to = destination.path();
-    let (temp, file) = match snip_media::reserve_temporary(|| save_temp_path(to)) {
-        Ok(reserved) => reserved,
-        Err(e) => {
-            warn!(
-                code = e.raw_os_error(),
-                "clip: cannot create temporary copy"
-            );
-            return false;
-        }
-    };
+    let (temp, file) =
+        match snip_media::reserve_temporary(|| snip_media::temporary_path(to, "facet-tmp")) {
+            Ok(reserved) => reserved,
+            Err(e) => {
+                warn!(
+                    code = e.raw_os_error(),
+                    "clip: cannot create temporary copy"
+                );
+                return false;
+            }
+        };
     let done = write_blocks(src, file, cut, progressed).and_then(|()| destination.place(&temp));
     if let Err(e) = &done {
         warn!(code = e.raw_os_error(), "clip: cannot save copy");
@@ -481,7 +462,7 @@ not toml = = ="
             "c".repeat(68)
         );
         let deep = Path::new(&deep_dir).join("Screen Recording 2026-12-25 123456.mp4");
-        let temp = save_temp_path(&deep);
+        let temp = snip_media::temporary_path(&deep, "facet-tmp");
         assert!(temp.as_os_str().len() < 260, "{}", temp.display());
         assert_eq!(
             temp_owner(&temp.file_name().unwrap_or_default().to_string_lossy()),
@@ -564,7 +545,7 @@ not toml = = ="
         let dir = TestDir::new("copy-collision");
         for name in ["clip.mp4".to_owned(), format!("{}.mp4", "v".repeat(70))] {
             let to = dir.join(name);
-            let sample = save_temp_path(&to);
+            let sample = snip_media::temporary_path(&to, "facet-tmp");
             let text = sample.to_string_lossy();
             let (prefix, tail) = text
                 .trim_end_matches(".facet-tmp")

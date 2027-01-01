@@ -59,54 +59,15 @@ pub(crate) fn take(path: &Path) -> Option<Held> {
 }
 
 /// The mutex's name for `path` in Facet's private namespace, which no lower program and no
-/// other account can take first (`snip_names::private`); the session name ([`name`]) when
+/// other account can take first (`snip_names::private`); the session name (`Local`) when
 /// that namespace cannot be made.
 fn private_name(path: &Path) -> String {
-    let session = name(path);
-    let short = session.strip_prefix(r"Local\").unwrap_or(&session);
-    snip_names::private(short).unwrap_or(session)
-}
-
-/// The mutex's session name for `path`: in the session's namespace and named after the file (the
-/// file is the user's own, so the lock is too), as a hash, since a name holds no `\`.
-fn name(path: &Path) -> String {
-    // FNV-1a: the same in every build, unlike `DefaultHasher`, so Core and `snip-ui` agree.
-    // Stream directly over chars to avoid allocating intermediate normalized strings.
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    let mut buf = [0u8; 4];
-    for c in path.to_string_lossy().chars() {
-        let c = if c == '/' { '\\' } else { c };
-        if c.is_ascii() {
-            let b = c.to_ascii_lowercase() as u8;
-            hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-        } else {
-            for lc in c.to_lowercase() {
-                for &b in lc.encode_utf8(&mut buf).as_bytes() {
-                    hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-                }
-            }
-        }
-    }
-    format!(r"Local\Facet-settings-{hash:016x}")
+    snip_names::path_lock_name(path, "Facet-settings")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_name_is_the_files_whatever_its_case_or_slashes() {
-        let a = name(Path::new(r"C:\Users\u\AppData\Roaming\Facet\settings.toml"));
-        assert_eq!(
-            a,
-            name(Path::new("c:/users/U/AppData/Roaming/Facet/settings.toml"))
-        );
-        assert_ne!(
-            a,
-            name(Path::new(r"C:\Users\v\AppData\Roaming\Facet\settings.toml"))
-        );
-        assert!(a.starts_with(r"Local\Facet-settings-") && !a[6..].contains('\\'));
-    }
 
     /// The lock is not the session name a lower program could hold first.
     #[test]

@@ -122,14 +122,6 @@ fn rejected_settings_do_not_echo_the_value() {
     assert!(!events.contains("private-sentinel"));
 }
 
-/// The helper's single instance: `snip-video`, a test copy's its own.
-pub fn instance_name() -> String {
-    match data_dir_override() {
-        Some(dir) => format!("snip-video-{}", snip_ipc::data_dir_instance(&dir)),
-        None => "snip-video".to_owned(),
-    }
-}
-
 /// Core's pipe, for this session and data folder.
 pub fn core_pipe() -> Option<String> {
     match snip_ipc::session_pipe_name(data_dir_override().as_deref()) {

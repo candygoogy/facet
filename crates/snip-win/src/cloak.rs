@@ -26,7 +26,7 @@ pub fn cloak_window(hwnd: isize) -> bool {
 }
 
 /// Whether DWM hides the window. A failed query counts as visible.
-pub(crate) fn is_cloaked(h: HWND) -> bool {
+pub fn is_cloaked(h: HWND) -> bool {
     let mut cloaked = 0u32;
     // SAFETY: DWMWA_CLOAKED writes one u32 to the pointer, whose size is given.
     let read = unsafe {

@@ -4,7 +4,6 @@
 
 #![allow(unsafe_code)]
 
-use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -838,111 +837,90 @@ fn encode(
     with_decoder(
         &cancelled,
         move || {
-            let _mf = match MfRuntime::start() {
-                Ok(m) => m,
-                Err(e) => {
-                    let _ = meta_tx.send(Err(e));
-                    return;
+            let mut sent_meta = false;
+            let mut decode = || -> Result<(), MediaError> {
+                let _mf = MfRuntime::start()?;
+                let mut video = VideoIn::open(url_ref)?;
+                let fps = video.fps;
+                if !valid_trim(range, frame_count(video.duration, fps)) {
+                    return Err(MediaError::Unsupported(
+                        "the trim range is outside the clip",
+                    ));
                 }
-            };
-            let mut video = match VideoIn::open(url_ref) {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = meta_tx.send(Err(e));
-                    return;
+                let t0 = time_of(range.first, fps);
+                let t1 = end_of(fps);
+                let last_tick = match head {
+                    // The key frame is strictly after the cut and starts the tail.
+                    Some(h) => h.until - 1,
+                    None => last_time_of(range.last, fps),
+                };
+                if sound && t1 - t0 < TOO_SHORT {
+                    return Err(MediaError::TooShort);
                 }
-            };
-            let fps = video.fps;
-            if !valid_trim(range, frame_count(video.duration, fps)) {
-                let _ = meta_tx.send(Err(MediaError::Unsupported(
-                    "the trim range is outside the clip",
-                )));
-                return;
-            }
-            let t0 = time_of(range.first, fps);
-            let t1 = end_of(fps);
-            let last_tick = match head {
-                // The key frame is strictly after the cut and starts the tail.
-                Some(h) => h.until - 1,
-                None => last_time_of(range.last, fps),
-            };
-            if sound && t1 - t0 < TOO_SHORT {
-                let _ = meta_tx.send(Err(MediaError::TooShort));
-                return;
-            }
-            let span = t1 - t0;
-            let meta = VideoMeta {
-                fps,
-                bitrate: video.bitrate,
-                predicted_out: video.predicted_out,
-            };
-            if meta_tx.send(Ok(meta)).is_err() {
-                return;
-            }
-            if cancel_ref.load(Ordering::Acquire) {
-                return;
-            }
-
-            // Decode and repack frames in parallel with `Writer::create` and `WriteSample`.
-            let (first, mut next_frame) = match video.start_at(range.first, t0) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    let _ = frame_tx.send(Err(e));
-                    return;
+                let span = t1 - t0;
+                let meta = VideoMeta {
+                    fps,
+                    bitrate: video.bitrate,
+                    predicted_out: video.predicted_out,
+                };
+                if meta_tx.send(Ok(meta)).is_err() {
+                    return Ok(());
                 }
-            };
-            let mut cur = match video.repack(&first) {
-                Ok(s) => Some((0i64, s, first.time + first.duration - t0, video.out)),
-                Err(e) => {
-                    let _ = frame_tx.send(Err(e));
-                    return;
-                }
-            };
-            while let Some((at, sample, end, out_size)) = cur.take() {
+                sent_meta = true;
                 if cancel_ref.load(Ordering::Acquire) {
-                    return;
+                    return Ok(());
                 }
-                let (following, continues) = match next_frame.take() {
-                    Some(f) if f.time <= last_tick => (Some(f), true),
-                    Some(_) => (None, true),
-                    None => (None, false),
-                };
-                let until = match &following {
-                    Some(f) => f.time - t0,
-                    // The source goes on past `last` (or gives the frame no duration): the last
-                    // frame lasts to the end of the range, as the sound does.
-                    None if continues || end <= at => span,
-                    None => end.min(span),
-                };
-                let ready = ReadyFrame {
-                    at,
-                    duration: (until - at).max(1),
-                    until,
-                    sample: SendSample(sample),
-                    out_size,
-                };
-                if frame_tx.send(Ok(ready)).is_err() {
-                    return;
-                }
-                if let Some(f) = following {
+
+                // Decode and repack frames in parallel with `Writer::create` and `WriteSample`.
+                let (first, mut next_frame) = video.start_at(range.first, t0)?;
+                let mut cur = Some((
+                    0i64,
+                    video.repack(&first)?,
+                    first.time + first.duration - t0,
+                    video.out,
+                ));
+                while let Some((at, sample, end, out_size)) = cur.take() {
                     if cancel_ref.load(Ordering::Acquire) {
-                        return;
+                        return Ok(());
                     }
-                    let repacked = match video.repack(&f) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            let _ = frame_tx.send(Err(e));
-                            return;
-                        }
+                    let (following, continues) = match next_frame.take() {
+                        Some(f) if f.time <= last_tick => (Some(f), true),
+                        Some(_) => (None, true),
+                        None => (None, false),
                     };
-                    cur = Some((f.time - t0, repacked, f.time + f.duration - t0, video.out));
-                    next_frame = match video.read() {
-                        Ok(n) => n,
-                        Err(e) => {
-                            let _ = frame_tx.send(Err(e));
-                            return;
-                        }
+                    let until = match &following {
+                        Some(f) => f.time - t0,
+                        // The source goes on past `last` (or gives the frame no duration): the last
+                        // frame lasts to the end of the range, as the sound does.
+                        None if continues || end <= at => span,
+                        None => end.min(span),
                     };
+                    let ready = ReadyFrame {
+                        at,
+                        duration: (until - at).max(1),
+                        until,
+                        sample: SendSample(sample),
+                        out_size,
+                    };
+                    if frame_tx.send(Ok(ready)).is_err() {
+                        return Ok(());
+                    }
+                    if let Some(f) = following {
+                        if cancel_ref.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        let repacked = video.repack(&f)?;
+                        cur = Some((f.time - t0, repacked, f.time + f.duration - t0, video.out));
+                        next_frame = video.read()?;
+                    }
+                }
+                Ok(())
+            };
+            if let Err(error) = decode() {
+                if sent_meta {
+                    let _ = frame_tx.send(Err(error));
+                } else {
+                    let _ = meta_tx.send(Err(error));
                 }
             }
         },
@@ -1087,22 +1065,6 @@ fn even_shown_size(t: &IMFMediaType) -> Option<Size> {
     Some(even_size(shown))
 }
 
-/// Returns `true` when `buf` has COM reference count 1, meaning neither a queued `ReadyFrame`
-/// nor the sink writer's async encoder MFT still holds a reference to it.
-///
-/// # Safety
-/// `buf` must be a live `IMFMediaBuffer` created by `MFCreateMemoryBuffer` (atomic refcount).
-unsafe fn is_unique_buffer(buf: &IMFMediaBuffer) -> bool {
-    // SAFETY: `buf` is a live COM interface; `AddRef` followed immediately by `Release` leaves
-    // the atomic refcount unchanged and returns the exact remaining count.
-    unsafe {
-        let raw = buf.as_raw();
-        let vtbl = &buf.vtable().base__;
-        (vtbl.AddRef)(raw);
-        (vtbl.Release)(raw) == 1
-    }
-}
-
 /// The source's video, decoded to NV12 in memory.
 struct VideoIn {
     reader: IMFSourceReader,
@@ -1116,7 +1078,7 @@ struct VideoIn {
     /// The current type's layout; `None` until read, and again after a type change.
     layout: Option<Layout>,
     /// Pooled system-memory NV12 buffers reused once their COM refcount drops back to 1.
-    repack_pool: VecDeque<(u32, IMFMediaBuffer)>,
+    repack_pool: Vec<IMFMediaBuffer>,
 }
 
 impl VideoIn {
@@ -1164,7 +1126,7 @@ impl VideoIn {
                 predicted_out,
                 out: Size::default(),
                 layout: None,
-                repack_pool: VecDeque::new(),
+                repack_pool: Vec::new(),
             })
         }
     }
@@ -1241,22 +1203,6 @@ impl VideoIn {
                 .map_err(mf("GetCurrentMediaType"))?;
             picture_layout(&t)
         }
-    }
-
-    /// Acquires a pooled `IMFMediaBuffer` of `len` bytes that is no longer referenced by the
-    /// encoder thread or async MFT, or allocates a fresh one when all pooled buffers are in use.
-    fn acquire_repack_buffer(&mut self, len: u32) -> windows::core::Result<IMFMediaBuffer> {
-        // Drop any stale buffers from an earlier picture size.
-        self.repack_pool.retain(|(size, _)| *size == len);
-        if let Some(pos) = self.repack_pool.iter().position(|(_, buf)| {
-            // SAFETY: every buffer in `repack_pool` was created by `MFCreateMemoryBuffer`.
-            unsafe { is_unique_buffer(buf) }
-        }) && let Some((_, buf)) = self.repack_pool.remove(pos)
-        {
-            return Ok(buf);
-        }
-        // SAFETY: plain Media Foundation allocation for `len` bytes.
-        unsafe { MFCreateMemoryBuffer(len) }
     }
 
     /// `f` as a tight NV12 sample of the written size (the decoder's padding rows and columns
@@ -1342,38 +1288,45 @@ impl VideoIn {
                 s.AddBuffer(&src).map_err(mf("AddBuffer"))?;
                 return Ok(s);
             }
-            let copied = self.acquire_repack_buffer(len).and_then(|buf| {
-                let mut p = std::ptr::null_mut();
-                buf.Lock(&mut p, None, None)?;
-                if stride_u == w {
-                    // Tightly packed rows may still have padding between the two planes.
-                    std::ptr::copy_nonoverlapping(first, p, y_bytes);
-                    std::ptr::copy_nonoverlapping(first.add(uv_off), p.add(y_bytes), uv_bytes);
-                } else {
-                    for y in 0..h {
-                        std::ptr::copy_nonoverlapping(first.add(y * stride_u), p.add(y * w), w);
-                    }
-                    let src_uv = first.add(uv_off);
-                    let dst_uv = p.add(y_bytes);
-                    for y in 0..uv_rows {
-                        std::ptr::copy_nonoverlapping(
-                            src_uv.add(y * stride_u),
-                            dst_uv.add(y * w),
-                            w,
-                        );
-                    }
-                }
-                buf.Unlock()?;
-                buf.SetCurrentLength(len)?;
-                Ok(buf)
-            });
+            let copied =
+                crate::encoder::reusable_buffer(&mut self.repack_pool, len, REPACK_POOL_CAP)
+                    .and_then(|buf| {
+                        let mut p = std::ptr::null_mut();
+                        buf.Lock(&mut p, None, None)?;
+                        if stride_u == w {
+                            // Tightly packed rows may still have padding between the two planes.
+                            std::ptr::copy_nonoverlapping(first, p, y_bytes);
+                            std::ptr::copy_nonoverlapping(
+                                first.add(uv_off),
+                                p.add(y_bytes),
+                                uv_bytes,
+                            );
+                        } else {
+                            for y in 0..h {
+                                std::ptr::copy_nonoverlapping(
+                                    first.add(y * stride_u),
+                                    p.add(y * w),
+                                    w,
+                                );
+                            }
+                            let src_uv = first.add(uv_off);
+                            let dst_uv = p.add(y_bytes);
+                            for y in 0..uv_rows {
+                                std::ptr::copy_nonoverlapping(
+                                    src_uv.add(y * stride_u),
+                                    dst_uv.add(y * w),
+                                    w,
+                                );
+                            }
+                        }
+                        buf.Unlock()?;
+                        buf.SetCurrentLength(len)?;
+                        Ok(buf)
+                    });
             unlock()?;
             let buf = copied.map_err(mf("NV12 copy"))?;
             let s = MFCreateSample().map_err(mf("MFCreateSample"))?;
             s.AddBuffer(&buf).map_err(mf("AddBuffer"))?;
-            if self.repack_pool.len() < REPACK_POOL_CAP {
-                self.repack_pool.push_back((len, buf));
-            }
             Ok(s)
         }
     }
@@ -1668,6 +1621,18 @@ pub(crate) fn next(
     r: &IMFSourceReader,
     stream: u32,
 ) -> Result<Option<(Ticks, Option<IMFSample>, bool)>, MediaError> {
+    let (flags, time, sample) = read_sample(r, stream)?;
+    if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 && sample.is_none() {
+        return Ok(None);
+    }
+    let type_changed = flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0;
+    Ok(Some((time, sample, type_changed)))
+}
+
+pub(crate) fn read_sample(
+    r: &IMFSourceReader,
+    stream: u32,
+) -> Result<(u32, Ticks, Option<IMFSample>), MediaError> {
     let (mut flags, mut time) = (0u32, 0i64);
     let mut sample = None;
     // SAFETY: every out pointer is valid for the call.
@@ -1685,11 +1650,7 @@ pub(crate) fn next(
     if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
         return Err(MediaError::Encoder("the source reader failed".into()));
     }
-    if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 && sample.is_none() {
-        return Ok(None);
-    }
-    let type_changed = flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0;
-    Ok(Some((time, sample, type_changed)))
+    Ok((flags, time, sample))
 }
 
 /// The new file: H.264 and, when the source has sound, AAC, in a plain MP4.

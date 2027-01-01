@@ -101,8 +101,13 @@ function render(readme, published) {
   const data = {...releaseData(readme, published), ...benchmarkData(readme)};
   data.comparisonNote = data.tested === data.release ? '' : ' The current download is Facet ' + data.release + '.';
   const pages = {};
+  const index = read('src/index.html');
+  data.themeScript = index.match(/<script>.*?<\/script>/s)[0];
+  data.header = index.match(/<header>.*?<\/header>/s)[0].replace(/(<a\b[^>]*\bhref=")#([^"]+)"/g,
+    (_, anchor, section) => anchor + 'index.html' + (section === 'top' ? '' : '#' + section) + '"');
   for (const name of ['index.html','how-we-tested.html']) {
-    pages[name] = read('src/' + name).replace(/\{\{(\w+)\}\}/g, (_, key) => {
+    const source = name === 'index.html' ? index : read('src/' + name);
+    pages[name] = source.replace(/\{\{(\w+)\}\}/g, (_, key) => {
       if (!Object.hasOwn(data, key)) throw Error('Missing template value ' + key);
       return data[key];
     });

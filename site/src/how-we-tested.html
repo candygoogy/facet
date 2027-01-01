@@ -36,16 +36,7 @@
   </script>
   <link rel="apple-touch-icon" href="media/facet.png">
   <link rel="icon" href="media/facet.ico">
-  <script>
-    (() => {
-      const root = document.documentElement;
-      let choice;
-      try { choice = localStorage.getItem('facet-theme'); } catch {}
-      const auto = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-      root.dataset.choice = ['light','dark'].includes(choice) ? choice : 'system';
-      root.dataset.theme = root.dataset.choice === 'system' ? auto : choice;
-    })();
-  </script>
+  {{themeScript}}
   <link rel="stylesheet" href="style.css">
   <script defer src="common.js"></script>
 </head>
@@ -59,27 +50,7 @@
   <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4 4l1.5 1.5m13 13L20 20M4 20l1.5-1.5m13-13L20 4"/></symbol>
 </svg>
 <a class="skip" href="#results-title">Skip to results</a>
-<header>
-  <button class="dismiss" type="button" aria-label="Dismiss navigation" tabindex="-1"></button>
-  <div class="wrap bar">
-    <a class="brand" href="index.html" aria-label="Facet home"><img width="32" height="32" src="media/facet.png" alt="">Facet</a>
-    <nav id="nav" aria-label="Main">
-      <a href="index.html#capture"><span>How it works</span><span>Overview</span></a>
-      <a href="index.html#features">Features</a>
-      <a href="index.html#speed">Speed</a>
-      <a href="index.html#faq">FAQ</a>
-      <a class="menu-download btn" href="index.html#get"><svg aria-hidden="true"><use href="#win"/></svg>Download for Windows</a>
-    </nav>
-    <div class="actions">
-      <button id="theme" class="disc" type="button" aria-label="Theme">
-        <svg class="modes" aria-hidden="true"><use href="#system"/><use href="#sun"/><use href="#moon"/></svg>
-        <span class="hint" aria-hidden="true"><span></span><svg aria-hidden="true"><use href="#down"/></svg><span></span></span>
-      </button>
-      <a class="compact btn" href="index.html#get"><svg aria-hidden="true"><use href="#win"/></svg>Download</a>
-      <button id="menu" class="disc" type="button" aria-expanded="false" aria-controls="nav" aria-label="Open navigation"><span></span></button>
-    </div>
-  </div>
-</header>
+{{header}}
 <main id="top" class="method wrap">
   <a class="source" href="index.html#speed"><svg aria-hidden="true"><use href="#down"/></svg>Back to the comparison</a>
   <h1>How we tested.</h1>

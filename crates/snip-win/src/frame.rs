@@ -52,7 +52,7 @@ pub(crate) fn rect(r: RECT) -> Rect {
 }
 
 /// The whole window, including any invisible resize borders. An empty rectangle is valid.
-pub(crate) fn window_rect(hwnd: HWND) -> Option<Rect> {
+pub fn window_rect(hwnd: HWND) -> Option<Rect> {
     let mut r = RECT::default();
     // SAFETY: `r` is a live local. A vanished window makes the call fail.
     unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
@@ -60,7 +60,7 @@ pub(crate) fn window_rect(hwnd: HWND) -> Option<Rect> {
 }
 
 /// The visible frame without resize borders. Callers choose a fallback if DWM cannot tell.
-pub(crate) fn extended_frame(hwnd: HWND) -> Option<Rect> {
+pub fn extended_frame(hwnd: HWND) -> Option<Rect> {
     let mut r = RECT::default();
     // SAFETY: DWMWA_EXTENDED_FRAME_BOUNDS writes one RECT, passed with its size.
     unsafe {
