@@ -246,24 +246,20 @@ mod tests {
     }
 
     #[test]
-    fn a_signal_just_before_a_refresh_waits_until_just_after_it() {
+    fn only_signals_close_to_a_refresh_wait_until_after_it() {
         let t = 5_000_000;
         let c = measured(t);
         // 0.3 ms before the third refresh after the last sample: wait to 0.1 ms past it.
         let next = t + 3 * PERIOD;
-        let now = next - 3_000;
-        assert_eq!(c.wait_until(now, FREQ), Some(next + 1_000));
-        // Just inside the guard too: 1.59 ms before it.
-        assert_eq!(c.wait_until(next - 15_900, FREQ), Some(next + 1_000));
-    }
-
-    #[test]
-    fn a_signal_early_in_the_refresh_paints_at_once() {
-        let t = 5_000_000;
-        let c = measured(t);
-        // 0.4 ms after a refresh, as the signal normally comes; and 1.7 ms before the next.
-        assert_eq!(c.wait_until(t + PERIOD + 4_000, FREQ), None);
-        assert_eq!(c.wait_until(t + 2 * PERIOD - 17_000, FREQ), None);
+        let after = Some(next + 1_000);
+        for (now, want) in [
+            (next - 3_000, after),
+            (next - 15_900, after),
+            (t + PERIOD + 4_000, None),
+            (t + 2 * PERIOD - 17_000, None),
+        ] {
+            assert_eq!(c.wait_until(now, FREQ), want, "now={now}");
+        }
     }
 
     #[test]

@@ -41,22 +41,29 @@ fn check(job: &RecordJob) -> Result<(), JobError> {
 }
 
 #[test]
-fn good_job_validates() {
-    assert_eq!(check(&job()), Ok(()));
-    let window = RecordJob {
-        target: Target::Window {
-            hwnd: 0x1234,
-            bounds: rect(-50, 10, 650, 510),
-        },
-        ..job()
+fn recording_jobs_require_a_valid_target_and_both_paths_under_recordings() {
+    use JobError::{BadPath, ZoneTooSmall};
+    let zone = |bounds| Target::Zone {
+        monitor: rect(0, 0, 1920, 1080),
+        rect: bounds,
     };
-    assert_eq!(check(&window), Ok(()));
-}
-
-#[test]
-fn path_outside_the_recordings_folder_is_refused() {
+    for (target, want) in [
+        (job().target, Ok(())),
+        (
+            Target::Window {
+                hwnd: 0x1234,
+                bounds: rect(-50, 10, 650, 510),
+            },
+            Ok(()),
+        ),
+        (zone(rect(1800, 100, 2400, 500)), Err(ZoneTooSmall)),
+        (zone(rect(0, 0, 15, 400)), Err(ZoneTooSmall)),
+    ] {
+        let j = RecordJob { target, ..job() };
+        assert_eq!(check(&j), want, "{:?}", j.target);
+    }
     let mut j = job();
-    for bad in [
+    for path in [
         r"C:\Windows\x.mp4",
         r"Screen Recordings\x.mp4",
         r"D:\Videos\Screen Recordings\..\..\x.mp4",
@@ -65,19 +72,13 @@ fn path_outside_the_recordings_folder_is_refused() {
         r"D:\Videos\Screen Recordings",
         r"D:\Videos\Screen Recordings2\x.mp4",
     ] {
-        j.out_path = PathBuf::from(bad);
-        assert_eq!(check(&j), Err(JobError::BadPath), "{bad}");
+        j.out_path = path.into();
+        assert_eq!(check(&j), Err(BadPath), "{path}");
     }
-    let j = RecordJob {
-        thumbnail_path: PathBuf::from(r"D:\Elsewhere\t.png"),
-        ..job()
-    };
-    assert_eq!(check(&j), Err(JobError::BadPath));
-    let j = RecordJob {
-        out_path: PathBuf::from(r"d:\videos\screen recordings\sub\x.MP4"),
-        ..job()
-    };
-    assert_eq!(check(&j), Ok(()));
+    j.out_path = r"d:\videos\screen recordings\sub\x.MP4".into();
+    assert_eq!(check(&j), Ok(()), "case and subfolder");
+    j.thumbnail_path = r"D:\Elsewhere\t.png".into();
+    assert_eq!(check(&j), Err(BadPath), "thumbnail");
 }
 
 /// A clip made with auto-save off lies in the data folder's temporary recordings folder; a
@@ -100,18 +101,6 @@ fn a_temporary_clip_is_one_of_the_temporary_folder() {
     // A job into it passes when it is the folder named for the clip.
     let j = RecordJob { out_path, ..job() };
     assert_eq!(validate(&j, &temp, data), Ok(()));
-}
-
-#[test]
-fn zone_outside_its_monitor_is_refused() {
-    let mut j = job();
-    for bounds in [rect(1800, 100, 2400, 500), rect(0, 0, 15, 400)] {
-        j.target = Target::Zone {
-            monitor: rect(0, 0, 1920, 1080),
-            rect: bounds,
-        };
-        assert_eq!(check(&j), Err(JobError::ZoneTooSmall), "{bounds:?}");
-    }
 }
 
 #[test]

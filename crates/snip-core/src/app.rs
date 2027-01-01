@@ -13414,70 +13414,39 @@ mod tests {
     }
 
     #[test]
-    fn prt_scn_takes_the_whole_screen_at_once() {
+    fn print_screen_takes_all_monitors_or_only_the_visible_window_frame() {
         let layout = two_monitors();
-        let all = layout.virtual_bounds();
-        assert_eq!(
-            instant_region(Start::Instant(InstantRequest::new(None, 1)), &layout, None),
-            Some(all)
-        );
-        assert_eq!(
-            all,
-            Rect {
-                left: 0,
-                top: 0,
-                right: 4480,
-                bottom: 1440
-            }
-        );
-    }
-
-    #[test]
-    fn alt_prt_scn_instant_region_cuts_window_frame_to_screens() {
-        let layout = two_monitors();
-        // Window spanning both monitors, overhanging top edge.
         let frame = Rect {
             left: 1600,
             top: -40,
             right: 2400,
             bottom: 900,
         };
-        assert_eq!(
-            instant_region(
-                Start::Instant(InstantRequest::new(Some(1), 1)),
-                &layout,
-                Some(frame)
-            ),
-            Some(Rect {
-                left: 1600,
-                top: 0,
-                right: 2400,
-                bottom: 900,
-            })
-        );
-        // Window wholly outside monitors returns None.
         let off = Rect {
             left: 5000,
             top: 0,
             right: 5400,
             bottom: 300,
         };
-        assert_eq!(
-            instant_region(
-                Start::Instant(InstantRequest::new(Some(1), 1)),
-                &layout,
-                Some(off)
-            ),
-            None
-        );
-        assert_eq!(
-            instant_region(
-                Start::Instant(InstantRequest::new(Some(1), 1)),
-                &layout,
-                None
-            ),
-            None
-        );
+        let all = Rect {
+            left: 0,
+            top: 0,
+            right: 4480,
+            bottom: 1440,
+        };
+        for (window, bounds, want) in [
+            (None, None, Some(all)),
+            (Some(1), Some(frame), Some(Rect { top: 0, ..frame })),
+            (Some(1), Some(off), None),
+            (Some(1), None, None),
+        ] {
+            let start = Start::Instant(InstantRequest::new(window, 1));
+            assert_eq!(
+                instant_region(start, &layout, bounds),
+                want,
+                "window={window:?} frame={bounds:?}"
+            );
+        }
     }
 
     #[test]
@@ -13593,44 +13562,29 @@ mod tests {
     }
 
     #[test]
-    fn locked_pointer_in_fullscreen_game_takes_focus_to_allow_selection() {
-        use snip_win::NotificationState::{Busy, RunningD3dFullScreen};
-        for state in [Busy, RunningD3dFullScreen] {
-            let covers = state == Busy;
-            for (hidden, clipped, expected) in [
-                // Free pointer, as in the Battlefield 6 menu (log of 2026-11-22).
-                (false, false, Activation::Unfocused),
-                // Clipped (Roblox), hidden (War Thunder), or both need focus to release the lock.
-                (false, true, Activation::Focused),
-                (true, false, Activation::Focused),
-                (true, true, Activation::Focused),
+    fn only_a_fullscreen_game_with_a_free_pointer_keeps_focus() {
+        use Activation::{Focused, Unfocused};
+        use snip_win::NotificationState::{
+            AcceptsNotifications, Busy, PresentationMode, RunningD3dFullScreen,
+        };
+        for (state, covers, free) in [
+            (Busy, true, Unfocused),
+            (RunningD3dFullScreen, false, Unfocused),
+            (Busy, false, Focused),
+            (AcceptsNotifications, true, Focused),
+            (PresentationMode, true, Focused),
+        ] {
+            for (hidden, clipped, want) in [
+                (false, false, free),
+                (false, true, Focused),
+                (true, false, Focused),
+                (true, true, Focused),
             ] {
                 assert_eq!(
                     overlay_activation(&check(state, covers, hidden, clipped)),
-                    expected,
-                    "state={state:?} hidden={hidden} clipped={clipped}"
+                    want,
+                    "{state:?} covers={covers} hidden={hidden} clipped={clipped}"
                 );
-            }
-        }
-    }
-
-    #[test]
-    fn everything_else_gets_the_usual_focused_overlay() {
-        use snip_win::NotificationState::{AcceptsNotifications, Busy, PresentationMode};
-        // A maximised window (the taskbar's strip is left) or the desktop.
-        for (state, covers) in [
-            (Busy, false),
-            (AcceptsNotifications, true),
-            (PresentationMode, true),
-        ] {
-            for hidden in [false, true] {
-                for clipped in [false, true] {
-                    assert_eq!(
-                        overlay_activation(&check(state, covers, hidden, clipped)),
-                        Activation::Focused,
-                        "state={state:?} hidden={hidden} clipped={clipped}"
-                    );
-                }
             }
         }
     }
@@ -13797,31 +13751,69 @@ mod tests {
     }
 
     #[test]
-    fn plain_prt_scn_opens_the_overlay_by_default_and_full_screen_behind_its_switch() {
-        let (hooked, registered) =
-            key_bindings(&snip_settings::Shortcuts::default(), true, false, true);
-        assert!(hooked.contains(&("PrtScn".parse().unwrap(), Trigger::Screenshot)));
-        assert!(hooked.contains(&("Win+Shift+S".parse().unwrap(), Trigger::Screenshot)));
-        assert!(hooked.iter().all(|(_, t)| *t != Trigger::FullScreenNow));
-        // Plain PrtScn goes to the hook, never to a registered hotkey.
-        assert!(
-            registered
-                .iter()
-                .all(|(k, _)| k.key != snip_settings::Key::PrintScreen)
-        );
-        let s = snip_settings::Shortcuts {
-            print_screen_full_screen: true,
-            ..snip_settings::Shortcuts::default()
+    fn print_screen_and_alt_print_screen_follow_independent_switches() {
+        use Trigger::{FullScreenNow, Screenshot, WindowNow};
+        use snip_settings::{Key, Shortcuts};
+        let defaults = Shortcuts::default();
+        let plain = "PrtScn".parse().unwrap();
+        let alt = "Alt+PrtScn".parse().unwrap();
+        let off = Shortcuts {
+            take_print_screen: false,
+            ..defaults
         };
-        let (hooked, _) = key_bindings(&s, true, false, true);
-        assert!(hooked.contains(&("PrtScn".parse().unwrap(), Trigger::FullScreenNow)));
-        assert_eq!(
-            hooked
-                .iter()
-                .filter(|(_, t)| *t == Trigger::FullScreenNow)
-                .count(),
-            1
-        );
+        for (s, want, window) in [
+            (&defaults, Some(Screenshot), true),
+            (
+                &Shortcuts {
+                    print_screen_full_screen: true,
+                    ..defaults
+                },
+                Some(FullScreenNow),
+                true,
+            ),
+            (&off, None, true),
+            (
+                &Shortcuts {
+                    take_window_key: false,
+                    ..off
+                },
+                None,
+                false,
+            ),
+            (
+                &Shortcuts {
+                    take_window_key: false,
+                    ..defaults
+                },
+                Some(Screenshot),
+                false,
+            ),
+        ] {
+            let (hooked, registered) = key_bindings(s, true, false, true);
+            let case = format!("plain={want:?} window={window}");
+            assert!(
+                hooked.contains(&("Win+Shift+S".parse().unwrap(), Screenshot)),
+                "{case}"
+            );
+            assert!(
+                registered.iter().all(|(k, _)| k.key != Key::PrintScreen),
+                "{case}"
+            );
+            let mut expected: Vec<_> = want.map(|t| (plain, t)).into_iter().collect();
+            if window {
+                expected.push((alt, WindowNow));
+            }
+            let actual: Vec<_> = hooked
+                .into_iter()
+                .filter(|(k, t)| {
+                    k.key == Key::PrintScreen || matches!(t, FullScreenNow | WindowNow)
+                })
+                .collect();
+            assert_eq!(actual.len(), expected.len(), "{case}");
+            for binding in expected {
+                assert!(actual.contains(&binding), "{case}");
+            }
+        }
     }
 
     fn alt_print_screen(extra: &str, recording: bool) -> snip_win::Decision {
@@ -13860,150 +13852,82 @@ mod tests {
     }
 
     #[test]
-    fn prt_scn_switch_off_binds_no_plain_prt_scn_and_window_key_is_independent() {
-        let s = snip_settings::Shortcuts {
-            take_print_screen: false,
-            ..snip_settings::Shortcuts::default()
-        };
-        let (hooked, registered) = key_bindings(&s, true, false, true);
-        assert!(
-            !hooked.iter().any(|(k, _)| *k == "PrtScn".parse().unwrap()),
-            "plain PrtScn left to Windows"
-        );
-        assert!(
-            hooked.contains(&("Alt+PrtScn".parse().unwrap(), Trigger::WindowNow)),
-            "Alt+PrtScn stays on by default independently of plain PrtScn"
-        );
-        assert!(
-            registered
-                .iter()
-                .all(|(k, _)| k.key != snip_settings::Key::PrintScreen)
-        );
-
-        let both_off = snip_settings::Shortcuts {
-            take_print_screen: false,
-            take_window_key: false,
-            ..snip_settings::Shortcuts::default()
-        };
-        let (hooked, registered) = key_bindings(&both_off, true, false, true);
-        assert!(
-            hooked
-                .iter()
-                .chain(&registered)
-                .all(|(k, _)| k.key != snip_settings::Key::PrintScreen)
-        );
-
-        let window_off = snip_settings::Shortcuts {
-            take_window_key: false,
-            ..snip_settings::Shortcuts::default()
-        };
-        let (hooked, _) = key_bindings(&window_off, true, false, true);
-        assert!(hooked.contains(&("PrtScn".parse().unwrap(), Trigger::Screenshot)));
-        assert!(hooked.iter().all(|(_, t)| *t != Trigger::WindowNow));
-    }
-
-    #[test]
-    fn win_shift_t_is_taken_only_with_text_recognition_and_its_switch_on() {
-        let win_shift_t: Shortcut = "Win+Shift+T".parse().unwrap();
-        let bound = |s: &snip_settings::Shortcuts, text| {
-            let (hooked, registered) = key_bindings(s, text, false, true);
-            let all = hooked.into_iter().chain(registered);
-            all.filter(|(_, t)| *t == Trigger::TextExtractor)
-                .map(|(k, _)| k)
-                .collect::<Vec<_>>()
-        };
-        let on = snip_settings::Shortcuts::default();
-        assert_eq!(bound(&on, true), [win_shift_t]);
-        // `[text] enabled = false`: the key is left to Windows and other programs.
-        assert_eq!(bound(&on, false), []);
-        let off = snip_settings::Shortcuts {
-            take_text_key: false,
-            ..snip_settings::Shortcuts::default()
-        };
-        assert_eq!(bound(&off, true), []);
-        // It goes to the hook, as Win+Shift+S does.
-        let (hooked, _) = key_bindings(&on, true, false, true);
-        assert!(hooked.contains(&(win_shift_t, Trigger::TextExtractor)));
-    }
-
-    #[test]
-    fn win_shift_c_goes_to_the_hook_only_with_its_switch_on() {
-        let win_shift_c: Shortcut = "Win+Shift+C".parse().unwrap();
-        let bound = |s: &snip_settings::Shortcuts| {
-            let (hooked, registered) = key_bindings(s, false, false, true);
-            assert!(registered.iter().all(|(_, t)| *t != Trigger::ColorPicker));
-            hooked
-                .into_iter()
-                .filter(|(_, t)| *t == Trigger::ColorPicker)
-                .map(|(k, _)| k)
-                .collect::<Vec<_>>()
-        };
-        // On by default, also with text recognition off.
-        assert_eq!(bound(&snip_settings::Shortcuts::default()), [win_shift_c]);
-        let off = snip_settings::Shortcuts {
-            take_picker_key: false,
-            ..snip_settings::Shortcuts::default()
-        };
-        assert_eq!(bound(&off), []);
-    }
-
-    /// Pin from clipboard's key goes to the hook only once it is set, with its switch on
-    /// and Pin to screen on; never as a registered hotkey.
-    #[test]
-    fn the_pin_clipboard_key_goes_to_the_hook_only_when_set_and_on() {
-        let key: Shortcut = "Ctrl+Alt+V".parse().unwrap();
-        let bound = |s: &snip_settings::Shortcuts, pins: bool| {
-            let (hooked, registered) = key_bindings(s, true, false, pins);
-            assert!(registered.iter().all(|(_, t)| *t != Trigger::PinClipboard));
-            hooked
-                .into_iter()
-                .filter(|(_, t)| *t == Trigger::PinClipboard)
-                .map(|(k, _)| k)
-                .collect::<Vec<_>>()
-        };
-        // No key and the switch off by default.
-        assert_eq!(bound(&snip_settings::Shortcuts::default(), true), []);
-        let on = snip_settings::Shortcuts {
+    fn text_picker_and_pin_keys_are_hooked_only_when_enabled_and_configured() {
+        use Trigger::{ColorPicker, PinClipboard, TextExtractor};
+        use snip_settings::Shortcuts;
+        let defaults = Shortcuts::default();
+        let key = "Ctrl+Alt+V".parse().unwrap();
+        let pin = Shortcuts {
             pin_clipboard: Some(key),
             take_pin_clipboard_key: true,
-            ..snip_settings::Shortcuts::default()
+            ..defaults
         };
-        assert_eq!(bound(&on, true), [key]);
-        assert_eq!(bound(&on, false), [], "Pin to screen off");
-        let switch_off = snip_settings::Shortcuts {
+        let no_text = Shortcuts {
+            take_text_key: false,
+            ..defaults
+        };
+        let no_picker = Shortcuts {
+            take_picker_key: false,
+            ..defaults
+        };
+        let no_pin = Shortcuts {
             take_pin_clipboard_key: false,
-            ..on
+            ..pin
         };
-        assert_eq!(bound(&switch_off, true), []);
-        let no_key = snip_settings::Shortcuts {
+        let unset = Shortcuts {
             pin_clipboard: None,
-            ..on
+            ..pin
         };
-        assert_eq!(bound(&no_key, true), []);
+        for (s, text, pins, trigger, want) in [
+            (
+                &defaults,
+                true,
+                true,
+                TextExtractor,
+                Some("Win+Shift+T".parse().unwrap()),
+            ),
+            (&defaults, false, true, TextExtractor, None),
+            (&no_text, true, true, TextExtractor, None),
+            (
+                &defaults,
+                false,
+                true,
+                ColorPicker,
+                Some("Win+Shift+C".parse().unwrap()),
+            ),
+            (&no_picker, false, true, ColorPicker, None),
+            (&defaults, true, true, PinClipboard, None),
+            (&pin, true, true, PinClipboard, Some(key)),
+            (&pin, true, false, PinClipboard, None),
+            (&no_pin, true, true, PinClipboard, None),
+            (&unset, true, true, PinClipboard, None),
+        ] {
+            let (hooked, registered) = key_bindings(s, text, false, pins);
+            let case = format!("{trigger:?} text={text} pins={pins} {s:?}");
+            assert!(registered.iter().all(|(_, t)| *t != trigger), "{case}");
+            let keys: Vec<_> = hooked
+                .into_iter()
+                .filter(|(_, t)| *t == trigger)
+                .map(|(k, _)| k)
+                .collect();
+            assert_eq!(keys, want.as_slice(), "{case}");
+        }
     }
 
-    /// A clipboard picture larger than the graphics card's largest bitmap is scaled down to
-    /// fit it, keeping its shape; one that fits stays as it is.
     #[test]
-    fn a_clipboard_picture_too_large_for_a_bitmap_is_scaled_down() {
+    fn fitting_a_bitmap_caps_either_side_even_when_the_short_side_rounds_up() {
         let size = |w, h| snip_geometry::Size { w, h };
-        let long = fit_bitmap_side(Bitmap::new(size(32_768, 4)));
-        assert_eq!(long.size, size(16_384, 2));
-        let fits = fit_bitmap_side(Bitmap::new(size(16_384, 3)));
-        assert_eq!(fits.size, size(16_384, 3));
-    }
-
-    #[test]
-    fn a_rounded_short_side_does_not_leave_a_pin_over_the_limit() {
-        let size = |w, h| snip_geometry::Size { w, h };
-        let tall = Bitmap::new(size(32, 16_385));
-        let wide = Bitmap::new(size(16_385, 32));
-        assert_eq!(fit_bitmap_side_of(&tall).size, size(32, 16_384));
-        assert_eq!(fit_bitmap_side(wide).size, size(16_384, 32));
-        assert_eq!(
-            fit_bitmap_side_of(&Bitmap::new(size(40, 30))).size,
-            size(40, 30)
-        );
+        for (input, want) in [
+            (size(32_768, 4), size(16_384, 2)),
+            (size(16_384, 3), size(16_384, 3)),
+            (size(32, 16_385), size(32, 16_384)),
+            (size(16_385, 32), size(16_384, 32)),
+            (size(40, 30), size(40, 30)),
+        ] {
+            let bitmap = Bitmap::new(input);
+            assert_eq!(fit_bitmap_side_of(&bitmap).size, want, "borrowed {input:?}");
+            assert_eq!(fit_bitmap_side(bitmap).size, want, "owned {input:?}");
+        }
     }
 
     /// A flattening of a very tall picture (ten bands) on its way for a pin, in a headless
@@ -14153,54 +14077,61 @@ mod tests {
     }
 
     #[test]
-    fn an_extra_key_on_prt_scn_goes_to_the_hook_too() {
-        let s = snip_settings::Shortcuts {
-            extra_screenshot: Some("Ctrl+PrtScn".parse().unwrap()),
-            extra_record: Some("Ctrl+Alt+F10".parse().unwrap()),
-            ..snip_settings::Shortcuts::default()
+    fn extra_shortcuts_use_the_hook_for_print_screen_and_obey_the_record_switch() {
+        use Trigger::{Record, Screenshot};
+        use snip_settings::Shortcuts;
+        let extra = "Ctrl+Alt+F10".parse().unwrap();
+        let on = Shortcuts {
+            extra_record: Some(extra),
+            ..Shortcuts::default()
         };
-        let (hooked, _) = key_bindings(&s, true, false, true);
-        assert!(hooked.contains(&("Ctrl+PrtScn".parse().unwrap(), Trigger::Screenshot)));
-        let extra_screenshot = snip_settings::Shortcuts {
-            extra_screenshot: Some("Ctrl+Alt+F9".parse().unwrap()),
-            ..snip_settings::Shortcuts::default()
-        };
-        assert_eq!(
-            key_bindings(&extra_screenshot, true, false, true).1,
-            [("Ctrl+Alt+F9".parse().unwrap(), Trigger::Screenshot)]
-        );
-    }
-
-    /// The recording keys follow the recording switch. With recording on,
-    /// Win+Shift+R (taken by default) goes to the hook and an extra recording key is
-    /// registered; with `[recording] enabled = false` neither is bound, so Windows' own
-    /// Win+Shift+R works and no failed shortcut names the hidden recording rows.
-    #[test]
-    fn the_record_keys_follow_the_recording_switch() {
-        let s = snip_settings::Shortcuts {
-            extra_record: Some("Ctrl+Alt+F10".parse().unwrap()),
-            ..snip_settings::Shortcuts::default()
-        };
-        assert!(s.take_record_key, "the default takes it");
-        let win_shift_r: Shortcut = "Win+Shift+R".parse().unwrap();
-        let records = |b: &Bindings| {
-            b.iter()
-                .filter(|(_, t)| *t == Trigger::Record)
-                .map(|(k, _)| *k)
-                .collect::<Vec<_>>()
-        };
-        let (hooked, registered) = key_bindings(&s, true, true, true);
-        assert_eq!(records(&hooked), [win_shift_r]);
-        assert_eq!(records(&registered), ["Ctrl+Alt+F10".parse().unwrap()]);
-        let (hooked, registered) = key_bindings(&s, true, false, true);
-        assert_eq!(records(&hooked), []);
-        assert_eq!(records(&registered), []);
-        // Its own switch off: Win+Shift+R stays Windows' with recording on too.
-        let off = snip_settings::Shortcuts {
+        assert!(on.take_record_key);
+        let off = Shortcuts {
             take_record_key: false,
-            ..snip_settings::Shortcuts::default()
+            ..Shortcuts::default()
         };
-        assert_eq!(records(&key_bindings(&off, true, true, true).0), []);
+        let hook = "Ctrl+PrtScn".parse().unwrap();
+        let regular = "Ctrl+Alt+F9".parse().unwrap();
+        let record = "Win+Shift+R".parse().unwrap();
+        for (s, enabled, trigger, hooked, registered) in [
+            (
+                &Shortcuts {
+                    extra_screenshot: Some(hook),
+                    ..on
+                },
+                false,
+                Screenshot,
+                Some(hook),
+                None,
+            ),
+            (
+                &Shortcuts {
+                    extra_screenshot: Some(regular),
+                    ..Shortcuts::default()
+                },
+                false,
+                Screenshot,
+                None,
+                Some(regular),
+            ),
+            (&on, true, Record, Some(record), Some(extra)),
+            (&on, false, Record, None, None),
+            (&off, true, Record, None, None),
+        ] {
+            let (h, r) = key_bindings(s, true, enabled, true);
+            let case = format!("{trigger:?} enabled={enabled} {s:?}");
+            if trigger == Record {
+                assert_eq!(
+                    h.iter().filter(|(_, t)| *t == Record).count(),
+                    usize::from(hooked.is_some()),
+                    "{case}"
+                );
+            }
+            if let Some(key) = hooked {
+                assert!(h.contains(&(key, trigger)), "{case}");
+            }
+            assert_eq!(r, registered.map(|k| (k, trigger)).as_slice(), "{case}");
+        }
     }
 
     /// Only a path. Each test decides if Core starts with a missing or populated folder.
@@ -14421,26 +14352,23 @@ mod tests {
     }
 
     #[test]
-    fn a_capture_goes_from_reading_to_copying_to_answered() {
-        // The toast and card wait while either the readback or its copy is pending.
+    fn only_the_current_capture_advances_and_releases_the_windows() {
         assert!(!Stage::Idle.holds_windows());
         let reading = Stage::Reading(7);
         assert!(reading.holds_windows());
         let copying = reading.read(7);
         assert_eq!(copying, Stage::Copying(7));
         assert!(copying.holds_windows());
-
-        // Either answer releases the windows. A duplicate answer is ignored.
-        let copied = copying.answer(7, true).unwrap();
-        assert_eq!(copied, Stage::Answered(7, true));
-        assert!(!copied.holds_windows());
-        assert_eq!(copied.answer(7, true), None);
-        let failed = copying.answer(7, false).unwrap();
-        assert_eq!(failed, Stage::Answered(7, false));
-        assert!(!failed.holds_windows());
-        // A picture arriving after the clipboard block leaves its answer as it is.
-        assert_eq!(failed.read(7), failed);
         assert_eq!(copying.read(7), Stage::Copying(7));
+        for ok in [true, false] {
+            let answered = Stage::Answered(7, ok);
+            assert_eq!(copying.answer(7, ok), Some(answered), "ok={ok}");
+            assert!(!answered.holds_windows(), "ok={ok}");
+            for stage in [Stage::Idle, Stage::Reading(8), Stage::Copying(8), answered] {
+                assert_eq!(stage.answer(7, ok), None, "{stage:?} ok={ok}");
+                assert_eq!(stage.read(7), stage, "{stage:?}");
+            }
+        }
     }
 
     #[test]
@@ -14486,17 +14414,6 @@ mod tests {
         assert_eq!(waiting.toast, Some((at, ToastSays::TextCopied)));
         assert!(!text.finish(6, false, &mut waiting));
         assert_eq!(waiting.toast, Some((at, ToastSays::TextCopied)));
-    }
-
-    #[test]
-    fn an_earlier_captures_answer_or_picture_changes_nothing() {
-        // Capture 8 was confirmed while capture 7's copy was still with the clipboard.
-        assert_eq!(Stage::Reading(8).answer(7, true), None);
-        assert_eq!(Stage::Copying(8).answer(7, false), None);
-        assert_eq!(Stage::Reading(8).read(7), Stage::Reading(8));
-        // A readback that failed left nothing waiting.
-        assert_eq!(Stage::Idle.read(7), Stage::Idle);
-        assert_eq!(Stage::Idle.answer(7, true), None);
     }
 
     #[test]
@@ -14553,124 +14470,128 @@ mod tests {
     // these rules make the file at capture time and at copy time, with the drawing in it.
 
     #[test]
-    fn save_as_asks_where_and_auto_saves_nothing_besides() {
-        let looked = std::cell::Cell::new(false);
-        let folder = || {
-            looked.set(true);
-            Ok(PathBuf::from(r"D:\shots"))
-        };
-        assert_eq!(file_plan(true, true, folder), FilePlan::AskWhere);
-        assert_eq!(file_plan(true, false, folder), FilePlan::AskWhere);
-        assert!(!looked.get(), "Save As chooses its own destination");
-
-        assert_eq!(file_plan(false, false, folder), FilePlan::Nothing);
-        assert!(!looked.get(), "auto-save is off");
-        assert_eq!(
-            file_plan(false, true, folder),
-            FilePlan::AutoInto(PathBuf::from(r"D:\shots"))
-        );
-        assert!(looked.get());
-    }
-
-    #[test]
-    fn an_unknown_folder_makes_the_card_say_the_save_failed() {
-        let plan = file_plan(false, true, || Err("no Screenshots folder".to_owned()));
-        assert_eq!(plan, FilePlan::Cannot("no Screenshots folder".to_owned()));
-        let mut last = capture(true);
-        if let FilePlan::Cannot(reason) = plan {
-            last.save_failed = Some((SaveFailure::FolderMissing, reason));
-        }
-        assert!(matches!(
-            last.note(),
-            PreviewNote::SaveFailed {
-                kind: SaveFailure::FolderMissing,
-                ..
+    fn only_auto_save_looks_up_the_folder_and_reports_a_missing_one() {
+        use FilePlan::{AskWhere, AutoInto, Cannot, Nothing};
+        let dir = PathBuf::from(r"D:\shots");
+        let missing = "no Screenshots folder";
+        for (ask, auto, expected) in [
+            (true, true, AskWhere),
+            (true, false, AskWhere),
+            (false, false, Nothing),
+            (false, true, AutoInto(dir.clone())),
+            (false, true, Cannot(missing.to_owned())),
+        ] {
+            let mut looked = false;
+            let plan = file_plan(ask, auto, || {
+                looked = true;
+                if matches!(expected, Cannot(_)) {
+                    Err(missing.to_owned())
+                } else {
+                    Ok(dir.clone())
+                }
+            });
+            assert_eq!(plan, expected, "ask={ask} auto={auto}");
+            assert_eq!(looked, !ask && auto, "ask={ask} auto={auto} {plan:?}");
+            if let Cannot(reason) = plan {
+                let mut last = capture(true);
+                last.save_failed = Some((SaveFailure::FolderMissing, reason));
+                assert!(matches!(
+                    last.note(),
+                    PreviewNote::SaveFailed {
+                        kind: SaveFailure::FolderMissing,
+                        ..
+                    }
+                ));
             }
-        ));
+        }
     }
 
     #[test]
-    fn the_card_opens_the_editor_on_its_own_picture_with_the_saved_file() {
-        let mut last = capture(true);
-        // The editor can open on the same picture while the file name is still pending.
-        last.saving = true;
-        let pending = editor_from_card(&last);
-        assert!(Arc::ptr_eq(&pending.picture, &last.bitmap));
-        assert_eq!(pending.file, None);
-        assert!(pending.file_coming);
-
-        last.saving = false;
-        last.saved = Some(PathBuf::from(r"D:\shots\Screenshot 2026-11-26 101500.png"));
-        let from = editor_from_card(&last);
-        // The picture that went to the clipboard and into the file, not a copy.
-        assert!(Arc::ptr_eq(&from.picture, &last.bitmap));
-        assert_eq!(from.file, last.saved);
-        assert!(!from.file_coming);
-    }
-
-    #[test]
-    fn without_a_file_the_editor_opens_untitled() {
-        // Auto-save off (the default): nothing was written.
-        let from = editor_from_card(&capture(false));
-        assert_eq!(from.file, None);
-        assert!(!from.file_coming);
-        // The save failed: the card offers "Save elsewhere"; the editor has no file.
+    fn the_card_opens_its_picture_with_a_saved_pending_or_absent_file() {
+        let mut pending = capture(true);
+        pending.saving = true;
+        let mut saved = capture(true);
+        saved.saved = Some(PathBuf::from(r"D:\shots\Screenshot 2026-11-26 101500.png"));
         let mut failed = capture(true);
         failed.save_failed = Some((SaveFailure::FolderMissing, "the folder is gone".to_owned()));
-        let from = editor_from_card(&failed);
-        assert_eq!(from.file, None);
-        assert!(!from.file_coming);
+        for (case, last) in [
+            ("saving", pending),
+            ("saved", saved),
+            ("failed", failed),
+            ("untitled", capture(false)),
+        ] {
+            let from = editor_from_card(&last);
+            assert!(Arc::ptr_eq(&from.picture, &last.bitmap), "{case}");
+            assert_eq!(from.file, last.saved, "{case}");
+            assert_eq!(from.file_coming, last.saving, "{case}");
+        }
     }
 
     #[test]
-    fn capture_that_went_well_shows_no_preview_with_preview_off() {
-        assert!(!preview_wanted(
-            &PreviewNote::None,
-            &screenshots(false, true)
-        ));
-        assert!(preview_wanted(
-            &PreviewNote::None,
-            &screenshots(true, false)
-        ));
-    }
-
-    #[test]
-    fn errors_show_no_preview_with_preview_errors_off() {
+    fn success_and_errors_follow_separate_preview_settings() {
         let save_failed = PreviewNote::SaveFailed {
             reason: "the folder is gone".to_owned(),
             kind: SaveFailure::FolderMissing,
         };
         for note in [
+            PreviewNote::None,
             PreviewNote::CopyFailed,
             save_failed,
             PreviewNote::MaybeProtected,
         ] {
-            assert!(!preview_wanted(&note, &screenshots(true, false)));
-            assert!(preview_wanted(&note, &screenshots(false, true)));
+            for success in [true, false] {
+                assert_eq!(
+                    preview_wanted(&note, &screenshots(success, !success)),
+                    success == (note == PreviewNote::None),
+                    "{note:?} success={success}"
+                );
+            }
         }
     }
 
     #[test]
-    fn lock_disconnect_sleep_and_display_change_close_the_overlay() {
-        let session = |event: u32| overlay_close_reason(WM_WTSSESSION_CHANGE, event as usize);
-        assert_eq!(session(WTS_SESSION_LOCK), Some(CloseReason::SessionLocked));
+    fn only_lock_disconnect_suspend_and_display_changes_close_the_overlay() {
+        use CloseReason::{DisplayChanged, SessionDisconnected, SessionLocked, Suspending};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
+            PBT_POWERSETTINGCHANGE, WM_TIMER, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT,
+            WTS_SESSION_LOGON, WTS_SESSION_UNLOCK,
+        };
+        for (message, event, want) in [
+            (WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, Some(SessionLocked)),
+            (
+                WM_WTSSESSION_CHANGE,
+                WTS_CONSOLE_DISCONNECT,
+                Some(SessionDisconnected),
+            ),
+            (
+                WM_WTSSESSION_CHANGE,
+                WTS_REMOTE_DISCONNECT,
+                Some(SessionDisconnected),
+            ),
+            (WM_POWERBROADCAST, PBT_APMSUSPEND, Some(Suspending)),
+            (WM_DISPLAYCHANGE, 32, Some(DisplayChanged)),
+            (WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK, None),
+            (WM_WTSSESSION_CHANGE, WTS_CONSOLE_CONNECT, None),
+            (WM_WTSSESSION_CHANGE, WTS_REMOTE_CONNECT, None),
+            (WM_WTSSESSION_CHANGE, WTS_SESSION_LOGON, None),
+            (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC, None),
+            (WM_POWERBROADCAST, PBT_APMRESUMESUSPEND, None),
+            (WM_POWERBROADCAST, PBT_APMPOWERSTATUSCHANGE, None),
+            (WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE, None),
+            (WM_TIMER, PBT_APMSUSPEND, None),
+            (WM_SNIP_WAKE, 0, None),
+        ] {
+            assert_eq!(
+                overlay_close_reason(message, event as usize),
+                want,
+                "message={message} event={event}"
+            );
+        }
         assert_eq!(
-            session(WTS_CONSOLE_DISCONNECT),
-            Some(CloseReason::SessionDisconnected)
+            overlay_close_reason(WM_WTSSESSION_CHANGE, usize::MAX - 8),
+            None
         );
-        assert_eq!(
-            session(WTS_REMOTE_DISCONNECT),
-            Some(CloseReason::SessionDisconnected)
-        );
-        assert_eq!(
-            overlay_close_reason(WM_POWERBROADCAST, PBT_APMSUSPEND as usize),
-            Some(CloseReason::Suspending)
-        );
-        assert_eq!(
-            overlay_close_reason(WM_DISPLAYCHANGE, 32),
-            Some(CloseReason::DisplayChanged)
-        );
-        // The display turning off closes it as a lock does; on or dimmed do not.
         let display = |state| {
             windows_close_reason(
                 WM_POWERBROADCAST,
@@ -14707,47 +14628,6 @@ mod tests {
         assert!(!retry.take_if_idle(false));
         assert!(retry.display_on(true));
         assert!(retry.take_if_idle(false));
-    }
-
-    #[test]
-    fn unlock_connect_resume_and_other_notices_leave_the_overlay_alone() {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
-            PBT_POWERSETTINGCHANGE, WM_TIMER, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT,
-            WTS_SESSION_LOGON, WTS_SESSION_UNLOCK,
-        };
-        for event in [
-            WTS_SESSION_UNLOCK,
-            WTS_CONSOLE_CONNECT,
-            WTS_REMOTE_CONNECT,
-            WTS_SESSION_LOGON,
-        ] {
-            assert_eq!(
-                overlay_close_reason(WM_WTSSESSION_CHANGE, event as usize),
-                None
-            );
-        }
-        for event in [
-            PBT_APMRESUMEAUTOMATIC,
-            PBT_APMRESUMESUSPEND,
-            PBT_APMPOWERSTATUSCHANGE,
-            PBT_POWERSETTINGCHANGE,
-        ] {
-            assert_eq!(
-                overlay_close_reason(WM_POWERBROADCAST, event as usize),
-                None
-            );
-        }
-        assert_eq!(
-            overlay_close_reason(WM_TIMER, PBT_APMSUSPEND as usize),
-            None
-        );
-        assert_eq!(overlay_close_reason(WM_SNIP_WAKE, 0), None);
-        // A wParam too wide to be a notice code is none of them.
-        assert_eq!(
-            overlay_close_reason(WM_WTSSESSION_CHANGE, usize::MAX - 8),
-            None
-        );
     }
 
     /// A lock, a disconnect, sleep or the display turning off, sent
@@ -14903,92 +14783,99 @@ mod tests {
         }
     }
 
-    /// Record the file a restarted Core would find before and after each store write.
-    /// No registry handle, desktop notification or running Core is involved.
-    fn interrupt_installation(removing: bool) {
-        struct Cut {
-            journal: Vec<u8>,
-            values: Values,
-        }
-        struct Traced {
-            file: PathBuf,
-            values: Values,
-            cuts: Rc<RefCell<Vec<Cut>>>,
-        }
-        impl Traced {
-            fn cut(&self) {
-                self.cuts.borrow_mut().push(Cut {
-                    journal: std::fs::read(&self.file).unwrap(),
-                    values: Values(self.values.0.clone()),
-                });
+    #[test]
+    fn install_and_uninstall_keep_all_originals_until_the_last_write_is_checked() {
+        for removing in [false, true] {
+            struct Cut {
+                journal: Vec<u8>,
+                values: Values,
             }
-        }
-        impl Store for Traced {
-            fn read(&self, key: &str, value: &str) -> Option<String> {
-                self.values.read(key, value)
+            struct Traced {
+                file: PathBuf,
+                values: Values,
+                cuts: Rc<RefCell<Vec<Cut>>>,
             }
-            fn write(&mut self, key: &str, value: &str, data: Option<&str>) {
-                self.cut();
-                self.values.write(key, value, data);
-                self.cut();
+            impl Traced {
+                fn cut(&self) {
+                    self.cuts.borrow_mut().push(Cut {
+                        journal: std::fs::read(&self.file).unwrap(),
+                        values: Values(self.values.0.clone()),
+                    });
+                }
             }
-        }
-        let dir = scratch_dir("journal-interruption");
-        let file = dir.join("journal.toml");
-        let cuts = Rc::new(RefCell::new(Vec::new()));
-        let mut original = Values::default();
-        original.write(PRINT_SCREEN.key, PRINT_SCREEN.value, Some("1"));
-        original.write(STARTUP.key, STARTUP.value, Some("earlier command"));
-        original.write(STARTUP.key, "unrelated", Some("untouched"));
-        let mut system = System {
-            journal: Some(Journal::open(&file).unwrap()),
-            store: Box::new(Traced {
-                file: file.clone(),
-                values: Values(original.0.clone()),
-                cuts: Rc::clone(&cuts),
-            }),
-            apply: true,
-            notify_shell: false,
-            exited: true,
-        };
-        let mut settings = Settings::default();
-        settings.shortcuts.always_win_shift_s = true;
-        settings.screenshots.notification = Notification::Windows;
-        settings.shortcuts.take_print_screen = true;
-        settings.general.start_at_sign_in = true;
-        let status = system.apply_choices(&settings, false);
-        assert!(matches!(status, Some(AlwaysStatus::NeedsUserStep(_))));
-        let all = std::fs::read(&file).unwrap();
-        assert_eq!(Journal::open(&file).unwrap().pending().len(), 10);
-        if removing {
-            cuts.borrow_mut().clear();
-            crate::cleanup::undo_system_changes(&dir, system.store.as_mut()).unwrap();
-            assert!(Journal::open(&file).unwrap().pending().is_empty());
-        }
-        drop(system);
-        let cuts = cuts.take();
-        assert_eq!(cuts.len(), 20);
-        for (i, mut cut) in cuts.into_iter().enumerate() {
-            assert!(cut.journal == all, "missing original at step {i}");
-            std::fs::write(&file, cut.journal).unwrap();
-            crate::cleanup::undo_system_changes(&dir, &mut cut.values).unwrap();
+            impl Store for Traced {
+                fn read(&self, key: &str, value: &str) -> Option<String> {
+                    self.values.read(key, value)
+                }
+                fn write(&mut self, key: &str, value: &str, data: Option<&str>) {
+                    self.cut();
+                    self.values.write(key, value, data);
+                    self.cut();
+                }
+            }
+            let dir = scratch_dir("journal-interruption");
+            let file = dir.join("journal.toml");
+            let cuts = Rc::new(RefCell::new(Vec::new()));
+            let mut original = Values::default();
+            original.write(PRINT_SCREEN.key, PRINT_SCREEN.value, Some("1"));
+            original.write(STARTUP.key, STARTUP.value, Some("earlier command"));
+            original.write(STARTUP.key, "unrelated", Some("untouched"));
+            let mut system = System {
+                journal: Some(Journal::open(&file).unwrap()),
+                store: Box::new(Traced {
+                    file: file.clone(),
+                    values: Values(original.0.clone()),
+                    cuts: Rc::clone(&cuts),
+                }),
+                apply: true,
+                notify_shell: false,
+                exited: true,
+            };
+            let mut settings = Settings::default();
+            settings.shortcuts.always_win_shift_s = true;
+            settings.screenshots.notification = Notification::Windows;
+            settings.shortcuts.take_print_screen = true;
+            settings.general.start_at_sign_in = true;
+            let status = system.apply_choices(&settings, false);
             assert!(
-                cut.values.0 == original.0,
-                "wrong final settings at step {i}"
+                matches!(status, Some(AlwaysStatus::NeedsUserStep(_))),
+                "removing={removing}"
             );
-            assert!(Journal::open(&file).unwrap().pending().is_empty());
+            let all = std::fs::read(&file).unwrap();
+            assert_eq!(
+                Journal::open(&file).unwrap().pending().len(),
+                10,
+                "removing={removing}"
+            );
+            if removing {
+                cuts.borrow_mut().clear();
+                crate::cleanup::undo_system_changes(&dir, system.store.as_mut()).unwrap();
+                assert!(
+                    Journal::open(&file).unwrap().pending().is_empty(),
+                    "removing={removing}"
+                );
+            }
+            drop(system);
+            let cuts = cuts.take();
+            assert_eq!(cuts.len(), 20, "removing={removing}");
+            for (i, mut cut) in cuts.into_iter().enumerate() {
+                assert!(
+                    cut.journal == all,
+                    "missing original removing={removing} at step {i}"
+                );
+                std::fs::write(&file, cut.journal).unwrap();
+                crate::cleanup::undo_system_changes(&dir, &mut cut.values).unwrap();
+                assert!(
+                    cut.values.0 == original.0,
+                    "wrong final settings removing={removing} at step {i}"
+                );
+                assert!(
+                    Journal::open(&file).unwrap().pending().is_empty(),
+                    "removing={removing}"
+                );
+            }
+            std::fs::remove_dir_all(dir).unwrap();
         }
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn first_start_records_every_original_before_changing_a_setting() {
-        interrupt_installation(false);
-    }
-
-    #[test]
-    fn uninstall_keeps_every_original_until_the_last_write_is_checked() {
-        interrupt_installation(true);
     }
 
     #[test]

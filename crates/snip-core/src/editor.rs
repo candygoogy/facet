@@ -569,16 +569,10 @@ mod tests {
     }
 
     #[test]
-    fn a_small_picture_is_centred_on_whole_pixels() {
-        let area = rect(0, 48, 1000, 748);
-        let pan = clamp_pan(pt(-500.0, 9999.0), (301.0, 200.0), area);
-        assert_eq!(pan, pt(349.0, 298.0));
-    }
-
-    #[test]
-    fn a_large_picture_keeps_the_canvas_covered() {
+    fn panning_centres_small_dimensions_and_keeps_large_ones_covering_the_canvas() {
         let area = rect(0, 48, 1000, 748);
         for (pan, picture, expected) in [
+            (pt(-500., 9999.), (301., 200.), pt(349., 298.)),
             (pt(-300.0, -100.0), (2000.0, 1500.0), pt(-300.0, -100.0)),
             (pt(50.0, 90.0), (2000.0, 1500.0), pt(0.0, 48.0)),
             (pt(-5000.0, -5000.0), (2000.0, 1500.0), pt(-1000.0, -752.0)),
@@ -598,22 +592,18 @@ mod tests {
         for side in 1..MIN_CROP_PX {
             let narrow = rect(0, 0, side, 80);
             let short = rect(0, 0, 80, side);
-            assert_eq!(
-                drag_crop(narrow, Handle::NW, 1, 5, narrow),
-                rect(0, 5, side, 80)
-            );
-            assert_eq!(
-                drag_crop(narrow, Handle::SE, -1, -5, narrow),
-                rect(0, 0, side, 75)
-            );
-            assert_eq!(
-                drag_crop(short, Handle::NW, 5, 1, short),
-                rect(5, 0, 80, side)
-            );
-            assert_eq!(
-                drag_crop(short, Handle::SE, -5, -1, short),
-                rect(0, 0, 75, side)
-            );
+            for (bounds, handle, x, y, want) in [
+                (narrow, Handle::NW, 1, 5, rect(0, 5, side, 80)),
+                (narrow, Handle::SE, -1, -5, rect(0, 0, side, 75)),
+                (short, Handle::NW, 5, 1, rect(5, 0, 80, side)),
+                (short, Handle::SE, -5, -1, rect(0, 0, 75, side)),
+            ] {
+                assert_eq!(
+                    drag_crop(bounds, handle, x, y, bounds),
+                    want,
+                    "{bounds:?} {handle:?}"
+                );
+            }
         }
     }
 

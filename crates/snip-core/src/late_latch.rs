@@ -266,34 +266,24 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_is_painted_at_once_when_too_little_time_is_left() {
+    fn paint_now_when_time_is_short_or_the_margin_takes_too_much_of_a_refresh() {
         let now = Instant::now();
-        // The 1.5 ms margin can start in the past, too soon to sleep, or far enough
-        // ahead to latch exactly that margin before the compositor's frame.
-        for (target_us, expected) in [
-            (1000, None),
-            (1600, None),
-            (1800, Some(now + us(300))),
-            (4000, Some(now + us(2500))),
+        let p60 = Duration::from_nanos(16_666_667);
+        for (period, until, margin, delay) in [
+            (P240, us(1000), 1500, None),
+            (P240, us(1600), 1500, None),
+            (P240, us(1800), 1500, Some(us(300))),
+            (P240, us(4000), 1500, Some(us(2500))),
+            (P240, P240, 2400, Some(P240 - us(2400))),
+            (P240, P240, 2600, None),
+            (p60, p60, 2600, Some(p60 - us(2600))),
         ] {
             assert_eq!(
-                plan(now, now + us(target_us), P240, us(1500)),
-                expected,
-                "target in {target_us} us"
+                plan(now, now + until, period, us(margin)),
+                delay.map(|d| now + d),
+                "period={period:?} until={until:?} margin={margin}"
             );
         }
-    }
-
-    #[test]
-    fn a_margin_beyond_its_share_of_the_refresh_paints_at_once() {
-        let now = Instant::now();
-        let target = now + P240;
-        // 60 % of 4.17 ms is 2.5 ms.
-        assert!(plan(now, target, P240, us(2400)).is_some());
-        assert_eq!(plan(now, target, P240, us(2600)), None);
-        // At 60 Hz the same margin is fine.
-        let p60 = Duration::from_nanos(16_666_667);
-        assert!(plan(now, now + p60, p60, us(2600)).is_some());
     }
 
     #[test]

@@ -9261,27 +9261,27 @@ mod tests {
     }
 
     #[test]
-    fn failed_save_as_on_a_clean_file_reports_once_and_does_not_need_a_decision() {
-        let e = plain_editor(Some("original.jpg".into()), false);
-        failed_write_at_close(&e);
-        assert!(e.is_open() && !e.asking());
-        assert_eq!(
-            e.toast().as_deref(),
-            Some(SAVE_FAILED.trim_end_matches('.'))
-        );
-        assert!(!e.needs_save_on_exit() && !e.blocks_update());
-        send(&e, WM_CLOSE, 0, Point { x: 0, y: 0 });
-        assert!(!e.is_open());
-    }
-
-    #[test]
-    fn closing_an_unchanged_editor_as_the_save_fails_keeps_the_picture() {
-        let e = plain_editor(None, false);
-        assert!(!e.is_modified());
-        failed_write_at_close(&e);
-        assert!(e.is_open() && e.asking() && e.needs_save_on_exit());
-        e.answer_question_for_tests(CloseChoice::Cancel);
-        assert!(e.is_open());
+    fn a_failed_write_on_close_requires_a_decision_only_without_an_original() {
+        for saved in [true, false] {
+            let e = plain_editor(saved.then(|| "original.jpg".into()), false);
+            assert!(!e.is_modified(), "saved={saved}");
+            failed_write_at_close(&e);
+            assert!(e.is_open(), "saved={saved}");
+            assert_eq!(e.asking(), !saved, "saved={saved}");
+            assert_eq!(e.needs_save_on_exit(), !saved, "saved={saved}");
+            if saved {
+                assert_eq!(
+                    e.toast().as_deref(),
+                    Some(SAVE_FAILED.trim_end_matches('.'))
+                );
+                assert!(!e.blocks_update());
+                send(&e, WM_CLOSE, 0, Point { x: 0, y: 0 });
+                assert!(!e.is_open());
+            } else {
+                e.answer_question_for_tests(CloseChoice::Cancel);
+                assert!(e.is_open());
+            }
+        }
     }
 
     /// Quit asks without a message to the window, so nothing else would paint the question
@@ -10340,32 +10340,28 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_c_after_redact_text_copies_the_picture() {
-        let e = editor_with_text(pattern(400, 300));
-        let (job, reply) = scan(&e);
-        answer(&job, reply, hello_world(), Vec::new());
-        send(&e, WM_RBUTTONUP, 0, over(&e, 90.0, 20.0));
-        click(&e, ControlId::TextMenu(TextMenuItem::RedactText));
-        assert_eq!(redactions(&e).len(), 1);
-        ctrl_c_copies_the_picture(&e, "Redact text");
-    }
-
-    #[test]
-    fn ctrl_c_after_quick_redact_copies_the_picture() {
-        // At once, with every word selected; and when the scan it waited for lands.
-        for waits in [false, true] {
+    fn ctrl_c_after_redacting_copies_the_picture() {
+        for action in ["menu", "quick", "pending"] {
             let e = editor_with_text(pattern(400, 300));
             let (job, reply) = scan(&e);
-            if waits {
-                click(&e, ControlId::QuickRedact);
-                answer(&job, reply, mail_words(), Vec::new());
-            } else {
-                answer(&job, reply, mail_words(), Vec::new());
-                key(&e, EditorKey::SelectAll);
-                click(&e, ControlId::QuickRedact);
+            match action {
+                "menu" => {
+                    answer(&job, reply, hello_world(), Vec::new());
+                    send(&e, WM_RBUTTONUP, 0, over(&e, 90.0, 20.0));
+                    click(&e, ControlId::TextMenu(TextMenuItem::RedactText));
+                }
+                "pending" => {
+                    click(&e, ControlId::QuickRedact);
+                    answer(&job, reply, mail_words(), Vec::new());
+                }
+                _ => {
+                    answer(&job, reply, mail_words(), Vec::new());
+                    key(&e, EditorKey::SelectAll);
+                    click(&e, ControlId::QuickRedact);
+                }
             }
-            assert_eq!(redactions(&e).len(), 1, "waits {waits}");
-            ctrl_c_copies_the_picture(&e, if waits { "waits" } else { "at once" });
+            assert_eq!(redactions(&e).len(), 1, "{action}");
+            ctrl_c_copies_the_picture(&e, action);
         }
     }
 

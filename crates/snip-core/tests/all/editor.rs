@@ -193,36 +193,32 @@ fn a_file_saved_after_opening_names_an_untitled_editor() {
     assert_eq!(e.title(), "Screenshot 2026-11-26 101500.png - Facet");
 }
 
-/// "Settings" in More asks Core for the Settings window, as Snipping Tool's "…" menu has it.
 #[test]
-fn more_menu_opens_settings() {
-    let e = hidden(pattern(400, 300));
-    click(&e, ControlId::More);
-    click(&e, ControlId::MoreSettings);
-    assert_eq!(e.flyout(), None);
-    assert_eq!(e.take_requests(), vec![EditorRequest::OpenSettings]);
-}
-
-/// "Pin to screen" in More asks Core to pin the picture as it is; the window stays, and
-/// gives Core the picture and where it shows.
-#[test]
-fn more_menu_pins_the_picture() {
-    let e = hidden(pattern(400, 300));
-    click(&e, ControlId::More);
-    click(&e, ControlId::MorePin);
-    assert_eq!(e.take_requests(), vec![EditorRequest::Pin]);
-    assert!(e.is_open());
-    let src = e.pin_source().unwrap();
-    assert_eq!(
-        src.part,
-        Rect {
-            left: 0,
-            top: 0,
-            right: 400,
-            bottom: 300
+fn more_opens_settings_or_pins_the_whole_picture() {
+    for (item, request) in [
+        (ControlId::MoreSettings, EditorRequest::OpenSettings),
+        (ControlId::MorePin, EditorRequest::Pin),
+    ] {
+        let e = hidden(pattern(400, 300));
+        click(&e, ControlId::More);
+        click(&e, item);
+        assert_eq!(e.flyout(), None, "{item:?}");
+        assert_eq!(e.take_requests(), [request], "{item:?}");
+        if item == ControlId::MorePin {
+            assert!(e.is_open());
+            let src = e.pin_source().unwrap();
+            assert_eq!(
+                src.part,
+                Rect {
+                    left: 0,
+                    top: 0,
+                    right: 400,
+                    bottom: 300
+                }
+            );
+            assert!(src.shown.width() > 0 && src.shown.height() > 0);
         }
-    );
-    assert!(src.shown.width() > 0 && src.shown.height() > 0);
+    }
 }
 
 /// With Pin to screen off (`[screenshots] pins`), More has no "Pin to screen", and an open
@@ -339,41 +335,34 @@ fn the_select_tool_turns_a_rectangle_by_its_handle_at_any_zoom() {
 }
 
 #[test]
-fn losing_the_capture_drops_the_stroke_under_way() {
-    // Without the screen: the capture's loss is told by its message.
-    let e = hidden(pattern(400, 300));
-    click(&e, ControlId::Pen);
-    send(&e, WM_LBUTTONDOWN, 1, on_picture(&e, 50.0, 50.0));
-    send(&e, WM_MOUSEMOVE, 1, on_picture(&e, 150.0, 60.0));
-    assert_eq!(e.drawing(), (0, true));
-    send(&e, WM_CAPTURECHANGED, 0, Point { x: 0, y: 0 });
-    assert_eq!(e.drawing(), (0, false));
-    // The rest of that press does nothing.
-    send(&e, WM_MOUSEMOVE, 1, on_picture(&e, 160.0, 70.0));
-    send(&e, WM_LBUTTONUP, 0, on_picture(&e, 160.0, 70.0));
-    assert_eq!(e.drawing(), (0, false));
-    assert!(!e.is_modified());
-}
-
-#[test]
-fn a_move_without_the_button_mid_stroke_is_a_lost_release() {
-    // A modal dialog (Ctrl+S, Alt+F4 with the button held) takes
-    // the capture while the window is busy, so no WM_CAPTURECHANGED reaches it; the next
-    // move without the button tells it the release went elsewhere.
-    let e = hidden(pattern(400, 300));
-    click(&e, ControlId::Pen);
-    send(&e, WM_LBUTTONDOWN, 1, on_picture(&e, 50.0, 50.0));
-    send(&e, WM_MOUSEMOVE, 1, on_picture(&e, 150.0, 60.0));
-    assert_eq!(e.drawing(), (0, true));
-    send(&e, WM_MOUSEMOVE, 0, on_picture(&e, 160.0, 70.0));
-    assert_eq!(e.drawing(), (0, false), "the stroke under way is dropped");
-    assert!(!e.is_modified());
-    // The next press draws.
-    drag(
-        &e,
-        &[on_picture(&e, 60.0, 200.0), on_picture(&e, 160.0, 220.0)],
-    );
-    assert_eq!(e.drawing(), (1, false));
+fn losing_capture_or_the_button_discards_the_stroke_in_progress() {
+    for msg in [WM_CAPTURECHANGED, WM_MOUSEMOVE] {
+        let e = hidden(pattern(400, 300));
+        click(&e, ControlId::Pen);
+        send(&e, WM_LBUTTONDOWN, 1, on_picture(&e, 50.0, 50.0));
+        send(&e, WM_MOUSEMOVE, 1, on_picture(&e, 150.0, 60.0));
+        assert_eq!(e.drawing(), (0, true), "message={msg}");
+        let point = if msg == WM_MOUSEMOVE {
+            on_picture(&e, 160., 70.)
+        } else {
+            Point { x: 0, y: 0 }
+        };
+        send(&e, msg, 0, point);
+        assert_eq!(e.drawing(), (0, false), "message={msg}");
+        assert!(!e.is_modified(), "message={msg}");
+        if msg == WM_CAPTURECHANGED {
+            send(&e, WM_MOUSEMOVE, 1, on_picture(&e, 160.0, 70.0));
+            send(&e, WM_LBUTTONUP, 0, on_picture(&e, 160.0, 70.0));
+            assert_eq!(e.drawing(), (0, false));
+            assert!(!e.is_modified());
+        } else {
+            drag(
+                &e,
+                &[on_picture(&e, 60.0, 200.0), on_picture(&e, 160.0, 220.0)],
+            );
+            assert_eq!(e.drawing(), (1, false));
+        }
+    }
 }
 
 #[test]

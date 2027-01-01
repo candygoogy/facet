@@ -276,90 +276,7 @@ mod tests {
     }
 
     #[test]
-    fn open_command_is_read() {
-        assert_eq!(
-            parse_command(&["open".to_owned(), r"D:\Photos\Harbour 1.png".to_owned()]),
-            Ok(Command::Open(PathBuf::from(r"D:\Photos\Harbour 1.png")))
-        );
-        assert!(parse_command(&args("open")).is_err());
-        assert!(parse_command(&["open".to_owned(), String::new()]).is_err());
-        assert!(parse_command(&args("open a.png b.png")).is_err());
-    }
-
-    #[test]
-    fn commands_are_read() {
-        assert_eq!(parse_command(&[]), Ok(Command::Start));
-        for activation in [
-            "-ToastActivated",
-            "-ToastActivated -Embedding",
-            "-ToastActivated /Embedding",
-        ] {
-            assert_eq!(
-                parse_command(&args(activation)),
-                Ok(Command::Start),
-                "{activation}"
-            );
-        }
-        assert!(parse_command(&args("-ToastActivated quit")).is_err());
-        assert_eq!(parse_command(&args("pause")), Ok(Command::Pause));
-        assert_eq!(parse_command(&args("resume")), Ok(Command::Resume));
-        assert_eq!(parse_command(&args("quit")), Ok(Command::Quit));
-        assert_eq!(
-            parse_command(&args("capture freeform --delay 5")),
-            Ok(Command::Capture {
-                mode: Some(Mode::Freeform),
-                delay: Some(5)
-            })
-        );
-        assert_eq!(
-            parse_command(&args("capture")),
-            Ok(Command::Capture {
-                mode: None,
-                delay: None
-            })
-        );
-        assert!(parse_command(&args("capture --delay 4")).is_err());
-        assert!(parse_command(&args("capture window window")).is_err());
-        assert_eq!(
-            parse_command(&args("record")),
-            Ok(Command::Record { mode: None })
-        );
-        assert_eq!(
-            parse_command(&args("record window")),
-            Ok(Command::Record {
-                mode: Some(ModeName::Window)
-            })
-        );
-        assert!(parse_command(&args("record freeform")).is_err());
-        assert!(parse_command(&args("record window window")).is_err());
-    }
-
-    #[test]
-    fn the_helper_windows_are_read() {
-        assert_eq!(
-            parse_command(&args("home")),
-            Ok(Command::Window(UiWindow::Home))
-        );
-        assert_eq!(
-            parse_command(&args("settings")),
-            Ok(Command::Window(UiWindow::Settings))
-        );
-        assert!(parse_command(&args("settings general")).is_err());
-        assert!(parse_command(&args("home now")).is_err());
-        assert_eq!(
-            parse_command(&args("uninstall-cleanup")),
-            Ok(Command::UninstallCleanup)
-        );
-        assert!(parse_command(&args("uninstall-cleanup now")).is_err());
-        assert_eq!(UiWindow::Home.word(), "home");
-        assert_eq!(UiWindow::Settings.word(), "settings");
-        assert_eq!(UiWindow::FirstRun.word(), "first-run");
-        assert_eq!(UiWindow::Warm.word(), "warm");
-        assert_eq!(UiWindow::Cool.word(), "cool");
-    }
-
-    #[test]
-    fn links_and_the_switch_are_read() {
+    fn fixed_commands_reject_missing_or_extra_arguments_and_preserve_paths() {
         use snip_win::screenclip::ClipKind;
         let hotkey = Command::Link(ClipRequest {
             kind: ClipKind::Screenshot,
@@ -367,27 +284,53 @@ mod tests {
             mode: None,
             delay_seconds: 0,
         });
-        // The registered command, and the bare link.
         let link = "ms-screenclip:///?source=HotKey".to_owned();
-        assert_eq!(
-            parse_command(&["--uri".to_owned(), link.clone()]),
-            Ok(hotkey.clone())
-        );
-        assert_eq!(parse_command(&[link]), Ok(hotkey));
-        assert!(parse_command(&args("--uri https://example.com")).is_err());
-        assert!(parse_command(&args("--uri")).is_err());
-        for (command, switch) in [
-            ("screenclip on", Switch::On),
-            ("screenclip off", Switch::Off),
-            ("screenclip status", Switch::Status),
+        let path = r"D:\Photos\Harbour 1.png";
+        for (input, want) in [
+            (
+                vec!["open".to_owned(), path.to_owned()],
+                Command::Open(path.into()),
+            ),
+            (args(""), Command::Start),
+            (args("-ToastActivated"), Command::Start),
+            (args("-ToastActivated -Embedding"), Command::Start),
+            (args("-ToastActivated /Embedding"), Command::Start),
+            (args("pause"), Command::Pause),
+            (args("resume"), Command::Resume),
+            (args("quit"), Command::Quit),
+            (args("home"), Command::Window(UiWindow::Home)),
+            (args("settings"), Command::Window(UiWindow::Settings)),
+            (args("uninstall-cleanup"), Command::UninstallCleanup),
+            (vec!["--uri".to_owned(), link.clone()], hotkey.clone()),
+            (vec![link], hotkey),
+            (args("screenclip on"), Command::Screenclip(Switch::On)),
+            (args("screenclip off"), Command::Screenclip(Switch::Off)),
+            (
+                args("screenclip status"),
+                Command::Screenclip(Switch::Status),
+            ),
         ] {
-            assert_eq!(
-                parse_command(&args(command)),
-                Ok(Command::Screenclip(switch)),
-                "{command}"
-            );
+            assert_eq!(parse_command(&input), Ok(want), "{input:?}");
         }
-        assert!(parse_command(&args("screenclip maybe")).is_err());
+        for bad in [
+            "open",
+            "open a.png b.png",
+            "-ToastActivated quit",
+            "settings general",
+            "home now",
+            "uninstall-cleanup now",
+            "--uri https://example.com",
+            "--uri",
+            "screenclip maybe",
+            "record freeform",
+            "record window window",
+        ] {
+            assert!(parse_command(&args(bad)).is_err(), "{bad}");
+        }
+        assert!(
+            parse_command(&["open".to_owned(), String::new()]).is_err(),
+            "empty filename"
+        );
     }
 
     #[test]

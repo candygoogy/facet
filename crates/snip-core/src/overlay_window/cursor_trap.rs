@@ -239,30 +239,20 @@ mod tests {
     }
 
     #[test]
-    fn normal_drag_never_triggers() {
-        let (mut trap, ms) = timed_trap();
-
-        // Monotonic drag across 400 px: both move and raw delta stay quiet.
-        for step in 0..=40 {
-            let p = pt(100 + step * 10, 200 + step * 2);
-            let now = ms(step as u64 * 5);
-            assert!(
-                !trap.on_move(p, now),
-                "move falsely triggered at step {step}"
-            );
-            assert!(
-                !trap.on_raw_delta(10, 2, p, now),
-                "raw delta falsely triggered at step {step}"
-            );
-        }
-
-        // Very slow 1 px per step drag across 80 px: raw anchor resets every > 3 px.
-        trap = CursorTrap::default();
-        for step in 0..80 {
-            let p = pt(300 + step, 300);
-            let now = ms(500 + step as u64 * 4);
-            assert!(!trap.on_move(p, now));
-            assert!(!trap.on_raw_delta(1, 0, p, now));
+    fn ordinary_drags_do_not_trigger_a_breakout() {
+        for (start, dx, dy, interval, steps) in
+            [(pt(100, 200), 10, 2, 5, 41), (pt(300, 300), 1, 0, 4, 80)]
+        {
+            let (mut trap, ms) = timed_trap();
+            for step in 0..steps {
+                let p = pt(start.x + step * dx, start.y + step * dy);
+                let now = ms(step as u64 * interval);
+                assert!(!trap.on_move(p, now), "move dx={dx} step {step}");
+                assert!(
+                    !trap.on_raw_delta(dx, dy, p, now),
+                    "raw dx={dx} step {step}"
+                );
+            }
         }
     }
 
@@ -302,15 +292,14 @@ mod tests {
                 "slow wiggle falsely triggered on cycle {cycle}"
             );
         }
-
         // Small raw deltas spread > 300 ms apart never accumulate to 50 counts.
         trap = CursorTrap::default();
         for i in 0..10 {
-            assert!(!trap.on_raw_delta(10, 0, pt(960, 540), ms(i * 350)));
+            assert!(
+                !trap.on_raw_delta(10, 0, pt(960, 540), ms(i * 350)),
+                "slow raw step {i}"
+            );
         }
-
-        // High-DPI / low-gain micro-jitter back-and-forth within ±3 px cancels out in net
-        // displacement and must never false-trigger focus theft.
         trap = CursorTrap::default();
         for i in 0..20 {
             let dir = if i % 2 == 0 { 15 } else { -15 };

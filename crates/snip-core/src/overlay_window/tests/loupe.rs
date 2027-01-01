@@ -238,35 +238,38 @@ fn a_nudge_shows_it_at_once() {
 }
 
 #[test]
-fn a_fast_flick_ending_in_a_quick_stop_and_release_never_shows() {
+fn the_loupe_stays_hidden_through_a_flick_or_a_fast_turn() {
     let t0 = Instant::now();
     let ms = |n: u64| t0 + Duration::from_millis(n);
-    // 125 Hz (8 ms), 1500 DIP/s at 150 % scale (18 px per 8 ms) for ~300 ms, then stop and
-    // release within 80 ms: never shows.
-    let mut pace = Pace::default();
-    for i in 0..=38_u64 {
-        pace.sample(at(18 * i as i32, 300), 150, ms(8 * i));
-        assert!(!pace.shown(), "showed during fast flick at {} ms", 8 * i);
+    for (end, scale, tail) in [(38, 150, false), (37, 150, true), (20, 100, false)] {
+        let mut pace = Pace::default();
+        for i in 0..=end {
+            let x = if scale == 100 {
+                88 - 8 * (i - 10_i32).abs()
+            } else {
+                18 * i
+            };
+            pace.sample(at(x, 300), scale, ms(8 * i as u64));
+            assert!(!pace.shown(), "end={end} sample {i}");
+        }
+        if scale == 100 {
+            continue;
+        }
+        let mut stop = 8 * end as u64;
+        if tail {
+            for dx in [6, 8] {
+                stop += 8;
+                pace.sample(at(18 * end + dx, 300), scale, ms(stop));
+            }
+            assert!(!pace.shown(), "after slowing down");
+        }
+        for dt in [16, 40, 60, 80] {
+            assert!(
+                !pace.tick(ms(stop + dt)) && !pace.shown(),
+                "tail={tail} after {dt} ms"
+            );
+        }
     }
-    let stopped_at = 8 * 38;
-    for dt in [16, 40, 60, 80] {
-        assert!(!pace.tick(ms(stopped_at + dt)));
-        assert!(!pace.shown(), "showed {dt} ms after stop");
-    }
-    // Even with a brief 2-report deceleration tail before stopping and releasing 80 ms
-    // later, it still does not flash.
-    let mut with_tail = Pace::default();
-    for i in 0..=37_u64 {
-        with_tail.sample(at(18 * i as i32, 300), 150, ms(8 * i));
-        assert!(!with_tail.shown());
-    }
-    let last_x = 18 * 37;
-    let last_t = 8 * 37;
-    with_tail.sample(at(last_x + 6, 300), 150, ms(last_t + 8)); // 500 DIP/s
-    with_tail.sample(at(last_x + 8, 300), 150, ms(last_t + 16)); // 167 DIP/s
-    assert!(!with_tail.shown());
-    assert!(!with_tail.tick(ms(last_t + 16 + 80)));
-    assert!(!with_tail.shown());
 }
 
 #[test]
@@ -310,19 +313,9 @@ fn small_jitter_near_a_settled_point_never_toggles() {
 }
 
 #[test]
-fn a_fast_turn_does_not_show_it_and_disarm_clears_pre_drag_dwell() {
+fn disarm_clears_pre_drag_dwell() {
     let t0 = Instant::now();
     let ms = |n: u64| t0 + Duration::from_millis(n);
-    // Reversing direction at 1000 DIP/s (8 DIP / 8 ms) never looks slow.
-    let mut pace = Pace::default();
-    let mut x = 0_i32;
-    for i in 0..=20_u64 {
-        x += if i <= 10 { 8 } else { -8 };
-        pace.sample(at(x, 300), 100, ms(8 * i));
-        assert!(!pace.shown(), "showed during fast U-turn at {} ms", 8 * i);
-    }
-    // Pre-drag trembling while disarmed does not pre-flip `shown`, while still keeping the
-    // last sample time (for the Ctrl hint).
     let mut pre = Pace::default();
     pre.sample(at(300, 300), 100, ms(0));
     pre.disarm();

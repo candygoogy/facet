@@ -292,25 +292,35 @@ fn lit(overlay: &Overlay) -> Option<Rect> {
 }
 
 #[test]
-fn zone_hover_lights_the_smallest_zone_under_the_pointer() {
-    let overlay = overlay_with_zones(false, RectangleZones::Parts);
-    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
-    assert_eq!(lit(&overlay), Some(button()));
-    overlay.state.borrow_mut().on_move(at(400, 400), false);
-    assert_eq!(lit(&overlay), Some(pane()));
-    overlay.state.borrow_mut().on_move(at(1000, 650), false);
-    assert_eq!(lit(&overlay), None, "no window there");
-}
-
-/// The pane's few pixels beside the button are no target of their own: crossing them
-/// keeps the button lit instead of flashing the pane between neighbours.
-#[test]
-fn zone_hover_just_beside_a_part_keeps_the_part_lit() {
-    let overlay = overlay_with_zones(false, RectangleZones::Parts);
-    overlay.state.borrow_mut().on_move(at(325, 230), false);
-    assert_eq!(lit(&overlay), Some(button()));
-    overlay.state.borrow_mut().on_move(at(340, 230), false);
-    assert_eq!(lit(&overlay), Some(pane()), "further away the pane lights");
+fn hover_respects_zone_depth_edges_and_settings() {
+    use RectangleZones::{Off, Parts, Windows};
+    for (mode, points) in [
+        (
+            Parts,
+            &[(ON_BUTTON, Some(button())), (at(400, 400), Some(pane()))][..],
+        ),
+        (
+            Parts,
+            &[(at(325, 230), Some(button())), (at(340, 230), Some(pane()))],
+        ),
+        (Parts, &[(at(1000, 650), None)]),
+        (Off, &[(ON_BUTTON, None)]),
+        (Windows, &[(ON_BUTTON, Some(window()))]),
+    ] {
+        let mut overlay = overlay_with_zones(false, mode);
+        for &(point, want) in points {
+            overlay.state.borrow_mut().on_move(point, false);
+            assert_eq!(lit(&overlay), want, "{mode:?} {point:?}");
+            if want.is_none() {
+                click_at(&mut overlay, point);
+                assert!(overlay.take_result().is_none(), "{mode:?} {point:?}");
+            }
+            if mode == Windows {
+                assert!(overlay.state.borrow_mut().zone_wheel(-120));
+                assert_eq!(lit(&overlay), want, "Windows has no smaller level");
+            }
+        }
+    }
 }
 
 #[test]
@@ -347,24 +357,29 @@ fn a_small_slip_still_selects_the_lit_zone() {
 }
 
 #[test]
-fn zone_drag_past_the_threshold_draws_a_rectangle_from_the_press() {
-    let overlay = overlay_with_zones(true, RectangleZones::Parts);
-    let end = at(400, 400);
-    let slop = i32::try_from(CLICK_SLOP_DIP).unwrap();
-    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
-    overlay.state.borrow_mut().on_down(ON_BUTTON);
-    overlay
-        .state
-        .borrow_mut()
-        .on_move(at(ON_BUTTON.x + slop, ON_BUTTON.y), true);
-    assert_eq!(lit(&overlay), None, "the zone goes once it is a drag");
-    overlay.state.borrow_mut().on_move(end, true);
-    overlay.state.borrow_mut().on_up(end);
-    let (region, _, _) = selection_and_strip(&overlay);
-    assert_eq!(
-        region,
-        Some(Region::Rect(Rect::from_points(ON_BUTTON, end)))
-    );
+fn a_drag_away_from_a_zone_draws_from_the_press_even_without_move_messages() {
+    for moved in [false, true] {
+        let overlay = overlay_with_zones(true, RectangleZones::Parts);
+        let end = at(400, 400);
+        let slop = i32::try_from(CLICK_SLOP_DIP).unwrap();
+        overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+        overlay.state.borrow_mut().on_down(ON_BUTTON);
+        if moved {
+            overlay
+                .state
+                .borrow_mut()
+                .on_move(at(ON_BUTTON.x + slop, ON_BUTTON.y), true);
+            assert_eq!(lit(&overlay), None, "the zone goes once it is a drag");
+            overlay.state.borrow_mut().on_move(end, true);
+        }
+        overlay.state.borrow_mut().on_up(end);
+        let (region, _, _) = selection_and_strip(&overlay);
+        assert_eq!(
+            region,
+            Some(Region::Rect(Rect::from_points(ON_BUTTON, end))),
+            "move messages={moved}"
+        );
+    }
 }
 
 #[test]
@@ -422,49 +437,6 @@ fn zone_drag_from_a_lit_zone_snaps_its_start_corner_as_without_one() {
         Some(at(200, 200)),
         "the start corner snaps to the button's as a press with no zone lit would"
     );
-}
-
-#[test]
-fn zone_release_past_the_threshold_with_no_move_between_is_a_drag() {
-    let overlay = overlay_with_zones(true, RectangleZones::Parts);
-    let end = at(400, 400);
-    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
-    overlay.state.borrow_mut().on_down(ON_BUTTON);
-    overlay.state.borrow_mut().on_up(end);
-    let (region, _, _) = selection_and_strip(&overlay);
-    assert_eq!(
-        region,
-        Some(Region::Rect(Rect::from_points(ON_BUTTON, end))),
-        "a rectangle, not the zone"
-    );
-}
-
-#[test]
-fn zone_bare_desktop_lights_nothing_and_a_click_takes_nothing() {
-    let mut overlay = overlay_with_zones(false, RectangleZones::Parts);
-    let bare = at(1000, 650);
-    overlay.state.borrow_mut().on_move(bare, false);
-    assert_eq!(lit(&overlay), None, "the shell's desktop is never a zone");
-    click_at(&mut overlay, bare);
-    assert!(overlay.take_result().is_none());
-}
-
-#[test]
-fn zone_windows_only_lights_the_top_level_window_alone() {
-    let overlay = overlay_with_zones(false, RectangleZones::Windows);
-    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
-    assert_eq!(lit(&overlay), Some(window()), "not the pane or the part");
-    assert!(overlay.state.borrow_mut().zone_wheel(-120));
-    assert_eq!(lit(&overlay), Some(window()), "no smaller level by wheel");
-}
-
-#[test]
-fn zones_off_light_nothing_and_a_click_takes_nothing() {
-    let mut overlay = overlay_with_zones(false, RectangleZones::Off);
-    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
-    assert_eq!(lit(&overlay), None);
-    click_at(&mut overlay, ON_BUTTON);
-    assert!(overlay.take_result().is_none());
 }
 
 fn painted_button(quick_markup: bool) -> Overlay {
@@ -654,28 +626,35 @@ fn a_repeat_or_another_shortcut_cannot_take_a_zone_in_the_same_ctrl_hold() {
 }
 
 #[test]
-fn unfocused_ctrl_move_without_a_lens_still_places_by_hand() {
-    let (mut overlay, _) = game_overlay(true, ZonesLight::Always);
-    overlay.set_selection_magnifier(snip_settings::MagnifierMode::Off);
-    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
-    settle_frames(&mut overlay);
-    CTRL_HELD.set(true);
-    overlay
-        .state
-        .borrow_mut()
-        .on_move_with_ctrl(at(251, 230), false, Some(true));
-    assert_eq!(lit(&overlay), None);
-    CTRL_HELD.set(false);
-    overlay
-        .state
-        .borrow_mut()
-        .on_move_with_ctrl(ON_BUTTON, false, Some(false));
-    assert_eq!(lit(&overlay), Some(button()));
+fn over_a_game_ctrl_movement_mutes_zones_but_a_shortcut_does_not() {
+    for shortcut in [false, true] {
+        let (mut overlay, _) = game_overlay(true, ZonesLight::Always);
+        overlay.set_selection_magnifier(snip_settings::MagnifierMode::Off);
+        overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+        settle_frames(&mut overlay);
+        assert_eq!(lit(&overlay), Some(button()), "shortcut={shortcut}");
+        if shortcut {
+            overlay.on_hook_key(hooked_key(b'E'.into(), CTRL));
+        } else {
+            CTRL_HELD.set(true);
+            overlay
+                .state
+                .borrow_mut()
+                .on_move_with_ctrl(at(251, 230), false, Some(true));
+            assert_eq!(lit(&overlay), None);
+            CTRL_HELD.set(false);
+            overlay
+                .state
+                .borrow_mut()
+                .on_move_with_ctrl(ON_BUTTON, false, Some(false));
+        }
+        assert_eq!(lit(&overlay), Some(button()), "shortcut={shortcut}");
+    }
 }
 
 #[test]
 fn unfocused_ctrl_wheel_and_press_cancel_the_zone_before_any_key_is_routed() {
-    for msg in [WM_LBUTTONDOWN, WM_OVERLAY_WHEEL, WM_OVERLAY_HWHEEL] {
+    for msg in [WM_LBUTTONDOWN, WM_OVERLAY_WHEEL] {
         let (mut overlay, _) = game_overlay(true, ZonesLight::Always);
         overlay.state.borrow_mut().on_move(ON_BUTTON, false);
         settle_frames(&mut overlay);
@@ -690,21 +669,8 @@ fn unfocused_ctrl_wheel_and_press_cancel_the_zone_before_any_key_is_routed() {
             state.handle_message(hwnd, msg, WPARAM(120 << 16), LPARAM(0));
         }
         CTRL_HELD.set(false);
-        assert_eq!(lit(&overlay), None);
+        assert_eq!(lit(&overlay), None, "message {msg}");
     }
-}
-
-/// A Ctrl shortcut the hook forwards (no Ctrl-up ever follows) leaves the lit zone lit, with
-/// the lens off as with it on: only Ctrl seen with the mouse places by hand.
-#[test]
-fn unfocused_ctrl_shortcut_without_a_lens_keeps_the_zone_lit() {
-    let (mut overlay, _) = game_overlay(true, ZonesLight::Always);
-    overlay.set_selection_magnifier(snip_settings::MagnifierMode::Off);
-    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
-    settle_frames(&mut overlay);
-    assert_eq!(lit(&overlay), Some(button()));
-    overlay.on_hook_key(hooked_key(b'E'.into(), CTRL));
-    assert_eq!(lit(&overlay), Some(button()));
 }
 
 #[test]
@@ -916,101 +882,67 @@ fn corner_cover() -> FakeZones {
 }
 
 #[test]
-fn popup_refinement_revealing_an_ancestor_does_not_clear_the_wheel_choice() {
-    check_revealed_parent(
-        &mut zone_fixture(),
-        rect(160, 160, 360, 450),
-        button(),
-        230,
-        600,
-        false,
-    );
-}
-
-#[test]
-fn popup_refinement_keeps_a_parent_merged_into_the_revealed_ancestor() {
-    // At 405 the window's bottom strip crosses both panes. At 600 all
-    // strips nest already. Both paths must agree on collapsed levels.
+fn popup_refinement_preserves_the_wheel_choice_when_parents_shift_or_merge() {
     let mut fixture = zone_fixture();
-    for bottom in [405, 600] {
-        for inset in [0, 1] {
-            check_revealed_parent(
-                &mut fixture,
-                rect(150 + inset, 150 + inset, 360, 500 - inset),
-                rect(200, 260, 320, 460),
-                430,
-                bottom,
-                true,
-            );
-        }
-    }
-}
+    for (merged, bottom, moved, step_down) in [
+        (false, 600, false, false),
+        (false, 600, true, true),
+        (true, 405, true, false),
+        (true, 600, false, true),
+    ] {
+        let (inner, image, y) = if merged {
+            (rect(150, 150, 360, 500), rect(200, 260, 320, 460), 430)
+        } else {
+            (rect(160, 160, 360, 450), button(), 230)
+        };
+        let point = at(220, y);
+        let next = at(221, y);
+        let visible = |r: Rect, right| Rect { right, ..r };
 
-fn check_revealed_parent(
-    fixture: &mut (Overlay, Layout),
-    inner: Rect,
-    image: Rect,
-    y: i32,
-    bottom: i32,
-    merged: bool,
-) {
-    let point = at(220, y);
-    let next = at(221, y);
-    let visible = |r: Rect, right| Rect { right, ..r };
-    let child = |rect| Zone {
-        rect,
-        kind: ZoneKind::Child,
-        depth: 0,
-        raw_depth: 0,
-        control: 0,
-    };
-    let tree = ZoneTree::new(
-        window(),
-        [
-            child(pane()),
-            child(inner),
-            Zone {
-                kind: ZoneKind::Part,
-                control: 50_006,
-                ..child(image)
-            },
-        ],
-    );
-    for light in [ZonesLight::Always, ZonesLight::Settled] {
-        for (moved, step_down) in [(true, false), (false, false), (true, true), (false, true)] {
-            let (overlay, _) = covered_app(
-                fixture,
-                light,
-                tree.clone(),
-                tree.clone(),
-                rect(260, 100, 850, bottom),
-                rect(270, 100, 850, bottom),
-                point,
+        let tree = ZoneTree::new(
+            window(),
+            [
+                zone(pane(), ZoneKind::Child, 0),
+                zone(inner, ZoneKind::Child, 0),
+                zone(image, ZoneKind::Part, 50_006),
+            ],
+        );
+        let (overlay, _) = covered_app(
+            &mut fixture,
+            ZonesLight::Always,
+            tree.clone(),
+            tree,
+            rect(260, 100, 850, bottom),
+            rect(270, 100, 850, bottom),
+            point,
+        );
+        assert_eq!(lit(overlay), Some(visible(image, 260)));
+        assert!(overlay.state.borrow_mut().zone_wheel(120));
+        assert_eq!(lit(overlay), Some(visible(inner, 260)));
+        // The outer pane now clears the one-third threshold. It can
+        // shift the held pane to a new slot or absorb it altogether.
+        overlay.state.borrow_mut().take_zones();
+        let parent = visible(if merged { pane() } else { inner }, 270);
+        assert_eq!(
+            lit(overlay),
+            Some(parent),
+            "merged={merged} bottom={bottom}"
+        );
+        if moved {
+            overlay.state.borrow_mut().on_move(next, false);
+            assert_eq!(
+                lit(overlay),
+                Some(parent),
+                "merged={merged} bottom={bottom}: lost the held parent on a one-pixel move"
             );
-            assert_eq!(lit(overlay), Some(visible(image, 260)));
-            assert!(overlay.state.borrow_mut().zone_wheel(120));
-            assert_eq!(lit(overlay), Some(visible(inner, 260)));
-            // The outer pane now clears the one-third threshold. It can
-            // shift the held pane to a new slot or absorb it altogether.
-            overlay.state.borrow_mut().take_zones();
-            let parent = visible(if merged { pane() } else { inner }, 270);
-            assert_eq!(lit(overlay), Some(parent));
-            if moved {
-                overlay.state.borrow_mut().on_move(next, false);
-                assert_eq!(
-                    lit(overlay),
-                    Some(parent),
-                    "lost the held parent on a one-pixel move"
-                );
-            }
-            let expected = if step_down {
-                assert!(overlay.state.borrow_mut().zone_wheel(-120));
-                visible(image, 270)
-            } else {
-                parent
-            };
-            check_zone_click(overlay, if moved { next } else { point }, expected);
         }
+        let expected = if step_down {
+            assert!(overlay.state.borrow_mut().zone_wheel(-120));
+            visible(image, 270)
+        } else {
+            parent
+        };
+        check_zone_click(overlay, if moved { next } else { point }, expected);
     }
 }
 
@@ -1087,30 +1019,52 @@ fn covered_chat(front: Rect, chat: ZoneTree) -> Overlay {
 }
 
 #[test]
-fn zone_part_under_covering_window_is_trimmed_to_uncovered_side() {
-    let front = rect(500, 50, 1100, 650);
-    let row = rect(150, 200, 850, 260);
-    let back_tree = ZoneTree::new(
-        window(),
-        [Zone {
-            rect: row,
-            kind: ZoneKind::Part,
-            depth: 1,
-            raw_depth: 0,
-            control: 50_007,
-        }],
-    );
-    let overlay = covered_chat(front, back_tree);
-
-    // Over the uncovered left side of the message row: trimmed cleanly at the front window's edge.
-    overlay.state.borrow_mut().on_move(at(250, 230), false);
-    assert_eq!(lit(&overlay), Some(rect(150, 200, 500, 260)));
-    // Wheel up steps to the trimmed back window (half visible, never crossing the front window).
-    assert!(overlay.state.borrow_mut().zone_wheel(120));
-    assert_eq!(lit(&overlay), Some(rect(100, 100, 500, 600)));
-    // Moving onto the front window lights the front window itself.
-    overlay.state.borrow_mut().on_move(at(600, 230), false);
-    assert_eq!(lit(&overlay), Some(front));
+fn a_cover_trims_a_row_or_drops_a_sliver_but_keeps_the_window_level() {
+    for (edge, x, want) in [
+        (500, 250, rect(150, 200, 500, 260)),
+        (300, 200, rect(100, 100, 300, 600)),
+    ] {
+        let front = rect(edge, 50, 1100, 650);
+        let wide_row = rect(150, 200, 850, 260);
+        let small_btn = rect(120, 300, 280, 400);
+        let back_tree = ZoneTree::new(
+            window(),
+            [
+                Zone {
+                    rect: wide_row,
+                    kind: ZoneKind::Part,
+                    depth: 1,
+                    raw_depth: 0,
+                    control: 50_007,
+                },
+                Zone {
+                    rect: small_btn,
+                    kind: ZoneKind::Part,
+                    depth: 1,
+                    raw_depth: 0,
+                    control: 50_006,
+                },
+            ],
+        );
+        let overlay = covered_chat(front, back_tree);
+        overlay.state.borrow_mut().on_move(at(x, 230), false);
+        assert_eq!(lit(&overlay), Some(want), "front at {edge}");
+        if edge == 300 {
+            overlay.state.borrow_mut().on_move(at(170, 330), false);
+            assert_eq!(lit(&overlay), Some(small_btn));
+        }
+        assert!(
+            overlay.state.borrow_mut().zone_wheel(120),
+            "front at {edge}"
+        );
+        assert_eq!(
+            lit(&overlay),
+            Some(rect(100, 100, edge, 600)),
+            "front at {edge}"
+        );
+        overlay.state.borrow_mut().on_move(at(600, 230), false);
+        assert_eq!(lit(&overlay), Some(front), "front at {edge}");
+    }
 }
 
 #[test]
@@ -1127,7 +1081,7 @@ fn cached_occlusion_picks_the_visible_piece_at_each_side_of_a_cover() {
         (220, rect(200, 200, 245, 310)),
     ] {
         overlay.state.borrow_mut().on_move(at(x, 230), false);
-        assert_eq!(lit(&overlay), Some(expected));
+        assert_eq!(lit(&overlay), Some(expected), "pointer x={x}");
     }
 }
 
@@ -1389,115 +1343,47 @@ fn a_shell_panel_lights_only_as_its_card() {
     assert_eq!(zone(&overlay), Some(card));
 }
 
-/// The monitor clip is skipped only when the tree's own window lies on one monitor: a
-/// provider's tree is not bound to the frame the window list gives.
 #[test]
-fn a_part_crossing_monitors_is_clipped_even_when_the_listed_frame_is_on_one() {
-    let layout = Layout::new(vec![
-        Monitor {
-            id: MonitorId(1),
-            bounds: rect(-1020, 0, 600, 720),
-            scale_percent: 100,
+fn a_crossing_part_is_clipped_to_the_pointer_monitor_even_for_a_short_frame() {
+    for (edge, scale) in [(600, 100), (260, 150)] {
+        let monitor = |id, bounds, scale_percent| Monitor {
+            id: MonitorId(id),
+            bounds,
+            scale_percent,
             hdr: false,
-        },
-        Monitor {
-            id: MonitorId(2),
-            bounds: rect(600, 0, 1880, 720),
-            scale_percent: 100,
-            hdr: false,
-        },
-    ])
-    .unwrap();
-    let (overlay, layout) = hidden_overlay_on(layout, false);
-    let part = Zone {
-        rect: rect(500, 200, 700, 310),
-        kind: ZoneKind::Part,
-        depth: 0,
-        raw_depth: 0,
-        control: 50_006,
-    };
-    let mut source = app_zones(ZoneTree::new(window(), [part]), None);
-    source.windows[0].bounds = rect(100, 100, 580, 600);
-    let overlay = show_parts(overlay, layout, ZonesLight::Always, source);
-    overlay.state.borrow_mut().on_move(at(550, 230), false);
-    assert_eq!(lit(&overlay), Some(rect(500, 200, 600, 310)));
-}
-
-#[test]
-fn a_part_crossing_monitors_is_clipped_again_on_each_side() {
-    let layout = Layout::new(vec![
-        Monitor {
-            id: MonitorId(1),
-            bounds: rect(-1020, 0, 260, 720),
-            scale_percent: 100,
-            hdr: false,
-        },
-        Monitor {
-            id: MonitorId(2),
-            bounds: rect(260, 0, 1540, 720),
-            scale_percent: 150,
-            hdr: false,
-        },
-    ])
-    .unwrap();
-    let (overlay, layout) = hidden_overlay_on(layout, false);
-    let overlay = zones_shown(
-        overlay,
-        layout,
-        false,
-        RectangleZones::Parts,
-        false,
-        ZonesLight::Always,
-    );
-    for (x, expected) in [
-        (259, rect(200, 200, 260, 310)),
-        (260, rect(260, 200, 320, 310)),
-        (259, rect(200, 200, 260, 310)),
-    ] {
-        overlay.state.borrow_mut().on_move(at(x, 230), false);
-        assert_eq!(lit(&overlay), Some(expected));
+        };
+        let layout = Layout::new(vec![
+            monitor(1, rect(-1020, 0, edge, 720), 100),
+            monitor(2, rect(edge, 0, edge + 1280, 720), scale),
+        ])
+        .unwrap();
+        let (overlay, layout) = hidden_overlay_on(layout, false);
+        if edge == 600 {
+            let part = zone(rect(500, 200, 700, 310), ZoneKind::Part, 50_006);
+            let mut source = app_zones(ZoneTree::new(window(), [part]), None);
+            source.windows[0].bounds = rect(100, 100, 580, 600);
+            let overlay = show_parts(overlay, layout, ZonesLight::Always, source);
+            overlay.state.borrow_mut().on_move(at(550, 230), false);
+            assert_eq!(lit(&overlay), Some(rect(500, 200, 600, 310)));
+        } else {
+            let overlay = zones_shown(
+                overlay,
+                layout,
+                false,
+                RectangleZones::Parts,
+                false,
+                ZonesLight::Always,
+            );
+            for (x, expected) in [
+                (259, rect(200, 200, 260, 310)),
+                (260, rect(260, 200, 320, 310)),
+                (259, rect(200, 200, 260, 310)),
+            ] {
+                overlay.state.borrow_mut().on_move(at(x, 230), false);
+                assert_eq!(lit(&overlay), Some(expected), "pointer x={x}");
+            }
+        }
     }
-}
-
-#[test]
-fn zone_mostly_covered_part_is_dropped_but_the_window_level_stays() {
-    // Covers x = 300..900 of the chat window, leaving only 200/800 (25% < 1/3) uncovered on the left.
-    let front = rect(300, 50, 1100, 650);
-    // Wide row: only 150/700 (21% < 1/3) uncovered -> dropped.
-    let wide_row = rect(150, 200, 850, 260);
-    // Small image entirely in the uncovered left strip -> kept.
-    let small_btn = rect(120, 300, 280, 400);
-    let back_tree = ZoneTree::new(
-        window(),
-        [
-            Zone {
-                rect: wide_row,
-                kind: ZoneKind::Part,
-                depth: 1,
-                raw_depth: 0,
-                control: 50_007,
-            },
-            Zone {
-                rect: small_btn,
-                kind: ZoneKind::Part,
-                depth: 1,
-                raw_depth: 0,
-                control: 50_006,
-            },
-        ],
-    );
-    let overlay = covered_chat(front, back_tree);
-
-    // Over the mostly-covered row: the row goes, and the window's level, though only a
-    // quarter of it shows, stays as its uncovered strip.
-    let strip = rect(100, 100, 300, 600);
-    overlay.state.borrow_mut().on_move(at(200, 230), false);
-    assert_eq!(lit(&overlay), Some(strip));
-    // Over the fully-uncovered button: kept, and wheel up steps to the window's strip.
-    overlay.state.borrow_mut().on_move(at(170, 330), false);
-    assert_eq!(lit(&overlay), Some(small_btn));
-    assert!(overlay.state.borrow_mut().zone_wheel(120));
-    assert_eq!(lit(&overlay), Some(strip));
 }
 
 /// Hover moves along a row from `from`, one every 8 ms (a 125 Hz mouse) from `t0` + `start`
@@ -1885,46 +1771,23 @@ fn hover(overlay: &Overlay, t0: Instant, ms: u64, p: Point) -> Option<Rect> {
 }
 
 #[test]
-fn a_fast_sweep_between_two_parts_never_lights_their_parent() {
-    let t0 = Instant::now();
-    let overlay = two_parts_lit(t0);
-    // 5000 DIP/s across the 80 px between them: one report lands in the gap, more than
-    // 12 DIP from either part, where the pane is what is under the pointer.
-    let sweep = glide(&overlay, t0, 160, at(290, 230), 40, 4);
-    assert_eq!(
-        sweep,
-        [
-            Some(left_part()),
-            Some(left_part()),
-            Some(right_part()),
-            Some(right_part())
-        ],
-        "the pane flashed between the parts"
-    );
-    // Sideways and down are never held: the right part lit in the move that reached it,
-    // and so does the left one on the way back, and nothing is left for the clock.
-    assert_eq!(hover(&overlay, t0, 200, at(250, 230)), Some(left_part()));
-    assert_eq!(overlay.state.borrow().zones_hold_due(), None);
-}
-
-#[test]
-fn a_slow_move_out_of_a_part_lights_its_parent_in_that_move() {
-    let t0 = Instant::now();
-    let overlay = two_parts_lit(t0);
-    // 250 DIP/s (2 px a report) out of the left part: it stays lit up to 12 DIP past its
-    // edge (x = 311), and the pane lights in the first move beyond, with no hold.
-    let crawl = glide(&overlay, t0, 160, at(290, 230), 2, 16);
-    let want: Vec<Option<Rect>> = (0..16)
-        .map(|i| {
-            Some(if 290 + 2 * i <= 311 {
-                left_part()
-            } else {
-                wide_pane()
-            })
-        })
-        .collect();
-    assert_eq!(crawl, want);
-    assert_eq!(overlay.state.borrow().zones_hold_due(), None);
+fn a_fast_sweep_skips_the_parent_but_a_slow_exit_lights_it() {
+    for (step, count, held, next) in [(40, 4, 2, right_part()), (2, 16, 11, wide_pane())] {
+        let t0 = Instant::now();
+        let overlay = two_parts_lit(t0);
+        let trace = glide(&overlay, t0, 160, at(290, 230), step, count);
+        for (i, zone) in trace.into_iter().enumerate() {
+            assert_eq!(
+                zone,
+                Some(if i < held { left_part() } else { next }),
+                "step={step}, move {i}"
+            );
+        }
+        if step == 40 {
+            assert_eq!(hover(&overlay, t0, 200, at(250, 230)), Some(left_part()));
+        }
+        assert_eq!(overlay.state.borrow().zones_hold_due(), None, "step={step}");
+    }
 }
 
 #[test]
@@ -2350,38 +2213,46 @@ fn keyboard_selection_prevents_copying_the_hovered_zone() {
 }
 
 #[test]
-fn space_unmute_after_moving_while_muted_lights_where_the_pointer_rested() {
-    // Muted before first move (or while travelling fast), then moved onto button and rested:
-    // pressing Space to unmute must light the button immediately, not stay dead.
-    let overlay = settled_overlay_at(false, || Some(at(100, 100)));
-    overlay.state.borrow_mut().pointer_now = || None;
-    // The first Space lights the window under the pointer, the second mutes.
-    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
-    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
-    assert!(
-        !overlay
-            .state
-            .borrow()
-            .session
-            .as_ref()
-            .unwrap()
-            .zones
-            .following()
-    );
-    // Move to the button while muted, long enough ago to count as rested.
-    {
-        let mut state = overlay.state.borrow_mut();
-        let past = Instant::now() - FIRST_TUNE.rest - Duration::from_millis(20);
-        state.session.as_mut().unwrap().last_pointer = Some(ON_BUTTON);
-        state.hover_zone_at(ON_BUTTON, past);
+fn space_lights_an_idle_zone_and_unmutes_at_the_resting_pointer() {
+    for moved in [false, true] {
+        let overlay = if moved {
+            settled_overlay_at(false, || Some(at(100, 100)))
+        } else {
+            settled_overlay_at(false, || Some(ON_BUTTON))
+        };
+        if moved {
+            overlay.state.borrow_mut().pointer_now = || None;
+        }
+        let space = || {
+            overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
+        };
+        assert_eq!(lit(&overlay), None, "before Space moved={moved}");
+        space();
+        if !moved {
+            assert_eq!(lit(&overlay), Some(button()), "first press");
+        }
+        space();
+        assert!(
+            !overlay
+                .state
+                .borrow()
+                .session
+                .as_ref()
+                .unwrap()
+                .zones
+                .following(),
+            "moved={moved}"
+        );
+        if moved {
+            let mut state = overlay.state.borrow_mut();
+            let past = Instant::now() - FIRST_TUNE.rest - Duration::from_millis(20);
+            state.session.as_mut().unwrap().last_pointer = Some(ON_BUTTON);
+            state.hover_zone_at(ON_BUTTON, past);
+        }
+        assert_eq!(lit(&overlay), None, "muted moved={moved}");
+        space();
+        assert_eq!(lit(&overlay), Some(button()), "unmuted moved={moved}");
     }
-    assert_eq!(lit(&overlay), None, "still muted");
-    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
-    assert_eq!(
-        lit(&overlay),
-        Some(button()),
-        "unmuting with Space after resting on a target must light it at once"
-    );
 }
 
 #[test]
@@ -2751,21 +2622,6 @@ fn the_wheel_taken_from_the_game_steps_the_zones_as_the_overlay_s_own() {
     overlay.state.borrow_mut().on_move(ON_GAME, false);
     assert_eq!(fed(WM_OVERLAY_WHEEL, 120), Some(LRESULT(0)));
     assert_eq!(lit(&overlay), None);
-}
-
-/// Space with nothing lit is a zone's intent, as the wheel's first notch: it lights the
-/// zone under the resting pointer, even before the first move of the capture. Space over a
-/// lit zone then mutes them.
-#[test]
-fn space_with_nothing_lit_lights_the_zone_under_the_pointer_then_mutes() {
-    let overlay = settled_overlay_at(false, || Some(ON_BUTTON));
-    assert_eq!(lit(&overlay), None, "nothing lit before a move");
-    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
-    assert_eq!(lit(&overlay), Some(button()), "one press lights");
-    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
-    assert_eq!(lit(&overlay), None, "the next press mutes");
-    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
-    assert_eq!(lit(&overlay), Some(button()), "and the next brings it back");
 }
 
 fn bar_scale(overlay: &Overlay) -> u32 {

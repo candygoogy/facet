@@ -75,35 +75,31 @@ fn a_link_codes_chip_opens_the_address_and_the_overlay_closes() {
 }
 
 #[test]
-fn a_wifi_codes_chip_only_copies_its_text() {
+fn code_chips_copy_wifi_text_or_a_bare_email_without_opening_it() {
     let text = "WIFI:S:Made-up net;T:WPA;P:not-a-secret;;";
-    let (mut overlay, chip) = overlay_with_a_code(text);
-    assert!(chip.primary.is_none());
-    assert_eq!(chip.label, text);
-    click_at(&mut overlay, chip.copy.rect.centre());
-    assert_eq!(copied_on_click(), vec![text.to_owned()]);
-    // The chip shows what it copied: its copy button confirms it with the check, no toast
-    // (the scan's note, no words found, stays its time).
-    settle_frames(&mut overlay);
-    assert_ne!(
-        toast_says(&overlay),
-        Some(as_toast(snip_text::QR_TEXT_COPIED))
-    );
-    assert!(chips_of(&overlay)[0].copy.copied);
-    assert!(opened().is_empty());
-    assert!(overlay.is_open());
-    settle_frames(&mut overlay);
-}
-
-#[test]
-fn an_email_codes_chip_shows_and_copies_the_bare_address() {
-    let (mut overlay, chip) = overlay_with_a_code("mailto:someone@example.com?subject=Hi");
-    assert_eq!(chip.label, "someone@example.com");
-    assert!(chip.primary.is_some());
-    click_at(&mut overlay, chip.copy.rect.centre());
-    assert_eq!(copied_on_click(), vec!["someone@example.com".to_owned()]);
-    assert!(opened().is_empty());
-    settle_frames(&mut overlay);
+    for (payload, label, link) in [
+        (text, text, false),
+        (
+            "mailto:someone@example.com?subject=Hi",
+            "someone@example.com",
+            true,
+        ),
+    ] {
+        let (mut overlay, chip) = overlay_with_a_code(payload);
+        assert_eq!(chip.label, label, "{payload}");
+        assert_eq!(chip.primary.is_some(), link, "{payload}");
+        click_at(&mut overlay, chip.copy.rect.centre());
+        assert_eq!(copied_on_click(), [label], "{payload}");
+        settle_frames(&mut overlay);
+        assert_ne!(
+            toast_says(&overlay),
+            Some(as_toast(snip_text::QR_TEXT_COPIED)),
+            "{payload}"
+        );
+        assert!(chips_of(&overlay)[0].copy.copied, "{payload}");
+        assert!(opened().is_empty() && overlay.is_open(), "{payload}");
+        settle_frames(&mut overlay);
+    }
 }
 
 /// A scanned overlay whose selection is exactly the QR code saying `text` (300,300 to

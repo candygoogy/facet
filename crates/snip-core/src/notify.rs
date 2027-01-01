@@ -1552,61 +1552,44 @@ mod tests {
         assert_eq!(gate.pass(2, || Some(false)), Pass::Ended);
     }
 
-    /// A failure's notification has no picture, whatever its capture holds.
     #[test]
-    fn a_failure_s_notification_has_no_picture() {
-        let has = |note| {
-            !notice_png(&Notice {
-                receipt: None,
-                capture: 1,
-                note,
-                auto_save: true,
-                picture: Arc::new(Bitmap::new(Size { w: 4, h: 4 })),
-                copied_at: None,
-                clip: None,
-            })
-            .is_empty()
-        };
-        assert!(has(PreviewNote::None));
-        assert!(!has(PreviewNote::CopyFailed));
-        assert!(!has(PreviewNote::SaveFailed {
-            reason: "full".to_owned(),
-            kind: SaveFailure::DiskFull,
-        }));
-    }
-
-    /// A clip's notice shows its picture, unless it says that something went wrong.
-    #[test]
-    fn a_clip_s_failure_notification_has_no_picture() {
-        let dir = std::env::current_exe()
-            .expect("test program path")
-            .with_file_name("snip-core-clip-picture");
-        std::fs::create_dir_all(&dir).expect("scratch folder");
+    fn only_successful_capture_and_recording_notices_get_a_picture() {
+        let dir = crate::fixtures::test_dir("clip-picture");
         let thumbnail = dir.join("clip.png");
         let png = snip_output::encode_png(&Bitmap::new(Size { w: 64, h: 36 }));
         std::fs::write(&thumbnail, png).expect("the picture");
-        let has = |warning| {
-            !notice_png(&Notice {
-                receipt: None,
-                capture: 1,
-                note: PreviewNote::None,
-                auto_save: false,
-                picture: Arc::new(Bitmap::new(Size { w: 1, h: 1 })),
-                copied_at: None,
-                clip: Some(ClipNotice::Saved {
-                    path: dir.join("clip.mp4"),
-                    thumbnail: Some(thumbnail.clone()),
-                    warning,
-                }),
+        let clip = |warning| {
+            Some(ClipNotice::Saved {
+                path: dir.join("clip.mp4"),
+                thumbnail: Some(thumbnail.clone()),
+                warning,
             })
-            .is_empty()
         };
-        assert!(has(None));
-        assert!(!has(Some(snip_render::ClipWarning::new(
+        let warning = ClipWarning::new(
             crate::record_flow::COPY_FAILED_TITLE,
             crate::record_flow::COPY_FAILED,
-        ))));
-        let _ = std::fs::remove_dir_all(&dir);
+        );
+        let failed = PreviewNote::SaveFailed {
+            reason: "full".to_owned(),
+            kind: SaveFailure::DiskFull,
+        };
+        for (case, note, clip, want) in [
+            ("capture", PreviewNote::None, None, true),
+            ("copy failed", PreviewNote::CopyFailed, None, false),
+            ("save failed", failed, None, false),
+            ("clip", PreviewNote::None, clip(None), true),
+            (
+                "clip warning",
+                PreviewNote::None,
+                clip(Some(warning)),
+                false,
+            ),
+        ] {
+            let mut n = notice(note, clip.is_none());
+            n.clip = clip;
+            assert_eq!(!notice_png(&n).is_empty(), want, "{case}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1762,113 +1745,85 @@ mod tests {
     }
 
     #[test]
-    fn a_recording_s_notice_is_its_title_with_copy_and_open_folder() {
-        let mut n = notice(PreviewNote::None, true);
-        n.clip = Some(ClipNotice::Saved {
-            path: PathBuf::from(r"D:\v\Screen Recording 1.mp4"),
-            thumbnail: None,
-            warning: None,
-        });
+    fn recording_notifications_show_the_card_warning_and_only_available_actions() {
+        use crate::record_flow::{
+            ENCODER_FAILED, STOPPED_TITLE, WITHOUT_SOUND, WITHOUT_SOUND_TITLE,
+        };
         let picture = Path::new(r"D:\data\notifications\s-7.png");
-        let xml = notice_xml(&n, "s", Some(picture));
-        // The title is the whole message.
-        assert!(
-            xml.contains("<text>Screen recording saved</text></binding>"),
-            "{xml}"
-        );
-        assert_eq!(xml.matches("<text>").count(), 1, "{xml}");
-        // The body plays the clip; the buttons are Copy, then Open folder, and no Open.
-        assert!(xml.contains("launch=\"clip:s:7\""));
-        assert!(
-            xml.contains(
-                "<actions><action activationType=\"foreground\" content=\"Copy\" \
-                 arguments=\"copyfile:s:7\"/><action activationType=\"foreground\" \
-                 content=\"Open folder\" arguments=\"folder:s:7\"/></actions>"
-            ),
-            "{xml}"
-        );
-        assert!(!xml.contains("content=\"Open\""), "{xml}");
-        // The thumbnail, from the picture file made of it.
-        assert!(xml.contains(
-            "<image placement=\"hero\" src=\"file:///D:/data/notifications/s-7.png\" \
-             alt=\"Screen recording\"/>"
-        ));
-        // The path itself never goes into the notification.
-        assert!(!xml.contains("Screen Recording 1"));
-        assert!(!xml.contains("Mark up"));
-
-        // Auto-save off: the clip was copied, nothing claims it was saved, and there is no
-        // folder to open.
-        n.auto_save = false;
-        let xml = notice_xml(&n, "s", Some(picture));
-        assert!(
-            xml.contains("<text>Screen recording copied to clipboard</text>"),
-            "{xml}"
-        );
-        assert!(xml.contains(
-            "<text>Automatic save is turned off. This copy is deleted after a day.</text>"
-        ));
-        assert!(!xml.contains("saved"), "{xml}");
-        assert!(xml.contains("launch=\"clip:s:7\""));
-        assert!(
-            xml.contains(
-                "<actions><action activationType=\"foreground\" content=\"Copy\" \
-                 arguments=\"copyfile:s:7\"/></actions>"
-            ),
-            "{xml}"
-        );
-        assert!(!xml.contains("folder:s:7"), "{xml}");
+        let quiet = ClipWarning::new(WITHOUT_SOUND_TITLE, WITHOUT_SOUND);
+        let stopped = ClipWarning::new(STOPPED_TITLE, ENCODER_FAILED);
+        for (auto_save, warning) in [
+            (true, None),
+            (false, None),
+            (true, Some(quiet)),
+            (true, Some(stopped)),
+        ] {
+            let mut n = notice(PreviewNote::None, auto_save);
+            n.clip = Some(ClipNotice::Saved {
+                path: PathBuf::from(r"D:\v\Screen Recording 1.mp4"),
+                thumbnail: None,
+                warning,
+            });
+            let xml = notice_xml(&n, "s", Some(picture));
+            let case = format!("auto_save={auto_save} warning={warning:?} {xml}");
+            assert!(xml.contains("launch=\"clip:s:7\""), "{case}");
+            assert!(
+                !xml.contains("content=\"Open\"")
+                    && !xml.contains("Mark up")
+                    && !xml.contains("Screen Recording 1"),
+                "{case}"
+            );
+            let hero = "<image placement=\"hero\" src=\"file:///D:/data/notifications/s-7.png\" \
+             alt=\"Screen recording\"/>";
+            assert!(xml.contains(hero), "{case}");
+            let folder = if auto_save {
+                r#"<action activationType="foreground" content="Open folder" arguments="folder:s:7"/>"#
+            } else {
+                ""
+            };
+            let copy =
+                r#"<action activationType="foreground" content="Copy" arguments="copyfile:s:7"/>"#;
+            assert!(
+                xml.contains(&format!("<actions>{copy}{folder}</actions>")),
+                "{case}"
+            );
+            if let Some(warning) = warning {
+                let card = PreviewNote::ClipSaved {
+                    warning: Some(warning),
+                    temporary: false,
+                };
+                let (title, line) = snip_render::preview_lines(&card, true);
+                assert_eq!((title, line), (warning.title, warning.line), "{case}");
+                let text = format!(
+                    "<text>{}</text><text>{}</text>",
+                    escaped(title),
+                    escaped(line)
+                );
+                assert!(xml.contains(&text), "{case}");
+                assert!(!xml.contains("Screen recording saved"), "{case}");
+            } else if auto_save {
+                assert!(
+                    xml.contains("<text>Screen recording saved</text></binding>"),
+                    "{xml}"
+                );
+                assert_eq!(xml.matches("<text>").count(), 1, "{xml}");
+            } else {
+                assert!(
+                    xml.contains("<text>Screen recording copied to clipboard</text>"),
+                    "{xml}"
+                );
+                assert!(xml.contains(
+                    "<text>Automatic save is turned off. This copy is deleted after a day.</text>"
+                ));
+                assert!(!xml.contains("saved"), "{xml}");
+                assert!(!xml.contains("folder:s:7"), "{xml}");
+            }
+        }
     }
 
     /// `s` as the notification's XML writes it.
     fn escaped(s: &str) -> String {
         s.replace('&', "&amp;").replace('\'', "&apos;")
-    }
-
-    /// A clip saved after a problem (a stop, or no sound): the notification says the
-    /// warning, word for word what the card says, and keeps the picture and the buttons.
-    #[test]
-    fn a_recording_s_notice_with_a_warning_says_what_the_card_says() {
-        use crate::record_flow::{
-            ENCODER_FAILED, STOPPED_TITLE, WITHOUT_SOUND, WITHOUT_SOUND_TITLE,
-        };
-        let warnings = [
-            ClipWarning::new(WITHOUT_SOUND_TITLE, WITHOUT_SOUND),
-            ClipWarning::new(STOPPED_TITLE, ENCODER_FAILED),
-        ];
-        for warning in warnings {
-            let mut n = notice(PreviewNote::None, true);
-            n.clip = Some(ClipNotice::Saved {
-                path: PathBuf::from(r"D:\v\Screen Recording 1.mp4"),
-                thumbnail: None,
-                warning: Some(warning),
-            });
-            let xml = notice_xml(&n, "s", Some(Path::new(r"D:\data\notifications\s-7.png")));
-            let card = PreviewNote::ClipSaved {
-                warning: Some(warning),
-                temporary: false,
-            };
-            let (title, line) = snip_render::preview_lines(&card, true);
-            assert_eq!((title, line), (warning.title, warning.line));
-            let text = format!(
-                "<text>{}</text><text>{}</text>",
-                escaped(title),
-                escaped(line)
-            );
-            assert!(xml.contains(&text), "{xml}");
-            assert!(!xml.contains("Screen recording saved"));
-            assert!(xml.contains("<image placement=\"hero\""));
-            assert!(xml.contains("launch=\"clip:s:7\""));
-            assert!(
-                xml.contains(
-                    "content=\"Copy\" arguments=\"copyfile:s:7\"/><action \
-                     activationType=\"foreground\" content=\"Open folder\" \
-                     arguments=\"folder:s:7\"/></actions>"
-                ),
-                "{xml}"
-            );
-            assert!(!xml.contains("content=\"Open\""), "{xml}");
-        }
     }
 
     /// A recording that left no clip: its title and line, no picture, no action, and a
@@ -1926,41 +1881,65 @@ mod tests {
     }
 
     #[test]
-    fn a_capture_that_went_well_says_snipping_tools_lines() {
+    fn screenshot_notifications_use_the_card_message_and_offer_save_elsewhere_on_failure() {
         let path = Path::new(r"D:\data\notifications\s-7.png");
-        let xml = notice_xml(&notice(PreviewNote::None, true), "s", Some(path));
-        assert!(xml.contains("<text>Screenshot copied to clipboard</text>"));
-        assert!(xml.contains("<text>Automatically saved to screenshots folder.</text>"));
-        assert!(xml.contains(
-            "<image placement=\"hero\" src=\"file:///D:/data/notifications/s-7.png\" \
-             alt=\"Captured screen area\"/>"
-        ));
-        assert!(xml.contains("launch=\"open:s:7\""));
-        assert!(xml.contains("content=\"Mark up\" arguments=\"open:s:7\""));
-        assert!(!xml.contains("Save elsewhere"));
-        let off = notice_xml(&notice(PreviewNote::None, false), "s", None);
-        assert!(off.contains("<text>Automatic save is turned off.</text>"));
-        assert!(!off.contains("<image"));
-    }
-
-    #[test]
-    fn errors_say_what_the_card_says() {
         let failed = PreviewNote::SaveFailed {
             reason: "disk full".to_owned(),
             kind: SaveFailure::DiskFull,
         };
-        let xml = notice_xml(&notice(failed, true), "s", None);
-        // A full disk.
-        assert!(xml.contains("<text>Couldn\u{2019}t automatically save screenshot</text>"));
-        assert!(xml.contains("<text>Free up some disk space, then try again.</text>"));
-        let save = xml.find("content=\"Save elsewhere\" arguments=\"save:s:7\"");
-        let open = xml.find("content=\"Mark up\"");
-        assert!(save.is_some() && save < open, "{xml}");
-        assert!(!xml.contains("disk full"));
-        let copy = notice_xml(&notice(PreviewNote::CopyFailed, false), "s", None);
-        assert!(copy.contains("<text>Couldn\u{2019}t copy that image</text>"));
-        let black = notice_xml(&notice(PreviewNote::MaybeProtected, false), "s", None);
-        assert!(black.contains("<text>This area may be protected and came out black.</text>"));
+        for (note, auto_save, image, text) in [
+            (
+                PreviewNote::None,
+                true,
+                Some(path),
+                "Screenshot copied to clipboard",
+            ),
+            (
+                PreviewNote::None,
+                false,
+                None,
+                "Automatic save is turned off.",
+            ),
+            (
+                failed,
+                true,
+                None,
+                "Couldn\u{2019}t automatically save screenshot",
+            ),
+            (
+                PreviewNote::CopyFailed,
+                false,
+                None,
+                "Couldn\u{2019}t copy that image",
+            ),
+            (
+                PreviewNote::MaybeProtected,
+                false,
+                None,
+                "This area may be protected and came out black.",
+            ),
+        ] {
+            let xml = notice_xml(&notice(note.clone(), auto_save), "s", image);
+            let case = format!("{note:?} auto_save={auto_save} {xml}");
+            assert!(xml.contains(&format!("<text>{text}</text>")), "{case}");
+            assert_eq!(xml.contains("<image"), image.is_some(), "{case}");
+            if matches!(note, PreviewNote::SaveFailed { .. }) {
+                assert!(xml.contains("<text>Free up some disk space, then try again.</text>"));
+                let save = xml.find("content=\"Save elsewhere\" arguments=\"save:s:7\"");
+                let open = xml.find("content=\"Mark up\"");
+                assert!(save.is_some() && save < open, "{xml}");
+                assert!(!xml.contains("disk full"));
+            } else if image.is_some() {
+                assert!(xml.contains("<text>Automatically saved to screenshots folder.</text>"));
+                assert!(xml.contains(
+                    "<image placement=\"hero\" src=\"file:///D:/data/notifications/s-7.png\" \
+             alt=\"Captured screen area\"/>"
+                ));
+                assert!(xml.contains("launch=\"open:s:7\""));
+                assert!(xml.contains("content=\"Mark up\" arguments=\"open:s:7\""));
+                assert!(!xml.contains("Save elsewhere"));
+            }
+        }
     }
 
     /// Once a newer capture is kept, an older one no longer holds its

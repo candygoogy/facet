@@ -213,7 +213,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn spotlight_wheels_to_the_window_piece_containing_the_visible_pane() {
+    fn spotlight_wheels_through_visible_levels_under_the_pointer() {
         let rect = |left, top, right, bottom| Rect {
             left,
             top,
@@ -241,47 +241,40 @@ mod tests {
             ],
             monitors: vec![(bounds, 100)],
         };
-        let mut picker = Picker::default();
-        let at = Point { x: 450, y: 450 };
-        let held = picker.pick(&parts, at, bounds, None).unwrap().rect;
-        assert_eq!(held, rect(100, 400, 990, 700));
-        let parent = picker.pick(&parts, at, bounds, Some((held, 1))).unwrap();
-        assert_eq!(parent.rect, rect(0, 400, 1000, 800));
-    }
-
-    #[test]
-    fn spotlight_picks_exactly_and_wheels_back_through_the_frozen_levels() {
-        let parts = Parts::sample();
-        let crop = parts.windows[0].bounds;
-        let mut picker = Picker::default();
-        let p = Point { x: 100, y: 80 };
-        let leaf = picker.pick(&parts, p, crop, None).unwrap();
-        assert_eq!(
-            leaf.rect,
-            Rect {
-                left: 80,
-                top: 60,
-                right: 240,
-                bottom: 128
+        let sample = Parts::sample();
+        for (tree, p, crop, child, parent, round_trip) in [
+            (
+                &parts,
+                Point { x: 450, y: 450 },
+                bounds,
+                rect(100, 400, 990, 700),
+                rect(0, 400, 1000, 800),
+                false,
+            ),
+            (
+                sample.as_ref(),
+                Point { x: 100, y: 80 },
+                sample.windows[0].bounds,
+                rect(80, 60, 240, 128),
+                rect(40, 40, 520, 260),
+                true,
+            ),
+        ] {
+            let mut picker = Picker::default();
+            let leaf = picker
+                .pick(tree, p, crop, None)
+                .unwrap_or_else(|| panic!("leaf at {p:?}"));
+            assert_eq!(leaf.rect, child, "{p:?}");
+            let up = |picker: &mut Picker, r| {
+                picker
+                    .pick(tree, p, crop, Some((r, 1)))
+                    .unwrap_or_else(|| panic!("parent at {p:?}"))
+            };
+            assert_eq!(up(&mut picker, child).rect, parent, "{p:?}");
+            if round_trip {
+                assert_eq!(up(&mut picker, parent).rect, crop);
+                assert_eq!(picker.pick(tree, p, crop, Some((crop, -2))), Some(leaf));
             }
-        );
-        let parent = picker.pick(&parts, p, crop, Some((leaf.rect, 1))).unwrap();
-        assert_eq!(
-            parent.rect,
-            Rect {
-                left: 40,
-                top: 40,
-                right: 520,
-                bottom: 260
-            }
-        );
-        let root = picker
-            .pick(&parts, p, crop, Some((parent.rect, 1)))
-            .unwrap();
-        assert_eq!(root.rect, crop);
-        assert_eq!(
-            picker.pick(&parts, p, crop, Some((root.rect, -2))),
-            Some(leaf)
-        );
+        }
     }
 }

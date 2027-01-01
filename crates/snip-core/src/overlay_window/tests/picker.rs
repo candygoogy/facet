@@ -30,48 +30,44 @@ fn a_colour_pick_waits_only_for_its_own_display() {
     assert!(!frozen.clean_pending());
 }
 
-/// Read the initial sample, then keep the colour as the click handler does.
-/// The bitmap ends at x=48. A worker can replace a larger patch or all pixels.
-fn pick_during_replacement(point: Point, whole: bool) {
-    let (mut frozen, mut clean) = super::scan::pointer_fixture();
-    let layout = frozen.layout().clone();
-    let pointer = rect(32, 24, 48, 40);
-    let patch = rect(20, 12, 60, 52);
-    assert!(!pointer.contains(point));
-    assert_eq!(patch.contains(point), !whole);
-    clean.bgra.fill(255);
-    for y in pointer.top..pointer.bottom {
-        let start = (y as usize * clean.size.w as usize + pointer.left as usize) * 4;
-        clean.bgra[start..start + pointer.width() as usize * 4].fill(0);
-    }
-    let offset = (point.y as usize * clean.size.w as usize + point.x as usize) * 4;
-    clean.bgra[offset..offset + 3].fill(42);
-    if whole {
-        frozen.clean_when_waited_for(0, clean).unwrap();
-    } else {
-        frozen.clean_later_over(0, clean, None, patch).unwrap();
-    }
-    let bar = snip_render::color_picker_bar(&layout.monitors()[0], [0; 4], ColorFormat::Hex, false);
-    let blank = Selection::new(Mode::Rectangle, layout.clone(), Vec::new(), 4);
-    let mut picker = Picker::new(&frozen, &layout, bar, blank, ColorFormat::Hex);
-    picker.follow(Some(point), &layout, Some(&frozen));
-    assert_eq!(picker.live(), Some([255; 4]));
-    if frozen.clean_pending_in(Rect::from_points(point, point)) {
-        frozen.settle();
-        picker.reread(&frozen, &layout, Some(point));
-    }
-    assert_eq!(picker.fix(point, Some(&frozen), &layout), Some(true));
-    assert_eq!(picker.color, [42, 42, 42, 255]);
-}
-
 #[test]
-fn a_pick_beside_the_pointer_waits_for_the_larger_patch() {
-    pick_during_replacement(at(48, 31), false);
-}
-
-#[test]
-fn a_pick_far_from_the_pointer_waits_for_a_whole_monitor_replacement() {
-    pick_during_replacement(at(80, 46), true);
+fn picks_wait_for_the_whole_replacement_even_outside_the_pointer() {
+    for (point, whole) in [(at(48, 31), false), (at(80, 46), true)] {
+        let (mut frozen, mut clean) = super::scan::pointer_fixture();
+        let layout = frozen.layout().clone();
+        let pointer = rect(32, 24, 48, 40);
+        let patch = rect(20, 12, 60, 52);
+        assert!(!pointer.contains(point), "point={point:?}");
+        assert_eq!(patch.contains(point), !whole, "point={point:?}");
+        clean.bgra.fill(255);
+        for y in pointer.top..pointer.bottom {
+            let start = (y as usize * clean.size.w as usize + pointer.left as usize) * 4;
+            clean.bgra[start..start + pointer.width() as usize * 4].fill(0);
+        }
+        let offset = (point.y as usize * clean.size.w as usize + point.x as usize) * 4;
+        clean.bgra[offset..offset + 3].fill(42);
+        if whole {
+            frozen.clean_when_waited_for(0, clean).unwrap();
+        } else {
+            frozen.clean_later_over(0, clean, None, patch).unwrap();
+        }
+        let bar =
+            snip_render::color_picker_bar(&layout.monitors()[0], [0; 4], ColorFormat::Hex, false);
+        let blank = Selection::new(Mode::Rectangle, layout.clone(), Vec::new(), 4);
+        let mut picker = Picker::new(&frozen, &layout, bar, blank, ColorFormat::Hex);
+        picker.follow(Some(point), &layout, Some(&frozen));
+        assert_eq!(picker.live(), Some([255; 4]), "point={point:?}");
+        if frozen.clean_pending_in(Rect::from_points(point, point)) {
+            frozen.settle();
+            picker.reread(&frozen, &layout, Some(point));
+        }
+        assert_eq!(
+            picker.fix(point, Some(&frozen), &layout),
+            Some(true),
+            "point={point:?}"
+        );
+        assert_eq!(picker.color, [42, 42, 42, 255], "point={point:?}");
+    }
 }
 
 /// A frozen screen whose every pixel tells where it is: blue `x`, green `y`, red 7.

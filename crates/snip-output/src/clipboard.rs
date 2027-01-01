@@ -2409,62 +2409,65 @@ mod tests {
         assert_eq!(posts.get(), 2);
     }
 
-    fn exit_with_one_refused_close(starting: bool) {
-        let limit = Duration::from_secs(5);
-        let service = Mutex::new(Service::Idle);
-        let (answer, replies) = mpsc::channel();
-        let reply = Reply(Some(Box::new(move |result, _| {
-            let _ = answer.send(result);
-        })));
-        assert!(enqueue_with(&service, text_request(1, reply), post));
+    #[test]
+    fn exit_retries_a_refused_close_and_finishes_the_copy_even_during_startup() {
+        for starting in [false, true] {
+            let limit = Duration::from_secs(5);
+            let service = Mutex::new(Service::Idle);
+            let (answer, replies) = mpsc::channel();
+            let reply = Reply(Some(Box::new(move |result, _| {
+                let _ = answer.send(result);
+            })));
+            assert!(
+                enqueue_with(&service, text_request(1, reply), post),
+                "starting={starting}"
+            );
 
-        let (send, posted) = mpsc::channel();
-        let mut owner = Some(Owner::start_with(limit, move |ready, inbox| {
-            ready.send(Ok(7)).unwrap();
-            assert_eq!(posted.recv_timeout(limit).unwrap(), WM_SNIP_REQUEST);
-            // Hold the queued copy until the close has been posted behind it.
-            if posted.recv_timeout(limit) == Ok(WM_CLOSE) {
-                for r in inbox.try_iter() {
-                    r.serve(|_, _, _| Ok(()));
+            let (send, posted) = mpsc::channel();
+            let mut owner = Some(Owner::start_with(limit, move |ready, inbox| {
+                ready.send(Ok(7)).unwrap();
+                assert_eq!(
+                    posted.recv_timeout(limit).unwrap(),
+                    WM_SNIP_REQUEST,
+                    "starting={starting}"
+                );
+                // Hold the queued copy until the close has been posted behind it.
+                if posted.recv_timeout(limit) == Ok(WM_CLOSE) {
+                    for r in inbox.try_iter() {
+                        r.serve(|_, _, _| Ok(()));
+                    }
                 }
-            }
-        }));
-        let closes = Cell::new(0);
-        let post = |hwnd, msg| {
-            assert_eq!(hwnd, 7);
-            if msg == WM_CLOSE {
-                closes.set(closes.get() + 1);
-                if closes.get() == 1 {
-                    return Err(WinError::new("test: close not posted", E_FAIL.0));
+            }));
+            let closes = Cell::new(0);
+            let post = |hwnd, msg| {
+                assert_eq!(hwnd, 7, "starting={starting}");
+                if msg == WM_CLOSE {
+                    closes.set(closes.get() + 1);
+                    if closes.get() == 1 {
+                        return Err(WinError::new("test: close not posted", E_FAIL.0));
+                    }
                 }
+                send.send(msg).unwrap();
+                Ok(())
+            };
+            if !starting {
+                started(&service, owner.take().unwrap(), post);
             }
-            send.send(msg).unwrap();
-            Ok(())
-        };
-        if !starting {
-            started(&service, owner.take().unwrap(), post);
+            let flushed = flush_owner(|| {
+                let closing = close_owner_with(&service, post);
+                if let Some(owner) = owner.take() {
+                    started(&service, owner, post);
+                }
+                closing
+            });
+            assert_eq!(replies.try_recv(), Ok(Ok(())), "starting={starting}");
+            assert_eq!(closes.get(), 2, "starting={starting}");
+            assert!(flushed, "starting={starting}");
+            assert!(
+                matches!(*lock(&service), Service::Idle),
+                "starting={starting}"
+            );
         }
-        let flushed = flush_owner(|| {
-            let closing = close_owner_with(&service, post);
-            if let Some(owner) = owner.take() {
-                started(&service, owner, post);
-            }
-            closing
-        });
-        assert_eq!(replies.try_recv(), Ok(Ok(())));
-        assert_eq!(closes.get(), 2);
-        assert!(flushed);
-        assert!(matches!(*lock(&service), Service::Idle));
-    }
-
-    #[test]
-    fn exit_retries_a_refused_close_and_finishes_the_queued_copy() {
-        exit_with_one_refused_close(false);
-    }
-
-    #[test]
-    fn exit_retries_a_refused_close_during_startup() {
-        exit_with_one_refused_close(true);
     }
 
     #[test]
@@ -3187,35 +3190,50 @@ mod tests {
     }
 
     #[test]
-    fn a_large_24_bit_dib_decodes_in_both_orientations() {
-        // A 24-bit DIB crossing SPLIT_MIN in both orientations.
-        for height in [-400i32, 400] {
-            let w = 700usize;
-            let h = 400usize;
-            let row24 = w * 3;
-            let stride24 = (row24 + 3) & !3;
-            let mut raw24 = vec![0u8; stride24 * h];
-            for (i, b) in raw24.iter_mut().enumerate() {
-                *b = (i.wrapping_mul(31) ^ (i >> 4)) as u8;
-            }
-            let bytes24 = dib(w as i32, height, 24, &raw24);
-            let dec24 = decode_dib(&bytes24).unwrap();
-            assert_eq!(
-                dec24.size,
-                Size {
-                    w: w as u32,
-                    h: h as u32
-                }
-            );
-            for y in [0, 1, 200, h - 1] {
-                let src_y = if height < 0 { y } else { h - 1 - y };
-                for x in [0, 1, 3, 4, 7, w - 1] {
-                    let s = src_y * stride24 + x * 3;
-                    let d = (y * w + x) * 4;
-                    assert_eq!(
-                        &dec24.bgra[d..d + 4],
-                        &[raw24[s], raw24[s + 1], raw24[s + 2], 255]
-                    );
+    fn large_dibs_decode_each_pixel_in_both_orientations_with_or_without_alpha() {
+        let (w, h) = (700usize, 400usize);
+        let corpus = crate::encode::tests::alpha_corpus();
+        let raw: Vec<u8> = corpus.iter().copied().cycle().take(w * h * 4).collect();
+        let mut opaque = raw.clone();
+        for px in opaque.as_chunks_mut::<4>().0 {
+            px[3] = 0;
+        }
+        let row24 = w * 3;
+        let stride24 = (row24 + 3) & !3;
+        let mut raw24 = vec![0u8; stride24 * h];
+        for (i, b) in raw24.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(31) ^ (i >> 4)) as u8;
+        }
+        for height in [-(h as i32), h as i32] {
+            for (bits, pixels, alpha) in
+                [(24, &raw24, false), (32, &raw, true), (32, &opaque, false)]
+            {
+                let case = format!("{bits} bpp height={height} alpha={alpha}");
+                let got = decode_dib(&dib(w as i32, height, bits, pixels))
+                    .unwrap_or_else(|| panic!("{case}"));
+                assert_eq!(
+                    got.size,
+                    Size {
+                        w: w as u32,
+                        h: h as u32
+                    },
+                    "{case}"
+                );
+                let channels = (bits / 8) as usize;
+                let stride = if bits == 24 { stride24 } else { w * 4 };
+                for y in 0..h {
+                    let from = if height < 0 { y } else { h - 1 - y };
+                    for x in 0..w {
+                        let i = from * stride + x * channels;
+                        let [b, g, r] = pixels[i..i + 3].try_into().unwrap();
+                        let want = if alpha {
+                            premultiply([b, g, r, pixels[i + 3]])
+                        } else {
+                            [b, g, r, 255]
+                        };
+                        let d = (y * w + x) * 4;
+                        assert_eq!(got.bgra[d..d + 4], want, "{case} ({x},{y})");
+                    }
                 }
             }
         }
@@ -3310,39 +3328,6 @@ mod tests {
                     .flat_map(|&[b, g, r]| [b, g, r, 255])
                     .collect();
                 assert_eq!(got, want, "bgr to bgra {name}: len {len}");
-            }
-        }
-    }
-
-    /// A 32-bit DIB large enough to be shared among the copy helpers, with alpha (straight,
-    /// every value) and without, both ways up: every pixel is what the definition gives.
-    #[test]
-    fn a_large_32_bit_dib_decodes_every_pixel_like_the_definition() {
-        let (w, h) = (700usize, 400usize);
-        let corpus = crate::encode::tests::alpha_corpus();
-        let raw: Vec<u8> = corpus.iter().copied().cycle().take(w * h * 4).collect();
-        let no_alpha: Vec<u8> = raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|&[b, g, r, _]| [b, g, r, 0])
-            .collect();
-        for height in [-(h as i32), h as i32] {
-            for (pixels, with_alpha) in [(&raw[..], true), (&no_alpha[..], false)] {
-                let got = decode_dib(&dib(w as i32, height, 32, pixels)).unwrap();
-                for y in 0..h {
-                    let from = if height < 0 { y } else { h - 1 - y };
-                    let src = &pixels[from * w * 4..(from + 1) * w * 4];
-                    let dst = &got.bgra[y * w * 4..(y + 1) * w * 4];
-                    for (d, &s) in dst.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0) {
-                        let want = if with_alpha {
-                            premultiply(s)
-                        } else {
-                            [s[0], s[1], s[2], 255]
-                        };
-                        assert_eq!(*d, want, "height {height} alpha {with_alpha} row {y}");
-                    }
-                }
             }
         }
     }

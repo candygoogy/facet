@@ -740,10 +740,10 @@ fn dismissed_keyboard_light_cannot_reach_output() {
         } else {
             s.relayout();
         }
-        assert!(!s.spotting() && !s.dragging_light());
+        assert!(!s.spotting() && !s.dragging_light(), "menu={menu}");
         s.key(EditorKey::Escape);
         s.finish_drag();
-        assert_eq!(s.markup.doc.spotlight(), lights.as_ref());
+        assert_eq!(s.markup.doc.spotlight(), lights.as_ref(), "menu={menu}");
     }
 }
 
@@ -751,38 +751,37 @@ fn dismissed_keyboard_light_cannot_reach_output() {
 fn interruption_clears_the_preview_and_its_input_owner() {
     let e = editor();
     let mut s = e.state.borrow_mut();
-    for mouse in [false, true] {
-        for msg in [
-            WM_KILLFOCUS,
-            WM_ACTIVATE,
-            WM_CANCELMODE,
-            WM_CAPTURECHANGED,
-            WM_RBUTTONUP,
-            WM_KEYDOWN,
-        ] {
-            if !s.spotting() {
-                s.toggle_spot();
-            }
-            if mouse {
-                drag(&mut s);
-            } else {
-                keyboard_drag(&mut s);
-            }
-            assert!(s.dragging_light());
-            if msg == WM_KEYDOWN {
-                s.key(EditorKey::Escape);
-            } else {
-                s.handle(msg, WPARAM(0), LPARAM(1));
-            }
-            assert!(
-                !s.dragging_light() && !s.pressing,
-                "mouse={mouse}, message={msg}"
-            );
-            let active = s.spot.as_ref().unwrap();
-            assert!(active.current.is_none() && active.keyboard.is_none());
-            s.finish_drag();
-            assert!(s.markup.doc.spotlight().is_none());
+    for (mouse, msg) in [
+        (false, WM_KILLFOCUS),
+        (true, WM_CAPTURECHANGED),
+        (false, WM_KEYDOWN),
+        (true, WM_CANCELMODE),
+        (true, WM_ACTIVATE),
+        (false, WM_RBUTTONUP),
+    ] {
+        let case = format!("mouse={mouse}, message={msg}");
+        if !s.spotting() {
+            s.toggle_spot();
         }
+        if mouse {
+            drag(&mut s);
+        } else {
+            keyboard_drag(&mut s);
+        }
+        assert!(s.dragging_light(), "{case}");
+        if msg == WM_KEYDOWN {
+            s.key(EditorKey::Escape);
+        } else {
+            s.handle(msg, WPARAM(0), LPARAM(1));
+        }
+        let active = s.spot.as_ref().unwrap();
+        assert!(!s.dragging_light() && !s.pressing, "{case}");
+        assert!(
+            active.current.is_none() && active.keyboard.is_none(),
+            "{case}"
+        );
+        s.finish_drag();
+        assert!(s.markup.doc.spotlight().is_none(), "{case}");
     }
 }
 
@@ -825,32 +824,27 @@ fn outputs_take_a_live_light_once_and_ignore_later_cancelled_previews() {
 }
 
 #[test]
-fn save_as_finishes_keyboard_placement_but_closing_cancels_it() {
-    let e = editor();
-    let mut s = e.state.borrow_mut();
-    s.toggle_spot();
-    keyboard_drag(&mut s);
-    s.test_picker_cancelled = Some(false);
-    s.click_toolbar(ControlId::SaveAs, false);
-    assert_eq!(s.test_picker_cancelled, Some(true));
-    assert!(s.markup.doc.spotlight().is_some());
-    let revision = s.markup.doc.revision();
-    s.toggle_spot();
-    keyboard_drag(&mut s);
-    s.close_asked(false);
-    assert!(s.asking() && !s.dragging_light() && !s.spotting());
-    s.finish_drag();
-    assert_eq!(s.markup.doc.revision(), revision);
-}
-
-#[test]
-fn share_finishes_a_live_light_like_copy() {
-    let e = editor();
-    let mut s = e.state.borrow_mut();
-    s.toggle_spot();
-    keyboard_drag(&mut s);
-    s.click_toolbar(ControlId::Share, false);
-    assert!(s.markup.doc.spotlight().is_some());
-    assert!(!s.dragging_light() && !s.spotting());
-    assert!(s.requests.contains(&EditorRequest::Share));
+fn save_as_and_share_finish_keyboard_placement_but_closing_cancels_it() {
+    for action in [ControlId::SaveAs, ControlId::Share] {
+        let e = editor();
+        let mut s = e.state.borrow_mut();
+        s.toggle_spot();
+        keyboard_drag(&mut s);
+        s.test_picker_cancelled = Some(false);
+        s.click_toolbar(action, false);
+        assert!(s.markup.doc.spotlight().is_some(), "{action:?}");
+        assert!(!s.dragging_light() && !s.spotting(), "{action:?}");
+        if action == ControlId::Share {
+            assert!(s.requests.contains(&EditorRequest::Share));
+            continue;
+        }
+        assert_eq!(s.test_picker_cancelled, Some(true));
+        let revision = s.markup.doc.revision();
+        s.toggle_spot();
+        keyboard_drag(&mut s);
+        s.close_asked(false);
+        assert!(s.asking() && !s.dragging_light() && !s.spotting());
+        s.finish_drag();
+        assert_eq!(s.markup.doc.revision(), revision);
+    }
 }

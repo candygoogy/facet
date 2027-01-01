@@ -228,47 +228,32 @@ mod tests {
     }
 
     #[test]
-    fn a_whole_screen_copy_needs_the_exact_virtual_size_and_the_shortcut_on() {
+    fn whole_screen_copies_require_exact_size_while_a_window_allows_one_pixel() {
         let screen = rect(-1920, -180, 2560, 1440);
         let window = rect(100, 100, 645, 437);
-        let classify = |size, bounds| copy_kind(size, window, window, bounds);
-        assert_eq!(classify((4480, 1620), Some(screen)), Some(CopyKind::Screen));
-        assert_eq!(classify((4480, 1620), None), None);
-        for size in [(2560, 1440), (4479, 1620), (4480, 1621)] {
-            assert_eq!(classify(size, Some(screen)), None);
-        }
-        assert_eq!(classify((545, 337), Some(screen)), Some(CopyKind::Window));
-        assert_eq!(
-            copy_kind((4480, 1620), screen, screen, Some(screen)),
-            Some(CopyKind::Screen)
-        );
-        assert_eq!(
-            copy_kind((4480, 1620), screen, screen, None),
-            Some(CopyKind::Window)
-        );
-    }
-
-    #[test]
-    fn only_a_copy_the_size_of_the_window_counts_as_its_copy() {
-        // A resizable window: 7 px invisible borders around the visible frame, which Windows'
-        // copy leaves out; a dialog without them has both rects the same.
-        let window = rect(100, 100, 645, 437);
         let frame = rect(107, 100, 638, 430);
-        assert!(
-            copy_fits_window((531, 330), window, frame),
-            "the visible frame"
-        );
-        assert!(
-            copy_fits_window((545, 337), window, frame),
-            "the whole window rect"
-        );
-        assert!(
-            copy_fits_window((532, 330), window, frame),
-            "a pixel of rounding"
-        );
-        // A plain PrtScn over the same window copies the whole screen.
-        assert!(!copy_fits_window((3840, 2160), window, frame));
-        // Another picture of a size near the window's is not taken for it.
-        assert!(!copy_fits_window((531, 340), window, frame));
+        use CopyKind::{Screen, Window};
+        let full = (4480, 1620);
+        for (size, bounds, visible, enabled, want) in [
+            (full, window, window, true, Some(Screen)),
+            (full, window, window, false, None),
+            ((2560, 1440), window, window, true, None),
+            ((4479, 1620), window, window, true, None),
+            ((4480, 1621), window, window, true, None),
+            ((545, 337), window, window, true, Some(Window)),
+            (full, screen, screen, true, Some(Screen)),
+            (full, screen, screen, false, Some(Window)),
+            ((531, 330), window, frame, false, Some(Window)),
+            ((545, 337), window, frame, false, Some(Window)),
+            ((532, 330), window, frame, false, Some(Window)),
+            ((3840, 2160), window, frame, false, None),
+            ((531, 340), window, frame, false, None),
+        ] {
+            assert_eq!(
+                copy_kind(size, bounds, visible, enabled.then_some(screen)),
+                want,
+                "{size:?} {bounds:?} frame={visible:?} enabled={enabled}"
+            );
+        }
     }
 }

@@ -1687,52 +1687,52 @@ fn editor_writes_the_original_before_auto_save_fails() {
     SaveProbe::new().save_original(false);
 }
 
-fn painted_recovery_stays(install: bool) {
-    let mut p = SaveProbe::new();
-    p.app.settings.screenshots.preview = true;
-    let first = p.copy(1);
-    drop(p.notices.try_recv().unwrap());
-    if install {
-        p.fail_to_windows(1).receipt.take().unwrap().submitted();
-        assert!(matches!(
-            p.prepare_update(),
-            snip_ipc::Reply::Refused { .. }
-        ));
-        p.app.run_pending();
-    } else {
-        p.copy(2);
+#[test]
+fn painted_recovery_survives_a_second_copy_or_install_without_a_timeout() {
+    for install in [false, true] {
+        let mut p = SaveProbe::new();
+        p.app.settings.screenshots.preview = true;
+        let first = p.copy(1);
         drop(p.notices.try_recv().unwrap());
-        p.app.on_saved(1, disk_full());
-        p.app.on_saved(2, saved(2));
-        p.app.show_waiting();
+        if install {
+            p.fail_to_windows(1).receipt.take().unwrap().submitted();
+            assert!(
+                matches!(p.prepare_update(), snip_ipc::Reply::Refused { .. }),
+                "install"
+            );
+            p.app.run_pending();
+        } else {
+            p.copy(2);
+            drop(p.notices.try_recv().unwrap());
+            p.app.on_saved(1, disk_full());
+            p.app.on_saved(2, saved(2));
+            p.app.show_waiting();
+        }
+        let (id, note) = p.cards.try_recv().unwrap();
+        assert_eq!(id, 1, "install={install}");
+        let r = &mut p.app.waiting.recovery;
+        let picture = r.get(id).unwrap().source.picture();
+        let action = r.card_action.take().unwrap();
+        p.app.preview = Some(Preview::paint_for_tests(&p.renderer, picture, note, action));
+        p.app.run_pending();
+        assert!(
+            p.app.has_unsaved_picture() && first.upgrade().is_some(),
+            "install={install}"
+        );
+        if install {
+            assert!(
+                matches!(p.prepare_update(), snip_ipc::Reply::Refused { .. }),
+                "install"
+            );
+        }
+        p.app.on_command(Command::Quit);
+        assert!(!p.app.quit && p.app.editors.is_empty(), "install={install}");
+        assert_eq!(
+            p.app.waiting.recovery.questions,
+            [(1, LossAction::Quit)],
+            "install={install}"
+        );
     }
-    let (id, note) = p.cards.try_recv().unwrap();
-    assert_eq!(id, 1);
-    let r = &mut p.app.waiting.recovery;
-    let picture = r.get(id).unwrap().source.picture();
-    let action = r.card_action.take().unwrap();
-    p.app.preview = Some(Preview::paint_for_tests(&p.renderer, picture, note, action));
-    p.app.run_pending();
-    assert!(p.app.has_unsaved_picture() && first.upgrade().is_some());
-    if install {
-        assert!(matches!(
-            p.prepare_update(),
-            snip_ipc::Reply::Refused { .. }
-        ));
-    }
-    p.app.on_command(Command::Quit);
-    assert!(!p.app.quit && p.app.editors.is_empty());
-    assert_eq!(p.app.waiting.recovery.questions, [(1, LossAction::Quit)]);
-}
-
-#[test]
-fn painted_recovery_after_a_second_copy_has_no_timeout() {
-    painted_recovery_stays(false);
-}
-
-#[test]
-fn painted_recovery_during_install_has_no_timeout() {
-    painted_recovery_stays(true);
 }
 
 impl SaveProbe {

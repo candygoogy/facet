@@ -394,38 +394,35 @@ fn ctrl_c(overlay: &mut Overlay) -> (Option<Region>, Vec<String>) {
 }
 
 #[test]
-fn ctrl_c_after_redact_text_copies_the_capture() {
-    let mut overlay = overlay_with_a_rectangle();
-    let job = scan(&mut overlay);
-    answer(&mut overlay, &job, hello_world());
-    // A right-click on "world" selects it; Redact text covers it.
-    overlay.state.borrow_mut().on_right_down(at(285, 220));
-    click_menu(&mut overlay, snip_render::TextMenuItem::RedactText);
-    assert_eq!(redactions_of(&overlay).len(), 1);
-    let (capture, text) = ctrl_c(&mut overlay);
-    assert_eq!(capture, Some(Region::Rect(rect(200, 200, 801, 601))));
-    assert!(text.is_empty(), "{text:?}");
-    settle_frames(&mut overlay);
-}
-
-#[test]
-fn ctrl_c_after_quick_redact_copies_the_capture() {
-    // At once, with every word selected; and when the scan it waited for lands.
-    for waits in [false, true] {
+fn ctrl_c_after_redacting_copies_the_capture_instead_of_the_selected_text() {
+    for action in ["menu", "quick", "pending"] {
         let mut overlay = overlay_with_a_rectangle();
         let job = scan(&mut overlay);
-        if waits {
-            click_button(&mut overlay, ControlId::QuickRedact);
-            answer(&mut overlay, &job, mail_words());
-        } else {
-            answer(&mut overlay, &job, mail_words());
-            assert!(overlay.state.borrow_mut().on_key(u16::from(b'A'), CTRL));
-            click_button(&mut overlay, ControlId::QuickRedact);
+        match action {
+            "menu" => {
+                answer(&mut overlay, &job, hello_world());
+                // A right-click on "world" selects it; Redact text covers it.
+                overlay.state.borrow_mut().on_right_down(at(285, 220));
+                click_menu(&mut overlay, snip_render::TextMenuItem::RedactText);
+            }
+            "pending" => {
+                click_button(&mut overlay, ControlId::QuickRedact);
+                answer(&mut overlay, &job, mail_words());
+            }
+            _ => {
+                answer(&mut overlay, &job, mail_words());
+                assert!(overlay.state.borrow_mut().on_key(u16::from(b'A'), CTRL));
+                click_button(&mut overlay, ControlId::QuickRedact);
+            }
         }
-        assert_eq!(redactions_of(&overlay).len(), 1, "waits {waits}");
+        assert_eq!(redactions_of(&overlay).len(), 1, "{action}");
         let (capture, text) = ctrl_c(&mut overlay);
-        assert!(capture.is_some(), "waits {waits}");
-        assert!(text.is_empty(), "waits {waits}: {text:?}");
+        assert_eq!(
+            capture,
+            Some(Region::Rect(rect(200, 200, 801, 601))),
+            "{action}"
+        );
+        assert!(text.is_empty(), "{action}");
         settle_frames(&mut overlay);
     }
 }
