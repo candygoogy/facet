@@ -2565,11 +2565,9 @@ mod tests {
     #[test]
     #[ignore = "shows a Windows notification on screen and clicks it"]
     fn notification_on_screen_shows_and_a_click_reaches_core() {
-        use windows::Win32::Foundation::{HWND, RECT};
         use windows::Win32::UI::HiDpi::{
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
         };
-        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
         // SAFETY: plain call, before any window of this process exists.
         let _ =
@@ -2589,43 +2587,20 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1500));
         assert!(notifier.available(), "Windows refused the notifier");
 
-        let rect_of = |h: HWND| {
-            let mut r = RECT::default();
-            // SAFETY: `r` is a valid out pointer.
-            unsafe { GetWindowRect(h, &mut r) }.map(|()| r).ok()
-        };
-        // The notification is the visible top-level window that was not there before it
-        // (its title is in the user's language, so it is not looked up by name).
-        let wait_for = |what: &str, before: &[(isize, String, String)]| {
+        let wait_until = |shown: bool, what: &str| {
             let start = Instant::now();
             loop {
-                let fresh: Vec<_> = visible_windows()
-                    .into_iter()
-                    .filter(|w| !before.iter().any(|b| b.0 == w.0))
-                    .collect();
-                if let Some(w) = fresh
-                    .iter()
-                    .find(|w| w.1.contains("CoreWindow"))
-                    .or(fresh.first())
-                {
-                    eprintln!("notification: window class {:?} title {:?}", w.1, w.2);
-                    // Only Windows' own notification window is ever saved as a picture.
-                    return (
-                        HWND(w.0 as *mut _),
-                        ms_since(start),
-                        w.1.contains("CoreWindow"),
-                    );
+                let banner = snip_win::find_banner();
+                if banner.is_some() == shown {
+                    return banner.map(|b| b.rect);
                 }
-                assert!(
-                    start.elapsed() < Duration::from_secs(5),
-                    "{what}: no new window appeared"
-                );
+                assert!(start.elapsed() < Duration::from_secs(10), "{what}");
                 std::thread::sleep(Duration::from_millis(2));
             }
         };
 
         // A capture that went well, auto-save off.
-        let before = visible_windows();
+        wait_until(false, "another program's notification stays on screen");
         let handed = Instant::now();
         notifier.show(Notice {
             receipt: None,
@@ -2643,11 +2618,11 @@ mod tests {
             "notification: the app's in the notification centre after the first: {:?}",
             count.recv_timeout(Duration::from_secs(2)).ok().flatten()
         );
-        let (h, _, shell) = wait_for("first", &before);
+        wait_until(true, "the first notification did not show");
         let ms = ms_since(handed);
         eprintln!("notification: on screen {ms:.1} ms after the hand-over");
         std::thread::sleep(Duration::from_millis(800));
-        let r = rect_of(h).unwrap();
+        let r = wait_until(true, "the first notification went early").unwrap();
         eprintln!(
             "notification: window {}x{} at {},{}",
             r.right - r.left,
@@ -2655,7 +2630,7 @@ mod tests {
             r.left,
             r.top
         );
-        if let (Some(folder), true) = (&shots, shell) {
+        if let Some(folder) = &shots {
             save_rect(&folder.join("notification-ok.png"), r);
         }
 
@@ -2667,8 +2642,8 @@ mod tests {
         assert_eq!(args, "open:screen:1");
 
         // A failed save: its own text and "Save elsewhere"; no warning sign.
-        std::thread::sleep(Duration::from_millis(800));
-        let before = visible_windows();
+        wait_until(false, "the clicked notification stays on screen");
+        let handed = Instant::now();
         notifier.show(Notice {
             receipt: None,
             capture: 2,
@@ -2681,56 +2656,16 @@ mod tests {
             copied_at: None,
             clip: None,
         });
-        let (h, ms, shell) = wait_for("second", &before);
+        wait_until(true, "the second notification did not show");
+        let ms = ms_since(handed);
         eprintln!("notification: second on screen {ms:.1} ms after the hand-over");
         std::thread::sleep(Duration::from_millis(800));
-        if let (Some(folder), Some(r), true) = (&shots, rect_of(h), shell) {
+        if let (Some(folder), Some(r)) = (&shots, wait_until(true, "the second went early")) {
             save_rect(&folder.join("notification-save-failed.png"), r);
         }
         notifier.withdraw(2);
         drop(notifier);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The top-level windows on the screen (visible and not cloaked): handle, class, title.
-    fn visible_windows() -> Vec<(isize, String, String)> {
-        use windows::Win32::Foundation::{HWND, LPARAM};
-        use windows::Win32::UI::WindowsAndMessaging::{
-            EnumWindows, GetClassNameW, GetWindowTextW, IsWindowVisible,
-        };
-        use windows::core::BOOL;
-        unsafe extern "system" fn each(h: HWND, out: LPARAM) -> BOOL {
-            // SAFETY: `out` is the Vec passed below, alive for the whole EnumWindows call.
-            let list = unsafe { &mut *(out.0 as *mut Vec<(isize, String, String)>) };
-            // SAFETY: plain calls into buffers of the given length.
-            unsafe {
-                let mut cloaked = 0u32;
-                let _ = windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
-                    h,
-                    windows::Win32::Graphics::Dwm::DWMWA_CLOAKED,
-                    (&raw mut cloaked).cast(),
-                    4,
-                );
-                // A cloaked window is not on the screen; Windows' notification window is
-                // kept that way between notifications.
-                if IsWindowVisible(h).as_bool() && cloaked == 0 {
-                    let mut class = [0u16; 256];
-                    let mut title = [0u16; 256];
-                    let c = GetClassNameW(h, &mut class).max(0) as usize;
-                    let t = GetWindowTextW(h, &mut title).max(0) as usize;
-                    list.push((
-                        h.0 as isize,
-                        String::from_utf16_lossy(&class[..c]),
-                        String::from_utf16_lossy(&title[..t]),
-                    ));
-                }
-            }
-            BOOL(1)
-        }
-        let mut list: Vec<(isize, String, String)> = Vec::new();
-        // SAFETY: the callback only touches `list` during the call.
-        let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut list as *mut _ as isize)) };
-        list
     }
 
     /// Diagonal stripes, opaque, as a stand-in capture.
@@ -2778,7 +2713,7 @@ mod tests {
     }
 
     /// Saves what the screen shows inside `r` (the notification's own rectangle) as PNG.
-    fn save_rect(path: &Path, r: windows::Win32::Foundation::RECT) {
+    fn save_rect(path: &Path, r: snip_geometry::Rect) {
         use windows::Win32::Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC,
             CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, ReleaseDC, SRCCOPY,
