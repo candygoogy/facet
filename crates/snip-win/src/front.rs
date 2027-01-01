@@ -131,7 +131,7 @@ fn covering(window: HWND) -> Vec<String> {
         {
             continue;
         }
-        if frame(above).is_some_and(|r| overlap(&r, &mine)) {
+        if frame(above).is_some_and(|r| r.intersect(&mine).is_some()) {
             found.push(describe(above.0 as isize));
             if found.len() == 3 {
                 break;
@@ -139,11 +139,6 @@ fn covering(window: HWND) -> Vec<String> {
         }
     }
     found
-}
-
-/// Whether two rectangles share any area.
-fn overlap(a: &Rect, b: &Rect) -> bool {
-    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
 /// The visible frame of `h` (without the invisible resize borders), its window rectangle
