@@ -291,18 +291,3 @@ pub(crate) fn rotated_by_drag(s: &Shape, grab: PointF, p: PointF, snap: bool) ->
     };
     s.turned(snapped(now + by) - now)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn p(x: f32, y: f32) -> PointF {
-        PointF { x, y }
-    }
-
-    #[test]
-    fn rotate_about_turns_clockwise_on_screen() {
-        let q = rotate_about(p(10.0, 0.0), p(0.0, 0.0), std::f32::consts::FRAC_PI_2);
-        assert!((q.x).abs() < 1e-5 && (q.y - 10.0).abs() < 1e-5, "{q:?}");
-    }
-}

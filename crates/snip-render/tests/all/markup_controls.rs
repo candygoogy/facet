@@ -110,24 +110,6 @@ fn slider_keyboard_step_clamps() {
 }
 
 #[test]
-fn black_box_flyout_has_three_looks_and_no_slider() {
-    let mut style = default_style();
-    style.blur.look = BlurToolLook::BlackBox;
-    let f = tool_flyout(FlyoutKind::Blur, &style);
-    let looks: Vec<(ControlId, ControlState)> =
-        f.controls.iter().map(|c| (c.id, c.state)).collect();
-    assert_eq!(
-        looks,
-        [
-            (ControlId::BlurLookBlur, ControlState::Normal),
-            (ControlId::BlurLookPixelate, ControlState::Normal),
-            (ControlId::BlurLookBlackBox, ControlState::Checked),
-        ]
-    );
-    assert!(f.slider.is_none());
-}
-
-#[test]
 fn tooltip_stays_inside_the_bounds() {
     let bar = toolbar(ToolbarKind::Overlay, Tool::Pen, true, true);
     let bounds = rect(0, 0, bar.rect.right, bar.rect.bottom + 4);

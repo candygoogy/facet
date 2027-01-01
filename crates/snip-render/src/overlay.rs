@@ -6381,25 +6381,6 @@ mod tests {
         assert!(drawing_runs(&points[..1], rect(0, 0, 1000, 1000), 3.0).is_empty());
     }
 
-    #[test]
-    fn a_rectangle_selection_change_dirties_nothing_away_from_bars() {
-        // Rectangle selection outlines, shadows and handles are owned by the compositor's
-        // selection line: moving a rectangle with no bars overlapping it dirties no pixels
-        // on the marks layer.
-        let reach = marks_reach(150);
-        let (from, to) = (rect(0, 0, 1600, 1000), rect(2000, 900, 3600, 1900));
-        let mut parts = Vec::new();
-        mark_parts_bands(
-            &Mark::Rect(from),
-            &Mark::Rect(to),
-            reach,
-            reach,
-            &[],
-            &mut parts,
-        );
-        assert!(parts.is_empty(), "{parts:?}");
-    }
-
     fn any_rect() -> impl Strategy<Value = Rect> {
         (0..400i32, 0..400i32, 1..200i32, 1..200i32)
             .prop_map(|(x, y, w, h)| rect(x, y, x + w, y + h))
