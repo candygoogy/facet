@@ -2423,7 +2423,7 @@ mod tests {
         }
     }
 
-    #[derive(Default, Clone, Copy)]
+    #[derive(Default, Clone, Copy, Debug)]
     enum SimErr {
         #[default]
         Encoder,
@@ -3155,11 +3155,8 @@ mod tests {
         assert!(!thumb.exists(), "rejected thumbnail file must be removed");
     }
 
-    /// A zero-frame stop caused by a full disk or write failure must preserve its original
-    /// stop reason instead of collapsing into a generic encoder error.
     #[test]
     fn zero_frame_stops_carry_disk_full_and_write_failed_reasons() {
-        // Low free space triggers DiskFull with zero video frames captured.
         let mut r = rig(100 * 1024 * 1024);
         let s = r.near_disk_check();
         let mut out = Written::default();
@@ -3167,13 +3164,7 @@ mod tests {
         let ended = r.try_run(vec![r.start(s)], &mut out);
         assert!(r.ctx.recorded + t0.elapsed() >= FREE_CHECK_EVERY);
         assert_eq!(*r.stops.lock().unwrap(), vec![StopReason::DiskFull]);
-        assert!(
-            matches!(ended, Err(MediaError::DiskFull)),
-            "zero-frame DiskFull stop must return MediaError::DiskFull, got {ended:?}"
-        );
-
-        // A static recording that accepts frame 0 and fails its first deferred write at Stop
-        // while disk space is low also surfaces MediaError::DiskFull.
+        assert!(matches!(ended, Err(MediaError::DiskFull)), "{ended:?}");
         let r = rig(100 * 1024 * 1024);
         let s = audio::now() - S;
         let steps = vec![
@@ -3187,11 +3178,7 @@ mod tests {
             ..Written::default()
         };
         let ended = r.try_run(steps, &mut out);
-        assert!(
-            matches!(ended, Err(MediaError::DiskFull)),
-            "deferred first-write failure on a low disk must return MediaError::DiskFull, got {ended:?}"
-        );
-
+        assert!(matches!(ended, Err(MediaError::DiskFull)), "{ended:?}");
         // A write error while the clip file is missing triggers WriteFailed with zero video frames.
         let r = rig(u64::MAX);
         let s = audio::now() - S;
@@ -3202,40 +3189,52 @@ mod tests {
         };
         let ended = r.try_run(steps, &mut out);
         assert_eq!(*r.stops.lock().unwrap(), vec![StopReason::WriteFailed]);
-        assert!(
-            matches!(ended, Err(MediaError::Disk(_))),
-            "zero-frame WriteFailed stop must map to MediaError::Disk, got {ended:?}"
-        );
+        assert!(matches!(ended, Err(MediaError::Disk(_))), "{ended:?}");
     }
 
-    /// A final audio write failing with DiskFull or Disk after a user stop (both in
-    /// the post-stop SoundDone wait loop and in take_messages right after Stop) must not be
-    /// lost into a generic encoder error when zero video samples were written.
     #[test]
     fn audio_write_errors_after_stop_preserve_disk_full_and_write_failed() {
         let dir = clip_dir();
         let pid = std::process::id();
-
-        // Case A: Sound arrives during the post-stop `while sound_done.is_none()` wait.
-        for (err_kind, expect_disk_full) in [(SimErr::DiskFull, true), (SimErr::Disk, false)] {
+        for (wait, video, err_kind) in [
+            (true, false, SimErr::DiskFull),
+            (true, false, SimErr::Disk),
+            (false, false, SimErr::DiskFull),
+            (false, true, SimErr::Encoder),
+        ] {
             let mut r = rig(u64::MAX);
-            let (wait_tx, wait_rx) = mpsc::channel();
-            r.ctx.on_sound_wait = Some(wait_tx);
             r.ctx.path = dir.join(format!("unit-audio-post-stop-{pid}.mp4"));
             std::fs::write(&r.ctx.path, b"header").unwrap();
             let s = audio::now() - S;
+            let (wait_tx, wait_rx) = mpsc::channel();
             let tx = r.tx.clone();
-            let sender = std::thread::spawn(move || {
-                wait_rx
-                    .recv()
-                    .expect("run must enter the post-stop sound_done wait loop");
+            let sound = move || {
                 tx.send(ToFrames::Sound(vec![0.1, -0.1], 0)).unwrap();
                 tx.send(ToFrames::SoundDone(false)).unwrap();
-            });
+            };
             let mut feed = Script {
                 can_repeat: false,
-                steps: vec![r.start(s), Step::Send(ToFrames::Stop(s + S))].into(),
+                steps: VecDeque::new(),
                 tx: r.tx.clone(),
+            };
+            let sender = if wait {
+                r.ctx.on_sound_wait = Some(wait_tx);
+                feed.steps = vec![r.start(s), Step::Send(ToFrames::Stop(s + S))].into();
+                Some(std::thread::spawn(move || {
+                    wait_rx.recv().expect("post-stop sound wait");
+                    sound();
+                }))
+            } else {
+                let Step::Send(start) = r.start(s) else {
+                    unreachable!()
+                };
+                r.tx.send(start).unwrap();
+                r.tx.send(ToFrames::Stop(s + S)).unwrap();
+                if video {
+                    feed.steps.push_back(Step::Frame(s));
+                }
+                sound();
+                None
             };
             let mut out = Written {
                 sound_fails_from: Some(1),
@@ -3245,109 +3244,96 @@ mod tests {
             let ended = run(&mut feed, &mut out, &r.ctx, Primed::default());
             // Drop the hook sender so `sender` cannot block if `run` ever skips the wait loop.
             r.ctx.on_sound_wait = None;
-            sender.join().unwrap();
-            let _ = std::fs::remove_file(&r.ctx.path);
+            if let Some(sender) = sender {
+                sender.join().unwrap();
+            }
+            std::fs::remove_file(&r.ctx.path).unwrap();
             assert_eq!(out.sound_blocks, 1);
-            if expect_disk_full {
-                assert!(
-                    matches!(ended, Err(MediaError::DiskFull)),
-                    "post-stop audio DiskFull must surface MediaError::DiskFull, got {ended:?}"
-                );
-            } else {
-                assert!(
-                    matches!(ended, Err(MediaError::Disk(_))),
-                    "post-stop audio Disk error must surface MediaError::Disk, got {ended:?}"
-                );
+            match (err_kind, ended) {
+                (SimErr::DiskFull, Err(MediaError::DiskFull))
+                | (SimErr::Disk, Err(MediaError::Disk(_))) => (),
+                (SimErr::Encoder, Ok(Ended::Kept(done))) => {
+                    assert!(out.finished && done.written > 0);
+                    assert_eq!(done.reason, StopReason::EncoderFailed);
+                }
+                (_, other) => panic!("wait={wait} {err_kind:?}: {other:?}"),
             }
         }
-
-        // Case B: Stop and Sound are drained together in take_messages (Sound arrives right
-        // after Stop sets `stop`).
-        let mut r = rig(u64::MAX);
-        r.ctx.path = dir.join(format!("unit-audio-after-stop-msg-{pid}.mp4"));
-        std::fs::write(&r.ctx.path, b"header").unwrap();
-        let s = audio::now() - S;
-        let stops = Arc::clone(&r.stops);
-        r.tx.send(ToFrames::Start(
-            s,
-            Box::new(move |why| stops.lock().unwrap().push(why)),
-        ))
-        .unwrap();
-        r.tx.send(ToFrames::Stop(s + S)).unwrap();
-        r.tx.send(ToFrames::Sound(vec![0.1, -0.1], 0)).unwrap();
-        r.tx.send(ToFrames::SoundDone(false)).unwrap();
-        let mut feed = Script {
-            can_repeat: false,
-            steps: VecDeque::new(),
-            tx: r.tx.clone(),
-        };
-        let mut out = Written {
-            sound_fails_from: Some(1),
-            sound_err: SimErr::DiskFull,
-            ..Written::default()
-        };
-        let ended = run(&mut feed, &mut out, &r.ctx, Primed::default());
-        let _ = std::fs::remove_file(&r.ctx.path);
-        assert_eq!(out.sound_blocks, 1);
-        assert!(
-            matches!(ended, Err(MediaError::DiskFull)),
-            "audio DiskFull drained right after Stop must surface MediaError::DiskFull, got {ended:?}"
-        );
     }
 
     #[test]
-    fn a_rejected_last_picture_is_reported_even_if_the_file_closes() {
-        let mut r = rig(u64::MAX);
-        r.ctx.path = clip_dir().join(format!("unit-last-video-{}.mp4", std::process::id()));
-        std::fs::write(&r.ctx.path, b"saved fragment").unwrap();
-        let s = audio::now() - 2 * S;
-        let steps = vec![
-            r.start(s),
-            Step::Frame(s),
-            Step::Frame(s + S),
-            Step::Send(ToFrames::Stop(s + 2 * S)),
-        ];
-        let mut out = Written {
-            deferred: true,
-            fail_deferred_write_at: Some(2),
-            ..Written::default()
+    fn only_submitted_video_survives_and_the_most_specific_failure_is_reported() {
+        use SimErr::*;
+        let path = clip_dir().join(format!("unit-last-write-{}.mp4", std::process::id()));
+        std::fs::write(&path, b"saved fragment").unwrap();
+        let check = |write: Option<SimErr>, finish: Option<SimErr>, low: bool, submitted: u64| {
+            let mut r = rig(if low { 100 * 1024 * 1024 } else { u64::MAX });
+            r.ctx.path = path.clone();
+            let s = audio::now() - (1 + submitted as i64) * S;
+            let mut out = Written {
+                deferred: true,
+                fail_deferred_write_at: write.map(|_| submitted + 1),
+                deferred_err: write.unwrap_or_default(),
+                fail_finalize: finish.is_some(),
+                finalize_err: finish.unwrap_or_default(),
+                ..Written::default()
+            };
+            let steps = if write.is_none() {
+                r.paused_clip()
+            } else {
+                let mut steps = vec![r.start(s), Step::Frame(s)];
+                if submitted == 1 {
+                    steps.push(Step::Frame(s + S));
+                }
+                steps.push(Step::Send(ToFrames::Stop(s + (1 + submitted as i64) * S)));
+                steps
+            };
+            let ended = r.try_run(steps, &mut out);
+            let expected = match (write, finish) {
+                _ if low => StopReason::DiskFull,
+                (Some(DiskFull), _) | (_, Some(DiskFull)) => StopReason::DiskFull,
+                (Some(Disk), _) | (_, Some(Disk)) => StopReason::WriteFailed,
+                _ => StopReason::EncoderFailed,
+            };
+            let case = format!("write={write:?} finish={finish:?} low={low} submitted={submitted}");
+            assert!(out.finished, "{case}");
+            assert_eq!(out.submitted, submitted, "{case}");
+            assert_eq!(
+                out.write_attempts,
+                submitted + u64::from(write.is_some()),
+                "{case}"
+            );
+            let reason = match ended {
+                Ok(Ended::Kept(done)) if submitted > 0 => {
+                    assert_eq!(done.written, submitted, "{case}");
+                    done.reason
+                }
+                Err(MediaError::DiskFull) if submitted == 0 => StopReason::DiskFull,
+                Err(MediaError::Disk(_)) if submitted == 0 => StopReason::WriteFailed,
+                Err(MediaError::Encoder(_)) if submitted == 0 => StopReason::EncoderFailed,
+                other => panic!("{case}: {other:?}"),
+            };
+            assert_eq!(reason, expected, "{case}");
         };
-        let ended = r.run(steps, &mut out);
-        std::fs::remove_file(&r.ctx.path).unwrap();
-        let Ended::Kept(done) = ended else {
-            panic!("no clip")
-        };
-        assert_eq!(out.write_attempts, 2);
-        assert!(out.finished);
-        assert_eq!(done.written, 1);
-        assert_eq!(done.reason, StopReason::EncoderFailed);
-    }
-
-    #[test]
-    fn a_rejected_last_sound_block_is_reported_even_if_the_file_closes() {
-        let mut r = rig(u64::MAX);
-        r.ctx.path = clip_dir().join(format!("unit-last-audio-{}.mp4", std::process::id()));
-        std::fs::write(&r.ctx.path, b"saved fragment").unwrap();
-        let s = audio::now() - S;
-        // Stop and sound arrive together, before the next drain of the queue.
-        let Step::Send(start) = r.start(s) else {
-            unreachable!()
-        };
-        r.tx.send(start).unwrap();
-        r.tx.send(ToFrames::Stop(s + S)).unwrap();
-        r.tx.send(ToFrames::Sound(vec![0.1, -0.1], 0)).unwrap();
-        let mut out = Written {
-            sound_fails_from: Some(1),
-            ..Written::default()
-        };
-        let ended = r.run(vec![Step::Frame(s)], &mut out);
-        std::fs::remove_file(&r.ctx.path).unwrap();
-        let Ended::Kept(done) = ended else {
-            panic!("no clip")
-        };
-        assert_eq!(out.sound_blocks, 1);
-        assert!(out.finished && done.written > 0);
-        assert_eq!(done.reason, StopReason::EncoderFailed);
+        check(Some(Encoder), None, false, 1);
+        for (error, low) in [
+            (Encoder, false),
+            (DiskFull, false),
+            (Encoder, true),
+            (Disk, false),
+        ] {
+            check(None, Some(error), low, 1);
+        }
+        for (first, last) in [(Encoder, DiskFull), (Encoder, Disk), (DiskFull, Encoder)] {
+            check(Some(first), Some(last), false, 0);
+        }
+        let errors = || proptest::sample::select(vec![Encoder, Disk, DiskFull]);
+        proptest::proptest!(|(
+            first in errors(), last in errors(), low in proptest::bool::ANY, submitted in 0u64..=1
+        )| {
+            check(Some(first), Some(last), low, submitted);
+        });
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -3395,120 +3381,6 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(matches!(checked, Err(MediaError::Disk(_))));
         assert_eq!(kept, b"another file");
-    }
-
-    /// A user-stopped partial clip (>=1 submitted video sample) whose Finalize fails
-    /// because the disk filled or writing failed is kept, and its reason must reflect
-    /// DiskFull / WriteFailed rather than staying StopReason::User.
-    #[test]
-    fn user_stopped_partial_clip_surfaces_disk_full_and_write_failed_when_finalize_fails() {
-        let dir = clip_dir();
-        let pid = std::process::id();
-
-        // The frame is submitted inside finish() before Finalize fails.
-        for (label, free, finalize_err, expected) in [
-            (
-                "encoder",
-                u64::MAX,
-                SimErr::Encoder,
-                StopReason::EncoderFailed,
-            ),
-            (
-                "disk-full",
-                u64::MAX,
-                SimErr::DiskFull,
-                StopReason::DiskFull,
-            ),
-            (
-                "low-space",
-                100 * 1024 * 1024,
-                SimErr::Encoder,
-                StopReason::DiskFull,
-            ),
-            (
-                "write-failed",
-                u64::MAX,
-                SimErr::Disk,
-                StopReason::WriteFailed,
-            ),
-        ] {
-            let mut r = rig(free);
-            r.ctx.path = dir.join(format!("unit-partial-finalize-{label}-{pid}.mp4"));
-            std::fs::write(&r.ctx.path, b"fragmented-with-video").unwrap();
-            let steps = r.paused_clip();
-            let mut out = Written {
-                deferred: true,
-                fail_finalize: true,
-                finalize_err,
-                ..Written::default()
-            };
-            let ended = r.try_run(steps, &mut out);
-            let _ = std::fs::remove_file(&r.ctx.path);
-            let Ok(Ended::Kept(done)) = ended else {
-                panic!("{label}: partial clip must be kept, got {ended:?}");
-            };
-            assert_eq!(done.written, 1, "{label}");
-            assert_eq!(out.submitted, 1, "{label}");
-            assert!(out.finished, "{label}");
-            assert_eq!(
-                done.reason, expected,
-                "{label}: kept partial clip must report {expected:?}, not {:?}",
-                done.reason
-            );
-        }
-    }
-
-    /// A generic last-frame failure must not mask a more specific DiskFull or Disk
-    /// error from finalization, and an earlier DiskFull must not be masked by a later generic
-    /// encoder error.
-    #[test]
-    fn more_specific_finalize_error_is_not_masked_by_earlier_generic_stop_error() {
-        let dir = clip_dir();
-        let pid = std::process::id();
-
-        let fail = |label: &str, deferred_err, finalize_err| {
-            let mut r = rig(u64::MAX);
-            r.ctx.path = dir.join(format!("unit-{label}-{pid}.mp4"));
-            std::fs::write(&r.ctx.path, b"header").unwrap();
-            let s = audio::now() - S;
-            let steps = vec![
-                r.start(s),
-                Step::Frame(s),
-                Step::Send(ToFrames::Stop(s + S)),
-            ];
-            let mut out = Written {
-                deferred: true,
-                fail_deferred_write_at: Some(1),
-                deferred_err,
-                fail_finalize: true,
-                finalize_err,
-                ..Written::default()
-            };
-            let ended = r.try_run(steps, &mut out);
-            let _ = std::fs::remove_file(&r.ctx.path);
-            ended
-        };
-
-        // Generic last-frame failure followed by explicit DiskFull from Finalize -> DiskFull.
-        let ended = fail("mask-diskfull", SimErr::Encoder, SimErr::DiskFull);
-        assert!(
-            matches!(ended, Err(MediaError::DiskFull)),
-            "DiskFull from Finalize must beat earlier generic Encoder error, got {ended:?}"
-        );
-
-        // Generic last-frame failure followed by explicit Disk error from Finalize -> Disk.
-        let ended = fail("mask-disk", SimErr::Encoder, SimErr::Disk);
-        assert!(
-            matches!(ended, Err(MediaError::Disk(_))),
-            "Disk error from Finalize must beat earlier generic Encoder error, got {ended:?}"
-        );
-
-        // Explicit DiskFull at Stop followed by generic Finalize failure -> stays DiskFull.
-        let ended = fail("keep-diskfull", SimErr::DiskFull, SimErr::Encoder);
-        assert!(
-            matches!(ended, Err(MediaError::DiskFull)),
-            "earlier DiskFull must not be masked by generic Finalize error, got {ended:?}"
-        );
     }
 
     #[test]

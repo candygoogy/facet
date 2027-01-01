@@ -1783,13 +1783,76 @@ mod tests {
     }
 
     #[test]
-    fn samples_must_lie_inside_one_mdat() {
+    fn damaged_runs_and_boxes_stay_within_their_byte_limits() {
+        let check = |at: u64, count: u32, size: u32| {
+            let mut trun = [0; 12];
+            trun[3] = 1;
+            trun[4..8].copy_from_slice(&count.to_be_bytes());
+            let mut s = Samples::new(true);
+            let run = read_trun(&trun, at, at, (500, size, 0), &[(100, 1100)], &mut s);
+            let end = u128::from(at) + u128::from(count) * u128::from(size);
+            let fits = if size == 0 {
+                count <= 1100
+            } else {
+                at >= 100 && end <= 1100
+            };
+            if fits {
+                assert!(
+                    matches!(run,Ok((a,b)) if a==at && u128::from(b)==end),
+                    "{count} x {size} at {at}"
+                );
+                assert_eq!(s.sizes.len(), count as usize);
+            } else {
+                assert!(
+                    matches!(run, Err(InPlace::Refused(_))),
+                    "{count} x {size} at {at}"
+                );
+                assert_eq!(s.sizes.capacity(), 0, "{count} x {size} at {at}");
+            }
+        };
+        for (at, count, size) in [
+            (100, 10, 100),
+            (100, 11, 100),
+            (100, 1100, 0),
+            (1100, 5, 0),
+            (100, 1101, 0),
+            (100, 1_000_000, 0),
+        ] {
+            check(at, count, size);
+        }
         let mdats = [(100, 200), (300, 400)];
         assert!(inside_mdat(&mdats, 100, 200));
         assert!(inside_mdat(&mdats, 310, 400));
         assert!(!inside_mdat(&mdats, 150, 310));
         assert!(!inside_mdat(&mdats, 50, 60));
         assert!(!inside_mdat(&mdats, 390, 401));
+        let trun = [0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 5];
+        for video in [false, true] {
+            let mut s = Samples::new(video);
+            let run = read_trun(&trun, 0, u64::MAX - 6, (1000, 0, 0), &[(16, 512)], &mut s);
+            assert!(matches!(run, Err(InPlace::Refused(_))));
+        }
+        let mut b = Vec::new();
+        b.extend_from_slice(&16u32.to_be_bytes());
+        b.extend_from_slice(b"free");
+        b.extend_from_slice(&[0; 4]);
+        assert!(matches!(children(&b), Err(Malformed(_))));
+        b.extend_from_slice(&[0; 4]);
+        assert_eq!(children(&b).unwrap().len(), 1);
+        proptest::proptest!(|(
+            at in 0u64..1200, count in 1u32..1200, size in 0u32..10,
+            remaining in 0u64..16, length in 8u32..32
+        )| {
+            check(at, count, size);
+            check(u64::MAX - remaining, count, size);
+            let end = at + u64::from(size);
+            assert_eq!(inside_mdat(&mdats, at, end), mdats.iter().any(|&(a, b)| a <= at && end <= b));
+            let mut damaged = b.clone();
+            damaged[..4].copy_from_slice(&length.to_be_bytes());
+            if length > 16 {
+                assert!(matches!(children(&damaged), Err(Malformed(_))));
+            }
+        });
     }
 
     #[test]
@@ -1799,65 +1862,5 @@ mod tests {
         let run = read_trun(&trun, 0, 20, (1024, 0, 0), &[(20, 70_000)], &mut s);
         assert!(matches!(run, Ok((20, 66_329))));
         assert_eq!(s.sizes.as_flattened(), &trun[8..]);
-    }
-
-    #[test]
-    fn a_run_of_variable_sizes_cannot_wrap_past_the_end_of_the_file() {
-        // A damaged base offset must not turn a nonempty run into an empty
-        // or backwards range before the containing mdat is checked.
-        let trun = [0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 5];
-        for video in [false, true] {
-            let mut s = Samples::new(video);
-            let run = read_trun(&trun, 0, u64::MAX - 6, (1000, 0, 0), &[(16, 512)], &mut s);
-            assert!(matches!(run, Err(InPlace::Refused(_))));
-        }
-    }
-
-    /// A corrupted trun count without per-sample sizes is refused before any table grows:
-    /// sized samples must fit in their mdat, and empty ones may not outnumber the file's
-    /// bytes up to the end of its media data.
-    #[test]
-    fn a_trun_count_past_its_media_data_is_refused_before_tables_grow() {
-        let mdats = [(100, 1100)];
-        // Version 0, a data offset of 0 from the base, no per-sample fields.
-        let trun = |count: u32| {
-            let mut b = vec![0, 0, 0, 0x1];
-            b.extend_from_slice(&count.to_be_bytes());
-            b.extend_from_slice(&0u32.to_be_bytes());
-            b
-        };
-        for (at, count, size, fits) in [
-            (100, 10, 100, true),
-            (100, 11, 100, false),
-            (100, 1100, 0, true),
-            // Empty samples take no room: at the mdat's end, as before.
-            (1100, 5, 0, true),
-            (100, 1101, 0, false),
-            (100, 1_000_000, 0, false),
-        ] {
-            let mut s = Samples::new(true);
-            let r = read_trun(&trun(count), at, at, (500, size, 0), &mdats, &mut s);
-            if fits {
-                assert!(r.is_ok(), "{count} x {size} B at {at} fits");
-                assert_eq!(s.sizes.len(), count as usize);
-            } else {
-                assert!(
-                    matches!(r, Err(InPlace::Refused(_))),
-                    "{count} x {size} B at {at} refused"
-                );
-                assert_eq!(s.sizes.capacity(), 0, "{count} x {size} B: no table grew");
-            }
-        }
-    }
-
-    #[test]
-    fn children_refuse_a_box_past_its_parent() {
-        let mut b = Vec::new();
-        b.extend_from_slice(&16u32.to_be_bytes());
-        b.extend_from_slice(b"free");
-        b.extend_from_slice(&[0; 4]);
-        assert!(matches!(children(&b), Err(Malformed(_))));
-        b.extend_from_slice(&[0; 4]);
-        assert_eq!(children(&b).unwrap().len(), 1);
     }
 }
