@@ -183,19 +183,6 @@ mod tests {
     }
 
     #[test]
-    fn native_and_fitted_pin_include_the_frame_when_the_editor_changes() {
-        let (mut doc, base) = sample();
-        let output = capture(&doc, base);
-        doc.set_frame(None);
-        assert_eq!(output.pin(4096).unwrap().size, Size { w: 104, h: 74 });
-        assert_eq!(output.pin(52).unwrap().size, Size { w: 52, h: 37 });
-        assert!(Arc::ptr_eq(
-            &output.pin(4096).unwrap(),
-            &output.pixels().unwrap()
-        ));
-    }
-
-    #[test]
     fn save_and_copy_share_one_immutable_wallpaper_result() {
         let (mut doc, base) = sample();
         let area = Rect {

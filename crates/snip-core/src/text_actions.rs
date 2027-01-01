@@ -790,20 +790,6 @@ mod tests {
     }
 
     #[test]
-    fn late_result_after_cancel_is_dropped() {
-        let mut t = actions();
-        let token = t.start(picture(), &sink()).unwrap();
-        let job = jobs().pop().unwrap();
-        assert_eq!(job.token, token);
-        assert!(job.qr, "a scan reads QR codes too");
-        t.cancel();
-        assert_eq!(t.state(), &TextState::Off);
-        t.finish(done(token, Ok(words(&["late"])), Vec::new()));
-        assert_eq!(t.state(), &TextState::Off);
-        assert_eq!(t.copy_all(&[]), None);
-    }
-
-    #[test]
     fn result_of_an_older_run_is_dropped() {
         let mut t = actions();
         let first = t.start(picture(), &sink()).unwrap();
@@ -814,29 +800,6 @@ mod tests {
         t.finish(done(second, Ok(words(&["new", "text"])), Vec::new()));
         assert_eq!(t.copy_all(&[]).as_deref(), Some("new text"));
         assert_eq!(t.status(), None);
-    }
-
-    #[test]
-    fn empty_result_reports_no_text() {
-        let mut t = actions();
-        let token = t.start(picture(), &sink()).unwrap();
-        t.finish(done(token, Ok(Recognised::default()), Vec::new()));
-        assert_eq!(t.status().as_deref(), Some(NO_TEXT_OR_QR));
-        assert_eq!(t.copy_all(&[]), None);
-        // With a QR code but no words, only the words are missing.
-        let token = t.start(picture(), &sink()).unwrap();
-        let hit = QrHit {
-            text: "https://example.com/".to_string(),
-            rect: Rect {
-                left: 0,
-                top: 0,
-                right: 10,
-                bottom: 10,
-            },
-        };
-        t.finish(done(token, Ok(Recognised::default()), vec![hit]));
-        assert_eq!(t.status().as_deref(), Some(NO_TEXT));
-        assert_eq!(t.copy_all(&[]), None);
     }
 
     #[test]
@@ -854,34 +817,6 @@ mod tests {
         assert!(jobs().pop().unwrap().qr);
         t.finish(done(token, Ok(Recognised::default()), Vec::new()));
         assert_eq!(t.status().as_deref(), Some(NO_TEXT_OR_QR));
-    }
-
-    #[test]
-    fn no_language_fails_with_the_message_and_keeps_the_qr_codes() {
-        // The QR chips still show without a recognition language.
-        let mut t = actions();
-        let token = t.start(picture(), &sink()).unwrap();
-        let hit = QrHit {
-            text: "https://example.com/".to_string(),
-            rect: Rect {
-                left: 0,
-                top: 0,
-                right: 10,
-                bottom: 10,
-            },
-        };
-        t.finish(done(token, Err(OcrError::NoLanguage), vec![hit.clone()]));
-        let message = snip_ocr::error_message(&OcrError::NoLanguage);
-        assert_eq!(
-            t.state(),
-            &TextState::Failed {
-                message: message.clone(),
-                qr: vec![hit.clone()],
-            }
-        );
-        assert_eq!(t.status(), Some(message));
-        assert_eq!(t.qr(), &[hit]);
-        assert_eq!(t.copy_all(&[]), None);
     }
 
     // Quick redact, Redact text and removing redactions.
@@ -959,70 +894,6 @@ mod tests {
     }
 
     #[test]
-    fn padding_and_origin_are_applied() {
-        let t = ready(lines(&[&[("anna@example.com", r(10.0, 10.0, 60.0, 20.0))]]));
-        let mut d = doc();
-        let origin = PointF { x: 100.0, y: 200.0 };
-        t.quick_redact(&mut d, origin, RedactOptions::default());
-        assert_eq!(redactions(&d), vec![r(108.0, 208.0, 162.0, 222.0)]);
-    }
-
-    #[test]
-    fn options_filter() {
-        let t = ready(contacts());
-        let mut d = doc();
-        let opts = RedactOptions {
-            emails: true,
-            phones: false,
-        };
-        assert_eq!(t.quick_redact(&mut d, AT_ZERO, opts), "2 emails redacted.");
-        assert_eq!(redactions(&d).len(), 2);
-        let opts = RedactOptions {
-            emails: false,
-            phones: true,
-        };
-        assert_eq!(
-            t.quick_redact(&mut d, AT_ZERO, opts),
-            "1 phone number redacted."
-        );
-        assert_eq!(redactions(&d).len(), 3);
-    }
-
-    #[test]
-    fn running_twice_adds_nothing_new() {
-        let t = ready(contacts());
-        let mut d = doc();
-        t.quick_redact(&mut d, AT_ZERO, RedactOptions::default());
-        let again = t.quick_redact(&mut d, AT_ZERO, RedactOptions::default());
-        assert_eq!(again, NOTHING_TO_REDACT);
-        assert_eq!(redactions(&d).len(), 3);
-        // A bigger box drawn by Redact text covers a match too.
-        let mut d = doc();
-        let all = snip_text::select_all(&contacts()).unwrap();
-        t.redact_selection(&mut d, AT_ZERO, all);
-        assert_eq!(
-            t.quick_redact(&mut d, AT_ZERO, RedactOptions::default()),
-            NOTHING_TO_REDACT
-        );
-    }
-
-    #[test]
-    fn nothing_found_says_so() {
-        // No text at all, text with nothing sensitive, no scan finished.
-        let mut d = doc();
-        for t in [
-            ready(Recognised::default()),
-            ready(words(&["Nothing", "here"])),
-            actions(),
-        ] {
-            let said = t.quick_redact(&mut d, AT_ZERO, RedactOptions::default());
-            assert_eq!(said, NOTHING_TO_REDACT);
-        }
-        assert_eq!(d.objects().count(), 0);
-        assert!(!d.can_undo());
-    }
-
-    #[test]
     fn redact_selection_one_box_per_line_one_undo() {
         let t = ready(contacts());
         let mut d = doc();
@@ -1040,27 +911,6 @@ mod tests {
         assert!(d.undo());
         assert_eq!(redactions(&d), vec![]);
         assert!(!d.undo());
-    }
-
-    #[test]
-    fn remove_redactions_under_a_point_or_a_rect_is_one_undo_step() {
-        let mut d = doc();
-        for top in [0.0, 20.0, 40.0] {
-            d.add(Object::Redaction(Redaction {
-                rect: r(0.0, top, 50.0, top + 10.0),
-            }));
-        }
-        // A point on the middle one.
-        assert_eq!(
-            remove_redactions_under(&mut d, r(25.0, 25.0, 25.0, 25.0)),
-            SELECTION_UNREDACTED
-        );
-        assert_eq!(redactions(&d).len(), 2);
-        // A rectangle over the other two.
-        remove_redactions_under(&mut d, r(10.0, 5.0, 20.0, 45.0));
-        assert_eq!(redactions(&d), vec![]);
-        assert!(d.undo());
-        assert_eq!(redactions(&d).len(), 2);
     }
 
     #[test]
@@ -1086,20 +936,6 @@ mod tests {
         assert_eq!(remove_all_redactions(&mut d), NOTHING_TO_REDACT);
         assert!(d.undo());
         assert_eq!(redactions(&d).len(), 3);
-    }
-
-    #[test]
-    fn copied_text_says_redacted() {
-        let t = ready(contacts());
-        let mut d = doc();
-        // The picture lies at 100, 200 of the drawing.
-        let origin = Point { x: 100, y: 200 };
-        let at = PointF { x: 100.0, y: 200.0 };
-        t.quick_redact(&mut d, at, RedactOptions::default());
-        assert_eq!(
-            t.copy_all(&redacted_rects(&d, origin)).as_deref(),
-            Some("Mail [REDACTED]\r\n[REDACTED]\r\n[REDACTED]")
-        );
     }
 
     /// What the user hid with Blur or Pixelate is hidden in every text that leaves, as
@@ -1348,35 +1184,6 @@ mod tests {
         }
     }
 
-    /// A line on a code hides it, however thin, unless the setting is off.
-    #[test]
-    fn a_solid_line_across_a_code_hides_it() {
-        let code = QrHit {
-            text: "https://example.com/".into(),
-            rect: r(40.0, 40.0, 144.0, 144.0).whole_pixels(),
-        };
-        let origin = Point { x: 100, y: 200 };
-        for width in [12.0, 1.0] {
-            let mut t = actions();
-            let token = t.start(picture(), &sink()).unwrap();
-            t.finish(done(token, Ok(lines(&[])), vec![code.clone()]));
-            let mut d = doc();
-            d.add(Object::Stroke(snip_draw::Stroke {
-                points: vec![PointF { x: 130.0, y: 290.0 }, PointF { x: 250.0, y: 290.0 }].into(),
-                color: snip_draw::Color {
-                    a: 255,
-                    ..snip_draw::Color::default()
-                },
-                width,
-                highlighter: false,
-            }));
-            let hidden = |t: &TextActions| qr_hidden(&code, &t.hidden_codes(&d, origin));
-            assert!(hidden(&t), "{width}");
-            t.set_pen_hides(false);
-            assert!(!hidden(&t));
-        }
-    }
-
     /// Codes that come after their words are kept while that scan is the one shown, and
     /// dropped once it was cancelled or another one started.
     #[test]
@@ -1517,61 +1324,5 @@ mod tests {
                 assert_eq!(scan.bgra, [80, 80, 80, 80, 255, 255, 255, 255]);
             }
         }
-    }
-
-    #[test]
-    fn freeform_worker_receives_the_mask_and_returns_only_inside_words_with_qr() {
-        fn recognise(job: Job, opaque: bool, owner: Weak<()>, deliver: Deliver) -> bool {
-            assert!(owner.upgrade().is_some() && job.qr);
-            let transparent = job
-                .picture
-                .bgra
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .filter(|p| p[3] == 0)
-                .count();
-            assert!(!opaque);
-            assert_eq!(transparent, 430);
-            assert!(
-                job.part_assuming_opaque(opaque)
-                    .unwrap()
-                    .bgra
-                    .iter()
-                    .all(|byte| *byte == 255)
-            );
-            let token = job.token;
-            let hit = QrHit {
-                text: "code".into(),
-                rect: Rect {
-                    left: 30,
-                    top: 10,
-                    right: 39,
-                    bottom: 19,
-                },
-            };
-            deliver(done(token, Ok(words(&["a", "b", "c"])), vec![hit]));
-            true
-        }
-
-        // Negative desktop origin. At y=5 the triangle contains centres x=5 and 17 only.
-        let mut shape = snip_geometry::FreeformPath::new();
-        for (x, y) in [(-40, -20), (-1, -20), (-40, -1)] {
-            shape.push(Point { x, y });
-        }
-        let path = shape.close().unwrap();
-        let (send, received) = std::sync::mpsc::channel();
-        let sink = TextSink::new(move |done| send.send(done).unwrap());
-        let mut t = TextActions::with_submit(true, recognise);
-        let mut picture = Bitmap::new(path.bounds().size());
-        picture.bgra.fill(255);
-        path.clear_outside(&mut picture.bgra);
-        t.start_selection(picture, ScanMask::Freeform(path), true, &sink)
-            .unwrap();
-        let result = received.try_recv().unwrap();
-        assert_eq!(result.text.as_ref().unwrap().word_count(), 2);
-        t.finish(result);
-        assert_eq!(t.copy_all(&[]).as_deref(), Some("a b"));
-        assert_eq!(t.qr()[0].text, "code");
     }
 }

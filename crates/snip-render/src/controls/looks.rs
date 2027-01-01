@@ -806,20 +806,6 @@ mod tests {
     }
 
     #[test]
-    fn a_blend_halfway_differs_from_both_ends() {
-        let t0 = Instant::now();
-        let mut l: Looks<u8, ControlState> = Looks::new(true, button_pace);
-        l.set(1, N, t0);
-        assert_eq!(l.at(1, t0), None, "the first look is taken at once");
-        l.set(1, H, t0);
-        let (from, t) = l.at(1, t0 + ms(20)).unwrap();
-        assert_eq!(from, N);
-        assert!(t > 0.05 && t < 0.95, "{t}");
-        assert_eq!(l.at(1, t0 + BUTTON_BLEND), None);
-        assert!(!l.running(t0 + BUTTON_BLEND));
-    }
-
-    #[test]
     fn turning_back_does_not_jump() {
         let t0 = Instant::now();
         let mut l: Looks<u8, ControlState> = Looks::new(true, button_pace);

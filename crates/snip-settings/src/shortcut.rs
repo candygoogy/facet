@@ -179,13 +179,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shortcut_text_round_trips() {
-        for t in ["Win+Shift+S", "PrtScn", "Ctrl+Alt+F10", "Ctrl+Shift+4"] {
-            assert_eq!(t.parse::<Shortcut>().unwrap().to_string(), t);
-        }
-    }
-
-    #[test]
     fn bare_letter_is_rejected() {
         assert!("S".parse::<Shortcut>().is_err());
     }

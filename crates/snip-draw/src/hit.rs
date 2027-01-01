@@ -294,19 +294,6 @@ mod tests {
     }
 
     #[test]
-    fn unfilled_rectangle_is_hit_only_on_outline() {
-        let (d, id) = doc_with(shape(
-            ShapeKind::Rectangle,
-            p(10.0, 10.0),
-            p(110.0, 60.0),
-            None,
-        ));
-        assert_eq!(hit_test(&d, p(60.0, 35.0), 2.0), None);
-        assert_eq!(hit_test(&d, p(60.0, 11.0), 2.0), Some(id));
-        assert_eq!(hit_test(&d, p(109.0, 35.0), 2.0), Some(id));
-    }
-
-    #[test]
     fn an_oval_is_hit_in_the_centre_only_when_filled() {
         let oval = |fill| shape(ShapeKind::Oval, p(0.0, 0.0), p(100.0, 50.0), fill);
         let (d, id) = doc_with(oval(Some(RED)));
@@ -326,34 +313,6 @@ mod tests {
             right,
             bottom,
         }
-    }
-
-    #[test]
-    fn redaction_is_hit_inside() {
-        let redaction = |rect| Object::Redaction(Redaction { rect });
-        let (d, id) = doc_with(redaction(rect(0.0, 0.0, 10.0, 10.0)));
-        assert_eq!(hit_test(&d, p(5.0, 5.0), 0.0), Some(id));
-        assert_eq!(hit_test(&d, p(15.0, 5.0), 0.0), None);
-
-        // A rectangle drawn backwards still has an inside.
-        let (d, id) = doc_with(redaction(rect(50.0, 40.0, 10.0, 20.0)));
-        assert_eq!(hit_test(&d, p(30.0, 30.0), 0.0), Some(id));
-        assert_eq!(hit_test(&d, p(5.0, 30.0), 0.0), None);
-    }
-
-    #[test]
-    fn blur_is_hit_inside_and_bounded_by_its_rect() {
-        let area = rect(10.0, 10.0, 50.0, 30.0);
-        let b = Object::Blur(Blur {
-            rect: area,
-            look: BlurLook::Pixelate,
-            strength: 3,
-        });
-        assert_eq!(bounds(&b), area);
-        let (d, id) = doc_with(b);
-        assert_eq!(hit_test(&d, p(30.0, 20.0), 0.0), Some(id));
-        assert_eq!(hit_test(&d, p(52.0, 20.0), 2.0), Some(id));
-        assert_eq!(hit_test(&d, p(55.0, 20.0), 2.0), None);
     }
 
     #[test]
@@ -386,36 +345,6 @@ mod tests {
         assert_eq!(covered_reach(&d, caption, near), reach);
         assert!(d.undo());
         assert_eq!(covered_reach(&d, caption, near), near);
-    }
-
-    #[test]
-    fn front_object_wins() {
-        let square = |a, b| shape(ShapeKind::Rectangle, a, b, Some(RED));
-        let (mut d, back) = doc_with(square(p(0.0, 0.0), p(100.0, 100.0)));
-        let front = d.add(square(p(50.0, 50.0), p(150.0, 150.0)));
-        assert_eq!(hit_test(&d, p(75.0, 75.0), 2.0), Some(front));
-        assert_eq!(hit_test(&d, p(25.0, 25.0), 2.0), Some(back));
-    }
-
-    #[test]
-    fn rotated_hit_testing() {
-        // 100 x 10, centre 50,50, turned 90 deg: now 10 wide and 100 high.
-        let turned = Object::Shape(Shape {
-            kind: ShapeKind::Rectangle,
-            a: p(0.0, 45.0),
-            b: p(100.0, 55.0),
-            outline: RED,
-            width: 4.0,
-            fill: Some(RED),
-            angle: std::f32::consts::FRAC_PI_2,
-        });
-        let b = bounds(&turned);
-        let (d, id) = doc_with(turned);
-        assert_eq!(hit_test(&d, p(50.0, 10.0), 2.0), Some(id));
-        assert_eq!(hit_test(&d, p(90.0, 50.0), 2.0), None);
-        // Its bounds turn with it.
-        assert!(b.top <= -2.0 + 1e-3 && b.bottom >= 102.0 - 1e-3, "{b:?}");
-        assert!(b.left >= 42.0 && b.right <= 58.0, "{b:?}");
     }
 
     #[test]

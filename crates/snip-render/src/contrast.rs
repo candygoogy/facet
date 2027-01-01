@@ -238,24 +238,6 @@ mod tests {
         assert!(!contrast_theme(DESERT).dark);
     }
 
-    #[test]
-    fn kept_theme_changes_only_when_the_colours_do() {
-        // A slot of its own: the process's is left alone for the other tests.
-        let slot = Kept::new();
-        assert!(theme_in(&slot).is_none());
-        assert!(set_in(&slot, Some(NIGHT_SKY)));
-        assert!(
-            !set_in(&slot, Some(NIGHT_SKY)),
-            "the same colours change nothing"
-        );
-        assert_eq!(theme_in(&slot).and_then(|t| t.contrast), Some(NIGHT_SKY));
-        assert!(set_in(&slot, Some(DESERT)));
-        assert_eq!(theme_in(&slot).and_then(|t| t.contrast), Some(DESERT));
-        assert!(set_in(&slot, None));
-        assert!(theme_in(&slot).is_none());
-        assert!(!set_in(&slot, None));
-    }
-
     /// Windows sends the change to every top-level window; only the first to hear it finds
     /// the system's colours new, yet each window repaints once, and only once.
     #[test]

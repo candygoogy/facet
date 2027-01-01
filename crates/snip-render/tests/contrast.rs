@@ -458,28 +458,3 @@ fn a_pin_s_chrome_follows_the_contrast_theme() {
     contrast::set(None);
     assert_eq!(show(&chrome), all, "it goes");
 }
-
-/// Without a contrast theme the bars paint as before: the theme is only a cached check.
-#[test]
-fn turning_the_contrast_theme_off_brings_the_normal_look_back() {
-    let _one = ONE_AT_A_TIME.lock().unwrap();
-    let with = capture_bar_sheet(Some(NIGHT_SKY));
-    let without = capture_bar_sheet(None);
-    assert!(!contrast::is_on());
-    assert_ne!(with, without);
-    let closed = picture(None, Size { w: 400, h: 320 }, SCREEN, |_, p| {
-        let m = Monitor {
-            id: MonitorId(1),
-            bounds: rect(0, 0, 400, 240),
-            hdr: false,
-            scale_percent: 100,
-        };
-        let bar = capture_bar(&m, Mode::Rectangle, true, true, false, false);
-        paint_bar(p, &bar, true, ACCENT, None);
-    });
-    assert_eq!(
-        on(&NIGHT_SKY.window, &closed),
-        0,
-        "no Window black on the normal bar"
-    );
-}

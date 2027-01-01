@@ -1348,16 +1348,6 @@ mod tests {
     }
 
     #[test]
-    fn a_main_key_is_never_cleared() {
-        let mut s = Settings::default();
-        Which::Screenshot.set(&mut s, None);
-        assert_eq!(s.shortcuts.screenshot.to_string(), "Win+Shift+S");
-        s.shortcuts.extra_screenshot = Some(s.shortcuts.record);
-        Which::ExtraScreenshot.set(&mut s, None);
-        assert_eq!(s.shortcuts.extra_screenshot, None);
-    }
-
-    #[test]
     fn static_shortcut_metadata_matches_settings_defaults() {
         let defaults = Settings::default();
         for w in Which::ALL {

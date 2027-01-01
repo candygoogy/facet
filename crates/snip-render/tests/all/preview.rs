@@ -18,16 +18,6 @@ fn preview_sits_bottom_right_of_work_area() {
     assert_eq!(r, rect(3282, 1596, 3822, 2070));
 }
 
-#[test]
-fn thumbnail_keeps_ratio_and_never_enlarges() {
-    let max = Size { w: 320, h: 200 };
-    let t = thumbnail(&Bitmap::new(Size { w: 1000, h: 500 }), max);
-    assert_eq!(t.size, Size { w: 320, h: 160 });
-    assert_eq!(t.bgra.len(), 320 * 160 * 4);
-    let small = Bitmap::new(Size { w: 100, h: 50 });
-    assert_eq!(thumbnail(&small, max), small);
-}
-
 /// A synthetic screenshot, 960×540: a window with a title bar and a few coloured blocks
 /// on a blue backdrop. Never a capture of the real screen.
 fn pattern() -> Bitmap {

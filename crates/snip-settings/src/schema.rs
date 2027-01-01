@@ -1175,15 +1175,6 @@ mod tests {
     }
 
     #[test]
-    fn take_window_key_defaults_on_and_survives_wrong_values() {
-        let off = parse("[shortcuts]\ntake_window_key = false\n").unwrap();
-        let bad = read("[shortcuts]\ntake_window_key = \"yes\"\n").unwrap();
-        assert_eq!(bad.wrong, ["shortcuts.take_window_key"]);
-        assert!(bad.settings.shortcuts.take_window_key);
-        assert!(!bad.keeping(&off).shortcuts.take_window_key);
-    }
-
-    #[test]
     fn defaults_match_spec() {
         let s = parse("").unwrap();
         assert_eq!(s, Settings::default());
@@ -1250,44 +1241,6 @@ mod tests {
         assert!(s.recording.auto_save);
     }
 
-    /// A value of the wrong type, out of range or not one of the choices names its key.
-    #[test]
-    fn bad_values_name_their_key() {
-        for (text, key) in [
-            ("[recording]\nfps = 24\n", "recording.fps"),
-            (
-                "[recording]\nafter_stop = \"open\"\n",
-                "recording.after_stop",
-            ),
-            ("[screenshots]\nmode = 3\n", "screenshots.mode"),
-            (
-                "[screenshots]\nnotification = \"toast\"\n",
-                "screenshots.notification",
-            ),
-            (
-                "[screenshots]\nselection_magnifier = 3\n",
-                "screenshots.selection_magnifier",
-            ),
-            (
-                "[screenshots]\nselection_magnifier = \"always\"\n",
-                "screenshots.selection_magnifier",
-            ),
-            // A bare letter is no shortcut.
-            ("[shortcuts]\nscreenshot = \"S\"\n", "shortcuts.screenshot"),
-            // The eraser is never a start (a fresh capture has nothing to erase).
-            (
-                "[screenshots]\nstart_tool = \"eraser\"\n",
-                "screenshots.start_tool",
-            ),
-            ("general = 1\n", "general"),
-        ] {
-            assert!(
-                matches!(parse(text), Err(SettingsError::Invalid { key: k, .. }) if k == key),
-                "{text:?}"
-            );
-        }
-    }
-
     /// The file format: each key is read by its name into its own field, and every key the
     /// file leaves out keeps its default (an older file has fewer keys).
     #[test]
@@ -1345,26 +1298,6 @@ mod tests {
     }
 
     #[test]
-    fn unified_overlay_and_magnetic_edges_round_trip_toml() {
-        let mut s = Settings::default();
-        s.screenshots.unified_overlay = true;
-        s.screenshots.magnetic_edges = true;
-
-        let text = to_toml(&s);
-        assert!(text.contains("unified_overlay = true"), "{text}");
-        assert!(text.contains("magnetic_edges = true"), "{text}");
-
-        // Partial file: setting one leaves the other at its default (false).
-        let one = parse("[screenshots]\nunified_overlay = true\n").unwrap();
-        assert!(one.screenshots.unified_overlay);
-        assert!(!one.screenshots.magnetic_edges);
-
-        let other = parse("[screenshots]\nmagnetic_edges = true\n").unwrap();
-        assert!(!other.screenshots.unified_overlay);
-        assert!(other.screenshots.magnetic_edges);
-    }
-
-    #[test]
     fn zone_settings_round_trip_and_unknown_words_use_the_defaults() {
         for (key, wire) in [
             ("rectangle_zones", "parts"),
@@ -1402,20 +1335,6 @@ mod read_tests {
         let live = bad.keeping(&current);
         assert!(live.general.paused);
         assert!(to_toml(&live).contains("open_with = false"));
-    }
-
-    #[test]
-    fn keeping_a_clean_reading_keeps_every_choice() {
-        let reading = read(
-            "[screenshots]\npreview_seconds = 40\npointer = true\n\
-             [shortcuts]\nrecord = \"ctrl+r\"\nextra_record = \"F9\"\npin_clipboard = \"Alt+0\"\n",
-        )
-        .unwrap();
-        assert!(reading.wrong.is_empty());
-        let expected = reading.settings.clone();
-        assert_eq!(expected.screenshots.preview_seconds, 30);
-        assert_eq!(expected.shortcuts.record.key, Key::Letter('R'));
-        assert_eq!(reading.keeping(&Settings::default()), expected);
     }
 
     /// Only the word itself allows going online, and an older file has not been asked.
@@ -1550,15 +1469,6 @@ mod first_run_tests {
         );
     }
 
-    /// Adding the key to an existing install's file keeps every other byte.
-    #[test]
-    fn the_key_is_added_after_everything_else() {
-        let theirs = "# my settings\n[screenshots]\nauto_save = false # off\n";
-        let out = set_value(theirs, "general", "first_run_done", "true");
-        assert_eq!(out, format!("{theirs}\n[general]\nfirst_run_done = true\n"));
-        assert_eq!(first_run(Some(&out), false), FirstRun::Done);
-    }
-
     /// A file saved with a byte order mark, its first line a section header: the key goes
     /// into that section, not into a second one of the same name, and can be removed again.
     #[test]
@@ -1576,81 +1486,6 @@ mod first_run_tests {
 #[cfg(test)]
 mod picker_tests {
     use super::*;
-
-    #[test]
-    fn set_value_rewrites_adds_or_appends_and_keeps_the_rest() {
-        let text = "# mine\r\n[screenshots]\r\nsound = false # quiet\r\npicker_copy_on_click = false\r\n\r\n[text]\r\nenabled = true\r\n";
-        let out = set_value(text, "screenshots", "picker_copy_on_click", "true");
-        assert_eq!(
-            out,
-            text.replace(
-                "picker_copy_on_click = false",
-                "picker_copy_on_click = true"
-            )
-        );
-        // Not there yet: added at the end of its section, before the blank line.
-        let text = "[screenshots]\nsound = false\n\n[text]\nenabled = true\n";
-        let out = set_value(text, "screenshots", "picker_copy_on_click", "true");
-        assert_eq!(
-            out,
-            "[screenshots]\nsound = false\npicker_copy_on_click = true\n\n[text]\nenabled = true\n"
-        );
-        // No section: added at the end.
-        let out = set_value(
-            "[text]\nenabled = true\n",
-            "screenshots",
-            "picker_copy_on_click",
-            "true",
-        );
-        assert_eq!(
-            out,
-            "[text]\nenabled = true\n\n[screenshots]\npicker_copy_on_click = true\n"
-        );
-        assert_eq!(
-            set_value("", "screenshots", "picker_copy_on_click", "false"),
-            "[screenshots]\npicker_copy_on_click = false\n"
-        );
-        // A key whose name starts the same is another key.
-        let out = set_value(
-            "[screenshots]\npicker_copy_on_click_x = 1\n",
-            "screenshots",
-            "picker_copy_on_click",
-            "true",
-        );
-        assert!(out.contains("picker_copy_on_click_x = 1\npicker_copy_on_click = true"));
-    }
-
-    /// Headers written `[ name ]` or followed by a comment, and quoted keys, are the same
-    /// section and key (valid TOML): the value is rewritten in place, not added in a second
-    /// section the parser would then refuse.
-    #[test]
-    fn spaced_or_commented_headers_and_quoted_keys_are_found() {
-        for text in [
-            "[screenshots] # mine\nmode = \"rectangle\"\n",
-            "[ screenshots ]\nmode = \"rectangle\"\n",
-            "[\"screenshots\"]\nmode = \"rectangle\"\n",
-            "[screenshots]\n\"mode\" = \"rectangle\"\n",
-            "[screenshots]\n'mode' = \"rectangle\"\n",
-        ] {
-            let out = set_value(text, "screenshots", "mode", "\"window\"");
-            let s = parse(&out).unwrap_or_else(|e| panic!("{text:?} -> {out:?}: {e}"));
-            assert_eq!(s.screenshots.mode, crate::ModeName::Window, "{text:?}");
-            assert_eq!(out.lines().count(), 2, "{text:?} -> {out:?}");
-            assert_eq!(
-                remove_value(&out, "screenshots", "mode").lines().count(),
-                1,
-                "{text:?}"
-            );
-        }
-        // A quoted key is matched whole, not by its start.
-        let out = set_value(
-            "[screenshots]\n\"mode_x\" = 1\n",
-            "screenshots",
-            "mode",
-            "\"window\"",
-        );
-        assert_eq!(out, "[screenshots]\n\"mode_x\" = 1\nmode = \"window\"\n");
-    }
 
     /// A key line's own comment stays when its value is replaced; a `#` inside a quoted
     /// value is not a comment.

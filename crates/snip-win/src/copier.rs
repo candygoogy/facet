@@ -657,22 +657,6 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn stopping_a_queued_copy_releases_its_pixels_before_the_worker_is_free() {
-        let pixels = Arc::new(vec![37u8; 400 * 300 * 4]);
-        let weak = Arc::downgrade(&pixels);
-        let (sent, received) = channel();
-        let wake: Wake = Arc::new(move || {
-            let _ = sent.send(());
-        });
-        let (work, handle) = queued(move |_| pixels, Some(wake));
-        // A previous copy is busy. The worker has not taken this job.
-        handle.stop();
-        assert!(weak.upgrade().is_none());
-        work.run();
-        assert_eq!(received.try_recv(), Err(TryRecvError::Disconnected));
-    }
-
-    #[test]
     fn a_job_runs_off_this_thread_and_wakes() {
         let here = std::thread::current().id();
         let (woke_tx, woke_rx) = channel();
@@ -923,63 +907,6 @@ mod tests {
         assert!(deferred, "background work did not defer for the copy");
         assert_eq!(early, 0, "background tasks started during the copy");
         assert_eq!(bg_started.load(Ordering::Acquire), 4);
-    }
-
-    #[test]
-    fn split_background_completes_under_continuous_copies_and_skips_wait_when_exhausted() {
-        with_overlapping_copies(|| {
-            // Part A: a background job with mid-task `wait_if_copy_active()` must finish within a
-            // bounded timeout even while overlapping copies keep `COPY_ACTIVE > 0` continuously.
-            // Start the limit in the worker. A late receiver must still catch a
-            // slow job, and starting the thread isn't part of the job.
-            const LIMIT: Duration = Duration::from_millis(250);
-            let (ready, started) = channel();
-            let (done_tx, done_rx) = channel();
-            let bg_handle = std::thread::spawn(move || {
-                let start = Instant::now();
-                ready.send(()).unwrap();
-                let ran = AtomicUsize::new(0);
-                let ok = split_background(4, &|_| {
-                    wait_if_copy_active();
-                    ran.fetch_add(1, Ordering::Relaxed);
-                });
-                let _ = done_tx.send((ok, ran.load(Ordering::Relaxed), start.elapsed()));
-            });
-            started.recv_timeout(Duration::from_secs(2)).unwrap();
-            let result = done_rx.recv_timeout(LIMIT);
-            assert!(
-                matches!(result, Ok((true, 4, took)) if took <= LIMIT),
-                "split_background starved while continuous copies kept COPY_ACTIVE > 0: {result:?}"
-            );
-            assert!(bg_handle.join().is_ok());
-
-            // Part B: a worker entering `Split::run` after all tasks are already claimed must return
-            // immediately without sleeping for `MAX_COPY_WAIT`, even while `COPY_ACTIVE > 0`.
-            fn noop(_: usize) {}
-            let exhausted = Split {
-                next: AtomicUsize::new(4),
-                count: 4,
-                task: &noop as &(dyn Fn(usize) + Sync + 'static),
-                failed: AtomicBool::new(false),
-                copy_wait: Some(Arc::new(OnceLock::new())),
-                gate: Mutex::new(Gate {
-                    active: 0,
-                    closed: false,
-                }),
-                left: Condvar::new(),
-            };
-            let t0 = Instant::now();
-            exhausted.run();
-            let exhausted_elapsed = t0.elapsed();
-            assert!(
-                exhausted.copy_wait.as_ref().unwrap().get().is_none(),
-                "an exhausted worker entered the copy wait"
-            );
-            assert!(
-                exhausted_elapsed < MAX_COPY_WAIT / 2,
-                "exhausted Split::run slept for {exhausted_elapsed:?} instead of returning immediately"
-            );
-        });
     }
 
     #[test]

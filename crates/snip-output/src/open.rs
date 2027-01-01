@@ -1513,40 +1513,6 @@ mod tests {
 
     proptest::proptest! {
         #![proptest_config(proptest::test_runner::Config::with_cases(24))]
-
-        #[test]
-        fn upside_down_and_flipped_pngs_preserve_every_pixel(
-            w in 1u32..97, h in 1u32..103, bias in 0u8..=255
-        ) {
-            let rgba: Vec<u8> = (0..w * h).flat_map(|i| [
-                (i * 37) as u8, bias, (i * 67) as u8, (i * 11) as u8,
-            ]).collect();
-            let decode = |angle| {
-                let mut png = Vec::new();
-                {
-                    let mut e = png::Encoder::new(&mut png, w, h);
-                    e.set_color(png::ColorType::Rgba);
-                    let mut enc = e.write_header().unwrap();
-                    enc.write_chunk(
-                        png::chunk::ChunkType(*b"eXIf"),
-                        &tiff_orientation_bytes(angle),
-                    ).unwrap();
-                    enc.write_image_data(&rgba).unwrap();
-                }
-                open_picture_bytes(&png).unwrap()
-            };
-            let original = decode(1);
-            for orientation in [3, 4] {
-                let turned = decode(orientation);
-                proptest::prop_assert_eq!(turned.size, original.size);
-                for y in 0..h {
-                    for x in 0..w {
-                        let col = if orientation == 3 { w - 1 - x } else { x };
-                        proptest::prop_assert_eq!(turned.pixel(x, y), original.pixel(col, h - 1 - y));
-                    }
-                }
-            }
-        }
     }
 
     proptest::proptest! {

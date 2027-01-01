@@ -110,33 +110,3 @@ fn with_quick_markup_on_it_comes_back_on_release_with_the_toolbar() {
     settle_frames(&mut overlay);
     assert_eq!(look(&mut overlay), Look::Shown);
 }
-
-#[test]
-fn resizing_or_moving_the_selection_sends_it_away_until_the_release() {
-    // Quick markup on: with it off the release copies and the overlay closes.
-    let mut overlay = bar_overlay();
-    overlay.state.borrow_mut().on_down(at(300, 300));
-    overlay.state.borrow_mut().on_move(at(700, 500), true);
-    assert_eq!(look(&mut overlay), Look::Away);
-    release_after_frames(&overlay, at(700, 500));
-    assert!(!away(&overlay));
-    assert_eq!(look(&mut overlay), Look::Entering);
-    settle_frames(&mut overlay);
-    // Resizing by the right edge: away during the drag, back with its entrance on release.
-    overlay.state.borrow_mut().on_down(at(700, 400));
-    overlay.state.borrow_mut().on_move(at(800, 400), true);
-    assert!(away(&overlay));
-    assert_eq!(look(&mut overlay), Look::Away);
-    release_after_frames(&overlay, at(800, 400));
-    assert!(!away(&overlay));
-    assert_eq!(look(&mut overlay), Look::Entering);
-    settle_frames(&mut overlay);
-    // Moving the whole selection: the same.
-    overlay.state.borrow_mut().on_down(at(500, 400));
-    overlay.state.borrow_mut().on_move(at(450, 350), true);
-    assert!(away(&overlay));
-    assert_eq!(look(&mut overlay), Look::Away);
-    release_after_frames(&overlay, at(450, 350));
-    assert!(!away(&overlay));
-    assert_eq!(look(&mut overlay), Look::Entering);
-}

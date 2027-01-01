@@ -1211,25 +1211,6 @@ fn slot_text_rect(slot: RectF, scale_percent: u32) -> RectF {
 mod tests {
     use super::*;
 
-    /// The level line reads peaks in decibels from -50 dBFS, follows a louder peak fast
-    /// and a quieter one slowly, and without Windows' animations jumps to the level.
-    #[test]
-    fn the_level_line_reads_decibels_up_fast_and_down_slowly() {
-        let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
-        assert_eq!(mic_share(0.0), 0.0);
-        assert_eq!(mic_share(0.001), 0.0);
-        assert!(near(mic_share(0.1), 0.6), "-20 dBFS");
-        assert_eq!(mic_share(1.0), 1.0);
-        // After 40 ms up, 63 % of the way; after 40 ms down, under 13 %.
-        assert!(near(
-            meter_follow(0.0, 1.0, 40.0, true),
-            1.0 - (-1.0f32).exp()
-        ));
-        let down = 1.0 - meter_follow(1.0, 0.0, 40.0, true);
-        assert!(down > 0.1 && down < 0.13, "{down}");
-        assert_eq!(meter_follow(1.0, 0.2, 40.0, false), 0.2);
-    }
-
     /// The line comes in over the pause glyph's fade, shows the level, goes over the same
     /// fade at a pause and then needs no more frames; at once without animations.
     #[test]

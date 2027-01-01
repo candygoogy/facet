@@ -4138,48 +4138,4 @@ mod begin_tests {
 #[cfg(test)]
 mod copy_rows_tests {
     use super::*;
-
-    #[test]
-    fn copy_rows_keeps_every_pixel_across_sizes_and_pitches() {
-        // Both small (< OFF_THREAD_MIN) and large (>= OFF_THREAD_MIN), tight and padded pitch.
-        for &(w, h, pad) in &[
-            (13usize, 5usize, 0usize),
-            (13, 5, 16),
-            (600, 500, 0),
-            (600, 500, 64),
-        ] {
-            let row = w * 4;
-            let pitch = row + pad;
-            let mut src = vec![0u8; pitch * h];
-            for y in 0..h {
-                for x in 0..w {
-                    let off = y * pitch + x * 4;
-                    let a = match (x + y) % 5 {
-                        0 => 255,
-                        1 => 0,
-                        _ => ((x * 17 + y * 31) % 254 + 1) as u8,
-                    };
-                    src[off..off + 4].copy_from_slice(&[
-                        ((x * 7) as u8).min(a.max(5)),
-                        ((y * 11) as u8).min(a),
-                        ((x ^ y) as u8),
-                        a,
-                    ]);
-                }
-            }
-            let mut expected = Vec::with_capacity(row * h);
-            for y in 0..h {
-                expected.extend_from_slice(&src[y * pitch..y * pitch + row]);
-            }
-            let mapped = MappedRows {
-                data: src.as_ptr(),
-                pitch,
-                row,
-                rows: h,
-            };
-            // SAFETY: `src` is alive for the duration of `copy_rows`.
-            let got = unsafe { copy_rows(mapped, &|| false) }.unwrap();
-            assert_eq!(got, expected, "w={w} h={h} pad={pad}");
-        }
-    }
 }

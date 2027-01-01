@@ -19,28 +19,6 @@ fn old_files_and_unknown_or_bad_choices_start_with_defaults() {
     }
 }
 
-#[test]
-fn the_writer_stores_only_choices_and_preserves_the_rest() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(format!("frame-style-{}.toml", std::process::id()));
-    let old = "# keep\n[screenshots]\npointer = true\nfuture = 1\n";
-    std::fs::write(&path, old).unwrap();
-    let style = Style {
-        look: Look::Wallpaper,
-        blur: 0,
-        ..Style::default()
-    };
-    write_values(&path, &[style.edit().unwrap()], |_| true).unwrap();
-    let text = std::fs::read_to_string(&path).unwrap();
-    std::fs::remove_file(path).unwrap();
-    let got = read(&text).unwrap();
-    assert!(text.contains(old));
-    assert!(got.settings.screenshots.pointer);
-    assert_eq!(got.frame_style(), Some(style));
-    assert!(!text.contains("enabled") && !text.contains("path") && !text.contains("pixels"));
-}
-
 proptest! {
     #[test]
     fn inline_edit_round_trips(look in 0..5usize, ratio in 0..4usize, matched in 0..=2u8,

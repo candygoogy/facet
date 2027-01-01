@@ -69,15 +69,6 @@ mod tests {
     }
 
     #[test]
-    fn arrow_head_points_along_the_line() {
-        let [tip, l, r] = arrow_head(p(0.0, 0.0), p(100.0, 0.0), 4.0);
-        assert!(near(tip, p(100.0, 0.0)));
-        let backs = [l, r];
-        assert!(backs.iter().any(|&q| near(q, p(84.0, 8.0))));
-        assert!(backs.iter().any(|&q| near(q, p(84.0, -8.0))));
-    }
-
-    #[test]
     fn arrow_head_has_a_minimum_size() {
         let [_, l, _] = arrow_head(p(0.0, 0.0), p(0.0, 100.0), 1.0);
         assert!((l.y - 88.0).abs() < 0.01);

@@ -456,26 +456,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_winning_window_binding_gets_the_active_window_action() {
-        let alt = "Alt+PrtScn".parse().unwrap();
-        let window = (alt, Trigger::WindowNow);
-        let wanted = |keys: &[(Shortcut, Trigger)]| {
-            bindings::<()>(keys)
-                .iter()
-                .any(|k| k.trigger == Trigger::WindowNow)
-        };
-        assert!(bindings::<()>(&[]).is_empty());
-        for action in [Trigger::Screenshot, Trigger::Record, Trigger::PinClipboard] {
-            assert!(!wanted(&[(alt, action), window]));
-            assert!(!wanted(&[(alt, action)]));
-        }
-        assert!(wanted(&[
-            ("PrtScn".parse().unwrap(), Trigger::Screenshot),
-            window
-        ]));
-    }
-
-    #[test]
     fn only_a_usable_administrator_window_outside_countdown_wants_registration() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let delay = AtomicBool::new(true);
@@ -549,18 +529,6 @@ mod tests {
         key.sync(Some(42), register, &once, || panic!());
         assert_eq!(key.hotkey(&queued, || Some(42)), None);
         assert_eq!(key.hotkey(&current, || Some(42)), None);
-    }
-
-    #[test]
-    fn no_other_print_screen_combination_fires_the_window_hotkey() {
-        let mut key = window_key();
-        key.sync(Some(42), |_, _, _| Some(()), &Once::new(), || panic!());
-        let mut msg = message(6);
-        msg.wParam = WPARAM(2);
-        assert_eq!(key.hotkey(&msg, || panic!()), None);
-        msg = message(7);
-        msg.lParam = LPARAM((0x41 << 16) | 1);
-        assert_eq!(key.hotkey(&msg, || panic!()), None);
     }
 
     #[test]

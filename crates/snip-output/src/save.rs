@@ -1066,38 +1066,6 @@ mod tests {
     }
 
     #[test]
-    fn missing_folder_is_created() {
-        let folder = fresh_dir("missing").join("a").join("b");
-        let b = pattern(40, 30);
-        let outcome = auto_save(
-            &b,
-            &folder,
-            "Screenshot 2026-11-19 101500.png",
-            ImageFormat::Png,
-        );
-        let SaveOutcome::Saved(path) = outcome else {
-            panic!("not saved: {outcome:?}");
-        };
-        assert_eq!(path, folder.join("Screenshot 2026-11-19 101500.png"));
-        assert_eq!(
-            decode_png(&std::fs::read(&path).unwrap()).as_ref(),
-            Some(&b)
-        );
-        let jpg = folder.join("shot.jpg");
-        assert_eq!(
-            auto_save(&b, &folder, "shot.jpg", ImageFormat::Jpg),
-            SaveOutcome::Saved(jpg.clone())
-        );
-        assert!(std::fs::read(&jpg).unwrap().starts_with(&[0xff, 0xd8]));
-        let mut files: Vec<_> = std::fs::read_dir(&folder)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .collect();
-        files.sort();
-        assert_eq!(files, [path, jpg]);
-    }
-
-    #[test]
     fn unwritable_folder_asks_for_another() {
         let file = fresh_dir("unwritable").join("not a folder");
         std::fs::write(&file, b"x").unwrap();

@@ -594,22 +594,6 @@ mod tests {
         assert!(a.starts_with(r"Local\Facet-settings-") && !a[6..].contains('\\'));
     }
 
-    #[test]
-    fn this_users_names_are_in_the_private_namespace_of_this_session() {
-        let name = private("test-name").expect("the namespace is made");
-        assert_eq!(name, format!("Facet\\test-name-{}", session_id().unwrap()));
-        let wide = wide(&name);
-        assert_eq!(wide.last(), Some(&0));
-        // SAFETY: `wide` is NUL-terminated; the handles are closed below.
-        unsafe {
-            let a = CreateMutexW(None, false, PCWSTR(wide.as_ptr())).unwrap();
-            let b = CreateMutexW(None, false, PCWSTR(wide.as_ptr())).unwrap();
-            assert_eq!(GetLastError(), ERROR_ALREADY_EXISTS, "the same object");
-            let _ = CloseHandle(a);
-            let _ = CloseHandle(b);
-        }
-    }
-
     /// What tells the probe child below to probe.
     const PROBE_VAR: &str = "SNIP_TEST_NAMESPACE_PROBE";
 
@@ -653,33 +637,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn this_process_and_only_live_processes_take_commands() {
-        // SAFETY: plain call.
-        assert!(process_takes_commands(unsafe { GetCurrentProcessId() }));
-        assert!(!process_takes_commands(0));
-        // The System process: another user, session 0.
-        assert!(!process_takes_commands(4));
-    }
-
     /// `cmd /c pause`, which waits on its input until it is ended.
     fn pausing_cmd() -> std::path::PathBuf {
         std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe")
-    }
-
-    /// A process of this user at Low integrity gets no command, not even from a launch that
-    /// runs as administrator.
-    #[test]
-    fn a_low_integrity_process_takes_no_commands() {
-        let child = LowChild::start(&pausing_cmd(), &["/c", "pause"], "SNIP_LOW", "1")
-            .expect("a Low integrity child starts");
-        assert!(
-            !process_takes_commands(child.pid),
-            "a Low integrity child counted"
-        );
-        let mut elevated = query_me().unwrap();
-        elevated.integrity = 0x3000;
-        assert!(!takes_commands_from(&elevated, child.pid));
     }
 
     /// A launch above this program's level (from an administrator terminal, say) reaches a

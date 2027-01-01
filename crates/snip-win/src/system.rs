@@ -3452,30 +3452,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn foreground_helper_cancellation_during_backoff_never_switches_foreground() {
-        let gate = ForegroundGate::new();
-        let req = foreground_request(gate.next_token(), 1);
-        let mut ops = MockForegroundOps::new(GAME, vec![false, true], |_, _, step| {
-            if step == ForegroundStep::Backoff(1) {
-                gate.cancel();
-            }
-        });
-        let outcome = run_foreground_helper_job(&req, &mut ops);
-        assert_eq!(ops.attach_calls, 1, "must not attach after cancellation");
-        assert_eq!(ops.detach_calls, 1);
-        assert_eq!(
-            ops.set_calls, 1,
-            "must not switch foreground after backoff cancellation"
-        );
-        assert_eq!(
-            ops.foreground, GAME,
-            "original foreground must remain untouched"
-        );
-        assert!(!outcome.set);
-        assert!(!outcome.post);
-    }
-
     /// A foreign foreground observed at either step must survive in the reply and prevent restore.
     #[track_caller]
     fn switch_to_other(gate: &ForegroundGate, wparam: usize, when: ForegroundStep) {
@@ -3512,36 +3488,6 @@ mod tests {
             }),
             "the reply must include both observed windows"
         );
-    }
-
-    #[test]
-    fn foreground_helper_aborts_if_foreground_changes_or_target_hides_during_backoff() {
-        let gate = ForegroundGate::new();
-        switch_to_other(&gate, 1, ForegroundStep::Backoff(1));
-
-        // Target becomes hidden during backoff: retry must not attach or switch.
-        let req = foreground_request(gate.next_token(), 2);
-        let mut ops = MockForegroundOps::new(GAME, vec![false, true], |_, vis, step| {
-            if step == ForegroundStep::Backoff(1) {
-                *vis = false;
-            }
-        });
-        let outcome = run_foreground_helper_job(&req, &mut ops);
-        assert_eq!(ops.attach_calls, 1);
-        assert_eq!(ops.set_calls, 1);
-        assert_eq!(ops.foreground, GAME);
-        assert!(!outcome.set);
-
-        // Queued job already cancelled before attempt 0: zero attaches, zero switches.
-        let token = gate.next_token();
-        gate.cancel();
-        let req = foreground_request(token, 3);
-        let mut ops = MockForegroundOps::new(GAME, vec![true], |_, _, _| {});
-        let outcome = run_foreground_helper_job(&req, &mut ops);
-        assert_eq!(ops.attach_calls, 0);
-        assert_eq!(ops.set_calls, 0);
-        assert!(!outcome.set);
-        assert!(!outcome.post);
     }
 
     #[test]

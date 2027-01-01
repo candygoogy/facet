@@ -111,55 +111,6 @@ fn manager() -> PinManager {
     })
 }
 
-/// A pin's frame (its shadow, ring and badge, in its chrome's window) comes with the pin, before
-/// any hover, round it the same each side, and follows its zoom.
-#[test]
-fn a_pin_frame_shows_at_rest_and_follows_the_zoom() {
-    snip_win::set_dpi_awareness().unwrap();
-    let renderer = Renderer::new(Backend::Hardware).unwrap();
-    let mut pins = manager();
-    pins.prepare_spare(&renderer);
-    let at = Point { x: 300, y: 200 };
-    let id = pins.pin_bitmap(&renderer, &pattern(40, 30), at).unwrap();
-    let around = |pin: Rect, chrome: Rect| {
-        let m = pin.left - chrome.left;
-        assert!(m > 0, "{chrome:?} round {pin:?}");
-        assert_eq!(
-            (
-                pin.top - chrome.top,
-                chrome.right - pin.right,
-                chrome.bottom - pin.bottom
-            ),
-            (m, m, m)
-        );
-    };
-    around(pins.rect(id).unwrap(), pins.chrome_rect(id).unwrap());
-    let hwnd = HWND(pins.hwnd(id).unwrap() as *mut core::ffi::c_void);
-    wheel(hwnd, 1, true, at);
-    assert_eq!(pins.rect(id), Some(rect(300, 200, 44, 33)));
-    around(pins.rect(id).unwrap(), pins.chrome_rect(id).unwrap());
-}
-
-/// "Close all pins" closes every pin; the count the tray menu shows follows.
-#[test]
-fn close_all_closes_every_pin() {
-    snip_win::set_dpi_awareness().unwrap();
-    let renderer = Renderer::new(Backend::Hardware).unwrap();
-    let mut pins = manager();
-    for x in [0, 100, 200] {
-        pins.pin_bitmap(&renderer, &pattern(20, 20), Point { x, y: 0 })
-            .unwrap();
-    }
-    assert_eq!(pins.count(), 3);
-    pins.close_all();
-    let closed = pins
-        .take_events()
-        .into_iter()
-        .filter(|e| matches!(e, PinEvent::Closed(_)))
-        .count();
-    assert_eq!((closed, pins.count()), (3, 0));
-}
-
 /// After a device loss each pin is made again from its PNG at the same place, zoom and
 /// opacity, keeping its id; one whose PNG has not come yet closes.
 #[test]

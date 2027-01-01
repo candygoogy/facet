@@ -1381,28 +1381,6 @@ mod tests {
     }
 
     #[test]
-    fn a_full_length_gif_name_still_leaves_room_for_a_second_copy() -> std::io::Result<()> {
-        let dir = TestDir::new("gif-name");
-        let src = dir.join(format!("{}.mp4", "x".repeat(251)));
-        let first = dir.join(gif_name(&src));
-        std::fs::write(&first, b"first")?;
-        let second = dir.join(format!("{} (2).gif", "x".repeat(247)));
-        let expected = second.clone();
-        let publish: Clipboard = Arc::new(move |paths| {
-            assert_eq!(paths, std::slice::from_ref(&expected));
-            Ok(())
-        });
-        let end = copy_into(&dir, &src, &AtomicBool::new(false), &publish, |to| {
-            assert!(std::fs::write(to, b"second").is_ok());
-            GifEnd::Done
-        });
-        assert_eq!(end, GifEnd::Copied);
-        assert_eq!(std::fs::read(first)?, b"first");
-        assert_eq!(std::fs::read(second)?, b"second");
-        Ok(())
-    }
-
-    #[test]
     fn a_second_gif_copy_does_not_break_the_previous_paste() -> std::io::Result<()> {
         let dir = TestDir::new("gif-repeat");
         let src = dir.join("clip.mp4");

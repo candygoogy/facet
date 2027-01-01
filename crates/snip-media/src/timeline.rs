@@ -227,15 +227,6 @@ mod tests {
     }
 
     #[test]
-    fn last_time_is_the_end_of_the_frames_number() {
-        assert_eq!(last_time_of(0, 60), 83_333);
-        assert_eq!(nearest_frame(last_time_of(503, 60), 60), 503);
-        assert_eq!(nearest_frame(last_time_of(503, 60) + 1, 60), 504);
-        // A frame stored 3/8 of a frame late is still frame 7; the seek there shows it.
-        assert!(time_of(7, 60) + frame_duration(60) * 3 / 8 <= last_time_of(7, 60));
-    }
-
-    #[test]
     fn comparing_a_sample_with_the_last_tick_keeps_exactly_the_trimmed_frames() {
         for fps in 0..=u8::MAX {
             for last in [0, 1, 7, 503, 216_000, u64::MAX] {

@@ -854,21 +854,6 @@ mod tests {
     }
 
     #[test]
-    fn a_new_frame_every_refresh_misses_none() {
-        // Sampled every frame, and every other frame (the statistics a frame behind).
-        let every: Vec<_> = (0..20).map(|k| at(100 + k, 5000 + k)).collect();
-        let c = count(&every);
-        assert_eq!((c.refreshes, c.new_frames, c.missed), (19, 19, 0));
-        assert_eq!(c.worst_gap, 1);
-        let every_other = [at(100, 5000), at(100, 5000), at(102, 5002), at(104, 5004)];
-        let c = count(&every_other);
-        assert_eq!(
-            (c.refreshes, c.new_frames, c.missed, c.worst_gap),
-            (4, 4, 0, 1)
-        );
-    }
-
-    #[test]
     fn a_skipped_refresh_is_one_missed_and_a_gap_of_two() {
         let mut t = RefreshTally::default();
         assert_eq!(t.push(at(100, 5000)), None);

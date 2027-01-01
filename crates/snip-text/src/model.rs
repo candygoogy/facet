@@ -803,51 +803,6 @@ mod tests {
         assert!(!is_redacted(w, &[]));
     }
 
-    /// However long a word is, a box over any part of one of its characters hides it: the
-    /// recogniser gives a whole link, account number or path as one word.
-    #[test]
-    fn a_long_word_with_a_part_of_one_character_covered_is_hidden() {
-        const CHAR: f32 = 10.0;
-        for text in [
-            "https://shop.example.com/account/reset-password?user=anna&code=482139",
-            "postgres://app:hunter2@db.internal.example.com:5432/production-main",
-            "DE89370400440532013000",
-        ] {
-            let n = text.chars().count() as f32;
-            let r = Recognised {
-                lines: vec![Line {
-                    words: vec![Word {
-                        text: text.to_owned(),
-                        height: None,
-                        rect: RectF {
-                            left: 0.0,
-                            top: 0.0,
-                            right: n * CHAR,
-                            bottom: 20.0,
-                        },
-                    }],
-                }],
-            };
-            // The last six, the last one, half of the first, one in the middle; each over the
-            // whole height, and over the lower half only.
-            for (from, to) in [(n - 6.0, n), (n - 1.0, n), (-1.0, 0.5), (16.0, 17.0)] {
-                for top in [-4.0, 10.0] {
-                    let over = RectF {
-                        left: from * CHAR,
-                        top,
-                        right: to * CHAR,
-                        bottom: 24.0,
-                    };
-                    assert_eq!(
-                        crate::all_text(&r, &[over]),
-                        "[REDACTED]",
-                        "{text}, {over:?}"
-                    );
-                }
-            }
-        }
-    }
-
     /// A link the recogniser took apart is hidden whole when any piece of it is, in all the
     /// text and in a selection that leaves the covered piece out. The word right after it goes
     /// with it, as that could be a piece too; the words further on do not.

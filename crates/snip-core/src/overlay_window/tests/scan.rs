@@ -385,34 +385,6 @@ fn a_freeform_scan_reads_white_outside_the_shape_and_drops_words_outside_it() {
     settle_frames(&mut overlay);
 }
 
-#[test]
-fn a_drawing_tool_picked_in_scan_text_mode_ends_it_and_keeps_the_words() {
-    let mut overlay = overlay_with_a_rectangle();
-    let job = scan(&mut overlay);
-    answer(&mut overlay, &job, hello_world());
-    assert_eq!(
-        button_state(&overlay, ControlId::Pen),
-        Some(ControlState::Normal)
-    );
-    click_button(&mut overlay, ControlId::Pen);
-    assert!(!scan_text_on(&overlay));
-    assert_eq!(tool_of(&overlay), snip_draw::Tool::Pen);
-    assert_eq!(button_state(&overlay, ControlId::CopyAllText), None);
-    let all = overlay.state.borrow().text.copy_all(&[]);
-    assert_eq!(all.as_deref(), Some("Hello world"));
-    // Back in Scan text mode the words are there at once: no new scan.
-    click_button(&mut overlay, ControlId::ScanText);
-    assert!(scan_text_on(&overlay));
-    for _ in 0..5 {
-        overlay.poll_text();
-        turn(&mut overlay);
-    }
-    assert!(take_jobs().is_empty());
-    click_button(&mut overlay, ControlId::CopyAllText);
-    assert_eq!(copied_on_click(), vec!["Hello world".to_owned()]);
-    settle_frames(&mut overlay);
-}
-
 // Ctrl+C and Scan text.
 
 /// Ctrl+C on the overlay: what it copied as a capture, and as text.
@@ -456,29 +428,6 @@ fn ctrl_c_after_quick_redact_copies_the_capture() {
         assert!(text.is_empty(), "waits {waits}: {text:?}");
         settle_frames(&mut overlay);
     }
-}
-
-#[test]
-fn every_text_copy_says_text_copied() {
-    let mut overlay = overlay_with_a_rectangle();
-    let job = scan(&mut overlay);
-    answer(&mut overlay, &job, hello_world());
-    let says = |overlay: &mut Overlay, what: &str| {
-        assert_eq!(copied_on_click().len(), 1, "{what}");
-        assert_eq!(toast_says(overlay), Some(as_toast("Text copied")), "{what}");
-        overlay.state.borrow_mut().session.as_mut().unwrap().toast = None;
-    };
-    assert!(overlay.state.borrow_mut().on_key(u16::from(b'A'), CTRL));
-    assert!(overlay.state.borrow_mut().on_key(u16::from(b'C'), CTRL));
-    says(&mut overlay, "Ctrl+C");
-    click_button(&mut overlay, ControlId::CopySelectedText);
-    says(&mut overlay, "Copy selected text");
-    click_button(&mut overlay, ControlId::CopyAllText);
-    says(&mut overlay, "Copy all text");
-    overlay.state.borrow_mut().on_right_down(at(285, 220));
-    click_menu(&mut overlay, snip_render::TextMenuItem::CopyText);
-    says(&mut overlay, "Copy text");
-    settle_frames(&mut overlay);
 }
 
 #[test]

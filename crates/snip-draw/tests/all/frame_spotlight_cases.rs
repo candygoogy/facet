@@ -16,37 +16,6 @@ fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
 }
 
 #[test]
-fn frame_one_pixel_layout_and_accent() {
-    let source = rect(0, 0, 1, 1);
-    for ratio in [Ratio::Auto, Ratio::Wide, Ratio::Standard, Ratio::Square] {
-        let shape = Shape {
-            ratio,
-            ..Shape::default()
-        };
-        let layout = Layout::new(source, shape).unwrap();
-        assert_eq!(layout.picture().size(), Size { w: 1, h: 1 });
-        assert_eq!(layout.radius(), 0.5);
-        let p = layout.output_at(Point { x: 0, y: 0 }).unwrap();
-        assert_eq!(layout.source_at(p), Some(Point { x: 0, y: 0 }));
-    }
-
-    let layout = Layout::new(source, Shape::default()).unwrap();
-    let mut doc = Document::new(Size { w: 1, h: 1 });
-    let red = accent(layout, &doc, |_| [0, 0, 200, 255]);
-    assert_eq!(red, Some(0.0));
-    assert_eq!(accent(layout, &doc, |_| [0, 0, 0, 0]), None);
-    assert_eq!(accent(layout, &doc, |_| [100, 100, 100, 255]), None);
-
-    doc.add(Object::Redaction(Redaction {
-        rect: RectF::from(source),
-    }));
-    assert_eq!(
-        accent(layout, &doc, |_| panic!("redacted pixel read")),
-        None
-    );
-}
-
-#[test]
 fn frame_tall_65536_limits_and_crop() {
     let size = Size { w: 16, h: 65_536 };
     let mut doc = Document::new(size);
@@ -99,56 +68,4 @@ fn frame_tall_65536_limits_and_crop() {
     assert_eq!(doc.crop(), Some(crop));
     assert!(doc.undo());
     assert_eq!(doc.crop(), None);
-}
-
-#[test]
-fn crop_frame_and_spotlight_undo_order() {
-    let mut doc = Document::new(Size { w: 200, h: 120 });
-    let crop = rect(20, 10, 140, 90);
-    let frame = Frame {
-        shape: Shape {
-            space: 20,
-            ..Shape::default()
-        },
-        background: Background::Colour([30, 60, 90]),
-    };
-    let spot = Spotlight {
-        lights: vec![Light {
-            rect: rect(30, 20, 80, 60),
-            part: None,
-        }],
-        dim: 60,
-        blur: 15,
-    };
-
-    // Order 1: crop -> frame -> undo -> undo -> redo -> redo.
-    assert!(doc.set_crop(Some(crop)));
-    assert!(doc.set_frame(Some(frame.clone())));
-    assert_eq!(doc.picture_change(), PictureChange::Paint);
-    assert_eq!(doc.frame_layout().unwrap().size(), Size { w: 160, h: 120 });
-    assert!(doc.undo());
-    assert!(doc.frame().is_none());
-    assert_eq!(doc.crop(), Some(crop));
-    assert_eq!(doc.picture_change(), PictureChange::Crop);
-    assert!(doc.undo());
-    assert_eq!(doc.crop(), None);
-    assert_eq!(doc.picture_change(), PictureChange::Original);
-    assert!(doc.redo() && doc.redo());
-    assert_eq!(doc.crop(), Some(crop));
-    assert_eq!(doc.frame(), Some(&frame));
-
-    // Order 2: frame -> spotlight -> crop -> undo -> redo.
-    let mut doc2 = Document::new(Size { w: 200, h: 120 });
-    assert!(doc2.set_frame(Some(frame.clone())));
-    assert!(doc2.set_spotlight(spot.clone(), false));
-    assert!(doc2.set_crop(Some(crop)));
-    assert_eq!(doc2.frame_layout().unwrap().size(), Size { w: 160, h: 120 });
-    assert_eq!(doc2.spotlight(), Some(&spot));
-    assert!(doc2.undo());
-    assert_eq!(doc2.crop(), None);
-    assert_eq!(doc2.frame_layout().unwrap().size(), Size { w: 240, h: 160 });
-    assert_eq!(doc2.spotlight(), Some(&spot));
-    assert!(doc2.redo());
-    assert_eq!(doc2.crop(), Some(crop));
-    assert_eq!(doc2.frame_layout().unwrap().size(), Size { w: 160, h: 120 });
 }

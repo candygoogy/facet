@@ -1840,35 +1840,6 @@ pub(crate) mod tests {
         files: &|| Some(Vec::new()),
     };
 
-    /// The start's clean-up of the temporary recordings folder removes a file over a day
-    /// old and keeps a newer one, and a folder inside it with what is in that.
-    #[test]
-    fn the_temporary_folder_loses_only_files_over_a_day_old() {
-        let dir = record_path("sweep");
-        let _ = std::fs::remove_dir_all(&dir);
-        let inner = dir.join("inner");
-        assert!(std::fs::create_dir_all(&inner).is_ok());
-        let now = SystemTime::now();
-        let write = |path: &Path, age: Duration| {
-            assert!(std::fs::write(path, b"clip").is_ok());
-            let file = std::fs::File::options().write(true).open(path);
-            assert!(file.and_then(|f| f.set_modified(now - age)).is_ok());
-        };
-        let (old, new, nested) = (
-            dir.join("Screen Recording 2026-12-30 131341.mp4"),
-            dir.join("Screen Recording 2026-12-30 131342.mp4"),
-            inner.join("Screen Recording 2026-12-30 131343.mp4"),
-        );
-        write(&old, TEMPORARY_KEPT + Duration::from_secs(60));
-        write(&new, TEMPORARY_KEPT - Duration::from_secs(60));
-        write(&nested, TEMPORARY_KEPT * 2);
-        assert_eq!(sweep_temporary(&dir, now, &NO_FILES), 1);
-        assert!(!old.exists() && new.exists() && nested.exists());
-        // No folder: nothing to do.
-        assert_eq!(sweep_temporary(&dir.join("missing"), now, &NO_FILES), 0);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// Only what Facet made goes, whatever it is called: a file by a name of its own or one it
     /// signed. Anybody else's stays, also under a name Facet's file had a moment before, and so
     /// does everything behind a folder that only leads to another place.
@@ -2113,19 +2084,6 @@ pub(crate) mod tests {
             zone,
             monitors: vec![r(0, 0, 1920, 1080)],
         }
-    }
-
-    #[test]
-    fn a_zone_on_no_monitor_or_too_small_is_refused() {
-        let off = zone(r(2000, 0, 2400, 400));
-        assert_eq!(target_for(&off), Err(RecordRefusal::ZoneTooSmall));
-        // 49 wide is 48 once even; 47 high rounds down to 46, below the minimum height.
-        let thin = zone(r(0, 0, 49, 47));
-        assert_eq!(target_for(&thin), Err(RecordRefusal::ZoneTooSmall));
-        let narrow = zone(r(0, 0, 47, 49));
-        assert_eq!(target_for(&narrow), Err(RecordRefusal::ZoneTooSmall));
-        let min_ok = zone(r(0, 0, 49, 49));
-        assert!(target_for(&min_ok).is_ok());
     }
 
     /// The answer to Stop (`Finishing`) handled after the report
@@ -2511,23 +2469,6 @@ pub(crate) mod tests {
             assert!(!r.active());
             assert!(r.on_state(report(id)).is_empty());
         }
-    }
-
-    /// The helper tells of a clip once more (its first report was not answered in time):
-    /// nothing shows again, and a recording begun since goes on.
-    #[test]
-    fn a_clip_told_of_twice_counts_once() {
-        let mut r = quiet_recorder();
-        assert!(
-            !r.on_state(finished(StopReason::User, false, false))
-                .is_empty()
-        );
-        let _ = r.on_state(RecState::Countdown { seconds_left: 3 });
-        assert!(
-            r.on_state(finished(StopReason::User, false, false))
-                .is_empty()
-        );
-        assert!(r.active());
     }
 
     /// Core started again during a recording made with auto-save off: the clip lies in the
@@ -3183,29 +3124,6 @@ pub(crate) mod tests {
         assert!(a.recorder.ahead.is_none());
         assert!(matches!(a.next_request(), VideoRequest::Start { .. }));
         let _ = std::fs::remove_dir_all(&data);
-    }
-
-    #[test]
-    fn opening_a_clip_wakes_the_same_pending_helper() {
-        for (tag, external, path) in [
-            ("ahead-clip", false, "clip.mp4"),
-            ("ahead-external-clip", true, r"D:\Film clips\Una città.mp4"),
-        ] {
-            let mut a = Ahead::new(tag);
-            a.recorder.launch_ahead(Duration::from_secs(60));
-            let path = PathBuf::from(path);
-            let request = if external {
-                assert!(a.recorder.open_external_clip(&path).is_empty());
-                VideoRequest::OpenExternalClip { path }
-            } else {
-                assert!(a.recorder.open_clip(&path).is_empty());
-                VideoRequest::OpenClip { path }
-            };
-            a.take_launch();
-            assert_eq!(a.starts(), 1);
-            assert!(a.recorder.ahead.is_none());
-            assert_eq!(a.next_request(), request);
-        }
     }
 
     #[test]

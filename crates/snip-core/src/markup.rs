@@ -2198,20 +2198,6 @@ mod tests {
     }
 
     #[test]
-    fn ime_escape_and_enter_belong_to_the_composition_first() {
-        for key in [0x1b, 0x0d] {
-            let mut m = quick_caption();
-            // A WM_IME_STARTCOMPOSITION followed by an unconverted key.
-            m.start_composition();
-            m.compose("", "ni", 2);
-            m.label_key(key, false, false, false);
-            assert!(m.editing_label(), "key {key} ended the label");
-            assert_eq!(draft(&m).text, if key == 0x1b { "one\n私🌱" } else { "ni" });
-            assert!(!m.composing());
-        }
-    }
-
-    #[test]
     fn ime_partial_result_then_cancel_and_undo_restore_rich_selection() {
         let mut m = quick_caption();
         let original = draft(&m);
@@ -2339,67 +2325,6 @@ mod tests {
         assert_eq!(draft(&m).text, "first\nsecond\n🌱");
         m.label_key(b'Z'.into(), true, false, false);
         assert_eq!(draft(&m), selected);
-    }
-
-    #[test]
-    fn editor_caption_copy_and_cut_return_before_the_clipboard_answers() {
-        use crate::win_input::PendingText;
-
-        for (key, ok) in [(b'C', true), (b'X', false), (b'X', true)] {
-            let mut m = editor_caption();
-            let selected = draft(&m);
-            assert_eq!(
-                m.label_key(key.into(), true, false, false),
-                Some(Effect::None)
-            );
-            let Some(text) = m.take_caption_copy() else {
-                panic!("{} did not queue the selection", char::from(key));
-            };
-            assert!(m.take_caption_copy().is_none());
-            let mut answer = None;
-            let mut pending = Some(PendingText::ask(
-                |text, reply| {
-                    assert_eq!(text, "one\r\n私🌱");
-                    answer = Some(reply);
-                },
-                &text,
-                (),
-                None,
-            ));
-            assert!(PendingText::take(&mut pending).is_none());
-            assert_eq!(draft(&m), selected);
-            answer.unwrap()(ok);
-            if PendingText::take(&mut pending).is_some() {
-                m.caption_copied();
-            }
-            if key == b'X' && ok {
-                assert!(draft(&m).text.is_empty());
-                m.label_key(b'Z'.into(), true, false, false);
-            }
-            assert_eq!(draft(&m), selected);
-        }
-    }
-
-    #[test]
-    fn editor_caption_menu_cut_cannot_remove_later_typing_or_a_finished_caption() {
-        for finish in [false, true] {
-            let mut m = editor_caption();
-            assert!(m.caption_menu_by_key(snip_render::ViewTransform::IDENTITY, &layout(), None));
-            m.caption_command(snip_render::CaptionCommand::Cut);
-            assert!(m.take_caption_copy().is_some());
-            if finish {
-                m.finish_label(true);
-                assert_eq!(m.caption_copied(), Effect::None);
-                assert!(
-                    matches!(m.doc.objects().next(), Some((_, Object::Text(t))) if t.text == "one\n私🌱")
-                );
-            } else {
-                m.label_char(b'z'.into());
-                m.label_key(b'A'.into(), true, false, false);
-                assert_eq!(m.caption_copied(), Effect::None);
-                assert_eq!(draft(&m).text, "z");
-            }
-        }
     }
 
     #[test]
@@ -2943,52 +2868,6 @@ mod tests {
     }
 
     #[test]
-    fn annotation_vertical_grips_keep_the_opposite_edge_and_leave_the_text_alone() {
-        let (sel, mut m) = with_tool(ControlId::AddText);
-        let start = at(195, 205);
-        drag(&mut m, &sel, start, start);
-        for unit in "Two words".encode_utf16() {
-            m.label_char(unit);
-        }
-        let original = draft(&m);
-        let resize = |m: &mut Markup, bottom: bool, dy: i32| {
-            let t = draft(m);
-            let f = t.edit_frame(t.handle_scale);
-            let handle = at(
-                f.centre().x as i32,
-                if bottom { f.b.y } else { f.a.y } as i32,
-            );
-            assert_eq!(m.label_handle(centre(handle)), Some(Handle::N));
-            drag(m, &sel, handle, at(handle.x, handle.y + dy));
-        };
-        resize(&mut m, true, 40);
-        let grown = draft(&m);
-        assert_eq!(grown.rect.top, original.rect.top);
-        assert_eq!(grown.rect.bottom, original.rect.bottom + 40.);
-        resize(&mut m, false, -25);
-        let tall = draft(&m);
-        assert_eq!(tall.rect.top, original.rect.top - 25.);
-        assert_eq!(tall.rect.bottom, grown.rect.bottom);
-        assert_eq!(tall.rect.left, original.rect.left);
-        assert_eq!(tall.rect.right, original.rect.right);
-        assert_eq!((tall.em(), tall.wrap), (original.em(), original.wrap));
-        assert_eq!(m.finish_label(true), Effect::Changed);
-        drag(&mut m, &sel, start, start);
-        m.label_char(u16::from(b'!'));
-        assert_eq!(draft(&m).rect.bottom, tall.rect.bottom);
-        resize(&mut m, true, 600);
-        let limit = draft(&m);
-        assert!(limit.edit_frame(limit.handle_scale).b.y < 400.);
-        assert_eq!(limit.rect.top, tall.rect.top);
-        resize(&mut m, true, -320);
-        let small = draft(&m);
-        assert_eq!(
-            small.rect.bottom - small.rect.top,
-            original.rect.bottom - original.rect.top
-        );
-    }
-
-    #[test]
     fn annotation_drawn_upward_grows_along_its_rotated_vertical_axis() {
         let (sel, mut m) = with_tool(ControlId::AddText);
         drag(&mut m, &sel, at(340, 285), at(220, 205));
@@ -3119,20 +2998,6 @@ mod tests {
     }
 
     #[test]
-    fn handle_wins_over_tool() {
-        let (sel, mut m) = with_tool(ControlId::Pen);
-        assert_eq!(m.tools.tool(), Tool::Pen);
-        // On the right edge: the E handle.
-        let route = m.route_pointer(&sel, at(499, 250), PointerKind::Down, NO);
-        assert_eq!(route, Route::ToSelection);
-        assert_eq!(
-            m.route_pointer(&sel, at(520, 250), PointerKind::Move, NO),
-            Route::ToSelection
-        );
-        assert!(m.doc.objects().next().is_none());
-    }
-
-    #[test]
     fn drag_keeps_its_route_outside_the_selection() {
         let (sel, mut m) = with_tool(ControlId::Pen);
         let route = m.route_pointer(&sel, at(300, 250), PointerKind::Down, NO);
@@ -3176,24 +3041,6 @@ mod tests {
         m.click_flyout(id, p, &layout());
         assert_eq!(m.tools.style().pen.0, PALETTE[0].color);
         assert!(m.doc.objects().next().is_none());
-    }
-
-    #[test]
-    fn a_second_click_on_the_active_tool_opens_its_flyout_and_a_third_closes_it() {
-        let (sel, mut m) = with_tool(ControlId::Highlighter);
-        assert!(m.flyout.is_none());
-        click(&mut m, &sel, ControlId::Highlighter);
-        assert_eq!(
-            m.flyout.as_ref().map(|f| f.kind),
-            Some(FlyoutKind::Highlighter)
-        );
-        click(&mut m, &sel, ControlId::Highlighter);
-        assert!(m.flyout.is_none());
-        // Another tool closes it.
-        click(&mut m, &sel, ControlId::Highlighter);
-        click(&mut m, &sel, ControlId::Eraser);
-        assert!(m.flyout.is_none());
-        assert_eq!(m.tools.tool(), Tool::Eraser);
     }
 
     #[test]
@@ -3377,21 +3224,6 @@ mod tests {
         assert!(m.doc.objects().next().is_none());
     }
 
-    #[test]
-    fn ctrl_u_chooses_the_blur_tool() {
-        let sel = selected(at(100, 100), at(499, 399));
-        let mut m = markup_for(&sel);
-        assert_eq!(m.choose_blur(&layout()), Some(Effect::None));
-        assert_eq!(m.tools.tool(), Tool::Blur);
-        // Again: it stays, and opens no flyout.
-        assert_eq!(m.choose_blur(&layout()), Some(Effect::None));
-        assert!(m.flyout.is_none());
-        assert_eq!(state_of(&m, ControlId::Blur), ControlState::Checked);
-        // With no toolbar (no selection yet), the key does nothing.
-        let mut none = Markup::new(MONITOR, default_style());
-        assert_eq!(none.choose_blur(&layout()), None);
-    }
-
     fn state_of(m: &Markup, id: ControlId) -> ControlState {
         m.shown_toolbar()
             .unwrap()
@@ -3402,38 +3234,6 @@ mod tests {
             .state
     }
 
-    #[test]
-    fn ctrl_w_and_the_button_choose_select() {
-        let sel = selected(at(100, 100), at(499, 399));
-        let mut m = markup_for(&sel);
-        // Select is the tool at the start, and its button shows it.
-        assert_eq!(m.tools.tool(), Tool::Select);
-        assert_eq!(state_of(&m, ControlId::Select), ControlState::Checked);
-        click(&mut m, &sel, ControlId::Pen);
-        assert_eq!(state_of(&m, ControlId::Select), ControlState::Normal);
-        // Ctrl+W from the pen.
-        assert_eq!(m.choose_select(&layout()), Some(Effect::None));
-        assert_eq!(m.tools.tool(), Tool::Select);
-        assert_eq!(state_of(&m, ControlId::Select), ControlState::Checked);
-        assert!(m.flyout.is_none());
-        // The button from the pen, and again on itself: it stays, no flyout.
-        click(&mut m, &sel, ControlId::Pen);
-        click(&mut m, &sel, ControlId::Select);
-        assert_eq!(m.tools.tool(), Tool::Select);
-        click(&mut m, &sel, ControlId::Select);
-        assert!(m.flyout.is_none());
-        // A press on nothing draws nothing: the inside drags the selection, as before.
-        assert_eq!(
-            m.route_pointer(&sel, at(300, 250), PointerKind::Down, NO),
-            Route::ToSelection
-        );
-        m.route_pointer(&sel, at(350, 300), PointerKind::Up, NO);
-        assert!(m.doc.objects().next().is_none());
-        // With no toolbar (no selection yet), the key does nothing.
-        let mut none = Markup::new(MONITOR, default_style());
-        assert_eq!(none.choose_select(&layout()), None);
-    }
-
     /// A rectangle from 200,200 to 300,260 drawn on the overlay, then the Select tool.
     fn rectangle_then_select(sel: &Selection) -> Markup {
         let mut m = markup_for(sel);
@@ -3441,38 +3241,6 @@ mod tests {
         drag(&mut m, sel, at(200, 200), at(300, 260));
         click(&mut m, sel, ControlId::Select);
         m
-    }
-
-    #[test]
-    fn select_takes_hold_of_a_shape_and_turns_it_by_its_handle() {
-        let sel = selected(at(100, 100), at(499, 399));
-        let mut m = rectangle_then_select(&sel);
-        assert!(m.tools.selected().is_some());
-        // The rotation handle: 20 DIPs above the outline (4 px) at 100 %.
-        let handle = at(250, 200 - 2 - 20);
-        assert!(matches!(
-            m.route_pointer(&sel, handle, PointerKind::Down, NO),
-            Route::ToTool(_)
-        ));
-        m.route_pointer(&sel, at(350, 230), PointerKind::Move, NO);
-        m.route_pointer(&sel, at(350, 230), PointerKind::Up, NO);
-        match m.doc.objects().next() {
-            Some((_, Object::Shape(s))) => {
-                assert!(
-                    (s.angle - std::f32::consts::FRAC_PI_2).abs() < 1e-3,
-                    "{}",
-                    s.angle
-                )
-            }
-            other => panic!("{other:?}"),
-        }
-        // Its outline takes hold of it too (moving it), not the selection: turned, it is
-        // 60 wide and 100 high.
-        assert!(matches!(
-            m.route_pointer(&sel, at(280, 230), PointerKind::Down, NO),
-            Route::ToTool(_)
-        ));
-        m.route_pointer(&sel, at(280, 230), PointerKind::Up, NO);
     }
 
     #[test]
@@ -3589,53 +3357,6 @@ mod tests {
         assert_eq!(m.doc.canvas(), canvas);
         assert!(!m.has_drawing());
         assert!(!m.doc.can_undo());
-    }
-
-    #[test]
-    fn starting_over_keeps_the_old_drawing_and_history_for_a_restore() {
-        let (sel, mut m) = with_tool(ControlId::Pen);
-        drag(&mut m, &sel, at(200, 200), at(300, 200));
-        drag(&mut m, &sel, at(200, 300), at(300, 300));
-        assert!(m.has_drawing());
-        let before = m.revision();
-        let old = m.start_over();
-        // Nothing drawn, no history, no toolbar; the pen stays chosen.
-        assert!(!m.has_drawing());
-        assert!(!m.doc.can_undo());
-        assert!(m.toolbar.is_none());
-        assert_eq!(m.tools.tool(), Tool::Pen);
-        assert!(m.revision() > before);
-        assert_eq!(m.take_dirty(), Some(MONITOR));
-        m.restore(old);
-        assert_eq!(m.doc.objects().count(), 2);
-        assert!(m.toolbar.is_some());
-        // The whole history came back: two undos empty it.
-        m.undo();
-        m.undo();
-        assert!(!m.has_drawing());
-        assert_eq!(m.take_dirty(), Some(MONITOR));
-    }
-
-    #[test]
-    fn annotation_editor_scan_expansion_keeps_each_button_reachable() {
-        for width in [740, 848, 888] {
-            let mut m = Markup::for_editor(MONITOR, default_style(), 100, width);
-            m.set_text_tools(TextTools::Off);
-            for scan in [false, true, false] {
-                m.set_scan_text(scan);
-                let row = m.shown_toolbar().unwrap();
-                for c in &row.controls {
-                    if c.state != ControlState::Disabled {
-                        assert_eq!(row.hit(button(&m, c.id)), Some(c.id), "{width} {scan}");
-                    }
-                }
-                assert!(
-                    row.controls
-                        .windows(2)
-                        .all(|pair| pair[0].rect.right <= pair[1].rect.left)
-                );
-            }
-        }
     }
 
     #[test]

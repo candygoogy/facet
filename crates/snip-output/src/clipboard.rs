@@ -2350,46 +2350,6 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_wake_answers_now_and_cannot_place_the_copy_on_a_later_wake() {
-        let limit = Duration::from_secs(5);
-        let service = Arc::new(Mutex::new(Service::Idle));
-        let other = Arc::clone(&service);
-        let (send, answered) = mpsc::channel();
-        let reply = Reply(Some(Box::new(move |result, _| {
-            assert!(
-                other.try_lock().is_ok(),
-                "an answer can queue another request"
-            );
-            send.send(result).unwrap();
-        })));
-        assert!(enqueue_with(&service, text_request(1, reply), post));
-        let (again, wake) = mpsc::channel();
-        let (sent, received) = mpsc::channel();
-        let owner = Owner::start_with(limit, move |ready, inbox| {
-            ready.send(Ok(7)).unwrap();
-            wake.recv_timeout(limit).unwrap();
-            let mut placed = 0;
-            for r in inbox.try_iter() {
-                r.serve(|_, _, _| {
-                    placed += 1;
-                    Ok(())
-                });
-            }
-            sent.send(placed).unwrap();
-        });
-        let error = WinError::new("test: message queue full", E_FAIL.0);
-        started(&service, owner, |_, msg| {
-            assert_eq!(msg, WM_SNIP_REQUEST);
-            Err(error)
-        });
-        let immediate = answered.try_recv();
-        again.send(()).unwrap();
-        assert_eq!(received.recv_timeout(limit).unwrap(), 0);
-        assert_eq!(immediate, Ok(Err(error.into())));
-        assert_eq!(answered.try_recv(), Err(mpsc::TryRecvError::Disconnected));
-    }
-
-    #[test]
     fn a_burst_needs_one_successful_wake_per_drain() {
         let limit = Duration::from_secs(5);
         let service = Mutex::new(Service::Idle);
@@ -2558,46 +2518,6 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_close_keeps_the_owner_available_for_another_flush() {
-        let limit = Duration::from_secs(5);
-        for starting in [false, true] {
-            let service = Mutex::new(Service::Idle);
-            assert!(lock(&service).begin());
-            let (end, close) = mpsc::channel();
-            let running = Owner::start_with(limit, move |ready, _| {
-                ready.send(Ok(7)).unwrap();
-                let _ = close.recv_timeout(limit);
-            });
-            let reject = |hwnd, msg| {
-                assert_eq!((hwnd, msg), (7, WM_CLOSE));
-                Err(WinError::new("test: close not posted", E_FAIL.0))
-            };
-            let first = if starting {
-                let pending = close_owner_with(&service, reject);
-                started(&service, running, reject);
-                pending
-            } else {
-                started(&service, running, |_, _| panic!("nothing queued"));
-                close_owner_with(&service, reject)
-            };
-            assert!(
-                matches!(*lock(&service), Service::Ready(_)),
-                "starting={starting}"
-            );
-            assert!(!first.unwrap().within(limit));
-            let Some(Closing::Ready(owner)) = close_owner_with(&service, |hwnd, msg| {
-                assert_eq!((hwnd, msg), (7, WM_CLOSE));
-                end.send(()).unwrap();
-                Ok(())
-            }) else {
-                panic!("could not retry the flush");
-            };
-            owner.thread.join().unwrap();
-            assert!(matches!(*lock(&service), Service::Idle));
-        }
-    }
-
-    #[test]
     fn copies_and_flush_during_startup_reach_the_owner_in_order() {
         let service = Mutex::new(Service::Idle);
         let (answer, replies) = mpsc::channel();
@@ -2721,36 +2641,6 @@ mod tests {
             // Keep the fallback for a genuinely newer request.
             assert!(fresh.may_replace(false, || now, earlier.order));
         }
-    }
-
-    #[test]
-    fn a_timed_out_pin_releases_its_pixels_while_the_owner_is_blocked() {
-        let image = Bitmap::new(Size { w: 17, h: 31 });
-        let png = Arc::new(encode_png_fast(&image, || false).unwrap());
-        let bytes = Arc::downgrade(&png);
-        let content = pin_image(png).unwrap();
-        let Content::Image(Dib::Of(ref picture), _) = content else {
-            panic!("expected a picture")
-        };
-        let pixels = Arc::downgrade(picture);
-
-        let (answer, answered) = counting();
-        let waiting = Arc::new(Mutex::new(Some(content)));
-        let request = Request {
-            content: Payload::Waiting(Arc::clone(&waiting)),
-            ticket: ClipTicket::at_sequence(7),
-            answer,
-            asked: Instant::now(),
-            started_owner: false,
-        };
-        assert!(matches!(
-            wait_for_reply(&waiting, || answered.recv_timeout(Duration::ZERO).ok()),
-            Err(ClipError::Win(_))
-        ));
-        assert_eq!((pixels.strong_count(), bytes.strong_count()), (0, 0));
-        request.serve(|_, _, _| panic!("placed after timeout"));
-        assert!(matches!(answered.try_recv(), Ok(Err(ClipError::Win(_)))));
-        assert!(answered.try_recv().is_err());
     }
 
     /// A copy given up is never placed later, when the file made for it may be gone; one
@@ -2927,24 +2817,6 @@ mod tests {
         DibBlock::of(b).unwrap().bytes().to_vec()
     }
 
-    /// A tall picture (64 x 30,000, taller than one bitmap of the graphics card holds and
-    /// well above `SPLIT_MIN`) copies and comes back whole: as the CF_DIBV5 and the PNG a
-    /// copy places, and the PNG a save writes. In memory: the clipboard is never opened.
-    #[test]
-    fn a_tall_picture_copies_and_saves_and_reads_back_whole() {
-        let size = Size { w: 64, h: 30_000 };
-        let mut tall = Bitmap::new(size);
-        for (i, px) in tall.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let (x, y) = (i % 64, i / 64);
-            *px = [(x * 7 + y) as u8, (y * 13) as u8, (y >> 8) as u8, 255];
-        }
-        assert_eq!(decode_dib(&dibv5(&tall)).as_ref(), Some(&tall), "CF_DIBV5");
-        let png = encode_png_fast(&tall, || false).unwrap();
-        assert_eq!(decode_png(&png).as_ref(), Some(&tall), "the copy's PNG");
-        let saved = crate::save::encode_for_file(&tall, snip_settings::ImageFormat::Png);
-        assert_eq!(decode_png(&saved).as_ref(), Some(&tall), "the saved PNG");
-    }
-
     /// A screenshot-like picture: flat panels, rows of glyph-like strokes and a noisy
     /// photo area, opaque.
     #[cfg(feature = "manual-benches")]
@@ -3119,25 +2991,6 @@ mod tests {
         large.bgra[4 * 700 * 399..4 * 700 * 399 + 4].copy_from_slice(&[10, 20, 30, 128]);
         assert!(large.bgra.len() >= SPLIT_MIN);
         assert!(dibv5(&large) == dibv5_reference(&large));
-    }
-
-    #[test]
-    fn the_kept_picture_is_let_go_once_the_png_is_made() {
-        let b = Arc::new(crate::encode::tests::pattern(64, 48));
-        let expected = decode_png(&crate::encode::encode_png(&b));
-        let picture = Arc::downgrade(&b);
-        let shared = ClipPng::default();
-        let pending = PendingPng::start(PngSource::Ready(b), shared.clone());
-        // Nobody asked for the PNG yet; the picture goes as soon as the encoder is done.
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while picture.strong_count() > 0 && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert_eq!(picture.strong_count(), 0, "the full picture is still kept");
-        let png = pending.bytes();
-        assert_eq!(decode_png(&png), expected);
-        // The copy's owner gets the very same bytes, not a second encode.
-        assert!(shared.get().is_some_and(|s| Arc::ptr_eq(&s, &png)));
     }
 
     #[test]

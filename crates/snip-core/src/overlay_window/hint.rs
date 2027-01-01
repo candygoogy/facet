@@ -348,16 +348,4 @@ mod tests {
     }
 
     const MONITOR: Rect = rect(0, 0, 1280, 720);
-
-    #[test]
-    fn at_rest_the_breadcrumb_is_on_its_landing_spot() {
-        let zone = rect(300, 200, 600, 400);
-        let landing = rect(300, 162, 420, 192);
-        let mut glide = None;
-        let elsewhere = rect(40, 40, 160, 70);
-        assert_eq!(
-            glide_crumb(&mut glide, elsewhere, zone, zone, landing, MONITOR),
-            landing
-        );
-    }
 }

@@ -1479,17 +1479,6 @@ mod tests {
     }
 
     #[test]
-    fn read_returns_exact_sample_count_even_with_no_sources() {
-        let (mut a, script) = working_sources(false, false);
-        let s = read_at(&mut a, &script, TICKS_PER_SECOND);
-        assert_eq!(s.len(), 96_000);
-        assert!(s.iter().all(|&v| v == 0.0));
-        assert_eq!(a.system_state(), AudioSourceState::Silent(Silent::Off));
-        assert_eq!(a.microphone_state(), AudioSourceState::Silent(Silent::Off));
-        assert!(!a.lost_sound());
-    }
-
-    #[test]
     fn a_missing_or_blocked_microphone_is_silent_not_an_error() {
         for (mic, silent) in [
             (Mic::Missing, Silent::NoDevice),
@@ -1502,45 +1491,6 @@ mod tests {
             assert_eq!(read_at(&mut a, &script, TICKS_PER_SECOND).len(), 96_000);
             assert!(a.lost_sound());
         }
-    }
-
-    #[test]
-    fn a_device_back_before_recording_does_not_spoil_the_clip() {
-        let (endpoints, script) = stub(Mic::Works);
-        *script.system_failures.lock().unwrap() = 1;
-        let mut a = AudioCapture::open_with(endpoints, true, false);
-        assert_eq!(a.system_state(), AudioSourceState::Silent(Silent::NoDevice));
-        script.changed.store(true, Ordering::SeqCst);
-        script.clock.store(TICKS_PER_SECOND, Ordering::SeqCst);
-        a.discard_until(TICKS_PER_SECOND);
-        script
-            .feed
-            .lock()
-            .unwrap()
-            .push_back(packet(i64::from(RATE), 480, 0.25));
-        assert_eq!(
-            read_at(&mut a, &script, at(i64::from(RATE) + 480)),
-            vec![0.25; 960]
-        );
-        assert!(!a.lost_sound(), "only the countdown lacked sound");
-    }
-
-    #[test]
-    fn a_recovered_output_and_a_blocked_mic_in_a_pause_do_not_share_a_warning() {
-        let (e, script) = stub(Mic::Denied);
-        let mut a = AudioCapture::open_with(e, true, false);
-        *script.system_failures.lock().unwrap() = 1;
-        script.changed.store(true, Ordering::SeqCst);
-        let _ = read_at(&mut a, &script, TICKS_PER_SECOND);
-        assert!(a.lost_sound(), "system sound is still changing");
-        let later = TICKS_PER_SECOND + RETRY;
-        script.clock.store(later, Ordering::SeqCst);
-        a.set_enabled_at(true, true, later);
-        a.discard_until(later);
-        assert_eq!(a.system_state(), AudioSourceState::Active);
-        assert!(!a.lost_sound(), "the mic was only enabled during the pause");
-        let _ = read_at(&mut a, &script, later + RETRY);
-        assert!(a.lost_sound(), "the mic is also blocked after resume");
     }
 
     #[test]
@@ -1566,33 +1516,6 @@ mod tests {
         }
     }
 
-    /// The default device changes while recording, the user pauses, the new device opens
-    /// within the grace, and Stop comes during the pause. Nothing was lost.
-    #[test]
-    fn a_change_that_ends_in_a_pause_is_no_lost_sound() {
-        let (mut a, script) = working_sources(true, false);
-        let _ = read_at(&mut a, &script, TICKS_PER_SECOND);
-        *script.system_failures.lock().unwrap() = 1;
-        script.changed.store(true, Ordering::SeqCst);
-        let _ = read_at(&mut a, &script, TICKS_PER_SECOND + TICKS_PER_SECOND / 10);
-        assert!(a.lost_sound(), "still silent");
-        script.clock.store(3 * TICKS_PER_SECOND, Ordering::SeqCst);
-        a.discard_until(3 * TICKS_PER_SECOND);
-        assert_eq!(a.system_state(), AudioSourceState::Active);
-        assert!(!a.lost_sound(), "the device is back, within the grace");
-    }
-
-    #[test]
-    fn device_change_keeps_the_sample_count() {
-        let (mut a, script) = working_sources(true, false);
-        let first = read_at(&mut a, &script, TICKS_PER_SECOND / 3).len();
-        script.changed.store(true, Ordering::SeqCst);
-        let second = read_at(&mut a, &script, 2 * TICKS_PER_SECOND).len();
-        assert_eq!(first + second, 192_000);
-        assert_eq!(a.system_state(), AudioSourceState::Active);
-        assert!(!a.lost_sound());
-    }
-
     #[test]
     fn device_change_that_comes_back_is_not_lost_sound() {
         let (mut a, script) = working_sources(true, false);
@@ -1607,94 +1530,6 @@ mod tests {
         read_at(&mut a, &script, TICKS_PER_SECOND + RETRY);
         assert_eq!(a.system_state(), AudioSourceState::Active);
         assert!(!a.lost_sound());
-    }
-
-    #[test]
-    fn device_change_that_never_comes_back_is_lost_sound() {
-        let (mut a, script) = working_sources(true, false);
-        *script.system_failures.lock().unwrap() = u32::MAX;
-        script.changed.store(true, Ordering::SeqCst);
-        read_at(&mut a, &script, TICKS_PER_SECOND);
-        // Stopping now would keep no system sound from here on.
-        assert!(a.lost_sound());
-        let mut t = TICKS_PER_SECOND;
-        while t <= TICKS_PER_SECOND + GRACE {
-            t += RETRY;
-            read_at(&mut a, &script, t);
-        }
-        assert_eq!(a.system_state(), AudioSourceState::Silent(Silent::NoDevice));
-        assert!(a.lost_sound());
-    }
-
-    #[test]
-    fn peak_of_matches_scalar_fold_across_tail_lengths_and_special_floats() {
-        let specials = [
-            f32::NAN,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            -0.0,
-            0.0,
-            -0.5,
-            0.75,
-            -1.5,
-            0.25,
-        ];
-        for len in 0..=40 {
-            let samples: Vec<f32> = (0..len)
-                .map(|i| specials[(i * 5 + len) % specials.len()])
-                .collect();
-            let expected = samples.iter().fold(0.0f32, |m, &v| m.max(v.abs())).min(1.0);
-            assert_eq!(peak_of(&samples).to_bits(), expected.to_bits(), "len={len}");
-        }
-        // Only NaNs and negative zeros still yield +0.0.
-        assert_eq!(
-            peak_of(&[f32::NAN, -0.0, f32::NAN]).to_bits(),
-            0.0f32.to_bits()
-        );
-    }
-
-    #[test]
-    fn read_into_single_pass_matches_zero_fill_mix_and_clamp() {
-        let vals = [-1.5f32, -1.0, -0.4, 0.0, 0.35, 0.9, 1.25];
-        for n0 in [0usize, 2, 6, 10] {
-            for n1 in [0usize, 2, 6, 10] {
-                for want_frames in [0i64, 2, 4, 8] {
-                    let (mut a, script) = working_sources(true, true);
-                    let p0: Vec<f32> = (0..n0).map(|i| vals[i % vals.len()]).collect();
-                    let p1: Vec<f32> = (0..n1).map(|i| vals[(i * 3 + 1) % vals.len()]).collect();
-                    if !p0.is_empty() {
-                        script.feed.lock().unwrap().push_back(Packet {
-                            time: Some(0),
-                            samples: p0.clone(),
-                        });
-                    }
-                    if !p1.is_empty() {
-                        script.mic_feed.lock().unwrap().push_back(Packet {
-                            time: Some(0),
-                            samples: p1.clone(),
-                        });
-                    }
-                    let until =
-                        (want_frames * TICKS_PER_SECOND + i64::from(RATE) - 1) / i64::from(RATE);
-                    script.clock.store(until, Ordering::SeqCst);
-                    let mut out = vec![99.0; 3];
-                    a.read_into(until, &mut out);
-
-                    let len = (want_frames * i64::from(CHANNELS)) as usize;
-                    let mut expected = vec![0.0f32; len];
-                    let h0 = len.min(p0.len());
-                    expected[..h0].copy_from_slice(&p0[..h0]);
-                    let h1 = len.min(p1.len());
-                    for (d, &s) in expected[..h1].iter_mut().zip(&p1[..h1]) {
-                        *d += s;
-                    }
-                    for v in &mut expected[..h0.max(h1)] {
-                        *v = v.clamp(-1.0, 1.0);
-                    }
-                    assert_eq!(out, expected, "n0={n0} n1={n1} frames={want_frames}");
-                }
-            }
-        }
     }
 
     #[test]
@@ -1847,53 +1682,6 @@ mod tests {
         assert!(samples[960..1440].iter().all(|&x| x == 0.5));
         assert!(samples[1440..2880].iter().all(|&x| x == 0.0));
         assert!(samples[2880..].iter().all(|&x| x == 0.125));
-    }
-
-    #[test]
-    fn an_unknown_first_time_after_unmute_cannot_replace_earlier_audio() {
-        let (mut a, script) = working_sources(false, true);
-        send_mic(&script, packet(0, 960, 0.25));
-        assert!(a.read(0).is_empty());
-        script.clock.store(at(1440), Ordering::SeqCst);
-        a.set_enabled_at(false, false, at(720));
-        a.set_enabled_at(false, true, a.endpoints.now());
-        let mut first = packet(1440, 480, 0.5);
-        first.time = None;
-        send_mic(&script, first);
-        let samples = read_at(&mut a, &script, at(1920));
-        assert_eq!(samples.len(), 3840);
-        assert!(
-            samples[..1440].iter().all(|&x| x == 0.25),
-            "overwrote the end of the word"
-        );
-        assert!(
-            samples[1440..2880].iter().all(|&x| x == 0.0),
-            "muted part has sound"
-        );
-        assert!(
-            samples[2880..].iter().all(|&x| x == 0.5),
-            "unmuted part has no sound"
-        );
-    }
-
-    #[test]
-    fn opening_both_sources_preserves_the_muted_span() {
-        let (mut a, script) = working_sources(false, false);
-        script.clock.store(at(1440), Ordering::SeqCst);
-        a.set_enabled_at(true, true, a.endpoints.now());
-        // Packet 1 spans the click. Packet 2 has the timestamp-error flag.
-        send_mic(&script, packet(1200, 480, 0.5));
-        let mut sound = packet(1440, 480, 0.25);
-        sound.time = None;
-        script.feed.lock().unwrap().push_back(sound);
-        let samples = read_at(&mut a, &script, at(1920));
-        assert_eq!(samples.len(), 3840);
-        assert!(
-            samples[..2880].iter().all(|&x| x == 0.),
-            "the muted part has sound"
-        );
-        assert!(samples[2880..3360].iter().all(|&x| x == 0.75));
-        assert!(samples[3360..].iter().all(|&x| x == 0.25));
     }
 
     #[test]

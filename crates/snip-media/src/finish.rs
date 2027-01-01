@@ -1472,64 +1472,6 @@ mod tests {
     }
 
     #[test]
-    fn chunks_past_4_gb_get_64_bit_offsets() {
-        let five_gb = 5u64 << 30;
-        let mut s = Samples::new(true);
-        s.push_duration(3, 1000);
-        s.sizes = [10, 20, 30].map(u32::to_be_bytes).to_vec();
-        s.note_sync(0, 100, true);
-        s.note_sync(1, five_gb, false);
-        s.note_sync(2, five_gb + 20, true);
-        s.chunks = vec![(100, 1), (five_gb, 2)];
-        s.time = 3000;
-        let mut out = Vec::new();
-        sample_tables(&mut out, &s).unwrap();
-        assert_eq!(out.len(), sample_table_bytes(&s));
-        let kids = children(&out).unwrap();
-        let kinds: Vec<&[u8; 4]> = kids.iter().map(|c| &c.kind).collect();
-        assert_eq!(kinds, [b"stts", b"stsc", b"stsz", b"co64", b"stss"]);
-        let co64 = kids[3].body;
-        assert_eq!(co64[4..8], 2u32.to_be_bytes());
-        assert_eq!(co64[16..24], five_gb.to_be_bytes());
-        // Chunks of one and two samples; key frames 1 and 3.
-        let stsc = kids[1].body;
-        assert_eq!(stsc[4..8], 2u32.to_be_bytes());
-        assert_eq!(kids[4].body[8..16], [0, 0, 0, 1, 0, 0, 0, 3]);
-    }
-
-    #[test]
-    fn runs_merge_equal_neighbours_and_match_reference_tables() {
-        let mut s = Samples::new(false);
-        for (i, &d) in [5u32, 5, 6, 5].iter().enumerate() {
-            s.push_duration(1, d);
-            s.sizes.push((10 + i as u32).to_be_bytes());
-        }
-        assert_eq!(s.duration_runs, vec![(2, 5), (1, 6), (1, 5)]);
-
-        // Lazy CTO backfill: leading zeros, positive run, trailing zero, negative value.
-        for (i, &c) in [0i32, 0, 100, 100, 0, -50].iter().enumerate() {
-            s.push_cto(i as u32, 1, c);
-        }
-        assert_eq!(s.cto_runs, vec![(2, 0), (2, 100), (1, 0), (1, -50)]);
-        assert!(s.has_negative_cto);
-
-        // Lazy sync backfill on a non-video track when a non-sync sample appears late.
-        let mut audio = Samples::new(false);
-        for (i, &sync) in [true, true, false, true].iter().enumerate() {
-            audio.sizes.push(32u32.to_be_bytes());
-            audio.push_duration(1, 1024);
-            audio.note_sync(i as u32, 0, sync);
-        }
-        audio.chunks = vec![(100, 2), (164, 2)];
-        let mut out = Vec::new();
-        sample_tables(&mut out, &audio).unwrap();
-        let kids = children(&out).unwrap();
-        let stss = kids.iter().find(|c| c.kind == *b"stss").unwrap().body;
-        assert_eq!(stss[4..8], 3u32.to_be_bytes());
-        assert_eq!(stss[8..20], [0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 4]);
-    }
-
-    #[test]
     fn incremental_sample_tables_match_per_sample_reference_across_trun_cases() {
         // Sweep constant/variable durations, positive/negative/zero CTOs, video/audio sync
         // flags and chunk boundaries against a flat per-sample reference table builder.

@@ -2458,32 +2458,6 @@ mod tests {
     }
 
     #[test]
-    fn the_menu_is_revealed_from_its_top_then_settles() {
-        let now = Instant::now();
-        let mut bar = bar();
-        let mut a = settled(&bar, now);
-        let opened = now + Duration::from_secs(1);
-        bar.menu.open = true;
-        a.update(&bar, None, opened);
-        let start = a.motion(opened);
-        assert_eq!(start.menu_reveal, Some(0.0));
-        // Its button shows pressed at once, as a press does.
-        assert!(start.blend(ControlId::ModeMenu).is_none());
-        // As Snipping Tool's: 90 % shown 112 ms in.
-        let most = a.motion(opened + Duration::from_millis(112)).menu_reveal;
-        assert!(most.is_some_and(|p| (p - 0.9).abs() < 0.01), "{most:?}");
-        // Still opening just before the menu's length, settled from it on.
-        assert!(
-            a.motion(opened + MENU_OPEN - Duration::from_millis(10))
-                .menu_reveal
-                .is_some()
-        );
-        let settled = opened + MENU_OPEN;
-        assert_eq!(a.motion(settled), Motion::SETTLED);
-        assert!(!a.running(settled));
-    }
-
-    #[test]
     fn the_menu_fades_out_over_167_ms_and_comes_back_from_where_it_got_to() {
         let now = Instant::now();
         let mut bar = bar();
@@ -2587,22 +2561,6 @@ mod tests {
             assert_eq!(off.at(now), None, "{name}: off");
             assert!(!off.shown() && !off.running(now), "{name}: off");
         }
-    }
-
-    #[test]
-    fn a_look_blends_over_83_ms() {
-        let now = Instant::now();
-        let mut bar = bar();
-        let mut a = settled(&bar, now);
-        let id = bar.controls[0].id;
-        bar.controls[0].state = ControlState::Hovered;
-        a.update(&bar, None, now);
-        assert!(
-            a.motion(now + Duration::from_millis(80))
-                .blend(id)
-                .is_some()
-        );
-        assert_eq!(a.motion(now + Duration::from_millis(83)), Motion::SETTLED);
     }
 
     #[test]

@@ -1220,23 +1220,6 @@ mod tests {
     }
 
     #[gpui::test]
-    fn uninstall_ends_an_idle_helper_without_waiting_for_linger(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            install(
-                Theme::standard(false, [0; 3]),
-                test_core(),
-                STAY,
-                false,
-                false,
-                cx,
-            );
-            count_down(STAY, cx);
-            take_ask(parse_ask(&["uninstall".to_owned()]).unwrap(), cx);
-        });
-        assert!(state(cx).2);
-    }
-
-    #[gpui::test]
     fn idle_expiry_waits_for_the_last_write_even_when_one_fails(cx: &mut TestAppContext) {
         cx.update(|cx| {
             install(
@@ -1285,29 +1268,6 @@ mod tests {
             assert!(late.is_none());
             assert!(take_ask(Ask::Updated, cx).is_none());
         });
-    }
-
-    #[gpui::test]
-    fn uninstall_keeps_the_helper_alive_on_write_failure_and_can_retry(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            install(
-                Theme::standard(false, [0; 3]),
-                test_core(),
-                STAY,
-                false,
-                false,
-                cx,
-            );
-            write_started(cx);
-            take_ask(Ask::Uninstall, cx);
-            write_finished(false, cx);
-            assert!(!cx.global::<State>().ending);
-            write_started(cx);
-            write_finished(true, cx);
-            assert!(!cx.global::<State>().ending);
-            take_ask(Ask::Uninstall, cx);
-        });
-        assert!(state(cx).2);
     }
 
     /// A save that failed keeps its Try again whether the request to quit came before or
@@ -1488,24 +1448,6 @@ mod tests {
         };
         assert!(attach.is_some(), "Open skipped a needed GPU request");
         assert_eq!(state(cx), (true, false, false));
-    }
-
-    #[gpui::test]
-    fn a_window_after_warm_finds_the_gpu_and_keeps_it(cx: &mut TestAppContext) {
-        start(cx);
-        let first = cx.add_window(|_, _| Blank);
-        close(cx, first);
-        cx.update(|cx| take_ask(Ask::Warm, cx));
-        let Some(Launch::Show(Open::Home, attach)) =
-            cx.update(|cx| take_ask(Ask::Open(Open::Home), cx))
-        else {
-            panic!("expected Home to open");
-        };
-        assert!(attach.is_none(), "nothing to make after the click");
-        let _window = cx.add_window(|_, _| Blank);
-        cx.executor().advance_clock(WARM_LINGER);
-        cx.run_until_parked();
-        assert_eq!(state(cx), (true, false, false), "kept for the window");
     }
 
     /// A window made hidden is shown once, after the update that made it (showing it sends

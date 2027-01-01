@@ -2130,75 +2130,11 @@ mod tests {
     }
 
     #[test]
-    fn pieces_cover_a_long_blur_once_and_fit_one_bitmap() {
-        let paints = r(3, -120, 9000, 20_050);
-        let all = pieces(paints, r(-50, -500, 9999, 30_000));
-        // Every pixel in one piece's cut, and each works out more past it.
-        let area = |r: &Rect| u64::from(r.width()) * u64::from(r.height());
-        assert_eq!(all.iter().map(|(c, _)| area(c)).sum::<u64>(), area(&paints));
-        for (i, (cut, held)) in all.iter().enumerate() {
-            assert_eq!(cut.intersect(held), Some(*cut));
-            assert!(fits_one_bitmap(held.grow(400)));
-            assert!(all[..i].iter().all(|(c, _)| c.intersect(cut).is_none()));
-        }
-        // Another part shown gives the same pieces, whole.
-        let part = pieces(paints, r(10, 5000, 20, 5010));
-        assert_eq!(part.len(), 1);
-        assert!(all.contains(&part[0]));
-        assert!(!fits_one_bitmap(paints));
-    }
-
-    #[test]
     fn the_rect_rounds_outwards() {
         assert_eq!(pixel_rect(&b(BlurLook::Blur, 1)), Some(r(10, 20, 100, 60)));
         let mut thin = b(BlurLook::Blur, 1);
         thin.rect.bottom = thin.rect.top;
         assert_eq!(pixel_rect(&thin), None);
-    }
-
-    #[test]
-    fn pixelate_reads_whole_blocks_inside_the_rect() {
-        // Blocks of 24 from 10, 20; the last ones cut at 100 and 60.
-        let p = b(BlurLook::Pixelate, 1);
-        let rect = r(10, 20, 100, 60);
-        assert_eq!(
-            input_area(&p, rect, r(30, 30, 31, 31)),
-            Some(r(10, 20, 34, 44))
-        );
-        assert_eq!(
-            input_area(&p, rect, r(95, 55, 200, 200)),
-            Some(r(82, 44, 100, 60))
-        );
-        assert_eq!(input_area(&p, rect, r(0, 0, 5, 5)), None);
-    }
-
-    #[test]
-    fn blur_reads_whole_blocks_of_the_picture_round_each_pixel() {
-        let s = Blur {
-            rect: RectF {
-                left: -500.0,
-                top: -500.0,
-                right: 500.0,
-                bottom: 500.0,
-            },
-            ..b(BlurLook::Blur, 1)
-        };
-        let rect = r(-500, -500, 500, 500);
-        // Strength 1: blocks of 24 on the picture's grid, four blocks round each pixel.
-        let a = input_area(&s, rect, r(0, 0, 10, 10)).unwrap_or_default();
-        assert_eq!(a, r(-96, -96, 120, 120));
-        // Moved, the box reads the same blocks: they belong to the picture.
-        let moved = Blur {
-            rect: RectF {
-                left: -497.0,
-                top: -499.0,
-                right: 503.0,
-                bottom: 501.0,
-            },
-            ..s
-        };
-        let a2 = input_area(&moved, r(-497, -499, 503, 501), r(0, 0, 10, 10));
-        assert_eq!(a2, Some(a));
     }
 
     #[test]

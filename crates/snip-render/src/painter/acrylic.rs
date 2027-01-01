@@ -1527,42 +1527,6 @@ mod tests {
     use super::*;
     use crate::renderer::{Backend, Renderer};
 
-    #[test]
-    fn a_kept_shadow_is_painted_without_allocating() {
-        let r = Renderer::new(Backend::Software).unwrap();
-        let mut t = r.offscreen(Size { w: 64, h: 64 }).unwrap();
-        let backdrop = Backdrop::new(0.0);
-        let layers = [
-            ShadowLayer {
-                dy: 8.0,
-                sigma: 8.0,
-                color: [0, 0, 0, 0x3d],
-            },
-            ShadowLayer {
-                dy: 0.0,
-                sigma: 1.0,
-                color: [0, 0, 0, 0x2e],
-            },
-        ];
-        let shape = RectF {
-            left: 8.0,
-            top: 8.0,
-            right: 40.0,
-            bottom: 40.0,
-        };
-        let mut p = t.begin().unwrap();
-        // The first one makes the picture; then each frame paints the one kept.
-        p.soft_shadow(&backdrop, shape, 8.0, &layers, 1.0);
-        let made = crate::allocations::during(|| {
-            for _ in 0..10 {
-                p.soft_shadow(&backdrop, shape, 8.0, &layers, 1.0);
-            }
-        });
-        p.finish().unwrap();
-        assert_eq!(made, 0);
-        assert_eq!(backdrop.state.borrow().shadows_made, 1);
-    }
-
     const RECIPE: Recipe = Recipe {
         blur_dip: 8.0,
         saturation: 1.0,

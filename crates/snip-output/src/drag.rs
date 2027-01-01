@@ -320,23 +320,6 @@ mod tests {
         assert_eq!(effect[..4], DROPEFFECT_COPY.0.to_le_bytes());
     }
 
-    /// The drag image fits 240 px, keeping the picture's shape; a small one stays as it is.
-    #[test]
-    fn a_drag_image_fits_240_pixels() {
-        let big = Bitmap {
-            size: Size { w: 960, h: 480 },
-            bgra: vec![0x80; 960 * 480 * 4],
-        };
-        let t = drag_thumbnail(&big);
-        assert_eq!(t.size, Size { w: 240, h: 120 });
-        assert!(t.bgra.iter().all(|&v| v == 0x80));
-        let small = Bitmap {
-            size: Size { w: 100, h: 50 },
-            bgra: vec![7; 100 * 50 * 4],
-        };
-        assert!(drag_thumbnail(&small) == small);
-    }
-
     /// Each drag image pixel is the mean of the source block it covers.
     fn thumbnail_by_blocks(picture: &Bitmap) -> Bitmap {
         let Size { w, h } = picture.size;

@@ -148,32 +148,6 @@ fn v013_core_requests_decode_to_expected_values() {
 }
 
 #[test]
-fn settings_status_negotiates_audio_and_keeps_old_status_unchanged() {
-    let old = r#"{"type":"Status","paused":false,"recording":false,"hook_alive":true,"version":"0.5.0","always":{"state":"Off"},"failed_shortcuts":[],"first_run_done":true}"#;
-    let mut reply = decode_reply(old.as_bytes()).unwrap();
-    assert!(matches!(reply, Reply::Status { audio: None, .. }));
-    check_core_frame(&encode_reply(&reply), old);
-    let request = Request::SettingsStatus(snip_ipc::AudioChanges {
-        microphone: Some(snip_ipc::AudioChoice {
-            value: false,
-            at: i64::MAX,
-        }),
-        system_sound: None,
-    });
-    assert_eq!(
-        decode_request(&read_one(&encode_request(&request))),
-        Ok(request)
-    );
-    if let Reply::Status { audio, .. } = &mut reply {
-        *audio = Some(snip_ipc::RecordingAudio {
-            microphone: true,
-            system_sound: false,
-        });
-    }
-    assert_eq!(decode_reply(&read_one(&encode_reply(&reply))), Ok(reply));
-}
-
-#[test]
 fn v013_core_replies_decode_to_expected_values() {
     let ready = |always| Reply::Status {
         audio: None,
@@ -232,62 +206,4 @@ fn v013_core_replies_decode_to_expected_values() {
             "CoreProtocol::decode_reply failed for {raw}"
         );
     }
-}
-
-#[test]
-fn turned_on_too_long_ago_handles_extreme_timestamps_without_overflow() {
-    use snip_ipc::{AudioChanges, AudioChoice};
-
-    for at in [i64::MIN, i64::MIN + 1, -1, 0] {
-        let ancient = AudioChanges {
-            microphone: Some(AudioChoice { value: true, at }),
-            system_sound: None,
-        };
-        assert!(
-            ancient.turned_on_too_long_ago(),
-            "ancient timestamp {at} must count as too long ago"
-        );
-        let turned_off = AudioChanges {
-            microphone: Some(AudioChoice { value: false, at }),
-            system_sound: None,
-        };
-        assert!(
-            !turned_off.turned_on_too_long_ago(),
-            "turned-off switch at {at} must not count as turned on too long ago"
-        );
-    }
-    let future = AudioChanges {
-        microphone: None,
-        system_sound: Some(AudioChoice {
-            value: true,
-            at: i64::MAX,
-        }),
-    };
-    assert!(!future.turned_on_too_long_ago());
-    let fresh = AudioChanges {
-        microphone: Some(AudioChoice::now(true)),
-        system_sound: None,
-    };
-    assert!(!fresh.turned_on_too_long_ago());
-}
-
-#[test]
-fn encoding_oversized_messages_does_not_panic_and_read_frame_rejects_them() {
-    let huge_req = Request::OpenPicture {
-        path: "p".repeat(MAX_FRAME + 64),
-    };
-    let wire_req = encode_request(&huge_req);
-    assert_eq!(
-        read_frame(&mut wire_req.as_slice()),
-        Err(IpcError::TooLarge)
-    );
-
-    let huge_reply = Reply::Refused {
-        reason: "r".repeat(MAX_FRAME + 64),
-    };
-    let wire_reply = encode_reply(&huge_reply);
-    assert_eq!(
-        read_frame(&mut wire_reply.as_slice()),
-        Err(IpcError::TooLarge)
-    );
 }

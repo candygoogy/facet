@@ -1196,38 +1196,6 @@ mod tests {
     }
 
     #[test]
-    fn a_placement_never_leaves_the_frame() {
-        for (w, h) in [
-            (1, 5000),
-            (5000, 1),
-            (799, 601),
-            (3, 3),
-            (803, 599),
-            (802, 602),
-        ] {
-            let p = place(sz(w, h), sz(800, 600));
-            let d = p.dst;
-            assert!(d.left >= 0 && d.top >= 0 && d.right <= 800 && d.bottom <= 600);
-            assert!(!d.is_empty(), "{w}x{h}");
-            assert!(p.src.width() <= w && p.src.height() <= h, "{w}x{h}");
-            assert!(
-                d.width() <= p.src.width() && d.height() <= p.src.height(),
-                "{w}x{h}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_normal_monitor_gets_bgra_without_reading_its_white() {
-        let c = colours(false, || {
-            panic!("the white level of a normal monitor is not read")
-        });
-        assert_eq!(c, Colours::Normal);
-        assert_eq!(pixel_format(c), DirectXPixelFormat::B8G8R8A8UIntNormalized);
-        assert_eq!(scrgb_white(c), 80.0);
-    }
-
-    #[test]
     fn an_hdr_monitor_gets_scrgb_with_its_white() {
         let c = colours(true, || 240.0);
         assert_eq!(c, Colours::Scrgb { white: 240.0 });

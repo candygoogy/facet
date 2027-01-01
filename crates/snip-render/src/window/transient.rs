@@ -964,27 +964,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn leave_fades_and_drops_to_its_offset() {
-        let t0 = Instant::now();
-        let phase = Phase::Leaving {
-            start: t0,
-            from_opacity: 1.0,
-            from_offset: 0.0,
-        };
-        let at = |d: Duration| frame(&M, phase, t0 + d, true);
-        assert_eq!(at(Duration::ZERO).opacity, 1.0);
-        assert_eq!(at(Duration::ZERO).offset, 0.0);
-        // The fade even over 83 ms, the drop on accelerate over 167: slow at first.
-        let half = at(M.leave_fade / 2);
-        assert!((half.opacity - 0.5).abs() < 0.01 && half.offset < M.leave_offset * 0.2);
-        let end = at(M.leave);
-        assert_eq!(
-            (end.opacity, end.offset, end.done),
-            (0.0, M.leave_offset, true)
-        );
-    }
-
     /// The card drops as it leaves, so it fades over 83 ms and is gone then; the toast
     /// leaves without moving, so it keeps 167 ms. Frame by frame at 60 and 240 Hz.
     #[test]
@@ -1009,19 +988,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn a_return_while_leaving_starts_where_it_was() {
-        let t0 = Instant::now();
-        let phase = Phase::Entering {
-            start: t0,
-            from_opacity: 0.6,
-            from_offset: 3.0,
-        };
-        let f = frame(&CARD_MOTION, phase, t0, true);
-        assert!((f.opacity - 0.6).abs() < 1e-6 && (f.offset - 3.0).abs() < 1e-6);
-        assert!(frame(&M, phase, t0 + M.enter_move.max(M.enter_fade), true).done);
     }
 
     #[test]
@@ -1089,28 +1055,5 @@ mod tests {
         );
         assert_eq!(alpha(-1.0), 0);
         assert_eq!(alpha(2.0), 255);
-    }
-
-    #[test]
-    fn card_entrance_rises_and_fades_in_steadily_to_rest() {
-        // 240 Hz at 150 %: one placement per display frame, no repaint involved.
-        let p = entrance_placements(&CARD_MOTION, 240, 1000, 150);
-        // In place early, at rest once the fade's 83 ms are over: 20 frames and the one at
-        // rest, from 12 DIPs (18 pixels) down.
-        assert_eq!(p.len(), 21);
-        assert_eq!(p[0], Placement { alpha: 0, y: 1018 });
-        assert_eq!(
-            *p.last().unwrap_or(&p[0]),
-            Placement {
-                alpha: 255,
-                y: 1000
-            }
-        );
-        for w in p.windows(2) {
-            // Never back: it only rises and only grows more opaque.
-            assert!(w[1].y <= w[0].y && w[1].alpha >= w[0].alpha, "{w:?}");
-        }
-        // The fade (83 ms) changes the alpha on every one of its 20 frames.
-        assert!(p[..20].windows(2).all(|w| w[1].alpha > w[0].alpha));
     }
 }

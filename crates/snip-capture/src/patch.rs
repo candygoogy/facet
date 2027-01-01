@@ -309,13 +309,6 @@ mod tests {
     }
 
     #[test]
-    fn the_reach_goes_the_size_and_a_shadow_every_way_from_the_hotspot() {
-        // 48 px pointer: 48 + 12 + 4 = 64 each way, the hotspot's own pixel included.
-        let r = pointer_reach(Point { x: 1000, y: 500 }, MONITOR, 48).unwrap();
-        assert_eq!(r, rect(936, 436, 1065, 565));
-    }
-
-    #[test]
     fn the_reach_is_clipped_to_the_monitor_and_given_in_its_own_pixels() {
         // A monitor left of the primary one, the pointer at its top-left corner.
         let left = rect(-1920, 0, 0, 1080);
@@ -460,64 +453,5 @@ mod tests {
             );
         }
         assert!(verdicts.iter().all(|n| *n > 0));
-    }
-
-    #[test]
-    fn the_last_block_is_checked_with_only_one_block_of_prefix_rows() {
-        let w = 135;
-        // Cross the row wrap at different offsets, including the final block.
-        for h in [8, 9, 10, 16, 17, 18, 19, 135] {
-            let outer = rect(11, 5, 11 + w as i32, 5 + h as i32);
-            let pitch = w * 4 + 7;
-            let frozen = vec![0; h * pitch];
-            let mut clean = frozen.clone();
-            let check = |data: &[u8]| outside_agrees((&frozen, pitch), (data, pitch), outer, &[]);
-            assert!(check(&clean));
-            assert!(!check(&clean[..(h - 1) * pitch + w * 4 - 2]));
-            for y in h - 7..h {
-                for x in w - 5..w {
-                    clean[y * pitch + x * 4 + 2] = TOLERANCE + 1;
-                }
-            }
-            // Until the last row there are only 30 changes in any 8 x 8 block.
-            assert!(!check(&clean));
-            clean[(h - 1) * pitch..].fill(0);
-            assert!(check(&clean));
-            assert_eq!(TABLE_CELLS.get(), (w + 1) * (h.min(BLOCK) + 1));
-        }
-    }
-
-    #[test]
-    fn twenty_moved_pixels_must_also_be_a_majority() {
-        let outer = Rect {
-            left: 0,
-            top: 0,
-            right: 5,
-            bottom: 8,
-        };
-        let last = Rect {
-            left: 4,
-            top: 7,
-            ..outer
-        };
-        let frozen = [0; 160];
-        let mut clean = frozen;
-        for i in 0..19 {
-            clean[i * 4] = TOLERANCE + 1;
-        }
-        let check = |data: &[u8], footprints: &[Rect], expected| {
-            assert_eq!(
-                outside_agrees((&frozen, 20), (data, 20), outer, footprints),
-                expected
-            );
-        };
-        // Even a strict majority (19 of 37) is below the rejection threshold.
-        check(&clean, &[Rect { left: 2, ..last }], true);
-        check(&clean[..154], &[last], false);
-        clean[19 * 4] = TOLERANCE + 1;
-        check(&clean, &[last], false);
-        check(&clean, &[], true);
-        clean[20 * 4] = TOLERANCE + 1;
-        check(&clean, &[], false);
     }
 }

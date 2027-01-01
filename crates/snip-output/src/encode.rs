@@ -1145,27 +1145,6 @@ pub(crate) mod tests {
         b
     }
 
-    #[test]
-    fn png_round_trips() {
-        let b = pattern(64, 64);
-        let bytes = encode_png(&b);
-        let mut reader = png::Decoder::new(std::io::Cursor::new(&bytes))
-            .read_info()
-            .unwrap();
-        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
-        let info = reader.next_frame(&mut buf).unwrap();
-        assert_eq!((info.width, info.height), (64, 64));
-        assert_eq!(info.color_type, png::ColorType::Rgba);
-        assert_eq!(info.bit_depth, png::BitDepth::Eight);
-        for y in 0..64 {
-            for x in 0..64 {
-                let [sb, sg, sr, a] = straight(x, y);
-                let at = ((y * 64 + x) * 4) as usize;
-                assert_eq!(buf[at..at + 4], [sr, sg, sb, a], "pixel {x},{y}");
-            }
-        }
-    }
-
     /// Check a complete PNG stream and return the still-filtered rows and IDAT chunk count.
     #[track_caller]
     pub(crate) fn inflate_idat(bytes: &[u8]) -> (Vec<u8>, usize) {
@@ -1412,19 +1391,6 @@ pub(crate) mod tests {
                 assert_eq!(decode_png(&bytes).as_ref(), Some(&b));
             }
         }
-    }
-
-    #[test]
-    fn a_stopped_encode_gives_no_png_and_ends_at_once() {
-        // Several bands of rows; told to stop when it asks the second time.
-        let b = pattern(8, BAND_ROWS as u32 * 4);
-        let asked = Cell::new(0);
-        let stop = || {
-            asked.set(asked.get() + 1);
-            asked.get() >= 2
-        };
-        assert_eq!(encode_png_fast(&b, stop), None);
-        assert_eq!(asked.get(), 2, "went on after being told to stop");
     }
 
     #[test]

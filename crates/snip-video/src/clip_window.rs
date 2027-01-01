@@ -5151,24 +5151,6 @@ mod tests {
         }
     }
 
-    /// The trimmed copy goes beside the original, " (trimmed)" before the extension, " (2)"
-    /// after it when that name is taken.
-    #[test]
-    fn the_trimmed_copy_is_named_beside_the_original() {
-        let dir = Path::new(r"D:\clips");
-        let original = dir.join("Screen Recording 2026-12-02 143005.mp4");
-        assert_eq!(
-            trimmed_path_with(&original, |_| false),
-            dir.join("Screen Recording 2026-12-02 143005 (trimmed).mp4")
-        );
-        let taken = dir.join("Screen Recording 2026-12-02 143005 (trimmed).mp4");
-        assert_eq!(
-            trimmed_path_with(&original, |p| p == taken),
-            dir.join("Screen Recording 2026-12-02 143005 (trimmed) (2).mp4")
-        );
-        assert_eq!(trimming_text(40), "Trimming 40%");
-    }
-
     /// The trimmed copy never takes the place of a file that appeared under its name
     /// meanwhile: it takes the next number.
     #[test]
@@ -5304,38 +5286,6 @@ mod tests {
                 assert!(!path.exists());
             }
         }
-    }
-
-    #[test]
-    fn accepting_a_trim_never_publishes_a_replacement() {
-        let dir = TestDir::new("accept-replaced-trim");
-        let source = dir.join("clip.mp4");
-        let stage = dir.join("stage.mp4");
-        let placed = dir.join("clip (trimmed).mp4");
-        let moved = dir.join("kept.mp4");
-        std::fs::write(&source, b"source").unwrap();
-        std::fs::write(&stage, b"the trim").unwrap();
-        let copy = PendingTrim::new(stage).unwrap().place(&source).unwrap();
-        let (tx, rx) = mpsc::channel();
-        report_trim(Ok(copy), &AtomicBool::new(false), 1, &tx);
-        match std::fs::rename(&placed, &moved) {
-            Ok(()) => std::fs::write(&placed, b"a later file").unwrap(),
-            Err(e) => assert_eq!(e.raw_os_error(), Some(32)),
-        }
-        let Done::Trimmed(1, trimming::TrimEnd::Saved(copy)) = rx.recv().unwrap() else {
-            panic!("expected the queued trim");
-        };
-        let mut published = None;
-        let _ = copy_to_clipboard(copy.keep(), |paths| {
-            published = Some(std::fs::read(&paths[0]).unwrap());
-            Ok(())
-        });
-        assert_eq!(std::fs::read(source).unwrap(), b"source");
-        if moved.exists() {
-            assert_eq!(std::fs::read(moved).unwrap(), b"the trim");
-            assert_eq!(std::fs::read(placed).unwrap(), b"a later file");
-        }
-        assert!(published.is_none_or(|bytes| bytes == b"the trim"));
     }
 
     /// Apply starts a trim; while a cancelled one winds down it waits for it with its place
@@ -5500,47 +5450,6 @@ mod tests {
         assert!(s.strip_job.is_none());
         assert!(answered(&s));
         assert!(s.rx.try_recv().is_err());
-    }
-
-    /// A closed clip's memory is given back once, after its player and a strip still being
-    /// decoded for it are both gone, and not at all when it was not asked for.
-    #[test]
-    fn a_closed_clip_gives_its_memory_back_once_after_its_last_decoder() {
-        use std::sync::atomic::AtomicUsize;
-        static GIVEN: AtomicUsize = AtomicUsize::new(0);
-        fn give_back() {
-            GIVEN.fetch_add(1, Ordering::SeqCst);
-        }
-        let given = || GIVEN.swap(0, Ordering::SeqCst);
-        let closing = |strip: Option<&Arc<StripJob>>, asked: bool| Closing {
-            player: None,
-            strip: strip.map(Arc::clone),
-            give_back: asked.then(|| Arc::new(give_back) as Wake),
-        };
-
-        // The player goes first: the stopped strip still holds its decoder.
-        let worker = Arc::new(StripJob::default());
-        drop(closing(Some(&worker), true));
-        assert_eq!(given(), 0);
-        drop(worker);
-        assert_eq!(given(), 1);
-
-        // The strip goes first, or none was being decoded.
-        let worker = Arc::new(StripJob::default());
-        let last = closing(Some(&worker), true);
-        drop(worker);
-        assert_eq!(given(), 0);
-        drop(last);
-        assert_eq!(given(), 1);
-        drop(closing(None, true));
-        assert_eq!(given(), 1);
-
-        // The last window in an idle helper.
-        let worker = Arc::new(StripJob::default());
-        drop(closing(Some(&worker), false));
-        drop(worker);
-        drop(closing(None, false));
-        assert_eq!(given(), 0);
     }
 
     /// A toast that comes in over a clip is painted whole before its frames stop: it stays

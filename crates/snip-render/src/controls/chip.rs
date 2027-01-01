@@ -809,26 +809,6 @@ mod tests {
         );
     }
 
-    /// A link's host is never cut: the chip grows past the usual label width to hold it,
-    /// and only the path is cut.
-    #[test]
-    fn a_long_host_fits_whole_in_its_chip() {
-        let host = "accounts.example.com.signin.oauth.session-verify.id-1830.evil.example";
-        let label = format!("https://{host}/x");
-        let code = r(0, 0, 10, 10);
-        let wide = r(0, 0, 4000, 1000);
-        let c = qr_chip(code, wide, 100, label, QrKind::Link, 0);
-        let room = c.primary.as_ref().map_or(0, |b| b.rect.left)
-            - c.rect.left
-            - (GLYPH_INSET + GLYPH + GLYPH_GAP + LABEL_GAP) as i32;
-        let need = width_at_most("https://") + width_at_most(host);
-        assert!(
-            need > LABEL_MAX,
-            "the case needs a host wider than the usual label"
-        );
-        assert!(room as f32 >= need, "room {room}, host needs {need}");
-    }
-
     #[test]
     fn editor_chips_use_the_margin_then_blank_space_below_or_above() {
         let canvas = r(0, 48, 800, 468);

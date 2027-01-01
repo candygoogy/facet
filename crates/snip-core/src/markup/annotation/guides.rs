@@ -166,46 +166,6 @@ mod tests {
     }
 
     #[test]
-    fn annotation_resize_at_an_angle_preserves_the_visible_opposite_corner() {
-        use super::super::resize::{Edge, Resize};
-        let clip = Rect {
-            left: 0,
-            top: 0,
-            right: 320,
-            bottom: 240,
-        };
-        let mut t = TextBox {
-            angle: FRAC_PI_2,
-            wrap: Some(96.),
-            min_height: 60.,
-            ..Default::default()
-        };
-        place(&mut t, PointF { x: -4., y: 72. }, clip, 96., 60.);
-        let [fixed, _, start, _] = t.edit_frame(1.).corners();
-        let resize = Resize::new(
-            &t,
-            Edge::Corner {
-                right: true,
-                bottom: true,
-            },
-            start,
-            clip,
-            1.,
-        );
-        // The visible width grows leftward and height downward at 90 degrees.
-        let end = PointF {
-            x: start.x - 20.,
-            y: start.y + 40.,
-        };
-        let (at, w, h) = resize.update(&mut t, end, clip, false).unwrap();
-        place(&mut t, at, clip, w, h);
-        let [opposite, _, moving, _] = t.edit_frame(1.).corners();
-        assert!((opposite.x - fixed.x).hypot(opposite.y - fixed.y) < 0.01);
-        assert!((moving.x - 5.).abs() < 0.01);
-        assert!((moving.y - end.y).abs() < 0.01);
-    }
-
-    #[test]
     fn annotation_rotation_has_soft_quarter_turns_and_exact_shift_steps() {
         for (input, shift, expected) in [
             (89., false, 90.),

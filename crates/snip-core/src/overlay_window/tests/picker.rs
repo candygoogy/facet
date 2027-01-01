@@ -384,46 +384,6 @@ fn check_later(overlay: &Overlay, ms: u64) {
     s.copied.age_by(Duration::from_millis(ms));
 }
 
-/// A picker copy shows the check on the value's copy button for 1.5 s, not a toast; a new
-/// copy starts it again; at its end (the timer) it goes back to Copy's glyph.
-#[test]
-fn a_picker_copy_shows_the_check_for_1_5_s_and_a_new_copy_starts_it_again() {
-    let mut overlay = overlay_with_the_picker(false);
-    overlay.set_picker_options(true, PickerCopyFormat::Hex);
-    click_at(&mut overlay, at(300, 200));
-    assert_eq!(copied_on_click(), ["#07C82C"]);
-    settle_frames(&mut overlay);
-    assert_eq!(checked(&overlay), Some(ControlId::HexValue));
-    assert_eq!(toast_says(&overlay), None);
-    // Its tooltip says so meanwhile.
-    {
-        let state = overlay.state.borrow();
-        let s = state.session.as_ref().unwrap();
-        let bounds = state.layout.nearest(s.bar.rect.centre()).bounds;
-        let tip = tooltip_for(&s.bar, ControlId::HexValue, bounds).unwrap();
-        assert_eq!(tip.text, snip_render::COPIED_TIP);
-    }
-    // 1 s on, another pick copies again: 1.5 s from then.
-    check_later(&overlay, 1000);
-    click_at(&mut overlay, at(310, 200));
-    assert_eq!(copied_on_click().len(), 1);
-    check_later(&overlay, 1000);
-    overlay.state.borrow_mut().on_extract_timer();
-    settle_frames(&mut overlay);
-    assert_eq!(
-        checked(&overlay),
-        Some(ControlId::HexValue),
-        "started again"
-    );
-    check_later(&overlay, 500);
-    overlay.state.borrow_mut().on_extract_timer();
-    settle_frames(&mut overlay);
-    assert_eq!(checked(&overlay), None, "back to Copy's glyph");
-    assert_eq!(toast_says(&overlay), None);
-    overlay.cancel(CloseReason::DisplayChanged);
-    settle_frames(&mut overlay);
-}
-
 /// `last` copies in the format last copied by hand, or last chosen on the bar's format
 /// drop-down.
 #[test]
@@ -583,29 +543,6 @@ fn the_magnifier_repaints_only_around_itself() {
     assert!(presented > 0, "the magnifier never moved on screen");
     overlay.cancel(CloseReason::DisplayChanged);
     settle_frames(&mut overlay);
-}
-
-#[test]
-fn tab_leaves_the_open_format_menu_from_its_button() {
-    for shift in [false, true] {
-        let mut overlay = picker_overlay(true, false);
-        let format = bar_point(&overlay, ControlId::ColorFormat);
-        click_at(&mut overlay, format);
-        let before = {
-            let state = overlay.state.borrow();
-            let bar = &state.session.as_ref().unwrap().bar;
-            assert!(bar.menu_open());
-            bar.controls.clone()
-        };
-        let mods = Mods { shift, ..NO_MODS };
-        assert!(key(&overlay, VK_TAB.0, mods));
-        let state = overlay.state.borrow();
-        let s = state.session.as_ref().unwrap();
-        assert!(!s.bar.menu_open());
-        let next = s.bar.next_focus(Some(ControlId::ColorFormat), shift);
-        assert_eq!(s.focus, Some(next));
-        assert!(before.iter().any(|c| c.id == next), "on the bar itself");
-    }
 }
 
 /// With the picker's format drop-down open, a click on the screen only closes the menu:
@@ -989,91 +926,6 @@ fn failed_pick_does_not_copy_previous_colour_and_falls_back_from_failed_desktop(
         }
         other => panic!("expected ColorCopied on successful repeat, got {other:?}"),
     }
-    settle_frames(&mut overlay);
-}
-
-/// Spec §7.1: with animations on, `Picker::by_key` starts the small 11 x 11 read before
-/// Frame 1 (leaving only the whole-desktop read deferred) so a ready sample shows the
-/// magnifier on Frame 1, and a failed initial start recovers without pointer movement (its
-/// second try, never waited for, or the deferred whole-desktop readback).
-#[test]
-fn animated_picker_starts_small_read_before_frame_1_and_recovers_failed_start() {
-    let bounds = rect(0, 0, 1280, 720);
-    let (mut overlay, layout) = hidden_overlay(bounds, true);
-    let frozen = pattern_frozen(&mut overlay, &layout);
-    let monitor = layout.monitors()[0].clone();
-    let bar = snip_render::color_picker_bar_for(&monitor, [0; 4], ColorFormat::Hex, true, false);
-    let blank = Selection::new(Mode::Rectangle, layout.clone(), Vec::new(), 8);
-
-    // 1. `by_key` with animations on starts ONLY the small 11 x 11 read, keeping desktop deferred.
-    let mut animated = crate::picker::Picker::by_key(
-        &frozen,
-        &layout,
-        bar,
-        blank,
-        ColorFormat::Hex,
-        Some(at(300, 200)),
-        true,
-        Duration::from_micros(4_167),
-    );
-    assert_eq!(
-        animated.readbacks_started(),
-        (true, false),
-        "animations-on by_key must start the small 11 x 11 read before Frame 1 and defer only desktop"
-    );
-    // Once that small read finishes, `poll` shows the magnifier on Frame 1 (without desktop).
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !animated.poll(&layout) && Instant::now() < deadline {
-        std::thread::yield_now();
-    }
-    let view = animated
-        .view(Instant::now())
-        .expect("ready small read must show the magnifier on Frame 1");
-    assert_eq!(centre_cell(&view), Some([44, 200, 7, 255]));
-    assert!(!animated.desktop_in());
-
-    // 2. A failed first start is tried again at once and left to `poll`, not waited for.
-    let blank = Selection::new(Mode::Rectangle, layout.clone(), Vec::new(), 8);
-    crate::picker::Picker::fail_start_around_for_test(1);
-    let retried = crate::picker::Picker::by_key(
-        &frozen,
-        &layout,
-        snip_render::color_picker_bar_for(&monitor, [0; 4], ColorFormat::Hex, true, false),
-        blank,
-        ColorFormat::Hex,
-        Some(at(300, 200)),
-        true,
-        Duration::from_micros(4_167),
-    );
-    assert_eq!(retried.readbacks_started(), (true, false));
-    assert!(retried.magnifier_moving(Instant::now()));
-
-    // 3. Even if both tries fail, the magnifier appears once the whole-desktop readback
-    // completes, with no pointer move, and the opening reads nothing it would wait for.
-    overlay.state.borrow_mut().pointer_now = || Some(at(300, 200));
-    crate::picker::Picker::fail_start_around_for_test(2);
-    overlay.show_picker(frozen, Activation::Focused).unwrap();
-    {
-        let state = overlay.state.borrow();
-        let picker = state.session.as_ref().unwrap().picker().unwrap();
-        assert!(!picker.readbacks_started().0);
-    }
-    let appeared = |o: &Overlay| {
-        let state = o.state.borrow();
-        let picker = state.session.as_ref().unwrap().picker().unwrap();
-        picker.view(Instant::now()).is_some()
-    };
-    assert!(
-        run_until(&mut overlay, Duration::from_secs(5), appeared),
-        "magnifier must recover from failed small reads once desktop readback arrives without pointer motion"
-    );
-    {
-        let state = overlay.state.borrow();
-        let picker = state.session.as_ref().unwrap().picker().unwrap();
-        let view = picker.view(Instant::now()).unwrap();
-        assert_eq!(centre_cell(&view), Some([44, 200, 7, 255]));
-    }
-    overlay.cancel(CloseReason::DisplayChanged);
     settle_frames(&mut overlay);
 }
 

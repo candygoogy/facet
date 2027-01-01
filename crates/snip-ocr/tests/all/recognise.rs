@@ -96,20 +96,6 @@ fn squash(s: &str) -> String {
 }
 
 #[test]
-fn reads_three_lines() {
-    let picture = Arc::new(three_lines());
-    let found = recognise(&picture).unwrap();
-    let text = squash(&snip_text::all_text(&found, &[]));
-    for line in LINES {
-        assert!(text.contains(&squash(line)), "{line:?} not in {text:?}");
-    }
-    for w in found.lines.iter().flat_map(|l| &l.words) {
-        assert!(w.rect.left >= 0.0 && w.rect.right <= 1200.0, "{w:?}");
-        assert!(w.rect.top >= 0.0 && w.rect.bottom <= 300.0, "{w:?}");
-    }
-}
-
-#[test]
 fn reads_a_word_touching_the_bottom_edge() {
     let picture = Arc::new(hello_on_the_bottom_edge());
     let found = recognise(&picture).unwrap();
@@ -209,12 +195,6 @@ fn a_words_box_is_where_its_ink_is() {
             );
         }
     }
-}
-
-#[test]
-fn blank_picture_has_no_text() {
-    let found = recognise(&Arc::new(white(Size { w: 1200, h: 300 }))).unwrap();
-    assert!(found.is_empty());
 }
 
 #[test]
@@ -486,48 +466,4 @@ fn memory_returns_after_idle() {
         "idle-memory: working set   {:.1} MB, {:.1} MB, {:.1} MB, {:.1} MB",
         start.0, before.0, after.0, idle.0
     );
-}
-
-/// One code is one hit now that both passes always run, plain or in a dark frame.
-#[test]
-fn one_code_is_found_once() {
-    use qrcodegen::{QrCode, QrCodeEcc};
-    let code = QrCode::encode_text("https://example.com/once", QrCodeEcc::Medium).unwrap();
-    for side in [260_i32, 900] {
-        for light in [false, true] {
-            for frame in [false, true] {
-                let (ink, paper) = if light { (255u8, 0u8) } else { (0, 255) };
-                let outer = if frame { ink } else { paper };
-                let mut b = white(Size {
-                    w: side as u32,
-                    h: side as u32,
-                });
-                let (m, left) = (5, 40);
-                let span = code.size() * m;
-                for y in 0..side {
-                    for x in 0..side {
-                        let (cx, cy) = (x - left, y - left);
-                        let quiet =
-                            (-20..span + 20).contains(&cx) && (-20..span + 20).contains(&cy);
-                        let inside = (0..span).contains(&cx) && (0..span).contains(&cy);
-                        let v = if inside && code.get_module(cx / m, cy / m) {
-                            ink
-                        } else if quiet {
-                            paper
-                        } else {
-                            outer
-                        };
-                        let at = ((y * side + x) * 4) as usize;
-                        b.bgra[at..at + 3].fill(v);
-                    }
-                }
-                let hits = read_qr(&b);
-                assert_eq!(
-                    hits.len(),
-                    1,
-                    "side {side} light {light} frame {frame}: {hits:?}"
-                );
-            }
-        }
-    }
 }

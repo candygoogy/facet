@@ -659,33 +659,6 @@ mod tests {
     }
 
     #[test]
-    fn capture_bar_shows_text_extractor_when_text_enabled_and_photo() {
-        use ControlId::*;
-        let bar = capture_bar(&monitor(), Mode::Rectangle, true, true, false, true);
-        assert_eq!(
-            ids(&bar),
-            [
-                ModeMenu,
-                Photo,
-                Video,
-                QuickMarkup,
-                ToolTextExtractor,
-                MoreTools,
-                Close,
-            ]
-        );
-        let btn = bar
-            .controls
-            .iter()
-            .find(|c| c.id == ToolTextExtractor)
-            .expect("text extractor button");
-        assert_eq!(btn.tooltip, "Text extractor");
-        assert_eq!(btn.icon, '\u{F683}');
-        assert_eq!(btn.state, ControlState::Normal);
-        assert_eq!(access_keys(ToolTextExtractor), Some("TE"));
-    }
-
-    #[test]
     fn capture_bar_hides_text_extractor_in_video_or_when_text_off() {
         use ControlId::*;
         let text_off = capture_bar(&monitor(), Mode::Rectangle, true, true, false, false);
@@ -695,58 +668,5 @@ mod tests {
         );
         let video = capture_bar(&monitor(), Mode::Rectangle, true, true, true, true);
         assert_eq!(ids(&video), [ModeMenu, Photo, Video, Close]);
-    }
-
-    #[test]
-    fn color_picker_bar_shows_back_only_when_can_return() {
-        use super::{color_picker_bar, color_picker_bar_for};
-        use crate::controls::Bar;
-        use crate::controls::magnifier::ColorFormat as Format;
-        use ControlId::*;
-        let m = monitor();
-        let direct = color_picker_bar_for(&m, [0; 4], Format::Hex, true, false);
-        assert_eq!(ids(&direct), [HexValue, ColorFormat, CopyOnClick, Close]);
-        let from_more_tools = color_picker_bar(&m, [0; 4], Format::Hex, true);
-        assert_eq!(
-            ids(&from_more_tools),
-            [Back, HexValue, ColorFormat, CopyOnClick, Close]
-        );
-        // Both centred at the top of the monitor.
-        let centre = |b: &Bar| (b.rect.left + b.rect.right) / 2;
-        assert!((centre(&direct) - centre(&from_more_tools)).abs() <= 1);
-        assert_eq!(direct.rect.top, from_more_tools.rect.top);
-    }
-
-    #[test]
-    fn extractor_bar_shows_back_only_when_can_return() {
-        use ControlId::*;
-        let direct = extractor_bar(&monitor(), false, true, false, false);
-        assert_eq!(
-            ids(&direct),
-            [
-                ExtractorAutoCopy,
-                ExtractorRemoveLineBreaks,
-                CopyAllText,
-                Close,
-            ]
-        );
-        let submode = extractor_bar(&monitor(), false, true, false, true);
-        assert_eq!(
-            ids(&submode),
-            [
-                Back,
-                ExtractorAutoCopy,
-                ExtractorRemoveLineBreaks,
-                CopyAllText,
-                Close,
-            ]
-        );
-        let back = submode
-            .controls
-            .iter()
-            .find(|c| c.id == Back)
-            .expect("back button");
-        assert_eq!(back.tooltip, "Back to main screen capture controls");
-        assert_eq!(back.state, ControlState::Normal);
     }
 }

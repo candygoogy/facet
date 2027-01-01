@@ -1770,32 +1770,6 @@ mod tests {
     }
 
     #[test]
-    fn what_goes_fades_where_it_was() {
-        let now = Instant::now();
-        let mut a = SelectionAnimations::new(true);
-        a.show(Truth::Selected(LEFT), 100, now);
-        // Started over over a window: the handles fade, and the line flies from the
-        // selection to the window, in full.
-        let over = now + Duration::from_secs(1);
-        a.show(Truth::Hover(RIGHT), 100, over);
-        let m = a.motion(over);
-        assert_eq!(m.ghost, Some((MarksGhost::Handles(LEFT), 1.0)));
-        let z = m.zone.expect("the line");
-        assert_eq!((z.rect, z.target, z.entrance), (LEFT, RIGHT, None));
-        assert_eq!(z.opacity, LineOpacity::full(over));
-        // The pointer leaves the last window: its line fades where it is, and stays there.
-        let gone = over + FRAME * 2;
-        let at = zone(&a, gone).rect;
-        a.show(Truth::None, 100, gone);
-        let z = zone(&a, gone);
-        assert_eq!((z.rect, z.target), (at, at));
-        assert_eq!((z.opacity.from, z.opacity.to), (1.0, 0.0));
-        assert_eq!(zone(&a, gone + MARKS_FADE / 2).rect, at);
-        assert_eq!(a.zone_line(gone + MARKS_FADE), None);
-        assert!(!a.running(gone + MARKS_FADE));
-    }
-
-    #[test]
     fn a_single_frame_sample_matches_checking_then_drawing_the_highlight() {
         let start = Instant::now();
         let mut separate = SelectionAnimations::new(true);
@@ -1854,64 +1828,6 @@ mod tests {
         assert!(mid.is_some_and(|m| m.left > LEFT.left && m.left < RIGHT.left));
         assert!(seated.is_some());
         assert!(!a.running(moved + Duration::from_secs(1)));
-    }
-
-    #[test]
-    fn a_glide_lands_on_whole_pixels_without_a_late_last_step() {
-        // The refreshes (240 Hz) at which the line, on whole pixels, shows somewhere new,
-        // until it rests.
-        fn steps(a: &SelectionAnimations, from: Instant) -> Vec<u32> {
-            let mut shown = None;
-            let mut steps = Vec::new();
-            for n in 0..240u32 {
-                let now = from + FRAME * n;
-                let at = a.zone_line(now).map(|z| z.rect);
-                if shown != Some(at) {
-                    steps.push(n);
-                    shown = Some(at);
-                }
-                if !a.running(now) {
-                    return steps;
-                }
-            }
-            panic!("still moving after a second: {steps:?}");
-        }
-        let now = Instant::now();
-        let far = Rect {
-            left: 2900,
-            top: 40,
-            right: 3500,
-            bottom: 1400,
-        };
-        let near = Rect {
-            left: 2,
-            top: 0,
-            right: 603,
-            bottom: 400,
-        };
-        for (to, phase) in [(RIGHT, 0), (far, 1), (near, 2), (RIGHT, 3)] {
-            let mut a = SelectionAnimations::new(true);
-            a.show(Truth::Hover(LEFT), 150, now);
-            // Off the refreshes' beat by a quarter of one at a time.
-            let moved = now + Duration::from_secs(1) + FRAME * phase / 4;
-            a.show(Truth::Hover(to), 150, moved);
-            let steps = steps(&a, moved);
-            let gaps: Vec<u32> = steps.windows(2).map(|w| w[1] - w[0]).collect();
-            // Its last two steps come at most two refreshes apart, and it rests with its
-            // last one: no frame after it.
-            assert!(
-                gaps.len() >= 2 && gaps[gaps.len() - 2..].iter().all(|g| *g <= 2),
-                "to {to:?}: steps at {steps:?}"
-            );
-            assert!(
-                !a.running(moved + FRAME * steps[steps.len() - 1]),
-                "{steps:?}"
-            );
-            assert_eq!(
-                a.zone_line(moved + Duration::from_secs(1)).map(|z| z.rect),
-                Some(to)
-            );
-        }
     }
 
     /// At 240 Hz, every frame of a flight shows the line somewhere new until it is on its

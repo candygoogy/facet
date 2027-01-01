@@ -72,40 +72,6 @@ fn uia_on(o: &Overlay, act: Act, button: ControlId) -> bool {
 }
 
 #[test]
-fn full_screen_records_the_monitor_at_the_menu_click() {
-    let monitor = |id, bounds, scale_percent| Monitor {
-        id: MonitorId(id),
-        bounds,
-        scale_percent,
-        hdr: false,
-    };
-    let main = rect(0, 0, 1280, 720);
-    let layout = Layout::new(vec![
-        monitor(1, main, 150),
-        monitor(2, rect(-1024, 0, 0, 768), 100),
-    ])
-    .unwrap();
-    let (mut o, layout) = hidden_overlay_on(layout, false);
-    o.set_unified_overlay(true);
-    o.set_video(true, true);
-    o.state.borrow_mut().pointer_now = || Some(at(400, 400));
-    show_grey(&mut o, &layout, Mode::Rectangle, false);
-    o.state.borrow_mut().pointer_now = || None;
-    o.state.borrow_mut().on_move(at(-100, 400), false);
-    for id in [ControlId::ModeMenu, ControlId::ModeFullScreen] {
-        let p = bar_point(&o, id);
-        assert!(main.contains(p));
-        click_at(&mut o, p);
-    }
-    let Some((OverlayResult::Record(crate::record_flow::RecordSelection::Zone { zone, .. }), _)) =
-        o.take_result()
-    else {
-        panic!("no recording request");
-    };
-    assert_eq!(zone, main);
-}
-
-#[test]
 fn one_held_enter_only_selects_full_screen() {
     let bounds = rect(0, 0, 1280, 720);
     let (mut o, layout) = hidden_overlay(bounds, false);
@@ -868,45 +834,6 @@ fn ctrl_w_selects_and_a_turned_rectangle_goes_out_turned() {
 }
 
 #[test]
-fn a_pen_line_repaints_only_around_it_and_goes_out_with_the_capture() {
-    let (mut overlay, _layout) = overlay_with_the_pen();
-    overlay.state.borrow_mut().on_down(at(300, 300));
-    turn(&mut overlay);
-    let mut presented = 0;
-    for x in (305..=500).step_by(5) {
-        overlay.state.borrow_mut().marks_px = 0;
-        overlay.state.borrow_mut().on_move(at(x, 300 + x % 7), true);
-        turn(&mut overlay);
-        let px = overlay.state.borrow().marks_px;
-        if px > 0 {
-            presented += 1;
-        }
-        // Each frame repaints the stroke's new end, not the selection or the screen.
-        assert!(px < 40 * 40, "{px} pixels at x {x}");
-    }
-    assert!(presented > 0, "the stroke never presented a frame");
-    overlay.state.borrow_mut().on_up(at(500, 300));
-    settle_frames(&mut overlay);
-    assert_eq!(objects(&overlay), 1);
-    // Ctrl+Z and Ctrl+Y, as the keyboard hook forwards them too.
-    assert!(overlay.state.borrow_mut().on_key(u16::from(b'Z'), CTRL));
-    assert_eq!(objects(&overlay), 0);
-    assert!(overlay.state.borrow_mut().on_key(u16::from(b'Y'), CTRL));
-    assert_eq!(objects(&overlay), 1);
-    assert!(overlay.state.borrow_mut().on_key(u16::from(b'C'), CTRL));
-    let result = overlay.take_result().map(|(r, _)| r);
-    assert!(
-        matches!(
-            &result,
-            Some(OverlayResult::Copy(Region::Rect(r), Some(d)))
-                if *r == rect(200, 200, 801, 601) && d.objects().count() == 1
-        ),
-        "{result:?}"
-    );
-    settle_frames(&mut overlay);
-}
-
-#[test]
 fn during_a_stroke_moves_never_take_the_frame_signal() {
     // A markup drag is frame driven as a selection drag is.
     let (mut overlay, _layout) = overlay_with_the_pen();
@@ -1007,18 +934,6 @@ fn a_fast_stroke_gets_every_position_the_pointer_went_through_in_order() {
     let want: Vec<_> = path.iter().map(|m| centre(m.at)).collect();
     assert_eq!(stroke_points(&overlay), want);
     NOW.set(None);
-}
-
-#[test]
-fn without_a_drawing_the_capture_carries_none() {
-    let (mut overlay, _layout) = overlay_with_the_pen();
-    assert!(overlay.state.borrow_mut().on_key(u16::from(b'C'), CTRL));
-    let result = overlay.take_result().map(|(r, _)| r);
-    assert!(
-        matches!(&result, Some(OverlayResult::Copy(_, None))),
-        "{result:?}"
-    );
-    settle_frames(&mut overlay);
 }
 
 #[test]

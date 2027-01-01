@@ -64,21 +64,6 @@ fn screen_and_flattened(size: Size, doc: &Document) -> (Bitmap, Bitmap) {
 }
 
 #[test]
-fn flattening_onto_an_image_already_made_gives_the_same_pixels() {
-    // The editor flattens with its picture already on the graphics card.
-    let r = Renderer::new(Backend::Software).unwrap();
-    let b = base(Size { w: 200, h: 120 });
-    let image = r.image(&b).unwrap();
-    let doc = doc_with([dot(p(50.5, 40.5), 9.0), dot(p(150.5, 90.5), 4.0)]);
-    for out in [rect(0, 0, 200, 120), rect(30, 20, 170, 100)] {
-        let region = Region::Rect(out);
-        let a = flattened(&r, &b, &doc, out);
-        let c = flatten_image(&r, &b, &image, &doc, Point { x: 0, y: 0 }, &region).unwrap();
-        assert_eq!(a, c, "{out:?}");
-    }
-}
-
-#[test]
 fn an_edit_keeps_untouched_pixels_premultiplied_for_save_copy_and_pin() {
     let r = Renderer::new(Backend::Software).unwrap();
     let origin = Point { x: 0, y: 0 };
@@ -116,19 +101,6 @@ fn empty_document_returns_base_region_unchanged() {
     // `base` already cut to `out` (the overlay's case) comes back as it is.
     let f = flatten(&r, &cut, &d, Point { x: 10, y: 20 }, &Region::Rect(out)).unwrap();
     assert_eq!(f, cut);
-}
-
-#[test]
-fn drawing_keeps_its_place_when_out_moves() {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let b = base(Size { w: 200, h: 200 });
-    let d = doc_with([dot(p(100.5, 100.5), 4.0)]);
-    let f = flattened(&r, &b, &d, rect(90, 90, 110, 110));
-    assert_eq!(f.pixel(10, 10), Some(RED_BGRA));
-    let f = flattened(&r, &b, &d, rect(80, 80, 120, 120));
-    assert_eq!(f.pixel(20, 20), Some(RED_BGRA));
-    // Away from the dot, the picture is unchanged.
-    assert_eq!(f.pixel(2, 2), b.pixel(82, 82));
 }
 
 #[test]

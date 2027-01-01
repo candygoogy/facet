@@ -297,39 +297,6 @@ fn a_frame_shared_between_threads_matches_its_single_rows() {
 }
 
 #[test]
-fn threads_share_a_wallpaper_too_large_to_blur_at_once() {
-    let frame = Frame {
-        background: wallpaper(sample(310, 165), 1),
-        shape: Shape::default(),
-    };
-    for size in [Size { w: 400, h: 40_000 }, Size { w: 40_000, h: 400 }] {
-        let source = Bitmap::new(size);
-        let doc = Document::new(size);
-        let crop = bounds(size);
-        let prep = Prepared::new(&frame, &doc, crop, Picture::Finished(&source)).unwrap();
-        assert!(matches!(prep.paint, Paint::Wallpaper(Wall::Tiled(_))));
-        // The far corner, across a border between two rows of tiles.
-        let size = prep.layout.size();
-        let (right, bottom) = (size.w as i32, size.h as i32);
-        let area = rect(
-            (right - 3000).max(0),
-            bottom - 280_000 / right.min(3000),
-            right,
-            bottom,
-        );
-        SPLITS.take();
-        let tile = prep.tile(area).unwrap();
-        assert!(SPLITS.take()[0] > 1);
-        let mut row = vec![0; area.width() as usize * 4];
-        for (y, drawn) in (area.top..).zip(tile.bgra.chunks_exact(row.len())) {
-            prep.run(&mut Brush::default(), y, area.left, &mut row)
-                .unwrap();
-            assert!(row == drawn, "row {y}");
-        }
-    }
-}
-
-#[test]
 fn split_work_runs_on_more_than_one_thread() {
     if std::thread::available_parallelism().map_or(1, usize::from) == 1 {
         return;

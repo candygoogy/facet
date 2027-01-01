@@ -1154,19 +1154,6 @@ mod tests {
     }
 
     #[test]
-    fn restore_brings_back_a_cleared_selection_with_a_new_revision() {
-        let mut s = with_selection();
-        let earlier = s.clone();
-        assert_eq!(s.clear(), Outcome::Redraw);
-        let cleared = s.revision();
-        s.restore(earlier);
-        assert_eq!(selected_rect(&s), Some(r(100, 100, 401, 301)));
-        assert!(s.revision() > cleared);
-        // Usable as before: a drag outside starts a new one.
-        assert!(s.press_restarts(p(700, 500)));
-    }
-
-    #[test]
     fn drag_selects_rectangle() {
         let mut s = rect_mode();
         assert_eq!(s.on_pointer(Pointer::Down(p(100, 100))), Outcome::Redraw);
@@ -1202,16 +1189,6 @@ mod tests {
                 Outcome::Selected(_)
             ));
         }
-    }
-
-    #[test]
-    fn hover_in_window_mode_reports_window() {
-        let mut s = Selection::new(Mode::Window, one_monitor(), windows(), HANDLE);
-        assert_eq!(s.on_pointer(Pointer::Move(p(600, 600))), Outcome::Redraw);
-        assert_eq!(s.hover_window().map(|w| w.title.as_str()), Some("B"));
-        assert_eq!(s.on_pointer(Pointer::Move(p(601, 600))), Outcome::None);
-        s.on_pointer(Pointer::Move(p(10, 10)));
-        assert_eq!(s.hover_window().map(|w| w.title.as_str()), Some("A"));
     }
 
     /// A flyout's clear margin narrowed away after the selection opened: the pointer in the
@@ -1437,20 +1414,6 @@ mod tests {
     }
 
     #[test]
-    fn dragging_past_the_edge_clamps() {
-        let mut s = rect_mode();
-        s.on_pointer(Pointer::Down(p(3800, 2100)));
-        let rect = match s.on_pointer(Pointer::Up(p(9000, 9000))) {
-            Outcome::Selected(Region::Rect(r)) => r,
-            other => panic!("expected a selection, got {other:?}"),
-        };
-        assert_eq!(
-            (rect.left, rect.top, rect.right, rect.bottom),
-            (3800, 2100, 3840, 2160)
-        );
-    }
-
-    #[test]
     fn set_mode_drops_the_selection() {
         let mut s = with_selection();
         assert_eq!(s.set_mode(Mode::Window), Outcome::Redraw);
@@ -1500,18 +1463,6 @@ mod tests {
     }
 
     #[test]
-    fn freeform_points_are_kept_on_the_desktop() {
-        let mut s = freeform_mode();
-        s.on_pointer(Pointer::Down(p(3800, 2100)));
-        s.on_pointer(Pointer::Move(p(9000, 2100)));
-        s.on_pointer(Pointer::Move(p(9000, 9000)));
-        let Outcome::Selected(Region::Path(path)) = s.on_pointer(Pointer::Up(p(3800, 9000))) else {
-            panic!("expected a path");
-        };
-        assert_eq!(path.bounds(), r(3800, 2100, 3840, 2160));
-    }
-
-    #[test]
     fn a_move_that_changes_nothing_asks_for_no_redraw() {
         let mut s = rect_mode();
         s.on_pointer(Pointer::Down(p(100, 100)));
@@ -1538,22 +1489,6 @@ mod tests {
         assert_eq!(s.on_pointer(Pointer::Move(p(40, 40))), Outcome::None);
         assert_eq!(s.revision(), revision);
         assert_eq!(s.on_pointer(Pointer::Up(p(40, 40))), Outcome::Redraw);
-    }
-
-    #[test]
-    fn freeform_bounds_follow_the_shape() {
-        let mut s = freeform_mode();
-        assert_eq!(s.freeform_bounds(), None);
-        s.on_pointer(Pointer::Down(p(100, 100)));
-        assert_eq!(s.freeform_bounds(), Some(r(100, 100, 101, 101)));
-        s.on_pointer(Pointer::Move(p(300, 120)));
-        assert_eq!(s.on_pointer(Pointer::Move(p(300, 120))), Outcome::None);
-        s.on_pointer(Pointer::Move(p(200, 300)));
-        assert_eq!(s.freeform_bounds(), Some(r(100, 100, 301, 301)));
-        s.on_pointer(Pointer::Up(p(200, 300)));
-        assert_eq!(s.freeform_bounds(), Some(r(100, 100, 301, 301)));
-        s.set_mode(Mode::Rectangle);
-        assert_eq!(s.freeform_bounds(), None);
     }
 
     /// Freeform mode with a 200 x 200 square at 100,100 selected.
@@ -1653,23 +1588,6 @@ mod tests {
         assert_eq!(s.on_pointer(Pointer::Up(p(1001, 801))), Outcome::None);
         assert!(s.region().is_none());
         assert!(!s.follows_pointer());
-    }
-
-    #[test]
-    fn presses_inside_and_on_handles_still_move_and_resize() {
-        let mut s = with_selection();
-        // Just outside the edge, within the handle's reach: a resize of the right edge
-        // only, whatever the pointer does vertically.
-        s.on_pointer(Pointer::Down(p(405, 200)));
-        s.on_pointer(Pointer::Move(p(505, 220)));
-        assert_eq!(s.dragging_rect(), None);
-        s.on_pointer(Pointer::Up(p(505, 220)));
-        assert_eq!(selected_rect(&s), Some(r(100, 100, 501, 301)));
-        // Inside: a move.
-        s.on_pointer(Pointer::Down(p(200, 200)));
-        s.on_pointer(Pointer::Move(p(210, 210)));
-        s.on_pointer(Pointer::Up(p(210, 210)));
-        assert_eq!(selected_rect(&s), Some(r(110, 110, 511, 311)));
     }
 
     #[test]

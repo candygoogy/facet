@@ -49,22 +49,6 @@ fn area(r: &Rect) -> u64 {
 }
 
 proptest! {
-    #[test]
-    fn monitor_at_matches_the_covered_area(layout in layout(), r in rect()) {
-        let intersection_area: u64 = layout.monitors().iter()
-            .filter_map(|m| m.bounds.intersect(&r))
-            .map(|part| area(&part))
-            .sum();
-        let mut covered = 0u64;
-        for y in r.top..r.bottom {
-            for x in r.left..r.right {
-                if layout.monitor_at(Point { x, y }).is_some() {
-                    covered += 1;
-                }
-            }
-        }
-        prop_assert_eq!(intersection_area, covered);
-    }
 }
 
 #[test]

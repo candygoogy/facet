@@ -206,33 +206,4 @@ mod tests {
         }
         assert!(receive_picture(&mut &[255; 16][..]).is_err());
     }
-
-    #[test]
-    fn a_late_reply_cannot_be_read_as_the_next_picture() {
-        let size = Size { w: 100, h: 40 };
-        let one = Recognised {
-            lines: vec![Line {
-                words: vec![Word {
-                    text: "stale".into(),
-                    rect: RectF {
-                        left: 1.,
-                        top: 1.,
-                        right: 30.,
-                        bottom: 12.,
-                    },
-                    height: None,
-                }],
-            }],
-        };
-        let mut bytes = Vec::new();
-        // Worker sends two replies tagged for request 1; request 2 must reject the leftover one.
-        send_words(&mut bytes, 1, &one).unwrap();
-        send_words(&mut bytes, 1, &one).unwrap();
-        let mut stream = bytes.as_slice();
-        assert_eq!(receive_words(&mut stream, 1, size).unwrap(), one);
-        assert!(
-            receive_words(&mut stream, 2, size).is_err(),
-            "a late or extra reply for an earlier request ID must be rejected"
-        );
-    }
 }

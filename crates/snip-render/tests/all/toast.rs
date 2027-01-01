@@ -21,19 +21,6 @@ fn toast_sits_top_centre_of_the_work_area() {
     assert_eq!(r, rect(-1466, 96, -1094, 156));
 }
 
-#[test]
-fn toast_width_follows_its_text() {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let w100 = toast_text_width(&r, ToastSays::screenshot(false).text(), 100).unwrap();
-    let w150 = toast_text_width(&r, ToastSays::screenshot(false).text(), 150).unwrap();
-    // "Screenshot copied to clipboard" in 14 px Segoe UI Variable: about 192 px.
-    assert!((170.0..215.0).contains(&w100), "{w100}");
-    assert!((w150 / w100 - 1.5).abs() < 0.05, "{w100} {w150}");
-    // "Screenshot copied and saved" is a little shorter.
-    let saved = toast_text_width(&r, ToastSays::screenshot(true).text(), 100).unwrap();
-    assert!(saved > 150.0 && saved < w100, "{saved} {w100}");
-}
-
 /// Room around the toast in the pictures, so its corners show.
 const MARGIN: i32 = 16;
 

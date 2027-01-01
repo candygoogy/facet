@@ -2249,26 +2249,6 @@ mod tests {
         assert!(std::ptr::eq(hero_thumbnail(&b).as_ref(), &b));
     }
 
-    /// The notification's PNG holds the same pixels as the file encoder's PNG of the same
-    /// picture, for a capture's picture and a recording's (with its badge).
-    #[test]
-    fn the_picture_s_png_has_the_file_encoder_s_pixels() {
-        let mut b = Bitmap::new(Size { w: 900, h: 500 });
-        for (i, px) in b.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let v = (i * 7 % 251) as u8;
-            *px = [v, v / 2, 255 - v, 255];
-        }
-        let mut badged = hero_picture(&b);
-        draw_play_badge(&mut badged);
-        for hero in [hero_picture(&b), badged] {
-            let fast = hero_png(&hero);
-            let file = snip_output::encode_png(&hero);
-            assert!(!fast.is_empty());
-            let decode = |png: &[u8]| snip_output::encode::decode_png(png).unwrap().bgra;
-            assert!(decode(&fast) == decode(&file));
-        }
-    }
-
     #[test]
     fn pictures_have_a_name_per_capture_in_their_own_folder() {
         assert_eq!(

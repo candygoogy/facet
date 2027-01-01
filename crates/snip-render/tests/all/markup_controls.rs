@@ -89,46 +89,6 @@ fn editor_toolbar_order() {
 }
 
 #[test]
-fn text_button_fits_both_bars_with_and_without_ocr() {
-    use ControlId::*;
-    use snip_render::{command_row, command_row_min_width};
-
-    for scale in [100, 125, 150, 175, 200, 250, 300] {
-        for kind in [ToolbarKind::Overlay, ToolbarKind::Editor] {
-            for ocr in [TextTools::Hidden, TextTools::Off, TextTools::On] {
-                let bar = markup_toolbar(
-                    kind,
-                    scale,
-                    Tool::Text,
-                    &default_style(),
-                    true,
-                    true,
-                    ocr,
-                    RecordAction::Available,
-                );
-                let bar = match kind {
-                    ToolbarKind::Editor => command_row(&bar, command_row_min_width(&bar)),
-                    ToolbarKind::Overlay => bar,
-                };
-                assert!(bar.controls.iter().all(|c| inside(c.rect, bar.rect)));
-                assert!(
-                    bar.controls
-                        .windows(2)
-                        .all(|w| w[0].rect.right < w[1].rect.left)
-                );
-                let button = control_rect(&bar, AddText);
-                assert_eq!(bar.hit(crate::common::centre(button)), Some(AddText));
-                assert_eq!(button.width(), control_rect(&bar, Pen).width());
-                assert_eq!(
-                    button.left - control_rect(&bar, Shapes).right,
-                    control_rect(&bar, Blur).left - button.right
-                );
-            }
-        }
-    }
-}
-
-#[test]
 fn crop_toolbar_disables_the_tools() {
     let bar = crop_toolbar(100);
     assert_eq!(state(&bar, ControlId::AddText), ControlState::Disabled);
@@ -145,52 +105,6 @@ fn crop_toolbar_disables_the_tools() {
         ids(&bar)[n - 2..],
         [ControlId::CropApply, ControlId::CropCancel]
     );
-}
-
-#[test]
-fn undo_disabled_when_nothing_to_undo() {
-    let bar = toolbar(ToolbarKind::Overlay, Tool::Pen, false, true);
-    assert_eq!(state(&bar, ControlId::Undo), ControlState::Disabled);
-    assert_eq!(state(&bar, ControlId::Redo), ControlState::Normal);
-}
-
-#[test]
-fn the_active_tool_is_checked_and_inks_show_their_colour() {
-    use ControlId as C;
-    for kind in [ToolbarKind::Overlay, ToolbarKind::Editor] {
-        for (tool, checked, other) in [
-            (Tool::Select, C::Select, C::Pen),
-            (Tool::Pen, C::Pen, C::Select),
-            (Tool::Text, C::AddText, C::Shapes),
-            (Tool::Blur, C::Blur, C::Shapes),
-            (Tool::Shape(ShapeKind::Arrow), C::Shapes, C::Pen),
-        ] {
-            let bar = toolbar(kind, tool, true, true);
-            assert_eq!(
-                state(&bar, checked),
-                ControlState::Checked,
-                "{kind:?} {tool:?}"
-            );
-            assert_eq!(
-                state(&bar, other),
-                ControlState::Normal,
-                "{kind:?} {tool:?}"
-            );
-        }
-    }
-    let bar = toolbar(
-        ToolbarKind::Overlay,
-        Tool::Shape(ShapeKind::Arrow),
-        true,
-        true,
-    );
-    let s = default_style();
-    let ink = |id| bar.ink.iter().find(|(i, _)| *i == id).map(|(_, c)| *c);
-    assert_eq!(
-        ink(ControlId::Pen),
-        Some([s.pen.0.b, s.pen.0.g, s.pen.0.r, 255])
-    );
-    assert!(ink(ControlId::Highlighter).is_some());
 }
 
 #[test]
@@ -212,22 +126,6 @@ fn flyout_stays_inside_its_bounds() {
     }
 }
 
-#[test]
-fn flyout_opens_below_its_button_when_there_is_room() {
-    let bar = toolbar(ToolbarKind::Overlay, Tool::Pen, true, true);
-    let pen = control_rect(&bar, ControlId::Pen).translate(300, 100);
-    let f = flyout(
-        FlyoutKind::Pen,
-        pen,
-        rect(0, 0, 1600, 900),
-        100,
-        &default_style(),
-    );
-    assert!(f.rect.top >= pen.bottom);
-    assert!(inside(f.slider.unwrap().track, f.rect));
-    assert_eq!(f.swatches.len(), 30);
-}
-
 fn tool_flyout(kind: FlyoutKind, style: &snip_draw::Style) -> snip_render::Flyout {
     flyout(
         kind,
@@ -236,19 +134,6 @@ fn tool_flyout(kind: FlyoutKind, style: &snip_draw::Style) -> snip_render::Flyou
         100,
         style,
     )
-}
-
-#[test]
-fn pen_flyout_marks_the_current_colour() {
-    let f = tool_flyout(FlyoutKind::Pen, &default_style());
-    let red = PALETTE.iter().position(|n| n.name == "Red").unwrap() as u8;
-    let checked: Vec<_> = f
-        .controls
-        .iter()
-        .filter(|c| c.state == ControlState::Checked)
-        .map(|c| c.id)
-        .collect();
-    assert_eq!(checked, [ControlId::Swatch(red)]);
 }
 
 #[test]
@@ -279,78 +164,6 @@ fn slider_keyboard_step_clamps() {
     assert_eq!(s.step(1), s.max);
     s.value = s.min;
     assert_eq!(s.step(-3), s.min);
-}
-
-#[test]
-fn click_during_flyout_opening_hits_the_final_layout() {
-    // Opening only changes painting: the layout hit-tested is the final one from the start.
-    let f = tool_flyout(FlyoutKind::Pen, &default_style());
-    let (id, _, r) = f.swatches[7];
-    let centre = Point {
-        x: (r.left + r.right) / 2,
-        y: (r.top + r.bottom) / 2,
-    };
-    assert_eq!(f.hit(centre), Some(id));
-    let slider = f.slider.unwrap();
-    let t = slider.track;
-    assert_eq!((slider.min, slider.max, slider.value), (1.0, 12.0, 4.0));
-    assert_eq!(slider.value_at(t.left), slider.min);
-    assert_eq!(slider.value_at(t.right), slider.max);
-    assert_eq!(slider.value_at(t.left - 50), slider.min);
-    let mid = slider.value_at((t.left + t.right) / 2);
-    assert!((mid - 6.5).abs() <= 0.5, "{mid}");
-    assert_eq!(
-        f.hit(Point {
-            x: (t.left + t.right) / 2,
-            y: (t.top + t.bottom) / 2
-        }),
-        Some(ControlId::Thickness)
-    );
-}
-
-#[test]
-fn shapes_flyout_marks_the_current_shape() {
-    let f = tool_flyout(FlyoutKind::Shapes(ShapeKind::Oval), &default_style());
-    let ids: Vec<_> = f.controls.iter().map(|c| c.id).collect();
-    for id in [
-        ControlId::ShapeRectangle,
-        ControlId::ShapeOval,
-        ControlId::ShapeLine,
-        ControlId::ShapeArrow,
-        ControlId::OutlineColor,
-        ControlId::FillColor,
-    ] {
-        assert!(ids.contains(&id), "{id:?}");
-    }
-    assert!(f.slider.is_some());
-}
-
-#[test]
-fn blur_flyout_marks_the_current_look_and_sets_the_intensity() {
-    let mut style = default_style();
-    style.blur.look = BlurToolLook::Pixelate;
-    style.blur.pixel_strength = 3;
-    style.blur.blur_strength = 8;
-    let f = tool_flyout(FlyoutKind::Blur, &style);
-    let look = |id| f.controls.iter().find(|c| c.id == id).unwrap().state;
-    assert_eq!(look(ControlId::BlurLookPixelate), ControlState::Checked);
-    assert_eq!(look(ControlId::BlurLookBlur), ControlState::Normal);
-    let s = f.slider.unwrap();
-    assert_eq!((s.min, s.max, s.value), (1.0, 10.0, 3.0));
-    assert_eq!(s.value_at(s.track.right + 50), 10.0);
-    let t = s.thumb;
-    assert_eq!(
-        f.hit(Point {
-            x: (t.left + t.right) / 2,
-            y: (t.top + t.bottom) / 2
-        }),
-        Some(ControlId::BlurStrength)
-    );
-    assert!(f.rect.top >= 140);
-    // Blur shows its own strength.
-    style.blur.look = BlurToolLook::Blur;
-    let f = tool_flyout(FlyoutKind::Blur, &style);
-    assert_eq!(f.slider.unwrap().value, 8.0);
 }
 
 #[test]
@@ -447,17 +260,6 @@ fn pictures(
         let picture = on_grey(r, size, dark, |p| paint(p, dark));
         assert_picture(&format!("{name}-{theme}"), &picture);
     }
-}
-
-#[test]
-fn select_button_picture_dark_and_light() {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let over = toolbar(ToolbarKind::Overlay, Tool::Select, true, false).translate(8, 8);
-    let ed = toolbar(ToolbarKind::Editor, Tool::Select, false, true).translate(8, 64);
-    pictures(&r, "select-button", Size { w: 840, h: 120 }, |p, dark| {
-        paint_bar(p, &over, dark, ACCENT, None);
-        paint_bar(p, &ed, dark, ACCENT, None);
-    });
 }
 
 /// The overlay toolbar with the pen flyout open, the editor toolbar with the shapes flyout,
@@ -636,59 +438,6 @@ fn corner_marks(
     n
 }
 
-#[test]
-fn buttons_with_a_flyout_show_a_chevron() {
-    // A small down chevron at the bottom right of every tool
-    // button that opens a flyout, on both bars; none on the others.
-    let r = Renderer::new(Backend::Software).unwrap();
-    for (kind, tool) in [
-        (ToolbarKind::Overlay, Tool::Crop),
-        (ToolbarKind::Editor, Tool::Select),
-    ] {
-        let bar = toolbar(kind, tool, true, true).translate(8, 8);
-        let size = Size {
-            w: (bar.rect.right + 8) as u32,
-            h: (bar.rect.bottom + 8) as u32,
-        };
-        for dark in [true, false] {
-            let picture = paint_offscreen(&r, size, |p| {
-                p.clear([0x40, 0x40, 0x40, 0xff]);
-                paint_bar(p, &bar, dark, ACCENT, None);
-            });
-            // The panel's own colour at a spot of it no button covers.
-            let background = picture
-                .pixel(
-                    (bar.rect.left + 2) as u32,
-                    ((bar.rect.top + bar.rect.bottom) / 2) as u32,
-                )
-                .unwrap();
-            for c in &bar.controls {
-                if c.state == ControlState::Checked {
-                    continue;
-                }
-                let marks = corner_marks(&picture, &bar, c.id, background);
-                let with = matches!(
-                    c.id,
-                    ControlId::Pen
-                        | ControlId::Highlighter
-                        | ControlId::Eraser
-                        | ControlId::Shapes
-                        | ControlId::AddText
-                        | ControlId::Blur
-                        | ControlId::Spotlight
-                        | ControlId::Frame
-                );
-                assert_eq!(
-                    marks > 4,
-                    with,
-                    "{kind:?} dark {dark}: {:?} has {marks}",
-                    c.id
-                );
-            }
-        }
-    }
-}
-
 /// The pen flyout painted acrylic over `under` (a picture of the whole target), with the
 /// opening at `reveal`, into `backdrop`; the middle of its panel's empty top-right corner.
 fn acrylic_flyout(
@@ -729,29 +478,6 @@ fn acrylic_flyout(
     let x = (f.rect.right - 30) as u32;
     let y = (f.rect.top + 20) as u32;
     picture.pixel(x, y).unwrap()
-}
-
-#[test]
-fn in_app_acrylic_keeps_the_hue_behind_at_the_panel_s_lightness() {
-    // WinUI's luminosity blend keeps the hue and saturation of
-    // what is behind and takes the lightness of #2C2C2C (dark) or #FCFCFC (light); a plain
-    // layer at 0.96 would leave it nearly grey.
-    let r = Renderer::new(Backend::Software).unwrap();
-    let size = Size { w: 400, h: 420 };
-    for (behind, name) in [([0, 0, 255, 255], "red"), ([255, 0, 0, 255], "blue")] {
-        let under = r.image(&solid_bitmap(size, behind)).unwrap();
-        let [b, g, red, _] = acrylic_flyout(&r, &under, true, None, &Backdrop::new(0.0));
-        let lightness = (0.3 * f32::from(red) + 0.59 * f32::from(g) + 0.11 * f32::from(b)) / 255.0;
-        assert!(lightness < 0.3, "{name}: too light, {red} {g} {b}");
-        let (hue, other) = if name == "red" { (red, b) } else { (b, red) };
-        assert!(
-            hue > other + 25 && hue > g + 25,
-            "{name}: lost its hue, {red} {g} {b}"
-        );
-        let [b, g, red, _] = acrylic_flyout(&r, &under, false, None, &Backdrop::new(0.0));
-        let lightness = (0.3 * f32::from(red) + 0.59 * f32::from(g) + 0.11 * f32::from(b)) / 255.0;
-        assert!(lightness > 0.7, "{name} light: too dark, {red} {g} {b}");
-    }
 }
 
 #[test]

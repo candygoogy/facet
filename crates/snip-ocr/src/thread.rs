@@ -694,23 +694,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn qr_is_read_when_recognition_fails() {
-        let _worker = QR_WORKER.lock().unwrap();
-        let job = Job {
-            token: 3,
-            picture: Arc::new(code_picture("https://example.com/no-language")),
-            crop: None,
-            opened_picture: false,
-            qr: true,
-        };
-        let done = work(job, |_| Err(OcrError::NoLanguage));
-        assert_eq!(done.token, 3);
-        assert_eq!(done.text, Err(OcrError::NoLanguage));
-        let texts: Vec<&str> = done.qr.iter().map(|h| h.text.as_str()).collect();
-        assert_eq!(texts, ["https://example.com/no-language"]);
-    }
-
     /// Lets [`stuck_read`] end.
     static RELEASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

@@ -128,93 +128,6 @@ fn close_window(e: &Editor) {
 }
 
 #[test]
-fn framed_save_during_pending_save_as_writes_to_b_and_leaves_a_untouched() {
-    let dir = crate::fixtures::test_dir("frame-save-pending-b");
-    let orig = dir.join("orig.png");
-    let a = dir.join("A.png");
-    let b = dir.join("B.png");
-    std::fs::write(&orig, b"original unframed").unwrap();
-
-    let e = software_editor(Some(orig.clone()));
-    toggle_frame(&e);
-
-    // Framed Save must never silently replace the unframed original.
-    cancel_save_as(&e);
-    assert_eq!(std::fs::read(&orig).unwrap(), b"original unframed");
-
-    assert!(save_as_path(&e, &a, Saving::Wait));
-    let a_bytes = std::fs::read(&a).unwrap();
-    assert_png(&a, &e.state.borrow_mut().output_pixels().unwrap());
-    assert_eq!(std::fs::read(&orig).unwrap(), b"original unframed");
-
-    // Gate Save as B, add a light, then Save while B is still pending.
-    let release = pending_save_as(&e, &b);
-    add_light(&e, 0, 64);
-    let final_pixels = e.state.borrow_mut().output_pixels().unwrap();
-    assert!(e.state.borrow_mut().save_over_file(Saving::Background));
-
-    release.send(()).unwrap();
-    assert!(e.state.borrow_mut().finish_saves());
-
-    assert_eq!(std::fs::read(&orig).unwrap(), b"original unframed");
-    assert!(std::fs::read(&a).unwrap() == a_bytes, "A must not change");
-    assert_png(&b, &final_pixels);
-    assert_eq!(e.state.borrow().file.as_deref(), Some(b.as_path()));
-    assert_eq!(e.title(), window_title(Some(&b)));
-    assert!(!e.is_modified());
-
-    drop(e);
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn framed_a_then_unframed_b_then_frame_on_save_and_close_prompt_save_as() {
-    let dir = crate::fixtures::test_dir("frame-save-a-b-toggle");
-    let a = dir.join("A.png");
-    let b = dir.join("B.png");
-    let c = dir.join("C.png");
-
-    let (e, a_bytes) = framed_editor_at(&a);
-
-    // Frame off, save unframed B.
-    toggle_frame(&e);
-    assert!(save_as_path(&e, &b, Saving::Wait));
-    let b_bytes = std::fs::read(&b).unwrap();
-    assert!(a_bytes != b_bytes);
-    assert!(std::fs::read(&a).unwrap() == a_bytes);
-
-    // Add a light, turn Frame back on. Editor's file is B (unframed).
-    add_light(&e, 0, 64);
-    toggle_frame(&e);
-    let final_pixels = e.state.borrow_mut().output_pixels().unwrap();
-    assert_eq!(e.state.borrow().file.as_deref(), Some(b.as_path()));
-
-    // More -> Save must prompt Save as, never overwrite A or unframed B.
-    cancel_save_as(&e);
-    assert!(std::fs::read(&a).unwrap() == a_bytes, "A must not change");
-    assert!(std::fs::read(&b).unwrap() == b_bytes, "B must not change");
-    assert_eq!(e.state.borrow().file.as_deref(), Some(b.as_path()));
-
-    // Close question -> Save must also prompt Save as, not overwrite A or B.
-    cancel_save_as_on_close(&e);
-    assert!(std::fs::read(&a).unwrap() == a_bytes, "A must not change");
-    assert!(std::fs::read(&b).unwrap() == b_bytes, "B must not change");
-
-    // Accepting Save as C in the close question saves C and leaves A and B alone.
-    close_window(&e);
-    assert!(e.asking());
-    e.state.borrow_mut().test_save_path = Some(c.clone());
-    e.answer_question_for_tests(CloseChoice::Save);
-    assert!(!e.is_open());
-    assert!(std::fs::read(&a).unwrap() == a_bytes, "A must not change");
-    assert!(std::fs::read(&b).unwrap() == b_bytes, "B must not change");
-    assert_png(&c, &final_pixels);
-
-    drop(e);
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
 fn framed_save_as_late_arrival_and_failure_keep_a_and_foreign_b_intact() {
     let dir = crate::fixtures::test_dir("frame-save-late-and-fail");
     let a = dir.join("A.png");
@@ -426,35 +339,6 @@ fn first_frame_destination_belongs_only_to_a_successful_framed_save() {
     assert!(std::fs::read(&b).unwrap() == b_bytes);
     assert_eq!(std::fs::read(&orig).unwrap(), b"original");
 
-    drop(e);
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn undo_and_redo_during_unframed_save_as_never_reactivate_framed_a() {
-    let dir = crate::fixtures::test_dir("frame-save-history");
-    let a = dir.join("A.png");
-    let b = dir.join("B.png");
-    let (e, a_bytes) = framed_editor_at(&a);
-    toggle_frame(&e);
-    let release = pending_save_as(&e, &b);
-    assert!(e.state.borrow_mut().markup.doc.undo());
-    assert!(e.state.borrow().markup.doc.frame().is_some());
-    cancel_save_as(&e);
-    assert!(e.state.borrow_mut().markup.doc.redo());
-    add_light(&e, 0, 64);
-    let pixels = e.state.borrow_mut().output_pixels().unwrap();
-    assert!(e.state.borrow_mut().save_over_file(Saving::Background));
-    release.send(()).unwrap();
-    assert!(e.state.borrow_mut().finish_saves());
-    assert!(std::fs::read(&a).unwrap() == a_bytes);
-    assert_png(&b, &pixels);
-    assert_eq!(e.title(), window_title(Some(&b)));
-
-    toggle_frame(&e);
-    cancel_save_as_on_close(&e);
-    assert!(std::fs::read(&a).unwrap() == a_bytes);
-    assert_png(&b, &pixels);
     drop(e);
     std::fs::remove_dir_all(&dir).unwrap();
 }

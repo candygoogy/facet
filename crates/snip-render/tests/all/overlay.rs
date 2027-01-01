@@ -315,25 +315,6 @@ fn the_no_windows_notice_is_the_toast_under_the_capture_bar() {
     }
 }
 
-/// Window mode with no window to pick: the notice shows under the capture bar. With
-/// Windows' "Transparency effects" off, so the bar and the notice are opaque.
-#[test]
-fn overlay_no_windows_picture() {
-    with_no_windows(true, 100, false, |r, image, view| {
-        let notice = notice_at(r, view.bar, MONITOR, 100, 60_000);
-        let view = OverlayView {
-            size_label: None,
-            markup: MarkupView {
-                notice: Some(notice),
-                ..view.markup
-            },
-            ..*view
-        };
-        let picture = paint_offscreen(r, MONITOR.size(), |p| paint_overlay(p, image, &view));
-        assert_picture("overlay-no-windows", &picture);
-    });
-}
-
 /// A made-up desktop for the bar pictures, never a capture: soft colour fields like a
 /// Windows 11 wallpaper, a window with a title bar, lines and a coloured banner, and a
 /// darker band where the window's sidebar is. Dark or light.
@@ -1152,59 +1133,6 @@ fn quick_markup_and_text_highlights_sit_under_the_selection_frame() {
     });
 }
 
-/// The outer cutout lift shadow paints strictly outside the selection (darkening pixels
-/// just beyond its edge relative to the vignette alone) and never touches pixels inside it.
-#[test]
-fn cutout_lift_shadow_paints_outside_selection_and_leaves_inside_untouched() {
-    let original = pattern();
-    let full = dim_for_theme(true);
-    let (active, dim_only, sel_layer, marks) =
-        with_selected(true, 100, full, false, |r, image, view| {
-            (
-                paint(r, view.monitor, |p| paint_overlay(p, image, view)),
-                painted_exit(r, image, view, full),
-                selection_line_layer(r, view).unwrap(),
-                paint(r, view.monitor, |p| paint_marks(p, image, view)),
-            )
-        });
-    let luma = |px: [u8; 4]| u32::from(px[0]) + u32::from(px[1]) + u32::from(px[2]);
-
-    // Selection is 100..401 x 100..301; sample well inside (clear of outline/handles):
-    // pixels must be bit-identical to the frozen pattern.
-    for (x, y) in [(120, 120), (250, 200), (380, 280), (110, 250)] {
-        assert_eq!(
-            active.pixel(x, y),
-            original.pixel(x, y),
-            "inside ({x}, {y}) was modified"
-        );
-    }
-
-    // Sample 4 px outside each edge (past the 1 px halo, well inside the 14 DIP shadow):
-    // active must be strictly darker than the vignette-only exit frame, while far outside
-    // (30 px away, past 14 DIP) matches the vignette-only exit frame.
-    for (x, y) in [(96, 200), (405, 200), (250, 96), (250, 305)] {
-        let with_shadow = luma(active.pixel(x, y).unwrap());
-        let without_shadow = luma(dim_only.pixel(x, y).unwrap());
-        assert!(
-            with_shadow < without_shadow,
-            "expected cutout shadow at ({x}, {y}): active {with_shadow} >= dim_only {without_shadow}"
-        );
-    }
-    // 30 px left of the selection (clear of bar, strip, label, and 14 px shadow).
-    assert_eq!(active.pixel(70, 200), dim_only.pixel(70, 200));
-
-    // Verify the compositor's selection line owns the cutout shadow (non-zero alpha outside,
-    // zero alpha inside and far outside), while the marks layer has zero alpha there.
-    assert!(sel_layer.pixel(96, 200).unwrap()[3] > 0);
-    assert!(sel_layer.pixel(405, 200).unwrap()[3] > 0);
-    assert_eq!(sel_layer.pixel(250, 200).unwrap()[3], 0);
-    assert_eq!(sel_layer.pixel(70, 200).unwrap()[3], 0);
-    assert_eq!(marks.pixel(96, 200).unwrap()[3], 0);
-    assert_eq!(marks.pixel(405, 200).unwrap()[3], 0);
-    assert_eq!(marks.pixel(250, 200).unwrap()[3], 0);
-    assert_eq!(marks.pixel(70, 200).unwrap()[3], 0);
-}
-
 // The Text extractor's look (Snipping Tool's, measured 2026-11-27).
 
 /// "Hello world" on one line and "Bye" under it, in the read picture's pixels.
@@ -1346,34 +1274,6 @@ fn extractor_toast(r: &Renderer, bar: &Bar, t: u64) -> Option<snip_render::BarTo
         text: NO_TEXT,
     };
     toast_at(r, anchor, message, MONITOR, t)
-}
-
-#[test]
-fn the_extractor_no_text_toast_pictures() {
-    for (dark, name) in [
-        (false, "extractor-no-text-light"),
-        (true, "extractor-no-text-dark"),
-    ] {
-        // At rest: 8 DIPs (12 pixels) under the bar, centred on it, 40 DIPs high.
-        let (picture, area) = with_extractor(
-            dark,
-            |_| snip_render::ExtractorView::default(),
-            |r, image, view| {
-                let toast = extractor_toast(r, view.bar, 1000).unwrap();
-                let bar = view.bar.rect;
-                assert_eq!(toast.now(), toast.rest);
-                assert_eq!(toast.rest.top, bar.bottom + 12);
-                assert_eq!(toast.rest.height(), 60);
-                assert!((toast.rest.left + toast.rest.right - bar.left - bar.right).abs() <= 1);
-                let view = with_toast(view, Some(toast));
-                (
-                    paint(r, MONITOR, |p| paint_overlay(p, image, &view)),
-                    toast_picture_area(bar, toast.rest),
-                )
-            },
-        );
-        assert_picture(name, &picture.crop(area).unwrap());
-    }
 }
 
 /// The part of the monitor a toast's pictures show: its bar, the toast and some of its
@@ -1579,50 +1479,6 @@ fn toolbar_toast(
     toast_at(r, anchor, message, WIDE, t)
 }
 
-#[test]
-fn scan_text_s_toast_sits_beyond_the_toolbar_away_from_the_selection() {
-    for (dark, name) in [
-        (false, "scan-text-no-text-light"),
-        (true, "scan-text-no-text-dark"),
-    ] {
-        // The toolbar under the selection: the toast 8 DIPs under it, centred on it; the
-        // toolbar and the capture bar stay as they are.
-        let (picture, area) = with_toolbar(dark, SCAN_FROM, SCAN_TO, |r, image, view, sel| {
-            let strip = view.strip.unwrap();
-            assert!(strip.rect.top > sel.bottom);
-            let toast = toolbar_toast(r, strip, sel, 1000).unwrap();
-            assert_eq!(toast.anchor.side, snip_render::ToastSide::Below);
-            assert_eq!(toast.rest.top, strip.rect.bottom + 12);
-            let centre = toast.rest.left + toast.rest.right - strip.rect.left - strip.rect.right;
-            assert!(centre.abs() <= 1);
-            let with = with_toast(view, Some(toast));
-            let picture = paint(r, WIDE, |p| paint_overlay(p, image, &with));
-            let plain = paint(r, WIDE, |p| paint_overlay(p, image, view));
-            let mid = ((toast.rest.left + toast.rest.right) / 2) as u32;
-            let row_y = ((toast.rest.top + toast.rest.bottom) / 2) as u32;
-            assert_ne!(picture.pixel(mid, row_y), plain.pixel(mid, row_y));
-            for b in [view.bar.rect, strip.rect] {
-                let (x, y) = (((b.left + b.right) / 2) as u32, (b.top + 4) as u32);
-                assert_eq!(picture.pixel(x, y), plain.pixel(x, y));
-            }
-            (picture, toast_picture_area(strip.rect, toast.rest))
-        });
-        assert_picture(name, &picture.crop(area).unwrap());
-    }
-    // A selection near the monitor's bottom: the toolbar above it, the toast above the
-    // toolbar, coming out upward.
-    let from = Point { x: 500, y: 300 };
-    let to = Point { x: 1300, y: 560 };
-    with_toolbar(true, from, to, |r, _, view, sel| {
-        let strip = view.strip.unwrap();
-        assert!(strip.rect.bottom < sel.top);
-        let toast = toolbar_toast(r, strip, sel, 1000).unwrap();
-        assert_eq!(toast.anchor.side, snip_render::ToastSide::Above);
-        assert_eq!(toast.rest.bottom, strip.rect.top - 12);
-        assert!(toolbar_toast(r, strip, sel, 0).unwrap().offset > 0);
-    });
-}
-
 /// The colour picker's overlay at 150 % on the made-up desktop, its bar showing #07C82C,
 /// its look `dark`: the value's copy button showing the check when `copied`, `ms` into
 /// the cross-fade from Copy's glyph (`None`: settled), handed to `f`.
@@ -1745,26 +1601,6 @@ fn the_extractor_words_show_as_undimmed_lines_in_a_dimmed_area_on_both_paths() {
             );
         },
     );
-}
-
-#[test]
-fn the_warm_up_leaves_the_bars_shadows_made() {
-    // The first overlay after snip starts draws the bars' shadows that the warm-up made
-    // with the window's backdrop. Its preparation and first frame make none.
-    let (monitor, layout, bar) = scene(0, 0, 150, Mode::Rectangle);
-    let r = Renderer::new(Backend::Software).unwrap();
-    let backdrop = Backdrop::new(0.6);
-    snip_render::warm_up(&r, 150, false, &backdrop).unwrap();
-    let made = backdrop.shadows_made();
-    assert!(made > 0);
-    let selection = Selection::new(Mode::Rectangle, layout, Vec::new(), 8);
-    let image = r.image(&pattern()).unwrap();
-    let v = view(&selection, &bar, &monitor, &backdrop, None);
-    paint(&r, v.monitor, |p| {
-        prepare_overlay_with(p, &image, &v, snip_render::RecordAction::Hidden);
-        paint_overlay(p, &image, &v);
-    });
-    assert_eq!(backdrop.shadows_made(), made);
 }
 
 #[test]

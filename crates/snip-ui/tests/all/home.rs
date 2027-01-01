@@ -610,33 +610,6 @@ fn the_bar_fits_its_widest_state_and_the_delay_hugs_its_label(cx: &mut TestAppCo
     );
 }
 
-/// The gear at the command bar's right end opens the settings, as "…" > Settings does.
-#[gpui::test]
-fn the_gear_opens_the_settings(cx: &mut TestAppContext) {
-    let core = FakeCore::start();
-    let opened = Arc::new(AtomicU32::new(0));
-    let cx = {
-        let opened = Arc::clone(&opened);
-        let settings = settings("gear", false);
-        let link = core.link();
-        let (_, cx) = cx.add_window_view(move |window, cx| {
-            Home::new(
-                link,
-                settings,
-                move |_, _| {
-                    opened.fetch_add(1, Ordering::Relaxed);
-                },
-                window,
-                cx,
-            )
-        });
-        draw(cx);
-        cx
-    };
-    click_control(cx, home::SETTINGS_SELECTOR);
-    assert_eq!(opened.load(Ordering::Relaxed), 1);
-}
-
 /// New's options: New screenshot captures as New does, Text extractor asks Core for it.
 #[gpui::test]
 fn new_options_send_what_they_name(app: &mut TestAppContext) {

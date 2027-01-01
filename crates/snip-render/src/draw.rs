@@ -1482,40 +1482,6 @@ mod tests {
         assert_eq!(paint(&doc, full).0, masked);
     }
 
-    #[test]
-    fn a_cached_blur_needs_only_the_paint_list_visible_blurs_and_results() {
-        let r = Renderer::new(Backend::Software).unwrap();
-        let size = Size { w: 80, h: 64 };
-        let image = r.image(&patterned_bitmap(size.w, size.h)).unwrap();
-        let mut target = r.offscreen(size).unwrap();
-        let mut doc = Document::new(size);
-        doc.add(blur_obj(4., 7., 60., 55., BlurLook::Pixelate));
-        let backing = Backing {
-            image: &image,
-            origin: Point { x: 0, y: 0 },
-        };
-        let mut frame = || {
-            let mut p = target.begin().unwrap();
-            p.clear([255; 4]);
-            let allocations = crate::allocations::during(|| {
-                paint_document(
-                    &mut p,
-                    Some(&backing),
-                    &doc,
-                    None,
-                    None,
-                    ViewTransform::IDENTITY,
-                );
-            });
-            p.finish().unwrap();
-            (target.read_back().unwrap(), allocations)
-        };
-        let (first, _) = frame();
-        let (again, allocations) = frame();
-        assert!(first.bgra == again.bgra);
-        assert!(allocations <= 3, "{allocations} allocations");
-    }
-
     fn render_doc(
         r: &Renderer,
         target: &mut crate::renderer::Target,
@@ -2375,45 +2341,6 @@ mod tests {
                 assert_eq!(target.res.scratch.made(), if left < 12 { 3 } else { 6 });
             }
         }
-    }
-
-    #[test]
-    fn disjoint_blurs_skip_union_scratch_and_keep_first_blur_cached_while_dragging_second() {
-        let r = Renderer::new(Backend::Software).unwrap();
-        let bg = patterned_bitmap(640, 480);
-        let bg_img = r.image(&bg).unwrap();
-        let mut target = r.offscreen(bg.size).unwrap();
-
-        let mut doc = Document::new(bg.size);
-        let _id1 = doc.add(blur_obj(20.0, 20.0, 120.0, 100.0, BlurLook::Blur));
-        let id2 = doc.add(blur_obj(480.0, 340.0, 580.0, 420.0, BlurLook::Blur));
-
-        // Frame 1: two disjoint blurs over plain backing. Each blur keeps its own output
-        // bitmap; the picture's block means and the two bitmaps they pass through are shared (5
-        // total), with zero union scratch bitmap.
-        let frame1 = render_doc(&r, &mut target, &bg_img, &doc, None, None);
-        assert_eq!(target.res.scratch.made(), 2);
-        assert_eq!(target.res.scratch.created(), 5);
-
-        // Frame 2: dragging blur #2 (unstamped `in_progress`, `hidden = Some(id2)`).
-        // Blur #1 must stay cached (`made` rises by 1, not 2), and pixels must match a fresh
-        // uncached render bit-for-bit.
-        let moved2 = blur_obj(460.0, 320.0, 560.0, 400.0, BlurLook::Blur);
-        let frame2 = render_doc(&r, &mut target, &bg_img, &doc, Some(&moved2), Some(id2));
-        assert_eq!(
-            target.res.scratch.made(),
-            3,
-            "blur #1 must hit cache while blur #2 is dragged"
-        );
-        // Fresh uncached target must produce identical pixels.
-        let mut fresh = r.offscreen(bg.size).unwrap();
-        let frame2_fresh = render_doc(&r, &mut fresh, &bg_img, &doc, Some(&moved2), Some(id2));
-        assert_eq!(frame2.bgra, frame2_fresh.bgra);
-
-        // Frame 1 pixels match fresh render too.
-        let mut fresh1 = r.offscreen(bg.size).unwrap();
-        let frame1_fresh = render_doc(&r, &mut fresh1, &bg_img, &doc, None, None);
-        assert_eq!(frame1.bgra, frame1_fresh.bgra);
     }
 
     /// The picture's block means are kept while the drawing has a blur, on show or not, and

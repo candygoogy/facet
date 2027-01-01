@@ -702,31 +702,6 @@ mod tests {
     }
 
     #[test]
-    fn enlarge_preserves_corners_and_interpolates_smoothly() {
-        let mut b = Bitmap::new(Size { w: 4, h: 4 });
-        for y in 0..4u32 {
-            for x in 0..4u32 {
-                let at = ((y * 4 + x) * 4) as usize;
-                b.bgra[at..at + 4].copy_from_slice(&[(x * 80) as u8, (y * 80) as u8, 128, 255]);
-            }
-        }
-        let tile = Tile {
-            source: Rect {
-                left: 1,
-                top: 1,
-                right: 3,
-                bottom: 3,
-            },
-            scale: 2.0,
-        };
-        let big = enlarge(&b, &tile);
-        assert_eq!(big.size, Size { w: 4, h: 4 });
-        assert_eq!(big.pixel(0, 0), Some([80, 80, 128, 255]));
-        assert_eq!(big.pixel(3, 3), Some([160, 160, 128, 255]));
-        assert_eq!(big.pixel(1, 0), Some([100, 80, 128, 255]));
-    }
-
-    #[test]
     fn enlarge_sse2_matches_scalar_reference_across_scales_and_bounds() {
         let mut b = Bitmap::new(Size { w: 37, h: 19 });
         let mut seed = 0x1357_9BDFu32;

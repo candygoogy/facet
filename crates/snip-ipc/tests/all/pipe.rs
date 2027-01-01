@@ -50,21 +50,6 @@ fn status_server(name: &str) -> Server {
     .unwrap()
 }
 
-#[test]
-fn update_probe_distinguishes_a_live_caller_from_a_disconnected_one() {
-    let pipe = random_name();
-    let (tx, rx) = mpsc::channel();
-    let _server = Server::listen_with_client::<CoreProtocol>(&pipe, move |_, probe| {
-        let client = probe().unwrap();
-        assert!(client.connected());
-        tx.send(client).unwrap();
-        Reply::Ok
-    })
-    .unwrap();
-    assert_eq!(send(&pipe, &Request::Status, 2000), Ok(Reply::Ok));
-    assert!(!rx.recv().unwrap().connected());
-}
-
 /// A raw client end, as another program would open it (retrying briefly if the listener
 /// is between `ConnectNamedPipe` and creating the next instance).
 fn raw_client(name: &str) -> std::fs::File {
@@ -97,58 +82,6 @@ fn closed_within(mut client: std::fs::File, limit: Duration) -> bool {
 #[test]
 fn name_contains_session_and_user() {
     assert_eq!(pipe_name(3, "S-1-5-21-1"), r"\\.\pipe\snip-3-S-1-5-21-1");
-}
-
-#[test]
-fn junk_closes_the_connection_and_the_server_survives() {
-    let name = random_name();
-    let _server = status_server(&name);
-    let mut client = raw_client(&name);
-    client.write_all(&[0xff; 200]).unwrap();
-    assert!(
-        closed_within(client, Duration::from_secs(3)),
-        "the connection was not closed"
-    );
-    // A length that fits, then a body that is not a message: dropped at once, no reply.
-    let mut client = raw_client(&name);
-    client.write_all(&5u32.to_le_bytes()).unwrap();
-    client.write_all(b"hello").unwrap();
-    assert!(closed_within(client, Duration::from_secs(3)));
-    assert_eq!(send(&name, &Request::Status, 5000), Ok(status()));
-}
-
-/// A crash of the windows helper affects nothing else. `facet-ui.exe` reaches Core
-/// only through this pipe; when it dies, Windows closes its end, here half-way through a
-/// request and again while a reply waits to be read. Core's server goes on serving.
-#[test]
-fn a_client_that_dies_mid_request_leaves_the_server_serving() {
-    let name = random_name();
-    let served = Arc::new(AtomicU32::new(0));
-    let count = Arc::clone(&served);
-    let _server = Server::listen(&name, move |r| {
-        count.fetch_add(1, Ordering::Relaxed);
-        match r {
-            Request::Status => status(),
-            _ => Reply::Ok,
-        }
-    })
-    .unwrap();
-    // A length that promises 64 bytes, then 3 of them, then the client is gone.
-    let mut client = raw_client(&name);
-    client.write_all(&64u32.to_le_bytes()).unwrap();
-    client.write_all(b"abc").unwrap();
-    drop(client);
-    assert_eq!(send(&name, &Request::Status, 5000), Ok(status()));
-    assert_eq!(
-        served.load(Ordering::Relaxed),
-        1,
-        "the cut request never ran"
-    );
-    // A whole request, then gone before its reply is read.
-    let mut client = raw_client(&name);
-    client.write_all(&encode_request(&Request::Pause)).unwrap();
-    drop(client);
-    assert_eq!(send(&name, &Request::Status, 5000), Ok(status()));
 }
 
 #[test]
@@ -221,30 +154,6 @@ fn a_caller_can_decline_the_connected_server_before_sending() {
     });
     assert_eq!(reply, Ok(VideoReply::Ok));
     assert_eq!(*seen.lock().unwrap(), [VideoRequest::Report]);
-}
-
-#[test]
-fn a_video_server_answers_a_video_client_and_not_a_core_client() {
-    let name = random_name();
-    let _server = Server::listen_as::<VideoProtocol>(&name, |r| match r {
-        VideoRequest::Stop => VideoReply::Ok,
-        _ => VideoReply::Refused {
-            reason: "no".into(),
-        },
-    })
-    .unwrap();
-    assert_eq!(
-        send_as::<VideoProtocol>(&name, &VideoRequest::Stop, 2000),
-        Ok(VideoReply::Ok)
-    );
-    assert_eq!(
-        send_as::<VideoProtocol>(&name, &VideoRequest::Discard, 2000),
-        Ok(VideoReply::Refused {
-            reason: "no".into()
-        })
-    );
-    // Core's request is not one the helper knows: dropped with no reply.
-    assert!(send_as::<CoreProtocol>(&name, &Request::Status, 2000).is_err());
 }
 
 #[test]

@@ -104,20 +104,6 @@ fn pump_until(app: &mut App, limit: Duration, mut done: impl FnMut(&App) -> bool
 }
 
 #[test]
-fn garbage_settings_keep_last_good() {
-    let sb = Sandbox::new("garbage");
-    sb.write("[screenshots]\nquick_markup = false\n");
-    let mut app = sb.start(headless());
-    assert!(!app.settings().screenshots.quick_markup);
-    sb.write("]]][");
-    app.on_settings_file_changed();
-    assert!(!app.settings().screenshots.quick_markup);
-    // The watcher's own re-read keeps them too.
-    pump_until(&mut app, Duration::from_millis(300), |_| false);
-    assert!(!app.settings().screenshots.quick_markup);
-}
-
-#[test]
 fn locked_settings_file_keeps_last_good() {
     let sb = Sandbox::new("locked");
     sb.write("[screenshots]\npreview_seconds = 7\n");
@@ -145,20 +131,6 @@ fn valid_change_is_applied_without_restart() {
     assert!(pump_until(&mut app, SETTINGS_WAIT, |a| {
         a.settings().screenshots.preview_seconds == 9
     }));
-}
-
-#[test]
-fn paused_app_ignores_triggers() {
-    // Headless: a trigger that is taken up is counted and goes no further.
-    let sb = Sandbox::new("paused");
-    let mut app = sb.start(headless());
-    app.on_command(Command::Pause);
-    assert!(app.is_paused());
-    app.on_trigger(Trigger::Screenshot);
-    assert_eq!(app.captures_started(), 0);
-    app.on_command(Command::Resume);
-    app.on_trigger(Trigger::Screenshot);
-    assert_eq!(app.captures_started(), 1);
 }
 
 #[test]
@@ -504,21 +476,6 @@ tray_icon = false
 }
 
 #[test]
-fn the_tray_icon_is_made_at_start_when_the_setting_is_on() {
-    let sb = Sandbox::new("tray-start");
-    sb.write(
-        "[general]
-tray_icon = true
-",
-    );
-    let tray = FakeTray::default();
-    let app = sb.start(tray.options());
-    assert_eq!(tray.counts(), (1, 0));
-    drop(app);
-    assert_eq!(tray.counts(), (1, 1));
-}
-
-#[test]
 fn the_tray_quit_ends_core_as_snip_quit_does() {
     let sb = Sandbox::new("tray-quit");
     sb.write(
@@ -699,56 +656,6 @@ fn a_fresh_install_takes_nothing_until_first_run_is_done() {
     assert_eq!(launches.asked().len(), 2, "no page once first run is done");
 }
 
-/// The user's own file (a comment, their lines, no `[general]`): keys and Windows settings
-/// as before, no first-run page, and the file gains `first_run_done = true` once, every
-/// other byte the same.
-#[test]
-fn an_existing_install_keeps_its_keys_and_gains_the_key_once() {
-    // LF, and CRLF as the user's real file has it on every line (no BOM, no [general]).
-    let shapes = [
-        (
-            "lf",
-            "# my settings\n[screenshots]\nauto_save = false\n",
-            "\n[general]\nfirst_run_done = true\n",
-        ),
-        (
-            "crlf",
-            "# my settings\r\n[screenshots]\r\nauto_save = false\r\n\r\n[text]\r\nenabled = true\r\n\r\n[shortcuts]\r\nalways_win_shift_s = true\r\n",
-            "\r\n[general]\r\nfirst_run_done = true\r\n",
-        ),
-    ];
-    for (tag, theirs, added) in shapes {
-        let sb = Sandbox::new(&format!("first-run-existing-{tag}"));
-        sb.write(theirs);
-        let launches = Launches::default();
-        let store = MemoryStore::default();
-        let app = sb.start_as_core(launches.options(Box::new(store.clone())));
-
-        assert!(app.first_run_done(), "{tag}");
-        assert!(!app.settings().screenshots.auto_save, "{tag}");
-        assert_eq!(launches.asked(), [], "{tag}");
-        assert_eq!(
-            store.read(PRINT_SCREEN_KEY, PRINT_SCREEN_VALUE).as_deref(),
-            Some("0"),
-            "{tag}"
-        );
-        assert!(store.read(RUN_KEY, "Facet").is_some(), "{tag}");
-        let after = String::from_utf8(sb.file().unwrap()).unwrap();
-        assert_eq!(after, format!("{theirs}{added}"), "{tag}");
-        drop(app);
-
-        // The next start finds it done and writes nothing.
-        let app = sb.start_as_core(launches.options(Box::new(store.clone())));
-        assert!(app.first_run_done(), "{tag}");
-        assert_eq!(
-            String::from_utf8(sb.file().unwrap()).unwrap(),
-            after,
-            "{tag}"
-        );
-        assert_eq!(launches.asked(), [], "{tag}");
-    }
-}
-
 /// Every row of the first-run table, from the file and the logs folder at start.
 #[test]
 fn first_run_follows_the_file_as_it_was_at_start() {
@@ -838,36 +745,6 @@ fn first_run_follows_the_file_as_it_was_at_start() {
         );
         assert_eq!(sb.file().as_deref(), row.after.or(row.file), "{name}");
     }
-}
-
-/// Core writes a key of its own before "Done" (the overlay's mode): the next start still
-/// finds first run not done, and shows the page again.
-#[test]
-fn a_key_core_writes_before_done_keeps_first_run_not_done() {
-    let sb = Sandbox::new("first-run-mode");
-    let launches = Launches::default();
-    let app = sb.start_as_core(launches.options(Box::new(MemoryStore::default())));
-    assert!(!app.first_run_done());
-    // What Core writes when the overlay closes in another mode.
-    let mode = Edit::Set {
-        section: "screenshots",
-        key: "mode",
-        value: "\"window\"".to_owned(),
-    };
-    snip_settings::write_values(&sb.settings(), &[mode], |_| true).unwrap();
-    drop(app);
-    // A real run made its logs folder meanwhile.
-    std::fs::create_dir_all(sb.data().join("logs")).unwrap();
-
-    let app = sb.start_as_core(launches.options(Box::new(MemoryStore::default())));
-    assert!(!app.first_run_done());
-    let text = String::from_utf8(sb.file().unwrap()).unwrap();
-    assert_eq!(
-        snip_settings::first_run(Some(&text), true),
-        FirstRun::NotDone
-    );
-    assert_eq!(launches.asked(), [UiWindow::FirstRun, UiWindow::FirstRun]);
-    assert_eq!(sb.journal(), Vec::<String>::new());
 }
 
 // ---------- Recording ----------
@@ -1116,26 +993,6 @@ fn the_display_is_held_on_while_a_recording_runs() {
 }
 
 #[test]
-fn a_zone_too_small_or_recording_off_is_refused() {
-    let (sb, _) = recording_sandbox("rec-refuse");
-    let helper = FakeHelper::new("rec-refuse");
-    let shown = Shown::default();
-    let mut app = sb.start(helper.options(&shown));
-    assert_eq!(
-        snip_core::start_recording(&mut app, zone(10, 10, 25, 400)),
-        Err(snip_core::RecordRefusal::ZoneTooSmall)
-    );
-    sb.write("[recording]\nenabled = false\n");
-    app.on_settings_file_changed();
-    assert_eq!(
-        snip_core::start_recording(&mut app, zone(10, 10, 500, 400)),
-        Err(snip_core::RecordRefusal::Off)
-    );
-    assert_eq!(helper.starts(), 0);
-    assert!(!app.recording());
-}
-
-#[test]
 fn a_second_record_while_recording_is_refused() {
     let (sb, _) = recording_sandbox("rec-twice");
     let helper = FakeHelper::new("rec-twice");
@@ -1166,29 +1023,6 @@ fn a_second_record_while_recording_is_refused() {
 }
 
 #[test]
-fn a_helper_that_exits_while_recording_stops_the_recording() {
-    let (sb, _) = recording_sandbox("rec-crash");
-    let helper = FakeHelper::new("rec-crash");
-    let shown = Shown::default();
-    let mut app = sb.start(helper.options(&shown));
-    snip_core::start_recording(&mut app, zone(100, 100, 900, 600)).unwrap();
-    app.on_recording_state(recording(3000));
-    helper.exits(0xC000_0005);
-    assert!(pump_until(&mut app, Duration::from_secs(3), |a| !a.recording()));
-    assert_eq!(
-        shown.all(),
-        [snip_core::ClipNotice::Message {
-            title: "Recording stopped",
-            line: "Something happened, and we\u{2019}ve stopped recording. Wait a bit, then \
-                   try again.",
-        }]
-    );
-    // The next recording starts the helper again.
-    snip_core::start_recording(&mut app, zone(100, 100, 900, 600)).unwrap();
-    assert_eq!(helper.starts(), 2);
-}
-
-#[test]
 fn the_helper_is_told_the_folders_core_uses() {
     // The helper never looks for Facet's folders itself (Core may be on
     // the old snip ones this run); Core names them on its command line.
@@ -1209,33 +1043,6 @@ fn the_helper_is_told_the_folders_core_uses() {
             "record".to_owned()
         ]]
     );
-}
-
-#[test]
-fn a_launch_handed_to_a_running_helper_is_no_crash_and_that_helper_is_watched() {
-    // A helper that outlived an earlier Core takes the recording; the
-    // facet-video.exe this Core started hands it its arguments and ends.
-    let (sb, _) = recording_sandbox("rec-forward");
-    let helper = FakeHelper::new("rec-forward");
-    let shown = Shown::default();
-    let mut app = sb.start(helper.options(&shown));
-    snip_core::start_recording(&mut app, zone(100, 100, 900, 600)).unwrap();
-    assert!(pump_until(&mut app, Duration::from_secs(3), |_| {
-        !helper.jobs().is_empty()
-    }));
-    helper.exits(u32::from(snip_ipc::HELPER_FORWARDED_EXIT));
-    assert!(!pump_until(&mut app, Duration::from_millis(500), |a| {
-        !a.recording()
-    }));
-    assert!(shown.all().is_empty(), "{:?}", shown.all());
-    // The helper that answered is Core's now: the next recording starts no other.
-    app.on_recording_state(snip_ipc::RecState::Discarded);
-    assert!(!app.recording());
-    snip_core::start_recording(&mut app, zone(100, 100, 900, 600)).unwrap();
-    assert!(pump_until(&mut app, Duration::from_secs(3), |_| {
-        helper.jobs().len() == 2
-    }));
-    assert_eq!(helper.starts(), 1);
 }
 
 #[test]

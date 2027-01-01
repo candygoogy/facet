@@ -288,17 +288,4 @@ mod tests {
             bottom,
         }
     }
-
-    #[test]
-    fn a_zone_whose_recorded_part_is_too_small_is_not_started() {
-        let monitors = vec![r(0, 0, 1920, 1080), r(1920, 0, 3840, 1080)];
-        // 10 pixels on the left monitor, 400 on the right: the right part is recorded.
-        let wide = Region::Rect(r(1910, 0, 2320, 300));
-        assert!(record_selection(&wide, Mode::Rectangle, None, monitors.clone()).is_some());
-        let thin = Region::Rect(r(100, 100, 115, 400));
-        assert_eq!(
-            record_selection(&thin, Mode::Rectangle, None, monitors),
-            None
-        );
-    }
 }

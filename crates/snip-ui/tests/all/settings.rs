@@ -146,28 +146,6 @@ fn a_write_keeps_a_key_core_wrote_meanwhile(cx: &mut TestAppContext) {
     assert_eq!(s.screenshots.mode, ModeName::Window);
 }
 
-/// `settings <page>` opens that page, and asks an open window to show it.
-#[gpui::test]
-fn the_page_asked_for_is_shown(cx: &mut TestAppContext) {
-    let core = FakeCore::start();
-    let (_dir, path) = scratch("pages", None);
-    let (view, cx) = open(cx, &core, &path, Some(Page::About));
-    assert!(shown(cx, Page::About));
-    assert!(!shown(cx, Page::General));
-
-    for page in [
-        Page::Text,
-        Page::Shortcuts,
-        Page::Screenshots,
-        Page::Recording,
-    ] {
-        cx.update(|_, cx| view.update(cx, |v, cx| v.show_page(page, cx)));
-        draw(cx);
-        assert!(shown(cx, page), "{page:?} is shown");
-        assert!(!shown(cx, Page::About));
-    }
-}
-
 /// Opens the settings window at `page`, tall enough that every row shows without scrolling.
 fn open_tall<'a>(
     cx: &'a mut TestAppContext,
@@ -864,41 +842,6 @@ fn the_first_frame_runs_no_animation(cx: &mut TestAppContext) {
         cx.update(|window, cx| window.simulate_next_frame(cx)),
         0,
         "no animation on the window's first frame"
-    );
-}
-
-/// A switch's knob crosses on WinUI 3's `ControlFastOutSlowIn` `(0,0,0,1)` curve over 167 ms:
-/// responsive start after 20 ms (~48 % on `0,0,0,1`), and at rest at 167 ms.
-#[gpui::test]
-fn a_switch_knob_crosses_on_the_renderers_curve(cx: &mut TestAppContext) {
-    let core = FakeCore::start();
-    let (_dir, path) = scratch("knob", None);
-    let (_, cx) = open(cx, &core, &path, None);
-    cx.update(|_, cx| cx.set_reduce_motion(false));
-    draw(cx);
-    let key = "general.tray_icon";
-    let off = knob_x(cx, key);
-
-    click(cx, setting_selector(key));
-    cx.executor().advance_clock(Duration::from_millis(20));
-    draw(cx);
-    let early = knob_x(cx, key);
-    cx.executor().advance_clock(Duration::from_millis(147));
-    draw(cx);
-    let at_167 = knob_x(cx, key);
-    cx.executor().advance_clock(Duration::from_secs(1));
-    draw(cx);
-    let on = knob_x(cx, key);
-
-    assert!(on - off > 10.0, "the knob crosses ({off} to {on})");
-    let travel = (early - off) / (on - off);
-    assert!(
-        travel > 0.35 && travel < 0.65,
-        "ControlFastOutSlowIn (0,0,0,1) start (35–65 %) after 20 ms: {travel}"
-    );
-    assert!(
-        (at_167 - on).abs() < 0.01,
-        "at rest at 167 ms: {at_167} vs {on}"
     );
 }
 

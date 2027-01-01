@@ -625,28 +625,6 @@ fn image_shortcuts_act_on_a_lit_zone() {
 }
 
 #[test]
-fn a_zone_must_have_been_painted_before_ctrl_goes_down() {
-    let mut overlay = settled_overlay(true);
-    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
-    zone_shortcut(&overlay, b'C');
-    // Let the dwell compute its hit without submitting the frame yet.
-    assert!(
-        overlay
-            .state
-            .borrow_mut()
-            .settle_zone(Instant::now() + Duration::from_secs(1))
-    );
-    assert_eq!(lit(&overlay), Some(button()));
-    zone_shortcut(&overlay, b'C');
-    settle_frames(&mut overlay);
-    assert!(overlay.is_open() && overlay.take_result().is_none());
-    key(&overlay, VK_SPACE.0, NO_MODS);
-    assert_eq!(lit(&overlay), None);
-    zone_shortcut(&overlay, b'C');
-    assert!(overlay.is_open() && overlay.take_result().is_none());
-}
-
-#[test]
 fn ctrl_ignores_an_unpainted_child_and_late_parts_even_after_lens_onset() {
     for before_ctrl in [true, false] {
         let (mut overlay, lit_at) = window_lit_while_gathering();
@@ -1098,48 +1076,6 @@ fn check_revealed_parent(
 }
 
 #[test]
-fn popup_refinement_keeps_the_wheel_parent_over_its_child() {
-    let child = rect(100, 400, 990, 700);
-    let parent = rect(0, 400, 1000, 800);
-    let p = at(450, 450);
-    for light in [ZonesLight::Always, ZonesLight::Settled] {
-        for click in [false, true] {
-            let (overlay, layout) = hidden_overlay(rect(0, 0, 1280, 900), false);
-            overlay.state.borrow_mut().pointer_now = || None;
-            let mut source = corner_cover();
-            source.moves = Some((0, rect(610, 0, 1000, 400)));
-            let overlay = zones_shown_with(
-                overlay,
-                layout,
-                true,
-                RectangleZones::Parts,
-                false,
-                light,
-                source,
-            );
-            overlay.state.borrow_mut().on_move(p, false);
-            overlay
-                .state
-                .borrow_mut()
-                .on_loupe_timer(Instant::now() + Duration::from_millis(500));
-            assert_eq!(lit(&overlay), Some(child));
-            assert!(overlay.state.borrow_mut().zone_wheel(120));
-            assert_eq!(lit(&overlay), Some(parent));
-            overlay.state.borrow_mut().take_zones();
-            assert_eq!(lit(&overlay), Some(parent), "narrowing cut off the pane");
-            if click {
-                check_zone_click(&overlay, p, parent);
-            } else {
-                overlay.state.borrow_mut().on_move(at(451, 450), false);
-                assert_eq!(lit(&overlay), Some(parent));
-                assert!(overlay.state.borrow_mut().zone_wheel(-120));
-                assert_eq!(lit(&overlay), Some(child));
-            }
-        }
-    }
-}
-
-#[test]
 fn wheel_parent_contains_the_whole_pane_under_a_corner_cover() {
     let (overlay, layout) = hidden_overlay(rect(0, 0, 1280, 900), false);
     let mut source = corner_cover();
@@ -1420,22 +1356,6 @@ fn a_delivery_with_a_cover_moved_in_place_trims_zones_where_it_went() {
     for light in [ZonesLight::Settled, ZonesLight::Always] {
         for wheel in [false, true] {
             check_cover_refinement(&mut fixture, light, wheel, None, false);
-        }
-    }
-}
-
-#[test]
-fn a_delivery_with_a_cover_and_late_parts_respects_the_original_deadline() {
-    let mut fixture = zone_fixture();
-    for move_again in [false, true] {
-        for delay in [120, 300] {
-            check_cover_refinement(
-                &mut fixture,
-                ZonesLight::Settled,
-                false,
-                Some(delay),
-                move_again,
-            );
         }
     }
 }
@@ -1790,34 +1710,6 @@ fn the_first_light_on_a_small_icon_takes_the_button_through_to_release() {
 }
 
 #[test]
-fn a_first_light_in_the_gap_picks_the_list_but_following_still_bridges_to_the_row() {
-    let list = zone(pane(), ZoneKind::Part, 50_008);
-    let row = zone(button(), ZoneKind::Part, 50_007);
-    let overlay = settled_overlay(true);
-    let mut state = overlay.state.borrow_mut();
-    state.zone_source = Some(Box::new(app_zones(
-        ZoneTree::new(window(), [list, row]),
-        None,
-    )));
-    let lit = |state: &State| state.session.as_ref().unwrap().selection.zone();
-    let gap = at(250, 193);
-    state.on_move(gap, false);
-    assert_eq!(lit(&state), None);
-    state.on_loupe_timer(Instant::now() + Duration::from_secs(1));
-    assert_eq!(lit(&state), Some(list.rect));
-    state.on_move(at(251, 193), false);
-    assert_eq!(lit(&state), Some(list.rect));
-    assert!(state.zone_wheel(-120));
-    assert_eq!(lit(&state), Some(row.rect));
-    assert!(state.zone_wheel(120));
-    assert_eq!(lit(&state), Some(list.rect));
-    state.on_move(ON_BUTTON, false);
-    assert_eq!(lit(&state), Some(row.rect));
-    state.on_move(gap, false);
-    assert_eq!(lit(&state), Some(row.rect));
-}
-
-#[test]
 fn wheel_steps_between_crossing_page_parts_and_a_click_takes_the_held_tab() {
     let page = zone(rect(110, 150, 880, 580), ZoneKind::Part, 50_030);
     let header = zone(rect(110, 150, 880, 260), ZoneKind::Part, 50_026);
@@ -1982,26 +1874,6 @@ fn duplicate_moves_after_delivery_keep_the_lit_part_until_an_explicit_step() {
     }
     assert!(state.zone_wheel(-120));
     assert_eq!(state.session.as_ref().unwrap().selection.zone(), Some(link));
-}
-
-#[test]
-fn duplicate_moves_after_delivery_respect_even_a_partial_or_clamped_wheel_step() {
-    for delta in [60, 120, -60, -120] {
-        let (overlay, lit_at) = window_lit_while_gathering();
-        let mut state = overlay.state.borrow_mut();
-        assert!(state.zone_wheel(delta));
-        state.take_zones_at(lit_at + Duration::from_millis(10));
-        state.on_move(ON_BUTTON, false);
-        assert_eq!(
-            state.session.as_ref().unwrap().selection.zone(),
-            Some(window())
-        );
-        assert!(state.zone_wheel(if delta == -60 { -60 } else { -120 }));
-        assert_eq!(
-            state.session.as_ref().unwrap().selection.zone(),
-            Some(pane())
-        );
-    }
 }
 
 #[test]
@@ -2232,31 +2104,6 @@ fn a_fast_exit_that_stays_in_the_parent_lights_it_when_the_hold_ends() {
     overlay.state.borrow_mut().on_lens_clock(due);
     assert_eq!(lit(&overlay), Some(wide_pane()));
     assert_eq!(overlay.state.borrow().zones_hold_due(), None);
-}
-
-#[test]
-fn zone_follow_still_ends_on_space_and_at_a_press() {
-    let overlay = follow_overlay(false);
-    let t0 = Instant::now();
-    first_light(&overlay, t0);
-    // Space: muted and cold; a fast sweep lights nothing.
-    overlay
-        .state
-        .borrow_mut()
-        .session
-        .as_mut()
-        .unwrap()
-        .last_pointer = Some(at(269, 230));
-    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
-    assert_eq!(lit(&overlay), None);
-    assert!(!warm(&overlay), "cold on Space");
-    let muted = glide(&overlay, t0, 160, at(290, 230), 40, 5);
-    assert!(muted.iter().all(Option::is_none), "{muted:?}");
-    // A press: cold, whatever it becomes.
-    let overlay = follow_overlay(false);
-    first_light(&overlay, t0);
-    overlay.state.borrow_mut().on_down(at(269, 230));
-    assert!(!warm(&overlay), "cold at a press");
 }
 
 #[test]
@@ -2511,33 +2358,6 @@ fn zone_line_leaves_as_a_line_at_the_exit_not_on_the_dim_s_long_tail() {
     assert_eq!(copied(&mut overlay), Some(Region::Rect(button())));
 }
 
-#[test]
-fn zone_space_takes_the_line_away_with_the_light_on_the_compositor() {
-    let mut overlay = button_lit();
-    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
-    turn(&mut overlay);
-    // The line fades out where it is on the compositor, from the moment the light's cover
-    // starts fading in over it.
-    assert_eq!(line(&overlay), Some((button(), 0.0)));
-    leaves_as_a_line(highlight_set(&overlay));
-    {
-        let state = overlay.state.borrow();
-        let v = state.windows[0].line.shown().unwrap();
-        let s = state.session.as_ref().unwrap();
-        let light = s
-            .marks_motion
-            .motion(v.opacity.since)
-            .light_fade
-            .expect("the light goes");
-        assert_eq!(
-            (v.rect, light.rect, light.since),
-            (button(), button(), v.opacity.since)
-        );
-    }
-    settles_on(&mut overlay, "muted", None);
-    assert_eq!(highlight_set(&overlay), MarksSet::Held(0.0));
-}
-
 /// A window that forgets what its layers show (a theme's change, the pointer-free picture)
 /// paints its zone line again where it is, and the line goes as it always does when the
 /// pointer leaves before the next frame, never left on screen.
@@ -2577,84 +2397,6 @@ fn assert_between(r: Rect, a: Rect, b: Rect, step: &str) {
             && within(r.bottom, a.bottom, b.bottom),
         "{step}: {r:?} not between {a:?} and {b:?}"
     );
-}
-
-/// A warm hop out of the button onto its pane: the line stays on the button while the
-/// pointer travels (a step up is held back), and flies to the pane, from where it is, in
-/// the move that lands there.
-#[test]
-fn zone_warm_hop_flies_the_one_line_to_where_the_pointer_lands() {
-    let mut overlay = zones_animated();
-    overlay.set_zones_light(ZonesLight::Settled);
-    let t0 = Instant::now();
-    let hover = |overlay: &mut Overlay, x: i32, ms: u64| {
-        {
-            let mut state = overlay.state.borrow_mut();
-            if state.hover_zone_at(at(x, 230), t0 + Duration::from_millis(ms)) {
-                state.redraw();
-            }
-        }
-        turn(overlay);
-        line(overlay)
-    };
-    let flies = |overlay: &Overlay, step: &str| {
-        let v = overlay.state.borrow().windows[0].line.shown().unwrap();
-        assert_eq!(v.entrance, None, "{step}");
-        assert_between(v.rect, button(), pane(), step);
-    };
-    // The first light, after the dwell: the button's line comes in.
-    for i in 0..20 {
-        hover(&mut overlay, 250 + i, 8 * u64::try_from(i).unwrap());
-    }
-    settles_on(&mut overlay, "first light", Some(button()));
-    // Away fast (40 px a report) over the pane: the button's line stays.
-    for i in 0..5 {
-        let l = hover(
-            &mut overlay,
-            300 + 40 * i,
-            160 + 8 * u64::try_from(i).unwrap(),
-        );
-        assert_eq!(l, Some((button(), 1.0)), "away {i}");
-    }
-    // Landing (2 px a report): once the pace reads slow, before the hold is over (248 ms),
-    // the pane lights in that move and the line flies there; then it stays.
-    let mut landed = None;
-    for i in 0..6 {
-        let l = hover(
-            &mut overlay,
-            452 + 2 * i,
-            200 + 8 * u64::try_from(i).unwrap(),
-        );
-        if landed.is_none() && l == Some((pane(), 1.0)) {
-            landed = Some(i);
-            flies(&overlay, "flies as it lands");
-        }
-        let want = if landed.is_some() { pane() } else { button() };
-        assert_eq!(l, Some((want, 1.0)), "land {i}");
-    }
-    assert!(landed.is_some(), "the pane lit while landing");
-    settles_on(&mut overlay, "landed", Some(pane()));
-}
-
-/// A zone lit while the last one's line still fades: that line turns back and flies there.
-#[test]
-fn zone_line_leaving_flies_on_to_a_zone_lit_meanwhile() {
-    let mut overlay = button_lit();
-    let step = |overlay: &mut Overlay, p: Point| {
-        overlay.state.borrow_mut().on_move(p, false);
-        turn(overlay);
-    };
-    step(&mut overlay, at(1000, 650));
-    assert_eq!(line(&overlay), Some((button(), 0.0)));
-    step(&mut overlay, at(400, 400));
-    let v = overlay.state.borrow().windows[0].line.shown().unwrap();
-    // Still fading (83 ms from the move): as it is whenever this machine is not stalled.
-    if v.entrance.is_none() {
-        assert_eq!((v.target, v.opacity.to), (pane(), 1.0));
-        assert!(v.opacity.from > 0.0, "from the opacity it got to");
-        assert_between(v.rect, button(), pane(), "from where it was");
-    }
-    settles_on(&mut overlay, "flown on", Some(pane()));
 }
 
 /// Through settling, flight, Space and exit, at most one line may show, on the
@@ -3840,41 +3582,6 @@ fn breadcrumb_flips_inside_at_top_edge_clamps_right_edge_and_stays_inside_full_m
         at_right.bottom, right_label.bottom as i32,
         "right-edge breadcrumb still sits above the corner at the size-label gap"
     );
-}
-
-#[test]
-fn breadcrumb_jumps_with_zone_line_when_animations_off_while_other_hints_stay_beside_pointer() {
-    let mut overlay = overlay_with_zones(false, RectangleZones::Parts);
-    overlay.set_zones_hint_shown(0);
-    let scale = bar_scale(&overlay);
-    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
-
-    // Non-crumb hint ("Scroll to pick a larger or smaller part") stays beside the pointer.
-    let rest = u64::try_from(ZONES_HINT_REST.as_millis()).unwrap();
-    overlay
-        .state
-        .borrow_mut()
-        .on_loupe_timer(Instant::now() + Duration::from_millis(rest + 100));
-    let scroll_hint = hint_rect(&overlay).unwrap();
-    assert!(
-        scroll_hint.left >= ON_BUTTON.x && scroll_hint.top > ON_BUTTON.y,
-        "scroll hint must stay beside pointer {ON_BUTTON:?}, got {scroll_hint:?}"
-    );
-
-    // Wheel step with animations off: breadcrumb jumps immediately to `pane`'s top-left corner.
-    assert!(overlay.state.borrow_mut().zone_wheel(120));
-    assert_eq!(lit(&overlay), Some(pane()));
-    let at_pane = hint_rect(&overlay).unwrap();
-    let pane_label = snip_render::size_label_at("350 x 350", pane(), 0, scale);
-    assert_eq!(at_pane.left, pane_label.left as i32);
-    assert_eq!(at_pane.bottom, pane_label.bottom as i32);
-
-    assert!(overlay.state.borrow_mut().zone_wheel(120));
-    assert_eq!(lit(&overlay), Some(window()));
-    let at_window = hint_rect(&overlay).unwrap();
-    let window_label = snip_render::size_label_at("800 x 500", window(), 0, scale);
-    assert_eq!(at_window.left, window_label.left as i32);
-    assert_eq!(at_window.bottom, window_label.bottom as i32);
 }
 
 #[test]

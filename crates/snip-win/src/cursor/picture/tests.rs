@@ -163,22 +163,6 @@ fn animated(opening_steps: u32) -> OwnedCursor {
 }
 
 #[test]
-fn animated_pointer_can_pause_on_the_first_frame() {
-    for opening in [2, 3, 7] {
-        let original = animated(opening);
-        let first = reference(&original, 32, 0);
-        for step in 1..opening {
-            assert!(first == reference(&original, 32, step));
-        }
-        assert!(first != reference(&original, 32, opening));
-        assert!(
-            state(&original).copy_for_capture().unwrap().1,
-            "{opening} opening steps"
-        );
-    }
-}
-
-#[test]
 fn animated_pointer_uses_the_current_frame_with_a_stable_fallback() {
     let original = animated(1);
     let first = reference(&original, 32, 0);

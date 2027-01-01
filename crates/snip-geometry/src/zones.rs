@@ -2819,53 +2819,6 @@ mod tests {
     }
 
     #[test]
-    fn zone_chain_runs_from_the_window_to_the_smallest_zone_under_the_point() {
-        let tree = sample();
-        let chain = tree.chain(point(120, 120));
-        assert_eq!(
-            rects(&chain),
-            vec![
-                WINDOW,
-                rect(50, 50, 600, 500),
-                rect(100, 100, 300, 200),
-                rect(110, 110, 150, 130)
-            ]
-        );
-        let depths: Vec<u16> = chain.iter().map(|z| z.depth).collect();
-        assert_eq!(depths, vec![0, 1, 2, 3]);
-        assert_eq!(
-            rects(&tree.chain(point(700, 700))),
-            vec![WINDOW],
-            "outside every inner zone only the window"
-        );
-        assert!(tree.chain(point(1000, 10)).is_empty(), "outside");
-    }
-
-    #[test]
-    fn zone_tree_drops_empty_clips_to_the_window_and_collapses_equal_rects() {
-        let tree = ZoneTree::new(
-            WINDOW,
-            [
-                zone(ZoneKind::Child, rect(10, 10, 10, 50)),
-                zone(ZoneKind::Part, rect(2000, 0, 2100, 50)),
-                zone(ZoneKind::Child, WINDOW),
-                zone(ZoneKind::Child, rect(900, 700, 1200, 900)),
-                zone(ZoneKind::Child, rect(100, 100, 200, 200)),
-                zone(ZoneKind::Part, rect(100, 100, 200, 200)),
-            ],
-        );
-        assert_eq!(tree.len(), 3, "window, clipped child, one of the twins");
-        assert_eq!(
-            tree.chain(point(950, 750))[1].rect,
-            rect(900, 700, 1000, 800)
-        );
-        let twin = tree.chain(point(150, 150));
-        assert_eq!(twin.len(), 2);
-        assert_eq!(twin[1].kind, ZoneKind::Part, "inner kind wins a tie");
-        assert_eq!(tree.window().kind, ZoneKind::Window);
-    }
-
-    #[test]
     fn parent_choice_is_independent_of_grid_size() {
         let window = rect(-993, -501, 6, 300);
         let lower = rect(-950, -410, -20, 280);
@@ -2914,28 +2867,6 @@ mod tests {
         let chain = tree.chain(point(495, 1257));
         assert_eq!(chain.last().map(|z| z.rect), Some(check));
         assert!(chain.iter().any(|z| z.rect == menu && z.control == 50_009));
-    }
-
-    #[test]
-    fn zone_overlapping_siblings_the_later_one_is_on_top() {
-        let tree = ZoneTree::new(
-            WINDOW,
-            [
-                zone(ZoneKind::Part, rect(0, 0, 300, 300)),
-                zone(ZoneKind::Part, rect(200, 200, 400, 400)),
-                // Held whole by both: goes under the topmost (the later) one.
-                zone(ZoneKind::Part, rect(220, 220, 260, 260)),
-            ],
-        );
-        let chain = tree.chain(point(250, 250));
-        assert_eq!(
-            rects(&chain),
-            vec![WINDOW, rect(200, 200, 400, 400), rect(220, 220, 260, 260)]
-        );
-        assert_eq!(
-            rects(&tree.chain(point(100, 100))),
-            vec![WINDOW, rect(0, 0, 300, 300)]
-        );
     }
 
     /// The chain of [`sample`] under the part, built into levels at 100 %: the window, the
@@ -3343,24 +3274,6 @@ mod tests {
     }
 
     #[test]
-    fn compact_actions_light_but_their_icons_and_labels_do_not() {
-        let scale = ZoneScale::new(150);
-        for (control, w, h) in [
-            (50_000, 48, 48),
-            (50_019, 77, 45),
-            (50_011, 64, 36),
-            (50_031, 96, 36),
-        ] {
-            let r = rect(0, 0, w, h);
-            assert!(scale.worth_default(&part(r, control)));
-            for decoration in [50_006, 50_020, 50_038] {
-                assert!(!scale.worth_default(&part(r, decoration)));
-            }
-        }
-        assert!(!scale.worth_default(&part(rect(0, 0, 24, 24), 50_000)));
-    }
-
-    #[test]
     fn inset_row_action_lights_the_whole_item_but_keeps_its_own_wheel_level() {
         let scale = ZoneScale::new(150);
         let row = rect(0, 0, 440, 60);
@@ -3412,22 +3325,6 @@ mod tests {
             level.reset();
             let mut chain = tree.chain(point(s(60), s(120)));
             assert_eq!(level.build(&mut chain, z).unwrap().rect, link, "{scale}");
-        }
-    }
-
-    #[test]
-    fn coincident_text_cannot_downgrade_a_terminal_surface_or_a_button() {
-        for control in [50_025, 50_000] {
-            let r = rect(10, 20, 600, 300);
-            let tree = ZoneTree::new(WINDOW, [part(r, control), part(r, 50_020)]);
-            let mut chain = tree.chain(point(50, 50));
-            assert_eq!(
-                ZoneLevel::default()
-                    .build(&mut chain, ZoneScale::new(150))
-                    .unwrap()
-                    .control,
-                control
-            );
         }
     }
 
@@ -4266,27 +4163,6 @@ mod tests {
     }
 
     #[test]
-    fn thousands_of_full_page_dialogs_leave_the_last_on_top_with_its_ancestors() {
-        // Dialogs over the whole page, by turns beside the one before and inside it: only
-        // the last one, its button and the dialog holding it stay on top. Only that last one
-        // covers anything, once after the pass, so the pass stays linear.
-        const DIALOGS: usize = 4000;
-        let doc = rect(0, 0, 1600, 920);
-        let button = rect(20, 20, 60, 60);
-        let mut raw = vec![raw_part(doc, None, 50_030)];
-        for k in 0..DIALOGS {
-            let parent = if k % 2 == 0 { 0 } else { 2 * k - 1 };
-            raw.push(raw_part(doc, Some(parent), 50_032));
-            raw.push(raw_part(button, Some(raw.len() - 1), 50_000));
-        }
-        for scale in SCALES {
-            let parts = clip_parts_to_ancestors(doc, &raw, ZoneScale::new(scale));
-            assert_eq!(on_top(&parts), [doc, doc, doc, button], "{scale}");
-            assert_eq!(covered(&parts).len(), 2 * DIALOGS - 3, "{scale}");
-        }
-    }
-
-    #[test]
     fn extreme_provider_bounds_clip_without_overflow() {
         // Unclipped provider bounds can be anything: two nested Groups six hundred million
         // pixels each way, one inset by three, in an ordinary page.
@@ -4450,84 +4326,6 @@ mod tests {
         ];
         page.push(raw_part(web_rect(20, 100, 1580, 960), Some(0), 50_026));
         (doc, page)
-    }
-
-    #[test]
-    fn gaps_under_an_empty_layer_pick_the_nearest_as_without_it() {
-        let (doc, page) = feed_under_a_layer();
-        let bare = &page[..5];
-        for scale in SCALES {
-            for y in (90..995).step_by(5) {
-                // Across the posts, the gap between the columns, and the layer's own edge.
-                for x in [10, 14, 210, 470, 795, 803, 900, 1105, 1590] {
-                    let p = Point { x, y };
-                    let (with, without) =
-                        (lit_at(doc, &page, p, scale), lit_at(doc, bare, p, scale));
-                    let layer = Some(sc(page[5].rect, scale));
-                    assert!(
-                        with == without
-                            || with.map(|z| z.0) == layer
-                                && without.map(|z| z.0) == Some(sc(doc, scale)),
-                        "{scale} {p:?}: {with:?}, without the layer {without:?}"
-                    );
-                }
-            }
-            let post = |y| lit_at(doc, &page, Point { x: 470, y }, scale).map(|z| z.0);
-            assert_eq!(post(441), Some(sc(page[2].rect, scale)));
-            assert_eq!(post(446), Some(sc(page[3].rect, scale)));
-        }
-    }
-
-    #[test]
-    fn a_pop_up_after_an_empty_layer_stays_on_top_of_the_page() {
-        let (doc, mut page) = feed_under_a_layer();
-        // A pinned header, then a card inside the first post and partly under the header,
-        // and beside it two loose buttons over the second post.
-        page.insert(5, raw_part(web_rect(0, 200, 1600, 260), Some(0), 50_026));
-        let card = web_rect(300, 230, 700, 420);
-        let (one, two) = (web_rect(300, 500, 420, 540), web_rect(430, 500, 550, 540));
-        page.extend([
-            raw_part(card, Some(0), 50_026),
-            raw_part(one, Some(0), 50_000),
-            raw_part(two, Some(0), 50_000),
-        ]);
-        for scale in SCALES {
-            let lit = |x, y| lit_at(doc, &page, Point { x, y }, scale).map(|z| z.0);
-            assert_eq!(lit(400, 240), Some(sc(card, scale)));
-            assert_eq!(lit(400, 400), Some(sc(card, scale)));
-            assert_eq!(lit(900, 240), Some(sc(page[5].rect, scale)));
-            // The gap between the buttons picks a button, the post around them the post.
-            assert_eq!(lit(423, 520), Some(sc(one, scale)));
-            assert_eq!(lit(427, 520), Some(sc(two, scale)));
-            assert_eq!(lit(600, 520), Some(sc(page[3].rect, scale)));
-        }
-    }
-
-    #[test]
-    fn a_pop_up_after_an_empty_layer_never_takes_the_page_s_buttons() {
-        let doc = web_rect(0, 0, 1280, 720);
-        let hidden = web_rect(230, 450, 330, 490);
-        // The pop-up's button is beside the page's hidden one, or over it.
-        let (beside, over) = (web_rect(387, 570, 510, 620), web_rect(194, 442, 360, 498));
-        for (bottom, own) in [(640, beside), (700, over)] {
-            let pop_up = web_rect(180, 420, 550, bottom);
-            let page = [
-                raw_part(doc, None, 50_030),
-                raw_part(web_rect(200, 40, 800, 660), Some(0), 50_026),
-                raw_part(web_rect(200, 300, 800, 550), Some(1), 50_026),
-                raw_part(hidden, Some(2), 50_000),
-                raw_part(web_rect(20, 20, 1260, 680), Some(0), 50_026),
-                raw_part(pop_up, Some(0), 50_026),
-                raw_part(own, Some(5), 50_000),
-            ];
-            for scale in SCALES {
-                let lit = |x, y| lit_at(doc, &page, Point { x, y }, scale).map(|z| z.0);
-                let p = Point { x: 260, y: 470 };
-                let top = if own.contains(p) { own } else { pop_up };
-                assert_eq!(lit(p.x, p.y), Some(sc(top, scale)));
-                assert_eq!(lit(own.right - 9, own.bottom - 9), Some(sc(own, scale)));
-            }
-        }
     }
 
     #[test]

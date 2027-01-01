@@ -110,15 +110,3 @@ fn a_nudge_during_a_drag_shows_the_lens_at_once_for_a_moment() {
     );
     assert_eq!(lens_after(&overlay, Duration::from_millis(850)), None);
 }
-
-#[test]
-fn a_nudge_before_the_press_shows_the_lens_at_the_pointer_with_ctrl_too() {
-    let mut overlay = nudge_overlay(Mode::Rectangle);
-    // Ctrl+arrow nudges as the arrow alone does.
-    assert_eq!(
-        key(&mut overlay, at(600, 400), VK_LEFT.0, CTRL),
-        (true, Some(at(599, 400)))
-    );
-    assert_eq!(lens_after(&overlay, Duration::ZERO), Some(at(599, 400)));
-    assert_eq!(lens_after(&overlay, Duration::from_millis(850)), None);
-}

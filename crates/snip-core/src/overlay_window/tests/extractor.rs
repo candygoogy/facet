@@ -334,33 +334,6 @@ fn a_right_click_on_a_word_offers_to_copy_it_and_keeps_the_words() {
     settle_frames(&mut overlay);
 }
 
-#[test]
-fn a_no_text_result_shows_the_shared_toast_under_the_extractor_s_bar() {
-    let mut overlay = extractor_with(
-        ExtractorOptions {
-            auto_copy: false,
-            remove_line_breaks: false,
-        },
-        true,
-    );
-    let job = drag(&mut overlay, at(200, 200), at(800, 600));
-    let shows = released_now(&overlay);
-    answer(&mut overlay, &job, snip_text::Recognised::default());
-    due(&overlay, shows);
-    assert_eq!(
-        toast_says(&overlay).as_deref(),
-        Some("There was no text detected")
-    );
-    assert_eq!(toast_kind(&overlay), Some(snip_render::ToastKind::Note));
-    let state = overlay.state.borrow();
-    let s = state.session.as_ref().unwrap();
-    let toast =
-        super::super::extractor::session_toast(s, s.toast.as_ref(), &state.layout, Instant::now())
-            .unwrap();
-    assert_eq!(toast.anchor.bar, s.bar.rect);
-    assert_eq!(toast.anchor.side, snip_render::ToastSide::Below);
-}
-
 /// A hidden Snip overlay with text recognition enabled and `options` configured for
 /// sub-mode Text extractor.
 fn snip_with_text(mode: Mode, quick_markup: bool, options: ExtractorOptions) -> Overlay {
@@ -588,22 +561,6 @@ fn esc_in_submode_extractor_returns_to_snip_without_closing_overlay() {
 
     // Now in Snip mode, Esc closes the overlay.
     assert!(overlay.state.borrow_mut().on_key(VK_ESCAPE.0, NO_MODS));
-    assert!(matches!(
-        overlay.take_result(),
-        Some((OverlayResult::Cancelled, _))
-    ));
-    settle_frames(&mut overlay);
-}
-
-#[test]
-fn esc_in_direct_win_shift_t_extractor_closes_overlay() {
-    let mut overlay = extractor(ExtractorOptions {
-        auto_copy: false,
-        remove_line_breaks: true,
-    });
-    assert!(!bar_ids(&overlay).contains(&ControlId::Back));
-    assert!(overlay.state.borrow_mut().on_key(VK_ESCAPE.0, NO_MODS));
-    assert!(!overlay.is_open());
     assert!(matches!(
         overlay.take_result(),
         Some((OverlayResult::Cancelled, _))

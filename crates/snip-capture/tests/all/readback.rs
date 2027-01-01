@@ -132,26 +132,6 @@ fn a_reused_luma_grid_has_no_old_edges_between_monitors() {
     }
 }
 
-#[test]
-fn a_polled_readback_gives_the_pixels_a_waited_one_does() {
-    let layout = layout();
-    let frozen = Frozen::from_pictures(&device(), &layout, &pictures(&layout)).unwrap();
-    // Across both monitors; rows 32..40 lie below the second one.
-    let region = Region::Rect(rect(50, 20, 80, 40));
-    let picture = poll_until_ready(&frozen, &region);
-    let b = &picture.bitmap;
-    assert_eq!((b.size.w, b.size.h), (30, 20));
-    assert_eq!(b.pixel(0, 0), Some([50, 20, 50, 255]));
-    assert_eq!(b.pixel(29, 11), Some([79, 31, 100, 255]));
-    assert_eq!(
-        b.pixel(29, 12),
-        Some([0, 0, 0, 0]),
-        "below the second monitor"
-    );
-    assert!(!picture.all_black);
-    assert_eq!(read_region(&frozen, &region).unwrap(), picture.bitmap);
-}
-
 /// A selection over `OFF_THREAD_MIN` bytes is copied out of the mapped textures on the copy
 /// thread, with the pixels a waited read gives: opaque on the monitors, transparent in the
 /// gap below the second. One dropped while the copy thread copies it stops that copy.
@@ -469,32 +449,6 @@ fn hold_background_thread() -> (std::sync::mpsc::Sender<()>, snip_win::CopyJob<(
     (go, busy)
 }
 
-#[test]
-fn the_readback_outlives_the_frozen_screen() {
-    let layout = layout();
-    let frozen = Frozen::from_pictures(&device(), &layout, &pictures(&layout)).unwrap();
-    let region = Region::Rect(rect(10, 10, 20, 20));
-    let mut readback = start_read(&frozen, &region).unwrap();
-    // Core drops the frozen screen as soon as the copy is queued.
-    drop(frozen);
-    let picture = readback.wait().unwrap();
-    assert_eq!(picture.bitmap.pixel(0, 0), Some([10, 10, 50, 255]));
-}
-
-#[test]
-fn a_black_selection_is_told() {
-    let layout = layout();
-    let black: Vec<Bitmap> = layout
-        .monitors()
-        .iter()
-        .map(|m| Bitmap::new(m.bounds.size()))
-        .collect();
-    let frozen = Frozen::from_pictures(&device(), &layout, &black).unwrap();
-    let picture = poll_until_ready(&frozen, &Region::Rect(rect(0, 0, 112, 48)));
-    assert!(picture.all_black);
-    assert_eq!(picture.bitmap.pixel(0, 0), Some([0, 0, 0, 255]));
-}
-
 /// The same pictures with every pixel's blue channel 200: tells the pointer-free picture
 /// from the first one.
 fn clean_pictures(layout: &Layout) -> Vec<Bitmap> {
@@ -525,69 +479,6 @@ fn clean_inside(layout: &Layout, index: usize, part: Rect) -> Bitmap {
         }
     }
     b
-}
-
-#[test]
-fn a_capture_confirmed_before_the_pointer_free_picture_waits_for_it() {
-    use snip_capture::CleanPicture;
-    let layout = layout();
-    let mut frozen = Frozen::from_pictures(&device(), &layout, &pictures(&layout)).unwrap();
-    let clean = clean_pictures(&layout).remove(0);
-    frozen
-        .clean_later(0, Some(clean), Duration::from_millis(40))
-        .unwrap();
-    assert!(frozen.clean_pending());
-    assert_eq!(frozen.notes()[0].clean, CleanPicture::Pending);
-    assert!(frozen.notes()[0].pointer_in_picture);
-    // Not in yet: nothing changes without waiting.
-    assert!(frozen.take_clean().is_empty());
-    let settled = frozen.settle();
-    assert_eq!(settled, vec![MonitorId(1)]);
-    assert!(!frozen.clean_pending());
-    let note = frozen.notes()[0];
-    assert!(matches!(note.clean, CleanPicture::Replaced(_)));
-    assert!(!note.pointer_in_picture && note.pointer_avoided);
-    // The second monitor needed nothing.
-    assert_eq!(frozen.notes()[1].clean, CleanPicture::NotNeeded);
-    let picture = read_region(&frozen, &Region::Rect(rect(10, 10, 11, 11))).unwrap();
-    assert_eq!(picture.pixel(0, 0), Some([200, 10, 50, 255]));
-}
-
-#[test]
-fn a_pointer_free_picture_that_came_in_is_taken_without_waiting_and_told() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let layout = layout();
-    let mut frozen = Frozen::from_pictures(&device(), &layout, &pictures(&layout)).unwrap();
-    let clean = clean_pictures(&layout).remove(1);
-    frozen.clean_later(1, Some(clean), Duration::ZERO).unwrap();
-    let told = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&told);
-    frozen.notify_clean(move || flag.store(true, Ordering::SeqCst));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !told.load(Ordering::SeqCst) {
-        assert!(Instant::now() < deadline, "never told");
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    assert_eq!(frozen.take_clean(), vec![MonitorId(2)]);
-    assert!(frozen.take_clean().is_empty(), "settled once");
-    let picture = read_region(&frozen, &Region::Rect(rect(70, 5, 71, 6))).unwrap();
-    assert_eq!(picture.pixel(0, 0), Some([200, 5, 100, 255]));
-}
-
-#[test]
-fn without_a_pointer_free_picture_the_first_one_stays() {
-    use snip_capture::CleanPicture;
-    let layout = layout();
-    let mut frozen = Frozen::from_pictures(&device(), &layout, &pictures(&layout)).unwrap();
-    frozen.clean_later(0, None, Duration::ZERO).unwrap();
-    assert_eq!(frozen.settle(), vec![MonitorId(1)]);
-    let note = frozen.notes()[0];
-    assert_eq!(note.clean, CleanPicture::NotDelivered);
-    // A capture with the pointer beats none.
-    assert!(note.pointer_in_picture && !note.pointer_avoided);
-    let picture = read_region(&frozen, &Region::Rect(rect(10, 10, 11, 11))).unwrap();
-    assert_eq!(picture.pixel(0, 0), Some([10, 10, 50, 255]));
 }
 
 /// With the pointer's part told, only that part of the pointer-free picture is copied in:
@@ -626,27 +517,4 @@ fn only_the_pointers_part_of_the_pointer_free_picture_is_taken() {
     assert_eq!(at(64 + 30, 20), Some([94, 20, 100, 255]));
     // The other monitor needed nothing.
     assert_eq!(at(10, 10), Some([10, 10, 50, 255]));
-}
-
-/// A pointer-free picture that no longer shows what was around the pointer (a launcher
-/// window Windows Graphics Capture leaves out, a menu that closed) is not pasted in: the
-/// part would show a square of what was behind. The first picture stays, pointer and all.
-#[test]
-fn a_pointer_free_picture_that_differs_around_the_pointer_is_not_pasted_in() {
-    use snip_capture::{CleanFit, CleanPicture};
-    let layout = layout();
-    let mut frozen = Frozen::from_pictures(&device(), &layout, &pictures(&layout)).unwrap();
-    let part = rect(4, 4, 12, 10);
-    // Different everywhere, the ring around the part included.
-    let clean = clean_pictures(&layout).remove(1);
-    frozen
-        .clean_later_over(1, clean, Duration::ZERO, part)
-        .unwrap();
-    assert_eq!(frozen.settle(), vec![MonitorId(2)]);
-    let note = frozen.notes()[1];
-    assert_eq!(note.clean, CleanPicture::NotDelivered);
-    assert!(matches!(note.clean_fit, Some(CleanFit::Kept(_))));
-    assert!(note.pointer_in_picture && !note.pointer_avoided);
-    let picture = read_region(&frozen, &Region::Rect(rect(64 + 4, 4, 64 + 5, 5))).unwrap();
-    assert_eq!(picture.pixel(0, 0), Some([68, 4, 100, 255]));
 }

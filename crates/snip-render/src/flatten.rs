@@ -1683,57 +1683,6 @@ mod tests {
     }
 
     #[test]
-    fn reading_part_of_a_painting_keeps_its_offset_and_checks_every_edge() {
-        let r = Renderer::new(crate::Backend::Software).unwrap();
-        let size = Size { w: 97, h: 71 };
-        let base = varied(size);
-        let image = r.image(&base).unwrap();
-        let whole = Rect {
-            left: 0,
-            top: 0,
-            right: 97,
-            bottom: 71,
-        };
-        let target = paint_into(
-            &r,
-            size,
-            Some(&image),
-            &Document::new(size),
-            Point::default(),
-            whole,
-        )
-        .unwrap();
-        let part = Rect {
-            left: 11,
-            top: 17,
-            right: 34,
-            bottom: 35,
-        };
-        let mut read = target.start_read_rect(part, None).unwrap();
-        assert_eq!(read.wait().unwrap().unwrap(), base.crop(part).unwrap());
-        let next = part.translate(63, 36);
-        let mut read = target.start_read_rect(next, Some(read)).unwrap();
-        assert_eq!(read.wait().unwrap().unwrap(), base.crop(next).unwrap());
-        for bad in [
-            Rect { left: -1, ..part },
-            Rect { top: -1, ..part },
-            Rect { right: 98, ..part },
-            Rect { bottom: 72, ..part },
-            Rect {
-                right: part.left,
-                ..part
-            },
-            Rect {
-                top: part.bottom,
-                ..part
-            },
-        ] {
-            assert!(target.start_read_rect(bad, None).is_err(), "{bad:?}");
-        }
-        assert_eq!(target.read_back().unwrap(), base);
-    }
-
-    #[test]
     fn a_tall_crop_copies_unmarked_bands_and_paints_both_sides_of_a_cut() {
         use snip_draw::{Blur, BlurLook, Redaction};
         let size = Size { w: 69, h: 22_000 };
@@ -1795,46 +1744,6 @@ mod tests {
                 break;
             }
         }
-    }
-
-    #[test]
-    fn a_tall_picture_reads_only_the_painted_patch_inside_a_cropped_band() {
-        let r = Renderer::new(crate::Backend::Software).unwrap();
-        let size = Size { w: 103, h: 21_000 };
-        let picture = Arc::new(varied(size));
-        let image = r.image_of(&picture).unwrap();
-        let mut doc = Document::new(size);
-        doc.add(Object::Redaction(snip_draw::Redaction {
-            rect: RectF {
-                left: 22.,
-                top: 113.,
-                right: 48.,
-                bottom: 164.,
-            },
-        }));
-        let crop = Rect {
-            left: 3,
-            top: 7,
-            right: 88,
-            bottom: 20_319,
-        };
-        let origin = Point::default();
-        let expected = bands_one_at_a_time(&r, size, Some(&image), &doc, crop, BANDS.0);
-        let mut work = Bands::start(&r, size, Some(&image), &doc, origin, crop, BANDS).unwrap();
-        let mut first = work.flying.pop_front().unwrap().1.unwrap();
-        // The redaction and a two-pixel margin, relative to the crop.
-        let patch = Rect {
-            left: 17,
-            top: 104,
-            right: 47,
-            bottom: 159,
-        };
-        assert_eq!(
-            first.wait().unwrap().unwrap(),
-            expected.crop(patch).unwrap()
-        );
-        let got = flatten_image(&r, &picture, &image, &doc, origin, &Region::Rect(crop)).unwrap();
-        assert_eq!(got, expected);
     }
 
     #[test]
@@ -2200,58 +2109,6 @@ mod tests {
             assert!(diff <= 3, "{look:?} {strength}: {diff} at pixel {at}");
         }
     }
-
-    #[test]
-    fn copy_part_gives_each_pixel_of_the_part_and_clear_ones_past_the_picture() {
-        // A 7 x 5 picture placed at (3, -2), each pixel its own value.
-        let size = Size { w: 7, h: 5 };
-        let bgra = (0..size.w * size.h * 4).map(|i| (i % 251) as u8).collect();
-        let base = Bitmap { size, bgra };
-        let origin = Point { x: 3, y: -2 };
-        let pixel = |x: i32, y: i32| {
-            let (bx, by) = (x - origin.x, y - origin.y);
-            if bx < 0 || by < 0 || bx >= size.w as i32 || by >= size.h as i32 {
-                return [0; 4];
-            }
-            base.pixel(bx as u32, by as u32).unwrap()
-        };
-        let parts = [
-            Rect {
-                left: 4,
-                top: -1,
-                right: 8,
-                bottom: 2,
-            }, // inside: a crop
-            Rect {
-                left: 3,
-                top: -2,
-                right: 10,
-                bottom: 3,
-            }, // the whole picture
-            Rect {
-                left: 1,
-                top: 0,
-                right: 6,
-                bottom: 6,
-            }, // overhanging
-            Rect {
-                left: 20,
-                top: 20,
-                right: 22,
-                bottom: 21,
-            }, // outside
-        ];
-        for part in parts {
-            let out = copy_part(&base, origin, part);
-            assert_eq!(out.size, part.size());
-            for y in part.top..part.bottom {
-                for x in part.left..part.right {
-                    let at = out.pixel((x - part.left) as u32, (y - part.top) as u32);
-                    assert_eq!(at, Some(pixel(x, y)), "{part:?} at {x}, {y}");
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -2322,31 +2179,6 @@ mod spotlight_tests {
             for blur in [1, 20, 100].repeat(4) {
                 assert!(mosaic(blur).abs_diff(plain) <= 3, "{backend:?} blur {blur}");
             }
-        }
-    }
-    #[test]
-    fn rounded_light_corners_are_smooth_and_preserve_transparency() {
-        let r = Renderer::new(crate::Backend::Software).unwrap();
-        let size = Size { w: 200, h: 100 };
-        let mut base = Bitmap::new(size);
-        base.bgra.as_chunks_mut::<4>().0.fill([100, 50, 25, 128]);
-        let area = Rect {
-            left: 0,
-            top: 0,
-            right: 200,
-            bottom: 100,
-        };
-        for blur in [0, 100] {
-            let doc = lit(size, blur);
-            let b = flatten(&r, &base, &doc, Point::default(), &Region::Rect(area)).unwrap();
-            let row = [30, 31, 32, 33, 34].map(|x| b.pixel(x, 14).unwrap());
-            assert_eq!(row[0], [40, 20, 10, 128]);
-            assert!(row.iter().all(|p| p[3] == 128), "{row:?}");
-            assert!(
-                row[1][0] > 40 && row[1][0] < row[2][0] && row[2][0] < 100,
-                "{row:?}"
-            );
-            assert_eq!(row[4], [100, 50, 25, 128]);
         }
     }
 

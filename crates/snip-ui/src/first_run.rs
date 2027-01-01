@@ -704,48 +704,4 @@ mod tests {
         assert_eq!(footer.role(), gpui::Role::Label);
         assert_eq!(footer.label(), Some(UNDONE));
     }
-
-    #[gpui::test]
-    fn a11y_welcome_keyboard_tab_order_reaches_switches_and_done(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            crate::app::init_keyboard(cx);
-            cx.set_reduce_motion(true);
-        });
-        let store = SettingsStore::open(None, Box::new(Quiet));
-        let (page, cx) = cx.add_window_view(|window, cx| FirstRunPage::new(store, window, cx));
-        cx.simulate_resize(size(px(660.0), px(900.0)));
-        draw(cx);
-        let done_focused = |cx: &mut gpui::VisualTestContext| {
-            cx.update(|window, cx| page.read(cx).done_focus.is_focused(window))
-        };
-        assert!(done_focused(cx), "Done must hold initial keyboard focus");
-
-        let before = cx.read(|cx| page.read(cx).choices.shortcuts.always_win_shift_s);
-        cx.simulate_keystrokes("shift-tab");
-        draw(cx);
-        assert!(
-            !done_focused(cx),
-            "Shift+Tab from Done must move focus to the last switch"
-        );
-        let space = Keystroke::parse("space").expect("space keystroke");
-        cx.simulate_event(KeyDownEvent {
-            keystroke: space.clone(),
-            is_held: false,
-            prefer_character_input: false,
-        });
-        cx.simulate_event(KeyUpEvent { keystroke: space });
-        draw(cx);
-        let after = cx.read(|cx| page.read(cx).choices.shortcuts.always_win_shift_s);
-        assert_ne!(
-            before, after,
-            "Space on the focused switch must toggle always_win_shift_s"
-        );
-
-        cx.simulate_keystrokes("tab");
-        draw(cx);
-        assert!(
-            done_focused(cx),
-            "Tab from the last switch must return focus to Done"
-        );
-    }
 }

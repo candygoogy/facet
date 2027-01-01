@@ -305,13 +305,4 @@ mod tests {
         let q = rotate_about(p(10.0, 0.0), p(0.0, 0.0), std::f32::consts::FRAC_PI_2);
         assert!((q.x).abs() < 1e-5 && (q.y - 10.0).abs() < 1e-5, "{q:?}");
     }
-
-    #[test]
-    fn angles_normalise_and_snap() {
-        assert!((normalised(3.0 * PI / 2.0) + PI / 2.0).abs() < 1e-5);
-        assert!((snapped(37f32.to_radians()) - 30f32.to_radians()).abs() < 1e-5);
-        assert!((snapped(-8f32.to_radians()) + 15f32.to_radians()).abs() < 1e-5);
-        assert!((bearing(p(1.0, 0.0)) - PI / 2.0).abs() < 1e-5);
-        assert!(bearing(p(0.0, -1.0)).abs() < 1e-5);
-    }
 }

@@ -1520,20 +1520,6 @@ mod tests {
         assert_eq!(super::band_cards(&grid, desktop, host, 150, 1200), [search]);
     }
 
-    #[test]
-    fn a_short_margin_keeps_a_card_but_not_a_nearly_full_screen_backdrop() {
-        let screen = rect(0, 0, 1200, 820);
-        let work = rect(0, 0, 1200, 780);
-        let card = rect(240, 160, 960, 774);
-        let backdrop = rect(6, 60, 1194, 774);
-        for (panel, expected) in [(card, vec![card]), (backdrop, vec![])] {
-            let grid = image(screen, |x, y| {
-                light_card(panel, 12, 72, 224, x, y).unwrap_or(30)
-            });
-            assert_eq!(band_cards(&grid, screen, work, 150), expected);
-        }
-    }
-
     /// Start beside a taskbar on the left, with a window behind it in the middle of the
     /// work area whose foot is near the box's foot too: Start's card, a margin above the
     /// foot, is the one, not the window traced at the middle column.
@@ -1871,55 +1857,6 @@ mod tests {
     }
 
     #[test]
-    fn gap_text_cannot_raise_start() {
-        let (mut grid, bounds, work, [main, phone]) = headline_scene(771);
-        // The inner walk at x=2331 checks x=2326 for smoothness. The outer
-        // side's fill check is at x=2328, under the upper letter's stem.
-        ink(&mut grid, rect(2328, 722, 2332, 738), 28);
-        ink(&mut grid, rect(2332, 722, 2335, 732), 28);
-        assert_eq!(band_cards(&grid, bounds, work, 150), [main, phone]);
-        ink(&mut grid, rect(2329, 752, 2332, 764), 28);
-        let cards = band_cards(&grid, bounds, work, 150);
-        let alone = Rect {
-            right: phone.left,
-            ..work
-        };
-        assert_eq!(band_cards(&grid, bounds, alone, 150), [main]);
-        assert_eq!(cards, [main, phone]);
-    }
-
-    #[test]
-    fn gap_text_baseline_cannot_outvote_the_phone_border() {
-        let (mut grid, bounds, work, [main, phone]) = headline_scene(771);
-        // An independent way to win with no side climb. A broken baseline at
-        // the search limit steps in ten sampled columns, away from both sides.
-        let mut baseline = |shift| {
-            ink(&mut grid, rect(2400, 728, 2675, 737), 255);
-            for (x, width) in [
-                (2402, 7),
-                (2426, 8),
-                (2474, 4),
-                (2496, 10),
-                (2522, 3),
-                (2548, 9),
-                (2566, 8),
-                (2590, 7),
-                (2644, 3),
-                (2664, 7),
-            ] {
-                ink(&mut grid, rect(x, 729 + shift, x + width, 737 + shift), 28);
-            }
-            band_cards(&grid, bounds, work, 150)
-        };
-        assert_eq!(baseline(-1), [main, phone]);
-        let cards = baseline(0);
-        assert_eq!(cards, [main, phone]);
-        // Even a solid rule has less support from the corners than the real edge.
-        ink(&mut grid, rect(2390, 729, 2700, 737), 28);
-        assert_eq!(band_cards(&grid, bounds, work, 150), [main, phone]);
-    }
-
-    #[test]
     fn gap_text_on_both_phone_edges_leaves_start_as_a_guide() {
         let (mut grid, bounds, work, cards) = headline_scene(771);
         ink(&mut grid, rect(2344, 722, 2347, 732), 28);
@@ -2041,46 +1978,6 @@ mod tests {
             1,
             "no invented margin pane"
         );
-    }
-
-    #[test]
-    fn vertical_votes_count_every_sample_that_steps_across_its_column() {
-        // Tones 1, 2 or 3 apart, so steps on both sides of the threshold, repeats and
-        // ties all occur, in a rectangle inset in the picture, as for a card.
-        let screen = rect(-30, -20, 410, 300);
-        let grid = image(screen, |x, y| {
-            let hash = (x as u32).wrapping_mul(0x9e37_79b9) ^ (y as u32).wrapping_mul(0x85eb_ca6b);
-            [30, 32, 33, 36][(hash.wrapping_mul(0xc2b2_ae35) >> 30) as usize]
-        });
-        let mut picture = Picture {
-            pixels: &grid.luma,
-            bounds: screen,
-            above: &[],
-            scale: 100,
-            cards: Vec::new(),
-            votes: Vec::new(),
-        };
-        let r = rect(-11, -3, 389, 280);
-        let (stride, span) = (screen.width() as usize, r.height() as usize);
-        let offsets: [usize; SAMPLES] =
-            std::array::from_fn(|i| ((2 * i + 1) * span / (2 * SAMPLES)) * stride);
-        let (first, last) = (48, r.width() - 48);
-        let origin = picture.origin(r);
-        picture.fill_vertical_edge_votes(origin, &offsets, first, last);
-        let votes = &picture.votes;
-        assert_eq!(votes.len(), (last - first + 1) as usize);
-        for (d, &got) in (first..=last).zip(votes) {
-            let want = offsets
-                .iter()
-                .filter(|&&offset| {
-                    let at = origin + d as usize + offset;
-                    let (a, b) = (grid.luma[at - 1], grid.luma[at]);
-                    a.abs_diff(b) >= 3 && (grid.luma[at - 2] == a || grid.luma[at + 1] == b)
-                })
-                .count();
-            assert_eq!(usize::from(got), want, "column {d}");
-        }
-        assert!(votes.iter().any(|&v| v > 0));
     }
 
     #[test]

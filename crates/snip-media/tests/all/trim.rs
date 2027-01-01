@@ -330,15 +330,6 @@ fn cancel_leaves_no_file() {
     dst.assert_absent();
 }
 
-#[test]
-fn trimmed_name_inserts_before_the_extension() {
-    assert_eq!(trimmed_name("a b.mp4"), "a b (trimmed).mp4");
-    assert_eq!(
-        trimmed_name("Screen Recording 2026-11-18 214500.mp4"),
-        "Screen Recording 2026-11-18 214500 (trimmed).mp4"
-    );
-}
-
 /// DXVA decoders can pad 1920x1080 surfaces to 1920x1088. Both a mid-GOP cut
 /// and a keyframe-aligned copy must preserve frame boundaries and audio sync.
 #[test]

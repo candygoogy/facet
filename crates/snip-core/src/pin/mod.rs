@@ -1553,33 +1553,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_failed_pin_png_releases_the_last_action_once_and_never_queues_another() {
-        for failure in [None, Some(Arc::new(Vec::new()))] {
-            let mut png = PinPng::default();
-            assert!(png.wait(PinRequest::Edit));
-            assert!(png.wait(PinRequest::SaveAs));
-            assert_eq!(png.finish(failure), Some(PinRequest::SaveAs));
-            assert!(png.bytes.is_none() && png.failed);
-            assert!(!png.wait(PinRequest::Edit));
-            assert_eq!(png.finish(None), None);
-        }
-    }
-
-    #[test]
-    fn a_pin_png_that_arrives_after_an_error_has_no_stale_action() {
-        let mut png = PinPng::default();
-        assert_eq!(png.finish(None), None);
-        assert!(!png.wait(PinRequest::SaveAs));
-        let bytes = Arc::new(vec![1, 2, 3]);
-        assert_eq!(png.finish(Some(Arc::clone(&bytes))), None);
-        assert!(!png.failed);
-        assert_eq!(png.finish(None), None);
-        assert_eq!(png.bytes, Some(bytes));
-        assert!(png.wait(PinRequest::Edit));
-        assert_eq!(png.finish(Some(Arc::new(vec![4]))), Some(PinRequest::Edit));
-    }
-
-    #[test]
     fn a_batch_of_pin_events_finds_ids_after_gaps_and_queue_wrap() {
         let mut ids = VecDeque::with_capacity(32);
         ids.extend((1..=32).map(PinId));

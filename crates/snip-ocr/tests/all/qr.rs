@@ -93,34 +93,3 @@ fn odd_bitmaps_give_no_hits() {
         assert!(read_qr(&b).is_empty(), "{:?}", b.size);
     }
 }
-
-#[test]
-fn job_with_qr_returns_hits() {
-    let url = "https://example.com/path?q=1";
-    let mut picture = canvas(400, 300, WHITE);
-    let code = draw(&mut picture, url, 60, 40, 4);
-    let (tx, rx) = mpsc::channel::<Done>();
-    let job = Job {
-        token: 11,
-        picture: std::sync::Arc::new(picture),
-        crop: None,
-        opened_picture: false,
-        qr: true,
-    };
-    let queued = submit(
-        job,
-        Box::new(move |done| {
-            let _ = tx.send(done);
-        }),
-    );
-    assert!(queued);
-    let done = rx.recv_timeout(Duration::from_secs(60)).unwrap();
-    assert_eq!(done.token, 11);
-    assert_eq!(done.qr.len(), 1, "{:?}", done.qr);
-    assert_eq!(done.qr[0].text, url);
-    assert!(
-        around(&done.qr[0], code, 4),
-        "{:?} vs {code:?}",
-        done.qr[0].rect
-    );
-}

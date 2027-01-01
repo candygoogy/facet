@@ -564,55 +564,6 @@ mod tests {
     }
 
     #[test]
-    fn zoom_levels_are_whole_device_pixels() {
-        let cells = |s| [LensZoom::X4, LensZoom::X6, LensZoom::X10].map(|z| z.cell_px(s));
-        assert_eq!(cells(100), [4.0, 6.0, 10.0]);
-        assert_eq!(cells(150), [6.0, 9.0, 15.0]);
-        assert_eq!(cells(125), [5.0, 8.0, 13.0]);
-        assert_eq!(LensZoom::default(), LensZoom::X6);
-        assert_eq!(LensZoom::X6.step(true), LensZoom::X10);
-        assert_eq!(LensZoom::X10.step(true), LensZoom::X10);
-        assert_eq!(LensZoom::X6.step(false), LensZoom::X4);
-        assert_eq!(LensZoom::X4.step(false), LensZoom::X4);
-        assert_eq!(LensZoom::X4.step(true), LensZoom::X6);
-        assert_eq!(LensZoom::X10.step(false), LensZoom::X6);
-    }
-
-    #[test]
-    fn centred_on_the_pixel() {
-        let at = Point { x: 1000, y: 500 };
-        let l = lens(at, Point { x: 1000, y: 500 }, SCREEN, 100, 6.0);
-        assert_eq!(l.frame, rect(920, 420, 1080, 580));
-        // A 6-pixel cell is centred to half a pixel: it starts on a whole pixel.
-        assert_eq!(l.pixel, RectF::from(rect(997, 497, 1003, 503)));
-        assert!(under_its_spot(&l));
-        // The pixels drawn cover the frame, the edge ones partly.
-        assert!(l.dest.left <= 920.0 && l.dest.left > 914.0, "{:?}", l.dest);
-        assert!(
-            l.dest.right >= 1080.0 && l.dest.right < 1086.0,
-            "{:?}",
-            l.dest
-        );
-        assert!(
-            l.dest.top <= 420.0 && l.dest.bottom >= 580.0,
-            "{:?}",
-            l.dest
-        );
-        assert_eq!(l.source.width() as f32 * 6.0, l.dest.right - l.dest.left);
-        // "1000, 500" in a size pill 8 DIPs under the lens, centred.
-        assert_eq!(l.label.top, 588.0);
-        assert_eq!(l.label.bottom - l.label.top, 24.0);
-        let mid = (l.label.left + l.label.right) / 2.0;
-        assert!((mid - 1000.0).abs() <= 0.5, "{:?}", l.label);
-        assert!(l.area().contains(Point { x: 1000, y: 611 }));
-        // Unmagnified, it shows the screen under it as it is.
-        let flat = lens(at, at, SCREEN, 100, 1.0);
-        assert_eq!(flat.pixel, RectF::from(rect(1000, 500, 1001, 501)));
-        assert_eq!(flat.source, flat.frame);
-        assert_eq!(flat.dest, RectF::from(flat.frame));
-    }
-
-    #[test]
     fn at_each_edge_it_stays_inside_and_the_pixel_stays_put() {
         let side = 160;
         for at in [

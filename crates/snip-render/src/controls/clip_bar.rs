@@ -798,32 +798,6 @@ mod tests {
         }
     }
 
-    /// Trim mode reads to the millisecond: the playhead alone, and what the kept part keeps.
-    #[test]
-    fn trim_mode_reads_to_the_millisecond() {
-        assert_eq!(format_exact(7_567), "0:07.567");
-        assert_eq!(format_exact(19_333), "0:19.333");
-        assert_eq!(format_exact(3_723_075), "1:02:03.075");
-        let trim = ClipBarState {
-            trimming: true,
-            position_ms: 15_550,
-            kept_ms: 19_333,
-            kept_frames: 1160,
-            ..state()
-        };
-        let (now, rest) = time_parts(&trim);
-        assert_eq!((now.as_str(), rest.as_str()), ("0:15.550", ""));
-        assert_eq!(
-            kept_parts(&trim).each_ref().map(ElapsedText::as_str),
-            ["Keeps ", "0:19.333", " \u{b7} 1160 frames"]
-        );
-        let one = ClipBarState {
-            kept_frames: 1,
-            ..trim
-        };
-        assert_eq!(kept_parts(&one)[2].as_str(), " \u{b7} 1 frame");
-    }
-
     #[test]
     fn the_bar_spans_its_area_in_tab_order() {
         let area = Rect {

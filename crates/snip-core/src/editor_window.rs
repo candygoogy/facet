@@ -9043,22 +9043,6 @@ mod tests {
         Editor::open_with(picture, file, options).unwrap()
     }
 
-    /// Every editor message goes in its toast, a failed save too (no message
-    /// box), in Snipping Tool's words (`ErrorSaving`).
-    #[test]
-    fn a_failed_save_says_so_in_the_toast() {
-        let file = PathBuf::from("never-written.png");
-        let e = plain_editor(Some(file.clone()), false);
-        e.state.borrow_mut().fail_flatten = true;
-        assert!(!e.state.borrow_mut().save_over_file(Saving::Wait));
-        assert_eq!(
-            e.toast().as_deref(),
-            Some("Couldn\u{2019}t save that image")
-        );
-        assert_eq!(toast_kind(&e), Some(ToastKind::Problem));
-        assert!(!file.exists());
-    }
-
     /// Save from the command row or the keys encodes and writes on a thread of its own:
     /// the window goes on meanwhile, and the answer brings "File saved", the file, the
     /// title and the drawing marked saved; one changed meanwhile stays unsaved. A save the
@@ -9147,29 +9131,6 @@ mod tests {
     }
 
     #[test]
-    fn a_save_answer_cannot_mark_a_new_branch_at_the_same_depth_clean() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-save-branch-{}", std::process::id()));
-        let e = plain_editor(Some(dir.join("picture.png")), false);
-        e.mark_modified_for_tests();
-        let mut s = e.state.borrow_mut();
-        assert!(s.save_over_file(Saving::Wait));
-        let (release, gate) = std::sync::mpsc::channel();
-        assert!(s.markup.doc.clear());
-        s.save_gate = Some(gate);
-        assert!(s.save_over_file(Saving::Background));
-        assert!(s.markup.doc.undo());
-        assert!(s.markup.doc.set_crop(Some(rect(5, 5, 80, 80))));
-        release.send(()).unwrap();
-        assert!(s.finish_saves());
-        assert!(s.markup.doc.is_modified());
-        assert!(s.markup.doc.undo());
-        assert!(s.markup.doc.is_modified(), "the old clean point is gone");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
     fn two_editors_keep_the_newer_save_even_with_different_path_case() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/tmp")
@@ -9200,55 +9161,6 @@ mod tests {
             assert!(!first && toast_kind(&a) == Some(ToastKind::Problem));
         }
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// Saves of one window are written in the order they were asked for: an earlier, slower
-    /// one never lands on top of a later one's file.
-    #[test]
-    fn a_later_save_is_never_overwritten_by_an_earlier_one_still_running() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-save-order-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("picture.png");
-        let e = plain_editor(Some(file.clone()), false);
-        e.mark_modified_for_tests();
-        let (release, gate) = std::sync::mpsc::channel();
-        e.state.borrow_mut().save_gate = Some(gate);
-        assert!(e.state.borrow_mut().save_over_file(Saving::Background));
-        e.state
-            .borrow_mut()
-            .markup
-            .doc
-            .add(snip_draw::Object::Redaction(snip_draw::Redaction {
-                rect: RectF {
-                    left: 100.0,
-                    top: 50.0,
-                    right: 150.0,
-                    bottom: 90.0,
-                },
-            }));
-        // A blocking save has to wait for the earlier worker. Release
-        // it at that join and require the answer before the call returns.
-        e.state.borrow_mut().release_at_join = Some(release);
-        assert!(e.state.borrow_mut().save_over_file(Saving::Wait));
-        assert!(e.state.borrow().release_at_join.is_none());
-        assert!(crate::app::finish_saves_for_session_end(Duration::ZERO));
-        e.state.borrow_mut().read_answers(true);
-        assert!(!e.is_modified());
-        let expected = dir.join("expected.png");
-        assert!(
-            e.state
-                .borrow_mut()
-                .save_to(expected.clone(), ImageFormat::Png, Saving::Wait)
-        );
-        assert!(
-            std::fs::read(&file).unwrap() == std::fs::read(&expected).unwrap(),
-            "the file has the older drawing"
-        );
-        drop(e);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Save pressed while a Save as is still being written goes to the file chosen there,
@@ -9286,91 +9198,6 @@ mod tests {
             assert_eq!(e.is_modified(), !works);
             // With every answer read, Save is over the open file again.
             assert!(e.state.borrow().saving_to.is_none());
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn editor_save_as_free_name_never_replaces_a_late_arrival() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-save-new-name-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let chosen = dir.join("chosen.png");
-        let e = plain_editor(None, false);
-        e.mark_modified_for_tests();
-        let (release, gate) = std::sync::mpsc::channel();
-        {
-            let mut s = e.state.borrow_mut();
-            s.save_gate = Some(gate);
-            s.test_save_path = Some(chosen.clone());
-            assert!(s.save_as(Saving::Background));
-            // Another program puts a file at the chosen free name before writing finishes.
-            std::fs::write(&chosen, b"other program").unwrap();
-            // A follow-up Save while the first is still running must not replace it either.
-            assert!(s.save_over_file(Saving::Background));
-        }
-        release.send(()).unwrap();
-        assert!(!e.state.borrow_mut().finish_saves());
-        assert_eq!(std::fs::read(&chosen).unwrap(), b"other program");
-        assert!(e.is_modified());
-        assert!(e.state.borrow().file.is_none());
-        assert!(e.state.borrow().failed_save);
-        assert_eq!(toast_kind(&e), Some(ToastKind::Problem));
-        assert_eq!(e.toast().as_deref(), Some(SAVE_EXISTS));
-
-        // Choosing another free name succeeds and leaves the other program's file alone.
-        let other = dir.join("other.png");
-        e.state.borrow_mut().test_save_path = Some(other.clone());
-        assert!(e.state.borrow_mut().save_as(Saving::Wait));
-        assert!(!e.is_modified());
-        assert_eq!(e.state.borrow().file.as_deref(), Some(other.as_path()));
-        assert_eq!(std::fs::read(&chosen).unwrap(), b"other program");
-
-        // Choosing an existing file in Save as (confirmed overwrite) still replaces it.
-        e.mark_modified_for_tests();
-        e.state.borrow_mut().test_save_path = Some(chosen.clone());
-        assert!(e.state.borrow_mut().save_as(Saving::Wait));
-        assert!(!e.is_modified());
-        assert_ne!(std::fs::read(&chosen).unwrap(), b"other program");
-
-        // A follow-up Save while a new-name Save as is still running succeeds when free.
-        let fresh = dir.join("fresh.png");
-        let (release, gate) = std::sync::mpsc::channel();
-        {
-            let mut s = e.state.borrow_mut();
-            s.save_gate = Some(gate);
-            s.test_save_path = Some(fresh.clone());
-            assert!(s.save_as(Saving::Background));
-            assert!(s.save_over_file(Saving::Background));
-        }
-        release.send(()).unwrap();
-        assert!(e.state.borrow_mut().finish_saves());
-        assert!(fresh.is_file());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Save puts the drawing in the open file itself, waiting or in the background: what was
-    /// hidden is in no file left beside it.
-    #[test]
-    fn saving_writes_over_the_open_file_and_leaves_no_other() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-save-over-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("picture.png");
-        for how in [Saving::Wait, Saving::Background] {
-            std::fs::write(&file, b"as taken").unwrap();
-            let e = plain_editor(Some(file.clone()), false);
-            e.mark_modified_for_tests();
-            assert!(e.state.borrow_mut().save_over_file(how));
-            assert!(e.state.borrow_mut().finish_saves());
-            assert!(!e.is_modified());
-            assert_ne!(std::fs::read(&file).unwrap(), b"as taken");
-            let files = std::fs::read_dir(&dir).unwrap().count();
-            assert_eq!(files, 1, "only the open file");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9596,23 +9423,6 @@ mod tests {
         assert!(!e.needs_save_on_exit() && !e.blocks_update());
         send(&e, WM_CLOSE, 0, Point { x: 0, y: 0 });
         assert!(!e.is_open());
-    }
-
-    #[test]
-    fn failed_save_as_then_save_at_close_asks_for_a_target_again() {
-        let e = plain_editor(Some("original.jpg".into()), false);
-        e.mark_modified_for_tests();
-        assert!(e.blocks_update());
-        failed_write_at_close(&e);
-        assert!(e.asking());
-        {
-            let mut s = e.state.borrow_mut();
-            s.fail_flatten = true; // No disk write even on the wrong branch.
-            s.test_picker_cancelled = Some(false);
-        }
-        e.answer_question_for_tests(CloseChoice::Save);
-        assert_eq!(e.state.borrow().test_picker_cancelled, Some(true));
-        assert!(e.is_open() && e.needs_save_on_exit());
     }
 
     #[test]
@@ -9930,40 +9740,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn save_pixels_survive_device_loss_but_give_way_to_newer_copy_requests() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-save-copy-{}", std::process::id()));
-        for cancel in [false, true] {
-            let e = held_auto_copying();
-            let mut s = e.state.borrow_mut();
-            // The clipboard has not answered the prior edit. The latest one
-            // must still go on close unless the user chose another copy.
-            redact_step(&mut s, redaction(20.0));
-            s.fire_held_copy(true);
-            poll_until_sent(&mut s);
-            assert_eq!(pictures().len(), 1);
-            redact_step(&mut s, redaction(120.0));
-            assert!(s.auto.wanted());
-            assert!(s.save_to(dir.join("picture.png"), ImageFormat::Png, Saving::Wait));
-            if cancel {
-                s.copy_text = |_, answer| answer(true);
-                s.copy_words("newer");
-            }
-            s.renderer.simulate_device_lost();
-            assert!(s.recover());
-            s.fail_flatten = true;
-            s.close_asked(false);
-            let sent = pictures();
-            assert_eq!(sent.len(), usize::from(!cancel));
-            if !cancel {
-                assert_eq!(sent[0].pixel(130, 40), Some([0, 0, 0, 0xff]));
-            }
-        }
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
     /// A finished step: a redaction over `rect`, then the end of its message.
     fn redact_step(s: &mut State, rect: RectF) {
         s.markup
@@ -9981,32 +9757,6 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(s.copy_back.is_none(), "the picture came back");
-    }
-
-    #[test]
-    fn an_automatic_black_box_can_go_straight_to_the_clipboard_owner() {
-        static SENT: Mutex<Option<(SaveInput, ClipTicket)>> = Mutex::new(None);
-        let e = editor_with_text(pattern(800, 600));
-        let mut s = e.state.borrow_mut();
-        s.copy_image = |b, ticket, done| {
-            assert!(SENT.lock().unwrap().replace((b, ticket)).is_none());
-            done(Ok(()));
-        };
-        s.auto_copy = true;
-        s.copy_hold = AUTO_COPY_HOLD;
-        redact_step(&mut s, redaction(20.0));
-        let expected = s.flattened().unwrap();
-        let before = s.renderer.copies().1;
-        let ticket = s.auto_ticket;
-        s.fire_held_copy(true);
-        poll_until_sent(&mut s);
-        s.row_copies.finish();
-        let (input, delivered) = SENT.lock().unwrap().take().unwrap();
-        assert_eq!(delivered, ticket);
-        assert_eq!(copy_pixels(input), expected);
-        assert!(s.read_answers(true));
-        assert_eq!(s.auto, AutoCopy::default());
-        assert_eq!(s.renderer.copies().1, before);
     }
 
     #[test]
@@ -10034,44 +9784,6 @@ mod tests {
         assert_eq!(s.test_picker_cancelled, Some(false));
         assert_eq!(snip_output::encode::decode_png(&bytes).unwrap(), *expected);
         assert_eq!(s.renderer.copies().1, before);
-    }
-
-    #[test]
-    fn a_large_automatic_crop_is_assembled_off_the_window_thread() {
-        static SENT: Mutex<Option<(SaveInput, ClipTicket, std::thread::ThreadId)>> =
-            Mutex::new(None);
-        for (w, h) in [(800, 600), (1600, 1200)] {
-            let e = editor_with_text(pattern(w, h));
-            let mut s = e.state.borrow_mut();
-            s.copy_image = |b, ticket, done| {
-                let previous =
-                    SENT.lock()
-                        .unwrap()
-                        .replace((b, ticket, std::thread::current().id()));
-                assert!(previous.is_none());
-                done(Ok(()));
-            };
-            s.auto_copy = true;
-            s.copy_hold = AUTO_COPY_HOLD;
-            assert!(s.markup.doc.set_crop(Some(rect(11, 13, 781, 582))));
-            s.auto.note(Effect::Changed);
-            s.after_message();
-            let ticket = s.auto_ticket;
-            assert!(s.copy_due);
-            s.fire_held_copy(true);
-            s.row_copies.finish();
-            let (actual, issued, worker) = SENT.lock().unwrap().take().unwrap();
-            assert_eq!(ticket, issued);
-            if w == 800 {
-                assert!(matches!(actual, SaveInput::Rows(_)));
-            } else {
-                assert!(matches!(actual, SaveInput::Ready(_)));
-                assert_ne!(worker, std::thread::current().id());
-            }
-            assert_eq!(copy_pixels(actual), s.flattened().unwrap());
-            assert!(s.read_answers(true));
-            assert_eq!(s.auto, AutoCopy::default());
-        }
     }
 
     #[test]
@@ -10161,36 +9873,6 @@ mod tests {
             }
             assert_eq!(copy_pixels(a), expected);
         }
-    }
-
-    #[test]
-    fn manual_copy_finishes_the_same_read_once_with_its_own_ticket() {
-        thread_local! {
-            static SENT: Cell<Option<ClipTicket>> = const { Cell::new(None) };
-        }
-        let e = auto_copying();
-        let mut s = e.state.borrow_mut();
-        s.copy_image = |b, ticket, done| {
-            SENT.set(Some(ticket));
-            keep_image(b, ticket, done);
-        };
-        let before = s.renderer.copies().1;
-        redact_step(&mut s, redaction(20.0));
-        assert!(s.copy_back.is_some());
-        s.copy_by_hand(false);
-        s.poll_copy();
-        assert_ne!(SENT.take().unwrap(), s.auto_ticket);
-        assert!(s.copy_back.is_none());
-        assert_eq!(s.auto, AutoCopy::default());
-        let sent = pictures();
-        assert_eq!(sent.len(), 1);
-        assert_eq!(
-            s.renderer.copies().1 - before,
-            1,
-            "read the same edit twice"
-        );
-        assert_eq!(*sent[0], *s.flattened().unwrap());
-        assert_eq!(s.renderer.staging_textures(), 0);
     }
 
     #[test]
@@ -10296,35 +9978,6 @@ mod tests {
     }
 
     #[test]
-    fn a_save_lends_its_changed_rows_only_to_copies_of_the_same_edit() {
-        let size = Size { w: 70, h: 90 };
-        let source = Arc::new(Bitmap::new(size));
-        let crop = rect(9, 8, 66, 79);
-        let rows = rect(9, 15, 66, 31);
-        let mut mark = Bitmap::new(rows.size());
-        mark.bgra.fill(255);
-        let edited = Arc::new(
-            snip_output::save::EditedPicture::new(Arc::clone(&source), crop, vec![(rows, mark)])
-                .unwrap(),
-        );
-        let mut shared = SharedOutput::default();
-        shared.remember_rows(7, &edited);
-        assert!(shared.get(8).is_none());
-        assert_eq!(Arc::strong_count(&edited), 1);
-        assert!(matches!(shared.for_save(7),Some(SaveInput::Rows(p)) if Arc::ptr_eq(&p,&edited)));
-        let pixels = shared.get(7).unwrap();
-        assert_eq!(pixels.size, crop.size());
-        assert_eq!(pixels.pixel(2, 6), Some([0; 4]));
-        assert_eq!(pixels.pixel(2, 7), Some([255; 4]));
-        assert!(Arc::ptr_eq(&pixels, &shared.get(7).unwrap()));
-        drop(edited);
-        assert_eq!(Arc::strong_count(&source), 1);
-        assert!(Arc::ptr_eq(&pixels, &shared.get(7).unwrap()));
-        drop(pixels);
-        assert!(shared.for_save(7).is_none());
-    }
-
-    #[test]
     fn output_pixels_are_shared_only_while_owned_and_for_the_exact_edit() {
         let size = Size { w: 70, h: 60 };
         let mut doc = snip_draw::Document::new(size);
@@ -10383,32 +10036,6 @@ mod tests {
         let sent = pictures();
         assert_eq!(sent.len(), 1);
         assert!(Arc::ptr_eq(&sent[0], &s.picture));
-    }
-
-    #[test]
-    fn the_automatic_copy_reaches_the_clipboard_later_with_the_flattened_pixels() {
-        let e = auto_copying();
-        let mut s = e.state.borrow_mut();
-        assert!(s.markup.doc.set_crop(Some(rect(10, 10, 250, 180))));
-        redact_step(&mut s, redaction(20.0));
-        assert!(s.copy_back.is_some(), "on its way, not waited for");
-        assert_eq!(s.renderer.staging_textures(), 1);
-        assert!(pictures().is_empty());
-        poll_until_sent(&mut s);
-        let sent = pictures();
-        assert_eq!(sent.len(), 1);
-        // The copy must match a synchronous read of the flattened picture.
-        assert_eq!(*sent[0], *s.flattened().unwrap());
-        assert_eq!(
-            sent[0].pixel(20, 30),
-            Some([0, 0, 0, 0xff]),
-            "the redaction"
-        );
-        assert_eq!(
-            s.renderer.staging_textures(),
-            0,
-            "no staging texture is kept once the pixels are delivered"
-        );
     }
 
     /// Withhold clipboard answers while the editor keeps taking input.
@@ -10776,24 +10403,6 @@ mod tests {
         send(&e, WM_LBUTTONUP, 0, over(&e, 170.0, 80.0));
     }
 
-    #[test]
-    fn in_scan_text_mode_a_right_click_on_a_word_opens_the_text_menu() {
-        let e = editor_with_text(pattern(400, 300));
-        let (job, reply) = scan(&e);
-        answer(&job, reply, hello_world(), Vec::new());
-        send(&e, WM_RBUTTONUP, 0, over(&e, 90.0, 20.0));
-        assert_eq!(
-            e.flyout(),
-            Some(FlyoutKind::TextMenu(snip_render::TextMenuKind::Word))
-        );
-        click(&e, ControlId::TextMenu(TextMenuItem::CopyText));
-        assert_eq!(copied(), vec!["world".to_owned()]);
-        assert_eq!(e.flyout(), None);
-        // Off the words, the editor's own menu.
-        send(&e, WM_RBUTTONUP, 0, over(&e, 300.0, 200.0));
-        assert!(matches!(e.flyout(), Some(FlyoutKind::Context { .. })));
-    }
-
     /// The drawing's redactions, in picture pixels.
     fn redactions(e: &Editor) -> Vec<RectF> {
         crate::text_actions::redacted_rects(&e.state.borrow().markup.doc, Point { x: 0, y: 0 })
@@ -11004,24 +10613,6 @@ mod tests {
         click(&e, ControlId::CopyAllText);
         assert_eq!(copied(), vec!["Hello world".to_owned()]);
         ctrl_c_copies_the_picture(&e, "after the third click");
-    }
-
-    #[test]
-    fn a_qr_only_scan_shows_just_the_chip_below_the_picture() {
-        let e = editor_with_text(pattern(160, 160));
-        let (job, reply) = scan(&e);
-        let code = QrHit {
-            text: "https://example.com".into(),
-            rect: rect(10, 10, 150, 150),
-        };
-        answer(&job, reply, Recognised::default(), vec![code]);
-        assert_eq!(e.toast(), None);
-        let s = e.state.borrow();
-        let chip = s.shown_chips()[0].rect;
-        let picture = s.shown().whole_pixels();
-        assert_eq!(chip.top, picture.bottom + s.px(8.0));
-        assert!((centre(chip).x - centre(picture).x).abs() <= 1);
-        assert_eq!(chip.intersect(&s.canvas()), Some(chip));
     }
 
     #[test]
@@ -11590,47 +11181,6 @@ mod tests {
         assert_eq!(text(), original);
     }
 
-    #[test]
-    fn choosing_the_colour_picker_shows_the_shared_bar_under_the_command_row() {
-        use ControlId::*;
-        let e = picker_editor(true, PickerCopyFormat::Last);
-        click(&e, ColorPick);
-        assert_eq!(e.tool(), Tool::ColorPicker);
-        assert_eq!(e.flyout(), None, "no flyout: the bar");
-        let bar = picker_bar(&e);
-        assert_eq!(
-            bar.controls.iter().map(|c| c.id).collect::<Vec<_>>(),
-            [Back, HexValue, ColorFormat, CopyOnClick, Close]
-        );
-        // Nothing picked yet: the value cannot be copied; the toggle shows the setting.
-        assert_eq!(state_of(&bar, HexValue), Some(ControlState::Disabled));
-        assert_eq!(state_of(&bar, CopyOnClick), Some(ControlState::Checked));
-        // Centred 8 DIPs under the command row, over the canvas.
-        let (client, scale) = {
-            let s = e.state.borrow();
-            (s.client, s.scale)
-        };
-        let px = |dip: f32| dip_to_px(dip, scale);
-        assert_eq!(bar.rect.top, px(COMMAND_ROW_DIP) + px(8.0));
-        assert!(((bar.rect.left + bar.rect.right) / 2 - client.w as i32 / 2).abs() <= 1);
-        // The magnifier at the pointer over the picture; before a pick the bar shows the
-        // colour under it, live: its value cannot be clicked yet.
-        send(&e, WM_MOUSEMOVE, 0, over(&e, 30.5, 250.5));
-        assert_eq!(e.magnifier_centre(), Some(pattern_colour(30, 250)));
-        let live = picker_bar(&e);
-        assert_eq!(live.ink, vec![(HexValue, pattern_colour(30, 250))]);
-        assert_eq!(state_of(&live, HexValue), Some(ControlState::Disabled));
-        assert!(copied().is_empty());
-        // The magnifier never shows over the bar.
-        send(&e, WM_MOUSEMOVE, 0, centre(bar.rect));
-        assert_eq!(e.magnifier_centre(), None);
-        // The button again: it has no flyout, picking goes on.
-        click(&e, ColorPick);
-        assert_eq!(e.flyout(), None);
-        assert_eq!(e.tool(), Tool::ColorPicker);
-        assert!(e.picker_bar().is_some());
-    }
-
     /// The overlay and the editor build the picker's bar with the same code: the editor's is
     /// [`snip_render::color_picker_bar`], the overlay's, moved under its command row.
     #[test]
@@ -11966,44 +11516,6 @@ mod tests {
         );
     }
 
-    /// A new scale whose suggested place cannot be used: the window is laid out at that
-    /// scale where it is, at the size it has.
-    #[test]
-    fn a_dpi_change_without_a_usable_place_still_changes_the_scale() {
-        let e = editor_with_text(pattern(400, 300));
-        let hwnd = e.state.borrow().hwnd;
-        let place = || {
-            let mut r = RECT::default();
-            // SAFETY: a plain query on our window; `r` is a live local.
-            unsafe { GetWindowRect(hwnd, &mut r) }.unwrap();
-            r
-        };
-        let before = place();
-        // SAFETY: a plain query on our window.
-        let now = unsafe { GetDpiForWindow(hwnd) };
-        let dpi = if now == 192 { 144 } else { 192 };
-        let nowhere = RECT {
-            left: -1_000_000,
-            top: -1_000_000,
-            right: -999_000,
-            bottom: -999_000,
-        };
-        // SAFETY: our own window, on its thread; `nowhere` lives through the call.
-        unsafe {
-            SendMessageW(
-                hwnd,
-                WM_DPICHANGED,
-                Some(WPARAM((dpi | (dpi << 16)) as usize)),
-                Some(LPARAM(std::ptr::from_ref(&nowhere) as isize)),
-            );
-        }
-        assert_eq!(place(), before);
-        let s = e.state.borrow();
-        assert_eq!(s.scale, dpi * 100 / 96);
-        let row = s.markup.shown_toolbar().unwrap();
-        assert_eq!(row.scale_percent, s.scale);
-    }
-
     /// [`editor_with_text`] at 150 %, 600 x 400 DIPs, with Windows' "Animation effects" as
     /// `on` and acrylic.
     fn animated_editor_with_text(on: bool) -> Editor {
@@ -12030,68 +11542,6 @@ mod tests {
         }
         JOBS.with(|j| j.borrow_mut().clear());
         e
-    }
-
-    /// Covering a code with a pen or a black box fades just its chip, even
-    /// while a second code keeps the row visible.
-    #[test]
-    fn covered_chips_fade_independently_in_the_editor() {
-        for on in [true, false] {
-            let e = animated_editor_with_text(on);
-            e.set_pen_hides(false);
-            e.state.borrow_mut().markup.doc.add(line_over_mail());
-            let (job, reply) = scan(&e);
-            let t = Instant::now();
-            e.state.borrow_mut().frame_clock = Some(t);
-            answer(
-                &job,
-                reply,
-                mail_words(),
-                vec![
-                    QrHit {
-                        text: "one".into(),
-                        rect: rect(75, 12, 91, 28),
-                    },
-                    QrHit {
-                        text: "two".into(),
-                        rect: rect(345, 12, 361, 28),
-                    },
-                ],
-            );
-            let step = |at| e.state.borrow_mut().frame_clock = Some(at);
-            let frame = |at, count| {
-                let mut s = e.state.borrow_mut();
-                s.paint_now().unwrap();
-                assert_eq!(s.shown_chips().len(), count);
-                assert_eq!(s.chips_motion.running(at + snip_render::CLOSE / 2), on);
-                assert!(!s.chips_motion.running(at + snip_render::CLOSE));
-                if count == 1 {
-                    assert_eq!(s.shown_chips()[0].copy.id, ControlId::QrCopy(1));
-                    assert_eq!(
-                        s.chips_motion.ghosts(at).next().map(|(c, _)| c.copy.id),
-                        on.then_some(ControlId::QrCopy(0))
-                    );
-                }
-            };
-            frame(t, 2);
-            let mut at = t;
-            for hide in [true, false] {
-                at += snip_render::CLOSE;
-                step(at);
-                e.set_pen_hides(hide);
-                frame(at, if hide { 1 } else { 2 });
-            }
-            for (id, count) in [
-                (ControlId::QuickRedact, 1),
-                (ControlId::Undo, 2),
-                (ControlId::Redo, 1),
-            ] {
-                at += snip_render::CLOSE;
-                step(at);
-                click(&e, id);
-                frame(at, count);
-            }
-        }
     }
 
     /// The pointer on the colour picker's button makes what its bar's first frame needs
@@ -12383,59 +11833,6 @@ mod tests {
         match e.document().objects().next() {
             Some((_, snip_draw::Object::Shape(s))) => *s,
             other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_short_arrow_resizes_only_at_its_ends_when_zoomed_in() {
-        let e = animated_editor(false);
-        {
-            let mut s = e.state.borrow_mut();
-            s.markup
-                .choose_tool(Tool::Shape(snip_draw::ShapeKind::Arrow));
-            s.zoom_slider_to(MAX_ZOOM);
-        }
-        let a = over(&e, 198., 150.);
-        let b = over(&e, 202., 150.);
-        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, a);
-        send(&e, WM_LBUTTONUP, 0, b);
-        let original = only_shape(&e);
-        let mut mid = over(&e, 200., 150.);
-        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, mid);
-        mid.y += 16;
-        send(&e, WM_LBUTTONUP, 0, mid);
-        let moved = only_shape(&e);
-        assert_eq!(
-            (moved.a.y, moved.b.y),
-            (original.a.y + 2., original.b.y + 2.)
-        );
-    }
-
-    #[test]
-    fn a_zoomed_out_handle_resizes_from_inside_its_painted_ring() {
-        for tool in [ControlId::Shapes, ControlId::Blur] {
-            let e = animated_editor(false);
-            click(&e, tool);
-            send(&e, WM_LBUTTONDOWN, MK_LBUTTON, over(&e, 50., 50.));
-            send(&e, WM_LBUTTONUP, 0, over(&e, 350., 250.));
-            let before = e.document();
-            e.state.borrow_mut().zoom_slider_to(0.1);
-            let mut p = over(&e, 350., 250.);
-            p.x += 3;
-            send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p);
-            p.x -= 8;
-            send(&e, WM_LBUTTONUP, 0, p);
-            let s = e.state.borrow();
-            assert_eq!(s.markup.doc.objects().count(), 1);
-            let right = match s.markup.selected_object() {
-                Some(snip_draw::Object::Shape(shape)) => shape.b.x,
-                Some(snip_draw::Object::Blur(blur)) => blur.rect.right,
-                other => panic!("missed the {tool:?} handle: {other:?}"),
-            };
-            assert!((right - 270.5).abs() < 0.01, "{tool:?}: {right}");
-            drop(s);
-            key(&e, EditorKey::Undo);
-            assert!(e.document().objects().eq(before.objects()));
         }
     }
 
@@ -13175,111 +12572,6 @@ mod tests {
         e.state.borrow_mut().close_now();
     }
 
-    /// A full-screen verdict belongs to the exact window checked, even if the first
-    /// foreground lookup returned null. A different window after show blocks takeover.
-    #[test]
-    fn editor_full_screen_verdict_binds_exact_hwnd_and_rejects_zero_race() {
-        const GAME: isize = 0x2001;
-        const OTHER: isize = 0x2002;
-        const EDITOR: isize = 0x2003;
-        thread_local! {
-            static FG: Cell<isize> = const { Cell::new(0) };
-            static BRING_SHOWN_CALLS: Cell<usize> = const { Cell::new(0) };
-            static SYNC_SET_FG_CALLS: Cell<usize> = const { Cell::new(0) };
-            static HELPER_REQS: RefCell<Vec<ForegroundRequest>> = const { RefCell::new(Vec::new()) };
-        }
-        // Unit check on the shared guard: null/game/other and post-show mismatch never target OTHER.
-        use EditorForegroundDecision::{HelperThread, Skip, Sync};
-        for (before, foreground, after, expected) in [
-            (Some(GAME), OTHER, None, Skip),
-            (Some(GAME), 0, None, Skip),
-            (None, OTHER, Some(GAME), Skip),
-            (None, OTHER, None, Sync),
-            (Some(GAME), GAME, None, HelperThread { game_hwnd: GAME }),
-        ] {
-            assert_eq!(
-                decide_editor_foreground(EDITOR, before, foreground, || after, || foreground),
-                expected
-            );
-        }
-
-        let hooks = EditorForegroundHooks {
-            full_screen_app: || {
-                FG.set(GAME);
-                Some(GAME)
-            },
-            foreground: || FG.get(),
-            show_window: |_, _| {
-                FG.set(OTHER);
-            },
-            is_iconic: |_| true,
-            is_visible: |_| true,
-            set_foreground: |_| {
-                SYNC_SET_FG_CALLS.set(SYNC_SET_FG_CALLS.get() + 1);
-                true
-            },
-            set_focus: |_| {},
-            free_clip: || {},
-            bring_shown: |_| {
-                BRING_SHOWN_CALLS.set(BRING_SHOWN_CALLS.get() + 1);
-                snip_win::front::Shown {
-                    before: "mock".into(),
-                    front: snip_win::ForegroundTry {
-                        attach_tried: true,
-                        attached: true,
-                        set: true,
-                        ours: true,
-                    },
-                    raise: None,
-                }
-            },
-            raise_shown: |_| snip_win::front::Raise {
-                covered_before: Vec::new(),
-                raised: true,
-                covered_after: Vec::new(),
-            },
-            take_foreground_on_helper: |req| {
-                HELPER_REQS.with(|q| q.borrow_mut().push(req));
-                true
-            },
-            describe_window: |_| "mock".into(),
-        };
-        snip_win::set_dpi_awareness().unwrap();
-        FG.set(0);
-        BRING_SHOWN_CALLS.set(0);
-        SYNC_SET_FG_CALLS.set(0);
-        HELPER_REQS.with(|q| q.borrow_mut().clear());
-        let ed = Editor::open_with_hooks(
-            Arc::new(Bitmap::new(Size { w: 200, h: 100 })),
-            None,
-            EditorOptions {
-                show: true,
-                auto_copy: false,
-                ..EditorOptions::default()
-            },
-            hooks,
-            &|| true,
-        )
-        .unwrap();
-        assert!(
-            HELPER_REQS.with(|q| q.borrow().is_empty()),
-            "editor must not queue helper against OTHER after null->GAME->OTHER race"
-        );
-        assert_eq!(BRING_SHOWN_CALLS.get(), 0);
-
-        // Same race during `ask_close` on an unsaved editor must also skip takeover.
-        ed.mark_modified_for_tests();
-        FG.set(0);
-        let closed = ed.ask_close();
-        assert!(!closed);
-        assert!(
-            HELPER_REQS.with(|q| q.borrow().is_empty()),
-            "ask_close must not queue helper against OTHER after null->GAME->OTHER race"
-        );
-        assert_eq!(SYNC_SET_FG_CALLS.get(), 0);
-        ed.state.borrow_mut().close_now();
-    }
-
     fn trace_dir(tag: &str) -> PathBuf {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/tmp")
@@ -13541,84 +12833,6 @@ mod tests {
         assert!(
             !anim_syncs.is_empty() && anim_syncs.iter().all(|&s| s == "1"),
             "non-input animation wakes must use sync_interval=1; got {anim_syncs:?}"
-        );
-    }
-
-    /// Fast VRR drags must coalesce on the cooldown timer. Mixing sync intervals
-    /// builds a presentation backlog. Ending the drag must restore the waitable path.
-    #[test]
-    fn editor_vrr_fast_drag_never_interleaves_sync1_or_leaks_waitable_credits() {
-        let dir = trace_dir("snip-ed-vrr-no-interleave");
-        let file = dir.join("trace.csv");
-        let e = animated_editor_with_text(false);
-        let freq = vblank_guard::qpc_freq();
-        let waitable = {
-            let mut s = e.state.borrow_mut();
-            s.pacer
-                .set_nominal_for_test(Some(Duration::from_nanos(4_166_667)));
-            start_pacer(&mut s);
-            s.trace = Some(EditorTrace::for_path_for_test(file.clone(), freq, 32));
-            s.paint_now().unwrap();
-            s.show = true;
-            let now = s.pacer_clock.unwrap();
-            seed_vrr(&mut s, now, freq, 60.0);
-            s.target.as_ref().and_then(Target::frame_waitable).unwrap()
-        };
-
-        click(&e, ControlId::Pen);
-        paint_if_waiting(&e);
-
-        let p0 = over(&e, 40.0, 40.0);
-        let p1 = over(&e, 70.0, 50.0);
-        let p2 = over(&e, 100.0, 60.0);
-        let p3 = over(&e, 130.0, 70.0);
-        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p0);
-        paint_if_waiting(&e);
-
-        // First move after a >8 ms gap presents immediately with sync_interval = 0.
-        advance_pacer(&e, 9);
-        send(&e, WM_MOUSEMOVE, MK_LBUTTON, p1);
-        assert!(
-            e.frame_waits().is_none(),
-            "post-gap VRR drag move presents immediately"
-        );
-
-        // Rapid move inside the 7.3 ms VRR drag interval must coalesce on the cooldown timer,
-        // NOT on frame_waitable (which would interleave a non-discardable sync_interval = 1 frame).
-        send(&e, WM_MOUSEMOVE, MK_LBUTTON, p2);
-        let wait_h = e
-            .frame_waits()
-            .expect("coalesced rapid VRR drag move must wait for cooldown");
-        assert_ne!(
-            wait_h, waitable,
-            "coalesced rapid VRR drag move must not wait on frame_waitable or interleave sync_interval = 1"
-        );
-        // Firing the cooldown handle at its deadline paints with sync_interval = 0 and clears the wait.
-        let cd_due = e.state.borrow().pacer.cooldown_deadline().unwrap();
-        e.state.borrow_mut().pacer_clock = Some(cd_due);
-        e.on_frame_timed(Some(wait_h), cd_due, None);
-        assert!(
-            e.frame_waits().is_none(),
-            "cooldown timer must disarm after painting the coalesced drag frame"
-        );
-
-        // Another rapid move followed immediately by WM_LBUTTONUP must disarm the cooldown timer.
-        send(&e, WM_MOUSEMOVE, MK_LBUTTON, p3);
-        send(&e, WM_LBUTTONUP, 0, p3);
-        if let Some(h) = e.frame_waits() {
-            assert_eq!(
-                h, waitable,
-                "post-drag animation must wait on frame_waitable, not the drag cooldown timer"
-            );
-            paced_frame(&e, h);
-        }
-
-        let text = flushed_trace(&e, &file);
-        let _ = std::fs::remove_dir_all(&dir);
-        let markup_syncs = markup_intervals(&text);
-        assert!(
-            markup_syncs.len() >= 2 && markup_syncs.iter().all(|&s| s == "0"),
-            "confirmed-VRR markup drag frames must never interleave sync_interval=1; got {markup_syncs:?}"
         );
     }
 

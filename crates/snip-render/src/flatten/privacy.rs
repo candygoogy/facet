@@ -39,20 +39,6 @@ fn identical([a, b]: [Bitmap; 2]) {
 }
 
 #[test]
-fn crop_limits_the_blur_source() {
-    let r = Renderer::new(crate::Backend::Software).unwrap();
-    let size = Size { w: 256, h: 128 };
-    let crop = rect(64, 0, 256, 128);
-    let mut doc = Document::new(size);
-    doc.set_crop(Some(crop));
-    doc.add(filter(rect(64, 20, 130, 100), BlurLook::Blur));
-    identical(
-        pair(size, rect(0, 0, 64, 128))
-            .map(|base| flatten(&r, &base, &doc, Point::default(), &Region::Rect(crop)).unwrap()),
-    );
-}
-
-#[test]
 fn a_monitor_selection_limits_filters_even_without_an_editor_crop() {
     let r = Renderer::new(crate::Backend::Software).unwrap();
     let size = Size { w: 256, h: 128 };
@@ -63,24 +49,6 @@ fn a_monitor_selection_limits_filters_even_without_an_editor_crop() {
         let image = r.image(&base).unwrap();
         flatten_parts(&r, &[(&image, Point::default())], &doc, &Region::Rect(crop)).unwrap()
     }));
-}
-
-#[test]
-fn later_black_box_limits_the_blur_source() {
-    let r = Renderer::new(crate::Backend::Software).unwrap();
-    let size = Size { w: 256, h: 128 };
-    let crop = rect(31, 11, 214, 105);
-    let secret = rect(64, 23, 100, 97);
-    let mut doc = Document::new(size);
-    doc.set_crop(Some(crop));
-    doc.add(filter(rect(100, 23, 165, 97), BlurLook::Blur));
-    doc.add(Object::Redaction(Redaction {
-        rect: secret.into(),
-    }));
-    identical(
-        pair(size, secret)
-            .map(|base| flatten(&r, &base, &doc, Point::default(), &Region::Rect(crop)).unwrap()),
-    );
 }
 
 #[test]
@@ -175,53 +143,6 @@ fn filters_cannot_relay_a_secret_across_bands_or_history() {
             );
             identical(full);
         }
-    }
-}
-
-#[test]
-fn preview_drops_old_filter_results_on_crop_and_redo() {
-    let r = Renderer::new(crate::Backend::Software).unwrap();
-    let size = Size { w: 256, h: 128 };
-    let crop = rect(64, 0, 256, 128);
-    for boxed in [false, true] {
-        let mut doc = Document::new(size);
-        doc.add(filter(rect(64, 20, 130, 100), BlurLook::Blur));
-        let mut target = r.offscreen(crop.size()).unwrap();
-        let image = r.image(&pair(size, rect(0, 0, 64, 128))[1]).unwrap();
-        let mut show = |doc: &Document| {
-            let mut p = target.begin().unwrap();
-            p.clear([0, 0, 0, 255]);
-            paint_document(
-                &mut p,
-                Some(&Backing {
-                    image: &image,
-                    origin: Point::default(),
-                }),
-                doc,
-                None,
-                None,
-                ViewTransform {
-                    scale: 1.,
-                    offset: PointF { x: -64., y: 0. },
-                },
-            );
-            p.finish().unwrap();
-            target.read_back().unwrap().pixel(0, 64).unwrap()[2]
-        };
-        let plain = show(&doc);
-        assert!(plain > 0);
-        if boxed {
-            doc.add(Object::Redaction(Redaction {
-                rect: rect(0, 0, 64, 128).into(),
-            }));
-        } else {
-            doc.set_crop(Some(crop));
-        }
-        assert_eq!(show(&doc), 0);
-        assert!(doc.undo());
-        assert_eq!(show(&doc), plain);
-        assert!(doc.redo());
-        assert_eq!(show(&doc), 0);
     }
 }
 

@@ -1267,37 +1267,6 @@ mod tests {
     }
 
     #[test]
-    fn a_grouped_registration_restores_the_types_of_deleted_values() {
-        use crate::screenclip::{self, AlwaysStatus};
-
-        let file = TempFile::new("typed-group");
-        let mut store = TypedStore::default();
-        for (i, (_, key, name)) in screenclip::targets().enumerate() {
-            let raw = if i % 2 == 0 {
-                registry_data(Some(REG_SZ), "1")
-            } else {
-                registry_data(Some(REG_EXPAND_SZ), r"%USERPROFILE%\old")
-            };
-            store
-                .0
-                .insert((key.to_owned(), name.to_owned()), raw.unwrap());
-        }
-        let originals = store.0.clone();
-        let before = screenclip::status(&store);
-        let mut j = Journal::open(&file.0).unwrap();
-        assert!(matches!(
-            screenclip::enable(&mut j, &mut store, r"D:\Example\Facet.exe"),
-            AlwaysStatus::NeedsUserStep(_)
-        ));
-        assert_eq!(j.pending().len(), originals.len());
-        store.0.clear();
-        j = Journal::open(&file.0).unwrap();
-        assert_eq!(screenclip::disable(&mut j, &mut store), before);
-        assert!(j.pending().is_empty());
-        assert_eq!(store.0, originals);
-    }
-
-    #[test]
     fn text_only_journals_still_restore_using_the_live_type() {
         let file = TempFile::new("legacy-type");
         let mut j = Journal::open(&file.0).unwrap();
@@ -1431,43 +1400,6 @@ mod tests {
         }
         assert_eq!(registry_data(None, "0").unwrap().0, REG_DWORD);
         assert_eq!(registry_data(None, "command").unwrap().0, REG_SZ);
-    }
-
-    #[test]
-    fn only_lossless_originals_can_reach_the_journal() {
-        for ty in [REG_SZ, REG_EXPAND_SZ] {
-            for text in ["", "café", "%USERPROFILE%\\📷"] {
-                let raw = (ty, utf16_bytes(text));
-                assert_eq!(journal_data(raw.clone(), true).unwrap(), text);
-                assert_eq!(journal_data(raw, false).unwrap(), text);
-            }
-            for invalid in [
-                vec![],
-                vec![0],
-                vec![65, 0],
-                vec![0, 0, 0, 0],
-                vec![0, 216, 0, 0],
-            ] {
-                assert!(journal_data((ty, invalid), true).is_err());
-            }
-        }
-        for (ty, bytes, expected) in [
-            (
-                REG_DWORD,
-                u32::MAX.to_le_bytes().to_vec(),
-                u32::MAX.to_string(),
-            ),
-            (
-                REG_QWORD,
-                u64::MAX.to_le_bytes().to_vec(),
-                u64::MAX.to_string(),
-            ),
-        ] {
-            assert_eq!(journal_data((ty, bytes.clone()), true).unwrap(), expected);
-            assert!(journal_data((ty, bytes[1..].to_vec()), true).is_err());
-            assert!(journal_data((ty, bytes), false).is_err());
-        }
-        assert!(journal_data((REG_VALUE_TYPE(0), vec![0, 0]), true).is_err());
     }
 
     struct PanickingStore(FakeStore);

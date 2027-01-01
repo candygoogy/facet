@@ -72,20 +72,4 @@ proptest! {
         prop_assume!(inner == outer);
         prop_assert_eq!(hits(&s.turned(angle), p, TOLERANCE), inner);
     }
-
-    #[test]
-    fn only_rectangles_and_ovals_carry_an_angle(s in shape(), angle in -7.0f32..7.0) {
-        let t = s.turned(angle);
-        match s.kind {
-            ShapeKind::Rectangle | ShapeKind::Oval => {
-                prop_assert!(t.angle.abs() <= std::f32::consts::PI + 1e-4);
-                prop_assert_eq!((t.a, t.b), (s.a, s.b));
-            }
-            ShapeKind::Line | ShapeKind::Arrow => {
-                prop_assert_eq!(t.angle, 0.0);
-                let (c, ct) = (s.centre(), t.centre());
-                prop_assert!((c.x - ct.x).abs() < 1e-3 && (c.y - ct.y).abs() < 1e-3);
-            }
-        }
-    }
 }

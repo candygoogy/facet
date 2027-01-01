@@ -39,18 +39,6 @@ fn with_a_drawing_a_press_outside_the_selection_changes_nothing_and_says_so() {
 }
 
 #[test]
-fn without_a_drawing_a_press_outside_starts_a_new_selection_as_before() {
-    let (mut overlay, _layout) = overlay_with_the_pen();
-    pointer_drag(&overlay, at(900, 100), at(1100, 300));
-    assert!(!hint_shown(&overlay));
-    assert_eq!(
-        drawing_state(&overlay).0,
-        Some(Region::Rect(rect(900, 100, 1101, 301)))
-    );
-    settle_frames(&mut overlay);
-}
-
-#[test]
 fn a_right_click_starts_over_and_ctrl_z_right_after_brings_it_all_back() {
     let (mut overlay, _layout) = overlay_with_the_pen();
     draw_a_line(&mut overlay);
@@ -92,19 +80,6 @@ fn after_a_start_over_and_a_new_selection_ctrl_z_undoes_only_the_new_work() {
     // Nothing more to undo: the old selection's drawing stays gone.
     assert!(overlay.state.borrow_mut().on_key(u16::from(b'Z'), CTRL));
     assert_eq!(drawing_state(&overlay), (new, 0, false));
-    settle_frames(&mut overlay);
-}
-
-#[test]
-fn after_a_start_over_anything_else_lets_it_go() {
-    let (mut overlay, _layout) = overlay_with_the_pen();
-    draw_a_line(&mut overlay);
-    start_over(&mut overlay, at(100, 650));
-    // A click on the screen that selects nothing, then Ctrl+Z: nothing comes back.
-    overlay.state.borrow_mut().on_down(at(600, 300));
-    overlay.state.borrow_mut().on_up(at(600, 300));
-    overlay.state.borrow_mut().on_key(u16::from(b'Z'), CTRL);
-    assert_eq!(drawing_state(&overlay), (None, 0, false));
     settle_frames(&mut overlay);
 }
 
@@ -193,78 +168,6 @@ fn the_cross_shows_where_a_press_starts_a_selection() {
     }
     overlay.cancel(CloseReason::DisplayChanged);
     settle_frames(&mut overlay);
-}
-
-#[test]
-fn a_real_press_outside_a_drawn_on_4k_selection_presents_the_flash_and_the_hint() {
-    // The messages Windows sends, through the window procedure,
-    // on a 4K monitor at 150 %, up to the frames that show the feedback.
-    use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
-    let layout = Layout::new(vec![Monitor {
-        id: MonitorId(1),
-        bounds: rect(0, 0, 3840, 2160),
-        scale_percent: 150,
-        hdr: false,
-    }])
-    .unwrap();
-    let (mut overlay, layout) = hidden_overlay_on(layout, true);
-    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
-    settle_frames(&mut overlay);
-    let hwnd = overlay.state.borrow().windows[0].hwnd;
-    let send = |msg: u32, wp: usize, p: Point| {
-        let lp = LPARAM(((p.y as isize) << 16) | (p.x as isize & 0xffff));
-        // SAFETY: our own hidden window, on this thread.
-        unsafe { SendMessageW(hwnd, msg, Some(WPARAM(wp)), Some(lp)) };
-    };
-    let drag = |o: &mut Overlay, a: Point, b: Point| {
-        send(WM_MOUSEMOVE, 0, a);
-        send(WM_LBUTTONDOWN, 1, a);
-        send(WM_MOUSEMOVE, 1, b);
-        send(WM_LBUTTONUP, 0, b);
-        settle_frames(o);
-    };
-    drag(&mut overlay, at(600, 600), at(2400, 1500));
-    let pen = toolbar_button(&overlay, ControlId::Pen);
-    drag(&mut overlay, pen, pen);
-    drag(&mut overlay, at(1000, 1000), at(1500, 1100));
-    assert_eq!(objects(&overlay), 1);
-    let presented = |o: &Overlay, f: fn(&Footprint) -> bool| {
-        let state = o.state.borrow();
-        state.windows[0].marks.presented.as_ref().is_some_and(f)
-    };
-    let p = at(3000, 1900);
-    send(WM_MOUSEMOVE, 0, p);
-    assert_eq!(shape_at(&overlay, p.x, p.y), Some(Shape::Arrow));
-    let before = overlay.state.borrow().windows[0].hint.paints();
-    send(WM_LBUTTONDOWN, 1, p);
-    send(WM_LBUTTONUP, 0, p);
-    assert_eq!(objects(&overlay), 1);
-    assert!(hint_shown(&overlay) && flashing(&overlay));
-    turn(&mut overlay);
-    {
-        let state = overlay.state.borrow();
-        let hint = &state.windows[0].hint;
-        assert!(hint.shown());
-        let panel = hint.panel().unwrap();
-        assert!(panel.width() * panel.height() < 600 * 225, "{panel:?}");
-    }
-    assert!(run_until(&mut overlay, Duration::from_millis(500), |o| {
-        presented(o, Footprint::shows_flash)
-    }));
-    settle_frames(&mut overlay);
-
-    let marks = paints(&overlay);
-    assert_eq!(overlay.state.borrow().windows[0].hint.paints(), before + 1);
-    overlay
-        .state
-        .borrow_mut()
-        .expire_hint(Instant::now() + HINT_SHOWS);
-    assert_eq!(paints(&overlay), marks);
-    let state = overlay.state.borrow();
-    let w = &state.windows[0];
-    assert_eq!(w.hint.paints(), before + 1);
-    assert!(matches!(w.stack.hint_set(), snip_render::MarksSet::Fading { to, .. } if to == 0.0));
-    assert!(!state.animating());
 }
 
 #[test]

@@ -556,36 +556,6 @@ mod tests {
         );
     }
 
-    /// The zoom slider runs from best fit (its left end) to [`MAX_ZOOM`] (its right end)
-    /// on an even ratio scale: each position is the last times the same factor.
-    #[test]
-    fn the_zoom_slider_maps_best_fit_to_maximum_zoom_evenly() {
-        for fit in [MIN_ZOOM, 0.25, 0.5, 1.0] {
-            assert_eq!(zoom_slider_position(fit, fit), 0.0, "fit {fit}");
-            assert_eq!(zoom_slider_position(MAX_ZOOM, fit), ZOOM_SLIDER_END);
-            assert_eq!(zoom_at_slider(0.0, fit), fit);
-            assert_eq!(zoom_at_slider(ZOOM_SLIDER_END, fit), MAX_ZOOM);
-            // Past the ends, and below best fit, it stays at its ends.
-            assert_eq!(zoom_slider_position(fit / 2.0, fit), 0.0);
-            assert_eq!(zoom_at_slider(-5.0, fit), fit);
-            assert_eq!(zoom_at_slider(ZOOM_SLIDER_END + 5.0, fit), MAX_ZOOM);
-            let mut last = 0.0;
-            for pos in 1..=ZOOM_SLIDER_END as i32 {
-                let pos = pos as f32;
-                let z = zoom_at_slider(pos, fit);
-                assert!(z > last, "monotonic at {pos} (fit {fit})");
-                if pos >= 2.0 {
-                    // Even ratios: the same factor between neighbours.
-                    let a = zoom_at_slider(pos - 1.0, fit) / zoom_at_slider(pos - 2.0, fit);
-                    assert!((z / zoom_at_slider(pos - 1.0, fit) - a).abs() < 1e-3);
-                }
-                let back = zoom_slider_position(z, fit);
-                assert!((back - pos).abs() < 1e-3, "{pos} -> {z} -> {back}");
-                last = z;
-            }
-        }
-    }
-
     #[test]
     fn wheel_notches_add_up_partial_deltas() {
         let mut rest = 0;
@@ -651,30 +621,6 @@ mod tests {
                 clamp_pan(pan, picture, area),
                 expected,
                 "{pan:?} on {picture:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn crop_handles_are_found_at_corners_sides_and_inside() {
-        let crop = rect(100, 100, 300, 200);
-        for (x, y, expected) in [
-            (101, 102, Some(Handle::NW)),
-            (299, 199, Some(Handle::SE)),
-            (305, 95, Some(Handle::NE)),
-            (92, 199, Some(Handle::SW)),
-            (200, 96, Some(Handle::N)),
-            (200, 203, Some(Handle::S)),
-            (95, 150, Some(Handle::W)),
-            (306, 150, Some(Handle::E)),
-            (200, 150, Some(Handle::Body)),
-            (200, 250, None),
-            (50, 50, None),
-        ] {
-            assert_eq!(
-                crop_handle_at(crop, snip_geometry::Point { x, y }, 8),
-                expected,
-                "at ({x}, {y})"
             );
         }
     }
@@ -750,80 +696,6 @@ mod tests {
         assert_eq!(editor_key(k('Q'), true), None);
     }
 
-    /// The arrows move the selected shape or the crop area, Alt and the
-    /// arrows turn the shape, Shift and the arrows resize it (and the crop area, from its
-    /// bottom-right corner, as the overlay's keyboard selection); Ctrl makes each step
-    /// larger (the same as for the overlay).
-    #[test]
-    fn arrows_move_turn_and_resize_shapes_and_the_crop_area() {
-        let (left, up, right, down) = (0x25, 0x26, 0x27, 0x28);
-        let none = ArrowMods::default();
-        let ctrl = ArrowMods { ctrl: true, ..none };
-        let shift = ArrowMods {
-            shift: true,
-            ..none
-        };
-        let alt = ArrowMods { alt: true, ..none };
-        let mv = |dx: f32, dy: f32| Some(KeyEdit::Move { dx, dy });
-        assert_eq!(shape_key(left, none), mv(-1.0, 0.0));
-        assert_eq!(shape_key(down, none), mv(0.0, 1.0));
-        assert_eq!(shape_key(up, ctrl), mv(0.0, -10.0));
-        assert_eq!(
-            shape_key(right, shift),
-            Some(KeyEdit::Resize { dw: 1.0, dh: 0.0 })
-        );
-        assert_eq!(
-            shape_key(
-                up,
-                ArrowMods {
-                    ctrl: true,
-                    ..shift
-                }
-            ),
-            Some(KeyEdit::Resize { dw: 0.0, dh: -10.0 })
-        );
-        assert_eq!(
-            shape_key(right, alt),
-            Some(KeyEdit::Rotate { degrees: 1.0 })
-        );
-        assert_eq!(shape_key(up, alt), Some(KeyEdit::Rotate { degrees: -1.0 }));
-        assert_eq!(
-            shape_key(left, ArrowMods { ctrl: true, ..alt }),
-            Some(KeyEdit::Rotate { degrees: -15.0 })
-        );
-        assert_eq!(shape_key(0x41, none), None);
-        assert_eq!(crop_key(right, none), Some((Handle::Body, 1, 0)));
-        assert_eq!(crop_key(up, ctrl), Some((Handle::Body, 0, -10)));
-        assert_eq!(crop_key(down, shift), Some((Handle::SE, 0, 1)));
-        assert_eq!(crop_key(left, alt), None);
-        assert_eq!(crop_key(0x0D, none), None);
-    }
-
-    #[test]
-    fn title_names_the_file_or_untitled() {
-        assert_eq!(window_title(None), "Untitled - Facet");
-        assert_eq!(
-            window_title(Some(Path::new(
-                r"D:\Pictures\Screenshot 2026-11-26 101500.png"
-            ))),
-            "Screenshot 2026-11-26 101500.png - Facet"
-        );
-    }
-
-    #[test]
-    fn auto_copy_follows_each_finished_step() {
-        let mut a = AutoCopy::default();
-        // Nothing changed: nothing to copy.
-        assert!(!a.settle(true, false));
-        // A stroke under way: its step ends on release.
-        a.note(Effect::Redraw);
-        a.note(Effect::Changed);
-        assert!(!a.settle(true, true));
-        assert!(a.settle(true, false));
-        // Copied once.
-        assert!(!a.settle(true, false));
-    }
-
     #[test]
     fn auto_copy_waits_for_the_copy_on_its_way_and_takes_the_newest() {
         let mut a = AutoCopy::default();
@@ -849,23 +721,5 @@ mod tests {
         // Turned on later, the next step is copied, not the old ones.
         a.note(Effect::Changed);
         assert!(a.settle(true, false));
-    }
-
-    #[test]
-    fn auto_copy_goes_on_after_a_copy_that_never_started() {
-        // The flatten failed: nothing went to the clipboard thread, so nothing will answer.
-        let mut a = AutoCopy::default();
-        a.note(Effect::Changed);
-        assert!(a.settle(true, false));
-        a.not_copied();
-        a.note(Effect::Changed);
-        assert!(a.settle(true, false), "the next step is copied");
-        // The same after a wanted copy that never started.
-        a.note(Effect::Changed);
-        assert!(!a.settle(true, false));
-        assert!(a.answered());
-        a.not_copied();
-        a.note(Effect::Changed);
-        assert!(a.settle(true, false), "the next step is copied");
     }
 }

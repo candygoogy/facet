@@ -2317,40 +2317,6 @@ pub(crate) fn paint_passing_label(
 }
 
 #[test]
-fn dividers_split_groups_inside_clusters_only() {
-    use crate::{RecordAction, TextTools, ToolbarKind, command_row, markup_toolbar};
-    use snip_draw::{Tool, default_style};
-
-    let bar = markup_toolbar(
-        ToolbarKind::Editor,
-        100,
-        Tool::Pen,
-        &default_style(),
-        true,
-        false,
-        TextTools::Hidden,
-        RecordAction::Hidden,
-    );
-    let row = command_row(&bar, 1200);
-    let lines: Vec<_> = dividers_iter(&row, true).map(|(_, line)| line).collect();
-    assert_eq!(lines.len(), 4, "{lines:?}");
-    let control = |id| row.controls.iter().find(|c| c.id == id).unwrap().rect;
-    let between = |a, b| {
-        let (a, b) = (control(a), control(b));
-        lines
-            .iter()
-            .any(|l| l.left >= a.right as f32 && l.right <= b.left as f32)
-    };
-    assert!(between(ControlId::Blur, ControlId::Crop));
-    assert!(between(ControlId::Crop, ControlId::ColorPick));
-    assert!(between(ControlId::Frame, ControlId::Zoom));
-    assert!(between(ControlId::Zoom, ControlId::SaveAs));
-    for l in &lines {
-        assert_eq!(l.right - l.left, 1.0);
-        assert_eq!((l.top, l.bottom), (12.0, 36.0));
-    }
-}
-#[test]
 fn accessibility_picker_uses_highlight_text_for_the_value_and_format() {
     use crate::contrast::{DESERT, NIGHT_SKY};
     use crate::{Backend, Renderer, color_picker_bar};

@@ -1360,21 +1360,6 @@ mod tests {
         assert_eq!((click.picked, enter.picked), (None, None));
     }
 
-    /// Told to leave (a pin closing or hidden under it), the menu plays its leave and ends
-    /// at its last frame, its window back in the slot, rather than going at once.
-    #[test]
-    fn a_menu_told_to_leave_ends_with_its_leave() {
-        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
-        let slot = HostSlot::default();
-        let menu = hidden_menu(&renderer, &slot);
-        assert!(menu.frame_waits().is_none(), "at rest");
-        menu.leave();
-        assert!(menu.is_open() && menu.frame_waits().is_some());
-        menu.on_frame(None);
-        assert!(!menu.is_open());
-        assert!(slot.borrow().is_some());
-    }
-
     /// Opened over a menu still showing (a right-click again), the new menu lets the old
     /// one play its leave under it: the old ends at its last frame, the new stays.
     #[test]

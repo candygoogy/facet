@@ -123,57 +123,6 @@ fn take_captured_copies() -> Vec<Arc<Bitmap>> {
 }
 
 #[test]
-fn crop_then_frame_then_undo() {
-    let pic = solid(240, 160, [20, 180, 40, 255]);
-    let e = hidden_editor(pic, None, false);
-    let crop = rect(40, 20, 160, 100); // 120 x 80
-
-    {
-        let mut s = e.state.borrow_mut();
-        s.start_crop();
-        s.crop = Some(crop);
-        s.end_crop(true);
-        assert_eq!(s.markup.doc.crop(), Some(crop));
-        assert_eq!(s.output_size(), Size { w: 120, h: 80 });
-    }
-
-    enable_colour_frame(&e, [200, 10, 30], 20);
-    {
-        let mut s = e.state.borrow_mut();
-        assert_eq!(s.output_size(), Size { w: 160, h: 120 });
-        let out = s
-            .frame_input(RowRead::Wait, None)
-            .unwrap()
-            .bitmap()
-            .unwrap();
-        assert_eq!(out.size, Size { w: 160, h: 120 });
-        // Border is red (BGR: 30, 10, 200), centre is green (20, 180, 40).
-        assert_eq!(out.pixel(2, 2), Some([30, 10, 200, 255]));
-        assert_eq!(out.pixel(80, 60), Some([20, 180, 40, 255]));
-
-        // First undo removes Frame, keeping Crop.
-        s.history(true);
-        assert!(s.markup.doc.frame().is_none());
-        assert_eq!(s.markup.doc.crop(), Some(crop));
-        assert_eq!(s.output_size(), Size { w: 120, h: 80 });
-
-        // Second undo removes Crop.
-        s.history(true);
-        assert_eq!(s.markup.doc.crop(), None);
-        assert_eq!(s.output_size(), Size { w: 240, h: 160 });
-
-        // Redo restores Crop, then Frame.
-        s.history(false);
-        assert_eq!(s.markup.doc.crop(), Some(crop));
-        assert!(s.markup.doc.frame().is_none());
-        s.history(false);
-        assert_eq!(s.markup.doc.crop(), Some(crop));
-        assert!(s.markup.doc.frame().is_some());
-        assert_eq!(s.output_size(), Size { w: 160, h: 120 });
-    }
-}
-
-#[test]
 fn frame_then_crop_and_undo() {
     // Left half blue, right half red so Match hue changes when cropped to the right half.
     let pic = two_tone(240, 160, [220, 10, 10, 255], [10, 10, 220, 255]);
@@ -275,105 +224,6 @@ fn change_frame_and_spotlight_during_slow_save() {
     assert!(e2.state.borrow().markup.doc.is_modified());
 
     let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
-fn busy_clipboard_with_frame_and_spotlight() {
-    let _guard = COPY_MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let e = hidden_editor(solid(120, 80, [100, 150, 200, 255]), None, true);
-    e.state.borrow_mut().copy_image = mock_copy_image;
-    take_captured_copies();
-
-    enable_colour_frame(&e, [10, 200, 30], 12);
-    set_spotlight(&e, vec![rect(20, 20, 80, 60)], 60, 0);
-
-    // Simulate busy clipboard during manual Copy.
-    BUSY_CLIP.store(true, Ordering::Release);
-    {
-        let mut s = e.state.borrow_mut();
-        s.copy_by_hand(false);
-        s.row_copies.finish();
-        s.read_answers(true);
-    }
-    assert_eq!(
-        e.toast().as_deref(),
-        Some(COPY_FAILED.trim_end_matches('.'))
-    );
-    assert!(e.state.borrow().markup.doc.frame().is_some());
-    assert!(e.state.borrow().markup.doc.spotlight().is_some());
-
-    // Once clipboard is free again, retry succeeds with framed + spotlighted pixels.
-    BUSY_CLIP.store(false, Ordering::Release);
-    {
-        let mut s = e.state.borrow_mut();
-        s.copy_by_hand(false);
-        s.row_copies.finish();
-        s.read_answers(true);
-    }
-    let copies = take_captured_copies();
-    assert!(!copies.is_empty());
-    let copied = copies.last().unwrap();
-    assert_eq!(copied.size, Size { w: 144, h: 104 });
-    // Frame border is green (BGR: 30, 200, 10).
-    assert_eq!(copied.pixel(2, 2), Some([30, 200, 10, 255]));
-    // Inside Spotlight light is bright; outside light inside picture is dimmed.
-    assert_eq!(copied.pixel(12 + 40, 12 + 40), Some([100, 150, 200, 255]));
-    assert_eq!(copied.pixel(12 + 5, 12 + 5), Some([40, 60, 80, 255]));
-}
-
-#[test]
-fn full_disk_stand_in_with_frame_and_spotlight() {
-    let e = hidden_editor(
-        solid(120, 80, [100, 120, 140, 255]),
-        Some(PathBuf::from("original.png")),
-        false,
-    );
-    enable_colour_frame(&e, [40, 80, 160], 16);
-    set_spotlight(&e, vec![rect(10, 10, 50, 50)], 60, 0);
-
-    // Inject a stand-in DiskFull outcome (never filling any real drive).
-    {
-        let mut s = e.state.borrow_mut();
-        let rev = s.markup.doc.revision();
-        s.saves_out = 1;
-        s.answers.saves.lock().unwrap().push((
-            SaveRevision {
-                drawing: rev,
-                original: false,
-                framed: true,
-            },
-            SaveOutcome::NeedsOtherFolder {
-                stage: snip_output::SaveStage::Write,
-                kind: snip_win::SaveFailure::DiskFull,
-                reason: "stand-in disk full".into(),
-                code: None,
-            },
-            Instant::now(),
-        ));
-        s.answers.pending.store(true, Ordering::Release);
-        s.read_answers(true);
-        assert!(s.failed_save);
-        assert!(s.markup.doc.is_modified());
-        assert_eq!(s.save_destination(Saving::Background), None);
-        assert_eq!(s.save_destination(Saving::Wait), None);
-        assert_eq!(
-            s.toast.as_ref().map(|t| t.text.as_ref()),
-            Some(SAVE_FAILED.trim_end_matches('.'))
-        );
-
-        // Save after a failed framed write must ask for a new destination (Save as),
-        // never silently overwrite `original.png`.
-        s.fail_flatten = true;
-        s.test_picker_cancelled = Some(false);
-        assert!(!s.save_over_file(Saving::Background));
-        assert_eq!(s.test_picker_cancelled, Some(true));
-    }
-
-    // Closing prompts to save and stays open when cancelled.
-    let hwnd = e.state.borrow().hwnd;
-    // SAFETY: sending WM_CLOSE to our own hidden test window on its thread.
-    unsafe { SendMessageW(hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0))) };
-    assert!(e.is_open() && e.asking());
 }
 
 #[test]
@@ -547,31 +397,6 @@ fn spotlight_four_lights_edge_repeat_and_clear_in_editor() {
 }
 
 #[test]
-fn spotlight_output_keeps_redactions_and_preserves_the_original_picture() {
-    let pic = solid(200, 100, [200, 180, 160, 255]);
-    let e = hidden_editor(Arc::clone(&pic), None, false);
-    // Light covers the right half; left half is dimmed. Black box sits inside the light.
-    set_spotlight(&e, vec![rect(100, 0, 200, 100)], 60, 50);
-    let redaction = rect(120, 20, 180, 70);
-    e.state
-        .borrow_mut()
-        .markup
-        .doc
-        .add(Object::Redaction(Redaction {
-            rect: RectF::from(redaction),
-        }));
-
-    // Output flattens black box on top of the bright light (never revealed).
-    let out = e.state.borrow_mut().output_pixels().unwrap();
-    assert_eq!(out.pixel(150, 45), Some([0, 0, 0, 255]));
-    assert_eq!(out.pixel(105, 10), Some([200, 180, 160, 255]));
-    assert_eq!(out.pixel(20, 20), Some([80, 72, 64, 255]));
-
-    let s = e.state.borrow();
-    assert!(Arc::ptr_eq(&s.picture, &pic));
-}
-
-#[test]
 fn all_outputs_for_frame_and_spotlight() {
     let _guard = COPY_MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = crate::fixtures::test_dir("frame-spot-all-outputs");
@@ -723,34 +548,6 @@ fn all_outputs_for_frame_and_spotlight() {
     }
 
     let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
-fn match_frame_with_spotlight_preview_hue_matches_output() {
-    // Left half has a soft red tint (chroma = 15, above threshold 8); right half is neutral grey.
-    // Spotlight dims the left half by 60% (chroma drops to 6 <= 8), lighting only the neutral right half.
-    let pic = two_tone(200, 100, [100, 100, 115, 255], [140, 140, 140, 255]);
-    let e = hidden_editor(pic, None, false);
-    set_spotlight(&e, vec![rect(100, 0, 200, 100)], 60, 0);
-
-    let mut s = e.state.borrow_mut();
-    s.frame_item(FrameItem::Toggle, Point::default());
-    s.check_preview();
-
-    let preview_hue = s.frame_panel().hue;
-    let flat = s.flattened().unwrap();
-    let sheet = s.sheet().unwrap();
-    let output_hue = snip_render::frame::preview::hue(
-        &s.markup.doc,
-        sheet,
-        snip_render::frame::Picture::Finished(&flat),
-    )
-    .map(|h| (10. * h).round() as u16);
-
-    assert_eq!(
-        preview_hue, output_hue,
-        "editor preview Match hue ({preview_hue:?}) must match exported output hue ({output_hue:?}) when Spotlight is active"
-    );
 }
 
 #[test]

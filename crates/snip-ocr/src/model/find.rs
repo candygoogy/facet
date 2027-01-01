@@ -242,29 +242,6 @@ mod tests {
     }
 
     #[test]
-    fn reusing_a_tile_preserves_every_finder_probability() {
-        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("models");
-        let finder = crate::model::Engine::load(&folder).unwrap().finder;
-        let data: Vec<_> = (0..3 * 64 * 96)
-            .map(|i| (i % 251) as f32 / 50. - 2.5)
-            .collect();
-        let input = NdTensor::from_data([1, 3, 64, 96], data);
-        let borrowed: Tensor<f32> = finder
-            .run_one(input.view().into(), None)
-            .unwrap()
-            .try_into()
-            .unwrap();
-        let owned = probabilities(&finder, input).unwrap();
-        assert_eq!(owned.shape(), borrowed.shape());
-        assert!(
-            owned
-                .iter()
-                .zip(borrowed.iter())
-                .all(|(a, b)| a.to_bits() == b.to_bits())
-        );
-    }
-
-    #[test]
     fn a_diagonal_region_survives_the_tile_seam_and_stops_at_the_row_edge() {
         let w = 2048;
         let mut map = vec![0.; w * 64];

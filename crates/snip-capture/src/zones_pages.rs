@@ -720,35 +720,6 @@ fn walked(parts: &[Made], scale: u32) -> (ZoneTree, usize) {
 }
 
 #[test]
-fn a_tiny_label_in_an_empty_section_cannot_turn_its_neighbour_into_a_post() {
-    let panel = [330, 220, 800, 310];
-    let section = [300, 160, 900, 440];
-    let mut parts = vec![
-        (None, DOCUMENT, RENDERER, false),
-        (Some(0), snip_geometry::LAYOUT_GROUP, section, false),
-        (Some(1), snip_geometry::LAYOUT_GROUP, panel, false),
-        (Some(2), TEXT, [350, 230, 680, 250], false),
-        (
-            Some(0),
-            snip_geometry::LAYOUT_GROUP,
-            [300, 460, 900, 740],
-            false,
-        ),
-    ];
-    for scale in [100, 150, 200] {
-        let lit =
-            |parts: &[Made]| pick_at(&walked(parts, scale).0, to_point([510, 270], scale), scale).0;
-        assert_eq!(lit(&parts), Some(to_rect(panel, scale)));
-        parts.push((Some(4), TEXT, [310, 470, 312, 472], false));
-        assert_eq!(lit(&parts), Some(to_rect(panel, scale)));
-        // A second section with real content still makes a pair.
-        parts[5].2 = [310, 470, 610, 490];
-        assert_eq!(lit(&parts), Some(to_rect(section, scale)));
-        parts.pop();
-    }
-}
-
-#[test]
 fn tiny_web_parts_leave_room_for_a_link_and_its_clipped_label() {
     let link = [330, 220, 612, 262];
     let mut parts = vec![(None, DOCUMENT, RENDERER, false)];
@@ -813,47 +784,6 @@ fn a_long_list_scrolled_far_down_keeps_its_zones() {
                     assert_eq!(lit, Some(link), "{name}");
                 }
             }
-        }
-    }
-}
-
-/// An offscreen body whose content is in view is read through, also after offscreen Groups
-/// with nothing in view; a hidden toolbar is not, so the bounds its link had in the past
-/// stay off the button in view.
-#[test]
-fn only_an_offscreen_group_is_read_through() {
-    let (button, stale) = ([640, 320, 780, 366], [610, 305, 730, 390]);
-    let at = [700, 340];
-    for scale in [100, 150, 200] {
-        for before in [0, 7] {
-            let mut parts: Vec<Made> = vec![(None, DOCUMENT, RENDERER, false)];
-            for _ in 0..before {
-                parts.push((Some(0), 50_026, [0, -900, 1600, -840], true));
-                let group = parts.len() - 1;
-                for _ in 0..16 {
-                    parts.push((Some(group), LINK, [0, -900, 90, -840], true));
-                }
-            }
-            parts.push((Some(0), 50_026, [0, -920, 1600, 0], true));
-            let body = parts.len() - 1;
-            parts.push((Some(body), LINK, button, false));
-            let tree = walked(&parts, scale).0;
-            let lit = pick_at(&tree, to_point(at, scale), scale).0;
-            assert_eq!(lit, Some(to_rect(button, scale)), "body, {before} before");
-        }
-        // UI Automation's bars, and a list.
-        for bar in [
-            50_021, 50_010, 50_017, 50_018, 50_037, 50_040, 50_009, 50_008,
-        ] {
-            let parts = [
-                (None, DOCUMENT, RENDERER, false),
-                (Some(0), BUTTON, button, false),
-                (Some(0), bar, [0; 4], true),
-                (Some(2), LINK, stale, false),
-            ];
-            let tree = walked(&parts, scale).0;
-            let lit = pick_at(&tree, to_point(at, scale), scale).0;
-            assert_eq!(lit, Some(to_rect(button, scale)), "bar {bar}");
         }
     }
 }

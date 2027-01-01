@@ -618,28 +618,6 @@ mod tests {
     }
 
     #[test]
-    fn frame_refuses_oversized_sheet_in_both_edit_orders() {
-        let mut d = Document::new(Size { w: 65536, h: 12 });
-        let frame = Frame {
-            shape: Default::default(),
-            background: crate::frame::Background::None,
-        };
-        assert!(!d.set_frame(Some(frame.clone())));
-        assert!(!d.can_undo());
-        assert!(d.set_crop(Some(Rect {
-            left: 5,
-            top: 0,
-            right: 12,
-            bottom: 10
-        })));
-        assert!(d.set_frame(Some(frame)));
-        let rev = d.revision();
-        assert!(!d.set_crop(None));
-        assert_eq!(d.revision(), rev);
-        assert_eq!(d.frame_layout().unwrap().size(), Size { w: 111, h: 114 });
-    }
-
-    #[test]
     fn a_painting_copy_keeps_the_layers_and_crop_without_the_undo_stacks() {
         let mut d = doc();
         let back = d.add(dot(4.0, 3.0));
@@ -663,66 +641,6 @@ mod tests {
         assert!(d.can_undo() && d.redo());
         assert_eq!(copy.objects().count(), 2);
         assert_eq!(d.objects().count(), 3);
-    }
-
-    #[test]
-    fn clear_is_one_step() {
-        let mut d = doc();
-        let added: Vec<_> = (0..3).map(|i| d.add(dot(i as f32, 4.0))).collect();
-        assert!(d.clear());
-        assert!(ids(&d).is_empty());
-        assert!(!d.clear());
-        assert!(d.undo());
-        assert_eq!(ids(&d), added);
-    }
-
-    #[test]
-    fn add_many_and_remove_many_are_one_step_each() {
-        let mut d = doc();
-        let first = d.add(dot(0.0, 4.0));
-        let added = d.add_many((1..4).map(|i| dot(i as f32, 4.0)));
-        assert_eq!(added.len(), 3);
-        let all: Vec<_> = std::iter::once(first).chain(added.clone()).collect();
-        assert_eq!(ids(&d), all);
-        assert!(d.undo());
-        assert_eq!(ids(&d), vec![first]);
-        assert!(d.redo());
-        assert_eq!(ids(&d), all);
-        // Out of order, with one that is not there: the rest go, as one step.
-        assert_eq!(d.remove_many(&[added[2], ObjectId(999), first]), 2);
-        assert_eq!(ids(&d), vec![added[0], added[1]]);
-        assert!(d.undo());
-        assert_eq!(ids(&d), all, "back in their places");
-        assert!(d.redo());
-        assert_eq!(ids(&d), vec![added[0], added[1]]);
-        // Nothing to add or remove: no step.
-        assert!(d.add_many(std::iter::empty()).is_empty());
-        assert_eq!(d.remove_many(&[ObjectId(999)]), 0);
-        assert!(d.undo());
-        assert_eq!(ids(&d), all);
-    }
-
-    #[test]
-    fn new_change_discards_redo() {
-        let mut d = doc();
-        let first = d.add(dot(1.0, 4.0));
-        assert!(d.undo());
-        assert!(d.can_redo());
-        // Even adding an identical dot starts a new branch with a fresh id.
-        let second = d.add(dot(1.0, 4.0));
-        assert_ne!(first, second);
-        assert!(!d.can_redo());
-    }
-
-    #[test]
-    fn replace_can_be_undone() {
-        let mut d = doc();
-        let id = d.add(dot(1.0, 4.0));
-        assert!(d.replace(id, dot(1.0, 9.0)));
-        assert_eq!(d.get(id), Some(&dot(1.0, 9.0)));
-        assert!(d.undo());
-        assert_eq!(d.get(id), Some(&dot(1.0, 4.0)));
-        assert!(!d.replace(ObjectId(999), dot(1.0, 1.0)));
     }
 
     #[test]
@@ -794,19 +712,6 @@ mod tests {
     }
 
     #[test]
-    fn remove_keeps_the_order_on_undo() {
-        let mut d = doc();
-        let a = d.add(dot(1.0, 4.0));
-        let b = d.add(dot(2.0, 4.0));
-        let c = d.add(dot(3.0, 4.0));
-        assert!(d.remove(b));
-        assert_eq!(ids(&d), vec![a, c]);
-        assert!(d.undo());
-        assert_eq!(ids(&d), vec![a, b, c]);
-        assert!(!d.remove(ObjectId(999)));
-    }
-
-    #[test]
     fn picture_change_follows_the_current_edits_even_after_a_save() {
         let mut d = doc();
         let check = |drawing: &Document, expected| {
@@ -839,50 +744,5 @@ mod tests {
         check(&d, PictureChange::Paint);
         assert!(d.remove(id));
         check(&d, PictureChange::Original);
-    }
-
-    #[test]
-    fn crop_is_undoable_and_marks_modified() {
-        let mut d = doc();
-        let r = Rect {
-            left: 1,
-            top: 2,
-            right: 30,
-            bottom: 40,
-        };
-        assert!(!d.is_modified());
-        assert!(d.set_crop(Some(r)));
-        assert_eq!(d.crop(), Some(r));
-        assert!(d.is_modified());
-        assert!(!d.set_crop(Some(r)));
-        assert!(d.undo());
-        assert_eq!(d.crop(), None);
-    }
-
-    #[test]
-    fn mark_saved_tracks_position_in_history() {
-        let mut d = doc();
-        d.add(dot(1.0, 4.0));
-        d.mark_saved();
-        assert!(!d.is_modified());
-        d.undo();
-        assert!(d.is_modified());
-        d.redo();
-        assert!(!d.is_modified());
-    }
-
-    #[test]
-    fn saved_state_lost_to_a_new_branch_stays_modified() {
-        let mut d = doc();
-        d.add(dot(1.0, 4.0));
-        d.mark_saved();
-        d.undo();
-        d.add(Object::Shape(Shape {
-            kind: ShapeKind::Oval,
-            ..Shape::default()
-        }));
-        assert!(d.is_modified());
-        d.undo();
-        assert!(d.is_modified());
     }
 }

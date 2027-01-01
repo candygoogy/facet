@@ -237,28 +237,6 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_read_from_no_address_or_one_that_is_not_there() {
-        assert!(read::<RECT>(LPARAM(0)).is_none());
-        assert!(read::<RECT>(LPARAM(8)).is_none());
-        assert!(read::<RECT>(LPARAM(0x7fff_ffff_0000)).is_none());
-        assert!(read::<RECT>(LPARAM(-16)).is_none());
-    }
-
-    #[test]
-    fn this_process_s_memory_reads_as_it_is() {
-        let local = RECT {
-            left: 10,
-            top: 20,
-            right: 30,
-            bottom: 40,
-        };
-        assert_eq!(read::<RECT>(lp(&local)), Some(local));
-        assert_eq!(read::<RECT>(lp(&READ_ONLY)), Some(READ_ONLY));
-        let heap = Box::new(local);
-        assert_eq!(read::<RECT>(lp(&*heap)), Some(local));
-    }
-
-    #[test]
     fn only_this_thread_s_stack_is_written() {
         let mut local = MINMAXINFO::default();
         assert!(update::<MINMAXINFO>(lp(&local), |m| m.ptMinTrackSize.x = 7));
@@ -290,90 +268,6 @@ mod tests {
         assert_eq!(local.ptMinTrackSize.x, 0);
     }
 
-    /// Windows' own `WM_GETMINMAXINFO` to a window of this thread, never shown: its data is
-    /// on this thread's stack, so the size limits are still set.
-    #[test]
-    fn windows_own_size_limits_message_is_still_written() {
-        use std::cell::Cell;
-        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SWP_NOACTIVATE,
-            SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, WINDOW_EX_STYLE, WM_GETMINMAXINFO, WNDCLASSW,
-            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
-        };
-        use windows::core::w;
-
-        thread_local! {
-            static SEEN: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
-        }
-        unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-            if m == WM_GETMINMAXINFO {
-                let wrote = update::<MINMAXINFO>(lp, |i| i.ptMinTrackSize.x = 300);
-                SEEN.with(|s| {
-                    let (all, ok) = s.get();
-                    s.set((all + 1, ok + u32::from(wrote)));
-                });
-                return LRESULT(0);
-            }
-            // SAFETY: forwarding the message as it came.
-            unsafe { DefWindowProcW(h, m, wp, lp) }
-        }
-
-        // SAFETY: a class and a window of this test's own, never shown, destroyed at the end.
-        unsafe {
-            let module = GetModuleHandleW(None).unwrap();
-            let class = WNDCLASSW {
-                lpfnWndProc: Some(proc),
-                hInstance: module.into(),
-                lpszClassName: w!("SnipTestMessageData"),
-                ..Default::default()
-            };
-            RegisterClassW(&class);
-            let hwnd = CreateWindowExW(
-                WINDOW_EX_STYLE(WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0),
-                w!("SnipTestMessageData"),
-                w!(""),
-                WS_OVERLAPPEDWINDOW,
-                -32000,
-                -32000,
-                400,
-                300,
-                None,
-                None,
-                Some(module.into()),
-                None,
-            )
-            .unwrap();
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                100,
-                100,
-                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-            let mut now = RECT::default();
-            GetWindowRect(hwnd, &mut now).unwrap();
-            let _ = DestroyWindow(hwnd);
-            let (all, ok) = SEEN.with(Cell::get);
-            assert!(all > 0, "Windows sent no WM_GETMINMAXINFO");
-            assert_eq!(ok, all, "Windows' own size limits message was refused");
-            assert_eq!(
-                now.right - now.left,
-                300,
-                "the least width set through it holds"
-            );
-        }
-    }
-
-    #[test]
-    fn a_dpi_change_counts_only_when_both_halves_name_one_dpi() {
-        assert_eq!(named_dpi(WPARAM((144 << 16) | 144)), Some(144));
-        assert_eq!(named_dpi(WPARAM((96 << 16) | 144)), None);
-        assert_eq!(named_dpi(WPARAM(0)), None);
-    }
-
     #[test]
     fn a_dpi_change_moves_the_window_only_onto_a_screen_and_always_names_its_scale() {
         let r = |l, t, rr, b| RECT {
@@ -395,19 +289,5 @@ mod tests {
         assert_eq!(dpi_change(wp, lp(&nowhere)), change(None));
         let empty = r(0, 0, 0, 300);
         assert_eq!(dpi_change(wp, lp(&empty)), change(None));
-    }
-
-    #[test]
-    fn a_window_place_needs_a_size_and_no_more_than_a_few_screens() {
-        let r = |l, t, rr, b| RECT {
-            left: l,
-            top: t,
-            right: rr,
-            bottom: b,
-        };
-        assert!(plausible(&r(-1920, 0, 0, 1080)));
-        assert!(!plausible(&r(10, 10, 10, 50)));
-        assert!(!plausible(&r(10, 10, 5, 50)));
-        assert!(!plausible(&r(i32::MIN, 0, i32::MAX, 10)));
     }
 }

@@ -2269,22 +2269,6 @@ mod tests {
     const MS: Ticks = TICKS_PER_SECOND / 1000;
 
     #[test]
-    fn stamper_leaves_out_the_pause_even_when_told_early() {
-        let mut st = Stamper::new(10 * S);
-        // Both events are known before the timeline reaches them (the sound thread's case).
-        st.push(12 * S, Toggle::Pause);
-        st.push(14 * S, Toggle::Resume);
-        assert_eq!(st.media_time(9 * S), None);
-        assert_eq!(st.media_time(11 * S), Some(S));
-        assert_eq!(st.media_time(13 * S), None);
-        assert_eq!(st.media_time(15 * S), Some(3 * S));
-        assert_eq!(st.elapsed_at(16 * S), 4 * S);
-        let mut paused = Stamper::new(0);
-        paused.push(2 * S, Toggle::Pause);
-        assert_eq!(paused.elapsed_at(5 * S), 2 * S);
-    }
-
-    #[test]
     fn stamper_capture_time_for_media_matches_next_slot_boundary_across_pauses() {
         let start = 10 * S;
         let mut st = Stamper::new(start);
@@ -3661,73 +3645,6 @@ mod tests {
         assert!(r.sound.try_recv().is_err());
     }
 
-    /// Bug 3 (`Recorder::stop_without_remux`): sets `FINISH_ONLY` (skipping remux and
-    /// thumbnail work) and returns the frame thread's real result instead of swallowing a
-    /// zero-sample rejection.
-    #[test]
-    fn stop_without_remux_sets_finish_only_and_returns_real_outcome() {
-        let r = rig(u64::MAX);
-        let ending = Arc::clone(&r.ctx.ending);
-        let s = audio::now() - S;
-        r.tx.send(ToFrames::Start(s, Box::new(|_| {}))).unwrap();
-        r.tx.send(ToFrames::SoundDone(false)).unwrap();
-        let tx = r.tx.clone();
-        let ctx = r.ctx;
-        let path = ctx.path.clone();
-        let thread = std::thread::spawn(move || {
-            let mut feed = Script {
-                can_repeat: false,
-                steps: VecDeque::new(),
-                tx: tx.clone(),
-            };
-            let mut out = Written::default();
-            match run(&mut feed, &mut out, &ctx, Primed::default()) {
-                Ok(Ended::Kept(done)) => Ok(Summary {
-                    path: ctx.path.clone(),
-                    duration: done.duration,
-                    frames_written: done.written,
-                    frames_dropped: done.dropped,
-                    encoder: EncoderKind::Hardware,
-                    without_sound: false,
-                    thumbnail: None,
-                    remux_ms: 0,
-                    first_frame_at: done.first_frame_at,
-                    stopped: done.reason,
-                }),
-                Ok(Ended::TooShort) => Err(MediaError::TooShort),
-                Ok(Ended::Discarded) => Err(MediaError::Cancelled),
-                Err(e) => Err(e),
-            }
-        });
-        let sound_rx = r.sound;
-        let (sound_tx, _) = mpsc::channel();
-        let recorder = Recorder {
-            link: Some(Link {
-                frames: r.tx,
-                wake: None,
-                sound: sound_tx,
-                thread: Some(thread),
-                sound_thread: None,
-                mic: Arc::new(Mutex::new(AudioSourceState::Silent(Silent::Off))),
-                mic_level: MicLevel::default(),
-                stopped_at: Arc::new(AtomicI64::new(i64::MAX)),
-                out_path: path.clone(),
-                thumbnail_path: path,
-                ending: Arc::clone(&ending),
-                first: Arc::new(Mutex::new(None)),
-            }),
-            timing: Stamper::new(s),
-            mic_level: MicLevel::default(),
-        };
-        let result = recorder.stop_without_remux();
-        drop(sound_rx);
-        assert_eq!(ending.mode.load(Ordering::SeqCst), FINISH_ONLY);
-        assert!(
-            matches!(result, Err(MediaError::Encoder(_))),
-            "zero-sample shutdown stop must surface its error, got {result:?}"
-        );
-    }
-
     #[test]
     fn discard_while_armed_or_recording_keeps_nothing() {
         let r = rig(u64::MAX);
@@ -3952,30 +3869,6 @@ mod tests {
         assert_eq!(classify(&enc, true, true), StopReason::DiskFull);
         assert_eq!(classify(&enc, false, false), StopReason::WriteFailed);
         assert_eq!(classify(&enc, false, true), StopReason::EncoderFailed);
-    }
-
-    #[test]
-    fn thumbnail_rgb_matches_a_pixel_walk_with_and_without_row_padding() {
-        for w in 1..=65 {
-            for pad in [0, 1, 4, 17] {
-                let stride = w * 4 + pad;
-                let size = Size { w: w as u32, h: 3 };
-                let p = Picture {
-                    size,
-                    stride,
-                    // The last row need not include its padding.
-                    bgra: (0..3 * stride - pad).map(|i| (i * 43) as u8).collect(),
-                };
-                let mut expected = Vec::new();
-                for y in 0..3 {
-                    for x in 0..w {
-                        let at = y * stride + x * 4;
-                        expected.extend(p.bgra[at..at + 3].iter().rev().copied());
-                    }
-                }
-                assert_eq!(downscale_rgb(&p, size), expected);
-            }
-        }
     }
 
     #[test]

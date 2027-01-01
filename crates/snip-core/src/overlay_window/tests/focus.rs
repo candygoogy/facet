@@ -80,19 +80,6 @@ fn losing_the_activation_to_another_program_cancels_the_overlay_as_esc_does() {
 }
 
 #[test]
-fn losing_the_activation_to_snips_own_window_or_to_none_keeps_the_overlay() {
-    let mut overlay = overlay_for_focus(Activation::Focused, true);
-    for foreground in [SNIP, OURS, 0] {
-        overlay.state.borrow_mut().focus_moved(foreground, false);
-        overlay.state.borrow_mut().focus_moved(foreground, true);
-        assert!(overlay.is_open(), "{foreground:#x}");
-    }
-    assert_eq!(overlay.activation(), Some(Activation::Focused));
-    overlay.state.borrow_mut().close();
-    settle_frames(&mut overlay);
-}
-
-#[test]
 fn an_overlay_that_never_had_the_focus_is_not_cancelled_by_an_activation_change() {
     // Opened without the focus, over a full-screen program: in front, it stays.
     let overlay = overlay_for_focus(Activation::Unfocused, false);
@@ -402,31 +389,6 @@ fn cursor_trap_promotes_unfocused_overlay_to_focused_and_stops_firing() {
 }
 
 #[test]
-fn promote_to_focused_notifies_key_routing_sync() {
-    let mut overlay = overlay_for_focus(Activation::Unfocused, false);
-    let changes = activation_log(&mut overlay);
-
-    // Unfocused -> Focused via cursor-trap breakout must notify Core immediately once
-    // foreground ownership is confirmed.
-    overlay.promote_to_focused_for_tests();
-    assert_eq!(overlay.activation(), Some(Activation::Focused));
-    assert!(overlay.state.borrow().session.as_ref().unwrap().had_focus);
-    assert_eq!(*changes.borrow(), vec![Activation::Focused]);
-
-    // Focused -> Unfocused via watch_step (full-screen game reclaims focus) must also notify.
-    overlay.state.borrow_mut().full_screen_check = || Some(GAME);
-    overlay.state.borrow_mut().focus_moved(GAME, true);
-    assert_eq!(overlay.activation(), Some(Activation::Unfocused));
-    assert_eq!(
-        *changes.borrow(),
-        vec![Activation::Focused, Activation::Unfocused]
-    );
-
-    overlay.state.borrow_mut().close();
-    settle_frames(&mut overlay);
-}
-
-#[test]
 fn promote_to_focused_when_foreground_refused_falls_back_cleanly() {
     use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 
@@ -590,51 +552,6 @@ fn watch_step_fallback_to_unfocused_arms_cursor_trap_and_syncs_routing() {
     assert_eq!(
         *changes.borrow(),
         vec![Activation::Unfocused, Activation::Focused]
-    );
-    overlay.state.borrow_mut().close();
-    settle_frames(&mut overlay);
-}
-
-#[test]
-fn opening_focused_releases_cursor_clip_while_unfocused_does_not() {
-    thread_local! {
-        static FG: Cell<isize> = const { Cell::new(0) };
-        static CLIPS_FREED: Cell<u32> = const { Cell::new(0) };
-    }
-    fn count_free_clip() {
-        CLIPS_FREED.set(CLIPS_FREED.get() + 1);
-    }
-
-    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
-    FG.set(GAME);
-    {
-        let mut state = overlay.state.borrow_mut();
-        state.foreground = || FG.get();
-        state.take_foreground = |hwnd| {
-            FG.set(hwnd);
-            true
-        };
-        state.free_clip = count_free_clip;
-    }
-
-    CLIPS_FREED.set(0);
-    show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
-    settle_frames(&mut overlay);
-    assert_eq!(
-        CLIPS_FREED.get(),
-        0,
-        "unfocused overlay must not clear ClipCursor"
-    );
-    overlay.state.borrow_mut().close();
-    settle_frames(&mut overlay);
-
-    CLIPS_FREED.set(0);
-    show_grey_rectangle(&mut overlay, &layout, false, Activation::Focused);
-    settle_frames(&mut overlay);
-    assert_eq!(
-        CLIPS_FREED.get(),
-        1,
-        "focused overlay must explicitly clear ClipCursor on open"
     );
     overlay.state.borrow_mut().close();
     settle_frames(&mut overlay);

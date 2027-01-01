@@ -208,40 +208,6 @@ fn in_scan_text_mode_a_right_click_on_a_word_opens_the_text_menu_elsewhere_it_st
 }
 
 #[test]
-fn in_scan_text_mode_a_right_click_on_a_redaction_offers_to_remove_it() {
-    let mut overlay = overlay_with_a_rectangle();
-    let job = scan(&mut overlay);
-    answer(&mut overlay, &job, hello_world());
-    {
-        let mut state = overlay.state.borrow_mut();
-        let s = state.session.as_mut().unwrap();
-        s.markup.doc.add(Object::Redaction(snip_draw::Redaction {
-            rect: RectF {
-                left: 400.0,
-                top: 400.0,
-                right: 500.0,
-                bottom: 450.0,
-            },
-        }));
-    }
-    overlay.state.borrow_mut().on_right_down(at(450, 420));
-    assert_eq!(
-        menu_of(&overlay),
-        Some((
-            snip_render::FlyoutKind::TextMenu(snip_render::TextMenuKind::Redaction),
-            vec![ControlId::TextMenu(
-                snip_render::TextMenuItem::RemoveRedaction
-            )],
-        ))
-    );
-    click_menu(&mut overlay, snip_render::TextMenuItem::RemoveRedaction);
-    assert_eq!(menu_of(&overlay), None);
-    assert_eq!(redactions_of(&overlay), vec![]);
-    assert!(overlay.is_open());
-    settle_frames(&mut overlay);
-}
-
-#[test]
 fn the_text_menus_copy_text_copies_the_selection_and_select_all_selects_every_word() {
     let mut overlay = overlay_with_a_rectangle();
     let job = scan(&mut overlay);

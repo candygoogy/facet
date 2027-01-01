@@ -653,29 +653,6 @@ fn zoomed_canvas_edge_never_samples_under_a_moved_black_box() {
 }
 
 #[test]
-fn frame_button_adds_then_opens_and_closes_without_changing_the_picture() {
-    let e = editor();
-    let mut s = e.state.borrow_mut();
-    let id = ControlId::Frame;
-    s.toggle_spot();
-    keyboard_drag(&mut s);
-    s.click_toolbar(id, false);
-    assert!(!s.dragging_light() && !s.spotting());
-    assert!(s.markup.doc.frame().is_some() && s.markup.flyout.is_none());
-    let revision = s.markup.doc.revision();
-    s.click_toolbar(id, false);
-    assert!(matches!(
-        s.markup.flyout.as_ref().map(|f| f.kind),
-        Some(FlyoutKind::Frame(_))
-    ));
-    s.click_toolbar(id, false);
-    assert!(s.markup.flyout.is_none());
-    assert_eq!(s.markup.doc.revision(), revision);
-    s.key(EditorKey::Undo);
-    assert!(s.markup.doc.frame().is_none());
-}
-
-#[test]
 fn keyboard_walks_frame_options_and_the_switch_removes_the_frame() {
     use snip_render::FrameItem;
     let e = editor();

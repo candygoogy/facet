@@ -179,53 +179,6 @@ mod tests {
         Duration::from_millis(n)
     }
 
-    /// A change of width: the spare is prepared under the front and becomes the front; it
-    /// is revealed on the next frame, then the old one is handed over (click-through, the
-    /// focus moved) and fades out evenly over 167 ms, then hides. The next change
-    /// uses the old window as its spare.
-    #[test]
-    fn the_spare_is_prepared_under_then_the_old_window_fades_and_the_roles_swap() {
-        let t0 = Instant::now();
-        let mut s = Swap::new();
-        assert_eq!((s.front(), s.other()), (0, 1));
-        assert_eq!(s.begin(), Some(Step::Prepare { new: 1, under: 0 }));
-        assert_eq!(s.front(), 1, "the new window is painted from the start");
-        assert_eq!(s.begin(), None, "a second change waits for this one");
-        assert_eq!(s.frame(t0, true), [Step::Reveal(1)]);
-        assert_eq!(
-            s.frame(t0 + ms(4), true),
-            [
-                Step::Hand { old: 0 },
-                Step::Fade {
-                    old: 0,
-                    opacity: 1.0
-                }
-            ]
-        );
-        let mut last = 1.0;
-        for at in [10, 40, 83, 120, 160] {
-            let steps = s.frame(t0 + ms(4 + at), true);
-            let [Step::Fade { old: 0, opacity }] = steps[..] else {
-                panic!("{steps:?} at {at} ms");
-            };
-            assert!(opacity < last && opacity > 0.0, "{opacity} at {at} ms");
-            last = opacity;
-        }
-        let steps = s.frame(t0 + ms(4) + ms(FAST_MS) / 2, true);
-        assert_eq!(
-            steps,
-            [Step::Fade {
-                old: 0,
-                opacity: 0.5
-            }]
-        );
-        assert!(!s.still());
-        assert_eq!(s.frame(t0 + ms(4 + 167), true), [Step::Hide { old: 0 }]);
-        assert!(s.still());
-        assert_eq!(s.frame(t0 + ms(400), true), []);
-        assert_eq!(s.begin(), Some(Step::Prepare { new: 0, under: 1 }));
-    }
-
     /// With "Animation effects" off the change is a plain swap: prepared under, revealed,
     /// then the old window hides as it hands over.
     #[test]

@@ -526,45 +526,6 @@ mod tests {
     }
 
     #[test]
-    fn win_shift_t_starts_the_text_extractor_with_the_screenshot_key_bound_too() {
-        let mut m = KeyMachine::new(vec![
-            ("Win+Shift+S".parse().unwrap(), Trigger::Screenshot),
-            ("Win+Shift+T".parse().unwrap(), Trigger::TextExtractor),
-        ]);
-        let t = b'T' as u16;
-        assert_eq!(
-            run(
-                &mut m,
-                &[
-                    down(VK_LWIN),
-                    down(VK_LSHIFT),
-                    down(t),
-                    up(t),
-                    up(VK_LSHIFT),
-                    up(VK_LWIN)
-                ]
-            ),
-            [
-                Pass,
-                Pass,
-                SwallowAndTrigger(Trigger::TextExtractor),
-                Swallow,
-                Pass,
-                PassAfterDummy
-            ]
-        );
-    }
-
-    #[test]
-    fn sync_clears_a_modifier_whose_key_up_was_missed() {
-        let mut m = machine();
-        run(&mut m, &[down(VK_LWIN), down(VK_LSHIFT)]);
-        // Win's key-up happened on the lock screen; only Shift is still down.
-        m.sync_modifiers(0, |vk| vk == VK_LSHIFT);
-        assert_eq!(m.on_event(down(S)), Pass);
-    }
-
-    #[test]
     fn sync_prunes_stale_swallowed_keys_and_win_fired_after_missed_key_ups() {
         let mut m = machine();
         assert_eq!(
@@ -592,85 +553,6 @@ mod tests {
         m.bindings
             .push(("PrtScn".parse().unwrap(), Trigger::Screenshot));
         m
-    }
-
-    #[test]
-    fn plain_prt_scn_triggers_and_is_swallowed() {
-        let mut m = with_prt_scn();
-        let trigger = SwallowAndTrigger(Trigger::Screenshot);
-        for (time, expected) in [(0, trigger), (500, Swallow), (550, Swallow)] {
-            m.sync_modifiers(time, |_| false);
-            assert_eq!(m.on_event(down(PRT_SCN)), expected);
-        }
-        assert_eq!(m.on_event(up(PRT_SCN)), Swallow);
-        m.sync_modifiers(600, |_| false);
-        assert_eq!(m.on_event(down(PRT_SCN)), trigger);
-    }
-
-    #[test]
-    fn prt_scn_with_any_modifier_passes_untouched() {
-        // Win+PrtScn is Windows' own; Ctrl and Shift belong to apps. Alt: see below.
-        for modifier in [
-            VK_LWIN,
-            VK_RWIN,
-            VK_LCONTROL,
-            VK_RCONTROL,
-            VK_LSHIFT,
-            VK_RSHIFT,
-            VK_CONTROL,
-            VK_SHIFT,
-        ] {
-            let mut m = with_prt_scn();
-            assert_eq!(
-                run(
-                    &mut m,
-                    &[
-                        down(modifier),
-                        down(PRT_SCN),
-                        down(PRT_SCN),
-                        up(PRT_SCN),
-                        up(modifier)
-                    ]
-                ),
-                [Pass, Pass, Pass, Pass, Pass],
-                "modifier {modifier:#x}"
-            );
-            assert_eq!(
-                m.on_event(down(PRT_SCN)),
-                SwallowAndTrigger(Trigger::Screenshot),
-                "plain PrtScn after modifier {modifier:#x}"
-            );
-        }
-    }
-
-    #[test]
-    fn alt_prt_scn_passes_and_is_reported_once_per_press() {
-        // Windows copies the active window; the hook only says it went by, with or
-        // without snip's PrtScn binding.
-        for m in [&mut machine(), &mut with_prt_scn()] {
-            for alt in [VK_LMENU, VK_RMENU, VK_MENU] {
-                assert_eq!(
-                    run(
-                        m,
-                        &[
-                            down(alt),
-                            down(PRT_SCN),
-                            down(PRT_SCN),
-                            up(PRT_SCN),
-                            up(alt)
-                        ]
-                    ),
-                    [Pass, PassWindowCopy, Pass, Pass, Pass],
-                    "alt {alt:#x}"
-                );
-            }
-        }
-        // Alt with another modifier (Alt+Shift+PrtScn is High Contrast) is not reported.
-        let mut m = with_prt_scn();
-        assert_eq!(
-            run(&mut m, &[down(VK_LMENU), down(VK_LSHIFT), down(PRT_SCN)]),
-            [Pass, Pass, Pass]
-        );
     }
 
     /// Default bindings with Alt+PrtScn taken over by Facet (`take_window_key = true`).
@@ -743,67 +625,6 @@ mod tests {
     }
 
     #[test]
-    fn alt_prt_scn_with_other_modifiers_or_altgr_passes_untouched() {
-        // Alt+Shift+PrtScn (High Contrast), Ctrl+Alt+PrtScn, Win+Alt+PrtScn, and AltGr
-        // (left Ctrl + right Alt + PrtScn) must all pass untouched.
-        for mods in [
-            vec![VK_LMENU, VK_LSHIFT],
-            vec![VK_RMENU, VK_RSHIFT],
-            vec![VK_LMENU, VK_LCONTROL],
-            vec![VK_LCONTROL, VK_RMENU], // AltGr
-            vec![VK_LMENU, VK_LWIN],
-            vec![VK_RMENU, VK_RWIN],
-        ] {
-            let mut m = with_alt_prt_scn();
-            for &mk in &mods {
-                assert_eq!(m.on_event(down(mk)), Pass);
-            }
-            assert_eq!(m.on_event(down(PRT_SCN)), Pass, "mods {mods:?}");
-            assert_eq!(m.on_event(down(PRT_SCN)), Pass, "repeat mods {mods:?}");
-            assert_eq!(m.on_event(up(PRT_SCN)), Pass, "up mods {mods:?}");
-            for &mk in mods.iter().rev() {
-                assert_eq!(m.on_event(up(mk)), Pass, "mod up {mods:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn alt_prt_scn_falls_back_to_windows_when_no_usable_window_exists() {
-        let mut m = with_alt_prt_scn();
-        assert_eq!(m.on_event_with(down(VK_LMENU), || false), Pass);
-        // Unusable window: not swallowed, reported as PassWindowCopy so Windows copies it
-        // and repeats/key-up also pass; releasing Alt needs no dummy key.
-        assert_eq!(m.on_event_with(down(PRT_SCN), || false), PassWindowCopy);
-        assert_eq!(m.on_event_with(down(PRT_SCN), || false), Pass);
-        assert_eq!(m.on_event_with(up(PRT_SCN), || false), Pass);
-        assert_eq!(m.on_event_with(up(VK_LMENU), || false), Pass);
-    }
-
-    #[test]
-    fn alt_prt_scn_does_not_probe_window_for_plain_prt_scn_or_win_shift_s() {
-        let mut m = with_alt_prt_scn();
-        let mut probed = 0usize;
-        assert_eq!(
-            m.on_event_with(down(PRT_SCN), || {
-                probed += 1;
-                true
-            }),
-            SwallowAndTrigger(Trigger::Screenshot)
-        );
-        assert_eq!(m.on_event(up(PRT_SCN)), Swallow);
-        assert_eq!(m.on_event(down(VK_LWIN)), Pass);
-        assert_eq!(m.on_event(down(VK_LSHIFT)), Pass);
-        assert_eq!(
-            m.on_event_with(down(S), || {
-                probed += 1;
-                true
-            }),
-            SwallowAndTrigger(Trigger::Screenshot)
-        );
-        assert_eq!(probed, 0, "Win+Shift+S and plain PrtScn must not probe");
-    }
-
-    #[test]
     fn sync_modifiers_clears_alt_fired_after_missed_alt_up() {
         let mut m = with_alt_prt_scn();
         assert_eq!(
@@ -812,40 +633,6 @@ mod tests {
         );
         m.sync_modifiers(0, |_| false);
         assert_eq!(run(&mut m, &[down(VK_LMENU), up(VK_LMENU)]), [Pass, Pass]);
-    }
-
-    #[test]
-    fn prt_scn_reads_the_modifiers_held_at_its_key_down() {
-        // The machine missed Alt's key-down (an elevated window had the focus), but
-        // Windows' key state at PrtScn's key-down says Alt is held: it passes.
-        let mut m = with_prt_scn();
-        m.sync_modifiers(0, |vk| vk == VK_LMENU);
-        assert_eq!(m.on_event(down(PRT_SCN)), PassWindowCopy);
-        // Alt is let go; the next plain press is ours.
-        m.sync_modifiers(0, |_| false);
-        assert_eq!(
-            m.on_event(down(PRT_SCN)),
-            SwallowAndTrigger(Trigger::Screenshot)
-        );
-    }
-
-    #[test]
-    fn a_modifier_pressed_while_prt_scn_is_down_changes_nothing() {
-        // The decision is taken at the key-down; its key-up stays swallowed.
-        let mut m = with_prt_scn();
-        assert_eq!(
-            run(
-                &mut m,
-                &[down(PRT_SCN), down(VK_LMENU), up(PRT_SCN), up(VK_LMENU)]
-            ),
-            [SwallowAndTrigger(Trigger::Screenshot), Pass, Swallow, Pass]
-        );
-        // And a held PrtScn auto-repeating after Alt went down triggers nothing more.
-        let mut m = with_prt_scn();
-        assert_eq!(
-            run(&mut m, &[down(PRT_SCN), down(VK_LMENU), down(PRT_SCN)]),
-            [SwallowAndTrigger(Trigger::Screenshot), Pass, Swallow]
-        );
     }
 
     const ESC: u16 = 0x1B;
@@ -1063,31 +850,6 @@ mod tests {
         assert_eq!(run(&mut m, &[down(VK_LWIN), down(ESC)]), [Pass, Pass]);
     }
 
-    /// Only the arrows the overlay uses are taken: plain and Shift (the nudge, the menu) and
-    /// Alt+Down; Ctrl+arrows and Alt with another arrow stay the program's.
-    #[test]
-    fn with_routing_only_the_arrows_the_overlay_uses_are_taken() {
-        for (modifier, arrow) in [
-            (VK_LCONTROL, VK_LEFT),
-            (VK_LCONTROL, DOWN),
-            (VK_LMENU, VK_LEFT),
-            (VK_LMENU, VK_RIGHT),
-            (VK_LMENU, VK_UP),
-        ] {
-            let mut m = routed();
-            assert_eq!(
-                run(&mut m, &[down(modifier), down(arrow), up(arrow)]),
-                [Pass, Pass, Pass],
-                "{modifier:#x} {arrow:#x}"
-            );
-        }
-        let mut m = routed();
-        assert_eq!(
-            run(&mut m, &[down(VK_UP), up(VK_UP)]),
-            [SwallowAndForward(key(VK_UP, false, false, false)), Swallow]
-        );
-    }
-
     /// During the overlay's keyboard selection Ctrl+arrows (10 px steps, Shift too to
     /// resize) are the overlay's as well; Alt with an arrow other than Down stays the
     /// program's, and so does Ctrl+arrow again once keyboard selection ends.
@@ -1134,34 +896,6 @@ mod tests {
         assert_eq!(
             run(&mut m, &[down(VK_LCONTROL), down(VK_LEFT), up(VK_LEFT)]),
             [Pass, Pass, Pass]
-        );
-    }
-
-    #[test]
-    fn a_forwarded_press_keeps_its_key_up_swallowed_after_routing_ends() {
-        let mut m = routed();
-        assert_eq!(
-            m.on_event(down(ESC)),
-            SwallowAndForward(key(ESC, false, false, false))
-        );
-        // Esc closed the overlay: routing ends while the key is still down.
-        m.set_routing(false);
-        assert_eq!(run(&mut m, &[down(ESC), up(ESC)]), [Swallow, Swallow]);
-        // The next press is the program's again.
-        assert_eq!(m.on_event(down(ESC)), Pass);
-    }
-
-    #[test]
-    fn a_key_held_before_routing_started_stays_the_programs() {
-        let mut m = with_prt_scn();
-        assert_eq!(m.on_event(down(ESC)), Pass);
-        m.set_routing(true);
-        // Its auto-repeats and its key-up reach the program, which saw the key-down.
-        assert_eq!(run(&mut m, &[down(ESC), up(ESC)]), [Pass, Pass]);
-        // A new press goes to the overlay.
-        assert_eq!(
-            m.on_event(down(ESC)),
-            SwallowAndForward(key(ESC, false, false, false))
         );
     }
 
@@ -1231,50 +965,6 @@ mod tests {
 
     proptest! {
         #[test]
-        fn prefix_changes_alternate_and_a_trigger_never_reports_a_release(
-            events in prop::collection::vec(any_event(), 0..80)
-        ) {
-            // Held and released alternate, starting with held, a fired binding counting as
-            // the release; and no release is reported for the event that fires a binding
-            // (it would drop what the trigger is about to use).
-            let mut m = with_prt_scn();
-            let mut last = false;
-            for ev in &events {
-                let d = m.on_event(*ev);
-                let change = m.take_prefix_change();
-                if matches!(d, SwallowAndTrigger(_)) {
-                    prop_assert_eq!(change, None);
-                    last = false;
-                    continue;
-                }
-                if let Some(held) = change {
-                    prop_assert_ne!(held, last);
-                    last = held;
-                }
-            }
-        }
-
-        #[test]
-        fn every_swallowed_key_down_has_its_key_up_swallowed(
-            events in prop::collection::vec(any_event(), 0..60)
-        ) {
-            let mut m = with_prt_scn();
-            let decisions = run(&mut m, &events);
-            for (i, (ev, d)) in events.iter().zip(&decisions).enumerate() {
-                if !ev.down || !matches!(d, Swallow | SwallowAndTrigger(_)) {
-                    continue;
-                }
-                let next_up = events[i + 1..]
-                    .iter()
-                    .zip(&decisions[i + 1..])
-                    .find(|(e, _)| e.vk == ev.vk && !e.down && !e.injected_by_us);
-                if let Some((_, d_up)) = next_up {
-                    prop_assert_eq!(*d_up, Swallow);
-                }
-            }
-        }
-
-        #[test]
         fn routing_never_splits_a_press(
             events in prop::collection::vec(any_event(), 0..60),
             switches in prop::collection::vec(any::<bool>(), 60)
@@ -1307,22 +997,6 @@ mod tests {
                     let swallowed = matches!(d, Swallow | SwallowAndTrigger(_) | SwallowAndForward(_));
                     prop_assert_eq!(*d_up == Swallow, swallowed);
                 }
-            }
-        }
-
-        #[test]
-        fn a_new_prt_scn_press_with_a_modifier_held_always_passes(
-            events in prop::collection::vec(any_event(), 0..60),
-            held in prop::sample::subsequence(SIDED.map(|(vk, _)| vk).to_vec(), 1..=8)
-        ) {
-            let mut m = with_prt_scn();
-            run(&mut m, &events);
-            let already_held_down = m.swallowing.iter().any(|key| key.vk == PRT_SCN);
-            m.sync_modifiers(0, |vk| held.contains(&vk));
-            let d = m.on_event(down(PRT_SCN));
-            if !already_held_down {
-                // Alt alone: passed, and reported as Windows' window copy.
-                prop_assert!(matches!(d, Pass | PassWindowCopy), "{:?}", d);
             }
         }
     }

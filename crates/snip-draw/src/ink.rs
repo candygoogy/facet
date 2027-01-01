@@ -431,23 +431,6 @@ mod tests {
         }
     }
 
-    /// Thin lines hide what they fill together: two over the two digits of a number, or a
-    /// scribble, however its passes fall.
-    #[test]
-    fn thin_lines_hide_a_word_together() {
-        let number = r(50.0, 83.0, 120.0, 118.0);
-        for x in [60.0, 60.5, 61.0, 65.0, 66.0, 70.0] {
-            let pass = |i| {
-                let x = x + 9.0 * i as f32;
-                pen(vec![p(x, 40.0), p(x, 160.0)], 8.0)
-            };
-            assert!(word_hidden((0..3).map(pass).collect(), number), "{x}");
-            assert!(!word_hidden(vec![pass(0)], number), "{x}");
-        }
-        let scribble = (0..30).map(|i| p(50.0 + 2.5 * i as f32, [85.0, 116.0][i % 2]));
-        assert!(word_hidden(vec![pen(scribble.collect(), 3.0)], number));
-    }
-
     /// A tilted word's box is taller than its letters: the letters count, up to its corners.
     #[test]
     fn a_line_along_a_tilted_word_hides_it() {

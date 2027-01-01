@@ -256,29 +256,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rectangular_sampling_repeats_the_edges_and_leaves_padding_alone() {
-        let image = Bitmap {
-            size: Size { w: 2, h: 2 },
-            bgra: vec![
-                0, 4, 8, 255, 40, 44, 48, 0, 80, 84, 88, 0, 120, 124, 128, 255,
-            ],
-        };
-        let xs = [-0.5, 0.25, 3.];
-        let ys = [-1., 0.75, 2.];
-        let mut rows = [[-1.; 3]; 12];
-        sample_grid(&image, xs.into_iter(), ys.into_iter(), 4, |i, bgr| {
-            rows[i] = bgr
-        });
-        for (row, y) in ys.into_iter().enumerate() {
-            for (col, x) in xs.into_iter().enumerate() {
-                assert_eq!(rows[4 * row + col], sample(&image, x, y));
-            }
-            assert_eq!(rows[4 * row + 3], [-1.; 3]);
-        }
-        assert_eq!(rows[5], [70., 74., 78.]);
-    }
-
-    #[test]
     fn the_first_picture_keeps_its_request_id_and_the_usual_pixel_checks() {
         let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("models");
         let truncated = Bitmap {

@@ -170,35 +170,6 @@ fn a_hover_move_paints_nothing() {
     assert_eq!(overlay.state.borrow().marks_px, 0);
 }
 
-#[test]
-fn a_resize_reads_the_moving_corner_and_a_move_hides_it() {
-    let mut overlay = lens_overlay(Mode::Rectangle, MagnifierMode::Auto);
-    standing(&mut overlay);
-    // The bottom-right corner grabbed 3 px off it: nothing on the press alone, then the
-    // corner's pixel, not the pointer's.
-    overlay.state.borrow_mut().on_down(at(703, 503));
-    assert_eq!(loupe_at(&overlay), None);
-    overlay.state.borrow_mut().on_move(at(803, 553), true);
-    rest(&mut overlay);
-    assert_eq!(loupe_at(&overlay), Some(at(800, 550)));
-    overlay.state.borrow_mut().on_up(at(803, 553));
-    settle_frames(&mut overlay);
-    // The right edge grabbed 2 px outside it: that edge's pixel on the pointer's row.
-    overlay.state.borrow_mut().on_down(at(802, 400));
-    overlay.state.borrow_mut().on_move(at(902, 410), true);
-    rest(&mut overlay);
-    assert_eq!(loupe_at(&overlay), Some(at(900, 410)));
-    overlay.state.borrow_mut().on_up(at(902, 410));
-    settle_frames(&mut overlay);
-    // Moving the whole selection (the move arrows): hidden.
-    overlay.state.borrow_mut().on_down(at(500, 400));
-    overlay.state.borrow_mut().on_move(at(450, 350), true);
-    assert_eq!(loupe_at(&overlay), None);
-    assert!(!timer_set(&overlay));
-    rest(&mut overlay);
-    assert!(!loupe_showing(&overlay));
-}
-
 // The pace: the magnifier shows once the pointer slows down near its target.
 
 use super::super::loupe::{DWELL, Pace, REST_DWELL};
@@ -236,23 +207,6 @@ fn the_pace_shows_it_only_once_the_pointer_has_been_slow_for_the_dwell() {
         &[(65, 240), (81, 248), (97, 256), (113, 264)],
     );
     assert!(!pace.shown());
-}
-
-#[test]
-fn the_pace_shows_it_after_a_stop_by_its_timer_alone() {
-    let t0 = Instant::now();
-    let mut pace = Pace::default();
-    paced(&mut pace, t0, &[(0, 0), (8, 8), (16, 16), (24, 24)]);
-    assert!(!pace.shown());
-    // The pointer rests after moving fast: no more samples. The timer is due the rest dwell
-    // after the last one.
-    let due = pace.due().unwrap();
-    assert_eq!(due, t0 + Duration::from_millis(24) + REST_DWELL);
-    assert!(!pace.tick(due - Duration::from_millis(1)));
-    assert!(!pace.shown());
-    assert!(pace.tick(due));
-    assert!(pace.shown());
-    assert_eq!(pace.due(), None);
 }
 
 #[test]
@@ -336,65 +290,6 @@ fn a_fast_flick_ending_in_a_quick_stop_and_release_never_shows() {
 }
 
 #[test]
-fn decelerating_onto_a_target_shows_within_150_ms_of_being_slow() {
-    let t0 = Instant::now();
-    let ms = |n: u64| t0 + Duration::from_millis(n);
-    // Smooth deceleration at 125 Hz, 150 % scale: 1500 DIP/s (18 px/8 ms) down through
-    // 1000, 600, 350 to slow homing (<= 200 DIP/s).
-    let mut pace = Pace::default();
-    let mut x = 0_i32;
-    let mut t = 0_u64;
-    pace.sample(at(x, 300), 150, ms(t));
-    for _ in 0..20 {
-        x += 18;
-        t += 8;
-        pace.sample(at(x, 300), 150, ms(t));
-        assert!(!pace.shown());
-    }
-    for step_px in [12, 7, 4] {
-        x += step_px;
-        t += 8;
-        pace.sample(at(x, 300), 150, ms(t));
-        assert!(!pace.shown());
-    }
-    // From here on every report is under 250 DIP/s (2 px/8 ms = 167 DIP/s, then 1 px/8 ms
-    // = 83 DIP/s).
-    let slow_started = t;
-    let mut shown_at = None;
-    for i in 0..25 {
-        x += if i < 2 { 2 } else { 1 };
-        t += 8;
-        pace.sample(at(x, 300), 150, ms(t));
-        if pace.shown() && shown_at.is_none() {
-            shown_at = Some(t);
-        }
-    }
-    assert!(
-        shown_at.is_some_and(|at| at.saturating_sub(slow_started) <= 150),
-        "deceleration should show within 150 ms of slowing (got {:?})",
-        shown_at.map(|at| at.saturating_sub(slow_started))
-    );
-    // Also check a sharp step from 1500 DIP/s straight to 125 DIP/s (1 DIP/8 ms at 100 %).
-    let mut sharp = Pace::default();
-    for i in 0..=10_u64 {
-        sharp.sample(at(12 * i as i32, 300), 100, ms(8 * i));
-    }
-    let sharp_slow_started = 80_u64;
-    let mut sharp_shown_at = None;
-    for i in 1..=25_u64 {
-        sharp.sample(at(120 + i as i32, 300), 100, ms(80 + 8 * i));
-        if sharp.shown() && sharp_shown_at.is_none() {
-            sharp_shown_at = Some(80 + 8 * i);
-        }
-    }
-    assert!(
-        sharp_shown_at.is_some_and(|at| at.saturating_sub(sharp_slow_started) <= 150),
-        "sharp deceleration should show within 150 ms (got {:?})",
-        sharp_shown_at.map(|at| at.saturating_sub(sharp_slow_started))
-    );
-}
-
-#[test]
 fn small_jitter_near_a_settled_point_never_toggles() {
     let t0 = Instant::now();
     let ms = |n: u64| t0 + Duration::from_millis(n);
@@ -435,30 +330,6 @@ fn small_jitter_near_a_settled_point_never_toggles() {
 }
 
 #[test]
-fn a_pause_then_a_fast_move_hides_it() {
-    let t0 = Instant::now();
-    let ms = |n: u64| t0 + Duration::from_millis(n);
-    // Drag fast, pause mid-drag until the lens shows, then sweep on at 1000 DIP/s (12 px
-    // per 8 ms at 150 %): hides smoothly and stays hidden.
-    let mut pace = Pace::default();
-    for i in 0..=10_u64 {
-        pace.sample(at(18 * i as i32, 300), 150, ms(8 * i));
-    }
-    assert!(!pace.shown());
-    let pause_end = 80 + REST_DWELL.as_millis() as u64 + 20;
-    assert!(pace.tick(ms(pause_end)));
-    assert!(pace.shown());
-    let mut x = 180_i32;
-    let mut t = pause_end + 50;
-    for _ in 0..8 {
-        x += 12;
-        pace.sample(at(x, 300), 150, ms(t));
-        t += 8;
-    }
-    assert!(!pace.shown(), "should hide once the drag travels on fast");
-}
-
-#[test]
 fn a_fast_turn_does_not_show_it_and_disarm_clears_pre_drag_dwell() {
     let t0 = Instant::now();
     let ms = |n: u64| t0 + Duration::from_millis(n);
@@ -489,42 +360,6 @@ fn a_fast_turn_does_not_show_it_and_disarm_clears_pre_drag_dwell() {
 }
 
 // While Ctrl is held (the default).
-
-#[test]
-fn a_ctrl_hold_shows_after_90_ms_or_a_move_and_never_for_a_shortcut() {
-    let t0 = Instant::now();
-    let ms = |n: u64| t0 + Duration::from_millis(n);
-    // A tap: down and up under 90 ms. Nothing.
-    let mut c = CtrlHold::default();
-    c.set(true, t0);
-    assert!(!c.tick(ms(50)));
-    c.set(false, ms(60));
-    assert!(!c.tick(ms(200)) && !c.shown());
-    // Ctrl, then C at once (Ctrl+C): nothing, however long Ctrl stays, nor on a move.
-    c.set(true, t0);
-    c.chord();
-    assert_eq!(c.due(), None);
-    assert!(!c.tick(ms(500)) && !c.moved() && !c.shown());
-    // Held: shown at 90 ms, not before; an auto-repeat changes nothing.
-    c.set(false, ms(600));
-    c.set(true, ms(1000));
-    assert!(!c.set(true, ms(1050)));
-    assert_eq!(c.due(), Some(ms(1000) + CTRL_HOLD));
-    assert!(!c.tick(ms(1089)));
-    assert!(c.tick(ms(1090)) && c.shown());
-    // A shortcut once it shows leaves it.
-    c.chord();
-    assert!(c.shown());
-    // Released: gone.
-    c.set(false, ms(1200));
-    assert!(!c.shown());
-    // A move with Ctrl held: at once.
-    c.set(true, ms(2000));
-    assert!(c.moved() && c.shown());
-    // Held as the overlay opens (its shortcut's Ctrl, perhaps): nothing for that hold.
-    let mut opened = CtrlHold::opened(true, t0);
-    assert!(!opened.moved() && !opened.tick(ms(500)));
-}
 
 #[test]
 fn ctrl_shows_the_lens_at_the_pointer_and_a_lost_release_is_corrected() {

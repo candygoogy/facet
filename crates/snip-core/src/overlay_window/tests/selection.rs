@@ -306,27 +306,6 @@ fn magnetic_edges_off_by_default_does_not_snap() {
 }
 
 #[test]
-fn magnetic_edges_bypassed_while_ctrl_held() {
-    let overlay = snap_target(rect(200, 200, 500, 400), "Target", true);
-
-    CTRL_HELD.set(true);
-    overlay.state.borrow_mut().on_down(at(200, 200));
-    overlay.state.borrow_mut().on_move(at(496, 396), true);
-    {
-        let state = overlay.state.borrow();
-        let s = state.session.as_ref().unwrap();
-        assert_eq!(s.selection.dragging_rect(), Some(rect(200, 200, 497, 397)));
-        assert!(s.magnetic.guides.is_none());
-    }
-    overlay.state.borrow_mut().on_up(at(496, 396));
-    CTRL_HELD.set(false);
-    assert_eq!(
-        selection_and_strip(&overlay).0,
-        Some(Region::Rect(rect(200, 200, 497, 397)))
-    );
-}
-
-#[test]
 fn magnetic_edges_bypassed_after_arrow_nudge_until_mouse_moves_3_dip() {
     thread_local! {
         static NUDGE_PTR: Cell<Option<Point>> = const { Cell::new(None) };

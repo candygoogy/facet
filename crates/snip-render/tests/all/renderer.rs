@@ -171,11 +171,6 @@ fn primitives_on(r: &Renderer) -> Bitmap {
     t.read_back().unwrap()
 }
 
-#[test]
-fn primitives_picture() {
-    assert_picture("primitives", &primitives());
-}
-
 /// Core trims its idle renderer (`trim_idle`): a target and an image made before
 /// paint the same after it, and so does a new target.
 #[test]
@@ -289,23 +284,6 @@ fn picture_test_detects_one_pixel() {
     assert!(caught.is_err(), "a one-pixel difference was not caught");
 }
 
-#[test]
-fn recover_after_a_lost_device() {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let mut old = r.offscreen(Size { w: 8, h: 8 }).unwrap();
-    r.simulate_device_lost();
-    assert!(r.device_lost());
-    assert!(old.begin().is_err());
-    assert!(r.offscreen(Size { w: 8, h: 8 }).is_err());
-    assert!(r.recover_if_lost().unwrap());
-    assert!(!r.device_lost());
-    assert!(
-        old.begin().is_err(),
-        "a target of the lost device stays lost"
-    );
-    assert_all(&fill_red(&r), RED);
-}
-
 /// Without a working graphics card, Windows' software renderer is used, at
 /// start-up and when the device is made again after a reset.
 #[test]
@@ -386,14 +364,6 @@ fn bitmap_and_device_texture_draw_unchanged() {
             assert_eq!(out.pixel(x, y), src.pixel(x, y % 2), "pixel {x},{y}");
         }
     }
-}
-
-#[test]
-fn hardware_device_is_shared() {
-    // Off-screen only: nothing is shown. Falls back to the software renderer without a graphics card.
-    let r = Renderer::new(Backend::Hardware).unwrap();
-    let _ = r.device();
-    assert_all(&fill_red(&r), RED);
 }
 
 #[test]

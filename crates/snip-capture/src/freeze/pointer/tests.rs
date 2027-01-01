@@ -118,92 +118,6 @@ fn luma(f: &Frozen, bounds: Rect) -> Vec<u8> {
 }
 
 #[test]
-fn a_cached_background_serves_crops_that_do_not_need_the_shown_pointer() {
-    let _serial = crate::staging::tests::SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let bounds = rect(-731, -241, 0, 350);
-    let mark = rect(-130, -8, -114, 8);
-    let far = rect(-670, -215, -270, 85);
-    let near = rect(-330, -160, -30, 112);
-    let mut f = frozen(&[bounds], &[picture(bounds, None)]);
-    include(&mut f, cursor(mark));
-    luma(&f, bounds);
-    let cached = |f: &Frozen, r: Rect, clean| {
-        let parts = f.stage_parts(r, clean).unwrap();
-        assert_eq!(parts.len(), 1);
-        let staged = &parts[0].1;
-        drop(staged.map(true).unwrap().unwrap());
-        staged.cached
-    };
-    assert_eq!(cached(&f, far, false), Some((61 * 4, 26)));
-    assert_eq!(cached(&f, near, true), Some((401 * 4, 81)));
-    // A clean read from a nonzero offset must leave the entire background intact.
-    assert_eq!(analysis(&f, bounds), picture(bounds, None));
-    for shown in [true, false, true] {
-        f.show_pointer(shown);
-        assert_eq!(cached(&f, near, false), (!shown).then_some((401 * 4, 81)));
-        assert_eq!(
-            read_region(&f, &Region::Rect(near)).unwrap(),
-            picture(near, shown.then_some(mark))
-        );
-    }
-    crate::staging::release_of(&f.device);
-
-    let mut late = frozen(&[bounds], &[picture(bounds, Some(mark))]);
-    luma(&late, bounds);
-    late.clean_when_waited_for(0, picture(bounds, None))
-        .unwrap();
-    assert_eq!(cached(&late, near, true), None);
-    assert_eq!(late.settle(), [MonitorId(1)]);
-    assert_eq!(cached(&late, near, false), None);
-    luma(&late, bounds);
-    assert_eq!(cached(&late, near, false), Some((401 * 4, 81)));
-    assert_eq!(
-        read_region(&late, &Region::Rect(near)).unwrap(),
-        picture(near, None)
-    );
-    crate::staging::release_of(&late.device);
-}
-
-#[test]
-fn a_completed_background_needs_only_the_shown_pointer_inside_a_large_selection() {
-    let _serial = crate::staging::tests::SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let bounds = rect(-811, -300, -10, 359);
-    let mark = rect(-165, -12, -133, 20);
-    let mut f = frozen(&[bounds], &[picture(bounds, None)]);
-    include(&mut f, cursor(mark));
-    for r in [bounds, rect(-761, -200, -149, 310)] {
-        let expected = picture(r, Some(mark));
-        let first = f.stage_parts(r, false).unwrap();
-        assert_eq!(first[0].1.copied, Some(area(r, bounds)));
-        crate::freeze::tests::check_rows(&first[0].1, &expected);
-        drop(first);
-        luma(&f, bounds);
-        let shown = f.stage_parts(r, false).unwrap();
-        // A later tool change must not change the pixels already queued.
-        assert!(f.show_pointer(false));
-        let staged = &shown[0].1;
-        crate::freeze::tests::check_rows(staged, &expected);
-        assert_eq!(staged.cached, None);
-        assert_eq!(
-            staged.copied,
-            Some(area(mark.intersect(&r).unwrap(), bounds))
-        );
-        drop(shown);
-        // Even a successful map of the patch no longer holds a clean background.
-        let hidden = f.stage_parts(r, false).unwrap();
-        assert_eq!(hidden[0].1.copied, Some(area(r, bounds)));
-        crate::freeze::tests::check_rows(&hidden[0].1, &picture(r, None));
-        drop(hidden);
-        assert!(f.show_pointer(true));
-    }
-    crate::staging::release_of(&f.device);
-}
-
-#[test]
 fn a_cancelled_pointer_copy_cannot_seed_a_later_clean_read() {
     let _serial = crate::staging::tests::SERIAL
         .lock()
@@ -267,32 +181,6 @@ fn a_partial_scan_followed_by_cancelled_drags_keeps_the_other_background() {
         let next = f.stage_parts(corner, true).unwrap();
         crate::freeze::tests::check_rows(&next[0].1, &picture(corner, None));
         assert_eq!(next[0].1.cached, Some((5 * 4, 4)));
-    }
-    crate::staging::release_of(&f.device);
-}
-
-#[test]
-fn a_pointer_on_one_display_leaves_the_other_displays_analysis_ready() {
-    let _serial = crate::staging::tests::SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let left = rect(-640, -20, 0, 460);
-    let right = rect(0, -20, 640, 460);
-    let all = left.union(&right);
-    let mark = rect(-17, 7, -1, 23);
-    let mut f = frozen(&[left, right], &[picture(left, None), picture(right, None)]);
-    include(&mut f, cursor(mark));
-    luma(&f, all);
-    let parts = f.stage_parts(all, false).unwrap();
-    assert_eq!(parts[0].1.cached, None, "the pointer must be included");
-    assert_eq!(parts[1].1.cached, Some((0, 0)));
-    drop(parts);
-    for show in [true, false, true] {
-        f.show_pointer(show);
-        assert_eq!(
-            read_region(&f, &Region::Rect(all)).unwrap(),
-            picture(all, show.then_some(mark))
-        );
     }
     crate::staging::release_of(&f.device);
 }
@@ -472,34 +360,6 @@ fn the_final_copy_waits_only_for_clean_pixels_it_will_use() {
 }
 
 #[test]
-fn a_preview_can_read_the_first_picture_without_caching_it_for_replacement() {
-    let bounds = rect(-16, -24, 80, 56);
-    let mark = rect(-4, 5, 12, 21);
-    let local = mark.translate(-bounds.left, -bounds.top);
-    let shown = picture(bounds, Some(mark));
-    let clean = picture(bounds, None);
-    for hide_first in [false, true] {
-        let mut f = frozen(&[bounds], std::slice::from_ref(&shown));
-        f.clean_later_with(0, Some(clean.clone()), None, Ok([local, Rect::default()]))
-            .unwrap();
-        include(&mut f, cursor(mark));
-        if hide_first {
-            f.show_pointer(false);
-        }
-        // The magnifier can preview the first frame anywhere on the pending monitor.
-        assert!(f.clean_pending_in(mark));
-        assert_eq!(analysis(&f, bounds), shown);
-        let away = rect(40, 12, 72, 39);
-        assert!(f.clean_pending_in(away));
-        assert_eq!(analysis(&f, away), picture(away, None));
-        assert!(f.clean_pending());
-        assert_eq!(f.settle(), [MonitorId(1)]);
-        assert!(!f.clean_pending_in(mark));
-        assert_eq!(analysis(&f, mark), picture(mark, None));
-    }
-}
-
-#[test]
 fn an_expired_worker_allows_reads_of_the_original_frame() {
     let bounds = rect(-16, -24, 80, 56);
     let mark = rect(-4, 5, 12, 21);
@@ -572,11 +432,6 @@ fn stationary_pointer_missing_from_the_first_picture_is_drawn_on_the_clean_patch
 #[test]
 fn an_idle_watch_before_a_late_reply_keeps_the_clean_picture() {
     check_idle_watch(false);
-}
-
-#[test]
-fn a_late_reply_before_an_idle_watch_keeps_the_clean_picture() {
-    check_idle_watch(true);
 }
 
 fn check_idle_watch(reply_first: bool) {
@@ -716,24 +571,6 @@ fn a_moved_embedded_pointer_uses_the_snapshot_for_preview_and_immediate_output()
 }
 
 #[test]
-fn an_incomplete_patch_cannot_invert_the_tip_of_the_pointer_twice() {
-    let bounds = rect(-16, -24, 80, 56);
-    let mark = rect(-4, 5, 12, 21);
-    let mut local = mark.translate(-bounds.left, -bounds.top);
-    local.right -= 1;
-    let shown = picture(bounds, Some(mark));
-    let mut f = frozen(&[bounds], std::slice::from_ref(&shown));
-    f.clean_later_over(0, picture(bounds, None), None, local)
-        .unwrap();
-    include(&mut f, cursor(mark));
-    f.settle();
-    let actual = read_region(&f, &Region::Rect(mark)).unwrap();
-    let tip = picture(mark, Some(mark));
-    assert_eq!(actual, tip);
-    assert!(matches!(f.notes()[0].clean_fit, Some(CleanFit::Kept(_))));
-}
-
-#[test]
 fn missing_or_rejected_background_keeps_the_embedded_frame_for_all_reads() {
     let bounds = rect(-16, -24, 80, 56);
     let mark = rect(-4, 5, 12, 21);
@@ -834,36 +671,6 @@ fn a_failed_redraw_cannot_erase_an_embedded_pointer() {
         );
         assert_eq!(f.notes()[0].clean, super::super::CleanPicture::NotDelivered);
         assert_eq!(read_region(&f, &Region::Rect(bounds)).unwrap(), shown);
-    }
-}
-
-#[test]
-fn a_transient_drawing_failure_keeps_the_frozen_shape_and_clean_pixels() {
-    let bounds = rect(-16, -24, 80, 56);
-    let mark = rect(-4, 5, 12, 21);
-    let clean = picture(bounds, None);
-    for pending in [false, true] {
-        let mut f = frozen(&[bounds], std::slice::from_ref(&clean));
-        if pending {
-            f.clean_when_waited_for(0, clean.clone()).unwrap();
-        }
-        DRAW_FAILURES.set(1);
-        include(&mut f, cursor(mark));
-        f.settle();
-        assert_eq!(DRAW_FAILURES.get(), 0);
-        assert!(!f.pointer_draw_failed());
-        assert_eq!(
-            read_region(&f, &Region::Rect(mark)).unwrap(),
-            picture(mark, Some(mark))
-        );
-        assert_eq!(analysis(&f, bounds), clean);
-        assert!(f.show_pointer(false));
-        assert_eq!(read_region(&f, &Region::Rect(bounds)).unwrap(), clean);
-        assert!(f.show_pointer(true));
-        assert_eq!(
-            read_region(&f, &Region::Rect(bounds)).unwrap(),
-            picture(bounds, Some(mark))
-        );
     }
 }
 

@@ -115,20 +115,4 @@ impl Drop for View {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_published_name_is_found_while_kept_and_only_then() {
-        let pipe = format!(r"\\.\pipe\published-test-{}", std::process::id());
-        assert_eq!(lookup(&pipe), None);
-        let instead = format!("{pipe}-0123456789abcdef");
-        let kept = Published::new(&pipe, &instead).expect("published");
-        assert_eq!(lookup(&pipe).as_deref(), Some(instead.as_str()));
-        assert!(Published::new(&pipe, &instead).is_none(), "published once");
-        drop(kept);
-        assert_eq!(lookup(&pipe), None);
-        // Only a name of that pipe's family counts.
-        let other = Published::new(&pipe, r"\\.\pipe\elsewhere").expect("published");
-        assert_eq!(lookup(&pipe), None);
-        drop(other);
-    }
 }

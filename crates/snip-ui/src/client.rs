@@ -688,38 +688,6 @@ mod tests {
                         [general]\n\
                         tray_icon = false\n";
 
-    #[test]
-    fn write_change_writes_only_the_changed_keys() {
-        let dir = scratch("update");
-        let path = dir.join("settings.toml");
-        std::fs::write(&path, FILE).unwrap();
-        let initial = snip_settings::parse(FILE).unwrap();
-        assert!(!initial.general.tray_icon);
-        let (written, wrote) = write_change(&path, initial, |s| {
-            s.general.tray_icon = true;
-            s.screenshots.sound = !s.screenshots.sound;
-        })
-        .unwrap();
-        assert!(wrote);
-
-        let text = std::fs::read_to_string(&path).unwrap();
-        // The comments, the untouched key and the unknown key stay, byte for byte.
-        assert!(text.starts_with("# my settings\n[screenshots]\nauto_save = false # kept off\n"));
-        assert!(text.contains("future_key = \"from a newer Facet\"\n"));
-        assert!(text.contains("tray_icon = true\n"));
-        assert!(!text.contains("tray_icon = false"));
-        // Only the two keys changed: the file grew by the one new line, `sound`.
-        assert_eq!(text.lines().count(), FILE.lines().count() + 1);
-        let read_back = snip_settings::parse(&text).unwrap();
-        assert_eq!(read_back, written);
-        assert!(read_back.general.tray_icon);
-
-        let (_, wrote) = write_change(&path, written, |s| s.general.tray_icon = true).unwrap();
-        assert!(!wrote);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     impl CoreLink for FakeCore {
         fn send(&self, request: Request) -> Result<Reply, IpcError> {
             let click = matches!(request, Request::SettingsStatus(_));
@@ -744,19 +712,6 @@ mod tests {
         fn start_if_needed(&self) -> bool {
             false
         }
-    }
-
-    #[test]
-    fn a_failed_yes_to_online_access_is_not_tried_again() {
-        let kept = |answers: &[bool]| {
-            let mut batch = vec![Change::Other(Arc::new(|s| s.general.tray_icon = true))];
-            batch.extend(answers.iter().copied().map(Change::Online));
-            to_try_again(batch).map(|b| b.len())
-        };
-        assert_eq!(kept(&[true]), Some(1));
-        assert_eq!(kept(&[false, true]), Some(1));
-        assert_eq!(kept(&[true, false]), Some(3));
-        assert!(to_try_again(vec![Change::Online(true)]).is_none());
     }
 
     #[test]

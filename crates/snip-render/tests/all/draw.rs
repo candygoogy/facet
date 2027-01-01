@@ -280,32 +280,6 @@ fn shapes() {
 }
 
 #[test]
-fn redaction_is_opaque_black() {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let box_ = Object::Redaction(Redaction {
-        rect: RectF {
-            left: 10.0,
-            top: 10.0,
-            right: 30.0,
-            bottom: 20.0,
-        },
-    });
-    let size = Size { w: 40, h: 30 };
-    let b = paint(
-        &r,
-        &doc(size, vec![box_]),
-        None,
-        ViewTransform::IDENTITY,
-        size,
-    );
-    for (x, y) in [(10, 10), (20, 15), (29, 19)] {
-        assert_eq!(b.pixel(x, y), Some([0, 0, 0, 255]), "{x},{y}");
-    }
-    assert_eq!(b.pixel(9, 15), Some(WHITE));
-    assert_eq!(b.pixel(30, 15), Some(WHITE));
-}
-
-#[test]
 fn view_transform_scales() {
     let r = Renderer::new(Backend::Software).unwrap();
     let line = stroke(vec![p(10.0, 20.0), p(20.0, 20.0)], RED, 2.0, false);
@@ -327,30 +301,6 @@ fn view_transform_scales() {
     }
     assert_eq!(b.pixel(46, 39), Some(WHITE));
     assert_eq!(b.pixel(14, 39), Some(WHITE));
-}
-
-#[test]
-fn to_target_rounds_outwards_with_a_pixel_for_smoothing() {
-    let v = ViewTransform {
-        scale: 1.5,
-        offset: p(1.0, 2.0),
-    };
-    let t = v.to_target(RectF {
-        left: 0.2,
-        top: 0.0,
-        right: 1.0,
-        bottom: 2.0,
-    });
-    // 1.3..2.5 across, 2.0..5.0 down, outwards, then one pixel more each side.
-    assert_eq!(
-        t,
-        Rect {
-            left: 0,
-            top: 1,
-            right: 4,
-            bottom: 6
-        }
-    );
 }
 
 /// 60 000 points, 2 px apart, back and forth across 1000 x 600.

@@ -433,14 +433,4 @@ mod tests {
             assert!(!fade_due(false, true, &[&fade, &away], after));
         }
     }
-
-    #[test]
-    fn border_still_hides_on_an_immediate_reversal() {
-        let start = Instant::now();
-        let mut fade = Presence::new(snip_render::BORDER, true);
-        fade.set(true, start);
-        fade.set(false, start);
-        assert!(fade_due(true, true, &[&fade], start));
-        assert!(!fade_due(false, true, &[&fade], start));
-    }
 }

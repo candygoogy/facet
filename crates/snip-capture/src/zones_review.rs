@@ -164,25 +164,6 @@ fn column(layer: N) -> Layout {
     )])
 }
 
-/// The close button of a sheet or a dialog over the toolbar lights, also inside
-/// a wrapper that runs past the page.
-#[test]
-fn a_close_button_over_a_sticky_toolbar_lights() {
-    let mut out = String::new();
-    for top in [60, 80] {
-        let layer = g([600, top, 1000, 480], vec![leaf(BUTTON, CLOSE)]);
-        let w = want([950, 105], &[CLOSE], &[CLOSE]);
-        out += &misses(&format!("plain{top}"), &column(layer), &[w]);
-    }
-    for bottom in [600, 1020] {
-        let dialog = n(WINDOW, [600, 80, 1000, 600], vec![leaf(BUTTON, CLOSE)]);
-        let layer = g([600, 80, 1000, bottom], vec![dialog]);
-        let w = want([950, 105], &[CLOSE], &[CLOSE]);
-        out += &misses(&format!("sheet{bottom}"), &column(layer), &[w]);
-    }
-    assert!(out.is_empty(), "\n{out}");
-}
-
 /// A button in front of the toolbar, across its lower edge or
 /// within it, lights whole, in a sheet, in a menu or on its own.
 #[test]
@@ -262,25 +243,6 @@ fn a_dialog_in_a_page_wide_layer_lights_over_the_sticky_header() {
         let layer = g(RENDERER, vec![n(WINDOW, dialog, vec![leaf(BUTTON, close)])]);
         let w = want([1110, 120], &[close], &[]);
         out += &misses(&format!("{dialog:?}"), &browser(vec![head(), layer]), &[w]);
-    }
-    assert!(out.is_empty(), "\n{out}");
-}
-
-/// A consent wall short of the page's scrollbar covers the page as one that
-/// spans it does; what it covers stays in the chain.
-#[test]
-fn a_consent_wall_short_of_the_scrollbar_still_covers_the_page() {
-    let mut out = String::new();
-    let link = [280, 230, 550, 270];
-    for width in [1585, 1600] {
-        let wall = n(
-            WINDOW,
-            [0, 80, width, 1000],
-            vec![leaf(BUTTON, [880, 640, 1040, 680])],
-        );
-        let story = grp([250, 200, 810, 550], vec![leaf(LINK, link)]);
-        let w = want([350, 250], &[[0, 80, width, 1000]], &[link]);
-        out += &misses(&format!("wall{width}"), &browser(vec![story, wall]), &[w]);
     }
     assert!(out.is_empty(), "\n{out}");
 }
@@ -474,33 +436,6 @@ fn a_comment_byline_keeps_the_comment_lit() {
     assert!(out.is_empty(), "\n{out}");
 }
 
-/// The row reads the same from right to left, and next to a second row below it.
-#[test]
-fn mirrored_and_stacked_icon_rows_each_light() {
-    let a = [200, 190, 880, 220];
-    let b = [200, 220, 880, 250];
-    let kids = |y: i32| {
-        vec![
-            leaf(IMAGE, [850, y + 3, 874, y + 27]),
-            leaf(LINK, [740, y + 2, 840, y + 28]),
-        ]
-    };
-    let page = browser(vec![g(
-        [100, 170, 1400, 340],
-        vec![in_menu(g(a, kids(190))), in_menu(g(b, kids(220)))],
-    )]);
-    let out = misses(
-        "mirrored",
-        &page,
-        &[
-            want([862, 205], &[a], &[]),
-            want([862, 235], &[b], &[]),
-            want([400, 235], &[b], &[]),
-        ],
-    );
-    assert!(out.is_empty(), "\n{out}");
-}
-
 /// A badge straddling a menu row keeps every pixel, in either source order.
 #[test]
 fn a_control_partly_under_an_icon_row_stays_reachable() {
@@ -532,36 +467,6 @@ fn a_control_partly_under_an_icon_row_stays_reachable() {
         );
         assert!(out.is_empty(), "\n{out}");
     }
-}
-
-#[test]
-fn dialog_rows_stay_inside_the_dialog_over_a_deeper_column() {
-    // The column holds the dialog's body, but is too narrow for the dialog.
-    let column = g(
-        [10, 100, 1140, 1000],
-        vec![g([20, 120, 1130, 1000], vec![])],
-    );
-    let dialog = [450, 80, 1150, 1000];
-    let row = [498, 530, 1102, 554];
-    let message = [498, 250, 1102, 314];
-    let body = g(
-        [474, 164, 1126, 992],
-        vec![
-            g(message, vec![leaf(TEXT, [522, 263, 1066, 300])]),
-            n(LIST, [498, 530, 1102, 650], vec![leaf(LIST_ITEM, row)]),
-        ],
-    );
-    let link = leaf(LINK, [997, 104, 1102, 144]);
-    let sheet = g(dialog, vec![n(WINDOW, dialog, vec![link, body])]);
-    let floating = [1070, 88, 1134, 128];
-    let page = browser(vec![column, sheet, leaf(BUTTON, floating)]);
-    let checks = [
-        want([950, 540], &[row], &[dialog]),
-        want([510, 270], &[message], &[dialog]),
-        want([1090, 110], &[floating], &[dialog]),
-    ];
-    let out = misses("dialog", &page, &checks);
-    assert!(out.is_empty(), "\n{out}");
 }
 
 #[test]

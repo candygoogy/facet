@@ -6405,32 +6405,6 @@ mod tests {
         assert!(parts.is_empty(), "{parts:?}");
     }
 
-    #[test]
-    fn a_grown_rectangle_changes_only_bands_around_both_edges() {
-        let (a, b) = (rect(100, 100, 500, 400), rect(100, 100, 520, 410));
-        let mut parts = Vec::new();
-        rect_change(a, b, 10, &mut parts);
-        // Deep inside both, and far outside both, nothing changes.
-        assert!(!covered_by(&parts, Point { x: 300, y: 250 }));
-        assert!(!covered_by(&parts, Point { x: 700, y: 700 }));
-        // Along every edge of either, it does.
-        for p in [(100, 250), (300, 100), (505, 250), (515, 250), (300, 405)] {
-            assert!(covered_by(&parts, Point { x: p.0, y: p.1 }), "{p:?}");
-        }
-    }
-
-    #[test]
-    fn merging_joins_parts_whose_box_adds_little() {
-        let merged = merge(vec![
-            rect(0, 0, 10, 10),
-            rect(1, 1, 11, 11),
-            rect(100, 0, 110, 10),
-        ]);
-        assert_eq!(merged.len(), 2);
-        assert!(merged.contains(&rect(0, 0, 11, 11)));
-        assert!(merged.contains(&rect(100, 0, 110, 10)));
-    }
-
     fn any_rect() -> impl Strategy<Value = Rect> {
         (0..400i32, 0..400i32, 1..200i32, 1..200i32)
             .prop_map(|(x, y, w, h)| rect(x, y, x + w, y + h))

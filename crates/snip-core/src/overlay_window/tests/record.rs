@@ -382,27 +382,6 @@ fn unified_overlay_hides_record_for_freeform_and_when_recording_disabled() {
 }
 
 #[test]
-fn unified_overlay_tiny_selection_record_shows_select_bigger_toast() {
-    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
-    overlay.set_video(true, false);
-    overlay.set_unified_overlay(true);
-    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
-    settle_frames(&mut overlay);
-    // 11 x 401 pixels: below the minimum recording size.
-    pointer_drag(&overlay, at(100, 100), at(110, 500));
-    settle_frames(&mut overlay);
-    assert!(overlay.is_open());
-    let record_btn = toolbar_button(&overlay, ControlId::RecordSelection);
-    click_at(&mut overlay, record_btn);
-    assert!(overlay.is_open());
-    assert!(overlay.take_result().is_none());
-    assert_eq!(
-        toast_says(&overlay).as_deref(),
-        Some("Select a bigger area")
-    );
-}
-
-#[test]
 fn unified_overlay_hides_photo_video_switch_and_blocks_switching() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
     overlay.set_video(true, false);

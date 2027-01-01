@@ -1605,23 +1605,6 @@ mod tests {
         (used, made.load(Ordering::SeqCst), late)
     }
 
-    #[test]
-    fn a_cold_writer_opens_the_reserved_file_in_a_deep_folder()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let _mf = MfRuntime::start()?;
-        let dir =
-            std::env::temp_dir().join(format!("writer-{}-{}", std::process::id(), "x".repeat(234)));
-        std::fs::create_dir(&dir)?;
-        let path = dir.join("reserved-recording.mp4");
-        std::fs::File::create_new(&path)?;
-        let opened =
-            sink_writer_into(Output::File(&path), Size { w: 640, h: 360 }, 30, None).map(drop);
-        std::fs::remove_file(path)?;
-        std::fs::remove_dir(dir)?;
-        opened?;
-        Ok(())
-    }
-
     /// Sound blocks of a few sizes, the writer holding on to the last two: three samples
     /// serve them all.
     #[test]

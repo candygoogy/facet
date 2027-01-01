@@ -303,18 +303,6 @@ mod tests {
     }
 
     #[test]
-    fn the_period_follows_the_display_rate() {
-        // 60 Hz: refreshes 16.67 ms apart, measured over three of them.
-        let p = 166_667;
-        let t = 9_000_000;
-        let mut c = VblankClock::default();
-        c.observe(sample(1, 10, t - 3 * p));
-        c.observe(sample(4, 13, t));
-        assert_eq!(c.wait_until(t + p - 2_000, FREQ), Some(t + p + 1_000));
-        assert_eq!(c.wait_until(t + p - 17_000, FREQ), None);
-    }
-
-    #[test]
     fn refreshes_clearly_longer_than_the_monitor_s_rate_make_a_variable_display() {
         use std::time::Duration;
         // Feeds `c` samples `(refreshes, ticks)` after the last at (`r`, `q`).

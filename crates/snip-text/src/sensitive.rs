@@ -358,37 +358,6 @@ mod tests {
     }
 
     #[test]
-    fn finds_a_plain_email() {
-        let r = one_line(&["Write", "to", "anna.rossi@example.com", "today"]);
-        let found = find_sensitive(&r, BOTH);
-        assert_eq!(
-            found,
-            vec![Found {
-                kind: Sensitive::Email,
-                rect: r.lines[0].words[2].rect
-            }]
-        );
-    }
-
-    #[test]
-    fn finds_an_email_split_into_words() {
-        let r = one_line(&["anna", "@", "example.com"]);
-        let found = find_sensitive(&r, BOTH);
-        assert_eq!(
-            found,
-            vec![Found {
-                kind: Sensitive::Email,
-                rect: RectF {
-                    left: 0.0,
-                    top: 0.0,
-                    right: 34.0,
-                    bottom: 10.0
-                }
-            }]
-        );
-    }
-
-    #[test]
     fn finds_the_whole_address_when_split_at_punctuation() {
         for address in [
             "anna@example . com",

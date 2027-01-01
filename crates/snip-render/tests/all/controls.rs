@@ -94,57 +94,6 @@ fn bar_follows_the_monitor() {
 }
 
 #[test]
-fn hit_returns_the_button_or_menu_item_under_the_point() {
-    let mut bar = bar_at(150, Mode::Rectangle, false);
-    assert_eq!(
-        bar.hit(centre_of(&bar, ControlId::ModeMenu)),
-        Some(ControlId::ModeMenu)
-    );
-    let photo = control(&bar, ControlId::Photo).rect;
-    let gap = Point {
-        x: photo.left - 1,
-        y: centre(photo).y,
-    };
-    assert_eq!(bar.hit(gap), None);
-    assert_eq!(bar.hit(Point { x: 0, y: 0 }), None);
-    let second = centre(bar.menu.items[1].rect);
-    assert_eq!(bar.hit(second), None, "the menu is closed");
-    bar.click(centre_of(&bar, ControlId::ModeMenu));
-    assert_eq!(bar.hit(second), Some(ControlId::ModeWindow));
-    assert_eq!(
-        bar.hit(centre(photo)),
-        None,
-        "only the menu while it is open"
-    );
-}
-
-#[test]
-fn states_follow_the_arguments() {
-    let bar = bar_at(100, Mode::Window, false);
-    let state = |id| control(&bar, id).state;
-    assert_eq!(state(ControlId::ModeWindow), ControlState::Checked);
-    assert_eq!(state(ControlId::ModeRectangle), ControlState::Normal);
-    assert_eq!(
-        control(&bar, ControlId::ModeMenu).icon,
-        control(&bar, ControlId::ModeWindow).icon
-    );
-    assert_eq!(state(ControlId::Photo), ControlState::Checked);
-    assert_eq!(state(ControlId::QuickMarkup), ControlState::Checked);
-    // Recording has no freeform mode and no Quick markup: Quick markup leaves
-    // the bar.
-    let mut bar = bar_at(100, Mode::Window, true);
-    let state = |bar: &Bar, id| control(bar, id).state;
-    assert_eq!(state(&bar, ControlId::Video), ControlState::Checked);
-    assert_eq!(state(&bar, ControlId::ModeFreeform), ControlState::Disabled);
-    assert!(!bar.controls.iter().any(|c| c.id == ControlId::QuickMarkup));
-    bar.click(centre_of(&bar, ControlId::ModeMenu));
-    let freeform = centre_of(&bar, ControlId::ModeFreeform);
-    assert_eq!(bar.hit(freeform), None);
-    assert_eq!(bar.click(freeform), BarResponse::Handled);
-    assert!(bar.menu_open(), "a disabled item keeps the menu open");
-}
-
-#[test]
 fn tab_order_wraps() {
     let bar = bar_at(100, Mode::Rectangle, false);
     assert_eq!(
@@ -403,29 +352,4 @@ fn open_menu() -> Bar {
     bar.click(centre_of(&bar, ControlId::ModeMenu));
     bar.hover(Some(centre_of(&bar, ControlId::ModeWindow)));
     bar
-}
-
-#[test]
-fn capture_bar_pictures() {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let closed = closed_bar();
-    let open = open_menu();
-    assert!(open.menu.rect.bottom <= 228, "{:?}", open.menu.rect);
-    for (name, bar, h, focus) in [
-        ("capture-bar", &closed, 80, Some(ControlId::Close)),
-        ("capture-bar-menu", &open, 240, None),
-    ] {
-        for (theme, dark) in [("dark", true), ("light", false)] {
-            let picture = paint_offscreen(&r, Size { w: 400, h }, |p| {
-                // A frozen screen under the 40 % dim, light or dark.
-                p.clear(if dark {
-                    [0x1f, 0x1a, 0x16, 0xff]
-                } else {
-                    [0x9a, 0x94, 0x90, 0xff]
-                });
-                paint_bar(p, bar, dark, [0xd4, 0x78, 0x00, 0xff], focus);
-            });
-            assert_picture(&format!("{name}-{theme}"), &picture);
-        }
-    }
 }

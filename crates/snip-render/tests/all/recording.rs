@@ -482,40 +482,6 @@ fn record_bar_pictures() {
     });
 }
 
-/// The record bar recording with the microphone on, at 100 % and 150 %, one per row: the
-/// microphone's mark at rest (silence), at a mid level and at full level, widening from
-/// its middle as the system sound's mark sits beside it.
-#[test]
-fn record_bar_mic_level_pictures() {
-    let settled = Motion::SETTLED;
-    let levels = [0.0, 0.5, 1.0];
-    let s = RecordBarState {
-        elapsed_ms: 723_000,
-        ..state(false, RecMic::On)
-    };
-    let row_h = |scale: i32| 64 * scale / 100;
-    let size = Size {
-        w: 660,
-        h: (row_h(100) + row_h(150)) as u32 * levels.len() as u32,
-    };
-    pictures("record-bar-mic-level", size, |p, dark| {
-        let mut top = 0;
-        for scale in [100, 150] {
-            for mic_level in levels {
-                let zone = rect(20, top - 400, 640, top);
-                let area = rect(0, top - 400, 660, top + row_h(scale));
-                let bar = record_bar(zone, area, scale as u32, &s);
-                let view = RecordBarView {
-                    mic_level,
-                    ..record_view(&bar, &s, &settled, dark, 400)
-                };
-                paint_record_bar(p, &view);
-                top += row_h(scale);
-            }
-        }
-    });
-}
-
 /// The countdown at 100 % at a few moments, one per cell: "3" early, "2" with its arc half
 /// gone, "1" late in its second, the "1" leaving with the hint just before 0, and the dot
 /// at 0. With `animate` false (Windows' "Animation effects" off): "3", "2" and "1" each

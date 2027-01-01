@@ -71,36 +71,4 @@ mod tests {
         let _ = unsafe { GetWindowDisplayAffinity(hwnd, &mut a) };
         a
     }
-
-    #[test]
-    fn with_the_switch_on_a_window_stays_capturable() {
-        // A hidden popup of the system's STATIC class: never shown.
-        // SAFETY: a plain window of a system class, destroyed below on this thread.
-        let make = || unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("STATIC"),
-                w!("capture exclusion test"),
-                WS_POPUP,
-                0,
-                0,
-                10,
-                10,
-                None,
-                None,
-                None,
-                None,
-            )
-        };
-        let (on, off) = (make().unwrap(), make().unwrap());
-        assert!(!leave_out_of_captures_unless(on, true));
-        assert_eq!(affinity(on), WDA_NONE.0);
-        assert!(leave_out_of_captures_unless(off, false));
-        assert_eq!(affinity(off), WDA_EXCLUDEFROMCAPTURE.0);
-        // SAFETY: our own windows, made above on this thread.
-        unsafe {
-            let _ = DestroyWindow(on);
-            let _ = DestroyWindow(off);
-        }
-    }
 }

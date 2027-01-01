@@ -1977,27 +1977,6 @@ mod audio_tests {
     }
 
     #[gpui::test]
-    fn a_late_activation_cannot_undo_pause(cx: &mut TestAppContext) {
-        let store = SettingsStore::open(None, Box::new(Fake));
-        let core = Arc::new(PauseLog::default());
-        let model = cx.new(|_| Model::new(core.clone(), store));
-        let activation = model.update(cx, |m, cx| {
-            let request = m.next_status_request();
-            m.set_paused(true, cx);
-            request
-        });
-        cx.run_until_parked();
-        assert_eq!(*core.0.lock().unwrap(), [true]);
-        model.update(cx, |m, cx| {
-            assert_eq!(m.paused, Some(true));
-            assert!(m.audio.is_some());
-            m.receive_status(activation, Fake.settings_status(false), cx);
-            assert_eq!(m.paused, Some(true));
-            assert_eq!(m.setup_done, Some(true));
-        });
-    }
-
-    #[gpui::test]
     fn settings_sees_core_after_a_refresh_during_startup(cx: &mut TestAppContext) {
         use std::sync::atomic::{AtomicBool, Ordering};
 

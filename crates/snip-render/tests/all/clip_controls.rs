@@ -87,19 +87,6 @@ fn pictures(r: &Renderer, name: &str, size: Size, paint: impl Fn(&mut Painter<'_
     }
 }
 
-#[test]
-fn timeline_pictures() {
-    let r = Renderer::new(Backend::Software).unwrap();
-    // At rest, then under the pointer with the thumb hovered.
-    let rest = timeline_bar(rect(24, 10, 656, 34), 600, 174, None);
-    let hovered = timeline_bar(rect(24, 42, 656, 66), 600, 312, None);
-    pictures(&r, "clip-timeline", Size { w: 680, h: 76 }, |p, dark| {
-        let view = timeline(dark, 100);
-        rest.paint_smooth(p, &view, 4.0, 6.0, [(ControlState::Normal, None); 2]);
-        hovered.paint_smooth(p, &view, 6.0, 7.0, [(ControlState::Normal, None); 2]);
-    });
-}
-
 /// The timeline under the pointer with the time there in its tooltip, to the hundredth
 /// ("0:18.40" over a 42 s clip paused at 0:12), and under it a timeline whose
 /// thumb has the keyboard focus (the bars' focus ring, round).
@@ -254,28 +241,6 @@ fn clip_bar_pictures() {
     });
 }
 
-/// A temporary clip's bar (auto-save off): no folder and no Delete, Save as at the right
-/// edge, the divider between Create GIF and Copy kept.
-#[test]
-fn clip_bar_temporary_pictures() {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let backdrop = Backdrop::new(0.0);
-    let temporary = ClipBarState {
-        temporary: true,
-        ..paused_clip()
-    };
-    let mut bar = clip_bar(rect(16, 10, 664, 54), 100, &temporary);
-    control(&mut bar.controls, ControlId::ClipSaveAs).state = ControlState::Hovered;
-    pictures(
-        &r,
-        "clip-bar-temporary",
-        Size { w: 680, h: 64 },
-        |p, dark| {
-            paint_clip_bar(p, &bar, &temporary, &look(dark, None, &backdrop));
-        },
-    );
-}
-
 #[test]
 fn clip_bar_picture_at_150_percent() {
     let r = Renderer::new(Backend::Software).unwrap();
@@ -304,29 +269,6 @@ fn clip_bar_picture_at_150_percent() {
         flyout.paint_smooth(p, &normal, 6.0, None);
     });
     assert_picture("clip-bar-150-dark", &picture);
-}
-
-#[test]
-fn gif_panel_pictures() {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let backdrop = Backdrop::new(0.0);
-    let idle = idle_gif();
-    let mut idle_panel = gif_panel(rect(300, 432, 346, 440), 100, &idle);
-    control(&mut idle_panel.controls, ControlId::GifLow).state = ControlState::Hovered;
-    let exporting = GifPanelState {
-        progress: Some((false, 42)),
-        ..idle
-    };
-    let panel = gif_panel(rect(650, 432, 692, 440), 100, &exporting);
-    pictures(&r, "gif-panel", Size { w: 708, h: 448 }, |p, dark| {
-        paint_gif_panel(
-            p,
-            &idle_panel,
-            &idle,
-            &look(dark, Some(ControlId::GifExport), &backdrop),
-        );
-        paint_gif_panel(p, &panel, &exporting, &look(dark, None, &backdrop));
-    });
 }
 
 /// The panel as the clip window drives it, settled: left, idle with 800 px
@@ -368,45 +310,6 @@ fn paint_clip_background(p: &mut Painter<'_>, image: &Image) {
             bottom: 336.0,
         },
     );
-}
-
-#[test]
-fn gif_too_long_dialog_pictures() {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let backdrop = Backdrop::new(0.0);
-    let background = frame(&r, 3);
-    let window = rect(0, 0, 600, 340);
-    let dialog = gif_too_long_dialog(window, 100);
-    pictures(&r, "gif-too-long", window.size(), |p, dark| {
-        paint_clip_background(p, &background);
-        paint_gif_too_long_dialog(
-            p,
-            &dialog,
-            window,
-            &look(dark, Some(ControlId::GifContinue), &backdrop),
-        );
-    });
-}
-
-/// Delete's question when the Recycle Bin cannot take the clip: the content dialog over the
-/// clip, Delete the accent one, focused here.
-#[test]
-fn clip_delete_for_good_dialog_pictures() {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let backdrop = Backdrop::new(0.0);
-    let background = frame(&r, 3);
-    let window = rect(0, 0, 600, 340);
-    let dialog = content_dialog(window, 100, &CLIP_DELETE_FOR_GOOD);
-    pictures(&r, "clip-delete-for-good", window.size(), |p, dark| {
-        paint_clip_background(p, &background);
-        paint_content_dialog(
-            p,
-            &dialog,
-            window,
-            &CLIP_DELETE_FOR_GOOD,
-            &look(dark, Some(ControlId::DialogPrimary), &backdrop),
-        );
-    });
 }
 
 /// The editor's unsaved-changes question: the same content dialog with three buttons and

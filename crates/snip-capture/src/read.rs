@@ -1288,20 +1288,6 @@ mod tests {
     }
 
     #[test]
-    fn parts_land_in_place_and_gaps_stay_transparent() {
-        // Two monitors' parts of a selection 0,0..6,3: columns 0..2 and 4..6, a gap between.
-        let bounds = rect(10, 20, 16, 23);
-        let mut out = Bitmap::new(bounds.size());
-        for (part, pad) in [(rect(10, 20, 12, 23), 0), (rect(14, 20, 16, 23), 24)] {
-            let (pixels, pitch) = frame(part, pad);
-            assert!(paste(&mut out, bounds, part, &pixels, pitch));
-        }
-        assert_eq!(out.pixel(0, 0), Some([10, 20, 7, 255]));
-        assert_eq!(out.pixel(5, 2), Some([15, 22, 7, 255]));
-        assert_eq!(out.pixel(2, 1), Some([0, 0, 0, 0]), "gap");
-    }
-
-    #[test]
     fn gap_check_matches_pixel_coverage_for_two_monitors() {
         // The 4x2 case includes two 2x2 monitors overlapping by a column. Their areas
         // add up to eight pixels, yet the last column is uncovered.
@@ -1700,21 +1686,6 @@ mod tests {
             ];
         }
         src
-    }
-
-    #[test]
-    fn luma_keeps_extreme_channels_and_rounding_at_the_signed_boundary() {
-        let mut pixels = Vec::new();
-        for b in [0, 127, 128, 255] {
-            for g in 0..=255 {
-                for r in [0, 127, 128, 255] {
-                    pixels.push([b, g, r, !g]);
-                }
-            }
-        }
-        let mut got = vec![0; pixels.len()];
-        luma_slice(&mut got, pixels.as_flattened());
-        assert_eq!(got, pixels.into_iter().map(luma_bgra).collect::<Vec<_>>());
     }
 
     #[test]

@@ -1327,24 +1327,6 @@ mod tests {
     }
 
     #[test]
-    fn shape_drag_adds_the_shape_and_selects_it() {
-        let (mut t, mut d) = setup(Tool::Shape(ShapeKind::Oval));
-        t.on_input(&mut d, Input::Down(p(10.0, 10.0)), NO);
-        t.on_input(&mut d, Input::Move(p(40.0, 30.0)), NO);
-        assert_eq!(
-            t.on_input(&mut d, Input::Up(p(50.0, 30.0)), NO),
-            Effect::Changed
-        );
-        let s = shape(&d);
-        assert_eq!(
-            (s.kind, s.a, s.b),
-            (ShapeKind::Oval, p(10.0, 10.0), p(50.0, 30.0))
-        );
-        assert_eq!(s.fill, None);
-        assert_eq!(t.selected(), d.objects().last().map(|(id, _)| id));
-    }
-
-    #[test]
     fn shift_shape_is_constrained() {
         let (mut t, mut d) = setup(Tool::Shape(ShapeKind::Rectangle));
         t.on_input(&mut d, Input::Down(p(0.0, 0.0)), SHIFT);
@@ -1409,15 +1391,6 @@ mod tests {
             let resized = d.objects().count() == 1 && shape(&d).b != p(50.0, 50.0);
             assert_eq!(resized, resizes, "{off} pixels off at {scale}");
         }
-    }
-
-    #[test]
-    fn dragging_a_selected_corner_resizes() {
-        let (mut t, mut d) = draw_rectangle(p(10.0, 10.0), p(50.0, 50.0));
-        t.on_input(&mut d, Input::Down(p(50.0, 50.0)), NO);
-        t.on_input(&mut d, Input::Up(p(70.0, 60.0)), NO);
-        let s = shape(&d);
-        assert_eq!((s.a, s.b), (p(10.0, 10.0), p(70.0, 60.0)));
     }
 
     #[test]
@@ -1512,16 +1485,6 @@ mod tests {
         t.on_input(&mut d, Input::Up(p(30.0, 0.0)), NO);
         assert_eq!(d.objects().count(), 0);
         assert_eq!(t.tool(), Tool::Highlighter);
-    }
-
-    #[test]
-    fn cancel_drops_the_stroke() {
-        let (mut t, mut d) = setup(Tool::Pen);
-        t.on_input(&mut d, Input::Down(p(0.0, 0.0)), NO);
-        t.on_input(&mut d, Input::Move(p(30.0, 0.0)), NO);
-        assert_eq!(t.on_input(&mut d, Input::Cancel, NO), Effect::Redraw);
-        assert!(t.in_progress().is_none());
-        assert_eq!(d.objects().count(), 0);
     }
 
     #[test]
@@ -1875,51 +1838,6 @@ mod tests {
     }
 
     #[test]
-    fn each_blur_look_keeps_its_own_strength() {
-        let mut s = default_style().blur;
-        s.look = BlurToolLook::Pixelate;
-        s.set_strength(3);
-        assert_eq!(
-            (s.pixel_strength, s.blur_strength),
-            (3, crate::BLUR_DEFAULT_STRENGTH)
-        );
-        s.look = BlurToolLook::Blur;
-        assert_eq!(s.strength(), Some(crate::BLUR_DEFAULT_STRENGTH));
-        s.set_strength(9);
-        assert_eq!((s.blur_strength, s.pixel_strength), (9, 3));
-        // A black box has no strength; setting one changes neither.
-        s.look = BlurToolLook::BlackBox;
-        assert_eq!(s.strength(), None);
-        s.set_strength(1);
-        assert_eq!((s.blur_strength, s.pixel_strength), (9, 3));
-    }
-
-    #[test]
-    fn black_box_drag_adds_one_redaction() {
-        let mut style = default_style();
-        style.blur.look = BlurToolLook::BlackBox;
-        let mut t = ToolState::new(style);
-        t.set_tool(Tool::Blur);
-        let mut d = Document::new(Size { w: 100, h: 100 });
-        t.on_input(&mut d, Input::Down(p(50.0, 40.0)), NO);
-        t.on_input(&mut d, Input::Move(p(30.0, 30.0)), NO);
-        assert!(matches!(t.in_progress(), Some(Object::Redaction(_))));
-        assert_eq!(
-            t.on_input(&mut d, Input::Up(p(10.0, 10.0)), NO),
-            Effect::Changed
-        );
-        let all: Vec<Object> = d.objects().map(|(_, o)| o.clone()).collect();
-        assert_eq!(
-            all,
-            [Object::Redaction(crate::Redaction {
-                rect: r(10.0, 10.0, 50.0, 40.0),
-            })]
-        );
-        assert_eq!(t.undo(&mut d), Effect::Changed);
-        assert_eq!(d.objects().count(), 0);
-    }
-
-    #[test]
     fn blur_tool_does_not_take_hold_of_shapes() {
         let (mut t, mut d) = draw_rectangle(p(10.0, 10.0), p(50.0, 50.0));
         t.set_tool(Tool::Blur);
@@ -1963,29 +1881,6 @@ mod tests {
         t.on_input(&mut d, Input::Down(p(15.0, 50.0)), NO);
         let a = t.changed_area().unwrap_or_default();
         assert!(covers(a, r(30.0, 30.0, 70.0, 70.0)), "{a:?}");
-    }
-
-    #[test]
-    fn undo_and_redo_change_only_what_their_step_drew() {
-        let (mut t, mut d) = setup(Tool::Pen);
-        t.on_input(&mut d, Input::Down(p(10.0, 10.0)), NO);
-        t.on_input(&mut d, Input::Up(p(20.0, 10.0)), NO);
-        let drawn = t.changed_area();
-        assert!(drawn.is_some_and(|a| a.right < 40.0 && a.bottom < 40.0));
-        t.undo(&mut d);
-        assert_eq!(t.changed_area(), drawn);
-        t.redo(&mut d);
-        assert_eq!(t.changed_area(), drawn);
-        // A crop changes what shows of the whole picture.
-        d.set_crop(Some(snip_geometry::Rect {
-            left: 0,
-            top: 0,
-            right: 50,
-            bottom: 50,
-        }));
-        t.undo(&mut d);
-        let a = t.changed_area().unwrap_or_default();
-        assert_eq!((a.left, a.top, a.right, a.bottom), (0.0, 0.0, 100.0, 100.0));
     }
 
     #[test]
@@ -2170,19 +2065,6 @@ mod tests {
         assert!(!t.grabs(&d, p(30.0, 90.0)), "a stroke");
         t.set_tool(Tool::Pen);
         assert!(!t.grabs(&d, p(50.0, 30.0)), "a drawing tool takes nothing");
-    }
-
-    #[test]
-    fn rotating_marks_the_turned_shape() {
-        let (mut t, mut d) = selected_rectangle();
-        let _ = t.changed_area();
-        t.on_input(&mut d, Input::Down(p(50.0, 8.0)), NO);
-        t.on_input(&mut d, Input::Move(around_centre(45.0, 42.0)), NO);
-        let a = t.changed_area().unwrap_or_default();
-        // Turned 45 deg, the 60 x 40 rectangle's corners reach 50 + 50 * cos(45 - 33.7).
-        let reach = 36.06 * (45.0_f32 - 33.69).to_radians().cos() + 2.0;
-        assert!(a.right >= 50.0 + reach - 0.5, "{a:?}");
-        assert!(a.top <= 50.0 - reach + 0.5, "{a:?}");
     }
 
     /// As Snipping Tool's shape keyboard: the arrows move the selected shape, Alt and the

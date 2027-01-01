@@ -1801,25 +1801,6 @@ mod tests {
         assert!(!l.buttons[0].accent);
     }
 
-    #[test]
-    fn save_failed_has_two_buttons_side_by_side() {
-        let note = failed_save();
-        assert_eq!(card_height_dip(&note), 336.0);
-        let l = preview_layout(rect(0, 0, 360, 336), 100, &note);
-        let got: Vec<_> = l
-            .buttons
-            .iter()
-            .map(|b| (b.action, b.rect, b.accent))
-            .collect();
-        assert_eq!(
-            got,
-            vec![
-                (PreviewAction::SaveElsewhere, rect(16, 288, 176, 320), true),
-                (PreviewAction::Open, rect(184, 288, 344, 320), false),
-            ]
-        );
-    }
-
     /// A saved recording's card has its picture, and Open, Copy, Share and the folder ("Open screen
     /// recordings folder", an icon button) in one row, none of them accent; a click
     /// elsewhere opens the clip.

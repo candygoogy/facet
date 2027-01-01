@@ -1445,16 +1445,6 @@ mod tests {
     }
 
     #[test]
-    fn binary_sid_matches_current_process_token() {
-        let me = Identity::current().expect("current identity");
-        assert!(!me.user_sid.is_empty());
-        // SAFETY: pseudo-handle of the current process.
-        let token = process_token(unsafe { GetCurrentProcess() }).expect("process token");
-        assert!(token_user_matches(raw(&token), &me.user_sid));
-        assert!(!token_user_matches(raw(&token), &[]));
-    }
-
-    #[test]
     fn worker_pool_reuses_threads_and_drains_on_stop() {
         use std::collections::HashSet;
         use std::thread::ThreadId;

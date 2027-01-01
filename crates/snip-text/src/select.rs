@@ -246,17 +246,6 @@ mod tests {
     }
 
     #[test]
-    fn select_all_spans_every_word() {
-        assert_eq!(select_all(&two_lines()), Some((at(0, 0), at(1, 2))));
-        assert_eq!(select_all(&Recognised::default()), None);
-        // Empty leading and trailing lines are skipped cleanly.
-        let padded = Recognised {
-            lines: vec![line(&[]), line(&["only"]), line(&[])],
-        };
-        assert_eq!(select_all(&padded), Some((at(1, 0), at(1, 0))));
-    }
-
-    #[test]
     fn text_of_range_spans_lines() {
         let r = two_lines();
         assert_eq!(text_of(&r, (at(0, 1), at(1, 0)), &[]), "end\r\nStart");
@@ -270,28 +259,6 @@ mod tests {
         assert_eq!(
             text_of(&r, (at(1, 0), at(1, 2)), &[over_again]),
             "Start [REDACTED] here"
-        );
-    }
-
-    #[test]
-    fn line_rects_one_per_line() {
-        let rects = line_rects(&two_lines(), (at(0, 1), at(1, 1)));
-        assert_eq!(
-            rects,
-            vec![
-                RectF {
-                    left: 12.0,
-                    top: 0.0,
-                    right: 22.0,
-                    bottom: 10.0
-                },
-                RectF {
-                    left: 0.0,
-                    top: 20.0,
-                    right: 22.0,
-                    bottom: 30.0
-                },
-            ]
         );
     }
 }

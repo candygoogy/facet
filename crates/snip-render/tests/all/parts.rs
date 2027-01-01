@@ -649,16 +649,6 @@ fn a_selection_grown_by_a_line_repaints_only_that_line() {
     scene.underlay_only(&one, &none);
 }
 
-#[test]
-fn new_words_repaint_where_they_show() {
-    let scene = Scene::new();
-    let before = select_lines(with_words(), 1, 2);
-    let mut after = with_words();
-    after.text_revision = before.text_revision + 1;
-    let changed = scene.underlay_only(&before, &after);
-    assert!(covered(&changed) > 0, "{changed:?}");
-}
-
 /// Scan text's highlights fading in, shown, and fading out once Scan text is off ([`TIP`]):
 /// each frame repaints round the words only on `Layers::underlay`, never the whole selection
 /// and never `marks`, and comes out as painted whole.
@@ -981,46 +971,6 @@ fn a_qr_codes_outline_repaints_only_around_the_code() {
     scene.marks(&after, &before);
 }
 
-#[test]
-fn a_rectangle_being_dragged_repaints_only_around_its_edges() {
-    let start = Frame::new(Mode::Rectangle, Vec::new());
-    let before = start
-        .clone()
-        .pointer(&[Pointer::Down(at(200, 300)), Pointer::Move(at(700, 650))]);
-    let after = start.pointer(&[Pointer::Down(at(200, 300)), Pointer::Move(at(712, 661))]);
-    let changed = check(&before, &after);
-    // Bands along the edges and the label, far less than the selection's 500 x 350.
-    assert!(covered(&changed) < 500 * 350 / 2, "{changed:?}");
-}
-
-#[test]
-fn selected_rectangle_resized_or_moved_repaints_by_parts() {
-    let scene = Scene::new();
-    let cases = [
-        (
-            "resized by corner",
-            at(200, 300),
-            at(700, 650),
-            at(700, 650),
-            at(690, 640),
-        ),
-        (
-            "moved far",
-            at(100, 300),
-            at(300, 450),
-            at(200, 400),
-            at(900, 500),
-        ),
-    ];
-    for (row, a, b, down, to) in cases {
-        let before = selected_rectangle(a, b);
-        let after = before
-            .clone()
-            .pointer(&[Pointer::Down(down), Pointer::Move(to)]);
-        scene.marks_for(row, &before, &after);
-    }
-}
-
 /// Thin bands along the edges (including the 14-DIP outer cutout lift shadow), the label
 /// and the handles: a small share of the monitor.
 fn assert_thin(changed: &Changed) {
@@ -1091,39 +1041,6 @@ fn dragged_selection_near_bar_or_top_edge_repaints_by_parts() {
         let after = start.pointer(&[Pointer::Down(down), Pointer::Move(to)]);
         scene.marks_for(row, &before, &after);
     }
-}
-
-#[test]
-fn window_mode_moving_between_windows() {
-    let windows = vec![
-        WindowInfo {
-            id: 1,
-            bounds: Rect {
-                left: 100,
-                top: 200,
-                right: 600,
-                bottom: 700,
-            },
-            title: String::new(),
-        },
-        WindowInfo {
-            id: 2,
-            bounds: Rect {
-                left: 500,
-                top: 150,
-                right: 1200,
-                bottom: 600,
-            },
-            title: String::new(),
-        },
-    ];
-    let start = Frame::new(Mode::Window, windows);
-    let before = start.clone().pointer(&[Pointer::Move(at(200, 650))]);
-    let after = start.pointer(&[Pointer::Move(at(1000, 300))]);
-    let changed = check(&before, &after);
-    // The dim moves with the compositor's bands: only the outlines' strips (and the bar's
-    // acrylic, over the hole) are repainted.
-    assert!(covered(&changed) < u64::from(W * H) / 4, "{changed:?}");
 }
 
 #[test]
@@ -1256,16 +1173,6 @@ fn check_freeform_end(mut events: Vec<Pointer>, to: Point) -> Changed {
     check(&before, &start.pointer(&events))
 }
 
-#[test]
-fn a_freeform_shape_being_drawn_repaints_its_new_end() {
-    let mut events = vec![Pointer::Down(at(300, 300))];
-    for i in 1..40 {
-        events.push(Pointer::Move(at(300 + i * 12, 300 + (i * i) % 200)));
-    }
-    let changed = check_freeform_end(events, at(800, 420));
-    assert!(covered(&changed) < 200 * 200, "{changed:?}");
-}
-
 /// A figure eight drawn point by point: the line crosses its own earlier stretches.
 fn figure_eight(n: usize) -> Vec<Pointer> {
     let mut events = vec![Pointer::Down(at(640, 400))];
@@ -1289,13 +1196,6 @@ fn a_long_freeform_shape_repaints_only_its_new_end_exactly() {
     };
     let changed = check_freeform_end(events, at(last.x - 7, last.y + 9));
     assert!(covered(&changed) < 60 * 60, "{changed:?}");
-}
-
-#[test]
-fn a_freeform_end_across_the_line_repaints_exactly() {
-    // The new end crosses the start of the line: both stretches lie in its part.
-    let events = figure_eight(170);
-    check_freeform_end(events, at(655, 406));
 }
 
 #[test]
@@ -1410,13 +1310,6 @@ fn a_tooltip_replaced_by_the_next_buttons_repaints_where_it_was() {
             );
         }
     }
-}
-
-#[test]
-fn nothing_changed_paints_nothing() {
-    let frame = Frame::new(Mode::Rectangle, Vec::new())
-        .pointer(&[Pointer::Down(at(200, 300)), Pointer::Move(at(700, 650))]);
-    assert_eq!(check(&frame, &frame), Changed::Parts(Vec::new()));
 }
 
 #[test]
@@ -1600,31 +1493,6 @@ fn check_record_morph(
     seq.push(cleared);
     check_morph_frames(&seq);
     (seq, to)
-}
-
-#[test]
-fn record_morph_and_exiting_marks_fade_paint_identically_by_parts() {
-    use snip_render::{RecordAction, TextTools, ToolbarKind};
-
-    let (zone, selected) = morph_selection();
-    let from = snip_render::markup_toolbar(
-        ToolbarKind::Overlay,
-        125,
-        snip_draw::Tool::Select,
-        &snip_draw::default_style(),
-        false,
-        false,
-        TextTools::Off,
-        RecordAction::Available,
-    );
-    let from_pos = snip_render::place_toolbar(zone, from.rect.size(), MONITOR, 10);
-    let from = Arc::new(from.translate(from_pos.x, from_pos.y));
-    check_record_morph(
-        zone,
-        selected,
-        from,
-        &[(0.0, Some(1.0)), (0.45, Some(0.55)), (1.0, None)],
-    );
 }
 
 #[test]

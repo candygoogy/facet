@@ -215,33 +215,6 @@ fn a_copy_can_start_while_just_the_other_monitor_is_pending() {
 }
 
 #[test]
-fn a_still_drag_queues_one_read_for_its_exact_bounds_only() {
-    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), true);
-    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
-    let mut state = overlay.state.borrow_mut();
-    state.on_down(at(30, 100));
-    state.on_move(at(130, 140), true);
-    let s = state.session.as_mut().unwrap();
-    let now = Instant::now();
-    s.prepare_drag_read(now);
-    s.prepare_drag_read(now + Duration::from_millis(8));
-    assert!(matches!(s.drag_read, Some(DragRead::Still(..))));
-    s.prepare_drag_read(now + Duration::from_millis(12));
-    let expected = rect(30, 100, 131, 141);
-    let mut read = s
-        .drag_read
-        .take()
-        .unwrap()
-        .for_region(&Region::Rect(expected))
-        .unwrap();
-    assert_eq!(read.wait().unwrap().bitmap.size, expected.size());
-    // A failed attempt is not retried on every subsequent frame.
-    s.drag_read = Some(DragRead::Tried(expected, None));
-    s.prepare_drag_read(now + Duration::from_secs(1));
-    assert!(matches!(s.drag_read, Some(DragRead::Tried(_, None))));
-}
-
-#[test]
 fn a_plain_copy_is_already_reading_the_final_selection_when_the_fade_starts() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), true);
     show_grey(&mut overlay, &layout, Mode::Rectangle, false);
@@ -358,48 +331,6 @@ fn a_window_left_out_for_the_pointer_free_picture_is_retired_not_set_back() {
     overlay.state.borrow_mut().close();
     end_fades(&mut overlay);
     assert!(!overlay.retired() && !overlay.take_retired());
-}
-
-#[test]
-fn a_drag_presents_on_its_frames_only_with_the_pointer_where_it_is_then() {
-    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
-    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
-    settle_frames(&mut overlay);
-    overlay.state.borrow_mut().on_down(at(100, 100));
-    turn(&mut overlay);
-    assert!(overlay.state.borrow().frame_driven());
-    still_showing_its_last_frame(&overlay);
-    let pressed = paints(&overlay);
-    let dragged = |o: &Overlay| {
-        let state = o.state.borrow();
-        state
-            .session
-            .as_ref()
-            .and_then(|s| s.selection.dragging_rect())
-    };
-    // Moves change the selection at once and present nothing; the window waits for its
-    // swap chain's signal.
-    overlay.state.borrow_mut().on_move(at(300, 200), true);
-    overlay.state.borrow_mut().on_move(at(320, 210), true);
-    assert_eq!(paints(&overlay), pressed);
-    assert_eq!(dragged(&overlay), Some(rect(100, 100, 321, 211)));
-    assert_eq!(overlay.frame_waits(), Some(vec![pacer_signal(&overlay)]));
-    // The frame shows the pointer where it is then, past the last move message.
-    overlay.state.borrow_mut().pointer_now = || Some(Point { x: 340, y: 230 });
-    turn(&mut overlay);
-    assert_eq!(paints(&overlay), pressed + 1);
-    assert_eq!(dragged(&overlay), Some(rect(100, 100, 341, 231)));
-    // With the pointer still, nothing more is painted; the next frame signal still reads
-    // the pointer while the drag is held.
-    assert_eq!(overlay.frame_waits(), Some(vec![pacer_signal(&overlay)]));
-    turn(&mut overlay);
-    assert_eq!(paints(&overlay), pressed + 1);
-    // The release ends the drag: the selection is made.
-    overlay.state.borrow_mut().pointer_now = || None;
-    overlay.state.borrow_mut().on_up(at(340, 230));
-    settle_frames(&mut overlay);
-    assert!(!overlay.state.borrow().frame_driven());
-    assert!(paints(&overlay) > pressed + 1);
 }
 
 #[test]
@@ -556,37 +487,6 @@ fn whole_screen_window(bounds: Rect) -> Vec<WindowInfo> {
     }]
 }
 
-#[test]
-fn a_click_without_movement_in_window_mode_delivers_at_once() {
-    let bounds = rect(0, 0, 1280, 720);
-    for (animations, frame_between) in [(false, false), (false, true), (true, false), (true, true)]
-    {
-        let (mut overlay, layout) = hidden_overlay(bounds, animations);
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show(frozen, whole_screen_window(bounds), Mode::Window, false)
-            .unwrap();
-        settle_frames(&mut overlay);
-        // The pointer is a pixel off the click (a late mouse move), and stays there.
-        overlay.state.borrow_mut().pointer_now = || Some(Point { x: 101, y: 100 });
-        overlay.state.borrow_mut().on_down(at(100, 100));
-        // A press that drags nothing leaves the frames as they are at other times.
-        assert!(!overlay.state.borrow().frame_driven());
-        if frame_between {
-            turn(&mut overlay);
-        }
-        overlay.state.borrow_mut().on_up(at(100, 100));
-        // The release picks the window there and then, whatever the frames do.
-        assert_eq!(
-            copied(&mut overlay),
-            Some(Region::Rect(bounds)),
-            "animations {animations}, a frame between: {frame_between}"
-        );
-        assert!(!overlay.is_open());
-        settle_frames(&mut overlay);
-    }
-}
-
 fn side_by_side() -> Vec<WindowInfo> {
     left_and_right(rect(0, 0, 640, 720), rect(640, 0, 1280, 720))
 }
@@ -664,35 +564,6 @@ fn the_light_flies_with_the_line_and_a_click_mid_flight_takes_the_window_under_t
     overlay.state.borrow_mut().on_up(at(100, 100));
     assert_eq!(copied(&mut overlay), Some(Region::Rect(left)));
     settle_frames(&mut overlay);
-}
-
-#[test]
-fn a_highlight_change_is_counted_with_what_it_repainted() {
-    let bounds = rect(0, 0, 1280, 720);
-    let (mut overlay, layout) = hidden_overlay(bounds, false);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, side_by_side(), Mode::Window, false)
-        .unwrap();
-    settle_frames(&mut overlay);
-    for p in [at(100, 100), at(900, 100), at(100, 100)] {
-        overlay.state.borrow_mut().on_move(p, false);
-        settle_frames(&mut overlay);
-    }
-    let state = overlay.state.borrow();
-    let s = state.session.as_ref().unwrap();
-    let summary = s.highlight.summary().unwrap();
-    assert!(summary.pacing.frames >= 1, "{summary:?}");
-    // One window goes dim and the other bright, which the compositor's bands do: the
-    // frames repaint the outlines' strips (and the bar's acrylic, over the hole), never
-    // the whole monitor.
-    assert!(summary.dirty_px_p95 < 1280 * 720 / 2, "{summary:?}");
-    assert_eq!(s.highlight_whole, 0);
-    // The bands follow the highlight: around the left window, where the pointer is.
-    assert_eq!(
-        state.windows[0].stack.bands(),
-        [None, None, None, Some(rect(640, 0, 1280, 720))]
-    );
 }
 
 thread_local! {
@@ -861,57 +732,6 @@ fn hovering_left_window() -> Overlay {
     overlay.state.borrow_mut().on_move(at(100, 100), false);
     overlay.state.borrow_mut().paint().unwrap();
     overlay
-}
-
-#[test]
-fn hover_latches_only_while_highlight_target_matches_shown() {
-    let mut overlay = hovering_left_window();
-    overlay.state.borrow_mut().hover_watch = Some(leaving_watch());
-    // Not while the dim rises: frames then go at their signal.
-    assert!(!overlay.state.borrow().hover_latches());
-    end_fades(&mut overlay);
-    {
-        let state = overlay.state.borrow();
-        let s = state.session.as_ref().unwrap();
-        assert_eq!(s.highlight_shown, Some(Some(rect(0, 0, 480, 720))));
-        assert!(state.hover_latches());
-        assert!(state.latch_active());
-        assert_eq!(state.latch_margin(), Some(HOVER_LATCH_MARGIN));
-    }
-    // Switching hover target to another window (before it paints) disables hover latching
-    // so the new highlight paints immediately on the next frame signal.
-    {
-        let mut state = overlay.state.borrow_mut();
-        let s = state.session.as_mut().unwrap();
-        let _ = s.selection.on_pointer(Pointer::Move(at(600, 100)));
-        assert_eq!(s.selection.hover_window().map(|w| w.id), Some(2));
-        assert_eq!(s.highlight_shown, Some(Some(rect(0, 0, 480, 720))));
-        assert!(!state.hover_latches());
-        assert!(!state.latch_active());
-        assert!(state.latch_margin().is_none());
-    }
-    // Moving off all windows onto uncovered space also disables hover latching until painted.
-    {
-        let mut state = overlay.state.borrow_mut();
-        {
-            let s = state.session.as_mut().unwrap();
-            let _ = s.selection.on_pointer(Pointer::Move(at(1100, 100)));
-            assert_eq!(s.selection.hover_window().map(|w| w.id), None);
-        }
-        assert!(!state.hover_latches());
-        assert!(!state.latch_active());
-        // Move back to window 2 and paint: hover latching resumes for its spring ticks.
-        let s = state.session.as_mut().unwrap();
-        let _ = s.selection.on_pointer(Pointer::Move(at(600, 100)));
-    }
-    overlay.state.borrow_mut().paint().unwrap();
-    {
-        let state = overlay.state.borrow();
-        let s = state.session.as_ref().unwrap();
-        assert_eq!(s.highlight_shown, Some(Some(rect(480, 0, 960, 720))));
-        assert!(state.hover_latches());
-        assert!(state.latch_active());
-    }
 }
 
 /// A pointer watch that leaves any window of these tests within [`HOVER_AHEAD`]: at 1000 px

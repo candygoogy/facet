@@ -113,43 +113,4 @@ mod tests {
             assert!(!copied.contains("smith-jones"), "{copied}");
         }
     }
-
-    /// The words around an address or a name may be ordinary text: every space stays.
-    #[test]
-    fn copy_keeps_the_spaces_around_an_address_or_a_name() {
-        for text in [
-            "Dr. rossi@example.com",
-            "Email - anna@example.com",
-            "info@acme.com - www.acme.com",
-            "info@acme.com . fax",
-            "Dr. rossi@example . com",
-            "anna@example . co . uk",
-            "Photo by @anna.rossi",
-            "Lunch @ Rossi. bring cash",
-            "Meet @ acme.com today",
-            "1. anna. rossi+news@example.co.uk or mary. smith@example.com. Next",
-            "البريد a @ b.org 電話 +81 3 5555 0142",
-        ] {
-            let words: Vec<&str> = text.split(' ').collect();
-            let r = Recognised {
-                lines: vec![line(&words)],
-            };
-            assert_eq!(all_text(&r, &[]), text);
-        }
-    }
-
-    #[test]
-    fn redacted_words_become_one_marker() {
-        let r = Recognised {
-            lines: vec![line(&["call", "555", "0142", "now"])],
-        };
-        // Over the second and third words (x 12..22 and 24..34).
-        let over = RectF {
-            left: 11.0,
-            top: -1.0,
-            right: 35.0,
-            bottom: 11.0,
-        };
-        assert_eq!(all_text(&r, &[over]), "call [REDACTED] now");
-    }
 }

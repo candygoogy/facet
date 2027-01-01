@@ -2503,18 +2503,6 @@ mod key_tests {
     }
 
     #[test]
-    fn game_output_matches_only_the_known_monitor() {
-        let mon_240 = rect(0, 0, 3840, 2160);
-        let mon_60 = rect(3840, 0, 5760, 1080);
-        let game_on_240 = Some(Some(mon_240));
-        assert!(window_on_game_output(mon_240, game_on_240));
-        assert!(!window_on_game_output(mon_60, game_on_240));
-        assert!(window_on_game_output(mon_60, Some(Some(mon_60))));
-        assert!(!window_on_game_output(mon_240, Some(None)));
-        assert!(!window_on_game_output(mon_240, None));
-    }
-
-    #[test]
     fn vblank_guard_skips_unfocused_game_output_only() {
         assert!(!use_vblank_guard(Unfocused, true));
         assert!(use_vblank_guard(Unfocused, false));

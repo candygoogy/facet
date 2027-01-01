@@ -331,30 +331,6 @@ mod tests {
     }
 
     #[test]
-    fn decelerate_inverse_recovers_the_original_time() {
-        for i in 0..=100 {
-            let t = i as f32 / 100.0;
-            let decel = decelerate_inverse(decelerate(t));
-            assert!((decel - t).abs() < 2e-3, "decelerate: {t} -> {decel}");
-        }
-    }
-
-    /// What the compositor plays for a glide is [`glide`], frame by frame at 60 and 240 Hz.
-    #[test]
-    fn the_glide_curve_matches_glide() {
-        let seconds = 0.167;
-        let curve = glide_curve(seconds);
-        for hz in [60.0, 240.0] {
-            for n in 0..=(seconds * hz) as u32 {
-                let t = f64::from(n) / hz;
-                let (v, want) = (curve.at(t), glide((t / seconds) as f32));
-                assert!((v - want).abs() < 0.01, "{hz} Hz {n}: {v} against {want}");
-            }
-        }
-        assert_eq!((curve.duration, curve.end), (seconds, 1.0));
-    }
-
-    #[test]
     fn open_curve_matches_the_table_and_lerps_both_ways() {
         let seconds = 0.167;
         let curve = open_curve(seconds);

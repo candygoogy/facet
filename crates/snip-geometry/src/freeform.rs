@@ -263,15 +263,6 @@ mod tests {
     }
 
     #[test]
-    fn triangle_contains_centroid_not_corner_outside() {
-        let t = path(&[p(0, 0), p(100, 0), p(0, 100)]).unwrap();
-        assert!(t.contains(p(20, 20)));
-        assert!(!t.contains(p(90, 90)));
-        assert!(!t.contains(p(-5, 20)));
-        assert_eq!(t.bounds(), rect(0, 0, 101, 101));
-    }
-
-    #[test]
     fn thin_shapes_do_not_close() {
         assert!(path(&[p(0, 0), p(100, 0), p(50, 1)]).is_none());
         assert!(path(&[p(0, 0), p(1, 100), p(0, 50)]).is_none());

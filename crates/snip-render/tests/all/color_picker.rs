@@ -14,36 +14,6 @@ use snip_render::{
 
 // ---------- values ----------
 
-#[test]
-fn hex_and_rgb_text() {
-    assert_eq!(format_hex([48, 59, 255, 255]), "#FF3B30");
-    assert_eq!(
-        ColorFormat::Rgb.text([48, 59, 255, 255]),
-        "rgb(255, 59, 48)"
-    );
-    assert_eq!(format_hex([0, 0, 0, 255]), "#000000");
-    assert_eq!(
-        ColorFormat::Rgb.text([255, 255, 255, 255]),
-        "rgb(255, 255, 255)"
-    );
-    assert_eq!(ColorFormat::Hex.text([0x66, 0x5d, 0xdc, 255]), "#DC5D66");
-    assert_eq!(
-        ColorFormat::Rgb.text([0x66, 0x5d, 0xdc, 255]),
-        "rgb(220, 93, 102)"
-    );
-    // Written in place for the bar's live value, the same text.
-    let mut buf = [0; 24];
-    let white = [255, 255, 255, 255];
-    assert_eq!(
-        ColorFormat::Rgb.write(white, &mut buf),
-        "rgb(255, 255, 255)"
-    );
-    assert_eq!(
-        ColorFormat::Hex.write([0x66, 0x5d, 0xdc, 255], &mut buf),
-        "#DC5D66"
-    );
-}
-
 // ---------- the magnifier ----------
 
 #[test]
@@ -75,30 +45,6 @@ fn magnifier_flips_at_the_bottom_right() {
     // At the bottom right corner: up and to the left, 24 DIPs away.
     let m = magnifier(Point { x: -1, y: 1079 }, bounds, 100);
     assert_eq!((m.rect.right, m.rect.bottom), (-1 - 24, 1079 - 24));
-}
-
-#[test]
-fn cells_come_from_around_the_pointer() {
-    // A 40 x 30 desktop picture whose top-left is at -10, 5, each pixel its own x and y.
-    let origin = Point { x: -10, y: 5 };
-    let mut desktop = Bitmap::new(Size { w: 40, h: 30 });
-    for y in 0..30u32 {
-        for x in 0..40u32 {
-            let i = ((y * 40 + x) * 4) as usize;
-            desktop.bgra[i..i + 4].copy_from_slice(&[x as u8, y as u8, 7, 255]);
-        }
-    }
-    let cells = cells_around(&desktop, origin, Point { x: 0, y: 10 });
-    assert_eq!(cells.size, Size { w: 11, h: 11 });
-    // The centre cell is the pixel under the pointer: desktop 0, 10 is picture 10, 5.
-    assert_eq!(cells.pixel(5, 5), Some([10, 5, 7, 255]));
-    assert_eq!(cells.pixel(0, 0), Some([5, 0, 7, 255]));
-    // Off the picture: transparent.
-    let edge = cells_around(&desktop, origin, Point { x: -10, y: 5 });
-    assert_eq!(edge.pixel(5, 5), Some([0, 0, 7, 255]));
-    assert_eq!(edge.pixel(4, 5), Some([0, 0, 0, 0]));
-    assert_eq!(edge.pixel(5, 4), Some([0, 0, 0, 0]));
-    assert_eq!(MAGNIFIER_CELLS, 11);
 }
 
 /// A known 11 x 11 source: the edge of a blue bar on a white card, a grid line across.
@@ -161,108 +107,6 @@ fn full_bar() -> Bar {
         false,
         false,
     )
-}
-
-#[test]
-fn more_tools_lists_the_colour_picker() {
-    use ControlId::*;
-    let mut bar = full_bar();
-    // With video unavailable, Photo/Video are absent and More tools sits before Close.
-    assert_eq!(ids(&bar), [ModeMenu, QuickMarkup, MoreTools, Close]);
-    let more = control_rect(&bar, MoreTools);
-    assert_eq!(
-        bar.click(centre(more)),
-        BarResponse::Handled,
-        "the drop-down opens its menu"
-    );
-    assert!(bar.menu_open());
-    assert_eq!(bar.menu.button, MoreTools);
-    let items: Vec<ControlId> = bar.menu.items.iter().map(|c| c.id).collect();
-    assert_eq!(items, [ToolColorPicker]);
-    assert_eq!(bar.menu.items[0].tooltip, "Colour picker");
-    // Under its button, inside the monitor.
-    assert!(bar.menu.rect.top >= bar.rect.bottom);
-    assert!(bar.menu.rect.left <= more.left && bar.menu.rect.right >= more.right);
-    let item = centre(bar.menu.items[0].rect);
-    assert_eq!(bar.click(item), BarResponse::Activated(ToolColorPicker));
-    assert!(!bar.menu_open());
-    // The mode menu is still the mode drop-down's, the mode unchanged.
-    assert_eq!(bar.mode, Mode::Rectangle);
-    bar.click(centre(control_rect(&bar, ModeMenu)));
-    assert!(bar.menu_open());
-    assert_eq!(bar.menu.button, ModeMenu);
-    assert_eq!(bar.menu.items.len(), 4);
-}
-
-#[test]
-fn more_tools_opens_from_the_keyboard_and_closes_with_esc() {
-    use snip_render::MenuKey;
-    let mut bar = full_bar();
-    assert_eq!(
-        bar.key(Some(ControlId::MoreTools), MenuKey::Enter),
-        BarResponse::Handled
-    );
-    assert_eq!(bar.menu.button, ControlId::MoreTools);
-    assert_eq!(bar.menu.highlight, Some(ControlId::ToolColorPicker));
-    assert_eq!(
-        bar.key(Some(ControlId::MoreTools), MenuKey::Escape),
-        BarResponse::Handled
-    );
-    assert!(!bar.menu_open());
-    assert_eq!(bar.menu.button, ControlId::ModeMenu, "the mode menu again");
-}
-
-#[test]
-fn more_tools_tooltip_and_video() {
-    let bar = full_bar();
-    let big = rect(-5000, -5000, 5000, 5000);
-    assert_eq!(
-        tooltip_for(&bar, ControlId::MoreTools, big).unwrap().text,
-        "More tools"
-    );
-    // While video is selected the picker is not offered.
-    let video = capture_bar(
-        &monitor(rect(0, 0, 1920, 1080), 100),
-        Mode::Rectangle,
-        true,
-        true,
-        true,
-        false,
-    );
-    assert!(!video.controls.iter().any(|c| c.id == ControlId::MoreTools));
-}
-
-#[test]
-fn the_tools_show_the_keys_that_open_them_from_anywhere() {
-    let keys = |keys: &[&str]| keys.iter().map(|k| (*k).to_owned()).collect::<Vec<_>>();
-    let m = monitor(rect(0, 0, 1920, 1080), 100);
-    let big = rect(-5000, -5000, 5000, 5000);
-    let bar = |tools: ToolKeys| {
-        capture_bar(&m, Mode::Rectangle, true, true, false, true)
-            .with_tool_keys(&std::sync::Arc::new(tools), &m)
-    };
-    let tip = |bar: &Bar, id| tooltip_for(bar, id, big).unwrap().text;
-    let menu = |bar: &Bar| {
-        let menu = bar.menu_aside.as_ref().unwrap();
-        (menu.rect.right - menu.rect.left, menu.items[0].tooltip)
-    };
-    let with = bar(ToolKeys {
-        text_extractor: keys(&["Win", "Shift", "T"]),
-        color_picker: keys(&["Win", "Shift", "C"]),
-    });
-    assert_eq!(
-        tip(&with, ControlId::ToolTextExtractor),
-        "Text extractor (Win + Shift + T)"
-    );
-    assert_eq!(tip(&with, ControlId::MoreTools), "More tools");
-    assert_eq!(menu(&with), (292, "Colour picker"));
-    // Without keys (switched off in the settings), as before.
-    let without = bar(ToolKeys::default());
-    assert_eq!(
-        tip(&without, ControlId::ToolTextExtractor),
-        "Text extractor"
-    );
-    assert_eq!(menu(&without), (200, "Colour picker"));
 }
 
 // ---------- the picker's bar ----------

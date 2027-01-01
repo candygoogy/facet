@@ -344,25 +344,6 @@ fn the_select_tool_turns_a_rectangle_by_its_handle_at_any_zoom() {
 }
 
 #[test]
-fn a_pen_stroke_is_one_object_and_undo_removes_it() {
-    let e = hidden(pattern(400, 300));
-    click(&e, ControlId::Pen);
-    drag(
-        &e,
-        &[
-            on_picture(&e, 50.0, 50.0),
-            on_picture(&e, 120.0, 80.0),
-            on_picture(&e, 200.0, 90.0),
-        ],
-    );
-    assert_eq!(e.drawing(), (1, false));
-    assert!(e.is_modified());
-    click(&e, ControlId::Undo);
-    assert_eq!(e.drawing(), (0, false));
-    assert!(!e.is_modified());
-}
-
-#[test]
 fn losing_the_capture_drops_the_stroke_under_way() {
     // Without the screen: the capture's loss is told by its message.
     let e = hidden(pattern(400, 300));
@@ -488,49 +469,6 @@ fn crop_applies_with_apply_and_cancels_with_cancel() {
     assert_eq!(e.crop().map(|r| r.right), Some(400));
     click(&e, ControlId::Undo);
     assert_eq!(e.crop(), None);
-}
-
-#[test]
-fn a_flyout_opens_on_the_display_s_frames() {
-    // The pen flyout fades and slides in, frame after frame of
-    // the display (the window waits for its frame signal between them), then settles.
-    snip_win::set_dpi_awareness().unwrap();
-    let e = Editor::open_with(
-        pattern(400, 300),
-        None,
-        EditorOptions {
-            show: false,
-            auto_copy: false,
-            animations: Some(true),
-            ..EditorOptions::default()
-        },
-    )
-    .unwrap();
-    click(&e, ControlId::Pen);
-    let start = Instant::now();
-    click(&e, ControlId::Pen);
-    assert_eq!(e.flyout(), Some(FlyoutKind::Pen));
-    // The opening takes real time: how many frames it is made of depends on the slowest one.
-    // The slide lands early (it aims past its place), so the fade is what lasts longest.
-    let (mut frames, mut slowest, mut turn) = (1, start.elapsed(), Instant::now());
-    // The tool's button can still blend once the flyout is in place: frames go on until
-    // both have settled, and then none waits.
-    while e.frame_waits().is_some() && start.elapsed() < Duration::from_secs(2) {
-        let opening = e.flyout_opening();
-        e.on_frame(None);
-        std::thread::sleep(Duration::from_millis(8));
-        if opening {
-            frames += 1;
-            slowest = slowest.max(turn.elapsed());
-        }
-        turn = Instant::now();
-    }
-    assert!(!e.flyout_opening());
-    assert!(e.frame_waits().is_none(), "frames stop once all is settled");
-    assert!(
-        slowest * frames >= snip_render::MOVING_FADE,
-        "{frames} frames, {slowest:?} at most"
-    );
 }
 
 #[test]

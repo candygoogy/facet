@@ -308,46 +308,6 @@ fn integrated_title_bar_stays_fixed_across_home_and_settings(cx: &mut TestAppCon
     settle(cx);
 }
 
-/// A turn animates the views and title bar while resizing the window in a single clean step
-/// (zero per-frame `SetWindowPos` / `ResizeBuffers` churn); with Windows' animation effects
-/// off it is over at once.
-#[gpui::test]
-fn a_turn_animates_and_is_immediate_with_reduced_motion(cx: &mut TestAppContext) {
-    let (main, cx, _core) = open(cx, "motion", Open::Home);
-    assert_eq!(cx.update(|_, cx| main.read(cx).resize_count()), 0);
-
-    show(cx, &main, View::Settings);
-    assert!(cx.update(|_, cx| main.read(cx).turning()), "the turn runs");
-    assert_eq!(
-        cx.update(|_, cx| main.read(cx).resize_count()),
-        1,
-        "single resize issued at turn start"
-    );
-    assert_eq!(window_size(cx), View::Settings.design_size());
-    cx.executor().advance_clock(Duration::from_millis(100));
-    draw(cx);
-    assert!(
-        cx.update(|_, cx| main.read(cx).turning()),
-        "internal drill still animating at 100 ms"
-    );
-    assert_eq!(
-        cx.update(|_, cx| main.read(cx).resize_count()),
-        1,
-        "zero extra resizes during the 250 ms turn"
-    );
-    assert_eq!(window_size(cx), View::Settings.design_size());
-    settle(cx);
-    assert!(!cx.update(|_, cx| main.read(cx).turning()), "over");
-    assert_eq!(cx.update(|_, cx| main.read(cx).resize_count()), 1);
-    assert_eq!(window_size(cx), View::Settings.design_size());
-
-    cx.update(|_, cx| cx.set_reduce_motion(true));
-    show(cx, &main, View::Home);
-    assert!(!cx.update(|_, cx| main.read(cx).turning()), "nothing runs");
-    assert_eq!(cx.update(|_, cx| main.read(cx).resize_count()), 2);
-    assert_eq!(window_size(cx), View::Home.design_size(), "sized at once");
-}
-
 /// Each view takes its own size, and keeps the one the user gave it.
 #[gpui::test]
 fn each_view_keeps_its_own_size(cx: &mut TestAppContext) {

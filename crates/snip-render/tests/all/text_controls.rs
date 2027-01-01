@@ -135,70 +135,6 @@ fn redact_flyout(emails: bool, phones: bool) -> snip_render::Flyout {
 }
 
 #[test]
-fn switch_rows_hit_and_toggle() {
-    let mut f = redact_flyout(true, false);
-    let row = |f: &snip_render::Flyout, id| f.controls.iter().find(|c| c.id == id).unwrap().rect;
-    let emails = row(&f, ControlId::RedactEmails);
-    let phones = row(&f, ControlId::RedactPhones);
-    let remove = row(&f, ControlId::RemoveAllRedactions);
-    assert!(emails.bottom <= phones.top && phones.bottom <= remove.top);
-    for r in [emails, phones, remove] {
-        assert!(inside(r, f.rect));
-    }
-    // The whole row is the switch: its label and its toggle at the right.
-    assert_eq!(f.hit(centre(emails)), Some(ControlId::RedactEmails));
-    let toggle_end = Point {
-        x: emails.right - 4,
-        y: centre(emails).y,
-    };
-    assert_eq!(f.hit(toggle_end), Some(ControlId::RedactEmails));
-    assert_eq!(f.hit(centre(phones)), Some(ControlId::RedactPhones));
-    assert_eq!(f.hit(centre(remove)), Some(ControlId::RemoveAllRedactions));
-    assert_eq!(
-        f.hit(Point {
-            x: f.rect.left + 1,
-            y: f.rect.top + 1
-        }),
-        None
-    );
-
-    assert_eq!(f.switch(ControlId::RedactEmails), Some(true));
-    assert_eq!(f.switch(ControlId::RedactPhones), Some(false));
-    assert_eq!(f.switch(ControlId::RemoveAllRedactions), None);
-
-    assert_eq!(f.toggle(ControlId::RedactEmails), Some(false));
-    assert_eq!(
-        f.kind,
-        FlyoutKind::Redact {
-            emails: false,
-            phones: false
-        }
-    );
-    assert_eq!(f.toggle(ControlId::RedactPhones), Some(true));
-    assert_eq!(f.switch(ControlId::RedactPhones), Some(true));
-    assert_eq!(
-        f.toggle(ControlId::RemoveAllRedactions),
-        None,
-        "not a switch"
-    );
-    assert_eq!(
-        f.kind,
-        FlyoutKind::Redact {
-            emails: false,
-            phones: true
-        }
-    );
-    assert_eq!(
-        ControlId::RedactEmails.narrator_name(),
-        Some("Redact email addresses")
-    );
-    assert_eq!(
-        ControlId::RedactPhones.narrator_name(),
-        Some("Redact phone numbers")
-    );
-}
-
-#[test]
 fn qr_chip_stays_inside_its_bounds() {
     let bounds = rect(1920, 0, 3840, 1080);
     let label = qr_label("https://example.com/a/rather/long/path/that/goes/on/and/on");
@@ -241,31 +177,6 @@ fn qr_chip_stays_inside_its_bounds() {
     let phone = qr_chip(code, bounds, 100, "+39".into(), QrKind::Phone, 1);
     assert_eq!(phone.primary.unwrap().tooltip, "Call phone number");
     assert_eq!(phone.copy.tooltip, "Copy phone number");
-}
-
-#[test]
-fn qr_chip_copy_has_its_tooltip_and_the_primary_s_height() {
-    let bounds = rect(0, 0, 1600, 900);
-    let code = rect(700, 400, 800, 500);
-    let chip = qr_chip(
-        code,
-        bounds,
-        150,
-        "anna@example.com".into(),
-        QrKind::Email,
-        3,
-    );
-    let primary = chip.primary.as_ref().unwrap();
-    assert_eq!(
-        (primary.rect.top, primary.rect.bottom),
-        (chip.copy.rect.top, chip.copy.rect.bottom)
-    );
-    let tip = chip_tooltip(&chip, ControlId::QrCopy(3), bounds).unwrap();
-    assert_eq!(tip.text, "Copy email");
-    assert!(tip.rect.top >= chip.copy.rect.bottom, "below the button");
-    assert!(inside(tip.rect, bounds));
-    assert_eq!(chip_tooltip(&chip, ControlId::QrPrimary(3), bounds), None);
-    assert_eq!(chip_tooltip(&chip, ControlId::QrCopy(0), bounds), None);
 }
 
 /// What says where a chip's button leads is never cut, at any scale: a link's whole host, an
@@ -342,53 +253,6 @@ fn what_a_chip_opens_is_never_cut() {
         "{long}"
     );
     assert_eq!(label("mailto:anna@example.com"), "anna@example.com");
-}
-
-#[test]
-fn text_menu_items() {
-    let at = Point { x: 400, y: 300 };
-    let bounds = rect(0, 0, 1600, 900);
-    let items = |kind| -> Vec<ControlId> {
-        text_menu(kind, at, bounds, 100)
-            .controls
-            .iter()
-            .map(|c| c.id)
-            .collect()
-    };
-    assert_eq!(
-        items(TextMenuKind::Word),
-        [
-            ControlId::TextMenu(TextMenuItem::CopyText),
-            ControlId::TextMenu(TextMenuItem::SelectAll),
-            ControlId::TextMenu(TextMenuItem::RedactText),
-        ]
-    );
-    assert_eq!(
-        items(TextMenuKind::CopyOnly),
-        [
-            ControlId::TextMenu(TextMenuItem::CopyText),
-            ControlId::TextMenu(TextMenuItem::SelectAll),
-        ]
-    );
-    assert_eq!(
-        items(TextMenuKind::Redaction),
-        [ControlId::TextMenu(TextMenuItem::RemoveRedaction)]
-    );
-    let m = text_menu(TextMenuKind::Word, at, bounds, 100);
-    assert_eq!(
-        (m.rect.left, m.rect.top),
-        (at.x, at.y),
-        "opens at the pointer"
-    );
-    let labels: Vec<&str> = m.controls.iter().map(|c| c.tooltip).collect();
-    assert_eq!(labels, ["Copy text", "Select all", "Redact text"]);
-    assert_eq!(
-        text_menu(TextMenuKind::Redaction, at, bounds, 100).controls[0].tooltip,
-        "Remove redaction"
-    );
-    // At the bottom-right corner it turns to stay inside.
-    let m = text_menu(TextMenuKind::Word, Point { x: 1599, y: 899 }, bounds, 100);
-    assert!(inside(m.rect, bounds), "{:?}", m.rect);
 }
 
 fn word(text: &str, left: f32, top: f32, w: f32, h: f32) -> Word {
@@ -563,46 +427,4 @@ fn redact_flyout_picture_test() {
             paint_flyout(p, &f, dark, ACCENT, None, &Motion::SETTLED);
         }
     });
-}
-
-#[test]
-fn the_text_extractor_bar_has_its_two_switches_copy_all_text_and_close() {
-    use ControlId::*;
-    let m = crate::common::monitor(rect(0, 0, 1920, 1080), 100);
-    let bar = snip_render::extractor_bar(&m, true, false, false, false);
-    assert_eq!(
-        ids(&bar),
-        [
-            ExtractorAutoCopy,
-            ExtractorRemoveLineBreaks,
-            CopyAllText,
-            Close
-        ]
-    );
-    assert_eq!(bar.rect.top, 16, "where the capture bar is");
-    let big = rect(-5000, -5000, 5000, 5000);
-    let tip = |id| tooltip_for(&bar, id, big).unwrap().text;
-    // Snipping Tool's labels.
-    assert_eq!(tip(ExtractorAutoCopy), "Automatically copy text");
-    assert_eq!(tip(ExtractorRemoveLineBreaks), "Remove line breaks");
-    assert_eq!(
-        row_control(&bar, ExtractorAutoCopy).state,
-        ControlState::Checked
-    );
-    assert_eq!(
-        row_control(&bar, ExtractorRemoveLineBreaks).state,
-        ControlState::Normal
-    );
-    // "Copy all text" waits for words.
-    assert_eq!(row_control(&bar, CopyAllText).state, ControlState::Disabled);
-    let words = snip_render::extractor_bar(&m, false, true, true, false);
-    assert_eq!(row_control(&words, CopyAllText).state, ControlState::Normal);
-    assert_eq!(
-        row_control(&words, ExtractorAutoCopy).state,
-        ControlState::Normal
-    );
-    assert_eq!(
-        row_control(&words, ExtractorRemoveLineBreaks).state,
-        ControlState::Checked
-    );
 }

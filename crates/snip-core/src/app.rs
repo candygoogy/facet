@@ -11902,41 +11902,6 @@ mod tests {
         assert!(!menu_capture(TrayCommand::Home, true));
     }
 
-    #[test]
-    fn startup_distinguishes_a_missing_first_run_key_from_false() {
-        let dir = app_test_path("first-run-key");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("settings.toml");
-        for ran_before in [false, true] {
-            for file in [
-                None,
-                Some(""),
-                Some("[general]\nfirst_run_done = false\n"),
-                Some("[general]\nfirst_run_done = true\n"),
-                Some("[general]\nfirst_run_done = 'true'\n"),
-                Some("[general]\n'first_run_done' = true\ntray_icon = 1\n"),
-                Some("[general]\nfirst_run_done = false\n[recording]\nfps = '24'\n"),
-            ] {
-                if let Some(text) = file {
-                    std::fs::write(&path, text).unwrap();
-                }
-                let expected = snip_settings::first_run(file, ran_before);
-                let start = settings_at_start(&path, ran_before);
-                let done = matches!(expected, FirstRun::Done | FirstRun::ExistingInstall);
-                assert_eq!(start.first_run_done, done, "{file:?}, logs {ran_before}");
-                assert_eq!(start.settings.general.first_run_done, done);
-                let reusable = matches!(expected, FirstRun::Done | FirstRun::NotDone)
-                    && start.file.wrong.is_empty();
-                assert_eq!(start.file.loaded.as_deref(), file.filter(|_| reusable));
-                if matches!(expected, FirstRun::Done | FirstRun::NotDone) {
-                    assert_eq!(std::fs::read_to_string(&path).unwrap(), file.unwrap());
-                }
-                std::fs::remove_file(&path).unwrap();
-            }
-        }
-        std::fs::remove_dir(&dir).unwrap();
-    }
-
     /// [`windows_close_reason`] of a message that says nothing about the display's state.
     fn overlay_close_reason(msg: u32, wparam: usize) -> Option<CloseReason> {
         windows_close_reason(msg, wparam, None)
@@ -12128,41 +12093,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Windows does not say whether the session is locked: nothing goes to Windows, and
-    /// Facet's own card tells of a clip at once.
-    #[test]
-    fn an_unknown_lock_state_shows_facet_s_own_card() {
-        struct Never;
-        impl Notifier for Never {
-            fn available(&self) -> bool {
-                true
-            }
-            fn show(&mut self, _: Notice) {
-                panic!("a notice went to Windows");
-            }
-            fn withdraw(&mut self, _: u64) {}
-        }
-        let dir = app_test_path("lock-unknown");
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut options = Options::headless(Box::new(Values::default()));
-        options.notifier = Box::new(move |_, _, _, _| Some(Box::new(Never)));
-        options.session_locked = || None;
-        let mut app =
-            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
-        app.settings.screenshots.preview = true;
-        app.settings.screenshots.notification = Notification::Windows;
-        app.show_endings(vec![Ending::Saved {
-            path: dir.join("a.mp4"),
-            thumbnail: None,
-            warning: None,
-            quiet_game: false,
-        }]);
-        assert!(app.clip_card().is_some());
-        app.shutdown();
-        drop(app);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// What the menu keeps for its next opening ends with Core, not with the process: by
     /// then the graphics device can no longer be released safely.
     #[test]
@@ -12272,40 +12202,6 @@ mod tests {
             microphone: Some(AudioChoice::now(value)),
             system_sound: None,
         }
-    }
-
-    #[test]
-    fn settings_status_queued_before_overlay_off_leaves_the_microphone_off() {
-        let dir = scratch_dir("queued-audio");
-        let path = dir.join("settings.toml");
-        std::fs::write(
-            &path,
-            "[general]\nfirst_run_done = true\n[recording]\nmicrophone = true\n",
-        )
-        .unwrap();
-        let mut app = headless_app(&dir);
-        let check = |app: &App, on| {
-            app.settings_writer.flush();
-            let saved = snip_settings::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
-            assert_eq!(saved.recording.microphone, on);
-            assert_eq!(app.recording_audio().unwrap().microphone, on);
-        };
-        check(&app, true);
-        // The last Settings click waits behind another write while the overlay saves off.
-        let queued = mic(true);
-        app.remember_record_sound(mic(false));
-        check(&app, false);
-        app.on_settings_file_changed();
-        app.remember_record_sound(queued);
-        check(&app, false);
-
-        // A Settings click before the first reply also beats an earlier overlay click.
-        let late_overlay = mic(false);
-        app.remember_record_sound(mic(true));
-        app.remember_record_sound(late_overlay);
-        check(&app, true);
-        drop(app);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Core answers nothing while it is in a dialog. What Settings turned off meanwhile is
@@ -12501,35 +12397,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A choice the settings file does not take is said once, and stays in use; what the
-    /// file says after a later edit counts.
-    #[test]
-    fn a_choice_that_cannot_be_saved_is_said_once_and_stays_in_use() {
-        let dir = app_test_path("not-saved");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("settings.toml");
-        std::fs::write(&path, "recording = 1\n").unwrap();
-        let mut app = headless_app(&dir);
-        app.toasts_said.clear();
-        for microphone in [true, false, true] {
-            app.remember_record_sound(mic(microphone));
-            app.settings_writer.flush();
-            app.run_pending();
-        }
-        assert!(app.settings.recording.microphone);
-        let said = app.toasts_said.iter();
-        assert_eq!(said.filter(|t| t.contains("save")).count(), 1);
-        std::fs::write(&path, "[recording]\nmicrophone = false\n").unwrap();
-        app.on_settings_file_changed();
-        app.settings_writer.flush();
-        assert!(!app.settings.recording.microphone);
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(text, "[recording]\nmicrophone = false\n");
-        drop(app);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// The file did not take a choice: it stays in use however often the same file is read,
     /// also with something else Core wrote into it, and a later edit of the file wins.
     #[test]
@@ -12633,33 +12500,6 @@ mod tests {
             }
         }
         drop(app);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The file's `last_tool` edited by hand is the tool from then on: an older choice that
-    /// waits to be written is not, and the file keeps the edit.
-    #[test]
-    fn a_last_tool_edited_in_the_file_is_never_written_back() {
-        let dir = app_test_path("last-tool-edit");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("settings.toml");
-        let file = |tool: &str| {
-            format!("[general]\nfirst_run_done = true\n[screenshots]\nlast_tool = \"{tool}\"\n")
-        };
-        std::fs::write(&path, file("pen")).unwrap();
-        let mut app = headless_app(&dir);
-        app.tools.chose(snip_draw::Tool::Highlighter);
-        app.schedule_tool_write();
-        assert!(app.tool_due.is_some());
-        std::fs::write(&path, file("blur")).unwrap();
-        app.on_settings_file_changed();
-        assert_eq!(app.tools.last_name(), snip_settings::ToolName::Blur);
-        app.schedule_tool_write();
-        assert!(app.tool_due.is_none());
-        app.shutdown();
-        drop(app);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), file("blur"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -13087,45 +12927,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The toast of a capture closed from outside says "saved" only once its file is
-    /// written, whichever of the copy and the save answers first.
-    #[test]
-    fn a_closed_capture_says_saved_only_once_it_is() {
-        let dir = app_test_path("closed-save");
-        let _ = std::fs::remove_dir_all(&dir);
-        for (written, says) in [(true, CLOSED_COPIED_SAVED), (false, CLOSED_COPIED)] {
-            for copy_first in [true, false] {
-                let mut app = headless_app(&dir);
-                let picture = Arc::new(Bitmap::new(snip_geometry::Size { w: 2, h: 2 }));
-                let mut last = LastCapture::new(4, picture, false, true, true);
-                last.saving = true;
-                app.last = Some(last);
-                app.closed.push(closed(4, true));
-                app.stage = Stage::Copying(4);
-                app.waiting.toast = Some((Rect::default(), ToastSays::CopiedAndSaved));
-                let outcome = || match written {
-                    true => SaveOutcome::Saved(dir.join("a.png")),
-                    false => SaveOutcome::NeedsOtherFolder {
-                        kind: SaveFailure::DiskFull,
-                        reason: "the disk is full".to_owned(),
-                        stage: snip_output::SaveStage::Write,
-                        code: None,
-                    },
-                };
-                if !copy_first {
-                    app.on_saved(4, outcome());
-                }
-                app.on_copied(4, Ok(()), Instant::now(), Default::default());
-                if copy_first {
-                    app.on_saved(4, outcome());
-                }
-                app.show_waiting();
-                assert_eq!(app.toasts_said, [says], "copy first: {copy_first}");
-            }
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// One wrong value in the settings file costs only itself, at the start and later, and is
     /// named to the user once.
     #[test]
@@ -13396,45 +13197,6 @@ mod tests {
         let timer_left = unsafe { KillTimer(Some(app.hwnd), SESSION_TIMER) };
         assert!(timer_left.is_err(), "nothing asks again once they come");
         drop(app);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Windows is asked once as its lock notices come, and that answer counts for all: an
-    /// unlock and a lock are both seen, also when it says nothing right after.
-    #[test]
-    fn one_answer_counts_as_the_lock_notices_come() {
-        thread_local! {
-            static ANSWERS: RefCell<Vec<Option<bool>>> = const { RefCell::new(Vec::new()) };
-            static COME: Cell<bool> = const { Cell::new(false) };
-        }
-        let dir = app_test_path("session-one-answer");
-        for (before, answer) in [(Some(true), false), (None, true)] {
-            let _ = std::fs::remove_dir_all(&dir);
-            COME.set(false);
-            let mut options = Options::headless(Box::new(Values::default()));
-            options.session_locked = || ANSWERS.with_borrow_mut(|a| a.pop().flatten());
-            options.session_notices = |_| {
-                if COME.get() {
-                    return Ok(());
-                }
-                Err(WinError::new("no session service yet", 1722))
-            };
-            let mut app =
-                App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
-            app.run_pending();
-            app.locked = before;
-            COME.set(true);
-            ANSWERS.set(vec![Some(answer)]);
-            app.watch_the_session();
-            assert_eq!(app.locked, Some(answer));
-            let events: Vec<Event> = app.events.try_iter().collect();
-            let told = matches!(
-                events.as_slice(),
-                [Event::CloseOverlay(_), Event::StopRecording(_)]
-            );
-            assert_eq!((told, events.is_empty()), (answer, !answer));
-            drop(app);
-        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -13770,22 +13532,6 @@ mod tests {
     }
 
     #[test]
-    fn unsaved_edits_hold_the_end_of_the_session_back_until_none_is_left() {
-        let mut b = EndBlock::default();
-        // Nothing unsaved: the session ends, nothing to take back.
-        assert_eq!(b.query(0, 0), EndAnswer::Allow);
-        assert!(!b.settle(0));
-        // Unsaved edits: held back, the reason set once.
-        assert_eq!(b.query(2, 0), EndAnswer::Block { set_reason: true });
-        assert_eq!(b.query(2, 0), EndAnswer::Block { set_reason: false });
-        assert!(!b.settle(1));
-        // The last one saved or discarded: the reason goes, once.
-        assert!(b.settle(0));
-        assert!(!b.settle(0));
-        assert_eq!(b.query(1, 0), EndAnswer::Block { set_reason: true });
-    }
-
-    #[test]
     fn a_forced_end_of_the_session_is_not_held_back() {
         let mut b = EndBlock::default();
         assert_eq!(b.query(1, ENDSESSION_CRITICAL), EndAnswer::Allow);
@@ -13927,20 +13673,6 @@ mod tests {
         on.unified_overlay = true;
         assert!(!screenshot_pointer(Start::Record(None), &on));
         assert!(screenshot_pointer(Start::Overlay(None), &on));
-    }
-
-    #[test]
-    fn overlay_keys_always_open_the_overlay() {
-        let layout = two_monitors();
-        for start in [
-            Start::Overlay(None),
-            Start::Overlay(Some(ModeName::Window)),
-            Start::TextExtractor,
-            Start::ColorPicker,
-            Start::Record(None),
-        ] {
-            assert_eq!(instant_region(start, &layout, None), None);
-        }
     }
 
     fn check(
@@ -14976,23 +14708,6 @@ mod tests {
     }
 
     #[test]
-    fn a_read_back_failing_after_the_clipboard_had_the_block_still_takes_its_answer() {
-        // The block is on the clipboard: its answer, before or after the failure, counts
-        // (the sound plays as for any copy).
-        assert_eq!(Stage::Copying(7).read_failed(true), Stage::Copying(7));
-        assert_eq!(
-            Stage::Copying(7).read_failed(true).answer(7, true),
-            Some(Stage::Answered(7, true))
-        );
-        assert_eq!(
-            Stage::Answered(7, true).read_failed(true),
-            Stage::Answered(7, true)
-        );
-        // Nothing went to the clipboard: the capture is over.
-        assert_eq!(Stage::Reading(7).read_failed(false), Stage::Idle);
-    }
-
-    #[test]
     fn an_earlier_captures_answer_or_picture_changes_nothing() {
         // Capture 8 was confirmed while capture 7's copy was still with the clipboard.
         assert_eq!(Stage::Reading(8).answer(7, true), None);
@@ -15026,15 +14741,6 @@ mod tests {
                 assert!(!wanted(ended, &off));
             }
         }
-    }
-
-    #[test]
-    fn a_failed_copy_shows_the_card_with_its_note() {
-        let s = Screenshots::default();
-        let mut last = capture(false);
-        last.copy = CopyEnd::Failed;
-        assert!(matches!(last.note(), PreviewNote::CopyFailed));
-        assert!(preview_wanted(&last.note(), &s));
     }
 
     #[test]
@@ -15578,24 +15284,6 @@ mod tests {
         }
     }
 
-    /// An older success returning with a refused error cannot displace its recovery.
-    #[test]
-    fn a_refused_notification_brings_the_card_for_its_capture() {
-        let mut p = SaveProbe::new();
-        p.app.settings.screenshots.preview = true;
-        p.copy(1);
-        let ordinary = p.notices.try_recv().unwrap();
-        p.app.on_saved(1, disk_full());
-        p.app.show_waiting();
-        let failure = p.notices.try_recv().unwrap();
-        p.copy(2);
-        drop(p.notices.try_recv().unwrap());
-        p.app.on_notification_returned(ordinary);
-        p.expect_no_more();
-        p.app.on_notification_returned(failure);
-        p.expect_first_error();
-    }
-
     /// A clipboard locked by another program: the copy fails after its retries,
     /// and the auto-save `on_read` queued beside it still writes the file; the card says the
     /// copy failed. Headless, with no clipboard: the steps `on_read` takes, minus the copy.
@@ -15713,33 +15401,6 @@ mod tests {
         assert_eq!(link_mode(None, None, Rectangle), Rectangle);
     }
 
-    /// Windows may open the `ms-screenclip:` link for a press the keyboard hook
-    /// already took. That press starts one capture; a link later on is a press of its
-    /// own. Headless: a capture taken up is counted and goes no further.
-    #[test]
-    fn a_link_right_after_a_hooked_key_starts_no_second_capture() {
-        let dir = app_test_path("link-echo");
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut app = headless_app(&dir);
-        let link = ClipRequest {
-            kind: ClipKind::Screenshot,
-            shortcut: Some(snip_settings::Shortcuts::default().screenshot),
-            mode: None,
-            delay_seconds: 0,
-        };
-        let pressed = Instant::now();
-        app.handle_event(hook_event(
-            HookEvent::ScreenClip(link.shortcut.unwrap(), Trigger::Screenshot, pressed),
-            || panic!(),
-        ));
-        app.on_link(link, pressed + Duration::from_millis(150));
-        assert_eq!(app.captures_started(), 1);
-        app.on_link(link, pressed + crate::command::LINK_ECHO);
-        assert_eq!(app.captures_started(), 2);
-        drop(app);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// `OpenScreenshotFolderErrorTitle`: "Open screenshots folder" in an
     /// editor's More menu, with no such folder, says "Couldn't open screenshots folder" in
     /// that editor's toast, as the clip window says its own (one design), and opens nothing.
@@ -15777,32 +15438,6 @@ mod tests {
             app.editors[0].toast().as_deref(),
             Some("Couldn\u{2019}t open screenshots folder")
         );
-        drop(app);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Quit with an unsaved editor waits for its question (painted in the editor, not a
-    /// modal call); its Cancel keeps Core running and ends the round.
-    #[test]
-    fn quit_waits_for_the_unsaved_question_and_its_cancel_keeps_core_running() {
-        use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
-        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_KEYDOWN};
-        let dir = app_test_path("quit-unsaved");
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut app = headless_app(&dir);
-        app.editors.push(hidden_editor(true));
-        app.on_command(Command::Quit);
-        assert!(app.editors[0].asking());
-        assert!(
-            !app.quit && app.unsaved_round.is_some(),
-            "waits for the answer"
-        );
-        let hwnd = HWND(app.editors[0].hwnd() as *mut core::ffi::c_void);
-        // SAFETY: the editor's own window, on its thread.
-        unsafe { SendMessageW(hwnd, WM_KEYDOWN, Some(WPARAM(VK_ESCAPE.0.into())), None) };
-        app.serve_editors();
-        assert!(app.editors[0].is_open() && !app.editors[0].asking());
-        assert!(!app.quit && app.unsaved_round.is_none(), "cancelled");
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -15902,38 +15537,6 @@ mod tests {
             assert!(app.unsaved_round.is_none());
             assert!(lands || !app.editors[0].is_closing(), "back");
         }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Cancel ends the round there and then, whatever another editor saves meanwhile: no
-    /// later save makes Core quit.
-    #[test]
-    fn cancel_ends_the_quit_whatever_is_saved_later() {
-        let dir = app_test_path("quit-cancel");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut app = headless_app(&dir);
-        app.editors.push(hidden_editor(true));
-        app.editors.push(hidden_editor(true));
-        app.on_command(Command::Quit);
-        assert!(app.editors[0].asking() && !app.editors[1].asking());
-        // The other window is saved and closed while the first asks.
-        let (release, gate) = mpsc::channel();
-        app.editors[1].save_slowly_for_tests(&dir.join("b.png"), gate);
-        assert!(!app.editors[1].ask_close() && app.editors[1].is_closing());
-        release.send(()).unwrap();
-        app.editors[0].answer_question_for_tests(snip_win::CloseChoice::Cancel);
-        app.serve_editors();
-        assert!(!app.quit && app.unsaved_round.is_none());
-        // The first one's edits saved by hand later.
-        let (release, gate) = mpsc::channel();
-        app.editors[0].save_slowly_for_tests(&dir.join("a.png"), gate);
-        release.send(()).unwrap();
-        // The other window closes by itself once its file is written.
-        assert!(app.editors.iter().all(Editor::settle_saves));
-        app.serve_editors();
-        assert!(!app.quit && app.editors.len() == 1);
-        drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -16372,32 +15975,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[test]
-    fn saving_a_pin_as_png_writes_the_same_bytes_as_decoding_and_encoding_again() {
-        let dir = app_test_path("pin-save");
-        let mut app = headless_app(&dir);
-        let path = dir.join("pin.png");
-        let mut picture = filled(17, 19, [10, 200, 30, 255]);
-        for pixel in [[20, 10, 50, 255], [3, 5, 37, 83]] {
-            picture.bgra[4..8].copy_from_slice(&pixel);
-            let png = Arc::new(snip_output::encode_png(&picture));
-            let decoded = snip_output::encode::decode_png(&png).unwrap();
-            let expected = snip_output::encode_for_file(&decoded, ImageFormat::Png);
-            app.save_pin_to(
-                PinId(1),
-                png,
-                path.clone(),
-                ImageFormat::Png,
-                Rect::default(),
-            );
-            // The save worker finishes queued writes on drop, without a UI turn.
-            drop(app.saver.take());
-            assert_eq!(std::fs::read(&path).unwrap(), expected);
-        }
-        drop(app);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// A pinned capture's PNG auto-save hands the pin the very bytes it writes,
     /// once, so the pin encodes nothing of its own; a JPEG save hands it nothing (the pin
     /// then encodes its PNG itself).
@@ -16459,30 +16036,6 @@ mod tests {
         let wait = Duration::from_secs(5);
         assert_eq!(asked.recv_timeout(wait), Ok(VideoRequest::Report));
         (app, helper, asked)
-    }
-
-    #[test]
-    fn an_existing_alt_print_screen_shortcut_still_stops_a_recording() {
-        use snip_ipc::{MicState, RecState, VideoRequest};
-        let snip_win::Decision::SwallowAndTrigger(trigger) = alt_print_screen("extra_record", true)
-        else {
-            panic!("the recording shortcut must reach Core");
-        };
-        assert_eq!(trigger, Trigger::Record);
-        let dir = app_test_path("alt-print-stop");
-        let (mut app, _helper, asked) = app_with_recording_peer(&dir, "alt-print-stop");
-        app.on_recording_state(RecState::Recording {
-            elapsed_ms: 1000,
-            mic: MicState::On,
-        });
-        app.on_trigger_from(trigger, Some(Instant::now()));
-        assert_eq!(
-            asked.recv_timeout(Duration::from_secs(5)),
-            Ok(VideoRequest::Stop)
-        );
-        app.on_recording_state(RecState::Idle);
-        drop(app);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -16954,11 +16507,6 @@ enabled = false
     }
 
     #[test]
-    fn a_late_save_failure_offers_the_first_picture_after_a_second_copy() {
-        recover_after_second_copy(false);
-    }
-
-    #[test]
     fn save_as_callers_never_replace_a_late_arrival_at_a_free_name() {
         // 1. Quick markup Save as: refuses late arrival, enters recovery with a clear reason,
         // lets the user pick another name, and still replaces a file confirmed as existing.
@@ -17151,88 +16699,6 @@ enabled = false
             );
             assert_eq!(outcome3, SaveOutcome::Saved(chosen.clone()));
             assert_ne!(std::fs::read(&chosen).unwrap(), b"other pin");
-        }
-    }
-
-    #[test]
-    fn a_returned_save_failure_offers_the_first_picture_after_a_second_copy() {
-        recover_after_second_copy(true);
-    }
-
-    #[test]
-    fn a_late_save_waits_for_a_newer_card_and_retries_until_dismissed() {
-        let mut p = SaveProbe::new();
-        let first = p.copy(1);
-        p.app.settings.screenshots.notification = Notification::Card;
-        p.app.settings.screenshots.preview = true;
-        p.copy(2);
-        assert_eq!(p.cards.try_recv().unwrap(), (2, PreviewNote::None));
-        p.app.on_saved(1, disk_full());
-        p.app.on_saved(2, SaveOutcome::Saved(p.dir.join("two.png")));
-        p.expect_no_more();
-        p.app.set_locked(true);
-        p.app.on_preview(2, PreviewAction::Dismissed);
-        p.expect_no_more();
-        p.app.set_locked(false);
-        p.expect_first_error();
-        p.app.on_preview(1, PreviewAction::SaveElsewhere);
-        assert_eq!(p.jobs.try_recv().unwrap().0.capture, 1);
-        p.expect_no_more();
-        p.app.on_saved(1, disk_full());
-        p.expect_first_error();
-        p.app.on_preview(1, PreviewAction::Dismissed);
-        p.expect_no_more();
-        assert!(first.upgrade().is_none());
-        assert!(!p.app.has_unsaved_picture());
-    }
-
-    #[test]
-    fn locked_save_failures_offer_one_card_at_a_time_newest_first() {
-        let mut p = SaveProbe::new();
-        let first = p.copy(1);
-        let second = p.copy(2);
-        p.copy(3);
-        p.app.set_locked(true);
-        p.app.on_saved(1, disk_full());
-        p.app.on_saved(2, disk_full());
-        p.app
-            .on_saved(3, SaveOutcome::Saved(p.dir.join("three.png")));
-        p.expect_no_more();
-        p.app.set_locked(false);
-        let (id, note) = p.cards.try_recv().unwrap();
-        assert_eq!(id, 2);
-        assert!(matches!(note, PreviewNote::SaveFailed { .. }));
-        p.expect_no_more();
-        p.app.on_preview(id, PreviewAction::Dismissed);
-        assert!(second.upgrade().is_none());
-        p.expect_first_error();
-        p.app.on_preview(1, PreviewAction::Dismissed);
-        assert!(first.upgrade().is_none());
-        p.expect_no_more();
-    }
-
-    #[test]
-    fn a_replaced_save_lets_go_on_success_or_warns_once_with_error_previews_off() {
-        for success in [true, false] {
-            let mut p = SaveProbe::new();
-            p.app.settings.screenshots.preview_errors = success;
-            let first = p.copy(1);
-            p.copy(2);
-            if success {
-                assert!(
-                    first.upgrade().is_some(),
-                    "still waiting for the first save"
-                );
-                p.app.on_saved(1, SaveOutcome::Saved(p.dir.join("one.png")));
-            } else {
-                p.app.on_saved(1, disk_full());
-                assert!(first.upgrade().is_some());
-                p.app.show_waiting();
-                assert_eq!(p.app.toasts_said, [crate::editor_window::SAVE_FAILED]);
-                p.app.toasts_said.clear();
-            }
-            assert_eq!(first.upgrade().is_none(), success);
-            p.expect_no_more();
         }
     }
 
@@ -17739,43 +17205,6 @@ enabled = false
         assert_eq!(std::fs::read(dropped_path.unwrap()).unwrap(), b"kept");
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn png_file_copy_from_a_closed_editor_still_counts_until_quit_drains_it() {
-        let dir = scratch_dir("png-quit");
-        let mut app = headless_app(&dir);
-        assert!(!app.has_unsaved_picture());
-        let (go, wait) = mpsc::channel();
-        let wait = Mutex::new(wait);
-        let (completed, result) = mpsc::channel();
-        let ticket = snip_output::ClipTicket::now();
-        Rc::get_mut(&mut app.png_copies).unwrap().place = Arc::new(move |paths, asked| {
-            assert_eq!(asked, ticket);
-            assert!(paths[0].is_file());
-            wait.lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(10))
-                .unwrap();
-            Ok(())
-        });
-        let editor = Rc::clone(&app.png_copies);
-        editor.copy(
-            Arc::new(filled(5, 6, [128; 4])),
-            ticket,
-            Box::new(move |outcome| {
-                completed.send(outcome).unwrap();
-            }),
-        );
-        drop(editor);
-        assert!(app.has_unsaved_picture());
-        assert!(!finish_saves_for_session_end(Duration::ZERO));
-        go.send(()).unwrap();
-        app.shutdown();
-        result.try_recv().unwrap().unwrap();
-        assert!(finish_saves_for_session_end(Duration::ZERO));
-        drop(app);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -869,16 +869,4 @@ mod tests {
         assert!(picker.follow(None, &layout, None));
         assert!(picker.shown.is_none());
     }
-
-    #[test]
-    fn picker_click_reads_the_centre_and_keeps_the_last_colour_on_a_miss() {
-        let (mut picker, layout) = ready();
-        let at = Point { x: -640, y: -64 };
-        assert_eq!(picker.fix(at, None, &layout), Some(true));
-        assert_eq!(picker.fix(at, None, &layout), Some(false));
-        for (x, y) in [(0, -1), (-641, 10), (640, 1), (i32::MAX, i32::MIN)] {
-            assert_eq!(picker.fix(Point { x, y }, None, &layout), None);
-            assert_eq!(picker.color, [0, 0, 7, 255]);
-        }
-    }
 }

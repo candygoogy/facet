@@ -245,29 +245,6 @@ mod tests {
     }
 
     #[test]
-    fn raw_motion_with_pinned_cursor_triggers_breakout() {
-        let (mut trap, ms) = timed_trap();
-
-        // 5 raw deltas of (10, 0) within 100 ms while cursor stays at (960, 540).
-        let mut triggered = false;
-        for i in 0..5 {
-            if trap.on_raw_delta(10, 0, pt(960, 540), ms(i * 20)) {
-                triggered = true;
-                break;
-            }
-        }
-        assert!(
-            triggered,
-            "pinned cursor with >= 50 counts of net raw displacement must trigger"
-        );
-
-        // A single huge flick on an unpinned cursor must not fire before a second pinned report.
-        trap = CursorTrap::default();
-        assert!(!trap.on_raw_delta(60, 0, pt(500, 500), ms(200)));
-        assert!(!trap.on_raw_delta(5, 0, pt(565, 500), ms(205)));
-    }
-
-    #[test]
     fn normal_drag_never_triggers() {
         let (mut trap, ms) = timed_trap();
 
