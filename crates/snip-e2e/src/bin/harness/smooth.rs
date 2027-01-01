@@ -1901,6 +1901,7 @@ impl Run<'_> {
                 self.begin(out, job(ctx, geo, None))?;
                 let played = play(clock, a, &[Step::Move(b, speed)], sc.rate);
                 self.end(out, 300)?;
+                note_input(clock, out, &played, false);
                 out.crossings =
                     zone_crossings(&geo.parts, geo.vb.left, geo.scale, a.0, &played.moves);
                 out.zone_sweep =
