@@ -48,7 +48,7 @@ pub(crate) fn is_valid(b: &Bitmap) -> bool {
 /// Ceiling reciprocals `ceil(2^24 / a)` for `1 <= a <= 254` so `(c.min(a) * 255 + a / 2) / a`
 /// computes identically without an integer division (`((n * RECIP[a]) >> 24)` fits `u32` and
 /// is exact for every `n <= 254 * 255 + 127 = 64_897` since `64_897 * 253 < 2^24`).
-pub(crate) const UNPREMUL_RECIP: [u32; 256] = {
+const UNPREMUL_RECIP: [u32; 256] = {
     let mut table = [0u32; 256];
     let mut a = 1u32;
     while a < 255 {
@@ -168,12 +168,12 @@ pub(crate) fn to_rgba(bgra: &[u8], rgba: &mut [u8]) {
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: runtime-checked AVX2 support above.
-            unsafe { to_rgba_avx2(bgra, rgba) };
+            unsafe { straight_avx2::<true>(bgra, rgba) };
             return;
         }
         if std::arch::is_x86_feature_detected!("ssse3") {
             // SAFETY: runtime-checked SSSE3 support above.
-            unsafe { to_rgba_ssse3(bgra, rgba) };
+            unsafe { straight_ssse3::<true>(bgra, rgba) };
             return;
         }
     }
@@ -182,7 +182,7 @@ pub(crate) fn to_rgba(bgra: &[u8], rgba: &mut [u8]) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn to_rgba_avx2(bgra: &[u8], rgba: &mut [u8]) {
+pub(crate) unsafe fn straight_avx2<const SWAP: bool>(bgra: &[u8], rgba: &mut [u8]) {
     use std::arch::x86_64::{
         __m256i, _mm256_add_epi32, _mm256_and_si256, _mm256_blendv_epi8, _mm256_cmpeq_epi8,
         _mm256_cmpeq_epi32, _mm256_i32gather_epi32, _mm256_loadu_si256, _mm256_min_epi32,
@@ -213,7 +213,11 @@ unsafe fn to_rgba_avx2(bgra: &[u8], rgba: &mut [u8]) {
             if opaque_mask & ALPHA_MASK == ALPHA_MASK {
                 _mm256_storeu_si256(
                     dst_ptr.add(off).cast::<__m256i>(),
-                    _mm256_shuffle_epi8(v, shuf_rb),
+                    if SWAP {
+                        _mm256_shuffle_epi8(v, shuf_rb)
+                    } else {
+                        v
+                    },
                 );
             } else {
                 let zero_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, zero)) as u32;
@@ -243,6 +247,7 @@ unsafe fn to_rgba_avx2(bgra: &[u8], rgba: &mut [u8]) {
                     let ur = unp(r);
                     let ug = unp(g);
                     let ub = unp(b);
+                    let (ur, ub) = if SWAP { (ur, ub) } else { (ub, ur) };
                     let out = _mm256_or_si256(
                         _mm256_or_si256(ur, _mm256_slli_epi32(ug, 8)),
                         _mm256_or_si256(_mm256_slli_epi32(ub, 16), _mm256_slli_epi32(a, 24)),
@@ -252,12 +257,12 @@ unsafe fn to_rgba_avx2(bgra: &[u8], rgba: &mut [u8]) {
             }
         }
     }
-    to_rgba_scalar_exact(&bgra[blocks * 32..], &mut rgba[blocks * 32..]);
+    straight_exact::<SWAP>(&bgra[blocks * 32..], &mut rgba[blocks * 32..]);
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "ssse3")]
-unsafe fn to_rgba_ssse3(bgra: &[u8], rgba: &mut [u8]) {
+pub(crate) unsafe fn straight_ssse3<const SWAP: bool>(bgra: &[u8], rgba: &mut [u8]) {
     use std::arch::x86_64::{
         __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8, _mm_setr_epi8,
         _mm_setzero_si128, _mm_shuffle_epi8, _mm_storeu_si128,
@@ -280,23 +285,27 @@ unsafe fn to_rgba_ssse3(bgra: &[u8], rgba: &mut [u8]) {
             if opaque_mask & ALPHA_MASK == ALPHA_MASK {
                 _mm_storeu_si128(
                     dst_ptr.add(off).cast::<__m128i>(),
-                    _mm_shuffle_epi8(v, shuf_rb),
+                    if SWAP {
+                        _mm_shuffle_epi8(v, shuf_rb)
+                    } else {
+                        v
+                    },
                 );
             } else {
                 let zero_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, zero));
                 if zero_mask & ALPHA_MASK == ALPHA_MASK {
                     _mm_storeu_si128(dst_ptr.add(off).cast::<__m128i>(), zero);
                 } else {
-                    to_rgba_scalar_exact(&bgra[off..off + 16], &mut rgba[off..off + 16]);
+                    straight_exact::<SWAP>(&bgra[off..off + 16], &mut rgba[off..off + 16]);
                 }
             }
         }
     }
-    to_rgba_scalar_exact(&bgra[blocks * 16..], &mut rgba[blocks * 16..]);
+    straight_exact::<SWAP>(&bgra[blocks * 16..], &mut rgba[blocks * 16..]);
 }
 
 #[inline]
-fn to_rgba_scalar_exact(bgra: &[u8], rgba: &mut [u8]) {
+pub(crate) fn straight_exact<const SWAP: bool>(bgra: &[u8], rgba: &mut [u8]) {
     for (to, &px) in rgba
         .as_chunks_mut::<4>()
         .0
@@ -304,7 +313,7 @@ fn to_rgba_scalar_exact(bgra: &[u8], rgba: &mut [u8]) {
         .zip(bgra.as_chunks::<4>().0)
     {
         let [b, g, r, a] = unpremultiply(px);
-        *to = [r, g, b, a];
+        *to = if SWAP { [r, g, b, a] } else { [b, g, r, a] };
     }
 }
 
@@ -324,10 +333,10 @@ fn to_rgba_scalar(bgra: &[u8], rgba: &mut [u8]) {
         } else if s[3] | s[7] | s[11] | s[15] == 0 {
             *to = [0; 16];
         } else {
-            to_rgba_scalar_exact(s, to);
+            straight_exact::<true>(s, to);
         }
     }
-    to_rgba_scalar_exact(src_rem, dst_rem);
+    straight_exact::<true>(src_rem, dst_rem);
 }
 
 /// Rows converted and handed to the serial encoder at a time by [`encode_png`] and
@@ -632,21 +641,30 @@ fn rgba_to_bgra_in_place(px: &mut [u8]) {
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: runtime-checked AVX2 support above.
-            unsafe { rgba_to_bgra_in_place_avx2(px) };
+            unsafe {
+                let ptr = px.as_mut_ptr();
+                premultiply_avx2::<true>(ptr, ptr, px.len())
+            };
             return;
         }
         if std::arch::is_x86_feature_detected!("ssse3") {
             // SAFETY: runtime-checked SSSE3 support above.
-            unsafe { rgba_to_bgra_in_place_ssse3(px) };
+            unsafe {
+                let ptr = px.as_mut_ptr();
+                premultiply_ssse3::<true>(ptr, ptr, px.len())
+            };
             return;
         }
     }
     rgba_to_bgra_in_place_scalar(px);
 }
 
+/// # Safety
+/// `src` and `dst` must be readable and writable respectively for `len` bytes.
+/// They must coincide for the in-place RGBA swap and be disjoint for BGRA copies.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn rgba_to_bgra_in_place_avx2(px: &mut [u8]) {
+pub(crate) unsafe fn premultiply_avx2<const SWAP: bool>(src: *const u8, dst: *mut u8, len: usize) {
     use std::arch::x86_64::{
         __m256i, _mm256_add_epi16, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256,
         _mm256_movemask_epi8, _mm256_mullo_epi16, _mm256_or_si256, _mm256_packus_epi16,
@@ -656,37 +674,44 @@ unsafe fn rgba_to_bgra_in_place_avx2(px: &mut [u8]) {
     };
 
     const ALPHA_MASK: u32 = 0x8888_8888;
-    let blocks = px.len() / 32;
+    let blocks = len / 32;
     let shuf_rb = _mm256_setr_epi8(
         2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11,
         14, 13, 12, 15,
     );
     let all_ff = _mm256_set1_epi8(-1);
     let zero = _mm256_setzero_si256();
-    let ptr = px.as_mut_ptr();
 
     for k in 0..blocks {
         let off = k * 32;
-        // SAFETY: `k < blocks` ensures `off + 32 <= px.len()`.
+        // SAFETY: `k < blocks` ensures `off + 32 <= len`.
         unsafe {
-            let v = _mm256_loadu_si256(ptr.add(off).cast::<__m256i>());
+            let v = _mm256_loadu_si256(src.add(off).cast::<__m256i>());
             let opaque_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, all_ff)) as u32;
             if opaque_mask & ALPHA_MASK == ALPHA_MASK {
                 _mm256_storeu_si256(
-                    ptr.add(off).cast::<__m256i>(),
-                    _mm256_shuffle_epi8(v, shuf_rb),
+                    dst.add(off).cast::<__m256i>(),
+                    if SWAP {
+                        _mm256_shuffle_epi8(v, shuf_rb)
+                    } else {
+                        v
+                    },
                 );
             } else {
                 let zero_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, zero)) as u32;
                 if zero_mask & ALPHA_MASK == ALPHA_MASK {
-                    _mm256_storeu_si256(ptr.add(off).cast::<__m256i>(), zero);
+                    _mm256_storeu_si256(dst.add(off).cast::<__m256i>(), zero);
                 } else {
                     // Exact premultiply for all `(c, a)` in `0..=255 x 0..=255`:
                     // `p = c * a + 128`, `((p + (p >> 8)) >> 8) == (c * a + 127) / 255`.
                     let c128 = _mm256_set1_epi16(128);
                     let rgb_mask = _mm256_set1_epi32(0x00ff_ffff);
                     let a_mask = _mm256_set1_epi32(0xff00_0000u32 as i32);
-                    let bgra = _mm256_shuffle_epi8(v, shuf_rb);
+                    let bgra = if SWAP {
+                        _mm256_shuffle_epi8(v, shuf_rb)
+                    } else {
+                        v
+                    };
                     let lo = _mm256_unpacklo_epi8(bgra, zero);
                     let hi = _mm256_unpackhi_epi8(bgra, zero);
                     let a_lo = _mm256_shufflehi_epi16::<0xFF>(_mm256_shufflelo_epi16::<0xFF>(lo));
@@ -702,52 +727,102 @@ unsafe fn rgba_to_bgra_in_place_avx2(px: &mut [u8]) {
                         _mm256_and_si256(packed, rgb_mask),
                         _mm256_and_si256(bgra, a_mask),
                     );
-                    _mm256_storeu_si256(ptr.add(off).cast::<__m256i>(), out);
+                    _mm256_storeu_si256(dst.add(off).cast::<__m256i>(), out);
                 }
             }
         }
     }
-    rgba_to_bgra_in_place_scalar(&mut px[blocks * 32..]);
+    let off = blocks * 32;
+    // SAFETY: Only the tail remains. In place, we access it solely through dst.
+    unsafe {
+        let tail = std::slice::from_raw_parts_mut(dst.add(off), len - off);
+        if SWAP {
+            rgba_to_bgra_in_place_scalar(tail);
+        } else {
+            copy_row_premultiplied_scalar(
+                std::slice::from_raw_parts(src.add(off), len - off),
+                tail,
+            );
+        }
+    }
 }
 
+/// # Safety
+/// `src` and `dst` must be readable and writable respectively for `len` bytes.
+/// They must coincide for the in-place RGBA swap and be disjoint for BGRA copies.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "ssse3")]
-unsafe fn rgba_to_bgra_in_place_ssse3(px: &mut [u8]) {
+pub(crate) unsafe fn premultiply_ssse3<const SWAP: bool>(src: *const u8, dst: *mut u8, len: usize) {
     use std::arch::x86_64::{
         __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8, _mm_setr_epi8,
         _mm_setzero_si128, _mm_shuffle_epi8, _mm_storeu_si128,
     };
 
     const ALPHA_MASK: i32 = 0x8888;
-    let blocks = px.len() / 16;
+    let blocks = len / 16;
     let shuf_rb = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
     let all_ff = _mm_set1_epi8(-1);
     let zero = _mm_setzero_si128();
-    let ptr = px.as_mut_ptr();
 
     for k in 0..blocks {
         let off = k * 16;
-        // SAFETY: `k < blocks` ensures `off + 16 <= px.len()`.
+        // SAFETY: `k < blocks` ensures `off + 16 <= len`.
         unsafe {
-            let v = _mm_loadu_si128(ptr.add(off).cast::<__m128i>());
+            let v = _mm_loadu_si128(src.add(off).cast::<__m128i>());
             let opaque_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, all_ff));
             if opaque_mask & ALPHA_MASK == ALPHA_MASK {
-                _mm_storeu_si128(ptr.add(off).cast::<__m128i>(), _mm_shuffle_epi8(v, shuf_rb));
+                _mm_storeu_si128(
+                    dst.add(off).cast::<__m128i>(),
+                    if SWAP {
+                        _mm_shuffle_epi8(v, shuf_rb)
+                    } else {
+                        v
+                    },
+                );
             } else {
                 let zero_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, zero));
                 if zero_mask & ALPHA_MASK == ALPHA_MASK {
-                    _mm_storeu_si128(ptr.add(off).cast::<__m128i>(), zero);
+                    _mm_storeu_si128(dst.add(off).cast::<__m128i>(), zero);
                 } else {
-                    for p in px[off..off + 16].as_chunks_mut::<4>().0 {
-                        *p = premultiply([p[2], p[1], p[0], p[3]]);
+                    let out = std::slice::from_raw_parts_mut(dst.add(off), 16);
+                    if SWAP {
+                        rgba_to_bgra_in_place_scalar(out);
+                    } else {
+                        copy_row_premultiplied_scalar(
+                            std::slice::from_raw_parts(src.add(off), 16),
+                            out,
+                        );
                     }
                 }
             }
         }
     }
-    rgba_to_bgra_in_place_scalar(&mut px[blocks * 16..]);
+    let off = blocks * 16;
+    // SAFETY: Only the tail remains. In place, we access it solely through dst.
+    unsafe {
+        let tail = std::slice::from_raw_parts_mut(dst.add(off), len - off);
+        if SWAP {
+            rgba_to_bgra_in_place_scalar(tail);
+        } else {
+            copy_row_premultiplied_scalar(
+                std::slice::from_raw_parts(src.add(off), len - off),
+                tail,
+            );
+        }
+    }
 }
 
+#[inline]
+pub(crate) fn copy_row_premultiplied_scalar(src: &[u8], dst: &mut [u8]) {
+    for (to, &p) in dst
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<4>().0)
+    {
+        *to = premultiply(p);
+    }
+}
 fn rgba_to_bgra_in_place_scalar(px: &mut [u8]) {
     let (quads, rest) = px.as_chunks_mut::<16>();
     for q in quads {
@@ -1578,18 +1653,24 @@ pub(crate) mod tests {
         {
             if std::arch::is_x86_feature_detected!("ssse3") {
                 // SAFETY: SSSE3 is there (checked above).
-                let f = |s: &[u8], d: &mut [u8]| unsafe { to_rgba_ssse3(s, d) };
+                let f = |s: &[u8], d: &mut [u8]| unsafe { straight_ssse3::<true>(s, d) };
                 check_rows("to_rgba ssse3", &corpus, &f, &straight_rgba);
                 // SAFETY: as above.
-                let f = in_place(|p| unsafe { rgba_to_bgra_in_place_ssse3(p) });
+                let f = in_place(|p| unsafe {
+                    let ptr = p.as_mut_ptr();
+                    premultiply_ssse3::<true>(ptr, ptr, p.len())
+                });
                 check_rows("rgba_to_bgra ssse3", &corpus, &f, &premul_bgra);
             }
             if std::arch::is_x86_feature_detected!("avx2") {
                 // SAFETY: AVX2 is there (checked above).
-                let f = |s: &[u8], d: &mut [u8]| unsafe { to_rgba_avx2(s, d) };
+                let f = |s: &[u8], d: &mut [u8]| unsafe { straight_avx2::<true>(s, d) };
                 check_rows("to_rgba avx2", &corpus, &f, &straight_rgba);
                 // SAFETY: as above.
-                let f = in_place(|p| unsafe { rgba_to_bgra_in_place_avx2(p) });
+                let f = in_place(|p| unsafe {
+                    let ptr = p.as_mut_ptr();
+                    premultiply_avx2::<true>(ptr, ptr, p.len())
+                });
                 check_rows("rgba_to_bgra avx2", &corpus, &f, &premul_bgra);
             }
         }

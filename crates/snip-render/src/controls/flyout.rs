@@ -1349,7 +1349,12 @@ impl FlyoutPainting<'_> {
     fn shapes(&self, p: &mut Painter<'_>) {
         let t = theme(self.dark);
         let shapes = self.f.controls.iter().filter(|c| is_segment(c.id));
-        let Some(radius) = self.segment_track(p, shapes.clone()) else {
+        let Some(radius) = self.segment_track(
+            p,
+            shapes.clone(),
+            self.motion.flyout_segment,
+            self.px(4.) + self.px(2.),
+        ) else {
             return;
         };
         let icon = TextStyle::icon(self.px(16.0));
@@ -1390,6 +1395,8 @@ impl FlyoutPainting<'_> {
         &self,
         p: &mut Painter<'_>,
         segments: impl DoubleEndedIterator<Item = &'a Control> + Clone,
+        thumb: Option<f32>,
+        track_radius: f32,
     ) -> Option<f32> {
         let t = theme(self.dark);
         let (first, last) = (segments.clone().next()?, segments.clone().next_back()?);
@@ -1398,11 +1405,11 @@ impl FlyoutPainting<'_> {
             left: first.rect.left as f32,
             top: first.rect.top as f32,
             right: last.rect.right as f32,
-            bottom: first.rect.bottom as f32,
+            bottom: last.rect.bottom as f32,
         }
         .grow(pad);
         let radius = self.px(4.0);
-        p.fill_round_rect(track, radius + pad, t.track);
+        p.fill_round_rect(track, track_radius, t.track);
         let mut chosen = None;
         for (i, c) in segments.clone().enumerate() {
             if chosen.is_none() && c.state == ControlState::Checked {
@@ -1410,9 +1417,7 @@ impl FlyoutPainting<'_> {
             }
             self.paint_hover(p, c, RectF::from(c.rect), radius);
         }
-        if let Some(thumb) = self
-            .motion
-            .flyout_segment
+        if let Some(thumb) = thumb
             .or(chosen)
             .and_then(|at| super::looks::segment_thumb_rect(segments.map(|c| c.rect), at))
         {
@@ -1427,7 +1432,12 @@ impl FlyoutPainting<'_> {
     fn looks(&self, p: &mut Painter<'_>) {
         let t = theme(self.dark);
         let looks = self.f.controls.iter().filter(|c| is_segment(c.id));
-        let Some(radius) = self.segment_track(p, looks.clone()) else {
+        let Some(radius) = self.segment_track(
+            p,
+            looks.clone(),
+            self.motion.flyout_segment,
+            self.px(4.) + self.px(2.),
+        ) else {
             return;
         };
         let icon = TextStyle::icon(self.px(16.0));

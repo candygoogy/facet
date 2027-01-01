@@ -1210,22 +1210,19 @@ unsafe fn apply_color_profile(
         let straight_first = source
             .GetPixelFormat()
             .is_ok_and(|fmt| fmt == GUID_WICPixelFormat32bppPBGRA);
-        if !straight_first {
+        let initialize = |input: &IWICBitmapSource| {
             let transform = factory.CreateColorTransformer().ok()?;
-            if transform
-                .Initialize(source, &src_ctx, &dst_ctx, &GUID_WICPixelFormat32bppBGRA)
-                .is_ok()
-            {
-                return transform.cast().ok();
-            }
+            let ready = transform
+                .Initialize(input, &src_ctx, &dst_ctx, &GUID_WICPixelFormat32bppBGRA)
+                .is_ok();
+            Some((ready, transform))
+        };
+        if !straight_first && let (true, transform) = initialize(source)? {
+            return transform.cast().ok();
         }
         // Indexed, premultiplied, or unusual pixel formats: convert to straight 32bppBGRA first.
         let straight = WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, source).ok()?;
-        let transform = factory.CreateColorTransformer().ok()?;
-        if transform
-            .Initialize(&straight, &src_ctx, &dst_ctx, &GUID_WICPixelFormat32bppBGRA)
-            .is_ok()
-        {
+        if let (true, transform) = initialize(&straight)? {
             return transform.cast().ok();
         }
         warn!("open: embedded colour profile could not be applied; using raw pixels");

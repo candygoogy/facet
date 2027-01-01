@@ -801,6 +801,21 @@ pub(crate) fn progress(
     curve(elapsed.as_secs_f32() / length.as_secs_f32())
 }
 
+fn turned_back(
+    since: Instant,
+    now: Instant,
+    length: Duration,
+    curve: fn(f32) -> f32,
+    inverse: fn(f32) -> f32,
+) -> Instant {
+    let elapsed = now.saturating_duration_since(since);
+    if elapsed >= length {
+        return now;
+    }
+    let reached = progress(elapsed, length, true, curve);
+    now.checked_sub(length.mul_f32(inverse(1.0 - reached)))
+        .unwrap_or(now)
+}
 /// The look a bar button is painted with: an open drop-down looks pressed.
 pub(crate) fn shown_state(bar: &Bar, c: &Control) -> ControlState {
     if c.id == bar.menu.button && bar.menu.open {
@@ -1515,14 +1530,7 @@ impl BarAnimations {
         }
         let since = match &self.morph {
             Some((from, since)) if !relaid(from, new) => {
-                let elapsed = now.saturating_duration_since(*since);
-                if elapsed < MORPH {
-                    let reached = progress(elapsed, MORPH, true, glide);
-                    let back = MORPH.mul_f32(glide_inverse(1.0 - reached));
-                    now.checked_sub(back).unwrap_or(now)
-                } else {
-                    now
-                }
+                turned_back(*since, now, MORPH, glide, glide_inverse)
             }
             _ => now,
         };
@@ -1651,14 +1659,7 @@ impl BarAnimations {
             if self.enabled {
                 let since = match &self.strip_morph {
                     Some((prev_from, since)) if same_strip(prev_from, new) => {
-                        let elapsed = now.saturating_duration_since(*since);
-                        if elapsed < MORPH {
-                            let reached = progress(elapsed, MORPH, true, glide);
-                            let back = MORPH.mul_f32(glide_inverse(1.0 - reached));
-                            now.checked_sub(back).unwrap_or(now)
-                        } else {
-                            now
-                        }
+                        turned_back(*since, now, MORPH, glide, glide_inverse)
                     }
                     _ => now,
                 };
@@ -1848,14 +1849,11 @@ impl BarAnimations {
                     };
                 }
                 Some(l) if l.to != state => {
-                    let elapsed = now.saturating_duration_since(l.since);
                     // Turning back halfway through a blend starts back from where it got
                     // to, so passing over a button does not flash. The curve is not
                     // symmetric, so the time to start back from comes from its inverse.
-                    let since = if state == l.from && elapsed < STATE_BLEND {
-                        let reached = progress(elapsed, STATE_BLEND, true, decelerate);
-                        let back = STATE_BLEND.mul_f32(decelerate_inverse(1.0 - reached));
-                        now.checked_sub(back).unwrap_or(now)
+                    let since = if state == l.from {
+                        turned_back(l.since, now, STATE_BLEND, decelerate, decelerate_inverse)
                     } else {
                         now
                     };

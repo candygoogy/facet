@@ -6,21 +6,15 @@ use std::time::{Duration, Instant};
 
 use snip_geometry::PointF;
 use snip_win::WinError;
-use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
     D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_ELLIPSE, ID2D1DeviceContext,
 };
 use windows::Win32::Graphics::DirectComposition::{
     IDCompositionDevice, IDCompositionEffectGroup, IDCompositionSurface, IDCompositionVisual,
 };
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
-};
-use windows::Win32::Graphics::Dxgi::IDXGISurface;
 
-use super::{DeviceState, Target, multiply_opacity, props, set_opacity, surface_area, win};
+use super::{DeviceState, Target, draw_surface, multiply_opacity, set_opacity, win};
 use snip_geometry::Size;
 
 /// A dot over a window's content: a disc in `colour` over a halo disc in `halo_colour`,
@@ -278,49 +272,33 @@ fn disc_surface(
     (radius, colour): (f32, [u8; 4]),
 ) -> windows::core::Result<IDCompositionSurface> {
     let [b, g, r, a] = colour.map(|c| f32::from(c) / 255.0);
-    // SAFETY: the surface is drawn between its BeginDraw and EndDraw, the context between its
-    // own; the context's target is let go before the surface's EndDraw.
-    unsafe {
-        let surface = device.CreateSurface(
-            size.w,
-            size.h,
-            DXGI_FORMAT_B8G8R8A8_UNORM,
-            DXGI_ALPHA_MODE_PREMULTIPLIED,
-        )?;
-        let mut at = POINT::default();
-        let dxgi: IDXGISurface = surface.BeginDraw(None, &mut at)?;
-        let drawn = (|| {
-            let props = props(
-                D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-                windows::Win32::Graphics::Direct2D::Common::D2D1_ALPHA_MODE_PREMULTIPLIED,
-            );
-            let bitmap = ctx.CreateBitmapFromDxgiSurface(&dxgi, Some(&props))?;
-            let brush = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r, g, b, a }, None)?;
-            ctx.SetTarget(&bitmap);
-            ctx.BeginDraw();
-            // The surface may be a part of a larger one: only its pixels, from `at`.
-            let area = surface_area(at, size);
-            ctx.PushAxisAlignedClip(&crate::painter::rect(area), D2D1_ANTIALIAS_MODE_ALIASED);
-            ctx.Clear(Some(&D2D1_COLOR_F::default()));
-            // The point's type is reached through the ellipse (`windows` does not re-export
-            // `windows_numerics`).
-            let mut ellipse = D2D1_ELLIPSE {
-                radiusX: radius,
-                radiusY: radius,
-                ..Default::default()
-            };
-            ellipse.point.X = area.left + centre.x;
-            ellipse.point.Y = area.top + centre.y;
-            ctx.FillEllipse(&ellipse, &brush);
-            ctx.PopAxisAlignedClip();
-            let ended = ctx.EndDraw(None, None);
-            ctx.SetTarget(None);
-            ended
-        })();
-        let ended = surface.EndDraw();
-        drawn.and(ended)?;
-        Ok(surface)
-    }
+    draw_surface(
+        ctx,
+        device,
+        size,
+        D2D1_COLOR_F::default(),
+        false,
+        "render: disc",
+        |area| {
+            // SAFETY: The context creates and draws with a brush on its own device.
+            unsafe {
+                let brush = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r, g, b, a }, None)?;
+                Ok(move || {
+                    // The point's type is reached through the ellipse (`windows` does not re-export
+                    // `windows_numerics`).
+                    let mut ellipse = D2D1_ELLIPSE {
+                        radiusX: radius,
+                        radiusY: radius,
+                        ..Default::default()
+                    };
+                    ellipse.point.X = area.left + centre.x;
+                    ellipse.point.Y = area.top + centre.y;
+                    ctx.FillEllipse(&ellipse, &brush);
+                })
+            }
+        },
+    )
+    .map_err(|(_, e)| e)
 }
 
 impl Target {

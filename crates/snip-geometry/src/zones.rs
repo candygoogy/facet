@@ -1366,13 +1366,18 @@ impl ZoneTree {
             let r = &zone.rect;
             let (c0, r0) = grid.col_row(r.left, r.top);
             let cell = heads[r0 * grid.side + c0];
-            let mut parent = if any_covered {
-                deepest(&zones, &order, &everywhere, &links, cell, r, 0, |c| {
-                    zones[c].kind != ZoneKind::Covered
-                })
-            } else {
-                deepest(&zones, &order, &everywhere, &links, cell, r, 0, |_| true)
+            let parent_from = |start| {
+                if any_covered {
+                    deepest(&zones, &order, &everywhere, &links, cell, r, start, |c| {
+                        zones[c].kind != ZoneKind::Covered
+                    })
+                } else {
+                    deepest(&zones, &order, &everywhere, &links, cell, r, start, |_| {
+                        true
+                    })
+                }
             };
+            let mut parent = parent_from(0);
             // A sidebar behind a popup menu can hold a part of the menu (a row, its text,
             // the header) but miss the menu by a few pixels. The part stays in the later
             // menu branch, which is on top: the deepest holder from the menu on.
@@ -1384,29 +1389,7 @@ impl ZoneTree {
                 })
                 .max_by_key(|&m| order[m])
             {
-                parent = if any_covered {
-                    deepest(
-                        &zones,
-                        &order,
-                        &everywhere,
-                        &links,
-                        cell,
-                        r,
-                        order[menu],
-                        |c| zones[c].kind != ZoneKind::Covered,
-                    )
-                } else {
-                    deepest(
-                        &zones,
-                        &order,
-                        &everywhere,
-                        &links,
-                        cell,
-                        r,
-                        order[menu],
-                        |_| true,
-                    )
-                };
+                parent = parent_from(order[menu]);
             }
             // Nothing real nests in a covered zone, and a covered one goes under the deepest
             // real zone holding it, or a covered one there.
@@ -2409,6 +2392,46 @@ impl OccludeScratch {
 /// Realistic desktops have 1–4; exceeding this falls back to pointer-guided [`occlude_rect_at`].
 const MAX_OCCLUDE_CANDIDATES: usize = 32;
 
+fn subtract_occluders(
+    zone: Rect,
+    occluders: &[Rect],
+    keep_any: bool,
+    point: Option<Point>,
+    scratch: &mut OccludeScratch,
+) -> bool {
+    let orig_area = if keep_any { 0 } else { area(&zone) };
+    scratch.a.clear();
+    scratch.a.push(zone);
+    for &occ in occluders {
+        if zone.intersect(&occ).is_none() {
+            continue;
+        }
+        scratch.b.clear();
+        for &cand in &scratch.a {
+            if let Some(o) = cand.intersect(&occ) {
+                push_uncovered_strips(cand, o, orig_area, point, &mut scratch.b);
+            } else {
+                scratch.b.push(cand);
+            }
+        }
+        prune_dominated(&mut scratch.b);
+        if scratch.b.len() > MAX_OCCLUDE_CANDIDATES {
+            if point.is_none() {
+                return false;
+            }
+            scratch
+                .b
+                .sort_unstable_by_key(|r| std::cmp::Reverse(area(r)));
+            scratch.b.truncate(MAX_OCCLUDE_CANDIDATES);
+        }
+        std::mem::swap(&mut scratch.a, &mut scratch.b);
+        if scratch.a.is_empty() {
+            break;
+        }
+    }
+    true
+}
+
 /// Computes every maximal uncovered axis-aligned rectangle of `zone` after subtracting all
 /// `occluders` (windows above it in Z order), keeping only pieces with at least a third of
 /// `zone`'s area and (when trimmed) passing [`zone_large_enough`]; with `keep_any` (the
@@ -2433,29 +2456,8 @@ pub fn occlude_rects(
         out.push(zone);
         return true;
     }
-    let orig_area = if keep_any { 0 } else { area(&zone) };
-    scratch.a.clear();
-    scratch.a.push(zone);
-    for &occ in occluders {
-        if zone.intersect(&occ).is_none() {
-            continue;
-        }
-        scratch.b.clear();
-        for &cand in &scratch.a {
-            if let Some(o) = cand.intersect(&occ) {
-                push_uncovered_strips(cand, o, orig_area, None, &mut scratch.b);
-            } else {
-                scratch.b.push(cand);
-            }
-        }
-        prune_dominated(&mut scratch.b);
-        if scratch.b.len() > MAX_OCCLUDE_CANDIDATES {
-            return false;
-        }
-        std::mem::swap(&mut scratch.a, &mut scratch.b);
-        if scratch.a.is_empty() {
-            return true;
-        }
+    if !subtract_occluders(zone, occluders, keep_any, None, scratch) {
+        return false;
     }
     for &r in &scratch.a {
         if keep_any || r == zone || zone_large_enough(&r) {
@@ -2483,33 +2485,7 @@ pub fn occlude_rect_at(
     if !occluders.iter().any(|c| zone.intersect(c).is_some()) {
         return Some(zone);
     }
-    let orig_area = if keep_any { 0 } else { area(&zone) };
-    scratch.a.clear();
-    scratch.a.push(zone);
-    for &occ in occluders {
-        if zone.intersect(&occ).is_none() {
-            continue;
-        }
-        scratch.b.clear();
-        for &cand in &scratch.a {
-            if let Some(o) = cand.intersect(&occ) {
-                push_uncovered_strips(cand, o, orig_area, Some(p), &mut scratch.b);
-            } else {
-                scratch.b.push(cand);
-            }
-        }
-        prune_dominated(&mut scratch.b);
-        if scratch.b.len() > MAX_OCCLUDE_CANDIDATES {
-            scratch
-                .b
-                .sort_unstable_by_key(|r| std::cmp::Reverse(area(r)));
-            scratch.b.truncate(MAX_OCCLUDE_CANDIDATES);
-        }
-        std::mem::swap(&mut scratch.a, &mut scratch.b);
-        if scratch.a.is_empty() {
-            return None;
-        }
-    }
+    subtract_occluders(zone, occluders, keep_any, Some(p), scratch);
     scratch
         .a
         .iter()

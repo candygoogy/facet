@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use crate::theme::palette;
 use crate::widgets::DebugSelector;
 use crate::widgets::icon::glyph;
-use crate::widgets::motion::{FAST, HOVER_FADE, decelerate_at};
+use crate::widgets::motion::{Channel, Easing, FAST, HOVER_FADE, decelerate};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Bounds, DispatchPhase, ElementId, InteractiveElement as _, IntoElement, MouseButton,
@@ -80,11 +80,6 @@ const ARROW_UP: &str = "\u{EDDB}";
 /// Segoe Fluent Icons `CaretDownSolid8` (`VerticalIncrementTemplate`).
 const ARROW_DOWN: &str = "\u{EDDC}";
 
-/// WinUI 3 `ControlFastOutSlowInKeySpline` (`0, 0, 0, 1`): the table's decelerate curve.
-fn fast_out_slow_in(t: f32) -> f32 {
-    decelerate_at(t.clamp(0.0, 1.0))
-}
-
 pub(super) fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
@@ -143,99 +138,29 @@ pub fn thumb_visual_metrics(expand: f32) -> (f32, f32, f32) {
     (width, right_inset, radius)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Curve {
-    Linear,
-    FastOutSlowIn,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct AnimScalar {
-    from: f32,
-    to: f32,
-    started: Option<Instant>,
-    duration: Duration,
-    curve: Curve,
-}
-
-impl AnimScalar {
-    fn settled(value: f32) -> Self {
-        Self {
-            from: value,
-            to: value,
-            started: None,
-            duration: Duration::ZERO,
-            curve: Curve::Linear,
-        }
-    }
-
-    fn value_at(&self, now: Instant) -> f32 {
-        match self.started {
-            Some(started) if !self.duration.is_zero() => {
-                let t = (now.saturating_duration_since(started).as_secs_f32()
-                    / self.duration.as_secs_f32())
-                .clamp(0.0, 1.0);
-                let eased = match self.curve {
-                    Curve::Linear => t,
-                    Curve::FastOutSlowIn => fast_out_slow_in(t),
-                };
-                self.from + (self.to - self.from) * eased
-            }
-            _ => self.to,
-        }
-    }
-
-    fn is_active(&self, now: Instant) -> bool {
-        self.started.is_some_and(|started| {
-            !self.duration.is_zero() && now.saturating_duration_since(started) < self.duration
-        })
-    }
-
-    fn settle_if_done(&mut self, now: Instant, reduce_motion: bool) {
-        if reduce_motion
-            || self.started.is_some_and(|started| {
-                self.duration.is_zero() || now.saturating_duration_since(started) >= self.duration
-            })
-        {
-            self.from = self.to;
-            self.started = None;
-            self.duration = Duration::ZERO;
-        }
-    }
-
+impl Channel {
     fn animate_to(
         &mut self,
         target: f32,
         full_duration: Duration,
-        curve: Curve,
+        curve: Easing,
         at: Instant,
         reduce_motion: bool,
     ) {
-        let cur = self.value_at(at);
-        if (self.to - target).abs() < 1e-4
-            && (self.started.is_some() || (cur - target).abs() < 1e-4)
-        {
-            if reduce_motion {
-                self.from = target;
-                self.to = target;
-                self.started = None;
-                self.duration = Duration::ZERO;
+        let distance = (target - self.value(at)).abs();
+        if reduce_motion {
+            *self = Channel::at_rest(target);
+        } else if (self.target() - target).abs() >= 1e-4 {
+            if distance < 1e-4 || full_duration.is_zero() {
+                *self = Channel::at_rest(target);
+            } else {
+                self.go(
+                    target,
+                    Duration::from_secs_f32(full_duration.as_secs_f32() * distance.min(1.0)),
+                    curve,
+                    at,
+                );
             }
-            return;
-        }
-        let dist = (target - cur).abs();
-        if reduce_motion || full_duration.is_zero() || dist < 1e-4 {
-            self.from = target;
-            self.to = target;
-            self.started = None;
-            self.duration = Duration::ZERO;
-            self.curve = curve;
-        } else {
-            self.from = cur;
-            self.to = target;
-            self.started = Some(at);
-            self.duration = Duration::from_secs_f32(full_duration.as_secs_f32() * dist.min(1.0));
-            self.curve = curve;
         }
     }
 }
@@ -258,9 +183,9 @@ pub struct ScrollBarSnapshot {
 /// Pure, clock-driven state machine for the WinUI 3 overlay scrollbar.
 #[derive(Clone, Debug)]
 pub struct ScrollBarState {
-    visibility: AnimScalar,
-    expand: AnimScalar,
-    chrome_opacity: AnimScalar,
+    visibility: Channel,
+    expand: Channel,
+    chrome_opacity: Channel,
     hovered: bool,
     interacting: bool,
     expand_at: Option<Instant>,
@@ -278,9 +203,9 @@ impl ScrollBarState {
     /// Creates an idle, hidden scrollbar state that requests zero frames.
     pub fn new() -> Self {
         Self {
-            visibility: AnimScalar::settled(0.0),
-            expand: AnimScalar::settled(0.0),
-            chrome_opacity: AnimScalar::settled(0.0),
+            visibility: Channel::at_rest(0.0),
+            expand: Channel::at_rest(0.0),
+            chrome_opacity: Channel::at_rest(0.0),
             hovered: false,
             interacting: false,
             expand_at: None,
@@ -306,19 +231,14 @@ impl ScrollBarState {
 
     fn fade(&mut self, to: f32, now: Instant, reduce_motion: bool) {
         self.visibility
-            .animate_to(to, FADE_DURATION, Curve::Linear, now, reduce_motion);
+            .animate_to(to, FADE_DURATION, Easing::Linear, now, reduce_motion);
     }
 
     fn expand_to(&mut self, to: f32, now: Instant, reduce_motion: bool) {
-        self.expand.animate_to(
-            to,
-            EXPAND_DURATION,
-            Curve::FastOutSlowIn,
-            now,
-            reduce_motion,
-        );
+        self.expand
+            .animate_to(to, EXPAND_DURATION, decelerate(), now, reduce_motion);
         self.chrome_opacity
-            .animate_to(to, FADE_DURATION, Curve::Linear, now, reduce_motion);
+            .animate_to(to, FADE_DURATION, Easing::Linear, now, reduce_motion);
     }
 
     /// Records scroll activity (wheel, touchpad, programmatic scroll while on the same page).
@@ -341,7 +261,7 @@ impl ScrollBarState {
             self.fade(1.0, now, reduce_motion);
             self.hide_at = None;
             self.contract_at = None;
-            if self.expand.value_at(now) > 0.001 {
+            if self.expand.value(now) > 0.001 {
                 self.expand_at = None;
                 self.expand_to(1.0, now, reduce_motion);
             } else {
@@ -351,7 +271,7 @@ impl ScrollBarState {
             self.expand_at = None;
             if !self.interacting {
                 self.hide_at = Some(now + HIDE_DELAY);
-                if self.expand.value_at(now) > 0.001 || self.expand.to > 0.5 {
+                if self.expand.value(now) > 0.001 || self.expand.target() > 0.5 {
                     self.contract_at = Some(now + CONTRACT_DELAY);
                 }
             }
@@ -376,7 +296,7 @@ impl ScrollBarState {
         self.hovered = still_hovered;
         if !still_hovered {
             self.expand_at = None;
-            if self.expand.value_at(now) > 0.001 || self.expand.to > 0.5 {
+            if self.expand.value(now) > 0.001 || self.expand.target() > 0.5 {
                 self.contract_at = Some(now + CONTRACT_DELAY);
             }
             self.hide_at = Some(now + HIDE_DELAY);
@@ -420,21 +340,27 @@ impl ScrollBarState {
                 }
             }
         }
-        self.visibility.settle_if_done(now, reduce_motion);
-        self.expand.settle_if_done(now, reduce_motion);
-        self.chrome_opacity.settle_if_done(now, reduce_motion);
+        for channel in [
+            &mut self.visibility,
+            &mut self.expand,
+            &mut self.chrome_opacity,
+        ] {
+            if reduce_motion || !channel.running(now) {
+                channel.settle();
+            }
+        }
     }
 
     /// Evaluates the current frame's visual values, whether animation frames are needed, and
     /// the next timer deadline (if any).
     pub fn sample(&mut self, now: Instant, reduce_motion: bool) -> ScrollBarSnapshot {
         self.advance(now, reduce_motion);
-        let visibility = self.visibility.value_at(now);
-        let expand = self.expand.value_at(now);
-        let chrome_opacity = self.chrome_opacity.value_at(now);
-        let is_animating = self.visibility.is_active(now)
-            || self.expand.is_active(now)
-            || self.chrome_opacity.is_active(now);
+        let visibility = self.visibility.value(now);
+        let expand = self.expand.value(now);
+        let chrome_opacity = self.chrome_opacity.value(now);
+        let is_animating = self.visibility.running(now)
+            || self.expand.running(now)
+            || self.chrome_opacity.running(now);
         let next_deadline = [self.expand_at, self.contract_at, self.hide_at]
             .into_iter()
             .flatten()
@@ -451,10 +377,7 @@ impl ScrollBarState {
     /// Returns a read-only snapshot when all animation ramps are settled (zero active
     /// interpolation), letting [`ScrollBar::render`] avoid mutating its entity on idle frames.
     fn settled_snapshot(&self) -> Option<ScrollBarSnapshot> {
-        if self.visibility.started.is_some()
-            || self.expand.started.is_some()
-            || self.chrome_opacity.started.is_some()
-        {
+        if !self.visibility.resting() || !self.expand.resting() || !self.chrome_opacity.resting() {
             return None;
         }
         let next_deadline = [self.expand_at, self.contract_at, self.hide_at]
@@ -462,9 +385,9 @@ impl ScrollBarState {
             .flatten()
             .min();
         Some(ScrollBarSnapshot {
-            visibility: self.visibility.to,
-            expand: self.expand.to,
-            chrome_opacity: self.chrome_opacity.to,
+            visibility: self.visibility.target(),
+            expand: self.expand.target(),
+            chrome_opacity: self.chrome_opacity.target(),
             is_animating: false,
             next_deadline,
         })

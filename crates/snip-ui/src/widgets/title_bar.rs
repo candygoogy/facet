@@ -25,14 +25,17 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, ClickEvent, ElementId, Hsla, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, RenderOnce, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, WindowControlArea, div, px,
+    ParentElement as _, RenderOnce, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Window, WindowControlArea, div, px,
 };
 
 use crate::theme::{Palette, RADIUS_CONTROL, TypeRamp as _, palette};
 use crate::widgets::controls::{focus_ring, keyed_focus, shows_focus};
 use crate::widgets::icon::{AppIcon, glyph};
-use crate::widgets::motion::{clear_pressed, faded, hover_state, set_hover, track_pressed};
+use crate::widgets::motion::{
+    clear_pressed, faded, hover_state, set_hover, set_hover_field, track_pressed,
+    track_pressed_field,
+};
 use crate::widgets::tooltip::{tip, tip_delay_in};
 
 /// Compact integrated title bar height, in DIPs (WinUI 3 `TitleBarCompactHeight`, flush with
@@ -442,10 +445,6 @@ fn render_caption_button(
     } else {
         active_alpha
     };
-    let s_hover = slot.clone();
-    let s_down = slot.clone();
-    let s_up = slot.clone();
-    let s_out = slot;
     div()
         .id(id)
         .flex()
@@ -459,30 +458,12 @@ fn render_caption_button(
         .role(Role::Button)
         .aria_label(SharedString::new_static(name))
         .debug_selector(move || selector.to_owned())
-        .on_hover(move |over, window, cx| {
-            if s_hover.read(cx).hovered != *over {
-                s_hover.update(cx, |s, _| s.hovered = *over);
-                window.refresh();
-            }
-        })
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            if !s_down.read(cx).pressed {
-                s_down.update(cx, |s, _| s.pressed = true);
-                window.refresh();
-            }
-        })
-        .on_mouse_up(MouseButton::Left, move |_, window, cx| {
-            if s_up.read(cx).pressed {
-                s_up.update(cx, |s, _| s.pressed = false);
-                window.refresh();
-            }
-        })
-        .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
-            if s_out.read(cx).pressed {
-                s_out.update(cx, |s, _| s.pressed = false);
-                window.refresh();
-            }
-        })
+        .on_hover(set_hover_field(
+            slot.clone(),
+            |s| s.hovered,
+            |s, b| s.hovered = b,
+        ))
+        .map(|this| track_pressed_field(this, &slot, |s| s.pressed, |s, b| s.pressed = b, true))
         .child(glyph(code, 10.0).text_color(fg).opacity(glyph_opacity))
         .into_any_element()
 }

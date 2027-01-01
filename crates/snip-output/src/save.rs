@@ -641,49 +641,62 @@ pub fn save_as_dialog_in(
     suggested: &str,
     folder: Option<&Path>,
 ) -> Option<(PathBuf, ImageFormat)> {
+    let (path, index) = save_dialog(
+        owner,
+        suggested,
+        folder,
+        [("PNG file", "*.png"), ("JPEG file", "*.jpg;*.jpeg")],
+        "png",
+        None,
+    )?;
+    let by_type = if index == 2 {
+        ImageFormat::Jpg
+    } else {
+        ImageFormat::Png
+    };
+    let format = format_of(&path).unwrap_or(by_type);
+    Some((path, format))
+}
+
+fn save_dialog<const N: usize>(
+    owner: isize,
+    suggested: &str,
+    folder: Option<&Path>,
+    filters: [(&str, &str); N],
+    extension: &str,
+    trim_title: Option<&str>,
+) -> Option<(PathBuf, u32)> {
+    let report = |stage, error: &windows::core::Error| {
+        if N > 1 {
+            dialog_error(stage, error);
+        }
+    };
     let _com = Com::init(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
-        .inspect_err(|e| dialog_error("init", e))
+        .inspect_err(|e| report("init", e))
         .ok()?;
     let folder_name = folder.map(wide_path);
-    let png_name = wide("PNG file");
-    let png_spec = wide("*.png");
-    let jpg_name = wide("JPEG file");
-    let jpg_spec = wide("*.jpg;*.jpeg");
-    let png_ext = wide("png");
+    let filters = filters.map(|(name, spec)| (wide(name), wide(spec)));
+    let types = filters.each_ref().map(|(name, spec)| COMDLG_FILTERSPEC {
+        pszName: PCWSTR(name.as_ptr()),
+        pszSpec: PCWSTR(spec.as_ptr()),
+    });
+    let extension = wide(extension);
     let file_name = wide(suggested);
-    let types = [
-        COMDLG_FILTERSPEC {
-            pszName: PCWSTR(png_name.as_ptr()),
-            pszSpec: PCWSTR(png_spec.as_ptr()),
-        },
-        COMDLG_FILTERSPEC {
-            pszName: PCWSTR(jpg_name.as_ptr()),
-            pszSpec: PCWSTR(jpg_spec.as_ptr()),
-        },
-    ];
+    let trim_title = trim_title.map(wide);
     let parent = (owner != 0).then_some(HWND(owner as *mut core::ffi::c_void));
     // SAFETY: COM is initialised on this thread (`_com`). Every string is NUL-terminated and
     // outlives the dialog; `owner` is a window handle given by the caller, and a stale one
     // only makes `Show` fail.
     unsafe {
         let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)
-            .inspect_err(|e| dialog_error("create", e))
+            .inspect_err(|e| report("create", e))
             .ok()?;
         dialog
             .SetFileTypes(&types)
-            .inspect_err(|e| dialog_error("configure", e))
-            .ok()?;
-        dialog
-            .SetFileTypeIndex(1)
-            .inspect_err(|e| dialog_error("configure", e))
-            .ok()?;
-        dialog
-            .SetDefaultExtension(PCWSTR(png_ext.as_ptr()))
-            .inspect_err(|e| dialog_error("configure", e))
-            .ok()?;
-        dialog
-            .SetFileName(PCWSTR(file_name.as_ptr()))
-            .inspect_err(|e| dialog_error("configure", e))
+            .and_then(|()| dialog.SetFileTypeIndex(1))
+            .and_then(|()| dialog.SetDefaultExtension(PCWSTR(extension.as_ptr())))
+            .and_then(|()| dialog.SetFileName(PCWSTR(file_name.as_ptr())))
+            .inspect_err(|e| report("configure", e))
             .ok()?;
         // A folder that is gone or cannot be parsed only loses the suggestion.
         if let Some(name) = &folder_name
@@ -694,14 +707,24 @@ pub fn save_as_dialog_in(
         }
         let options = dialog
             .GetOptions()
-            .inspect_err(|e| dialog_error("configure", e))
+            .inspect_err(|e| report("configure", e))
             .ok()?;
+        let options = options | FOS_FORCEFILESYSTEM;
+        let options = if let Some(title) = &trim_title {
+            dialog.SetTitle(PCWSTR(title.as_ptr())).ok()?;
+            options & !FOS_OVERWRITEPROMPT
+        } else {
+            options | FOS_OVERWRITEPROMPT
+        };
         dialog
-            .SetOptions(options | FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM)
-            .inspect_err(|e| dialog_error("configure", e))
+            .SetOptions(options)
+            .inspect_err(|e| report("configure", e))
             .ok()?;
         // Cancelling gives an error too.
         if let Err(e) = dialog.Show(parent) {
+            if N == 1 {
+                return None;
+            }
             if cancelled(e.code()) {
                 tracing::info!("save dialog cancelled");
             } else {
@@ -711,24 +734,28 @@ pub fn save_as_dialog_in(
         }
         let item = dialog
             .GetResult()
-            .inspect_err(|e| dialog_error("result", e))
+            .inspect_err(|e| report("result", e))
             .ok()?;
         let raw = item
             .GetDisplayName(SIGDN_FILESYSPATH)
-            .inspect_err(|e| dialog_error("path", e))
+            .inspect_err(|e| report("path", e))
             .ok()?;
         let path = raw.to_string();
         CoTaskMemFree(Some(raw.0.cast_const().cast()));
         let path = PathBuf::from(
-            path.inspect_err(|_| tracing::warn!(stage = "name", "save dialog failed"))
-                .ok()?,
+            path.inspect_err(|_| {
+                if N > 1 {
+                    tracing::warn!(stage = "name", "save dialog failed");
+                }
+            })
+            .ok()?,
         );
-        let by_type = match dialog.GetFileTypeIndex() {
-            Ok(2) => ImageFormat::Jpg,
-            _ => ImageFormat::Png,
+        let index = if N > 1 {
+            dialog.GetFileTypeIndex().unwrap_or(1)
+        } else {
+            1
         };
-        let format = format_of(&path).unwrap_or(by_type);
-        Some((path, format))
+        Some((path, index))
     }
 }
 
@@ -740,13 +767,13 @@ fn dialog_error(stage: &'static str, error: &windows::core::Error) {
     tracing::warn!(stage, code = error.code().0, "save dialog failed");
 }
 
-const MP4: (&str, &str, &str) = ("MP4 video", "*.mp4", "mp4");
+const MP4: (&str, &str) = ("MP4 video", "*.mp4");
 
 /// The Save as dialog for a video: one file type, "MP4 video" (`*.mp4`), opened in `folder`.
 /// Returns the chosen path, or `None` if the user cancelled or the dialog could not open.
 /// Call it on a UI thread, as [`save_as_dialog_in`].
 pub fn save_video_dialog(owner: isize, suggested: &str, folder: &Path) -> Option<PathBuf> {
-    save_one_type(owner, suggested, folder, MP4, None)
+    save_dialog(owner, suggested, Some(folder), [MP4], "mp4", None).map(|(path, _)| path)
 }
 
 /// A trim is a new copy. The caller asks again if the chosen name is taken.
@@ -756,67 +783,21 @@ pub fn save_trim_dialog(
     folder: &Path,
     title: &str,
 ) -> Option<PathBuf> {
-    save_one_type(owner, suggested, folder, MP4, Some(title))
+    save_dialog(owner, suggested, Some(folder), [MP4], "mp4", Some(title)).map(|(path, _)| path)
 }
 
 /// The Save as dialog for a GIF: one file type, "GIF" (`*.gif`), opened in `folder`.
 /// Returns the chosen path, or `None` if the user cancelled or the dialog could not open.
 pub fn save_gif_dialog(owner: isize, suggested: &str, folder: &Path) -> Option<PathBuf> {
-    save_one_type(owner, suggested, folder, ("GIF", "*.gif", "gif"), None)
-}
-
-fn save_one_type(
-    owner: isize,
-    suggested: &str,
-    folder: &Path,
-    (type_name, spec, extension): (&str, &str, &str),
-    trim_title: Option<&str>,
-) -> Option<PathBuf> {
-    let _com = Com::init(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
-    let folder_name = wide_path(folder);
-    let type_name = wide(type_name);
-    let spec = wide(spec);
-    let extension = wide(extension);
-    let file_name = wide(suggested);
-    let types = [COMDLG_FILTERSPEC {
-        pszName: PCWSTR(type_name.as_ptr()),
-        pszSpec: PCWSTR(spec.as_ptr()),
-    }];
-    let parent = (owner != 0).then_some(HWND(owner as *mut core::ffi::c_void));
-    // SAFETY: as in `save_as_dialog_in`: COM is initialised on this thread (`_com`), every
-    // string is NUL-terminated and outlives the dialog, and a stale `owner` only makes `Show`
-    // fail.
-    unsafe {
-        let dialog: IFileSaveDialog =
-            CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        dialog.SetFileTypes(&types).ok()?;
-        dialog.SetFileTypeIndex(1).ok()?;
-        dialog
-            .SetDefaultExtension(PCWSTR(extension.as_ptr()))
-            .ok()?;
-        dialog.SetFileName(PCWSTR(file_name.as_ptr())).ok()?;
-        // A folder that is gone or cannot be parsed only loses the suggestion.
-        if let Ok(item) =
-            SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(folder_name.as_ptr()), None)
-        {
-            let _ = dialog.SetFolder(&item);
-        }
-        let options = dialog.GetOptions().ok()? | FOS_FORCEFILESYSTEM;
-        if let Some(title) = trim_title {
-            let title = wide(title);
-            dialog.SetTitle(PCWSTR(title.as_ptr())).ok()?;
-            dialog.SetOptions(options & !FOS_OVERWRITEPROMPT).ok()?;
-        } else {
-            dialog.SetOptions(options | FOS_OVERWRITEPROMPT).ok()?;
-        }
-        // Cancelling gives an error too.
-        dialog.Show(parent).ok()?;
-        let item = dialog.GetResult().ok()?;
-        let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let path = raw.to_string();
-        CoTaskMemFree(Some(raw.0.cast_const().cast()));
-        Some(PathBuf::from(path.ok()?))
-    }
+    save_dialog(
+        owner,
+        suggested,
+        Some(folder),
+        [("GIF", "*.gif")],
+        "gif",
+        None,
+    )
+    .map(|(path, _)| path)
 }
 
 /// The picture format a file's extension names (`.png`, `.jpg`, `.jpeg`, any case).

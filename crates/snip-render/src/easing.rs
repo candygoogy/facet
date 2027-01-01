@@ -3,20 +3,8 @@
 //! and the curves measured on Snipping Tool's
 //! overlay, [`snipping_dim`] and [`snipping_reveal`].
 
-/// The cubic Bézier easing curve from (0, 0) to (1, 1) with control points (`x1`, `y1`) and
-/// (`x2`, `y2`), as CSS's `cubic-bezier()`: the eased value at time `t`. `x1` and `x2` must
-/// lie in 0..=1. `t` is clamped to 0..=1 (NaN counts as 0); 0 and 1 map exactly to 0 and 1.
-pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
-    if t.is_nan() || t <= 0.0 {
-        return 0.0;
-    }
-    if t >= 1.0 {
-        return 1.0;
-    }
-    let x = Cubic::new(f64::from(x1), f64::from(x2));
-    let y = Cubic::new(f64::from(y1), f64::from(y2));
-    y.at(x.solve(f64::from(t))) as f32
-}
+use snip_geometry::design::motion::Cubic;
+pub use snip_geometry::design::motion::cubic_bezier;
 
 /// Fluent's decelerate curve, `cubic-bezier(0, 0, 0, 1)`: fast at first, then settling
 /// gently. For things entering or opening.
@@ -285,71 +273,6 @@ fn bezier_curve(p: [f64; 4], seconds: f64, pieces: usize) -> CubicCurve {
         pieces,
         duration: seconds,
         end: 1.0,
-    }
-}
-
-/// One coordinate of the curve, `3(1-s)²s·p1 + 3(1-s)s²·p2 + s³`, as `((a·s + b)·s + c)·s`.
-struct Cubic {
-    a: f64,
-    b: f64,
-    c: f64,
-}
-
-impl Cubic {
-    fn new(p1: f64, p2: f64) -> Cubic {
-        let c = 3.0 * p1;
-        let b = 3.0 * (p2 - p1) - c;
-        Cubic {
-            a: 1.0 - c - b,
-            b,
-            c,
-        }
-    }
-
-    fn at(&self, s: f64) -> f64 {
-        ((self.a * s + self.b) * s + self.c) * s
-    }
-
-    fn slope(&self, s: f64) -> f64 {
-        (3.0 * self.a * s + 2.0 * self.b) * s + self.c
-    }
-
-    /// The parameter `s` in 0..=1 where this coordinate equals `v` (in 0..=1). The
-    /// coordinate must rise over 0..=1, as `x` does when its control points lie in 0..=1.
-    fn solve(&self, v: f64) -> f64 {
-        const EPSILON: f64 = 1e-9;
-        // Newton's method converges in a few steps where the slope is not flat.
-        let mut s = v;
-        for _ in 0..8 {
-            let error = self.at(s) - v;
-            if error.abs() < EPSILON {
-                return s;
-            }
-            let slope = self.slope(s);
-            if slope.abs() < 1e-6 {
-                break;
-            }
-            s -= error / slope;
-            if !(0.0..=1.0).contains(&s) {
-                break;
-            }
-        }
-        // Where it is flat (both curves here start or end flat), bisection always works.
-        let (mut low, mut high) = (0.0, 1.0);
-        s = v;
-        for _ in 0..64 {
-            let x = self.at(s);
-            if (x - v).abs() < EPSILON {
-                break;
-            }
-            if x < v {
-                low = s;
-            } else {
-                high = s;
-            }
-            s = (low + high) / 2.0;
-        }
-        s
     }
 }
 

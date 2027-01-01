@@ -23,7 +23,6 @@ use windows::Win32::Foundation::{D2DERR_WRONG_RESOURCE_DOMAIN, E_UNEXPECTED};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BORDER_MODE_HARD, D2D1_COLOR_F,
     D2D1_COLORMATRIX_ALPHA_MODE_STRAIGHT, D2D1_COMPOSITE_MODE_SOURCE_OVER,
-    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FILL_MODE_ALTERNATE,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_BLEND_MODE_COLOR, D2D1_BLEND_MODE_LUMINOSITY,
@@ -465,24 +464,7 @@ impl Painter<'_> {
                             .factory
                             .CreateRoundedRectangleGeometry(&shape_rr)?
                             .cast()?;
-                        let outside = res.factory.CreatePathGeometry()?;
-                        let sink = outside.Open()?;
-                        sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
-                        let corners = [
-                            vec2!(shape.left, shape.top),
-                            vec2!(shape.right, shape.top),
-                            vec2!(shape.right, shape.bottom),
-                            vec2!(shape.left, shape.bottom),
-                        ];
-                        sink.BeginFigure(corners[0], D2D1_FIGURE_BEGIN_FILLED);
-                        sink.AddLines(&corners[1..]);
-                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                        if let [first, rest @ ..] = hole {
-                            sink.BeginFigure(vec2!(first.x, first.y), D2D1_FIGURE_BEGIN_FILLED);
-                            super::add_lines_chunked(&sink, rest);
-                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                        }
-                        sink.Close()?;
+                        let outside = super::filled_path(&res.factory, Some(shape), hole)?;
                         let mut params = D2D1_LAYER_PARAMETERS1 {
                             contentBounds: rect(shape),
                             geometricMask: ManuallyDrop::new(Some(mask)),
@@ -778,35 +760,40 @@ fn axis_aligned(polygon: &[PointF]) -> Option<RectF> {
 }
 
 /// The parts of `outer` outside `hole`: up to four bands, above, below, left and right.
-fn around(outer: RectF, hole: RectF) -> impl Iterator<Item = RectF> {
-    let (top, bottom) = (
-        hole.top.clamp(outer.top, outer.bottom),
-        hole.bottom.clamp(outer.top, outer.bottom),
-    );
-    [
-        RectF {
-            bottom: top,
-            ..outer
-        },
-        RectF {
-            top: bottom,
-            ..outer
-        },
-        RectF {
-            top,
-            bottom,
-            right: hole.left.clamp(outer.left, outer.right),
-            ..outer
-        },
-        RectF {
-            top,
-            bottom,
-            left: hole.right.clamp(outer.left, outer.right),
-            ..outer
-        },
-    ]
-    .into_iter()
-    .filter(|r| r.left < r.right && r.top < r.bottom)
+pub(super) fn around(outer: RectF, hole: RectF) -> impl Iterator<Item = RectF> + Clone {
+    let left = hole.left.clamp(outer.left, outer.right);
+    let right = hole.right.clamp(outer.left, outer.right);
+    let top = hole.top.clamp(outer.top, outer.bottom);
+    let bottom = hole.bottom.clamp(outer.top, outer.bottom);
+    let bands = if left >= right || top >= bottom {
+        [outer, RectF::default(), RectF::default(), RectF::default()]
+    } else {
+        [
+            RectF {
+                bottom: top,
+                ..outer
+            },
+            RectF {
+                top: bottom,
+                ..outer
+            },
+            RectF {
+                top,
+                bottom,
+                right: left,
+                ..outer
+            },
+            RectF {
+                top,
+                bottom,
+                left: right,
+                ..outer
+            },
+        ]
+    };
+    bands
+        .into_iter()
+        .filter(|r| r.left < r.right && r.top < r.bottom)
 }
 
 /// Whether the bounds of `polygon` overlap `r`.
@@ -1659,6 +1646,17 @@ mod tests {
             bottom: 56,
         };
         let shape = RectF::from(area);
+        for hole in [
+            shape.grow(-12.0),
+            shape.grow(-18.0),
+            RectF {
+                left: shape.right,
+                right: shape.left,
+                ..shape
+            },
+        ] {
+            assert!(around(shape, hole).eq([shape]));
+        }
         // The panel over `hole` at full dim, on a new target with a new backdrop: its
         // pixels, and whether the plain and the dimmed backdrops were made.
         let paint = |hole: &[PointF]| {

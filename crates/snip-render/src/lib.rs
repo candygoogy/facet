@@ -81,7 +81,7 @@ pub use controls::{
     paint_flyout_with, paint_magnifier, paint_picture_edge_faded, paint_picture_shadow,
     paint_text_layer_faded, paint_tooltip, paint_tooltip_tabular, paint_tooltip_with,
     pin_rect_at_zone, place_qr_row, place_toolbar, position_text, prepare_hint, qr_chip,
-    quick_leave, record_morph_share, text_menu, tooltip_above, tooltip_for,
+    quick_leave, record_morph_share, refresh_cells, text_menu, tooltip_above, tooltip_for,
 };
 pub use controls::{
     BORDER_DIP, BORDER_FADE_MS, BORDER_REACH_PX, COUNTDOWN_DISC_DIP, COUNTDOWN_SECONDS,

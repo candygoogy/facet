@@ -568,33 +568,19 @@ impl Home {
         let me = cx.entity().downgrade();
         let ctrl_n = cx.intercept_keystrokes(move |e: &KeystrokeEvent, window, cx| {
             if window.window_handle() == this && e.keystroke.modifiers == Modifiers::control() {
-                match e.keystroke.key.as_str() {
-                    "n" => {
-                        let _ = me.update(cx, |home, cx| {
-                            if home.shown {
-                                cx.stop_propagation();
-                                home.capture(window, cx);
-                            }
-                        });
+                let action: fn(&mut Home, &mut Window, &mut Context<Home>) =
+                    match e.keystroke.key.as_str() {
+                        "n" => Home::capture,
+                        "o" => Home::pick_picture,
+                        "v" => Home::paste_picture,
+                        _ => return,
+                    };
+                let _ = me.update(cx, |home, cx| {
+                    if home.shown {
+                        cx.stop_propagation();
+                        action(home, window, cx);
                     }
-                    "o" => {
-                        let _ = me.update(cx, |home, cx| {
-                            if home.shown {
-                                cx.stop_propagation();
-                                home.pick_picture(window, cx);
-                            }
-                        });
-                    }
-                    "v" => {
-                        let _ = me.update(cx, |home, cx| {
-                            if home.shown {
-                                cx.stop_propagation();
-                                home.paste_picture(window, cx);
-                            }
-                        });
-                    }
-                    _ => {}
-                }
+                });
             }
         });
         let updates = updates::shared(cx);
@@ -2066,32 +2052,21 @@ impl Home {
         let content = match (current, self.bar_leaving.clone()) {
             // One bar replaces another in place: the old fades out over the new as the new
             // fades in (83 ms, decelerate).
-            (Some(now), Some(before)) => {
-                let ease = crate::widgets::motion::decelerate_at;
-                let turn = self.bar_turns as usize;
-                div()
-                    .relative()
-                    .child(self.bar_view(now, true, cx).with_animation(
-                        ("info-bar-in", turn),
-                        Animation::new(crate::widgets::motion::HOVER_FADE).with_easing(ease),
-                        |this, t| this.opacity(t),
-                    ))
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .right_0()
-                            .child(self.bar_view(before, false, cx))
-                            .with_animation(
-                                ("info-bar-out", turn),
-                                Animation::new(crate::widgets::motion::HOVER_FADE)
-                                    .with_easing(ease),
-                                |this, t| this.opacity(1.0 - t),
-                            ),
-                    )
-                    .into_any_element()
-            }
+            (Some(now), Some(before)) => cross_fade(
+                div().relative(),
+                ("info-bar-in", "info-bar-out"),
+                self.bar_turns as usize,
+                self.bar_view(now, true, cx),
+                Some(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .child(self.bar_view(before, false, cx)),
+                ),
+            )
+            .into_any_element(),
             (Some(now), None) => self.bar_view(now, true, cx).into_any_element(),
             // No bar is due: the last one slides away, taking no input.
             (None, _) if faded_in > 0.0 => self
@@ -2393,6 +2368,21 @@ fn headline_text(words: &StageWords) -> SharedString {
     }
 }
 
+fn cross_fade<E: gpui::ParentElement>(
+    base: E,
+    (show, hide): (&'static str, &'static str),
+    turn: usize,
+    current: gpui::Div,
+    previous: Option<gpui::Div>,
+) -> E {
+    let fade = || Animation::new(HOVER_FADE).with_easing(crate::widgets::motion::decelerate_at);
+    let base = base.child(current.with_animation((show, turn), fade(), |this, t| this.opacity(t)));
+    if let Some(previous) = previous {
+        base.child(previous.with_animation((hide, turn), fade(), |this, t| this.opacity(1.0 - t)))
+    } else {
+        base
+    }
+}
 fn stage_headline(step: &StageWordsStep, p: &crate::theme::Palette) -> AnyElement {
     let text = headline_text(&step.current);
     let live = (step.current != StageWords::Rest).then_some(gpui::accesskit::Live::Polite);
@@ -2414,14 +2404,12 @@ fn stage_headline(step: &StageWordsStep, p: &crate::theme::Palette) -> AnyElemen
     if step.turns == 0 {
         return base.child(text).a11y_live_if(live).into_any_element();
     }
-    let ease = crate::widgets::motion::decelerate_at;
-    base.child(div().whitespace_nowrap().child(text).with_animation(
-        ("home-head-in", step.turns),
-        Animation::new(HOVER_FADE).with_easing(ease),
-        |this, t| this.opacity(t),
-    ))
-    .when_some(step.before.as_ref(), |this, prev| {
-        this.child(
+    cross_fade(
+        base,
+        ("home-head-in", "home-head-out"),
+        step.turns,
+        div().whitespace_nowrap().child(text),
+        step.before.as_ref().map(|prev| {
             div()
                 .absolute()
                 .inset_0()
@@ -2430,13 +2418,8 @@ fn stage_headline(step: &StageWordsStep, p: &crate::theme::Palette) -> AnyElemen
                 .justify_center()
                 .whitespace_nowrap()
                 .child(headline_text(prev))
-                .with_animation(
-                    ("home-head-out", step.turns),
-                    Animation::new(HOVER_FADE).with_easing(ease),
-                    |this, t| this.opacity(1.0 - t),
-                ),
-        )
-    })
+        }),
+    )
     .a11y_live_if(live)
     .into_any_element()
 }
@@ -2477,14 +2460,12 @@ fn stage_line(
     if step.turns == 0 {
         return base.child(line_for(&step.current)).into_any_element();
     }
-    let ease = crate::widgets::motion::decelerate_at;
-    base.child(line_for(&step.current).with_animation(
-        ("home-line-in", step.turns),
-        Animation::new(HOVER_FADE).with_easing(ease),
-        |this, t| this.opacity(t),
-    ))
-    .when_some(step.before.as_ref(), |this, prev| {
-        this.child(
+    cross_fade(
+        base,
+        ("home-line-in", "home-line-out"),
+        step.turns,
+        line_for(&step.current),
+        step.before.as_ref().map(|prev| {
             div()
                 .absolute()
                 .inset_0()
@@ -2492,13 +2473,8 @@ fn stage_line(
                 .items_center()
                 .justify_center()
                 .child(line_for(prev))
-                .with_animation(
-                    ("home-line-out", step.turns),
-                    Animation::new(HOVER_FADE).with_easing(ease),
-                    |this, t| this.opacity(1.0 - t),
-                ),
-        )
-    })
+        }),
+    )
     .into_any_element()
 }
 
@@ -2534,28 +2510,21 @@ fn countdown_line(secs: u8, step: CountdownStep) -> AnyElement {
     if step.turns == 0 || step.secs != secs {
         return div().child(line(secs)).into_any_element();
     }
-    let ease = crate::widgets::motion::decelerate_at;
-    div()
-        .relative()
-        .child(div().child(line(secs)).with_animation(
-            ("home-countdown-in", step.turns),
-            Animation::new(crate::widgets::motion::HOVER_FADE).with_easing(ease),
-            |this, t| this.opacity(t),
-        ))
-        .child(
+    cross_fade(
+        div().relative(),
+        ("home-countdown-in", "home-countdown-out"),
+        step.turns,
+        div().child(line(secs)),
+        Some(
             div()
                 .absolute()
                 .top_0()
                 .left_0()
                 .whitespace_nowrap()
-                .child(line(step.before))
-                .with_animation(
-                    ("home-countdown-out", step.turns),
-                    Animation::new(crate::widgets::motion::HOVER_FADE).with_easing(ease),
-                    |this, t| this.opacity(1.0 - t),
-                ),
-        )
-        .into_any_element()
+                .child(line(step.before)),
+        ),
+    )
+    .into_any_element()
 }
 
 /// What New's options offer: the actions that are on, their keys, and whether the keys are

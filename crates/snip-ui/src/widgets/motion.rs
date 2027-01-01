@@ -55,58 +55,9 @@ impl Easing {
         let t = progress.clamp(0.0, 1.0);
         match self {
             Self::Linear => t,
-            Self::CubicBezier { x1, y1, x2, y2 } => cubic_bezier_at(x1, y1, x2, y2, t),
+            Self::CubicBezier { x1, y1, x2, y2 } => table::cubic_bezier(x1, y1, x2, y2, t),
         }
     }
-}
-
-/// Evaluates `cubic-bezier(x1, y1, x2, y2)` at elapsed fraction `t` (`0..=1`), solving
-/// `x(s) = t` via Newton-Raphson with bisection fallback.
-fn cubic_bezier_at(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
-    if t <= 0.0 {
-        return 0.0;
-    }
-    if t >= 1.0 {
-        return 1.0;
-    }
-    let (cx, cy) = (3.0 * x1, 3.0 * y1);
-    let (bx, by) = (3.0 * (x2 - x1) - cx, 3.0 * (y2 - y1) - cy);
-    let (ax, ay) = (1.0 - cx - bx, 1.0 - cy - by);
-    let sample_x = |s: f32| ((ax * s + bx) * s + cx) * s;
-    let sample_y = |s: f32| ((ay * s + by) * s + cy) * s;
-    let slope_x = |s: f32| (3.0 * ax * s + 2.0 * bx) * s + cx;
-
-    let mut s = t;
-    let mut solved = false;
-    for _ in 0..8 {
-        let error = sample_x(s) - t;
-        if error.abs() < 1e-6 {
-            solved = true;
-            break;
-        }
-        let slope = slope_x(s);
-        if slope.abs() < 1e-6 {
-            break;
-        }
-        s = (s - error / slope).clamp(0.0, 1.0);
-    }
-    if !solved {
-        let (mut low, mut high) = (0.0_f32, 1.0_f32);
-        s = t;
-        for _ in 0..32 {
-            let x = sample_x(s);
-            if (x - t).abs() < 1e-6 {
-                break;
-            }
-            if x < t {
-                low = s;
-            } else {
-                high = s;
-            }
-            s = (low + high) * 0.5;
-        }
-    }
-    sample_y(s)
 }
 
 /// A value that can be smoothly interpolated between two targets by [`transition`].
@@ -331,6 +282,9 @@ impl Channel {
         self.from + (self.target - self.from) * self.easing.sample(t)
     }
 
+    pub(super) fn resting(&self) -> bool {
+        self.since.is_none()
+    }
     /// Where it is going.
     pub(crate) fn target(&self) -> f32 {
         self.target
@@ -511,9 +465,17 @@ pub fn hover_state(id: &ElementId, window: &mut Window, cx: &mut App) -> Entity<
 
 /// An `on_hover` handler that keeps `hover` and redraws when it changes.
 pub fn set_hover(hover: Entity<bool>) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
+    set_hover_field(hover, |v| *v, |v, b| *v = b)
+}
+
+pub(super) fn set_hover_field<T: 'static>(
+    slot: Entity<T>,
+    get: fn(&T) -> bool,
+    set: fn(&mut T, bool),
+) -> impl Fn(&bool, &mut Window, &mut App) + Clone + 'static {
     move |over, window, cx| {
-        if *hover.read(cx) != *over {
-            hover.update(cx, |h, _| *h = *over);
+        if get(slot.read(cx)) != *over {
+            slot.update(cx, |s, _| set(s, *over));
             window.refresh();
         }
     }
@@ -522,26 +484,31 @@ pub fn set_hover(hover: Entity<bool>) -> impl Fn(&bool, &mut Window, &mut App) +
 /// Tracks left-button press state on an interactive element (`on_mouse_down` sets `true`,
 /// `on_mouse_up` and `on_mouse_up_out` clear it, each refreshing the window on change).
 pub fn track_pressed<E: InteractiveElement>(el: E, pressed: &Entity<bool>) -> E {
-    let down = pressed.clone();
-    let up = pressed.clone();
-    let out = pressed.clone();
-    el.on_mouse_down(MouseButton::Left, move |_, window, cx| {
-        if !*down.read(cx) {
-            down.update(cx, |v, _| *v = true);
-            window.refresh();
-        }
-    })
-    .on_mouse_up(MouseButton::Left, move |_, window, cx| {
-        if *up.read(cx) {
-            up.update(cx, |v, _| *v = false);
-            window.refresh();
-        }
+    track_pressed_field(el, pressed, |v| *v, |v, b| *v = b, true)
+}
+
+pub(super) fn track_pressed_field<E: InteractiveElement, T: 'static>(
+    el: E,
+    slot: &Entity<T>,
+    get: fn(&T) -> bool,
+    set: fn(&mut T, bool),
+    track_down: bool,
+) -> E {
+    let up = set_hover_field(slot.clone(), get, set);
+    let out = up.clone();
+    let el = if track_down {
+        let down = up.clone();
+        el.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            down(&true, window, cx)
+        })
+    } else {
+        el
+    };
+    el.on_mouse_up(MouseButton::Left, move |_, window, cx| {
+        up(&false, window, cx)
     })
     .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
-        if *out.read(cx) {
-            out.update(cx, |v, _| *v = false);
-            window.refresh();
-        }
+        out(&false, window, cx)
     })
 }
 

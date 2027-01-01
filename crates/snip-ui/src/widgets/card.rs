@@ -643,16 +643,10 @@ impl RenderOnce for CardGroup {
             };
             let element = match &height {
                 // Moving: at its full height inside its run's clip, its text fading.
-                Some(h) if moving[i] => div()
-                    .flex_none()
-                    .w_full()
-                    .opacity(fold_opacity(v))
-                    .on_children_prepainted(measure_height(h.clone()))
-                    .child(card)
-                    .into_any_element(),
                 Some(h) => div()
                     .flex_none()
                     .w_full()
+                    .when(moving[i], |this| this.opacity(fold_opacity(v)))
                     .on_children_prepainted(measure_height(h.clone()))
                     .child(card)
                     .into_any_element(),

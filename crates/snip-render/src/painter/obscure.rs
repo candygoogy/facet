@@ -60,10 +60,9 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
     D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_INTERPOLATION_MODE,
     D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PROPERTY_PRECISION, D2D1_PROPERTY_TYPE,
-    D2D1_PROPERTY_TYPE_BOOL, D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT,
-    D2D1_PROPERTY_TYPE_MATRIX_3X2, D2D1_PROPERTY_TYPE_MATRIX_5X4, D2D1_PROPERTY_TYPE_UINT32,
-    D2D1_PROPERTY_TYPE_UNKNOWN, D2D1_PROPERTY_TYPE_VECTOR2, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_PROPERTY_PRECISION, D2D1_PROPERTY_TYPE, D2D1_PROPERTY_TYPE_BOOL, D2D1_PROPERTY_TYPE_ENUM,
+    D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_MATRIX_3X2, D2D1_PROPERTY_TYPE_MATRIX_5X4,
+    D2D1_PROPERTY_TYPE_UINT32, D2D1_PROPERTY_TYPE_UNKNOWN, D2D1_PROPERTY_TYPE_VECTOR2,
     D2D1_SPRITE_OPTIONS_CLAMP_TO_SOURCE_RECTANGLE, ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1Brush,
     ID2D1DeviceContext, ID2D1DeviceContext3, ID2D1Effect, ID2D1Image, ID2D1LinearGradientBrush,
     ID2D1RadialGradientBrush, ID2D1RectangleGeometry, ID2D1RenderTarget,
@@ -1459,24 +1458,8 @@ impl Painter<'_> {
                 )?;
                 let bitmap = res.ctx.CreateBitmapBrush(None, Some(&brush_props), None)?;
                 let bitmap_brush: ID2D1Brush = bitmap.clone().into();
-                let linear = rt.CreateLinearGradientBrush(
-                    &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: vec2!(0.0, 0.0),
-                        endPoint: vec2!(1.0, 0.0),
-                    },
-                    None,
-                    &collection,
-                )?;
-                let radial = rt.CreateRadialGradientBrush(
-                    &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                        center: vec2!(0.0, 0.0),
-                        gradientOriginOffset: vec2!(0.0, 0.0),
-                        radiusX: 1.0,
-                        radiusY: 1.0,
-                    },
-                    None,
-                    &collection,
-                )?;
+                let super::GlowBrushes { linear, radial } =
+                    super::gradient_brushes(rt, &collection)?;
                 FeatherRes {
                     bitmap,
                     bitmap_brush,

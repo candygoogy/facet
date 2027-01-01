@@ -12,8 +12,8 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_ALTERNATE, D2D1_GRADIENT_STOP,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_NONE,
-    D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_FLAT, D2D1_DASH_STYLE_CUSTOM,
+    D2D1_ANTIALIAS_MODE, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_BITMAP_OPTIONS_NONE, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_FLAT, D2D1_DASH_STYLE_CUSTOM,
     D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_WRAP,
     D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
     D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
@@ -21,8 +21,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
     D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1, D2D1_STROKE_TRANSFORM_TYPE_NORMAL,
     ID2D1BitmapBrush1, ID2D1Brush, ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry,
-    ID2D1GeometrySink, ID2D1Layer, ID2D1LinearGradientBrush, ID2D1PathGeometry,
-    ID2D1RadialGradientBrush, ID2D1RenderTarget, ID2D1StrokeStyle,
+    ID2D1GeometrySink, ID2D1GradientStopCollection, ID2D1Layer, ID2D1LinearGradientBrush,
+    ID2D1PathGeometry, ID2D1RadialGradientBrush, ID2D1RenderTarget, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL,
@@ -793,6 +793,33 @@ pub(crate) struct GlowBrushes {
     pub(crate) radial: ID2D1RadialGradientBrush,
 }
 
+fn gradient_brushes(
+    rt: &ID2D1RenderTarget,
+    collection: &ID2D1GradientStopCollection,
+) -> windows::core::Result<GlowBrushes> {
+    // SAFETY: Both brushes use live stops from this render target.
+    unsafe {
+        let linear = rt.CreateLinearGradientBrush(
+            &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: vec2!(0.0, 0.0),
+                endPoint: vec2!(1.0, 0.0),
+            },
+            None,
+            collection,
+        )?;
+        let radial = rt.CreateRadialGradientBrush(
+            &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                center: vec2!(0.0, 0.0),
+                gradientOriginOffset: vec2!(0.0, 0.0),
+                radiusX: 1.0,
+                radiusY: 1.0,
+            },
+            None,
+            collection,
+        )?;
+        Ok(GlowBrushes { linear, radial })
+    }
+}
 type GlowKey = ([u8; 3], Vec<(u32, u32)>);
 
 const GLOW_BRUSHES: usize = 8;
@@ -956,25 +983,7 @@ impl FormatCache {
                 D2D1_GAMMA_2_2,
                 D2D1_EXTEND_MODE_CLAMP,
             )?;
-            let linear = rt.CreateLinearGradientBrush(
-                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                    startPoint: vec2!(0.0, 0.0),
-                    endPoint: vec2!(1.0, 0.0),
-                },
-                None,
-                &collection,
-            )?;
-            let radial = rt.CreateRadialGradientBrush(
-                &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                    center: vec2!(0.0, 0.0),
-                    gradientOriginOffset: vec2!(0.0, 0.0),
-                    radiusX: 1.0,
-                    radiusY: 1.0,
-                },
-                None,
-                &collection,
-            )?;
-            GlowBrushes { linear, radial }
+            gradient_brushes(rt, &collection)?
         };
         let key: GlowKey = (
             rgb,
@@ -1225,6 +1234,39 @@ fn ellipse(center: PointF, rx: f32, ry: f32) -> D2D1_ELLIPSE {
         point: vec2!(center.x, center.y),
         radiusX: rx,
         radiusY: ry,
+    }
+}
+
+fn filled_path(
+    factory: &ID2D1Factory1,
+    outer: Option<RectF>,
+    points: &[PointF],
+) -> windows::core::Result<ID2D1PathGeometry> {
+    // SAFETY: Each figure is closed before the sink. The point arrays live through AddLines.
+    unsafe {
+        let geometry = factory.CreatePathGeometry()?;
+        let sink = geometry.Open()?;
+        sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+        if let Some(monitor) = outer {
+            let corners = [
+                vec2!(monitor.left, monitor.top),
+                vec2!(monitor.right, monitor.top),
+                vec2!(monitor.right, monitor.bottom),
+                vec2!(monitor.left, monitor.bottom),
+            ];
+            sink.BeginFigure(corners[0], D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLines(&corners[1..]);
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        }
+        if let [first, rest @ ..] = points
+            && rest.len() >= 2
+        {
+            sink.BeginFigure(vec2!(first.x, first.y), D2D1_FIGURE_BEGIN_FILLED);
+            add_lines_chunked(&sink, rest);
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        }
+        sink.Close()?;
+        Ok(geometry.into())
     }
 }
 
@@ -1840,40 +1882,8 @@ impl<'a> Painter<'a> {
     /// 2 ms a frame at 4K, measured 2026-11-22). Both should lie on whole pixels; the hole
     /// may reach past `outer`.
     pub fn fill_around(&mut self, outer: RectF, hole: RectF, bgra: [u8; 4]) {
-        let clamp_x = |x: f32| x.clamp(outer.left, outer.right);
-        let clamp_y = |y: f32| y.clamp(outer.top, outer.bottom);
-        let (left, right) = (clamp_x(hole.left), clamp_x(hole.right));
-        let (top, bottom) = (clamp_y(hole.top), clamp_y(hole.bottom));
-        if left >= right || top >= bottom {
-            self.fill_rect(outer, bgra);
-            return;
-        }
-        let bands = [
-            RectF {
-                bottom: top,
-                ..outer
-            },
-            RectF {
-                top: bottom,
-                ..outer
-            },
-            RectF {
-                left: outer.left,
-                top,
-                right: left,
-                bottom,
-            },
-            RectF {
-                left: right,
-                top,
-                right: outer.right,
-                bottom,
-            },
-        ];
-        for r in bands {
-            if r.left < r.right && r.top < r.bottom {
-                self.fill_rect(r, bgra);
-            }
+        for r in acrylic::around(outer, hole) {
+            self.fill_rect(r, bgra);
         }
     }
 
@@ -1923,40 +1933,8 @@ impl<'a> Painter<'a> {
     /// Fills `monitor` except inside the rectangle `hole` using the Studio Vignette radial
     /// scrim aligned to `monitor` (up to four bands, as [`Painter::fill_around`]).
     pub fn fill_vignette_around(&mut self, monitor: RectF, hole: RectF, center: f32, edge: f32) {
-        let clamp_x = |x: f32| x.clamp(monitor.left, monitor.right);
-        let clamp_y = |y: f32| y.clamp(monitor.top, monitor.bottom);
-        let (left, right) = (clamp_x(hole.left), clamp_x(hole.right));
-        let (top, bottom) = (clamp_y(hole.top), clamp_y(hole.bottom));
-        if left >= right || top >= bottom {
-            self.fill_vignette_rect(monitor, monitor, center, edge);
-            return;
-        }
-        let bands = [
-            RectF {
-                bottom: top,
-                ..monitor
-            },
-            RectF {
-                top: bottom,
-                ..monitor
-            },
-            RectF {
-                left: monitor.left,
-                top,
-                right: left,
-                bottom,
-            },
-            RectF {
-                left: right,
-                top,
-                right: monitor.right,
-                bottom,
-            },
-        ];
-        if !bands
-            .iter()
-            .any(|r| r.left < r.right && r.top < r.bottom && self.visible(*r))
-        {
+        let bands = acrylic::around(monitor, hole);
+        if !bands.clone().any(|r| self.visible(r)) {
             return;
         }
         let Some(brush) = self.vignette_brush(monitor, center, edge) else {
@@ -1964,7 +1942,7 @@ impl<'a> Painter<'a> {
         };
         let ctx = &self.target.res.ctx;
         for r in bands {
-            if r.left < r.right && r.top < r.bottom && self.visible(r) {
+            if self.visible(r) {
                 // SAFETY: drawing between BeginDraw and EndDraw with live resources of this device.
                 unsafe { ctx.FillRectangle(&rect(r), &brush) };
             }
@@ -1986,34 +1964,13 @@ impl<'a> Painter<'a> {
         let Some(brush) = self.vignette_brush(monitor, center, edge) else {
             return;
         };
-        let corners = [
-            vec2!(monitor.left, monitor.top),
-            vec2!(monitor.right, monitor.top),
-            vec2!(monitor.right, monitor.bottom),
-            vec2!(monitor.left, monitor.bottom),
-        ];
         let res = &self.target.res;
-        // SAFETY: the geometry is filled and closed before it is drawn; the point arrays
-        // outlive the calls that read them.
-        let drawn = unsafe {
-            res.factory.CreatePathGeometry().and_then(|geometry| {
-                let sink = geometry.Open()?;
-                sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
-                sink.BeginFigure(corners[0], D2D1_FIGURE_BEGIN_FILLED);
-                sink.AddLines(&corners[1..]);
-                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                if let [first, rest @ ..] = hole
-                    && rest.len() >= 2
-                {
-                    sink.BeginFigure(vec2!(first.x, first.y), D2D1_FIGURE_BEGIN_FILLED);
-                    add_lines_chunked(&sink, rest);
-                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                }
-                sink.Close()?;
+        let drawn = filled_path(&res.factory, Some(monitor), hole).map(|geometry| {
+            // SAFETY: The closed geometry and brush are live on this device during drawing.
+            unsafe {
                 res.ctx.FillGeometry(&geometry, &brush, None::<&ID2D1Brush>);
-                Ok(())
-            })
-        };
+            }
+        });
         if let Err(e) = drawn {
             self.fail(win("render: fill_vignette_with_hole")(e));
         }
@@ -2082,28 +2039,18 @@ impl<'a> Painter<'a> {
     /// Fills the polygon through `points` (closed, smooth edges). Fewer than three points
     /// fill nothing.
     pub fn fill_polygon(&mut self, points: &[PointF], bgra: [u8; 4]) {
-        let [first, rest @ ..] = points else {
-            return;
-        };
-        if rest.len() < 2 {
+        if points.len() < 3 {
             return;
         }
         self.set_color(bgra);
         let res = &self.target.res;
-        // SAFETY: the geometry is closed before it is filled; each stack chunk outlives
-        // the `AddLines` call that reads it.
-        let drawn = unsafe {
-            res.factory.CreatePathGeometry().and_then(|geometry| {
-                let sink = geometry.Open()?;
-                sink.BeginFigure(vec2!(first.x, first.y), D2D1_FIGURE_BEGIN_FILLED);
-                add_lines_chunked(&sink, rest);
-                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                sink.Close()?;
+        let drawn = filled_path(&res.factory, None, points).map(|geometry| {
+            // SAFETY: The closed geometry and brush are live on this device during drawing.
+            unsafe {
                 res.ctx
                     .FillGeometry(&geometry, &res.brush, None::<&ID2D1Brush>);
-                Ok(())
-            })
-        };
+            }
+        });
         if let Err(e) = drawn {
             self.fail(win("render: fill_polygon")(e));
         }
@@ -2639,13 +2586,20 @@ impl<'a> Painter<'a> {
             f(self);
             return;
         };
-        self.clip_geometry(r, shape, (r.left, r.top), opacity, layer, f);
+        self.clip_geometry(
+            r,
+            (shape, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE),
+            (r.left, r.top),
+            opacity,
+            layer,
+            f,
+        );
     }
 
     fn clip_geometry(
         &mut self,
         r: RectF,
-        shape: ID2D1Geometry,
+        (shape, antialias): (ID2D1Geometry, D2D1_ANTIALIAS_MODE),
         offset: (f32, f32),
         opacity: f32,
         layer: Option<&ID2D1Layer>,
@@ -2654,7 +2608,7 @@ impl<'a> Painter<'a> {
         let mut params = D2D1_LAYER_PARAMETERS1 {
             contentBounds: rect(r),
             geometricMask: ManuallyDrop::new(Some(shape)),
-            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskAntialiasMode: antialias,
             maskTransform: Default::default(),
             opacity: opacity.clamp(0.0, 1.0),
             opacityBrush: ManuallyDrop::new(None),
@@ -2697,30 +2651,12 @@ impl<'a> Painter<'a> {
         layer: Option<&ID2D1Layer>,
         f: impl FnOnce(&mut Painter<'a>),
     ) {
-        let [first, rest @ ..] = points else {
-            f(self);
-            return;
-        };
-        if rest.len() < 2 {
+        if points.len() < 3 {
             f(self);
             return;
         }
-        let res = &self.target.res;
-        // SAFETY: the geometry is closed before it is used; each stack chunk outlives the
-        // `AddLines` call that reads it.
-        let shape: windows::core::Result<ID2D1Geometry> = unsafe {
-            res.factory.CreatePathGeometry().and_then(|geometry| {
-                let sink = geometry.Open()?;
-                sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
-                sink.BeginFigure(vec2!(first.x, first.y), D2D1_FIGURE_BEGIN_FILLED);
-                add_lines_chunked(&sink, rest);
-                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                sink.Close()?;
-                Ok(geometry.into())
-            })
-        };
-        let shape = match shape {
-            Ok(s) => s,
+        let shape = match filled_path(&self.target.res.factory, None, points) {
+            Ok(s) => s.into(),
             Err(e) => {
                 self.fail(win("render: clip_polygon")(e));
                 f(self);
@@ -2733,27 +2669,14 @@ impl<'a> Painter<'a> {
             right: f32::MAX,
             bottom: f32::MAX,
         };
-        let mut params = D2D1_LAYER_PARAMETERS1 {
-            contentBounds: rect(everywhere),
-            geometricMask: ManuallyDrop::new(Some(shape)),
-            maskAntialiasMode: D2D1_ANTIALIAS_MODE_ALIASED,
-            maskTransform: Default::default(),
-            opacity: 1.0,
-            opacityBrush: ManuallyDrop::new(None),
-            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-        };
-        params.maskTransform.M11 = 1.0;
-        params.maskTransform.M22 = 1.0;
-        // SAFETY: pushed and popped around `f`; the layer keeps its own reference to the
-        // shape while it is pushed.
-        unsafe { self.target.res.ctx.PushLayer(&params, layer) };
-        self.layers += 1;
-        f(self);
-        self.layers -= 1;
-        // SAFETY: pops the layer pushed above.
-        unsafe { self.target.res.ctx.PopLayer() };
-        // The shape was only lent to the parameters; this releases it.
-        drop(ManuallyDrop::into_inner(params.geometricMask));
+        self.clip_geometry(
+            everywhere,
+            (shape, D2D1_ANTIALIAS_MODE_ALIASED),
+            (0., 0.),
+            1.,
+            layer,
+            f,
+        );
     }
 
     /// The width in pixels that [`Painter::text`] gives `s` in `style`; 0 when it cannot be

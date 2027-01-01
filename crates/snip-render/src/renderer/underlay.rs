@@ -204,23 +204,15 @@ impl UnderlayLayer {
     /// Releases the virtual surface, Direct2D target/context, and visual binding completely
     /// when the overlay goes idle. Returns `Ok(true)` if visual state changed and needs commit.
     pub fn release(&mut self, layers: &Layers) -> Result<bool, WinError> {
-        let mut changed = false;
-        if let Some(mut target) = self.target.take() {
-            let _ = target.trim_surface(&[]);
-            target.trim();
+        let hidden = self.hide(layers);
+        let had_surface = self.target.take().is_some();
+        if had_surface {
             // SAFETY: plain call on a live visual of this device.
             unsafe {
                 let _ = self.visual.SetContent(None::<&windows::core::IUnknown>);
             }
-            changed = true;
         }
-        self.presented = None;
-        self.blank = true;
-        if layers.underlay_set() != MarksSet::Held(0.0) || layers.underlay_clip().is_some() {
-            layers.hide_underlay()?;
-            changed = true;
-        }
-        Ok(changed)
+        Ok(hidden? || had_surface)
     }
 
     /// How many paint passes wrote dirty pixels into the virtual surface, for tests.

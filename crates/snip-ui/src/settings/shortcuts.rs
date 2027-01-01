@@ -602,12 +602,20 @@ fn problem_lines(m: &Model) -> Vec<(String, String)> {
     lines
 }
 
-/// The screenshot key's line and whether Core has not answered yet (`true` while checking).
-fn key_status(m: &Model) -> (bool, &'static str) {
-    let s = m.settings();
+/// The screenshot key's line and card state. While checking, keep the previous state.
+pub(super) fn key_status(
+    s: &Settings,
+    core_down: bool,
+    setup_done: Option<bool>,
+    key_failed: bool,
+    paused: Option<bool>,
+    hook_alive: Option<bool>,
+    always_on: bool,
+) -> (Option<HeroState>, &'static str) {
+    use HeroState::{Active, Attention, Off, Paused};
     let shortcut = s.shortcuts.screenshot;
-    if m.core_down {
-        return (false, NOT_RUNNING_TITLE);
+    if core_down {
+        return (Some(Attention), NOT_RUNNING_TITLE);
     }
     if !s.shortcuts.take_screenshot_key {
         // Windows then opens the key's link, which "Always use this tool" sends to Facet.
@@ -616,64 +624,36 @@ fn key_status(m: &Model) -> (bool, &'static str) {
         } else {
             "Left to Windows (switch below is off)"
         };
-        return (false, line);
+        return (Some(Off), line);
     }
-    if m.setup_done == Some(false) {
-        return (false, KEY_AFTER_SETUP);
+    if setup_done == Some(false) {
+        return (Some(Off), KEY_AFTER_SETUP);
     }
-    if !m.failed.is_empty() {
-        let key = shortcut.to_string();
-        if m.failed.contains(&key) {
-            return (false, "Unavailable: another app may be using it");
-        }
+    if key_failed {
+        return (Some(Attention), "Unavailable: another app may be using it");
     }
     // The screenshot key always goes through the hook: one that is down (its watchdog puts
     // it back) is not "Active".
-    if m.paused == Some(false) && m.hook_alive == Some(false) {
-        return (false, "Reconnecting keyboard shortcuts\u{2026}");
+    if paused == Some(false) && hook_alive == Some(false) {
+        return (Some(Attention), "Reconnecting keyboard shortcuts\u{2026}");
     }
-    match m.paused {
-        None => (true, "Checking\u{2026}"),
-        Some(true) => (false, "Paused"),
+    match paused {
+        None => (None, "Checking\u{2026}"),
+        Some(true) => (Some(Paused), "Paused"),
         Some(false)
             if Some(shortcut) == Which::Screenshot.default_shortcut()
                 && s.shortcuts.always_win_shift_s
-                && matches!(m.always, Some(Always::On)) =>
+                && always_on =>
         {
-            (false, "Active everywhere, including administrator windows")
+            (
+                Some(Active),
+                "Active everywhere, including administrator windows",
+            )
         }
         Some(false) if Some(shortcut) == Which::Screenshot.default_shortcut() => {
-            (false, "Active, except over administrator windows")
+            (Some(Active), "Active, except over administrator windows")
         }
-        Some(false) => (false, "Active where Windows allows this shortcut"),
-    }
-}
-
-/// Where the screenshot key stands, for its summary card (the same order as [`key_status`]):
-/// Attention while Core is down, the key failed or the hook is reconnecting; Off while the
-/// switch leaves it to Windows or setup is unfinished; Paused; `None` while Core has not
-/// answered yet (the card keeps what it showed).
-pub(super) fn key_hero(
-    core_down: bool,
-    take_on: bool,
-    setup_done: Option<bool>,
-    key_failed: bool,
-    paused: Option<bool>,
-    hook_alive: Option<bool>,
-) -> Option<HeroState> {
-    if core_down {
-        return Some(HeroState::Attention);
-    }
-    if !take_on || setup_done == Some(false) {
-        return Some(HeroState::Off);
-    }
-    if key_failed || (paused == Some(false) && hook_alive == Some(false)) {
-        return Some(HeroState::Attention);
-    }
-    match paused {
-        None => None,
-        Some(true) => Some(HeroState::Paused),
-        Some(false) => Some(HeroState::Active),
+        Some(false) => (Some(Active), "Active where Windows allows this shortcut"),
     }
 }
 
@@ -752,7 +732,15 @@ fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
     let which = Which::Screenshot;
     let rec_state = m.recording_state(which);
     let recording = rec_state.is_some();
-    let (asking, line) = key_status(m);
+    let (hero, line) = key_status(
+        s,
+        m.core_down,
+        m.setup_done,
+        !m.failed.is_empty() && m.failed.contains(&s.shortcuts.screenshot.to_string()),
+        m.paused,
+        m.hook_alive,
+        matches!(m.always, Some(Always::On)),
+    );
     let status_text: SharedString = match rec_state {
         Some(RecorderState::Rejected(why)) => (*why).into(),
         Some(_) => "Press a shortcut (Esc cancels)".into(),
@@ -768,7 +756,7 @@ fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
                 .truncate()
                 .debug_selector(|| setting_selector("shortcuts.status"))
                 .child(line);
-            if asking {
+            if hero.is_none() {
                 row.into_any_element()
             } else {
                 row.with_animation(
@@ -800,14 +788,6 @@ fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
     let (cancel, reset) = shortcut_actions(model, which, recording, value != default, cx);
     let take_model = model.clone();
     let take_on = s.shortcuts.take_screenshot_key;
-    let hero = key_hero(
-        m.core_down,
-        s.shortcuts.take_screenshot_key,
-        m.setup_done,
-        m.failed.contains(&s.shortcuts.screenshot.to_string()),
-        m.paused,
-        m.hook_alive,
-    );
     let keys_value = keys_spoken_value(value, rec_state);
     SummaryCard::new("shortcuts.summary", "Screenshot shortcut")
         .tile(glyph::KEYBOARD)

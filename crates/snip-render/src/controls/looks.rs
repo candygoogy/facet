@@ -289,20 +289,38 @@ impl<K: Copy + PartialEq, S: Copy + PartialEq> Looks<K, S> {
     /// `key` looks `state` from `now`: a control seen for the first time takes it at once;
     /// one that changed blends into it.
     pub fn set(&mut self, key: K, state: S, now: Instant) {
-        let Some(i) = self.items.iter_mut().find(|i| i.key == key) else {
+        self.set_from(key, state, None, now, true);
+    }
+
+    pub(super) fn set_from(
+        &mut self,
+        key: K,
+        state: S,
+        initial: Option<S>,
+        now: Instant,
+        animate: bool,
+    ) -> bool {
+        let i = if let Some(i) = self.items.iter_mut().find(|i| i.key == key) {
+            i
+        } else {
+            if initial == Some(state) {
+                return false;
+            }
+            let initial = initial.unwrap_or(state);
             self.items.push(Item {
                 key,
-                from: state,
-                to: state,
+                from: initial,
+                to: initial,
                 since: now,
                 length: Duration::ZERO,
             });
-            return;
+            let n = self.items.len();
+            &mut self.items[n - 1]
         };
         if i.to == state {
-            return;
+            return false;
         }
-        let length = if self.enabled {
+        let length = if self.enabled && animate {
             (self.pace)(i.to, state)
         } else {
             Duration::ZERO
@@ -324,6 +342,7 @@ impl<K: Copy + PartialEq, S: Copy + PartialEq> Looks<K, S> {
             since,
             length,
         };
+        true
     }
 
     /// Windows' "Animation effects" turned `on` or off: turned off, each look is its
@@ -377,6 +396,13 @@ impl<K: Copy + PartialEq, S: Copy + PartialEq> Looks<K, S> {
             .filter_map(move |i| self.blend(i, now).map(|t| (i.key, i.from, t)))
     }
 
+    pub(super) fn timed_blends(&self, now: Instant) -> impl Iterator<Item = (K, S, f32)> + '_ {
+        self.items.iter().filter_map(move |i| {
+            let elapsed = now.saturating_duration_since(i.since);
+            (elapsed < i.length && i.from != i.to)
+                .then(|| (i.key, i.from, progress(elapsed, i.length, true, decelerate)))
+        })
+    }
     /// Whether a look still blends at `now`: keep painting until it is false.
     pub fn running(&self, now: Instant) -> bool {
         self.items.iter().any(|i| self.blend(i, now).is_some())

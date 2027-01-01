@@ -10,19 +10,14 @@
 //! The Text extractor's glow is a stroke in a conic gradient instead: one rounded rectangle
 //! stroked with a bitmap brush of the gradient, turned by the brush's transform.
 
-use std::mem::ManuallyDrop;
-
 use snip_geometry::{PointF, Rect, RectF};
-use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FILL_MODE_ALTERNATE,
-};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BRUSH_PROPERTIES, D2D1_ELLIPSE,
-    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, ID2D1Brush, ID2D1Geometry, ID2D1StrokeStyle,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BRUSH_PROPERTIES, D2D1_ELLIPSE, ID2D1Geometry,
+    ID2D1StrokeStyle,
 };
 use windows::core::Interface;
 
-use super::{CONIC_SIDE, Painter, add_lines_chunked, rect, rounded};
+use super::{CONIC_SIDE, Painter, rect, rounded};
 use crate::renderer::win;
 
 impl Painter<'_> {
@@ -168,31 +163,8 @@ impl Painter<'_> {
         if !self.visible(around) {
             return;
         }
-        let corners = [
-            vec2!(around.left, around.top),
-            vec2!(around.right, around.top),
-            vec2!(around.right, around.bottom),
-            vec2!(around.left, around.bottom),
-        ];
-        let res = &self.target.res;
-        // SAFETY: the geometry is filled and closed before it is used; the point arrays
-        // outlive the calls that read them.
-        let outside = unsafe {
-            res.factory.CreatePathGeometry().and_then(|g| {
-                let sink = g.Open()?;
-                sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
-                sink.BeginFigure(corners[0], D2D1_FIGURE_BEGIN_FILLED);
-                sink.AddLines(&corners[1..]);
-                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                if let [first, rest @ ..] = points {
-                    sink.BeginFigure(vec2!(first.x, first.y), D2D1_FIGURE_BEGIN_FILLED);
-                    add_lines_chunked(&sink, rest);
-                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                }
-                sink.Close()?;
-                g.cast::<ID2D1Geometry>()
-            })
-        };
+        let outside = super::filled_path(&self.target.res.factory, Some(around), points)
+            .and_then(|g| g.cast::<ID2D1Geometry>());
         let outside = match outside {
             Ok(g) => g,
             Err(e) => return self.fail(win("render: glow outline")(e)),
@@ -200,33 +172,22 @@ impl Painter<'_> {
         let Some(outline) = self.build_polylines(&[points], true) else {
             return;
         };
-        let mut params = D2D1_LAYER_PARAMETERS1 {
-            contentBounds: rect(around),
-            geometricMask: ManuallyDrop::new(Some(outside)),
-            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-            maskTransform: Default::default(),
-            opacity: opacity.min(1.0),
-            opacityBrush: ManuallyDrop::new(None::<ID2D1Brush>),
-            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-        };
-        params.maskTransform.M11 = 1.0;
-        params.maskTransform.M22 = 1.0;
-        // SAFETY: pushed and popped around the strokes; the layer keeps its own reference
-        // to the mask while it is pushed.
-        unsafe { self.target.res.ctx.PushLayer(&params, None) };
-        self.layers += 1;
-        let [r, g, b] = rgb;
-        for &(half, alpha) in bands {
-            let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
-            if a > 0 && half > 0.0 {
-                self.stroke_path_round(&outline, 2.0 * half, [b, g, r, a]);
-            }
-        }
-        self.layers -= 1;
-        // SAFETY: pops the layer pushed above.
-        unsafe { self.target.res.ctx.PopLayer() };
-        // The mask was only lent to the parameters; this releases it.
-        drop(ManuallyDrop::into_inner(params.geometricMask));
+        self.clip_geometry(
+            around,
+            (outside, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE),
+            (0., 0.),
+            opacity.min(1.),
+            None,
+            |p| {
+                let [r, g, b] = rgb;
+                for &(half, alpha) in bands {
+                    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    if a > 0 && half > 0.0 {
+                        p.stroke_path_round(&outline, 2.0 * half, [b, g, r, a]);
+                    }
+                }
+            },
+        );
     }
 }
 

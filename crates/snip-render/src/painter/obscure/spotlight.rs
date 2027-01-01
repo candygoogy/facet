@@ -711,7 +711,8 @@ impl SpotlightLayer {
             };
         };
         if let Some((bounds, shape)) = union {
-            p.clip_geometry(bounds, shape, (0., 0.), 1., None, inside);
+            let mask = (shape, super::super::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            p.clip_geometry(bounds, mask, (0., 0.), 1., None, inside);
         } else {
             p.clip_round_rect(first, SpotlightLayer::radius(first, radius), inside);
         }

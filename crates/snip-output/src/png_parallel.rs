@@ -49,27 +49,18 @@ type StripeOut = (Vec<u8>, u32, usize);
 /// A finished stripe, no output when RGB has to restart as RGBA, or failure.
 type StripeResult = Result<Option<StripeOut>, ()>;
 
-/// Reusable per-thread state for [`encode_default_stripe`]: avoids allocating and zeroing a
-/// ~256 KiB `zlib-rs` compressor and row scratch buffers on every stripe.
-struct DefaultStripeScratch {
-    comp: Compress,
+/// The fast path reuses the same row buffers without creating or resetting
+/// the ~256 KiB zlib compressor.
+#[derive(Default)]
+struct StripeScratch {
+    comp: Option<Compress>,
     prev: Vec<u8>,
     cur: Vec<u8>,
     band_filtered: Vec<u8>,
     scratch: Vec<u8>,
 }
 
-impl DefaultStripeScratch {
-    fn new() -> Self {
-        Self {
-            comp: Compress::new(Compression::default(), false),
-            prev: Vec::new(),
-            cur: Vec::new(),
-            band_filtered: Vec::new(),
-            scratch: Vec::new(),
-        }
-    }
-
+impl StripeScratch {
     fn trim_oversized(&mut self) {
         for buf in [
             &mut self.prev,
@@ -85,67 +76,17 @@ impl DefaultStripeScratch {
     }
 }
 
-/// Reusable per-thread row buffers for [`encode_fast_stripe_rows`].
-struct FastStripeScratch {
-    prev: Vec<u8>,
-    cur: Vec<u8>,
-    filtered: Vec<u8>,
-}
-
-impl FastStripeScratch {
-    fn new() -> Self {
-        Self {
-            prev: Vec::new(),
-            cur: Vec::new(),
-            filtered: Vec::new(),
-        }
-    }
-
-    fn trim_oversized(&mut self) {
-        for buf in [&mut self.prev, &mut self.cur, &mut self.filtered] {
-            if buf.capacity() > MAX_TLS_STRIPE_BUF {
-                buf.clear();
-                buf.shrink_to_fit();
-            }
-        }
-    }
-}
-
 thread_local! {
-    static DEFAULT_STRIPE_SCRATCH: RefCell<Option<DefaultStripeScratch>> = const { RefCell::new(None) };
-    static FAST_STRIPE_SCRATCH: RefCell<Option<FastStripeScratch>> = const { RefCell::new(None) };
+    static STRIPE_SCRATCH: RefCell<Option<StripeScratch>> = const { RefCell::new(None) };
 }
 
-struct ReturnFastStripeScratch(Option<FastStripeScratch>);
-
-impl Drop for ReturnFastStripeScratch {
-    fn drop(&mut self) {
-        if let Some(mut state) = self.0.take() {
-            state.trim_oversized();
-            let _ = FAST_STRIPE_SCRATCH.try_with(|cell| {
-                if let Ok(mut slot) = cell.try_borrow_mut() {
-                    *slot = Some(state);
-                }
-            });
-        }
-    }
-}
-
-fn take_fast_stripe_scratch() -> ReturnFastStripeScratch {
-    let taken = FAST_STRIPE_SCRATCH
-        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
-        .ok()
-        .flatten();
-    ReturnFastStripeScratch(Some(taken.unwrap_or_else(FastStripeScratch::new)))
-}
-
-struct ReturnStripeScratch(Option<DefaultStripeScratch>);
+struct ReturnStripeScratch(Option<StripeScratch>);
 
 impl Drop for ReturnStripeScratch {
     fn drop(&mut self) {
         if let Some(mut state) = self.0.take() {
             state.trim_oversized();
-            let _ = DEFAULT_STRIPE_SCRATCH.try_with(|cell| {
+            let _ = STRIPE_SCRATCH.try_with(|cell| {
                 if let Ok(mut slot) = cell.try_borrow_mut() {
                     *slot = Some(state);
                 }
@@ -154,14 +95,12 @@ impl Drop for ReturnStripeScratch {
     }
 }
 
-fn take_default_stripe_scratch() -> ReturnStripeScratch {
-    let taken = DEFAULT_STRIPE_SCRATCH
+fn take_stripe_scratch() -> ReturnStripeScratch {
+    let taken = STRIPE_SCRATCH
         .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
         .ok()
         .flatten();
-    let mut state = taken.unwrap_or_else(DefaultStripeScratch::new);
-    state.comp.reset();
-    ReturnStripeScratch(Some(state))
+    ReturnStripeScratch(Some(taken.unwrap_or_default()))
 }
 
 pub(crate) fn parallel_size(size: Size) -> bool {
@@ -637,10 +576,14 @@ fn encode_default_stripe(
     rgb: bool,
     not_opaque: &AtomicBool,
 ) -> StripeResult {
-    let mut tls = take_default_stripe_scratch();
+    let mut tls = take_stripe_scratch();
     let Some(state) = tls.0.as_mut() else {
         return Err(());
     };
+    let comp = state
+        .comp
+        .get_or_insert_with(|| Compress::new(Compression::default(), false));
+    comp.reset();
     state.prev.resize(row_bytes, 0);
     state.cur.resize(row_bytes, 0);
     let row = png_rows(b, edited, w);
@@ -712,12 +655,7 @@ fn encode_default_stripe(
             } else {
                 FlushCompress::None
             };
-            compress_chunk(
-                &mut state.comp,
-                &state.band_filtered,
-                &mut compressed,
-                flush,
-            )?;
+            compress_chunk(comp, &state.band_filtered, &mut compressed, flush)?;
             state.band_filtered.clear();
             if y + 1 < y1 {
                 snip_win::wait_if_copy_active();
@@ -746,13 +684,13 @@ fn encode_fast_stripe_rows(
     mut on_row: impl FnMut(usize),
 ) -> StripeResult {
     let tables = fast_huff_tables();
-    let mut tls = take_fast_stripe_scratch();
+    let mut tls = take_stripe_scratch();
     let Some(state) = tls.0.as_mut() else {
         return Err(());
     };
     state.prev.resize(row_bytes, 0);
     state.cur.resize(row_bytes, 0);
-    state.filtered.resize(filtered_row, 0);
+    state.band_filtered.resize(filtered_row, 0);
     let row = png_rows(b, edited, w);
     if y0 > 0 {
         let src = row(y0 - 1);
@@ -778,7 +716,7 @@ fn encode_fast_stripe_rows(
     );
     let mut adler = 1u32;
     let mut raw_len = 0usize;
-    state.filtered[0] = 4; // PNG filter type 4 = Paeth.
+    state.band_filtered[0] = 4; // PNG filter type 4 = Paeth.
 
     for y in y0..y1 {
         if (y - y0).is_multiple_of(STOP_CHECK_ROWS)
@@ -800,10 +738,10 @@ fn encode_fast_stripe_rows(
             if !convert_row(src, &mut state.cur, rgb, not_opaque) {
                 return Ok(None);
             }
-            filter_paeth(bpp, &state.prev, &state.cur, &mut state.filtered[1..]);
-            adler = adler32(adler, &state.filtered);
+            filter_paeth(bpp, &state.prev, &state.cur, &mut state.band_filtered[1..]);
+            adler = adler32(adler, &state.band_filtered);
             raw_len += filtered_row;
-            bw.write_data(&state.filtered, tables);
+            bw.write_data(&state.band_filtered, tables);
             std::mem::swap(&mut state.prev, &mut state.cur);
         }
         on_row(y);

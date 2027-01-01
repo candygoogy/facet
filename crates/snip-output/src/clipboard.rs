@@ -41,8 +41,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::encode::{
-    UNPREMUL_RECIP, decode_pasted_png, decode_png, encode_png_fast, encode_png_fast_atomic,
-    is_valid, pastable, premultiply, unpremultiply,
+    copy_row_premultiplied_scalar, decode_pasted_png, decode_png, encode_png_fast,
+    encode_png_fast_atomic, is_valid, pastable,
 };
 use crate::save::EditedPicture;
 
@@ -1919,12 +1919,18 @@ impl DibBlock {
         let size = rows.size();
         let stride = size.w as usize * 4;
         let mut block = Self::new(size)?;
-        if !write_bands(block.pixels_mut(), stride, |band, first| {
-            let last = size.h as usize - first - 1;
-            for (i, dst) in band.chunks_exact_mut(stride).enumerate() {
-                copy_row_straight(rows.row(last - i), dst);
-            }
-        }) {
+        if !write_bands(
+            block.pixels_mut(),
+            stride,
+            SPLIT_ROWS,
+            false,
+            |band, first| {
+                let last = size.h as usize - first - 1;
+                for (i, dst) in band.chunks_exact_mut(stride).enumerate() {
+                    copy_row_straight(rows.row(last - i), dst);
+                }
+            },
+        ) {
             return Err(WinError::new("copy_image: the bitmap was not written", E_FAIL.0).into());
         }
         Ok(block)
@@ -2007,24 +2013,37 @@ fn write_dibv5_pixels(b: &Bitmap, pixels: &mut [u8]) -> bool {
             copy_row_straight(src, dst);
         }
     };
-    write_bands(pixels, stride, rows)
+    write_bands(pixels, stride, SPLIT_ROWS, false, rows)
 }
 
-fn write_bands(pixels: &mut [u8], stride: usize, rows: impl Fn(&mut [u8], usize) + Sync) -> bool {
-    if pixels.len() < SPLIT_MIN {
+pub(crate) fn write_bands(
+    pixels: &mut [u8],
+    stride: usize,
+    band_rows: usize,
+    redo: bool,
+    rows: impl Fn(&mut [u8], usize) + Sync,
+) -> bool {
+    if !redo && pixels.len() < SPLIT_MIN {
         rows(pixels, 0);
         return true;
     }
     // Each band is taken by one task only; the lock is never contended.
     let bands: Vec<Mutex<&mut [u8]>> = pixels
-        .chunks_mut(stride * SPLIT_ROWS)
+        .chunks_mut(stride * band_rows)
         .map(Mutex::new)
         .collect();
-    snip_win::split(bands.len(), &|i| {
+    let whole = snip_win::split(bands.len(), &|i| {
         if let Ok(mut band) = bands[i].lock() {
-            rows(&mut band, i * SPLIT_ROWS);
+            rows(&mut band, i * band_rows);
         }
-    })
+    });
+    drop(bands);
+    if !whole && redo {
+        // A task may have left its band unwritten. Repeat the conversion or surface the panic.
+        rows(pixels, 0);
+        return true;
+    }
+    whole
 }
 
 /// Copies one premultiplied BGRA row into `dst` as straight-alpha BGRA in a single pass:
@@ -2035,130 +2054,16 @@ pub(crate) fn copy_row_straight(src: &[u8], dst: &mut [u8]) {
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: runtime-checked AVX2 support above.
-            unsafe { copy_row_straight_avx2(src, dst) };
+            unsafe { crate::encode::straight_avx2::<false>(src, dst) };
             return;
         }
         if std::arch::is_x86_feature_detected!("ssse3") {
             // SAFETY: runtime-checked SSSE3 support above.
-            unsafe { copy_row_straight_ssse3(src, dst) };
+            unsafe { crate::encode::straight_ssse3::<false>(src, dst) };
             return;
         }
     }
     copy_row_straight_scalar(src, dst);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn copy_row_straight_avx2(src: &[u8], dst: &mut [u8]) {
-    use std::arch::x86_64::{
-        __m256i, _mm256_add_epi32, _mm256_and_si256, _mm256_blendv_epi8, _mm256_cmpeq_epi8,
-        _mm256_cmpeq_epi32, _mm256_i32gather_epi32, _mm256_loadu_si256, _mm256_min_epi32,
-        _mm256_movemask_epi8, _mm256_mullo_epi32, _mm256_or_si256, _mm256_set1_epi8,
-        _mm256_set1_epi32, _mm256_setzero_si256, _mm256_slli_epi32, _mm256_srli_epi32,
-        _mm256_storeu_si256, _mm256_sub_epi32,
-    };
-
-    const ALPHA_MASK: u32 = 0x8888_8888;
-    let blocks = src.len().min(dst.len()) / 32;
-    let all_ff = _mm256_set1_epi8(-1);
-    let zero = _mm256_setzero_si256();
-    let src_ptr = src.as_ptr();
-    let dst_ptr = dst.as_mut_ptr();
-    let recip_ptr = UNPREMUL_RECIP.as_ptr().cast::<i32>();
-
-    for k in 0..blocks {
-        let off = k * 32;
-        // SAFETY: `k < blocks` ensures `off + 32 <= src.len().min(dst.len())`, and every
-        // gathered alpha index `a` is in `0..=255` (`UNPREMUL_RECIP` has 256 `u32` entries).
-        unsafe {
-            let v = _mm256_loadu_si256(src_ptr.add(off).cast::<__m256i>());
-            let opaque_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, all_ff)) as u32;
-            if opaque_mask & ALPHA_MASK == ALPHA_MASK {
-                _mm256_storeu_si256(dst_ptr.add(off).cast::<__m256i>(), v);
-            } else {
-                let zero_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, zero)) as u32;
-                if zero_mask & ALPHA_MASK == ALPHA_MASK {
-                    _mm256_storeu_si256(dst_ptr.add(off).cast::<__m256i>(), zero);
-                } else {
-                    let c255 = _mm256_set1_epi32(255);
-                    let mask_ff = _mm256_set1_epi32(0xff);
-                    let a = _mm256_srli_epi32(v, 24);
-                    let half = _mm256_srli_epi32(a, 1);
-                    let is_255 = _mm256_cmpeq_epi32(a, c255);
-                    let recip = _mm256_i32gather_epi32::<4>(recip_ptr, a);
-
-                    let b = _mm256_min_epi32(_mm256_and_si256(v, mask_ff), a);
-                    let g = _mm256_min_epi32(_mm256_and_si256(_mm256_srli_epi32(v, 8), mask_ff), a);
-                    let r =
-                        _mm256_min_epi32(_mm256_and_si256(_mm256_srli_epi32(v, 16), mask_ff), a);
-
-                    let unp = |c: __m256i| -> __m256i {
-                        let num =
-                            _mm256_add_epi32(_mm256_sub_epi32(_mm256_slli_epi32(c, 8), c), half);
-                        let res = _mm256_srli_epi32(_mm256_mullo_epi32(num, recip), 24);
-                        _mm256_blendv_epi8(res, c, is_255)
-                    };
-                    let ub = unp(b);
-                    let ug = unp(g);
-                    let ur = unp(r);
-                    let out = _mm256_or_si256(
-                        _mm256_or_si256(ub, _mm256_slli_epi32(ug, 8)),
-                        _mm256_or_si256(_mm256_slli_epi32(ur, 16), _mm256_slli_epi32(a, 24)),
-                    );
-                    _mm256_storeu_si256(dst_ptr.add(off).cast::<__m256i>(), out);
-                }
-            }
-        }
-    }
-    copy_row_straight_exact(&src[blocks * 32..], &mut dst[blocks * 32..]);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "ssse3")]
-unsafe fn copy_row_straight_ssse3(src: &[u8], dst: &mut [u8]) {
-    use std::arch::x86_64::{
-        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
-        _mm_setzero_si128, _mm_storeu_si128,
-    };
-
-    const ALPHA_MASK: i32 = 0x8888;
-    let blocks = src.len().min(dst.len()) / 16;
-    let all_ff = _mm_set1_epi8(-1);
-    let zero = _mm_setzero_si128();
-    let src_ptr = src.as_ptr();
-    let dst_ptr = dst.as_mut_ptr();
-
-    for k in 0..blocks {
-        let off = k * 16;
-        // SAFETY: `k < blocks` ensures `off + 16 <= src.len().min(dst.len())`.
-        unsafe {
-            let v = _mm_loadu_si128(src_ptr.add(off).cast::<__m128i>());
-            let opaque_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, all_ff));
-            if opaque_mask & ALPHA_MASK == ALPHA_MASK {
-                _mm_storeu_si128(dst_ptr.add(off).cast::<__m128i>(), v);
-            } else {
-                let zero_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, zero));
-                if zero_mask & ALPHA_MASK == ALPHA_MASK {
-                    _mm_storeu_si128(dst_ptr.add(off).cast::<__m128i>(), zero);
-                } else {
-                    copy_row_straight_exact(&src[off..off + 16], &mut dst[off..off + 16]);
-                }
-            }
-        }
-    }
-    copy_row_straight_exact(&src[blocks * 16..], &mut dst[blocks * 16..]);
-}
-
-#[inline]
-fn copy_row_straight_exact(src: &[u8], dst: &mut [u8]) {
-    for (d, s) in dst
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(src.as_chunks::<4>().0)
-    {
-        *d = unpremultiply(*s);
-    }
 }
 
 fn copy_row_straight_scalar(src: &[u8], dst: &mut [u8]) {
@@ -2172,10 +2077,10 @@ fn copy_row_straight_scalar(src: &[u8], dst: &mut [u8]) {
         } else if alphas == 0 {
             *d = [0; 8];
         } else {
-            copy_row_straight_exact(s, d);
+            crate::encode::straight_exact::<false>(s, d);
         }
     }
-    copy_row_straight_exact(s_rem, d_rem);
+    crate::encode::straight_exact::<false>(s_rem, d_rem);
 }
 
 /// True when any BGRA pixel in `data` has a non-zero alpha byte.
@@ -2276,119 +2181,28 @@ fn copy_row_premultiplied(src: &[u8], dst: &mut [u8]) {
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: runtime-checked AVX2 support above.
-            unsafe { copy_row_premultiplied_avx2(src, dst) };
+            unsafe {
+                crate::encode::premultiply_avx2::<false>(
+                    src.as_ptr(),
+                    dst.as_mut_ptr(),
+                    src.len().min(dst.len()),
+                )
+            };
             return;
         }
         if std::arch::is_x86_feature_detected!("ssse3") {
             // SAFETY: runtime-checked SSSE3 support above.
-            unsafe { copy_row_premultiplied_ssse3(src, dst) };
+            unsafe {
+                crate::encode::premultiply_ssse3::<false>(
+                    src.as_ptr(),
+                    dst.as_mut_ptr(),
+                    src.len().min(dst.len()),
+                )
+            };
             return;
         }
     }
     copy_row_premultiplied_scalar(src, dst);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn copy_row_premultiplied_avx2(src: &[u8], dst: &mut [u8]) {
-    use std::arch::x86_64::{
-        __m256i, _mm256_add_epi16, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256,
-        _mm256_movemask_epi8, _mm256_mullo_epi16, _mm256_or_si256, _mm256_packus_epi16,
-        _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setzero_si256,
-        _mm256_shufflehi_epi16, _mm256_shufflelo_epi16, _mm256_srli_epi16, _mm256_storeu_si256,
-        _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
-    };
-
-    const ALPHA_MASK: u32 = 0x8888_8888;
-    let blocks = src.len().min(dst.len()) / 32;
-    let all_ff = _mm256_set1_epi8(-1);
-    let zero = _mm256_setzero_si256();
-    let src_ptr = src.as_ptr();
-    let dst_ptr = dst.as_mut_ptr();
-    for k in 0..blocks {
-        let off = k * 32;
-        // SAFETY: `k < blocks` ensures `off + 32 <= src.len().min(dst.len())`.
-        unsafe {
-            let v = _mm256_loadu_si256(src_ptr.add(off).cast::<__m256i>());
-            let opaque_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, all_ff)) as u32;
-            if opaque_mask & ALPHA_MASK == ALPHA_MASK {
-                _mm256_storeu_si256(dst_ptr.add(off).cast::<__m256i>(), v);
-            } else {
-                let zero_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, zero)) as u32;
-                if zero_mask & ALPHA_MASK == ALPHA_MASK {
-                    _mm256_storeu_si256(dst_ptr.add(off).cast::<__m256i>(), zero);
-                } else {
-                    let c128 = _mm256_set1_epi16(128);
-                    let rgb_mask = _mm256_set1_epi32(0x00ff_ffff);
-                    let a_mask = _mm256_set1_epi32(0xff00_0000u32 as i32);
-                    let lo = _mm256_unpacklo_epi8(v, zero);
-                    let hi = _mm256_unpackhi_epi8(v, zero);
-                    let a_lo = _mm256_shufflehi_epi16::<0xFF>(_mm256_shufflelo_epi16::<0xFF>(lo));
-                    let a_hi = _mm256_shufflehi_epi16::<0xFF>(_mm256_shufflelo_epi16::<0xFF>(hi));
-                    let p_lo = _mm256_add_epi16(_mm256_mullo_epi16(lo, a_lo), c128);
-                    let p_hi = _mm256_add_epi16(_mm256_mullo_epi16(hi, a_hi), c128);
-                    let r_lo =
-                        _mm256_srli_epi16(_mm256_add_epi16(p_lo, _mm256_srli_epi16(p_lo, 8)), 8);
-                    let r_hi =
-                        _mm256_srli_epi16(_mm256_add_epi16(p_hi, _mm256_srli_epi16(p_hi, 8)), 8);
-                    let packed = _mm256_packus_epi16(r_lo, r_hi);
-                    let out = _mm256_or_si256(
-                        _mm256_and_si256(packed, rgb_mask),
-                        _mm256_and_si256(v, a_mask),
-                    );
-                    _mm256_storeu_si256(dst_ptr.add(off).cast::<__m256i>(), out);
-                }
-            }
-        }
-    }
-    copy_row_premultiplied_scalar(&src[blocks * 32..], &mut dst[blocks * 32..]);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "ssse3")]
-unsafe fn copy_row_premultiplied_ssse3(src: &[u8], dst: &mut [u8]) {
-    use std::arch::x86_64::{
-        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
-        _mm_setzero_si128, _mm_storeu_si128,
-    };
-
-    const ALPHA_MASK: i32 = 0x8888;
-    let blocks = src.len().min(dst.len()) / 16;
-    let all_ff = _mm_set1_epi8(-1);
-    let zero = _mm_setzero_si128();
-    let src_ptr = src.as_ptr();
-    let dst_ptr = dst.as_mut_ptr();
-    for k in 0..blocks {
-        let off = k * 16;
-        // SAFETY: `k < blocks` ensures `off + 16 <= src.len().min(dst.len())`.
-        unsafe {
-            let v = _mm_loadu_si128(src_ptr.add(off).cast::<__m128i>());
-            let opaque_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, all_ff));
-            if opaque_mask & ALPHA_MASK == ALPHA_MASK {
-                _mm_storeu_si128(dst_ptr.add(off).cast::<__m128i>(), v);
-            } else {
-                let zero_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, zero));
-                if zero_mask & ALPHA_MASK == ALPHA_MASK {
-                    _mm_storeu_si128(dst_ptr.add(off).cast::<__m128i>(), zero);
-                } else {
-                    copy_row_premultiplied_scalar(&src[off..off + 16], &mut dst[off..off + 16]);
-                }
-            }
-        }
-    }
-    copy_row_premultiplied_scalar(&src[blocks * 16..], &mut dst[blocks * 16..]);
-}
-
-#[inline]
-fn copy_row_premultiplied_scalar(src: &[u8], dst: &mut [u8]) {
-    for (to, &p) in dst
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(src.as_chunks::<4>().0)
-    {
-        *to = premultiply(p);
-    }
 }
 
 /// Expands a 24-bit BGR row into opaque 32-bit BGRA (`dst.len() == pixels * 4`, `src.len() >= pixels * 3`).
@@ -2463,9 +2277,6 @@ fn decode_dib(b: &[u8]) -> Option<Bitmap> {
     } else {
         b
     };
-    if read_u32(b, 12)? >> 16 == 24 {
-        return decode_dib24(b);
-    }
     if ![40, 52, 56, 108, 124].contains(&header) {
         return None;
     }
@@ -2475,12 +2286,17 @@ fn decode_dib(b: &[u8]) -> Option<Bitmap> {
     let compression = read_u32(b, 16)?;
     let colours = read_u32(b, 32)? as usize;
     let h = height.unsigned_abs();
-    if bits != 32 || !pastable(w, h) {
+    if !pastable(w, h) {
         return None;
+    }
+    let mut offset = header.checked_add(colours.checked_mul(4)?)?;
+    match bits {
+        24 if compression == BI_RGB => return decode_dib24(b, offset, Size { w, h }, height < 0),
+        32 => {}
+        _ => return None,
     }
     let stride = (w as usize).checked_mul(4)?;
     let len = stride.checked_mul(h as usize)?;
-    let mut offset = header.checked_add(colours.checked_mul(4)?)?;
     let mut has_alpha_mask = false;
     match compression {
         BI_RGB => {}
@@ -2529,21 +2345,7 @@ fn decode_dib(b: &[u8]) -> Option<Bitmap> {
     if data.len() < SPLIT_MIN || h as usize <= SPLIT_ROWS {
         convert_band(&mut bgra, 0);
     } else {
-        let bands: Vec<Mutex<&mut [u8]>> = bgra
-            .chunks_mut(stride * SPLIT_ROWS)
-            .map(Mutex::new)
-            .collect();
-        let whole = snip_win::split(bands.len(), &|i| {
-            if let Ok(mut band) = bands[i].lock() {
-                convert_band(&mut band, i * SPLIT_ROWS);
-            }
-        });
-        drop(bands);
-        if !whole {
-            // A task panicked and may have left its band unwritten: do all of it here, as before
-            // the work was split, so the result is whole or the panic surfaces as it did.
-            convert_band(&mut bgra, 0);
-        }
+        write_bands(&mut bgra, stride, SPLIT_ROWS, true, convert_band);
     }
     Some(Bitmap {
         size: Size { w, h },
@@ -2552,25 +2354,12 @@ fn decode_dib(b: &[u8]) -> Option<Bitmap> {
 }
 
 /// A packed 24-bit BI_RGB DIB (rows padded to four bytes) as an opaque bitmap.
-fn decode_dib24(b: &[u8]) -> Option<Bitmap> {
-    let header = read_u32(b, 0)? as usize;
-    if ![40, 52, 56, 108, 124].contains(&header) || read_u32(b, 16)? != BI_RGB {
-        return None;
-    }
-    let w = u32::try_from(read_u32(b, 4)? as i32).ok()?;
-    let height = read_u32(b, 8)? as i32;
-    let h = height.unsigned_abs();
-    if !pastable(w, h) {
-        return None;
-    }
-    let colours = read_u32(b, 32)? as usize;
-    let offset = header.checked_add(colours.checked_mul(4)?)?;
+fn decode_dib24(b: &[u8], offset: usize, Size { w, h }: Size, top_down: bool) -> Option<Bitmap> {
     let row = (w as usize).checked_mul(3)?;
     let stride = row.checked_add(3)? & !3;
     let data = b.get(offset..)?.get(..stride.checked_mul(h as usize)?)?;
     let dst_stride = (w as usize) * 4;
     let mut bgra = vec![0u8; dst_stride * (h as usize)];
-    let top_down = height < 0;
     let convert_band = |band: &mut [u8], first_y: usize| {
         for (i, dst) in band.chunks_exact_mut(dst_stride).enumerate() {
             let y = first_y + i;
@@ -2581,21 +2370,7 @@ fn decode_dib24(b: &[u8]) -> Option<Bitmap> {
     if bgra.len() < SPLIT_MIN || h as usize <= SPLIT_ROWS {
         convert_band(&mut bgra, 0);
     } else {
-        let bands: Vec<Mutex<&mut [u8]>> = bgra
-            .chunks_mut(dst_stride * SPLIT_ROWS)
-            .map(Mutex::new)
-            .collect();
-        let whole = snip_win::split(bands.len(), &|i| {
-            if let Ok(mut band) = bands[i].lock() {
-                convert_band(&mut band, i * SPLIT_ROWS);
-            }
-        });
-        drop(bands);
-        if !whole {
-            // A task panicked and may have left its band unwritten: do all of it here, as before
-            // the work was split, so the result is whole or the panic surfaces as it did.
-            convert_band(&mut bgra, 0);
-        }
+        write_bands(&mut bgra, dst_stride, SPLIT_ROWS, true, convert_band);
     }
     Some(Bitmap {
         size: Size { w, h },
@@ -2606,6 +2381,7 @@ fn decode_dib24(b: &[u8]) -> Option<Bitmap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encode::{premultiply, unpremultiply};
 
     fn text_request(order: u64, reply: Reply) -> Request {
         Request {
@@ -4130,26 +3906,39 @@ mod tests {
         check_rows("premul", &corpus, &copy_row_premultiplied, &premultiply);
         #[cfg(target_arch = "x86_64")]
         {
+            use crate::encode;
             // SAFETY: SSE2 is part of x86_64.
             let f = |s: &[u8], d: &mut [u8]| unsafe { copy_row_opaque_sse2(s, d) };
             check_rows("opaque sse2", &corpus, &f, &opaque);
             if std::arch::is_x86_feature_detected!("ssse3") {
                 // SAFETY: SSSE3 is there (checked above).
-                let f = |s: &[u8], d: &mut [u8]| unsafe { copy_row_straight_ssse3(s, d) };
+                let f = |s: &[u8], d: &mut [u8]| unsafe { encode::straight_ssse3::<false>(s, d) };
                 check_rows("straight ssse3", &corpus, &f, &unpremultiply);
                 // SAFETY: as above.
-                let f = |s: &[u8], d: &mut [u8]| unsafe { copy_row_premultiplied_ssse3(s, d) };
+                let f = |s: &[u8], d: &mut [u8]| unsafe {
+                    encode::premultiply_ssse3::<false>(
+                        s.as_ptr(),
+                        d.as_mut_ptr(),
+                        s.len().min(d.len()),
+                    )
+                };
                 check_rows("premul ssse3", &corpus, &f, &premultiply);
             }
             if std::arch::is_x86_feature_detected!("avx2") {
                 // SAFETY: AVX2 is there (checked above).
-                let f = |s: &[u8], d: &mut [u8]| unsafe { copy_row_straight_avx2(s, d) };
+                let f = |s: &[u8], d: &mut [u8]| unsafe { encode::straight_avx2::<false>(s, d) };
                 check_rows("straight avx2", &corpus, &f, &unpremultiply);
                 // SAFETY: as above.
                 let f = |s: &[u8], d: &mut [u8]| unsafe { copy_row_opaque_avx2(s, d) };
                 check_rows("opaque avx2", &corpus, &f, &opaque);
                 // SAFETY: as above.
-                let f = |s: &[u8], d: &mut [u8]| unsafe { copy_row_premultiplied_avx2(s, d) };
+                let f = |s: &[u8], d: &mut [u8]| unsafe {
+                    encode::premultiply_avx2::<false>(
+                        s.as_ptr(),
+                        d.as_mut_ptr(),
+                        s.len().min(d.len()),
+                    )
+                };
                 check_rows("premul avx2", &corpus, &f, &premultiply);
             }
         }

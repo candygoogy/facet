@@ -135,7 +135,7 @@ pub(crate) const IN_APP_LIGHT: Recipe = Recipe {
 /// Paints the acrylic's luminosity and tint layers of theme `dark` over `r` (corners
 /// rounded to `radius`), without the blurred backdrop: for windows whose backdrop Windows
 /// draws behind them, so they are as opaque as the capture bar.
-pub(crate) fn acrylic_layers(p: &mut Painter<'_>, r: RectF, radius: f32, dark: bool) {
+fn acrylic_layers(p: &mut Painter<'_>, r: RectF, radius: f32, dark: bool) {
     if let Some(c) = crate::contrast::current() {
         p.fill_round_rect(r, radius, c.window);
         return;
@@ -229,17 +229,25 @@ pub(crate) fn edge_px(t: &Theme, scale: u32) -> f32 {
     (dip_to_px(dip, scale) as f32).max(dip)
 }
 
-/// While a contrast theme is on, paints a surface in `r` (corners `radius`) as it has
-/// them, Window with a 2-DIP WindowText edge, and returns true; else paints nothing and
-/// returns false. For windows whose surface is Windows' material or their own tint.
-pub(crate) fn contrast_surface(p: &mut Painter<'_>, r: RectF, radius: f32, scale: u32) -> bool {
-    let Some(t) = crate::contrast::theme() else {
-        return false;
+pub(super) fn window_surface(
+    p: &mut Painter<'_>,
+    r: RectF,
+    radius: f32,
+    scale: u32,
+    dark: bool,
+    surface: super::preview::Surface,
+    stroke: f32,
+) {
+    use super::preview::Surface;
+    let t = theme(dark);
+    let w = match surface {
+        _ if t.contrast.is_some() => edge_px(t, scale),
+        Surface::System => return acrylic_layers(p, r, radius, dark),
+        Surface::SystemFlat => return,
+        Surface::Solid => stroke,
     };
-    let w = edge_px(t, scale);
     p.fill_round_rect(r, radius, t.solid);
     p.stroke_round_rect(r.grow(-w / 2.0), radius - w / 2.0, w, t.stroke);
-    true
 }
 
 /// The theme painted while contrast theme `c` is on: surfaces in Window with a WindowText

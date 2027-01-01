@@ -545,27 +545,7 @@ impl FlyoutPainting<'_> {
                             | (true, ControlId::FrameItem(Ratio(_)))
                     )
                 });
-                let mut boxes = segments.clone().map(|c| c.rect);
-                if let (Some(a), Some(b)) = (boxes.next(), boxes.next_back()) {
-                    p.fill_round_rect(
-                        RectF::from(Rect {
-                            right: b.right,
-                            bottom: b.bottom,
-                            ..a
-                        })
-                        .grow(self.px(2.)),
-                        self.px(6.),
-                        t.track,
-                    );
-                }
-                for c in segments.clone() {
-                    p.fill_round_rect(c.rect.into(), radius, self.fill(c));
-                }
-                if let Some(thumb) =
-                    super::super::looks::segment_thumb_rect(segments.map(|c| c.rect), at)
-                {
-                    self.raised(p, thumb, radius, 1.);
-                }
+                self.segment_track(p, segments, Some(at), self.px(6.));
             }
         }
         for c in controls {

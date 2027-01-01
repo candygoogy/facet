@@ -85,7 +85,7 @@ pub use looks::{
 pub(crate) use magnifier::prepare_magnifier;
 pub use magnifier::{
     Cells, ColorFormat, MAGNIFIER_CELLS, MAGNIFIER_FLIP, Magnifier, MagnifierGlide, MagnifierView,
-    Readout, cells_around, format_hex, magnifier, paint_magnifier, position_text,
+    Readout, cells_around, format_hex, magnifier, paint_magnifier, position_text, refresh_cells,
 };
 pub use marks_motion::{
     CropLook, CropMotion, LightFade, LineOpacity, MARKS_FADE, MARKS_GROW, MarksGhost,

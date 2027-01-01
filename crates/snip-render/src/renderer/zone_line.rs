@@ -44,32 +44,12 @@ impl Renderer {
     /// with nothing to show until it is painted ([`ZoneLine::paint`]) and placed.
     pub fn zone_line(&self, layers: &Layers) -> Result<ZoneLine, WinError> {
         self.dev().check()?;
-        let visual = || {
-            // SAFETY: a plain call on a live device.
-            unsafe { layers.device.CreateVisual() }.map_err(win("render: CreateVisual"))
-        };
-        let pieces = [
-            visual()?,
-            visual()?,
-            visual()?,
-            visual()?,
-            visual()?,
-            visual()?,
-            visual()?,
-            visual()?,
-        ];
-        for p in &pieces {
-            // SAFETY: plain calls on live objects of one device. A child goes in front of
-            // the siblings added before it; the pieces never overlap.
-            unsafe {
-                p.SetClip2(&D2D_RECT_F::default()).and_then(|()| {
-                    layers
-                        .highlight
-                        .AddVisual(p, false, None::<&IDCompositionVisual>)
-                })
-            }
-            .map_err(win("render: the zone line's pieces"))?;
-        }
+        let pieces = super::selection_line::pieces(layers)?;
+        super::selection_line::attach_pieces(
+            &layers.highlight,
+            &pieces,
+            "render: the zone line's pieces",
+        )?;
         Ok(ZoneLine {
             pieces,
             template: None,

@@ -272,7 +272,7 @@ struct AdaptiveThreshold {
     denom: u64,
     row_average_u32: Vec<u32>,
     row_average_u64: Vec<u64>,
-    row_black: Vec<bool>,
+    row_black: Vec<u8>,
     avg_v: u64,
     avg_u: u64,
 }
@@ -303,19 +303,35 @@ impl AdaptiveThreshold {
             } else {
                 vec![0; w]
             },
-            row_black: vec![false; w],
+            row_black: vec![0; w],
             avg_v: 0,
             avg_u: 0,
         }
     }
 
-    /// Computes one row of binarized pixels (`true` = black) into `self.row_black`.
+    /// Computes one row of binarized pixels (`1` = black) into `self.row_black`.
     ///
     /// Sweeps `fwd` (left-to-right) and `bwd` (right-to-left) together in two half-row loops so
     /// the two independent recurrence chains overlap in the CPU pipeline, while keeping the
     /// first half's writes disjoint (no `row_average.fill(0)`) and fusing thresholding into the
     /// second half.
     fn threshold_row(&mut self, row: &[u8], y: usize, flip: u8) {
+        if let Some(m) = self.decay32 {
+            let mut avg = (self.avg_u as u32, self.avg_v as u32);
+            threshold_row_single_u32(
+                row,
+                y,
+                flip,
+                m,
+                self.denom as u32,
+                &mut avg,
+                &mut self.row_average_u32,
+                &mut self.row_black,
+            );
+            self.avg_u = u64::from(avg.0);
+            self.avg_v = u64::from(avg.1);
+            return;
+        }
         let (mut fwd, mut bwd) = if y & 1 == 0 {
             (self.avg_u, self.avg_v)
         } else {
@@ -325,96 +341,47 @@ impl AdaptiveThreshold {
         let half = w / 2;
         let mid_off = w - half;
 
-        if let Some(m) = self.decay32 {
-            let denom = self.denom as u32;
-            let mut f = fwd as u32;
-            let mut b = bwd as u32;
-            let (row_l, row_r) = (&row[..half], &row[mid_off..]);
-            let (avg_l, avg_tail) = self.row_average_u32.split_at_mut(half);
-            let avg_r = &mut avg_tail[mid_off - half..];
-            for (((&rl, &rr), al), ar) in row_l
-                .iter()
-                .zip(row_r.iter().rev())
-                .zip(avg_l.iter_mut())
-                .zip(avg_r.iter_mut().rev())
-            {
-                let pl = u32::from(rl ^ flip);
-                let pr = u32::from(rr ^ flip);
-                f = ((u64::from(f) * m) >> 32) as u32 + pl;
-                b = ((u64::from(b) * m) >> 32) as u32 + pr;
-                *al = f;
-                *ar = b;
-            }
-            if w & 1 == 1 {
-                let pm = u32::from(row[half] ^ flip);
-                f = ((u64::from(f) * m) >> 32) as u32 + pm;
-                b = ((u64::from(b) * m) >> 32) as u32 + pm;
-                self.row_black[half] = (pm + 1) * denom <= (f + b) * 95;
-            }
-            let (blk_l, blk_tail) = self.row_black.split_at_mut(half);
-            let blk_r = &mut blk_tail[mid_off - half..];
-            for (((((&rr, &rl), &ar), &al), br), bl) in row_r
-                .iter()
-                .zip(row_l.iter().rev())
-                .zip(avg_r.iter())
-                .zip(avg_l.iter().rev())
-                .zip(blk_r.iter_mut())
-                .zip(blk_l.iter_mut().rev())
-            {
-                let pl = u32::from(rr ^ flip);
-                let pr = u32::from(rl ^ flip);
-                f = ((u64::from(f) * m) >> 32) as u32 + pl;
-                b = ((u64::from(b) * m) >> 32) as u32 + pr;
-                *br = (pl + 1) * denom <= (ar + f) * 95;
-                *bl = (pr + 1) * denom <= (al + b) * 95;
-            }
-            fwd = u64::from(f);
-            bwd = u64::from(b);
-        } else {
-            let denom = self.denom;
-            let s = self.s;
-            let s_minus_1 = self.s_minus_1;
-            macro_rules! run_row {
-                ($advance:expr) => {{
-                    let advance = $advance;
-                    for i in 0..half {
-                        let left = i;
-                        let right = w - 1 - i;
-                        fwd = advance(fwd, u64::from(row[left] ^ flip));
-                        bwd = advance(bwd, u64::from(row[right] ^ flip));
-                        self.row_average_u64[left] = fwd;
-                        self.row_average_u64[right] = bwd;
-                    }
-                    if w & 1 == 1 {
-                        let px = u64::from(row[half] ^ flip);
-                        fwd = advance(fwd, px);
-                        bwd = advance(bwd, px);
-                        self.row_black[half] = (px + 1) * denom <= (fwd + bwd) * 95;
-                    }
-                    for i in 0..half {
-                        let left = mid_off + i;
-                        let right = half - 1 - i;
-                        let px_l = u64::from(row[left] ^ flip);
-                        let px_r = u64::from(row[right] ^ flip);
-                        fwd = advance(fwd, px_l);
-                        bwd = advance(bwd, px_r);
-                        let sum_l = self.row_average_u64[left] + fwd;
-                        let sum_r = self.row_average_u64[right] + bwd;
-                        self.row_black[left] = (px_l + 1) * denom <= sum_l * 95;
-                        self.row_black[right] = (px_r + 1) * denom <= sum_r * 95;
-                    }
-                }};
-            }
+        let denom = self.denom;
+        let s = self.s;
+        let s_minus_1 = self.s_minus_1;
+        macro_rules! run_row {
+            ($advance:expr) => {{
+                let advance = $advance;
+                for i in 0..half {
+                    let left = i;
+                    let right = w - 1 - i;
+                    fwd = advance(fwd, u64::from(row[left] ^ flip));
+                    bwd = advance(bwd, u64::from(row[right] ^ flip));
+                    self.row_average_u64[left] = fwd;
+                    self.row_average_u64[right] = bwd;
+                }
+                if w & 1 == 1 {
+                    let px = u64::from(row[half] ^ flip);
+                    fwd = advance(fwd, px);
+                    bwd = advance(bwd, px);
+                    self.row_black[half] = u8::from((px + 1) * denom <= (fwd + bwd) * 95);
+                }
+                for i in 0..half {
+                    let left = mid_off + i;
+                    let right = half - 1 - i;
+                    let px_l = u64::from(row[left] ^ flip);
+                    let px_r = u64::from(row[right] ^ flip);
+                    fwd = advance(fwd, px_l);
+                    bwd = advance(bwd, px_r);
+                    let sum_l = self.row_average_u64[left] + fwd;
+                    let sum_r = self.row_average_u64[right] + bwd;
+                    self.row_black[left] = u8::from((px_l + 1) * denom <= sum_l * 95);
+                    self.row_black[right] = u8::from((px_r + 1) * denom <= sum_r * 95);
+                }
+            }};
+        }
 
-            if let Some(m) = self.decay64 {
-                run_row!(|avg: u64, px: u64| {
-                    ((u128::from(avg) * u128::from(m)) >> 64) as u64 + px
-                });
-            } else if s == 1 {
-                run_row!(|_avg: u64, px: u64| px);
-            } else {
-                run_row!(|avg: u64, px: u64| avg * s_minus_1 / s + px);
-            }
+        if let Some(m) = self.decay64 {
+            run_row!(|avg: u64, px: u64| { ((u128::from(avg) * u128::from(m)) >> 64) as u64 + px });
+        } else if s == 1 {
+            run_row!(|_avg: u64, px: u64| px);
+        } else {
+            run_row!(|avg: u64, px: u64| avg * s_minus_1 / s + px);
         }
 
         if y & 1 == 0 {
@@ -520,90 +487,17 @@ unsafe fn pack_row_avx2(row_black: &[u8], out_words: &mut [MaybeUninit<u64>]) {
 /// `x = w`).
 #[inline]
 fn scan_row_words(row: &[u64], w: usize) -> usize {
-    if w == 0 {
-        return 0;
-    }
-    let mut hits = 0usize;
-    let mut lb = [0usize; 5];
-    let mut last_black = (row[0] & 1) != 0;
-    let mut run = 0usize;
-    let mut changes = 0usize;
-    let mut base_x = 0usize;
-
-    let full_words = w / 64;
-    for &word in &row[..full_words] {
-        let uniform = if last_black { u64::MAX } else { 0 };
-        if word == uniform {
-            run += 64;
-            base_x += 64;
-            continue;
-        }
-        let prev = (word << 1) | u64::from(last_black);
-        let mut diff = word ^ prev;
-        let mut cursor = 0usize;
-        while diff != 0 {
-            let tz = diff.trailing_zeros() as usize;
-            run += tz - cursor;
-            if base_x + tz > 0 {
-                last_black = !last_black;
-                lb[0] = lb[1];
-                lb[1] = lb[2];
-                lb[2] = lb[3];
-                lb[3] = lb[4];
-                lb[4] = run;
-                run = 0;
-                changes += 1;
-                if !last_black && changes >= 5 && test_11311(&lb) {
-                    hits += 1;
-                }
-            }
-            cursor = tz;
-            diff &= diff - 1;
-        }
-        run += 64 - cursor;
-        base_x += 64;
-    }
-
-    let rem = w - full_words * 64;
-    if rem > 0 {
-        let mask = (1u64 << rem) - 1;
-        let word = row[full_words] & mask;
-        let prev = ((word << 1) | u64::from(last_black)) & mask;
-        let mut diff = (word ^ prev) & mask;
-        let mut cursor = 0usize;
-        while diff != 0 {
-            let tz = diff.trailing_zeros() as usize;
-            run += tz - cursor;
-            if base_x + tz > 0 {
-                last_black = !last_black;
-                lb[0] = lb[1];
-                lb[1] = lb[2];
-                lb[2] = lb[3];
-                lb[3] = lb[4];
-                lb[4] = run;
-                run = 0;
-                changes += 1;
-                if !last_black && changes >= 5 && test_11311(&lb) {
-                    hits += 1;
-                }
-            }
-            cursor = tz;
-            diff &= diff - 1;
-        }
-        run += rem - cursor;
-    }
-
-    if last_black {
-        lb[0] = lb[1];
-        lb[1] = lb[2];
-        lb[2] = lb[3];
-        lb[3] = lb[4];
-        lb[4] = run;
-        changes += 1;
-        if changes >= 5 && test_11311(&lb) {
+    let mut hits = 0;
+    let mut lengths = [0; 5];
+    let mut seen = 0usize;
+    row_runs(row, w, |_, len, black| {
+        lengths.rotate_left(1);
+        lengths[4] = len;
+        seen += 1;
+        if black && seen >= 5 && test_11311(&lengths) {
             hits += 1;
         }
-    }
+    });
     hits
 }
 
@@ -699,12 +593,9 @@ fn threshold_row_both_u32(
     }
 }
 
-/// Single-pass `decay32` threshold into `row_black` (used only on rare stripe-boundary fixup rows).
+/// Single-pass `decay32` threshold for sequential reads and stripe-boundary fixups.
 #[inline]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "single-pass fixup row kernel state"
-)]
+#[allow(clippy::too_many_arguments, reason = "single-pass row kernel state")]
 fn threshold_row_single_u32(
     row: &[u8],
     y: usize,
@@ -1006,25 +897,16 @@ fn threshold_both_parallel(
 
 /// Runs `rqrr` over the full-size binarised image `bits`. Feeding the full frame preserves
 /// `rqrr`'s perspective refinement (which scales adjustments by current translation terms, so
-/// cropping or shifting the origin can lose marginal codes or shift their bounds). `places` is
-/// how many places along its rows look like a finder, if they are counted: with fewer than 3
-/// no code can exist, and on large frames (or with many candidates) [`Regions`] checks both
-/// the lower bound (< 3 capstones: no QR grid can form) and the upper cap before allocating
-/// `rqrr`'s 1-byte-per-pixel [`PreparedImage`].
-fn detect_full(bits: &BitImage, w: usize, h: usize, places: Option<usize>) -> Vec<QrHit> {
-    if places.is_some_and(|n| n < 3) {
-        return Vec::new();
-    }
-    let few = places.is_some_and(|n| n <= MAX_FINDERS);
-    if !few || w.saturating_mul(h) >= PARALLEL_PIXELS {
-        match Regions::of(bits, w, h).check(w, h) {
-            RegionsCheck::TooFew => return Vec::new(),
-            RegionsCheck::TooMany => {
-                tracing::info!("qr: far more finder patterns than codes could hold; not read");
-                return Vec::new();
-            }
-            RegionsCheck::Run => {}
+/// cropping or shifting the origin can lose marginal codes or shift their bounds).
+/// Check the region budget before allocating the full [`PreparedImage`].
+fn detect_full(bits: &BitImage, w: usize, h: usize) -> Vec<QrHit> {
+    match Regions::of(bits, w, h).check(w, h) {
+        RegionsCheck::TooFew => return Vec::new(),
+        RegionsCheck::TooMany => {
+            tracing::info!("qr: far more finder patterns than codes could hold; not read");
+            return Vec::new();
         }
+        RegionsCheck::Run => {}
     }
     #[cfg(test)]
     tests::handed_over(bits, w, h);
@@ -1051,28 +933,28 @@ fn read_qr_parallel(bgra: &[u8], w: usize, h: usize) -> Option<Vec<QrHit>> {
     let (bits0, hits0, bits1, hits1) = threshold_both_parallel(bgra, w, h)?;
     let hits = match (hits0 >= 3, hits1 >= 3) {
         (false, false) => Vec::new(),
-        (true, false) => detect_full(&bits0, w, h, Some(hits0)),
-        (false, true) => detect_full(&bits1, w, h, Some(hits1)),
+        (true, false) => detect_full(&bits0, w, h),
+        (false, true) => detect_full(&bits1, w, h),
         (true, true) => {
             let normal = Mutex::new(None);
             let inverted = Mutex::new(None);
             let _ = snip_win::split_background(2, &|i| {
                 if i == 0 {
                     *normal.lock().unwrap_or_else(PoisonError::into_inner) =
-                        Some(detect_full(&bits0, w, h, Some(hits0)));
+                        Some(detect_full(&bits0, w, h));
                 } else {
                     *inverted.lock().unwrap_or_else(PoisonError::into_inner) =
-                        Some(detect_full(&bits1, w, h, Some(hits1)));
+                        Some(detect_full(&bits1, w, h));
                 }
             });
             let mut hits = normal
                 .into_inner()
                 .unwrap_or_else(PoisonError::into_inner)
-                .unwrap_or_else(|| detect_full(&bits0, w, h, Some(hits0)));
+                .unwrap_or_default();
             let light = inverted
                 .into_inner()
                 .unwrap_or_else(PoisonError::into_inner)
-                .unwrap_or_else(|| detect_full(&bits1, w, h, Some(hits1)));
+                .unwrap_or_default();
             hits.extend(light);
             hits
         }
@@ -1083,47 +965,47 @@ fn read_qr_parallel(bgra: &[u8], w: usize, h: usize) -> Option<Vec<QrHit>> {
 /// The codes `rqrr` finds in `luma` (`w`×`h`), each luma value XORed with `flip` first:
 /// the picture binarised as the fused path does it, then [`detect_full`].
 fn read_pass(luma: &[u8], w: usize, h: usize, flip: u8) -> Vec<QrHit> {
+    detect_full(&binarise(luma, w, h, flip), w, h)
+}
+fn binarise(luma: &[u8], w: usize, h: usize, flip: u8) -> BitImage {
     let row_words = w.div_ceil(64);
-    let mut words = vec![0u64; row_words * h];
+    let total = row_words * h;
+    let mut words = Vec::with_capacity(total);
     let mut thresh = AdaptiveThreshold::new(w);
-    for (y, out) in words.chunks_exact_mut(row_words).enumerate() {
+    for (y, out) in words.spare_capacity_mut()[..total]
+        .chunks_exact_mut(row_words)
+        .enumerate()
+    {
         thresh.threshold_row(&luma[y * w..(y + 1) * w], y, flip);
-        for (x, &black) in thresh.row_black.iter().enumerate() {
-            out[x >> 6] |= u64::from(black) << (x & 63);
-        }
+        pack_row(&thresh.row_black, out);
     }
-    detect_full(&BitImage { row_words, words }, w, h, None)
+    // SAFETY: pack_row writes every word of each complete row, including its partial last word.
+    unsafe { words.set_len(total) };
+    BitImage { row_words, words }
 }
 
-/// Calls `run(start, len, black)` for each run of one colour in row `y` of `bits`
-/// (`w` wide), left to right; uniform words are skipped whole.
-fn row_runs(bits: &BitImage, y: usize, w: usize, mut run: impl FnMut(usize, usize, bool)) {
-    let row = &bits.words[y * bits.row_words..(y + 1) * bits.row_words];
-    let mut start = 0usize;
-    let mut black = row.first().is_some_and(|w0| w0 & 1 != 0);
-    let mut x = 0usize;
-    while x < w {
-        let word = row[x >> 6];
-        let bit = x & 63;
+/// Visits the runs from left to right, skipping uniform words whole.
+#[inline]
+fn row_runs(row: &[u64], w: usize, mut run: impl FnMut(usize, usize, bool)) {
+    let mut start = 0;
+    let mut black = row.first().is_some_and(|word| word & 1 != 0);
+    for (i, &word) in row.iter().enumerate() {
+        let base = i * 64;
         let uniform = if black { u64::MAX } else { 0 };
-        if bit == 0 && word == uniform && x + 64 <= w {
-            x += 64;
+        if word == uniform {
             continue;
         }
-        // The next pixel of the other colour in this word, if any.
-        let other = (word ^ uniform) >> bit;
-        if other == 0 {
-            x = (x - bit + 64).min(w);
-            continue;
+        let mut changes = word ^ ((word << 1) | u64::from(black));
+        while changes != 0 {
+            let x = base + changes.trailing_zeros() as usize;
+            if x >= w {
+                break;
+            }
+            run(start, x - start, black);
+            start = x;
+            black = !black;
+            changes &= changes - 1;
         }
-        let next = (x + other.trailing_zeros() as usize).min(w);
-        if next >= w {
-            break;
-        }
-        run(start, next - start, black);
-        start = next;
-        black = !black;
-        x = next;
     }
     if w > start {
         run(start, w - start, black);
@@ -1178,7 +1060,8 @@ impl Regions {
             let mut lengths = [0usize; 5];
             let mut seen = 0usize;
             let mut i = 0usize;
-            row_runs(bits, y, w, |start, len, black| {
+            let row = &bits.words[y * bits.row_words..(y + 1) * bits.row_words];
+            row_runs(row, w, |start, len, black| {
                 lengths.rotate_left(1);
                 lengths[4] = len;
                 seen += 1;
@@ -1432,7 +1315,7 @@ mod tests {
                     if x == 0 {
                         thresh.threshold_row(&luma[y * w..(y + 1) * w], y, flip);
                     }
-                    thresh.row_black[x]
+                    thresh.row_black[x] != 0
                 });
                 for y in 0..h {
                     for x in 0..w {
@@ -1524,16 +1407,7 @@ mod tests {
     fn bits_of(b: &Bitmap) -> BitImage {
         let (w, h) = (b.size.w as usize, b.size.h as usize);
         let luma = bgra_to_luma(&b.bgra);
-        let row_words = w.div_ceil(64);
-        let mut words = vec![0u64; row_words * h];
-        let mut thresh = AdaptiveThreshold::new(w);
-        for (y, out) in words.chunks_exact_mut(row_words).enumerate() {
-            thresh.threshold_row(&luma[y * w..(y + 1) * w], y, 0);
-            for (x, &black) in thresh.row_black.iter().enumerate() {
-                out[x >> 6] |= u64::from(black) << (x & 63);
-            }
-        }
-        BitImage { row_words, words }
+        binarise(&luma, w, h, 0)
     }
 
     /// The pictures handed to `rqrr` in this process: their sizes, and how many of their rows
@@ -1695,7 +1569,7 @@ mod tests {
             );
             // The cap takes nothing away: the read finds what `rqrr` alone finds.
             let alone = rqrr_alone(&bits, w as usize, h as usize);
-            let ours = texts_of(detect_full(&bits, w as usize, h as usize, None));
+            let ours = texts_of(detect_full(&bits, w as usize, h as usize));
             assert_eq!(ours, alone, "{w}x{h}");
             let read = texts_of(read_qr(&b));
             assert!(alone.iter().all(|t| read.contains(t)), "{w}x{h}: {read:?}");

@@ -336,30 +336,40 @@ impl MagnifierView<'_> {
 /// such as the virtual desktop's). Pixels outside `source` are transparent.
 pub fn cells_around(source: &Bitmap, origin: Point, at: Point) -> Bitmap {
     let n = MAGNIFIER_CELLS;
-    let half = (n / 2) as i32;
     let mut out = Bitmap::new(Size { w: n, h: n });
-    let (sw, sh) = (source.size.w as i64, source.size.h as i64);
-    for row in 0..n {
-        let sy = i64::from(at.y) - i64::from(origin.y) + i64::from(row as i32 - half);
-        if sy < 0 || sy >= sh {
-            continue;
-        }
-        for col in 0..n {
-            let sx = i64::from(at.x) - i64::from(origin.x) + i64::from(col as i32 - half);
-            if sx < 0 || sx >= sw {
-                continue;
-            }
-            let from = ((sy * sw + sx) * 4) as usize;
-            let to = ((row * n + col) * 4) as usize;
-            if let (Some(src), Some(dst)) = (
-                source.bgra.get(from..from + 4),
-                out.bgra.get_mut(to..to + 4),
-            ) {
-                dst.copy_from_slice(src);
+    refresh_cells(source, origin, at, &mut out);
+    out
+}
+
+/// Fills a magnifier bitmap as in [`cells_around`], returning whether its pixels changed.
+pub fn refresh_cells(source: &Bitmap, origin: Point, at: Point, cells: &mut Bitmap) -> bool {
+    const N: usize = MAGNIFIER_CELLS as usize;
+    if cells.bgra.len() != N * N * 4 {
+        return false;
+    }
+    let mut next = [0; N * N * 4];
+    let (width, height) = (i64::from(source.size.w), i64::from(source.size.h));
+    let n = i64::from(MAGNIFIER_CELLS);
+    let x = i64::from(at.x) - i64::from(origin.x) - n / 2;
+    let y = i64::from(at.y) - i64::from(origin.y) - n / 2;
+    let left = x.max(0);
+    let right = (x + n).min(width);
+    if left < right {
+        let bytes = ((right - left) * 4) as usize;
+        for row in y.max(0)..(y + n).min(height) {
+            let from = ((row * width + left) * 4) as usize;
+            let to = (((row - y) * n + left - x) * 4) as usize;
+            if let Some(row) = source.bgra.get(from..) {
+                let count = bytes.min(row.len() & !3);
+                next[to..to + count].copy_from_slice(&row[..count]);
             }
         }
     }
-    out
+    if cells.bgra == next {
+        return false;
+    }
+    cells.bgra.copy_from_slice(&next);
+    true
 }
 
 /// Paints `m` with the pixels of `source` (an 11 × 11 bitmap from [`cells_around`]; its

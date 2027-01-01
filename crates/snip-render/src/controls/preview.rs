@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 use snip_geometry::{Bitmap, Point, Rect, RectF, Size, dip_to_px};
 
 use super::ControlState;
-use super::paint::{acrylic_layers, fade, mix};
-use crate::easing::{decelerate, decelerate_inverse};
+use super::paint::{fade, mix};
+use crate::easing::decelerate;
 use crate::painter::{ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT};
 use crate::renderer::{Image, Renderer};
 use snip_win::{SaveFailure, WinError, sum_rows_u16};
@@ -1187,21 +1187,19 @@ pub struct PreviewBlend {
     pub t: f32,
 }
 
-/// One control's look and the blend into it.
-#[derive(Debug, Clone, Copy)]
-struct Track {
-    action: PreviewAction,
-    from: ControlState,
-    to: ControlState,
-    since: Instant,
-}
-
 /// The looks of the card's controls over time: presses show at once, hover blends
 /// over [`PREVIEW_BLEND`] on decelerate; one turned back halfway goes back from where it
 /// got to.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct PreviewLooks {
-    tracks: Vec<Track>,
+    tracks: super::Looks<PreviewAction, ControlState>,
+}
+impl Default for PreviewLooks {
+    fn default() -> Self {
+        Self {
+            tracks: super::Looks::new(true, super::button_pace),
+        }
+    }
 }
 
 impl PreviewLooks {
@@ -1216,49 +1214,17 @@ impl PreviewLooks {
         animate: bool,
     ) -> bool {
         let actions = std::iter::once(PreviewAction::Dismissed)
-            .chain(layout.buttons.iter().map(|b| b.action))
-            .collect::<Vec<_>>();
-        // Controls that are no longer on the card.
-        self.tracks.retain(|t| actions.contains(&t.action));
+            .chain(layout.buttons.iter().map(|b| b.action));
+        self.tracks.retain(|a| actions.clone().any(|key| key == *a));
         let mut changed = false;
         for action in actions {
-            let to = look_of(hover, pressed, action);
-            let i = match self.tracks.iter().position(|t| t.action == action) {
-                Some(i) => i,
-                None if to == ControlState::Normal => continue,
-                None => {
-                    self.tracks.push(Track {
-                        action,
-                        from: ControlState::Normal,
-                        to: ControlState::Normal,
-                        since: now,
-                    });
-                    self.tracks.len() - 1
-                }
-            };
-            let t = &mut self.tracks[i];
-            if t.to == to {
-                continue;
-            }
-            changed = true;
-            if !animate || super::button_pace(t.to, to).is_zero() {
-                t.from = to;
-                t.to = to;
-                t.since = now;
-                continue;
-            }
-            // Turned back before the blend ended: from where it got to.
-            let elapsed = now.saturating_duration_since(t.since);
-            let since = if to == t.from && t.from != t.to && elapsed < PREVIEW_BLEND {
-                let reached = decelerate(elapsed.as_secs_f32() / PREVIEW_BLEND.as_secs_f32());
-                let back = PREVIEW_BLEND.mul_f32(decelerate_inverse(1.0 - reached));
-                now.checked_sub(back).unwrap_or(now)
-            } else {
-                now
-            };
-            t.from = t.to;
-            t.to = to;
-            t.since = since;
+            changed |= self.tracks.set_from(
+                action,
+                look_of(hover, pressed, action),
+                Some(ControlState::Normal),
+                now,
+                animate,
+            );
         }
         changed
     }
@@ -1269,22 +1235,14 @@ impl PreviewLooks {
             return Vec::new();
         }
         self.tracks
-            .iter()
-            .filter(|t| t.from != t.to)
-            .filter_map(|t| {
-                let elapsed = now.saturating_duration_since(t.since);
-                (elapsed < PREVIEW_BLEND).then(|| PreviewBlend {
-                    action: t.action,
-                    from: t.from,
-                    t: decelerate(elapsed.as_secs_f32() / PREVIEW_BLEND.as_secs_f32()),
-                })
-            })
+            .timed_blends(now)
+            .map(|(action, from, t)| PreviewBlend { action, from, t })
             .collect()
     }
 
     /// Whether a blend still runs at `now`.
     pub fn running(&self, now: Instant, animate: bool) -> bool {
-        !self.blends_at(now, animate).is_empty()
+        animate && self.tracks.timed_blends(now).next().is_some()
     }
 }
 
@@ -1297,26 +1255,10 @@ pub fn replace_progress(since: Instant, now: Instant) -> f32 {
 
 /// The colours of one theme.
 struct Theme {
-    /// AcrylicBackgroundFillColorDefault's tint, as the opaque fallback.
-    solid: [u8; 4],
-    /// SurfaceStrokeColorFlyout.
-    surface_stroke: [u8; 4],
-    /// TextFillColorPrimary.
-    text: [u8; 4],
-    /// TextFillColorSecondary.
-    text_secondary: [u8; 4],
-    /// SystemFillColorSuccess.
-    success: [u8; 4],
-    /// SystemFillColorCaution.
-    caution: [u8; 4],
     /// The mark on a status circle (TextFillColorInverse).
     on_status: [u8; 4],
     /// TextOnAccentFillColorPrimary.
     on_accent: [u8; 4],
-    /// SubtleFillColorSecondary and SubtleFillColorTertiary: the close button hovered and
-    /// pressed.
-    subtle_hover: [u8; 4],
-    subtle_pressed: [u8; 4],
     /// ControlFillColorDefault, Secondary and Tertiary: a standard button at rest,
     /// hovered and pressed.
     control: [u8; 4],
@@ -1334,7 +1276,6 @@ struct Theme {
     /// TextOnAccentFillColorDisabled: a disabled standard or accent button.
     control_disabled: [u8; 4],
     accent_disabled: [u8; 4],
-    text_disabled: [u8; 4],
     on_accent_disabled: [u8; 4],
 }
 
@@ -1346,16 +1287,8 @@ fn card_theme(dark: bool) -> Theme {
         return if dark { DARK } else { LIGHT };
     };
     Theme {
-        solid: c.window,
-        surface_stroke: c.text,
-        text: c.text,
-        text_secondary: c.text,
-        success: c.text,
-        caution: c.text,
         on_status: c.window,
         on_accent: c.highlight_text,
-        subtle_hover: c.highlight,
-        subtle_pressed: c.highlight,
         control: c.button,
         control_hover: c.highlight,
         control_pressed: c.highlight,
@@ -1366,22 +1299,13 @@ fn card_theme(dark: bool) -> Theme {
         media_stroke: c.text,
         control_disabled: c.button,
         accent_disabled: c.button,
-        text_disabled: c.gray,
         on_accent_disabled: c.gray,
     }
 }
 
 const DARK: Theme = Theme {
-    solid: [0x2c, 0x2c, 0x2c, 0xff],
-    surface_stroke: [0x75, 0x75, 0x75, 0x66],
-    text: [0xff, 0xff, 0xff, 0xff],
-    text_secondary: [0xff, 0xff, 0xff, 0xc8],
-    success: [0x5f, 0xcb, 0x6c, 0xff],
-    caution: [0x00, 0xe1, 0xfc, 0xff],
     on_status: [0x00, 0x00, 0x00, 0xff],
     on_accent: [0x00, 0x00, 0x00, 0xff],
-    subtle_hover: [0xff, 0xff, 0xff, 0x0f],
-    subtle_pressed: [0xff, 0xff, 0xff, 0x0b],
     control: [0xff, 0xff, 0xff, 0x0f],
     control_hover: [0xff, 0xff, 0xff, 0x15],
     control_pressed: [0xff, 0xff, 0xff, 0x08],
@@ -1392,21 +1316,12 @@ const DARK: Theme = Theme {
     media_stroke: [0xff, 0xff, 0xff, 0x1a],
     control_disabled: [0xff, 0xff, 0xff, 0x0b],
     accent_disabled: [0xff, 0xff, 0xff, 0x28],
-    text_disabled: [0xff, 0xff, 0xff, 0x5d],
     on_accent_disabled: [0xff, 0xff, 0xff, 0x87],
 };
 
 const LIGHT: Theme = Theme {
-    solid: [0xfc, 0xfc, 0xfc, 0xff],
-    surface_stroke: [0x00, 0x00, 0x00, 0x1a],
-    text: [0x00, 0x00, 0x00, 0xe4],
-    text_secondary: [0x00, 0x00, 0x00, 0x9b],
-    success: [0x0f, 0x7b, 0x0f, 0xff],
-    caution: [0x00, 0x5d, 0x9d, 0xff],
     on_status: [0xff, 0xff, 0xff, 0xff],
     on_accent: [0xff, 0xff, 0xff, 0xff],
-    subtle_hover: [0x00, 0x00, 0x00, 0x0a],
-    subtle_pressed: [0x00, 0x00, 0x00, 0x06],
     control: [0xff, 0xff, 0xff, 0xb3],
     control_hover: [0xf9, 0xf9, 0xf9, 0x80],
     control_pressed: [0xf9, 0xf9, 0xf9, 0x4d],
@@ -1417,7 +1332,6 @@ const LIGHT: Theme = Theme {
     media_stroke: [0x00, 0x00, 0x00, 0x1a],
     control_disabled: [0xf9, 0xf9, 0xf9, 0x4d],
     accent_disabled: [0x00, 0x00, 0x00, 0x37],
-    text_disabled: [0x00, 0x00, 0x00, 0x5c],
     on_accent_disabled: [0xff, 0xff, 0xff, 0xff],
 };
 
@@ -1447,13 +1361,11 @@ fn blend_of(view: &PreviewView<'_>, action: PreviewAction) -> Option<(ControlSta
 }
 
 /// The close button's fill and glyph colour in `state` (a subtle button).
-fn close_colors(t: &Theme, state: ControlState) -> ([u8; 4], [u8; 4]) {
-    // On a contrast theme's Highlight fill, its HighlightText.
-    let on_fill = |ink| crate::contrast::current().map_or(ink, |c| c.highlight_text);
+fn close_colors(t: &super::paint::Theme, state: ControlState) -> ([u8; 4], [u8; 4]) {
     match state {
-        ControlState::Hovered => (t.subtle_hover, on_fill(t.text)),
-        ControlState::Pressed => (t.subtle_pressed, on_fill(t.text_secondary)),
-        _ => ([0, 0, 0, 0], t.text_secondary),
+        ControlState::Hovered => (t.hover, t.on_fill(t.icon)),
+        ControlState::Pressed => (t.pressed, t.on_fill(t.icon_secondary)),
+        _ => ([0, 0, 0, 0], t.icon_secondary),
     }
 }
 
@@ -1534,26 +1446,24 @@ fn paint_thumb(p: &mut Painter<'_>, l: &PreviewLayout, image: &Image) {
 
 /// The card's surface under its content.
 fn paint_surface(p: &mut Painter<'_>, view: &PreviewView<'_>) {
-    let t = &card_theme(view.dark);
     let l = view.layout;
     let card = RectF::from(l.card);
     let radius = dip_to_px(CARD_RADIUS_DIP, l.scale_percent) as f32;
-    if super::paint::contrast_surface(p, card, radius, l.scale_percent) {
-        return;
-    }
-    match view.surface {
-        Surface::System => acrylic_layers(p, card, radius, view.dark),
-        Surface::SystemFlat => {}
-        Surface::Solid => {
-            p.fill_round_rect(card, radius, t.solid);
-            p.stroke_round_rect(card.grow(-0.5), radius - 0.5, 1.0, t.surface_stroke);
-        }
-    }
+    super::paint::window_surface(
+        p,
+        card,
+        radius,
+        l.scale_percent,
+        view.dark,
+        view.surface,
+        1.0,
+    );
 }
 
 /// The card's content: picture, status, texts, close button and buttons.
 fn paint_content(p: &mut Painter<'_>, view: &PreviewView<'_>) {
     let t = &card_theme(view.dark);
+    let common = super::paint::theme(view.dark);
     let l = view.layout;
     let px = |dip: f32| dip_to_px(dip, l.scale_percent) as f32;
     let control_radius = px(CONTROL_RADIUS_DIP);
@@ -1577,8 +1487,8 @@ fn paint_content(p: &mut Painter<'_>, view: &PreviewView<'_>) {
     // The status icon: a coloured circle with a mark on it.
     let icon = RectF::from(l.icon);
     let (circle, mark) = match c.status {
-        Status::Success => (t.success, STATUS_CHECK),
-        Status::Caution => (t.caution, STATUS_EXCLAMATION),
+        Status::Success => (common.success, STATUS_CHECK),
+        Status::Caution => (common.caution, STATUS_EXCLAMATION),
     };
     p.text(STATUS_CIRCLE, icon, &glyph(GLYPH_DIP), circle);
     p.text(mark, icon, &glyph(GLYPH_DIP), t.on_status);
@@ -1588,22 +1498,22 @@ fn paint_content(p: &mut Painter<'_>, view: &PreviewView<'_>) {
         c.title,
         RectF::from(l.title),
         &text_style(l.scale_percent, 600),
-        t.text,
+        common.icon,
         1,
     );
     p.text_lines(
         c.message,
         RectF::from(l.message),
         &text_style(l.scale_percent, 400),
-        t.text_secondary,
+        common.icon_secondary,
         c.message_lines,
     );
 
     // The close button (a subtle button).
     let close = RectF::from(l.close);
-    let (mut fill, mut close_color) = close_colors(t, look(view, PreviewAction::Dismissed));
+    let (mut fill, mut close_color) = close_colors(common, look(view, PreviewAction::Dismissed));
     if let Some((from, k)) = blend_of(view, PreviewAction::Dismissed) {
-        let (from_fill, from_color) = close_colors(t, from);
+        let (from_fill, from_color) = close_colors(common, from);
         fill = mix(from_fill, fill, k);
         close_color = mix(from_color, close_color, k);
     }
@@ -1695,10 +1605,11 @@ fn push_button_colors(
             ControlState::Disabled => t.control_disabled,
             ControlState::Normal | ControlState::Checked => t.control,
         };
+        let common = super::paint::theme(dark);
         let fg = match state {
-            ControlState::Pressed => t.text_secondary,
-            ControlState::Disabled => t.text_disabled,
-            _ => t.text,
+            ControlState::Pressed => common.icon_secondary,
+            ControlState::Disabled => common.icon_disabled,
+            _ => common.icon,
         };
         PushButtonColors {
             fill,

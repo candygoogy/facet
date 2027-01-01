@@ -7,19 +7,19 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AccessibleAction, Anchor, AnyElement, App, Div, Edges, ElementId, Hsla, InteractiveElement,
-    Interactivity, IntoElement, KeyDownEvent, MouseButton, ParentElement, RenderOnce, Role,
-    SharedString, Stateful, StatefulInteractiveElement, StyleRefinement, Styled, Window, anchored,
-    canvas, deferred, div, point, px,
+    Anchor, AnyElement, App, Div, Edges, ElementId, Hsla, InteractiveElement, Interactivity,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement, RenderOnce, Role, SharedString,
+    Stateful, StatefulInteractiveElement, StyleRefinement, Styled, Window, anchored, canvas,
+    deferred, div, point, px,
 };
 
 use crate::theme::{RADIUS_CONTROL, palette};
 use crate::widgets::controls::{
     ACCENT_HOVER, ACCENT_PRESS, control_bevel, focus_ring, shows_focus,
 };
-use crate::widgets::facet_menu::{MenuEntry, Opening, PopupSlot, render_surface};
+use crate::widgets::facet_menu::{MenuEntry, Opening, PopupSlot, render_surface, trigger_actions};
 use crate::widgets::icon::glyph;
-use crate::widgets::motion::{chevron_dip, faded};
+use crate::widgets::motion::{chevron_dip, faded, set_hover_field, track_pressed_field};
 use crate::widgets::tooltip::{tip, tip_delay_in};
 
 /// Builds a menu's entries whenever the menu is open.
@@ -154,12 +154,8 @@ impl RenderOnce for FacetMenuButton {
 
         let slot_click = slot.clone();
         let slot_key = slot.clone();
-        let slot_a11y_click = slot.clone();
-        let slot_a11y_expand = slot.clone();
-        let slot_a11y_collapse = slot.clone();
         let entries_key = Rc::clone(&self.entries);
-        let entries_a11y_click = Rc::clone(&self.entries);
-        let entries_a11y_expand = Rc::clone(&self.entries);
+        let entries_a11y = Rc::clone(&self.entries);
         let trigger = self
             .button
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -178,28 +174,10 @@ impl RenderOnce for FacetMenuButton {
                 slot_key.update(cx, |s, cx| s.open_with(first, window, cx));
                 window.refresh();
             })
-            .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                let was_open = slot_a11y_click.read(cx).open;
-                if was_open {
-                    slot_a11y_click.update(cx, |s, _| s.close());
-                } else {
-                    let first = initial_enabled_ix(&entries_a11y_click(cx), false);
-                    slot_a11y_click.update(cx, |s, cx| s.open_with(first, window, cx));
-                }
-                window.refresh();
-            })
-            .on_a11y_action(AccessibleAction::Expand, move |_, window, cx| {
-                if !slot_a11y_expand.read(cx).open {
-                    let first = initial_enabled_ix(&entries_a11y_expand(cx), false);
-                    slot_a11y_expand.update(cx, |s, cx| s.open_with(first, window, cx));
-                    window.refresh();
-                }
-            })
-            .on_a11y_action(AccessibleAction::Collapse, move |_, window, cx| {
-                if slot_a11y_collapse.read(cx).open {
-                    slot_a11y_collapse.update(cx, |s, _| s.close());
-                    window.refresh();
-                }
+            .map(|this| {
+                trigger_actions(this, &slot, move |cx| {
+                    initial_enabled_ix(&entries_a11y(cx), false)
+                })
             })
             .child(
                 canvas(
@@ -356,10 +334,6 @@ impl RenderOnce for MenuButton {
             0.0
         };
         let delay = tip_delay_in(cx);
-        let s_hover = slot.clone();
-        let s_down = slot.clone();
-        let s_up = slot.clone();
-        let s_out = slot;
         let hc_lit = p.high_contrast
             && self.kind != MenuButtonKind::SplitAccent
             && (hovered || is_pressed || (standard && open));
@@ -410,29 +384,19 @@ impl RenderOnce for MenuButton {
                     .tooltip_show_delay(delay)
             })
             .track_focus(&focus)
-            .on_hover(move |over, window, cx| {
-                if s_hover.read(cx).trigger_hovered != *over {
-                    s_hover.update(cx, |s, _| s.trigger_hovered = *over);
-                    window.refresh();
-                }
-            })
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                if !s_down.read(cx).trigger_pressed {
-                    s_down.update(cx, |s, _| s.trigger_pressed = true);
-                    window.refresh();
-                }
-            })
-            .on_mouse_up(MouseButton::Left, move |_, window, cx| {
-                if s_up.read(cx).trigger_pressed {
-                    s_up.update(cx, |s, _| s.trigger_pressed = false);
-                    window.refresh();
-                }
-            })
-            .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
-                if s_out.read(cx).trigger_pressed {
-                    s_out.update(cx, |s, _| s.trigger_pressed = false);
-                    window.refresh();
-                }
+            .on_hover(set_hover_field(
+                slot.clone(),
+                |s| s.trigger_hovered,
+                |s, b| s.trigger_hovered = b,
+            ))
+            .map(|this| {
+                track_pressed_field(
+                    this,
+                    &slot,
+                    |s| s.trigger_pressed,
+                    |s, b| s.trigger_pressed = b,
+                    true,
+                )
             })
             .when(standard, |this| {
                 this.border_1()

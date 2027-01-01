@@ -277,41 +277,6 @@ fn paint_parts_into(
         return paint_into(r, image.size(), Some(image), doc, origin, bounds);
     }
     let has_blur = doc.objects().any(|(_, o)| matches!(o, Object::Blur(_)));
-    if !has_blur {
-        let mut target = r.offscreen(bounds.size())?;
-        let mut p = target.begin()?;
-        p.clear([0, 0, 0, 0]);
-        for &(image, at) in parts {
-            let s = image.size();
-            let left = (at.x - bounds.left) as f32;
-            let top = (at.y - bounds.top) as f32;
-            p.bitmap(
-                image,
-                Rect {
-                    left: 0,
-                    top: 0,
-                    right: s.w as i32,
-                    bottom: s.h as i32,
-                },
-                RectF {
-                    left,
-                    top,
-                    right: left + s.w as f32,
-                    bottom: top + s.h as f32,
-                },
-            );
-        }
-        let view = ViewTransform {
-            scale: 1.0,
-            offset: PointF {
-                x: -bounds.left as f32,
-                y: -bounds.top as f32,
-            },
-        };
-        paint_document(&mut p, None, doc, None, None, view);
-        p.finish()?;
-        return Ok(target);
-    }
     let size = bounds.size();
     let mut joined = r.offscreen(size)?;
     let mut p = joined.begin()?;
@@ -335,6 +300,18 @@ fn paint_parts_into(
                 bottom: top + s.h as f32,
             },
         );
+    }
+    if !has_blur {
+        let view = ViewTransform {
+            scale: 1.0,
+            offset: PointF {
+                x: -bounds.left as f32,
+                y: -bounds.top as f32,
+            },
+        };
+        paint_document(&mut p, None, doc, None, None, view);
+        p.finish()?;
+        return Ok(joined);
     }
     p.finish()?;
     let picture = joined.as_image();

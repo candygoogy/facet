@@ -31,7 +31,7 @@ use snip_win::WinError;
 use super::flyout::Behind;
 use super::magnifier::ColorFormat;
 use super::motion::landed_left;
-use super::paint::{SHADOW_REACH_DIP, acrylic_layers, panel, theme};
+use super::paint::{SHADOW_REACH_DIP, panel, theme};
 use super::preview::Surface;
 use crate::easing::decelerate;
 use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT, Under};
@@ -734,10 +734,6 @@ pub struct ToastView<'a> {
 
 /// The colours of one theme.
 pub(super) struct Theme {
-    /// AcrylicBackgroundFillColorDefault's tint, as the opaque fallback.
-    solid: [u8; 4],
-    /// SurfaceStrokeColorFlyout.
-    surface_stroke: [u8; 4],
     /// TextFillColorPrimary.
     pub(super) text: [u8; 4],
     /// SystemFillColorSuccess.
@@ -760,8 +756,6 @@ pub(super) struct Theme {
 pub(super) fn toast_theme(dark: bool, contrast: Option<crate::contrast::Contrast>) -> Theme {
     match contrast {
         Some(c) => Theme {
-            solid: c.window,
-            surface_stroke: c.text,
             text: c.text,
             success: c.text,
             note: c.text,
@@ -777,8 +771,6 @@ pub(super) fn toast_theme(dark: bool, contrast: Option<crate::contrast::Contrast
 
 /// The card's values (`controls::preview`), so both read alike.
 const DARK: Theme = Theme {
-    solid: [0x2c, 0x2c, 0x2c, 0xff],
-    surface_stroke: [0x75, 0x75, 0x75, 0x66],
     text: [0xff, 0xff, 0xff, 0xff],
     success: [0x5f, 0xcb, 0x6c, 0xff],
     note: [0xff, 0xcd, 0x60, 0xff],
@@ -789,8 +781,6 @@ const DARK: Theme = Theme {
 };
 
 const LIGHT: Theme = Theme {
-    solid: [0xfc, 0xfc, 0xfc, 0xff],
-    surface_stroke: [0x00, 0x00, 0x00, 0x1a],
     text: [0x00, 0x00, 0x00, 0xe4],
     success: [0x0f, 0x7b, 0x0f, 0xff],
     note: [0xb8, 0x5f, 0x00, 0xff],
@@ -810,27 +800,10 @@ pub fn paint_toast(p: &mut Painter<'_>, view: &ToastView<'_>) {
 /// Paints only the surface of [`paint_toast`]'s toast (its acrylic layers or its opaque
 /// fill and edge), without its icon and text: under a newer toast's cross-fade.
 pub fn paint_toast_surface(p: &mut Painter<'_>, view: &ToastView<'_>) {
-    let t = &toast_theme(view.dark, crate::contrast::current());
     let l = view.layout;
     let r = RectF::from(l.toast);
     let radius = dip_to_px(RADIUS_DIP, l.scale_percent) as f32;
-    if super::paint::contrast_surface(p, r, radius, l.scale_percent) {
-        return;
-    }
-    match view.surface {
-        Surface::System => acrylic_layers(p, r, radius, view.dark),
-        Surface::SystemFlat => {}
-        Surface::Solid => {
-            p.fill_round_rect(r, radius, t.solid);
-            let inner = RectF {
-                left: r.left + 0.5,
-                top: r.top + 0.5,
-                right: r.right - 0.5,
-                bottom: r.bottom - 0.5,
-            };
-            p.stroke_round_rect(inner, radius - 0.5, 1.0, t.surface_stroke);
-        }
-    }
+    super::paint::window_surface(p, r, radius, l.scale_percent, view.dark, view.surface, 1.0);
 }
 
 /// The icon and the text of `message` laid out by `l`: for a colour, its swatch in the
@@ -893,12 +866,7 @@ fn paint_swatch(p: &mut Painter<'_>, r: RectF, color: [u8; 4], radius: f32, edge
     let [b, g, red, _] = color;
     p.fill_round_rect(r, radius, [b, g, red, 0xff]);
     let half = edge / 2.0;
-    let inner = RectF {
-        left: r.left + half,
-        top: r.top + half,
-        right: r.right - half,
-        bottom: r.bottom - half,
-    };
+    let inner = r.grow(-half);
     p.stroke_round_rect(inner, radius - half, edge, t.swatch_edge);
 }
 

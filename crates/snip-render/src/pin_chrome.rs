@@ -1480,6 +1480,21 @@ impl Renderer {
     }
 }
 
+fn set_scale(
+    transform: &IDCompositionScaleTransform,
+    animation: Option<&IDCompositionAnimation>,
+) -> windows::core::Result<()> {
+    // SAFETY: The live transform copies an animation from the same device.
+    unsafe {
+        if let Some(a) = animation {
+            transform.SetScaleX(a)?;
+            transform.SetScaleY(a)
+        } else {
+            transform.SetScaleX2(1.0)?;
+            transform.SetScaleY2(1.0)
+        }
+    }
+}
 impl PinChrome {
     /// The margin its window takes each side of the pin, in pixels.
     pub fn margin(&self) -> i32 {
@@ -1632,32 +1647,26 @@ impl PinChrome {
             _ => None,
         };
         let run = || -> windows::core::Result<()> {
-            // SAFETY: plain calls on live objects of one device; the animations are copied.
-            unsafe {
-                if animate {
-                    let a = compositor_animation(
-                        &self.device,
-                        &curve.lerp(diameter(was) / diameter(small), 1.0),
-                    )?;
-                    self.size_scale.SetScaleX(&a)?;
-                    self.size_scale.SetScaleY(&a)?;
-                } else {
-                    self.size_scale.SetScaleX2(1.0)?;
-                    self.size_scale.SetScaleY2(1.0)?;
-                }
-                match button {
-                    Some((ratio, x, y)) => {
-                        let a = compositor_animation(&self.device, &curve.lerp(ratio, 1.0))?;
+            if animate {
+                let a = compositor_animation(
+                    &self.device,
+                    &curve.lerp(diameter(was) / diameter(small), 1.0),
+                )?;
+                set_scale(&self.size_scale, Some(&a))?;
+            } else {
+                set_scale(&self.size_scale, None)?;
+            }
+            match button {
+                Some((ratio, x, y)) => {
+                    let a = compositor_animation(&self.device, &curve.lerp(ratio, 1.0))?;
+                    // SAFETY: The centre is set on a live transform before attaching the animation.
+                    unsafe {
                         self.button_scale.SetCenterX2(x)?;
                         self.button_scale.SetCenterY2(y)?;
-                        self.button_scale.SetScaleX(&a)?;
-                        self.button_scale.SetScaleY(&a)
                     }
-                    None => {
-                        self.button_scale.SetScaleX2(1.0)?;
-                        self.button_scale.SetScaleY2(1.0)
-                    }
+                    set_scale(&self.button_scale, Some(&a))
                 }
+                None => set_scale(&self.button_scale, None),
             }
         };
         run().map_err(win("render: pin chrome size"))
@@ -1744,23 +1753,11 @@ impl PinChrome {
         let scale_to = |curve: Option<&CubicCurve>| -> Result<(), WinError> {
             self.badge_scale_curve
                 .replace(curve.map(|c| (c.clone(), Instant::now())));
-            let run = || -> windows::core::Result<()> {
-                // SAFETY: plain calls on live objects of one device; the animation is copied.
-                unsafe {
-                    match curve {
-                        Some(c) => {
-                            let a = compositor_animation(&self.device, c)?;
-                            self.badge_scale.SetScaleX(&a)?;
-                            self.badge_scale.SetScaleY(&a)
-                        }
-                        None => {
-                            self.badge_scale.SetScaleX2(1.0)?;
-                            self.badge_scale.SetScaleY2(1.0)
-                        }
-                    }
-                }
-            };
-            run().map_err(win("render: pin badge"))
+            let animation = curve
+                .map(|c| compositor_animation(&self.device, c))
+                .transpose()
+                .map_err(win("render: pin badge"))?;
+            set_scale(&self.badge_scale, animation.as_ref()).map_err(win("render: pin badge"))
         };
         if !lift || !look.animate {
             self.rest_fade.set_now(1.0)?;
@@ -1792,25 +1789,10 @@ impl PinChrome {
             self.badge_shift.set(Point::default());
         }
         self.place()?;
-        let run = |scale: Option<IDCompositionAnimation>| -> windows::core::Result<()> {
-            // SAFETY: plain calls on live objects of one device; the animation is copied.
-            unsafe {
-                match scale {
-                    Some(a) => {
-                        self.badge_scale.SetScaleX(&a)?;
-                        self.badge_scale.SetScaleY(&a)
-                    }
-                    None => {
-                        self.badge_scale.SetScaleX2(1.0)?;
-                        self.badge_scale.SetScaleY2(1.0)
-                    }
-                }
-            }
-        };
         if !self.look.get().animate {
             self.badge.set_now(1.0)?;
             self.badge_scale_curve.replace(None);
-            return run(None).map_err(win("render: pin badge"));
+            return set_scale(&self.badge_scale, None).map_err(win("render: pin badge"));
         }
         let scale_now = match self.badge_scale_curve.borrow().as_ref() {
             Some((c, since)) => c.at(since.elapsed().as_secs_f64()),
@@ -1829,7 +1811,7 @@ impl PinChrome {
             compositor_animation(&self.device, &curve).map_err(win("render: pin badge"))?;
         self.badge_scale_curve
             .replace(Some((curve, Instant::now())));
-        run(Some(animation)).map_err(win("render: pin badge"))
+        set_scale(&self.badge_scale, Some(&animation)).map_err(win("render: pin badge"))
     }
 
     /// Windows' "Animation effects" turned `on` or off while the pin shows: turned off,
@@ -1866,18 +1848,10 @@ impl PinChrome {
         }
         // The size changing at the small-pin threshold ([`PinChrome::morph`]) rests at 1.
         for scale in [&self.size_scale, &self.button_scale] {
-            // SAFETY: plain values into a live transform.
-            unsafe { scale.SetScaleX2(1.0).and_then(|()| scale.SetScaleY2(1.0)) }
-                .map_err(win("render: pin chrome size"))?;
+            set_scale(scale, None).map_err(win("render: pin chrome size"))?;
         }
         if self.badge_scale_curve.replace(None).is_some() {
-            // SAFETY: plain values into a live transform.
-            unsafe {
-                self.badge_scale
-                    .SetScaleX2(1.0)
-                    .and_then(|()| self.badge_scale.SetScaleY2(1.0))
-            }
-            .map_err(win("render: pin badge"))?;
+            set_scale(&self.badge_scale, None).map_err(win("render: pin badge"))?;
         }
         Ok(())
     }

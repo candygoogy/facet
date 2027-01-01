@@ -33,9 +33,9 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_SDK_VERSION,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device,
-    ID3D11DeviceContext, ID3D11Multithread, ID3D11Query, ID3D11Texture2D,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Query,
+    ID3D11Texture2D,
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
@@ -1301,7 +1301,9 @@ impl Renderer {
         let dev = self.dev();
         // A window's target marks and waits for its frames' drawing on the card: its event
         // query is made now, off any frame's way (the device's first costs ~0.6 ms).
-        let fence = window.as_ref().and_then(|_| event_query(&dev.d3d));
+        let fence = window
+            .as_ref()
+            .and_then(|_| snip_win::event_query(&dev.d3d).ok().flatten());
         Ok(Target {
             dev,
             res: TargetResources {
@@ -1335,19 +1337,6 @@ impl Renderer {
             pending: None,
         })
     }
-}
-
-/// A new event query on `device` (`D3D11_QUERY_EVENT`), not yet ended; `None` when it
-/// could not be made.
-fn event_query(device: &ID3D11Device) -> Option<ID3D11Query> {
-    let desc = D3D11_QUERY_DESC {
-        Query: D3D11_QUERY_EVENT,
-        MiscFlags: 0,
-    };
-    let mut query = None;
-    // SAFETY: a plain call on a live device; `query` receives the new query.
-    unsafe { device.CreateQuery(&desc, Some(&mut query)) }.ok()?;
-    query
 }
 
 /// Device-independent round-cap and flat-cap stroke styles shared by all targets on a
@@ -1384,17 +1373,15 @@ fn stroke_styles(
 
 const E_INVALIDARG: i32 = windows::Win32::Foundation::E_INVALIDARG.0;
 const E_FAIL: i32 = windows::Win32::Foundation::E_FAIL.0;
-/// A DirectComposition surface of `size` (premultiplied BGRA) made on `device`, every pixel
-/// `colour` (straight alpha, premultiplied as it is written), drawn with `ctx`. `what`
-/// names a failure of the drawing.
-fn filled_surface(
+fn draw_surface<D: FnOnce()>(
     ctx: &ID2D1DeviceContext,
     device: &IDCompositionDevice,
     size: Size,
     colour: D2D1_COLOR_F,
     opaque: bool,
     what: &'static str,
-) -> Result<IDCompositionSurface, WinError> {
+    prepare: impl FnOnce(RectF) -> windows::core::Result<D>,
+) -> Result<IDCompositionSurface, (&'static str, windows::core::Error)> {
     let dxgi_alpha = if opaque {
         DXGI_ALPHA_MODE_IGNORE
     } else {
@@ -1410,34 +1397,49 @@ fn filled_surface(
     unsafe {
         let surface = device
             .CreateSurface(size.w, size.h, DXGI_FORMAT_B8G8R8A8_UNORM, dxgi_alpha)
-            .map_err(win("render: CreateSurface"))?;
+            .map_err(|e| ("render: CreateSurface", e))?;
         let mut at = POINT::default();
         let dxgi: IDXGISurface = surface
             .BeginDraw(None, &mut at)
-            .map_err(win("render: IDCompositionSurface::BeginDraw"))?;
+            .map_err(|e| ("render: IDCompositionSurface::BeginDraw", e))?;
         let drawn = (|| {
             let props = props(
                 D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
                 d2d_alpha,
             );
             let bitmap = ctx.CreateBitmapFromDxgiSurface(&dxgi, Some(&props))?;
+            let area = surface_area(at, size);
+            let draw = prepare(area)?;
             ctx.SetTarget(&bitmap);
             ctx.BeginDraw();
-            // The surface may be a part of a larger one: only its pixels, from `at`.
-            let area = surface_area(at, size);
             ctx.PushAxisAlignedClip(&crate::painter::rect(area), D2D1_ANTIALIAS_MODE_ALIASED);
             ctx.Clear(Some(&colour));
+            draw();
             ctx.PopAxisAlignedClip();
             let ended = ctx.EndDraw(None, None);
             ctx.SetTarget(None);
             ended
         })();
         let ended = surface.EndDraw();
-        drawn.and(ended).map_err(win(what))?;
+        drawn.and(ended).map_err(|e| (what, e))?;
         Ok(surface)
     }
 }
 
+/// A DirectComposition surface of `size` (premultiplied BGRA) made on `device`, every pixel
+/// `colour` (straight alpha, premultiplied as it is written), drawn with `ctx`. `what`
+/// names a failure of the drawing.
+fn filled_surface(
+    ctx: &ID2D1DeviceContext,
+    device: &IDCompositionDevice,
+    size: Size,
+    colour: D2D1_COLOR_F,
+    opaque: bool,
+    what: &'static str,
+) -> Result<IDCompositionSurface, WinError> {
+    draw_surface(ctx, device, size, colour, opaque, what, |_| Ok(|| {}))
+        .map_err(|(context, e)| win(context)(e))
+}
 /// A DirectComposition surface of `src.size` (premultiplied BGRA) made on `device`,
 /// uploaded 1:1 from the CPU bitmap `src` using `ctx`. `what` names a failure.
 fn bitmap_surface(
@@ -1468,45 +1470,28 @@ fn bitmap_surface(
                 &src_props,
             )
             .map_err(win("render: CreateBitmap"))?;
-        let surface = device
-            .CreateSurface(
-                src.size.w,
-                src.size.h,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_ALPHA_MODE_PREMULTIPLIED,
-            )
-            .map_err(win("render: CreateSurface"))?;
-        let mut at = POINT::default();
-        let dxgi: IDXGISurface = surface
-            .BeginDraw(None, &mut at)
-            .map_err(win("render: IDCompositionSurface::BeginDraw"))?;
-        let drawn = (|| {
-            let target_props = props(
-                D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-                D2D1_ALPHA_MODE_PREMULTIPLIED,
-            );
-            let target = ctx.CreateBitmapFromDxgiSurface(&dxgi, Some(&target_props))?;
-            ctx.SetTarget(&target);
-            ctx.BeginDraw();
-            let area = crate::painter::rect(surface_area(at, src.size));
-            ctx.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED);
-            ctx.Clear(Some(&D2D1_COLOR_F::default()));
-            ctx.DrawBitmap(
-                &src_bitmap,
-                Some(&area),
-                1.0,
-                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                None,
-                None,
-            );
-            ctx.PopAxisAlignedClip();
-            let ended = ctx.EndDraw(None, None);
-            ctx.SetTarget(None);
-            ended
-        })();
-        let ended = surface.EndDraw();
-        drawn.and(ended).map_err(win(what))?;
-        Ok(surface)
+        draw_surface(
+            ctx,
+            device,
+            src.size,
+            D2D1_COLOR_F::default(),
+            false,
+            what,
+            |area| {
+                let area = crate::painter::rect(area);
+                Ok(move || {
+                    ctx.DrawBitmap(
+                        &src_bitmap,
+                        Some(&area),
+                        1.0,
+                        D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                        None,
+                        None,
+                    );
+                })
+            },
+        )
+        .map_err(|(context, e)| win(context)(e))
     }
 }
 
@@ -2400,32 +2385,40 @@ impl Layers {
         self.highlight_guarded.get()
     }
 
+    fn fade_layer(
+        &self,
+        visual: &IDCompositionVisual,
+        effect: &IDCompositionEffectGroup,
+        animation: &IDCompositionAnimation,
+        curve: &CubicCurve,
+        elapsed: Duration,
+        held: f32,
+    ) -> windows::core::Result<MarksSet> {
+        if curve.duration <= 0.0 {
+            set_opacity(visual, effect, held)?;
+            return Ok(MarksSet::Held(held));
+        }
+        fill_animation(animation, curve, self.begin_for_elapsed(elapsed))?;
+        // SAFETY: The effect copies the animation. All three live objects belong to this device.
+        unsafe {
+            effect.SetOpacity(animation)?;
+            visual.SetEffect(effect)?;
+        }
+        Ok(MarksSet::of(curve))
+    }
     /// The highlight's opacity follows `curve`, begun `elapsed` before the compositor's
     /// current time, which runs it by itself; it holds at the curve's end.
     pub fn fade_highlight(&self, curve: &CubicCurve, elapsed: Duration) -> Result<(), WinError> {
-        if curve.duration <= 0.0 {
-            set_opacity(&self.highlight, &self.highlight_effect, curve.end)
-                .map_err(win("render: Layers::fade_highlight"))?;
-            self.highlight_set.set(MarksSet::Held(curve.end));
-            #[cfg(any(test, feature = "test-support"))]
-            self.commit_tracker
-                .highlight_set
-                .set(MarksSet::Held(curve.end));
-            return Ok(());
-        }
-        // SAFETY: plain calls on live objects of one device; the animation is copied by
-        // SetOpacity, so refilling it later changes nothing already set.
-        unsafe {
-            let begin = self.begin_for_elapsed(elapsed);
-            fill_animation(&self.highlight_opacity_anim, curve, begin)
-                .and_then(|()| {
-                    self.highlight_effect
-                        .SetOpacity(&self.highlight_opacity_anim)
-                })
-                .and_then(|()| self.highlight.SetEffect(&self.highlight_effect))
-        }
-        .map_err(win("render: Layers::fade_highlight"))?;
-        let set = MarksSet::of(curve);
+        let set = self
+            .fade_layer(
+                &self.highlight,
+                &self.highlight_effect,
+                &self.highlight_opacity_anim,
+                curve,
+                elapsed,
+                curve.end,
+            )
+            .map_err(win("render: Layers::fade_highlight"))?;
         self.highlight_set.set(set);
         #[cfg(any(test, feature = "test-support"))]
         self.commit_tracker.highlight_set.set(set);
@@ -2464,22 +2457,20 @@ impl Layers {
     /// The selection line's opacity follows `curve` from the compositor's current time and
     /// holds at its end, from the next commit.
     pub fn fade_selection(&self, curve: &CubicCurve) -> Result<(), WinError> {
-        if curve.duration <= 0.0 {
-            return self.set_selection(curve.end);
-        }
-        // SAFETY: plain calls on live objects of one device; the animation is copied by
-        // SetOpacity, so refilling it later changes nothing already set.
-        unsafe {
-            let begin = self.begin_for_elapsed(Duration::ZERO);
-            fill_animation(&self.selection_opacity_anim, curve, begin)
-                .and_then(|()| {
-                    self.selection_effect
-                        .SetOpacity(&self.selection_opacity_anim)
-                })
-                .and_then(|()| self.selection.SetEffect(&self.selection_effect))
-        }
-        .map_err(win("render: Layers::fade_selection"))?;
-        let set = MarksSet::of(curve);
+        let set = self
+            .fade_layer(
+                &self.selection,
+                &self.selection_effect,
+                &self.selection_opacity_anim,
+                curve,
+                Duration::ZERO,
+                curve.end,
+            )
+            .map_err(win(if curve.duration <= 0.0 {
+                "render: Layers::set_selection"
+            } else {
+                "render: Layers::fade_selection"
+            }))?;
         self.selection_set.set(set);
         #[cfg(any(test, feature = "test-support"))]
         self.commit_tracker.selection_set.set(set);
@@ -2489,14 +2480,10 @@ impl Layers {
     /// The selection line's layer shows nothing from the next commit (what was painted into
     /// its surfaces stays warm until released).
     pub fn hide_selection(&self) -> Result<(), WinError> {
-        set_opacity(&self.selection, &self.selection_effect, 0.0)
-            .map_err(win("render: Layers::hide_selection"))?;
-        self.selection_set.set(MarksSet::Held(0.0));
+        self.set_selection(0.0)
+            .map_err(|e| WinError::new("render: Layers::hide_selection", e.code))?;
         #[cfg(any(test, feature = "test-support"))]
-        {
-            self.commit_tracker.selection_set.set(MarksSet::Held(0.0));
-            self.commit_tracker.selection_placed.set(None);
-        }
+        self.commit_tracker.selection_placed.set(None);
         Ok(())
     }
 
@@ -2563,19 +2550,20 @@ impl Layers {
     /// The underlay layer's opacity follows `curve` from the compositor's current time and
     /// holds at its end, from the next commit.
     pub fn fade_underlay(&self, curve: &CubicCurve) -> Result<(), WinError> {
-        if curve.duration <= 0.0 {
-            return self.set_underlay(curve.end);
-        }
-        // SAFETY: plain calls on live objects of one device; the animation is copied by
-        // SetOpacity, so refilling it later changes nothing already set.
-        unsafe {
-            let begin = self.begin_for_elapsed(Duration::ZERO);
-            fill_animation(&self.underlay_opacity_anim, curve, begin)
-                .and_then(|()| self.underlay_effect.SetOpacity(&self.underlay_opacity_anim))
-                .and_then(|()| self.underlay.SetEffect(&self.underlay_effect))
-        }
-        .map_err(win("render: Layers::fade_underlay"))?;
-        let set = MarksSet::of(curve);
+        let set = self
+            .fade_layer(
+                &self.underlay,
+                &self.underlay_effect,
+                &self.underlay_opacity_anim,
+                curve,
+                Duration::ZERO,
+                curve.end.clamp(0.0, 1.0),
+            )
+            .map_err(win(if curve.duration <= 0.0 {
+                "render: Layers::set_underlay"
+            } else {
+                "render: Layers::fade_underlay"
+            }))?;
         self.underlay_set.set(set);
         #[cfg(any(test, feature = "test-support"))]
         self.commit_tracker.underlay_set.set(set);
@@ -2585,12 +2573,8 @@ impl Layers {
     /// Hides the underlay layer (opacity `0.0` and empty clip) from the next commit.
     pub fn hide_underlay(&self) -> Result<(), WinError> {
         self.set_underlay_clip(None)?;
-        set_opacity(&self.underlay, &self.underlay_effect, 0.0)
-            .map_err(win("render: Layers::hide_underlay"))?;
-        self.underlay_set.set(MarksSet::Held(0.0));
-        #[cfg(any(test, feature = "test-support"))]
-        self.commit_tracker.underlay_set.set(MarksSet::Held(0.0));
-        Ok(())
+        self.set_underlay(0.0)
+            .map_err(|e| WinError::new("render: Layers::hide_underlay", e.code))
     }
 
     /// How the underlay layer's opacity was last set: held, or the curve it follows.
@@ -2606,22 +2590,17 @@ impl Layers {
     /// The hint layer's opacity follows `curve`, begun `elapsed` before the compositor's
     /// current time, and holds at the curve's end.
     pub fn fade_hint(&self, curve: &CubicCurve, elapsed: Duration) -> Result<(), WinError> {
-        if curve.duration <= 0.0 {
-            set_opacity(&self.hint, &self.hint_effect, curve.end)
-                .map_err(win("render: Layers::fade_hint"))?;
-            self.hint_set.set(MarksSet::Held(curve.end));
-            return Ok(());
-        }
-        // SAFETY: plain calls on live objects of one device; the animation is copied by
-        // SetOpacity, so refilling it later changes nothing already set.
-        unsafe {
-            let begin = self.begin_for_elapsed(elapsed);
-            fill_animation(&self.hint_opacity_anim, curve, begin)
-                .and_then(|()| self.hint_effect.SetOpacity(&self.hint_opacity_anim))
-                .and_then(|()| self.hint.SetEffect(&self.hint_effect))
-        }
-        .map_err(win("render: Layers::fade_hint"))?;
-        self.hint_set.set(MarksSet::of(curve));
+        let set = self
+            .fade_layer(
+                &self.hint,
+                &self.hint_effect,
+                &self.hint_opacity_anim,
+                curve,
+                elapsed,
+                curve.end,
+            )
+            .map_err(win("render: Layers::fade_hint"))?;
+        self.hint_set.set(set);
         Ok(())
     }
 
@@ -3276,7 +3255,7 @@ impl Target {
     fn end_event(&self) -> Option<ID3D11Query> {
         let query = match &self.fence {
             Some(q) => q.clone(),
-            None => event_query(&self.dev.d3d)?,
+            None => snip_win::event_query(&self.dev.d3d).ok().flatten()?,
         };
         // SAFETY: plain calls on a live device; the query is of that device.
         unsafe { self.dev.d3d.GetImmediateContext().ok()?.End(&query) };
@@ -4038,21 +4017,6 @@ unsafe fn copy_rows(src: MappedRows, stop: &(dyn Fn() -> bool + Sync)) -> Option
     if total == 0 {
         return Some(Vec::new());
     }
-    let copy_band = |dst_band: &mut [u8], y0: usize| {
-        // Capture `src` whole (`MappedRows: Sync`) rather than the bare `*const u8`.
-        let mapped = &src;
-        // Keep the workers copying one row at a time even without padding.
-        // Copying a whole band at once slowed opaque editor readback.
-        for (dy, dst_row) in dst_band.chunks_exact_mut(mapped.row).enumerate() {
-            // SAFETY: while mapped (the caller's promise), `mapped.data` holds `rows` rows
-            // `pitch` apart, each at least `row` bytes long.
-            let line = unsafe {
-                std::slice::from_raw_parts(mapped.data.add((y0 + dy) * mapped.pitch), mapped.row)
-            };
-            dst_row.copy_from_slice(line);
-        }
-    };
-
     if total < OFF_THREAD_MIN || rows <= BAND {
         let mut bgra = Vec::with_capacity(total);
         let mut y = 0;
@@ -4083,31 +4047,8 @@ unsafe fn copy_rows(src: MappedRows, stop: &(dyn Fn() -> bool + Sync)) -> Option
     // Large capture (>= 1 MiB): `vec![0; total]` obtains demand-zero pages from the OS without
     // touching them, and `snip_win::split` faults and writes bands across worker threads.
     let mut bgra = vec![0u8; total];
-    let stopped = AtomicBool::new(false);
-    let band_bytes = BAND * row;
-    let bands: Vec<std::sync::Mutex<&mut [u8]>> = bgra
-        .chunks_mut(band_bytes)
-        .map(std::sync::Mutex::new)
-        .collect();
-    let whole = snip_win::split(bands.len(), &|i| {
-        if stopped.load(Ordering::Relaxed) || stop() {
-            stopped.store(true, Ordering::Relaxed);
-            return;
-        }
-        if let Ok(mut band) = bands[i].lock() {
-            copy_band(&mut band, i * BAND);
-        }
-    });
-    drop(bands);
-    if stopped.load(Ordering::Relaxed) {
-        return None;
-    }
-    if !whole {
-        // A task panicked and may have left its band unwritten: copy all of it here, as
-        // before the copy was split, so the picture is whole or the panic surfaces as it did.
-        copy_band(&mut bgra, 0);
-    }
-    Some(bgra)
+    // SAFETY: The source stays mapped for this call and bgra owns separate storage.
+    unsafe { copy_rows_into(BandRows::Mapped(src), &mut bgra, row, stop) }.then_some(bgra)
 }
 
 /// A band to copy out of a painting, or straight from the picture where nothing is drawn.
@@ -4144,6 +4085,8 @@ pub(crate) unsafe fn copy_rows_into(
     if pitch < row {
         return false;
     }
+    // Keep the workers copying one row at a time even without padding.
+    // Copying a whole band at once slowed opaque editor readback.
     let copy_chunk = |chunk: &mut [u8], y0: usize| {
         for k in 0..BAND.min(rows - y0) {
             let y = y0 + k;

@@ -89,6 +89,24 @@ impl ScrollAnimator {
         self.active
     }
 
+    fn rest(&mut self, position: f32, at: Option<Instant>) -> bool {
+        let moved = (position - self.position).abs() > MOVE_EPSILON;
+        self.position = position;
+        self.target = position;
+        self.velocity = 0.0;
+        self.active = false;
+        self.updated_at = at;
+        moved
+    }
+    fn settle_if_close(&mut self) {
+        let state = SpringState {
+            position: self.position,
+            velocity: self.velocity,
+        };
+        if scroll_spring().is_settled(state, self.target, SETTLE_EPSILON) {
+            self.rest(self.target, self.updated_at);
+        }
+    }
     /// Applies a discrete mouse-wheel delta (`delta` in logical pixels; negative scrolls down).
     ///
     /// Adds `delta` to the current target (clamped to `[-max_scroll, 0.0]`). Starting from
@@ -107,48 +125,23 @@ impl ScrollAnimator {
         if self.active {
             self.step(now, max_scroll);
         } else {
-            self.position = clamp_offset(self.position, max_scroll);
-            self.target = self.position;
-            self.velocity = 0.0;
+            self.rest(clamp_offset(self.position, max_scroll), self.updated_at);
         }
 
         let new_target = clamp_offset(self.target + delta, max_scroll);
 
         if reduce_motion {
-            let moved = (new_target - self.position).abs() > MOVE_EPSILON;
-            self.position = new_target;
-            self.target = new_target;
-            self.velocity = 0.0;
-            self.active = false;
-            self.updated_at = Some(now);
-            return moved;
+            return self.rest(new_target, Some(now));
         }
 
         if self.active {
             self.target = new_target;
-            let spring = scroll_spring();
-            let state = SpringState {
-                position: self.position,
-                velocity: self.velocity,
-            };
-            if spring.is_settled(state, self.target, SETTLE_EPSILON) {
-                self.position = self.target;
-                self.velocity = 0.0;
-                self.active = false;
-            } else {
-                self.updated_at = Some(now);
-            }
+            self.settle_if_close();
             return true;
         }
 
         if (new_target - self.position).abs() <= SETTLE_EPSILON {
-            let moved = (new_target - self.position).abs() > MOVE_EPSILON;
-            self.position = new_target;
-            self.target = new_target;
-            self.velocity = 0.0;
-            self.active = false;
-            self.updated_at = Some(now);
-            return moved;
+            return self.rest(new_target, Some(now));
         }
 
         self.target = new_target;
@@ -166,14 +159,7 @@ impl ScrollAnimator {
         if self.active {
             self.step(now, max_scroll);
         }
-        let before = self.position;
-        let next = clamp_offset(self.position + delta, max_scroll);
-        self.position = next;
-        self.target = next;
-        self.velocity = 0.0;
-        self.active = false;
-        self.updated_at = Some(now);
-        (next - before).abs() > MOVE_EPSILON
+        self.rest(clamp_offset(self.position + delta, max_scroll), Some(now))
     }
 
     /// Advances the animation to `now`, clamping both position and target to `[-max_scroll, 0.0]`.
@@ -182,13 +168,7 @@ impl ScrollAnimator {
     pub fn step(&mut self, now: Instant, max_scroll: f32) -> bool {
         self.target = clamp_offset(self.target, max_scroll);
         if !self.active {
-            let clamped = clamp_offset(self.position, max_scroll);
-            let moved = (clamped - self.position).abs() > MOVE_EPSILON;
-            self.position = clamped;
-            self.target = clamped;
-            self.velocity = 0.0;
-            self.updated_at = Some(now);
-            return moved;
+            return self.rest(clamp_offset(self.position, max_scroll), Some(now));
         }
 
         let dt = self
@@ -226,18 +206,9 @@ impl ScrollAnimator {
             }
         }
 
-        let state = SpringState {
-            position: pos,
-            velocity: vel,
-        };
-        if spring.is_settled(state, self.target, SETTLE_EPSILON) {
-            self.position = self.target;
-            self.velocity = 0.0;
-            self.active = false;
-        } else {
-            self.position = pos;
-            self.velocity = vel;
-        }
+        self.position = pos;
+        self.velocity = vel;
+        self.settle_if_close();
 
         (self.position - before).abs() > MOVE_EPSILON
     }
@@ -245,24 +216,13 @@ impl ScrollAnimator {
     /// Adopts an external offset (scrollbar drag, page switch, `scroll_to_item`) immediately
     /// and stops any running animation.
     pub fn snap_to(&mut self, offset: f32, max_scroll: f32, now: Instant) {
-        let clamped = clamp_offset(offset, max_scroll);
-        self.position = clamped;
-        self.target = clamped;
-        self.velocity = 0.0;
-        self.active = false;
-        self.updated_at = Some(now);
+        self.rest(clamp_offset(offset, max_scroll), Some(now));
     }
 
     /// Jumps any running animation directly to its clamped target (used when reduced motion
     /// turns on mid-scroll). Returns `true` if the offset changed.
     pub fn finish_immediately(&mut self, max_scroll: f32) -> bool {
-        let before = self.position;
-        let clamped = clamp_offset(self.target, max_scroll);
-        self.position = clamped;
-        self.target = clamped;
-        self.velocity = 0.0;
-        self.active = false;
-        (self.position - before).abs() > MOVE_EPSILON
+        self.rest(clamp_offset(self.target, max_scroll), self.updated_at)
     }
 
     /// Clamps the active target and position after layout changes the scrollable extent.
@@ -270,16 +230,7 @@ impl ScrollAnimator {
         self.target = clamp_offset(self.target, max_scroll);
         self.position = clamp_offset(self.position, max_scroll);
         if self.active {
-            let spring = scroll_spring();
-            let state = SpringState {
-                position: self.position,
-                velocity: self.velocity,
-            };
-            if spring.is_settled(state, self.target, SETTLE_EPSILON) {
-                self.position = self.target;
-                self.velocity = 0.0;
-                self.active = false;
-            }
+            self.settle_if_close();
         }
     }
 }

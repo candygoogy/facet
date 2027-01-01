@@ -2479,7 +2479,7 @@ mod hero_tests {
 
     use super::recording::recording_hero;
     use super::screenshots::{AUTO_SAVE_OFF, screenshots_hero};
-    use super::shortcuts::key_hero;
+    use super::shortcuts::key_status;
     use super::text::Languages;
     use crate::widgets::card::HeroState;
 
@@ -2517,21 +2517,25 @@ mod hero_tests {
         assert_eq!(Languages::loaded(&[]).hero(false), HeroState::Off);
 
         // Shortcuts: (core down, take on, setup done, key failed, paused, hook alive).
+        let mut status = |down, take, setup, failed, paused, hook| {
+            s.shortcuts.take_screenshot_key = take;
+            key_status(&s, down, setup, failed, paused, hook, false).0
+        };
         let on = Some(true);
         assert_eq!(
-            key_hero(false, true, on, false, Some(false), on),
+            status(false, true, on, false, Some(false), on),
             Some(HeroState::Active)
         );
         assert_eq!(
-            key_hero(false, true, on, false, Some(true), on),
+            status(false, true, on, false, Some(true), on),
             Some(HeroState::Paused)
         );
         assert_eq!(
-            key_hero(false, false, on, false, Some(false), on),
+            status(false, false, on, false, Some(false), on),
             Some(HeroState::Off)
         );
         assert_eq!(
-            key_hero(false, true, Some(false), false, Some(false), on),
+            status(false, true, Some(false), false, Some(false), on),
             Some(HeroState::Off)
         );
         for (down, failed, hook) in [
@@ -2540,10 +2544,10 @@ mod hero_tests {
             (false, false, Some(false)),
         ] {
             assert_eq!(
-                key_hero(down, true, on, failed, Some(false), hook),
+                status(down, true, on, failed, Some(false), hook),
                 Some(HeroState::Attention)
             );
         }
-        assert_eq!(key_hero(false, true, on, false, None, None), None);
+        assert_eq!(status(false, true, on, false, None, None), None);
     }
 }

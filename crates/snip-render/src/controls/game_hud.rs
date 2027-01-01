@@ -737,234 +737,36 @@ impl GameHudClock {
     /// Computes the frame to paint at `now`, or `None` when hidden (`Idle`, `HiddenLive`,
     /// or `Gone`) so the caller can hide the `Layer` window.
     pub fn snapshot(&self, metrics: &GameHudMetrics, now: Instant) -> Option<GameHudFrame> {
-        match self.state {
-            ClockState::Idle | ClockState::Gone => None,
-            ClockState::Started { since } => self.snapshot_started(metrics, since, now),
-            ClockState::Discarding { since, from } => {
-                self.snapshot_discarding(metrics, since, from, now)
-            }
-            ClockState::FinishEnter { since, outcome } => {
-                self.snapshot_finish_enter(metrics, since, outcome, now)
-            }
-            ClockState::FinishMorph {
-                since,
-                outcome,
-                from,
-            } => self.snapshot_finish_morph(metrics, since, outcome, from, now),
+        if let ClockState::FinishMorph {
+            since,
+            outcome,
+            from,
+        } = self.state
+        {
+            return self.snapshot_finish_morph(metrics, since, outcome, from, now);
         }
-    }
-
-    fn snapshot_started(
-        &self,
-        metrics: &GameHudMetrics,
-        since: Instant,
-        now: Instant,
-    ) -> Option<GameHudFrame> {
-        let elapsed = now.saturating_duration_since(since);
-        let paused_blend = self.paused_blend(now);
-
-        if !self.animate {
-            if elapsed < START_HOLD {
-                return Some(GameHudFrame {
-                    pill_rect: metrics.start_rect(),
-                    offset_y: 0.0,
-                    opacity: 1.0,
-                    dot_alpha: 1.0,
-                    status_icon_alpha: 0.0,
-                    paused_blend,
-                    icon_center_x_offset: metrics.expanded_icon_offset(),
-                    start_content_alpha: 1.0,
-                    outcome_content_alpha: 0.0,
-                    outcome: None,
-                    morphing: false,
-                });
-            }
-            return self.keep_dot.then(|| GameHudFrame {
-                pill_rect: metrics.badge_rect(),
-                offset_y: 0.0,
-                opacity: GAME_HUD_LIVE_OPACITY,
-                dot_alpha: 1.0,
-                status_icon_alpha: 0.0,
-                paused_blend,
-                icon_center_x_offset: metrics.badge_icon_offset(),
-                start_content_alpha: 0.0,
-                outcome_content_alpha: 0.0,
-                outcome: None,
-                morphing: false,
-            });
-        }
-
-        if elapsed < ENTER_DURATION {
-            let fade_t = share(elapsed, TOAST_ENTER_FADE);
-            let move_t = decelerate(share(elapsed, TOAST_ENTER_MOVE));
-            return Some(GameHudFrame {
-                pill_rect: metrics.start_rect(),
-                offset_y: -metrics.enter_travel * landed_left(move_t, ENTER_TRAVEL_DIP),
-                opacity: fade_t,
-                dot_alpha: 1.0,
-                status_icon_alpha: 0.0,
-                paused_blend,
-                icon_center_x_offset: metrics.expanded_icon_offset(),
-                start_content_alpha: 1.0,
-                outcome_content_alpha: 0.0,
-                outcome: None,
-                morphing: false,
-            });
-        }
-
-        let after_enter = elapsed - ENTER_DURATION;
-        if after_enter < START_HOLD {
-            return Some(GameHudFrame {
-                pill_rect: metrics.start_rect(),
-                offset_y: 0.0,
-                opacity: 1.0,
-                dot_alpha: 1.0,
-                status_icon_alpha: 0.0,
-                paused_blend,
-                icon_center_x_offset: metrics.expanded_icon_offset(),
-                start_content_alpha: 1.0,
-                outcome_content_alpha: 0.0,
-                outcome: None,
-                morphing: false,
-            });
-        }
-
-        let after_hold = after_enter - START_HOLD;
-        if self.keep_dot {
-            if after_hold < COLLAPSE_DURATION {
-                let t = share(after_hold, COLLAPSE_DURATION);
-                let e = glide(t);
-                let w = lerp(metrics.start_width, metrics.badge_size, e);
-                let h = lerp(metrics.pill_height, metrics.badge_size, e);
-                let content_alpha = (1.0 - share(after_hold, FASTER_DURATION)).clamp(0.0, 1.0);
-                return Some(GameHudFrame {
-                    pill_rect: metrics.pill_rect(w, h),
-                    offset_y: 0.0,
-                    opacity: lerp(1.0, GAME_HUD_LIVE_OPACITY, e),
-                    dot_alpha: 1.0,
-                    status_icon_alpha: 0.0,
-                    paused_blend,
-                    icon_center_x_offset: lerp(
-                        metrics.expanded_icon_offset(),
-                        metrics.badge_icon_offset(),
-                        e,
-                    ),
-                    start_content_alpha: content_alpha,
-                    outcome_content_alpha: 0.0,
-                    outcome: None,
-                    morphing: true,
-                });
-            }
-            Some(GameHudFrame {
-                pill_rect: metrics.badge_rect(),
-                offset_y: 0.0,
-                opacity: GAME_HUD_LIVE_OPACITY,
-                dot_alpha: 1.0,
-                status_icon_alpha: 0.0,
-                paused_blend,
-                icon_center_x_offset: metrics.badge_icon_offset(),
-                start_content_alpha: 0.0,
-                outcome_content_alpha: 0.0,
-                outcome: None,
-                morphing: false,
-            })
-        } else if after_hold < LEAVE_DURATION {
-            let t = share(after_hold, LEAVE_DURATION);
-            Some(GameHudFrame {
-                pill_rect: metrics.start_rect(),
-                offset_y: 0.0,
-                opacity: (1.0 - t).clamp(0.0, 1.0),
-                dot_alpha: 1.0,
-                status_icon_alpha: 0.0,
-                paused_blend,
-                icon_center_x_offset: metrics.expanded_icon_offset(),
-                start_content_alpha: 1.0,
-                outcome_content_alpha: 0.0,
-                outcome: None,
-                morphing: false,
-            })
-        } else {
-            None
-        }
-    }
-
-    fn snapshot_discarding(
-        &self,
-        metrics: &GameHudMetrics,
-        since: Instant,
-        from: CapturedState,
-        now: Instant,
-    ) -> Option<GameHudFrame> {
-        if !self.animate {
-            return None;
-        }
-        let elapsed = now.saturating_duration_since(since);
-        if elapsed >= LEAVE_DURATION {
-            return None;
-        }
-        let t = share(elapsed, LEAVE_DURATION);
-        let (w, h, icon_x) = from.shape.resolve(metrics);
+        let outcome = match self.state {
+            ClockState::Discarding { .. } if !self.animate => return None,
+            ClockState::FinishEnter { outcome, .. } => Some(outcome),
+            _ => None,
+        };
+        let state = self.capture_visible(now)?;
+        let (w, h, icon_x) = state.shape.resolve(metrics);
+        let status = if outcome.is_some() { 1.0 } else { 0.0 };
         Some(GameHudFrame {
             pill_rect: metrics.pill_rect(w, h),
-            offset_y: -metrics.enter_travel * from.offset_share,
-            opacity: from.opacity * (1.0 - t),
-            dot_alpha: 1.0,
-            status_icon_alpha: 0.0,
-            paused_blend: from.paused_blend,
+            offset_y: -metrics.enter_travel * state.offset_share,
+            opacity: state.opacity,
+            dot_alpha: 1.0 - status,
+            status_icon_alpha: status,
+            paused_blend: state.paused_blend,
             icon_center_x_offset: icon_x,
-            start_content_alpha: from.start_content_alpha,
-            outcome_content_alpha: 0.0,
-            outcome: None,
-            morphing: matches!(from.shape, ShapeSource::CollapseBlend(_)),
+            start_content_alpha: state.start_content_alpha,
+            outcome_content_alpha: status,
+            outcome,
+            morphing: matches!(state.shape, ShapeSource::CollapseBlend(_)),
         })
     }
-
-    fn snapshot_finish_enter(
-        &self,
-        metrics: &GameHudMetrics,
-        since: Instant,
-        outcome: GameHudOutcome,
-        now: Instant,
-    ) -> Option<GameHudFrame> {
-        let elapsed = now.saturating_duration_since(since);
-        let hold = outcome.hold();
-
-        if !self.animate {
-            return (elapsed < hold).then(|| outcome_rest_frame(metrics, outcome, 1.0));
-        }
-
-        if elapsed < ENTER_DURATION {
-            let fade_t = share(elapsed, TOAST_ENTER_FADE);
-            let move_t = decelerate(share(elapsed, TOAST_ENTER_MOVE));
-            return Some(GameHudFrame {
-                pill_rect: metrics.outcome_rect(outcome),
-                offset_y: -metrics.enter_travel * landed_left(move_t, ENTER_TRAVEL_DIP),
-                opacity: fade_t,
-                dot_alpha: 0.0,
-                status_icon_alpha: 1.0,
-                paused_blend: 0.0,
-                icon_center_x_offset: metrics.expanded_icon_offset(),
-                start_content_alpha: 0.0,
-                outcome_content_alpha: 1.0,
-                outcome: Some(outcome),
-                morphing: false,
-            });
-        }
-
-        let after_enter = elapsed - ENTER_DURATION;
-        if after_enter < hold {
-            return Some(outcome_rest_frame(metrics, outcome, 1.0));
-        }
-
-        let after_hold = after_enter - hold;
-        if after_hold < LEAVE_DURATION {
-            let opacity = (1.0 - share(after_hold, LEAVE_DURATION)).clamp(0.0, 1.0);
-            return Some(outcome_rest_frame(metrics, outcome, opacity));
-        }
-
-        None
-    }
-
     fn snapshot_finish_morph(
         &self,
         metrics: &GameHudMetrics,

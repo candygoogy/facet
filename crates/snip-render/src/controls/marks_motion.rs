@@ -591,26 +591,7 @@ struct LightRun {
     /// Where a light that goes stays while it fades; `None`: the light coming in, which
     /// follows the light where it is.
     at: Option<Rect>,
-    from: f32,
-    to: f32,
-    since: Instant,
-}
-
-impl LightRun {
-    fn opacity(&self, now: Instant) -> f32 {
-        let length = light_length(self.from, self.to).as_secs_f32();
-        let t = now.saturating_duration_since(self.since).as_secs_f32();
-        let k = if length > 0.0 {
-            (t / length).min(1.0)
-        } else {
-            1.0
-        };
-        self.from + (self.to - self.from) * k
-    }
-
-    fn done(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.since) >= light_length(self.from, self.to)
-    }
+    opacity: LineOpacity,
 }
 
 /// The selection's marks at one moment while they move ([`SelectionAnimations::motion`]).
@@ -1152,14 +1133,16 @@ impl SelectionAnimations {
         self.light_run = match (from, to) {
             (Truth::None, Truth::Hover(r)) => {
                 let from = match run {
-                    Some(l) if l.at == Some(r) || (back && l.at.is_some()) => l.opacity(now),
+                    Some(l) if l.at == Some(r) || (back && l.at.is_some()) => l.opacity.at(now),
                     _ => 1.0,
                 };
                 Some(LightRun {
                     at: None,
-                    from,
-                    to: 0.0,
-                    since: now,
+                    opacity: LineOpacity {
+                        from,
+                        to: 0.0,
+                        since: now,
+                    },
                 })
             }
             (Truth::Hover(r), Truth::None) => {
@@ -1167,12 +1150,14 @@ impl SelectionAnimations {
                     .line
                     .filter(|l| l.entrance.is_none())
                     .map_or(r, |l| whole(self.line_at(&l, now)));
-                let from = run.map_or(0.0, |l| l.opacity(now));
+                let from = run.map_or(0.0, |l| l.opacity.at(now));
                 Some(LightRun {
                     at: Some(at),
-                    from,
-                    to: 1.0,
-                    since: now,
+                    opacity: LineOpacity {
+                        from,
+                        to: 1.0,
+                        since: now,
+                    },
                 })
             }
             (Truth::Hover(_), Truth::Hover(_) | Truth::Selected(_)) => run,
@@ -1227,21 +1212,24 @@ impl SelectionAnimations {
         m.ghost = self
             .ghost
             .and_then(|(g, t)| running(t, MARKS_FADE, linear).map(|k| (g, 1.0 - k)));
-        m.light_fade = self.light_run.filter(|l| !l.done(now)).and_then(|l| {
-            let rect = match (l.at, self.truth) {
-                (Some(at), Truth::None) => at,
-                (None, Truth::Hover(r)) => m.light.unwrap_or(r),
-                (None, Truth::Selected(s)) => s,
-                _ => return None,
-            };
-            Some(LightFade {
-                rect,
-                opacity: l.opacity(now),
-                from: l.from,
-                to: l.to,
-                since: l.since,
-            })
-        });
+        m.light_fade = self
+            .light_run
+            .filter(|l| !l.opacity.done(now))
+            .and_then(|l| {
+                let rect = match (l.at, self.truth) {
+                    (Some(at), Truth::None) => at,
+                    (None, Truth::Hover(r)) => m.light.unwrap_or(r),
+                    (None, Truth::Selected(s)) => s,
+                    _ => return None,
+                };
+                Some(LightFade {
+                    rect,
+                    opacity: l.opacity.at(now),
+                    from: l.opacity.from,
+                    to: l.opacity.to,
+                    since: l.opacity.since,
+                })
+            });
         m
     }
 

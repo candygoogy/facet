@@ -28,8 +28,8 @@ use super::capture_bar::{CANCEL_RECORDING, PAUSE_GLYPH, START_LABEL, STRIP_GAP_D
 use super::chip::paint_accent_button;
 use super::layout::{BUTTON_DIP, group, place_toolbar, row};
 use super::paint::{
-    BAR_RADIUS_DIP, GlyphFade, Insides, Theme, acrylic_layers, blend, fade, glyph, labelled_fill,
-    morph_alphas, paint_bar_button, paint_bar_insides, paint_labelled_insides, theme,
+    BAR_RADIUS_DIP, GlyphFade, Insides, Theme, blend, fade, glyph, labelled_fill, morph_alphas,
+    paint_bar_button, paint_bar_insides, paint_labelled_insides, theme,
 };
 use super::{Bar, Control, ControlId, ControlState, Motion};
 use crate::controls::preview::Surface;
@@ -603,6 +603,18 @@ pub(crate) fn paint_record_bar_insides(
     paint_insides(p, &view);
 }
 
+fn draw_faded<'a>(
+    p: &mut Painter<'a>,
+    bounds: RectF,
+    alpha: f32,
+    paint: impl FnOnce(&mut Painter<'a>),
+) {
+    if alpha >= 1.0 {
+        paint(p);
+    } else if alpha > 0.0 {
+        p.opacity_within(bounds, alpha, paint);
+    }
+}
 /// Paints a Start bar (`from`) morphing in place into the counting record bar (`to`) inside
 /// the already-clipped morphing acrylic pill `panel` at eased progress `t` (`0.0..=1.0`).
 ///
@@ -693,49 +705,27 @@ pub(crate) fn paint_start_to_record_morph(
         {
             p.translate(from_left_dx, from_dy, |p| {
                 p.clip(zone_rect, |p| {
-                    if out_alpha >= 1.0 {
-                        paint_bar_insides(p, from, &from_look);
-                    } else {
-                        p.opacity_within(zone_rect, out_alpha, |p| {
-                            paint_bar_insides(p, from, &from_look);
-                        });
-                    }
+                    draw_faded(p, zone_rect, out_alpha, |p| {
+                        paint_bar_insides(p, from, &from_look)
+                    });
                 });
             });
         }
         if in_alpha > 0.0 {
             p.translate(to_left_dx, to_dy, |p| {
-                if in_alpha >= 1.0 {
-                    paint_time(p, &view, slot, 1.0);
-                } else {
-                    p.opacity_within(slot, in_alpha, |p| {
-                        paint_time(p, &view, slot, 1.0);
-                    });
-                }
+                draw_faded(p, slot, in_alpha, |p| paint_time(p, &view, slot, 1.0));
             });
         }
     });
 
     // 3. Close -> Discard button cell cross-fades cleanly in place.
     p.clip(swap, |p| {
-        if out_alpha > 0.0 {
-            if out_alpha >= 1.0 {
-                p.translate(from_dx, from_dy, |p| paint_bar_insides(p, from, &from_look));
-            } else {
-                p.opacity_within(swap, out_alpha, |p| {
-                    p.translate(from_dx, from_dy, |p| paint_bar_insides(p, from, &from_look));
-                });
-            }
-        }
-        if in_alpha > 0.0 {
-            if in_alpha >= 1.0 {
-                p.translate(to_dx, to_dy, |p| paint_insides(p, &view));
-            } else {
-                p.opacity_within(swap, in_alpha, |p| {
-                    p.translate(to_dx, to_dy, |p| paint_insides(p, &view));
-                });
-            }
-        }
+        draw_faded(p, swap, out_alpha, |p| {
+            p.translate(from_dx, from_dy, |p| paint_bar_insides(p, from, &from_look))
+        });
+        draw_faded(p, swap, in_alpha, |p| {
+            p.translate(to_dx, to_dy, |p| paint_insides(p, &view))
+        });
     });
 
     // 4. Start -> Stop: keep the accent pill fill at 100% opacity, cross-fading glyph & label only.
@@ -749,24 +739,12 @@ pub(crate) fn paint_start_to_record_morph(
     let fill = labelled_fill(stop_shifted, scale);
     p.clip(button, |p| {
         let ink = paint_accent_button(p, fill, None, ControlState::Normal, accent, dark, scale);
-        if out_alpha > 0.0 {
-            if out_alpha >= 1.0 {
-                paint_labelled_insides(p, fill, start_ctrl.icon, START_LABEL, ink, scale);
-            } else {
-                p.opacity_within(button, out_alpha, |p| {
-                    paint_labelled_insides(p, fill, start_ctrl.icon, START_LABEL, ink, scale);
-                });
-            }
-        }
-        if in_alpha > 0.0 {
-            if in_alpha >= 1.0 {
-                paint_labelled_insides(p, fill, stop_ctrl.icon, STOP_LABEL, ink, scale);
-            } else {
-                p.opacity_within(button, in_alpha, |p| {
-                    paint_labelled_insides(p, fill, stop_ctrl.icon, STOP_LABEL, ink, scale);
-                });
-            }
-        }
+        draw_faded(p, button, out_alpha, |p| {
+            paint_labelled_insides(p, fill, start_ctrl.icon, START_LABEL, ink, scale)
+        });
+        draw_faded(p, button, in_alpha, |p| {
+            paint_labelled_insides(p, fill, stop_ctrl.icon, STOP_LABEL, ink, scale)
+        });
     });
 
     true
@@ -1030,22 +1008,18 @@ fn change_share(view: &RecordBarView<'_>) -> f32 {
 /// The bar's surface: acrylic layers over Windows' material ([`Surface::System`]), nothing
 /// over its flat colour, or an opaque panel with its edge ([`Surface::Solid`]).
 fn surface(p: &mut Painter<'_>, view: &RecordBarView<'_>) {
-    let t = theme(view.dark);
     let px = |dip: f32| dip_to_px(dip, view.bar.scale_percent) as f32;
     let r = RectF::from(view.bar.rect);
     let radius = px(BAR_RADIUS_DIP);
-    if super::paint::contrast_surface(p, r, radius, view.bar.scale_percent) {
-        return;
-    }
-    match view.surface {
-        Surface::System => acrylic_layers(p, r, radius, view.dark),
-        Surface::SystemFlat => {}
-        Surface::Solid => {
-            p.fill_round_rect(r, radius, t.solid);
-            let w = px(1.0).max(1.0);
-            p.stroke_round_rect(r.grow(-w / 2.0), radius - w / 2.0, w, t.stroke);
-        }
-    }
+    super::paint::window_surface(
+        p,
+        r,
+        radius,
+        view.bar.scale_percent,
+        view.dark,
+        view.surface,
+        px(1.0).max(1.0),
+    );
 }
 
 /// "Paused"'s share of the time slot `since_ms` after a pause (0.0 the time, 1.0 the word):

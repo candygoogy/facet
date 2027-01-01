@@ -41,7 +41,8 @@ use crate::widgets::icon::glyph;
 use crate::widgets::keycaps::{CapSize, Keycaps};
 use crate::widgets::motion::{
     Channel, Easing, FAST, HOVER_FADE, LIST, MOVING_FADE, NORMAL, Transition, accelerate,
-    chevron_dip, decelerate, faded, list_reveal, mix, transition,
+    chevron_dip, decelerate, faded, list_reveal, mix, set_hover_field, track_pressed_field,
+    transition,
 };
 use crate::widgets::scrollbar::ScrollBar;
 use crate::widgets::smooth_scroll::SmoothScroll;
@@ -220,6 +221,38 @@ pub(crate) struct PopupSlot {
     last_pose: Option<MenuPose>,
 }
 
+pub(super) fn trigger_actions<E: gpui::StatefulInteractiveElement>(
+    el: E,
+    slot: &Entity<PopupSlot>,
+    first: impl Fn(&App) -> Option<usize> + Clone + 'static,
+) -> E {
+    let click = slot.clone();
+    let expand = slot.clone();
+    let collapse = slot.clone();
+    let click_first = first.clone();
+    el.on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+        if click.read(cx).open {
+            click.update(cx, |s, _| s.close());
+        } else {
+            let ix = click_first(cx);
+            click.update(cx, |s, cx| s.open_with(ix, window, cx));
+        }
+        window.refresh();
+    })
+    .on_a11y_action(AccessibleAction::Expand, move |_, window, cx| {
+        if !expand.read(cx).open {
+            let ix = first(cx);
+            expand.update(cx, |s, cx| s.open_with(ix, window, cx));
+            window.refresh();
+        }
+    })
+    .on_a11y_action(AccessibleAction::Collapse, move |_, window, cx| {
+        if collapse.read(cx).open {
+            collapse.update(cx, |s, _| s.close());
+            window.refresh();
+        }
+    })
+}
 impl PopupSlot {
     pub(crate) fn new(cx: &mut App) -> PopupSlot {
         PopupSlot {
@@ -1386,14 +1419,8 @@ impl RenderOnce for FacetSelect {
 
         let list_selector = shown.then(|| self.selector.clone()).flatten();
         let selected_ix = self.selected;
-        let slot_hover = slot.clone();
         let slot_click = slot.clone();
-        let slot_up = slot.clone();
-        let slot_out = slot.clone();
         let slot_key = slot.clone();
-        let slot_a11y_click = slot.clone();
-        let slot_a11y_expand = slot.clone();
-        let slot_a11y_collapse = slot.clone();
         let disabled = self.disabled;
         let tnum = self.tnum;
         // The raised look's lines fade with the grey.
@@ -1447,37 +1474,14 @@ impl RenderOnce for FacetSelect {
             .when(!disabled, |this| {
                 this.cursor_pointer()
                     .track_focus(&trigger_focus)
-                    .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                        let was_open = slot_a11y_click.read(cx).open;
-                        slot_a11y_click.update(cx, |s, cx| {
-                            if was_open {
-                                s.close();
-                            } else {
-                                s.open_with(Some(selected_ix.unwrap_or(0)), window, cx);
-                            }
-                        });
-                        window.refresh();
+                    .map(|this| {
+                        trigger_actions(this, &slot, move |_| Some(selected_ix.unwrap_or(0)))
                     })
-                    .on_a11y_action(AccessibleAction::Expand, move |_, window, cx| {
-                        if !slot_a11y_expand.read(cx).open {
-                            slot_a11y_expand.update(cx, |s, cx| {
-                                s.open_with(Some(selected_ix.unwrap_or(0)), window, cx);
-                            });
-                            window.refresh();
-                        }
-                    })
-                    .on_a11y_action(AccessibleAction::Collapse, move |_, window, cx| {
-                        if slot_a11y_collapse.read(cx).open {
-                            slot_a11y_collapse.update(cx, |s, _| s.close());
-                            window.refresh();
-                        }
-                    })
-                    .on_hover(move |over, window, cx| {
-                        if slot_hover.read(cx).trigger_hovered != *over {
-                            slot_hover.update(cx, |s, _| s.trigger_hovered = *over);
-                            window.refresh();
-                        }
-                    })
+                    .on_hover(set_hover_field(
+                        slot.clone(),
+                        |s| s.trigger_hovered,
+                        |s, b| s.trigger_hovered = b,
+                    ))
                     .active(move |s| s.bg(pressed).shadow(Vec::new()))
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         cx.stop_propagation();
@@ -1487,17 +1491,14 @@ impl RenderOnce for FacetSelect {
                         });
                         window.refresh();
                     })
-                    .on_mouse_up(MouseButton::Left, move |_, window, cx| {
-                        if slot_up.read(cx).trigger_pressed {
-                            slot_up.update(cx, |s, _| s.trigger_pressed = false);
-                            window.refresh();
-                        }
-                    })
-                    .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
-                        if slot_out.read(cx).trigger_pressed {
-                            slot_out.update(cx, |s, _| s.trigger_pressed = false);
-                            window.refresh();
-                        }
+                    .map(|this| {
+                        track_pressed_field(
+                            this,
+                            &slot,
+                            |s| s.trigger_pressed,
+                            |s, b| s.trigger_pressed = b,
+                            false,
+                        )
                     })
                     .on_key_down(move |e: &KeyDownEvent, window, cx| {
                         if matches!(e.keystroke.key.as_str(), "enter" | "space" | "down" | "up") {

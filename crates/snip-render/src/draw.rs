@@ -432,51 +432,12 @@ fn prepare_filters(
         // scratch bitmap allocation, clear, and copy. A picture in tiles is read from the
         // tile holding all of the blur's input; a blur reading across a tile edge takes the
         // first pass, which draws the picture.
-        if let Some(b) = backing.filter(|b| b.image.is_tiled()) {
-            for (j, s) in shown.iter().enumerate() {
-                if results[j].bitmap.is_some() {
-                    continue;
-                }
-                let Object::Blur(blur) = objects[s.index].object else {
-                    continue;
-                };
-                if prior_touches_input(p, &objects[..s.index], s.input) {
-                    continue;
-                }
-                let input = s.input.translate(-b.origin.x, -b.origin.y);
-                let (tile, at) = match b.image.tile_holding(input) {
-                    Ok(Some(t)) => t,
-                    Ok(None) => continue,
-                    Err(e) => {
-                        p.fail(e);
-                        break;
-                    }
-                };
-                let img = match tile.cast::<ID2D1Image>() {
-                    Ok(i) => i,
-                    Err(e) => {
-                        p.fail(win("render: blur input")(e));
-                        break;
-                    }
-                };
-                let at = Point {
-                    x: b.origin.x + at.x,
-                    y: b.origin.y + at.y,
-                };
-                results[j].bitmap = paint_obscured(
-                    p,
-                    Some(&img),
-                    at,
-                    blur,
-                    (s.out, results[j].keep()),
-                    Some(&Averaged::plain(&tile, at)),
-                )
-                .map(|r| r.cut_to(s.cut));
-            }
-        } else if let Some(b) = backing {
+        if let Some(b) = backing {
+            let tiled = b.image.is_tiled();
             let mut backing_img: Option<ID2D1Image> = None;
             // Keep the selection's existing grid. Cached means round differently.
-            let plain = (!full_selection).then(|| Averaged::plain(&b.image.bitmap, b.origin));
+            let plain =
+                (!tiled && !full_selection).then(|| Averaged::plain(&b.image.bitmap, b.origin));
             for (j, s) in shown.iter().enumerate() {
                 if results[j].bitmap.is_some() {
                     continue;
@@ -487,25 +448,47 @@ fn prepare_filters(
                 if prior_touches_input(p, &objects[..s.index], s.input) {
                     continue;
                 }
-                let img = match &backing_img {
-                    Some(i) => i,
-                    None => match b.image.bitmap.cast::<ID2D1Image>() {
-                        Ok(i) => backing_img.insert(i),
+                let tile_img;
+                let tile_grid;
+                let (img, at, grid) = if tiled {
+                    let input = s.input.translate(-b.origin.x, -b.origin.y);
+                    let (tile, at) = match b.image.tile_holding(input) {
+                        Ok(Some(t)) => t,
+                        Ok(None) => continue,
+                        Err(e) => {
+                            p.fail(e);
+                            break;
+                        }
+                    };
+                    tile_img = match tile.cast::<ID2D1Image>() {
+                        Ok(i) => i,
                         Err(e) => {
                             p.fail(win("render: blur input")(e));
                             break;
                         }
-                    },
+                    };
+                    let at = Point {
+                        x: b.origin.x + at.x,
+                        y: b.origin.y + at.y,
+                    };
+                    tile_grid = Averaged::plain(&tile, at);
+                    (&tile_img, at, Some(&tile_grid))
+                } else {
+                    let img = match &backing_img {
+                        Some(i) => i,
+                        None => match b.image.bitmap.cast::<ID2D1Image>() {
+                            Ok(i) => backing_img.insert(i),
+                            Err(e) => {
+                                p.fail(win("render: blur input")(e));
+                                break;
+                            }
+                        },
+                    };
+                    (img, b.origin, plain.as_ref())
                 };
-                results[j].bitmap = paint_obscured(
-                    p,
-                    Some(img),
-                    b.origin,
-                    blur,
-                    (s.out, results[j].keep()),
-                    plain.as_ref(),
-                )
-                .map(|r| r.cut_to(s.cut));
+                results[j].bitmap =
+                    paint_obscured(p, Some(img), at, blur, (s.out, results[j].keep()), grid)
+                        .map(|r| r.cut_to(s.cut));
             }
         }
         if let Some(b) = backing {

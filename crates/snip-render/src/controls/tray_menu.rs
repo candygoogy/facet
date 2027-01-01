@@ -27,8 +27,8 @@ use super::ControlState;
 use super::flyout::{slider_parts, thumb_centre_px};
 use super::looks::thumb_centre_dip;
 use super::paint::{
-    SWITCH_TRACK_DIP, SwitchLook, acrylic_layers, blend as mix, fade, glyph,
-    mix as mix_premultiplied, paint_keycaps, paint_slider, paint_switch, theme,
+    SWITCH_TRACK_DIP, SwitchLook, blend as mix, fade, glyph, mix as mix_premultiplied,
+    paint_keycaps, paint_slider, paint_switch, theme,
 };
 use super::slider::Slider;
 use crate::controls::preview::Surface;
@@ -293,32 +293,6 @@ pub fn tray_menu(content: TrayMenuContent, scale_percent: u32) -> TrayMenu {
     if content.pin_opacity.is_some() {
         return pin_menu(content, scale_percent);
     }
-    let px = |dip: f32| dip_to_px(dip, scale_percent);
-    let width = px(WIDTH);
-    let (left, right) = (px(PAD), width - px(PAD));
-    let mut rows = Vec::new();
-    let mut dividers = Vec::new();
-    let mut y = px(PAD);
-    let row = |top: i32, h: i32| Rect {
-        left,
-        top,
-        right,
-        bottom: top + h,
-    };
-    rows.push((TrayItem::Shortcuts, row(y, px(HEADER))));
-    y += px(HEADER);
-    let mut divider = |y: &mut i32| {
-        *y += px(DIVIDER_GAP);
-        let line = px(1.0).max(1);
-        dividers.push(Rect {
-            left: 0,
-            top: *y,
-            right: width,
-            bottom: *y + line,
-        });
-        *y += line + px(DIVIDER_GAP);
-    };
-    divider(&mut y);
     let mut first = vec![TrayItem::NewScreenshot];
     if content.recording {
         first.push(TrayItem::NewRecording);
@@ -350,6 +324,65 @@ pub fn tray_menu(content: TrayMenuContent, scale_percent: u32) -> TrayMenu {
         groups.push(pins);
     }
     groups.push(last);
+    layout_menu(
+        content,
+        scale_percent,
+        WIDTH,
+        Some(TrayItem::Shortcuts),
+        groups,
+    )
+}
+
+/// The pin menu of `content` (its [`TrayMenuContent::pin_opacity`] set) at
+/// `scale_percent`: the "…" menu's width, three groups of rows, no header.
+fn pin_menu(content: TrayMenuContent, scale_percent: u32) -> TrayMenu {
+    use TrayItem::*;
+    let mut last = vec![PinClose, PinHideAll, PinCloseAll];
+    if content.restore {
+        last.push(RestorePin);
+    }
+    let groups = [
+        vec![PinCopy, PinSaveAs, PinEdit],
+        vec![PinZoom100, PinOpacity, PinClickThrough],
+        last,
+    ];
+    layout_menu(content, scale_percent, menu::MORE_WIDTH, None, groups)
+}
+fn layout_menu(
+    content: TrayMenuContent,
+    scale_percent: u32,
+    width: f32,
+    header: Option<TrayItem>,
+    groups: impl IntoIterator<Item = Vec<TrayItem>>,
+) -> TrayMenu {
+    let px = |dip: f32| dip_to_px(dip, scale_percent);
+    let width = px(width);
+    let (left, right) = (px(PAD), width - px(PAD));
+    let mut rows = Vec::new();
+    let mut dividers = Vec::new();
+    let mut y = px(PAD);
+    let row = |top: i32, h: i32| Rect {
+        left,
+        top,
+        right,
+        bottom: top + h,
+    };
+    let mut divider = |y: &mut i32| {
+        *y += px(DIVIDER_GAP);
+        let line = px(1.0).max(1);
+        dividers.push(Rect {
+            left: 0,
+            top: *y,
+            right: width,
+            bottom: *y + line,
+        });
+        *y += line + px(DIVIDER_GAP);
+    };
+    if let Some(item) = header {
+        rows.push((item, row(y, px(HEADER))));
+        y += px(HEADER);
+        divider(&mut y);
+    }
     for (group, items) in groups.into_iter().enumerate() {
         if group > 0 {
             y -= px(ITEM_GAP);
@@ -361,82 +394,24 @@ pub fn tray_menu(content: TrayMenuContent, scale_percent: u32) -> TrayMenu {
         }
     }
     y += px(PAD) - px(ITEM_GAP);
-    TrayMenu {
-        content,
-        scale_percent,
-        size: Size {
-            w: u32::try_from(width).unwrap_or(1),
-            h: u32::try_from(y).unwrap_or(1),
-        },
-        rows,
-        dividers,
-        highlight: None,
-        pressed: None,
-        opacity: None,
-        dragging: false,
-    }
-}
-
-/// The pin menu of `content` (its [`TrayMenuContent::pin_opacity`] set) at
-/// `scale_percent`: the "…" menu's width, three groups of rows, no header.
-fn pin_menu(content: TrayMenuContent, scale_percent: u32) -> TrayMenu {
-    use TrayItem::*;
-    let px = |dip: f32| dip_to_px(dip, scale_percent);
-    let width = px(menu::MORE_WIDTH);
-    let (left, right) = (px(PAD), width - px(PAD));
-    let mut rows = Vec::new();
-    let mut dividers = Vec::new();
-    let mut y = px(PAD);
-    let mut last = vec![PinClose, PinHideAll, PinCloseAll];
-    if content.restore {
-        last.push(RestorePin);
-    }
-    let groups = [
-        vec![PinCopy, PinSaveAs, PinEdit],
-        vec![PinZoom100, PinOpacity, PinClickThrough],
-        last,
-    ];
-    for (group, items) in groups.into_iter().enumerate() {
-        if group > 0 {
-            y += px(DIVIDER_GAP) - px(ITEM_GAP);
-            let line = px(1.0).max(1);
-            dividers.push(Rect {
-                left: 0,
-                top: y,
-                right: width,
-                bottom: y + line,
-            });
-            y += line + px(DIVIDER_GAP);
-        }
-        for item in items {
-            rows.push((
-                item,
-                Rect {
-                    left,
-                    top: y,
-                    right,
-                    bottom: y + px(ITEM),
-                },
-            ));
-            y += px(ITEM) + px(ITEM_GAP);
-        }
-    }
-    y += px(PAD) - px(ITEM_GAP);
-    let opacity = rows.iter().find(|r| r.0 == PinOpacity).map(|&(_, r)| {
-        let value_left = r.right - px(CAPS_INSET) - px(OPACITY_VALUE);
-        let thumb = px(OPACITY_THUMB);
-        let slider_right = value_left - px(OPACITY_GAP) - thumb / 2;
-        let slider_left = value_left - px(OPACITY_GAP) - px(OPACITY_SLIDER) + thumb / 2;
-        let cy = (r.top + r.bottom) / 2;
-        let track = Rect {
-            left: slider_left,
-            top: cy - px(OPACITY_TRACK) / 2,
-            right: slider_right,
-            bottom: cy - px(OPACITY_TRACK) / 2 + px(OPACITY_TRACK),
-        };
-        let tens = f32::from(content.pin_opacity.unwrap_or(100)) / 10.0;
-        Slider::new(track, thumb, 2.0, 10.0, tens)
-    });
+    let opacity = rows
+        .iter()
+        .find(|r| r.0 == TrayItem::PinOpacity)
+        .map(|&(_, r)| {
+            let value_left = r.right - px(CAPS_INSET) - px(OPACITY_VALUE);
+            let thumb = px(OPACITY_THUMB);
+            let slider_right = value_left - px(OPACITY_GAP) - thumb / 2;
+            let slider_left = value_left - px(OPACITY_GAP) - px(OPACITY_SLIDER) + thumb / 2;
+            let cy = (r.top + r.bottom) / 2;
+            let track = Rect {
+                left: slider_left,
+                top: cy - px(OPACITY_TRACK) / 2,
+                right: slider_right,
+                bottom: cy - px(OPACITY_TRACK) / 2 + px(OPACITY_TRACK),
+            };
+            let tens = f32::from(content.pin_opacity.unwrap_or(100)) / 10.0;
+            Slider::new(track, thumb, 2.0, 10.0, tens)
+        });
     TrayMenu {
         content,
         scale_percent,
@@ -736,17 +711,15 @@ pub fn paint_tray_menu(p: &mut Painter<'_>, view: &TrayMenuView<'_>) {
     let px = |dip: f32| dip_to_px(dip, scale) as f32;
     let whole = RectF::from(m.size);
     let radius = px(RADIUS);
-    let contrast = super::paint::contrast_surface(p, whole, radius, scale);
-    match view.surface {
-        _ if contrast => {}
-        Surface::System => acrylic_layers(p, whole, radius, view.dark),
-        Surface::SystemFlat => {}
-        Surface::Solid => {
-            p.fill_round_rect(whole, radius, t.solid);
-            let w = px(1.0).max(1.0);
-            p.stroke_round_rect(whole.grow(-w / 2.0), radius - w / 2.0, w, t.stroke);
-        }
-    }
+    super::paint::window_surface(
+        p,
+        whole,
+        radius,
+        scale,
+        view.dark,
+        view.surface,
+        px(1.0).max(1.0),
+    );
     for d in &m.dividers {
         p.fill_rect(RectF::from(*d), t.divider);
     }

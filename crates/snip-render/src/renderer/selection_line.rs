@@ -125,61 +125,58 @@ const EMPTY_PIECE: LinePiece = LinePiece {
     offset: (0, 0),
 };
 
+pub(super) fn pieces<const N: usize>(
+    layers: &Layers,
+) -> Result<[IDCompositionVisual; N], WinError> {
+    let mut visuals = [const { None }; N];
+    for slot in &mut visuals {
+        // SAFETY: A plain call on a live device.
+        *slot = Some(unsafe { layers.device.CreateVisual() }.map_err(win("render: CreateVisual"))?);
+    }
+    Ok(visuals.map(|slot| match slot {
+        Some(v) => v,
+        None => unreachable!(),
+    }))
+}
+
+pub(super) fn attach_pieces<'a>(
+    parent: &IDCompositionVisual,
+    visuals: impl IntoIterator<Item = &'a IDCompositionVisual>,
+    what: &'static str,
+) -> Result<(), WinError> {
+    for p in visuals {
+        // SAFETY: Each clipped child goes in front of its siblings on the same live device.
+        unsafe {
+            p.SetClip2(&D2D_RECT_F::default())
+                .and_then(|()| parent.AddVisual(p, false, None::<&IDCompositionVisual>))
+        }
+        .map_err(win(what))?;
+    }
+    Ok(())
+}
 impl Renderer {
     /// The rectangle selection line of the window `layers` belong to: its pieces on the
     /// selection layer, clipped empty until painted ([`SelectionLine::paint`]) and placed
     /// ([`SelectionLine::place`]).
     pub fn selection_line(&self, layers: &Layers) -> Result<SelectionLine, WinError> {
         self.dev().check()?;
-        let visual = || {
-            // SAFETY: a plain call on a live device.
-            unsafe { layers.device.CreateVisual() }.map_err(win("render: CreateVisual"))
-        };
-        let make8 = || -> Result<[IDCompositionVisual; 8], WinError> {
-            Ok([
-                visual()?,
-                visual()?,
-                visual()?,
-                visual()?,
-                visual()?,
-                visual()?,
-                visual()?,
-                visual()?,
-            ])
-        };
-        let base_pieces = make8()?;
-        let handle_halo_pieces = make8()?;
-        let dash_pieces = [visual()?, visual()?, visual()?, visual()?];
-        let snap_edge_pieces = [
-            visual()?,
-            visual()?,
-            visual()?,
-            visual()?,
-            visual()?,
-            visual()?,
-        ];
-        let handle_white_pieces = make8()?;
-        let snap_bracket_piece = visual()?;
-        for p in base_pieces
-            .iter()
-            .chain(&handle_halo_pieces)
-            .chain(&dash_pieces)
-            .chain(&snap_edge_pieces)
-            .chain(&handle_white_pieces)
-            .chain(std::iter::once(&snap_bracket_piece))
-        {
-            // SAFETY: plain calls on live objects of one device. Children added in z-order:
-            // base (shadow + outline halo) -> handle halo -> white dashes -> snap edges ->
-            // handle white (single pass) -> snap accent bracket.
-            unsafe {
-                p.SetClip2(&D2D_RECT_F::default()).and_then(|()| {
-                    layers
-                        .selection
-                        .AddVisual(p, false, None::<&IDCompositionVisual>)
-                })
-            }
-            .map_err(win("render: the selection line's pieces"))?;
-        }
+        let base_pieces = pieces(layers)?;
+        let handle_halo_pieces = pieces(layers)?;
+        let dash_pieces = pieces(layers)?;
+        let snap_edge_pieces = pieces(layers)?;
+        let handle_white_pieces = pieces(layers)?;
+        let [snap_bracket_piece] = pieces::<1>(layers)?;
+        attach_pieces(
+            &layers.selection,
+            base_pieces
+                .iter()
+                .chain(&handle_halo_pieces)
+                .chain(&dash_pieces)
+                .chain(&snap_edge_pieces)
+                .chain(&handle_white_pieces)
+                .chain(std::iter::once(&snap_bracket_piece)),
+            "render: the selection line's pieces",
+        )?;
         Ok(SelectionLine {
             base_pieces,
             handle_halo_pieces,
@@ -282,22 +279,6 @@ impl SelectionLine {
         } else {
             &mut self.base
         };
-        let mut need_rebind = self.base_bound_tiny != is_tiny;
-        let already_painted = slot
-            .as_ref()
-            .is_some_and(|b| b.at.size == at.size && b.look == look);
-        if already_painted {
-            if need_rebind && let Some(b) = slot.as_ref() {
-                for vis in &self.base_pieces {
-                    // SAFETY: plain call on live visual and surface of one device.
-                    unsafe { vis.SetContent(&b.surface) }
-                        .map_err(win("render: SelectionLine rebind base"))?;
-                }
-                self.base_bound_tiny = is_tiny;
-                self.placed_base = None;
-            }
-            return Ok(false);
-        }
         if slot.as_ref().is_none_or(|b| b.at.size != at.size) {
             *slot = None;
             self.placed = None;
@@ -315,12 +296,11 @@ impl SelectionLine {
                 look: None,
             });
             self.base_bound_tiny = is_tiny;
-            need_rebind = false;
         }
         let Some(b) = slot.as_mut() else {
             return Ok(false);
         };
-        if need_rebind {
+        if self.base_bound_tiny != is_tiny {
             for vis in &self.base_pieces {
                 // SAFETY: plain call on live visual and surface of one device.
                 unsafe { vis.SetContent(&b.surface) }
@@ -328,6 +308,9 @@ impl SelectionLine {
             }
             self.base_bound_tiny = is_tiny;
             self.placed_base = None;
+        }
+        if b.look == look {
+            return Ok(false);
         }
         b.look = None;
         b.at = at;
@@ -734,28 +717,20 @@ impl SelectionLine {
     /// visual binding on idle. Returns `Ok(true)` so callers commit the visual tree update.
     pub fn release(&mut self, layers: &Layers) -> Result<bool, WinError> {
         self.hide();
-        if let Some(mut b) = self.base.take() {
-            let _ = b.target.trim_surface(&[]);
-            b.target.trim();
-        }
-        if let Some(mut b) = self.base_tiny.take() {
-            let _ = b.target.trim_surface(&[]);
-            b.target.trim();
-        }
         self.base_bound_tiny = false;
-        if let Some(mut d) = self.dashes.take() {
-            let _ = d.horiz.trim_surface(&[]);
-            d.horiz.trim();
-            let _ = d.vert.trim_surface(&[]);
-            d.vert.trim();
-        }
-        if let Some(mut h) = self.handles.take() {
-            let _ = h.target.trim_surface(&[]);
-            h.target.trim();
-        }
-        if let Some(mut s) = self.snap.take() {
-            let _ = s.target.trim_surface(&[]);
-            s.target.trim();
+        let dashes = self.dashes.take();
+        for target in [
+            self.base.take().as_ref().map(|b| &b.target),
+            self.base_tiny.take().as_ref().map(|b| &b.target),
+            dashes.as_ref().map(|d| &d.horiz),
+            dashes.as_ref().map(|d| &d.vert),
+            self.handles.take().as_ref().map(|h| &h.target),
+            self.snap.take().as_ref().map(|s| &s.target),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let _ = target.trim_surface(&[]);
         }
         self.handles_shown = false;
         self.snap_shown = false;

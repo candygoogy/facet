@@ -24,6 +24,7 @@ use windows::Win32::UI::Shell::{
 
 use crate::clipboard::{
     OwnedGlobal, copy_row_straight, drop_effect_format, drop_files_block, global_with, png_format,
+    write_bands,
 };
 
 /// The longest side of a drag image, in pixels: about the size Explorer drags a thumbnail.
@@ -143,22 +144,7 @@ pub fn drag_thumbnail(picture: &Bitmap) -> Bitmap {
         render_band(&mut out.bgra, 0);
     } else {
         let band_rows = (size.h as usize).div_ceil(16).max(4);
-        let bands: Vec<std::sync::Mutex<&mut [u8]>> = out
-            .bgra
-            .chunks_mut(out_stride * band_rows)
-            .map(std::sync::Mutex::new)
-            .collect();
-        let whole = snip_win::split(bands.len(), &|i| {
-            if let Ok(mut band) = bands[i].lock() {
-                render_band(&mut band, i * band_rows);
-            }
-        });
-        drop(bands);
-        if !whole {
-            // A task panicked and may have left its band unwritten: do all of it here, as before
-            // the work was split, so the result is whole or the panic surfaces as it did.
-            render_band(&mut out.bgra, 0);
-        }
+        write_bands(&mut out.bgra, out_stride, band_rows, true, render_band);
     }
     out
 }

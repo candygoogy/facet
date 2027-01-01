@@ -115,7 +115,11 @@ pub fn snap_edges_on(
     let outward_y = moving.y.saturating_sub(anchor.y).signum();
 
     let x = axes.x.then(|| {
-        snap_window_x(anchor.x, moving.x, x_span, reach, window_rects).or_else(|| {
+        snap_window(Some(anchor.x), moving.x, x_span, reach, window_rects, |w| {
+            (w.left, w.right, w.top, w.bottom)
+        })
+        .map(|(edge, _)| edge)
+        .or_else(|| {
             snap_luma_axis(
                 moving.x,
                 moving.y,
@@ -130,7 +134,11 @@ pub fn snap_edges_on(
     });
 
     let y = axes.y.then(|| {
-        snap_window_y(anchor.y, moving.y, y_span, reach, window_rects).or_else(|| {
+        snap_window(Some(anchor.y), moving.y, y_span, reach, window_rects, |w| {
+            (w.top, w.bottom, w.left, w.right)
+        })
+        .map(|(edge, _)| edge)
+        .or_else(|| {
             snap_luma_axis(
                 moving.y,
                 moving.x,
@@ -209,8 +217,12 @@ pub fn snap_start_point(
     let sample_len = sample_len_px.max(1);
     let reach_u = reach.unsigned_abs();
 
-    let win_x = snap_window_x_dir(p.x, (p.y, p.y), reach, window_rects);
-    let win_y = snap_window_y_dir(p.y, (p.x, p.x), reach, window_rects);
+    let win_x = snap_window(None, p.x, (p.y, p.y), reach, window_rects, |w| {
+        (w.left, w.right, w.top, w.bottom)
+    });
+    let win_y = snap_window(None, p.y, (p.x, p.x), reach, window_rects, |w| {
+        (w.top, w.bottom, w.left, w.right)
+    });
 
     let (direct_x, rounded_x) = if win_x.is_some() {
         (None, None)
@@ -265,28 +277,32 @@ pub fn snap_start_point(
     StartSnapResult { x, y, dir_x, dir_y }
 }
 
-/// Nearest vertical window edge and its interior horizontal direction (`+1` for `left`, `-1` for
-/// `right - 1`).
-fn snap_window_x_dir(
-    moving_x: i32,
-    y_span: (i32, i32),
+fn snap_window(
+    anchor: Option<i32>,
+    moving: i32,
+    span: (i32, i32),
     reach: i32,
     windows: &[Rect],
+    axes: impl Fn(&Rect) -> (i32, i32, i32, i32),
 ) -> Option<(i32, i8)> {
-    let reach_u = reach.unsigned_abs();
     let mut best: Option<(i32, i8, u32)> = None;
     for w in windows {
         if w.is_empty() {
             continue;
         }
-        let span_top = w.top.saturating_sub(reach);
-        let span_bottom = w.bottom.saturating_add(reach);
-        if y_span.1 < span_top || y_span.0 > span_bottom {
+        let (near, far, lo, hi) = axes(w);
+        if span.1 < lo.saturating_sub(reach) || span.0 > hi.saturating_add(reach) {
             continue;
         }
-        for (edge, dir) in [(w.left, 1i8), (w.right.saturating_sub(1), -1i8)] {
-            let dist = edge.abs_diff(moving_x);
-            if dist <= reach_u && best.is_none_or(|(_, _, pd)| dist < pd) {
+        for (edge, dir) in [(near, 1), (far.saturating_sub(1), -1)] {
+            let dist = edge.abs_diff(moving);
+            if dist <= reach.unsigned_abs()
+                && best.is_none_or(|(prev, _, d)| {
+                    dist < d
+                        || (dist == d
+                            && anchor.is_some_and(|a| edge.abs_diff(a) > prev.abs_diff(a)))
+                })
+            {
                 best = Some((edge, dir, dist));
             }
         }
@@ -294,35 +310,72 @@ fn snap_window_x_dir(
     best.map(|(edge, dir, _)| (edge, dir))
 }
 
-/// Nearest horizontal window edge and its interior vertical direction (`+1` for `top`, `-1` for
-/// `bottom - 1`).
-fn snap_window_y_dir(
-    moving_y: i32,
-    x_span: (i32, i32),
-    reach: i32,
-    windows: &[Rect],
-) -> Option<(i32, i8)> {
-    let reach_u = reach.unsigned_abs();
-    let mut best: Option<(i32, i8, u32)> = None;
-    for w in windows {
-        if w.is_empty() {
-            continue;
-        }
-        let span_left = w.left.saturating_sub(reach);
-        let span_right = w.right.saturating_add(reach);
-        if x_span.1 < span_left || x_span.0 > span_right {
-            continue;
-        }
-        for (edge, dir) in [(w.top, 1i8), (w.bottom.saturating_sub(1), -1i8)] {
-            let dist = edge.abs_diff(moving_y);
-            if dist <= reach_u && best.is_none_or(|(_, _, pd)| dist < pd) {
-                best = Some((edge, dir, dist));
+fn strong_steps(
+    positions: impl Iterator<Item = i32>,
+    mut remaining: u32,
+    (num, den): (u32, u32),
+    minimum: u32,
+    at: i32,
+    outer: i32,
+    sample: &impl Fn(i32, i32) -> Option<u8>,
+) -> bool {
+    let threshold = i16::from(CONTRAST_THRESHOLD);
+    let (mut pos, mut neg, mut total) = (0u32, 0u32, 0u32);
+    for s in positions {
+        remaining -= 1;
+        if let (Some(a), Some(b)) = (sample(at, s), sample(outer, s)) {
+            total += 1;
+            let diff = i16::from(a) - i16::from(b);
+            if diff >= threshold {
+                pos += 1;
+            } else if diff <= -threshold {
+                neg += 1;
             }
         }
+        if total + remaining < minimum
+            || (!can_reach_ratio(pos, total, remaining, num, den)
+                && !can_reach_ratio(neg, total, remaining, num, den))
+        {
+            return false;
+        }
     }
-    best.map(|(edge, dir, _)| (edge, dir))
+    total >= minimum && pos.max(neg).saturating_mul(den) >= total.saturating_mul(num)
 }
 
+fn subtle_step(
+    c: i32,
+    offset: i32,
+    threshold: i16,
+    sample: impl Fn(i32) -> Option<u8>,
+) -> Option<(i16, bool)> {
+    let (Some(a), Some(b)) = (sample(c), sample(c.saturating_add(offset))) else {
+        return None;
+    };
+    let diff = i16::from(a) - i16::from(b);
+    let calm = |near: u8, far: Option<u8>| {
+        far.is_none_or(|f| (i16::from(near) - i16::from(f)).abs() <= SUBTLE_FLAT_MAX)
+    };
+    let far = || sample(c.saturating_add(2 * offset));
+    if diff.abs() >= threshold {
+        let flat = calm(b, far());
+        let ridge = sample(c.saturating_sub(offset)).is_some_and(|inner| {
+            let back = i16::from(a) - i16::from(inner);
+            back.signum() == diff.signum() && back.abs() >= threshold / 2
+        });
+        if flat || ridge {
+            return Some((diff.signum(), ridge));
+        }
+    } else if diff != 0
+        && let Some(f) = far()
+        && ((a < b && b < f) || (a > b && b > f))
+    {
+        let split = i16::from(a) - i16::from(f);
+        if split.abs() >= threshold && calm(f, sample(c.saturating_add(3 * offset))) {
+            return Some((split.signum(), false));
+        }
+    }
+    Some((0, false))
+}
 /// True when `hits` (out of `total` valid samples so far, with `rem` probes remaining) can still
 /// reach `coherent / total >= num / den` even if every remaining probe is a hit.
 #[inline]
@@ -341,7 +394,6 @@ fn probe_start_axis(
     sample_len: i32,
     sample_at: impl Fn(i32, i32) -> Option<u8>,
 ) -> (Option<StartHit>, Option<StartHit>) {
-    let strong_thresh = i16::from(CONTRAST_THRESHOLD);
     // Slightly higher threshold on pre-drag hover (10 luma: still catches `#EFF3F4` on
     // `#FFFFFF` at ~13 luma while avoiding false catches on subtle shaded panels).
     let subtle_thresh = i16::from(SUBTLE_CONTRAST_THRESHOLD).max(10);
@@ -350,9 +402,6 @@ fn probe_start_axis(
     let subtle_len = (sample_len.saturating_mul(5) / 2).max(20);
 
     let strong_strip = |b: i32, start: i32, len: i32, num: u32, den: u32| -> bool {
-        let mut pos: u32 = 0;
-        let mut neg: u32 = 0;
-        let mut total: u32 = 0;
         let step = (len / 48).max(1);
         let end = start.saturating_add(len);
         if end <= start {
@@ -362,34 +411,17 @@ fn probe_start_axis(
         if max_iters < 4 {
             return false;
         }
-        let prev_b = b.saturating_sub(1);
-        let mut s = start;
-        let mut done: u32 = 0;
-        while s < end {
-            done += 1;
-            if let (Some(a), Some(prev)) = (sample_at(b, s), sample_at(prev_b, s)) {
-                total += 1;
-                let diff = i16::from(a) - i16::from(prev);
-                if diff >= strong_thresh {
-                    pos += 1;
-                } else if diff <= -strong_thresh {
-                    neg += 1;
-                }
-            }
-            let rem = max_iters - done;
-            if total + rem < 4
-                || (!can_reach_ratio(pos, total, rem, num, den)
-                    && !can_reach_ratio(neg, total, rem, num, den))
-            {
-                return false;
-            }
-            match s.checked_add(step) {
-                Some(next) => s = next,
-                None => break,
-            }
-        }
-        let coherent = pos.max(neg);
-        total >= 4 && coherent.saturating_mul(den) >= total.saturating_mul(num)
+        let positions =
+            std::iter::successors(Some(start), |s| s.checked_add(step)).take(max_iters as usize);
+        strong_steps(
+            positions,
+            max_iters,
+            (num, den),
+            4,
+            b,
+            b.saturating_sub(1),
+            &sample_at,
+        )
     };
 
     let subtle_strip = |b: i32, start: i32, len: i32| -> Option<bool> {
@@ -403,56 +435,17 @@ fn probe_start_axis(
             return None;
         }
         let probes_u = probes as u32;
-        let prev_b = b.saturating_sub(1);
-        let far_b = b.saturating_sub(2);
-        let far3_b = b.saturating_sub(3);
-        let next_b = b.saturating_add(1);
         let mut pos: u32 = 0;
         let mut neg: u32 = 0;
         let mut ridges: u32 = 0;
         let mut total: u32 = 0;
         for i in 0..probes {
             let s = (i64::from(start) + i * (actual_len - 1) / (probes - 1)) as i32;
-            if let (Some(a), Some(prev)) = (sample_at(b, s), sample_at(prev_b, s)) {
+            if let Some((sign, ridge)) = subtle_step(b, -1, subtle_thresh, |x| sample_at(x, s)) {
                 total += 1;
-                let diff1 = i16::from(a) - i16::from(prev);
-                if diff1.abs() >= subtle_thresh {
-                    let far = sample_at(far_b, s);
-                    let outer_calm = far
-                        .is_none_or(|f| (i16::from(prev) - i16::from(f)).abs() <= SUBTLE_FLAT_MAX);
-                    let is_ridge = sample_at(next_b, s).is_some_and(|next| {
-                        let back = i16::from(a) - i16::from(next);
-                        back.signum() == diff1.signum() && back.abs() >= subtle_thresh / 2
-                    });
-                    if outer_calm || is_ridge {
-                        if diff1 > 0 {
-                            pos += 1;
-                        } else {
-                            neg += 1;
-                        }
-                        if is_ridge {
-                            ridges += 1;
-                        }
-                    }
-                } else if diff1 != 0
-                    && let Some(f) = sample_at(far_b, s)
-                {
-                    let diff2 = i16::from(a) - i16::from(f);
-                    let monotonic = (a < prev && prev < f) || (a > prev && prev > f);
-                    if monotonic && diff2.abs() >= subtle_thresh {
-                        let far3 = sample_at(far3_b, s);
-                        let outer_calm = far3.is_none_or(|f3| {
-                            (i16::from(f) - i16::from(f3)).abs() <= SUBTLE_FLAT_MAX
-                        });
-                        if outer_calm {
-                            if diff2 > 0 {
-                                pos += 1;
-                            } else {
-                                neg += 1;
-                            }
-                        }
-                    }
-                }
+                pos += u32::from(sign > 0);
+                neg += u32::from(sign < 0);
+                ridges += u32::from(ridge);
             }
             let rem = probes_u - 1 - i as u32;
             if total + rem < 8
@@ -551,78 +544,6 @@ fn probe_start_axis(
     (best_subtle, best_rounded)
 }
 
-/// Nearest vertical edge (`left` or `right - 1`) of any non-empty window whose vertical span
-/// expanded by `reach` overlaps `y_span`.
-fn snap_window_x(
-    anchor_x: i32,
-    moving_x: i32,
-    y_span: (i32, i32),
-    reach: i32,
-    windows: &[Rect],
-) -> Option<i32> {
-    let reach_u = reach.unsigned_abs();
-    let mut best: Option<(i32, u32)> = None;
-    for w in windows {
-        if w.is_empty() {
-            continue;
-        }
-        let span_top = w.top.saturating_sub(reach);
-        let span_bottom = w.bottom.saturating_add(reach);
-        if y_span.1 < span_top || y_span.0 > span_bottom {
-            continue;
-        }
-        for edge in [w.left, w.right.saturating_sub(1)] {
-            let dist = edge.abs_diff(moving_x);
-            if dist <= reach_u && is_better(edge, dist, best, anchor_x) {
-                best = Some((edge, dist));
-            }
-        }
-    }
-    best.map(|(edge, _)| edge)
-}
-
-/// Nearest horizontal edge (`top` or `bottom - 1`) of any non-empty window whose horizontal span
-/// expanded by `reach` overlaps `x_span`.
-fn snap_window_y(
-    anchor_y: i32,
-    moving_y: i32,
-    x_span: (i32, i32),
-    reach: i32,
-    windows: &[Rect],
-) -> Option<i32> {
-    let reach_u = reach.unsigned_abs();
-    let mut best: Option<(i32, u32)> = None;
-    for w in windows {
-        if w.is_empty() {
-            continue;
-        }
-        let span_left = w.left.saturating_sub(reach);
-        let span_right = w.right.saturating_add(reach);
-        if x_span.1 < span_left || x_span.0 > span_right {
-            continue;
-        }
-        for edge in [w.top, w.bottom.saturating_sub(1)] {
-            let dist = edge.abs_diff(moving_y);
-            if dist <= reach_u && is_better(edge, dist, best, anchor_y) {
-                best = Some((edge, dist));
-            }
-        }
-    }
-    best.map(|(edge, _)| edge)
-}
-
-/// True when `candidate` at `dist` beats `best` (strictly closer, or tied and farther outward
-/// from `anchor`).
-fn is_better(candidate: i32, dist: u32, best: Option<(i32, u32)>, anchor: i32) -> bool {
-    match best {
-        None => true,
-        Some((prev, prev_dist)) => {
-            dist < prev_dist
-                || (dist == prev_dist && candidate.abs_diff(anchor) > prev.abs_diff(anchor))
-        }
-    }
-}
-
 /// Scans candidate edge coordinates along one axis using two-tier pixel luma contrast steps.
 #[allow(
     clippy::too_many_arguments,
@@ -650,7 +571,6 @@ fn snap_luma_axis(
     // on left/top edges or when anchor == moving) so a border at `c` stays inside the selection.
     let neighbor_offset = if outward > 0 { 1 } else { -1 };
     let span_len = i64::from(edge_span.1) - i64::from(edge_span.0) + 1;
-    let strong_thresh = i16::from(CONTRAST_THRESHOLD);
     let subtle_thresh = i16::from(SUBTLE_CONTRAST_THRESHOLD);
     let min_subtle_span = i64::from(sample_len) * 3 / 2;
 
@@ -664,40 +584,16 @@ fn snap_luma_axis(
     };
     let qualifies_strong = |c: i32| -> bool {
         let c_out = c.saturating_add(neighbor_offset);
-        let mut pos_hits: u32 = 0;
-        let mut neg_hits: u32 = 0;
-        let mut total: u32 = 0;
-        let mut along = strip_start;
-        let mut done: u32 = 0;
-        let mut local_possible = strip_iters > 0;
-        while along < strip_end && local_possible {
-            done += 1;
-            if let (Some(a), Some(b)) = (sample_at(c, along), sample_at(c_out, along)) {
-                total += 1;
-                let diff = i16::from(a) - i16::from(b);
-                if diff >= strong_thresh {
-                    pos_hits += 1;
-                } else if diff <= -strong_thresh {
-                    neg_hits += 1;
-                }
-            }
-            let rem = strip_iters - done;
-            if !can_reach_ratio(pos_hits, total, rem, 3, 5)
-                && !can_reach_ratio(neg_hits, total, rem, 3, 5)
-            {
-                local_possible = false;
-                break;
-            }
-            match along.checked_add(1) {
-                Some(next) => along = next,
-                None => break,
-            }
-        }
-        if local_possible {
-            let coherent = pos_hits.max(neg_hits);
-            if total > 0 && coherent.saturating_mul(5) >= total.saturating_mul(3) {
-                return true;
-            }
+        if strong_steps(
+            strip_start..strip_end,
+            strip_iters,
+            (3, 5),
+            1,
+            c,
+            c_out,
+            &sample_at,
+        ) {
+            return true;
         }
         if span_len <= i64::from(sample_len) {
             return false;
@@ -712,30 +608,8 @@ fn snap_luma_axis(
             return false;
         }
         let probes = inner_len.min(i64::from(SPAN_STRONG_SAMPLES));
-        let probes_u = probes as u32;
-        let mut span_pos: u32 = 0;
-        let mut span_neg: u32 = 0;
-        let mut span_total: u32 = 0;
-        for i in 0..probes {
-            let along = (inner_lo + i * (inner_len - 1) / (probes - 1)) as i32;
-            if let (Some(a), Some(b)) = (sample_at(c, along), sample_at(c_out, along)) {
-                span_total += 1;
-                let diff = i16::from(a) - i16::from(b);
-                if diff >= strong_thresh {
-                    span_pos += 1;
-                } else if diff <= -strong_thresh {
-                    span_neg += 1;
-                }
-            }
-            let rem = probes_u - 1 - i as u32;
-            if !can_reach_ratio(span_pos, span_total, rem, 7, 10)
-                && !can_reach_ratio(span_neg, span_total, rem, 7, 10)
-            {
-                return false;
-            }
-        }
-        let span_coherent = span_pos.max(span_neg);
-        span_total > 0 && span_coherent.saturating_mul(10) >= span_total.saturating_mul(7)
+        let positions = (0..probes).map(|i| (inner_lo + i * (inner_len - 1) / (probes - 1)) as i32);
+        strong_steps(positions, probes as u32, (7, 10), 1, c, c_out, &sample_at)
     };
 
     // Tier 2: long-span subtle UI hairline / low-contrast divider (e.g. `#EFF3F4` on `#FFFFFF`,
@@ -755,57 +629,17 @@ fn snap_luma_axis(
         }
         let probes = inner_len.min(i64::from(SPAN_SUBTLE_SAMPLES));
         let probes_u = probes as u32;
-        let off1 = neighbor_offset;
-        let off2 = neighbor_offset.saturating_mul(2);
-        let off3 = neighbor_offset.saturating_mul(3);
-        let c1 = c.saturating_add(off1);
-        let c2 = c.saturating_add(off2);
-        let c3 = c.saturating_add(off3);
-        let c_in = c.saturating_sub(off1);
         let mut pos_hits: u32 = 0;
         let mut neg_hits: u32 = 0;
         let mut total: u32 = 0;
         for i in 0..probes {
             let along = (inner_lo + i * (inner_len - 1) / (probes - 1)) as i32;
-            if let (Some(a), Some(b)) = (sample_at(c, along), sample_at(c1, along)) {
+            if let Some((sign, _)) =
+                subtle_step(c, neighbor_offset, subtle_thresh, |x| sample_at(x, along))
+            {
                 total += 1;
-                let diff1 = i16::from(a) - i16::from(b);
-                if diff1.abs() >= subtle_thresh {
-                    let far = sample_at(c2, along);
-                    let outer_calm =
-                        far.is_none_or(|f| (i16::from(b) - i16::from(f)).abs() <= SUBTLE_FLAT_MAX);
-                    let ridge = sample_at(c_in, along).is_some_and(|inner| {
-                        let back = i16::from(a) - i16::from(inner);
-                        back.signum() == diff1.signum() && back.abs() >= subtle_thresh / 2
-                    });
-                    if outer_calm || ridge {
-                        if diff1 > 0 {
-                            pos_hits += 1;
-                        } else {
-                            neg_hits += 1;
-                        }
-                    }
-                } else if diff1 != 0
-                    && let Some(f) = sample_at(c2, along)
-                {
-                    // 150%-DPI anti-aliased hairline: the step splits across `c -> c+off1 -> c+2*off1`
-                    // with `b` strictly between `a` and `f`, settling cleanly on `c+3*off1`.
-                    let diff2 = i16::from(a) - i16::from(f);
-                    let monotonic = (a < b && b < f) || (a > b && b > f);
-                    if monotonic && diff2.abs() >= subtle_thresh {
-                        let far3 = sample_at(c3, along);
-                        let outer_calm = far3.is_none_or(|f3| {
-                            (i16::from(f) - i16::from(f3)).abs() <= SUBTLE_FLAT_MAX
-                        });
-                        if outer_calm {
-                            if diff2 > 0 {
-                                pos_hits += 1;
-                            } else {
-                                neg_hits += 1;
-                            }
-                        }
-                    }
-                }
+                pos_hits += u32::from(sign > 0);
+                neg_hits += u32::from(sign < 0);
             }
             let rem = probes_u - 1 - i as u32;
             if !can_reach_ratio(pos_hits, total, rem, 4, 5)
