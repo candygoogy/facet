@@ -441,7 +441,8 @@ fn public_items_need_a_use_outside_the_library() {
 fn ignored_tests_need_their_own_command() {
     let path = "crates/paint/tests/all/brush.rs";
     let check = |attribute: &str| {
-        let text = format!("// #[ignore]\n#[test]\n#[{attribute}]\nfn stroke() {{}}");
+        let text =
+            format!("// #[ignore]\n#[test]\n#[{attribute}]\nfn stroke() {{}}\nfn record() {{}}");
         Sizes::measure(
             &[(path.to_owned(), text)],
             (&["paint"], "test(=brush::stroke)"),
@@ -455,6 +456,7 @@ fn ignored_tests_need_their_own_command() {
         r#"ignore = "media: `cargo test -p paints stroke -- --ignored`""#,
         r#"ignore = "media: `cargo test -p paint stroke`""#,
         r#"ignore = "media: `cargo test -p paint strokes -- --ignored`""#,
+        r#"ignore = "media: started by the test `gone`""#,
         r#"cfg_attr(all(windows, test), ignore = "measure: `cargo test -p paint --test all -- --ignored`")"#,
     ] {
         let now = check(attr);

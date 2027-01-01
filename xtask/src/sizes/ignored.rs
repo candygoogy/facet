@@ -91,6 +91,7 @@ fn reason_error(
     reason: &str,
     package: &str,
     test: &str,
+    functions: &[(String, Range<usize>)],
     hidden: (&[&str], &str),
 ) -> Option<String> {
     if !matches!(
@@ -104,13 +105,11 @@ fn reason_error(
         if parts.clone().next().is_none() {
             break;
         }
-        if before.ends_with("started by the test ")
-            && !command.is_empty()
-            && command
-                .chars()
-                .all(|c| c == '_' || c == ':' || c.is_alphanumeric())
-        {
-            return None;
+        if before.ends_with("started by the test ") {
+            let known = functions
+                .iter()
+                .any(|(name, _)| name.rsplit("::").next() == Some(command));
+            return (!known).then(|| format!("this file has no test {command}"));
         }
         if command.contains("cargo ") {
             return command_error(command, package, test, hidden);
@@ -152,7 +151,13 @@ pub(super) fn check(
                 .map(|(s, _)| s),
             _ => None,
         };
-        if let Some(problem) = reason_error(reason.unwrap_or_default(), package, &test, hidden) {
+        if let Some(problem) = reason_error(
+            reason.unwrap_or_default(),
+            package,
+            &test,
+            functions,
+            hidden,
+        ) {
             sizes
                 .violations
                 .push(format!("{place}: ignored test {name}: {problem}"));
