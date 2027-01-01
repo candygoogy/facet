@@ -3,7 +3,7 @@
 //! bar ([`super::toast::bar_toast`]).
 //!
 //! The glow is a stroke just outside the rectangle's edge, its corners rounded, coloured by
-//! a conic gradient centred on the rectangle that turns clockwise ([`glow_colour`]). Direct2D
+//! a conic gradient centred on the rectangle that turns clockwise ([`conic_colour`]). Direct2D
 //! has no conic brush: a square bitmap of the gradient ([`conic_pixels`]), made once per
 //! window, is the stroke's brush, turned about the rectangle's centre at each frame.
 
@@ -138,12 +138,6 @@ pub fn conic_colour(deg: f32) -> [u8; 4] {
     ]
 }
 
-/// The glow's colour in the direction `direction_deg` (clockwise from 3 o'clock, seen from
-/// the rectangle's centre) while it shows `glow`.
-pub fn glow_colour(direction_deg: f32, glow: &ExtractorGlow) -> [u8; 4] {
-    conic_colour(direction_deg - glow.turn_deg)
-}
-
 /// The gradient as an `n` by `n` bitmap centred on its middle, BGRA (opaque, so
 /// premultiplied too): pink at 3 o'clock, clockwise as on the screen.
 pub(crate) fn conic_pixels(n: u32) -> Vec<u8> {
@@ -197,12 +191,8 @@ mod tests {
     #[test]
     fn the_glow_turns_clockwise_one_turn_in_1_56_s_pink_at_3_oclock_at_the_release() {
         let at = |t: u64| extractor_glow(ms(t), None, true).unwrap();
-        // At the release, pink at 3 o'clock (0 degrees), blue-violet at 9.
-        assert_eq!(glow_colour(0.0, &at(0)), PINK);
-        assert_eq!(glow_colour(180.0, &at(0)), BLUE_VIOLET);
-        // 0.231 degrees a millisecond: after 1000 ms pink has gone 231 degrees clockwise.
-        assert_eq!(glow_colour(231.0, &at(1000)), PINK);
-        assert_eq!(glow_colour(51.0, &at(1000)), BLUE_VIOLET);
+        assert_eq!(at(0).turn_deg, 0.0);
+        assert!((at(1000).turn_deg - 231.0).abs() < 1e-4);
         // A whole turn in about 1.56 s.
         assert!((at(1558).turn_deg - 0.0).abs() < 0.5 || at(1558).turn_deg > 359.5);
     }

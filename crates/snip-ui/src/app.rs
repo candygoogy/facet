@@ -709,17 +709,6 @@ fn show(
     }
     match open_window(open, measure, settings, after_update, cx) {
         Ok(opened) => {
-            // A cold start's window comes forward by itself; a running program's needs the
-            // right its asker handed over (`AllowSetForegroundWindow`), used here. Nothing
-            // happens to a window that is in front already. A window made hidden does this
-            // as it first shows.
-            if !after_update && opened.shown.get() {
-                let _ = opened.handle.update(cx, |_, window, _| {
-                    if let Some(hwnd) = hwnd(window) {
-                        snip_win::bring_to_front(hwnd);
-                    }
-                });
-            }
             let state = cx.global_mut::<State>();
             state.windows.insert(kind, opened);
             if wants_welcome_check {
@@ -878,7 +867,7 @@ fn open_window(
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
                     title: Some(open.title().into()),
-                    appears_transparent: crate::widgets::title_bar::NATIVE_CAPTION,
+                    appears_transparent: true,
                     ..Default::default()
                 }),
                 focus: false,

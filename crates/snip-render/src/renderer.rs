@@ -726,9 +726,8 @@ impl Renderer {
         let dev = self.dev();
         let d3d = &dev.d3d;
         let dxgi: IDXGIDevice = d3d.cast().map_err(win("render: IDXGIDevice"))?;
-        let flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
         if transparent {
-            let swap = composition_swap_chain(d3d, &dxgi, size, flags)?;
+            let swap = composition_swap_chain(d3d, &dxgi, size)?;
             // SAFETY: live devices and swap chain; `hwnd` was checked by GetClientRect.
             let composition = unsafe {
                 let comp = composition_device(&dxgi)?;
@@ -749,7 +748,7 @@ impl Renderer {
                     _targets: Targets::new(target),
                 }
             };
-            return self.swap_chain_target(swap, size, true, flags, true, Some(composition));
+            return self.swap_chain_target(swap, size, true, Some(composition));
         }
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: size.w,
@@ -763,7 +762,7 @@ impl Renderer {
             BufferCount: 2,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-            Flags: flags.0 as u32,
+            Flags: SWAP_FLAGS.0 as u32,
             ..Default::default()
         };
         // SAFETY: `desc` and the devices are live; `hwnd` was checked by GetClientRect.
@@ -776,7 +775,7 @@ impl Renderer {
                 .CreateSwapChainForHwnd(d3d, hwnd, &desc, None, None)
                 .map_err(win("render: CreateSwapChainForHwnd"))?
         };
-        self.swap_chain_target(swap, size, false, flags, true, None)
+        self.swap_chain_target(swap, size, false, None)
     }
 
     /// The layers of the window `hwnd` (its client area), stacked by DirectComposition,
@@ -807,8 +806,7 @@ impl Renderer {
         let dev = self.dev();
         let d3d = &dev.d3d;
         let dxgi: IDXGIDevice = d3d.cast().map_err(win("render: IDXGIDevice"))?;
-        let paced = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-        let marks_swap = composition_swap_chain(d3d, &dxgi, size, paced)?;
+        let marks_swap = composition_swap_chain(d3d, &dxgi, size)?;
         // SAFETY: live devices and swap chains; `hwnd` was checked by GetClientRect.
         let picture = unsafe {
             let device = composition_device(&dxgi)?;
@@ -1044,7 +1042,7 @@ impl Renderer {
                 _targets: layers.targets.clone(),
             },
         )?;
-        let marks = self.swap_chain_target(marks_swap, size, true, paced, true, None)?;
+        let marks = self.swap_chain_target(marks_swap, size, true, None)?;
         Ok((picture, marks, layers))
     }
 
@@ -1064,29 +1062,22 @@ impl Renderer {
         made
     }
 
-    /// A target painting into `swap`, made with `flags`: transparent (premultiplied,
-    /// flip-sequential) or opaque, paced (with a frame latency waitable object) or not.
+    /// A paced target painting into `swap`, transparent (premultiplied, flip-sequential) or opaque.
     fn swap_chain_target(
         &self,
         swap: IDXGISwapChain1,
         size: Size,
         transparent: bool,
-        flags: DXGI_SWAP_CHAIN_FLAG,
-        paced: bool,
         composition: Option<Composition>,
     ) -> Result<Target, WinError> {
-        let waitable = if paced {
-            // SAFETY: a live swap chain made with the waitable flag. The handle is closed
-            // when the target is dropped.
-            unsafe {
-                let swap2: IDXGISwapChain2 = swap.cast().map_err(win("render: IDXGISwapChain2"))?;
-                swap2
-                    .SetMaximumFrameLatency(1)
-                    .map_err(win("render: SetMaximumFrameLatency"))?;
-                Some(swap2.GetFrameLatencyWaitableObject()).filter(|h| !h.is_invalid())
-            }
-        } else {
-            None
+        // SAFETY: a live swap chain made with the waitable flag. The handle is closed
+        // when the target is dropped.
+        let waitable = unsafe {
+            let swap2: IDXGISwapChain2 = swap.cast().map_err(win("render: IDXGISwapChain2"))?;
+            swap2
+                .SetMaximumFrameLatency(1)
+                .map_err(win("render: SetMaximumFrameLatency"))?;
+            Some(swap2.GetFrameLatencyWaitableObject()).filter(|h| !h.is_invalid())
         };
         let alpha = if transparent {
             D2D1_ALPHA_MODE_PREMULTIPLIED
@@ -1103,7 +1094,6 @@ impl Renderer {
                 media: swap.cast::<IDXGISwapChainMedia>().ok(),
                 swap,
                 alpha,
-                flags,
                 waitable,
                 sequential: transparent,
                 composition,
@@ -1745,14 +1735,15 @@ pub(crate) fn composition_device(dxgi: &IDXGIDevice) -> Result<IDCompositionDevi
     unsafe { DCompositionCreateDevice2(dxgi) }.map_err(win("render: DCompositionCreateDevice2"))
 }
 
+/// Swap chain creation and `ResizeBuffers` must use the same flags.
+const SWAP_FLAGS: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 /// A swap chain for a DirectComposition visual: premultiplied alpha, flip-sequential (the
 /// back buffer keeps its pixels between frames, which presenting only a part,
-/// [`Target::present_parts`], needs), made with `flags`.
+/// [`Target::present_parts`], needs).
 fn composition_swap_chain(
     d3d: &ID3D11Device,
     dxgi: &IDXGIDevice,
     size: Size,
-    flags: DXGI_SWAP_CHAIN_FLAG,
 ) -> Result<IDXGISwapChain1, WinError> {
     let desc = DXGI_SWAP_CHAIN_DESC1 {
         Width: size.w,
@@ -1767,7 +1758,7 @@ fn composition_swap_chain(
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
         Scaling: DXGI_SCALING_STRETCH,
         AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-        Flags: flags.0 as u32,
+        Flags: SWAP_FLAGS.0 as u32,
         ..Default::default()
     };
     // SAFETY: `desc` and the devices are live.
@@ -2962,8 +2953,6 @@ struct Window {
     /// when the swap chain is created to avoid per-frame COM `QueryInterface` calls.
     media: Option<IDXGISwapChainMedia>,
     alpha: D2D1_ALPHA_MODE,
-    /// The swap chain's flags, which `ResizeBuffers` must repeat.
-    flags: DXGI_SWAP_CHAIN_FLAG,
     /// The frame latency waitable object of a paced window.
     waitable: Option<HANDLE>,
     /// Flip-sequential, so parts of a frame can be presented.
@@ -3777,7 +3766,7 @@ impl Target {
                 // SAFETY: as above.
                 unsafe {
                     w.swap
-                        .ResizeBuffers(0, size.w, size.h, DXGI_FORMAT_UNKNOWN, w.flags)
+                        .ResizeBuffers(0, size.w, size.h, DXGI_FORMAT_UNKNOWN, SWAP_FLAGS)
                 }
                 .map_err(win("render: ResizeBuffers"))?;
                 self.bitmap = bind_swap_chain(ctx, &w.swap, w.alpha)?;

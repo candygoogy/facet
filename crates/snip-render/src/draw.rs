@@ -22,8 +22,8 @@ use windows::core::Interface;
 
 use crate::controls::paint::{fade, paint_passing_label, theme};
 use crate::painter::{
-    Averaged, Caption, Obscured, Painter, TextAlign, TextStyle, annotation_advance, cells_around,
-    fits_one_bitmap, input_area, paint_obscured, paint_rect, pieces, pixel_rect,
+    Averaged, Caption, Obscured, Painter, TextAlign, TextStyle, cells_around, fits_one_bitmap,
+    input_area, paint_obscured, paint_rect, pieces, pixel_rect,
 };
 use crate::renderer::{Image, win};
 
@@ -1026,27 +1026,6 @@ fn bgra(c: Color) -> [u8; 4] {
     [c.b, c.g, c.r, c.a]
 }
 
-fn annotation_style(size: f32) -> TextStyle {
-    TextStyle {
-        family: "Segoe UI",
-        size,
-        weight: 400,
-        align: TextAlign::Start,
-    }
-}
-
-/// Advance of the widest explicit line of a text annotation, including trailing spaces,
-/// in picture pixels. Fall back to an em per character if DirectWrite is unavailable.
-pub fn annotation_width(text: &str, size: f32) -> f32 {
-    let style = annotation_style(size);
-    text.lines()
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            annotation_advance(line, &style).unwrap_or_else(|| line.chars().count() as f32 * size)
-        })
-        .fold(0.0, f32::max)
-}
-
 #[allow(
     clippy::too_many_arguments,
     reason = "draft text edit overlay parameters"
@@ -1596,19 +1575,6 @@ mod tests {
     }
 
     #[test]
-    fn annotation_advance_includes_spaces_and_uses_the_widest_line() {
-        let r = Renderer::new(Backend::Software).unwrap();
-        let mut target = r.offscreen(Size { w: 200, h: 100 }).unwrap();
-        let mut p = target.begin().unwrap();
-        let style = annotation_style(24.0);
-        let width = p.text_advance("Ω  ", &style);
-        assert!(width > p.text_advance("Ω", &style));
-        assert_eq!(annotation_width("i\nΩ  \n", style.size), width);
-        assert_eq!(annotation_width("\n", style.size), 0.0);
-        p.finish().unwrap();
-    }
-
-    #[test]
     fn annotation_preview_matches_flatten_without_retaining_text_or_exporting_draft_marks() {
         let r = Renderer::new(Backend::Software).unwrap();
         let base = patterned_bitmap(180, 120);
@@ -1642,7 +1608,22 @@ mod tests {
         };
         assert!(changed(10) && !changed(38) && changed(66));
         text.caret = Some("é  \n  ".len());
-        let caret_x = (text.rect.left + annotation_width("  ", text.em())).floor() as u32;
+        let caret_x = {
+            let measure = Renderer::new(Backend::Software).unwrap();
+            let mut surface = measure.offscreen(base.size).unwrap();
+            let mut p = surface.begin().unwrap();
+            let width = p.text_advance(
+                "  ",
+                &TextStyle {
+                    family: "Segoe UI",
+                    size: text.em(),
+                    weight: 400,
+                    align: TextAlign::Start,
+                },
+            );
+            p.finish().unwrap();
+            (text.rect.left + width).floor() as u32
+        };
         assert!(caret_x > 12);
         let draft = Object::Text(text);
         let editing = render_doc(&r, &mut target, &image, &doc, Some(&draft), None);

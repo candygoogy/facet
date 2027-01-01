@@ -31,7 +31,6 @@ mod shortcuts;
 mod text;
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -63,7 +62,6 @@ use crate::widgets::motion::{Fold, Transition, kept, transition};
 use crate::widgets::nav::{NAV_ITEM_GAP, NavItem, NavPill, NavSelection};
 use crate::widgets::scrollbar::ScrollBar;
 use crate::widgets::smooth_scroll::SmoothScroll;
-use crate::widgets::title_bar::{NATIVE_CAPTION, TitleBar};
 
 pub(crate) use general::{START_AT_SIGN_IN, START_AT_SIGN_IN_DESCRIPTION};
 pub use shortcuts::{
@@ -99,9 +97,6 @@ pub const BACK_SELECTOR: &str = "settings-back";
 
 /// The back button's name and tooltip (WinUI's).
 pub const BACK: &str = "Back";
-
-/// What the back button does.
-type Back = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// Test lookup of the line under the page title while the page is scrolled.
 pub const PAGE_EDGE_SELECTOR: &str = "settings-page-edge";
@@ -1107,12 +1102,6 @@ pub struct SettingsWindow {
     page_scroll: ScrollHandle,
     /// The navigation's items, for the keyboard (the arrows move between them).
     nav_focus: Vec<FocusHandle>,
-    /// The back button's action, when Settings shares the window with Home.
-    back: Option<Back>,
-    /// Whether `SettingsWindow` renders its own integrated 48-DIP TitleBar (standalone mode);
-    /// `MainWindow` sets this to `false` because `MainWindow` hosts the fixed TitleBar above
-    /// the drill-in content box.
-    own_title_bar: bool,
     /// Whether Settings is the active view in its window (`false` while pre-built ahead
     /// behind Home or after turning back to Home).
     shown: bool,
@@ -1232,8 +1221,6 @@ impl SettingsWindow {
             drawn: false,
             page_scroll: ScrollHandle::new(),
             nav_focus: shown_pages().map(|_| cx.focus_handle()).collect(),
-            back: None,
-            own_title_bar: true,
             shown,
             asked: shown,
             rise: (0.0, None),
@@ -1252,16 +1239,6 @@ impl SettingsWindow {
     /// never take the user's keyboard.
     pub fn set_key_source(&mut self, source: KeySource, cx: &mut Context<Self>) {
         self.model.update(cx, |m, _| m.key_source = source);
-    }
-
-    /// Shows a back button in the title bar that does `back` (Settings in Home's window).
-    pub fn on_back(&mut self, back: impl Fn(&mut Window, &mut App) + 'static) {
-        self.back = Some(Rc::new(back));
-    }
-
-    /// Tells Settings that an enclosing window (`MainWindow`) owns the fixed TitleBar.
-    pub(crate) fn set_own_title_bar(&mut self, own: bool) {
-        self.own_title_bar = own;
     }
 
     /// Snapshot of Settings's already-loaded settings store so Home can be created without a
@@ -1708,13 +1685,6 @@ impl Render for SettingsWindow {
             ))
             .child(page_area)
             .children(self.problems(window, cx));
-        let title_bar = (self.own_title_bar && NATIVE_CAPTION).then(|| {
-            let mut bar = TitleBar::new("settings-title-bar", "Settings");
-            if let Some(back) = self.back.clone() {
-                bar = bar.back(BACK, BACK_SELECTOR, move |_, window, cx| back(window, cx));
-            }
-            bar
-        });
         let main_row = div()
             .relative()
             .flex()
@@ -1729,11 +1699,7 @@ impl Render for SettingsWindow {
             .size_full()
             .when(p.high_contrast, |this| this.bg(p.layer))
             .text_color(p.text)
-            .when_some(title_bar, |this, bar| this.child(bar))
             .child(main_row)
-            .when(self.own_title_bar, |this| {
-                this.child(crate::widgets::tooltip::tip_trail())
-            })
     }
 }
 
@@ -1749,8 +1715,7 @@ pub(crate) fn open_off_thread(address: &'static str, what: &'static str, cx: &Ap
         .detach();
 }
 
-/// A card whose switch is bound to one always-enabled setting (skips keyed `"greyed"`
-/// animation state on both [`SettingsCard`] and [`Toggle`]).
+/// A card whose switch is bound to one always-enabled setting.
 pub(crate) fn switch_card(
     model: &Entity<Model>,
     key: &'static str,
@@ -1761,7 +1726,7 @@ pub(crate) fn switch_card(
 ) -> SettingsCard {
     let on = get(model.read(cx).settings());
     let model = model.clone();
-    SettingsCard::new(key, title).child(switch_opt(key, title, on, None, move |v, cx| {
+    SettingsCard::new(key, title).child(switch(key, title, on, false, move |v, cx| {
         model.update(cx, |m, cx| m.set(move |s| set(s, v), cx));
     }))
 }
@@ -1780,7 +1745,7 @@ pub(crate) fn switch_card_disabled(
     let model = model.clone();
     SettingsCard::new(key, title)
         .disabled(disabled)
-        .child(switch_opt(key, title, on, Some(disabled), move |v, cx| {
+        .child(switch(key, title, on, disabled, move |v, cx| {
             model.update(cx, |m, cx| m.set(move |s| set(s, v), cx));
         }))
 }
@@ -1794,24 +1759,11 @@ pub(crate) fn switch(
     disabled: bool,
     changed: impl Fn(bool, &mut App) + 'static,
 ) -> Toggle {
-    switch_opt(key, title, on, Some(disabled), changed)
-}
-
-fn switch_opt(
-    key: &'static str,
-    title: &'static str,
-    on: bool,
-    disabled: Option<bool>,
-    changed: impl Fn(bool, &mut App) + 'static,
-) -> Toggle {
-    let toggle = Toggle::new(key, title)
+    Toggle::new(key, title)
         .checked(on)
+        .disabled(disabled)
         .setting_selector(key)
-        .on_change(move |v, _, cx| changed(v, cx));
-    match disabled {
-        Some(d) => toggle.disabled(d),
-        None => toggle,
-    }
+        .on_change(move |v, _, cx| changed(v, cx))
 }
 
 #[test]
@@ -1860,6 +1812,7 @@ mod audio_tests {
     use super::*;
     use gpui::{Modifiers, TestAppContext, VisualTestContext, size};
     use snip_ipc::{IpcError, RecordingAudio};
+    use std::rc::Rc;
 
     struct Fake;
 

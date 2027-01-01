@@ -544,7 +544,7 @@ fn enlarge(b: &Bitmap, tile: &Tile) -> Bitmap {
     let x_map: Vec<(usize, usize, f32)> = (0..size.w)
         .map(|x| {
             let fx = ((x as f32 + 0.5) * inv_s - 0.5).clamp(0.0, max_x);
-            let x0 = fx as u32;
+            let x0 = (fx as u32).min(max_xi);
             let x1 = (x0 + 1).min(max_xi);
             (
                 (src_left + x0) as usize * 4,
@@ -554,35 +554,28 @@ fn enlarge(b: &Bitmap, tile: &Tile) -> Bitmap {
         })
         .collect();
     let row_stride = b.size.w as usize * 4;
-    let in_bounds_x = (src_left + max_xi) as usize * 4 + 4 <= row_stride;
-    // Outside the bitmap, which a valid tile never reaches, reads as white.
-    let pixel_on = |row: Option<&[u8]>, byte_off: usize| -> [u8; 4] {
-        row.and_then(|r| r.get(byte_off..byte_off + 4)?.try_into().ok())
-            .unwrap_or([255; 4])
-    };
+    assert!((src_left as usize + max_xi as usize + 1) * 4 <= row_stride);
     let out_stride = size.w as usize * 4;
     let total = out_stride * size.h as usize;
     let mut bgra = Vec::with_capacity(total);
     let spare = &mut bgra.spare_capacity_mut()[..total];
     for (y, out_row) in spare.chunks_exact_mut(out_stride).enumerate() {
         let fy = ((y as f32 + 0.5) * inv_s - 0.5).clamp(0.0, max_y);
-        let y0 = fy as u32;
+        let y0 = (fy as u32).min(max_yi);
         let y1 = (y0 + 1).min(max_yi);
         let ty = fy - y0 as f32;
         let r0 = (src_top + y0) as usize * row_stride;
         let r1 = (src_top + y1) as usize * row_stride;
-        let row0 = b.bgra.get(r0..r0 + row_stride);
-        let row1 = b.bgra.get(r1..r1 + row_stride);
+        let row0 = &b.bgra[r0..r0 + row_stride];
+        let row1 = &b.bgra[r1..r1 + row_stride];
         #[cfg(target_arch = "x86_64")]
-        if in_bounds_x && let (Some(row0), Some(row1)) = (row0, row1) {
-            enlarge_row_sse2(row0, row1, &x_map, ty, out_row);
-            continue;
-        }
+        enlarge_row_sse2(row0, row1, &x_map, ty, out_row);
+        #[cfg(not(target_arch = "x86_64"))]
         for (px, &(x0, x1, tx)) in out_row.as_chunks_mut::<4>().0.iter_mut().zip(&x_map) {
-            let a = pixel_on(row0, x0);
-            let bb = pixel_on(row0, x1);
-            let c = pixel_on(row1, x0);
-            let d = pixel_on(row1, x1);
+            let a = &row0[x0..x0 + 4];
+            let bb = &row0[x1..x1 + 4];
+            let c = &row1[x0..x0 + 4];
+            let d = &row1[x1..x1 + 4];
             for k in 0..4 {
                 let top = a[k] as f32 + (bb[k] as f32 - a[k] as f32) * tx;
                 let bottom = c[k] as f32 + (d[k] as f32 - c[k] as f32) * tx;
@@ -591,7 +584,7 @@ fn enlarge(b: &Bitmap, tile: &Tile) -> Bitmap {
         }
     }
     // SAFETY: every row of `spare[..total]` was initialized above (either by `enlarge_row_sse2`
-    // or by writing all 4 bytes of every pixel in the fallback loop).
+    // or by writing all 4 bytes of every pixel in the scalar loop).
     unsafe { bgra.set_len(total) };
     Bitmap { size, bgra }
 }
@@ -758,7 +751,7 @@ mod tests {
             let max_yi = src.height().max(1) - 1;
             let (src_left, src_top) = (src.left.max(0) as u32, src.top.max(0) as u32);
             let inv_s = 1.0 / s;
-            let px_at = |x: u32, y: u32| b.pixel(x, y).unwrap_or([255; 4]);
+            let px_at = |x: u32, y: u32| b.pixel(x, y).unwrap();
             for y in 0..size.h {
                 let fy = ((y as f32 + 0.5) * inv_s - 0.5).clamp(0.0, max_yi as f32);
                 let y0 = fy as u32;
@@ -797,13 +790,6 @@ mod tests {
                 right: 29,
                 bottom: 14,
             },
-            // Out-of-bounds fallback path: right/bottom past bitmap edge reads as white.
-            Rect {
-                left: 30,
-                top: 12,
-                right: 45,
-                bottom: 24,
-            },
         ];
         for rect in rects {
             for scale in [1.5f32, 2.0, 2.5, 3.0, 4.0] {
@@ -823,7 +809,7 @@ mod tests {
     fn enlarge_matches_scalar_round_at_half_below_boundary() {
         // 4x4 opaque input with green = row-major index % 3 enlarged 10x produces an interpolated
         // value equal to `0.5_f32.next_down()` at output (5, 9), where naive `(v + 0.5) as u8`
-        // rounds up to 1.0 instead of 0. Check both the SSE2 in-bounds path and the scalar path.
+        // rounds up to 1.0 instead of 0.
         let mut b = Bitmap::new(Size { w: 4, h: 4 });
         for (i, px) in b.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             *px = [(i % 2) as u8, (i % 3) as u8, (i * 151) as u8, 255];
@@ -840,22 +826,5 @@ mod tests {
         let got = enlarge(&b, &tile);
         let at = (9 * 40 + 5) * 4 + 1;
         assert_eq!(got.bgra[at], 0, "output (5, 9) green must round down to 0");
-
-        // Also trigger the out-of-bounds scalar fallback on the same 4x4 content.
-        let oob_tile = Tile {
-            source: Rect {
-                left: 0,
-                top: 0,
-                right: 5,
-                bottom: 4,
-            },
-            scale: 10.0,
-        };
-        let got_oob = enlarge(&b, &oob_tile);
-        let at_oob = (9 * 50 + 5) * 4 + 1;
-        assert_eq!(
-            got_oob.bgra[at_oob], 0,
-            "scalar fallback (5, 9) green must round down to 0"
-        );
     }
 }

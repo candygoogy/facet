@@ -15,10 +15,12 @@ use snip_render::{
     paint_selection_handles, paint_selection_snap, paint_underlay, prepare_overlay_with,
     selection_base_template_for, selection_dash_pieces, selection_dash_spec,
     selection_handle_pieces, selection_line_of, selection_snap_pieces, selection_snap_template,
-    selection_strip, vignette_alpha,
+    selection_strip, vignette_t,
 };
 
-use crate::common::{control_rect, default_accent, paint_offscreen, rect, write_readme_still};
+use crate::common::{
+    centre, control_rect, default_accent, paint_offscreen, rect, write_readme_still,
+};
 
 const MONITOR: Rect = Rect {
     left: 0,
@@ -154,24 +156,18 @@ fn with_selected_accent<T>(
     );
     let r = Renderer::new(Backend::Software).unwrap();
     let image = r.image(&pattern()).unwrap();
+    let label = Some(snip_render::size_text(snip_geometry::Size {
+        w: 301,
+        h: 201,
+    }));
+    let backdrop = Backdrop::new(0.6);
     let view = OverlayView {
-        selection: &selection,
-        bar: &bar,
         strip: Some(&strip),
-        focus: None,
-        monitor: MONITOR,
         dim,
-        size_label: Some(snip_render::size_text(snip_geometry::Size {
-            w: 301,
-            h: 201,
-        })),
         dark,
         accent,
-        motion: Motion::settled(),
-        backdrop: &Backdrop::new(0.6),
-        transparency: true,
         exiting,
-        markup: MarkupView::default(),
+        ..view(&selection, &bar, &monitor, &backdrop, label)
     };
     f(&r, &image, &view)
 }
@@ -277,21 +273,12 @@ fn with_no_windows<T>(
     let bar = capture_bar(&monitor, Mode::Window, true, false, false, false);
     let r = Renderer::new(Backend::Software).unwrap();
     let image = r.image(&pattern()).unwrap();
+    let backdrop = Backdrop::new(0.6);
     let view = OverlayView {
-        selection: &selection,
-        bar: &bar,
-        strip: None,
-        focus: None,
-        monitor: MONITOR,
-        dim: 0.6,
-        size_label: None,
         dark,
         accent: [0xd4, 0x78, 0x00, 0xff],
-        motion: Motion::settled(),
-        backdrop: &Backdrop::new(0.6),
         transparency,
-        exiting: false,
-        markup: MarkupView::default(),
+        ..view(&selection, &bar, &monitor, &backdrop, None)
     };
     f(&r, &image, &view)
 }
@@ -415,16 +402,6 @@ fn desktop(size: Size, dark: bool) -> Bitmap {
     b
 }
 
-/// The accent shades the approved design uses (Windows' default blue): AccentLight2 in
-/// dark mode, AccentDark1 in light mode.
-fn design_accent(dark: bool) -> [u8; 4] {
-    if dark {
-        [0xff, 0xc2, 0x4c, 0xff]
-    } else {
-        [0xb8, 0x5f, 0x00, 0xff]
-    }
-}
-
 /// The capture bar at 200 % on a dimmed made-up desktop of `size` pixels, the size of the
 /// design's stills (which are drawn at 2x), with acrylic. `change` sets the bar's state.
 fn bar_on_desktop(
@@ -474,24 +451,15 @@ fn bar_on_desktop_with(
     let image = r.image(&desktop(size, dark)).unwrap();
     let mut t = r.offscreen(size).unwrap();
     let mut p = t.begin().unwrap();
+    let backdrop = Backdrop::new(0.6);
     let view = OverlayView {
-        selection: &selection,
-        bar: &bar,
-        strip: None,
-        focus: None,
-        monitor: bounds,
-        dim: 0.6,
-        size_label: None,
         dark,
-        accent: design_accent(dark),
-        motion: Motion::settled(),
-        backdrop: &Backdrop::new(0.6),
-        transparency: true,
-        exiting: false,
+        accent: default_accent(dark),
         markup: MarkupView {
             key_tips: key_tips.then_some(&tips),
             ..MarkupView::default()
         },
+        ..view(&selection, &bar, &monitor, &backdrop, None)
     };
     paint_overlay(&mut p, &image, &view);
     p.finish().unwrap();
@@ -518,10 +486,6 @@ fn bar_design_pictures() {
             &bar_on_desktop(BAR, dark, false, true, |_| {}),
         );
         let open = |bar: &mut Bar| {
-            let centre = |r: Rect| Point {
-                x: (r.left + r.right) / 2,
-                y: (r.top + r.bottom) / 2,
-            };
             let dropdown = bar.controls[0].rect;
             assert_eq!(bar.controls[0].id, ControlId::ModeMenu);
             bar.click(centre(dropdown));
@@ -653,24 +617,17 @@ fn misclick_picture(dark: bool) -> Bitmap {
         border_flash: Some(1.0),
         ..Motion::SETTLED
     };
+    let backdrop = Backdrop::new(0.5);
     let view = OverlayView {
-        selection: &selection,
-        bar: &bar,
-        strip: None,
-        focus: None,
-        monitor: MONITOR,
         dim: 0.5,
-        size_label: None,
         dark,
-        accent: design_accent(dark),
+        accent: default_accent(dark),
         motion: &motion,
-        backdrop: &Backdrop::new(0.5),
-        transparency: true,
-        exiting: false,
         markup: MarkupView {
             hint: Some(&hint),
             ..MarkupView::default()
         },
+        ..view(&selection, &bar, &monitor, &backdrop, None)
     };
     let picture = paint(&r, MONITOR, |p| paint_overlay(p, &image, &view));
     picture
@@ -896,7 +853,7 @@ fn layers(r: &Renderer, image: &Image, view: &OverlayView<'_>) -> impl Fn(f32) -
                 let at = (((y - m.top) as u32 * m.size().w + (x - m.left) as u32) * 4) as usize;
                 // Bands never overlap: each pixel is written once at most.
                 assert_eq!(dim.bgra[at + 3], 0, "bands overlap at ({x}, {y})");
-                let a = (vignette_alpha(u, v, view.dim, edge) * k * 255.0)
+                let a = ((view.dim + (edge - view.dim) * vignette_t(u, v)) * k * 255.0)
                     .round()
                     .clamp(0.0, 255.0) as u8;
                 let af = f32::from(a) / 255.0;
@@ -1000,7 +957,7 @@ fn view<'a>(
         dim: 0.6,
         size_label,
         dark: false,
-        accent: design_accent(false),
+        accent: default_accent(false),
         motion: Motion::settled(),
         backdrop,
         transparency: true,
@@ -1445,24 +1402,15 @@ fn with_extractor<T>(
     let bar = snip_render::extractor_bar(&monitor, true, true, false, false);
     let r = Renderer::new(Backend::Software).unwrap();
     let image = r.image(&pattern()).unwrap();
+    let backdrop = Backdrop::new(0.6);
     let view = OverlayView {
-        selection: &selection,
-        bar: &bar,
-        strip: None,
-        focus: None,
-        monitor: MONITOR,
-        dim: 0.6,
-        size_label: None,
         dark,
-        accent: design_accent(dark),
-        motion: Motion::settled(),
-        backdrop: &Backdrop::new(0.6),
-        transparency: true,
-        exiting: false,
+        accent: default_accent(dark),
         markup: MarkupView {
             extractor: Some(extractor(&bar)),
             ..MarkupView::default()
         },
+        ..view(&selection, &bar, &monitor, &backdrop, None)
     };
     f(&r, &image, &view)
 }
@@ -1496,9 +1444,9 @@ fn the_extractor_glow_picture() {
         picture.pixel(x as u32, y as u32).unwrap()
     };
     let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 24);
-    let pink = snip_render::glow_colour(60.0, &glow);
+    let pink = snip_render::conic_colour(60.0 - glow.turn_deg);
     assert!(near(on_edge(60.0), pink), "{:?} vs {pink:?}", on_edge(60.0));
-    let blue = snip_render::glow_colour(240.0, &glow);
+    let blue = snip_render::conic_colour(240.0 - glow.turn_deg);
     assert!(
         near(on_edge(240.0), blue),
         "{:?} vs {blue:?}",
@@ -1776,21 +1724,12 @@ fn with_toolbar<T>(
     let strip = toolbar.translate(at.x, at.y);
     let r = Renderer::new(Backend::Software).unwrap();
     let image = r.image(&wide_pattern()).unwrap();
+    let backdrop = Backdrop::new(0.6);
     let view = OverlayView {
-        selection: &selection,
-        bar: &bar,
         strip: Some(&strip),
-        focus: None,
-        monitor: WIDE,
-        dim: 0.6,
-        size_label: None,
         dark,
-        accent: design_accent(dark),
-        motion: Motion::settled(),
-        backdrop: &Backdrop::new(0.6),
-        transparency: true,
-        exiting: false,
-        markup: MarkupView::default(),
+        accent: default_accent(dark),
+        ..view(&selection, &bar, &monitor, &backdrop, None)
     };
     f(&r, &image, &view, sel)
 }
@@ -1900,21 +1839,13 @@ fn with_picker_bar<T>(
     };
     let r = Renderer::new(Backend::Software).unwrap();
     let image = r.image(&pattern()).unwrap();
+    let backdrop = Backdrop::new(0.6);
     let view = OverlayView {
-        selection: &selection,
-        bar: &bar,
-        strip: None,
-        focus: None,
-        monitor: MONITOR,
         dim: 0.0,
-        size_label: None,
         dark,
-        accent: design_accent(dark),
+        accent: default_accent(dark),
         motion: &motion,
-        backdrop: &Backdrop::new(0.6),
-        transparency: true,
-        exiting: false,
-        markup: MarkupView::default(),
+        ..view(&selection, &bar, &monitor, &backdrop, None)
     };
     f(&r, &image, &view)
 }
@@ -2039,7 +1970,7 @@ fn warming_an_opaque_bar_uploads_no_picture() {
         &mut marks,
         &bar,
         false,
-        design_accent(false),
+        default_accent(false),
         false,
         &backdrop,
     )
@@ -2062,7 +1993,7 @@ fn the_prefix_warm_up_paints_the_bars_first_frame_unseen_with_the_windows_backdr
         &mut marks,
         &bar,
         false,
-        design_accent(false),
+        default_accent(false),
         true,
         &backdrop,
     )
@@ -2176,7 +2107,7 @@ fn magnet_frame(
 ) -> Bitmap {
     let mut v = view(selection, bar, monitor, backdrop, label);
     v.dark = dark;
-    v.accent = design_accent(dark);
+    v.accent = default_accent(dark);
     let motion = Motion {
         marks,
         ..Motion::SETTLED

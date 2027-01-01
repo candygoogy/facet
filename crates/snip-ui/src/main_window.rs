@@ -40,7 +40,7 @@ use crate::home::Home;
 use crate::settings::{BACK, BACK_SELECTOR, SettingsWindow};
 use crate::theme::palette;
 use crate::widgets::drill::{self, Drill, Pose, Turn as ViewTurn};
-use crate::widgets::title_bar::{NATIVE_CAPTION, TITLE_BAR_HEIGHT, TitleBar};
+use crate::widgets::title_bar::{TITLE_BAR_HEIGHT, TitleBar};
 use crate::widgets::tooltip::tip_trail;
 use crate::{Open, Page};
 
@@ -319,18 +319,12 @@ impl MainWindow {
             .or_else(|| self.home.as_ref().map(|h| h.read(cx).store_snapshot()))
             .unwrap_or_else(|| (self.load)());
         let core = Arc::clone(&self.core);
-        let me = cx.weak_entity();
         let settings = cx.new(|cx| {
-            let mut s = if shown {
+            if shown {
                 SettingsWindow::new(core, store, first_page, window, cx)
             } else {
                 SettingsWindow::new_hidden(core, store, first_page, window, cx)
-            };
-            s.set_own_title_bar(false);
-            s.on_back(move |window, cx| {
-                let _ = me.update(cx, |this, cx| this.show(View::Home, window, cx));
-            });
-            s
+            }
         });
         // Nothing in `MainWindow::render` reads synchronous `SettingsWindow` state, so avoid
         // observing `settings` and triggering redundant `MainWindow` + `TitleBar` rebuilds on
@@ -576,33 +570,30 @@ impl Render for MainWindow {
 
         // Unified 32-DIP TitleBar across Home and Settings: stable element ID preserves caption
         // button states while Back, app icon, title text, and `…` morph smoothly in sync.
-        let title_bar = NATIVE_CAPTION
-            .then(|| match self.view {
-                View::Home => self.home.as_ref().map(|home| {
-                    let more = home.update(cx, |h, cx| h.title_more(cx));
-                    let mut bar = TitleBar::new("main-title-bar", "Facet").trailing(more);
-                    if let Some((_, _, title_t, _)) = sample {
-                        bar = bar.morph(false, title_t, "Settings", false);
-                    }
-                    bar.into_any_element()
-                }),
-                View::Settings => {
-                    let me_back = cx.weak_entity();
-                    let mut bar = TitleBar::new("main-title-bar", "Settings").back(
-                        BACK,
-                        BACK_SELECTOR,
-                        move |_, window, cx| {
-                            let _ =
-                                me_back.update(cx, |this, cx| this.show(View::Home, window, cx));
-                        },
-                    );
-                    if let Some((_, _, title_t, had_home_more)) = sample {
-                        bar = bar.morph(true, title_t, "Facet", had_home_more);
-                    }
-                    Some(bar.into_any_element())
+        let title_bar = match self.view {
+            View::Home => self.home.as_ref().map(|home| {
+                let more = home.update(cx, |h, cx| h.title_more(cx));
+                let mut bar = TitleBar::new("main-title-bar", "Facet").trailing(more);
+                if let Some((_, _, title_t, _)) = sample {
+                    bar = bar.morph(false, title_t, "Settings", false);
                 }
-            })
-            .flatten();
+                bar.into_any_element()
+            }),
+            View::Settings => {
+                let me_back = cx.weak_entity();
+                let mut bar = TitleBar::new("main-title-bar", "Settings").back(
+                    BACK,
+                    BACK_SELECTOR,
+                    move |_, window, cx| {
+                        let _ = me_back.update(cx, |this, cx| this.show(View::Home, window, cx));
+                    },
+                );
+                if let Some((_, _, title_t, had_home_more)) = sample {
+                    bar = bar.morph(true, title_t, "Facet", had_home_more);
+                }
+                Some(bar.into_any_element())
+            }
+        };
 
         // The view left, deaf to the pointer, dissolving cleanly under the incoming view.
         let leaving = sample

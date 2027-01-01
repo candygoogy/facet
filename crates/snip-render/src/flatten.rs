@@ -220,8 +220,8 @@ impl Flattening {
     }
 }
 
-/// [`flatten_parts`] without waiting for the graphics card: paints the drawing over `parts`
-/// now and returns a [`Flattening`] whose [`Flattening::poll`] takes the pixels once the GPU
+/// Paints the drawing over `parts` without waiting for the graphics card
+/// and returns a [`Flattening`] whose [`Flattening::poll`] takes the pixels once the GPU
 /// copy finishes. Skips the intermediate joined off-screen target whenever `parts` has a
 /// single monitor or `doc` contains no [`Object::Blur`].
 pub fn start_flatten_parts(
@@ -253,6 +253,7 @@ pub fn start_flatten_parts(
 /// the card once, so the picture makes no trip to the processor and back first. Pixels no
 /// part covers are transparent: the pixels [`flatten`] gives for the picture the parts read
 /// back as.
+#[cfg(test)]
 pub fn flatten_parts(
     r: &Renderer,
     parts: &[(&Image, Point)],
@@ -1319,7 +1320,7 @@ fn paint_region(
 /// size of `out`'s bounds (a pin's picture): `parts`, each an image and where its top-left
 /// pixel is in drawing coordinates (the frozen monitors), with `doc`'s objects painted over
 /// them, cut to `out`; pixels nothing covers are transparent. All of it on the graphics
-/// card, so no pixel makes a trip to the processor: the pixels [`flatten_parts`] reads back.
+/// card, so no pixel makes a trip to the processor: the pixels [`start_flatten_parts`] reads back.
 /// The painting is shown by the target's next present.
 pub fn paint_capture(
     r: &Renderer,

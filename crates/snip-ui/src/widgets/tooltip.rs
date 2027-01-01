@@ -351,20 +351,16 @@ impl Element for TipTrail {
         }
         let painted = match (drawn, copy.take()) {
             (Some(true), _) => Some(opacity),
-            (Some(false), Some((mut copy, opacity))) if !reduced => {
+            (Some(false), copy) if !reduced => {
                 if let Some(last) = trail.last.as_mut() {
                     last.gone_at.get_or_insert(now);
                 }
-                copy.paint(window, cx);
-                window.request_animation_frame();
-                Some(opacity)
-            }
-            (Some(false), None) if !reduced => {
-                // Rare case where GPUI stopped drawing the tooltip during `prepaint_tooltip`
-                // while `Tip` had not yet dropped: mark it gone and paint the fade next frame.
-                if let Some(last) = trail.last.as_mut() {
-                    last.gone_at.get_or_insert(now);
-                }
+                let opacity = if let Some((mut copy, fade)) = copy {
+                    copy.paint(window, cx);
+                    fade
+                } else {
+                    opacity
+                };
                 window.request_animation_frame();
                 Some(opacity)
             }

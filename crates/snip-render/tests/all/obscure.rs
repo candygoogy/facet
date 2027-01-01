@@ -150,25 +150,28 @@ fn blocks(area: Rect, side: u32) -> impl Iterator<Item = (u32, u32, u32, u32)> {
 fn pixelate_averages_each_block_inside_the_rect() {
     // Odd and even block sides, with blocks cut by the right and bottom edges.
     let r = Renderer::new(Backend::Software).unwrap();
-    let size = Size { w: 140, h: 120 };
-    let base = varied(size);
-    let area = rect(13, 7, 113, 90);
-    for strength in [1u8, 3] {
-        let f = flat(&r, &base, &pixelation(size, area, strength));
-        for (x0, y0, x1, y1) in blocks(area, pixel_block(strength)) {
-            let want = mean(&base, x0, y0, x1, y1);
-            let first = f.pixel(x0, y0).unwrap();
-            assert!(
-                close(first, want, 1),
-                "strength {strength} block {x0},{y0}: {first:?}, block mean {want:?}"
-            );
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let got = f.pixel(x, y).unwrap();
-                    assert_eq!(
-                        got, first,
-                        "strength {strength} block {x0},{y0} uniform at {x},{y}"
-                    );
+    for (size, area, strengths) in [
+        (Size { w: 140, h: 120 }, rect(13, 7, 113, 90), &[1u8, 3][..]),
+        (Size { w: W, h: H }, rect(23, 17, 348, 262), &[1, 3, 10][..]),
+    ] {
+        let base = varied(size);
+        for &strength in strengths {
+            let f = flat(&r, &base, &pixelation(size, area, strength));
+            for (x0, y0, x1, y1) in blocks(area, pixel_block(strength)) {
+                let want = mean(&base, x0, y0, x1, y1);
+                let first = f.pixel(x0, y0).unwrap();
+                assert!(
+                    close(first, want, 1),
+                    "strength {strength} block {x0},{y0}: {first:?}, block mean {want:?}"
+                );
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let got = f.pixel(x, y).unwrap();
+                        assert_eq!(
+                            got, first,
+                            "strength {strength} block {x0},{y0} uniform at {x},{y}"
+                        );
+                    }
                 }
             }
         }
@@ -997,35 +1000,11 @@ fn a_part_repainted_over_blurs_matches_the_whole() {
 }
 
 #[test]
-fn large_pixelate_averages_blocks_and_matches_partial_repaint() {
-    // Exercises the two-pass strip-decimated pixelate path (rect area > 16_384 px) across
-    // odd, even and maximum block sides with cut right/bottom edges, partial dirty-tile
-    // repaints, and `trim()` releasing the intermediate bitmap.
+fn large_pixelate_matches_partial_repaint_and_releases_the_intermediate() {
     let r = Renderer::new(Backend::Software).unwrap();
     let size = Size { w: W, h: H };
     let base = varied(size);
     let area = rect(23, 17, 348, 262);
-    for strength in [1u8, 3, 10] {
-        let f = flat(&r, &base, &pixelation(size, area, strength));
-        for (bx, by, x1, y1) in blocks(area, pixel_block(strength)) {
-            let want = mean(&base, bx, by, x1, y1);
-            let first = f.pixel(bx, by).unwrap();
-            assert!(
-                close(first, want, 1),
-                "strength {strength} block {bx},{by}: got {first:?}, mean {want:?}"
-            );
-            for y in [by, y1 - 1] {
-                for x in [bx, x1 - 1] {
-                    assert_eq!(
-                        f.pixel(x, y),
-                        Some(first),
-                        "strength {strength} uniform block {bx},{by} at {x},{y}"
-                    );
-                }
-            }
-        }
-    }
-
     // Cached partial repaint over a large pixelate box matches a full paint, and trim
     // releases the 16-bit float intermediate bitmap too.
     let paint = underlay(&r, &base, rect(10, 10, 390, 290));
@@ -1044,15 +1023,7 @@ fn large_pixelate_averages_blocks_and_matches_partial_repaint() {
     let mut fresh = r.offscreen(size).unwrap();
     paint(&mut fresh, &after, None);
     let whole = fresh.read_back().unwrap();
-    for y in 0..H {
-        for x in 0..W {
-            assert_eq!(
-                partial.pixel(x, y),
-                whole.pixel(x, y),
-                "large pixelate partial vs whole at {x},{y}"
-            );
-        }
-    }
+    assert_eq!(partial, whole);
 }
 
 #[test]

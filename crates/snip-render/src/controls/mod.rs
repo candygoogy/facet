@@ -42,15 +42,12 @@ pub use capture_bar::{
 pub use chip::{Chip, chip_tooltip, paint_chip_with, place_qr_row, qr_chip};
 pub(crate) use chip::{on_accent, paint_chip_in};
 pub use clip_bar::{
-    CLIP_DELETE_FOR_GOOD, CLIP_ROW_DIP, ClipBarState, ClipLook, VolumeFlyout, clip_bar, clip_label,
+    CLIP_DELETE_FOR_GOOD, CLIP_ROW_DIP, ClipBarState, ClipLook, VolumeFlyout, clip_bar,
     format_exact, paint_clip_bar, volume_flyout,
 };
 pub use content_dialog::{DialogContent, content_dialog, paint_content_dialog};
 pub(crate) use copied::paint_copy_glyph;
-pub use copied::{
-    COPIED_GLYPH, COPIED_IN, COPIED_OUT, COPIED_SHOWS, COPIED_TIP, CopiedCheck, CopyFade,
-    CopyFades, confirms_copy,
-};
+pub use copied::{COPIED_TIP, CopiedCheck, CopyFade, CopyFades};
 pub use countdown::{
     COUNTDOWN_DISC_DIP, COUNTDOWN_SECONDS, CountdownFrame, countdown_frame, countdown_leave,
     countdown_rect, countdown_zero, paint_countdown,
@@ -61,9 +58,7 @@ pub use editor::{
     paint_picture_shadow,
 };
 pub(crate) use extractor::conic_pixels;
-pub use extractor::{
-    ExtractorGlow, GLOW_FADE, GLOW_WIDEST_DIP, conic_colour, extractor_glow, glow_colour,
-};
+pub use extractor::{ExtractorGlow, GLOW_FADE, conic_colour, extractor_glow};
 pub use extractor::{SCAN_GLOW_DELAY, glow_reach_px, paint_extractor_glow, scan_glow};
 pub(crate) use flyout::paint_flyout_in;
 pub use flyout::{
@@ -72,27 +67,25 @@ pub use flyout::{
     paint_flyout_with,
 };
 pub use game_hud::{
-    GAME_HUD_BADGE_DIP, GAME_HUD_INSET_DIP, GAME_HUD_LIVE_OPACITY, GAME_HUD_PILL_HEIGHT_DIP,
     GameHudClock, GameHudFrame, GameHudMetrics, GameHudOutcome, GameHudPhase, measure_game_hud,
-    paint_game_hud, paint_game_hud_with,
+    paint_game_hud_with,
 };
 pub use gif_panel::{
-    GIF_TOO_LONG_MESSAGE, GIF_TOO_LONG_TITLE, GIF_WIDTHS, GifPanelState, format_size, gif_panel,
-    gif_too_long_dialog, paint_gif_panel, paint_gif_too_long_dialog,
+    GIF_WIDTHS, GifPanelState, gif_panel, gif_too_long_dialog, paint_gif_panel,
+    paint_gif_too_long_dialog,
 };
 pub use key_tips::{KeyMatch, KeyTip, KeyTips, access_keys, bar_key_tips, paint_key_tips};
 pub use layout::place_toolbar;
 pub(crate) use lens::prepare_lens;
-pub use lens::{LENS_SIDE_DIP, LENS_ZOOM, Lens, LensLook, LensMotion, LensView, LensZoom, lens};
+pub use lens::{Lens, LensLook, LensMotion, LensView, LensZoom, lens};
 pub use looks::{
-    BUTTON_BLEND, BarLooks, FlyoutLooks, KNOB_MORPH, KNOB_SLIDE, Looks, Pace, RING_FADE, ROW_FADE,
-    SEGMENT_GLIDE, ScalarBlend, SwitchMotion, button_pace, row_pace, segment_glide,
-    thumb_centre_dip,
+    BUTTON_BLEND, BarLooks, FlyoutLooks, Looks, Pace, ScalarBlend, SwitchMotion, button_pace,
+    row_pace, segment_glide, thumb_centre_dip,
 };
 pub(crate) use magnifier::prepare_magnifier;
 pub use magnifier::{
     Cells, ColorFormat, MAGNIFIER_CELLS, MAGNIFIER_FLIP, Magnifier, MagnifierGlide, MagnifierView,
-    Readout, cells_around, format_hex, format_rgb, magnifier, paint_magnifier, position_text,
+    Readout, cells_around, format_hex, magnifier, paint_magnifier, position_text,
 };
 pub use marks_motion::{
     CropLook, CropMotion, LightFade, LineOpacity, MARKS_FADE, MARKS_GROW, MarksGhost,
@@ -102,10 +95,9 @@ pub use marks_motion::{
 pub use menu::{BarResponse, CaptionCommand, Menu, MenuKey, TextMenuItem, TextMenuKind, text_menu};
 pub use motion::{
     Appear, Appearing, BAR, BLEND, BarAnimations, Blend, CLOSE, COMMAND_MENU_OPEN, Category,
-    ChipAnimations, DIALOG, Entrance, FLYOUT, FLYOUT_OPEN, FLYOUT_SLIDE_DIP, HintOpacity, LENS,
-    LOUPE, MARKS_EXIT_MS, MENU, MORPH, MOVING_FADE, Morph, Motion, Presence, QUICK_LEAVE,
-    RECORD_MORPH_MS, RecordMorph, StripMorph, TIP, TOOLBAR_SLIDE_DIP, UNFOLD, quick_leave,
-    record_morph_share, same_flyout,
+    ChipAnimations, DIALOG, Entrance, FLYOUT, FLYOUT_OPEN, FLYOUT_SLIDE_DIP, HintOpacity, LOUPE,
+    MARKS_EXIT_MS, MOVING_FADE, Morph, Motion, Presence, QUICK_LEAVE, RECORD_MORPH_MS, RecordMorph,
+    StripMorph, TIP, TOOLBAR_SLIDE_DIP, UNFOLD, quick_leave, record_morph_share, same_flyout,
 };
 pub use paint::bar_appearing;
 pub(crate) use paint::{
@@ -116,13 +108,12 @@ pub use paint::{SwitchLook, paint_bar, paint_bar_with, paint_command_row};
 pub use record_bar::{
     BORDER_DIP, BORDER_FADE_MS, BORDER_REACH_PX, MicMeter, PULSE_FRAME_MS, RECORD_BAR_NAME, RecMic,
     RecordBarState, RecordBarView, StartBarState, border_opacity, border_rect, format_elapsed,
-    meter_follow, mic_cell, mic_share, paint_border, paint_mic_cell, paint_record_bar,
-    paint_time_slot, paused_word_share, record_bar, record_dot, size_text, start_bar, start_size,
-    time_slot_repaint_ms,
+    mic_cell, paint_border, paint_mic_cell, paint_record_bar, paint_time_slot, paused_word_share,
+    record_bar, record_dot, size_text, start_bar, start_size, time_slot_repaint_ms,
 };
 pub use record_bar::{
-    SLOT_GLIDE_MS, glide_slot_px, record_bar_counting, record_bar_with_slot, record_slot_px,
-    slot_fit_key, slot_glide_share, start_bar_with_slot, start_slot_px,
+    glide_slot_px, record_bar_counting, record_bar_with_slot, record_slot_px, slot_fit_key,
+    slot_glide_share, start_bar_with_slot, start_slot_px,
 };
 pub use slider::Slider;
 pub(crate) use text_layer::paint_text_highlights;
@@ -140,8 +131,8 @@ pub use tooltip::{
 };
 pub(crate) use tooltip::{hint_shadow_reach_px, paint_hint_in, paint_hint_with};
 pub use tray_menu::{
-    TRAY_MENU_GAP_DIP, TRAY_MENU_TITLE, TrayItem, TrayKey, TrayMenu, TrayMenuContent, TrayMenuView,
-    TrayResponse, paint_tray_menu, pin_opacity_thumb_state, place_tray_menu, tray_menu,
+    TrayItem, TrayKey, TrayMenu, TrayMenuContent, TrayMenuView, TrayResponse, paint_tray_menu,
+    pin_opacity_thumb_state, place_tray_menu, tray_menu,
 };
 
 use snip_geometry::{Mode, Point, Rect, Size};

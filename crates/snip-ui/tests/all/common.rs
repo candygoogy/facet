@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{Modifiers, VisualTestContext};
-use snip_ipc::{Always, IpcError, Reply, Request, Server};
+use snip_ipc::{Always, IpcError, RecordingAudio, Reply, Request, Server};
 use snip_settings::Settings;
 use snip_ui::client::{CoreClient, CoreLink, Tell};
 
@@ -60,12 +60,13 @@ pub(super) fn status(paused: bool, first_run_done: bool) -> Reply {
 
 /// A fake Core on a pipe of the test's own: answers `Status` (not paused and set up at
 /// first; Pause and Resume change that) and everything else with `Ok`, and keeps every
-/// request but `Status`.
+/// request but the two for its status. It owns the audio switches, as Core does.
 pub(super) struct FakeCore {
     _server: Server,
     seen: Arc<Mutex<Vec<Request>>>,
     pub(super) paused: Arc<AtomicBool>,
     pub(super) setup_done: Arc<AtomicBool>,
+    pub(super) audio: Arc<Mutex<RecordingAudio>>,
     pub(super) pipe: String,
 }
 
@@ -81,9 +82,23 @@ impl FakeCore {
         let setup_done = Arc::new(AtomicBool::new(first_run_done));
         let (log, says) = (Arc::clone(&seen), Arc::clone(&paused));
         let done = Arc::clone(&setup_done);
+        let audio = Arc::new(Mutex::new(RecordingAudio {
+            microphone: false,
+            system_sound: true,
+        }));
+        let in_use = Arc::clone(&audio);
         let server = Server::listen(&pipe, move |request| {
+            if let Request::SettingsStatus(clicks) = &request {
+                let mut audio = in_use.lock().unwrap();
+                if let Some(click) = clicks.microphone {
+                    audio.microphone = click.value;
+                }
+                if let Some(click) = clicks.system_sound {
+                    audio.system_sound = click.value;
+                }
+            }
             match request {
-                Request::Status => {
+                Request::Status | Request::SettingsStatus(_) => {
                     let mut reply =
                         status(says.load(Ordering::Relaxed), done.load(Ordering::Relaxed));
                     if let Reply::Status {
@@ -93,10 +108,7 @@ impl FakeCore {
                         ..
                     } = &mut reply
                     {
-                        *audio = Some(snip_ipc::RecordingAudio {
-                            microphone: false,
-                            system_sound: true,
-                        });
+                        *audio = Some(*in_use.lock().unwrap());
                         state.clone_from(&always);
                         failed_shortcuts.clone_from(&failed);
                     }
@@ -115,6 +127,7 @@ impl FakeCore {
             seen,
             paused,
             setup_done,
+            audio,
             pipe,
         }
     }

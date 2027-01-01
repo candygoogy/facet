@@ -95,16 +95,25 @@ mod tests {
         assert_eq!(DISABLES.load(Ordering::Relaxed), 0);
     }
 
-    /// The boost and its undoing pair up (a plain desktop display, no DRR: harmless), and
-    /// the call is cheap enough for an overlay's open.
     #[test]
     fn a_boost_starts_and_ends() {
-        let started = std::time::Instant::now();
-        let boost = ClockBoost::start();
-        let took = started.elapsed();
-        println!("boost: {boost:?} in {took:?}");
-        // Windows older than build 22000 (some CI images) has no such call.
-        assert_eq!(boost.is_some(), boost_fn().is_some());
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static STARTS: AtomicUsize = AtomicUsize::new(0);
+        static ENDS: AtomicUsize = AtomicUsize::new(0);
+        extern "system" fn accept(enable: BOOL) -> HRESULT {
+            if enable.as_bool() {
+                STARTS.fetch_add(1, Ordering::Relaxed);
+            } else {
+                ENDS.fetch_add(1, Ordering::Relaxed);
+            }
+            HRESULT(0)
+        }
+        let boost = ClockBoost::start_with(accept);
+        assert!(boost.is_some());
+        assert_eq!(STARTS.load(Ordering::Relaxed), 1);
+        assert_eq!(ENDS.load(Ordering::Relaxed), 0);
         drop(boost);
+        assert_eq!(STARTS.load(Ordering::Relaxed), 1);
+        assert_eq!(ENDS.load(Ordering::Relaxed), 1);
     }
 }

@@ -812,6 +812,7 @@ pub fn thumbnail_with_strip(
             let c1 = ((base_dx + 1) * ry) as u64;
             let r0 = thumb_recip(c0);
             let r1 = thumb_recip(c1);
+            let divisor = |dx: usize| if dx == base_dx { (c0, r0) } else { (c1, r1) };
 
             if row_ptrs.len() <= 255 && narrow {
                 sum_rows_u16(&row_ptrs, &mut columns_u16);
@@ -826,15 +827,7 @@ pub fn thumbnail_with_strip(
                         sum[2] += u32::from(px[2]);
                         sum[3] += u32::from(px[3]);
                     }
-                    let dx = x1 - x0;
-                    let (count, recip) = if dx == base_dx {
-                        (c0, r0)
-                    } else if dx == base_dx + 1 {
-                        (c1, r1)
-                    } else {
-                        let c = (dx * ry) as u64;
-                        (c, thumb_recip(c))
-                    };
+                    let (count, recip) = divisor(x1 - x0);
                     for (d, s) in dst.iter_mut().zip(sum) {
                         *d = thumb_avg_channel(u64::from(s), count, recip);
                     }
@@ -859,15 +852,7 @@ pub fn thumbnail_with_strip(
                         sum[2] += u64::from(px[2]);
                         sum[3] += u64::from(px[3]);
                     }
-                    let dx = x1 - x0;
-                    let (count, recip) = if dx == base_dx {
-                        (c0, r0)
-                    } else if dx == base_dx + 1 {
-                        (c1, r1)
-                    } else {
-                        let c = (dx * ry) as u64;
-                        (c, thumb_recip(c))
-                    };
+                    let (count, recip) = divisor(x1 - x0);
                     for (d, s) in dst.iter_mut().zip(sum) {
                         *d = thumb_avg_channel(s, count, recip);
                     }

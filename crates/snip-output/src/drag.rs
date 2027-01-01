@@ -98,24 +98,10 @@ pub fn drag_thumbnail(picture: &Bitmap) -> Bitmap {
                 .extend(picture.bgra[rows.start * stride..rows.end * stride].chunks_exact(stride));
             // `span` widths along a row lie in `base_cw..=base_cw + 2`: precompute up to 3
             // reciprocals per row instead of dividing 4 times per output pixel.
-            let n0 = ((ry * base_cw) as u64).max(1);
-            let n1 = ((ry * (base_cw + 1)) as u64).max(1);
-            let n2 = ((ry * (base_cw + 2)) as u64).max(1);
-            let r0 = drag_recip(n0);
-            let r1 = drag_recip(n1);
-            let r2 = drag_recip(n2);
-            let row_div = |cw: usize| -> (u64, Option<u64>) {
-                if cw == base_cw {
-                    (n0, r0)
-                } else if cw == base_cw + 1 {
-                    (n1, r1)
-                } else if cw == base_cw + 2 {
-                    (n2, r2)
-                } else {
-                    let n = ((ry * cw) as u64).max(1);
-                    (n, drag_recip(n))
-                }
-            };
+            let divisors = [base_cw, base_cw + 1, base_cw + 2].map(|width| {
+                let n = (ry * width) as u64;
+                (n, drag_recip(n))
+            });
             if row_ptrs.len() <= 255 {
                 sum_rows_u16(&row_ptrs, &mut columns_u16);
                 for (d, col) in out_row.as_chunks_mut::<4>().0.iter_mut().zip(&cols) {
@@ -126,7 +112,7 @@ pub fn drag_thumbnail(picture: &Bitmap) -> Bitmap {
                         sum[2] += u32::from(px[2]);
                         sum[3] += u32::from(px[3]);
                     }
-                    let (n, recip) = row_div(col.len());
+                    let (n, recip) = divisors[col.len() - base_cw];
                     *d = sum.map(|s| drag_div_channel(u64::from(s), n, recip));
                 }
             } else {
@@ -146,7 +132,7 @@ pub fn drag_thumbnail(picture: &Bitmap) -> Bitmap {
                         sum[2] += u64::from(px[2]);
                         sum[3] += u64::from(px[3]);
                     }
-                    let (n, recip) = row_div(col.len());
+                    let (n, recip) = divisors[col.len() - base_cw];
                     *d = sum.map(|s| drag_div_channel(s, n, recip));
                 }
             }

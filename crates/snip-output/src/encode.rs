@@ -504,15 +504,9 @@ fn encode_png_with(
         return crate::png_parallel::encode_with_rows(b, fast, colour, stop, stop_atomic, None);
     }
     let w = b.size.w as usize;
-    let band_bgra = w
-        .checked_mul(4)
-        .and_then(|n| n.checked_mul(BAND_ROWS))
-        .ok_or(Halt::Nothing)?;
+    let band_bgra = w * 4 * BAND_ROWS;
     let channels = if colour == png::ColorType::Rgb { 3 } else { 4 };
-    let band_out = w
-        .checked_mul(channels)
-        .and_then(|n| n.checked_mul(BAND_ROWS.min(b.size.h as usize)))
-        .ok_or(Halt::Nothing)?;
+    let band_out = w * channels * BAND_ROWS.min(b.size.h as usize);
     let mut out = Vec::with_capacity((b.bgra.len() / 16).min(2 * 1024 * 1024));
     let mut encoder = png::Encoder::new(&mut out, b.size.w, b.size.h);
     encoder.set_color(colour);
@@ -936,12 +930,10 @@ pub(crate) fn jpg_with_rows(
     let size = edited.map_or(b.size, crate::save::EditedPicture::size);
     let (w, h) = (size.w, size.h);
     let stride = w.checked_mul(3).ok_or_else(failed)?;
-    let row_bgra = (w as usize).checked_mul(4).ok_or_else(failed)?;
+    let row_bgra = w as usize * 4;
     let band_rows = BAND_ROWS.min(h as usize);
-    let band_bgra = row_bgra.checked_mul(band_rows).ok_or_else(failed)?;
-    let band_bgr_bytes = (stride as usize)
-        .checked_mul(band_rows)
-        .ok_or_else(failed)?;
+    let band_bgra = row_bgra * band_rows;
+    let band_bgr_bytes = stride as usize * band_rows;
     // `WritePixels` takes the buffer length as a `u32`.
     if u32::try_from(band_bgr_bytes).is_err() {
         return Err(failed());

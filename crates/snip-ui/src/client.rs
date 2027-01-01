@@ -112,7 +112,6 @@ pub trait Tell {
 }
 
 /// Only an audio-aware Core can report that it has deferred a change.
-/// A legacy status also lacks audio, but polling it will never supply the values.
 pub struct SettingsStatus {
     /// Core's status reply.
     pub reply: Reply,
@@ -206,13 +205,11 @@ impl CoreLink for CoreClient {
     fn settings_status(&self, changed: bool) -> Option<SettingsStatus> {
         match self.send(Request::SettingsStatus(AudioChanges::default())) {
             Ok(reply @ Reply::Status { .. }) => Some(SettingsStatus::live(reply)),
-            // An older Core rejects unknown messages. Ordinary status still works,
-            // but the audio defaults are unknown.
             _ => {
                 if changed {
                     let _ = self.send(Request::SettingsChanged);
                 }
-                self.status().map(SettingsStatus::ordinary)
+                None
             }
         }
     }
@@ -559,8 +556,7 @@ pub(crate) fn write_change(
     change_file(path, fallback, AudioChanges::default(), f)
 }
 
-/// Core owns both audio keys. Only a missing Core or a legacy peer that
-/// rejects the request permits a file write here. A timeout is ambiguous.
+/// Only a missing Core permits a local audio write. A timeout is ambiguous.
 pub(crate) fn write_changes(
     path: &Path,
     changes: &[Change],
@@ -575,15 +571,6 @@ pub(crate) fn write_changes(
         match core.send(Request::SettingsStatus(clicks)) {
             Ok(reply @ Reply::Status { .. }) => Ok(Some(SettingsStatus::live(reply))),
             Err(IpcError::NoServer) => {
-                audio = clicks;
-                Ok(None)
-            }
-            // Old peers close an unknown request. Check a read-only request too:
-            // a single dropped reply might be from a Core that applied the click.
-            legacy @ (Err(IpcError::Truncated) | Ok(Reply::Ok))
-                if core.send(Request::SettingsStatus(AudioChanges::default())) == legacy
-                    && core.status().is_some() =>
-            {
                 audio = clicks;
                 Ok(None)
             }
@@ -815,7 +802,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_missing_or_legacy_core_allows_a_local_audio_write() {
+    fn only_a_missing_core_allows_a_local_audio_write() {
         let dir = scratch("audio-peers");
         let path = dir.join("settings.toml");
         let batch = [Change::Microphone(AudioChoice::now(true))];
@@ -824,7 +811,7 @@ mod tests {
             let core = FakeCore(Default::default(), Some(error));
             let result = write_changes(&path, &batch, Settings::default(), &core);
             let saved = snip_settings::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
-            assert_eq!(saved.recording.microphone, error != IpcError::Timeout);
+            assert_eq!(saved.recording.microphone, error == IpcError::NoServer);
             assert_eq!(result.is_ok(), saved.recording.microphone);
         }
         std::fs::remove_dir_all(dir).unwrap();

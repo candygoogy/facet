@@ -296,11 +296,11 @@ struct ToggleSlot {
     on_fade: AnimF32,
     grow: AnimF32,
     stretch: AnimF32,
-    greyed: Option<AnimF32>,
+    greyed: AnimF32,
 }
 
 impl ToggleSlot {
-    fn new(checked: bool, disabled: Option<bool>, inert: bool, cx: &mut App) -> Self {
+    fn new(checked: bool, disabled: bool, inert: bool, cx: &mut App) -> Self {
         let on = if checked { 1.0 } else { 0.0 };
         Self {
             focus: (!inert).then(|| cx.focus_handle().tab_stop(true)),
@@ -310,7 +310,7 @@ impl ToggleSlot {
             on_fade: AnimF32::settled(on),
             grow: AnimF32::settled(0.0),
             stretch: AnimF32::settled(0.0),
-            greyed: disabled.map(|d| AnimF32::settled(if d { 1.0 } else { 0.0 })),
+            greyed: AnimF32::settled(if disabled { 1.0 } else { 0.0 }),
         }
     }
 }
@@ -325,8 +325,7 @@ const TRACK_H: f32 = 20.0;
 pub struct Toggle {
     id: ElementId,
     checked: bool,
-    /// `None` when `.disabled(...)` was never called (skips greyed animation state).
-    disabled: Option<bool>,
+    disabled: bool,
     label: SharedString,
     inert: bool,
     selector: Option<DebugSelector>,
@@ -339,7 +338,7 @@ impl Toggle {
         Toggle {
             id: id.into(),
             checked: false,
-            disabled: None,
+            disabled: false,
             label: label.into(),
             inert: false,
             selector: None,
@@ -355,7 +354,7 @@ impl Toggle {
 
     /// Greyed, and deaf to clicks.
     pub fn disabled(mut self, disabled: bool) -> Toggle {
-        self.disabled = Some(disabled);
+        self.disabled = disabled;
         self
     }
 
@@ -399,8 +398,7 @@ impl RenderOnce for Toggle {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = palette(cx);
         let checked = self.checked;
-        let disabled_opt = self.disabled;
-        let disabled = disabled_opt.unwrap_or(false);
+        let disabled = self.disabled;
         let inert = self.inert;
         // An inert switch only shows its state; the row around it takes the input.
         let live = !disabled && !inert;
@@ -410,7 +408,7 @@ impl RenderOnce for Toggle {
         let slot = window.use_keyed_state(
             ElementId::from((self.id.clone(), "toggle-slot")),
             cx,
-            |_, cx| ToggleSlot::new(checked, disabled_opt, inert, cx),
+            |_, cx| ToggleSlot::new(checked, disabled, inert, cx),
         );
 
         let (focus, hovered, pressed, t, on_fade, grow, stretch, grey) = {
@@ -421,11 +419,6 @@ impl RenderOnce for Toggle {
             let pressed = live && s.pressed;
             let grow_target = if hovered || pressed { 1.0_f32 } else { 0.0 };
             let stretch_target = if pressed { 1.0_f32 } else { 0.0 };
-            let grey_settled = match (disabled_opt, s.greyed) {
-                (None, None) => true,
-                (Some(_), Some(g)) => g.is_settled_at(grey_target),
-                _ => false,
-            };
             let settled = !needs_clear
                 && !needs_focus
                 && s.knob.is_settled_at(on_target)
@@ -433,7 +426,7 @@ impl RenderOnce for Toggle {
                 && (inert
                     || (s.grow.is_settled_at(grow_target)
                         && s.stretch.is_settled_at(stretch_target)))
-                && grey_settled;
+                && s.greyed.is_settled_at(grey_target);
 
             if settled {
                 (
@@ -444,7 +437,7 @@ impl RenderOnce for Toggle {
                     s.on_fade.to.clamp(0.0, 1.0),
                     if inert { 0.0 } else { s.grow.to },
                     if inert { 0.0 } else { s.stretch.to },
-                    s.greyed.map_or(0.0, |g| g.to.clamp(0.0, 1.0)),
+                    s.greyed.to.clamp(0.0, 1.0),
                 )
             } else {
                 let now = cx.background_executor().now();
@@ -486,14 +479,9 @@ impl RenderOnce for Toggle {
                         );
                         (g, st, ag, ast)
                     };
-                    let (grey, a5) = if disabled_opt.is_some() || s.greyed.is_some() {
-                        let g = s
-                            .greyed
-                            .get_or_insert_with(|| AnimF32::settled(grey_target));
-                        g.sample(grey_target, FAST, decelerate_at, now, reduced)
-                    } else {
-                        (0.0, false)
-                    };
+                    let (grey, a5) =
+                        s.greyed
+                            .sample(grey_target, FAST, decelerate_at, now, reduced);
                     animating = a1 || a2 || a3 || a4 || a5;
                     (
                         s.focus.clone(),

@@ -750,16 +750,10 @@ fn size_info(
     }
 }
 
-/// The dialog's title, as Snipping Tool's.
-pub const GIF_TOO_LONG_TITLE: &str = "Export the first 30 seconds to GIF";
-/// The dialog's message, as Snipping Tool's.
-pub const GIF_TOO_LONG_MESSAGE: &str =
-    "Your GIF must be 30 seconds or less. Create a GIF using the first 30 seconds of your video.";
-
 /// The too-long dialog: its title and message, then Continue (the accent) and Cancel.
 const GIF_TOO_LONG: DialogContent = DialogContent {
-    title: GIF_TOO_LONG_TITLE,
-    message: GIF_TOO_LONG_MESSAGE,
+    title: "Export the first 30 seconds to GIF",
+    message: "Your GIF must be 30 seconds or less. Create a GIF using the first 30 seconds of your video.",
     lines: 2,
     buttons: &[
         (ControlId::GifContinue, "Continue"),

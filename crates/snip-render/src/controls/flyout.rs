@@ -1167,7 +1167,7 @@ impl FlyoutPainting<'_> {
             .map_or((c.state, 1.0), |b| (b.from, b.t))
     }
 
-    /// `c`'s hover or press fill now: lit at once, fading out ([`crate::ROW_FADE`]).
+    /// `c`'s hover or press fill now: lit at once, fading out ([`super::looks::ROW_FADE`]).
     fn fill(&self, c: &Control) -> [u8; 4] {
         let (from, t) = self.blend_of(c);
         mix(self.fill_for(from), self.fill_for(c.state), t)
@@ -1236,7 +1236,7 @@ impl FlyoutPainting<'_> {
                 t.divider_strong,
             );
             // The ring fades between the accent (chosen), the secondary ink (hovered) and
-            // none ([`crate::RING_FADE`]); the check fades with it.
+            // none ([`super::looks::RING_FADE`]); the check fades with it.
             let ring_for = |s: ControlState| match s {
                 ControlState::Checked => self.accent,
                 ControlState::Hovered => t.icon_secondary,

@@ -10,7 +10,7 @@ use snip_geometry::{Bitmap, Mode, Point, Size};
 use snip_render::{
     Backdrop, Backend, Bar, BarResponse, ColorFormat, ControlId, ControlState, MAGNIFIER_CELLS,
     Magnifier, Renderer, ToolKeys, assert_picture, capture_bar, cells_around, color_picker_bar,
-    format_hex, format_rgb, magnifier, paint_bar, paint_magnifier, tooltip_for,
+    format_hex, magnifier, paint_bar, paint_magnifier, tooltip_for,
 };
 
 // ---------- values ----------
@@ -18,9 +18,15 @@ use snip_render::{
 #[test]
 fn hex_and_rgb_text() {
     assert_eq!(format_hex([48, 59, 255, 255]), "#FF3B30");
-    assert_eq!(format_rgb([48, 59, 255, 255]), "rgb(255, 59, 48)");
+    assert_eq!(
+        ColorFormat::Rgb.text([48, 59, 255, 255]),
+        "rgb(255, 59, 48)"
+    );
     assert_eq!(format_hex([0, 0, 0, 255]), "#000000");
-    assert_eq!(format_rgb([255, 255, 255, 255]), "rgb(255, 255, 255)");
+    assert_eq!(
+        ColorFormat::Rgb.text([255, 255, 255, 255]),
+        "rgb(255, 255, 255)"
+    );
     assert_eq!(ColorFormat::Hex.text([0x66, 0x5d, 0xdc, 255]), "#DC5D66");
     assert_eq!(
         ColorFormat::Rgb.text([0x66, 0x5d, 0xdc, 255]),

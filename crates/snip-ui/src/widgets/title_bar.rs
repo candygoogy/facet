@@ -35,9 +35,6 @@ use crate::widgets::icon::{AppIcon, glyph};
 use crate::widgets::motion::{clear_pressed, faded, hover_state, set_hover, track_pressed};
 use crate::widgets::tooltip::{tip, tip_delay_in};
 
-/// Escape hatch: set to `false` to fall back to the OS Win32 non-client caption bar.
-pub const NATIVE_CAPTION: bool = true;
-
 /// Compact integrated title bar height, in DIPs (WinUI 3 `TitleBarCompactHeight`, flush with
 /// `46×32` caption buttons and centring `28`-DIP Back/utility buttons on `y = 16.0`).
 pub const TITLE_BAR_HEIGHT: f32 = 32.0;

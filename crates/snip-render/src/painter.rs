@@ -204,16 +204,6 @@ pub(crate) fn measure_width(s: &str, style: &TextStyle) -> Option<f32> {
     })
 }
 
-/// As [`Painter::text_advance`], including trailing spaces, without keeping the user's
-/// text or its layout in either of the UI caches.
-pub(crate) fn annotation_advance(s: &str, style: &TextStyle) -> Option<f32> {
-    with_measuring(|cache| {
-        let layout = cache.annotation_layout(s, style, f32::MAX)?;
-        let (_, advance) = SharedFormats::metrics(&layout)?;
-        Ok(advance)
-    })
-}
-
 fn with_measuring<T>(f: impl FnOnce(&mut SharedFormats) -> Result<T, WinError>) -> Option<T> {
     MEASURING.with_borrow_mut(|cache| {
         if cache.is_none() {
@@ -286,8 +276,6 @@ pub(crate) struct SharedFormats {
     /// Cached check for [`ICON_FONT`] availability, avoiding repeated `GetSystemFontCollection`.
     icon_font_installed: Option<bool>,
     formats: Vec<(TextStyle, IDWriteTextFormat)>,
-    /// Only the last annotation style. Picture font sizes may vary independently of DPI.
-    annotation: Option<(TextStyle, IDWriteTextFormat)>,
     /// Last caption format (paragraph near, emergency-break wrap, alignment, uniform line spacing).
     caption: Option<(CaptionFormatKey, IDWriteTextFormat)>,
     /// Formats for [`Painter::text_lines`], which wrap and trim with an ellipsis.
@@ -313,7 +301,6 @@ impl SharedFormats {
             dwrite,
             icon_font_installed: None,
             formats: Vec::new(),
-            annotation: None,
             caption: None,
             fitted: Vec::new(),
             dashed: Vec::new(),
@@ -440,24 +427,6 @@ impl SharedFormats {
         // SAFETY: `metrics` is a live local the call fills in.
         unsafe { layout.GetMetrics(&mut metrics) }.map_err(win("render: text metrics"))?;
         Ok((metrics.width, metrics.widthIncludingTrailingWhitespace))
-    }
-
-    fn annotation_layout(
-        &mut self,
-        s: &str,
-        style: &TextStyle,
-        height: f32,
-    ) -> Result<IDWriteTextLayout, WinError> {
-        let format = match &self.annotation {
-            Some((last, format)) if last == style => format.clone(),
-            _ => {
-                let format = self.create(style)?;
-                self.annotation = Some((*style, format.clone()));
-                format
-            }
-        };
-        self.make_layout_counted(s, &format, f32::MAX, height, false)
-            .map(|(layout, _)| layout)
     }
 
     fn caption_layout(

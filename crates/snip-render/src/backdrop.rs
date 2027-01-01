@@ -75,18 +75,6 @@ pub fn vignette_t(u: f32, v: f32) -> f32 {
     d.clamp(0.0, 1.0).powf(VIGNETTE_GAMMA)
 }
 
-/// Vignette scrim opacity in `0.0..=1.0` at normalized coordinates `(u, v)`, interpolating
-/// from `center` to `edge` along [`vignette_t`].
-pub fn vignette_alpha(u: f32, v: f32, center: f32, edge: f32) -> f32 {
-    let t = vignette_t(u, v);
-    let a = center + (edge - center) * t;
-    if !a.is_finite() {
-        0.0
-    } else {
-        a.clamp(0.0, 1.0)
-    }
-}
-
 /// Premultiplied BGRA pixel for every 8-bit alpha value under [`DIM_RGB`].
 fn dim_premul_lut() -> &'static [[u8; 4]; 256] {
     static LUT: std::sync::OnceLock<[[u8; 4]; 256]> = std::sync::OnceLock::new();
@@ -259,32 +247,6 @@ mod tests {
         assert_eq!(dim_edge(0.0), 0.0);
         assert_eq!(dim_edge(-0.1), 0.0);
         assert_eq!(dim_edge(0.90), 0.92);
-
-        let dark_c = vignette_alpha(
-            0.50,
-            0.48,
-            dim_for_theme(true),
-            dim_edge(dim_for_theme(true)),
-        );
-        let light_c = vignette_alpha(
-            0.50,
-            0.48,
-            dim_for_theme(false),
-            dim_edge(dim_for_theme(false)),
-        );
-        let dark_corner =
-            vignette_alpha(0.0, 0.0, dim_for_theme(true), dim_edge(dim_for_theme(true)));
-        let light_corner = vignette_alpha(
-            0.0,
-            0.0,
-            dim_for_theme(false),
-            dim_edge(dim_for_theme(false)),
-        );
-        assert!((dark_c - 0.48).abs() < 1e-6);
-        assert!((light_c - 0.54).abs() < 1e-6);
-        assert!(light_c > dark_c);
-        assert!(dark_corner > dark_c);
-        assert!(light_corner > dark_corner);
         assert_eq!(dim_bgra(128), [12, 9, 7, 128]);
     }
 

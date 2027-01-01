@@ -4,8 +4,8 @@
 //! hides completely (`keep_dot = false`, Toast-only mode), and expands into a Fluent outcome
 //! toast when recording stops.
 //!
-//! Layout, motion and state transitions are pure; [`paint_game_hud`] and
-//! [`paint_game_hud_with`] paint directly onto a premultiplied DirectComposition `Layer`
+//! Layout, motion and state transitions are pure.
+//! [`paint_game_hud_with`] paints directly onto a premultiplied DirectComposition `Layer`
 //! (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`) without Desktop Acrylic, using Facet's Fluent
 //! dark/light surface fills, WinUI 3 top-edge elevation highlight rim, 1 px hairline edge,
 //! soft drop shadow, `record_bar` dot/pause tokens, `paint_keycap` flat keycaps with lip,
@@ -30,14 +30,14 @@ use crate::easing::{decelerate, glide};
 use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle, measure_width};
 
 /// Distance from the recorded monitor's top and right edges, in DIPs (matches `Toast`).
-pub const GAME_HUD_INSET_DIP: f32 = 16.0;
+const GAME_HUD_INSET_DIP: f32 = 16.0;
 /// Height of the expanded Start and Outcome pills, in DIPs (exact `Toast` height).
-pub const GAME_HUD_PILL_HEIGHT_DIP: f32 = TOAST_HEIGHT_DIP;
+const GAME_HUD_PILL_HEIGHT_DIP: f32 = TOAST_HEIGHT_DIP;
 /// Side length of the collapsed corner indicator tile, in DIPs (32 × 32 DIP, keeping
 /// exact `OverlayCornerRadius = 8 DIP` throughout every state without pinched corners).
-pub const GAME_HUD_BADGE_DIP: f32 = 32.0;
+const GAME_HUD_BADGE_DIP: f32 = 32.0;
 /// Resting opacity of the collapsed corner indicator tile while recording (`Live`).
-pub const GAME_HUD_LIVE_OPACITY: f32 = 0.90;
+const GAME_HUD_LIVE_OPACITY: f32 = 0.90;
 
 /// Start pill label.
 const START_LABEL: &str = "Recording";
@@ -629,7 +629,7 @@ impl GameHudClock {
             }
             ClockState::Discarding { since, .. } => {
                 let elapsed = now.saturating_duration_since(since);
-                if self.animate && elapsed < LEAVE_DURATION {
+                if elapsed < LEAVE_DURATION {
                     GameHudPhase::Leave
                 } else {
                     GameHudPhase::Gone
@@ -1109,7 +1109,7 @@ impl GameHudClock {
             }
             ClockState::Discarding { since, from } => {
                 let elapsed = now.saturating_duration_since(since);
-                if !self.animate || elapsed >= LEAVE_DURATION {
+                if elapsed >= LEAVE_DURATION {
                     return None;
                 }
                 let t = share(elapsed, LEAVE_DURATION);
@@ -1239,19 +1239,7 @@ impl GameHudClock {
 /// Paints `frame` of the fullscreen game recording HUD onto `p` (window-local coordinates),
 /// using Facet's Fluent surface, soft drop shadow, `1 px` hairline edge, recording dot /
 /// pause mark / `Toast` status icon, `"Recording"` + `keycap::SMALL` caps, or outcome text.
-pub fn paint_game_hud(
-    p: &mut Painter<'_>,
-    metrics: &GameHudMetrics,
-    frame: &GameHudFrame,
-    shortcut_caps: &[String],
-    dark: bool,
-) {
-    let backdrop = Backdrop::new(0.0);
-    paint_game_hud_with(p, metrics, frame, shortcut_caps, dark, &backdrop);
-}
-
-/// [`paint_game_hud`] reusing `backdrop` across frames so soft drop shadow bitmaps are
-/// cached once per steady size (and once for the morph reference shadow) with zero churn.
+/// Reuse `backdrop` across frames to cache the shadows for each steady size and the morph.
 pub fn paint_game_hud_with(
     p: &mut Painter<'_>,
     metrics: &GameHudMetrics,
@@ -2236,14 +2224,6 @@ mod tests {
                     );
                 }
             }
-        }
-
-        // Also exercise the convenience entry point `paint_game_hud` in both themes.
-        for dark in [true, false] {
-            let mut p = target.begin().unwrap();
-            p.clear([0, 0, 0, 0]);
-            paint_game_hud(&mut p, &m, &f_start, &shortcut, dark);
-            p.finish().unwrap();
         }
     }
 }

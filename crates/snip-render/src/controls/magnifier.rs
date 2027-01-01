@@ -35,17 +35,14 @@ pub enum ColorFormat {
     /// `#RRGGBB` ([`format_hex`]).
     #[default]
     Hex,
-    /// `rgb(R, G, B)` ([`format_rgb`]).
+    /// `rgb(R, G, B)`.
     Rgb,
 }
 
 impl ColorFormat {
     /// `c` (`[b, g, r, a]`) written in this format.
     pub fn text(self, c: [u8; 4]) -> String {
-        match self {
-            ColorFormat::Hex => format_hex(c),
-            ColorFormat::Rgb => format_rgb(c),
-        }
+        self.write(c, &mut [0; 24]).to_owned()
     }
 
     /// [`ColorFormat::text`] written into `buf`, with no allocation: the picker's bar
@@ -83,14 +80,7 @@ impl ColorFormat {
 
 /// `c` (`[b, g, r, a]`) as `#RRGGBB`, upper case (`ColorFormat/HEX/Preview`).
 pub fn format_hex(c: [u8; 4]) -> String {
-    let [b, g, r, _] = c;
-    format!("#{r:02X}{g:02X}{b:02X}")
-}
-
-/// `c` (`[b, g, r, a]`) as `rgb(R, G, B)` (`ColorFormat/RGB/Preview`).
-pub fn format_rgb(c: [u8; 4]) -> String {
-    let [b, g, r, _] = c;
-    format!("rgb({r}, {g}, {b})")
+    ColorFormat::Hex.text(c)
 }
 
 /// A magnifier placed beside the pointer, in physical pixels.

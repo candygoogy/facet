@@ -2626,10 +2626,8 @@ fn paint_overlay_in(
         bottom: i32::try_from(size.h).unwrap_or(i32::MAX),
     };
     // The picture is drawn pixel for pixel, so a part of it can be copied on its own.
-    let at = Point {
-        x: view.monitor.left,
-        y: view.monitor.top,
-    };
+    let under = overlay_under(frozen_part, view, view.dim, prep.hole.points());
+    let at = under.origin;
     let src = match only {
         Some(a) => a.translate(-at.x, -at.y).intersect(&whole),
         None => Some(whole),
@@ -2767,16 +2765,6 @@ fn paint_overlay_in(
         {
             paint_extractor_glow(p, *r, g, scale);
         }
-    };
-    let under = Under {
-        image: frozen_part,
-        origin: Point {
-            x: view.monitor.left,
-            y: view.monitor.top,
-        },
-        backdrop: view.backdrop,
-        dim: view.dim,
-        hole: hole.points(),
     };
     let under = view.transparency.then_some(&under);
     let paint_leaving_toolbar = |p: &mut Painter<'_>| {
@@ -3085,11 +3073,6 @@ fn paint_overlay_in(
         .magnifier
         .filter(|m| touches(m.magnifier.area()));
     let lens = view.markup.lens.filter(|l| touches(l.lens.area()));
-    // The frozen picture's top-left, for the magnifier's cells read from it.
-    let picture_origin = Point {
-        x: view.monitor.left,
-        y: view.monitor.top,
-    };
     let hint = view
         .markup
         .hint
@@ -3137,38 +3120,6 @@ fn paint_overlay_in(
     {
         paint_bar_toast_in(p, &t, view.dark, view.backdrop, under);
     }
-    if !bar_areas(view).into_iter().flatten().any(touches) {
-        if let Some(m) = magnifier {
-            m.paint(
-                p,
-                Some((frozen_part, picture_origin)),
-                view.dark,
-                view.backdrop,
-            );
-        }
-        if let Some(l) = lens {
-            l.paint(
-                p,
-                Some((frozen_part, picture_origin)),
-                view.dark,
-                view.backdrop,
-            );
-        }
-        if let Some(t) = hint {
-            paint_hint_with(
-                p,
-                t,
-                view.dark,
-                view.accent,
-                scale,
-                hint_opacity,
-                view.backdrop,
-                under,
-            );
-        }
-        return;
-    }
-
     let m = view.motion;
     let bar_reach = dip_to_px(BAR_REACH_DIP, view.bar.scale_percent);
     let main_bar_touches = (!m.bar_away
@@ -3261,20 +3212,10 @@ fn paint_overlay_in(
         paint_flyout_in(p, f, view.dark, accent, view.focus, m, view.backdrop, under);
     }
     if let Some(m) = magnifier {
-        m.paint(
-            p,
-            Some((frozen_part, picture_origin)),
-            view.dark,
-            view.backdrop,
-        );
+        m.paint(p, Some((frozen_part, at)), view.dark, view.backdrop);
     }
     if let Some(l) = lens {
-        l.paint(
-            p,
-            Some((frozen_part, picture_origin)),
-            view.dark,
-            view.backdrop,
-        );
+        l.paint(p, Some((frozen_part, at)), view.dark, view.backdrop);
     }
     // The access keys' tips fade in and out as a tooltip does.
     if let Some((tips, opacity)) = &m.key_tips_ghost
@@ -3429,7 +3370,7 @@ fn glow_alpha(d: f32) -> f32 {
 }
 
 /// The share of a standard normal distribution above `z`.
-fn normal_above(z: f32) -> f32 {
+pub fn normal_above(z: f32) -> f32 {
     0.5 * erfc(z / std::f32::consts::SQRT_2)
 }
 
@@ -3508,18 +3449,27 @@ const NOWHERE: RectF = RectF {
     bottom: 0.0,
 };
 
-fn with_under(frozen_part: &Image, view: &OverlayView<'_>, f: impl FnOnce(Option<&Under<'_>>)) {
-    let hole = Shape::of(view.selection).hole();
-    let under = Under {
-        image: frozen_part,
+fn overlay_under<'a>(
+    image: &'a Image,
+    view: &'a OverlayView<'_>,
+    dim: f32,
+    hole: &'a [PointF],
+) -> Under<'a> {
+    Under {
+        image,
         origin: Point {
             x: view.monitor.left,
             y: view.monitor.top,
         },
         backdrop: view.backdrop,
-        dim: view.dim,
-        hole: hole.points(),
-    };
+        dim,
+        hole,
+    }
+}
+
+fn with_under(frozen_part: &Image, view: &OverlayView<'_>, f: impl FnOnce(Option<&Under<'_>>)) {
+    let hole = Shape::of(view.selection).hole();
+    let under = overlay_under(frozen_part, view, view.dim, hole.points());
     f(view.transparency.then_some(&under));
 }
 
@@ -3605,16 +3555,7 @@ pub fn prepare_overlay_with(
             // The colour picker's bar, with its format menu, over the undimmed screen it shows
             // on: its first frame (entering while the capture bar fades out) then makes nothing.
             picker.menu.open = true;
-            let clear = Under {
-                image: frozen_part,
-                origin: Point {
-                    x: view.monitor.left,
-                    y: view.monitor.top,
-                },
-                backdrop: view.backdrop,
-                dim: 0.0,
-                hole: &[],
-            };
+            let clear = overlay_under(frozen_part, view, 0.0, &[]);
             paint_bar_moving(
                 p,
                 &picker,
@@ -3673,16 +3614,7 @@ pub fn prepare_overlay_with(
 pub fn prepare_picker_overlay(p: &mut Painter<'_>, frozen_part: &Image, view: &OverlayView<'_>) {
     let mut bar = view.bar.clone();
     bar.menu.open = true;
-    let clear = Under {
-        image: frozen_part,
-        origin: Point {
-            x: view.monitor.left,
-            y: view.monitor.top,
-        },
-        backdrop: view.backdrop,
-        dim: 0.0,
-        hole: &[],
-    };
+    let clear = overlay_under(frozen_part, view, 0.0, &[]);
     p.clip(NOWHERE, |p| {
         let settled = Motion::SETTLED;
         paint_bar_moving(
@@ -3862,7 +3794,7 @@ const BAR_REACH_DIP: f32 = 48.0;
 /// is painted instead, which costs less than many clipped passes.
 const WHOLE_SHARE: f64 = 0.5;
 /// At most this many parts are painted and presented on their own; more are merged.
-const MAX_PARTS: usize = 8;
+pub const MAX_PARTS: usize = 8;
 /// Two parts are joined into their bounding box when it adds at most this share of the
 /// area they cover ([`merge`]).
 const JOIN_WASTE: f64 = 0.25;
@@ -4388,73 +4320,6 @@ fn label_area(r: RectF) -> Rect {
     grow_px(outer(r), LABEL_SHADOW_PX + 1)
 }
 
-/// Where the bars paint: each panel, the open menu, the flyout and the tooltip, with their
-/// shadows.
-fn bar_areas(view: &OverlayView<'_>) -> [Option<Rect>; BAR_AREAS] {
-    let reach = dip_to_px(BAR_REACH_DIP, view.bar.scale_percent);
-    let m = view.motion;
-    let flyout = |f: &Flyout| grow_px(f.rect, dip_to_px(BAR_REACH_DIP, f.scale_percent));
-    // A bar that is away paints nothing but its ghost.
-    let bar = (!m.bar_away).then_some(view.bar);
-    [
-        bar.map(|b| {
-            let rect = m
-                .bar_morph
-                .as_ref()
-                .filter(|mo| mo.of(b))
-                .map_or(b.rect, |mo| outer(mo.panel(b)));
-            grow_px(rect, reach)
-        }),
-        bar.filter(|b| b.menu_open())
-            .map(|b| grow_px(b.menu.rect, reach)),
-        view.strip.map(|strip| {
-            let strip_reach = dip_to_px(BAR_REACH_DIP, strip.scale_percent);
-            let rect = m
-                .toolbar_morph
-                .as_ref()
-                .map_or(strip.rect, |mo| outer(mo.panel(strip)));
-            grow_px(rect, strip_reach)
-        }),
-        view.markup.flyout.map(flyout),
-        view.markup.tooltip.map(|t| grow_px(t.rect, reach)),
-        view.markup
-            .key_tips
-            .and_then(KeyTips::area)
-            .map(|a| grow_px(a, reach)),
-        // What went and still fades out: a menu, the bar replaced, the toolbar, a flyout.
-        m.menu_ghost.as_ref().map(|(g, _)| grow_px(g.rect, reach)),
-        m.bar_ghost.as_ref().map(|(g, _)| grow_px(g.rect, reach)),
-        m.toolbar_ghost
-            .as_ref()
-            .map(|(g, _)| grow_px(g.rect, reach)),
-        m.flyout_ghost.as_ref().map(|(f, _)| flyout(f)),
-        m.tooltip_ghost
-            .as_ref()
-            .map(|(t, _)| grow_px(t.rect, reach)),
-        m.key_tips_ghost
-            .as_ref()
-            .and_then(|(t, _)| t.area())
-            .map(|a| grow_px(a, reach)),
-        // The capture bar's morph when `bar_away` is true (otherwise tracked in slot 0).
-        m.bar_morph
-            .as_ref()
-            .filter(|mo| bar.is_none() || !mo.of(view.bar))
-            .map(|morph| grow_px(outer(morph.panel(view.bar)), reach)),
-        // Combined capture mode's or standard mode's standing toolbar morphing into the record bar.
-        m.record_morph.as_ref().map(|morph| {
-            let morph_reach = dip_to_px(BAR_REACH_DIP, morph.to.scale_percent);
-            grow_px(outer(morph.panel()), morph_reach)
-        }),
-        // Standing toolbar morphing when `view.strip` is absent (otherwise tracked in slot 2).
-        m.toolbar_morph
-            .as_ref()
-            .filter(|_| view.strip.is_none())
-            .map(|morph| grow_px(morph.from.rect, reach)),
-        view.markup.pinned_format.map(flyout),
-    ]
-}
-
-/// How many areas [`bar_areas`] tells.
 const BAR_AREAS: usize = 16;
 
 /// Where a QR chip paints, shadow included.
@@ -5122,18 +4987,13 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
         // DComp handles the dim bands when `painted_dim == false`; only pixels on the
         // marks layer that depend on `dim` need repainting.
         if now.whole.transparency {
-            for (i, slot) in before.bars.slots.iter().enumerate() {
-                if BAR_SLOT_ACRYLIC[i]
-                    && let Some((_, r)) = slot
-                {
-                    parts.push(*r);
-                }
-            }
-            for (i, slot) in now.bars.slots.iter().enumerate() {
-                if BAR_SLOT_ACRYLIC[i]
-                    && let Some((_, r)) = slot
-                {
-                    parts.push(*r);
+            for bars in [&before.bars, &now.bars] {
+                for (i, slot) in bars.slots.iter().enumerate() {
+                    if BAR_SLOT_ACRYLIC[i]
+                        && let Some((_, r)) = slot
+                    {
+                        parts.push(*r);
+                    }
                 }
             }
             parts.extend(
@@ -5189,8 +5049,11 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
     }
     if before.ghost != now.ghost {
         for (_, r) in before.ghost.iter().chain(&now.ghost) {
-            let (buf, n) = ring(*r, inner_reach);
-            parts.extend_from_slice(&buf[..n]);
+            parts.extend(
+                ring_bands(*r, inner_reach, inner_reach)
+                    .into_iter()
+                    .filter(|r| !r.is_empty()),
+            );
         }
     }
     drawing_parts(before.drawing.as_ref(), now.drawing.as_ref(), &mut parts);
@@ -5210,29 +5073,15 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
     if before.outline != now.outline {
         parts.extend(before.outline.iter().chain(&now.outline));
     }
-    if before.label != now.label {
-        parts.extend(before.label.iter().chain(&now.label).map(|(_, r)| *r));
-    }
-    if before.bar_value != now.bar_value {
-        parts.extend(
-            before
-                .bar_value
-                .iter()
-                .chain(&now.bar_value)
-                .map(|(_, r)| *r),
-        );
-    }
-    if before.magnifier != now.magnifier {
-        parts.extend(
-            before
-                .magnifier
-                .iter()
-                .chain(&now.magnifier)
-                .map(|(_, r)| *r),
-        );
-    }
-    if before.lens != now.lens {
-        parts.extend(before.lens.iter().chain(&now.lens).map(|(_, r)| *r));
+    for (a, b) in [
+        (&before.label, &now.label),
+        (&before.bar_value, &now.bar_value),
+        (&before.magnifier, &now.magnifier),
+        (&before.lens, &now.lens),
+    ] {
+        if a != b {
+            parts.extend(a.iter().chain(b).map(|(_, r)| *r));
+        }
     }
     if before.flash != now.flash
         || ((before.flash.is_some() || now.flash.is_some()) && before.mark != now.mark)
@@ -5252,8 +5101,11 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
     if before.exiting_marks_fade != now.exiting_marks_fade {
         for mark in [&before.mark, &now.mark] {
             if let Mark::Rect(rect) = mark {
-                let (buf, n) = ring_bands(*rect, reach, inner_reach);
-                parts.extend_from_slice(&buf[..n]);
+                parts.extend(
+                    ring_bands(*rect, reach, inner_reach)
+                        .into_iter()
+                        .filter(|r| !r.is_empty()),
+                );
             }
         }
     }
@@ -5280,11 +5132,10 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
             }
         }
     }
-    if before.toast != now.toast {
-        parts.extend(before.toast.iter().chain(&now.toast).map(|(_, r)| *r));
-    }
-    if before.notice != now.notice {
-        parts.extend(before.notice.iter().chain(&now.notice).map(|(_, r)| *r));
+    for (a, b) in [(&before.toast, &now.toast), (&before.notice, &now.notice)] {
+        if a != b {
+            parts.extend(a.iter().chain(b).map(|(_, r)| *r));
+        }
     }
     if before.snap_guides != now.snap_guides
         || ((before.snap_guides.is_some() || now.snap_guides.is_some())
@@ -5445,8 +5296,7 @@ pub(crate) fn underlay_surface_parts(
         (None, None) => {}
         (Some(a), Some(b)) => {
             if a.clip != b.clip {
-                let (buf, n) = rect_change_bands(a.clip, b.clip, 0, 0);
-                for r in &buf[..n] {
+                for r in rect_change_bands(a.clip, b.clip, 0, 0) {
                     if let Some(exposed) = r.intersect(&b.clip) {
                         parts.push(exposed);
                     }
@@ -5491,8 +5341,7 @@ pub(crate) fn underlay_surface_parts(
                     && a.hovered == b.hovered
                     && a.opacity == b.opacity =>
             {
-                let (buf, n) = rect_change_bands(a.clip, b.clip, 0, 0);
-                for r in &buf[..n] {
+                for r in rect_change_bands(a.clip, b.clip, 0, 0) {
                     if let Some(exposed) = r.intersect(&b.clip) {
                         if let Some(wa) = words_area(b) {
                             if let Some(hit) = exposed.intersect(&wa) {
@@ -5578,8 +5427,11 @@ fn fallback_parts(
     if a.dim_hole != b.dim_hole {
         match (a.dim_hole, b.dim_hole) {
             (Some(ra), Some(rb)) => {
-                let (buf, n) = rect_change_bands(ra, rb, 0, 0);
-                parts.extend_from_slice(&buf[..n]);
+                parts.extend(
+                    rect_change_bands(ra, rb, 0, 0)
+                        .into_iter()
+                        .filter(|r| !r.is_empty()),
+                );
             }
             (Some(r), None) | (None, Some(r)) => parts.push(r),
             (None, None) => {}
@@ -5599,16 +5451,25 @@ fn fallback_parts(
     if a.frame != b.frame || (look_changed && (a.frame.is_some() || b.frame.is_some())) {
         match (a.frame, b.frame) {
             (Some((ra, _)), Some((rb, _))) if ra == rb => {
-                let (buf, n) = ring_bands(ra, out_reach, inner_reach);
-                parts.extend_from_slice(&buf[..n]);
+                parts.extend(
+                    ring_bands(ra, out_reach, inner_reach)
+                        .into_iter()
+                        .filter(|r| !r.is_empty()),
+                );
             }
             (Some((ra, _)), Some((rb, _))) => {
-                let (buf, n) = rect_change_bands(ra, rb, out_reach, inner_reach);
-                parts.extend_from_slice(&buf[..n]);
+                parts.extend(
+                    rect_change_bands(ra, rb, out_reach, inner_reach)
+                        .into_iter()
+                        .filter(|r| !r.is_empty()),
+                );
             }
             (Some((r, _)), None) | (None, Some((r, _))) => {
-                let (buf, n) = ring_bands(r, out_reach, inner_reach);
-                parts.extend_from_slice(&buf[..n]);
+                parts.extend(
+                    ring_bands(r, out_reach, inner_reach)
+                        .into_iter()
+                        .filter(|r| !r.is_empty()),
+                );
             }
             (None, None) => {}
         }
@@ -5658,14 +5519,12 @@ fn mark_parts_bands(
     // (`around(shape, hole)` with aliased clip), so only pixels in `(ha \ hb) U (hb \ ha)`
     // change; expanding by `out_reach`/`inner_reach` falsely dirties bars beside or inside
     // nested zones. Freeform `Mark::Points` already pushed its grown bounds above.
-    let (changed_buf, changed_n) = match (ha, hb) {
+    let changed = match (ha, hb) {
         (Some(ra), Some(rb)) => rect_change_bands(ra, rb, 0, 0),
-        (Some(r), None) | (None, Some(r)) => {
-            ([r, Rect::default(), Rect::default(), Rect::default()], 1)
-        }
-        (None, None) => ([Rect::default(); 4], 0),
+        (Some(r), None) | (None, Some(r)) => [r, Rect::default(), Rect::default(), Rect::default()],
+        (None, None) => return,
     };
-    for c in &changed_buf[..changed_n] {
+    for c in changed.into_iter().filter(|r| !r.is_empty()) {
         parts.extend(bars.iter().flatten().filter_map(|bar| c.intersect(bar)));
     }
 }
@@ -5701,37 +5560,29 @@ fn ring_outside(r: Rect, reach: i32) -> [Rect; 4] {
     ]
 }
 
-/// The pixels within `reach` of the edge of `r`, either way: four thin bands, or `r` grown
-/// by `reach` when it is too small to have an inside past that.
-fn ring(r: Rect, reach: i32) -> ([Rect; 4], usize) {
-    ring_bands(r, reach, reach)
-}
-
-fn ring_bands(r: Rect, out_reach: i32, inner_reach: i32) -> ([Rect; 4], usize) {
+/// Bands extending `out_reach` outside and `inner_reach` inside the edge of `r`.
+fn ring_bands(r: Rect, out_reach: i32, inner_reach: i32) -> [Rect; 4] {
     let o = grow_px(r, out_reach);
     let i = grow_px(r, -inner_reach);
     if i.is_empty() {
-        return ([o, Rect::default(), Rect::default(), Rect::default()], 1);
+        return [o, Rect::default(), Rect::default(), Rect::default()];
     }
-    (
-        [
-            Rect { bottom: i.top, ..o },
-            Rect { top: i.bottom, ..o },
-            Rect {
-                left: o.left,
-                top: i.top,
-                right: i.left,
-                bottom: i.bottom,
-            },
-            Rect {
-                left: i.right,
-                top: i.top,
-                right: o.right,
-                bottom: i.bottom,
-            },
-        ],
-        4,
-    )
+    [
+        Rect { bottom: i.top, ..o },
+        Rect { top: i.bottom, ..o },
+        Rect {
+            left: o.left,
+            top: i.top,
+            right: i.left,
+            bottom: i.bottom,
+        },
+        Rect {
+            left: i.right,
+            top: i.top,
+            right: o.right,
+            bottom: i.bottom,
+        },
+    ]
 }
 
 /// When the open shape `b` is `a` with points added: those points with the last two of
@@ -5752,30 +5603,29 @@ fn grew<'b>(a: &Stroke, b: &'b Stroke) -> Option<&'b [Point]> {
 /// the frame between both together grown by `reach` and their common part shrunk by it
 /// (four bands at most), or each grown by `reach` when they share nothing past their marks.
 fn rect_change(a: Rect, b: Rect, reach: i32, parts: &mut Vec<Rect>) {
-    let (buf, n) = rect_change_bands(a, b, reach, reach);
-    parts.extend_from_slice(&buf[..n]);
+    parts.extend(
+        rect_change_bands(a, b, reach, reach)
+            .into_iter()
+            .filter(|r| !r.is_empty()),
+    );
 }
 
-/// Stack-backed implementation of [`rect_change`], expanding outward by `out_reach` and
-/// shrinking the common interior by `inner_reach`, returning up to four non-empty bands.
-fn rect_change_bands(a: Rect, b: Rect, out_reach: i32, inner_reach: i32) -> ([Rect; 4], usize) {
+/// Changed bands with empty rectangles for unused slots.
+fn rect_change_bands(a: Rect, b: Rect, out_reach: i32, inner_reach: i32) -> [Rect; 4] {
     let inner = a
         .intersect(&b)
         .map(|r| grow_px(r, -inner_reach))
         .filter(|r| !r.is_empty());
     let Some(inner) = inner else {
-        return (
-            [
-                grow_px(a, out_reach),
-                grow_px(b, out_reach),
-                Rect::default(),
-                Rect::default(),
-            ],
-            2,
-        );
+        return [
+            grow_px(a, out_reach),
+            grow_px(b, out_reach),
+            Rect::default(),
+            Rect::default(),
+        ];
     };
     let o = grow_px(a.union(&b), out_reach);
-    let bands = [
+    [
         Rect {
             bottom: inner.top,
             ..o
@@ -5796,16 +5646,7 @@ fn rect_change_bands(a: Rect, b: Rect, out_reach: i32, inner_reach: i32) -> ([Re
             right: o.right,
             bottom: inner.bottom,
         },
-    ];
-    let mut out = [Rect::default(); 4];
-    let mut n = 0;
-    for r in bands {
-        if !r.is_empty() {
-            out[n] = r;
-            n += 1;
-        }
-    }
-    (out, n)
+    ]
 }
 
 /// `parts` with two joined into their bounding box only when it adds little: at most
@@ -7155,9 +6996,8 @@ mod tests {
     #[test]
     fn a_ring_is_the_pixels_near_an_edge() {
         let r = rect(100, 100, 300, 200);
-        let (bands, n) = ring(r, 10);
-        let bands = &bands[..n];
-        assert_eq!(bands.len(), 4);
+        let bands = ring_bands(r, 10, 10);
+        assert_eq!(bands.iter().filter(|r| !r.is_empty()).count(), 4);
         let covered = |x, y| bands.iter().any(|b| b.contains(Point { x, y }));
         for (x, y) in [
             (90, 90),
@@ -7173,8 +7013,13 @@ mod tests {
             assert!(!covered(x, y), "({x}, {y})");
         }
         // Too small for an inside: all of it, grown.
-        let (small, small_n) = ring(rect(0, 0, 15, 15), 8);
-        assert_eq!(&small[..small_n], &[rect(-8, -8, 23, 23)]);
+        let small = ring_bands(rect(0, 0, 15, 15), 8, 8);
+        assert!(
+            small
+                .into_iter()
+                .filter(|r| !r.is_empty())
+                .eq([rect(-8, -8, 23, 23)])
+        );
     }
 
     fn stroke(points: &[Point], closed: bool) -> Stroke {

@@ -49,7 +49,7 @@ use crate::widgets::motion::{
 };
 use crate::widgets::scrollbar::ScrollBar;
 use crate::widgets::smooth_scroll::SmoothScroll;
-use crate::widgets::title_bar::{NATIVE_CAPTION, TITLE_BAR_HEIGHT, TitleBar};
+use crate::widgets::title_bar::{TITLE_BAR_HEIGHT, TitleBar};
 use crate::widgets::tooltip::tip_trail;
 
 /// The page's title.
@@ -99,15 +99,10 @@ const BASE_HEIGHT: f32 = 682.0;
 const HEADER_H: f32 = 124.0;
 
 /// The window's height for `s`: the page fits it without scrolling (including the 32-DIP
-/// integrated WinUI 3 title bar when [`NATIVE_CAPTION`] is enabled).
+/// integrated WinUI 3 title bar).
 pub fn window_height(s: &Settings) -> f32 {
     let extra = key_rows(s).count().saturating_sub(2) as f32;
-    let bar = if NATIVE_CAPTION {
-        TITLE_BAR_HEIGHT
-    } else {
-        0.0
-    };
-    BASE_HEIGHT + bar + extra * (68.0 + CARD_GAP)
+    BASE_HEIGHT + TITLE_BAR_HEIGHT + extra * (68.0 + CARD_GAP)
 }
 /// The page's sides.
 const PAD_X: f32 = 36.0;
@@ -489,8 +484,7 @@ impl Render for FirstRunPage {
             window,
             cx,
         );
-        let title_bar =
-            NATIVE_CAPTION.then(|| TitleBar::new("first-run-title-bar", "Facet").resizable(false));
+        let title_bar = TitleBar::new("first-run-title-bar", "Facet").resizable(false);
         let reach = self.body_scroll.max_offset().y;
         let scrolled = reach > px(0.5) && self.body_scroll.offset().y.max(-reach) < px(-0.5);
         let edge: f32 = transition(
@@ -520,7 +514,7 @@ impl Render for FirstRunPage {
             .overflow_hidden()
             .when(p.high_contrast, |this| this.bg(p.layer))
             .text_color(p.text)
-            .when_some(title_bar, |this, bar| this.child(bar))
+            .child(title_bar)
             .child(
                 crate::home::sheet(&p)
                     .relative()

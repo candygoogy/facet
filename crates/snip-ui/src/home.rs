@@ -69,7 +69,7 @@ use crate::widgets::motion::{
 use crate::widgets::progress::ProgressLine;
 use crate::widgets::scene::{SCENE_H, SelectionScene};
 use crate::widgets::segmented::{Segment, Segmented};
-use crate::widgets::title_bar::{NATIVE_CAPTION, TITLE_BAR_HEIGHT, TitleBar};
+use crate::widgets::title_bar::{TITLE_BAR_HEIGHT, TitleBar};
 use crate::widgets::tooltip::{tip, tip_delay_in, tip_trail};
 
 /// How long the window has been gone before the request is sent, so that it is not in the
@@ -205,22 +205,13 @@ const SHEET_BORDER_T: f32 = 1.0;
 /// top and bottom breathing room around 32 px controls so every control lands on integer DIPs).
 pub const BAR_H: f32 = 44.0;
 /// Home's default and minimum height in DIPs: 474 DIPs below the title bar (44-DIP Mica Alt
-/// command bar + 1 px top border + 429-DIP stage) plus the integrated 32-DIP title bar when
-/// [`NATIVE_CAPTION`] is enabled (`506` DIPs). Tall enough for the two-line InfoBar (`68` DIPs
+/// command bar + 1 px top border + 429-DIP stage) plus the integrated 32-DIP title bar
+/// (`506` DIPs). Tall enough for the two-line InfoBar (`68` DIPs
 /// at `12` DIPs) plus a `14`-DIP gap above the full `332`-DIP stage block.
-pub const HOME_HEIGHT: f32 = 474.0
-    + if NATIVE_CAPTION {
-        TITLE_BAR_HEIGHT
-    } else {
-        0.0
-    };
+pub const HOME_HEIGHT: f32 = 474.0 + TITLE_BAR_HEIGHT;
 /// Total chrome height above the stage (integrated 32-DIP title bar + 44-DIP command bar +
 /// 1 px stage-sheet top border = `77` DIPs).
-const TOP_CHROME: f32 = if NATIVE_CAPTION {
-    TITLE_BAR_HEIGHT + BAR_H + SHEET_BORDER_T
-} else {
-    BAR_H + SHEET_BORDER_T
-};
+const TOP_CHROME: f32 = TITLE_BAR_HEIGHT + BAR_H + SHEET_BORDER_T;
 /// The stage's height: [`HOME_HEIGHT`] less the title bar, command bar, and sheet top border
 /// (`429` DIPs).
 pub const STAGE_H: f32 = HOME_HEIGHT - TOP_CHROME;
@@ -1498,14 +1489,8 @@ impl Home {
         self.own_title_bar = own;
     }
 
-    /// The compact `32×28` `…` (More) button for Home's 32-DIP integrated title bar.
-    pub(crate) fn title_more(&self, cx: &mut Context<Self>) -> AnyElement {
-        self.more_button(true, cx)
-    }
-
     /// Above the stage sheet, New and the selection modes sit on the left.
-    /// Delay, Open and the Settings gear sit on the right, followed by More
-    /// when there is no native caption.
+    /// Delay, Open and the Settings gear sit on the right.
     fn command_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let shown = self.shown_mode();
         let selected = MODES.iter().position(|(m, _)| *m == shown).unwrap_or(0);
@@ -1529,7 +1514,6 @@ impl Home {
         let delay = self.delay_combo(cx);
         let open_btn = self.open_button(cx);
         let gear = self.settings_button(cx);
-        let fallback_more = (!NATIVE_CAPTION).then(|| self.more_button(false, cx));
         div()
             .flex()
             .flex_none()
@@ -1565,8 +1549,7 @@ impl Home {
                     .gap(px(8.0))
                     .child(delay)
                     .child(open_btn)
-                    .child(gear)
-                    .when_some(fallback_more, |this, more| this.child(more)),
+                    .child(gear),
             )
             .into_any_element()
     }
@@ -1725,19 +1708,16 @@ impl Home {
             .into_any_element()
     }
 
-    /// The "…" menu: the tray's Shortcuts switch (pauses or resumes them; the menu stays
-    /// open as it turns), and Quit. Settings is the gear on the command bar. When hosted in the 32-DIP title bar (`in_title_bar`),
-    /// uses compact `32×28` sizing (`14 px` glyph) and inactive-window dimming.
-    fn more_button(&self, in_title_bar: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// The title bar's More menu stays open when Shortcuts is toggled.
+    pub(crate) fn title_more(&self, cx: &mut Context<Self>) -> AnyElement {
         let home = cx.entity().downgrade();
         self.menu_pause.set(None);
         let paused = self.paused;
         let core = Arc::clone(&self.core);
-        let mut btn = MenuButton::new("more", MORE, MORE_NAME);
-        if in_title_bar {
-            btn = btn.compact().dim_when_inactive();
-        }
-        btn.debug_selector(|| MORE_SELECTOR.into())
+        MenuButton::new("more", MORE, MORE_NAME)
+            .compact()
+            .dim_when_inactive()
+            .debug_selector(|| MORE_SELECTOR.into())
             .facet_menu(Anchor::TopRight, menu::MORE_WIDTH, move |cx| {
                 let toggle = home.clone();
                 // The state shown now, which a turn of the switch changes at once.
@@ -2727,7 +2707,8 @@ impl Render for Home {
         self.keep_focus(window, cx);
         let command_bar = self.command_bar(window, cx);
         let stage = self.stage(window, cx);
-        let title_bar = (self.own_title_bar && NATIVE_CAPTION)
+        let title_bar = self
+            .own_title_bar
             .then(|| TitleBar::new("home-title-bar", "Facet").trailing(self.title_more(cx)));
         // Full-bleed Plane-2 `LayerOnMicaBaseAlt` stage sheet below the 32-DIP title bar and
         // 44-DIP Mica Alt command bar, flush left/right/bottom with a 1 px top hairline, matching

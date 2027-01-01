@@ -245,9 +245,10 @@ fn the_recording_switches_and_frame_rate_write_their_keys(cx: &mut TestAppContex
     let cx = open_tall(cx, &core, &path, Page::Recording);
 
     click(cx, setting_selector("recording.system_sound"));
-    assert!(!read(&path).recording.system_sound);
+    assert!(!core.audio.lock().unwrap().system_sound);
     click(cx, setting_selector("recording.microphone"));
-    assert!(read(&path).recording.microphone);
+    assert!(core.audio.lock().unwrap().microphone);
+    assert!(!path.exists(), "a running Core saves the audio switches");
     click(cx, setting_selector("recording.pointer"));
     assert!(!read(&path).recording.pointer);
     click(cx, setting_selector("recording.countdown"));
@@ -280,7 +281,7 @@ fn the_recording_switches_and_frame_rate_write_their_keys(cx: &mut TestAppContex
     click(cx, setting_selector("recording.enabled"));
     let s = read(&path);
     assert!(!s.recording.enabled);
-    assert!(s.recording.microphone && !s.recording.pointer && s.recording.fps == 30);
+    assert!(!s.recording.pointer && s.recording.fps == 30);
 }
 
 /// The Shortcuts page shows the Record rows while recording is on (its default), and none
@@ -644,26 +645,22 @@ extra_screenshot = \"F9\"
     assert!(cx.debug_bounds(reset("extra_screenshot")).is_none());
 }
 
-/// The navigation pane keeps a fixed 220-DIP width below the integrated 32-DIP title bar,
+/// The navigation pane keeps a fixed 220-DIP width,
 /// with 40-DIP items (42-DIP pitch), a gliding `NavSelection` card, a 3×16 vertical accent
 /// pill, and 36-DIP horizontal page padding inside the layer (including at narrow widths).
 #[gpui::test]
-fn the_navigation_matches_fixed_220_sidebar_and_title_bar(cx: &mut TestAppContext) {
+fn the_navigation_matches_fixed_220_sidebar_without_a_title_bar(cx: &mut TestAppContext) {
     use snip_ui::settings::{NAV_PILL_SELECTOR, NAV_SELECTION_SELECTOR};
-    use snip_ui::widgets::title_bar::{TITLE_BAR_HEIGHT, TITLE_BAR_SELECTOR};
+    use snip_ui::widgets::title_bar::TITLE_BAR_SELECTOR;
 
     let core = FakeCore::start();
     let (_dir, path) = scratch("nav-width", None);
     let (_, cx) = open(cx, &core, &path, None);
 
-    // Integrated 32-DIP title bar sits above the nav and layer.
-    let tb = cx
-        .debug_bounds(TITLE_BAR_SELECTOR)
-        .expect("integrated 32-DIP title bar");
-    assert_eq!(f32::from(tb.size.height), TITLE_BAR_HEIGHT);
+    assert!(cx.debug_bounds(TITLE_BAR_SELECTOR).is_none());
 
     // Fixed 220-DIP pane with 10-DIP side insets and 8-DIP top inset -> item spans 10..210,
-    // starting at y = 40 below the 32-DIP bar, 40-DIP item height, 42-DIP pitch.
+    // starting at y = 8, 40-DIP item height, 42-DIP pitch.
     let general = cx
         .debug_bounds(leak(nav_selector(Page::General)))
         .expect("a General item");
@@ -672,11 +669,7 @@ fn the_navigation_matches_fixed_220_sidebar_and_title_bar(cx: &mut TestAppContex
         .expect("a Shortcuts item");
     assert_eq!(f32::from(general.left()), 10.0);
     assert_eq!(f32::from(general.right()), 210.0);
-    assert_eq!(
-        f32::from(general.top()),
-        TITLE_BAR_HEIGHT + 8.0,
-        "nav starts 8 DIPs below 32-DIP title bar: {general:?}"
-    );
+    assert_eq!(f32::from(general.top()), 8.0);
     assert_eq!(f32::from(general.size.height), 40.0);
     assert_eq!(f32::from(keys.top() - general.top()), 42.0);
 

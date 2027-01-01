@@ -57,15 +57,6 @@ fn scroll_spring() -> SpringConfig {
     SpringConfig::new(omega * omega, 2.0 * omega, 1.0)
 }
 
-/// Non-negative finite maximum scroll extent.
-fn sanitize_max(max_scroll: f32) -> f32 {
-    if max_scroll.is_finite() {
-        max_scroll.max(0.0)
-    } else {
-        0.0
-    }
-}
-
 /// Clamps a GPUI scroll offset to `[-max_scroll, 0.0]` (`0.0` is the top).
 fn clamp_offset(offset: f32, max_scroll: f32) -> f32 {
     offset.clamp(-max_scroll, 0.0)
@@ -113,11 +104,6 @@ impl ScrollAnimator {
         now: Instant,
         reduce_motion: bool,
     ) -> bool {
-        let max_scroll = sanitize_max(max_scroll);
-        if !delta.is_finite() {
-            return self.active;
-        }
-
         if self.active {
             self.step(now, max_scroll);
         } else {
@@ -177,10 +163,6 @@ impl ScrollAnimator {
     ///
     /// Returns `true` if the offset changed.
     pub fn apply_pixel_delta(&mut self, delta: f32, max_scroll: f32, now: Instant) -> bool {
-        let max_scroll = sanitize_max(max_scroll);
-        if !delta.is_finite() {
-            return false;
-        }
         if self.active {
             self.step(now, max_scroll);
         }
@@ -198,7 +180,6 @@ impl ScrollAnimator {
     ///
     /// Returns `true` if the offset changed on this step.
     pub fn step(&mut self, now: Instant, max_scroll: f32) -> bool {
-        let max_scroll = sanitize_max(max_scroll);
         self.target = clamp_offset(self.target, max_scroll);
         if !self.active {
             let clamped = clamp_offset(self.position, max_scroll);
@@ -231,10 +212,6 @@ impl ScrollAnimator {
 
         let mut pos = next.position;
         let mut vel = next.velocity;
-        if !pos.is_finite() || !vel.is_finite() {
-            pos = self.target;
-            vel = 0.0;
-        }
 
         let min_offset = -max_scroll;
         if pos <= min_offset {
@@ -268,12 +245,7 @@ impl ScrollAnimator {
     /// Adopts an external offset (scrollbar drag, page switch, `scroll_to_item`) immediately
     /// and stops any running animation.
     pub fn snap_to(&mut self, offset: f32, max_scroll: f32, now: Instant) {
-        let max_scroll = sanitize_max(max_scroll);
-        let clamped = if offset.is_finite() {
-            clamp_offset(offset, max_scroll)
-        } else {
-            0.0
-        };
+        let clamped = clamp_offset(offset, max_scroll);
         self.position = clamped;
         self.target = clamped;
         self.velocity = 0.0;
@@ -284,7 +256,6 @@ impl ScrollAnimator {
     /// Jumps any running animation directly to its clamped target (used when reduced motion
     /// turns on mid-scroll). Returns `true` if the offset changed.
     pub fn finish_immediately(&mut self, max_scroll: f32) -> bool {
-        let max_scroll = sanitize_max(max_scroll);
         let before = self.position;
         let clamped = clamp_offset(self.target, max_scroll);
         self.position = clamped;
@@ -296,7 +267,6 @@ impl ScrollAnimator {
 
     /// Clamps the active target and position after layout changes the scrollable extent.
     pub fn clamp_bounds(&mut self, max_scroll: f32) {
-        let max_scroll = sanitize_max(max_scroll);
         self.target = clamp_offset(self.target, max_scroll);
         self.position = clamp_offset(self.position, max_scroll);
         if self.active {

@@ -926,11 +926,7 @@ impl SelectionAnimations {
         if l.opacity.to <= 0.0 && l.opacity.done(now) {
             return None;
         }
-        let flight = match l.entrance {
-            Some(_) => None,
-            None => self.flying(now).map(whole),
-        };
-        Some(l.view(flight))
+        Some(l.view(self.flying(now).map(whole)))
     }
 
     /// The zone line where it flies at `now`, on whole pixels; `None` while it comes in,
@@ -1386,20 +1382,15 @@ impl CropMotion {
 /// The marks leaving as marks that go fade where they are ([`MarksGhost`]): their opacity
 /// linear from 1 to 0 over [`MARKS_FADE`], for the compositor to run.
 pub fn marks_leave() -> CubicCurve {
-    leave_from(1.0)
-}
-
-/// Opacity linear from `from` down to 0, at the rate of [`MARKS_FADE`] for the whole way.
-fn leave_from(from: f32) -> CubicCurve {
     CubicCurve {
         pieces: vec![CubicPiece {
             begin: 0.0,
-            constant: from,
+            constant: 1.0,
             linear: -1.0 / MARKS_FADE.as_secs_f32(),
             quadratic: 0.0,
             cubic: 0.0,
         }],
-        duration: MARKS_FADE.as_secs_f64() * f64::from(from),
+        duration: MARKS_FADE.as_secs_f64(),
         end: 0.0,
     }
 }
