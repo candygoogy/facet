@@ -237,8 +237,7 @@ fn open_picture_handle(mut file: File) -> Result<Bitmap, OpenError> {
         let mut reader = BufReader::new(&mut file);
         let header = inspect_header(&mut reader, file_len)?;
         check_size(header.dimensions, openable_size)?;
-        check_stream_completeness(&mut reader, file_len, header.kind)?;
-        let extra = inspect_extra_metadata(&mut reader, file_len, header.kind);
+        let extra = check_stream_completeness(&mut reader, file_len, header.kind)?;
         (header.kind, extra)
     };
     // Keep `file` open across WIC decoding so the exact checked handle is decoded, and drop
@@ -258,8 +257,7 @@ pub fn open_picture_bytes(bytes: &[u8]) -> Result<Bitmap, OpenError> {
     let len = bytes.len() as u64;
     let header = inspect_header(&mut cursor, len)?;
     check_size(header.dimensions, openable_size)?;
-    check_stream_completeness(&mut cursor, len, header.kind)?;
-    let extra = inspect_extra_metadata(&mut cursor, len, header.kind);
+    let extra = check_stream_completeness(&mut cursor, len, header.kind)?;
     decode_bytes_with_wic(bytes, header.kind, &extra, openable_size)
         .map_err(|e| missing_or_broken(e, header.kind, reads_webp))
 }
@@ -267,7 +265,7 @@ pub fn open_picture_bytes(bytes: &[u8]) -> Result<Bitmap, OpenError> {
 /// A pasted PNG that needs turning or mirroring uses the same WIC path as Open.
 /// Leave upright pictures to the one-pass PNG decoder, including Facet's own copies.
 pub(crate) fn oriented_paste(bytes: &[u8]) -> Result<Option<Bitmap>, OpenError> {
-    let extra = inspect_png_extras(&mut Cursor::new(bytes), bytes.len() as u64);
+    let (extra, _) = inspect_png_chunks(&mut Cursor::new(bytes), bytes.len() as u64);
     if matches!(extra.exif_orientation, Some(2..=8)) {
         decode_bytes_with_wic(bytes, PictureKind::Png, &extra, pastable).map(Some)
     } else {
@@ -506,30 +504,20 @@ fn check_stream_completeness<R: BufRead + Seek>(
     r: &mut R,
     total_len: u64,
     kind: PictureKind,
-) -> Result<(), OpenError> {
+) -> Result<ExtraMetadata, OpenError> {
     match kind {
         PictureKind::Jpg => {
             check_jpeg_eoi(r, total_len)?;
         }
         PictureKind::Png => {
-            // A complete PNG ends with the exact 12-byte IEND chunk (length 0, "IEND", CRC).
-            const IEND_CHUNK: [u8; 12] =
-                [0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82];
-            let tail_len = total_len.min(32) as usize;
-            r.seek(SeekFrom::Start(total_len - tail_len as u64))
-                .map_err(|_| OpenError::Broken)?;
-            let mut tail = [0u8; 32];
-            r.read_exact(&mut tail[..tail_len])
-                .map_err(|_| OpenError::Broken)?;
-            if !tail[..tail_len].windows(12).any(|w| w == IEND_CHUNK) {
-                return Err(OpenError::Broken);
-            }
+            let (extra, complete) = inspect_png_chunks(r, total_len);
+            return complete.then_some(extra).ok_or(OpenError::Broken);
         }
         PictureKind::Bmp => {
             // For uncompressed BI_RGB (0) / BI_BITFIELDS (3) BMPs, verify pixel rows fit in file.
             if total_len < 54 {
                 // Core header (26 bytes) still needs at least 1 pixel byte; WIC checks it.
-                return Ok(());
+                return Ok(ExtraMetadata::default());
             }
             r.seek(SeekFrom::Start(0)).map_err(|_| OpenError::Broken)?;
             let mut hdr = [0u8; 54];
@@ -554,9 +542,10 @@ fn check_stream_completeness<R: BufRead + Seek>(
         }
         PictureKind::Webp => {
             // RIFF declared length was already verified against total_len in inspect_webp.
+            return Ok(inspect_webp_extras(r, total_len));
         }
     }
-    Ok(())
+    Ok(ExtraMetadata::default())
 }
 
 /// Verifies that a JPEG has an `EOI` (`FF D9`) marker following its first `SOS` (`FF DA`)
@@ -597,20 +586,6 @@ fn check_jpeg_eoi<R: BufRead + Seek>(r: &mut R, total_len: u64) -> Result<(), Op
     }
 }
 
-/// Extracts EXIF orientation and ICC profile chunks from PNG and WebP containers so we still
-/// honour them when Windows' WIC codecs ignore those chunks.
-fn inspect_extra_metadata<R: Read + Seek>(
-    r: &mut R,
-    total_len: u64,
-    kind: PictureKind,
-) -> ExtraMetadata {
-    match kind {
-        PictureKind::Png => inspect_png_extras(r, total_len),
-        PictureKind::Webp => inspect_webp_extras(r, total_len),
-        PictureKind::Jpg | PictureKind::Bmp => ExtraMetadata::default(),
-    }
-}
-
 fn read_bounded_chunk<R: Read>(r: &mut R, len: u32) -> Option<Vec<u8>> {
     let len = usize::try_from(len)
         .ok()
@@ -620,49 +595,53 @@ fn read_bounded_chunk<R: Read>(r: &mut R, len: u32) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-fn inspect_png_extras<R: Read + Seek>(r: &mut R, total_len: u64) -> ExtraMetadata {
+/// Collect orientation and check IEND in one walk. Only a chunk boundary can
+/// end the image, even if the same bytes appear in pixels or a trailer.
+fn inspect_png_chunks<R: Read + Seek>(r: &mut R, total_len: u64) -> (ExtraMetadata, bool) {
     let mut extra = ExtraMetadata::default();
     if r.seek(SeekFrom::Start(8)).is_err() {
-        return extra;
+        return (extra, false);
     }
     let mut pos: u64 = 8;
     let mut hdr = [0u8; 8];
-    // A large PNG can have thousands of IDATs before eXIf. Bound even empty IDATs
-    // while allowing a full 1 GiB picture split into typical 8 KiB chunks.
-    let mut metadata = 0;
-    for _ in 0..(MAX_OPEN_BYTES / 8192 + 512) {
-        let Some(min_end) = pos.checked_add(12) else {
-            break;
-        };
+    // A large PNG can have thousands of IDATs before eXIf and IEND. Every chunk takes at
+    // least 12 bytes, so the file's length bounds the walk.
+    let mut metadata_left = 512_usize;
+    while let Some(min_end) = pos.checked_add(12) {
         if min_end > total_len || r.read_exact(&mut hdr).is_err() {
             break;
         }
         let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
         let tag = [hdr[4], hdr[5], hdr[6], hdr[7]];
-        if tag != *b"IDAT" {
-            metadata += 1;
-        }
-        if tag == *b"IEND" || metadata > 512 {
-            break;
+        if tag == *b"IEND" {
+            let mut crc = [0; 4];
+            let complete =
+                len == 0 && r.read_exact(&mut crc).is_ok() && crc == [0xAE, 0x42, 0x60, 0x82];
+            return (extra, complete);
         }
         let Some(next) = min_end.checked_add(u64::from(len)) else {
             break;
         };
-        if next > total_len {
+        if next > total_len || !tag.iter().all(u8::is_ascii_alphabetic) {
             break;
         }
-        if tag == *b"eXIf"
-            && let Some(buf) = read_bounded_chunk(r, len)
-        {
-            extra.exif_orientation = parse_tiff_orientation(&buf);
+        if tag == *b"eXIf" && metadata_left > 0 {
+            if let Some(buf) = read_bounded_chunk(r, len) {
+                extra.exif_orientation = parse_tiff_orientation(&buf);
+                metadata_left = 0;
+            }
+            if r.seek(SeekFrom::Start(next)).is_err() {
+                break;
+            }
+        } else if r.seek_relative(i64::from(len) + 4).is_err() {
             break;
         }
-        if r.seek(SeekFrom::Start(next)).is_err() {
-            break;
+        if tag != *b"IDAT" {
+            metadata_left = metadata_left.saturating_sub(1);
         }
         pos = next;
     }
-    extra
+    (extra, false)
 }
 
 fn inspect_webp_extras<R: Read + Seek>(r: &mut R, total_len: u64) -> ExtraMetadata {
@@ -2408,6 +2387,27 @@ mod tests {
             let opened = open_picture_bytes(&png).unwrap();
             let pasted = crate::encode::decode_pasted_png(&png).unwrap();
             assert_eq!(pasted, opened, "orientation {orientation}");
+        }
+    }
+
+    #[test]
+    fn png_end_is_a_chunk_boundary_even_with_a_trailer() {
+        let picture = asymmetric_3x2();
+        let mut bytes = encode_png(&picture);
+        let end = bytes.len() - 12;
+        bytes.extend_from_slice(&[0; 21]);
+        assert_eq!(open_picture_bytes(&bytes), Ok(picture));
+
+        let iend = bytes[end..end + 12].to_vec();
+        bytes.truncate(end);
+        for prefix in [b"trailer!", b"\0\0\0\x0cIDAT"] {
+            let mut cut = bytes.clone();
+            cut.extend_from_slice(prefix);
+            cut.extend_from_slice(&iend);
+            cut.extend_from_slice(&[0; 4]);
+            let mut reader = Cursor::new(&cut);
+            let result = check_stream_completeness(&mut reader, cut.len() as u64, PictureKind::Png);
+            assert!(matches!(result, Err(OpenError::Broken)));
         }
     }
 
