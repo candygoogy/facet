@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use snip_ipc::{AudioChanges, AudioChoice, IpcError, Reply, Request};
-use snip_settings::{Edit, Settings, WriteError, edits_between, write_values};
+use snip_settings::{Edit, Online, Settings, WriteError, edits_between, write_values};
 use tracing::{info, warn};
 
 /// When set, the settings file lives in this folder instead of `%APPDATA%\Facet`, and the
@@ -312,6 +312,8 @@ fn core_path() -> Option<PathBuf> {
 pub enum Change {
     /// An ordinary setting.
     Other(Arc<dyn Fn(&mut Settings) + Send + Sync>),
+    /// The user's answer to online access.
+    Online(bool),
     /// Record the microphone.
     Microphone(AudioChoice),
     /// Record the PC's sound.
@@ -329,10 +331,22 @@ impl Change {
     pub(crate) fn apply(&self, s: &mut Settings) {
         match self {
             Self::Other(f) => f(s),
+            Self::Online(yes) => s.general.online = if *yes { Online::On } else { Online::Off },
             Self::Microphone(choice) => s.recording.microphone = choice.value,
             Self::SystemSound(choice) => s.recording.system_sound = choice.value,
         }
     }
+}
+
+/// What Try again writes of a failed `batch`. A yes to online access needs a new click:
+/// the user may say no elsewhere in the meantime.
+pub(crate) fn to_try_again(mut batch: Vec<Change>) -> Option<Vec<Change>> {
+    let mut asked = Settings::default();
+    batch.iter().for_each(|change| change.apply(&mut asked));
+    if asked.general.online == Online::On {
+        batch.retain(|change| !matches!(change, Change::Online(_)));
+    }
+    (!batch.is_empty()).then_some(batch)
 }
 
 /// The last click of each switch keeps its original time through batching.
@@ -342,7 +356,7 @@ pub(crate) fn audio_changes<'a>(changes: impl Iterator<Item = &'a Change>) -> Au
         match change {
             Change::Microphone(v) => audio.microphone = Some(*v),
             Change::SystemSound(v) => audio.system_sound = Some(*v),
-            Change::Other(_) => {}
+            Change::Other(_) | Change::Online(_) => {}
         }
     }
     audio
@@ -632,8 +646,8 @@ pub(crate) fn write_changes(
     };
     let (settings, wrote) = change_file(path, fallback, audio, |s| {
         for change in changes {
-            if let Change::Other(apply) = change {
-                apply(s);
+            if let Change::Other(_) | Change::Online(_) = change {
+                change.apply(s);
             }
         }
     })?;
@@ -794,6 +808,19 @@ mod tests {
         fn start_if_needed(&self) -> bool {
             false
         }
+    }
+
+    #[test]
+    fn a_failed_yes_to_online_access_is_not_tried_again() {
+        let kept = |answers: &[bool]| {
+            let mut batch = vec![Change::Other(Arc::new(|s| s.general.tray_icon = true))];
+            batch.extend(answers.iter().copied().map(Change::Online));
+            to_try_again(batch).map(|b| b.len())
+        };
+        assert_eq!(kept(&[true]), Some(1));
+        assert_eq!(kept(&[false, true]), Some(1));
+        assert_eq!(kept(&[true, false]), Some(3));
+        assert!(to_try_again(vec![Change::Online(true)]).is_none());
     }
 
     #[test]

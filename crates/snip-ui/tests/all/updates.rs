@@ -550,6 +550,29 @@ fn the_answers_reach_the_settings_and_the_updater(cx: &mut TestAppContext) {
     }
 }
 
+#[gpui::test]
+fn try_again_asks_anew_after_a_failed_allow(cx: &mut TestAppContext) {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (_updater, _dir, path) = world(cx, "failed-allow", Some("ask"));
+    let (_, cx) = open_home(cx, &path, READY);
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    click(cx, home::BAR_FIRST_SELECTOR);
+    pass(cx, MOMENT);
+    assert!(there(cx, home::NOT_SAVED_SELECTOR));
+    drop(lock);
+    click(cx, home::BAR_FIRST_SELECTOR);
+    pass(cx, MOMENT);
+    assert_eq!(read(&path).general.online, Online::Ask);
+    assert!(there(cx, home::ONLINE_SELECTOR));
+    click(cx, home::BAR_FIRST_SELECTOR);
+    pass(cx, MOMENT);
+    assert_eq!(read(&path).general.online, Online::On);
+}
+
 /// Using the switch in Settings > About answers the question too, whether left on or turned
 /// back off, in the same window and in a later one.
 #[gpui::test]
@@ -888,6 +911,27 @@ fn failed_off_write_stays_off_until_retry(cx: &mut TestAppContext) {
     pass(cx, MOMENT);
     assert_eq!(read(&path).general.online, Online::Off);
     assert_eq!(now(cx), Now::Off);
+}
+
+#[gpui::test]
+fn a_failed_yes_needs_a_new_click(cx: &mut TestAppContext) {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (_updater, _dir, path) = world(cx, "failed-on", Some("ask"));
+    let cx = open_about(cx, &path);
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    click(cx, setting_selector(SWITCH));
+    pass(cx, MOMENT);
+    assert!(there(cx, snip_ui::settings::PROBLEM_SELECTOR));
+    assert!(!there(cx, snip_ui::settings::RETRY_SELECTOR));
+    drop(lock);
+    click(cx, setting_selector(SWITCH));
+    pass(cx, MOMENT);
+    assert_eq!(read(&path).general.online, Online::On);
+    assert!(!there(cx, snip_ui::settings::PROBLEM_SELECTOR));
 }
 
 /// So does one an earlier window left running, even before this one has seen it.

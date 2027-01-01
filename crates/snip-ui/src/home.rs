@@ -779,7 +779,7 @@ impl Home {
             return false;
         }
         self.store.get().general.online == Online::Ask
-            && !matches!(self.not_saved, Some((_, Choice::Online(_))))
+            && !matches!(self.not_saved, Some((_, Choice::Online(false))))
     }
 
     /// Takes what the window shows from the settings.
@@ -936,17 +936,25 @@ impl Home {
             Err(e) => {
                 warn!("home: {choice:?} not written: {e}");
                 let problem = settings_not_written(crate::settings::NOT_SAVED, &e);
-                self.change(|home| home.not_saved = Some((problem, choice)), cx);
+                self.change(
+                    |home| {
+                        home.question |= choice == Choice::Online(true);
+                        home.not_saved = Some((problem, choice));
+                    },
+                    cx,
+                );
             }
         }
         self.write_choices(cx);
     }
 
-    /// The "not saved" bar's Try again.
+    /// The "not saved" bar's Try again. Allow is asked anew: the user may have said no since.
     fn save_again(&mut self, cx: &mut Context<Self>) {
         if let Some((_, choice)) = self.not_saved.clone() {
             self.change(|home| home.not_saved = None, cx);
-            self.save(choice, cx);
+            if choice != Choice::Online(true) {
+                self.save(choice, cx);
+            }
         }
     }
 

@@ -463,7 +463,7 @@ impl Model {
         // A subsequent successful write clears Try again. Include a still
         // unsaved Off in that write, too.
         if self.retry.is_some() && updates::shared(cx).read(cx).off_pending {
-            self.queued.push(Self::turn_off());
+            self.queued.push(Change::Online(false));
         }
         let batch = std::mem::take(&mut self.queued);
         self.writing = Some(batch.clone());
@@ -556,17 +556,13 @@ impl Model {
         cx.notify();
     }
 
-    fn turn_off() -> Change {
-        Change::Other(Arc::new(|s| s.general.online = Online::Off))
-    }
-
     fn follow_updates(&mut self, cx: &mut Context<Self>) {
         updates::shared(cx).update(cx, |u, cx| {
             if u.off_pending {
                 // A failed save or a refresh reads the old yes from disk.
-                self.store.show(&Self::turn_off());
+                self.store.show(&Change::Online(false));
                 if self.writing.is_none() && self.queued.is_empty() {
-                    self.retry.get_or_insert_with(|| vec![Self::turn_off()]);
+                    self.retry.get_or_insert_with(|| vec![Change::Online(false)]);
                     self.problem = Some((Problem {
                         title: "Online access is off in this window",
                         message: "Facet couldn\u{2019}t save this choice. Try again before closing.",
@@ -582,8 +578,8 @@ impl Model {
     /// `batch`, the changes it held, is what Try again writes again.
     fn not_written(&mut self, e: &snip_settings::WriteError, batch: Option<Vec<Change>>) {
         warn!("settings: not written: {e}");
-        let retry = batch.is_some();
-        self.retry = batch;
+        self.retry = batch.and_then(crate::client::to_try_again);
+        let retry = self.retry.is_some();
         self.problem = Some((settings_not_written(NOT_SAVED, e), retry));
     }
 
@@ -1989,7 +1985,7 @@ mod audio_tests {
         };
         let home = cx.update(OnlineWrite::begin);
         let model = cx.update(|cx| Model::for_window(Arc::new(Fake), store, cx));
-        model.update(cx, |m, cx| m.queue(Model::turn_off(), cx));
+        model.update(cx, |m, cx| m.queue(Change::Online(false), cx));
         cx.run_until_parked();
         assert_eq!(read(), Online::Ask);
         cx.read(|cx| assert_eq!(model.read(cx).settings().general.online, Online::Off));
@@ -2422,7 +2418,7 @@ mod audio_tests {
         }
         model.update(cx, |m, _| {
             m.open_with = Some(OpenWithState::Failed);
-            m.writing = Some(vec![Model::turn_off()]);
+            m.writing = Some(vec![Change::Online(false)]);
             assert!(general::open_with_line(m).1);
             m.store
                 .show(&Change::Other(Arc::new(|s| s.general.open_with = true)));

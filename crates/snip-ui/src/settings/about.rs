@@ -11,8 +11,8 @@ use gpui::{
 };
 use snip_settings::Online;
 
-use super::{Model, switch_card};
-use crate::client::data_dir;
+use super::{Model, switch_opt};
+use crate::client::{Change, data_dir};
 use crate::theme::TypeRamp as _;
 use crate::updates::{self, CANCEL, DOWNLOAD, INSTALL, NEWS, Now, Updates};
 use crate::widgets::card::{CardGroup, SettingsCard, SummaryCard};
@@ -125,19 +125,18 @@ fn updates_row(cx: &mut App) -> SettingsCard {
 }
 
 pub(super) fn page(model: &Entity<Model>, cx: &mut App) -> Vec<AnyElement> {
+    let on = model.read(cx).settings().general.online == Online::On;
+    let answered = model.clone();
+    let switch = switch_opt("general.online", ONLINE, on, None, move |yes, cx| {
+        answered.update(cx, |m, cx| m.queue(Change::Online(yes), cx));
+    });
     let online = CardGroup::new()
         .row(
-            switch_card(
-                model,
-                "general.online",
-                ONLINE,
-                |s| s.general.online == Online::On,
-                |s, on| s.general.online = if on { Online::On } else { Online::Off },
-                cx,
-            )
-            .icon(glyph::GLOBE)
-            .description(ONLINE_LINE)
-            .wrap_description(),
+            SettingsCard::new("general.online", ONLINE)
+                .child(switch)
+                .icon(glyph::GLOBE)
+                .description(ONLINE_LINE)
+                .wrap_description(),
         )
         .row(updates_row(cx));
     let m = model.read(cx);
