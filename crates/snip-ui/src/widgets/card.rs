@@ -7,24 +7,21 @@
 //! a page with what matters most on it: a clean flat card with a native 28 px glyph and
 //! `SubtitleTextBlock` title.
 
-use std::rc::Rc;
 use std::time::Duration;
 
 use crate::theme::{TypeRamp as _, palette};
 use crate::widgets::DebugSelector;
 use crate::widgets::a11y::A11yExt as _;
-use crate::widgets::controls::{focus_ring, keyed_focus, shows_focus};
 use crate::widgets::icon::glyph;
 use crate::widgets::motion::{
     FAST, HOVER_FADE, InlineReveal, MeasuredHeight, Transition, decelerate, fade_in_on_change,
-    faded, fold_glide, fold_opacity, folded_height, hover_state, kept, measure_height, mix,
-    set_hover, transition,
+    fold_glide, fold_opacity, folded_height, kept, measure_height, mix, transition,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, ClickEvent, ElementId, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement, RenderOnce, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Window, accesskit::Live, div, px,
+    AnyElement, App, ElementId, FontWeight, InteractiveElement as _, IntoElement, ParentElement,
+    RenderOnce, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    accesskit::Live, div, px,
 };
 
 /// The space between cards.
@@ -110,9 +107,6 @@ enum Joint {
     Last,
 }
 
-/// What a click on a whole card does.
-type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
-
 /// One setting's card: a glyph, a title, a description and its control.
 #[derive(IntoElement)]
 pub struct SettingsCard {
@@ -138,7 +132,6 @@ pub struct SettingsCard {
     /// above a last row that unfolds or folds hands its rounded foot over gradually.
     foot: f32,
     selector: Option<DebugSelector>,
-    on_click: Option<ClickHandler>,
 }
 
 impl SettingsCard {
@@ -163,7 +156,6 @@ impl SettingsCard {
             joint: Joint::Alone,
             foot: 0.0,
             selector: None,
-            on_click: None,
         }
     }
 
@@ -250,21 +242,6 @@ impl SettingsCard {
         self
     }
 
-    /// The whole card is a link: a click anywhere does `f`, and a chevron or the control
-    /// given says where it leads. It takes the keyboard focus as a button does: Tab reaches
-    /// it, Enter or Space does `f`, and Windows' focus ring shows around it.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used only by this crate's tests")
-    )]
-    pub(crate) fn on_click(
-        mut self,
-        f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> SettingsCard {
-        self.on_click = Some(Rc::new(f));
-        self
-    }
-
     fn joint(mut self, joint: Joint) -> SettingsCard {
         self.joint = joint;
         self
@@ -293,7 +270,6 @@ fn card_words(
     description_link: Option<AnyElement>,
     title_element: Option<AnyElement>,
     told: bool,
-    link: bool,
     wrap: bool,
     wrap_narrow: bool,
     fresh: f32,
@@ -305,7 +281,7 @@ fn card_words(
         Some(d) if !d.is_empty() => format!("{title_text}. {d}").into(),
         _ => title_text.clone(),
     });
-    let plain_label = (!told && !link).then(|| {
+    let plain_label = (!told).then(|| {
         let desc = description.as_ref().filter(|d| !d.is_empty()).cloned();
         (title_text.clone(), desc)
     });
@@ -364,7 +340,7 @@ impl RenderOnce for SettingsCard {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = palette(cx);
         let r = px(CARD_RADIUS);
-        let (disabled, title, secondary) = match self.disabled {
+        let (title, secondary) = match self.disabled {
             Some(disabled) => {
                 // Greyed text fades in and out (167 ms, decelerate).
                 let grey: f32 = transition(
@@ -375,50 +351,23 @@ impl RenderOnce for SettingsCard {
                     cx,
                 );
                 (
-                    disabled,
                     mix(p.text, p.text_disabled, grey),
                     mix(p.text_secondary, p.text_disabled, grey),
                 )
             }
-            None => (false, p.text, p.text_secondary),
+            None => (p.text, p.text_secondary),
         };
         let joint = self.joint;
         let first = matches!(joint, Joint::Alone | Joint::First);
         let last = matches!(joint, Joint::Alone | Joint::Last);
-        let base_fill = if self.child || self.lower {
+        let fill = if self.child || self.lower {
             p.card_child
         } else {
             p.card
         };
-        let link = self.on_click.is_some();
-        // A live link card is a tab stop; its ring shows at once, as every focus ring.
-        let focus = (link && !disabled).then(|| keyed_focus(&self.id, window, cx));
-        let show_ring = focus.as_ref().is_some_and(|f| shows_focus(f, window));
-        let name = self.title.clone();
-        let ring_selector = show_ring.then(|| self.selector.clone()).flatten();
         let icon_selector = self.selector.clone();
         let title_selector = self.selector.clone();
         let controls_selector = self.selector.clone();
-        // Authentic WinUI 3 SettingsCard: only clickable/link cards respond to hover.
-        let (hover, hovered, fill) = if link {
-            let hover = hover_state(&self.id, window, cx);
-            let hovered = *hover.read(cx) && !disabled;
-            let fill = faded(
-                &self.id,
-                "card-fill",
-                if hovered { p.card_hover } else { base_fill },
-                window,
-                cx,
-            );
-            (Some(hover), hovered, fill)
-        } else {
-            (None, false, base_fill)
-        };
-        let (title, secondary) = if p.high_contrast && hovered {
-            (p.on_accent, p.on_accent)
-        } else {
-            (title, secondary)
-        };
         // Account for the 1 px outer border so outer-edge spacing matches native WinUI 3
         // SettingsExpander metrics: normal card = 16 px padding, min_h 68; child row =
         // (58, 12, 16, 12), min_h 56.
@@ -431,17 +380,12 @@ impl RenderOnce for SettingsCard {
         let fresh = self.fresh.map_or(1.0, |content| {
             fade_in_on_change(self.id.clone(), content, window, cx)
         });
-        let link_after = self.description_link;
-        let link_desc = link
-            .then(|| self.description.as_ref().filter(|d| !d.is_empty()).cloned())
-            .flatten();
         let words = card_words(
             self.title,
             self.description,
-            link_after,
+            self.description_link,
             self.title_element,
             told,
-            link,
             self.wrap,
             self.wrap_narrow,
             fresh,
@@ -500,27 +444,6 @@ impl RenderOnce for SettingsCard {
             .when_some(self.selector, |this, s| {
                 this.debug_selector(move || s.format())
             })
-            .when_some(hover, |this, hover| this.on_hover(set_hover(hover)))
-            .when(!disabled && link, |this| {
-                this.active(move |s| {
-                    let s = s.bg(p.card_pressed);
-                    if p.high_contrast {
-                        s.text_color(p.on_accent)
-                    } else {
-                        s
-                    }
-                })
-            })
-            .when_some(self.on_click.filter(|_| !disabled), |this, f| {
-                this.cursor_pointer()
-                    .on_click(move |e, window, cx| f(e, window, cx))
-            })
-            .when(link, |this| {
-                this.role(Role::Button)
-                    .aria_label(name)
-                    .when_some(link_desc, |this, d| this.aria_description(d))
-            })
-            .when_some(focus, |this, focus| this.track_focus(&focus.tab_stop(true)))
             .child(header)
             .when(!self.controls.is_empty(), |this| {
                 this.child(
@@ -536,14 +459,6 @@ impl RenderOnce for SettingsCard {
                         .children(self.controls),
                 )
             })
-            .when(show_ring, |this| {
-                this.child(
-                    focus_ring(CARD_RADIUS, &p).when_some(ring_selector, |this, s| {
-                        this.debug_selector(move || s.format_with(".focus"))
-                    }),
-                )
-            })
-            .a11y_disabled(link && disabled)
     }
 }
 
@@ -796,17 +711,6 @@ impl SummaryCard {
             actions: Vec::new(),
             selector: None,
         }
-    }
-
-    /// Found by tests under `selector`, its title under `selector` + `-title` (and the title
-    /// it replaced, while that fades out, under `selector` + `-title-before`).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used only by this crate's tests")
-    )]
-    pub(crate) fn test_selector(mut self, selector: impl Into<SharedString>) -> SummaryCard {
-        self.selector = Some(DebugSelector::Text(selector.into()));
-        self
     }
 
     /// Setting test selector (`setting-<key>`), formatted lazily inside `debug_selector`.
@@ -1133,22 +1037,10 @@ impl RenderOnce for SummaryCard {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
-    use std::rc::Rc;
 
-    use gpui::{
-        Context, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Render, TestAppContext,
-        VisualTestContext, Window, div, prelude::*,
-    };
+    use gpui::{Context, IntoElement, Render, TestAppContext, Window, div, prelude::*};
 
-    use super::{
-        CARD_GAP, CARD_RADIUS, CardGroup, HeroState, SUMMARY_SEGMENT_SELECTOR,
-        SUMMARY_TILE_ACTIVE_SELECTOR, SUMMARY_TILE_MUTED_SELECTOR, SettingsCard, SummaryCard,
-        foot_row, runs, section_header,
-    };
-    use crate::widgets::controls::{ButtonKind, PushButton};
-    use crate::widgets::draw;
-    use crate::widgets::icon::glyph;
+    use super::{SettingsCard, runs};
 
     /// Rows that move together make one run, clipped as one block; rows at rest between
     /// them split the runs.
@@ -1158,20 +1050,6 @@ mod tests {
         assert_eq!(runs(&[true, false, true]), vec![0..1, 1..2, 2..3]);
         assert_eq!(runs(&[false, false]), vec![0..2]);
         assert!(runs(&[]).is_empty());
-    }
-
-    /// A window holding one card that is a link, counting its clicks.
-    struct Host(Rc<Cell<u32>>);
-
-    impl Render for Host {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            let clicks = Rc::clone(&self.0);
-            div().p_4().child(
-                SettingsCard::new("link", "A link")
-                    .test_selector("link")
-                    .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
-            )
-        }
     }
 
     /// Two cards with the same control; the second also holds two folded reveals after it,
@@ -1208,138 +1086,6 @@ mod tests {
         }
     }
 
-    fn press(cx: &mut VisualTestContext, key: &'static str) {
-        let keystroke = Keystroke::parse(key).unwrap_or_else(|e| panic!("{key}: {e}"));
-        cx.simulate_event(KeyDownEvent {
-            keystroke: keystroke.clone(),
-            is_held: false,
-            prefer_character_input: false,
-        });
-        cx.simulate_event(KeyUpEvent { keystroke });
-        draw(cx);
-    }
-
-    /// A window holding a card group with an icon parent row, a no-icon card, a folding
-    /// dependent child row, a section header, and a summary card.
-    struct GroupHost {
-        shown: bool,
-        width: f32,
-        hyperlink_clicks: Rc<Cell<u32>>,
-    }
-
-    impl Render for GroupHost {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let clicks = Rc::clone(&self.hyperlink_clicks);
-            div()
-                .flex()
-                .flex_col()
-                .gap(gpui::px(CARD_GAP))
-                .w(gpui::px(self.width))
-                .p_4()
-                .child(
-                    SummaryCard::new("sum", "Screenshot shortcut")
-                        .tile(glyph::KEYBOARD)
-                        .test_selector("sum")
-                        .child(div().w(gpui::px(220.0)).h(gpui::px(32.0))),
-                )
-                .child(
-                    CardGroup::new()
-                        .row(
-                            SettingsCard::new("parent", "Parent")
-                                .icon(glyph::SETTINGS)
-                                .test_selector("parent"),
-                        )
-                        .row_if(
-                            SettingsCard::new("child", "Child")
-                                .dependent()
-                                .test_selector("child"),
-                            self.shown,
-                        ),
-                )
-                .child(section_header("Section", false, cx))
-                .child(SettingsCard::new("plain", "Plain").test_selector("plain"))
-                .child(
-                    SettingsCard::new("wrapped", "Shortcut row")
-                        .icon(glyph::KEYBOARD)
-                        .wrap_narrow()
-                        .test_selector("wrapped")
-                        .child(div().w(gpui::px(220.0)).h(gpui::px(32.0))),
-                )
-                .child(
-                    PushButton::new("hlink")
-                        .kind(ButtonKind::Hyperlink)
-                        .label("Reset all shortcuts")
-                        .test_selector("hlink")
-                        .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
-                )
-        }
-    }
-
-    struct DisabledCardHost {
-        disabled: bool,
-    }
-
-    impl Render for DisabledCardHost {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .p_4()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    SettingsCard::new("settled-card", "Always enabled")
-                        .description("Never calls .disabled(...)")
-                        .test_selector("settled-card"),
-                )
-                .child(
-                    SettingsCard::new("toggle-card", "Toggleable")
-                        .description("Calls .disabled(bool)")
-                        .disabled(self.disabled)
-                        .test_selector("toggle-card"),
-                )
-        }
-    }
-
-    struct SwapHost {
-        title: &'static str,
-        line: &'static str,
-    }
-
-    impl Render for SwapHost {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().w(gpui::px(600.0)).p_4().child(
-                SummaryCard::new("swap", self.title)
-                    .tile(glyph::SETTINGS)
-                    .test_selector("swap")
-                    .description(div().truncate().child(self.line))
-                    .line_text(self.line),
-            )
-        }
-    }
-
-    struct HeroHost {
-        state: Option<HeroState>,
-        reason: Option<&'static str>,
-    }
-
-    impl Render for HeroHost {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().w(gpui::px(600.0)).p_4().child(
-                SummaryCard::new("hero", "Pictures")
-                    .tile(glyph::FOLDER)
-                    .state(self.state)
-                    .status(self.reason)
-                    .test_selector("hero")
-                    .description(
-                        div()
-                            .truncate()
-                            .debug_selector(|| "hero-line".into())
-                            .child("C:/Pictures"),
-                    ),
-            )
-        }
-    }
-
     #[gpui::test]
     fn a11y_section_header_is_level_2_heading(cx: &mut TestAppContext) {
         use crate::widgets::a11y::inspect_node;
@@ -1370,7 +1116,6 @@ mod tests {
                 false,
                 false,
                 false,
-                false,
                 1.0,
                 None,
                 p.text,
@@ -1382,7 +1127,6 @@ mod tests {
                 None,
                 None,
                 true,
-                false,
                 false,
                 false,
                 1.0,
