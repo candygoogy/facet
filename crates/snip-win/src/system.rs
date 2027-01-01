@@ -583,7 +583,7 @@ pub fn screenshots_folder() -> Result<PathBuf, WinError> {
 }
 
 /// The Videos known folder, following redirection. The folder may not exist yet.
-pub fn videos_folder() -> Result<PathBuf, WinError> {
+pub(crate) fn videos_folder() -> Result<PathBuf, WinError> {
     known_folder(&FOLDERID_Videos, "SHGetKnownFolderPath(Videos)")
 }
 
@@ -1590,7 +1590,7 @@ pub struct ObservedHwnds {
 
 impl ObservedHwnds {
     /// Maximum distinct consecutive foreground transitions stored inline.
-    pub const CAP: usize = 16;
+    pub(crate) const CAP: usize = 16;
 
     /// Empty observation log.
     pub const fn new() -> Self {
@@ -1601,7 +1601,7 @@ impl ObservedHwnds {
     }
 
     /// Appends `hwnd` if it differs from the previous recorded entry.
-    pub fn push_dedup(&mut self, hwnd: isize) {
+    pub(crate) fn push_dedup(&mut self, hwnd: isize) {
         let len = self.len as usize;
         if len > 0 && self.entries[len - 1] == hwnd {
             return;
@@ -1614,7 +1614,7 @@ impl ObservedHwnds {
 
     /// Appends a decisive foreign HWND even if the inline buffer reached capacity, replacing
     /// the final slot so a foreign observation is never dropped.
-    pub fn push_foreign(&mut self, hwnd: isize) {
+    pub(crate) fn push_foreign(&mut self, hwnd: isize) {
         if self.len as usize == Self::CAP {
             self.entries[Self::CAP - 1] = hwnd;
         } else {

@@ -41,7 +41,7 @@ pub const APP_ID: &str = "Facet.Capture";
 /// The CLSID of snip's notification activator, as the installer writes it on the shortcut
 /// (`installer/snip.iss`, `#define ToastActivatorCLSID`, without braces). Never change it:
 /// shortcuts already installed carry it.
-pub const ACTIVATOR_CLSID: GUID = GUID::from_u128(0x03240d39_c68c_440e_973a_e2e941704e6b);
+pub(crate) const ACTIVATOR_CLSID: GUID = GUID::from_u128(0x03240d39_c68c_440e_973a_e2e941704e6b);
 /// [`ACTIVATOR_CLSID`] as the registry writes it.
 pub const ACTIVATOR_CLSID_TEXT: &str = "{03240D39-C68C-440E-973A-E2E941704E6B}";
 
@@ -199,7 +199,7 @@ fn escape(s: &str) -> String {
 
 /// A `file:///` address of the absolute path `path`: forward slashes, and every byte other
 /// than letters, digits, `-._~/:` percent-encoded (UTF-8). A `\\?\` prefix is dropped.
-pub fn file_uri(path: &Path) -> String {
+pub(crate) fn file_uri(path: &Path) -> String {
     let text = path.to_string_lossy();
     let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
     let mut out = String::from("file:///");

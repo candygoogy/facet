@@ -37,7 +37,7 @@ pub(crate) use window::is_chrome_window;
 
 /// How many times in all the pins' hint ([`snip_render::PIN_HINT`]) shows; never again once a
 /// pin has been zoomed (`[screenshots] pin_hint_shown` counts them).
-pub const PIN_HINT_TIMES: u8 = 3;
+pub(crate) const PIN_HINT_TIMES: u8 = 3;
 
 /// Names one pin for as long as Core runs; never reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -391,7 +391,7 @@ impl PinManager {
     }
 
     /// Whether [`PinManager::prepare_spare`] should make a window once pins are enabled.
-    pub fn wants_spare(&self) -> bool {
+    pub(crate) fn wants_spare(&self) -> bool {
         self.refill && self.spare.is_none()
     }
 
@@ -434,7 +434,7 @@ impl PinManager {
     /// as an editor's picture's), with the picture's top-left pixel at `at` on the virtual
     /// desktop instead of the region's place. With `grow_from` (where the picture shows
     /// now, on the desktop) it grows from there into place as it shows.
-    pub fn pin_at(
+    pub(crate) fn pin_at(
         &mut self,
         renderer: &Renderer,
         parts: &[(&Image, Point)],
@@ -709,7 +709,7 @@ impl PinManager {
     /// on its monitor; it holds a moment and fades.
     /// A zoom shows its own label in its own commit, laid out with it: the same text for the
     /// same news is not shown again here.
-    pub fn show_label(&self, renderer: &Rc<Renderer>, id: PinId, text: &str) {
+    pub(crate) fn show_label(&self, renderer: &Rc<Renderer>, id: PinId, text: &str) {
         self.keep_painter(renderer);
         let Some(p) = self.find(id) else { return };
         let s = &p.window.state;
@@ -761,7 +761,7 @@ impl PinManager {
 
     /// Shows the tooltip [`PIN_THROUGH_TIP`] on click-through pin `id`'s badge, beside the
     /// pointer at `at` (in the pin's window, [`PinEvent::ThroughTip`]).
-    pub fn show_through_tip(&self, renderer: &Rc<Renderer>, id: PinId, at: Point) {
+    pub(crate) fn show_through_tip(&self, renderer: &Rc<Renderer>, id: PinId, at: Point) {
         self.keep_painter(renderer);
         if let Some(p) = self.find(id)
             && p.window.state.through.get()
@@ -1028,7 +1028,7 @@ impl PinManager {
     }
 
     /// Zooms the pin `notches` steps around its centre (Ctrl+plus, Ctrl+minus).
-    pub fn zoom_by(&self, id: PinId, notches: i32) {
+    pub(crate) fn zoom_by(&self, id: PinId, notches: i32) {
         if let Some(p) = self.find(id).filter(|p| !p.window.state.closing.get()) {
             let centre = window::zoom_centre(p.window.hwnd, &p.window.state);
             window::zoom_by(p.window.hwnd, &p.window.state, notches, centre);
@@ -1248,18 +1248,18 @@ impl PinManager {
     }
 
     /// No PNG will arrive. Return the waiting action once so it can report failure.
-    pub fn fail_png(&mut self, id: PinId) -> Option<PinRequest> {
+    pub(crate) fn fail_png(&mut self, id: PinId) -> Option<PinRequest> {
         self.find_mut(id)?.png.finish(None)
     }
 
     /// Whether this live pin needs a failure message instead of waiting for a PNG.
-    pub fn png_unavailable(&self, id: PinId) -> bool {
+    pub(crate) fn png_unavailable(&self, id: PinId) -> bool {
         self.find(id)
             .is_some_and(|p| p.png.failed && !p.window.state.closing.get())
     }
 
     /// Keeps `thumb`, the pin's picture scaled down on a worker thread, as its drag image.
-    pub fn set_thumb(&mut self, id: PinId, thumb: Bitmap) {
+    pub(crate) fn set_thumb(&mut self, id: PinId, thumb: Bitmap) {
         if let Some(p) = self.find_mut(id) {
             p.thumb = Some(Arc::new(thumb));
         }

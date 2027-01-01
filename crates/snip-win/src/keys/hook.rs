@@ -257,7 +257,7 @@ impl KeyboardHook {
 
     /// Removes the hook (if Windows has not already) and installs it again, with the key
     /// state reset. Waits up to 2 s for the hook thread.
-    pub fn reinstall(&mut self) -> Result<(), WinError> {
+    pub(crate) fn reinstall(&mut self) -> Result<(), WinError> {
         // Drop a reply that came after an earlier call gave up waiting.
         while self.replies.try_recv().is_ok() {}
         // SAFETY: posting a message to a thread id is safe whatever the thread's state.

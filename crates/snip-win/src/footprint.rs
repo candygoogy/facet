@@ -74,7 +74,7 @@ impl Footprint {
 
 /// Everything snip can touch in the registry. Each module that writes or reads registry
 /// values contributes here.
-pub fn registry_footprint() -> Footprint {
+pub(crate) fn registry_footprint() -> Footprint {
     let mut fp = Footprint::default();
     for s in [PRINT_SCREEN, STARTUP] {
         fp.key(s.key);

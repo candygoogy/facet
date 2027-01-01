@@ -200,7 +200,7 @@ pub fn clip_names_may_match(old: &Path, new: &Path) -> bool {
 /// The folder, inside Facet's data folder, of the recordings made while `[recording]
 /// auto_save` is off: they are copied to the clipboard instead of saved, and removed once
 /// they are a day old.
-pub const TEMPORARY_RECORDINGS: &str = "Recordings (temporary)";
+pub(crate) const TEMPORARY_RECORDINGS: &str = "Recordings (temporary)";
 
 /// The temporary recordings folder of the data folder `data_dir`.
 pub fn temporary_recordings_folder(data_dir: &Path) -> PathBuf {

@@ -46,9 +46,9 @@ use crate::timeline::{
 };
 
 /// Under this much free space on the clip's disk the recording stops by itself (`DiskFull`).
-pub const MIN_FREE_BYTES: u64 = 500 * 1024 * 1024;
+pub(crate) const MIN_FREE_BYTES: u64 = 500 * 1024 * 1024;
 /// The thumbnail is the first frame fitted inside this size (never enlarged).
-pub const THUMBNAIL_MAX: Size = Size { w: 728, h: 364 };
+pub(crate) const THUMBNAIL_MAX: Size = Size { w: 728, h: 364 };
 /// How often free space is checked; the first check is this long after the start.
 const FREE_CHECK_EVERY: Duration = Duration::from_secs(1);
 /// How often the sound thread reads. It reads [`READ_BEHIND`] late, so a longer step loses

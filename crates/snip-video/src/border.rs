@@ -31,7 +31,7 @@ pub struct BorderPlace {
 /// The border's place for `zone` on the monitor `monitor` at `scale_percent`: just outside
 /// the zone ([`border_rect`]), each side pulled inside the monitor where it would leave it,
 /// so it stays visible; the window reaches [`BORDER_REACH_PX`] past it for the hairline.
-pub fn border_place(zone: Rect, monitor: Rect, scale_percent: u32) -> BorderPlace {
+pub(crate) fn border_place(zone: Rect, monitor: Rect, scale_percent: u32) -> BorderPlace {
     let r = border_rect(zone, scale_percent);
     let reach = BORDER_REACH_PX;
     let ring = Rect {
@@ -95,7 +95,7 @@ impl Border {
     }
 
     /// Whether it still works with `renderer`.
-    pub fn usable_with(&self, renderer: &Renderer) -> bool {
+    pub(crate) fn usable_with(&self, renderer: &Renderer) -> bool {
         self.layer.usable_with(renderer)
     }
 
@@ -111,7 +111,7 @@ impl Border {
 
     /// Counting down: at half opacity from the start, with no blend, until
     /// [`Border::set_paused`] (false) at 0 blends it to full.
-    pub fn set_counting(&mut self) {
+    pub(crate) fn set_counting(&mut self) {
         self.paused = true;
         self.blend = false;
     }
@@ -125,7 +125,7 @@ impl Border {
     }
 
     /// Out (`true`) from `now` while the recorded window is minimised, else back: it fades.
-    pub fn set_away(&mut self, away: bool, now: Instant) {
+    pub(crate) fn set_away(&mut self, away: bool, now: Instant) {
         if away == self.here.shown() {
             self.here.set(!away, now);
             self.stale = true;

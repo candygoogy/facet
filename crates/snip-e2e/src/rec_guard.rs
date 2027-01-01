@@ -74,7 +74,7 @@ impl Halt {
 }
 
 /// What the run says when it ends on a kept pattern.
-pub const HALTED: &str = "a test pattern was left on the screen because the test's \
+pub(crate) const HALTED: &str = "a test pattern was left on the screen because the test's \
                           facet-video.exe could not be confirmed ended, so the run stopped \
                           here. First end the test copy of Facet (the facet-video.exe and \
                           facet.exe the harness started) in Task Manager, then end pattern.exe";

@@ -18,19 +18,21 @@ use crate::painter::{Painter, TextStyle};
 
 /// The check: Segoe Fluent Icons' Accept, the check mark drawn as large as Copy's glyph
 /// (CheckMark, E73E, is a check box's, a third smaller).
-pub const COPIED_GLYPH: char = '\u{E8FB}';
+pub(crate) const COPIED_GLYPH: char = '\u{E8FB}';
 /// The copy button's tooltip while it shows the check.
 pub const COPIED_TIP: &str = "Copied";
 /// How long the check shows after a copy: a done toast's hold.
-pub const COPIED_SHOWS: Duration = ToastKind::Done.hold();
+pub(crate) const COPIED_SHOWS: Duration = ToastKind::Done.hold();
 /// How long the glyph leaving takes to fade out (WinUI's ControlFasterAnimationDuration).
-pub const COPIED_OUT: Duration = Duration::from_millis(snip_geometry::design::motion::FASTER_MS);
+pub(crate) const COPIED_OUT: Duration =
+    Duration::from_millis(snip_geometry::design::motion::FASTER_MS);
 /// How long the glyph coming takes to fade in once the other has gone (the toast's
 /// fade-in): the swap is over in WinUI's ControlNormalAnimationDuration, 250 ms.
-pub const COPIED_IN: Duration = Duration::from_millis(snip_geometry::design::motion::FAST_MS);
+pub(crate) const COPIED_IN: Duration =
+    Duration::from_millis(snip_geometry::design::motion::FAST_MS);
 
 /// Whether `id` is a copy button that confirms a copy in place.
-pub fn confirms_copy(id: ControlId) -> bool {
+pub(crate) fn confirms_copy(id: ControlId) -> bool {
     matches!(
         id,
         ControlId::HexValue | ControlId::RgbValue | ControlId::QrCopy(_)

@@ -18,12 +18,12 @@ const MIN_HEIGHT: u32 = 48;
 /// encoder Facet can pick is known to take: NVIDIA NVENC on Turing+ requires at least
 /// 145 px wide (146 even); AMD `AMDh264Encoder` requires 96 px; Intel Quick Sync requires
 /// 32 px.
-pub const HARDWARE_MIN_WIDTH: u32 = 146;
+pub(crate) const HARDWARE_MIN_WIDTH: u32 = 146;
 
 /// The smallest height, in pixels after rounding down to even, that every hardware H.264
 /// encoder Facet can pick is known to take: NVIDIA NVENC on Turing+ requires at least
 /// 49 px tall (50 even); AMD `AMDh264Encoder` and Intel Quick Sync require 32 px.
-pub const HARDWARE_MIN_HEIGHT: u32 = 50;
+pub(crate) const HARDWARE_MIN_HEIGHT: u32 = 50;
 
 /// `s` with each side rounded down to an even number (video needs even sides).
 pub fn even_size(s: Size) -> Size {

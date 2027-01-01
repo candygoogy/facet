@@ -100,10 +100,10 @@ pub enum Switch {
 /// How long to allow for Windows to open a link for a key the hook already took.
 /// The caller checks the shortcut first. Two different keys can be pressed much
 /// closer together than this.
-pub const LINK_ECHO: Duration = Duration::from_millis(500);
+pub(crate) const LINK_ECHO: Duration = Duration::from_millis(500);
 
 /// Whether a link arriving `now` is the echo of the key the hook took at `last_hook`.
-pub fn link_is_echo(last_hook: Option<Instant>, now: Instant) -> bool {
+pub(crate) fn link_is_echo(last_hook: Option<Instant>, now: Instant) -> bool {
     last_hook.is_some_and(|t| now.saturating_duration_since(t) < LINK_ECHO)
 }
 
@@ -225,7 +225,7 @@ fn mode_from_text(text: &str) -> Option<Mode> {
 }
 
 /// The selection mode a settings mode names.
-pub fn mode_from_name(m: ModeName) -> Mode {
+pub(crate) fn mode_from_name(m: ModeName) -> Mode {
     match m {
         ModeName::Rectangle => Mode::Rectangle,
         ModeName::Window => Mode::Window,

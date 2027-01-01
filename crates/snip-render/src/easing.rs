@@ -35,7 +35,7 @@ pub fn glide(t: f32) -> f32 {
 }
 
 /// The inverse of [`glide`]: the time at which it reaches `v`.
-pub fn glide_inverse(v: f32) -> f32 {
+pub(crate) fn glide_inverse(v: f32) -> f32 {
     let [x1, y1, x2, y2] = snip_geometry::design::motion::GLIDE;
     cubic_bezier(y1, x1, y2, x2, v)
 }
@@ -48,7 +48,7 @@ pub fn snipping_dim(t: f32) -> f32 {
 
 /// Snipping Tool's mode menu revealed from its top, `cubic-bezier(0, 0.48, 0, 0.86)`: the
 /// share of the menu shown, fitted in the same run (90 % at 55 % of the time).
-pub fn snipping_reveal(t: f32) -> f32 {
+pub(crate) fn snipping_reveal(t: f32) -> f32 {
     let [x1, y1, x2, y2] = snip_geometry::design::motion::LIST_REVEAL;
     cubic_bezier(x1, y1, x2, y2, t)
 }
@@ -146,7 +146,7 @@ pub fn snipping_dim_curve(seconds: f64) -> CubicCurve {
 
 /// The opening curve (`cubic-bezier(0.2, 0, 0.1, 1)`) played over `seconds`, as cubic pieces in time
 /// for the compositor to animate.
-pub fn open_curve(seconds: f64) -> CubicCurve {
+pub(crate) fn open_curve(seconds: f64) -> CubicCurve {
     let [x1, y1, x2, y2] = snip_geometry::design::motion::OPEN;
     bezier_curve(
         [f64::from(x1), f64::from(y1), f64::from(x2), f64::from(y2)],
@@ -166,7 +166,7 @@ pub(crate) fn glide_curve(seconds: f64) -> CubicCurve {
 
 /// [`accelerate`] (`cubic-bezier(0.7, 0, 1, 0.5)`, things leaving) played over `seconds`,
 /// as cubic pieces in time for the compositor to animate.
-pub fn accelerate_curve(seconds: f64) -> CubicCurve {
+pub(crate) fn accelerate_curve(seconds: f64) -> CubicCurve {
     let [x1, y1, x2, y2] = snip_geometry::design::motion::ACCELERATE;
     bezier_curve(
         [f64::from(x1), f64::from(y1), f64::from(x2), f64::from(y2)],

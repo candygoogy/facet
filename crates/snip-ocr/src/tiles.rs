@@ -28,7 +28,7 @@ const MOST_TILES: usize = 64;
 /// (after enlarging), neighbours overlapping by `overlap` pixels of the picture.
 /// [`OcrError::TooSmall`] for a side under 4 pixels, [`OcrError::TooLarge`] for more than
 /// 64 tiles.
-pub fn plan_tiles(
+pub(crate) fn plan_tiles(
     size: Size,
     min_side: u32,
     max_side: u32,
@@ -163,7 +163,7 @@ const EDGE: f32 = 2.0;
 /// A line that continues in the tile beside it (their heights overlapping by more than
 /// half of the smaller one) becomes one line, its words left to right. Lines left without
 /// words are dropped.
-pub fn merge_tiles(mut parts: Vec<(Tile, Recognised)>) -> Recognised {
+pub(crate) fn merge_tiles(mut parts: Vec<(Tile, Recognised)>) -> Recognised {
     if parts.len() == 1
         && let Some((tile, found)) = parts.pop()
     {

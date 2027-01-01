@@ -16,41 +16,41 @@ pub mod glyph {
     /// A keyboard.
     pub const KEYBOARD: &str = "\u{E765}";
     /// A camera: the screenshot shortcut.
-    pub const CAMERA: &str = "\u{E722}";
+    pub(crate) const CAMERA: &str = "\u{E722}";
     /// "Aa": text and the Text extractor.
     pub const FONT: &str = "\u{E8D2}";
     /// A plus.
-    pub const ADD: &str = "\u{E710}";
+    pub(crate) const ADD: &str = "\u{E710}";
     /// A monitor: the Print screen key.
     pub const MONITOR: &str = "\u{E7F4}";
     /// A picture in a speech bubble: the preview after a capture.
-    pub const PREVIEW: &str = "\u{E91C}";
+    pub(crate) const PREVIEW: &str = "\u{E91C}";
     /// A speaker.
     pub const VOLUME: &str = "\u{E767}";
     /// The power button: start at sign-in.
-    pub const POWER: &str = "\u{E7E8}";
+    pub(crate) const POWER: &str = "\u{E7E8}";
     /// A document.
     pub const DOCUMENT: &str = "\u{E8A5}";
     /// A document with bars: the logs.
-    pub const REPORT: &str = "\u{E9F9}";
+    pub(crate) const REPORT: &str = "\u{E9F9}";
     /// Two sheets: copy.
     pub const COPY: &str = "\u{E8C8}";
     /// A box with an arrow out: opens elsewhere.
-    pub const OPEN_OUT: &str = "\u{E8A7}";
+    pub(crate) const OPEN_OUT: &str = "\u{E8A7}";
     /// A globe: going online.
-    pub const GLOBE: &str = "\u{E774}";
+    pub(crate) const GLOBE: &str = "\u{E774}";
     /// Two arrows going round: updates.
-    pub const SYNC: &str = "\u{E895}";
+    pub(crate) const SYNC: &str = "\u{E895}";
     /// Three dots.
-    pub const MORE: &str = "\u{E712}";
+    pub(crate) const MORE: &str = "\u{E712}";
     /// An arrow pointing left: back to the view before.
-    pub const BACK: &str = "\u{E72B}";
+    pub(crate) const BACK: &str = "\u{E72B}";
     /// An arrow turning back: reset.
-    pub const UNDO: &str = "\u{E7A7}";
+    pub(crate) const UNDO: &str = "\u{E7A7}";
     /// A cross.
     pub const CANCEL: &str = "\u{E711}";
     /// A chevron down.
-    pub const CHEVRON_DOWN: &str = "\u{E70D}";
+    pub(crate) const CHEVRON_DOWN: &str = "\u{E70D}";
     /// Pause.
     pub const PAUSE: &str = "\u{E769}";
     /// Play / resume.
@@ -60,47 +60,47 @@ pub mod glyph {
     /// A check mark.
     pub const CHECK: &str = "\u{E73E}";
     /// A taskbar: the tray icon.
-    pub const TASKBAR: &str = "\u{E75B}";
+    pub(crate) const TASKBAR: &str = "\u{E75B}";
     /// A folder.
     pub const FOLDER: &str = "\u{E8B7}";
     /// An open folder.
-    pub const FOLDER_OPEN: &str = "\u{E838}";
+    pub(crate) const FOLDER_OPEN: &str = "\u{E838}";
     /// A pencil: quick mark-up.
     pub const EDIT: &str = "\u{E70F}";
     /// A dashed square of squares: the snipping area.
-    pub const SELECT_AREA: &str = "\u{E8B3}";
+    pub(crate) const SELECT_AREA: &str = "\u{E8B3}";
     /// Two sliders: the tool a capture starts with.
-    pub const SLIDERS: &str = "\u{E9E9}";
+    pub(crate) const SLIDERS: &str = "\u{E9E9}";
     /// A floppy disk: saving.
-    pub const SAVE: &str = "\u{E74E}";
+    pub(crate) const SAVE: &str = "\u{E74E}";
     /// A bell: a message after a capture.
-    pub const BELL: &str = "\u{EA8F}";
+    pub(crate) const BELL: &str = "\u{EA8F}";
     /// An eyedropper: the colour picker.
-    pub const EYEDROPPER: &str = "\u{EF3C}";
+    pub(crate) const EYEDROPPER: &str = "\u{EF3C}";
     /// A magnifying glass: the magnifier while selecting.
-    pub const ZOOM: &str = "\u{E71E}";
+    pub(crate) const ZOOM: &str = "\u{E71E}";
     /// A triangle with "!": something needs a look.
-    pub const WARNING: &str = "\u{E7BA}";
+    pub(crate) const WARNING: &str = "\u{E7BA}";
     /// A video camera (`Video`).
     pub const VIDEO: &str = "\u{E714}";
     /// A microphone (`Microphone`).
-    pub const MICROPHONE: &str = "\u{E720}";
+    pub(crate) const MICROPHONE: &str = "\u{E720}";
     /// A speedometer (`SpeedHigh`): the frame rate.
-    pub const SPEED: &str = "\u{EC4A}";
+    pub(crate) const SPEED: &str = "\u{EC4A}";
     /// A mouse (`Mouse`).
-    pub const MOUSE: &str = "\u{E962}";
+    pub(crate) const MOUSE: &str = "\u{E962}";
     /// Shield (the administrator question).
-    pub const SHIELD: &str = "\u{EA18}";
+    pub(crate) const SHIELD: &str = "\u{EA18}";
     /// A stopwatch (`Stopwatch`): the countdown.
-    pub const STOPWATCH: &str = "\u{E916}";
+    pub(crate) const STOPWATCH: &str = "\u{E916}";
     /// Window caption: minimize (`ChromeMinimize`).
-    pub const CHROME_MINIMIZE: &str = "\u{E921}";
+    pub(crate) const CHROME_MINIMIZE: &str = "\u{E921}";
     /// Window caption: maximize (`ChromeMaximize`).
-    pub const CHROME_MAXIMIZE: &str = "\u{E922}";
+    pub(crate) const CHROME_MAXIMIZE: &str = "\u{E922}";
     /// Window caption: restore (`ChromeRestore`).
-    pub const CHROME_RESTORE: &str = "\u{E923}";
+    pub(crate) const CHROME_RESTORE: &str = "\u{E923}";
     /// Window caption: close (`ChromeClose`).
-    pub const CHROME_CLOSE: &str = "\u{E8BB}";
+    pub(crate) const CHROME_CLOSE: &str = "\u{E8BB}";
     /// A game controller (`Game`): full-screen game mode.
     pub const GAME: &str = "\u{E7FC}";
     /// A pin (`Pin`): Pin to screen, as Quick markup's Pin button.

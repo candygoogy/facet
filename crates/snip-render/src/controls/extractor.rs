@@ -21,7 +21,7 @@ pub const GLOW_FADE: Duration = Duration::from_millis(table::GLOW_FADE_MS);
 pub const SCAN_GLOW_DELAY: Duration = Duration::from_millis(table::FAST_MS);
 /// The glow's width at its widest, in DIPs (10 px at 150 %): how far it reaches past the
 /// rectangle's edge.
-pub const GLOW_WIDEST_DIP: f32 = 10.0 / 1.5;
+pub(crate) const GLOW_WIDEST_DIP: f32 = 10.0 / 1.5;
 /// Its width at the release (8 px at 150 %), and once it has settled (9 px), in DIPs.
 const GLOW_START_DIP: f32 = 8.0 / 1.5;
 const GLOW_SETTLED_DIP: f32 = 9.0 / 1.5;

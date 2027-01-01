@@ -225,7 +225,8 @@ impl PinLayer {
     }
 
     /// The picture's size in pixels; zero before [`Renderer::pin_picture`].
-    pub fn picture_size(&self) -> Size {
+    #[expect(dead_code, reason = "unused, pending separate removal")]
+    pub(crate) fn picture_size(&self) -> Size {
         self.size.get()
     }
 

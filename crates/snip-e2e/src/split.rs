@@ -189,11 +189,11 @@ impl Tally {
 
 /// A change of the means smaller than this (a share of the pattern) is no change: a whole
 /// level over the strip is about 0.005 of it.
-pub const ENTRANCE_TOL: f64 = 0.003;
+pub(crate) const ENTRANCE_TOL: f64 = 0.003;
 /// A step back of the bar's region smaller than this is no flash: the bar's icons and the
 /// edge of its shadow move through the region as it slides in and lands past its place
 /// (by design, a few thousandths up to about 0.02).
-pub const BAR_STEP_TOL: f64 = 0.02;
+pub(crate) const BAR_STEP_TOL: f64 = 0.02;
 
 /// What one entrance showed ([`entrance`]): indices into its frames.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

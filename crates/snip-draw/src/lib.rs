@@ -18,7 +18,7 @@ mod rotate;
 pub mod spotlight;
 mod tools;
 
-pub use arrow::{arrow_head, constrain};
+pub use arrow::arrow_head;
 pub use document::{Document, PictureChange};
 pub use hit::{bounds, covered_reach, hit_test};
 pub use ink::{Ink, solid_line};
@@ -29,10 +29,8 @@ pub use object::{
     ink_hash, pixel_block,
 };
 pub use palette::{HIGHLIGHTER_ALPHA, NamedColor, PALETTE, TRANSPARENT, default_style};
-pub use rotate::{
-    ROTATION_HANDLE_DIP, ROTATION_HANDLE_REACH_DIP, ROTATION_SNAP, rotate_about, rotation_handle,
-};
+pub(crate) use rotate::ROTATION_HANDLE_DIP;
+pub use rotate::{ROTATION_SNAP, rotate_about, rotation_handle};
 pub use tools::{
-    BlurStyle, BlurToolLook, CHANGED_PARTS, Effect, HIT_TOLERANCE, Input, KeyEdit,
-    MIN_POINT_DISTANCE, MIN_SHAPE_DRAG, Mods, Style, Tool, ToolState,
+    BlurStyle, BlurToolLook, CHANGED_PARTS, Effect, Input, KeyEdit, Mods, Style, Tool, ToolState,
 };

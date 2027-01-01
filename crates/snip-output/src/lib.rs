@@ -16,12 +16,9 @@ pub use clipboard::{
     start_clipboard_thread,
 };
 pub use drag::{drag_out, drag_thumbnail};
-pub use encode::{encode_jpg, encode_png};
+pub use encode::encode_png;
 pub use names::{Kind, LocalTime, file_name, unique_path};
-pub use open::{
-    MAX_OPEN_SIDE, OpenError, PictureKind, open_picture, open_picture_bytes, openable_size,
-    supported_extension,
-};
+pub use open::{OpenError, PictureKind, open_picture, open_picture_bytes, supported_extension};
 pub use save::{
     LEFTOVER_AGE, SaveOutcome, SaveStage, UniqueFile, encode_for_file, format_of,
     save_as_dialog_in, save_encoded, save_gif_dialog, save_trim_dialog, save_video_dialog,

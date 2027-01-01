@@ -124,7 +124,7 @@ impl Overlay {
     /// thread gives the foreground back to the program the overlay opened over
     /// ([`super::hand_back`]), while the fade plays. Nothing when no such fade runs or it
     /// was done already.
-    pub fn hand_back_now(&mut self) {
+    pub(crate) fn hand_back_now(&mut self) {
         self.state.borrow_mut().hand_back_now();
     }
 

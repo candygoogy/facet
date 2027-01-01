@@ -55,11 +55,11 @@ pub struct GifPanelState {
 }
 
 /// What the size info shows when the size could not be estimated.
-pub const SIZE_UNKNOWN: &str = "Size unknown";
+pub(crate) const SIZE_UNKNOWN: &str = "Size unknown";
 
 /// A file size as the panel's size info shows it: "{0} KB" while the rounded KB stay
 /// under 1024, else "{0} MB" with one decimal (1 KB is 1024 bytes).
-pub fn format_size(bytes: u64) -> String {
+pub(crate) fn format_size(bytes: u64) -> String {
     let kb = (bytes as f64 / 1024.0).round() as u64;
     if kb < 1024 {
         format!("{kb} KB")

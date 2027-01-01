@@ -106,55 +106,55 @@ pub const NEW: &str = "New";
 /// The Settings card that pauses snip's shortcuts (snip's own; Snipping Tool has none).
 pub const PAUSE: &str = "Pause shortcuts";
 /// New's options: a new screenshot, as New.
-pub const NEW_SCREENSHOT: &str = "New screenshot";
+pub(crate) const NEW_SCREENSHOT: &str = "New screenshot";
 /// New's options: a new recording; offered while `recording.enabled` is on.
-pub const NEW_RECORDING: &str = "New recording";
+pub(crate) const NEW_RECORDING: &str = "New recording";
 /// New's options: the Text extractor; offered while text recognition is on.
-pub const TEXT_EXTRACTOR: &str = "Text extractor";
+pub(crate) const TEXT_EXTRACTOR: &str = "Text extractor";
 /// New's options: pins the clipboard's picture; offered while Pin to screen is on, and
 /// enabled while the clipboard holds a picture.
-pub const PIN_CLIPBOARD: &str = "Pin from clipboard";
+pub(crate) const PIN_CLIPBOARD: &str = "Pin from clipboard";
 /// "…": the switch that pauses snip's shortcuts or resumes them, as the tray's.
-pub const SHORTCUTS: &str = "Shortcuts";
+pub(crate) const SHORTCUTS: &str = "Shortcuts";
 /// The gear that opens the settings window (`SettingsButton`): its tooltip and name.
 pub const SETTINGS: &str = "Settings";
 /// Shown when Core neither answers nor can be started: the InfoBar's title (Home) and the
 /// summary card's (Settings > General).
-pub const NOT_RUNNING_TITLE: &str = "Facet isn\u{2019}t running";
+pub(crate) const NOT_RUNNING_TITLE: &str = "Facet isn\u{2019}t running";
 /// See [`NOT_RUNNING_TITLE`]: the InfoBar's message, what it means.
-pub const NOT_RUNNING: &str = "Its keys won\u{2019}t work until it starts.";
+pub(crate) const NOT_RUNNING: &str = "Its keys won\u{2019}t work until it starts.";
 /// See [`NOT_RUNNING_TITLE`]: the action, which starts Core again.
-pub const TRY_AGAIN: &str = "Try again";
+pub(crate) const TRY_AGAIN: &str = "Try again";
 /// See [`TRY_AGAIN`]: what the button says while Core starts.
-pub const STARTING: &str = "Starting\u{2026}";
+pub(crate) const STARTING: &str = "Starting\u{2026}";
 /// The paused InfoBar's title, message and action.
-pub const PAUSED_TITLE: &str = "Shortcuts are paused";
+pub(crate) const PAUSED_TITLE: &str = "Shortcuts are paused";
 /// See [`PAUSED_TITLE`].
-pub const PAUSED_MESSAGE: &str = "Facet\u{2019}s shortcuts are off until you resume them.";
+pub(crate) const PAUSED_MESSAGE: &str = "Facet\u{2019}s shortcuts are off until you resume them.";
 /// "…": ends Core, as the tray menu's Quit Facet (the tray icon is off by default).
-pub const QUIT: &str = "Quit Facet";
+pub(crate) const QUIT: &str = "Quit Facet";
 /// See [`PAUSED_TITLE`].
-pub const RESUME: &str = "Resume";
+pub(crate) const RESUME: &str = "Resume";
 /// The InfoBar while first run isn't done (Core takes no key until then): title, message
 /// and action, which opens the Welcome page. Settings shows the same bar.
-pub const SETUP_TITLE: &str = "Setup isn\u{2019}t finished";
+pub(crate) const SETUP_TITLE: &str = "Setup isn\u{2019}t finished";
 /// See [`SETUP_TITLE`].
-pub const SETUP_MESSAGE: &str = "Facet\u{2019}s keys do nothing until you finish setup.";
+pub(crate) const SETUP_MESSAGE: &str = "Facet\u{2019}s keys do nothing until you finish setup.";
 /// See [`SETUP_TITLE`].
-pub const FINISH_SETUP: &str = "Finish setup";
+pub(crate) const FINISH_SETUP: &str = "Finish setup";
 /// The question shown until answered, while nothing else needs saying: title, message and
 /// answers.
-pub const ONLINE_TITLE: &str = "Let Facet look for new versions?";
+pub(crate) const ONLINE_TITLE: &str = "Let Facet look for new versions?";
 /// See [`ONLINE_TITLE`].
-pub const ONLINE_MESSAGE: &str = "Once a day. Update checks never send your captures.";
+pub(crate) const ONLINE_MESSAGE: &str = "Once a day. Update checks never send your captures.";
 /// See [`ONLINE_TITLE`]: turns "Allow Facet to go online" on.
-pub const ALLOW: &str = "Allow";
+pub(crate) const ALLOW: &str = "Allow";
 /// See [`ONLINE_TITLE`]: leaves it off, for good.
-pub const NO_THANKS: &str = "No thanks";
+pub(crate) const NO_THANKS: &str = "No thanks";
 /// A new version's bar: puts this version away; Settings still offers it.
 pub const NOT_NOW: &str = "Not now";
 /// How long the "no picture on the clipboard" InfoBar stays before leaving by itself.
-pub const CLIPBOARD_BAR_HOLD: Duration = Duration::from_secs(5);
+pub(crate) const CLIPBOARD_BAR_HOLD: Duration = Duration::from_secs(5);
 /// Timeout (ms) for opening and decoding a large picture file in Core.
 const OPEN_TIMEOUT_MS: u32 = 30_000;
 /// Step interval for the drop frame's marching accent dashes (10-px period = 640 ms).
@@ -218,10 +218,10 @@ pub const STAGE_H: f32 = HOME_HEIGHT - TOP_CHROME;
 /// The stage's block: the scene, 20, the headline (28), 12, the keys (26: the global keys and
 /// Ctrl+N share one row, so the block still fits under an InfoBar), and the countdown line's
 /// 26 always reserved, so nothing jumps when it shows.
-pub const BLOCK_H: f32 = SCENE_H + 20.0 + 28.0 + 12.0 + 26.0 + 10.0 + 16.0;
+pub(crate) const BLOCK_H: f32 = SCENE_H + 20.0 + 28.0 + 12.0 + 26.0 + 10.0 + 16.0;
 /// Where the block starts while an InfoBar shows: 14 below a two-line WinUI InfoBar
 /// (68 high at top 12 -> bottom 80 -> block top 94).
-pub const BLOCK_TOP_UNDER_BAR: f32 = 12.0 + 68.0 + 14.0;
+pub(crate) const BLOCK_TOP_UNDER_BAR: f32 = 12.0 + 68.0 + 14.0;
 // The block fits under an InfoBar at the default height.
 const _: () = assert!(BLOCK_TOP_UNDER_BAR + BLOCK_H <= STAGE_H);
 
@@ -258,9 +258,9 @@ pub const OPEN_PROBLEM_SELECTOR: &str = "home-open-problem";
 /// The expanding accent drop frame while dragging a picture over Home.
 pub const DROP_FRAME_SELECTOR: &str = "home-drop-frame";
 /// The stage's headline (rest, drop, wrong kind, or slow "Opening …").
-pub const HEADLINE_SELECTOR: &str = "home-headline";
+pub(crate) const HEADLINE_SELECTOR: &str = "home-headline";
 /// The stage's subtitle / keys line under the headline.
-pub const STAGE_LINE_SELECTOR: &str = "home-stage-line";
+pub(crate) const STAGE_LINE_SELECTOR: &str = "home-stage-line";
 /// The Settings gear at the command bar's right end.
 pub const SETTINGS_SELECTOR: &str = "home-settings";
 /// See [`NEW_SELECTOR`]: the stage's scene.
@@ -1184,7 +1184,7 @@ impl Home {
 
     /// Opens `path` in Core's editor. Home stays open until Core confirms the editor opened,
     /// shows "Opening <name>…" only past 400 ms, and shows the matching InfoBar on failure.
-    pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_open() {
             return;
         }

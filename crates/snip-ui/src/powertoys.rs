@@ -42,7 +42,7 @@ impl PowerToysKey {
 
 /// The key of PowerToys' Color Picker while PowerToys has it on, read from its files; `None`
 /// when it is off, PowerToys is not there, or its files cannot be read.
-pub fn color_picker_key() -> Option<PowerToysKey> {
+pub(crate) fn color_picker_key() -> Option<PowerToysKey> {
     let folder = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
         .join("Microsoft")
         .join("PowerToys");
@@ -53,7 +53,7 @@ pub fn color_picker_key() -> Option<PowerToysKey> {
 
 /// [`color_picker_key`] from the two files' text: PowerToys' `settings.json` (`general`)
 /// and its Color Picker's (`picker`).
-pub fn color_picker_key_in(general: &str, picker: &str) -> Option<PowerToysKey> {
+pub(crate) fn color_picker_key_in(general: &str, picker: &str) -> Option<PowerToysKey> {
     let general: Value = serde_json::from_str(general).ok()?;
     if general.pointer("/enabled/ColorPicker")?.as_bool() != Some(true) {
         return None;

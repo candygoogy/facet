@@ -40,7 +40,8 @@ pub mod wallpaper;
 /// The most pixels an opened picture may have along either side (16 tiles of 4,096 px in
 /// `snip-render`'s tiled bitmap renderer, keeping tall panoramas openable while
 /// blocking degenerate 1 x 200,000,000 shapes that would allocate tens of thousands of tiles).
-pub const MAX_OPEN_SIDE: u32 = 65_536;
+#[expect(dead_code, reason = "unused, pending separate removal")]
+pub(crate) const MAX_OPEN_SIDE: u32 = 65_536;
 
 /// Maximum header bytes read when looking for a JPEG marker so a huge non-image blob after
 /// `FF D8` cannot stall header inspection. A segment's payload is skipped and does not count.
@@ -99,7 +100,7 @@ pub enum OpenError {
 }
 
 /// Whether `w` by `h` fits the [frame size limits](snip_geometry::frame::byte_len).
-pub fn openable_size(w: u32, h: u32) -> bool {
+pub(crate) fn openable_size(w: u32, h: u32) -> bool {
     snip_geometry::frame::byte_len(Size { w, h }).is_some()
 }
 

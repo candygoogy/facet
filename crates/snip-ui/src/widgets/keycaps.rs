@@ -134,7 +134,7 @@ fn key_cap_label(key: snip_settings::Key) -> SharedString {
 }
 
 /// The keys of a shortcut, one per cap, using static labels without intermediate formatting.
-pub fn keys_of_shortcut(shortcut: snip_settings::Shortcut) -> Vec<SharedString> {
+pub(crate) fn keys_of_shortcut(shortcut: snip_settings::Shortcut) -> Vec<SharedString> {
     let mut out = Vec::with_capacity(5);
     if shortcut.win {
         out.push(SharedString::new_static("Win"));
@@ -153,7 +153,7 @@ pub fn keys_of_shortcut(shortcut: snip_settings::Shortcut) -> Vec<SharedString> 
 }
 
 /// The keys of a shortcut's text (`Win+Shift+S`), one per cap.
-pub fn keys_of(text: &str) -> Vec<SharedString> {
+pub(crate) fn keys_of(text: &str) -> Vec<SharedString> {
     text.split('+')
         .filter(|k| !k.is_empty())
         .map(|k| match static_cap_str(k) {

@@ -54,7 +54,7 @@ pub enum DotOpacity {
 }
 
 /// The pulse of [`DotOpacity::Pulse`] `t` into it: `1 - (1 - low) * (1 - cos(2 pi t / period)) / 2`.
-pub fn pulse_opacity(t: Duration, period: Duration, low: f32) -> f32 {
+pub(crate) fn pulse_opacity(t: Duration, period: Duration, low: f32) -> f32 {
     let p = period.as_secs_f64();
     if p <= 0.0 {
         return 1.0;

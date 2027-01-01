@@ -533,7 +533,7 @@ impl Frozen {
 
     /// Like [`Frozen::take_clean`], but let a blocked reader use the original
     /// picture after the deadline on monitors touching `needed`.
-    pub fn take_clean_for(&mut self, needed: Option<Rect>) -> Vec<MonitorId> {
+    pub(crate) fn take_clean_for(&mut self, needed: Option<Rect>) -> Vec<MonitorId> {
         self.collect_clean(CleanRequest::Poll(needed), None, |_, _| true)
     }
 
@@ -1424,7 +1424,7 @@ impl DuplicationPointer {
     /// a separate pointer isn't visible", as when Windows draws the pointer in software.
     /// A pointer drawn on this monitor counts as in the picture unless the session said it is
     /// shown apart; with no pointer information at all, it cannot be ruled out.
-    pub fn in_picture(&self) -> bool {
+    pub(crate) fn in_picture(&self) -> bool {
         self.drawn_here && !(self.updated && self.separate)
     }
 

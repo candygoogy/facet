@@ -28,14 +28,14 @@ use gpui::{
 };
 
 /// The space between cards.
-pub const CARD_GAP: f32 = 4.0;
+pub(crate) const CARD_GAP: f32 = 4.0;
 /// The space between the controls at a card's end (and an [`InlineReveal`]'s default,
 /// which it gives back while folded).
 ///
 /// [`InlineReveal`]: crate::widgets::motion::InlineReveal
-pub const CONTROLS_GAP: f32 = 8.0;
+pub(crate) const CONTROLS_GAP: f32 = 8.0;
 /// A card's corners (WinUI 3 `ControlCornerRadius`).
-pub const CARD_RADIUS: f32 = 4.0;
+pub(crate) const CARD_RADIUS: f32 = 4.0;
 /// Left padding inside a normal `SettingsCard`'s 1 px left border (`1 + 15 = 16` outer inset).
 const CARD_PL: f32 = 15.0;
 /// Leading icon horizontal margin (`16 + 2 = 18` outer left) and glyph box width (`20×20`).
@@ -48,7 +48,7 @@ pub const SUMMARY_TILE_ACTIVE_SELECTOR: &str = "summary-tile-active";
 pub const SUMMARY_TILE_MUTED_SELECTOR: &str = "summary-tile-muted";
 /// Test lookup of the segment at the start of a summary card's status line (a state's
 /// glyph and its words), present while it shows.
-pub const SUMMARY_SEGMENT_SELECTOR: &str = "summary-segment";
+pub(crate) const SUMMARY_SEGMENT_SELECTOR: &str = "summary-segment";
 
 /// Where what a settings page opens with stands, one look on every page: `Active` keeps the
 /// accent tile; the others use the quiet tile, and the state is said once in words (in the
@@ -181,7 +181,7 @@ impl SettingsCard {
 
     /// A link after the description, past a middle dot
     /// ([`crate::widgets::controls::TextLink`]).
-    pub fn description_link(mut self, link: impl IntoElement) -> SettingsCard {
+    pub(crate) fn description_link(mut self, link: impl IntoElement) -> SettingsCard {
         self.description_link = Some(link.into_any_element());
         self
     }
@@ -195,20 +195,20 @@ impl SettingsCard {
 
     /// Lets the description wrap: for data (a list of languages) and what must be read whole
     /// (going online), not for other wording.
-    pub fn wrap_description(mut self) -> SettingsCard {
+    pub(crate) fn wrap_description(mut self) -> SettingsCard {
         self.wrap = true;
         self
     }
 
     /// Lets descriptions wrap and moves controls below the header when the card is narrow
     /// (matching WinUI Toolkit `SettingsCardWrapThreshold`).
-    pub fn wrap_narrow(mut self) -> SettingsCard {
+    pub(crate) fn wrap_narrow(mut self) -> SettingsCard {
         self.wrap_narrow = true;
         self
     }
 
     /// Uses tabular numerals (`tnum`) for digits inside this card's text and controls.
-    pub fn tnum(mut self) -> SettingsCard {
+    pub(crate) fn tnum(mut self) -> SettingsCard {
         self.tnum = true;
         self
     }
@@ -220,13 +220,13 @@ impl SettingsCard {
     }
 
     /// Shows `element` in place of the title's text (which screen readers still read).
-    pub fn title_element(mut self, element: impl IntoElement) -> SettingsCard {
+    pub(crate) fn title_element(mut self, element: impl IntoElement) -> SettingsCard {
         self.title_element = Some(element.into_any_element());
         self
     }
 
     /// A dependent setting: indented under the card it hangs from, a step towards the layer.
-    pub fn dependent(mut self) -> SettingsCard {
+    pub(crate) fn dependent(mut self) -> SettingsCard {
         self.child = true;
         self
     }
@@ -245,7 +245,7 @@ impl SettingsCard {
     }
 
     /// Found by tests under `selector`.
-    pub fn test_selector(mut self, selector: impl Into<SharedString>) -> SettingsCard {
+    pub(crate) fn test_selector(mut self, selector: impl Into<SharedString>) -> SettingsCard {
         self.selector = Some(DebugSelector::Text(selector.into()));
         self
     }
@@ -569,7 +569,7 @@ impl CardGroup {
 
     /// Adds a row that is there only while `shown` (a setting that means nothing while the
     /// switch it hangs from is off); it unfolds and folds rather than appearing at once.
-    pub fn row_if(mut self, card: SettingsCard, shown: bool) -> CardGroup {
+    pub(crate) fn row_if(mut self, card: SettingsCard, shown: bool) -> CardGroup {
         self.rows.push((card, Some(shown)));
         self
     }
@@ -716,7 +716,7 @@ fn foot_row(folds: &[(f32, f32)]) -> Option<(usize, f32)> {
 /// A section's header above its cards (BodyStrong); `first` right under the page title. It
 /// stands in a column whose items are [`CARD_GAP`] apart: 30 above it in all, 6 below, and
 /// 1 from the left edge (WinUI 3 Gallery `1,30,0,6`).
-pub fn section_header(text: impl Into<SharedString>, first: bool, cx: &App) -> AnyElement {
+pub(crate) fn section_header(text: impl Into<SharedString>, first: bool, cx: &App) -> AnyElement {
     section_header_el(text.into(), first, cx).into_any_element()
 }
 
@@ -796,7 +796,11 @@ impl SummaryCard {
 
     /// Found by tests under `selector`, its title under `selector` + `-title` (and the title
     /// it replaced, while that fades out, under `selector` + `-title-before`).
-    pub fn test_selector(mut self, selector: impl Into<SharedString>) -> SummaryCard {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used only by this crate's tests")
+    )]
+    pub(crate) fn test_selector(mut self, selector: impl Into<SharedString>) -> SummaryCard {
         self.selector = Some(DebugSelector::Text(selector.into()));
         self
     }

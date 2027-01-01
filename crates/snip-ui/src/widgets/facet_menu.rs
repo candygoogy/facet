@@ -123,13 +123,13 @@ impl MenuItem {
     }
 
     /// Leading 16 px monochrome SVG.
-    pub fn svg(mut self, data: &'static [u8]) -> MenuItem {
+    pub(crate) fn svg(mut self, data: &'static [u8]) -> MenuItem {
         self.leading = MenuLeading::Svg(data);
         self
     }
 
     /// Leading 16 px static delay dial.
-    pub fn dial(mut self, fraction: f32) -> MenuItem {
+    pub(crate) fn dial(mut self, fraction: f32) -> MenuItem {
         self.leading = MenuLeading::Dial(fraction);
         self
     }
@@ -161,19 +161,19 @@ impl MenuItem {
 
     /// Picking the row takes the menu away at once (a row that starts a capture); any other
     /// pick lets the menu fade out.
-    pub fn closes_at_once(mut self) -> MenuItem {
+    pub(crate) fn closes_at_once(mut self) -> MenuItem {
         self.at_once = true;
         self
     }
 
     /// Found by tests under `selector`.
-    pub fn test_selector(mut self, selector: &'static str) -> MenuItem {
+    pub(crate) fn test_selector(mut self, selector: &'static str) -> MenuItem {
         self.selector = Some(selector);
         self
     }
 
     /// Handler run on click or Enter/Space.
-    pub fn on_select(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> MenuItem {
+    pub(crate) fn on_select(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> MenuItem {
         self.on_select = Some(Rc::new(f));
         self
     }
@@ -1177,7 +1177,7 @@ pub struct FacetSelect {
 
 /// What a quiet field holds beside its label: its padding (10 at the left, 9 at the right),
 /// the dial (16) and its gap (8), the chevron's gap (8 and 2) and the chevron (10).
-pub const QUIET_CHROME: f32 = 10.0 + 16.0 + 8.0 + 8.0 + 2.0 + 10.0 + 9.0;
+pub(crate) const QUIET_CHROME: f32 = 10.0 + 16.0 + 8.0 + 8.0 + 2.0 + 10.0 + 9.0;
 
 impl FacetSelect {
     /// Creates a drop-down keyed by `id`, announced to screen readers as `name`.
@@ -1202,7 +1202,7 @@ impl FacetSelect {
 
     /// Sets the currently displayed label and builds the drop-down options lazily only while
     /// the list is open.
-    pub fn lazy_items(
+    pub(crate) fn lazy_items(
         mut self,
         label: Option<impl Into<SharedString>>,
         build: impl FnOnce(&App) -> Vec<MenuItem> + 'static,
@@ -1219,7 +1219,7 @@ impl FacetSelect {
     }
 
     /// Label shown when `selected` is `None`.
-    pub fn placeholder(mut self, text: impl Into<SharedString>) -> FacetSelect {
+    pub(crate) fn placeholder(mut self, text: impl Into<SharedString>) -> FacetSelect {
         self.placeholder = Some(text.into());
         self
     }
@@ -1257,19 +1257,19 @@ impl FacetSelect {
     }
 
     /// Uses tabular numerals (`tnum`) in both the field label and the open drop-down rows.
-    pub fn tnum(mut self) -> FacetSelect {
+    pub(crate) fn tnum(mut self) -> FacetSelect {
         self.tnum = true;
         self
     }
 
     /// Shows an animated [`DelayDial`] at the start of the field.
-    pub fn dial(mut self, fraction: f32) -> FacetSelect {
+    pub(crate) fn dial(mut self, fraction: f32) -> FacetSelect {
         self.dial_fraction = Some(fraction);
         self
     }
 
     /// Test selector for `VisualTestContext::debug_bounds`.
-    pub fn test_selector(mut self, selector: impl Into<SharedString>) -> FacetSelect {
+    pub(crate) fn test_selector(mut self, selector: impl Into<SharedString>) -> FacetSelect {
         self.selector = Some(DebugSelector::Text(selector.into()));
         self
     }

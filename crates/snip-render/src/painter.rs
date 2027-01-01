@@ -1756,7 +1756,7 @@ impl<'a> Painter<'a> {
 
     /// Lines through `points` dashed by `dashes`, as [`Painter::polyline`] but with mitred
     /// joins (bevelled where sharp). The pattern starts at the first point.
-    pub fn polyline_dashed(
+    pub(crate) fn polyline_dashed(
         &mut self,
         points: &[PointF],
         width: f32,
@@ -1881,7 +1881,7 @@ impl<'a> Painter<'a> {
     /// geometry the size of `outer` (which Direct2D's hardware path fills slowly: about
     /// 2 ms a frame at 4K, measured 2026-11-22). Both should lie on whole pixels; the hole
     /// may reach past `outer`.
-    pub fn fill_around(&mut self, outer: RectF, hole: RectF, bgra: [u8; 4]) {
+    pub(crate) fn fill_around(&mut self, outer: RectF, hole: RectF, bgra: [u8; 4]) {
         for r in acrylic::around(outer, hole) {
             self.fill_rect(r, bgra);
         }
@@ -1919,7 +1919,13 @@ impl<'a> Painter<'a> {
 
     /// Fills `area` with the Studio Vignette radial scrim aligned to `monitor`, interpolating
     /// opacity from `center` to `edge` along [`crate::backdrop::vignette_t`].
-    pub fn fill_vignette_rect(&mut self, monitor: RectF, area: RectF, center: f32, edge: f32) {
+    pub(crate) fn fill_vignette_rect(
+        &mut self,
+        monitor: RectF,
+        area: RectF,
+        center: f32,
+        edge: f32,
+    ) {
         if area.left >= area.right || area.top >= area.bottom || !self.visible(area) {
             return;
         }
@@ -1932,7 +1938,13 @@ impl<'a> Painter<'a> {
 
     /// Fills `monitor` except inside the rectangle `hole` using the Studio Vignette radial
     /// scrim aligned to `monitor` (up to four bands, as [`Painter::fill_around`]).
-    pub fn fill_vignette_around(&mut self, monitor: RectF, hole: RectF, center: f32, edge: f32) {
+    pub(crate) fn fill_vignette_around(
+        &mut self,
+        monitor: RectF,
+        hole: RectF,
+        center: f32,
+        edge: f32,
+    ) {
         let bands = acrylic::around(monitor, hole);
         if !bands.clone().any(|r| self.visible(r)) {
             return;
@@ -1951,7 +1963,7 @@ impl<'a> Painter<'a> {
 
     /// Fills `monitor` except inside the polygon `hole` (even-odd)
     /// using the Studio Vignette radial scrim aligned to `monitor`.
-    pub fn fill_vignette_with_hole(
+    pub(crate) fn fill_vignette_with_hole(
         &mut self,
         monitor: RectF,
         hole: &[PointF],
@@ -2254,7 +2266,7 @@ impl<'a> Painter<'a> {
 
     /// [`Painter::text`] with its digits in tabular figures (OpenType `tnum`), all as wide
     /// as "0", so a number that changes (a zoom percentage) does not shift sideways.
-    pub fn text_tabular(&mut self, s: &str, r: RectF, style: &TextStyle, bgra: [u8; 4]) {
+    pub(crate) fn text_tabular(&mut self, s: &str, r: RectF, style: &TextStyle, bgra: [u8; 4]) {
         self.draw_text(s, r, style, None, bgra, (false, true));
     }
 
@@ -2327,7 +2339,7 @@ impl<'a> Painter<'a> {
     /// `max_lines`, wrapped at word breaks and ending with "…" where it does not fit,
     /// placed by `style.align`. One line is centred vertically, as in [`Painter::text`];
     /// more are top aligned. `max_lines` 0 counts as 1.
-    pub fn text_lines(
+    pub(crate) fn text_lines(
         &mut self,
         s: &str,
         r: RectF,
@@ -2634,7 +2646,7 @@ impl<'a> Painter<'a> {
     /// through `points` (closed, even-odd, hard edges): the pixels a Freeform selection's
     /// mask keeps. Fewer than three points: `f` paints unclipped. Should the shape fail, `f`
     /// paints unclipped and [`Painter::finish`] reports it.
-    pub fn clip_polygon(&mut self, points: &[PointF], f: impl FnOnce(&mut Painter<'a>)) {
+    pub(crate) fn clip_polygon(&mut self, points: &[PointF], f: impl FnOnce(&mut Painter<'a>)) {
         self.clip_polygon_on(points, None, f);
     }
 
@@ -2807,13 +2819,17 @@ impl<'a> Painter<'a> {
     /// The advance in pixels of `s` in `style` on one line, trailing spaces included: where
     /// the next run of text starts. 0 when it cannot be measured (reported by
     /// [`Painter::finish`]).
-    pub fn text_advance(&mut self, s: &str, style: &TextStyle) -> f32 {
+    pub(crate) fn text_advance(&mut self, s: &str, style: &TextStyle) -> f32 {
         self.advance_of(s, style, false)
     }
 
     /// [`Painter::text_advance`] with its digits in tabular figures, as
     /// [`Painter::text_tabular`] draws them.
-    pub fn text_advance_tabular(&mut self, s: &str, style: &TextStyle) -> f32 {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used only by this crate's tests")
+    )]
+    pub(crate) fn text_advance_tabular(&mut self, s: &str, style: &TextStyle) -> f32 {
         self.advance_of(s, style, true)
     }
 

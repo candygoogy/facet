@@ -166,7 +166,7 @@ impl PaintList<'_> {
     clippy::too_many_arguments,
     reason = "drawing view and editor frame appearance"
 )]
-pub fn paint_document_list(
+pub(crate) fn paint_document_list(
     p: &mut Painter<'_>,
     backing: Option<&Backing<'_>>,
     list: &PaintList<'_>,

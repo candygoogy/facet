@@ -100,7 +100,7 @@ fn is_capture_name(name: &str, prefix: &str, ext: &str) -> bool {
 /// The header line of a benchmark result, as the feasibility probes wrote it:
 /// `priority=<class> affinity=<hex> build=<n> time=<iso>`, plus ` provisional` unless the
 /// process runs at Normal priority (0x20) on every core of the system.
-pub fn header_from(
+pub(crate) fn header_from(
     priority_class: u32,
     process_mask: usize,
     system_mask: usize,

@@ -40,7 +40,7 @@ use windows::core::{PCWSTR, PWSTR};
 use crate::{WinError, remove_keyboard_hooks};
 
 /// The most restarts in any [`RESTART_WINDOW_SECS`].
-pub const MAX_RESTARTS: usize = 3;
+pub(crate) const MAX_RESTARTS: usize = 3;
 /// The window [`MAX_RESTARTS`] counts in: 5 minutes.
 pub const RESTART_WINDOW_SECS: u64 = 300;
 /// The exit code of a process ended by a panic, as Rust's own.

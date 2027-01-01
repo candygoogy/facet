@@ -27,7 +27,7 @@ use crate::layer::Layer;
 /// unless its window would cover the record bar (a zone too small for it, the bar just
 /// below or above): then it moves past the zone's far side from the bar, clear of it, on
 /// the side that keeps it inside `area` (the bar's own first).
-pub fn countdown_place(zone: Rect, area: Rect, scale_percent: u32) -> (Rect, Point) {
+pub(crate) fn countdown_place(zone: Rect, area: Rect, scale_percent: u32) -> (Rect, Point) {
     let mut centre = Point {
         x: ((i64::from(zone.left) + i64::from(zone.right)) / 2) as i32,
         y: ((i64::from(zone.top) + i64::from(zone.bottom)) / 2) as i32,
@@ -241,7 +241,7 @@ impl Countdown {
     }
 
     /// Whether it still works with `renderer`.
-    pub fn usable_with(&self, renderer: &Renderer) -> bool {
+    pub(crate) fn usable_with(&self, renderer: &Renderer) -> bool {
         self.layer.usable_with(renderer)
     }
 
@@ -310,7 +310,7 @@ impl Countdown {
     }
 
     /// Hidden while the recorded window is minimised.
-    pub fn set_away(&mut self, away: bool) {
+    pub(crate) fn set_away(&mut self, away: bool) {
         self.away = away;
     }
 

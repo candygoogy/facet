@@ -81,7 +81,7 @@ pub fn start_size(zone: Rect, monitors: &[Rect]) -> Size {
 }
 
 /// Width of the zone border, in DIPs: just outside the zone.
-pub const BORDER_DIP: f32 = 2.0;
+pub(crate) const BORDER_DIP: f32 = 2.0;
 /// How far [`paint_border`] paints past its rectangle, in pixels on each side: the dark
 /// hairline outside the accent (the window holding it needs this much more).
 pub const BORDER_REACH_PX: i32 = 1;
@@ -100,7 +100,7 @@ pub const BORDER_FADE_MS: u64 = table::FAST_MS;
 /// text ([`start_slot_px`], [`record_slot_px`]).
 const SLOT_DIP: f32 = 120.0;
 /// How long the front slot takes to change width on [`glide`], in milliseconds.
-pub const SLOT_GLIDE_MS: u64 = table::NORMAL_MS;
+pub(crate) const SLOT_GLIDE_MS: u64 = table::NORMAL_MS;
 /// Width of the labelled buttons' cells, Start and Stop, in DIPs. The fill stands 4 DIPs
 /// in from the cell on every side ([`super::paint::labelled_fill`]): 76 DIPs wide, room
 /// for the glyph, 8 DIPs, the label and WinUI's 11-DIP button padding on each side.
@@ -140,7 +140,7 @@ const PAUSED_TEXT_LIGHT: [u8; 4] = [0x00, 0x00, 0x00, 0x72];
 /// second. The pulse changes the dot's opacity by under 4 % between two such frames,
 /// which no eye tells from the display's own rate, and the bar's window paints half as
 /// often or less.
-pub const PULSE_FRAME_MS: u64 = 33;
+pub(crate) const PULSE_FRAME_MS: u64 = 33;
 /// When the time slot is repainted again during a cross-fade, in milliseconds: at once, so
 /// on the display's next frame. The window's loop paces such frames on the compositor's
 /// clock, as it does the bar's other motion: a fade of 83 ms gets twenty steps on a 240 Hz
@@ -821,7 +821,7 @@ pub fn mic_cell(bar: &Bar) -> Option<RectF> {
 /// How loud a peak of `peak` (a sample's absolute value, 0.0 to 1.0) reads on the
 /// microphone's level line, 0.0 to 1.0: on a decibel scale from [`METER_FLOOR_DB`] (and
 /// quieter) to 0 dBFS, so speech moves it well clear of both ends.
-pub fn mic_share(peak: f32) -> f32 {
+pub(crate) fn mic_share(peak: f32) -> f32 {
     if peak.is_nan() || peak <= 0.0 {
         return 0.0;
     }
@@ -832,7 +832,7 @@ pub fn mic_share(peak: f32) -> f32 {
 /// The level line's next value from `level` towards `target` after `dt_ms`: up fast
 /// ([`METER_ATTACK_MS`]), down slowly ([`METER_RELEASE_MS`]); at `target` at once with
 /// Windows' "Animation effects" off (`animate` false), the level being information.
-pub fn meter_follow(level: f32, target: f32, dt_ms: f32, animate: bool) -> f32 {
+pub(crate) fn meter_follow(level: f32, target: f32, dt_ms: f32, animate: bool) -> f32 {
     if !animate {
         return target;
     }

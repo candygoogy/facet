@@ -14,12 +14,12 @@ pub const SAMPLE_LEN_DIP: f32 = 28.0;
 /// Pointer speed below which magnetic snapping engages while dragging, in DIPs per second.
 pub const SLOW_SPEED_DIP_PER_S: f32 = 900.0;
 /// Distance the pointer must move after an arrow nudge before snapping re-engages, in DIPs.
-pub const NUDGE_RELEASE_DIP: f32 = 3.0;
+pub(crate) const NUDGE_RELEASE_DIP: f32 = 3.0;
 /// Minimum luma difference between adjacent pixels to count as a strong contrast step.
-pub const CONTRAST_THRESHOLD: u8 = 24;
+pub(crate) const CONTRAST_THRESHOLD: u8 = 24;
 /// Minimum luma difference for a long-span subtle UI hairline or card divider (e.g. `#EFF3F4` on
 /// `#FFFFFF`, luma delta ~13) when corroborated across at least 80% of the selection's side.
-pub const SUBTLE_CONTRAST_THRESHOLD: u8 = 8;
+pub(crate) const SUBTLE_CONTRAST_THRESHOLD: u8 = 8;
 /// Maximum outer-side luma variation allowed for a subtle step to be treated as crisp (rejects
 /// smooth photo/UI gradients while keeping flat panels and 1–2 px hairlines).
 const SUBTLE_FLAT_MAX: i16 = 4;

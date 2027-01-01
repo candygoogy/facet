@@ -1910,7 +1910,7 @@ impl Editor {
     /// True when the window closed; false while the question asks ([`Editor::asking`]),
     /// when the user cancelled, a save failed, or the window is busy (inside a dialog of
     /// its own).
-    pub fn ask_close(&self) -> bool {
+    pub(crate) fn ask_close(&self) -> bool {
         let Ok(mut s) = self.state.try_borrow_mut() else {
             return false;
         };
@@ -1939,7 +1939,7 @@ impl Editor {
 
     /// Waits for the background saves still running and takes their answers, closing the
     /// window that only waited for them; false when one of them failed (the window says so).
-    pub fn settle_saves(&self) -> bool {
+    pub(crate) fn settle_saves(&self) -> bool {
         let Ok(mut s) = self.state.try_borrow_mut() else {
             return false;
         };
@@ -1952,7 +1952,7 @@ impl Editor {
 
     /// Whether the window, hidden already, only waits for its save to close. It comes back
     /// when that save fails.
-    pub fn is_closing(&self) -> bool {
+    pub(crate) fn is_closing(&self) -> bool {
         self.state
             .try_borrow()
             .is_ok_and(|s| s.closing && !s.closed)
@@ -2011,14 +2011,14 @@ impl Editor {
 
     /// Its picture was pinned to the screen: the toast under the command row says "Pinned
     /// to screen", with the Pin glyph. Nothing while the window is busy.
-    pub fn say_pinned(&self) {
+    pub(crate) fn say_pinned(&self) {
         if let Ok(mut s) = self.state.try_borrow_mut() {
             s.show_toast(ToastKind::Pinned, snip_render::TOAST_TEXT_PINNED.into());
         }
     }
 
     /// Its picture could not be pinned: the same toast says so.
-    pub fn say_pin_failed(&self) {
+    pub(crate) fn say_pin_failed(&self) {
         if let Ok(mut s) = self.state.try_borrow_mut() {
             s.show_toast(ToastKind::Problem, PIN_FAILED.into());
         }
@@ -2251,7 +2251,7 @@ impl Editor {
 
     /// Whether solid lines over a word or a code hide it (`[text] pen_hides_words` changed):
     /// the codes' chips show again, or go.
-    pub fn set_pen_hides(&self, on: bool) {
+    pub(crate) fn set_pen_hides(&self, on: bool) {
         if let Ok(mut s) = self.state.try_borrow_mut() {
             s.text.set_pen_hides(on);
             s.schedule();
@@ -2266,7 +2266,7 @@ impl Editor {
     /// The colour picker's "Copy on click" and its format, from the settings (they changed,
     /// or the toggle was turned in another window, the overlay's or an editor's); the
     /// picker's bar shows the toggle so.
-    pub fn set_picker_options(&self, copy_on_click: bool, format: PickerCopyFormat) {
+    pub(crate) fn set_picker_options(&self, copy_on_click: bool, format: PickerCopyFormat) {
         if let Ok(mut s) = self.state.try_borrow_mut() {
             s.picker_copy_on_click = copy_on_click;
             s.picker_copy_format = format;
@@ -2305,7 +2305,7 @@ impl Editor {
     /// Core could not open the screenshots folder this window asked for
     /// ([`EditorRequest::OpenFolder`]): the window says so in its toast, as the clip window
     /// says its own.
-    pub fn folder_failed(&self) {
+    pub(crate) fn folder_failed(&self) {
         if let Ok(mut s) = self.state.try_borrow_mut()
             && !s.closed
         {
@@ -2333,7 +2333,12 @@ impl Editor {
 
     /// Like [`Editor::on_frame`], reusing the loop's `woke` timestamp and carrying `woke_qpc`
     /// when the editor's frame trace is on.
-    pub fn on_frame_timed(&self, signalled: Option<HANDLE>, woke: Instant, woke_qpc: Option<i64>) {
+    pub(crate) fn on_frame_timed(
+        &self,
+        signalled: Option<HANDLE>,
+        woke: Instant,
+        woke_qpc: Option<i64>,
+    ) {
         let Ok(mut s) = self.state.try_borrow_mut() else {
             return;
         };
@@ -2412,7 +2417,7 @@ impl Editor {
     /// renderer's [`Renderer::generation`] changed): the swap chain and the picture are made
     /// again on the new device and the window repaints. Nothing when they are on the
     /// device in use.
-    pub fn follow_device(&self) {
+    pub(crate) fn follow_device(&self) {
         let Ok(mut s) = self.state.try_borrow_mut() else {
             return;
         };

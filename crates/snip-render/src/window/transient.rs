@@ -124,7 +124,7 @@ pub const CARD_MOTION: Motion = Motion {
 /// The "copied" toast: a 12 DIP drop over 250 ms with an 83 ms fade
 /// in; a fade out over 167 ms, as it does not move then. The toast's own motion, as it moves beside
 /// a bar too ([`crate::toast_motion`]).
-pub const TOAST_MOTION: Motion = Motion {
+pub(crate) const TOAST_MOTION: Motion = Motion {
     enter_offset: -TOAST_ENTER_DIP,
     land: LAND_DIP,
     enter_move: TOAST_ENTER_MOVE,
@@ -781,7 +781,7 @@ pub fn set_click_through(hwnd: HWND, on: bool) {
 /// Puts Windows' material behind `hwnd` (made by [`create_window`], not shown yet) in the
 /// theme `dark`, with rounded corners and no DWM transitions. Returns whether the
 /// backdrop is on. Otherwise the content must paint its own surface.
-pub fn apply_material(hwnd: HWND, dark: bool) -> bool {
+pub(crate) fn apply_material(hwnd: HWND, dark: bool) -> bool {
     // The material, border and shadow follow the theme; DWM's own animations would fight
     // ours. Neither matters enough to give up the window when refused.
     let _ = set_dwm_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(dark));

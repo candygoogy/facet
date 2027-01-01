@@ -15,7 +15,7 @@ use snip_geometry::Size;
 use snip_media::{ClipReport, TICKS_PER_SECOND, Ticks};
 
 /// Sound and picture may be this far apart.
-pub const MAX_OFFSET_MS: f32 = 40.0;
+pub(crate) const MAX_OFFSET_MS: f32 = 40.0;
 
 /// The recordings `rec-test` makes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,7 +52,7 @@ impl RecCase {
     /// Dropped frames must stay under this percentage (under 1 % at 4K 60, under
     /// 0.1 % for a 1080p zone at 60). No target is set for 30 frames a second; the 4K 60
     /// mark is used, as 30 is an option of the same recording.
-    pub fn max_dropped_percent(self) -> f64 {
+    pub(crate) fn max_dropped_percent(self) -> f64 {
         match self {
             RecCase::Full60 | RecCase::Full30 => 1.0,
             RecCase::Zone60 => 0.1,
@@ -62,7 +62,7 @@ impl RecCase {
 
 /// The pattern's frame rate the dropped-frame count is made for: the 60 a second the pattern
 /// runs at on a 60, 120 or 240 Hz primary monitor.
-pub const PATTERN_FPS: u32 = 60;
+pub(crate) const PATTERN_FPS: u32 = 60;
 
 /// Why `rec-test` refuses to run with the pattern at `pattern_fps` on a `refresh_hz`
 /// primary monitor, `None` at [`PATTERN_FPS`]: at any other rate a recording at 60 or 30 sees
@@ -138,7 +138,7 @@ pub fn dropped_frames(r: &ClipReport, fps: u8) -> Option<Dropped> {
 /// recording), else those that show no new counter or come over a slot and a half after the
 /// frame before. Each with the time since the frame before: a slot's length points at the
 /// sampling grid, a longer one at a frame that came late.
-pub fn drop_times(r: &ClipReport, fps: u8) -> Vec<(Ticks, Ticks)> {
+pub(crate) fn drop_times(r: &ClipReport, fps: u8) -> Vec<(Ticks, Ticks)> {
     let (Some(first), Some(last)) = (r.first_counter, r.last_counter) else {
         return Vec::new();
     };

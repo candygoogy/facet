@@ -14,7 +14,7 @@ pub enum Media {
 }
 
 /// One list for the picker, registration and dispatch. Extensions include the dot.
-pub const TYPES: &[(&str, Media)] = &[
+pub(crate) const TYPES: &[(&str, Media)] = &[
     (".png", Media::Picture),
     (".jpg", Media::Picture),
     (".jpeg", Media::Picture),
@@ -32,7 +32,7 @@ pub fn media(path: &Path) -> Option<Media> {
 }
 
 /// The Open a picture dialog never offers a video.
-pub fn picture_filter() -> String {
+pub(crate) fn picture_filter() -> String {
     TYPES
         .iter()
         .filter(|(_, kind)| *kind == Media::Picture)

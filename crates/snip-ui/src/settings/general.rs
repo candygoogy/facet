@@ -54,10 +54,11 @@ const PREVIEW_SECONDS: [(u8, &str); 14] = [
 pub(super) const NOTIFICATION_SETTINGS: &str = "ms-settings:notifications";
 
 /// The priority notifications row's line.
-pub const PRIORITY_DESCRIPTION: &str = "Add Facet to Windows\u{2019} priority notifications";
+pub(crate) const PRIORITY_DESCRIPTION: &str = "Add Facet to Windows\u{2019} priority notifications";
 /// The line while Windows has had no notification from Facet, so doesn't list it yet: the
 /// button sends one first.
-pub const PRIORITY_DESCRIPTION_FIRST: &str = "Sends a first notification so Windows lists Facet";
+pub(crate) const PRIORITY_DESCRIPTION_FIRST: &str =
+    "Sends a first notification so Windows lists Facet";
 
 /// What shows after a capture or a recording.
 const NOTIFICATIONS: [(Notification, &str); 2] = [

@@ -10,11 +10,11 @@ use crate::object::{Object, Shape, ShapeKind};
 
 /// How far the rotation handle stands off a shape's outline, in DIPs: above the middle of
 /// its top edge, in the shape's own turned frame.
-pub const ROTATION_HANDLE_DIP: f32 = 20.0;
+pub(crate) const ROTATION_HANDLE_DIP: f32 = 20.0;
 
 /// How far from the rotation handle's centre a press still takes it, in DIPs, on top of
 /// the tools' [`crate::HIT_TOLERANCE`]: about the painted handle's radius.
-pub const ROTATION_HANDLE_REACH_DIP: f32 = 6.0;
+pub(crate) const ROTATION_HANDLE_REACH_DIP: f32 = 6.0;
 
 /// The step Shift snaps a rotation to: 15°.
 pub const ROTATION_SNAP: f32 = PI / 12.0;
@@ -89,7 +89,7 @@ impl Object {
 impl Shape {
     /// Whether the shape turns by its angle (a rectangle or an oval), rather than by its
     /// ends.
-    pub fn carries_angle(&self) -> bool {
+    pub(crate) fn carries_angle(&self) -> bool {
         matches!(self.kind, ShapeKind::Rectangle | ShapeKind::Oval)
     }
 

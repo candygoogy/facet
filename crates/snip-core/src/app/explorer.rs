@@ -82,7 +82,7 @@ impl App {
 
     /// Accept one explicit Open with request, on Core's UI thread. Report a
     /// refusal to the launching process, which still owns foreground rights.
-    pub fn open_from_shell(
+    pub(crate) fn open_from_shell(
         &mut self,
         path: PathBuf,
         external: fn(&mut App, PathBuf) -> Result<(), &'static str>,
@@ -135,7 +135,7 @@ impl App {
     }
 
     /// The launch waits for the taskbar to settle before calling or forwarding this.
-    pub fn task_from_shell(&mut self, task: Task) -> Result<(), &'static str> {
+    pub(crate) fn task_from_shell(&mut self, task: Task) -> Result<(), &'static str> {
         self.accepting_shell()?;
         if task == Task::Settings {
             return (self.ui)(UiWindow::Settings).map_err(|_| "Couldn’t open Settings");

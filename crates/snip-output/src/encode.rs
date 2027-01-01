@@ -558,7 +558,7 @@ fn encode_png_with(
 /// The most bytes a decoded picture (4 per pixel) may take: 16384 x 16384, Direct2D's
 /// largest bitmap. A picture from outside (the clipboard) claiming more in its header is
 /// refused before anything is allocated for it.
-pub const MAX_DECODED_BYTES: u64 = 1 << 30;
+pub(crate) const MAX_DECODED_BYTES: u64 = 1 << 30;
 
 /// Whether a picture of `w` by `h` pixels may be decoded: it has pixels and takes at most
 /// [`MAX_DECODED_BYTES`].
@@ -570,11 +570,11 @@ pub fn decodable(w: u32, h: u32) -> bool {
 /// A picture pasted from the clipboard may have up to 30,000 rows at the width of a
 /// 5K monitor (153.6 million pixels, 614 MB decoded). Check the header before allocating
 /// or decoding so a small file cannot make Facet fill a gibibyte.
-pub const MAX_PASTED_PIXELS: u64 = 5_120 * 30_000;
+pub(crate) const MAX_PASTED_PIXELS: u64 = 5_120 * 30_000;
 
 /// Whether a picture of `w` by `h` pixels pasted from outside may be decoded: it is
 /// [`decodable`] and has at most [`MAX_PASTED_PIXELS`].
-pub fn pastable(w: u32, h: u32) -> bool {
+pub(crate) fn pastable(w: u32, h: u32) -> bool {
     decodable(w, h) && u64::from(w) * u64::from(h) <= MAX_PASTED_PIXELS
 }
 
@@ -589,7 +589,7 @@ pub fn decode_png(bytes: &[u8]) -> Option<Bitmap> {
 
 /// A clipboard PNG, oriented as when opened from a file. Refuse a header larger
 /// than [`pastable`] allows before allocating pixels or applying orientation.
-pub fn decode_pasted_png(bytes: &[u8]) -> Option<Bitmap> {
+pub(crate) fn decode_pasted_png(bytes: &[u8]) -> Option<Bitmap> {
     decode_png_from(bytes, true)
 }
 
@@ -924,7 +924,7 @@ fn grey_to_bgra_in_place(px: &mut [u8], samples: usize) {
 /// Component and works on any thread.
 ///
 /// Empty if `b` is not valid or Windows Imaging Component fails.
-pub fn encode_jpg(b: &Bitmap, quality: u8) -> Vec<u8> {
+pub(crate) fn encode_jpg(b: &Bitmap, quality: u8) -> Vec<u8> {
     if !is_valid(b) {
         return Vec::new();
     }

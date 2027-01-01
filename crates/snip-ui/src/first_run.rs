@@ -55,23 +55,23 @@ use crate::widgets::tooltip::tip_trail;
 /// The page's title.
 pub const TITLE: &str = "Welcome to Facet";
 /// The line under it.
-pub const INTRO: &str = "Choose which keys Facet takes over. To change them later, open Facet from Start and select Settings, the gear at the top right.";
+pub(crate) const INTRO: &str = "Choose which keys Facet takes over. To change them later, open Facet from Start and select Settings, the gear at the top right.";
 /// The first group's header.
 pub const KEYS: &str = "Keys";
 /// The second group's header.
-pub const EVERYWHERE: &str = "Everywhere";
+pub(crate) const EVERYWHERE: &str = "Everywhere";
 /// The one-time offer (`[shortcuts] always_win_shift_s`), a switch.
 pub const OFFER: &str = "Always use this tool for Win + Shift + S";
 /// The line under it.
-pub const OFFER_DESCRIPTION: &str =
+pub(crate) const OFFER_DESCRIPTION: &str =
     "Also over administrator windows. Windows asks you to confirm Facet once, in Default apps";
 /// The sentence beside "Done".
-pub const UNDONE: &str =
+pub(crate) const UNDONE: &str =
     "Snipping Tool stays installed. Turning a switch off later undoes what Facet changed.";
 /// The button that writes the choices.
-pub const DONE: &str = "Done";
+pub(crate) const DONE: &str = "Done";
 /// What Done says while a slow write runs ([`BUSY_AFTER`]).
-pub const SAVING: &str = "Saving\u{2026}";
+pub(crate) const SAVING: &str = "Saving\u{2026}";
 
 /// Test lookups (`VisualTestContext::debug_bounds`); recorded only in test builds.
 pub const DONE_SELECTOR: &str = "first-run-done";
@@ -81,13 +81,13 @@ pub const BODY_SELECTOR: &str = "first-run-body";
 pub const CONTENT_SELECTOR: &str = "first-run-content";
 /// The hint under the offer while it is on: the step Windows leaves to the user, worded as
 /// the settings window words it.
-pub const HINT: &str = snip_win::screenclip::CHOOSE_SNIP;
+pub(crate) const HINT: &str = snip_win::screenclip::CHOOSE_SNIP;
 /// The part of [`HINT`] in semibold.
 const HINT_STRONG: &str = "MS-SCREENCLIP";
 /// See [`DONE_SELECTOR`]: the line that says the choices could not be written.
 pub const PROBLEM_SELECTOR: &str = "first-run-problem";
 /// See [`PROBLEM_SELECTOR`]: its title. Done, under it, tries again.
-pub const NOT_SAVED: &str = "Couldn\u{2019}t save your choices";
+pub(crate) const NOT_SAVED: &str = "Couldn\u{2019}t save your choices";
 
 /// The window's height with three key rows: the header (124), the content (Keys 26, three
 /// rows 212, Everywhere 46, two rows and the hint 180, the gaps between them 12, 16 below),

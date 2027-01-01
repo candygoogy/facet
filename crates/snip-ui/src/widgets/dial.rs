@@ -20,7 +20,7 @@ const SWEEP: Duration = crate::widgets::motion::NORMAL;
 const SIZE: f32 = 16.0;
 
 /// Maps delay seconds (0, 3, 5, 10) to the dial's fraction of a full turn.
-pub fn delay_fraction(seconds: u8) -> f32 {
+pub(crate) fn delay_fraction(seconds: u8) -> f32 {
     match seconds {
         0 => 0.0,
         3 => 0.3,
@@ -39,7 +39,7 @@ pub struct DelayDial {
 
 impl DelayDial {
     /// A static dial for menu rows (no transition state).
-    pub fn static_dial(fraction: f32) -> DelayDial {
+    pub(crate) fn static_dial(fraction: f32) -> DelayDial {
         DelayDial {
             id: None,
             fraction: fraction.clamp(0.0, 1.0),

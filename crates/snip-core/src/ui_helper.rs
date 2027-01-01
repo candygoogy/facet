@@ -21,7 +21,7 @@ const HELPER: &str = "facet-ui.exe";
 
 /// The helper in facet.exe's own folder. Never a path found elsewhere (the `PATH`, the
 /// working folder, a message): only the program installed beside this one is started.
-pub fn helper_path() -> Option<PathBuf> {
+pub(crate) fn helper_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     Some(exe.parent()?.join(HELPER))
 }
@@ -42,7 +42,7 @@ pub fn start_ui(window: UiWindow) -> Result<(), WinError> {
 /// running helper's thread to take the word. The right to the foreground is the process's,
 /// so that thread hands it on as the UI thread would. Fails only when the thread cannot
 /// start; the hand-over's own failure is logged there.
-pub fn start_ui_queued(window: UiWindow) -> Result<(), WinError> {
+pub(crate) fn start_ui_queued(window: UiWindow) -> Result<(), WinError> {
     ahead(window, snip_ipc::ui_instance(data_dir().as_deref()))
 }
 

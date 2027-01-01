@@ -275,12 +275,12 @@ const OPACITY_GAP: f32 = 8.0;
 const OPACITY_THUMB: f32 = 20.0;
 const OPACITY_TRACK: f32 = 4.0;
 /// Space between the icon and the menu, in DIPs.
-pub const TRAY_MENU_GAP_DIP: f32 = 8.0;
+pub(crate) const TRAY_MENU_GAP_DIP: f32 = 8.0;
 /// The menu's name, the app's.
-pub const TRAY_MENU_TITLE: &str = "Facet";
+pub(crate) const TRAY_MENU_TITLE: &str = "Facet";
 
 /// The header's second line: what the switch says now.
-pub fn tray_status_line(paused: bool) -> &'static str {
+pub(crate) fn tray_status_line(paused: bool) -> &'static str {
     if paused {
         "Shortcuts are paused"
     } else {

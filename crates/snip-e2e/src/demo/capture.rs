@@ -33,7 +33,7 @@ use crate::dda::{err, texture_box};
 use crate::sys::Qpc;
 
 /// The takes' frame rate.
-pub const TAKE_FPS: u8 = 60;
+pub(crate) const TAKE_FPS: u8 = 60;
 
 enum Cmd {
     Begin(Rect, PathBuf, Sender<Result<(), String>>),
@@ -201,7 +201,7 @@ struct Pointer {
 /// `w` by `h` pixels. Colour shapes blend by their alpha; masked colour ones replace
 /// (alpha 0) or invert with their colour (alpha 255); monochrome ones apply the AND mask,
 /// then the XOR mask, as Windows draws pointers.
-pub fn draw_pointer(
+pub(crate) fn draw_pointer(
     dst: &mut [u8],
     pitch: usize,
     w: i32,
@@ -272,7 +272,7 @@ pub fn draw_pointer(
 }
 
 /// Whether `crop` lies inside a monitor of `size`, with even, non-zero sides.
-pub fn crop_fits(crop: Rect, size: (u32, u32)) -> bool {
+pub(crate) fn crop_fits(crop: Rect, size: (u32, u32)) -> bool {
     crop.left >= 0
         && crop.top >= 0
         && crop.right > crop.left
@@ -639,7 +639,7 @@ impl Dup {
 }
 
 /// Writes `rgba` (`size`, row by row) as a PNG.
-pub fn write_png(path: &Path, size: Size, rgba: &[u8]) -> Result<(), String> {
+pub(crate) fn write_png(path: &Path, size: Size, rgba: &[u8]) -> Result<(), String> {
     let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut e = png::Encoder::new(std::io::BufWriter::new(file), size.w, size.h);
     e.set_color(png::ColorType::Rgba);

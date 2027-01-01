@@ -40,7 +40,7 @@ impl Theme {
 }
 
 /// Windows' current mode, accent shades and High Contrast state.
-pub fn theme_from_system() -> Theme {
+pub(crate) fn theme_from_system() -> Theme {
     let dark = snip_win::is_dark_mode();
     let accent_text = snip_win::theme_accent_colors(dark);
     let high_contrast = snip_win::high_contrast_colors();
@@ -56,7 +56,7 @@ pub fn theme_from_system() -> Theme {
 /// missing family falls back to the system's UI font.
 pub const FONT_TEXT: &str = "Segoe UI Variable Text";
 /// The family of captions and tooltips (Segoe UI Variable at its Small optical size).
-pub const FONT_SMALL: &str = "Segoe UI Variable Small";
+pub(crate) const FONT_SMALL: &str = "Segoe UI Variable Small";
 /// The family of display titles (Segoe UI Variable at its Display optical size).
 pub const FONT_DISPLAY: &str = "Segoe UI Variable Display";
 /// Windows 11's icon font; [`crate::widgets::icon`] names its glyphs.
@@ -64,18 +64,18 @@ pub const FONT_ICONS: &str = "Segoe Fluent Icons";
 
 /// Corners, in three steps: inside a control (a thumb,
 /// a menu row, a small keycap).
-pub const RADIUS_INNER: f32 = 4.0;
+pub(crate) const RADIUS_INNER: f32 = 4.0;
 /// A control's corners: buttons, fields, navigation items, settings cards (WinUI's
 /// `ControlCornerRadius`, as the renderer's buttons and `SettingsCard`).
-pub const RADIUS_CONTROL: f32 = 4.0;
+pub(crate) const RADIUS_CONTROL: f32 = 4.0;
 /// A surface's corners: menus, the page layer.
-pub const RADIUS_SURFACE: f32 = 8.0;
+pub(crate) const RADIUS_SURFACE: f32 = 8.0;
 /// The one exception: Home's scene.
-pub const RADIUS_SCENE: f32 = 12.0;
+pub(crate) const RADIUS_SCENE: f32 = 12.0;
 
 /// Shared OpenType `tnum` (tabular numerals) feature list so digits align in versions,
 /// frame rates, delays and counts without per-frame allocations.
-pub fn tabular_numerals() -> FontFeatures {
+pub(crate) fn tabular_numerals() -> FontFeatures {
     static TNUM: LazyLock<FontFeatures> =
         LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)])));
     TNUM.clone()

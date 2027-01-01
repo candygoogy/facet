@@ -9,17 +9,17 @@
 use snip_geometry::Size;
 
 /// Side of a counter cell.
-pub const CELL_PX: u32 = 32;
+pub(crate) const CELL_PX: u32 = 32;
 /// Number of counter cells; cell i is at x = 16 + i * CELL_PX, y = 16; white is 1, bit 0 first.
-pub const COUNTER_BITS: usize = 20;
+pub(crate) const COUNTER_BITS: usize = 20;
 /// Top of the stripe.
-pub const STRIPE_TOP: u32 = 64;
+pub(crate) const STRIPE_TOP: u32 = 64;
 /// Height of the stripe.
-pub const STRIPE_HEIGHT: u32 = 32;
+pub(crate) const STRIPE_HEIGHT: u32 = 32;
 /// Width of the moving bar, drawn below the stripe.
-pub const BAR_WIDTH: u32 = 64;
+pub(crate) const BAR_WIDTH: u32 = 64;
 /// Pixels the bar moves each frame.
-pub const BAR_STEP: u32 = 8;
+pub(crate) const BAR_STEP: u32 = 8;
 /// Pitch of the tone played when a stripe shows.
 pub const TONE_HZ: u32 = 1000;
 /// Length of that tone.

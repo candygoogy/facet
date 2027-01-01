@@ -124,7 +124,7 @@ pub struct PathPoint {
 }
 
 /// The interval between two pointer moves: the user's mouse reports 125 times a second.
-pub const PATH_STEP_MS: f64 = 8.0;
+pub(crate) const PATH_STEP_MS: f64 = 8.0;
 
 /// How long a hand takes to move the pointer `distance` pixels: 0.4 s for a short hop,
 /// growing with the distance to 0.8 s from 1600 pixels on.

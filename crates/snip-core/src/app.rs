@@ -138,7 +138,11 @@ const TOAST_LATE: Duration = Duration::from_millis(250);
 /// only in builds with the `test-hooks` feature ([`snip_win::test_var_os`]).
 pub const DATA_DIR_VAR: &str = "SNIP_DATA_DIR";
 /// When set to `1`, Core changes no Windows setting and logs what it would have changed.
-pub const NO_SYSTEM_CHANGES_VAR: &str = "SNIP_NO_SYSTEM_CHANGES";
+#[cfg_attr(
+    not(feature = "test-hooks"),
+    expect(dead_code, reason = "read only with test hooks")
+)]
+pub(crate) const NO_SYSTEM_CHANGES_VAR: &str = "SNIP_NO_SYSTEM_CHANGES";
 /// When set to a name, this copy is a test copy: Windows settings are read and changed
 /// under `HKCU\Software\snip-test\<name>` ([`TestRegistryStore`]) instead of where Windows
 /// keeps them, and Core runs headless ([`Options::headless`]: no key, no window, no tray,
@@ -146,7 +150,11 @@ pub const NO_SYSTEM_CHANGES_VAR: &str = "SNIP_NO_SYSTEM_CHANGES";
 /// debug builds, and only with [`DATA_DIR_VAR`] naming a folder of its own (not the user's
 /// `%LOCALAPPDATA%\Facet`, `%APPDATA%\Facet` or either `...\snip` fallback), so the test
 /// store never meets the user's journal.
-pub const TEST_REGISTRY_VAR: &str = "SNIP_TEST_REGISTRY";
+#[cfg_attr(
+    not(all(debug_assertions, feature = "test-hooks")),
+    expect(dead_code, reason = "read only by debug builds with test hooks")
+)]
+pub(crate) const TEST_REGISTRY_VAR: &str = "SNIP_TEST_REGISTRY";
 
 /// The test store [`TEST_REGISTRY_VAR`] names, if it is set and not empty and
 /// [`DATA_DIR_VAR`] names a data folder of its own.
@@ -666,7 +674,7 @@ impl Mailbox {
 
 /// How long [`AppHandle::call`] waits for the UI thread to take a closure up: under the
 /// 5 s that `facet.exe` waits for an answer, so it hears that Core is busy.
-pub const CALL_WAIT: Duration = Duration::from_secs(4);
+pub(crate) const CALL_WAIT: Duration = Duration::from_secs(4);
 /// The states of a closure [`AppHandle::call`] hands over.
 const CALL_WAITING: u8 = 0;
 const CALL_RUNNING: u8 = 1;
@@ -4183,7 +4191,7 @@ impl App {
     /// `SettingsChanged` and on each Status request; it costs one
     /// `RegisterHotKey` per failed key, nothing when none failed. Not while paused, during
     /// a capture (its keys wait for its end) or until first run is done.
-    pub fn retry_failed_keys(&mut self) {
+    pub(crate) fn retry_failed_keys(&mut self) {
         if !self.use_keys
             || self.paused
             || !self.first_run_done
@@ -5524,7 +5532,7 @@ impl App {
 
     /// The external callback for shell_launch::Action::run. Never send
     /// Explorer's file through the normal, mutable recording path.
-    pub fn external_clip(&mut self, path: PathBuf) -> Result<(), &'static str> {
+    pub(crate) fn external_clip(&mut self, path: PathBuf) -> Result<(), &'static str> {
         if self.quit || self.unsaved_round.as_ref().is_some_and(|round| round.quit) {
             return Err("Facet is closing. Try again in a moment");
         }
@@ -9038,7 +9046,11 @@ impl App {
     // ---------- Pins ----------
 
     /// How many pictures are pinned to the screen (the tray menu's "Close all pins (N)").
-    pub fn pin_count(&self) -> usize {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used only by this crate's tests")
+    )]
+    pub(crate) fn pin_count(&self) -> usize {
         self.pins.count()
     }
 
@@ -9051,7 +9063,7 @@ impl App {
     /// Hides every pin (the tray menu's "Hide pins", the pin menu's "Hide all pins"): each
     /// fades out, keeping its place, until [`App::show_pins`] or a new pin. A pin's menu
     /// leaves with them.
-    pub fn hide_pins(&mut self) {
+    pub(crate) fn hide_pins(&mut self) {
         if let Some((_, menu)) = &self.pin_menu {
             menu.leave();
         }
@@ -9059,14 +9071,14 @@ impl App {
     }
 
     /// Shows the hidden pins again where they were (the tray menu's "Show pins (N)").
-    pub fn show_pins(&mut self) {
+    pub(crate) fn show_pins(&mut self) {
         self.pins.show_all();
     }
 
     /// Brings back the last pin closed (the pin menu's and the tray menu's "Restore closed
     /// pin", Ctrl+Shift+T on a pin): its PNG decoded off this thread, then shown where it
     /// was, at its zoom and opacity, with a new pin's motion. Once: it is taken now.
-    pub fn restore_pin(&mut self) {
+    pub(crate) fn restore_pin(&mut self) {
         let Some(closed) = self.pins.take_closed() else {
             return;
         };

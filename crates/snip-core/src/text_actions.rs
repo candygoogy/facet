@@ -28,15 +28,15 @@ use windows::Win32::Foundation::E_FAIL;
 
 /// How far a redaction reaches past the words it covers, on every side, in picture pixels
 /// (fallback; observe).
-pub const REDACT_PADDING: f32 = 2.0;
+pub(crate) const REDACT_PADDING: f32 = 2.0;
 
 /// The note once a scan has found words, a toast at the bar of
 /// the text tools. snip's own (Snipping Tool shows none).
-pub const DRAG_TO_SELECT: &str = "Drag over text to select it";
+pub(crate) const DRAG_TO_SELECT: &str = "Drag over text to select it";
 
 /// `message` as a toast says it: a single sentence without its full stop, as Snipping
 /// Tool's "There was no text detected"; more than one sentence as it is.
-pub fn message_text(message: Cow<'static, str>) -> Cow<'static, str> {
+pub(crate) fn message_text(message: Cow<'static, str>) -> Cow<'static, str> {
     match message.strip_suffix('.') {
         Some(cut) if !cut.contains('.') => Cow::Owned(cut.to_owned()),
         _ => message,
@@ -45,7 +45,7 @@ pub fn message_text(message: Cow<'static, str>) -> Cow<'static, str> {
 
 /// The kind of toast a scan's `status` is ([`TextActions::status`]): no text found is a
 /// note; why the text could not be read is a problem.
-pub fn status_kind(status: &str) -> ToastKind {
+pub(crate) fn status_kind(status: &str) -> ToastKind {
     let said = |c: &str| status.trim_end_matches('.') == c.trim_end_matches('.');
     if said(NO_TEXT) || said(NO_TEXT_OR_QR) {
         ToastKind::Note
@@ -56,7 +56,7 @@ pub fn status_kind(status: &str) -> ToastKind {
 
 /// The kind of toast a redaction's message is: nothing to redact is a note; what was
 /// covered or uncovered is done.
-pub fn redaction_kind(said: &str) -> ToastKind {
+pub(crate) fn redaction_kind(said: &str) -> ToastKind {
     if said.trim_end_matches('.') == NOTHING_TO_REDACT.trim_end_matches('.') {
         ToastKind::Note
     } else {
@@ -203,7 +203,7 @@ impl TextActions {
 
     /// Whether solid lines over a word or a code hide it, from the settings (`[text]
     /// pen_hides_words`). Black boxes, blur and filled shapes always do.
-    pub fn set_pen_hides(&mut self, on: bool) {
+    pub(crate) fn set_pen_hides(&mut self, on: bool) {
         self.pen_hides = on;
     }
 
@@ -247,7 +247,7 @@ impl TextActions {
     /// with `None`), without copying it here: the recognition thread cuts it out and prepares
     /// its transparent pixels ([`Job::part`]). The words come back in the crop's
     /// pixels.
-    pub fn start_shared(
+    pub(crate) fn start_shared(
         &mut self,
         picture: Arc<Bitmap>,
         crop: Option<Rect>,
@@ -529,7 +529,7 @@ impl TextActions {
     /// Redact text: a black box over each line of the words in `range`, grown by
     /// [`REDACT_PADDING`] and moved by `origin`, all of them one undo step. Says
     /// [`SELECTION_REDACTED`].
-    pub fn redact_selection(
+    pub(crate) fn redact_selection(
         &self,
         doc: &mut Document,
         origin: PointF,
@@ -591,7 +591,7 @@ fn redactions_where(doc: &Document, keep: impl Fn(&RectF) -> bool) -> Vec<Object
 
 /// Remove redaction: takes away every redaction of `doc` that touches `rect` (a point is
 /// a rectangle of no size; edges count), as one undo step. Says [`SELECTION_UNREDACTED`].
-pub fn remove_redactions_under(doc: &mut Document, rect: RectF) -> &'static str {
+pub(crate) fn remove_redactions_under(doc: &mut Document, rect: RectF) -> &'static str {
     let ids = redactions_where(doc, |r| {
         r.left <= rect.right && rect.left <= r.right && r.top <= rect.bottom && rect.top <= r.bottom
     });
@@ -602,7 +602,7 @@ pub fn remove_redactions_under(doc: &mut Document, rect: RectF) -> &'static str 
 /// Remove all redactions: takes away every redaction of `doc`, the rest of the drawing
 /// staying, as one undo step. Says [`ALL_REDACTIONS_REMOVED`], or [`NOTHING_TO_REDACT`]
 /// when there was none (then no step is added).
-pub fn remove_all_redactions(doc: &mut Document) -> &'static str {
+pub(crate) fn remove_all_redactions(doc: &mut Document) -> &'static str {
     let ids = redactions_where(doc, |_| true);
     if doc.remove_many(&ids) == 0 {
         NOTHING_TO_REDACT

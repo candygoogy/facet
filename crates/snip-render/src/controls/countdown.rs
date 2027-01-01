@@ -23,7 +23,7 @@ use crate::painter::{Backdrop, Painter, TextAlign, TextStyle};
 /// How many seconds the countdown counts.
 pub const COUNTDOWN_SECONDS: u8 = 3;
 /// The disc's diameter, in DIPs.
-pub const COUNTDOWN_DISC_DIP: f32 = 96.0;
+pub(crate) const COUNTDOWN_DISC_DIP: f32 = 96.0;
 /// The ring: its width, and its centre line's distance inside the disc's edge, in DIPs
 /// (radius 40 in 48), clear of the edge.
 const RING_DIP: f32 = 3.0;

@@ -11,13 +11,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use serde_json::Value;
 
 /// Pure logic crates that must stay free of Windows bindings.
-pub const PURE_CRATES: &[&str] = &["snip-geometry", "snip-draw", "snip-text"];
+pub(crate) const PURE_CRATES: &[&str] = &["snip-geometry", "snip-draw", "snip-text"];
 
 /// Network, TLS and async-runtime client crates forbidden anywhere in the workspace graph.
 ///
 /// Mirrors `[bans]` in `deny.toml`. `http` is intentionally excluded because
 /// `gpui-pre-http-client` pulls it transitively for its trait types.
-pub const FORBIDDEN_NETWORK: &[&str] = &[
+pub(crate) const FORBIDDEN_NETWORK: &[&str] = &[
     "reqwest",
     "ureq",
     "hyper",
@@ -44,7 +44,7 @@ pub struct Violation {
 }
 
 /// Whether `name` is a Windows API binding crate (`windows*` or `winapi*`).
-pub fn is_windows_crate(name: &str) -> bool {
+pub(crate) fn is_windows_crate(name: &str) -> bool {
     name == "windows"
         || name.starts_with("windows-")
         || name.starts_with("windows_")

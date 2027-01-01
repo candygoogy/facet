@@ -67,7 +67,7 @@ impl ZoneLog {
         Some(t?.saturating_duration_since(self.trigger?).as_millis() as u64)
     }
 
-    pub fn flight_sample(&mut self, now: Instant, moving: bool) {
+    pub(crate) fn flight_sample(&mut self, now: Instant, moving: bool) {
         if let Some(previous) = self.last_flight {
             let gap = now.saturating_duration_since(previous);
             self.flight_gap = Some(self.flight_gap.unwrap_or_default().max(gap));
@@ -76,7 +76,7 @@ impl ZoneLog {
         self.last_flight = moving.then_some(now);
     }
 
-    pub fn stop_dark(&mut self, now: Instant) {
+    pub(crate) fn stop_dark(&mut self, now: Instant) {
         if let Some((start, why)) = self.dark.take() {
             let elapsed = now.saturating_duration_since(start);
             if self.longest.is_none_or(|(old, _)| elapsed > old) {
@@ -120,13 +120,13 @@ impl ZoneLog {
         }
     }
 
-    pub fn dark_ms(&self) -> Option<u64> {
+    pub(crate) fn dark_ms(&self) -> Option<u64> {
         self.longest.map(|(d, _)| d.as_millis() as u64)
     }
-    pub fn dark_reason(&self) -> Option<&'static str> {
+    pub(crate) fn dark_reason(&self) -> Option<&'static str> {
         self.longest.map(|(_, r)| r)
     }
-    pub fn wake_failed(&self) -> bool {
+    pub(crate) fn wake_failed(&self) -> bool {
         self.wake_failed.load(Ordering::Relaxed)
     }
 

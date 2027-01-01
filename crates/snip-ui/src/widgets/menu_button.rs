@@ -86,7 +86,7 @@ impl MenuButton {
 
     /// Dims the button's glyph to [`crate::widgets::title_bar::DEACTIVATED_OPACITY`] (`0.5`)
     /// when the window is inactive (unless hovered, pressed, or open), matching title-bar chrome.
-    pub fn dim_when_inactive(mut self) -> MenuButton {
+    pub(crate) fn dim_when_inactive(mut self) -> MenuButton {
         self.dim_inactive = true;
         self
     }
@@ -101,7 +101,7 @@ impl MenuButton {
     }
 
     /// The unified Facet menu this button opens, anchored at `anchor` below the button.
-    pub fn facet_menu(
+    pub(crate) fn facet_menu(
         self,
         anchor: Anchor,
         width: f32,

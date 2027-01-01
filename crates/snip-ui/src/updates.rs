@@ -29,13 +29,13 @@ use crate::client::{CoreLink, SettingsStore};
 /// Facet's website, for "Check for updates" while the switch is off.
 pub const WEBSITE: &str = "https://github.com/candygoogy/facet/releases/latest";
 /// The words on the buttons of a new version, in Home and in Settings.
-pub const DOWNLOAD: &str = "Download";
+pub(crate) const DOWNLOAD: &str = "Download";
 /// See [`DOWNLOAD`]: the running download, or an installation that waits.
 pub const CANCEL: &str = "Cancel";
 /// See [`DOWNLOAD`].
 pub const INSTALL: &str = "Install";
 /// See [`DOWNLOAD`]: the link to the release page.
-pub const NEWS: &str = "See what\u{2019}s new";
+pub(crate) const NEWS: &str = "See what\u{2019}s new";
 /// How long a window has been in front before the once-a-day look starts.
 pub const QUIET: Duration = Duration::from_secs(2);
 /// The shortest time between two looks nobody asked for, in seconds (the updater's own).
@@ -221,7 +221,7 @@ fn size_line(size: u64) -> SharedString {
 impl Now {
     /// Whether both say the same but for how far a download is: the one replaces the other in
     /// place, with no fade.
-    pub fn same_kind(&self, other: &Now) -> bool {
+    pub(crate) fn same_kind(&self, other: &Now) -> bool {
         match (self, other) {
             (Now::Downloading { version: a, .. }, Now::Downloading { version: b, .. }) => a == b,
             _ => self == other,
@@ -308,7 +308,7 @@ fn newer(version: &str) -> Option<SharedString> {
 }
 
 /// The release page of `version`; `None` for anything that is no plain version number.
-pub fn release_page(version: &str) -> Option<String> {
+pub(crate) fn release_page(version: &str) -> Option<String> {
     let [a, b, c] = version_parts(version)?;
     Some(format!(
         "https://github.com/candygoogy/facet/releases/tag/v{a}.{b}.{c}"
@@ -723,7 +723,7 @@ impl Updates {
     }
 
     /// "See what's new": the release page.
-    pub fn show_news(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn show_news(&mut self, cx: &mut Context<Self>) {
         if let Some(page) = self.offer.as_ref().and_then(|o| release_page(&o.version)) {
             self.open(page, cx);
         }

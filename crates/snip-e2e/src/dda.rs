@@ -348,7 +348,7 @@ fn read_region(
 
 /// Copies `size.w * 4` bytes per row out of a pitched D3D11 staging buffer into a tight BGRA
 /// `Vec<u8>`.
-pub fn copy_pitched_rows(src: &[u8], size: Size, pitch: usize) -> Vec<u8> {
+pub(crate) fn copy_pitched_rows(src: &[u8], size: Size, pitch: usize) -> Vec<u8> {
     let row_bytes = size.w as usize * 4;
     let mut out = Vec::with_capacity(row_bytes * size.h as usize);
     for y in 0..size.h as usize {

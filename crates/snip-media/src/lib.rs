@@ -41,7 +41,7 @@ pub use gif_export::{
     strip_thumbnails,
 };
 pub use player::{Player, PlayerSnapshot};
-pub use recorder::{Armed, MIN_FREE_BYTES, Recorder, RecorderHooks, Summary, THUMBNAIL_MAX};
+pub use recorder::{Armed, Recorder, RecorderHooks, Summary};
 pub use remux::{
     Destination, move_new, remux_by_copy, remux_to_plain, remux_unless, reserve_temporary,
     temporary_path,

@@ -267,7 +267,7 @@ fn shown(h: HWND, target_union: Option<Rect>) -> Option<Shown> {
 
 /// The most of a window's title read, in UTF-16 units: more than any message shows, and
 /// a bound on what another program can make Facet hold.
-pub const TITLE_MAX: usize = 256;
+pub(crate) const TITLE_MAX: usize = 256;
 
 fn title(h: HWND) -> String {
     // SAFETY: plain query.

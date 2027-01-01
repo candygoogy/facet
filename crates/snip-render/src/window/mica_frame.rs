@@ -21,9 +21,9 @@ use windows::core::PCWSTR;
 
 /// The client area's colour where the Mica would be, without Mica: Mica's base colours
 /// (SolidBackgroundFillColorBase, dark and light).
-pub const MICA_BASE_DARK: [u8; 4] = [0x20, 0x20, 0x20, 0xff];
+pub(crate) const MICA_BASE_DARK: [u8; 4] = [0x20, 0x20, 0x20, 0xff];
 /// See [`MICA_BASE_DARK`].
-pub const MICA_BASE_LIGHT: [u8; 4] = [0xf3, 0xf3, 0xf3, 0xff];
+pub(crate) const MICA_BASE_LIGHT: [u8; 4] = [0xf3, 0xf3, 0xf3, 0xff];
 
 /// The colour a frame's client area paints itself where the Mica would be, in theme
 /// `dark`: Mica's base colour; while a contrast theme is on, its Window colour, and then

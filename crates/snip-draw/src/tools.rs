@@ -66,7 +66,7 @@ pub enum BlurToolLook {
 
 impl BlurToolLook {
     /// The look of the blur this draws; `None` for a black box.
-    pub fn blur_look(self) -> Option<BlurLook> {
+    pub(crate) fn blur_look(self) -> Option<BlurLook> {
         match self {
             BlurToolLook::Blur => Some(BlurLook::Blur),
             BlurToolLook::Pixelate => Some(BlurLook::Pixelate),
@@ -175,13 +175,13 @@ pub enum Effect {
 }
 
 /// Picture pixels the pointer must move before the pen adds a point.
-pub const MIN_POINT_DISTANCE: f32 = 1.0;
+pub(crate) const MIN_POINT_DISTANCE: f32 = 1.0;
 
 /// How far from an object, in picture pixels, a press still lands on it.
-pub const HIT_TOLERANCE: f32 = 4.0;
+pub(crate) const HIT_TOLERANCE: f32 = 4.0;
 
 /// The smallest shape the Shapes tool adds, in picture pixels of drag.
-pub const MIN_SHAPE_DRAG: f32 = 3.0;
+pub(crate) const MIN_SHAPE_DRAG: f32 = 3.0;
 
 /// The tools' state between inputs.
 #[derive(Debug, Clone)]

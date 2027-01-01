@@ -126,9 +126,7 @@ pub use dialog::{
 };
 pub use error::WinError;
 pub use file_move::{long_form, move_new};
-pub use footprint::{
-    Footprint, PRINT_SCREEN, STARTUP, SystemSetting, registry_footprint, snapshot,
-};
+pub use footprint::{Footprint, PRINT_SCREEN, STARTUP, SystemSetting, snapshot};
 pub use frame::{
     ClientRect, client_rect, extended_frame, fit_work_area, primary_scale, register_class,
     set_client_rect, show_first_time, show_without_activation, window_rect,
@@ -143,8 +141,8 @@ pub use instance::{
 };
 pub use journal::{Journal, RegistryStore, RegistryType, Store, TestRegistryStore};
 pub use keys::{
-    DUMMY_VK, Decision, HookEvent, HotKeys, KeyCapture, KeyEvent, KeyMachine, KeyRouting,
-    KeyboardHook, OverlayKey, Trigger, Watchdog, is_modifier, remove_keyboard_hooks,
+    Decision, HookEvent, HotKeys, KeyCapture, KeyEvent, KeyMachine, KeyRouting, KeyboardHook,
+    OverlayKey, Trigger, Watchdog, is_modifier, remove_keyboard_hooks,
 };
 pub use mica::{
     MICA_ALT_BACKDROP, MICA_BACKDROP, apply_mica, backdrop_type, is_theme_change, set_dark_frame,
@@ -155,13 +153,13 @@ pub use pixels::sum_rows_u16;
 pub use process::{Liveness, end_programs_at, liveness, open_to_wait, wait_for_exit};
 pub use recycle::{RecycleError, recycle_file};
 pub use restart::{
-    CrashLog, MAX_RESTARTS, RESTART_WINDOW_SECS, RestartGuard, Started, catch_panic,
-    install_crash_handlers, install_crash_records, push_quoted, relaunch, relaunch_ids,
+    CrashLog, RESTART_WINDOW_SECS, RestartGuard, Started, catch_panic, install_crash_handlers,
+    install_crash_records, push_quoted, relaunch, relaunch_ids,
 };
 pub use save_failure::SaveFailure;
 pub use session::{
-    Away, AwayWatch, away_reason, register_session_notices, session_display_state,
-    session_is_locked, session_lock, session_notice_retry,
+    Away, AwayWatch, away_reason, register_session_notices, session_display_state, session_lock,
+    session_notice_retry,
 };
 pub use shell_surface::{
     ClientAreaAnimationGuard, ShellSurface, send_escape_to_shell, shell_surface_of,
@@ -184,7 +182,7 @@ pub use system::{
     raise_priority, recordings_folder, recordings_path, release_timer_resolution,
     restore_foreground_on_helper, scale_percent_of, screenshots_folder, set_dpi_awareness,
     show_in_folder, source_name, take_foreground, take_foreground_on_helper, theme_accent_colors,
-    transparency_effects_enabled, try_foreground, videos_folder, with_mta, work_area_of,
+    transparency_effects_enabled, try_foreground, with_mta, work_area_of,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use system::{

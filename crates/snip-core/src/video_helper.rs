@@ -22,7 +22,7 @@ use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject}
 use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
 /// The helper's file name, beside facet.exe, as `ui_helper`'s `facet-ui.exe`.
-pub const VIDEO_HELPER: &str = "facet-video.exe";
+pub(crate) const VIDEO_HELPER: &str = "facet-video.exe";
 
 /// How long a request waits for its pipe to appear: the helper just started makes it within
 /// a few tens of milliseconds.
@@ -245,7 +245,7 @@ fn queue_exit_wait<F: FnOnce() + Send + 'static>(wait: F) -> Result<(), F> {
 }
 
 /// Starts `facet-video.exe <args>` from facet.exe's folder, its handle kept.
-pub fn start_video_helper(args: &[&str]) -> Result<VideoChild, WinError> {
+pub(crate) fn start_video_helper(args: &[&str]) -> Result<VideoChild, WinError> {
     let exe = video_helper_path()
         .filter(|p| p.is_file())
         .ok_or(WinError::new("facet-video: not beside facet.exe", E_FAIL.0))?;
@@ -340,7 +340,7 @@ static WORKER: Mutex<Option<Sender<Job>>> = Mutex::new(None);
 /// and hands the answer to `reply` there, with the id of the helper's process that was
 /// reached. While nobody listens yet, it tries again for up to a second: a helper just
 /// started makes its pipe in that time. A `Report` only asks a helper already there.
-pub fn send_to_helper(
+pub(crate) fn send_to_helper(
     core_pipe: &str,
     r: VideoRequest,
     reply: impl FnOnce(Result<VideoReply, IpcError>, Option<u32>) + Send + 'static,

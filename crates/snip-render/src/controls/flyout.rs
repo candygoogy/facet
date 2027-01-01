@@ -278,7 +278,7 @@ const OFFSET: f32 = 4.0;
 /// The least space between a flyout or menu and the edges it is kept inside (the window's,
 /// the monitor's): the command row's own margin, so a menu under its last button lines up
 /// with it.
-pub const EDGE_MARGIN: f32 = 8.0;
+pub(crate) const EDGE_MARGIN: f32 = 8.0;
 /// The thickness ranges, in picture pixels.
 const PEN_RANGE: (f32, f32) = (1.0, 12.0);
 const HIGHLIGHTER_RANGE: (f32, f32) = (8.0, 40.0);

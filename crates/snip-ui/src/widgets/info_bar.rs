@@ -64,12 +64,12 @@ impl Cause {
 }
 
 /// The message for a cause nobody can act on.
-pub const SEE_THE_LOG: &str = "Something went wrong. The details are in Facet\u{2019}s log.";
+pub(crate) const SEE_THE_LOG: &str = "Something went wrong. The details are in Facet\u{2019}s log.";
 /// See [`Cause::DiskFull`].
 pub const DISK_FULL: &str = "The disk is full.";
 
 /// What a settings write that failed says (Settings, Welcome): one sentence per cause.
-pub fn settings_not_written(title: &'static str, e: &snip_settings::WriteError) -> Problem {
+pub(crate) fn settings_not_written(title: &'static str, e: &snip_settings::WriteError) -> Problem {
     use snip_settings::WriteError;
     let message = match e {
         WriteError::Broken => "Fix the errors in settings.toml, then try again.",
@@ -164,13 +164,13 @@ impl InfoBar {
 
     /// Announces `text` to screen readers as a live `Alert` (Critical) or `Status` (Caution/Info)
     /// region while the bar is not [`InfoBar::inert`].
-    pub fn accessible_text(mut self, text: impl Into<SharedString>) -> InfoBar {
+    pub(crate) fn accessible_text(mut self, text: impl Into<SharedString>) -> InfoBar {
         self.accessible = Some(text.into());
         self
     }
 
     /// Silences accessibility announcements while a bar is folding or fading away.
-    pub fn inert(mut self, inert: bool) -> InfoBar {
+    pub(crate) fn inert(mut self, inert: bool) -> InfoBar {
         self.inert = inert;
         self
     }

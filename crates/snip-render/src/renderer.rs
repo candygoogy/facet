@@ -84,7 +84,8 @@ mod zone_line;
 use crate::painter::{
     Backdrop, FormatCache, InkCache, Painter, PreviewLayers, Scratch, SharedFormats,
 };
-pub use dot::{Dot, DotOpacity, pulse_opacity};
+pub(crate) use dot::pulse_opacity;
+pub use dot::{Dot, DotOpacity};
 pub use hint_layer::{HintLayer, HintView};
 pub use selection_line::SelectionLine;
 pub use underlay::{UnderlayLayer, UnderlayUpdate};
@@ -2461,7 +2462,7 @@ impl Layers {
 
     /// Sets `underlay`'s hardware clip rectangle (window pixels; `None`: empty clip). Returns
     /// `Ok(true)` if the clip changed and needs a commit.
-    pub fn set_underlay_clip(&self, clip: Option<Rect>) -> Result<bool, WinError> {
+    pub(crate) fn set_underlay_clip(&self, clip: Option<Rect>) -> Result<bool, WinError> {
         let clip = clip.filter(|r| !r.is_empty());
         if self.underlay_clip.get() == clip {
             return Ok(false);
@@ -2479,7 +2480,7 @@ impl Layers {
     }
 
     /// Sets the underlay layer's opacity (`0.0` to `1.0`) from the next commit.
-    pub fn set_underlay(&self, opacity: f32) -> Result<(), WinError> {
+    pub(crate) fn set_underlay(&self, opacity: f32) -> Result<(), WinError> {
         let o = opacity.clamp(0.0, 1.0);
         set_opacity(&self.underlay, &self.underlay_effect, o)
             .map_err(win("render: Layers::set_underlay"))?;
@@ -3017,7 +3018,7 @@ impl Target {
     /// For a target painting into a virtual surface: lets go of the memory of every part
     /// but `keep` (surface pixels); those parts show nothing until painted again. Does
     /// nothing for other targets.
-    pub fn trim_surface(&self, keep: &[Rect]) -> Result<(), WinError> {
+    pub(crate) fn trim_surface(&self, keep: &[Rect]) -> Result<(), WinError> {
         let Some(v) = self.surface.as_ref().and_then(|s| s.trim.as_ref()) else {
             return Ok(());
         };

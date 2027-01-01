@@ -88,7 +88,10 @@ impl Segmented {
     }
 
     /// Called with the index of a choice made by a click or an arrow key.
-    pub fn on_select(mut self, f: impl Fn(usize, &mut Window, &mut App) + 'static) -> Segmented {
+    pub(crate) fn on_select(
+        mut self,
+        f: impl Fn(usize, &mut Window, &mut App) + 'static,
+    ) -> Segmented {
         self.on_select = Some(Rc::new(f));
         self
     }
@@ -107,7 +110,7 @@ fn label_width(label: &'static str, window: &Window) -> f32 {
 }
 
 /// Test lookup of the raised thumb (`VisualTestContext::debug_bounds`).
-pub const THUMB_SELECTOR: &str = "segmented-thumb";
+pub(crate) const THUMB_SELECTOR: &str = "segmented-thumb";
 
 /// A key for one indexed segment's moving value.
 fn key_ix(id: &ElementId, prefix: &'static str, ix: usize) -> ElementId {

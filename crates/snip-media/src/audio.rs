@@ -38,21 +38,21 @@ use crate::timeline::{TICKS_PER_SECOND, Ticks};
 /// Sample rate of everything [`AudioCapture::read`] returns.
 pub const RATE: u32 = 48_000;
 /// Channels of everything [`AudioCapture::read`] returns (interleaved).
-pub const CHANNELS: u16 = 2;
+pub(crate) const CHANNELS: u16 = 2;
 /// Packets reach [`AudioCapture`] some milliseconds after their time; sound read before it
 /// arrived is silence. Reading `now() - READ_BEHIND` leaves time for delivery.
 /// At Stop, read up to the stop time once the last packets are in.
-pub const READ_BEHIND: Ticks = 3 * TICKS_PER_SECOND / 10;
+pub(crate) const READ_BEHIND: Ticks = 3 * TICKS_PER_SECOND / 10;
 /// A packet that starts within this many frames (20 ms) of the previous one's end is joined on.
-pub const STITCH: i64 = RATE as i64 / 50;
+pub(crate) const STITCH: i64 = RATE as i64 / 50;
 /// Packets placed further ahead than this (10 s) are a bad timestamp and are dropped.
 const AHEAD_LIMIT: i64 = RATE as i64 * 10;
 /// After a device change, how often a failed re-open is tried again.
 pub const RETRY: Ticks = TICKS_PER_SECOND / 2;
 /// A source still silent this long after a device change counts as lost sound.
-pub const GRACE: Ticks = 3 * TICKS_PER_SECOND;
+pub(crate) const GRACE: Ticks = 3 * TICKS_PER_SECOND;
 /// `read` never reaches further than this past the clock: a guard against a wild `until`.
-pub const READ_AHEAD_LIMIT: Ticks = TICKS_PER_SECOND;
+pub(crate) const READ_AHEAD_LIMIT: Ticks = TICKS_PER_SECOND;
 
 /// Why a source gives silence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -393,7 +393,7 @@ impl AudioCapture {
     }
 
     /// Shares the microphone's level through `level` from now on ([`MicLevel`]).
-    pub fn with_mic_level(mut self, level: MicLevel) -> AudioCapture {
+    pub(crate) fn with_mic_level(mut self, level: MicLevel) -> AudioCapture {
         self.mic_level = level;
         self
     }
@@ -410,7 +410,7 @@ impl AudioCapture {
     }
 
     /// The microphone's state.
-    pub fn microphone_state(&self) -> AudioSourceState {
+    pub(crate) fn microphone_state(&self) -> AudioSourceState {
         self.lanes[1].state
     }
 
@@ -487,7 +487,7 @@ impl AudioCapture {
 
     /// Like [`AudioCapture::read`], writing into caller-owned `out` (`out.clear()` first) so
     /// steady-state recording loops reuse a scratch buffer with zero heap allocations per tick.
-    pub fn read_into(&mut self, until: Ticks, out: &mut Vec<f32>) {
+    pub(crate) fn read_into(&mut self, until: Ticks, out: &mut Vec<f32>) {
         out.clear();
         let now = self.endpoints.now();
         let until = until.min(now.saturating_add(READ_AHEAD_LIMIT));
@@ -524,7 +524,7 @@ impl AudioCapture {
 
     /// Advances the read position to `until` without allocating, copying, or mixing output
     /// samples. Still refreshes sources, handles device changes, and updates [`MicLevel`].
-    pub fn discard_until(&mut self, until: Ticks) {
+    pub(crate) fn discard_until(&mut self, until: Ticks) {
         let now = self.endpoints.now();
         let until = until.min(now.saturating_add(READ_AHEAD_LIMIT));
         self.refresh(now);
@@ -546,7 +546,7 @@ impl AudioCapture {
     /// `quiet` (system sound gives no packets while nothing plays).
     /// A hurried source ([`AudioCapture::hurry`]) counts as quiet only once it has handed over
     /// what it held at the hurry.
-    pub fn caught_up(&mut self, at: Ticks, quiet: Ticks) -> bool {
+    pub(crate) fn caught_up(&mut self, at: Ticks, quiet: Ticks) -> bool {
         // Asked before the packets are taken: a stream settled by then has sent them all.
         let settled = self
             .lanes
@@ -565,7 +565,7 @@ impl AudioCapture {
 
     /// At Stop, before waiting for [`AudioCapture::caught_up`]: every open source hands over
     /// what it holds at once and then polls at short intervals ([`AudioStream::hurry`]).
-    pub fn hurry(&mut self) {
+    pub(crate) fn hurry(&mut self) {
         self.hurried = true;
         for lane in &mut self.lanes {
             if let Some(s) = lane.stream.as_mut() {
@@ -584,7 +584,7 @@ impl AudioCapture {
     /// Whether a wanted source was silent for a reason other than Off (drives "Your video
     /// was saved without sound"). A device change counts only once the source has stayed
     /// silent for [`GRACE`], or while it is still silent (asked at Stop).
-    pub fn lost_sound(&self) -> bool {
+    pub(crate) fn lost_sound(&self) -> bool {
         self.lost || self.lanes.iter().any(|l| l.changed_in_clip)
     }
 

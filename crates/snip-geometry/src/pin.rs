@@ -10,28 +10,28 @@
 use crate::{Point, Rect, Size};
 
 /// The zoom factor one wheel notch multiplies or divides by: the editor's step.
-pub const PIN_ZOOM_STEP: f32 = 1.1;
+pub(crate) const PIN_ZOOM_STEP: f32 = 1.1;
 /// The smallest zoom, 10 %, for a picture large enough ([`pin_min_zoom`]).
-pub const PIN_MIN_ZOOM: f32 = 0.1;
+pub(crate) const PIN_MIN_ZOOM: f32 = 0.1;
 /// The shortest a pin's short side gets by zooming out, in DIPs: small enough to tuck away,
 /// large enough to grab, read and close ([`pin_min_zoom`]).
-pub const PIN_MIN_SIDE_DIP: f32 = 48.0;
+pub(crate) const PIN_MIN_SIDE_DIP: f32 = 48.0;
 /// The largest zoom, 800 %.
 pub const PIN_MAX_ZOOM: f32 = 8.0;
 /// Opacity changes by this many percent a wheel notch (Shift+wheel, the thumb wheel).
-pub const PIN_OPACITY_STEP: u8 = 10;
+pub(crate) const PIN_OPACITY_STEP: u8 = 10;
 /// One notch of a mouse wheel, in wheel units (Windows' `WHEEL_DELTA`).
-pub const PIN_WHEEL_NOTCH: i32 = 120;
+pub(crate) const PIN_WHEEL_NOTCH: i32 = 120;
 /// How many wheel units gather at 100 % before the zoom leaves it (half a notch): the stop
 /// at the picture's own size, felt as a small detent.
-pub const PIN_DETENT_UNITS: i32 = 60;
+pub(crate) const PIN_DETENT_UNITS: i32 = 60;
 /// The faintest a pin gets, in percent: never invisible, so never lost.
 pub const PIN_MIN_OPACITY: u8 = 20;
 /// How much of a pin a drag keeps on the desktop, in DIPs, so it can be grabbed back.
 pub const PIN_GRAB_DIP: i32 = 24;
 /// After a display change, a pin with less than this much on a monitor (in DIPs, each
 /// side) is moved onto the nearest monitor.
-pub const PIN_MIN_VISIBLE_DIP: i32 = 48;
+pub(crate) const PIN_MIN_VISIBLE_DIP: i32 = 48;
 
 /// The smallest zoom of a pin of `picture` on a monitor at `scale_percent`: its short side
 /// stays at least [`PIN_MIN_SIDE_DIP`], never under [`PIN_MIN_ZOOM`]; a picture already
@@ -144,7 +144,7 @@ pub fn pin_windows(view: Rect, screen: Rect, margin: i32) -> (Rect, Rect) {
 
 /// Whether a pin's view `view` is larger than `screen` either way, so it shows only its part
 /// on `screen` ([`pin_windows`]).
-pub fn pin_clipped(view: Rect, screen: Rect) -> bool {
+pub(crate) fn pin_clipped(view: Rect, screen: Rect) -> bool {
     view.width() > screen.width() || view.height() > screen.height()
 }
 

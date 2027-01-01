@@ -24,7 +24,7 @@ use snip_media::{Summary, TICKS_PER_SECOND};
 /// file is finished).
 pub use snip_ipc::ALREADY_RUNNING;
 /// A command that needs a recording when none runs.
-pub const NOT_RECORDING: &str = "No recording is running";
+pub(crate) const NOT_RECORDING: &str = "No recording is running";
 /// A command that does not apply in the current state (a pause while counting down, a
 /// late countdown second).
 pub const NOT_NOW: &str = "Not possible now";
@@ -248,7 +248,8 @@ impl Session {
     }
 
     /// The clocks run: recording or paused.
-    pub fn is_running(&self) -> bool {
+    #[expect(dead_code, reason = "unused, pending separate removal")]
+    pub(crate) fn is_running(&self) -> bool {
         matches!(
             self.state,
             RecState::Recording { .. } | RecState::Paused { .. }

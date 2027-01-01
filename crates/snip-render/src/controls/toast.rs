@@ -38,16 +38,16 @@ use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT
 use crate::renderer::Renderer;
 
 /// What the toast says: Snipping Tool's `ToastFirstLine`, as on the card.
-pub const TOAST_TEXT: &str = "Screenshot copied to clipboard";
+pub(crate) const TOAST_TEXT: &str = "Screenshot copied to clipboard";
 /// What the toast says when the screenshot was auto-saved as well.
-pub const TOAST_TEXT_SAVED: &str = "Screenshot copied and saved";
+pub(crate) const TOAST_TEXT_SAVED: &str = "Screenshot copied and saved";
 
 /// What the toast says when the colour picker's value was copied (`ColorPicker/ConfirmationMessage`).
-pub const TOAST_TEXT_COLOUR: &str = "Colour copied";
+pub(crate) const TOAST_TEXT_COLOUR: &str = "Colour copied";
 
 /// What the toast says after Windows' own Alt+PrtScn copied the active window (not in Snipping
 /// Tool).
-pub const TOAST_TEXT_WINDOW: &str = "Window copied to clipboard";
+pub(crate) const TOAST_TEXT_WINDOW: &str = "Window copied to clipboard";
 
 /// What the toast says after copying a picture as a PNG file.
 pub const TOAST_TEXT_PNG_FILE: &str = "PNG file copied to clipboard";
@@ -60,7 +60,7 @@ pub const TOAST_TEXT_NO_PICTURE: &str = "There\u{2019}s no picture on the clipbo
 
 /// What the toast says when the Text extractor copied an area's text (Scan
 /// text's own `QR_TEXT_COPIED`, "Text copied").
-pub const TOAST_TEXT_TEXT: &str = snip_text::QR_TEXT_COPIED;
+pub(crate) const TOAST_TEXT_TEXT: &str = snip_text::QR_TEXT_COPIED;
 
 /// What the capture overlay says in Window mode while there is no window to pick
 /// (`WindowSelectionFailed/ErrorMessage`): a lasting note under the capture bar
@@ -249,18 +249,19 @@ pub struct ToastMessage<'a> {
 /// linearly over [`TOAST_ENTER_FADE`]; after its hold it fades out evenly over
 /// [`TOAST_LEAVE`] without moving (on Fluent's accelerate the
 /// fade hung, then snapped).
-pub const TOAST_ENTER_DIP: f32 = 12.0;
+pub(crate) const TOAST_ENTER_DIP: f32 = 12.0;
 /// See [`TOAST_ENTER_DIP`].
-pub const TOAST_ENTER_MOVE: Duration =
+pub(crate) const TOAST_ENTER_MOVE: Duration =
     Duration::from_millis(snip_geometry::design::motion::NORMAL_MS);
 /// See [`TOAST_ENTER_DIP`].
-pub const TOAST_ENTER_FADE: Duration =
+pub(crate) const TOAST_ENTER_FADE: Duration =
     Duration::from_millis(snip_geometry::design::motion::MOVING_FADE_MS);
 /// See [`TOAST_ENTER_DIP`].
-pub const TOAST_LEAVE: Duration = Duration::from_millis(snip_geometry::design::motion::FAST_MS);
+pub(crate) const TOAST_LEAVE: Duration =
+    Duration::from_millis(snip_geometry::design::motion::FAST_MS);
 /// Between a bar and its toast, in DIPs: the gap snip keeps between a toolbar and its
 /// selection.
-pub const BAR_TOAST_GAP_DIP: f32 = 8.0;
+pub(crate) const BAR_TOAST_GAP_DIP: f32 = 8.0;
 
 /// Distance from the top of the work area, in DIPs.
 const TOP_DIP: f32 = 16.0;
@@ -493,7 +494,7 @@ pub(super) const TOAST_ENTER_MOTION: Duration = TOAST_ENTER_FADE;
 /// menu opened, the Windows way): it fades out from there as after its hold, from the
 /// opacity it had and where it was, without moving. Without "Animation effects" it is all
 /// there at once for its hold (or until dismissed), then gone.
-pub fn toast_motion(
+pub(crate) fn toast_motion(
     since: Duration,
     hold: Duration,
     dismissed: Option<Duration>,

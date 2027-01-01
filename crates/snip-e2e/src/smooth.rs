@@ -76,7 +76,7 @@ pub fn tone(actual: [u8; 4], expected: [u8; 4], channel: usize, dim_ratio: f32) 
 
 /// What dim the strip shows: the median ratio, on `channel`, of the pixels darker than
 /// [`BRIGHT_RATIO`]. [`DEFAULT_DIM_RATIO`] when fewer than 16 are.
-pub fn dim_ratio(actual: &[[u8; 4]], expected: &[[u8; 4]], channel: usize) -> f32 {
+pub(crate) fn dim_ratio(actual: &[[u8; 4]], expected: &[[u8; 4]], channel: usize) -> f32 {
     let mut r: Vec<f32> = actual
         .iter()
         .zip(expected)
@@ -105,7 +105,7 @@ pub enum Mark {
 }
 
 /// How far, on the channel, a pixel of [`Mark::Changed`] differs from the pattern.
-pub const CHANGED_BY: u8 = 3;
+pub(crate) const CHANGED_BY: u8 = 3;
 
 /// How to find runs in a strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -412,7 +412,7 @@ pub const CROSSING_NEAR_MS: f64 = 2.0;
 /// last frame, so no earlier crossing went unanswered, and lies at most 1.5
 /// refreshes before `b` (shown at the refresh after it). Every window that submitted a hover
 /// frame in the gap must show this, and at least one must; false without a trace near the gap.
-pub fn nothing_due(
+pub(crate) fn nothing_due(
     hover: &[Vec<HoverFrame>],
     (a, b): (f64, f64),
     crossings: &[f64],
@@ -468,7 +468,7 @@ pub fn nothing_due(
 /// or later, and no two presents in between lie more than `steps + 0.5` refreshes apart
 /// (`steps` from [`input_refreshes`]). It reads the present times alone, not whether each
 /// was shown: that is the compositor's part.
-pub fn snip_kept_pace(
+pub(crate) fn snip_kept_pace(
     chains: &[Vec<TracedFrame>],
     (a, b): (f64, f64),
     refresh: f64,
@@ -522,7 +522,13 @@ const INPUT_LOOKBACK: f64 = 3.0;
 /// two refreshes is the input's pace, not a late frame. With a move at least once per
 /// refresh (1 kHz, 8 kHz), or without moves (`moves` empty: animations), it is 1, the
 /// display's own pace.
-pub fn input_refreshes(moves: &[f64], window: (f64, f64), a: f64, b: f64, refresh: f64) -> u32 {
+pub(crate) fn input_refreshes(
+    moves: &[f64],
+    window: (f64, f64),
+    a: f64,
+    b: f64,
+    refresh: f64,
+) -> u32 {
     if moves.len() < 2 || !refresh.is_finite() || refresh <= 0.0 {
         return 1;
     }
@@ -1559,7 +1565,7 @@ pub fn frame_trace(text: &str) -> Vec<TraceSession> {
 /// the compositor's own clock. On a 240 Hz screen (`fix-sweep3`, 208 crossings) a frame
 /// handed over 0.15 ms or more before snip's next frame began was always shown with it,
 /// one 0.02 to 0.04 ms before never: the compositor's frame after took it.
-pub const CROSSING_HANDED_MARGIN_MS: f64 = 0.5;
+pub(crate) const CROSSING_HANDED_MARGIN_MS: f64 = 0.5;
 /// How far before the pointer's crossing, ms, snip's frame for it may begin: the crossing
 /// is timed when the move's `SendInput` call returned, and snip may take the move sooner.
 const CROSSING_EARLY_MS: f64 = 1.0;
@@ -1663,7 +1669,7 @@ const TRACE_PERIOD_TOL: f64 = 0.1;
 /// - its samples near the gap do not reach from `a` to `b`, or two of them disagree on the
 ///   refreshes between them by half a refresh or more (a refresh count that jumped);
 /// - its samples give a present two different refreshes.
-pub fn snip_on_time(
+pub(crate) fn snip_on_time(
     chains: &[Vec<TracedFrame>],
     (a, b): (f64, f64),
     refresh: f64,

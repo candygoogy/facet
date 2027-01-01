@@ -26,7 +26,7 @@ use gpui::{
 use crate::widgets::motion::NORMAL;
 
 /// Time scale of a discrete wheel notch: Facet's "normal" 250 ms.
-pub const WHEEL_DURATION: Duration = NORMAL;
+pub(crate) const WHEEL_DURATION: Duration = NORMAL;
 
 /// Positional tolerance (in logical pixels) below which an animation settles cleanly.
 const SETTLE_EPSILON: f32 = 0.25;
@@ -117,7 +117,7 @@ impl ScrollAnimator {
     /// `reduce_motion`, jumps straight to the target without animating.
     ///
     /// Returns `true` when the offset moved or an animation is active.
-    pub fn add_wheel_delta(
+    pub(crate) fn add_wheel_delta(
         &mut self,
         delta: f32,
         max_scroll: f32,
@@ -157,7 +157,7 @@ impl ScrollAnimator {
     /// cancelling any running wheel animation.
     ///
     /// Returns `true` if the offset changed.
-    pub fn apply_pixel_delta(&mut self, delta: f32, max_scroll: f32, now: Instant) -> bool {
+    pub(crate) fn apply_pixel_delta(&mut self, delta: f32, max_scroll: f32, now: Instant) -> bool {
         if self.active {
             self.step(now, max_scroll);
         }
@@ -217,18 +217,18 @@ impl ScrollAnimator {
 
     /// Adopts an external offset (scrollbar drag, page switch, `scroll_to_item`) immediately
     /// and stops any running animation.
-    pub fn snap_to(&mut self, offset: f32, max_scroll: f32, now: Instant) {
+    pub(crate) fn snap_to(&mut self, offset: f32, max_scroll: f32, now: Instant) {
         self.rest(clamp_offset(offset, max_scroll), Some(now));
     }
 
     /// Jumps any running animation directly to its clamped target (used when reduced motion
     /// turns on mid-scroll). Returns `true` if the offset changed.
-    pub fn finish_immediately(&mut self, max_scroll: f32) -> bool {
+    pub(crate) fn finish_immediately(&mut self, max_scroll: f32) -> bool {
         self.rest(clamp_offset(self.target, max_scroll), self.updated_at)
     }
 
     /// Clamps the active target and position after layout changes the scrollable extent.
-    pub fn clamp_bounds(&mut self, max_scroll: f32) {
+    pub(crate) fn clamp_bounds(&mut self, max_scroll: f32) {
         self.target = clamp_offset(self.target, max_scroll);
         self.position = clamp_offset(self.position, max_scroll);
         if self.active {

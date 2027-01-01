@@ -43,12 +43,11 @@ mod win_input;
 mod window_copy;
 
 pub use app::{
-    App, AppHandle, DATA_DIR_VAR, NO_SYSTEM_CHANGES_VAR, Options, TEST_REGISTRY_VAR, TrayIcon,
-    no_full_screen, ran_before, system_store, test_registry,
+    App, AppHandle, DATA_DIR_VAR, Options, TrayIcon, no_full_screen, ran_before, system_store,
+    test_registry,
 };
 pub use command::{
-    Command, LINK_ECHO, Switch, USAGE, UiWindow, link_is_echo, mode_from_name, name_from_mode,
-    parse_command, window_may_carry,
+    Command, Switch, USAGE, UiWindow, name_from_mode, parse_command, window_may_carry,
 };
 pub use editor::{MAX_ZOOM, Zoom, window_size};
 pub use editor_window::{AUTO_COPY_HOLD, Editor, EditorOptions, EditorRequest, PinSource};

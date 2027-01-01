@@ -67,7 +67,7 @@ pub struct Contrast {
 
 impl Contrast {
     /// The colours of `hc` as painting uses them.
-    pub fn from_system(hc: &HighContrastColors) -> Contrast {
+    pub(crate) fn from_system(hc: &HighContrastColors) -> Contrast {
         let bgra = |[r, g, b]: [u8; 3]| [b, g, r, 0xff];
         Contrast {
             window: bgra(hc.window),

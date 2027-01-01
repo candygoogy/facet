@@ -227,7 +227,7 @@ impl GameHudMetrics {
     }
 
     /// Pill rectangle of `width × height` pinned to the top-right anchor in window coordinates.
-    pub fn pill_rect(&self, width: f32, height: f32) -> RectF {
+    pub(crate) fn pill_rect(&self, width: f32, height: f32) -> RectF {
         RectF {
             left: self.anchor_right - width,
             top: self.anchor_top,
@@ -242,12 +242,16 @@ impl GameHudMetrics {
     }
 
     /// Collapsed `32 × 32 DIP` corner tile rectangle in window coordinates.
-    pub fn badge_rect(&self) -> RectF {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used only by this crate's tests")
+    )]
+    pub(crate) fn badge_rect(&self) -> RectF {
         self.pill_rect(self.badge_size, self.badge_size)
     }
 
     /// Measured width of `outcome`'s pill in physical pixels (`badge_size` for `Discarded`).
-    pub fn outcome_width(&self, outcome: GameHudOutcome) -> f32 {
+    pub(crate) fn outcome_width(&self, outcome: GameHudOutcome) -> f32 {
         match outcome.slot() {
             Some(i) => self.outcome_widths[i],
             None => self.badge_size,
@@ -255,12 +259,12 @@ impl GameHudMetrics {
     }
 
     /// Resting rectangle for `outcome` in window coordinates.
-    pub fn outcome_rect(&self, outcome: GameHudOutcome) -> RectF {
+    pub(crate) fn outcome_rect(&self, outcome: GameHudOutcome) -> RectF {
         self.pill_rect(self.outcome_width(outcome), self.pill_height)
     }
 
     /// Widest pill width among Start and all visible outcomes, in physical pixels.
-    pub fn max_pill_width(&self) -> f32 {
+    pub(crate) fn max_pill_width(&self) -> f32 {
         self.outcome_widths
             .into_iter()
             .fold(self.start_width.max(self.badge_size), f32::max)

@@ -36,6 +36,8 @@ mod renderer;
 pub mod window;
 
 pub use backdrop::{DIM_DARK_CENTER, DIM_RGB, dim_edge, dim_for_theme, vignette_t};
+#[cfg(test)]
+pub(crate) use controls::QUICK_LEAVE;
 pub use controls::preview::{
     CLIP_COPY, ClipWarning, MARKUP_AND_SHARE, PICTURE_DESCRIPTION, PREVIEW_BLEND, PreviewAction,
     PreviewBlend, PreviewButton, PreviewLayout, PreviewLooks, PreviewNote, PreviewView,
@@ -52,8 +54,8 @@ pub use controls::toast::{
     ToastSide, ToastText, ToastView, bar_toast, bar_toast_rect, bar_toast_replaced,
     hidden_window_name, hides_itself_line, kept_line, lasting_toast_clock, measure_toast_text,
     paint_bar_toast, paint_bar_toast_replacing, paint_toast, paint_toast_surface, toast_gone,
-    toast_layout, toast_leaves, toast_message_width, toast_motion, toast_moving, toast_rect,
-    toast_side, toast_text_width,
+    toast_layout, toast_leaves, toast_message_width, toast_moving, toast_rect, toast_side,
+    toast_text_width,
 };
 pub(crate) use controls::toast::{
     TOAST_ENTER_DIP, TOAST_ENTER_FADE, TOAST_ENTER_MOVE, TOAST_LEAVE,
@@ -65,30 +67,29 @@ pub use controls::{
     CropMotion, Crumb, DIALOG, ExtractorGlow, FLYOUT, FLYOUT_OPEN, FLYOUT_SLIDE_DIP, Flyout,
     FlyoutKind, FormatAction, FormatBar, FormatMenu, GLOW_FADE, Highlights, HintOpacity, KeyMatch,
     KeyTip, KeyTips, LOUPE, Lens, LensLook, LensMotion, LensView, LensZoom, LightFade, LineOpacity,
-    MAGNIFIER_CELLS, MARKS_EXIT_MS, MARKS_FADE, MARKS_GROW, MOVING_FADE, Magnifier, MagnifierView,
-    MarksGhost, Menu, MenuKey, Morph, Motion, Presence, QUICK_LEAVE, RECORD_MORPH_MS, RecordAction,
-    RecordMorph, START_OVER_AGAIN_HINT, START_OVER_HINT, SelectionAnimations, SelectionMotion,
-    Slider, Spring, StripMorph, TEXT_LAYER_REACH_PX, TIP, TextMenuItem, TextMenuKind, TextTools,
-    ToolKeys, ToolbarKind, Tooltip, UNFOLD, WordLines, WordRange, ZOOM_SLIDER_END, ZoneLineView,
-    access_keys, appear_curves, appear_out_px, bar_appearing, bar_key_tips, capture_bar,
-    cells_around, chip_tooltip, color_picker_bar, color_picker_bar_for, command_row,
-    command_row_min_height, command_row_min_width, conic_colour, crop_toolbar, editor_picker_bar,
-    extractor_bar, extractor_glow, flyout, flyout_offset, format_hex, hint_at_zone, hint_beside,
-    hint_runs_width, hint_text_width, lens, magnifier, marks_leave, markup_toolbar,
-    markup_toolbar_with_pin, menu_keys, paint_bar, paint_bar_with, paint_canvas_faded,
-    paint_chip_with, paint_command_row, paint_crop_with, paint_flyout, paint_flyout_with,
-    paint_magnifier, paint_picture_edge_faded, paint_picture_shadow, paint_text_layer_faded,
-    paint_tooltip, paint_tooltip_tabular, paint_tooltip_with, pin_rect_at_zone, place_qr_row,
-    place_toolbar, prepare_hint, qr_chip, quick_leave, record_morph_share, refresh_cells,
-    text_menu, tooltip_above, tooltip_for,
+    MAGNIFIER_CELLS, MARKS_EXIT_MS, MARKS_FADE, MOVING_FADE, Magnifier, MagnifierView, MarksGhost,
+    Menu, MenuKey, Morph, Motion, Presence, RECORD_MORPH_MS, RecordAction, RecordMorph,
+    START_OVER_AGAIN_HINT, START_OVER_HINT, SelectionAnimations, SelectionMotion, Slider, Spring,
+    StripMorph, TEXT_LAYER_REACH_PX, TIP, TextMenuItem, TextMenuKind, TextTools, ToolKeys,
+    ToolbarKind, Tooltip, UNFOLD, WordLines, WordRange, ZOOM_SLIDER_END, ZoneLineView, access_keys,
+    appear_curves, appear_out_px, bar_appearing, bar_key_tips, capture_bar, cells_around,
+    chip_tooltip, color_picker_bar, color_picker_bar_for, command_row, command_row_min_height,
+    command_row_min_width, conic_colour, crop_toolbar, editor_picker_bar, extractor_bar,
+    extractor_glow, flyout, flyout_offset, format_hex, hint_at_zone, hint_beside, hint_runs_width,
+    hint_text_width, lens, magnifier, marks_leave, markup_toolbar, markup_toolbar_with_pin,
+    menu_keys, paint_bar, paint_bar_with, paint_canvas_faded, paint_chip_with, paint_command_row,
+    paint_crop_with, paint_flyout, paint_flyout_with, paint_magnifier, paint_picture_edge_faded,
+    paint_picture_shadow, paint_text_layer_faded, paint_tooltip, paint_tooltip_tabular,
+    paint_tooltip_with, pin_rect_at_zone, place_qr_row, place_toolbar, prepare_hint, qr_chip,
+    quick_leave, record_morph_share, refresh_cells, text_menu, tooltip_above, tooltip_for,
 };
 pub use controls::{
-    BORDER_DIP, BORDER_FADE_MS, BORDER_REACH_PX, COUNTDOWN_DISC_DIP, COUNTDOWN_SECONDS,
-    CountdownFrame, MicMeter, PULSE_FRAME_MS, RECORD_BAR_NAME, RecMic, RecordBarState,
-    RecordBarView, StartBarState, border_opacity, border_rect, countdown_frame, countdown_leave,
-    countdown_rect, countdown_zero, format_elapsed, mic_cell, paint_border, paint_countdown,
-    paint_mic_cell, paint_record_bar, paint_time_slot, paused_word_share, record_bar, record_dot,
-    size_text, start_bar, start_size, time_slot_repaint_ms,
+    BORDER_FADE_MS, BORDER_REACH_PX, COUNTDOWN_SECONDS, CountdownFrame, MicMeter, RECORD_BAR_NAME,
+    RecMic, RecordBarState, RecordBarView, StartBarState, border_opacity, border_rect,
+    countdown_frame, countdown_leave, countdown_rect, countdown_zero, format_elapsed, mic_cell,
+    paint_border, paint_countdown, paint_mic_cell, paint_record_bar, paint_time_slot,
+    paused_word_share, record_bar, record_dot, size_text, start_bar, start_size,
+    time_slot_repaint_ms,
 };
 pub use controls::{
     BUTTON_BLEND, BarLooks, FlyoutLooks, Looks, Pace, ScalarBlend, SwitchMotion, button_pace,
@@ -156,7 +157,7 @@ pub use painter::{
     caption_size,
 };
 #[cfg(feature = "test-support")]
-pub use picture_test::{assert_picture, write_picture, write_readme_still};
+pub use picture_test::{assert_picture, write_readme_still};
 pub use pin_chrome::{
     ChromeLook, PIN_HINT, PIN_THROUGH_TIP, PinChrome, pin_badge, pin_chrome_margin,
     pin_close_button, text_on_accent,

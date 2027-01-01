@@ -64,14 +64,11 @@ use crate::widgets::scrollbar::ScrollBar;
 use crate::widgets::smooth_scroll::SmoothScroll;
 
 pub(crate) use general::{START_AT_SIGN_IN, START_AT_SIGN_IN_DESCRIPTION};
-pub use shortcuts::{
-    ALWAYS_AFTER_SETUP, KEY_AFTER_SETUP, KeySource, Listening, always_line, always_selector,
-    failed_line, failed_selector,
-};
+pub use shortcuts::{KeySource, Listening, always_selector, failed_line, failed_selector};
 pub(crate) use shortcuts::{PRINT_SCREEN_DESCRIPTION, PRINT_SCREEN_TITLE, Which, spaced};
 
 /// Fixed navigation pane width, in DIPs.
-pub const NAV_WIDTH: f32 = 220.0;
+pub(crate) const NAV_WIDTH: f32 = 220.0;
 /// The width of every drop-down, in DIPs.
 const SELECT_WIDTH: f32 = 200.0;
 /// Maximum content width of a settings page so switches stay near their labels on wide monitors.
@@ -85,7 +82,7 @@ pub const PROBLEM_SELECTOR: &str = "settings-problem";
 /// See [`PROBLEM_SELECTOR`]: its Try again, which writes the change again.
 pub const RETRY_SELECTOR: &str = "settings-retry";
 /// See [`PROBLEM_SELECTOR`]: the title of a change that could not be written.
-pub const NOT_SAVED: &str = "Couldn\u{2019}t save the change";
+pub(crate) const NOT_SAVED: &str = "Couldn\u{2019}t save the change";
 
 /// Test lookup of the bar shown while first run isn't done, and of its "Finish setup".
 pub const SETUP_SELECTOR: &str = "settings-setup";
@@ -96,7 +93,7 @@ pub const FINISH_SETUP_SELECTOR: &str = "settings-finish-setup";
 pub const BACK_SELECTOR: &str = "settings-back";
 
 /// The back button's name and tooltip (WinUI's).
-pub const BACK: &str = "Back";
+pub(crate) const BACK: &str = "Back";
 
 /// Test lookup of the line under the page title while the page is scrolled.
 pub const PAGE_EDGE_SELECTOR: &str = "settings-page-edge";

@@ -3399,7 +3399,7 @@ pub fn size_label_at(text: &str, selection: Rect, monitor_top: i32, scale_percen
 
 /// The alpha of the dim `dim` (0.0 to 1.0), as painted and as the compositor's dim
 /// surface holds it.
-pub fn dim_alpha(dim: f32) -> u8 {
+pub(crate) fn dim_alpha(dim: f32) -> u8 {
     (dim.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
@@ -3760,7 +3760,7 @@ impl UnderlayFootprint {
 
     /// The selection clip intersected with this monitor (virtual-desktop pixels), if
     /// anything shows on this monitor.
-    pub fn clip_on_monitor(&self) -> Option<Rect> {
+    pub(crate) fn clip_on_monitor(&self) -> Option<Rect> {
         if self.is_empty() {
             return None;
         }
@@ -5671,7 +5671,13 @@ fn drawing_runs(points: &[Point], area: Rect, reach: f32) -> Vec<(std::ops::Rang
 /// handles. The editor's crop rectangle has it. While they come in or go, the brackets and
 /// handles are grown by `grow` (0.0 to 1.0) as a selected rectangle's grow out of its
 /// corners, and every mark is at `opacity`; both 1.0 at rest.
-pub fn paint_selection_marks(p: &mut Painter<'_>, r: Rect, scale: u32, grow: f32, opacity: f32) {
+pub(crate) fn paint_selection_marks(
+    p: &mut Painter<'_>,
+    r: Rect,
+    scale: u32,
+    grow: f32,
+    opacity: f32,
+) {
     let px = |dip: f32| dip_to_px(dip, scale) as f32;
     let marks = selection_marks_style(scale, false);
     let line = selection_outline_line(r, marks.width, false);

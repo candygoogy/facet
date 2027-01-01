@@ -504,7 +504,7 @@ pub fn failed_selector(shortcut: &str) -> String {
 }
 
 /// Where "Always use this tool for Win+Shift+S" stands, in words.
-pub fn always_line(always: &Always) -> String {
+pub(crate) fn always_line(always: &Always) -> String {
     match always {
         Always::On => "On".to_owned(),
         Always::Off => "Off".to_owned(),
@@ -519,9 +519,9 @@ pub fn always_line(always: &Always) -> String {
 
 /// The "always" switch's line while it is on and first run isn't done: Core applies it with
 /// the rest of the setup.
-pub const ALWAYS_AFTER_SETUP: &str = "Applies when you finish setup";
+pub(crate) const ALWAYS_AFTER_SETUP: &str = "Applies when you finish setup";
 /// The screenshot key's line while first run isn't done.
-pub const KEY_AFTER_SETUP: &str = "Works once you finish setup";
+pub(crate) const KEY_AFTER_SETUP: &str = "Works once you finish setup";
 
 /// Test lookup of the "always" switch's state: `on`, `needs-step`, `off`, `failed`,
 /// `after-setup` while first run isn't done, or `unknown` while Core hasn't said.
@@ -878,7 +878,7 @@ fn powertoys_line(m: &Model) -> Option<String> {
 }
 
 /// Test lookup of the note [`powertoys_line`] makes.
-pub const POWERTOYS_SELECTOR: &str = "shortcuts-powertoys-picker";
+pub(crate) const POWERTOYS_SELECTOR: &str = "shortcuts-powertoys-picker";
 
 /// The PowerToys note under the colour picker's key, in an InfoBar that unfolds as it
 /// comes and folds away, its line kept, when it goes.

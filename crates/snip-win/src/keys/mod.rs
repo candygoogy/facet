@@ -11,7 +11,7 @@ pub use capture::KeyCapture;
 pub(crate) use hook::send_own_key;
 pub use hook::{HookEvent, KeyRouting, KeyboardHook, remove_keyboard_hooks};
 pub use hotkey::HotKeys;
-pub use machine::{DUMMY_VK, Decision, KeyEvent, KeyMachine, OverlayKey, Trigger, is_modifier};
+pub use machine::{Decision, KeyEvent, KeyMachine, OverlayKey, Trigger, is_modifier};
 pub use watchdog::Watchdog;
 pub(crate) use watchdog::window_elevation;
 

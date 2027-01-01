@@ -17,7 +17,7 @@ pub fn frame_duration(fps: u8) -> Ticks {
 }
 
 /// Frame rate used when a clip names none.
-pub const FALLBACK_FPS: u8 = 30;
+pub(crate) const FALLBACK_FPS: u8 = 30;
 
 /// Whole frames a second from a `num / den` rate (`MF_MT_FRAME_RATE`): rounded, at least 1 and
 /// at most 255; `None` when either part is 0 (no rate).
@@ -73,7 +73,7 @@ pub fn last_time_of(frame: u64, fps: u8) -> Ticks {
 }
 
 /// Bits per second for a recording: width * height * fps * 0.07, within 2 to 60 Mbit/s.
-pub fn bitrate_bps(s: Size, fps: u8) -> u32 {
+pub(crate) fn bitrate_bps(s: Size, fps: u8) -> u32 {
     let raw = u64::from(s.w) * u64::from(s.h) * u64::from(fps) * 7 / 100;
     raw.clamp(2_000_000, 60_000_000) as u32
 }
@@ -146,7 +146,7 @@ pub struct TrimRange {
 }
 
 /// `first <= last < total_frames`.
-pub fn valid_trim(r: TrimRange, total_frames: u64) -> bool {
+pub(crate) fn valid_trim(r: TrimRange, total_frames: u64) -> bool {
     r.first <= r.last && r.last < total_frames
 }
 

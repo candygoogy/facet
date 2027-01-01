@@ -131,7 +131,7 @@ impl Overlay {
     /// now to keep that work off the path to the first frame.
     /// Call it on the UI thread. Nothing while the overlay is open or fading out, or when
     /// they are taken already. Whether it took them.
-    pub fn boost_ahead(&mut self) -> bool {
+    pub(crate) fn boost_ahead(&mut self) -> bool {
         let mut state = self.state.borrow_mut();
         if state.session.is_some() || state.exit.is_some() || state.boost_ahead.is_some() {
             return false;
@@ -142,7 +142,7 @@ impl Overlay {
 
     /// No capture followed the prefix: the priorities [`Overlay::boost_ahead`] took go back.
     /// Whether there were any.
-    pub fn drop_boost_ahead(&mut self) -> bool {
+    pub(crate) fn drop_boost_ahead(&mut self) -> bool {
         let mut state = self.state.borrow_mut();
         state.prepared_bar = None;
         let Some(boost) = state.boost_ahead.take() else {
@@ -157,7 +157,7 @@ impl Overlay {
     /// Queries and caches Windows' look (theme, accent, transparency, animations, hover time)
     /// if a settings broadcast invalidated the cache. Pure CPU/registry reads: no GPU, no
     /// Desktop Duplication, no window changes. Returns whether it queried.
-    pub fn warm_system_look(&mut self) -> bool {
+    pub(crate) fn warm_system_look(&mut self) -> bool {
         let mut state = self.state.borrow_mut();
         if state.system_look.is_some() {
             return false;
@@ -170,7 +170,11 @@ impl Overlay {
     /// without presenting. This wakes the graphics card and rebuilds the caches
     /// released at idle ([`snip_render::warm_marks`]). Nothing happens while the
     /// overlay is open or fading out. The ms it took, or why it did nothing.
-    pub fn prefix_warm(&mut self, mode: Mode, quick_markup: bool) -> Result<f64, &'static str> {
+    pub(crate) fn prefix_warm(
+        &mut self,
+        mode: Mode,
+        quick_markup: bool,
+    ) -> Result<f64, &'static str> {
         let state = &mut *self.state.borrow_mut();
         let started = Instant::now();
         state.prepared_bar = None;

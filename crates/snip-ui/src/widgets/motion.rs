@@ -26,7 +26,7 @@ use snip_geometry::design::motion as table;
 
 /// Reads Windows' "Animation effects" setting (`SPI_GETCLIENTAREAANIMATION`) and updates
 /// GPUI's `App::reduce_motion` preference.
-pub fn apply_system_reduce_motion(cx: &mut App) {
+pub(crate) fn apply_system_reduce_motion(cx: &mut App) {
     cx.set_reduce_motion(!snip_win::animations_enabled());
 }
 
@@ -125,7 +125,7 @@ struct TransitionState<T> {
 /// How much of new content shows, 0 to 1: it fades in over [`HOVER_FADE`] whenever `content`
 /// changes, and is simply there on the first frame. For content whose controls keep their
 /// identity (and the focus) through the change, which GPUI's `with_animation` would not give.
-pub fn fade_in_on_change(
+pub(crate) fn fade_in_on_change(
     id: impl Into<ElementId>,
     content: SharedString,
     window: &mut Window,
@@ -339,15 +339,15 @@ pub const MOVING_FADE: Duration = Duration::from_millis(table::MOVING_FADE_MS);
 /// A list revealed from its chosen row (204 ms), as the overlay's mode menu.
 pub const LIST: Duration = Duration::from_millis(table::LIST_MS);
 /// Fluent's "normal" (250 ms): something that moves or changes size.
-pub const NORMAL: Duration = Duration::from_millis(table::NORMAL_MS);
+pub(crate) const NORMAL: Duration = Duration::from_millis(table::NORMAL_MS);
 
 /// How long an action may wait before its button says it is busy (New's "Starting…",
 /// Done's "Saving…"): a wait shorter than this shows nothing, so a quick one never flickers.
-pub const BUSY_AFTER: Duration = Duration::from_millis(400);
+pub(crate) const BUSY_AFTER: Duration = Duration::from_millis(400);
 
 /// How long a control that comes or goes in a row, or a thumb or mark that moves, takes: the
 /// renderer's 250 ms, as the capture bar's Photo/Video pill.
-pub const REVEAL: Duration = NORMAL;
+pub(crate) const REVEAL: Duration = NORMAL;
 
 /// How long a block takes to unfold into a column (a dependent row, a hint, a bar): Fluent's
 /// "normal", on [`open`]. The page below moves with it, so it eases in gently instead of
@@ -359,7 +359,7 @@ pub const FOLD_CLOSE: Duration = Duration::from_millis(table::FOLD_CLOSE_MS);
 /// How a folding block moves towards `shown`: [`FOLD_OPEN`] on [`open`] as it unfolds,
 /// [`FOLD_CLOSE`] on [`move_curve`] as it folds away. A turn mid-way continues from where it
 /// got to, on the new direction's curve.
-pub fn fold_glide(shown: bool) -> Transition {
+pub(crate) fn fold_glide(shown: bool) -> Transition {
     if shown {
         Transition::new(FOLD_OPEN).easing(open())
     } else {
@@ -370,7 +370,7 @@ pub fn fold_glide(shown: bool) -> Transition {
 /// How opaque a folding block's content is at `v` of its travel (0 folded, 1 open): nothing
 /// until a quarter of the room is made, all of it from 85 %, so half-clipped lines are not
 /// sharp. The same span going either way.
-pub fn fold_opacity(v: f32) -> f32 {
+pub(crate) fn fold_opacity(v: f32) -> f32 {
     ((v - 0.25) / 0.6).clamp(0.0, 1.0)
 }
 
@@ -384,7 +384,7 @@ pub fn open() -> Easing {
 
 /// What moves or leaves while the page moves with it (a fold closing, a page going):
 /// `cubic-bezier(0.33, 0, 0.67, 1)`, an even ease in and out.
-pub fn move_curve() -> Easing {
+pub(crate) fn move_curve() -> Easing {
     let [x1, y1, x2, y2] = table::MOVE;
     Easing::CubicBezier { x1, y1, x2, y2 }
 }
@@ -417,13 +417,13 @@ pub fn accelerate() -> Easing {
 
 /// Snipping Tool's curve for a list revealed from its chosen row, `cubic-bezier(0, 0.48, 0,
 /// 0.86)`, as the overlay's mode menu (snip-render's `easing::snipping_reveal`).
-pub fn list_reveal() -> Easing {
+pub(crate) fn list_reveal() -> Easing {
     let [x1, y1, x2, y2] = table::LIST_REVEAL;
     Easing::CubicBezier { x1, y1, x2, y2 }
 }
 
 /// [`decelerate`] as a plain function, for GPUI's own `Animation`.
-pub fn decelerate_at(t: f32) -> f32 {
+pub(crate) fn decelerate_at(t: f32) -> f32 {
     decelerate().sample(t)
 }
 
@@ -439,7 +439,7 @@ pub fn move_at(t: f32) -> f32 {
 
 /// Something that comes in over `span`, `t` (0 to 1, even) of it gone: how opaque it is, all
 /// there after [`MOVING_FADE`], and what is left of its way on [`decelerate`].
-pub fn drop_in(t: f32, span: Duration) -> (f32, f32) {
+pub(crate) fn drop_in(t: f32, span: Duration) -> (f32, f32) {
     let faded = t * span.as_secs_f32() / MOVING_FADE.as_secs_f32();
     (faded.clamp(0.0, 1.0), 1.0 - decelerate_at(t))
 }
@@ -460,12 +460,12 @@ pub fn mix(from: Hsla, to: Hsla, t: f32) -> Hsla {
 
 /// The pointer is over the element `id` (kept across frames; keep it from the element's
 /// `on_hover` with [`set_hover`]).
-pub fn hover_state(id: &ElementId, window: &mut Window, cx: &mut App) -> Entity<bool> {
+pub(crate) fn hover_state(id: &ElementId, window: &mut Window, cx: &mut App) -> Entity<bool> {
     window.use_keyed_state(ElementId::from((id.clone(), "hover")), cx, |_, _| false)
 }
 
 /// An `on_hover` handler that keeps `hover` and redraws when it changes.
-pub fn set_hover(hover: Entity<bool>) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
+pub(crate) fn set_hover(hover: Entity<bool>) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
     set_hover_field(hover, |v| *v, |v, b| *v = b)
 }
 
@@ -484,7 +484,7 @@ pub(super) fn set_hover_field<T: 'static>(
 
 /// Tracks left-button press state on an interactive element (`on_mouse_down` sets `true`,
 /// `on_mouse_up` and `on_mouse_up_out` clear it, each refreshing the window on change).
-pub fn track_pressed<E: InteractiveElement>(el: E, pressed: &Entity<bool>) -> E {
+pub(crate) fn track_pressed<E: InteractiveElement>(el: E, pressed: &Entity<bool>) -> E {
     track_pressed_field(el, pressed, |v| *v, |v, b| *v = b, true)
 }
 
@@ -514,7 +514,12 @@ pub(super) fn track_pressed_field<E: InteractiveElement, T: 'static>(
 }
 
 /// Clears `pressed` if it is currently set, refreshing `window` when `refresh` is true.
-pub fn clear_pressed(pressed: &Entity<bool>, window: &mut Window, cx: &mut App, refresh: bool) {
+pub(crate) fn clear_pressed(
+    pressed: &Entity<bool>,
+    window: &mut Window,
+    cx: &mut App,
+    refresh: bool,
+) {
     if *pressed.read(cx) {
         pressed.update(cx, |v, _| *v = false);
         if refresh {
@@ -544,7 +549,7 @@ pub fn faded<T: Interpolate + PartialEq + 'static>(
 /// How far down a drop-down's chevron sits now, in DIPs, while its button is `pressed` or
 /// not: [`table::CHEVRON_DIP`] down over [`HOVER_FADE`] and back over [`FAST`], both on
 /// [`decelerate`], from wherever it got to, as the renderer's bars and flyouts.
-pub fn chevron_dip(id: &ElementId, pressed: bool, window: &mut Window, cx: &mut App) -> f32 {
+pub(crate) fn chevron_dip(id: &ElementId, pressed: bool, window: &mut Window, cx: &mut App) -> f32 {
     let (target, span) = if pressed {
         (table::CHEVRON_DIP, HOVER_FADE)
     } else {
@@ -562,7 +567,7 @@ pub fn chevron_dip(id: &ElementId, pressed: bool, window: &mut Window, cx: &mut 
 /// The hover of the element `id`: whether the pointer is over it (feed it to the element's
 /// `on_hover` through [`set_hover`]), and how lit it is now, from 0 to 1, through a
 /// [`HOVER_FADE`].
-pub fn hover_fade(id: &ElementId, window: &mut Window, cx: &mut App) -> (Entity<bool>, f32) {
+pub(crate) fn hover_fade(id: &ElementId, window: &mut Window, cx: &mut App) -> (Entity<bool>, f32) {
     let hover = hover_state(id, window, cx);
     let over = *hover.read(cx);
     let lit = faded(
@@ -621,7 +626,7 @@ impl InlineReveal {
     }
 
     /// The child keeps its own width (a labelled button), at most `max` while it moves.
-    pub fn natural_width(mut self, max: f32) -> InlineReveal {
+    pub(crate) fn natural_width(mut self, max: f32) -> InlineReveal {
         self.width = max;
         self.natural = true;
         self
@@ -698,7 +703,7 @@ pub type MeasuredHeight = Rc<Cell<Option<f32>>>;
 /// The height of what folds under `id`, as last measured (its own height, at rest or while
 /// it moves), kept across frames so that it folds over exactly that; `None` before the first
 /// measure.
-pub fn folded_height(id: &ElementId, window: &mut Window, cx: &mut App) -> MeasuredHeight {
+pub(crate) fn folded_height(id: &ElementId, window: &mut Window, cx: &mut App) -> MeasuredHeight {
     window
         .use_keyed_state(ElementId::from((id.clone(), "fold-height")), cx, |_, _| {
             Rc::new(Cell::new(None))
@@ -709,7 +714,7 @@ pub fn folded_height(id: &ElementId, window: &mut Window, cx: &mut App) -> Measu
 
 /// An `on_children_prepainted` listener that keeps the height of a div's one child in
 /// `height` (see [`folded_height`]).
-pub fn measure_height(
+pub(crate) fn measure_height(
     height: MeasuredHeight,
 ) -> impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static {
     move |bounds, _, _| {

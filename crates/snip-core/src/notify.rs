@@ -621,7 +621,7 @@ pub fn no_notifier() -> NotifierFactory {
 }
 
 /// Windows' notifications, shown by a worker thread of their own.
-pub fn windows_notifier() -> NotifierFactory {
+pub(crate) fn windows_notifier() -> NotifierFactory {
     Box::new(|data_dir, session, on_click, on_refused| {
         WindowsNotifier::start(data_dir, session, on_click, on_refused)
             .map(|n| Box::new(n) as Box<dyn Notifier>)

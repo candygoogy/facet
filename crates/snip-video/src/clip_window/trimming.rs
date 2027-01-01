@@ -8,7 +8,7 @@ use snip_media::move_new;
 
 /// Trim mode's own keys: Enter applies, Esc cancels (both once per press, without Ctrl),
 /// only while `trimming`.
-pub fn trim_key(vk: u16, ctrl: bool, trimming: bool, repeat: bool) -> Option<ClipAction> {
+pub(crate) fn trim_key(vk: u16, ctrl: bool, trimming: bool, repeat: bool) -> Option<ClipAction> {
     if !trimming || ctrl || repeat {
         return None;
     }
@@ -21,7 +21,7 @@ pub fn trim_key(vk: u16, ctrl: bool, trimming: bool, repeat: bool) -> Option<Cli
 
 /// The fewest frames a trim keeps at `fps`: the first count that lasts [`TOO_SHORT`] from
 /// any frame (shorter trims are refused).
-pub fn min_kept_frames(fps: u8) -> u64 {
+pub(crate) fn min_kept_frames(fps: u8) -> u64 {
     let fps = fps.max(1);
     (1..=u64::from(fps))
         .find(|&k| time_of(k, fps) >= TOO_SHORT)
@@ -31,7 +31,7 @@ pub fn min_kept_frames(fps: u8) -> u64 {
 /// The kept range `range` of a clip of `frames` frames after its handle `handle` moved to
 /// `frame`: held inside the clip and at least `min_kept` frames long (the whole clip when
 /// it is shorter). Only that handle's end moves.
-pub fn drag_trim(
+pub(crate) fn drag_trim(
     range: TrimRange,
     handle: ControlId,
     frame: u64,
@@ -54,7 +54,7 @@ pub fn drag_trim(
 }
 
 /// When frame `frame` at `fps` starts, to the nearest millisecond.
-pub fn exact_ms(frame: u64, fps: u8) -> u64 {
+pub(crate) fn exact_ms(frame: u64, fps: u8) -> u64 {
     ticks_to_ms(time_of(frame, fps))
 }
 
@@ -65,12 +65,12 @@ fn ticks_to_ms(t: snip_media::Ticks) -> u64 {
 
 /// The readouts over the handles: the first and last kept frames' times to the millisecond
 /// and their numbers ("0:07.567", "frame 454").
-pub fn trim_readouts(range: TrimRange, fps: u8) -> [(String, String); 2] {
+pub(crate) fn trim_readouts(range: TrimRange, fps: u8) -> [(String, String); 2] {
     [range.first, range.last].map(|f| (format_exact(exact_ms(f, fps)), format!("frame {f}")))
 }
 
 /// What `range` keeps at `fps`: its length to the millisecond, and its frames.
-pub fn kept_of(range: TrimRange, fps: u8) -> (u64, u64) {
+pub(crate) fn kept_of(range: TrimRange, fps: u8) -> (u64, u64) {
     let span = time_of(range.last.saturating_add(1), fps).saturating_sub(time_of(range.first, fps));
     (
         ticks_to_ms(span),
@@ -80,14 +80,14 @@ pub fn kept_of(range: TrimRange, fps: u8) -> (u64, u64) {
 
 /// The frames the trim strip shows for a clip of `frames` frames: the middle of each of
 /// its [`STRIP_CELLS`] parts.
-pub fn strip_frames(frames: u64) -> [u64; STRIP_CELLS] {
+pub(crate) fn strip_frames(frames: u64) -> [u64; STRIP_CELLS] {
     let n = STRIP_CELLS as u64;
     std::array::from_fn(|i| ((2 * i as u64 + 1) * frames / (2 * n)).min(frames.saturating_sub(1)))
 }
 
 /// Where the trimmed copy of `original` goes: beside it, " (trimmed)" before the extension,
 /// numbered when `exists` says the name is taken.
-pub fn trimmed_path_with(original: &Path, exists: impl Fn(&Path) -> bool) -> PathBuf {
+pub(crate) fn trimmed_path_with(original: &Path, exists: impl Fn(&Path) -> bool) -> PathBuf {
     let dir = original.parent().unwrap_or(Path::new(""));
     let name = trimmed_name(&original.file_name().unwrap_or_default().to_string_lossy());
     clip_copy_path(dir, original, &name, exists)
@@ -132,7 +132,7 @@ pub fn trimmed_path(original: &Path) -> PathBuf {
 }
 
 /// The clip bar's text while a trim runs.
-pub fn trimming_text(percent: u32) -> String {
+pub(crate) fn trimming_text(percent: u32) -> String {
     format!("Trimming {percent}%")
 }
 
@@ -143,7 +143,7 @@ pub(super) const STRIP_FADE: Duration = FAST_EASE;
 /// moves as a flyout slides (167 ms decelerate in, 167 ms accelerate out; the flyouts'
 /// opening), at once with animations off. The slide, not the opacity: a
 /// layout moves, and only fades go out evenly.
-pub fn trim_progress(p: &Presence, now: Instant) -> f32 {
+pub(crate) fn trim_progress(p: &Presence, now: Instant) -> f32 {
     match p.at(now) {
         Some(a) => a.slide.clamp(0.0, 1.0),
         None if p.shown() => 1.0,
@@ -154,12 +154,12 @@ pub fn trim_progress(p: &Presence, now: Instant) -> f32 {
 /// The frame a click or a drag at `x` on timeline `t` (of `frames` frames) seeks to, held
 /// inside `span` (the kept part in trim mode, else the clip). The timeline's tooltip
 /// names the same frame.
-pub fn seek_frame_at(t: &TimelineBar, x: i32, frames: u64, span: (u64, u64)) -> u64 {
+pub(crate) fn seek_frame_at(t: &TimelineBar, x: i32, frames: u64, span: (u64, u64)) -> u64 {
     t.frame_at(x, frames).clamp(span.0, span.1.max(span.0))
 }
 
 /// Whether a clip of `frames` frames at `fps` is too short for any trim to keep.
-pub fn too_short_to_trim(frames: u64, fps: u8) -> bool {
+pub(crate) fn too_short_to_trim(frames: u64, fps: u8) -> bool {
     frames < min_kept_frames(fps)
 }
 
@@ -175,7 +175,7 @@ pub fn apply_now(job: Option<bool>, ticket: ClipTicket, queued: &mut Option<Clip
 
 /// What takes the focus before the clip bar: the timeline's thumb with a clip loaded
 /// (`loaded`); in trim mode its handles, none while a trim runs (they are locked).
-pub fn focus_lead_for(trimming: bool, running: bool, loaded: bool) -> &'static [ControlId] {
+pub(crate) fn focus_lead_for(trimming: bool, running: bool, loaded: bool) -> &'static [ControlId] {
     match (trimming, running) {
         (true, false) => &[ControlId::TrimStart, ControlId::TrimEnd],
         (true, true) => &[],
@@ -289,7 +289,7 @@ pub(super) fn write_trim(
 /// ([`trimmed_path_with`], `exists` telling which names are taken), never over a file:
 /// should one appear under the name meanwhile (another window's trim), the next number
 /// is taken. The name it got.
-pub fn place_trimmed(
+pub(crate) fn place_trimmed(
     temp: &Path,
     original: &Path,
     exists: impl Fn(&Path) -> bool,

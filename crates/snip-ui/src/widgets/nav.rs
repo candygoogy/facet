@@ -19,32 +19,33 @@ use gpui::{
 };
 
 /// An item's height.
-pub const NAV_ITEM_HEIGHT: f32 = 40.0;
+pub(crate) const NAV_ITEM_HEIGHT: f32 = 40.0;
 /// The space between items.
-pub const NAV_ITEM_GAP: f32 = 2.0;
+pub(crate) const NAV_ITEM_GAP: f32 = 2.0;
 /// The accent pill's width.
-pub const PILL_WIDTH: f32 = 3.0;
+pub(crate) const PILL_WIDTH: f32 = 3.0;
 /// The accent pill's resting height, centred on its item.
-pub const PILL_HEIGHT: f32 = 16.0;
+pub(crate) const PILL_HEIGHT: f32 = 16.0;
 /// The accent pill's corner radius.
-pub const PILL_RADIUS: f32 = 2.0;
+pub(crate) const PILL_RADIUS: f32 = 2.0;
 /// The gliding selection card's travel duration (250 ms).
 const PILL: Duration = REVEAL;
 /// The stretching accent pill's leading end (200 ms).
-pub const PILL_LEAD: Duration = Duration::from_millis(snip_geometry::design::motion::PILL_LEAD_MS);
+pub(crate) const PILL_LEAD: Duration =
+    Duration::from_millis(snip_geometry::design::motion::PILL_LEAD_MS);
 /// The stretching accent pill's trailing end (300 ms).
-pub const PILL_TRAIL: Duration =
+pub(crate) const PILL_TRAIL: Duration =
     Duration::from_millis(snip_geometry::design::motion::PILL_TRAIL_MS);
 
 /// Vertical offset of item `index` (from 0) inside the navigation list.
-pub fn item_top(index: usize) -> f32 {
+pub(crate) fn item_top(index: usize) -> f32 {
     index as f32 * (NAV_ITEM_HEIGHT + NAV_ITEM_GAP)
 }
 
 /// Durations `(top_span, bottom_span)` for the accent pill moving from `from` to `to`:
 /// the leading end moves over 200 ms and the trailing end follows over 300 ms so the pill
 /// stretches in the direction of travel, then settles back to [`PILL_HEIGHT`].
-pub fn nav_bar_durations(from: usize, to: usize) -> (Duration, Duration) {
+pub(crate) fn nav_bar_durations(from: usize, to: usize) -> (Duration, Duration) {
     if to > from {
         (PILL_TRAIL, PILL_LEAD)
     } else if to < from {
@@ -104,7 +105,11 @@ impl NavItem {
     }
 
     /// Found by tests under `selector`.
-    pub fn test_selector(mut self, selector: impl Into<SharedString>) -> NavItem {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used only by this crate's tests")
+    )]
+    pub(crate) fn test_selector(mut self, selector: impl Into<SharedString>) -> NavItem {
         self.selector = Some(DebugSelector::Text(selector.into()));
         self
     }
@@ -221,7 +226,7 @@ impl NavSelection {
     }
 
     /// Found by tests under `selector`.
-    pub fn test_selector(mut self, selector: impl Into<SharedString>) -> NavSelection {
+    pub(crate) fn test_selector(mut self, selector: impl Into<SharedString>) -> NavSelection {
         self.selector = Some(DebugSelector::Text(selector.into()));
         self
     }
@@ -270,7 +275,7 @@ impl NavPill {
     }
 
     /// Found by tests under `selector`.
-    pub fn test_selector(mut self, selector: impl Into<SharedString>) -> NavPill {
+    pub(crate) fn test_selector(mut self, selector: impl Into<SharedString>) -> NavPill {
         self.selector = Some(DebugSelector::Text(selector.into()));
         self
     }

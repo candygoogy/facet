@@ -61,7 +61,7 @@ pub const TIP_WARM_DELAY: Duration = Duration::from_millis(16);
 
 /// Context-aware tooltip show delay: [`TIP_WARM_DELAY`] while a tooltip is currently open or just
 /// dismissed within [`TIP_WARM_WINDOW`], otherwise [`tip_delay`].
-pub fn tip_delay_in(cx: &App) -> Duration {
+pub(crate) fn tip_delay_in(cx: &App) -> Duration {
     let now = cx.background_executor().now();
     let warm = cx.try_global::<Trail>().is_some_and(|t| t.is_warm(now));
     if warm { TIP_WARM_DELAY } else { tip_delay() }
@@ -258,7 +258,7 @@ pub fn tip_opacity(window: &Window, cx: &App) -> Option<f32> {
 
 /// Where a window's tooltips fade out: a child of the window's outer element, drawn above
 /// everything else in the window, taking no room.
-pub fn tip_trail() -> impl IntoElement {
+pub(crate) fn tip_trail() -> impl IntoElement {
     deferred(TipTrail).with_priority(TRAIL_PRIORITY)
 }
 

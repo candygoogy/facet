@@ -103,7 +103,7 @@ impl GameHud {
     }
 
     /// Whether the underlying layer still works with `renderer`.
-    pub fn usable_with(&self, renderer: &Renderer) -> bool {
+    pub(crate) fn usable_with(&self, renderer: &Renderer) -> bool {
         self.layer.usable_with(renderer)
     }
 

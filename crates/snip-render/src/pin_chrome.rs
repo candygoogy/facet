@@ -127,7 +127,7 @@ const GLOW: (f32, f32) = (4.0, 0.55);
 
 /// How long a new pin's entrance takes (the shadow rising, the ring settling, the badge
 /// landing): the motion table's normal.
-pub const LIFT_MS: u64 = motion::NORMAL_MS;
+pub(crate) const LIFT_MS: u64 = motion::NORMAL_MS;
 
 /// The badge's diameter and glyph size in DIPs, and on a small pin ([`SMALL_DIP`]).
 const BADGE_DIP: (f32, f32) = (22.0, 12.0);
@@ -717,7 +717,7 @@ pub fn pin_badge(scale_percent: u32, small: bool) -> Rect {
 /// Whether a pin of `pin` pixels at `scale_percent` takes the small badge and button, `was`
 /// what it took until now: it becomes small under [`SMALL_DIP`], and large again only
 /// [`SMALL_HYSTERESIS_DIP`] past it each way, so a zoom at the threshold does not flip them.
-pub fn pin_small(pin: Size, scale_percent: u32, was: bool) -> bool {
+pub(crate) fn pin_small(pin: Size, scale_percent: u32, was: bool) -> bool {
     let px = |dip: f32| dip_to_px(dip, scale_percent);
     let past = if was { SMALL_HYSTERESIS_DIP } else { 0.0 };
     (pin.w as i32) < px(SMALL_DIP.0 + past) || (pin.h as i32) < px(SMALL_DIP.1 + past)

@@ -100,7 +100,7 @@ pub fn write_readme_still(name: &str, b: &Bitmap) {
 }
 
 /// Writes `b` to `path` as a PNG, for pictures a person looks at (previews).
-pub fn write_picture(path: &Path, b: &Bitmap) -> Result<(), String> {
+pub(crate) fn write_picture(path: &Path, b: &Bitmap) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }

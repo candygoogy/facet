@@ -489,7 +489,7 @@ pub fn mouse_move_to(x: i32, y: i32) -> bool {
 /// width, height) Windows maps back to exactly pixel `p`: the smallest value whose
 /// `value * size / 65536`, rounded down, is `p`'s offset. Checked on screen for every pixel
 /// of a 3840 x 2160 desktop (2026-11-28). `None` for an empty desktop or a point outside it.
-pub fn absolute_coords(p: (i32, i32), desk: [i32; 4]) -> Option<(i32, i32)> {
+pub(crate) fn absolute_coords(p: (i32, i32), desk: [i32; 4]) -> Option<(i32, i32)> {
     let [left, top, w, h] = desk;
     let one = |v: i32, origin: i32, size: i32| {
         let off = i64::from(v) - i64::from(origin);
@@ -1408,7 +1408,7 @@ pub fn header() -> String {
 }
 
 /// `CurrentBuildNumber.UBR`, such as `26300.1234`, or `unknown`.
-pub fn windows_build() -> String {
+pub(crate) fn windows_build() -> String {
     let key = w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
     let mut text = [0u16; 32];
     let mut size = size_of_val(&text) as u32;

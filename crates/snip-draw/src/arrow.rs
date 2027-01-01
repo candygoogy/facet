@@ -34,7 +34,7 @@ pub fn arrow_head(a: PointF, b: PointF, width: f32) -> [PointF; 3] {
 /// Where the drag's end goes with Shift held: rectangles and ovals become squares and
 /// circles (the larger side wins), lines and arrows keep their length and snap to the
 /// nearest 45° step.
-pub fn constrain(a: PointF, b: PointF, kind: ShapeKind) -> PointF {
+pub(crate) fn constrain(a: PointF, b: PointF, kind: ShapeKind) -> PointF {
     let (dx, dy) = (b.x - a.x, b.y - a.y);
     match kind {
         ShapeKind::Rectangle | ShapeKind::Oval => {

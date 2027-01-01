@@ -28,7 +28,7 @@ use crate::clipboard::{
 };
 
 /// The longest side of a drag image, in pixels: about the size Explorer drags a thumbnail.
-pub const DRAG_IMAGE_SIDE: u32 = 240;
+pub(crate) const DRAG_IMAGE_SIDE: u32 = 240;
 
 /// Maximum pixel count per drag thumbnail pixel for which the 54-bit ceiling reciprocal
 /// `(s * ceil(2^54 / n)) >> 54` is exact for all `0 <= s <= 255 * n`.
@@ -151,7 +151,7 @@ pub fn drag_thumbnail(picture: &Bitmap) -> Bitmap {
 
 /// The data a drag of the PNG file `file` (holding `png`) offers: the file (CF_HDROP, and
 /// "Preferred DropEffect" copy) and the picture ("PNG"). COM must be set up on the thread.
-pub fn drag_data(file: &Path, png: &[u8]) -> Result<IDataObject, WinError> {
+pub(crate) fn drag_data(file: &Path, png: &[u8]) -> Result<IDataObject, WinError> {
     // SAFETY: no folder and no items: an empty Shell data object that takes any format.
     let data: IDataObject = unsafe { SHCreateDataObject(None, None, None::<&IDataObject>) }
         .map_err(|e| WinError::new("drag: SHCreateDataObject", e.code().0))?;

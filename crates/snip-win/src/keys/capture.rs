@@ -32,7 +32,7 @@ use super::hook::{install, unhook};
 use crate::WinError;
 
 /// After [`KeyCapture::end`], the longest the hook waits for the keys it took to come up.
-pub const END_WAIT: Duration = Duration::from_secs(3);
+pub(crate) const END_WAIT: Duration = Duration::from_secs(3);
 
 /// Asks the hook thread to end the capture.
 const WM_END: u32 = WM_APP + 2;

@@ -49,7 +49,11 @@ use crate::{
 /// How long the toast of something done stays at rest between its entrance and its leave:
 /// as in the approved motion clip, which starts the leave 1.75 s after the entrance. Other
 /// kinds hold their own time ([`ToastKind::hold`]).
-pub const HOLD: Duration = ToastKind::Done.hold();
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used only by this crate's tests")
+)]
+pub(crate) const HOLD: Duration = ToastKind::Done.hold();
 /// How long the owner's loop sleeps at `now` before the hold ending at `leave_at` needs a
 /// frame: its timed wait is the hold's timer (a `WM_TIMER` is low priority and came over
 /// 30 ms late in 13 of 43 toasts). Whole milliseconds rounded up, so it wakes at the leave,

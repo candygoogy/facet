@@ -78,7 +78,7 @@ pub fn session_display_state(lp: LPARAM) -> Option<u32> {
 }
 
 /// Whether this session is locked, as Windows reports it now. False when it cannot tell.
-pub fn session_is_locked() -> bool {
+pub(crate) fn session_is_locked() -> bool {
     session_lock() == Some(true)
 }
 

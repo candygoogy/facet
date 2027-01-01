@@ -79,7 +79,7 @@ enum MorphReveal {
 /// The greyed microphone's reasons (`RecMic::Unavailable`).
 pub const MIC_BLOCKED: &str = "We don\u{2019}t have access to your microphone.";
 /// The reason when there is no microphone.
-pub const MIC_MISSING: &str = "No microphone found";
+pub(crate) const MIC_MISSING: &str = "No microphone found";
 
 /// What a click on the bar asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,7 +97,7 @@ pub enum BarAction {
 }
 
 /// The action of the bar's button `id`.
-pub fn action_of(id: ControlId) -> Option<BarAction> {
+pub(crate) fn action_of(id: ControlId) -> Option<BarAction> {
     Some(match id {
         ControlId::RecPause => BarAction::PauseResume,
         ControlId::RecStop => BarAction::Stop,
@@ -119,7 +119,7 @@ pub fn mic_state(s: AudioSourceState) -> MicState {
 }
 
 /// The microphone switch for `m`: greyed with its reason when it cannot record.
-pub fn rec_mic(m: MicState) -> RecMic {
+pub(crate) fn rec_mic(m: MicState) -> RecMic {
     match m {
         MicState::On => RecMic::On,
         MicState::Off => RecMic::Off,
@@ -259,7 +259,7 @@ pub fn on_key(bar: &Bar, focus: Option<ControlId>, key: BarKey) -> Option<KeyOut
 /// Whether a press at `p` asks for the keyboard focus: on the bar's own surface (the time
 /// or the panel between the buttons), never on a button, greyed or not, so a click on a
 /// button leaves the focus in the window being recorded.
-pub fn takes_focus(bar: &Bar, p: Point) -> bool {
+pub(crate) fn takes_focus(bar: &Bar, p: Point) -> bool {
     bar.rect.contains(p) && tip_target(bar, p).is_none()
 }
 
@@ -320,7 +320,7 @@ pub fn described(
 /// `ResumeRecordingConfirmationOfAction`, and the switches' names, which carry their
 /// state). Several changes at once are said in that order; the time and a microphone that
 /// turns grey (or comes back) say nothing.
-pub fn state_speech(was: &RecordBarState, now: &RecordBarState) -> Vec<&'static str> {
+pub(crate) fn state_speech(was: &RecordBarState, now: &RecordBarState) -> Vec<&'static str> {
     let mut said = Vec::new();
     if was.paused != now.paused {
         said.push(if now.paused {
@@ -650,7 +650,7 @@ impl ControlBar {
     /// overlay showed no Start bar): fades in and slides out from the selection's side on
     /// [`BAR`], with Pause disabled until the count ends ([`ControlBar::show`] at time 0
     /// starts the clock).
-    pub fn enter_counting(&mut self, now: Instant) {
+    pub(crate) fn enter_counting(&mut self, now: Instant) {
         self.since = now;
         self.changed = false;
         self.counting = true;
@@ -666,14 +666,14 @@ impl ControlBar {
     ///
     /// With `delay == 0` or animations off, still performs a 0-delay 1-frame invisible prime
     /// before revealing at `alpha = 1.0` so DWM never flashes a blank acrylic rectangle.
-    pub fn enter_counting_after(&mut self, delay: Duration, now: Instant) {
+    pub(crate) fn enter_counting_after(&mut self, delay: Duration, now: Instant) {
         self.enter_primed(true, delay, self.animate && !delay.is_zero(), now);
     }
 
     /// Shows the live (non-counting) record bar after a 0-delay 1-frame invisible prime
     /// (`alpha = 0.0` + click-through -> visible swap-chain paint -> in-place reveal), used
     /// when countdown is off or animations are off so no blank acrylic frame ever flashes.
-    pub fn show_primed(&mut self, now: Instant) {
+    pub(crate) fn show_primed(&mut self, now: Instant) {
         self.enter_primed(false, Duration::ZERO, self.animate, now);
     }
 
@@ -706,7 +706,7 @@ impl ControlBar {
     }
 
     /// Whether the recording counts down (Pause greyed, the dot still) from `now`.
-    pub fn set_counting(&mut self, counting: bool, now: Instant) {
+    pub(crate) fn set_counting(&mut self, counting: bool, now: Instant) {
         if counting != self.counting {
             self.counting = counting;
             self.layout(now);
@@ -731,7 +731,7 @@ impl ControlBar {
 
     /// Windows' theme or accent changed: the bar and its material take `dark` and `accent`
     /// on the next frame, its tooltip at once.
-    pub fn set_theme(&mut self, dark: bool, accent: [u8; 4]) {
+    pub(crate) fn set_theme(&mut self, dark: bool, accent: [u8; 4]) {
         if dark == self.dark && accent == self.accent {
             return;
         }
@@ -762,7 +762,7 @@ impl ControlBar {
     }
 
     /// Whether it still works with `renderer` (no graphics reset since).
-    pub fn usable_with(&self, renderer: &Renderer) -> bool {
+    pub(crate) fn usable_with(&self, renderer: &Renderer) -> bool {
         !self.broken && self.device == renderer.device().as_raw() as usize
     }
 
@@ -786,7 +786,7 @@ impl ControlBar {
     /// It leaves from `now`, clearing its own keyboard focus without calling
     /// `SetForegroundWindow` on the previous window (used when another Facet window, such as
     /// the clip window, just took the foreground).
-    pub fn leave_keeping_foreground(&mut self, now: Instant) {
+    pub(crate) fn leave_keeping_foreground(&mut self, now: Instant) {
         self.leave_with_focus(now, false);
     }
 
@@ -819,7 +819,7 @@ impl ControlBar {
 
     /// Out (`true`) from `now` while the recorded window is minimised, else back: it
     /// leaves and enters as a bar does, its tooltip fading out.
-    pub fn set_away(&mut self, away: bool, now: Instant) {
+    pub(crate) fn set_away(&mut self, away: bool, now: Instant) {
         if away != self.away {
             self.away = away;
             let was_waiting =
@@ -1135,7 +1135,7 @@ impl ControlBar {
     }
 
     /// Handles what the pointer did on the bar since the last turn; the buttons clicked.
-    pub fn take_input(&mut self, now: Instant) -> Vec<BarAction> {
+    pub(crate) fn take_input(&mut self, now: Instant) -> Vec<BarAction> {
         let inputs = INPUT.with(|q| std::mem::take(&mut *q.borrow_mut()));
         let mut actions = Vec::new();
         if !self.presence.shown() || self.away {

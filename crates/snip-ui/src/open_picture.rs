@@ -11,10 +11,10 @@ use crate::theme::{Palette, RADIUS_CONTROL};
 use crate::widgets::info_bar::Severity;
 
 /// Maximum characters shown for an opened file's name in Home's bars and "Opening …" line.
-pub const MAX_FILE_NAME_CHARS: usize = 40;
+pub(crate) const MAX_FILE_NAME_CHARS: usize = 40;
 
 /// Dash period of the drop frame's marching border: 6 DIP dash, 4 DIP gap.
-pub const DROP_DASH_PERIOD: u8 = 10;
+pub(crate) const DROP_DASH_PERIOD: u8 = 10;
 const DROP_DASH: f32 = 6.0;
 const DROP_STROKE: f32 = 2.0;
 const DROP_CORNER_ARM: f32 = 18.0;
@@ -22,19 +22,19 @@ const DROP_CORNER_THICK: f32 = 4.0;
 const DROP_INSET: f32 = 13.0;
 
 /// Button and menu row label.
-pub const OPEN_PICTURE: &str = "Open a picture";
+pub(crate) const OPEN_PICTURE: &str = "Open a picture";
 /// Tooltip on the command-bar button.
-pub const OPEN_PICTURE_TIP: &str = "Open a picture (Ctrl + O)";
+pub(crate) const OPEN_PICTURE_TIP: &str = "Open a picture (Ctrl + O)";
 /// Action button on the file-problem InfoBars.
-pub const OPEN_ANOTHER: &str = "Open another";
+pub(crate) const OPEN_ANOTHER: &str = "Open another";
 /// Stage headline while dragging a supported picture over Home.
-pub const DROP_HEADLINE: &str = "Drop to open it";
+pub(crate) const DROP_HEADLINE: &str = "Drop to open it";
 /// Stage subtitle while dragging a supported picture over Home.
-pub const DROP_LINE: &str = "It opens in the editor. The file itself stays as it is";
+pub(crate) const DROP_LINE: &str = "It opens in the editor. The file itself stays as it is";
 /// Stage headline while dragging an unsupported file over Home.
-pub const WRONG_DRAG_HEADLINE: &str = "Facet can\u{2019}t open this kind of file";
+pub(crate) const WRONG_DRAG_HEADLINE: &str = "Facet can\u{2019}t open this kind of file";
 /// Stage subtitle while dragging an unsupported file over Home.
-pub const WRONG_DRAG_LINE: &str = "PNG, JPG, BMP and WebP pictures work";
+pub(crate) const WRONG_DRAG_LINE: &str = "PNG, JPG, BMP and WebP pictures work";
 
 /// What is currently dragged over Home's window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +94,7 @@ pub enum OpenProblem {
 
 impl OpenProblem {
     /// Builds the matching bar from Core's [`OpenFailure`] for `name`.
-    pub fn from_failure(name: SharedString, failure: OpenFailure) -> OpenProblem {
+    pub(crate) fn from_failure(name: SharedString, failure: OpenFailure) -> OpenProblem {
         match failure {
             OpenFailure::UnsupportedKind => OpenProblem::UnsupportedKind(name),
             OpenFailure::MissingWebpCodec => OpenProblem::MissingWebpCodec(name),
@@ -112,7 +112,7 @@ impl OpenProblem {
     }
 
     /// InfoBar severity.
-    pub fn severity(&self) -> Severity {
+    pub(crate) fn severity(&self) -> Severity {
         match self {
             OpenProblem::ManyFiles
             | OpenProblem::NoClipboardPicture
@@ -175,7 +175,7 @@ impl OpenProblem {
     }
 
     /// Whether this problem bar offers the "Open another" button.
-    pub fn has_open_another(&self) -> bool {
+    pub(crate) fn has_open_another(&self) -> bool {
         !matches!(
             self,
             OpenProblem::NoClipboardPicture | OpenProblem::ClipboardChanged
@@ -184,7 +184,7 @@ impl OpenProblem {
 }
 
 /// Whether `path` has one of the four picture extensions Facet opens (case-insensitive).
-pub fn supported_picture_extension(path: &Path) -> bool {
+pub(crate) fn supported_picture_extension(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
@@ -205,7 +205,7 @@ pub fn classify_drag(paths: &[std::path::PathBuf]) -> DragKind {
 }
 
 /// Display name for `path`, cut to [`MAX_FILE_NAME_CHARS`] characters.
-pub fn display_file_name(path: &Path) -> SharedString {
+pub(crate) fn display_file_name(path: &Path) -> SharedString {
     let raw = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -215,7 +215,7 @@ pub fn display_file_name(path: &Path) -> SharedString {
 
 /// Cuts `name` to at most [`MAX_FILE_NAME_CHARS`] characters, preserving a short file
 /// extension (such as `.png` or `.webp`) when present.
-pub fn short_file_name(name: &str) -> String {
+pub(crate) fn short_file_name(name: &str) -> String {
     if name.chars().count() <= MAX_FILE_NAME_CHARS {
         return name.to_owned();
     }
@@ -234,7 +234,12 @@ pub fn short_file_name(name: &str) -> String {
 
 /// Computes the drop frame's current `(x, y, w, h)` in sheet coordinates at expansion `t`
 /// (`0.0` = the scene's selection rectangle, `1.0` = 13 DIP inside the sheet).
-pub fn drop_frame_rect(sheet_w: f32, sheet_h: f32, block_top: f32, t: f32) -> (f32, f32, f32, f32) {
+pub(crate) fn drop_frame_rect(
+    sheet_w: f32,
+    sheet_h: f32,
+    block_top: f32,
+    t: f32,
+) -> (f32, f32, f32, f32) {
     let scene_left = ((sheet_w - crate::widgets::scene::SCENE_W) / 2.0).max(0.0);
     let from = (scene_left + 132.0, block_top + 48.0, 176.0, 112.0);
     let full = (
@@ -254,7 +259,7 @@ pub fn drop_frame_rect(sheet_w: f32, sheet_h: f32, block_top: f32, t: f32) -> (f
 
 /// Paints the expanding accent drop frame over the stage sheet: soft accent fill, 2 px
 /// marching accent dashes (6/4), and 18 DIP corner L-arms (4 px thick, rounded ends).
-pub fn paint_drop_frame(
+pub(crate) fn paint_drop_frame(
     origin: Point<Pixels>,
     rect: (f32, f32, f32, f32),
     phase: u8,

@@ -35,7 +35,7 @@ use crate::easing::{CubicCurve, CubicPiece, decelerate};
 pub const MARKS_FADE: Duration = Duration::from_millis(table::FASTER_MS);
 /// How long the handles take to grow out of the corners, the line to open into dashes and
 /// a freeform shape's inside to light up, on decelerate.
-pub const MARKS_GROW: Duration = Duration::from_millis(table::FAST_MS);
+pub(crate) const MARKS_GROW: Duration = Duration::from_millis(table::FAST_MS);
 /// How long the dashes take for their one step after a click or a release, on Windows'
 /// popup curve ([`popup_slide`]).
 const DASH_STEP: Duration = TOOLBAR_SLIDE;

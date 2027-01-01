@@ -11,7 +11,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 
 /// Read the volume, file index and link metadata from an open file.
-pub fn information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+pub(crate) fn information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: a live file handle and a writable record of the required size.
     unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }

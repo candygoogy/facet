@@ -30,11 +30,11 @@ pub enum ZoneKind {
 
 /// Minimum width and height of a zone a worker offers (and of an occluded zone), in pixels:
 /// a cheap pre-filter, [`ZoneScale`] sets the floor of the levels in DIP.
-pub const MIN_ZONE_SIDE_PX: u32 = 6;
+pub(crate) const MIN_ZONE_SIDE_PX: u32 = 6;
 
 /// Minimum area of a zone a worker offers (and of an occluded zone), in pixels squared
 /// (12 × 12).
-pub const MIN_ZONE_AREA_PX: u64 = 12 * 12;
+pub(crate) const MIN_ZONE_AREA_PX: u64 = 12 * 12;
 
 /// Nested levels whose four edges each differ by at most this many pixels are always one
 /// level, at any scale and size ([`ZoneScale::near`] allows more).
@@ -54,7 +54,7 @@ const ROW_EDGE_DIP: u32 = 2;
 pub const NEAR_LEVEL_DIP: u32 = 6;
 
 /// See [`NEAR_LEVEL_DIP`].
-pub const NEAR_LEVEL_PERCENT: u32 = 4;
+pub(crate) const NEAR_LEVEL_PERCENT: u32 = 4;
 
 /// The default level is at least this many DIP on its shorter side...
 pub const DEFAULT_LEVEL_SIDE_DIP: u32 = 20;
@@ -66,7 +66,7 @@ pub const BAR_LEVEL_SIDE_DIP: u32 = 16;
 
 /// The smallest side, in DIP, of a web Group a page reader keeps as a zone: smaller ones
 /// are a page's text runs and spacers, not targets.
-pub const WEB_GROUP_SIDE_DIP: u32 = 48;
+pub(crate) const WEB_GROUP_SIDE_DIP: u32 = 48;
 
 /// The widest vertical scrollbar, in DIP, a Document's bounds take in beside its content
 /// (Windows' classic one is 17).

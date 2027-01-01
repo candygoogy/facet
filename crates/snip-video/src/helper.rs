@@ -487,7 +487,7 @@ fn process_age_ms() -> Option<u64> {
 }
 
 /// Which stop reason a recorder error stands for.
-pub fn reason_of(e: &MediaError) -> StopReason {
+pub(crate) fn reason_of(e: &MediaError) -> StopReason {
     match e {
         MediaError::TargetGone => StopReason::TargetClosed,
         MediaError::TooSmall => StopReason::TooSmall,

@@ -33,11 +33,11 @@ pub const RISE_SPAN: Duration = Duration::from_millis(table::PAGE_RISE_MS);
 pub const ENTER: Duration = NORMAL;
 
 /// Delay between consecutive staggered items (`14 ms`).
-pub const STAGGER_STEP: Duration = Duration::from_millis(14);
+pub(crate) const STAGGER_STEP: Duration = Duration::from_millis(14);
 /// Number of items that stagger individually; subsequent items rise with the last one.
-pub const STAGGER_MAX: usize = 6;
+pub(crate) const STAGGER_MAX: usize = 6;
 /// Rise duration of each staggered item (`180 ms` on [`open_at`]).
-pub const STAGGER_SPAN: Duration = Duration::from_millis(180);
+pub(crate) const STAGGER_SPAN: Duration = Duration::from_millis(180);
 /// Upward travel of each staggered item, in DIPs.
 pub const STAGGER_RISE: f32 = RISE;
 
@@ -163,7 +163,7 @@ impl<V: Copy + PartialEq> Turn<V> {
     }
 
     /// How far below its place the coming view began, and when.
-    pub fn rise_start(&self) -> (f32, Instant) {
+    pub(crate) fn rise_start(&self) -> (f32, Instant) {
         (self.rise_from, self.since)
     }
 
@@ -237,7 +237,7 @@ pub fn stagger(ix: usize, since: Duration) -> (f32, f32) {
 
 /// Wraps `item` in its staggered entrance offset/opacity at `since`, or returns `item` untouched
 /// when settled (`None`).
-pub fn staggered(item: impl IntoElement, ix: usize, since: Option<Duration>) -> AnyElement {
+pub(crate) fn staggered(item: impl IntoElement, ix: usize, since: Option<Duration>) -> AnyElement {
     let Some(since) = since else {
         return item.into_any_element();
     };
@@ -254,7 +254,7 @@ pub fn staggered(item: impl IntoElement, ix: usize, since: Option<Duration>) -> 
 }
 
 /// `item` lowered `offset` DIPs, or untouched at rest.
-pub fn lowered(item: impl IntoElement, offset: f32) -> AnyElement {
+pub(crate) fn lowered(item: impl IntoElement, offset: f32) -> AnyElement {
     if offset <= 1e-3 {
         return item.into_any_element();
     }

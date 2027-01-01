@@ -27,7 +27,7 @@ const FONT_ICONS: &str = "Segoe Fluent Icons";
 const CAPTION_GLYPHS: [char; 3] = ['\u{E921}', '\u{E922}', '\u{E8BB}'];
 
 /// The paragraph of the notes window: what the Text extractor take reads.
-pub const PARAGRAPH: [&str; 3] = [
+pub(crate) const PARAGRAPH: [&str; 3] = [
     "Sign-ups grew 18% after the new onboarding flow went live.",
     "Support tickets fell by a third, and exports run twice as fast.",
     "Next up: offline mode and shared folders for teams.",

@@ -45,7 +45,7 @@ fn win_error(context: &'static str, e: IpcError) -> WinError {
 }
 
 /// Listens on [`core_pipe_name`] and answers each request on `app`'s thread.
-pub fn start_ipc(app: Arc<AppHandle>) -> Result<Server, WinError> {
+pub(crate) fn start_ipc(app: Arc<AppHandle>) -> Result<Server, WinError> {
     let name = core_pipe_name()?;
     let server =
         Server::listen_with_client::<snip_ipc::CoreProtocol>(&name, move |request, client| {

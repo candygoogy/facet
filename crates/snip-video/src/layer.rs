@@ -34,7 +34,7 @@ thread_local! {
 /// windows. "Animation effects" turned on or off counts too (Windows sends the
 /// `SystemParametersInfo` action that changed it as `wparam`). The loop then repaints them
 /// in the new theme and reads the setting again ([`take_theme_change`]).
-pub fn note_theme_change(msg: u32, wparam: usize, lparam: isize) {
+pub(crate) fn note_theme_change(msg: u32, wparam: usize, lparam: isize) {
     // A contrast theme turned on, off or changed counts as a theme change too.
     let contrast = CONTRAST_SEEN.with(|seen| {
         let mut g = seen.get();
@@ -49,7 +49,7 @@ pub fn note_theme_change(msg: u32, wparam: usize, lparam: isize) {
 }
 
 /// Whether the theme or the accent changed since this last asked.
-pub fn take_theme_change() -> bool {
+pub(crate) fn take_theme_change() -> bool {
     THEME_CHANGED.with(|c| c.replace(false))
 }
 
@@ -109,7 +109,7 @@ impl Layer {
     }
 
     /// Whether the layer still works with `renderer` (no graphics reset since it was made).
-    pub fn usable_with(&self, renderer: &Renderer) -> bool {
+    pub(crate) fn usable_with(&self, renderer: &Renderer) -> bool {
         self.target.is_some() && self.device == renderer.device().as_raw() as usize
     }
 
@@ -165,7 +165,10 @@ impl Layer {
     /// Paints and presents only if the visible swap chain's waitable object is ready (or
     /// after [`MAX_FRAME_DEFERS`] consecutive defers), avoiding blocking `Present(1, 0)`
     /// stalls on multi-window vblank ticks. Returns `Ok(false)` when deferred to next tick.
-    pub fn paint_if_ready(&mut self, f: impl FnOnce(&mut Painter<'_>)) -> Result<bool, WinError> {
+    pub(crate) fn paint_if_ready(
+        &mut self,
+        f: impl FnOnce(&mut Painter<'_>),
+    ) -> Result<bool, WinError> {
         self.paint_frame(true, f)
     }
 
@@ -341,7 +344,7 @@ unsafe extern "system" fn layer_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
 /// fade's frames stop once it ends, so the last one may fall short of it, and with
 /// "Animation effects" off there is none at all; without that frame the window would stay
 /// on screen, or a little see-through.
-pub fn fade_due(
+pub(crate) fn fade_due(
     on_screen: bool,
     whole: bool,
     parts: &[&Presence],

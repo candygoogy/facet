@@ -3268,7 +3268,7 @@ impl Overlay {
     }
 
     /// [`Overlay::prepare`] on `renderer`, which other windows share (Core's).
-    pub fn prepare_on(layout: &Layout, renderer: Rc<Renderer>) -> Result<Overlay, WinError> {
+    pub(crate) fn prepare_on(layout: &Layout, renderer: Rc<Renderer>) -> Result<Overlay, WinError> {
         register_class();
         let state = Rc::new(RefCell::new(State {
             uia: Default::default(),
@@ -3444,7 +3444,7 @@ impl Overlay {
     }
 
     /// Like [`Overlay::show`], taking the focus or not as `activation` says.
-    pub fn show_with(
+    pub(crate) fn show_with(
         &mut self,
         frozen: Frozen,
         windows: Vec<WindowInfo>,
@@ -3552,7 +3552,11 @@ impl Overlay {
     /// rectangle dragged is recognised when the drag ends; [`Overlay::take_result`] then
     /// gives [`OverlayResult::TextCopied`] with "Automatically copy text" on. Otherwise as
     /// [`Overlay::show_with`]. Text recognition must be on ([`Overlay::set_text`]).
-    pub fn show_extractor(
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used only by this crate's tests")
+    )]
+    pub(crate) fn show_extractor(
         &mut self,
         frozen: Frozen,
         options: ExtractorOptions,
@@ -3597,7 +3601,15 @@ impl Overlay {
     /// (Win+Shift+C) opens it: no dim, the picker's bar at the top of the monitor under the
     /// pointer, without Back (Esc closes the overlay), and the magnifier at the pointer from
     /// the first frame. Otherwise as [`Overlay::show_with`].
-    pub fn show_picker(&mut self, frozen: Frozen, activation: Activation) -> Result<(), WinError> {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used only by this crate's tests")
+    )]
+    pub(crate) fn show_picker(
+        &mut self,
+        frozen: Frozen,
+        activation: Activation,
+    ) -> Result<(), WinError> {
         self.show_picker_inner(frozen, activation, false)
     }
 
@@ -3636,19 +3648,19 @@ impl Overlay {
     /// The Text extractor's switches when one changed on its bar since the last call, for
     /// Core to write to the settings (`[text] extractor_auto_copy`,
     /// `extractor_remove_line_breaks`).
-    pub fn take_extractor_change(&mut self) -> Option<ExtractorOptions> {
+    pub(crate) fn take_extractor_change(&mut self) -> Option<ExtractorOptions> {
         self.state.borrow_mut().extractor_changed.take()
     }
 
     /// The Start bar's sound switches when one changed since the last call, for Core to
     /// write to the settings (`[recording] system_sound`, `microphone`) before it makes the
     /// recording's job.
-    pub fn take_record_sound_change(&mut self) -> Option<snip_ipc::AudioChanges> {
+    pub(crate) fn take_record_sound_change(&mut self) -> Option<snip_ipc::AudioChanges> {
         self.state.borrow_mut().record_sound_changed.take()
     }
 
     /// Whether the overlay is open on its Record side. False while its state is in use.
-    pub fn on_record_side(&self) -> bool {
+    pub(crate) fn on_record_side(&self) -> bool {
         self.state
             .try_borrow()
             .is_ok_and(|s| s.session.as_ref().is_some_and(Session::is_recording))
@@ -3656,7 +3668,7 @@ impl Overlay {
 
     /// Whether a standing selection in combined capture mode can start recording now: lets
     /// Core pre-warm `facet-video.exe` so clicking Record hands off without a cold-start gap.
-    pub fn can_record_selection(&self) -> bool {
+    pub(crate) fn can_record_selection(&self) -> bool {
         self.state.try_borrow().is_ok_and(|s| {
             s.session.as_ref().is_some_and(|s| {
                 matches!(
@@ -3675,7 +3687,7 @@ impl Overlay {
     /// held), on the Record side or in combined capture mode: lets Core have the helper make
     /// its encoder for this size before Start. `None` otherwise, and while the state is in
     /// use. Reads only.
-    pub fn settled_record_selection(&self) -> Option<crate::record_flow::RecordSelection> {
+    pub(crate) fn settled_record_selection(&self) -> Option<crate::record_flow::RecordSelection> {
         let s = self.state.try_borrow().ok()?;
         let session = s.session.as_ref()?;
         let combined = matches!(
@@ -3703,7 +3715,7 @@ impl Overlay {
 
     /// Whether the last `OverlayResult::Record` came from the dedicated Record Start bar
     /// (`true`) or from combined capture mode (`false`).
-    pub fn take_record_from_start_bar(&mut self) -> bool {
+    pub(crate) fn take_record_from_start_bar(&mut self) -> bool {
         self.state.try_borrow_mut().map_or(true, |mut s| {
             std::mem::replace(&mut s.record_from_start_bar, true)
         })
@@ -3711,7 +3723,7 @@ impl Overlay {
 
     /// How long `facet-video.exe` should delay revealing its settled record bar so it lands
     /// pixel-for-pixel as the overlay finishes morphing its standing mark-up toolbar.
-    pub fn take_record_bar_reveal_delay_ms(&mut self) -> u32 {
+    pub(crate) fn take_record_bar_reveal_delay_ms(&mut self) -> u32 {
         self.state
             .try_borrow_mut()
             .map_or(0, |mut s| std::mem::take(&mut s.record_bar_reveal_delay_ms))
@@ -3719,7 +3731,7 @@ impl Overlay {
 
     /// Whether the last `OverlayResult::Record` targets a full-screen app/game monitor and
     /// should run with `RecordJob::quiet_game = true`.
-    pub fn take_record_quiet_game(&mut self) -> bool {
+    pub(crate) fn take_record_quiet_game(&mut self) -> bool {
         self.state
             .try_borrow_mut()
             .is_ok_and(|mut s| std::mem::take(&mut s.record_quiet_game))
@@ -3727,7 +3739,7 @@ impl Overlay {
 
     /// Optional countdown override for the last `OverlayResult::Record` (`Some(false)` for
     /// instant full-monitor fallback when foreground is refused).
-    pub fn take_record_countdown_override(&mut self) -> Option<bool> {
+    pub(crate) fn take_record_countdown_override(&mut self) -> Option<bool> {
         self.state
             .try_borrow_mut()
             .ok()
@@ -3737,21 +3749,21 @@ impl Overlay {
     /// Notes whether the next overlay session opens over a full-screen app/game (and the
     /// monitor it covers, if known), so recordings started over that monitor set
     /// `RecordJob::quiet_game = true`.
-    pub fn set_full_screen_app(&mut self, full_screen_app: Option<Option<Rect>>) {
+    pub(crate) fn set_full_screen_app(&mut self, full_screen_app: Option<Option<Rect>>) {
         self.state.borrow_mut().full_screen_next = full_screen_app;
     }
 
     /// Notes whether the next overlay session opens over a full-screen game (and its monitor
     /// rect if known), independent of `[recording] game_mode`, for foreground helper safety
     /// and per-output VRR pacing.
-    pub fn set_full_screen_game(&mut self, full_screen_game: Option<Option<Rect>>) {
+    pub(crate) fn set_full_screen_game(&mut self, full_screen_game: Option<Option<Rect>>) {
         self.state.borrow_mut().full_screen_game_next = full_screen_game;
     }
 
     /// Passes `(foreground_hwnd, is_full_screen_app)` already computed by `App::capture`
     /// before freezing, so [`State::show`] reuses it whenever the foreground has not changed
     /// instead of repeating `SHQueryUserNotificationState` / cursor / clip queries on desktop.
-    pub fn set_full_screen_open_check(&mut self, check: Option<(isize, bool)>) {
+    pub(crate) fn set_full_screen_open_check(&mut self, check: Option<(isize, bool)>) {
         self.state.borrow_mut().full_screen_open_next = check;
     }
 
@@ -3770,14 +3782,14 @@ impl Overlay {
     /// Notes the full-screen game's window (its zones id) the next session opens over
     /// without the focus: for that session no zone lights over it and none of its parts are
     /// asked for, until Space; `None` otherwise.
-    pub fn set_zone_game(&mut self, window: Option<u64>) {
+    pub(crate) fn set_zone_game(&mut self, window: Option<u64>) {
         self.state.borrow_mut().zone_game_next = window;
     }
 
     /// Signals that `facet-video.exe` has shown its recording chrome, releasing any active
     /// recording hand-off hold so the overlay dim lifts smoothly underneath the live
     /// recording border.
-    pub fn release_record_hold(&mut self) {
+    pub(crate) fn release_record_hold(&mut self) {
         if let Ok(mut s) = self.state.try_borrow_mut() {
             s.release_record_hold();
         }
@@ -3786,7 +3798,7 @@ impl Overlay {
     /// Aborts an active recording hand-off hold immediately when recording fails to start,
     /// skipping the minimum hold duration so the overlay does not finish morphing into a
     /// fake counting Record bar.
-    pub fn cancel_record_hold(&mut self) {
+    pub(crate) fn cancel_record_hold(&mut self) {
         if let Ok(mut s) = self.state.try_borrow_mut() {
             s.cancel_record_hold();
         }
@@ -3843,7 +3855,7 @@ impl Overlay {
     }
 
     /// Whether the overlay fades out after closing (see [`Overlay::end_exit`]).
-    pub fn is_fading(&self) -> bool {
+    pub(crate) fn is_fading(&self) -> bool {
         self.state.try_borrow().is_ok_and(|s| s.exit.is_some())
     }
 
@@ -3856,7 +3868,7 @@ impl Overlay {
     /// frames that turn it are the overlay's own: only the first one, its bar starting to
     /// fade out, is needed, so the toast comes in over the bar as it goes (a cross-fade) as
     /// soon as the text is on the clipboard.
-    pub fn exit_needs_frames(&self) -> bool {
+    pub(crate) fn exit_needs_frames(&self) -> bool {
         self.state.try_borrow().is_ok_and(|s| match &s.exit {
             None => false,
             Some(e) if e.held.is_some() => s.windows.iter().any(|w| {
@@ -3875,7 +3887,7 @@ impl Overlay {
     /// waits until the screen no longer shows them. Call it before a freeze, which would
     /// get them in the picture, and before a modal dialog, during which the fade's frames
     /// would stop.
-    pub fn end_exit(&mut self) {
+    pub(crate) fn end_exit(&mut self) {
         let ended = self
             .state
             .try_borrow_mut()
@@ -3894,7 +3906,7 @@ impl Overlay {
     /// True while an open focused overlay is waiting on a helper-thread foreground
     /// acquisition over a full-screen game: Core must route `Esc` through the keyboard hook
     /// until ownership arrives or the acquisition is cancelled so `Esc` never reaches the game.
-    pub fn wants_hook_escape(&self) -> bool {
+    pub(crate) fn wants_hook_escape(&self) -> bool {
         self.state
             .try_borrow()
             .is_ok_and(|state| state.wants_hook_escape())
@@ -3903,14 +3915,14 @@ impl Overlay {
     /// Registers a callback invoked whenever an open session's [`Activation`] changes
     /// (`Unfocused` <-> `Focused`), e.g. on cursor-trap breakout or focus fallback.
     /// The callback must not re-enter the overlay.
-    pub fn set_on_activation_change(&mut self, on_change: impl Fn(Activation) + 'static) {
+    pub(crate) fn set_on_activation_change(&mut self, on_change: impl Fn(Activation) + 'static) {
         self.state.borrow_mut().on_activation_change = Some(Box::new(on_change));
     }
 
     /// Whether the open overlay's arrows move a rectangle: its keyboard selection runs, or
     /// a rectangle stands selected with no button held. The keyboard hook then routes
     /// Ctrl+arrows to it too (their 10 px step), for an overlay without the focus.
-    pub fn keyboard_selecting(&self) -> bool {
+    pub(crate) fn keyboard_selecting(&self) -> bool {
         self.state.try_borrow().is_ok_and(|state| {
             state
                 .session
@@ -3924,7 +3936,7 @@ impl Overlay {
     /// acquisition, which gets no window key messages until ownership arrives. Ignored when
     /// the overlay is closed or has normal desktop focus. Afterwards [`Overlay::take_result`]
     /// tells whether it closed.
-    pub fn on_hook_key(&mut self, key: OverlayKey) {
+    pub(crate) fn on_hook_key(&mut self, key: OverlayKey) {
         let Ok(mut state) = self.state.try_borrow_mut() else {
             return;
         };
@@ -4001,7 +4013,7 @@ impl Overlay {
 
     /// The colour picker's "Copy on click" and its format, from the settings: the next
     /// picker starts with them.
-    pub fn set_picker_options(&mut self, copy_on_click: bool, format: PickerCopyFormat) {
+    pub(crate) fn set_picker_options(&mut self, copy_on_click: bool, format: PickerCopyFormat) {
         let mut s = self.state.borrow_mut();
         s.picker_copy_on_click = copy_on_click;
         s.picker_copy_format = format;
@@ -4010,7 +4022,7 @@ impl Overlay {
     /// The capture bar's Snip and Record switch for the next capture: shown with
     /// `available` (`[recording] enabled`), and the overlay opening on its Record side with
     /// `record` (Win+Shift+R, Record, `facet.exe record`).
-    pub fn set_video(&mut self, available: bool, record: bool) {
+    pub(crate) fn set_video(&mut self, available: bool, record: bool) {
         let mut s = self.state.borrow_mut();
         s.video_available = available;
         s.video_next = available && record;
@@ -4018,45 +4030,45 @@ impl Overlay {
 
     /// The Start bar's sound switches for the next capture, from the settings
     /// (`[recording] system_sound`, `microphone`).
-    pub fn set_record_sound(&mut self, system_sound: bool, microphone: bool) {
+    pub(crate) fn set_record_sound(&mut self, system_sound: bool, microphone: bool) {
         self.state.borrow_mut().record_sound = (system_sound, microphone);
     }
 
     /// Whether the next recording counts down (`[recording] countdown`): the overlay then
     /// fades out after Start, else it hides at once ([`State::start_recording`]).
-    pub fn set_record_countdown(&mut self, countdown: bool) {
+    pub(crate) fn set_record_countdown(&mut self, countdown: bool) {
         self.state.borrow_mut().record_fades = countdown;
     }
 
     /// The magnifier while selecting, from the settings (`[screenshots]
     /// selection_magnifier`), for the next capture: off, while Ctrl is held, or when the
     /// pointer slows down.
-    pub fn set_selection_magnifier(&mut self, mode: MagnifierMode) {
+    pub(crate) fn set_selection_magnifier(&mut self, mode: MagnifierMode) {
         self.state.borrow_mut().selection_magnifier = mode;
     }
 
     /// Combined capture mode, from the settings (`[screenshots] unified_overlay`), for the
     /// next capture: keeps a screenshot selection standing with its toolbar and "Start
     /// recording" even when Quick mark-up is off.
-    pub fn set_unified_overlay(&mut self, enabled: bool) {
+    pub(crate) fn set_unified_overlay(&mut self, enabled: bool) {
         self.state.borrow_mut().unified_overlay = enabled;
     }
 
     /// Whether selection edges snap magnetically to nearby window and high-contrast image
     /// borders (`[screenshots] magnetic_edges`), for the next capture. Off by default.
-    pub fn set_magnetic_edges(&mut self, enabled: bool) {
+    pub(crate) fn set_magnetic_edges(&mut self, enabled: bool) {
         self.state.borrow_mut().magnetic_edges = enabled;
     }
 
     /// What a hover in Rectangle mode lights and a click takes (`[screenshots]
     /// rectangle_zones`), for the next capture.
-    pub fn set_rectangle_zones(&mut self, zones: RectangleZones) {
+    pub(crate) fn set_rectangle_zones(&mut self, zones: RectangleZones) {
         self.state.borrow_mut().rectangle_zones = zones;
     }
 
     /// When a zone lights in Rectangle mode (`[screenshots] zones_light`), for the next
     /// capture.
-    pub fn set_zones_light(&mut self, light: ZonesLight) {
+    pub(crate) fn set_zones_light(&mut self, light: ZonesLight) {
         self.state.borrow_mut().zones_light = light;
     }
 
@@ -4105,31 +4117,31 @@ impl Overlay {
 
     /// How many times the hint about the wheel over zones has shown, from the settings
     /// (`[screenshots] zones_hint_shown`).
-    pub fn set_zones_hint_shown(&mut self, times: u8) {
+    pub(crate) fn set_zones_hint_shown(&mut self, times: u8) {
         self.state.borrow_mut().zones_hint_shown = times;
     }
 
     /// That hint's count, when it changed since the last call (it showed, or the wheel
     /// stepped a level): for Core to write to the settings.
-    pub fn take_zones_hint_change(&mut self) -> Option<u8> {
+    pub(crate) fn take_zones_hint_change(&mut self) -> Option<u8> {
         self.state.borrow_mut().zones_hint_changed.take()
     }
 
     /// Whether Ctrl's lens slows the pointer to a quarter, from the settings
     /// (`[screenshots] magnifier_slow_pointer`), for the next capture.
-    pub fn set_magnifier_slow_pointer(&mut self, on: bool) {
+    pub(crate) fn set_magnifier_slow_pointer(&mut self, on: bool) {
         self.state.borrow_mut().magnifier_slow_pointer = on;
     }
 
     /// How many times the hint about Ctrl has shown, from the settings (`[screenshots]
     /// magnifier_hint_shown`).
-    pub fn set_magnifier_hint_shown(&mut self, times: u8) {
+    pub(crate) fn set_magnifier_hint_shown(&mut self, times: u8) {
         self.state.borrow_mut().magnifier_hint_shown = times;
     }
 
     /// The hint's count, when it changed since the last call (it showed, or Ctrl showed the
     /// lens): for Core to write to the settings.
-    pub fn take_magnifier_hint_change(&mut self) -> Option<u8> {
+    pub(crate) fn take_magnifier_hint_change(&mut self) -> Option<u8> {
         self.state.borrow_mut().magnifier_hint_changed.take()
     }
 
@@ -4137,7 +4149,7 @@ impl Overlay {
     /// capture's capture bar has "Text extractor" and its toolbar has "Scan text"; without
     /// it the text tools are hidden and no scan starts. Recognition results go to `sink`,
     /// for Core to hand to [`Overlay::text_done`].
-    pub fn set_text(&mut self, enabled: bool, sink: TextSink) {
+    pub(crate) fn set_text(&mut self, enabled: bool, sink: TextSink) {
         let mut s = self.state.borrow_mut();
         s.text.set_enabled(enabled);
         s.text_sink = Some(sink);
@@ -4145,7 +4157,7 @@ impl Overlay {
 
     /// Whether solid lines over a word hide it in a copy, from the settings (`[text]
     /// pen_hides_words`).
-    pub fn set_pen_hides(&mut self, on: bool) {
+    pub(crate) fn set_pen_hides(&mut self, on: bool) {
         let mut s = self.state.borrow_mut();
         s.text.set_pen_hides(on);
         if s.session.is_some() && !s.text.qr().is_empty() {
@@ -4156,13 +4168,13 @@ impl Overlay {
     /// The Text extractor's switches, from the settings (`[text] extractor_auto_copy`,
     /// `extractor_remove_line_breaks`), used when Text extractor is opened from the capture
     /// bar.
-    pub fn set_extractor_options(&mut self, options: ExtractorOptions) {
+    pub(crate) fn set_extractor_options(&mut self, options: ExtractorOptions) {
         self.state.borrow_mut().extractor_options = options;
     }
 
     /// The keys that open the capture bar's tools from anywhere, from the settings
     /// (`[shortcuts]`): the next capture's bar shows them.
-    pub fn set_tool_keys(&mut self, keys: ToolKeys) {
+    pub(crate) fn set_tool_keys(&mut self, keys: ToolKeys) {
         let mut s = self.state.borrow_mut();
         if *s.tool_keys != keys {
             s.tool_keys = Arc::new(keys);
@@ -4171,7 +4183,7 @@ impl Overlay {
 
     /// A recognition's result, delivered through the sink of [`Overlay::set_text`]: kept
     /// only when it belongs to the scan still running.
-    pub fn text_done(&mut self, done: snip_ocr::Done) {
+    pub(crate) fn text_done(&mut self, done: snip_ocr::Done) {
         if let Ok(mut state) = self.state.try_borrow_mut() {
             state.text_done(done);
         }
@@ -4195,19 +4207,19 @@ impl Overlay {
 
     /// The tool memory Core shares with the editors: the next capture starts with the tool
     /// it gives, and tools chosen on the toolbar are remembered in it.
-    pub fn set_tool_memory(&mut self, memory: &ToolMemory) {
+    pub(crate) fn set_tool_memory(&mut self, memory: &ToolMemory) {
         self.state.borrow_mut().tools = memory.clone();
     }
 
     /// The "Copy on click" toggle's new state when it changed on the picker's bar since the
     /// last call, for Core to write to the settings.
-    pub fn take_copy_on_click_change(&mut self) -> Option<bool> {
+    pub(crate) fn take_copy_on_click_change(&mut self) -> Option<bool> {
         self.state.borrow_mut().copy_on_click_changed.take()
     }
 
     /// The mode and the Quick markup state when the overlay last closed, for Core to
     /// remember.
-    pub fn last_choices(&self) -> Option<(Mode, bool)> {
+    pub(crate) fn last_choices(&self) -> Option<(Mode, bool)> {
         self.state.borrow().last_choices
     }
 
@@ -4244,7 +4256,7 @@ impl Overlay {
 
     /// True once after the windows were retired ([`Overlay::retired`]), for Core to
     /// schedule their replacement.
-    pub fn take_retired(&mut self) -> bool {
+    pub(crate) fn take_retired(&mut self) -> bool {
         std::mem::take(&mut self.state.borrow_mut().retire_noted)
     }
 

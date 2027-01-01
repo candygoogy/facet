@@ -79,7 +79,7 @@ use crate::{CoreProtocol, IpcError, Protocol, Reply, Request};
 /// its reply and the client's close this long each.
 pub const REQUEST_TIME: Duration = Duration::from_secs(2);
 /// Connections served at once; one more is closed as soon as it connects.
-pub const MAX_CONNECTIONS: usize = 16;
+pub(crate) const MAX_CONNECTIONS: usize = 16;
 /// Each instance's buffer, each way. Messages are a few hundred bytes.
 const BUFFER: u32 = 4096;
 /// How long a server looks at what holds its name before taking another one.

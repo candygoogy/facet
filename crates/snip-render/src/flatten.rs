@@ -254,7 +254,7 @@ pub fn start_flatten_parts(
 /// part covers are transparent: the pixels [`flatten`] gives for the picture the parts read
 /// back as.
 #[cfg(test)]
-pub fn flatten_parts(
+pub(crate) fn flatten_parts(
     r: &Renderer,
     parts: &[(&Image, Point)],
     doc: &Document,

@@ -458,7 +458,7 @@ impl SettingsStore {
     }
 
     /// Tells Core the settings file changed.
-    pub fn tell_changed(&self) {
+    pub(crate) fn tell_changed(&self) {
         self.core.tell(Request::SettingsChanged);
     }
 

@@ -139,7 +139,7 @@ unsafe extern "system" fn on_event(
 }
 
 /// Whether the followed window changed since the last call.
-pub fn take_changed() -> bool {
+pub(crate) fn take_changed() -> bool {
     CHANGED.with(|c| c.replace(false))
 }
 

@@ -54,7 +54,7 @@ pub fn focus_ring(radius: f32, p: &Palette) -> Div {
 }
 
 /// The focus is on `handle` and came from the keyboard: the ring shows (as `:focus-visible`).
-pub fn shows_focus(handle: &FocusHandle, window: &Window) -> bool {
+pub(crate) fn shows_focus(handle: &FocusHandle, window: &Window) -> bool {
     handle.is_focused(window) && window.last_input_was_keyboard()
 }
 
@@ -75,7 +75,7 @@ pub(crate) fn control_bevel(p: &Palette) -> Vec<BoxShadow> {
 /// The accent's surface, the one main action's (a [`ButtonKind::Accent`] push button, home's
 /// split New): flat accent, a faint 1 px edge and a crisp 1 px darker bevel along its bottom
 /// (omitted in Windows High Contrast).
-pub fn accent_surface<E: Styled>(this: E, p: &Palette) -> E {
+pub(crate) fn accent_surface<E: Styled>(this: E, p: &Palette) -> E {
     this.bg(p.accent)
         .border_1()
         .border_color(p.on_accent_edge)
@@ -103,7 +103,7 @@ pub(crate) fn faded_lines(mut lines: Vec<BoxShadow>, strength: f32) -> Vec<BoxSh
 
 /// The veil an accent surface's hover fades in over its gradient, at [`ACCENT_HOVER`] when
 /// fully lit (a split half's press shows it at [`ACCENT_PRESS`]).
-pub fn accent_veil(p: &Palette) -> Hsla {
+pub(crate) fn accent_veil(p: &Palette) -> Hsla {
     if p.dark { Hsla::black() } else { Hsla::white() }
 }
 
@@ -112,7 +112,7 @@ pub fn accent_veil(p: &Palette) -> Hsla {
 pub const ACCENT_HOVER: f32 = 0.10;
 /// The accent veil's strength while a split half is pressed: the accent at 80 %,
 /// `AccentFillColorTertiary`.
-pub const ACCENT_PRESS: f32 = 0.20;
+pub(crate) const ACCENT_PRESS: f32 = 0.20;
 
 /// A focus handle kept for the element `id` across frames.
 pub(crate) fn keyed_focus(id: &ElementId, window: &mut Window, cx: &mut App) -> FocusHandle {
@@ -147,13 +147,13 @@ impl TextLink {
     }
 
     /// Only shows itself: takes no input and is not announced (a bar on its way out).
-    pub fn inert(mut self, inert: bool) -> TextLink {
+    pub(crate) fn inert(mut self, inert: bool) -> TextLink {
         self.inert = inert;
         self
     }
 
     /// Makes the link findable in tests (`VisualTestContext::debug_bounds`).
-    pub fn test_selector(mut self, selector: impl Into<SharedString>) -> TextLink {
+    pub(crate) fn test_selector(mut self, selector: impl Into<SharedString>) -> TextLink {
         self.selector = Some(DebugSelector::Text(selector.into()));
         self
     }
@@ -359,14 +359,18 @@ impl Toggle {
     }
 
     /// Only shown: no focus, no clicks of its own (a menu row that holds it turns it).
-    pub fn inert(mut self) -> Toggle {
+    pub(crate) fn inert(mut self) -> Toggle {
         self.inert = true;
         self
     }
 
     /// Found by tests under `selector` (on the track, where a click toggles), its knob under
     /// `selector` and ".knob".
-    pub fn test_selector(mut self, selector: impl Into<SharedString>) -> Toggle {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used only by this crate's tests")
+    )]
+    pub(crate) fn test_selector(mut self, selector: impl Into<SharedString>) -> Toggle {
         self.selector = Some(DebugSelector::Text(selector.into()));
         self
     }
@@ -791,7 +795,7 @@ impl PushButton {
     /// While `on`, the glyph and text swap to `icon` and `label` (a Copy button's "Copied"):
     /// the old fade out, then the new fade in. The button keeps the width of its own glyph
     /// and text, so give the longer text to [`PushButton::label`].
-    pub fn swaps_to(
+    pub(crate) fn swaps_to(
         mut self,
         icon: &'static str,
         label: impl Into<SharedString>,
@@ -807,7 +811,7 @@ impl PushButton {
 
     /// As [`PushButton::swaps_to`], for a button of text alone ("Try again" to
     /// "Starting…").
-    pub fn swaps_to_label(mut self, label: impl Into<SharedString>, on: bool) -> PushButton {
+    pub(crate) fn swaps_to_label(mut self, label: impl Into<SharedString>, on: bool) -> PushButton {
         self.swap = Some(Swap {
             icon: None,
             label: label.into(),
@@ -872,19 +876,19 @@ impl PushButton {
 
     /// Only shown, as it looks: no focus, no hover, no clicks, nothing for screen readers
     /// (a button on a bar fading away under the one that replaces it).
-    pub fn inert(mut self) -> PushButton {
+    pub(crate) fn inert(mut self) -> PushButton {
         self.inert = true;
         self
     }
 
     /// The name screen readers announce, for a button without text.
-    pub fn accessible_label(mut self, label: impl Into<SharedString>) -> PushButton {
+    pub(crate) fn accessible_label(mut self, label: impl Into<SharedString>) -> PushButton {
         self.accessible = Some(label.into());
         self
     }
 
     /// Found by tests under `selector`.
-    pub fn test_selector(mut self, selector: impl Into<SharedString>) -> PushButton {
+    pub(crate) fn test_selector(mut self, selector: impl Into<SharedString>) -> PushButton {
         self.selector = Some(DebugSelector::Text(selector.into()));
         self
     }

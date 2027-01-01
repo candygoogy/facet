@@ -642,7 +642,7 @@ impl Markup {
     }
 
     /// Whether a drawing tool is chosen: presses inside the selection draw.
-    pub fn drawing_tool(&self) -> bool {
+    pub(crate) fn drawing_tool(&self) -> bool {
         matches!(
             self.tools.tool(),
             Tool::Pen | Tool::Highlighter | Tool::Eraser | Tool::Shape(_) | Tool::Blur | Tool::Text
@@ -808,7 +808,7 @@ impl Markup {
     /// the flyout and does nothing else); a selection handle; with a drawing tool, the
     /// inside of the selection; everything else the selection. A drag keeps the route its
     /// press took until `Up`, wherever the pointer goes.
-    pub fn route_pointer(
+    pub(crate) fn route_pointer(
         &mut self,
         sel: &Selection,
         p: Point,

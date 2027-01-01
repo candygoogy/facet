@@ -11,14 +11,14 @@ pub const DIM_DARK_CENTER: f32 = 0.48;
 
 /// Center scrim opacity in light theme (`+0.06` over dark so chrome stays legible over
 /// bright pages).
-pub const DIM_LIGHT_CENTER: f32 = 0.54;
+pub(crate) const DIM_LIGHT_CENTER: f32 = 0.54;
 
 /// Additional scrim opacity from the vignette center to the outer edge.
-pub const DIM_VIGNETTE_BOOST: f32 = 0.16;
+pub(crate) const DIM_VIGNETTE_BOOST: f32 = 0.16;
 
 /// Resolution of the inner vignette texture stretched across a monitor by
 /// DirectComposition's bilinear sampler.
-pub const VIGNETTE_SIZE: Size = Size { w: 256, h: 144 };
+pub(crate) const VIGNETTE_SIZE: Size = Size { w: 256, h: 144 };
 
 /// Power exponent for [`vignette_t`], chosen so `d = 0.58` maps to `0.35` while staying
 /// infinitely smooth (`C^1` at `0`, strictly monotonic on `[0, 1]`, no kink).
@@ -61,7 +61,7 @@ pub fn dim_edge(center: f32) -> f32 {
 }
 
 /// Straight BGRA `[b, g, r, alpha]` for the cool-slate scrim at `alpha`.
-pub fn dim_bgra(alpha: u8) -> [u8; 4] {
+pub(crate) fn dim_bgra(alpha: u8) -> [u8; 4] {
     [DIM_RGB[2], DIM_RGB[1], DIM_RGB[0], alpha]
 }
 
@@ -103,7 +103,7 @@ fn dim_premul_lut() -> &'static [[u8; 4]; 256] {
 /// rounding) to eliminate 8-bit OLED banding. Outer `pad` border pixels clamp to the
 /// nearest inner edge pixel so DirectComposition linear filtering never samples adjacent
 /// atlas surfaces.
-pub fn vignette_bitmap(size: Size, center: f32, edge: f32, pad: u32) -> Bitmap {
+pub(crate) fn vignette_bitmap(size: Size, center: f32, edge: f32, pad: u32) -> Bitmap {
     let out_w = size.w.saturating_add(pad.saturating_mul(2));
     let out_h = size.h.saturating_add(pad.saturating_mul(2));
     let mut bitmap = Bitmap::new(Size { w: out_w, h: out_h });

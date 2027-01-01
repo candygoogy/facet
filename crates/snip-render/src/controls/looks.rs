@@ -22,11 +22,11 @@ use crate::easing::{decelerate, decelerate_inverse, glide};
 pub const BUTTON_BLEND: Duration = Duration::from_millis(table::FASTER_MS);
 /// How long a menu or flyout row takes to fade out of its lit look; it lights at once
 /// (the windows' menus).
-pub const ROW_FADE: Duration = Duration::from_millis(table::FASTER_MS);
+pub(crate) const ROW_FADE: Duration = Duration::from_millis(table::FASTER_MS);
 /// How long a colour swatch's ring takes to fade in or out.
-pub const RING_FADE: Duration = Duration::from_millis(table::FASTER_MS);
+pub(crate) const RING_FADE: Duration = Duration::from_millis(table::FASTER_MS);
 /// How long a flyout switch's knob takes to slide, as the tray menu's.
-pub const KNOB_SLIDE: Duration = Duration::from_millis(table::FAST_MS);
+pub(crate) const KNOB_SLIDE: Duration = Duration::from_millis(table::FAST_MS);
 /// How long a switch's knob takes to swell under the pointer, stretch while pressed, and
 /// its off and on looks to cross-fade (linear): the windows' ToggleSwitch, WinUI's
 /// `ControlFasterAnimationDuration`.
@@ -132,7 +132,7 @@ pub fn row_pace(from: ControlState, to: ControlState) -> Duration {
 /// How long a segmented control's raised thumb takes to glide to the segment chosen: the
 /// motion table's 250 ms on [`glide`], as the capture bar's Photo/Video pill and the
 /// windows' segmented control ([`segment_glide`]).
-pub const SEGMENT_GLIDE: Duration = Duration::from_millis(table::NORMAL_MS);
+pub(crate) const SEGMENT_GLIDE: Duration = Duration::from_millis(table::NORMAL_MS);
 
 /// A segmented control's thumb at segment `index` (0, 1, 2…), still: each new choice glides
 /// it there over [`SEGMENT_GLIDE`] on [`glide`]. One design for every row of segments on a
@@ -188,7 +188,11 @@ impl ScalarBlend {
     }
 
     /// At `value`, still; each change of target takes `duration`, on `curve`.
-    pub const fn with_curve(value: f32, duration: Duration, curve: fn(f32) -> f32) -> ScalarBlend {
+    pub(crate) const fn with_curve(
+        value: f32,
+        duration: Duration,
+        curve: fn(f32) -> f32,
+    ) -> ScalarBlend {
         ScalarBlend {
             from: value,
             target: value,

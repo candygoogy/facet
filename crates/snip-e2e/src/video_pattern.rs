@@ -71,11 +71,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Interface, w};
 
 /// Sample rate of the tone.
-pub const TONE_RATE: u32 = 48_000;
+pub(crate) const TONE_RATE: u32 = 48_000;
 /// Volume of the tone (0..1).
-pub const TONE_VOLUME: f32 = 0.25;
+pub(crate) const TONE_VOLUME: f32 = 0.25;
 /// Unit of every logged time: 100 ns.
-pub const UNITS_PER_SEC: i64 = 10_000_000;
+pub(crate) const UNITS_PER_SEC: i64 = 10_000_000;
 /// Frames drawn without marks before frame 0, so the timing is known when frame 0 shows.
 const WARM_UP_FRAMES: u32 = 12;
 /// Largest sync interval DXGI accepts.
@@ -187,7 +187,7 @@ pub fn frames_per_second(refresh_hz: u32, interval: u32) -> u32 {
 }
 
 /// Whether frame `n` shows the stripe: the first `stripe_frames` frames of each second.
-pub fn stripe_on(n: u64, fps: u32, stripe_frames: u32) -> bool {
+pub(crate) fn stripe_on(n: u64, fps: u32, stripe_frames: u32) -> bool {
     n % u64::from(fps) < u64::from(stripe_frames)
 }
 
@@ -197,7 +197,7 @@ pub fn stripe_starts(n: u64, fps: u32) -> bool {
 }
 
 /// How many frames `--seconds` lets the pattern draw.
-pub fn frames_for_seconds(seconds: u32, fps: u32) -> u64 {
+pub(crate) fn frames_for_seconds(seconds: u32, fps: u32) -> u64 {
     u64::from(seconds) * u64::from(fps)
 }
 
@@ -219,7 +219,7 @@ pub fn paint_frame(
 }
 
 /// The tone: `ms` of a sine at `hz`, mono, with 2 ms of fade at each end so it does not click.
-pub fn tone_samples(rate: u32, hz: u32, ms: u32, volume: f32) -> Vec<f32> {
+pub(crate) fn tone_samples(rate: u32, hz: u32, ms: u32, volume: f32) -> Vec<f32> {
     let count = (u64::from(rate) * u64::from(ms) / 1000) as usize;
     let fade = (rate as usize * 2 / 1000).max(1);
     (0..count)
@@ -237,18 +237,18 @@ pub fn tone_samples(rate: u32, hz: u32, ms: u32, volume: f32) -> Vec<f32> {
 }
 
 /// The log line of a stripe.
-pub fn stripe_line(frame: u64, qpc: i64) -> String {
+pub(crate) fn stripe_line(frame: u64, qpc: i64) -> String {
     format!("stripe {frame} {qpc}")
 }
 
 /// The log's last line: `pacing <presents checked> <slips> <readings not judged>`.
-pub fn pacing_line(p: &Pacing) -> String {
+pub(crate) fn pacing_line(p: &Pacing) -> String {
     format!("pacing {} {} {}", p.presents, p.slips, p.unjudged)
 }
 
 /// The log line of the display's measured refresh rate ([`Pacing::measured_hz`]), written
 /// each time it is measured again: `refresh <Hz>`.
-pub fn refresh_line(hz: f64) -> String {
+pub(crate) fn refresh_line(hz: f64) -> String {
     format!("refresh {hz:.1}")
 }
 
@@ -263,7 +263,7 @@ pub fn measured_refresh(log: &str) -> Option<f64> {
 /// the time of the vertical blank of the frame with present count `stats_present_count`, `id`
 /// the present count of this frame, before or after it, `period` the refresh period (all in
 /// 100 ns). Each present lasts one refresh.
-pub fn display_time(sync: i64, stats_present_count: u32, id: u32, period: f64) -> i64 {
+pub(crate) fn display_time(sync: i64, stats_present_count: u32, id: u32, period: f64) -> i64 {
     let ahead = f64::from(id.wrapping_sub(stats_present_count) as i32);
     (sync as f64 + ahead * period) as i64
 }
@@ -272,7 +272,7 @@ pub fn display_time(sync: i64, stats_present_count: u32, id: u32, period: f64) -
 /// presents without marks come first and each pattern frame stays `per_frame` presents (one
 /// refresh each): `None` during the warm-up, else the pattern frame and whether this present
 /// is its first (the content changes).
-pub fn present_shows(k: u64, warm_up: u64, per_frame: u64) -> Option<(u64, bool)> {
+pub(crate) fn present_shows(k: u64, warm_up: u64, per_frame: u64) -> Option<(u64, bool)> {
     let shown = k.checked_sub(warm_up)?;
     Some((shown / per_frame, shown % per_frame == 0))
 }
@@ -282,7 +282,7 @@ pub fn present_shows(k: u64, warm_up: u64, per_frame: u64) -> Option<(u64, bool)
 /// blank's time and the present count shown at it), one refresh per present. Without
 /// statistics, or when the grid says a time already past, `t_present + latency` plus `ahead`
 /// refreshes.
-pub fn tone_time(
+pub(crate) fn tone_time(
     anchor: Option<(i64, u32)>,
     target: u32,
     ahead: u32,
@@ -301,7 +301,7 @@ pub fn tone_time(
 }
 
 /// The refresh-rate check's stretch, in refreshes.
-pub const RATE_STRETCH: u32 = 240;
+pub(crate) const RATE_STRETCH: u32 = 240;
 /// How far a stretch's refresh may last from the one measured before it. Runs
 /// in release with variable refresh measured 1108 to 1140 ms per 240 refreshes, within 2 %; the
 /// debug run's 1188, with a stripe 100 ms late, is past 3 %.
@@ -310,7 +310,7 @@ pub const RATE_TOLERANCE: f64 = 0.03;
 /// start-up is over by then. In a run (debug and release, full screen at 240 Hz
 /// nominal) presents of 2 to 5 refreshes came up to about 2 s in, where the variable-refresh
 /// display switched from about 218 Hz to 208.
-pub const SETTLE_MIN: i64 = 25 * UNITS_PER_SEC / 10;
+pub(crate) const SETTLE_MIN: i64 = 25 * UNITS_PER_SEC / 10;
 
 /// One reading of the swap chain's statistics (`DXGI_FRAME_STATISTICS`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -375,7 +375,7 @@ impl Pacing {
     /// [`RATE_STRETCH`] presents were shown and no refresh was ever sampled: this display gives
     /// no refresh clock (measured 2026-12-24 on a virtual display: every reading of a run had
     /// the refresh counts and the refresh time at 0).
-    pub fn without_refresh(&mut self, present_count: u32) -> bool {
+    pub(crate) fn without_refresh(&mut self, present_count: u32) -> bool {
         let from = *self.clockless_from.get_or_insert(present_count);
         let found = !self.no_clock
             && self.first_sync.is_none()
@@ -401,7 +401,7 @@ impl Pacing {
     /// The display's refresh rate as measured over the stretches judged so far (Hz), `None`
     /// before the first: what the pattern really runs at, which a variable-refresh display
     /// sets below the nominal rate (about 211 Hz on this PC's 240 Hz screen).
-    pub fn measured_hz(&self) -> Option<f64> {
+    pub(crate) fn measured_hz(&self) -> Option<f64> {
         let (refreshes, time) = self.measured?;
         (time > 0).then(|| UNITS_PER_SEC as f64 * refreshes as f64 / time as f64)
     }
@@ -413,7 +413,7 @@ impl Pacing {
 
     /// Why the pacing was never judged, `None` once it settled: a run that ends here is
     /// not a pass.
-    pub fn not_settled(&self) -> Option<String> {
+    pub(crate) fn not_settled(&self) -> Option<String> {
         if self.settled.is_some() {
             return None;
         }
@@ -524,7 +524,7 @@ impl Pacing {
 
 /// The audio frame at the speaker when `written` frames have been handed to the device and
 /// `padding` of them are still queued (the device position would be wrong after a gap).
-pub fn speaker_frame(written: u64, padding: u32) -> f64 {
+pub(crate) fn speaker_frame(written: u64, padding: u32) -> f64 {
     written as f64 - f64::from(padding)
 }
 
@@ -535,7 +535,7 @@ pub fn frame_at(pos_frames: f64, pos_qpc: i64, target: i64, rate: u32) -> f64 {
 }
 
 /// When audio frame `frame` plays (100 ns): the inverse of [`frame_at`].
-pub fn play_time(pos_frames: f64, pos_qpc: i64, frame: u64, rate: u32) -> i64 {
+pub(crate) fn play_time(pos_frames: f64, pos_qpc: i64, frame: u64, rate: u32) -> i64 {
     (pos_qpc as f64 + (frame as f64 - pos_frames) * UNITS_PER_SEC as f64 / f64::from(rate)) as i64
 }
 
@@ -574,7 +574,7 @@ static ESC_ENDS: AtomicBool = AtomicBool::new(true);
 /// [`snip_win::COVER_STYLE`], a hidden caption, so the window is not taken for a full-screen
 /// game and a variable-refresh display keeps its rate (measured 2026-12-03: the pattern
 /// ran the display at about 209 Hz instead of 240). Its procedure is [`cover_proc`].
-pub fn full_screen_style() -> WINDOW_STYLE {
+pub(crate) fn full_screen_style() -> WINDOW_STYLE {
     snip_win::COVER_STYLE | WS_VISIBLE
 }
 

@@ -83,7 +83,7 @@ pub(crate) fn clip_face(id: ControlId) -> (&'static str, char) {
 
 /// The label a clip window control shows on it: Trim, Create GIF, Cancel, Apply, and the
 /// GIF panel's and the too-long dialog's. Empty for icon buttons.
-pub fn clip_label(id: ControlId) -> &'static str {
+pub(crate) fn clip_label(id: ControlId) -> &'static str {
     match id {
         ControlId::ClipTrim => "Trim",
         ControlId::ClipGif => "Create GIF",

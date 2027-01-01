@@ -62,7 +62,7 @@ const FADE_LEAVE: [Opening; 3] = [LEAVE_FADE, LEAVE_MOVE, LEAVE_MOVE];
 /// data, which WinUI's `PopupThemeTransition` plays): a translate over 367 ms on
 /// `cubic-bezier(0.1, 0.9, 0.2, 1)` ([`popup_slide`]). A bar's slide lands sooner, aimed past
 /// its place ([`BAR`]).
-pub const TOOLBAR_SLIDE: Duration = Duration::from_millis(table::POPUP_MS);
+pub(crate) const TOOLBAR_SLIDE: Duration = Duration::from_millis(table::POPUP_MS);
 /// How long a bar takes to fade in, linear: the popup entrance's opacity step, 83 ms.
 /// Windows starts it 83 ms in; snip starts it at once, so the bar shows from its first
 /// frame (speed first).
@@ -205,13 +205,13 @@ pub const UNFOLD: Category = Category {
 
 /// How long a content dialog's scale takes to settle as it shows: WinUI's ContentDialog,
 /// `ControlNormalAnimationDuration` on `ControlFastOutSlowInKeySpline`.
-pub const DIALOG_SCALE_IN: Duration = Duration::from_millis(table::NORMAL_MS);
+pub(crate) const DIALOG_SCALE_IN: Duration = Duration::from_millis(table::NORMAL_MS);
 /// How long its scale takes to grow back as it hides: `ControlFastAnimationDuration`, on
 /// the same curve.
-pub const DIALOG_SCALE_OUT: Duration = Duration::from_millis(table::FAST_MS);
+pub(crate) const DIALOG_SCALE_OUT: Duration = Duration::from_millis(table::FAST_MS);
 /// How long its opacity (the smoke with it) takes either way, linear:
 /// `ControlFasterAnimationDuration`.
-pub const DIALOG_FADE: Duration = Duration::from_millis(table::FASTER_MS);
+pub(crate) const DIALOG_FADE: Duration = Duration::from_millis(table::FASTER_MS);
 
 /// A content dialog (the editor's unsaved question, the clip window's delete and GIF
 /// prompts), as WinUI's ContentDialog template plays it: it fades in over [`DIALOG_FADE`],
@@ -281,7 +281,7 @@ pub const LOUPE: Category = Category {
 /// as it fades in, both over 167 ms on [`decelerate`], and leaves the same way over
 /// [`CLOSE`], evenly as every fade out. Its opacity is also how far it has grown
 /// ([`crate::LensMotion`]), so it shrinks evenly too.
-pub const LENS: Category = Category {
+pub(crate) const LENS: Category = Category {
     start: Appear {
         opacity: 0.0,
         slide: 1.0,
@@ -342,7 +342,7 @@ pub const BORDER: Category = TIP;
 /// extractor's bars, at the moment the "Text copied" toast comes in over them.
 /// WinUI's `ControlFasterAnimationDuration`, on
 /// [`decelerate`] so the bars are mostly gone as the toast appears.
-pub const QUICK_LEAVE: Duration = Duration::from_millis(table::FASTER_MS);
+pub(crate) const QUICK_LEAVE: Duration = Duration::from_millis(table::FASTER_MS);
 
 /// How long a command menu (the tray menu) takes to fade in and slide into place: the
 /// motion table's 167 ms, shared with the windows' command menus. The overlay's and editor's
@@ -697,7 +697,7 @@ const PULSE_STILL: Duration = Duration::from_millis(table::NORMAL_MS);
 /// How long a hint beside the pointer takes to fade in or out, linear: Windows' own
 /// `TAS_FADEIN` and `TAS_FADEOUT` (uxtheme's animation data, which WinUI's
 /// `FadeInThemeAnimation` and `FadeOutThemeAnimation` play in its ToolTip template).
-pub const HINT_FADE: Duration = Duration::from_millis(table::FAST_MS);
+pub(crate) const HINT_FADE: Duration = Duration::from_millis(table::FAST_MS);
 
 /// The hint's opacity: linear from `from` at `since` to `to` (0.0 or 1.0) at the rate of
 /// [`HINT_FADE`] for the whole way, which DirectComposition runs without repaints
@@ -1285,7 +1285,7 @@ fn same_strip(a: &Bar, b: &Bar) -> bool {
 /// pill glides to the side chosen, over the motion table's 250 ms on [`glide`], as the
 /// thumb of the windows' segmented control slides. The buttons that come and go blend in or
 /// out over [`STATE_BLEND`] meanwhile.
-pub const MORPH: Duration = Duration::from_millis(table::NORMAL_MS);
+pub(crate) const MORPH: Duration = Duration::from_millis(table::NORMAL_MS);
 
 /// Whether `b` has the Photo and Video switch.
 fn has_switch(b: &Bar) -> bool {

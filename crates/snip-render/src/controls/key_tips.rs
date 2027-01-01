@@ -189,7 +189,7 @@ const BAR_INSET_DIP: f32 = (super::layout::BAR_HEIGHT_DIP - super::layout::BUTTO
 
 /// Paints `tips` at `opacity` (0.0 to 1.0), each in the tooltip's look; their shadow kept
 /// in `backdrop` between frames.
-pub fn paint_key_tips(
+pub(crate) fn paint_key_tips(
     p: &mut Painter<'_>,
     tips: &KeyTips,
     dark: bool,

@@ -45,13 +45,13 @@ pub struct Verdict {
 }
 
 /// Samples before this minute are the warm-up: caches fill and nothing counts.
-pub const WARM_UP_MINUTES: u32 = 60;
+pub(crate) const WARM_UP_MINUTES: u32 = 60;
 /// Limit on memory growth: 1 MB in 72 hours.
-pub const MAX_MEMORY_SLOPE_BYTES_PER_HOUR: f64 = 14_000.0;
+pub(crate) const MAX_MEMORY_SLOPE_BYTES_PER_HOUR: f64 = 14_000.0;
 /// Limit on handle growth, and on USER and GDI object growth: under 4 in 72 hours.
-pub const MAX_OBJECT_SLOPE_PER_HOUR: f64 = 0.05;
+pub(crate) const MAX_OBJECT_SLOPE_PER_HOUR: f64 = 0.05;
 /// Limit on idle CPU use, in percent of one core.
-pub const MAX_IDLE_CPU_PERCENT: f64 = 0.1;
+pub(crate) const MAX_IDLE_CPU_PERCENT: f64 = 0.1;
 
 /// The verdict on `samples` (in minute order), with the cycles that failed and the times
 /// the hook was lost. With fewer than two samples after the warm-up hour the slopes and the

@@ -73,7 +73,7 @@ pub enum Decision {
 
 /// An unassigned virtual-key code. Pressing it between Win down and Win up keeps the Start
 /// menu closed, and no program reacts to it.
-pub const DUMMY_VK: u16 = 0xE8;
+pub(crate) const DUMMY_VK: u16 = 0xE8;
 
 const VK_SHIFT: u16 = 0x10;
 const VK_CONTROL: u16 = 0x11;
@@ -258,7 +258,7 @@ impl KeyMachine {
     /// otherwise. A binding that fires ends the prefix silently: the trigger itself tells
     /// the capture that the prefix was used, so nothing drops what was made ahead before
     /// the trigger takes it. Call it after each event.
-    pub fn take_prefix_change(&mut self) -> Option<bool> {
+    pub(crate) fn take_prefix_change(&mut self) -> Option<bool> {
         let now = self.prefix_now();
         (now != self.prefix).then(|| {
             self.prefix = now;
@@ -269,7 +269,7 @@ impl KeyMachine {
     /// Turns the forwarding of the overlay's keys on or off. A key already swallowed keeps
     /// its key-up swallowed after routing ends, so the program behind never sees half a
     /// press.
-    pub fn set_routing(&mut self, on: bool) {
+    pub(crate) fn set_routing(&mut self, on: bool) {
         self.routing = on;
     }
 
@@ -432,7 +432,7 @@ impl KeyMachine {
 
     /// Before each non-modifier down, reconcile the hook's millisecond timestamp
     /// and Windows' key state with the presses whose releases we are waiting for.
-    pub fn sync_modifiers(&mut self, time: u32, is_down: impl Fn(u16) -> bool) {
+    pub(crate) fn sync_modifiers(&mut self, time: u32, is_down: impl Fn(u16) -> bool) {
         self.time = time;
         self.passed.retain(|vk| is_down(*vk));
         let before = self.held;

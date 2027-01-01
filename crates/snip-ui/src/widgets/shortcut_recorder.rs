@@ -43,9 +43,9 @@ pub enum RecorderState {
 }
 
 /// A letter or digit pressed with no modifier.
-pub const NEEDS_MODIFIER: &str = "Add Ctrl, Alt, Shift or Win";
+pub(crate) const NEEDS_MODIFIER: &str = "Add Ctrl, Alt, Shift or Win";
 /// A key a shortcut can't use (Space, an arrow, Tab...).
-pub const UNSUPPORTED_KEY: &str = "Use a letter, a digit, F1 to F24 or PrtScn";
+pub(crate) const UNSUPPORTED_KEY: &str = "Use a letter, a digit, F1 to F24 or PrtScn";
 
 const VK_BACK: u16 = 0x08;
 const VK_ESCAPE: u16 = 0x1B;
@@ -223,7 +223,7 @@ const PLAIN_PRINT_SCREEN: Shortcut = Shortcut {
 /// `PrtScn`). Only keys in use can clash: a
 /// key whose take-over switch is off is Windows', and so is the Text extractor's while text
 /// recognition is off, and the recording keys are while recording is off.
-pub fn conflicts(s: &Settings) -> Vec<(String, String)> {
+pub(crate) fn conflicts(s: &Settings) -> Vec<(String, String)> {
     let k = &s.shortcuts;
     let recording = s.recording.enabled;
     let live = |on: bool, key: Shortcut| on.then_some(key);

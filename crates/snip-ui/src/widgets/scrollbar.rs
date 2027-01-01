@@ -29,38 +29,38 @@ use gpui::{
 };
 
 /// Full width of the expanded scrollbar track and hit target (`ScrollBarSize`).
-pub const TRACK_WIDTH: f32 = 12.0;
+pub(crate) const TRACK_WIDTH: f32 = 12.0;
 /// Corner radius of the expanded track (`ScrollBarCornerRadius * 2`).
-pub const TRACK_RADIUS: f32 = 6.0;
+pub(crate) const TRACK_RADIUS: f32 = 6.0;
 /// Width of the panning indicator pill (scrolling without hover).
-pub const PANNING_WIDTH: f32 = 2.0;
+pub(crate) const PANNING_WIDTH: f32 = 2.0;
 /// Right inset of the panning indicator from the viewport's right edge.
-pub const PANNING_RIGHT_INSET: f32 = 2.0;
+pub(crate) const PANNING_RIGHT_INSET: f32 = 2.0;
 /// Visual width of the expanded thumb pill.
-pub const EXPANDED_THUMB_WIDTH: f32 = 6.0;
+pub(crate) const EXPANDED_THUMB_WIDTH: f32 = 6.0;
 /// Corner radius of the expanded thumb (`ScrollBarCornerRadius`).
-pub const THUMB_RADIUS: f32 = 3.0;
+pub(crate) const THUMB_RADIUS: f32 = 3.0;
 /// Minimum thumb height (`VerticalPanningThumb.MinHeight`).
-pub const MIN_THUMB_HEIGHT: f32 = 32.0;
+pub(crate) const MIN_THUMB_HEIGHT: f32 = 32.0;
 /// Height of each top/bottom arrow repeat button (`ScrollBarSize`).
-pub const ARROW_BUTTON_HEIGHT: f32 = 12.0;
+pub(crate) const ARROW_BUTTON_HEIGHT: f32 = 12.0;
 /// Font size of the top/bottom arrow glyphs (`ScrollBarButtonArrowIconFontSize`).
-pub const ARROW_GLYPH_SIZE: f32 = 8.0;
+pub(crate) const ARROW_GLYPH_SIZE: f32 = 8.0;
 /// Scale applied to an arrow glyph while pressed (`ScrollBarButtonArrowScalePressed`).
-pub const ARROW_PRESSED_SCALE: f32 = 0.875;
+pub(crate) const ARROW_PRESSED_SCALE: f32 = 0.875;
 /// Scroll step per arrow button click, in logical pixels.
 pub const ARROW_STEP: f32 = 48.0;
 
 /// Hover delay before expanding (`ScrollBarExpandBeginTime`).
-pub const EXPAND_DELAY: Duration = Duration::from_millis(400);
+pub(crate) const EXPAND_DELAY: Duration = Duration::from_millis(400);
 /// Duration of thumb expand/contract (`ScrollBarExpandDuration` / `ScrollBarContractDuration`).
-pub const EXPAND_DURATION: Duration = FAST;
+pub(crate) const EXPAND_DURATION: Duration = FAST;
 /// Delay after pointer leaves before contracting (`ScrollBarContractBeginTime`).
-pub const CONTRACT_DELAY: Duration = Duration::from_millis(500);
+pub(crate) const CONTRACT_DELAY: Duration = Duration::from_millis(500);
 /// Delay after scrolling stops (or pointer leaves) before hiding (`ScrollBarContractDelay`).
-pub const HIDE_DELAY: Duration = Duration::from_millis(2_000);
+pub(crate) const HIDE_DELAY: Duration = Duration::from_millis(2_000);
 /// Opacity fade duration (`ScrollBarOpacityChangeDuration`).
-pub const FADE_DURATION: Duration = HOVER_FADE;
+pub(crate) const FADE_DURATION: Duration = HOVER_FADE;
 
 /// Initial hold delay before an arrow button starts repeating.
 const ARROW_REPEAT_DELAY: Duration = Duration::from_millis(400);
@@ -88,7 +88,7 @@ pub(super) fn lerp(a: f32, b: f32, t: f32) -> f32 {
 ///
 /// Returns `None` when the content does not overflow (`max_scroll <= 0.5`) or the viewport / lane
 /// has zero height.
-pub fn thumb_geometry(
+pub(crate) fn thumb_geometry(
     viewport_height: f32,
     max_scroll: f32,
     scroll_offset_y: f32,
@@ -110,7 +110,7 @@ pub fn thumb_geometry(
 
 /// Converts a dragged thumb's desired top coordinate back into a GPUI vertical scroll offset
 /// (`0.0` at the top, `-max_scroll` at the bottom).
-pub fn scroll_offset_for_thumb_top(
+pub(crate) fn scroll_offset_for_thumb_top(
     thumb_top: f32,
     lane_top: f32,
     lane_height: f32,
@@ -129,7 +129,7 @@ pub fn scroll_offset_for_thumb_top(
 }
 
 /// Visual `(width, right_inset, corner_radius)` of the thumb at expansion progress `expand` (`0..=1`).
-pub fn thumb_visual_metrics(expand: f32) -> (f32, f32, f32) {
+pub(crate) fn thumb_visual_metrics(expand: f32) -> (f32, f32, f32) {
     let e = expand.clamp(0.0, 1.0);
     let width = lerp(PANNING_WIDTH, EXPANDED_THUMB_WIDTH, e);
     let expanded_right = (TRACK_WIDTH - EXPANDED_THUMB_WIDTH) * 0.5;
@@ -225,7 +225,7 @@ impl ScrollBarState {
     }
 
     /// Whether a thumb drag or arrow/track press is currently active.
-    pub fn is_interacting(&self) -> bool {
+    pub(crate) fn is_interacting(&self) -> bool {
         self.interacting
     }
 
@@ -242,7 +242,7 @@ impl ScrollBarState {
     }
 
     /// Records scroll activity (wheel, touchpad, programmatic scroll while on the same page).
-    pub fn on_scroll(&mut self, now: Instant, reduce_motion: bool) {
+    pub(crate) fn on_scroll(&mut self, now: Instant, reduce_motion: bool) {
         self.advance(now, reduce_motion);
         self.fade(1.0, now, reduce_motion);
         if !self.hovered && !self.interacting {
@@ -251,7 +251,7 @@ impl ScrollBarState {
     }
 
     /// Updates pointer hover over the 12-DIP scrollbar hit zone.
-    pub fn set_hovered(&mut self, over: bool, now: Instant, reduce_motion: bool) {
+    pub(crate) fn set_hovered(&mut self, over: bool, now: Instant, reduce_motion: bool) {
         self.advance(now, reduce_motion);
         if self.hovered == over {
             return;
@@ -279,7 +279,7 @@ impl ScrollBarState {
     }
 
     /// Begins a pointer interaction (thumb drag or arrow/track press), expanding immediately.
-    pub fn begin_interaction(&mut self, now: Instant, reduce_motion: bool) {
+    pub(crate) fn begin_interaction(&mut self, now: Instant, reduce_motion: bool) {
         self.advance(now, reduce_motion);
         self.interacting = true;
         self.hide_at = None;
@@ -290,7 +290,12 @@ impl ScrollBarState {
     }
 
     /// Ends an active pointer interaction.
-    pub fn end_interaction(&mut self, still_hovered: bool, now: Instant, reduce_motion: bool) {
+    pub(crate) fn end_interaction(
+        &mut self,
+        still_hovered: bool,
+        now: Instant,
+        reduce_motion: bool,
+    ) {
         self.advance(now, reduce_motion);
         self.interacting = false;
         self.hovered = still_hovered;
@@ -474,13 +479,13 @@ impl ScrollBar {
 
     /// Resets visibility cleanly whenever `key` changes (e.g. switching settings pages so the
     /// scrollbar does not flash when a new page starts at offset 0).
-    pub fn reset_key(mut self, key: usize) -> Self {
+    pub(crate) fn reset_key(mut self, key: usize) -> Self {
         self.reset_key = key;
         self
     }
 
     /// Found by tests under `selector` (and `<selector>.thumb`, `<selector>.track`).
-    pub fn test_selector(mut self, selector: impl Into<SharedString>) -> Self {
+    pub(crate) fn test_selector(mut self, selector: impl Into<SharedString>) -> Self {
         self.selector = Some(DebugSelector::Text(selector.into()));
         self
     }

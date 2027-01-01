@@ -95,7 +95,7 @@ pub fn failures_in_value(metadata: &Value, allow: &[&str]) -> Result<Vec<Failure
 }
 
 /// Whether the SPDX expression `expr` is satisfied by `allow`.
-pub fn satisfied(expr: &str, allow: &[&str]) -> Result<bool, String> {
+pub(crate) fn satisfied(expr: &str, allow: &[&str]) -> Result<bool, String> {
     let tokens = tokenize(expr)?;
     let mut parser = Parser {
         tokens: &tokens,

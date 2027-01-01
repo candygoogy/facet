@@ -23,7 +23,7 @@ use crate::painter::{Backdrop, Painter};
 use crate::renderer::Image;
 
 /// The lens's side, in DIPs.
-pub const LENS_SIDE_DIP: f32 = 160.0;
+pub(crate) const LENS_SIDE_DIP: f32 = 160.0;
 /// Its corner radius (OverlayCornerRadius, the flyouts'), in DIPs.
 const RADIUS_DIP: f32 = 8.0;
 /// The gap between the lens and its "x, y" label, in DIPs.
@@ -39,7 +39,7 @@ const GRID_FROM_DIP: f32 = 8.0;
 const OUTLINE_FROM_PX: f32 = 3.0;
 
 /// How long the lens takes to zoom to another level (Ctrl+wheel), on [`decelerate`].
-pub const LENS_ZOOM: Duration = Duration::from_millis(table::FAST_MS);
+pub(crate) const LENS_ZOOM: Duration = Duration::from_millis(table::FAST_MS);
 
 /// How much the lens magnifies: one pixel of the picture is this many DIPs across.
 /// Ctrl+wheel steps through them; [`LensZoom::X6`] is the default.

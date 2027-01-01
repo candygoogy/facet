@@ -49,8 +49,8 @@ pub use content_dialog::{DialogContent, content_dialog, paint_content_dialog};
 pub(crate) use copied::paint_copy_glyph;
 pub use copied::{COPIED_TIP, CopiedCheck, CopyFade, CopyFades};
 pub use countdown::{
-    COUNTDOWN_DISC_DIP, COUNTDOWN_SECONDS, CountdownFrame, countdown_frame, countdown_leave,
-    countdown_rect, countdown_zero, paint_countdown,
+    COUNTDOWN_SECONDS, CountdownFrame, countdown_frame, countdown_leave, countdown_rect,
+    countdown_zero, paint_countdown,
 };
 pub use editor::{
     COMMAND_ROW_DIP, command_row, command_row_min_height, command_row_min_width, editor_picker_bar,
@@ -73,7 +73,8 @@ pub use gif_panel::{
     GIF_WIDTHS, GifPanelState, gif_panel, gif_too_long_dialog, paint_gif_panel,
     paint_gif_too_long_dialog,
 };
-pub use key_tips::{KeyMatch, KeyTip, KeyTips, access_keys, bar_key_tips, paint_key_tips};
+pub(crate) use key_tips::paint_key_tips;
+pub use key_tips::{KeyMatch, KeyTip, KeyTips, access_keys, bar_key_tips};
 pub use layout::place_toolbar;
 pub(crate) use lens::prepare_lens;
 pub use lens::{Lens, LensLook, LensMotion, LensView, LensZoom, lens};
@@ -87,16 +88,17 @@ pub use magnifier::{
     paint_magnifier, refresh_cells,
 };
 pub use marks_motion::{
-    CropLook, CropMotion, LightFade, LineOpacity, MARKS_FADE, MARKS_GROW, MarksGhost,
-    SelectionAnimations, SelectionMotion, Spring, ZoneLineView, appear_curves, appear_out_px,
-    marks_leave,
+    CropLook, CropMotion, LightFade, LineOpacity, MARKS_FADE, MarksGhost, SelectionAnimations,
+    SelectionMotion, Spring, ZoneLineView, appear_curves, appear_out_px, marks_leave,
 };
 pub use menu::{BarResponse, CaptionCommand, Menu, MenuKey, TextMenuItem, TextMenuKind, text_menu};
+#[cfg(test)]
+pub(crate) use motion::QUICK_LEAVE;
 pub use motion::{
     Appear, Appearing, BAR, BLEND, BORDER, BarAnimations, Blend, CLOSE, COMMAND_MENU_OPEN,
     Category, ChipAnimations, DIALOG, FLYOUT, FLYOUT_OPEN, FLYOUT_SLIDE_DIP, HintOpacity, LOUPE,
-    MARKS_EXIT_MS, MOVING_FADE, Morph, Motion, Presence, QUICK_LEAVE, RECORD_MORPH_MS, RecordMorph,
-    StripMorph, TIP, TOOLBAR_SLIDE_DIP, UNFOLD, quick_leave, record_morph_share, same_flyout,
+    MARKS_EXIT_MS, MOVING_FADE, Morph, Motion, Presence, RECORD_MORPH_MS, RecordMorph, StripMorph,
+    TIP, TOOLBAR_SLIDE_DIP, UNFOLD, quick_leave, record_morph_share, same_flyout,
 };
 pub use paint::bar_appearing;
 pub(crate) use paint::{
@@ -105,10 +107,10 @@ pub(crate) use paint::{
 };
 pub use paint::{SwitchLook, paint_bar, paint_bar_with, paint_command_row};
 pub use record_bar::{
-    BORDER_DIP, BORDER_FADE_MS, BORDER_REACH_PX, MicMeter, PULSE_FRAME_MS, RECORD_BAR_NAME, RecMic,
-    RecordBarState, RecordBarView, StartBarState, border_opacity, border_rect, format_elapsed,
-    mic_cell, paint_border, paint_mic_cell, paint_record_bar, paint_time_slot, paused_word_share,
-    record_bar, record_dot, size_text, start_bar, start_size, time_slot_repaint_ms,
+    BORDER_FADE_MS, BORDER_REACH_PX, MicMeter, RECORD_BAR_NAME, RecMic, RecordBarState,
+    RecordBarView, StartBarState, border_opacity, border_rect, format_elapsed, mic_cell,
+    paint_border, paint_mic_cell, paint_record_bar, paint_time_slot, paused_word_share, record_bar,
+    record_dot, size_text, start_bar, start_size, time_slot_repaint_ms,
 };
 pub use record_bar::{
     glide_slot_px, record_bar_counting, record_bar_with_slot, record_slot_px, slot_fit_key,
@@ -392,7 +394,7 @@ pub enum ControlId {
 
 impl ControlId {
     /// The menu item of `mode`.
-    pub fn of_mode(mode: Mode) -> ControlId {
+    pub(crate) fn of_mode(mode: Mode) -> ControlId {
         match mode {
             Mode::Rectangle => ControlId::ModeRectangle,
             Mode::Window => ControlId::ModeWindow,

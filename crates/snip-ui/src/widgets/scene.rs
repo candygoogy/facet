@@ -32,9 +32,9 @@ use crate::theme::{FONT_TEXT, Palette, RADIUS_SCENE, palette};
 use crate::widgets::motion::{HOVER_FADE, NORMAL, Transition, decelerate, transition};
 
 /// The scene's size.
-pub const SCENE_W: f32 = 392.0;
+pub(crate) const SCENE_W: f32 = 392.0;
 /// See [`SCENE_W`].
-pub const SCENE_H: f32 = 220.0;
+pub(crate) const SCENE_H: f32 = 220.0;
 
 /// The selection, in the scene.
 const SEL_X: f32 = 132.0;
@@ -127,7 +127,7 @@ impl SelectionScene {
 
     /// Marks whether a file is being dragged over Home (fades out the selection marks and
     /// size badge over 83 ms linear while the drop frame opens).
-    pub fn set_dragging(&mut self, dragging: bool, cx: &mut Context<Self>) {
+    pub(crate) fn set_dragging(&mut self, dragging: bool, cx: &mut Context<Self>) {
         if self.dragging != dragging {
             self.dragging = dragging;
             cx.notify();
@@ -136,7 +136,7 @@ impl SelectionScene {
 
     /// Marks whether the scene's host view is active in the window; hiding cancels the 64 ms
     /// march timer immediately so background views (Settings) receive zero scene wakeups.
-    pub fn set_shown(&mut self, shown: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn set_shown(&mut self, shown: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.shown == shown {
             return;
         }
@@ -151,7 +151,7 @@ impl SelectionScene {
     }
 
     /// Whether the 64 ms march timer loop is currently running.
-    pub fn is_ticking(&self) -> bool {
+    pub(crate) fn is_ticking(&self) -> bool {
         self.ticking.is_some()
     }
 

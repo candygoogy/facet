@@ -19,7 +19,7 @@ use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify
 use crate::{Journal, Store};
 
 /// Facet's URL-protocol class for the link.
-pub const PROGID: &str = "Facet.screenclip";
+pub(crate) const PROGID: &str = "Facet.screenclip";
 
 /// What the user still has to do after switching on.
 pub const CHOOSE_SNIP: &str =

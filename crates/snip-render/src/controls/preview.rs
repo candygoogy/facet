@@ -203,15 +203,15 @@ pub const MARKUP_AND_SHARE: &str = "Mark up";
 pub const SAVE_ELSEWHERE: &str = "Save elsewhere";
 /// A saved recording's title (Snipping Tool's `ScreenRecordingSaved`), on the card and in
 /// the Windows notification.
-pub const CLIP_SAVED_TITLE: &str = "Screen recording saved";
+pub(crate) const CLIP_SAVED_TITLE: &str = "Screen recording saved";
 /// Its line.
-pub const CLIP_SAVED_LINE: &str =
+pub(crate) const CLIP_SAVED_LINE: &str =
     "Screen recordings are automatically saved to your Screen Recordings folder.";
 /// A recording's title when auto-save is off and the clip was copied to the clipboard
 /// instead: Snipping Tool's screenshot wording (`ToastFirstLine`) for a recording.
-pub const CLIP_COPIED_TITLE: &str = "Screen recording copied to clipboard";
+pub(crate) const CLIP_COPIED_TITLE: &str = "Screen recording copied to clipboard";
 /// Its line: Snipping Tool's `ToastSecondLine`, and when the temporary copy goes.
-pub const CLIP_COPIED_LINE: &str =
+pub(crate) const CLIP_COPIED_LINE: &str =
     "Automatic save is turned off. This copy is deleted after a day.";
 
 /// A clip's title and line with no warning: saved (auto-save on), or copied.
@@ -224,9 +224,9 @@ pub fn clip_saved_lines(auto_save: bool) -> (&'static str, &'static str) {
 }
 
 /// A saved recording's buttons, on the card and in the Windows notification: Open...
-pub const CLIP_OPEN: &str = "Open";
+pub(crate) const CLIP_OPEN: &str = "Open";
 /// ...the folder with the clip selected...
-pub const CLIP_FOLDER: &str = "Open screen recordings folder";
+pub(crate) const CLIP_FOLDER: &str = "Open screen recordings folder";
 /// ...and the file on the clipboard.
 pub const CLIP_COPY: &str = "Copy";
 /// The most lines a recording's message takes.
@@ -238,7 +238,7 @@ const MESSAGE_LINE_CHARS: usize = 40;
 pub const PICTURE_DESCRIPTION: &str = "Captured screen area";
 /// The close button's name for Narrator: Snipping Tool's close button
 /// (`CloseScreenshotOverlayToolbarAutomationName`).
-pub const CLOSE_NAME: &str = "Close";
+pub(crate) const CLOSE_NAME: &str = "Close";
 
 /// The status icon's kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -396,7 +396,7 @@ fn content(note: &PreviewNote, auto_save: bool) -> Content<'_> {
 /// An estimate of how many lines a recording's message `line` takes on the card, at most
 /// [`MAX_MESSAGE_LINES`] (longer text ends with "…"): what a card shows with when it cannot
 /// be measured ([`fit_clip_lines`]).
-pub fn message_lines(line: &str) -> u8 {
+pub(crate) fn message_lines(line: &str) -> u8 {
     let lines = line.chars().count().div_ceil(MESSAGE_LINE_CHARS);
     u8::try_from(lines.clamp(1, usize::from(MAX_MESSAGE_LINES))).unwrap_or(MAX_MESSAGE_LINES)
 }

@@ -45,9 +45,9 @@ use crate::widgets::tooltip::tip_trail;
 use crate::{Open, Page};
 
 /// The window's title while it shows Settings (Narrator reads it).
-pub const SETTINGS_TITLE: &str = "Facet Settings";
+pub(crate) const SETTINGS_TITLE: &str = "Facet Settings";
 /// The window's title while it shows Home.
-pub const HOME_TITLE: &str = "Facet";
+pub(crate) const HOME_TITLE: &str = "Facet";
 
 /// What the main window shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

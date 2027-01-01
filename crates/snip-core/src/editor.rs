@@ -9,11 +9,11 @@ pub use snip_geometry::handle_at as crop_handle_at;
 use snip_geometry::{Handle, PointF, Rect, RectF, Size, dip_to_px};
 
 /// The smallest and largest manual zoom.
-pub const MIN_ZOOM: f32 = 0.1;
+pub(crate) const MIN_ZOOM: f32 = 0.1;
 /// See [`MIN_ZOOM`].
 pub const MAX_ZOOM: f32 = 8.0;
 /// One wheel notch or one Ctrl+plus multiplies the zoom by this (TODO(observe)).
-pub const ZOOM_STEP: f32 = 1.1;
+pub(crate) const ZOOM_STEP: f32 = 1.1;
 /// The zoom slider's right end ("Maximum zoom"); its left end, 0, is "Best fit" (`ZoomSliderMin_Tooltip`,
 /// `ZoomSliderMax_Tooltip`). A drag sets whole positions.
 pub use snip_render::ZOOM_SLIDER_END;
@@ -21,7 +21,7 @@ pub use snip_render::ZOOM_SLIDER_END;
 /// Where zoom `factor` sits on the zoom slider: 0 at `fit` (the best fit), up to
 /// [`ZOOM_SLIDER_END`] at [`MAX_ZOOM`], on a ratio scale (each position the last times the
 /// same factor), so the range of up to 80 times reads evenly. Below best fit it stays at 0.
-pub fn zoom_slider_position(factor: f32, fit: f32) -> f32 {
+pub(crate) fn zoom_slider_position(factor: f32, fit: f32) -> f32 {
     let lo = fit.clamp(MIN_ZOOM, MAX_ZOOM);
     let span = (MAX_ZOOM / lo).ln();
     if span <= f32::EPSILON {
@@ -33,7 +33,7 @@ pub fn zoom_slider_position(factor: f32, fit: f32) -> f32 {
 
 /// The zoom at slider position `pos`, the inverse of [`zoom_slider_position`]: `fit` at 0,
 /// [`MAX_ZOOM`] at [`ZOOM_SLIDER_END`].
-pub fn zoom_at_slider(pos: f32, fit: f32) -> f32 {
+pub(crate) fn zoom_at_slider(pos: f32, fit: f32) -> f32 {
     let lo = fit.clamp(MIN_ZOOM, MAX_ZOOM);
     let t = pos / ZOOM_SLIDER_END;
     if t >= 1.0 {
@@ -43,21 +43,21 @@ pub fn zoom_at_slider(pos: f32, fit: f32) -> f32 {
 }
 
 /// What one wheel notch reports (`WHEEL_DELTA`).
-pub const WHEEL_DELTA: i32 = 120;
+pub(crate) const WHEEL_DELTA: i32 = 120;
 
 /// The title bar's height (Windows' own), the command row's, and the space round the
 /// picture at fit zoom, in DIPs.
 const TITLE_DIP: f32 = 32.0;
 const ROW_DIP: f32 = 48.0;
 /// Space round the picture at fit zoom, in DIPs.
-pub const MARGIN_DIP: f32 = 48.0;
+pub(crate) const MARGIN_DIP: f32 = 48.0;
 /// The window's size on open: at least this, at most [`MAX_SHARE`] of the work area
 /// (TODO(observe)).
 const MIN_WINDOW_DIP: (f32, f32) = (800.0, 500.0);
 const MAX_SHARE: f32 = 0.8;
 /// The crop rectangle's smallest side, in picture pixels ("Minimum crop size reached";
 /// TODO(observe) Snipping Tool's size).
-pub const MIN_CROP_PX: i32 = 8;
+pub(crate) const MIN_CROP_PX: i32 = 8;
 
 /// Below this zoom a picture shown whole counts as too small to read: a tall one then opens
 /// fitted to its width ([`Zoom::fit_width`]).
@@ -89,7 +89,7 @@ impl Zoom {
     /// never above 1.0, when showing it whole would put it under a quarter of its size
     /// while its width fits at twice that or more. This keeps the top legible instead of
     /// shrinking the whole picture to a narrow strip. `None` for every other picture.
-    pub fn fit_width(picture: Size, viewport: Size) -> Option<Zoom> {
+    pub(crate) fn fit_width(picture: Size, viewport: Size) -> Option<Zoom> {
         if picture.w == 0 || picture.h == 0 || viewport.w == 0 || viewport.h == 0 {
             return None;
         }
@@ -171,7 +171,7 @@ pub fn centred(size: Size, work: Rect) -> Rect {
 
 /// The client area's canvas (below the command row of `row_height` pixels) in a client
 /// area of `client`.
-pub fn canvas_area(client: Size, row_height: i32) -> Rect {
+pub(crate) fn canvas_area(client: Size, row_height: i32) -> Rect {
     Rect {
         left: 0,
         top: row_height.min(client.h as i32),
@@ -181,7 +181,7 @@ pub fn canvas_area(client: Size, row_height: i32) -> Rect {
 }
 
 /// The part of `area` a picture is fitted into: `area` less [`MARGIN_DIP`] on each side.
-pub fn fit_viewport(area: Rect, scale: u32) -> Size {
+pub(crate) fn fit_viewport(area: Rect, scale: u32) -> Size {
     let m = dip_to_px(MARGIN_DIP, scale);
     Size {
         w: (area.right - area.left - 2 * m).max(1) as u32,
@@ -192,7 +192,7 @@ pub fn fit_viewport(area: Rect, scale: u32) -> Size {
 /// Where the picture's top-left may be on screen: a picture `shown` pixels across (its
 /// size times the zoom) smaller than `area` along an axis is centred on it (on a whole
 /// pixel); a larger one keeps `area` covered, `pan` moved as little as needed.
-pub fn clamp_pan(pan: PointF, shown: (f32, f32), area: Rect) -> PointF {
+pub(crate) fn clamp_pan(pan: PointF, shown: (f32, f32), area: Rect) -> PointF {
     let axis = |at: f32, size: f32, low: i32, high: i32| {
         let room = (high - low) as f32;
         if size <= room {
@@ -208,7 +208,7 @@ pub fn clamp_pan(pan: PointF, shown: (f32, f32), area: Rect) -> PointF {
 }
 
 /// The picture of `visible` pixels shown on screen at `zoom`, its top-left at `pan`.
-pub fn shown_rect(pan: PointF, zoom: Zoom, visible: Size) -> RectF {
+pub(crate) fn shown_rect(pan: PointF, zoom: Zoom, visible: Size) -> RectF {
     RectF {
         left: pan.x,
         top: pan.y,
@@ -220,7 +220,7 @@ pub fn shown_rect(pan: PointF, zoom: Zoom, visible: Size) -> RectF {
 /// The crop rectangle `original` (picture pixels) dragged by `handle` by `dx`, `dy` picture
 /// pixels: the inside moves it within `bounds`; an edge or corner moves that edge, within
 /// `bounds` and leaving at least [`MIN_CROP_PX`] each way, or the whole side if smaller.
-pub fn drag_crop(original: Rect, handle: Handle, dx: i32, dy: i32, bounds: Rect) -> Rect {
+pub(crate) fn drag_crop(original: Rect, handle: Handle, dx: i32, dy: i32, bounds: Rect) -> Rect {
     let o = original;
     if handle == Handle::Body {
         let (w, h) = (o.right - o.left, o.bottom - o.top);
@@ -294,7 +294,7 @@ pub enum EditorKey {
 
 /// The editor's key for the virtual key `vk`, pressed with Ctrl (`ctrl`) or not
 /// (TODO(observe) Snipping Tool's zoom keys).
-pub fn editor_key(vk: u16, ctrl: bool) -> Option<EditorKey> {
+pub(crate) fn editor_key(vk: u16, ctrl: bool) -> Option<EditorKey> {
     let key = match (vk, ctrl) {
         // C, S, Z, Y, U, W, A.
         (0x43, true) => EditorKey::Copy,
@@ -351,7 +351,7 @@ fn arrow(vk: u16) -> Option<(i32, i32)> {
 /// What arrow key `vk` does to the selected shape: moves
 /// it, with Alt turns it (right and down clockwise), with Shift makes it wider (right),
 /// narrower (left), higher (down) or lower (up); Ctrl takes the larger step.
-pub fn shape_key(vk: u16, mods: ArrowMods) -> Option<KeyEdit> {
+pub(crate) fn shape_key(vk: u16, mods: ArrowMods) -> Option<KeyEdit> {
     let (x, y) = arrow(vk)?;
     let step = if mods.ctrl {
         ARROW_STEP.1
@@ -375,7 +375,7 @@ pub fn shape_key(vk: u16, mods: ArrowMods) -> Option<KeyEdit> {
 /// What arrow key `vk` does to the crop area ("Crop Area. Use arrow keys to move the crop
 /// area."): the handle it drags ([`drag_crop`]) and by how much, in picture pixels: the
 /// whole area, or with Shift its bottom-right corner. Alt does nothing.
-pub fn crop_key(vk: u16, mods: ArrowMods) -> Option<(Handle, i32, i32)> {
+pub(crate) fn crop_key(vk: u16, mods: ArrowMods) -> Option<(Handle, i32, i32)> {
     let (x, y) = arrow(vk)?;
     if mods.alt {
         return None;
@@ -454,21 +454,21 @@ impl AutoCopy {
 
     /// The copy [`AutoCopy::settle`] or [`AutoCopy::answered`] let go never started (the
     /// picture could not be flattened): none is on its way, so the next step copies again.
-    pub fn not_copied(&mut self) {
+    pub(crate) fn not_copied(&mut self) {
         self.in_flight = false;
         self.wanted = false;
     }
 
     /// The copy held back after a step starts now, with the newest picture: none is wanted
     /// after it for the steps made while it was held.
-    pub fn held_copy_starts(&mut self) {
+    pub(crate) fn held_copy_starts(&mut self) {
         self.wanted = false;
         self.in_flight = true;
     }
 
     /// The user copied by hand (Ctrl+C, Copy): that copy has the newest picture, so none
     /// is wanted after the one on its way.
-    pub fn copied_by_hand(&mut self) {
+    pub(crate) fn copied_by_hand(&mut self) {
         self.wanted = false;
         self.changed = false;
     }

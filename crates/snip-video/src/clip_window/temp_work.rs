@@ -29,24 +29,24 @@ static CUT: AtomicBool = AtomicBool::new(false);
 static NOTICES: AtomicUsize = AtomicUsize::new(0);
 
 /// How many workers that own a temporary file run now (Save as copies apart).
-pub fn temp_work_running() -> usize {
+pub(crate) fn temp_work_running() -> usize {
     RUNNING.load(Ordering::SeqCst)
 }
 
 /// The helper has waited long enough: every such worker stops at its next check and
 /// removes its temporary (`cut` true), or work may run again (`cut` false: the helper is
 /// not ending after all). Save as copies are not cut by this.
-pub fn cut_temp_work(cut: bool) {
+pub(crate) fn cut_temp_work(cut: bool) {
     CUT.store(cut, Ordering::SeqCst);
 }
 
 /// Whether the helper has cut the work still running.
-pub fn temp_work_cut() -> bool {
+pub(crate) fn temp_work_cut() -> bool {
     CUT.load(Ordering::SeqCst)
 }
 
 /// How many notices of closed windows are not with Windows yet: the helper stays.
-pub fn notices_open() -> usize {
+pub(crate) fn notices_open() -> usize {
     NOTICES.load(Ordering::SeqCst)
 }
 
@@ -68,7 +68,7 @@ impl Drop for TempWorker {
 
 /// A Save as copy whose window has closed and that has written nothing for this long is
 /// cut.
-pub const SAVE_STALL: Duration = Duration::from_secs(5);
+pub(crate) const SAVE_STALL: Duration = Duration::from_secs(5);
 /// A cut copy still blocked (in a call to a disk that hangs) after this long no longer
 /// holds the helper.
 const SAVE_CUT_WAIT: Duration = Duration::from_secs(1);
@@ -153,7 +153,7 @@ impl Drop for SaveGuard {
 
 /// Looks at every Save as copy at `now` ([`save_step`]): cuts those to cut, and returns
 /// how many still hold the helper.
-pub fn saves_holding(now: Instant) -> usize {
+pub(crate) fn saves_holding(now: Instant) -> usize {
     let saves = SAVES.lock().unwrap_or_else(PoisonError::into_inner);
     let mut holding = 0;
     for w in saves.iter() {

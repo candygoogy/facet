@@ -76,25 +76,27 @@ mod temp_work;
 mod trimming;
 
 pub use gif::{Clipboard, GifSeams, SaveDialog};
-pub use temp_work::{
-    SAVE_STALL, cut_temp_work, notices_open, saves_holding, sweep_leftovers, temp_work_cut,
-    temp_work_running,
-};
+pub use temp_work::sweep_leftovers;
 use temp_work::{SaveGuard, TempWorker, copy_through_temp, say_not_saved};
-#[cfg(test)]
-use trimming::{PendingTrim, report_trim};
-use trimming::{TrimEdit, TrimEnd, TrimJob, is_handle};
-pub use trimming::{
-    apply_now, drag_trim, exact_ms, focus_lead_for, kept_of, min_kept_frames, place_trimmed,
-    run_trim, seek_frame_at, strip_frames, too_short_to_trim, trim_key, trim_progress,
-    trim_readouts, trimmed_path, trimmed_path_with, trimming_text,
+pub(crate) use temp_work::{
+    cut_temp_work, notices_open, saves_holding, temp_work_cut, temp_work_running,
 };
+#[cfg(test)]
+use trimming::{
+    PendingTrim, drag_trim, kept_of, min_kept_frames, place_trimmed, report_trim, strip_frames,
+    trimmed_path_with, trimming_text,
+};
+use trimming::{
+    TrimEdit, TrimEnd, TrimJob, exact_ms, focus_lead_for, is_handle, seek_frame_at,
+    too_short_to_trim, trim_key, trim_progress, trim_readouts,
+};
+pub use trimming::{apply_now, run_trim, trimmed_path};
 
 /// The clip opens paused on its first frame, at full volume.
-pub const START_VOLUME: f32 = 1.0;
+pub(crate) const START_VOLUME: f32 = 1.0;
 
 /// The name Save as suggests, in the recordings folder.
-pub const SUGGESTED_NAME: &str = "Recording";
+pub(crate) const SUGGESTED_NAME: &str = "Recording";
 /// The toasts (the failures to copy and save are Facet's).
 pub const COPIED: &str = "Copied to clipboard";
 /// See [`COPIED`].
@@ -102,21 +104,21 @@ pub const SAVED: &str = "File saved";
 /// See [`COPIED`].
 pub const FOLDER_FAILED: &str = "Couldn\u{2019}t open screen recordings folder";
 /// See [`COPIED`].
-pub const OPEN_FAILED: &str = "Couldn\u{2019}t open this file";
+pub(crate) const OPEN_FAILED: &str = "Couldn\u{2019}t open this file";
 /// See [`COPIED`].
 pub const SAVE_FAILED: &str = "Couldn\u{2019}t save that video";
 /// See [`COPIED`].
 pub const COPY_FAILED: &str = "Couldn\u{2019}t copy to clipboard";
 /// See [`COPIED`].
-pub const DELETE_FAILED: &str = "Couldn\u{2019}t delete that video";
+pub(crate) const DELETE_FAILED: &str = "Couldn\u{2019}t delete that video";
 /// The clip bar's busy text while a fragmented clip is remuxed before it plays (Facet's).
 pub const PREPARING: &str = "Preparing…";
 /// The trim handles' names (their tooltips).
-pub const START_HANDLE: &str = "Start trim handle";
+pub(crate) const START_HANDLE: &str = "Start trim handle";
 /// See [`START_HANDLE`].
-pub const END_HANDLE: &str = "End trim handle";
+pub(crate) const END_HANDLE: &str = "End trim handle";
 /// The frames the trim strip shows side by side.
-pub const STRIP_CELLS: usize = 12;
+pub(crate) const STRIP_CELLS: usize = 12;
 
 /// The window's class.
 const CLASS: PCWSTR = w!("FacetClipWindow");
@@ -377,7 +379,7 @@ pub enum ClipAction {
 
 /// The action of key `vk` with Ctrl down or not. A key held down (`repeat`, Windows'
 /// auto-repeat) steps frame after frame and does nothing else again.
-pub fn clip_key(vk: u16, ctrl: bool, repeat: bool) -> Option<ClipAction> {
+pub(crate) fn clip_key(vk: u16, ctrl: bool, repeat: bool) -> Option<ClipAction> {
     let action = match (vk, ctrl) {
         (v, false) if v == VK_SPACE.0 => ClipAction::PlayPause,
         (v, false) if v == VK_LEFT.0 => ClipAction::StepBack,
@@ -398,7 +400,7 @@ pub fn clip_key(vk: u16, ctrl: bool, repeat: bool) -> Option<ClipAction> {
 /// Shift+Tab, `backwards`): the timeline's (`lead`: its thumb with a clip loaded, the trim
 /// handles in trim mode), then the clip bar's enabled buttons from left to right, round
 /// again. From no focus, the first (the last backwards).
-pub fn next_clip_focus(
+pub(crate) fn next_clip_focus(
     bar: &Bar,
     lead: &[ControlId],
     from: Option<ControlId>,
@@ -512,7 +514,7 @@ pub fn delete_for_good(path: &Path, remove: RemoveFile<'_>) -> DeleteEnd {
 /// Recycle Bin. Where the Recycle Bin cannot take it, `for_good` removes it when the user
 /// has already said Delete to that in this window; otherwise nothing is deleted and the
 /// window asks.
-pub fn delete_clip(
+pub(crate) fn delete_clip(
     path: &Path,
     release: impl FnOnce(),
     recycle: &dyn Fn(&Path) -> Result<(), RecycleError>,
@@ -539,7 +541,7 @@ pub fn delete_clip(
 }
 
 /// The time under the pointer on the timeline, to the hundredth: "0:18.40", "1:02:03.07".
-pub fn timeline_time(ms: u64) -> String {
+pub(crate) fn timeline_time(ms: u64) -> String {
     format!("{}.{:02}", format_elapsed(ms), (ms % 1000) / 10)
 }
 
@@ -547,7 +549,7 @@ pub fn timeline_time(ms: u64) -> String {
 /// `ms` (the time of the frame a click at the pointer's `x` seeks to, to the hundredth)
 /// centred over the pointer, held to the track's ends, above the row, kept inside
 /// `bounds`.
-pub fn timeline_tooltip(row: Rect, x: i32, ms: u64, scale: u32, bounds: Rect) -> Tooltip {
+pub(crate) fn timeline_tooltip(row: Rect, x: i32, ms: u64, scale: u32, bounds: Rect) -> Tooltip {
     let x = x.clamp(row.left, row.right.max(row.left));
     tooltip_above(timeline_time(ms), x, (row.top, row.bottom), scale, bounds)
 }
@@ -653,7 +655,7 @@ fn file_actions(bar: &mut Bar, external: bool, loaded: bool, ready: bool) {
 }
 
 /// The action of the clip bar's (or the volume flyout's) button `id`.
-pub fn action_of(id: ControlId) -> Option<ClipAction> {
+pub(crate) fn action_of(id: ControlId) -> Option<ClipAction> {
     Some(match id {
         ControlId::ClipPlay => ClipAction::PlayPause,
         ControlId::ClipMute => ClipAction::Mute,
@@ -728,7 +730,7 @@ pub fn clip_layout_for(client: Size, scale: u32, k: f32) -> ClipLayout {
 }
 
 /// The video `video` fitted inside `plate`, its aspect kept, centred, on whole pixels.
-pub fn fit_video(plate: Rect, video: Size) -> Rect {
+pub(crate) fn fit_video(plate: Rect, video: Size) -> Rect {
     let (pw, ph) = (plate.width() as f32, plate.height() as f32);
     if video.w == 0 || video.h == 0 || pw <= 0.0 || ph <= 0.0 {
         return plate;
@@ -751,7 +753,7 @@ pub fn fit_video(plate: Rect, video: Size) -> Rect {
 /// The client area for a video `video` on a work area `work` at `scale` percent: the video
 /// at one pixel per pixel, smaller to fit [`SCREEN_SHARE`] of the work area, never under
 /// [`MIN_CLIENT_DIP`].
-pub fn client_for(video: Size, work: Size, scale: u32) -> Size {
+pub(crate) fn client_for(video: Size, work: Size, scale: u32) -> Size {
     let px = |dip: f32| dip_to_px(dip, scale) as f32;
     let chrome_w = 2.0 * px(PAD_DIP);
     let chrome_h =
@@ -1259,7 +1261,7 @@ impl ClipWindow {
 
     /// Only for an explicit Explorer request. Keep the source locked for
     /// reading until the last worker and the window have let it go.
-    pub fn open_external(
+    pub(crate) fn open_external(
         renderer: Rc<Renderer>,
         path: PathBuf,
         wake: Wake,
@@ -1286,7 +1288,7 @@ impl ClipWindow {
     /// begun on screen by then), sized to the clip, on that frame: the clip
     /// opens paused on it, so the player's own first frame takes over unseen, fading in over
     /// it. Its controls wait until the clip can play.
-    pub fn open_ahead(
+    pub(crate) fn open_ahead(
         renderer: Rc<Renderer>,
         path: PathBuf,
         wake: Wake,

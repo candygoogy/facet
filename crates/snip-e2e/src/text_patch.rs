@@ -30,13 +30,13 @@ pub const LINES: [&str; 3] = [
 ];
 
 /// The font face of the lines.
-pub const FONT_NAME: &str = "Segoe UI";
+pub(crate) const FONT_NAME: &str = "Segoe UI";
 
 /// The font's em height in pixels (passed to `CreateFontW` as `-FONT_PX`).
-pub const FONT_PX: i32 = 32;
+pub(crate) const FONT_PX: i32 = 32;
 
 /// The distance from one line's top to the next one's.
-pub const LINE_STEP: i32 = 56;
+pub(crate) const LINE_STEP: i32 = 56;
 
 /// The side of one QR module in pixels.
 pub const QR_MODULE_PX: i32 = 4;
@@ -74,7 +74,7 @@ pub struct TextPatch {
 }
 
 /// A pixel counts as ink in [`TextPatch::ink_box`] when its darkest channel is below this.
-pub const INK_LEVEL: u8 = 128;
+pub(crate) const INK_LEVEL: u8 = 128;
 
 /// The font the lines are drawn in: [`FONT_NAME`] at [`FONT_PX`], greyscale antialiased.
 /// `pattern.exe` draws with it and [`TextPatch::ink_box`] measures with it. The caller

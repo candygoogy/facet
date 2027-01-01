@@ -34,7 +34,7 @@ impl ToolMemory {
     }
 
     /// The `start_tool` setting changed.
-    pub fn set_setting(&self, setting: StartTool) {
+    pub(crate) fn set_setting(&self, setting: StartTool) {
         self.0.setting.set(setting);
     }
 
@@ -58,7 +58,7 @@ impl ToolMemory {
     }
 
     /// The settings file has another `last_tool` than before.
-    pub fn set_last(&self, last: ToolName) {
+    pub(crate) fn set_last(&self, last: ToolName) {
         // The shape chosen stays when it only says Shapes again.
         if self.last_name() != last {
             self.0.last.set(tool_of(last));
@@ -71,12 +71,12 @@ impl ToolMemory {
     }
 
     /// Quick redact's options were switched in its flyout: kept for the session.
-    pub fn set_redact(&self, opts: RedactOptions) {
+    pub(crate) fn set_redact(&self, opts: RedactOptions) {
         self.0.redact.set(opts);
     }
 
     /// The tool last chosen, as settings.toml names it (`last_tool`).
-    pub fn last_name(&self) -> ToolName {
+    pub(crate) fn last_name(&self) -> ToolName {
         match self.0.last.get() {
             Tool::Pen => ToolName::Pen,
             Tool::Highlighter => ToolName::Highlighter,

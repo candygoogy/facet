@@ -21,11 +21,11 @@ use snip_media::{
 use snip_render::{Bar, ControlId, ControlState, GifPanelState, gif_panel};
 
 /// The toast when it cannot be (Facet's, as the spec words it).
-pub const GIF_FAILED: &str = "Can\u{2019}t export this";
+pub(crate) const GIF_FAILED: &str = "Can\u{2019}t export this";
 /// The data folder's folder Copy writes its GIFs into, and how many it keeps.
-pub const COPY_FOLDER: &str = "gif";
+pub(crate) const COPY_FOLDER: &str = "gif";
 /// See [`COPY_FOLDER`].
-pub const COPIES_KEPT: usize = 3;
+pub(crate) const COPIES_KEPT: usize = 3;
 
 /// The quality and width chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,12 +73,12 @@ pub fn remember(c: GifChoice) {
 /// Whether width `width` can be chosen for a clip `source_w` pixels wide: not wider than
 /// the clip, but for the narrowest, which is always there (the GIF keeps the clip's own
 /// width then).
-pub fn width_allowed(width: u32, source_w: u32) -> bool {
+pub(crate) fn width_allowed(width: u32, source_w: u32) -> bool {
     width <= source_w || width == GIF_WIDTHS[0]
 }
 
 /// `wanted` if it can be chosen for a clip `source_w` wide, else the widest that can.
-pub fn width_for(wanted: u32, source_w: u32) -> u32 {
+pub(crate) fn width_for(wanted: u32, source_w: u32) -> u32 {
     if GIF_WIDTHS.contains(&wanted) && width_allowed(wanted, source_w) {
         return wanted;
     }
@@ -90,13 +90,13 @@ pub fn width_for(wanted: u32, source_w: u32) -> u32 {
 }
 
 /// Whether `frames` frames at `fps` last longer than a GIF may ([`GIF_MAX_SECONDS`]).
-pub fn too_long_for_gif(frames: u64, fps: u8) -> bool {
+pub(crate) fn too_long_for_gif(frames: u64, fps: u8) -> bool {
     time_of(frames, fps) > i64::from(GIF_MAX_SECONDS) * TICKS_PER_SECOND
 }
 
 /// The seconds the size info shows for `frames` frames at `fps`: rounded, at least 1, at
 /// most [`GIF_MAX_SECONDS`].
-pub fn gif_seconds(frames: u64, fps: u8) -> u32 {
+pub(crate) fn gif_seconds(frames: u64, fps: u8) -> u32 {
     let t = time_of(frames, fps);
     let s = (t + TICKS_PER_SECOND / 2) / TICKS_PER_SECOND;
     u32::try_from(s)
@@ -195,7 +195,7 @@ impl GifPanel {
     }
 
     /// Quality `q` chosen; false when nothing changed (or work runs).
-    pub fn set_quality(&mut self, q: GifQuality) -> bool {
+    pub(crate) fn set_quality(&mut self, q: GifQuality) -> bool {
         if self.working() || self.choice.quality == q {
             return false;
         }
@@ -204,7 +204,7 @@ impl GifPanel {
     }
 
     /// Width `w` chosen; false when nothing changed, it cannot be chosen, or work runs.
-    pub fn set_width(&mut self, w: u32) -> bool {
+    pub(crate) fn set_width(&mut self, w: u32) -> bool {
         if self.working()
             || self.choice.width == w
             || !GIF_WIDTHS.contains(&w)
@@ -219,7 +219,7 @@ impl GifPanel {
     /// The estimate the panel needs now, if a new one must start (numbered `next_id()`):
     /// none while it asks or works, or when the chosen width's is made or being made. One
     /// running for another width is cancelled.
-    pub fn wanted_estimate(&mut self, next_id: impl FnOnce() -> u64) -> Option<EstimateJob> {
+    pub(crate) fn wanted_estimate(&mut self, next_id: impl FnOnce() -> u64) -> Option<EstimateJob> {
         if self.asking || self.working() {
             return None;
         }
@@ -244,7 +244,7 @@ impl GifPanel {
     /// Estimate job `id` ended with `sizes` (`None`: cancelled or failed). Only the newest
     /// job's result is taken (a cancelled one is no longer the newest): without sizes its
     /// width's size is unknown. True when the size shown changed.
-    pub fn estimated(&mut self, id: u64, sizes: Option<GifSizes>) -> bool {
+    pub(crate) fn estimated(&mut self, id: u64, sizes: Option<GifSizes>) -> bool {
         let Some(job) = self.estimate.take_if(|j| j.id == id) else {
             return false;
         };
@@ -263,12 +263,12 @@ impl GifPanel {
     }
 
     /// The estimate running, if any.
-    pub fn estimating(&self) -> Option<&EstimateJob> {
+    pub(crate) fn estimating(&self) -> Option<&EstimateJob> {
         self.estimate.as_ref()
     }
 
     /// The estimate running stops and is forgotten.
-    pub fn stop_estimate(&mut self) {
+    pub(crate) fn stop_estimate(&mut self) {
         if let Some(j) = self.estimate.take() {
             j.cancel.store(true, Ordering::Relaxed);
         }
@@ -289,7 +289,7 @@ impl GifPanel {
     }
 
     /// Whether the size info shows its last item settled: the size, or "Size unknown".
-    pub fn size_settled(&self) -> bool {
+    pub(crate) fn size_settled(&self) -> bool {
         self.bytes().is_some() || self.size_unknown()
     }
 
@@ -303,7 +303,7 @@ impl GifPanel {
 
     /// Export (`copying` false; its dialog opens first) or Copy starts as job `id`: the
     /// estimate stops meanwhile. Its cancel flag.
-    pub fn start_work(&mut self, id: u64, copying: bool) -> Arc<AtomicBool> {
+    pub(crate) fn start_work(&mut self, id: u64, copying: bool) -> Arc<AtomicBool> {
         self.stop_estimate();
         let cancel = Arc::new(AtomicBool::new(false));
         self.work = Some(GifWork {
@@ -316,7 +316,7 @@ impl GifPanel {
     }
 
     /// Job `id` has done `percent`; true when what shows changed.
-    pub fn work_progress(&mut self, id: u64, percent: u8) -> bool {
+    pub(crate) fn work_progress(&mut self, id: u64, percent: u8) -> bool {
         match self.work.as_mut() {
             Some(w) if w.id == id && w.percent != Some(percent) => {
                 w.percent = Some(percent);
@@ -327,12 +327,12 @@ impl GifPanel {
     }
 
     /// Job `id` has ended: it is no longer the panel's (`None` if it was not its own).
-    pub fn work_ended(&mut self, id: u64) -> Option<GifWork> {
+    pub(crate) fn work_ended(&mut self, id: u64) -> Option<GifWork> {
         self.work.take_if(|w| w.id == id)
     }
 
     /// Esc asks unfinished work to stop. True if there was some.
-    pub fn cancel_work(&mut self) -> bool {
+    pub(crate) fn cancel_work(&mut self) -> bool {
         match self.work.take() {
             Some(w) => {
                 w.cancel.store(true, Ordering::Relaxed);
@@ -366,7 +366,7 @@ impl GifPanel {
 
 /// The panel's controls for `state` over `anchor` (Create GIF, or the clip bar in trim
 /// mode): the widths wider than the clip (`source_w`) disabled.
-pub fn panel_bar(anchor: Rect, scale: u32, state: &GifPanelState, source_w: u32) -> Bar {
+pub(crate) fn panel_bar(anchor: Rect, scale: u32, state: &GifPanelState, source_w: u32) -> Bar {
     let mut bar = gif_panel(anchor, scale, state);
     for c in &mut bar.controls {
         if let ControlId::GifWidth(w) = c.id
@@ -391,7 +391,7 @@ pub fn gif_name(clip: &Path) -> String {
 /// Removes all but the newest `keep` GIFs in `folder` (by their last change). `written`, the
 /// one just made, always stays and is one of them: the clock may have been set back since
 /// the others were written.
-pub fn keep_newest(folder: &Path, keep: usize, written: &Path) {
+pub(crate) fn keep_newest(folder: &Path, keep: usize, written: &Path) {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return;
     };
