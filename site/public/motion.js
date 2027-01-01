@@ -846,7 +846,9 @@
   }
   const stickyOffset = () => Math.max(0,-parseFloat(getComputedStyle(stage).top)||0);
   function measure() {
-    if (phone.matches) return;
+    // WebKit can lay out the static phone intro before the media query
+    // changes. Its collapsed scroll range must not move the page off the top.
+    if (phone.matches || getComputedStyle(stage).position === 'static') return;
     offset=stickyOffset();
     const before=[start,distance].join();
     measureRaises();
@@ -939,10 +941,12 @@
   header.addEventListener('wheel',wheel,{passive:false});
   for (const type of ['pointerdown','keydown','click','resize'])
     addEventListener(type,cancelGlide);
+  let jumpTimer;
   for (const link of [...steps,next]) link.addEventListener('click',() => {
-    const to = document.querySelector(link.hash);
-    jump = to;
-    setTimeout(() => { if (jump === to) jump = null; },1500);
+    // Two jumps can target the same step. Only the latest may expire it.
+    clearTimeout(jumpTimer);
+    jump = document.querySelector(link.hash);
+    jumpTimer = setTimeout(() => { jump = null; },1500);
   });
   for (const type of ['scrollend','wheel','pointerdown','keydown'])
     addEventListener(type,() => { jump = null; },{passive:true});
@@ -957,6 +961,9 @@
   });
   phone.addEventListener('change',() => {
     cancelGlide();
+    // Cancel a native jump to a step the phone layout just hid, even
+    // when the first scroll event hasn't reached the page yet.
+    if (phone.matches && jump?.matches('.mark')) scrollTo({top:0,behavior:'instant'});
     jump = null;
     place = 0;
     if (phone.matches) {

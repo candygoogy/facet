@@ -1,18 +1,13 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
-import {describe, test} from 'node:test';
+import {describe} from 'node:test';
 import {chromium, firefox, webkit} from 'playwright';
 import {prepare, publish} from '../deploy.mjs';
 import worker from '../video.mjs';
+import {registerTests, wantBrowser, wantUnit} from './part.cjs';
 
-const browserFilter = process.env.FACET_TEST_BROWSER || '';
-const knownBrowsers = new Set(['chromium', 'firefox', 'webkit']);
-if (browserFilter && !knownBrowsers.has(browserFilter)) {
-  throw new Error('Invalid FACET_TEST_BROWSER "' + browserFilter + '": expected chromium, firefox, or webkit');
-}
-const wantBrowser = name => !browserFilter || browserFilter === name;
-const wantUnit = !browserFilter || browserFilter === 'chromium';
+const test = registerTests();
 
 const release = process.env.FACET_RELEASE_FILE;
 const site = prepare(release && JSON.parse(readFileSync(release, 'utf8')));

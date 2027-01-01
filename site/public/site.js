@@ -26,7 +26,7 @@ function asset(path) { return path; }
 let fullSize, fullFailed, resumeAt = 0;
 let next, stage, aimed, target, tries, since, giveUpAt;
 // How far ahead the full file waits, in seconds.
-let lead = 1.2;
+let lead = 1.2, startDelay;
 
 // The place in the demo from 0 to 1. While a file is on its way, the place to start it from.
 function position() {
@@ -107,10 +107,16 @@ function playNext() {
   });
 }
 
-// Bring the hidden full file to the moment on screen, then exchange the two. It waits as a
-// still a little ahead and starts when the one on screen gets there. If it was not ready in
-// time, it stays until the loop comes round to that frame. Some players stop for a while at
-// each seek and each change of speed, so it does those as seldom as it can.
+function seekAhead(delay) {
+  next.pause();
+  startDelay = delay;
+  next.currentTime = (video.currentTime + lead + delay) % next.duration;
+  since = performance.now();
+  stage = 'seek';
+}
+
+// Get a frame ready ahead of the visible demo. If the seek itself takes too
+// long, keep that frame until the loop comes around to it.
 function matchNext(element) {
   if (next !== element) return;
   const now = performance.now();
@@ -124,67 +130,41 @@ function matchNext(element) {
     // Some players load no more than the first frame before they are started.
     if (next.paused) playNext();
     if (next.readyState < 3) return;
-    next.pause();
-    if (next.playbackRate !== 1) next.playbackRate = 1;
-    next.currentTime = (video.currentTime + lead) % length;
-    since = now;
-    stage = 'seek';
-    return;
+    return seekAhead(0);
   }
   if (next.seeking || next.readyState < 2) return;
   if (stage === 'seek') {
     // Leave the next demo as much time as this one took, and some more.
     lead = Math.max(.5, Math.min(2, (now - since) / 1000 * 1.5 + .2));
-    waitThere();
+    // Some players land a few frames beside the time they were given.
+    target = next.currentTime;
+    stage = 'missed';
   }
   // How far the one on screen is past a moment, across the loop.
   const past = time => (video.currentTime - time + length * 1.5) % length - length / 2;
   if (stage === 'start') {
-    if (Math.abs(next.currentTime - target) < .04) return;
-    // After a whole round, a small jump is better than no sharp picture.
-    if (Math.abs(past(next.currentTime)) < (now - since > 4000 ? 1 : .4)) {
-      stage = 'steer';
-      since = now;
-    } else {
-      next.pause();
-      waitThere();
-    }
+    const played = (next.currentTime - target + length) % length;
+    if (next.paused || played < .04) return;
+    if (Math.abs(past(next.currentTime)) < .07) return swapNext();
+    // A speed change can stall the decoder. Instead, line up a new frame
+    // and start it early by the time the player took to get moving.
+    return seekAhead(Math.max(0, (now - since) / 1000 - played));
   }
-  if (stage === 'steer') {
-    // Close what is left with one change of speed, and one back.
-    const gap = past(next.currentTime), speed = next.playbackRate;
-    if (now - since > 1500 || Math.abs(gap) < .02 || gap * (speed - 1) < 0) {
-      if (speed === 1) return swapNext();
-      next.playbackRate = 1;
-      since = now;
-      stage = 'settle';
-    } else if (speed === 1) next.playbackRate = gap > 0 ? 1.5 : .5;
-    return;
-  }
-  if (stage === 'settle') {
-    if (now - since > 100) swapNext();
-    return;
-  }
-  const late = past(target);
+  const late = past(target - startDelay);
   if (late < 0) stage = 'wait';
   if (stage === 'wait' && late > -.3) {
     // A slow page draws too seldom to catch the moment from here.
     stage = 'start';
     setTimeout(() => {
-      if (next === element && stage === 'start') playNext();
+      if (next !== element || stage !== 'start') return;
+      since = performance.now();
+      playNext();
     }, late * -1000);
   }
 }
 
-// Some players land a few frames beside the time they were given.
-function waitThere() {
-  target = next.currentTime;
-  stage = 'missed';
-}
-
 function matchStill() {
   if (!next.paused) next.pause();
-  if (next.playbackRate !== 1) next.playbackRate = 1;
   stage = 'load';
   if (aimed !== video.currentTime) {
     next.currentTime = aimed = video.currentTime;

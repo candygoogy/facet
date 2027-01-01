@@ -3,21 +3,14 @@ const { createHash } = require('node:crypto');
 const { readFileSync, readdirSync, statSync } = require('node:fs');
 const { brotliDecompressSync } = require('node:zlib');
 const { join } = require('node:path');
-const { after, describe, test: run } = require('node:test');
+const { after, describe } = require('node:test');
 const { pathToFileURL } = require('node:url');
 const { chromium, firefox, webkit } = require('playwright');
 
 const {render, releaseData, benchmarkData} = require('../build.cjs');
+const {registerTests, wantBrowser, wantUnit} = require('./part.cjs');
 // A frozen page never answers page.evaluate, so every test has a limit of its own.
-const test = (name, body) => run(name, {timeout:90000}, body);
-
-const browserFilter = process.env.FACET_TEST_BROWSER || '';
-const knownBrowsers = new Set(['chromium', 'firefox', 'webkit']);
-if (browserFilter && !knownBrowsers.has(browserFilter)) {
-  throw new Error('Invalid FACET_TEST_BROWSER "' + browserFilter + '": expected chromium, firefox, or webkit');
-}
-const wantBrowser = name => !browserFilter || browserFilter === name;
-const wantUnit = !browserFilter || browserFilter === 'chromium';
+const test = registerTests({timeout:90000});
 
 function withTimeout(promise, ms, label) {
   let timer;
@@ -285,6 +278,20 @@ async function inspectExample(page, selector, check) {
   await check();
 }
 
+// Sample both clocks at the handover. On a slow frame the previous
+// animation callback can be over 100 ms before the full video starts.
+const watchHandover = page => page.evaluate(() => {
+  const old = document.querySelector('video'), remove = old.removeAttribute;
+  old.removeAttribute = function (name) {
+    if (name === 'src') {
+      const full = document.querySelectorAll('video')[1];
+      const length = full.duration;
+      window.handoverGap = Math.abs((old.currentTime - full.currentTime + length * 1.5) % length - length / 2);
+    }
+    return remove.call(this, name);
+  };
+});
+
 function registerSharedEngineTests(engine, pool) {
   const fullChromium = engine === chromium ? {channel:'chromium'} : {};
 
@@ -401,14 +408,24 @@ function registerSharedEngineTests(engine, pool) {
     const {page} = await openPage(t, pool, {viewport:{width:402,height:674},hasTouch:true});
     await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
     await page.goto(file('index.html'));
-    for (let i=0;i<2;i++) {
+    for (const inFlight of [false,false,true]) {
       await page.setViewportSize({width:768,height:1024});
-      await page.waitForFunction(() => document.getElementById('copied').offsetTop > 0);
-      assert.equal(await page.locator('nav a').first().getAttribute('href'),'#capture');
+      // On the second visit the marks already have positions. WebKit can lay
+      // them out before it delivers the media query change to the menu.
+      await page.waitForFunction(() => document.getElementById('copied').offsetTop > 0 &&
+        document.querySelector('nav a').getAttribute('href') === '#capture' &&
+        document.querySelector('.steps [aria-current=step]')?.hash === '#top');
+      // WebKit can deliver the first scroll of a jump after the resize.
+      if (inFlight) await page.evaluate(() => {
+        const hold = event => event.stopImmediatePropagation();
+        addEventListener('scroll', hold, true);
+        addEventListener('resize', () => removeEventListener('scroll', hold, true), {once:true});
+      });
       await page.locator('.steps a').last().tap();
-      await page.waitForSelector('.visual.copied');
+      if (inFlight) await page.waitForFunction(() => scrollY > 0);
+      else await page.waitForSelector('.visual.copied');
       await page.setViewportSize({width:402,height:674});
-      await page.waitForFunction(() => scrollY === 0);
+      await page.waitForFunction(() => scrollY === 0 && document.querySelector('nav a').hash === '#top');
       await page.locator('h1').waitFor();
       assert.equal(await page.locator('.stage article').first().evaluate(el => el.inert),false);
       assert.equal(await page.locator('.rail').isVisible(),false);
@@ -1192,19 +1209,18 @@ function registerSharedEngineTests(engine, pool) {
     await page.goto(file('index.html'));
     await page.evaluate(() => document.querySelector('#features').scrollIntoView({behavior:'instant'}));
     await page.waitForFunction(() => document.querySelector('video').currentTime > .2);
-    // Compare the two files' own clocks in the last frame before they change places.
+    await watchHandover(page);
     const seen = await page.evaluate(() => new Promise((resolve, reject) => {
       const old = document.querySelector('video'), labels = new Set();
-      let gap, blank = 0;
+      let blank = 0;
       document.querySelector('.expand').click();
       const began = performance.now();
       const look = () => {
-        const video = document.querySelector('video'), waiting = document.querySelector('.next-size');
+        const video = document.querySelector('video');
         labels.add(document.querySelector('.movie').getAttribute('aria-label'));
         if (video.readyState < 2 || document.querySelector('.frame')) blank++;
-        if (video !== old) return resolve({gap, blank, paused:video.paused, name:video.currentSrc.replace(/.*\/|\.\w+$/g, ''), labels:[...labels]});
-        if (waiting?.duration) gap = Math.abs((video.currentTime - waiting.currentTime + waiting.duration * 1.5) % waiting.duration - waiting.duration / 2);
-        if (performance.now() - began > 12000) return reject(Error('no change, gap ' + gap));
+        if (video !== old) return resolve({gap:window.handoverGap, blank, paused:video.paused, name:video.currentSrc.replace(/.*\/|\.\w+$/g, ''), labels:[...labels]});
+        if (performance.now() - began > 12000) return reject(Error('no change'));
         requestAnimationFrame(look);
       };
       look();
@@ -1275,9 +1291,14 @@ function registerSharedEngineTests(engine, pool) {
       await page.goto(file('index.html'));
       await page.locator('[data-demo=' + demo + ']').click();
       await page.waitForFunction(() => document.querySelector('video').currentTime > .2);
+      if (delay) await watchHandover(page);
       await page.locator('.expand').click();
       await page.waitForFunction(() => document.querySelector('.next-size'));
       await page.waitForFunction(() => !document.querySelector('.next-size'));
+      if (delay) {
+        const gap = await page.evaluate(() => window.handoverGap);
+        assert.ok(gap < .1, 'slow player gap ' + gap);
+      }
       const from = await page.evaluate(() => document.querySelector('video').currentTime);
       await page.waitForFunction(from => document.querySelector('video').currentTime !== from, from);
       return page.evaluate(() => {
@@ -1893,10 +1914,16 @@ describe('site', {concurrency: false}, () => {
           });
           for (const hash of ['#copied','#desk','#top']) {
             const link = page.locator('.steps [href="' + hash + '"]');
+            // A fractional anchor can be within a pixel one frame before
+            // Chromium finishes scrolling and accepts the next jump.
+            await page.evaluate(() => {
+              window.stepEnded = false;
+              document.addEventListener('scrollend', () => { window.stepEnded = true; }, {once:true});
+            });
             await link.press('Enter');
             await page.waitForFunction(hash => {
               const current = document.querySelectorAll('.steps [aria-current=step]');
-              return current.length === 1 && current[0].hash === hash &&
+              return window.stepEnded && current.length === 1 && current[0].hash === hash &&
                 Math.abs(document.querySelector(hash).getBoundingClientRect().top) < 1;
             },hash);
             assert.deepEqual(await positions(),start);
