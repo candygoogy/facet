@@ -84,15 +84,6 @@ mod tests {
     use crate::fixtures::rect;
 
     #[test]
-    fn crop_outside_is_none() {
-        assert!(
-            Bitmap::new(Size { w: 4, h: 4 })
-                .crop(rect(2, 2, 5, 4))
-                .is_none()
-        );
-    }
-
-    #[test]
     fn crop_copies_the_right_pixels() {
         let mut b = Bitmap::new(Size { w: 4, h: 3 });
         for (i, byte) in b.bgra.iter_mut().enumerate() {
@@ -103,5 +94,7 @@ mod tests {
         assert_eq!(c.pixel(0, 0), b.pixel(1, 1));
         assert_eq!(c.pixel(1, 1), b.pixel(2, 2));
         assert_eq!(c.pixel(2, 0), None);
+        assert!(b.crop(rect(2, 1, 5, 3)).is_none(), "past the right edge");
+        assert!(b.crop(rect(5, 1, 7, 3)).is_none(), "outside");
     }
 }

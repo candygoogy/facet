@@ -229,17 +229,8 @@ fn highlighter_does_not_darken_on_itself() {
     let crossing = b.pixel(50, 50).unwrap();
     let single = b.pixel(30, 30).unwrap();
     assert_eq!(crossing, single);
-    assert_ne!(single, WHITE);
-}
-
-#[test]
-fn highlighter_is_see_through() {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let h = stroke(vec![p(0.0, 50.0), p(100.0, 50.0)], YELLOW, 16.0, true);
-    let size = Size { w: 100, h: 100 };
-    let b = paint(&r, &doc(size, vec![h]), None, ViewTransform::IDENTITY, size);
     // 40 % yellow over white: blue goes down to about 60 %, red and green stay near full.
-    let [bl, g, rd, a] = b.pixel(50, 50).unwrap();
+    let [bl, g, rd, a] = single;
     assert_eq!(a, 255);
     assert!((150..=156).contains(&bl), "blue {bl}");
     assert!(g > 240 && rd > 250, "{g} {rd}");

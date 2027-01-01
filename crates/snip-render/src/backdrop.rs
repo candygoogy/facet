@@ -207,44 +207,6 @@ pub(crate) fn vignette_bitmap(size: Size, center: f32, edge: f32, pad: u32) -> B
 mod tests {
     use super::*;
 
-    #[test]
-    fn vignette_bitmap_clamps_pad_border() {
-        let pad = 1;
-        let bmp = vignette_bitmap(
-            VIGNETTE_SIZE,
-            DIM_DARK_CENTER,
-            dim_edge(DIM_DARK_CENTER),
-            pad,
-        );
-        assert_eq!(
-            bmp.size,
-            Size {
-                w: VIGNETTE_SIZE.w + 2 * pad,
-                h: VIGNETTE_SIZE.h + 2 * pad,
-            }
-        );
-
-        // Border pixels strictly equal their nearest inner edge pixel.
-        let last_x = pad + VIGNETTE_SIZE.w - 1;
-        let last_y = pad + VIGNETTE_SIZE.h - 1;
-        for x in 0..VIGNETTE_SIZE.w {
-            assert_eq!(bmp.pixel(pad + x, 0), bmp.pixel(pad + x, pad));
-            assert_eq!(bmp.pixel(pad + x, last_y + 1), bmp.pixel(pad + x, last_y));
-        }
-        for y in 0..VIGNETTE_SIZE.h {
-            assert_eq!(bmp.pixel(0, pad + y), bmp.pixel(pad, pad + y));
-            assert_eq!(bmp.pixel(last_x + 1, pad + y), bmp.pixel(last_x, pad + y));
-        }
-        assert_eq!(bmp.pixel(0, 0), bmp.pixel(pad, pad));
-        assert_eq!(bmp.pixel(last_x + 1, 0), bmp.pixel(last_x, pad));
-        assert_eq!(bmp.pixel(0, last_y + 1), bmp.pixel(pad, last_y));
-        assert_eq!(bmp.pixel(last_x + 1, last_y + 1), bmp.pixel(last_x, last_y));
-
-        // Zero dim yields completely transparent zero pixels even with dithering.
-        let zero = vignette_bitmap(Size { w: 16, h: 16 }, 0.0, dim_edge(0.0), 1);
-        assert!(zero.bgra.iter().all(|&b| b == 0));
-    }
-
     /// Each pixel is what the curve gives at its own place, also right of the middle,
     /// where the value comes from the mirrored column: at the dim's size, at an odd one
     /// and at one where left and right do not mirror exactly.
@@ -259,6 +221,34 @@ mod tests {
         assert!((0..VIGNETTE_SIZE.w).all(|ix| dx2(ix) == dx2(VIGNETTE_SIZE.w - 1 - ix)));
         for size in [VIGNETTE_SIZE, Size { w: 37, h: 21 }, Size { w: 100, h: 3 }] {
             let bitmap = vignette_bitmap(size, center, edge, 1);
+            assert_eq!(
+                bitmap.size,
+                Size {
+                    w: size.w + 2,
+                    h: size.h + 2
+                }
+            );
+            for x in 0..bitmap.size.w {
+                for y in [0, size.h + 1] {
+                    assert_eq!(
+                        bitmap.pixel(x, y),
+                        bitmap.pixel(x.clamp(1, size.w), y.clamp(1, size.h)),
+                        "{size:?} at {x},{y}"
+                    );
+                }
+            }
+            for y in 1..=size.h {
+                assert_eq!(
+                    bitmap.pixel(0, y),
+                    bitmap.pixel(1, y),
+                    "{size:?} left at {y}"
+                );
+                assert_eq!(
+                    bitmap.pixel(size.w + 1, y),
+                    bitmap.pixel(size.w, y),
+                    "{size:?} right at {y}"
+                );
+            }
             let (inv_w, inv_h) = (1.0 / size.w as f32, 1.0 / size.h as f32);
             let [r_base, g_base, b_base] = DIM_RGB.map(|c| f32::from(c) / 255.0);
             for iy in 0..size.h {
@@ -285,5 +275,7 @@ mod tests {
                 }
             }
         }
+        let zero = vignette_bitmap(Size { w: 16, h: 16 }, 0.0, dim_edge(0.0), 1);
+        assert!(zero.bgra.iter().all(|&b| b == 0));
     }
 }

@@ -414,22 +414,12 @@ mod tests {
     }
 
     #[test]
-    fn a_side_within_the_limit_is_one_span() {
-        for len in [1, 4000, MAX_SIDE] {
-            assert_eq!(
-                spans(len),
-                vec![Span {
-                    core: (0, len),
-                    held: (0, len)
-                }]
-            );
-        }
-    }
-
-    #[test]
     fn cores_cover_the_side_once_and_tiles_start_on_the_filter_grid_within_the_limit() {
         assert_eq!(STEP, 4096);
         for len in [
+            1,
+            4000,
+            MAX_SIDE,
             MAX_SIDE + 1,
             20_000,
             30_000,
@@ -437,7 +427,18 @@ mod tests {
             100_000,
         ] {
             let s = spans(len);
-            assert!(s.len() >= 2, "{len}");
+            if len <= MAX_SIDE {
+                assert_eq!(
+                    s,
+                    [Span {
+                        core: (0, len),
+                        held: (0, len)
+                    }],
+                    "{len}"
+                );
+            } else {
+                assert!(s.len() >= 2, "{len}");
+            }
             assert_eq!(s[0].core.0, 0);
             assert_eq!(s.last().unwrap().core.1, len);
             for w in s.windows(2) {

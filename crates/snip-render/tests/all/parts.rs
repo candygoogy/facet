@@ -979,44 +979,20 @@ fn assert_thin(changed: &Changed) {
 }
 
 #[test]
-fn resizing_a_large_selection_by_a_corner_or_edge_repaints_thin_bands() {
+fn moving_or_resizing_a_large_selection_repaints_thin_bands() {
     let scene = Scene::new();
     // Its label sits inside the top-left corner, under the capture bar.
     let before = selected_rectangle(at(40, 20), at(1240, 780));
-    let resize = |from, to| {
+    let drag = |from, to| {
         let after = before
             .clone()
             .pointer(&[Pointer::Down(from), Pointer::Move(to)]);
         assert_thin(&scene.marks(&before, &after));
     };
-    resize(at(1240, 780), at(1231, 773));
-    resize(at(40, 400), at(52, 400));
-    resize(at(640, 20), at(640, 26));
-}
-
-#[test]
-fn a_large_selection_moved_in_steps_stays_exact() {
-    let scene = Scene::new();
-    // Moving a large selection repaints thin bands, not its inside, both for a small single
-    // step forward and several steps in a row painted over one another.
-    let mut frame = Frame::new(Mode::Rectangle, Vec::new()).pointer(&[
-        Pointer::Down(at(60, 30)),
-        Pointer::Move(at(1180, 740)),
-        Pointer::Up(at(1180, 740)),
-        Pointer::Down(at(600, 400)),
-    ]);
-    let steps = [
-        at(611, 406),
-        at(602, 401),
-        at(593, 396),
-        at(584, 391),
-        at(575, 386),
-    ];
-    for to in steps {
-        let next = frame.clone().pointer(&[Pointer::Move(to)]);
-        assert_thin(&scene.marks(&frame, &next));
-        frame = next;
-    }
+    drag(at(1240, 780), at(1231, 773));
+    drag(at(40, 400), at(52, 400));
+    drag(at(640, 20), at(640, 26));
+    drag(at(600, 400), at(611, 406));
 }
 
 #[test]

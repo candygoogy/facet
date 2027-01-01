@@ -2333,11 +2333,7 @@ mod tests {
         assert_eq!(at(333), None);
         assert!(a.running(now + Duration::from_millis(332)));
         assert!(!a.running(now + Duration::from_millis(333)));
-    }
 
-    #[test]
-    fn without_animations_the_pulse_shows_at_once_for_250_ms() {
-        let now = Instant::now();
         let mut a = BarAnimations::new(false);
         a.flash(now);
         let at = |ms: u64| a.motion(now + Duration::from_millis(ms)).border_flash;

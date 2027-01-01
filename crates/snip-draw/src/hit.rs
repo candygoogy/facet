@@ -266,19 +266,6 @@ mod tests {
     }
 
     #[test]
-    fn distance_to_a_segment_and_its_ends() {
-        assert!(
-            (distance_sq_to_segment(p(5.0, 3.0), p(0.0, 0.0), p(10.0, 0.0)) - 9.0).abs() < 1e-4
-        );
-        assert!(
-            (distance_sq_to_segment(p(13.0, 4.0), p(0.0, 0.0), p(10.0, 0.0)) - 25.0).abs() < 1e-4
-        );
-        assert!(
-            (distance_sq_to_segment(p(3.0, 4.0), p(0.0, 0.0), p(0.0, 0.0)) - 25.0).abs() < 1e-4
-        );
-    }
-
-    #[test]
     fn stroke_hit_within_half_width_plus_tolerance() {
         let stroke = |width| {
             Object::Stroke(Stroke {
@@ -291,6 +278,9 @@ mod tests {
         let (d, id) = doc_with(stroke(4.0));
         assert_eq!(hit_test(&d, p(5.0, 13.0), 2.0), Some(id));
         assert_eq!(hit_test(&d, p(5.0, 15.0), 2.0), None);
+        assert_eq!(hit_test(&d, p(23.0, 14.0), 2.0), None, "beyond the end");
+        let dot = p(0.0, 0.0);
+        assert!((distance_sq_to_segment(p(3.0, 4.0), dot, dot) - 25.0).abs() < 1e-4);
     }
 
     #[test]

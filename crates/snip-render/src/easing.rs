@@ -253,19 +253,13 @@ mod tests {
     ];
 
     #[test]
-    fn endpoints_are_exact() {
+    fn curves_rise_over_the_whole_range() {
         for (name, curve) in CURVES {
             assert_eq!(curve(0.0), 0.0, "{name}");
             assert_eq!(curve(1.0), 1.0, "{name}");
             assert_eq!(curve(-0.5), 0.0, "{name}");
             assert_eq!(curve(1.5), 1.0, "{name}");
             assert_eq!(curve(f32::NAN), 0.0, "{name}");
-        }
-    }
-
-    #[test]
-    fn curves_rise_over_the_whole_range() {
-        for (name, curve) in CURVES {
             let mut last = 0.0;
             for i in 0..=1000 {
                 let v = curve(i as f32 / 1000.0);

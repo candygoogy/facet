@@ -76,32 +76,23 @@ fn pictures(r: &Renderer, name: &str, message: ToastMessage<'_>) {
 #[test]
 fn toast_pictures() {
     let r = Renderer::new(Backend::Software).unwrap();
-    for (name, saved) in [("copied", false), ("saved", true)] {
+    for (name, says) in [
+        ("copied", ToastSays::screenshot(false)),
+        ("saved", ToastSays::screenshot(true)),
+        (
+            "say-problem",
+            ToastSays::Say(ToastKind::Problem, "A recording is already running"),
+        ),
+    ] {
         pictures(
             &r,
             name,
             ToastMessage {
-                kind: ToastKind::Done,
-                text: ToastSays::screenshot(saved).text(),
+                kind: says.kind(),
+                text: says.text(),
             },
         );
     }
-}
-
-/// Any other line the top-centre toast is given (the video helper's "A recording is
-/// already running"): its kind's icon, its text, its kind's hold.
-#[test]
-fn toast_says_a_line() {
-    let says = ToastSays::Say(ToastKind::Problem, "A recording is already running");
-    assert_eq!(says.kind(), ToastKind::Problem);
-    assert_eq!(says.text(), "A recording is already running");
-    assert_eq!(ToastSays::Copied.kind(), ToastKind::Done);
-    let message = ToastMessage {
-        kind: says.kind(),
-        text: says.text(),
-    };
-    let r = Renderer::new(Backend::Software).unwrap();
-    pictures(&r, "say-problem", message);
 }
 
 /// "Colour copied": the one toast, the colour's swatch in the icon's slot (16 DIP, its

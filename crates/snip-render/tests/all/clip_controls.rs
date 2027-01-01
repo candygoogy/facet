@@ -117,8 +117,9 @@ fn timeline_tooltip_and_focus_pictures() {
     });
 }
 
+/// The focused trim handle and the close readouts on a short clip must both stay visible.
 #[test]
-fn trim_strip_pictures() {
+fn trim_mode_pictures() {
     let r = Renderer::new(Backend::Software).unwrap();
     let images = frames(&r);
     let refs: Vec<&Image> = images.iter().collect();
@@ -132,16 +133,6 @@ fn trim_strip_pictures() {
         };
         strip.paint_smooth(p, &view, 4.0, 6.0, [(ControlState::Normal, None); 2]);
     });
-}
-
-/// Trim mode at the clip's start, a short part kept (the readouts held inside the strip and
-/// apart), over the bar in trim mode: the playhead's time to the millisecond, "Keeps …"
-/// before Cancel and Apply; under it the bar while the trim runs.
-#[test]
-fn trim_mode_pictures() {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let images = frames(&r);
-    let refs: Vec<&Image> = images.iter().collect();
     let backdrop = Backdrop::new(0.0);
     let strip = timeline_bar(rect(30, 44, 650, 104), 1800, 20, Some((0, 39)));
     let trim = ClipBarState {

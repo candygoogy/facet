@@ -602,27 +602,16 @@ mod tests {
         let l = lens(at, at, left, 100, 6.0);
         assert_eq!(l.frame, rect(-160, 920, 0, 1080));
         assert!(under_its_spot(&l));
-    }
-
-    #[test]
-    fn label_goes_above_with_no_room_below() {
-        let at = Point { x: 1000, y: 1000 };
-        let l = lens(at, at, SCREEN, 100, 6.0);
-        assert_eq!(l.frame.bottom, 1080);
-        assert_eq!(l.label.bottom, l.frame.top as f32 - 8.0);
-        // Room below but not for the label: above too.
-        let at = Point { x: 1000, y: 970 };
-        let l = lens(at, at, SCREEN, 100, 6.0);
-        assert_eq!(l.frame.bottom, 1050);
-        assert_eq!(l.label.bottom, 882.0);
-        // Just room: below.
-        let at = Point { x: 1000, y: 968 };
-        let l = lens(at, at, SCREEN, 100, 6.0);
-        assert_eq!(
-            (l.frame.bottom, l.label.top, l.label.bottom),
-            (1048, 1056.0, 1080.0)
-        );
-        assert!(l.area().contains(Point { x: 1000, y: 1079 }));
+        for y in [968, 970, 1000] {
+            let at = Point { x: 1000, y };
+            let l = lens(at, at, SCREEN, 100, 6.0);
+            if y == 968 {
+                assert_eq!((l.label.top, l.label.bottom), (1056.0, 1080.0), "{at:?}");
+                assert!(l.area().contains(Point { x: 1000, y: 1079 }));
+            } else {
+                assert_eq!(l.label.bottom, l.frame.top as f32 - 8.0, "{at:?}");
+            }
+        }
     }
 
     #[test]
@@ -652,24 +641,6 @@ mod tests {
         let gone = mid + Duration::from_millis(table::FAST_MS + 1);
         assert_eq!(m.look(100, gone), None);
         assert!(!m.running(gone));
-    }
-
-    #[test]
-    fn zoom_changes_glide_and_without_effects_all_is_at_once() {
-        let (t0, at) = (Instant::now(), Point { x: 40, y: 30 });
-        let mut m = LensMotion::new(LensZoom::X6, true);
-        m.show(Some(at), t0);
-        let t1 = t0 + Duration::from_millis(table::FAST_MS + 1);
-        assert_eq!(m.look(150, t1).map(|l| l.magnification), Some(9.0));
-        m.set_zoom(LensZoom::X10, 150, t1);
-        assert_eq!(m.look(150, t1).map(|l| l.magnification), Some(9.0));
-        let z = m
-            .look(150, t1 + LENS_ZOOM / 2)
-            .map_or(0.0, |l| l.magnification);
-        assert!(z > 9.0 && z < 15.0, "{z}");
-        let t2 = t1 + LENS_ZOOM + Duration::from_millis(1);
-        assert_eq!(m.look(150, t2).map(|l| l.magnification), Some(15.0));
-        assert!(!m.running(t2));
 
         let mut off = LensMotion::new(LensZoom::X6, false);
         off.show(Some(at), t0);

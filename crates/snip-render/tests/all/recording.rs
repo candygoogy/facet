@@ -170,13 +170,17 @@ fn record_bar_controls_and_labels() {
 #[test]
 fn capture_bar_video_side_and_start() {
     let m = monitor(rect(0, 0, 1920, 1080), 100);
-    let bar = capture_bar(&m, Mode::Rectangle, true, true, true, false);
+    let bar = capture_bar(&m, Mode::Rectangle, true, true, true, true);
     use ControlId::*;
     // Quick markup and More tools leave the bar on the video side: recording has neither.
     assert_eq!(ids(&bar), [ModeMenu, Photo, Video, Close]);
     assert_eq!(row(&bar, ModeMenu).tooltip, "Recording area");
     assert_eq!(row(&bar, Close).tooltip, "Cancel recording (Esc)");
     let photo = capture_bar(&m, Mode::Rectangle, true, true, false, false);
+    assert_eq!(
+        ids(&photo),
+        [ModeMenu, Photo, Video, QuickMarkup, MoreTools, Close]
+    );
     assert_eq!(row(&photo, ModeMenu).tooltip, "Screenshot area");
     assert_eq!(row(&photo, Close).tooltip, "Close (Esc)");
 
