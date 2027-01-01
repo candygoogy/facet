@@ -62,8 +62,7 @@ pub use extractor::{SCAN_GLOW_DELAY, glow_reach_px, paint_extractor_glow, scan_g
 pub(crate) use flyout::paint_flyout_in;
 pub use flyout::{
     Behind, Flyout, FlyoutKind, FormatAction, FormatBar, FormatMenu, FrameItem, FramePanel,
-    FrameSlider, SpotItem, SpotPanel, ZOOM_SLIDER_END, flyout, flyout_offset, paint_flyout,
-    paint_flyout_with,
+    FrameSlider, SpotItem, SpotPanel, ZOOM_SLIDER_END, flyout, paint_flyout, paint_flyout_with,
 };
 pub use game_hud::{
     GameHudClock, GameHudFrame, GameHudMetrics, GameHudOutcome, GameHudPhase, measure_game_hud,
@@ -94,9 +93,9 @@ pub use marks_motion::{
 pub use menu::{BarResponse, CaptionCommand, Menu, MenuKey, TextMenuItem, TextMenuKind, text_menu};
 pub use motion::{
     Appear, Appearing, BAR, BLEND, BORDER, BarAnimations, Blend, CLOSE, COMMAND_MENU_OPEN,
-    Category, ChipAnimations, DIALOG, FLYOUT, FLYOUT_OPEN, FLYOUT_SLIDE_DIP, HintOpacity, LOUPE,
-    MARKS_EXIT_MS, MOVING_FADE, Morph, Motion, Presence, RECORD_MORPH_MS, RecordMorph, StripMorph,
-    TIP, TOOLBAR_SLIDE_DIP, UNFOLD, quick_leave, record_morph_share, same_flyout,
+    Category, ChipAnimations, DIALOG, FLYOUT, FLYOUT_SLIDE_DIP, HintOpacity, LOUPE, MARKS_EXIT_MS,
+    MOVING_FADE, Morph, Motion, Presence, RECORD_MORPH_MS, RecordMorph, StripMorph, TIP,
+    TOOLBAR_SLIDE_DIP, UNFOLD, quick_leave, record_morph_share, same_flyout,
 };
 pub use paint::bar_appearing;
 pub(crate) use paint::{

@@ -43,7 +43,7 @@ pub const NEAR_RECT_PX: u32 = 2;
 /// Every level below the window is at least this many DIP on each side. A gap or padding
 /// band of a parent within this distance of one of its children is no target of its own
 /// either: it belongs to the nearest child ([`ZoneTree::chain_into`]).
-pub const MIN_LEVEL_SIDE_DIP: u32 = 12;
+pub(crate) const MIN_LEVEL_SIDE_DIP: u32 = 12;
 
 /// A first hover this close to a list row still aims at the row. Beyond
 /// that rim, the list itself can light between rows.
@@ -51,18 +51,18 @@ const ROW_EDGE_DIP: u32 = 2;
 
 /// Nested levels whose four edges each differ by at most this many DIP, and by at most
 /// [`NEAR_LEVEL_PERCENT`] of the outer one's shorter side, are one level.
-pub const NEAR_LEVEL_DIP: u32 = 6;
+pub(crate) const NEAR_LEVEL_DIP: u32 = 6;
 
 /// See [`NEAR_LEVEL_DIP`].
 pub(crate) const NEAR_LEVEL_PERCENT: u32 = 4;
 
 /// The default level is at least this many DIP on its shorter side...
-pub const DEFAULT_LEVEL_SIDE_DIP: u32 = 20;
+pub(crate) const DEFAULT_LEVEL_SIDE_DIP: u32 = 20;
 
 /// ...except a bar ([`is_bar`]), a whole part of its window at whatever height Windows
 /// gives it: a classic menu bar is one pixel under [`DEFAULT_LEVEL_SIDE_DIP`] at every
 /// scale (`SM_CYMENU` less its bottom line).
-pub const BAR_LEVEL_SIDE_DIP: u32 = 16;
+pub(crate) const BAR_LEVEL_SIDE_DIP: u32 = 16;
 
 /// The smallest side, in DIP, of a web Group a page reader keeps as a zone: smaller ones
 /// are a page's text runs and spacers, not targets.
@@ -73,7 +73,7 @@ pub(crate) const WEB_GROUP_SIDE_DIP: u32 = 48;
 const SCROLLBAR_DIP: u32 = 20;
 
 /// A 32 × 32 DIP action, such as a browser toolbar button, can light.
-pub const DEFAULT_LEVEL_AREA_DIP2: u64 = 1_024;
+pub(crate) const DEFAULT_LEVEL_AREA_DIP2: u64 = 1_024;
 /// Keep small images and decorative containers on the wheel.
 const CONTENT_AREA_DIP2: u64 = 1_800;
 

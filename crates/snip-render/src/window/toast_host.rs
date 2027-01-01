@@ -38,12 +38,13 @@ use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_SETTINGCHANGE};
 use windows::core::{PCWSTR, w};
 
 use super::transient::{self, Frame, Host, HostSlot, Phase, Placement, TOAST_MOTION};
+use crate::controls::toast::paint_toast_surface;
 use crate::painter::Painter;
 use crate::renderer::Renderer;
 use crate::{
     PREVIEW_BLEND, Surface, ToastKind, ToastLayout, ToastMessage, ToastSays, ToastView,
-    paint_toast, paint_toast_surface, quick_leave, replace_progress, toast_layout,
-    toast_message_width, toast_rect, toast_text_width,
+    paint_toast, quick_leave, replace_progress, toast_layout, toast_message_width, toast_rect,
+    toast_text_width,
 };
 
 /// How long the toast of something done stays at rest between its entrance and its leave:

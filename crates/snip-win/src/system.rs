@@ -2537,17 +2537,20 @@ impl TestForegroundHelper {
     }
 
     /// Enqueues a [`ForegroundRequest`] onto this test helper pool.
-    pub fn enqueue_take(&self, req: ForegroundRequest) -> bool {
+    #[cfg(test)]
+    pub(crate) fn enqueue_take(&self, req: ForegroundRequest) -> bool {
         self.pool.enqueue(ForegroundHelperJob::Take(req))
     }
 
     /// Active worker generation (increments whenever a stalled worker is replaced).
-    pub fn active_epoch(&self) -> u64 {
+    #[cfg(test)]
+    pub(crate) fn active_epoch(&self) -> u64 {
         crate::lock(&self.pool.shared.state).active_epoch
     }
 
     /// Number of retired workers still blocked in an old job.
-    pub fn retired_workers(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn retired_workers(&self) -> usize {
         crate::lock(&self.pool.shared.state).retired_workers
     }
 }

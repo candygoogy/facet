@@ -27,8 +27,8 @@ pub use message::{
     Always, AudioChanges, AudioChoice, OpenFailure, OpenWithState, RecordingAudio, Reply, Request,
 };
 pub use pipe::{
-    Client, REQUEST_TIME, Server, data_dir_instance, pipe_name, send, send_as, send_as_if,
-    send_command, send_with, session_pipe_name, ui_instance, video_instance,
+    Client, REQUEST_TIME, Server, data_dir_instance, send, send_as, send_as_if, send_command,
+    send_with, session_pipe_name, ui_instance, video_instance,
 };
 pub use video::{
     ALREADY_RUNNING, HELPER_DATA_ARG, HELPER_FORWARDED_EXIT, HELPER_SETTINGS_ARG, JobError,

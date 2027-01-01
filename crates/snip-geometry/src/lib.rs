@@ -18,8 +18,8 @@ pub use bitmap::Bitmap;
 pub use freeform::{ClosedPath, FreeformPath};
 pub use layout::{Layout, LayoutError, Monitor, MonitorId};
 pub use magnetic::{
-    SAMPLE_LEN_DIP, SLOW_SPEED_DIP_PER_S, SNAP_REACH_DIP, SnapAxes, SnapGate, SnapResult,
-    StartSnapResult, luma_bgra, snap_edges_on, snap_start_point,
+    SAMPLE_LEN_DIP, SNAP_REACH_DIP, SnapAxes, SnapGate, SnapResult, StartSnapResult, luma_bgra,
+    snap_edges_on, snap_start_point,
 };
 pub use pin::{
     PIN_GRAB_DIP, PIN_MAX_ZOOM, PIN_MIN_OPACITY, pin_clamp_drag, pin_keep_on_screen, pin_max_zoom,
@@ -31,10 +31,9 @@ pub use selection::{
     Handle, MIN_DRAG_PX, Mode, Outcome, Pointer, Region, SelKey, Selection, WindowInfo, handle_at,
 };
 pub use zones::{
-    BAR_LEVEL_SIDE_DIP, DEFAULT_LEVEL_AREA_DIP2, DEFAULT_LEVEL_SIDE_DIP, ITEM_GROUP, LAYOUT_GROUP,
-    MIN_LEVEL_SIDE_DIP, NEAR_LEVEL_DIP, NEAR_RECT_PX, OccludeScratch, RawPart, Zone, ZoneKind,
-    ZoneLevel, ZoneScale, ZoneTree, clip_parts_to_ancestors, is_group, occlude_rect_at,
-    occlude_rects, zone_large_enough,
+    ITEM_GROUP, LAYOUT_GROUP, NEAR_RECT_PX, OccludeScratch, RawPart, Zone, ZoneKind, ZoneLevel,
+    ZoneScale, ZoneTree, clip_parts_to_ancestors, is_group, occlude_rect_at, occlude_rects,
+    zone_large_enough,
 };
 
 /// Formats `n` with ASCII thousands separators (`30,000`).

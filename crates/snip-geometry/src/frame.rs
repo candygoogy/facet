@@ -1,6 +1,6 @@
 //! Frame sizes use picture pixels, independent of monitor scale and the editor's zoom.
 
-use crate::{Point, Rect, Size};
+use crate::{Rect, Size};
 
 pub mod wallpaper;
 
@@ -133,23 +133,6 @@ impl Layout {
     pub fn shadow(self) -> f32 {
         f32::from(self.shape.shadow) / 100.0
     }
-
-    /// Map a document pixel inside the crop to the framed output.
-    pub fn output_at(self, p: Point) -> Option<Point> {
-        translate(p, self.source, self.picture)
-    }
-
-    /// Padding is never a drawing, OCR or zone target.
-    pub fn source_at(self, p: Point) -> Option<Point> {
-        translate(p, self.picture, self.source)
-    }
-}
-
-fn translate(p: Point, from: Rect, to: Rect) -> Option<Point> {
-    from.contains(p).then(|| Point {
-        x: (p.x - from.left) + to.left,
-        y: (p.y - from.top) + to.top,
-    })
 }
 
 #[cfg(test)]

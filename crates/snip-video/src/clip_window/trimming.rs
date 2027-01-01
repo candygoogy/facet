@@ -233,7 +233,8 @@ fn ask_for_trim(mut ask: impl FnMut(&str) -> Option<PathBuf>) -> Option<PathBuf>
 /// file beside it, then placed as "<name> (trimmed).mp4" ([`place_trimmed`]);
 /// `percent` is told each time the whole percent done advances; `cancel` stops it. A
 /// cancelled or failed job leaves no file, even one that finished as it was cancelled.
-pub fn run_trim(
+#[cfg(test)]
+pub(crate) fn run_trim(
     src: &Path,
     range: TrimRange,
     cancel: &AtomicBool,

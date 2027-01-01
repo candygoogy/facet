@@ -144,10 +144,7 @@ pub use keys::{
     Decision, HookEvent, HotKeys, KeyCapture, KeyEvent, KeyMachine, KeyRouting, KeyboardHook,
     OverlayKey, Trigger, Watchdog, is_modifier, remove_keyboard_hooks,
 };
-pub use mica::{
-    MICA_ALT_BACKDROP, MICA_BACKDROP, apply_mica, backdrop_type, is_theme_change, set_dark_frame,
-    set_dwm_attribute,
-};
+pub use mica::{apply_mica, is_theme_change, set_dark_frame, set_dwm_attribute};
 pub use mouse_trail::{MOVE_HISTORY, MovePoint, MoveTrail, message_time, move_history_into};
 pub use pixels::sum_rows_u16;
 pub use process::{Liveness, end_programs_at, liveness, open_to_wait, wait_for_exit};

@@ -800,7 +800,7 @@ pub fn paint_toast(p: &mut Painter<'_>, view: &ToastView<'_>) {
 
 /// Paints only the surface of [`paint_toast`]'s toast (its acrylic layers or its opaque
 /// fill and edge), without its icon and text: under a newer toast's cross-fade.
-pub fn paint_toast_surface(p: &mut Painter<'_>, view: &ToastView<'_>) {
+pub(crate) fn paint_toast_surface(p: &mut Painter<'_>, view: &ToastView<'_>) {
     let l = view.layout;
     let r = RectF::from(l.toast);
     let radius = dip_to_px(RADIUS_DIP, l.scale_percent) as f32;

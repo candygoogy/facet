@@ -51,7 +51,7 @@ pub enum Easing {
 impl Easing {
     /// Maps elapsed `progress` (clamped to `0..=1`) through the easing curve.
     #[inline]
-    pub fn sample(self, progress: f32) -> f32 {
+    pub(crate) fn sample(self, progress: f32) -> f32 {
         let t = progress.clamp(0.0, 1.0);
         match self {
             Self::Linear => t,
@@ -352,9 +352,9 @@ pub(crate) const REVEAL: Duration = NORMAL;
 /// How long a block takes to unfold into a column (a dependent row, a hint, a bar): Fluent's
 /// "normal", on [`open`]. The page below moves with it, so it eases in gently instead of
 /// jumping and lands without a long creep.
-pub const FOLD_OPEN: Duration = NORMAL;
+pub(crate) const FOLD_OPEN: Duration = NORMAL;
 /// How long a block takes to fold away, on [`move_curve`]: a little quicker than it opens.
-pub const FOLD_CLOSE: Duration = Duration::from_millis(table::FOLD_CLOSE_MS);
+pub(crate) const FOLD_CLOSE: Duration = Duration::from_millis(table::FOLD_CLOSE_MS);
 
 /// How a folding block moves towards `shown`: [`FOLD_OPEN`] on [`open`] as it unfolds,
 /// [`FOLD_CLOSE`] on [`move_curve`] as it folds away. A turn mid-way continues from where it

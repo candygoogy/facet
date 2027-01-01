@@ -80,6 +80,7 @@ use temp_work::{SaveGuard, TempWorker, copy_through_temp, say_not_saved};
 pub(crate) use temp_work::{
     cut_temp_work, notices_open, saves_holding, sweep_leftovers, temp_work_cut, temp_work_running,
 };
+pub use trimming::trimmed_path;
 #[cfg(test)]
 use trimming::{
     PendingTrim, apply_now, drag_trim, kept_of, min_kept_frames, place_trimmed, report_trim,
@@ -89,7 +90,6 @@ use trimming::{
     TrimEdit, TrimEnd, TrimJob, exact_ms, focus_lead_for, is_handle, seek_frame_at,
     too_short_to_trim, trim_key, trim_progress, trim_readouts,
 };
-pub use trimming::{run_trim, trimmed_path};
 
 /// The clip opens paused on its first frame, at full volume.
 pub(crate) const START_VOLUME: f32 = 1.0;

@@ -7665,6 +7665,21 @@ mod tests {
         }
     }
 
+    /// The idle trim frees the last session's trees, and leaves an open session's alone.
+    #[test]
+    fn zone_trees_go_on_the_idle_trim_but_not_during_a_session() {
+        let (mut source, _children_jobs, _done_tx, _parts_jobs) = source_with_parts();
+        source.begin_session(Arc::new(|| {}));
+        let a = rect(0, 0, 400, 300);
+        source.request(1, a);
+        source.trim_idle();
+        assert!(source.get(1).is_some(), "kept while the session is open");
+        source.end_session();
+        source.trim_idle();
+        assert!(source.get(1).is_none(), "freed by the idle trim");
+        assert_eq!(source.cache.capacity(), 0, "its memory given back");
+    }
+
     #[test]
     fn zone_source_gives_the_window_at_once_then_its_child_windows_and_no_parts_of_its_own() {
         snip_win::set_dpi_awareness().unwrap();

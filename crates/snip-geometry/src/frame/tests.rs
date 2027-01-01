@@ -3,7 +3,7 @@ use crate::fixtures::rect;
 use proptest::prelude::*;
 
 #[test]
-fn approved_sizes_and_half_open_edges() {
+fn approved_sizes_at_every_ratio() {
     let source = rect(20, 40, 500, 340);
     let shape = Shape::default();
     let layout = Layout::new(source, shape).unwrap();
@@ -11,12 +11,6 @@ fn approved_sizes_and_half_open_edges() {
     assert_eq!(layout.picture(), rect(52, 52, 532, 352));
     assert_eq!(layout.radius(), 12.);
     assert_eq!(layout.shadow(), 0.55);
-    assert_eq!(
-        layout.source_at(Point { x: 52, y: 52 }),
-        Some(Point { x: 20, y: 40 })
-    );
-    assert_eq!(layout.source_at(Point { x: 532, y: 52 }), None);
-    assert_eq!(layout.source_at(Point { x: 100, y: 352 }), None);
     for (ratio, w, h) in [
         (Ratio::Wide, 719, 404),
         (Ratio::Standard, 584, 438),
@@ -58,9 +52,9 @@ fn refuse_overflow_and_large_ratios_before_allocating() {
 
 proptest! {
     #[test]
-    fn integer_pixels_round_trip_with_odd_surplus(
+    fn the_picture_keeps_its_size_and_sits_in_the_middle(
         x in -4000..4000i32, y in -4000..4000i32, w in 1..5000i32, h in 1..5000i32,
-        space in 0..=100u8, index in 0..4usize, i in any::<u16>(), j in any::<u16>()
+        space in 0..=100u8, index in 0..4usize
     ) {
         let ratio = [Ratio::Auto, Ratio::Wide, Ratio::Standard, Ratio::Square][index];
         let crop = rect(x, y, x + w, y + h);
@@ -70,8 +64,5 @@ proptest! {
         prop_assert!(p.left.min(p.top) >= i32::from(space));
         prop_assert!((layout.size().w as i32 - p.right - p.left).abs() <= 1);
         prop_assert!((layout.size().h as i32 - p.bottom - p.top).abs() <= 1);
-        let src = Point { x: x + i32::from(i) % w, y: y + i32::from(j) % h };
-        let out = layout.output_at(src).unwrap();
-        prop_assert_eq!(layout.source_at(out), Some(src));
     }
 }

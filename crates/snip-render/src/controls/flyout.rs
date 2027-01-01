@@ -969,7 +969,7 @@ pub(crate) fn paint_flyout_in(
 /// pixels (its text is never resampled between two): it comes from the toolbar's side, so
 /// it starts above its place when it opens below the toolbar, below it when it opens
 /// above. Its slide lands ([`crate::FLYOUT`]), so whole pixels take no late last step.
-pub fn flyout_offset(f: &Flyout, t: f32) -> f32 {
+pub(crate) fn flyout_offset(f: &Flyout, t: f32) -> f32 {
     let slide = dip_to_px(FLYOUT_SLIDE_DIP, f.scale_percent) as f32;
     let away = ((1.0 - t.clamp(0.0, 1.0)) * slide).round();
     if f.below { -away } else { away }

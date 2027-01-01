@@ -46,7 +46,7 @@ use snip_ipc::Reply;
 use snip_settings::Settings;
 
 /// How long the program stays, idle, once its last window has closed.
-pub const LINGER: Duration = Duration::from_secs(3 * 60);
+pub(crate) const LINGER: Duration = Duration::from_secs(3 * 60);
 /// How long a copy started with `warm` waits for its first window.
 pub(crate) const WARM_LINGER: Duration = Duration::from_secs(15);
 /// The variable that replaces [`LINGER`], in milliseconds; read only with the `test-hooks`

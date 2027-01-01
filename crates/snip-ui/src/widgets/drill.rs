@@ -24,11 +24,11 @@ use snip_geometry::design::motion as table;
 use super::motion::{HOVER_FADE, MOVING_FADE, NORMAL, open_at};
 
 /// How long the two views cross-fade, linear: Fluent's "faster" fade.
-pub const CROSS_FADE: Duration = HOVER_FADE;
+pub(crate) const CROSS_FADE: Duration = HOVER_FADE;
 /// How far the view that comes rises into place, in DIPs.
-pub const RISE: f32 = table::PAGE_RISE_DIP;
+pub(crate) const RISE: f32 = table::PAGE_RISE_DIP;
 /// How long its rise takes, on [`open_at`].
-pub const RISE_SPAN: Duration = Duration::from_millis(table::PAGE_RISE_MS);
+pub(crate) const RISE_SPAN: Duration = Duration::from_millis(table::PAGE_RISE_MS);
 /// How long the title bar takes to morph between Home's and Settings' (`250 ms`).
 pub(crate) const ENTER: Duration = NORMAL;
 
@@ -71,7 +71,7 @@ pub struct Pose {
 
 impl Pose {
     /// Settled at rest: opaque and aligned at `y = 0`.
-    pub const REST: Pose = Pose {
+    pub(crate) const REST: Pose = Pose {
         opacity: 1.0,
         offset_y: 0.0,
     };
@@ -168,7 +168,7 @@ impl<V: Copy + PartialEq> Turn<V> {
     }
 
     /// The turn's frame at `now`; `None` once it is over.
-    pub fn sample(&self, now: Instant) -> Option<TurnPose<V>> {
+    pub(crate) fn sample(&self, now: Instant) -> Option<TurnPose<V>> {
         let since = now.saturating_duration_since(self.since);
         let going = (self.going_from - progress(since, CROSS_FADE)).max(0.0);
         let offset = rise(self.rise_from, since);
@@ -193,7 +193,7 @@ impl<V: Copy + PartialEq> Turn<V> {
 
 /// Effective title-bar morph duration from `from_progress` towards `drill`'s target (`0` when
 /// already at the target).
-pub fn title_span(drill: Drill, from_progress: f32) -> Duration {
+pub(crate) fn title_span(drill: Drill, from_progress: f32) -> Duration {
     let from = from_progress.clamp(0.0, 1.0);
     let target = match drill {
         Drill::In => 1.0,
@@ -208,7 +208,7 @@ pub fn title_span(drill: Drill, from_progress: f32) -> Duration {
 
 /// Continuous morph progress (`0.0` = Home, `1.0` = Settings) for the unified 38-DIP title bar,
 /// retargeting smoothly from `from_progress` on [`open_at`].
-pub fn title_progress(drill: Drill, from_progress: f32, since: Duration) -> f32 {
+pub(crate) fn title_progress(drill: Drill, from_progress: f32, since: Duration) -> f32 {
     let from = from_progress.clamp(0.0, 1.0);
     let target = match drill {
         Drill::In => 1.0,

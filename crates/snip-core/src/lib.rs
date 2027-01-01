@@ -43,8 +43,7 @@ mod win_input;
 mod window_copy;
 
 pub use app::{
-    App, AppHandle, DATA_DIR_VAR, Options, TrayIcon, no_full_screen, ran_before, system_store,
-    test_registry,
+    App, AppHandle, DATA_DIR_VAR, Options, TrayIcon, ran_before, system_store, test_registry,
 };
 pub use command::{
     Command, Switch, USAGE, UiWindow, name_from_mode, parse_command, window_may_carry,
@@ -52,7 +51,7 @@ pub use command::{
 pub use editor::{MAX_ZOOM, Zoom, window_size};
 pub use editor_window::{AUTO_COPY_HOLD, Editor, EditorOptions, EditorRequest, PinSource};
 pub use ipc_server::{answer, core_pipe_name, keep_ipc, request_for};
-pub use notify::{ClipNotice, Notice, Notifier, no_notifier};
+pub use notify::{ClipNotice, Notice, Notifier};
 pub use open_picture::cli_error_message;
 pub use overlay_window::{Overlay, OverlayResult};
 pub use pin::{ClosedPin, PinEvent, PinManager, PinOptions, PinRequest};

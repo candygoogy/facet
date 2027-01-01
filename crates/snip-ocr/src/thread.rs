@@ -54,7 +54,7 @@ impl Job {
 
     /// Like [`Job::part`], skipping the full-bitmap transparency scan when `opaque` is true
     /// (for example, a rectangular single-monitor capture whose pixels are known opaque).
-    pub fn part_assuming_opaque(&self, opaque: bool) -> Option<Cow<'_, Bitmap>> {
+    pub(crate) fn part_assuming_opaque(&self, opaque: bool) -> Option<Cow<'_, Bitmap>> {
         if !crate::recognise::valid_pixels(&self.picture) {
             return None;
         }

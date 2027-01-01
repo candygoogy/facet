@@ -610,7 +610,7 @@ pub type NotifierFactory =
     Box<dyn FnOnce(&Path, &str, ClickSink, RefusedSink) -> Option<Box<dyn Notifier>>>;
 
 /// No notifier: the corner card only (tests, copies with a data folder of their own).
-pub fn no_notifier() -> NotifierFactory {
+pub(crate) fn no_notifier() -> NotifierFactory {
     Box::new(|_, _, _, _| None)
 }
 

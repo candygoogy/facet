@@ -77,7 +77,7 @@ impl Overlay {
     /// them there and moves nothing in the Z order. Each window's place is kept for
     /// [`Overlay::undo_raise_ahead`]. Nothing while the overlay is open or fading out. How
     /// many windows it raised.
-    pub fn raise_ahead(&mut self) -> usize {
+    pub(crate) fn raise_ahead(&mut self) -> usize {
         let state = &mut *self.state.borrow_mut();
         state.raised_ahead.clear();
         if state.session.is_some() || state.exit.is_some() || state.test_mode {
@@ -105,7 +105,7 @@ impl Overlay {
     /// No capture followed the prefix: the windows [`Overlay::raise_ahead`] raised and that
     /// are still hidden go back under the window that was above each (when it is still
     /// there). How many it put back.
-    pub fn undo_raise_ahead(&mut self) -> usize {
+    pub(crate) fn undo_raise_ahead(&mut self) -> usize {
         let state = &mut *self.state.borrow_mut();
         let mut put_back = 0;
         for (hwnd, above) in std::mem::take(&mut state.raised_ahead) {

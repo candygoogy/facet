@@ -8,20 +8,14 @@
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
-    DWM_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW, DWMSBT_TABBEDWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE, DwmExtendFrameIntoClientArea,
-    DwmGetWindowAttribute, DwmSetWindowAttribute,
+    DWMSBT_MAINWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWINDOWATTRIBUTE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE;
 use windows::core::PCWSTR;
 
 use crate::WinError;
-
-/// The value of `DWMWA_SYSTEMBACKDROP_TYPE` for Mica (`DWMSBT_MAINWINDOW`).
-pub const MICA_BACKDROP: i32 = DWMSBT_MAINWINDOW.0;
-/// Its value for Mica Alt (`DWMSBT_TABBEDWINDOW`), which the home and settings window has.
-pub const MICA_ALT_BACKDROP: i32 = DWMSBT_TABBEDWINDOW.0;
 
 fn handle(hwnd: isize) -> HWND {
     HWND(hwnd as *mut core::ffi::c_void)
@@ -67,23 +61,6 @@ pub fn apply_mica(hwnd: isize, dark: bool) -> Result<(), WinError> {
 /// Draws the title bar and frame of `hwnd` in the theme `dark` (after a theme change).
 pub fn set_dark_frame(hwnd: isize, dark: bool) {
     let _ = set_dwm_attribute(handle(hwnd), DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(dark));
-}
-
-/// The system backdrop DWM has for `hwnd` (`DWMWA_SYSTEMBACKDROP_TYPE`): [`MICA_BACKDROP`]
-/// for Mica, [`MICA_ALT_BACKDROP`] for Mica Alt. `None` when it cannot be read.
-pub fn backdrop_type(hwnd: isize) -> Option<i32> {
-    let mut value = DWM_SYSTEMBACKDROP_TYPE(0);
-    // SAFETY: `value` is a live local of the attribute's size (4 bytes).
-    unsafe {
-        DwmGetWindowAttribute(
-            handle(hwnd),
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            (&raw mut value).cast(),
-            size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
-        )
-    }
-    .ok()?;
-    Some(value.0)
 }
 
 /// The area name `WM_SETTINGCHANGE` gives when the app or system theme, or the accent

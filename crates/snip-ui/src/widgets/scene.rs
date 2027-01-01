@@ -781,9 +781,9 @@ fn full_screen_chip() -> Div {
 }
 
 /// Test lookups: the Full screen chip, and the two windows of the small desktop.
-pub const FULL_SCREEN_CHIP_SELECTOR: &str = "scene-full-screen-chip";
+pub(crate) const FULL_SCREEN_CHIP_SELECTOR: &str = "scene-full-screen-chip";
 /// See [`FULL_SCREEN_CHIP_SELECTOR`].
-pub const WINDOW_SELECTORS: [&str; 2] = ["scene-window-a", "scene-window-b"];
+pub(crate) const WINDOW_SELECTORS: [&str; 2] = ["scene-window-a", "scene-window-b"];
 
 /// The modes, each with an overlay of its own.
 const SCENE_MODES: [ModeName; 4] = [

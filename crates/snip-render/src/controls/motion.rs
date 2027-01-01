@@ -34,7 +34,7 @@ const MENU_OPEN: Duration = Duration::from_millis(table::LIST_MS);
 /// the motion table's 167 ms, as the windows' command menus and the tray menu open
 /// ([`COMMAND_MENU_OPEN`]), one opening for one kind of thing (WinUI's own menu flyout takes 250).
 /// It fades in and slides [`FLYOUT_SLIDE_DIP`] from the toolbar's side meanwhile.
-pub const FLYOUT_OPEN: Duration = Duration::from_millis(table::FAST_MS);
+pub(crate) const FLYOUT_OPEN: Duration = Duration::from_millis(table::FAST_MS);
 /// How far a tool flyout slides while it opens, in DIPs.
 pub const FLYOUT_SLIDE_DIP: f32 = 8.0;
 /// How long anything takes to close or leave: a menu fades out, a flyout or a bar fades out

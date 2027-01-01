@@ -123,7 +123,7 @@ pub fn read_counter(bgra: &[u8], stride: usize) -> Option<u64> {
 }
 
 /// Whether the stripe is showing (white at its centre).
-pub fn read_stripe(bgra: &[u8], stride: usize, width: u32) -> bool {
+pub(crate) fn read_stripe(bgra: &[u8], stride: usize, width: u32) -> bool {
     mean8(
         bgra,
         stride,

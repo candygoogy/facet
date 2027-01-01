@@ -96,7 +96,7 @@ const WORKER_IDLE: Duration = Duration::from_secs(30);
 const MAX_IDLE_WORKERS: usize = 2;
 
 /// The pipe of `user_sid`'s Core in session `session_id`: `\\.\pipe\snip-<session>-<sid>`.
-pub fn pipe_name(session_id: u32, user_sid: &str) -> String {
+pub(crate) fn pipe_name(session_id: u32, user_sid: &str) -> String {
     format!(r"\\.\pipe\snip-{session_id}-{user_sid}")
 }
 

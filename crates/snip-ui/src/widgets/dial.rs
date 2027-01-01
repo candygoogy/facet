@@ -48,7 +48,7 @@ impl DelayDial {
     }
 
     /// An animated dial keyed by `id` (the toolbar's delay field).
-    pub fn animated(id: impl Into<ElementId>, fraction: f32) -> DelayDial {
+    pub(crate) fn animated(id: impl Into<ElementId>, fraction: f32) -> DelayDial {
         DelayDial {
             id: Some(id.into()),
             fraction: fraction.clamp(0.0, 1.0),

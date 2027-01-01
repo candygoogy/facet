@@ -147,7 +147,11 @@ pub fn runs(marks: &[bool], merge_gap: usize, min_len: usize) -> Vec<(u32, u32)>
 
 /// The runs of a strip of screen pixels `actual` over the pattern pixels `expected` (the
 /// same length), offsets into the strip.
-pub fn strip_runs(actual: &[[u8; 4]], expected: &[[u8; 4]], spec: &EdgeSpec) -> Vec<(u32, u32)> {
+pub(crate) fn strip_runs(
+    actual: &[[u8; 4]],
+    expected: &[[u8; 4]],
+    spec: &EdgeSpec,
+) -> Vec<(u32, u32)> {
     let dim = dim_ratio(actual, expected, spec.channel);
     let marks: Vec<bool> = actual
         .iter()

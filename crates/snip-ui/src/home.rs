@@ -203,7 +203,7 @@ const MORE_NAME: &str = "More options";
 const SHEET_BORDER_T: f32 = 1.0;
 /// Balanced command bar height on the Mica Alt header band right below the title bar (6 px
 /// top and bottom breathing room around 32 px controls so every control lands on integer DIPs).
-pub const BAR_H: f32 = 44.0;
+pub(crate) const BAR_H: f32 = 44.0;
 /// Home's default and minimum height in DIPs: 474 DIPs below the title bar (44-DIP Mica Alt
 /// command bar + 1 px top border + 429-DIP stage) plus the integrated 32-DIP title bar
 /// (`506` DIPs). Tall enough for the two-line InfoBar (`68` DIPs
@@ -214,7 +214,7 @@ pub const HOME_HEIGHT: f32 = 474.0 + TITLE_BAR_HEIGHT;
 const TOP_CHROME: f32 = TITLE_BAR_HEIGHT + BAR_H + SHEET_BORDER_T;
 /// The stage's height: [`HOME_HEIGHT`] less the title bar, command bar, and sheet top border
 /// (`429` DIPs).
-pub const STAGE_H: f32 = HOME_HEIGHT - TOP_CHROME;
+pub(crate) const STAGE_H: f32 = HOME_HEIGHT - TOP_CHROME;
 /// The stage's block: the scene, 20, the headline (28), 12, the keys (26: the global keys and
 /// Ctrl+N share one row, so the block still fits under an InfoBar), and the countdown line's
 /// 26 always reserved, so nothing jumps when it shows.
@@ -240,7 +240,7 @@ pub const PIN_CLIPBOARD_SELECTOR: &str = "home-pin-clipboard";
 /// See [`NEW_SELECTOR`]: the Shortcuts switch in "…".
 pub const SHORTCUTS_SELECTOR: &str = "home-shortcuts";
 /// See [`NEW_SELECTOR`]: the modes' segmented control.
-pub const MODE_SELECTOR: &str = "home-mode";
+pub(crate) const MODE_SELECTOR: &str = "home-mode";
 /// See [`NEW_SELECTOR`].
 pub const DELAY_SELECTOR: &str = "home-delay";
 /// See [`NEW_SELECTOR`].
@@ -264,7 +264,7 @@ pub(crate) const STAGE_LINE_SELECTOR: &str = "home-stage-line";
 /// The Settings gear at the command bar's right end.
 pub const SETTINGS_SELECTOR: &str = "home-settings";
 /// See [`NEW_SELECTOR`]: the stage's scene.
-pub const SCENE_SELECTOR: &str = "home-scene";
+pub(crate) const SCENE_SELECTOR: &str = "home-scene";
 /// See [`NEW_SELECTOR`]: the paused InfoBar.
 pub const PAUSED_SELECTOR: &str = "home-paused";
 /// See [`NEW_SELECTOR`]: the paused InfoBar's Resume.
@@ -287,13 +287,13 @@ pub const BAR_SECOND_SELECTOR: &str = "home-bar-second";
 /// See [`NEW_SELECTOR`]: "See what's new".
 pub const NEWS_SELECTOR: &str = "home-news";
 /// See [`NEW_SELECTOR`]: the stage's Ctrl+N hint, "in this window".
-pub const NEW_KEY_SELECTOR: &str = "home-keys-here";
+pub(crate) const NEW_KEY_SELECTOR: &str = "home-keys-here";
 /// See [`NEW_SELECTOR`]: the InfoBar as it slides, coming or going.
 pub const INFO_BAR_SELECTOR: &str = "home-info-bar";
 /// Test lookup for Home's stage sheet below the command bar (see [`NEW_SELECTOR`]).
-pub const SHEET_SELECTOR: &str = "home-sheet";
+pub(crate) const SHEET_SELECTOR: &str = "home-sheet";
 /// Test lookup for the 44-DIP command bar above the sheet (see [`NEW_SELECTOR`]).
-pub const COMMAND_BAR_SELECTOR: &str = "home-command-bar";
+pub(crate) const COMMAND_BAR_SELECTOR: &str = "home-command-bar";
 
 /// Test lookup of the stage's keycaps for `shortcut` (`Win+Shift+S`, `PrtScn`).
 pub fn keys_selector(shortcut: &str) -> String {

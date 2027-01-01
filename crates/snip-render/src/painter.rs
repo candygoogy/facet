@@ -1536,7 +1536,13 @@ impl<'a> Painter<'a> {
     /// corner starts a dash, and an edge's dashes stay put while the opposite edge moves.
     /// Dashes and gaps are rounded to whole pixels; for crisp dashes, `r` lies `width / 2`
     /// inside whole pixels.
-    pub fn stroke_rect_dashed(&mut self, r: RectF, width: f32, dashes: Dashes, bgra: [u8; 4]) {
+    pub(crate) fn stroke_rect_dashed(
+        &mut self,
+        r: RectF,
+        width: f32,
+        dashes: Dashes,
+        bgra: [u8; 4],
+    ) {
         self.stroke_rect_dashed_faded(r, width, dashes, bgra, 1.0);
     }
 

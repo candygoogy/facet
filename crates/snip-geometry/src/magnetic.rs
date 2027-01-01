@@ -12,7 +12,7 @@ pub const SNAP_REACH_DIP: f32 = 6.0;
 /// Length of the contrast-sampling strip along the selection's side, in DIPs.
 pub const SAMPLE_LEN_DIP: f32 = 28.0;
 /// Pointer speed below which magnetic snapping engages while dragging, in DIPs per second.
-pub const SLOW_SPEED_DIP_PER_S: f32 = 900.0;
+pub(crate) const SLOW_SPEED_DIP_PER_S: f32 = 900.0;
 /// Distance the pointer must move after an arrow nudge before snapping re-engages, in DIPs.
 pub(crate) const NUDGE_RELEASE_DIP: f32 = 3.0;
 /// Minimum luma difference between adjacent pixels to count as a strong contrast step.
@@ -756,7 +756,8 @@ impl SnapGate {
     }
 
     /// Whether snapping is currently suppressed by a recent arrow-key nudge.
-    pub fn nudge_suppressed(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn nudge_suppressed(&self) -> bool {
         self.nudge_origin.is_some()
     }
 

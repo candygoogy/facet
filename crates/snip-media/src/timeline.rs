@@ -21,7 +21,7 @@ pub(crate) const FALLBACK_FPS: u8 = 30;
 
 /// Whole frames a second from a `num / den` rate (`MF_MT_FRAME_RATE`): rounded, at least 1 and
 /// at most 255; `None` when either part is 0 (no rate).
-pub fn fps_from_ratio(num: u32, den: u32) -> Option<u8> {
+pub(crate) fn fps_from_ratio(num: u32, den: u32) -> Option<u8> {
     if num == 0 || den == 0 {
         return None;
     }
@@ -50,7 +50,7 @@ pub fn nearest_frame(t: Ticks, fps: u8) -> u64 {
 
 /// Frames in a clip `duration` long: the number a frame starting at its end would have
 /// (rounded, so a sound track a little longer than the video adds none).
-pub fn frame_count(duration: Ticks, fps: u8) -> u64 {
+pub(crate) fn frame_count(duration: Ticks, fps: u8) -> u64 {
     nearest_frame(duration, fps)
 }
 
@@ -64,7 +64,7 @@ pub fn time_of(frame: u64, fps: u8) -> Ticks {
 
 /// The last time numbered `frame` (half a frame after its start, less a tick). A paused seek
 /// there shows the last frame stored with a number at most `frame`: frame `frame`.
-pub fn last_time_of(frame: u64, fps: u8) -> Ticks {
+pub(crate) fn last_time_of(frame: u64, fps: u8) -> Ticks {
     let fps_i = i128::from(fps.max(1));
     let tps = i128::from(TICKS_PER_SECOND);
     // The first time numbered `frame + 1`, the least t with t * fps + tps / 2 >= (frame + 1) * tps.
@@ -111,7 +111,7 @@ impl PauseClock {
     }
 
     /// Media time of `capture_time`; `None` while paused.
-    pub fn media_time(&self, capture_time: Ticks) -> Option<Ticks> {
+    pub(crate) fn media_time(&self, capture_time: Ticks) -> Option<Ticks> {
         if self.paused_since.is_some() {
             return None;
         }
@@ -203,7 +203,7 @@ pub fn gif_frames(total: u64, src_fps: u8, gif_fps: u8) -> Vec<u64> {
 }
 
 /// Frame delays in hundredths of a second; the total keeps the time.
-pub fn gif_delays(count: usize, gif_fps: u8) -> Vec<u16> {
+pub(crate) fn gif_delays(count: usize, gif_fps: u8) -> Vec<u16> {
     let fps = u64::from(gif_fps.max(1));
     let at = |k: u64| (k * 200 + fps) / (2 * fps);
     (0..count as u64)

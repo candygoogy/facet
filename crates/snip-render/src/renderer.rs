@@ -2286,7 +2286,8 @@ impl Layers {
 
     /// Whether the highlight's layer has its closing-in scale on it now
     /// ([`Layers::scale_highlight`]).
-    pub fn highlight_closing(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn highlight_closing(&self) -> bool {
         self.highlight_closing.get()
     }
 
@@ -2312,7 +2313,8 @@ impl Layers {
     }
 
     /// The guard's clip as [`Layers::guard_highlight`] last set it.
-    pub fn highlight_guard(&self) -> Option<Rect> {
+    #[cfg(test)]
+    pub(crate) fn highlight_guard(&self) -> Option<Rect> {
         self.highlight_guarded.get()
     }
 
@@ -2545,7 +2547,8 @@ impl Layers {
     }
 
     /// How the hint layer's opacity was last set: held, or the curve it follows.
-    pub fn hint_set(&self) -> MarksSet {
+    #[cfg(test)]
+    pub(crate) fn hint_set(&self) -> MarksSet {
         self.hint_set.get()
     }
 

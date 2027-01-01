@@ -627,20 +627,6 @@ pub fn coded_frames(path: &Path) -> Result<Vec<CodedFrame>, MediaError> {
     Ok(out)
 }
 
-/// Where a seek to `t` makes decoding start: the first coded frame the clip gives after it
-/// (`None` past the end). Each call opens the clip afresh (see [`counter_at`]).
-pub fn seek_landing(path: &Path, t: Ticks) -> Result<Option<CodedFrame>, MediaError> {
-    let _mf = MfRuntime::start()?;
-    let r = only_stream(&HSTRING::from(path.as_os_str()), VIDEO)?;
-    seek(&r, t)?;
-    while let Some((time, sample, _)) = next(&r, VIDEO)? {
-        if let Some(sample) = sample {
-            return Ok(Some(coded(&sample, time)?));
-        }
-    }
-    Ok(None)
-}
-
 /// A stored video sample as a `CodedFrame`.
 fn coded(sample: &IMFSample, time: Ticks) -> Result<CodedFrame, MediaError> {
     // SAFETY: the buffer stays locked while its `len` bytes are read.

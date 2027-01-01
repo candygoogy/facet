@@ -203,7 +203,7 @@ pub(crate) fn frames_for_seconds(seconds: u32, fps: u32) -> u64 {
 
 /// Paints frame `n` into the top rows of a BGRA bitmap `width` wide (`MARKS_MIN.h` rows or
 /// more): the one function the window and the tests use. Does nothing when too small.
-pub fn paint_frame(
+pub(crate) fn paint_frame(
     bgra: &mut [u8],
     stride: usize,
     width: u32,

@@ -40,17 +40,17 @@ use crate::widgets::tooltip::{tip, tip_delay_in};
 
 /// Compact integrated title bar height, in DIPs (WinUI 3 `TitleBarCompactHeight`, flush with
 /// `46×32` caption buttons and centring `28`-DIP Back/utility buttons on `y = 16.0`).
-pub const TITLE_BAR_HEIGHT: f32 = 32.0;
+pub(crate) const TITLE_BAR_HEIGHT: f32 = 32.0;
 /// WinUI 3 `NavigationBackButtonWidth` / `TitleBarBackButtonWidth`.
-pub const NAV_BUTTON_WIDTH: f32 = 40.0;
+pub(crate) const NAV_BUTTON_WIDTH: f32 = 40.0;
 /// Compact title-bar Back button height (`28` DIPs, centred at `y = 2..30` inside `32` DIPs).
-pub const NAV_BUTTON_HEIGHT: f32 = 28.0;
+pub(crate) const NAV_BUTTON_HEIGHT: f32 = 28.0;
 /// Standard Windows 11 caption button width (`46` DIPs).
 pub(crate) const CAPTION_BUTTON_WIDTH: f32 = 46.0;
 /// Standard Windows 11 non-tabbed caption button height (`32` DIPs, flush top-to-bottom).
-pub const CAPTION_BUTTON_HEIGHT: f32 = 32.0;
+pub(crate) const CAPTION_BUTTON_HEIGHT: f32 = 32.0;
 /// Drag-gap width between a trailing title-bar button (`…`) and the Minimize caption button.
-pub const TRAILING_GAP: f32 = 4.0;
+pub(crate) const TRAILING_GAP: f32 = 4.0;
 /// WinUI 3 `TitleBarDeactivatedOpacity`.
 pub(crate) const DEACTIVATED_OPACITY: f32 = 0.5;
 /// WinUI 3 `TitleBarMinDragRegionWidth`.
@@ -61,11 +61,11 @@ pub const TITLE_BAR_SELECTOR: &str = "winui-title-bar";
 /// See [`TITLE_BAR_SELECTOR`].
 pub(crate) const TITLE_TEXT_SELECTOR: &str = "winui-title-text";
 /// See [`TITLE_BAR_SELECTOR`].
-pub const CAPTION_MIN_SELECTOR: &str = "caption-minimize";
+pub(crate) const CAPTION_MIN_SELECTOR: &str = "caption-minimize";
 /// See [`TITLE_BAR_SELECTOR`].
-pub const CAPTION_MAX_SELECTOR: &str = "caption-maximize";
+pub(crate) const CAPTION_MAX_SELECTOR: &str = "caption-maximize";
 /// See [`TITLE_BAR_SELECTOR`].
-pub const CAPTION_CLOSE_SELECTOR: &str = "caption-close";
+pub(crate) const CAPTION_CLOSE_SELECTOR: &str = "caption-close";
 
 /// Click handler for a title-bar navigation button.
 type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;

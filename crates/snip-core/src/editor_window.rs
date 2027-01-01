@@ -1975,7 +1975,8 @@ impl Editor {
     }
 
     /// How long opening took, to the first frame presented.
-    pub fn first_frame(&self) -> Option<Duration> {
+    #[cfg(test)]
+    pub(crate) fn first_frame(&self) -> Option<Duration> {
         self.state.try_borrow().ok().and_then(|s| s.first_frame)
     }
 

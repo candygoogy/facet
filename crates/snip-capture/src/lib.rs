@@ -40,7 +40,6 @@ pub use read::{
     start_read, start_read_without_pointer,
 };
 #[cfg(feature = "test-support")]
-pub use staging::kept_on as kept_staging;
 pub use staging::{release_now as release_kept_staging, release_of as release_staging_of};
 pub use warm::{SparePictures, WarmDuplication};
 pub use windows::{Hug, Hugged, title_of, window_rects_snapshot, window_snapshot};

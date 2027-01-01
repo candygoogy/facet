@@ -358,7 +358,7 @@ impl ScrollBarState {
 
     /// Evaluates the current frame's visual values, whether animation frames are needed, and
     /// the next timer deadline (if any).
-    pub fn sample(&mut self, now: Instant, reduce_motion: bool) -> ScrollBarSnapshot {
+    pub(crate) fn sample(&mut self, now: Instant, reduce_motion: bool) -> ScrollBarSnapshot {
         self.advance(now, reduce_motion);
         let visibility = self.visibility.value(now);
         let expand = self.expand.value(now);

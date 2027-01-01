@@ -654,12 +654,14 @@ impl SelectionLine {
     }
 
     /// How many times the standard base template was repainted, for tests.
-    pub fn base_paints(&self) -> u32 {
+    #[cfg(test)]
+    pub(crate) fn base_paints(&self) -> u32 {
         self.base_paints
     }
 
     /// How many times the dash strips were repainted, for tests.
-    pub fn dash_paints(&self) -> u32 {
+    #[cfg(test)]
+    pub(crate) fn dash_paints(&self) -> u32 {
         self.dash_paints
     }
 

@@ -1264,7 +1264,7 @@ impl PinManager {
     }
 
     /// The pin's drag image, once made ([`PinManager::set_thumb`]).
-    pub fn thumb(&self, id: PinId) -> Option<Arc<Bitmap>> {
+    pub(crate) fn thumb(&self, id: PinId) -> Option<Arc<Bitmap>> {
         self.find(id).and_then(|p| p.thumb.clone())
     }
 
@@ -1300,7 +1300,7 @@ impl PinManager {
 
     /// Closes every pin at once, without a fade: Core quits, or the graphics device that
     /// held their pictures is gone.
-    pub fn drop_all(&mut self) {
+    pub(crate) fn drop_all(&mut self) {
         let n = self.pins.len();
         self.pins.clear();
         // The spare's layer belonged to the old device too, when that is why.

@@ -151,7 +151,7 @@ pub fn current() -> Option<Contrast> {
 
 /// Whether a contrast theme is on: one atomic load.
 #[inline]
-pub fn is_on() -> bool {
+pub(crate) fn is_on() -> bool {
     !KEPT.theme.load(Ordering::Relaxed).is_null()
 }
 

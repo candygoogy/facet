@@ -273,8 +273,8 @@ pub(crate) fn trim_idle() {
 }
 
 /// How many kept textures belong to `device`, for tests.
-#[cfg(any(test, feature = "test-support"))]
-pub fn kept_on(device: &ID3D11Device) -> usize {
+#[cfg(test)]
+pub(crate) fn kept_on(device: &ID3D11Device) -> usize {
     let address = device.as_raw() as usize;
     KEPT_TEXTURES
         .lock()

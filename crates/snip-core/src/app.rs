@@ -424,7 +424,7 @@ pub struct Options {
 }
 
 /// Nothing full-screen in front: the desktop, as [`Options::headless`] sees it.
-pub fn no_full_screen() -> FullScreenCheck {
+pub(crate) fn no_full_screen() -> FullScreenCheck {
     FullScreenCheck {
         state: snip_win::NotificationState::AcceptsNotifications,
         covers_monitor: false,
@@ -10452,7 +10452,7 @@ impl App {
     /// holds is left out and reported, the others apply. While a capture is under way
     /// ([`App::capture_in_progress`]) nothing is touched but `[text] pen_hides_words`: the
     /// settings are kept and applied when it ends, and the report says `deferred`.
-    pub fn apply(&mut self, mut new: Settings) -> Applied {
+    pub(crate) fn apply(&mut self, mut new: Settings) -> Applied {
         // Once done, first run stays done while Core runs: a file written again without the
         // key (by hand, by a test harness) changes nothing.
         if self.first_run_done {
@@ -14380,6 +14380,34 @@ mod tests {
     fn headless_app(dir: &Path) -> App {
         let options = Options::headless(Box::new(Values::default()));
         App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap()
+    }
+
+    #[test]
+    fn an_editor_with_no_save_pending_can_wait_for_a_folder() {
+        let dir = scratch_dir("editor-wait");
+        let mut app = headless_app(&dir);
+        app.editors.push(hidden_editor(true));
+        assert_eq!(SAVES.with(|s| s.wait(Duration::ZERO)), 0);
+        app.mailbox.watch.start_for_test();
+        app.dispatch_message(&MSG {
+            hwnd: HWND(app.editors[0].hwnd() as *mut _),
+            ..MSG::default()
+        });
+        let watch = &app.mailbox.watch;
+        assert!(!watch.would_restart_after(60));
+        assert!(watch.would_restart_after(120));
+        app.watch_work(Work::IDLE);
+        assert!(!watch.would_restart_after(300));
+        watch.requested();
+        assert!(!watch.would_restart_after(60));
+        assert!(watch.would_restart_after(120));
+        for work in [Work::DRAIN, Work::FRAME, Work::REQUEST] {
+            app.watch_work(work);
+            assert!(!watch.would_restart_after(60));
+            assert!(watch.would_restart_after(120));
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

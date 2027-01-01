@@ -96,7 +96,7 @@ pub const BACK_SELECTOR: &str = "settings-back";
 pub(crate) const BACK: &str = "Back";
 
 /// Test lookup of the line under the page title while the page is scrolled.
-pub const PAGE_EDGE_SELECTOR: &str = "settings-page-edge";
+pub(crate) const PAGE_EDGE_SELECTOR: &str = "settings-page-edge";
 
 /// Test lookup of the navigation's vertical accent selection indicator pill.
 pub const NAV_PILL_SELECTOR: &str = "settings-nav-pill";
@@ -105,7 +105,7 @@ pub const NAV_PILL_SELECTOR: &str = "settings-nav-pill";
 pub const NAV_SELECTION_SELECTOR: &str = "settings-nav-selection";
 
 /// Test lookup of the page's vertical overlay scrollbar.
-pub const PAGE_SCROLLBAR_SELECTOR: &str = "settings-page-scrollbar";
+pub(crate) const PAGE_SCROLLBAR_SELECTOR: &str = "settings-page-scrollbar";
 
 /// Test lookup of the control bound to `key` (`general.tray_icon`, ...), or of a control
 /// with no key (`general.summary.pause`, `about.logs`, ...).
