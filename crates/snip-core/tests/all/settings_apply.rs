@@ -10,7 +10,7 @@
 //! whole session's: the crate's own `app::tests` take Ctrl+Alt+Shift+F20 and F21. Windows
 //! settings go to memory.
 //!
-//! Change during a capture: `app::tests::change_during_capture_is_deferred`, in the crate,
+//! Change during a capture: `app::tests::keys::change_during_capture_is_deferred`, in the crate,
 //! where the overlay's windows can be kept hidden.
 
 // A test program: unwrapping is how it reports failure.

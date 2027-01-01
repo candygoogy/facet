@@ -250,7 +250,7 @@ const GLOBAL_SHORTCUT_TESTS: &[&str] = &[
     "settings_apply::taken_shortcut_is_reported_and_others_still_apply",
     "settings_apply::a_failed_key_is_tried_again_when_the_settings_change_or_status_is_asked",
     "settings_apply::no_key_is_registered_until_first_run_is_done",
-    "app::tests::change_during_capture_is_deferred",
+    "app::tests::keys::change_during_capture_is_deferred",
 ];
 
 /// Both runners use the same compiled names. Use nextest's own filterset:
