@@ -6,12 +6,6 @@
 ; installer itself changes nothing in the registry but its own uninstall entry: every Windows
 ; setting Facet changes goes through Core and its journal, and `facet.exe uninstall-cleanup`
 ; puts each back before the files go (spec 9.7).
-;
-; Upgrading the copy installed under the working name snip (same AppId; the rename plan,
-; section 3): Setup asks the old Core to quit, installs into the new folder, and removes the
-; old program files, the old folder and the old Start menu entry. Facet itself moves the data
-; folders (%APPDATA%\snip, %LOCALAPPDATA%\snip) and takes over the old journal when it starts,
-; only when they hold its own files: another program may use the same name.
 
 #ifndef AppVersion
   #error AppVersion is not defined: build with installer\build.ps1
@@ -30,8 +24,7 @@
 ; reaches Core through it (snip-win's notification.rs, ACTIVATOR_CLSID). Core registers the
 ; class's LocalServer32 itself, through its journal. Never change it.
 #define ToastActivatorCLSID "03240D39-C68C-440E-973A-E2E941704E6B"
-; Core's single instance for the default data folder (snip-win's instance.rs and legacy.rs,
-; CORE_INSTANCE). Kept from the working name, so it names an old snip Core too.
+; Must match CORE_INSTANCE in snip-win's legacy.rs and the mutex name in instance.rs.
 #define CoreMutex "Local\snip-instance-snip"
 #define UpdateMutex "Local\Facet-Update"
 
@@ -54,8 +47,7 @@ VersionInfoVersion={#AppVersion}
 ; Per user even if started as administrator. {autopf} is {userpf}.
 PrivilegesRequired=lowest
 ; Programs\Facet, or the folder of the copy installed before once InstallDir has proven that it
-; still holds Facet. Never on Inno's own word: the folder can belong to something else by now,
-; and an upgrade of snip moves from Programs\snip, which [InstallDelete] empties.
+; still holds Facet. The folder Inno remembers can belong to something else by now.
 DefaultDirName={code:InstallDir}
 UsePreviousAppDir=no
 DisableDirPage=yes
@@ -78,18 +70,6 @@ RestartApplications=no
 ; The swap finishes at the start of the installation. A Cancel after it would leave the new files
 ; with the old Apps entry.
 AllowCancelDuringInstall=no
-
-[InstallDelete]
-; The copy installed under the working name snip: its Start menu entry; then, when its folder
-; is not this install's (HasLegacyDir), exactly the files its setup put there and the folder
-; itself once that left it empty.
-Type: files; Name: "{autoprograms}\snip.lnk"; Check: IsLegacyShortcut
-Type: files; Name: "{code:LegacyDir}\snip.exe"; Check: HasLegacyDir
-Type: files; Name: "{code:LegacyDir}\snip-ui.exe"; Check: HasLegacyDir
-Type: files; Name: "{code:LegacyDir}\THIRD-PARTY.txt"; Check: HasLegacyDir
-Type: files; Name: "{code:LegacyDir}\unins000.exe"; Check: HasLegacyDir
-Type: files; Name: "{code:LegacyDir}\unins000.dat"; Check: HasLegacyDir
-Type: dirifempty; Name: "{code:LegacyDir}"; Check: HasLegacyDir
 
 [Files]
 ; Keep the smaller helpers next to core so solid compression can reuse shared code.
@@ -121,8 +101,6 @@ const
   { This install's uninstall entry (AppId plus "_is1"), under HKA: HKCU, as Setup never runs
     in administrative install mode. }
   UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{B442F59C-7CA6-4B9E-86FF-1ABAFE01D65C}_is1';
-  { The program folder's name under the working name. }
-  LegacyFolderName = 'snip';
   { Windows' GetTokenInformation: the right to ask, what is asked, and the answer for an
     account whose programs all run with the same rights. }
   TOKEN_QUERY = $0008;
@@ -565,46 +543,6 @@ begin
     Result := not IsAdmin() and (PreviousDir <> '') and NewerThanInstalled();
 end;
 
-{ True when the copy installed before lives in a folder named snip that is not this
-  install's: the working name's folder, which [InstallDelete] empties and removes. }
-function HasLegacyDir(): Boolean;
-begin
-  Result := (PreviousDir <> '') and SameText(ExtractFileName(PreviousDir), LegacyFolderName)
-    and not PathSame(PreviousDir, ExpandConstant('{app}')) and DirExists(PreviousDir);
-end;
-
-{ The name alone is not ours. Read the link without saving it, and only at the
-  user's normal privilege level. If it cannot be identified, leave it alone. }
-function IsLegacyShortcut(): Boolean;
-var
-  Shell, Link: Variant;
-begin
-  Result := False;
-  if HandElevated() or not HasLegacyDir() then
-    Exit;
-  if not FileExists(ExpandConstant('{autoprograms}\snip.lnk')) then
-    Exit;
-  try
-    Shell := CreateOleObject('WScript.Shell');
-    Link := Shell.CreateShortcut(ExpandConstant('{autoprograms}\snip.lnk'));
-    Result := PathSame(Link.TargetPath, AddBackslash(PreviousDir) + 'snip-ui.exe')
-      and SameText(Link.Arguments, 'home');
-  except
-    Log('Could not read snip.lnk. Keeping it.');
-  end;
-end;
-
-{ The code constant LegacyDir of [InstallDelete]: the old folder when HasLegacyDir is true,
-  otherwise a folder inside Setup's own temporary folder that does not exist, so that an entry
-  never names anything else. }
-function LegacyDir(Param: String): String;
-begin
-  if HasLegacyDir() then
-    Result := PreviousDir
-  else
-    Result := ExpandConstant('{tmp}\no-legacy-folder');
-end;
-
 { Asks a running Core to quit through Exe, when that file exists. }
 procedure AskCoreToQuit(const Exe: String);
 var
@@ -629,10 +567,8 @@ begin
   Result := not CheckForMutexes(Name);
 end;
 
-{ Asks a running Core to quit, through the copy installed before (an old snip.exe) and this
-  install's facet.exe, and waits up to 5 s for it to end, so its files can be replaced or
-  deleted. Either exe reaches the same Core: the single instance kept its name.
-  A hand-elevated Setup starts neither and may require a manual close. }
+{ Wait up to 5 s for Core to quit before replacing its files.
+  A hand-elevated Setup leaves this to Restart Manager. }
 procedure QuitCore();
 begin
   if HandElevated() then
@@ -640,8 +576,6 @@ begin
     Log('Started as administrator: a running Core is left to Restart Manager');
     Exit;
   end;
-  if PreviousDir <> '' then
-    AskCoreToQuit(AddBackslash(PreviousDir) + 'snip.exe');
   AskCoreToQuit(ExpandConstant('{app}\facet.exe'));
   if not WaitForExit('{#CoreMutex}') then
     Log('Core still runs after 5 s');
@@ -1048,8 +982,7 @@ end;
 function InstallDir(Param: String): String;
 begin
   Result := ExpandConstant('{autopf}\Facet');
-  if (PreviousDir = '') or PathSame(PreviousDir, Result)
-    or SameText(ExtractFileName(PreviousDir), LegacyFolderName) then Exit;
+  if (PreviousDir = '') or PathSame(PreviousDir, Result) then Exit;
   Followed := HoldsFacet(PreviousDir);
   if Followed then
     Result := PreviousDir
@@ -1212,8 +1145,7 @@ end;
 function OldDataDir(): String;
 begin
   Result := ExpandConstant('{localappdata}\snip');
-  if not FileHolds(Result + '\journal.toml', '# Windows settings snip has changed')
-    and not FileHolds(Result + '\journal.toml', '# Windows settings Facet has changed') then
+  if not FileHolds(Result + '\journal.toml', '# Windows settings Facet has changed') then
     Result := '';
 end;
 

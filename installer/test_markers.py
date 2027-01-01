@@ -494,6 +494,7 @@ class MarkerTests(unittest.TestCase):
         other = uninstall_log(b"{00000000-7CA6-4B9E-86FF-1ABAFE01D65C}")
         cases = {
             "nine files": installed,
+            "snip": installed,
             "six files": six,
             "with {app} braces": installed,
             "\u622a\u56fe \u5de5\u5177": installed,
@@ -558,7 +559,6 @@ class MarkerTests(unittest.TestCase):
             "space in log name": {**whole, "unins 01.dat": log},
             "hexadecimal log name": {**whole, "unins$01.dat": log},
             "log that ends in its header": {**whole, "unins000.dat": uninstall_log(end=447)},
-            "snip": installed,
             "usual target": installed,
         }
         folders = {name: self.place(name, files) for name, files in cases.items()}

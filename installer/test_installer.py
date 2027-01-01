@@ -10,7 +10,7 @@ SCRIPT = Path(__file__).with_name("snip.iss").read_text(encoding="utf-8")
 
 class InstallerTests(unittest.TestCase):
     def test_setup_fixes_the_selected_log_even_after_an_elevated_install(self):
-        setup = SCRIPT.split("\n[Setup]\n", 1)[1].split("\n[InstallDelete]", 1)[0].splitlines()
+        setup = SCRIPT.split("\n[Setup]\n", 1)[1].split("\n[Files]", 1)[0].splitlines()
         self.assertIn("PrivilegesRequired=lowest", setup)
         self.assertIn("UninstallDisplayName=Facet", setup)
         self.assertNotIn("UninstallLogMode=overwrite", setup)
@@ -197,7 +197,7 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("'.saved-'", SCRIPT)
 
     def test_cancel_cannot_split_the_swap_from_the_apps_entry(self):
-        self.assertIn("AllowCancelDuringInstall=no", SCRIPT.split("\n[InstallDelete]", 1)[0].splitlines())
+        self.assertIn("AllowCancelDuringInstall=no", SCRIPT.split("\n[Files]", 1)[0].splitlines())
 
     def test_saved_stages_are_cleaned_up_even_without_an_active_stage(self):
         # Otherwise a leftover backup folder stays behind after removal.
@@ -208,7 +208,7 @@ class InstallerTests(unittest.TestCase):
 
     def test_only_a_proven_custom_folder_is_used_and_it_is_proven_again_before_any_change(self):
         # test_markers.py runs the proof itself.
-        self.assertIn("DefaultDirName={code:InstallDir}", SCRIPT.split("\n[InstallDelete]", 1)[0].splitlines())
+        self.assertIn("DefaultDirName={code:InstallDir}", SCRIPT.split("\n[Files]", 1)[0].splitlines())
         choice = SCRIPT.split("function InstallDir(", 1)[1].split("\nend;", 1)[0]
         self.assertEqual(choice.count("Result := PreviousDir"), 1)
         self.assertRegex(choice, r"Followed := HoldsFacet\(PreviousDir\);\s+if Followed then\s+Result := PreviousDir\s")
@@ -326,18 +326,6 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("12: MsgBox(", failure)
         self.assertNotIn("three minutes", failure)
         self.assertRegex(failure, r"end;\s+Abort;")
-
-    def test_only_the_previous_installations_home_shortcut_is_removed(self):
-        shortcut = r'{autoprograms}\snip.lnk'
-        entries = [line for line in SCRIPT.splitlines() if line.startswith("Type:") and shortcut in line]
-        self.assertEqual(entries, [f'Type: files; Name: "{shortcut}"; Check: IsLegacyShortcut'])
-        check = SCRIPT.split("function IsLegacyShortcut(", 1)[1].split("\nend;", 1)[0]
-        self.assertIn("if HandElevated() or not HasLegacyDir() then", check)
-        self.assertIn(f"Link := Shell.CreateShortcut(ExpandConstant('{shortcut}'));", check)
-        self.assertIn(r"PathSame(Link.TargetPath, AddBackslash(PreviousDir) + 'snip-ui.exe')", check)
-        self.assertIn("SameText(Link.Arguments, 'home')", check)
-        self.assertIn("except", check)
-        self.assertNotIn("Result := True", check)
 
     def test_missing_core_cannot_authorize_deleting_the_journal(self):
         cleanup = SCRIPT.split("function RunCleanup(", 1)[1].split("\nend;", 1)[0]

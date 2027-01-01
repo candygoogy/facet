@@ -1,28 +1,13 @@
-//! What the copy installed under the working name "snip" left, and how Facet takes it over
-//! (the rename plan, section 3).
-//!
-//! Two steps, in this order, both before Facet changes anything:
-//! 1. [`migrate_folder`]: `%APPDATA%\snip` and `%LOCALAPPDATA%\snip` become `...\Facet`, by
-//!    one rename each. Before anything reads the data folder (`ran_before` looks for its
-//!    `logs`, the journal is opened from it): a Core that found no folder would take the
-//!    upgrade for a fresh install and record snip's values as Windows' originals.
-//!    Only a folder that holds the old copy's own files ([`is_ours`]): any other program may
-//!    keep its data in a folder of that name.
-//! 2. [`reconcile`]: the journal entries recorded under snip's key or value names (the
-//!    startup entry, the `ms-screenclip:` handler) are put back to their recorded originals
-//!    and dropped, and snip's emptied keys removed. Before Core writes any Windows setting:
-//!    the Facet names are then written fresh, and their first change records the value there
-//!    now, which is Windows' original. Entries whose key did not change (PrtScn, the
-//!    notification's activator) are not touched, so their original survives byte for byte.
+//! Earlier Facet versions could write to `%APPDATA%\snip` or `%LOCALAPPDATA%\snip`
+//! after a failed rename. Recover those folders before checking for an earlier run
+//! or opening the journal. Other programs may use the same names.
 
 use std::path::Path;
 use std::time::Duration;
 
-use crate::{Journal, Store, WinError};
-use crate::{footprint, notification, screenclip};
+use crate::{Journal, footprint, notification, screenclip};
 
-/// Core's single-instance name. Kept from snip on purpose: an old snip Core and Facet's
-/// share it, so the two never run at once, and the installer's `CoreMutex` sees either.
+/// Core's single-instance name must match the installer's `CoreMutex`.
 pub const CORE_INSTANCE: &str = "snip";
 
 /// How often a rename the system refuses (a file in the folder held open) is tried.
@@ -58,9 +43,7 @@ impl FolderMove {
     }
 }
 
-/// Whether the folder `dir` of the old name is the copy named snip's: it holds that copy's
-/// settings file or its journal ([`holds_journal`]). The installer's uninstaller looks for
-/// the same (`OldSettingsDir` and `OldDataDir` in `installer/snip.iss`).
+/// A fallback folder must contain Facet's settings or journal.
 pub fn is_ours(dir: &Path) -> bool {
     holds_settings(dir) || holds_journal(dir)
 }
@@ -105,18 +88,12 @@ pub fn holds_journal(dir: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(&file) else {
         return false;
     };
-    JOURNAL_HEADINGS.iter().any(|h| text.starts_with(h))
+    text.starts_with("# Windows settings Facet has changed")
         || Journal::open(&file)
             .is_ok_and(|j| targets().iter().any(|(id, ..)| j.recorded(id).is_some()))
 }
 
-/// How the journal file starts: as snip wrote it, and as Facet does.
-const JOURNAL_HEADINGS: [&str; 2] = [
-    "# Windows settings snip has changed",
-    "# Windows settings Facet has changed",
-];
-
-/// Moves the folder `old` (snip's) to `new` (Facet's), once. Idempotent: with `old` gone it
+/// Moves the folder `old` to `new` (Facet's), once. Idempotent: with `old` gone it
 /// only looks (one metadata call). An `old` that is another program's ([`is_ours`]) stays as
 /// it is. With both present, `new` is used and nothing moves, unless
 /// `new` is an empty folder (removed first, then the move goes ahead). Two programs moving
@@ -153,56 +130,13 @@ fn migrate_folder_tries(old: &Path, new: &Path, tries: u32, gap: Duration) -> Fo
 }
 
 /// The folder a running Core uses, without moving anything: `old` while it exists, is
-/// snip's ([`is_ours`]) and `new` does not exist, else `new`. For the windows helper while
+/// Facet's ([`is_ours`]) and `new` does not exist, else `new`. For the windows helper while
 /// Core holds the instance.
 pub fn current<'a>(old: &'a Path, new: &'a Path) -> &'a Path {
     if old.is_dir() && !new.exists() && is_ours(old) {
         old
     } else {
         new
-    }
-}
-
-/// snip's keys of the `ms-screenclip:` handler, deepest first: each goes once it is empty.
-pub const LEGACY_KEYS: [&str; 7] = [
-    r"HKCU\Software\Classes\snip.screenclip\shell\open\command",
-    r"HKCU\Software\Classes\snip.screenclip\shell\open",
-    r"HKCU\Software\Classes\snip.screenclip\shell",
-    r"HKCU\Software\Classes\snip.screenclip",
-    r"HKCU\Software\snip\Capabilities\URLAssociations",
-    r"HKCU\Software\snip\Capabilities",
-    r"HKCU\Software\snip",
-];
-
-/// The values snip wrote under names Facet no longer uses (key, value name), for the
-/// registry snapshot.
-const LEGACY_VALUES: [(&str, &str); 8] = [
-    (
-        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-        "snip",
-    ),
-    (r"HKCU\Software\Classes\snip.screenclip", ""),
-    (r"HKCU\Software\Classes\snip.screenclip", "URL Protocol"),
-    (
-        r"HKCU\Software\Classes\snip.screenclip\shell\open\command",
-        "",
-    ),
-    (r"HKCU\Software\snip\Capabilities", "ApplicationName"),
-    (r"HKCU\Software\snip\Capabilities", "ApplicationDescription"),
-    (
-        r"HKCU\Software\snip\Capabilities\URLAssociations",
-        "ms-screenclip",
-    ),
-    (r"HKCU\Software\RegisteredApplications", "snip"),
-];
-
-/// snip's values and keys, for the registry snapshot: a snapshot then shows them going.
-pub(crate) fn footprint(fp: &mut footprint::Footprint) {
-    for (key, value) in LEGACY_VALUES {
-        fp.value(key, value);
-    }
-    for key in LEGACY_KEYS {
-        fp.key(key);
     }
 }
 
@@ -217,49 +151,11 @@ fn targets() -> Vec<(&'static str, &'static str, &'static str)> {
     t
 }
 
-/// Takes over snip's journal entries (see the module text): every id recorded for a key or
-/// value other than the one today's code writes is restored (its recorded original put
-/// back) and dropped, then snip's emptied keys go. Returns the ids restored. Goes on after
-/// a failure and returns the first one; an id that did not restore stays recorded, and
-/// Core's later change of it is refused (logged), so the Facet value is not written over
-/// an unknown original.
-pub fn reconcile(journal: &mut Journal, store: &mut dyn Store) -> Result<Vec<String>, WinError> {
-    let mut restored = Vec::new();
-    let mut first_error = None;
-    for (id, key, value) in targets() {
-        let moved = journal
-            .recorded(id)
-            .is_some_and(|(k, v)| !k.eq_ignore_ascii_case(key) || !v.eq_ignore_ascii_case(value));
-        if !moved {
-            continue;
-        }
-        match journal.restore(store, id) {
-            Ok(()) => restored.push(id.to_owned()),
-            Err(e) => {
-                first_error.get_or_insert(e);
-            }
-        }
-    }
-    if !restored.is_empty() {
-        remove_legacy_keys(store);
-    }
-    first_error.map_or(Ok(restored), Err)
-}
-
-/// Removes snip's keys that are empty, as [`reconcile`] does; for the uninstaller's
-/// cleanup, which may run before Facet ever started.
-pub fn remove_legacy_keys(store: &mut dyn Store) {
-    for key in LEGACY_KEYS {
-        store.remove_empty_key(key);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use std::collections::BTreeMap;
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::PathBuf;
 
@@ -389,7 +285,7 @@ mod tests {
             ),
             (
                 "journal.toml",
-                "# Windows settings snip has changed, with their old values.\n[[cha".to_owned(),
+                "# Windows settings Facet has changed, with their old values.\n[[cha".to_owned(),
             ),
         ] {
             let t = TempDir::new("ours");
@@ -447,173 +343,5 @@ mod tests {
         drop(held);
         assert_eq!(quick(&t.old(), &t.new_dir()), FolderMove::Moved);
         assert_eq!(current(&t.old(), &t.new_dir()), t.new_dir());
-    }
-
-    // ---------- reconcile ----------
-
-    /// A store in memory that also records which keys were asked to go.
-    #[derive(Debug, Clone, Default, PartialEq)]
-    struct FakeStore {
-        values: BTreeMap<(String, String), String>,
-        removed: Vec<String>,
-    }
-
-    impl Store for FakeStore {
-        fn read(&self, key: &str, value: &str) -> Option<String> {
-            self.values
-                .get(&(key.to_owned(), value.to_owned()))
-                .cloned()
-        }
-        fn write(&mut self, key: &str, value: &str, data: Option<&str>) {
-            let k = (key.to_owned(), value.to_owned());
-            match data {
-                Some(d) => self.values.insert(k, d.to_owned()),
-                None => self.values.remove(&k),
-            };
-        }
-        fn remove_empty_key(&mut self, key: &str) {
-            self.removed.push(key.to_owned());
-        }
-    }
-
-    const RUN: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-    const KEYBOARD: &str = r"HKCU\Control Panel\Keyboard";
-    const SERVER: &str =
-        r"HKCU\Software\Classes\CLSID\{03240D39-C68C-440E-973A-E2E941704E6B}\LocalServer32";
-    const OLD_EXE: &str = r"C:\Users\u\AppData\Local\Programs\snip\snip.exe";
-    const NEW_EXE: &str = r"C:\Users\u\AppData\Local\Programs\Facet\facet.exe";
-
-    /// The user's journal as snip wrote it (its ten entries, in its order), with
-    /// PrtScn's original given as "1" to show that originals survive.
-    fn snip_journal() -> String {
-        let entries: [(&str, &str, &str, Option<&str>); 10] = [
-            ("startup", RUN, "snip", None),
-            (
-                "print-screen",
-                KEYBOARD,
-                "PrintScreenKeyForSnippingEnabled",
-                Some("1"),
-            ),
-            ("notification-activator", SERVER, "", None),
-            ("screenclip-class", LEGACY_KEYS[3], "", None),
-            (
-                "screenclip-url-protocol",
-                LEGACY_KEYS[3],
-                "URL Protocol",
-                None,
-            ),
-            ("screenclip-command", LEGACY_KEYS[0], "", None),
-            (
-                "screenclip-app-name",
-                LEGACY_KEYS[5],
-                "ApplicationName",
-                None,
-            ),
-            (
-                "screenclip-app-description",
-                LEGACY_KEYS[5],
-                "ApplicationDescription",
-                None,
-            ),
-            (
-                "screenclip-url-association",
-                LEGACY_KEYS[4],
-                "ms-screenclip",
-                None,
-            ),
-            (
-                "screenclip-registered-app",
-                r"HKCU\Software\RegisteredApplications",
-                "snip",
-                None,
-            ),
-        ];
-        let mut text = String::from("# Windows settings snip has changed.\n\n");
-        for (id, key, value, old) in entries {
-            text.push_str(&format!(
-                "[[change]]\nid = \"{id}\"\nkey = '{key}'\nvalue = '{value}'\n"
-            ));
-            if let Some(old) = old {
-                text.push_str(&format!("old = '{old}'\n"));
-            }
-            text.push('\n');
-        }
-        text
-    }
-
-    /// Windows before snip: PrtScn on, other programs' entries beside snip's.
-    fn before_snip() -> FakeStore {
-        let mut s = FakeStore::default();
-        s.write(KEYBOARD, "PrintScreenKeyForSnippingEnabled", Some("1"));
-        s.write(RUN, "Other", Some(r#""D:\Other\other.exe""#));
-        s.write(
-            r"HKCU\Software\RegisteredApplications",
-            "Other",
-            Some(r"Software\Other\Capabilities"),
-        );
-        s
-    }
-
-    /// What snip's installed copy left in Windows: every value of [`LEGACY_VALUES`] and the
-    /// two whose keys stay.
-    fn after_snip() -> FakeStore {
-        let mut s = before_snip();
-        s.write(KEYBOARD, "PrintScreenKeyForSnippingEnabled", Some("0"));
-        s.write(SERVER, "", Some(&format!("\"{OLD_EXE}\" -ToastActivated")));
-        for (key, value) in LEGACY_VALUES {
-            s.write(key, value, Some("snip's data"));
-        }
-        s
-    }
-
-    #[test]
-    fn after_reconcile_uninstalling_facet_puts_windows_back_as_before_snip() {
-        let t = TempDir::new("reconcile");
-        let file = t.0.join("journal.toml");
-        std::fs::write(&file, snip_journal()).unwrap();
-        let mut store = after_snip();
-        let mut journal = Journal::open(&file).unwrap();
-
-        let restored = reconcile(&mut journal, &mut store).unwrap();
-        assert_eq!(restored.len(), 8, "{restored:?}");
-        for (key, value) in LEGACY_VALUES {
-            assert_eq!(store.read(key, value), None, "{key}\\{value}");
-        }
-        for key in LEGACY_KEYS {
-            assert!(store.removed.iter().any(|k| k == key), "{key} not removed");
-        }
-        assert_eq!(
-            journal.pending(),
-            ["print-screen", "notification-activator"]
-        );
-
-        // Core starts with everything on, under Facet's names.
-        assert!(!matches!(
-            screenclip::enable(&mut journal, &mut store, NEW_EXE),
-            screenclip::AlwaysStatus::Failed(_)
-        ));
-        notification::enable(&mut journal, &mut store, NEW_EXE).unwrap();
-        let startup = footprint::STARTUP;
-        journal
-            .change(
-                &mut store,
-                startup.id,
-                startup.key,
-                startup.value,
-                Some(&format!("\"{NEW_EXE}\"")),
-            )
-            .unwrap();
-        // Reopened, as the next start or the uninstaller finds it.
-        drop(journal);
-        let mut journal = Journal::open(&file).unwrap();
-        assert!(reconcile(&mut journal, &mut store).unwrap().is_empty());
-
-        // The uninstaller's cleanup.
-        screenclip::disable(&mut journal, &mut store);
-        notification::disable(&mut journal, &mut store).unwrap();
-        journal.restore_all(&mut store).unwrap();
-        remove_legacy_keys(&mut store);
-        assert!(journal.pending().is_empty());
-        assert_eq!(store.values, before_snip().values);
     }
 }

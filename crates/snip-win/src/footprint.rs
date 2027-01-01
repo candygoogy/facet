@@ -6,7 +6,7 @@ use windows::Win32::System::Registry::{
 };
 
 use crate::journal::{hkcu_subkey, key_counts, reg_read};
-use crate::{legacy, notification, screenclip, windows_records};
+use crate::{notification, screenclip, windows_records};
 
 /// A Windows setting Core changes through the journal.
 #[derive(Debug, Clone, Copy)]
@@ -85,9 +85,6 @@ pub fn registry_footprint() -> Footprint {
     // The Windows notification's click handler. Its app ID lives on the Start
     // menu shortcut, which the installer owns, not in the registry.
     notification::footprint(&mut fp);
-    // What the copy named snip wrote under names Facet no longer uses: a snapshot shows it
-    // going after the first start.
-    legacy::footprint(&mut fp);
     // What Windows itself keeps about Facet (notification settings, startup on/off, tray
     // icon settings), which uninstalling removes too.
     windows_records::footprint(&mut fp);
@@ -180,16 +177,15 @@ mod tests {
         assert!(values.contains(&(STARTUP.key, STARTUP.value)));
         // The "always" switch's journal values (the class's default and the command's
         // default are distinct values), the notification's, the two settings, and ProgId
-        // and Hash of each of the two user-choice keys; then the 8 values snip wrote under
-        // names Facet no longer uses; last Task Manager's startup on/off under both names.
+        // and Hash of each user-choice key, Task Manager's startup preference and
+        // the Open with entries (eight shared and two per extension).
         assert_eq!(
             values.len(),
             screenclip::journal_ids().count()
                 + notification::journal_ids().count()
                 + 2
                 + 4
-                + 8
-                + 2
+                + 1
                 + 8
                 + 2 * crate::open_with::TYPES.len(),
             "{values:?}"
@@ -200,7 +196,6 @@ mod tests {
                 .any(|k| k.ends_with(r"\Notifications\Settings\Facet.Capture"))
         );
         assert!(fp.keys().contains(&r"HKCU\Software\Facet"));
-        assert!(fp.keys().contains(&r"HKCU\Software\snip"));
         assert!(fp.keys().iter().any(|k| k.ends_with(r"\LocalServer32")));
     }
 

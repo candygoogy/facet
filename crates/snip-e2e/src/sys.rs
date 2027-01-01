@@ -1185,9 +1185,8 @@ pub fn sample_process(pid: u32, minute: u32) -> Option<Sample> {
     })
 }
 
-/// The app's program file names: today's and the one before the rename to Facet. A copy
-/// of either holds the keys and the single instance, so a run waits for neither.
-pub const CORE_IMAGES: [&str; 2] = ["facet.exe", "snip.exe"];
+/// A running Core holds the hotkeys and single instance, so the harness must stop.
+pub const CORE_IMAGES: [&str; 1] = ["facet.exe"];
 
 /// A running copy of the app ([`CORE_IMAGES`]): its program file name and process id.
 pub fn find_core() -> Option<(&'static str, u32)> {

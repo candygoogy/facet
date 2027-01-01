@@ -373,8 +373,7 @@ const EXIT_SETTLE: Duration = Duration::from_secs(2);
 /// Waits for the copy asked to quit through the pipe or the command line.
 /// A timeout or refusal leaves that copy running and returns false.
 ///
-/// Only wait for a process with one of the names in `images` (`facet.exe`, and
-/// `snip.exe` for the copy installed under the working name).
+/// Only wait for a process with one of the names in `images`.
 pub fn end_instance(name: &str, images: &[&str], wait: Duration) -> bool {
     let class = Names::of(name).class;
     let end = Instant::now() + wait;

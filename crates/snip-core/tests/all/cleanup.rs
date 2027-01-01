@@ -32,75 +32,16 @@ const PRINT_SCREEN: (&str, &str) = (
 );
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const REGISTERED_APPS: &str = r"HKCU\Software\RegisteredApplications";
-/// The values Facet changes, the ones the copy named snip changed, and other programs'
-/// values beside them, which must stay.
-const WATCHED: [(&str, &str); 7] = [
+/// Facet's values and the neighbouring values that must survive uninstall.
+const WATCHED: [(&str, &str); 5] = [
     PRINT_SCREEN,
     (RUN_KEY, "Facet"),
-    (RUN_KEY, "snip"),
     (RUN_KEY, "Other"),
     (REGISTERED_APPS, "Facet"),
-    (REGISTERED_APPS, "snip"),
     (REGISTERED_APPS, "Other"),
 ];
-/// The topmost keys `screenclip` creates, relative to the hive, and the ones the copy named
-/// snip created.
-const SCREENCLIP_KEYS: [&str; 4] = [
-    r"Software\Classes\Facet.screenclip",
-    r"Software\Facet",
-    r"Software\Classes\snip.screenclip",
-    r"Software\snip",
-];
-const SNIP_CLASS: &str = r"HKCU\Software\Classes\snip.screenclip";
-const SNIP_COMMAND: &str = r"HKCU\Software\Classes\snip.screenclip\shell\open\command";
-const SNIP_CAPABILITIES: &str = r"HKCU\Software\snip\Capabilities";
-const SNIP_URLS: &str = r"HKCU\Software\snip\Capabilities\URLAssociations";
-const ACTIVATOR_SERVER: &str =
-    r"HKCU\Software\Classes\CLSID\{03240D39-C68C-440E-973A-E2E941704E6B}\LocalServer32";
-/// What the copy named snip wrote and recorded (its journal ids, keys and values), with the
-/// data it wrote. PrtScn and the activator keep their names under Facet.
-const SNIP_WROTE: [(&str, &str, &str, &str); 10] = [
-    ("startup", RUN_KEY, "snip", r#""D:\Programs\snip\snip.exe""#),
-    ("print-screen", PRINT_SCREEN.0, PRINT_SCREEN.1, "0"),
-    (
-        "notification-activator",
-        ACTIVATOR_SERVER,
-        "",
-        r#""D:\Programs\snip\snip.exe" -ToastActivated"#,
-    ),
-    ("screenclip-class", SNIP_CLASS, "", "URL:snip screen clip"),
-    ("screenclip-url-protocol", SNIP_CLASS, "URL Protocol", ""),
-    (
-        "screenclip-command",
-        SNIP_COMMAND,
-        "",
-        r#""D:\Programs\snip\snip.exe" --uri "%1""#,
-    ),
-    (
-        "screenclip-app-name",
-        SNIP_CAPABILITIES,
-        "ApplicationName",
-        "snip",
-    ),
-    (
-        "screenclip-app-description",
-        SNIP_CAPABILITIES,
-        "ApplicationDescription",
-        "Screenshots and screen recordings",
-    ),
-    (
-        "screenclip-url-association",
-        SNIP_URLS,
-        "ms-screenclip",
-        "snip.screenclip",
-    ),
-    (
-        "screenclip-registered-app",
-        REGISTERED_APPS,
-        "snip",
-        r"Software\snip\Capabilities",
-    ),
-];
+/// The topmost keys `screenclip` creates, relative to the hive.
+const SCREENCLIP_KEYS: [&str; 2] = [r"Software\Classes\Facet.screenclip", r"Software\Facet"];
 /// PrtScn takeover, start at sign-in, the "always" switch and the Windows notification on; no key the hook would take
 /// (the copy takes none anyway: it is headless).
 const SETTINGS: &str = "[general]\nfirst_run_done = true\nstart_at_sign_in = true\n\
@@ -295,25 +236,16 @@ fn uninstall_cleanup_ends_core_and_puts_every_value_back() {
         Some(r"Software\Other\Capabilities"),
     );
     let start = sb.watched();
-    // What Windows keeps about Facet and the copy named snip by itself, beside another
-    // program's tray icon and startup records, which stay.
-    for app_id in [notification::APP_ID, notification::LEGACY_APP_ID] {
-        let key = format!(r"{NOTIFICATION_SETTINGS}\{app_id}");
-        store.write(&key, "AllowUrgentNotifications", Some("1"));
-        store.write(&format!(r"{key}\sub"), "Enabled", Some("0"));
-    }
-    for name in ["Facet", "snip", "Other"] {
+    // Another program's startup and tray records must survive.
+    let key = format!(r"{NOTIFICATION_SETTINGS}\{}", notification::APP_ID);
+    store.write(&key, "AllowUrgentNotifications", Some("1"));
+    store.write(&format!(r"{key}\sub"), "Enabled", Some("0"));
+    for name in ["Facet", "Other"] {
         store.write(STARTUP_APPROVED, name, Some("enabled"));
     }
-    let snip_exe = Path::new(EXE)
-        .parent()
-        .and_then(Path::parent)
-        .unwrap()
-        .join(r"snip\snip.exe");
     let other_exe = Path::new(EXE).with_file_name("other.exe");
     let tray = [
         ("101", EXE.to_uppercase()),
-        ("102", snip_exe.display().to_string()),
         ("103", other_exe.display().to_string()),
     ];
     for (id, path) in &tray {
@@ -378,12 +310,13 @@ fn uninstall_cleanup_ends_core_and_puts_every_value_back() {
     );
     assert!(!key_exists(&activator), "{activator} is still there");
     let root = subkey(sb.store.root());
-    for app_id in [notification::APP_ID, notification::LEGACY_APP_ID] {
-        let key = format!(r"{root}\{}\{app_id}", subkey(NOTIFICATION_SETTINGS));
-        assert!(!key_exists(&key), "{key} is still there");
-    }
+    let key = format!(
+        r"{root}\{}\{}",
+        subkey(NOTIFICATION_SETTINGS),
+        notification::APP_ID
+    );
+    assert!(!key_exists(&key), "{key} is still there");
     assert_eq!(store.read(STARTUP_APPROVED, "Facet"), None);
-    assert_eq!(store.read(STARTUP_APPROVED, "snip"), None);
     assert_eq!(
         store.read(STARTUP_APPROVED, "Other").as_deref(),
         Some("enabled")
@@ -397,67 +330,6 @@ fn uninstall_cleanup_ends_core_and_puts_every_value_back() {
     assert!(status.success(), "second run: {status}: {said}");
     assert_eq!(sb.pending(), Vec::<String>::new());
     assert_eq!(sb.watched(), start);
-}
-
-/// The copy named snip left its values and its journal
-/// (each value absent before it, PrtScn on). Facet takes the journal over at its first start
-/// (snip's names gone, Facet's written) and its uninstall still puts Windows back as it was
-/// before snip, with no key of either name left.
-#[test]
-fn a_journal_snip_left_is_taken_over_and_uninstall_restores_windows_before_snip() {
-    let mut sb = Sandbox::new("legacy");
-    let mut store = sb.store.clone();
-    store.write(PRINT_SCREEN.0, PRINT_SCREEN.1, Some("1"));
-    store.write(RUN_KEY, "Other", Some(r#""D:\Other\other.exe""#));
-    store.write(
-        REGISTERED_APPS,
-        "Other",
-        Some(r"Software\Other\Capabilities"),
-    );
-    let start = sb.watched();
-    let mut journal = String::from("# Windows settings snip has changed.\n\n");
-    for (id, key, value, data) in SNIP_WROTE {
-        store.write(key, value, Some(data));
-        journal.push_str(&format!(
-            "[[change]]\nid = \"{id}\"\nkey = '{key}'\nvalue = '{value}'\n"
-        ));
-        if id == "print-screen" {
-            journal.push_str("old = '1'\n");
-        }
-        journal.push('\n');
-    }
-    std::fs::write(sb.dir.join("journal.toml"), journal).unwrap();
-    // snip had run here: its logs are there.
-    std::fs::create_dir_all(sb.dir.join("logs")).unwrap();
-    std::fs::write(sb.dir.join("settings.toml"), SETTINGS).unwrap();
-
-    sb.core = Some(sb.command(&[]).spawn().unwrap());
-    let taken_over = wait_until(Duration::from_secs(20), || {
-        store.read(RUN_KEY, "Facet").is_some()
-            && store.read(RUN_KEY, "snip").is_none()
-            && store.read(REGISTERED_APPS, "snip").is_none()
-            && screenclip::is_registered(&store)
-            && notification::is_registered(&store)
-    });
-    assert!(taken_over, "Core did not take over: {:?}", sb.watched());
-    for key in [r"Software\Classes\snip.screenclip", r"Software\snip"] {
-        let key = format!(r"{}\{key}", subkey(sb.store.root()));
-        assert!(!key_exists(&key), "{key} is still there");
-    }
-    assert_eq!(
-        store.read(PRINT_SCREEN.0, PRINT_SCREEN.1).as_deref(),
-        Some("0")
-    );
-
-    let (status, said) = sb.cleanup();
-    assert!(status.success(), "cleanup: {status}: {said}");
-    assert_eq!(sb.pending(), Vec::<String>::new());
-    assert_eq!(sb.watched(), start);
-    for key in SCREENCLIP_KEYS {
-        let key = format!(r"{}\{key}", subkey(sb.store.root()));
-        assert!(!key_exists(&key), "{key} is still there");
-    }
-    assert!(!notification::is_registered(&store));
 }
 
 /// `uninstall-cleanup` also ends the recording helper, `facet-video.exe`,

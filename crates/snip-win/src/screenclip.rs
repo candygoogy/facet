@@ -135,7 +135,7 @@ pub fn journal_ids() -> impl Iterator<Item = &'static str> {
     entries("").into_iter().map(|e| e.id)
 }
 
-/// Every (journal id, key, value) the switch writes, for [`crate::legacy::reconcile`].
+/// Every (journal id, key, value) the switch writes.
 pub(crate) fn targets() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
     entries("").into_iter().map(|e| (e.id, e.key, e.value))
 }
@@ -195,26 +195,9 @@ pub fn enable(journal: &mut Journal, store: &mut dyn Store, exe: &str) -> Always
 /// to choose Snipping Tool again.
 pub fn disable(journal: &mut Journal, store: &mut dyn Store) -> AlwaysStatus {
     let targets = entries("");
-    let first_error = if targets.iter().all(|e| {
-        journal
-            .recorded(e.id)
-            .is_none_or(|target| target == (e.key, e.value))
-    }) {
-        // The same seven Facet-owned values whose originals were saved together.
-        journal
-            .restore_together(store, targets.iter().rev().map(|e| e.id))
-            .err()
-    } else {
-        // An older installation can have recorded these ids for different keys.
-        // Keep restoring those exactly as recorded, one checkpoint per value.
-        let mut error = None;
-        for e in targets.iter().rev() {
-            if let Err(err) = journal.restore(store, e.id) {
-                error.get_or_insert(err);
-            }
-        }
-        error
-    };
+    let first_error = journal
+        .restore_together(store, targets.iter().rev().map(|e| e.id))
+        .err();
     remove_empty_keys(store);
     match first_error {
         Some(err) => AlwaysStatus::Failed(err.to_string()),

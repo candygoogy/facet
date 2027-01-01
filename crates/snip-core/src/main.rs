@@ -17,9 +17,8 @@
 //! The settings file is `%APPDATA%\Facet\settings.toml`, the journal and the logs are in
 //! `%LOCALAPPDATA%\Facet`. With `SNIP_DATA_DIR` set, all three live in that folder, and the
 //! single instance and the pipe are per folder, so a test copy runs beside the user's own.
-//! A start that finds the folders of the copy installed under the working name (`...\snip`)
-//! moves them first and takes that copy's journal over: see "The start-up order" in
-//! [`main`] and [`snip_win::legacy`].
+//! Earlier versions could keep settings and data in `...\snip` after a failed move.
+//! Recover those folders before checking for an earlier run (see [`snip_win::legacy`]).
 //! On a fresh install (no settings file, no `logs` folder) Core takes no key and changes no
 //! Windows setting until "Done" on the first-run page, `facet-ui.exe first-run`, which it
 //! starts.
@@ -87,9 +86,7 @@ const HELPER_WAIT: Duration = Duration::from_secs(2);
 /// `facet-video.exe` from the same folder. Read only with the `test-hooks` feature.
 #[cfg(feature = "test-hooks")]
 const END_HELPERS_VAR: &str = "SNIP_TEST_END_HELPERS";
-/// Core's program files: only a process of one of these names is awaited. `snip.exe` is the
-/// copy installed under the working name, which an upgrade may find still running.
-const CORE_IMAGES: [&str; 2] = ["facet.exe", "snip.exe"];
+const CORE_IMAGES: [&str; 1] = ["facet.exe"];
 /// Set once Core's loop has ended (`snip quit`, the session ending): a crash while it shuts
 /// down is logged, and Core is not started again against the user's wish.
 static QUITTING: AtomicBool = AtomicBool::new(false);
@@ -242,12 +239,8 @@ fn main() -> ExitCode {
     // only on its change messages.
     snip_render::contrast::refresh();
     // ---------- The start-up order ----------
-    // 1. The folders. Holding the instance, so no other Core runs (an old snip.exe Core
-    //    shares it): the folders of the copy named snip become Facet's, BEFORE anything
-    //    reads the data folder. `ran_before` below looks for its `logs`, and
-    //    `App::start_with` opens the journal in it; a Core that found no folder would take
-    //    the upgrade for a fresh install. Two metadata calls when there is nothing to move.
-    //    The log is not open yet: the outcomes are logged once it is.
+    // 1. Recover Facet's folders while holding the instance. Without the old logs and
+    //    journal an upgrade could look like a fresh install. Log the outcome afterwards.
     let moves = folders.settle();
     let (settings_path, data_dir) = (folders.settings_file, folders.data_dir);
     // 2. Before the log makes its folder: an earlier run's logs tell an existing install
@@ -257,8 +250,6 @@ fn main() -> ExitCode {
     let _log = snip_win::run_log::init(&logs_dir, snip_win::run_log::Role::Core);
     logging::log_panics(&logs_dir);
     log_moves(&moves);
-    // 3. `App::start_with` opens the journal and takes snip's entries over
-    //    (`snip_win::legacy::reconcile`) BEFORE `apply_system` writes any Windows setting.
     restart_after_crash(&data_dir, &logs_dir, restarted);
     if restarted {
         info!("Core restarted after a crash");
@@ -481,12 +472,10 @@ fn pipe_poll(elapsed: Duration) -> Duration {
 
 /// `uninstall-cleanup`: ask Core and Settings to quit. Once both exit, close the recording
 /// helper beside this program ([`end_video_helper`]), then put back
-/// every Windows setting the journals in `journal_dirs` record and remove the keys Facet
-/// and the copy named snip created ([`cleanup::undo_system_changes`]), and what Windows
-/// keeps about them by itself ([`cleanup::remove_windows_records`]).
-/// `journal_dirs` is Facet's data folder, then snip's while it is still there (a Facet that
-/// never started, or one whose folder could not be moved): restored in that order, so where
-/// both journals name a setting, snip's original is what stays.
+/// every Windows setting the journals record ([`cleanup::undo_system_changes`]) and remove
+/// Windows' own records for Facet ([`cleanup::remove_windows_records`]).
+/// Restore the primary journal first. If the fallback folder still holds a Facet journal,
+/// its originals take precedence for settings recorded in both.
 ///
 /// A Core that started meanwhile (a restart after a crash, a home window asking for Core)
 /// takes the instance first thing, before it changes a setting; if the instance is held
@@ -624,7 +613,7 @@ fn prepare_removal(
         // Older helpers accept the message but ignore the word.
         if !end_instance(
             ui,
-            &["facet-ui.exe", "snip-ui.exe"],
+            &["facet-ui.exe"],
             ui_wait.saturating_sub(start.elapsed()),
         ) {
             print_to_console("facet: Facet settings are still open\n");
@@ -797,9 +786,8 @@ struct Folders {
     data_dir: PathBuf,
     /// The single-instance name.
     instance: String,
-    /// The settings folder and the data folder of the copy named snip, each with Facet's
-    /// folder it moves to (old, new). Empty with `SNIP_DATA_DIR` set: a test folder is
-    /// never moved.
+    /// Fallback and primary paths for settings and data. A test folder set through
+    /// `SNIP_DATA_DIR` is never moved.
     legacy: Vec<(PathBuf, PathBuf)>,
 }
 
@@ -833,9 +821,8 @@ impl Folders {
         })
     }
 
-    /// Moves the copy named snip's folders to Facet's ([`legacy::migrate_folder`]); where
-    /// one cannot move this run, the old folder is used. Only while holding the instance.
-    /// Returns each old folder with what happened to it.
+    /// Recover Facet's folders while holding the instance, using the fallback for
+    /// this run if the move fails.
     fn settle(&mut self) -> Vec<(PathBuf, FolderMove)> {
         let mut moves = Vec::new();
         for (old, new) in &self.legacy {
@@ -852,8 +839,7 @@ impl Folders {
         moves
     }
 
-    /// The folders whose journal `uninstall-cleanup` puts back: Facet's data folder, then
-    /// the copy named snip's (never another program's of that name).
+    /// Restore the primary journal first and only include a fallback journal of Facet's.
     fn journal_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = vec![self.data_dir.clone()];
         dirs.extend(

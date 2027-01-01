@@ -1,7 +1,7 @@
 //! The Windows notification after a capture.
 //!
 //! Windows shows a notification for a program that is not packaged only when a Start menu
-//! shortcut carries the program's app ID ([`APP_ID`], set on `snip.lnk` by the installer).
+//! shortcut carries the program's app ID ([`APP_ID`], set on `Facet.lnk` by the installer).
 //! A click reaches the program through a COM class whose CLSID the shortcut also carries
 //! ([`ACTIVATOR_CLSID`], `System.AppUserModel.ToastActivatorCLSID`): while Core runs it has
 //! the class registered ([`Toasts::register_activator`]) and Windows calls it; when Core is
@@ -38,9 +38,6 @@ use crate::{Journal, Store, WinError};
 /// Facet's app ID: the installer's `AppUserModelID` on the Start menu shortcut
 /// (`installer/snip.iss`, `#define AppUserModelID`). The two must match.
 pub const APP_ID: &str = "Facet.Capture";
-/// The app ID the copy named snip showed its notifications under: they are cleared once,
-/// after the journal is taken over ([`clear_legacy_history`]).
-pub const LEGACY_APP_ID: &str = "snip.Capture";
 
 /// The CLSID of snip's notification activator, as the installer writes it on the shortcut
 /// (`installer/snip.iss`, `#define ToastActivatorCLSID`, without braces). Never change it:
@@ -74,8 +71,7 @@ pub fn journal_ids() -> impl Iterator<Item = &'static str> {
     [SERVER_ID].into_iter()
 }
 
-/// Every (journal id, key, value) the notification writes, for
-/// [`crate::legacy::reconcile`].
+/// Every (journal id, key, value) the notification writes.
 pub(crate) fn targets() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
     [(SERVER_ID, SERVER, "")].into_iter()
 }
@@ -280,25 +276,6 @@ pub struct Shown(ToastNotification);
 /// user cancellation is a dismissal. A banner timeout leaves the entry in
 /// the notification centre.
 pub type ToastEnded = Arc<dyn Fn(bool) + Send + Sync>;
-
-/// Removes the notifications the copy named snip left in the notification centre
-/// ([`LEGACY_APP_ID`]): their shortcut is gone and their pictures moved. On a thread of its
-/// own, joined to COM's multithreaded apartment, so the caller never waits for it.
-pub fn clear_legacy_history() {
-    let _ = std::thread::Builder::new()
-        .name("snip-legacy-toasts".into())
-        .spawn(|| {
-            // SAFETY: plain call; balanced by CoUninitialize below when it succeeded.
-            let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-            let _ = ToastNotificationManager::History()
-                .and_then(|h| h.ClearWithId(&HSTRING::from(LEGACY_APP_ID)));
-            if com {
-                // SAFETY: matches the successful CoInitializeEx above, on this thread; every
-                // COM object made here is released already.
-                unsafe { CoUninitialize() };
-            }
-        });
-}
 
 impl Toasts {
     /// Joins the calling thread to COM's multithreaded apartment and makes the notifier.

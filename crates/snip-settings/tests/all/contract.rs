@@ -169,10 +169,9 @@ extractor_remove_line_breaks = false
 }
 
 #[test]
-fn older_v010_partial_settings_uses_backward_compatible_defaults() {
-    // Minimal older file: omits [general], [recording], [text], and newer [screenshots] keys;
-    // uses the legacy boolean `selection_magnifier`.
-    let v010_toml = r#"
+fn partial_settings_with_a_boolean_magnifier_use_defaults_for_missing_keys() {
+    // Facet accepted booleans from the first release. Editing other keys can leave one intact.
+    let partial = r#"
 [shortcuts]
 take_print_screen = false
 
@@ -182,22 +181,20 @@ auto_save = false
 selection_magnifier = true
 "#;
 
-    let parsed = parse(v010_toml).unwrap();
+    let parsed = parse(partial).unwrap();
     let mut expected = Settings::default();
     expected.shortcuts.take_print_screen = false;
     expected.screenshots.mode = ModeName::Freeform;
     expected.screenshots.auto_save = false;
-    // Legacy `true` maps to MagnifierMode::Auto.
     expected.screenshots.selection_magnifier = MagnifierMode::Auto;
 
     assert_eq!(parsed, expected);
     // Omitted `first_run_done` in an existing file is treated as an existing install.
-    assert_eq!(first_run(Some(v010_toml), false), FirstRun::ExistingInstall);
+    assert_eq!(first_run(Some(partial), false), FirstRun::ExistingInstall);
 
-    // Legacy `false` maps to MagnifierMode::Ctrl (the new default).
-    let legacy_false = "[screenshots]\nselection_magnifier = false\n";
+    let with_false = "[screenshots]\nselection_magnifier = false\n";
     assert_eq!(
-        parse(legacy_false).unwrap().screenshots.selection_magnifier,
+        parse(with_false).unwrap().screenshots.selection_magnifier,
         MagnifierMode::Ctrl
     );
 }

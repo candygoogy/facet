@@ -8,13 +8,11 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use snip_win::{Journal, PRINT_SCREEN, STARTUP, Store, legacy, notification, screenclip};
+use snip_win::{Journal, PRINT_SCREEN, STARTUP, Store, notification, screenclip};
 
-/// In-memory `Store` recording values and emptied-key cleanup calls.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct MemoryStore {
     values: BTreeMap<(String, String), String>,
-    removed_empty_keys: Vec<String>,
 }
 
 impl Store for MemoryStore {
@@ -34,10 +32,6 @@ impl Store for MemoryStore {
                 self.values.remove(&k);
             }
         }
-    }
-
-    fn remove_empty_key(&mut self, key: &str) {
-        self.removed_empty_keys.push(key.to_owned());
     }
 }
 
@@ -130,62 +124,6 @@ value = "ms-screenclip"
 id = "screenclip-registered-app"
 key = 'HKCU\Software\RegisteredApplications'
 value = "Facet"
-"#;
-
-/// Pinned legacy `snip` `journal.toml` from before the rename to Facet.
-const LEGACY_SNIP_JOURNAL: &str = r#"# Windows settings snip has changed, with their old values.
-# snip puts each back when its feature is switched off. Do not edit.
-
-[[change]]
-id = "startup"
-key = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run'
-value = "snip"
-
-[[change]]
-id = "print-screen"
-key = 'HKCU\Control Panel\Keyboard'
-value = "PrintScreenKeyForSnippingEnabled"
-old = "1"
-
-[[change]]
-id = "notification-activator"
-key = 'HKCU\Software\Classes\CLSID\{03240D39-C68C-440E-973A-E2E941704E6B}\LocalServer32'
-value = ""
-
-[[change]]
-id = "screenclip-class"
-key = 'HKCU\Software\Classes\snip.screenclip'
-value = ""
-
-[[change]]
-id = "screenclip-url-protocol"
-key = 'HKCU\Software\Classes\snip.screenclip'
-value = "URL Protocol"
-
-[[change]]
-id = "screenclip-command"
-key = 'HKCU\Software\Classes\snip.screenclip\shell\open\command'
-value = ""
-
-[[change]]
-id = "screenclip-app-name"
-key = 'HKCU\Software\snip\Capabilities'
-value = "ApplicationName"
-
-[[change]]
-id = "screenclip-app-description"
-key = 'HKCU\Software\snip\Capabilities'
-value = "ApplicationDescription"
-
-[[change]]
-id = "screenclip-url-association"
-key = 'HKCU\Software\snip\Capabilities\URLAssociations'
-value = "ms-screenclip"
-
-[[change]]
-id = "screenclip-registered-app"
-key = 'HKCU\Software\RegisteredApplications'
-value = "snip"
 "#;
 
 #[test]
@@ -312,89 +250,6 @@ fn v013_journal_fixture_loads_looks_up_and_restores_cleanly() {
     expected_store.write(RUN_KEY, "OtherApp", Some(r#""D:\Other\app.exe""#));
     expected_store.write(KEYBOARD_KEY, "PrintScreenKeyForSnippingEnabled", Some("1"));
     assert_eq!(store.values, expected_store.values);
-}
-
-#[test]
-fn legacy_snip_journal_fixture_reconciles_and_preserves_shared_originals() {
-    let tmp = TempJournal::new("legacy-snip");
-    tmp.write(LEGACY_SNIP_JOURNAL);
-
-    let mut journal = Journal::open(&tmp.file).unwrap();
-    assert_eq!(journal.recorded("startup"), Some((RUN_KEY, "snip")));
-    assert_eq!(
-        journal.recorded("screenclip-registered-app"),
-        Some((REGISTERED_APPS_KEY, "snip"))
-    );
-
-    let mut store = MemoryStore::default();
-    store.write(KEYBOARD_KEY, "PrintScreenKeyForSnippingEnabled", Some("0"));
-    store.write(
-        ACTIVATOR_KEY,
-        "",
-        Some(r#""D:\Apps\snip\snip.exe" -ToastActivated"#),
-    );
-    store.write(RUN_KEY, "snip", Some(r#""D:\Apps\snip\snip.exe""#));
-    store.write(
-        r"HKCU\Software\Classes\snip.screenclip",
-        "",
-        Some("URL:snip"),
-    );
-    store.write(
-        r"HKCU\Software\Classes\snip.screenclip",
-        "URL Protocol",
-        Some(""),
-    );
-    store.write(
-        r"HKCU\Software\Classes\snip.screenclip\shell\open\command",
-        "",
-        Some(r#""D:\Apps\snip\snip.exe" --uri "%1""#),
-    );
-    store.write(
-        r"HKCU\Software\snip\Capabilities",
-        "ApplicationName",
-        Some("snip"),
-    );
-    store.write(
-        r"HKCU\Software\snip\Capabilities",
-        "ApplicationDescription",
-        Some("Screenshots"),
-    );
-    store.write(
-        r"HKCU\Software\snip\Capabilities\URLAssociations",
-        "ms-screenclip",
-        Some("snip.screenclip"),
-    );
-    store.write(
-        REGISTERED_APPS_KEY,
-        "snip",
-        Some(r"Software\snip\Capabilities"),
-    );
-
-    let restored = legacy::reconcile(&mut journal, &mut store).unwrap();
-    assert_eq!(restored.len(), 8, "{restored:?}");
-    assert_eq!(store.read(RUN_KEY, "snip"), None);
-    assert_eq!(store.read(REGISTERED_APPS_KEY, "snip"), None);
-    for key in legacy::LEGACY_KEYS {
-        assert!(
-            store.removed_empty_keys.iter().any(|k| k == key),
-            "expected empty-key cleanup for {key}"
-        );
-    }
-
-    // Shared entries whose key/value stayed the same survive with their originals intact.
-    assert_eq!(
-        journal.pending(),
-        ["print-screen", "notification-activator"]
-    );
-    journal.restore_all(&mut store).unwrap();
-    assert!(journal.pending().is_empty());
-    assert_eq!(
-        store
-            .read(KEYBOARD_KEY, "PrintScreenKeyForSnippingEnabled")
-            .as_deref(),
-        Some("1")
-    );
-    assert_eq!(store.read(ACTIVATOR_KEY, ""), None);
 }
 
 #[test]

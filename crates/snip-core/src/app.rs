@@ -53,13 +53,13 @@ use snip_settings::{
     Screenshots, Settings, Shortcut, ToolName,
 };
 use snip_win::hang::{Watch, Work};
+use snip_win::notification;
 use snip_win::screenclip::{self, AlwaysStatus, ClipKind, ClipRequest};
 use snip_win::{
     FullScreenCheck, HookEvent, HotKeys, Journal, KeyRouting, KeyboardHook, OverlayKey,
     PRINT_SCREEN, RegistryStore, STARTUP, SaveFailure, Store, SystemSetting, TestRegistryStore,
     Tray, TrayCommand, Trigger, Watchdog, WinError,
 };
-use snip_win::{legacy, notification};
 use tracing::{debug, error, info, info_span, warn};
 use windows::Win32::Foundation::{
     HANDLE, HWND, LPARAM, LRESULT, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
@@ -144,9 +144,8 @@ pub const NO_SYSTEM_CHANGES_VAR: &str = "SNIP_NO_SYSTEM_CHANGES";
 /// keeps them, and Core runs headless ([`Options::headless`]: no key, no window, no tray,
 /// no windows helper). For tests that start real `facet.exe` processes. Honoured only by
 /// debug builds, and only with [`DATA_DIR_VAR`] naming a folder of its own (not the user's
-/// `%LOCALAPPDATA%\Facet` or `%APPDATA%\Facet`, nor the `...\snip` ones of the copy named
-/// snip), so the test store never meets the
-/// user's journal.
+/// `%LOCALAPPDATA%\Facet`, `%APPDATA%\Facet` or either `...\snip` fallback), so the test
+/// store never meets the user's journal.
 pub const TEST_REGISTRY_VAR: &str = "SNIP_TEST_REGISTRY";
 
 /// The test store [`TEST_REGISTRY_VAR`] names, if it is set and not empty and
@@ -174,8 +173,7 @@ pub fn test_registry() -> Option<TestRegistryStore> {
     None
 }
 
-/// The user's own folders under `base` (`%APPDATA%` or `%LOCALAPPDATA%`): Facet's, and the
-/// one of the copy named snip, which Facet moves on start.
+/// Include the fallback folders where earlier Facet versions could leave a journal.
 fn usual_folders(base: &Path) -> [PathBuf; 2] {
     [
         snip_settings::data_dir(base),
@@ -356,26 +354,6 @@ fn copy_capture(
     match image {
         CaptureImage::Bitmap(bitmap) => snip_output::copy_image_timed(bitmap, ticket, done),
         CaptureImage::Dib(block, later) => snip_output::copy_dib_timed(block, later, ticket, done),
-    }
-}
-
-/// Takes over the journal entries the copy named snip recorded ([`legacy::reconcile`]),
-/// and once that has happened, clears snip's notifications from the notification centre
-/// (only with the real desktop: a test copy's store is not where Windows looks). Nothing to
-/// do (the usual start) costs one look through the journal in memory.
-fn take_over_snips_journal(journal: &mut Journal, store: &mut dyn Store, desktop: bool) {
-    match legacy::reconcile(journal, store) {
-        Ok(ids) if ids.is_empty() => {}
-        Ok(ids) => {
-            info!(
-                ?ids,
-                "journal: snip's entries put back, Facet's names follow"
-            );
-            if desktop {
-                notification::clear_legacy_history();
-            }
-        }
-        Err(e) => error!("journal: snip's entries not all put back: {e}"),
     }
 }
 
@@ -1081,15 +1059,6 @@ impl System {
         match done {
             Ok(()) => info!(on, "notification activator"),
             Err(why) => error!(on, "notification activator: {why}"),
-        }
-    }
-
-    /// The journal entries the copy named snip left are taken over ([`take_over_snips_journal`]).
-    fn take_over_snips(&mut self) {
-        if self.apply
-            && let Some(journal) = self.journal.as_mut()
-        {
-            take_over_snips_journal(journal, self.store.as_mut(), self.notify_shell);
         }
     }
 
@@ -3507,20 +3476,13 @@ impl App {
         if !system_changes {
             info!("system changes off: no Windows setting is changed");
         }
-        // Step 3 of the start-up order (main.rs): the entries the copy named snip recorded
-        // under its names are put back to their originals and dropped, BEFORE
-        // `apply_system` below writes anything; it then writes Facet's names, recording the
-        // values there now, which are Windows' originals.
-        let mut system = System {
+        let system = System {
             journal,
             store,
             apply: system_changes,
             notify_shell: windows,
             exited: false,
         };
-        if !settings_unreadable {
-            system.take_over_snips();
-        }
         let system = Rc::new(RefCell::new(system));
 
         // One renderer, one graphics device, for the overlay and every editor window (a second device cost ~25 MB and ~30 ms of the start).
@@ -10528,7 +10490,6 @@ impl App {
         let first_good = std::mem::take(&mut self.settings_unreadable);
         if first_good {
             info!("settings: the file can be read now");
-            self.system.borrow_mut().take_over_snips();
         } else if new == self.settings {
             return;
         }
