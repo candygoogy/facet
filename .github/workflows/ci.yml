@@ -401,6 +401,7 @@ jobs:
           $SkipTokenDrop = $false
           $DataDir = $data
           function Get-CoreProcesses { Get-Process -Name facet -ErrorAction SilentlyContinue }
+          Wait-StartupCheck $StartupCheckPath
           Save-Snapshot 'before'
           New-Item -ItemType Directory -Path (Split-Path $settings), (Split-Path $foreign) | Out-Null
           Set-Content -LiteralPath $settings -Value "[general]`nfirst_run_done = true"

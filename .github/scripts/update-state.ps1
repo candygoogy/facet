@@ -101,6 +101,33 @@ magnetic_edges = false
 fps = 30
 '@
 
+$StartupCheckPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunNotification'
+
+# Five minutes after sign-in Windows (sihost.exe) checks the startup programs, once. It makes an
+# empty Run key if there is none and lists what it found under RunNotification. Runners reach the
+# tests just before that. Waiting for it before the first snapshot and removing its empty key
+# leaves only Facet to make one.
+function Wait-StartupCheck([string]$DonePath, [int]$Seconds = 360) {
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    while (!(Test-Path -LiteralPath $DonePath)) {
+        if ((Get-Date) -ge $deadline) { throw "Windows did not check the startup programs within $Seconds s" }
+        Start-Sleep -Milliseconds 250
+    }
+    # The whole check takes a few milliseconds.
+    Start-Sleep -Seconds 1
+    if (!(Test-Path -LiteralPath $RunKeyPath)) { return }
+    if ($SkipTokenDrop) {
+        $entries = (Get-Content -LiteralPath $RunKeyPath -Raw | ConvertFrom-Json -AsHashtable).Count
+    } else {
+        if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+            throw 'Removing the empty Run key requires a disposable GitHub runner'
+        }
+        $key = Get-Item -LiteralPath $RunKeyPath
+        $entries = $key.ValueCount + $key.SubKeyCount
+    }
+    if (!$entries) { Remove-Item -LiteralPath $RunKeyPath }
+}
+
 function Get-RunCommand {
     if ($SkipTokenDrop) {
         if (!(Test-Path -LiteralPath $RunKeyPath)) { return }

@@ -30,6 +30,22 @@ Assert-Rejected { Wait-Applied -Seconds 1 -ExcludePid 1 } 'Core did not start'
 @{Facet = $command} | ConvertTo-Json | Set-Content $RunKeyPath
 if ((Wait-Applied -Seconds 1 -ExcludePid 1).Id -ne 2) { throw 'Fresh sign-in value rejected' }
 
+# Windows makes its empty Run key late. Only that one goes: a key with a value stays.
+$checked = Join-Path $WorkDir 'checked'
+Remove-Item -LiteralPath $RunKeyPath
+Assert-Rejected { Wait-StartupCheck $checked 1 } 'did not check the startup programs'
+$late = Start-ThreadJob {
+    Start-Sleep 1
+    '{}' | Set-Content $using:RunKeyPath
+    New-Item $using:checked | Out-Null
+}
+Wait-StartupCheck $checked 30
+if (Test-Path $RunKeyPath) { throw "Windows' empty Run key is still there" }
+Remove-Job $late -Force
+'{"Other":"x"}' | Set-Content $RunKeyPath
+Wait-StartupCheck $checked 1
+if (!(Test-Path $RunKeyPath)) { throw 'Removed a Run key that holds a value' }
+
 $exe = 'V:\Facet\facet.exe'
 $on = @'
 HKCU\Control Panel\Keyboard\PrintScreenKeyForSnippingEnabled = dword:0
@@ -68,7 +84,14 @@ Assert-Rejected { Test-Restored missing } 'regdiff before -> missing failed'
 $script:state = $off
 Save-Snapshot 'case-before'
 Assert-Rejected { Assert-Removed 'case-after' } 'before the first install'
+# An empty Run key is as much left behind as a value.
+$runKey = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run'
+$script:state = $before + "$runKey = <absent>"
+Save-Snapshot before
+$script:state = $before + "$runKey = <exists>"
+Assert-Rejected { Assert-Removed 'case-after' } 'before the first install'
 $script:state = $before
+Save-Snapshot before
 '{}' | Set-Content $UninstallKeyPath
 Assert-Rejected { Assert-Removed 'case-after' } 'Apps entry still present'
 Remove-Item -LiteralPath $UninstallKeyPath

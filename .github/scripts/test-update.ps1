@@ -1317,6 +1317,7 @@ foreach ($name in $script:HashedPayloadFiles) {
 if ((Test-Path -LiteralPath $UninstallKeyPath) -or $null -ne (Get-RunCommand)) {
     throw 'Expected no prior Facet installation'
 }
+if (!$SkipTokenDrop) { Wait-StartupCheck $StartupCheckPath }
 Save-Snapshot before
 $oldInstallers = Get-OldInstallers -CacheDir (Join-Path $WorkDir 'downloads')
 $facetExe = Join-Path $AppDir 'facet.exe'
