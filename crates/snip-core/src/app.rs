@@ -2191,6 +2191,11 @@ pub(crate) fn run_token() -> u64 {
     })
 }
 
+fn menu_capture(command: TrayCommand, can_record: bool) -> bool {
+    matches!(command, TrayCommand::New | TrayCommand::TextExtractor)
+        || (command == TrayCommand::Record && can_record)
+}
+
 /// How a capture starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Start {
@@ -6080,7 +6085,9 @@ impl App {
             },
             Event::Tray(command) => self.on_tray(command),
             Event::TrayMenu(command) => {
-                if matches!(command, TrayCommand::New | TrayCommand::TextExtractor) {
+                let can_record =
+                    self.settings.recording_offered() && !self.recording() && !self.busy();
+                if menu_capture(command, can_record) {
                     self.clear_for_menu_capture();
                 }
                 self.on_tray(command);
@@ -12154,6 +12161,15 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::{
         PBT_APMSUSPEND, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
     };
+
+    #[test]
+    fn tray_menu_clears_before_a_new_recording_only_when_it_can_start() {
+        assert!(menu_capture(TrayCommand::Record, true));
+        assert!(!menu_capture(TrayCommand::Record, false));
+        assert!(menu_capture(TrayCommand::New, false));
+        assert!(menu_capture(TrayCommand::TextExtractor, false));
+        assert!(!menu_capture(TrayCommand::Home, true));
+    }
 
     #[test]
     fn startup_warns_only_about_the_latest_settings_it_could_use() {
