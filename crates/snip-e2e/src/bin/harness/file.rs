@@ -250,13 +250,9 @@ impl FileRig<'_> {
             self.ctx.shots.display()
         );
         if take_record_key {
-            let rec_dir = self.ctx.shots.with_file_name("Recordings");
-            let _ = std::fs::create_dir_all(&rec_dir);
-            text.push_str(&format!(
-                "[recording]\nenabled = true\nauto_save = false\nfolder = '{}'\n\
-                 countdown = false\nmic_audio = false\nsystem_audio = false\n",
-                rec_dir.display()
-            ));
+            // With --unfocused the full-screen pattern counts as a game, and Win+Shift+R would
+            // record it at once instead of opening the overlay.
+            text.push_str("[recording]\ngame_mode = false\n");
         }
         self.ctx.apply_settings(text)?;
         wait_idle(self.pid);
