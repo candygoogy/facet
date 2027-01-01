@@ -24,6 +24,8 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::Path;
 
+use ignored::Hidden;
+
 /// The most lines a file may have, comments and blank lines included.
 pub const FILE_LINES: usize = 1500;
 /// The most lines a function may have, from its `fn` to its closing brace.
@@ -138,7 +140,7 @@ impl Sizes {
 
     /// What is over the limits in `files`, given as path and text.
     /// `hidden` gives the packages and exact filter of `cargo xtask hidden`.
-    pub fn measure(files: &[(String, String)], hidden: (&[&str], &str)) -> Self {
+    pub fn measure(files: &[(String, String)], hidden: Hidden<'_>) -> Self {
         // Git may check a file out with either line ending, and a string can span lines.
         let texts: Vec<_> = files.iter().map(|f| f.1.replace("\r\n", "\n")).collect();
         let tokens: Vec<_> = texts.iter().map(|text| tokens(text)).collect();
@@ -146,13 +148,14 @@ impl Sizes {
             violations: public::problems(files, &tokens),
             ..Self::default()
         };
+        let moved = ignored::moved(files, &tokens);
         for (((path, _), text), tokens) in files.iter().zip(&texts).zip(&tokens) {
             let lines = text.lines().count();
             if lines > FILE_LINES {
                 sizes.add(Kind::File, path.clone(), lines, path.clone());
             }
             let functions = functions(tokens);
-            ignored::check(&mut sizes, path, tokens, &functions, hidden);
+            ignored::check(&mut sizes, path, tokens, &functions, &moved, hidden);
             for (name, range) in functions {
                 let code = &tokens[range];
                 let (first, last) = (code[0].0, code[code.len() - 1].0);

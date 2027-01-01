@@ -1,11 +1,43 @@
 //! Count ignore attributes even when their condition is false on the checking machine.
 
 use super::{Kind, Sizes, Token};
+use std::collections::HashMap;
 use std::ops::Range;
 
-/// The file's modules plus the inline modules and function found by the size check.
-/// The target itself (lib.rs, tests/all/main.rs, etc.) is absent from test filters.
-fn test_path(path: &str, function: &str) -> String {
+/// The packages and the exact filter of `cargo xtask hidden`.
+pub type Hidden<'a> = (&'a [&'a str], &'a str);
+
+/// Files a `#[path]` puts at another place, with the file and the name of their module.
+pub(super) type Moved<'a> = HashMap<String, (&'a str, &'a str)>;
+
+pub(super) fn moved<'a>(files: &'a [(String, String)], tokens: &[Vec<Token<'a>>]) -> Moved<'a> {
+    let mut moved = HashMap::new();
+    for ((path, _), code) in files.iter().zip(tokens) {
+        for part in code.windows(6) {
+            if let [
+                (_, "path"),
+                (_, "="),
+                (_, file),
+                (_, "]"),
+                (_, "mod"),
+                (_, name),
+            ] = part
+                && let Some((folder, _)) = path.rsplit_once('/')
+            {
+                let file = format!("{folder}/{}", file.trim_matches('"'));
+                moved.insert(file, (path.as_str(), *name));
+            }
+        }
+    }
+    moved
+}
+
+/// The file's modules as test filters show them. The target itself (lib.rs,
+/// tests/all/main.rs, etc.) is absent from them.
+fn modules(path: &str, moved: &Moved<'_>) -> String {
+    if let Some((parent, name)) = moved.get(path) {
+        return modules(parent, moved) + name + "::";
+    }
     let source = if let Some((_, file)) = path.split_once("/src/") {
         file
     } else {
@@ -17,82 +49,48 @@ fn test_path(path: &str, function: &str) -> String {
         .trim_end_matches(".rs")
         .split('/')
         .filter(|m| !matches!(*m, "" | "lib" | "mod" | "main"))
-        .chain([function])
-        .collect::<Vec<_>>()
-        .join("::")
+        .map(|m| format!("{m}::"))
+        .collect()
 }
 
-fn command_error(
-    command: &str,
-    package: &str,
-    test: &str,
-    hidden: (&[&str], &str),
-) -> Option<String> {
+/// The command must select this test and no other. Returns what it should be.
+fn command_error(command: &str, path: &str, test: &str, hidden: Hidden<'_>) -> Option<String> {
+    let package = path.strip_prefix("crates/").unwrap_or(path);
+    let package = package.split('/').next().unwrap_or_default();
     if command == "cargo xtask hidden" {
         let (packages, filter) = hidden;
         let exact = format!("test(={test})");
         return (!packages.contains(&package) || !filter.split('|').any(|s| s.trim() == exact))
             .then(|| format!("{test} is outside HIDDEN_SAFE"));
     }
-    let words: Vec<_> = command.split_whitespace().collect();
-    let start = words
-        .iter()
-        .position(|w| !w.contains('='))
-        .unwrap_or(words.len());
-    let (args, nextest) = match &words[start..] {
-        ["cargo", "test", args @ ..] => (args, false),
-        ["cargo", "nextest", "run", args @ ..] => (args, true),
-        _ => return Some("give a cargo test or cargo nextest run command".into()),
+    let target = match path.split_once("/tests/") {
+        Some((folder, file)) if !folder.contains("/src") => {
+            let target = file.split('/').next().unwrap_or_default();
+            format!("--test {}", target.trim_end_matches(".rs"))
+        }
+        _ => "--lib".to_owned(),
     };
-    let mut filter = false;
-    let mut ignored = false;
-    let mut own = false;
-    let mut harness = false;
-    let mut iter = args.iter().copied();
-    while let Some(word) = iter.next() {
+    let wanted = format!("cargo test -p {package} {target} {test} -- --ignored --exact");
+    // What may be added: variables in front, a release build, features and the output.
+    let mut words = command
+        .split_whitespace()
+        .skip_while(|word| word.contains('='));
+    let mut plain = Vec::new();
+    while let Some(word) = words.next() {
         match word {
-            "--" => harness = true,
-            "-p" if !harness => own = iter.next() == Some(package),
-            "--test" | "--bin" | "--features" | "-F" | "--profile" | "--skip" => {
-                iter.next();
-            }
-            "--run-ignored" if nextest && !harness => ignored = iter.next() == Some("only"),
-            "--ignored" if !nextest && harness => ignored = true,
-            _ => {
-                let name = word.trim_matches(['\'', '"']);
-                let name = name
-                    .strip_prefix("test(")
-                    .and_then(|n| n.strip_suffix(')'))
-                    .unwrap_or(name);
-                let name = name.trim_start_matches('=');
-                filter |= test.split("::").any(|part| part == name) || test == name;
-            }
+            "--release" | "--nocapture" => {}
+            "--features" => _ = words.next(),
+            _ => plain.push(word),
         }
     }
-    if !own {
-        Some(format!("missing -p {package}"))
-    } else if !ignored {
-        Some(
-            if nextest {
-                "missing --run-ignored only"
-            } else {
-                "missing -- --ignored"
-            }
-            .into(),
-        )
-    } else if !filter {
-        Some(format!("name the test {test} or one of its modules"))
-    } else {
-        None
-    }
+    (plain.join(" ") != wanted).then(|| format!("the command should be `{wanted}`"))
 }
 
 fn reason_error(
     reason: &str,
-    package: &str,
-    test: &str,
+    (path, name, test): (&str, &str, &str),
     functions: &[(String, Range<usize>)],
-    hidden: (&[&str], &str),
+    hidden: Hidden<'_>,
 ) -> Option<String> {
     if !matches!(
         reason.split_once(':'),
@@ -102,17 +100,14 @@ fn reason_error(
     }
     let mut parts = reason.split('`');
     while let (Some(before), Some(command)) = (parts.next(), parts.next()) {
-        if parts.clone().next().is_none() {
-            break;
-        }
         if before.ends_with("started by the test ") {
             let known = functions
                 .iter()
-                .any(|(name, _)| name.rsplit("::").next() == Some(command));
-            return (!known).then(|| format!("this file has no test {command}"));
+                .any(|(other, _)| other != name && other.rsplit("::").next() == Some(command));
+            return (!known).then(|| format!("this file has no other test {command}"));
         }
         if command.contains("cargo ") {
-            return command_error(command, package, test, hidden);
+            return command_error(command, path, test, hidden);
         }
     }
     Some("put the command that runs this test in backticks".into())
@@ -123,7 +118,8 @@ pub(super) fn check(
     path: &str,
     code: &[Token<'_>],
     functions: &[(String, Range<usize>)],
-    hidden: (&[&str], &str),
+    moved: &Moved<'_>,
+    hidden: Hidden<'_>,
 ) {
     for (i, &(line, word)) in code.iter().enumerate() {
         if word != "ignore" || !attribute(&code[..i]) {
@@ -137,13 +133,7 @@ pub(super) fn check(
                 .push(format!("{place}: expected a test function after ignore"));
             continue;
         };
-        let package = path
-            .strip_prefix("crates/")
-            .unwrap_or(path)
-            .split('/')
-            .next()
-            .unwrap_or_default();
-        let test = test_path(path, name);
+        let test = modules(path, moved) + name;
         let reason = match &code[i + 1..] {
             [(_, "="), (_, literal), ..] => literal
                 .split_once('"')
@@ -151,13 +141,13 @@ pub(super) fn check(
                 .map(|(s, _)| s),
             _ => None,
         };
-        if let Some(problem) = reason_error(
+        let problem = reason_error(
             reason.unwrap_or_default(),
-            package,
-            &test,
+            (path, name, &test),
             functions,
             hidden,
-        ) {
+        );
+        if let Some(problem) = problem {
             sizes
                 .violations
                 .push(format!("{place}: ignored test {name}: {problem}"));

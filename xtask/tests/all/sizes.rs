@@ -452,11 +452,15 @@ fn ignored_tests_need_their_own_command() {
     for attr in [
         "ignore",
         r#"ignore = "desktop: run with --ignored""#,
-        r#"ignore = "other: `cargo test -p paint stroke -- --ignored`""#,
-        r#"ignore = "media: `cargo test -p paints stroke -- --ignored`""#,
-        r#"ignore = "media: `cargo test -p paint stroke`""#,
-        r#"ignore = "media: `cargo test -p paint strokes -- --ignored`""#,
+        r#"ignore = "other: `cargo test -p paint --test all brush::stroke -- --ignored --exact`""#,
+        r#"ignore = "media: `cargo test -p paints --test all brush::stroke -- --ignored --exact`""#,
+        r#"ignore = "media: `cargo test -p paint --test all brush::stroke`""#,
+        r#"ignore = "media: `cargo test -p paint --test all stroke -- --ignored --exact`""#,
+        r#"ignore = "media: `cargo test -p paint --lib brush::stroke -- --ignored --exact`""#,
+        r#"ignore = "media: `cargo test -p paint --test all brush -- --ignored`""#,
+        r#"ignore = "media: `cargo test -p paint --test all brush -- --ignored --skip stroke`""#,
         r#"ignore = "media: started by the test `gone`""#,
+        r#"ignore = "media: started by the test `stroke`""#,
         r#"cfg_attr(all(windows, test), ignore = "measure: `cargo test -p paint --test all -- --ignored`")"#,
     ] {
         let now = check(attr);
@@ -469,8 +473,8 @@ fn ignored_tests_need_their_own_command() {
     }
     for attr in [
         r#"ignore = "desktop: `cargo xtask hidden`""#,
-        r#"ignore = "desktop: away only, `VAR=1 cargo test -p paint --test all brush -- --ignored`""#,
-        r#"cfg_attr(windows, ignore = "measure: `cargo nextest run -p paint --run-ignored only brush::stroke`")"#,
+        r#"ignore = "desktop: away only, `VAR=1 cargo test -p paint --test all brush::stroke -- --ignored --exact`""#,
+        r#"cfg_attr(windows, ignore = "measure: `cargo test -p paint --release --features slow --test all brush::stroke -- --ignored --exact --nocapture`")"#,
         r#"ignore = "media: started by the test `record`""#,
     ] {
         let now = check(attr);
@@ -487,13 +491,22 @@ fn ignored_tests_need_their_own_command() {
             .any(|s| s.contains("HIDDEN_SAFE"))
     );
     assert!(entries(&check("cfg_attr(ignore, test)")).is_empty());
-    let nested = "crates/paint/src/brush/tests/ink.rs";
-    let check = |command: &str| {
-        let text = format!("#[ignore = \"media: `{command}`\"] fn stroke() {{}}");
-        let was = list(&format!("ignore 1 {nested}"));
-        was.problems(&measure(&[(nested, text)]))
+    let check = |path: &str, test: &str| {
+        let text = format!(
+            "#[ignore = \"media: `cargo test -p paint --lib {test} -- --ignored --exact`\"] fn stroke() {{}}"
+        );
+        let files = [
+            (
+                "crates/paint/src/brush.rs",
+                "#[path = \"brush_ink.rs\"] mod ink;".to_owned(),
+            ),
+            (path, text),
+        ];
+        list(&format!("ignore 1 {path}")).problems(&measure(&files))
     };
-    assert!(check("cargo test -p paint ink -- --ignored").is_empty());
-    assert!(!check("cargo test -p paint stroke --ignored").is_empty());
-    assert!(!check("cargo test -- --ignored -p paint stroke").is_empty());
+    let nested = "crates/paint/src/tests/ink.rs";
+    assert!(check(nested, "tests::ink::stroke").is_empty());
+    let moved = "crates/paint/src/brush_ink.rs";
+    assert!(check(moved, "brush::ink::stroke").is_empty());
+    assert!(!check(moved, "brush_ink::stroke").is_empty());
 }
