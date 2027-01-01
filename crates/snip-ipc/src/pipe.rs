@@ -1428,7 +1428,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::expect_used)]
     fn stack_reader_coalesces_small_frames_and_streams_large_frames() {
         let small = crate::frame::encode_message(&Request::FirstNotification);
         let mut r = StackReader::new(small.as_slice());
@@ -1457,7 +1456,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::expect_used)]
     fn binary_sid_matches_current_process_token() {
         let me = Identity::current().expect("current identity");
         assert!(!me.user_sid.is_empty());
@@ -1468,7 +1466,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::expect_used)]
     fn worker_pool_reuses_threads_and_drains_on_stop() {
         use std::collections::HashSet;
         use std::thread::ThreadId;

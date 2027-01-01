@@ -2435,7 +2435,10 @@ enum WindowSnapshot {
 /// Builds a window's zone tree from its native children, its top-level UI Automation
 /// snapshot, and any embedded `Chrome_RenderWidgetHostHWND` renderers (topmost first) whose
 /// contents the host window's own UIA tree did not reach, sharing one absolute `deadline`.
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the host and embedded renderers share one deadline and yield callback"
+)]
 fn snapshot_window_parts<Yield, F>(
     kind: WindowKind,
     window: Rect,

@@ -2,6 +2,12 @@
 //! core change links it once. `crash.rs` stays a binary of its own: it needs the
 //! `crash-test` feature.
 
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "the app helpers must set up an isolated copy and its test files"
+)]
+
 mod app;
 mod cleanup;
 mod command_props;

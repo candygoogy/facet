@@ -1574,8 +1574,6 @@ pub(crate) fn held_queue() -> (Box<dyn Notifier>, impl Fn() -> Vec<Notice>) {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
-
     use super::*;
 
     use snip_win::SaveFailure;

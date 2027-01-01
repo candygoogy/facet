@@ -1,7 +1,6 @@
 //! The tray icon's menu: pictures on the software backend, light and dark, on and paused.
 
 // Test helpers outside `#[test]` functions unwrap too.
-#![allow(clippy::unwrap_used)]
 
 use snip_geometry::{Bitmap, Size};
 use snip_render::{

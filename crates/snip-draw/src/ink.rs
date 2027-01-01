@@ -315,7 +315,6 @@ fn shape(s: &Shape, add: &mut impl FnMut(Mark)) {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::object::{Color, Stroke};

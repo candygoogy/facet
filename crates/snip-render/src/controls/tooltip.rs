@@ -317,7 +317,10 @@ pub fn hint_text_width(
 /// `SurfaceStrokeColorFlyout` border, 4-DIP corners, the flyout shadow, and the text in
 /// `TextFillColorPrimary`, centred across. Its shadow and blurred backdrop are kept in
 /// `backdrop` between frames.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the hint borrows backdrop and source pixels separately"
+)]
 pub(crate) fn paint_hint_with(
     p: &mut Painter<'_>,
     t: &Tooltip,
@@ -346,7 +349,10 @@ pub(crate) fn paint_hint_with(
 /// `t.rect` without cloning `t.text` (for gliding breadcrumbs whose surface is painted once
 /// at the landing spot and moved by visual offset).
 /// Uses tabular figures for digits when `tabular`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "override placement and spacing without cloning the text"
+)]
 pub(crate) fn paint_hint_in(
     p: &mut Painter<'_>,
     t: &Tooltip,
@@ -446,7 +452,10 @@ pub fn prepare_hint(p: &mut Painter<'_>, scale_percent: u32, dark: bool, backdro
 }
 
 /// Inner body of [`paint_hint_in`] for a resolved `theme`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the body needs the resolved theme as well as the hint geometry and backdrop"
+)]
 fn paint_hint_body(
     p: &mut Painter<'_>,
     t: &Tooltip,
@@ -683,7 +692,6 @@ pub fn paint_tooltip_tabular(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use snip_geometry::Size;
     use windows::core::Interface;

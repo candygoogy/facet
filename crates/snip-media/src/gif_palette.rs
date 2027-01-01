@@ -54,7 +54,10 @@
 // copies from any such party to do so, with the only requirement being
 // that this copyright notice remain intact.
 
-#![allow(unsafe_code)]
+#![cfg_attr(
+    target_arch = "x86_64",
+    expect(unsafe_code, reason = "AVX2 support is checked at runtime")
+)]
 
 /// Neurons, and colours of the palette.
 const N: usize = 256;

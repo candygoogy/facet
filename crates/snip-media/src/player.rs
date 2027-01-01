@@ -17,7 +17,10 @@
 //! asked, or it is seeking) and, while the engine drops it, steps a frame and asks again, at
 //! most [`WAKE_STEPS`] times (see [`seek_dropped`]).
 
-#![allow(unsafe_code)]
+#![expect(
+    unsafe_code,
+    reason = "the media engine writes frames to a D3D11 texture"
+)]
 
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -1116,7 +1119,10 @@ impl Worker {
 
     /// The engine landed on `landed` (at `pts`), asked for `at` on the way to `goal`;
     /// `confirmed` when a frame ticked after the seek, so the engine's picture is that frame.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "goal, requested and landed frames can all differ"
+    )]
     fn landed(
         &mut self,
         goal: u64,

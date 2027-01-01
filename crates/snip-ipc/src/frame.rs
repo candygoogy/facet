@@ -314,7 +314,6 @@ pub fn read_frame(r: &mut impl Read) -> Result<Vec<u8>, IpcError> {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
     use crate::Always;

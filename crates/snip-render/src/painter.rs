@@ -2873,7 +2873,6 @@ pub(crate) use obscure::{
 };
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use snip_geometry::Size;
     use windows::core::Interface;

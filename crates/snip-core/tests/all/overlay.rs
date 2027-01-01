@@ -2,7 +2,6 @@
 //! here captures the screen.
 
 // A test program: unwrapping is how it reports failure.
-#![allow(clippy::unwrap_used)]
 
 use super::pin::window_of;
 use std::time::{Duration, Instant};

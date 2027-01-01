@@ -1,7 +1,5 @@
 //! Focused edge-case tests for Frame and Spotlight in `snip-render`.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use std::sync::Arc;
 
 use crate::common::{control_rect, rect, solid_bitmap};

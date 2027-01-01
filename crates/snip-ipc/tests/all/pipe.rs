@@ -2,7 +2,6 @@
 //! the name of the user's Core.
 
 // A test program: unwrapping is how it reports failure.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU32, Ordering};

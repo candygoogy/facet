@@ -286,8 +286,6 @@ unsafe extern "system" fn away_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
-
     use std::rc::Rc;
 
     use windows::Win32::UI::WindowsAndMessaging::{

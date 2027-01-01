@@ -3,7 +3,6 @@
 //! marked `desktop` shows the overlay, over synthetic pictures: nothing captures the screen.
 
 // A test program: unwrapping is how it reports failure.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::HashMap;
 use std::os::windows::fs::OpenOptionsExt;

@@ -1,7 +1,6 @@
 //! Painting turned shapes off-screen on the software backend.
 
 // Test helpers outside `#[test]` functions unwrap too.
-#![allow(clippy::unwrap_used)]
 
 use crate::common::{p, paint_offscreen};
 use snip_draw::{

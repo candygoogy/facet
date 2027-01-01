@@ -92,8 +92,6 @@ fn holds(bytes: &[u8], needle: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
-
     use super::*;
     use KeptApartBy::{DataFolder, TestRegistry};
 

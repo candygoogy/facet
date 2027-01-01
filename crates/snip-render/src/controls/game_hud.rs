@@ -1496,7 +1496,6 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use crate::renderer::{Backend, Renderer};

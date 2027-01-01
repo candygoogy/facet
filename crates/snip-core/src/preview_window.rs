@@ -353,7 +353,10 @@ impl Preview {
     /// [`PreviewNote::ClipMessage`], which has no picture. `auto_save` off says the clip was
     /// copied rather than saved. `on_action` gets `Open` (the button or the card), `Copy`,
     /// `Folder` or `Dismissed`. `old` gives up its place as for [`Preview::show`].
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "clips add a thumbnail and save state to the preview"
+    )]
     pub(crate) fn show_clip(
         renderer: &Renderer,
         slot: &HostSlot,
@@ -1632,8 +1635,6 @@ impl Preview {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
-
     use super::*;
     use snip_render::Backend;
     use windows::Win32::UI::WindowsAndMessaging::{

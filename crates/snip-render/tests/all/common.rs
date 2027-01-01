@@ -1,7 +1,6 @@
 //! Helpers more than one test module uses.
 
 // Test helpers outside `#[test]` functions unwrap too.
-#![allow(clippy::unwrap_used)]
 
 use snip_geometry::{Bitmap, Monitor, MonitorId, Point, PointF, Rect, Size};
 use snip_render::{Backend, Bar, Control, ControlId, Painter, Renderer};

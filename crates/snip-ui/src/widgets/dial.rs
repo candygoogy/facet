@@ -100,7 +100,6 @@ fn circle(center: Point<Pixels>, ring: bool) -> Option<Path> {
         (4.4, 16, PathBuilder::fill())
     };
     for i in 0..steps + usize::from(ring) {
-        #[allow(clippy::cast_precision_loss)]
         let t = i as f32 / steps as f32;
         let angle = if ring { -FRAC_PI_2 + TAU * t } else { t * TAU };
         let pt = point(
@@ -142,7 +141,6 @@ fn build_wedge(center: Point<Pixels>, radius: f32, share: f32) -> Option<Path> {
     let mut builder = PathBuilder::fill();
     builder.move_to(center);
     for i in 0..=steps {
-        #[allow(clippy::cast_precision_loss)]
         let angle = -FRAC_PI_2 + sweep * (i as f32 / steps as f32);
         builder.line_to(point(
             center.x + px(radius * angle.cos()),

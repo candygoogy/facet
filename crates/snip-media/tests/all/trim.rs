@@ -1,8 +1,6 @@
 //! Frame-exact trim, on a 10 s 60 fps clip of the test pattern's marks (counter, stripe and
 //! tone) made with the video writer and remuxed. No screen: the frames are generated.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use std::time::{Duration, Instant};
 
 use snip_geometry::Size;

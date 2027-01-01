@@ -9,7 +9,10 @@
 //! focus window and the video window), so a test finds the video window by its title,
 //! [`VIDEO_PATTERN_TITLE`], with [`windows_of`]; never as the process's first window.
 
-#![allow(unsafe_code)]
+#![expect(
+    unsafe_code,
+    reason = "EnumWindows passes a raw pointer to the search state"
+)]
 
 use std::path::{Path, PathBuf};
 use std::thread;

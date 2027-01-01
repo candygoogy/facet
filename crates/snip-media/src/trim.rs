@@ -2,7 +2,10 @@
 //! key frame in the range and re-encode any frames before it. Fall back to encoding
 //! the whole range when copying is unavailable. The original stays as it is.
 
-#![allow(unsafe_code)]
+#![expect(
+    unsafe_code,
+    reason = "trimming copies encoded Media Foundation samples"
+)]
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;

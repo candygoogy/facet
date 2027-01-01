@@ -99,7 +99,10 @@ pub(super) fn run(ctx: &Ctx, pid: u32, report: &mut impl FnMut(String, Result<()
     drop(pattern);
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "tests vary shortcut and preview settings independently"
+)]
 fn reading_settings(
     ctx: &Ctx,
     pid: u32,

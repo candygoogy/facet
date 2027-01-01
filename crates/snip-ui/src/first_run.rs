@@ -667,7 +667,6 @@ fn footer_note(p: &Palette) -> impl gpui::Element {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
 mod tests {
     use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, TestAppContext, px, size};
 

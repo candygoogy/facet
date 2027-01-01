@@ -3,7 +3,10 @@
 //! Facet's recorder wrote ([`crate::finish`]: the index only, the samples never move), else
 //! copied whole through Media Foundation into a new file.
 
-#![allow(unsafe_code)]
+#![expect(
+    unsafe_code,
+    reason = "a Win32 mutex guards the Media Foundation stream copy"
+)]
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -467,7 +470,6 @@ pub(crate) fn nal_types(data: &[u8]) -> impl Iterator<Item = u8> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
     use super::first_slice_type;
     use crate::MediaError;
     use std::time::Duration;

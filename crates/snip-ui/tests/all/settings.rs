@@ -3,7 +3,6 @@
 //! user's; Core is a fake pipe server on a pipe name of the test's own.
 
 // A test program: unwrapping is how it reports failure.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};

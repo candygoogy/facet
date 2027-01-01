@@ -3,7 +3,6 @@
 //! pictures on the software backend.
 
 // Test helpers outside `#[test]` functions unwrap too.
-#![allow(clippy::unwrap_used)]
 
 use crate::common::{
     changed_only_in, control_rect as cell, ids, inside, monitor, paint_offscreen, rect,

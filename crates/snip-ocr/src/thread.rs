@@ -609,7 +609,6 @@ mod tests {
     static QR_WORKER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// A white picture with a code for `text`, 4-pixel modules, 16 pixels of quiet zone.
-    #[allow(clippy::unwrap_used)]
     fn code_picture(text: &str) -> Bitmap {
         let code = QrCode::encode_text(text, QrCodeEcc::Medium).unwrap();
         let side = (code.size() + 8) * 4;

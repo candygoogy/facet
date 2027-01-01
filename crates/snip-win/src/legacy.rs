@@ -153,8 +153,6 @@ fn targets() -> Vec<(&'static str, &'static str, &'static str)> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
-
     use super::*;
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::PathBuf;

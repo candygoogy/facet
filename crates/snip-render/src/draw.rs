@@ -1399,7 +1399,6 @@ fn paint_in_picture_with(p: &mut Painter<'_>, d: Drawn<'_>, shared: Option<(&Tex
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::renderer::{Backend, Renderer, Target};

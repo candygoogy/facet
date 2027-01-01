@@ -1,7 +1,6 @@
 //! Renderer tests for off-screen drawing and window targets.
 
 // Test helpers outside `#[test]` functions unwrap too.
-#![allow(clippy::unwrap_used)]
 
 use std::time::{Duration, Instant};
 

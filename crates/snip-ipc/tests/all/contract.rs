@@ -4,8 +4,6 @@
 //! against accidental serde tag or field renames, and verifies framed `[u32 LE][JSON]`
 //! decoding and error reporting.
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 use std::path::PathBuf;
 
 use serde_json::Value;

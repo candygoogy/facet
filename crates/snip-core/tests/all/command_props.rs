@@ -1,8 +1,6 @@
 //! Property tests for `facet.exe` command-line and `ms-screenclip:` URI parsing
 //! (`snip_core::parse_command`).
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 use proptest::prelude::*;
 use snip_core::{Command, name_from_mode, parse_command};
 use snip_geometry::Mode;

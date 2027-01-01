@@ -3,7 +3,6 @@
 //! user's; Core is a fake that only keeps what it was told.
 
 // A test program: unwrapping is how it reports failure.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

@@ -2,7 +2,6 @@
 //! The updater is a stand-in: nothing here starts a program, opens a browser or goes online.
 
 // A test program: unwrapping is how it reports failure.
-#![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::io;
 use std::path::{Path, PathBuf};

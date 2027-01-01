@@ -1,8 +1,6 @@
 //! Clips made for the tests: files in the scratch folder, the test pattern's frames as
 //! textures, and its tone.
 
-#![allow(clippy::unwrap_used)]
-
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 

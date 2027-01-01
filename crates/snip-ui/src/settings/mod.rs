@@ -1807,7 +1807,6 @@ fn confirmed_audio_keeps_the_other_live_switch_during_a_write() {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod audio_tests {
     use super::*;
     use gpui::{Modifiers, TestAppContext, VisualTestContext, size};

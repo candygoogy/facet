@@ -2,7 +2,6 @@
 //! made-up pictures (never a capture).
 
 // Test helpers outside `#[test]` functions unwrap too.
-#![allow(clippy::unwrap_used)]
 
 use crate::common::{p, paint_offscreen, rect};
 use snip_draw::{Color, Document, Object, Shape, ShapeKind, Stroke};

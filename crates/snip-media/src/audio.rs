@@ -8,7 +8,7 @@
 //! clicks from timestamp jitter), a larger jump is placed by its timestamp. Windows is
 //! reached only through [`Endpoints`], so tests run on a stub and never touch a microphone.
 
-#![allow(unsafe_code)]
+#![expect(unsafe_code, reason = "WASAPI supplies raw audio buffers")]
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
@@ -1296,8 +1296,6 @@ fn drain(
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
-
     use super::*;
     use std::collections::VecDeque;
     use std::sync::Mutex;

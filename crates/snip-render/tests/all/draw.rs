@@ -1,7 +1,6 @@
 //! Painting drawing objects. Off-screen, on the software backend.
 
 // Test helpers outside `#[test]` functions unwrap too.
-#![allow(clippy::unwrap_used)]
 
 use crate::common::p;
 use snip_draw::{

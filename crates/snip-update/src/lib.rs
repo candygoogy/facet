@@ -356,7 +356,6 @@ fn snapshot_in(dir: PathBuf) -> Option<Snapshot> {
 }
 
 #[test]
-#[allow(clippy::unwrap_used)]
 fn test_copy_uses_its_own_files_and_pipe() {
     use std::os::windows::process::CommandExt;
     let dir = PathBuf::from(r"D:\Facet test copy");
@@ -389,7 +388,6 @@ fn test_copy_uses_its_own_files_and_pipe() {
 
 /// Without `..`, which the reader refuses.
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 fn build_folder() -> PathBuf {
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent();
     crates
@@ -399,7 +397,6 @@ fn build_folder() -> PathBuf {
 }
 
 #[test]
-#[allow(clippy::unwrap_used)]
 fn display_ignores_junctions_hard_links_and_missing_folders() {
     use std::{fs, os::windows::process::CommandExt};
     let root = std::env::var_os("CARGO_TARGET_DIR")
@@ -446,7 +443,6 @@ fn display_ignores_junctions_hard_links_and_missing_folders() {
 }
 
 #[test]
-#[allow(clippy::unwrap_used)]
 fn setup_finishes_when_the_new_version_starts_and_an_older_copy_can_retry() {
     let dir = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)

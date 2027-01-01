@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used)]
-
 use super::*;
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};

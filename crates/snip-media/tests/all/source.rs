@@ -3,8 +3,6 @@
 //! full-screen pattern on every monitor first and `pattern.exe --video --size 800x600` over it,
 //! so no capture ever holds the real desktop.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 

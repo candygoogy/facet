@@ -1,8 +1,6 @@
 //! `hidden.exe`: what it starts runs on a desktop that is not the user's. Nothing here shows
 //! a window, sends input or touches the clipboard, so it runs everywhere.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use std::process::Command;
 
 /// `hidden.exe -- hidden.exe --report`, as `key=value` lines. Run again once when

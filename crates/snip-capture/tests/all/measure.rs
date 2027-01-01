@@ -3,8 +3,6 @@
 //! in release; the numbers are provisional on a shared PC:
 //! `cargo test --release -p snip-capture --features test-support --test all measure -- --ignored --nocapture`
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,6 +17,10 @@ use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::GetCurrentProcess;
 
+#[expect(
+    clippy::panic,
+    reason = "the measurement needs either a hardware or a WARP device"
+)]
 fn device() -> (ID3D11Device, &'static str) {
     for (kind, name) in [
         (D3D_DRIVER_TYPE_HARDWARE, "hardware"),

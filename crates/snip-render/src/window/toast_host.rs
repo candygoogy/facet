@@ -532,7 +532,6 @@ impl Toast {
     /// in its hidden window, with the rectangle and opacity its window shows at; `started` is
     /// when its show began. The window is named, placed and given its opacity too when
     /// `put` ([`Host::place`]), else only fitted ([`Host::fit`]).
-    #[allow(clippy::too_many_arguments)]
     fn hidden(
         renderer: &Renderer,
         slot: &HostSlot,

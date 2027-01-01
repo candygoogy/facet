@@ -1,7 +1,5 @@
 //! Synthetic monitors and cursor frames on the software device. No desktop API.
 
-#![allow(clippy::unwrap_used)]
-
 use super::*;
 use crate::{CleanFit, read_region, start_luma_read, start_read, start_read_without_pointer};
 use snip_geometry::{Bitmap, Layout, Monitor, MonitorId, Region};

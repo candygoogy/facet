@@ -279,7 +279,10 @@ impl ParentElement for SettingsCard {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "move the text and links while keeping the card controls"
+)]
 fn card_words(
     title_text: SharedString,
     description: Option<SharedString>,
@@ -1637,7 +1640,6 @@ mod tests {
     }
 
     #[gpui::test]
-    #[allow(clippy::expect_used)]
     fn a11y_section_header_is_level_2_heading(cx: &mut TestAppContext) {
         use crate::widgets::a11y::inspect_node;
 
@@ -1653,7 +1655,6 @@ mod tests {
     }
 
     #[gpui::test]
-    #[allow(clippy::expect_used)]
     fn a11y_disabled_link_card_stays_in_tree_as_disabled_button(cx: &mut TestAppContext) {
         use crate::widgets::a11y::{capture_in_render, inspect_node};
 
@@ -1677,7 +1678,6 @@ mod tests {
     }
 
     #[gpui::test]
-    #[allow(clippy::expect_used)]
     fn a11y_plain_card_words_and_fresh_live_status(cx: &mut TestAppContext) {
         use crate::widgets::a11y::inspect_node;
 

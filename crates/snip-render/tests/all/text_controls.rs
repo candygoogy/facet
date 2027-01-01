@@ -3,7 +3,6 @@
 //! Off-screen, on the software backend.
 
 // Test helpers outside `#[test]` functions unwrap too.
-#![allow(clippy::unwrap_used)]
 
 use crate::common::{
     centre, control_rect, default_accent, ids, inside, paint_offscreen, rect, row_control,

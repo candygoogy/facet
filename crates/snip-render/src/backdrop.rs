@@ -204,7 +204,6 @@ pub fn vignette_bitmap(size: Size, center: f32, edge: f32, pad: u32) -> Bitmap {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

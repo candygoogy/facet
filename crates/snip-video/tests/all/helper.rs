@@ -7,8 +7,6 @@
 //! The desktop tests need `pattern.exe` (`cargo build -p snip-e2e --bin pattern`) and the
 //! screen: they record the test pattern, never the real desktop.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::mpsc::{self, Receiver};

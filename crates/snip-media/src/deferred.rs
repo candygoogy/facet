@@ -4,7 +4,7 @@
 //! becomes the recording's own once the recording's file is known, and no file exists
 //! before then: a warm-up that is never used leaves nothing on disk.
 
-#![allow(unsafe_code)]
+#![expect(unsafe_code, reason = "IStream receives raw buffers from COM")]
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -286,7 +286,6 @@ impl IStream_Impl for Stream_Impl {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
     use super::*;
 
     fn write(s: &IStream, data: &[u8]) {

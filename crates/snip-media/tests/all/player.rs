@@ -2,8 +2,6 @@
 //! test pattern's marks with `VideoWriter` (a silent sound track, played muted); each frame
 //! the player gives is read back from the graphics card and its counter checked.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use std::path::Path;
 use std::time::{Duration, Instant};
 

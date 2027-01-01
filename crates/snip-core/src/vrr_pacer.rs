@@ -1407,7 +1407,10 @@ fn confirm_max_qpc_span(wall_age: Duration) -> Duration {
 /// a `Nominal` verdict additionally requires wall-clock age `<= max_nominal_span` and measured
 /// QPC span `<= max_qpc_span` so stale, dormant, or delayed baselines cannot dilute a fresh VRR
 /// switch past the confirmation bound.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "wall time and QPC need separate age limits"
+)]
 fn measure_interval(
     prev: StretchProbe,
     cur: StretchProbe,

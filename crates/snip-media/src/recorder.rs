@@ -13,7 +13,7 @@
 //! once a second against [`MIN_FREE_BYTES`]), a write error or an encoder error: the file is
 //! finished, remuxed and kept, and the callback given to [`Armed::start`] says why.
 
-#![allow(unsafe_code)]
+#![expect(unsafe_code, reason = "recording shares textures across D3D11 devices")]
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};

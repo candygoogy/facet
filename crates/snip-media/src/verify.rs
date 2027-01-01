@@ -1,7 +1,10 @@
 //! Clip inspection for tests and the harness's rec-test: decodes a recording of the test
 //! pattern and reads its marks (frame counter, stripe) and the 1 kHz tone back.
 
-#![allow(unsafe_code)]
+#![expect(
+    unsafe_code,
+    reason = "reading frame marks requires mapping a D3D11 texture"
+)]
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;

@@ -3,7 +3,6 @@
 //! pictures are painted off-screen on the software backend.
 
 // Test helpers outside `#[test]` functions unwrap too.
-#![allow(clippy::unwrap_used)]
 
 use crate::common::{centre, control_rect, ids, inside, monitor, on_grey, rect};
 use snip_geometry::{Bitmap, Mode, Point, Size};

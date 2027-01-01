@@ -3,7 +3,6 @@
 //! mouse is never captured.
 
 // A test program: unwrapping is how it reports failure.
-#![allow(clippy::unwrap_used)]
 
 use super::editor::lparam;
 use std::sync::Arc;

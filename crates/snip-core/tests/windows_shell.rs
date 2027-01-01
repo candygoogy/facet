@@ -1,5 +1,8 @@
 //! Share placements.
-#![allow(clippy::unwrap_used)]
+#![expect(
+    clippy::unwrap_used,
+    reason = "a missing Share button or empty action row fails the layout test"
+)]
 
 use snip_draw::{Tool, default_style};
 use snip_geometry::{Point, Rect, dip_to_px};

@@ -1,6 +1,13 @@
 //! snip-media's integration tests, one module per subject, in one test binary so a
 //! media change links it once.
 
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "the helpers must produce usable test clips and find the pattern window"
+)]
+
 mod audio;
 mod clips;
 mod convert;

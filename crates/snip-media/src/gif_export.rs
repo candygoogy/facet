@@ -12,7 +12,7 @@
 //! frame): the last decoded picture that starts at or before that frame's time, so clips
 //! with frames left out (a still screen) work too.
 
-#![allow(unsafe_code)]
+#![expect(unsafe_code, reason = "GIF frames are decoded into D3D11 textures")]
 
 use std::collections::BTreeMap;
 use std::io::{BufWriter, Write, sink};
@@ -608,7 +608,10 @@ fn decode(
 /// (a seek and one decode, as the trim strip's thumbnails are), and a key frame taken again
 /// is a repeat, as a picture shown by several GIF frames is in `decode`. Returns the GIF's
 /// frame count and how many were sent.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "size estimates sample the export at a separate interval"
+)]
 fn sample(
     video: &mut Video,
     scaler: &mut Scaler,
@@ -1687,7 +1690,6 @@ fn gpu_surface(s: &IMFSample) -> Option<(ID3D11Texture2D, u32)> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

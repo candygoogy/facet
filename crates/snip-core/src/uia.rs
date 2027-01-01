@@ -23,7 +23,10 @@
 //! held while an event is raised (a raise may call the providers back on this thread).
 
 // Windows' own constant names (`UIA_NamePropertyId`...) are matched on as they are written.
-#![allow(non_upper_case_globals)]
+#![expect(
+    non_upper_case_globals,
+    reason = "match UI Automation IDs by their Windows names"
+)]
 
 use std::borrow::Cow;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -1544,8 +1547,6 @@ fn notify(
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
-
     use snip_draw::{Tool, default_style};
     use snip_geometry::{Mode, Monitor, MonitorId};
     use snip_render::{RecordAction, TextTools, ToolbarKind, capture_bar, markup_toolbar};

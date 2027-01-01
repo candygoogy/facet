@@ -1028,8 +1028,6 @@ fn report_first_frames(window: &mut Window, after: Duration) {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
-
     use gpui::{Context, IntoElement, Render, TestAppContext, div};
 
     use super::*;

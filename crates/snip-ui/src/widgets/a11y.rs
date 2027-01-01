@@ -138,7 +138,6 @@ pub(crate) fn inspect_node<E: Element>(el: &E) -> Option<accesskit::Node> {
 /// Runs `f` inside a real GPUI `Render::render` pass so widgets using `window.use_keyed_state`
 /// can be constructed and inspected safely in unit tests.
 #[cfg(test)]
-#[allow(clippy::expect_used)]
 pub(crate) fn capture_in_render<T: 'static>(
     cx: &mut gpui::TestAppContext,
     f: impl Fn(&mut Window, &mut App) -> T + 'static,

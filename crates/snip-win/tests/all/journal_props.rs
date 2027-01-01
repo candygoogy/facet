@@ -1,8 +1,6 @@
 //! Stateful property tests for `snip_win::Journal` using an in-memory mock `Store`
 //! (never touches the real Windows registry).
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};

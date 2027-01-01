@@ -3,7 +3,10 @@
 //! A test binary of its own: it counts every allocation of the process.
 
 // Test helpers outside `#[test]` functions unwrap too.
-#![allow(clippy::unwrap_used)]
+#![expect(
+    clippy::unwrap_used,
+    reason = "the memory test needs a valid wallpaper before it can count allocations"
+)]
 
 use snip_draw::Document;
 use snip_draw::frame::{Background, Frame};

@@ -5,8 +5,6 @@
 //! The desktop tests show a window: run them with `--ignored` when nobody is using the screen, over
 //! the full-screen test pattern (`pattern.exe`). The media test needs no screen.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;

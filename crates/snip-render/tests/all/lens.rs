@@ -2,7 +2,6 @@
 //! software backend, its cells read from the frozen picture.
 
 // Test helpers outside `#[test]` functions unwrap too.
-#![allow(clippy::unwrap_used)]
 
 use crate::common::rect;
 use snip_geometry::{Bitmap, Point, Rect, Size};

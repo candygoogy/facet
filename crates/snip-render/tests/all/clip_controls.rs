@@ -3,7 +3,6 @@
 //! the software backend, at 100 %.
 
 // Test helpers outside `#[test]` functions unwrap too.
-#![allow(clippy::unwrap_used)]
 
 use crate::common::{control_rect, mica, paint_offscreen, rect, window_accent as accent};
 use snip_geometry::{Bitmap, Size};

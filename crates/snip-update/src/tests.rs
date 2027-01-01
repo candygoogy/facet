@@ -1,6 +1,5 @@
 //! All HTTP in this target is hard-wired to loopback. Signed with a discarded
 //! throwaway key (fixtures/generate.py). Never start Setup or contact Core.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::*;
 use proptest::prelude::*;

@@ -9,7 +9,10 @@
 //! floats and are converted with the monitor's SDR white level (`convert.rs`); on a normal
 //! monitor they arrive as BGRA and are copied, with no shader.
 
-#![allow(unsafe_code)]
+#![expect(
+    unsafe_code,
+    reason = "capture takes native window and monitor handles"
+)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};

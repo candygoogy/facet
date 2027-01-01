@@ -388,8 +388,6 @@ fn mode_named(name: &str) -> Option<ModeName> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
-
     use super::*;
     use std::collections::BTreeMap;
     use std::path::PathBuf;

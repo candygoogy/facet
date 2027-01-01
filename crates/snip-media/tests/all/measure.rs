@@ -9,8 +9,6 @@
 //! Run just one per process, since the writer made ahead belongs to the process.
 //! `cargo test --release -p snip-media --test all -- --ignored --nocapture --exact measure::recording_at_4k60`
 
-#![allow(unsafe_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 

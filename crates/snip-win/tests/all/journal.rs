@@ -1,7 +1,6 @@
 //! The journal over the real registry, only under `HKCU\Software\snip-test`.
 
 // A test program: unwrapping is how it reports failure.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::PathBuf;
 

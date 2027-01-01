@@ -296,7 +296,10 @@ impl RenderOnce for Segmented {
 }
 
 /// Renders one segment radio button inside [`Segmented`].
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the group supplies per-button widths and hover states"
+)]
 fn render_segment(
     ix: usize,
     count: usize,

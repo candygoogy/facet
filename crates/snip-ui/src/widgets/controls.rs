@@ -1533,7 +1533,6 @@ mod tests {
     }
 
     #[gpui::test]
-    #[allow(clippy::expect_used)]
     fn a11y_disabled_toggle_and_button_report_disabled(cx: &mut TestAppContext) {
         let (toggle_node, button_node) =
             crate::widgets::a11y::capture_in_render(cx, |window, cx| {
@@ -1559,7 +1558,6 @@ mod tests {
     }
 
     #[gpui::test]
-    #[allow(clippy::expect_used)]
     fn a11y_high_contrast_disabled_controls_keep_contrast(cx: &mut TestAppContext) {
         use crate::theme::{Palette, Theme};
         use crate::widgets::a11y::{capture_in_render, contrast_ratio, windows_contrast_themes};

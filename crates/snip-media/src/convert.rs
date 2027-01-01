@@ -3,7 +3,7 @@
 //! monitor's SDR white level. The maths are those of `snip_capture::scrgb_to_srgb8`: divide by
 //! SDR white, clip each channel to 0..1 (NaN to 0), sRGB curve, round to a byte.
 
-#![allow(unsafe_code)]
+#![expect(unsafe_code, reason = "D3D11 draws into the caller's texture")]
 
 use std::cell::Cell;
 

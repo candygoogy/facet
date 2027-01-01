@@ -902,7 +902,10 @@ fn render_row(
 
 /// Renders the floating surface of a menu or list, while it is open or fading away; `None`
 /// once it has gone.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "menus and lists share popup handling but have distinct layouts and entries"
+)]
 pub(crate) fn render_surface(
     id: &ElementId,
     slot: &Entity<PopupSlot>,

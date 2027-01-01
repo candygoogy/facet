@@ -3,7 +3,6 @@
 //! software backend, over a made-up picture (never a capture).
 
 // Test helpers outside `#[test]` functions unwrap too.
-#![allow(clippy::unwrap_used)]
 #![allow(clippy::panic, reason = "a test fails by panicking")]
 
 use crate::common::{control_rect, paint_offscreen, rect};

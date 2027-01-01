@@ -1,7 +1,5 @@
 //! Focused headless edge-case tests for Frame and Spotlight in `app`.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use super::*;
 use snip_draw::frame::{Background, Frame};
 use snip_geometry::frame::Shape as FrameShape;

@@ -1226,7 +1226,6 @@ fn bounds(corners: &[Point; 4], w: usize, h: usize) -> Rect {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

@@ -5,7 +5,6 @@
 //! Run only when nobody is using the screen: `cargo test -p snip-capture -- --ignored`.
 
 // The helpers below are test code too, outside `#[test]` functions.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::cell::RefCell;
 use std::sync::{Mutex, PoisonError, mpsc};

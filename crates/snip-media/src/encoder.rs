@@ -2,7 +2,10 @@
 //! (D3D11 video processor), encoded as H.264 (hardware encoder, else Windows' software one)
 //! with an AAC sound track, into a fragmented MP4 that still plays after a crash.
 
-#![allow(unsafe_code)]
+#![expect(
+    unsafe_code,
+    reason = "the sink writer takes samples backed by D3D11 surfaces"
+)]
 
 use std::cell::Cell;
 use std::path::Path;

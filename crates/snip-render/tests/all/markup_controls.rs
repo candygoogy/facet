@@ -2,7 +2,6 @@
 //! Off-screen, on the software backend.
 
 // Test helpers outside `#[test]` functions unwrap too.
-#![allow(clippy::unwrap_used)]
 
 use crate::common::{
     control_rect, default_accent, ids, inside, on_grey, paint_offscreen, rect, solid_bitmap,

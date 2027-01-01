@@ -2,7 +2,6 @@
 //! language installed (any Latin-script one).
 
 // Test helpers outside `#[test]` functions unwrap too.
-#![allow(clippy::unwrap_used)]
 
 use std::sync::{Arc, mpsc};
 use std::time::Duration;

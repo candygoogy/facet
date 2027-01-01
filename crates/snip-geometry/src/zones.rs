@@ -1069,7 +1069,10 @@ struct NativeHits {
 /// least `from` and that `fits` (the topmost among equals), else the window. Its candidates
 /// are the zones covering every cell and the chain from `head` through `links`.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "scan shared and per-cell zones without merging lists"
+)]
 fn deepest(
     zones: &[Zone],
     order: &[u32],

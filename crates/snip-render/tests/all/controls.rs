@@ -2,7 +2,6 @@
 //! backend.
 
 // Test helpers outside `#[test]` functions unwrap too.
-#![allow(clippy::unwrap_used)]
 
 use crate::common::{centre, ids, monitor, paint_offscreen, rect};
 use proptest::prelude::*;

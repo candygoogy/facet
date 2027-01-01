@@ -4,8 +4,6 @@
 //! over it, so no recording ever holds the real desktop. The microphone is always off.
 //! Clips and thumbnails go to `target/tmp/snip-video/` (Cargo's `CARGO_TARGET_TMPDIR`) and are deleted.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
 use std::sync::mpsc;

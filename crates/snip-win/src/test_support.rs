@@ -2,7 +2,10 @@
 
 /// Names of the DLLs in the import table and in the delay-load import table of a 64-bit
 /// PE32+ program, lower case.
-#[allow(clippy::unwrap_used)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "malformed imports in a built binary fail the test"
+)]
 pub fn imports(image: &[u8]) -> (Vec<String>, Vec<String>) {
     let u16_at = |o: usize| usize::from(u16::from_le_bytes([image[o], image[o + 1]]));
     let u32_at = |o: usize| u32::from_le_bytes(image[o..o + 4].try_into().unwrap()) as usize;

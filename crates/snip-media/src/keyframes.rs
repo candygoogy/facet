@@ -1,6 +1,9 @@
 //! Key frame times from a Media Foundation source that has a seek index.
 
-#![allow(unsafe_code)]
+#![expect(
+    unsafe_code,
+    reason = "the reader returns a raw COM pointer to IMFSeekInfo"
+)]
 
 use windows::Win32::Media::MediaFoundation::{
     IMFSeekInfo, IMFSourceReader, MF_SOURCE_READER_MEDIASOURCE,

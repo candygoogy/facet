@@ -7,7 +7,10 @@
 //! under nextest or `cargo test`. Every test here sets the palette it paints with.
 
 // Test helpers outside `#[test]` functions unwrap too.
-#![allow(clippy::unwrap_used)]
+#![expect(
+    clippy::unwrap_used,
+    reason = "a failed offscreen render leaves no contrast picture to compare"
+)]
 
 use std::sync::Mutex;
 

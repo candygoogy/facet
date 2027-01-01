@@ -2,8 +2,6 @@
 //! drag-and-drop (valid, wrong kind, several files), slow "Opening …" past 400 ms, and all
 //! problem InfoBars. Uses a stand-in Core, clipboard and file dialog with scratch files only.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

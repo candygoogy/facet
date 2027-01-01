@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used)]
-
 use snip_draw::Object;
 use snip_geometry::{MonitorId, RectF};
 use snip_render::tooltip_for;

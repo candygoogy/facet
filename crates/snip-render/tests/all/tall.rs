@@ -3,7 +3,6 @@
 //! software backend, over made-up pictures.
 
 // Test helpers outside `#[test]` functions unwrap too.
-#![allow(clippy::unwrap_used)]
 
 use std::sync::Arc;
 

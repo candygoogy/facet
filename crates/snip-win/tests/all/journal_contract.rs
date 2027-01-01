@@ -3,8 +3,6 @@
 //! Uses only an in-memory `Store` and temporary files under `CARGO_TARGET_TMPDIR` (on `D:`);
 //! never reads or writes the real Windows registry.
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 

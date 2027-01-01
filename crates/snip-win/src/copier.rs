@@ -605,7 +605,10 @@ fn background_helpers() -> &'static [SyncSender<Arc<Split>>] {
 /// One copy can leave only after the other enters. The last to enter is
 /// always inside a split, even if the test thread is descheduled.
 #[cfg(any(test, feature = "test-support"))]
-#[allow(clippy::unwrap_used)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "a poisoned lock means a test copy thread failed"
+)]
 pub fn with_overlapping_copies(test: impl FnOnce()) {
     let entered = Mutex::new(Some(0u64));
     let changed = Condvar::new();
@@ -838,7 +841,6 @@ mod tests {
     }
 
     // The task panic is caught, but dropping its payload can still unwind out of run().
-    #[allow(clippy::panic)]
     fn fail_during_cleanup(_: usize) {
         struct Payload;
         impl Drop for Payload {
@@ -850,7 +852,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::unwrap_used)]
     fn a_late_helper_finds_a_closed_split_after_unwinding() {
         let (tx, rx) = mpsc::sync_channel(1);
         // Keep the queued work inert. Only inspect the gate after the caller unwinds.

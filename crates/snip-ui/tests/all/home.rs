@@ -3,7 +3,6 @@
 //! the user's Core, reached through snip-ui's real client.
 
 // A test program: unwrapping is how it reports failure.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::PathBuf;
 use std::sync::Arc;

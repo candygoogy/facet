@@ -2,7 +2,6 @@
 //! pictures. Off-screen, on the software backend.
 
 // Test helpers outside `#[test]` functions unwrap too.
-#![allow(clippy::unwrap_used)]
 
 use crate::common::{control_rect, mica, on_grey, paint_offscreen, rect, window_accent};
 use snip_draw::{Tool, default_style};

@@ -6,7 +6,6 @@
 //! run when the user is away.
 
 // A test program: unwrapping is how it reports failure.
-#![allow(clippy::unwrap_used)]
 
 use std::path::PathBuf;
 use std::sync::Arc;

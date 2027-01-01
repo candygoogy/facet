@@ -1575,7 +1575,6 @@ impl<'a> FastBitWriter<'a> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::encode::tests::{check_paeth, check_png, inflate_idat};

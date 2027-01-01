@@ -14,7 +14,10 @@ fn measure(files: &[(&str, String)]) -> Sizes {
     Sizes::measure(&files)
 }
 
-#[allow(clippy::unwrap_used)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "the test supplies valid starting limits"
+)]
 fn list(text: &str) -> Sizes {
     Sizes::parse(text).unwrap()
 }

@@ -1,8 +1,6 @@
 //! If media conversion disables blending on the UI device, translucent fills and
 //! glyphs can punch holes in the light record bar's acrylic background.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use snip_geometry::Rect;
 use snip_media::{GraphicsDevice, hdr_to_sdr};
 use snip_render::{

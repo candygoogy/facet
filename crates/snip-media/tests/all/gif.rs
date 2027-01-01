@@ -1,8 +1,6 @@
 //! GIF export on clips made with `VideoWriter` on the graphics card (a scrolling colour
 //! gradient, more than 256 colours a frame) and remuxed as a recording is. No screen.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use std::path::Path;
 use std::time::{Duration, Instant};
 

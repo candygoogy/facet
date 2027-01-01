@@ -608,8 +608,6 @@ pub fn push_quoted(line: &mut String, arg: &str) {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
-
     use std::path::PathBuf;
 
     use super::*;

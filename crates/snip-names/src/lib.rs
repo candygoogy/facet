@@ -574,8 +574,6 @@ pub fn wide(name: &str) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
     use super::*;
     use windows::Win32::Foundation::{CloseHandle, GetLastError};
     use windows::Win32::System::Threading::CreateMutexW;

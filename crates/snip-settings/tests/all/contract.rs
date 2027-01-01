@@ -4,8 +4,6 @@
 //! future file with unknown keys/sections so upgrades never reject existing user files or
 //! silently change defaults.
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 use snip_settings::{
     AfterStop, FirstRun, GameHudMode, General, ImageFormat, MagnifierMode, ModeName, Notification,
     Online, PickerCopyFormat, Recording, RectangleZones, Screenshots, Settings, Shortcut,

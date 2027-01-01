@@ -1,7 +1,6 @@
 //! Overlay painting: pictures of a selection on a synthetic pattern.
 
 // Test helpers outside `#[test]` functions unwrap too.
-#![allow(clippy::unwrap_used)]
 
 use snip_geometry::{
     Bitmap, Layout, Mode, Monitor, MonitorId, Outcome, Point, Pointer, Rect, Region, Selection,
@@ -2088,7 +2087,10 @@ fn sheet(pictures: &[Bitmap], across: usize) -> Bitmap {
 }
 
 /// The whole overlay over the pattern with the selection's marks as `marks` has them.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reuse the scene as the marks and label animate"
+)]
 fn magnet_frame(
     target: &mut snip_render::Target,
     image: &Image,

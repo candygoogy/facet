@@ -246,8 +246,6 @@ pub fn name_from_mode(m: Mode) -> ModeName {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
-
     use super::*;
 
     fn args(s: &str) -> Vec<String> {

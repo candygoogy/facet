@@ -1,8 +1,6 @@
 //! The video writer, the remux at Stop and the clip inspection, on clips made from the test
 //! pattern's marks on the graphics card. No screen: the frames are generated.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use std::path::Path;
 use std::time::{Duration, Instant};
 

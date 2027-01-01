@@ -7,7 +7,10 @@ use windows::Win32::Graphics::Dxgi::{
 };
 
 /// Keeps what [`list_graphics_ahead`] made until dropped, which waits for nothing.
-pub struct GraphicsAhead(#[allow(dead_code)] Option<Sender<()>>);
+pub struct GraphicsAhead(
+    #[expect(dead_code, reason = "dropping the sender releases the waiting thread")]
+    Option<Sender<()>>,
+);
 
 /// Asks Windows for the graphics cards (a DXGI factory) on a thread of its own: the first
 /// time in a process that takes 10 to 15 ms, and a window library then asks for it on the UI
@@ -47,8 +50,6 @@ fn list_graphics_cards() -> windows::core::Result<(IDXGIFactory6, IDXGIAdapter)>
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
-
     use std::sync::mpsc::RecvTimeoutError;
     use std::time::Duration;
 

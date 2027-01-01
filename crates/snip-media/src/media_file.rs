@@ -1,7 +1,7 @@
 //! Opening local media files. The URL resolver can reject a deep path
 //! even when the file is already openable by name.
 
-#![allow(unsafe_code)]
+#![expect(unsafe_code, reason = "deep paths need Media Foundation byte streams")]
 
 use std::path::Path;
 

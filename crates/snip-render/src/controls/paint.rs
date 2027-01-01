@@ -2351,7 +2351,6 @@ fn dividers_split_groups_inside_clusters_only() {
     }
 }
 #[test]
-#[allow(clippy::unwrap_used)]
 fn accessibility_picker_uses_highlight_text_for_the_value_and_format() {
     use crate::contrast::{DESERT, NIGHT_SKY};
     use crate::{Backend, Renderer, color_picker_bar};

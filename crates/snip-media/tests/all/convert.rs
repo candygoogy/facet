@@ -1,8 +1,6 @@
 //! HDR to normal colours on the graphics card, checked against the CPU oracle
 //! `snip_capture::scrgb_to_srgb8`. Offscreen: no window, no screen.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use snip_capture::scrgb_to_srgb8;
 use snip_media::{GraphicsDevice, hdr_to_sdr};
 use windows::Win32::Graphics::Direct3D11::{

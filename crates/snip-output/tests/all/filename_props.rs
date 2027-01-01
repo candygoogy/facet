@@ -1,8 +1,6 @@
 //! Property tests for capture file-name generation, collision numbering, and format detection
 //! (`snip_output::names` and `snip_output::save::format_of`).
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};

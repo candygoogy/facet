@@ -1,7 +1,6 @@
 //! The "copied" toast: placement (pure), and pictures on the software backend.
 
 // Test helpers outside `#[test]` functions unwrap too.
-#![allow(clippy::unwrap_used)]
 
 use crate::common::{paint_offscreen, rect};
 use snip_geometry::{Bitmap, Size};

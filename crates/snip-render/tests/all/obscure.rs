@@ -2,7 +2,6 @@
 //! on the software backend, over made-up pictures (never a capture).
 
 // Test helpers outside `#[test]` functions unwrap too.
-#![allow(clippy::unwrap_used)]
 
 use crate::common::{monitor, p, paint_offscreen, rect};
 use snip_draw::{

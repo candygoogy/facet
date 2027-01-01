@@ -1,6 +1,9 @@
 //! Types every media task shares: the error, the graphics device and the source frame.
 
-#![allow(unsafe_code)]
+#![expect(
+    unsafe_code,
+    reason = "the encoder shares a D3D11 device via Media Foundation"
+)]
 
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};

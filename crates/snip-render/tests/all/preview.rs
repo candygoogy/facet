@@ -1,7 +1,6 @@
 //! Corner card: placement and picture (pure), and pictures on the software backend.
 
 // Test helpers outside `#[test]` functions unwrap too.
-#![allow(clippy::unwrap_used)]
 
 use crate::common::{default_accent, paint_offscreen, rect};
 use snip_geometry::{Bitmap, Rect, Size};

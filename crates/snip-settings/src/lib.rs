@@ -4,7 +4,7 @@
 #![deny(unsafe_code)]
 
 pub mod frame;
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "settings writes take a named Win32 mutex")]
 mod lock;
 mod paths;
 mod schema;

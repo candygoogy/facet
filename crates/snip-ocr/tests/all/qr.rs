@@ -1,7 +1,6 @@
 //! QR reading on codes drawn by `qrcodegen` into the picture, so no picture files are kept.
 
 // Test helpers outside `#[test]` functions unwrap too.
-#![allow(clippy::unwrap_used)]
 
 use std::sync::mpsc;
 use std::time::Duration;

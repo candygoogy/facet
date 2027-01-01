@@ -331,7 +331,6 @@ fn parameter_sets(t: &IMFMediaType) -> Option<(Vec<u8>, u64)> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use std::path::PathBuf;
     use std::time::Duration;

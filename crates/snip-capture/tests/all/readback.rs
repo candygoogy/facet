@@ -5,7 +5,6 @@
 //! turn it on).
 
 // The helpers below are test code too, outside `#[test]` functions.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::time::{Duration, Instant};
 

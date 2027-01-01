@@ -1,7 +1,5 @@
 //! System sound through the real speakers. Never the microphone (decision D3).
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]
-
 use std::process::Command;
 use std::time::Duration;
 

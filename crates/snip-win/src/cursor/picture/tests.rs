@@ -1,8 +1,6 @@
 //! Only cursors we create, drawn into memory. Neither the live pointer nor its owner
 //! participates in these tests.
 
-#![allow(clippy::unwrap_used)]
-
 use super::*;
 use windows::Win32::UI::WindowsAndMessaging::CreateIconFromResourceEx;
 

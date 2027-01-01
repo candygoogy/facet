@@ -870,7 +870,10 @@ fn use_downscaled_blur(key: SurfaceKey) -> bool {
 /// full-resolution surface with the same recipe and blur sigma whose area contains
 /// `needed_area`, since `D2D1Border(Mirror)` mirrors the entire `source` bitmap and every
 /// interior sample is identical.
-#[allow(clippy::type_complexity)]
+#[expect(
+    clippy::type_complexity,
+    reason = "plain and dimmed brushes share a scale and offset"
+)]
 fn surface(
     s: &mut State,
     source: &ID2D1Bitmap1,
@@ -1177,7 +1180,11 @@ fn paint_into(
 /// layer and the tint over it, reusing `fx`'s cached Direct2D effects and any matching-size
 /// target surfaces in `pool`. Large high-sigma panels route through a 0.25x downscaled blur
 /// and upscale seamlessly via the returned brush scale and offset.
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    reason = "build only missing targets and return their shared scale and offset"
+)]
 fn build_surface_variants(
     ctx: &ID2D1DeviceContext,
     fx: &AcrylicEffects,
@@ -1514,7 +1521,6 @@ fn noise(s: &mut State) -> Result<ID2D1BitmapBrush1, WinError> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use snip_geometry::{Bitmap, Size};
 

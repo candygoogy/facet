@@ -210,8 +210,6 @@ pub fn of_this_process(hwnd: isize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
-
     use super::*;
 
     const OTHER: isize = 0x1234;

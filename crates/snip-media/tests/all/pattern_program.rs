@@ -1,7 +1,5 @@
 //! `pattern.exe` on the screen, for the desktop tests: they capture it, never the real desktop.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::thread;

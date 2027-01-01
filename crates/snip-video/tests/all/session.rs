@@ -1,7 +1,5 @@
 //! The recording session's states (pure: no window, no recording).
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use std::path::PathBuf;
 
 use snip_ipc::{MicState, PixelRect, RecState, RecordJob, StopReason, Target};

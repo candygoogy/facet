@@ -1,8 +1,6 @@
 //! The recording finished in place at Stop (V1) against the Media Foundation copy, on clips
 //! made from the test pattern on the graphics card. No screen: the frames are generated.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use std::os::windows::fs::FileExt;
 use std::path::Path;
 use std::time::Duration;

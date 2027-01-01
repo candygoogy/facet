@@ -223,8 +223,6 @@ impl State {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
-
     use snip_capture::Frozen;
     use snip_geometry::{Bitmap, Layout, Monitor, MonitorId, Rect};
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_TAB};
