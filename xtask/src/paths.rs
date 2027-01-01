@@ -38,7 +38,7 @@ pub fn scan_text(text: &str) -> Vec<(usize, String)> {
 
 /// Scans `bytes` for local workspace paths, skipping binary files (NUL byte in the first
 /// 8 KiB or invalid UTF-8), matching `git grep -I`.
-pub fn scan_bytes(path: &str, bytes: &[u8]) -> Vec<Leak> {
+pub(crate) fn scan_bytes(path: &str, bytes: &[u8]) -> Vec<Leak> {
     let probe_len = bytes.len().min(8192);
     if bytes[..probe_len].contains(&0) {
         return Vec::new();
