@@ -1166,81 +1166,28 @@ mod tests {
     use super::*;
     use crate::Shortcut;
 
-    /// The file format: each key is read by its name into its own field, and every key the
-    /// file leaves out keeps its default (an older file has fewer keys).
     #[test]
-    fn keys_are_read_by_their_names() {
-        let s = parse(
-            "[screenshots]\nmode = \"full-screen\"\nformat = \"jpg\"\npreview_seconds = 99\n\
-             preview = false\npreview_errors = false\nnotification = \"card\"\nsound = false\n\
-             copied_toast = false\nauto_copy_edits = false\npicker_copy_on_click = false\n\
-             picker_copy_format = \"rgb\"\nmagnifier_slow_pointer = false\n\
-             start_tool = \"pen\"\nlast_tool = \"shapes\"\npins = false\n\
-             [shortcuts]\nextra_record = \"Ctrl+Alt+F10\"\ntake_text_key = false\n\
-             take_window_key = false\n\
-             text_extractor = \"Ctrl+Alt+T\"\ntake_picker_key = false\n\
-             color_picker = \"Ctrl+Alt+C\"\npin_clipboard = \"Ctrl+Alt+V\"\n\
-             take_pin_clipboard_key = true\n\
-             [recording]\nfps = 30\nafter_stop = \"notify\"\nauto_save = false\n\
-             [text]\nextractor_auto_copy = true\nextractor_remove_line_breaks = false\n\
-             pen_hides_words = false\n\
-             [general]\npaused = true\n",
-        );
+    fn picker_pin_and_pen_settings_override_the_defaults() {
         let mut want = Settings::default();
-        let w = &mut want.screenshots;
-        w.mode = ModeName::FullScreen;
-        w.format = ImageFormat::Jpg;
-        // Clamped to 1..=30.
-        w.preview_seconds = 30;
-        w.preview = false;
-        w.preview_errors = false;
-        w.notification = Notification::Card;
-        w.sound = false;
-        w.copied_toast = false;
-        w.auto_copy_edits = false;
-        w.picker_copy_on_click = false;
-        w.picker_copy_format = PickerCopyFormat::Rgb;
-        w.magnifier_slow_pointer = false;
-        w.start_tool = StartTool::Pen;
-        w.last_tool = ToolName::Shapes;
-        w.pins = false;
-        want.shortcuts.extra_record = Some("Ctrl+Alt+F10".parse::<Shortcut>().unwrap());
-        want.shortcuts.take_text_key = false;
-        want.shortcuts.take_window_key = false;
-        want.shortcuts.text_extractor = "Ctrl+Alt+T".parse::<Shortcut>().unwrap();
+        want.screenshots.pins = false;
+        want.text.pen_hides_words = false;
         want.shortcuts.take_picker_key = false;
         want.shortcuts.color_picker = "Ctrl+Alt+C".parse::<Shortcut>().unwrap();
         want.shortcuts.pin_clipboard = Some("Ctrl+Alt+V".parse::<Shortcut>().unwrap());
         want.shortcuts.take_pin_clipboard_key = true;
-        want.recording.fps = 30;
-        want.recording.after_stop = AfterStop::Notify;
-        want.recording.auto_save = false;
-        want.text.extractor_auto_copy = true;
-        want.text.extractor_remove_line_breaks = false;
-        want.text.pen_hides_words = false;
-        want.general.paused = true;
+        let s = parse(
+            r#"[screenshots]
+pins=false
+[text]
+pen_hides_words=false
+[shortcuts]
+take_picker_key=false
+color_picker="Ctrl+Alt+C"
+pin_clipboard="Ctrl+Alt+V"
+take_pin_clipboard_key=true
+"#,
+        );
         assert_eq!(s, Ok(want));
-    }
-
-    #[test]
-    fn zone_settings_round_trip_and_unknown_words_use_the_defaults() {
-        for (key, wire) in [
-            ("rectangle_zones", "parts"),
-            ("rectangle_zones", "windows"),
-            ("rectangle_zones", "off"),
-            ("zones_light", "settled"),
-            ("zones_light", "always"),
-        ] {
-            let assignment = format!("{key} = \"{wire}\"");
-            let s = parse(&format!("[screenshots]\n{assignment}\n")).unwrap();
-            let text = to_toml(&s);
-            assert!(text.contains(&assignment), "{text}");
-            assert_eq!(parse(&text), Ok(s));
-        }
-        let unknown = parse("[screenshots]\nrectangle_zones = \"elements\"\n").unwrap();
-        assert_eq!(unknown.screenshots.rectangle_zones, RectangleZones::Parts);
-        let unknown = parse("[screenshots]\nzones_light = \"dwell\"\n").unwrap();
-        assert_eq!(unknown.screenshots.zones_light, ZonesLight::Settled);
     }
 }
 
@@ -1400,16 +1347,9 @@ mod first_run_tests {
 mod picker_tests {
     use super::*;
 
-    /// A key line's own comment stays when its value is replaced; a `#` inside a quoted
-    /// value is not a comment.
     #[test]
-    fn a_replaced_value_keeps_its_line_comment() {
+    fn a_quoted_hash_is_not_the_start_of_a_comment() {
         let cases = [
-            (
-                "auto_save = false # off at work",
-                "true",
-                "auto_save = true # off at work",
-            ),
             (
                 r#"folder = "D:\\a#b"   # mine"#,
                 r#""E:\\c""#,

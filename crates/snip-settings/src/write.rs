@@ -566,7 +566,7 @@ mod tests {
     fn only_the_edited_lines_change() {
         let dir = scratch("lines");
         let file = dir.join("settings.toml");
-        let before = "# my notes\r\n[general]\r\ntray_icon = true\r\nmy_own = 7\r\n\r\n[screenshots]\r\n# the mode\r\nmode = \"rectangle\"\r\nsound = false\r\n";
+        let before = "# my notes\r\n[general]\r\ntray_icon = true\r\nmy_own = 7\r\n\r\n[screenshots]\r\n# the mode\r\nmode = \"rectangle\" # default mode\r\nsound = false\r\n";
         std::fs::write(&file, before).expect("seed");
         let got = write_values(&file, &[set("screenshots", "mode", "\"window\"")], |s| {
             s.screenshots.mode == ModeName::Window

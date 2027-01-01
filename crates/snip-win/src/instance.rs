@@ -622,15 +622,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn instance_arguments_keep_empty_values_and_utf8_terminators() {
-        assert!(encode(&[]).is_empty());
-        let args = ["settings", "", "日本語", ""].map(str::to_owned);
-        let bytes = encode(&args);
-        assert_eq!(bytes, "settings\0\0日本語\0\0".as_bytes());
-        assert_eq!(decode(&bytes), args);
-    }
-
-    #[test]
     fn instance_names_match_the_window_and_both_mutexes() {
         for (name, label) in [
             ("snip", "snip-instance-snip"),
@@ -724,7 +715,9 @@ mod tests {
     #[test]
     fn forward_to_running_reaches_a_running_copy_or_says_none_runs() {
         let name = format!("forward-test-{}", std::process::id());
-        let words = vec!["settings".to_owned(), "about".to_owned()];
+        let words = ["settings", "", "日本語", "about", ""]
+            .map(str::to_owned)
+            .to_vec();
         assert!(!forward_to_running(&name, &words).unwrap(), "no copy yet");
 
         let Launch::First(guard) = single_instance(&name, &[]).unwrap() else {

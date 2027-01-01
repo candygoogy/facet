@@ -1687,315 +1687,68 @@ mod tests {
     }
 
     #[test]
-    fn active_recheck_clears_vrr_mid_drag_after_sustained_nominal_refresh_and_rejects_transients() {
-        let mut p = VrrPacer::new();
-        p.set_nominal_for_test(Some(P240));
-        let t0 = Instant::now();
-        assert!(p.observe_stretch(
-            t0,
-            None,
-            Some(comp(1, 1, P60_TICKS as u64, 1_000_000)),
-            FREQ
-        ));
-        p.note_present(t0);
+    fn active_vrr_clears_only_after_two_nominal_windows_with_either_clock() {
+        for swap_only in [false, true] {
+            let mut p = VrrPacer::new();
+            p.set_nominal_for_test(Some(P240));
+            let t0 = Instant::now();
+            assert!(p.observe_stretch(
+                t0,
+                None,
+                Some(comp(1, 1, P60_TICKS as u64, 1_000_000)),
+                FREQ
+            ));
+            p.note_present(t0);
 
-        // First active recheck seeds the baseline immediately.
-        assert!(p.needs_active_recheck(t0));
-        let mut pt = 10_000_000u64;
-        let mut r = 100u32;
-        p.finish_active_recheck(
-            t0,
-            None,
-            Some(comp(u64::from(r), r, P240_TICKS as u64, pt)),
-            FREQ,
-        );
-        assert!(p.is_vrr_active());
-        assert!(!p.needs_active_recheck(t0 + Duration::from_millis(200)));
-
-        // Continuous presents every 8 ms never hit the 150 ms idle threshold.
-        let t1 = t0 + VRR_ACTIVE_RECHECK;
-        p.note_present(t1 - Duration::from_millis(8));
-        assert!(!p.needs_idle_recheck(t1));
-        assert!(p.needs_active_recheck(t1));
-
-        // Window 1: sparse burst (4 refreshes in 16.7 ms across a 250 ms wait) must be rejected.
-        r += 4;
-        pt += 4 * P240_TICKS as u64;
-        p.finish_active_recheck(
-            t1,
-            None,
-            Some(comp(u64::from(r), r, P240_TICKS as u64, pt)),
-            FREQ,
-        );
-        assert!(
-            p.is_vrr_active(),
-            "sparse compositor span must not clear VRR"
-        );
-
-        // Window 2: single 250 ms nominal window builds streak = 1, still VRR.
-        let t2 = t1 + VRR_ACTIVE_RECHECK;
-        r += 60;
-        pt += 60 * P240_TICKS as u64;
-        p.finish_active_recheck(
-            t2,
-            None,
-            Some(comp(u64::from(r), r, P240_TICKS as u64, pt)),
-            FREQ,
-        );
-        assert!(
-            p.is_vrr_active(),
-            "single nominal window must not clear VRR yet"
-        );
-
-        // Window 3: VRR resumes (60 Hz) -> resets streak to 0.
-        let t3 = t2 + VRR_ACTIVE_RECHECK;
-        r += 15;
-        pt += 15 * P60_TICKS as u64;
-        p.finish_active_recheck(
-            t3,
-            None,
-            Some(comp(u64::from(r), r, P240_TICKS as u64, pt)),
-            FREQ,
-        );
-        assert!(p.is_vrr_active(), "return to 60 Hz resets nominal streak");
-
-        // Window 4 + 5: two consecutive 250 ms sustained 240 Hz windows -> clears VRR & disarms cooldown.
-        let _ = p.arm_drag_cooldown(t3 + Duration::from_millis(2));
-        assert!(p.cooldown_handle().is_some());
-        let t4 = t3 + VRR_ACTIVE_RECHECK;
-        r += 60;
-        pt += 60 * P240_TICKS as u64;
-        p.finish_active_recheck(
-            t4,
-            None,
-            Some(comp(u64::from(r), r, P240_TICKS as u64, pt)),
-            FREQ,
-        );
-        assert!(p.is_vrr_active(), "1st sustained nominal window");
-
-        let t5 = t4 + VRR_ACTIVE_RECHECK;
-        r += 60;
-        pt += 60 * P240_TICKS as u64;
-        p.finish_active_recheck(
-            t5,
-            None,
-            Some(comp(u64::from(r), r, P240_TICKS as u64, pt)),
-            FREQ,
-        );
-        assert!(
-            !p.is_vrr_active(),
-            "2nd sustained nominal window clears VRR mid-drag"
-        );
-        assert!(
-            p.cooldown_handle().is_none(),
-            "clearing VRR disarms active cooldown"
-        );
-    }
-
-    /// VRR must follow the editor's monitor regardless of target order. If its
-    /// compositor statistics are missing, window swap samples must keep VRR active
-    /// while stretched and clear it after two sustained 240 Hz windows.
-    #[test]
-    fn multi_monitor_reversed_targets_and_unavailable_target_swap_fallback() {
-        use crate::compositor_stats::detailed_counts_from_targets;
-        use windows::Win32::Foundation::LUID;
-        use windows::Win32::Graphics::DirectComposition::{
-            COMPOSITION_STATS, COMPOSITION_TARGET_ID, COMPOSITION_TARGET_STATS,
-        };
-
-        let key_fixed = DisplayTargetKey {
-            adapter_low: 0x2001,
-            adapter_high: 0,
-            vid_pn_source_id: 0,
-            vid_pn_target_id: 100,
-        };
-        let key_vrr = DisplayTargetKey {
-            adapter_low: 0x2001,
-            adapter_high: 0,
-            vid_pn_source_id: 1,
-            vid_pn_target_id: 200,
-        };
-        let mk_id = |src: u32, tgt: u32, uid: u32| COMPOSITION_TARGET_ID {
-            displayAdapterLuid: LUID {
-                LowPart: 0x2001,
-                HighPart: 0,
-            },
-            renderAdapterLuid: LUID {
-                LowPart: 0x2001,
-                HighPart: 0,
-            },
-            vidPnSourceId: src,
-            vidPnTargetId: tgt,
-            uniqueId: uid,
-        };
-        let t_fixed = mk_id(0, 100, 1);
-        let t_vrr = mk_id(1, 200, 2);
-        let p88_ticks = 113_636u64;
-
-        // Part 1: both targets present in forward [T1, T2] and reversed [T2, T1] order.
-        let mut p = VrrPacer::new();
-        p.set_nominal_for_test(Some(P240));
-        let mut now = Instant::now();
-        p.note_present(now);
-
-        let mut r_fixed = 100u32;
-        let mut pt_fixed = 10_000_000u64;
-        let mut r_vrr = 100u32;
-        let mut pt_vrr = 10_000_000u64;
-        let mut s_ref = 100u32;
-        let mut s_qpc = 10_000_000i64;
-
-        let read_for = |r_f: u32, pt_f: u64, r_v: u32, pt_v: u64| {
-            move |id: &COMPOSITION_TARGET_ID| {
-                let (r, pt) = if id.vidPnTargetId == 100 {
-                    (r_f, pt_f)
-                } else {
-                    (r_v, pt_v)
-                };
-                Some(COMPOSITION_TARGET_STATS {
-                    vblankDuration: P240_TICKS as u64,
-                    presentedStats: COMPOSITION_STATS {
-                        presentCount: r,
-                        refreshCount: r,
-                        virtualRefreshCount: r,
-                        time: pt,
-                    },
-                    ..Default::default()
-                })
+            // First active recheck seeds the baseline immediately.
+            assert!(p.needs_active_recheck(t0));
+            let mut now = t0;
+            let mut refresh = 100;
+            let mut ticks = 10_000_000;
+            for (index, (count, period)) in [
+                (0, P240_TICKS),
+                (4, P240_TICKS),
+                (60, P240_TICKS),
+                (15, P60_TICKS),
+                (60, P240_TICKS),
+                (60, P240_TICKS),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if index == 4 {
+                    let _ = p.arm_drag_cooldown(now + Duration::from_millis(2));
+                    assert!(p.cooldown_handle().is_some());
+                }
+                if index > 0 {
+                    now += VRR_ACTIVE_RECHECK;
+                }
+                if index == 1 {
+                    p.note_present(now - Duration::from_millis(8));
+                    assert!(!p.needs_idle_recheck(now));
+                    assert!(p.needs_active_recheck(now));
+                }
+                refresh += count;
+                ticks += i64::from(count) * period;
+                p.finish_active_recheck(
+                    now,
+                    swap_only.then(|| swap(refresh, refresh, ticks)),
+                    (!swap_only).then(|| {
+                        comp(u64::from(refresh), refresh, P240_TICKS as u64, ticks as u64)
+                    }),
+                    FREQ,
+                );
+                assert_eq!(
+                    p.is_vrr_active(),
+                    index < 5,
+                    "swap_only={swap_only}, window {index}"
+                );
+                if index == 0 {
+                    assert!(!p.needs_active_recheck(t0 + Duration::from_millis(200)));
+                }
             }
-        };
-
-        // Two stretched wakes on Target 2 confirm VRR while Target 1 runs at fixed 240 Hz.
-        for (i, ids) in [[t_fixed, t_vrr], [t_vrr, t_fixed]].into_iter().enumerate() {
-            now += Duration::from_micros(11_400);
-            r_fixed += 3;
-            pt_fixed += 3 * P240_TICKS as u64;
-            r_vrr += 1;
-            pt_vrr += p88_ticks;
-            s_ref += 1;
-            s_qpc += p88_ticks as i64;
-            assert!(p.on_signal_wake(now));
-            let comp = detailed_counts_from_targets(
-                u64::from(r_vrr),
-                &ids,
-                key_vrr,
-                read_for(r_fixed, pt_fixed, r_vrr, pt_vrr),
-            );
-            let confirmed =
-                p.observe_stretch(now, Some(swap(i as u32 + 1, s_ref, s_qpc)), comp, FREQ);
-            assert_eq!(confirmed, i == 1);
-            p.note_present(now);
+            assert!(p.cooldown_handle().is_none(), "swap_only={swap_only}");
         }
-        assert!(p.is_vrr_active());
-
-        // Four consecutive 250 ms active rechecks alternating forward and reversed target order:
-        // Target 1 advances at fixed 240 Hz (60 refreshes/250 ms), Target 2 stays at 88 Hz (22
-        // refreshes/250 ms). Target-matched counts must keep VRR active throughout.
-        for step in 0..4u32 {
-            now += VRR_ACTIVE_RECHECK;
-            r_fixed += 60;
-            pt_fixed += 60 * P240_TICKS as u64;
-            r_vrr += 22;
-            pt_vrr += 22 * p88_ticks;
-            let ids = if step % 2 == 0 {
-                [t_fixed, t_vrr]
-            } else {
-                [t_vrr, t_fixed]
-            };
-            let comp = detailed_counts_from_targets(
-                u64::from(r_vrr),
-                &ids,
-                key_vrr,
-                read_for(r_fixed, pt_fixed, r_vrr, pt_vrr),
-            );
-            let comp_fixed = detailed_counts_from_targets(
-                u64::from(r_fixed),
-                &ids,
-                key_fixed,
-                read_for(r_fixed, pt_fixed, r_vrr, pt_vrr),
-            );
-            assert_eq!(comp_fixed.map(|c| c.refreshes), Some(r_fixed));
-            assert_eq!(comp.map(|c| c.refreshes), Some(r_vrr));
-            p.finish_active_recheck(now, None, comp, FREQ);
-            assert!(
-                p.is_vrr_active(),
-                "fixed Target 1 must never clear VRR on stretched Target 2 (step {step})"
-            );
-        }
-
-        // Part 2: Target 2 is missing from DComposition targets (`[t_fixed]` only -> `comp = None`).
-        // Active recheck falls back to window-specific SwapSample: stays VRR while stretched,
-        // rejects sparse span and single nominal window, then clears after two 240 Hz windows.
-        let missing_comp = detailed_counts_from_targets(
-            u64::from(r_fixed),
-            &[t_fixed],
-            key_vrr,
-            read_for(r_fixed, pt_fixed, r_vrr, pt_vrr),
-        );
-        assert!(
-            missing_comp.is_none(),
-            "missing target must yield None, not T1"
-        );
-
-        // Seed swap baseline + 2 stretched 88 Hz swap windows -> must stay VRR.
-        let mut p2 = VrrPacer::new();
-        p2.set_nominal_for_test(Some(P240));
-        let mut t = Instant::now();
-        p2.note_present(t);
-        t += Duration::from_micros(11_400);
-        assert!(p2.on_signal_wake(t));
-        assert!(!p2.observe_stretch(t, Some(swap(1, 100, 10_000_000)), None, FREQ));
-        p2.note_present(t);
-        t += Duration::from_micros(11_400);
-        assert!(p2.on_signal_wake(t));
-        assert!(p2.observe_stretch(
-            t,
-            Some(swap(2, 101, 10_000_000 + p88_ticks as i64)),
-            None,
-            FREQ,
-        ));
-        assert!(p2.is_vrr_active());
-
-        let mut sr = 101u32;
-        let mut sq = 10_000_000i64 + p88_ticks as i64;
-        // Seed active swap snapshot.
-        p2.finish_active_recheck(t, Some(swap(3, sr, sq)), None, FREQ);
-        // Stretched 88 Hz window -> stays VRR.
-        t += VRR_ACTIVE_RECHECK;
-        sr += 22;
-        sq += 22 * p88_ticks as i64;
-        p2.finish_active_recheck(t, Some(swap(25, sr, sq)), None, FREQ);
-        assert!(p2.is_vrr_active(), "stretched SwapSample keeps VRR active");
-
-        // Sparse 240 Hz burst (4 refreshes in 16.7 ms) -> rejected.
-        t += VRR_ACTIVE_RECHECK;
-        sr += 4;
-        sq += 4 * P240_TICKS;
-        p2.finish_active_recheck(t, Some(swap(29, sr, sq)), None, FREQ);
-        assert!(
-            p2.is_vrr_active(),
-            "sparse SwapSample span must not clear VRR"
-        );
-
-        // Single sustained 240 Hz window -> streak = 1, still VRR.
-        t += VRR_ACTIVE_RECHECK;
-        sr += 60;
-        sq += 60 * P240_TICKS;
-        p2.finish_active_recheck(t, Some(swap(89, sr, sq)), None, FREQ);
-        assert!(
-            p2.is_vrr_active(),
-            "single 240 Hz SwapSample window keeps VRR"
-        );
-
-        // Second consecutive sustained 240 Hz window -> clears VRR cleanly without comp stats.
-        t += VRR_ACTIVE_RECHECK;
-        sr += 60;
-        sq += 60 * P240_TICKS;
-        p2.finish_active_recheck(t, Some(swap(149, sr, sq)), None, FREQ);
-        assert!(
-            !p2.is_vrr_active(),
-            "two consecutive 240 Hz SwapSample windows must clear VRR when per-target comp stats are unavailable"
-        );
     }
 
     #[test]

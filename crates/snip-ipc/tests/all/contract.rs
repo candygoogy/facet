@@ -32,16 +32,7 @@ fn check_core_frame(frame: &[u8], raw: &str) -> Vec<u8> {
 }
 
 #[test]
-fn prepare_update_requires_an_explicit_quit_choice() {
-    let request = Request::PrepareUpdate {
-        quit: false,
-        sent: 42,
-    };
-    let body = check_core_frame(
-        &encode_request(&request),
-        r#"{"type":"PrepareUpdate","quit":false,"sent":42}"#,
-    );
-    assert_eq!(decode_request(&body), Ok(request));
+fn prepare_update_rejects_missing_fields_and_invalid_timestamps() {
     assert!(decode_request(br#"{"type":"PrepareUpdate"}"#).is_err());
     assert!(decode_request(br#"{"type":"PrepareUpdate","sent":42}"#).is_err());
     assert!(decode_request(br#"{"type":"PrepareUpdate","quit":true}"#).is_err());
@@ -52,7 +43,14 @@ fn prepare_update_requires_an_explicit_quit_choice() {
 
 #[test]
 fn v013_core_requests_decode_to_expected_values() {
-    let cases: [(&str, Request); 17] = [
+    let cases: [(&str, Request); 18] = [
+        (
+            r#"{"type":"PrepareUpdate","quit":false,"sent":42}"#,
+            Request::PrepareUpdate {
+                quit: false,
+                sent: 42,
+            },
+        ),
         (
             r#"{"type":"Capture","mode":null,"delay_seconds":0}"#,
             Request::Capture {

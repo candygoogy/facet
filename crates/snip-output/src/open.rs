@@ -1768,6 +1768,11 @@ mod tests {
                 started.elapsed()
             );
         }
+        for name in ["più.png", "a猫.png", "olé.v1.jpg", "🧁.bmp", "àè.webp"] {
+            assert!(!is_device_or_reserved_path(Path::new(name)), "{name}");
+        }
+        assert!(is_device_or_reserved_path(Path::new(r"\\?\più\photo.png")));
+        assert!(is_device_or_reserved_path(Path::new("lpt9.png")));
 
         // Even if a non-disk handle (like NUL) reached handle validation, GetFileType rejects it.
         let nul = File::open("NUL").unwrap();
@@ -2012,15 +2017,6 @@ mod tests {
         let mut cursor = std::io::Cursor::new(blob.as_slice());
         assert_eq!(inspect_jpeg(&mut cursor), Err(OpenError::Broken));
         assert!(cursor.position() <= MAX_JPEG_HEADER_SCAN + 2);
-    }
-
-    #[test]
-    fn unicode_names_are_not_dos_devices() {
-        for name in ["più.png", "a猫.png", "olé.v1.jpg", "🧁.bmp", "àè.webp"] {
-            assert!(!is_device_or_reserved_path(Path::new(name)), "{name}");
-        }
-        assert!(is_device_or_reserved_path(Path::new(r"\\?\più\photo.png")));
-        assert!(is_device_or_reserved_path(Path::new("lpt9.png")));
     }
 
     #[test]

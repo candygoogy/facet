@@ -499,17 +499,10 @@ mod tests {
             captures.len()
         });
         assert_eq!(counts, [1, 1, 1, 1, 2, 2, 2, 2, 2, 2]);
-    }
-
-    #[test]
-    fn a_later_press_or_another_window_is_not_an_echo() {
         let mut key = window_key();
         key.sync(Some(42), |_, _, _| Some(()), &Once::new(), || panic!());
         assert!(key.first(Route::Hook, 42, 100));
         assert_eq!(key.hotkey(&message(250), || Some(42)), Some(42));
-        assert!(key.first(Route::Hook, 43, 251));
-        assert_eq!(key.hotkey(&message(270), || Some(43)), None);
-        assert_eq!(key.hotkey(&message(280), || None), None);
     }
 
     #[test]

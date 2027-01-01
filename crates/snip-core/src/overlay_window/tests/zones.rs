@@ -823,9 +823,8 @@ fn zone_breadcrumb_names_the_window_by_its_app() {
 }
 
 #[test]
-fn zone_breadcrumb_goes_1_2_s_after_the_last_step_and_where_no_zone_is_lit() {
-    let overlay = overlay_with_zones(false, RectangleZones::Parts);
-    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+fn breadcrumb_expires_or_fades_in_place_when_the_lit_zone_changes() {
+    let overlay = button_lit();
     assert!(overlay.state.borrow_mut().zone_wheel(120));
     let shown = Instant::now();
     overlay
@@ -840,6 +839,23 @@ fn zone_breadcrumb_goes_1_2_s_after_the_last_step_and_where_no_zone_is_lit() {
     assert!(hint(&overlay).is_some());
     overlay.state.borrow_mut().on_move(at(1000, 650), false);
     assert_eq!(hint(&overlay), None);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(pane()));
+    let shown = hint_rect(&overlay).expect("the wheel step shows its breadcrumb");
+
+    // Off the pane, onto the window around it: another zone lights by hover.
+    overlay.state.borrow_mut().on_move(at(700, 400), false);
+    assert_eq!(lit(&overlay), Some(window()));
+    let s = overlay.state.borrow();
+    let s = s.session.as_ref().unwrap();
+    assert!(
+        s.hint.is_none(),
+        "the breadcrumb named the pane, not the window"
+    );
+    let leaving = s.hint_leaving.as_ref().expect("it fades out");
+    assert!(leaving.crumb.is_some());
+    assert_eq!(leaving.rect, shown, "it fades where it was");
 }
 
 #[test]
@@ -2911,25 +2927,4 @@ fn breadcrumb_flips_inside_at_top_edge_clamps_right_edge_and_stays_inside_full_m
         at_right.bottom, right_label.bottom as i32,
         "right-edge breadcrumb still sits above the corner at the size-label gap"
     );
-}
-
-#[test]
-fn hover_to_another_zone_fades_the_breadcrumb_where_it_was() {
-    let overlay = button_lit();
-    assert!(overlay.state.borrow_mut().zone_wheel(120));
-    assert_eq!(lit(&overlay), Some(pane()));
-    let shown = hint_rect(&overlay).expect("the wheel step shows its breadcrumb");
-
-    // Off the pane, onto the window around it: another zone lights by hover.
-    overlay.state.borrow_mut().on_move(at(700, 400), false);
-    assert_eq!(lit(&overlay), Some(window()));
-    let s = overlay.state.borrow();
-    let s = s.session.as_ref().unwrap();
-    assert!(
-        s.hint.is_none(),
-        "the breadcrumb named the pane, not the window"
-    );
-    let leaving = s.hint_leaving.as_ref().expect("it fades out");
-    assert!(leaving.crumb.is_some());
-    assert_eq!(leaving.rect, shown, "it fades where it was");
 }

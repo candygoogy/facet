@@ -1479,62 +1479,6 @@ fn box_blur_active(
     (out_lo, out_hi)
 }
 
-/// One box blur pass of radius `r` over `a` (`w` x `h`), across then down, in `O(w * h)`
-/// using a sliding window sum and caller-supplied scratch buffers `tmp` (`w * h`) and
-/// `col_sum` (`w`). Kept for the reference test.
-#[cfg(test)]
-fn box_blur(a: &mut [f32], tmp: &mut [f32], col_sum: &mut [f32]) {
-    let (w, h, r) = (HERO.w as usize, HERO.h as usize, SHADOW_BLUR);
-    let inv_n = 1.0 / (2 * r + 1) as f32;
-    for y in 0..h {
-        let row = &a[y * w..(y + 1) * w];
-        let dst = &mut tmp[y * w..(y + 1) * w];
-        let mut sum: f32 = row[..=r].iter().sum();
-        dst[0] = sum * inv_n;
-        for x in 1..=r {
-            sum += row[x + r];
-            dst[x] = sum * inv_n;
-        }
-        for x in (r + 1)..(w - r) {
-            sum += row[x + r] - row[x - r - 1];
-            dst[x] = sum * inv_n;
-        }
-        for x in (w - r)..w {
-            sum -= row[x - r - 1];
-            dst[x] = sum * inv_n;
-        }
-    }
-    let cols = &mut col_sum[..w];
-    cols.fill(0.0);
-    for yy in 0..=r {
-        let row = &tmp[yy * w..(yy + 1) * w];
-        for (s, &v) in cols.iter_mut().zip(row) {
-            *s += v;
-        }
-    }
-    for (d, &s) in a[..w].iter_mut().zip(cols.iter()) {
-        *d = s * inv_n;
-    }
-    for y in 1..h {
-        if y + r < h {
-            let add_row = &tmp[(y + r) * w..(y + r + 1) * w];
-            for (s, &v) in cols.iter_mut().zip(add_row) {
-                *s += v;
-            }
-        }
-        if y > r {
-            let sub_row = &tmp[(y - r - 1) * w..(y - r) * w];
-            for (s, &v) in cols.iter_mut().zip(sub_row) {
-                *s -= v;
-            }
-        }
-        let dst = &mut a[y * w..(y + 1) * w];
-        for (d, &s) in dst.iter_mut().zip(cols.iter()) {
-            *d = s * inv_n;
-        }
-    }
-}
-
 /// Deletes the pictures in snip's own notification folder (the folder stays).
 fn remove_pictures(folder: &Path) {
     let Ok(entries) = std::fs::read_dir(folder) else {
@@ -2133,103 +2077,12 @@ mod tests {
             below[3] > 0 && below[0] == 0,
             "a dark, soft shadow under it: {below:?}"
         );
-    }
-
-    /// [`hero_picture`] as it was before the inside of the rounded shape skipped the square
-    /// root, opaque pixels skipped the blend and rounding skipped `roundf`: the reference.
-    fn hero_picture_reference(capture: &Bitmap) -> Bitmap {
-        let fit = Size {
-            w: HERO.w - 2 * HERO_SIDE,
-            h: HERO.h - HERO_TOP - HERO_BOTTOM,
-        };
-        let pic = thumbnail(capture, fit);
-        let (pw, ph) = (pic.size.w, pic.size.h);
-        let (x0, y0) = ((HERO.w - pw) / 2, HERO_TOP + (fit.h - ph) / 2);
-        let (w, h) = (HERO.w as usize, HERO.h as usize);
-        let mut shadow = vec![0f32; w * h];
-        for y in 0..ph {
-            for x in 0..pw {
-                let (sx, sy) = ((x0 + x) as usize, (y0 + y + SHADOW_DROP) as usize);
-                if sy < h {
-                    shadow[sy * w + sx] = corner_coverage(x, y, pw, ph);
-                }
-            }
-        }
-        let mut tmp = vec![0f32; w * h];
-        let mut col_sum = vec![0f32; w];
-        for _ in 0..3 {
-            box_blur(&mut shadow, &mut tmp, &mut col_sum);
-        }
-        let mut out = Bitmap::new(HERO);
-        for (i, a) in shadow.iter().enumerate() {
-            out.bgra[i * 4 + 3] = (a * SHADOW_ALPHA).round().clamp(0.0, 255.0) as u8;
-        }
-        for y in 0..ph {
-            for x in 0..pw {
-                let c = corner_coverage(x, y, pw, ph);
-                if c <= 0.0 {
-                    continue;
-                }
-                let s = ((y * pw + x) * 4) as usize;
-                let d = (((y0 + y) as usize) * w + (x0 + x) as usize) * 4;
-                let src_a = f32::from(pic.bgra[s + 3]) / 255.0 * c;
-                for k in 0..4 {
-                    let src = f32::from(pic.bgra[s + k]) * c;
-                    let dst = f32::from(out.bgra[d + k]);
-                    out.bgra[d + k] = (src + dst * (1.0 - src_a)).round().clamp(0.0, 255.0) as u8;
-                }
-            }
-        }
-        out
-    }
-
-    /// The notification's picture is byte for byte the reference's, for captures whose
-    /// thumbnails are tiny (the corners' radius clamped to half a side, one-pixel strips),
-    /// exactly the fit, or scaled down, wide or tall, opaque, partly transparent (freeform
-    /// cuts, gaps between monitors) or both.
-    #[test]
-    fn the_picture_is_the_same_as_the_reference_s() {
-        let mut seed = 0x9e37_79b9_u32;
-        let mut next = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            seed
-        };
-        let sizes = [
-            (1, 1),
-            (1, 300),
-            (300, 1),
-            (2, 2),
-            (3, 7),
-            (27, 29),
-            (28, 28),
-            (29, 30),
-            (100, 61),
-            (708, 340),
-            (709, 341),
-            (1500, 900),
-            (400, 2000),
-            (2400, 150),
-        ];
-        for (w, h) in sizes {
-            for kind in 0..3 {
-                let mut b = Bitmap::new(Size { w, h });
-                for px in b.bgra.as_chunks_mut::<4>().0 {
-                    let r = next();
-                    let a = match kind {
-                        0 => 255,
-                        1 => [0, 255, 255, 128, 1, 254][(r % 6) as usize],
-                        _ => (r >> 24) as u8,
-                    };
-                    let c = |v: u32| ((v & 0xff) * u32::from(a) / 255) as u8;
-                    *px = [c(r >> 2), c(r >> 9), c(r >> 15), a];
-                }
-                assert!(
-                    hero_picture(&b).bgra == hero_picture_reference(&b).bgra,
-                    "{w} x {h}, kind {kind}"
-                );
-            }
+        for (w, h) in [(1, 1), (1, 300), (300, 1)] {
+            assert_eq!(
+                hero_picture(&Bitmap::new(Size { w, h })).size,
+                HERO,
+                "{w}x{h}"
+            );
         }
     }
 

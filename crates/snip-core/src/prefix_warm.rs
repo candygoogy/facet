@@ -69,15 +69,8 @@ mod tests {
         assert!(!w.on_prefix(at(1)));
         assert!(!w.on_prefix(at(14)));
         assert!(w.on_prefix(at(15)));
-    }
-
-    #[test]
-    fn a_capture_counts_as_drawing_until_it_ends() {
-        let mut w = PrefixWarm::default();
         w.on_turn(true, || at(100));
-        // The overlay (or an editor, the toast...) is up: never warm.
         assert!(!w.on_prefix(at(200)));
-        // Closed at 300 s: the next capture within 15 s finds everything warm.
         w.on_turn(false, || at(300));
         w.on_turn(false, || at(301));
         assert!(!w.on_prefix(at(310)));

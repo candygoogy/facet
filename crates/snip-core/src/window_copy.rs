@@ -162,26 +162,8 @@ mod tests {
         // Disarmed after the toast: a later copy shows nothing.
         assert!(!w.is_armed());
         assert_eq!(w.on_update(t0 + Duration::from_millis(90), true), None);
-    }
-
-    #[test]
-    fn past_the_wait_nothing_shows_and_pressing_again_restarts_it() {
-        let t0 = Instant::now();
-        let mut w = WindowCopyWatch::default();
         w.arm(t0, AREA);
         assert_eq!(w.on_update(t0 + WINDOW_COPY_WAIT * 2, true), None);
-        assert!(!w.is_armed());
-        let t1 = t0 + WINDOW_COPY_WAIT * 3;
-        w.arm(t1, AREA);
-        w.arm(t1 + Duration::from_millis(500), AREA);
-        assert_eq!(
-            w.on_update(t1 + Duration::from_millis(1400), true),
-            Some((t1 + Duration::from_millis(500), AREA)),
-            "the second press restarted the wait"
-        );
-        w.arm(t1, AREA);
-        w.disarm();
-        assert!(!w.is_armed());
     }
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {

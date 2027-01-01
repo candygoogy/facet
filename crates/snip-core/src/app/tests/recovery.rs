@@ -1345,6 +1345,11 @@ fn session_end_protects_a_failed_picture_until_resolved() {
         p.app.serve_editors();
         assert!(p.app.editors.is_empty());
         assert_eq!(p.app.waiting.recovery.pending.len(), 1);
+        assert_eq!(
+            EndBlock::default().query(UNSAVED_EDITORS.get(), 0x8000_0000_u32 as i32 as isize),
+            EndAnswer::Block { set_reason: true },
+            "logoff with pin={pin}"
+        );
         let mut block = EndBlock::default();
         assert_eq!(
             block.query(UNSAVED_EDITORS.get(), ENDSESSION_CRITICAL),

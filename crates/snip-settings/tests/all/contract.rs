@@ -277,17 +277,12 @@ fn enum_wire_names_stay_stable() {
         ("ctrl", MagnifierMode::Ctrl),
         ("auto", MagnifierMode::Auto),
     ] {
-        let s = parse(&format!(
-            "[screenshots]\nselection_magnifier = \"{wire}\"\n"
-        ))
-        .unwrap();
-        assert_eq!(s.screenshots.selection_magnifier, want);
+        let assignment = format!("selection_magnifier = \"{wire}\"");
+        let s = parse(&format!("[screenshots]\n{assignment}\n")).unwrap();
+        assert_eq!(s.screenshots.selection_magnifier, want, "{wire}");
         let text = to_toml(&s);
-        assert!(
-            text.contains(&format!("selection_magnifier = \"{wire}\"")),
-            "{text}"
-        );
-        assert_eq!(parse(&text), Ok(s));
+        assert!(text.contains(&assignment), "{assignment}");
+        assert_eq!(parse(&text), Ok(s), "{assignment}");
     }
 
     for (wire, want) in [
@@ -326,5 +321,18 @@ fn enum_wire_names_stay_stable() {
     ] {
         let s = parse(&format!("[recording]\ngame_hud = \"{wire}\"\n")).unwrap();
         assert_eq!(s.recording.game_hud, want);
+    }
+    for (key, wire) in [
+        ("rectangle_zones", "parts"),
+        ("rectangle_zones", "windows"),
+        ("rectangle_zones", "off"),
+        ("zones_light", "settled"),
+        ("zones_light", "always"),
+    ] {
+        let assignment = format!("{key} = \"{wire}\"");
+        let s = parse(&format!("[screenshots]\n{assignment}\n")).unwrap();
+        let text = to_toml(&s);
+        assert!(text.contains(&assignment), "{assignment}");
+        assert_eq!(parse(&text), Ok(s), "{assignment}");
     }
 }

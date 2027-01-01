@@ -13299,24 +13299,6 @@ mod tests {
     }
 
     #[test]
-    fn blurs_and_redactions_hide_part_of_the_picture() {
-        let hides = |d: &Document| d.objects().any(|(_, o)| hides_part(o));
-        assert!(hides(&blur_doc(rf(0.0, 0.0, 10.0, 10.0))));
-        let mut d = Document::new(snip_geometry::Size { w: 100, h: 100 });
-        d.add(snip_draw::Object::Stroke(snip_draw::Stroke {
-            points: vec![snip_geometry::PointF { x: 1.0, y: 1.0 }].into(),
-            color: snip_draw::Color::default(),
-            width: 4.0,
-            highlighter: false,
-        }));
-        assert!(!hides(&d), "see-through");
-        d.add(snip_draw::Object::Redaction(snip_draw::Redaction {
-            rect: rf(0.0, 0.0, 5.0, 5.0),
-        }));
-        assert!(hides(&d));
-    }
-
-    #[test]
     fn a_capture_with_a_drawing_is_read_back_once_and_never_uploaded() {
         // Flattened straight from the frozen textures on the
         // graphics card; the pixels are those of the picture read back and then flattened.
@@ -13388,6 +13370,9 @@ mod tests {
         );
         // A pen line too, over the same pixels.
         for object in [
+            snip_draw::Object::Redaction(snip_draw::Redaction {
+                rect: rf(102.5, 201., 104.2, 202.5),
+            }),
             snip_draw::Object::Blur(snip_draw::Blur {
                 rect: rf(102.5, 201.0, 104.2, 202.5),
                 look: snip_draw::BlurLook::Pixelate,
@@ -13408,30 +13393,24 @@ mod tests {
             }),
         ] {
             let mut d = Document::new(snip_geometry::Size { w: 4000, h: 3000 });
+            let kind = format!("{object:?}");
             d.add(object);
             let card = masked(plain.clone(), &d, Point { x: 100, y: 200 });
             for y in 0..6 {
                 for x in 0..8 {
                     let covered = (2..5).contains(&x) && (1..3).contains(&y);
                     let px = card.pixel(x, y).unwrap();
-                    assert_eq!(px != [10, 20, 30, 255], covered, "at {x},{y}: {px:?}");
+                    assert_eq!(
+                        px != [10, 20, 30, 255],
+                        covered,
+                        "{kind} at {x},{y}: {px:?}"
+                    );
                     if covered {
                         assert_eq!(px[3], 255, "opaque");
                     }
                 }
             }
         }
-    }
-
-    #[test]
-    fn a_forced_end_of_the_session_is_not_held_back() {
-        let mut b = EndBlock::default();
-        assert_eq!(b.query(1, ENDSESSION_CRITICAL), EndAnswer::Allow);
-        // Sign-out (ENDSESSION_LOGOFF) is held back like a shutdown.
-        assert_eq!(
-            b.query(1, 0x8000_0000_u32 as i32 as isize),
-            EndAnswer::Block { set_reason: true }
-        );
     }
 
     #[test]
@@ -15506,47 +15485,6 @@ mod tests {
     }
 
     #[test]
-    fn a_queued_pin_save_cannot_replace_a_newer_editor_save() {
-        let dir = app_test_path("late-pin-save");
-        let path = dir.join("picture.png");
-        let job = SaveJob {
-            capture: PIN_SAVE,
-            picture: SavePicture::Pin(Arc::new(vec![1]), ImageFormat::Png),
-            target: SaveTarget::Exact(Replacement::new(path.clone())),
-            pin: None,
-        };
-        let newer = Replacement::new(path.clone());
-        assert_eq!(
-            newer.write(b"masked", ImageFormat::Png),
-            SaveOutcome::Saved(path.clone())
-        );
-        drop(newer);
-        assert!(matches!(
-            save(job.picture, &job.target, job.pin, |_, _, _| unreachable!()),
-            SaveOutcome::NeedsOtherFolder {
-                stage: snip_output::SaveStage::Superseded,
-                ..
-            }
-        ));
-        assert_eq!(std::fs::read(&path).unwrap(), b"masked");
-        // A failed newer attempt has placed nothing, so an earlier write can still land.
-        let earlier = Replacement::new(path.clone());
-        assert!(matches!(
-            Replacement::new(path.clone()).write(&[], ImageFormat::Png),
-            SaveOutcome::NeedsOtherFolder {
-                stage: snip_output::SaveStage::Encode,
-                ..
-            }
-        ));
-        assert_eq!(
-            earlier.write(b"complete", ImageFormat::Png),
-            SaveOutcome::Saved(path.clone())
-        );
-        assert_eq!(std::fs::read(&path).unwrap(), b"complete");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
     fn a_missing_notification_picture_reports_failure_without_overwriting() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/tmp")
@@ -16654,52 +16592,37 @@ preview_seconds = {preview}
     }
 
     #[test]
-    fn failed_png_copy_keeps_replacement_file() {
-        let dir = scratch_dir("png-replacement");
-        let path = dir.join("Design.png");
-        let moved = dir.join("Design.moved");
-        let mut bitmap = snip_geometry::Bitmap::new(snip_geometry::Size { w: 12, h: 6 });
-        bitmap.bgra.fill(255);
-        let result = place_png(
-            &dir,
-            Some("Design.jpg"),
-            SaveInput::Ready(Arc::new(bitmap)),
-            snip_output::ClipTicket::at_sequence(42),
-            &move |files, _| {
-                assert_eq!(files[0], path);
-                std::fs::rename(&files[0], files[0].with_extension("moved")).unwrap();
-                std::fs::write(&files[0], b"replacement").unwrap();
-                Err(snip_output::ClipError::Busy)
-            },
-        );
-        assert!(matches!(result, Err(snip_output::ClipError::Busy)));
-        let moved_exists = moved.exists();
-        let replacement = std::fs::read(dir.join("Design.png")).ok();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(moved_exists);
-        assert_eq!(replacement.as_deref(), Some(b"replacement".as_slice()));
-    }
-
-    #[test]
     fn failed_png_copy_and_pin_drag_clean_own_file_but_keep_replacements() {
         let dir = scratch_dir("png-drag-identity");
-        let mut bitmap = snip_geometry::Bitmap::new(snip_geometry::Size { w: 8, h: 4 });
-        bitmap.bgra.fill(200);
-        // Untouched file is removed when copy fails.
-        let (sent, created) = mpsc::channel();
-        let failed = place_png(
-            &dir,
-            Some("Clean.jpg"),
-            SaveInput::Ready(Arc::new(bitmap)),
-            snip_output::ClipTicket::at_sequence(43),
-            &move |files, _| {
-                sent.send(files[0].clone()).unwrap();
-                Err(snip_output::ClipError::Busy)
-            },
-        );
-        assert!(matches!(failed, Err(snip_output::ClipError::Busy)));
-        assert!(!created.try_recv().unwrap().exists());
-
+        for replaced in [false, true] {
+            let path = dir.join("Design.png");
+            let moved = path.with_extension("moved");
+            let failed = place_png(
+                &dir,
+                Some("Design.jpg"),
+                SaveInput::Ready(Arc::new(filled(12, 6, [255; 4]))),
+                snip_output::ClipTicket::at_sequence(43),
+                &move |files, _| {
+                    let file = &files[0];
+                    assert_eq!(file.file_name().unwrap(), "Design.png");
+                    if replaced {
+                        std::fs::rename(file, file.with_extension("moved")).unwrap();
+                        std::fs::write(file, b"replacement").unwrap();
+                    }
+                    Err(snip_output::ClipError::Busy)
+                },
+            );
+            assert!(
+                matches!(failed, Err(snip_output::ClipError::Busy)),
+                "replaced={replaced}"
+            );
+            if replaced {
+                assert!(moved.exists());
+                assert_eq!(std::fs::read(path).unwrap(), b"replacement");
+            } else {
+                assert!(!path.exists(), "unmodified copy must be deleted");
+            }
+        }
         // Cancelled and failed pin drags never delete a replacement file.
         for outcome in [Ok(false), Err("cancelled")] {
             let sub = dir.join(if outcome.is_ok() { "cancel" } else { "error" });

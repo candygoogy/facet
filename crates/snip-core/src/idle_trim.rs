@@ -159,6 +159,7 @@ mod tests {
         trim.mark_used();
         assert!(!trim.still_idle(false));
         assert_eq!(trim.on_turn(false), Timer::Set);
+        assert!(!trim.on_timer(true), "timer fired during drawing");
     }
 
     #[test]
@@ -167,15 +168,6 @@ mod tests {
         assert_eq!(t.on_turn(false), Timer::Set);
         assert_eq!(t.on_turn(true), Timer::Kill);
         assert_eq!(t.on_turn(true), Timer::Keep);
-        assert_eq!(t.on_turn(false), Timer::Set);
-        assert!(t.on_timer(false));
-    }
-
-    #[test]
-    fn a_timer_that_fires_while_in_use_trims_nothing_and_waits_for_the_next_idle_turn() {
-        let mut t = IdleTrim::default();
-        assert_eq!(t.on_turn(false), Timer::Set);
-        assert!(!t.on_timer(true));
         assert_eq!(t.on_turn(false), Timer::Set);
         assert!(t.on_timer(false));
     }

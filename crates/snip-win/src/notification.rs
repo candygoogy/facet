@@ -586,7 +586,7 @@ mod tests {
 
     #[test]
     fn the_toast_has_both_lines_the_picture_and_the_button() {
-        let path = Path::new(r"C:\Users\A B\AppData\Local\snip\notifications\1-7.png");
+        let path = Path::new(r"\\?\D:\x y\é#%.png");
         let xml = toast_xml(&ToastText {
             launch: "open:abc:7",
             title: "Screenshot copied to clipboard",
@@ -598,7 +598,7 @@ mod tests {
             xml,
             "<toast activationType=\"foreground\" launch=\"open:abc:7\"><visual>\
              <binding template=\"ToastGeneric\"><image placement=\"hero\" \
-             src=\"file:///C:/Users/A%20B/AppData/Local/snip/notifications/1-7.png\" \
+             src=\"file:///D:/x%20y/%C3%A9%23%25.png\" \
              alt=\"Captured screen area\"/><text>Screenshot copied to clipboard</text>\
              <text>Automatic save is turned off.</text></binding></visual><actions><action activationType=\"foreground\" \
              content=\"Mark up\" arguments=\"open:abc:7\"/></actions>\
@@ -622,14 +622,6 @@ mod tests {
             xml.matches("<text>").count(),
             1,
             "no empty second line: {xml}"
-        );
-    }
-
-    #[test]
-    fn file_addresses_encode_what_a_uri_cannot_hold() {
-        assert_eq!(
-            file_uri(Path::new(r"\\?\D:\x y\é#%.png")),
-            "file:///D:/x%20y/%C3%A9%23%25.png"
         );
     }
 }

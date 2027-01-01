@@ -3166,10 +3166,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn a_badge_stays_over_the_corner_across_monitors_but_out_of_a_gap() {
         let monitor = |id, bounds| Monitor {
             id: MonitorId(id),
             bounds,
@@ -3187,7 +3183,8 @@ mod tests {
             assert_eq!(badge_target(&placed, Some(&layout), corner), corner);
             assert_eq!(
                 badge_target(&placed, Some(&gap), corner),
-                corner.clamp_to(&SCREEN)
+                corner.clamp_to(&SCREEN),
+                "gap at {x}"
             );
         }
     }
@@ -3247,15 +3244,15 @@ mod tests {
     #[test]
     fn nudging_a_pin_stops_at_a_gap_but_crosses_a_shared_edge() {
         let (_pins, hwnd, s) = pin(100, 100, Point { x: 760, y: 100 });
-        let monitor = |id, bounds| Monitor {
+        let monitor = |id, bounds, scale_percent| Monitor {
             id: MonitorId(id),
             bounds,
-            scale_percent: 100,
+            scale_percent,
             hdr: false,
         };
         let right = rect(800, 300, 800, 600);
         s.screens.replace(Some(
-            Layout::new(vec![monitor(1, SCREEN), monitor(2, right)]).unwrap(),
+            Layout::new(vec![monitor(1, SCREEN, 100), monitor(2, right, 100)]).unwrap(),
         ));
         for _ in 0..5 {
             nudge(hwnd, &s, 10, 0);
@@ -3268,18 +3265,7 @@ mod tests {
             nudge(hwnd, &s, 10, 0);
         }
         assert_eq!(window_rect(hwnd), rect(810, 400, 100, 100));
-    }
-
-    #[test]
-    fn nudging_a_pin_stops_at_the_same_edge_as_dragging_it() {
-        let (_pins, hwnd, s) = pin(120, 80, Point { x: 700, y: 120 });
-        let right = rect(800, 300, 800, 600);
-        let monitor = |id, bounds, scale_percent| Monitor {
-            id: MonitorId(id),
-            bounds,
-            scale_percent,
-            hdr: false,
-        };
+        move_view(hwnd, &s, rect(700, 120, 120, 80), SCREEN);
         let layout = Layout::new(vec![monitor(1, SCREEN, 100), monitor(2, right, 200)]).unwrap();
         let drag = Drag {
             at: Point { x: 1, y: 1 },

@@ -9297,11 +9297,8 @@ mod tests {
         assert!(!s.whole || s.deferred, "painted, or its next frame comes");
     }
 
-    /// The unsaved question is a state of the window, not a modal call: it takes the keys
-    /// and the mouse while it asks (a click on the picture or another close does nothing),
-    /// Esc is Cancel, and Don't save closes without saving.
     #[test]
-    fn the_unsaved_question_asks_in_the_window_esc_cancels_and_don_t_save_closes() {
+    fn unsaved_question_allows_cancel_discard_or_save_on_enter() {
         let e = asking_editor(None);
         click_at(&e, Point { x: 5, y: 5 });
         send(&e, WM_CLOSE, 0, Point { x: 0, y: 0 });
@@ -9313,16 +9310,7 @@ mod tests {
         click_at(&e, centre(discard));
         assert!(!e.is_open(), "closed without saving");
         assert!(!e.blocks_update());
-    }
-
-    /// Enter is Save: with a file, the picture is saved over it and the window closes.
-    #[test]
-    fn enter_in_the_unsaved_question_saves_and_closes() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-unsaved-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fixtures::test_dir("unsaved");
         let file = dir.join("edited.png");
         let e = asking_editor(Some(file.clone()));
         press_key(&e, VK_RETURN.0);

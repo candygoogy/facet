@@ -2377,30 +2377,24 @@ pub(crate) mod tests {
             let _ = r.on_state(RecState::Discarded);
             assert!(!path.exists());
         }
+        let first = dir.join(file_name(Kind::Recording, at, "mp4"));
+        let alias = std::fs::canonicalize(&dir).unwrap();
+        let same_folder = r.clip_names.take(&alias, at);
+        let other_folder = r.clip_names.take(&dir.join("other"), at);
+        assert_ne!(same_folder.file_name(), first.file_name(), "same folder");
+        assert_eq!(
+            other_folder.file_name(),
+            first.file_name(),
+            "different folder"
+        );
+        r.clip_names.release(same_folder);
+        r.clip_names.release(other_folder);
+        std::fs::remove_dir(dir.join("other")).unwrap();
         at.second += 1;
         let fresh = r.clip_names.take(&dir, at);
         assert_eq!(fresh, dir.join(file_name(Kind::Recording, at, "mp4")));
-        std::fs::remove_file(fresh).unwrap();
-        std::fs::remove_dir(dir).unwrap();
-    }
-
-    #[test]
-    fn a_discarded_prepare_keeps_its_name_when_the_clock_goes_back() {
-        let dir = record_path(&format!("clock-{}", std::process::id()));
-        let mut r = quiet_recorder();
-        let at = LocalTime {
-            year: 2026,
-            month: 12,
-            day: 30,
-            hour: 10,
-            minute: 5,
-            second: 6,
-        };
-        let first = r.clip_names.take(&dir, at);
-        r.clip_names.release(first.clone());
-        let later = r.clip_names.take(&dir, LocalTime { second: 7, ..at });
-        r.clip_names.release(later);
-        // A forwarding launch left the same prepare worker running.
+        r.clip_names.release(fresh);
+        at.second -= 1;
         assert!(r.on_exit(0, u32::from(HELPER_FORWARDED_EXIT)).is_empty());
         let again = r.clip_names.take(&dir, at);
         r.clip_names.release(again.clone());
@@ -2411,31 +2405,6 @@ pub(crate) mod tests {
         std::fs::remove_dir(dir).unwrap();
         assert_ne!(again, first);
         assert_eq!(free, first);
-    }
-
-    #[test]
-    fn a_second_spelling_of_the_recordings_folder_keeps_pending_names() {
-        let dir = record_path(&format!("alias-{}", std::process::id()));
-        let mut names = ClipNames::default();
-        let at = LocalTime {
-            year: 2026,
-            month: 12,
-            day: 30,
-            hour: 11,
-            minute: 49,
-            second: 0,
-        };
-        let first = names.take(&dir, at);
-        names.release(first.clone());
-        let alias = std::fs::canonicalize(&dir).unwrap();
-        let same_folder = names.take(&alias, at);
-        let other_folder = names.take(&dir.join("other"), at);
-        std::fs::remove_file(&same_folder).unwrap();
-        std::fs::remove_file(&other_folder).unwrap();
-        std::fs::remove_dir(dir.join("other")).unwrap();
-        std::fs::remove_dir(dir).unwrap();
-        assert_ne!(same_folder.file_name(), first.file_name());
-        assert_eq!(other_folder.file_name(), first.file_name());
     }
 
     /// The same path may be free again after the user moves the previous recording.

@@ -392,10 +392,6 @@ mod tests {
             }
             assert!(silence.hung(work.0, at(120), || true));
         }
-    }
-
-    #[test]
-    fn a_stall_or_debugger_during_the_last_probe_restarts_the_clock() {
         let state = Work::MESSAGE.0;
         for after in [None, Some(Duration::from_secs(60))] {
             let mut silence = Silence::default();
@@ -407,7 +403,10 @@ mod tests {
                 now.set(after);
                 true
             };
-            assert!(!silence.hung(state, || now.get(), missed));
+            assert!(
+                !silence.hung(state, || now.get(), missed),
+                "after={after:?}"
+            );
             assert!(!silence.hung(state, at(16), || true));
         }
     }

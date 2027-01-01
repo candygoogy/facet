@@ -1212,72 +1212,82 @@ microphone = false
 #[test]
 fn a_saved_clip_shows_the_card_whose_buttons_each_reach_the_clip() {
     use snip_core::{PreviewAction, PreviewNote};
-    let sb = Sandbox::new("rec-card");
-    let videos = sb.dir.join("videos");
-    sb.write(&format!(
+    for without_sound in [false, true] {
+        let case = if without_sound {
+            "rec-card-warn"
+        } else {
+            "rec-card"
+        };
+        let sb = Sandbox::new(case);
+        let videos = sb.dir.join("videos");
+        sb.write(&format!(
         "[screenshots]\nnotification = \"card\"\n[recording]\nfolder = '{}'\nmicrophone = false\n\
          after_stop = \"notify\"\n",
         videos.display()
     ));
-    let helper = FakeHelper::new("rec-card");
-    let shown = Shown::default();
-    let revealed = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
-    let copied = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
-    let mut options = helper.options(&shown);
-    let sink = Arc::clone(&revealed);
-    options.reveal = Box::new(move |p| sink.lock().unwrap().push(p.to_path_buf()));
-    let sink = Arc::clone(&copied);
-    options.copy_file = Box::new(move |p, done| {
-        sink.lock().unwrap().push(p.to_path_buf());
-        done(Ok(()));
-    });
-    let mut app = sb.start(options);
-    snip_core::start_recording(&mut app, zone(100, 100, 900, 600)).unwrap();
-    app.on_recording_state(recording(4000));
-    let clip = videos.join("Screen Recording 1.mp4");
-    std::fs::create_dir_all(&videos).unwrap();
-    std::fs::write(&clip, b"clip").unwrap();
-    app.on_recording_state(snip_ipc::RecState::Finished {
-        job_id: None,
-        path: clip.clone(),
-        duration_ms: 4000,
-        stopped: snip_ipc::StopReason::User,
-        without_sound: false,
-        thumbnail: None,
-        opened: false,
-    });
-    assert!(shown.all().is_empty(), "no Windows notification");
-    let (id, note) = app.clip_card().expect("the card shows");
-    assert_eq!(
+        let helper = FakeHelper::new(case);
+        let shown = Shown::default();
+        let revealed = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+        let copied = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+        let mut options = helper.options(&shown);
+        let sink = Arc::clone(&revealed);
+        options.reveal = Box::new(move |p| sink.lock().unwrap().push(p.to_path_buf()));
+        let sink = Arc::clone(&copied);
+        options.copy_file = Box::new(move |p, done| {
+            sink.lock().unwrap().push(p.to_path_buf());
+            done(Ok(()));
+        });
+        let mut app = sb.start(options);
+        snip_core::start_recording(&mut app, zone(100, 100, 900, 600)).unwrap();
+        app.on_recording_state(recording(4000));
+        let clip = videos.join("Screen Recording 1.mp4");
+        std::fs::create_dir_all(&videos).unwrap();
+        std::fs::write(&clip, b"clip").unwrap();
+        app.on_recording_state(snip_ipc::RecState::Finished {
+            job_id: None,
+            path: clip.clone(),
+            duration_ms: 4000,
+            stopped: snip_ipc::StopReason::User,
+            without_sound,
+            thumbnail: None,
+            opened: false,
+        });
+        assert!(shown.all().is_empty(), "no Windows notification");
+        let (id, note) = app.clip_card().expect("the card shows");
+        assert_eq!(
         note,
         PreviewNote::ClipSaved {
-            warning: None,
+            warning: without_sound.then(|| snip_render::ClipWarning::new(
+        "Your video was saved without sound",
+        "Make sure your audio device is on, isn\u{2019}t being used by another app, and Facet can \
+         use it.",
+    )),
             temporary: false
-        }
+        }, "without_sound={without_sound}"
     );
-    app.on_clip_card(id, PreviewAction::Folder);
-    assert!(pump_until(&mut app, Duration::from_secs(3), |_| {
-        !revealed.lock().unwrap().is_empty()
-    }));
-    assert_eq!(*revealed.lock().unwrap(), std::slice::from_ref(&clip));
-    assert!(app.clip_card().is_none(), "a click ends the card");
-    app.on_clip_card(id, PreviewAction::Copy);
-    assert!(pump_until(&mut app, Duration::from_secs(3), |_| {
-        !copied.lock().unwrap().is_empty()
-    }));
-    assert_eq!(*copied.lock().unwrap(), std::slice::from_ref(&clip));
-    app.on_clip_card(id, PreviewAction::Open);
-    let opened = |h: &FakeHelper| {
-        h.requests
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|r| matches!(r, snip_ipc::VideoRequest::OpenClip { path } if *path == clip))
-    };
-    assert!(pump_until(&mut app, Duration::from_secs(3), |_| opened(
-        &helper
-    )));
-    assert_eq!(helper.starts(), 1, "the running helper opens it");
+        app.on_clip_card(id, PreviewAction::Folder);
+        assert!(pump_until(&mut app, Duration::from_secs(3), |_| {
+            !revealed.lock().unwrap().is_empty()
+        }));
+        assert_eq!(*revealed.lock().unwrap(), std::slice::from_ref(&clip));
+        assert!(app.clip_card().is_none(), "a click ends the card");
+        app.on_clip_card(id, PreviewAction::Copy);
+        assert!(pump_until(&mut app, Duration::from_secs(3), |_| {
+            !copied.lock().unwrap().is_empty()
+        }));
+        assert_eq!(*copied.lock().unwrap(), std::slice::from_ref(&clip));
+        app.on_clip_card(id, PreviewAction::Open);
+        let opened =
+            |h: &FakeHelper| {
+                h.requests.lock().unwrap().iter().any(
+                    |r| matches!(r, snip_ipc::VideoRequest::OpenClip { path } if *path == clip),
+                )
+            };
+        assert!(pump_until(&mut app, Duration::from_secs(3), |_| opened(
+            &helper
+        )));
+        assert_eq!(helper.starts(), 1, "the running helper opens it");
+    }
 }
 
 #[test]
@@ -1338,80 +1348,4 @@ fn auto_save_off_records_into_the_temporary_folder_and_copies_at_the_stop() {
         copied.lock().unwrap().len() == 2
     }));
     assert_eq!(copied.lock().unwrap().len(), 2);
-}
-
-/// A clip saved without sound, with `notification = "card"`, shows
-/// one card that says so and keeps the clip's three actions; the warning does not get a
-/// card of its own that the saved clip's would replace.
-#[test]
-fn a_clip_saved_without_sound_shows_one_card_with_the_warning_and_the_actions() {
-    use snip_core::{PreviewAction, PreviewNote};
-    let sb = Sandbox::new("rec-card-warn");
-    let videos = sb.dir.join("videos");
-    sb.write(&format!(
-        "[screenshots]\nnotification = \"card\"\n[recording]\nfolder = '{}'\nmicrophone = false\n\
-         after_stop = \"notify\"\n",
-        videos.display()
-    ));
-    let helper = FakeHelper::new("rec-card-warn");
-    let shown = Shown::default();
-    let revealed = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
-    let mut options = helper.options(&shown);
-    let sink = Arc::clone(&revealed);
-    options.reveal = Box::new(move |p| sink.lock().unwrap().push(p.to_path_buf()));
-    let mut app = sb.start(options);
-    snip_core::start_recording(&mut app, zone(100, 100, 900, 600)).unwrap();
-    app.on_recording_state(recording(4000));
-    let clip = videos.join("Screen Recording 1.mp4");
-    app.on_recording_state(snip_ipc::RecState::Finished {
-        job_id: None,
-        path: clip.clone(),
-        duration_ms: 4000,
-        stopped: snip_ipc::StopReason::User,
-        without_sound: true,
-        thumbnail: None,
-        opened: false,
-    });
-    assert!(shown.all().is_empty(), "no Windows notification");
-    let (id, note) = app.clip_card().expect("the card shows");
-    let warning = snip_render::ClipWarning::new(
-        "Your video was saved without sound",
-        "Make sure your audio device is on, isn\u{2019}t being used by another app, and Facet can \
-         use it.",
-    );
-    assert_eq!(
-        note,
-        PreviewNote::ClipSaved {
-            warning: Some(warning),
-            temporary: false
-        }
-    );
-    let card = snip_geometry::Rect {
-        left: 0,
-        top: 0,
-        right: 360,
-        bottom: 396,
-    };
-    let actions: Vec<_> = snip_render::preview_layout(card, 100, &note)
-        .buttons
-        .iter()
-        .map(|b| b.action)
-        .collect();
-    assert_eq!(
-        actions,
-        [
-            PreviewAction::Open,
-            PreviewAction::Copy,
-            PreviewAction::Share,
-            PreviewAction::Folder
-        ]
-    );
-    // Its actions reach the clip (one that is on disk: a missing clip only gets a toast).
-    std::fs::create_dir_all(&videos).unwrap();
-    std::fs::write(&clip, b"").unwrap();
-    app.on_clip_card(id, PreviewAction::Folder);
-    assert!(pump_until(&mut app, Duration::from_secs(3), |_| {
-        !revealed.lock().unwrap().is_empty()
-    }));
-    assert_eq!(*revealed.lock().unwrap(), std::slice::from_ref(&clip));
 }

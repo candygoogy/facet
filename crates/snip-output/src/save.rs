@@ -956,6 +956,19 @@ mod tests {
             assert_eq!(std::fs::read(&target).unwrap(), b"two");
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         }
+        let earlier = Replacement::new(target.clone());
+        assert!(matches!(
+            Replacement::new(target.clone()).write(&[], ImageFormat::Png),
+            SaveOutcome::NeedsOtherFolder {
+                stage: SaveStage::Encode,
+                ..
+            }
+        ));
+        assert_eq!(
+            earlier.write(b"complete", ImageFormat::Png),
+            SaveOutcome::Saved(target.clone())
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"complete");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

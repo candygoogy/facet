@@ -1070,45 +1070,51 @@ thread_local! {
     static FOCUS_SETS: Cell<u32> = const { Cell::new(0) };
 }
 
-/// The helper's switch went through and the window is in front: its answer leaves the focus
-/// to the activation (no `SetFocus` on the UI thread) and the session has the focus; should
-/// the focus not come, the watch sets it.
 #[test]
-fn the_helpers_answer_leaves_the_focus_to_the_activation() {
-    let overlay = overlay_for_focus(Activation::Focused, false);
-    TAKES.set(0);
-    FOCUS_SETS.set(0);
-    let target = overlay.state.borrow().windows[0].hwnd;
-    FRONT.set(target.0 as isize);
-    {
-        let mut state = overlay.state.borrow_mut();
-        state.foreground = || FRONT.get();
-        state.take_foreground = |_| {
-            TAKES.set(TAKES.get() + 1);
-            true
-        };
-        state.set_focus = |_| FOCUS_SETS.set(FOCUS_SETS.get() + 1);
-        let session_id = state.session.as_ref().unwrap().session_id;
-        state.foreground_pending = Some(ForegroundPending {
-            generation: 7,
-            session_id,
-            target,
-            shown_over: GAME,
-            since: Instant::now(),
-            attempts: 1,
-            purpose: ForegroundPurpose::Show,
-            over_game: false,
-            reply: snip_win::ForegroundReplySlot::new(),
-        });
-        state.on_foreground_done(7, true);
-        assert!(state.session.as_ref().unwrap().had_focus);
+fn desktop_focus_falls_back_inline_only_when_the_helper_fails() {
+    thread_local! { static FREED: Cell<u32> = const { Cell::new(0) }; }
+    for set in [true, false] {
+        FREED.set(0);
+        let overlay = overlay_for_focus(Activation::Focused, false);
+        TAKES.set(0);
+        FOCUS_SETS.set(0);
+        let target = overlay.state.borrow().windows[0].hwnd;
+        FRONT.set(if set { target.0 as isize } else { GAME });
+        {
+            let mut state = overlay.state.borrow_mut();
+            state.foreground = || FRONT.get();
+            state.free_clip = || FREED.set(FREED.get() + 1);
+            state.take_foreground = |hwnd| {
+                FRONT.set(hwnd);
+                TAKES.set(TAKES.get() + 1);
+                true
+            };
+            state.set_focus = |_| FOCUS_SETS.set(FOCUS_SETS.get() + 1);
+            let session_id = state.session.as_ref().unwrap().session_id;
+            state.foreground_pending = Some(ForegroundPending {
+                generation: 7,
+                session_id,
+                target,
+                shown_over: GAME,
+                since: Instant::now(),
+                attempts: 1,
+                purpose: ForegroundPurpose::Show,
+                over_game: false,
+                reply: snip_win::ForegroundReplySlot::new(),
+            });
+            state.on_foreground_done(7, set);
+            assert!(
+                state.session.as_ref().unwrap().had_focus,
+                "helper set={set}"
+            );
+            assert_eq!(TAKES.get(), u32::from(!set), "helper set={set}");
+            assert_eq!(FREED.get(), 1, "helper set={set}");
+        }
+        overlay.state.borrow_mut().repair_focus();
+        assert_eq!(FOCUS_SETS.get(), 1);
+        // It came: nothing to do.
+        overlay.state.borrow_mut().focus_now = || FRONT.get();
+        overlay.state.borrow_mut().repair_focus();
+        assert_eq!(FOCUS_SETS.get(), 1);
     }
-    assert_eq!(TAKES.get(), 0, "not taken on the UI thread");
-    // The focus did not come (the test's `GetFocus` says none): the watch sets it.
-    overlay.state.borrow_mut().repair_focus();
-    assert_eq!(FOCUS_SETS.get(), 1);
-    // It came: nothing to do.
-    overlay.state.borrow_mut().focus_now = || FRONT.get();
-    overlay.state.borrow_mut().repair_focus();
-    assert_eq!(FOCUS_SETS.get(), 1);
 }

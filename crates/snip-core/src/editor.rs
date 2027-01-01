@@ -668,6 +668,9 @@ mod tests {
     fn auto_copy_waits_for_the_copy_on_its_way_and_takes_the_newest() {
         let mut a = AutoCopy::default();
         a.note(Effect::Changed);
+        assert!(!a.settle(false, false));
+        assert!(!a.answered());
+        a.note(Effect::Changed);
         assert!(a.settle(true, false));
         // Two more steps while the first copy is on its way: one copy after it.
         a.note(Effect::Changed);
@@ -678,16 +681,5 @@ mod tests {
         // That one answers with nothing new: none more.
         assert!(!a.answered());
         assert!(!a.settle(true, false));
-    }
-
-    #[test]
-    fn auto_copy_off_copies_nothing() {
-        let mut a = AutoCopy::default();
-        a.note(Effect::Changed);
-        assert!(!a.settle(false, false));
-        assert!(!a.answered());
-        // Turned on later, the next step is copied, not the old ones.
-        a.note(Effect::Changed);
-        assert!(a.settle(true, false));
     }
 }

@@ -300,36 +300,26 @@ mod tests {
     }
 
     #[test]
-    fn a_held_recorded_key_cannot_send_a_repeat_without_its_key_up() {
+    fn after_the_end_new_presses_pass_and_the_keys_taken_come_up_silently() {
         let mut c = CaptureState::new();
+        c.on_event(LWIN, true, false);
+        c.on_event(SHIFT, true, false);
         assert_eq!(
             c.on_event(S, true, false),
             Action::Swallow(Some((0x53, true)))
         );
         c.end();
-        assert_eq!(c.on_event(S, true, true), Action::Pass);
-        assert_eq!(c.on_event(S, true, false), Action::Swallow(None));
-        assert_eq!(c.on_event(S, false, false), Action::Swallow(None));
-        assert!(c.finished());
-        // A fresh press after release belongs to the foreground program.
-        assert_eq!(c.on_event(S, true, false), Action::Pass);
-        assert_eq!(c.on_event(S, false, false), Action::Pass);
-    }
-
-    #[test]
-    fn after_the_end_new_presses_pass_and_the_keys_taken_come_up_silently() {
-        let mut c = CaptureState::new();
-        c.on_event(LWIN, true, false);
-        c.on_event(SHIFT, true, false);
-        c.on_event(S, true, false);
-        c.end();
         assert!(!c.finished());
         // A new key goes to Windows; the keys taken come up unseen, and silently.
         assert_eq!(c.on_event(0x41, true, false), Action::Pass);
+        assert_eq!(c.on_event(S, true, true), Action::Pass);
+        assert_eq!(c.on_event(S, true, false), Action::Swallow(None));
         assert_eq!(c.on_event(S, false, false), Action::Swallow(None));
         assert_eq!(c.on_event(SHIFT, false, false), Action::Swallow(None));
         assert!(!c.finished());
         assert_eq!(c.on_event(LWIN, false, false), Action::Swallow(None));
         assert!(c.finished());
+        assert_eq!(c.on_event(S, true, false), Action::Pass);
+        assert_eq!(c.on_event(S, false, false), Action::Pass);
     }
 }
