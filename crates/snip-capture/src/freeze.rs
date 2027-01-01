@@ -841,11 +841,13 @@ impl Frozen {
                     Some(&picture.bgra),
                 )?;
                 // As the worker does, with the pointer anywhere in its part. The app gives
-                // up on a graphics card that is late; a test asks until it has answered.
+                // up on a graphics card that is late; a test gives it far longer.
+                let until = Instant::now() + Duration::from_secs(30);
                 let parts = parts.map_err(CleanFit::Whole).and_then(|p| {
                     loop {
                         match check_parts(&gpu, &frozen, &texture, p, p) {
-                            Err(CleanFit::Kept("the pictures could not be compared")) => {}
+                            Err(CleanFit::Kept("the pictures could not be compared"))
+                                if Instant::now() < until => {}
                             fit => break fit,
                         }
                     }
