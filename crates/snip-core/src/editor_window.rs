@@ -14362,14 +14362,10 @@ mod tests {
         let mut ops = BackoffForeignOps {
             reads: std::collections::VecDeque::from([GAME, GAME, GAME, FOREIGN]),
         };
-        let (set, post, observed) = snip_win::run_foreground_helper_for_test(&req, &mut ops);
+        let (set, post) = snip_win::run_foreground_helper_for_test(&req, &mut ops);
         assert!(!set);
         assert!(post, "worker must still post reply on foreign abort");
-        assert_eq!(observed, FOREIGN);
-        assert_eq!(
-            req.reply.load().map(|r| r.observed_foreground),
-            Some(FOREIGN)
-        );
+        assert_eq!(req.reply.load().unwrap().observed, [GAME, FOREIGN]);
         // Game returns before the UI processes `on_foreground_done`: editor must NOT retry.
         FG.set(GAME);
         e.state.borrow_mut().on_foreground_done(req.wparam, set);

@@ -1453,7 +1453,7 @@ fn trapped_pointer_after_exhausted_show_retries_uses_helper_and_preserves_refusa
     // free_clip, and must preserve the screenshot refusal action (instant monitor capture).
     while let Some(req) = REQS.with(|q| q.borrow_mut().pop()) {
         let mut ops = RefusingForeground::game();
-        let (set, post, _) = snip_win::run_foreground_helper_for_test(&req, &mut ops);
+        let (set, post) = snip_win::run_foreground_helper_for_test(&req, &mut ops);
         assert!(!set && post);
         overlay
             .state
@@ -2752,7 +2752,6 @@ fn stale_cancelled_reply_never_undoes_newer_promotion_and_close_retains_target_u
     show_req.reply.store(snip_win::ForegroundReply {
         set: true,
         observed: [GAME, overlay_hwnd].into(),
-        observed_foreground: overlay_hwnd,
     });
 
     // User triggers promotion (gen 2) over GAME.
@@ -3507,9 +3506,9 @@ fn worker_observed_foreign_switch_during_backoff_cancels_even_after_game_returns
         assert!(QUEUED.with(|q| q.borrow().is_empty()));
 
         // Run the REAL production helper job: pre-check sees GAME, attach fails, backoff sees
-        // OTHER -> worker aborts and writes `observed_foreground = OTHER` to `req.reply`.
+        // OTHER -> worker aborts and writes it to `req.reply`.
         let mut ops = RefusingForeground::switch_during_backoff(OTHER);
-        let (set, post, observed) = snip_win::run_foreground_helper_for_test(&req, &mut ops);
+        let (set, post) = snip_win::run_foreground_helper_for_test(&req, &mut ops);
         assert!(
             !set,
             "{label}: worker must not claim success on foreign abort"
@@ -3518,10 +3517,9 @@ fn worker_observed_foreign_switch_during_backoff_cancels_even_after_game_returns
             post,
             "{label}: worker must post reply so UI observes the foreign switch"
         );
-        assert_eq!(observed, OTHER, "{label}: worker must report OTHER");
         assert_eq!(
-            req.reply.load().map(|r| r.observed_foreground),
-            Some(OTHER),
+            req.reply.load().unwrap().observed,
+            [GAME, OTHER],
             "{label}: req.reply must carry OTHER to the UI thread"
         );
 
@@ -3624,7 +3622,6 @@ fn unknown_zero_full_screen_open_never_binds_or_adopts_foreign_app() {
         let reply = snip_win::ForegroundReply {
             set: false,
             observed: [OTHER].into(),
-            observed_foreground: OTHER,
         };
         assert!(
             st.validate_final_worker_refusal(&fake_pending, Some(&reply))
@@ -4008,7 +4005,6 @@ fn desktop_show_and_helper_reply_make_no_extra_foreground_reads() {
     req.reply.store(snip_win::ForegroundReply {
         set: true,
         observed: [DESKTOP_APP, overlay_hwnd].into(),
-        observed_foreground: overlay_hwnd,
     });
     FG.set(overlay_hwnd);
     FG_CALLS.set(0);
@@ -4527,7 +4523,6 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                 slot.store(snip_win::ForegroundReply {
                     set: false,
                     observed: [GAME, FOREIGN].into(),
-                    observed_foreground: FOREIGN,
                 });
             }
             false
@@ -4662,7 +4657,6 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                             req.reply.store(snip_win::ForegroundReply {
                                 set: true,
                                 observed: [DESKTOP_APP, overlay_hwnd].into(),
-                                observed_foreground: overlay_hwnd,
                             });
                             drop(req);
                             FG.set(overlay_hwnd);
@@ -4840,7 +4834,6 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                         p.reply.store(snip_win::ForegroundReply {
                             set: false,
                             observed: [GAME, FOREIGN].into(),
-                            observed_foreground: FOREIGN,
                         });
                         overlay
                             .state
@@ -4858,7 +4851,6 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                         p.reply.store(snip_win::ForegroundReply {
                             set: false,
                             observed: [GAME].into(),
-                            observed_foreground: GAME,
                         });
                         {
                             let mut st = overlay.state.borrow_mut();
@@ -4890,7 +4882,6 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                         p.reply.store(snip_win::ForegroundReply {
                             set: true,
                             observed: [GAME, overlay_hwnd].into(),
-                            observed_foreground: overlay_hwnd,
                         });
                         {
                             let mut st = overlay.state.borrow_mut();
@@ -4936,7 +4927,6 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                         clean_slot.store(snip_win::ForegroundReply {
                             set: false,
                             observed: [GAME].into(),
-                            observed_foreground: GAME,
                         });
                         let next_gen = st.foreground_generation + 99;
                         st.cancelled_foreground.push_back(CancelledForeground {
@@ -5095,7 +5085,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                             stole_foreign: false,
                             set_landed: false,
                         };
-                        let (set, post, _) =
+                        let (set, post) =
                             snip_win::run_foreground_helper_for_test(&req, &mut ops);
                         prop_assert!(set && post && ops.set_landed);
                         FG.set(overlay_hwnd);
@@ -5124,7 +5114,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                             stole_foreign: false,
                             set_landed: false,
                         };
-                        let (set, post, _) =
+                        let (set, post) =
                             snip_win::run_foreground_helper_for_test(&req, &mut ops);
                         prop_assert!(set && post && ops.set_landed);
                         FG.set(overlay_hwnd);
@@ -5232,7 +5222,6 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                             req_next.reply.store(snip_win::ForegroundReply {
                                 set: true,
                                 observed: [GAME, overlay_hwnd].into(),
-                                observed_foreground: overlay_hwnd,
                             });
                             FG.set(overlay_hwnd);
                             LAST_FG_READ.set(overlay_hwnd);
@@ -5244,7 +5233,6 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                         old_slot.store(snip_win::ForegroundReply {
                             set: false,
                             observed: [GAME, FOREIGN].into(),
-                            observed_foreground: FOREIGN,
                         });
                         overlay
                             .state
@@ -5302,7 +5290,6 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                             req_next2.reply.store(snip_win::ForegroundReply {
                                 set: true,
                                 observed: [GAME, overlay_hwnd].into(),
-                                observed_foreground: overlay_hwnd,
                             });
                             FG.set(overlay_hwnd);
                             LAST_FG_READ.set(overlay_hwnd);
@@ -5314,7 +5301,6 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                         esc_slot.store(snip_win::ForegroundReply {
                             set: false,
                             observed: [GAME, FOREIGN].into(),
-                            observed_foreground: FOREIGN,
                         });
                         overlay
                             .state
@@ -5342,7 +5328,6 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                         p.reply.store(snip_win::ForegroundReply {
                             set: false,
                             observed: [GAME].into(),
-                            observed_foreground: GAME,
                         });
                         st.on_down(at(100, 100));
                         prop_assert!(
@@ -5812,7 +5797,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                                     set_landed: false,
                                 },
                             };
-                            let (set, post, observed) =
+                            let (set, post) =
                                 snip_win::run_foreground_helper_for_test(&req, &mut ops);
                             if req.over_game {
                                 prop_assert!(
@@ -5833,11 +5818,10 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                                 FG.set(next);
                                 LAST_FG_READ.set(next);
                             }
-                            let saw_foreign = observed == FOREIGN
-                                || req
-                                    .reply
-                                    .load()
-                                    .is_some_and(|r| r.observed.contains(&FOREIGN));
+                            let saw_foreign = req
+                                .reply
+                                .load()
+                                .is_some_and(|r| r.observed.contains(&FOREIGN));
                             let active_or_cancelled_same_session = {
                                 let st = overlay.state.borrow();
                                 let sid = st
@@ -6313,8 +6297,9 @@ fn p7_timeout_never_bypasses_worker_foreign_reply_for_copy_or_record() {
         let mut ops = RefusingForeground::switch_during_backoff(OTHER);
         assert_eq!(
             snip_win::run_foreground_helper_for_test(&req, &mut ops),
-            (false, true, OTHER)
+            (false, true)
         );
+        assert_eq!(req.reply.load().unwrap().observed, [GAME, OTHER]);
         FG.set(GAME);
 
         // UI watch times out BEFORE `on_foreground_done` is dispatched!
@@ -6683,7 +6668,6 @@ fn p7_refusal_requires_clean_final_worker_reply_with_live_ui_revalidation() {
         };
         let reply = reply_obs.map(|observed| snip_win::ForegroundReply {
             set: reply_set,
-            observed_foreground: *observed.last().unwrap_or(&0),
             observed: observed.into(),
         });
         let token = st.validate_final_worker_refusal(&pending, reply.as_ref());
@@ -6735,7 +6719,6 @@ fn p8_helper_reply_consumed_on_dispatch_and_storage_reused() {
     req1.reply.store(snip_win::ForegroundReply {
         set: true,
         observed: [DESKTOP, overlay_hwnd].into(),
-        observed_foreground: overlay_hwnd,
     });
     drop(req1);
     FG.set(overlay_hwnd);
@@ -6785,7 +6768,6 @@ fn p8_helper_reply_consumed_on_dispatch_and_storage_reused() {
     req2.reply.store(snip_win::ForegroundReply {
         set: true,
         observed: [DESKTOP, overlay_hwnd].into(),
-        observed_foreground: overlay_hwnd,
     });
     let gen2 = req2.wparam;
     drop(req2);
@@ -7092,7 +7074,6 @@ fn p8_cancelled_game_worker_blocks_commits_until_published_or_grace_expires() {
         req.reply.store(snip_win::ForegroundReply {
             set: false,
             observed: [GAME, THIRD].into(),
-            observed_foreground: THIRD,
         });
         assert!(overlay.state.borrow_mut().guard_commit_result().is_none());
         assert!(!overlay.is_open());
@@ -7144,7 +7125,6 @@ fn p8_game_drag_succeeds_when_clean_show_reply_awaits_dispatch() {
         p.reply.store(snip_win::ForegroundReply {
             set: true,
             observed: [GAME, hwnd].into(),
-            observed_foreground: hwnd,
         });
         if !early {
             st.on_foreground_done(p.generation, true);
@@ -7193,7 +7173,6 @@ fn p8_game_drag_succeeds_when_clean_show_reply_awaits_dispatch() {
             p.reply.store(snip_win::ForegroundReply {
                 set: false,
                 observed: [GAME, OTHER, hwnd].into(),
-                observed_foreground: OTHER,
             });
             st.on_down(Point { x: 200, y: 250 });
         }
@@ -7217,7 +7196,6 @@ fn p8_game_drag_succeeds_when_clean_show_reply_awaits_dispatch() {
             p.reply.store(snip_win::ForegroundReply {
                 set: false,
                 observed: [GAME].into(),
-                observed_foreground: GAME,
             });
             st.on_down(Point { x: 200, y: 250 });
         }
@@ -7712,7 +7690,6 @@ fn p9_stalled_game_worker_closes_within_bound_unblocks_next_sessions_and_fences_
     stalled_reply.store(snip_win::ForegroundReply {
         set: false,
         observed: [GAME, OTHER].into(),
-        observed_foreground: OTHER,
     });
     overlay
         .state
@@ -7829,7 +7806,6 @@ fn p9_stalled_game_worker_closes_within_bound_unblocks_next_sessions_and_fences_
         esc_slot.store(snip_win::ForegroundReply {
             set: false,
             observed: [GAME, OTHER].into(),
-            observed_foreground: OTHER,
         });
         overlay2
             .state
@@ -7895,7 +7871,6 @@ fn p9_game_drag_retains_press_and_motion_until_reply_verified_and_discards_on_fo
         p.reply.store(snip_win::ForegroundReply {
             set: true,
             observed: [GAME, hwnd].into(),
-            observed_foreground: hwnd,
         });
         st.on_foreground_done(p.generation, true);
         st.on_move(Point { x: 520, y: 500 }, true);
@@ -7919,7 +7894,6 @@ fn p9_game_drag_retains_press_and_motion_until_reply_verified_and_discards_on_fo
         p.reply.store(snip_win::ForegroundReply {
             set: true,
             observed: [GAME, hwnd].into(),
-            observed_foreground: hwnd,
         });
         st.on_move(Point { x: 520, y: 500 }, true);
         st.on_up(Point { x: 520, y: 500 });
@@ -7962,7 +7936,6 @@ fn p9_game_drag_retains_press_and_motion_until_reply_verified_and_discards_on_fo
             p.reply.store(snip_win::ForegroundReply {
                 set: false,
                 observed: [GAME, OTHER].into(),
-                observed_foreground: OTHER,
             });
             st.on_foreground_done(p.generation, false);
         }
@@ -8003,7 +7976,6 @@ fn p9_game_drag_retains_press_and_motion_until_reply_verified_and_discards_on_fo
         p.reply.store(snip_win::ForegroundReply {
             set: true,
             observed: [GAME, hwnd].into(),
-            observed_foreground: hwnd,
         });
         st.on_foreground_done(p.generation, true);
         st.on_move(Point { x: 520, y: 500 }, true);
@@ -8036,7 +8008,6 @@ fn p9_game_drag_retains_press_and_motion_until_reply_verified_and_discards_on_fo
         p.reply.store(snip_win::ForegroundReply {
             set: true,
             observed: [GAME, hwnd].into(),
-            observed_foreground: hwnd,
         });
         st.on_foreground_done(p.generation, true);
         assert!(
@@ -8070,7 +8041,6 @@ fn p9_game_drag_retains_press_and_motion_until_reply_verified_and_discards_on_fo
             p.reply.store(snip_win::ForegroundReply {
                 set: true,
                 observed: [GAME, hwnd].into(),
-                observed_foreground: hwnd,
             });
             st.on_foreground_done(p.generation, true);
         }
@@ -8107,7 +8077,6 @@ fn p9_game_slot_publication_race_never_authorizes_commit_or_input() {
                     slot.store(snip_win::ForegroundReply {
                         set: false,
                         observed: [GAME, OTHER].into(),
-                        observed_foreground: OTHER,
                     });
                 }
                 false
@@ -8130,7 +8099,6 @@ fn p9_game_slot_publication_race_never_authorizes_commit_or_input() {
             clean_slot.store(snip_win::ForegroundReply {
                 set: false,
                 observed: [GAME].into(),
-                observed_foreground: GAME,
             });
             let next_gen = st.foreground_generation + 99;
             st.cancelled_foreground.push_back(CancelledForeground {
@@ -8202,7 +8170,6 @@ fn p9_pointer_down_never_eagerly_dispatches_final_promote_refusal() {
             p.reply.store(snip_win::ForegroundReply {
                 set: false,
                 observed: [GAME].into(),
-                observed_foreground: GAME,
             });
             st.on_down(Point { x: 200, y: 250 });
             st.on_move(Point { x: 400, y: 400 }, true);
@@ -8251,7 +8218,6 @@ fn p10_clean_final_show_refusal_replays_drag_and_cancels_discard_buffer() {
         p.reply.store(snip_win::ForegroundReply {
             set: false,
             observed: [GAME].into(),
-            observed_foreground: GAME,
         });
         st.on_foreground_done(p.generation, false);
         assert_eq!(
@@ -8285,7 +8251,6 @@ fn p10_clean_final_show_refusal_replays_drag_and_cancels_discard_buffer() {
         p.reply.store(snip_win::ForegroundReply {
             set: false,
             observed: [GAME].into(),
-            observed_foreground: GAME,
         });
         st.on_foreground_done(p.generation, false);
         assert_eq!(
@@ -8309,7 +8274,6 @@ fn p10_clean_final_show_refusal_replays_drag_and_cancels_discard_buffer() {
         p.reply.store(snip_win::ForegroundReply {
             set: false,
             observed: [GAME].into(),
-            observed_foreground: GAME,
         });
         st.on_foreground_done(p.generation, false);
         st.on_move(Point { x: 520, y: 500 }, true);
@@ -8331,7 +8295,6 @@ fn p10_clean_final_show_refusal_replays_drag_and_cancels_discard_buffer() {
         p.reply.store(snip_win::ForegroundReply {
             set: false,
             observed: [GAME].into(),
-            observed_foreground: GAME,
         });
         st.on_foreground_done(p.generation, false);
         st.on_move(Point { x: 520, y: 500 }, true);
@@ -8360,7 +8323,6 @@ fn p10_clean_final_show_refusal_replays_drag_and_cancels_discard_buffer() {
         p.reply.store(snip_win::ForegroundReply {
             set: false,
             observed: [GAME].into(),
-            observed_foreground: GAME,
         });
         st.on_foreground_done(p.generation, false);
         assert!(
@@ -8402,7 +8364,6 @@ fn p10_clean_final_show_refusal_replays_drag_and_cancels_discard_buffer() {
             p.reply.store(snip_win::ForegroundReply {
                 set: false,
                 observed: [GAME].into(),
-                observed_foreground: GAME,
             });
             DRAG_FG.set(OTHER);
             st.on_foreground_done(p.generation, false);

@@ -1686,9 +1686,6 @@ pub struct ForegroundReply {
     /// duplicates collapsed while preserving transition order, e.g. `[GAME, OTHER, GAME]`
     /// or `[GAME, 0, GAME]`). Stored inline with zero heap allocations.
     pub observed: ObservedHwnds,
-    /// Decisive foreground HWND observed by the helper (preserving the first foreign window
-    /// observed if any, otherwise the last observed HWND; `0` when none).
-    pub observed_foreground: isize,
 }
 
 /// Reply published before the helper posts its completion message to the UI window.
@@ -1833,9 +1830,6 @@ struct HelperOutcome {
     set: bool,
     /// Whether to post the completion message back to `req.hwnd`.
     post: bool,
-    /// Foreground HWND observed at the decisive check (preserving any foreign HWND seen during
-    /// pre-check, backoff, attach, or settle).
-    observed_foreground: isize,
 }
 
 /// Foreground helper operations.
@@ -1935,7 +1929,6 @@ fn run_foreground_helper_job(
             return HelperOutcome {
                 set: false,
                 post: false,
-                observed_foreground: 0,
             };
         }
         let foreground = ops.get_foreground();
@@ -1960,7 +1953,6 @@ fn run_foreground_helper_job(
         return HelperOutcome {
             set,
             post: req.token.is_live() || set,
-            observed_foreground: foreground,
         };
     }
     let mut set = false;
@@ -1968,16 +1960,14 @@ fn run_foreground_helper_job(
     struct ObservedFg {
         all: ObservedHwnds,
         last: isize,
-        foreign: Option<isize>,
+        foreign: bool,
     }
     impl ObservedFg {
         fn note(&mut self, req: &ForegroundRequest, fg: isize) {
             self.last = fg;
             if is_foreign_to_request(req, fg) {
                 self.all.push_foreign(fg);
-                if self.foreign.is_none() {
-                    self.foreign = Some(fg);
-                }
+                self.foreign = true;
                 if let Some(revoke) = &req.restore_revoke {
                     revoke.revoke();
                 }
@@ -1989,7 +1979,7 @@ fn run_foreground_helper_job(
     let mut obs = ObservedFg {
         all: ObservedHwnds::new(),
         last: 0,
-        foreign: None,
+        foreign: false,
     };
     for attempt in 0..2u8 {
         if attempt > 0 {
@@ -2098,22 +2088,18 @@ fn run_foreground_helper_job(
                 }
                 ops.sleep(Duration::from_millis(1));
             }
-            if !req.token.is_live() || obs.last == target || obs.foreign.is_some() {
+            if !req.token.is_live() || obs.last == target || obs.foreign {
                 break;
             }
         }
     }
-    let final_observed = obs.foreign.unwrap_or(obs.last);
-    let final_set = set && obs.foreign.is_none();
     let outcome = HelperOutcome {
-        set: final_set,
-        post: req.token.is_live() || switched || obs.foreign.is_some(),
-        observed_foreground: final_observed,
+        set: set && !obs.foreign,
+        post: req.token.is_live() || switched || obs.foreign,
     };
     req.reply.store(ForegroundReply {
         set: outcome.set,
         observed: obs.all,
-        observed_foreground: outcome.observed_foreground,
     });
     outcome
 }
@@ -2240,14 +2226,14 @@ fn run_restore_foreground_job(req: &RestoreForegroundRequest, ops: &mut impl Res
 pub use {ForegroundOps as TestForegroundOps, RestoreOps as TestRestoreOps};
 
 /// Runs the real production foreground helper job (`run_foreground_helper_job`) against `ops`,
-/// populating `req.reply` and returning `(set, post, observed_foreground)`.
+/// populating `req.reply` and returning `(set, post)`.
 #[cfg(any(test, feature = "test-support"))]
 pub fn run_foreground_helper_for_test(
     req: &ForegroundRequest,
     ops: &mut impl TestForegroundOps,
-) -> (bool, bool, isize) {
+) -> (bool, bool) {
     let outcome = run_foreground_helper_job(req, ops);
-    (outcome.set, outcome.post, outcome.observed_foreground)
+    (outcome.set, outcome.post)
 }
 
 /// Runs the real production restore foreground helper job (`run_restore_foreground_job`)
@@ -2532,7 +2518,7 @@ impl TestForegroundHelper {
                 let mut restore_ops = (make_restore)();
                 Box::new(move |job| match job {
                     ForegroundHelperJob::Take(req) => {
-                        let (set, should_post, _) =
+                        let (set, should_post) =
                             run_foreground_helper_for_test(&req, &mut take_ops);
                         if should_post {
                             (post)(req.hwnd, req.msg, req.wparam, set);
@@ -3548,13 +3534,11 @@ mod tests {
             revoke.is_revoked(),
             "the switch must revoke session restore"
         );
-        assert_eq!(outcome.observed_foreground, OTHER);
         assert_eq!(
             req.reply.load(),
             Some(ForegroundReply {
                 set: false,
                 observed: [GAME, OTHER].into(),
-                observed_foreground: OTHER,
             }),
             "the reply must include both observed windows"
         );
@@ -3775,7 +3759,6 @@ mod tests {
         worker_clone.store(ForegroundReply {
             set: true,
             observed: [1, 2].into(),
-            observed_foreground: 2,
         });
         assert!(slot.is_ready());
         assert_eq!(slot.inspect(|r| r.observed.len()), Some(2));

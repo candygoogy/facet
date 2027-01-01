@@ -522,7 +522,7 @@ fn game_refusal_after_a_drawing_must_not_copy_the_bare_monitor() {
         replies += 1;
         assert!(replies <= 20);
         let mut ops = RefusingForeground::game();
-        let (set, post, _) = snip_win::run_foreground_helper_for_test(&req, &mut ops);
+        let (set, post) = snip_win::run_foreground_helper_for_test(&req, &mut ops);
         assert!(!set && post);
         o.state.borrow_mut().on_foreground_done(req.wparam, set);
     }

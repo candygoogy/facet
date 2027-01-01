@@ -465,7 +465,7 @@ fn promote_to_focused_when_foreground_refused_falls_back_cleanly() {
         while let Some(req) = REFUSE_REQS.with(|q| q.borrow_mut().pop()) {
             attempts += 1;
             let mut ops = RefusingForeground::game();
-            let (set, post, _) = snip_win::run_foreground_helper_for_test(&req, &mut ops);
+            let (set, post) = snip_win::run_foreground_helper_for_test(&req, &mut ops);
             assert!(!set && post);
             overlay
                 .state
