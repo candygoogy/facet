@@ -11,7 +11,7 @@ file 20888 crates/snip-core/src/app.rs
 file 2442 crates/snip-core/src/app/tests/recovery.rs
 file 15859 crates/snip-core/src/editor_window.rs
 file 4119 crates/snip-core/src/markup.rs
-file 2843 crates/snip-core/src/notify.rs
+file 2778 crates/snip-core/src/notify.rs
 file 12812 crates/snip-core/src/overlay_window/mod.rs
 file 2809 crates/snip-core/src/overlay_window/paint.rs
 file 2440 crates/snip-core/src/overlay_window/tests/frames.rs
@@ -162,7 +162,7 @@ fn 204 crates/snip-core/src/main.rs main
 fn 152 crates/snip-core/src/markup/annotation.rs impl Markup::label_key
 fn 103 crates/snip-core/src/markup/annotation/resize.rs impl Resize::update
 fn 101 crates/snip-core/src/notify.rs box_blur_active
-fn 127 crates/snip-core/src/notify.rs tests::notification_on_screen_shows_and_a_click_reaches_core
+fn 103 crates/snip-core/src/notify.rs tests::notification_on_screen_shows_and_a_click_reaches_core
 fn 112 crates/snip-core/src/overlay_window/fade.rs impl State::hide
 fn 159 crates/snip-core/src/overlay_window/mod.rs impl Overlay::prepare_on
 fn 133 crates/snip-core/src/overlay_window/mod.rs impl State::activate_click
@@ -292,7 +292,7 @@ fn 119 crates/snip-e2e/src/smooth.rs tests::mid_flight_stall_retargeting_on_cros
 fn 107 crates/snip-e2e/src/video_pattern.rs audio_thread
 fn 286 crates/snip-e2e/src/video_pattern.rs run
 fn 131 crates/snip-e2e/tests/all/hidden.rs window_target_probe
-fn 185 crates/snip-e2e/tests/all/home_new.rs homes_new_leaves_home_out_of_the_picture
+fn 183 crates/snip-e2e/tests/all/home_new.rs homes_new_leaves_home_out_of_the_picture
 fn 216 crates/snip-geometry/src/magnetic.rs probe_start_axis
 fn 256 crates/snip-geometry/src/magnetic.rs snap_luma_axis
 fn 133 crates/snip-geometry/src/pin.rs tests::seeded_pin_geometry_invariants_across_mixed_negative_and_tiny_screens
@@ -446,11 +446,11 @@ fn 184 crates/snip-ui/src/widgets/card.rs impl RenderOnce for SettingsCard::rend
 fn 230 crates/snip-ui/src/widgets/card.rs impl RenderOnce for SummaryCard::render
 fn 286 crates/snip-ui/src/widgets/controls.rs impl PushButton::build_element
 fn 305 crates/snip-ui/src/widgets/controls.rs impl RenderOnce for Toggle::render
-fn 413 crates/snip-ui/src/widgets/facet_menu.rs impl RenderOnce for FacetSelect::render
+fn 408 crates/snip-ui/src/widgets/facet_menu.rs impl RenderOnce for FacetSelect::render
 fn 213 crates/snip-ui/src/widgets/facet_menu.rs render_row
 fn 251 crates/snip-ui/src/widgets/facet_menu.rs render_surface
 fn 118 crates/snip-ui/src/widgets/info_bar.rs impl RenderOnce for InfoBar::render
-fn 127 crates/snip-ui/src/widgets/menu_button.rs impl RenderOnce for FacetMenuButton::render
+fn 122 crates/snip-ui/src/widgets/menu_button.rs impl RenderOnce for FacetMenuButton::render
 fn 195 crates/snip-ui/src/widgets/menu_button.rs impl RenderOnce for MenuButton::render
 fn 120 crates/snip-ui/src/widgets/scene.rs impl Render for SelectionScene::render
 fn 109 crates/snip-ui/src/widgets/scene.rs overlay
