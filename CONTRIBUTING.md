@@ -15,7 +15,7 @@ You need Windows 11, [rustup](https://rustup.rs) and the MSVC build tools. `rust
 | `cargo xtask check` | Formatter check, clippy (also on the shipped build), the tests, the licence check, the boundary check, the local-path check, the size check, and two build checks: the tools' build carries the `test-hooks` marker, and the shipped build carries neither the marker nor any `SNIP_` name. Must pass before every commit or push |
 | `cargo xtask boundaries` | Verifies pure crates (`snip-geometry`, `snip-draw`, `snip-text`) have no Windows dependencies and no crate pulls network client crates |
 | `cargo xtask paths` | Scans git-tracked text files for local developer workspace paths |
-| `cargo xtask sizes` | Keeps Rust files within 1,500 lines and functions within 100, and finds blocks of 20 or more lines that exist twice. Code that was over the limits already is listed in `xtask/sizes.txt` with its size. It may shrink but not grow, except for a few lines: 25 in a file, 5 in a function or in all copied blocks of a file together. After making it smaller or moving it, run `cargo xtask sizes --update`. That gives the room that came free to big code of the same kind in its new place, but never raises the total, so put new code in its own small file or function. Editing the list by hand would hide growth, so reviewers should question it |
+| `cargo xtask sizes` | Keeps Rust files within 1,500 lines and functions within 100, finds blocks of 12 or more lines that exist twice, counts the ignored tests, and finds public functions and constants that nothing outside their crate uses ([Keeping the code small](#keeping-the-code-small)). What was over the limits already is listed in `xtask/sizes.txt` with its size. It may shrink but not grow, except for a few lines: 25 in a file, 5 in a function or in all copied blocks of a file together. Ignored tests get no such room. After making it smaller or moving it, run `cargo xtask sizes --update`. That gives the room that came free to big code of the same kind in its new place, but never raises the total, so put new code in its own small file or function. Editing the list by hand would hide growth, so reviewers should question it |
 | `cargo xtask e2e [--dir <folder>]` | Builds `facet.exe`, the test pattern and the harness, then presses the keys and checks the captures |
 | `cargo xtask bench [--runs N] [--idle-minutes M] [--gap-seconds N] [--tool snip\|snipping-tool] [--out <file>]` | Key press to overlay, frozen screen, clipboard and save times, idle memory and processor use |
 | `cargo xtask bench --scenario picker --runs 30` | Win+Shift+C to the first changed frame at the centre of the colour picker bar |
@@ -32,7 +32,7 @@ GitHub Actions always scans for local paths. Changes limited to `site/`, `docs/`
 
 The picker and pin scenarios use a focused test copy of Facet. Quit the installed copy first. Both scenarios skip the idle hour unless you pass `--idle-minutes`. Neither requests a clipboard copy or saves a screenshot. The pin can look identical to the pattern underneath, so its timing is an upper bound. The harness checks which window is on top at the centre of the selection before and after two composition passes. The picker needs an unrotated primary display and aborts if the duplication session changes. Use `--out` to keep separate reports, then compare two runs of the same scenario with `bench-diff`.
 
-`e2e`, `bench` and the desktop tests take over the screen, keyboard and clipboard, so run them only when you are not using the PC. They capture only while a full-screen test pattern covers every monitor, and they delete their captures. List the ignored tests with `cargo nextest list --locked --workspace --run-ignored only`. Check the reason on each `#[ignore]` and the test's setup before selecting a single test by its exact name. Some entries are helpers that another test starts.
+`e2e`, `bench` and the desktop tests take over the screen, keyboard and clipboard, so run them only when you are not using the PC. They capture only while a full-screen test pattern covers every monitor, and they delete their captures. The reason on each `#[ignore]` names the command that runs the test, or the test that starts it. List them all with `cargo nextest list --locked --workspace --run-ignored only`, and read a test's setup before you run it.
 
 Timing numbers count only from a run you start yourself, from your own terminal, on a quiet PC.
 
@@ -42,12 +42,28 @@ Timing numbers count only from a run you start yourself, from your own terminal,
 - No `unwrap`, `expect` or `panic!` in product code (tests may use them). Every error is handled or reported.
 - `unsafe` only in the crates that call Windows, wrapped in safe functions, with a comment on each block saying why it is sound.
 - Logic lives in the pure crates (`snip-geometry`, `snip-draw`, `snip-text`) wherever it can, where it is easy to test.
-- Tests come with the change: one focused test for each fix, deterministic rather than timing-based. Picture tests compare against the reference pictures in `crates/snip-render/tests/pictures/`.
+- Tests come with the change: a test that fails before the fix, as a new row in an existing one where that fits. Deterministic rather than timing-based, with a name that says which fault it catches. Picture tests compare against the reference pictures in `crates/snip-render/tests/pictures/`.
 - Every element that appears or disappears animates, and all animation stops when Windows' "Animation effects" setting is off.
 - Text a person reads uses the typographic apostrophe (’), which a test checks.
 - **Offline by default.** Only `facet-update.exe` may connect, only with permission and only to GitHub and its download servers for updates. Never send captures, recognised text, telemetry or crash reports. Keep networking libraries out of the other three programs. `cargo xtask shipped` checks their imports.
 - **Permissive dependencies only.** The licence check accepts MIT, MIT-0, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, Unicode-3.0, BSL-1.0, CC0-1.0, Unlicense and 0BSD, and MPL-2.0 for libraries used unmodified. No GPL or LGPL code.
 - Never: code injection into other programs, drivers, DRM bypass, bypassing an app's "exclude from capture" flag, or anything that needs Facet to run as administrator.
+
+## Keeping the code small
+
+More than half of what our last clean-up removed was the same logic or test setup written again. These checks run with `cargo xtask quick`, `cargo xtask check` and on GitHub:
+
+- **Copied code.** When the size check finds 12 equal lines, share them. Look for existing code and the shared test setup before you write your own.
+- **Private unless used elsewhere.** A function or constant that only its own crate uses is `pub(crate)` or private, so the compiler reports it once nothing uses it. A crate's `tests/` folder counts as outside.
+- **Silenced warnings need a reason.** Write `#[expect(lint, reason = "why it doesn't apply here")]`, which reports itself once it is no longer needed. Use `#[allow]` only where the warning appears in some builds and not in others. A test program silences `unwrap` and the like once, in its `main.rs`.
+- **Ignored tests only get fewer.** A new one needs another to go, and its reason starts with `desktop:`, `media:` or `measure:` and names the command that runs it, or the test that starts it. For example ``#[ignore = "media: needs the GPU encoder. Run `cargo test -p snip-media --test all encoder -- --ignored`"]``.
+- **Comments say why**, not what the name already says. Nothing requires one on a public item. Every `unsafe` block still needs one.
+
+What no check can see:
+
+- **Near copies** that differ in names, and parts bigger than they need to be. Look for them in every review, and ask what could be deleted.
+- **After each release,** the code that is new since the last one gets a small audit. Clean-ups that save fewer than 15 lines wait for the next change to that file, except code nothing uses. Every bug counts, whatever its size.
+- **Trials stay out of the repository.** Only the version that won goes in, without a switch for the other. A timing worth repeating belongs in `cargo xtask bench`, not in an ignored test.
 
 ## Crates
 
