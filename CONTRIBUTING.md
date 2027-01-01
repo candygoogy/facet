@@ -32,7 +32,7 @@ GitHub Actions always scans for local paths. Changes limited to `site/`, `docs/`
 
 The picker and pin scenarios use a focused test copy of Facet. Quit the installed copy first. Both scenarios skip the idle hour unless you pass `--idle-minutes`. Neither requests a clipboard copy or saves a screenshot. The pin can look identical to the pattern underneath, so its timing is an upper bound. The harness checks which window is on top at the centre of the selection before and after two composition passes. The picker needs an unrotated primary display and aborts if the duplication session changes. Use `--out` to keep separate reports, then compare two runs of the same scenario with `bench-diff`.
 
-`e2e`, `bench` and the desktop tests take over the screen, keyboard and clipboard, so run them only when you are not using the PC. They capture only while a full-screen test pattern covers every monitor, and they delete their captures. The reason on each `#[ignore]` names the command that runs the test, or the test that starts it. List them all with `cargo nextest list --locked --workspace --run-ignored only`, and read a test's setup before you run it.
+`e2e`, `bench` and the desktop tests take over the screen, keyboard and clipboard, so run them only when you are not using the PC. They capture only while a full-screen test pattern covers every monitor, and they delete their captures. The reason on each `#[ignore]` names the command that runs the test, or the test that starts it. List them all with `cargo nextest list --locked --workspace --all-features --run-ignored only`, and read a test's setup before you run it.
 
 Timing numbers count only from a run you start yourself, from your own terminal, on a quiet PC.
 
@@ -56,7 +56,7 @@ More than half of what our last clean-up removed was the same logic or test setu
 - **Copied code.** When the size check finds 12 equal lines, share them. Look for existing code and the shared test setup before you write your own.
 - **Private unless used elsewhere.** A function or constant that only its own crate uses is `pub(crate)` or private, so the compiler reports it once nothing uses it. A crate's `tests/` folder counts as outside.
 - **Silenced warnings need a reason.** Write `#[expect(lint, reason = "why it doesn't apply here")]`, which reports itself once it is no longer needed. Use `#[allow]` only where the warning appears in some builds and not in others. A test program silences `unwrap` and the like once, in its `main.rs`.
-- **Ignored tests only get fewer.** A new one needs another to go, and its reason starts with `desktop:`, `media:` or `measure:` and names the command that runs it, or the test that starts it. For example ``#[ignore = "media: needs the GPU encoder. Run `cargo test -p snip-media --test all encoder -- --ignored`"]``.
+- **Ignored tests only get fewer.** A new one needs another to go, and its reason starts with `desktop:`, `media:` or `measure:` and names the command that runs this test and no other, or the test that starts it. For example ``#[ignore = "media: encodes video. Run `cargo test -p snip-media --test all trim::cancel_leaves_no_file -- --ignored --exact`"]``. Get the command wrong and the check prints the right one.
 - **Comments say why**, not what the name already says. Nothing requires one on a public item. Every `unsafe` block still needs one.
 
 What no check can see:
