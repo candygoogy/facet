@@ -411,10 +411,7 @@ impl PinManager {
         region: &Region,
         below: &[isize],
     ) -> Result<PinId, WinError> {
-        let bounds = match region {
-            Region::Rect(r) => *r,
-            Region::Path(p) => p.bounds(),
-        };
+        let bounds = region.bounds();
         let id = PinId(self.next_id);
         let look = Look {
             at: Point {
@@ -473,10 +470,7 @@ impl PinManager {
         below: &[isize],
         look: Look,
     ) -> Result<(), WinError> {
-        let bounds = match region {
-            Region::Rect(r) => *r,
-            Region::Path(p) => p.bounds(),
-        };
+        let bounds = region.bounds();
         let size = bounds.size();
         if size.w == 0 || size.h == 0 {
             return Err(WinError::new(
@@ -520,7 +514,7 @@ impl PinManager {
         // than the spare's) commits the layer.
         let scale = layout
             .as_ref()
-            .map(|l| l.nearest(window::centre(rect)).scale_percent)
+            .map(|l| l.nearest(rect.centre()).scale_percent)
             .unwrap_or_else(|| snip_render::window::frame_scale(window.hwnd.0 as isize));
         window.state.screens.replace(layout);
         if let Some(c) = window.state.chrome.borrow().as_ref() {
@@ -1164,7 +1158,7 @@ impl PinManager {
         // that zoom, around the middle of what showed, rather than at the old corner.
         let view = if zoom < closed.zoom {
             let shown = closed.rect.intersect(&screen).unwrap_or(closed.rect);
-            snip_geometry::pin_zoom_around(closed.rect, size, zoom, window::centre(shown))
+            snip_geometry::pin_zoom_around(closed.rect, size, zoom, shown.centre())
         } else {
             closed.rect
         };
@@ -1351,7 +1345,7 @@ impl PinManager {
                 first
             } else {
                 let r = p.window.rect();
-                let middle = window::centre(r);
+                let middle = r.centre();
                 owners
                     .iter()
                     .find(|(_, bounds)| bounds.contains(middle))
@@ -1511,7 +1505,7 @@ impl PinManager {
 /// and the bounds of the monitor it is placed for ([`window::screen_in`]), which bound its
 /// zoom ([`snip_geometry::pin_max_zoom`]).
 fn monitor_for(rect: Rect) -> (u32, Rect) {
-    let middle = window::centre(rect);
+    let middle = rect.centre();
     let layout = snip_win::monitors().ok();
     let scale = layout
         .as_ref()

@@ -6,16 +6,12 @@ use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use snip_geometry::Size;
-use windows::Win32::Foundation::HMODULE;
-use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
-    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
-};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-    D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device, ID3D11Multithread, ID3D11Texture2D,
+    ID3D11Device, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice3};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice3;
 use windows::Win32::Media::MediaFoundation::{IMFDXGIDeviceManager, MFCreateDXGIDeviceManager};
 use windows::core::Interface;
 
@@ -110,32 +106,7 @@ impl GraphicsDevice {
     pub fn new() -> Result<GraphicsDevice, MediaError> {
         let flags: D3D11_CREATE_DEVICE_FLAG =
             D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-        let levels = [
-            D3D_FEATURE_LEVEL_11_1,
-            D3D_FEATURE_LEVEL_11_0,
-            D3D_FEATURE_LEVEL_10_1,
-            D3D_FEATURE_LEVEL_10_0,
-        ];
-        let make = |driver| {
-            let mut device = None;
-            // SAFETY: the out pointer and feature level slice are valid for the call; no
-            // adapter is given because the driver type is not UNKNOWN; no software module is
-            // used.
-            unsafe {
-                D3D11CreateDevice(
-                    None::<&IDXGIAdapter>,
-                    driver,
-                    HMODULE::default(),
-                    flags,
-                    Some(&levels),
-                    D3D11_SDK_VERSION,
-                    Some(&mut device),
-                    None,
-                    None,
-                )
-            }
-            .map(|()| device)
-        };
+        let make = |driver| snip_win::create_d3d_with(None, driver, flags);
         let device = match make(D3D_DRIVER_TYPE_HARDWARE) {
             Ok(Some(d)) => d,
             first => {
@@ -154,10 +125,7 @@ impl GraphicsDevice {
     /// only when the device was made with `D3D11_CREATE_DEVICE_VIDEO_SUPPORT`.
     pub fn on(device: &ID3D11Device) -> Result<GraphicsDevice, MediaError> {
         let device = device.clone();
-        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
-            // SAFETY: `mt` is a live interface of `device`.
-            let _ = unsafe { mt.SetMultithreadProtected(true) };
-        }
+        snip_win::protect_d3d(&device);
         let mut token = 0u32;
         let mut manager = None;
         // SAFETY: both out pointers are valid for the call.

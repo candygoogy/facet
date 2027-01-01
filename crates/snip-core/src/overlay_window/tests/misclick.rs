@@ -299,16 +299,36 @@ fn a_real_press_outside_a_drawn_on_4k_selection_presents_the_flash_and_the_hint(
     let p = at(3000, 1900);
     send(WM_MOUSEMOVE, 0, p);
     assert_eq!(shape_at(&overlay, p.x, p.y), Some(Shape::Arrow));
+    let before = overlay.state.borrow().windows[0].hint.paints();
     send(WM_LBUTTONDOWN, 1, p);
     send(WM_LBUTTONUP, 0, p);
     assert_eq!(objects(&overlay), 1);
     assert!(hint_shown(&overlay) && flashing(&overlay));
     turn(&mut overlay);
-    assert!(overlay.state.borrow().windows[0].hint.shown());
+    {
+        let state = overlay.state.borrow();
+        let hint = &state.windows[0].hint;
+        assert!(hint.shown());
+        let panel = hint.panel().unwrap();
+        assert!(panel.width() * panel.height() < 600 * 225, "{panel:?}");
+    }
     assert!(run_until(&mut overlay, Duration::from_millis(500), |o| {
         presented(o, Footprint::shows_flash)
     }));
     settle_frames(&mut overlay);
+
+    let marks = paints(&overlay);
+    assert_eq!(overlay.state.borrow().windows[0].hint.paints(), before + 1);
+    overlay
+        .state
+        .borrow_mut()
+        .expire_hint(Instant::now() + HINT_SHOWS);
+    assert_eq!(paints(&overlay), marks);
+    let state = overlay.state.borrow();
+    let w = &state.windows[0];
+    assert_eq!(w.hint.paints(), before + 1);
+    assert!(matches!(w.stack.hint_set(), snip_render::MarksSet::Fading { to, .. } if to == 0.0));
+    assert!(!state.animating());
 }
 
 #[test]

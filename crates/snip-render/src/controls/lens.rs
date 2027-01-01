@@ -85,7 +85,7 @@ impl LensZoom {
 pub struct Lens {
     /// The pixel it magnifies.
     pub at: Point,
-    /// What its label reads ("x, y", [`position_text`]).
+    /// What its label reads ("x, y").
     pub readout: Point,
     /// The lens: [`LENS_SIDE_DIP`] square, centred on `at`'s pixel, kept inside the monitor.
     pub frame: Rect,

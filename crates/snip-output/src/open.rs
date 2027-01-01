@@ -14,6 +14,7 @@ use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
 use snip_geometry::{Bitmap, Size};
+use snip_win::Com;
 use tracing::warn;
 use windows::Win32::Foundation::{E_OUTOFMEMORY, HANDLE};
 use windows::Win32::Graphics::Imaging::{
@@ -32,7 +33,6 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, Co
 use windows::Win32::System::Variant::{VT_I2, VT_I4, VT_UI1, VT_UI2, VT_UI4};
 use windows::core::{Interface, w};
 
-use crate::com::Com;
 use crate::encode::pastable;
 
 pub mod wallpaper;
@@ -173,24 +173,8 @@ fn is_device_or_reserved_path(path: &Path) -> bool {
         .split(|b| *b == b'.')
         .next()
         .unwrap_or_default();
-    std::str::from_utf8(base).is_ok_and(|base| is_dos_device_name(base.trim_end_matches(' ')))
-}
-
-fn is_dos_device_name(name: &str) -> bool {
-    if name.eq_ignore_ascii_case("CON")
-        || name.eq_ignore_ascii_case("PRN")
-        || name.eq_ignore_ascii_case("AUX")
-        || name.eq_ignore_ascii_case("NUL")
-        || name.eq_ignore_ascii_case("CONIN$")
-        || name.eq_ignore_ascii_case("CONOUT$")
-    {
-        return true;
-    }
-    let Some((port, number)) = name.split_at_checked(3) else {
-        return false;
-    };
-    (port.eq_ignore_ascii_case("COM") || port.eq_ignore_ascii_case("LPT"))
-        && (matches!(number.as_bytes(), [b'1'..=b'9']) || matches!(number, "¹" | "²" | "³"))
+    std::str::from_utf8(base)
+        .is_ok_and(|base| snip_win::transfer_file::is_dos_device_name(base.trim_end_matches(' ')))
 }
 
 /// Let Rust handle long Windows paths and normal read/write/delete sharing. Setting

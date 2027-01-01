@@ -98,6 +98,7 @@ impl ScrollAnimator {
         self.updated_at = at;
         moved
     }
+
     fn settle_if_close(&mut self) {
         let state = SpringState {
             position: self.position,
@@ -107,6 +108,7 @@ impl ScrollAnimator {
             self.rest(self.target, self.updated_at);
         }
     }
+
     /// Applies a discrete mouse-wheel delta (`delta` in logical pixels; negative scrolls down).
     ///
     /// Adds `delta` to the current target (clamped to `[-max_scroll, 0.0]`). Starting from

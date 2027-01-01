@@ -3,18 +3,58 @@
 //! same step), kept within its monitor's work area; and the first show of a window made
 //! hidden.
 
+use crate::WinError;
 use snip_geometry::Rect;
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint,
     MonitorFromWindow,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetWindowRect, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
+    GetClientRect, GetWindowRect, IDC_ARROW, LoadCursorW, LoadIconW, RegisterClassExW,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WNDCLASSEXW,
 };
+use windows::core::PCWSTR;
+
+/// Registers a visible window class with the arrow cursor and optionally the app icon.
+/// With no registration context, window creation reports any registration failure.
+///
+/// # Safety
+/// The class name and procedure must be valid for the program's lifetime.
+pub unsafe fn register_class(
+    mut class: WNDCLASSEXW,
+    app_icon: bool,
+    module_context: &'static str,
+    registration_context: Option<&'static str>,
+) -> Result<HINSTANCE, WinError> {
+    // SAFETY: The executable's module is never unloaded.
+    let module =
+        unsafe { GetModuleHandleW(None) }.map_err(|e| WinError::from_win(module_context, &e))?;
+    let instance = HINSTANCE::from(module);
+    class.cbSize = size_of::<WNDCLASSEXW>() as u32;
+    class.hInstance = instance;
+    // SAFETY: A shared system cursor.
+    class.hCursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+    if app_icon {
+        // SAFETY: Resource 1 is the app icon. Test programs may not have one.
+        class.hIcon = unsafe { LoadIconW(Some(instance), PCWSTR(std::ptr::without_provenance(1))) }
+            .unwrap_or_default();
+    }
+    // SAFETY: The caller supplies the static class name and procedure.
+    if unsafe { RegisterClassExW(&class) } == 0
+        && let Some(context) = registration_context
+    {
+        let error = windows::core::Error::from_thread();
+        if error.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
+            return Err(WinError::from_win(context, &error));
+        }
+    }
+    Ok(instance)
+}
 
 /// A window's client area on the screen, in physical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

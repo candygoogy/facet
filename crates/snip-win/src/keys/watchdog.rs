@@ -153,7 +153,8 @@ impl Watchdog {
                 let class = wide(CLASS);
                 // A hidden top-level window: power and display broadcasts do not reach
                 // message-only windows.
-                match create_window(&class, Some(watchdog_proc), false) {
+                // SAFETY: The watchdog class always uses this static procedure and thread-local state.
+                match unsafe { create_window(&class, Some(watchdog_proc), false) } {
                     Ok(hwnd) => {
                         start_watching(hwnd);
                         let _ = tx.send(Some(hwnd.0 as isize));

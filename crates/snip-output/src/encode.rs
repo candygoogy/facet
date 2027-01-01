@@ -9,6 +9,7 @@ use std::io::{Cursor, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use snip_geometry::{Bitmap, Size};
+use snip_win::Com;
 use windows::Win32::Foundation::{E_FAIL, HGLOBAL};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR,
@@ -23,8 +24,6 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_R4};
 use windows::core::{Error, PWSTR, Result as WinResult};
-
-use crate::com::Com;
 
 /// Maximum valid PNG width or height per the PNG specification (IHDR uses 31-bit unsigned ints).
 pub(crate) const MAX_PNG_DIM: u32 = i32::MAX as u32;
@@ -823,6 +822,7 @@ pub(crate) fn copy_row_premultiplied_scalar(src: &[u8], dst: &mut [u8]) {
         *to = premultiply(p);
     }
 }
+
 fn rgba_to_bgra_in_place_scalar(px: &mut [u8]) {
     let (quads, rest) = px.as_chunks_mut::<16>();
     for q in quads {

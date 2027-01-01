@@ -11,12 +11,11 @@
 //!
 //! The letters come from [`snip_render::bar_key_tips`].
 
-use snip_geometry::Layout;
+use snip_geometry::{Layout, Rect};
 use snip_render::{ControlId, KeyMatch, KeyTips, MenuKey, bar_key_tips};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_LMENU, VK_MENU, VK_RMENU};
 
 use super::misclick::bar_away;
-use super::scan::centre_of_rect;
 use super::toolbar_keys::on_toolbar;
 use super::{Mods, Session, State};
 
@@ -160,7 +159,7 @@ fn key_tips_now(s: &Session, layout: &Layout) -> Option<KeyTips> {
     if bar_away(s) || s.press.is_some() || s.is_picker() || s.bar.menu_open() {
         return None;
     }
-    let within = |r| layout.nearest(centre_of_rect(r)).bounds;
+    let within = |r: Rect| layout.nearest(r.centre()).bounds;
     let mut tips = bar_key_tips(&s.bar, within(s.bar.rect));
     if let Some(toolbar) = s.markup.shown_toolbar().filter(|_| !s.is_recording()) {
         tips = tips.join(bar_key_tips(toolbar, within(toolbar.rect)));

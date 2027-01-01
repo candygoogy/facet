@@ -12,11 +12,10 @@ use snip_geometry::{Rect, Size};
 use snip_win::WinError;
 use tracing::info;
 use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, IDC_ARROW, LoadCursorW, LoadIconW, RegisterClassExW, WNDCLASSEXW, WNDPROC,
-    WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    GetClientRect, WNDCLASSEXW, WNDPROC, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP,
+    WS_OVERLAPPEDWINDOW,
 };
 use windows::core::PCWSTR;
 
@@ -48,30 +47,13 @@ pub fn frame_paints_base(mica: bool) -> bool {
 /// harmlessly. `class` must live as long as the program (a `w!` literal): Windows keeps
 /// the class under that name.
 pub fn register_frame_class(class: PCWSTR, proc: WNDPROC) -> Result<(), WinError> {
-    // SAFETY: plain calls; the class's strings are static and the procedure lives for the
-    // program. Registering again fails harmlessly.
-    unsafe {
-        let instance = GetModuleHandleW(None)
-            .map_err(|e| WinError::new("frame: GetModuleHandleW", e.code().0))?;
-        let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
-        // snip's app icon, the program's icon resource 1 (none in a test program: Windows'
-        // default then). Windows picks the small size from the same resource.
-        let icon = LoadIconW(
-            Some(instance.into()),
-            PCWSTR(std::ptr::without_provenance(1)),
-        )
-        .unwrap_or_default();
-        let wc = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: proc,
-            hInstance: instance.into(),
-            hCursor: cursor,
-            hIcon: icon,
-            lpszClassName: class,
-            ..Default::default()
-        };
-        RegisterClassExW(&wc);
-    }
+    let wc = WNDCLASSEXW {
+        lpfnWndProc: proc,
+        lpszClassName: class,
+        ..Default::default()
+    };
+    // SAFETY: The class name and procedure live for the program.
+    unsafe { snip_win::register_class(wc, true, "frame: GetModuleHandleW", None) }?;
     Ok(())
 }
 

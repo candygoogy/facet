@@ -107,7 +107,7 @@ use crate::notify::{
 };
 use crate::overlay_window::{
     Activation, CaptureSource, CloseReason, ExtractorOptions, FrameTurn, Overlay, OverlayResult,
-    paints_first, region_bounds,
+    paints_first,
 };
 use crate::pin::{PinEvent, PinId, PinManager, PinOptions, PinRequest};
 use crate::prefix_warm::PrefixWarm;
@@ -2025,7 +2025,7 @@ fn start_flatten_frozen(
     doc: &Document,
     region: &Region,
 ) -> Result<Flattening, WinError> {
-    let images = frozen_images(r, frozen, region_bounds(region), true)?;
+    let images = frozen_images(r, frozen, region.bounds(), true)?;
     let parts: Vec<_> = images.iter().map(|(image, at)| (image, *at)).collect();
     start_flatten_parts(r, &parts, doc, region, None)
 }
@@ -2040,7 +2040,7 @@ fn flatten_frozen(
     let mut work = start_flatten_frozen(r, frozen, doc, region)?;
     let bitmap = work
         .wait()?
-        .unwrap_or_else(|| Bitmap::new(region_bounds(region).size()));
+        .unwrap_or_else(|| Bitmap::new(region.bounds().size()));
     let all_black = snip_capture::is_all_black(&bitmap);
     Ok(Picture { bitmap, all_black })
 }
@@ -4632,12 +4632,7 @@ impl App {
             .iter()
             .filter_map(Editor::frame_waits)
             .map(Some);
-        for handle in windows
-            .into_iter()
-            .flatten()
-            .map(|h| h.first().copied())
-            .chain(editors)
-        {
+        for handle in windows.into_iter().flatten().chain(editors) {
             active = true;
             if let Some(h) = handle
                 && !waits.contains(&h)
@@ -7339,7 +7334,7 @@ impl App {
                 if closed {
                     // An earlier capture's own end is not this one's.
                     self.poll_reading(true);
-                    let area = region_bounds(&region);
+                    let area = region.bounds();
                     self.closed
                         .push(ClosedCapture::new(self.next_capture, area));
                 }
@@ -7607,7 +7602,7 @@ impl App {
         // A fast confirmation can beat the worker. Wait only where the
         // pointer-free pixels can still change this screenshot.
         if frozen.clean_pending() {
-            let settled = frozen.settle_for_output(region_bounds(&region));
+            let settled = frozen.settle_for_output(region.bounds());
             for (index, note) in frozen.notes().iter().enumerate() {
                 let clean = note.clean;
                 if settled.contains(&note.monitor) {
@@ -7675,7 +7670,7 @@ impl App {
                         error!("capture: cannot read the selection back: {e}");
                         let id = self.next_capture;
                         self.next_capture += 1;
-                        self.unread(id, region_bounds(&region), save_as, pin);
+                        self.unread(id, region.bounds(), save_as, pin);
                         return;
                     }
                 }
@@ -7747,7 +7742,7 @@ impl App {
             parts,
             id,
             coming,
-            bounds: region_bounds(&region),
+            bounds: region.bounds(),
             drawing: drawing.map(|d| (d, region)),
             output,
             corner_card,
@@ -9190,7 +9185,7 @@ impl App {
         let started = Instant::now();
         let frozen = &mut source.frozen;
         // The pin and its saved picture need the same final pixels.
-        let bounds = region_bounds(&region);
+        let bounds = region.bounds();
         if frozen.clean_pending() {
             frozen.settle_for_output(bounds);
         }

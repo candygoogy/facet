@@ -289,7 +289,7 @@ impl GifUi {
     /// over what is on screen. Of the two sizes a fade under way shows, the more visible
     /// stays as the ghost at the opacity it has, so a second click never snaps the text.
     fn width_changed(&mut self, dims_before: Size, now: Instant, animate: bool) {
-        let shown = GifUi::amount(&self.dims, now);
+        let shown = self.dims.opacity(now).clamp(0.0, 1.0);
         self.dims_ghost = Some(match self.dims_ghost_at(now) {
             Some((was, opacity)) if opacity > shown => (was, opacity),
             _ => (dims_before, shown),
@@ -301,16 +301,7 @@ impl GifUi {
     /// The size the dims fade from and how visible it is at `now`, while the fade runs.
     fn dims_ghost_at(&self, now: Instant) -> Option<(Size, f32)> {
         let (was, from) = self.dims_ghost?;
-        Some((was, from * (1.0 - GifUi::amount(&self.dims, now))))
-    }
-
-    /// How far a presence is in, 0.0 to 1.0.
-    fn amount(p: &Presence, now: Instant) -> f32 {
-        match p.at(now) {
-            Some(a) => a.opacity.clamp(0.0, 1.0),
-            None if p.shown() => 1.0,
-            None => 0.0,
-        }
+        Some((was, from * (1.0 - self.dims.opacity(now).clamp(0.0, 1.0))))
     }
 }
 
@@ -525,7 +516,7 @@ impl State {
         self.gif
             .bar
             .as_ref()
-            .map(|b| grow(b.rect, self.px(SHADOW_DIP)))
+            .map(|b| b.rect.grow(self.px(SHADOW_DIP)))
     }
 
     /// The too-long dialog's box and its shadow (for dirty-rect repaints while settled).
@@ -533,7 +524,7 @@ impl State {
         self.gif
             .dialog
             .as_ref()
-            .map(|d| grow(d.rect, self.px(SHADOW_DIP)))
+            .map(|d| d.rect.grow(self.px(SHADOW_DIP)))
     }
 
     /// Updates the checked radio card's inner dot (6 -> 7 hover -> 5 press, 83 ms decelerate).
@@ -571,8 +562,8 @@ impl State {
     fn gif_view(&self, now: Instant) -> Option<GifPanelState> {
         let g = self.gif.panel.as_ref()?;
         let mut v = g.view(
-            GifUi::amount(&self.gif.size, now),
-            GifUi::amount(&self.gif.work, now),
+            self.gif.size.opacity(now).clamp(0.0, 1.0),
+            self.gif.work.opacity(now).clamp(0.0, 1.0),
         );
         if v.progress.is_none() {
             v.progress = self.gif.work_ghost;
@@ -580,7 +571,7 @@ impl State {
         if let Some((was, from)) = self.gif.dims_ghost {
             v.size_was = Some(was);
             v.size_was_opacity = from;
-            v.dims_fade = GifUi::amount(&self.gif.dims, now);
+            v.dims_fade = self.gif.dims.opacity(now).clamp(0.0, 1.0);
         }
         if v.bytes.is_none()
             && !v.size_unknown
@@ -1418,7 +1409,7 @@ mod tests {
         // Late in that fade: `c`, fading in over `a`, is the more visible; a third width
         // makes it the ghost at the opacity it had, not at full.
         let (c, late) = (Size { w: 800, h: 450 }, ms(30 + 110));
-        let c_shown = GifUi::amount(&g.dims, late);
+        let c_shown = g.dims.opacity(late).clamp(0.0, 1.0);
         assert!(c_shown > 0.5 && c_shown < 1.0, "{c_shown}");
         g.width_changed(c, late, true);
         let (was, after) = g.dims_ghost_at(late).unwrap();

@@ -154,6 +154,7 @@ pub(super) fn attach_pieces<'a>(
     }
     Ok(())
 }
+
 impl Renderer {
     /// The rectangle selection line of the window `layers` belong to: its pieces on the
     /// selection layer, clipped empty until painted ([`SelectionLine::paint`]) and placed

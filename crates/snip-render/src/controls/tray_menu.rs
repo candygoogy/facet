@@ -348,6 +348,7 @@ fn pin_menu(content: TrayMenuContent, scale_percent: u32) -> TrayMenu {
     ];
     layout_menu(content, scale_percent, menu::MORE_WIDTH, None, groups)
 }
+
 fn layout_menu(
     content: TrayMenuContent,
     scale_percent: u32,
@@ -636,12 +637,7 @@ pub fn place_tray_menu(
 ) -> (Rect, bool) {
     let (w, h) = (size.w as i32, size.h as i32);
     let gap = dip_to_px(TRAY_MENU_GAP_DIP, scale_percent);
-    let icon = icon.unwrap_or(Rect {
-        left: at.x,
-        top: at.y,
-        right: at.x + 1,
-        bottom: at.y + 1,
-    });
+    let icon = icon.unwrap_or(Rect::pixel(at));
     let keep = |v: i32, lo: i32, hi: i32| v.min(hi).max(lo);
     let left = if at.x + w <= work.right {
         at.x

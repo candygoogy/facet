@@ -17,8 +17,7 @@ use snip_win::WinError;
 use windows::core::w;
 
 use crate::layer::{Layer, fade_due};
-use snip_render::Presence;
-pub(crate) use snip_render::TIP as BORDER;
+use snip_render::{BORDER, Presence};
 
 /// Where the border's window goes and where the border is inside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,12 +40,7 @@ pub fn border_place(zone: Rect, monitor: Rect, scale_percent: u32) -> BorderPlac
         right: r.right.min(monitor.right - reach),
         bottom: r.bottom.min(monitor.bottom - reach),
     };
-    let window = Rect {
-        left: ring.left - reach,
-        top: ring.top - reach,
-        right: ring.right + reach,
-        bottom: ring.bottom + reach,
-    };
+    let window = ring.grow(reach);
     BorderPlace {
         window,
         ring: ring.translate(-window.left, -window.top),

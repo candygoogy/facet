@@ -12,7 +12,6 @@
 //! The registry value goes through the journal, so switching to the corner card (or
 //! uninstalling) puts back exactly what was there, and the keys snip created go once empty.
 
-use std::mem::ManuallyDrop;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -24,8 +23,8 @@ use windows::UI::Notifications::{
 };
 use windows::Win32::Foundation::{CLASS_E_NOAGGREGATION, E_POINTER};
 use windows::Win32::System::Com::{
-    CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoInitializeEx, CoRegisterClassObject,
-    CoRevokeClassObject, CoUninitialize, IClassFactory, IClassFactory_Impl, REGCLS_MULTIPLEUSE,
+    CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoRegisterClassObject, CoRevokeClassObject,
+    IClassFactory, IClassFactory_Impl, REGCLS_MULTIPLEUSE,
 };
 use windows::Win32::UI::Notifications::{
     INotificationActivationCallback, INotificationActivationCallback_Impl,
@@ -260,12 +259,13 @@ pub type ClickSink = Arc<dyn Fn(String) + Send + Sync>;
 /// class while it is registered. Made on a thread of its own, which it joins to COM's
 /// multithreaded apartment until dropped; clicks arrive on COM's threads.
 pub struct Toasts {
-    /// Released by hand in Drop, before COM is left.
-    notifier: ManuallyDrop<ToastNotifier>,
+    notifier: ToastNotifier,
     app_id: HSTRING,
     group: HSTRING,
     activator: Option<u32>,
-    com: bool,
+    // Fields drop in order. Releasing the notifier after leaving COM caused an
+    // access violation at shutdown on 2026-11-29.
+    _com: Option<crate::Com>,
 }
 
 /// A notification [`Toasts::show_kept`] showed, for [`Toasts::hide`]. A COM object: dropped
@@ -280,25 +280,17 @@ pub type ToastEnded = Arc<dyn Fn(bool) + Send + Sync>;
 impl Toasts {
     /// Joins the calling thread to COM's multithreaded apartment and makes the notifier.
     pub fn start() -> Result<Toasts, WinError> {
-        // SAFETY: plain call; balanced by CoUninitialize in Drop when it succeeded.
-        let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        let com = crate::Com::init(COINIT_MULTITHREADED).ok();
         let app_id = HSTRING::from(APP_ID);
-        match ToastNotificationManager::CreateToastNotifierWithId(&app_id) {
-            Ok(notifier) => Ok(Toasts {
-                notifier: ManuallyDrop::new(notifier),
-                app_id,
-                group: HSTRING::from(GROUP),
-                activator: None,
-                com,
-            }),
-            Err(e) => {
-                if com {
-                    // SAFETY: matches the successful CoInitializeEx above, on this thread.
-                    unsafe { CoUninitialize() };
-                }
-                Err(WinError::from_win("notifications: make the notifier", &e))
-            }
-        }
+        let notifier = ToastNotificationManager::CreateToastNotifierWithId(&app_id)
+            .map_err(|e| WinError::from_win("notifications: make the notifier", &e))?;
+        Ok(Toasts {
+            notifier,
+            app_id,
+            group: HSTRING::from(GROUP),
+            activator: None,
+            _com: com,
+        })
     }
 
     /// Registers the activator class with COM for this process, so a click on a
@@ -433,16 +425,6 @@ impl Drop for Toasts {
         if let Some(cookie) = self.activator.take() {
             // SAFETY: the cookie CoRegisterClassObject gave, revoked once.
             let _ = unsafe { CoRevokeClassObject(cookie) };
-        }
-        // The notifier is a COM object: released while COM is still joined, or the release
-        // after CoUninitialize touches freed memory (seen 2026-11-29: an access violation
-        // as the process ended).
-        // SAFETY: dropped once, here; the field is never used after.
-        unsafe { ManuallyDrop::drop(&mut self.notifier) };
-        if self.com {
-            // SAFETY: matches the successful CoInitializeEx of `start`. Toasts is not Send,
-            // so this runs on that same thread.
-            unsafe { CoUninitialize() };
         }
     }
 }

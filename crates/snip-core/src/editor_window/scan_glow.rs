@@ -11,7 +11,7 @@ use snip_render::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
-use super::{State, grow};
+use super::State;
 
 /// The glow's timer: the scan has run for [`SCAN_GLOW_DELAY`].
 pub(super) const SCAN_GLOW_TIMER: usize = 0x534E_5347;
@@ -79,7 +79,7 @@ impl State {
 
     fn push_glow_area(&mut self) {
         if let Some(r) = self.glow_rect() {
-            self.parts.push(grow(r, glow_reach_px(self.scale)));
+            self.parts.push(r.grow(glow_reach_px(self.scale)));
         }
     }
 

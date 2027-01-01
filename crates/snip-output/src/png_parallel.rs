@@ -2135,56 +2135,12 @@ mod tests {
         );
     }
 
-    /// One copy can leave only after the other enters. The last to enter is
-    /// always inside a split, even if the test thread is descheduled.
-    fn with_overlapping_copies(test: impl FnOnce()) {
-        use std::sync::{Condvar, Mutex};
-        use std::time::Duration;
-
-        let entered = Mutex::new(Some(0u64));
-        let changed = Condvar::new();
-        std::thread::scope(|scope| {
-            // Wake both producers on success or panic, before the scope joins them.
-            struct Stop<'a>(&'a Mutex<Option<u64>>, &'a Condvar);
-            impl Drop for Stop<'_> {
-                fn drop(&mut self) {
-                    *self.0.lock().unwrap() = None;
-                    self.1.notify_all();
-                }
-            }
-            let _stop = Stop(&entered, &changed);
-            for _ in 0..2 {
-                scope.spawn(|| {
-                    while entered.lock().unwrap().is_some() {
-                        assert!(snip_win::split(1, &|_| {
-                            let mut n = entered.lock().unwrap();
-                            let Some(count) = n.as_mut() else { return };
-                            *count += 1;
-                            let mine = *count;
-                            changed.notify_all();
-                            drop(changed.wait_while(n, |v| *v == Some(mine)).unwrap());
-                        }));
-                    }
-                });
-            }
-            let (n, _) = changed
-                .wait_timeout_while(entered.lock().unwrap(), Duration::from_secs(2), |v| {
-                    *v < Some(2)
-                })
-                .unwrap();
-            let ready = *n >= Some(2);
-            drop(n);
-            assert!(ready, "both copy threads must be inside before the test");
-            test();
-        });
-    }
-
     #[test]
     fn parallel_png_save_completes_under_continuous_overlapping_copies() {
         use std::sync::mpsc::channel;
         use std::time::{Duration, Instant};
 
-        with_overlapping_copies(|| {
+        snip_win::with_overlapping_copies(|| {
             let mut flat = Bitmap::new(Size { w: 512, h: 512 });
             flat.bgra.fill(255);
             assert!(parallel_size(flat.size));

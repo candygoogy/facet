@@ -20,8 +20,8 @@ use windows::Win32::Devices::Display::{
     QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
 use windows::Win32::Foundation::{
-    ERROR_CLASS_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, FILETIME, HANDLE, HWND,
-    LPARAM, RECT, WIN32_ERROR, WPARAM,
+    ERROR_CLASS_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_SUCCESS,
+    FILETIME, HANDLE, HWND, LPARAM, RECT, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     COLOR_3DFACE, COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT,
@@ -2887,11 +2887,21 @@ fn until_nul(buf: &[u16]) -> String {
 /// Creates a window of class `class` (registered here if needed) that is never shown. Its
 /// title is the class name. A message-only window gets no broadcasts; a hidden top-level
 /// one gets power and display broadcasts too.
-pub(crate) fn create_window(
+///
+/// # Safety
+/// `proc` must be a window procedure for this class that Windows can call for the
+/// lifetime of the program. Any existing registration must use the same procedure.
+pub unsafe fn create_window(
     class: &[u16],
     proc: WNDPROC,
     message_only: bool,
 ) -> Result<HWND, WinError> {
+    if class.last() != Some(&0) || proc.is_none() {
+        return Err(WinError::from_win32(
+            "RegisterClassW",
+            ERROR_INVALID_PARAMETER,
+        ));
+    }
     // SAFETY: no module name means this program's own module.
     let module = unsafe { GetModuleHandleW(None) }
         .map_err(|e| WinError::from_win("GetModuleHandleW", &e))?;
@@ -2901,8 +2911,8 @@ pub(crate) fn create_window(
         lpszClassName: PCWSTR(class.as_ptr()),
         ..Default::default()
     };
-    // SAFETY: `wc` is filled in and `class` is NUL-terminated and outlives the class: callers
-    // pass names that stay alive or are registered again with the same text.
+    // SAFETY: Windows copies the NUL-terminated name during registration.
+    // The caller guarantees that the procedure stays valid.
     if unsafe { RegisterClassW(&wc) } == 0 {
         let e = windows::core::Error::from_thread();
         if e.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {

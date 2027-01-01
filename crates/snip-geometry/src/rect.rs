@@ -66,6 +66,24 @@ impl Rect {
         }
     }
 
+    /// The one pixel at `p`.
+    pub fn pixel(p: Point) -> Rect {
+        Rect {
+            left: p.x,
+            top: p.y,
+            right: p.x + 1,
+            bottom: p.y + 1,
+        }
+    }
+
+    /// The midpoint, rounded towards zero.
+    pub fn centre(self) -> Point {
+        Point {
+            x: ((i64::from(self.left) + i64::from(self.right)) / 2) as i32,
+            y: ((i64::from(self.top) + i64::from(self.bottom)) / 2) as i32,
+        }
+    }
+
     /// Width in pixels; 0 when empty.
     pub fn width(&self) -> u32 {
         span(self.left, self.right)
@@ -114,6 +132,41 @@ impl Rect {
             bottom: self.bottom.min(o.bottom),
         };
         if r.is_empty() { None } else { Some(r) }
+    }
+
+    /// The parts outside `hole`, above and below across the full width, then left and
+    /// right between them. Without overlap the first part is the whole rectangle.
+    pub fn bands_around(self, hole: Option<Rect>) -> [Rect; 4] {
+        let Some(h) = hole.and_then(|h| self.intersect(&h)) else {
+            let empty = Rect {
+                right: self.left,
+                bottom: self.top,
+                ..self
+            };
+            return [self, empty, empty, empty];
+        };
+        [
+            Rect {
+                bottom: h.top,
+                ..self
+            },
+            Rect {
+                top: h.bottom,
+                ..self
+            },
+            Rect {
+                top: h.top,
+                bottom: h.bottom,
+                right: h.left,
+                ..self
+            },
+            Rect {
+                top: h.top,
+                bottom: h.bottom,
+                left: h.right,
+                ..self
+            },
+        ]
     }
 
     /// The smallest rectangle holding both. An empty rectangle adds nothing.

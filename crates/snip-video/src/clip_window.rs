@@ -1627,15 +1627,6 @@ fn centred_client(size: Size, work: Rect, scale: u32) -> Rect {
     }
 }
 
-fn grow(r: Rect, by: i32) -> Rect {
-    Rect {
-        left: r.left - by,
-        top: r.top - by,
-        right: r.right + by,
-        bottom: r.bottom + by,
-    }
-}
-
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     snip_win::invalidate_monitors_if_changed(msg, wp.0);
     // SAFETY: GWLP_USERDATA is 0 or the pointer `ClipWindow` stored: its `RefCell<State>`,
@@ -2357,13 +2348,13 @@ impl State {
     pub(super) fn sync_timeline_motion(&mut self, now: Instant) {
         let active = self.timeline_hover || self.scrubbing.is_some();
         let track_target = if active { 6.0 } else { 4.0 };
-        let thumb_target = if self.scrubbing.is_some() {
-            5.0
+        let thumb_target = snip_render::thumb_centre_dip(if self.scrubbing.is_some() {
+            ControlState::Pressed
         } else if self.timeline_hover {
-            7.0
+            ControlState::Hovered
         } else {
-            6.0
-        };
+            ControlState::Normal
+        });
         let mut dirty = self.timeline_track.set(track_target, now, self.animate);
         dirty |= self.timeline_thumb.set(thumb_target, now, self.animate);
         let drag_id = self.trim.and_then(|t| t.drag.map(|d| d.id));
@@ -2387,7 +2378,7 @@ impl State {
     }
 
     fn on_volume_slider(f: &VolumeFlyout, p: Point, scale: u32) -> bool {
-        f.slider.thumb.contains(p) || grow(f.slider.track, dip_to_px(8.0, scale)).contains(p)
+        f.slider.thumb.contains(p) || f.slider.track.grow(dip_to_px(8.0, scale)).contains(p)
     }
 
     fn sync_volume_thumb(&mut self, now: Instant) {
@@ -2442,7 +2433,7 @@ impl State {
     }
 
     fn time_area(&self) -> Rect {
-        grow(self.layout.bar, self.px(2.0))
+        self.layout.bar.grow(self.px(2.0))
     }
 
     fn mark_area(&self) -> Rect {
@@ -2467,7 +2458,7 @@ impl State {
     fn flyout_area(&self) -> Option<Rect> {
         self.flyout
             .as_ref()
-            .map(|f| grow(f.bar.rect, self.px(SHADOW_DIP)))
+            .map(|f| f.bar.rect.grow(self.px(SHADOW_DIP)))
     }
 
     /// Everything placed again (a new size, scale or clip).
@@ -2912,7 +2903,7 @@ impl State {
         let open = self.flyout_presence.shown();
         if let Some(f) = self.flyout.as_mut().filter(|_| open) {
             if f.bar.hover(Some(p)) {
-                let r = grow(f.bar.rect, dip_to_px(SHADOW_DIP, self.scale));
+                let r = f.bar.rect.grow(dip_to_px(SHADOW_DIP, self.scale));
                 self.parts.push(r);
             }
             let slider_over = Self::on_volume_slider(f, p, self.scale);
@@ -3903,11 +3894,7 @@ impl State {
             warn!("clip: tooltip: {e}");
             self.tip = None;
         }
-        let opacity = match self.tip_presence.at(now) {
-            Some(a) => a.opacity,
-            None if self.tip_presence.shown() => 1.0,
-            None => 0.0,
-        };
+        let opacity = self.tip_presence.opacity(now);
         if let Some(layer) = self.tip.as_mut() {
             if opacity <= 0.0 {
                 layer.hide();
@@ -4265,11 +4252,7 @@ impl State {
                 let ghost_ref = swap_ghost
                     .as_ref()
                     .map(|(pair, a)| (&pair.0, &pair.1, a.opacity));
-                let busy_fade = match self.busy_presence.at(now) {
-                    Some(a) => a.opacity.clamp(0.0, 1.0),
-                    None if self.busy_presence.shown() => 1.0,
-                    None => 0.0,
-                };
+                let busy_fade = self.busy_presence.opacity(now).clamp(0.0, 1.0);
                 let busy_text = self
                     .bar_state
                     .busy

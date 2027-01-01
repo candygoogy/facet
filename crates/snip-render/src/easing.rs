@@ -108,44 +108,6 @@ impl CubicCurve {
         }
     }
 
-    /// The curve of `factor · value`.
-    pub fn scaled(&self, factor: f32) -> CubicCurve {
-        CubicCurve {
-            pieces: self
-                .pieces
-                .iter()
-                .map(|p| CubicPiece {
-                    begin: p.begin,
-                    constant: factor * p.constant,
-                    linear: factor * p.linear,
-                    quadratic: factor * p.quadratic,
-                    cubic: factor * p.cubic,
-                })
-                .collect(),
-            duration: self.duration,
-            end: factor * self.end,
-        }
-    }
-
-    /// The curve of `1 - value`: from 1 to 0 where this one goes from 0 to 1.
-    pub fn complement(&self) -> CubicCurve {
-        CubicCurve {
-            pieces: self
-                .pieces
-                .iter()
-                .map(|p| CubicPiece {
-                    begin: p.begin,
-                    constant: 1.0 - p.constant,
-                    linear: -p.linear,
-                    quadratic: -p.quadratic,
-                    cubic: -p.cubic,
-                })
-                .collect(),
-            duration: self.duration,
-            end: 1.0 - self.end,
-        }
-    }
-
     /// Maps a unit curve (`0 -> 1`) onto `from -> to`: `from + (to - from) · value`.
     pub fn lerp(&self, from: f32, to: f32) -> CubicCurve {
         let delta = to - from;
@@ -369,18 +331,6 @@ mod tests {
     }
 
     #[test]
-    fn the_complement_runs_from_one_to_zero() {
-        let curve = snipping_dim_curve(0.35);
-        let back = curve.complement();
-        assert_eq!(back.at(0.0), 1.0);
-        assert_eq!(back.at(0.35), 0.0);
-        for i in 0..=100 {
-            let t = 0.35 * f64::from(i) / 100.0;
-            assert!((back.at(t) - (1.0 - curve.at(t))).abs() < 1e-5);
-        }
-    }
-
-    #[test]
     fn decelerate_inverse_recovers_the_original_time() {
         for i in 0..=100 {
             let t = i as f32 / 100.0;
@@ -429,7 +379,9 @@ mod tests {
         assert_eq!(down.at(seconds), 0.0);
         let mut prev_down = 1.0_f32;
         for i in 1..=100 {
-            let v = down.at(seconds * f64::from(i) / 100.0);
+            let t = seconds * f64::from(i) / 100.0;
+            let v = down.at(t);
+            assert!((v - (1.0 - curve.at(t))).abs() < 1e-5);
             assert!(
                 v <= prev_down + 1e-6,
                 "rises at {i}/100: {prev_down} -> {v}"

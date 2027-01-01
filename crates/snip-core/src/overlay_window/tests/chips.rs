@@ -62,12 +62,12 @@ fn a_link_codes_chip_opens_the_address_and_the_overlay_closes() {
     overlay
         .state
         .borrow_mut()
-        .on_move(centre_of(chip.copy.rect), false);
+        .on_move(chip.copy.rect.centre(), false);
     overlay.state.borrow_mut().show_tip();
     assert_eq!(tip_text(&overlay).as_deref(), Some("Copy link"));
     // Open link hands the address to Windows; the overlay goes, as with Esc, so the
     // browser shows.
-    click_at(&mut overlay, centre_of(primary.rect));
+    click_at(&mut overlay, primary.rect.centre());
     assert_eq!(opened(), vec!["https://example.com/menu".to_owned()]);
     assert!(copied_on_click().is_empty());
     assert!(!overlay.is_open());
@@ -80,7 +80,7 @@ fn a_wifi_codes_chip_only_copies_its_text() {
     let (mut overlay, chip) = overlay_with_a_code(text);
     assert!(chip.primary.is_none());
     assert_eq!(chip.label, text);
-    click_at(&mut overlay, centre_of(chip.copy.rect));
+    click_at(&mut overlay, chip.copy.rect.centre());
     assert_eq!(copied_on_click(), vec![text.to_owned()]);
     // The chip shows what it copied: its copy button confirms it with the check, no toast
     // (the scan's note, no words found, stays its time).
@@ -100,7 +100,7 @@ fn an_email_codes_chip_shows_and_copies_the_bare_address() {
     let (mut overlay, chip) = overlay_with_a_code("mailto:someone@example.com?subject=Hi");
     assert_eq!(chip.label, "someone@example.com");
     assert!(chip.primary.is_some());
-    click_at(&mut overlay, centre_of(chip.copy.rect));
+    click_at(&mut overlay, chip.copy.rect.centre());
     assert_eq!(copied_on_click(), vec!["someone@example.com".to_owned()]);
     assert!(opened().is_empty());
     settle_frames(&mut overlay);
@@ -122,7 +122,7 @@ fn a_tooltip_showing_swaps_to_the_next_button_at_once() {
         let state = overlay.state.borrow();
         let s = state.session.as_ref().unwrap();
         let bar = s.markup.shown_toolbar().unwrap();
-        let bounds = state.layout.nearest(centre_of_rect(bar.rect)).bounds;
+        let bounds = state.layout.nearest(bar.rect.centre()).bounds;
         (
             s.tip.shown.clone(),
             tooltip_for(bar, ControlId::Highlighter, bounds),
@@ -219,8 +219,8 @@ fn qr_chips_sit_beside_the_toolbar_outside_a_selection_around_the_code() {
     let gap = dip_to_px(snip_render::TOOLBAR_GAP_DIP, 100);
     assert_eq!(c.top, bar.bottom + gap, "{c:?} {bar:?}");
     // Its buttons moved with it.
-    assert!(c.contains(centre_of(chips[0].copy.rect)));
-    click_at(&mut overlay, centre_of(chips[0].copy.rect));
+    assert!(c.contains(chips[0].copy.rect.centre()));
+    click_at(&mut overlay, chips[0].copy.rect.centre());
     assert_eq!(
         copied_on_click(),
         vec!["https://example.com/menu".to_owned()]

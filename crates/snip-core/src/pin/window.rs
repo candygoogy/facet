@@ -14,7 +14,6 @@
 //! pin's window so a pin taken from the spare shows with its frame ([`ChromeWindow`]). The
 //! close button's clicks land in the pin's own window, which knows where the button is.
 
-pub(super) use crate::overlay_window::centre_of_rect as centre;
 use crate::win_input::key_down;
 use snip_geometry::design::motion;
 use snip_geometry::{
@@ -547,7 +546,7 @@ impl PinState {
                     .filter_map(|m| m.bounds.intersect(&rect).map(|part| (part, m)))
                     .max_by_key(|(part, _)| u64::from(part.width()) * u64::from(part.height()))
                     .map(|(_, m)| m)
-                    .unwrap_or_else(|| l.nearest(centre(rect)))
+                    .unwrap_or_else(|| l.nearest(rect.centre()))
             })
             .map(|m| (m.id.0 as isize, m.bounds))
     }
@@ -1743,7 +1742,7 @@ fn screen_at(s: &PinState, p: Point) -> Rect {
 pub(super) fn screen_in(layout: Option<&Layout>, view: Rect) -> Rect {
     layout.map_or(UNBOUNDED, |l| {
         most_of(l, view)
-            .unwrap_or_else(|| l.nearest(centre(view)))
+            .unwrap_or_else(|| l.nearest(view.centre()))
             .bounds
     })
 }
@@ -1916,14 +1915,14 @@ pub(super) fn reset_view(hwnd: HWND, s: &PinState) {
 /// with it. In that case zoom around the middle of the part still in reach.
 pub(super) fn zoom_centre(hwnd: HWND, s: &PinState) -> Point {
     let r = window_rect(hwnd);
-    let middle = centre(r);
+    let middle = r.centre();
     with_screens(s, |layout| {
         if layout.monitor_at(middle).is_some() {
             return middle;
         }
         most_of(layout, r)
             .and_then(|m| r.intersect(&m.bounds))
-            .map_or(middle, centre)
+            .map_or(middle, Rect::centre)
     })
     .unwrap_or(middle)
 }
@@ -1952,7 +1951,7 @@ fn nudge(hwnd: HWND, s: &PinState, dx: i32, dy: i32) {
     let r = placed.view;
     let wanted = r.translate(dx, dy);
     let Some((to, screen)) = with_screens(s, |layout| {
-        let monitor = most_of(layout, wanted).unwrap_or_else(|| layout.nearest(centre(r)));
+        let monitor = most_of(layout, wanted).unwrap_or_else(|| layout.nearest(r.centre()));
         (clamp_move(layout, wanted, monitor), monitor.bounds)
     }) else {
         return;
@@ -2233,7 +2232,7 @@ pub(super) fn keep_on_screen(hwnd: HWND, s: &PinState) -> bool {
             .window
             .translate(view.left - placed.view.left, view.top - placed.view.top);
         most_of(&layout, window)
-            .unwrap_or_else(|| layout.nearest(centre(view)))
+            .unwrap_or_else(|| layout.nearest(view.centre()))
             .bounds
     };
     s.screens.replace(Some(layout));
@@ -3510,7 +3509,7 @@ mod tests {
             button.right <= 120 && button.left >= 0,
             "{button:?} in the window"
         );
-        let middle = centre(button);
+        let middle = button.centre();
         send(hwnd, WM_MOUSEMOVE, 0, middle);
         assert!(s.button_hot.get(), "lit");
         send(hwnd, WM_LBUTTONDOWN, 0x0001, middle);
@@ -4097,7 +4096,7 @@ mod tests {
         ctrl_wheel(hwnd1, -1, anchor);
         let r_step1 = window_rect(hwnd1);
         assert!(
-            centre(r_step1).x < 1920,
+            r_step1.centre().x < 1920,
             "step 1 window must still center on Monitor 1, got {r_step1:?}"
         );
         assert_eq!(s1.placed.get().screen, screen_240);
@@ -4110,7 +4109,7 @@ mod tests {
         ctrl_wheel(hwnd1, -1, anchor);
         let r_step2 = window_rect(hwnd1);
         assert!(
-            centre(r_step2).x > 1920,
+            r_step2.centre().x > 1920,
             "step 2 window must cross onto Monitor 2, got {r_step2:?}"
         );
         assert_eq!(
@@ -4161,9 +4160,9 @@ mod tests {
         let hz_before_seed = s2.boost_hz_queries.get();
         let stats_before_seed = s2.boost_sample_queries.get();
         wheel_units(hwnd2, -60);
-        assert!(centre(window_rect(hwnd2)).x < 1920);
+        assert!(window_rect(hwnd2).centre().x < 1920);
         wheel_units(hwnd2, -60);
-        assert!(centre(window_rect(hwnd2)).x < 1920);
+        assert!(window_rect(hwnd2).centre().x < 1920);
         assert_eq!(s2.boost_gate.get().monitor, 1);
         assert_eq!(
             s2.boost_gate.get().fixed_zoom_skips,
@@ -4178,7 +4177,7 @@ mod tests {
         let hz_before_skip = s2.boost_hz_queries.get();
         let stats_before_skip = s2.boost_sample_queries.get();
         wheel_units(hwnd2, -12);
-        assert!(centre(window_rect(hwnd2)).x < 1920);
+        assert!(window_rect(hwnd2).centre().x < 1920);
         assert_eq!(
             s2.boost_hz_queries.get(),
             hz_before_skip,
@@ -4199,7 +4198,7 @@ mod tests {
         let hz_before_cross = s2.boost_hz_queries.get();
         wheel_units(hwnd2, -120);
         assert!(
-            centre(window_rect(hwnd2)).x > 1920,
+            window_rect(hwnd2).centre().x > 1920,
             "expected crossing onto Monitor 2, got {:?}",
             window_rect(hwnd2)
         );

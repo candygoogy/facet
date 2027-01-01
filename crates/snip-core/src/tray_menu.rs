@@ -25,14 +25,14 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use snip_geometry::{Point, Rect};
 use snip_render::contrast::accent_for_theme as accent_color_for_theme;
 use snip_render::{
     BUTTON_BLEND, CLOSE, COMMAND_MENU_OPEN, ControlState, FLYOUT_SLIDE_DIP, Image, Looks,
     MOVING_FADE, Renderer, ScalarBlend, Surface, SwitchLook, SwitchMotion, TrayItem, TrayKey,
-    TrayMenu, TrayMenuContent, TrayMenuView, TrayResponse, accelerate, decelerate, paint_tray_menu,
+    TrayMenu, TrayMenuContent, TrayMenuView, TrayResponse, paint_tray_menu,
     pin_opacity_thumb_state, place_tray_menu, row_pace, tray_menu,
 };
 use snip_settings::Settings;
@@ -100,57 +100,18 @@ pub(crate) fn menu_content(settings: &Settings, paused: bool) -> TrayMenuContent
     }
 }
 
-/// The menu's frame in `phase` at `now`: it slides `slide` DIPs (positive: from below) into
-/// place over [`COMMAND_MENU_OPEN`] on [`decelerate`] and back over [`CLOSE`] on
-/// [`accelerate`], fading evenly over [`MOVING_FADE`] both ways. With Windows' "Animation
-/// effects" off (`animate` false) it is there, or gone, at once.
+/// The menu slides in from below for a positive `slide`, from above for a negative one.
 fn menu_frame(phase: Phase, now: Instant, animate: bool, slide: f32) -> Frame {
-    let progress = |start: Instant, span: Duration| {
-        (now.saturating_duration_since(start).as_secs_f32() / span.as_secs_f32()).min(1.0)
+    let motion = transient::Motion {
+        enter_offset: slide,
+        land: snip_geometry::design::motion::FLYOUT_LAND_DIP,
+        enter_move: COMMAND_MENU_OPEN,
+        enter_fade: MOVING_FADE,
+        leave_offset: slide,
+        leave: CLOSE,
+        leave_fade: MOVING_FADE,
     };
-    match phase {
-        Phase::Shown => Frame {
-            opacity: 1.0,
-            offset: 0.0,
-            done: false,
-        },
-        Phase::Entering { .. } if !animate => Frame {
-            opacity: 1.0,
-            offset: 0.0,
-            done: true,
-        },
-        Phase::Leaving { .. } if !animate => Frame {
-            opacity: 0.0,
-            offset: slide,
-            done: true,
-        },
-        Phase::Entering { start, .. } => {
-            let t = progress(start, COMMAND_MENU_OPEN);
-            let opacity = progress(start, MOVING_FADE);
-            let land = snip_geometry::design::motion::FLYOUT_LAND_DIP;
-            let left = (slide.abs() - (slide.abs() + land) * decelerate(t)).max(0.0);
-            Frame {
-                opacity,
-                offset: slide.signum() * left,
-                done: left == 0.0 && opacity == 1.0,
-            }
-        }
-        Phase::Leaving {
-            start,
-            from_opacity,
-            from_offset,
-        } => {
-            let t = progress(start, CLOSE);
-            let e = accelerate(t);
-            let fade = progress(start, MOVING_FADE);
-            Frame {
-                opacity: from_opacity * (1.0 - fade),
-                offset: from_offset + (slide - from_offset) * e,
-                // Faded out, it is gone: the slide can no longer be seen.
-                done: t >= 1.0 || fade >= 1.0,
-            }
-        }
-    }
+    transient::frame(&motion, phase, now, animate)
 }
 
 /// The app's icon at 32 DIPs for one device and scale: as it is, and paler for the paused
@@ -474,12 +435,7 @@ impl TrayMenuWindow {
     ) -> Result<TrayMenuWindow, WinError> {
         let pin = content.pin_opacity.is_some();
         let name = if pin { PIN_NAME } else { NAME };
-        let near = icon.unwrap_or(Rect {
-            left: at.x,
-            top: at.y,
-            right: at.x + 1,
-            bottom: at.y + 1,
-        });
+        let near = icon.unwrap_or(Rect::pixel(at));
         let (work, scale) = transient::work_area_for(near)?;
         let paused = content.paused;
         let menu = tray_menu(content, scale);
@@ -640,7 +596,7 @@ impl TrayMenuWindow {
 
     /// While the menu, or the one it opened over, moves or has something to repaint, the
     /// handle to wait on for its next frame; `None` when it is still.
-    pub fn frame_waits(&self) -> Option<transient::FrameWaits> {
+    pub fn frame_waits(&self) -> Option<Option<HANDLE>> {
         let under = self.under.borrow().as_ref().and_then(|m| m.frame_waits());
         match (self.own_frame_waits(), under) {
             (None, None) => None,
@@ -649,7 +605,7 @@ impl TrayMenuWindow {
     }
 
     /// [`TrayMenuWindow::frame_waits`] for this menu alone.
-    fn own_frame_waits(&self) -> Option<transient::FrameWaits> {
+    fn own_frame_waits(&self) -> Option<Option<HANDLE>> {
         if self.shared.done.get() || self.shared.hwnd.get().is_none() {
             return None;
         }
@@ -1181,6 +1137,8 @@ fn poll_unactivated(inner: &mut Inner, hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use snip_render::accelerate;
+    use std::time::Duration;
 
     /// A menu Windows refused the foreground still closes on a
     /// click elsewhere; a press on the menu itself, or nothing, keeps it.

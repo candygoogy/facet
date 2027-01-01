@@ -6,7 +6,6 @@
 
 use crate::common::{
     control_rect, default_accent, ids, inside, on_grey, paint_offscreen, rect, solid_bitmap,
-    write_readme_still,
 };
 use snip_draw::{BlurToolLook, PALETTE, ShapeKind, Tool, default_style};
 use snip_geometry::{Mode, Monitor, MonitorId, Point, Size};
@@ -14,7 +13,7 @@ use snip_render::{
     Backend, Bar, ControlId, ControlState, FlyoutKind, Motion, RecordAction, Renderer,
     START_OVER_HINT, TextTools, ToolbarKind, assert_picture, capture_bar, crop_toolbar, flyout,
     flyout_offset, hint_beside, hint_text_width, markup_toolbar, paint_bar, paint_flyout,
-    paint_tooltip, tooltip_above, tooltip_for,
+    paint_tooltip, tooltip_above, tooltip_for, write_readme_still,
 };
 
 use snip_render::{Backdrop, Behind, paint_flyout_with, paint_tooltip_with};

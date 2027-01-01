@@ -257,13 +257,13 @@ fn a_window_hiding_itself_is_named_under_the_capture_bar_and_takes_no_clicks() {
     let mut overlay = shown_in(Mode::Rectangle);
     assert_eq!(notice(&overlay), None);
     a_game_hides_itself(&mut overlay);
-    let on = centre_of(notice(&overlay).expect("the notice shows").rest);
+    let on = notice(&overlay).expect("the notice shows").rest.centre();
     let to = at(on.x + 300, on.y + 200);
     overlay.state.borrow_mut().on_move(on, false);
     overlay.state.borrow_mut().on_down(on);
     overlay.state.borrow_mut().on_move(to, true);
     overlay.state.borrow_mut().on_up(to);
-    let captured = copied(&mut overlay).map(|r| region_bounds(&r));
+    let captured = copied(&mut overlay).map(|r| r.bounds());
     // The pixel under the pointer at the release is in.
     assert_eq!(captured, Some(rect(on.x, on.y, to.x + 1, to.y + 1)));
 }

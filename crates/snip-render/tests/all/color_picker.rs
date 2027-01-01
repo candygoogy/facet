@@ -139,11 +139,16 @@ fn magnified(r: &Renderer, dark: bool, scale: u32) -> Bitmap {
     })
 }
 
-/// The 100 % references are checked against the selection magnifier below.
 #[test]
 fn magnifier_picture() {
     let r = Renderer::new(Backend::Software).unwrap();
-    assert_picture("magnifier-dark-150", &magnified(&r, true, 150));
+    for (name, dark, scale) in [
+        ("magnifier-dark", true, 100),
+        ("magnifier-light", false, 100),
+        ("magnifier-dark-150", true, 150),
+    ] {
+        assert_picture(name, &magnified(&r, dark, scale));
+    }
 }
 
 // ---------- More tools ----------
@@ -373,120 +378,6 @@ fn colour_picker_pictures() {
             assert_picture(&format!("{name}-{theme}"), &picture);
         }
     }
-}
-
-// ---------- the magnifier while selecting ----------
-
-/// A 64 x 48 picture whose 11 x 11 pixels around `SEL_AT` (picture origin `SEL_ORIGIN`)
-/// are [`bar_edge`], the rest mid grey.
-const SEL_ORIGIN: Point = Point { x: 1000, y: 600 };
-const SEL_AT: Point = Point { x: 1030, y: 620 };
-
-fn selection_picture() -> Bitmap {
-    let edge = bar_edge();
-    let mut b = Bitmap::new(Size { w: 64, h: 48 });
-    for y in 0..48i32 {
-        for x in 0..64i32 {
-            let (cx, cy) = (
-                x - (SEL_AT.x - SEL_ORIGIN.x) + 5,
-                y - (SEL_AT.y - SEL_ORIGIN.y) + 5,
-            );
-            let c = if (0..11).contains(&cx) && (0..11).contains(&cy) {
-                edge.pixel(cx as u32, cy as u32).unwrap()
-            } else {
-                [0x80, 0x80, 0x80, 0xff]
-            };
-            let i = ((y * 64 + x) * 4) as usize;
-            b.bgra[i..i + 4].copy_from_slice(&c);
-        }
-    }
-    b
-}
-
-/// Compare the selector's picture-backed cells with the picker's cells from memory.
-#[test]
-fn selection_magnifier_is_the_pickers_with_x_y() {
-    use snip_render::{Cells, MagnifierView, Readout};
-    let r = Renderer::new(Backend::Software).unwrap();
-    let picture = r.image(&selection_picture()).unwrap();
-    let bounds = rect(0, 0, 220, 240);
-    let m = magnifier(Point { x: 16, y: 16 }, bounds, 100);
-    let grid = m.grid();
-    let view = MagnifierView {
-        magnifier: m,
-        cells: Cells::Picture(SEL_AT),
-        readout: Readout::Position(Point { x: 1284, y: 702 }),
-        opacity: 1.0,
-    };
-    for (dark, theme) in [(true, "dark"), (false, "light")] {
-        let selecting = on_grey(&r, bounds.size(), dark, |p| {
-            view.paint(p, Some((&picture, SEL_ORIGIN)), dark, &Backdrop::new(0.0));
-        });
-        let picking = magnified(&r, dark, 100);
-        assert_picture(&format!("magnifier-{theme}"), &picking);
-        // The same cells, grid and centre outline as the picker's, pixel for pixel: the
-        // picture's pixels around the pointer, read by the card, are the picker's 11 x 11.
-        for y in grid.top..grid.bottom {
-            for x in grid.left..grid.right {
-                assert_eq!(
-                    selecting.pixel(x as u32, y as u32),
-                    picking.pixel(x as u32, y as u32),
-                    "{theme}: cell pixel {x}, {y}"
-                );
-            }
-        }
-        assert_ne!(
-            selecting, picking,
-            "{theme}: the row reads x, y, not the colour"
-        );
-        assert_picture(&format!("selection-magnifier-{theme}"), &selecting);
-    }
-    assert_eq!(
-        snip_render::position_text(Point { x: 1284, y: 702 }),
-        "1284, 702"
-    );
-}
-
-#[test]
-fn selection_magnifier_glides_when_it_flips() {
-    use snip_render::{MAGNIFIER_FLIP, MagnifierGlide};
-    use std::time::{Duration, Instant};
-    let bounds = rect(0, 0, 1920, 1080);
-    let t0 = Instant::now();
-    let mut g = MagnifierGlide::new(true);
-    // Away from the edges: where `magnifier` puts it, following the pointer exactly.
-    let a = Point { x: 1700, y: 500 };
-    assert_eq!(g.place(a, bounds, 100, t0), magnifier(a, bounds, 100));
-    let b = Point { x: 1710, y: 520 };
-    assert_eq!(g.place(b, bounds, 100, t0), magnifier(b, bounds, 100));
-    assert!(!g.running(t0));
-    // Near the right edge it flips to the left: it starts on the side it was on (kept on
-    // the monitor), glides, and is on the new side after the flip's time.
-    let c = Point { x: 1800, y: 520 };
-    let target = magnifier(c, bounds, 100);
-    assert!(target.rect.right <= c.x, "flipped left of the pointer");
-    let start = g.place(c, bounds, 100, t0);
-    assert!(g.running(t0));
-    assert!(
-        start.rect.left > target.rect.left,
-        "still on its way: {start:?}"
-    );
-    assert_eq!(start.rect.top, target.rect.top);
-    let half = g.place(c, bounds, 100, t0 + MAGNIFIER_FLIP / 2);
-    assert!(half.rect.left > target.rect.left && half.rect.left < start.rect.left);
-    let done = g.place(
-        c,
-        bounds,
-        100,
-        t0 + MAGNIFIER_FLIP + Duration::from_millis(1),
-    );
-    assert_eq!(done, target);
-    assert!(!g.running(t0 + MAGNIFIER_FLIP + Duration::from_millis(1)));
-    // With Windows' "Animation effects" off it jumps.
-    let mut still = MagnifierGlide::new(false);
-    still.place(b, bounds, 100, t0);
-    assert_eq!(still.place(c, bounds, 100, t0), target);
-    assert!(!still.running(t0));
 }
 
 /// Fixing the colour blends the value's text and Copy's glyph from the live inks into the

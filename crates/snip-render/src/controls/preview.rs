@@ -865,17 +865,7 @@ pub fn thumbnail_with_strip(
         render_band(&mut out.bgra, 0);
     } else {
         let band_rows = (dh as usize).div_ceil(16).max(4);
-        let bands: Vec<std::sync::Mutex<&mut [u8]>> = out
-            .bgra
-            .chunks_mut(out_stride * band_rows)
-            .map(std::sync::Mutex::new)
-            .collect();
-        let whole = snip_win::split(bands.len(), &|i| {
-            if let Ok(mut band) = bands[i].lock() {
-                render_band(&mut band, i * band_rows);
-            }
-        });
-        drop(bands);
+        let whole = snip_win::split_bands(&mut out.bgra, out_stride, band_rows, render_band);
         if !whole {
             // A panicking task may leave its band unwritten. Redraw the whole picture
             // here so we either finish it or propagate the panic.
@@ -1194,6 +1184,7 @@ pub struct PreviewBlend {
 pub struct PreviewLooks {
     tracks: super::Looks<PreviewAction, ControlState>,
 }
+
 impl Default for PreviewLooks {
     fn default() -> Self {
         Self {

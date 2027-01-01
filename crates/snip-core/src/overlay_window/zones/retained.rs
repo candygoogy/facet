@@ -37,9 +37,7 @@ impl State {
     ) -> Retained {
         use super::super::OverlayResult::*;
         let bounds = match result {
-            Copy(r, _) | CopyPngFile(r, _) | SaveAs(r, _) | Pin(r, _) => {
-                super::super::region_bounds(r)
-            }
+            Copy(r, _) | CopyPngFile(r, _) | SaveAs(r, _) | Pin(r, _) => r.bounds(),
             _ => return None,
         };
         if !s.zones.began || self.rectangle_zones == RectangleZones::Off {

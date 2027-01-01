@@ -3,26 +3,12 @@
 //! closing animation to wait out; one compositor pass (`DwmFlush`) later it is off the screen.
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAK, DWMWA_CLOAKED, DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute,
-};
-use windows::core::BOOL;
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DWMWA_CLOAKED, DwmFlush, DwmGetWindowAttribute};
 
 /// Cloaks the window `hwnd`: DWM stops drawing it, though it stays open. True when it
 /// worked.
 pub fn cloak_window(hwnd: isize) -> bool {
-    let value = BOOL::from(true);
-    // SAFETY: `value` is a live local BOOL, passed with its size, as `DWMWA_CLOAK` expects.
-    // A stale or foreign handle only makes the call fail.
-    unsafe {
-        DwmSetWindowAttribute(
-            HWND(hwnd as *mut core::ffi::c_void),
-            DWMWA_CLOAK,
-            (&raw const value).cast(),
-            size_of::<BOOL>() as u32,
-        )
-    }
-    .is_ok()
+    crate::set_dwm_attribute(HWND(hwnd as *mut core::ffi::c_void), DWMWA_CLOAK, 1).is_ok()
 }
 
 /// Whether DWM hides the window. A failed query counts as visible.

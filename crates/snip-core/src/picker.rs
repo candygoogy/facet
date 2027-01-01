@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use snip_capture::{Frozen, Readback, start_read_without_pointer};
 use snip_geometry::{Bitmap, Layout, Point, Rect, Region, Selection};
 use snip_render::{
-    Bar, BarResponse, Cells, ColorFormat, ControlId, ControlState, LOUPE, MAGNIFIER_CELLS,
-    Magnifier, MagnifierView, MenuKey, Presence, Readout, cells_around, magnifier,
+    Bar, BarResponse, ColorFormat, ControlId, ControlState, LOUPE, MAGNIFIER_CELLS, Magnifier,
+    MagnifierView, MenuKey, Presence, cells_around, magnifier, refresh_cells,
 };
 use snip_settings::PickerCopyFormat;
 use tracing::{info, warn};
@@ -150,8 +150,7 @@ impl MagnifierFade {
         };
         Some(MagnifierView {
             magnifier: *m,
-            cells: Cells::Pixels(cells),
-            readout: Readout::Colour,
+            cells,
             opacity,
         })
     }
@@ -542,32 +541,6 @@ fn desktop_pixel(desktop: &Bitmap, origin: Point, at: Point) -> Option<[u8; 4]> 
     desktop.pixel(x, y)
 }
 
-/// Refresh the same cell bitmap as the pointer moves. Clip once to the virtual
-/// desktop, copying a row at a time and keeping off-screen cells transparent.
-fn refresh_cells(source: &Bitmap, origin: Point, at: Point, cells: &mut Bitmap) -> bool {
-    const N: usize = MAGNIFIER_CELLS as usize;
-    let mut next = [0; N * N * 4];
-    let (width, height) = (i64::from(source.size.w), i64::from(source.size.h));
-    let n = i64::from(MAGNIFIER_CELLS);
-    let x = i64::from(at.x) - i64::from(origin.x) - n / 2;
-    let y = i64::from(at.y) - i64::from(origin.y) - n / 2;
-    let left = x.max(0);
-    let right = (x + n).min(width);
-    if left < right {
-        let bytes = ((right - left) * 4) as usize;
-        for row in y.max(0)..(y + n).min(height) {
-            let from = ((row * width + left) * 4) as usize;
-            let to = (((row - y) * n + left - x) * 4) as usize;
-            next[to..to + bytes].copy_from_slice(&source.bgra[from..from + bytes]);
-        }
-    }
-    if cells.bgra == next {
-        return false;
-    }
-    cells.bgra.copy_from_slice(&next);
-    true
-}
-
 /// The pixel in the middle of `cells`.
 fn centre(cells: &Bitmap) -> [u8; 4] {
     cells
@@ -788,7 +761,7 @@ pub(crate) fn bar_key(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snip_geometry::{Mode, Monitor, MonitorId};
+    use snip_geometry::{Mode, Monitor, MonitorId, Size};
 
     fn ready() -> (Picker, Layout) {
         let monitor = |id, left, top, scale_percent| Monitor {
@@ -878,10 +851,17 @@ mod tests {
                 unreachable!()
             };
             let m = layout.nearest(at);
-            let want = (
-                magnifier(at, m.bounds, m.scale_percent),
-                cells_around(desktop, picker.origin, at),
-            );
+            let n = MAGNIFIER_CELLS;
+            let mut cells = Bitmap::new(Size { w: n, h: n });
+            let half = (n / 2) as i32;
+            for (i, cell) in cells.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let p = Point {
+                    x: x + (i as u32 % n) as i32 - half,
+                    y: y + (i as u32 / n) as i32 - half,
+                };
+                *cell = desktop_pixel(desktop, picker.origin, p).unwrap_or_default();
+            }
+            let want = (magnifier(at, m.bounds, m.scale_percent), cells);
             let changed = picker.shown.as_ref() != Some(&want);
             assert_eq!(picker.follow(Some(at), &layout, None), changed);
             assert_eq!(picker.shown.as_ref(), Some(&want));

@@ -335,6 +335,9 @@ pub const TIP: Category = Category {
     land: 0.0,
 };
 
+/// The recording border fades linearly in both directions over 167 ms.
+pub const BORDER: Category = TIP;
+
 /// How long the bars take to fade out where something takes their place at once: the Text
 /// extractor's bars, at the moment the "Text copied" toast comes in over them.
 /// WinUI's `ControlFasterAnimationDuration`, on
@@ -472,6 +475,15 @@ impl Presence {
             done || (self.category.close_to[0] == Some(0.0) && a.opacity <= 0.0)
         };
         (!done).then_some(a)
+    }
+
+    /// Opacity at `now`, including the settled states.
+    pub fn opacity(&self, now: Instant) -> f32 {
+        match self.at(now) {
+            Some(a) => a.opacity,
+            None if self.shown => 1.0,
+            None => 0.0,
+        }
     }
 
     /// Whether it still moves at `now`.
@@ -671,24 +683,6 @@ impl ChipAnimations {
     }
 }
 
-/// How far a bar's entrance or leaving is.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Entrance {
-    /// Its opacity, 0.0 to 1.0.
-    pub opacity: f32,
-    /// How far its slide is, 0.0 to 1.0 (eased).
-    pub slide: f32,
-}
-
-impl From<Appear> for Entrance {
-    fn from(a: Appear) -> Entrance {
-        Entrance {
-            opacity: a.opacity,
-            slide: a.slide,
-        }
-    }
-}
-
 /// How long a button or menu item takes to blend into a new look (decelerate): WinUI's
 /// button brush transition.
 const STATE_BLEND: Duration = Duration::from_millis(table::FASTER_MS);
@@ -780,13 +774,6 @@ impl HintOpacity {
     }
 }
 
-/// `now` moved back by `share` of [`HINT_FADE`]: when a linear fade that has `share` of
-/// its way behind it at `now` began.
-fn back_by(now: Instant, share: f32) -> Instant {
-    now.checked_sub(HINT_FADE.mul_f32(share.clamp(0.0, 1.0)))
-        .unwrap_or(now)
-}
-
 /// How far an animation of `length` is after `elapsed`, eased by `curve`: 0.0 at the
 /// start, 1.0 once over. Always 1.0 when animations are off.
 pub(crate) fn progress(
@@ -816,6 +803,7 @@ fn turned_back(
     now.checked_sub(length.mul_f32(inverse(1.0 - reached)))
         .unwrap_or(now)
 }
+
 /// The look a bar button is painted with: an open drop-down looks pressed.
 pub(crate) fn shown_state(bar: &Bar, c: &Control) -> ControlState {
     if c.id == bar.menu.button && bar.menu.open {
@@ -1049,15 +1037,15 @@ pub struct Motion {
     pub flyout_ghost: Option<(Arc<Flyout>, Appear)>,
     /// The Quick markup toolbar's entrance while it fades and slides in from the
     /// selection's side ([`BAR`]); `None`: shown fully.
-    pub toolbar_entrance: Option<Entrance>,
+    pub toolbar_entrance: Option<Appear>,
     /// A toolbar that went and still fades out, sliding back to the selection's side.
-    pub toolbar_ghost: Option<(Arc<Bar>, Entrance)>,
+    pub toolbar_ghost: Option<(Arc<Bar>, Appear)>,
     /// The bar's own entrance (the capture bar, the colour picker's bar), sliding down from
     /// above ([`BAR`]); `None`: in place.
-    pub bar_entrance: Option<Entrance>,
+    pub bar_entrance: Option<Appear>,
     /// A bar that went or was replaced (the capture bar by the picker's) and still fades
     /// out, sliding back up.
-    pub bar_ghost: Option<(Arc<Bar>, Entrance)>,
+    pub bar_ghost: Option<(Arc<Bar>, Appear)>,
     /// The bar is away ([`BarAnimations::set_bar_away`]): it is not painted, only its ghost
     /// while that fades out.
     pub bar_away: bool,
@@ -1082,9 +1070,6 @@ pub struct Motion {
     /// How strongly the selection's outline glows, 0.0 to 1.0, while it pulses; `None`
     /// when it does not.
     pub border_flash: Option<f32>,
-    /// The opacity of the hint beside the pointer while it fades in or out, 0.0 to 1.0;
-    /// `None`: shown fully while there is one.
-    pub hint_fade: Option<f32>,
     /// The copy buttons whose glyph still cross-fades with the check ([`CopyFades`]).
     pub copy_fades: Vec<CopyFade>,
     /// The capture bar changing between its Photo and Video layouts ([`MORPH`]); `None`
@@ -1156,7 +1141,6 @@ impl Motion {
         chips_fade: Vec::new(),
         chips_ghost: Vec::new(),
         border_flash: None,
-        hint_fade: None,
         copy_fades: Vec::new(),
         bar_morph: None,
         glyph_fades: Vec::new(),
@@ -1421,12 +1405,6 @@ pub struct BarAnimations {
     chips: ChipAnimations,
     /// When the selection's outline last began to pulse.
     flashed: Option<Instant>,
-    /// When the hint beside the pointer appeared, while it shows.
-    hint_shown: Option<Instant>,
-    /// When the hint began to fade out, until it has.
-    hint_hidden: Option<Instant>,
-    /// The hint's opacity curve for DirectComposition, kept in sync with `hint_shown` /
-    /// `hint_hidden` so the overlay's hint layer fades without repaints.
     hint_opacity: Option<HintOpacity>,
     looks: Vec<Look>,
     /// Whether `looks` is in the order of the last frame's controls, each id once, so an
@@ -1480,8 +1458,10 @@ impl BarAnimations {
             self.morph = None;
             self.strip_morph = None;
             self.flashed = None;
-            self.hint_hidden = None;
-            self.hint_opacity = self.hint_shown.map(HintOpacity::full);
+            self.hint_opacity = self
+                .hint_opacity
+                .filter(|o| o.to > 0.0)
+                .map(|o| HintOpacity::full(o.since));
             for l in &mut self.looks {
                 l.from = l.to;
             }
@@ -1507,8 +1487,6 @@ impl BarAnimations {
             words: Appearing::new(TIP, enabled, Highlights::same_scan),
             chips: ChipAnimations::new(enabled),
             flashed: None,
-            hint_shown: None,
-            hint_hidden: None,
             hint_opacity: None,
             looks: Vec::new(),
             looks_ordered: false,
@@ -1583,33 +1561,31 @@ impl BarAnimations {
     /// replaces a hint still shown takes its place without a new fade; one that comes back
     /// while the last fades out turns back from the opacity it had got to.
     pub fn show_hint(&mut self, now: Instant) {
-        if self.hint_shown.is_none() {
-            let left = self.hint_fade(now).unwrap_or(0.0);
-            self.hint_shown = Some(back_by(now, left));
-            self.hint_opacity = Some(if self.enabled {
-                HintOpacity {
-                    from: left,
-                    to: 1.0,
-                    since: now,
-                }
-            } else {
-                HintOpacity::full(now)
-            });
+        if self.hint_opacity.is_some_and(|o| o.to > 0.0) {
+            return;
         }
-        self.hint_hidden = None;
+        self.hint_opacity = Some(if self.enabled {
+            HintOpacity {
+                from: self.hint_opacity.map_or(0.0, |o| o.at(now)),
+                to: 1.0,
+                since: now,
+            }
+        } else {
+            HintOpacity::full(now)
+        });
     }
 
     /// The hint went at `now`: it fades out when `fade`, from the opacity it had got to,
     /// else it is gone at once.
     pub fn hide_hint(&mut self, now: Instant, fade: bool) {
-        let opacity = self.hint_fade(now).unwrap_or(1.0);
-        let shown = self.hint_shown.take().is_some();
-        self.hint_hidden = (shown && fade && self.enabled).then(|| back_by(now, 1.0 - opacity));
-        self.hint_opacity = (shown && fade && self.enabled).then_some(HintOpacity {
-            from: opacity,
-            to: 0.0,
-            since: now,
-        });
+        self.hint_opacity = self
+            .hint_opacity
+            .filter(|o| o.to > 0.0 && fade && self.enabled)
+            .map(|o| HintOpacity {
+                from: o.at(now),
+                to: 0.0,
+                since: now,
+            });
     }
 
     /// The hint's opacity curve at `now` for a DirectComposition hint layer; `None` once
@@ -1620,20 +1596,6 @@ impl BarAnimations {
             return None;
         }
         Some(o)
-    }
-
-    /// The hint's opacity at `now` while it fades in or out; `None` otherwise.
-    fn hint_fade(&self, now: Instant) -> Option<f32> {
-        if !self.enabled {
-            return None;
-        }
-        let at = |since: Instant| now.saturating_duration_since(since);
-        if let Some(hidden) = self.hint_hidden {
-            let t = progress(at(hidden), HINT_FADE, true, linear);
-            return (t < 1.0).then_some(1.0 - t);
-        }
-        let t = progress(at(self.hint_shown?), HINT_FADE, true, linear);
-        (t < 1.0).then_some(t)
     }
 
     /// Whether a flyout is open, as last told ([`BarAnimations::set_flyout`]).
@@ -1700,8 +1662,8 @@ impl BarAnimations {
     }
 
     /// The bar that went and still fades out at `now`, and how far it still is in.
-    pub fn bar_ghost(&self, now: Instant) -> Option<(Arc<Bar>, Entrance)> {
-        self.bar.ghost(now).map(|(b, a)| (b, a.into()))
+    pub fn bar_ghost(&self, now: Instant) -> Option<(Arc<Bar>, Appear)> {
+        self.bar.ghost(now)
     }
 
     /// Whether a bar shows yet ([`BarAnimations::bar_at_once`], [`BarAnimations::update`]).
@@ -1922,10 +1884,10 @@ impl BarAnimations {
             flyout_reveal: flyout.map(|a| a.opacity),
             flyout_slide: flyout.map(|a| a.slide),
             flyout_ghost: self.flyout.ghost(now),
-            toolbar_entrance: self.toolbar.live(now).map(Entrance::from),
-            toolbar_ghost: self.toolbar.ghost(now).map(|(b, a)| (b, a.into())),
-            bar_entrance: self.bar.live(now).map(Entrance::from),
-            bar_ghost: self.bar.ghost(now).map(|(b, a)| (b, a.into())),
+            toolbar_entrance: self.toolbar.live(now),
+            toolbar_ghost: self.toolbar.ghost(now),
+            bar_entrance: self.bar.live(now),
+            bar_ghost: self.bar.ghost(now),
             bar_away: self.away,
             tooltip_fade: self.tip.live(now).map(|a| a.opacity),
             tooltip_ghost: self.tip.ghost(now).map(|(t, a)| (t, a.opacity)),
@@ -1941,7 +1903,6 @@ impl BarAnimations {
                 .collect(),
             chips_ghost: self.chips.ghosts(now).collect(),
             border_flash: self.border_flash(now),
-            hint_fade: self.hint_fade(now),
             copy_fades: [&self.copies, &self.chip_copies]
                 .into_iter()
                 .flat_map(|c| c.fades(now))
@@ -1974,12 +1935,6 @@ impl BarAnimations {
     /// Whether anything still moves at `now`: keep painting until it is false. The same as
     /// [`BarAnimations::motion`] differing from [`Motion::SETTLED`], without making it.
     pub fn running(&self, now: Instant) -> bool {
-        self.hint_fade(now).is_some() || self.running_without_hint(now)
-    }
-
-    /// Like [`BarAnimations::running`], excluding the hint fade when DirectComposition
-    /// animates the hint layer's opacity without frame repaints.
-    pub fn running_without_hint(&self, now: Instant) -> bool {
         self.border_flash(now).is_some()
             || self.morph(now).is_some()
             || self.strip_morph(now).is_some()
@@ -2094,6 +2049,7 @@ mod tests {
                 ("menu", MENU),
                 ("loupe", LOUPE),
                 ("tip", TIP),
+                ("border", BORDER),
                 ("lens", LENS),
             ] {
                 let mut l = Presence::shown_at_once(c, true);
@@ -2613,9 +2569,10 @@ mod tests {
         let at = |ms: u64| a.motion(now + Duration::from_millis(ms)).bar_entrance;
         assert_eq!(
             at(0),
-            Some(Entrance {
+            Some(Appear {
                 opacity: 0.0,
-                slide: 0.0
+                slide: 0.0,
+                reveal: 1.0,
             })
         );
         assert!(at(20).is_some_and(|e| e.slide > 0.6 && e.slide < 1.0));
@@ -2701,22 +2658,14 @@ mod tests {
         let m = a.motion(now);
         assert_eq!(
             m.bar_entrance,
-            Some(Entrance {
+            Some(Appear {
                 opacity: 0.0,
-                slide: 0.0
+                slide: 0.0,
+                reveal: 1.0,
             })
         );
         let ghost = m.bar_ghost.as_ref().map(|(b, e)| (b.rect, *e));
-        assert_eq!(
-            ghost,
-            Some((
-                capture.rect,
-                Entrance {
-                    opacity: 1.0,
-                    slide: 1.0
-                }
-            ))
-        );
+        assert_eq!(ghost, Some((capture.rect, Appear::IN)));
         // It fades out evenly over 83 ms while it slides back up on the accelerate curve,
         // slow first; faded out, it is gone.
         let half = a.motion(now + MOVING_FADE / 2).bar_ghost.map(|(_, e)| e);
@@ -2734,7 +2683,7 @@ mod tests {
         assert_eq!(m.bar_entrance, half);
         assert_eq!(
             m.bar_ghost.map(|(b, e)| (b.rect, Some(e))),
-            Some((picker.rect, picker_then.or(Some(Appear::IN.into()))))
+            Some((picker.rect, picker_then.or(Some(Appear::IN))))
         );
     }
 
@@ -2744,13 +2693,7 @@ mod tests {
         let b = bar();
         let mut a = settled(&b, now);
         a.leave(now);
-        assert_eq!(
-            a.bar_ghost(now).map(|(_, e)| e),
-            Some(Entrance {
-                opacity: 1.0,
-                slide: 1.0
-            })
-        );
+        assert_eq!(a.bar_ghost(now).map(|(_, e)| e), Some(Appear::IN));
         assert!(a.running(now + MOVING_FADE - Duration::from_millis(1)));
         assert!(a.bar_ghost(now + MOVING_FADE).is_none());
         assert!(!a.running(now + MOVING_FADE));
@@ -2847,11 +2790,25 @@ mod tests {
     #[test]
     fn every_leave_fades_evenly_while_its_slide_accelerates() {
         let now = Instant::now();
+        for category in [TIP, BORDER] {
+            let mut p = Presence::new(category, true);
+            p.set(true, now);
+            let half = Duration::from_micros(83_500);
+            assert_eq!(p.opacity(now + half), 0.5);
+            let end = now + half + half;
+            assert!(!p.running(end));
+            p.set(false, end);
+            assert_eq!(p.opacity(end + half), 0.5);
+            p.set(true, end + half);
+            p.set_enabled(false);
+            assert!(p.shown() && !p.running(end + half));
+        }
         for (name, c, fade) in [
             ("menu", MENU, CLOSE),
             ("flyout", FLYOUT, MOVING_FADE),
             ("bar", BAR, MOVING_FADE),
             ("loupe", LOUPE, CLOSE),
+            ("border", BORDER, CLOSE),
             ("lens", LENS, CLOSE),
         ] {
             let mut p = Presence::shown_at_once(c, true);
@@ -3039,76 +2996,50 @@ mod tests {
     fn a_hint_fades_in_and_out_over_167_ms() {
         // Windows' TAS_FADEIN and TAS_FADEOUT, linear.
         let now = Instant::now();
-        let mut a = BarAnimations::new(true);
-        a.show_hint(now);
-        let at = |a: &BarAnimations, ms: u64| a.motion(now + Duration::from_millis(ms)).hint_fade;
-        assert_eq!(at(&a, 0), Some(0.0));
-        assert!(at(&a, 83).is_some_and(|o| (o - 83.0 / 167.0).abs() < 0.01));
-        assert_eq!(at(&a, 167), None);
-        // Another hint while it shows: no new fade.
-        a.show_hint(now + Duration::from_millis(500));
-        assert_eq!(at(&a, 500), None);
-        // It fades out from when it is told, then settles.
-        a.hide_hint(now + Duration::from_millis(1000), true);
-        assert_eq!(at(&a, 1000), Some(1.0));
-        assert!(a.running(now + Duration::from_millis(1100)));
-        assert_eq!(at(&a, 1167), None);
-        assert!(!a.running(now + Duration::from_millis(1167)));
-        // Gone at once on a key or a press; no fades with Windows' "Animation effects" off.
-        a.show_hint(now + Duration::from_millis(2000));
-        a.hide_hint(now + Duration::from_millis(2100), false);
-        assert_eq!(at(&a, 2100), None);
-        // Told to go half way in, or to come back half way out: it turns back from there.
-        let near = |o: Option<f32>, want: f32| o.is_some_and(|o| (o - want).abs() < 0.02);
-        a.show_hint(now + Duration::from_millis(3000));
-        a.hide_hint(now + Duration::from_millis(3083), true);
-        assert!(near(at(&a, 3083), 83.0 / 167.0));
-        assert!(near(at(&a, 3123), 43.0 / 167.0));
-        a.show_hint(now + Duration::from_millis(3123));
-        assert!(near(at(&a, 3123), 43.0 / 167.0));
-        assert!(near(at(&a, 3163), 83.0 / 167.0));
-        let mut off = BarAnimations::new(false);
-        off.show_hint(now);
-        assert_eq!(off.motion(now).hint_fade, None);
-        off.hide_hint(now, true);
-        assert!(!off.running(now));
-    }
-
-    #[test]
-    fn hint_opacity_curve_matches_hint_fade_through_fade_in_out_and_reversal() {
-        let now = Instant::now();
         let ms = |n: u64| now + Duration::from_millis(n);
         let mut a = BarAnimations::new(true);
         a.show_hint(now);
-        assert!(a.running(ms(40)));
-        assert!(!a.running_without_hint(ms(40)));
-        let o = a.hint_opacity(ms(0)).unwrap();
+        let o = a.hint_opacity(now).unwrap();
         assert_eq!((o.from, o.to), (0.0, 1.0));
         assert!((o.at(ms(83)) - 83.0 / 167.0).abs() < 1e-4);
-        assert!((o.at(ms(167)) - 1.0).abs() < 1e-4);
-
-        // Replacing while shown preserves the same curve without restarting.
+        assert!(o.done(ms(167)));
+        assert_eq!(o.at(ms(167)), 1.0);
+        assert!(!a.running(ms(40)));
+        a.show_hint(ms(40));
+        assert_eq!(a.hint_opacity(ms(40)), Some(o));
         a.show_hint(ms(500));
         assert_eq!(a.hint_opacity(ms(500)), Some(o));
 
-        // Mid-fade reversal out then back in matches `hint_fade` at every timestamp.
         a.hide_hint(ms(1000), true);
         let out = a.hint_opacity(ms(1000)).unwrap();
         assert_eq!((out.from, out.to), (1.0, 0.0));
-        assert!((out.at(ms(1083)) - a.hint_fade(ms(1083)).unwrap()).abs() < 1e-4);
+        assert!((out.at(ms(1083)) - 84.0 / 167.0).abs() < 1e-4);
+        assert!(!a.running(ms(1100)));
         assert_eq!(a.hint_opacity(ms(1167)), None);
 
         a.show_hint(ms(2000));
         a.hide_hint(ms(2083), true);
         let mid_out = a.hint_opacity(ms(2123)).unwrap();
-        assert!((mid_out.at(ms(2123)) - a.hint_fade(ms(2123)).unwrap()).abs() < 1e-4);
+        assert!((mid_out.from - 83.0 / 167.0).abs() < 1e-4);
+        assert!((mid_out.at(ms(2123)) - 43.0 / 167.0).abs() < 1e-4);
         a.show_hint(ms(2123));
         let rev_in = a.hint_opacity(ms(2123)).unwrap();
-        assert!((rev_in.at(ms(2163)) - a.hint_fade(ms(2163)).unwrap()).abs() < 1e-4);
-
-        // Immediate hide clears opacity right away.
+        assert_eq!(rev_in.from, mid_out.at(ms(2123)));
+        assert!((rev_in.at(ms(2163)) - 83.0 / 167.0).abs() < 1e-4);
         a.hide_hint(ms(2170), false);
         assert_eq!(a.hint_opacity(ms(2170)), None);
+
+        a.show_hint(ms(3000));
+        a.set_enabled(false);
+        assert_eq!(a.hint_opacity(ms(3040)), Some(HintOpacity::full(ms(3040))));
+        a.hide_hint(ms(3050), true);
+        assert_eq!(a.hint_opacity(ms(3050)), None);
+        a.show_hint(ms(3060));
+        assert_eq!(a.hint_opacity(ms(3060)), Some(HintOpacity::full(ms(3060))));
+        a.set_enabled(true);
+        a.hide_hint(ms(3070), true);
+        a.set_enabled(false);
+        assert_eq!(a.hint_opacity(ms(3080)), None);
     }
 
     #[test]

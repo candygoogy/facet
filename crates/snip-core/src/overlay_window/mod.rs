@@ -51,9 +51,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetQueueStatus, GetWindowLongPtrW, HCURSOR, HTCLIENT, HWND_TOPMOST,
     IDC_ARROW, IDC_CROSS, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
     IDC_SIZEWE, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE,
-    PostMessageW, QS_INPUT, RegisterClassExW, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE,
+    PostMessageW, QS_INPUT, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE,
     WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_GETOBJECT, WM_INPUT, WM_KEYDOWN, WM_KEYUP,
     WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL,
@@ -126,7 +126,6 @@ use logging::log_drag;
 use misclick::{
     bar_away, has_work, holds_back, locks_move, over_capture_bar, press_starts_selection,
 };
-pub(crate) use scan::centre_of_rect;
 use scan::{chip_at, chip_look, shown_chips};
 
 use extractor::Extraction;
@@ -1586,7 +1585,7 @@ fn invalidate_analysis(
         || !scan
             .region
             .as_ref()
-            .is_some_and(|r| region_bounds(r).intersect(&bounds).is_some())
+            .is_some_and(|r| r.bounds().intersect(&bounds).is_some())
     {
         return false;
     }
@@ -2128,7 +2127,7 @@ struct Session {
     label_shown: Presence,
     /// "Right-click to start over" beside the pointer, until it goes.
     hint: Option<(Tooltip, Instant)>,
-    /// A hint whose time is up, while it fades out ([`Motion::hint_fade`]).
+    /// A hint whose time is up, while it fades out ([`BarAnimations::hint_opacity`]).
     hint_leaving: Option<Tooltip>,
     /// The zones breadcrumb's glide with the zone line's flight ([`hint::CrumbGlide`]).
     crumb_glide: Option<hint::CrumbGlide>,
@@ -2597,7 +2596,7 @@ impl DragRead {
         region: &Region,
         prepared: &mut Option<Self>,
     ) -> Option<Result<Readback, snip_capture::CaptureError>> {
-        if frozen.clean_pending_in(region_bounds(region)) {
+        if frozen.clean_pending_in(region.bounds()) {
             return None;
         }
         Some(
@@ -4404,7 +4403,7 @@ impl Overlay {
             waits.push(timer.handle());
         }
         if need_clock
-            && let Some(&h) = snip_render::window::transient::request_frame().first()
+            && let Some(h) = snip_render::window::transient::request_frame()
             && !waits.contains(&h)
         {
             waits.push(h);
@@ -4517,26 +4516,15 @@ impl Drop for Overlay {
 const OVERLAY_STYLE: WINDOW_STYLE = snip_win::COVER_STYLE;
 
 fn register_class() {
-    // SAFETY: plain calls; the class's window procedure is a valid `extern "system"` function
-    // and the strings are static. A second registration fails harmlessly.
-    unsafe {
-        let Ok(instance) = GetModuleHandleW(None) else {
-            return;
-        };
-        // The arrow, as Snipping Tool's overlay shows. Without a class cursor, every
-        // WM_SETCURSOR left to DefWindowProc (no session, or the state busy) kept the previous
-        // program's shape, which may be none at all.
-        let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
-        let class = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(window_proc),
-            hInstance: instance.into(),
-            hCursor: cursor,
-            lpszClassName: CLASS,
-            ..Default::default()
-        };
-        RegisterClassExW(&class);
-    }
+    // Without a class cursor, WM_SETCURSOR left to DefWindowProc (no session, or the state
+    // busy) keeps the previous program's shape, which may be none at all.
+    let class = WNDCLASSEXW {
+        lpfnWndProc: Some(window_proc),
+        lpszClassName: CLASS,
+        ..Default::default()
+    };
+    // SAFETY: The class name and procedure live for the program.
+    let _ = unsafe { snip_win::register_class(class, false, "GetModuleHandleW", None) };
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -4696,13 +4684,6 @@ fn place_window(hwnd: HWND, at: Rect, flags: SET_WINDOW_POS_FLAGS) -> bool {
 fn window_shown(hwnd: HWND) -> bool {
     // SAFETY: a plain query on our own window.
     unsafe { IsWindowVisible(hwnd) }.as_bool()
-}
-
-pub(crate) fn region_bounds(region: &Region) -> Rect {
-    match region {
-        Region::Rect(r) => *r,
-        Region::Path(path) => path.bounds(),
-    }
 }
 
 impl State {
@@ -5271,14 +5252,7 @@ impl State {
             },
             animations: animating,
             motion: BarAnimations::new(animating),
-            marks_motion: {
-                let mut m = SelectionAnimations::new(animating);
-                // The light fades with the line.
-                m.set_light_fade(true);
-                // With warm snap: a highlight back while the last still fades flies on.
-                m.set_fly_on(true);
-                m
-            },
+            marks_motion: SelectionAnimations::new(animating),
             marks_lead,
             frame_period,
             #[cfg(test)]
@@ -5329,7 +5303,6 @@ impl State {
         let base_dim = dim_for_theme(dark);
         for w in &mut self.windows {
             w.stack.set_dim_theme(dark)?;
-            w.stack.set_dim_size(w.monitor.bounds.size())?;
             w.backdrop.set_dim(base_dim);
             w.stack.set_dim(if animating || defer_entrance || picker {
                 0.0
@@ -6004,7 +5977,7 @@ impl State {
             let needed = if let MagneticPixels::Waiting(bounds) = s.magnetic.pixels {
                 Some(bounds)
             } else if matches!(s.scan.reading, Some(scan::ScanRead::Pending(_))) {
-                s.scan.region.as_ref().map(region_bounds)
+                s.scan.region.as_ref().map(Region::bounds)
             } else {
                 None
             };
@@ -9017,7 +8990,7 @@ impl State {
                 && !s.is_picker()
                 && s.highlight_shown == Some(s.selection.hover_rect())
                 && target_may_change(s.selection.hover_rect(), watch)
-                && !s.motion.running_without_hint(Instant::now())
+                && !s.motion.running(Instant::now())
         })
     }
 
@@ -9599,7 +9572,7 @@ impl State {
         }
         s.selection
             .region()
-            .map(region_bounds)?
+            .map(Region::bounds)?
             .contains(p)
             .then_some(PointF {
                 x: p.x as f32,
@@ -10233,11 +10206,7 @@ impl State {
             self.held_back(p, what);
             return;
         }
-        if !mods.shift
-            && s.selection
-                .region()
-                .is_some_and(|r| region_bounds(r).contains(p))
-        {
+        if !mods.shift && s.selection.region().is_some_and(|r| r.bounds().contains(p)) {
             s.markup
                 .check_text_click(p, crate::markup::centre(p), &self.layout);
         }
@@ -11011,7 +10980,7 @@ impl State {
             && let Some(effect) = s.markup.caption_context(
                 p,
                 crate::markup::centre(p),
-                region_bounds(region),
+                region.bounds(),
                 &self.layout,
                 Some(s.bar.rect),
             )
@@ -12054,7 +12023,7 @@ impl State {
                     s.markup.close_flyout();
                 }
                 // A move or resize of the selection: the toolbar follows it.
-                let bounds = s.selection.region().map(region_bounds);
+                let bounds = s.selection.region().map(Region::bounds);
                 let dragging = s.press == Some(Press::Selection);
                 let step = s
                     .markup
@@ -12101,7 +12070,7 @@ impl State {
                 } => {
                     s.markup
                         .set_picked_window(s.selection.picked_window().map(|w| w.bounds));
-                    s.markup.place_toolbar(&self.layout, region_bounds(&region));
+                    s.markup.place_toolbar(&self.layout, region.bounds());
                     self.redraw();
                 }
                 SessionMode::Picker { .. } => {}
@@ -12123,7 +12092,7 @@ impl State {
                         s.mode
                             .record_action(self.video_available, s.selection.mode()),
                     );
-                    let bounds = region_bounds(&region);
+                    let bounds = region.bounds();
                     s.markup
                         .set_picked_window(s.selection.picked_window().map(|w| w.bounds));
                     s.markup.place_toolbar(&self.layout, bounds);

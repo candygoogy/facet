@@ -189,12 +189,7 @@ impl Markup {
                 forward,
                 backward,
             },
-            Rect {
-                left: p.x,
-                top: p.y,
-                right: p.x + 1,
-                bottom: p.y + 1,
-            },
+            Rect::pixel(p),
             layout,
         );
         if let (Some(strip), Some(row)) = (self.pinned_format.as_deref(), self.shown_toolbar()) {

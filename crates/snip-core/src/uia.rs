@@ -30,7 +30,6 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crate::overlay_window::centre_of_rect as centre;
 use snip_geometry::{Point, Rect, WindowInfo};
 use snip_render::{Bar, Control, ControlId, ControlState, access_keys};
 use tracing::debug;
@@ -306,7 +305,7 @@ impl Tree {
         self.elements
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.parent == of && (of.is_some() || bounds.contains(centre(e.rect))))
+            .filter(|(_, e)| e.parent == of && (of.is_some() || bounds.contains(e.rect.centre())))
             .map(|(i, _)| i)
             .collect()
     }
@@ -330,7 +329,7 @@ impl Tree {
         while let Some(p) = self.elements.get(top).and_then(|e| e.parent) {
             top = p;
         }
-        let c = centre(self.elements.get(top)?.rect);
+        let c = self.elements.get(top)?.rect.centre();
         windows.iter().find(|(_, b)| b.contains(c)).map(|(h, _)| *h)
     }
 }
@@ -1873,7 +1872,7 @@ mod tests {
         assert_eq!(t.children(None, left), [0]);
         assert!(t.children(None, right).is_empty());
         let close = t.find(Key::Control(Group::Bar, ControlId::Close)).unwrap();
-        let at = centre(t.elements[close].rect);
+        let at = t.elements[close].rect.centre();
         assert_eq!(t.hit(at, left), Some(close));
         assert_eq!(t.hit(at, right), None);
         let windows = [(1, left), (2, right)];

@@ -169,7 +169,7 @@ fn the_picker_s_bar_is_the_shared_one() {
     let overlay = overlay_with_the_picker(false);
     let state = overlay.state.borrow();
     let bar = &state.session.as_ref().unwrap().bar;
-    let monitor = state.layout.nearest(centre_of_rect(bar.rect)).clone();
+    let monitor = state.layout.nearest(bar.rect.centre()).clone();
     let shared = snip_render::color_picker_bar(&monitor, [0; 4], ColorFormat::Hex, false);
     assert_eq!(*bar, shared.with_states_of(bar));
 }
@@ -399,7 +399,7 @@ fn a_picker_copy_shows_the_check_for_1_5_s_and_a_new_copy_starts_it_again() {
     {
         let state = overlay.state.borrow();
         let s = state.session.as_ref().unwrap();
-        let bounds = state.layout.nearest(centre_of_rect(s.bar.rect)).bounds;
+        let bounds = state.layout.nearest(s.bar.rect.centre()).bounds;
         let tip = tooltip_for(&s.bar, ControlId::HexValue, bounds).unwrap();
         assert_eq!(tip.text, snip_render::COPIED_TIP);
     }
@@ -716,10 +716,7 @@ fn with_the_format_menu_open_a_click_on_the_screen_only_closes_it() {
 
 /// The middle cell of the picker's magnifier.
 fn centre_cell(view: &snip_render::MagnifierView<'_>) -> Option<[u8; 4]> {
-    match view.cells {
-        snip_render::Cells::Pixels(b) => b.pixel(5, 5),
-        snip_render::Cells::Picture(_) => None,
-    }
+    view.cells.pixel(5, 5)
 }
 
 #[test]

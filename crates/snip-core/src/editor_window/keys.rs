@@ -16,7 +16,6 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use super::State;
 use crate::editor::{ArrowMods, crop_key, drag_crop, shape_key};
 
-use crate::overlay_window::centre_of_rect as centre;
 use crate::win_input::{enabled, flyout_step, is_arrow, keep_or_first};
 
 impl State {
@@ -155,7 +154,7 @@ impl State {
             return false;
         };
         let before = Some(discriminant(&f.kind));
-        self.click_flyout(id, centre(r));
+        self.click_flyout(id, r.centre());
         self.markup.refresh_toolbar();
         self.focus_flyout(before);
         true

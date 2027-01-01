@@ -216,7 +216,7 @@ impl State {
     pub(super) fn picker_bar(&mut self) {
         let Some(s) = &mut self.session else { return };
         let Some(p) = s.picker() else { return };
-        let centre = super::scan::centre_of_rect(p.capture_bar.rect);
+        let centre = p.capture_bar.rect.centre();
         let monitor = self.layout.nearest(centre).clone();
         let on = self.picker_copy_on_click;
         let (color, format, can_return) = (p.color, p.format, p.can_return);
@@ -284,12 +284,7 @@ impl State {
                 color: colour,
                 format,
             };
-            let at = Rect {
-                left: p.x,
-                top: p.y,
-                right: p.x + 1,
-                bottom: p.y + 1,
-            };
+            let at = Rect::pixel(p);
             if let Some(token) = self.guard_commit_result() {
                 self.finish_result(OverlayResult::ColorCopied { colour, at }, token);
             }

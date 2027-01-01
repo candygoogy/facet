@@ -46,23 +46,21 @@ use std::time::{Duration, Instant};
 
 use snip_geometry::design::motion::LAND_DIP;
 use snip_geometry::{Point, Rect, Size, dip_to_px};
-use snip_win::{WinError, on_top};
+use snip_win::{WinError, on_top, set_dwm_attribute};
 use tracing::warn;
 use windows::Win32::Foundation::{
-    COLORREF, E_FAIL, ERROR_CLASS_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT,
-    RECT, WAIT_OBJECT_0, WPARAM,
+    COLORREF, E_FAIL, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::DirectComposition::DCompositionWaitForCompositorClock;
 use windows::Win32::Graphics::Dwm::{
     DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TRANSITIONS_FORCEDISABLED,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+    DwmExtendFrameIntoClientArea,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
     MonitorFromPoint, MonitorFromRect,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentThread, INFINITE, SetEvent, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
     WaitForSingleObject,
@@ -71,16 +69,16 @@ use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GWLP_HWNDPARENT,
-    GetWindowLongPtrW, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IsWindowVisible, LWA_ALPHA, LoadCursorW,
-    MA_NOACTIVATE, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOREDRAW, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SendMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, WM_MOUSEACTIVATE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST,
+    GetWindowLongPtrW, HTCLIENT, HWND_TOPMOST, IsWindowVisible, LWA_ALPHA, MA_NOACTIVATE, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOREDRAW, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_MOUSEACTIVATE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST,
     WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use windows::core::{BOOL, Interface, PCWSTR};
+use windows::core::{Interface, PCWSTR};
 
 use crate::easing::{accelerate, decelerate};
 use crate::renderer::{Renderer, Target};
@@ -93,8 +91,10 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Motion {
     /// Where it enters from; it moves to its place on [`decelerate`] over `enter_move`,
-    /// aimed [`LAND_DIP`] past it and stopping there.
+    /// aimed `land` DIPs past it and stopping there.
     pub enter_offset: f32,
+    /// How far past its resting place to aim before stopping there.
+    pub land: f32,
     /// How long the entrance's move takes.
     pub enter_move: Duration,
     /// It fades in linearly over this.
@@ -113,6 +113,7 @@ pub struct Motion {
 /// as it leaves, so it fades out over [`MOVING_FADE`] too.
 pub const CARD_MOTION: Motion = Motion {
     enter_offset: TOAST_ENTER_DIP,
+    land: LAND_DIP,
     enter_move: TOAST_ENTER_MOVE,
     enter_fade: TOAST_ENTER_FADE,
     leave_offset: 8.0,
@@ -125,6 +126,7 @@ pub const CARD_MOTION: Motion = Motion {
 /// a bar too ([`crate::toast_motion`]).
 pub const TOAST_MOTION: Motion = Motion {
     enter_offset: -TOAST_ENTER_DIP,
+    land: LAND_DIP,
     enter_move: TOAST_ENTER_MOVE,
     enter_fade: TOAST_ENTER_FADE,
     leave_offset: 0.0,
@@ -219,10 +221,10 @@ pub fn frame(motion: &Motion, phase: Phase, now: Instant, animate: bool) -> Fram
         } => {
             let fade = progress(start, now, motion.enter_fade);
             let travel = progress(start, now, motion.enter_move);
-            // Aimed [`LAND_DIP`] past its place, it stops there: in place sooner, on steps
+            // Aimed `land` DIPs past its place, it stops there: in place sooner, on steps
             // no further apart than the ones before (as the bars land).
             let way = from_offset.abs();
-            let left = ((way + LAND_DIP) * (1.0 - decelerate(travel)) - LAND_DIP).max(0.0);
+            let left = ((way + motion.land) * (1.0 - decelerate(travel)) - motion.land).max(0.0);
             Frame {
                 opacity: from_opacity + (1.0 - from_opacity) * fade,
                 offset: left.copysign(from_offset),
@@ -372,49 +374,14 @@ fn clock_thread(request: isize, tick: isize) {
     }
 }
 
-/// Zero or one waitable handle returned by [`request_frame`] without heap allocation.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct FrameWaits(Option<HANDLE>);
-
-impl FrameWaits {
-    /// The handle slice (`0` or `1` element), for `MsgWaitForMultipleObjectsEx`.
-    pub fn as_slice(&self) -> &[HANDLE] {
-        self.0.as_slice()
-    }
-
-    /// Number of handles (`0` or `1`).
-    pub fn len(&self) -> usize {
-        usize::from(self.0.is_some())
-    }
-
-    /// True when no frame clock handle is available.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_none()
-    }
-
-    /// The frame clock handle, if available.
-    pub fn first(&self) -> Option<&HANDLE> {
-        self.0.as_ref()
-    }
-}
-
-impl IntoIterator for FrameWaits {
-    type Item = HANDLE;
-    type IntoIter = std::option::IntoIter<HANDLE>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter()
-    }
-}
-
 /// The handle a transient window that needs a frame gives the loop to wait on: the frame
 /// clock's, after asking it for the next tick; empty without a clock (the loop then wakes
 /// at its time limit).
-pub fn request_frame() -> FrameWaits {
-    FrameWaits(FrameClock::get().map(|c| {
+pub fn request_frame() -> Option<HANDLE> {
+    FrameClock::get().map(|c| {
         c.request();
         c.handle()
-    }))
+    })
 }
 
 /// Whether a turn woken by `signalled` is a frame for the transient windows: the frame
@@ -481,28 +448,23 @@ pub fn create_window(
     name: PCWSTR,
     wndproc: WNDPROC,
     rect: Rect,
+    style: WINDOW_STYLE,
+    extra: WINDOW_EX_STYLE,
 ) -> Result<HWND, WinError> {
-    // SAFETY: no module name: the handle of this program, which is never freed.
-    let module = unsafe { GetModuleHandleW(None) }
-        .map_err(|e| WinError::new("transient: GetModuleHandleW", e.code().0))?;
-    let instance = HINSTANCE::from(module);
-    // SAFETY: a system cursor; no module.
-    let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
     let wc = WNDCLASSEXW {
-        cbSize: size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: wndproc,
-        hInstance: instance,
-        hCursor: cursor,
         lpszClassName: class,
         ..Default::default()
     };
-    // SAFETY: `wc` is complete and its strings are static.
-    if unsafe { RegisterClassExW(&wc) } == 0 {
-        let e = windows::core::Error::from_thread();
-        if e.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
-            return Err(WinError::new("transient: RegisterClassExW", e.code().0));
-        }
-    }
+    // SAFETY: The class name and procedure live for the program.
+    let instance = unsafe {
+        snip_win::register_class(
+            wc,
+            false,
+            "transient: GetModuleHandleW",
+            Some("transient: RegisterClassExW"),
+        )
+    }?;
     // SAFETY: the class is registered; the class name is static and the window name lives
     // through the call, which copies it. No create parameter: the caller attaches its
     // state after creation.
@@ -512,10 +474,11 @@ pub fn create_window(
                 | WS_EX_TOPMOST
                 | WS_EX_NOACTIVATE
                 | WS_EX_NOREDIRECTIONBITMAP
-                | WS_EX_LAYERED,
+                | WS_EX_LAYERED
+                | extra,
             class,
             name,
-            WS_POPUP | WS_CAPTION,
+            style,
             rect.left,
             rect.top,
             rect.right - rect.left,
@@ -529,7 +492,7 @@ pub fn create_window(
     .map_err(|e| WinError::new("transient: CreateWindowExW", e.code().0))?;
     // A layered window shows nothing until its opacity is set.
     set_opacity(hwnd, 0.0);
-    // Our own card or toast must not end up in the next capture while still on screen
+    // Our own windows must not end up in the next capture while still on screen
     // (unless the demo switch keeps it capturable, `snip_win::demo_show_chrome`).
     // If the call fails, the window stays capturable.
     let _ = snip_win::leave_out_of_captures(hwnd);
@@ -599,7 +562,14 @@ impl Host {
         rect: Rect,
         click_through: bool,
     ) -> Result<Host, WinError> {
-        let hwnd = create_window(class, name, wndproc, rect)?;
+        let hwnd = create_window(
+            class,
+            name,
+            wndproc,
+            rect,
+            WS_POPUP | WS_CAPTION,
+            WINDOW_EX_STYLE::default(),
+        )?;
         if click_through {
             set_click_through(hwnd, true);
         }
@@ -812,29 +782,11 @@ pub fn set_click_through(hwnd: HWND, on: bool) {
 /// theme `dark`, with rounded corners and no DWM transitions. Returns whether the
 /// backdrop is on. Otherwise the content must paint its own surface.
 pub fn apply_material(hwnd: HWND, dark: bool) -> bool {
-    /// Sets one DWM attribute of `hwnd` to `value`.
-    fn set<T>(
-        hwnd: HWND,
-        attribute: windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE,
-        value: T,
-    ) -> bool {
-        // SAFETY: `value` is a live local of the size passed, as each attribute expects
-        // (BOOL, DWM_WINDOW_CORNER_PREFERENCE or DWM_SYSTEMBACKDROP_TYPE, all 4 bytes).
-        unsafe {
-            DwmSetWindowAttribute(
-                hwnd,
-                attribute,
-                (&raw const value).cast(),
-                size_of::<T>() as u32,
-            )
-        }
-        .is_ok()
-    }
     // The material, border and shadow follow the theme; DWM's own animations would fight
     // ours. Neither matters enough to give up the window when refused.
-    set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, BOOL::from(dark));
-    set(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, BOOL::from(true));
-    set(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
+    let _ = set_dwm_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(dark));
+    let _ = set_dwm_attribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, 1);
+    let _ = set_dwm_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0);
     let margins = MARGINS {
         cxLeftWidth: -1,
         cxRightWidth: -1,
@@ -844,7 +796,8 @@ pub fn apply_material(hwnd: HWND, dark: bool) -> bool {
     // SAFETY: our window; `margins` is a live local.
     let extended = unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) }.is_ok();
     // The backdrop request can fail even when the frame was extended.
-    let backdrop = extended && set(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW);
+    let backdrop = extended
+        && set_dwm_attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW.0).is_ok();
     // SAFETY: our window; only the frame is recalculated, so the attributes take effect.
     let _ = unsafe {
         SetWindowPos(

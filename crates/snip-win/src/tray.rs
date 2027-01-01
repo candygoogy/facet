@@ -156,7 +156,8 @@ impl Tray {
         let icons = Icons::load()?;
         let class = wide(CLASS);
         // A hidden top-level window: message-only ones get no `TaskbarCreated` broadcast.
-        let hwnd = create_window(&class, Some(tray_proc), false)?;
+        // SAFETY: The tray class always uses this static procedure, which accepts unset window data.
+        let hwnd = unsafe { create_window(&class, Some(tray_proc), false) }?;
         // SAFETY: plain registration of a message name; the string is a literal.
         let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
         let shared = Rc::new(Shared {

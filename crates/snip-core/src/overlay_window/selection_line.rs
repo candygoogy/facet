@@ -138,12 +138,7 @@ impl Window {
                 return false;
             }
             let out = selection_base_template(look.scale, v.thin).out;
-            let reach = Rect {
-                left: v.rect.left - out,
-                top: v.rect.top - out,
-                right: v.rect.right + out,
-                bottom: v.rect.bottom + out,
-            };
+            let reach = v.rect.grow(out);
             reach.intersect(&origin).is_some()
         });
         let want_look = want.map(|_| (look.scale, look.dim.to_bits(), look.dark));

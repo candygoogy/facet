@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use snip_geometry::{Bitmap, Rect, RectF, Size};
 use snip_win::{CopyJob, Taken, Wake, WinError, copy_off_thread};
 use windows::Win32::Foundation::{
-    CloseHandle, D2DERR_RECREATE_TARGET, HANDLE, HMODULE, HWND, POINT, RECT, WAIT_OBJECT_0,
+    CloseHandle, D2DERR_RECREATE_TARGET, HANDLE, HWND, POINT, RECT, WAIT_OBJECT_0,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED,
@@ -28,14 +28,12 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP,
-    D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Query,
-    ID3D11Texture2D,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Query, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
@@ -270,40 +268,11 @@ fn create_d3d_with(
     kind: D3D_DRIVER_TYPE,
     flags: D3D11_CREATE_DEVICE_FLAG,
 ) -> Result<ID3D11Device, WinError> {
-    let levels = [
-        D3D_FEATURE_LEVEL_11_1,
-        D3D_FEATURE_LEVEL_11_0,
-        D3D_FEATURE_LEVEL_10_1,
-        D3D_FEATURE_LEVEL_10_0,
-    ];
-    let mut device = None;
-    // SAFETY: every pointer refers to a live local; `adapter` is a live adapter or none.
-    unsafe {
-        D3D11CreateDevice(
-            adapter,
-            kind,
-            HMODULE::default(),
-            flags,
-            Some(&levels),
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            None,
-        )
-    }
-    .map_err(win("render: D3D11CreateDevice"))?;
-    let device: ID3D11Device = device.ok_or(WinError::new("render: D3D11CreateDevice", 0))?;
-    protect(&device);
+    let device = snip_win::create_d3d_with(adapter, kind, flags)
+        .map_err(win("render: D3D11CreateDevice"))?
+        .ok_or(WinError::new("render: D3D11CreateDevice", 0))?;
+    snip_win::protect_d3d(&device);
     Ok(device)
-}
-
-/// Protects `device`'s immediate context for use from more than one thread: capture
-/// (snip-capture) uses the same device, possibly from its worker thread.
-fn protect(device: &ID3D11Device) {
-    if let Ok(mt) = device.cast::<ID3D11Multithread>() {
-        // SAFETY: a flag on a live device; the old value it returns is not needed.
-        let _ = unsafe { mt.SetMultithreadProtected(true) };
-    }
 }
 
 /// The Direct2D and DirectWrite factories, and the fixed text settings.
@@ -440,7 +409,7 @@ impl Renderer {
     pub fn with_device(device: &ID3D11Device) -> Result<Renderer, WinError> {
         let (factory, dwrite, text_params) = factories()?;
         let (round, flat) = stroke_styles(&factory)?;
-        protect(device);
+        snip_win::protect_d3d(device);
         let dev = DeviceState::on(&factory, device.clone())?;
         Ok(Renderer {
             requested: Backend::Hardware,
@@ -987,7 +956,6 @@ impl Renderer {
                 cover_effect,
                 cover_animation,
                 cover_shown: Cell::new(None),
-                monitor_size: Cell::new(size),
                 dark: Cell::new(true),
                 marks_set: Cell::new(MarksSet::Held(1.0)),
                 marks,
@@ -1030,7 +998,6 @@ impl Renderer {
             size,
             SurfaceLayer {
                 device: layers.device.clone(),
-                visual: layers._root.clone(),
                 surface,
                 opaque: true,
                 drawing: None,
@@ -1271,7 +1238,6 @@ impl Renderer {
             size,
             SurfaceLayer {
                 device: layers.device.clone(),
-                visual: visuals[0].clone(),
                 surface: surface.clone(),
                 opaque: false,
                 drawing: None,
@@ -1440,6 +1406,7 @@ fn filled_surface(
     draw_surface(ctx, device, size, colour, opaque, what, |_| Ok(|| {}))
         .map_err(|(context, e)| win(context)(e))
 }
+
 /// A DirectComposition surface of `src.size` (premultiplied BGRA) made on `device`,
 /// uploaded 1:1 from the CPU bitmap `src` using `ctx`. `what` names a failure.
 fn bitmap_surface(
@@ -1552,8 +1519,6 @@ impl Targets {
 pub(crate) struct SurfaceLayer {
     /// The window's layers' device, whose commit shows the surface.
     pub(crate) device: IDCompositionDevice,
-    /// The visual whose content the surface is.
-    pub(crate) visual: IDCompositionVisual,
     pub(crate) surface: IDCompositionSurface,
     /// True for an opaque surface (`DXGI_ALPHA_MODE_IGNORE`), false for premultiplied alpha.
     pub(crate) opaque: bool,
@@ -1800,8 +1765,6 @@ pub struct Layers {
     cover_animation: IDCompositionAnimation,
     /// Where the cover lies now (window pixels) and when its fade began; `None`: hidden.
     cover_shown: Cell<Option<(Rect, Instant)>>,
-    /// Client size used to scale the vignette surface across the window.
-    monitor_size: Cell<Size>,
     /// Whether the dark (`true`) or light (`false`) vignette surface is active.
     dark: Cell<bool>,
     marks: IDCompositionVisual,
@@ -1965,7 +1928,7 @@ impl Layers {
     pub fn set_bands(&self, bands: Option<&[Rect; 4]>) -> Result<(), WinError> {
         let mut shown = self.shown.get();
         let surface = self.active_surface();
-        let monitor = self.monitor_size.get();
+        let monitor = self.window_size;
         for (i, (clip_visual, band)) in self.band_clips.iter().zip(&self.bands).enumerate() {
             let want = bands.map(|b| b[i]).filter(|r| !r.is_empty());
             if shown[i] == want {
@@ -2023,28 +1986,6 @@ impl Layers {
         }
         self.dark.set(dark);
         Ok(true)
-    }
-
-    /// Updates the monitor size used to scale the vignette across the window and refreshes
-    /// transforms of any currently shown bands. Takes effect at the next [`Layers::commit`].
-    pub fn set_dim_size(&self, size: Size) -> Result<(), WinError> {
-        let size = at_least_one(size);
-        if self.monitor_size.get() == size {
-            return Ok(());
-        }
-        let shown = self.shown.get();
-        let bands = self.bands.iter().enumerate();
-        for band in bands
-            .filter(|(i, _)| shown[*i].is_some())
-            .map(|(_, b)| b)
-            .chain([&self.cover])
-        {
-            // SAFETY: plain call on a live visual of one device.
-            unsafe { set_vignette_transform(band, size) }
-                .map_err(win("render: Layers::set_dim_size"))?;
-        }
-        self.monitor_size.set(size);
-        Ok(())
     }
 
     /// What the bands show now (window pixels; `None` for a band that shows nothing), as
@@ -2209,7 +2150,7 @@ impl Layers {
             return Ok(false);
         };
         let surface = self.active_surface();
-        let monitor = self.monitor_size.get();
+        let monitor = self.window_size;
         let shown = self.shown.get();
         let dim_set = self.dim_set();
         let mirror = || -> windows::core::Result<()> {
@@ -2406,6 +2347,7 @@ impl Layers {
         }
         Ok(MarksSet::of(curve))
     }
+
     /// The highlight's opacity follows `curve`, begun `elapsed` before the compositor's
     /// current time, which runs it by itself; it holds at the curve's end.
     pub fn fade_highlight(&self, curve: &CubicCurve, elapsed: Duration) -> Result<(), WinError> {
@@ -3683,42 +3625,21 @@ impl Target {
         }
     }
 
-    /// Changes the size (at least 1×1). The content is undefined until painted again.
+    /// Changes the size (at least 1×1) unless this is a fixed-size composition surface.
+    /// After a resize the content is undefined until painted again.
     pub fn resize(&mut self, size: Size) -> Result<(), WinError> {
         self.dev.check()?;
         let size = at_least_one(size);
         if size == self.size {
             return Ok(());
         }
-        let ctx = &self.res.ctx;
-        if let Some(s) = &mut self.surface {
-            if s.drawing.is_some() {
-                return Err(WinError::new(
-                    "render: a surface resized while painted",
-                    E_INVALIDARG,
-                ));
-            }
-            // A surface keeps its size: a new one, transparent until painted, takes its
-            // place from the next commit.
-            let clear = if s.opaque {
-                D2D1_COLOR_F {
-                    r: 0.0,
-                    g: 0.0,
-                    b: 0.0,
-                    a: 1.0,
-                }
-            } else {
-                D2D1_COLOR_F::default()
-            };
-            let what = "render: the picture's surface";
-            let surface = filled_surface(ctx, &s.device, size, clear, s.opaque, what)?;
-            // SAFETY: a plain call on live objects of one device.
-            unsafe { s.visual.SetContent(&surface) }
-                .map_err(win("render: IDCompositionVisual::SetContent"))?;
-            s.surface = surface;
-            self.size = size;
-            return Ok(());
+        if self.surface.is_some() {
+            return Err(WinError::new(
+                "render: a surface has a fixed size",
+                E_INVALIDARG,
+            ));
         }
+        let ctx = &self.res.ctx;
         match &self.window {
             None => {
                 let bitmap = new_bitmap(
@@ -3858,18 +3779,11 @@ impl ReadBack {
 
     /// [`ReadBack::wait`] or [`ReadBack::poll`], as requested by the flattening.
     pub(crate) fn take(&mut self, wait: bool) -> Result<Option<Bitmap>, WinError> {
-        if let Some(mut copy) = self.copy.take() {
-            let got = if wait {
-                copy.wait().flatten()
-            } else {
-                match copy.try_take() {
-                    Taken::Running => {
-                        self.copy = Some(copy);
-                        return Ok(None);
-                    }
-                    Taken::Done(bgra) => bgra,
-                    Taken::Lost => None,
-                }
+        if let Some(result) = CopyJob::take_from(&mut self.copy, wait) {
+            let got = match result {
+                Taken::Running => return Ok(None),
+                Taken::Done(bgra) => bgra,
+                Taken::Lost => None,
             };
             // The copy thread is done with the mapped pixels.
             self.unmap();
@@ -4108,18 +4022,12 @@ pub(crate) unsafe fn copy_rows_into(
         }
     };
     let stopped = AtomicBool::new(false);
-    let chunks: Vec<std::sync::Mutex<&mut [u8]>> = dst
-        .chunks_mut(BAND * pitch)
-        .map(std::sync::Mutex::new)
-        .collect();
-    let whole = snip_win::split(chunks.len(), &|i| {
+    let whole = snip_win::split_bands(dst, pitch, BAND, |chunk, first| {
         if stopped.load(Ordering::Relaxed) || stop() {
             stopped.store(true, Ordering::Relaxed);
             return;
         }
-        if let Ok(mut chunk) = chunks[i].lock() {
-            copy_chunk(&mut chunk, i * BAND);
-        }
+        copy_chunk(chunk, first);
     });
     if stopped.load(Ordering::Relaxed) {
         return false;
@@ -4127,10 +4035,7 @@ pub(crate) unsafe fn copy_rows_into(
     if !whole {
         // A task panicked and may have left its rows unwritten: copy them all here, so the
         // picture is whole or the panic surfaces.
-        for (i, chunk) in chunks.into_iter().enumerate() {
-            let chunk = chunk
-                .into_inner()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (i, chunk) in dst.chunks_mut(BAND * pitch).enumerate() {
             copy_chunk(chunk, i * BAND);
         }
     }

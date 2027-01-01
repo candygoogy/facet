@@ -1495,6 +1495,7 @@ fn set_scale(
         }
     }
 }
+
 impl PinChrome {
     /// The margin its window takes each side of the pin, in pixels.
     pub fn margin(&self) -> i32 {
@@ -2136,7 +2137,7 @@ impl PinChrome {
     ) -> Result<IDCompositionSurface, WinError> {
         let size = crate::renderer::at_least_one(size);
         let surface = self.new_surface(visual, size)?;
-        self.paint_into(renderer, visual, &surface, size, true, paint)?;
+        self.paint_into(renderer, &surface, size, true, paint)?;
         Ok(surface)
     }
 
@@ -2167,7 +2168,6 @@ impl PinChrome {
     fn paint_into(
         &self,
         renderer: &Renderer,
-        visual: &IDCompositionVisual,
         surface: &IDCompositionSurface,
         size: Size,
         commit: bool,
@@ -2181,7 +2181,6 @@ impl PinChrome {
             size,
             SurfaceLayer {
                 device: self.device.clone(),
-                visual: visual.clone(),
                 surface: surface.clone(),
                 opaque: false,
                 drawing: None,
@@ -2231,7 +2230,7 @@ impl PinChrome {
                 }
             }
         }
-        self.paint_into(renderer, &nine.parts[0], &surface, size, true, paint)?;
+        self.paint_into(renderer, &surface, size, true, paint)?;
         nine.art.set(Some(art));
         Ok(())
     }
@@ -2411,12 +2410,12 @@ impl PinChrome {
         // Not committed here: the label's text, place and fade show in the caller's commit,
         // with the zoom that changed them ([`PinChrome::label`]).
         if let Some(surface) = surface.filter(|_| reuse) {
-            return self.paint_into(renderer, &self.label.visual, &surface, size, false, paint);
+            return self.paint_into(renderer, &surface, size, false, paint);
         }
         self.label_size.set(size);
         self.label_surface.replace(None);
         let surface = self.new_surface(&self.label.visual, size)?;
-        self.paint_into(renderer, &self.label.visual, &surface, size, false, paint)?;
+        self.paint_into(renderer, &surface, size, false, paint)?;
         self.label_surface.replace(Some(surface));
         Ok(())
     }

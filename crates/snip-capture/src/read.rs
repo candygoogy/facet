@@ -114,10 +114,7 @@ pub fn start_read_without_pointer(
 }
 
 fn read(frozen: &Frozen, region: &Region, clean: bool) -> Result<Readback, CaptureError> {
-    let bounds = match region {
-        Region::Rect(r) => *r,
-        Region::Path(p) => p.bounds(),
-    };
+    let bounds = region.bounds();
     let parts = frozen.stage_parts(bounds, clean)?;
     Ok(Readback {
         bounds,

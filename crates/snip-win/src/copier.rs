@@ -483,6 +483,25 @@ pub fn split(count: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
     split_on(helpers(), count, task, None)
 }
 
+/// Runs `rows` on each band and its first row index. Returns false if a task panicked.
+pub fn split_bands(
+    pixels: &mut [u8],
+    stride: usize,
+    band_rows: usize,
+    rows: impl Fn(&mut [u8], usize) + Sync,
+) -> bool {
+    // Each band is taken by one task only, so the lock is never contended.
+    let bands: Vec<_> = pixels
+        .chunks_mut(stride * band_rows)
+        .map(Mutex::new)
+        .collect();
+    split(bands.len(), &|i| {
+        if let Ok(mut band) = bands[i].lock() {
+            rows(&mut band, i * band_rows);
+        }
+    })
+}
+
 /// [`split`] for background CPU work (PNG encoding, QR scanning) that must never occupy the
 /// above-normal copy helpers needed by capture read backs and clipboard DIB conversion. Runs
 /// on a separate bounded below-normal helper pool and defers starting new tasks while a capture
@@ -581,6 +600,49 @@ fn helpers() -> &'static [SyncSender<Arc<Split>>] {
 fn background_helpers() -> &'static [SyncSender<Arc<Split>>] {
     static BG_INBOXES: OnceLock<Vec<SyncSender<Arc<Split>>>> = OnceLock::new();
     BG_INBOXES.get_or_init(|| spawn_helpers("snip-bg-help", false))
+}
+
+/// One copy can leave only after the other enters. The last to enter is
+/// always inside a split, even if the test thread is descheduled.
+#[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::unwrap_used)]
+pub fn with_overlapping_copies(test: impl FnOnce()) {
+    let entered = Mutex::new(Some(0u64));
+    let changed = Condvar::new();
+    std::thread::scope(|scope| {
+        // Wake both producers on success or panic, before the scope joins them.
+        struct Stop<'a>(&'a Mutex<Option<u64>>, &'a Condvar);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                *self.0.lock().unwrap() = None;
+                self.1.notify_all();
+            }
+        }
+        let _stop = Stop(&entered, &changed);
+        for _ in 0..2 {
+            scope.spawn(|| {
+                while entered.lock().unwrap().is_some() {
+                    assert!(split(1, &|_| {
+                        let mut n = entered.lock().unwrap();
+                        let Some(count) = n.as_mut() else { return };
+                        *count += 1;
+                        let mine = *count;
+                        changed.notify_all();
+                        drop(changed.wait_while(n, |v| *v == Some(mine)).unwrap());
+                    }));
+                }
+            });
+        }
+        let (n, _) = changed
+            .wait_timeout_while(entered.lock().unwrap(), Duration::from_secs(2), |v| {
+                *v < Some(2)
+            })
+            .unwrap();
+        let ready = *n >= Some(2);
+        drop(n);
+        assert!(ready, "both copy threads must be inside before the test");
+        test();
+    });
 }
 
 #[cfg(test)]
@@ -928,47 +990,6 @@ mod tests {
         assert!(deferred, "background work did not defer for the copy");
         assert_eq!(early, 0, "background tasks started during the copy");
         assert_eq!(bg_started.load(Ordering::Acquire), 4);
-    }
-
-    /// One copy can leave only after the other enters. The last to enter is
-    /// always inside a split, even if the test thread is descheduled.
-    fn with_overlapping_copies(test: impl FnOnce()) {
-        let entered = Mutex::new(Some(0u64));
-        let changed = Condvar::new();
-        std::thread::scope(|scope| {
-            // Wake both producers on success or panic, before the scope joins them.
-            struct Stop<'a>(&'a Mutex<Option<u64>>, &'a Condvar);
-            impl Drop for Stop<'_> {
-                fn drop(&mut self) {
-                    *self.0.lock().unwrap() = None;
-                    self.1.notify_all();
-                }
-            }
-            let _stop = Stop(&entered, &changed);
-            for _ in 0..2 {
-                scope.spawn(|| {
-                    while entered.lock().unwrap().is_some() {
-                        assert!(split(1, &|_| {
-                            let mut n = entered.lock().unwrap();
-                            let Some(count) = n.as_mut() else { return };
-                            *count += 1;
-                            let mine = *count;
-                            changed.notify_all();
-                            drop(changed.wait_while(n, |v| *v == Some(mine)).unwrap());
-                        }));
-                    }
-                });
-            }
-            let (n, _) = changed
-                .wait_timeout_while(entered.lock().unwrap(), Duration::from_secs(2), |v| {
-                    *v < Some(2)
-                })
-                .unwrap();
-            let ready = *n >= Some(2);
-            drop(n);
-            assert!(ready, "both copy threads must be inside before the test");
-            test();
-        });
     }
 
     #[test]

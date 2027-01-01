@@ -8,7 +8,7 @@ use snip_render::{Tooltip, chip_tooltip, tooltip_for};
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 use super::misclick::bar_away;
-use super::scan::{centre_of_rect, chip_at, shown_chips};
+use super::scan::{chip_at, shown_chips};
 use super::{Session, State, TOOLTIP_TIMER, TipTarget};
 
 impl State {
@@ -142,18 +142,18 @@ fn tip_of(s: &Session, layout: &Layout, target: TipTarget) -> Option<(Tooltip, R
             .iter()
             .find(|c| c.copy.id == id)
             .and_then(|c| {
-                let bounds = layout.nearest(centre_of_rect(c.rect)).bounds;
+                let bounds = layout.nearest(c.rect.centre()).bounds;
                 chip_tooltip(c, id, bounds).map(|t| (t, c.rect))
             }),
         TipTarget::Bar(id) => {
-            let bounds = layout.nearest(centre_of_rect(s.bar.rect)).bounds;
+            let bounds = layout.nearest(s.bar.rect.centre()).bounds;
             tooltip_for(&s.bar, id, bounds).map(|t| (t, s.bar.rect))
         }
         _ => {
             let at = match target {
                 TipTarget::Grip(p, _) => p,
-                TipTarget::Format(_) => centre_of_rect(s.markup.flyout.as_ref()?.rect),
-                _ => centre_of_rect(s.markup.shown_toolbar()?.rect),
+                TipTarget::Format(_) => s.markup.flyout.as_ref()?.rect.centre(),
+                _ => s.markup.shown_toolbar()?.rect.centre(),
             };
             let monitor = layout.nearest(at);
             s.markup

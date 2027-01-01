@@ -175,7 +175,8 @@ impl AwayWatch {
     /// Starts watching: `on_away` runs on this thread, inside its message loop, each time
     /// the user leaves, and before this returns when the session is locked now.
     pub fn start(on_away: impl Fn(Away) + 'static) -> Result<AwayWatch, WinError> {
-        let hwnd = create_window(&wide(CLASS), Some(away_proc), false)?;
+        // SAFETY: The session class always uses this static procedure and thread-local state.
+        let hwnd = unsafe { create_window(&wide(CLASS), Some(away_proc), false) }?;
         WATCH.set(Some(Watch {
             on_away: Box::new(on_away),
             failed: 0,

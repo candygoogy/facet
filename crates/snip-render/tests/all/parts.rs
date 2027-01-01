@@ -18,15 +18,15 @@ use snip_geometry::{
 use snip_render::{
     Backdrop, Backend, Bar, Blend, Changed, Chip, ChipsView, ColorFormat, ControlId, ControlState,
     DrawingView, ExtractorView, Flyout, FlyoutKind, Highlights, LensView, LensZoom, LinePiece,
-    MarkupView, Motion, OverlayView, Renderer, START_OVER_HINT, SelectionAnimations,
-    SelectionHandlePieces, SelectionLineView, SelectionMotion, TextView, Tooltip, WordLines,
-    capture_bar, changed_parts, color_picker_bar, flyout, footprint, handles_template_for,
-    hint_beside, lens, line_pieces, line_template, paint_dash_strip, paint_highlight, paint_marks,
-    paint_marks_parts, paint_overlay, paint_selection_base, paint_selection_handles,
-    paint_selection_snap, paint_underlay, paint_underlay_parts, qr_chip,
-    selection_base_template_for, selection_dash_pieces, selection_dash_spec,
-    selection_handle_pieces, selection_line_of, selection_snap_pieces, selection_snap_template,
-    selection_strip, tooltip_for, underlay_changed_parts, underlay_footprint,
+    MarkupView, Motion, OverlayView, Renderer, SelectionAnimations, SelectionHandlePieces,
+    SelectionLineView, SelectionMotion, TextView, Tooltip, WordLines, capture_bar, changed_parts,
+    color_picker_bar, flyout, footprint, handles_template_for, lens, line_pieces, line_template,
+    paint_dash_strip, paint_highlight, paint_marks, paint_marks_parts, paint_overlay,
+    paint_selection_base, paint_selection_handles, paint_selection_snap, paint_underlay,
+    paint_underlay_parts, qr_chip, selection_base_template_for, selection_dash_pieces,
+    selection_dash_spec, selection_handle_pieces, selection_line_of, selection_snap_pieces,
+    selection_snap_template, selection_strip, tooltip_for, underlay_changed_parts,
+    underlay_footprint,
 };
 use snip_text::{Line, Recognised, Word, WordIndex};
 
@@ -83,10 +83,8 @@ struct Frame {
     /// The flyout's rows blending and its knobs sliding.
     flyout_blends: Vec<Blend>,
     knobs: Vec<(ControlId, snip_render::SwitchLook)>,
-    /// The selection's border flash, and the start-over hint.
+    /// The selection's border flash.
     flash: Option<f32>,
-    hint: Option<Tooltip>,
-    hint_fade: Option<f32>,
     /// A bar button's tooltip.
     tooltip: Option<Tooltip>,
     /// Scan text's QR chips, and the code outlined for the chip under the pointer.
@@ -132,8 +130,6 @@ impl Frame {
             flyout_blends: Vec::new(),
             knobs: Vec::new(),
             flash: None,
-            hint: None,
-            hint_fade: None,
             tooltip: None,
             chips: Vec::new(),
             outline: None,
@@ -189,7 +185,6 @@ impl Frame {
     fn motion(&self) -> Motion {
         Motion {
             border_flash: self.flash,
-            hint_fade: self.hint_fade,
             words_fade: self.words_fade,
             words_ghost: self.words_ghost.clone(),
             chips_fade: self.chips_fade.clone(),
@@ -240,7 +235,6 @@ impl Frame {
                 magnifier: None,
                 lens: self.lens,
                 label_fade: self.label_fade,
-                hint: self.hint.as_ref(),
                 text: self.words.as_ref().map(|(words, lines, origin)| TextView {
                     words,
                     lines,
@@ -504,28 +498,6 @@ fn the_border_flash_repaints_only_along_the_edge() {
     let mut gone = after.clone();
     gone.flash = None;
     scene.marks(&after, &gone);
-}
-
-#[test]
-fn the_start_over_hint_repaints_only_around_itself() {
-    let scene = Scene::new();
-    let before = selected_with_a_drawing();
-    let mut after = before.clone();
-    after.dirty = None;
-    after.hint = Some(hint_beside(
-        START_OVER_HINT,
-        0.0,
-        at(1000, 650),
-        MONITOR,
-        100,
-    ));
-    let changed = scene.marks(&before, &after);
-    assert!(covered(&changed) < 400 * 150, "{changed:?}");
-    // Each step of its fade repaints only it too.
-    let mut fading = after.clone();
-    fading.hint_fade = Some(0.5);
-    let changed = scene.marks(&after, &fading);
-    assert!(covered(&changed) < 400 * 150, "{changed:?}");
 }
 
 /// The colour picker's bar with its value showing `ink` (alpha 0: none yet), as the

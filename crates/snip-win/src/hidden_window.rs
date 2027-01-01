@@ -81,36 +81,16 @@ fn hiding_over(windows: &[Shown], area: Rect, own: u32) -> Option<(Shown, Hides)
 fn covered(r: Rect, covers: impl Iterator<Item = Rect>) -> bool {
     let mut left = vec![r];
     for c in covers {
-        left = left.into_iter().flat_map(|p| subtract(p, c)).collect();
+        left = left
+            .into_iter()
+            .flat_map(|p| p.bands_around(Some(c)))
+            .filter(|p| !p.is_empty())
+            .collect();
         if left.is_empty() {
             return true;
         }
     }
     false
-}
-
-/// What of `r` lies outside `cut`: up to four rectangles.
-fn subtract(r: Rect, cut: Rect) -> Vec<Rect> {
-    let Some(i) = r.intersect(&cut) else {
-        return vec![r];
-    };
-    let pieces = [
-        Rect { bottom: i.top, ..r },
-        Rect { top: i.bottom, ..r },
-        Rect {
-            top: i.top,
-            bottom: i.bottom,
-            right: i.left,
-            ..r
-        },
-        Rect {
-            top: i.top,
-            bottom: i.bottom,
-            left: i.right,
-            ..r
-        },
-    ];
-    pieces.into_iter().filter(|p| !p.is_empty()).collect()
 }
 
 /// The front-most visible, not cloaked, not minimised top-level window of another process

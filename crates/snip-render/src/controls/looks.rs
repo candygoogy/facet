@@ -403,6 +403,7 @@ impl<K: Copy + PartialEq, S: Copy + PartialEq> Looks<K, S> {
                 .then(|| (i.key, i.from, progress(elapsed, i.length, true, decelerate)))
         })
     }
+
     /// Whether a look still blends at `now`: keep painting until it is false.
     pub fn running(&self, now: Instant) -> bool {
         self.items.iter().any(|i| self.blend(i, now).is_some())

@@ -508,7 +508,7 @@ fn zone_drag_from_a_lit_zone_snaps_its_start_corner_as_without_one() {
     overlay.state.borrow_mut().on_up(end);
     let (region, _, _) = selection_and_strip(&overlay);
     let corner = region.map(|r| {
-        let b = region_bounds(&r);
+        let b = r.bounds();
         at(b.left, b.top)
     });
     assert_eq!(

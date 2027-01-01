@@ -602,7 +602,7 @@ impl SpotlightLayer {
         }
         // Isolate COPY from the canvas or Frame behind transparent artwork.
         // Leave the four bands outside the lights out of that layer.
-        for r in crate::overlay::bands_around(part, Some(bounds)) {
+        for r in part.bands_around(Some(bounds)) {
             if !r.is_empty() {
                 paint(p, r.into(), veil);
             }

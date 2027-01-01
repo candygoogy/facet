@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN,
 };
 
-use super::{SHADOW_REACH_DIP, Saving, State, grow, note_kept};
+use super::{SHADOW_REACH_DIP, Saving, State, note_kept};
 use crate::win_input::key_down;
 
 /// The question, in Snipping Tool's words; Save is the accent button.
@@ -142,7 +142,7 @@ impl State {
     /// The question's box and its shadow.
     fn question_area(&self) -> Option<Rect> {
         let q = self.question.as_ref()?;
-        Some(grow(q.bar.rect, self.px(SHADOW_REACH_DIP)))
+        Some(q.bar.rect.grow(self.px(SHADOW_REACH_DIP)))
     }
 
     /// A message while the question asks: it takes the mouse and the keys (it is modal).

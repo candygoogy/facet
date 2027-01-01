@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
-use snip_geometry::Bitmap;
+use snip_geometry::{Bitmap, format_commas};
 use snip_ipc::{Client, OpenFailure, Reply};
 use snip_output::OpenError;
 use snip_output::clipboard::{PasteFailure, Pasted, paste_for_open};
@@ -237,19 +237,6 @@ where
         remaining,
         still_waiting,
     )
-}
-
-/// Formats `n` with commas (e.g. `30,000`).
-pub(crate) fn format_commas(n: u32) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 /// Console message for `facet open <file>` when Core reports `OpenFailure`.

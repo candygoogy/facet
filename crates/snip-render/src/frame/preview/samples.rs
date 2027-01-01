@@ -127,12 +127,7 @@ impl Samples {
             }
             let area = points
                 .iter()
-                .map(|(_, p)| Rect {
-                    left: p.x,
-                    top: p.y,
-                    right: p.x + 1,
-                    bottom: p.y + 1,
-                })
+                .map(|(_, p)| Rect::pixel(*p))
                 .reduce(|a, b| a.union(&b))?;
             let patch = crate::sample_picture(r, &image, doc, crop, area)?;
             for &(i, p) in points {

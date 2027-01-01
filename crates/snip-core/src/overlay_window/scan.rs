@@ -18,7 +18,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_NULL};
 
 use super::extractor::ToastOn;
-use super::{Cancel, PendingText, Scan, Session, State, region_bounds};
+use super::{Cancel, PendingText, Scan, Session, State};
 use crate::scan_state::{self, AfterScan, QuickRedact, remove_redactions_at};
 use crate::text_actions::{
     DRAG_TO_SELECT, QrClick, ScanMask, TextActions, TextState, chip_of, qr_click, qr_hidden,
@@ -63,7 +63,7 @@ impl Scan {
         region: Region,
         wake: Option<snip_win::Wake>,
     ) -> Result<(), CaptureError> {
-        let b = region_bounds(&region);
+        let b = region.bounds();
         let reading = if frozen.clean_pending_in(b) {
             ScanRead::Pending(wake)
         } else {
@@ -85,7 +85,7 @@ impl Scan {
         if let Some(ScanRead::Pending(wake)) = &mut self.reading {
             let frozen = frozen.ok_or(CaptureError::Unsupported)?;
             let region = self.region.as_ref().ok_or(CaptureError::Unsupported)?;
-            if frozen.clean_pending_in(region_bounds(region)) {
+            if frozen.clean_pending_in(region.bounds()) {
                 return Ok(None);
             }
             self.reading = Some(ScanRead::stage(frozen, region, wake.take())?);
@@ -593,7 +593,7 @@ fn qr_chips(
         .filter(|(_, hit)| !qr_hidden(hit, hidden))
         .map(|(index, hit)| {
             let code = hit.rect.translate(origin.x, origin.y);
-            let monitor = layout.nearest(centre_of_rect(code));
+            let monitor = layout.nearest(code.centre());
             let chip = chip_of(hit, code, monitor.bounds, monitor.scale_percent, index);
             (chip, code)
         })
@@ -610,8 +610,8 @@ pub(super) fn place_chips(s: &mut Session, layout: &Layout) {
     if s.scan.chips.is_empty() {
         return;
     }
-    let selection = region_bounds(region);
-    let monitor = layout.nearest(centre_of_rect(bar.rect));
+    let selection = region.bounds();
+    let monitor = layout.nearest(bar.rect.centre());
     let gap = dip_to_px(TOOLBAR_GAP_DIP, monitor.scale_percent);
     place_qr_row(&mut s.scan.chips, bar.rect, selection, monitor.bounds, gap);
 }
@@ -648,13 +648,6 @@ pub(super) fn qr_outline(s: &Session) -> Option<Rect> {
         .chip_over
         .filter(|_| !shown_chips(s).is_empty())
         .and_then(|i| s.scan.codes.get(i).copied())
-}
-
-pub(crate) fn centre_of_rect(r: Rect) -> Point {
-    Point {
-        x: ((i64::from(r.left) + i64::from(r.right)) / 2) as i32,
-        y: ((i64::from(r.top) + i64::from(r.bottom)) / 2) as i32,
-    }
 }
 
 /// The QR chips session `s` shows: in Scan text mode only, never over the colour picker.

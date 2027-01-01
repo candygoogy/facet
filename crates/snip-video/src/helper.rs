@@ -1050,7 +1050,7 @@ impl App {
             let waits = if animating {
                 transient::request_frame()
             } else {
-                transient::FrameWaits::default()
+                None
             };
             let handles = waits.as_slice();
             // The first turn of a helper that warms does not wait: a job already there is

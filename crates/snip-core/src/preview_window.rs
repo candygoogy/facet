@@ -58,6 +58,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::frame_pacing::{FramePacing, log_entrance};
+#[cfg(test)]
+use snip_render::window::MAX_FRAME_DEFERS;
+use snip_render::window::should_paint_frame;
 use snip_render::window::transient::{self, CARD_MOTION, Frame, Host, HostSlot, Phase, Placement};
 
 /// The window class.
@@ -84,7 +87,7 @@ struct Inner {
     /// The content must be painted again, at the next frame.
     stale: bool,
     /// Consecutive compositor ticks where painting was deferred waiting for the swap chain;
-    /// capped at [`MAX_FRAME_DEFERS`] so hidden/occluded windows never stall or spin at 240 Hz.
+    /// capped at [`snip_render::window::MAX_FRAME_DEFERS`] so hidden/occluded windows never stall or spin at 240 Hz.
     deferred: u8,
     /// In client coordinates.
     layout: PreviewLayout,
@@ -645,7 +648,7 @@ impl Preview {
     /// to wait on for its next frame (the frame clock's, asked for its next tick; empty
     /// without one, then wait a short while); `None` when it is still. Wait on it with the
     /// message queue, then call [`Preview::on_frame`].
-    pub fn frame_waits(&self) -> Option<transient::FrameWaits> {
+    pub fn frame_waits(&self) -> Option<Option<HANDLE>> {
         self.frame_due().then(transient::request_frame)
     }
 
@@ -997,22 +1000,6 @@ fn release(shared: &Shared) -> Option<(Host, bool)> {
         }
     }
     taken
-}
-
-/// Maximum consecutive compositor frames to defer painting while waiting for a waitable
-/// swap-chain signal before painting anyway so a hidden/occluded surface never stalls.
-const MAX_FRAME_DEFERS: u8 = 2;
-
-/// Decides whether a stale card frame should paint on this tick, capping defers at
-/// [`MAX_FRAME_DEFERS`].
-fn should_paint_frame(ready: bool, deferred: &mut u8) -> bool {
-    if ready || *deferred >= MAX_FRAME_DEFERS {
-        *deferred = 0;
-        true
-    } else {
-        *deferred = deferred.saturating_add(1);
-        false
-    }
 }
 
 /// Paints the card and shows it. A failure marks the window broken, so it is not kept.
@@ -1818,6 +1805,7 @@ mod tests {
         animate: bool,
         renderer: Option<&Renderer>,
     ) -> (Rc<Shared>, Rc<RefCell<Vec<PreviewAction>>>) {
+        use windows::Win32::UI::WindowsAndMessaging::{WINDOW_EX_STYLE, WS_CAPTION, WS_POPUP};
         let rect = Rect {
             left: 0,
             top: 0,
@@ -1827,7 +1815,15 @@ mod tests {
         let host = renderer.map(|r| Host::new(r, CLASS, NAME, Some(wndproc), rect, false).unwrap());
         let hwnd = match &host {
             Some(h) => h.hwnd(),
-            None => transient::create_window(CLASS, NAME, Some(wndproc), rect).unwrap(),
+            None => transient::create_window(
+                CLASS,
+                NAME,
+                Some(wndproc),
+                rect,
+                WS_POPUP | WS_CAPTION,
+                WINDOW_EX_STYLE::default(),
+            )
+            .unwrap(),
         };
         card_state(animate, rect, hwnd, host)
     }
@@ -2322,20 +2318,6 @@ mod tests {
         drop(shared);
         // SAFETY: our window, on this thread.
         unsafe { DestroyWindow(hwnd) }.unwrap();
-    }
-
-    #[test]
-    fn frame_defer_cap_prevents_stalling_on_unready_swap_chain() {
-        let mut deferred = 0;
-        assert!(!should_paint_frame(false, &mut deferred));
-        assert_eq!(deferred, 1);
-        assert!(!should_paint_frame(false, &mut deferred));
-        assert_eq!(deferred, 2);
-        assert!(should_paint_frame(false, &mut deferred));
-        assert_eq!(deferred, 0);
-        assert!(!should_paint_frame(false, &mut deferred));
-        assert!(should_paint_frame(true, &mut deferred));
-        assert_eq!(deferred, 0);
     }
 
     #[test]

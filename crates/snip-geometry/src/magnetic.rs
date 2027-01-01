@@ -376,6 +376,7 @@ fn subtle_step(
     }
     Some((0, false))
 }
+
 /// True when `hits` (out of `total` valid samples so far, with `rem` probes remaining) can still
 /// reach `coherent / total >= num / den` even if every remaining probe is a hit.
 #[inline]

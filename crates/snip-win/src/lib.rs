@@ -54,8 +54,10 @@ mod com;
 mod copier;
 mod cover_window;
 mod cursor;
+mod d3d;
 mod dialog;
 mod error;
+mod file_move;
 mod footprint;
 mod frame;
 pub mod front;
@@ -107,25 +109,29 @@ pub use clipboard_watch::{
 };
 pub use cloak::{cloak_window, is_cloaked, wait_for_composition};
 pub use com::Com;
+#[cfg(feature = "test-support")]
+pub use copier::with_overlapping_copies;
 pub use copier::{
     CopyJob, Taken, Wake, background_off_thread, copy_off_thread, split, split_background,
-    start_copy_threads, wait_if_copy_active,
+    split_bands, start_copy_threads, wait_if_copy_active,
 };
 pub use cover_window::{COVER_STYLE, hidden_caption};
 pub use cursor::{
     CursorFormat, CursorImage, CursorState, cursor_state, pointer_extent, pointer_hotspot,
 };
+pub use d3d::{create_d3d_with, protect_d3d};
 pub use dialog::{
     CANCEL_LABEL, CloseChoice, DISCARD_LABEL, LossAction, SAVE_LABEL, UNSAVED_TEXT, UNSAVED_TITLE,
     ask_unsaved, confirm_loss, open_picture_dialog, show_error,
 };
 pub use error::WinError;
+pub use file_move::{long_form, move_new};
 pub use footprint::{
     Footprint, PRINT_SCREEN, STARTUP, SystemSetting, registry_footprint, snapshot,
 };
 pub use frame::{
-    ClientRect, client_rect, extended_frame, fit_work_area, primary_scale, set_client_rect,
-    show_first_time, show_without_activation, window_rect,
+    ClientRect, client_rect, extended_frame, fit_work_area, primary_scale, register_class,
+    set_client_rect, show_first_time, show_without_activation, window_rect,
 };
 pub use graphics_ahead::{GraphicsAhead, list_graphics_ahead};
 pub use hidden_window::{
@@ -142,6 +148,7 @@ pub use keys::{
 };
 pub use mica::{
     MICA_ALT_BACKDROP, MICA_BACKDROP, apply_mica, backdrop_type, is_theme_change, set_dark_frame,
+    set_dwm_attribute,
 };
 pub use mouse_trail::{MOVE_HISTORY, MovePoint, MoveTrail, message_time, move_history_into};
 pub use pixels::sum_rows_u16;
@@ -160,6 +167,7 @@ pub use shell_surface::{
     ClientAreaAnimationGuard, ShellSurface, send_escape_to_shell, shell_surface_of,
     shortcut_modifiers_held, suppress_client_area_animation,
 };
+pub use snip_names::wide;
 pub use sound::{play_capture_sound, warm_capture_sound};
 pub use system::{
     AccentTextColors, ColourWatch, DisplayTargetKey, ForegroundGate, ForegroundReply,
@@ -167,7 +175,7 @@ pub use system::{
     HighContrastColors, MMCSS_TASK, NotificationState, ObservedHwnds, PriorityBoost,
     RestoreForegroundRequest, RestoreReply, RestoreReplySlot, RestoreRevoke,
     accent_color_for_theme, acrylic_allowed, active_paths, allow_foreground,
-    allow_foreground_once_ready, animations_enabled, bring_to_front, class_is,
+    allow_foreground_once_ready, animations_enabled, bring_to_front, class_is, create_window,
     desktop_is_interactive, display_target_for_monitor, energy_saver_on, full_screen_app_hwnd,
     full_screen_game_monitor, high_contrast_colors, invalidate_monitors_cache,
     invalidate_monitors_if_changed, is_dark_mode, is_full_screen_app, is_shell_desktop,

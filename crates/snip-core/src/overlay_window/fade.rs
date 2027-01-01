@@ -1072,8 +1072,8 @@ pub(super) fn entrance_curve() -> CubicCurve {
 /// over [`EXIT_TIME`], on the entrance's curve.
 pub(super) fn exit_curve(from: f32) -> CubicCurve {
     snipping_dim_curve(EXIT_TIME.as_secs_f64())
-        .complement()
-        .scaled(from)
+        .lerp(1.0, 0.0)
+        .lerp(0.0, from)
 }
 
 /// Whether the overlay fades out after closing `how` with `result`, as Snipping Tool's

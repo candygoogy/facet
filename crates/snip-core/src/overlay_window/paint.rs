@@ -7,10 +7,9 @@ use std::time::{Duration, Instant};
 use snip_geometry::{Layout, Mode, Point, Rect, RectF, Region, Selection};
 use snip_render::marks_leave;
 use snip_render::{
-    Bar, Changed, Chip, ChipsView, ControlId, DrawingView, Entrance, Footprint, Highlights,
-    LensView, MarkupView, Motion, OverlayView, Target, TextView, changed_parts, dim_bands,
-    dim_for_theme, footprint, paint_marks, paint_marks_parts, paint_picture, pin_rect_at_zone,
-    size_label_at,
+    Appear, Bar, Changed, Chip, ChipsView, ControlId, DrawingView, Footprint, Highlights, LensView,
+    MarkupView, Motion, OverlayView, Target, TextView, changed_parts, dim_bands, dim_for_theme,
+    footprint, paint_marks, paint_marks_parts, paint_picture, pin_rect_at_zone, size_label_at,
 };
 use snip_win::WinError;
 
@@ -286,11 +285,13 @@ impl State {
             let moving = marks_animating || marks_fade.is_some();
             let motion = Motion {
                 bar_ghost: leaving.map(|(bar, opacity)| {
-                    let e = Entrance {
-                        opacity,
-                        slide: 1.0,
-                    };
-                    (bar, e)
+                    (
+                        bar,
+                        Appear {
+                            opacity,
+                            ..Appear::IN
+                        },
+                    )
                 }),
                 record_morph,
                 exiting_marks_fade: marks_fade,
@@ -415,7 +416,7 @@ impl State {
             }
             let magnifier_moving = s.picker_leaving.is_some()
                 || s.mode.picker().is_some_and(|p| p.magnifier_moving(now));
-            let bar_moving = s.motion.running_without_hint(now);
+            let bar_moving = s.motion.running(now);
             let marks_needs_swap = marks_moving
                 && (motion.marks.ghost.is_some()
                     || motion.marks.label_fade.is_some()
@@ -517,7 +518,6 @@ impl State {
                 return MarkupView {
                     magnifier: p.view(now),
                     tooltip: s.tip.shown.as_ref(),
-                    hint: None,
                     toast,
                     ..MarkupView::default()
                 };
@@ -544,7 +544,6 @@ impl State {
                     .and_then(|fade| fade.view(None, now)),
                 lens: lens_shown,
                 label_fade,
-                hint: None,
                 text,
                 chips: chips.filter(|c| !c.chips.is_empty()),
                 extractor,
@@ -1991,7 +1990,6 @@ fn frame_key_shared(
     markup.pinned_format.hash(&mut h);
     markup.tooltip.hash(&mut h);
     markup.key_tips.hash(&mut h);
-    markup.hint.hash(&mut h);
     focus.hash(&mut h);
     snip_render::motion_hash(motion, &mut h);
     if marks_owns_markup {
@@ -2000,9 +1998,6 @@ fn frame_key_shared(
         snip_render::chips_motion_hash(motion, &mut h);
     }
     motion.border_flash.map(f32::to_bits).hash(&mut h);
-    if markup.hint.is_some() {
-        motion.hint_fade.map(f32::to_bits).hash(&mut h);
-    }
     motion.marks.hash_marks_into(&mut h);
     markup.extractor.is_some().hash(&mut h);
     if let Some(e) = &markup.extractor {

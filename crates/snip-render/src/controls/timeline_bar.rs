@@ -9,19 +9,16 @@
 
 use snip_geometry::{Point, PointF, Rect, RectF, dip_to_px};
 
-use super::ControlId;
-use super::ControlState;
 use super::paint::{SliderParts, fade, paint_focus_ring, paint_label_panel, paint_slider, theme};
+use super::{ControlId, ControlState, thumb_centre_dip};
 use crate::painter::{Painter, TextAlign, TextStyle, UI_FONT};
 use crate::renderer::Image;
 
 /// The track's thickness at rest and under the pointer, in DIPs.
 const TRACK_DIP: f32 = 4.0;
 const TRACK_HOVER_DIP: f32 = 6.0;
-/// The thumb's size, and the radius of its accent centre at rest, under the pointer and
-/// pressed, in DIPs (WinUI's slider thumb: 12, 14 and 10 across).
+/// The thumb's diameter in DIPs.
 const THUMB_DIP: f32 = 20.0;
-const THUMB_CENTRE_DIP: (f32, f32, f32) = (6.0, 7.0, 5.0);
 /// The trim strip's corners, the space between its frames, in DIPs.
 const STRIP_RADIUS_DIP: f32 = 6.0;
 const CELL_GAP_DIP: f32 = 2.0;
@@ -238,7 +235,12 @@ fn paint_track(
     let x = t.playhead_x as f32;
     let (inner, _) = animated_size(
         thumb_inner_dip,
-        &[THUMB_CENTRE_DIP.0, THUMB_CENTRE_DIP.1, THUMB_CENTRE_DIP.2],
+        &[
+            ControlState::Normal,
+            ControlState::Hovered,
+            ControlState::Pressed,
+        ]
+        .map(thumb_centre_dip),
         scale,
     );
     let parts = SliderParts {

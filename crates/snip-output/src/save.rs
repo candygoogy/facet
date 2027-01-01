@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use snip_geometry::Bitmap;
 use snip_settings::ImageFormat;
-use snip_win::SaveFailure;
+use snip_win::{Com, SaveFailure, long_form, wide};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Globalization::{
     CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringOrdinal,
@@ -24,7 +24,6 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::PCWSTR;
 
-use crate::com::Com;
 use crate::encode::{encode_jpg, encode_png};
 
 mod rows;
@@ -392,13 +391,7 @@ fn move_to_free_name(temp: &Path, folder: &Path, name: &str) -> std::io::Result<
 /// Renames `from` to `to` in the same folder, failing (`AlreadyExists`) rather than
 /// replacing a file at `to`.
 fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
-    use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
-    let from = windows::core::HSTRING::from(long_form(from).as_os_str());
-    let to = windows::core::HSTRING::from(long_form(to).as_os_str());
-    // SAFETY: both strings are NUL-terminated and live through the call. Without
-    // MOVEFILE_REPLACE_EXISTING the move fails when `to` exists.
-    unsafe { MoveFileExW(&from, &to, MOVE_FILE_FLAGS(0)) }
-        .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xffff))
+    snip_win::move_new(from, to, false)
 }
 
 /// Moves `from` to `to` without replacing an existing file. On a network drive or file
@@ -431,20 +424,6 @@ fn move_new_unsupported(e: &std::io::Error) -> bool {
                     || c == ERROR_NOT_SUPPORTED.0 as i32
                     || c == ERROR_CALL_NOT_IMPLEMENTED.0 as i32
         )
-}
-
-/// `path` as Windows takes one longer than `MAX_PATH` (`\\?\...`), which the standard
-/// library does by itself and a plain call does not; a short one as it is.
-fn long_form(path: &Path) -> PathBuf {
-    /// Below `MAX_PATH` with room for a name's own number.
-    const SHORT: usize = 240;
-    if path.as_os_str().len() < SHORT {
-        return path.to_path_buf();
-    }
-    match (path.parent().map(std::fs::canonicalize), path.file_name()) {
-        (Some(Ok(folder)), Some(name)) => folder.join(name),
-        _ => path.to_path_buf(),
-    }
 }
 
 /// A newly created temporary file whose identity is kept through an
@@ -587,17 +566,27 @@ fn temporary_owner(file_name: &str) -> Option<u32> {
 /// How long a temporary has gone unwritten before it counts as left over. On a folder other
 /// PCs use too, a process there may have the same id as one that ended here; a picture is
 /// written within seconds.
-const LEFTOVER_AGE: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+pub const LEFTOVER_AGE: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
 /// Removes from `folder` the temporaries of saves whose process has ended (`ended` tells)
 /// without finishing them, once they are [`LEFTOVER_AGE`] old. Returns how many went.
 pub fn sweep_leftovers(folder: &Path, ended: &dyn Fn(u32) -> bool) -> usize {
+    sweep_leftovers_by(folder, ended, |name| {
+        name.to_str().and_then(temporary_owner)
+    })
+}
+
+/// Removes files at least `LEFTOVER_AGE` old whose names identify a process that has ended.
+pub fn sweep_leftovers_by(
+    folder: &Path,
+    ended: &dyn Fn(u32) -> bool,
+    owner: impl Fn(&std::ffi::OsStr) -> Option<u32>,
+) -> usize {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return 0;
     };
     let leftover = |entry: &std::fs::DirEntry| {
-        let name = entry.file_name();
-        let Some(pid) = name.to_str().and_then(temporary_owner) else {
+        let Some(pid) = owner(&entry.file_name()) else {
             return false;
         };
         // The entry's own data: a link counts as a link, not as what it points to.
@@ -810,11 +799,6 @@ pub fn format_of(path: &Path) -> Option<ImageFormat> {
     } else {
         None
     }
-}
-
-/// `s` as a NUL-terminated UTF-16 string.
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
 }
 
 /// `p` as a NUL-terminated UTF-16 string without lossy UTF-8 conversion.

@@ -12,8 +12,7 @@
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
-use super::scan::centre_of_rect as centre_of;
-use snip_geometry::{Layout, Mode, Rect, Selection, dip_to_px};
+use snip_geometry::{Layout, Mode, Rect, Region, Selection, dip_to_px};
 use snip_render::{
     Bar, BarToast, ControlId, ControlState, ExtractorView, MarkupView, NO_WINDOWS_TEXT,
     ToastAnchor, ToastKind, ToastMessage, ToastText, bar_toast, extractor_bar, extractor_glow,
@@ -29,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 use super::access_keys::AccessKeys;
 use super::{
     EXTRACT_TIMER, HANDLE_REACH_DIP, OverlayResult, Scan, Session, SessionMode, StartedOver, State,
-    Tip, region_bounds, release_looks,
+    Tip, release_looks,
 };
 use crate::markup::{Markup, text_tools_for};
 use crate::scan_state::AfterScan;
@@ -172,7 +171,7 @@ pub(super) fn session_toast<'a>(
         ToastOn::Bar => (s.bar.rect, None),
         ToastOn::Toolbar => (
             s.markup.shown_toolbar().filter(|_| !s.is_picker())?.rect,
-            s.selection.region().map(region_bounds),
+            s.selection.region().map(Region::bounds),
         ),
     };
     message_view(
@@ -265,7 +264,7 @@ fn message_view<'a>(
     animations: bool,
     layout: &Layout,
 ) -> Option<BarToast<'a>> {
-    let monitor = layout.nearest(centre_of(bar));
+    let monitor = layout.nearest(bar.centre());
     let scale = monitor.scale_percent;
     let text = text.rescaled(at, scale);
     let anchor = ToastAnchor {
@@ -390,7 +389,7 @@ impl State {
         release_looks(&mut capture_bar);
         capture_bar.hover(None);
         capture_bar.close_menu();
-        let monitor = self.layout.nearest(centre_of(capture_bar.rect)).clone();
+        let monitor = self.layout.nearest(capture_bar.rect.centre()).clone();
         let reach = dip_to_px(HANDLE_REACH_DIP, monitor.scale_percent);
         let words = if s.scan.words {
             Some((self.text.take(), std::mem::take(&mut s.scan)))
@@ -690,7 +689,7 @@ impl State {
             ToastOn::Toolbar => s.markup.shown_toolbar().map_or(s.bar.rect, |t| t.rect),
             ToastOn::Bar => s.bar.rect,
         };
-        let scale = self.layout.nearest(centre_of(bar)).scale_percent;
+        let scale = self.layout.nearest(bar.centre()).scale_percent;
         let measured = measure_toast_text(&self.renderer, &text, scale).unwrap_or_else(|e| {
             warn!("overlay: cannot measure the toast's text: {e}");
             ToastText::line(text.chars().count() as f32 * dip_to_px(7.5, scale) as f32)
@@ -767,7 +766,7 @@ impl State {
         if s.notice.is_none()
             && let Some(says) = wanted
         {
-            let scale = self.layout.nearest(centre_of(s.bar.rect)).scale_percent;
+            let scale = self.layout.nearest(s.bar.rect.centre()).scale_percent;
             let says = says.clone();
             let measured =
                 measure_toast_text(&self.renderer, &says.text, scale).unwrap_or_else(|e| {

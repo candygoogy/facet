@@ -59,29 +59,28 @@ pub(crate) use controls::toast::{
     TOAST_ENTER_DIP, TOAST_ENTER_FADE, TOAST_ENTER_MOVE, TOAST_LEAVE,
 };
 pub use controls::{
-    Appear, Appearing, BAR, BLEND, Bar, BarAnimations, BarResponse, Behind, Blend, CLOSE,
-    COMMAND_MENU_OPEN, COMMAND_ROW_DIP, COPIED_TIP, CaptionCommand, Category, Cells, Chip,
-    ChipAnimations, ColorFormat, Control, ControlId, ControlState, CopiedCheck, CopyFade,
-    CopyFades, CropLook, CropMotion, Crumb, DIALOG, Entrance, ExtractorGlow, FLYOUT, FLYOUT_OPEN,
-    FLYOUT_SLIDE_DIP, Flyout, FlyoutKind, FormatAction, FormatBar, FormatMenu, GLOW_FADE,
-    Highlights, HintOpacity, KeyMatch, KeyTip, KeyTips, LOUPE, Lens, LensLook, LensMotion,
-    LensView, LensZoom, LightFade, LineOpacity, MAGNIFIER_CELLS, MAGNIFIER_FLIP, MARKS_EXIT_MS,
-    MARKS_FADE, MARKS_GROW, MOVING_FADE, Magnifier, MagnifierGlide, MagnifierView, MarksGhost,
-    Menu, MenuKey, Morph, Motion, Presence, QUICK_LEAVE, RECORD_MORPH_MS, Readout, RecordAction,
+    Appear, Appearing, BAR, BLEND, BORDER, Bar, BarAnimations, BarResponse, Behind, Blend, CLOSE,
+    COMMAND_MENU_OPEN, COMMAND_ROW_DIP, COPIED_TIP, CaptionCommand, Category, Chip, ChipAnimations,
+    ColorFormat, Control, ControlId, ControlState, CopiedCheck, CopyFade, CopyFades, CropLook,
+    CropMotion, Crumb, DIALOG, ExtractorGlow, FLYOUT, FLYOUT_OPEN, FLYOUT_SLIDE_DIP, Flyout,
+    FlyoutKind, FormatAction, FormatBar, FormatMenu, GLOW_FADE, Highlights, HintOpacity, KeyMatch,
+    KeyTip, KeyTips, LOUPE, Lens, LensLook, LensMotion, LensView, LensZoom, LightFade, LineOpacity,
+    MAGNIFIER_CELLS, MARKS_EXIT_MS, MARKS_FADE, MARKS_GROW, MOVING_FADE, Magnifier, MagnifierView,
+    MarksGhost, Menu, MenuKey, Morph, Motion, Presence, QUICK_LEAVE, RECORD_MORPH_MS, RecordAction,
     RecordMorph, START_OVER_AGAIN_HINT, START_OVER_HINT, SelectionAnimations, SelectionMotion,
     Slider, Spring, StripMorph, TEXT_LAYER_REACH_PX, TIP, TextMenuItem, TextMenuKind, TextTools,
     ToolKeys, ToolbarKind, Tooltip, UNFOLD, WordLines, WordRange, ZOOM_SLIDER_END, ZoneLineView,
     access_keys, appear_curves, appear_out_px, bar_appearing, bar_key_tips, capture_bar,
     cells_around, chip_tooltip, color_picker_bar, color_picker_bar_for, command_row,
-    command_row_min_height, command_row_min_width, conic_colour, crop_marks_reach, crop_toolbar,
-    editor_picker_bar, extractor_bar, extractor_glow, flyout, flyout_offset, format_hex,
-    hint_at_zone, hint_beside, hint_runs_width, hint_text_width, lens, magnifier, marks_leave,
-    markup_toolbar, markup_toolbar_with_pin, menu_keys, paint_bar, paint_bar_with,
-    paint_canvas_faded, paint_chip_with, paint_command_row, paint_crop_with, paint_flyout,
-    paint_flyout_with, paint_magnifier, paint_picture_edge_faded, paint_picture_shadow,
-    paint_text_layer_faded, paint_tooltip, paint_tooltip_tabular, paint_tooltip_with,
-    pin_rect_at_zone, place_qr_row, place_toolbar, position_text, prepare_hint, qr_chip,
-    quick_leave, record_morph_share, refresh_cells, text_menu, tooltip_above, tooltip_for,
+    command_row_min_height, command_row_min_width, conic_colour, crop_toolbar, editor_picker_bar,
+    extractor_bar, extractor_glow, flyout, flyout_offset, format_hex, hint_at_zone, hint_beside,
+    hint_runs_width, hint_text_width, lens, magnifier, marks_leave, markup_toolbar,
+    markup_toolbar_with_pin, menu_keys, paint_bar, paint_bar_with, paint_canvas_faded,
+    paint_chip_with, paint_command_row, paint_crop_with, paint_flyout, paint_flyout_with,
+    paint_magnifier, paint_picture_edge_faded, paint_picture_shadow, paint_text_layer_faded,
+    paint_tooltip, paint_tooltip_tabular, paint_tooltip_with, pin_rect_at_zone, place_qr_row,
+    place_toolbar, prepare_hint, qr_chip, quick_leave, record_morph_share, refresh_cells,
+    text_menu, tooltip_above, tooltip_for,
 };
 pub use controls::{
     BORDER_DIP, BORDER_FADE_MS, BORDER_REACH_PX, COUNTDOWN_DISC_DIP, COUNTDOWN_SECONDS,
@@ -132,6 +131,8 @@ pub use flatten::{
 };
 #[cfg(feature = "test-support")]
 pub use last_frame::assert_last_frame_is_settled;
+#[cfg(feature = "test-support")]
+pub use overlay::paint_overlay_hint;
 pub use overlay::{
     Changed, ChipsView, DrawingView, ExtractorView, FRAME_REACH_PX, Footprint, HandlesTemplate,
     LinePiece, LineTemplate, MAX_PARTS, MarkupView, OverlayView, SelectionDashSpec,
@@ -143,9 +144,9 @@ pub use overlay::{
     paint_selection_snap, paint_underlay, paint_underlay_parts, prepare_chips, prepare_flyout,
     prepare_overlay_with, prepare_picker_overlay, prepare_toast, scan_motion_hash,
     selection_base_template, selection_base_template_for, selection_dash_pieces,
-    selection_dash_spec, selection_handle_pieces, selection_line_of, selection_snap_pieces,
-    selection_snap_template, size_label_at, underlay_changed_parts, underlay_footprint, warm_marks,
-    warm_up,
+    selection_dash_spec, selection_handle_pieces, selection_line_of, selection_marks_reach,
+    selection_snap_pieces, selection_snap_template, size_label_at, underlay_changed_parts,
+    underlay_footprint, warm_marks, warm_up,
 };
 pub use painter::{
     Backdrop, Dashes, ICON_FONT, Painter, SpotlightLayer, TextAlign, TextStyle, UI_FONT,
@@ -155,7 +156,7 @@ pub use painter::{
     caption_size,
 };
 #[cfg(feature = "test-support")]
-pub use picture_test::{assert_picture, write_picture};
+pub use picture_test::{assert_picture, write_picture, write_readme_still};
 pub use pin_chrome::{
     ChromeLook, PIN_HINT, PIN_THROUGH_TIP, PinChrome, pin_badge, pin_chrome_margin,
     pin_close_button, text_on_accent,

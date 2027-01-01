@@ -20,23 +20,21 @@ use snip_geometry::{Bitmap, Size};
 use snip_win::WinError;
 pub use snip_win::clipboard_number;
 use windows::Win32::Foundation::{
-    E_FAIL, E_INVALIDARG, ERROR_CLASS_ALREADY_EXISTS, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM,
-    LRESULT, SetLastError, WIN32_ERROR, WPARAM,
+    E_FAIL, E_INVALIDARG, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, SetLastError,
+    WIN32_ERROR, WPARAM,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner,
     IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
     GHND, GLOBAL_ALLOC_FLAGS, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
-    MSG, PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DESTROYCLIPBOARD, WM_RENDERALLFORMATS,
-    WM_RENDERFORMAT, WNDCLASSW,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG, PostMessageW,
+    PostQuitMessage, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_DESTROYCLIPBOARD,
+    WM_RENDERALLFORMATS, WM_RENDERFORMAT,
 };
 use windows::core::{PCWSTR, w};
 
@@ -1430,41 +1428,9 @@ fn owner_thread(ready: &mpsc::SyncSender<Result<isize, WinError>>, inbox: &Inbox
 
 /// The message-only window that owns the clipboard.
 fn create_owner_window() -> Result<HWND, WinError> {
-    let class = w!("snip_clipboard_owner");
-    // SAFETY: no module name means this program's own module.
-    let module = unsafe { GetModuleHandleW(None) }.map_err(|e| win("GetModuleHandleW", &e))?;
-    let wc = WNDCLASSW {
-        lpfnWndProc: Some(owner_proc),
-        hInstance: module.into(),
-        lpszClassName: class,
-        ..Default::default()
-    };
-    // SAFETY: `wc` is filled in and the class name is a static string.
-    if unsafe { RegisterClassW(&wc) } == 0 {
-        let e = windows::core::Error::from_thread();
-        if e.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
-            return Err(win("RegisterClassW", &e));
-        }
-    }
-    // SAFETY: the class is registered; the strings are static. A message-only window is
-    // never shown.
-    unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            class,
-            class,
-            WINDOW_STYLE(0),
-            0,
-            0,
-            0,
-            0,
-            Some(HWND_MESSAGE),
-            None,
-            Some(module.into()),
-            None,
-        )
-    }
-    .map_err(|e| win("CreateWindowExW", &e))
+    let class = snip_win::wide("snip_clipboard_owner");
+    // SAFETY: The owner class always uses this static procedure and thread-local state.
+    unsafe { snip_win::create_window(&class, Some(owner_proc), true) }
 }
 
 /// The clipboard format id of "PNG" (cached once registered).
@@ -2027,17 +1993,7 @@ pub(crate) fn write_bands(
         rows(pixels, 0);
         return true;
     }
-    // Each band is taken by one task only; the lock is never contended.
-    let bands: Vec<Mutex<&mut [u8]>> = pixels
-        .chunks_mut(stride * band_rows)
-        .map(Mutex::new)
-        .collect();
-    let whole = snip_win::split(bands.len(), &|i| {
-        if let Ok(mut band) = bands[i].lock() {
-            rows(&mut band, i * band_rows);
-        }
-    });
-    drop(bands);
+    let whole = snip_win::split_bands(pixels, stride, band_rows, &rows);
     if !whole && redo {
         // A task may have left its band unwritten. Repeat the conversion or surface the panic.
         rows(pixels, 0);

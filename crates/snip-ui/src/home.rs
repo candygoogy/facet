@@ -2383,6 +2383,7 @@ fn cross_fade<E: gpui::ParentElement>(
         base
     }
 }
+
 fn stage_headline(step: &StageWordsStep, p: &crate::theme::Palette) -> AnyElement {
     let text = headline_text(&step.current);
     let live = (step.current != StageWords::Rest).then_some(gpui::accesskit::Live::Polite);

@@ -391,9 +391,7 @@ fn inside(sel: &Selection, p: Point) -> Option<Handle> {
 
 /// The monitor bounds around `p`, which flyouts stay inside.
 fn monitor_bounds(layout: &Layout, r: Rect) -> Rect {
-    layout
-        .nearest(crate::overlay_window::centre_of_rect(r))
-        .bounds
+    layout.nearest(r.centre()).bounds
 }
 
 /// The text tools a toolbar shows with `[text] enabled` at `enabled`: "Scan text" at rest,
@@ -819,11 +817,7 @@ impl Markup {
     ) -> Route {
         let at = centre(p);
         if kind == PointerKind::Down && matches!(self.tools.tool(), Tool::Text | Tool::Select) {
-            self.label_clip = match sel.region() {
-                Some(Region::Rect(r)) => *r,
-                Some(Region::Path(path)) => path.bounds(),
-                None => self.canvas,
-            };
+            self.label_clip = sel.region().map_or(self.canvas, Region::bounds);
         }
         // Inside the selection a drawing tool draws, and the Select tool takes hold of a
         // shape or blur (elsewhere the inside drags the selection, as with no tool);
@@ -3941,10 +3935,7 @@ mod tests {
             m.route_pointer(&sel, to, PointerKind::Up, NO);
         }
         let region = sel.region().cloned().unwrap();
-        let r = match &region {
-            Region::Rect(r) => *r,
-            Region::Path(p) => p.bounds(),
-        };
+        let r = region.bounds();
         assert_eq!(
             r,
             Rect {

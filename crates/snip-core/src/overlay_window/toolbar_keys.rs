@@ -8,13 +8,12 @@
 use std::mem::{Discriminant, discriminant};
 
 use snip_geometry::{Point, Rect};
-use snip_render::{Bar, Control, ControlId, ControlState, FlyoutKind};
+use snip_render::{Bar, ControlId, ControlState, FlyoutKind};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 
 use super::misclick::bar_away;
-use super::scan::centre_of_rect as centre;
 use super::{Mods, Session, State};
 use crate::markup::flyout_owner;
 use crate::text_actions::remove_all_redactions;
@@ -40,41 +39,6 @@ fn opens_flyout(id: ControlId) -> bool {
             | ControlId::Blur
             | ControlId::RedactOptions
     )
-}
-
-/// The control Tab (Shift+Tab, `backwards`) takes the focus to from `from` along
-/// `controls`, as [`Bar::next_focus`] does on one bar: wrapping round, skipping disabled
-/// ones; from none (or one not there), the first (the last).
-fn next_along(
-    controls: &[&Control],
-    from: Option<ControlId>,
-    backwards: bool,
-) -> Option<ControlId> {
-    let on: Vec<ControlId> = controls
-        .iter()
-        .filter(|c| c.state != ControlState::Disabled)
-        .map(|c| c.id)
-        .collect();
-    let n = on.len();
-    if n == 0 {
-        return None;
-    }
-    let all = from.and_then(|id| controls.iter().position(|c| c.id == id));
-    let at = all.map(|i| {
-        controls[..i]
-            .iter()
-            .filter(|c| c.state != ControlState::Disabled)
-            .count()
-    });
-    let current_on = from.is_some_and(|id| on.contains(&id));
-    let i = match (at, backwards) {
-        (None, false) => 0,
-        (None, true) => n - 1,
-        (Some(i), false) if current_on => (i + 1) % n,
-        (Some(i), false) => i % n,
-        (Some(i), true) => (i + n - 1) % n,
-    };
-    on.get(i).copied()
 }
 
 impl State {
@@ -151,8 +115,8 @@ impl State {
         let Some(toolbar) = s.markup.shown_toolbar() else {
             return false;
         };
-        let along: Vec<&Control> = s.bar.controls.iter().chain(&toolbar.controls).collect();
-        let Some(to) = next_along(&along, s.focus, backwards) else {
+        let along = s.bar.controls.iter().chain(&toolbar.controls);
+        let Some(to) = Bar::next_along(along, s.focus, backwards) else {
             return false;
         };
         s.focus = Some(to);
@@ -245,7 +209,7 @@ impl State {
         let Some((id, r)) = focus.and_then(|id| items.into_iter().find(|(c, _)| *c == id)) else {
             return false;
         };
-        self.pick_in_flyout(id, centre(r));
+        self.pick_in_flyout(id, r.centre());
         self.focus_flyout(Some(discriminant(&kind)));
         true
     }

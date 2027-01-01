@@ -60,13 +60,7 @@ fn line_reach(scale_percent: u32) -> i32 {
 /// further out than the line's reach, so a line cannot show as more than its zone
 /// whatever the layer's scale does ([`snip_render::Layers::guard_highlight`]).
 pub(super) fn line_guard(local: Rect, scale_percent: u32) -> Rect {
-    let reach = line_reach(scale_percent);
-    Rect {
-        left: local.left - reach,
-        top: local.top - reach,
-        right: local.right + reach,
-        bottom: local.bottom + reach,
-    }
+    local.grow(line_reach(scale_percent))
 }
 
 /// How a window's line looks: the bar's scale, the dim and the theme.
@@ -137,12 +131,7 @@ impl Window {
         let origin = self.monitor.bounds;
         let out = line_template(look.scale).out;
         let want = want.filter(|v| {
-            let reach = Rect {
-                left: v.rect.left - out,
-                top: v.rect.top - out,
-                right: v.rect.right + out,
-                bottom: v.rect.bottom + out,
-            };
+            let reach = v.rect.grow(out);
             reach.intersect(&origin).is_some_and(|r| !r.is_empty())
         });
         let from = self.line.shown;

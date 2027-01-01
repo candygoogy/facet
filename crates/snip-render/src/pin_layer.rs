@@ -182,7 +182,6 @@ impl Renderer {
             size,
             SurfaceLayer {
                 device: layer.device.clone(),
-                visual: layer.picture.clone(),
                 surface,
                 opaque: false,
                 drawing: None,

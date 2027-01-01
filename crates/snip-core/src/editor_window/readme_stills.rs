@@ -7,7 +7,7 @@ use super::*;
 use crate::overlay_window::Parts;
 use snip_geometry::frame::wallpaper::{Position as Fit, Wallpaper};
 use snip_geometry::{Zone, ZoneKind, ZoneTree};
-use snip_render::{FrameItem, SpotItem, TextAlign, TextStyle, UI_FONT};
+use snip_render::{FrameItem, SpotItem, TextAlign, TextStyle, UI_FONT, write_readme_still};
 use snip_settings::frame::{Look, Style as FrameStyle};
 
 /// The scale every still is drawn at, percent.
@@ -16,20 +16,6 @@ pub(crate) const SCALE: u32 = 200;
 pub(crate) const ACCENT: [u8; 4] = [0xb8, 0x5f, 0x00, 0xff];
 /// The page's size, in DIPs.
 const PAGE: (f32, f32) = (412.0, 340.0);
-
-/// Writes `b` as `docs\images\<name>.png` when `SNIP_README_STILLS=1`. The stills' tests are
-/// `#[ignore]`d; regenerate them with
-/// `SNIP_README_STILLS=1 cargo test -p snip-core --lib readme_stills -- --ignored`
-/// and look at each before committing.
-pub(crate) fn write_still(name: &str, b: &Bitmap) {
-    if std::env::var_os("SNIP_README_STILLS").is_none_or(|v| v != "1") {
-        return;
-    }
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../docs/images")
-        .join(format!("{name}.png"));
-    snip_render::write_picture(&path, b).unwrap();
-}
 
 /// `[left, top, right, bottom]` in DIPs as pixels.
 fn dips([l, t, r, b]: [f32; 4]) -> RectF {
@@ -408,7 +394,7 @@ fn readme_stills_spotlight_and_frame() {
         assert_eq!(s.zoom.factor, 1.0);
     }
     assert_eq!(lights(&e), 1);
-    write_still("spotlight-frame", &e.read_back().unwrap());
+    write_readme_still("spotlight-frame", &e.read_back().unwrap());
 }
 
 /// `docs\images\spotlight.png`, for the guide: two lights and Spotlight's panel.
@@ -427,7 +413,7 @@ fn readme_stills_spotlight() {
         s.spot_move(None);
     }
     assert_eq!(lights(&e), 2);
-    write_still("spotlight", &e.read_back().unwrap());
+    write_readme_still("spotlight", &e.read_back().unwrap());
 }
 
 /// `docs\images\frame.png`, for the guide: a frame on a wallpaper and Frame's panel.
@@ -459,5 +445,5 @@ fn readme_stills_frame() {
             Some(FlyoutKind::Frame(_))
         ));
     }
-    write_still("frame", &e.read_back().unwrap());
+    write_readme_still("frame", &e.read_back().unwrap());
 }

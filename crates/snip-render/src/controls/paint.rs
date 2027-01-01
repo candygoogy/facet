@@ -14,8 +14,7 @@ use super::flyout::Behind;
 use super::layout::Metrics;
 use super::magnifier::ColorFormat;
 use super::motion::{
-    Entrance, Morph, Motion, RecordMorph, StripMorph, TOOLBAR_SLIDE_DIP, menu_item_state,
-    shown_state,
+    Appear, Morph, Motion, RecordMorph, StripMorph, TOOLBAR_SLIDE_DIP, menu_item_state, shown_state,
 };
 use super::record_bar::{
     STOP_LABEL, paint_instant_record_badge, paint_record_bar_insides, paint_start_to_record_morph,
@@ -719,7 +718,7 @@ pub fn paint_bar_with(
 pub fn bar_appearing(
     p: &mut Painter<'_>,
     scale_percent: u32,
-    e: Option<Entrance>,
+    e: Option<Appear>,
     paint: impl FnOnce(&mut Painter<'_>),
 ) {
     bar_appearing_within(p, None, scale_percent, e, paint)
@@ -731,7 +730,7 @@ pub(crate) fn bar_appearing_within(
     p: &mut Painter<'_>,
     bounds: Option<RectF>,
     scale_percent: u32,
-    e: Option<Entrance>,
+    e: Option<Appear>,
     paint: impl FnOnce(&mut Painter<'_>),
 ) {
     match e {

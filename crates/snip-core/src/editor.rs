@@ -5,7 +5,8 @@
 use std::path::Path;
 
 use snip_draw::{Effect, KeyEdit};
-use snip_geometry::{Handle, Point, PointF, Rect, RectF, Size, dip_to_px};
+pub use snip_geometry::handle_at as crop_handle_at;
+use snip_geometry::{Handle, PointF, Rect, RectF, Size, dip_to_px};
 
 /// The smallest and largest manual zoom.
 pub const MIN_ZOOM: f32 = 0.1;
@@ -214,42 +215,6 @@ pub fn shown_rect(pan: PointF, zoom: Zoom, visible: Size) -> RectF {
         right: pan.x + visible.w as f32 * zoom.factor,
         bottom: pan.y + visible.h as f32 * zoom.factor,
     }
-}
-
-/// The handle of the crop rectangle shown at `crop` (screen pixels) under `p`: a corner or
-/// side within `reach` pixels of its edge, else the inside, else nothing.
-pub fn crop_handle_at(crop: Rect, p: Point, reach: i32) -> Option<Handle> {
-    let near = |v: i32, edge: i32| (v - edge).abs() <= reach;
-    let within_x = p.x >= crop.left - reach && p.x <= crop.right + reach;
-    let within_y = p.y >= crop.top - reach && p.y <= crop.bottom + reach;
-    if !within_x || !within_y {
-        return None;
-    }
-    // Where both edges are near (a narrow rectangle), the nearer one.
-    let pick = |v: i32, low: i32, high: i32| -> Option<bool> {
-        match (near(v, low), near(v, high)) {
-            (true, true) => Some((v - low).abs() <= (high - v).abs()),
-            (true, false) => Some(true),
-            (false, true) => Some(false),
-            (false, false) => None,
-        }
-    };
-    let h = match (
-        pick(p.x, crop.left, crop.right),
-        pick(p.y, crop.top, crop.bottom),
-    ) {
-        (Some(true), Some(true)) => Handle::NW,
-        (Some(false), Some(true)) => Handle::NE,
-        (Some(true), Some(false)) => Handle::SW,
-        (Some(false), Some(false)) => Handle::SE,
-        (Some(true), None) => Handle::W,
-        (Some(false), None) => Handle::E,
-        (None, Some(true)) => Handle::N,
-        (None, Some(false)) => Handle::S,
-        (None, None) if crop.contains(p) => Handle::Body,
-        (None, None) => return None,
-    };
-    Some(h)
 }
 
 /// The crop rectangle `original` (picture pixels) dragged by `handle` by `dx`, `dy` picture
@@ -707,7 +672,7 @@ mod tests {
             (50, 50, None),
         ] {
             assert_eq!(
-                crop_handle_at(crop, Point { x, y }, 8),
+                crop_handle_at(crop, snip_geometry::Point { x, y }, 8),
                 expected,
                 "at ({x}, {y})"
             );

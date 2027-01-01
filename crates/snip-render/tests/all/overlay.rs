@@ -11,16 +11,14 @@ use snip_render::{
     Backdrop, Backend, Bar, ControlId, DIM_RGB, Image, LinePiece, MarkupView, Motion, OverlayView,
     Painter, Renderer, START_OVER_HINT, assert_picture, bar_key_tips, capture_bar, dim_bands,
     dim_edge, dim_for_theme, handles_template_for, hint_beside, hint_text_width, line_pieces,
-    paint_dash_strip, paint_marks, paint_overlay, paint_picture, paint_selection_base,
-    paint_selection_handles, paint_selection_snap, paint_underlay, prepare_overlay_with,
-    selection_base_template_for, selection_dash_pieces, selection_dash_spec,
+    paint_dash_strip, paint_marks, paint_overlay, paint_overlay_hint, paint_picture,
+    paint_selection_base, paint_selection_handles, paint_selection_snap, paint_underlay,
+    prepare_overlay_with, selection_base_template_for, selection_dash_pieces, selection_dash_spec,
     selection_handle_pieces, selection_line_of, selection_snap_pieces, selection_snap_template,
-    selection_strip, vignette_t,
+    selection_strip, vignette_t, write_readme_still,
 };
 
-use crate::common::{
-    centre, control_rect, default_accent, paint_offscreen, rect, write_readme_still,
-};
+use crate::common::{centre, control_rect, default_accent, paint_offscreen, rect};
 
 const MONITOR: Rect = Rect {
     left: 0,
@@ -623,13 +621,12 @@ fn misclick_picture(dark: bool) -> Bitmap {
         dark,
         accent: default_accent(dark),
         motion: &motion,
-        markup: MarkupView {
-            hint: Some(&hint),
-            ..MarkupView::default()
-        },
         ..view(&selection, &bar, &monitor, &backdrop, None)
     };
-    let picture = paint(&r, MONITOR, |p| paint_overlay(p, &image, &view));
+    let picture = paint(&r, MONITOR, |p| {
+        paint_overlay(p, &image, &view);
+        paint_overlay_hint(p, &image, &view, &hint);
+    });
     picture
         .crop(Rect {
             left: 40,
@@ -2019,21 +2016,19 @@ fn the_prefix_warm_up_paints_the_bars_first_frame_unseen_with_the_windows_backdr
 
 #[test]
 fn the_warm_up_and_each_opening_make_the_magnifiers_shadow() {
-    // The magnifier while selecting shows from the overlay's opening on: its
-    // shadow is made with the bars', in the warm-up and in each opening's preparation, so
-    // the entrance's frames make none.
-    use snip_render::{Cells, MagnifierView, Readout, magnifier};
+    use snip_render::{MagnifierView, cells_around, magnifier};
     let (monitor, layout, bar) = scene(0, 0, 150, Mode::Rectangle);
     let r = Renderer::new(Backend::Software).unwrap();
     let selection = Selection::new(Mode::Rectangle, layout, Vec::new(), 8);
-    let image = r.image(&pattern()).unwrap();
+    let source = pattern();
+    let image = r.image(&source).unwrap();
     let at = Point { x: 400, y: 300 };
+    let cells = cells_around(&source, Point { x: 0, y: 0 }, at);
     let shown = |backdrop: &Backdrop| {
         let mut v = view(&selection, &bar, &monitor, backdrop, None);
         v.markup.magnifier = Some(MagnifierView {
             magnifier: magnifier(at, monitor.bounds, 150),
-            cells: Cells::Picture(at),
-            readout: Readout::Position(at),
+            cells: &cells,
             opacity: 1.0,
         });
         paint(&r, monitor.bounds, |p| paint_overlay(p, &image, &v));

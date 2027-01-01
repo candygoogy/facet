@@ -100,7 +100,7 @@ fn with_quick_markup_on_it_comes_back_on_release_with_the_toolbar() {
     // Gone for input at once: the crosshair over its spot.
     let bar = overlay.state.borrow().session.as_ref().unwrap().bar.rect;
     assert_eq!(
-        overlay.state.borrow().shape_at(Some(centre_of(bar))),
+        overlay.state.borrow().shape_at(Some(bar.centre())),
         Some(Shape::Cross)
     );
     // Released: the bar enters again together with

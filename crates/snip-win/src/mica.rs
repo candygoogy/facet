@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE;
-use windows::core::{BOOL, PCWSTR};
+use windows::core::PCWSTR;
 
 use crate::WinError;
 
@@ -27,16 +27,19 @@ fn handle(hwnd: isize) -> HWND {
     HWND(hwnd as *mut core::ffi::c_void)
 }
 
-/// Sets one DWM attribute of `hwnd` to `value`.
-fn set<T>(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE, value: T) -> windows::core::Result<()> {
-    // SAFETY: `value` is a live local of the size passed, as each attribute used here
-    // expects (BOOL or DWM_SYSTEMBACKDROP_TYPE, 4 bytes each). A stale handle only fails.
+/// Sets a four-byte DWM window attribute (a BOOL, backdrop type or corner preference).
+pub fn set_dwm_attribute(
+    hwnd: HWND,
+    attribute: DWMWINDOWATTRIBUTE,
+    value: i32,
+) -> windows::core::Result<()> {
+    // SAFETY: The value is a live four-byte local, passed with its size.
     unsafe {
         DwmSetWindowAttribute(
             hwnd,
             attribute,
             (&raw const value).cast(),
-            size_of::<T>() as u32,
+            size_of::<i32>() as u32,
         )
     }
 }
@@ -47,7 +50,7 @@ fn set<T>(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE, value: T) -> windows::core:
 pub fn apply_mica(hwnd: isize, dark: bool) -> Result<(), WinError> {
     let hwnd = handle(hwnd);
     // The title bar's colours follow the theme; not worth failing the window for.
-    let _ = set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, BOOL::from(dark));
+    let _ = set_dwm_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(dark));
     let margins = MARGINS {
         cxLeftWidth: -1,
         cxRightWidth: -1,
@@ -57,17 +60,13 @@ pub fn apply_mica(hwnd: isize, dark: bool) -> Result<(), WinError> {
     // SAFETY: `margins` is a live local; a stale handle only fails.
     unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) }
         .map_err(|e| WinError::from_win("mica: DwmExtendFrameIntoClientArea", &e))?;
-    set(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW)
+    set_dwm_attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW.0)
         .map_err(|e| WinError::from_win("mica: DWMWA_SYSTEMBACKDROP_TYPE", &e))
 }
 
 /// Draws the title bar and frame of `hwnd` in the theme `dark` (after a theme change).
 pub fn set_dark_frame(hwnd: isize, dark: bool) {
-    let _ = set(
-        handle(hwnd),
-        DWMWA_USE_IMMERSIVE_DARK_MODE,
-        BOOL::from(dark),
-    );
+    let _ = set_dwm_attribute(handle(hwnd), DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(dark));
 }
 
 /// The system backdrop DWM has for `hwnd` (`DWMWA_SYSTEMBACKDROP_TYPE`): [`MICA_BACKDROP`]

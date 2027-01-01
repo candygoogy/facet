@@ -283,7 +283,7 @@ fn set_image(data: &IDataObject, image: &Bitmap, offset: (i32, i32)) -> Result<(
 mod tests {
     use super::*;
     use crate::clipboard::parse_drop_files;
-    use crate::com::Com;
+    use snip_win::Com;
     use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
     use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     use windows::Win32::System::Ole::ReleaseStgMedium;

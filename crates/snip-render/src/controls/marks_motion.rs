@@ -756,14 +756,8 @@ pub struct SelectionAnimations {
     ghost: Option<(MarksGhost, Instant)>,
     /// When a freeform shape was closed.
     closed: Option<Instant>,
-    /// Whether the light comes in and goes with the line's fade
-    /// ([`SelectionAnimations::set_light_fade`]).
-    fade_light: bool,
     /// The light's fade under way.
     light_run: Option<LightRun>,
-    /// Whether a highlight that comes back takes the line that went on
-    /// ([`SelectionAnimations::set_fly_on`]).
-    fly_on: bool,
     /// The flight as its last frames drew it ([`SelectionAnimations::flying`]).
     drawn: Cell<Option<DrawnFlight>>,
     /// The latest moment a frame found the line's flight landed, with the moment its
@@ -823,9 +817,7 @@ impl SelectionAnimations {
             label_in: None,
             ghost: None,
             closed: None,
-            fade_light: true,
             light_run: None,
-            fly_on: true,
             drawn: Cell::new(None),
             landed: Cell::new(None),
         }
@@ -849,23 +841,6 @@ impl SelectionAnimations {
             self.landed.set(None);
         } else if let Truth::Hover(rect) = self.truth {
             self.fly_line(rect, now, false, None);
-        }
-    }
-
-    /// With `on` (the default), a highlight that comes back while the last one still fades
-    /// where it went takes that one on: its line flies on to the window from where it is,
-    /// at the opacity it has, and the light with it. Off, it comes in as from nothing, in
-    /// place of the one that went (there is one line).
-    pub fn set_fly_on(&mut self, on: bool) {
-        self.fly_on = on;
-    }
-
-    /// With `on` (the default), the light comes in and goes with the line's fade
-    /// ([`LightFade`]); off, it opens and closes at once.
-    pub fn set_light_fade(&mut self, on: bool) {
-        self.fade_light = on;
-        if !on {
-            self.light_run = None;
         }
     }
 
@@ -992,9 +967,7 @@ impl SelectionAnimations {
         let goes = matches!(to, Truth::None | Truth::Drag(_) | Truth::Drawing);
         // The line that went, taken on by a highlight that comes back while it still fades
         // (with the light's fade, which it turns back with).
-        let back = self.fly_on
-            && self.fade_light
-            && matches!((from, to), (Truth::None, Truth::Hover(_)))
+        let back = matches!((from, to), (Truth::None, Truth::Hover(_)))
             && self
                 .line
                 .is_some_and(|l| l.opacity.to <= 0.0 && !l.opacity.done(now));
@@ -1127,9 +1100,6 @@ impl SelectionAnimations {
     /// clicked; anything else ends it at once. Called before `show` changes the line.
     fn fade_the_light(&mut self, from: Truth, to: Truth, back: bool, now: Instant) {
         let run = self.light_run.take();
-        if !self.fade_light {
-            return;
-        }
         self.light_run = match (from, to) {
             (Truth::None, Truth::Hover(r)) => {
                 let from = match run {
@@ -2031,8 +2001,6 @@ mod tests {
     fn a_single_frame_sample_matches_checking_then_drawing_the_highlight() {
         let start = Instant::now();
         let mut separate = SelectionAnimations::new(true);
-        separate.set_light_fade(true);
-        separate.set_fly_on(true);
         let mut together = separate.clone();
         for i in 0..120 {
             let now = start + FRAME * i;
@@ -2382,16 +2350,11 @@ mod tests {
         a.show(Truth::Hover(LEFT), 100, back + MARKS_FADE / 4);
         let f = a.motion(back + MARKS_FADE / 4).light_fade.unwrap();
         assert!((f.from - 0.25).abs() < 0.01 && f.to == 0.0, "{f:?}");
-        // With the switch off, or Windows' animations off, the light opens and closes at once.
-        let mut off = SelectionAnimations::new(true);
-        off.set_light_fade(false);
         let mut still = SelectionAnimations::new(false);
-        for a in [&mut off, &mut still] {
-            a.show(Truth::Hover(LEFT), 100, now);
-            assert_eq!(a.motion(now).light_fade, None);
-            a.show(Truth::None, 100, ms(500));
-            assert_eq!(a.motion(ms(500)).light_fade, None);
-        }
+        still.show(Truth::Hover(LEFT), 100, now);
+        assert_eq!(still.motion(now).light_fade, None);
+        still.show(Truth::None, 100, ms(500));
+        assert_eq!(still.motion(ms(500)).light_fade, None);
     }
 
     #[test]
@@ -2451,19 +2414,6 @@ mod tests {
         assert_eq!(m.light_fade.map(|f| (f.rect, f.from)), Some((LEFT, 1.0)));
         assert_eq!(m.light, None, "the light is on its window at once");
         assert_eq!(m.zone.and_then(|z| z.entrance), Some(later));
-        // Switched off: the other comes in as from nothing, in place of the one that went.
-        let mut off = SelectionAnimations::new(true);
-        off.set_fly_on(false);
-        off.show(Truth::Hover(LEFT), 100, now);
-        off.show(Truth::None, 100, ms(500));
-        let lit = ms(500) + MARKS_FADE / 4;
-        off.show(Truth::Hover(RIGHT), 100, lit);
-        let m = off.motion(lit);
-        assert_eq!(
-            m.zone.map(|z| (z.rect, z.entrance, z.opacity.from)),
-            Some((RIGHT, Some(lit), 0.0))
-        );
-        assert_eq!(m.light_fade.map(|f| (f.rect, f.from)), Some((RIGHT, 1.0)));
     }
 
     /// Through every hand-off the zone line has at most one drawer per refresh.

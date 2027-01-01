@@ -53,9 +53,8 @@ pub use countdown::{
     countdown_rect, countdown_zero, paint_countdown,
 };
 pub use editor::{
-    COMMAND_ROW_DIP, command_row, command_row_min_height, command_row_min_width, crop_marks_reach,
-    editor_picker_bar, paint_canvas_faded, paint_crop_with, paint_picture_edge_faded,
-    paint_picture_shadow,
+    COMMAND_ROW_DIP, command_row, command_row_min_height, command_row_min_width, editor_picker_bar,
+    paint_canvas_faded, paint_crop_with, paint_picture_edge_faded, paint_picture_shadow,
 };
 pub(crate) use extractor::conic_pixels;
 pub use extractor::{ExtractorGlow, GLOW_FADE, conic_colour, extractor_glow};
@@ -84,8 +83,8 @@ pub use looks::{
 };
 pub(crate) use magnifier::prepare_magnifier;
 pub use magnifier::{
-    Cells, ColorFormat, MAGNIFIER_CELLS, MAGNIFIER_FLIP, Magnifier, MagnifierGlide, MagnifierView,
-    Readout, cells_around, format_hex, magnifier, paint_magnifier, position_text, refresh_cells,
+    ColorFormat, MAGNIFIER_CELLS, Magnifier, MagnifierView, cells_around, format_hex, magnifier,
+    paint_magnifier, refresh_cells,
 };
 pub use marks_motion::{
     CropLook, CropMotion, LightFade, LineOpacity, MARKS_FADE, MARKS_GROW, MarksGhost,
@@ -94,8 +93,8 @@ pub use marks_motion::{
 };
 pub use menu::{BarResponse, CaptionCommand, Menu, MenuKey, TextMenuItem, TextMenuKind, text_menu};
 pub use motion::{
-    Appear, Appearing, BAR, BLEND, BarAnimations, Blend, CLOSE, COMMAND_MENU_OPEN, Category,
-    ChipAnimations, DIALOG, Entrance, FLYOUT, FLYOUT_OPEN, FLYOUT_SLIDE_DIP, HintOpacity, LOUPE,
+    Appear, Appearing, BAR, BLEND, BORDER, BarAnimations, Blend, CLOSE, COMMAND_MENU_OPEN,
+    Category, ChipAnimations, DIALOG, FLYOUT, FLYOUT_OPEN, FLYOUT_SLIDE_DIP, HintOpacity, LOUPE,
     MARKS_EXIT_MS, MOVING_FADE, Morph, Motion, Presence, QUICK_LEAVE, RECORD_MORPH_MS, RecordMorph,
     StripMorph, TIP, TOOLBAR_SLIDE_DIP, UNFOLD, quick_leave, record_morph_share, same_flyout,
 };
@@ -129,7 +128,7 @@ pub use tooltip::{
     hint_runs_width, hint_text_width, paint_tooltip, paint_tooltip_tabular, paint_tooltip_with,
     pin_rect_at_zone, prepare_hint, tooltip_above, tooltip_for,
 };
-pub(crate) use tooltip::{hint_shadow_reach_px, paint_hint_in, paint_hint_with};
+pub(crate) use tooltip::{hint_shadow_reach_px, paint_hint_in};
 pub use tray_menu::{
     TrayItem, TrayKey, TrayMenu, TrayMenuContent, TrayMenuView, TrayResponse, paint_tray_menu,
     pin_opacity_thumb_state, place_tray_menu, tray_menu,
@@ -588,26 +587,29 @@ impl Bar {
     /// Shift+Tab, `backwards`), wrapping around and skipping disabled controls. From no
     /// focus it is the first control (the last one backwards).
     pub fn next_focus(&self, from: Option<ControlId>, backwards: bool) -> ControlId {
-        let enabled: Vec<ControlId> = self
-            .controls
-            .iter()
-            .filter(|c| c.state != ControlState::Disabled)
-            .map(|c| c.id)
-            .collect();
+        Self::next_along(self.controls.iter(), from, backwards).unwrap_or(ControlId::Close)
+    }
+
+    /// Tab order across one or more bars, or `None` if no control is enabled.
+    pub fn next_along<'a>(
+        controls: impl Iterator<Item = &'a Control>,
+        from: Option<ControlId>,
+        backwards: bool,
+    ) -> Option<ControlId> {
+        let mut enabled = Vec::new();
+        let mut at = None;
+        for c in controls {
+            if at.is_none() && from == Some(c.id) {
+                at = Some(enabled.len());
+            }
+            if c.state != ControlState::Disabled {
+                enabled.push(c.id);
+            }
+        }
         let n = enabled.len();
         if n == 0 {
-            return ControlId::Close;
+            return None;
         }
-        // Where `from` is, or would be if it is disabled, among the enabled controls.
-        let at = from.and_then(|id| {
-            let all = self.controls.iter().position(|c| c.id == id)?;
-            Some(
-                self.controls[..all]
-                    .iter()
-                    .filter(|c| c.state != ControlState::Disabled)
-                    .count(),
-            )
-        });
         let current_enabled = from.is_some_and(|id| enabled.contains(&id));
         let next = match (at, backwards) {
             (None, false) => 0,
@@ -616,6 +618,6 @@ impl Bar {
             (Some(i), false) => i % n,
             (Some(i), true) => (i + n - 1) % n,
         };
-        enabled.get(next).copied().unwrap_or(ControlId::Close)
+        enabled.get(next).copied()
     }
 }

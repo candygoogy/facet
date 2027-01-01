@@ -967,6 +967,7 @@ fn read_qr_parallel(bgra: &[u8], w: usize, h: usize) -> Option<Vec<QrHit>> {
 fn read_pass(luma: &[u8], w: usize, h: usize, flip: u8) -> Vec<QrHit> {
     detect_full(&binarise(luma, w, h, flip), w, h)
 }
+
 fn binarise(luma: &[u8], w: usize, h: usize, flip: u8) -> BitImage {
     let row_words = w.div_ceil(64);
     let total = row_words * h;

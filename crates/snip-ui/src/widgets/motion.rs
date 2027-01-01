@@ -285,6 +285,7 @@ impl Channel {
     pub(super) fn resting(&self) -> bool {
         self.since.is_none()
     }
+
     /// Where it is going.
     pub(crate) fn target(&self) -> f32 {
         self.target

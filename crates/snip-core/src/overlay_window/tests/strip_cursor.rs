@@ -36,7 +36,7 @@ fn the_strip_hides_during_a_drag_and_is_placed_on_release() {
 fn a_hidden_strip_is_neither_painted_nor_hit() {
     let mut m = Markup::new(rect(0, 0, 1920, 1080), default_style());
     let hidden = strip(AT, true);
-    let on = centre_of(hidden.bar.rect);
+    let on = hidden.bar.rect.centre();
     m.toolbar = Some(hidden);
     assert!(m.shown_toolbar().is_none());
     assert!(m.shown_toolbar_mut().is_none());

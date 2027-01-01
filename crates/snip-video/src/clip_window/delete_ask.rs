@@ -139,7 +139,7 @@ impl State {
         self.delete_ask
             .bar
             .as_ref()
-            .map(|d| grow(d.rect, self.px(SHADOW_DIP)))
+            .map(|d| d.rect.grow(self.px(SHADOW_DIP)))
     }
 
     // ---------- Keys and the mouse ----------

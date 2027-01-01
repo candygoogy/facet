@@ -569,9 +569,7 @@ impl State {
             return false;
         };
         let step = if mods.ctrl { 10 } else { 1 };
-        let mut at = active
-            .keyboard
-            .unwrap_or_else(|| crate::overlay_window::centre_of_rect(crop));
+        let mut at = active.keyboard.unwrap_or_else(|| crop.centre());
         if vk == VK_TAB.0 {
             if active.keyboard.is_some() {
                 self.spot_cancel();

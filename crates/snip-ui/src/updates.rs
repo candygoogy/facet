@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gpui::{App, AppContext as _, AsyncApp, Context, Entity, Global, SharedString, Task};
 use snip_ipc::Reply;
 use snip_settings::Online;
-use snip_update::{FailedJob, Failure, Job, Snapshot, State};
+use snip_update::{FailedJob, Failure, Job, Snapshot, State, version_parts};
 use tracing::warn;
 
 use crate::client::{CoreLink, SettingsStore};
@@ -299,17 +299,6 @@ impl Now {
             _ => None,
         }
     }
-}
-
-/// The three numbers of a version as Facet's releases carry it ("0.7.1"), and nothing else.
-fn version_parts(version: &str) -> Option<[u32; 3]> {
-    let mut parts = version.split('.').map(|part| {
-        let plain =
-            part.bytes().all(|b| b.is_ascii_digit()) && (part.len() == 1 || !part.starts_with('0'));
-        plain.then(|| part.parse().ok()).flatten()
-    });
-    let version = [parts.next()??, parts.next()??, parts.next()??];
-    parts.next().is_none().then_some(version)
 }
 
 /// A version newer than this one, checked, for the words and the address made of it.

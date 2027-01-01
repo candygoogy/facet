@@ -21,9 +21,9 @@ use crate::controls::{
     LABEL_SHADOW_PX, LensView, LightFade, MagnifierView, MarksGhost, Motion, RecordAction,
     SelectionMotion, TEXT_LAYER_REACH_PX, TOOLBAR_SLIDE_DIP, TextTools, ToolbarKind, Tooltip,
     WordLines, glow_reach_px, label_rect, markup_toolbar, paint_bar_moving, paint_chip_in,
-    paint_extractor_glow, paint_flyout_in, paint_hint_with, paint_key_tips, paint_main_bar,
-    paint_passing_label, paint_record_morph, paint_strip_morph, paint_text_highlights,
-    paint_tooltip_with, place_toolbar,
+    paint_extractor_glow, paint_flyout_in, paint_key_tips, paint_main_bar, paint_passing_label,
+    paint_record_morph, paint_strip_morph, paint_text_highlights, paint_tooltip_with,
+    place_toolbar,
 };
 use crate::draw::{
     Backing, PaintList, ViewTransform, paint_document, paint_document_list, paint_list,
@@ -94,9 +94,6 @@ pub struct MarkupView<'a> {
     /// The size label's opacity while it steps aside for the lens (it fades out where the
     /// lens would cover it, and back in once it does not, [`crate::TIP`]); `None`: opaque.
     pub label_fade: Option<f32>,
-    /// A hint beside the pointer in WinUI's ToolTip look ([`crate::hint_beside`]), on top;
-    /// it fades by [`Motion::hint_fade`].
-    pub hint: Option<&'a Tooltip>,
     /// Scan text's recognised words, highlighted inside the selection under the drawing.
     pub text: Option<TextView<'a>>,
     /// Scan text's QR chips, over the picture and the dim, under the bars.
@@ -197,7 +194,7 @@ fn line_boxes(
             right: b.right + origin.x as f32,
             bottom: b.bottom + origin.y as f32,
         };
-        outer(on_screen.grow(pad)).intersect(&r)
+        on_screen.grow(pad).whole_pixels().intersect(&r)
     })
 }
 
@@ -559,12 +556,7 @@ fn centre(p: Point) -> PointF {
 
 fn bounds(points: &[Point]) -> Option<Rect> {
     let first = points.first()?;
-    let start = Rect {
-        left: first.x,
-        top: first.y,
-        right: first.x + 1,
-        bottom: first.y + 1,
-    };
+    let start = Rect::pixel(*first);
     Some(points.iter().fold(start, |r, p| Rect {
         left: r.left.min(p.x),
         top: r.top.min(p.y),
@@ -677,6 +669,34 @@ pub fn paint_overlay(p: &mut Painter<'_>, frozen_part: &Image, view: &OverlayVie
     paint_overlay_in(p, frozen_part, view, None, false, &prep);
 }
 
+/// Paints the compositor's hint over an offscreen [`paint_overlay`] picture.
+#[cfg(feature = "test-support")]
+pub fn paint_overlay_hint(
+    p: &mut Painter<'_>,
+    frozen_part: &Image,
+    view: &OverlayView<'_>,
+    hint: &Tooltip,
+) {
+    let (hole, _) = marks_hole(
+        view.selection,
+        &view.motion.marks,
+        view.markup.extractor.is_some(),
+    );
+    let under = overlay_under(frozen_part, view, view.dim, hole.points());
+    crate::controls::paint_hint_in(
+        p,
+        hint,
+        hint.rect,
+        view.dark,
+        view.accent,
+        view.bar.scale_percent,
+        1.0,
+        view.backdrop,
+        view.transparency.then_some(&under),
+        false,
+    );
+}
+
 /// The bottom layer of one monitor's overlay window: its frozen picture, undimmed, pixel
 /// for pixel over `monitor` (virtual-desktop coordinates, as in [`paint_overlay`]).
 pub fn paint_picture(p: &mut Painter<'_>, frozen_part: &Image, monitor: Rect) {
@@ -715,38 +735,8 @@ pub fn dim_bands(
     let shape = Shape::of(selection).lit(moving);
     match shape {
         Shape::Path(..) => None,
-        _ => Some(bands_around(monitor, shape.dim_hole(moving))),
+        _ => Some(monitor.bands_around(shape.dim_hole(moving))),
     }
-}
-
-/// The parts of `monitor` outside `hole`, as [`Painter::fill_around`] fills them: above
-/// and below across the whole width, left and right between them.
-pub(crate) fn bands_around(monitor: Rect, hole: Option<Rect>) -> [Rect; 4] {
-    let m = monitor;
-    let none = Rect {
-        right: m.left,
-        bottom: m.top,
-        ..m
-    };
-    let Some(h) = hole.and_then(|h| h.intersect(&m)).filter(|h| !h.is_empty()) else {
-        return [m, none, none, none];
-    };
-    [
-        Rect { bottom: h.top, ..m },
-        Rect { top: h.bottom, ..m },
-        Rect {
-            left: m.left,
-            top: h.top,
-            right: h.left,
-            bottom: h.bottom,
-        },
-        Rect {
-            left: h.right,
-            top: h.top,
-            right: m.right,
-            bottom: h.bottom,
-        },
-    ]
 }
 
 fn paint_cutout_shadow(
@@ -934,6 +924,7 @@ fn frame_pieces(
         piece(right, y),
     ]
 }
+
 /// The zone line round `rect` (any pixels) as eight pieces of template `t`: the four
 /// corners, then the top, bottom, left and right edges. They do not overlap, and together
 /// they show what [`paint_highlight`] paints round `rect` (but for a window narrower than two
@@ -2539,7 +2530,7 @@ fn paint_overlay_in(
         // counting record bar's exact rectangle.
         if let Some(morph) = &view.motion.record_morph {
             let reach = dip_to_px(BAR_REACH_DIP, morph.to.scale_percent);
-            if touches(grow_px(outer(morph.panel()), reach)) {
+            if touches(grow_px(morph.panel().whole_pixels(), reach)) {
                 paint_record_morph(p, morph, view.dark, view.accent, view.backdrop, under);
             }
         }
@@ -2700,7 +2691,7 @@ fn paint_overlay_in(
     {
         let at = ghost.rect();
         let reach = marks_reach(scale);
-        if touches(grow_px(outer(at), reach)) {
+        if touches(grow_px(at.whole_pixels(), reach)) {
             let line = inset(at, marks.width / 2.0);
             match ghost {
                 MarksGhost::Handles(_) => {
@@ -2755,11 +2746,6 @@ fn paint_overlay_in(
         .magnifier
         .filter(|m| touches(m.magnifier.area()));
     let lens = view.markup.lens.filter(|l| touches(l.lens.area()));
-    let hint = view
-        .markup
-        .hint
-        .filter(|_| hint_area(view).is_some_and(touches));
-    let hint_opacity = view.motion.hint_fade.unwrap_or(1.0);
     // QR chips that went fade out ([`crate::TIP`]), under those shown.
     for (chip, opacity) in &view.motion.chips_ghost {
         if touches(chip_area(chip)) {
@@ -2809,7 +2795,7 @@ fn paint_overlay_in(
             m.bar_morph
                 .as_ref()
                 .filter(|mo| mo.of(view.bar))
-                .map_or(view.bar.rect, |mo| outer(mo.panel(view.bar))),
+                .map_or(view.bar.rect, |mo| mo.panel(view.bar).whole_pixels()),
             bar_reach,
         )) || (view.bar.menu_open() && touches(grow_px(view.bar.menu.rect, bar_reach)))))
         || m.menu_ghost
@@ -2834,7 +2820,7 @@ fn paint_overlay_in(
     if let Some(strip) = view.strip {
         let strip_reach = dip_to_px(BAR_REACH_DIP, strip.scale_percent);
         if let Some(morph) = &m.toolbar_morph {
-            if touches(grow_px(outer(morph.panel(strip)), strip_reach)) {
+            if touches(grow_px(morph.panel(strip).whole_pixels(), strip_reach)) {
                 paint_strip_morph(p, morph, strip, view.dark, accent, view.backdrop, under);
             }
         } else if touches(grow_px(strip.rect, strip_reach)) {
@@ -2894,7 +2880,7 @@ fn paint_overlay_in(
         paint_flyout_in(p, f, view.dark, accent, view.focus, m, view.backdrop, under);
     }
     if let Some(m) = magnifier {
-        m.paint(p, Some((frozen_part, at)), view.dark, view.backdrop);
+        m.paint(p, view.dark, view.backdrop);
     }
     if let Some(l) = lens {
         l.paint(p, Some((frozen_part, at)), view.dark, view.backdrop);
@@ -2926,18 +2912,6 @@ fn paint_overlay_in(
     {
         let opacity = m.tooltip_fade.unwrap_or(1.0);
         paint_tooltip_with(p, t, view.dark, scale, opacity, view.backdrop);
-    }
-    if let Some(t) = hint {
-        paint_hint_with(
-            p,
-            t,
-            view.dark,
-            view.accent,
-            scale,
-            hint_opacity,
-            view.backdrop,
-            under,
-        );
     }
 }
 
@@ -3228,7 +3202,6 @@ pub fn prepare_overlay_with(
                     None,
                 );
             }
-            // The magnifier while selecting shows from the opening on: its shadow.
             crate::controls::prepare_magnifier(p, monitor.scale_percent, view.dark, view.backdrop);
             // The lens while selecting shows from the opening on (Ctrl held): its shadow.
             crate::controls::prepare_lens(p, monitor.scale_percent, view.dark, view.backdrop);
@@ -3528,8 +3501,6 @@ pub struct Footprint {
     /// Recording hand-off selection-frame exit fade opacity (by its bits), tracked only while
     /// fallback paints the exiting selection frame on `marks`.
     exiting_marks_fade: Option<u32>,
-    /// A hash of the start-over hint and its opacity, and its area, shadow included.
-    hint: Option<(u64, Rect)>,
     /// The Text extractor's part.
     extractor: Option<ExtractorPrint>,
     /// Scan text's glow: its turn, width and opacity, by their bits.
@@ -3705,7 +3676,7 @@ fn words_area(t: &TextPrint) -> Option<Rect> {
         right: r.right + o.x,
         bottom: r.bottom + o.y,
     };
-    grow_px(outer(placed), TEXT_LAYER_REACH_PX + 1).intersect(&t.clip)
+    grow_px(placed.whole_pixels(), TEXT_LAYER_REACH_PX + 1).intersect(&t.clip)
 }
 
 /// Adds the parts where Scan text's highlights changed from `a` to `b`: when only the
@@ -3891,7 +3862,7 @@ fn bar_acrylic_areas(view: &OverlayView<'_>, shape: &Shape<'_>) -> [Option<Rect>
         let dy = toolbar_offset(g, clip, e.slide).abs().ceil() as i32;
         pad_y(g.rect, dy, true)
     });
-    let slot_record_morph = m.record_morph.as_ref().map(|mo| outer(mo.panel()));
+    let slot_record_morph = m.record_morph.as_ref().map(|mo| mo.panel().whole_pixels());
     if view.exiting {
         return [
             None,
@@ -3920,7 +3891,7 @@ fn bar_acrylic_areas(view: &OverlayView<'_>, shape: &Shape<'_>) -> [Option<Rect>
             .bar_morph
             .as_ref()
             .filter(|mo| mo.of(b))
-            .map_or(b.rect, |mo| outer(mo.panel(b)));
+            .map_or(b.rect, |mo| mo.panel(b).whole_pixels());
         pad_y(rect, bar_slide, bar_sliding)
     });
     let slot_menu = bar
@@ -3930,7 +3901,7 @@ fn bar_acrylic_areas(view: &OverlayView<'_>, shape: &Shape<'_>) -> [Option<Rect>
         let rect = m
             .toolbar_morph
             .as_ref()
-            .map_or(strip.rect, |mo| outer(mo.panel(strip)));
+            .map_or(strip.rect, |mo| mo.panel(strip).whole_pixels());
         let dy = m.toolbar_entrance.as_ref().map_or(0, |e| {
             toolbar_offset(strip, clip, e.slide).abs().ceil() as i32
         });
@@ -3952,7 +3923,7 @@ fn bar_acrylic_areas(view: &OverlayView<'_>, shape: &Shape<'_>) -> [Option<Rect>
         .bar_morph
         .as_ref()
         .filter(|mo| bar.is_none() || !mo.of(view.bar))
-        .map(|mo| outer(mo.panel(view.bar)));
+        .map(|mo| mo.panel(view.bar).whole_pixels());
     let slot_toolbar_morph = m
         .toolbar_morph
         .as_ref()
@@ -3987,19 +3958,9 @@ fn grow_px(r: Rect, by: i32) -> Rect {
     }
 }
 
-/// The pixels `r` touches.
-fn outer(r: RectF) -> Rect {
-    Rect {
-        left: r.left.floor() as i32,
-        top: r.top.floor() as i32,
-        right: r.right.ceil() as i32,
-        bottom: r.bottom.ceil() as i32,
-    }
-}
-
 /// Where a label (the size label, the Window-mode message) at `r` paints, shadow included.
 fn label_area(r: RectF) -> Rect {
-    grow_px(outer(r), LABEL_SHADOW_PX + 1)
+    grow_px(r.whole_pixels(), LABEL_SHADOW_PX + 1)
 }
 
 const BAR_AREAS: usize = 16;
@@ -4021,12 +3982,6 @@ fn outline_area(code: Rect, scale: u32) -> Rect {
     grow_px(code, dip_to_px(CODE_OUTLINE_DIP, scale).max(1) + 1)
 }
 
-/// Where the start-over or zones breadcrumb hint paints, shadow included.
-fn hint_area(view: &OverlayView<'_>) -> Option<Rect> {
-    let reach = crate::controls::hint_shadow_reach_px(view.bar.scale_percent);
-    view.markup.hint.map(|t| grow_px(t.rect, reach))
-}
-
 /// Per-slot `(look_hash, area_with_shadow)` for every panel in [`BAR_AREAS`], isolating
 /// each bar, menu, strip, flyout, tooltip, key tips, ghost and morph so changing one slot
 /// never dirties the others.
@@ -4037,7 +3992,7 @@ fn bar_slots(
 ) -> [Option<(u64, Rect)>; BAR_AREAS] {
     let reach = dip_to_px(BAR_REACH_DIP, view.bar.scale_percent);
     let m = view.motion;
-    let entrance = |e: &crate::controls::Entrance| (e.opacity.to_bits(), e.slide.to_bits());
+    let entrance = |e: &crate::controls::Appear| (e.opacity.to_bits(), e.slide.to_bits());
     let has_id = |controls: &[Control], id: ControlId| controls.iter().any(|c| c.id == id);
     // With `value_apart`, the colour picker's value is left to [`Footprint::bar_value`]: a
     // live colour that changes repaints the value alone, not the whole bar and its shadow.
@@ -4113,8 +4068,8 @@ fn bar_slots(
         morph.to.hash(&mut h);
         morph.state.hash(&mut h);
         morph.t.to_bits().hash(&mut h);
-        let morph_reach = dip_to_px(BAR_REACH_DIP, morph.to.scale_percent);
-        (h.finish(), grow_px(outer(morph.panel()), morph_reach))
+        let reach = dip_to_px(BAR_REACH_DIP, morph.to.scale_percent);
+        (h.finish(), grow_px(morph.panel().whole_pixels(), reach))
     });
 
     if view.exiting {
@@ -4152,7 +4107,7 @@ fn bar_slots(
             hash_bar_motion(&mo.from.controls, view.focus, &mut h);
             (mo.t.to_bits(), mo.fade.to_bits()).hash(&mut h);
         }
-        let rect = morph.map_or(b.rect, |mo| outer(mo.panel(b)));
+        let rect = morph.map_or(b.rect, |mo| mo.panel(b).whole_pixels());
         (h.finish(), grow_px(rect, reach))
     });
 
@@ -4186,7 +4141,7 @@ fn bar_slots(
         let rect = m
             .toolbar_morph
             .as_ref()
-            .map_or(strip.rect, |mo| outer(mo.panel(strip)));
+            .map_or(strip.rect, |mo| mo.panel(strip).whole_pixels());
         (h.finish(), grow_px(rect, strip_reach))
     });
 
@@ -4274,10 +4229,13 @@ fn bar_slots(
         .bar_morph
         .as_ref()
         .filter(|mo| bar.is_none() || !mo.of(view.bar))
-        .map(|morph| {
+        .map(|mo| {
             let mut h = DefaultHasher::new();
-            (morph.from.rect, morph.t.to_bits(), morph.fade.to_bits()).hash(&mut h);
-            (h.finish(), grow_px(outer(morph.panel(view.bar)), reach))
+            (mo.from.rect, mo.t.to_bits(), mo.fade.to_bits()).hash(&mut h);
+            (
+                h.finish(),
+                grow_px(mo.panel(view.bar).whole_pixels(), reach),
+            )
         });
 
     // 14: Standing toolbar morph when `view.strip` is absent.
@@ -4318,7 +4276,7 @@ fn bar_slots(
 /// How far the bars' menus, flyouts and bars are in their appearing or going, into `h`
 /// (what a ghost shows does not change while it fades: its look stands for it).
 pub fn motion_hash(m: &Motion, h: &mut DefaultHasher) {
-    let entrance = |e: &crate::controls::Entrance| (e.opacity.to_bits(), e.slide.to_bits());
+    let entrance = |e: &crate::controls::Appear| (e.opacity.to_bits(), e.slide.to_bits());
     m.menu_reveal.map(f32::to_bits).hash(h);
     m.menu_fade.map(f32::to_bits).hash(h);
     m.menu_ghost
@@ -4550,7 +4508,7 @@ pub fn footprint(view: &OverlayView<'_>) -> Footprint {
                 MarksGhost::Selection(_) => 2,
             };
             (kind, opacity.to_bits()).hash(&mut h);
-            (h.finish(), outer(g.rect()))
+            (h.finish(), g.rect().whole_pixels())
         }),
         drawing,
         text,
@@ -4578,12 +4536,6 @@ pub fn footprint(view: &OverlayView<'_>) -> Footprint {
             .exiting_marks_fade
             .filter(|&f| view.exiting && view.markup.selection_on_marks && f > 0.0)
             .map(f32::to_bits),
-        hint: view.markup.hint.and_then(|t| {
-            let mut h = DefaultHasher::new();
-            t.hash(&mut h);
-            view.motion.hint_fade.map(f32::to_bits).hash(&mut h);
-            Some((h.finish(), hint_area(view)?))
-        }),
         extractor: view.markup.extractor.map(|e| ExtractorPrint {
             glow: e
                 .glow
@@ -4687,8 +4639,6 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
                     .chain(&now.toast)
                     .chain(&before.notice)
                     .chain(&now.notice)
-                    .chain(&before.hint)
-                    .chain(&now.hint)
                     .map(|(_, r)| *r),
             );
         }
@@ -4774,7 +4724,7 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
             match mark {
                 Mark::None => {}
                 Mark::Rect(rect) | Mark::Light(rect) => {
-                    parts.extend(ring_outside(*rect, glow));
+                    parts.extend(grow_px(*rect, glow).bands_around(Some(*rect)));
                 }
                 Mark::Points(stroke) => parts.push(grow_px(stroke.bounds, glow)),
             }
@@ -4790,9 +4740,6 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
                 );
             }
         }
-    }
-    if before.hint != now.hint {
-        parts.extend(before.hint.iter().chain(&now.hint).map(|(_, r)| *r));
     }
     if before.extractor != now.extractor
         || ((before.extractor.is_some() || now.extractor.is_some()) && before.mark != now.mark)
@@ -4810,7 +4757,7 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
         let glow = glow_reach_px(now.whole.scale);
         for m in [&before.mark, &now.mark] {
             if let Mark::Rect(rect) = m {
-                parts.extend(ring_outside(*rect, glow));
+                parts.extend(grow_px(*rect, glow).bands_around(Some(*rect)));
             }
         }
     }
@@ -4870,7 +4817,11 @@ fn extractor_parts(
         || (a.1 != b.1 && (ea.and_then(|e| e.glow).is_some() || eb.and_then(|e| e.glow).is_some()))
     {
         let glow = glow_reach_px(scale);
-        parts.extend(rects.clone().flat_map(|r| ring_outside(*r, glow)));
+        parts.extend(
+            rects
+                .clone()
+                .flat_map(|r| grow_px(*r, glow).bands_around(Some(*r))),
+        );
     }
     let lines_changed = ea.map(|e| (e.lines, e.marks && e.lines.is_some()))
         != eb.map(|e| (e.lines, e.marks && e.lines.is_some()));
@@ -5056,11 +5007,13 @@ pub(crate) fn drawing_content_bounds(d: &DrawingView<'_>) -> Option<Rect> {
     // A draft includes its grips even with animation disabled. During
     // fade-out only the empty frame survives the caption commit.
     let mut bounds = match d.in_progress {
-        Some(snip_draw::Object::Text(t)) => Some(outer(t.edit_bounds())),
-        _ => d.caption_frame.map(|(frame, _)| outer(frame.edit_bounds())),
+        Some(snip_draw::Object::Text(t)) => Some(t.edit_bounds().whole_pixels()),
+        _ => d
+            .caption_frame
+            .map(|(frame, _)| frame.edit_bounds().whole_pixels()),
     };
     let mut add = |o: &snip_draw::Object| {
-        let r = outer(snip_draw::bounds(o));
+        let r = snip_draw::bounds(o).whole_pixels();
         bounds = Some(bounds.map_or(r, |a| a.union(&r)));
     };
     for (id, o) in d.doc.objects() {
@@ -5219,27 +5172,6 @@ fn mark_hole(mark: &Mark) -> Option<Rect> {
         Mark::Points(stroke) if stroke.closed => Some(stroke.bounds),
         Mark::None | Mark::Points(_) => None,
     }
-}
-
-/// The band `reach` wide just outside `r`: four rectangles round it.
-fn ring_outside(r: Rect, reach: i32) -> [Rect; 4] {
-    let o = grow_px(r, reach);
-    [
-        Rect { bottom: r.top, ..o },
-        Rect { top: r.bottom, ..o },
-        Rect {
-            left: o.left,
-            top: r.top,
-            right: r.left,
-            bottom: r.bottom,
-        },
-        Rect {
-            left: r.right,
-            top: r.top,
-            right: o.right,
-            bottom: r.bottom,
-        },
-    ]
 }
 
 /// Bands extending `out_reach` outside and `inner_reach` inside the edge of `r`.
@@ -6363,7 +6295,7 @@ fn snap_guides_area(r: Rect, guides: SnapGuides, scale: u32) -> Option<Rect> {
     let mut area = Rect::default();
     let (tails, len) = snap_tail_specs(r, guides, &px);
     for tail in &tails[..len] {
-        area = area.union(&grow_px(outer(tail.rect), 2));
+        area = area.union(&grow_px(tail.rect.whole_pixels(), 2));
     }
     let east = guides.corner.x >= guides.anchor.x;
     let south = guides.corner.y >= guides.anchor.y;
@@ -6568,7 +6500,7 @@ mod tests {
                 rect(l - 5, t + 3, l + 7, b + 9),
             ];
             for hole in holes {
-                let bands = bands_around(monitor, Some(hole));
+                let bands = monitor.bands_around(Some(hole));
                 let cover = band_cover(&bands, monitor);
                 for y in t..b {
                     for x in l..r {
@@ -6585,7 +6517,7 @@ mod tests {
             // No hole, or one on another monitor: the first band is the whole monitor.
             let other = rect(r + 10, t, r + 50, b);
             for hole in [None, Some(other), Some(rect(l, t, l, b))] {
-                let bands = bands_around(monitor, hole);
+                let bands = monitor.bands_around(hole);
                 assert_eq!(bands[0], monitor);
                 assert!(bands[1..].iter().all(Rect::is_empty), "{bands:?}");
             }

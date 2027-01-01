@@ -296,7 +296,7 @@ impl Window {
         let exit_curve = if current >= 1.0 {
             curve.clone()
         } else {
-            curve.scaled(current)
+            curve.lerp(0.0, current)
         };
         self.stack.fade_hint(&exit_curve, Duration::ZERO)?;
         self.hint.opacity = None;

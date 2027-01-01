@@ -615,6 +615,7 @@ fn draw_faded<'a>(
         p.opacity_within(bounds, alpha, paint);
     }
 }
+
 /// Paints a Start bar (`from`) morphing in place into the counting record bar (`to`) inside
 /// the already-clipped morphing acrylic pill `panel` at eased progress `t` (`0.0..=1.0`).
 ///

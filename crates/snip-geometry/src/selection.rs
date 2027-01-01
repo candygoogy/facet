@@ -81,6 +81,16 @@ pub enum Region {
     Path(ClosedPath),
 }
 
+impl Region {
+    /// The rectangle enclosing the selected pixels.
+    pub fn bounds(&self) -> Rect {
+        match self {
+            Self::Rect(rect) => *rect,
+            Self::Path(path) => path.bounds(),
+        }
+    }
+}
+
 /// What the caller should do after an event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -129,6 +139,38 @@ enum Phase {
     /// Rectangle mode, keyboard selection ([`Selection::start_keyboard`]): the arrow keys
     /// move and resize this rectangle, inside the virtual bounds, until Enter selects it.
     Keyboard(Rect),
+}
+
+/// The handle within `reach` pixels of `p`, preferring the nearer edge on each axis.
+pub fn handle_at(r: Rect, p: Point, reach: i32) -> Option<Handle> {
+    let [x, y, reach] = [p.x, p.y, reach].map(i64::from);
+    let [left, top, right, bottom] = [r.left, r.top, r.right, r.bottom].map(i64::from);
+    if x < left - reach || x > right + reach || y < top - reach || y > bottom + reach {
+        return None;
+    }
+    let near = |a: i64, b: i64| (a - b).abs();
+    let horizontal = if near(x, left) <= reach && near(x, left) <= near(x, right) {
+        Some(Handle::W)
+    } else if near(x, right) <= reach {
+        Some(Handle::E)
+    } else {
+        None
+    };
+    let vertical = if near(y, top) <= reach && near(y, top) <= near(y, bottom) {
+        Some(Handle::N)
+    } else if near(y, bottom) <= reach {
+        Some(Handle::S)
+    } else {
+        None
+    };
+    match (horizontal, vertical) {
+        (Some(Handle::W), Some(Handle::N)) => Some(Handle::NW),
+        (Some(Handle::E), Some(Handle::N)) => Some(Handle::NE),
+        (Some(Handle::W), Some(Handle::S)) => Some(Handle::SW),
+        (Some(Handle::E), Some(Handle::S)) => Some(Handle::SE),
+        (Some(h), None) | (None, Some(h)) => Some(h),
+        _ => r.contains(p).then_some(Handle::Body),
+    }
 }
 
 /// The selection on the overlay, driven by pointer and key events.
@@ -794,40 +836,7 @@ impl Selection {
         let Some(Region::Rect(r)) = &self.region else {
             return None;
         };
-        let reach = i64::from(self.handle_px);
-        let (x, y) = (i64::from(p.x), i64::from(p.y));
-        let (left, top, right, bottom) = (
-            i64::from(r.left),
-            i64::from(r.top),
-            i64::from(r.right),
-            i64::from(r.bottom),
-        );
-        if x < left - reach || x > right + reach || y < top - reach || y > bottom + reach {
-            return None;
-        }
-        let near = |a: i64, b: i64| (a - b).abs();
-        let horizontal = if near(x, left) <= reach && near(x, left) <= near(x, right) {
-            Some(Handle::W)
-        } else if near(x, right) <= reach {
-            Some(Handle::E)
-        } else {
-            None
-        };
-        let vertical = if near(y, top) <= reach && near(y, top) <= near(y, bottom) {
-            Some(Handle::N)
-        } else if near(y, bottom) <= reach {
-            Some(Handle::S)
-        } else {
-            None
-        };
-        match (horizontal, vertical) {
-            (Some(Handle::W), Some(Handle::N)) => Some(Handle::NW),
-            (Some(Handle::E), Some(Handle::N)) => Some(Handle::NE),
-            (Some(Handle::W), Some(Handle::S)) => Some(Handle::SW),
-            (Some(Handle::E), Some(Handle::S)) => Some(Handle::SE),
-            (Some(h), None) | (None, Some(h)) => Some(h),
-            _ => r.contains(p).then_some(Handle::Body),
-        }
+        handle_at(*r, p, self.handle_px)
     }
 
     fn idle(&mut self, ev: Pointer, p: Point) -> Outcome {

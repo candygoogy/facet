@@ -80,7 +80,7 @@ impl State {
                     self.panel_value(id, n as u8);
                 }
             } else if matches!(act, Some(Act::Press | Act::Toggle)) {
-                self.click_flyout(id, crate::overlay_window::centre_of_rect(r));
+                self.click_flyout(id, r.centre());
             }
             return;
         }

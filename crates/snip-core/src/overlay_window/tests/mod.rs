@@ -12,7 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::{WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
 
 use super::fade::{entrance_curve, exit_curve, fades_out, over_opacity};
 use super::paint::{marks_times, present_decision};
-use super::scan::{centre_of_rect as centre_of, qr_outline};
+use super::scan::qr_outline;
 use super::*;
 use crate::markup::Strip;
 use crate::text_actions::{DRAG_TO_SELECT, redacted_rects};
@@ -977,7 +977,7 @@ fn click_menu(overlay: &mut Overlay, item: snip_render::TextMenuItem) {
             .controls
             .iter()
             .find(|c| c.id == ControlId::TextMenu(item));
-        centre_of(c.unwrap().rect)
+        c.unwrap().rect.centre()
     };
     click_at(overlay, p);
 }

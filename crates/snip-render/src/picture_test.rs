@@ -81,6 +81,24 @@ fn swap_red_blue(bytes: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+/// Writes `docs\images\<name>.png` only when `SNIP_README_STILLS=1`.
+/// Regenerate the ignored stills with both commands and inspect each before committing.
+///
+/// `SNIP_README_STILLS=1 cargo test -p snip-render --test all readme_stills -- --ignored`
+///
+/// `SNIP_README_STILLS=1 cargo test -p snip-core --lib readme_stills -- --ignored`
+pub fn write_readme_still(name: &str, b: &Bitmap) {
+    if std::env::var_os("SNIP_README_STILLS").is_none_or(|v| v != "1") {
+        return;
+    }
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/images")
+        .join(format!("{name}.png"));
+    if let Err(e) = write_picture(&path, b) {
+        panic!("cannot write {}: {e}", path.display());
+    }
+}
+
 /// Writes `b` to `path` as a PNG, for pictures a person looks at (previews).
 pub fn write_picture(path: &Path, b: &Bitmap) -> Result<(), String> {
     if let Some(dir) = path.parent() {

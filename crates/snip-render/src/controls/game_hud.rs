@@ -767,6 +767,7 @@ impl GameHudClock {
             morphing: matches!(state.shape, ShapeSource::CollapseBlend(_)),
         })
     }
+
     fn snapshot_finish_morph(
         &self,
         metrics: &GameHudMetrics,

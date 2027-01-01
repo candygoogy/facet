@@ -1,7 +1,6 @@
 //! Clipboard, PNG and JPEG encoding, file names and saving.
 
 pub mod clipboard;
-mod com;
 pub mod drag;
 pub mod encode;
 pub mod names;
@@ -24,7 +23,7 @@ pub use open::{
     supported_extension,
 };
 pub use save::{
-    SaveOutcome, SaveStage, UniqueFile, encode_for_file, format_of, save_as_dialog_in,
-    save_encoded, save_gif_dialog, save_trim_dialog, save_video_dialog, sweep_leftovers,
-    write_unique, write_unique_tracked,
+    LEFTOVER_AGE, SaveOutcome, SaveStage, UniqueFile, encode_for_file, format_of,
+    save_as_dialog_in, save_encoded, save_gif_dialog, save_trim_dialog, save_video_dialog,
+    sweep_leftovers, sweep_leftovers_by, write_unique, write_unique_tracked,
 };

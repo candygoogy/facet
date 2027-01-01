@@ -401,9 +401,3 @@ pub fn paint_crop_with(p: &mut Painter<'_>, picture: Rect, crop: Rect, scale: u3
         crate::overlay::paint_selection_marks(p, crop, scale, look.grow, look.marks);
     }
 }
-
-/// How far the crop's marks reach outside its rectangle, in pixels: what to repaint
-/// around it when it changes.
-pub fn crop_marks_reach(scale: u32) -> i32 {
-    crate::overlay::selection_marks_reach(scale)
-}

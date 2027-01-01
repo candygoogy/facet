@@ -1,16 +1,14 @@
 //! The guide's stills of the wheel stepping between a picture on a page and the column
 //! around it, painted off-screen over the made-up page of
-//! [`crate::editor_window::readme_stills`]. How to regenerate: see its `write_still`.
+//! [`crate::editor_window::readme_stills`]. See [`write_readme_still`] to regenerate.
 
 use super::super::zones::breadcrumb;
 use super::*;
-use crate::editor_window::readme_stills::{
-    ACCENT, SCALE, on_photo, page_parts, paint_page, write_still,
-};
+use crate::editor_window::readme_stills::{ACCENT, SCALE, on_photo, page_parts, paint_page};
 use snip_geometry::{Bitmap, ZoneLevel, ZoneScale};
 use snip_render::{
     Backend, MarkupView, Motion, OverlayView, capture_bar, dim_for_theme, hint_at_zone,
-    hint_runs_width, paint_highlight, paint_overlay,
+    hint_runs_width, paint_highlight, paint_overlay, paint_overlay_hint, write_readme_still,
 };
 
 /// The monitor and the page's corner on it, in pixels.
@@ -84,20 +82,18 @@ fn readme_stills_wheel() {
             backdrop: &snip_render::Backdrop::new(dim),
             transparency: true,
             exiting: false,
-            markup: MarkupView {
-                hint: Some(&hint),
-                ..MarkupView::default()
-            },
+            markup: MarkupView::default(),
         };
         let mut p = t.begin().unwrap();
         paint_overlay(&mut p, &frozen, &view);
+        paint_overlay_hint(&mut p, &frozen, &view, &hint);
         // The compositor's zone line, which lies between the dim and the breadcrumb.
         paint_highlight(&mut p, zone.rect, SCALE, dim, false);
         let label = RectF::from(hint.rect);
         p.clip_round_rect(label, 4.0 * SCALE as f32 / 100.0, |p| {
-            paint_overlay(p, &frozen, &view);
+            paint_overlay_hint(p, &frozen, &view, &hint);
         });
         p.finish().unwrap();
-        write_still(name, &cut(&t.read_back().unwrap(), page));
+        write_readme_still(name, &cut(&t.read_back().unwrap(), page));
     }
 }

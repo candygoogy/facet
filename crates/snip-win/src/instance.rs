@@ -477,7 +477,8 @@ fn window_thread(
 ) {
     SLOT.with_borrow_mut(|s| *s = Some(slot));
     SIGN.with_borrow_mut(|s| *s = sign);
-    match create_window(class, Some(instance_proc), true) {
+    // SAFETY: The instance class always uses this static procedure and thread-local state.
+    match unsafe { create_window(class, Some(instance_proc), true) } {
         Ok(hwnd) => {
             let _ = ready.send(Ok(hwnd.0 as isize));
             schedule_sign(hwnd);

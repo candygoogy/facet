@@ -20,7 +20,6 @@ use windows::Win32::Media::MediaFoundation::{
     MF_SOURCE_READERF_STREAMTICK, MF_TRANSCODE_CONTAINERTYPE, MFSampleExtension_CleanPoint,
     MFTranscodeContainerType_MPEG4, MFVideoFormat_H264,
 };
-use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use windows::core::HSTRING;
 
@@ -64,27 +63,7 @@ impl<'a> Destination<'a> {
 /// Renames `from` to `to` in the same folder, failing (`AlreadyExists`) rather than
 /// replacing a file at `to`.
 pub fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
-    let (from_w, to_w) = (
-        HSTRING::from(long_form(from).as_os_str()),
-        HSTRING::from(long_form(to).as_os_str()),
-    );
-    // SAFETY: both strings are NUL-terminated and live through the call. Without
-    // MOVEFILE_REPLACE_EXISTING the move fails when `to` exists.
-    unsafe { MoveFileExW(&from_w, &to_w, MOVEFILE_WRITE_THROUGH) }
-        .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xffff))
-}
-
-/// `path` in Windows' extended-length form (`\\?\...`) near or past `MAX_PATH`, which plain
-/// Win32 calls such as `MoveFileExW` need; shorter paths as they are.
-fn long_form(path: &Path) -> PathBuf {
-    const SHORT: usize = 240;
-    if path.as_os_str().len() < SHORT {
-        return path.to_path_buf();
-    }
-    match (path.parent().map(std::fs::canonicalize), path.file_name()) {
-        (Some(Ok(folder)), Some(name)) => folder.join(name),
-        _ => path.to_path_buf(),
-    }
+    snip_win::move_new(from, to, true)
 }
 
 /// A temporary beside `path`, named `~<name>.<pid>-<n>.<extension>`. Uses `~facet`

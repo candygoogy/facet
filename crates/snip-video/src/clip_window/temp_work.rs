@@ -337,34 +337,11 @@ pub(crate) fn temp_owner(file_name: &str) -> Option<u32> {
     pid.parse().ok()
 }
 
-/// How long a temporary has gone unwritten before the sweep takes it for a leftover. Its
-/// process id is this PC's: on a folder another PC uses too (a share), a process of that
-/// PC with the same id may be writing it, and a file being written is never this old.
-const LEFTOVER_AGE: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
-
 /// Removes from `folder` the temporaries left by a process of Facet's known to have ended
 /// (`ended` tells; killed or crashed during a remux, a trim or an export) and last written
-/// more than [`LEFTOVER_AGE`] ago. Returns how many went.
+/// more than [`snip_output::LEFTOVER_AGE`] ago. Returns how many went.
 pub fn sweep_leftovers(folder: &Path, ended: &dyn Fn(u32) -> bool) -> usize {
-    let Ok(entries) = std::fs::read_dir(folder) else {
-        return 0;
-    };
-    let mut removed = 0;
-    for entry in entries.filter_map(Result::ok) {
-        let name = entry.file_name();
-        let Some(pid) = temp_owner(&name.to_string_lossy()) else {
-            continue;
-        };
-        let is_file = entry.file_type().is_ok_and(|t| t.is_file());
-        let old = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= LEFTOVER_AGE));
-        if is_file && old && ended(pid) && std::fs::remove_file(entry.path()).is_ok() {
-            removed += 1;
-        }
-    }
-    removed
+    snip_output::sweep_leftovers_by(folder, ended, |name| temp_owner(&name.to_string_lossy()))
 }
 
 #[cfg(test)]
@@ -469,7 +446,7 @@ not toml = = ="
             Some(std::process::id())
         );
         let dir = TestDir::new("sweep");
-        let long_ago = std::time::SystemTime::now() - LEFTOVER_AGE * 2;
+        let long_ago = std::time::SystemTime::now() - snip_output::LEFTOVER_AGE * 2;
         for name in [
             "clip.mp4",
             "~clip.mp4.11-0.facet-tmp",

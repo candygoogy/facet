@@ -32,23 +32,26 @@ fn plain_name(name: &str) -> bool {
     if name.ends_with([' ', '.']) || name.chars().any(|c| c < ' ' || r#"<>:"/\|?*"#.contains(c)) {
         return false;
     }
-    let base = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end()
-        .to_ascii_uppercase();
-    if matches!(
-        base.as_str(),
-        "CON" | "NUL" | "PRN" | "AUX" | "CONIN$" | "CONOUT$"
-    ) || base
-        .strip_prefix("COM")
-        .or_else(|| base.strip_prefix("LPT"))
-        .is_some_and(|s| matches!(s, "¹" | "²" | "³") || matches!(s.as_bytes(), [b'1'..=b'9']))
+    let base = name.split('.').next().unwrap_or_default().trim_end();
+    !name.is_empty() && !is_dos_device_name(base)
+}
+
+/// Checks a file's base name after the caller has stripped its extension and trailing spaces.
+pub fn is_dos_device_name(name: &str) -> bool {
+    if name.eq_ignore_ascii_case("CON")
+        || name.eq_ignore_ascii_case("PRN")
+        || name.eq_ignore_ascii_case("AUX")
+        || name.eq_ignore_ascii_case("NUL")
+        || name.eq_ignore_ascii_case("CONIN$")
+        || name.eq_ignore_ascii_case("CONOUT$")
     {
-        return false;
+        return true;
     }
-    !name.is_empty()
+    let Some((port, number)) = name.split_at_checked(3) else {
+        return false;
+    };
+    (port.eq_ignore_ascii_case("COM") || port.eq_ignore_ascii_case("LPT"))
+        && (matches!(number.as_bytes(), [b'1'..=b'9']) || matches!(number, "¹" | "²" | "³"))
 }
 
 /// Keep a single file name, never a path. Allow for the numbered copy and

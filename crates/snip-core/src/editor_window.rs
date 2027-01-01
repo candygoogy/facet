@@ -61,12 +61,12 @@ use snip_render::{
     Magnifier, Motion, PaintList, Painter, Renderer, TEXT_LAYER_REACH_PX, Target, TextMenuItem,
     ToastAnchor, ToastKind, ToastMessage, ToastSide, ToastText, Tooltip, ViewTransform, WordLines,
     bar_appearing, bar_toast, cells_around, chip_tooltip, command_row_min_height,
-    command_row_min_width, crop_marks_reach, editor_picker_bar, flatten_image, magnifier,
-    measure_toast_text, paint_bar_toast, paint_bar_with, paint_canvas_faded, paint_chip_with,
-    paint_command_row, paint_crop_with, paint_flyout_with, paint_list, paint_picture_edge_faded,
-    paint_picture_shadow, paint_selection_frame, paint_text_layer_faded, paint_tooltip_tabular,
-    paint_tooltip_with, start_flatten_image, toast_gone, toast_leaves, toast_moving, tooltip_above,
-    tooltip_for,
+    command_row_min_width, editor_picker_bar, flatten_image, magnifier, measure_toast_text,
+    paint_bar_toast, paint_bar_with, paint_canvas_faded, paint_chip_with, paint_command_row,
+    paint_crop_with, paint_flyout_with, paint_list, paint_picture_edge_faded, paint_picture_shadow,
+    paint_selection_frame, paint_text_layer_faded, paint_tooltip_tabular, paint_tooltip_with,
+    selection_marks_reach, start_flatten_image, toast_gone, toast_leaves, toast_moving,
+    tooltip_above, tooltip_for,
 };
 use snip_settings::{ImageFormat, PickerCopyFormat};
 use snip_text::{QR_TEXT_COPIED, Recognised, WordIndex};
@@ -1270,20 +1270,11 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn grow(r: Rect, by: i32) -> Rect {
-    Rect {
-        left: r.left - by,
-        top: r.top - by,
-        right: r.right + by,
-        bottom: r.bottom + by,
-    }
-}
-
 /// What a QR chip's fade layer has to hold: its panel and the panel's shadow, which paints
 /// up to 33 DIP past it at any scale; `reach` is [`SHADOW_REACH_DIP`] in pixels, as the
 /// chips' repainted areas have it. A layer left unbounded is made as large as the canvas.
 fn chip_layer(c: &Chip, reach: i32) -> RectF {
-    RectF::from(grow(c.rect, reach))
+    RectF::from(c.rect.grow(reach))
 }
 
 fn single_layout(client: Size, scale: u32) -> Result<Layout, WinError> {
@@ -3591,12 +3582,7 @@ impl State {
                 x: at.x.floor() as i32,
                 y: at.y.floor() as i32,
             };
-            let bounds = Rect {
-                left: 0,
-                top: 0,
-                right: self.client.w as i32,
-                bottom: self.client.h as i32,
-            };
+            let bounds = self.client_rect();
             let (pixels, origin) = self.painted(px);
             let mut cells = cells_around(&pixels, origin, px);
             // Only the loupe needs opaque swatches. Leave empty cells clear.
@@ -3771,12 +3757,7 @@ impl State {
             return;
         }
         let kind = self.context_kind();
-        let anchor = Rect {
-            left: p.x,
-            top: p.y,
-            right: p.x + 1,
-            bottom: p.y + 1,
-        };
+        let anchor = Rect::pixel(p);
         self.markup.show_flyout(kind, anchor, &self.layout);
     }
 
@@ -4312,7 +4293,7 @@ impl State {
         let prepared = target.begin().and_then(|mut p| {
             // Each once at its place, fully transparent: nothing shows.
             for c in chips {
-                p.clip(RectF::from(grow(c.rect, reach)), |p| {
+                p.clip(RectF::from(c.rect.grow(reach)), |p| {
                     p.opacity_within(chip_layer(c, reach), 0.0, |p| {
                         paint_chip_with(p, c, None, dark, accent, backdrop, &[]);
                     });
@@ -4373,7 +4354,7 @@ impl State {
     /// Where highlights `h` paint, in window pixels: round all their words, in the canvas.
     fn highlights_area(&self, h: &Highlights) -> Option<Rect> {
         let r = self.words_view(h.origin).to_target(h.lines.area()?);
-        grow(r, TEXT_LAYER_REACH_PX + 1).intersect(&self.canvas())
+        r.grow(TEXT_LAYER_REACH_PX + 1).intersect(&self.canvas())
     }
 
     /// A press (`start`) or a drag to `p` in Scan text mode: the press selects the word
@@ -4848,12 +4829,7 @@ impl State {
         if self.picker.is_some() || self.picker_leaving.is_some() {
             return;
         }
-        let client = Rect {
-            left: 0,
-            top: 0,
-            right: self.client.w as i32,
-            bottom: self.client.h as i32,
-        };
+        let client = self.client_rect();
         // As it opens: no colour yet.
         let mut bar = editor_picker_bar(
             client,
@@ -4887,7 +4863,7 @@ impl State {
         let backdrop = &self.picker_backdrop;
 
         let reach = dip_to_px(SHADOW_REACH_DIP, self.scale);
-        let place = RectF::from(grow(bar.rect, reach));
+        let place = RectF::from(bar.rect.grow(reach));
         let prepared = target.begin().and_then(|mut p| {
             // Its entrance fades in a layer: one at its place, fully transparent, so
             // Direct2D has the layer's surface before the first frame needs it. Nothing
@@ -4921,12 +4897,7 @@ impl State {
 
     /// The picker's bar for the window's size and the colour, format and toggle now.
     fn new_picker_bar(&self) -> Bar {
-        let client = Rect {
-            left: 0,
-            top: 0,
-            right: self.client.w as i32,
-            bottom: self.client.h as i32,
-        };
+        let client = self.client_rect();
         editor_picker_bar(
             client,
             self.scale,
@@ -5015,7 +4986,7 @@ impl State {
     /// Where the picker's bar that went still paints at `now`, its shadow and slide with it.
     fn picker_ghost_area(&self, motion: &BarAnimations, now: Instant) -> Option<Rect> {
         let (bar, _) = motion.bar_ghost(now)?;
-        Some(grow(bar.rect, self.px(SHADOW_REACH_DIP)))
+        Some(bar.rect.grow(self.px(SHADOW_REACH_DIP)))
     }
 
     /// Virtual-key `vk` for the picker's bar, as the overlay's takes it ([`bar_key`]),
@@ -6727,14 +6698,7 @@ impl State {
     /// The area under the toast its acrylic reads: where it rests, grown by the blur's
     /// reach (three standard deviations), inside the window.
     fn toast_scene_area(&self) -> Option<Rect> {
-        let t = self.toast_shown()?;
-        let client = Rect {
-            left: 0,
-            top: 0,
-            right: self.client.w as i32,
-            bottom: self.client.h as i32,
-        };
-        grow(t.rest, self.px(ACRYLIC_REACH_DIP)).intersect(&client)
+        self.sample_area(self.toast_shown()?.rest)
     }
 
     /// What decides the picture of the canvas in `area` under a panel, besides the drawing,
@@ -6792,7 +6756,7 @@ impl State {
         if k.bar.menu_open() || k.motion.menu_closing(self.frame_now()) {
             r = r.union(&k.bar.menu.rect);
         }
-        Some(grow(r, self.px(SHADOW_REACH_DIP)))
+        Some(r.grow(self.px(SHADOW_REACH_DIP)))
     }
 
     /// The area under the picker's bar and its menu (open or not) its acrylic reads, grown
@@ -6803,14 +6767,7 @@ impl State {
 
     /// [`State::picker_scene_area`] of the picker's bar `bar`.
     fn picker_scene_area_of(&self, bar: &Bar) -> Option<Rect> {
-        let client = Rect {
-            left: 0,
-            top: 0,
-            right: self.client.w as i32,
-            bottom: self.client.h as i32,
-        };
-        let r = bar.rect.union(&bar.menu.rect);
-        grow(r, self.px(ACRYLIC_REACH_DIP)).intersect(&client)
+        self.sample_area(bar.rect.union(&bar.menu.rect))
     }
 
     /// Paints what the window shows under the picker's bar and its menu off-screen, for
@@ -6964,12 +6921,7 @@ impl State {
         let Some(target) = self.resting else {
             return;
         };
-        let bounds = Rect {
-            left: 0,
-            top: 0,
-            right: self.client.w as i32,
-            bottom: self.client.h as i32,
-        };
+        let bounds = self.client_rect();
         let shown = match target {
             // A QR chip's Copy says what it copies.
             TipTarget::Chip(id) => self
@@ -7049,7 +7001,7 @@ impl State {
         let reach = self.px(SHADOW_REACH_DIP);
         let area = chips
             .iter()
-            .map(|c| grow(c.rect, reach))
+            .map(|c| c.rect.grow(reach))
             .reduce(|a, b| a.union(&b))?;
         Some(print_of(&(chips, self.scan.shared.chip_hover), area))
     }
@@ -7071,7 +7023,10 @@ impl State {
                 .changed(a.selected, b.selected, a.hovered, b.hovered)
                 .into_iter()
                 .filter_map(|band| {
-                    grow(place.to_target(band), TEXT_LAYER_REACH_PX).intersect(&canvas)
+                    place
+                        .to_target(band)
+                        .grow(TEXT_LAYER_REACH_PX)
+                        .intersect(&canvas)
                 })
                 .collect();
         }
@@ -7349,7 +7304,7 @@ impl State {
             ) {
                 if current != previous {
                     for p in [current, previous].into_iter().flatten() {
-                        parts.push(grow(p.rect, reach));
+                        parts.push(p.rect.grow(reach));
                     }
                 }
             }
@@ -7362,7 +7317,7 @@ impl State {
             );
             if now.flyout != last.flyout {
                 for (f, _) in [&now.flyout, &last.flyout].into_iter().flatten() {
-                    self.parts.push(grow(f.rect, reach));
+                    self.parts.push(f.rect.grow(reach));
                 }
             }
             changed(&mut self.parts, now.tooltip, last.tooltip, reach);
@@ -7391,7 +7346,7 @@ impl State {
                 }
             }
             if now.crop != last.crop {
-                let reach = crop_marks_reach(self.scale);
+                let reach = selection_marks_reach(self.scale);
                 match (now.crop, last.crop) {
                     // A crop moved: its marks and the dim between where it was and is.
                     (Some(a), Some(b)) => {
@@ -7401,7 +7356,7 @@ impl State {
                     }
                     // The crop tool on or off: the dim over the whole picture.
                     _ => {
-                        let r = grow(self.shown().whole_pixels(), reach);
+                        let r = self.shown().whole_pixels().grow(reach);
                         self.under.push(r);
                         self.parts.push(r);
                     }
@@ -7440,14 +7395,14 @@ impl State {
                 let area = self.sample_area(rect);
                 if self.canvas_scene_stale(area, self.pinned_scene.as_ref(), &under) {
                     self.pinned_scene = area.and_then(|r| self.flyout_sample(r));
-                    self.parts.push(grow(rect, reach));
+                    self.parts.push(rect.grow(reach));
                 }
             }
             if let Some(rect) = self.markup.flyout.as_ref().map(|f| f.rect)
                 && self.canvas_scene_stale(self.scene_area(), self.flyout_scene.as_ref(), &under)
             {
                 self.make_flyout_scene();
-                self.parts.push(grow(rect, reach));
+                self.parts.push(rect.grow(reach));
             }
             if self.toast.is_some()
                 && self.canvas_scene_stale(
@@ -7834,14 +7789,14 @@ impl State {
         }
         // A flyout still opening: its area again at the display's next frame.
         if let (Some(f), Some(_)) = (&self.markup.flyout, self.flyout_reveal()) {
-            let r = grow(f.rect, self.px(SHADOW_REACH_DIP));
+            let r = f.rect.grow(self.px(SHADOW_REACH_DIP));
             self.parts.push(r);
             self.deferred = true;
         }
         // The same for one that closed while it fades out; its acrylic goes after it.
         match self.flyout_motion.ghost(now) {
             Some((g, _)) => {
-                self.parts.push(grow(g.rect, self.px(SHADOW_REACH_DIP)));
+                self.parts.push(g.rect.grow(self.px(SHADOW_REACH_DIP)));
                 self.deferred = true;
             }
             None if self.markup.flyout.is_none() => self.flyout_scene = None,
@@ -7870,7 +7825,7 @@ impl State {
                 let reach = self.px(SHADOW_REACH_DIP);
                 let ghost = motion.ghost(now).map(|(t, _)| t.rect);
                 for r in live.as_ref().map(|t| t.rect).into_iter().chain(ghost) {
-                    self.parts.push(grow(r, reach));
+                    self.parts.push(r.grow(reach));
                 }
                 self.deferred = true;
             }
@@ -7886,10 +7841,8 @@ impl State {
         if self.flyout_looks.running(now)
             && let Some(f) = &self.markup.flyout
         {
-            self.parts.push(grow(
-                self.flyout_looks.paint_bounds(f),
-                self.px(SHADOW_REACH_DIP),
-            ));
+            let bounds = self.flyout_looks.paint_bounds(f);
+            self.parts.push(bounds.grow(self.px(SHADOW_REACH_DIP)));
             self.deferred = true;
         }
         if self.spot_running(now) {
@@ -7906,7 +7859,7 @@ impl State {
                         && self.markup.doc.crop().is_none() =>
                 {
                     self.parts
-                        .extend(crop_bands(c, c, crop_marks_reach(self.scale)));
+                        .extend(crop_bands(c, c, selection_marks_reach(self.scale)));
                 }
                 _ => self.parts.push(self.canvas()),
             }
@@ -7938,11 +7891,11 @@ impl State {
         if self.chips_motion.running(now) {
             let reach = self.px(SHADOW_REACH_DIP);
             for (c, _) in self.chips_motion.ghosts(now) {
-                self.parts.push(grow(c.rect, reach));
+                self.parts.push(c.rect.grow(reach));
             }
             for c in &self.scan.chips {
                 if self.chips_motion.live(c, now).is_some() {
-                    self.parts.push(grow(c.rect, reach));
+                    self.parts.push(c.rect.grow(reach));
                 }
             }
             self.deferred = true;
@@ -8012,13 +7965,8 @@ impl State {
     }
 
     fn sample_area(&self, rect: Rect) -> Option<Rect> {
-        let client = Rect {
-            left: 0,
-            top: 0,
-            right: self.client.w as i32,
-            bottom: self.client.h as i32,
-        };
-        grow(rect, self.px(ACRYLIC_REACH_DIP)).intersect(&client)
+        rect.grow(self.px(ACRYLIC_REACH_DIP))
+            .intersect(&self.client_rect())
     }
 
     /// Paints what the window shows under the open flyout (and round it, by the blur's reach),
@@ -8114,12 +8062,7 @@ impl State {
 
     /// Paints `parts` (window pixels; all of it with `None`) into `target`.
     fn paint_into(&self, target: &mut Target, parts: Option<&[Rect]>) -> Result<(), WinError> {
-        let client = Rect {
-            left: 0,
-            top: 0,
-            right: self.client.w as i32,
-            bottom: self.client.h as i32,
-        };
+        let client = self.client_rect();
         let areas: Vec<Rect> = match parts {
             Some(p) => p.iter().filter_map(|r| r.intersect(&client)).collect(),
             None => vec![client],
@@ -8177,12 +8120,12 @@ impl State {
             // the row.
             p.clip(RectF::from(bar.rect), |p| {
                 if let Some((ghost, a)) = self.row_motion.ghost(now) {
-                    bar_appearing(p, ghost.scale_percent, Some(a.into()), |p| {
+                    bar_appearing(p, ghost.scale_percent, Some(a), |p| {
                         let settled = &Motion::SETTLED;
                         paint_command_row(p, &ghost, self.dark, self.accent, None, settled);
                     });
                 }
-                let entering = self.row_motion.live(now).map(Into::into);
+                let entering = self.row_motion.live(now);
                 let looks = self.row_looks.motion(now);
                 bar_appearing(p, bar.scale_percent, entering, |p| {
                     let (dark, accent) = (self.dark, self.accent);
@@ -8192,7 +8135,7 @@ impl State {
         }
         // The colour picker's bar that went, fading out and sliding up over its acrylic.
         if let Some((ghost, e)) = self.picker_leaving.as_ref().and_then(|m| m.bar_ghost(now))
-            && area.intersect(&grow(ghost.rect, reach)).is_some()
+            && area.intersect(&ghost.rect.grow(reach)).is_some()
         {
             let behind = self
                 .picker_scene
@@ -8216,8 +8159,8 @@ impl State {
         }
         // The colour picker's bar over the canvas and its toast, under the flyouts.
         if let Some(k) = &self.picker
-            && (area.intersect(&grow(k.bar.rect, reach)).is_some()
-                || (k.bar.menu_open() && area.intersect(&grow(k.bar.menu.rect, reach)).is_some()))
+            && (area.intersect(&k.bar.rect.grow(reach)).is_some()
+                || (k.bar.menu_open() && area.intersect(&k.bar.menu.rect.grow(reach)).is_some()))
         {
             let behind = self.picker_scene.as_ref().map(FlyoutScene::behind);
             paint_bar_with(
@@ -8414,7 +8357,7 @@ impl State {
             {
                 let full = self.full();
                 let (whole, whole_px) = (self.on_screen(full), self.on_screen(full).whole_pixels());
-                let bounds = grow(whole_px, self.px(PICTURE_SHADOW_REACH_DIP));
+                let bounds = whole_px.grow(self.px(PICTURE_SHADOW_REACH_DIP));
                 let dim_only = CropLook {
                     dim: 1.0,
                     grow: 0.0,
@@ -8478,7 +8421,7 @@ impl State {
     fn paint_over_canvas(&self, p: &mut Painter<'_>, area: Rect) {
         let reach = dip_to_px(SHADOW_REACH_DIP, self.scale);
         if let Some(strip) = self.markup.pinned_format()
-            && area.intersect(&grow(strip.rect, reach)).is_some()
+            && area.intersect(&strip.rect.grow(reach)).is_some()
         {
             let behind = self.pinned_scene.as_ref().map(FlyoutScene::behind);
             paint_flyout_with(
@@ -8495,7 +8438,7 @@ impl State {
         // A flyout that closed fades out and slides back, over its acrylic while no other
         // flyout has taken it.
         if let Some((g, t)) = self.flyout_motion.ghost(self.frame_now())
-            && area.intersect(&grow(g.rect, reach)).is_some()
+            && area.intersect(&g.rect.grow(reach)).is_some()
         {
             let behind = self
                 .flyout_scene
@@ -8515,7 +8458,7 @@ impl State {
         }
         if let Some(f) = &self.markup.flyout
             && area
-                .intersect(&grow(self.flyout_looks.paint_bounds(f), reach))
+                .intersect(&self.flyout_looks.paint_bounds(f).grow(reach))
                 .is_some()
         {
             let mut motion = match self.flyout_appear() {
@@ -8539,26 +8482,26 @@ impl State {
         if let Some(view) = self.magnifier_fade.view(self.magnifier.as_ref(), now)
             && area.intersect(&view.magnifier.area()).is_some()
         {
-            view.paint(p, None, self.dark, &self.backdrop);
+            view.paint(p, self.dark, &self.backdrop);
         }
         if let Some((t, a)) = self.tip_motion.ghost(now)
-            && area.intersect(&grow(t.rect, reach)).is_some()
+            && area.intersect(&t.rect.grow(reach)).is_some()
         {
             paint_tooltip_with(p, &t, self.dark, self.scale, a.opacity, &self.backdrop);
         }
         if let Some(t) = &self.tooltip
-            && area.intersect(&grow(t.rect, reach)).is_some()
+            && area.intersect(&t.rect.grow(reach)).is_some()
         {
             let opacity = self.tip_motion.live(now).map_or(1.0, |a| a.opacity);
             paint_tooltip_with(p, t, self.dark, self.scale, opacity, &self.backdrop);
         }
         if let Some((t, a)) = self.zoom_chip_motion.ghost(now)
-            && area.intersect(&grow(t.rect, reach)).is_some()
+            && area.intersect(&t.rect.grow(reach)).is_some()
         {
             paint_tooltip_tabular(p, &t, self.dark, self.scale, a.opacity, &self.backdrop);
         }
         if let Some(t) = &self.zoom_chip
-            && area.intersect(&grow(t.rect, reach)).is_some()
+            && area.intersect(&t.rect.grow(reach)).is_some()
         {
             let opacity = self.zoom_chip_motion.live(now).map_or(1.0, |a| a.opacity);
             paint_tooltip_tabular(p, t, self.dark, self.scale, opacity, &self.backdrop);
@@ -11533,12 +11476,7 @@ mod tests {
         let (shown, wanted) = {
             let s = e.state.borrow();
             let bar = s.markup.shown_toolbar().unwrap();
-            let bounds = Rect {
-                left: 0,
-                top: 0,
-                right: s.client.w as i32,
-                bottom: s.client.h as i32,
-            };
+            let bounds = s.client_rect();
             (
                 s.tooltip.clone(),
                 tooltip_for(bar, ControlId::Highlighter, bounds),
@@ -12372,12 +12310,7 @@ mod tests {
         let tip = {
             let s = e.state.borrow();
             let k = s.picker.as_ref().unwrap();
-            let bounds = Rect {
-                left: 0,
-                top: 0,
-                right: s.client.w as i32,
-                bottom: s.client.h as i32,
-            };
+            let bounds = s.client_rect();
             tooltip_for(&k.bar, HexValue, bounds).unwrap().text
         };
         assert_eq!(tip, snip_render::COPIED_TIP);
@@ -13182,7 +13115,7 @@ mod tests {
         assert!(s.crop_motion.running(Instant::now()));
         assert!(s.deferred, "its next frame waits for the display");
         let c = s.crop_on_screen().unwrap();
-        let bands = crop_bands(c, c, crop_marks_reach(s.scale));
+        let bands = crop_bands(c, c, selection_marks_reach(s.scale));
         assert!(bands.iter().all(|b| s.parts.contains(b)), "{:?}", s.parts);
         assert!(!s.parts.contains(&s.canvas()), "not the whole canvas");
         // Landed: the frame painted then shows the marks in full and asks for no other.

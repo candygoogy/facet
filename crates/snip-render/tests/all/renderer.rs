@@ -535,7 +535,7 @@ fn a_frame_presented_by_parts_keeps_the_rest_of_the_frame_before() {
 }
 
 /// A layered window's picture is a DirectComposition surface: painted and shown (a commit)
-/// like any target, resized, with no frame statistics, no parts and no read-back. A hidden
+/// like any target, fixed in size, with no frame statistics, no parts and no read-back. A hidden
 /// window, never shown.
 #[test]
 fn a_layered_windows_picture_is_a_surface() {
@@ -567,18 +567,16 @@ fn a_layered_windows_picture_is_a_surface() {
         .unwrap();
         let (mut picture, _marks, layers) = r.for_layered_window(hwnd.0 as isize, 0.5).unwrap();
         assert_eq!(picture.size(), Size { w: 64, h: 32 });
-        for size in [Size { w: 64, h: 32 }, Size { w: 80, h: 40 }] {
-            picture.resize(size).unwrap();
-            let mut p = picture.begin().unwrap();
-            p.clear(WHITE);
-            p.clip(rectf(4.0, 4.0, 20.0, 20.0), |p| {
-                p.fill_rect(rectf(0.0, 0.0, 80.0, 40.0), RED);
-            });
-            p.finish().unwrap();
-            picture.present().unwrap();
-            layers.commit().unwrap();
-        }
-        assert_eq!(picture.size(), Size { w: 80, h: 40 });
+        assert!(picture.resize(Size { w: 80, h: 40 }).is_err());
+        assert_eq!(picture.size(), Size { w: 64, h: 32 });
+        let mut p = picture.begin().unwrap();
+        p.clear(WHITE);
+        p.clip(rectf(4.0, 4.0, 20.0, 20.0), |p| {
+            p.fill_rect(rectf(0.0, 0.0, 80.0, 40.0), RED);
+        });
+        p.finish().unwrap();
+        picture.present().unwrap();
+        layers.commit().unwrap();
         assert!(picture.frame_waitable().is_none());
         let surface = picture.is_surface();
         assert!(picture.swap_sample().is_none() && picture.last_frame_shown().is_none());
@@ -602,10 +600,10 @@ fn a_layered_windows_picture_is_a_surface() {
     assert!(surface);
 }
 
-/// Studio Vignette layers set bands, switch cached dark/light surfaces, resize the
-/// monitor transform, and clear bands cleanly on a hidden window.
+/// Studio Vignette layers set bands, switch cached dark/light surfaces and clear bands
+/// on a hidden window.
 #[test]
-fn layers_vignette_bands_theme_and_size_commit_cleanly() {
+fn layers_vignette_bands_and_theme_commit_cleanly() {
     use snip_render::DIM_DARK_CENTER;
     use std::sync::mpsc;
     let (tx, rx) = mpsc::channel();
@@ -670,7 +668,6 @@ fn layers_vignette_bands_theme_and_size_commit_cleanly() {
         assert!(!layers.set_dim_theme(true).unwrap());
         assert!(layers.set_dim_theme(false).unwrap());
         assert!(!layers.set_dim_theme(false).unwrap());
-        layers.set_dim_size(Size { w: 128, h: 64 }).unwrap();
         layers.commit().unwrap();
         layers.set_bands(None).unwrap();
         assert_eq!(layers.bands(), [None; 4]);

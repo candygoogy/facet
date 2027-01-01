@@ -253,6 +253,7 @@ pub(super) fn trigger_actions<E: gpui::StatefulInteractiveElement>(
         }
     })
 }
+
 impl PopupSlot {
     pub(crate) fn new(cx: &mut App) -> PopupSlot {
         PopupSlot {

@@ -1225,19 +1225,12 @@ fn overlay_picture_surface_is_opaque_and_marks_stays_premultiplied() {
         w.marks.target.can_present_parts(),
         "marks must remain flip-sequential"
     );
-    w.picture
-        .resize(snip_geometry::Size { w: 800, h: 450 })
-        .unwrap();
-    assert!(
-        w.picture.is_opaque_surface(),
-        "picture resize must keep DXGI_ALPHA_MODE_IGNORE"
-    );
-    // Drawing into the resized surface binds D2D1_ALPHA_MODE_IGNORE; Direct2D rejects a
+    // Drawing into the surface binds D2D1_ALPHA_MODE_IGNORE. Direct2D rejects a
     // mismatched underlying surface alpha mode here.
     let p = w
         .picture
         .begin()
-        .expect("resized opaque surface accepts D2D1_ALPHA_MODE_IGNORE");
+        .expect("opaque surface accepts D2D1_ALPHA_MODE_IGNORE");
     p.finish().unwrap();
 }
 

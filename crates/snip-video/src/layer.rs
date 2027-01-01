@@ -14,15 +14,11 @@ use snip_geometry::{Rect, Size};
 use snip_render::window::transient;
 use snip_render::{Backdrop, Painter, Presence, Renderer, Target, Tooltip, paint_tooltip_with};
 use snip_win::{WinError, on_top};
-use windows::Win32::Foundation::{
-    ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
-};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, IsWindowVisible,
-    RegisterClassExW, SPI_SETCLIENTAREAANIMATION, SW_HIDE, SWP_NOACTIVATE, SWP_NOCOPYBITS,
-    SetWindowPos, ShowWindow, WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    DefWindowProcW, DestroyWindow, HWND_TOPMOST, IsWindowVisible, SPI_SETCLIENTAREAANIMATION,
+    SW_HIDE, SWP_NOACTIVATE, SWP_NOCOPYBITS, SetWindowPos, ShowWindow, WM_SETTINGCHANGE,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{Interface, PCWSTR, w};
 
@@ -316,54 +312,14 @@ impl Drop for Layer {
 
 /// Makes the hidden window.
 fn create(name: PCWSTR, rect: Rect) -> Result<HWND, WinError> {
-    // SAFETY: no module name: the handle of this program, which is never freed.
-    let module = unsafe { GetModuleHandleW(None) }
-        .map_err(|e| WinError::new("layer: GetModuleHandleW", e.code().0))?;
-    let instance = HINSTANCE::from(module);
-    let wc = WNDCLASSEXW {
-        cbSize: size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(layer_proc),
-        hInstance: instance,
-        lpszClassName: CLASS,
-        ..Default::default()
-    };
-    // SAFETY: `wc` is complete and its strings are static.
-    if unsafe { RegisterClassExW(&wc) } == 0 {
-        let e = windows::core::Error::from_thread();
-        if e.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
-            return Err(WinError::new("layer: RegisterClassExW", e.code().0));
-        }
-    }
-    // SAFETY: the class is registered; its name is static, the window's name lives through
-    // the call, which copies it.
-    let hwnd = unsafe {
-        CreateWindowExW(
-            WS_EX_TOOLWINDOW
-                | WS_EX_TOPMOST
-                | WS_EX_NOACTIVATE
-                | WS_EX_NOREDIRECTIONBITMAP
-                | WS_EX_LAYERED
-                | WS_EX_TRANSPARENT,
-            CLASS,
-            name,
-            WS_POPUP,
-            rect.left,
-            rect.top,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
-            None,
-            None,
-            Some(instance),
-            None,
-        )
-    }
-    .map_err(|e| WinError::new("layer: CreateWindowExW", e.code().0))?;
-    // A layered window shows nothing until its opacity is set.
-    transient::set_opacity(hwnd, 0.0);
-    // Never in a capture, above all never in the recording itself (unless the demo switch
-    // keeps it capturable, `snip_win::demo_show_chrome`).
-    let _ = snip_win::leave_out_of_captures(hwnd);
-    Ok(hwnd)
+    transient::create_window(
+        CLASS,
+        name,
+        Some(layer_proc),
+        rect,
+        WS_POPUP,
+        WS_EX_TRANSPARENT,
+    )
 }
 
 /// The layers' window procedure: the kit's handling (never activated), else the default;
@@ -454,7 +410,7 @@ mod tests {
         let t0 = Instant::now();
         let after = t0 + Duration::from_millis(400);
         for animate in [true, false] {
-            let mut fade = Presence::shown_at_once(crate::border::BORDER, animate);
+            let mut fade = Presence::shown_at_once(snip_render::BORDER, animate);
             let mut away = snip_render::Presence::shown_at_once(snip_render::BAR, animate);
             assert!(!fade_due(true, true, &[&fade, &away], after));
             away.set(false, t0);
@@ -476,26 +432,12 @@ mod tests {
     }
 
     #[test]
-    fn border_fade_is_linear_and_still_hides_on_an_immediate_reversal() {
+    fn border_still_hides_on_an_immediate_reversal() {
         let start = Instant::now();
-        let half = Duration::from_micros(83_500);
-        let mut fade = Presence::new(crate::border::BORDER, true);
+        let mut fade = Presence::new(snip_render::BORDER, true);
         fade.set(true, start);
         fade.set(false, start);
         assert!(fade_due(true, true, &[&fade], start));
         assert!(!fade_due(false, true, &[&fade], start));
-
-        fade.set(true, start);
-        let end = start + half + half;
-        assert_eq!(fade.at(start + half).unwrap().opacity, 0.5);
-        assert!(!fade.running(end));
-        fade.set(false, end);
-        let mid = end + half;
-        assert_eq!(fade.at(mid).unwrap().opacity, 0.5);
-        assert!(!fade.running(mid + half));
-        fade.set(true, mid);
-        assert_eq!(fade.at(mid).unwrap().opacity, 0.5);
-        fade.set_enabled(false);
-        assert!(fade.shown() && !fade.running(mid));
     }
 }

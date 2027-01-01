@@ -8,7 +8,7 @@ use snip_geometry::{Mode, Rect, Region, WindowInfo};
 use snip_render::{ControlId, ToastKind, capture_bar};
 
 use super::extractor::ToastOn;
-use super::{OverlayResult, SessionMode, State, region_bounds};
+use super::{OverlayResult, SessionMode, State};
 use crate::record_flow::RecordSelection;
 
 /// The selection modes offered for recording, as Snipping Tool's:
@@ -43,7 +43,7 @@ pub(crate) fn record_selection(
             bounds: w.bounds,
         });
     }
-    let bounds = region_bounds(region);
+    let bounds = region.bounds();
     let (_, part) = recording_zone(bounds, &monitors)?;
     zone_is_recordable(part.size()).then_some(RecordSelection::Zone {
         zone: bounds,
@@ -166,7 +166,7 @@ impl State {
             self.apply(outcome);
             return;
         }
-        if let Some(bounds) = s.selection.region().map(region_bounds) {
+        if let Some(bounds) = s.selection.region().map(Region::bounds) {
             if video || s.keeps_selection() {
                 s.markup
                     .set_picked_window(s.selection.picked_window().map(|w| w.bounds));
@@ -229,7 +229,7 @@ impl State {
         // A window's record bar goes by the whole window, as the helper places it.
         let recorded = match &selection {
             RecordSelection::Window { bounds, .. } => *bounds,
-            RecordSelection::Zone { .. } => region_bounds(&region),
+            RecordSelection::Zone { .. } => region.bounds(),
         };
         let morph_target = (!quiet_game && s.markup.shown_toolbar().is_some()).then(|| {
             s.markup

@@ -1703,11 +1703,7 @@ impl ControlBar {
                 self.rest = None;
             }
         }
-        let opacity = match self.tip_presence.at(now) {
-            Some(a) => a.opacity,
-            None if self.tip_presence.shown() => 1.0,
-            None => 0.0,
-        };
+        let opacity = self.tip_presence.opacity(now);
         if let Some((local, layer)) = self.tip.as_mut() {
             if opacity <= 0.0 {
                 layer.hide();

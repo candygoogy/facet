@@ -425,7 +425,14 @@ fn a_freeform_scan_reads_white_outside_the_shape_and_drops_words_outside_it() {
     // The shape's bounds, from 100,90.
     let bounds = {
         let state = overlay.state.borrow();
-        region_bounds(state.session.as_ref().unwrap().selection.region().unwrap())
+        state
+            .session
+            .as_ref()
+            .unwrap()
+            .selection
+            .region()
+            .unwrap()
+            .bounds()
     };
     assert_eq!((bounds.left, bounds.top), (100, 90));
     assert_eq!(job.picture.size, bounds.size());
@@ -682,7 +689,7 @@ fn a_scan_that_finds_nothing_shows_the_shared_toast_beyond_the_toolbar_away_from
         super::super::extractor::session_toast(s, s.toast.as_ref(), &state.layout, now).unwrap();
     let toolbar = s.markup.shown_toolbar().unwrap().rect;
     assert_eq!(toast.anchor.bar, toolbar);
-    let selection = super::super::region_bounds(s.selection.region().unwrap());
+    let selection = s.selection.region().unwrap().bounds();
     let away = if toolbar.top >= selection.bottom {
         snip_render::ToastSide::Below
     } else {

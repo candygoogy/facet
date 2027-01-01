@@ -377,11 +377,11 @@ impl StagedToast {
 const ENTRANCE_FRAMES: usize = 128;
 /// Maximum consecutive compositor frames to defer painting while waiting for a waitable
 /// swap-chain signal before painting anyway so a hidden/occluded surface never stalls.
-const MAX_FRAME_DEFERS: u8 = 2;
+pub const MAX_FRAME_DEFERS: u8 = 2;
 
 /// Decides whether a stale transient frame should paint on this tick, capping defers at
 /// [`MAX_FRAME_DEFERS`].
-fn should_paint_frame(ready: bool, deferred: &mut u8) -> bool {
+pub fn should_paint_frame(ready: bool, deferred: &mut u8) -> bool {
     if ready || *deferred >= MAX_FRAME_DEFERS {
         *deferred = 0;
         true
@@ -813,7 +813,7 @@ impl Toast {
     /// wait on for its next frame (the frame clock's, asked for its next tick; empty without
     /// one, then wait a short while); `None` while it holds or once it is closed. Wait on it
     /// with the message queue, then call [`Toast::on_frame`].
-    pub fn frame_waits(&self) -> Option<transient::FrameWaits> {
+    pub fn frame_waits(&self) -> Option<Option<HANDLE>> {
         let gone = self.gone.as_ref().is_some_and(|g| g.frame_due());
         (self.frame_due() || gone).then(transient::request_frame)
     }

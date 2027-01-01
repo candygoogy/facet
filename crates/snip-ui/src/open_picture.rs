@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use gpui::{Bounds, Hsla, Pixels, Point, SharedString, Window, fill, point, px, size};
+use snip_geometry::format_commas;
 use snip_ipc::OpenFailure;
 
 use crate::theme::{Palette, RADIUS_CONTROL};
@@ -229,19 +230,6 @@ pub fn short_file_name(name: &str) -> String {
     }
     let prefix: String = name.chars().take(MAX_FILE_NAME_CHARS - 1).collect();
     format!("{prefix}\u{2026}")
-}
-
-/// Formats `n` with ASCII thousands separators (`30,000`).
-pub fn format_commas(n: u32) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 /// Computes the drop frame's current `(x, y, w, h)` in sheet coordinates at expansion `t`

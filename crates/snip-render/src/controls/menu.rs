@@ -81,12 +81,7 @@ impl TextMenuKind {
 /// are [`ControlId::TextMenu`]; it is a [`Flyout`] of kind [`FlyoutKind::TextMenu`],
 /// painted and hit-tested as every flyout is.
 pub fn text_menu(kind: TextMenuKind, at: Point, bounds: Rect, scale_percent: u32) -> Flyout {
-    let anchor = Rect {
-        left: at.x,
-        top: at.y,
-        right: at.x + 1,
-        bottom: at.y + 1,
-    };
+    let anchor = Rect::pixel(at);
     flyout(
         FlyoutKind::TextMenu(kind),
         anchor,

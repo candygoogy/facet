@@ -29,7 +29,7 @@ pub use pin::{
 };
 pub use rect::{Point, PointF, Rect, RectF, Size, add_part, dip_to_px};
 pub use selection::{
-    Handle, MIN_DRAG_PX, Mode, Outcome, Pointer, Region, SelKey, Selection, WindowInfo,
+    Handle, MIN_DRAG_PX, Mode, Outcome, Pointer, Region, SelKey, Selection, WindowInfo, handle_at,
 };
 pub use zones::{
     BAR_LEVEL_SIDE_DIP, DEFAULT_LEVEL_AREA_DIP2, DEFAULT_LEVEL_SIDE_DIP, ITEM_GROUP, LAYOUT_GROUP,
@@ -37,6 +37,19 @@ pub use zones::{
     NEAR_RECT_PX, OccludeScratch, RawPart, Zone, ZoneKind, ZoneLevel, ZoneScale, ZoneTree,
     clip_parts_to_ancestors, is_group, occlude_rect_at, occlude_rects, zone_large_enough,
 };
+
+/// Formats `n` with ASCII thousands separators (`30,000`).
+pub fn format_commas(n: u32) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
 
 #[cfg(test)]
 mod fixtures {

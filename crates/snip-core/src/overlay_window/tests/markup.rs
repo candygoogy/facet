@@ -617,13 +617,12 @@ fn changing_mode_while_drawing_a_first_black_box() {
             .flyout
             .as_ref()
             .unwrap();
-        centre_of(
-            f.controls
-                .iter()
-                .find(|c| c.id == ControlId::BlurLookBlackBox)
-                .unwrap()
-                .rect,
-        )
+        f.controls
+            .iter()
+            .find(|c| c.id == ControlId::BlurLookBlackBox)
+            .unwrap()
+            .rect
+            .centre()
     };
     click_at(&mut o, black);
     if o.state

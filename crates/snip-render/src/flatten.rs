@@ -76,7 +76,7 @@ pub fn start_flatten_image(
     out: &Region,
     keep: Option<ReadBack>,
 ) -> Result<Flattening, WinError> {
-    let bounds = bounds_of(out);
+    let bounds = out.bounds();
     let size = bounds.size();
     let (ready, reading) = if size.w == 0 || size.h == 0 {
         (Some(Bitmap::new(size)), None)
@@ -231,7 +231,7 @@ pub fn start_flatten_parts(
     out: &Region,
     keep: Option<ReadBack>,
 ) -> Result<Flattening, WinError> {
-    let bounds = bounds_of(out);
+    let bounds = out.bounds();
     let size = bounds.size();
     let (ready, reading) = if size.w == 0 || size.h == 0 {
         (Some(Bitmap::new(size)), None)
@@ -260,7 +260,7 @@ pub fn flatten_parts(
     doc: &Document,
     out: &Region,
 ) -> Result<Bitmap, WinError> {
-    let bounds = bounds_of(out);
+    let bounds = out.bounds();
     let mut work = start_flatten_parts(r, parts, doc, out, None)?;
     Ok(work.wait()?.unwrap_or_else(|| Bitmap::new(bounds.size())))
 }
@@ -322,13 +322,6 @@ fn paint_parts_into(
     paint_into(r, size, Some(&picture), doc, origin, bounds)
 }
 
-fn bounds_of(out: &Region) -> Rect {
-    match out {
-        Region::Rect(rc) => *rc,
-        Region::Path(path) => path.bounds(),
-    }
-}
-
 /// Copy the source while the graphics card finishes its painting. Read
 /// only the painted part back, without changing its transform or clip.
 fn read_marked(target: &Target, base: &Bitmap, bounds: Rect, area: Rect) -> Option<Bitmap> {
@@ -364,7 +357,7 @@ fn flatten_with(
     origin: Point,
     out: &Region,
 ) -> Result<Bitmap, WinError> {
-    let bounds = bounds_of(out);
+    let bounds = out.bounds();
     let size = bounds.size();
     if size.w == 0 || size.h == 0 {
         return Ok(Bitmap::new(size));
@@ -1306,7 +1299,7 @@ pub fn paint_capture(
     doc: Option<&Document>,
     out: &Region,
 ) -> Result<(), WinError> {
-    let bounds = bounds_of(out);
+    let bounds = out.bounds();
     // With a drawing, the flattening's own painting (blurs read what is under them), then
     // one copy of it; without, each part is copied straight in.
     let flat = match doc.filter(|d| d.picture_change() == PictureChange::Paint) {
