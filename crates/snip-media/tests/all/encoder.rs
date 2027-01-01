@@ -189,28 +189,20 @@ fn software_encoder_when_hardware_is_unavailable() {
 #[ignore = "media: needs the GPU encoder. Run `cargo test -p snip-media --test all encoder::left_out_frames_are_counter_gaps -- --ignored --exact`"]
 fn left_out_frames_are_counter_gaps() {
     let device = GraphicsDevice::new().unwrap();
-    let clip = Clip::new("gaps");
-    let mut writer = VideoWriter::create(&clip.0, SIZE, FPS, &device).unwrap();
-    write(&mut writer, &device, 130, |n| (50..60).contains(&n));
-    writer.finish().unwrap();
-    let r = inspect(&clip.0).unwrap();
-    assert_eq!(r.frames, 120, "{r:?}");
-    assert_eq!(r.counter_gaps, 10, "{r:?}");
-}
-
-#[test]
-#[ignore = "media: needs the GPU video processor and takes over 2 s. Run `cargo test -p snip-media --test all encoder::the_software_encoder_s_late_read_back_keeps_left_out_frames_as_gaps -- --ignored --exact`"]
-fn the_software_encoder_s_late_read_back_keeps_left_out_frames_as_gaps() {
-    // Software frames are read back with the next frame: the gaps and the last frame
-    // (read back at the finish) must still land where they belong.
-    let device = GraphicsDevice::new().unwrap();
-    let clip = Clip::new("software-gaps");
-    let mut writer = VideoWriter::create_without_hardware(&clip.0, SIZE, FPS, &device).unwrap();
-    write(&mut writer, &device, 130, |n| (50..60).contains(&n));
-    writer.finish().unwrap();
-    let r = inspect(&clip.0).unwrap();
-    assert_eq!(r.frames, 120, "{r:?}");
-    assert_eq!(r.counter_gaps, 10, "{r:?}");
+    for (case, software) in [("gaps", false), ("software-gaps", true)] {
+        let clip = Clip::new(case);
+        let mut writer = if software {
+            VideoWriter::create_without_hardware(&clip.0, SIZE, FPS, &device)
+        } else {
+            VideoWriter::create(&clip.0, SIZE, FPS, &device)
+        }
+        .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        write(&mut writer, &device, 130, |n| (50..60).contains(&n));
+        writer.finish().unwrap();
+        let r = inspect(&clip.0).unwrap();
+        assert_eq!(r.frames, 120, "{case}: {r:?}");
+        assert_eq!(r.counter_gaps, 10, "{case}: {r:?}");
+    }
 }
 
 #[test]

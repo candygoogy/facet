@@ -287,29 +287,16 @@ mod tests {
     }
 
     #[test]
-    fn records_win_shift_s() {
-        let mut r = Recorder::new(None);
-        let state = feed(
-            &mut r,
-            &[
-                RecorderEvent::KeyDown(LWIN),
-                RecorderEvent::KeyDown(SHIFT),
-                RecorderEvent::KeyDown(vk('S')),
-            ],
-        );
-        let RecorderState::Done(s) = state else {
-            panic!("not done: {state:?}");
-        };
-        assert_eq!(s.to_string(), "Win+Shift+S");
-    }
-
-    #[test]
-    fn function_key_alone_is_accepted() {
-        let mut r = Recorder::new(None);
-        assert_eq!(
-            r.on_event(RecorderEvent::KeyDown(F9)),
-            &RecorderState::Done(shortcut("F9"))
-        );
+    fn a_chord_or_a_function_key_finishes_the_shortcut() {
+        for (keys, expected) in [(&[LWIN, SHIFT, vk('S')][..], "Win+Shift+S"), (&[F9], "F9")] {
+            let events: Vec<_> = keys.iter().copied().map(RecorderEvent::KeyDown).collect();
+            let state = feed(&mut Recorder::new(None), &events);
+            let RecorderState::Done(key) = state else {
+                panic!("{expected}: {state:?}")
+            };
+            assert_eq!(key, shortcut(expected), "{expected}");
+            assert_eq!(key.to_string(), expected, "{keys:?}");
+        }
     }
 
     #[test]
@@ -368,11 +355,17 @@ mod tests {
     }
 
     #[test]
-    fn three_matching_keys_list_each_pair_once_in_file_order() {
+    fn print_screen_clashes_once_per_active_pair_in_file_order() {
         let mut s = Settings::default();
-        s.shortcuts.screenshot = PLAIN_PRINT_SCREEN;
-        s.shortcuts.take_print_screen = true;
         s.shortcuts.extra_screenshot = Some(PLAIN_PRINT_SCREEN);
+        s.shortcuts.take_print_screen = false;
+        assert!(conflicts(&s).is_empty());
+        s.shortcuts.take_print_screen = true;
+        assert_eq!(
+            conflicts(&s),
+            [("PrtScn".to_owned(), "extra_screenshot".to_owned())]
+        );
+        s.shortcuts.screenshot = PLAIN_PRINT_SCREEN;
         assert_eq!(
             conflicts(&s),
             [
@@ -381,19 +374,6 @@ mod tests {
                 ("PrtScn".to_owned(), "extra_screenshot".to_owned()),
             ]
         );
-    }
-
-    #[test]
-    fn plain_print_screen_clashes_while_facet_takes_it() {
-        let mut s = Settings::default();
-        s.shortcuts.take_print_screen = true;
-        s.shortcuts.extra_screenshot = Some(PLAIN_PRINT_SCREEN);
-        assert_eq!(
-            conflicts(&s),
-            [("PrtScn".to_owned(), "extra_screenshot".to_owned())]
-        );
-        s.shortcuts.take_print_screen = false;
-        assert!(conflicts(&s).is_empty());
     }
 
     #[test]

@@ -173,48 +173,40 @@ mod tests {
     }
 
     #[test]
-    fn commands_are_read() {
-        assert_eq!(parse_args(&[]), Ok(Open::Home));
-        assert_eq!(parse_args(&args("home")), Ok(Open::Home));
-        assert_eq!(parse_args(&args("settings")), Ok(Open::Settings(None)));
-        assert_eq!(
-            parse_args(&args("settings shortcuts")),
-            Ok(Open::Settings(Some(Page::Shortcuts)))
-        );
-        assert_eq!(parse_args(&args("first-run")), Ok(Open::FirstRun));
-        assert!(parse_args(&args("settings nowhere")).is_err());
-        assert!(parse_args(&args("settings general more")).is_err());
-        assert!(parse_args(&args("home settings")).is_err());
-        assert!(parse_args(&args("capture")).is_err());
-    }
-
-    #[test]
-    fn only_a_matching_install_can_ask_for_a_passive_home() {
+    fn only_window_commands_open_windows_and_only_this_version_announces_an_update() {
         let own = concat!("--after-update=", env!("CARGO_PKG_VERSION"));
-        assert_eq!(parse_ask(&args(own)), Ok(Ask::Updated));
-        assert!(
-            parse_args(&args(own)).is_err(),
-            "never an ordinary active window"
-        );
-        for wrong in [
+        for (words, expected) in [
+            ("", Ask::Open(Open::Home)),
+            ("home", Ask::Open(Open::Home)),
+            ("settings", Ask::Open(Open::Settings(None))),
+            (
+                "settings shortcuts",
+                Ask::Open(Open::Settings(Some(Page::Shortcuts))),
+            ),
+            ("first-run", Ask::Open(Open::FirstRun)),
+            ("warm", Ask::Warm),
+            ("cool", Ask::Cool),
+            (own, Ask::Updated),
+        ] {
+            assert_eq!(parse_ask(&args(words)), Ok(expected), "{words:?}");
+        }
+        for words in [own, "warm"] {
+            assert!(parse_args(&args(words)).is_err(), "{words}");
+        }
+        for words in [
+            "settings nowhere",
+            "settings general more",
+            "home settings",
+            "capture",
+            "warm home",
             "--after-update",
             "--after-update=",
             "--after-update=0.0.0",
             "--after-update=other",
+            &format!("{own} home"),
+            &format!("{own}0"),
         ] {
-            assert!(parse_ask(&args(wrong)).is_err(), "{wrong}");
+            assert!(parse_ask(&args(words)).is_err(), "{words}");
         }
-        assert!(parse_ask(&args(&format!("{own} home"))).is_err());
-        assert!(parse_ask(&args(&format!("{own}0"))).is_err());
-    }
-
-    #[test]
-    fn warm_is_read_beside_the_windows() {
-        assert_eq!(parse_ask(&args("warm")), Ok(Ask::Warm));
-        assert_eq!(parse_ask(&args("cool")), Ok(Ask::Cool));
-        assert_eq!(parse_ask(&args("home")), Ok(Ask::Open(Open::Home)));
-        assert_eq!(parse_ask(&[]), Ok(Ask::Open(Open::Home)));
-        assert!(parse_ask(&args("warm home")).is_err());
-        assert!(parse_args(&args("warm")).is_err(), "not a window");
     }
 }

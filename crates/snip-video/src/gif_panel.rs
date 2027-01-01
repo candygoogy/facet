@@ -583,45 +583,36 @@ mod tests {
         assert!(p.work_ended(9).is_none());
     }
 
-    /// The clock was set back since the earlier copies, so the GIF just written looks the
-    /// oldest: it stays, with the newest two of the others.
     #[test]
-    fn keep_newest_never_removes_the_gif_just_written() {
-        let dir = TestDir::new("gif-keep-written");
-        let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
-        for (i, name) in ["a.gif", "b.gif", "c.gif"].iter().enumerate() {
-            let f = std::fs::File::create(dir.join(name)).unwrap();
-            f.set_modified(ahead + std::time::Duration::from_secs(i as u64))
-                .unwrap();
-        }
-        let written = dir.join("Clip.gif");
-        std::fs::write(&written, b"GIF89a").unwrap();
-        keep_newest(&dir, COPIES_KEPT, &written);
-        let left = ["a.gif", "b.gif", "c.gif", "Clip.gif"].map(|n| dir.join(n).exists());
-        assert_eq!(left, [false, true, true, true]);
-    }
-
-    /// Of six GIFs, the newest three stay; other files are left alone.
-    #[test]
-    fn keep_newest_keeps_the_newest_gifs() {
-        let dir = TestDir::new("gif-keep");
-        let start = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
-        let names = ["a.gif", "b.GIF", "c.gif", "d.gif", "e.gif", "f.gif"];
-        for (i, n) in names.iter().enumerate() {
-            let p = dir.join(n);
-            let f = std::fs::File::create(&p);
-            assert!(f.is_ok());
-            if let Ok(f) = f {
-                let at = start + std::time::Duration::from_secs(60 * i as u64);
-                assert!(f.set_modified(at).is_ok());
+    fn the_written_gif_survives_even_when_older_than_the_other_copies() {
+        use std::time::{Duration, SystemTime};
+        for (tag, names, written, expected) in [
+            (
+                "gif-keep",
+                &["a.gif", "b.GIF", "c.gif", "d.gif", "e.gif", "f.gif"][..],
+                "f.gif",
+                &[false, false, false, true, true, true][..],
+            ),
+            (
+                "gif-keep-written",
+                &["Clip.gif", "a.gif", "b.gif", "c.gif"],
+                "Clip.gif",
+                &[true, false, true, true],
+            ),
+        ] {
+            let dir = TestDir::new(tag);
+            let start = SystemTime::now() - Duration::from_secs(600);
+            for (i, name) in names.iter().enumerate() {
+                let f = std::fs::File::create(dir.join(name)).unwrap();
+                f.set_modified(start + Duration::from_secs(60 * i as u64))
+                    .unwrap();
             }
+            let other = dir.join("notes.txt");
+            std::fs::write(&other, b"x").unwrap();
+            keep_newest(&dir, COPIES_KEPT, &dir.join(written));
+            let left: Vec<_> = names.iter().map(|n| dir.join(n).exists()).collect();
+            assert_eq!(left, expected, "{tag}");
+            assert!(other.exists(), "{tag}");
         }
-        let other = dir.join("notes.txt");
-        assert!(std::fs::write(&other, b"x").is_ok());
-        keep_newest(&dir, COPIES_KEPT, &dir.join("f.gif"));
-        let left: Vec<bool> = names.iter().map(|n| dir.join(n).exists()).collect();
-        let other_left = other.exists();
-        assert_eq!(left, [false, false, false, true, true, true]);
-        assert!(other_left);
     }
 }

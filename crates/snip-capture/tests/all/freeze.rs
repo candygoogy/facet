@@ -235,18 +235,6 @@ fn assert_pattern(b: &Bitmap, region: Rect, pattern: &Pattern) {
 }
 
 #[test]
-#[ignore = "desktop: captures the test pattern on screen. When the user is away, run `cargo test -p snip-capture --test all freeze::frozen_region_equals_the_pattern -- --ignored --exact`"]
-fn frozen_region_equals_the_pattern() {
-    let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
-    let layout = setup();
-    let pattern = Pattern::show(&layout);
-    let frozen = freeze(&device(), &layout).unwrap();
-    let region = region_on_first_monitor(&layout);
-    let b = read_region(&frozen, &Region::Rect(region)).unwrap();
-    assert_pattern(&b, region, &pattern);
-}
-
-#[test]
 #[ignore = "desktop: lists windows over the test pattern. When the user is away, run `cargo test -p snip-capture --test all freeze::window_snapshot_lists_the_pattern_window -- --ignored --exact`"]
 fn window_snapshot_lists_the_pattern_window() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
@@ -265,14 +253,21 @@ fn pointer_is_not_in_the_picture() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
     let layout = setup();
     let pattern = Pattern::show(&layout);
-    let m = layout.monitors()[0].bounds;
-    // SAFETY: plain call.
-    unsafe { SetCursorPos(m.left + 300, m.top + 250) }.unwrap();
-    thread::sleep(Duration::from_millis(100));
-    let frozen = freeze(&device(), &layout).unwrap();
-    let region = region_on_first_monitor(&layout);
-    let b = read_region(&frozen, &Region::Rect(region)).unwrap();
-    assert_pattern(&b, region, &pattern);
+    for move_pointer in [false, true] {
+        eprintln!("move_pointer={move_pointer}");
+        if move_pointer {
+            let m = layout.monitors()[0].bounds;
+            // SAFETY: plain call.
+            unsafe { SetCursorPos(m.left + 300, m.top + 250) }.unwrap();
+            thread::sleep(Duration::from_millis(100));
+        }
+        let frozen =
+            freeze(&device(), &layout).unwrap_or_else(|e| panic!("move={move_pointer}: {e:?}"));
+        let region = region_on_first_monitor(&layout);
+        let b = read_region(&frozen, &Region::Rect(region))
+            .unwrap_or_else(|e| panic!("move={move_pointer}: {e:?}"));
+        assert_pattern(&b, region, &pattern);
+    }
 }
 
 #[test]

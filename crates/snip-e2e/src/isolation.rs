@@ -20,18 +20,14 @@ mod tests {
         "2026-12-13T10:00:00Z  INFO system changes off: no Windows setting is changed\n";
 
     #[test]
-    fn only_the_child_on_the_test_pipe_can_confirm_isolation() {
+    fn only_the_child_with_a_complete_off_record_is_confirmed() {
         for child in [1, 42, u32::MAX] {
-            assert!(confirmed(child, Some(child), OFF));
-            assert!(!confirmed(child, None, OFF));
-            assert!(!confirmed(child, Some(child - 1), OFF));
+            for (pid, ok) in [(Some(child), true), (None, false), (Some(child - 1), false)] {
+                assert_eq!(confirmed(child, pid, OFF), ok, "child={child} pid={pid:?}");
+            }
         }
-    }
-
-    #[test]
-    fn ready_or_a_partial_log_is_not_confirmation() {
         for prefix in 0..OFF.len() {
-            assert!(!confirmed(42, Some(42), &OFF[..prefix]));
+            assert!(!confirmed(42, Some(42), &OFF[..prefix]), "prefix={prefix}");
         }
         let start = "2026-12-13T10:00:00Z  INFO Core started keys=true windows=true\n";
         assert!(!confirmed(42, Some(42), start));

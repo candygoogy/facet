@@ -1913,27 +1913,37 @@ mod audio_tests {
     }
 
     #[gpui::test]
-    fn turning_off_audio_does_not_wait_for_a_home_answer(cx: &mut TestAppContext) {
-        let (store, dir) = test_store("answer-audio");
-        let home = cx.update(crate::home::OnlineWrite::begin);
-        let core = Arc::new(Heard::default());
-        let model = cx.update(|cx| Model::for_window(core.clone(), store, cx));
-        let off = snip_ipc::AudioChoice::now(false);
-        model.update(cx, |m, cx| m.queue(Change::Microphone(off), cx));
-        cx.run_until_parked();
-        let heard = core.0.lock().unwrap().clone();
-        assert_eq!(
-            heard,
-            [snip_ipc::AudioChanges {
+    fn microphone_off_is_sent_before_pending_writes_finish(cx: &mut TestAppContext) {
+        for (tag, pending_home) in [("answer-audio", true), ("ahead", false)] {
+            let (store, dir) = test_store(tag);
+            let home = pending_home.then(|| cx.update(crate::home::OnlineWrite::begin));
+            let core = Arc::new(Heard::default());
+            let model = cx.update(|cx| Model::for_window(core.clone(), store, cx));
+            let off = snip_ipc::AudioChoice::now(false);
+            model.update(cx, |m, cx| {
+                if !pending_home {
+                    m.writing = Some(vec![]);
+                    m.queue(Change::SystemSound(snip_ipc::AudioChoice::now(true)), cx);
+                }
+                m.queue(Change::Microphone(off), cx);
+            });
+            cx.run_until_parked();
+            let heard = core.0.lock().unwrap().clone();
+            let expected = snip_ipc::AudioChanges {
                 microphone: Some(off),
-                system_sound: None
-            }]
-        );
-        assert!(cx.read(|cx| model.read(cx).writing.is_some()));
-        drop(home);
-        cx.run_until_parked();
-        assert!(cx.read(|cx| model.read(cx).writing.is_none()));
-        std::fs::remove_dir_all(dir).unwrap();
+                system_sound: None,
+            };
+            assert_eq!(heard, [expected], "{tag}");
+            if pending_home {
+                assert!(cx.read(|cx| model.read(cx).writing.is_some()));
+                drop(home);
+                cx.run_until_parked();
+                assert!(cx.read(|cx| model.read(cx).writing.is_none()));
+            } else {
+                cx.read(|cx| assert_eq!(model.read(cx).queued.len(), 2, "written after it"));
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[gpui::test]
@@ -2076,30 +2086,6 @@ mod audio_tests {
         fn start_if_needed(&self) -> bool {
             false
         }
-    }
-
-    /// While an earlier change is still being written Core hears at once what was turned off,
-    /// not what was turned on.
-    #[gpui::test]
-    fn a_switch_turned_off_does_not_wait_for_an_earlier_write(cx: &mut TestAppContext) {
-        let (model, dir, cx) = open(cx, "ahead");
-        let core = Arc::new(Heard::default());
-        let off = snip_ipc::AudioChoice::now(false);
-        model.update(cx, |m, cx| {
-            m.core = core.clone();
-            m.writing = Some(vec![]);
-            m.queue(Change::SystemSound(snip_ipc::AudioChoice::now(true)), cx);
-            m.queue(Change::Microphone(off), cx);
-        });
-        cx.run_until_parked();
-        let heard = core.0.lock().unwrap().clone();
-        let expected = snip_ipc::AudioChanges {
-            microphone: Some(off),
-            system_sound: None,
-        };
-        assert_eq!(heard, [expected]);
-        cx.read(|cx| assert_eq!(model.read(cx).queued.len(), 2, "written after it"));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[gpui::test]

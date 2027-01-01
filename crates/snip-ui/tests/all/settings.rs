@@ -754,10 +754,8 @@ fn a_knob_turned_back_midway_continues_from_where_it_got_to(cx: &mut TestAppCont
     );
 }
 
-/// Combined capture mode and Snap to borders default off and write their `[screenshots]`
-/// keys when toggled.
 #[gpui::test]
-fn combined_capture_mode_and_magnetic_edges_write_their_keys(cx: &mut TestAppContext) {
+fn capture_switches_and_rectangle_zones_write_independent_keys(cx: &mut TestAppContext) {
     let core = FakeCore::start();
     let (_dir, path) = scratch("combined-magnetic", None);
     let cx = open_tall(cx, &core, &path, Page::Screenshots);
@@ -774,16 +772,6 @@ fn combined_capture_mode_and_magnetic_edges_write_their_keys(cx: &mut TestAppCon
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains("unified_overlay = true\n"), "{text}");
     assert!(text.contains("magnetic_edges = true\n"), "{text}");
-}
-
-/// "Pick windows and parts with a click" is a drop-down under "Snap to borders" that
-/// writes `[screenshots] rectangle_zones`.
-#[gpui::test]
-fn rectangle_zones_drop_down_writes_its_key(cx: &mut TestAppContext) {
-    let core = FakeCore::start();
-    let (_dir, path) = scratch("rectangle-zones", None);
-    let cx = open_tall(cx, &core, &path, Page::Screenshots);
-
     click(cx, setting_selector("screenshots.rectangle_zones"));
     cx.executor().advance_clock(Duration::from_millis(300));
     draw(cx);
@@ -793,13 +781,10 @@ fn rectangle_zones_drop_down_writes_its_key(cx: &mut TestAppContext) {
         read(&path).screenshots.rectangle_zones,
         RectangleZones::Windows
     );
-    let text = std::fs::read_to_string(&path).unwrap();
     assert!(
-        text.contains(
-            "rectangle_zones = \"windows\"
-"
-        ),
-        "{text}"
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("rectangle_zones = \"windows\"\n")
     );
 }
 
@@ -973,27 +958,16 @@ fn the_pen_lines_switch_writes_pen_hides_words(cx: &mut TestAppContext) {
     assert!(read(&path).text.pen_hides_words);
 }
 
-/// Shortcuts has a row for the colour picker's key (Win+Shift+C), its take-over switch on by
-/// default; turning it off writes `take_picker_key = false`.
 #[gpui::test]
-fn the_colour_picker_key_has_its_row_and_switch(cx: &mut TestAppContext) {
-    let core = FakeCore::start();
-    let (_dir, path) = scratch("picker-key", None);
-    let cx = open_tall(cx, &core, &path, Page::Shortcuts);
-    assert!(setting_bounds(cx, "shortcuts.color_picker.caps").is_some());
-    click(cx, setting_selector("shortcuts.take_picker_key"));
-    assert!(!read(&path).shortcuts.take_picker_key);
-}
-
-/// Screenshots has the "Pin to screen" switch, on by default; off writes `pins = false`,
-/// and Shortcuts then hides the Pin from clipboard row.
-#[gpui::test]
-fn the_pin_to_screen_switch_writes_pins_and_hides_the_pin_key(cx: &mut TestAppContext) {
+fn shortcuts_save_the_picker_switch_and_hide_the_pin_key_when_disabled(cx: &mut TestAppContext) {
     let core = FakeCore::start();
     let (_dir, path) = scratch("pins", None);
     let (view, cx) = open(cx, &core, &path, Some(Page::Shortcuts));
     cx.simulate_resize(size(px(1000.0), px(1500.0)));
     draw(cx);
+    assert!(setting_bounds(cx, "shortcuts.color_picker.caps").is_some());
+    click(cx, setting_selector("shortcuts.take_picker_key"));
+    assert!(!read(&path).shortcuts.take_picker_key);
     let row = leak(setting_selector("shortcuts.pin_clipboard.keys"));
     assert!(cx.debug_bounds(row).is_some(), "Pin from clipboard's row");
     cx.update(|_, cx| view.update(cx, |v, cx| v.show_page(Page::Screenshots, cx)));

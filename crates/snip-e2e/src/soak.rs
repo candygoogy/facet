@@ -270,46 +270,60 @@ mod tests {
     }
 
     #[test]
-    fn flat_samples_pass() {
-        let v = analyse(&run(|_, s| s), 0, 0);
-        assert_eq!(v.memory_slope_bytes_per_hour, 0.0);
-        assert_eq!(v.handle_slope_per_hour, 0.0);
-        assert_eq!(v.user_object_slope_per_hour, 0.0);
-        assert_eq!(v.gdi_object_slope_per_hour, 0.0);
-        assert!((v.idle_cpu_percent - 20.0 / 60_000.0 * 100.0).abs() < 1e-9);
-        assert!(passes(&v), "{v:?}");
-    }
-
-    #[test]
-    fn steady_leak_fails() {
-        let v = analyse(
-            &run(|m, s| Sample {
-                private_bytes: s.private_bytes + u64::from(m) * 100_000 / 60,
-                ..s
-            }),
-            0,
-            0,
-        );
-        assert!(
-            (v.memory_slope_bytes_per_hour - 100_000.0).abs() < 100.0,
-            "{v:?}"
-        );
-        assert!(!passes(&v));
-    }
-
-    #[test]
-    fn warm_up_hour_is_ignored() {
-        let v = analyse(
-            &run(|m, s| Sample {
-                private_bytes: s.private_bytes + u64::from(m.min(WARM_UP_MINUTES)) * 500_000,
-                handles: s.handles + m.min(WARM_UP_MINUTES),
-                ..s
-            }),
-            0,
-            0,
-        );
-        assert_eq!(v.memory_slope_bytes_per_hour, 0.0);
-        assert!(passes(&v), "{v:?}");
+    fn only_sustained_growth_after_warm_up_fails_the_soak() {
+        for (label, samples, memory, handles) in [
+            ("flat", run(|_, s| s), false, false),
+            (
+                "warm up",
+                run(|m, s| Sample {
+                    private_bytes: s.private_bytes + u64::from(m.min(WARM_UP_MINUTES)) * 500_000,
+                    handles: s.handles + m.min(WARM_UP_MINUTES),
+                    ..s
+                }),
+                false,
+                false,
+            ),
+            (
+                "memory",
+                run(|m, s| Sample {
+                    private_bytes: s.private_bytes + u64::from(m) * 100_000 / 60,
+                    ..s
+                }),
+                true,
+                false,
+            ),
+            (
+                "handles",
+                run(|m, s| Sample {
+                    handles: s.handles + m / 60,
+                    ..s
+                }),
+                false,
+                true,
+            ),
+        ] {
+            let v = analyse(&samples, 0, 0);
+            if memory {
+                assert!(
+                    (v.memory_slope_bytes_per_hour - 100_000.).abs() < 100.,
+                    "{label}: {v:?}"
+                );
+            } else {
+                assert_eq!(v.memory_slope_bytes_per_hour, 0., "{label}");
+            }
+            if handles {
+                assert!((v.handle_slope_per_hour - 1.).abs() < 0.2, "{label}: {v:?}");
+            } else {
+                assert_eq!(v.handle_slope_per_hour, 0., "{label}");
+            }
+            assert_eq!(v.user_object_slope_per_hour, 0., "{label}");
+            assert_eq!(v.gdi_object_slope_per_hour, 0., "{label}");
+            assert!(
+                (v.idle_cpu_percent - 20. / 60_000. * 100.).abs() < 1e-9,
+                "{label}"
+            );
+            assert_eq!(passes(&v), !memory && !handles, "{label}: {v:?}");
+        }
     }
 
     // The s6-soak report's concern 1: with a cycle in most gaps, a plain median of every
@@ -335,20 +349,6 @@ mod tests {
             "{v:?}"
         );
         assert!(passes(&v), "{v:?}");
-    }
-
-    #[test]
-    fn handle_leak_fails() {
-        let v = analyse(
-            &run(|m, s| Sample {
-                handles: s.handles + m / 60,
-                ..s
-            }),
-            0,
-            0,
-        );
-        assert!((v.handle_slope_per_hour - 1.0).abs() < 0.2, "{v:?}");
-        assert!(!passes(&v));
     }
 
     #[test]

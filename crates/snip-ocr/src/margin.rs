@@ -128,7 +128,7 @@ mod tests {
     }
 
     #[test]
-    fn edge_colour_is_the_outer_ring() {
+    fn each_crop_uses_its_own_edge_and_only_dark_margins_keep_the_colour() {
         // White inside, a dark grey ring of one pixel around it.
         let size = Size { w: 30, h: 20 };
         let mut b = Bitmap {
@@ -144,19 +144,11 @@ mod tests {
                 }
             }
         }
-        assert_eq!(edge_colour(&b, rect(0, 0, 30, 20)), ring);
-        // The ring of a part inside the picture is that part's own edge: white here.
-        assert_eq!(edge_colour(&b, rect(5, 5, 25, 15)), [255; 4]);
-    }
-
-    #[test]
-    fn light_edges_get_white_and_dark_edges_keep_their_colour() {
-        // A light lavender chat background.
+        for (area, expected) in [(rect(0, 0, 30, 20), ring), (rect(5, 5, 25, 15), [255; 4])] {
+            assert_eq!(edge_colour(&b, area), expected, "{area:?}");
+            assert_eq!(margin_colour(expected), expected, "{area:?}");
+        }
         assert_eq!(margin_colour([244, 235, 235, 255]), [255; 4]);
-        assert_eq!(margin_colour([255; 4]), [255; 4]);
-        // Dark mode.
-        let dark = [32, 33, 36, 255];
-        assert_eq!(margin_colour(dark), dark);
     }
 
     #[test]

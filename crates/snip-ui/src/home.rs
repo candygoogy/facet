@@ -2880,15 +2880,10 @@ mod tests {
     }
 
     #[gpui::test]
-    fn updated_home_announces_once_on_the_first_status_and_can_be_dismissed(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        check_update_notice(cx, false);
-    }
-
-    #[gpui::test]
-    fn paused_shortcuts_do_not_hide_the_new_version(cx: &mut gpui::TestAppContext) {
-        check_update_notice(cx, true);
+    fn home_announces_an_update_once_even_with_paused_shortcuts(cx: &mut gpui::TestAppContext) {
+        for paused in [false, true] {
+            check_update_notice(cx, paused);
+        }
     }
 
     fn check_update_notice(cx: &mut gpui::TestAppContext, paused: bool) {
@@ -2929,17 +2924,17 @@ mod tests {
         let (home, cx) = cx.add_window_view(move |window, cx| {
             let mut view = Home::new(Arc::new(Ready(paused)), store, |_, _| {}, window, cx)
                 .clipboard_with(|| false);
-            assert!(!view.installed);
+            assert!(!view.installed, "paused={paused}");
             view.announce_update(cx);
             view
         });
         cx.run_until_parked();
         home.update(cx, |home, _| {
-            assert_eq!(home.current_bar(), Some(Bar::Updated));
+            assert_eq!(home.current_bar(), Some(Bar::Updated), "paused={paused}");
             assert_eq!(
                 home.bar_last,
                 Some(Bar::Updated),
-                "first status must request a frame"
+                "first status must request a frame, paused={paused}"
             );
         });
         cx.update(|window, cx| {
@@ -2957,7 +2952,7 @@ mod tests {
         cx.run_until_parked();
         home.update(cx, |home, cx| {
             home.show_update(cx);
-            assert!(!home.installed);
+            assert!(!home.installed, "paused={paused}");
             assert_eq!(home.paused, Some(paused));
             assert_eq!(home.current_bar(), paused.then_some(Bar::Paused));
         });

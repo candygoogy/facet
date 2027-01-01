@@ -345,52 +345,43 @@ mod tests {
         }
     }
 
-    /// Each cause gets its own sentence, never the error's text.
     #[test]
-    fn a_failed_write_says_its_cause_in_words() {
+    fn a_settings_write_failure_names_the_cause_or_recovery() {
         use std::io::{Error, ErrorKind};
 
         use snip_settings::WriteError;
 
         use super::{DISK_FULL, SEE_THE_LOG, settings_not_written};
-
-        let said = |e: WriteError| settings_not_written("T", &e).message;
-        assert_eq!(
-            said(WriteError::Io(Error::from_raw_os_error(5))),
-            "Facet can\u{2019}t write its settings file."
-        );
-        assert_eq!(
-            said(WriteError::Io(Error::from_raw_os_error(112))),
-            DISK_FULL
-        );
-        assert_eq!(
-            said(WriteError::Unreadable(Error::from_raw_os_error(32))),
-            "Another program has the settings file open."
-        );
-        assert_eq!(
-            said(WriteError::Io(Error::new(
-                ErrorKind::NotFound,
-                "no APPDATA"
-            ))),
-            SEE_THE_LOG
-        );
-        assert_eq!(said(WriteError::WouldNotRead), SEE_THE_LOG);
-    }
-
-    #[test]
-    fn settings_file_problems_explain_how_to_recover() {
-        use super::settings_not_written;
-        use snip_settings::WriteError;
-
-        let said = |e| settings_not_written("T", &e).message;
-        assert_eq!(
-            said(WriteError::Broken),
-            "Fix the errors in settings.toml, then try again."
-        );
-        assert_eq!(
-            said(WriteError::Changed),
-            "Another app changed settings.toml. Check the new settings before trying again."
-        );
+        for (error, message) in [
+            (
+                WriteError::Io(Error::from_raw_os_error(5)),
+                "Facet can\u{2019}t write its settings file.",
+            ),
+            (WriteError::Io(Error::from_raw_os_error(112)), DISK_FULL),
+            (
+                WriteError::Unreadable(Error::from_raw_os_error(32)),
+                "Another program has the settings file open.",
+            ),
+            (
+                WriteError::Io(Error::new(ErrorKind::NotFound, "no APPDATA")),
+                SEE_THE_LOG,
+            ),
+            (WriteError::WouldNotRead, SEE_THE_LOG),
+            (
+                WriteError::Broken,
+                "Fix the errors in settings.toml, then try again.",
+            ),
+            (
+                WriteError::Changed,
+                "Another app changed settings.toml. Check the new settings before trying again.",
+            ),
+        ] {
+            assert_eq!(
+                settings_not_written("T", &error).message,
+                message,
+                "{error:?}"
+            );
+        }
     }
 
     /// In a contrast theme the bar is Window with its glyph in WindowText, whatever the

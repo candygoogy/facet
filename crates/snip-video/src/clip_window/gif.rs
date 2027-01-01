@@ -1396,36 +1396,6 @@ mod tests {
         Ok(())
     }
 
-    /// A GIF that did not go on the clipboard is removed; that something newer stays there
-    /// is no failure.
-    #[test]
-    fn a_gif_overtaken_by_a_newer_copy_did_not_fail() {
-        let dir = TestDir::new("gif-newer");
-        let to = dir.join("g.gif");
-        let ended = |e: ClipError| {
-            assert!(std::fs::write(&to, b"GIF89a").is_ok());
-            let clipboard: Clipboard = Arc::new(move |_: &[PathBuf]| Err(e));
-            let end = finish_copy(
-                to.clone(),
-                crate::clip_file::hold(&to).unwrap(),
-                &dir,
-                &AtomicBool::new(false),
-                &clipboard,
-            );
-            (end, to.exists())
-        };
-        let ends = [ClipError::Newer, ClipError::Busy, ClipError::Unknown].map(ended);
-        // Unknown: it may still land on the clipboard, so its file stays.
-        assert_eq!(
-            ends,
-            [
-                (GifEnd::Newer, false),
-                (GifEnd::Failed, false),
-                (GifEnd::Failed, true)
-            ]
-        );
-    }
-
     /// A replacement may take the name while publication is in progress.
     #[test]
     fn a_successful_gif_copy_never_publishes_a_replacement() {
@@ -1456,11 +1426,13 @@ mod tests {
     }
 
     #[test]
-    fn a_gif_publish_holds_the_name_until_the_publisher_returns() {
+    fn gif_publish_holds_the_name_and_only_removes_definitely_unpublished_files() {
         let dir = TestDir::new("gif-held");
-        for (error, want) in [
-            (ClipError::Busy, GifEnd::Failed),
-            (ClipError::Newer, GifEnd::Newer),
+        for (error, want, keep) in [
+            (ClipError::Busy, GifEnd::Failed, false),
+            (ClipError::Newer, GifEnd::Newer, false),
+            // An unknown result might still reach the clipboard.
+            (ClipError::Unknown, GifEnd::Failed, true),
         ] {
             let path = dir.join("pending.gif");
             let moved = dir.join("moved.gif");
@@ -1472,14 +1444,16 @@ mod tests {
                     std::fs::rename(&paths[0], &target)
                         .unwrap_err()
                         .raw_os_error(),
-                    Some(32)
+                    Some(32),
+                    "{error:?}"
                 );
-                assert_eq!(std::fs::read(&paths[0]).unwrap(), b"GIF89a");
+                assert_eq!(std::fs::read(&paths[0]).unwrap(), b"GIF89a", "{error:?}");
                 Err(error)
             });
             let end = finish_copy(path.clone(), held, &dir, &AtomicBool::new(false), &publish);
-            assert_eq!(end, want);
-            assert!(!path.exists() && !moved.exists());
+            assert_eq!(end, want, "{error:?}");
+            assert_eq!(path.exists(), keep, "{error:?}");
+            assert!(!moved.exists(), "{error:?}");
         }
     }
 

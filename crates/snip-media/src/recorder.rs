@@ -2716,55 +2716,36 @@ mod tests {
         );
     }
 
-    /// A change captured just before the start but handed over only after the frames
-    /// waiting at the start were taken: newer than frame 0, so it goes in next (slot 1),
-    /// and it is the frame repeated at Stop.
     #[test]
-    fn a_change_from_before_the_start_handed_over_late_follows_frame_0() {
-        let r = rig(u64::MAX);
-        let s = audio::now();
-        let steps = vec![
-            Step::Frame(s - 300 * MS),
-            r.start(s),
-            // Read at the start: nothing more waiting.
-            Step::Nothing,
-            Step::Frame(s - 4 * MS),
-            Step::Send(ToFrames::Stop(s + S)),
-        ];
-        let (out, done) = r.kept(steps);
-        assert_eq!(
-            out.frames,
-            [
-                (s - 300 * MS, 0),
-                (s - 4 * MS, S / 60),
-                (s - 4 * MS, S - S / 60)
-            ],
-            "frame 0, the late change next, and the change again at the end"
-        );
-        assert_eq!(done.first_frame_at, Some(-300 * MS));
-    }
-
-    /// A still screen at the start whose first change comes 105 ms later: the screen at
-    /// the start is still frame 0, and the change goes in at its own time.
-    #[test]
-    fn a_still_start_keeps_its_frame_at_0_when_the_first_change_comes_late() {
-        for late_change in [true, false] {
+    fn frame_zero_survives_a_late_change_on_either_side_of_start() {
+        for change in [Some(-4 * MS), Some(105 * MS), None] {
             let r = rig(u64::MAX);
-            let s = if late_change {
+            let s = if change.is_some() {
                 audio::now()
             } else {
                 audio::now() - S
             };
             let mut steps = vec![r.start(s), Step::Frame(s - 300 * MS)];
-            if late_change {
-                steps.extend([Step::Nothing, Step::Frame(s + 105 * MS)]);
+            if change == Some(-4 * MS) {
+                steps.swap(0, 1);
+            }
+            if let Some(offset) = change {
+                steps.extend([Step::Nothing, Step::Frame(s + offset)]);
             }
             steps.push(Step::Send(ToFrames::Stop(s + S)));
             let (out, done) = r.kept(steps);
-            assert_eq!(out.frames[0], (s - 300 * MS, 0));
-            assert_eq!(done.first_frame_at, Some(-300 * MS));
-            if late_change {
-                assert_eq!(out.frames[1], (s + 105 * MS, 105 * MS));
+            assert_eq!(out.frames[0], (s - 300 * MS, 0), "{change:?}");
+            assert_eq!(done.first_frame_at, Some(-300 * MS), "{change:?}");
+            if let Some(offset) = change {
+                if offset < 0 {
+                    assert_eq!(
+                        &out.frames[1..],
+                        [(s + offset, S / 60), (s + offset, S - S / 60)],
+                        "{offset}"
+                    );
+                } else {
+                    assert_eq!(out.frames[1], (s + offset, offset), "{offset}");
+                }
             }
         }
     }
@@ -3370,27 +3351,36 @@ mod tests {
     }
 
     #[test]
-    fn a_delayed_writer_can_still_leave_a_fragment_after_a_failed_finish() {
+    fn a_failed_finish_keeps_a_busy_file_but_not_an_empty_reservation() {
         use std::io::Write;
-        let mut r = rig(u64::MAX);
-        r.ctx.path = clip_dir().join(format!("unit-busy-finish-{}.mp4", std::process::id()));
-        let mut file = std::fs::File::create_new(&r.ctx.path).unwrap();
-        let mut out = Written {
-            deferred: true,
-            fail_finalize: true,
-            finalize_err: SimErr::DiskFull,
-            ..Written::default()
-        };
-        let steps = r.paused_clip();
-        let ended = r.try_run(steps, &mut out);
-        file.write_all(b"late fragment").unwrap();
-        drop(file);
-        assert_eq!(std::fs::read(&r.ctx.path).unwrap(), b"late fragment");
-        std::fs::remove_file(&r.ctx.path).unwrap();
-        let Ok(Ended::Kept(done)) = ended else {
-            panic!("must keep a file still being written: {ended:?}");
-        };
-        assert_eq!(done.reason, StopReason::DiskFull);
+        for busy in [true, false] {
+            let mut r = rig(u64::MAX);
+            r.ctx.path = clip_dir().join(format!("unit-finish-{busy}-{}.mp4", std::process::id()));
+            let writer = std::fs::File::create_new(&r.ctx.path).unwrap();
+            let pending = busy.then_some(writer);
+            let mut out = Written {
+                deferred: true,
+                fail_finalize: true,
+                finalize_err: SimErr::DiskFull,
+                ..Written::default()
+            };
+            let steps = r.paused_clip();
+            let ended = r.try_run(steps, &mut out);
+            if let Some(mut file) = pending {
+                file.write_all(b"late fragment").unwrap();
+                drop(file);
+                assert_eq!(std::fs::read(&r.ctx.path).unwrap(), b"late fragment");
+                std::fs::remove_file(&r.ctx.path).unwrap();
+                let Ok(Ended::Kept(done)) = ended else {
+                    panic!("must keep a file still being written: {ended:?}");
+                };
+                assert_eq!(done.reason, StopReason::DiskFull);
+            } else {
+                std::fs::remove_file(&r.ctx.path).unwrap();
+                assert_eq!(out.submitted, 1);
+                assert!(matches!(ended, Err(MediaError::DiskFull)), "{ended:?}");
+            }
+        }
     }
 
     #[test]
@@ -3405,24 +3395,6 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(matches!(checked, Err(MediaError::Disk(_))));
         assert_eq!(kept, b"another file");
-    }
-
-    #[test]
-    fn a_failed_finish_that_leaves_only_the_empty_reservation_is_not_a_saved_clip() {
-        let mut r = rig(u64::MAX);
-        r.ctx.path = clip_dir().join(format!("unit-empty-finish-{}.mp4", std::process::id()));
-        std::fs::File::create_new(&r.ctx.path).unwrap();
-        let mut out = Written {
-            deferred: true,
-            fail_finalize: true,
-            finalize_err: SimErr::DiskFull,
-            ..Written::default()
-        };
-        let steps = r.paused_clip();
-        let ended = r.try_run(steps, &mut out);
-        std::fs::remove_file(&r.ctx.path).unwrap();
-        assert_eq!(out.submitted, 1);
-        assert!(matches!(ended, Err(MediaError::DiskFull)), "{ended:?}");
     }
 
     /// A user-stopped partial clip (>=1 submitted video sample) whose Finalize fails

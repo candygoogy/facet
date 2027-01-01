@@ -1213,31 +1213,36 @@ mod tests {
     }
 
     #[test]
-    fn a_zone_whose_monitor_goes_reports_display_lost_for_good() {
-        let mut w = Watch::new(false);
-        assert_eq!(w.update(seen(true, false)), None);
-        assert_eq!(w.update(seen(false, false)), Some(Notice::DisplayLost));
-        // Even if a monitor shows up at that place again.
-        assert_eq!(w.update(seen(true, false)), Some(Notice::DisplayLost));
-    }
-
-    #[test]
-    fn a_closed_item_ends_a_zone_as_display_lost_and_a_window_as_closed() {
+    fn loss_is_permanent_and_only_a_closed_window_reports_closed() {
         let closed = Observed {
             item_closed: true,
             ..seen(true, false)
         };
-        assert_eq!(Watch::new(false).update(closed), Some(Notice::DisplayLost));
-        assert_eq!(Watch::new(true).update(closed), Some(Notice::Closed));
-    }
-
-    #[test]
-    fn a_lost_device_is_display_lost() {
         let lost = Observed {
             device_lost: true,
             ..seen(true, false)
         };
-        assert_eq!(Watch::new(true).update(lost), Some(Notice::DisplayLost));
+        for (window, cause, expected) in [
+            (false, seen(false, false), Notice::DisplayLost),
+            (false, closed, Notice::DisplayLost),
+            (true, closed, Notice::Closed),
+            (true, lost, Notice::DisplayLost),
+        ] {
+            let mut w = Watch::new(window);
+            assert_eq!(
+                w.update(seen(true, false)),
+                None,
+                "window={window}, {cause:?}"
+            );
+            assert_eq!(
+                w.update(cause),
+                Some(expected),
+                "window={window}, {cause:?}"
+            );
+            if !window {
+                assert_eq!(w.update(seen(true, false)), Some(expected), "{cause:?}");
+            }
+        }
     }
 
     #[test]

@@ -1617,20 +1617,15 @@ mod tests {
     }
 
     #[test]
-    fn a_recording_takes_the_writer_still_being_made_for_its_key() {
-        let (used, made, late) = record_during_warm_up(KEY, Some(1));
-        assert_eq!(made, 1, "writers made");
-        assert_eq!(used, 1, "the recording uses the warm-up's writer");
-        assert_eq!(late, None);
-    }
-
-    #[test]
-    fn a_recording_makes_its_own_writer_when_the_one_being_made_cannot_serve() {
-        // Another size: the recording does not wait, the late writer is let go.
+    fn only_a_matching_timely_warm_writer_is_reused() {
         let other = WarmKey { fps: 30, ..KEY };
-        assert_eq!(record_during_warm_up(other, Some(1)), (2, 2, Some(1)));
-        // The warm-up made none (failed, or no hardware encoder).
-        assert_eq!(record_during_warm_up(KEY, None), (2, 1, None));
+        for (case, key, warm, expected) in [
+            ("matching", KEY, Some(1), (1, 1, None)),
+            ("different rate", other, Some(1), (2, 2, Some(1))),
+            ("failed", KEY, None, (2, 1, None)),
+        ] {
+            assert_eq!(record_during_warm_up(key, warm), expected, "{case}");
+        }
         // The wait ran out: counted from the warm-up's start, so a late recording waits no
         // more.
         let cell = WarmCell::<u32>::new();

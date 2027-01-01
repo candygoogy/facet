@@ -4632,37 +4632,62 @@ mod tests {
     }
 
     #[test]
-    fn keys_map_to_actions() {
+    fn clip_and_trim_shortcuts_respect_modifiers_mode_and_repeat() {
         use ClipAction::*;
-        assert_eq!(clip_key(VK_SPACE.0, false, false), Some(PlayPause));
-        assert_eq!(clip_key(VK_LEFT.0, false, false), Some(StepBack));
-        assert_eq!(clip_key(VK_RIGHT.0, false, false), Some(StepForward));
-        assert_eq!(clip_key(u16::from(b'M'), false, false), Some(Mute));
-        assert_eq!(clip_key(u16::from(b'E'), true, false), Some(Trim));
-        assert_eq!(clip_key(u16::from(b'G'), true, false), Some(Gif));
-        assert_eq!(clip_key(u16::from(b'C'), true, false), Some(Copy));
-        assert_eq!(clip_key(u16::from(b'S'), true, false), Some(SaveAs));
-        assert_eq!(clip_key(VK_DELETE.0, false, false), Some(Delete));
-        // Delete alone: not with Ctrl, and once when held down.
-        assert_eq!(clip_key(VK_DELETE.0, true, false), None);
-        assert_eq!(clip_key(VK_DELETE.0, false, true), None);
-        // Without Ctrl the letters do nothing (but M), with it Space and the arrows nothing.
-        assert_eq!(clip_key(u16::from(b'C'), false, false), None);
-        assert_eq!(clip_key(u16::from(b'M'), true, false), None);
-        assert_eq!(clip_key(VK_SPACE.0, true, false), None);
-        // Held down, Space plays or pauses once, and the toggles toggle once; the arrows
-        // step on.
-        assert_eq!(clip_key(VK_SPACE.0, false, true), None);
-        assert_eq!(clip_key(u16::from(b'M'), false, true), None);
-        assert_eq!(clip_key(u16::from(b'S'), true, true), None);
-        assert_eq!(clip_key(VK_RIGHT.0, false, true), Some(StepForward));
-        assert_eq!(clip_key(VK_LEFT.0, false, true), Some(StepBack));
-        // The bar's buttons ask for the same.
-        assert_eq!(action_of(ControlId::ClipCopy), Some(Copy));
-        assert_eq!(action_of(ControlId::ClipFolder), Some(OpenFolder));
-        assert_eq!(action_of(ControlId::ClipShare), Some(Share));
-        assert_eq!(action_of(ControlId::ClipDelete), Some(Delete));
-        assert_eq!(action_of(ControlId::ClipMute), Some(Mute));
+        for (key, ctrl, repeat, expected) in [
+            (VK_SPACE.0, false, false, Some(PlayPause)),
+            (VK_LEFT.0, false, false, Some(StepBack)),
+            (VK_RIGHT.0, false, false, Some(StepForward)),
+            (u16::from(b'M'), false, false, Some(Mute)),
+            (u16::from(b'E'), true, false, Some(Trim)),
+            (u16::from(b'G'), true, false, Some(Gif)),
+            (u16::from(b'C'), true, false, Some(Copy)),
+            (u16::from(b'S'), true, false, Some(SaveAs)),
+            (VK_DELETE.0, false, false, Some(Delete)),
+            (VK_DELETE.0, true, false, None),
+            (VK_DELETE.0, false, true, None),
+            (u16::from(b'C'), false, false, None),
+            (u16::from(b'M'), true, false, None),
+            (VK_SPACE.0, true, false, None),
+            (VK_SPACE.0, false, true, None),
+            (u16::from(b'M'), false, true, None),
+            (u16::from(b'S'), true, true, None),
+            (VK_RIGHT.0, false, true, Some(StepForward)),
+            (VK_LEFT.0, false, true, Some(StepBack)),
+        ] {
+            assert_eq!(
+                clip_key(key, ctrl, repeat),
+                expected,
+                "{key:#x}, ctrl={ctrl}, repeat={repeat}"
+            );
+        }
+        for (key, action) in [(VK_RETURN.0, TrimApply), (VK_ESCAPE.0, TrimCancel)] {
+            assert_eq!(trim_key(key, false, true, false), Some(action), "{key:#x}");
+            for (ctrl, trim, repeat) in [
+                (false, false, false),
+                (false, true, true),
+                (true, true, false),
+            ] {
+                assert_eq!(
+                    trim_key(key, ctrl, trim, repeat),
+                    None,
+                    "{key:#x}, ctrl={ctrl}, trim={trim}, repeat={repeat}"
+                );
+            }
+        }
+        assert_eq!(trim_key(VK_SPACE.0, false, true, false), None);
+        assert_eq!(trim_key(u16::from(b'E'), true, true, false), None);
+        for (id, action) in [
+            (ControlId::ClipCopy, Copy),
+            (ControlId::ClipFolder, OpenFolder),
+            (ControlId::ClipShare, Share),
+            (ControlId::ClipDelete, Delete),
+            (ControlId::ClipMute, Mute),
+            (ControlId::TrimApply, TrimApply),
+            (ControlId::TrimCancel, TrimCancel),
+        ] {
+            assert_eq!(action_of(id), Some(action), "{id:?}");
+        }
     }
 
     #[test]
@@ -4798,68 +4823,96 @@ mod tests {
         }
     }
 
-    /// Tab goes from the timeline's thumb along the clip bar, left to right, and round;
-    /// Shift+Tab back. While the clip is prepared, Copy and Save as are skipped (disabled),
-    /// and with no clip loaded the timeline too.
     #[test]
-    fn tab_moves_the_focus_through_the_timeline_and_the_bar() {
+    fn tab_wraps_through_the_timeline_or_trim_handles_and_skips_disabled_buttons() {
         use ControlId::*;
+        assert_eq!(focus_lead_for(false, false, true), [ClipTimeline]);
+        assert!(focus_lead_for(false, false, false).is_empty());
+        assert_eq!(focus_lead_for(true, false, true), [TrimStart, TrimEnd]);
+        assert!(focus_lead_for(true, true, true).is_empty());
         let l = clip_layout(Size { w: 1000, h: 640 }, 100);
-        let mut bar = clip_bar(l.bar, 100, &bar_state());
-        let walk = |bar: &Bar, timeline: bool, backwards: bool| {
-            let mut at = None;
-            let mut seen = Vec::new();
-            for _ in 0..11 {
-                let lead: &[ControlId] = if timeline { &[ClipTimeline] } else { &[] };
-                at = next_clip_focus(bar, lead, at, backwards);
-                seen.push(at.unwrap_or(Close));
+        for (trimming, held, backwards, expected) in [
+            (
+                false,
+                false,
+                false,
+                &[
+                    ClipTimeline,
+                    ClipPlay,
+                    ClipVolume,
+                    ClipTrim,
+                    ClipGif,
+                    ClipCopy,
+                    ClipSaveAs,
+                    ClipShare,
+                    ClipFolder,
+                    ClipDelete,
+                    ClipTimeline,
+                ][..],
+            ),
+            (
+                false,
+                false,
+                true,
+                &[
+                    ClipDelete,
+                    ClipFolder,
+                    ClipShare,
+                    ClipSaveAs,
+                    ClipCopy,
+                    ClipGif,
+                    ClipTrim,
+                    ClipVolume,
+                    ClipPlay,
+                    ClipTimeline,
+                    ClipDelete,
+                ],
+            ),
+            (
+                false,
+                true,
+                false,
+                &[
+                    ClipPlay, ClipVolume, ClipTrim, ClipGif, ClipFolder, ClipPlay,
+                ],
+            ),
+            (
+                true,
+                false,
+                false,
+                &[
+                    TrimStart, TrimEnd, ClipPlay, TrimCancel, TrimApply, TrimStart,
+                ],
+            ),
+        ] {
+            let mut bar = clip_bar(
+                l.bar,
+                100,
+                &ClipBarState {
+                    trimming,
+                    ..bar_state()
+                },
+            );
+            if held {
+                hold(&mut bar, HELD_WHILE_PREPARING, true);
+                hold(&mut bar, &[ClipDelete], true);
             }
-            seen
-        };
-        assert_eq!(
-            walk(&bar, true, false),
-            [
-                ClipTimeline,
-                ClipPlay,
-                ClipVolume,
-                ClipTrim,
-                ClipGif,
-                ClipCopy,
-                ClipSaveAs,
-                ClipShare,
-                ClipFolder,
-                ClipDelete,
-                ClipTimeline
-            ]
-        );
-        assert_eq!(
-            walk(&bar, true, true),
-            [
-                ClipDelete,
-                ClipFolder,
-                ClipShare,
-                ClipSaveAs,
-                ClipCopy,
-                ClipGif,
-                ClipTrim,
-                ClipVolume,
-                ClipPlay,
-                ClipTimeline,
-                ClipDelete
-            ]
-        );
-        // Delete waits too, as the window holds it while the clip is prepared.
-        hold(&mut bar, HELD_WHILE_PREPARING, true);
-        hold(&mut bar, &[ControlId::ClipDelete], true);
-        assert_eq!(
-            walk(&bar, false, false)[..6],
-            [
-                ClipPlay, ClipVolume, ClipTrim, ClipGif, ClipFolder, ClipPlay
-            ]
-        );
-        hold(&mut bar, HELD_WHILE_PREPARING, false);
-        hold(&mut bar, &[ControlId::ClipDelete], false);
-        assert!(bar.controls.iter().all(|c| c.state == ControlState::Normal));
+            let lead = focus_lead_for(trimming, false, !held);
+            let mut at = None;
+            for &id in expected {
+                at = next_clip_focus(&bar, lead, at, backwards);
+                assert_eq!(
+                    at,
+                    Some(id),
+                    "trim={trimming}, held={held}, backwards={backwards}"
+                );
+            }
+            if held {
+                hold(&mut bar, HELD_WHILE_PREPARING, false);
+                hold(&mut bar, &[ControlId::ClipDelete], false);
+                assert!(bar.controls.iter().all(|c| c.state == ControlState::Normal));
+            }
+        }
     }
 
     #[test]
@@ -4895,28 +4948,6 @@ mod tests {
                 "{kept:?}"
             );
         }
-    }
-
-    /// Enter applies and Esc cancels, only in trim mode and only once per press; Ctrl with
-    /// them, or any other key, is not trim mode's. The Apply and Cancel buttons ask for
-    /// the same.
-    #[test]
-    fn trim_mode_keys() {
-        use ClipAction::*;
-        assert_eq!(trim_key(VK_RETURN.0, false, true, false), Some(TrimApply));
-        assert_eq!(trim_key(VK_ESCAPE.0, false, true, false), Some(TrimCancel));
-        // Outside trim mode, neither.
-        assert_eq!(trim_key(VK_RETURN.0, false, false, false), None);
-        assert_eq!(trim_key(VK_ESCAPE.0, false, false, false), None);
-        // Held down, once; with Ctrl, not trim mode's.
-        assert_eq!(trim_key(VK_RETURN.0, false, true, true), None);
-        assert_eq!(trim_key(VK_ESCAPE.0, false, true, true), None);
-        assert_eq!(trim_key(VK_RETURN.0, true, true, false), None);
-        // Other keys are the clip's.
-        assert_eq!(trim_key(VK_SPACE.0, false, true, false), None);
-        assert_eq!(trim_key(u16::from(b'E'), true, true, false), None);
-        assert_eq!(action_of(ControlId::TrimApply), Some(TrimApply));
-        assert_eq!(action_of(ControlId::TrimCancel), Some(TrimCancel));
     }
 
     /// The handles never cross, keep at least half a second (what a trim takes) and stay
@@ -5128,40 +5159,6 @@ mod tests {
         assert_eq!(apply(&bar), Some(ControlState::Normal));
         assert!(too_short_to_trim(29, 60));
         assert!(!too_short_to_trim(30, 60));
-    }
-
-    /// The focus before the clip bar: the thumb with a clip loaded; in trim mode the two
-    /// handles, none while a trim runs.
-    #[test]
-    fn trim_mode_focus_goes_through_the_handles() {
-        use ControlId::*;
-        assert_eq!(focus_lead_for(false, false, true), [ClipTimeline]);
-        assert!(focus_lead_for(false, false, false).is_empty());
-        assert_eq!(focus_lead_for(true, false, true), [TrimStart, TrimEnd]);
-        assert!(focus_lead_for(true, true, true).is_empty());
-        let l = clip_layout(Size { w: 1000, h: 640 }, 100);
-        let bar = clip_bar(
-            l.bar,
-            100,
-            &ClipBarState {
-                trimming: true,
-                ..bar_state()
-            },
-        );
-        let lead = focus_lead_for(true, false, true);
-        let mut at = None;
-        let walk: Vec<ControlId> = (0..6)
-            .filter_map(|_| {
-                at = next_clip_focus(&bar, lead, at, false);
-                at
-            })
-            .collect();
-        assert_eq!(
-            walk,
-            [
-                TrimStart, TrimEnd, ClipPlay, TrimCancel, TrimApply, TrimStart
-            ]
-        );
     }
 
     /// A player's drop waits for its thread: it happens elsewhere, never on the window's.

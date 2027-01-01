@@ -370,16 +370,39 @@ mod tests {
     }
 
     #[test]
-    fn a_documents_own_tab_and_toolbar_are_left_alone() {
-        let w = rect(0, 0, 800, 600);
-        let mut zones = vec![
-            part(50_030, w),
-            part(50_018, rect(0, 0, 700, 40)),
-            part(50_021, rect(0, 40, 800, 80)),
-        ];
-        let before = zones.clone();
-        top(w, &mut zones, 100, None);
-        assert_eq!(zones, before);
+    fn document_tabs_and_partial_rows_are_not_a_window_title() {
+        let doc = rect(0, 0, 800, 600);
+        let wide = rect(0, 0, 1200, 800);
+        let tab = part(50_018, rect(0, 0, 300, 40));
+        for (case, w, before) in [
+            (
+                "document",
+                doc,
+                vec![
+                    part(50_030, doc),
+                    part(50_018, rect(0, 0, 700, 40)),
+                    part(50_021, rect(0, 40, 800, 80)),
+                ],
+            ),
+            (
+                "sidebar",
+                wide,
+                vec![
+                    tab,
+                    part(50_033, rect(300, 0, 1200, 800)),
+                    part(50_033, rect(0, 40, 300, 800)),
+                ],
+            ),
+            (
+                "gap",
+                wide,
+                vec![tab, part(50_033, rect(1000, 0, 1200, 40))],
+            ),
+        ] {
+            let mut zones = before.clone();
+            top(w, &mut zones, 100, None);
+            assert_eq!(zones, before, "{case}");
+        }
     }
 
     #[test]
@@ -505,28 +528,6 @@ mod tests {
         }
         assert_eq!(at(870, 104), [(0, w), strip, (50_000, close.rect)]);
         assert_eq!(at(500, 400), [(0, w), (50_033, client.rect)]);
-    }
-
-    #[test]
-    fn a_tab_strip_beside_content_of_its_height_is_left_alone() {
-        // A narrow tab strip over a sidebar, with a tall pane beside it: no title row.
-        let w = rect(0, 0, 1200, 800);
-        let mut zones = vec![
-            part(50_018, rect(0, 0, 300, 40)),
-            part(50_033, rect(300, 0, 1200, 800)),
-            part(50_033, rect(0, 40, 300, 800)),
-        ];
-        let before = zones.clone();
-        top(w, &mut zones, 100, None);
-        assert_eq!(zones, before);
-        // Pieces that leave most of the row open make no strip either.
-        let mut zones = vec![
-            part(50_018, rect(0, 0, 300, 40)),
-            part(50_033, rect(1000, 0, 1200, 40)),
-        ];
-        let before = zones.clone();
-        top(w, &mut zones, 100, None);
-        assert_eq!(zones, before);
     }
 
     #[test]

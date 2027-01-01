@@ -1582,73 +1582,65 @@ mod tests {
         }
     }
 
-    /// A jump list over a busy desktop where a dark stripe behind runs along its left side
-    /// and on above it: the side's walk up stops at the card's corner, where the card's
-    /// fill ends, not up the stripe.
     #[test]
-    fn a_card_s_side_stops_at_its_corner_beside_a_stripe_behind() {
+    fn a_stripe_beside_or_above_a_card_does_not_extend_its_sides() {
         let screen = rect(0, 0, 800, 700);
         let window = rect(100, 100, 577, 600);
-        let card = rect(119, 160, 559, 581);
-        let grid = image(screen, |x, y| {
-            if rounded(card, 12, x, y) {
-                235
-            } else if x < card.left && y >= card.top - 50 {
-                40
-            } else {
-                120
-            }
-        });
-        assert_eq!(band_cards(&grid, screen, window, 150), vec![card]);
-    }
-
-    /// Start's 2 px stroke is laid over what lies behind: here it matches the background
-    /// above and below the card and shows only on the sides. The card still takes it on
-    /// all four sides.
-    #[test]
-    fn a_stroke_that_shows_only_on_the_sides_is_taken_all_round() {
-        let screen = rect(0, 0, 1600, 1000);
-        let window = rect(0, 0, 1600, 960);
-        let card = rect(400, 300, 1200, 942);
-        let grid = image(screen, |x, y| {
-            if !rounded(card, 30, x, y) {
-                if (card.top..card.bottom).contains(&y) {
-                    200
+        for (top, radius, fill, beside) in [(160, 12, 235, true), (140, 8, 50, false)] {
+            let card = rect(119, top, 559, 581);
+            let grid = image(screen, |x, y| {
+                if rounded(card, radius, x, y) {
+                    fill
+                } else if beside {
+                    if x < card.left && y >= card.top - 50 {
+                        40
+                    } else {
+                        120
+                    }
+                } else if (card.top - 14..card.top - 11).contains(&y) {
+                    if x < card.right { 52 } else { 183 }
                 } else {
-                    120
+                    169
                 }
-            } else if !rounded(inset(card, 2), 28, x, y) {
-                120
-            } else {
-                232
-            }
-        });
-        assert_eq!(band_cards(&grid, screen, window, 150), vec![card]);
+            });
+            assert_eq!(band_cards(&grid, screen, window, 150), [card], "top={top}");
+        }
     }
 
-    /// Start over black (its stroke shows lighter than black): its bottom bar is a little
-    /// darker than the rest and a 2 px line darker still runs along its top. The sides'
-    /// walk up passes both: the card is the whole of Start, not its bottom bar.
     #[test]
-    fn start_s_bottom_bar_and_its_line_do_not_end_the_sides() {
+    fn faint_top_strokes_and_bottom_bars_preserve_the_whole_start_card() {
         let screen = rect(0, 0, 1600, 1000);
         let window = rect(0, 0, 1600, 960);
         let card = rect(400, 300, 1200, 942);
         let bar = card.bottom - 100;
-        let grid = image(screen, |x, y| {
-            if !rounded(card, 30, x, y) {
-                0
-            } else if !rounded(inset(card, 2), 28, x, y) {
-                47
-            } else if (bar..bar + 2).contains(&y) {
-                203
-            } else if y >= bar {
-                217
-            } else {
-                227
-            }
-        });
-        assert_eq!(band_cards(&grid, screen, window, 150), vec![card]);
+        for sides_only in [true, false] {
+            let grid = image(screen, |x, y| {
+                if !rounded(card, 30, x, y) {
+                    if !sides_only {
+                        0
+                    } else if (card.top..card.bottom).contains(&y) {
+                        200
+                    } else {
+                        120
+                    }
+                } else if !rounded(inset(card, 2), 28, x, y) {
+                    if sides_only { 120 } else { 47 }
+                } else if sides_only {
+                    232
+                } else if (bar..bar + 2).contains(&y) {
+                    203
+                } else if y >= bar {
+                    217
+                } else {
+                    227
+                }
+            });
+            assert_eq!(
+                band_cards(&grid, screen, window, 150),
+                [card],
+                "sides only={sides_only}"
+            );
+        }
     }
 
     /// A dark jump list opened from the keyboard: a bright focus ring round its first row
@@ -1683,27 +1675,6 @@ mod tests {
                 "interrupted={interrupted}"
             );
         }
-    }
-
-    /// A line of what lies behind (a row of dark text) crosses the jump list's side a
-    /// little above its top, in nearly the card's shade and ending right at the side's
-    /// column, as on a busy desktop: the side's walk up does not take those three rows
-    /// for more of the card, and the card does not grow up to the line.
-    #[test]
-    fn a_line_behind_just_above_the_card_is_not_more_of_its_side() {
-        let screen = rect(0, 0, 800, 700);
-        let window = rect(100, 100, 577, 600);
-        let card = rect(119, 140, 559, 581);
-        let grid = image(screen, |x, y| {
-            if rounded(card, 8, x, y) {
-                50
-            } else if (card.top - 14..card.top - 11).contains(&y) {
-                if x < card.right { 52 } else { 183 }
-            } else {
-                169
-            }
-        });
-        assert_eq!(band_cards(&grid, screen, window, 150), vec![card]);
     }
 
     #[test]
@@ -2009,44 +1980,33 @@ mod tests {
     }
 
     #[test]
-    fn a_small_cover_does_not_erase_a_long_divider() {
+    fn covered_pixels_neither_erase_nor_supply_a_divider() {
         let screen = rect(0, 0, 1000, 700);
-        let cover = rect(200, 20, 400, 130);
-        let grid = image(screen, |x, y| {
-            if cover.contains(Point { x, y }) {
-                128
-            } else if x < 300 {
-                30
-            } else {
-                40
-            }
-        });
-        assert_eq!(panels(&grid, screen, screen, 100, &[cover, cover]).len(), 2);
+        let small = rect(200, 20, 400, 130);
+        let large = rect(300, 385, 400, 560);
+        for (cover, covered, until, covers, expected) in [
+            (small, 128, 700, &[small, small][..], 2),
+            (large, 40, 385, &[large], 0),
+        ] {
+            let grid = image(screen, |x, y| {
+                if cover.contains(Point { x, y }) {
+                    covered
+                } else if x >= 300 && y < until {
+                    40
+                } else {
+                    30
+                }
+            });
+            assert_eq!(
+                panels(&grid, screen, screen, 100, covers).len(),
+                expected,
+                "{cover:?}"
+            );
+        }
     }
 
     #[test]
-    fn a_cover_cannot_supply_the_missing_votes_for_a_divider() {
-        let screen = rect(0, 0, 1000, 700);
-        let cover = rect(300, 385, 400, 560);
-        let grid = image(screen, |x, y| {
-            if cover.contains(Point { x, y }) || (x >= 300 && y < 385) {
-                40
-            } else {
-                30
-            }
-        });
-        assert!(panels(&grid, screen, screen, 100, &[cover]).is_empty());
-    }
-
-    #[test]
-    fn a_highlighted_code_line_does_not_cut_the_editor_in_half() {
-        let screen = rect(0, 0, 800, 600);
-        let grid = image(screen, |_, y| if (244..272).contains(&y) { 43 } else { 35 });
-        assert!(panels(&grid, screen, screen, 150, &[]).is_empty());
-    }
-
-    #[test]
-    fn ignores_occluders_text_noise_and_repeating_stripes() {
+    fn highlights_occluders_noise_and_stripes_do_not_split_the_editor() {
         let screen = rect(0, 0, 800, 600);
         let above = rect(0, 0, 230, 600);
         let grid = image(screen, |x, y| {
@@ -2059,12 +2019,28 @@ mod tests {
             }
         });
         assert!(panels(&grid, screen, screen, 100, &[above]).is_empty());
-        for grid in [
-            image(screen, |_, _| 40),
-            image(screen, |x, y| (((x * 71) ^ (y * 109)) % 256) as u8),
-            image(screen, |_, y| if y % 24 == 0 { 44 } else { 36 }),
+        for (case, scale, grid) in [
+            (
+                "highlight",
+                150,
+                image(screen, |_, y| if (244..272).contains(&y) { 43 } else { 35 }),
+            ),
+            ("flat", 100, image(screen, |_, _| 40)),
+            (
+                "noise",
+                100,
+                image(screen, |x, y| (((x * 71) ^ (y * 109)) % 256) as u8),
+            ),
+            (
+                "stripes",
+                100,
+                image(screen, |_, y| if y % 24 == 0 { 44 } else { 36 }),
+            ),
         ] {
-            assert!(panels(&grid, screen, screen, 100, &[]).is_empty());
+            assert!(
+                panels(&grid, screen, screen, scale, &[]).is_empty(),
+                "{case}"
+            );
         }
     }
 

@@ -1883,9 +1883,7 @@ mod tests {
     }
 
     #[test]
-    fn a_crossing_the_recorder_merged_is_judged_from_the_commit_it_followed() {
-        // The recorder merged two presents after the crossing. The compositor tick
-        // following the highlight commit places the change in the first one.
+    fn a_merged_present_counts_only_after_a_tick_that_could_show_the_highlight() {
         let f = |start: f64, done: f64, highlight: bool| FacetFrame {
             window: 0,
             start,
@@ -1899,80 +1897,64 @@ mod tests {
             f(583.20, 583.21, false),
             f(587.31, 587.32, false),
         ];
-        let at = crossing_shown_by_trace(580.22, (579.85, 588.39, 2), &facet, r).unwrap();
-        assert!((at - 584.12).abs() < 0.01, "{at}");
-        // The recorder fetched every present: its time stands.
-        assert_eq!(
-            crossing_shown_by_trace(580.22, (579.85, 588.39, 1), &facet, r),
-            None
-        );
-        // snip handed its frame over only after its next frame's tick (late): the merged
-        // present before the stamp came too early to be its, so the stamp stands.
         let late = [
             f(578.99, 579.00, false),
             f(583.40, 583.45, true),
             f(587.31, 587.32, false),
         ];
-        assert_eq!(
-            crossing_shown_by_trace(580.22, (579.85, 588.39, 2), &late, r),
-            None
-        );
-        // Handed over too close to the next tick to be sure the compositor's frame took it,
-        // and no later frame of snip's to judge from.
         let close = [f(580.30, 582.90, true), f(583.20, 583.21, false)];
-        assert_eq!(
-            crossing_shown_by_trace(580.22, (579.85, 588.39, 2), &close, r),
-            None
-        );
-        // A long span with snip's frames in it before the crossing's: they may have made
-        // the merged presents, so the stamp stands.
-        assert_eq!(
-            crossing_shown_by_trace(580.22, (500.0, 588.39, 2), &facet, r),
-            None
-        );
-        // The first crossing of a sweep: the screen stood still since the recording began
-        // (time 0), so both merged presents came from the compositor's frame at 583.20 on,
-        // the first no later than a present's least spacing before the stamp.
         let first = &facet[1..];
-        let at = crossing_shown_by_trace(580.22, (0.0, 588.39, 2), first, r).unwrap();
-        assert!((at - (588.39 - 0.9 * r)).abs() < 0.01, "{at}");
-        // Three merged presents cannot all have come after 583.20 by then: not judged.
-        assert_eq!(
-            crossing_shown_by_trace(580.22, (0.0, 588.39, 3), first, r),
-            None
-        );
-    }
-
-    #[test]
-    fn a_crossing_handed_over_just_before_the_next_tick_is_judged_from_the_frame_after() {
-        // The highlight arrived only 0.03 ms before the next tick, too late to
-        // rely on that tick. A merged frame can only count from the following tick.
-        let f = |start: f64, done: f64, highlight: bool| FacetFrame {
-            window: 0,
-            start,
-            done,
-            highlight,
-        };
-        let r = 4.1667;
-        let facet = [
+        let near_tick = [
             f(3019.23, 3019.25, true),
             f(3019.28, 3019.28, false),
             f(3023.45, 3023.46, false),
             f(3027.57, 3027.57, false),
         ];
-        // The screen stood still before: the first of the 2 merged presents came no later
-        // than a present's least spacing before the stamp, after 3023.45.
-        let stamp = 3028.85;
-        let at = crossing_shown_by_trace(3019.15, (0.0, stamp, 2), &facet, r).unwrap();
-        assert!((at - (stamp - 0.9 * r)).abs() < 0.01, "{at}");
-        // Never before the frame that surely took it: a stamp too early for that is not judged.
-        assert_eq!(
-            crossing_shown_by_trace(3019.15, (0.0, 3026.0, 2), &facet, r),
-            None
-        );
-        // A present at every refresh: the first at or after 3023.45 counts.
-        let at = crossing_shown_by_trace(3019.15, (3020.52, 3028.85, 2), &facet, r).unwrap();
-        assert!((at - 3024.685).abs() < 0.01, "{at}");
+        for (label, crossing, span, frames, expected) in [
+            (
+                "merged",
+                580.22,
+                (579.85, 588.39, 2),
+                &facet[..],
+                Some(584.12),
+            ),
+            ("every present", 580.22, (579.85, 588.39, 1), &facet, None),
+            ("late", 580.22, (579.85, 588.39, 2), &late, None),
+            ("too close", 580.22, (579.85, 588.39, 2), &close, None),
+            ("prior frames", 580.22, (500., 588.39, 2), &facet, None),
+            (
+                "first",
+                580.22,
+                (0., 588.39, 2),
+                first,
+                Some(588.39 - 0.9 * r),
+            ),
+            ("too many", 580.22, (0., 588.39, 3), first, None),
+            (
+                "near tick",
+                3019.15,
+                (0., 3028.85, 2),
+                &near_tick,
+                Some(3028.85 - 0.9 * r),
+            ),
+            ("too early", 3019.15, (0., 3026., 2), &near_tick, None),
+            (
+                "each refresh",
+                3019.15,
+                (3020.52, 3028.85, 2),
+                &near_tick,
+                Some(3024.685),
+            ),
+        ] {
+            let at = crossing_shown_by_trace(crossing, span, frames, r);
+            match expected {
+                Some(want) => assert!(
+                    at.is_some_and(|t| (t - want).abs() < 0.01),
+                    "{label}: {at:?}"
+                ),
+                None => assert_eq!(at, None, "{label}"),
+            }
+        }
     }
 
     /// snip's trace column line, as snip-core's `frame_trace` writes it.
@@ -2459,91 +2441,51 @@ mod tests {
     const R240: f64 = 1000.0 / 240.0;
 
     #[test]
-    fn a_real_skip_is_one_missed_refresh() {
-        // Slot 50 is empty: a gap of 8.33 ms.
-        let t = on_grid((0..100).filter(|k| *k != 50), R240);
-        let g = grid(&t, &[], R240);
-        assert_eq!(g.missed, 1, "{g:?}");
-        assert_eq!(g.missed_at, vec![(50, 1)]);
-        assert_eq!(late_frames(&t, &[], &[(0.0, 1e9)], &[], R240).late(), 1);
-        // Unless the frame after it showed nothing new.
-        let mut changed = vec![true; t.len()];
-        changed[50] = false;
-        let g = refresh_grid(&t, &[], &changed, &[(0.0, 1e9)], &[], R240);
-        assert_eq!(g.missed, 0);
+    fn a_gap_costs_one_refresh_unless_the_picture_stayed_still() {
+        for (n, slot) in [(101, 50), (41, 20)] {
+            let t = on_grid((0..n).filter(|k| *k != slot), R240);
+            let slot = slot as usize;
+            let g = grid(&t, &[], R240);
+            assert_eq!(g.missed, 1, "slot {slot}: {g:?}");
+            assert_eq!(g.missed_at, [(slot, 1)], "slot {slot}");
+            assert!(!g.nothing_new(slot) && !g.jitter_only(slot), "slot {slot}");
+            let mut p = late_frames(&t, &[], &[(0., 1e9)], &[], R240);
+            assert_eq!(p.late(), 1, "slot {slot}");
+            assert_eq!(p.late_at, [slot], "slot {slot}");
+            let mut changed = vec![true; t.len()];
+            changed[slot] = false;
+            let g = refresh_grid(&t, &[], &changed, &[(0., 1e9)], &[], R240);
+            assert_eq!(g.missed, 0, "slot {slot}");
+            assert!(g.jitter_only(slot) || g.nothing_new(slot), "slot {slot}");
+            p.late_after_at = p.late_at.clone();
+            p.late_after = 1;
+            assert_eq!(p.excuse_jitter(&g), 1, "slot {slot}");
+        }
     }
 
     #[test]
-    fn stamp_jitter_is_late_but_misses_nothing() {
-        // One composition stamped late (6.5 ms after the last), the next early (1.9 ms).
-        let mut t = on_grid(0..40, R240);
-        t[20] = t[19] + 6.5;
-        t[21] = t[20] + 1.9;
-        for k in 22..40 {
-            t[k] = t[21] + f64::from(k as i32 - 21) * R240;
+    fn an_early_and_a_late_stamp_can_still_fill_every_slot() {
+        for (first, second, third, late, moved) in [
+            (6.5, 1.9, R240, 20, &[20][..]),
+            (1.9, 6.43, R240, 21, &[20]),
+            (R240 - 1.2, R240 + 2.3, R240 - 1.1, 21, &[]),
+        ] {
+            let mut t = on_grid(0..40, R240);
+            t[20] = t[19] + first;
+            t[21] = t[20] + second;
+            for k in 22..40 {
+                t[k] = t[21] + third + f64::from(k as i32 - 22) * R240;
+            }
+            let p = late_frames(&t, &[], &[(0., 1e9)], &[], R240);
+            assert_eq!(p.late(), 1, "first gap {first}");
+            assert_eq!(p.late_at, [late], "first gap {first}");
+            let g = grid(&t, &[], R240);
+            assert_eq!(g.missed, 0, "first gap {first}: {g:?}");
+            assert_eq!(g.jitter_at, moved, "first gap {first}");
+            if moved.is_empty() {
+                assert!(g.jitter_only(late), "{g:?}");
+            }
         }
-        let p = late_frames(&t, &[], &[(0.0, 1e9)], &[], R240);
-        assert_eq!(p.late(), 1);
-        assert_eq!(p.late_at, vec![20]);
-        let g = grid(&t, &[], R240);
-        assert_eq!(g.missed, 0, "{g:?}");
-        assert_eq!(g.jitter_at, vec![20]);
-        // The other way round: one stamped early, the next late. The early one shares the
-        // slot before, which is taken, so the late one moves on.
-        let mut t = on_grid(0..40, R240);
-        t[20] = t[19] + 1.9;
-        for k in 21..40 {
-            t[k] = t[20] + 6.43 + f64::from(k as i32 - 21) * R240;
-        }
-        let g = grid(&t, &[], R240);
-        assert_eq!(g.missed, 0, "{g:?}");
-        assert_eq!(g.jitter_at, vec![20]);
-    }
-
-    #[test]
-    fn stamp_jitter_without_a_shared_slot_is_jitter_too() {
-        // Seen 2026-11-29 (confirm toast card, 6.4 ms): one stamp about a millisecond early
-        // and the next about a millisecond late. No two round into one slot, so none is
-        // moved; still every refresh had its frame. A missed refresh leaves a slot.
-        let mut t = on_grid(0..40, R240);
-        t[20] = t[19] + R240 - 1.2;
-        t[21] = t[20] + R240 + 2.3;
-        t[22] = t[21] + R240 - 1.1;
-        for k in 23..40 {
-            t[k] = t[22] + f64::from(k as i32 - 22) * R240;
-        }
-        let p = late_frames(&t, &[], &[(0.0, 1e9)], &[], R240);
-        assert_eq!(p.late_at, vec![21]);
-        let g = grid(&t, &[], R240);
-        assert_eq!((g.missed, g.jitter_at.len()), (0, 0), "{g:?}");
-        assert!(g.jitter_only(21), "{g:?}");
-        // A refresh missed: 8.3 ms between two frames, a slot left empty.
-        let t: Vec<f64> = on_grid((0..40).map(|k| if k < 20 { k } else { k + 1 }), R240);
-        let g = grid(&t, &[], R240);
-        assert_eq!(g.missed, 1);
-        assert!(!g.jitter_only(20), "{g:?}");
-    }
-
-    #[test]
-    fn a_late_frame_that_shows_nothing_new_is_not_a_miss() {
-        // Seen 2026-11-29 (hover bar slow): 7.3 ms to a frame that changed nothing, as a
-        // highlight's fade waited for the next button. The grid misses nothing there; the
-        // judge leaves it out too.
-        let t: Vec<f64> = on_grid((0..40).map(|k| if k < 20 { k } else { k + 1 }), R240);
-        let mut changed = vec![true; t.len()];
-        changed[20] = false;
-        let mut p = late_frames(&t, &[], &[(0.0, 1e9)], &[], R240);
-        assert_eq!(p.late_at, vec![20]);
-        let g = refresh_grid(&t, &[], &changed, &[(0.0, 1e9)], &[], R240);
-        assert_eq!(g.missed, 0, "{g:?}");
-        assert!(g.jitter_only(20) || g.nothing_new(20), "{g:?}");
-        // Late frames after the first two only are left out.
-        p.late_after_at = p.late_at.clone();
-        p.late_after = 1;
-        assert_eq!(p.excuse_jitter(&g), 1);
-        // A frame that changed something after an empty slot is a miss.
-        let g = grid(&t, &[], R240);
-        assert!(!g.nothing_new(20), "{g:?}");
     }
 
     #[test]

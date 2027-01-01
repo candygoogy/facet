@@ -392,8 +392,49 @@ fn hdr_screenshot_and_analysis_keep_the_same_scene_outside_the_pointer() {
 }
 
 #[test]
-fn stationary_pointer_missing_from_the_first_picture_is_drawn_on_the_clean_patch() {
-    check_embedded_pointer(false);
+fn clean_pixels_leave_one_pointer_whether_or_not_it_was_embedded() {
+    let bounds = rect(-16, -24, 80, 56);
+    let mark = rect(-4, 5, 12, 21);
+    let local = mark.translate(-bounds.left, -bounds.top);
+    let shown = picture(bounds, Some(mark));
+    let clean = picture(bounds, None);
+    let region = Region::Rect(bounds);
+    for present in [false, true] {
+        let first = if present { &shown } else { &clean };
+        for hdr in [false, true] {
+            for hide_first in [false, true] {
+                let mut f = frozen(&[bounds], std::slice::from_ref(first));
+                f.monitors[0].hdr = hdr;
+                f.clean_later_with(0, Some(clean.clone()), None, Ok([local, Rect::default()]))
+                    .unwrap();
+                include(&mut f, cursor(mark));
+                let case = format!("embedded={present} hdr={hdr} hidden={hide_first}");
+                assert!(f.clean_pending(), "{case}");
+                assert!(f.take_clean().is_empty(), "{case}");
+                assert_eq!(&read_region(&f, &region).unwrap(), first, "{case}");
+                if hide_first {
+                    f.show_pointer(false);
+                }
+                assert_eq!(f.settle(), [MonitorId(1)], "{case}");
+                assert_eq!(
+                    matches!(f.notes()[0].clean_fit, Some(CleanFit::Whole(_))),
+                    hdr,
+                    "{case}"
+                );
+                assert_eq!(analysis(&f, bounds), clean, "{case}");
+                assert_eq!(
+                    &read_region(&f, &region).unwrap(),
+                    if hide_first { &clean } else { &shown },
+                    "{case}"
+                );
+                f.show_pointer(false);
+                assert_eq!(read_region(&f, &region).unwrap(), clean, "{case}");
+                f.show_pointer(true);
+                assert_eq!(read_region(&f, &region).unwrap(), shown, "{case}");
+                assert!(f.take_clean().is_empty(), "{case}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -435,60 +476,49 @@ fn check_idle_watch(reply_first: bool) {
 }
 
 #[test]
-fn a_pointer_crossing_monitors_is_drawn_only_at_its_frozen_position() {
-    check_crossing(32, 128, false);
-}
-
-#[test]
-fn a_moved_pointer_can_cross_the_seam_without_its_hotspot() {
-    check_crossing(32, 86, false);
-}
-
-#[test]
-fn a_separate_pointer_moving_off_the_seam_keeps_the_neighbours_job() {
-    check_crossing(86, 128, true);
-}
-
-fn check_crossing(from: i32, to: i32, separate: bool) {
-    let a = rect(0, 0, 96, 64);
-    let b = a.translate(96, 0);
-    let mark = rect(from, 16, from + 32, 48);
-    let moved = mark.translate(to - from, 0);
-    let mut f = frozen(&[a, b], &[picture(a, None), picture(b, Some(moved))]);
-    let mut snapshot = cursor(mark);
-    for (index, bounds) in [a, b].into_iter().enumerate() {
-        let p = DuplicationPointer {
-            drawn_here: bounds.contains(snapshot.at)
-                || snapshot.on_monitor(
-                    bounds,
-                    Some(CursorState {
-                        flags: 1,
-                        handle: 1,
-                        x: moved.left + 1,
-                        y: moved.top + 1,
-                    }),
-                ),
-            updated: index == 0 && separate,
-            separate: index == 0 && separate,
-            x: mark.left,
-            y: mark.top,
-        };
-        f.monitors[index].duplication_pointer = Some(p);
-        if p.in_picture() {
-            f.clean_when_waited_for(index, picture(bounds, None))
-                .unwrap();
+fn a_pointer_crossing_a_seam_is_drawn_once_at_its_frozen_position() {
+    for (from, to, separate) in [(32, 128, false), (32, 86, false), (86, 128, true)] {
+        let a = rect(0, 0, 96, 64);
+        let b = a.translate(96, 0);
+        let mark = rect(from, 16, from + 32, 48);
+        let moved = mark.translate(to - from, 0);
+        let mut f = frozen(&[a, b], &[picture(a, None), picture(b, Some(moved))]);
+        let mut snapshot = cursor(mark);
+        for (index, bounds) in [a, b].into_iter().enumerate() {
+            let p = DuplicationPointer {
+                drawn_here: bounds.contains(snapshot.at)
+                    || snapshot.on_monitor(
+                        bounds,
+                        Some(CursorState {
+                            flags: 1,
+                            handle: 1,
+                            x: moved.left + 1,
+                            y: moved.top + 1,
+                        }),
+                    ),
+                updated: index == 0 && separate,
+                separate: index == 0 && separate,
+                x: mark.left,
+                y: mark.top,
+            };
+            f.monitors[index].duplication_pointer = Some(p);
+            if p.in_picture() {
+                f.clean_when_waited_for(index, picture(bounds, None))
+                    .unwrap();
+            }
         }
+        include(&mut f, snapshot);
+        f.settle_for_output(a.union(&b));
+        let right = read_region(&f, &Region::Rect(b)).unwrap();
+        let expected = picture(b, Some(mark));
+        assert_eq!(right, expected, "{from} to {to}: second monitor");
+        assert_eq!(analysis(&f, b), picture(b, None), "{from} to {to}");
+        assert_eq!(
+            read_region(&f, &Region::Rect(a.union(&b))).unwrap(),
+            picture(a.union(&b), Some(mark)),
+            "{from} to {to}"
+        );
     }
-    include(&mut f, snapshot);
-    f.settle_for_output(a.union(&b));
-    let right = read_region(&f, &Region::Rect(b)).unwrap();
-    let expected = picture(b, Some(mark));
-    assert_eq!(right, expected, "wrong pixels on the second monitor");
-    assert_eq!(analysis(&f, b), picture(b, None));
-    assert_eq!(
-        read_region(&f, &Region::Rect(a.union(&b))).unwrap(),
-        picture(a.union(&b), Some(mark))
-    );
 }
 
 #[test]
@@ -638,51 +668,6 @@ fn a_failed_redraw_cannot_erase_an_embedded_pointer() {
         );
         assert_eq!(f.notes()[0].clean, super::super::CleanPicture::NotDelivered);
         assert_eq!(read_region(&f, &Region::Rect(bounds)).unwrap(), shown);
-    }
-}
-
-#[test]
-fn embedded_pointer_never_blends_twice_or_flickers_when_clean_pixels_arrive() {
-    check_embedded_pointer(true);
-}
-
-fn check_embedded_pointer(present: bool) {
-    let bounds = rect(-16, -24, 80, 56);
-    let mark = rect(-4, 5, 12, 21);
-    let local = mark.translate(-bounds.left, -bounds.top);
-    let shown = picture(bounds, Some(mark));
-    let clean = picture(bounds, None);
-    let region = Region::Rect(bounds);
-    let first = if present { &shown } else { &clean };
-    for hdr in [false, true] {
-        for hide_first in [false, true] {
-            let mut f = frozen(&[bounds], std::slice::from_ref(first));
-            f.monitors[0].hdr = hdr;
-            f.clean_later_with(0, Some(clean.clone()), None, Ok([local, Rect::default()]))
-                .unwrap();
-            include(&mut f, cursor(mark));
-            assert!(f.clean_pending());
-            assert!(f.take_clean().is_empty());
-            assert_eq!(&read_region(&f, &region).unwrap(), first);
-            if hide_first {
-                f.show_pointer(false);
-            }
-            assert_eq!(f.settle(), [MonitorId(1)]);
-            assert_eq!(
-                matches!(f.notes()[0].clean_fit, Some(CleanFit::Whole(_))),
-                hdr
-            );
-            assert_eq!(analysis(&f, bounds), clean);
-            assert_eq!(
-                &read_region(&f, &region).unwrap(),
-                if hide_first { &clean } else { &shown }
-            );
-            f.show_pointer(false);
-            assert_eq!(read_region(&f, &region).unwrap(), clean);
-            f.show_pointer(true);
-            assert_eq!(read_region(&f, &region).unwrap(), shown);
-            assert!(f.take_clean().is_empty());
-        }
     }
 }
 

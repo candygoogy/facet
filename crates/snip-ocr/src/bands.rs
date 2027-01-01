@@ -309,9 +309,24 @@ mod tests {
     }
 
     #[test]
-    fn a_4k_picture_is_four_overlapping_bands() {
+    fn band_count_respects_threads_and_minimum_height_and_covers_the_image() {
+        for (w, h, threads, count) in [
+            (3840, 2160, 16, 4),
+            (3840, 2160, 8, 4),
+            (3840, 2160, 4, 2),
+            (3840, 2160, 2, 1),
+            (3840, 2160, 1, 1),
+            (1280, 720, 16, 2),
+            (6000, 500, 16, 1),
+            (1000, 500, 16, 1),
+        ] {
+            assert_eq!(
+                band_count(Size { w, h }, threads),
+                count,
+                "{w}x{h}, {threads} threads"
+            );
+        }
         let size = Size { w: 3840, h: 2160 };
-        assert_eq!(band_count(size, 16), 4);
         let bands = plan_bands(size, 4, 64);
         assert_eq!(
             rows(&bands),
@@ -320,25 +335,7 @@ mod tests {
         for t in &bands {
             assert_eq!((t.source.left, t.source.right, t.scale), (0, 3840, 1.0));
         }
-    }
-
-    #[test]
-    fn band_count_follows_the_threads_and_the_height() {
-        let size = Size { w: 3840, h: 2160 };
-        assert_eq!(band_count(size, 8), 4);
-        assert_eq!(band_count(size, 4), 2);
-        assert_eq!(band_count(size, 2), 1);
-        assert_eq!(band_count(size, 1), 1);
-        // 720 px tall: two bands of at least 300 px, however many threads.
-        assert_eq!(band_count(Size { w: 1280, h: 720 }, 16), 2);
-        // Wide but short: one band.
-        assert_eq!(band_count(Size { w: 6000, h: 500 }, 16), 1);
-    }
-
-    #[test]
-    fn a_small_picture_stays_one_tile() {
         let size = Size { w: 1000, h: 500 };
-        assert_eq!(band_count(size, 16), 1);
         assert_eq!(rows(&plan_bands(size, 1, 64)), [(0, 500)]);
         // A count the height cannot take is one tile too.
         assert_eq!(
@@ -432,57 +429,36 @@ mod tests {
     }
 
     #[test]
-    fn columns_carry_on_across_a_border() {
+    fn columns_continue_across_bands_but_table_cells_stay_in_row_order() {
         let bands = plan_bands(Size { w: 1000, h: 1000 }, 2, 64);
-        // Two columns; the recogniser gives each band's lines column by column.
-        let parts = vec![
+        for (label, upper, lower, expected) in [
             (
-                bands[0],
-                found(vec![
+                "columns",
+                vec![
                     line("a1", 10.0, 440.0),
                     line("a2", 10.0, 470.0),
                     line("b1", 500.0, 440.0),
                     line("b2", 500.0, 470.0),
-                ]),
-            ),
-            (
-                bands[1],
-                found(vec![
+                ],
+                vec![
                     line("a3", 10.0, 42.0),
                     line("a4", 10.0, 72.0),
                     line("b3", 500.0, 42.0),
                     line("b4", 500.0, 72.0),
                     // Across both columns, below them.
                     line("footer", 10.0, 300.0),
-                ]),
-            ),
-        ];
-        assert_eq!(
-            texts(&merge_bands(parts)),
-            ["a1", "a2", "a3", "a4", "b1", "b2", "b3", "b4", "footer"]
-        );
-    }
-
-    #[test]
-    fn rows_read_across_stay_in_band_order() {
-        let bands = plan_bands(Size { w: 1000, h: 1000 }, 2, 64);
-        // A table read row by row: each cell is a run of one line.
-        let parts = vec![
-            (
-                bands[0],
-                found(vec![
-                    line("name1", 10.0, 440.0),
-                    line("value1", 500.0, 440.0),
-                ]),
+                ],
+                &["a1", "a2", "a3", "a4", "b1", "b2", "b3", "b4", "footer"][..],
             ),
             (
-                bands[1],
-                found(vec![line("name2", 10.0, 42.0), line("value2", 500.0, 42.0)]),
+                "table",
+                vec![line("name1", 10., 440.), line("value1", 500., 440.)],
+                vec![line("name2", 10., 42.), line("value2", 500., 42.)],
+                &["name1", "value1", "name2", "value2"],
             ),
-        ];
-        assert_eq!(
-            texts(&merge_bands(parts)),
-            ["name1", "value1", "name2", "value2"]
-        );
+        ] {
+            let merged = merge_bands(vec![(bands[0], found(upper)), (bands[1], found(lower))]);
+            assert_eq!(texts(&merged), expected, "{label}");
+        }
     }
 }

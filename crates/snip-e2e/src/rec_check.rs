@@ -392,14 +392,22 @@ mod tests {
     }
 
     #[test]
-    fn dropped_frames_count_what_the_counters_lack() {
-        assert_eq!(
-            dropped_frames(&clip(1000, 1), 60),
-            Some(Dropped {
-                expected: 1000,
-                dropped: 0
-            })
-        );
+    fn counter_gaps_count_as_drops_only_at_the_recorded_rate() {
+        let counters: Vec<u64> = (0..121).map(|n| 33 + n * 207 / 120).collect();
+        let r = clip_of(30, &counters);
+        assert_eq!((r.counter_gaps, r.repeated), (87, 0));
+        assert!(judge(RecCase::Full30, &r, UHD).is_empty());
+        for (clip, fps, expected) in [(clip(1000, 1), 60, 1000), (r, 30, 121)] {
+            assert_eq!(
+                dropped_frames(&clip, fps),
+                Some(Dropped {
+                    expected,
+                    dropped: 0
+                }),
+                "{fps} fps"
+            );
+            assert!(drop_times(&clip, fps).is_empty(), "{fps} fps");
+        }
         // 0, 1, 1, 3, 4 at 60, the pattern at 60: 1 repeated, 2 dropped.
         let r = clip_of(60, &[0, 1, 1, 3, 4]);
         assert_eq!(
@@ -431,23 +439,6 @@ mod tests {
         assert_eq!(dropped_frames(&r, 60), None);
     }
 
-    /// A faster pattern skips counter values even when every 30 fps slot has a new picture.
-    #[test]
-    fn a_new_picture_in_every_slot_drops_nothing_whatever_the_pattern_rate() {
-        let counters: Vec<u64> = (0..121).map(|n| 33 + n * 207 / 120).collect();
-        let r = clip_of(30, &counters);
-        assert_eq!((r.counter_gaps, r.repeated), (87, 0));
-        assert_eq!(
-            dropped_frames(&r, 30),
-            Some(Dropped {
-                expected: 121,
-                dropped: 0
-            })
-        );
-        assert!(judge(RecCase::Full30, &r, UHD).is_empty());
-        assert!(drop_times(&r, 30).is_empty());
-    }
-
     #[test]
     fn at_30_a_repeated_picture_or_an_empty_slot_is_dropped() {
         let mut counters = counters_at(240, 52.0 / 30.0);
@@ -467,9 +458,7 @@ mod tests {
     }
 
     #[test]
-    fn spec_marks_pass_and_fail() {
-        assert!(judge(RecCase::Full60, &clip(1000, 1), UHD).is_empty());
-        assert!(judge(RecCase::Full30, &clip_of(30, &counters_at(1000, 2.0)), UHD).is_empty());
+    fn recordings_fail_for_drops_wrong_size_bad_sound_or_an_unfinished_file() {
         // 1100 frames at 60 of a pattern at 60, `missing` numbers shown a frame late (the
         // frame before repeated).
         let short = |missing: u64| {
@@ -479,28 +468,6 @@ mod tests {
         };
         // 9 dropped of 1100 passes at 4K 60, fails the zone's 0.1 %.
         assert_eq!(dropped_frames(&short(9), 60).map(|d| d.dropped), Some(9));
-        assert!(judge(RecCase::Full60, &short(9), UHD).is_empty());
-        assert_eq!(judge(RecCase::Zone60, &short(9), UHD).len(), 1);
-        // 11 of 1100 is 1 %: not under it.
-        assert_eq!(judge(RecCase::Full60, &short(11), UHD).len(), 1);
-    }
-
-    #[test]
-    fn sound_must_be_checked_and_in_step() {
-        let mut r = clip(600, 1);
-        r.worst_av_offset_ms = Some(-40.0);
-        assert!(judge(RecCase::Full60, &r, UHD).is_empty());
-        r.worst_av_offset_ms = Some(40.5);
-        assert_eq!(judge(RecCase::Full60, &r, UHD).len(), 1);
-        // No tone paired: nothing was checked, which fails.
-        r.worst_av_offset_ms = None;
-        assert_eq!(judge(RecCase::Full60, &r, UHD).len(), 1);
-        r.has_audio = false;
-        assert_eq!(judge(RecCase::Full60, &r, UHD).len(), 2);
-    }
-
-    #[test]
-    fn a_clip_of_another_size_fails() {
         assert_eq!(
             expected_size(RecCase::Full60, Size { w: 2561, h: 1441 }),
             Size { w: 2560, h: 1440 }
@@ -508,17 +475,40 @@ mod tests {
         assert_eq!(expected_size(RecCase::Full30, UHD), UHD);
         let zone = expected_size(RecCase::Zone60, UHD);
         assert_eq!(zone, Size { w: 1920, h: 1080 });
-        assert_eq!(judge(RecCase::Zone60, &clip(1000, 1), zone).len(), 1);
-        let mut r = clip(1000, 1);
-        r.size = zone;
-        assert!(judge(RecCase::Zone60, &r, zone).is_empty());
-    }
-
-    #[test]
-    fn a_clip_left_fragmented_after_stop_fails() {
-        let mut r = clip(600, 1);
-        r.fragmented = true;
-        assert_eq!(judge(RecCase::Full60, &r, UHD).len(), 1);
+        let mut cropped = clip(1000, 1);
+        cropped.size = zone;
+        let sound = |offset, audio| {
+            let mut r = clip(600, 1);
+            r.worst_av_offset_ms = offset;
+            r.has_audio = audio;
+            r
+        };
+        let mut fragment = clip(600, 1);
+        fragment.fragmented = true;
+        use RecCase::*;
+        for (label, case, clip, size, failures) in [
+            ("full", Full60, clip(1000, 1), UHD, 0),
+            (
+                "half rate",
+                Full30,
+                clip_of(30, &counters_at(1000, 2.0)),
+                UHD,
+                0,
+            ),
+            ("9 drops", Full60, short(9), UHD, 0),
+            ("9 drops", Zone60, short(9), UHD, 1),
+            ("one percent", Full60, short(11), UHD, 1),
+            ("uncropped", Zone60, clip(1000, 1), zone, 1),
+            ("cropped", Zone60, cropped, zone, 0),
+            ("at limit", Full60, sound(Some(-40.0), true), UHD, 0),
+            ("late", Full60, sound(Some(40.5), true), UHD, 1),
+            ("missing tone", Full60, sound(None, true), UHD, 1),
+            ("no audio", Full60, sound(None, false), UHD, 2),
+            ("fragmented", Full60, fragment, UHD, 1),
+        ] {
+            let problems = judge(case, &clip, size);
+            assert_eq!(problems.len(), failures, "{case:?} {label}: {problems:?}");
+        }
     }
 
     #[test]

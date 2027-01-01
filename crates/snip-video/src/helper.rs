@@ -2975,30 +2975,43 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_replacement_no_longer_has_the_previous_writer() {
-        let a = (snip_geometry::Size { w: 1280, h: 720 }, 60);
-        let b = (snip_geometry::Size { w: 960, h: 540 }, 60);
-        for failure in [Ok(false), Err(MediaError::Unsupported("test encoder"))] {
-            let mut last = Some(a);
-            assert!(warm_selection(&mut last, b, || failure).is_some());
-            assert!(warm_selection(&mut last, b, || unreachable!()).is_none());
-            assert!(
-                matches!(warm_selection(&mut last, a, || Ok(true)), Some(Ok(true))),
-                "making B released A, so returning to A must make it again"
-            );
-            assert!(warm_selection(&mut last, a, || unreachable!()).is_none());
-        }
-    }
-
-    #[test]
-    fn a_software_selection_preserves_the_writer_but_a_rate_change_replaces_it() {
+    fn only_a_software_selection_leaves_the_previous_warm_writer_available() {
         let size = snip_geometry::Size { w: 1280, h: 720 };
         let tiny = snip_geometry::Size { w: 64, h: 64 };
-        let mut last = Some((size, 60));
-        assert!(warm_selection(&mut last, (tiny, 60), || unreachable!()).is_none());
-        assert!(warm_selection(&mut last, (size, 60), || unreachable!()).is_none());
-        assert!(warm_selection(&mut last, (size, 30), || Ok(true)).is_some());
-        assert_eq!(last, Some((size, 30)));
+        let a = (size, 60);
+        let b = (snip_geometry::Size { w: 960, h: 540 }, 60);
+        for (case, key, result) in [
+            ("no writer", b, Ok(false)),
+            ("failure", b, Err(MediaError::Unsupported("test encoder"))),
+            ("rate change", (size, 30), Ok(true)),
+        ] {
+            let mut last = Some(a);
+            assert!(
+                warm_selection(&mut last, (tiny, 60), || unreachable!()).is_none(),
+                "{case}"
+            );
+            assert!(
+                warm_selection(&mut last, a, || unreachable!()).is_none(),
+                "{case}"
+            );
+            assert!(
+                warm_selection(&mut last, key, || result).is_some(),
+                "{case}"
+            );
+            assert_eq!(last, Some(key), "{case}");
+            assert!(
+                warm_selection(&mut last, key, || unreachable!()).is_none(),
+                "{case}"
+            );
+            assert!(
+                matches!(warm_selection(&mut last, a, || Ok(true)), Some(Ok(true))),
+                "{case}"
+            );
+            assert!(
+                warm_selection(&mut last, a, || unreachable!()).is_none(),
+                "{case}"
+            );
+        }
     }
 
     #[test]

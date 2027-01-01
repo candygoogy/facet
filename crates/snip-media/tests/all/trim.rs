@@ -181,29 +181,25 @@ fn smart_trims_match_the_whole_encode(src: &Clip, tag: &str, ranges: &[(u64, u64
     );
 }
 
-/// A screen that stands still now and then (about one frame in eight, and a whole second):
-/// Media Foundation rates the clip at 49 fps, so some stored frames share a number. Each
-/// cut has a key frame inside (numbers 107, 161, 264, 317, 372), the second across the still
-/// second.
 #[test]
 #[ignore = "media: encodes video. Run `cargo test -p snip-media --test all trim::smart_trim_takes_a_clip_with_frames_left_out -- --ignored --exact`"]
 fn smart_trim_takes_a_clip_with_frames_left_out() {
-    let src = recorded_clip("trim-src-still", |n, random| {
-        random % 8 == 3 || (4 * u64::from(FPS)..5 * u64::from(FPS)).contains(&n)
-    });
-    // At the same start, a short tail keeps two readers and a long
-    // tail can copy both tracks from a single position.
-    let ranges = [(137, 420), (179, 280), (290, 360), (61, 200), (61, 420)];
-    smart_trims_match_the_whole_encode(&src, "still", &ranges);
-}
-
-/// A screen that moves for a second and a half and then twice a second: rated at about
-/// 11 fps, with up to six stored frames to a number where it moved.
-#[test]
-#[ignore = "media: encodes video. Run `cargo test -p snip-media --test all trim::smart_trim_takes_a_clip_that_hardly_moves -- --ignored --exact`"]
-fn smart_trim_takes_a_clip_that_hardly_moves() {
-    let src = recorded_clip("trim-src-sparse", |n, _| n > 90 && !n.is_multiple_of(30));
-    smart_trims_match_the_whole_encode(&src, "sparse", &[(5, 60), (3, 100)]);
+    for (case, sparse, ranges) in [
+        (
+            "still",
+            false,
+            &[(137, 420), (179, 280), (290, 360), (61, 200), (61, 420)][..],
+        ),
+        ("sparse", true, &[(5, 60), (3, 100)]),
+    ] {
+        let still: fn(u64, u64) -> bool = if sparse {
+            |n, _| n > 90 && !n.is_multiple_of(30)
+        } else {
+            |n, random| random % 8 == 3 || (4 * u64::from(FPS)..5 * u64::from(FPS)).contains(&n)
+        };
+        let src = recorded_clip(&format!("trim-src-{case}"), still);
+        smart_trims_match_the_whole_encode(&src, case, ranges);
+    }
 }
 
 /// A cut on a key frame captured a little after its frame's start (uneven capture times)

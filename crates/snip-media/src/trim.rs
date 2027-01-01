@@ -2117,85 +2117,77 @@ mod tests {
     }
 
     #[test]
-    fn a_smart_cut_reuses_the_stored_rate_even_with_frames_left_out() {
-        // Only ten pictures a second on average. The track still uses
-        // the recorder's 60,000-unit clock and the encoder must use 60.
-        let bytes = synthetic_mp4_timed(&[(90, 6000)], Some(&[1, 61]), false);
-        assert_eq!(
-            trim_info(&mut Cursor::new(&bytes), bytes.len() as u64, 30),
-            Some((false, Some(60)))
-        );
-    }
-
-    #[test]
-    fn stss_keyframe_precheck_skips_mid_gop_and_keeps_idr() {
-        let bytes = synthetic_mp4(Some(&[1, 61, 121]), false);
-        let check = |frame| {
-            let mut cur = Cursor::new(&bytes);
-            trim_info(&mut cur, bytes.len() as u64, frame).map(|info| info.0)
-        };
-        assert_eq!(check(0), Some(true));
-        assert_eq!(check(60), Some(true));
-        assert_eq!(check(120), Some(true));
-        assert_eq!(check(30), Some(false));
-        assert_eq!(check(59), Some(false));
-        assert_eq!(check(61), Some(false));
-
-        // Missing `stss` or fragmented MP4 must fail open (`true`).
-        let no_stss = synthetic_mp4(None, false);
-        assert_eq!(
-            trim_info(&mut Cursor::new(&no_stss), no_stss.len() as u64, 30),
-            Some((true, Some(60)))
-        );
-        let frag = synthetic_mp4(Some(&[1]), true);
-        assert_eq!(
-            trim_info(&mut Cursor::new(&frag), frag.len() as u64, 30),
-            Some((true, None))
-        );
-    }
-
-    /// A key frame stored before frames left out (a still screen) is the frame shown up to
-    /// the next stored one: a cut there may be copied; one past the next stored frame not.
-    #[test]
-    fn the_precheck_takes_a_key_frame_shown_across_frames_left_out() {
+    fn smart_cut_uses_the_stored_rate_and_the_key_frame_on_the_last_tick() {
+        let keys = &[1, 61, 121];
+        let sparse = synthetic_mp4_timed(&[(90, 6000)], Some(&[1, 61]), false);
         // 30 frames, a key frame lasting 10 frames' time, 149 more: 180 frames in 3.15 s,
         // which the clip's rate (rounded, 57 fps) numbers 29 and 38 for samples 31 and 32.
-        let bytes = synthetic_mp4_timed(
+        let held = synthetic_mp4_timed(
             &[(30, 1000), (1, 10_000), (149, 1000)],
             Some(&[1, 31, 91]),
             false,
         );
-        let check = |frame| {
-            let mut cur = Cursor::new(&bytes);
-            trim_info(&mut cur, bytes.len() as u64, frame).map(|info| info.0)
-        };
-        assert_eq!(check(29), Some(true));
-        assert_eq!(check(33), Some(true));
-        assert_eq!(check(37), Some(true));
-        assert_eq!(check(38), Some(false));
-        assert_eq!(check(28), Some(false));
-        // A count no clip has fails open.
-        let huge = synthetic_mp4_timed(&[(u32::MAX, 1)], Some(&[1]), false);
-        assert_eq!(
-            trim_info(&mut Cursor::new(&huge), huge.len() as u64, 30),
-            Some((true, Some(60)))
-        );
-    }
-
-    #[test]
-    fn the_precheck_keeps_a_key_frame_on_the_last_tick_of_a_frame() {
         // The MP4 reader gives sample 61 at 59500/60000 s as 9_916_666 ticks,
         // the last tick of frame 59. Rounding up puts it in frame 60 instead.
-        let bytes = synthetic_mp4_timed(
+        let last_tick = synthetic_mp4_timed(
             &[(59, 1000), (1, 500), (1, 1500), (419, 1000)],
-            Some(&[1, 61, 121]),
+            Some(keys),
             false,
         );
-        let check = |frame| trim_info(&mut Cursor::new(&bytes), bytes.len() as u64, frame);
-        assert_eq!(check(58), Some((false, Some(60))));
-        assert_eq!(check(59), Some((true, Some(60))));
-        assert_eq!(check(60), Some((true, Some(60))));
-        assert_eq!(check(61), Some((false, Some(60))));
+        for (case, bytes, rate, frames) in [
+            (
+                "regular",
+                synthetic_mp4(Some(keys), false),
+                Some(60),
+                &[
+                    (0, true),
+                    (60, true),
+                    (120, true),
+                    (30, false),
+                    (59, false),
+                    (61, false),
+                ][..],
+            ),
+            (
+                "held",
+                held,
+                Some(60),
+                &[(29, true), (33, true), (37, true), (38, false), (28, false)],
+            ),
+            (
+                "last tick",
+                last_tick,
+                Some(60),
+                &[(58, false), (59, true), (60, true), (61, false)],
+            ),
+            ("ten pictures per second", sparse, Some(60), &[(30, false)]),
+            (
+                "missing stss",
+                synthetic_mp4(None, false),
+                Some(60),
+                &[(30, true)],
+            ),
+            (
+                "fragmented",
+                synthetic_mp4(Some(&[1]), true),
+                None,
+                &[(30, true)],
+            ),
+            (
+                "impossible count",
+                synthetic_mp4_timed(&[(u32::MAX, 1)], Some(&[1]), false),
+                Some(60),
+                &[(30, true)],
+            ),
+        ] {
+            for &(frame, copy) in frames {
+                assert_eq!(
+                    trim_info(&mut Cursor::new(&bytes), bytes.len() as u64, frame),
+                    Some((copy, rate)),
+                    "{case} at {frame}"
+                );
+            }
+        }
     }
 
     /// Even a very long run takes one step. The result is the same as

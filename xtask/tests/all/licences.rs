@@ -60,6 +60,21 @@ fn expressions_are_judged_by_spdx_rules() {
         ("MIT / Apache-2.0", true),
         ("GPL-3.0/LGPL-3.0", false),
         ("  ( MIT\tOR  Apache-2.0 )AND\nUnicode-3.0 ", true),
+        ("", false),
+        ("   ", false),
+        ("MIT OR", false),
+        ("OR MIT", false),
+        ("(MIT", false),
+        ("MIT)", false),
+        ("MIT Apache-2.0", false),
+        ("MIT AND AND ISC", false),
+        ("MIT WITH", false),
+        ("WITH MIT", false),
+        ("MIT, Apache-2.0", false),
+        ("()", false),
+        ("MIT WITH (ISC)", false),
+        ("/MIT", false),
+        ("MIT/", false),
     ] {
         let want = if passes {
             Ok(())
@@ -67,29 +82,6 @@ fn expressions_are_judged_by_spdx_rules() {
             Err(vec!["dep 1.0.0".to_string()])
         };
         assert_eq!(one(licence), want, "{licence:?}");
-    }
-}
-
-#[test]
-fn unparseable_expressions_fail() {
-    for bad in [
-        "",
-        "   ",
-        "MIT OR",
-        "OR MIT",
-        "(MIT",
-        "MIT)",
-        "MIT Apache-2.0",
-        "MIT AND AND ISC",
-        "MIT WITH",
-        "WITH MIT",
-        "MIT, Apache-2.0",
-        "()",
-        "MIT WITH (ISC)",
-        "/MIT",
-        "MIT/",
-    ] {
-        assert!(one(bad).is_err(), "{bad:?} should fail");
     }
 }
 

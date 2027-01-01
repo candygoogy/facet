@@ -3107,9 +3107,19 @@ mod tests {
     }
 
     #[test]
-    fn methods_keep_the_given_order_without_repeats() {
-        assert_eq!(methods_for(&Method::ALL, true).as_slice(), &[D, G, S]);
-        assert_eq!(methods_for(&[S, G, S, G], true).as_slice(), &[S, G]);
+    fn capture_methods_keep_order_without_duplicates_or_cross_adapter_duplication() {
+        for (methods, same, expected) in [
+            (&Method::ALL[..], true, &[D, G, S][..]),
+            (&[S, G, S, G], true, &[S, G]),
+            (&Method::ALL, false, &[G, S]),
+            (&[D], false, &[]),
+        ] {
+            assert_eq!(
+                methods_for(methods, same).as_slice(),
+                expected,
+                "{methods:?}, same adapter={same}"
+            );
+        }
     }
 
     #[test]
@@ -3123,12 +3133,6 @@ mod tests {
         assert!(!upright(DXGI_MODE_ROTATION_ROTATE90));
         assert!(!upright(DXGI_MODE_ROTATION_ROTATE180));
         assert!(!upright(DXGI_MODE_ROTATION_ROTATE270));
-    }
-
-    #[test]
-    fn duplication_is_skipped_on_another_adapter() {
-        assert_eq!(methods_for(&Method::ALL, false).as_slice(), &[G, S]);
-        assert!(methods_for(&[D], false).as_slice().is_empty());
     }
 
     #[test]

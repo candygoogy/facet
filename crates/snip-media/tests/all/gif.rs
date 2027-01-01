@@ -279,64 +279,50 @@ fn left_out_frames_repeat_the_picture() {
 }
 
 #[test]
-#[ignore = "media: decodes video and encodes GIFs. Run `cargo test -p snip-media --test all gif::estimate_is_near_the_result -- --ignored --exact`"]
-fn estimate_is_near_the_result() {
-    let clip = make_clip("estimate", FULL_HD, 10, Pattern::Gradient);
-    let o = opts(GifQuality::High, 640);
-    let sizes = estimate_gif_sizes(&clip.0, None, 640, || false).unwrap();
-    let estimate = sizes.high;
-    let (out, _g) = export(&clip, None, o);
-    let real = std::fs::metadata(&out.0).unwrap().len();
-    eprintln!("estimate {estimate} bytes, real {real} bytes");
-    assert!(
-        estimate.abs_diff(real) * 10 <= real * 3,
-        "estimate {estimate} vs {real}"
-    );
-    let cancelled = estimate_gif_sizes(&clip.0, None, 640, || true);
-    assert!(
-        matches!(cancelled, Err(MediaError::Cancelled)),
-        "{cancelled:?}"
-    );
-    let (low, _g) = export(&clip, None, opts(GifQuality::Low, 640));
-    let real = std::fs::metadata(&low.0).unwrap().len();
-    eprintln!("Low: estimate {} bytes, real {real} bytes", sizes.low);
-    assert!(
-        sizes.low.abs_diff(real) * 10 <= real * 3,
-        "Low estimate {} vs {real}",
-        sizes.low
-    );
-}
-
-/// The estimate takes key frames, not every frame: on a clip with frames left out (key
-/// frames far apart) it stays near the GIF made, and a second one, on the device kept from
-/// the first, is the same.
-#[test]
-#[ignore = "media: decodes video and encodes GIFs. Run `cargo test -p snip-media --test all gif::estimate_of_a_clip_with_left_out_frames_is_near_the_result -- --ignored --exact`"]
-fn estimate_of_a_clip_with_left_out_frames_is_near_the_result() {
-    let clip = make_clip_every("estimate-still", FULL_HD, 10, Pattern::Stripes, 10);
-    let range = None;
-    let o = opts(GifQuality::High, 640);
-    let estimate = estimate_gif_sizes(&clip.0, range, 640, || false)
-        .unwrap()
-        .high;
-    let again = estimate_gif_sizes(&clip.0, range, 640, || false)
-        .unwrap()
-        .high;
-    release_gif_device();
-    assert_eq!(again, estimate);
-    let long = clip.long_copy("gif-estimate");
-    let deep = estimate_gif_sizes(&long.0, range, 640, || false)
-        .unwrap()
-        .high;
-    assert_eq!(deep, estimate);
-    let (out, g) = export(&clip, range, o);
-    assert_eq!(g.delays.len(), 240);
-    let real = std::fs::metadata(&out.0).unwrap().len();
-    eprintln!("estimate {estimate} bytes, real {real} bytes");
-    assert!(
-        estimate.abs_diff(real) * 10 <= real,
-        "estimate {estimate} vs {real}"
-    );
+#[ignore = "media: decodes video and encodes GIFs. Run `cargo test -p snip-media --test all gif::gif_size_estimates_track_the_export_even_with_frames_left_out -- --ignored --exact`"]
+fn gif_size_estimates_track_the_export_even_with_frames_left_out() {
+    for (case, pattern, step, tolerance) in [
+        ("estimate", Pattern::Gradient, 1, 3),
+        ("estimate-still", Pattern::Stripes, 10, 1),
+    ] {
+        let clip = make_clip_every(case, FULL_HD, 10, pattern, step);
+        let sizes = estimate_gif_sizes(&clip.0, None, 640, || false).unwrap();
+        let estimate = sizes.high;
+        if step > 1 {
+            let again = estimate_gif_sizes(&clip.0, None, 640, || false)
+                .unwrap()
+                .high;
+            release_gif_device();
+            assert_eq!(again, estimate);
+            let long = clip.long_copy("gif-estimate");
+            let deep = estimate_gif_sizes(&long.0, None, 640, || false)
+                .unwrap()
+                .high;
+            assert_eq!(deep, estimate);
+        }
+        let (out, g) = export(&clip, None, opts(GifQuality::High, 640));
+        let real = std::fs::metadata(&out.0).unwrap().len();
+        assert!(
+            estimate.abs_diff(real) * 10 <= real * tolerance,
+            "{case}: estimate {estimate} vs {real}"
+        );
+        if step > 1 {
+            assert_eq!(g.delays.len(), 240);
+            continue;
+        }
+        let cancelled = estimate_gif_sizes(&clip.0, None, 640, || true);
+        assert!(
+            matches!(cancelled, Err(MediaError::Cancelled)),
+            "{cancelled:?}"
+        );
+        let (low, _g) = export(&clip, None, opts(GifQuality::Low, 640));
+        let real = std::fs::metadata(&low.0).unwrap().len();
+        assert!(
+            sizes.low.abs_diff(real) * 10 <= real * 3,
+            "Low estimate {} vs {real}",
+            sizes.low
+        );
+    }
 }
 
 #[test]

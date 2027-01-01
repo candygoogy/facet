@@ -325,50 +325,28 @@ mod tests {
     }
 
     #[test]
-    fn the_border_sits_just_outside_a_zone() {
-        let p = border_place(ZONE, MONITOR, 150);
-        // 2 DIPs at 150 % are 3 px; the window reaches 1 px further.
-        assert_eq!(
-            p.window,
-            Rect {
-                left: 96,
-                top: 196,
-                right: 744,
-                bottom: 564
-            }
-        );
-        assert_eq!(
-            p.ring,
-            Rect {
-                left: 1,
-                top: 1,
-                right: 647,
-                bottom: 367
-            }
-        );
-    }
-
-    #[test]
-    fn a_full_screen_border_runs_inside_the_monitor_edge() {
-        let p = border_place(MONITOR, MONITOR, 100);
-        assert_eq!(p.window, MONITOR);
-        assert_eq!(
-            p.ring,
-            Rect {
-                left: 1,
-                top: 1,
-                right: 1919,
-                bottom: 1079
-            }
-        );
-        // On a second monitor to the left, likewise.
-        let left = Rect {
-            left: -2560,
-            top: 0,
-            right: 0,
-            bottom: 1440,
+    fn the_border_surrounds_a_zone_but_stays_inside_a_full_monitor() {
+        let rect = |left, top, right, bottom| Rect {
+            left,
+            top,
+            right,
+            bottom,
         };
-        assert_eq!(border_place(left, left, 100).window, left);
+        let left = rect(-2560, 0, 0, 1440);
+        for (zone, monitor, scale, window, ring) in [
+            (
+                ZONE,
+                MONITOR,
+                150,
+                rect(96, 196, 744, 564),
+                rect(1, 1, 647, 367),
+            ),
+            (MONITOR, MONITOR, 100, MONITOR, rect(1, 1, 1919, 1079)),
+            (left, left, 100, left, rect(1, 1, 2559, 1439)),
+        ] {
+            let p = border_place(zone, monitor, scale);
+            assert_eq!((p.window, p.ring), (window, ring), "{zone:?}");
+        }
     }
 
     #[test]

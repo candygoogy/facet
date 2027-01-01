@@ -5649,15 +5649,10 @@ mod tests {
     }
 
     #[test]
-    fn single_generic_group_stays_sparse_while_stacked_aligned_group_rows_and_list_items_count() {
+    fn only_aligned_stacks_or_selectable_rows_count_as_page_content() {
         let window = rect(0, 0, 800, 600);
         let row = rect(100, 200, 200, 224);
         let group = |depth| part(50_026, row, depth);
-        assert!(
-            sparse(&ZoneTree::new(window, [group(1)])),
-            "single 100x24 generic Group must not suppress panel inference"
-        );
-
         let doc = part(50_030, window, 1);
         let two_rows = [
             doc,
@@ -5671,26 +5666,6 @@ mod tests {
             part(50_026, rect(101, 156, 197, 192), 2),
             part(50_026, rect(102, 192, 206, 228), 2),
         ];
-        assert!(
-            sparse(&ZoneTree::new(window, wide_spread_rows)),
-            "Group rows whose widths span more than 4 px across the set must stay sparse"
-        );
-        let cold: [(&str, &[Zone]); 4] = [
-            ("single 100x24 Group", &[doc, group(2)]),
-            ("nested duplicates", &[doc, group(2), group(3), group(4)]),
-            ("only two rows", &two_rows),
-            ("8 px width spread", &wide_spread_rows),
-        ];
-        for (name, parts) in cold {
-            assert!(
-                matches!(
-                    host_document_state(window, parts, &[]),
-                    HostDocument::Sparse
-                ),
-                "{name} inside a WebView2 Document must not suppress cold retry"
-            );
-        }
-
         // Widths 102/100/100 at lefts 100/101/102 span only 2 px across both left and width,
         // even though the leftmost row is wider than the others.
         let tight_spread_rows = [
@@ -5699,32 +5674,39 @@ mod tests {
             part(50_026, rect(101, 156, 201, 192), 2),
             part(50_026, rect(102, 192, 202, 228), 2),
         ];
-        assert!(
-            !sparse(&ZoneTree::new(window, tight_spread_rows)),
-            "Group rows within a 4 px spread across all rows must count as non-sparse"
-        );
-
-        // Three stacked aligned generic Group rows (same x/width within a few px) count as
-        // useful interior content both in sparse() and inside a WebView2 Document.
         let three_group_rows = [
             doc,
             part(50_026, rect(12, 120, 788, 156), 2),
             part(50_026, rect(13, 156, 789, 192), 2),
             part(50_026, rect(12, 192, 788, 228), 2),
         ];
-        assert!(
-            !sparse(&ZoneTree::new(window, three_group_rows)),
-            "3+ stacked aligned generic Group rows must count as non-sparse"
-        );
-        assert!(
-            matches!(
-                host_document_state(window, &three_group_rows, &[]),
-                HostDocument::Warm
+        for (case, parts, cold) in [
+            ("single group", &[doc, group(2)][..], true),
+            (
+                "nested duplicates",
+                &[doc, group(2), group(3), group(4)],
+                true,
             ),
-            "3+ stacked aligned generic Group rows inside Document must mark it warm"
-        );
-
-        // Selectable item controls stay non-sparse even as a single row.
+            ("only two rows", &two_rows, true),
+            ("8 px spread", &wide_spread_rows, true),
+            ("2 px spread", &tight_spread_rows, false),
+            ("aligned", &three_group_rows, false),
+        ] {
+            assert_eq!(
+                sparse(&ZoneTree::new(window, parts.iter().copied())),
+                cold,
+                "{case}"
+            );
+            let state = host_document_state(window, parts, &[]);
+            assert!(
+                matches!(
+                    (state, cold),
+                    (HostDocument::Sparse, true) | (HostDocument::Warm, false)
+                ),
+                "{case}"
+            );
+        }
+        assert!(sparse(&ZoneTree::new(window, [group(1)])));
         for control in [50_007, 50_011, 50_024, 50_029] {
             let item = part(control, row, 2);
             assert!(
@@ -6372,25 +6354,7 @@ mod tests {
     }
 
     #[test]
-    fn a_divider_one_pixel_inside_the_buttons_keeps_both_panes() {
-        let w = rect(0, 0, 800, 600);
-        let left = rect(0, 0, 159, 600);
-        let right = rect(159, 0, 800, 600);
-        for height in [32, 60] {
-            let button = part(50_000, rect(20, 100, 160, 100 + height), 1);
-            let native = ZoneTree::new(
-                w,
-                [button, part(50_000, rect(20, 420, 160, 420 + height), 1)],
-            );
-            let tree = picture_tree(&native, &[left, right]);
-            assert_eq!(default_hit(&tree, 80, 110), button.rect);
-            assert_eq!(default_hit(&tree, 80, 300), left);
-            assert_eq!(default_hit(&tree, 500, 300), right);
-        }
-    }
-
-    #[test]
-    fn buttons_and_labels_keep_the_existing_picture_targets() {
+    fn dividers_and_card_edges_preserve_native_button_and_label_hits() {
         let w = rect(0, 0, 800, 600);
         let card = rect(300, 150, 700, 450);
         let left = rect(0, 0, 190, 600);
@@ -6408,17 +6372,31 @@ mod tests {
                         .chain(labels.iter().map(|&r| part(50_020, r, 1))),
                 )
             };
+            let left_edge = rect(0, 0, 159, 600);
+            let right_edge = rect(159, 0, 800, 600);
+            let tree = picture_tree(&with_labels(&[]), &[left_edge, right_edge]);
+            assert_eq!(
+                default_hit(&tree, 80, 110),
+                controls[0].rect,
+                "height {height}"
+            );
+            assert_eq!(default_hit(&tree, 80, 300), left_edge, "height {height}");
+            assert_eq!(default_hit(&tree, 500, 300), right_edge, "height {height}");
             let native = with_labels(&[
                 rect(100, 250, 300, 280),
                 rect(220, 100, 340, 132),
                 rect(220, 420, 340, 452),
             ]);
             let tree = picture_tree(&native, &[left, right]);
-            assert_eq!(default_hit(&tree, 80, 350), left);
-            assert_eq!(default_hit(&tree, 500, 350), right);
+            assert_eq!(default_hit(&tree, 80, 350), left, "height {height}");
+            assert_eq!(default_hit(&tree, 500, 350), right, "height {height}");
             for label in [card, rect(302, 152, 698, 448)] {
                 let tree = picture_tree(&with_labels(&[label]), &[card]);
-                assert_eq!(default_hit(&tree, 500, 300), card);
+                assert_eq!(
+                    default_hit(&tree, 500, 300),
+                    card,
+                    "height {height} label {label:?}"
+                );
             }
         }
     }

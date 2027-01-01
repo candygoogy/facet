@@ -1694,35 +1694,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_estimate_looks_up_late_keys_and_reads_the_last_group() {
+    fn an_indexed_estimate_needs_a_key_after_the_selected_group() {
         let at = |n| time_of(n, 60);
-        let keys = [0, at(60) + 1, at(120), at(180) + 1];
-        let picks = [0, 15, 30, 45, 60, 90, 120, 150, 180, 230];
-        let (prefix, tail) = indexed_prefix(60, at(210), &picks, 2, |t| {
-            assert!(t < at(210));
-            keys.iter().copied().rev().find(|&k| k <= t)
-        })
-        .unwrap();
-        assert_eq!(tail, keys[3]);
-        assert!(prefix.iter().all(|p| p.key && p.end <= tail));
-        assert_eq!(prefix.iter().map(|p| p.time).collect::<Vec<_>>(), keys[..3]);
-    }
-
-    #[test]
-    fn a_later_key_proves_a_selection_inside_one_group_is_complete() {
-        let picks = [63, 70, 77, 84, 91];
-        let first = time_of(60, 60) + 1;
         let after = last_time_of(91, 60) + 1;
-        let duration = time_of(150, 60);
-        let index = |t| Some(if t < after { first } else { after });
-        let (prefix, tail) = indexed_prefix(60, duration, &picks, 2, index).unwrap();
-        assert_eq!(prefix.len(), 1);
-        assert_eq!(prefix[0].time, first);
-        assert_eq!(tail, after);
-        assert_eq!(nearest_frame(tail, 60), 92);
-
-        // The same duration with only sound beyond the selection proves nothing.
-        assert!(indexed_prefix(60, duration, &picks, 2, |_| Some(first)).is_none());
+        assert_eq!(nearest_frame(after, 60), 92);
+        let picks = [63, 70, 77, 84, 91];
+        let first = at(60) + 1;
+        for (duration, frames, keys) in [
+            (
+                at(210),
+                &[0, 15, 30, 45, 60, 90, 120, 150, 180, 230][..],
+                &[0, first, at(120), at(180) + 1][..],
+            ),
+            (at(150), &picks, &[first, after]),
+        ] {
+            let (prefix, tail) = indexed_prefix(60, duration, frames, 2, |t| {
+                assert!(t < duration, "{frames:?}");
+                keys.iter().copied().rev().find(|&k| k <= t)
+            })
+            .unwrap_or_else(|| panic!("{frames:?}"));
+            assert_eq!(tail, *keys.last().unwrap(), "{frames:?}");
+            assert!(prefix.iter().all(|p| p.key && p.end <= tail), "{frames:?}");
+            assert_eq!(
+                prefix.iter().map(|p| p.time).collect::<Vec<_>>(),
+                keys[..keys.len() - 1],
+                "{frames:?}"
+            );
+        }
+        assert!(indexed_prefix(60, at(150), &picks, 2, |_| Some(first)).is_none());
     }
 
     #[test]

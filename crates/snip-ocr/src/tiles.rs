@@ -443,34 +443,35 @@ mod tests {
     }
 
     #[test]
-    fn normal_picture_is_one_tile() {
-        let tiles = plan_tiles(Size { w: 1920, h: 1080 }, 40, 10000, 64).unwrap();
-        assert_eq!(tiles, vec![tile(0, 0, 1920, 1080, 1.0)]);
+    fn a_single_tile_scales_only_when_needed() {
+        for (w, h) in [(1920, 1080), (30, 12)] {
+            let tiles = plan_tiles(Size { w, h }, 40, 10000, 64).unwrap();
+            assert_eq!(tiles.len(), 1, "{w}x{h}");
+            assert_eq!(
+                tiles[0].source,
+                tile(0, 0, w as i32, h as i32, 1.).source,
+                "{w}x{h}"
+            );
+            if h < 40 {
+                assert!(tiles[0].scale >= 40. / 12., "{w}x{h}: {}", tiles[0].scale);
+            } else {
+                assert_eq!(tiles[0].scale, 1., "{w}x{h}");
+            }
+        }
     }
 
     #[test]
-    fn tiny_picture_is_scaled_up() {
-        let tiles = plan_tiles(Size { w: 30, h: 12 }, 40, 10000, 64).unwrap();
-        assert_eq!(tiles.len(), 1);
-        assert_eq!(tiles[0].source, tile(0, 0, 30, 12, 1.0).source);
-        assert!(tiles[0].scale >= 40.0 / 12.0, "{}", tiles[0].scale);
-    }
-
-    #[test]
-    fn too_small_is_an_error() {
-        assert_eq!(
-            plan_tiles(Size { w: 3, h: 50 }, 40, 10000, 64),
-            Err(OcrError::TooSmall)
-        );
-    }
-
-    #[test]
-    fn too_many_tiles_is_an_error() {
-        let huge = Size {
-            w: 100_000,
-            h: 100_000,
-        };
-        assert_eq!(plan_tiles(huge, 40, 10000, 64), Err(OcrError::TooLarge));
+    fn tile_planning_rejects_both_size_extremes() {
+        for (w, h, error) in [
+            (3, 50, OcrError::TooSmall),
+            (100_000, 100_000, OcrError::TooLarge),
+        ] {
+            assert_eq!(
+                plan_tiles(Size { w, h }, 40, 10000, 64),
+                Err(error),
+                "{w}x{h}"
+            );
+        }
     }
 
     #[test]
@@ -533,12 +534,7 @@ mod tests {
             ),
         ];
         let merged = merge_tiles(parts);
-        let texts: Vec<&str> = merged
-            .lines
-            .iter()
-            .flat_map(|l| l.words.iter().map(|w| w.text.as_str()))
-            .collect();
-        assert_eq!(texts, ["Hello", "there", "Other"]);
+        assert_eq!(texts(&merged).concat(), ["Hello", "there", "Other"]);
     }
 
     #[test]

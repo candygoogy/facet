@@ -821,24 +821,39 @@ fn retry_after_a_missing_offer_checks_first(cx: &mut TestAppContext) {
     assert_eq!(updater.started(), ["download 99.7.1", "check"]);
 }
 
-/// Turning the switch off cancels the running download and
-/// shows off at once; on again, nothing resumes by itself.
 #[gpui::test]
-fn the_switch_off_cancels_the_download(cx: &mut TestAppContext) {
-    let (updater, _dir, path) = world(cx, "switch-off", Some("on"));
-    let cx = download(cx, &updater, &path);
-    click(cx, setting_selector(SWITCH));
-    assert_eq!(now(cx), Now::Off);
-    pass(cx, MOMENT);
-    assert!(updater.get().cancels > 0);
-    assert_eq!(read(&path).general.online, Online::Off);
-    updater.ends(3, Some(State::Cancelled));
-    pass(cx, MOMENT);
-    assert_eq!(now(cx), Now::Off);
-    click(cx, setting_selector(SWITCH));
-    pass(cx, MOMENT);
-    assert_eq!(now(cx), Now::Unknown);
-    assert_eq!(updater.started(), ["download 99.7.1"]);
+fn switching_off_cancels_visible_and_unseen_downloads(cx: &mut TestAppContext) {
+    for (tag, seen) in [("switch-off", true), ("switch-off-unseen", false)] {
+        let (updater, _dir, path) = world(cx, tag, Some("on"));
+        let cx = if seen {
+            download(cx, &updater, &path)
+        } else {
+            updater.get().checked = Some(TODAY);
+            let cx = open_about(cx, &path);
+            pass(cx, MOMENT);
+            updater.says(downloading(MB));
+            cx
+        };
+        click(cx, setting_selector(SWITCH));
+        if seen {
+            assert_eq!(now(cx), Now::Off);
+        }
+        pass(cx, MOMENT);
+        assert!(updater.get().cancels > 0, "{tag}");
+        assert_eq!(read(&path).general.online, Online::Off, "{tag}");
+        assert_eq!(now(cx), Now::Off, "{tag}");
+        if seen {
+            updater.ends(3, Some(State::Cancelled));
+            pass(cx, MOMENT);
+            assert_eq!(now(cx), Now::Off);
+            click(cx, setting_selector(SWITCH));
+            pass(cx, MOMENT);
+            assert_eq!(now(cx), Now::Unknown);
+            assert_eq!(updater.started(), ["download 99.7.1"]);
+        } else {
+            assert!(updater.started().is_empty());
+        }
+    }
 }
 
 #[gpui::test]
@@ -889,21 +904,6 @@ fn a_failed_yes_needs_a_new_click(cx: &mut TestAppContext) {
     pass(cx, MOMENT);
     assert_eq!(read(&path).general.online, Online::On);
     assert!(!there(cx, snip_ui::settings::PROBLEM_SELECTOR));
-}
-
-/// So does one an earlier window left running, even before this one has seen it.
-#[gpui::test]
-fn the_switch_off_cancels_an_unseen_download(cx: &mut TestAppContext) {
-    let (updater, _dir, path) = world(cx, "switch-off-unseen", Some("on"));
-    updater.get().checked = Some(TODAY);
-    let cx = open_about(cx, &path);
-    pass(cx, MOMENT);
-    updater.says(downloading(MB));
-    click(cx, setting_selector(SWITCH));
-    pass(cx, MOMENT);
-    assert!(updater.get().cancels > 0);
-    assert!(updater.started().is_empty());
-    assert_eq!(now(cx), Now::Off);
 }
 
 /// Cancel goes back to the offer, once the updater has let go.

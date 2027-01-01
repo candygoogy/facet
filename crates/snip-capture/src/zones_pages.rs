@@ -299,7 +299,7 @@ fn check_overlap(text: &str, at: [i32; 2], wanted: &[[i32; 4]]) {
 }
 
 #[test]
-fn wheel_keeps_both_the_header_tab_and_the_crossing_posts_button() {
+fn the_wheel_reaches_controls_crossing_overlapping_web_layers() {
     // Swapping the two paint orders leaves exactly the same numeric tree.
     check_overlap(
         "-1 50030 16 0 0 0 160000 92000
@@ -310,10 +310,6 @@ fn wheel_keeps_both_the_header_tab_and_the_crossing_posts_button() {
         [230, 50],
         &[[160, 12, 340, 72], [210, 30, 280, 70]],
     );
-}
-
-#[test]
-fn wheel_reaches_a_link_extending_above_the_map() {
     check_overlap(
         "-1 50030 16 0 0 0 160000 92000
           0 50026  2 0 0 5500 35000 48500
@@ -323,10 +319,6 @@ fn wheel_reaches_a_link_extending_above_the_map() {
         [310, 70],
         &[[304, 63, 342, 97]],
     );
-}
-
-#[test]
-fn wheel_reaches_a_post_below_a_layer_even_with_an_offscreen_body() {
     check_overlap(
         "-1 50030 16 0 0 0 160000 92000
           0 50026  3 0 0 -138000 160000 -46000

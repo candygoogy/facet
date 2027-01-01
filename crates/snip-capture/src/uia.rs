@@ -1159,7 +1159,7 @@ mod tests {
     }
 
     #[test]
-    fn web_cards_survive_without_label_wrappers_or_lost_buttons() {
+    fn web_group_filtering_preserves_cards_buttons_and_document_boundaries() {
         let part = |depth, control, width, height| Zone {
             rect: rect(0, 0, width, height),
             depth,
@@ -1167,38 +1167,36 @@ mod tests {
             control,
             kind: ZoneKind::Part,
         };
-        let document = part(2, 50_030, 1887, 1394);
+        let page = part(2, 50_030, 1887, 1394);
         let card = part(3, 50_026, 427, 189);
         let label = part(4, 50_026, 379, 44);
         let button = part(5, 50_000, 131, 43);
         let toolbar = part(2, 50_026, 1600, 48);
-        let mut parts = vec![document, card, label, button, toolbar];
-        filter_web_groups(&mut parts, &[], 150);
-        assert_eq!(parts, [document, card, button, toolbar]);
-    }
-
-    #[test]
-    fn posts_and_layout_wrappers_stay_marked_only_inside_a_document() {
-        let part = |depth, control, width, height| Zone {
-            rect: rect(0, 0, width, height),
-            depth,
-            raw_depth: 0,
-            control,
-            kind: ZoneKind::Part,
-        };
         let bar = part(1, LAYOUT_GROUP, 1600, 120);
         let document = part(1, 50_030, 1600, 900);
         let wrapper = part(2, LAYOUT_GROUP, 1600, 900);
         let post = part(3, ITEM_GROUP, 600, 300);
         let line = part(4, LAYOUT_GROUP, 500, 20);
         let after = part(1, ITEM_GROUP, 300, 300);
-        let mut parts = vec![bar, document, wrapper, post, line, after];
-        filter_web_groups(&mut parts, &[], 100);
         let plain = |z: Zone| Zone {
             control: 50_026,
             ..z
         };
-        assert_eq!(parts, [plain(bar), document, wrapper, post, plain(after)]);
+        for (scale, mut parts, expected) in [
+            (
+                150,
+                vec![page, card, label, button, toolbar],
+                vec![page, card, button, toolbar],
+            ),
+            (
+                100,
+                vec![bar, document, wrapper, post, line, after],
+                vec![plain(bar), document, wrapper, post, plain(after)],
+            ),
+        ] {
+            filter_web_groups(&mut parts, &[], scale);
+            assert_eq!(parts, expected, "{scale}%");
+        }
     }
 
     #[test]
