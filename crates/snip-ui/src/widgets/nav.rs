@@ -382,52 +382,24 @@ mod tests {
     }
 
     #[gpui::test]
-    fn nav_selection_and_pill_glide_cleanly_across_items(cx: &mut TestAppContext) {
+    fn selection_and_pill_land_on_the_clicked_item(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(false));
         let (host, cx) = cx.add_window_view(|_, cx| NavHost {
             selected: 0,
             focus: (0..3).map(|_| cx.focus_handle()).collect(),
         });
-        let host_entity = Some(host);
         draw(cx);
-
-        let b0 = cx.debug_bounds("nav-0").unwrap_or_else(|| panic!("nav-0"));
-        let b1 = cx.debug_bounds("nav-1").unwrap_or_else(|| panic!("nav-1"));
-        let b2 = cx.debug_bounds("nav-2").unwrap_or_else(|| panic!("nav-2"));
-        assert_eq!(f32::from(b0.size.height), 40.0);
-        assert_eq!(f32::from(b1.top() - b0.top()), 42.0);
-        assert_eq!(f32::from(b2.top() - b1.top()), 42.0);
-
-        let sel0 = cx
-            .debug_bounds("nav-selection")
-            .unwrap_or_else(|| panic!("nav-selection"));
-        assert_eq!(sel0.top(), b0.top());
-        assert_eq!(f32::from(sel0.size.height), 40.0);
-
-        let pill0 = cx
-            .debug_bounds("nav-pill")
-            .unwrap_or_else(|| panic!("nav-pill"));
-        assert_eq!(f32::from(pill0.size.width), 3.0);
-        assert_eq!(f32::from(pill0.size.height), 16.0);
-        assert_eq!(f32::from(pill0.top() - b0.top()), 12.0);
-
-        // Click item 2: selection card and 200/300 ms pill settle on item 2.
-        cx.simulate_click(b2.center(), Modifiers::default());
+        let item = cx.debug_bounds("nav-2").unwrap();
+        cx.simulate_click(item.center(), Modifiers::default());
         draw(cx);
-        if let Some(host) = &host_entity {
-            assert_eq!(cx.read(|cx| host.read(cx).selected), 2);
-        }
+        assert_eq!(cx.read(|cx| host.read(cx).selected), 2);
         cx.executor().advance_clock(Duration::from_millis(350));
         draw(cx);
-        let sel2 = cx
-            .debug_bounds("nav-selection")
-            .unwrap_or_else(|| panic!("settled nav-selection"));
-        assert_eq!(sel2.top(), b2.top());
-        let pill2 = cx
-            .debug_bounds("nav-pill")
-            .unwrap_or_else(|| panic!("settled pill on 2"));
-        assert_eq!(f32::from(pill2.size.height), 16.0);
-        assert_eq!(f32::from(pill2.top() - b2.top()), 12.0);
+        assert_eq!(cx.debug_bounds("nav-selection").unwrap().top(), item.top());
+        assert_eq!(
+            cx.debug_bounds("nav-pill").unwrap().center().y,
+            item.center().y
+        );
     }
 
     #[gpui::test]

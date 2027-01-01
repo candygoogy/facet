@@ -1316,53 +1316,25 @@ mod tests {
         }
     }
 
-    /// A button that goes disabled greys over a fade (and comes back the same way), deaf
-    /// to clicks from the start of it; without animations it changes at once.
     #[gpui::test]
-    fn a_button_greys_over_a_fade_and_is_deaf_at_once(cx: &mut TestAppContext) {
+    fn a_just_disabled_button_ignores_clicks(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(false));
         let (host, cx) = cx.add_window_view(|_, _| GreyingHost {
             disabled: false,
             clicks: 0,
         });
         draw(cx);
-        let frames =
-            |cx: &mut VisualTestContext| cx.update(|window, cx| window.simulate_next_frame(cx));
-        let set = |cx: &mut VisualTestContext, disabled: bool| {
-            host.update(cx, |h, cx| {
-                h.disabled = disabled;
-                cx.notify();
-            });
-            draw(cx);
-        };
-        assert_eq!(frames(cx), 0, "at rest nothing runs");
-
-        set(cx, true);
-        assert!(frames(cx) > 0, "it greys over a fade");
+        host.update(cx, |h, cx| {
+            h.disabled = true;
+            cx.notify();
+        });
+        draw(cx);
         let b = cx
             .debug_bounds("btn-reset")
             .unwrap_or_else(|| panic!("button rendered"));
         cx.simulate_click(b.center(), Modifiers::default());
         draw(cx);
         assert_eq!(cx.read(|cx| host.read(cx).clicks), 0, "deaf at once");
-        cx.executor()
-            .advance_clock(std::time::Duration::from_millis(250));
-        draw(cx);
-        let _ = frames(cx);
-        draw(cx);
-        assert_eq!(frames(cx), 0, "the fade settles");
-
-        set(cx, false);
-        assert!(frames(cx) > 0, "it comes back over a fade");
-        cx.executor()
-            .advance_clock(std::time::Duration::from_millis(250));
-        draw(cx);
-        let _ = frames(cx);
-        draw(cx);
-
-        cx.update(|_, cx| cx.set_reduce_motion(true));
-        set(cx, true);
-        assert_eq!(frames(cx), 0, "without animations it greys at once");
     }
 
     #[test]

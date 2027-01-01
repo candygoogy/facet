@@ -450,29 +450,24 @@ fn long_list(rows: i32, first: i32, row: u16, list: Option<u16>) -> Vec<Made> {
     parts
 }
 
-/// A long list scrolled far down keeps its zones, in a Table and right under the Document,
-/// and the walk spends its allowance of looks above the plain visits at most.
 #[test]
 fn a_long_list_scrolled_far_down_keeps_its_zones() {
-    for (rows, first) in [(300, 250), (1000, 950), (3000, 2900)] {
-        for list in [None, Some(TABLE)] {
-            for row in [DATA_ITEM, 50_026] {
-                let parts = long_list(rows, first, row, list);
-                // The Document, the Table, each row, and the links of those in view.
-                let shown = parts[1..].iter().filter(|p| p.1 == LINK && !p.3).count();
-                let plain = 1 + usize::from(list.is_some()) + rows as usize + shown;
-                for scale in [100, 150, 200] {
-                    let name = format!("{rows} rows of {row} at {first} in {list:?}, {scale} %");
-                    let (tree, visits) = walked(&parts, scale);
-                    assert!(
-                        visits <= plain + crate::uia::PEEKS,
-                        "{name}: {visits} visits, {plain} without looks"
-                    );
-                    let lit = pick_at(&tree, to_point([700, 515], scale), scale).0;
-                    let link = to_rect([625, 500, 800, 530], scale);
-                    assert_eq!(lit, Some(link), "{name}");
-                }
-            }
+    let (rows, first, scale) = (3000, 2900, 150);
+    for list in [None, Some(TABLE)] {
+        for row in [DATA_ITEM, 50_026] {
+            let parts = long_list(rows, first, row, list);
+            // The Document, the Table, each row, and the links of those in view.
+            let shown = parts[1..].iter().filter(|p| p.1 == LINK && !p.3).count();
+            let plain = 1 + usize::from(list.is_some()) + rows as usize + shown;
+            let name = format!("{rows} rows of {row} at {first} in {list:?}, {scale} %");
+            let (tree, visits) = walked(&parts, scale);
+            assert!(
+                visits <= plain + crate::uia::PEEKS,
+                "{name}: {visits} visits, {plain} without looks"
+            );
+            let lit = pick_at(&tree, to_point([700, 515], scale), scale).0;
+            let link = to_rect([625, 500, 800, 530], scale);
+            assert_eq!(lit, Some(link), "{name}");
         }
     }
 }

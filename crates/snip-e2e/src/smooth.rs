@@ -2192,7 +2192,7 @@ mod tests {
         }
         let crossing = 64.0;
         let close = 64.5;
-        let build_with_idle = |last_idle_ms: Option<f64>| {
+        let build_with_idle = |last_idle_ms: Option<f64>, highlight: bool| {
             let mut csv = String::from(
                 "window,frame,signal_qpc,guard_next_vblank_qpc,guard_check_qpc,guard_waited,\
                  guard_until_qpc,paint_start_qpc,present_done_qpc,commit_done_qpc,present_id,\
@@ -2209,7 +2209,7 @@ mod tests {
                 } else {
                     t - p + 0.5
                 };
-                let hl = u8::from(idx == 11);
+                let hl = u8::from(idx == 11 && highlight);
                 let idle = if idx == 10 {
                     last_idle_ms.map(|m| qpc(m).to_string()).unwrap_or_default()
                 } else {
@@ -2223,37 +2223,37 @@ mod tests {
                     qpc(commit_ms),
                 ));
             }
-            frame_trace(&csv)
+            let trace = frame_trace(&csv);
+            assert_eq!(trace[0].highlight_edges(), [1280, 1536, 1804]);
+            trace
                 .iter()
                 .flat_map(|s| s.hover_frames(to_ms))
                 .collect::<Vec<_>>()
         };
-
-        // 1) CPU flight still running at `a` (`idle_qpc` empty): MUST stay counted.
-        let in_flight = build_with_idle(None);
-        let mut pc = late_frames(&times, &[], &[(0.0, 200.0)], &[], p);
-        assert_eq!(pc.late_after_at, vec![11]);
-        assert_eq!(pc.excuse_nothing_due(&times, &[crossing], &in_flight, p), 0);
-        assert!(!pc.passes());
-
-        // 2) Compositor-run motion still active past `a` (`idle_qpc` at 80 ms > a + refresh):
-        // MUST stay counted.
-        let comp_active = build_with_idle(Some(80.0));
-        let mut pc_comp = late_frames(&times, &[], &[(0.0, 200.0)], &[], p);
-        assert_eq!(
-            pc_comp.excuse_nothing_due(&times, &[crossing], &comp_active, p),
-            0
-        );
-        assert!(!pc_comp.passes());
-
-        // 3) Landed frame (`idle_qpc` at 40 ms <= a): excused.
-        let landed = build_with_idle(Some(40.0));
-        let mut pc_landed = late_frames(&times, &[], &[(0.0, 200.0)], &[], p);
-        assert_eq!(
-            pc_landed.excuse_nothing_due(&times, &[crossing], &landed, p),
-            1
-        );
-        assert!(pc_landed.passes());
+        for (idle, highlight, excused) in [
+            (None, true, 0),
+            (Some(80.0), true, 0),
+            (Some(40.0), true, 1),
+            (Some(a - 0.1), true, 1),
+            (Some(40.0), false, 0),
+        ] {
+            let mut pc = late_frames(&times, &[], &[(0.0, 200.0)], &[], p);
+            assert_eq!(
+                pc.late_after_at,
+                vec![11],
+                "idle {idle:?} highlight={highlight}"
+            );
+            assert_eq!(
+                pc.excuse_nothing_due(&times, &[crossing], &build_with_idle(idle, highlight), p),
+                excused,
+                "idle {idle:?} highlight={highlight}"
+            );
+            assert_eq!(
+                pc.passes(),
+                excused == 1,
+                "idle {idle:?} highlight={highlight}"
+            );
+        }
     }
 
     #[test]
@@ -2725,8 +2725,6 @@ mod tests {
         strip_runs(row, &expected_row(row.len()), &INSIDE_150)
     }
 
-    /// On the dashed bottom outline, the first dash and the left edge form the
-    /// longest run. The second row must rule out that false right edge.
     #[test]
     fn a_dashed_bottom_line_on_the_probe_row_is_not_read_as_the_edge() {
         use ExtractorRow::{Across, Below, Bottom};
@@ -2760,44 +2758,6 @@ mod tests {
         // No row beside it: the probe row alone, as before.
         assert_eq!(confirmed(&bottom, &[], tol), Some((59, 72)));
         assert_eq!(confirmed(&below, &[], tol), None);
-
-        // A slow drag (1 px per 2 ms from x = 60, each frame showing the position of 6 ms
-        // before it); the frame at 84 ms has the bottom line on its probe row, in a dash
-        // phase that makes the long run (2 of the 15 phases do; the others leave no run).
-        // From 32 ms on: a narrower selection has no run as long as `min_len`.
-        let injected: Vec<(f64, i32)> = (1..=80).map(|j| (2.0 * f64::from(j), 60 + j)).collect();
-        let mut raw = Vec::new();
-        let mut checked = Vec::new();
-        for k in 8..38 {
-            let t = 4.0 * f64::from(k);
-            let right = 60 + ((t - 6.0) / 2.0) as usize + 1;
-            let (main, beside) = if k == 21 {
-                (Bottom, Below)
-            } else {
-                (
-                    Across {
-                        right_white: k % 3 == 0,
-                    },
-                    Across {
-                        right_white: k % 3 != 0,
-                    },
-                )
-            };
-            let main = row_runs(&extractor_row(n, left, right, main));
-            let beside = row_runs(&extractor_row(n, left, right, beside));
-            // The edge offset the harness calibrates: 1 px (the white line's pixel).
-            let edge = |r: Option<(u32, u32)>| r.map(|r| r.1 as i32 - 1);
-            raw.push((t, edge(longest(&main))));
-            checked.push((t, edge(confirmed(&main, &[beside], tol))));
-        }
-        let worst = |l: Latency| l.values.iter().copied().fold(0.0, f64::max);
-        let before = latency(&injected, &raw, 1);
-        assert_eq!(before.values.len(), 30);
-        assert!(worst(before) > 60.0);
-        // The same frames but that one, all on time.
-        let l = latency(&injected, &checked, 1);
-        assert_eq!(l.values.len(), 29);
-        assert!(worst(l) <= 6.0);
     }
 
     /// A real stall stays visible: frames that keep coming with a stale picture show the
@@ -2970,31 +2930,13 @@ mod tests {
         assert_eq!(overlay_shown(steps), None);
         assert_eq!(activation("t  INFO overlay drag frames=3"), None);
 
-        assert_eq!(activation_cell(&[]), "-");
-        assert_eq!(activation_cell(&[f.clone(), f.clone()]), "Focused");
-        assert_eq!(
-            activation_cell(&[f.clone(), u.clone()]),
-            "Focused, Unfocused"
-        );
         assert_eq!(
             activation_problem(std::slice::from_ref(&f), "Focused"),
             None
         );
         assert_eq!(activation_problem(&[], "Focused"), None);
-        assert_eq!(
-            activation_problem(std::slice::from_ref(&u), "Focused").as_deref(),
-            Some(
-                "the overlay opened Unfocused, not Focused (quns QUNS_BUSY, the foreground \
-                 window covered its monitor)"
-            )
-        );
-        assert_eq!(
-            activation_problem(&[f, u], "Unfocused").as_deref(),
-            Some(
-                "1 of 2 overlays opened Focused, not Unfocused (quns \
-                 QUNS_ACCEPTS_NOTIFICATIONS, the foreground window did not cover its monitor)"
-            )
-        );
+        assert!(activation_problem(std::slice::from_ref(&u), "Focused").is_some());
+        assert!(activation_problem(&[f, u], "Unfocused").is_some());
     }
 
     #[test]

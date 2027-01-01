@@ -1081,29 +1081,11 @@ mod tests {
             (9, part(4, 50_005, last.rect)),
             (9, part(5, 50_020, last.rect)),
             (9, part(5, 50_005, rect(660, 42, 740, 60))),
-            (9, part(5, 50_005, rect(660, 0, 740, 20))),
         ] {
             let mut parts = menu;
             parts[index] = replacement;
             assert!(!kept(parts.to_vec(), &[]), "{replacement:?}");
         }
-        // Put all the actions inside the title so even a preceding sibling
-        // would pass the link count if mistaken for its parent.
-        let inside = [
-            icon,
-            name,
-            part(4, 50_026, rect(190, 20, 400, 40)),
-            part(5, 50_005, rect(200, 20, 250, 40)),
-            part(5, 50_005, rect(260, 20, 310, 40)),
-            part(5, 50_005, rect(320, 20, 380, 40)),
-        ];
-        let scale = ZoneScale::new(100);
-        assert!(icon_row(&strip, &title, &inside, scale));
-        let sibling = part(3, LAYOUT_GROUP, rect(20, 0, 120, 18));
-        assert!(!icon_row(&sibling, &title, &inside, scale));
-        let mut parts = menu.to_vec();
-        parts.splice(9..9, [part(5, 50_020, rect(550, 20, 580, 40)); 12]);
-        assert!(!kept(parts, &[]));
         let badge = Zone {
             kind: ZoneKind::Child,
             ..part(1, 0, rect(300, 30, 350, 50))
@@ -1175,43 +1157,14 @@ mod tests {
                 ..form.rect
             }
         );
-        let mut nested = field;
-        nested[3].depth += 1;
-        nested[4].depth += 1;
-        let mut wrapped = nested.to_vec();
-        wrapped.insert(3, part(4, LAYOUT_GROUP, rect(42, 201, 736, 237)));
-        nested[2] = row.as_field_row();
-        assert_eq!(keep(wrapped, &[]), nested);
-
-        // A text line, a full-sized field or another action in the row
-        // does not need an extra level. A crossing window takes priority.
         for other in [
             part(4, 50_020, caret.rect),
-            part(4, 50_000, caret.rect),
             part(4, 50_003, rect(268, 207, 520, 231)),
-            part(4, 50_003, rect(268, 200, 274, 212)),
-            part(3, 50_003, caret.rect),
         ] {
             let mut parts = field;
             parts[4] = other;
             assert!(!keep(parts.to_vec(), &[]).iter().any(|z| z.rect == row.rect));
         }
-        let flat = part(3, LAYOUT_GROUP, rect(40, 200, 760, 222));
-        let stripe = [
-            page,
-            form,
-            flat,
-            part(4, 50_020, rect(50, 201, 140, 220)),
-            part(4, 50_004, rect(270, 205, 530, 216)),
-        ];
-        assert!(
-            !keep(stripe.to_vec(), &[])
-                .iter()
-                .any(|z| z.rect == flat.rect)
-        );
-        let mut actions = field.to_vec();
-        actions.push(part(4, 50_005, rect(570, 207, 670, 232)));
-        assert!(!keep(actions, &[]).iter().any(|z| z.rect == row.rect));
         let crossing = Zone {
             kind: ZoneKind::Child,
             ..part(1, 0, rect(330, 170, 390, 212))

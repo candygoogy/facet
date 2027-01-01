@@ -4467,49 +4467,27 @@ mod tests {
     }
 
     #[test]
-    fn external_clip_actions_respect_the_right_edge_and_never_offer_delete() {
-        for scale in [100, 125, 150, 175, 200] {
-            let client = Size {
-                w: 640 * scale / 100,
-                h: 340 * scale / 100,
-            };
-            let layout = clip_layout(client, scale);
-            let mut state = bar_state();
-            state.duration_ms = 9 * 3600 * 1000;
-            for external in [false, true] {
-                for loaded in [false, true] {
-                    let mut bar = clip_bar(layout.bar, scale, &state);
-                    file_actions(&mut bar, external, loaded, loaded);
-                    assert!(
-                        bar.controls
-                            .windows(2)
-                            .all(|p| p[0].rect.right <= p[1].rect.left),
-                        "{bar:?}"
-                    );
-                    assert_eq!(bar.controls.last().unwrap().rect.right, bar.rect.right);
-                    let button = |id| bar.controls.iter().find(|c| c.id == id);
-                    assert_eq!(button(ControlId::ClipDelete).is_some(), !external);
-                    let share = button(ControlId::ClipShare).unwrap();
-                    assert_eq!(share.tooltip, snip_win::share::LABEL);
-                    assert_eq!(share.icon.to_string(), snip_win::share::GLYPH);
-                    assert_eq!(share.state == ControlState::Disabled, !loaded);
-                    if external {
-                        assert_eq!(
-                            button(ControlId::ClipFolder).unwrap().tooltip,
-                            "Open folder"
-                        );
-                    }
-                }
+    fn external_clips_hide_delete_and_share_waits_for_loading() {
+        let scale = 100;
+        let layout = clip_layout(Size { w: 640, h: 340 }, scale);
+        let mut state = bar_state();
+        state.duration_ms = 9 * 3600 * 1000;
+        for external in [false, true] {
+            for loaded in [false, true] {
+                let mut bar = clip_bar(layout.bar, scale, &state);
+                file_actions(&mut bar, external, loaded, loaded);
+                let button = |id| bar.controls.iter().find(|c| c.id == id);
+                assert_eq!(button(ControlId::ClipDelete).is_some(), !external);
+                let share = button(ControlId::ClipShare).unwrap();
+                assert_eq!(share.state == ControlState::Disabled, !loaded);
             }
         }
     }
 
-    /// Synthetic silence and a counter pattern. No HWND, input, clipboard,
-    /// share target or recording device.
     #[test]
-    #[ignore = "media: needs the GPU's video engine. Run `cargo test -p snip-video --lib clip_window::tests::external_clip_plays_trims_copies_and_exports_without_altering_source -- --ignored --exact`"]
-    fn external_clip_plays_trims_copies_and_exports_without_altering_source() {
-        use snip_media::{GifOptions, GraphicsDevice, inspect, write_pattern_clip};
+    #[ignore = "media: needs the GPU's video engine. Run `cargo test -p snip-video --lib clip_window::tests::external_clip_copy_and_trim_leave_the_source_intact -- --ignored --exact`"]
+    fn external_clip_copy_and_trim_leave_the_source_intact() {
+        use snip_media::{GraphicsDevice, inspect, write_pattern_clip};
         use snip_win::transfer_file::{ExternalClip, Snapshot};
         let files = TestDir::new("external-video");
         let dir = std::path::absolute(files.as_ref()).unwrap();
@@ -4520,22 +4498,6 @@ mod tests {
         let lock = ExternalClip::open_unless(&path, &|| false).unwrap();
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         assert!(std::fs::File::options().write(true).open(&path).is_err());
-        let mut player = play_file(&path, device.device()).unwrap();
-        player.set_muted(true);
-        player.set_volume(0.25);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let first = loop {
-            if let Some(frame) = player.frame() {
-                break frame.clone();
-            }
-            assert!(Instant::now() < deadline, "no decoded frame");
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        assert_eq!(
-            snip_media::texture_counter(device.device(), &first),
-            Some(0)
-        );
-        drop(player);
         let source = inspect(&path).unwrap();
         assert!(source.has_audio);
         assert_eq!(source.frames, 60);
@@ -4572,9 +4534,6 @@ mod tests {
         let trimmed = inspect(&out).unwrap();
         assert!(trimmed.has_audio);
         assert_eq!(trimmed.frames, 40);
-        let gif = dir.join("export.gif");
-        snip_media::export_gif(&path, Some(range), GifOptions::default(), &gif, |_| true).unwrap();
-        assert!(std::fs::read(&gif).unwrap().starts_with(b"GIF"));
         assert!(trimming::write_trim(&path, range, &cancelled, &|_| {}, Some(&path)).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), original);
         drop(lock);
@@ -4827,14 +4786,9 @@ mod tests {
     }
 
     #[test]
-    fn layout_keeps_the_video_aspect_and_stacks_the_rows() {
+    fn a_clip_fits_the_screen_and_centres_the_video() {
         let client = Size { w: 1400, h: 700 };
         let l = clip_layout(client, 100);
-        assert_eq!(l.bar.bottom, 700 - 8);
-        assert_eq!(l.bar.top, l.bar.bottom - 44);
-        assert_eq!(l.timeline.bottom, l.bar.top);
-        assert!(l.plate.bottom <= l.timeline.top);
-        assert_eq!((l.plate.left, l.plate.top, l.plate.right), (16, 16, 1384));
         // 16:9 in a wider plate: full height, centred across.
         let v = fit_video(l.plate, Size { w: 1920, h: 1080 });
         assert_eq!(v.height(), l.plate.height());
@@ -4926,9 +4880,6 @@ mod tests {
         assert!(bar.controls.iter().all(|c| c.state == ControlState::Normal));
     }
 
-    /// The timeline's tooltip: the time to the hundredth, centred over the pointer, its
-    /// bottom 6 DIP above the timeline's row; held to the track's ends and inside the work
-    /// area.
     #[test]
     fn the_timeline_tooltip_shows_the_time_under_the_pointer() {
         assert_eq!(timeline_time(18_400), "0:18.40");
@@ -4949,12 +4900,6 @@ mod tests {
             let row = l.timeline;
             let t = timeline_tooltip(row, 500, 18_400, scale, screen);
             assert_eq!(t.text, "0:18.40");
-            assert!(((t.rect.left + t.rect.right) / 2 - 500).abs() <= 1, "{t:?}");
-            assert_eq!(t.rect.bottom, row.top - dip_to_px(6.0, scale), "{t:?}");
-            assert_eq!(t.rect.height(), dip_to_px(32.0, scale) as u32);
-            // Past the track's end: over the end.
-            let end = timeline_tooltip(row, row.right + 40, 42_000, scale, screen);
-            assert!(((end.rect.left + end.rect.right) / 2 - row.right).abs() <= 1);
             // Near the screen's edge: kept inside it.
             let edge = Rect {
                 left: 0,

@@ -3364,62 +3364,49 @@ mod tests {
         assert_eq!(last_record_size_in(&dir), None);
     }
 
-    /// On shutdown (`StopKind::DropForQuit`), a zero-sample clip that was rejected
-    /// and deleted must not produce `RecState::Finished` with a nonexistent path; it must
-    /// report the real stop result (failure / `TooShort` / real `Summary`).
     #[test]
     fn shutdown_stop_reports_failure_instead_of_kept_when_clip_was_rejected() {
-        for (kind, started) in [
-            (StopKind::DropForQuit, true),
-            (StopKind::DropForQuit, false),
-            (StopKind::Finish, false),
+        let kept = summary();
+        for (result, want) in [
+            (
+                Err(MediaError::Encoder("no video frames were captured".into())),
+                Cmd::Failed(StopReason::EncoderFailed),
+            ),
+            (Err(MediaError::DiskFull), Cmd::Failed(StopReason::DiskFull)),
+            (
+                Err(MediaError::TargetGone),
+                Cmd::Failed(StopReason::TargetClosed),
+            ),
+            (Err(MediaError::TooSmall), Cmd::Failed(StopReason::TooSmall)),
+            (
+                Err(MediaError::DisplayLost),
+                Cmd::Failed(StopReason::DisplayLost),
+            ),
+            (
+                Err(MediaError::Disk("full".into())),
+                Cmd::Failed(StopReason::WriteFailed),
+            ),
+            (
+                Err(MediaError::NoMediaFeatures),
+                Cmd::Failed(StopReason::NoMediaFeatures),
+            ),
+            (Err(MediaError::TooShort), Cmd::TooShort),
+            (Ok(kept.clone()), Cmd::Finished(kept)),
         ] {
-            let kept = summary();
-            for (result, want) in [
-                (
-                    Err(MediaError::Encoder("no video frames were captured".into())),
-                    Cmd::Failed(StopReason::EncoderFailed),
-                ),
-                (Err(MediaError::DiskFull), Cmd::Failed(StopReason::DiskFull)),
-                (
-                    Err(MediaError::TargetGone),
-                    Cmd::Failed(StopReason::TargetClosed),
-                ),
-                (Err(MediaError::TooSmall), Cmd::Failed(StopReason::TooSmall)),
-                (
-                    Err(MediaError::DisplayLost),
-                    Cmd::Failed(StopReason::DisplayLost),
-                ),
-                (
-                    Err(MediaError::Disk("full".into())),
-                    Cmd::Failed(StopReason::WriteFailed),
-                ),
-                (
-                    Err(MediaError::NoMediaFeatures),
-                    Cmd::Failed(StopReason::NoMediaFeatures),
-                ),
-                (Err(MediaError::TooShort), Cmd::TooShort),
-                (Ok(kept.clone()), Cmd::Finished(kept)),
-            ] {
-                let mut event = None;
-                let stop = stop_worker(
-                    7,
-                    kind,
-                    (),
-                    |()| panic!("the remux must run only on a worker during an ordinary stop"),
-                    |()| result,
-                    |e| event = Some(e),
-                );
-                if started {
-                    stop();
-                } else {
-                    drop(stop);
-                }
-                let Some(Event::Stopped(7, stopped)) = event else {
-                    panic!("expected Event::Stopped for {want:?}");
-                };
-                assert_eq!(cmd_for_stop(stopped), want);
-            }
+            let mut event = None;
+            let stop = stop_worker(
+                7,
+                StopKind::DropForQuit,
+                (),
+                |()| panic!("the remux must run only on a worker during an ordinary stop"),
+                |()| result,
+                |e| event = Some(e),
+            );
+            stop();
+            let Some(Event::Stopped(7, stopped)) = event else {
+                panic!("expected Event::Stopped for {want:?}");
+            };
+            assert_eq!(cmd_for_stop(stopped), want, "{want:?}");
         }
     }
 

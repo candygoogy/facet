@@ -507,7 +507,7 @@ impl Palette {
     /// Maps Windows High Contrast system colours onto [`Palette`] following WinUI 3's
     /// `HighContrast` theme dictionary (opaque surfaces, crisp system strokes, no elevation
     /// overlays).
-    pub fn high_contrast(hc: &HighContrastColors) -> Palette {
+    pub(crate) fn high_contrast(hc: &HighContrastColors) -> Palette {
         let dark = is_dark_rgb(hc.window);
         let window = rgba_of(hc.window);
         let window_text = rgba_of(hc.window_text);

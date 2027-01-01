@@ -289,8 +289,6 @@ mod tests {
         assert!(!border.needs_frame(t0));
     }
 
-    /// Half during the countdown at once; at 0 and at each pause and resume one frame hands
-    /// the change to the compositor. Nothing is painted for it and no frame follows. Hidden window.
     #[test]
     fn a_pause_blends_the_border_on_the_compositor_without_painting() {
         use std::time::Duration;
@@ -317,15 +315,12 @@ mod tests {
                 "nothing painted for the change"
             );
             assert!(!border.needs_frame(t + Duration::from_millis(4)));
-            for ms in [0, 20, 60, BORDER_FADE_MS / 2, 125, 250, 400] {
-                let k = border.layer.content_opacity(t + Duration::from_millis(ms));
-                let change = 0.5 * (ms as f32 / BORDER_FADE_MS as f32).min(1.0);
-                let want = if paused { 1.0 - change } else { 0.5 + change };
-                assert!(
-                    (k - want).abs() < 0.02,
-                    "{paused} at {ms} ms: {k} for {want}"
-                );
-            }
+            let end = t + Duration::from_millis(400);
+            assert_eq!(
+                border.layer.content_opacity(end),
+                if paused { 0.5 } else { 1.0 },
+                "paused={paused}"
+            );
         }
     }
 

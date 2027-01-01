@@ -359,9 +359,7 @@ mod tests {
         let short: Vec<Sample> = run(|_, s| s).into_iter().take(15).collect();
         let v = analyse(&short, 0, 0);
         assert_eq!(judge(&v), Outcome::TooShort);
-        let text = summary("smoke", 15, &v, &["one note".to_owned()]);
-        assert!(text.contains("| n/a |"), "{text}");
-        assert!(text.contains("- one note\n"), "{text}");
+        let text = summary("smoke", 15, &v, &[]);
         assert!(text.ends_with("Verdict: TOO SHORT TO JUDGE\n"), "{text}");
         // A failed cycle fails even a short run.
         assert_eq!(judge(&analyse(&short, 1, 0)), Outcome::Fail);

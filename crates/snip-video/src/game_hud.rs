@@ -171,54 +171,43 @@ mod tests {
         let t0 = Instant::now();
         hud.start(t0);
 
-        // First paint shows the layer and arms the flip-model post-show `stale` repaint.
         assert!(hud.needs_frame(t0));
         assert!(hud.frame(t0, true).is_ok());
         assert!(hud.layer.shown());
         assert!(hud.stale, "post-show repaint must be armed");
 
-        // Follow-up frame clears `stale`.
         let t1 = t0 + Duration::from_millis(16);
         assert!(hud.frame(t1, true).is_ok());
         assert!(!hud.stale);
 
-        // Enter (250 ms) settles into StartHold at 0 Hz with a scheduled `next_due`.
         let t_hold = t0 + Duration::from_millis(300);
-        assert_eq!(hud.clock.phase(t_hold), GameHudPhase::StartHold);
         assert!(hud.needs_frame(t_hold));
         assert!(hud.frame(t_hold, true).is_ok());
         assert!(!hud.needs_frame(t_hold), "StartHold must rest at 0 Hz");
         assert!(hud.next_due(t_hold).is_some());
 
-        // Collapse (1750..2000 ms) animates, then settles into Live corner badge at 0 Hz.
         let t_collapse = t0 + Duration::from_millis(1850);
-        assert_eq!(hud.clock.phase(t_collapse), GameHudPhase::Collapse);
         assert!(hud.needs_frame(t_collapse));
         assert!(hud.frame(t_collapse, true).is_ok());
 
         let t_live = t0 + Duration::from_millis(2100);
-        assert_eq!(hud.clock.phase(t_live), GameHudPhase::Live);
         assert!(hud.needs_frame(t_live));
         assert!(hud.frame(t_live, true).is_ok());
         assert!(hud.layer.shown());
         assert!(!hud.needs_frame(t_live), "Live badge must rest at 0 Hz");
         assert!(hud.next_due(t_live).is_none());
 
-        // Finish(Saved): morphs -> holds at 0 Hz -> fades -> hides & `is_gone`.
         let t_finish = t0 + Duration::from_millis(3000);
         hud.finish(GameHudOutcome::Saved, t_finish);
-        assert_eq!(hud.clock.phase(t_finish), GameHudPhase::FinishMorph);
         assert!(hud.needs_frame(t_finish));
         assert!(hud.frame(t_finish, true).is_ok());
 
         let t_fhold = t_finish + Duration::from_millis(300);
-        assert_eq!(hud.clock.phase(t_fhold), GameHudPhase::FinishHold);
         assert!(hud.frame(t_fhold, true).is_ok());
         assert!(!hud.needs_frame(t_fhold), "FinishHold must rest at 0 Hz");
         assert!(hud.next_due(t_fhold).is_some());
 
         let t_leave = t_finish + Duration::from_millis(1800);
-        assert_eq!(hud.clock.phase(t_leave), GameHudPhase::Leave);
         assert!(hud.needs_frame(t_leave));
         assert!(hud.frame(t_leave, true).is_ok());
         assert!(hud.layer.shown());

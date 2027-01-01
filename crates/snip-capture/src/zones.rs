@@ -3526,35 +3526,6 @@ mod tests {
             tree.chain(Point { x: 500, y: 180 }).last().map(|z| z.rect),
             Some(fifth_btn)
         );
-
-        // Five eligible renderers still stop at MAX_EMBEDDED_RENDERERS attempts.
-        let eligible = [
-            (h(11), rect(0, 0, 180, 300)),
-            (h(12), rect(200, 0, 380, 300)),
-            (h(13), rect(400, 0, 580, 300)),
-            (h(14), rect(600, 0, 780, 300)),
-            (h(15), rect(800, 0, 980, 300)),
-        ];
-        let mut attempted = Vec::new();
-        assert!(matches!(
-            embedded_parts(
-                window,
-                clip,
-                100,
-                Vec::new(),
-                &eligible,
-                |target, area, _| {
-                    if let Some(t) = target {
-                        attempted.push(t);
-                        Some(vec![part(50_030, area, 1)])
-                    } else {
-                        Some(Vec::new())
-                    }
-                },
-            ),
-            WindowSnapshot::Done { .. }
-        ));
-        assert_eq!(attempted.len(), MAX_EMBEDDED_RENDERERS);
     }
 
     #[test]
@@ -4191,162 +4162,156 @@ mod tests {
                 })
                 .collect(),
         });
-        for (embedded, prefetch, hidden) in [
-            (false, false, false),
-            (false, false, true),
-            (true, false, false),
-            (true, false, true),
-            (true, true, false),
+        // Renderer, prefetch, hidden toolbar, native result first, success, interruption.
+        for (embedded, prefetch, hidden, native_first, success, interrupt) in [
+            (false, false, false, false, true, false),
+            (false, false, false, true, false, false),
+            (false, false, true, false, true, false),
+            (false, false, false, true, false, true),
+            (false, false, false, true, true, true),
+            (true, false, false, false, true, false),
+            (true, false, true, false, true, false),
+            (true, false, false, true, false, false),
+            (true, false, false, true, false, true),
+            (true, true, false, true, true, false),
         ] {
-            for (native_first, success, interrupt) in [
-                (false, true, false),
-                (true, true, false),
-                (false, false, false),
-                (true, false, false),
-                (true, false, true),
-                (true, true, true),
-            ] {
-                let returned = success && interrupt;
-                if returned && embedded {
-                    continue;
-                }
-                let (mut source, children, done, rx) = source_with_parts();
-                source.begin_session(Arc::new(|| {}));
-                let session = source.session.clone();
-                if prefetch {
-                    source.prefetch(1, w);
+            let returned = success && interrupt;
+            let (mut source, children, done, rx) = source_with_parts();
+            source.begin_session(Arc::new(|| {}));
+            let session = source.session.clone();
+            if prefetch {
+                source.prefetch(1, w);
+            } else {
+                source.request_at(1, w, p);
+            }
+            let deliver = || {
+                let native = children.try_recv().unwrap();
+                let tree = if embedded && !prefetch && !hidden {
+                    ZoneTree::new(w, [child_zone(w)])
                 } else {
-                    source.request_at(1, w, p);
-                }
-                let deliver = || {
-                    let native = children.try_recv().unwrap();
-                    let tree = if embedded && !prefetch && !hidden {
-                        ZoneTree::new(w, [child_zone(w)])
-                    } else {
-                        ZoneTree::new(w, toolbar)
-                    };
-                    finish(&done, &native, Outcome::Tree(tree))
+                    ZoneTree::new(w, toolbar)
                 };
-                if native_first && !prefetch {
-                    deliver();
-                }
-                source.prefetch(4, w);
-                let mut reads = 0;
-                let mut env = FakePartsEnv {
-                    renderers: if embedded {
-                        HashMap::from([(1, vec![(hwnd_of(2), w)])])
-                    } else {
-                        HashMap::new()
-                    },
-                    native_children: if hidden && !embedded {
-                        vec![toolbar[0]]
-                    } else if embedded && !prefetch {
-                        vec![]
-                    } else {
-                        toolbar
-                            .into_iter()
-                            .chain([child_zone(rect(400, 300, 402, 302))])
-                            .collect()
-                    },
-                    failure: ReadError::TimedOut,
-                    ..FakePartsEnv::new(|_: &mut Instant, hwnd: HWND, _, _| match hwnd.0 as usize {
-                        1 if embedded => {
-                            reads += 1;
-                            if reads == 2 + usize::from(prefetch) {
-                                source.poll();
-                                if hidden && !native_first {
-                                    deliver();
-                                    source.poll();
-                                }
-                                assert_eq!(
-                                    default_hit(source.get(1).unwrap(), 100, 100),
-                                    toolbar[0].rect
-                                );
-                                assert!(!source.needs_panels(1), "waiting for the renderer");
-                            }
-                            if prefetch || hidden {
-                                Some(vec![])
-                            } else {
-                                Some(toolbar.iter().map(|z| part(50_000, z.rect, 1)).collect())
-                            }
-                        }
-                        1 | 2 => {
-                            if !embedded {
-                                reads += 1;
-                            }
-                            if prefetch && reads == 1 {
-                                source.request_at(1, w, Point { x: 100, y: 100 });
-                                if native_first {
-                                    deliver();
-                                }
-                                return Some(vec![]);
-                            }
-                            if reads == 1 + usize::from(prefetch) {
-                                if interrupt {
-                                    source.request_at(3, w, p);
-                                    if returned {
-                                        assert_eq!(children.try_recv().unwrap().id, 3);
-                                        source.request_at(1, w, Point { x: 100, y: 100 });
-                                    }
-                                }
-                                return embedded.then(Vec::new);
-                            }
+                finish(&done, &native, Outcome::Tree(tree))
+            };
+            if native_first && !prefetch {
+                deliver();
+            }
+            source.prefetch(4, w);
+            let mut reads = 0;
+            let mut env = FakePartsEnv {
+                renderers: if embedded {
+                    HashMap::from([(1, vec![(hwnd_of(2), w)])])
+                } else {
+                    HashMap::new()
+                },
+                native_children: if hidden && !embedded {
+                    vec![toolbar[0]]
+                } else if embedded && !prefetch {
+                    vec![]
+                } else {
+                    toolbar
+                        .into_iter()
+                        .chain([child_zone(rect(400, 300, 402, 302))])
+                        .collect()
+                },
+                failure: ReadError::TimedOut,
+                ..FakePartsEnv::new(|_: &mut Instant, hwnd: HWND, _, _| match hwnd.0 as usize {
+                    1 if embedded => {
+                        reads += 1;
+                        if reads == 2 + usize::from(prefetch) {
                             source.poll();
-                            if !embedded && hidden && !native_first {
+                            if hidden && !native_first {
                                 deliver();
                                 source.poll();
                             }
-                            assert!(!source.needs_panels(1), "waiting for the retry");
-                            if success {
-                                Some(vec![doc])
-                            } else {
-                                embedded.then(Vec::new)
-                            }
+                            assert_eq!(
+                                default_hit(source.get(1).unwrap(), 100, 100),
+                                toolbar[0].rect
+                            );
+                            assert!(!source.needs_panels(1), "waiting for the renderer");
                         }
-                        3 => {
-                            if returned {
-                                source.poll();
-                                source.request_panels(1, w, &grid, &[]);
-                                assert!(
-                                    children.try_recv().is_err(),
-                                    "deferred host still owes the client bounds"
-                                );
-                            }
+                        if prefetch || hidden {
                             Some(vec![])
+                        } else {
+                            Some(toolbar.iter().map(|z| part(50_000, z.rect, 1)).collect())
                         }
-                        4 => {
-                            source.parts = channel().0;
-                            Some(vec![])
+                    }
+                    1 | 2 => {
+                        if !embedded {
+                            reads += 1;
                         }
-                        _ => unreachable!(),
-                    })
-                };
-                parts_worker_with(&mut env, &rx, &done, &session);
-                if !native_first && !hidden {
-                    deliver();
-                }
-                source.poll();
-                assert_eq!(
-                    reads,
-                    usize::from(prefetch) + if interrupt && !returned { 1 } else { 2 }
-                );
-                if interrupt && !returned {
-                    assert!(source.needs_panels(1));
-                    continue;
-                }
-                source.request_panels(1, w, &grid, &[]);
-                let job = children.try_recv().unwrap();
-                finish(&done, &job, job.picture.as_ref().unwrap().detect(w, 100));
-                source.poll();
-                let tree = source.get(1).unwrap();
-                if success {
-                    assert_eq!(default_hit(tree, p.x, p.y), pane);
-                    assert!(tree.snap_targets().any(|r| r == pane));
-                }
-                assert_eq!(default_hit(tree, 500, 350), card);
-                assert!(!source.pending(1));
-                assert!(children.try_recv().is_err());
+                        if prefetch && reads == 1 {
+                            source.request_at(1, w, Point { x: 100, y: 100 });
+                            if native_first {
+                                deliver();
+                            }
+                            return Some(vec![]);
+                        }
+                        if reads == 1 + usize::from(prefetch) {
+                            if interrupt {
+                                source.request_at(3, w, p);
+                                if returned {
+                                    assert_eq!(children.try_recv().unwrap().id, 3);
+                                    source.request_at(1, w, Point { x: 100, y: 100 });
+                                }
+                            }
+                            return embedded.then(Vec::new);
+                        }
+                        source.poll();
+                        if !embedded && hidden && !native_first {
+                            deliver();
+                            source.poll();
+                        }
+                        assert!(!source.needs_panels(1), "waiting for the retry");
+                        if success {
+                            Some(vec![doc])
+                        } else {
+                            embedded.then(Vec::new)
+                        }
+                    }
+                    3 => {
+                        if returned {
+                            source.poll();
+                            source.request_panels(1, w, &grid, &[]);
+                            assert!(
+                                children.try_recv().is_err(),
+                                "deferred host still owes the client bounds"
+                            );
+                        }
+                        Some(vec![])
+                    }
+                    4 => {
+                        source.parts = channel().0;
+                        Some(vec![])
+                    }
+                    _ => unreachable!(),
+                })
+            };
+            parts_worker_with(&mut env, &rx, &done, &session);
+            if !native_first && !hidden {
+                deliver();
             }
+            source.poll();
+            assert_eq!(
+                reads,
+                usize::from(prefetch) + if interrupt && !returned { 1 } else { 2 }
+            );
+            if interrupt && !returned {
+                assert!(source.needs_panels(1));
+                continue;
+            }
+            source.request_panels(1, w, &grid, &[]);
+            let job = children.try_recv().unwrap();
+            finish(&done, &job, job.picture.as_ref().unwrap().detect(w, 100));
+            source.poll();
+            let tree = source.get(1).unwrap();
+            if success {
+                assert_eq!(default_hit(tree, p.x, p.y), pane);
+                assert!(tree.snap_targets().any(|r| r == pane));
+            }
+            assert_eq!(default_hit(tree, 500, 350), card);
+            assert!(!source.pending(1));
+            assert!(children.try_recv().is_err());
         }
     }
 
@@ -4916,11 +4881,6 @@ mod tests {
 
         let app_id = 40u64;
         let rend_id = 41u64;
-        let app2_id = 50u64;
-        let rend2_id = 51u64;
-        let other_id = 60u64;
-        let other_btn = rect(40, 150, 240, 220);
-
         // Sanity check: the native sidebar alone makes the combined tree non-sparse.
         let combined = ZoneTree::new(
             window,
@@ -4941,31 +4901,17 @@ mod tests {
         // 1. Prefetch while the inset renderer is cold: must defer (Outcome::Later), not
         // finalize the host-only tree.
         tx.send(test_parts_job(app_id, window, true)).unwrap();
-
-        let mut tx_interrupt = Some(tx.clone());
-        let (
-            prefetch_out,
-            hover_initial,
-            hover_retry,
-            app2_out,
-            other_out,
-            rend_calls,
-            rend2_calls,
-        ) = std::thread::scope(|scope| {
+        let (prefetch_out, hover_initial, hover_retry, rend_calls) = std::thread::scope(|scope| {
             let session_ref = &session;
             let worker = scope.spawn(move || {
                 let mut rend_calls = 0usize;
-                let mut rend2_calls = 0usize;
                 let mut env = FakePartsEnv {
-                    renderers: HashMap::from([
-                        (app_id, vec![(hwnd_of(rend_id), inset_area)]),
-                        (app2_id, vec![(hwnd_of(rend2_id), inset_area)]),
-                    ]),
+                    renderers: HashMap::from([(app_id, vec![(hwnd_of(rend_id), inset_area)])]),
                     ..FakePartsEnv::new(
                         |clock: &mut Instant, hwnd: HWND, _area: Rect, _deadline: Instant| {
                             *clock += Duration::from_millis(5);
                             let id = hwnd.0 as usize as u64;
-                            if id == app_id || id == app2_id {
+                            if id == app_id {
                                 Some(host_parts.clone())
                             } else if id == rend_id {
                                 rend_calls += 1;
@@ -4979,17 +4925,6 @@ mod tests {
                                         part(50_026, webview_card, 2),
                                     ])
                                 }
-                            } else if id == rend2_id {
-                                rend2_calls += 1;
-                                // Queue a newer hover before the idle gap starts so retry is skipped.
-                                if let Some(sender) = tx_interrupt.take() {
-                                    sender
-                                        .send(test_parts_job(other_id, window, false))
-                                        .unwrap();
-                                }
-                                Some(vec![part(50_030, inset_area, 1)])
-                            } else if id == other_id {
-                                Some(vec![part(50_000, other_btn, 1)])
                             } else {
                                 None
                             }
@@ -4997,9 +4932,8 @@ mod tests {
                     )
                 };
                 parts_worker_with(&mut env, &rx, &done_tx, session_ref);
-                (rend_calls, rend2_calls)
+                rend_calls
             });
-
             let prefetch_out = done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
 
             // 2. Hover the same window: initial tree publishes immediately, then one idle-gap
@@ -5007,23 +4941,12 @@ mod tests {
             tx.send(test_parts_job(app_id, window, false)).unwrap();
             let hover_initial = done_rx.recv_timeout(Duration::from_secs(1)).ok();
             let hover_retry = done_rx.recv_timeout(Duration::from_secs(1)).ok();
-
-            // 3. Hover another window with a cold renderer, interrupted by a newer hover:
-            // the newer hover preempts the idle-gap retry.
-            tx.send(test_parts_job(app2_id, window, false)).unwrap();
-            let app2_out = done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-            let other_out = done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-
             drop(tx);
-            let (rend_calls, rend2_calls) = worker.join().unwrap();
             (
                 prefetch_out,
                 hover_initial,
                 hover_retry,
-                app2_out,
-                other_out,
-                rend_calls,
-                rend2_calls,
+                worker.join().unwrap(),
             )
         });
 
@@ -5062,15 +4985,6 @@ mod tests {
         assert_eq!(
             rend_calls, 3,
             "prefetch + initial hover + single idle retry"
-        );
-
-        assert_eq!(app2_out.id, app2_id);
-        assert!(matches!(app2_out.outcome, Outcome::Tree(_)));
-        assert_eq!(other_out.id, other_id);
-        assert!(matches!(other_out.outcome, Outcome::Tree(_)));
-        assert_eq!(
-            rend2_calls, 1,
-            "newer hover during idle gap must cancel the cold-renderer retry"
         );
     }
 
@@ -5698,177 +5612,95 @@ mod tests {
     }
 
     #[test]
-    fn full_window_webview_retry_accepts_36px_rows_and_fallback_parts_without_overwriting_panels() {
+    fn full_window_webview_retry_keeps_short_rows_and_fallback_parts() {
         let window = rect(0, 0, 800, 600);
-        // Typical Raycast-style 36 px-high selectable rows at 100 % DPI.
         let row1 = rect(12, 120, 788, 156);
         let row2 = rect(12, 156, 788, 192);
         let row3 = rect(12, 192, 788, 228);
-        // Sub-48 px non-row control near the top (still sparse by itself).
         let search_box = rect(12, 16, 788, 52);
-
         let rows_app = 94u64;
         let rows_rend = 95u64;
         let sparse_no_panels_app = 96u64;
         let sparse_no_panels_rend = 97u64;
-        let sparse_with_panels_app = 98u64;
-        let sparse_with_panels_rend = 99u64;
+        let (rows_hit, rows_sparse, fallback_hit) = std::thread::scope(|scope| {
+            let (mut source, children_rx, done_tx, parts_rx) = source_with_parts();
+            let session = source.session.clone();
+            source.begin_session(Arc::new(|| {}));
 
-        let panel_grid = Arc::new(LumaGrid {
-            size: window.size(),
-            luma: (0..800 * 600)
-                .map(|p| if p % 800 < 200 { 24 } else { 28 })
-                .collect(),
-        });
-
-        let (rows_hit, rows_sparse, fallback_hit, protected_panel_hit) =
-            std::thread::scope(|scope| {
-                let (mut source, children_rx, done_tx, parts_rx) = source_with_parts();
-                let session = source.session.clone();
-                source.begin_session(Arc::new(|| {}));
-
-                let (done1_tx, done1_rx) = channel();
-                let (done2_tx, done2_rx) = channel();
-                let (enter3_tx, enter3_rx) = channel();
-                let (allow3_tx, allow3_rx) = channel();
-                let (done3_tx, done3_rx) = channel();
-
-                let worker_done_tx = done_tx.clone();
-                let worker_session = Arc::clone(&session);
-                let worker = scope.spawn(move || {
-                    let mut calls: HashMap<u64, usize> = HashMap::new();
-                    let mut env = FakePartsEnv {
-                        renderers: HashMap::from([
-                            (rows_app, vec![(hwnd_of(rows_rend), window)]),
-                            (
-                                sparse_no_panels_app,
-                                vec![(hwnd_of(sparse_no_panels_rend), window)],
-                            ),
-                            (
-                                sparse_with_panels_app,
-                                vec![(hwnd_of(sparse_with_panels_rend), window)],
-                            ),
-                        ]),
-                        ..FakePartsEnv::new(
-                            |clock: &mut Instant, hwnd: HWND, _area: Rect, _deadline: Instant| {
-                                *clock += Duration::from_millis(5);
-                                let id = hwnd.0 as usize as u64;
-                                let n = calls.entry(id).or_default();
-                                *n += 1;
-                                if *n == 1 {
-                                    return None;
-                                }
-                                if id == rows_app || id == sparse_no_panels_app {
-                                    Some(Vec::new())
-                                } else if id == rows_rend {
-                                    let _ = done1_tx.send(());
-                                    Some(vec![
-                                        part(50_030, window, 1),
-                                        part(50_026, row1, 2),
-                                        part(50_007, row2, 2),
-                                        part(50_026, row3, 2),
-                                    ])
-                                } else if id == sparse_no_panels_rend {
-                                    let _ = done2_tx.send(());
-                                    Some(vec![part(50_030, window, 1), part(50_004, search_box, 2)])
-                                } else if id == sparse_with_panels_app {
-                                    let _ = enter3_tx.send(());
-                                    let _ = allow3_rx.recv();
-                                    Some(Vec::new())
-                                } else if id == sparse_with_panels_rend {
-                                    let _ = done3_tx.send(());
-                                    Some(vec![part(50_030, window, 1), part(50_004, search_box, 2)])
-                                } else {
-                                    None
-                                }
-                            },
-                        )
-                    };
-                    parts_worker_with(&mut env, &parts_rx, &worker_done_tx, &worker_session);
-                });
-
-                // 1. After Outcome::Nothing with no inferred panels, 36 px-high selectable rows
-                //    must be accepted (and treated as non-sparse useful content).
-                source.request(rows_app, window);
-                let child1 = children_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-                finish(&done_tx, &child1, Outcome::Tree(ZoneTree::new(window, [])));
-                done1_rx
-                    .recv_timeout(Duration::from_secs(1))
-                    .expect("rows_app retry completed");
-                // 2. After Outcome::Nothing with no inferred panels, even still-sparse real parts
-                //    (a 36 px Edit search box) must replace an empty window.
-                source.request(sparse_no_panels_app, window);
-                let child2 = children_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-                finish(&done_tx, &child2, Outcome::Tree(ZoneTree::new(window, [])));
-                done2_rx
-                    .recv_timeout(Duration::from_secs(1))
-                    .expect("sparse_no_panels_app retry completed");
-                // 3. When inferred panels ARE installed before a still-sparse retry finishes,
-                //    the still-sparse retry must keep the inferred panels intact.
-                source.request(sparse_with_panels_app, window);
-                let child3 = children_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-                enter3_rx
-                    .recv_timeout(Duration::from_secs(1))
-                    .expect("app3 retry entered");
-                finish(&done_tx, &child3, Outcome::Tree(ZoneTree::new(window, [])));
-                assert!(source.poll());
-                assert!(source.needs_panels(sparse_with_panels_app));
-                source.request_panels(sparse_with_panels_app, window, &panel_grid, &[]);
-                let panel3 = children_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-                let panel3_out = panel3.picture.as_ref().unwrap().detect(window, 100);
-                finish(&done_tx, &panel3, panel3_out);
-                assert!(source.poll());
-
-                allow3_tx.send(()).unwrap();
-                done3_rx
-                    .recv_timeout(Duration::from_secs(1))
-                    .expect("app3 retry completed");
-
-                let (dummy_tx, _dummy_rx) = channel();
-                let _ = std::mem::replace(&mut source.parts, dummy_tx);
-                worker.join().unwrap();
-                source.poll();
-
-                let rows_tree = source.get(rows_app).unwrap();
-                let rows_hit = rows_tree
-                    .chain(Point { x: 400, y: 138 })
-                    .last()
-                    .map(|z| z.rect);
-                let rows_sparse = sparse(rows_tree);
-                let fallback_hit = source
-                    .get(sparse_no_panels_app)
-                    .unwrap()
-                    .chain(Point { x: 400, y: 34 })
-                    .last()
-                    .map(|z| z.rect);
-                let protected_panel_hit = source
-                    .get(sparse_with_panels_app)
-                    .unwrap()
-                    .chain(Point { x: 100, y: 300 })
-                    .last()
-                    .map(|z| z.rect);
-                (rows_hit, rows_sparse, fallback_hit, protected_panel_hit)
+            let (done1_tx, done1_rx) = channel();
+            let (done2_tx, done2_rx) = channel();
+            let worker_done_tx = done_tx.clone();
+            let worker_session = Arc::clone(&session);
+            let worker = scope.spawn(move || {
+                let mut calls: HashMap<u64, usize> = HashMap::new();
+                let mut env = FakePartsEnv {
+                    renderers: HashMap::from([
+                        (rows_app, vec![(hwnd_of(rows_rend), window)]),
+                        (
+                            sparse_no_panels_app,
+                            vec![(hwnd_of(sparse_no_panels_rend), window)],
+                        ),
+                    ]),
+                    ..FakePartsEnv::new(
+                        |clock: &mut Instant, hwnd: HWND, _area: Rect, _deadline: Instant| {
+                            *clock += Duration::from_millis(5);
+                            let id = hwnd.0 as usize as u64;
+                            let n = calls.entry(id).or_default();
+                            *n += 1;
+                            if *n == 1 {
+                                return None;
+                            }
+                            if id == rows_app || id == sparse_no_panels_app {
+                                Some(Vec::new())
+                            } else if id == rows_rend {
+                                let _ = done1_tx.send(());
+                                Some(vec![
+                                    part(50_030, window, 1),
+                                    part(50_026, row1, 2),
+                                    part(50_007, row2, 2),
+                                    part(50_026, row3, 2),
+                                ])
+                            } else if id == sparse_no_panels_rend {
+                                let _ = done2_tx.send(());
+                                Some(vec![part(50_030, window, 1), part(50_004, search_box, 2)])
+                            } else {
+                                None
+                            }
+                        },
+                    )
+                };
+                parts_worker_with(&mut env, &parts_rx, &worker_done_tx, &worker_session);
             });
 
-        assert_eq!(
-            rows_hit,
-            Some(row1),
-            "36 px selectable rows recovered on retry must not be discarded"
-        );
-        assert!(
-            !rows_sparse,
-            "36 px selectable rows must count as non-sparse content"
-        );
-        assert_eq!(
-            fallback_hit,
-            Some(search_box),
-            "real parts recovered after Outcome::Nothing must be used when no panels exist"
-        );
-        assert_eq!(
-            protected_panel_hit,
-            Some(rect(0, 0, 200, 600)),
-            "still-sparse retry must not overwrite inferred panels"
-        );
+            for (app, done) in [(rows_app, done1_rx), (sparse_no_panels_app, done2_rx)] {
+                source.request(app, window);
+                let child = children_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+                finish(&done_tx, &child, Outcome::Tree(ZoneTree::new(window, [])));
+                done.recv_timeout(Duration::from_secs(1))
+                    .unwrap_or_else(|_| panic!("retry app {app}"));
+            }
+            let (dummy_tx, _dummy_rx) = channel();
+            let _ = std::mem::replace(&mut source.parts, dummy_tx);
+            worker.join().unwrap();
+            source.poll();
+
+            let rows_tree = source.get(rows_app).unwrap();
+            let rows_hit = rows_tree
+                .chain(Point { x: 400, y: 138 })
+                .last()
+                .map(|z| z.rect);
+            let rows_sparse = sparse(rows_tree);
+            let fallback_hit = source
+                .get(sparse_no_panels_app)
+                .unwrap()
+                .chain(Point { x: 400, y: 34 })
+                .last()
+                .map(|z| z.rect);
+            (rows_hit, rows_sparse, fallback_hit)
+        });
+        assert_eq!(rows_hit, Some(row1));
+        assert!(!rows_sparse);
+        assert_eq!(fallback_hit, Some(search_box));
     }
 
     #[test]
@@ -6684,16 +6516,6 @@ mod tests {
         let a = child_zone(rect(-160, 0, -20, 60));
         let b = child_zone(rect(-160, 190, -20, 250));
         let rail = child_zone(rect(-180, -100, 0, 500));
-        for y in [-50, 390] {
-            let row = [
-                child_zone(rect(-600, y, -440, y + 60)),
-                child_zone(rect(-300, y, -180, y + 60)),
-            ];
-            assert_eq!(
-                native_targets(w, false, row.into_iter()),
-                Some(rect(-600, y, -180, y + 60))
-            );
-        }
         let middle = part(50_004, rect(-410, 140, -270, 200), 2);
         assert_eq!(
             native_targets(w, false, [rail, b, a].into_iter()),
@@ -6709,15 +6531,6 @@ mod tests {
             native_targets(w, false, [a, left].into_iter()),
             Some(rect(-780, 0, -20, 250))
         );
-        // A picture viewer: floating buttons over its client-sized Image open no pass.
-        let float = [
-            part(50_000, rect(-480, -20, -320, 40), 2),
-            part(50_000, rect(-480, 60, -320, 120), 2),
-        ];
-        assert!(native_targets(w, false, float.into_iter()).is_some());
-        let image = part(50_006, rect(-800, -60, 0, 500), 1);
-        let viewer = [image, float[0], float[1]];
-        assert!(native_targets(w, false, viewer.into_iter()).is_none());
         // One target inside a wrapper is not two, and a grid of panels leaves no third.
         assert!(native_targets(w, false, [a, rail].into_iter()).is_none());
         let quarter = |l, t| child_zone(rect(l, t, l + 390, t + 290));

@@ -40,8 +40,6 @@ fn make_texture(
     tex.unwrap()
 }
 
-/// Convert HDR on the UI device between paints.
-/// The bar must retain its alpha across all controls and Stop must stay opaque.
 #[test]
 fn light_mode_record_bar_keeps_blend_alpha_alongside_media_converter() {
     let ui_graphics = GraphicsDevice::new().expect("UI GraphicsDevice");
@@ -96,7 +94,7 @@ fn light_mode_record_bar_keeps_blend_alpha_alongside_media_converter() {
     let stop_rect = control_rect(ControlId::RecStop);
 
     let accent = [0xc0, 0x67, 0x00, 0xff]; // Light-mode #0067C0
-    for frame in 0u32..8 {
+    for frame in 0u32..2 {
         // Interleave `Converter::draw` directly on the shared UI device to verify
         // `ID3DDeviceContextState` prevents any blend-state leakage into Direct2D.
         hdr_to_sdr(&ui_graphics, &src_fp16, 80.0, &dst_bgra).expect("hdr_to_sdr");

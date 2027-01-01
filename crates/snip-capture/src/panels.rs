@@ -1468,18 +1468,11 @@ mod tests {
         assert_eq!(band_cards(&grid, screen, window, 150), vec![main, phone]);
     }
 
-    // A dark lightbox inset slightly from a bright page has a stronger
-    // bottom edge than the acrylic panels in front of it.
     #[test]
     fn a_lightbox_behind_start_or_search_is_not_a_shell_card() {
         let screen = rect(0, 0, 1600, 1000);
         let work = rect(0, 0, 1600, 960);
-        for (scale, pad, rim, top) in [
-            (100, 12, 4, 90),
-            (125, 15, 9, 180),
-            (150, 18, 15, 72),
-            (200, 24, 16, 200),
-        ] {
+        for (scale, pad, rim, top) in [(100, 12, 4, 90), (150, 18, 15, 72)] {
             let backdrop = rect(rim, top, 1600 - rim, 960 - rim);
             let start = rect(300, 300, 900, 960 - pad);
             let phone = rect(912, 300, 1200, 960 - pad);

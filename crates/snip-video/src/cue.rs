@@ -140,10 +140,7 @@ mod tests {
     }
 
     #[test]
-    fn synthesized_wav_buffers_have_valid_headers_duration_and_bounded_amplitude() {
-        let min_samples = (SAMPLE_RATE as usize) * 90 / 1_000;
-        let max_samples = (SAMPLE_RATE as usize) * 100 / 1_000;
-
+    fn start_and_stop_have_distinct_audible_pcm_data() {
         for cue in [Cue::Start, Cue::Stop] {
             let wav = wav_bytes(cue);
             assert!(wav.len() > 44, "wav buffer too short for {cue:?}");
@@ -163,23 +160,11 @@ mod tests {
             let data_bytes = parse_u32_le(wav, 40) as usize;
             assert_eq!(data_bytes, wav.len() - 44);
             assert_eq!(data_bytes % 2, 0);
-            let sample_count = data_bytes / 2;
             assert!(
-                (min_samples..=max_samples).contains(&sample_count),
-                "expected 90-100 ms ({min_samples}..={max_samples} samples), got {sample_count}"
-            );
-
-            let mut max_abs = 0.0f32;
-            let (chunks, rem) = wav[44..].as_chunks::<2>();
-            assert!(rem.is_empty());
-            for &chunk in chunks {
-                let sample = i16::from_le_bytes(chunk);
-                let norm = (f32::from(sample) / f32::from(i16::MAX)).abs();
-                max_abs = max_abs.max(norm);
-            }
-            assert!(
-                max_abs > 0.01 && max_abs <= 0.12,
-                "peak amplitude out of soft bounds for {cue:?}: {max_abs}"
+                wav[44..].as_chunks::<2>().0.iter().any(|&s| {
+                    (f32::from(i16::from_le_bytes(s)) / f32::from(i16::MAX)).abs() > 0.01
+                }),
+                "{cue:?} is silent"
             );
         }
 

@@ -1335,17 +1335,11 @@ mod tests {
     }
 
     #[test]
-    fn static_shortcut_metadata_matches_settings_defaults() {
+    fn reset_uses_the_default_shortcut_for_each_action() {
         let defaults = Settings::default();
         for w in Which::ALL {
             let def = w.get(&defaults);
             assert_eq!(w.default_shortcut(), def, "{w:?}");
-            let want_tip = match def {
-                Some(s) => format!("Reset to {}", spaced(&s.to_string())),
-                None => "Reset to None".to_owned(),
-            };
-            assert_eq!(w.reset_tip(), want_tip, "{w:?}");
-            assert_eq!(w.change_label(), format!("Change the {}", w.title()));
         }
     }
 

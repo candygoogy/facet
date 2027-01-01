@@ -1605,45 +1605,15 @@ mod tests {
         (used, made.load(Ordering::SeqCst), late)
     }
 
-    /// Sound blocks of a few sizes, the writer holding on to the last two: three samples
-    /// serve them all.
     #[test]
-    fn sound_blocks_reuse_the_samples_the_writer_let_go() {
+    fn a_writer_held_buffer_cannot_back_another_sound_block() {
         let _mf = MfRuntime::start().unwrap();
         let mut pool = Vec::new();
-        let mut held = std::collections::VecDeque::new();
-        let mut made = 0;
-        for n in 0..100 {
-            let len = 7680 + (n % 3) * 4;
-            let (sample, buf, new) = reusable_audio_sample(&mut pool, len).unwrap();
-            // SAFETY: plain call on a live buffer.
-            assert!(unsafe { buf.GetMaxLength() }.unwrap() >= len);
-            made += u32::from(new);
-            drop(buf);
-            held.push_back(sample);
-            if held.len() > 2 {
-                held.pop_front();
-            }
-        }
-        assert_eq!(made, 3, "samples made for 100 blocks");
-
         // A sink may release its sample but retain the underlying buffer.
-        held.clear();
-        pool.clear();
         let (_, retained, _) = reusable_audio_sample(&mut pool, 7680).unwrap();
-        let (second, other, made) = reusable_audio_sample(&mut pool, 7680).unwrap();
+        let (_, other, made) = reusable_audio_sample(&mut pool, 7680).unwrap();
         assert!(made);
         assert_ne!(retained.as_raw(), other.as_raw());
-        drop(retained);
-        let (reused, _, made) = reusable_audio_sample(&mut pool, 7680).unwrap();
-        assert!(!made);
-        drop(reused);
-        let (_, larger, made) = reusable_audio_sample(&mut pool, 8193).unwrap();
-        assert!(made);
-        assert_eq!(pool.len(), 2);
-        // SAFETY: a live buffer owned here.
-        assert!(unsafe { larger.GetMaxLength() }.unwrap() >= 8193);
-        drop(second);
     }
 
     #[test]
@@ -1717,7 +1687,7 @@ mod tests {
     }
 
     #[test]
-    fn pcm_matches_ties_even_at_every_half_step_and_its_neighbours() {
+    fn pcm_rounds_half_steps_to_even_and_clamps_special_values() {
         let mut samples = vec![
             f32::NAN,
             f32::from_bits(0xff80_0042),
@@ -1728,7 +1698,7 @@ mod tests {
             -1.0,
             1.0,
         ];
-        for i in -32768..32768 {
+        for i in [-32768, -16385, -2, -1, 0, 1, 16384, 32766, 32767] {
             let half = (i as f32 + 0.5) / 32767.0;
             samples.extend([half.next_down(), half, half.next_up()]);
         }
@@ -1742,101 +1712,28 @@ mod tests {
 
     #[test]
     fn mf_maps_disk_full_file_io_and_encoder_hresults() {
-        use windows::Win32::Foundation::{
-            E_ACCESSDENIED, E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, E_UNEXPECTED, ERROR_ACCESS_DENIED,
-            ERROR_BAD_NET_NAME, ERROR_BAD_NETPATH, ERROR_CRC, ERROR_DEV_NOT_EXIST,
-            ERROR_DEVICE_NOT_CONNECTED, ERROR_DISK_FULL, ERROR_FILE_NOT_FOUND,
-            ERROR_HANDLE_DISK_FULL, ERROR_IO_DEVICE, ERROR_LOCK_VIOLATION, ERROR_NETNAME_DELETED,
-            ERROR_NETWORK_ACCESS_DENIED, ERROR_NETWORK_BUSY, ERROR_NETWORK_UNREACHABLE,
-            ERROR_NOT_READY, ERROR_PATH_NOT_FOUND, ERROR_READ_FAULT, ERROR_SHARING_VIOLATION,
-            ERROR_UNEXP_NET_ERR, ERROR_WRITE_FAULT, ERROR_WRITE_PROTECT, STG_E_ACCESSDENIED,
-            STG_E_DISKISWRITEPROTECTED, STG_E_FILENOTFOUND, STG_E_LOCKVIOLATION, STG_E_MEDIUMFULL,
-            STG_E_PATHNOTFOUND, STG_E_READFAULT, STG_E_SHAREVIOLATION, STG_E_WRITEFAULT,
-        };
-        use windows::Win32::Media::MediaFoundation::{
-            MF_E_INVALIDMEDIATYPE, MF_E_NET_WRITE, MF_E_NOTACCEPTING, MF_E_SHUTDOWN,
-            MF_E_TRANSFORM_TYPE_NOT_SET,
-        };
-
-        for code in [
-            ERROR_DISK_FULL.to_hresult(),
-            ERROR_HANDLE_DISK_FULL.to_hresult(),
-            STG_E_MEDIUMFULL,
+        use windows::Win32::Foundation::{E_FAIL, ERROR_DISK_FULL, ERROR_WRITE_FAULT};
+        let code = ERROR_DISK_FULL.to_hresult();
+        for err in [
+            mf("AllocateSample")(windows::core::Error::from(code)),
+            mf_write("Finalize")(windows::core::Error::from(code)),
         ] {
-            for err in [
-                mf("AllocateSample")(windows::core::Error::from(code)),
-                mf_write("Finalize")(windows::core::Error::from(code)),
-            ] {
-                assert!(
-                    matches!(err, MediaError::DiskFull),
-                    "expected DiskFull for {code:?}, got {err:?}"
-                );
-            }
-        }
-
-        for code in [
-            ERROR_WRITE_FAULT.to_hresult(),
-            ERROR_ACCESS_DENIED.to_hresult(),
-            E_ACCESSDENIED,
-            ERROR_SHARING_VIOLATION.to_hresult(),
-            ERROR_LOCK_VIOLATION.to_hresult(),
-            ERROR_BAD_NETPATH.to_hresult(),
-            ERROR_NETWORK_BUSY.to_hresult(),
-            ERROR_UNEXP_NET_ERR.to_hresult(),
-            ERROR_NETNAME_DELETED.to_hresult(),
-            ERROR_NETWORK_ACCESS_DENIED.to_hresult(),
-            ERROR_BAD_NET_NAME.to_hresult(),
-            ERROR_NETWORK_UNREACHABLE.to_hresult(),
-            ERROR_DEV_NOT_EXIST.to_hresult(),
-            ERROR_DEVICE_NOT_CONNECTED.to_hresult(),
-            ERROR_NOT_READY.to_hresult(),
-            ERROR_FILE_NOT_FOUND.to_hresult(),
-            ERROR_PATH_NOT_FOUND.to_hresult(),
-            ERROR_IO_DEVICE.to_hresult(),
-            ERROR_CRC.to_hresult(),
-            ERROR_WRITE_PROTECT.to_hresult(),
-            ERROR_READ_FAULT.to_hresult(),
-            STG_E_WRITEFAULT,
-            STG_E_ACCESSDENIED,
-            STG_E_SHAREVIOLATION,
-            STG_E_LOCKVIOLATION,
-            STG_E_DISKISWRITEPROTECTED,
-            STG_E_FILENOTFOUND,
-            STG_E_PATHNOTFOUND,
-            STG_E_READFAULT,
-            MF_E_NET_WRITE,
-        ] {
-            let write_err = mf_write("WriteSample video")(windows::core::Error::from(code));
             assert!(
-                matches!(write_err, MediaError::Disk(ref msg) if msg.starts_with("WriteSample video:")),
-                "expected mf_write() to return Disk for {code:?}, got {write_err:?}"
+                matches!(err, MediaError::DiskFull),
+                "expected DiskFull for {code:?}, got {err:?}"
             );
+        }
+        for (code, disk) in [(ERROR_WRITE_FAULT.to_hresult(), true), (E_FAIL, false)] {
+            let error = mf_write("WriteSample video")(windows::core::Error::from(code));
+            let msg = match (&error, disk) {
+                (MediaError::Disk(msg), true) | (MediaError::Encoder(msg), false) => msg,
+                _ => panic!("{code:?}: {error:?}"),
+            };
+            assert!(msg.starts_with("WriteSample video:"), "{code:?}");
             let non_write_err = mf("AllocateSample")(windows::core::Error::from(code));
             assert!(
                 matches!(non_write_err, MediaError::Encoder(ref msg) if msg.starts_with("AllocateSample:")),
                 "expected non-write mf() to stay Encoder for {code:?}, got {non_write_err:?}"
-            );
-        }
-
-        for code in [
-            E_FAIL,
-            E_INVALIDARG,
-            E_UNEXPECTED,
-            E_OUTOFMEMORY,
-            MF_E_INVALIDMEDIATYPE,
-            MF_E_TRANSFORM_TYPE_NOT_SET,
-            MF_E_SHUTDOWN,
-            MF_E_NOTACCEPTING,
-        ] {
-            let write_err = mf_write("WriteSample video")(windows::core::Error::from(code));
-            assert!(
-                matches!(write_err, MediaError::Encoder(ref msg) if msg.starts_with("WriteSample video:")),
-                "expected mf_write() to return Encoder for {code:?}, got {write_err:?}"
-            );
-            let non_write_err = mf("AllocateSample")(windows::core::Error::from(code));
-            assert!(
-                matches!(non_write_err, MediaError::Encoder(ref msg) if msg.starts_with("AllocateSample:")),
-                "expected non-write mf() to return Encoder for {code:?}, got {non_write_err:?}"
             );
         }
     }

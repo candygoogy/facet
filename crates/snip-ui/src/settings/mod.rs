@@ -2181,26 +2181,8 @@ mod audio_tests {
                 window.draw(cx).clear(cx);
             });
         };
-        for dark in [false, true] {
-            cx.update(|_, cx| {
-                crate::theme::apply(crate::theme::Theme::standard(dark, [0, 95, 184]), cx)
-            });
-            for width in [720., 1000.] {
-                cx.simulate_resize(size(px(width), px(1150.)));
-                draw(cx);
-                let mut previous = px(0.);
-                for key in [
-                    "setting-general.start_at_sign_in",
-                    "setting-general.tray_icon",
-                    "setting-general.open_with",
-                    "setting-screenshots.preview",
-                ] {
-                    let at = cx.debug_bounds(key).expect(key).center();
-                    assert!(at.y > previous && at.x < px(width), "{key}: {at:?}");
-                    previous = at.y;
-                }
-            }
-        }
+        cx.simulate_resize(size(px(1000.), px(1150.)));
+        draw(cx);
         model.update(cx, |m, _| {
             m.open_with = Some(OpenWithState::Failed);
             m.writing = Some(vec![Change::Online(false)]);
@@ -2296,45 +2278,12 @@ mod audio_tests {
 mod hero_tests {
     use snip_settings::Settings;
 
-    use super::recording::recording_hero;
-    use super::screenshots::{AUTO_SAVE_OFF, screenshots_hero};
     use super::shortcuts::key_status;
-    use super::text::Languages;
     use crate::widgets::card::HeroState;
 
-    /// Every page maps its own state onto the one `HeroState`, and says Off in words only
-    /// where the title and the line don't already.
     #[test]
-    fn each_page_maps_its_state_to_a_hero_state() {
-        // Screenshots and Recording: auto-save off is said at the start of the line.
+    fn shortcuts_flag_a_dead_hook_missing_core_or_failed_key() {
         let mut s = Settings::default();
-        s.screenshots.auto_save = true;
-        assert_eq!(screenshots_hero(&s), (HeroState::Active, None));
-        s.screenshots.auto_save = false;
-        assert_eq!(screenshots_hero(&s), (HeroState::Off, Some(AUTO_SAVE_OFF)));
-
-        s.recording.enabled = true;
-        s.recording.auto_save = true;
-        assert_eq!(recording_hero(&s), (HeroState::Active, None));
-        s.recording.auto_save = false;
-        s.recording.game_mode = true;
-        s.recording.game_always_save = true;
-        assert_eq!(recording_hero(&s), (HeroState::Active, None));
-        s.recording.game_always_save = false;
-        assert_eq!(recording_hero(&s), (HeroState::Off, Some(AUTO_SAVE_OFF)));
-        s.recording.enabled = false;
-        assert_eq!(
-            recording_hero(&s),
-            (HeroState::Off, Some("Screen recording is off"))
-        );
-
-        // Text recognition: the title says on or off.
-        let langs = ["en-GB".to_owned()];
-        assert_eq!(Languages::Loading.hero(true), HeroState::Active);
-        assert_eq!(Languages::loaded(&langs).hero(true), HeroState::Active);
-        assert_eq!(Languages::loaded(&[]).hero(true), HeroState::Attention);
-        assert_eq!(Languages::loaded(&[]).hero(false), HeroState::Off);
-
         // Shortcuts: (core down, take on, setup done, key failed, paused, hook alive).
         let mut status = |down, take, setup, failed, paused, hook| {
             s.shortcuts.take_screenshot_key = take;

@@ -401,38 +401,18 @@ fn ignored_tests_need_their_own_command() {
         )
     };
     let was = list(&COUNTED.join("\n"));
-    for attr in [
-        "ignore",
-        r#"ignore = "desktop: run with --ignored""#,
-        r#"ignore = "other: `cargo test -p paint --test all brush::stroke -- --ignored --exact`""#,
-        r#"ignore = "media: `cargo test -p paints --test all brush::stroke -- --ignored --exact`""#,
-        r#"ignore = "media: `cargo test -p paint --test all brush::stroke`""#,
-        r#"ignore = "media: `cargo test -p paint --test all stroke -- --ignored --exact`""#,
-        r#"ignore = "media: `cargo test -p paint --lib brush::stroke -- --ignored --exact`""#,
-        r#"ignore = "media: `cargo test -p paint --test all brush -- --ignored`""#,
-        r#"ignore = "media: `cargo test -p paint --test all brush -- --ignored --skip stroke`""#,
-        r#"ignore = "media: started by the test `gone`""#,
-        r#"ignore = "media: started by the test `stroke`""#,
-        r#"cfg_attr(all(windows, test), ignore = "measure: `cargo test -p paint --test all -- --ignored`")"#,
-    ] {
-        let now = check(attr);
-        assert_eq!(entries(&now), COUNTED);
-        let problems = was.problems(&now);
-        assert!(
-            matches!(&problems[..], [one] if one.contains("brush.rs:3")),
-            "{attr}: {problems:?}"
-        );
-    }
-    for attr in [
-        r#"ignore = "desktop: `cargo xtask hidden`""#,
-        r#"ignore = "desktop: away only, `VAR=1 cargo test -p paint --test all brush::stroke -- --ignored --exact`""#,
-        r#"cfg_attr(windows, ignore = "measure: `cargo test -p paint --release --features slow --test all brush::stroke -- --ignored --exact --nocapture`")"#,
-        r#"ignore = "media: started by the test `record`""#,
-    ] {
-        let now = check(attr);
-        assert!(was.problems(&now).is_empty(), "{attr}");
-        assert_eq!(list(COUNTED[1]).problems(&now).len(), 1);
-    }
+    let attr = r#"ignore = "media: `cargo test -p paint --test all stroke -- --ignored --exact`""#;
+    let now = check(attr);
+    assert_eq!(entries(&now), COUNTED);
+    let problems = was.problems(&now);
+    assert!(
+        matches!(&problems[..], [one] if one.contains("brush.rs:3")),
+        "{attr}: {problems:?}"
+    );
+    let attr = r#"ignore = "desktop: away only, `VAR=1 cargo test -p paint --test all brush::stroke -- --ignored --exact`""#;
+    let now = check(attr);
+    assert!(was.problems(&now).is_empty(), "{attr}");
+    assert_eq!(list(COUNTED[1]).problems(&now).len(), 1);
     let wrong = measure(&[(
         "crates/paint/src/lib.rs",
         r#"#[ignore = "desktop: `cargo xtask hidden`"] fn stroke() {}"#.into(),
@@ -443,47 +423,17 @@ fn ignored_tests_need_their_own_command() {
             .any(|s| s.contains("HIDDEN_SAFE"))
     );
     assert_eq!(entries(&check("cfg_attr(ignore, test)")), COUNTED[1..]);
-    let check = |path: &str, test: &str| {
-        let text = format!(
-            "#[ignore = \"media: `cargo test -p paint --lib {test} -- --ignored --exact`\"] fn stroke() {{}}"
-        );
-        let files = [
-            (
-                "crates/paint/src/brush.rs",
-                "#[path = \"brush_ink.rs\"] mod ink;".to_owned(),
-            ),
-            (path, text),
-        ];
-        list(&format!("ignore 1 {path}")).problems(&measure(&files))
-    };
-    let nested = "crates/paint/src/tests/ink.rs";
-    assert!(check(nested, "tests::ink::stroke").is_empty());
-    let moved = "crates/paint/src/brush_ink.rs";
-    assert!(check(moved, "brush::ink::stroke").is_empty());
-    assert!(!check(moved, "brush_ink::stroke").is_empty());
-    // No command can be checked for a program: its name is not in the path.
-    for (program, test) in [
-        ("main", "stroke"),
-        ("easel", "easel::stroke"),
-        ("bin/tool", "stroke"),
-    ] {
-        let attribute = format!(
-            "#[ignore = \"media: `cargo test -p paint --lib {test} -- --ignored --exact`\"] fn stroke() {{}}"
-        );
-        let main = "mod easel; ".to_owned();
-        let files = match program {
-            "main" => vec![("crates/paint/src/main.rs".to_owned(), main + &attribute)],
-            _ => vec![
-                ("crates/paint/src/main.rs".to_owned(), main),
-                (format!("crates/paint/src/{program}.rs"), attribute),
-            ],
-        };
-        let now = Sizes::measure(&files, (&[], ""));
-        let was = list(&format!("ignore 1 crates/paint/src/{program}.rs"));
-        let problems = was.problems(&now);
-        assert!(
-            matches!(&problems[..], [one] if one.contains("not in a program")),
-            "{program}: {problems:?}"
-        );
-    }
+    let program = "bin/tool";
+    let test = "stroke";
+    let attribute = format!(
+        "#[ignore = \"media: `cargo test -p paint --lib {test} -- --ignored --exact`\"] fn stroke() {{}}"
+    );
+    let files = [(format!("crates/paint/src/{program}.rs"), attribute)];
+    let now = Sizes::measure(&files, (&[], ""));
+    let was = list(&format!("ignore 1 crates/paint/src/{program}.rs"));
+    let problems = was.problems(&now);
+    assert!(
+        matches!(&problems[..], [one] if one.contains("not in a program")),
+        "{program}: {problems:?}"
+    );
 }

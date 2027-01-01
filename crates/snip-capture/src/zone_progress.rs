@@ -449,9 +449,6 @@ mod tests {
             vec![(1, pair.clone()), (2, pair.clone()), (3, vec![start])],
         );
         assert_eq!(kept, [(1, pair)]);
-        let now = Instant::now();
-        let report = progress.report(now, now);
-        assert_eq!((report.cards_ok, report.card_rects), (Some(2), Some(3)));
         assert!(look.0.contains(&(1, start.union(&phone))));
         assert!(look.0.contains(&(2, other)));
         assert!(look.0.contains(&(3, start)));

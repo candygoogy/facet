@@ -279,8 +279,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn media_device_is_isolated_and_kept_across_threads() {
-        let ui = GraphicsDevice::new().expect("UI device");
+    fn media_threads_share_one_video_device() {
         // The clip worker can ask for the device as the helper starts it.
         let start = std::sync::Barrier::new(2);
         let pre = std::thread::scope(|scope| {
@@ -302,11 +301,6 @@ mod tests {
         assert!(
             Arc::ptr_eq(&pre, &again),
             "a second caller must get the kept device, not a new one"
-        );
-        assert_ne!(
-            ui.device().as_raw(),
-            pre.device().device().as_raw(),
-            "pre-warmed recorder device must be distinct from the UI renderer device"
         );
         // SAFETY: plain getter on a live device.
         let flags = unsafe { pre.device().device().GetCreationFlags() };

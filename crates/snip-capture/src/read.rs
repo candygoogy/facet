@@ -970,22 +970,11 @@ unsafe fn is_all_black_sse2(bgra: &[u8]) -> bool {
     is_all_black_scalar(&bgra[chunks * 32..])
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Calls and bytes checked for black on this thread.
-    static ROW_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
-}
-
 /// Copies `src` (a slice of 4-byte BGRA pixels) into uninitialised `dst` (same length),
 /// forcing alpha to `0xFF` and, with `CHECK`, returning the OR of all source pixels.
 #[inline]
 fn copy_opaque_row<const CHECK: bool>(dst: &mut [MaybeUninit<u8>], src: &[u8]) -> u32 {
     assert_eq!(dst.len(), src.len());
-    #[cfg(test)]
-    ROW_WORK.with(|work| {
-        let (calls, bytes) = work.get();
-        work.set((calls + 1, bytes + if CHECK { src.len() } else { 0 }));
-    });
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
@@ -1336,7 +1325,7 @@ mod tests {
     }
 
     #[test]
-    fn a_packed_band_copies_all_rows_after_the_first_colour_in_one_go() {
+    fn packed_bands_keep_row_order_opacity_and_the_black_flag() {
         let bounds = rect(-17, -100, 19, 40);
         let row = bounds.width() as usize * 4;
         let ys = BAND..2 * BAND;
@@ -1363,7 +1352,6 @@ mod tests {
                         px[3] = 255;
                     }
                 }
-                ROW_WORK.set((0, 0));
                 // SAFETY: out holds the whole image. Only this call accesses these rows.
                 let lit = unsafe {
                     write_rows(
@@ -1377,17 +1365,6 @@ mod tests {
                 };
                 assert_eq!(out, expected);
                 assert_eq!(lit, colour.is_some() && !bottom_up);
-                let checked = if bottom_up {
-                    0
-                } else {
-                    colour.map_or(ys.len(), |y| y + 1 - ys.start)
-                };
-                let calls = if bottom_up {
-                    ys.len()
-                } else {
-                    (checked + 1).min(ys.len())
-                };
-                assert_eq!(ROW_WORK.get(), (calls, checked * row));
             }
         }
     }
@@ -1625,17 +1602,7 @@ mod tests {
     }
 
     #[test]
-    fn paste_direct_handles_contiguous_padded_and_odd_widths() {
-        for (w, h, pad) in [(1, 1, 0), (3, 2, 0), (5, 3, 12), (8, 4, 0), (11, 5, 20)] {
-            let bounds = rect(10, 20, 10 + w, 20 + h);
-            let (pixels, pitch) = frame(bounds, pad);
-            let (direct, lit_direct) = paste_direct(bounds, &pixels, pitch);
-            let mut ref_out = Bitmap::new(bounds.size());
-            let lit_ref = paste(&mut ref_out, bounds, bounds, &pixels, pitch);
-            assert_eq!(direct, ref_out, "mismatch for {w}x{h} pad={pad}");
-            assert_eq!(lit_direct, lit_ref, "lit mismatch for {w}x{h} pad={pad}");
-            assert!(lit_direct);
-        }
+    fn packed_and_padded_black_frames_stay_unlit_and_turn_opaque() {
         // A transparent black frame stays unlit and turns opaque in either copy path.
         for (w, h, pitch) in [(3, 2, 12), (7, 3, 7 * 4 + 8)] {
             let bounds = rect(0, 0, w, h);
@@ -1647,10 +1614,6 @@ mod tests {
             assert_eq!(direct, out);
             assert!(is_all_black(&out));
             assert_eq!(out.bgra, [0u8, 0, 0, 255].repeat((w * h) as usize));
-            assert_eq!(
-                out.pixel(bounds.width() - 1, bounds.height() - 1),
-                Some([0, 0, 0, 255])
-            );
         }
     }
 

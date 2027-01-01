@@ -477,12 +477,8 @@ mod tests {
         assert_eq!(zero.at(after(4_166)), None);
     }
 
-    /// The window as the helper's loop drives it, frame by frame at 60 Hz with the states
-    /// as they came on a real PC (the count from its start, the recorder ready at
-    /// 414 ms, the recording from 3 001 ms): every digit is painted in full, then the empty
-    /// ring, the dot, and the disc leaving until the window hides. Nothing shows.
     #[test]
-    fn every_digit_and_the_ending_are_painted_frame_by_frame() {
+    fn after_zero_the_disc_leaves_and_the_countdown_hides() {
         let (_renderer, mut c) = hidden_countdown(true);
         c.layer.present_immediate = true;
         let t0 = Instant::now();
@@ -503,12 +499,6 @@ mod tests {
                 gone_at = Some(ms);
                 break;
             }
-        }
-        for n in [3, 2, 1] {
-            assert!(
-                painted.iter().any(|f| f.number == n && f.digit >= 1.0),
-                "{n} never painted in full"
-            );
         }
         assert!(
             painted

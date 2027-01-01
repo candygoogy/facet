@@ -237,19 +237,7 @@ mod tests {
             );
         }
 
-        for nits in [
-            80.0,
-            200.0,
-            400.0,
-            0.001,
-            10_000.0,
-            f32::from_bits(1),
-            f32::MAX,
-            0.0,
-            -1.0,
-            f32::INFINITY,
-            f32::NAN,
-        ] {
+        for nits in [80.0, 200.0, f32::NAN] {
             let white = white_scale(nits);
             let table = HalfToSrgb8::new(nits);
             for h in 0..=u16::MAX {

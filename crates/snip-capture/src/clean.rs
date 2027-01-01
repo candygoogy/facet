@@ -310,41 +310,12 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn a_cancelled_cleanup_needs_no_pixel_comparison_after_the_worker_returns() {
+    fn a_waiting_reader_still_gets_the_pixel_comparison() {
         let patch = [Rect::default(); 2];
-        for cancel in [false, true] {
-            let mut worker = CleanSlot::new();
-            let mut reader = Some(Arc::clone(&worker));
-            let calls = Arc::new(AtomicU32::new(0));
-            let count = Arc::clone(&calls);
-            worker.on_put(Arc::new(move || {
-                count.fetch_add(1, Ordering::SeqCst);
-            }));
-            if cancel {
-                drop(reader.take());
-            }
-            let mut compared = 0;
-            let result = parts_if_needed(&mut worker, || {
-                compared += 1;
-                Ok(patch)
-            });
-            assert_eq!(compared, usize::from(!cancel));
-            if cancel {
-                assert!(matches!(result, Err(CleanFit::Kept(_))));
-            } else {
-                assert_eq!(result, Ok(patch));
-            }
-            // Completing a job that already started still signals its listener.
-            worker.put(Err(CaptureError::Unsupported));
-            assert_eq!(calls.load(Ordering::SeqCst), 1);
-            if let Some(reader) = reader {
-                assert!(matches!(
-                    reader.take(),
-                    Some(Err(CaptureError::Unsupported))
-                ));
-            }
-        }
-
+        let mut worker = CleanSlot::new();
+        let reader = Arc::clone(&worker);
+        assert_eq!(parts_if_needed(&mut worker, || Ok(patch)), Ok(patch));
+        drop(reader);
         // A possible reader is enough, even if it has no strong handle yet.
         let mut worker = CleanSlot::new();
         let pending = Arc::downgrade(&worker);

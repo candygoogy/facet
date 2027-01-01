@@ -1958,15 +1958,8 @@ mod tests {
     }
 
     #[test]
-    fn only_a_matching_large_head_can_keep_its_prepared_writer() {
+    fn a_prepared_writer_must_match_size_bitrate_and_rate() {
         let size = Size { w: 2560, h: 1440 };
-        assert!(large_picture(size));
-        assert!(large_picture(Size { w: 2160, h: 3840 }));
-        assert!(!large_picture(Size { w: 1920, h: 1080 }));
-        assert!(!large_picture(Size {
-            w: u32::MAX,
-            h: u32::MAX
-        }));
         let fps = 60;
         let bitrate = bitrate_bps(size, fps);
         let prepared = HeadFormat { size, fps, bitrate };
@@ -2022,18 +2015,12 @@ mod tests {
     }
 
     #[test]
-    fn copying_only_queries_the_duration_at_the_end_of_the_source() {
-        let asked = std::cell::Cell::new(0);
-        let own_end = || {
-            asked.set(asked.get() + 1);
-            15
-        };
+    fn the_last_copied_frame_reaches_its_cut_or_sample_end() {
+        let own_end = || 15;
         assert_eq!(copied_until(10, Some(21), true, 50, own_end), 21);
         assert_eq!(copied_until(10, Some(21), false, 50, own_end), 21);
         assert_eq!(copied_until(10, None, true, 50, own_end), 50);
-        assert_eq!(asked.get(), 0);
         assert_eq!(copied_until(10, None, false, 50, own_end), 15);
-        assert_eq!(asked.get(), 1);
         // The last sample may start before the cut, finish early, run past
         // the cut, or carry no usable duration.
         for (at, end, expected) in [

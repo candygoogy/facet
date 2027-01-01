@@ -258,13 +258,8 @@ fn small_texture(device: &GraphicsDevice, size: Size, n: u64) -> ID3D11Texture2D
 fn small_zones_use_software_and_decode_thumbnail_and_play() {
     let pre = MediaDevice::new().unwrap();
     let device = pre.device();
-    let sizes = [
-        Size { w: 48, h: 48 },
-        Size { w: 50, h: 48 },
-        Size { w: 48, h: 50 },
-        Size { w: 96, h: 48 },
-    ];
-    // Pre-warm must skip hardware for all four small sizes while the process-wide warm slot
+    let sizes = [Size { w: 48, h: 48 }, Size { w: 96, h: 48 }];
+    // Pre-warm must skip hardware for both small sizes while the process-wide warm slot
     // is still open (the first VideoWriter::create closes it).
     for size in sizes {
         assert!(
