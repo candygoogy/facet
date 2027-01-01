@@ -1930,15 +1930,7 @@ fn begin_shell_entrance_rechecks_foreground_ownership_before_releasing_clip() {
     settle_frames(&mut overlay);
 }
 
-#[test]
-fn immediate_cooldown_persists_across_clean_signal_and_blocks_early_move() {
-    let bounds = rect(0, 0, 640, 360);
-    let (mut overlay, layout) = hidden_overlay(bounds, false);
-    overlay.state.borrow_mut().foreground = || GAME;
-    overlay.set_full_screen_game(Some(Some(bounds)));
-    show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
-    settle_frames(&mut overlay);
-
+fn start_cooldown_drag(overlay: &Overlay) -> windows::Win32::Foundation::HANDLE {
     let waitable = overlay.state.borrow().windows[0]
         .pacer()
         .frame_waitable()
@@ -1952,7 +1944,7 @@ fn immediate_cooldown_persists_across_clean_signal_and_blocks_early_move() {
         state.windows[0].signal_taken = false;
         state.windows[0].latch = None;
         // Start a selection drag.
-        state.latch.timer = LatchTimer::new();
+        state.latch = LatchTimer::new();
         state.on_down(Point { x: 100, y: 100 });
         // Clear any cooldown armed if `settle_frames` took > 625 ms under parallel test load,
         // and backdate last present well past 1.25 * 500 ms = 625 ms so Move 1 takes Present(0).
@@ -1960,6 +1952,19 @@ fn immediate_cooldown_persists_across_clean_signal_and_blocks_early_move() {
         state.windows[0].latch = None;
         state.windows[0].presented_at = Some(Instant::now() - Duration::from_millis(800));
     }
+    waitable
+}
+
+#[test]
+fn immediate_cooldown_persists_across_clean_signal_and_blocks_early_move() {
+    let bounds = rect(0, 0, 640, 360);
+    let (mut overlay, layout) = hidden_overlay(bounds, false);
+    overlay.state.borrow_mut().foreground = || GAME;
+    overlay.set_full_screen_game(Some(Some(bounds)));
+    show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
+    settle_frames(&mut overlay);
+
+    let waitable = start_cooldown_drag(&overlay);
 
     let imm_before = overlay.state.borrow().windows[0]
         .marks
@@ -2002,7 +2007,7 @@ fn immediate_cooldown_persists_across_clean_signal_and_blocks_early_move() {
             state.windows[0].latch.is_none(),
             "clean window must not arm a latch timer when there is no pending work"
         );
-        if let Some(timer) = &state.latch.timer {
+        if let Some(timer) = &state.latch {
             assert!(
                 timer.armed().is_none(),
                 "latch timer handle must stay disarmed when the window is clean"
@@ -2037,7 +2042,7 @@ fn immediate_cooldown_persists_across_clean_signal_and_blocks_early_move() {
             w.latch.is_some(),
             "cooldown latch timer must be armed once pending work arrives"
         );
-        if let Some(timer) = &state.latch.timer {
+        if let Some(timer) = &state.latch {
             assert!(
                 timer.armed().is_some(),
                 "latch timer handle must be armed once pending work is held on cooldown"
@@ -2072,7 +2077,6 @@ fn immediate_cooldown_persists_across_clean_signal_and_blocks_early_move() {
         .state
         .borrow()
         .latch
-        .timer
         .as_ref()
         .map(LatchTimer::handle);
     overlay.state.borrow_mut().on_frame(timer_handle);
@@ -3020,22 +3024,7 @@ fn cooldown_timer_stays_in_frame_waits_and_paints_after_release_into_quick_marku
     show_grey_rectangle(&mut overlay, &layout, true, Activation::Unfocused);
     settle_frames(&mut overlay);
 
-    let waitable = overlay.state.borrow().windows[0]
-        .pacer()
-        .frame_waitable()
-        .expect("paced overlay marks target has waitable handle");
-    let freq = crate::vblank_guard::qpc_freq();
-    {
-        let mut state = overlay.state.borrow_mut();
-        state.windows[0].vblank.set_rate(Some(2.0), freq);
-        state.windows[0].signal_taken = false;
-        state.windows[0].latch = None;
-        state.latch.timer = LatchTimer::new();
-        state.on_down(Point { x: 100, y: 100 });
-        state.windows[0].immediate_cooldown_until = None;
-        state.windows[0].latch = None;
-        state.windows[0].presented_at = Some(Instant::now() - Duration::from_millis(800));
-    }
+    let waitable = start_cooldown_drag(&overlay);
 
     // Move 1 -> Present(0), clean signal, Move 2 inside cooldown -> stale + Cooldown latch.
     overlay
@@ -3065,14 +3054,7 @@ fn cooldown_timer_stays_in_frame_waits_and_paints_after_release_into_quick_marku
             "cooldown latch stays armed after release"
         );
     }
-    let timer_handle = overlay
-        .state
-        .borrow()
-        .latch
-        .timer
-        .as_ref()
-        .unwrap()
-        .handle();
+    let timer_handle = overlay.state.borrow().latch.as_ref().unwrap().handle();
     let waits = overlay
         .frame_waits()
         .expect("overlay must request frame waits while cooldown-held frame is stale");

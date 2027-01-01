@@ -27,19 +27,17 @@
 
 use std::borrow::Cow;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use crate::overlay_window::centre_of_rect as centre;
 use snip_geometry::{Point, Rect, WindowInfo};
 use snip_render::{Bar, Control, ControlId, ControlState, access_keys};
 use tracing::debug;
-use windows::Win32::Foundation::{
-    E_FAIL, E_OUTOFMEMORY, HWND, LPARAM, LRESULT, VARIANT_FALSE, VARIANT_TRUE, WPARAM,
-};
+use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement};
-use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_I4};
+use windows::Win32::System::Variant::{VARIANT, VT_I4};
 use windows::Win32::UI::Accessibility::{
     ExpandCollapseState, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
     IExpandCollapseProvider, IExpandCollapseProvider_Impl, IInvokeProvider, IInvokeProvider_Impl,
@@ -204,13 +202,6 @@ pub(crate) struct Tree {
     /// Keyboard focus inside the toolbar flyout, announced while its owner keeps focus.
     flyout_item: Option<Cow<'static, str>>,
     editor_window: bool,
-}
-
-fn centre(r: Rect) -> Point {
-    Point {
-        x: r.left + (r.right - r.left) / 2,
-        y: r.top + (r.bottom - r.top) / 2,
-    }
 }
 
 impl Tree {
@@ -475,16 +466,16 @@ fn element(c: &Control, group: Group, parent: usize, video: bool, bar: &Bar) -> 
     }
 }
 
-fn bar_element(key: Key, name: &'static str, rect: Rect) -> Element {
+fn root_element(key: Key, name: Cow<'static, str>, role: Role, rect: Rect) -> Element {
     Element {
         key,
         uid: key.uid(),
         parent: None,
-        name: Cow::Borrowed(name),
+        name,
         help: None,
         accelerator: None,
         access_key: None,
-        role: Role::ToolBar,
+        role,
         checked: None,
         expanded: None,
         enabled: true,
@@ -496,7 +487,12 @@ fn bar_element(key: Key, name: &'static str, rect: Rect) -> Element {
 /// a new tool bar element named `name`.
 fn push_bar(out: &mut Vec<Element>, bar: &Bar, group: Group, name: &'static str, video: bool) {
     let parent = out.len();
-    out.push(bar_element(Key::Bar(group), name, bar.rect));
+    out.push(root_element(
+        Key::Bar(group),
+        Cow::Borrowed(name),
+        Role::ToolBar,
+        bar.rect,
+    ));
     for c in bar
         .controls
         .iter()
@@ -534,22 +530,13 @@ pub(crate) fn tree(inputs: &Inputs<'_>) -> Tree {
         push_bar(&mut elements, toolbar, Group::Toolbar, name, inputs.video);
     }
     if let Some(w) = inputs.window {
-        let key = Key::Window(w.id);
-        elements.push(Element {
-            key,
-            uid: key.uid(),
-            parent: None,
-            // `WindowPlaceHolderAutomationName`.
-            name: Cow::Owned(format!("{} button", snip_capture::title_of(w))),
-            help: None,
-            accelerator: None,
-            access_key: None,
-            role: Role::Placeholder,
-            checked: None,
-            expanded: None,
-            enabled: true,
-            rect: w.bounds,
-        });
+        // `WindowPlaceHolderAutomationName`.
+        elements.push(root_element(
+            Key::Window(w.id),
+            Cow::Owned(format!("{} button", snip_capture::title_of(w))),
+            Role::Placeholder,
+            w.bounds,
+        ));
     }
     let tree = Tree {
         elements,
@@ -716,41 +703,6 @@ fn none<T>() -> windows::core::Result<T> {
     Err(Error::empty())
 }
 
-fn variant_i4(v: i32) -> VARIANT {
-    let mut var = VARIANT::default();
-    // SAFETY: writing the tag and the matching field of a zeroed VARIANT.
-    unsafe {
-        let inner = &mut *var.Anonymous.Anonymous;
-        inner.vt = VT_I4;
-        inner.Anonymous.lVal = v;
-    }
-    var
-}
-
-fn variant_bool(v: bool) -> VARIANT {
-    let mut var = VARIANT::default();
-    // SAFETY: as in `variant_i4`.
-    unsafe {
-        let inner = &mut *var.Anonymous.Anonymous;
-        inner.vt = VT_BOOL;
-        inner.Anonymous.boolVal = if v { VARIANT_TRUE } else { VARIANT_FALSE };
-    }
-    var
-}
-
-/// A VARIANT holding a new BSTR, which the caller (UI Automation) frees.
-fn variant_str(s: &str) -> VARIANT {
-    let mut var = VARIANT::default();
-    // SAFETY: as in `variant_i4`; the BSTR's ownership goes with the VARIANT (VARIANT has no
-    // Drop here: the COM caller clears it).
-    unsafe {
-        let inner = &mut *var.Anonymous.Anonymous;
-        inner.vt = VT_BSTR;
-        inner.Anonymous.bstrVal = ManuallyDrop::new(BSTR::from(s));
-    }
-    var
-}
-
 fn post(hwnd: isize, action: usize, uid: i32) -> windows::core::Result<()> {
     // SAFETY: plain values; posting to a window that is gone fails harmlessly.
     unsafe {
@@ -851,9 +803,9 @@ impl IRawElementProviderSimple_Impl for Root_Impl {
 
     fn GetPropertyValue(&self, property: UIA_PROPERTY_ID) -> windows::core::Result<VARIANT> {
         Ok(match property {
-            UIA_ControlTypePropertyId => variant_i4(UIA_WindowControlTypeId.0),
+            UIA_ControlTypePropertyId => VARIANT::from(UIA_WindowControlTypeId.0),
             UIA_HelpTextPropertyId if !lock(&self.shared)?.tree.editor_window => {
-                variant_str(SELECTION_PANE_HELP)
+                VARIANT::from(SELECTION_PANE_HELP)
             }
             // The rest (its name, the window's title) from the window.
             _ => VARIANT::default(),
@@ -1034,23 +986,23 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
         self.with(|m, i| {
             let e = &m.tree.elements[i];
             match property {
-                UIA_ControlTypePropertyId => variant_i4(e.role.control_type().0),
-                UIA_NamePropertyId => variant_str(&e.name),
-                UIA_HelpTextPropertyId => e.help.map(variant_str).unwrap_or_default(),
+                UIA_ControlTypePropertyId => VARIANT::from(e.role.control_type().0),
+                UIA_NamePropertyId => VARIANT::from(e.name.as_ref()),
+                UIA_HelpTextPropertyId => e.help.map(VARIANT::from).unwrap_or_default(),
                 UIA_AcceleratorKeyPropertyId => e
                     .accelerator
                     .as_deref()
-                    .map(variant_str)
+                    .map(VARIANT::from)
                     .unwrap_or_default(),
                 UIA_AccessKeyPropertyId => e
                     .access_key_text()
                     .as_deref()
-                    .map(variant_str)
+                    .map(VARIANT::from)
                     .unwrap_or_default(),
-                UIA_AutomationIdPropertyId => variant_str(&automation_id(e.key)),
-                UIA_IsEnabledPropertyId => variant_bool(e.enabled),
-                UIA_IsKeyboardFocusablePropertyId => variant_bool(e.role.focusable() && e.enabled),
-                UIA_HasKeyboardFocusPropertyId => variant_bool(m.tree.focus == Some(i)),
+                UIA_AutomationIdPropertyId => VARIANT::from(automation_id(e.key).as_str()),
+                UIA_IsEnabledPropertyId => VARIANT::from(e.enabled),
+                UIA_IsKeyboardFocusablePropertyId => VARIANT::from(e.role.focusable() && e.enabled),
+                UIA_HasKeyboardFocusPropertyId => VARIANT::from(m.tree.focus == Some(i)),
                 _ => VARIANT::default(),
             }
         })
@@ -1482,7 +1434,12 @@ impl Uia {
         for c in changed {
             let simple: IRawElementProviderSimple = node(&self.shared, c.window, c.uid).into();
             // ToggleState and ExpandCollapseState: On and Expanded are 1, Off and Collapsed 0.
-            raise_property(&simple, c.property, variant_i4(c.before), variant_i4(c.now));
+            raise_property(
+                &simple,
+                c.property,
+                VARIANT::from(c.before),
+                VARIANT::from(c.now),
+            );
         }
         let focus_key = focus.map(|(k, _, _)| k);
         if in_flyout {

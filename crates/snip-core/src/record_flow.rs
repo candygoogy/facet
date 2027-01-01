@@ -975,9 +975,7 @@ impl Recorder {
             RecState::Idle => {
                 // The helper's start-up report, before the job reached it.
                 if self.phase != Phase::Starting {
-                    self.phase = Phase::Idle;
-                    self.quiet_game = false;
-                    self.copy_saved = false;
+                    self.return_to_idle();
                 }
             }
             RecState::Countdown { .. } | RecState::Finishing => self.phase = Phase::Live(state),
@@ -1071,9 +1069,8 @@ impl Recorder {
             RecState::TooShort => {
                 info!("record: too short to keep");
                 self.give_back_name();
-                let quiet_game = std::mem::take(&mut self.quiet_game);
-                self.copy_saved = false;
-                self.phase = Phase::Idle;
+                let quiet_game = self.quiet_game;
+                self.return_to_idle();
                 shown.push(Ending::Toast {
                     problem: false,
                     text: TOO_SHORT,
@@ -1083,16 +1080,12 @@ impl Recorder {
             RecState::Discarded => {
                 info!("record: discarded");
                 self.give_back_name();
-                self.phase = Phase::Idle;
-                self.quiet_game = false;
-                self.copy_saved = false;
+                self.return_to_idle();
             }
             RecState::Failed { reason } => {
                 warn!(?reason, "record: no clip came out");
                 self.give_back_name();
-                self.phase = Phase::Idle;
-                self.quiet_game = false;
-                self.copy_saved = false;
+                self.return_to_idle();
                 shown.push(Ending::Message {
                     title: failed_title(reason),
                     line: failed_line(reason, self.copying),
@@ -1136,13 +1129,7 @@ impl Recorder {
         self.settle_note();
         if code == DLL_NOT_FOUND_EXIT && self.phase == Phase::Starting {
             error!("record: facet-video.exe cannot start: a DLL it needs is missing");
-            self.phase = Phase::Idle;
-            self.quiet_game = false;
-            self.copy_saved = false;
-            return vec![Ending::Message {
-                title: NO_MEDIA_TITLE,
-                line: NO_MEDIA,
-            }];
+            return self.idle_with_message(NO_MEDIA_TITLE, NO_MEDIA);
         }
         error!(
             code = format_args!("{code:#010x}"),
@@ -1157,11 +1144,19 @@ impl Recorder {
         self.end_with_message(STOPPED_TITLE, FAILED)
     }
 
-    fn end_with_message(&mut self, title: &'static str, line: &'static str) -> Vec<Ending> {
-        self.give_back_name();
+    fn return_to_idle(&mut self) {
         self.phase = Phase::Idle;
         self.quiet_game = false;
         self.copy_saved = false;
+    }
+
+    fn end_with_message(&mut self, title: &'static str, line: &'static str) -> Vec<Ending> {
+        self.give_back_name();
+        self.idle_with_message(title, line)
+    }
+
+    fn idle_with_message(&mut self, title: &'static str, line: &'static str) -> Vec<Ending> {
+        self.return_to_idle();
         // No clip is known: nothing claims the progress was kept.
         vec![Ending::Message { title, line }]
     }
@@ -1360,10 +1355,8 @@ impl Recorder {
             Err(_) => warn!("record: the helper took too long to finish as Core ends"),
         }
         self.give_back_name();
-        self.phase = Phase::Idle;
+        self.return_to_idle();
         (self.asked, self.unsure) = (false, false);
-        self.quiet_game = false;
-        self.copy_saved = false;
     }
 }
 

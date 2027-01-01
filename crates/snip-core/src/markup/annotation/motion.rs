@@ -74,7 +74,7 @@ impl Markup {
         }
         f.opacity = f.at(now);
         let moving = f.opacity != f.to;
-        let area = crate::markup::outer(f.shape.edit_bounds(), 2.);
+        let area = f.shape.edit_bounds().grow(2.).whole_pixels();
         if !visible && !moving {
             self.caption_fade = None;
         }

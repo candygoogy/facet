@@ -15,7 +15,7 @@
 //! the larger step), except Alt+Down, which stays the mode drop-down's.
 
 use snip_geometry::{Outcome, Region, SelKey};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_LEFT, VK_RIGHT, VK_UP};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_DOWN;
 
 use super::loupe::KeyCorner;
 use super::{Mods, State};
@@ -26,6 +26,16 @@ use crate::editor::{ArrowMods, shape_key};
 const STEP: i32 = 1;
 /// Ctrl+arrow's.
 const CTRL_STEP: i32 = 10;
+
+impl super::Session {
+    fn arrows_free(&self) -> bool {
+        self.press.is_none()
+            && self.focus.is_none()
+            && !self.bar.menu_open()
+            && self.markup.flyout.is_none()
+            && !self.is_picker()
+    }
+}
 
 impl State {
     /// An arrow with Quick markup on and a shape selected (no button held, no bar's button
@@ -38,11 +48,7 @@ impl State {
         };
         if s.is_recording()
             || !s.keeps_selection()
-            || s.press.is_some()
-            || s.focus.is_some()
-            || s.is_picker()
-            || s.bar.menu_open()
-            || s.markup.flyout.is_some()
+            || !s.arrows_free()
             || s.markup.tools.selected().is_none()
         {
             return false;
@@ -82,26 +88,16 @@ impl State {
     /// keyboard selection's, or a standing one with no button held; no bar's button
     /// focused, no menu or flyout open.
     pub(super) fn keyboard_selection_has_arrows(&self) -> bool {
-        self.session.as_ref().is_some_and(|s| {
-            s.selection.arrow_rect().is_some()
-                && s.press.is_none()
-                && s.focus.is_none()
-                && !s.bar.menu_open()
-                && s.markup.flyout.is_none()
-                && !s.is_picker()
-        })
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.selection.arrow_rect().is_some() && s.arrows_free())
     }
 
     /// Whether a freeform shape stands selected with no button held, no bar's button
     /// focused and no menu, flyout or picker open: the arrows then do nothing.
     pub(super) fn freeform_stands(&self) -> bool {
         self.session.as_ref().is_some_and(|s| {
-            matches!(s.selection.region(), Some(Region::Path(_)))
-                && s.press.is_none()
-                && s.focus.is_none()
-                && !s.bar.menu_open()
-                && s.markup.flyout.is_none()
-                && !s.is_picker()
+            matches!(s.selection.region(), Some(Region::Path(_))) && s.arrows_free()
         })
     }
 
@@ -110,12 +106,8 @@ impl State {
     /// is an arrow.
     pub(super) fn keyboard_selection_arrow(&mut self, vk: u16, ctrl: bool, shift: bool) -> bool {
         let step = if ctrl { CTRL_STEP } else { STEP };
-        let (dx, dy) = match vk {
-            v if v == VK_LEFT.0 => (-step, 0),
-            v if v == VK_RIGHT.0 => (step, 0),
-            v if v == VK_UP.0 => (0, -step),
-            v if v == VK_DOWN.0 => (0, step),
-            _ => return false,
+        let Some((dx, dy)) = crate::win_input::arrow_step(vk, step) else {
+            return false;
         };
         let Some(s) = &mut self.session else {
             return false;

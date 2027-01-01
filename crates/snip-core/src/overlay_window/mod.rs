@@ -43,8 +43,8 @@ use windows::Win32::System::SystemServices::MK_CONTROL;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, ReleaseCapture, SetCapture, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LCONTROL,
-    VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU,
-    VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GWLP_USERDATA,
@@ -78,7 +78,7 @@ use crate::text_actions::{TextActions, TextSink, TextState, remove_all_redaction
 use crate::tool_memory::ToolMemory;
 use crate::vblank_guard::{self, VblankClock};
 use crate::win_input::{
-    CopyText, MK_LBUTTON, PendingText, client_point, copy_text_then, ctrl_held, key_down,
+    CopyText, MK_LBUTTON, PendingText, client_point, copy_text_then, ctrl_held, is_arrow, key_down,
     open_address_now,
 };
 
@@ -127,6 +127,7 @@ use logging::log_drag;
 use misclick::{
     bar_away, has_work, holds_back, locks_move, over_capture_bar, press_starts_selection,
 };
+pub(crate) use scan::centre_of_rect;
 use scan::{chip_at, chip_look, shown_chips};
 
 use extractor::Extraction;
@@ -568,13 +569,11 @@ mod fg_tokens {
                 Some((checked_fg, true)) => {
                     if checked_fg == 0 || self.is_app_hwnd(checked_fg) {
                         (0, false, true, None, None)
-                    } else if matches!(
-                        self.bound_check_with(checked_fg, previous_foreground),
-                        BoundForeground::Foreign(_)
-                    ) {
-                        cancelled_foreign = true;
-                        (checked_fg, true, false, full_screen_game, full_screen_app)
                     } else {
+                        cancelled_foreign = matches!(
+                            self.bound_check_with(checked_fg, previous_foreground),
+                            BoundForeground::Foreign(_)
+                        );
                         (checked_fg, true, false, full_screen_game, full_screen_app)
                     }
                 }
@@ -1017,6 +1016,71 @@ const WHEEL_FEED: snip_win::WheelMessages = snip_win::WheelMessages {
     vertical: WM_OVERLAY_WHEEL,
     horizontal: WM_OVERLAY_HWHEEL,
 };
+fn post_overlay(hwnd: isize, msg: u32, param: usize) -> bool {
+    // SAFETY: posting to a window of this process is allowed from any thread; to
+    // a window destroyed since, the call fails harmlessly.
+    unsafe {
+        PostMessageW(
+            Some(HWND(hwnd as *mut core::ffi::c_void)),
+            msg,
+            WPARAM(param),
+            LPARAM(0),
+        )
+        .is_ok()
+    }
+}
+
+fn settled_view<'a>(s: &'a Session, monitor: Rect, backdrop: &'a Backdrop) -> OverlayView<'a> {
+    static SETTLED: Motion = Motion::SETTLED;
+    OverlayView {
+        selection: &s.selection,
+        bar: &s.bar,
+        strip: None,
+        focus: None,
+        monitor,
+        dim: dim_for_theme(s.dark),
+        size_label: None,
+        dark: s.dark,
+        accent: s.accent,
+        motion: &SETTLED,
+        backdrop,
+        transparency: s.transparency,
+        exiting: false,
+        markup: MarkupView::default(),
+    }
+}
+
+fn prepare_on(
+    s: &Session,
+    windows: &mut [Window],
+    area: Rect,
+    strip: Option<&Bar>,
+    markup: MarkupView<'_>,
+    panel: &str,
+    paint: impl Fn(&mut snip_render::Painter<'_>, &Image, &OverlayView<'_>),
+) {
+    for w in windows {
+        let origin = w.monitor.bounds;
+        if origin.intersect(&area).is_none() {
+            continue;
+        }
+        let Some(image) = &w.image else { continue };
+        let view = OverlayView {
+            strip,
+            markup,
+            ..settled_view(s, origin, &w.backdrop)
+        };
+        let prepared = w.marks.target.begin().and_then(|mut p| {
+            p.translate(-origin.left as f32, -origin.top as f32, |p| {
+                paint(p, image, &view)
+            });
+            p.finish()
+        });
+        if let Err(e) = prepared {
+            warn!("overlay: cannot prepare the {panel}: {e}");
+        }
+    }
+}
 
 /// Looks for another program's notification banner and, when one shows, starts the
 /// banner-click hook for the overlay's window `hwnd`, which goes to the overlay through `tx`
@@ -1044,16 +1108,7 @@ fn arm_banner_click(hwnd: isize, tx: &mpsc::Sender<snip_win::BannerClick>) {
     match snip_win::BannerClick::install(&banner, hwnd, BANNER_FEED) {
         Ok(click) => {
             if tx.send(click).is_ok() {
-                // SAFETY: posting to a window of this process is allowed from any thread; to
-                // a window destroyed since, the call fails harmlessly.
-                let _ = unsafe {
-                    PostMessageW(
-                        Some(HWND(hwnd as *mut core::ffi::c_void)),
-                        WM_OVERLAY_BANNER,
-                        WPARAM(0),
-                        LPARAM(0),
-                    )
-                };
+                post_overlay(hwnd, WM_OVERLAY_BANNER, 0);
             }
         }
         Err(e) => warn!("overlay: the notification banner keeps its clicks: {e}"),
@@ -1092,16 +1147,7 @@ fn hidden_scan_worker() -> Option<&'static mpsc::Sender<HiddenScanJob>> {
                         );
                         // A closed overlay dropped the receiver: nothing to tell.
                         if tx.send(found).is_ok() {
-                            // SAFETY: posting to a window of this process is allowed from any
-                            // thread; to a window destroyed since, the call fails harmlessly.
-                            let _ = unsafe {
-                                PostMessageW(
-                                    Some(HWND(job.hwnd as *mut core::ffi::c_void)),
-                                    WM_OVERLAY_HIDDEN,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                )
-                            };
+                            post_overlay(job.hwnd, WM_OVERLAY_HIDDEN, 0);
                         }
                     }
                 });
@@ -1305,20 +1351,6 @@ struct Latch {
 /// in ~0.30 ms (7x headroom), so waking 2.0 ms before the compositor's next refresh cuts fast
 /// window-sweep response latency by ~1.5-2.0 ms without risking missed refreshes.
 const HOVER_LATCH_MARGIN: Duration = Duration::from_millis(2);
-
-/// Late latching of active Window-mode hover springs ([`HOVER_LATCH_MARGIN`]): its
-/// high-resolution waitable timer.
-struct LateLatch {
-    timer: Option<LatchTimer>,
-}
-
-impl LateLatch {
-    fn new() -> LateLatch {
-        LateLatch {
-            timer: LatchTimer::new(),
-        }
-    }
-}
 
 impl Window {
     /// The target whose frame signal paces this window: the marks layer, which every
@@ -2951,7 +2983,7 @@ struct State {
     /// ([`Overlay::take_retired`]).
     retire_noted: bool,
     /// Late latching of hover springs.
-    latch: LateLatch,
+    latch: Option<LatchTimer>,
     /// The lens's moments ([`State::lens_due`]: its dwells, Ctrl's hold, the zones' light
     /// under a settled pointer) as a high resolution timer the loop waits on beside the
     /// messages, so each comes on time and not up to a system tick (~15.6 ms) late as a
@@ -3179,7 +3211,7 @@ fn failed(context: &'static str) -> WinError {
     WinError::new(context, E_INVALIDARG.0)
 }
 
-fn win(context: &'static str) -> impl FnOnce(windows::core::Error) -> WinError {
+pub(crate) fn win(context: &'static str) -> impl Fn(windows::core::Error) -> WinError {
     move |e| WinError::new(context, e.code().0)
 }
 
@@ -3310,7 +3342,7 @@ impl Overlay {
             capture_excluded: false,
             show_chrome: snip_win::demo_show_chrome(),
             retire_noted: false,
-            latch: LateLatch::new(),
+            latch: LatchTimer::new(),
             lens_clock: LatchTimer::new(),
             move_at: None,
             move_warped: false,
@@ -4372,7 +4404,7 @@ impl Overlay {
             }
         }
         if latched
-            && let Some(timer) = &state.latch.timer
+            && let Some(timer) = &state.latch
             && !waits.contains(&timer.handle())
         {
             waits.push(timer.handle());
@@ -4600,22 +4632,17 @@ fn release_cursor_clip() {
 /// Sets `WS_EX_NOACTIVATE` and `WS_EX_TRANSPARENT` on `hwnd` in a single `GWL_EXSTYLE`
 /// round-trip, skipping `SetWindowLongPtrW` entirely when the bits already match.
 pub(super) fn set_ex_style(hwnd: HWND, no_activate: bool, click_through: bool) {
+    let na = WS_EX_NOACTIVATE.0 as isize;
+    let ct = WS_EX_TRANSPARENT.0 as isize;
+    let bits = (if no_activate { na } else { 0 }) | (if click_through { ct } else { 0 });
+    update_ex_style(hwnd, na | ct, bits);
+}
+
+fn update_ex_style(hwnd: HWND, mask: isize, bits: isize) {
     // SAFETY: our own window, on its thread; plain values.
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let na = WS_EX_NOACTIVATE.0 as isize;
-        let ct = WS_EX_TRANSPARENT.0 as isize;
-        let mut wanted = style;
-        if no_activate {
-            wanted |= na;
-        } else {
-            wanted &= !na;
-        }
-        if click_through {
-            wanted |= ct;
-        } else {
-            wanted &= !ct;
-        }
+        let wanted = (style & !mask) | bits;
         if wanted != style {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted);
         }
@@ -4625,13 +4652,24 @@ pub(super) fn set_ex_style(hwnd: HWND, no_activate: bool, click_through: bool) {
 /// Gives `hwnd` the `WS_EX_NOACTIVATE` style, or takes it away: a window with it is not
 /// activated by a click (with `WM_MOUSEACTIVATE` answered `MA_NOACTIVATE`).
 pub(super) fn set_no_activate(hwnd: HWND, on: bool) {
-    // SAFETY: our own window, on its thread; plain values.
-    unsafe {
-        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let flag = WS_EX_NOACTIVATE.0 as isize;
-        let wanted = if on { style | flag } else { style & !flag };
-        if wanted != style {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted);
+    let flag = WS_EX_NOACTIVATE.0 as isize;
+    update_ex_style(hwnd, flag, if on { flag } else { 0 });
+}
+
+impl State {
+    fn set_windows_no_activate(&self, on: bool) {
+        if !self.test_mode {
+            for w in &self.windows {
+                set_no_activate(w.hwnd, on);
+            }
+        }
+    }
+
+    fn foreign_loss(&mut self) {
+        if self.session.is_some() {
+            self.cancel_foreign_loss();
+        } else {
+            self.revoke_all_restore();
         }
     }
 }
@@ -4674,7 +4712,7 @@ fn window_shown(hwnd: HWND) -> bool {
     unsafe { IsWindowVisible(hwnd) }.as_bool()
 }
 
-fn region_bounds(region: &Region) -> Rect {
+pub(crate) fn region_bounds(region: &Region) -> Rect {
     match region {
         Region::Rect(r) => *r,
         Region::Path(path) => path.bounds(),
@@ -5934,16 +5972,7 @@ impl State {
         if let Some(first) = self.windows.first() {
             let hwnd = first.hwnd.0 as isize;
             frozen.notify_clean(move || {
-                // SAFETY: posting to a window of this process is allowed from any thread;
-                // to a window destroyed since, the call fails harmlessly.
-                let _ = unsafe {
-                    PostMessageW(
-                        Some(HWND(hwnd as *mut core::ffi::c_void)),
-                        WM_OVERLAY_CLEAN,
-                        WPARAM(0),
-                        LPARAM(0),
-                    )
-                };
+                post_overlay(hwnd, WM_OVERLAY_CLEAN, 0);
             });
         }
     }
@@ -6120,41 +6149,18 @@ impl State {
         let Some(f) = s.markup.flyout.as_ref() else {
             return;
         };
-        for w in &mut self.windows {
-            if w.monitor.bounds.intersect(&f.rect).is_none() {
-                continue;
-            }
-            let Some(image) = &w.image else { continue };
-            let view = OverlayView {
-                selection: &s.selection,
-                bar: &s.bar,
-                strip: None,
-                focus: None,
-                monitor: w.monitor.bounds,
-                dim: dim_for_theme(s.dark),
-                size_label: None,
-                dark: s.dark,
-                accent: s.accent,
-                motion: &Motion::SETTLED,
-                backdrop: &w.backdrop,
-                transparency: s.transparency,
-                exiting: false,
-                markup: MarkupView {
-                    flyout: Some(f),
-                    ..MarkupView::default()
-                },
-            };
-            let origin = w.monitor.bounds;
-            let prepared = w.marks.target.begin().and_then(|mut p| {
-                p.translate(-origin.left as f32, -origin.top as f32, |p| {
-                    prepare_flyout(p, image, &view);
-                });
-                p.finish()
-            });
-            if let Err(e) = prepared {
-                warn!("overlay: cannot prepare the flyout: {e}");
-            }
-        }
+        prepare_on(
+            s,
+            &mut self.windows,
+            f.rect,
+            None,
+            MarkupView {
+                flyout: Some(f),
+                ..MarkupView::default()
+            },
+            "flyout",
+            prepare_flyout,
+        );
     }
 
     /// Makes ahead, on the bar's monitor, what the menu's and the toolbar's first frames
@@ -6188,30 +6194,12 @@ impl State {
             return Ok(());
         };
         let picker_by_key = s.picker_by_key();
-        let view = OverlayView {
-            selection: &s.selection,
-            bar: &s.bar,
-            strip: None,
-            focus: None,
-            monitor: w.monitor.bounds,
-            dim: if picker_by_key {
-                0.0
-            } else {
-                dim_for_theme(s.dark)
-            },
-            size_label: None,
-            dark: s.dark,
-            accent: s.accent,
-            motion: &Motion::SETTLED,
-            backdrop: &w.backdrop,
-            transparency: s.transparency,
-            exiting: false,
-            // The extractor's: its "no text" card's panel is made too.
-            markup: MarkupView {
-                extractor: s.is_extractor().then(snip_render::ExtractorView::default),
-                ..MarkupView::default()
-            },
-        };
+        let mut view = settled_view(s, w.monitor.bounds, &w.backdrop);
+        if picker_by_key {
+            view.dim = 0.0;
+        }
+        // The extractor's: its "no text" card's panel is made too.
+        view.markup.extractor = s.is_extractor().then(snip_render::ExtractorView::default);
         let record = s
             .mode
             .record_action(self.video_available, s.selection.mode());
@@ -6695,10 +6683,8 @@ impl State {
             }
             self.pending_game_pointer = None;
             self.cancel_foreground_helper(true);
-            if p.purpose == ForegroundPurpose::Promote && !self.test_mode {
-                for w in &self.windows {
-                    set_no_activate(w.hwnd, true);
-                }
+            if p.purpose == ForegroundPurpose::Promote {
+                self.set_windows_no_activate(true);
             }
             info!(
                 purpose = ?p.purpose,
@@ -6972,11 +6958,7 @@ impl State {
                 session_id = sid,
                 "overlay: cancelled game foreground worker exceeded grace period; closing with no result"
             );
-            if self.session.is_some() {
-                self.cancel_foreign_loss();
-            } else {
-                self.revoke_all_restore();
-            }
+            self.foreign_loss();
             return WorkerSlotsStatus::Cancelled;
         }
         if has_pending_game || any_cancelled_unready {
@@ -7021,11 +7003,7 @@ impl State {
                     .unwrap_or(false)
         });
         if pending_foreign {
-            if self.session.is_some() {
-                self.cancel_foreign_loss();
-            } else {
-                self.revoke_all_restore();
-            }
+            self.foreign_loss();
             return true;
         }
         let current_sid = self.current_session_id;
@@ -7037,11 +7015,7 @@ impl State {
                     .unwrap_or(false)
         });
         if cancelled_foreign {
-            if self.session.is_some() {
-                self.cancel_foreign_loss();
-            } else {
-                self.revoke_all_restore();
-            }
+            self.foreign_loss();
             return true;
         }
         if let Some((saw_foreign, restored)) = self.exit_restore_pending.as_ref().and_then(|r| {
@@ -7126,10 +7100,8 @@ impl State {
             .is_some_and(|p| p.purpose == ForegroundPurpose::Promote);
         self.cancel_foreground_helper(true);
         self.revoke_all_restore();
-        if was_promoting && !self.test_mode {
-            for w in &self.windows {
-                set_no_activate(w.hwnd, true);
-            }
+        if was_promoting {
+            self.set_windows_no_activate(true);
         }
         self.cancel(CloseReason::ForegroundChanged);
     }
@@ -7429,11 +7401,7 @@ impl State {
         // Release any active slow-pointer ClipCursor before switching raw input away from
         // foreground-only mode.
         self.suspend_slow();
-        if !self.test_mode {
-            for w in &self.windows {
-                set_no_activate(w.hwnd, true);
-            }
-        }
+        self.set_windows_no_activate(true);
         if let Some(s) = self.session.as_mut() {
             s.had_focus = false;
             if s.cursor_trap.is_none() {
@@ -7774,11 +7742,7 @@ impl State {
         if let Some(reply) = reply
             && self.reply_has_foreign(cancelled.shown_over, cancelled.over_game, &reply.observed)
         {
-            if self.session.is_some() {
-                self.cancel_foreign_loss();
-            } else {
-                self.revoke_all_restore();
-            }
+            self.foreign_loss();
             return;
         }
         // Skip repair whenever a newer take wants our HWND or ownership has already been
@@ -7796,11 +7760,7 @@ impl State {
         match self.bound_check_with(cancelled.shown_over, current) {
             BoundForeground::Facet { overlay: true, .. } => {}
             BoundForeground::Foreign(_) => {
-                if self.session.is_some() {
-                    self.cancel_foreign_loss();
-                } else {
-                    self.revoke_all_restore();
-                }
+                self.foreign_loss();
                 return;
             }
             _ => {
@@ -7964,10 +7924,8 @@ impl State {
             && self.reply_has_foreign(p.shown_over, true, &reply.observed)
         {
             self.pending_game_pointer = None;
-            if p.purpose == ForegroundPurpose::Promote && !self.test_mode {
-                for w in &self.windows {
-                    set_no_activate(w.hwnd, true);
-                }
+            if p.purpose == ForegroundPurpose::Promote {
+                self.set_windows_no_activate(true);
             }
             if self.session.is_some() {
                 info!(
@@ -7984,21 +7942,15 @@ impl State {
             return;
         }
         if self.verify_game_worker_slots() == WorkerSlotsStatus::Cancelled {
-            if p.purpose == ForegroundPurpose::Promote && !self.test_mode {
-                for w in &self.windows {
-                    set_no_activate(w.hwnd, true);
-                }
+            if p.purpose == ForegroundPurpose::Promote {
+                self.set_windows_no_activate(true);
             }
             return;
         }
         if self.session_restore_revoke.is_revoked()
             && (p.over_game || p.purpose == ForegroundPurpose::Promote)
         {
-            if self.session.is_some() {
-                self.cancel_foreign_loss();
-            } else {
-                self.revoke_all_restore();
-            }
+            self.foreign_loss();
             return;
         }
         let current = (self.foreground)();
@@ -8224,11 +8176,7 @@ impl State {
                         }
                     }
                     BoundForeground::Foreign(_) => {
-                        if !self.test_mode {
-                            for w in &self.windows {
-                                set_no_activate(w.hwnd, true);
-                            }
-                        }
+                        self.set_windows_no_activate(true);
                         self.cancel_foreign_loss();
                     }
                     BoundForeground::Unknown | BoundForeground::Facet { overlay: false, .. } => {
@@ -8451,11 +8399,7 @@ impl State {
     /// re-arms `CursorTrap`, and keeps hook routing active so Esc keeps working.
     fn recover_unfocused_after_uncertain_promote(&mut self) {
         self.pending_game_pointer = None;
-        if !self.test_mode {
-            for w in &self.windows {
-                set_no_activate(w.hwnd, true);
-            }
-        }
+        self.set_windows_no_activate(true);
         if let Some(s) = self.session.as_mut() {
             s.cursor_trap = Some(cursor_trap::CursorTrap::default());
             s.had_focus = false;
@@ -8529,11 +8473,7 @@ impl State {
             s.cursor_trap = None;
             s.had_focus = false;
         }
-        if !self.test_mode {
-            for w in &self.windows {
-                set_no_activate(w.hwnd, false);
-            }
-        }
+        self.set_windows_no_activate(false);
         if !self.queue_foreground_on_helper(
             focus_window,
             game_hwnd,
@@ -8558,11 +8498,7 @@ impl State {
     ) -> bool {
         let live_fg = (self.foreground)();
         if !self.confirm_foreground_ownership_with(live_fg, take_generation) {
-            if !self.test_mode {
-                for w in &self.windows {
-                    set_no_activate(w.hwnd, true);
-                }
-            }
+            self.set_windows_no_activate(true);
             if matches!(
                 self.bound_check_with(shown_over, live_fg),
                 BoundForeground::Foreign(_)
@@ -8629,11 +8565,7 @@ impl State {
         else {
             return;
         };
-        if !self.test_mode {
-            for w in &self.windows {
-                set_no_activate(w.hwnd, true);
-            }
-        }
+        self.set_windows_no_activate(true);
         let bounds = (self.pointer_now)()
             .and_then(|p| self.layout.monitor_at(p))
             .map(|m| m.bounds)
@@ -9124,15 +9056,7 @@ impl State {
             self.ensure_magnetic_rects();
             self.begin_zones();
         } else if let Some(first) = self.windows.first() {
-            // SAFETY: posting to our own live window on this thread.
-            let _ = unsafe {
-                PostMessageW(
-                    Some(first.hwnd),
-                    WM_OVERLAY_PREPARE_BARS,
-                    WPARAM(0),
-                    LPARAM(0),
-                )
-            };
+            post_overlay(first.hwnd.0 as isize, WM_OVERLAY_PREPARE_BARS, 0);
         }
     }
 
@@ -9766,27 +9690,29 @@ impl State {
 
     /// Whether Scan text's (or Text extractor's) recognised words are currently shown and
     /// interactive on the overlay.
-    fn words_interactive(&self, s: &Session) -> bool {
+    fn words_interactive(s: &Session) -> bool {
         !s.is_picker() && s.markup.scan_text_on() && (!s.is_extractor() || s.extraction.shown)
+    }
+
+    fn word_point(s: &Session, p: Point, over_chip: impl FnOnce() -> bool) -> Option<PointF> {
+        if !Self::words_interactive(s) || over_controls(s, p) || over_chip() {
+            return None;
+        }
+        s.selection
+            .region()
+            .map(region_bounds)?
+            .contains(p)
+            .then_some(PointF {
+                x: p.x as f32,
+                y: p.y as f32,
+            })
     }
 
     /// The recognised word under `p` (virtual-desktop pixels) when words are interactive and
     /// `p` is inside the selection, not over any control or QR chip.
     fn word_at_pointer(&self, s: &Session, p: Point) -> Option<snip_text::WordIndex> {
-        if !self.words_interactive(s) || over_controls(s, p) || chip_at(s, p).is_some() {
-            return None;
-        }
-        let bounds = s.selection.region().map(region_bounds)?;
-        if !bounds.contains(p) {
-            return None;
-        }
-        s.scan.shared.word_under(
-            &self.text,
-            PointF {
-                x: p.x as f32,
-                y: p.y as f32,
-            },
-        )
+        let at = Self::word_point(s, p, || chip_at(s, p).is_some())?;
+        s.scan.shared.word_under(&self.text, at)
     }
 
     /// The pointer's shape at `p` (`None`: unknown), `None` when the overlay is closed.
@@ -9832,7 +9758,7 @@ impl State {
                 && ((!s.is_recording() && (s.markup.drawing_tool() || selects_text)) || locked))
         });
         if handle.is_none() && !on_controls {
-            let dragging_text = self.words_interactive(s) && s.markup.selecting_text();
+            let dragging_text = Self::words_interactive(s) && s.markup.selecting_text();
             if dragging_text || p.is_some_and(|p| self.word_at_pointer(s, p).is_some()) {
                 return Some(Shape::IBeam);
             }
@@ -10212,20 +10138,11 @@ impl State {
             s.scan.chip_over = chip_over;
             hover_changed = true;
         }
-        let word_at = (s.press.is_none()
-            && !s.is_picker()
-            && s.markup.scan_text_on()
-            && (!s.is_extractor() || s.extraction.shown)
-            && !over_controls(s, p)
-            && chip_over.is_none()
-            && s.selection
-                .region()
-                .map(region_bounds)
-                .is_some_and(|b| b.contains(p)))
-        .then_some(PointF {
-            x: p.x as f32,
-            y: p.y as f32,
-        });
+        let word_at = if s.press.is_none() {
+            Self::word_point(s, p, || chip_over.is_some())
+        } else {
+            None
+        };
         hover_changed |= s.scan.shared.hover(&self.text, word_at);
         let to_selection = match s.press {
             Some(Press::Selection) => true,
@@ -10630,7 +10547,7 @@ impl State {
                 log_drag(s.drag.take());
                 let outcome = release_selection(s, effective);
                 self.reset_latches();
-                self.drag_ended();
+                self.drag_ended(Taker::Input);
                 self.apply(outcome);
                 self.show_deferred();
             }
@@ -11409,7 +11326,7 @@ impl State {
                 log_drag(s.drag.take());
                 let outcome = release_selection(s, p);
                 self.reset_latches();
-                self.drag_ended();
+                self.drag_ended(Taker::Input);
                 self.apply(outcome);
                 self.show_deferred();
             }
@@ -11763,10 +11680,9 @@ impl State {
         }
         let timer_signalled = self
             .latch
-            .timer
             .as_ref()
             .is_some_and(|t| signalled == Some(t.handle()));
-        if let Some(timer) = &mut self.latch.timer
+        if let Some(timer) = &mut self.latch
             && timer_signalled
         {
             timer.fired();
@@ -11811,12 +11727,7 @@ impl State {
         // The Text extractor's next step, at the first frame it is due.
         self.extractor_due(Instant::now());
         let frame_driven = self.frame_driven();
-        let latch_margin = self
-            .latch
-            .timer
-            .is_some()
-            .then(|| self.latch_margin())
-            .flatten();
+        let latch_margin = self.latch.as_ref().and_then(|_| self.latch_margin());
         let latching = latch_margin.is_some();
         let mut held_now = false;
         let mut cooldown_held = false;
@@ -11967,12 +11878,7 @@ impl State {
         // edge, arm a non-blocking late pointer check at `HOVER_LATCH_MARGIN` before the
         // compositor's next frame. Uses `latch_at`, so VRR rate mismatches skip it.
         if clock_signalled
-            && let Some(margin) = self
-                .latch
-                .timer
-                .is_some()
-                .then(|| self.latch_margin())
-                .flatten()
+            && let Some(margin) = self.latch.as_ref().and_then(|_| self.latch_margin())
         {
             let pointer_window = self
                 .session
@@ -12067,7 +11973,7 @@ impl State {
                 [latch, check].into_iter().flatten()
             })
             .min();
-        if let Some(timer) = &mut self.latch.timer {
+        if let Some(timer) = &mut self.latch {
             match next {
                 Some(at) => timer.arm(at),
                 None => timer.disarm(),
@@ -12094,7 +12000,7 @@ impl State {
             w.hover_check = None;
             w.immediate_cooldown_until = None;
         }
-        if let Some(timer) = &mut self.latch.timer {
+        if let Some(timer) = &mut self.latch {
             timer.disarm();
         }
     }
@@ -12586,13 +12492,6 @@ fn window_of_this_process(hwnd: isize) -> bool {
         GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut pid));
         pid != 0 && pid == GetCurrentProcessId()
     }
-}
-
-/// The arrow keys.
-fn is_arrow(vk: u16) -> bool {
-    [VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN]
-        .iter()
-        .any(|k| k.0 == vk)
 }
 
 /// Ctrl, either one or neither said.

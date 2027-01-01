@@ -67,23 +67,17 @@ pub(crate) fn picture_with(
     let work = crate::app::CountedWork::picture();
     Job::start(wake, move |cancelled| {
         let _work = work;
+        let failed = |code| snip_win::WinError::new(share::FAILED, code);
         if cancelled() {
-            return Err(snip_win::WinError::new(
-                share::FAILED,
-                windows::Win32::Foundation::E_ABORT.0,
-            ));
+            return Err(failed(windows::Win32::Foundation::E_ABORT.0));
         }
-        let pixels = bitmap(cancelled).filter(|_| !cancelled()).ok_or_else(|| {
-            snip_win::WinError::new(share::FAILED, windows::Win32::Foundation::E_FAIL.0)
-        })?;
-        let copy = snapshot(&folder, &pixels, name.as_deref()).map_err(|_| {
-            snip_win::WinError::new(share::FAILED, windows::Win32::Foundation::E_FAIL.0)
-        })?;
+        let pixels = bitmap(cancelled)
+            .filter(|_| !cancelled())
+            .ok_or_else(|| failed(windows::Win32::Foundation::E_FAIL.0))?;
+        let copy = snapshot(&folder, &pixels, name.as_deref())
+            .map_err(|_| failed(windows::Win32::Foundation::E_FAIL.0))?;
         if cancelled() {
-            return Err(snip_win::WinError::new(
-                share::FAILED,
-                windows::Win32::Foundation::E_ABORT.0,
-            ));
+            return Err(failed(windows::Win32::Foundation::E_ABORT.0));
         }
         prepare(copy)
     })

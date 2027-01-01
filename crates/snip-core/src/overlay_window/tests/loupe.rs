@@ -55,11 +55,7 @@ fn timer_after_rest(overlay: &mut Overlay, rested: Duration) {
 
 /// The pointer rests: the magnifier's timer fires, long after its dwell.
 fn rest(overlay: &mut Overlay) {
-    overlay
-        .state
-        .borrow_mut()
-        .on_loupe_timer(Instant::now() + Duration::from_secs(1));
-    turn(overlay);
+    timer_after(overlay, Duration::from_secs(1));
 }
 
 /// Whether the lens's timer is set.

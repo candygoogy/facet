@@ -20,7 +20,6 @@ use windows::Win32::Graphics::DirectComposition::{
     DCompositionGetTargetStatistics,
 };
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
-use windows::Win32::System::Performance::QueryPerformanceCounter;
 
 /// The counts at one moment.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -28,18 +27,7 @@ pub(crate) struct CompositorSample {
     /// When it was taken, in `QueryPerformanceCounter` ticks.
     pub qpc: i64,
     /// `None` when Windows could not say.
-    pub counts: Option<TargetCounts>,
-}
-
-/// The last completed compositor frame's number, and the first display's counts by then.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct TargetCounts {
-    /// The compositor frame's number (`DCompositionGetFrameId`): one more each frame.
-    pub frame: u64,
-    /// `presentedStats.presentCount`: the frames the compositor presented to the display.
-    pub presents: u32,
-    /// `presentedStats.refreshCount`: the display's vblanks.
-    pub refreshes: u32,
+    pub counts: Option<DetailedCounts>,
 }
 
 /// What happened between two samples ([`CompositorSample::since`]).
@@ -56,12 +44,9 @@ pub(crate) struct CompositorDelta {
 impl CompositorSample {
     /// The counts now.
     pub(crate) fn now() -> CompositorSample {
-        let mut qpc = 0i64;
-        // SAFETY: `qpc` is a live local.
-        let _ = unsafe { QueryPerformanceCounter(&mut qpc) };
         CompositorSample {
-            qpc,
-            counts: target_counts(),
+            qpc: snip_ipc::update::counter(),
+            counts: detailed_counts_first(),
         }
     }
 
@@ -221,15 +206,6 @@ fn detailed_counts_first() -> Option<DetailedCounts> {
     }
 }
 
-fn target_counts() -> Option<TargetCounts> {
-    let d = detailed_counts_first()?;
-    Some(TargetCounts {
-        frame: d.frame,
-        presents: d.presents,
-        refreshes: d.refreshes,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,10 +213,11 @@ mod tests {
     fn sample(qpc: i64, frame: u64, presents: u32, refreshes: u32) -> CompositorSample {
         CompositorSample {
             qpc,
-            counts: Some(TargetCounts {
+            counts: Some(DetailedCounts {
                 frame,
                 presents,
                 refreshes,
+                ..DetailedCounts::default()
             }),
         }
     }

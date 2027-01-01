@@ -14,6 +14,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 use super::misclick::bar_away;
+use super::scan::centre_of_rect as centre;
 use super::{Mods, Session, State};
 use crate::markup::flyout_owner;
 use crate::text_actions::remove_all_redactions;
@@ -22,13 +23,6 @@ fn enabled(controls: &[Control]) -> impl Iterator<Item = &Control> {
     controls
         .iter()
         .filter(|c| c.state != ControlState::Disabled)
-}
-
-fn centre(r: Rect) -> Point {
-    Point {
-        x: (r.left + r.right) / 2,
-        y: (r.top + r.bottom) / 2,
-    }
 }
 
 fn has(bar: &Bar, id: ControlId) -> bool {

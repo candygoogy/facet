@@ -12,8 +12,8 @@ use std::sync::{Arc, mpsc};
 use snip_capture::{Hug, Hugged, LumaGrid};
 use snip_geometry::{Outcome, Zone, ZoneKind, ZoneScale, ZoneTree};
 use tracing::{debug, warn};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 
 use super::{Overlay, State};
 
@@ -80,18 +80,7 @@ impl Overlay {
                 if test_mode {
                     return;
                 }
-                // SAFETY: posting to a window of this process is allowed from any thread; to
-                // a window destroyed since, the call fails harmlessly.
-                if unsafe {
-                    PostMessageW(
-                        Some(HWND(hwnd as *mut core::ffi::c_void)),
-                        WM_OVERLAY_HUGGED,
-                        WPARAM(0),
-                        LPARAM(0),
-                    )
-                }
-                .is_err()
-                {
+                if !super::post_overlay(hwnd, WM_OVERLAY_HUGGED, 0) {
                     failed.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             });

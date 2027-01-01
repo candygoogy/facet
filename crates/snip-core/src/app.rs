@@ -107,7 +107,7 @@ use crate::notify::{
 };
 use crate::overlay_window::{
     Activation, CaptureSource, CloseReason, ExtractorOptions, FrameTurn, Overlay, OverlayResult,
-    paints_first,
+    paints_first, region_bounds,
 };
 use crate::pin::{PinEvent, PinId, PinManager, PinOptions, PinRequest};
 use crate::prefix_warm::PrefixWarm;
@@ -1148,6 +1148,16 @@ thread_local! {
     static END_BLOCK: Cell<EndBlock> = Cell::default();
 }
 
+fn post(events: impl IntoIterator<Item = Event>) {
+    MAILBOX.with(|cell| {
+        if let Ok(slot) = cell.try_borrow()
+            && let Some(mailbox) = slot.as_ref()
+        {
+            events.into_iter().for_each(|event| mailbox.send(event));
+        }
+    });
+}
+
 /// Window procedures can run inside another message loop, without a borrow of App.
 fn with_window_watch(f: impl FnOnce(&Watch)) {
     MAILBOX.with(|cell| {
@@ -2166,14 +2176,6 @@ struct UnsavedRound {
     save_deadline: Option<Instant>,
 }
 
-/// The bounds of `region`, physical pixels on the virtual desktop.
-fn region_bounds(region: &Region) -> Rect {
-    match region {
-        Region::Rect(r) => *r,
-        Region::Path(p) => p.bounds(),
-    }
-}
-
 /// Process-local correlation token for capture and delivery counters.
 pub(crate) fn run_token() -> u64 {
     static RUN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -2591,7 +2593,7 @@ fn session_name() -> String {
 }
 
 /// The milliseconds since `t`.
-fn ms_since(t: Instant) -> f64 {
+pub(crate) fn ms_since(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
 }
 
@@ -3999,19 +4001,9 @@ impl App {
         } else {
             None
         };
-        if made {
-            // SAFETY: our own window, on this thread. Don't keep a boost without an expiry.
-            if unsafe {
-                SetTimer(
-                    Some(self.hwnd),
-                    WARM_TIMER,
-                    warm::LIFE.as_millis() as u32,
-                    None,
-                )
-            } == 0
-            {
-                self.drop_warm(DropReason::Unused);
-            }
+        // Don't keep a boost without an expiry.
+        if made && !self.set_timer(WARM_TIMER, warm::LIFE) {
+            self.drop_warm(DropReason::Unused);
         }
     }
 
@@ -4066,23 +4058,25 @@ impl App {
         );
     }
 
+    fn set_timer(&self, id: usize, after: Duration) -> bool {
+        let ms = u32::try_from(after.as_millis()).unwrap_or(u32::MAX);
+        // SAFETY: our window on this thread. With no callback it receives WM_TIMER.
+        unsafe { SetTimer(Some(self.hwnd), id, ms, None) != 0 }
+    }
+
+    fn kill_timer(&self, id: usize) {
+        // SAFETY: our window on this thread. An absent timer is harmless.
+        let _ = unsafe { KillTimer(Some(self.hwnd), id) };
+    }
+
     /// The display changed: [`LAYOUT_TIMER`] is set (again), so the overlay is made for
     /// the new monitors and warmed once the changes stop.
     fn schedule_layout_warm(&self) {
         if self.overlay.is_none() {
             return;
         }
-        // SAFETY: our own window, on this thread; no callback, so WM_TIMER is posted to it.
-        // Setting it again restarts it. If it fails, the next capture makes the windows
-        // itself, cold, as before.
-        unsafe {
-            SetTimer(
-                Some(self.hwnd),
-                LAYOUT_TIMER,
-                LAYOUT_SETTLE.as_millis() as u32,
-                None,
-            )
-        };
+        // On failure the next capture makes the windows cold.
+        self.set_timer(LAYOUT_TIMER, LAYOUT_SETTLE);
     }
 
     /// [`LAYOUT_TIMER`] fired: the windows are made again when the monitors changed or
@@ -4095,8 +4089,7 @@ impl App {
         {
             return;
         }
-        // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
-        let _ = unsafe { KillTimer(Some(self.hwnd), LAYOUT_TIMER) };
+        self.kill_timer(LAYOUT_TIMER);
         self.retry_display_device();
         let Some(overlay) = self.overlay.as_mut() else {
             return;
@@ -4126,7 +4119,7 @@ impl App {
                 self.warm_fs_check = None;
                 self.finish_prefix(sessions, kept, DropReason::Expired);
             }
-            None if self.warm.deadline().is_none() => self.stop_warm_timer(),
+            None if self.warm.deadline().is_none() => self.kill_timer(WARM_TIMER),
             // Fired early: it fires again.
             None => {}
         }
@@ -4177,18 +4170,13 @@ impl App {
         if let Some(sessions) = sessions.filter(|_| reason != DropReason::Changed) {
             self.keep_pictures(sessions.into_pictures());
         }
-        self.stop_warm_timer();
+        self.kill_timer(WARM_TIMER);
         self.release_prefix();
         info!(
             ?reason,
             kept_ms = snip_capture::ms(kept),
             "warm-up: prefix released"
         );
-    }
-
-    fn stop_warm_timer(&self) {
-        // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
-        let _ = unsafe { KillTimer(Some(self.hwnd), WARM_TIMER) };
     }
 
     /// Reads the settings file again and applies it, on this thread, by the path the folder
@@ -4351,10 +4339,7 @@ impl App {
             Command::Open(path) => self.open_picture_command(path),
             Command::Shell(action) => {
                 if let Err(why) = action.run(self, App::external_clip) {
-                    self.show_toast(
-                        self.toast_area(),
-                        ToastSays::Say(snip_render::ToastKind::Problem, why),
-                    );
+                    self.problem_toast(why);
                 }
             }
             // Its own launch does the work, after ending Core; one handed over is dropped.
@@ -4364,11 +4349,7 @@ impl App {
 
     /// Tells the user that Core's pipe still cannot listen ([`crate::ipc_server::NO_PIPE`]).
     pub(crate) fn tell_no_pipe(&mut self) {
-        let area = self.toast_area();
-        self.show_toast(
-            area,
-            ToastSays::Say(snip_render::ToastKind::Problem, crate::ipc_server::NO_PIPE),
-        );
+        self.problem_toast(crate::ipc_server::NO_PIPE);
     }
 
     /// Starts the windows helper's `window` ([`Options::ui`]); a failure is logged.
@@ -4649,42 +4630,31 @@ impl App {
             .overlay
             .as_ref()
             .is_some_and(|o| o.push_frame_waits(waits));
-        let mut push_unique = |h: HANDLE| {
-            if !waits.contains(&h) {
-                waits.push(h);
-            }
-        };
-        if let Some(handles) = self.preview.as_ref().and_then(Preview::frame_waits) {
-            active = true;
-            for h in handles {
-                push_unique(h);
-            }
-        }
-        if let Some(handles) = self.toast.as_ref().and_then(Toast::frame_waits) {
-            active = true;
-            for h in handles {
-                push_unique(h);
-            }
-        }
-        if let Some(handles) = self
-            .tray_menu
-            .as_ref()
-            .and_then(TrayMenuWindow::frame_waits)
+        let windows = [
+            self.preview.as_ref().and_then(Preview::frame_waits),
+            self.toast.as_ref().and_then(Toast::frame_waits),
+            self.tray_menu
+                .as_ref()
+                .and_then(TrayMenuWindow::frame_waits),
+            self.pin_menu.as_ref().and_then(|m| m.1.frame_waits()),
+        ];
+        let editors = self
+            .editors
+            .iter()
+            .filter_map(Editor::frame_waits)
+            .map(Some);
+        for handle in windows
+            .into_iter()
+            .flatten()
+            .map(|h| h.first().copied())
+            .chain(editors)
         {
             active = true;
-            for h in handles {
-                push_unique(h);
+            if let Some(h) = handle
+                && !waits.contains(&h)
+            {
+                waits.push(h);
             }
-        }
-        if let Some(handles) = self.pin_menu.as_ref().and_then(|m| m.1.frame_waits()) {
-            active = true;
-            for h in handles {
-                push_unique(h);
-            }
-        }
-        for h in self.editors.iter().filter_map(Editor::frame_waits) {
-            active = true;
-            push_unique(h);
         }
         active
     }
@@ -4914,7 +4884,7 @@ impl App {
             }
             Some(Show::SettingsNotSaved) => {
                 self.held.settings_not_saved = false;
-                self.settings_toast(SETTINGS_NOT_SAVED);
+                self.problem_toast(SETTINGS_NOT_SAVED);
             }
             None => self.stage_toast(),
         }
@@ -5140,8 +5110,7 @@ impl App {
         } else if ours && msg.message == WM_TIMER && msg.wParam.0 == SESSION_TIMER {
             self.watch_the_session();
         } else if ours && msg.message == WM_TIMER && msg.wParam.0 == SAVE_QUESTION_TIMER {
-            // SAFETY: our own window and timer. The drain after dispatch advances the round.
-            let _ = unsafe { KillTimer(Some(self.hwnd), SAVE_QUESTION_TIMER) };
+            self.kill_timer(SAVE_QUESTION_TIMER);
             // Even an early tick must end the wait once its only wake is gone.
             if let Some(round) = &mut self.unsaved_round {
                 round.save_deadline = Some(Instant::now());
@@ -5165,7 +5134,7 @@ impl App {
     /// Takes the overlay's result, then every waiting event, then applies settings that
     /// waited for the capture's end, then serves what the editor windows ask for.
     fn drain(&mut self) {
-        let draining = crate::turn_watch::drain_begins();
+        let draining = crate::turn_watch::wait_begins();
         self.drain_events();
         crate::turn_watch::drain_ends(draining);
     }
@@ -5250,20 +5219,11 @@ impl App {
             return;
         }
         match self.idle_trim.on_turn(graphics_in_use(in_use, &self.warm)) {
-            // SAFETY: our own window, on this thread; no callback, so WM_TIMER is posted to
-            // it. If it fails, the memory is only kept until the next idle turn's timer.
-            idle_trim::Timer::Set => unsafe {
-                self.idle_trim.timer_set(SetTimer(
-                    Some(self.hwnd),
-                    IDLE_TRIM_TIMER,
-                    idle_trim::DELAY.as_millis() as u32,
-                    None,
-                ));
-            },
-            // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
-            idle_trim::Timer::Kill => unsafe {
-                let _ = KillTimer(Some(self.hwnd), IDLE_TRIM_TIMER);
-            },
+            idle_trim::Timer::Set => {
+                let set = self.set_timer(IDLE_TRIM_TIMER, idle_trim::DELAY);
+                self.idle_trim.timer_set(usize::from(set));
+            }
+            idle_trim::Timer::Kill => self.kill_timer(IDLE_TRIM_TIMER),
             idle_trim::Timer::Keep => {}
         }
     }
@@ -5271,8 +5231,7 @@ impl App {
     /// [`IDLE_TRIM_TIMER`] ran out: the renderer gives back what it keeps between drawings
     /// if nothing has drawn since ([`idle_trim`]).
     fn on_idle_trim_timer(&mut self) {
-        // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
-        let _ = unsafe { KillTimer(Some(self.hwnd), IDLE_TRIM_TIMER) };
+        self.kill_timer(IDLE_TRIM_TIMER);
         let busy = graphics_in_use(self.renderer_in_use(), &self.warm)
             || self.device_retry.waits_for_prefix(&self.warm);
         if !self.idle_trim.on_timer(busy) {
@@ -5305,23 +5264,14 @@ impl App {
             );
             // The driver can still be retiring the resources just unbound.
             // One later trim releases them without a wait on this thread.
-            // SAFETY: this window is ours. Failure just leaves the first trim.
-            unsafe {
-                SetTimer(
-                    Some(self.hwnd),
-                    DRIVER_TRIM_TIMER,
-                    idle_trim::DRIVER_DELAY.as_millis() as u32,
-                    None,
-                );
-            }
+            self.set_timer(DRIVER_TRIM_TIMER, idle_trim::DRIVER_DELAY);
         }
     }
 
     /// Run once after an idle trim, never again until another drawing
     /// and a full idle period. Skip it if a new capture has started.
     fn on_driver_trim_timer(&mut self) {
-        // SAFETY: this window and its timer belong to this thread.
-        let _ = unsafe { KillTimer(Some(self.hwnd), DRIVER_TRIM_TIMER) };
+        self.kill_timer(DRIVER_TRIM_TIMER);
         if self
             .idle_trim
             .still_idle(graphics_in_use(self.renderer_in_use(), &self.warm))
@@ -5455,16 +5405,8 @@ impl App {
     }
 
     fn restart_tool_timer(&self) {
-        // SAFETY: our own window, on this thread; no callback, so WM_TIMER is posted to it.
-        // Setting it again restarts it. If it fails, the tool is written as Core ends.
-        unsafe {
-            SetTimer(
-                Some(self.hwnd),
-                TOOL_TIMER,
-                TOOL_WRITE_DELAY.as_millis() as u32,
-                None,
-            )
-        };
+        // If it fails, the tool is written as Core ends.
+        self.set_timer(TOOL_TIMER, TOOL_WRITE_DELAY);
     }
 
     /// [`TOOL_TIMER`] fired: the tool last chosen is written, unless the overlay is open or
@@ -5480,8 +5422,7 @@ impl App {
     }
 
     fn stop_tool_timer(&mut self) {
-        // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
-        let _ = unsafe { KillTimer(Some(self.hwnd), TOOL_TIMER) };
+        self.kill_timer(TOOL_TIMER);
         self.tool_due = None;
     }
 
@@ -5618,21 +5559,14 @@ impl App {
                 if let Err(line) = crate::open_picture::finish_cold_open(outcome, |bitmap| {
                     app.open_picture_while(bitmap, &|| true)
                 }) {
-                    app.tell_open_problem(line);
+                    app.problem_toast(line);
                 }
             },
         );
         if let Err(e) = spawned {
             warn!("open: cannot start decode thread: {e}");
-            self.tell_open_problem(crate::open_picture::OPEN_BUSY);
+            self.problem_toast(crate::open_picture::OPEN_BUSY);
         }
-    }
-
-    fn tell_open_problem(&mut self, line: &'static str) {
-        self.show_toast(
-            self.toast_area(),
-            ToastSays::Say(snip_render::ToastKind::Problem, line),
-        );
     }
 
     /// Read the editor's decisions before checking Quit or dropping closed windows.
@@ -6291,7 +6225,7 @@ impl App {
     /// often. Whether the session is locked is asked each time, and counts at once: after
     /// registering, so a lock between the two comes as a notice.
     fn watch_the_session(&mut self) {
-        self.stop_session_timer();
+        self.kill_timer(SESSION_TIMER);
         let came = self.session_notices_come;
         if !came {
             match (self.session_notices)(self.hwnd) {
@@ -6300,10 +6234,7 @@ impl App {
                     warn!("session notices: cannot register ({e}); asked again later");
                     self.session_refused = self.session_refused.saturating_add(1);
                     let wait = snip_win::session_notice_retry(self.session_refused);
-                    let ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
-                    // SAFETY: our own window, on this thread; without a callback the timer
-                    // posts WM_TIMER to it (`dispatch_message`).
-                    if unsafe { SetTimer(Some(self.hwnd), SESSION_TIMER, ms, None) } == 0 {
+                    if !self.set_timer(SESSION_TIMER, wait) {
                         warn!("session notices: cannot set the timer to ask again");
                     }
                 }
@@ -6332,11 +6263,6 @@ impl App {
                 .send(Event::StopRecording(CloseReason::SessionLocked.describe()));
         }
         self.set_locked(locked);
-    }
-
-    fn stop_session_timer(&self) {
-        // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
-        let _ = unsafe { KillTimer(Some(self.hwnd), SESSION_TIMER) };
     }
 
     /// No delayed capture waits any more.
@@ -6430,11 +6356,7 @@ impl App {
 
     fn say_already_running(&mut self) {
         info!("record: a recording is already running");
-        let area = self.toast_area();
-        self.show_toast(
-            area,
-            ToastSays::Say(snip_render::ToastKind::Problem, ALREADY_RUNNING),
-        );
+        self.problem_toast(ALREADY_RUNNING);
     }
 
     /// Where a recording's toast shows: on the recording's monitor, else the primary one.
@@ -6892,7 +6814,7 @@ impl App {
         // Win+Shift+S, but PrtScn or a command line may come while they exist. A capture
         // that stops early drops them.
         if let Some(warm) = self.warm.take() {
-            self.stop_warm_timer();
+            self.kill_timer(WARM_TIMER);
             self.capture_now(start, warm);
             self.release_prefix();
         } else {
@@ -7217,10 +7139,11 @@ impl App {
         overlay.set_zones_hint_shown(s.zones_hint_shown);
         overlay.set_text(t.enabled, self.mailbox.text_sink());
         overlay.set_pen_hides(t.pen_hides_words);
-        overlay.set_extractor_options(ExtractorOptions {
+        let options = ExtractorOptions {
             auto_copy: t.extractor_auto_copy,
             remove_line_breaks: t.extractor_remove_line_breaks,
-        });
+        };
+        overlay.set_extractor_options(options);
         // Paused, none of them opens anything.
         overlay.set_tool_keys(if self.paused {
             ToolKeys::default()
@@ -7285,10 +7208,6 @@ impl App {
         .then(WindowProgress::default);
         overlay.zone_attempt(capture_id, trigger, window_progress.clone());
         let shown = if start == Start::TextExtractor {
-            let options = ExtractorOptions {
-                auto_copy: t.extractor_auto_copy,
-                remove_line_breaks: t.extractor_remove_line_breaks,
-            };
             overlay.show_extractor_checked(frozen, options, activation)
         } else if start == Start::ColorPicker {
             overlay.show_picker_checked(frozen, activation)
@@ -8882,14 +8801,7 @@ impl App {
                 earlier_run, "notification: that capture is no longer kept; nothing opens"
             );
             // As a recording's notice says when its clip is gone.
-            let area = self.toast_area();
-            self.show_toast(
-                area,
-                ToastSays::Say(
-                    snip_render::ToastKind::Problem,
-                    crate::record_flow::CANNOT_OPEN,
-                ),
-            );
+            self.problem_toast(crate::record_flow::CANNOT_OPEN);
             return;
         }
         info!(capture, ?click, "notification: clicked");
@@ -9294,21 +9206,7 @@ impl App {
         let pointer = snip_win::cursor_state()
             .map(|c| Point { x: c.x, y: c.y })
             .unwrap_or(Point { x: 0, y: 0 });
-        let (monitor, scale_percent) = snip_win::monitors()
-            .ok()
-            .map(|l| {
-                let m = l.nearest(pointer);
-                (m.bounds, m.scale_percent)
-            })
-            .unwrap_or((
-                Rect {
-                    left: pointer.x,
-                    top: pointer.y,
-                    right: pointer.x + 1,
-                    bottom: pointer.y + 1,
-                },
-                100,
-            ));
+        let (monitor, scale_percent) = pin_monitor(pointer);
         let Some(bitmap) = picture else {
             self.show_toast(
                 monitor,
@@ -9322,10 +9220,7 @@ impl App {
         let Some(renderer) = self.renderer.clone() else {
             return;
         };
-        let work = snip_render::window::transient::work_area_for(monitor)
-            .ok()
-            .and_then(|(work, _)| work.intersect(&monitor))
-            .unwrap_or(monitor);
+        let work = pin_work_area(monitor);
         let (at, zoom) = clipboard_pin_place(bitmap.size, work, scale_percent);
         let id = match self.pins.pin_bitmap_zoomed(&renderer, &bitmap, at, zoom) {
             Ok(id) => id,
@@ -10060,25 +9955,8 @@ impl App {
             self.editor_pin_failed(editor, &"renderer unavailable");
             return;
         };
-        let (monitor, scale_percent) = snip_win::monitors()
-            .ok()
-            .map(|l| {
-                let m = l.nearest(centre);
-                (m.bounds, m.scale_percent)
-            })
-            .unwrap_or((
-                Rect {
-                    left: centre.x,
-                    top: centre.y,
-                    right: centre.x + 1,
-                    bottom: centre.y + 1,
-                },
-                100,
-            ));
-        let work = snip_render::window::transient::work_area_for(monitor)
-            .ok()
-            .and_then(|(work, _)| work.intersect(&monitor))
-            .unwrap_or(monitor);
+        let (monitor, scale_percent) = pin_monitor(centre);
+        let work = pin_work_area(monitor);
         let (placed, zoom) = clipboard_pin_place(bitmap.size, work, scale_percent);
         // Centred on the editor's view as far as the work area lets it, not the monitor's.
         let shown = snip_geometry::pin_size(bitmap.size, zoom);
@@ -10481,22 +10359,14 @@ impl App {
             return;
         }
         self.settings_failing = true;
-        let ms = u32::try_from(SETTINGS_SECOND_LOOK.as_millis()).unwrap_or(u32::MAX);
-        // SAFETY: our own window, on this thread; without a callback the timer posts
-        // WM_TIMER to it (`dispatch_message`). Set again, it starts over.
-        if unsafe { SetTimer(Some(self.hwnd), SETTINGS_TIMER, ms, None) } == 0 {
+        if !self.set_timer(SETTINGS_TIMER, SETTINGS_SECOND_LOOK) {
             warn!("settings: cannot set the timer to read the file again");
         }
     }
 
-    fn stop_settings_timer(&self) {
-        // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
-        let _ = unsafe { KillTimer(Some(self.hwnd), SETTINGS_TIMER) };
-    }
-
     /// [`SETTINGS_TIMER`] ran out: the second look, off this thread.
     fn on_settings_timer(&mut self) {
-        self.stop_settings_timer();
+        self.kill_timer(SETTINGS_TIMER);
         if !self.read_settings_off_thread(Event::SettingsRechecked) {
             warn!("settings: cannot start the thread that reads the file again");
         }
@@ -10564,7 +10434,7 @@ impl App {
         self.not_saved_told = self.not_saved_told && self.settings_text == text;
         self.settings_text = text;
         if std::mem::take(&mut self.settings_failing) {
-            self.stop_settings_timer();
+            self.kill_timer(SETTINGS_TIMER);
         }
         let chosen = std::mem::take(&mut self.pause_chosen);
         if !self.settings_read && !chosen {
@@ -10620,13 +10490,13 @@ impl App {
             self.wrong_lines.push(line);
             line
         });
-        self.settings_toast(line);
+        self.problem_toast(line);
     }
 
     /// Tells the user that the settings file cannot be read, once until it can be again.
     fn tell_unreadable(&mut self) {
         if !std::mem::replace(&mut self.unreadable_told, true) {
-            self.settings_toast(if self.settings_unreadable {
+            self.problem_toast(if self.settings_unreadable {
                 SETTINGS_UNREADABLE
             } else {
                 SETTINGS_STAY
@@ -10641,7 +10511,7 @@ impl App {
         if !std::mem::replace(&mut self.not_saved_told, true) {
             self.held.settings_not_saved = self.locked == Some(true);
             if !self.held.settings_not_saved {
-                self.settings_toast(SETTINGS_NOT_SAVED);
+                self.problem_toast(SETTINGS_NOT_SAVED);
             }
         }
     }
@@ -10650,11 +10520,11 @@ impl App {
         if self.open_with.status(false) == snip_ipc::OpenWithState::Failed
             && !self.capture_in_progress()
         {
-            self.settings_toast("Couldn’t update Open with. Try again in Settings");
+            self.problem_toast("Couldn’t update Open with. Try again in Settings");
         }
     }
 
-    fn settings_toast(&mut self, line: &'static str) {
+    fn problem_toast(&mut self, line: &'static str) {
         let area = self.toast_area();
         self.show_toast(area, ToastSays::Say(snip_render::ToastKind::Problem, line));
     }
@@ -10864,6 +10734,9 @@ impl App {
             icon,
             content,
             move |item, _| {
+                fn call(mb: &Mailbox, f: impl FnOnce(&mut App) + Send + 'static) {
+                    mb.send(Event::Call(Box::new(f)));
+                }
                 let command = match item {
                     TrayItem::Shortcuts => TrayCommand::PauseToggle,
                     TrayItem::NewScreenshot => TrayCommand::New,
@@ -10872,34 +10745,20 @@ impl App {
                     TrayItem::OpenFacet => TrayCommand::Home,
                     TrayItem::Settings => TrayCommand::Settings,
                     TrayItem::Quit => TrayCommand::Quit,
-                    TrayItem::ClosePins => {
-                        mb.send(Event::Call(Box::new(|app: &mut App| app.close_all_pins())));
-                        return;
-                    }
+                    TrayItem::ClosePins => return call(&mb, App::close_all_pins),
                     TrayItem::EndClickThrough => {
-                        mb.send(Event::Call(Box::new(|app: &mut App| {
+                        return call(&mb, |app| {
                             app.pins.end_click_through();
-                        })));
-                        return;
+                        });
                     }
-                    TrayItem::RestorePin => {
-                        mb.send(Event::Call(Box::new(|app: &mut App| app.restore_pin())));
-                        return;
-                    }
+                    TrayItem::RestorePin => return call(&mb, App::restore_pin),
                     TrayItem::PinClipboard => {
-                        mb.send(Event::Call(Box::new(|app: &mut App| {
+                        return call(&mb, |app| {
                             app.pin_clipboard();
-                        })));
-                        return;
+                        });
                     }
-                    TrayItem::HidePins => {
-                        mb.send(Event::Call(Box::new(|app: &mut App| app.hide_pins())));
-                        return;
-                    }
-                    TrayItem::ShowPins => {
-                        mb.send(Event::Call(Box::new(|app: &mut App| app.show_pins())));
-                        return;
-                    }
+                    TrayItem::HidePins => return call(&mb, App::hide_pins),
+                    TrayItem::ShowPins => return call(&mb, App::show_pins),
                     // The pin menu's rows: never in the tray menu.
                     _ => return,
                 };
@@ -11179,11 +11038,7 @@ fn fit_bitmap_side(b: Bitmap) -> Bitmap {
     if b.size.w <= MAX_BITMAP_SIDE && b.size.h <= MAX_BITMAP_SIDE {
         return b;
     }
-    let max = snip_geometry::Size {
-        w: MAX_BITMAP_SIDE,
-        h: MAX_BITMAP_SIDE,
-    };
-    let fitted = snip_render::thumbnail(&b, max);
+    let fitted = fit_bitmap_side_of(&b);
     info!(
         w = fitted.size.w,
         h = fitted.size.h,
@@ -11203,6 +11058,31 @@ fn fit_bitmap_side_of(b: &Bitmap) -> Bitmap {
         h: MAX_BITMAP_SIDE,
     };
     snip_render::thumbnail(b, max)
+}
+
+fn pin_monitor(pointer: Point) -> (Rect, u32) {
+    snip_win::monitors()
+        .ok()
+        .map(|l| {
+            let m = l.nearest(pointer);
+            (m.bounds, m.scale_percent)
+        })
+        .unwrap_or((
+            Rect {
+                left: pointer.x,
+                top: pointer.y,
+                right: pointer.x + 1,
+                bottom: pointer.y + 1,
+            },
+            100,
+        ))
+}
+
+fn pin_work_area(monitor: Rect) -> Rect {
+    snip_render::window::transient::work_area_for(monitor)
+        .ok()
+        .and_then(|(work, _)| work.intersect(&monitor))
+        .unwrap_or(monitor)
 }
 
 /// How much of a monitor's work area a picture pinned from the clipboard may take, each way.
@@ -11876,13 +11756,7 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_SNIP_WAKE => LRESULT(0),
         // Only while the Alt+PrtScn toast can show (`App::sync_clipboard_listener`).
         WM_CLIPBOARDUPDATE => {
-            MAILBOX.with(|cell| {
-                if let Ok(slot) = cell.try_borrow()
-                    && let Some(mailbox) = slot.as_ref()
-                {
-                    mailbox.send(Event::ClipboardChanged);
-                }
-            });
+            post([Event::ClipboardChanged]);
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
@@ -11940,19 +11814,14 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 || on.is_some()
                 || back.is_some()
             {
-                MAILBOX.with(|cell| {
-                    if let Ok(slot) = cell.try_borrow()
-                        && let Some(mailbox) = slot.as_ref()
-                    {
-                        let events = close
-                            .into_iter()
-                            .chain(stop)
-                            .chain(unlocked)
-                            .chain(on)
-                            .chain(back);
-                        events.for_each(|e| mailbox.send(e));
-                    }
-                });
+                post(
+                    close
+                        .into_iter()
+                        .chain(stop)
+                        .chain(unlocked)
+                        .chain(on)
+                        .chain(back),
+                );
             }
             // SAFETY: the default handling with the message's own arguments (TRUE for
             // WM_POWERBROADCAST).
@@ -11982,13 +11851,7 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         }
                     }
                     info!(unsaved, "session end: held back for unsaved screenshots");
-                    MAILBOX.with(|cell| {
-                        if let Ok(slot) = cell.try_borrow()
-                            && let Some(mailbox) = slot.as_ref()
-                        {
-                            mailbox.send(Event::AskUnsaved);
-                        }
-                    });
+                    post([Event::AskUnsaved]);
                     LRESULT(0)
                 }
             }

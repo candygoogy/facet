@@ -9,6 +9,7 @@
 //! foreground window, so any of its threads may set it. Ctrl+V right after a capture
 //! works with it (hands-on check 2026-12-11).
 
+use crate::app::ms_since;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -200,7 +201,3 @@ fn run(job: &Job) {
 
 /// How long the helper watches for the switch to end, for the log.
 const SETTLE: Duration = Duration::from_millis(50);
-
-fn ms_since(t: Instant) -> f64 {
-    t.elapsed().as_secs_f64() * 1e3
-}

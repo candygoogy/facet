@@ -14,6 +14,8 @@
 //! pin's window so a pin taken from the spare shows with its frame ([`ChromeWindow`]). The
 //! close button's clicks land in the pin's own window, which knows where the button is.
 
+pub(super) use crate::overlay_window::centre_of_rect as centre;
+use crate::win_input::{client_point, key_down, track_leave};
 use snip_geometry::design::motion;
 use snip_geometry::{
     Layout, Monitor, PIN_GRAB_DIP, Point, Rect, Size, dip_to_px, pin_clamp_drag,
@@ -35,10 +37,8 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
-    TrackMouseEvent, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_SHIFT, VK_UP,
+    GetCapture, ReleaseCapture, SetCapture, VK_CONTROL, VK_ESCAPE, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DeferWindowPos,
@@ -510,19 +510,19 @@ impl PinState {
         self.trace_active.get()
     }
 
-    #[cfg(test)]
-    fn has_motion_boost(&self) -> bool {
-        let held = self.motion_boost.take();
-        let has = held.is_some();
-        self.motion_boost.set(held);
-        has
+    fn invalidate_display(&self) {
+        let mut gate = self.boost_gate.get();
+        gate.invalidate_display();
+        self.boost_gate.set(gate);
     }
 
-    fn has_drag_boost(&self) -> bool {
-        let held = self.drag_boost.take();
-        let has = held.is_some();
-        self.drag_boost.set(held);
-        has
+    fn traced_commit(&self, hwnd: HWND, what: &str, kind: PinTraceKind, msg_qpc: Option<i64>) {
+        let cs = self.trace_on().then(vblank_guard::qpc_now);
+        self.commit(what);
+        let ce = self.trace_on().then(vblank_guard::qpc_now);
+        if self.trace_on() {
+            self.record_trace(hwnd, kind, msg_qpc, None, cs.zip(ce));
+        }
     }
 
     #[cfg(test)]
@@ -691,9 +691,15 @@ impl PinWindow {
         let fresh = read_look();
         LOOK.set(Some(fresh));
         let look = ChromeLook { animate, ..fresh };
-        let chrome = make_chrome(renderer, &layer, hwnd, scale_of(hwnd), look)
-            .inspect_err(|e| warn!("pin: cannot make its chrome ahead: {e}"))
-            .ok();
+        let chrome = make_chrome(
+            renderer,
+            &layer,
+            hwnd,
+            snip_render::window::frame_scale(hwnd.0 as isize),
+            look,
+        )
+        .inspect_err(|e| warn!("pin: cannot make its chrome ahead: {e}"))
+        .ok();
         let state = Rc::new(PinState {
             id: Cell::new(PinId(0)),
             layer,
@@ -768,9 +774,7 @@ impl PinWindow {
         s.drag_boost.take();
         s.motion_boost.take();
         s.boost_extended.set(false);
-        let mut gate = s.boost_gate.get();
-        gate.invalidate_display();
-        s.boost_gate.set(gate);
+        s.invalidate_display();
         s.grab.set(None);
         s.hovered.set(false);
         s.tracked.set(false);
@@ -845,9 +849,7 @@ impl PinWindow {
         self.state.drag_boost.take();
         self.state.motion_boost.take();
         self.state.boost_extended.set(false);
-        let mut gate = self.state.boost_gate.get();
-        gate.invalidate_display();
-        self.state.boost_gate.set(gate);
+        self.state.invalidate_display();
         self.state.grab.set(None);
         if let Some(c) = self.state.chrome.borrow().as_ref() {
             let _ = c.layer.hide_now();
@@ -906,15 +908,13 @@ pub(super) fn start_close(hwnd: HWND, s: &PinState) {
     s.closing.set(true);
     set_click_through(hwnd, true);
     cancel_drag(s);
-    // SAFETY: releasing the mouse is harmless when this window does not hold it.
-    let _ = unsafe { ReleaseCapture() };
+    release_mouse();
     cancel_hint(hwnd, s, false);
     let id = s.id.get();
     s.note(PinEvent::Closing(id));
     s.button_hot.set(false);
     s.button_down.set(false);
-    // SAFETY: our window's timer, on this thread; one not set only makes the call fail.
-    let _ = unsafe { KillTimer(Some(hwnd), TIMER_TIP) };
+    kill_timer(hwnd, TIMER_TIP);
     sync_badge(hwnd, s);
     if let Some(c) = s.chrome.borrow().as_ref() {
         // The button, label and hint leave with the pin, not before it.
@@ -964,12 +964,10 @@ pub(super) fn hide(hwnd: HWND, s: &PinState, animate: bool) {
     set_click_through(hwnd, true);
     let dragging = cancel_drag(s);
     if dragging || s.button_down.get() || s.badge_down.get() {
-        // SAFETY: releasing the mouse is harmless when this window does not hold it.
-        let _ = unsafe { ReleaseCapture() };
+        release_mouse();
     }
     cancel_hint(hwnd, s, false);
-    // SAFETY: our window's timer, on this thread; one not set only makes the call fail.
-    let _ = unsafe { KillTimer(Some(hwnd), TIMER_TIP) };
+    kill_timer(hwnd, TIMER_TIP);
     s.button_hot.set(false);
     s.button_down.set(false);
     s.badge_hot.set(false);
@@ -1010,8 +1008,7 @@ pub(super) fn show(hwnd: HWND, s: &PinState, visible: bool) {
     if s.closing.get() || !s.hidden.replace(false) {
         return;
     }
-    // SAFETY: our window's timer, on this thread; one not set only makes the call fail.
-    let _ = unsafe { KillTimer(Some(hwnd), TIMER_HIDDEN) };
+    kill_timer(hwnd, TIMER_HIDDEN);
     set_click_through(hwnd, s.through.get());
     if visible {
         // SAFETY: our windows, on this thread; shown without being activated, where they
@@ -1152,16 +1149,10 @@ fn hide_windows(hwnd: HWND, s: &PinState) {
 /// fixed-rate desktops. Repeated events while already boosted mark [`PinState::boost_extended`]
 /// so [`TIMER_BOOST`] stays active without resetting `SetTimer` on every zoom step.
 fn boost_motion(hwnd: HWND, s: &PinState, ms: u32, from_zoom: bool) {
-    if s.has_drag_boost() {
+    if has_boost(&s.drag_boost) {
         return;
     }
-    let holding = {
-        let held = s.motion_boost.take();
-        let has = held.is_some();
-        s.motion_boost.set(held);
-        has
-    };
-    if holding {
+    if has_boost(&s.motion_boost) {
         s.boost_extended.set(true);
         return;
     }
@@ -1193,8 +1184,7 @@ fn boost_motion(hwnd: HWND, s: &PinState, ms: u32, from_zoom: bool) {
 fn drop_motion_boost(hwnd: HWND, s: &PinState) {
     s.boost_extended.set(false);
     if s.motion_boost.take().is_some() {
-        // SAFETY: our window's timer, on this thread.
-        let _ = unsafe { KillTimer(Some(hwnd), TIMER_BOOST) };
+        kill_timer(hwnd, TIMER_BOOST);
         let mut gate = s.boost_gate.get();
         gate.note_boost_dropped(s.sample_boost_comp(gate.target_key()));
         s.boost_gate.set(gate);
@@ -1319,11 +1309,21 @@ pub(super) fn make_chrome(
     }
 }
 
-/// The window's scale, in percent.
-pub(super) fn scale_of(hwnd: HWND) -> u32 {
-    // SAFETY: a plain query; a bad handle gives 0.
-    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-    (dpi * 100 + 48) / 96
+fn has_boost(boost: &Cell<Option<snip_render::ClockBoost>>) -> bool {
+    let held = boost.take();
+    let has = held.is_some();
+    boost.set(held);
+    has
+}
+
+fn kill_timer(hwnd: HWND, id: usize) {
+    // SAFETY: our window's timer, on this thread; one not set only makes the call fail.
+    let _ = unsafe { KillTimer(Some(hwnd), id) };
+}
+
+fn release_mouse() {
+    // SAFETY: this releases the calling thread's mouse capture, if any.
+    let _ = unsafe { ReleaseCapture() };
 }
 
 /// The close button's place in the pin window, while the chrome shows it (none on a pin
@@ -1333,8 +1333,12 @@ fn close_button(hwnd: HWND, s: &PinState) -> Option<Rect> {
     let c = chrome.as_ref().filter(|_| !s.closing.get())?;
     // At the view's top-right corner, which a cut view's window may not reach.
     let placed = s.placed.get();
-    pin_close_button(placed.view.size(), scale_of(hwnd), c.layer.small())
-        .map(|b| b.translate(placed.offset.x, placed.offset.y))
+    pin_close_button(
+        placed.view.size(),
+        snip_render::window::frame_scale(hwnd.0 as isize),
+        c.layer.small(),
+    )
+    .map(|b| b.translate(placed.offset.x, placed.offset.y))
 }
 
 /// The pointer is at `client` in the pin: the close button lights or goes dark.
@@ -1567,7 +1571,11 @@ pub(super) fn max_zoom(s: &PinState, anchor: Point) -> f32 {
 /// A pin keeps its physical size on a higher-DPI monitor. If it is already below the
 /// new 48 DIP limit, hold there on a turn out and let each turn in take one step.
 pub(super) fn min_zoom(hwnd: HWND, s: &PinState) -> f32 {
-    pin_min_zoom(s.picture.get(), scale_of(hwnd)).min(s.zoom.get())
+    pin_min_zoom(
+        s.picture.get(),
+        snip_render::window::frame_scale(hwnd.0 as isize),
+    )
+    .min(s.zoom.get())
 }
 
 /// Ctrl+wheel (or a touchpad pinch) moved `delta` units over the pin, with the pointer at
@@ -1641,7 +1649,7 @@ pub(super) fn set_zoom(hwnd: HWND, s: &PinState, zoom: f32, anchor: Point) {
                 None,
                 view.size(),
                 placed.around,
-                scale_of(hwnd),
+                snip_render::window::frame_scale(hwnd.0 as isize),
                 chrome_look(s),
             );
         }
@@ -1784,9 +1792,7 @@ pub(super) fn placed_now(hwnd: HWND, s: &PinState) -> Placed {
     };
     s.placed.set(moved);
     if placed.screen != Rect::default() && moved.screen != placed.screen {
-        let mut gate = s.boost_gate.get();
-        gate.invalidate_display();
-        s.boost_gate.set(gate);
+        s.invalidate_display();
     } else {
         let mut gate = s.boost_gate.get();
         if gate.check_monitor_changed_with(|| s.lookup_monitor(hwnd)) {
@@ -1817,9 +1823,7 @@ fn move_view_traced(
     let placed = place_view(view, screen, margin_of(s), s.zoom.get());
     s.placed.set(placed);
     if was.screen != Rect::default() && placed.screen != was.screen {
-        let mut gate = s.boost_gate.get();
-        gate.invalidate_display();
-        s.boost_gate.set(gate);
+        s.invalidate_display();
     }
     let mut changed = false;
     if placed.offset != was.offset {
@@ -1834,7 +1838,7 @@ fn move_view_traced(
                 None,
                 view.size(),
                 placed.around,
-                scale_of(hwnd),
+                snip_render::window::frame_scale(hwnd.0 as isize),
                 chrome_look(s),
             );
         }
@@ -1874,8 +1878,7 @@ fn move_view_traced(
 /// pin keeps none of the last one's.
 fn kill_timers(hwnd: HWND) {
     for id in TIMERS {
-        // SAFETY: our window's timer, on this thread; one not set only makes the call fail.
-        let _ = unsafe { KillTimer(Some(hwnd), id) };
+        kill_timer(hwnd, id);
     }
 }
 
@@ -1939,20 +1942,9 @@ pub(super) fn zoom_centre(hwnd: HWND, s: &PinState) -> Point {
         }
         most_of(layout, r)
             .and_then(|m| r.intersect(&m.bounds))
-            .map_or(middle, |part| Point {
-                x: part.left + part.width() as i32 / 2,
-                y: part.top + part.height() as i32 / 2,
-            })
+            .map_or(middle, centre)
     })
     .unwrap_or(middle)
-}
-
-/// The middle of `r`.
-pub(super) fn centre(r: Rect) -> Point {
-    Point {
-        x: (r.left + r.right) / 2,
-        y: (r.top + r.bottom) / 2,
-    }
 }
 
 /// The virtual desktop can include gaps. Keep a grip on a real monitor at its
@@ -2007,15 +1999,13 @@ pub(super) fn click_through(hwnd: HWND, s: &PinState, on: bool) {
     set_click_through(hwnd, on || s.hidden.get());
     s.badge_hot.set(false);
     s.badge_down.set(false);
-    // SAFETY: our window's timer, on this thread; one not set only makes the call fail.
-    let _ = unsafe { KillTimer(Some(hwnd), TIMER_TIP) };
+    kill_timer(hwnd, TIMER_TIP);
     hide_hint(s);
     sync_badge(hwnd, s);
     if on {
         cancel_hint(hwnd, s, true);
         cancel_drag(s);
-        // SAFETY: releasing the mouse is harmless when this window does not hold it.
-        let _ = unsafe { ReleaseCapture() };
+        release_mouse();
         s.button_hot.set(false);
         s.button_down.set(false);
         if s.hovered.replace(false) {
@@ -2101,8 +2091,11 @@ pub(super) fn sync_badge(hwnd: HWND, s: &PinState) -> bool {
         return false;
     }
     let placed = s.placed.get();
-    let corner =
-        pin_badge(scale_of(hwnd), c.layer.small()).translate(placed.view.left, placed.view.top);
+    let corner = pin_badge(
+        snip_render::window::frame_scale(hwnd.0 as isize),
+        c.layer.small(),
+    )
+    .translate(placed.view.left, placed.view.top);
     let r = badge_target(&placed, s.screens.borrow().as_ref(), corner);
     let moved = c
         .layer
@@ -2240,24 +2233,16 @@ fn badge_input(hwnd: HWND, s: &PinState, msg: u32, lp: LPARAM) {
                 y: b.top - w.top + p.y,
             });
             if !s.badge_hot.replace(true) {
-                let mut tme = TRACKMOUSEEVENT {
-                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: badge,
-                    dwHoverTime: 0,
-                };
-                // SAFETY: `tme` is a live local, filled in; our window, on this thread; no
-                // callback, so WM_TIMER is posted to it.
+                track_leave(badge);
+                // SAFETY: our window on this thread. With no callback it receives WM_TIMER.
                 unsafe {
-                    let _ = TrackMouseEvent(&mut tme);
                     SetTimer(Some(hwnd), TIMER_TIP, HINT_REST_MS, None);
                 }
             }
         }
         WM_MOUSELEAVE => {
             s.badge_hot.set(false);
-            // SAFETY: our window's timer, on this thread.
-            let _ = unsafe { KillTimer(Some(hwnd), TIMER_TIP) };
+            kill_timer(hwnd, TIMER_TIP);
             hide_hint(s);
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
@@ -2270,8 +2255,7 @@ fn badge_input(hwnd: HWND, s: &PinState, msg: u32, lp: LPARAM) {
             hide_hint(s);
         }
         WM_LBUTTONUP if s.badge_down.replace(false) => {
-            // SAFETY: releasing the mouse is harmless when this window does not hold it.
-            let _ = unsafe { ReleaseCapture() };
+            release_mouse();
             let r = window_rect(badge);
             let p = client_point(lp);
             if p.x >= 0 && p.y >= 0 && p.x < r.width() as i32 && p.y < r.height() as i32 {
@@ -2405,9 +2389,7 @@ fn destroyed(s: &PinState) {
 fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     if snip_win::invalidate_monitors_if_changed(msg, wp.0) {
         s.screens.replace(None);
-        let mut gate = s.boost_gate.get();
-        gate.invalidate_display();
-        s.boost_gate.set(gate);
+        s.invalidate_display();
     }
     let id = s.id.get();
     if is_close_request(msg, wp) {
@@ -2437,8 +2419,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
         }
         WM_LBUTTONUP if s.button_down.get() => {
             s.button_down.set(false);
-            // SAFETY: releasing the mouse is harmless when this window does not hold it.
-            let _ = unsafe { ReleaseCapture() };
+            release_mouse();
             let over = close_button(hwnd, s).is_some_and(|b| b.contains(client_point(lp)));
             if over {
                 start_close(hwnd, s);
@@ -2461,9 +2442,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
                 s.screens.replace(layout);
             }
             let offset = placed_now(hwnd, s).offset;
-            // SAFETY: our window.
-            let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-            let scale = (dpi * 100 + 48) / 96;
+            let scale = snip_render::window::frame_scale(hwnd.0 as isize);
             s.grab.set(Some(Drag {
                 at: Point {
                     x: press.x - offset.x,
@@ -2483,7 +2462,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             // Every move with no leave asked for asks for one, hovered or not: this window
             // has the pointer now, so Windows tracks it here.
             if !s.tracked.get() && !s.closing.get() {
-                track_leave(hwnd, s);
+                s.tracked.set(track_leave(hwnd));
             }
             if !s.hovered.get() && !s.closing.get() {
                 let msg_qpc = s.trace_on().then(vblank_guard::qpc_now);
@@ -2493,12 +2472,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
                     boost_motion(hwnd, s, BOOST_MS, false);
                 }
                 sync_chrome(s);
-                let cs = s.trace_on().then(vblank_guard::qpc_now);
-                s.commit("its chrome");
-                let ce = s.trace_on().then(vblank_guard::qpc_now);
-                if s.trace_on() {
-                    s.record_trace(hwnd, PinTraceKind::Hover, msg_qpc, None, cs.zip(ce));
-                }
+                s.traced_commit(hwnd, "its chrome", PinTraceKind::Hover, msg_qpc);
             }
             if let Some(drag) = s.grab.get() {
                 drag_to(hwnd, s, drag, client_point(lp));
@@ -2510,8 +2484,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
         }
         WM_LBUTTONUP => {
             end_drag(hwnd, s);
-            // SAFETY: releasing the mouse is harmless when this window does not hold it.
-            let _ = unsafe { ReleaseCapture() };
+            release_mouse();
             Some(LRESULT(0))
         }
         WM_CAPTURECHANGED => {
@@ -2550,7 +2523,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
                     set_opacity(hwnd, s, percent, false);
                 }
             } else if wp.0 & MK_CONTROL != 0 {
-                wheel_zoom(hwnd, s, delta, screen_point(lp));
+                wheel_zoom(hwnd, s, delta, client_point(lp));
             }
             Some(LRESULT(0))
         }
@@ -2562,7 +2535,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
         WM_CONTEXTMENU if !s.closing.get() && !s.hidden.get() => {
             // From the keyboard (Shift+F10, the menu key) the point is (-1, -1): the menu
             // opens near the pin's top-left corner.
-            let at = screen_point(lp);
+            let at = client_point(lp);
             let at = if at.x == -1 && at.y == -1 {
                 let r = window_rect(hwnd);
                 Point {
@@ -2584,13 +2557,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             } else {
                 NUDGE_PX.0
             };
-            let arrow = match vk {
-                v if v == VK_LEFT.0 => Some((-step, 0)),
-                v if v == VK_RIGHT.0 => Some((step, 0)),
-                v if v == VK_UP.0 => Some((0, -step)),
-                v if v == VK_DOWN.0 => Some((0, step)),
-                _ => None,
-            };
+            let arrow = crate::win_input::arrow_step(vk, step);
             if wp.0 == usize::from(VK_ESCAPE.0) {
                 start_close(hwnd, s);
             } else if let Some((dx, dy)) = arrow.filter(|_| !key_down(VK_CONTROL.0)) {
@@ -2637,8 +2604,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             None
         }
         WM_TIMER if wp.0 == TIMER_HINT => {
-            // SAFETY: our window's timer, on this thread.
-            let _ = unsafe { KillTimer(Some(hwnd), TIMER_HINT) };
+            kill_timer(hwnd, TIMER_HINT);
             if s.hovered.get()
                 && s.grab.get().is_none()
                 && !s.button_down.get()
@@ -2653,8 +2619,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == TIMER_TIP => {
-            // SAFETY: our window's timer, on this thread.
-            let _ = unsafe { KillTimer(Some(hwnd), TIMER_TIP) };
+            kill_timer(hwnd, TIMER_TIP);
             if s.badge_hot.get() && !s.badge_down.get() && s.through.get() && !s.closing.get() {
                 s.note(PinEvent::ThroughTip {
                     id,
@@ -2668,16 +2633,14 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == TIMER_HIDDEN => {
-            // SAFETY: our window's timer, on this thread.
-            let _ = unsafe { KillTimer(Some(hwnd), TIMER_HIDDEN) };
+            kill_timer(hwnd, TIMER_HIDDEN);
             if s.hidden.get() && !s.closing.get() {
                 hide_windows(hwnd, s);
             }
             Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == TIMER_COVER => {
-            // SAFETY: our window's timer, on this thread.
-            let _ = unsafe { KillTimer(Some(hwnd), TIMER_COVER) };
+            kill_timer(hwnd, TIMER_COVER);
             let settled = s.chrome.borrow().as_ref().map(|c| c.layer.settle_cover());
             commit_cover(hwnd, s, settled);
             Some(LRESULT(0))
@@ -2693,8 +2656,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == TIMER_CLOSED => {
-            // SAFETY: our window's timer, on this thread.
-            let _ = unsafe { KillTimer(Some(hwnd), TIMER_CLOSED) };
+            kill_timer(hwnd, TIMER_CLOSED);
             hide_windows(hwnd, s);
             s.notes.borrow_mut().push_back(Note::Gone(id));
             Some(LRESULT(0))
@@ -2709,19 +2671,6 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
     }
 }
 
-/// Asks Windows for a `WM_MOUSELEAVE` once the pointer leaves the window (at once, when it
-/// is not the window under the pointer).
-fn track_leave(hwnd: HWND, s: &PinState) {
-    let mut tme = TRACKMOUSEEVENT {
-        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-        dwFlags: TME_LEAVE,
-        hwndTrack: hwnd,
-        dwHoverTime: 0,
-    };
-    // SAFETY: `tme` is a live local, filled in.
-    s.tracked.set(unsafe { TrackMouseEvent(&mut tme) }.is_ok());
-}
-
 /// The pointer has left the pin: a hint goes, and a hovered pin's glow, button and lift
 /// fade out as they leave.
 fn leave(hwnd: HWND, s: &PinState) {
@@ -2734,13 +2683,8 @@ fn leave(hwnd: HWND, s: &PinState) {
             boost_motion(hwnd, s, BOOST_MS, false);
         }
         sync_chrome(s);
-        let cs = s.trace_on().then(vblank_guard::qpc_now);
-        s.commit("its chrome");
-        let ce = s.trace_on().then(vblank_guard::qpc_now);
-        if s.trace_on() {
-            s.record_trace(hwnd, PinTraceKind::Hover, msg_qpc, None, cs.zip(ce));
-            s.flush_trace();
-        }
+        s.traced_commit(hwnd, "its chrome", PinTraceKind::Hover, msg_qpc);
+        s.flush_trace();
     }
 }
 
@@ -2756,8 +2700,7 @@ pub(super) fn regain_pointer(hwnd: HWND, s: &PinState, pointer: Option<Point>) {
     if s.grab.get().is_some() || s.button_down.get() || s.badge_down.get() {
         // SAFETY: plain query; our window only gives up a capture it holds.
         if unsafe { GetCapture() } == hwnd {
-            // SAFETY: releasing the mouse is harmless when this window does not hold it.
-            let _ = unsafe { ReleaseCapture() };
+            release_mouse();
         }
         end_drag(hwnd, s);
         s.badge_down.set(false);
@@ -2853,15 +2796,14 @@ pub(super) fn start_settle(hwnd: HWND, s: &PinState) {
         s.settle_ticks.set(SETTLE_TICKS);
     } else {
         s.settle_ticks.set(0);
-        track_leave(hwnd, s);
+        s.tracked.set(track_leave(hwnd));
     }
 }
 
 /// Stops the hover's check after a give-back, if it runs.
 fn stop_settle(hwnd: HWND, s: &PinState) {
     if s.settle_ticks.replace(0) != 0 {
-        // SAFETY: our window's timer, on this thread.
-        let _ = unsafe { KillTimer(Some(hwnd), TIMER_SETTLE) };
+        kill_timer(hwnd, TIMER_SETTLE);
     }
 }
 
@@ -2879,7 +2821,7 @@ pub(super) fn settle_hover(hwnd: HWND, s: &PinState, under: Under) -> bool {
     );
     match verdict {
         Settle::Leave => leave(hwnd, s),
-        Settle::Arm => track_leave(hwnd, s),
+        Settle::Arm => s.tracked.set(track_leave(hwnd)),
         Settle::Done => {}
     }
     let left = s.settle_ticks.get().saturating_sub(1);
@@ -2908,8 +2850,7 @@ pub(super) fn made(hwnd: HWND) {
 /// never left looking hovered. A press or drag under way, or that check already running, is
 /// left alone.
 pub(super) fn landed(hwnd: HWND, s: &PinState, under: Under) {
-    // SAFETY: our window's timer, on this thread; one not set only makes the call fail.
-    let _ = unsafe { KillTimer(Some(hwnd), TIMER_LANDED) };
+    kill_timer(hwnd, TIMER_LANDED);
     if s.closing.get() {
         return;
     }
@@ -2922,7 +2863,7 @@ pub(super) fn landed(hwnd: HWND, s: &PinState, under: Under) {
     };
     match verdict {
         Settle::Leave => leave(hwnd, s),
-        Settle::Arm => track_leave(hwnd, s),
+        Settle::Arm => s.tracked.set(track_leave(hwnd)),
         Settle::Done => {}
     }
 }
@@ -2965,13 +2906,8 @@ fn end_drag(hwnd: HWND, s: &PinState) {
     s.boost_gate.set(gate);
     let msg_qpc = s.trace_on().then(vblank_guard::qpc_now);
     sync_chrome(s);
-    let cs = s.trace_on().then(vblank_guard::qpc_now);
-    s.commit("its drop");
-    let ce = s.trace_on().then(vblank_guard::qpc_now);
-    if s.trace_on() {
-        s.record_trace(hwnd, PinTraceKind::DragDrop, msg_qpc, None, cs.zip(ce));
-        s.flush_trace();
-    }
+    s.traced_commit(hwnd, "its drop", PinTraceKind::DragDrop, msg_qpc);
+    s.flush_trace();
     s.note(PinEvent::Moved {
         id: s.id.get(),
         rect: window_rect(hwnd),
@@ -3015,8 +2951,7 @@ fn rest_hint(hwnd: HWND, s: &PinState, client: Point) {
 /// No hint now: its rest is cancelled and, with `fade`, one showing fades out (else the
 /// chrome hides it with the rest).
 fn cancel_hint(hwnd: HWND, s: &PinState, fade: bool) {
-    // SAFETY: our window's timer, on this thread; one not set only makes the call fail.
-    let _ = unsafe { KillTimer(Some(hwnd), TIMER_HINT) };
+    kill_timer(hwnd, TIMER_HINT);
     if fade {
         hide_hint(s);
     } else {
@@ -3074,8 +3009,7 @@ fn drag_to(hwnd: HWND, s: &PinState, mut drag: Drag, client: Point) {
         if drag.out {
             s.grab.set(None);
             // The drag-out takes the mouse itself.
-            // SAFETY: releasing the mouse is harmless when this window does not hold it.
-            let _ = unsafe { ReleaseCapture() };
+            release_mouse();
             s.note(PinEvent::DragOut {
                 id: s.id.get(),
                 at: Point {
@@ -3090,12 +3024,7 @@ fn drag_to(hwnd: HWND, s: &PinState, mut drag: Drag, client: Point) {
         s.drag_boost.set(snip_render::ClockBoost::start());
         set_cursor(IDC_SIZEALL);
         lift(s, true);
-        let cs = s.trace_on().then(vblank_guard::qpc_now);
-        s.commit("its lift");
-        let ce = s.trace_on().then(vblank_guard::qpc_now);
-        if s.trace_on() {
-            s.record_trace(hwnd, PinTraceKind::DragLift, msg_qpc, None, cs.zip(ce));
-        }
+        s.traced_commit(hwnd, "its lift", PinTraceKind::DragLift, msg_qpc);
     }
     let view = placed.view;
     let moved = view.translate(held.x - drag.at.x, held.y - drag.at.y);
@@ -3194,24 +3123,6 @@ fn set_click_through(hwnd: HWND, on: bool) {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
         }
     }
-}
-
-fn key_down(vk: u16) -> bool {
-    // SAFETY: a plain read of this thread's key state.
-    unsafe { GetKeyState(i32::from(vk)) < 0 }
-}
-
-/// A mouse message's point, in the window's client area.
-fn client_point(lp: LPARAM) -> Point {
-    Point {
-        x: i32::from(lp.0 as u16 as i16),
-        y: i32::from((lp.0 >> 16) as u16 as i16),
-    }
-}
-
-/// A wheel or context-menu message's point, on the virtual desktop.
-fn screen_point(lp: LPARAM) -> Point {
-    client_point(lp)
 }
 
 /// Of our windows `hwnds`, the one lowest in the Z order (`None` when there are none or
@@ -3676,7 +3587,12 @@ mod tests {
         assert_eq!(placed.offset, Point { x: -280, y: 0 });
         let button = close_button(hwnd, &s).expect("room for the button");
         let small = s.chrome.borrow().as_ref().unwrap().layer.small();
-        let in_view = pin_close_button(placed.view.size(), scale_of(hwnd), small).unwrap();
+        let in_view = pin_close_button(
+            placed.view.size(),
+            snip_render::window::frame_scale(hwnd.0 as isize),
+            small,
+        )
+        .unwrap();
         assert_eq!(button, in_view.translate(-280, 0));
         assert!(
             button.right <= 120 && button.left >= 0,
@@ -3898,7 +3814,7 @@ mod tests {
             ctrl_wheel(fixed_hwnd, 1, Point { x: 160, y: 140 });
         }
         assert!(
-            !fixed_s.has_motion_boost(),
+            !has_boost(&fixed_s.motion_boost),
             "fixed 240 Hz desktop must not acquire motion_boost on zoom"
         );
         assert_eq!(
@@ -3914,14 +3830,14 @@ mod tests {
         fixed_s.animate.set(true);
         send(fixed_hwnd, WM_MOUSEMOVE, 0, Point { x: 40, y: 40 });
         assert!(
-            !fixed_s.has_motion_boost(),
+            !has_boost(&fixed_s.motion_boost),
             "fixed 240 Hz desktop must not acquire motion_boost on hover"
         );
         send(fixed_hwnd, WM_MOUSELEAVE, 0, Point::default());
-        assert!(!fixed_s.has_motion_boost());
+        assert!(!has_boost(&fixed_s.motion_boost));
         start_close(fixed_hwnd, &fixed_s);
         assert!(
-            !fixed_s.has_motion_boost(),
+            !has_boost(&fixed_s.motion_boost),
             "fixed 240 Hz desktop must not acquire motion_boost on close"
         );
         assert_eq!(fixed_s.boost_timer_arms.get(), 0);
@@ -3929,19 +3845,19 @@ mod tests {
         let (_pins, hwnd, s) = pin(120, 80, Point { x: 100, y: 100 });
         seed_pin_gate(&s, true);
         assert!(
-            !s.has_motion_boost(),
+            !has_boost(&s.motion_boost),
             "idle pin holds no motion clock boost"
         );
 
         // 1. Ctrl+wheel zoom holds motion_boost under VRR and drops it when TIMER_BOOST fires.
         ctrl_wheel(hwnd, 1, Point { x: 160, y: 140 });
         assert!(
-            s.has_motion_boost(),
+            has_boost(&s.motion_boost),
             "Ctrl+wheel zoom must acquire a timed motion clock boost under VRR"
         );
         send(hwnd, WM_TIMER, TIMER_BOOST, Point::default());
         assert!(
-            !s.has_motion_boost(),
+            !has_boost(&s.motion_boost),
             "TIMER_BOOST expiry must drop motion_boost"
         );
 
@@ -3949,35 +3865,35 @@ mod tests {
         //    it acquires motion_boost under VRR and drops it cleanly on TIMER_BOOST.
         send(hwnd, WM_MOUSEMOVE, 0, Point { x: 40, y: 40 });
         assert!(
-            !s.has_motion_boost(),
+            !has_boost(&s.motion_boost),
             "non-animated hover must not acquire motion_boost"
         );
         send(hwnd, WM_MOUSELEAVE, 0, Point::default());
         s.animate.set(true);
         send(hwnd, WM_MOUSEMOVE, 0, Point { x: 40, y: 40 });
         assert!(
-            s.has_motion_boost(),
+            has_boost(&s.motion_boost),
             "animated hover enter must acquire motion_boost under VRR"
         );
         send(hwnd, WM_TIMER, TIMER_BOOST, Point::default());
-        assert!(!s.has_motion_boost());
+        assert!(!has_boost(&s.motion_boost));
         send(hwnd, WM_MOUSELEAVE, 0, Point::default());
         assert!(
-            s.has_motion_boost(),
+            has_boost(&s.motion_boost),
             "animated hover leave must acquire motion_boost under VRR"
         );
         send(hwnd, WM_TIMER, TIMER_BOOST, Point::default());
-        assert!(!s.has_motion_boost());
+        assert!(!has_boost(&s.motion_boost));
 
         // 3. Animated close holds motion_boost during the fade and drops it on TIMER_CLOSED.
         start_close(hwnd, &s);
         assert!(
-            s.has_motion_boost(),
+            has_boost(&s.motion_boost),
             "animated close fade must hold motion_boost under VRR"
         );
         send(hwnd, WM_TIMER, TIMER_CLOSED, Point::default());
         assert!(
-            !s.has_motion_boost(),
+            !has_boost(&s.motion_boost),
             "completed close must drop motion_boost"
         );
 
@@ -3985,26 +3901,26 @@ mod tests {
         let (pins, hwnd, s) = pin(120, 80, Point { x: 100, y: 100 });
         seed_pin_gate(&s, true);
         ctrl_wheel(hwnd, 1, Point { x: 160, y: 140 });
-        assert!(s.has_motion_boost());
+        assert!(has_boost(&s.motion_boost));
         hide(hwnd, &s, false);
-        assert!(!s.has_motion_boost(), "hide must drop motion_boost");
+        assert!(!has_boost(&s.motion_boost), "hide must drop motion_boost");
 
         let w = &pins.pins[0].window;
         w.reset(PinId(77), Size { w: 120, h: 80 }, false);
         fake_screen(&s);
         seed_pin_gate(&s, true);
         ctrl_wheel(hwnd, 1, Point { x: 160, y: 140 });
-        assert!(s.has_motion_boost());
+        assert!(has_boost(&s.motion_boost));
         w.park();
-        assert!(!s.has_motion_boost(), "park must drop motion_boost");
+        assert!(!has_boost(&s.motion_boost), "park must drop motion_boost");
 
         w.reset(PinId(78), Size { w: 120, h: 80 }, false);
         fake_screen(&s);
         seed_pin_gate(&s, true);
         ctrl_wheel(hwnd, 1, Point { x: 160, y: 140 });
-        assert!(s.has_motion_boost());
+        assert!(has_boost(&s.motion_boost));
         w.reset(PinId(79), Size { w: 120, h: 80 }, false);
-        assert!(!s.has_motion_boost(), "reset must drop motion_boost");
+        assert!(!has_boost(&s.motion_boost), "reset must drop motion_boost");
     }
 
     /// A smooth zoom burst under VRR must arm `TIMER_BOOST` once and
@@ -4021,7 +3937,10 @@ mod tests {
         for _ in 0..8 {
             ctrl_wheel(hwnd, 1, Point { x: 160, y: 140 });
         }
-        assert!(s.has_motion_boost(), "VRR zoom burst acquires motion_boost");
+        assert!(
+            has_boost(&s.motion_boost),
+            "VRR zoom burst acquires motion_boost"
+        );
         assert_eq!(
             s.boost_timer_arms.get(),
             1,
@@ -4031,12 +3950,12 @@ mod tests {
         // First TIMER_BOOST tick consumes the extension and keeps boost alive; second drops it.
         send(hwnd, WM_TIMER, TIMER_BOOST, Point::default());
         assert!(
-            s.has_motion_boost(),
+            has_boost(&s.motion_boost),
             "extended boost must survive the first TIMER_BOOST tick"
         );
         send(hwnd, WM_TIMER, TIMER_BOOST, Point::default());
         assert!(
-            !s.has_motion_boost(),
+            !has_boost(&s.motion_boost),
             "idle TIMER_BOOST tick must drop motion_boost"
         );
     }
@@ -4112,7 +4031,7 @@ mod tests {
         }
         ctrl_wheel(hwnd, 1, Point { x: 160, y: 140 });
         assert!(
-            !s.has_motion_boost(),
+            !has_boost(&s.motion_boost),
             "fixed 60 Hz screen must not acquire motion_boost"
         );
         let p60 = s
@@ -4163,11 +4082,11 @@ mod tests {
             "expected ~240 Hz refreshed period after move, got {p240:?}"
         );
         assert!(
-            s.has_motion_boost(),
+            has_boost(&s.motion_boost),
             "90 Hz VRR on 240 Hz screen must acquire motion_boost after same-DPI move from 60 Hz"
         );
         send(hwnd, WM_TIMER, TIMER_BOOST, Point::default());
-        assert!(!s.has_motion_boost());
+        assert!(!has_boost(&s.motion_boost));
     }
 
     /// A 400 px wide pin starting at `[1705, 2105)`
@@ -4271,7 +4190,7 @@ mod tests {
         );
         assert_eq!(s1.placed.get().screen, screen_240);
         assert_eq!(s1.boost_gate.get().monitor, 1);
-        assert!(!s1.has_motion_boost());
+        assert!(!has_boost(&s1.motion_boost));
 
         // Notch 2: window center crosses x=1920 (~1922, now Mon 2!) while Placed.screen stays
         // screen_240. Boost check must run after placement and immediately switch to Mon 2 (240 Hz)
@@ -4312,11 +4231,11 @@ mod tests {
             "steady zoom on Monitor 2 must not re-query refresh rate"
         );
         assert!(
-            s1.has_motion_boost(),
+            has_boost(&s1.motion_boost),
             "stretched 90 Hz Monitor 2 must acquire motion_boost instead of skipping for 64 steps"
         );
         send(hwnd1, WM_TIMER, TIMER_BOOST, Point::default());
-        assert!(!s1.has_motion_boost());
+        assert!(!has_boost(&s1.motion_boost));
 
         // Part 2: fixed_zoom_skips == 64 is ALREADY armed on Monitor 1 before crossing x=1920,
         // and steady same-monitor skip steps perform zero Hz and zero stats queries.
@@ -4339,7 +4258,7 @@ mod tests {
             FIXED_ZOOM_RECHECK_STEPS,
             "two steps on fixed 60 Hz Monitor 1 must arm 64 skips"
         );
-        assert!(!s2.has_motion_boost());
+        assert!(!has_boost(&s2.motion_boost));
         assert_eq!(s2.boost_hz_queries.get(), hz_before_seed + 1);
         assert_eq!(s2.boost_sample_queries.get(), stats_before_seed + 2);
 
@@ -4384,7 +4303,7 @@ mod tests {
             "crossing monitors queries refresh rate exactly once"
         );
         assert_eq!(s2.boost_sample_queries.get(), stats_before_skip + 1);
-        assert!(!s2.has_motion_boost());
+        assert!(!has_boost(&s2.motion_boost));
 
         // Following step on Monitor 2 boosts immediately with 0 extra Hz queries.
         let hz_after_cross = s2.boost_hz_queries.get();
@@ -4392,10 +4311,10 @@ mod tests {
         assert_eq!(s2.boost_hz_queries.get(), hz_after_cross);
         assert_eq!(s2.boost_sample_queries.get(), stats_before_skip + 2);
         assert!(
-            s2.has_motion_boost(),
+            has_boost(&s2.motion_boost),
             "zooming on stretched Monitor 2 after clearing stale skips must acquire motion_boost"
         );
         send(hwnd2, WM_TIMER, TIMER_BOOST, Point::default());
-        assert!(!s2.has_motion_boost());
+        assert!(!has_boost(&s2.motion_boost));
     }
 }

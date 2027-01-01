@@ -216,16 +216,6 @@ pub fn shown_rect(pan: PointF, zoom: Zoom, visible: Size) -> RectF {
     }
 }
 
-/// The pixels a shown rectangle covers, rounded outwards.
-pub fn outer_px(r: RectF) -> Rect {
-    Rect {
-        left: r.left.floor() as i32,
-        top: r.top.floor() as i32,
-        right: r.right.ceil() as i32,
-        bottom: r.bottom.ceil() as i32,
-    }
-}
-
 /// The handle of the crop rectangle shown at `crop` (screen pixels) under `p`: a corner or
 /// side within `reach` pixels of its edge, else the inside, else nothing.
 pub fn crop_handle_at(crop: Rect, p: Point, reach: i32) -> Option<Handle> {

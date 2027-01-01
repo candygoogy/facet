@@ -10,7 +10,6 @@
 
 use snip_geometry::{Layout, Mode, Point};
 use tracing::info;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_LEFT, VK_RIGHT, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
 
 use super::{Press, State};
@@ -26,12 +25,8 @@ impl State {
     /// a flyout open, the colour picker, a stroke under way, or no pointer to read).
     pub(super) fn nudge(&mut self, vk: u16, shift: bool) -> bool {
         let step = if shift { SHIFT_STEP } else { STEP };
-        let (dx, dy) = match vk {
-            v if v == VK_LEFT.0 => (-step, 0),
-            v if v == VK_RIGHT.0 => (step, 0),
-            v if v == VK_UP.0 => (0, -step),
-            v if v == VK_DOWN.0 => (0, step),
-            _ => return false,
+        let Some((dx, dy)) = crate::win_input::arrow_step(vk, step) else {
+            return false;
         };
         let Some(s) = &self.session else { return false };
         if !matches!(s.selection.mode(), Mode::Rectangle | Mode::Freeform)

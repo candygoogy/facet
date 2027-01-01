@@ -12,7 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::{WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
 
 use super::fade::{entrance_curve, exit_curve, fades_out, over_opacity};
 use super::paint::{marks_times, present_decision};
-use super::scan::{centre_of_rect, qr_outline};
+use super::scan::{centre_of_rect as centre_of, qr_outline};
 use super::*;
 use crate::markup::Strip;
 use crate::text_actions::{DRAG_TO_SELECT, redacted_rects};
@@ -350,7 +350,7 @@ fn hide_from_the_desktop(state: &mut State, animations: bool) {
     state.copy_text = |text, reply| reply(record_copy(text));
     state.open_address = record_open;
     // Frames as their signals come: the compositor's timing is the real display's.
-    state.latch.timer = None;
+    state.latch = None;
     // The lens's moments come when a test says ([`State::on_loupe_timer`]), not in the
     // frames' waits.
     state.lens_clock = None;
@@ -952,10 +952,6 @@ thread_local! {
 fn record_open(address: &str) -> bool {
     OPENED.with(|o| o.borrow_mut().push(address.to_owned()));
     true
-}
-
-fn centre_of(r: Rect) -> Point {
-    at((r.left + r.right) / 2, (r.top + r.bottom) / 2)
 }
 
 /// The flyout open, its kind and its items.

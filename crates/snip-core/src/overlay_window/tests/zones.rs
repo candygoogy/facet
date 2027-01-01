@@ -2347,7 +2347,7 @@ fn first_light(overlay: &Overlay, t0: Instant) {
 /// Whether the hover is warm.
 fn warm(overlay: &Overlay) -> bool {
     let state = overlay.state.borrow();
-    state.session.as_ref().unwrap().zones.warm()
+    state.session.as_ref().unwrap().zones.following()
 }
 
 #[test]
@@ -3285,7 +3285,7 @@ fn space_unmute_after_moving_while_muted_lights_where_the_pointer_rested() {
             .as_ref()
             .unwrap()
             .zones
-            .warm()
+            .following()
     );
     // Move to the button while muted, long enough ago to count as rested.
     {

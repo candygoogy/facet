@@ -354,13 +354,22 @@ fn highlighter_ink(c: Color) -> Color {
     }
 }
 
-/// The pixels `r` touches, grown by `by`.
-fn outer(r: RectF, by: f32) -> Rect {
-    Rect {
-        left: (r.left - by).floor() as i32,
-        top: (r.top - by).floor() as i32,
-        right: (r.right + by).ceil() as i32,
-        bottom: (r.bottom + by).ceil() as i32,
+fn corner_monitor(layout: &Layout, bounds: Rect) -> &snip_geometry::Monitor {
+    layout.nearest(Point {
+        x: bounds.right - 1,
+        y: bounds.bottom - 1,
+    })
+}
+
+fn recorded_part<'a>(
+    layout: &'a Layout,
+    bounds: Rect,
+    monitors: &[Rect],
+) -> (&'a snip_geometry::Monitor, Rect) {
+    let m = corner_monitor(layout, bounds);
+    match recording_zone(bounds, monitors) {
+        Some((i, part)) => (layout.monitors().get(i).unwrap_or(m), part),
+        None => (m, bounds),
     }
 }
 
@@ -383,10 +392,7 @@ fn inside(sel: &Selection, p: Point) -> Option<Handle> {
 /// The monitor bounds around `p`, which flyouts stay inside.
 fn monitor_bounds(layout: &Layout, r: Rect) -> Rect {
     layout
-        .nearest(Point {
-            x: (r.left + r.right) / 2,
-            y: (r.top + r.bottom) / 2,
-        })
+        .nearest(crate::overlay_window::centre_of_rect(r))
         .bounds
 }
 
@@ -757,7 +763,7 @@ impl Markup {
     pub(crate) fn frame_area(&self) -> Option<Rect> {
         let o = self.selected_object()?;
         let reach = self.frame_reach();
-        let mut area = outer(bounds(o), reach);
+        let mut area = bounds(o).grow(reach).whole_pixels();
         if let Object::Shape(s) = o {
             let (handle, foot) = rotation_handle(s, self.tools.handle_scale());
             let line = RectF {
@@ -766,7 +772,7 @@ impl Markup {
                 right: handle.x.max(foot.x),
                 bottom: handle.y.max(foot.y),
             };
-            area = area.union(&outer(line, reach));
+            area = area.union(&line.grow(reach).whole_pixels());
         }
         Some(area)
     }
@@ -778,7 +784,7 @@ impl Markup {
         let changed = self.tools.changed_areas();
         let count = changed.len();
         for c in changed {
-            add_part(&mut self.dirty, outer(c, reach), CHANGED_PARTS);
+            add_part(&mut self.dirty, c.grow(reach).whole_pixels(), CHANGED_PARTS);
         }
         self.revision += count as u64;
         let frame_now = self.frame_area();
@@ -1263,10 +1269,11 @@ impl Markup {
         }
         // Include the rotation handle outside the object and any blurs showing it.
         let frame = self.frame_area();
-        let area = self
-            .doc
-            .get(id)
-            .map(|o| outer(covered_reach(&self.doc, id, bounds(o)), self.frame_reach()));
+        let area = self.doc.get(id).map(|o| {
+            covered_reach(&self.doc, id, bounds(o))
+                .grow(self.frame_reach())
+                .whole_pixels()
+        });
         if !self.doc.remove(id) {
             return false;
         }
@@ -1290,11 +1297,7 @@ impl Markup {
     /// corner, its buttons for the tools as they are.
     pub(crate) fn place_toolbar(&mut self, layout: &Layout, bounds: Rect) {
         // The drawing shows on the selection's monitor: its DIPs place the rotation handle.
-        let corner = Point {
-            x: bounds.right - 1,
-            y: bounds.bottom - 1,
-        };
-        let monitor = layout.nearest(corner);
+        let monitor = corner_monitor(layout, bounds);
         let scale = monitor.scale_percent;
         self.caption_shifted = false;
         self.toolbar_monitor = Some((monitor.bounds, scale));
@@ -1339,11 +1342,7 @@ impl Markup {
     /// The toolbar placed for selection `bounds`, and the monitor and gap it was placed
     /// with when that is inside the selection ([`Strip::inside`]).
     fn toolbar_at(&self, layout: &Layout, bounds: Rect) -> (Bar, Option<(Rect, i32)>) {
-        let corner = Point {
-            x: bounds.right - 1,
-            y: bounds.bottom - 1,
-        };
-        let m = layout.nearest(corner);
+        let m = corner_monitor(layout, bounds);
         // The Start bar places itself by the same rule, 8 DIPs from the part recorded (on
         // the monitor holding most of the selection), inside that monitor's work area: the
         // record bar that takes its place does the same.
@@ -1373,16 +1372,8 @@ impl Markup {
         if !self.video {
             return None;
         }
-        let corner = Point {
-            x: bounds.right - 1,
-            y: bounds.bottom - 1,
-        };
-        let m = layout.nearest(corner);
         let monitors: Vec<Rect> = layout.monitors().iter().map(|m| m.bounds).collect();
-        let (m, zone) = match recording_zone(bounds, &monitors) {
-            Some((i, part)) => (layout.monitors().get(i).unwrap_or(m), part),
-            None => (m, bounds),
-        };
+        let (m, zone) = recorded_part(layout, bounds, &monitors);
         let area = (self.work_area)(m.bounds);
         let size = self
             .picked_window
@@ -1404,20 +1395,9 @@ impl Markup {
         bounds: Rect,
         is_window: bool,
     ) -> (Bar, snip_render::RecordBarState) {
-        let corner = Point {
-            x: bounds.right - 1,
-            y: bounds.bottom - 1,
-        };
-        let m = layout.nearest(corner);
         let monitors: Vec<Rect> = layout.monitors().iter().map(|m| m.bounds).collect();
-        let (m, zone) = match recording_zone(bounds, &monitors) {
-            Some((i, part)) => {
-                let m = layout.monitors().get(i).unwrap_or(m);
-                let zone = if is_window { bounds } else { part };
-                (m, zone)
-            }
-            None => (m, bounds),
-        };
+        let (m, part) = recorded_part(layout, bounds, &monitors);
+        let zone = if is_window { bounds } else { part };
         let area = (self.work_area)(m.bounds);
         let state = snip_render::RecordBarState {
             paused: false,
@@ -1645,15 +1625,13 @@ impl Markup {
             ControlId::Shapes => Tool::Shape(self.shape),
             ControlId::AddText if self.labels_enabled => Tool::Text,
             ControlId::Blur => Tool::Blur,
-            ControlId::Undo => {
+            ControlId::Undo | ControlId::Redo => {
                 self.close_flyout();
-                let e = self.undo();
-                self.refresh_toolbar();
-                return Some(combine(e));
-            }
-            ControlId::Redo => {
-                self.close_flyout();
-                let e = self.redo();
+                let e = if id == ControlId::Undo {
+                    self.undo()
+                } else {
+                    self.redo()
+                };
                 self.refresh_toolbar();
                 return Some(combine(e));
             }
@@ -1716,27 +1694,29 @@ impl Markup {
     /// `None` when there is no toolbar (no selection yet) or on the Record side: the key
     /// does nothing.
     pub(crate) fn choose_blur(&mut self, layout: &Layout) -> Option<Effect> {
-        if self.video {
-            return None;
-        }
-        self.shown_toolbar()?;
-        if self.tools.tool() == Tool::Blur && !self.scan_text_on() {
-            return Some(Effect::None);
-        }
-        self.click_toolbar(ControlId::Blur, layout)
+        self.choose_toolbar_tool(Tool::Blur, ControlId::Blur, layout)
     }
 
     /// Ctrl+W: the Select tool becomes active (it stays so when it is). `None` when there
     /// is no toolbar (no selection yet) or on the Record side: the key does nothing.
     pub(crate) fn choose_select(&mut self, layout: &Layout) -> Option<Effect> {
+        self.choose_toolbar_tool(Tool::Select, ControlId::Select, layout)
+    }
+
+    fn choose_toolbar_tool(
+        &mut self,
+        tool: Tool,
+        button: ControlId,
+        layout: &Layout,
+    ) -> Option<Effect> {
         if self.video {
             return None;
         }
         self.shown_toolbar()?;
-        if self.tools.tool() == Tool::Select && !self.scan_text_on() {
+        if self.tools.tool() == tool && !self.scan_text_on() {
             return Some(Effect::None);
         }
-        self.click_toolbar(ControlId::Select, layout)
+        self.click_toolbar(button, layout)
     }
 
     /// Opens the flyout of toolbar button `id`.
@@ -1985,7 +1965,9 @@ impl Markup {
             strength,
             ..*b
         });
-        let area = outer(covered_reach(&self.doc, id, b.rect), self.frame_reach());
+        let area = covered_reach(&self.doc, id, b.rect)
+            .grow(self.frame_reach())
+            .whole_pixels();
         let done = if again {
             self.doc.replace_again(id, new)
         } else {

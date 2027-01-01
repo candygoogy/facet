@@ -1029,7 +1029,7 @@ fn highlight_change_releases_armed_hover_latch_and_paints_immediately() {
     {
         let mut state = overlay.state.borrow_mut();
         assert!(state.hover_latches());
-        state.latch.timer = LatchTimer::new();
+        state.latch = LatchTimer::new();
         let w = &mut state.windows[0];
         w.signal_taken = true;
         w.stale = true;
@@ -1331,57 +1331,6 @@ fn approaching_edge_watch(from: Point, to: Point) -> crate::pointer_watch::Point
 }
 
 #[test]
-fn dcomp_only_zone_flight_does_not_hover_latch_on_compositor_clock() {
-    let bounds = rect(0, 0, 1280, 720);
-    let (mut overlay, layout) = hidden_overlay(bounds, true);
-    {
-        let mut state = overlay.state.borrow_mut();
-        state.monitor_hz = |_| Some(CONTROLLED_HZ);
-        state.compositor_clock = |_| controlled_compositor_clock();
-    }
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, below_the_bar(), Mode::Window, true)
-        .unwrap();
-    settle_frames(&mut overlay);
-    end_fades(&mut overlay);
-    POINTER.with(|p| p.set(Some(at(300, 550))));
-    overlay.state.borrow_mut().pointer_now = test_pointer;
-    overlay.state.borrow_mut().on_move(at(300, 550), false);
-    settle_windows(&mut overlay);
-    // Cross onto the right window: starts a pure DComp zone-line flight (`!marks_waiting`).
-    POINTER.with(|p| p.set(Some(at(1200, 550))));
-    overlay.state.borrow_mut().on_move(at(1200, 550), false);
-    {
-        let mut state = overlay.state.borrow_mut();
-        state.latch.timer = LatchTimer::new();
-        assert!(state.latch.timer.is_some(), "high-res latch timer");
-        state.hover_watch = Some(approaching_edge_watch(at(700, 550), at(1200, 550)));
-        assert!(state.hover_latches(), "precondition: pointer nearing edge");
-        let w = &state.windows[0];
-        assert!(w.stale);
-        assert!(!w.marks_waiting);
-        assert!(w.latch.is_none());
-    }
-    let clock = compositor_clock_signal();
-    overlay.on_frame(Some(clock));
-    let state = overlay.state.borrow();
-    assert!(
-        state.windows[0].latch.is_none(),
-        "DComp-only zone flight must commit on the compositor clock without arming a hover latch"
-    );
-    assert_eq!(
-        state.session.as_ref().unwrap().hover_latched,
-        0,
-        "DComp-only zone flight must not count as hover_latched"
-    );
-    assert!(
-        state.windows[0].hover_check.is_some(),
-        "controlled compositor clock must have headroom to arm the non-blocking late pointer check"
-    );
-}
-
-#[test]
 fn late_hover_pointer_check_recommits_only_on_crossing() {
     let bounds = rect(0, 0, 1280, 720);
     let left = rect(40, 400, 600, 700);
@@ -1424,15 +1373,14 @@ fn late_hover_pointer_check_recommits_only_on_crossing() {
         overlay.state.borrow_mut().on_move(at(1200, 550), false);
         let timer_handle = {
             let mut state = overlay.state.borrow_mut();
-            state.latch.timer = LatchTimer::new();
+            state.latch = LatchTimer::new();
             state.hover_watch = Some(approaching_edge_watch(at(700, 550), at(1200, 550)));
             assert!(state.hover_latches(), "precondition: pointer nearing edge");
-            state
-                .latch
-                .timer
-                .as_ref()
-                .expect("high-res latch timer")
-                .handle()
+            let w = &state.windows[0];
+            assert!(w.stale);
+            assert!(!w.marks_waiting);
+            assert!(w.latch.is_none());
+            state.latch.as_ref().expect("high-res latch timer").handle()
         };
 
         // 1) Compositor clock commits the flight early without blocking `w.latch`, AND arms
@@ -1441,6 +1389,11 @@ fn late_hover_pointer_check_recommits_only_on_crossing() {
         overlay.on_frame(Some(clock));
         {
             let state = overlay.state.borrow();
+            assert_eq!(
+                state.session.as_ref().unwrap().hover_latched,
+                0,
+                "DComp-only zone flight must not count as hover_latched"
+            );
             assert!(
                 state.windows[0].latch.is_none(),
                 "DComp flight must commit early without a blocking latch (unfocused={unfocused})"
@@ -1450,7 +1403,7 @@ fn late_hover_pointer_check_recommits_only_on_crossing() {
                 "late pointer check must set hover_check near an edge (unfocused={unfocused})"
             );
             assert!(
-                state.latch.timer.as_ref().unwrap().armed().is_some(),
+                state.latch.as_ref().unwrap().armed().is_some(),
                 "late pointer check must arm the latch timer near an edge (unfocused={unfocused})"
             );
         }
@@ -1490,7 +1443,7 @@ fn late_hover_pointer_check_recommits_only_on_crossing() {
                 "fired late pointer check must clear hover_check (unfocused={unfocused})"
             );
             assert!(
-                state.latch.timer.as_ref().unwrap().armed().is_none(),
+                state.latch.as_ref().unwrap().armed().is_none(),
                 "fired late pointer check must disarm the latch timer (unfocused={unfocused})"
             );
         }
@@ -1510,7 +1463,7 @@ fn late_hover_pointer_check_recommits_only_on_crossing() {
                 "late check must re-arm hover_check on next compositor clock (unfocused={unfocused})"
             );
             assert!(
-                state.latch.timer.as_ref().unwrap().armed().is_some(),
+                state.latch.as_ref().unwrap().armed().is_some(),
                 "late check must re-arm on next compositor clock (unfocused={unfocused})"
             );
         }
@@ -1572,7 +1525,7 @@ fn late_hover_pointer_check_recommits_only_on_crossing() {
                 "VRR rate mismatch must leave hover_check unarmed (unfocused={unfocused})"
             );
             assert!(
-                state.latch.timer.as_ref().unwrap().armed().is_none(),
+                state.latch.as_ref().unwrap().armed().is_none(),
                 "VRR rate mismatch must skip arming the late pointer check (unfocused={unfocused})"
             );
         }

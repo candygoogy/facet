@@ -1,6 +1,7 @@
 //! The overlay's Record side.
 
 use super::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_RIGHT;
 
 /// On the Record side, a released selection shows the Start bar where Quick markup's
 /// toolbar goes (Quick markup off: no copy on release), a press inside it draws nothing,

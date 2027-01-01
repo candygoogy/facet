@@ -5,6 +5,7 @@
 // A test program: unwrapping is how it reports failure.
 #![allow(clippy::unwrap_used)]
 
+use super::editor::lparam;
 use std::sync::Arc;
 
 use snip_core::{PinEvent, PinManager, PinOptions};
@@ -22,10 +23,6 @@ fn pattern(w: u32, h: u32) -> Bitmap {
         px.copy_from_slice(&[(i % 256) as u8, 0x40, 0x80, 0xff]);
     }
     b
-}
-
-fn lparam(p: Point) -> LPARAM {
-    LPARAM((((p.y as u16 as u32) << 16) | (p.x as u16 as u32)) as isize)
 }
 
 fn rect(left: i32, top: i32, w: i32, h: i32) -> Rect {
@@ -393,7 +390,7 @@ fn the_pin_hint_shows_until_a_pin_is_zoomed() {
 }
 
 /// The window's rect on the virtual desktop.
-fn window_of(hwnd: HWND) -> Rect {
+pub(super) fn window_of(hwnd: HWND) -> Rect {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
     let mut r = RECT::default();
@@ -713,10 +710,8 @@ fn pin_click_through_toggles_the_window_style_and_back() {
 /// there asks for the badge's tooltip, and a click there takes the mouse back.
 #[test]
 fn a_click_on_a_click_through_pins_badge_turns_it_back() {
-    use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, HTCLIENT, WM_NCHITTEST, WM_TIMER,
-        WS_EX_TRANSPARENT,
+        GWL_EXSTYLE, GetWindowLongPtrW, HTCLIENT, WM_NCHITTEST, WM_TIMER, WS_EX_TRANSPARENT,
     };
     snip_win::set_dpi_awareness().unwrap();
     let renderer = Renderer::new(Backend::Hardware).unwrap();
@@ -729,10 +724,9 @@ fn a_click_on_a_click_through_pins_badge_turns_it_back() {
     pins.set_click_through(id, true);
     pins.take_events();
     let badge = HWND(pins.badge_hwnd(id).unwrap() as *mut core::ffi::c_void);
-    let mut r = RECT::default();
+    let r = window_of(badge);
     // SAFETY: plain queries and messages to our own hidden windows, on their thread.
     unsafe {
-        GetWindowRect(badge, &mut r).unwrap();
         // Over the pin's top-left corner, where the badge is.
         assert!(
             r.left < 300 && r.top < 200 && r.right > 300 && r.bottom > 200,
@@ -788,8 +782,6 @@ fn a_click_on_a_click_through_pins_badge_turns_it_back() {
 /// keeps holding the same point of the picture: no jump at the next move, no snap back.
 #[test]
 fn a_zoom_during_a_drag_neither_jumps_nor_snaps_back() {
-    use windows::Win32::Foundation::RECT;
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
     snip_win::set_dpi_awareness().unwrap();
     let renderer = Renderer::new(Backend::Hardware).unwrap();
     let mut pins = PinManager::new(PinOptions {
@@ -801,12 +793,6 @@ fn a_zoom_during_a_drag_neither_jumps_nor_snaps_back() {
         .pin_bitmap(&renderer, &pattern(200, 100), Point { x: 300, y: 200 })
         .unwrap();
     let hwnd = HWND(pins.hwnd(id).unwrap() as *mut core::ffi::c_void);
-    let window = || {
-        let mut r = RECT::default();
-        // SAFETY: a plain query of our own window.
-        unsafe { GetWindowRect(hwnd, &mut r) }.unwrap();
-        rect(r.left, r.top, r.right - r.left, r.bottom - r.top)
-    };
     let grab = Point { x: 50, y: 50 };
     // SAFETY: messages to our own hidden window, on its thread.
     unsafe {
@@ -814,13 +800,13 @@ fn a_zoom_during_a_drag_neither_jumps_nor_snaps_back() {
         let moved = Point { x: 60, y: 50 };
         SendMessageW(hwnd, WM_MOUSEMOVE, Some(WPARAM(1)), Some(lparam(moved)));
     }
-    assert_eq!(window(), rect(310, 200, 200, 100));
+    assert_eq!(window_of(hwnd), rect(310, 200, 200, 100));
     // The pointer is at (360, 250) on the desktop; a notch out there.
     let pointer = Point { x: 360, y: 250 };
     wheel(hwnd, -1, true, pointer);
     let zoomed = pins.rect(id).unwrap();
     assert!(zoomed.width() < 200);
-    assert_eq!(window(), zoomed, "the window is the pin's own");
+    assert_eq!(window_of(hwnd), zoomed, "the window is the pin's own");
     // SAFETY: messages to our own hidden window, on its thread.
     unsafe {
         let still = Point {
@@ -829,7 +815,7 @@ fn a_zoom_during_a_drag_neither_jumps_nor_snaps_back() {
         };
         SendMessageW(hwnd, WM_MOUSEMOVE, Some(WPARAM(1)), Some(lparam(still)));
         assert_eq!(
-            window(),
+            window_of(hwnd),
             zoomed,
             "the pointer did not move: neither did the pin"
         );

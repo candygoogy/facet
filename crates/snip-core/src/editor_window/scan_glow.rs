@@ -12,7 +12,6 @@ use snip_render::{
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 use super::{State, grow};
-use crate::editor::outer_px;
 
 /// The glow's timer: the scan has run for [`SCAN_GLOW_DELAY`].
 pub(super) const SCAN_GLOW_TIMER: usize = 0x534E_5347;
@@ -75,7 +74,7 @@ impl State {
             right: c.right - reach,
             bottom: c.bottom - reach,
         };
-        outer_px(self.shown()).intersect(&inner)
+        self.shown().whole_pixels().intersect(&inner)
     }
 
     fn push_glow_area(&mut self) {

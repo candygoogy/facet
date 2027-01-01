@@ -4,13 +4,41 @@
 use snip_geometry::Point;
 use std::sync::{Arc, OnceLock};
 use tracing::warn;
-use windows::Win32::Foundation::LPARAM;
+use windows::Win32::Foundation::{HWND, LPARAM};
 #[cfg(not(test))]
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_RBUTTON,
+    GetAsyncKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_DOWN, VK_LBUTTON,
+    VK_LEFT, VK_RBUTTON, VK_RIGHT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+
+/// Asks Windows for a `WM_MOUSELEAVE` once the pointer leaves the window (at once, when it
+/// is not the window under the pointer).
+pub(crate) fn track_leave(hwnd: HWND) -> bool {
+    let mut track = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    // SAFETY: `track` is a live, complete TRACKMOUSEEVENT for our window.
+    unsafe { TrackMouseEvent(&mut track) }.is_ok()
+}
+
+pub(crate) fn arrow_step(vk: u16, step: i32) -> Option<(i32, i32)> {
+    match vk {
+        v if v == VK_LEFT.0 => Some((-step, 0)),
+        v if v == VK_RIGHT.0 => Some((step, 0)),
+        v if v == VK_UP.0 => Some((0, -step)),
+        v if v == VK_DOWN.0 => Some((0, step)),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_arrow(vk: u16) -> bool {
+    [VK_LEFT.0, VK_UP.0, VK_RIGHT.0, VK_DOWN.0].contains(&vk)
+}
 
 /// The mouse messages' flag for the main button held (Windows' `MK_LBUTTON`, in a feature
 /// this crate does not otherwise need).

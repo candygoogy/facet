@@ -103,11 +103,12 @@ use crate::app::CopyEnd;
 use crate::compositor_stats;
 use crate::editor::{
     ArrowMods, AutoCopy, EditorKey, MAX_ZOOM, ZOOM_STEP, Zoom, canvas_area, centred, clamp_pan,
-    crop_handle_at, drag_crop, editor_key, fit_viewport, notches, outer_px, shown_rect,
-    window_size, window_title, zoom_at_slider, zoom_slider_position,
+    crop_handle_at, drag_crop, editor_key, fit_viewport, notches, shown_rect, window_size,
+    window_title, zoom_at_slider, zoom_slider_position,
 };
 use crate::frame_trace::{EditorTrace, EditorTraceKind, EditorTraceRow, EditorTrigger};
 use crate::markup::{InkTrail, Markup, PointerKind, Route, TipTarget, text_tools_for};
+use crate::overlay_window::win;
 use crate::picker::{BarKey, bar_again, bar_key, copy_format, show_colour};
 use crate::scan_state::{self, AfterScan, QuickRedact, ScanState, remove_redactions_at};
 use crate::text_actions::{
@@ -1229,6 +1230,7 @@ type CopyImage = fn(SaveInput, ClipTicket, crate::app::CopyDone);
 
 /// The canvas under an open flyout, painted off-screen once, for the flyout's acrylic.
 struct FlyoutScene {
+    image: Image,
     target: Target,
     /// Where its top-left pixel is in the window.
     origin: Point,
@@ -1239,6 +1241,12 @@ struct FlyoutScene {
 }
 
 impl FlyoutScene {
+    fn behind(&self) -> Behind<'_> {
+        Behind {
+            image: &self.image,
+            origin: self.origin,
+        }
+    }
     /// Where it lies in the window.
     fn area(&self) -> Rect {
         let size = self.target.size();
@@ -1258,8 +1266,8 @@ pub struct Editor {
     share: Option<Box<(u64, snip_win::share::Job)>>,
 }
 
-fn win(context: &'static str) -> impl Fn(windows::core::Error) -> WinError {
-    move |e| WinError::new(context, e.code().0)
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn grow(r: Rect, by: i32) -> Rect {
@@ -2040,25 +2048,18 @@ impl Editor {
         };
         let image = s.image.clone()?;
         let part = s.markup.doc.crop().unwrap_or_else(|| s.full());
-        let view = s.view();
-        let corner = |x: i32, y: i32| {
-            view.point(PointF {
-                x: x as f32,
-                y: y as f32,
-            })
-        };
-        let (a, b) = (corner(part.left, part.top), corner(part.right, part.bottom));
+        let pixels = round_px(s.on_screen(part));
         let mut origin = POINT { x: 0, y: 0 };
         // SAFETY: our window; `origin` is a live local.
         let _ = unsafe { ClientToScreen(s.hwnd, &mut origin) };
         let shown = Rect {
-            left: origin.x + a.x.round() as i32,
-            top: origin.y + a.y.round() as i32,
-            right: origin.x + b.x.round() as i32,
-            bottom: origin.y + b.y.round() as i32,
+            left: origin.x + pixels.left,
+            top: origin.y + pixels.top,
+            right: origin.x + pixels.right,
+            bottom: origin.y + pixels.bottom,
         };
         let shown = if framed.is_some() {
-            outer_px(s.shown()).translate(origin.x, origin.y)
+            s.shown().whole_pixels().translate(origin.x, origin.y)
         } else {
             shown
         };
@@ -2584,18 +2585,12 @@ impl State {
 
     /// The picture point under window pixel `p` (its centre).
     fn picture_at(&self, p: Point) -> PointF {
-        self.view().to_picture(PointF {
-            x: p.x as f32 + 0.5,
-            y: p.y as f32 + 0.5,
-        })
+        self.view().to_picture(crate::markup::centre(p))
     }
 
     /// Whether window pixel `p` shows the picture.
     fn on_picture(&self, p: Point) -> bool {
-        let at = PointF {
-            x: p.x as f32 + 0.5,
-            y: p.y as f32 + 0.5,
-        };
+        let at = crate::markup::centre(p);
         let s = if self.sheet().is_some() {
             self.on_screen(self.visible())
         } else {
@@ -2712,10 +2707,7 @@ impl State {
             return;
         };
         let factor = zoom_at_slider(s.value_at(x), self.fit_zoom().factor);
-        if factor != self.zoom.factor {
-            let (z, pan) = self.zoom.set(factor, self.canvas_centre(), self.pan);
-            self.set_view(z, pan);
-        }
+        self.zoom_slider_to(factor);
     }
 
     /// The arrow keys on the zoom slider: `n` zoom steps (as Ctrl+plus and Ctrl+minus)
@@ -3072,11 +3064,7 @@ impl State {
                         // The settled frame: the picture with its fine interpolation.
                         self.parts.push(self.canvas());
                     }
-                    if self.pacer.is_vrr_active() {
-                        self.pacer.note_burst_settled(
-                            compositor_stats::detailed_counts_for_target(self.pacer.target_key()),
-                        );
-                    }
+                    self.note_burst_settled();
                     if let Some(trace) = &mut self.trace {
                         trace.flush();
                     }
@@ -3280,12 +3268,7 @@ impl State {
         self.pressing = false;
         self.press_boost = None;
         self.pacer.disarm_cooldown();
-        if self.pacer.is_vrr_active() {
-            self.pacer
-                .note_burst_settled(compositor_stats::detailed_counts_for_target(
-                    self.pacer.target_key(),
-                ));
-        }
+        self.note_burst_settled();
         if let Some(trace) = &mut self.trace {
             trace.flush();
         }
@@ -4370,7 +4353,7 @@ impl State {
 
     /// The words that show, and where their part's top-left lies (picture pixels): in
     /// Scan text mode only, outside the crop tool.
-    fn shown_words(&self) -> Option<(&Recognised, &WordLines, Point)> {
+    fn shown_words(&self) -> Option<(&Arc<Recognised>, &Arc<WordLines>, Point)> {
         if !self.markup.scan_text_on() || self.crop.is_some() {
             return None;
         }
@@ -4384,21 +4367,14 @@ impl State {
 
     /// The highlights that show ([`State::shown_words`]), shared, for their fades.
     fn shown_highlights(&self) -> Option<Highlights> {
-        if !self.markup.scan_text_on() || self.crop.is_some() {
-            return None;
-        }
-        match (self.text.state(), self.scan.shared.origin) {
-            (TextState::Ready { text, lines, .. }, Some(origin)) if !text.is_empty() => {
-                Some(Highlights {
-                    words: Arc::clone(text),
-                    lines: Arc::clone(lines),
-                    selected: self.scan.shared.selected,
-                    hovered: self.scan.shared.hovered,
-                    origin,
-                })
-            }
-            _ => None,
-        }
+        let (text, lines, origin) = self.shown_words()?;
+        Some(Highlights {
+            words: Arc::clone(text),
+            lines: Arc::clone(lines),
+            selected: self.scan.shared.selected,
+            hovered: self.scan.shared.hovered,
+            origin,
+        })
     }
 
     /// Where highlights `h` paint, in window pixels: round all their words, in the canvas.
@@ -4657,17 +4633,17 @@ impl State {
         }
         self.scan.chips_for = Some(key);
         let view = self.words_view(origin);
-        let picture = outer_px(self.on_screen(self.visible()));
+        let picture = self.on_screen(self.visible()).whole_pixels();
         let canvas = self.canvas();
         let notice = self.toast_shown().map(|t| t.rest);
         let zoom = self.zoom_chip.as_ref().map(|t| t.rect);
         let hits = self.text.qr();
         let mut obstacles = std::mem::take(&mut self.scan.obstacles);
         obstacles.clear();
-        obstacles.extend(
-            hits.iter()
-                .map(|hit| outer_px(self.on_screen(hit.rect.translate(origin.x, origin.y)))),
-        );
+        obstacles.extend(hits.iter().map(|hit| {
+            self.on_screen(hit.rect.translate(origin.x, origin.y))
+                .whole_pixels()
+        }));
         if let TextState::Ready { text, .. } = self.text.state() {
             obstacles.extend(
                 text.lines
@@ -4904,10 +4880,7 @@ impl State {
         {
             self.paint_picker_scene(area);
         }
-        let scene = self
-            .picker_scene
-            .as_ref()
-            .map(|s| (s.target.as_image(), s.origin));
+        let behind = self.picker_scene.as_ref().map(FlyoutScene::behind);
         let Some(target) = self.target.as_mut() else {
             return;
         };
@@ -4919,12 +4892,7 @@ impl State {
         };
         let (dark, accent) = (self.dark, self.accent);
         let backdrop = &self.picker_backdrop;
-        let behind = || {
-            scene.as_ref().map(|(image, origin)| Behind {
-                image,
-                origin: *origin,
-            })
-        };
+
         let reach = dip_to_px(SHADOW_REACH_DIP, self.scale);
         let place = RectF::from(grow(bar.rect, reach));
         let prepared = target.begin().and_then(|mut p| {
@@ -4934,7 +4902,7 @@ impl State {
             p.clip(place, |p| {
                 p.opacity(0.0, |p| {
                     let settled = Motion::SETTLED;
-                    paint_bar_with(p, &bar, dark, accent, None, &settled, backdrop, behind());
+                    paint_bar_with(p, &bar, dark, accent, None, &settled, backdrop, behind);
                 });
             });
             // Clipped to nothing: the backdrops and shadows are made, nothing is drawn. The
@@ -4942,7 +4910,7 @@ impl State {
             bar.menu.open = true;
             p.clip(nowhere, |p| {
                 let settled = Motion::SETTLED;
-                paint_bar_with(p, &bar, dark, accent, None, &settled, backdrop, behind());
+                paint_bar_with(p, &bar, dark, accent, None, &settled, backdrop, behind);
             });
             p.finish()
         });
@@ -5199,8 +5167,7 @@ impl State {
                 let ms = u32::try_from(end.saturating_duration_since(now).as_millis())
                     .unwrap_or(u32::MAX)
                     .max(1);
-                // SAFETY: our window and timer; setting it again replaces it.
-                unsafe { SetTimer(Some(self.hwnd), CHECK_TIMER, ms, None) };
+                self.arm_timer(CHECK_TIMER, Duration::from_millis(u64::from(ms)));
             }
             None => {
                 // SAFETY: our window and timer.
@@ -5759,11 +5726,7 @@ impl State {
             if let Err(e) = &result {
                 warn!("editor: copy failed: {e}");
             }
-            answers
-                .list
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push((manual, CopyEnd::from(&result)));
+            lock(&answers.list).push((manual, CopyEnd::from(&result)));
             answers.wake(hwnd);
         })
     }
@@ -5774,11 +5737,7 @@ impl State {
         let answers = Arc::clone(&self.answers);
         let hwnd = self.hwnd.0 as isize;
         TextSink::new(move |done| {
-            answers
-                .texts
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(done);
+            lock(&answers.texts).push(done);
             answers.wake(hwnd);
         })
     }
@@ -5798,13 +5757,7 @@ impl State {
         self.row_copies.reap();
         self.frame_answers();
         self.poll_text_copy();
-        let texts: Vec<Done> = std::mem::take(
-            &mut *self
-                .answers
-                .texts
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
+        let texts: Vec<Done> = std::mem::take(&mut *lock(&self.answers.texts));
         for done in texts {
             self.text_done(done);
         }
@@ -5815,13 +5768,7 @@ impl State {
                 return all;
             }
         }
-        let answers = std::mem::take(
-            &mut *self
-                .answers
-                .list
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
+        let answers = std::mem::take(&mut *lock(&self.answers.list));
         for (manual, copied) in answers {
             if let Some(ticket) = manual {
                 match copied {
@@ -5849,13 +5796,7 @@ impl State {
 
     /// Takes the background saves' answers; false when one of them failed.
     fn read_saves(&mut self) -> bool {
-        let saves = std::mem::take(
-            &mut *self
-                .answers
-                .saves
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
+        let saves = std::mem::take(&mut *lock(&self.answers.saves));
         // A newer export may have failed before it could start its writer.
         let newer_failed = self.failed_save && self.saving_to.is_none();
         self.saves_out = self.saves_out.saturating_sub(saves.len());
@@ -6119,10 +6060,7 @@ impl State {
             let pixels = b.clone();
             let job = move || {
                 let _counted = counted;
-                let earlier = earlier
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take();
+                let earlier = lock(&earlier).take();
                 if let Some(earlier) = earlier {
                     let _ = earlier.join();
                 }
@@ -6137,11 +6075,7 @@ impl State {
                     ms = finished.duration_since(started).as_secs_f64() * 1000.0,
                     "editor: encoded and written in the background"
                 );
-                answers
-                    .saves
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push((revision, outcome, finished));
+                lock(&answers.saves).push((revision, outcome, finished));
                 // The file is written even if the window closed in the meantime.
                 answers.wake(hwnd);
             };
@@ -6924,19 +6858,8 @@ impl State {
     }
 
     fn paint_picker_scene(&mut self, area: Rect) {
-        match self.scene_under(area) {
-            Ok(target) => {
-                self.picker_scene = Some(FlyoutScene {
-                    target,
-                    origin: Point {
-                        x: area.left,
-                        y: area.top,
-                    },
-                    key: self.canvas_key(area),
-                    seen: self.under.len(),
-                });
-            }
-            Err(e) => warn!("editor: cannot paint under the colour picker's bar: {e}"),
+        if let Some(scene) = self.panel_scene(area, "colour picker's bar") {
+            self.picker_scene = Some(scene);
         }
     }
 
@@ -6954,20 +6877,7 @@ impl State {
         if self.acrylic
             && let Some(area) = self.toast_scene_area()
         {
-            match self.scene_under(area) {
-                Ok(target) => {
-                    self.toast_scene = Some(FlyoutScene {
-                        target,
-                        origin: Point {
-                            x: area.left,
-                            y: area.top,
-                        },
-                        key: self.canvas_key(area),
-                        seen: self.under.len(),
-                    });
-                }
-                Err(e) => warn!("editor: cannot paint under the toast: {e}"),
-            }
+            self.toast_scene = self.panel_scene(area, "toast");
         }
         #[cfg(test)]
         {
@@ -6977,20 +6887,8 @@ impl State {
             return;
         };
         if let Some(t) = self.toast_shown().map(|t| t.at_rest()) {
-            let nowhere = RectF {
-                left: 0.0,
-                top: 0.0,
-                right: 0.0,
-                bottom: 0.0,
-            };
-            let scene = self
-                .toast_scene
-                .as_ref()
-                .map(|s| (s.target.as_image(), s.origin));
-            let behind = scene.as_ref().map(|(image, origin)| Behind {
-                image,
-                origin: *origin,
-            });
+            let nowhere = RectF::default();
+            let behind = self.toast_scene.as_ref().map(FlyoutScene::behind);
             let prepared = target.begin().and_then(|mut p| {
                 p.clip(nowhere, |p| {
                     paint_bar_toast(p, &t, self.dark, &self.toast_backdrop, behind)
@@ -7354,24 +7252,22 @@ impl State {
         compositor_stats::detailed_counts_for_target(self.pacer.target_key())
     }
 
+    fn note_burst_settled(&mut self) {
+        if self.pacer.is_vrr_active() {
+            self.pacer
+                .note_burst_settled(compositor_stats::detailed_counts_for_target(
+                    self.pacer.target_key(),
+                ));
+        }
+    }
+
     fn sample_for_active_recheck(
         &mut self,
     ) -> (
         Option<snip_render::SwapSample>,
         Option<compositor_stats::DetailedCounts>,
     ) {
-        #[cfg(test)]
-        if let Some(sample) = self.recheck_samples.pop_front() {
-            let swap = if sample.is_none() {
-                self.target.as_ref().and_then(Target::swap_sample)
-            } else {
-                None
-            };
-            return (swap, sample);
-        }
-        self.pacer.check_monitor_changed(self.hwnd);
-        self.pacer.ensure_nominal(self.hwnd);
-        let comp = compositor_stats::detailed_counts_for_target(self.pacer.target_key());
+        let comp = self.sample_for_recheck();
         let swap = if comp.is_none() {
             self.target.as_ref().and_then(Target::swap_sample)
         } else {
@@ -7537,7 +7433,7 @@ impl State {
                     }
                     // The crop tool on or off: the dim over the whole picture.
                     _ => {
-                        let r = grow(outer_px(self.shown()), reach);
+                        let r = grow(self.shown().whole_pixels(), reach);
                         self.under.push(r);
                         self.parts.push(r);
                     }
@@ -8137,11 +8033,8 @@ impl State {
         } else {
             self.pacer.disarm_cooldown();
             self.anim_boost = None;
-            if self.was_animating && self.pacer.is_vrr_active() {
-                self.pacer
-                    .note_burst_settled(compositor_stats::detailed_counts_for_target(
-                        self.pacer.target_key(),
-                    ));
+            if self.was_animating {
+                self.note_burst_settled();
             }
         }
         self.was_animating = self.deferred;
@@ -8195,8 +8088,13 @@ impl State {
     fn flyout_sample(&self, area: Rect) -> Option<FlyoutScene> {
         #[cfg(test)]
         self.flyout_scenes.set(self.flyout_scenes.get() + 1);
+        self.panel_scene(area, "flyout")
+    }
+
+    fn panel_scene(&self, area: Rect, panel: &str) -> Option<FlyoutScene> {
         match self.scene_under(area) {
             Ok(target) => Some(FlyoutScene {
+                image: target.as_image(),
                 target,
                 origin: Point {
                     x: area.left,
@@ -8206,7 +8104,7 @@ impl State {
                 seen: self.under.len(),
             }),
             Err(e) => {
-                warn!("editor: cannot paint under the flyout: {e}");
+                warn!("editor: cannot paint under the {panel}: {e}");
                 None
             }
         }
@@ -8236,25 +8134,13 @@ impl State {
         let Some(f) = self.markup.flyout.clone() else {
             return;
         };
-        let scene = self
-            .flyout_scene
-            .as_ref()
-            .map(|s| (s.target.as_image(), s.origin));
+        let behind = self.flyout_scene.as_ref().map(FlyoutScene::behind);
         let Some(target) = self.target.as_mut() else {
             return;
         };
-        let nowhere = RectF {
-            left: 0.0,
-            top: 0.0,
-            right: 0.0,
-            bottom: 0.0,
-        };
+        let nowhere = RectF::default();
         let (dark, accent) = (self.dark, self.accent);
         let backdrop = &self.backdrop;
-        let behind = scene.as_ref().map(|(image, origin)| Behind {
-            image,
-            origin: *origin,
-        });
         let prepared = target.begin().and_then(|mut p| {
             p.clip(nowhere, |p| {
                 paint_flyout_with(
@@ -8327,14 +8213,7 @@ impl State {
             if let Some(t) = self.toast_shown()
                 && area.intersect(&t.area()).is_some()
             {
-                let scene = self
-                    .toast_scene
-                    .as_ref()
-                    .map(|s| (s.target.as_image(), s.origin));
-                let behind = scene.as_ref().map(|(image, origin)| Behind {
-                    image,
-                    origin: *origin,
-                });
+                let behind = self.toast_scene.as_ref().map(FlyoutScene::behind);
                 p.clip(RectF::from(canvas), |p| {
                     paint_bar_toast(p, &t, self.dark, &self.toast_backdrop, behind);
                 });
@@ -8364,15 +8243,11 @@ impl State {
         if let Some((ghost, e)) = self.picker_leaving.as_ref().and_then(|m| m.bar_ghost(now))
             && area.intersect(&grow(ghost.rect, reach)).is_some()
         {
-            let scene = self
+            let behind = self
                 .picker_scene
                 .as_ref()
                 .filter(|_| self.picker.is_none())
-                .map(|s| (s.target.as_image(), s.origin));
-            let behind = scene.as_ref().map(|(image, origin)| Behind {
-                image,
-                origin: *origin,
-            });
+                .map(FlyoutScene::behind);
             let motion = Motion {
                 bar_entrance: Some(e),
                 ..Motion::SETTLED
@@ -8393,14 +8268,7 @@ impl State {
             && (area.intersect(&grow(k.bar.rect, reach)).is_some()
                 || (k.bar.menu_open() && area.intersect(&grow(k.bar.menu.rect, reach)).is_some()))
         {
-            let scene = self
-                .picker_scene
-                .as_ref()
-                .map(|s| (s.target.as_image(), s.origin));
-            let behind = scene.as_ref().map(|(image, origin)| Behind {
-                image,
-                origin: *origin,
-            });
+            let behind = self.picker_scene.as_ref().map(FlyoutScene::behind);
             paint_bar_with(
                 p,
                 &k.bar,
@@ -8450,7 +8318,7 @@ impl State {
                 framing.map_or_else(|| self.shown(), |pos| pos.sheet),
             ),
         };
-        let shown_px = outer_px(shown);
+        let shown_px = shown.whole_pixels();
         let fade = around.unwrap_or(0.0);
         paint_canvas_faded(p, canvas, shown_px, 1.0 - fade, self.dark, self.scale);
         let spot_time = at.unwrap_or_else(|| self.frame_now());
@@ -8594,7 +8462,7 @@ impl State {
                 && k > 0.0
             {
                 let full = self.full();
-                let (whole, whole_px) = (self.on_screen(full), outer_px(self.on_screen(full)));
+                let (whole, whole_px) = (self.on_screen(full), self.on_screen(full).whole_pixels());
                 let bounds = grow(whole_px, self.px(PICTURE_SHADOW_REACH_DIP));
                 let dim_only = CropLook {
                     dim: 1.0,
@@ -8661,14 +8529,7 @@ impl State {
         if let Some(strip) = self.markup.pinned_format()
             && area.intersect(&grow(strip.rect, reach)).is_some()
         {
-            let scene = self
-                .pinned_scene
-                .as_ref()
-                .map(|s| (s.target.as_image(), s.origin));
-            let behind = scene.as_ref().map(|(image, origin)| Behind {
-                image,
-                origin: *origin,
-            });
+            let behind = self.pinned_scene.as_ref().map(FlyoutScene::behind);
             paint_flyout_with(
                 p,
                 strip,
@@ -8685,15 +8546,11 @@ impl State {
         if let Some((g, t)) = self.flyout_motion.ghost(self.frame_now())
             && area.intersect(&grow(g.rect, reach)).is_some()
         {
-            let scene = self
+            let behind = self
                 .flyout_scene
                 .as_ref()
                 .filter(|_| self.markup.flyout.is_none())
-                .map(|s| (s.target.as_image(), s.origin));
-            let behind = scene.as_ref().map(|(image, origin)| Behind {
-                image,
-                origin: *origin,
-            });
+                .map(FlyoutScene::behind);
             paint_flyout_with(
                 p,
                 &g,
@@ -8715,14 +8572,7 @@ impl State {
                 None => Motion::SETTLED,
             };
             self.flyout_looks.add_to(&mut motion, self.frame_now());
-            let scene = self
-                .flyout_scene
-                .as_ref()
-                .map(|s| (s.target.as_image(), s.origin));
-            let behind = scene.as_ref().map(|(image, origin)| Behind {
-                image,
-                origin: *origin,
-            });
+            let behind = self.flyout_scene.as_ref().map(FlyoutScene::behind);
             paint_flyout_with(
                 p,
                 f,
@@ -11521,7 +11371,7 @@ mod tests {
         assert_eq!(e.toast(), None);
         let s = e.state.borrow();
         let chip = s.shown_chips()[0].rect;
-        let picture = outer_px(s.shown());
+        let picture = s.shown().whole_pixels();
         assert_eq!(chip.top, picture.bottom + s.px(8.0));
         assert!((centre(chip).x - centre(picture).x).abs() <= 1);
         assert_eq!(chip.intersect(&s.canvas()), Some(chip));
@@ -11620,7 +11470,7 @@ mod tests {
         assert_eq!(chips.len(), 1);
         // The fit margin is tight here, so the chip can use the picture below the code.
         let bottom = over(&e, 550.0, 200.0).y;
-        let picture = outer_px(e.state.borrow().shown());
+        let picture = e.state.borrow().shown().whole_pixels();
         assert!(chips[0].rect.top >= bottom, "{:?}", chips[0].rect);
         assert!(chips[0].rect.top <= picture.bottom + e.state.borrow().px(8.0));
         let primary = chips[0].primary.clone().unwrap();
@@ -11838,7 +11688,7 @@ mod tests {
         click(&e, ControlId::AddText);
         let (area, picture) = {
             let s = e.state.borrow();
-            (s.scene_area().unwrap(), outer_px(s.shown()))
+            (s.scene_area().unwrap(), s.shown().whole_pixels())
         };
         let far = Point {
             x: (area.left + area.right) / 2,
@@ -12016,7 +11866,7 @@ mod tests {
         let (area, picture) = {
             let s = e.state.borrow();
             // On a small screen it opens fitted to the width and runs on below the canvas.
-            let picture = outer_px(s.shown()).intersect(&s.canvas()).unwrap();
+            let picture = s.shown().whole_pixels().intersect(&s.canvas()).unwrap();
             (s.toast_scene.as_ref().unwrap().area(), picture)
         };
         // Repaints elsewhere leave it: the pointer over the command row, a stroke far

@@ -69,7 +69,7 @@ fn hwnd(e: &Editor) -> HWND {
     HWND(e.hwnd() as *mut core::ffi::c_void)
 }
 
-fn lparam(p: Point) -> LPARAM {
+pub(super) fn lparam(p: Point) -> LPARAM {
     LPARAM((((p.y as u16 as u32) << 16) | (p.x as u16 as u32)) as isize)
 }
 

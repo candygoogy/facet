@@ -31,8 +31,8 @@ use snip_geometry::{
 };
 use snip_render::Crumb;
 use snip_settings::{MagnifierMode, RectangleZones, ZonesLight};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SetTimer, WM_APP};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{SetTimer, WM_APP};
 
 use super::loupe::{Pace, PaceTune};
 use super::{Activation, HINT_SHOWS, MagneticPixels, Press, Session, State, over_controls};
@@ -57,18 +57,7 @@ impl Session {
             if test_mode {
                 return;
             }
-            // SAFETY: posting to a window of this process is allowed from any thread; to a
-            // window destroyed since, the call fails harmlessly.
-            if unsafe {
-                PostMessageW(
-                    Some(HWND(hwnd as *mut core::ffi::c_void)),
-                    WM_OVERLAY_ZONES,
-                    WPARAM(session),
-                    LPARAM(0),
-                )
-            }
-            .is_err()
-            {
+            if !super::post_overlay(hwnd, WM_OVERLAY_ZONES, session) {
                 failed.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         });
@@ -529,12 +518,6 @@ impl ZoneHover {
     #[cfg(test)]
     pub(super) fn pace(&self) -> &Pace {
         &self.pace
-    }
-
-    /// Whether the hover is warm.
-    #[cfg(test)]
-    pub(super) fn warm(&self) -> bool {
-        self.warm
     }
 
     /// Warm, following the pointer at any speed.

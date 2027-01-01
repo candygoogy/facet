@@ -6,6 +6,7 @@
 //! needs the thread. The worker makes the small picture, writes it, builds the XML and asks
 //! Windows to show it.
 
+use crate::app::ms_since;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -1088,15 +1089,12 @@ thread_local! {
 
 /// Computes the rounded-rect shadow alpha bytes for a `pic_size` (`pw` x `ph`) thumbnail
 /// placed at `(x0, y0)` inside [`HERO`].
-fn build_shadow_alpha(pic_size: Size, x0: u32, y0: u32, coverage: &Coverage) -> CachedShadow {
+fn build_shadow_alpha(pic_size: Size, x0: u32, y0: u32) -> CachedShadow {
     let (pw, ph) = (pic_size.w, pic_size.h);
     let (w, h) = (HERO.w as usize, HERO.h as usize);
     let mut shadow = vec![0f32; w * h];
-    let corner = (coverage.r.ceil() as u32).min(pw).min(ph);
-    let mid_y_start = corner;
-    let mid_y_end = ph.saturating_sub(corner);
-    let mid_x_start = corner;
-    let mid_x_end = pw.saturating_sub(corner);
+    let corner = (hero_radius(pw, ph).ceil() as u32).min(pw).min(ph);
+    let right = corner.max(pw - corner);
     let mut row_lo = h;
     let mut row_hi = 0usize;
     for y in 0..ph {
@@ -1107,19 +1105,12 @@ fn build_shadow_alpha(pic_size: Size, x0: u32, y0: u32, coverage: &Coverage) -> 
         row_lo = row_lo.min(sy);
         row_hi = row_hi.max(sy + 1);
         let row = &mut shadow[sy * w + x0 as usize..][..pw as usize];
-        if y >= mid_y_start && y < mid_y_end {
+        if y >= corner && y < ph - corner {
             row.fill(1.0);
-        } else if mid_x_start < mid_x_end {
-            for x in 0..mid_x_start {
-                row[x as usize] = coverage.at(x, y);
-            }
-            row[mid_x_start as usize..mid_x_end as usize].fill(1.0);
-            for x in mid_x_end..pw {
-                row[x as usize] = coverage.at(x, y);
-            }
         } else {
-            for (x, s) in (0..pw).zip(row) {
-                *s = coverage.at(x, y);
+            row[corner as usize..right as usize].fill(1.0);
+            for x in (0..corner).chain(right..pw) {
+                row[x as usize] = corner_coverage(x, y, pw, ph);
             }
         }
     }
@@ -1208,13 +1199,12 @@ pub(crate) fn hero_picture(capture: &Bitmap) -> Bitmap {
     let (pw, ph) = (pic.size.w, pic.size.h);
     let (x0, y0) = ((HERO.w - pw) / 2, HERO_TOP + (HERO_FIT.h - ph) / 2);
     let w = HERO.w as usize;
-    let coverage = Coverage::new(pw, ph);
     let mut out = Bitmap::new(HERO);
     HERO_SHADOW.with(|slot| {
         let mut guard = slot.borrow_mut();
         let cached = match guard.as_ref() {
             Some(c) if c.size == pic.size => c,
-            _ => guard.insert(build_shadow_alpha(pic.size, x0, y0, &coverage)),
+            _ => guard.insert(build_shadow_alpha(pic.size, x0, y0)),
         };
         if cached.row_lo < cached.row_hi {
             let dst = &mut out.bgra[cached.row_lo * w * 4..cached.row_hi * w * 4];
@@ -1224,49 +1214,26 @@ pub(crate) fn hero_picture(capture: &Bitmap) -> Bitmap {
         }
     });
     // The capture over it, premultiplied "over", its corners rounded. Only the four corner
-    // squares of radius `coverage.r` have coverage below 1.0.
-    let corner = (coverage.r.ceil() as u32).min(pw).min(ph);
-    let mid_y_start = corner;
-    let mid_y_end = ph.saturating_sub(corner);
-    let mid_x_start = corner;
-    let mid_x_end = pw.saturating_sub(corner);
+    // squares of radius `hero_radius(pw, ph)` have coverage below 1.0.
+    let corner = (hero_radius(pw, ph).ceil() as u32).min(pw).min(ph);
+    let right = corner.max(pw - corner);
     let pic_rows = pic.bgra.chunks_exact(pw as usize * 4);
     for (y, pic_row) in (0..ph).zip(pic_rows) {
         let d0 = ((y0 + y) as usize * w + x0 as usize) * 4;
         let out_row = &mut out.bgra[d0..d0 + pw as usize * 4];
-        if y >= mid_y_start && y < mid_y_end {
+        if y >= corner && y < ph - corner {
             composite_full_coverage(out_row, pic_row);
-        } else if mid_x_start < mid_x_end {
-            let lx = mid_x_start as usize * 4;
-            let rx = mid_x_end as usize * 4;
-            for (x, (d, s)) in (0..mid_x_start).zip(
-                out_row[..lx]
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(pic_row[..lx].as_chunks::<4>().0),
-            ) {
-                composite_corner_pixel(d, s, coverage.at(x, y));
-            }
-            composite_full_coverage(&mut out_row[lx..rx], &pic_row[lx..rx]);
-            for (x, (d, s)) in (mid_x_end..pw).zip(
-                out_row[rx..]
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(pic_row[rx..].as_chunks::<4>().0),
-            ) {
-                composite_corner_pixel(d, s, coverage.at(x, y));
-            }
         } else {
-            for (x, (d, s)) in (0..pw).zip(
-                out_row
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(pic_row.as_chunks::<4>().0),
-            ) {
-                composite_corner_pixel(d, s, coverage.at(x, y));
+            let middle = corner as usize * 4..right as usize * 4;
+            composite_full_coverage(&mut out_row[middle.clone()], &pic_row[middle]);
+            let dst = out_row.as_chunks_mut::<4>().0;
+            let src = pic_row.as_chunks::<4>().0;
+            for x in (0..corner).chain(right..pw) {
+                composite_corner_pixel(
+                    &mut dst[x as usize],
+                    &src[x as usize],
+                    corner_coverage(x, y, pw, ph),
+                );
             }
         }
     }
@@ -1290,34 +1257,8 @@ fn round_to_u8(x: f32) -> u8 {
     (whole + u32::from(up)) as u8
 }
 
-/// [`corner_coverage`] for one `w` x `h` rectangle, with the inside (where the rounded
-/// corners do not reach) answered without the distance's square root: the same value, 1.0,
-/// that `corner_coverage` gives there.
-struct Coverage {
-    w: u32,
-    h: u32,
-    r: f32,
-}
-
-impl Coverage {
-    fn new(w: u32, h: u32) -> Coverage {
-        Coverage {
-            w,
-            h,
-            r: HERO_RADIUS.min(w as f32 / 2.0).min(h as f32 / 2.0),
-        }
-    }
-
-    fn at(&self, x: u32, y: u32) -> f32 {
-        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-        let r = self.r;
-        // `corner_coverage` clamps the point to the inner rectangle; a point already in
-        // it is at distance 0, and `r + 0.5` (r >= 0.5) clamps to 1.0.
-        if px >= r && px <= self.w as f32 - r && py >= r && py <= self.h as f32 - r {
-            return 1.0;
-        }
-        corner_coverage(x, y, self.w, self.h)
-    }
+fn hero_radius(w: u32, h: u32) -> f32 {
+    HERO_RADIUS.min(w as f32 / 2.0).min(h as f32 / 2.0)
 }
 
 /// The play badge on a recording's picture: the 2026-12-12 board's 40 DIP disc on its
@@ -1443,7 +1384,7 @@ fn normal_cdf(x: f32) -> f32 {
 /// How much of pixel (`x`, `y`) lies inside a `w` x `h` rectangle with [`HERO_RADIUS`]
 /// corners, 0 to 1 (a half-pixel soft edge on the curves).
 fn corner_coverage(x: u32, y: u32, w: u32, h: u32) -> f32 {
-    let r = HERO_RADIUS.min(w as f32 / 2.0).min(h as f32 / 2.0);
+    let r = hero_radius(w, h);
     let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
     let cx = px.clamp(r, w as f32 - r);
     let cy = py.clamp(r, h as f32 - r);
@@ -1613,10 +1554,6 @@ fn remove_pictures(folder: &Path) {
             let _ = std::fs::remove_file(path);
         }
     }
-}
-
-fn ms_since(t: Instant) -> f64 {
-    t.elapsed().as_secs_f64() * 1000.0
 }
 
 /// Run the production queue with the worker stopped before its first receive.

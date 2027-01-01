@@ -17,7 +17,7 @@ use snip_win::WinError;
 use tracing::{debug, info};
 
 use super::extractor::{
-    extraction_moving, extractor_view, notice_view, scan_glow_view, toast_view,
+    extraction_moving, extractor_view, notice_view, scan_glow_view, session_toast,
 };
 use super::fade::{entrance_curve, exit_curve, over_opacity};
 use super::hint::glide_crumb;
@@ -51,7 +51,7 @@ pub(super) fn frame_drawn(target: &mut Target) -> bool {
 use super::scan::{place_chips, qr_outline};
 use super::{
     Cancel, DIM_TIME, Deferral, EXIT_TIME, Go, PICKER_BAND_MARGIN, PICKER_DIM_TIME, Press, Session,
-    SessionMode, Stage, State, Taker, Window, deferred_name, region_bounds,
+    SessionMode, Stage, State, Taker, Window, deferred_name,
 };
 use crate::frame_pacing::FrameTimes;
 use crate::frame_trace::{self, TraceKind, TraceRow};
@@ -215,6 +215,19 @@ impl State {
         let frame_turns = self.frame_turns;
         let move_at = self.move_at;
         let by_clock = self.move_by_clock;
+        let record_highlight = |timing: &mut crate::frame_pacing::HighlightTiming,
+                                deferred: Option<super::Deferral>,
+                                how: &'static str,
+                                at: Instant| {
+            let (how, from) = match deferred {
+                Some(d) => (deferred_name(d.took), d.moved),
+                None => (how, move_at.unwrap_or(now)),
+            };
+            let delay = at.saturating_duration_since(from);
+            let by_clock = deferred.map_or(by_clock, |d| d.by_clock);
+            timing.record(how, deferred.is_none(), by_clock, delay);
+            (how, by_clock, delay)
+        };
         let turn = self.turn;
         let trace_on = frame_trace::on();
         let shown_check = self.shown_check;
@@ -481,19 +494,7 @@ impl State {
         let scan_glow = scan_glow_view(s, now).filter(|_| !exiting);
         // A message's toast beside its bar (the picker's while picking, its toolbar hidden);
         // not at the exit.
-        let toast = toast_view(
-            s.toast.as_ref(),
-            s.bar.rect,
-            s.markup
-                .shown_toolbar()
-                .filter(|_| !picking)
-                .map(|t| t.rect),
-            s.selection.region().map(region_bounds),
-            s.animations,
-            &self.layout,
-            now,
-        )
-        .filter(|_| !exiting);
+        let toast = session_toast(s, s.toast.as_ref(), &self.layout, now).filter(|_| !exiting);
         // The lasting notice under the capture bar: a window that hides itself from
         // screenshots, or Window mode with no window to pick.
         let notice = notice_view(
@@ -1210,18 +1211,18 @@ impl State {
                     let deferred = w.deferred.take();
                     let prev_latch = w.latch.take();
                     latch_cleared |= prev_latch.is_some();
-                    if s.drag.is_some() {
-                        let paint = painting.elapsed();
-                        let presented = marks_presented.unwrap_or(painting);
-                        let times = FrameTimes {
-                            signal: w.signal_seen,
-                            messages: turn.map_or(0, |t| t.messages),
-                            handling: turn.map_or(Duration::ZERO, |t| t.handling),
-                            paint: presented.saturating_duration_since(painting),
-                            present: present_returned
-                                .map_or(Duration::ZERO, |r| r.saturating_duration_since(presented)),
-                            commit: Duration::ZERO,
-                        };
+                    let drag_paint = s.drag.as_ref().map(|_| painting.elapsed());
+                    let presented = marks_presented.unwrap_or(painting);
+                    let times = FrameTimes {
+                        signal: w.signal_seen,
+                        messages: turn.map_or(0, |t| t.messages),
+                        handling: turn.map_or(Duration::ZERO, |t| t.handling),
+                        paint: presented.saturating_duration_since(painting),
+                        present: present_returned
+                            .map_or(Duration::ZERO, |r| r.saturating_duration_since(presented)),
+                        commit: Duration::ZERO,
+                    };
+                    if let Some(paint) = drag_paint {
                         // Recorded once the bands are committed, with the commit's time.
                         drag_frame = Some((paint, dirty, times));
                         // A move's frame presented without its signal: only on a display in
@@ -1242,14 +1243,8 @@ impl State {
                         s.highlight.record(now, painting.elapsed(), dirty);
                         s.highlight_whole += u32::from(whole);
                         let at = marks_presented.unwrap_or(now);
-                        let (how, from) = match deferred {
-                            Some(d) => (deferred_name(d.took), d.moved),
-                            None => (go.name(), move_at.unwrap_or(now)),
-                        };
-                        let delay = at.saturating_duration_since(from);
-                        let by_clock = deferred.map_or(by_clock, |d| d.by_clock);
-                        s.highlight_timing
-                            .record(how, deferred.is_none(), by_clock, delay);
+                        let (how, by_clock, delay) =
+                            record_highlight(&mut s.highlight_timing, deferred, go.name(), at);
                         debug!(
                             window = index,
                             how,
@@ -1261,21 +1256,7 @@ impl State {
                     // Frames painted while the compositor fades (input, or the bars' own
                     // animations), and the one that starts the fade.
                     if painted && index == s.bar_window && s.pacing.is_some() {
-                        let presented = marks_presented.unwrap_or(painting);
-                        fade_frame = Some((
-                            w.fade.is_some(),
-                            FrameTimes {
-                                signal: w.signal_seen,
-                                messages: turn.map_or(0, |t| t.messages),
-                                handling: turn.map_or(Duration::ZERO, |t| t.handling),
-                                paint: presented.saturating_duration_since(painting),
-                                present: present_returned.map_or(Duration::ZERO, |r| {
-                                    r.saturating_duration_since(presented)
-                                }),
-                                commit: Duration::ZERO,
-                            },
-                            paint_qpc,
-                        ));
+                        fade_frame = Some((w.fade.is_some(), times, paint_qpc));
                     }
                 }
             }
@@ -1336,14 +1317,7 @@ impl State {
                 latch_cleared |= prev_latch.is_some();
                 highlight_painted = true;
                 s.highlight.record(now, Duration::ZERO, 0);
-                let (how, from) = match deferred {
-                    Some(d) => (deferred_name(d.took), d.moved),
-                    None => ("compositor", move_at.unwrap_or(now)),
-                };
-                let delay = now.saturating_duration_since(from);
-                let by_clock = deferred.map_or(by_clock, |d| d.by_clock);
-                s.highlight_timing
-                    .record(how, deferred.is_none(), by_clock, delay);
+                record_highlight(&mut s.highlight_timing, deferred, "compositor", now);
             }
             // The light coming in or going: the compositor fades its cover in the same
             // commit as the bands it lies in, with no frame of ours meanwhile. At the exit

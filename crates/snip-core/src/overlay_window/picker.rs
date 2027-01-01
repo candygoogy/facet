@@ -236,10 +236,7 @@ impl State {
     pub(super) fn picker_bar(&mut self) {
         let Some(s) = &mut self.session else { return };
         let Some(p) = s.picker() else { return };
-        let centre = Point {
-            x: (p.capture_bar.rect.left + p.capture_bar.rect.right) / 2,
-            y: (p.capture_bar.rect.top + p.capture_bar.rect.bottom) / 2,
-        };
+        let centre = super::scan::centre_of_rect(p.capture_bar.rect);
         let monitor = self.layout.nearest(centre).clone();
         let on = self.picker_copy_on_click;
         let (color, format, can_return) = (p.color, p.format, p.can_return);

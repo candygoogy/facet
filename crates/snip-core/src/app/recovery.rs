@@ -109,15 +109,7 @@ impl UnsavedRound {
 impl App {
     pub(super) fn defer_sign_out(&mut self, mut round: UnsavedRound) {
         if round.wait_for_save(Instant::now(), || {
-            // SAFETY: our own window on this thread. Dispatch removes this timer.
-            unsafe {
-                SetTimer(
-                    Some(self.hwnd),
-                    SAVE_QUESTION_TIMER,
-                    SESSION_END_LIMIT.as_millis() as u32,
-                    None,
-                ) != 0
-            }
+            self.set_timer(SAVE_QUESTION_TIMER, SESSION_END_LIMIT)
         }) {
             self.unsaved_round = Some(round);
         } else if !self.away() && !self.confirm_loss(LossAction::StillSaving) {

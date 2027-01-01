@@ -333,7 +333,7 @@ impl State {
         }) {
             self.prepare_preview(false);
             self.refresh_panel();
-            self.invalidate_frame();
+            self.spot_dirty();
         }
     }
 
@@ -503,7 +503,7 @@ impl State {
         }
         if produced {
             self.prepare_preview(false);
-            self.invalidate_frame();
+            self.spot_dirty();
         }
     }
 }

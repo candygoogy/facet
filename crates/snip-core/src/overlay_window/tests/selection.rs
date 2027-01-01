@@ -2,6 +2,7 @@
 
 use super::*;
 use snip_render::MarksSet;
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_LEFT;
 
 #[test]
 fn motion_pass_magnetic_marks_fade_evenly() {

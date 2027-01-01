@@ -3,7 +3,6 @@
 use std::time::Duration;
 
 use tracing::info;
-use windows::Win32::System::Performance::QueryPerformanceFrequency;
 
 use super::{Shape, State, cursor_pos, system_cursor};
 use crate::compositor_stats::CompositorSample;
@@ -200,9 +199,7 @@ pub(super) fn log_drag(drag: Option<DragFrames>) {
         let to_ms = |d: Duration| (d.as_secs_f64() * 1_000_000.0).round() / 1000.0;
         let w = s.worst_gap;
         let r = s.refreshes;
-        let mut freq = 0i64;
-        // SAFETY: `freq` is a live local. Once per drag, at its end.
-        let _ = unsafe { QueryPerformanceFrequency(&mut freq) };
+        let freq = crate::vblank_guard::qpc_freq();
         let (refresh_first, refresh_mean) = r.refresh_ms(freq);
         let active_refresh_mean = r.active_refresh_ms(freq);
         let detailed = r.missed > 0 || s.pacing.longest_gap >= Duration::from_millis(12);

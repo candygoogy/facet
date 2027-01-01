@@ -673,7 +673,8 @@ fn a_scan_that_finds_nothing_shows_the_shared_toast_beyond_the_toolbar_away_from
     let state = overlay.state.borrow();
     let s = state.session.as_ref().unwrap();
     let now = Instant::now();
-    let toast = super::super::extractor::session_toast(s, &state.layout, now).unwrap();
+    let toast =
+        super::super::extractor::session_toast(s, s.toast.as_ref(), &state.layout, now).unwrap();
     let toolbar = s.markup.shown_toolbar().unwrap().rect;
     assert_eq!(toast.anchor.bar, toolbar);
     let selection = super::super::region_bounds(s.selection.region().unwrap());

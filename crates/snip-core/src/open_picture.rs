@@ -167,9 +167,7 @@ where
         |_| CountedWork::picture(),
         deadline.saturating_duration_since(Instant::now()),
     ) else {
-        return Reply::Refused {
-            reason: CLOSING.to_owned(),
-        };
+        return crate::ipc_server::refused(CLOSING);
     };
     let still_waiting =
         Arc::new(move || Instant::now() < deadline && peer.as_ref().is_none_or(Client::connected));
@@ -190,22 +188,16 @@ where
             remaining,
         ) {
             Some(Ok(())) => Reply::Ok,
-            Some(Err(None)) => Reply::Refused {
-                reason: OPEN_TIMED_OUT.to_owned(),
-            },
+            Some(Err(None)) => crate::ipc_server::refused(OPEN_TIMED_OUT),
             Some(Err(Some(e))) => {
                 warn!("open: cannot open the editor: {e}");
-                Reply::Refused {
-                    reason: CLOSING.to_owned(),
-                }
+                crate::ipc_server::refused(CLOSING)
             }
-            None => Reply::Refused {
-                reason: if Instant::now() >= deadline {
-                    OPEN_TIMED_OUT.to_owned()
-                } else {
-                    CLOSING.to_owned()
-                },
-            },
+            None => crate::ipc_server::refused(if Instant::now() >= deadline {
+                OPEN_TIMED_OUT
+            } else {
+                CLOSING
+            }),
         },
     )
 }
@@ -225,14 +217,10 @@ where
     O: FnOnce((Weak<Bitmap>, EditorSource, Option<Arc<str>>), Duration, Arc<W>) -> Reply,
 {
     if !still_waiting() {
-        return Reply::Refused {
-            reason: OPEN_TIMED_OUT.to_owned(),
-        };
+        return crate::ipc_server::refused(OPEN_TIMED_OUT);
     }
     let Some(_guard) = try_decode(gate) else {
-        return Reply::Refused {
-            reason: CLOSING.to_owned(),
-        };
+        return crate::ipc_server::refused(CLOSING);
     };
     let (bitmap, source, name) = match decode() {
         Ok(bitmap) => bitmap,
@@ -240,9 +228,7 @@ where
     };
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() || !still_waiting() {
-        return Reply::Refused {
-            reason: OPEN_TIMED_OUT.to_owned(),
-        };
+        return crate::ipc_server::refused(OPEN_TIMED_OUT);
     }
     // Keep the pixels on the waiting thread. A timed-out UI call can stay queued
     // indefinitely, but call_within waits for any call that actually starts.

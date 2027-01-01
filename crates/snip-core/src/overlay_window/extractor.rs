@@ -12,12 +12,13 @@
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
+use super::scan::centre_of_rect as centre_of;
 use snip_geometry::{Layout, Mode, Rect, Selection, dip_to_px};
 use snip_render::{
-    Bar, BarToast, ControlId, ControlState, ExtractorView, MarkupView, Motion, NO_WINDOWS_TEXT,
-    OverlayView, ToastAnchor, ToastKind, ToastMessage, ToastText, bar_toast, dim_for_theme,
-    extractor_bar, extractor_glow, lasting_toast_clock, measure_toast_text, prepare_toast,
-    toast_gone, toast_leaves, toast_moving, toast_side,
+    Bar, BarToast, ControlId, ControlState, ExtractorView, MarkupView, NO_WINDOWS_TEXT,
+    ToastAnchor, ToastKind, ToastMessage, ToastText, bar_toast, extractor_bar, extractor_glow,
+    lasting_toast_clock, measure_toast_text, prepare_toast, toast_gone, toast_leaves, toast_moving,
+    toast_side,
 };
 use snip_text::without_line_breaks;
 
@@ -157,72 +158,34 @@ impl ShownToast {
         self.dismissed
             .map(|d| d.saturating_duration_since(self.since))
     }
-
-    /// Its text measured at `scale` ([`ToastText::rescaled`]).
-    fn text_at(&self, scale: u32) -> ToastText {
-        let (t, at) = self.measured;
-        t.rescaled(at, scale)
-    }
 }
 
-/// The toast of session `s` at `now` ([`toast_view`]).
+/// The toast of session `s` at `now` ([`bar_toast`]).
 pub(super) fn session_toast<'a>(
-    s: &'a Session,
-    layout: &Layout,
-    now: Instant,
-) -> Option<BarToast<'a>> {
-    toast_view(
-        s.toast.as_ref(),
-        s.bar.rect,
-        s.markup
-            .shown_toolbar()
-            .filter(|_| !s.is_picker())
-            .map(|t| t.rect),
-        s.selection.region().map(region_bounds),
-        s.animations,
-        layout,
-        now,
-    )
-}
-
-/// The toast `toast` at `now` ([`bar_toast`]) beside its bar on the monitors of `layout`:
-/// beyond Quick markup's `toolbar` away from the `selection` (or the other way without
-/// room), under the capture `bar`. `None` once it has gone, or its toolbar has.
-pub(super) fn toast_view<'a>(
+    s: &Session,
     toast: Option<&'a ShownToast>,
-    bar: Rect,
-    toolbar: Option<Rect>,
-    selection: Option<Rect>,
-    animations: bool,
     layout: &Layout,
     now: Instant,
 ) -> Option<BarToast<'a>> {
     let t = toast?;
     let (bar, away) = match t.on {
-        ToastOn::Bar => (bar, None),
-        ToastOn::Toolbar => (toolbar?, selection),
+        ToastOn::Bar => (s.bar.rect, None),
+        ToastOn::Toolbar => (
+            s.markup.shown_toolbar().filter(|_| !s.is_picker())?.rect,
+            s.selection.region().map(region_bounds),
+        ),
     };
-    let monitor = layout.nearest(centre_of(bar));
-    let scale = monitor.scale_percent;
-    let text = t.text_at(scale);
-    let anchor = ToastAnchor {
+    message_view(
         bar,
-        side: toast_side(bar, away, monitor.bounds, scale, text),
-    };
-    let message = ToastMessage {
-        kind: t.kind,
-        text: &t.text,
-    };
-    let since = now.saturating_duration_since(t.since);
-    bar_toast(
-        anchor,
-        message,
-        text,
-        monitor.bounds,
-        scale,
-        since,
-        t.dismissed_after(),
-        animations,
+        away,
+        ToastMessage {
+            kind: t.kind,
+            text: &t.text,
+        },
+        t.measured,
+        (now.saturating_duration_since(t.since), t.dismissed_after()),
+        s.animations,
+        layout,
     )
 }
 
@@ -279,19 +242,36 @@ pub(super) fn notice_view<'a>(
     now: Instant,
 ) -> Option<BarToast<'a>> {
     let n = notice?;
+    message_view(
+        bar,
+        None,
+        ToastMessage {
+            kind: n.says.kind,
+            text: &n.says.text,
+        },
+        n.measured,
+        notice_clock(n, now),
+        animations,
+        layout,
+    )
+}
+
+fn message_view<'a>(
+    bar: Rect,
+    away: Option<Rect>,
+    message: ToastMessage<'a>,
+    (text, at): (ToastText, u32),
+    (since, dismissed): (Duration, Option<Duration>),
+    animations: bool,
+    layout: &Layout,
+) -> Option<BarToast<'a>> {
     let monitor = layout.nearest(centre_of(bar));
     let scale = monitor.scale_percent;
-    let (text, at) = n.measured;
     let text = text.rescaled(at, scale);
     let anchor = ToastAnchor {
         bar,
-        side: toast_side(bar, None, monitor.bounds, scale, text),
+        side: toast_side(bar, away, monitor.bounds, scale, text),
     };
-    let message = ToastMessage {
-        kind: n.says.kind,
-        text: &n.says.text,
-    };
-    let (since, dismissed) = notice_clock(n, now);
     bar_toast(
         anchor,
         message,
@@ -318,13 +298,6 @@ fn notice_clock(n: &Notice, now: Instant) -> (Duration, Option<Duration>) {
 fn notice_moving(n: &Notice, now: Instant) -> bool {
     let (since, dismissed) = notice_clock(n, now);
     n.left.is_some() || toast_moving(since, n.says.kind.hold(), dismissed, true)
-}
-
-fn centre_of(r: Rect) -> snip_geometry::Point {
-    snip_geometry::Point {
-        x: (r.left + r.right) / 2,
-        y: (r.top + r.bottom) / 2,
-    }
 }
 
 /// When what a scan found shows: once it is `done`, and no sooner than [`GLOW_HELD`] after
@@ -750,7 +723,7 @@ impl State {
         });
         self.hide_hint();
         if let Some(s) = &self.session {
-            let toast = session_toast(s, &self.layout, now);
+            let toast = session_toast(s, s.toast.as_ref(), &self.layout, now);
             prepare_toasts(s, &mut self.windows, toast);
         }
         self.arm_extract_timer(now);
@@ -866,7 +839,7 @@ impl State {
                 >= toast_leaves(t.hold(), t.dismissed_after(), s.animations)
         {
             // It fades out over the next frames; once gone it is forgotten.
-            if session_toast(s, &self.layout, now).is_none() {
+            if session_toast(s, s.toast.as_ref(), &self.layout, now).is_none() {
                 s.toast = None;
             }
             for w in &mut self.windows {
@@ -966,40 +939,16 @@ fn prepare_toasts(s: &Session, windows: &mut [super::Window], toast: Option<BarT
     let Some(toast) = toast else {
         return;
     };
-    let strip = s.markup.shown_toolbar();
-    for w in windows {
-        if w.monitor.bounds.intersect(&toast.area()).is_none() {
-            continue;
-        }
-        let Some(image) = &w.image else { continue };
-        let view = OverlayView {
-            selection: &s.selection,
-            bar: &s.bar,
-            strip,
-            focus: None,
-            monitor: w.monitor.bounds,
-            dim: dim_for_theme(s.dark),
-            size_label: None,
-            dark: s.dark,
-            accent: s.accent,
-            motion: &Motion::SETTLED,
-            backdrop: &w.backdrop,
-            transparency: s.transparency,
-            exiting: false,
-            markup: MarkupView {
-                toast: Some(toast),
-                ..MarkupView::default()
-            },
-        };
-        let origin = w.monitor.bounds;
-        let prepared = w.marks.target.begin().and_then(|mut p| {
-            p.translate(-origin.left as f32, -origin.top as f32, |p| {
-                prepare_toast(p, image, &view);
-            });
-            p.finish()
-        });
-        if let Err(e) = prepared {
-            warn!("overlay: cannot prepare the toast: {e}");
-        }
-    }
+    super::prepare_on(
+        s,
+        windows,
+        toast.area(),
+        s.markup.shown_toolbar(),
+        MarkupView {
+            toast: Some(toast),
+            ..MarkupView::default()
+        },
+        "toast",
+        prepare_toast,
+    );
 }

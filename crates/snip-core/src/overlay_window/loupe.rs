@@ -262,9 +262,7 @@ impl Pace {
     pub(super) fn forget(&mut self) {
         self.samples.clear();
         self.slow_anchor = 0;
-        self.slow_since = None;
-        self.settled_at = None;
-        self.shown = false;
+        self.disarm();
     }
 
     /// Clears the slow-dwell state before a drag counts (or while the whole selection
@@ -279,10 +277,7 @@ impl Pace {
     /// An arrow key nudged the pointer: slow by definition, the magnifier shows at once.
     /// The positions so far are forgotten, so the nudge's own move reads as no speed.
     pub(super) fn nudge(&mut self) {
-        self.samples.clear();
-        self.slow_anchor = 0;
-        self.slow_since = None;
-        self.settled_at = None;
+        self.forget();
         self.shown = true;
     }
 
@@ -697,7 +692,7 @@ impl State {
             if !self.mouse_ctrl && !self.key_from_hook {
                 self.hold_zone_shortcut();
             }
-            self.drag_ended();
+            self.drag_ended(super::Taker::Input);
         } else if let Some(s) = &mut self.session {
             s.zones.ctrl_at = None;
         }
@@ -757,14 +752,7 @@ impl State {
             self.magnifier_hint_shown = HINT_TIMES;
             self.magnifier_hint_changed = Some(HINT_TIMES);
         }
-        let ours = self.session.as_ref().is_some_and(|s| {
-            s.hint
-                .as_ref()
-                .is_some_and(|(t, _)| t.text.as_ref() == CTRL_HINT)
-        });
-        if ours {
-            self.end_hint_from(true, taker);
-        }
+        self.drag_ended(taker);
         self.redraw_from(taker);
         true
     }
@@ -961,14 +949,14 @@ impl State {
 
     /// The hint about Ctrl, if it shows, fades out: Ctrl was pressed, or the drag it was
     /// about ended.
-    pub(super) fn drag_ended(&mut self) {
+    pub(super) fn drag_ended(&mut self, taker: super::Taker) {
         let ours = self.session.as_ref().is_some_and(|s| {
             s.hint
                 .as_ref()
                 .is_some_and(|(t, _)| t.text.as_ref() == CTRL_HINT)
         });
         if ours {
-            self.end_hint(true);
+            self.end_hint_from(true, taker);
         }
     }
 }

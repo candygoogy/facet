@@ -4,19 +4,20 @@
 // A test program: unwrapping is how it reports failure.
 #![allow(clippy::unwrap_used)]
 
+use super::pin::window_of;
 use std::time::{Duration, Instant};
 
 use snip_capture::Frozen;
 use snip_core::{Overlay, OverlayResult};
 use snip_geometry::{Bitmap, Layout, Mode, Monitor, MonitorId, Rect, Size};
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
     VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetForegroundWindow, GetWindowRect, IsWindowVisible, MSG, PM_REMOVE,
-    PeekMessageW, TranslateMessage,
+    DispatchMessageW, GetForegroundWindow, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW,
+    TranslateMessage,
 };
 
 fn layout(bounds: Rect) -> Layout {
@@ -66,18 +67,6 @@ fn pump_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(2));
     }
     done()
-}
-
-fn window_rect(hwnd: isize) -> Rect {
-    let mut r = RECT::default();
-    // SAFETY: `r` is a live local; the window belongs to this thread.
-    unsafe { GetWindowRect(HWND(hwnd as *mut _), &mut r) }.unwrap();
-    Rect {
-        left: r.left,
-        top: r.top,
-        right: r.right,
-        bottom: r.bottom,
-    }
 }
 
 fn press(vk: u16) {
@@ -135,11 +124,11 @@ fn rebuild_after_layout_change() {
     let mut overlay = Overlay::prepare(&layout(a)).unwrap();
     let handles = overlay.window_handles();
     assert_eq!(handles.len(), 1);
-    assert_eq!(window_rect(handles[0]), a);
+    assert_eq!(window_of(HWND(handles[0] as *mut _)), a);
     overlay.rebuild(&layout(b)).unwrap();
     let handles = overlay.window_handles();
     assert_eq!(handles.len(), 1);
-    assert_eq!(window_rect(handles[0]), b);
+    assert_eq!(window_of(HWND(handles[0] as *mut _)), b);
     assert_eq!(overlay.window_size(0), Some(Size { w: 1024, h: 768 }));
 }
 

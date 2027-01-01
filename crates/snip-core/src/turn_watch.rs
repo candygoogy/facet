@@ -161,7 +161,7 @@ fn add(f: impl FnOnce(&mut Activity)) {
     SINCE.set(a);
 }
 
-/// Before the loop's wait: when it began, while counting.
+/// Before a wait or drain, while counting.
 pub(crate) fn wait_begins() -> Option<Instant> {
     on().then(Instant::now)
 }
@@ -173,12 +173,7 @@ pub(crate) fn wait_ends(began: Option<Instant>) {
     }
 }
 
-/// Before Core's drain: when it began, while counting.
-pub(crate) fn drain_begins() -> Option<Instant> {
-    on().then(Instant::now)
-}
-
-/// After the drain that [`drain_begins`] began.
+/// After the drain that [`wait_begins`] began.
 pub(crate) fn drain_ends(began: Option<Instant>) {
     if let Some(b) = began {
         add(|a| {

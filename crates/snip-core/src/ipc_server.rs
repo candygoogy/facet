@@ -207,26 +207,20 @@ pub(crate) fn answer_client(
         } => ok(app.call(move |a| {
             a.request_screenshot(mode, (delay_seconds > 0).then_some(delay_seconds));
         })),
-        Request::TextExtractor => match app.call(App::open_text_extractor) {
-            Some(true) => Reply::Ok,
-            Some(false) => refused("Text recognition is off in the settings"),
-            None => refused(CLOSING),
-        },
-        Request::PinClipboard => match app.call(App::pin_clipboard) {
-            Some(true) => Reply::Ok,
-            Some(false) => refused("Pin to screen is off in the settings"),
-            None => refused(CLOSING),
-        },
+        Request::TextExtractor => action_reply(app.call(App::open_text_extractor).map(|ok| {
+            ok.then_some(())
+                .ok_or("Text recognition is off in the settings")
+        })),
+        Request::PinClipboard => action_reply(app.call(App::pin_clipboard).map(|ok| {
+            ok.then_some(())
+                .ok_or("Pin to screen is off in the settings")
+        })),
         Request::Shell { args } => {
             let action = match crate::shell_launch::Action::parse(&args) {
                 Ok(action) => action,
                 Err(reason) => return refused(reason),
             };
-            match app.call(move |a| action.run(a, App::external_clip)) {
-                Some(Ok(())) => Reply::Ok,
-                Some(Err(reason)) => refused(reason),
-                None => refused(CLOSING),
-            }
+            action_reply(app.call(move |a| action.run(a, App::external_clip)))
         }
         Request::OpenPicture { path } => {
             crate::open_picture::serve_open_picture(app, Path::new(&path), client())
@@ -235,11 +229,7 @@ pub(crate) fn answer_client(
             crate::open_picture::serve_open_clipboard(app, sequence, client())
         }
         // The overlay on its Record side; Freeform becomes Rectangle there.
-        Request::Record { mode } => match app.call(move |a| a.record_request(mode)) {
-            Some(Ok(())) => Reply::Ok,
-            Some(Err(reason)) => refused(reason),
-            None => refused(CLOSING),
-        },
+        Request::Record { mode } => action_reply(app.call(move |a| a.record_request(mode))),
         // From `facet-video.exe`, on every change of the recording.
         Request::RecordingState { state } => ok(app.call(move |a| a.on_recording_state(state))),
         Request::Pause => ok(app.call(|a| a.on_command(Command::Pause))),
@@ -311,11 +301,12 @@ pub(crate) fn answer_client(
                 status(a)
             })
             .unwrap_or_else(|| refused(CLOSING)),
-        Request::FirstNotification => match app.call(App::send_first_notification) {
-            Some(true) => Reply::Ok,
-            Some(false) => refused("Windows notifications are unavailable"),
-            None => refused(CLOSING),
-        },
+        Request::FirstNotification => {
+            action_reply(app.call(App::send_first_notification).map(|ok| {
+                ok.then_some(())
+                    .ok_or("Windows notifications are unavailable")
+            }))
+        }
         Request::OpenWithStatus { retry } => app
             .call(move |a| Reply::OpenWith {
                 state: a.open_with.status(retry),
@@ -359,7 +350,15 @@ fn update_permission(recording: bool, unsaved: bool) -> Reply {
     }
 }
 
-fn refused(reason: &str) -> Reply {
+fn action_reply(result: Option<Result<(), &str>>) -> Reply {
+    match result {
+        Some(Ok(())) => Reply::Ok,
+        Some(Err(reason)) => refused(reason),
+        None => refused(CLOSING),
+    }
+}
+
+pub(crate) fn refused(reason: &str) -> Reply {
     Reply::Refused {
         reason: reason.to_owned(),
     }

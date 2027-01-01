@@ -409,7 +409,9 @@ fn a_no_text_result_shows_the_shared_toast_under_the_extractor_s_bar() {
     assert_eq!(toast_kind(&overlay), Some(snip_render::ToastKind::Note));
     let state = overlay.state.borrow();
     let s = state.session.as_ref().unwrap();
-    let toast = super::super::extractor::session_toast(s, &state.layout, Instant::now()).unwrap();
+    let toast =
+        super::super::extractor::session_toast(s, s.toast.as_ref(), &state.layout, Instant::now())
+            .unwrap();
     assert_eq!(toast.anchor.bar, s.bar.rect);
     assert_eq!(toast.anchor.side, snip_render::ToastSide::Below);
 }

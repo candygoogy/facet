@@ -19,7 +19,7 @@ fn toast_dismissed(overlay: &Overlay) -> Option<bool> {
 fn toast_showing(overlay: &Overlay) -> bool {
     let state = overlay.state.borrow();
     let s = state.session.as_ref().unwrap();
-    session_toast(s, &state.layout, Instant::now()).is_some()
+    session_toast(s, s.toast.as_ref(), &state.layout, Instant::now()).is_some()
 }
 
 /// Shows a toast beside the bar `on` and lets it come in.

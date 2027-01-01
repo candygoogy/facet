@@ -197,7 +197,7 @@ impl State {
             self.clamp();
             self.spot_view_changed();
         }
-        self.invalidate_frame();
+        self.spot_dirty();
     }
 
     pub(super) fn output_size(&self) -> Size {
@@ -461,12 +461,7 @@ impl State {
             self.stop_frame_motion();
         }
         self.refresh_panel();
-        self.invalidate_frame();
-    }
-
-    fn invalidate_frame(&mut self) {
-        self.parts.push(self.canvas());
-        self.under.push(self.canvas());
+        self.spot_dirty();
     }
 
     fn sample_hue(&mut self, sheet: Sheet) -> Option<f32> {

@@ -8,8 +8,8 @@ use snip_capture::{CaptureError, Frozen, Picture, Readback, start_read_without_p
 use snip_draw::Document;
 use snip_geometry::{Layout, Point, PointF, Rect, RectF, Region, dip_to_px};
 use snip_render::{
-    Chip, ChipsView, ControlId, ControlState, MarkupView, Motion, OverlayView, TOOLBAR_GAP_DIP,
-    TextMenuItem, TextMenuKind, ToastKind, dim_for_theme, place_qr_row,
+    Chip, ChipsView, ControlId, ControlState, MarkupView, TOOLBAR_GAP_DIP, TextMenuItem,
+    TextMenuKind, ToastKind, place_qr_row,
 };
 
 use tracing::{info, warn};
@@ -321,7 +321,10 @@ impl State {
     /// pointer's, in reading order.
     pub(super) fn select_words(&mut self, p: Point, start: bool) {
         let Some(s) = &mut self.session else { return };
-        if s.scan.shared.select_words(&self.text, centre(p), start) {
+        if s.scan
+            .shared
+            .select_words(&self.text, crate::markup::centre(p), start)
+        {
             self.redraw();
         }
     }
@@ -375,10 +378,10 @@ impl State {
         if !s.markup.scan_text_on() || !inside || (extractor && !s.extraction.shown) {
             return false;
         }
-        let Some(kind) = s
-            .scan
-            .shared
-            .open_menu(&self.text, &s.markup.doc, centre(p))
+        let Some(kind) =
+            s.scan
+                .shared
+                .open_menu(&self.text, &s.markup.doc, crate::markup::centre(p))
         else {
             return false;
         };
@@ -621,45 +624,22 @@ fn prepare_chips(s: &Session, windows: &mut [super::Window]) {
     let Some(area) = chips.iter().map(|c| c.rect).reduce(|a, b| a.union(&b)) else {
         return;
     };
-    for w in windows {
-        if w.monitor.bounds.intersect(&area).is_none() {
-            continue;
-        }
-        let Some(image) = &w.image else { continue };
-        let view = OverlayView {
-            selection: &s.selection,
-            bar: &s.bar,
-            strip: s.markup.shown_toolbar(),
-            focus: None,
-            monitor: w.monitor.bounds,
-            dim: dim_for_theme(s.dark),
-            size_label: None,
-            dark: s.dark,
-            accent: s.accent,
-            motion: &Motion::SETTLED,
-            backdrop: &w.backdrop,
-            transparency: s.transparency,
-            exiting: false,
-            markup: MarkupView {
-                chips: Some(ChipsView {
-                    chips,
-                    hovered: None,
-                    outline: None,
-                }),
-                ..MarkupView::default()
-            },
-        };
-        let origin = w.monitor.bounds;
-        let prepared = w.marks.target.begin().and_then(|mut p| {
-            p.translate(-origin.left as f32, -origin.top as f32, |p| {
-                snip_render::prepare_chips(p, image, &view);
-            });
-            p.finish()
-        });
-        if let Err(e) = prepared {
-            warn!("overlay: cannot prepare the QR chips: {e}");
-        }
-    }
+    super::prepare_on(
+        s,
+        windows,
+        area,
+        s.markup.shown_toolbar(),
+        MarkupView {
+            chips: Some(ChipsView {
+                chips,
+                hovered: None,
+                outline: None,
+            }),
+            ..MarkupView::default()
+        },
+        "QR chips",
+        snip_render::prepare_chips,
+    );
 }
 
 /// The code of the QR chip under the pointer, while the chips show: it is outlined.
@@ -670,10 +650,10 @@ pub(super) fn qr_outline(s: &Session) -> Option<Rect> {
         .and_then(|i| s.scan.codes.get(i).copied())
 }
 
-pub(super) fn centre_of_rect(r: Rect) -> Point {
+pub(crate) fn centre_of_rect(r: Rect) -> Point {
     Point {
-        x: (r.left + r.right) / 2,
-        y: (r.top + r.bottom) / 2,
+        x: ((i64::from(r.left) + i64::from(r.right)) / 2) as i32,
+        y: ((i64::from(r.top) + i64::from(r.bottom)) / 2) as i32,
     }
 }
 
@@ -694,14 +674,6 @@ pub(super) fn chip_at(s: &Session, p: Point) -> Option<(&Chip, Option<ControlId>
 /// Shows QR chip button `id` in `state` (pressed, or at rest).
 pub(super) fn chip_look(s: &mut Session, id: ControlId, state: ControlState) {
     scan_state::chip_look(&mut s.scan.chips, id, state);
-}
-
-/// The centre of desktop pixel `p`, in the drawing's coordinates.
-fn centre(p: Point) -> PointF {
-    PointF {
-        x: p.x as f32 + 0.5,
-        y: p.y as f32 + 0.5,
-    }
 }
 
 /// Whether `p` lies inside `region`.

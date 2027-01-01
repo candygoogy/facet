@@ -211,7 +211,27 @@ pub(crate) struct TraceRow {
     pub highlight_right: Option<i32>,
 }
 
-impl TraceRow {
+pub(crate) trait TraceLine {
+    type Session: std::fmt::Debug;
+    const SOURCE: &'static str;
+    const HEADER: &'static str;
+    const ROW_BYTES: usize;
+    fn write_session(session: &Self::Session, freq: i64, out: &mut String);
+    fn number(&mut self, session: &mut Self::Session);
+    fn write_line(&self, out: &mut String);
+}
+
+impl TraceLine for TraceRow {
+    type Session = Vec<u64>;
+    const SOURCE: &str = "overlay";
+    const HEADER: &str = COLUMNS;
+    const ROW_BYTES: usize = 128;
+
+    fn write_session(_: &Self::Session, freq: i64, out: &mut String) {
+        let _ = writeln!(out, "# session qpc_freq={freq}");
+    }
+
+    fn number(&mut self, _: &mut Self::Session) {}
     /// Appends the row's line, with its line end, to `out`.
     fn write_line(&self, out: &mut String) {
         let _ = write!(out, "{},{}", self.window, self.frame);
@@ -242,46 +262,54 @@ impl TraceRow {
     }
 }
 
-/// One overlay session's trace: its lines not yet written, and the file once opened.
 #[derive(Debug)]
-pub(crate) struct FrameTrace {
-    path: &'static Path,
-    /// `QueryPerformanceCounter` ticks a second, for the session's line.
+pub(crate) struct Trace<R: TraceLine> {
+    path: std::borrow::Cow<'static, Path>,
     freq: i64,
     file: Option<File>,
-    /// The file could not be opened or written: the session traces nothing more.
     failed: bool,
-    rows: Vec<TraceRow>,
-    /// Each window's traced frames so far.
-    frames: Vec<u64>,
+    rows: Vec<R>,
+    session: R::Session,
 }
 
+pub(crate) type FrameTrace = Trace<TraceRow>;
+
 impl FrameTrace {
-    /// The trace of a new overlay session; `None` when the trace is off.
-    pub(crate) fn for_session(freq: i64) -> Option<FrameTrace> {
-        Some(FrameTrace {
-            path: path()?,
-            freq,
-            file: None,
-            failed: false,
-            rows: Vec::with_capacity(RESERVE),
-            frames: Vec::new(),
-        })
+    pub(crate) fn for_session(freq: i64) -> Option<Self> {
+        Some(Self::new(path()?.into(), freq, Vec::new(), RESERVE))
     }
 
     /// The number of `window`'s next traced frame.
     pub(crate) fn next_frame(&mut self, window: usize) -> u64 {
-        if self.frames.len() <= window {
-            self.frames.resize(window + 1, 0);
+        if self.session.len() <= window {
+            self.session.resize(window + 1, 0);
         }
-        let n = self.frames[window];
-        self.frames[window] += 1;
+        let n = self.session[window];
+        self.session[window] += 1;
         n
     }
+}
 
-    /// Keeps a frame's line until the next [`FrameTrace::flush`].
-    pub(crate) fn push(&mut self, row: TraceRow) {
+impl<R: TraceLine> Trace<R> {
+    fn new(
+        path: std::borrow::Cow<'static, Path>,
+        freq: i64,
+        session: R::Session,
+        reserve: usize,
+    ) -> Self {
+        Self {
+            path,
+            freq,
+            file: None,
+            failed: false,
+            rows: Vec::with_capacity(reserve),
+            session,
+        }
+    }
+
+    pub(crate) fn push(&mut self, mut row: R) {
         if !self.failed {
+            row.number(&mut self.session);
             self.rows.push(row);
         }
     }
@@ -293,24 +321,24 @@ impl FrameTrace {
             return;
         }
         if let Err(e) = self.write_rows() {
-            warn!(error = %e, "overlay: the frame trace could not be written; it stops");
+            warn!(error = %e, "{}: the frame trace could not be written; it stops", R::SOURCE);
             self.failed = true;
         }
         self.rows.clear();
     }
 
     fn write_rows(&mut self) -> std::io::Result<()> {
-        let mut out = String::with_capacity(self.rows.len() * 128 + COLUMNS.len() + 64);
+        let mut out = String::with_capacity(self.rows.len() * R::ROW_BYTES + R::HEADER.len() + 64);
         if self.file.is_none() {
             let file = OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(self.path)?;
+                .open(&self.path)?;
             if file.metadata()?.len() == 0 {
-                out.push_str(COLUMNS);
+                out.push_str(R::HEADER);
                 out.push('\n');
             }
-            let _ = writeln!(out, "# session qpc_freq={}", self.freq);
+            R::write_session(&self.session, self.freq, &mut out);
             self.file = Some(file);
         }
         for row in &self.rows {
@@ -323,7 +351,7 @@ impl FrameTrace {
     }
 }
 
-impl Drop for FrameTrace {
+impl<R: TraceLine> Drop for Trace<R> {
     fn drop(&mut self) {
         self.flush();
     }
@@ -475,7 +503,44 @@ pub(crate) struct EditorTraceRow {
     pub comp: Option<DetailedCounts>,
 }
 
-impl EditorTraceRow {
+#[derive(Debug)]
+pub(crate) struct WindowTrace<Id> {
+    id: Id,
+    next: u64,
+}
+
+impl<Id, R: TraceLine<Session = WindowTrace<Id>>> Trace<R> {
+    fn with_path(path: PathBuf, freq: i64, id: Id) -> Self {
+        Self::new(
+            path.into(),
+            freq,
+            WindowTrace { id, next: 0 },
+            WINDOW_TRACE_RESERVE,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_path_for_test(path: PathBuf, freq: i64, id: Id) -> Self {
+        Self::with_path(path, freq, id)
+    }
+}
+
+impl TraceLine for EditorTraceRow {
+    type Session = WindowTrace<usize>;
+    const SOURCE: &str = "editor";
+    const HEADER: &str = EDITOR_COLUMNS;
+    const ROW_BYTES: usize = 160;
+
+    fn write_session(s: &Self::Session, freq: i64, out: &mut String) {
+        let _ = writeln!(out, "# editor_session window={} qpc_freq={freq}", s.id);
+    }
+
+    fn number(&mut self, s: &mut Self::Session) {
+        self.window = s.id;
+        self.frame = s.next;
+        s.next += 1;
+    }
+
     fn write_line(&self, out: &mut String) {
         let _ = write!(
             out,
@@ -504,16 +569,7 @@ impl EditorTraceRow {
 }
 
 /// One editor window's per-frame presentation trace.
-#[derive(Debug)]
-pub(crate) struct EditorTrace {
-    path: PathBuf,
-    window: usize,
-    freq: i64,
-    file: Option<File>,
-    failed: bool,
-    rows: Vec<EditorTraceRow>,
-    next_frame: u64,
-}
+pub(crate) type EditorTrace = Trace<EditorTraceRow>;
 
 impl EditorTrace {
     /// Creates a trace for a newly opened editor window when [`EDITOR_TRACE_VAR`] is set;
@@ -525,77 +581,6 @@ impl EditorTrace {
             crate::vblank_guard::qpc_freq(),
             next_editor_window_id(),
         ))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_path_for_test(path: PathBuf, freq: i64, window: usize) -> EditorTrace {
-        Self::with_path(path, freq, window)
-    }
-
-    fn with_path(path: PathBuf, freq: i64, window: usize) -> EditorTrace {
-        EditorTrace {
-            path,
-            window,
-            freq,
-            file: None,
-            failed: false,
-            rows: Vec::with_capacity(WINDOW_TRACE_RESERVE),
-            next_frame: 0,
-        }
-    }
-
-    pub(crate) fn push(&mut self, mut row: EditorTraceRow) {
-        if self.failed {
-            return;
-        }
-        row.window = self.window;
-        row.frame = self.next_frame;
-        self.next_frame += 1;
-        self.rows.push(row);
-    }
-
-    pub(crate) fn flush(&mut self) {
-        if self.rows.is_empty() || self.failed {
-            return;
-        }
-        if let Err(e) = self.write_rows() {
-            warn!(error = %e, "editor: the frame trace could not be written; it stops");
-            self.failed = true;
-        }
-        self.rows.clear();
-    }
-
-    fn write_rows(&mut self) -> std::io::Result<()> {
-        let mut out = String::with_capacity(self.rows.len() * 160 + EDITOR_COLUMNS.len() + 64);
-        if self.file.is_none() {
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)?;
-            if file.metadata()?.len() == 0 {
-                out.push_str(EDITOR_COLUMNS);
-                out.push('\n');
-            }
-            let _ = writeln!(
-                out,
-                "# editor_session window={} qpc_freq={}",
-                self.window, self.freq
-            );
-            self.file = Some(file);
-        }
-        for row in &self.rows {
-            row.write_line(&mut out);
-        }
-        match &mut self.file {
-            Some(file) => file.write_all(out.as_bytes()),
-            None => Ok(()),
-        }
-    }
-}
-
-impl Drop for EditorTrace {
-    fn drop(&mut self) {
-        self.flush();
     }
 }
 
@@ -661,7 +646,22 @@ pub(crate) struct PinTraceRow {
     pub comp: Option<DetailedCounts>,
 }
 
-impl PinTraceRow {
+impl TraceLine for PinTraceRow {
+    type Session = WindowTrace<u64>;
+    const SOURCE: &str = "pin";
+    const HEADER: &str = PIN_COLUMNS;
+    const ROW_BYTES: usize = 160;
+
+    fn write_session(s: &Self::Session, freq: i64, out: &mut String) {
+        let _ = writeln!(out, "# pin_session pin_id={} qpc_freq={freq}", s.id);
+    }
+
+    fn number(&mut self, s: &mut Self::Session) {
+        self.pin_id = s.id;
+        self.event = s.next;
+        s.next += 1;
+    }
+
     fn write_line(&self, out: &mut String) {
         let d = self.dcomp;
         let _ = write!(
@@ -690,16 +690,7 @@ impl PinTraceRow {
 }
 
 /// One pin window's per-event presentation trace.
-#[derive(Debug)]
-pub(crate) struct PinTrace {
-    path: PathBuf,
-    pin_id: u64,
-    freq: i64,
-    file: Option<File>,
-    failed: bool,
-    rows: Vec<PinTraceRow>,
-    next_event: u64,
-}
+pub(crate) type PinTrace = Trace<PinTraceRow>;
 
 impl PinTrace {
     /// Creates a trace for `pin_id` when [`PIN_TRACE_VAR`] is set; `None` otherwise without
@@ -711,77 +702,6 @@ impl PinTrace {
             crate::vblank_guard::qpc_freq(),
             pin_id,
         ))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_path_for_test(path: PathBuf, freq: i64, pin_id: u64) -> PinTrace {
-        Self::with_path(path, freq, pin_id)
-    }
-
-    fn with_path(path: PathBuf, freq: i64, pin_id: u64) -> PinTrace {
-        PinTrace {
-            path,
-            pin_id,
-            freq,
-            file: None,
-            failed: false,
-            rows: Vec::with_capacity(WINDOW_TRACE_RESERVE),
-            next_event: 0,
-        }
-    }
-
-    pub(crate) fn push(&mut self, mut row: PinTraceRow) {
-        if self.failed {
-            return;
-        }
-        row.pin_id = self.pin_id;
-        row.event = self.next_event;
-        self.next_event += 1;
-        self.rows.push(row);
-    }
-
-    pub(crate) fn flush(&mut self) {
-        if self.rows.is_empty() || self.failed {
-            return;
-        }
-        if let Err(e) = self.write_rows() {
-            warn!(error = %e, "pin: the frame trace could not be written; it stops");
-            self.failed = true;
-        }
-        self.rows.clear();
-    }
-
-    fn write_rows(&mut self) -> std::io::Result<()> {
-        let mut out = String::with_capacity(self.rows.len() * 160 + PIN_COLUMNS.len() + 64);
-        if self.file.is_none() {
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)?;
-            if file.metadata()?.len() == 0 {
-                out.push_str(PIN_COLUMNS);
-                out.push('\n');
-            }
-            let _ = writeln!(
-                out,
-                "# pin_session pin_id={} qpc_freq={}",
-                self.pin_id, self.freq
-            );
-            self.file = Some(file);
-        }
-        for row in &self.rows {
-            row.write_line(&mut out);
-        }
-        match &mut self.file {
-            Some(file) => file.write_all(out.as_bytes()),
-            None => Ok(()),
-        }
-    }
-}
-
-impl Drop for PinTrace {
-    fn drop(&mut self) {
-        self.flush();
     }
 }
 

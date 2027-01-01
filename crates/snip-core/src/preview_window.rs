@@ -49,7 +49,6 @@ use tracing::warn;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Accessibility::{ROLE_SYSTEM_CLIENT, ROLE_SYSTEM_PUSHBUTTON};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, EVENT_OBJECT_NAMECHANGE, GWLP_USERDATA, GetWindowLongPtrW, KillTimer, SetTimer,
     SetWindowLongPtrW, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY,
@@ -58,7 +57,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::frame_pacing::{FramePacing, log_entrance};
-use crate::win_input::client_point;
+use crate::win_input::{client_point, track_leave};
 use snip_render::window::transient::{self, CARD_MOTION, Frame, Host, HostSlot, Phase, Placement};
 
 /// The window class.
@@ -410,12 +409,7 @@ impl Preview {
         let hidden = false;
         let (work, scale) = transient::primary_work_area()?;
         let card = preview_rect(work, scale, &note);
-        let local = Rect {
-            left: 0,
-            top: 0,
-            right: card.right - card.left,
-            bottom: card.bottom - card.top,
-        };
+        let local = card.translate(-card.left, -card.top);
         let layout = preview_layout(local, scale, &note);
         let animate = !hidden && animations_enabled();
         let (carry, gone) = hand_over(old, scale);
@@ -1254,16 +1248,7 @@ fn handle(
             (handled, None)
         }
         WM_MOUSEMOVE => {
-            if begin_hover(&mut inner.hovered, || {
-                let mut track = TRACKMOUSEEVENT {
-                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                };
-                // SAFETY: `track` is a live, complete TRACKMOUSEEVENT for our window.
-                unsafe { TrackMouseEvent(&mut track) }.is_ok()
-            }) {
+            if begin_hover(&mut inner.hovered, || track_leave(hwnd)) {
                 // Stay while the pointer is over the card; come back if it was going.
                 shared.stay_timer.cancel(hwnd);
                 if let Phase::Leaving { .. } = inner.phase {

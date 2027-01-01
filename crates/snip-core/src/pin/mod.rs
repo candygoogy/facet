@@ -486,11 +486,9 @@ impl PinManager {
         }
         let started = std::time::Instant::now();
         let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
-        let spare = self
-            .spare
-            .as_ref()
-            .is_some_and(|w| !w.state.destroyed.get());
-        let window = match self.spare.take().filter(|w| !w.state.destroyed.get()) {
+        let available = self.spare.take().filter(|w| !w.state.destroyed.get());
+        let spare = available.is_some();
+        let window = match available {
             Some(w) => w,
             None => PinWindow::new(
                 renderer,
@@ -523,7 +521,7 @@ impl PinManager {
         let scale = layout
             .as_ref()
             .map(|l| l.nearest(window::centre(rect)).scale_percent)
-            .unwrap_or_else(|| window::scale_of(window.hwnd));
+            .unwrap_or_else(|| snip_render::window::frame_scale(window.hwnd.0 as isize));
         window.state.screens.replace(layout);
         if let Some(c) = window.state.chrome.borrow().as_ref() {
             // The margin of the monitor's scale, should it differ from the spare's.
@@ -665,7 +663,7 @@ impl PinManager {
             return false;
         }
         let pin_hwnd = p.window.hwnd;
-        let scale = window::scale_of(pin_hwnd);
+        let scale = snip_render::window::frame_scale(pin_hwnd.0 as isize);
         let look = window::chrome_look(s);
         // Its view on the monitor it was last placed for, the chrome reaching past it by its
         // scale's margin (a new scale's, after a DPI change).
@@ -892,12 +890,7 @@ impl PinManager {
             let again = again.and_then(|(pin, bitmap)| {
                 let image = renderer.image(&bitmap)?;
                 let size = image.size();
-                let region = Region::Rect(Rect {
-                    left: 0,
-                    top: 0,
-                    right: size.w as i32,
-                    bottom: size.h as i32,
-                });
+                let region = whole_picture(size);
                 let look = Look {
                     at: Point {
                         x: pin.rect.left,
@@ -977,20 +970,9 @@ impl PinManager {
     ) -> Result<PinId, WinError> {
         let image = renderer.image(bitmap)?;
         let size = image.size();
-        let region = Region::Rect(Rect {
-            left: 0,
-            top: 0,
-            right: size.w as i32,
-            bottom: size.h as i32,
-        });
+        let region = whole_picture(size);
         let id = PinId(self.next_id);
-        let shown = snip_geometry::pin_size(size, zoom);
-        let place = Rect {
-            left: at.x,
-            top: at.y,
-            right: at.x + shown.w as i32,
-            bottom: at.y + shown.h as i32,
-        };
+        let place = pin_rect(at, size, zoom);
         let (scale, screen) = monitor_for(place);
         let least = snip_geometry::pin_min_zoom(size, scale);
         let most = snip_geometry::pin_max_zoom(size, screen.size());
@@ -1187,12 +1169,7 @@ impl PinManager {
     ) -> Result<PinId, WinError> {
         let image = renderer.image(bitmap)?;
         let size = image.size();
-        let region = Region::Rect(Rect {
-            left: 0,
-            top: 0,
-            right: size.w as i32,
-            bottom: size.h as i32,
-        });
+        let region = whole_picture(size);
         let id = PinId(self.next_id);
         let (scale, screen) = monitor_for(closed.rect);
         let zoom = closed.zoom.clamp(
@@ -1390,10 +1367,7 @@ impl PinManager {
                 first
             } else {
                 let r = p.window.rect();
-                let middle = Point {
-                    x: r.left + r.width() as i32 / 2,
-                    y: r.top + r.height() as i32 / 2,
-                };
+                let middle = window::centre(r);
                 owners
                     .iter()
                     .find(|(_, bounds)| bounds.contains(middle))
@@ -1558,10 +1532,7 @@ impl PinManager {
 /// and the bounds of the monitor it is placed for ([`window::screen_in`]), which bound its
 /// zoom ([`snip_geometry::pin_max_zoom`]).
 fn monitor_for(rect: Rect) -> (u32, Rect) {
-    let middle = Point {
-        x: rect.left + rect.width() as i32 / 2,
-        y: rect.top + rect.height() as i32 / 2,
-    };
+    let middle = window::centre(rect);
     let layout = snip_win::monitors().ok();
     let scale = layout
         .as_ref()
@@ -1581,6 +1552,15 @@ struct Look {
     grow_from: Option<Rect>,
     /// Its ring lifts and settles as it shows: a new pin, not one made again.
     lift: bool,
+}
+
+fn whole_picture(size: Size) -> Region {
+    Region::Rect(Rect {
+        left: 0,
+        top: 0,
+        right: size.w as i32,
+        bottom: size.h as i32,
+    })
 }
 
 /// The window rect of a pin of `size` pixels at `zoom` whose window's top-left corner is

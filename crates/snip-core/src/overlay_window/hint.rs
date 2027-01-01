@@ -216,20 +216,14 @@ impl Window {
                 shown: false,
             });
         };
-        let Some(image) = self.image.as_ref() else {
+        if self.image.is_none() {
             return Ok(HintDone::default());
-        };
-
-        if self.hint.layer.is_none() {
-            match renderer.hint_layer(&self.stack) {
-                Ok(layer) => self.hint.layer = Some(layer),
-                Err(e) => {
-                    warn!("overlay: hint layer failed: {e}");
-                    return Ok(HintDone::default());
-                }
-            }
         }
-        let Some(layer) = self.hint.layer.as_mut() else {
+        if let Err(e) = self.prepare_hint_layer(renderer) {
+            warn!("overlay: hint layer failed: {e}");
+            return Ok(HintDone::default());
+        }
+        let (Some(image), Some(layer)) = (self.image.as_ref(), self.hint.layer.as_mut()) else {
             return Ok(HintDone::default());
         };
         let mut changed = if pass.leaving && layer.placed().is_some() && !self.hint.repaint {

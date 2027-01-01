@@ -21,7 +21,7 @@
 use std::sync::OnceLock;
 
 use snip_render::SwapSample;
-use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::System::Performance::QueryPerformanceFrequency;
 
 /// A frame whose signal came less than this before the next refresh waits for it: the
 /// stretch before the refresh where presents were shown late, and the 0.3 ms from the
@@ -206,13 +206,7 @@ impl VblankClock {
     }
 }
 
-/// Now, in `QueryPerformanceCounter` ticks.
-pub(crate) fn qpc_now() -> i64 {
-    let mut q = 0i64;
-    // SAFETY: `q` is a live local.
-    let _ = unsafe { QueryPerformanceCounter(&mut q) };
-    q
-}
+pub(crate) use snip_ipc::update::counter as qpc_now;
 
 /// `QueryPerformanceCounter` ticks a second; read once.
 pub(crate) fn qpc_freq() -> i64 {

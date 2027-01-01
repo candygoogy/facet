@@ -80,13 +80,7 @@ impl State {
                     self.panel_value(id, n as u8);
                 }
             } else if matches!(act, Some(Act::Press | Act::Toggle)) {
-                self.click_flyout(
-                    id,
-                    Point {
-                        x: (r.left + r.right) / 2,
-                        y: (r.top + r.bottom) / 2,
-                    },
-                );
+                self.click_flyout(id, crate::overlay_window::centre_of_rect(r));
             }
             return;
         }

@@ -7,7 +7,7 @@
 use std::mem::{Discriminant, discriminant};
 
 use snip_draw::{Effect, bounds};
-use snip_geometry::{Point, PointF, Rect};
+use snip_geometry::{PointF, Rect};
 use snip_render::{Control, ControlId, ControlState, FlyoutKind};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
@@ -16,21 +16,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use super::State;
 use crate::editor::{ArrowMods, crop_key, drag_crop, shape_key};
 
-fn is_arrow(vk: u16) -> bool {
-    [VK_LEFT.0, VK_UP.0, VK_RIGHT.0, VK_DOWN.0].contains(&vk)
-}
+use crate::overlay_window::centre_of_rect as centre;
+use crate::win_input::is_arrow;
 
 fn enabled(controls: &[Control]) -> impl Iterator<Item = &Control> {
     controls
         .iter()
         .filter(|c| c.state != ControlState::Disabled)
-}
-
-fn centre(r: Rect) -> Point {
-    Point {
-        x: (r.left + r.right) / 2,
-        y: (r.top + r.bottom) / 2,
-    }
 }
 
 impl State {
