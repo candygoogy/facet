@@ -259,7 +259,12 @@ impl State {
                 return;
             }
             Toggle => {}
-            Reset => s = Choices::default(),
+            Reset => {
+                s = Choices {
+                    look: s.look,
+                    ..Choices::default()
+                }
+            }
             Look(i) => {
                 if let Some(&v) = LOOKS.get(i as usize) {
                     s.look = v
@@ -658,6 +663,44 @@ mod tests {
                 assert_eq!(make(restored, None).as_ref(), Some(&f));
                 assert_eq!(restored.ratio, ratio);
             }
+        }
+    }
+
+    #[test]
+    fn reset_keeps_the_chosen_background_and_resets_its_settings() {
+        use snip_geometry::frame::wallpaper::Position as Fit;
+        for look in LOOKS {
+            let e = super::super::spotlight::tests::editor();
+            let mut s = e.state.borrow_mut();
+            let changed = Choices {
+                look,
+                matched: 2,
+                gradient: 3,
+                colour: 5,
+                custom: [5, 9, 13],
+                space: 20,
+                corners: 30,
+                shadow: 10,
+                ratio: Ratio::Square,
+                blur: 80,
+            };
+            if look == Look::Wallpaper {
+                let full = s.full();
+                let wall = Wallpaper::new(full, full, Fit::Fill, [40, 20, 10], None).unwrap();
+                s.answer_wallpaper(changed, wall);
+            } else {
+                s.choose_frame(changed, false);
+            }
+            assert_eq!(s.frame_style, changed);
+
+            s.frame_item(FrameItem::Reset, Point::default());
+            let reset = Choices {
+                look,
+                ..Choices::default()
+            };
+            assert_eq!(s.frame_style, reset);
+            let shown = restored(s.markup.doc.frame().unwrap(), Choices::default());
+            assert_eq!(shown, reset);
         }
     }
 
