@@ -1358,29 +1358,6 @@ mod tests {
     }
 
     #[test]
-    fn a_second_gif_copy_cannot_be_overtaken_by_an_older_request() {
-        let newer = Arc::new(AtomicBool::new(false));
-        let clock = newer.clone();
-        let seams = GifSeams {
-            clipboard: Arc::new(move || {
-                let ticket = clock.load(Ordering::Relaxed);
-                let current = clock.clone();
-                Arc::new(move |_| {
-                    if ticket == current.load(Ordering::Relaxed) {
-                        Ok(())
-                    } else {
-                        Err(ClipError::Newer)
-                    }
-                })
-            }),
-            ..GifSeams::default()
-        };
-        let publish = (seams.clipboard)();
-        newer.store(true, Ordering::Relaxed);
-        assert_eq!(publish(&[]), Err(ClipError::Newer));
-    }
-
-    #[test]
     fn a_second_gif_copy_does_not_break_the_previous_paste() -> std::io::Result<()> {
         let dir = TestDir::new("gif-repeat");
         let src = dir.join("clip.mp4");

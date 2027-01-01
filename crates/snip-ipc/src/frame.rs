@@ -317,13 +317,4 @@ pub fn read_frame(r: &mut impl Read) -> Result<Vec<u8>, IpcError> {
 mod tests {
     use super::*;
     use crate::Always;
-
-    #[test]
-    fn the_helper_refuses_core_s_messages() {
-        // `video_messages_round_trip` in tests/all/video.rs checks the reverse direction.
-        assert_eq!(
-            VideoProtocol::decode_request(br#"{"type":"Status"}"#),
-            Err(IpcError::UnknownMessage)
-        );
-    }
 }

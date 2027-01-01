@@ -453,25 +453,6 @@ fn round(label: &str, w: u32, h: u32) {
     }
 }
 
-#[test]
-#[ignore = "measure: times drawing on the GPU. Run `cargo test -p snip-core --release --lib editor_window::measure::measure_drawing_frames -- --ignored --exact --nocapture`"]
-fn measure_drawing_frames() {
-    let rounds: usize = std::env::var("SNIP_MEASURE_ROUNDS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(3);
-    let only = std::env::var("SNIP_MEASURE_ONLY").unwrap_or_default();
-    for r in 0..rounds {
-        eprintln!("MEASURE round {r}");
-        if only.is_empty() || only == "4k" {
-            round("4k", 3840, 2160);
-        }
-        if only.is_empty() || only == "tall" {
-            round("tall", 3840, 30_000);
-        }
-    }
-}
-
 /// Adds `strokes` freehand strokes and `blurs` blurs over the visible area of `e`,
 /// each as its own undo step, then paints once.
 fn populate_for_trace(e: &Editor, strokes: usize, blurs: usize) {

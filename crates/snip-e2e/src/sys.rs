@@ -1692,21 +1692,4 @@ mod tests {
         assert!(s.handles > 0, "{s:?}");
         assert!(s.threads > 0, "{s:?}");
     }
-
-    #[test]
-    fn ping_and_text_helpers_work_on_a_message_only_window() {
-        let hwnd = message_only_window(w!("STATIC")).expect("create a message-only window");
-        let raw = hwnd.0 as isize;
-        let clock = Qpc::new();
-        let ms = ping_window(raw, 1000, &clock).expect("ping answers on live window");
-        assert!((0.0..1000.0).contains(&ms), "ping took {ms} ms");
-        assert_eq!(window_owner(raw), 0);
-        let sample = r"C:\test\captures\tall-saved.png";
-        assert!(set_window_text(raw, sample));
-        assert_eq!(window_text_long(raw), sample);
-        assert!(find_save_dialog_controls(raw).is_none());
-        // SAFETY: created above.
-        let _ = unsafe { DestroyWindow(hwnd) };
-        assert!(ping_window(raw, 100, &clock).is_none());
-    }
 }

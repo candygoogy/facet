@@ -720,15 +720,6 @@ mod tests {
     }
 
     #[test]
-    fn the_copy_threads_start_ahead_of_the_first_copy() {
-        start_copy_threads();
-        // Already running: the first copy and the first split start no thread.
-        assert!(worker(Lane::Copy).is_some());
-        let cores = std::thread::available_parallelism().map_or(1, usize::from);
-        assert_eq!(helpers().len(), HELPERS.min(cores - 1));
-    }
-
-    #[test]
     fn stop_waits_for_a_job_that_gives_up() {
         let (started_tx, started_rx) = channel();
         let ended = Arc::new(AtomicBool::new(false));

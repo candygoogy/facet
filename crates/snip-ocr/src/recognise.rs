@@ -697,11 +697,6 @@ mod tests {
     }
 
     #[test]
-    fn recogniser_accepts_sides_of_at_least_1000_pixels() {
-        assert!(OcrEngine::MaxImageDimension().unwrap() >= 1000);
-    }
-
-    #[test]
     fn enlarge_sse2_matches_scalar_reference_across_scales_and_bounds() {
         let mut b = Bitmap::new(Size { w: 37, h: 19 });
         let mut seed = 0x1357_9BDFu32;

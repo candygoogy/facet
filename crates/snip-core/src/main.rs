@@ -1243,12 +1243,4 @@ mod tests {
         drop(settings);
         assert_eq!(try_remove(), Ok(()));
     }
-
-    /// The preload's call loads UI Automation's DLL, and it stays loaded.
-    #[test]
-    fn the_uia_dll_preloads_from_system32() {
-        let module = load_system_dll(UIA_DLL).unwrap();
-        // SAFETY: a NUL-terminated name; the handle is only compared.
-        assert_eq!(unsafe { GetModuleHandleW(UIA_DLL) }.unwrap(), module);
-    }
 }

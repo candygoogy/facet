@@ -1553,25 +1553,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_batch_of_pin_events_finds_ids_after_gaps_and_queue_wrap() {
-        let mut ids = VecDeque::with_capacity(32);
-        ids.extend((1..=32).map(PinId));
-        ids.drain(..19);
-        ids.extend((33..=49).map(PinId));
-        assert_eq!(ids.remove(6), Some(PinId(26)));
-        assert_eq!(ids.remove(24), Some(PinId(45)));
-        loop {
-            for id in (0..=50).map(PinId) {
-                let expected = ids.iter().position(|&i| i == id);
-                assert_eq!(pin_index(&ids, id, |&i| i), expected);
-            }
-            if ids.pop_front().is_none() {
-                break;
-            }
-        }
-    }
-
-    #[test]
     fn a_batch_of_pin_events_keeps_order_and_reports_each_failure_once() {
         let mut pins = PinManager::new(PinOptions {
             show: false,

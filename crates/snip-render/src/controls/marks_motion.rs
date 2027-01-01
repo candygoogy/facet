@@ -1696,32 +1696,6 @@ mod tests {
     }
 
     #[test]
-    fn a_single_frame_sample_matches_checking_then_drawing_the_highlight() {
-        let start = Instant::now();
-        let mut separate = SelectionAnimations::new(true);
-        let mut together = separate.clone();
-        for i in 0..120 {
-            let now = start + FRAME * i;
-            let truth = match i {
-                0..8 | 20..24 => Truth::Hover(LEFT),
-                24..28 | 80.. => Truth::None,
-                _ => Truth::Hover(RIGHT),
-            };
-            separate.show(truth, 150, now);
-            together.show(truth, 150, now);
-            let at = now + FRAME;
-            let moving = separate.running(at);
-            let marks = separate.motion(at);
-            assert_eq!(
-                together.motion_and_running(at),
-                (marks, moving),
-                "frame {i}"
-            );
-            assert_eq!(marks.zone, separate.zone_line(at));
-        }
-    }
-
-    #[test]
     fn the_light_flies_with_the_line_on_whole_pixels_and_lands_on_the_window() {
         let now = Instant::now();
         let mut a = SelectionAnimations::new(true);

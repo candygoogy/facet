@@ -8796,53 +8796,6 @@ mod tests {
         assert_eq!(s.image.as_ref().unwrap().tiles_made(), 1);
     }
 
-    /// How long Save holds the window's thread, waiting for the file (as before) and in the
-    /// background, at 4K and 3840 x 30,000 with a drawing: run by hand, provisional.
-    #[test]
-    #[ignore = "measure: times Save on the editor thread with the GPU. Run `cargo test -p snip-core --lib editor_window::tests::measure_save_on_the_window_s_thread -- --ignored --exact --nocapture`"]
-    fn measure_save_on_the_window_s_thread() {
-        snip_win::set_dpi_awareness().unwrap();
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-save-measure-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        for (label, w, h) in [("4k", 3840, 2160), ("tall", 3840, 30_000)] {
-            let e = Editor::open_with(
-                pattern(w, h),
-                None,
-                EditorOptions {
-                    show: false,
-                    auto_copy: false,
-                    ..EditorOptions::default()
-                },
-            )
-            .unwrap();
-            e.mark_modified_for_tests();
-            for round in 0..4 {
-                for (how, name) in [(Saving::Wait, "wait"), (Saving::Background, "background")] {
-                    for format in [ImageFormat::Png, ImageFormat::Jpg] {
-                        let file = dir.join(format!("{label}-{name}-{round}.{format:?}"));
-                        let t = Instant::now();
-                        assert!(e.state.borrow_mut().save_to(file.clone(), format, how));
-                        let held = t.elapsed().as_secs_f64() * 1000.0;
-                        let until = Instant::now() + Duration::from_secs(30);
-                        while !file.exists() && Instant::now() < until {
-                            std::thread::sleep(Duration::from_millis(1));
-                        }
-                        let total = t.elapsed().as_secs_f64() * 1000.0;
-                        e.state.borrow_mut().read_answers(true);
-                        eprintln!(
-                            "MEASURE save {label} {name} {format:?} round={round} \
-                             ui_held_ms={held:.2} file_ms={total:.1}"
-                        );
-                    }
-                }
-            }
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     #[test]
     fn a_failed_target_can_recover_without_a_display_signal() {
         let e = animated_editor_with_text(true);

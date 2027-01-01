@@ -36,18 +36,6 @@ const OUT_ENV: &str = "SNIP_ZONE_PROBE_OUT";
 /// Grid step in DIP.
 const STEP_DIP: i32 = 16;
 
-#[test]
-#[ignore = "desktop: reads the front browser window's UI Automation tree. When the user is away, run `SNIP_ZONE_PROBE_OUT=../../target/zone_probe_front_browser.json cargo test -p snip-capture --lib zones::probe::zone_probe_front_browser -- --ignored --exact --nocapture`"]
-fn zone_probe_front_browser() {
-    let out = std::env::var(OUT_ENV).expect("SNIP_ZONE_PROBE_OUT names the file to write");
-    let json = snip_win::with_mta(run).expect("a visible Chromium window with one page");
-    if let Some(dir) = std::path::Path::new(&out).parent() {
-        std::fs::create_dir_all(dir).expect("output folder");
-    }
-    std::fs::write(&out, json).expect("write the probe output");
-    println!("zone probe written to {out}");
-}
-
 unsafe extern "system" fn collect_top(h: HWND, data: LPARAM) -> BOOL {
     // SAFETY: `data` is the `&mut Vec<HWND>` `front_browser` passed, alive during the call.
     let list = unsafe { &mut *(data.0 as *mut Vec<HWND>) };
@@ -426,24 +414,6 @@ fn run() -> Option<String> {
 
 const PID_ENV: &str = "SNIP_ZONE_PROBE_PID";
 const DELAY_ENV: &str = "SNIP_ZONE_PROBE_DELAY";
-
-/// The same probe on one app window, for the modelled app layouts in the scorecard: the
-/// whole window read at once, twice, with the raw parts, as numbers only. The window is
-/// the first visible, unminimised top-level window of the process `SNIP_ZONE_PROBE_PID`
-/// names, or else the foreground window `SNIP_ZONE_PROBE_DELAY` seconds (default 5) after
-/// the start, so there is time to bring the app to the front. Facet's own windows and
-/// the taskbar are refused.
-#[test]
-#[ignore = "desktop: reads one app window's UI Automation tree. When the user is away, run `SNIP_ZONE_PROBE_OUT=../../target/zone_probe_front_app.json cargo test -p snip-capture --lib zones::probe::zone_probe_front_app -- --ignored --exact --nocapture`"]
-fn zone_probe_front_app() {
-    let out = std::env::var(OUT_ENV).expect("SNIP_ZONE_PROBE_OUT names the file to write");
-    let json = snip_win::with_mta(run_app).expect("a visible app window");
-    if let Some(dir) = std::path::Path::new(&out).parent() {
-        std::fs::create_dir_all(dir).expect("output folder");
-    }
-    std::fs::write(&out, json).expect("write the probe output");
-    println!("zone probe written to {out}");
-}
 
 /// The window `zone_probe_front_app` reads.
 fn front_app() -> Option<(HWND, Rect)> {

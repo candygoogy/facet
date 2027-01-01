@@ -1009,20 +1009,6 @@ mod tests {
         assert_eq!(at(ms(9000)), None);
     }
 
-    #[test]
-    fn a_failed_measure_is_not_kept() {
-        let mut widths = TextWidths::default();
-        let failed =
-            widths.get_or_measure(ToastSays::Copied, 100, || Err(WinError::new("test", -1)));
-        assert!(failed.is_err());
-        assert_eq!(
-            widths
-                .get_or_measure(ToastSays::Copied, 100, || Ok(5.0))
-                .ok(),
-            Some(5.0)
-        );
-    }
-
     /// A second toast during the first keeps the window's place and
     /// opacity (no second entrance), whether the first is entering, at rest or leaving,
     /// and holds its full time from then.

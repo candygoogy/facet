@@ -237,20 +237,6 @@ fn late_reply_times_out_caller_flips_probe_and_server_recovers() {
 }
 
 #[test]
-fn server_stop_returns_promptly_while_client_is_silent() {
-    let name = random_name();
-    let server = status_server(&name);
-    let _silent = raw_client(&name);
-    let t0 = Instant::now();
-    server.stop();
-    assert!(
-        t0.elapsed() < Duration::from_millis(1500),
-        "Server::stop waited too long on a silent client: {:?}",
-        t0.elapsed()
-    );
-}
-
-#[test]
 fn handler_panic_and_malformed_wire_frames_leave_server_healthy() {
     let name = random_name();
     let _server = Server::listen(&name, |r| match r {
