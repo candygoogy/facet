@@ -335,11 +335,20 @@ fn write_blocks(
 /// (a Save as copy), `~<name>.<pid>-<n>.facet-trim` (a trim).
 pub(crate) fn temp_owner(file_name: &str) -> Option<u32> {
     let rest = file_name.strip_prefix('~')?;
-    let stem = rest
-        .strip_suffix(".facet-tmp")
-        .or_else(|| rest.strip_suffix(".facet-trim"))?;
-    let (_, tail) = stem.rsplit_once('.')?;
-    let pid = tail.split_once('-').map_or(tail, |(pid, _)| pid);
+    let (stem, trim) = match rest.strip_suffix(".facet-trim") {
+        Some(stem) => (stem, true),
+        None => (rest.strip_suffix(".facet-tmp")?, false),
+    };
+    let (name, tail) = stem.rsplit_once('.')?;
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let pid = match tail.split_once('-') {
+        Some((pid, n)) if number(n) => pid,
+        None if !trim => tail,
+        _ => return None,
+    };
+    if name.is_empty() || !number(pid) {
+        return None;
+    }
     pid.parse().ok()
 }
 
@@ -480,6 +489,12 @@ not toml = = ="
             "clip.mp4",
             "~clip.mp4.11-0.facet-tmp",
             "~clip (trimmed).mp4.11-1.facet-trim",
+            "~clip.mp4.11-backup.facet-tmp",
+            "~clip.mp4.11-.facet-trim",
+            "~clip.mp4.11-2-old.facet-tmp",
+            "~clip.mp4.+11-2.facet-tmp",
+            "~clip.mp4.11.facet-trim",
+            "~.11-2.facet-tmp",
             "~clip.mp4.22-0.facet-tmp",
             "~clip.mp4.33-0.facet-tmp",
         ] {
@@ -501,6 +516,12 @@ not toml = = ="
             left,
             [
                 "clip.mp4",
+                "~.11-2.facet-tmp",
+                "~clip.mp4.+11-2.facet-tmp",
+                "~clip.mp4.11-.facet-trim",
+                "~clip.mp4.11-2-old.facet-tmp",
+                "~clip.mp4.11-backup.facet-tmp",
+                "~clip.mp4.11.facet-trim",
                 "~clip.mp4.22-0.facet-tmp",
                 "~clip.mp4.33-0.facet-tmp"
             ]
