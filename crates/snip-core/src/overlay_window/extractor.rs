@@ -420,9 +420,7 @@ impl State {
                 start_over: saved_start_over,
             })),
         };
-        s.extraction = Extraction::default();
-        s.magnetic.end_drag();
-        s.nudged_until = None;
+        Self::reset_extraction(s);
         s.bar = extractor_bar(
             &monitor,
             options.auto_copy,
@@ -430,39 +428,7 @@ impl State {
             false,
             true,
         );
-        s.toast = None;
-        s.copying_text = None;
-        s.copied.clear();
-        s.focus = None;
-        s.flyout_focus = None;
-        s.tip = Tip::default();
-        s.access = AccessKeys::default();
-        s.ink = None;
-        s.markup_at = None;
-        s.highlight_shown = None;
-        self.hide_hint();
-        self.arm_tip(None);
-        self.arm_extract_timer(Instant::now());
-        for w in &mut self.windows {
-            w.forget_marks();
-        }
-        let pointer = (self.pointer_now)();
-        let warm_look = self.session.as_mut().map(|s| {
-            s.bar.hover(pointer);
-            super::line::LineLook {
-                scale: s.bar.scale_percent,
-                dim: snip_render::dim_for_theme(s.dark),
-                dark: s.dark,
-            }
-        });
-        self.redraw();
-        if let Some(look) = warm_look {
-            for w in &mut self.windows {
-                if w.image.is_some() {
-                    let _ = w.prepare_selection_line(&self.renderer, look, true);
-                }
-            }
-        }
+        self.redraw_extractor(true);
     }
 
     /// Back, or Esc when idle in sub-mode Text extractor: clears any extractor scan, words,
@@ -488,9 +454,7 @@ impl State {
             quick_markup: ret.quick_markup,
             unified_overlay: ret.unified_overlay,
         };
-        s.extraction = Extraction::default();
-        s.magnetic.end_drag();
-        s.nudged_until = None;
+        Self::reset_extraction(s);
         s.bar = ret.capture_bar;
         s.selection = ret.selection;
         s.markup = ret.markup;
@@ -507,6 +471,17 @@ impl State {
                 s.markup.set_scan_text(false);
             }
         }
+        self.redraw_extractor(false);
+    }
+
+    fn reset_extraction(s: &mut Session) {
+        s.extraction = Extraction::default();
+        s.magnetic.end_drag();
+        s.nudged_until = None;
+    }
+
+    fn redraw_extractor(&mut self, opening: bool) {
+        let Some(s) = &mut self.session else { return };
         s.toast = None;
         s.copying_text = None;
         s.copied.clear();
@@ -514,17 +489,21 @@ impl State {
         s.flyout_focus = None;
         s.tip = Tip::default();
         s.access = AccessKeys::default();
-        if s.press.take().is_some() {
-            // SAFETY: plain call; releasing a capture we do not hold does nothing.
-            let _ = unsafe { ReleaseCapture() };
+        if !opening {
+            if s.press.take().is_some() {
+                // SAFETY: plain call; releasing a capture we do not hold does nothing.
+                let _ = unsafe { ReleaseCapture() };
+            }
+            s.drag = None;
         }
-        s.drag = None;
         s.ink = None;
         s.markup_at = None;
         s.highlight_shown = None;
         self.hide_hint();
         self.arm_tip(None);
-        self.reset_latches();
+        if !opening {
+            self.reset_latches();
+        }
         self.arm_extract_timer(Instant::now());
         for w in &mut self.windows {
             w.forget_marks();
@@ -532,20 +511,23 @@ impl State {
         let pointer = (self.pointer_now)();
         let warm_look = self.session.as_mut().and_then(|s| {
             s.bar.hover(pointer);
-            s.markup.hover(pointer);
-            (s.selection.mode() == Mode::Rectangle && s.selection.region().is_none()).then(|| {
-                super::line::LineLook {
-                    scale: s.bar.scale_percent,
-                    dim: snip_render::dim_for_theme(s.dark),
-                    dark: s.dark,
+            if !opening {
+                s.markup.hover(pointer);
+                if s.selection.mode() != Mode::Rectangle || s.selection.region().is_some() {
+                    return None;
                 }
+            }
+            Some(super::line::LineLook {
+                scale: s.bar.scale_percent,
+                dim: snip_render::dim_for_theme(s.dark),
+                dark: s.dark,
             })
         });
         self.redraw();
         if let Some(look) = warm_look {
             for w in &mut self.windows {
                 if w.image.is_some() {
-                    let _ = w.prepare_selection_line(&self.renderer, look, false);
+                    let _ = w.prepare_selection_line(&self.renderer, look, opening);
                 }
             }
         }

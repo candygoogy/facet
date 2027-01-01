@@ -590,7 +590,7 @@ impl PinManager {
         if !together {
             window.show_at(rect, under, show);
         }
-        window.refresh_boost_gate();
+        window.state.refresh_boost_gate(window.hwnd);
         if let Some((c, margin)) = chrome {
             window.state.follower.set(Some((c, margin)));
             match (together, keep_z) {
@@ -733,25 +733,9 @@ impl PinManager {
         }
         let chrome = s.chrome.borrow();
         let Some(c) = chrome.as_ref() else { return };
-        let rect = p.window.rect();
+        let placed = window::placed_now(p.window.hwnd, s);
         let area = window::window_rect(c.hwnd);
-        // The pin's monitor (the one most of it is on), in the chrome window's pixels.
-        let monitor = snip_win::monitors()
-            .ok()
-            .and_then(|l| {
-                l.monitors()
-                    .iter()
-                    .filter_map(|m| m.bounds.intersect(&rect).map(|part| (part, m.bounds)))
-                    .max_by_key(|(part, _)| u64::from(part.width()) * u64::from(part.height()))
-                    .map(|(_, bounds)| bounds)
-            })
-            .unwrap_or(Rect {
-                left: i32::MIN / 4,
-                top: i32::MIN / 4,
-                right: i32::MAX / 4,
-                bottom: i32::MAX / 4,
-            })
-            .translate(-area.left, -area.top);
+        let monitor = window::label_monitor(s, &placed).translate(-area.left, -area.top);
         let shown = c
             .layer
             .label(renderer, text, monitor)
@@ -1437,12 +1421,7 @@ impl PinManager {
     /// pointer again: a hover or press the overlay cut short ends unless the pointer is
     /// still over the pin.
     pub fn uncover(&mut self) {
-        let mut at = windows::Win32::Foundation::POINT::default();
-        // SAFETY: `at` is a live local; a failed read leaves the pointer unknown.
-        let pointer = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut at) }
-            .is_ok()
-            .then_some(Point { x: at.x, y: at.y });
-        self.uncover_at(pointer);
+        self.uncover_at(window::cursor_pos());
     }
 
     /// [`PinManager::uncover`] with the pointer at `pointer` (on the virtual desktop).

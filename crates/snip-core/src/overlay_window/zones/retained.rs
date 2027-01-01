@@ -46,11 +46,7 @@ impl State {
             return None;
         }
         let src = self.zone_source.as_ref()?;
-        let list = if s.selection.windows().is_empty() {
-            src.windows()?
-        } else {
-            s.selection.windows()
-        };
+        let list = zone_windows(&s.selection, src.as_ref())?;
         let mut left = LIMIT;
         let mut windows = Vec::new();
         for w in list {
@@ -60,11 +56,7 @@ impl State {
             let Some(r) = w.bounds.intersect(&bounds) else {
                 continue;
             };
-            if self
-                .windows
-                .iter()
-                .any(|o| o.hwnd.0 as usize as u64 == w.id)
-            {
+            if own_window(&self.windows, w.id) {
                 continue;
             }
             // is_desktop can access the desktop on a cache miss. An unseen

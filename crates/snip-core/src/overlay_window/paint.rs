@@ -762,6 +762,26 @@ impl State {
             // [`Stage::Before`] holds the entrance back for a shell surface to disappear.
             let unveiling = w.veiled && !exiting && s.stage != Stage::Before && shown_check(w.hwnd);
             any_unveiled |= unveiling;
+            macro_rules! overlay_view {
+                ($dim:expr, $label:expr, $markup:expr) => {
+                    OverlayView {
+                        selection,
+                        bar: &s.bar,
+                        strip,
+                        focus,
+                        monitor: origin,
+                        dim: $dim,
+                        size_label: $label,
+                        dark: s.dark,
+                        accent: s.accent,
+                        motion: &motion,
+                        backdrop: &w.backdrop,
+                        transparency: s.transparency,
+                        exiting,
+                        markup: $markup,
+                    }
+                };
+            }
             // A frame whose key changed for the compositor's layers alone (the zone line and
             // the light's bands in flight) leaves the marks layer's pixels as they are, in its
             // frame already presented. Commit the line and bands immediately. Waiting for the
@@ -776,24 +796,13 @@ impl State {
                 && w.marks.target.can_present_parts()
                 && w.marks.presented.is_some()
             {
-                let view = OverlayView {
-                    selection,
-                    bar: &s.bar,
-                    strip,
-                    focus,
-                    monitor: origin,
+                let view = overlay_view!(
                     dim,
-                    size_label: size_label
+                    size_label
                         .get_or_insert_with(|| format_size_label(selection))
                         .clone(),
-                    dark: s.dark,
-                    accent: s.accent,
-                    motion: &motion,
-                    backdrop: &w.backdrop,
-                    transparency: s.transparency,
-                    exiting,
-                    markup,
-                };
+                    markup
+                );
                 let shows = footprint(&view);
                 let changed = changed_parts(w.marks.presented.as_ref(), &shows);
                 ahead = Some((shows, changed));
@@ -820,31 +829,16 @@ impl State {
                 let shown_yet = w.picture_shown || w.marks.presented.is_some();
                 let taken = w.signal_taken;
                 let held = latch_held || cooldown_until.is_some();
-                if let Some(until) = cooldown_until
-                    && w.latch.is_none()
-                {
-                    w.latch = Some(super::Latch {
-                        at: until,
-                        due: false,
-                        kind: super::LatchKind::Cooldown,
-                    });
-                    *cooldown_armed = true;
+                if let Some(until) = cooldown_until {
+                    *cooldown_armed |= w.arm_cooldown(until);
                 }
                 let signals = w.marks.target.signals_taken();
                 let go = if held {
                     Go::Wait
                 } else {
-                    let since = last_submit_at(w).map(|at| now.saturating_duration_since(at));
-                    let on_game_output = window_on_game_output(origin, s.full_screen_game);
                     let input_due = taker == Taker::Input
                         && frame_driven
-                        && (w.vblank.input_frame_due(since)
-                            || unfocused_game_input_due(
-                                s.activation,
-                                on_game_output,
-                                since,
-                                w.vblank.nominal_period(),
-                            ));
+                        && drag_input_due(w, now, Some((s.activation, s.full_screen_game)));
                     ready(&mut w.marks.target, shown_yet, taken, input_due)
                 };
                 if w.marks.target.signals_taken() != signals {
@@ -1021,22 +1015,7 @@ impl State {
                     dirty += u64::from(size.w) * u64::from(size.h);
                 }
                 if let Some(key) = marks_key {
-                    let view = OverlayView {
-                        selection,
-                        bar: &s.bar,
-                        strip,
-                        focus,
-                        monitor: origin,
-                        dim,
-                        size_label,
-                        dark: s.dark,
-                        accent: s.accent,
-                        motion: &motion,
-                        backdrop: &w.backdrop,
-                        transparency: s.transparency,
-                        exiting,
-                        markup,
-                    };
+                    let view = overlay_view!(dim, size_label, markup);
                     let layer = &mut w.marks;
                     // Worked out above when the frame might have needed none.
                     let (shows, changed) = ahead.take().unwrap_or_else(|| {
@@ -1394,22 +1373,7 @@ impl State {
                 if let Some(d) = &mut underlay_markup.drawing {
                     d.dirty = (!w.drawing_dirty.is_empty()).then_some(w.drawing_dirty.as_slice());
                 }
-                let underlay_view = OverlayView {
-                    selection,
-                    bar: &s.bar,
-                    strip,
-                    focus,
-                    monitor: origin,
-                    dim,
-                    size_label: None,
-                    dark: s.dark,
-                    accent: s.accent,
-                    motion: &motion,
-                    backdrop: &w.backdrop,
-                    transparency: s.transparency,
-                    exiting,
-                    markup: underlay_markup,
-                };
+                let underlay_view = overlay_view!(dim, None, underlay_markup);
                 let underlay_done = if let Some(img) = w.image.as_ref() {
                     w.underlay
                         .update(&self.renderer, &w.stack, img, &underlay_view)?
@@ -1749,14 +1713,8 @@ impl State {
                         w.marks_waiting = true;
                     }
                     if let Some(until) = active_immediate_cooldown(w.immediate_cooldown_until, now)
-                        && w.latch.is_none()
                     {
-                        w.latch = Some(super::Latch {
-                            at: until,
-                            due: false,
-                            kind: super::LatchKind::Cooldown,
-                        });
-                        armed_cooldown = true;
+                        armed_cooldown |= w.arm_cooldown(until);
                     }
                 } else {
                     all_wait = false;
@@ -2178,6 +2136,23 @@ fn last_submit_at(w: &Window) -> Option<Instant> {
     }
 }
 
+fn drag_input_due(
+    w: &Window,
+    now: Instant,
+    game_ctx: Option<(super::Activation, Option<Option<Rect>>)>,
+) -> bool {
+    let since = last_submit_at(w).map(|at| now.saturating_duration_since(at));
+    w.vblank.input_frame_due(since)
+        || game_ctx.is_some_and(|(activation, game)| {
+            unfocused_game_input_due(
+                activation,
+                window_on_game_output(w.monitor.bounds, game),
+                since,
+                w.vblank.nominal_period(),
+            )
+        })
+}
+
 /// Whether `w` should wait during a `frame_driven` redraw instead of painting immediately.
 ///
 /// Counts both `marks` presents and fresh `underlay` ink submissions so an unfocused
@@ -2199,17 +2174,7 @@ fn window_waits_frame_driven(
     if held {
         return true;
     }
-    let since = last_submit_at(w).map(|at| now.saturating_duration_since(at));
-    let game_input_due = taker == Taker::Input
-        && game_ctx.is_some_and(|(activation, game)| {
-            unfocused_game_input_due(
-                activation,
-                window_on_game_output(w.monitor.bounds, game),
-                since,
-                w.vblank.nominal_period(),
-            )
-        });
-    let input_due = taker == Taker::Input && (w.vblank.input_frame_due(since) || game_input_due);
+    let input_due = taker == Taker::Input && drag_input_due(w, now, game_ctx);
     let waits_for_marks = !w.signal_taken && w.marks.target.frame_waitable().is_some();
     let underlay_period = w
         .vblank
@@ -2274,16 +2239,9 @@ fn use_immediate_present(
     since_present: Option<Duration>,
     nominal_period: Option<Duration>,
 ) -> bool {
-    if unveiling {
-        return true;
-    }
-    if taker != Taker::Input || activation != super::Activation::Unfocused || !on_game_output {
-        return false;
-    }
-    let (Some(since), Some(period)) = (since_present, nominal_period) else {
-        return false;
-    };
-    since >= period.mul_f64(1.25)
+    unveiling
+        || (taker == Taker::Input
+            && unfocused_game_input_due(activation, on_game_output, since_present, nominal_period))
 }
 
 /// The trace's `kind` of a frame painted while `press` is held ([`frame_trace`]).

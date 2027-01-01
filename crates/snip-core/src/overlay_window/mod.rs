@@ -1333,6 +1333,18 @@ struct Latch {
 const HOVER_LATCH_MARGIN: Duration = Duration::from_millis(2);
 
 impl Window {
+    fn arm_cooldown(&mut self, until: Instant) -> bool {
+        if self.latch.is_some() {
+            return false;
+        }
+        self.latch = Some(Latch {
+            at: until,
+            due: false,
+            kind: LatchKind::Cooldown,
+        });
+        true
+    }
+
     /// The target whose frame signal paces this window: the marks layer, which every
     /// change of what the window shows presents a frame of (the picture is painted only
     /// when the overlay shows, without waiting).
@@ -1626,9 +1638,7 @@ enum SnapTrigger {
     Release,
 }
 // The magnetic edges' fades, pulse and flight: the motion table's ([`magnet_motion`]).
-use magnet_motion::{
-    DRAG_FADE_IN_S, DRAG_FADE_OUT_S, Flight, HOVER_FADE_IN_S, HOVER_FADE_OUT_S, SNAP_PULSE_MS,
-};
+use magnet_motion::{FADE_S, Flight, SNAP_PULSE_MS};
 /// Acquire reach when hovering before a drag to catch start corners/edges, in DIPs.
 const START_SNAP_REACH_DIP: f32 = 5.0;
 /// Sticky release reach once locked onto a start corner/edge while hovering, in DIPs.
@@ -1723,6 +1733,19 @@ struct MagneticState {
 }
 
 impl MagneticState {
+    fn note_lock(&mut self, guides: Option<SnapGuides>, now: Instant) -> bool {
+        let snapped = guides.map_or((None, None), |g| (g.x, g.y));
+        let locked = (snapped.0.is_some() && snapped.0 != self.last_snapped.0)
+            || (snapped.1.is_some() && snapped.1 != self.last_snapped.1);
+        if locked {
+            self.pulse_since = Some(now);
+        }
+        self.last_snapped = snapped;
+        let changed = self.guides != guides || locked;
+        self.guides = guides;
+        changed
+    }
+
     fn for_windows(windows: &[WindowInfo], layout: &Layout, rects_deferred: bool) -> Self {
         let mut window_rects: Vec<Rect> = windows.iter().map(|w| w.bounds).collect();
         window_rects.extend(layout.monitors().iter().map(|m| m.bounds));
@@ -1928,68 +1951,51 @@ impl MagneticState {
     fn step_visuals(&mut self, now: Instant, animations: bool) -> bool {
         let mut moving = false;
 
+        let mut faded_out =
+            |last_step: &mut Instant, presence: &mut f32, releasing: bool, landed: bool| {
+                let dt = now
+                    .saturating_duration_since(*last_step)
+                    .as_secs_f32()
+                    .min(0.05);
+                *last_step = now;
+                if !animations {
+                    *presence = 1.0;
+                    return releasing;
+                }
+                if releasing {
+                    *presence = (*presence - dt / FADE_S).max(0.0);
+                    if *presence <= 0.002 {
+                        return true;
+                    }
+                    moving = true;
+                } else {
+                    *presence = (*presence + dt / FADE_S).min(1.0);
+                    if landed && *presence >= 0.998 {
+                        *presence = 1.0;
+                    } else {
+                        moving = true;
+                    }
+                }
+                false
+            };
         if let Some(vis) = &mut self.hover_visual {
-            let dt = now
-                .saturating_duration_since(vis.last_step)
-                .as_secs_f32()
-                .min(0.05);
-            vis.last_step = now;
-            if !animations {
-                if vis.releasing {
-                    self.hover_visual = None;
-                } else {
-                    vis.pos = PointF {
-                        x: vis.ghost.corner.x as f32,
-                        y: vis.ghost.corner.y as f32,
-                    };
-                    vis.presence = 1.0;
-                }
-            } else if vis.releasing {
+            if animations {
                 vis.pos = vis.flight.at(now);
-                vis.presence = (vis.presence - dt / HOVER_FADE_OUT_S).max(0.0);
-                if vis.presence <= 0.002 {
-                    self.hover_visual = None;
-                } else {
-                    moving = true;
-                }
-            } else {
-                vis.pos = vis.flight.at(now);
-                vis.presence = (vis.presence + dt / HOVER_FADE_IN_S).min(1.0);
-                if vis.flight.landed(now) && vis.presence >= 0.998 {
-                    vis.presence = 1.0;
-                } else {
-                    moving = true;
-                }
+            } else if !vis.releasing {
+                vis.pos = PointF {
+                    x: vis.ghost.corner.x as f32,
+                    y: vis.ghost.corner.y as f32,
+                };
+            }
+            let landed = animations && !vis.releasing && vis.flight.landed(now);
+            if faded_out(&mut vis.last_step, &mut vis.presence, vis.releasing, landed) {
+                self.hover_visual = None;
             }
         }
-
-        if let Some(vis) = &mut self.drag_visual {
-            let dt = now
-                .saturating_duration_since(vis.last_step)
-                .as_secs_f32()
-                .min(0.05);
-            vis.last_step = now;
-            if !animations {
-                if vis.releasing {
-                    self.drag_visual = None;
-                } else {
-                    vis.presence = 1.0;
-                }
-            } else if vis.releasing {
-                vis.presence = (vis.presence - dt / DRAG_FADE_OUT_S).max(0.0);
-                if vis.presence <= 0.002 {
-                    self.drag_visual = None;
-                } else {
-                    moving = true;
-                }
-            } else {
-                vis.presence = (vis.presence + dt / DRAG_FADE_IN_S).min(1.0);
-                if vis.presence < 0.998 {
-                    moving = true;
-                } else {
-                    vis.presence = 1.0;
-                }
-            }
+        if let Some(vis) = &mut self.drag_visual
+            && faded_out(&mut vis.last_step, &mut vis.presence, vis.releasing, true)
+        {
+            self.drag_visual = None;
         }
 
         moving
@@ -2383,6 +2389,37 @@ impl SessionMode {
 }
 
 impl Session {
+    fn start_entrance(&mut self, now: Instant) -> bool {
+        self.stage = if self.animations {
+            Stage::Entering { since: now }
+        } else {
+            Stage::Settled
+        };
+        !self.animations
+    }
+
+    fn ctrl_by_hand(&self, magnifier: MagnifierMode, mouse_ctrl: bool) -> bool {
+        if magnifier == MagnifierMode::Off {
+            mouse_ctrl
+        } else {
+            self.ctrl.held()
+        }
+    }
+
+    fn prepare_snap(
+        &mut self,
+        layout: &Layout,
+        test_mode: bool,
+        snapshot: fn() -> Vec<WindowInfo>,
+    ) {
+        self.magnetic
+            .ensure_window_rects(layout, test_mode, snapshot);
+        if let Some(frozen) = self.frozen.as_ref() {
+            self.magnetic.start_pixels(frozen, layout.virtual_bounds());
+        }
+        self.magnetic.poll_pixels(test_mode);
+    }
+
     /// True when this session is bound to a verified full-screen game (or opened under an
     /// unverified full-screen game check) and must run under the fail-closed foreground state
     /// machine. Ordinary desktop sessions return `false`.
@@ -5691,17 +5728,10 @@ impl State {
     /// each window has presented them ([`State::paint_windows`]). Without animations the dim
     /// is there at once.
     fn begin_entrance(&mut self, now: Instant) -> Result<(), WinError> {
-        let mut snap_dim = false;
-        if let Some(s) = self.session.as_mut()
-            && s.stage == Stage::Before
-        {
-            if s.animations {
-                s.stage = Stage::Entering { since: now };
-            } else {
-                s.stage = Stage::Settled;
-                snap_dim = true;
-            }
-        }
+        let snap_dim = self
+            .session
+            .as_mut()
+            .is_some_and(|s| s.stage == Stage::Before && s.start_entrance(now));
         if snap_dim {
             for w in &mut self.windows {
                 w.stack.set_dim(1.0)?;
@@ -7148,6 +7178,14 @@ impl State {
         self.mouse_shift = saved_shift;
     }
 
+    fn allow_pointer_input(&mut self) -> bool {
+        if !self.needs_bound_guard() {
+            return true;
+        }
+        self.dispatch_published_foreground_reply();
+        self.session.is_some() && (!self.needs_bound_guard() || self.guard_game_input(false))
+    }
+
     /// Single foreground guard for game-routed input (hook keys, clicks, wheel).
     ///
     /// - Ordinary desktop sessions (`!needs_bound_guard()`) pass directly.
@@ -7176,30 +7214,16 @@ impl State {
         else {
             return false;
         };
-        let status = self.bound_check();
-        if is_escape {
-            return match status {
-                BoundForeground::Foreign(_) => {
-                    self.cancel_foreign_loss();
-                    false
-                }
-                BoundForeground::Game(_)
-                | BoundForeground::Facet { .. }
-                | BoundForeground::Unknown => true,
-            };
-        }
-        if matches!(status, BoundForeground::Foreign(_)) {
-            self.cancel_foreign_loss();
-            return false;
-        }
-        if slots == WorkerSlotsStatus::Unresolved {
-            return false;
-        }
-        match status {
-            BoundForeground::Game(_) | BoundForeground::Facet { overlay: true, .. } => true,
-            BoundForeground::Facet { overlay: false, .. } if !unfocused => true,
-            BoundForeground::Unknown | BoundForeground::Facet { overlay: false, .. } => false,
-            BoundForeground::Foreign(_) => unreachable!(),
+        match self.bound_check() {
+            BoundForeground::Foreign(_) => {
+                self.cancel_foreign_loss();
+                false
+            }
+            _ if is_escape => true,
+            _ if slots == WorkerSlotsStatus::Unresolved => false,
+            BoundForeground::Game(_) => true,
+            BoundForeground::Facet { overlay, .. } => overlay || !unfocused,
+            BoundForeground::Unknown => false,
         }
     }
 
@@ -8121,6 +8145,27 @@ impl State {
         }
     }
 
+    fn game_restore_target(&mut self, session: &mut Session) -> Option<isize> {
+        if self.verify_game_worker_slots() != WorkerSlotsStatus::CleanAndReady {
+            if self.restore_revoked || self.session_restore_revoke.is_revoked() {
+                session.revoke_restore();
+            }
+            return None;
+        }
+        if self.restore_revoked
+            || self.session_restore_revoke.is_revoked()
+            || !session.restore_allowed
+            || !session.had_focus
+        {
+            return None;
+        }
+        let target = session.shown_over;
+        if target == 0 || self.is_overlay_hwnd(target) {
+            return None;
+        }
+        Some(target)
+    }
+
     /// Pre-hide check for a game session in `State::hide`: proves Facet owned the foreground
     /// immediately before `ShowWindow(SW_HIDE)` with live restore permission and no unresolved
     /// foreground job. Any `Foreign` observation permanently revokes restore immediately.
@@ -8129,23 +8174,9 @@ impl State {
         session: &mut Session,
         pre_hide_fg: isize,
     ) -> bool {
-        if self.verify_game_worker_slots() != WorkerSlotsStatus::CleanAndReady {
-            if self.restore_revoked || self.session_restore_revoke.is_revoked() {
-                session.revoke_restore();
-            }
+        let Some(target) = self.game_restore_target(session) else {
             return false;
-        }
-        if self.restore_revoked
-            || self.session_restore_revoke.is_revoked()
-            || !session.restore_allowed
-            || !session.had_focus
-        {
-            return false;
-        }
-        let target = session.shown_over;
-        if target == 0 || self.is_overlay_hwnd(target) {
-            return false;
-        }
+        };
         let status = self.bound_check_with(target, pre_hide_fg);
         match status {
             BoundForeground::Facet { overlay: true, .. } => true,
@@ -8171,23 +8202,9 @@ impl State {
     /// - `Unknown` (`0` produced by hiding our own foreground window) or `Facet { overlay: true }`:
     ///   queues the sole final hide restore carrying bounded `allow_none_until`.
     pub(super) fn finish_hide_game_restore(&mut self, session: &mut Session, after_fg: isize) {
-        if self.verify_game_worker_slots() != WorkerSlotsStatus::CleanAndReady {
-            if self.restore_revoked || self.session_restore_revoke.is_revoked() {
-                session.revoke_restore();
-            }
+        let Some(target) = self.game_restore_target(session) else {
             return;
-        }
-        if self.restore_revoked
-            || self.session_restore_revoke.is_revoked()
-            || !session.restore_allowed
-            || !session.had_focus
-        {
-            return;
-        }
-        let target = session.shown_over;
-        if target == 0 || self.is_overlay_hwnd(target) {
-            return;
-        }
+        };
         match self.bound_check_with(target, after_fg) {
             BoundForeground::Unknown | BoundForeground::Facet { overlay: true, .. } => {
                 self.restore_generation = self.restore_generation.wrapping_add(1).max(1);
@@ -8243,23 +8260,9 @@ impl State {
             }
             return false;
         }
-        if self.verify_game_worker_slots() != WorkerSlotsStatus::CleanAndReady {
-            if self.restore_revoked || self.session_restore_revoke.is_revoked() {
-                session.revoke_restore();
-            }
+        let Some(target) = self.game_restore_target(session) else {
             return false;
-        }
-        if self.restore_revoked
-            || self.session_restore_revoke.is_revoked()
-            || !session.restore_allowed
-            || !session.had_focus
-        {
-            return false;
-        }
-        let target = session.shown_over;
-        if target == 0 || self.is_overlay_hwnd(target) {
-            return false;
-        }
+        };
         let status = self.bound_check_with(target, current);
         match status {
             BoundForeground::Facet { overlay: true, .. } => {}
@@ -8922,11 +8925,8 @@ impl State {
                 if !run_post_show {
                     return;
                 }
-            } else if s.animations {
-                s.stage = Stage::Entering { since: now };
             } else {
-                s.stage = Stage::Settled;
-                snap_dim = true;
+                snap_dim = s.start_entrance(now);
             }
         }
         if snap_dim {
@@ -9534,12 +9534,8 @@ impl State {
     /// A turn of the wheel, `delta` in Windows' wheel units: with Ctrl the lens's zoom,
     /// otherwise the zones' level ([`State::zone_wheel`]). True when taken.
     fn on_wheel(&mut self, delta: i32, ctrl: bool) -> bool {
-        if self.needs_bound_guard() {
-            self.dispatch_published_foreground_reply();
-            if self.session.is_none() || (self.needs_bound_guard() && !self.guard_game_input(false))
-            {
-                return false;
-            }
+        if !self.allow_pointer_input() {
+            return false;
         }
         if self
             .session
@@ -10504,10 +10500,6 @@ impl State {
         let on_release = trigger == SnapTrigger::Release;
         let now = Instant::now();
         let scale = self.layout.nearest(raw).scale_percent;
-        let bounds = self.layout.virtual_bounds();
-        let test_mode = self.test_mode;
-        let magnifier_off = self.selection_magnifier == MagnifierMode::Off;
-        let mouse_ctrl = self.mouse_ctrl;
         let Some(s) = &mut self.session else {
             return (raw, false);
         };
@@ -10516,11 +10508,7 @@ impl State {
             return (raw, changed);
         }
         s.magnetic.last_raw = Some(raw);
-        let ctrl_held = if magnifier_off {
-            mouse_ctrl
-        } else {
-            s.ctrl.held()
-        };
+        let ctrl_held = s.ctrl_by_hand(self.selection_magnifier, self.mouse_ctrl);
         match trigger {
             SnapTrigger::Move => s.magnetic.gate.record_move(raw, scale, now),
             SnapTrigger::Recheck | SnapTrigger::Release => {
@@ -10637,12 +10625,7 @@ impl State {
             (None, None)
         } else {
             // Ensure pixel read-back is started lazily if not yet initiated.
-            s.magnetic
-                .ensure_window_rects(&self.layout, test_mode, self.snapshot_windows);
-            if let Some(frozen) = s.frozen.as_ref() {
-                s.magnetic.start_pixels(frozen, bounds);
-            }
-            s.magnetic.poll_pixels(test_mode);
+            s.prepare_snap(&self.layout, self.test_mode, self.snapshot_windows);
             let origin = s.magnetic.origin;
             let luma = s.magnetic.ready_luma();
             // Only an axis the handle moves and no guide holds: the other's edge would be
@@ -10729,17 +10712,10 @@ impl State {
             dir: [0, 0],
             tether: None,
         });
-        let snapped_now = new_guides.map_or((None, None), |g| (g.x, g.y));
-        let newly_locked = (snapped_now.0.is_some() && snapped_now.0 != s.magnetic.last_snapped.0)
-            || (snapped_now.1.is_some() && snapped_now.1 != s.magnetic.last_snapped.1);
-        if newly_locked {
-            s.magnetic.pulse_since = Some(now);
-        } else if new_guides.is_none() {
+        if new_guides.is_none() {
             s.magnetic.pulse_since = None;
         }
-        s.magnetic.last_snapped = snapped_now;
-        let mut changed = s.magnetic.guides != new_guides || newly_locked;
-        s.magnetic.guides = new_guides;
+        let mut changed = s.magnetic.note_lock(new_guides, now);
 
         if let Some(g) = new_guides {
             match &mut s.magnetic.drag_visual {
@@ -10775,19 +10751,11 @@ impl State {
         }
         let now = Instant::now();
         let scale = self.layout.nearest(raw).scale_percent;
-        let bounds = self.layout.virtual_bounds();
         let move_cursor = self.move_cursor;
-        let test_mode = self.test_mode;
-        let magnifier_off = self.selection_magnifier == MagnifierMode::Off;
-        let mouse_ctrl = self.mouse_ctrl;
         let Some(s) = &mut self.session else {
             return false;
         };
-        let ctrl_held = if magnifier_off {
-            mouse_ctrl
-        } else {
-            s.ctrl.held()
-        };
+        let ctrl_held = s.ctrl_by_hand(self.selection_magnifier, self.mouse_ctrl);
         if !allow || ctrl_held {
             let changed =
                 s.magnetic.guides.take().is_some() | s.magnetic.hover_visual.take().is_some();
@@ -10825,27 +10793,13 @@ impl State {
             return had_lock;
         }
 
-        s.magnetic
-            .ensure_window_rects(&self.layout, test_mode, self.snapshot_windows);
-        if let Some(frozen) = s.frozen.as_ref() {
-            s.magnetic.start_pixels(frozen, bounds);
-        }
-        s.magnetic.poll_pixels(test_mode);
+        s.prepare_snap(&self.layout, self.test_mode, self.snapshot_windows);
         let acquire_px = dip_to_px(START_SNAP_REACH_DIP, scale).max(1);
         let guides = s.magnetic.start_guides(raw, scale, acquire_px);
         let (sx, sy) = (guides.x, guides.y);
         let snapped_pt = guides.corner;
         let new_guides = (sx.is_some() || sy.is_some()).then_some(guides);
-        let snapped_now = (sx, sy);
-        let newly_locked = (snapped_now.0.is_some() && snapped_now.0 != s.magnetic.last_snapped.0)
-            || (snapped_now.1.is_some() && snapped_now.1 != s.magnetic.last_snapped.1);
-        if newly_locked {
-            s.magnetic.pulse_since = Some(now);
-        }
-        s.magnetic.last_snapped = snapped_now;
-
-        let mut changed = s.magnetic.guides != new_guides || newly_locked;
-        s.magnetic.guides = new_guides;
+        let mut changed = s.magnetic.note_lock(new_guides, now);
 
         // One-shot magnetic corner detent: when aiming slowly into a true 2-axis corner, pull
         // the real hardware crosshair onto that exact corner pixel ONCE so clicking nails it
@@ -11052,12 +11006,8 @@ impl State {
     /// during a press on them, it does nothing: they take only the main button.
     fn on_right_down(&mut self, p: Point) {
         self.pending_game_pointer = None;
-        if self.needs_bound_guard() {
-            self.dispatch_published_foreground_reply();
-            if self.session.is_none() || (self.needs_bound_guard() && !self.guard_game_input(false))
-            {
-                return;
-            }
+        if !self.allow_pointer_input() {
+            return;
         }
         self.cancel_zone_shortcut();
         self.hide_key_tips();
@@ -11175,12 +11125,8 @@ impl State {
     /// The middle button went down at `p`: it starts nothing on the overlay; with something
     /// drawn, outside the selection it shows the press was held back, as the main button's.
     fn on_middle_down(&mut self, p: Point) {
-        if self.needs_bound_guard() {
-            self.dispatch_published_foreground_reply();
-            if self.session.is_none() || (self.needs_bound_guard() && !self.guard_game_input(false))
-            {
-                return;
-            }
+        if !self.allow_pointer_input() {
+            return;
         }
         self.cancel_zone_shortcut();
         self.hide_tip();
@@ -11680,13 +11626,8 @@ impl State {
                 if let Some(until) =
                     paint::active_immediate_cooldown(w.immediate_cooldown_until, seen)
                 {
-                    if w.stale && w.latch.is_none() {
-                        w.latch = Some(Latch {
-                            at: until,
-                            due: false,
-                            kind: LatchKind::Cooldown,
-                        });
-                        cooldown_held = true;
+                    if w.stale {
+                        cooldown_held |= w.arm_cooldown(until);
                     }
                     continue;
                 }

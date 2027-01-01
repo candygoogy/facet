@@ -2,6 +2,8 @@
 //! mouse message, a key's state, and the text actions' calls out of the window.
 
 use snip_geometry::Point;
+use snip_render::{Control, ControlId, ControlState, Flyout, FlyoutKind};
+use std::mem::{Discriminant, discriminant};
 use std::sync::{Arc, OnceLock};
 use tracing::warn;
 use windows::Win32::Foundation::{HWND, LPARAM};
@@ -24,6 +26,36 @@ pub(crate) fn track_leave(hwnd: HWND) -> bool {
     };
     // SAFETY: `track` is a live, complete TRACKMOUSEEVENT for our window.
     unsafe { TrackMouseEvent(&mut track) }.is_ok()
+}
+
+pub(crate) fn enabled(controls: &[Control]) -> impl Iterator<Item = &Control> {
+    controls
+        .iter()
+        .filter(|c| c.state != ControlState::Disabled)
+}
+
+pub(crate) fn flyout_step(at: Option<usize>, n: usize, forward: bool) -> Option<usize> {
+    match (at, forward) {
+        _ if n == 0 => None,
+        (None, true) => Some(0),
+        (None, false) => Some(n - 1),
+        (Some(i), true) => Some((i + 1) % n),
+        (Some(i), false) => Some((i + n - 1) % n),
+    }
+}
+
+pub(crate) fn keep_or_first(
+    f: &Flyout,
+    before: Option<Discriminant<FlyoutKind>>,
+    focus: Option<ControlId>,
+) -> Option<ControlId> {
+    if before == Some(discriminant(&f.kind))
+        && focus.is_some_and(|id| enabled(&f.controls).any(|c| c.id == id))
+    {
+        focus
+    } else {
+        enabled(&f.controls).next().map(|c| c.id)
+    }
 }
 
 pub(crate) fn arrow_step(vk: u16, step: i32) -> Option<(i32, i32)> {

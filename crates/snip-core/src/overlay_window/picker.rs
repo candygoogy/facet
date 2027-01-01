@@ -23,12 +23,28 @@ pub(super) fn show_live(s: &mut super::Session) -> bool {
 }
 
 impl State {
+    fn apply_picker_dim(&mut self, fade: Option<PickerDim>, to: f32) -> bool {
+        let curve = fade.map(|d| linear_curve(PICKER_DIM_TIME.as_secs_f64()).lerp(d.from, d.to));
+        let mut failed = false;
+        for w in &mut self.windows {
+            failed |= match &curve {
+                Some(curve) => w.stack.fade_dim(curve).is_err(),
+                None => w.stack.set_dim(to).is_err(),
+            };
+            w.commit_pending = true;
+        }
+        if failed {
+            self.cancel_by(Cancel::Broken("the colour picker's dim failed"));
+        }
+        !failed
+    }
+
     /// Opens the colour picker: its bar replaces the capture bar (kept for Back),
     /// the dim fades out so the colours are true, the selection, its toolbar and the drawing
     /// wait unseen, and the desktop's pixels are read back for the magnifier.
     pub(super) fn open_picker(&mut self) {
         let now = Instant::now();
-        let (from, animations, entering) = {
+        let (fade, entering) = {
             let Some(s) = &mut self.session else { return };
             let &SessionMode::Snip {
                 quick_markup,
@@ -48,15 +64,11 @@ impl State {
                 s.pacing = None;
                 crate::turn_watch::stop();
             }
-            s.picker_dim = if animations && from > 0.0 {
-                Some(PickerDim {
-                    from,
-                    to: 0.0,
-                    since: now,
-                })
-            } else {
-                None
-            };
+            s.picker_dim = (animations && from > 0.0).then_some(PickerDim {
+                from,
+                to: 0.0,
+                since: now,
+            });
             s.markup.close_flyout();
             s.copying_text = None;
             s.magnetic.end_drag();
@@ -75,7 +87,7 @@ impl State {
             };
             s.focus = None;
             s.tip = Tip::default();
-            (from, animations, entering)
+            (s.picker_dim, entering)
         };
         if entering {
             self.stop_fade_timer();
@@ -83,21 +95,7 @@ impl State {
                 w.fade = None;
             }
         }
-        let mut dim_failed = false;
-        if animations && from > 0.0 {
-            let curve = linear_curve(PICKER_DIM_TIME.as_secs_f64()).lerp(from, 0.0);
-            for w in &mut self.windows {
-                dim_failed |= w.stack.fade_dim(&curve).is_err();
-                w.commit_pending = true;
-            }
-        } else {
-            for w in &mut self.windows {
-                dim_failed |= w.stack.set_dim(0.0).is_err();
-                w.commit_pending = true;
-            }
-        }
-        if dim_failed {
-            self.cancel_by(Cancel::Broken("the colour picker's dim failed"));
+        if !self.apply_picker_dim(fade, 0.0) {
             return;
         }
         self.arm_tip(None);
@@ -162,7 +160,7 @@ impl State {
     /// and the drawing, and the dim fades back in.
     pub(super) fn close_picker(&mut self) {
         let now = Instant::now();
-        let (from, animations) = {
+        let fade = {
             let Some(s) = &mut self.session else { return };
             if !s.is_picker() {
                 return;
@@ -194,32 +192,14 @@ impl State {
             s.copied.clear();
             s.focus = None;
             s.tip = Tip::default();
-            s.picker_dim = if animations && from < 1.0 {
-                Some(PickerDim {
-                    from,
-                    to: 1.0,
-                    since: now,
-                })
-            } else {
-                None
-            };
-            (from, animations)
+            s.picker_dim = (animations && from < 1.0).then_some(PickerDim {
+                from,
+                to: 1.0,
+                since: now,
+            });
+            s.picker_dim
         };
-        let mut dim_failed = false;
-        if animations && from < 1.0 {
-            let curve = linear_curve(PICKER_DIM_TIME.as_secs_f64()).lerp(from, 1.0);
-            for w in &mut self.windows {
-                dim_failed |= w.stack.fade_dim(&curve).is_err();
-                w.commit_pending = true;
-            }
-        } else {
-            for w in &mut self.windows {
-                dim_failed |= w.stack.set_dim(1.0).is_err();
-                w.commit_pending = true;
-            }
-        }
-        if dim_failed {
-            self.cancel_by(Cancel::Broken("the colour picker's dim failed"));
+        if !self.apply_picker_dim(fade, 1.0) {
             return;
         }
         self.arm_tip(None);

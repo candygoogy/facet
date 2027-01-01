@@ -18,12 +18,7 @@ use super::scan::centre_of_rect as centre;
 use super::{Mods, Session, State};
 use crate::markup::flyout_owner;
 use crate::text_actions::remove_all_redactions;
-
-fn enabled(controls: &[Control]) -> impl Iterator<Item = &Control> {
-    controls
-        .iter()
-        .filter(|c| c.state != ControlState::Disabled)
-}
+use crate::win_input::{enabled, flyout_step, keep_or_first};
 
 fn has(bar: &Bar, id: ControlId) -> bool {
     bar.controls.iter().any(|c| c.id == id)
@@ -238,14 +233,7 @@ impl State {
                 return false;
             }
             let at = focus.and_then(|id| items.iter().position(|(c, _)| *c == id));
-            let n = items.len();
-            if n > 0 {
-                let i = match (at, forward) {
-                    (None, true) => 0,
-                    (None, false) => n - 1,
-                    (Some(i), true) => (i + 1) % n,
-                    (Some(i), false) => (i + n - 1) % n,
-                };
+            if let Some(i) = flyout_step(at, items.len(), forward) {
                 s.flyout_focus = Some(items[i].0);
                 self.redraw();
             }
@@ -292,12 +280,7 @@ impl State {
             s.flyout_focus = None;
             return;
         };
-        let keeps = before == Some(discriminant(&f.kind))
-            && s.flyout_focus
-                .is_some_and(|id| enabled(&f.controls).any(|c| c.id == id));
-        if !keeps {
-            s.flyout_focus = enabled(&f.controls).next().map(|c| c.id);
-        }
+        s.flyout_focus = keep_or_first(f, before, s.flyout_focus);
         // The flyout hangs from its button: the focus goes back there when it closes.
         let owner = flyout_owner(f.kind);
         if on_toolbar(s, owner) {

@@ -2021,6 +2021,32 @@ fn drawing_outcome(flattened: Result<Bitmap, WinError>, plain: Bitmap) -> Drawin
     }
 }
 
+fn frozen_images(
+    renderer: &Renderer,
+    frozen: &Frozen,
+    bounds: Rect,
+    stop_on_error: bool,
+) -> Result<Vec<(snip_render::Image, Point)>, WinError> {
+    let mut images = Vec::new();
+    let mut failed = None;
+    for m in frozen.layout().monitors() {
+        if let (Some(_), Some(texture)) = (m.bounds.intersect(&bounds), frozen.texture(m.id)) {
+            match renderer.texture_image(texture) {
+                Ok(image) => images.push((
+                    image,
+                    Point {
+                        x: m.bounds.left,
+                        y: m.bounds.top,
+                    },
+                )),
+                Err(e) if stop_on_error => return Err(e),
+                Err(e) => failed = Some(e),
+            }
+        }
+    }
+    failed.map_or(Ok(images), Err)
+}
+
 /// Quick markup's drawing `doc` painted into `region` of `frozen` on the graphics card,
 /// straight from the frozen monitors' textures, starting an asynchronous read-back so the UI
 /// thread never stalls the overlay's exit fade waiting for the GPU copy.
@@ -2030,17 +2056,7 @@ fn start_flatten_frozen(
     doc: &Document,
     region: &Region,
 ) -> Result<Flattening, WinError> {
-    let bounds = region_bounds(region);
-    let mut images = Vec::new();
-    for m in frozen.layout().monitors() {
-        if let (Some(_), Some(texture)) = (m.bounds.intersect(&bounds), frozen.texture(m.id)) {
-            let at = Point {
-                x: m.bounds.left,
-                y: m.bounds.top,
-            };
-            images.push((r.texture_image(texture)?, at));
-        }
-    }
+    let images = frozen_images(r, frozen, region_bounds(region), true)?;
     let parts: Vec<_> = images.iter().map(|(image, at)| (image, *at)).collect();
     start_flatten_parts(r, &parts, doc, region, None)
 }
@@ -3379,6 +3395,17 @@ pub struct App {
     png_copies: Rc<PngCopies>,
     quit: bool,
     update_quit: bool,
+}
+
+macro_rules! remember_setting {
+    ($app:expr, $section:ident.$key:ident, $value:expr $(, $after:block)?) => {{
+        let value = $value;
+        $app.remember(|s| s.$section.$key = value);
+        $($after)?
+        $app.write_setting(stringify!($section), stringify!($key), value.to_string(), move |s| {
+            s.$section.$key == value
+        });
+    }};
 }
 
 impl App {
@@ -5441,7 +5468,7 @@ impl App {
         self.remember(|s| s.screenshots.last_tool = last);
         self.tool_said.1 = Some(last);
         let value = format!("\"{}\"", last.as_str());
-        self.write_setting("screenshots", "last_tool", &value, move |s| {
+        self.write_setting("screenshots", "last_tool", value, move |s| {
             s.screenshots.last_tool == last
         });
     }
@@ -7457,28 +7484,21 @@ impl App {
         if mode_changed {
             self.remember(|s| s.screenshots.mode = area);
             let value = format!("\"{}\"", area.as_str());
-            self.write_setting("screenshots", "mode", &value, move |s| {
+            self.write_setting("screenshots", "mode", value, move |s| {
                 s.screenshots.mode == area
             });
         }
         if quick_changed {
-            self.remember(|s| s.screenshots.quick_markup = quick_markup);
-            let value = if quick_markup { "true" } else { "false" };
-            self.write_setting("screenshots", "quick_markup", value, move |s| {
-                s.screenshots.quick_markup == quick_markup
-            });
+            remember_setting!(self, screenshots.quick_markup, quick_markup);
         }
     }
 
     fn remember_copy_on_click(&mut self, on: bool) {
-        self.remember(|s| s.screenshots.picker_copy_on_click = on);
-        let format = self.settings.screenshots.picker_copy_format;
-        for e in &self.editors {
-            e.set_picker_options(on, format);
-        }
-        let value = if on { "true" } else { "false" };
-        self.write_setting("screenshots", "picker_copy_on_click", value, move |s| {
-            s.screenshots.picker_copy_on_click == on
+        remember_setting!(self, screenshots.picker_copy_on_click, on, {
+            let format = self.settings.screenshots.picker_copy_format;
+            for e in &self.editors {
+                e.set_picker_options(on, format);
+            }
         });
     }
 
@@ -7486,22 +7506,14 @@ impl App {
     /// the settings file's `[text]` (`extractor_auto_copy`, `extractor_remove_line_breaks`),
     /// as [`App::remember_copy_on_click`] writes its own.
     fn remember_extractor(&mut self, options: ExtractorOptions) {
-        let value = |on: bool| if on { "true" } else { "false" };
         if self.settings.text.extractor_auto_copy != options.auto_copy {
-            let on = options.auto_copy;
-            self.remember(|s| s.text.extractor_auto_copy = on);
-            self.write_setting("text", "extractor_auto_copy", value(on), move |s| {
-                s.text.extractor_auto_copy == on
-            });
+            remember_setting!(self, text.extractor_auto_copy, options.auto_copy);
         }
         if self.settings.text.extractor_remove_line_breaks != options.remove_line_breaks {
-            let on = options.remove_line_breaks;
-            self.remember(|s| s.text.extractor_remove_line_breaks = on);
-            self.write_setting(
-                "text",
-                "extractor_remove_line_breaks",
-                value(on),
-                move |s| s.text.extractor_remove_line_breaks == on,
+            remember_setting!(
+                self,
+                text.extractor_remove_line_breaks,
+                options.remove_line_breaks
             );
         }
     }
@@ -7511,72 +7523,35 @@ impl App {
     pub(crate) fn remember_record_sound(&mut self, audio: AudioChanges) {
         let now = crate::vblank_guard::qpc_now();
         let newer = |choice: &AudioChoice, last| choice.at > last && choice.at <= now;
-        let value = |on: bool| if on { "true" } else { "false" };
         if let Some(click) = audio
             .system_sound
             .filter(|c| newer(c, self.system_sound_at))
         {
             self.system_sound_at = click.at;
-            self.remember(|s| s.recording.system_sound = click.value);
-            self.write_setting("recording", "system_sound", value(click.value), move |s| {
-                s.recording.system_sound == click.value
-            });
+            remember_setting!(self, recording.system_sound, click.value);
         }
         if let Some(click) = audio.microphone.filter(|c| newer(c, self.microphone_at)) {
             self.microphone_at = click.at;
-            self.remember(|s| s.recording.microphone = click.value);
-            self.write_setting("recording", "microphone", value(click.value), move |s| {
-                s.recording.microphone == click.value
-            });
+            remember_setting!(self, recording.microphone, click.value);
         }
     }
 
-    /// The overlay's hint "Hold Ctrl to look closer" showed, or Ctrl showed the lens: its
-    /// count is remembered in the settings file (`[screenshots] magnifier_hint_shown`), as
-    /// [`App::remember_copy_on_click`] writes its own.
     fn remember_magnifier_hint(&mut self, times: u8) {
-        if self.settings.screenshots.magnifier_hint_shown == times {
-            return;
+        if self.settings.screenshots.magnifier_hint_shown != times {
+            remember_setting!(self, screenshots.magnifier_hint_shown, times);
         }
-        self.remember(|s| s.screenshots.magnifier_hint_shown = times);
-        self.write_setting(
-            "screenshots",
-            "magnifier_hint_shown",
-            &times.to_string(),
-            move |s| s.screenshots.magnifier_hint_shown == times,
-        );
     }
 
-    /// The overlay's hint "Scroll to pick a larger or smaller part" showed, or the wheel
-    /// stepped a zone's level: its count is remembered in the settings file (`[screenshots]
-    /// zones_hint_shown`), as [`App::remember_magnifier_hint`] writes its own.
     fn remember_zones_hint(&mut self, times: u8) {
-        if self.settings.screenshots.zones_hint_shown == times {
-            return;
+        if self.settings.screenshots.zones_hint_shown != times {
+            remember_setting!(self, screenshots.zones_hint_shown, times);
         }
-        self.remember(|s| s.screenshots.zones_hint_shown = times);
-        self.write_setting(
-            "screenshots",
-            "zones_hint_shown",
-            &times.to_string(),
-            move |s| s.screenshots.zones_hint_shown == times,
-        );
     }
 
-    /// A pin showed its hint "Ctrl + scroll to zoom", or a pin was zoomed: the count is remembered
-    /// in the settings file (`[screenshots] pin_hint_shown`), as
-    /// [`App::remember_magnifier_hint`] writes its own.
     fn remember_pin_hint(&mut self, times: u8) {
-        if self.settings.screenshots.pin_hint_shown == times {
-            return;
+        if self.settings.screenshots.pin_hint_shown != times {
+            remember_setting!(self, screenshots.pin_hint_shown, times);
         }
-        self.remember(|s| s.screenshots.pin_hint_shown = times);
-        self.write_setting(
-            "screenshots",
-            "pin_hint_shown",
-            &times.to_string(),
-            move |s| s.screenshots.pin_hint_shown == times,
-        );
     }
 
     /// Makes `set`, a choice Core remembers itself (the overlay's mode, the last tool...), in
@@ -7597,13 +7572,13 @@ impl App {
         &self,
         section: &'static str,
         key: &'static str,
-        value: &str,
+        value: impl Into<String>,
         ok: impl Fn(&Settings) -> bool + Send + 'static,
     ) {
         let edit = snip_settings::Edit::Set {
             section,
             key,
-            value: value.to_owned(),
+            value: value.into(),
         };
         self.settings_writer.write(edit, ok);
         self.settings_write_gen.fetch_add(1, Ordering::AcqRel);
@@ -9264,32 +9239,11 @@ impl App {
         let pinned = match self.overlay.as_ref() {
             Some(overlay) => {
                 let renderer = overlay.renderer();
-                let mut images = Vec::new();
-                let mut failed = None;
-                for m in frozen.layout().monitors() {
-                    if let (Some(_), Some(texture)) =
-                        (m.bounds.intersect(&bounds), frozen.texture(m.id))
-                    {
-                        match renderer.texture_image(texture) {
-                            Ok(image) => images.push((
-                                image,
-                                Point {
-                                    x: m.bounds.left,
-                                    y: m.bounds.top,
-                                },
-                            )),
-                            Err(e) => failed = Some(e),
-                        }
-                    }
-                }
-                match failed {
-                    Some(e) => Err(e),
-                    None => {
-                        let parts: Vec<_> = images.iter().map(|(i, at)| (i, *at)).collect();
-                        self.pins
-                            .pin(&renderer, &parts, drawing.as_ref(), &region, &[])
-                    }
-                }
+                frozen_images(&renderer, frozen, bounds, false).and_then(|images| {
+                    let parts: Vec<_> = images.iter().map(|(image, at)| (image, *at)).collect();
+                    self.pins
+                        .pin(&renderer, &parts, drawing.as_ref(), &region, &[])
+                })
             }
             None => Err(WinError::new(
                 "pin: no renderer",

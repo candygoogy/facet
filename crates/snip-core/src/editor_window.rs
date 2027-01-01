@@ -7363,44 +7363,34 @@ impl State {
             self.flyout_scene = None;
         }
         if let Some(last) = self.last.take() {
-            if now.bar != last.bar {
-                for b in [&now.bar, &last.bar].into_iter().flatten() {
-                    self.parts.push(b.rect);
+            fn changed(
+                parts: &mut Vec<Rect>,
+                current: Option<Print>,
+                previous: Option<Print>,
+                reach: i32,
+            ) {
+                if current != previous {
+                    for p in [current, previous].into_iter().flatten() {
+                        parts.push(grow(p.rect, reach));
+                    }
                 }
             }
-            if now.pinned_format != last.pinned_format {
-                for f in [now.pinned_format, last.pinned_format]
-                    .into_iter()
-                    .flatten()
-                {
-                    self.parts.push(grow(f.rect, reach));
-                }
-            }
+            changed(&mut self.parts, now.bar, last.bar, 0);
+            changed(
+                &mut self.parts,
+                now.pinned_format,
+                last.pinned_format,
+                reach,
+            );
             if now.flyout != last.flyout {
                 for (f, _) in [&now.flyout, &last.flyout].into_iter().flatten() {
                     self.parts.push(grow(f.rect, reach));
                 }
             }
-            if now.tooltip != last.tooltip {
-                for t in [&now.tooltip, &last.tooltip].into_iter().flatten() {
-                    self.parts.push(grow(t.rect, reach));
-                }
-            }
-            if now.zoom_chip != last.zoom_chip {
-                for t in [&now.zoom_chip, &last.zoom_chip].into_iter().flatten() {
-                    self.parts.push(grow(t.rect, reach));
-                }
-            }
-            if now.magnifier != last.magnifier {
-                for m in [&now.magnifier, &last.magnifier].into_iter().flatten() {
-                    self.parts.push(m.rect);
-                }
-            }
-            if now.toast != last.toast {
-                for c in [&now.toast, &last.toast].into_iter().flatten() {
-                    self.parts.push(c.rect);
-                }
-            }
+            changed(&mut self.parts, now.tooltip, last.tooltip, reach);
+            changed(&mut self.parts, now.zoom_chip, last.zoom_chip, reach);
+            changed(&mut self.parts, now.magnifier, last.magnifier, 0);
+            changed(&mut self.parts, now.toast, last.toast, 0);
             if now.words != last.words {
                 let changed = self.words_parts(last.words, now.words);
                 self.under.extend(&changed);
@@ -7894,35 +7884,18 @@ impl State {
             self.parts.push(view.magnifier.area());
             self.deferred = true;
         }
-        // The tooltip while it fades in or out.
-        if self.tip_motion.running(now) {
-            let reach = self.px(SHADOW_REACH_DIP);
-            let ghost = self.tip_motion.ghost(now).map(|(t, _)| t.rect);
-            for r in self
-                .tooltip
-                .as_ref()
-                .map(|t| t.rect)
-                .into_iter()
-                .chain(ghost)
-            {
-                self.parts.push(grow(r, reach));
+        for (motion, live) in [
+            (&self.tip_motion, &self.tooltip),
+            (&self.zoom_chip_motion, &self.zoom_chip),
+        ] {
+            if motion.running(now) {
+                let reach = self.px(SHADOW_REACH_DIP);
+                let ghost = motion.ghost(now).map(|(t, _)| t.rect);
+                for r in live.as_ref().map(|t| t.rect).into_iter().chain(ghost) {
+                    self.parts.push(grow(r, reach));
+                }
+                self.deferred = true;
             }
-            self.deferred = true;
-        }
-        // The zoom chip while it fades in or out.
-        if self.zoom_chip_motion.running(now) {
-            let reach = self.px(SHADOW_REACH_DIP);
-            let ghost = self.zoom_chip_motion.ghost(now).map(|(t, _)| t.rect);
-            for r in self
-                .zoom_chip
-                .as_ref()
-                .map(|t| t.rect)
-                .into_iter()
-                .chain(ghost)
-            {
-                self.parts.push(grow(r, reach));
-            }
-            self.deferred = true;
         }
         // The command row while it turns into the crop bar or back, or a button blends.
         if (self.row_motion.running(now) || self.row_looks.running(now))

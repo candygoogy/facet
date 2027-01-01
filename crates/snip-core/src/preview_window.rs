@@ -426,18 +426,24 @@ impl Preview {
         };
         let now = Instant::now();
         let dark = is_dark_mode();
+        let mut fresh = Fresh {
+            gone: None,
+            thumb: image,
+            coming,
+            layout,
+            note,
+            auto_save,
+            dark,
+            stay: Duration::from_secs(u64::from(seconds)),
+            card,
+            scale,
+            name,
+            animate,
+            slot,
+            on_action,
+        };
         if let Some(carry) = carry {
-            let state = Fresh {
-                thumb: image,
-                coming,
-                layout,
-                note,
-                auto_save,
-                dark,
-                stay: Duration::from_secs(u64::from(seconds)),
-            };
-            let preview =
-                Self::take_place(carry, state, card, scale, name, animate, slot, on_action)?;
+            let preview = Self::take_place(carry, fresh)?;
             *preview.gone.borrow_mut() = gone;
             return Ok(preview);
         }
@@ -445,80 +451,11 @@ impl Preview {
         let first = transient::frame(&CARD_MOTION, phase, now, animate);
         let placed = Placement::of(&first, card.top, scale);
 
-        let mut host = Host::take_or_new(slot, renderer, |r| {
+        let host = Host::take_or_new(slot, renderer, |r| {
             Host::new(r, CLASS, NAME, Some(wndproc), card, false)
         })?;
-        // On error, dropping `host` destroys the window.
-        let surface = host.place(
-            card.translate(0, placed.y - card.top),
-            first.opacity,
-            name,
-            dark,
-        )?;
-        let hwnd = host.hwnd();
-        let shared = Rc::new(Shared {
-            share: RefCell::default(),
-            stay_timer: CardTimer::default(),
-            tip_timer: CardTimer::default(),
-            inner: RefCell::new(Inner {
-                host: Some(host),
-                broken: false,
-                thumb: image,
-                coming,
-                arrived: None,
-                picture_since: None,
-                stale: false,
-                deferred: 0,
-                layout,
-                note,
-                auto_save,
-                dark,
-                accent: accent_color_for_theme(dark),
-                surface,
-                origin: Point {
-                    x: card.left,
-                    y: card.top,
-                },
-                scale,
-                offset: first.offset,
-                opacity: first.opacity,
-                placed,
-                phase,
-                animate,
-                stay: Duration::from_secs(u64::from(seconds)),
-                hovered: false,
-                hover: None,
-                pressed: None,
-                looks: PreviewLooks::default(),
-                looks_moving: false,
-                replacing: None,
-                pacing: animate.then(FramePacing::default),
-                voice: CardVoice::default(),
-                tip: CardTip::new(animate),
-                through: false,
-            }),
-            on_action,
-            slot: Rc::clone(slot),
-            hwnd: Cell::new(Some(hwnd)),
-            done: Cell::new(false),
-        });
-        // The window holds one reference from here until the card ends ([`detach`]).
-        let raw = Rc::into_raw(Rc::clone(&shared));
-        // SAFETY: our window, on this thread; `raw` stays valid until `detach` (or, should
-        // the window be destroyed first, WM_NCDESTROY) takes it back.
-        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize) };
-        let preview = Preview {
-            shared,
-            gone: RefCell::new(gone),
-        };
-
-        if let Ok(mut inner) = preview.shared.inner.try_borrow_mut() {
-            if let Some(target) = inner.host.as_mut().and_then(Host::target_mut) {
-                let _ = target.frame_ready();
-            }
-            // On error, dropping `preview` hides the window and destroys it.
-            paint(&mut inner)?;
-        }
+        fresh.gone = gone;
+        let (preview, hwnd) = fresh.attach(host, phase, first, placed, None)?;
         if !hidden {
             transient::show(hwnd);
         }
@@ -541,25 +478,16 @@ impl Preview {
     /// The newer card's side of taking the place of `carry`'s: the window where it is, at
     /// its opacity, its motion going on (a leave comes back); the old content cross-fades
     /// out once the new picture is made; the stay starts again.
-    #[allow(clippy::too_many_arguments, reason = "one card's full description")]
-    fn take_place(
-        carry: Carry,
-        fresh: Fresh,
-        card: Rect,
-        scale: u32,
-        name: PCWSTR,
-        animate: bool,
-        slot: &HostSlot,
-        on_action: Box<dyn Fn(PreviewAction)>,
-    ) -> Result<Preview, WinError> {
+    fn take_place(carry: Carry, fresh: Fresh<'_>) -> Result<Preview, WinError> {
+        let animate = fresh.animate;
         let Carry {
-            mut host,
+            host,
             top,
             offset,
             opacity,
             phase,
             hovered,
-            mut old,
+            old,
         } = carry;
         let now = Instant::now();
         let phase = match phase {
@@ -582,82 +510,8 @@ impl Preview {
             offset,
             done: false,
         };
-        let placed = Placement::of(&f, card.top, scale);
-        // On error, dropping `host` destroys the window.
-        let surface = host.place(
-            card.translate(0, placed.y - card.top),
-            opacity,
-            name,
-            fresh.dark,
-        )?;
-        let hwnd = host.hwnd();
-        old.dy += (top - card.top) as f32;
-        let shared = Rc::new(Shared {
-            share: RefCell::default(),
-            stay_timer: CardTimer::default(),
-            tip_timer: CardTimer::default(),
-            inner: RefCell::new(Inner {
-                host: Some(host),
-                broken: false,
-                thumb: fresh.thumb,
-                coming: fresh.coming,
-                arrived: None,
-                picture_since: None,
-                stale: false,
-                deferred: 0,
-                layout: fresh.layout,
-                note: fresh.note,
-                auto_save: fresh.auto_save,
-                dark: fresh.dark,
-                accent: accent_color_for_theme(fresh.dark),
-                surface,
-                origin: Point {
-                    x: card.left,
-                    y: card.top,
-                },
-                scale,
-                offset,
-                opacity,
-                placed,
-                phase,
-                animate,
-                stay: fresh.stay,
-                hovered,
-                hover: None,
-                pressed: None,
-                looks: PreviewLooks::default(),
-                looks_moving: false,
-                replacing: animate.then_some(old),
-                pacing: None,
-                voice: CardVoice::default(),
-                tip: CardTip::new(animate),
-                through: false,
-            }),
-            on_action,
-            slot: Rc::clone(slot),
-            hwnd: Cell::new(Some(hwnd)),
-            done: Cell::new(false),
-        });
-        // As in `show_card`: the window holds one reference until the card ends.
-        let raw = Rc::into_raw(Rc::clone(&shared));
-        // SAFETY: our window, on this thread; `raw` stays valid until `detach` (or
-        // WM_NCDESTROY) takes it back. The old card cleared its own pointer first.
-        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize) };
-        let preview = Preview::of(shared);
-        if let Ok(mut inner) = preview.shared.inner.try_borrow_mut() {
-            if let Some(target) = inner.host.as_mut().and_then(Host::target_mut) {
-                let _ = target.frame_ready();
-            }
-            // Now, as the window may have taken a new height: the old content over the new
-            // card's surface. On error, dropping `preview` hides the window and destroys it.
-            paint(&mut inner)?;
-            if inner.phase == Phase::Shown {
-                // The full stay again from now (none while the pointer is over the card).
-                start_stay(&inner, hwnd, &preview.shared.stay_timer);
-            }
-            // A newer card: its own lines, once.
-            speak_appearance(&mut inner, hwnd);
-        }
+        let placed = Placement::of(&f, fresh.card.top, fresh.scale);
+        let (preview, _) = fresh.attach(host, phase, f, placed, Some((top, hovered, old)))?;
         Ok(preview)
     }
 
@@ -715,6 +569,7 @@ impl Preview {
     }
 
     /// The handle of a card on `shared`, holding no other card.
+    #[cfg(test)]
     fn of(shared: Rc<Shared>) -> Preview {
         Preview {
             shared,
@@ -883,8 +738,14 @@ fn needs_frame(inner: &Inner) -> bool {
         || inner.tip.moving
 }
 
-/// A new card's own state, for [`Preview::take_place`].
-struct Fresh {
+struct Fresh<'a> {
+    gone: Option<Box<Preview>>,
+    card: Rect,
+    scale: u32,
+    name: PCWSTR,
+    animate: bool,
+    slot: &'a HostSlot,
+    on_action: Box<dyn Fn(PreviewAction)>,
     thumb: Option<Image>,
     coming: Option<Receiver<Bitmap>>,
     layout: PreviewLayout,
@@ -892,6 +753,108 @@ struct Fresh {
     auto_save: bool,
     dark: bool,
     stay: Duration,
+}
+
+impl Fresh<'_> {
+    fn attach(
+        self,
+        mut host: Host,
+        phase: Phase,
+        first: Frame,
+        placed: Placement,
+        previous: Option<(i32, bool, Replaced)>,
+    ) -> Result<(Preview, HWND), WinError> {
+        let card = self.card;
+        let animate = self.animate;
+        // On error, dropping `host` destroys the window.
+        let surface = host.place(
+            card.translate(0, placed.y - card.top),
+            first.opacity,
+            self.name,
+            self.dark,
+        )?;
+        let hwnd = host.hwnd();
+        let reused = previous.is_some();
+        let (hovered, replacing) = match previous {
+            Some((top, hovered, mut old)) => {
+                old.dy += (top - card.top) as f32;
+                (hovered, Some(old))
+            }
+            None => (false, None),
+        };
+        let shared = Rc::new(Shared {
+            share: RefCell::default(),
+            stay_timer: CardTimer::default(),
+            tip_timer: CardTimer::default(),
+            inner: RefCell::new(Inner {
+                host: Some(host),
+                broken: false,
+                thumb: self.thumb,
+                coming: self.coming,
+                arrived: None,
+                picture_since: None,
+                stale: false,
+                deferred: 0,
+                layout: self.layout,
+                note: self.note,
+                auto_save: self.auto_save,
+                dark: self.dark,
+                accent: accent_color_for_theme(self.dark),
+                surface,
+                origin: Point {
+                    x: card.left,
+                    y: card.top,
+                },
+                scale: self.scale,
+                offset: first.offset,
+                opacity: first.opacity,
+                placed,
+                phase,
+                animate,
+                stay: self.stay,
+                hovered,
+                hover: None,
+                pressed: None,
+                looks: PreviewLooks::default(),
+                looks_moving: false,
+                replacing: replacing.filter(|_| animate),
+                pacing: (animate && !reused).then(FramePacing::default),
+                voice: CardVoice::default(),
+                tip: CardTip::new(animate),
+                through: false,
+            }),
+            on_action: self.on_action,
+            slot: Rc::clone(self.slot),
+            hwnd: Cell::new(Some(hwnd)),
+            done: Cell::new(false),
+        });
+        // The window holds one reference from here until the card ends ([`detach`]).
+        let raw = Rc::into_raw(Rc::clone(&shared));
+        // SAFETY: our window, on this thread; `raw` stays valid until `detach` (or, should
+        // the window be destroyed first, WM_NCDESTROY) takes it back.
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize) };
+        let preview = Preview {
+            shared,
+            gone: RefCell::new(self.gone),
+        };
+
+        if let Ok(mut inner) = preview.shared.inner.try_borrow_mut() {
+            if let Some(target) = inner.host.as_mut().and_then(Host::target_mut) {
+                let _ = target.frame_ready();
+            }
+            // On error, dropping `preview` hides the window and destroys it.
+            paint(&mut inner)?;
+            if reused {
+                if inner.phase == Phase::Shown {
+                    // The full stay again from now (none while the pointer is over the card).
+                    start_stay(&inner, hwnd, &preview.shared.stay_timer);
+                }
+                // A newer card: its own lines, once.
+                speak_appearance(&mut inner, hwnd);
+            }
+        }
+        Ok((preview, hwnd))
+    }
 }
 
 /// What a card is about, besides its picture.
@@ -2067,6 +2030,7 @@ mod tests {
         let layout = preview_layout(carry.old.layout.card, 100, &PreviewNote::None);
         let card = layout.card.translate(0, top);
         let fresh = Fresh {
+            gone: None,
             thumb: None,
             coming: None,
             layout,
@@ -2074,18 +2038,14 @@ mod tests {
             auto_save: false,
             dark: false,
             stay: Duration::from_secs(4),
-        };
-        Preview::take_place(
-            carry,
-            fresh,
             card,
-            100,
-            NAME,
+            scale: 100,
+            name: NAME,
             animate,
-            &HostSlot::default(),
-            Box::new(|_| {}),
-        )
-        .unwrap()
+            slot: &HostSlot::default(),
+            on_action: Box::new(|_| {}),
+        };
+        Preview::take_place(carry, fresh).unwrap()
     }
 
     #[test]

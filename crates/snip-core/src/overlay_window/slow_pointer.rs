@@ -349,36 +349,29 @@ impl RawInput {
     /// of the overlay's while it is in the foreground, nothing otherwise (no
     /// `RIDEV_INPUTSINK`). True when it is read.
     pub(super) fn register(&mut self) -> bool {
-        if self.mode == RawMode::Foreground {
-            return true;
-        }
-        if matches!(self.mode, RawMode::InputSink(_)) {
-            self.remove();
-        }
-        if set_raw_mouse(RAWINPUTDEVICE_FLAGS(0), HWND::default()) {
-            self.mode = RawMode::Foreground;
-            true
-        } else {
-            false
-        }
+        self.switch(
+            RawMode::Foreground,
+            RAWINPUTDEVICE_FLAGS(0),
+            HWND::default(),
+        )
     }
 
     /// Raw mouse input comes to `hwnd` even while another program holds the foreground
     /// (`RIDEV_INPUTSINK`), to detect a foreground game pinning the pointer.
     pub(super) fn register_input_sink(&mut self, hwnd: HWND) -> bool {
-        let target = hwnd.0 as isize;
-        if self.mode == RawMode::InputSink(target) {
+        self.switch(RawMode::InputSink(hwnd.0 as isize), RIDEV_INPUTSINK, hwnd)
+    }
+
+    fn switch(&mut self, mode: RawMode, flags: RAWINPUTDEVICE_FLAGS, window: HWND) -> bool {
+        if self.mode == mode {
             return true;
         }
-        if self.mode != RawMode::Off {
-            self.remove();
+        self.remove();
+        if !set_raw_mouse(flags, window) {
+            return false;
         }
-        if set_raw_mouse(RIDEV_INPUTSINK, hwnd) {
-            self.mode = RawMode::InputSink(target);
-            true
-        } else {
-            false
-        }
+        self.mode = mode;
+        true
     }
 
     /// True while foreground raw mouse input is registered for the slow pointer.

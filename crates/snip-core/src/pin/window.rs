@@ -272,14 +272,6 @@ struct PinBoostGate {
 }
 
 impl PinBoostGate {
-    fn target_key(&self) -> Option<snip_win::DisplayTargetKey> {
-        self.target_key
-    }
-
-    fn has_baseline(&self) -> bool {
-        self.comp_snap.is_some()
-    }
-
     fn check_monitor_changed_with(&mut self, monitor_lookup: impl FnOnce() -> isize) -> bool {
         #[cfg(test)]
         if self.test_period_locked {
@@ -336,9 +328,7 @@ impl PinBoostGate {
     }
 
     fn seed_baseline(&mut self, comp: Option<compositor_stats::DetailedCounts>) {
-        if self.comp_snap.is_none() && comp.is_some() {
-            self.comp_snap = comp;
-        }
+        self.comp_snap = self.comp_snap.or(comp);
     }
 
     fn note_boost_dropped(&mut self, comp: Option<compositor_stats::DetailedCounts>) {
@@ -488,6 +478,22 @@ impl Drop for ChromeWindow {
 }
 
 impl PinState {
+    /// Refreshes the boost gate's cached monitor, nominal refresh period, and target-matched
+    /// compositor baseline once the pin window is placed on its monitor.
+    pub(super) fn refresh_boost_gate(&self, hwnd: HWND) {
+        let mut gate = self.boost_gate.get();
+        if gate.check_monitor_changed_with(|| self.lookup_monitor(hwnd)) || gate.comp_snap.is_none()
+        {
+            gate.ensure_nominal_with(
+                || self.lookup_monitor(hwnd),
+                |m| (self.lookup_monitor_hz(hwnd), self.lookup_target_key(m)),
+            );
+            let key = gate.target_key;
+            gate.seed_baseline(compositor_stats::detailed_counts_for_target(key));
+        }
+        self.boost_gate.set(gate);
+    }
+
     fn note(&self, event: PinEvent) {
         self.notes.borrow_mut().push_back(Note::Event(event));
     }
@@ -637,7 +643,7 @@ impl PinState {
         };
         let freq = vblank_guard::qpc_freq();
         let rect = self.placed.get().window;
-        let comp = match self.boost_gate.get().target_key() {
+        let comp = match self.boost_gate.get().target_key {
             Some(key) => compositor_stats::detailed_counts_for_target(Some(key)),
             None => compositor_stats::detailed_counts_for_window(hwnd),
         };
@@ -798,46 +804,17 @@ impl PinWindow {
         sync_badge(self.hwnd, s);
     }
 
-    /// Refreshes the boost gate's cached monitor, nominal refresh period, and target-matched
-    /// compositor baseline once the pin window is placed on its monitor.
-    pub(super) fn refresh_boost_gate(&self) {
-        let mut gate = self.state.boost_gate.get();
-        if gate.check_monitor_changed_with(|| self.state.lookup_monitor(self.hwnd))
-            || !gate.has_baseline()
-        {
-            gate.ensure_nominal_with(
-                || self.state.lookup_monitor(self.hwnd),
-                |m| {
-                    (
-                        self.state.lookup_monitor_hz(self.hwnd),
-                        self.state.lookup_target_key(m),
-                    )
-                },
-            );
-            let key = gate.target_key();
-            gate.seed_baseline(compositor_stats::detailed_counts_for_target(key));
-        }
-        self.state.boost_gate.set(gate);
-    }
-
     /// Puts the window at `rect` on the virtual desktop and shows it without taking the
     /// focus: on top of every topmost window, or directly under `below` (our own window).
     /// The window alone: its chrome, left under it, follows ([`show_chrome_over`]).
     pub(super) fn show_at(&self, rect: Rect, below: Option<HWND>, show: bool) {
-        let after = below.unwrap_or(HWND_TOPMOST);
-        let visibility = if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
-        // SAFETY: our window; plain values.
-        let _ = unsafe {
-            SetWindowPos(
-                self.hwnd,
-                Some(after),
-                rect.left,
-                rect.top,
-                rect.width() as i32,
-                rect.height() as i32,
-                SWP_NOACTIVATE | SWP_NOOWNERZORDER | visibility,
-            )
-        };
+        place_window(
+            self.hwnd,
+            rect,
+            show,
+            Some(below.unwrap_or(HWND_TOPMOST)),
+            SWP_NOOWNERZORDER,
+        );
     }
 
     /// Hides the window and lets go of its picture, for reuse; no timer of the pin it was
@@ -1181,7 +1158,7 @@ fn drop_motion_boost(hwnd: HWND, s: &PinState) {
     if s.motion_boost.take().is_some() {
         kill_timer(hwnd, TIMER_BOOST);
         let mut gate = s.boost_gate.get();
-        gate.note_boost_dropped(s.sample_boost_comp(gate.target_key()));
+        gate.note_boost_dropped(s.sample_boost_comp(gate.target_key));
         s.boost_gate.set(gate);
     }
 }
@@ -1348,27 +1325,43 @@ fn track_button(hwnd: HWND, s: &PinState, client: Option<Point>) {
     }
 }
 
-/// Makes the chrome window of the pin window `owner`: owned by it (always just above
-/// it), click-through, never activated, left out of captures, hidden.
-pub(super) fn create_chrome_window() -> Result<HWND, WinError> {
+fn register_class(
+    mut wc: WNDCLASSEXW,
+    arrow: bool,
+    context: &'static str,
+) -> Result<HINSTANCE, WinError> {
     // SAFETY: no module name: the handle of this program, which is never freed.
     let module = unsafe { GetModuleHandleW(None) }
         .map_err(|e| WinError::new("pin: GetModuleHandleW", e.code().0))?;
     let instance = HINSTANCE::from(module);
-    let wc = WNDCLASSEXW {
-        cbSize: size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(chrome_wndproc),
-        hInstance: instance,
-        lpszClassName: CHROME_CLASS,
-        ..Default::default()
-    };
+    wc.cbSize = size_of::<WNDCLASSEXW>() as u32;
+    wc.hInstance = instance;
+    if arrow {
+        // SAFETY: a system cursor; no module.
+        wc.hCursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+    }
     // SAFETY: `wc` is complete and its strings are static.
     if unsafe { RegisterClassExW(&wc) } == 0 {
         let e = windows::core::Error::from_thread();
         if e.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
-            return Err(WinError::new("pin: RegisterClassExW (chrome)", e.code().0));
+            return Err(WinError::new(context, e.code().0));
         }
     }
+    Ok(instance)
+}
+
+/// Makes the chrome window of the pin window `owner`: owned by it (always just above
+/// it), click-through, never activated, left out of captures, hidden.
+pub(super) fn create_chrome_window() -> Result<HWND, WinError> {
+    let instance = register_class(
+        WNDCLASSEXW {
+            lpfnWndProc: Some(chrome_wndproc),
+            lpszClassName: CHROME_CLASS,
+            ..Default::default()
+        },
+        false,
+        "pin: RegisterClassExW (chrome)",
+    )?;
     // SAFETY: the class is registered; its strings are static.
     let hwnd = unsafe {
         CreateWindowExW(
@@ -1433,6 +1426,22 @@ extern "system" fn chrome_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+fn place_window(hwnd: HWND, rect: Rect, show: bool, after: Option<HWND>, z: SET_WINDOW_POS_FLAGS) {
+    let visibility = if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+    // SAFETY: our window; plain values.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            after,
+            rect.left,
+            rect.top,
+            rect.width() as i32,
+            rect.height() as i32,
+            SWP_NOACTIVATE | z | visibility,
+        )
+    };
+}
+
 /// Shows the chrome window at `rect` (round the pin, [`Placed::chrome`]) without taking the
 /// focus: just above the pin, as its owner keeps it.
 pub(super) fn show_chrome_at(chrome: HWND, rect: Rect, show: bool) {
@@ -1442,19 +1451,7 @@ pub(super) fn show_chrome_at(chrome: HWND, rect: Rect, show: bool) {
     if window_rect(chrome) == rect && unsafe { IsWindowVisible(chrome) }.as_bool() == show {
         return;
     }
-    let visibility = if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
-    // SAFETY: our window; plain values.
-    let _ = unsafe {
-        SetWindowPos(
-            chrome,
-            None,
-            rect.left,
-            rect.top,
-            rect.width() as i32,
-            rect.height() as i32,
-            SWP_NOACTIVATE | SWP_NOZORDER | visibility,
-        )
-    };
+    place_window(chrome, rect, show, None, SWP_NOZORDER);
 }
 
 /// How to put the chrome window `chrome` directly above its pin's window `pin` in the Z
@@ -1481,19 +1478,7 @@ fn directly_above(pin: HWND, chrome: HWND) -> (Option<HWND>, SET_WINDOW_POS_FLAG
 /// pin was next activated. One window call, as [`show_chrome_at`]'s.
 pub(super) fn show_chrome_over(chrome: HWND, pin: HWND, rect: Rect, show: bool) {
     let (after, z) = directly_above(pin, chrome);
-    let visibility = if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
-    // SAFETY: our window; plain values.
-    let _ = unsafe {
-        SetWindowPos(
-            chrome,
-            after,
-            rect.left,
-            rect.top,
-            rect.width() as i32,
-            rect.height() as i32,
-            SWP_NOACTIVATE | z | visibility,
-        )
-    };
+    place_window(chrome, rect, show, after, z);
 }
 
 /// Shows a new pin's window at `rect` on the virtual desktop and its chrome window at
@@ -1720,7 +1705,7 @@ pub(super) fn percent_text(buf: &mut [u8; 12], percent: u32) -> &str {
 
 /// The monitor the label of a pin placed as `placed` stays on: the one it is cut to, else
 /// the one most of its window is on.
-fn label_monitor(s: &PinState, placed: &Placed) -> Rect {
+pub(super) fn label_monitor(s: &PinState, placed: &Placed) -> Rect {
     if placed.around.is_some() {
         return placed.screen;
     }
@@ -2102,60 +2087,22 @@ pub(super) fn sync_badge(hwnd: HWND, s: &PinState) -> bool {
             s.failed("its badge", &e);
             false
         });
-    // Directly above the chrome (the window above it goes first), unless it is already.
-    // SAFETY: a plain query; none above gives an error.
-    let above = unsafe { GetWindow(c.hwnd, GW_HWNDPREV) }
-        .ok()
-        .filter(|h| !h.is_invalid());
-    let (after, z) = match above {
-        Some(h) if h == badge => (None, SWP_NOZORDER),
-        Some(h) => (Some(h), SWP_NOOWNERZORDER),
-        None => (Some(HWND_TOP), SWP_NOOWNERZORDER),
-    };
-    let visibility = if pin_shown {
-        SWP_SHOWWINDOW
-    } else {
-        SWP_HIDEWINDOW
-    };
-    // SAFETY: our window; plain values.
-    let _ = unsafe {
-        SetWindowPos(
-            badge,
-            after,
-            r.left,
-            r.top,
-            r.width() as i32,
-            r.height() as i32,
-            SWP_NOACTIVATE | z | visibility,
-        )
-    };
+    show_chrome_over(badge, c.hwnd, r, pin_shown);
     moved
 }
 
 /// The window over a click-through pin's badge ([`sync_badge`]), owned by its chrome
 /// `chrome` (so above it), handing its mouse to the pin's window `pin`; hidden.
 fn create_badge_window(chrome: HWND, pin: HWND) -> Result<HWND, WinError> {
-    // SAFETY: no module name: the handle of this program, which is never freed.
-    let module = unsafe { GetModuleHandleW(None) }
-        .map_err(|e| WinError::new("pin: GetModuleHandleW", e.code().0))?;
-    let instance = HINSTANCE::from(module);
-    // SAFETY: a system cursor; no module.
-    let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
-    let wc = WNDCLASSEXW {
-        cbSize: size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(badge_wndproc),
-        hInstance: instance,
-        hCursor: cursor,
-        lpszClassName: BADGE_CLASS,
-        ..Default::default()
-    };
-    // SAFETY: `wc` is complete and its strings are static.
-    if unsafe { RegisterClassExW(&wc) } == 0 {
-        let e = windows::core::Error::from_thread();
-        if e.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
-            return Err(WinError::new("pin: RegisterClassExW (badge)", e.code().0));
-        }
-    }
+    let instance = register_class(
+        WNDCLASSEXW {
+            lpfnWndProc: Some(badge_wndproc),
+            lpszClassName: BADGE_CLASS,
+            ..Default::default()
+        },
+        true,
+        "pin: RegisterClassExW (badge)",
+    )?;
     // SAFETY: the class is registered; its strings are static; a popup's parent is its
     // owner.
     let hwnd = unsafe {
@@ -2774,7 +2721,7 @@ fn under_pointer(hwnd: HWND, s: &PinState, pointer: Option<Point>) -> Under {
 }
 
 /// The pointer on the virtual desktop now; `None` when it cannot be read.
-fn cursor_pos() -> Option<Point> {
+pub(super) fn cursor_pos() -> Option<Point> {
     let mut at = POINT::default();
     // SAFETY: `at` is a live local.
     unsafe { GetCursorPos(&mut at) }
@@ -2889,16 +2836,7 @@ fn end_drag(hwnd: HWND, s: &PinState) {
         set_cursor(IDC_ARROW);
         lift(s, false);
     }
-    let mut gate = s.boost_gate.get();
-    if gate.check_monitor_changed_with(|| s.lookup_monitor(hwnd)) || !gate.has_baseline() {
-        gate.ensure_nominal_with(
-            || s.lookup_monitor(hwnd),
-            |m| (s.lookup_monitor_hz(hwnd), s.lookup_target_key(m)),
-        );
-        let key = gate.target_key();
-        gate.seed_baseline(compositor_stats::detailed_counts_for_target(key));
-    }
-    s.boost_gate.set(gate);
+    s.refresh_boost_gate(hwnd);
     let msg_qpc = s.trace_on().then(vblank_guard::qpc_now);
     sync_chrome(s);
     s.traced_commit(hwnd, "its drop", PinTraceKind::DragDrop, msg_qpc);
@@ -3158,29 +3096,16 @@ pub(super) fn lowest_of(hwnds: &[HWND]) -> Option<HWND> {
 
 /// Makes a hidden pin window.
 fn create_window() -> Result<HWND, WinError> {
-    // SAFETY: no module name: the handle of this program, which is never freed.
-    let module = unsafe { GetModuleHandleW(None) }
-        .map_err(|e| WinError::new("pin: GetModuleHandleW", e.code().0))?;
-    let instance = HINSTANCE::from(module);
-    // The arrow at rest; the move pointer only while it is dragged ([`drag_to`]).
-    // SAFETY: a system cursor; no module.
-    let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
-    let wc = WNDCLASSEXW {
-        cbSize: size_of::<WNDCLASSEXW>() as u32,
-        style: CS_DBLCLKS,
-        lpfnWndProc: Some(wndproc),
-        hInstance: instance,
-        hCursor: cursor,
-        lpszClassName: CLASS,
-        ..Default::default()
-    };
-    // SAFETY: `wc` is complete and its strings are static.
-    if unsafe { RegisterClassExW(&wc) } == 0 {
-        let e = windows::core::Error::from_thread();
-        if e.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
-            return Err(WinError::new("pin: RegisterClassExW", e.code().0));
-        }
-    }
+    let instance = register_class(
+        WNDCLASSEXW {
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(wndproc),
+            lpszClassName: CLASS,
+            ..Default::default()
+        },
+        true,
+        "pin: RegisterClassExW",
+    )?;
     // SAFETY: the class is registered; its strings are static. The state is attached
     // after creation.
     let hwnd = unsafe {

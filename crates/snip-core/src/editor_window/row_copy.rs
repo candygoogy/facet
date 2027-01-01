@@ -70,27 +70,22 @@ impl Copies {
         place: impl FnOnce(SaveInput) + Send + 'static,
     ) {
         self.reap();
-        let picture = match source {
-            Source::Ready(bitmap) => return place(SaveInput::Ready(bitmap)),
-            Source::Direct(rows) => return place(SaveInput::Rows(rows)),
-            Source::Pending(picture) => picture,
-            Source::Framed(output) => {
-                let work = crate::app::CountedWork::picture();
-                self.0.push(background_off_thread(
-                    move |_| {
-                        let _work = work;
-                        place(SaveInput::Framed(output));
-                    },
-                    None,
-                ));
-                return;
-            }
-        };
+        match source {
+            Source::Ready(bitmap) => place(SaveInput::Ready(bitmap)),
+            Source::Direct(rows) => place(SaveInput::Rows(rows)),
+            Source::Pending(picture) => self.queue(move || {
+                place(SaveInput::Ready(Arc::clone(LazyLock::force(&picture))));
+            }),
+            Source::Framed(output) => self.queue(move || place(SaveInput::Framed(output))),
+        }
+    }
+
+    fn queue(&mut self, copy: impl FnOnce() + Send + 'static) {
         let work = crate::app::CountedWork::picture();
         self.0.push(background_off_thread(
             move |_| {
                 let _work = work;
-                place(SaveInput::Ready(Arc::clone(LazyLock::force(&picture))));
+                copy();
             },
             None,
         ));

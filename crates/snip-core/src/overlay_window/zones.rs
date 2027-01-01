@@ -334,11 +334,6 @@ impl std::hash::Hasher for ZoneHasher {
     fn write_u64(&mut self, value: u64) {
         self.0 = (self.0.rotate_left(17) ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     }
-
-    #[inline]
-    fn write_u32(&mut self, value: u32) {
-        self.write_u64(u64::from(value));
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1015,6 +1010,31 @@ fn zones_hint_shows(s: &Session) -> bool {
         .is_some_and(|(t, _)| t.crumb.is_some() || t.text.as_ref() == ZONES_HINT)
 }
 
+fn own_window(own: &[super::Window], id: u64) -> bool {
+    own.iter().any(|w| w.hwnd.0 as usize as u64 == id)
+}
+
+fn covers_window(
+    w: &WindowInfo,
+    bounds: Rect,
+    own: &[super::Window],
+    src: &dyn ZoneProvider,
+) -> bool {
+    w.bounds.intersect(&bounds).is_some() && !own_window(own, w.id) && !src.is_desktop(w.id)
+}
+
+fn zone_windows<'a>(
+    selection: &'a snip_geometry::Selection,
+    src: &'a dyn ZoneProvider,
+) -> Option<&'a [WindowInfo]> {
+    let list = selection.windows();
+    if list.is_empty() {
+        src.windows()
+    } else {
+        Some(list)
+    }
+}
+
 impl State {
     /// Read only the state the overlay already has. In particular, never gather
     /// parts, hit test, or request a frame on behalf of the harness.
@@ -1138,15 +1158,6 @@ impl State {
             }
         }
         s.selection.set_zone(None)
-    }
-
-    /// Ctrl places by hand ([`State::magnetic_snap_point`] reads it the same way): no zone.
-    fn ctrl_by_hand(&self, s: &Session) -> bool {
-        if self.selection_magnifier == MagnifierMode::Off {
-            self.mouse_ctrl
-        } else {
-            s.ctrl.held()
-        }
     }
 
     /// After the first frame: the provider's session begins, and the window list is asked
@@ -1302,12 +1313,7 @@ impl State {
         {
             return false;
         }
-        let other = |info: &WindowInfo| {
-            !self
-                .windows
-                .iter()
-                .any(|w| w.hwnd.0 as usize as u64 == info.id)
-        };
+        let other = |info: &WindowInfo| !own_window(&self.windows, info.id);
         let list = if let Some(src) = &self.zone_source
             && self.rectangle_zones != RectangleZones::Off
         {
@@ -1430,19 +1436,14 @@ impl State {
         let (Some(s), Some(src)) = (self.session.as_mut(), self.zone_source.as_mut()) else {
             return;
         };
-        let list = if s.selection.windows().is_empty() {
-            match src.windows() {
-                Some(list) => list,
-                None => return,
-            }
-        } else {
-            s.selection.windows()
+        let Some(list) = zone_windows(&s.selection, src.as_ref()) else {
+            return;
         };
         let game = s.zones.game;
         let counts = |w: &WindowInfo| {
             game != w.id
                 && !s.card_trees.iter().any(|(id, _)| *id == w.id)
-                && !own.iter().any(|o| o.hwnd.0 as usize as u64 == w.id)
+                && !own_window(own, w.id)
                 && !src.is_desktop(w.id)
         };
         let mut ahead = [(0u64, Rect::default()); PREFETCH_MOST];
@@ -1621,11 +1622,7 @@ impl State {
         {
             return false;
         }
-        let list = if s.selection.windows().is_empty() {
-            src.windows().unwrap_or(&[])
-        } else {
-            s.selection.windows()
-        };
+        let list = zone_windows(&s.selection, src.as_ref()).unwrap_or(&[]);
         if list
             .get(index)
             .is_none_or(|w| w.id != id || w.bounds != bounds)
@@ -1634,14 +1631,7 @@ impl State {
         }
         let above = list[..index]
             .iter()
-            .filter(|w| {
-                w.bounds.intersect(&bounds).is_some()
-                    && !self
-                        .windows
-                        .iter()
-                        .any(|o| o.hwnd.0 as usize as u64 == w.id)
-                    && !src.is_desktop(w.id)
-            })
+            .filter(|w| covers_window(w, bounds, &self.windows, src.as_ref()))
             .map(|w| w.bounds);
         if above.eq(s.zones.occluders.iter().copied()) {
             return false;
@@ -2028,7 +2018,7 @@ impl State {
             Some("inactive")
         } else if s.bar.menu_open() || over_controls(s, p) {
             Some("controls")
-        } else if self.ctrl_by_hand(s) {
+        } else if s.ctrl_by_hand(self.selection_magnifier, self.mouse_ctrl) {
             Some("ctrl")
         } else {
             None
@@ -2334,11 +2324,7 @@ impl State {
         if s.selection.windows().is_empty() && src.windows().is_none() {
             src.request_windows();
         }
-        let list = if s.selection.windows().is_empty() {
-            src.windows().unwrap_or(&[])
-        } else {
-            s.selection.windows()
-        };
+        let list = zone_windows(&s.selection, src.as_ref()).unwrap_or(&[]);
         let list_key = (list.as_ptr() as usize, list.len());
         if s.zones.cache_list_key != Some(list_key) {
             s.zones.invalidate_occlude_cache();
@@ -2358,9 +2344,7 @@ impl State {
                 list.iter()
                     .enumerate()
                     .find(|(_, w)| {
-                        w.bounds.contains(p)
-                            && !own.iter().any(|o| o.hwnd.0 as usize as u64 == w.id)
-                            && !src.is_desktop(w.id)
+                        w.bounds.contains(p) && !own_window(own, w.id) && !src.is_desktop(w.id)
                     })
                     .map(|(idx, w)| (idx, w.id, w.bounds))
             });
@@ -2388,11 +2372,7 @@ impl State {
                 (win_idx, id, bounds),
                 list[..win_idx]
                     .iter()
-                    .filter(|w| {
-                        w.bounds.intersect(&bounds).is_some()
-                            && !own.iter().any(|o| o.hwnd.0 as usize as u64 == w.id)
-                            && !src.is_desktop(w.id)
-                    })
+                    .filter(|w| covers_window(w, bounds, own, src.as_ref()))
                     .map(|w| w.bounds),
             );
             // "Windows only" asks for no tree: the top-level window is the one level.

@@ -9,12 +9,8 @@ use snip_geometry::design::motion as table;
 use snip_geometry::{Point, PointF, RectF};
 use snip_render::Spring;
 
-/// How long the viewfinder takes to close in and fade in, and to dissolve, in seconds.
-pub(super) const HOVER_FADE_IN_S: f32 = table::FASTER_MS as f32 / 1000.0;
-pub(super) const HOVER_FADE_OUT_S: f32 = table::FASTER_MS as f32 / 1000.0;
-/// How long a dragged edge's glow takes to fade in, and to dissolve, in seconds.
-pub(super) const DRAG_FADE_IN_S: f32 = table::FASTER_MS as f32 / 1000.0;
-pub(super) const DRAG_FADE_OUT_S: f32 = table::FASTER_MS as f32 / 1000.0;
+/// Duration of the viewfinder and drag-edge fades, in seconds.
+pub(super) const FADE_S: f32 = table::FASTER_MS as f32 / 1000.0;
 /// How long the lock-in pulse takes to fall away (quadratically), in milliseconds.
 pub(super) const SNAP_PULSE_MS: f32 = table::FAST_MS as f32;
 
@@ -86,14 +82,7 @@ mod tests {
     /// The magnetic edges read the motion table: 83 ms fades, a 167 ms pulse.
     #[test]
     fn the_magnetic_edges_read_the_motion_table() {
-        for s in [
-            HOVER_FADE_IN_S,
-            HOVER_FADE_OUT_S,
-            DRAG_FADE_IN_S,
-            DRAG_FADE_OUT_S,
-        ] {
-            assert!((s - 0.083).abs() < 1e-6, "{s}");
-        }
+        assert!((FADE_S - 0.083).abs() < 1e-6, "{FADE_S}");
         assert_eq!(SNAP_PULSE_MS, 167.0);
     }
 

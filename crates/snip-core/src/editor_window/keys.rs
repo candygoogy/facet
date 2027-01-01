@@ -8,7 +8,7 @@ use std::mem::{Discriminant, discriminant};
 
 use snip_draw::{Effect, bounds};
 use snip_geometry::{PointF, Rect};
-use snip_render::{Control, ControlId, ControlState, FlyoutKind};
+use snip_render::{ControlId, ControlState, FlyoutKind};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
@@ -17,13 +17,7 @@ use super::State;
 use crate::editor::{ArrowMods, crop_key, drag_crop, shape_key};
 
 use crate::overlay_window::centre_of_rect as centre;
-use crate::win_input::is_arrow;
-
-fn enabled(controls: &[Control]) -> impl Iterator<Item = &Control> {
-    controls
-        .iter()
-        .filter(|c| c.state != ControlState::Disabled)
-}
+use crate::win_input::{enabled, flyout_step, is_arrow, keep_or_first};
 
 impl State {
     /// Keys that move the keyboard focus or act where it is, before the editor's own keys:
@@ -146,17 +140,10 @@ impl State {
         let at = self
             .flyout_focus
             .and_then(|id| items.iter().position(|(c, _)| *c == id));
-        let n = items.len();
         let forward = vk == VK_DOWN.0 || vk == VK_RIGHT.0 || (vk == VK_TAB.0 && !mods.shift);
         let back = vk == VK_UP.0 || vk == VK_LEFT.0 || (vk == VK_TAB.0 && mods.shift);
         if forward || back {
-            if n > 0 {
-                let i = match (at, forward) {
-                    (None, true) => 0,
-                    (None, false) => n - 1,
-                    (Some(i), true) => (i + 1) % n,
-                    (Some(i), false) => (i + n - 1) % n,
-                };
+            if let Some(i) = flyout_step(at, items.len(), forward) {
                 self.flyout_focus = Some(items[i].0);
             }
             return true;
@@ -230,13 +217,7 @@ impl State {
             self.flyout_focus = None;
             return;
         };
-        let keeps = before == Some(discriminant(&f.kind))
-            && self
-                .flyout_focus
-                .is_some_and(|id| enabled(&f.controls).any(|c| c.id == id));
-        if !keeps {
-            self.flyout_focus = enabled(&f.controls).next().map(|c| c.id);
-        }
+        self.flyout_focus = keep_or_first(f, before, self.flyout_focus);
     }
 
     /// An arrow with the focus on the picture: while cropping, the crop area moves (with
