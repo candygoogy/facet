@@ -138,7 +138,7 @@ pub use instance::{
 pub use journal::{Journal, RegistryStore, RegistryType, Store, TestRegistryStore};
 pub use keys::{
     DUMMY_VK, Decision, HookEvent, HotKeys, KeyCapture, KeyEvent, KeyMachine, KeyRouting,
-    KeyboardHook, OverlayKey, Trigger, Watchdog, remove_keyboard_hooks,
+    KeyboardHook, OverlayKey, Trigger, Watchdog, is_modifier, remove_keyboard_hooks,
 };
 pub use mica::{
     MICA_ALT_BACKDROP, MICA_BACKDROP, apply_mica, backdrop_type, is_theme_change, set_dark_frame,

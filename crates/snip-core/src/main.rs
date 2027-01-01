@@ -491,11 +491,8 @@ fn uninstall_cleanup(folders: &Folders, silent: bool) -> ExitCode {
     let dir = snip_win::test_var_os!(snip_core::DATA_DIR_VAR).filter(|d| !d.is_empty());
     let ui = snip_ipc::ui_instance(dir.as_deref().map(Path::new));
     let test = test_registry().is_some();
-    // As in snip-video's link::instance_name. A silent uninstall never terminates a clip.
-    let video = dir.as_deref().map_or_else(
-        || "snip-video".to_owned(),
-        |d| format!("snip-video-{}", data_dir_instance(Path::new(d))),
-    );
+    // A silent uninstall never terminates a clip.
+    let video = snip_ipc::video_instance(dir.as_deref().map(Path::new));
     // Other tests run the video helper from the same folder.
     let end_helpers = !test || snip_win::test_var_os!(END_HELPERS_VAR).is_some_and(|v| v == "1");
     let mut store = system_store();

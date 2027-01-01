@@ -3,7 +3,7 @@
 //! to complete if the window closes. Nothing here runs until a Share click.
 
 use std::marker::PhantomData;
-use std::path::PathBuf;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -83,15 +83,12 @@ impl Prepared {
     /// The clip player calls this on its worker only after loading,
     /// finalisation and any outstanding save or replacement have succeeded.
     pub fn clip(
-        folder: &std::path::Path,
-        state: Clip,
+        folder: &Path,
+        path: &Path,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, WinError> {
-        let Clip::Ready(path) = state else {
-            return Err(WinError::failed(FAILED));
-        };
         let snapshot =
-            Snapshot::clip(folder, &path, cancelled).map_err(|e| WinError::from_io(FAILED, &e))?;
+            Snapshot::clip(folder, path, cancelled).map_err(|e| WinError::from_io(FAILED, &e))?;
         Self::from_snapshot(snapshot)
     }
 
@@ -157,16 +154,6 @@ fn accepted(lease: &Mutex<Option<Snapshot>>) {
 fn cancel_supply(lease: &Mutex<Option<Snapshot>>) {
     let copy = lock(lease).take();
     drop(copy);
-}
-
-/// Clip commands must not accidentally share an old file while saving a trim.
-pub enum Clip {
-    /// Loading, remuxing, trimming or writing.
-    Busy,
-    /// The last save or preparation failed.
-    Failed,
-    /// The complete file represented by the clip window.
-    Ready(PathBuf),
 }
 
 /// The owner keeps one registration until it closes or starts a new Share.
@@ -385,7 +372,6 @@ impl Drop for Job {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     #[test]
     fn windows_review_cancellation_releases_the_copy_before_destruction() -> std::io::Result<()> {
@@ -447,13 +433,6 @@ mod tests {
             cancelled.store(true, Ordering::Release);
             Ok::<_, ()>(())
         }));
-    }
-
-    #[test]
-    fn busy_and_failed_clips_never_reach_windows() {
-        for state in [Clip::Busy, Clip::Failed] {
-            assert!(Prepared::clip(Path::new("unused"), state, &|| false).is_err());
-        }
     }
 
     #[test]

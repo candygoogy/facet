@@ -1421,7 +1421,7 @@ impl PinManager {
     /// pointer again: a hover or press the overlay cut short ends unless the pointer is
     /// still over the pin.
     pub fn uncover(&mut self) {
-        self.uncover_at(window::cursor_pos());
+        self.uncover_at(snip_win::message_data::cursor_pos());
     }
 
     /// [`PinManager::uncover`] with the pointer at `pointer` (on the virtual desktop).

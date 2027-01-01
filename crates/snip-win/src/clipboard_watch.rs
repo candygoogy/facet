@@ -4,7 +4,7 @@
 //! [`elevated_copy`] opens the clipboard, to read a bitmap's size, never its pixels.
 
 use snip_geometry::Rect;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{BITMAP, GetObjectW, HBITMAP};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, GetClipboardData, GetClipboardOwner,
@@ -12,9 +12,7 @@ use windows::Win32::System::DataExchange::{
     RegisterClipboardFormatW, RemoveClipboardFormatListener,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
-};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use crate::WinError;
 use crate::frame::{extended_frame, window_rect};
@@ -207,9 +205,7 @@ pub fn active_window_area() -> Option<Rect> {
     {
         return Some(area);
     }
-    let mut p = POINT::default();
-    // SAFETY: `p` is a live local.
-    unsafe { GetCursorPos(&mut p) }.ok()?;
+    let p = crate::message_data::cursor_pos()?;
     Some(Rect {
         left: p.x,
         top: p.y,

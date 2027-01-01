@@ -162,7 +162,7 @@ fn is_overlay_key(vk: u16, held: u8, selecting: bool, pins: bool) -> bool {
 }
 
 /// True for Win, Ctrl, Alt and Shift, either side.
-pub(crate) fn is_modifier(vk: u16) -> bool {
+pub fn is_modifier(vk: u16) -> bool {
     modifier_bit(vk).is_some()
 }
 

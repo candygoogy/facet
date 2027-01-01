@@ -44,6 +44,7 @@ use snip_render::{
     preview_layout, preview_rect, replace_progress, tallest_preview_rect, tooltip_above,
 };
 use snip_win::announce::{self, Description, Urgency};
+use snip_win::message_data::{client_point, track_leave};
 use snip_win::{WinError, animations_enabled, is_dark_mode};
 use tracing::warn;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
@@ -57,7 +58,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::frame_pacing::{FramePacing, log_entrance};
-use crate::win_input::{client_point, track_leave};
 use snip_render::window::transient::{self, CARD_MOTION, Frame, Host, HostSlot, Phase, Placement};
 
 /// The window class.
@@ -1297,6 +1297,7 @@ fn handle(
 fn card_description(text: &str) -> Description<'_> {
     Description {
         name: text,
+        keys: None,
         role: ROLE_SYSTEM_CLIENT,
         state: 0,
     }
@@ -1325,9 +1326,8 @@ fn speak_hover(inner: &mut Inner, hwnd: HWND, name: Option<&'static str>) {
         Some(name) => announce::describe(
             hwnd,
             &Description {
-                name,
                 role: ROLE_SYSTEM_PUSHBUTTON,
-                state: 0,
+                ..card_description(name)
             },
             event,
         ),

@@ -1343,7 +1343,7 @@ fn badge_mask() -> Vec<u8> {
         let rim = (BADGE_RADIUS + BADGE_RIM - d + 0.5).clamp(0.0, 1.0) - disc;
         let dropped = x.hypot(y - BADGE_SHADOW_DROP);
         let shadow = BADGE_SHADOW_ALPHA
-            * normal_cdf((BADGE_RADIUS - dropped) / BADGE_SHADOW_SIGMA)
+            * snip_render::normal_above((dropped - BADGE_RADIUS) / BADGE_SHADOW_SIGMA)
             * (1.0 - disc);
         let mut va = (0.0, shadow);
         va = over(va, 1.0, BADGE_RIM_ALPHA * rim);
@@ -1363,22 +1363,6 @@ fn badge_mask() -> Vec<u8> {
         *px = [v, v, v, a];
     }
     out
-}
-
-/// The standard normal distribution's cumulative function (Abramowitz and Stegun 7.1.26
-/// for erf, within 1.5e-7): how much of a Gaussian-blurred edge lies `x` sigmas inside.
-fn normal_cdf(x: f32) -> f32 {
-    let z = x.abs() / std::f32::consts::SQRT_2;
-    let t = 1.0 / (1.0 + 0.327_591_1 * z);
-    let poly = t
-        * (0.254_829_6
-            + t * (-0.284_496_74 + t * (1.421_413_7 + t * (-1.453_152 + t * 1.061_405_4))));
-    let erf = 1.0 - poly * (-z * z).exp();
-    if x >= 0.0 {
-        0.5 * (1.0 + erf)
-    } else {
-        0.5 * (1.0 - erf)
-    }
 }
 
 /// How much of pixel (`x`, `y`) lies inside a `w` x `h` rectangle with [`HERO_RADIUS`]

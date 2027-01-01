@@ -47,6 +47,7 @@ use snip_render::{
     measure_toast_text, paint_bar_toast, paint_bar_toast_replacing, replace_progress, timeline_bar,
     toast_gone, toast_leaves, toast_moving, tooltip_above, tooltip_for, volume_flyout,
 };
+use snip_win::message_data::{client_point, cursor_pos, track_leave};
 use snip_win::{RecycleError, WinError};
 use tracing::{info, warn};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -54,11 +55,11 @@ use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ValidateRect};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
+    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LEFT, VK_RETURN,
+    VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
     IsWindowVisible, MINMAXINFO, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_CAPTURECHANGED, WM_CLOSE,
     WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
@@ -1603,9 +1604,7 @@ impl Drop for ClipWindow {
 
 /// The work area and scale of the monitor under the pointer.
 fn cursor_work_area() -> Result<(Rect, u32), WinError> {
-    let mut p = POINT::default();
-    // SAFETY: `p` is a live local.
-    let _ = unsafe { GetCursorPos(&mut p) };
+    let p = cursor_pos().unwrap_or_default();
     work_area_for(Rect {
         left: p.x,
         top: p.y,
@@ -1625,13 +1624,6 @@ fn centred_client(size: Size, work: Rect, scale: u32) -> Rect {
         top: top.max(work.top + title),
         right: left + w,
         bottom: top.max(work.top + title) + h,
-    }
-}
-
-fn client_point(lp: LPARAM) -> Point {
-    Point {
-        x: i32::from((lp.0 & 0xffff) as u16 as i16),
-        y: i32::from(((lp.0 >> 16) & 0xffff) as u16 as i16),
     }
 }
 
@@ -2843,20 +2835,6 @@ impl State {
         });
     }
 
-    fn track_leave(&mut self) {
-        if self.tracking_leave {
-            return;
-        }
-        let mut track = TRACKMOUSEEVENT {
-            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-            dwFlags: TME_LEAVE,
-            hwndTrack: self.hwnd,
-            dwHoverTime: 0,
-        };
-        // SAFETY: `track` is a live, complete TRACKMOUSEEVENT for our own window.
-        self.tracking_leave = unsafe { TrackMouseEvent(&mut track) }.is_ok();
-    }
-
     fn on_timeline(&self, p: Point) -> bool {
         let area = if self.trim.is_some() {
             // The strip and its handles, not the readouts above.
@@ -2910,7 +2888,9 @@ impl State {
     }
 
     fn mouse_move(&mut self, p: Point, now: Instant) {
-        self.track_leave();
+        if !self.tracking_leave {
+            self.tracking_leave = track_leave(self.hwnd);
+        }
         self.pointer = Some(p);
         if self.delete_ask_mouse_move(p, now)
             || self.gif_mouse_move(p, now)
@@ -3269,7 +3249,7 @@ impl State {
     }
 
     fn share(&mut self) {
-        use snip_win::share::{Clip, FAILED, Job, PREPARING, Prepared};
+        use snip_win::share::{FAILED, Job, PREPARING, Prepared};
         if self.polling_share || self.sharing.as_ref().is_some_and(|job| !job.can_restart()) {
             return;
         }
@@ -3289,7 +3269,7 @@ impl State {
         match Job::start(self.wake.clone(), move |cancelled| {
             let _worker = worker;
             let _guard = guard;
-            Prepared::clip(&folder, Clip::Ready(path), cancelled)
+            Prepared::clip(&folder, &path, cancelled)
         }) {
             Ok(job) => {
                 self.sharing = Some(job);

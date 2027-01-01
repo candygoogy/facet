@@ -13,16 +13,64 @@
 //! - [`dpi_change`] takes `WM_DPICHANGED`'s rectangle only when it is readable and could be a
 //!   window's place on a screen; the scale, which is in the message itself, counts either way.
 
+use snip_geometry::Point;
 use std::mem::{align_of, size_of};
 
-use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect, ScreenToClient};
 use windows::Win32::System::Memory::{
     MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
     PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
     PAGE_WRITECOPY, VirtualQuery,
 };
 use windows::Win32::System::Threading::GetCurrentThreadStackLimits;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+/// Asks Windows for a `WM_MOUSELEAVE` once the pointer leaves the window (at once, when it
+/// is not the window under the pointer).
+pub fn track_leave(hwnd: HWND) -> bool {
+    let mut track = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    // SAFETY: `track` is a live, complete TRACKMOUSEEVENT for our window.
+    unsafe { TrackMouseEvent(&mut track) }.is_ok()
+}
+
+/// The point in a mouse message's `lp`, as signed 16-bit values: client coordinates, or
+/// screen ones for `WM_MOUSEWHEEL`.
+#[inline]
+pub fn client_point(lp: LPARAM) -> Point {
+    Point {
+        x: i32::from((lp.0 & 0xffff) as u16 as i16),
+        y: i32::from(((lp.0 >> 16) & 0xffff) as u16 as i16),
+    }
+}
+
+/// The pointer on the virtual desktop now; `None` when it cannot be read.
+pub fn cursor_pos() -> Option<Point> {
+    let mut p = POINT::default();
+    // SAFETY: `p` is a live local.
+    unsafe { GetCursorPos(&mut p) }.ok()?;
+    Some(Point { x: p.x, y: p.y })
+}
+
+/// The current pointer in client coordinates. Keep the point if conversion fails.
+pub fn client_cursor_pos(hwnd: HWND) -> Option<Point> {
+    let Point { x, y } = cursor_pos()?;
+    let mut p = POINT { x, y };
+    // SAFETY: `p` is a live local.
+    let _ = unsafe { ScreenToClient(hwnd, &mut p) };
+    Some(Point { x: p.x, y: p.y })
+}
+
+/// Whether the pointer is inside the window, including its non-client area.
+pub fn pointer_in(hwnd: HWND) -> bool {
+    cursor_pos().is_some_and(|p| crate::window_rect(hwnd).is_some_and(|r| r.contains(p)))
+}
 
 /// What the memory must allow.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -176,7 +224,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use windows::Win32::Foundation::{HWND, LRESULT};
+    use windows::Win32::Foundation::LRESULT;
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, MINMAXINFO};
 
     static READ_ONLY: RECT = RECT {

@@ -35,8 +35,8 @@ use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThreadId, GetProcessTimes, INFINITE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetCursorPos, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
-    PM_REMOVE, PeekMessageW, PostThreadMessageW, QS_ALLINPUT, TranslateMessage, WM_APP, WM_QUIT,
+    DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
+    PeekMessageW, PostThreadMessageW, QS_ALLINPUT, TranslateMessage, WM_APP, WM_QUIT,
 };
 
 use crate::clip_window::ClipWindow;
@@ -1122,9 +1122,7 @@ impl App {
             return;
         }
         let t = Instant::now();
-        let mut p = windows::Win32::Foundation::POINT::default();
-        // SAFETY: `p` is a live local the call fills in.
-        let _ = unsafe { GetCursorPos(&mut p) };
+        let p = snip_win::message_data::cursor_pos().unwrap_or_default();
         let spot = Rect {
             left: p.x,
             top: p.y,

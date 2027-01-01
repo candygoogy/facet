@@ -36,37 +36,31 @@ use snip_render::{
     pin_opacity_thumb_state, place_tray_menu, row_pace, tray_menu,
 };
 use snip_settings::Settings;
-use snip_win::{WinError, animations_enabled, is_dark_mode};
+use snip_win::message_data::{client_point, pointer_in, track_leave};
+use snip_win::{WinError, animations_enabled, announce, is_dark_mode};
 use tracing::{info, warn};
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
-    CoInitializeEx,
-};
-use windows::Win32::System::Variant::{VARIANT, VT_I4};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Accessibility::{
-    CLSID_AccPropServices, IAccPropServices, NotifyWinEvent, PROPID_ACC_KEYBOARDSHORTCUT,
-    PROPID_ACC_NAME, PROPID_ACC_ROLE, PROPID_ACC_STATE, ROLE_SYSTEM_CHECKBUTTON,
-    ROLE_SYSTEM_MENUITEM, ROLE_SYSTEM_MENUPOPUP,
+    ROLE_SYSTEM_CHECKBUTTON, ROLE_SYSTEM_MENUITEM, ROLE_SYSTEM_MENUPOPUP,
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
-    TrackMouseEvent, VIRTUAL_KEY, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_LEFT,
-    VK_MBUTTON, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY, VK_DOWN,
+    VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_LEFT, VK_MBUTTON, VK_RBUTTON, VK_RETURN, VK_RIGHT,
+    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CHILDID_SELF, DefWindowProcW, EVENT_OBJECT_FOCUS, EVENT_OBJECT_STATECHANGE,
-    EVENT_SYSTEM_MENUPOPUPEND, EVENT_SYSTEM_MENUPOPUPSTART, GWL_EXSTYLE, GWLP_USERDATA,
-    GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, KillTimer, MA_ACTIVATE,
-    OBJID_CLIENT, STATE_SYSTEM_CHECKED, STATE_SYSTEM_FOCUSED, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_TIMER, WS_EX_NOACTIVATE,
+    DefWindowProcW, EVENT_OBJECT_FOCUS, EVENT_OBJECT_STATECHANGE, EVENT_SYSTEM_MENUPOPUPEND,
+    EVENT_SYSTEM_MENUPOPUPSTART, GWL_EXSTYLE, GWLP_USERDATA, GetForegroundWindow,
+    GetWindowLongPtrW, KillTimer, MA_ACTIVATE, STATE_SYSTEM_CHECKED, STATE_SYSTEM_FOCUSED,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE,
+    WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN,
+    WM_TIMER, WS_EX_NOACTIVATE,
 };
 use windows::core::{PCWSTR, w};
 
-use crate::win_input::{client_point, key_down};
+use crate::win_input::key_down;
 use snip_render::window::transient::{self, Frame, Host, HostSlot, Phase, Placement};
 
 /// The window class.
@@ -233,116 +227,29 @@ enum Described {
     Switch(bool),
 }
 
-/// The annotations of the window's client object for Narrator.
-struct Annotations {
-    service: IAccPropServices,
-    /// The menu's own name: "Facet", or "Pin menu".
-    menu_name: String,
-}
-
-impl Annotations {
-    /// The annotation service, on this thread (Core's UI thread). COM is joined here as a
-    /// single-threaded apartment, as the save dialog on this thread joins it, and never
-    /// left: the thread lives as long as Core. `None` when COM cannot give the service.
-    fn new() -> Option<Annotations> {
-        // SAFETY: plain call; an apartment already there (either kind) is kept as it is.
-        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-        // SAFETY: plain creation of a system COM object.
-        let service =
-            unsafe { CoCreateInstance(&CLSID_AccPropServices, None, CLSCTX_INPROC_SERVER) }
-                .map_err(|e| warn!("tray menu: no accessibility annotations: {e}"))
-                .ok()?;
-        Some(Annotations {
-            service,
-            menu_name: "Facet".into(),
-        })
-    }
-
-    /// Describes `hwnd`'s client object as `what`; with `event`, tells Narrator so.
-    fn describe(&self, hwnd: HWND, what: &Described, event: Option<u32>) {
-        let (name, role, state, keys) = match what {
-            Described::Menu => (
-                self.menu_name.clone(),
-                ROLE_SYSTEM_MENUPOPUP,
-                0,
-                String::new(),
-            ),
-            Described::Item(label, keys) => (
-                label.clone(),
-                ROLE_SYSTEM_MENUITEM,
-                STATE_SYSTEM_FOCUSED | STATE_SYSTEM_FOCUSABLE,
-                keys.clone(),
-            ),
-            Described::Switch(on) => (
-                "Shortcuts".to_string(),
+impl Described {
+    fn describe(&self, hwnd: HWND, menu_name: &str, event: Option<u32>) {
+        let focused = STATE_SYSTEM_FOCUSED | STATE_SYSTEM_FOCUSABLE;
+        let (name, role, state, keys) = match self {
+            Self::Menu => (menu_name, ROLE_SYSTEM_MENUPOPUP, 0, ""),
+            Self::Item(label, keys) => {
+                (label.as_str(), ROLE_SYSTEM_MENUITEM, focused, keys.as_str())
+            }
+            Self::Switch(on) => (
+                "Shortcuts",
                 ROLE_SYSTEM_CHECKBUTTON,
-                STATE_SYSTEM_FOCUSED
-                    | STATE_SYSTEM_FOCUSABLE
-                    | if *on { STATE_SYSTEM_CHECKED } else { 0 },
-                String::new(),
+                focused | if *on { STATE_SYSTEM_CHECKED } else { 0 },
+                "",
             ),
         };
-        let client = OBJID_CLIENT.0 as u32;
-        let name = wide(&name);
-        let keys = wide(&keys);
-        // SAFETY: our window; the strings are NUL-terminated and copied by the calls; the
-        // VARIANTs hold plain integers.
-        unsafe {
-            let _ = self.service.SetHwndPropStr(
-                hwnd,
-                client,
-                CHILDID_SELF,
-                PROPID_ACC_NAME,
-                PCWSTR(name.as_ptr()),
-            );
-            let _ = self.service.SetHwndPropStr(
-                hwnd,
-                client,
-                CHILDID_SELF,
-                PROPID_ACC_KEYBOARDSHORTCUT,
-                PCWSTR(keys.as_ptr()),
-            );
-            let _ =
-                self.service
-                    .SetHwndProp(hwnd, client, CHILDID_SELF, PROPID_ACC_ROLE, &int(role));
-            let _ =
-                self.service
-                    .SetHwndProp(hwnd, client, CHILDID_SELF, PROPID_ACC_STATE, &int(state));
-        }
-        if let Some(event) = event {
-            // SAFETY: plain call about our own window.
-            unsafe { NotifyWinEvent(event, hwnd, OBJID_CLIENT.0, CHILDID_SELF as i32) };
-        }
+        let description = announce::Description {
+            name,
+            role,
+            state,
+            keys: Some(keys),
+        };
+        announce::describe(hwnd, &description, event);
     }
-}
-
-/// `s` as a NUL-terminated UTF-16 string.
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-/// A VARIANT holding `v` as a 4-byte integer.
-fn int(v: u32) -> VARIANT {
-    let mut var = VARIANT::default();
-    // SAFETY: writing the plain fields of a zeroed VARIANT; it holds no pointer.
-    unsafe {
-        let inner = &mut *var.Anonymous.Anonymous;
-        inner.vt = VT_I4;
-        inner.Anonymous.lVal = v as i32;
-    }
-    var
-}
-
-thread_local! {
-    static ANNOTATIONS: RefCell<Option<Option<Rc<Annotations>>>> = const { RefCell::new(None) };
-}
-
-/// This thread's annotation service, made on first use.
-fn annotations() -> Option<Rc<Annotations>> {
-    ANNOTATIONS.with_borrow_mut(|a| {
-        a.get_or_insert_with(|| Annotations::new().map(Rc::new))
-            .clone()
-    })
 }
 
 /// The state the window procedure changes.
@@ -464,7 +371,7 @@ struct Shared {
     hwnd: Cell<Option<HWND>>,
     /// The menu has ended: nothing more happens.
     done: Cell<bool>,
-    a11y: Option<Rc<Annotations>>,
+    a11y_name: Option<&'static str>,
 }
 
 /// The open tray menu. Dropping it closes the window at once.
@@ -498,14 +405,14 @@ impl TrayMenuWindow {
     /// Makes the menu's window ahead of its first opening, hidden, sized for the menu at
     /// the primary monitor's scale, and paints a menu into it once, so the first opening
     /// makes no window, swap chain, text layout or icon. Leaves it in `slot`. The
-    /// accessibility annotation service ([`annotations`]) is made here too, for the tray and
+    /// accessibility annotation service ([`announce::prepare`]) is made here too, for the tray and
     /// pin menus alike: made at the first opening, it cost that click 0.8 to 2.2 ms.
     pub(crate) fn prepare(
         renderer: &Renderer,
         slot: &HostSlot,
         settings: &Settings,
     ) -> Result<(), WinError> {
-        drop(annotations());
+        announce::prepare();
         if slot.borrow().is_some() {
             return Ok(());
         }
@@ -639,12 +546,7 @@ impl TrayMenuWindow {
             slot: Rc::clone(slot),
             hwnd: Cell::new(Some(hwnd)),
             done: Cell::new(false),
-            a11y: annotations().map(|a| {
-                Rc::new(Annotations {
-                    service: a.service.clone(),
-                    menu_name: if pin { "Pin menu" } else { "Facet" }.into(),
-                })
-            }),
+            a11y_name: announce::prepare().then_some(if pin { "Pin menu" } else { "Facet" }),
         });
         // The window holds one reference until the menu ends ([`detach`]).
         let raw = Rc::into_raw(Rc::clone(&shared));
@@ -659,8 +561,8 @@ impl TrayMenuWindow {
             // On error, dropping `window` hides the window and destroys it.
             paint(&mut inner, Instant::now())?;
         }
-        if let Some(a) = &window.shared.a11y {
-            a.describe(hwnd, &Described::Menu, None);
+        if let Some(name) = window.shared.a11y_name {
+            Described::Menu.describe(hwnd, name, None);
         }
         transient::show(hwnd);
         // SAFETY: our window, on this thread; this thread has the foreground (the tray's
@@ -683,17 +585,9 @@ impl TrayMenuWindow {
             // SAFETY: our window, on this thread; the timer goes with `finish` or the poll.
             unsafe { SetTimer(Some(hwnd), UNACTIVATED_POLL, UNACTIVATED_POLL_MS, None) };
         }
-        if let Some(a) = &window.shared.a11y {
-            // SAFETY: plain call about our own window.
-            unsafe {
-                NotifyWinEvent(
-                    EVENT_SYSTEM_MENUPOPUPSTART,
-                    hwnd,
-                    OBJID_CLIENT.0,
-                    CHILDID_SELF as i32,
-                );
-            }
-            a.describe(hwnd, &Described::Menu, None);
+        if let Some(name) = window.shared.a11y_name {
+            announce::notify(hwnd, EVENT_SYSTEM_MENUPOPUPSTART);
+            Described::Menu.describe(hwnd, name, None);
         }
         if let Ok(mut inner) = window.shared.inner.try_borrow_mut() {
             // Once more at the first frame now that it shows (a flip-model swap chain may
@@ -940,16 +834,8 @@ fn finish(shared: &Shared) {
     };
     // SAFETY: our window, on this thread; fails harmlessly when no poll runs.
     let _ = unsafe { KillTimer(Some(hwnd), UNACTIVATED_POLL) };
-    if shared.a11y.is_some() {
-        // SAFETY: plain call about our own window.
-        unsafe {
-            NotifyWinEvent(
-                EVENT_SYSTEM_MENUPOPUPEND,
-                hwnd,
-                OBJID_CLIENT.0,
-                CHILDID_SELF as i32,
-            );
-        }
+    if shared.a11y_name.is_some() {
+        announce::notify(hwnd, EVENT_SYSTEM_MENUPOPUPEND);
     }
     let taken = shared
         .inner
@@ -1003,10 +889,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         Rc::from_raw(raw)
     };
     let outcome = handle(&shared, hwnd, msg, wp, lp);
-    if let Some(described) = outcome.describe
-        && let Some(a) = &shared.a11y
+    if let Some((what, event)) = outcome.describe
+        && let Some(name) = shared.a11y_name
     {
-        a.describe(hwnd, &described.0, Some(described.1));
+        what.describe(hwnd, name, Some(event));
     }
     if outcome.close_now {
         finish(&shared);
@@ -1125,14 +1011,7 @@ fn handle(shared: &Shared, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Outc
             out.result = handled;
             if !inner.tracking {
                 inner.tracking = true;
-                let mut track = TRACKMOUSEEVENT {
-                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                };
-                // SAFETY: a live, complete TRACKMOUSEEVENT for our window.
-                let _ = unsafe { TrackMouseEvent(&mut track) };
+                track_leave(hwnd);
             }
             if inner.menu.dragging {
                 inner.menu.drag(client_point(lp))
@@ -1282,19 +1161,13 @@ fn poll_unactivated(inner: &mut Inner, hwnd: HWND) {
         stop(hwnd);
         return;
     }
-    // SAFETY: plain queries; the structs are live locals.
-    let (now, button_down, inside) = unsafe {
+    let inside = pointer_in(hwnd);
+    // SAFETY: plain queries.
+    let (now, button_down) = unsafe {
         let down = |vk: VIRTUAL_KEY| GetAsyncKeyState(i32::from(vk.0)) < 0;
-        let mut at = POINT::default();
-        let mut rect = RECT::default();
-        let inside = GetCursorPos(&mut at).is_ok()
-            && GetWindowRect(hwnd, &mut rect).is_ok()
-            && (rect.left..rect.right).contains(&at.x)
-            && (rect.top..rect.bottom).contains(&at.y);
         (
             GetForegroundWindow().0 as isize,
             down(VK_LBUTTON) || down(VK_RBUTTON) || down(VK_MBUTTON),
-            inside,
         )
     };
     if leaves_unactivated(now != foreground, button_down, inside) {
@@ -1308,19 +1181,6 @@ fn poll_unactivated(inner: &mut Inner, hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The annotation service is made once per thread: the one [`TrayMenuWindow::prepare`]
-    /// makes is the one every menu opened later on that thread uses.
-    #[test]
-    fn the_annotation_service_is_made_once_per_thread() {
-        std::thread::spawn(|| {
-            let first = annotations().expect("the service");
-            let later = annotations().expect("the service");
-            assert!(Rc::ptr_eq(&first, &later));
-        })
-        .join()
-        .unwrap();
-    }
 
     /// A menu Windows refused the foreground still closes on a
     /// click elsewhere; a press on the menu itself, or nothing, keeps it.
@@ -1559,7 +1419,7 @@ mod tests {
                 slot: Rc::clone(slot),
                 hwnd: Cell::new(Some(hwnd)),
                 done: Cell::new(false),
-                a11y: None,
+                a11y_name: None,
             }),
             under: RefCell::new(None),
         }

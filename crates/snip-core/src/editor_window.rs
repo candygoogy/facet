@@ -70,6 +70,7 @@ use snip_render::{
 };
 use snip_settings::{ImageFormat, PickerCopyFormat};
 use snip_text::{QR_TEXT_COPIED, Recognised, WordIndex};
+use snip_win::message_data::{client_cursor_pos, client_point, track_leave};
 use snip_win::{
     CloseChoice, ForegroundGate, ForegroundReplySlot, ForegroundRequest, MovePoint, WinError,
     take_foreground_on_helper,
@@ -79,8 +80,7 @@ use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient, ValidateRect};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL,
-    VK_ESCAPE, VK_RETURN, VK_SHIFT,
+    ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetForegroundWindow,
@@ -119,7 +119,7 @@ use crate::tool_memory::ToolMemory;
 use crate::vblank_guard;
 use crate::vrr_pacer::VrrPacer;
 use crate::win_input::{
-    CopyText, MK_LBUTTON, PendingText, client_point, copy_text_then, key_down, open_address_now,
+    CopyText, MK_LBUTTON, PendingText, copy_text_then, key_down, open_address_now,
 };
 
 #[cfg(test)]
@@ -3479,14 +3479,7 @@ impl State {
             self.end_press();
         }
         if !self.tracking_leave && self.show {
-            let mut track = TRACKMOUSEEVENT {
-                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: self.hwnd,
-                dwHoverTime: 0,
-            };
-            // SAFETY: `track` is a live, complete TRACKMOUSEEVENT for our window.
-            self.tracking_leave = unsafe { TrackMouseEvent(&mut track) }.is_ok();
+            self.tracking_leave = track_leave(self.hwnd);
         }
         if let Some((from, pan)) = self.pan_drag {
             self.pan_to(from, pan, p);
@@ -5050,13 +5043,7 @@ impl State {
 
     /// Where the pointer is in the window, if it is over the picture.
     fn pointer(&self) -> Option<Point> {
-        let mut pt = POINT::default();
-        // SAFETY: `pt` is a live local; our window.
-        unsafe {
-            windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).ok()?;
-            let _ = ScreenToClient(self.hwnd, &mut pt);
-        }
-        let p = Point { x: pt.x, y: pt.y };
+        let p = client_cursor_pos(self.hwnd)?;
         (self.on_picture(p) && !self.over_controls(p)).then_some(p)
     }
 
@@ -6651,29 +6638,18 @@ impl State {
         } else if self.markup.scan_text_on() && self.crop.is_none() && self.markup.selecting_text()
         {
             IDC_IBEAM
-        } else {
-            let mut p = POINT::default();
-            // SAFETY: `p` is a live local; our window.
-            let pos = unsafe {
-                windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p)
-                    .ok()
-                    .map(|()| ScreenToClient(self.hwnd, &mut p))
-            };
-            let here = Point { x: p.x, y: p.y };
-            if pos.is_some()
-                && !self.over_controls(here)
+        } else if let Some(here) = client_cursor_pos(self.hwnd) {
+            if !self.over_controls(here)
                 && let Some(on) = self.crop_on_screen()
                 && let Some(h) = crop_handle_at(on, here, self.px(8.0))
             {
                 cursor_of(h)
-            } else if pos.is_some()
-                && self.markup.editing_label()
+            } else if self.markup.editing_label()
                 && !self.over_controls(here)
                 && let Some(h) = self.markup.label_handle(self.picture_at(here))
             {
                 cursor_of(h)
-            } else if pos.is_some()
-                && self.crop.is_none()
+            } else if self.crop.is_none()
                 && !self.over_controls(here)
                 && self.chip_at(here).is_none()
                 && self.on_picture(here)
@@ -6690,6 +6666,8 @@ impl State {
             } else {
                 IDC_ARROW
             }
+        } else {
+            IDC_ARROW
         };
         // SAFETY: shared cached system cursor handle.
         unsafe { SetCursor(cached_system_cursor(shape)) };

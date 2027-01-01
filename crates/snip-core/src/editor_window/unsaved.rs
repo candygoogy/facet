@@ -12,6 +12,7 @@ use snip_render::{
     Bar, ClipLook, ControlId, ControlState, DialogContent, Motion, Painter, content_dialog,
     paint_content_dialog,
 };
+use snip_win::message_data::client_point;
 use snip_win::{CloseChoice, DISCARD_LABEL, SAVE_LABEL, UNSAVED_TEXT, UNSAVED_TITLE};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -25,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{SHADOW_REACH_DIP, Saving, State, grow, note_kept};
-use crate::win_input::{client_point, key_down};
+use crate::win_input::key_down;
 
 /// The question, in Snipping Tool's words; Save is the accent button.
 pub(super) const UNSAVED: DialogContent = DialogContent {

@@ -15,7 +15,7 @@
 //! close button's clicks land in the pin's own window, which knows where the button is.
 
 pub(super) use crate::overlay_window::centre_of_rect as centre;
-use crate::win_input::{client_point, key_down, track_leave};
+use crate::win_input::key_down;
 use snip_geometry::design::motion;
 use snip_geometry::{
     Layout, Monitor, PIN_GRAB_DIP, Point, Rect, Size, dip_to_px, pin_clamp_drag,
@@ -26,6 +26,7 @@ use snip_render::{
     ChromeLook, PinChrome, PinLayer, Renderer, pin_badge, pin_close_button, text_on_accent,
 };
 use snip_win::WinError;
+use snip_win::message_data::{client_point, cursor_pos, track_leave};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -43,13 +44,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DeferWindowPos,
     DestroyWindow, EndDeferWindowPos, GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER, GWL_EXSTYLE,
-    GWLP_USERDATA, GetClassNameW, GetCursorPos, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    HTCLIENT, HTTRANSPARENT, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_SIZEALL, IsWindowVisible,
-    KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SC_CLOSE,
-    SET_WINDOW_POS_FLAGS, SW_HIDE, SW_SHOWNA, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW,
-    SetCursor, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    GWLP_USERDATA, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect, HTCLIENT,
+    HTTRANSPARENT, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_SIZEALL, IsWindowVisible, KillTimer,
+    LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SC_CLOSE, SET_WINDOW_POS_FLAGS,
+    SW_HIDE, SW_SHOWNA, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetCursor,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_DWMCOLORIZATIONCOLORCHANGED, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_SETFOCUS, WM_SETTINGCHANGE,
@@ -2718,15 +2719,6 @@ fn under_pointer(hwnd: HWND, s: &PinState, pointer: Option<Point>) -> Under {
                 .as_ref()
                 .is_some_and(|c| at == c.hwnd || c.badge.get() == Some(at)));
     if ours { Under::Pin } else { Under::Other }
-}
-
-/// The pointer on the virtual desktop now; `None` when it cannot be read.
-pub(super) fn cursor_pos() -> Option<Point> {
-    let mut at = POINT::default();
-    // SAFETY: `at` is a live local.
-    unsafe { GetCursorPos(&mut at) }
-        .is_ok()
-        .then_some(Point { x: at.x, y: at.y })
 }
 
 /// Starts the hover's check after a give-back ([`TIMER_SETTLE`]); without a timer, the

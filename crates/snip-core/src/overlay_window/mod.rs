@@ -31,7 +31,8 @@ use snip_render::{
     prepare_flyout, prepare_overlay_with, prepare_picker_overlay, warm_up,
 };
 use snip_settings::{MagnifierMode, PickerCopyFormat, RectangleZones, ZonesLight};
-use snip_win::{MovePoint, OverlayKey, PriorityBoost, WinError};
+use snip_win::message_data::{client_point, cursor_pos};
+use snip_win::{MovePoint, OverlayKey, PriorityBoost, WinError, is_modifier};
 
 use tracing::{info, warn};
 use windows::Win32::Foundation::{E_INVALIDARG, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -40,28 +41,26 @@ use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::MK_CONTROL;
-use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, ReleaseCapture, SetCapture, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LCONTROL,
-    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN,
-    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
+    VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GWLP_USERDATA,
-    GetCursorPos, GetForegroundWindow, GetQueueStatus, GetWindowLongPtrW, GetWindowThreadProcessId,
-    HCURSOR, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW,
-    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindow, IsWindowVisible, KillTimer,
-    LoadCursorW, MA_NOACTIVATE, PostMessageW, QS_INPUT, RegisterClassExW, SET_WINDOW_POS_FLAGS,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE,
-    WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_GETOBJECT, WM_INPUT,
-    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT,
-    WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SYSCHAR,
-    WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WindowFromPoint,
+    GetForegroundWindow, GetQueueStatus, GetWindowLongPtrW, HCURSOR, HTCLIENT, HWND_TOPMOST,
+    IDC_ARROW, IDC_CROSS, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
+    IDC_SIZEWE, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE,
+    PostMessageW, QS_INPUT, RegisterClassExW, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_GETOBJECT, WM_INPUT, WM_KEYDOWN, WM_KEYUP,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SYSCHAR, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 
@@ -78,7 +77,7 @@ use crate::text_actions::{TextActions, TextSink, TextState, remove_all_redaction
 use crate::tool_memory::ToolMemory;
 use crate::vblank_guard::{self, VblankClock};
 use crate::win_input::{
-    CopyText, MK_LBUTTON, PendingText, client_point, copy_text_then, ctrl_held, is_arrow, key_down,
+    CopyText, MK_LBUTTON, PendingText, copy_text_then, ctrl_held, is_arrow, key_down,
     open_address_now,
 };
 
@@ -2823,7 +2822,7 @@ struct State {
     desktop_check: fn() -> bool,
     /// The foreground window, 0 for none ([`foreground_window`]; tests replace it).
     foreground: fn() -> isize,
-    /// Whether a window belongs to snip's process ([`window_of_this_process`]; tests
+    /// Whether a window belongs to snip's process ([`snip_win::on_top::of_this_process`]; tests
     /// replace it): the focus going to one does not cancel the overlay.
     owns_window: fn(isize) -> bool,
     /// Whether a full-screen program is in front, returning its exact verified non-zero
@@ -3298,7 +3297,7 @@ impl Overlay {
             last_choices: None,
             desktop_check: snip_win::desktop_is_interactive,
             foreground: foreground_window,
-            owns_window: window_of_this_process,
+            owns_window: snip_win::on_top::of_this_process,
             full_screen_check: snip_win::full_screen_app_hwnd,
             take_foreground: snip_win::take_foreground,
             restore_foreground: restore_foreground_window,
@@ -4608,13 +4607,6 @@ unsafe fn handle_window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
 fn window_at(p: Point) -> HWND {
     // SAFETY: a plain query.
     unsafe { WindowFromPoint(POINT { x: p.x, y: p.y }) }
-}
-
-pub(crate) fn cursor_pos() -> Option<Point> {
-    let mut p = POINT::default();
-    // SAFETY: `p` is a live local.
-    unsafe { GetCursorPos(&mut p) }.ok()?;
-    Some(Point { x: p.x, y: p.y })
 }
 
 /// Releases any active `ClipCursor` confinement rectangle.
@@ -12335,16 +12327,6 @@ fn foreground_window() -> isize {
     unsafe { GetForegroundWindow() }.0 as isize
 }
 
-/// Whether the window `hwnd` belongs to this process: one of snip's.
-fn window_of_this_process(hwnd: isize) -> bool {
-    let mut pid = 0;
-    // SAFETY: plain calls; an invalid window handle leaves `pid` 0.
-    unsafe {
-        GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut pid));
-        pid != 0 && pid == GetCurrentProcessId()
-    }
-}
-
 /// Ctrl, either one or neither said.
 fn is_ctrl(vk: u16) -> bool {
     [VK_CONTROL, VK_LCONTROL, VK_RCONTROL]
@@ -12354,25 +12336,6 @@ fn is_ctrl(vk: u16) -> bool {
 
 fn is_shift(vk: u16) -> bool {
     [VK_SHIFT, VK_LSHIFT, VK_RSHIFT].iter().any(|k| k.0 == vk)
-}
-
-/// Keys that only modify others: they leave a start-over to Ctrl+Z.
-fn is_modifier(vk: u16) -> bool {
-    [
-        VK_CONTROL,
-        VK_SHIFT,
-        VK_MENU,
-        VK_LCONTROL,
-        VK_RCONTROL,
-        VK_LSHIFT,
-        VK_RSHIFT,
-        VK_LMENU,
-        VK_RMENU,
-        VK_LWIN,
-        VK_RWIN,
-    ]
-    .iter()
-    .any(|k| k.0 == vk)
 }
 
 /// A drag rejected on release changes the preview even though it selects nothing.

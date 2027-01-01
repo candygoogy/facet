@@ -1096,34 +1096,15 @@ impl State {
                                 }
                             }
                             Changed::Parts(parts) => {
-                                if origin.left == 0 && origin.top == 0 {
-                                    if immediate {
-                                        layer.target.present_parts_immediate(parts)?;
-                                    } else {
-                                        layer.target.present_parts(parts)?;
-                                    }
-                                } else if parts.len() <= 16 {
-                                    let mut local = [Rect::default(); 16];
-                                    for (dst, src) in local.iter_mut().zip(parts.iter()) {
-                                        *dst = src.translate(-origin.left, -origin.top);
-                                    }
-                                    if immediate {
-                                        layer
-                                            .target
-                                            .present_parts_immediate(&local[..parts.len()])?;
-                                    } else {
-                                        layer.target.present_parts(&local[..parts.len()])?;
-                                    }
+                                let mut local = [Rect::default(); snip_render::MAX_PARTS];
+                                let local = &mut local[..parts.len()];
+                                for (dst, src) in local.iter_mut().zip(parts) {
+                                    *dst = src.translate(-origin.left, -origin.top);
+                                }
+                                if immediate {
+                                    layer.target.present_parts_immediate(local)?;
                                 } else {
-                                    let local: Vec<Rect> = parts
-                                        .iter()
-                                        .map(|r| r.translate(-origin.left, -origin.top))
-                                        .collect();
-                                    if immediate {
-                                        layer.target.present_parts_immediate(&local)?;
-                                    } else {
-                                        layer.target.present_parts(&local)?;
-                                    }
+                                    layer.target.present_parts(local)?;
                                 }
                             }
                         }

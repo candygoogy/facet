@@ -1,32 +1,15 @@
-//! Small Windows helpers the overlay, editor and corner card windows share: the point in a
-//! mouse message, a key's state, and the text actions' calls out of the window.
+//! Key state, flyout navigation and text actions shared by Core's windows.
 
-use snip_geometry::Point;
 use snip_render::{Control, ControlId, ControlState, Flyout, FlyoutKind};
 use std::mem::{Discriminant, discriminant};
 use std::sync::{Arc, OnceLock};
 use tracing::warn;
-use windows::Win32::Foundation::{HWND, LPARAM};
 #[cfg(not(test))]
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_DOWN, VK_LBUTTON,
-    VK_LEFT, VK_RBUTTON, VK_RIGHT, VK_UP,
+    GetAsyncKeyState, VK_CONTROL, VK_DOWN, VK_LBUTTON, VK_LEFT, VK_RBUTTON, VK_RIGHT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
-
-/// Asks Windows for a `WM_MOUSELEAVE` once the pointer leaves the window (at once, when it
-/// is not the window under the pointer).
-pub(crate) fn track_leave(hwnd: HWND) -> bool {
-    let mut track = TRACKMOUSEEVENT {
-        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-        dwFlags: TME_LEAVE,
-        hwndTrack: hwnd,
-        dwHoverTime: 0,
-    };
-    // SAFETY: `track` is a live, complete TRACKMOUSEEVENT for our window.
-    unsafe { TrackMouseEvent(&mut track) }.is_ok()
-}
 
 pub(crate) fn enabled(controls: &[Control]) -> impl Iterator<Item = &Control> {
     controls
@@ -75,16 +58,6 @@ pub(crate) fn is_arrow(vk: u16) -> bool {
 /// The mouse messages' flag for the main button held (Windows' `MK_LBUTTON`, in a feature
 /// this crate does not otherwise need).
 pub(crate) const MK_LBUTTON: usize = 0x0001;
-
-/// The point in a mouse message's `lp`, as signed 16-bit values: client coordinates, or
-/// screen ones for `WM_MOUSEWHEEL`.
-#[inline]
-pub(crate) fn client_point(lp: LPARAM) -> Point {
-    Point {
-        x: i32::from((lp.0 & 0xffff) as u16 as i16),
-        y: i32::from(((lp.0 >> 16) & 0xffff) as u16 as i16),
-    }
-}
 
 /// Whether the key `vk` is held, as of the message being handled.
 #[cfg(not(test))]

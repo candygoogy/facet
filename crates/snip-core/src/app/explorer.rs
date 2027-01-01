@@ -10,9 +10,9 @@ use snip_geometry::Rect;
 use snip_ipc::OpenFailure;
 use snip_render::{ToastKind, ToastSays};
 use snip_win::open_with::{Media, media};
-use snip_win::share::Clip;
 use snip_win::taskbar::Task;
 use snip_win::transfer_file::document_path;
+use windows::Win32::Foundation::E_FAIL;
 
 use super::{App, Start, UiWindow};
 use crate::open_picture::{OPEN_BUSY, OpenedPicture, finish_cold_open, read_picture_file};
@@ -234,7 +234,7 @@ impl App {
                 let allowed = temporary
                     || snip_win::recordings_path(&folder)
                         .is_ok_and(|root| snip_ipc::clip_path_allowed(&path, &root));
-                Prepared::clip(&temp, share_clip(path, allowed), cancelled)
+                Prepared::clip(&temp, checked_clip_path(&path, allowed)?, cancelled)
             })
             .map_err(|_| FAILED);
         }
@@ -249,12 +249,10 @@ impl App {
     }
 }
 
-fn share_clip(path: PathBuf, allowed: bool) -> Clip {
-    if allowed {
-        Clip::Ready(path)
-    } else {
-        Clip::Failed
-    }
+fn checked_clip_path(path: &Path, allowed: bool) -> Result<&Path, snip_win::WinError> {
+    allowed
+        .then_some(path)
+        .ok_or_else(|| snip_win::WinError::new(snip_win::share::FAILED, E_FAIL.0))
 }
 
 #[cfg(test)]
@@ -264,9 +262,9 @@ mod tests {
 
     #[test]
     fn a_recording_card_passes_only_an_allowed_path_to_share() {
-        let path = PathBuf::from(r"D:\Recordings\clip.mp4");
-        assert!(matches!(share_clip(path.clone(), false), Clip::Failed));
-        assert!(matches!(share_clip(path.clone(), true), Clip::Ready(p) if p == path));
+        let path = Path::new(r"D:\Recordings\clip.mp4");
+        assert!(checked_clip_path(path, false).is_err());
+        assert_eq!(checked_clip_path(path, true), Ok(path));
     }
 
     #[test]

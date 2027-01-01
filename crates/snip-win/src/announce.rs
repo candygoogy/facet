@@ -10,10 +10,9 @@
 //! provider of our own, which a `WS_POPUP` window must also expose through `WM_GETOBJECT`
 //! with the Window pattern.
 //!
-//! The annotation service is made per thread on first use (COM joined as a
-//! single-threaded apartment, kept as it is if the thread is already in one). Nothing is
-//! made, and nothing is said, while no UI Automation client listens
-//! ([`clients_listening`]).
+//! Each thread keeps its own service, joining a single-threaded COM apartment unless
+//! already in one. The tray prepares it before the first menu opens. Other windows can
+//! check [`clients_listening`] before describing themselves.
 
 use crate::system::wide;
 use std::cell::RefCell;
@@ -27,7 +26,8 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Variant::{VARIANT, VT_I4};
 use windows::Win32::UI::Accessibility::{
     Assertive, CLSID_AccPropServices, IAccPropServices, LiveSetting_Property_GUID, NotifyWinEvent,
-    PROPID_ACC_NAME, PROPID_ACC_ROLE, PROPID_ACC_STATE, Polite, UiaClientsAreListening,
+    PROPID_ACC_KEYBOARDSHORTCUT, PROPID_ACC_NAME, PROPID_ACC_ROLE, PROPID_ACC_STATE, Polite,
+    UiaClientsAreListening,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_LIVEREGIONCHANGED, OBJID_CLIENT,
@@ -39,6 +39,8 @@ use windows::core::PCWSTR;
 pub struct Description<'a> {
     /// The name read out.
     pub name: &'a str,
+    /// `Some("")` clears a previous shortcut. `None` leaves the property untouched.
+    pub keys: Option<&'a str>,
     /// `ROLE_SYSTEM_*`.
     pub role: u32,
     /// `STATE_SYSTEM_*` flags.
@@ -61,6 +63,11 @@ pub fn clients_listening() -> bool {
     unsafe { UiaClientsAreListening() }.as_bool()
 }
 
+/// Creates the annotation service ahead of the first menu and reports whether it is available.
+pub fn prepare() -> bool {
+    service().is_some()
+}
+
 /// Describes `hwnd`'s client object as `d`; with `event` (an `EVENT_OBJECT_*`), tells
 /// clients so. Nothing happens if the annotation service cannot be made.
 pub fn describe(hwnd: HWND, d: &Description<'_>, event: Option<u32>) {
@@ -69,8 +76,9 @@ pub fn describe(hwnd: HWND, d: &Description<'_>, event: Option<u32>) {
     };
     let client = OBJID_CLIENT.0 as u32;
     let name = wide(d.name);
-    // SAFETY: the caller's own window; the string is NUL-terminated and copied by the
-    // call; the VARIANTs hold plain integers.
+    let keys = d.keys.map(wide);
+    // SAFETY: the caller's own window. The calls copy the NUL-terminated strings.
+    // The VARIANTs hold plain integers.
     unsafe {
         let _ = service.SetHwndPropStr(
             hwnd,
@@ -79,6 +87,15 @@ pub fn describe(hwnd: HWND, d: &Description<'_>, event: Option<u32>) {
             PROPID_ACC_NAME,
             PCWSTR(name.as_ptr()),
         );
+        if let Some(keys) = keys {
+            let _ = service.SetHwndPropStr(
+                hwnd,
+                client,
+                CHILDID_SELF,
+                PROPID_ACC_KEYBOARDSHORTCUT,
+                PCWSTR(keys.as_ptr()),
+            );
+        }
         let _ = service.SetHwndProp(hwnd, client, CHILDID_SELF, PROPID_ACC_ROLE, &int(d.role));
         let _ = service.SetHwndProp(hwnd, client, CHILDID_SELF, PROPID_ACC_STATE, &int(d.state));
     }
@@ -131,7 +148,7 @@ pub fn announce(hwnd: HWND, text: &str, urgency: Urgency) -> bool {
 }
 
 /// Raises the WinEvent `event` about `hwnd`'s client object.
-fn notify(hwnd: HWND, event: u32) {
+pub fn notify(hwnd: HWND, event: u32) {
     // SAFETY: plain call about the caller's own window.
     unsafe { NotifyWinEvent(event, hwnd, OBJID_CLIENT.0, CHILDID_SELF as i32) };
 }

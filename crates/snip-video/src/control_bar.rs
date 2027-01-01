@@ -25,8 +25,9 @@ use snip_render::{
     paint_record_bar, paint_tooltip_with, paused_word_share, record_bar_with_slot, record_dot,
     record_slot_px, slot_fit_key, time_slot_repaint_ms, tooltip_for,
 };
+use snip_win::message_data::{client_point, pointer_in, track_leave};
 use snip_win::{WinError, announce};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Accessibility::{
     ROLE_SYSTEM_CHECKBUTTON, ROLE_SYSTEM_PUSHBUTTON, ROLE_SYSTEM_TOOLBAR,
 };
@@ -34,14 +35,14 @@ use windows::Win32::UI::Controls::{
     STATE_SYSTEM_FOCUSABLE, STATE_SYSTEM_UNAVAILABLE, WM_MOUSELEAVE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_DOWN,
-    VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetKeyState, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, EVENT_OBJECT_FOCUS, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_STATECHANGE,
-    GetCursorPos, GetForegroundWindow, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
-    STATE_SYSTEM_CHECKED, STATE_SYSTEM_FOCUSED, SetForegroundWindow, WA_INACTIVE, WM_ACTIVATE,
-    WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    GetForegroundWindow, IsIconic, IsWindow, IsWindowVisible, STATE_SYSTEM_CHECKED,
+    STATE_SYSTEM_FOCUSED, SetForegroundWindow, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
 };
 use windows::core::{Interface, PCWSTR, w};
 
@@ -278,11 +279,13 @@ pub fn described(
     let focused = STATE_SYSTEM_FOCUSED | STATE_SYSTEM_FOCUSABLE.0;
     let button = |name| announce::Description {
         name,
+        keys: None,
         role: ROLE_SYSTEM_PUSHBUTTON,
         state: focused,
     };
     let switch = |name, on: bool| announce::Description {
         name,
+        keys: None,
         role: ROLE_SYSTEM_CHECKBUTTON,
         state: focused | if on { STATE_SYSTEM_CHECKED } else { 0 },
     };
@@ -298,12 +301,14 @@ pub fn described(
             RecMic::Off => switch(MIC_OFF, false),
             RecMic::Unavailable(reason) => announce::Description {
                 name: reason,
+                keys: None,
                 role: ROLE_SYSTEM_CHECKBUTTON,
                 state: focused | STATE_SYSTEM_UNAVAILABLE.0,
             },
         },
         _ => announce::Description {
             name: snip_render::RECORD_BAR_NAME,
+            keys: None,
             role: ROLE_SYSTEM_TOOLBAR,
             state: 0,
         },
@@ -365,13 +370,6 @@ thread_local! {
     static TRACKING_LEAVE: Cell<isize> = const { Cell::new(0) };
 }
 
-fn point(lp: LPARAM) -> Point {
-    Point {
-        x: i32::from((lp.0 & 0xffff) as u16 as i16),
-        y: i32::from(((lp.0 >> 16) & 0xffff) as u16 as i16),
-    }
-}
-
 /// The bar's window procedure: the kit's handling, then the pointer, queued for the loop;
 /// a theme change is noted for it ([`crate::layer::note_theme_change`]).
 unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -383,19 +381,10 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     let input = match msg {
         WM_MOUSEMOVE => {
             let raw = hwnd.0 as isize;
-            if TRACKING_LEAVE.with(Cell::get) != raw {
-                let mut track = TRACKMOUSEEVENT {
-                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                };
-                // SAFETY: `track` is a live, complete TRACKMOUSEEVENT for our own window.
-                if unsafe { TrackMouseEvent(&mut track) }.is_ok() {
-                    TRACKING_LEAVE.with(|c| c.set(raw));
-                }
+            if TRACKING_LEAVE.with(Cell::get) != raw && track_leave(hwnd) {
+                TRACKING_LEAVE.with(|c| c.set(raw));
             }
-            Some(Input::Move(point(lp)))
+            Some(Input::Move(client_point(lp)))
         }
         WM_MOUSELEAVE => {
             if TRACKING_LEAVE.with(Cell::get) == hwnd.0 as isize {
@@ -403,8 +392,8 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             Some(Input::Leave)
         }
-        WM_LBUTTONDOWN => Some(Input::Down(point(lp))),
-        WM_LBUTTONUP => Some(Input::Up(point(lp))),
+        WM_LBUTTONDOWN => Some(Input::Down(client_point(lp))),
+        WM_LBUTTONUP => Some(Input::Up(client_point(lp))),
         WM_KEYDOWN => {
             // SAFETY: plain calls.
             let (shift, ctrl) = unsafe {
@@ -1089,15 +1078,6 @@ impl ControlBar {
         }
     }
 
-    /// Whether the pointer is over the front window now.
-    fn pointer_over_front(&self) -> bool {
-        let (mut p, mut r) = (POINT::default(), RECT::default());
-        // SAFETY: live locals; our own window.
-        let known =
-            unsafe { GetCursorPos(&mut p).is_ok() && GetWindowRect(self.hwnd(), &mut r).is_ok() };
-        known && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
-    }
-
     /// Whether one of the bar's windows has the foreground.
     fn ours_in_front(&self) -> bool {
         // SAFETY: plain call.
@@ -1192,7 +1172,7 @@ impl ControlBar {
                 Input::Leave => {
                     // The old window of a change hears the pointer leave for the new one
                     // under it, which hears it move: not a leave of the bar.
-                    if !front && self.pointer_over_front() {
+                    if !front && pointer_in(self.hwnd()) {
                         continue;
                     }
                     self.pointer = None;
