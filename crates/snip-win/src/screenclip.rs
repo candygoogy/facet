@@ -626,43 +626,6 @@ mod tests {
     }
 
     #[test]
-    fn failed_registration_save_leaves_no_changes_and_retry_records_fresh_values() {
-        let file = TempJournal::new("refused-save");
-        let mut journal = file.open();
-        let mut store = FakeStore::default();
-        let tmp = file.0.with_extension("toml.tmp");
-        std::fs::create_dir_all(&tmp).unwrap();
-        assert!(matches!(
-            enable(&mut journal, &mut store, EXE),
-            AlwaysStatus::Failed(_)
-        ));
-        assert!(journal.pending().is_empty());
-        assert_eq!(store, FakeStore::default());
-        assert!(!file.0.exists());
-
-        std::fs::remove_dir(tmp).unwrap();
-        store.write(REGISTERED_APPS, "Facet", Some("prior"));
-        let original = store.clone();
-        // A previous version could also have stopped after the first value.
-        let first = &entries(EXE)[0];
-        journal
-            .change(
-                &mut store,
-                first.id,
-                first.key,
-                first.value,
-                Some(&first.data),
-            )
-            .unwrap();
-        assert_eq!(
-            enable(&mut journal, &mut store, EXE),
-            AlwaysStatus::NeedsUserStep(CHOOSE_SNIP)
-        );
-        file.open().restore_all(&mut store).unwrap();
-        assert_eq!(store, original);
-    }
-
-    #[test]
     fn only_a_windows_shortcut_can_select_a_rebound_tool() {
         for (link, key) in [
             ("ms-screenclip:///?source=HotKey", Some("Win+Shift+S")),

@@ -2610,6 +2610,16 @@ mod tests {
         // If either sequence number is unknown, it does not rule out the copy.
         assert!(at(0, older).may_replace(false, || 6, 0));
         assert!(at(5, older).may_replace(false, || 0, 0));
+        for (asked, now) in [(0, 7), (5, 0), (0, 0)] {
+            assert!(
+                !at(asked, older).may_replace(false, || now, newer.order),
+                "older {asked}/{now}"
+            );
+            assert!(
+                at(asked, newer).may_replace(false, || now, older.order),
+                "newer {asked}/{now}"
+            );
+        }
         // This program's own, whatever the count says.
         assert!(at(5, newer).may_replace(true, || 9, older.order));
         assert!(!at(9, older).may_replace(true, || 9, newer.order));
@@ -2621,26 +2631,6 @@ mod tests {
         assert!(at(5, newer).may_replace(true, unused, older.order));
         assert!(at(0, newer).may_replace(false, unused, 0));
         assert!(!at(5, older).may_replace(false, unused, newer.order));
-    }
-
-    #[test]
-    fn a_newer_copy_still_counts_after_the_owner_changes_and_the_sequence_is_unavailable() {
-        let earlier = ClipTicket::at_sequence(5);
-        let later = ClipTicket::at_sequence(5);
-        for (asked, now) in [(0, 7), (5, 0), (0, 0)] {
-            let stale = ClipTicket {
-                sequence: asked,
-                ..earlier
-            };
-            let fresh = ClipTicket {
-                sequence: asked,
-                ..later
-            };
-            // Windows cannot tell, but the newer local placement is conclusive.
-            assert!(!stale.may_replace(false, || now, later.order));
-            // Keep the fallback for a genuinely newer request.
-            assert!(fresh.may_replace(false, || now, earlier.order));
-        }
     }
 
     /// A copy given up is never placed later, when the file made for it may be gone; one

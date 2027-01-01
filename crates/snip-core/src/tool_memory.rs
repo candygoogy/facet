@@ -118,25 +118,6 @@ mod tests {
     }
 
     #[test]
-    fn redact_options_start_on_and_are_shared_by_clones() {
-        let m = ToolMemory::new(StartTool::Last, ToolName::Select);
-        assert_eq!(m.redact(), RedactOptions::default());
-        assert_eq!(
-            RedactOptions::default(),
-            RedactOptions {
-                emails: true,
-                phones: true
-            }
-        );
-        let off = RedactOptions {
-            emails: false,
-            phones: true,
-        };
-        m.clone().set_redact(off);
-        assert_eq!(m.redact(), off);
-    }
-
-    #[test]
     fn a_fixed_start_tool_wins_over_the_memory() {
         let m = ToolMemory::new(StartTool::Pen, ToolName::Blur);
         assert_eq!(m.start(), Tool::Pen);

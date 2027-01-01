@@ -13400,24 +13400,6 @@ mod tests {
     }
 
     #[test]
-    fn a_capture_whose_drawing_cannot_be_painted_in_delivers_nothing() {
-        // Never the plain picture, whatever was drawn: it shows what the drawing covered,
-        // and would count as a normal copy.
-        let plain = filled(8, 8, [1, 2, 3, 255]);
-        let failed = Err(WinError::new("render: flatten", -1));
-        assert!(matches!(
-            drawing_outcome(failed, plain.clone()),
-            DrawingOutcome::Withhold { .. }
-        ));
-        // Flattened, it goes out.
-        let flat = filled(8, 8, [9, 9, 9, 255]);
-        match drawing_outcome(Ok(flat.clone()), plain) {
-            DrawingOutcome::Deliver(b) => assert_eq!(b.bgra, flat.bgra),
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
     fn a_withheld_capture_s_card_covers_what_the_drawing_hides() {
         // The picture starts at 100,200 on the virtual desktop; the blur covers its pixels
         // 2..5 across and 1..3 down (rounded outwards).

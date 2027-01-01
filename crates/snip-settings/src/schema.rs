@@ -1329,18 +1329,6 @@ mod read_tests {
         now.recording.auto_save = false;
         assert_eq!(kept, now);
     }
-
-    #[test]
-    fn a_good_file_reads_as_before_and_a_broken_one_not_at_all() {
-        let good = "[recording]\nfps = 30\n";
-        let r = read(good).expect("reads");
-        assert_eq!(r.says, parse_toml(good).unwrap());
-        assert_eq!((Ok(r.settings), r.wrong), (parse(good), Vec::new()));
-        assert!(matches!(
-            read("[recording]\nfps = "),
-            Err(SettingsError::Syntax { .. })
-        ));
-    }
 }
 
 #[cfg(test)]

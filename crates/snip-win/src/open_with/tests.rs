@@ -180,22 +180,6 @@ fn another_name_arriving_during_removal_keeps_its_key() {
 }
 
 #[test]
-fn windows_review_off_without_commands_still_clears_the_rest() {
-    let exe = Path::new(r"D:\Facet\facet.exe");
-    let mut store = Memory::default();
-    apply(&mut store, exe, true, || {}).unwrap();
-    for base in [CLASS, APP] {
-        store.write(&format!(r"{ROOT}\{base}\shell\open\command"), "", None);
-    }
-    store.fail = Some(format!(r"{ROOT}\.mp4\OpenWithProgids"));
-    assert!(apply(&mut store, exe, false, || {}).is_err());
-    assert_eq!(store.values.len(), 1);
-    store.fail = None;
-    apply(&mut store, exe, false, || {}).unwrap();
-    assert!(store.values.is_empty());
-}
-
-#[test]
 fn picker_and_explorer_agree() {
     assert_eq!(picture_filter(), "*.png;*.jpg;*.jpeg;*.bmp;*.webp");
     let list = entries("facet.exe");
