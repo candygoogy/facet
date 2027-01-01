@@ -77,7 +77,8 @@ fn incremental_sample_tables_match_per_sample_reference_across_trun_cases() {
             vec![10, 10, 0, 0],
             vec![true, false, true, false],
             vec![512, 512, 1024, 1024],
-            vec![(5u64 << 30, 2u32), (5u64 << 30 | 64, 2)],
+            // The file passes 4 GB between the two.
+            vec![(100, 2), (5 << 30, 2)],
         ),
     ] {
         let mut s = Samples::new(track_offsets);

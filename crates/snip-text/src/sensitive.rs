@@ -438,6 +438,9 @@ mod tests {
             assert_eq!(found[0].kind, kind);
         }
         assert_eq!(find_sensitive(&r, BOTH).len(), 2);
+        // The digits of an address are no phone number.
+        let address = split("3475550142@example.com");
+        assert_eq!(find_sensitive(&address, &[Sensitive::Phone]), vec![]);
         assert_eq!(find_sensitive(&r, &[]), vec![]);
     }
 

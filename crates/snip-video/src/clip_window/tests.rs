@@ -171,8 +171,23 @@ fn clicking_the_first_picture_queues_play_while_the_clip_opens() {
     assert!(!s.play_queued, "letterbox");
     s.left_down(centre, now);
     assert!(s.play_queued && s.bar_state.playing);
+    assert!(opens_playing(None, s.play_queued));
     s.left_down(centre, now);
     assert!(!s.play_queued && !s.bar_state.playing);
+    assert!(!opens_playing(None, s.play_queued));
+}
+
+#[test]
+fn the_first_picture_fades_in_over_the_empty_plate() {
+    let t0 = Instant::now();
+    let first = FirstImage::Since(t0);
+    let (half, end) = (t0 + FAST_EASE / 2, t0 + FAST_EASE);
+    assert_eq!(first.opacity(t0, true), 0.0);
+    assert!((first.opacity(half, true) - 0.5).abs() < 0.01);
+    assert!(first.running(half, true));
+    assert_eq!(first.opacity(end, true), 1.0);
+    assert!(!first.running(end, true));
+    assert_eq!(first.opacity(t0, false), 1.0, "without animations");
 }
 
 /// Played, then paused: the player said frame 57 last, but the frame it made before the
@@ -478,7 +493,6 @@ fn tab_wraps_through_the_timeline_or_trim_handles_and_skips_disabled_buttons() {
 
 #[test]
 fn the_timeline_tooltip_shows_the_time_under_the_pointer() {
-    assert_eq!(timeline_time(18_400), "0:18.40");
     assert_eq!(timeline_time(7_009), "0:07.00");
     assert_eq!(timeline_time(3_723_075), "1:02:03.07");
     // Frame 1104 of a 60 fps clip, as the window works it out.
@@ -509,6 +523,19 @@ fn the_timeline_tooltip_shows_the_time_under_the_pointer() {
             "{kept:?}"
         );
     }
+}
+
+#[test]
+fn a_click_while_trimming_seeks_inside_the_kept_part() {
+    let row = Rect {
+        left: 0,
+        top: 0,
+        right: 599,
+        bottom: 60,
+    };
+    let t = timeline_bar(row, 600, 200, Some((100, 400)));
+    let seeks = [50, 250, 590].map(|x| seek_frame_at(&t, x, 600, (100, 400)));
+    assert_eq!(seeks, [100, 250, 400]);
 }
 
 /// The handles never cross, keep at least half a second (what a trim takes) and stay

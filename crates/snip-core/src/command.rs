@@ -312,6 +312,16 @@ mod tests {
         ] {
             assert_eq!(parse_command(&input), Ok(want), "{input:?}");
         }
+        // What the windows helper is told.
+        for (window, word) in [
+            (UiWindow::Home, "home"),
+            (UiWindow::Settings, "settings"),
+            (UiWindow::FirstRun, "first-run"),
+            (UiWindow::Warm, "warm"),
+            (UiWindow::Cool, "cool"),
+        ] {
+            assert_eq!(window.word(), word);
+        }
         for bad in [
             "open",
             "open a.png b.png",

@@ -813,6 +813,28 @@ mod tests {
         assert_eq!(t.status().as_deref(), Some(NO_TEXT_OR_QR));
     }
 
+    /// On a display left of the first one: x = 5 and 17 are inside the triangle at y = 5.
+    #[test]
+    fn a_freeform_scan_keeps_only_the_words_inside_it() {
+        let mut shape = snip_geometry::FreeformPath::new();
+        for (x, y) in [(-40, -20), (-1, -20), (-40, -1)] {
+            shape.push(Point { x, y });
+        }
+        let path = shape.close().unwrap();
+        let (send, received) = std::sync::mpsc::channel();
+        let sink = TextSink::new(move |done| send.send(done).unwrap());
+        let mut t = TextActions::with_submit(true, |job, opaque, _, deliver| {
+            assert!(!opaque, "the corner outside is transparent");
+            deliver(done(job.token, Ok(words(&["a", "b", "c"])), Vec::new()));
+            true
+        });
+        let picture = Bitmap::new(path.bounds().size());
+        t.start_selection(picture, ScanMask::Freeform(path), true, &sink)
+            .unwrap();
+        t.finish(received.try_recv().unwrap());
+        assert_eq!(t.copy_all(&[]).as_deref(), Some("a b"));
+    }
+
     // Quick redact, Redact text and removing redactions.
 
     fn r(left: f32, top: f32, right: f32, bottom: f32) -> RectF {

@@ -50,6 +50,16 @@ fn a_word_partly_covered_is_hidden() {
         is_redacted(w, &[rect(sliver, t - 5.0, r + 5.0, b + 5.0)]),
         "half a pixel of its last letter"
     );
+    // The recogniser gives a whole link as one word: however long it is, any part counts.
+    let link = Word {
+        text: "https://shop.example.com/reset-password?user=anna&code=482139".into(),
+        height: None,
+        rect: rect(0.0, 0.0, 600.0, 20.0),
+    };
+    assert!(
+        is_redacted(&link, &[rect(597.0, 0.0, 700.0, 20.0)]),
+        "half of a long link's last letter"
+    );
     assert!(!is_redacted(w, &[rect(l - 5.0, t, l, b)]), "touching");
     assert!(!is_redacted(w, &[rect(r, t, r + 10.0, b)]), "touching");
     assert!(!is_redacted(w, &[]));

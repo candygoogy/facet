@@ -761,6 +761,40 @@ fn an_exclusive_writer_does_not_mean_damaged_bytes() {
 }
 
 #[test]
+fn a_png_turns_the_same_way_opened_or_pasted() {
+    // `orientation` before or, as some programs write it, after the picture.
+    let png = |orientation, before: bool, empty: usize| {
+        let mut png = Vec::new();
+        let mut w = png::Encoder::new(&mut png, 3, 2).write_header().unwrap();
+        let (exif, turn) = (
+            png::chunk::ChunkType(*b"eXIf"),
+            tiff_orientation_bytes(orientation),
+        );
+        if before {
+            w.write_chunk(exif, &turn).unwrap();
+        }
+        for _ in 0..empty {
+            w.write_chunk(png::chunk::ChunkType(*b"IDAT"), &[]).unwrap();
+        }
+        w.write_image_data(&[10, 20, 30, 40, 50, 60]).unwrap();
+        if !before {
+            w.write_chunk(exif, &turn).unwrap();
+        }
+        drop(w);
+        png
+    };
+    for orientation in 1..=8 {
+        let png = png(orientation, true, 0);
+        let opened = open_picture_bytes(&png).unwrap();
+        let pasted = crate::encode::decode_pasted_png(&png).unwrap();
+        assert_eq!(pasted, opened, "orientation {orientation}");
+    }
+    // However many pieces the picture is in.
+    let sideways = open_picture_bytes(&png(6, false, 511)).unwrap();
+    assert_eq!(sideways.size, Size { w: 2, h: 3 });
+}
+
+#[test]
 fn png_end_is_a_chunk_boundary_even_with_a_trailer() {
     let picture = asymmetric_3x2();
     let mut bytes = encode_png(&picture);

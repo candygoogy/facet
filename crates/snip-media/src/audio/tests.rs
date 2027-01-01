@@ -304,6 +304,20 @@ fn packets_land_by_their_time() {
     assert_eq!(lane.next, Some(2));
 }
 
+#[test]
+fn two_sources_are_added_and_held_at_both_ends() {
+    let (mut a, script) = working_sources(true, true);
+    let samples = |samples: &[f32]| Packet {
+        time: Some(0),
+        samples: samples.to_vec(),
+    };
+    let system = samples(&[-0.5, 0.5, -0.75, 0.75, -0.25, 0.25]);
+    script.feed.lock().unwrap().push_back(system);
+    send_mic(&script, samples(&[0.25, -0.75, -0.5, 0.5]));
+    let mixed = read_at(&mut a, &script, at(480));
+    assert_eq!(mixed[..8], [-0.25, -0.25, -1.0, 1.0, -0.25, 0.25, 0.0, 0.0]);
+}
+
 /// The microphone's lane shares the peak of the packets it placed, and only the
 /// microphone's: system sound never moves it; off, it is 0.
 #[test]

@@ -597,6 +597,8 @@ fn apply_reloaded_settings_rejects_stale_write_generation() {
     // A stale off-thread snapshot taken at write_gen 0 still says copied_toast = true.
     let mut stale = Settings::default();
     stale.screenshots.copied_toast = true;
+    let look = newest_look(&app, 0, stale.clone());
+    assert!(!app.apply_current_settings(look), "the pipe reads it again");
     app.apply_reloaded_settings(newest_look(&app, 0, stale));
     assert!(
         !app.settings.screenshots.copied_toast,
@@ -609,7 +611,7 @@ fn apply_reloaded_settings_rejects_stale_write_generation() {
     fresh.screenshots.copied_toast = false;
     fresh.screenshots.auto_copy_edits = !app.settings.screenshots.auto_copy_edits;
     let expected_auto_copy = fresh.screenshots.auto_copy_edits;
-    app.apply_reloaded_settings(newest_look(&app, 1, fresh));
+    assert!(app.apply_current_settings(newest_look(&app, 1, fresh)));
     assert_eq!(app.settings.screenshots.auto_copy_edits, expected_auto_copy);
 
     drop(app);
