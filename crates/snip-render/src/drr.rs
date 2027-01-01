@@ -37,23 +37,27 @@ fn boost_fn() -> Option<BoostFn> {
 /// overlay session, an editor drag, a pin drag. Windows counts the boosts per process, so
 /// each one is undone once, when it is dropped; all of them end with the process.
 #[derive(Debug)]
-pub struct ClockBoost(());
+pub struct ClockBoost(BoostFn);
 
 impl ClockBoost {
     /// Asks for the boost; `None` when Windows has no such call or refused it.
     pub fn start() -> Option<ClockBoost> {
-        let f = boost_fn()?;
-        // SAFETY: a plain call with a BOOL.
-        unsafe { f(true.into()) }.is_ok().then_some(ClockBoost(()))
+        Self::start_with(boost_fn()?)
+    }
+
+    fn start_with(f: BoostFn) -> Option<ClockBoost> {
+        // SAFETY: the compositor export and its test double take a plain BOOL.
+        if unsafe { f(true.into()) }.is_err() {
+            return None;
+        }
+        Some(ClockBoost(f))
     }
 }
 
 impl Drop for ClockBoost {
     fn drop(&mut self) {
-        if let Some(f) = boost_fn() {
-            // SAFETY: a plain call with a BOOL; it undoes this boost's request.
-            let _ = unsafe { f(false.into()) };
-        }
+        // SAFETY: the same function that took the request, still loaded.
+        let _ = unsafe { (self.0)(false.into()) };
     }
 }
 
@@ -74,6 +78,22 @@ pub fn disable_vblank_virtualization() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_boost_sends_no_disable() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static DISABLES: AtomicUsize = AtomicUsize::new(0);
+        extern "system" fn refuse(enable: BOOL) -> HRESULT {
+            if !enable.as_bool() {
+                DISABLES.fetch_add(1, Ordering::Relaxed);
+            }
+            HRESULT(-1)
+        }
+
+        assert!(ClockBoost::start_with(refuse).is_none());
+        assert_eq!(DISABLES.load(Ordering::Relaxed), 0);
+    }
 
     /// The boost and its undoing pair up (a plain desktop display, no DRR: harmless), and
     /// the call is cheap enough for an overlay's open.
