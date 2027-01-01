@@ -2822,7 +2822,7 @@ mod tests {
             calibrate(&shown_raw, (40.0, 51.0), 300),
             Some(100 + 2 * 44 + 3 - 300)
         );
-        let shown: Vec<(f64, Option<i32>)> = shown_raw
+        let mut shown: Vec<(f64, Option<i32>)> = shown_raw
             .iter()
             .map(|(t, p)| (*t, Some(p - offset)))
             .collect();
@@ -2843,31 +2843,12 @@ mod tests {
             .map(|(t, p)| (*t, p.map(|p| 1000 - p)))
             .collect();
         assert_eq!(latency(&back, &shown_back, -1).values, l.values);
+        // After the release: an edge read far short, none, and one past the end.
+        shown.extend([(160.0, Some(150)), (164.0, None), (168.0, Some(320))]);
+        assert_eq!(latency(&injected, &shown, 1), l);
         // A frame that shows a position the pointer never reached is counted apart.
         let l = latency(&injected, &[(10.0, Some(400))], 1);
         assert_eq!((l.values.len(), l.beyond), (0, 1));
-    }
-
-    /// Once the hold shows the final position, the release glow that replaces
-    /// the outline must not add latency samples.
-    #[test]
-    fn frames_after_the_final_position_never_count() {
-        // 2 px per ms from 100 to 300, then held; each frame (every 4 ms) 6 ms late.
-        let injected: Vec<(f64, i32)> = (1..=100).map(|i| (f64::from(i), 100 + 2 * i)).collect();
-        let mut shown: Vec<(f64, Option<i32>)> = (2..=26)
-            .map(|k| {
-                let t = 4.0 * f64::from(k);
-                (t, Some(100 + 2 * (t - 6.0) as i32))
-            })
-            .collect();
-        shown.push((106.0, Some(300)));
-        let before = latency(&injected, &shown, 1);
-        assert_eq!(before.values.len(), 26);
-        assert!(before.values.iter().all(|v| (v - 6.0).abs() < 1e-9));
-        assert_eq!(before.at.last(), Some(&(106.0, 300)));
-        // After the release: an edge read far short, none, and one past the end.
-        shown.extend([(160.0, Some(150)), (164.0, None), (168.0, Some(320))]);
-        assert_eq!(latency(&injected, &shown, 1), before);
     }
 
     #[test]
@@ -2990,17 +2971,9 @@ mod tests {
     }
 
     #[test]
-    fn statistics() {
-        let s = stats(&[3.0, 1.0, 2.0, f64::NAN]);
-        assert_eq!(
-            s,
-            Some(Stats {
-                p50: 2.0,
-                p95: 3.0,
-                max: 3.0,
-                n: 3
-            })
-        );
+    fn non_finite_samples_do_not_count_toward_latency_statistics() {
+        let s = stats(&[3., 1., 2., f64::NAN]).unwrap();
+        assert_eq!((s.n, s.max, s.p50, s.p95), (3, 3., 2., 3.));
         assert_eq!(stats(&[]), None);
     }
 }

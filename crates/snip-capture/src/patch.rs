@@ -341,12 +341,7 @@ mod tests {
         // The same place twice: one part.
         p.duplication = Some(Point { x: 500, y: 500 });
         assert!(pointer_parts(&p, MONITOR, 32).unwrap()[1].is_empty());
-    }
-
-    #[test]
-    fn a_pointer_off_the_monitor_means_the_whole_picture() {
-        let p = pointer(5000, 100);
-        assert!(pointer_parts(&p, MONITOR, 32).is_err());
+        assert!(pointer_parts(&pointer(5000, 100), MONITOR, 32).is_err());
     }
 
     /// The default 32-pixel pointer's box (95 x 95, its footprint [11, 84) both ways):

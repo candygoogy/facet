@@ -57,7 +57,7 @@ pub(crate) const DEACTIVATED_OPACITY: f32 = 0.5;
 pub(crate) const MIN_DRAG_WIDTH: f32 = 48.0;
 
 /// Test selectors for the title bar and its buttons.
-pub const TITLE_BAR_SELECTOR: &str = "winui-title-bar";
+const TITLE_BAR_SELECTOR: &str = "winui-title-bar";
 /// See [`TITLE_BAR_SELECTOR`].
 pub(crate) const TITLE_TEXT_SELECTOR: &str = "winui-title-text";
 /// See [`TITLE_BAR_SELECTOR`].
@@ -136,7 +136,7 @@ impl TitleBar {
     /// Smoothly morphs the leading Back slot, app-icon horizontal anchor (`14 -> 52`), title
     /// text (`outgoing_title` -> `title`), and trailing utility slot at `progress` (`0.0` = Home,
     /// `1.0` = Settings).
-    pub fn morph(
+    pub(crate) fn morph(
         mut self,
         to_settings: bool,
         progress: f32,

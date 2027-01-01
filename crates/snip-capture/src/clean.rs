@@ -378,7 +378,7 @@ mod tests {
     }
 
     #[test]
-    fn a_value_put_later_is_waited_for_and_taken_once() {
+    fn a_wait_takes_a_late_value_or_ends_at_its_deadline() {
         let slot = Slot::<u32>::new();
         let other = Arc::clone(&slot);
         let (waiting, start) = mpsc::channel();
@@ -392,11 +392,6 @@ mod tests {
         assert_eq!(got, Some(7));
         assert_eq!(slot.take(), None);
         putter.join().unwrap();
-    }
-
-    #[test]
-    fn a_wait_ends_at_its_deadline_without_a_value() {
-        let slot = Slot::<u32>::new();
         let started = Instant::now();
         assert_eq!(slot.wait_take(started + Duration::from_millis(30)), None);
         assert!(started.elapsed() >= Duration::from_millis(30));

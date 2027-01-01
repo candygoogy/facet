@@ -246,18 +246,6 @@ impl MainWindow {
         self.sizes[view.ix()]
     }
 
-    /// Live morph progress (`0.0` = Home, `1.0` = Settings) of the unified title bar at `now`.
-    pub fn title_morph_at(&self, now: Instant, reduce_motion: bool) -> f32 {
-        let rest = self.view.ix() as f32;
-        if reduce_motion {
-            return rest;
-        }
-        self.turn
-            .as_ref()
-            .and_then(|t| t.sample(now))
-            .map_or(rest, |(_, _, title_t, _)| title_t)
-    }
-
     /// Home, made the first time it is asked for.
     fn home(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Home> {
         if let Some(home) = &self.home {

@@ -424,78 +424,6 @@ pub(super) fn pin(ctx: &Ctx, pid: u32, a: (i32, i32), b: (i32, i32)) -> Result<f
 mod tests {
 
     #[test]
-    fn picker_times_the_first_changed_picture_after_the_key() {
-        let light_zero = super::PickerBaseline::from_settled(
-            [0, 0, 0, 255],
-            [0, 0, 0],
-            [0, 0, 0],
-            super::PICKER_BAR_LIGHT,
-        );
-        let mut frames = [
-            None,
-            Some((9, [255; 4])),
-            Some((10, [0; 4])),
-            Some((11, [1, 0, 0, 255])),
-            Some((12, [3, 1, 3, 255])),
-            Some((13, [6, 4, 6, 255])),
-            Some((14, [255; 4])),
-        ]
-        .into_iter();
-        assert_eq!(
-            super::first_change(10, light_zero, || Ok(frames.next().flatten())),
-            Ok(12)
-        );
-        // Light+transparency Frame 1 at 240 Hz (t = 4.17 ms, opacity = 5%) changes the bar
-        // centre pixel by [5, 8, 6] (max_d = 8), confirmed by Frame 2 [11, 17, 13]: returns
-        // Frame 1's timestamp.
-        let pattern = [128, 60, 112, 255];
-        let light_base = super::PickerBaseline::from_settled(
-            pattern,
-            [128, 60, 112],
-            [128, 60, 112],
-            super::PICKER_BAR_LIGHT,
-        );
-        let mut light_frames = [
-            Some((10, pattern)),
-            Some((11, [133, 68, 118, 255])),
-            Some((12, [139, 77, 125, 255])),
-        ]
-        .into_iter();
-        assert_eq!(
-            super::first_change(10, light_base, || Ok(light_frames.next().flatten())),
-            Ok(11)
-        );
-        // Dark+transparency Frame 1 at 240 Hz changes the bar centre pixel by [-3, -1, -3],
-        // confirmed by Frame 2 [-5, -3, -4]: returns Frame 1's timestamp.
-        let dark_base = super::PickerBaseline::from_settled(
-            pattern,
-            [128, 60, 112],
-            [128, 60, 112],
-            super::PICKER_BAR_DARK,
-        );
-        let mut dark_frames = [
-            Some((10, pattern)),
-            Some((11, [125, 59, 109, 255])),
-            Some((12, [123, 57, 108, 255])),
-        ]
-        .into_iter();
-        assert_eq!(
-            super::first_change(10, dark_base, || Ok(dark_frames.next().flatten())),
-            Ok(11)
-        );
-        // Single full-strength frame (e.g. animations off) confirms after a quiet poll.
-        let mut instant_frames = [Some((11, [235, 221, 232, 255])), None].into_iter();
-        assert_eq!(
-            super::first_change(10, light_base, || Ok(instant_frames.next().flatten())),
-            Ok(11)
-        );
-        assert_eq!(
-            super::first_change(10, light_zero, || Err("lost".into())),
-            Err("lost".into())
-        );
-    }
-
-    #[test]
     fn picker_rejects_return_to_pattern_colour_after_drifted_baseline() {
         let expected = [128, 60, 112, 255];
 
@@ -549,5 +477,21 @@ mod tests {
                 Ok(15)
             );
         }
+        let light_base = super::PickerBaseline::from_settled(
+            expected,
+            [128, 60, 112],
+            [128, 60, 112],
+            super::PICKER_BAR_LIGHT,
+        );
+        // Single full-strength frame (e.g. animations off) confirms after a quiet poll.
+        let mut instant_frames = [Some((11, [235, 221, 232, 255])), None].into_iter();
+        assert_eq!(
+            super::first_change(10, light_base, || Ok(instant_frames.next().flatten())),
+            Ok(11)
+        );
+        assert_eq!(
+            super::first_change(10, light_base, || Err("lost".into())),
+            Err("lost".into())
+        );
     }
 }

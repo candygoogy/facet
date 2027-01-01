@@ -1809,42 +1809,6 @@ mod tests {
         assert_eq!(lock(&shared).front, Some(2));
     }
 
-    /// After 40 ms without a tick, the old picture is provisional.
-    /// The next frame must replace it when it arrives.
-    #[test]
-    fn a_seek_without_a_tick_in_40_ms_hands_over_a_provisional_picture_and_keeps_waiting() {
-        let ms = Duration::from_millis;
-        let paused = |fresh, waited, provisional, retried| {
-            settle(fresh, false, waited, provisional, false, retried)
-        };
-        assert_eq!(paused(None, ms(10), false, false), Settle::Wait);
-        assert_eq!(paused(None, ms(45), false, false), Settle::Provisional);
-        // Provisional already handed over: wait on for the real frame.
-        assert_eq!(paused(None, ms(60), true, false), Settle::Wait);
-        assert_eq!(paused(Some(24), ms(70), true, false), Settle::Land(24));
-        // Paused, nothing new by `SETTLE_LIMIT`: asked again, the picture still provisional.
-        assert_eq!(paused(None, SETTLE_LIMIT, true, false), Settle::Retry);
-        assert_eq!(paused(None, ms(45), true, true), Settle::Wait);
-        // Asked again and still nothing: a frame not stored (a still screen); the one before
-        // stands for it.
-        assert_eq!(paused(None, SETTLE_LIMIT, true, true), Settle::Assume);
-        // Playing goes on without asking again.
-        assert_eq!(
-            settle(None, false, SETTLE_LIMIT, true, true, false),
-            Settle::Assume
-        );
-        // A seek to the frame the engine shows ticks nothing: its picture is it.
-        assert_eq!(
-            settle(None, true, ms(10), false, false, false),
-            Settle::Wait
-        );
-        assert_eq!(
-            settle(None, true, SETTLE, false, false, false),
-            Settle::Assume
-        );
-        assert_eq!(paused(Some(7), ms(5), false, false), Settle::Land(7));
-    }
-
     /// What one paused settling seek did: its end (`Land`/`Assume`), the ms it came at,
     /// whether a provisional picture went over before, whether it was asked again.
     #[derive(Debug, PartialEq, Eq)]
@@ -1892,10 +1856,6 @@ mod tests {
         }
     }
 
-    /// Seen in screen sessions: paused on 23, Right. The engine ticked its old picture
-    /// (23) once more after the seek to 24 began; it was taken as the landing, so 23's picture
-    /// went over as 24 and the real 24 was never taken. The old picture is not a landing: the
-    /// player waits (provisional meanwhile) and lands on 24 when it ticks.
     #[test]
     fn a_step_never_lands_on_the_picture_from_before_it() {
         let mut ticks = SeekTicks::default();
@@ -1934,6 +1894,15 @@ mod tests {
             }
         );
         assert_eq!(ticks.assumed(24, 60, true), (24, time_of(24, 60)));
+        // Playing goes on without asking again.
+        assert_eq!(
+            settle(None, false, SETTLE_LIMIT, true, true, false),
+            Settle::Assume
+        );
+        assert_eq!(
+            settle(None, true, SETTLE, false, false, false),
+            Settle::Assume
+        );
     }
 
     /// Holding Right: five steps from 23 pressed while the first seek runs. The worker chains

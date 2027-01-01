@@ -5336,27 +5336,38 @@ mod tests {
             part(50_033, overlap_after_box, 2),
             part(50_000, overlap_after_child, 3),
         ];
-        let warm_host = vec![
-            part(50_033, window, 1),
-            part(50_000, sidebar_btn, 2),
-            part(50_000, overlap_before, 2),
-            part(50_030, inset_area, 2),
-            part(50_026, webview_card, 3),
-            part(50_033, overlap_after_box, 2),
-            part(50_000, overlap_after_child, 3),
-        ];
-
-        assert_eq!(
-            document_coverage(
-                window,
-                (hwnd_of(99), inset_area),
-                &cold_host,
-                Instant::now()
-            ),
-            (true, 0),
-            "overlapping siblings must not suppress a bare Document's cold retry"
-        );
-
+        let mut warm_host = cold_host.clone();
+        warm_host.insert(4, part(50_026, webview_card, 3));
+        let coverage = |parts: &[Zone]| {
+            document_coverage(window, (hwnd_of(99), inset_area), parts, Instant::now())
+        };
+        assert_eq!(coverage(&cold_host), (true, 0));
+        let raw = |rect, parent, control| snip_geometry::RawPart {
+            rect,
+            parent,
+            control,
+            skip: false,
+        };
+        // Clipping drops empty wrappers but must preserve which children belong to the document.
+        for warm in [false, true] {
+            let mut tree = vec![raw(window, None, 50_033), raw(inset_area, Some(0), 50_030)];
+            if warm {
+                tree.extend([
+                    raw(Rect::default(), Some(1), 50_026),
+                    raw(webview_card, Some(2), 50_026),
+                ]);
+            }
+            let parent = tree.len();
+            tree.push(raw(Rect::default(), Some(0), 50_033));
+            tree.push(raw(rect(300, 120, 380, 220), Some(parent), 50_000));
+            let clipped =
+                snip_geometry::clip_parts_to_ancestors(window, &tree, ZoneScale::new(100));
+            assert_eq!(
+                coverage(&clipped),
+                (!warm, usize::from(warm)),
+                "clipped warm={warm}"
+            );
+        }
         // The worker retries and delivers the Document's own descendant once warm.
         let app_id = 86u64;
         let rend_id = 87u64;
@@ -5365,110 +5376,44 @@ mod tests {
         let session = AtomicU64::new(0);
         tx.send(test_parts_job(app_id, window, false)).unwrap();
 
-        let (initial, retry, host_calls, worker_rend_calls) = std::thread::scope(|scope| {
-            let session_ref = &session;
+        std::thread::scope(|scope| {
             let worker = scope.spawn(move || {
-                let mut host_calls = 0usize;
-                let mut rend_calls = 0usize;
+                let mut calls = Vec::new();
                 let mut env = FakePartsEnv {
                     renderers: HashMap::from([(app_id, vec![(hwnd_of(rend_id), inset_area)])]),
-                    ..FakePartsEnv::new(
-                        |clock: &mut Instant, hwnd: HWND, _area: Rect, _deadline: Instant| {
-                            *clock += Duration::from_millis(5);
-                            let id = hwnd.0 as usize as u64;
-                            if id == app_id {
-                                host_calls += 1;
-                                if host_calls == 1 {
-                                    Some(cold_host.clone())
-                                } else {
-                                    Some(warm_host.clone())
-                                }
-                            } else if id == rend_id {
-                                rend_calls += 1;
-                                None
-                            } else {
-                                None
-                            }
-                        },
-                    )
+                    ..FakePartsEnv::new(|clock: &mut Instant, hwnd: HWND, _, _| {
+                        *clock += Duration::from_millis(5);
+                        let id = hwnd.0 as usize as u64;
+                        calls.push(id);
+                        if id != app_id {
+                            None
+                        } else if calls.len() == 1 {
+                            Some(cold_host.clone())
+                        } else {
+                            Some(warm_host.clone())
+                        }
+                    })
                 };
-                parts_worker_with(&mut env, &rx, &done_tx, session_ref);
-                (host_calls, rend_calls)
+                parts_worker_with(&mut env, &rx, &done_tx, &session);
+                calls
             });
-
             let initial = done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
             let retry = done_rx.recv_timeout(Duration::from_secs(1)).ok();
             drop(tx);
-            let (host_calls, worker_rend_calls) = worker.join().unwrap();
-            (initial, retry, host_calls, worker_rend_calls)
+            assert_eq!(worker.join().unwrap(), [app_id, app_id]);
+            assert!(matches!(initial.outcome, Outcome::Tree(_)));
+            let retry = retry.expect("bare host Document with overlapping sibling must retry");
+            let Outcome::Tree(retry_tree) = retry.outcome else {
+                panic!("expected retry tree");
+            };
+            assert_eq!(
+                retry_tree
+                    .chain(Point { x: 600, y: 240 })
+                    .last()
+                    .map(|z| z.rect),
+                Some(webview_card)
+            );
         });
-
-        assert!(matches!(initial.outcome, Outcome::Tree(_)));
-        let retry = retry.expect("bare host Document with overlapping sibling must retry");
-        let Outcome::Tree(retry_tree) = retry.outcome else {
-            panic!("expected retry tree");
-        };
-        assert_eq!(
-            retry_tree
-                .chain(Point { x: 600, y: 240 })
-                .last()
-                .map(|z| z.rect),
-            Some(webview_card)
-        );
-        assert_eq!(host_calls, 2);
-        assert_eq!(worker_rend_calls, 0);
-    }
-
-    #[test]
-    fn empty_bounds_native_sibling_does_not_inflate_child_depth_into_bare_document() {
-        let raw = |rect, parent, control| snip_geometry::RawPart {
-            rect,
-            parent,
-            control,
-            skip: false,
-        };
-        let window = rect(0, 0, 1200, 800);
-        let inset_area = rect(260, 60, 1200, 800);
-        let overlap_btn = rect(300, 120, 380, 220);
-        let webview_card = rect(520, 180, 960, 380);
-
-        // An empty-bounds native sibling wrapper is dropped during clipping, while its
-        // visible overlapping button survives. Its button must NOT inherit an inflated
-        // depth that makes it look like a descendant of the preceding bare Document.
-        let cold_raw = [
-            raw(window, None, 50_033),
-            raw(inset_area, Some(0), 50_030),
-            raw(Rect::default(), Some(0), 50_033),
-            raw(overlap_btn, Some(2), 50_000),
-        ];
-        let cold_host =
-            snip_geometry::clip_parts_to_ancestors(window, &cold_raw, ZoneScale::new(100));
-
-        // Conversely, an empty-bounds wrapper INSIDE the Document must still keep its
-        // real WebView2 descendant inside the Document's subtree.
-        let warm_raw = [
-            raw(window, None, 50_033),
-            raw(inset_area, Some(0), 50_030),
-            raw(Rect::default(), Some(1), 50_026),
-            raw(webview_card, Some(2), 50_026),
-            raw(Rect::default(), Some(0), 50_033),
-            raw(overlap_btn, Some(4), 50_000),
-        ];
-        let warm_host =
-            snip_geometry::clip_parts_to_ancestors(window, &warm_raw, ZoneScale::new(100));
-
-        let t0 = Instant::now();
-        let renderer = (hwnd_of(98), inset_area);
-        assert_eq!(
-            document_coverage(window, renderer, &cold_host, t0),
-            (true, 0),
-            "a dropped native sibling's child does not belong to the Document"
-        );
-        assert_eq!(
-            document_coverage(window, renderer, &warm_host, t0),
-            (false, 1),
-            "the Document's own descendant through an empty wrapper counts"
-        );
     }
 
     fn sparse_retry(
@@ -6032,38 +5977,6 @@ mod tests {
         }
         let back = late.chain(Point { x: 160, y: 205 });
         assert_eq!(back.last().unwrap().control, 50_000);
-    }
-
-    #[test]
-    fn browser_controls_are_read_after_hovers_and_before_other_windows() {
-        let (tx, jobs) = channel();
-        let (done, _results) = channel();
-        let job = |id, ahead| Job {
-            frame: None,
-            reads: Arc::default(),
-            stage: Stage::Parts,
-            pointer: None,
-            session: 0,
-            id,
-            window: rect(0, 0, 800, 600),
-            wake: None,
-            recompose: None,
-            picture: None,
-            ahead,
-        };
-        let mut queued = None;
-        let mut ahead = VecDeque::from([job(2, true)]);
-        queue_browser(&mut ahead, &job(1, false));
-        tx.send(job(3, false)).unwrap();
-        let mut order = Vec::new();
-        for _ in 0..3 {
-            let next = next_parts_job(&jobs, &done, &mut queued, &mut ahead).unwrap();
-            order.push((next.id, next.stage));
-        }
-        assert_eq!(
-            order,
-            [(3, Stage::Parts), (1, Stage::Browser), (2, Stage::Parts)]
-        );
     }
 
     #[test]
@@ -7027,7 +6940,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_asked_for_ahead_wait_behind_every_request_and_a_request_takes_one_at_once() {
+    fn latest_hover_precedes_browser_controls_then_prefetched_windows() {
         // A source with no workers: the test takes the parts worker's jobs.
         let (mut source, _children_jobs, done_tx, parts_jobs) = source_with_parts();
         source.begin_session(Arc::new(|| {}));
@@ -7046,11 +6959,8 @@ mod tests {
         source.request(3, c);
         source.prefetch(3, c);
         let (mut queued, mut ahead) = (None, VecDeque::new());
-        let mut next = || {
-            next_parts_job(&parts_jobs, &done_tx, &mut queued, &mut ahead).map(|j| (j.id, j.ahead))
-        };
-        // Of the requests only the newest, 2's put off for it; then the windows ahead in order.
-        assert_eq!(next(), Some((3, false)));
+        let hover = next_parts_job(&parts_jobs, &done_tx, &mut queued, &mut ahead).unwrap();
+        assert_eq!((hover.id, hover.ahead), (3, false));
         assert!(matches!(
             source.done.try_recv(),
             Ok(Done {
@@ -7059,8 +6969,15 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(next(), Some((1, true)));
-        assert_eq!(next(), Some((2, true)));
+        queue_browser(&mut ahead, &hover);
+        for expected in [(3, Stage::Browser), (1, Stage::Parts), (2, Stage::Parts)] {
+            let job = next_parts_job(&parts_jobs, &done_tx, &mut queued, &mut ahead).unwrap();
+            assert_eq!(
+                (job.id, job.stage, job.ahead),
+                (expected.0, expected.1, true),
+                "{expected:?}"
+            );
+        }
         assert!(parts_jobs.try_recv().is_err(), "nothing more was asked");
     }
 
@@ -7261,33 +7178,40 @@ mod tests {
             .map(|list| list.iter().map(|w| w.id).collect())
     }
 
-    /// Asked at the key press, the window list is the session's from its start: a menu
-    /// open then is in it, though it closes as the overlay takes the foreground.
     #[test]
     fn windows_listed_at_the_key_press_are_the_session_s_from_its_start() {
-        let (mut source, children, done, jobs) = source_without_workers();
-        // An earlier session's list is not this one's.
-        source.begin_session(Arc::new(|| {}));
-        source.request_windows();
-        done.send(listed(&jobs.try_recv().unwrap(), 1)).unwrap();
-        assert!(source.poll());
-        source.end_session();
+        for poll in [false, true] {
+            let (mut source, children, done, jobs) = source_without_workers();
+            // An earlier session's list is not this one's.
+            source.begin_session(Arc::new(|| {}));
+            source.request_windows();
+            done.send(listed(&jobs.try_recv().unwrap(), 1)).unwrap();
+            assert!(source.poll());
+            source.end_session();
 
-        source.windows_ahead();
-        assert_eq!(listed_ids(&source), None, "the last session's list is gone");
-        let job = jobs.try_recv().expect("asked at the key press");
-        assert!(job.progress.requested.get().is_some());
-        // The worker lists (window 7, a menu) while the screen is frozen, before the
-        // overlay shows.
-        done.send(listed(&job, 7)).unwrap();
-        source.begin_session(Arc::new(|| {}));
-        assert_eq!(listed_ids(&source), Some(vec![7]), "there with no poll");
-        // Not listed again once the overlay is up, when the menu has closed.
-        source.request_windows();
-        assert!(jobs.try_recv().is_err());
-        // A request works in that session: its job is the session's.
-        source.request(7, rect(0, 0, 400, 300));
-        assert_eq!(children.try_recv().unwrap().session, job.session);
+            source.windows_ahead();
+            assert_eq!(listed_ids(&source), None, "the last session's list is gone");
+            let job = jobs.try_recv().expect("asked at the key press");
+            assert!(job.progress.requested.get().is_some());
+            // The worker lists (window 7, a menu) while the screen is frozen, before the
+            // overlay shows.
+            done.send(listed(&job, 7)).unwrap();
+            if poll {
+                assert!(source.poll());
+            }
+            source.begin_session(Arc::new(|| {}));
+            assert_eq!(
+                listed_ids(&source),
+                Some(vec![7]),
+                "polled before session: {poll}"
+            );
+            // Not listed again once the overlay is up, when the menu has closed.
+            source.request_windows();
+            assert!(jobs.try_recv().is_err());
+            // A request works in that session: its job is the session's.
+            source.request(7, rect(0, 0, 400, 300));
+            assert_eq!(children.try_recv().unwrap().session, job.session);
+        }
     }
 
     #[test]
@@ -7309,20 +7233,6 @@ mod tests {
         done.send(listed(&early, 8)).unwrap();
         assert!(source.poll());
         assert_eq!(listed_ids(&source), Some(vec![7]));
-    }
-
-    #[test]
-    fn polling_before_the_first_frame_keeps_the_key_press_list() {
-        let (mut source, _children, done, jobs) = source_without_workers();
-        source.windows_ahead();
-        let early = jobs.try_recv().unwrap();
-        done.send(listed(&early, 7)).unwrap();
-        // A wake left in the message queue can drain the result before begin_session.
-        assert!(source.poll());
-        source.begin_session(Arc::new(|| {}));
-        source.request_windows();
-        assert_eq!(listed_ids(&source), Some(vec![7]));
-        assert!(jobs.try_recv().is_err());
     }
 
     /// A key press whose capture never opens an overlay (an instant game recording, a

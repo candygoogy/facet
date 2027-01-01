@@ -424,23 +424,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_tilted_word_keeps_its_height_in_the_picture_s_pixels() {
-        let tile = Tile {
-            source: Rect {
-                left: 0,
-                top: 0,
-                right: 200,
-                bottom: 100,
-            },
-            scale: 2.0,
-        };
-        let mut w = word("tilted", 20.0, 40.0, 220.0, 100.0);
-        assert_eq!(to_picture(w.clone(), &tile).height, None);
-        w.height = Some(30.0);
-        assert_eq!(to_picture(w, &tile).height, Some(15.0));
-    }
-
     fn lines(rows: impl IntoIterator<Item = Vec<Word>>) -> Recognised {
         Recognised {
             lines: rows.into_iter().map(|words| Line { words }).collect(),
@@ -576,6 +559,11 @@ mod tests {
             mapped(scaled, word("x", 40.0, 8.0, 80.0, 40.0)),
             (10.0, 2.0, 20.0, 10.0)
         );
+        let tile = tile(0, 0, 200, 100, 2.0);
+        let mut w = word("tilted", 20.0, 40.0, 220.0, 100.0);
+        assert_eq!(to_picture(w.clone(), &tile).height, None);
+        w.height = Some(30.0);
+        assert_eq!(to_picture(w, &tile).height, Some(15.0));
     }
 
     fn texts(r: &Recognised) -> Vec<Vec<&str>> {

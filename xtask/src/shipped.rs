@@ -255,10 +255,6 @@ mod tests {
         ] {
             assert!(drive_paths(clean).is_empty(), "{:?}", drive_paths(clean));
         }
-    }
-
-    #[test]
-    fn paths_next_to_colons_and_at_the_end_are_still_found() {
         let mut bytes = b":::X:/src/one:::".to_vec();
         // Keep the UTF-16 drive letter at an odd byte offset.
         bytes.push(0);

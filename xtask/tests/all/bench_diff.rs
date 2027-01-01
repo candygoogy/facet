@@ -39,10 +39,6 @@ fn parses_and_diffs_real_bench_format_and_checks_fail_threshold() {
     assert!(table.contains("key_to_overlay median"));
     assert!(table.contains("+20.0%"));
     assert!(table.contains("-10.0%"));
-}
-
-#[test]
-fn action_timings_compare_only_like_scenarios_even_with_idle_samples() {
     let report = |key: &str, ms: u32| {
         parse_report(&format!("{key}_ms median={ms} p95=12 n=3 missed=0\nidle_private_mb first=60 last=60 idle_cpu_ms_total=10 minutes=1")).unwrap()
     };
@@ -52,7 +48,7 @@ fn action_timings_compare_only_like_scenarios_even_with_idle_samples() {
         assert_eq!(rows[0].metric, format!("{key} median"));
         assert_eq!(rows[1].metric, format!("{key} p95"));
         assert_eq!(regressions(&rows, 10.0).len(), 1);
-        assert!(compare(&before, &parse_report(BASE).unwrap()).is_empty());
+        assert!(compare(&before, &base).is_empty());
     }
     assert!(compare(&report("key_to_picker", 5), &report("confirm_to_pin", 5)).is_empty());
 }

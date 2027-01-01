@@ -802,14 +802,26 @@ mod tests {
     }
 
     #[test]
-    fn wide_walk_bounds_fetches_even_when_most_siblings_are_offscreen() {
-        for visible in [true, false] {
+    fn wide_walks_limit_both_visible_elements_and_failed_fetches() {
+        for (len, visible, failed, expected, visits, truncated) in [
+            (20_000, true, false, 4000, 4000, true),
+            (20_000, false, false, 80, 8000, true),
+            (
+                MAX_ELEMENTS,
+                true,
+                false,
+                MAX_ELEMENTS as usize,
+                MAX_ELEMENTS as usize,
+                false,
+            ),
+            (100_000, true, true, 0, MAX_VISITS, true),
+        ] {
             let fetched = Cell::new(0);
             let children = |&id: &i32| {
                 (id == 0).then(|| {
-                    (1..20_001).map(|i| {
+                    (1..len + 1).map(|i| {
                         fetched.set(fetched.get() + 1);
-                        Some(i)
+                        (!failed).then_some(i)
                     })
                 })
             };
@@ -829,9 +841,11 @@ mod tests {
                     .all(|(i, part)| usize::from(part.control)
                         == (i + 1) * if visible { 1 } else { 100 })
             );
-            assert!(snapshot.truncated);
-            assert_eq!(snapshot.parts.len(), if visible { 4000 } else { 80 });
-            assert_eq!(fetched.get(), if visible { 4000 } else { 8000 });
+            assert_eq!(
+                (snapshot.parts.len(), fetched.get(), snapshot.truncated),
+                (expected, visits, truncated),
+                "visible={visible} failed={failed} len={len}"
+            );
             fetched.set(0);
             let mut checks = 0;
             let late = walk(
@@ -950,38 +964,6 @@ mod tests {
                     checks.get()
                 );
             }
-        }
-    }
-
-    #[test]
-    fn exact_cap_is_complete_but_failed_fetches_still_spend_visits() {
-        for (len, failed) in [(MAX_ELEMENTS, false), (100_000, true)] {
-            let count = Cell::new(0);
-            let result = walk(
-                &0,
-                None,
-                |&id| {
-                    (id == 0).then(|| {
-                        (1..len + 1).map(|id| {
-                            count.set(count.get() + 1);
-                            (!failed).then_some(id)
-                        })
-                    })
-                },
-                |_, _| ReadPart::Visible(1, Rect::default()),
-                |_| false,
-                || false,
-            )
-            .unwrap();
-            assert_eq!(result.truncated, failed);
-            assert_eq!(
-                count.get(),
-                if failed {
-                    MAX_VISITS
-                } else {
-                    MAX_ELEMENTS as usize
-                }
-            );
         }
     }
 

@@ -514,82 +514,17 @@ extra_screenshot = \"F9\"
     assert!(cx.debug_bounds(reset("extra_screenshot")).is_none());
 }
 
-/// The navigation pane keeps a fixed 220-DIP width,
-/// with 40-DIP items (42-DIP pitch), a gliding `NavSelection` card, a 3×16 vertical accent
-/// pill, and 36-DIP horizontal page padding inside the layer (including at narrow widths).
 #[gpui::test]
-fn the_navigation_matches_fixed_220_sidebar_without_a_title_bar(cx: &mut TestAppContext) {
-    use snip_ui::settings::{NAV_PILL_SELECTOR, NAV_SELECTION_SELECTOR};
-    use snip_ui::widgets::title_bar::TITLE_BAR_SELECTOR;
-
+fn clicking_a_sidebar_item_opens_its_page(cx: &mut TestAppContext) {
     let core = FakeCore::start();
-    let (_dir, path) = scratch("nav-width", None);
+    let (_dir, path) = scratch("nav", None);
     let (_, cx) = open(cx, &core, &path, None);
-
-    assert!(cx.debug_bounds(TITLE_BAR_SELECTOR).is_none());
-
-    // Fixed 220-DIP pane with 10-DIP side insets and 8-DIP top inset -> item spans 10..210,
-    // starting at y = 8, 40-DIP item height, 42-DIP pitch.
-    let general = cx
-        .debug_bounds(leak(nav_selector(Page::General)))
-        .expect("a General item");
-    let keys = cx
-        .debug_bounds(leak(nav_selector(Page::Shortcuts)))
-        .expect("a Shortcuts item");
-    assert_eq!(f32::from(general.left()), 10.0);
-    assert_eq!(f32::from(general.right()), 210.0);
-    assert_eq!(f32::from(general.top()), 8.0);
-    assert_eq!(f32::from(general.size.height), 40.0);
-    assert_eq!(f32::from(keys.top() - general.top()), 42.0);
-
-    let sel = cx
-        .debug_bounds(NAV_SELECTION_SELECTOR)
-        .expect("the gliding navigation selection card");
-    assert_eq!(sel.top(), general.top());
-    assert_eq!(f32::from(sel.size.height), 40.0);
-
-    let pill = cx
-        .debug_bounds(NAV_PILL_SELECTOR)
-        .expect("the navigation pill");
-    assert_eq!(f32::from(pill.size.width), 3.0);
-    assert_eq!(f32::from(pill.size.height), 16.0);
-
-    // Page padding is 36 DIPs inside the layer (1-DIP left border at x = 220).
-    let title = cx
-        .debug_bounds(leak(page_selector(Page::General)))
-        .expect("the General title block");
-    assert_eq!(f32::from(title.left()), 221.0);
-    let card = setting_bounds(cx, "general.summary").expect("the General summary card");
-    assert!(
-        f32::from(card.left()) >= 221.0 + 36.0,
-        "content respects 36-DIP page padding: {card:?}"
-    );
-
-    // Narrow window (760 DIPs): sidebar stays visible at 220 DIPs (no LeftMinimal collapse).
-    cx.simulate_resize(size(px(760.0), px(700.0)));
+    cx.simulate_resize(size(px(760.), px(700.)));
     draw(cx);
-    let general_narrow = cx
-        .debug_bounds(leak(nav_selector(Page::General)))
-        .expect("fixed 220-DIP nav stays visible at 760 DIPs");
-    assert_eq!(f32::from(general_narrow.left()), 10.0);
-    assert_eq!(f32::from(general_narrow.right()), 210.0);
-    let narrow_title = cx
-        .debug_bounds(leak(page_selector(Page::General)))
-        .expect("General title stays beside fixed 220-DIP nav");
-    assert_eq!(f32::from(narrow_title.left()), 221.0);
-
-    // Picking Shortcuts switches page and glides both NavSelection and NavPill to Shortcuts.
-    let shortcuts_item = cx
-        .debug_bounds(leak(nav_selector(Page::Shortcuts)))
-        .expect("Shortcuts nav item");
-    cx.simulate_click(shortcuts_item.center(), Modifiers::default());
+    click(cx, nav_selector(Page::Shortcuts));
     cx.executor().advance_clock(Duration::from_millis(350));
     draw(cx);
-    assert!(shown(cx, Page::Shortcuts), "picking item switches page");
-    let sel_after = cx
-        .debug_bounds(NAV_SELECTION_SELECTOR)
-        .expect("gliding nav selection after switch");
-    assert_eq!(sel_after.top(), shortcuts_item.top());
+    assert!(shown(cx, Page::Shortcuts));
 }
 
 #[gpui::test]

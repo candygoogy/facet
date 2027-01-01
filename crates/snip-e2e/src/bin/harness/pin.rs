@@ -849,13 +849,6 @@ mod tests {
     }
 
     #[test]
-    fn a_pin_timeout_cannot_release_an_unverified_frame() {
-        let result =
-            wait_for_pin_pixels(|| Ok(()), || Ok(tall_pin_bitmap(2, 3)), |_| false, || true);
-        assert!(result.is_err());
-    }
-
-    #[test]
     fn only_a_matching_stable_pair_can_pass_the_pin_check() {
         let mut frames = [2, 2, 3, 3].into_iter();
         let mut accepted = Vec::new();
@@ -870,5 +863,8 @@ mod tests {
         );
         assert_eq!(result, Ok(()));
         assert_eq!(accepted, [2, 3]);
+        let result =
+            wait_for_pin_pixels(|| Ok(()), || Ok(tall_pin_bitmap(2, 3)), |_| false, || true);
+        assert!(result.is_err());
     }
 }

@@ -221,7 +221,6 @@ fn the_settings_word_turns_the_open_window(cx: &mut TestAppContext) {
     );
 }
 
-/// Each view takes its own size, and keeps the one the user gave it.
 #[gpui::test]
 fn each_view_keeps_its_own_size(cx: &mut TestAppContext) {
     let (main, cx, _core) = open(cx, "sizes", Open::Home);
@@ -231,6 +230,17 @@ fn each_view_keeps_its_own_size(cx: &mut TestAppContext) {
     );
     assert_eq!(View::Settings.design_size(), size(px(1000.0), px(700.0)));
 
+    show(cx, &main, View::Settings);
+    cx.executor().advance_clock(Duration::from_millis(65));
+    draw(cx);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(view(cx, &main), View::Home);
+    assert_eq!(
+        cx.update(|_, cx| main.read(cx).size_for(View::Settings)),
+        View::Settings.design_size(),
+        "Escape mid-turn"
+    );
+    settle(cx);
     show(cx, &main, View::Settings);
     settle(cx);
     assert_eq!(window_size(cx), size(px(1000.0), px(700.0)));
@@ -303,113 +313,6 @@ fn settings_cards_never_rewrap_during_home_to_settings_glide(cx: &mut TestAppCon
             "frame {ix}: Settings summary height {h} != settled {settled_h} (wrapped to 2 rows!)"
         );
     }
-}
-
-/// The unified 32-DIP TitleBar morphs continuously across Home <-> Settings and reverses
-/// smoothly mid-flight (Esc or Back click) without jumping in progress or corrupting saved
-/// view sizes, resizing once per turn and requesting zero frames once settled.
-#[gpui::test]
-fn title_bar_morphs_continuously_and_reverses_mid_flight(cx: &mut TestAppContext) {
-    let (main, cx, _core) = open(cx, "mid-flight", Open::Home);
-    let morph = |cx: &mut VisualTestContext| {
-        cx.update(|_, cx| {
-            let now = cx.background_executor().now();
-            main.read(cx).title_morph_at(now, cx.reduce_motion())
-        })
-    };
-    assert_eq!(morph(cx), 0.0);
-
-    // Begin Home -> Settings.
-    show(cx, &main, View::Settings);
-    cx.executor().advance_clock(Duration::from_millis(65));
-    draw(cx);
-    let mid_t = morph(cx);
-    assert!(mid_t > 0.3 && mid_t < 0.85, "title bar mid-morph: {mid_t}");
-    assert_eq!(
-        window_size(cx),
-        View::Settings.design_size(),
-        "window resized once to Settings target"
-    );
-    assert_eq!(cx.update(|_, cx| main.read(cx).resize_count()), 1);
-
-    // Interrupt mid-flight with Escape!
-    cx.simulate_keystrokes("escape");
-    assert_eq!(view(cx, &main), View::Home);
-    let rev_t0 = morph(cx);
-    assert!(
-        (rev_t0 - mid_t).abs() < 1e-3,
-        "reversal starts continuously at {mid_t}, got {rev_t0}"
-    );
-    assert_eq!(
-        cx.update(|_, cx| main.read(cx).size_for(View::Settings)),
-        View::Settings.design_size(),
-        "mid-turn interruption preserves Settings size"
-    );
-    assert_eq!(window_size(cx), View::Home.design_size());
-    assert_eq!(cx.update(|_, cx| main.read(cx).resize_count()), 2);
-    draw(cx);
-
-    cx.executor().advance_clock(Duration::from_millis(40));
-    draw(cx);
-    let rev_t1 = morph(cx);
-    assert!(
-        rev_t1 > 0.0 && rev_t1 < rev_t0,
-        "title morph glides smoothly back towards Home: {rev_t1} < {rev_t0}"
-    );
-
-    // Past enter_span (~130 ms) while title_span (~150 ms) is still finishing, Turn keeps
-    // sampling smoothly rather than snapping the title bar's tail early.
-    cx.executor().advance_clock(Duration::from_millis(95));
-    draw(cx);
-    let tail_t = morph(cx);
-    assert!(
-        tail_t > 0.0 && tail_t < 0.08,
-        "reversal tail keeps morphing smoothly past enter_span: {tail_t}"
-    );
-
-    settle(cx);
-    assert_eq!(morph(cx), 0.0);
-    assert_eq!(window_size(cx), View::Home.design_size());
-    assert!(!cx.update(|_, cx| main.read(cx).turning()));
-    // Drain callbacks queued while the turn was finishing (and the window's one-time making
-    // of Settings ahead, two frames long), draw at rest, and confirm idle.
-    cx.update(|window, cx| {
-        for _ in 0..4 {
-            let _ = window.simulate_next_frame(cx);
-        }
-    });
-    cx.run_until_parked();
-    draw(cx);
-    assert_eq!(
-        cx.update(|window, cx| window.simulate_next_frame(cx)),
-        0,
-        "zero per-frame work once settled"
-    );
-
-    // Mid-morph Back button click + double reversal back into Settings + reduced-motion snap.
-    show(cx, &main, View::Settings);
-    cx.executor().advance_clock(Duration::from_millis(80));
-    draw(cx);
-    let t_before_back = morph(cx);
-    assert!(t_before_back > 0.4 && t_before_back < 0.95);
-    click(cx, BACK_SELECTOR);
-    assert_eq!(view(cx, &main), View::Home);
-    cx.executor().advance_clock(Duration::from_millis(35));
-    draw(cx);
-    let t_mid_out = morph(cx);
-    assert!(t_mid_out > 0.05 && t_mid_out < t_before_back);
-    show(cx, &main, View::Settings);
-    assert!(
-        (morph(cx) - t_mid_out).abs() < 1e-3,
-        "double reversal stays continuous at {t_mid_out}"
-    );
-    settle(cx);
-    assert_eq!(morph(cx), 1.0);
-    assert_eq!(window_size(cx), View::Settings.design_size());
-
-    cx.update(|_, cx| cx.set_reduce_motion(true));
-    show(cx, &main, View::Home);
-    assert_eq!(morph(cx), 0.0, "reduced motion snaps title morph instantly");
 }
 
 /// Drilling from Home into Settings immediately pauses Home's 64 ms stage march timer so

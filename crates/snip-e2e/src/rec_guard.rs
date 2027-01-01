@@ -390,38 +390,35 @@ mod tests {
     }
 
     #[test]
-    fn a_kept_pattern_ends_the_run_with_no_more_cases_or_keys() {
-        let (steps, halt) = (Steps::default(), Halt::default());
-        let ran = run_until_halted(
-            &halt,
-            ["kept", "next"],
-            |name| -> Result<(), String> {
-                steps.borrow_mut().push(name);
-                let _r = recording_in(&steps, false, &halt);
-                Err("stop refused".to_owned())
-            },
-            || steps.borrow_mut().push("Esc"),
-        );
-        assert!(ran.is_err_and(|(done, why)| done.len() == 1 && why == HALTED));
-        assert_eq!(*steps.borrow(), ["kept", "discard", "helper ended"]);
-    }
-
-    #[test]
-    fn a_stop_ends_the_run_with_its_own_reason_and_no_esc() {
-        let halt = Halt::default();
-        let steps = RefCell::new(Vec::new());
-        let ran = run_until_halted(
-            &halt,
-            ["failed", "next"],
-            |name| {
-                steps.borrow_mut().push(name);
-                halt.stop("another Facet runs".to_owned());
-                halt.stop("a later reason".to_owned());
-            },
-            || steps.borrow_mut().push("Esc"),
-        );
-        assert!(ran.is_err_and(|(done, why)| done.len() == 1 && why == "another Facet runs"));
-        assert_eq!(*steps.borrow(), ["failed"]);
+    fn a_stop_or_a_helper_still_running_skips_escape_and_the_next_case() {
+        for stop in [false, true] {
+            let (steps, halt) = (Steps::default(), Halt::default());
+            let ran = run_until_halted(
+                &halt,
+                ["kept", "next"],
+                |name| -> Result<(), String> {
+                    steps.borrow_mut().push(name);
+                    if stop {
+                        halt.stop("another Facet runs".to_owned());
+                        halt.stop("a later reason".to_owned());
+                    } else {
+                        let _r = recording_in(&steps, false, &halt);
+                    }
+                    Err("stop refused".to_owned())
+                },
+                || steps.borrow_mut().push("Esc"),
+            );
+            let expected = if stop { "another Facet runs" } else { HALTED };
+            assert!(
+                ran.is_err_and(|(done, why)| done.len() == 1 && why == expected),
+                "stop={stop}"
+            );
+            if stop {
+                assert_eq!(*steps.borrow(), ["kept"]);
+            } else {
+                assert_eq!(*steps.borrow(), ["kept", "discard", "helper ended"]);
+            }
+        }
         assert_eq!(Halt::default().why(), HALTED);
     }
 

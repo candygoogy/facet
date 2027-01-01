@@ -384,88 +384,13 @@ fn records_a_zone_with_countdown_border_and_bar_none_of_them_in_the_video() {
 }
 
 #[test]
-#[ignore = "desktop: records the test pattern with pattern.exe. When the user is away, run `cargo test -p snip-video --test all helper::border_and_bar_follow_the_recorded_window_and_hide_while_it_is_minimised -- --ignored --exact`"]
-fn border_and_bar_follow_the_recorded_window_and_hide_while_it_is_minimised() {
-    let (_back, _front, hwnd) = patterns();
-    let folder = Folder::new("window");
-    let (_core, reports) = fake_core(&folder);
-    let mut helper = Helper::start(&folder);
-    let mut b = RECT::default();
-    // SAFETY: `b` is a valid out pointer for the live test pattern window.
-    unsafe { GetWindowRect(hwnd, &mut b).unwrap() };
-    let target = Target::Window {
-        hwnd: hwnd.0 as u64,
-        bounds: PixelRect {
-            left: b.left,
-            top: b.top,
-            right: b.right,
-            bottom: b.bottom,
-        },
-    };
-    let _ = ask(
-        &folder,
-        &VideoRequest::Start {
-            job: folder.job(target, false),
-        },
-    );
-    wait_for(&reports, Duration::from_secs(5), |s| {
-        matches!(s, RecState::Recording { .. })
-    });
-    let pid = helper.0.id();
-    let border = windows_of(pid, Some("Facet recording border"))[0];
-    // Let the bar's entrance and its change to the time's width end.
-    thread::sleep(Duration::from_millis(500));
-    let bar = shown_bars(pid)[0];
-    let (border0, bar0) = (rect_of(border), rect_of(bar));
-    // SAFETY: moves this test's own pattern window.
-    unsafe {
-        SetWindowPos(
-            hwnd,
-            None,
-            b.left + 200,
-            b.top,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        )
-        .unwrap();
-    }
-    thread::sleep(Duration::from_millis(100));
-    assert_eq!(rect_of(border).left, border0.left + 200);
-    assert_eq!(rect_of(bar).left, bar0.left + 200);
-    // SAFETY: minimises this test's own pattern window.
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_MINIMIZE);
-    }
-    thread::sleep(Duration::from_millis(300));
-    // SAFETY: plain visibility queries on the helper's windows.
-    let border_vis = unsafe { IsWindowVisible(border) }.as_bool();
-    // SAFETY: plain visibility query on the helper's window.
-    let bar_vis = unsafe { IsWindowVisible(bar) }.as_bool();
-    assert!(!border_vis);
-    assert!(!bar_vis);
-    let _ = ask(&folder, &VideoRequest::Stop);
-    wait_for(&reports, Duration::from_secs(30), |s| {
-        matches!(s, RecState::Finished { .. } | RecState::Failed { .. })
-    });
-    assert!(helper.exits_within(Duration::from_secs(5)));
-}
-
-/// Window mode: the recorded window moved five times during the recording (SetWindowPos,
-/// as a user's drag ends). The border and the toolbar follow each move, the recording
-/// carries on to a saved clip at the window's size, with a frame for every refresh of the
-/// pattern. (The counter can't be read in a window capture: the caption sits where the
-/// marks are looked for, so every frame reads 0xFFFFF; the clip's content is not judged.)
-#[test]
 #[ignore = "desktop: records the test pattern with pattern.exe. When the user is away, run `cargo test -p snip-video --test all helper::a_window_moved_during_the_recording_keeps_its_video_border_and_bar -- --ignored --exact`"]
 fn a_window_moved_during_the_recording_keeps_its_video_border_and_bar() {
     let (_back, _front, hwnd) = patterns();
     let folder = Folder::new("window-moved");
     let (_core, reports) = fake_core(&folder);
     let mut helper = Helper::start(&folder);
-    let mut b = RECT::default();
-    // SAFETY: `b` is a valid out pointer for the live test pattern window.
-    unsafe { GetWindowRect(hwnd, &mut b).unwrap() };
+    let b = rect_of(hwnd);
     let target = Target::Window {
         hwnd: hwnd.0 as u64,
         bounds: PixelRect {
@@ -487,7 +412,6 @@ fn a_window_moved_during_the_recording_keeps_its_video_border_and_bar() {
     thread::sleep(Duration::from_millis(1500));
     let bar = shown_bars(pid)[0];
     let (border0, bar0) = (rect_of(border), rect_of(bar));
-    let mut moved = Vec::new();
     for step in 1..=5 {
         let (dx, dy) = (step * 60, step * 30);
         // SAFETY: moves this test's own pattern window.
@@ -507,22 +431,40 @@ fn a_window_moved_during_the_recording_keeps_its_video_border_and_bar() {
         let (rb, rt) = (rect_of(border), rect_of(bar));
         // SAFETY: plain visibility query on the helper's border window.
         let border_vis = unsafe { IsWindowVisible(border) }.as_bool();
-        moved.push((
-            (dx, dy),
+        assert_eq!(
             (rb.left - border0.left, rb.top - border0.top),
-            (rt.left - bar0.left, rt.top - bar0.top),
-            border_vis,
-        ));
-    }
-    // Each move: (window moved by, border moved by, toolbar moved by, border shown).
-    println!("{moved:?}");
-    for (window, border_by, bar_by, shown) in &moved {
-        assert!(
-            border_by == window && bar_by == window && *shown,
-            "{moved:?}"
+            (dx, dy),
+            "border step {step}"
         );
+        assert_eq!(
+            (rt.left - bar0.left, rt.top - bar0.top),
+            (dx, dy),
+            "bar step {step}"
+        );
+        assert!(border_vis, "border step {step}");
     }
     thread::sleep(Duration::from_millis(500));
+    let mut f = RECT::default();
+    // SAFETY: `f` is a valid out pointer of size `size_of::<RECT>()` for the test window.
+    unsafe {
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut f).cast(),
+            size_of::<RECT>() as u32,
+        );
+    }
+    // SAFETY: minimises this test's own pattern window.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+    }
+    thread::sleep(Duration::from_millis(300));
+    // SAFETY: plain visibility queries on the helper's windows.
+    let border_vis = unsafe { IsWindowVisible(border) }.as_bool();
+    // SAFETY: plain visibility query on the helper's window.
+    let bar_vis = unsafe { IsWindowVisible(bar) }.as_bool();
+    assert!(!border_vis);
+    assert!(!bar_vis);
     let _ = ask(&folder, &VideoRequest::Stop);
     let seen = wait_for(&reports, Duration::from_secs(30), |s| {
         matches!(s, RecState::Finished { .. } | RecState::Failed { .. })
@@ -536,16 +478,6 @@ fn a_window_moved_during_the_recording_keeps_its_video_border_and_bar() {
     println!("{report:?}");
     // About 4 s recorded at 60 frames a second, at the window's visible size.
     assert!(report.frames >= 200, "{report:?}");
-    let mut f = RECT::default();
-    // SAFETY: `f` is a valid out pointer of size `size_of::<RECT>()` for the test window.
-    unsafe {
-        let _ = DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            (&raw mut f).cast(),
-            size_of::<RECT>() as u32,
-        );
-    }
     let even = |n: i32| (n & !1) as u32;
     assert_eq!(
         (report.size.w, report.size.h),

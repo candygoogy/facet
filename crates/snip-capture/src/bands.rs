@@ -354,10 +354,6 @@ mod tests {
             tree.chain(Point { x: -1100, y: 790 }),
             [tree.window(), status]
         );
-    }
-
-    #[test]
-    fn a_wide_address_group_survives_inside_a_maximized_toolbar() {
         let w = rect(0, 0, 3840, 2088);
         let address = part(50_026, rect(116, 66, 3670, 114));
         let mut zones = vec![

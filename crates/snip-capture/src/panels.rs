@@ -1706,12 +1706,8 @@ mod tests {
         assert_eq!(band_cards(&grid, screen, window, 150), vec![card]);
     }
 
-    /// Start (and its phone panel beside it) over a dark chat whose lines of light text, in
-    /// nearly Start's shade, run up from just above Start and end right at its right side:
-    /// that side's walk up takes line after line for more of the card, but its left side
-    /// shows no card there, and the card keeps its own top instead of the chat's.
     #[test]
-    fn light_text_above_one_side_does_not_raise_the_card() {
+    fn text_above_either_side_does_not_raise_a_shell_card() {
         let screen = rect(0, 0, 1600, 1000);
         let window = rect(0, 0, 1600, 960);
         let main = rect(300, 420, 900, 942);
@@ -1741,6 +1737,31 @@ mod tests {
             }
         });
         assert_eq!(band_cards(&grid, screen, window, 150), vec![main, phone]);
+        let (grid, screen, work, [main, phone]) = start_at_4k(|x, y| {
+            // Ten rows of every 24, the lowest line ending nine rows above Start.
+            ((112..=762).contains(&y) && (y - 753).rem_euclid(24) < 10 && (1083..1583).contains(&x))
+                .then_some(220)
+        });
+        assert_eq!(band_cards(&grid, screen, work, 150), vec![main, phone]);
+        let (grid, screen, work, [main, _]) = start_at_4k(|x, y| {
+            if !(112..=770).contains(&y) {
+                return None;
+            }
+            // Lines that start on the left side's outer column and end on the right
+            // side's, then lines that start and end two pixels further in (the columns
+            // the fill is walked on), down to just above Start.
+            let inset = match (y - 753).rem_euclid(24) {
+                0..=6 => 0,
+                12..=18 => 2,
+                _ => return None,
+            };
+            ((1083 + inset..1583).contains(&x) || (1834..2334 - inset).contains(&x)).then_some(220)
+        });
+        let found = band_cards(&grid, screen, work, 150);
+        assert!(
+            found.iter().all(|c| c.top >= main.top),
+            "a card above Start's own top: {found:?}"
+        );
     }
 
     /// Start and its phone panel as they stand on a 4K screen at 150 % (work area 0, 0,
@@ -1820,8 +1841,6 @@ mod tests {
         }
     }
 
-    // Only the strokes near the gap from two lines of text are needed. Neither
-    // line reaches even one of the 13 columns sampled for either card's top.
     #[test]
     fn gap_text_cannot_raise_the_phone_panel() {
         let (mut grid, bounds, work, [main, phone]) = headline_scene(771);
@@ -1847,66 +1866,20 @@ mod tests {
         ink(&mut grid, phone, 241);
         assert_eq!(band_cards(&grid, bounds, alone, 150), [phone]);
         assert_eq!(cards, [main, phone]);
-    }
-
-    #[test]
-    fn gap_text_on_both_phone_edges_leaves_start_as_a_guide() {
         let (mut grid, bounds, work, cards) = headline_scene(771);
         ink(&mut grid, rect(2344, 722, 2347, 732), 28);
         for x in [2340, 2342, 2754, 2756] {
             ink(&mut grid, rect(x, 750, x + 1, 756), 28);
         }
-        assert_eq!(band_cards(&grid, bounds, work, 150), cards);
-    }
-
-    #[test]
-    fn adjacent_cards_keep_their_own_borders_at_different_heights() {
+        assert_eq!(
+            band_cards(&grid, bounds, work, 150),
+            cards,
+            "ink on both sides"
+        );
         for top in [729, 813] {
             let (grid, bounds, work, cards) = headline_scene(top);
-            assert_eq!(band_cards(&grid, bounds, work, 150), cards);
+            assert_eq!(band_cards(&grid, bounds, work, 150), cards, "top {top}");
         }
-    }
-
-    /// Lines of light text behind, in nearly Start's shade, run up from just above Start to
-    /// the header of the window behind and begin right at Start's left side, the first one
-    /// walked. Even if that walk follows the text, the others must find the top
-    /// of the card's own fill.
-    #[test]
-    fn light_text_above_the_side_walked_first_does_not_raise_the_card() {
-        let (grid, screen, work, [main, phone]) = start_at_4k(|x, y| {
-            // Ten rows of every 24, the lowest line ending nine rows above Start.
-            ((112..=762).contains(&y) && (y - 753).rem_euclid(24) < 10 && (1083..1583).contains(&x))
-                .then_some(220)
-        });
-        assert_eq!(band_cards(&grid, screen, work, 150), vec![main, phone]);
-    }
-
-    /// No shell card is taller than its own fill on both of its sides. Here every walk up
-    /// a side of Start is carried on by text behind (lines that begin or end on each of
-    /// the columns walked, on both sides), up to the header of the window behind, whose
-    /// edge then reads as a top: what is found may be Start as it is or nothing, never a
-    /// card that reaches up past Start.
-    #[test]
-    fn a_shell_card_never_reaches_above_its_own_fill() {
-        let (grid, screen, work, [main, _]) = start_at_4k(|x, y| {
-            if !(112..=770).contains(&y) {
-                return None;
-            }
-            // Lines that start on the left side's outer column and end on the right
-            // side's, then lines that start and end two pixels further in (the columns
-            // the fill is walked on), down to just above Start.
-            let inset = match (y - 753).rem_euclid(24) {
-                0..=6 => 0,
-                12..=18 => 2,
-                _ => return None,
-            };
-            ((1083 + inset..1583).contains(&x) || (1834..2334 - inset).contains(&x)).then_some(220)
-        });
-        let found = band_cards(&grid, screen, work, 150);
-        assert!(
-            found.iter().all(|c| c.top >= main.top),
-            "a card above Start's own top: {found:?}"
-        );
     }
 
     #[test]

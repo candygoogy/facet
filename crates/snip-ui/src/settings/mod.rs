@@ -99,10 +99,10 @@ pub(crate) const BACK: &str = "Back";
 pub(crate) const PAGE_EDGE_SELECTOR: &str = "settings-page-edge";
 
 /// Test lookup of the navigation's vertical accent selection indicator pill.
-pub const NAV_PILL_SELECTOR: &str = "settings-nav-pill";
+const NAV_PILL_SELECTOR: &str = "settings-nav-pill";
 
 /// Test lookup of the navigation's gliding selection fill card.
-pub const NAV_SELECTION_SELECTOR: &str = "settings-nav-selection";
+const NAV_SELECTION_SELECTOR: &str = "settings-nav-selection";
 
 /// Test lookup of the page's vertical overlay scrollbar.
 pub(crate) const PAGE_SCROLLBAR_SELECTOR: &str = "settings-page-scrollbar";

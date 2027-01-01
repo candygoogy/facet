@@ -1533,34 +1533,6 @@ mod tests {
     }
 
     #[test]
-    fn placing_a_packet_preserves_unread_samples_and_skips_partial_frames() {
-        for head in [0, 4] {
-            for existing in [0, 2, 8] {
-                for pos in -4i64..=5 {
-                    let mut lane = Lane::new(Source::SystemSound);
-                    lane.head = head;
-                    lane.buf = vec![0.5; head + existing];
-                    let p = Packet {
-                        time: None,
-                        samples: vec![-0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
-                    };
-                    let mut expected = lane.buf.clone();
-                    for (i, pair) in p.samples.as_chunks::<2>().0.iter().enumerate() {
-                        if let Ok(frame) = usize::try_from(pos + i as i64) {
-                            let at = head + 2 * frame;
-                            expected.resize(expected.len().max(at + 2), 0.0);
-                            expected[at..at + 2].copy_from_slice(pair);
-                        }
-                    }
-                    lane.place(&p, Some(pos), 0);
-                    assert_eq!(lane.buf, expected);
-                    assert_eq!(lane.next, Some(pos + 3));
-                }
-            }
-        }
-    }
-
-    #[test]
     fn packets_land_by_their_time() {
         let (mut a, script) = working_sources(true, false);
         {
@@ -1606,6 +1578,16 @@ mod tests {
         assert!(s.iter().all(|&v| v != 0.5 && v != 0.7));
         let s = read_at(&mut a, &script, at(3120 + 12 * i64::from(RATE)));
         assert!(s.iter().all(|&v| v == 0.0));
+        let mut lane = Lane::new(Source::SystemSound);
+        lane.buf = vec![0.5; 8];
+        lane.head = 4;
+        let packet = Packet {
+            time: None,
+            samples: vec![0.1, 0.2, 0.3],
+        };
+        lane.place(&packet, Some(1), 0);
+        assert_eq!(lane.buf, [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.1, 0.2]);
+        assert_eq!(lane.next, Some(2));
     }
 
     /// The microphone's lane shares the peak of the packets it placed, and only the

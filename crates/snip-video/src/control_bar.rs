@@ -2206,50 +2206,6 @@ mod tests {
     }
 
     #[test]
-    fn enter_counting_after_prewarms_invisibly_then_cross_fades_in_place() {
-        let renderer = software_renderer();
-        let mut bar = hidden_bar(&renderer, ZONE, initial_state(), LIGHT);
-        let t0 = Instant::now();
-        let at = |ms: u64| t0 + Duration::from_millis(ms);
-
-        bar.enter_counting_after(Duration::from_millis(195), t0);
-        assert!(bar.entered());
-        assert!(!bar.on_screen(), "hidden while pre-warming");
-        assert!(bar.needs_frame(t0), "needs frame 1 to show invisibly");
-
-        // Frame 1: shows window at alpha 0.0, asks for one more visible-swap-chain paint.
-        assert!(bar.frame(&renderer, t0, 0, 0.0).is_ok());
-        assert!(bar.shown);
-        assert_eq!(bar.placed.alpha, 0);
-        assert!(!bar.on_screen());
-        assert!(bar.needs_frame(at(4)), "needs frame 2 to prime swap chain");
-
-        // Frame 2: primes visible swap chain while still alpha 0.0, then goes quiet until reveal.
-        assert!(bar.frame(&renderer, at(4), 0, 0.0).is_ok());
-        assert_eq!(bar.placed.alpha, 0);
-        assert!(bar.settled);
-        assert!(!bar.needs_frame(at(100)), "quiet while waiting for reveal");
-        assert!(bar.needs_frame(at(195)), "wakes at reveal time");
-
-        // At reveal: transitions into in-place cross-fade without sliding or blanking.
-        assert!(bar.frame(&renderer, at(195), 0, 0.0).is_ok());
-        assert!(bar.on_screen());
-        assert!(bar.needs_frame(at(210)));
-        assert!(bar.frame(&renderer, at(210), 0, 0.0).is_ok());
-        assert!(bar.placed.alpha > 0 && bar.placed.alpha < 255);
-        assert_eq!(
-            bar.placed.y, bar.origin.y,
-            "no vertical slide during handover"
-        );
-
-        // Past handover duration: fully opaque and settled in place.
-        assert!(bar.frame(&renderer, at(240), 0, 0.0).is_ok());
-        assert_eq!(bar.placed.alpha, 255);
-        assert_eq!(bar.placed.y, bar.origin.y);
-        assert!(bar.morph_reveal.is_none());
-    }
-
-    #[test]
     fn morph_reveal_handles_away_restore_leave_and_early_show() {
         let renderer = software_renderer();
         let make = || hidden_bar(&renderer, ZONE, initial_state(), LIGHT);
@@ -2335,16 +2291,13 @@ mod tests {
         let mut bar = hidden_bar(&renderer, zone, initial_state(), DARK);
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
-
-        // 1. Pre-warm via MorphReveal (195 ms), then reveal into alpha > 0.
         bar.enter_counting_after(Duration::from_millis(195), t0);
         assert!(bar.frame(&renderer, t0, 0, 0.0).is_ok());
         assert!(bar.frame(&renderer, at(4), 0, 0.0).is_ok());
         assert_eq!(bar.placed.alpha, 0);
         assert!(!bar.stale);
-
-        // At reveal start (elapsed = 0): alpha is still 0; at +15 ms alpha rises above 0 and
-        // MUST schedule a whole repaint (`stale = true`) now that DWM composes the window.
+        assert!(!bar.needs_frame(at(100)), "quiet while waiting for reveal");
+        assert!(bar.needs_frame(at(195)), "wakes at reveal time");
         assert!(bar.frame(&renderer, at(195), 0, 0.0).is_ok());
         assert_eq!(bar.placed.alpha, 0);
         assert!(bar.frame(&renderer, at(210), 0, 0.0).is_ok());
@@ -2359,12 +2312,10 @@ mod tests {
         assert_eq!(bar.placed.alpha, 255);
         assert!(bar.morph_reveal.is_none());
 
-        // 2. Countdown ends -> recording begins (`show()`).
         bar.show(at(3_000));
         assert!(bar.frame(&renderer, at(3_000), 0, 0.0).is_ok());
         assert!(!bar.stale);
 
-        // 3. Simulate Window-mode Home -> Settings resize glide via repeated `follow()` moves.
         for step in 1..=8u32 {
             zone.right = 860 + (step as i32) * 42;
             zone.bottom = 638 + (step as i32) * 26;
@@ -2376,30 +2327,13 @@ mod tests {
             );
         }
 
-        // Helper: verify the Stop button's accent pill and SystemSound cell (both outside
-        // RecTime) have painted opaque/non-transparent pixels in the swap-chain buffer.
         let assert_controls_painted = |bar: &mut ControlBar, label: &str| {
-            let stop = bar
-                .bar
-                .controls
-                .iter()
-                .find(|c| c.id == ControlId::RecStop)
-                .map(|c| c.rect)
-                .expect("RecStop control");
-            let sound = bar
-                .bar
-                .controls
-                .iter()
-                .find(|c| c.id == ControlId::RecSystemSound)
-                .map(|c| c.rect)
-                .expect("RecSystemSound control");
-            let time = bar
-                .bar
-                .controls
-                .iter()
-                .find(|c| c.id == ControlId::RecTime)
-                .map(|c| c.rect)
-                .expect("RecTime control");
+            let control = |id| bar.bar.controls.iter().find(|c| c.id == id).unwrap().rect;
+            let (stop, sound, time) = (
+                control(ControlId::RecStop),
+                control(ControlId::RecSystemSound),
+                control(ControlId::RecTime),
+            );
             assert!(
                 stop.left >= time.right && sound.left >= time.right,
                 "controls checked must lie outside RecTime"

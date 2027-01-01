@@ -2898,7 +2898,7 @@ mod tests {
     }
 
     #[test]
-    fn a_slow_strip_must_not_trim_during_the_next_recording() {
+    fn a_recording_or_prepare_defers_clip_cleanup_until_workers_finish() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static TRIMS: AtomicUsize = AtomicUsize::new(0);
         fn trim() {
@@ -2929,10 +2929,7 @@ mod tests {
         app.drain();
         assert!(app.next_cleanup().is_none());
         assert_eq!(TRIMS.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn a_prepare_that_beats_a_queued_clip_cleanup_defers_it_until_all_workers_finish() {
+        drop(app);
         let mut app = clip_helper();
         app.tx.send(Event::DecodersGone).unwrap();
         app.drain();

@@ -4665,46 +4665,6 @@ mod tests {
         assert_eq!(action_of(ControlId::ClipMute), Some(Mute));
     }
 
-    /// Delete lets the players go before the file moves (they hold it open), and says
-    /// whether it reached the Recycle Bin; a failed move is reported, not retried, and
-    /// nothing is deleted for good unasked.
-    #[test]
-    fn delete_releases_the_file_before_moving_it() {
-        use std::cell::RefCell;
-        struct Held<'a>(&'a RefCell<Vec<&'static str>>);
-        impl Drop for Held<'_> {
-            fn drop(&mut self) {
-                self.0.borrow_mut().push("player released");
-            }
-        }
-        let in_use = || RecycleError::Failed(WinError::new("recycle: delete", -1));
-        for (moved, end) in [
-            (Ok(()), DeleteEnd::Gone),
-            (Err(in_use()), DeleteEnd::Failed),
-            (Err(RecycleError::NoRecycleBin), DeleteEnd::NoRecycleBin),
-        ] {
-            let log = RefCell::new(Vec::new());
-            let player = Held(&log);
-            let recycle = |p: &Path| {
-                assert_eq!(p, Path::new("D:/clips/Screen Recording 1.mp4"));
-                log.borrow_mut().push("moved");
-                moved
-            };
-            let got = delete_clip(
-                Path::new("D:/clips/Screen Recording 1.mp4"),
-                move || drop(player),
-                &recycle,
-                None,
-            );
-            assert_eq!(got, end);
-            assert_eq!(*log.borrow(), ["player released", "moved"]);
-        }
-    }
-
-    /// Where the Recycle Bin cannot take the clip, the window asks, its player still let
-    /// go. Delete then removes the file and the window closes; Cancel removes nothing and
-    /// opens the clip again, with no toast. A removal that fails says so as other failures
-    /// do, and a later Delete in the same window removes without asking again.
     #[test]
     fn no_recycle_bin_asks_then_deletes_for_good_or_reopens() {
         use std::cell::RefCell;
@@ -4725,6 +4685,28 @@ mod tests {
         };
         let release = || log.borrow_mut().push("player released");
 
+        for (in_use, expected) in [(false, DeleteEnd::Gone), (true, DeleteEnd::Failed)] {
+            let move_file = |path: &Path| {
+                assert_eq!(path, clip);
+                log.borrow_mut().push("moved");
+                if in_use {
+                    Err(RecycleError::Failed(WinError::new("recycle: delete", -1)))
+                } else {
+                    Ok(())
+                }
+            };
+            assert_eq!(
+                delete_clip(clip, release, &move_file, None),
+                expected,
+                "in use: {in_use}"
+            );
+            assert_eq!(
+                *log.borrow(),
+                ["player released", "moved"],
+                "in use: {in_use}"
+            );
+            log.borrow_mut().clear();
+        }
         // First Delete: asks, nothing removed.
         let end = delete_clip(clip, release, &recycle, None);
         assert_eq!(end, DeleteEnd::NoRecycleBin);
@@ -5029,41 +5011,6 @@ mod tests {
         );
     }
 
-    /// A trim's result: a copy that finished as it was cancelled, or that no window is
-    /// left to show (closed meanwhile), is removed; else it is reported.
-    #[test]
-    fn a_finished_copy_no_one_shows_is_removed() {
-        let dir = TestDir::new("report");
-        let copy = |n: u32| {
-            let p = dir.join(format!("c{n} (trimmed).mp4"));
-            let _ = std::fs::write(&p, b"copy");
-            p
-        };
-        let (shown, gone, cancelled) = (copy(1), copy(2), copy(3));
-        let no = AtomicBool::new(false);
-        let yes = AtomicBool::new(true);
-        let (tx, rx) = mpsc::channel();
-        report_trim(Ok(PendingTrim::new(shown.clone()).unwrap()), &no, 1, &tx);
-        let Ok(Done::Trimmed(1, TrimEnd::Saved(result))) = rx.try_recv() else {
-            panic!("a saved copy must be offered");
-        };
-        assert_eq!(result.keep(), shown);
-        report_trim(
-            Ok(PendingTrim::new(cancelled.clone()).unwrap()),
-            &yes,
-            3,
-            &tx,
-        );
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(Done::Trimmed(3, TrimEnd::Cancelled))
-        ));
-        drop(rx);
-        report_trim(Ok(PendingTrim::new(gone.clone()).unwrap()), &no, 2, &tx);
-        let exist = [shown.exists(), gone.exists(), cancelled.exists()];
-        assert_eq!(exist, [true, false, false]);
-    }
-
     #[test]
     fn a_clip_is_held_until_its_player_or_the_remux_has_it() {
         let dir = TestDir::new("load-held");
@@ -5087,7 +5034,6 @@ mod tests {
         });
     }
 
-    /// The send can succeed just before the user closes the clip window.
     #[test]
     fn closing_with_an_unread_trim_result_removes_only_that_copy() {
         let dir = TestDir::new("closed-after-trim");
@@ -5131,6 +5077,24 @@ mod tests {
             } else {
                 assert!(!path.exists());
             }
+        }
+        for (id, cancelled) in [(1, false), (2, false), (3, true)] {
+            let path = dir.join(format!("reported-{id}.mp4"));
+            std::fs::write(&path, b"copy").unwrap();
+            let (tx, rx) = mpsc::channel();
+            let receiver = (id != 2).then_some(rx);
+            let copy = PendingTrim::new(path.clone()).unwrap();
+            report_trim(Ok(copy), &AtomicBool::new(cancelled), id, &tx);
+            if let Some(rx) = receiver {
+                match rx.try_recv().unwrap() {
+                    Done::Trimmed(1, TrimEnd::Saved(copy)) if id == 1 => {
+                        assert_eq!(copy.keep(), path)
+                    }
+                    Done::Trimmed(3, TrimEnd::Cancelled) if id == 3 => (),
+                    _ => panic!("wrong trim result for job {id}"),
+                }
+            }
+            assert_eq!(path.exists(), id == 1, "job {id}");
         }
     }
 

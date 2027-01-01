@@ -128,7 +128,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_picture_starts_with_request_id_and_two_little_endian_dimensions() {
+    fn replies_round_trip_and_truncated_or_invalid_data_fails_closed() {
         let mut picture = Bitmap::new(Size { w: 257, h: 9 });
         picture.bgra[0] = 13;
         let mut bytes = Vec::new();
@@ -140,10 +140,6 @@ mod tests {
             receive_picture(&mut bytes.as_slice()).unwrap(),
             (42, picture)
         );
-    }
-
-    #[test]
-    fn a_long_line_can_grow_past_the_initial_word_reservation() {
         let size = Size { w: 200, h: 20 };
         let words = (0..65)
             .map(|x| Word {
@@ -160,16 +156,17 @@ mod tests {
         let reply = Recognised {
             lines: vec![Line { words }],
         };
-        let mut bytes = Vec::new();
-        send_words(&mut bytes, 7, &reply).unwrap();
-        assert_eq!(
-            receive_words(&mut bytes.as_slice(), 7, size).unwrap(),
-            reply
-        );
-    }
 
-    #[test]
-    fn replies_round_trip_and_truncated_or_invalid_data_fails_closed() {
+        let round_trip = |expected: &Recognised, size| {
+            let mut out = Vec::new();
+            send_words(&mut out, 3, expected).unwrap();
+            assert_eq!(
+                receive_words(&mut out.as_slice(), 3, size).unwrap(),
+                *expected
+            );
+            out
+        };
+        round_trip(&reply, size);
         let size = Size { w: 200, h: 100 };
         for height in [None, Some(12.)] {
             for text in ["A", "è", "電車", "🚀"] {
@@ -188,12 +185,7 @@ mod tests {
                         words: vec![w.clone(), w],
                     }],
                 };
-                let mut out = Vec::new();
-                send_words(&mut out, 3, &expected).unwrap();
-                assert_eq!(
-                    receive_words(&mut out.as_slice(), 3, size).unwrap(),
-                    expected
-                );
+                let out = round_trip(&expected, size);
                 for len in 0..out.len() {
                     assert!(receive_words(&mut &out[..len], 3, size).is_err());
                 }

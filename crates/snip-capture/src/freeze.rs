@@ -2995,11 +2995,6 @@ mod tests {
             (m.method, m.hdr, m.clean) = (method, hdr, clean);
             assert!(frame.into_pictures().is_none());
         }
-    }
-
-    #[test]
-    fn spare_pictures_leave_out_worker_inputs_and_abandoned_hdr_targets() {
-        let (device, _) = crate::staging::tests::software_device();
         for discard in [false, true] {
             let (mut frame, clean) = generated_frame(&device, 1);
             frame.clean_when_waited_for(0, clean).unwrap();
@@ -3009,7 +3004,7 @@ mod tests {
                 frame.settle_for_output(rect(0, 0, 32, 32));
                 assert!(!frame.clean_pending());
             }
-            assert!(frame.into_pictures().is_none());
+            assert!(frame.into_pictures().is_none(), "discard={discard}");
         }
 
         let (frame, _) = generated_frame(&device, 2);
