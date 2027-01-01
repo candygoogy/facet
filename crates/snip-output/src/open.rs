@@ -46,8 +46,8 @@ pub const MAX_OPEN_BYTES: u64 = MAX_DECODED_BYTES;
 /// blocking degenerate 1 x 200,000,000 shapes that would allocate tens of thousands of tiles).
 pub const MAX_OPEN_SIDE: u32 = 65_536;
 
-/// Maximum header bytes scanned when looking for a JPEG SOF marker so a huge non-image
-/// blob after `FF D8` cannot stall header inspection.
+/// Maximum header bytes read when looking for a JPEG marker so a huge non-image blob after
+/// `FF D8` cannot stall header inspection. A segment's payload is skipped and does not count.
 const MAX_JPEG_HEADER_SCAN: u64 = 2 * 1024 * 1024;
 
 /// Maximum metadata chunk size (EXIF / ICCP) read from PNG or WebP chunks.
@@ -424,14 +424,14 @@ fn inspect_webp(head: &[u8], total_len: u64) -> Result<HeaderInfo, OpenError> {
 
 /// Reads the next JPEG marker byte after `0xFF` (skipping non-`0xFF` bytes and fill `0xFF`
 /// bytes) using `BufRead` slices directly so large non-image blobs scan quickly.
-fn next_jpeg_marker<R: BufRead>(r: &mut R, pos: &mut u64, limit: u64) -> Result<u8, OpenError> {
+fn next_jpeg_marker<R: BufRead>(r: &mut R, remaining: &mut u64) -> Result<u8, OpenError> {
     let mut in_ff = false;
-    while *pos < limit {
+    while *remaining > 0 {
         let buf = r.fill_buf().map_err(|_| OpenError::Broken)?;
         if buf.is_empty() {
             return Err(OpenError::Broken);
         }
-        let max = usize::try_from((limit - *pos).min(buf.len() as u64)).unwrap_or(buf.len());
+        let max = buf.len().min(*remaining as usize);
         for (i, &b) in buf[..max].iter().enumerate() {
             if !in_ff {
                 if b == 0xFF {
@@ -440,57 +440,64 @@ fn next_jpeg_marker<R: BufRead>(r: &mut R, pos: &mut u64, limit: u64) -> Result<
             } else if b != 0xFF {
                 let consumed = i + 1;
                 r.consume(consumed);
-                *pos = pos.saturating_add(consumed as u64);
+                *remaining -= consumed as u64;
                 return Ok(b);
             }
         }
         r.consume(max);
-        *pos = pos.saturating_add(max as u64);
+        *remaining -= max as u64;
     }
     Err(OpenError::Broken)
 }
 
-fn inspect_jpeg<R: BufRead + Seek>(r: &mut R) -> Result<HeaderInfo, OpenError> {
+/// Stop at the requested segment's payload and return its length.
+fn seek_jpeg_segment<R: BufRead + Seek>(
+    r: &mut R,
+    wanted: impl Fn(u8) -> bool,
+) -> Result<u16, OpenError> {
     r.seek(SeekFrom::Start(2)).map_err(|_| OpenError::Broken)?;
-    let mut pos: u64 = 2;
-    while pos < MAX_JPEG_HEADER_SCAN {
-        let marker = next_jpeg_marker(r, &mut pos, MAX_JPEG_HEADER_SCAN)?;
+    let mut remaining = MAX_JPEG_HEADER_SCAN;
+    loop {
+        let marker = next_jpeg_marker(r, &mut remaining)?;
         if marker == 0x00 || (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
             continue;
         }
-        // EOI or SOS before any SOF -> broken or no frame header.
-        if marker == 0xD9 || marker == 0xDA {
+        if marker == 0xD9 || remaining < 2 {
             return Err(OpenError::Broken);
         }
         let mut len_buf = [0u8; 2];
         r.read_exact(&mut len_buf).map_err(|_| OpenError::Broken)?;
-        let seg_len = u16::from_be_bytes(len_buf);
-        if seg_len < 2 {
+        remaining -= 2;
+        let payload = u16::from_be_bytes(len_buf)
+            .checked_sub(2)
+            .ok_or(OpenError::Broken)?;
+        if wanted(marker) {
+            return Ok(payload);
+        }
+        if marker == 0xDA {
             return Err(OpenError::Broken);
         }
-        let payload = u64::from(seg_len - 2);
-        let is_sof = matches!(
-            marker,
-            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
-        );
-        if is_sof {
-            if payload < 5 {
-                return Err(OpenError::Broken);
-            }
-            let mut sof = [0u8; 5];
-            r.read_exact(&mut sof).map_err(|_| OpenError::Broken)?;
-            let h = u32::from(u16::from_be_bytes([sof[1], sof[2]]));
-            let w = u32::from(u16::from_be_bytes([sof[3], sof[4]]));
-            return Ok(HeaderInfo {
-                kind: PictureKind::Jpg,
-                dimensions: (w, h),
-            });
-        }
-        r.seek_relative(payload as i64)
+        r.seek_relative(i64::from(payload))
             .map_err(|_| OpenError::Broken)?;
-        pos = pos.saturating_add(2 + payload);
     }
-    Err(OpenError::Broken)
+}
+
+fn inspect_jpeg<R: BufRead + Seek>(r: &mut R) -> Result<HeaderInfo, OpenError> {
+    let payload = seek_jpeg_segment(
+        r,
+        |marker| matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF),
+    )?;
+    if payload < 5 {
+        return Err(OpenError::Broken);
+    }
+    let mut sof = [0u8; 5];
+    r.read_exact(&mut sof).map_err(|_| OpenError::Broken)?;
+    let h = u32::from(u16::from_be_bytes([sof[1], sof[2]]));
+    let w = u32::from(u16::from_be_bytes([sof[3], sof[4]]));
+    Ok(HeaderInfo {
+        kind: PictureKind::Jpg,
+        dimensions: (w, h),
+    })
 }
 
 /// Checks basic end-of-stream completeness so WIC's tolerant JPEG/BMP decoders do not
@@ -555,30 +562,10 @@ fn check_stream_completeness<R: BufRead + Seek>(
 /// Verifies that a JPEG has an `EOI` (`FF D9`) marker following its first `SOS` (`FF DA`)
 /// header. Padding and motion photo trailers after the marker are allowed.
 fn check_jpeg_eoi<R: BufRead + Seek>(r: &mut R, total_len: u64) -> Result<(), OpenError> {
-    r.seek(SeekFrom::Start(2)).map_err(|_| OpenError::Broken)?;
-    let mut pos: u64 = 2;
-    loop {
-        let marker = next_jpeg_marker(r, &mut pos, MAX_JPEG_HEADER_SCAN)?;
-        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
-            continue;
-        }
-        if marker == 0xD9 {
-            return Err(OpenError::Broken);
-        }
-        let mut len_buf = [0u8; 2];
-        r.read_exact(&mut len_buf).map_err(|_| OpenError::Broken)?;
-        let seg_len = u16::from_be_bytes(len_buf);
-        if seg_len < 2 {
-            return Err(OpenError::Broken);
-        }
-        let payload = u64::from(seg_len - 2);
-        r.seek_relative(payload as i64)
-            .map_err(|_| OpenError::Broken)?;
-        pos = pos.saturating_add(2 + payload);
-        if marker == 0xDA {
-            break;
-        }
-    }
+    let payload = seek_jpeg_segment(r, |marker| marker == 0xDA)?;
+    let pos = r
+        .seek(SeekFrom::Current(i64::from(payload)))
+        .map_err(|_| OpenError::Broken)?;
     // A marker at the very end is enough, now that we know it follows SOS.
     // For pictures with a trailer, scan as before from the first byte of image data.
     if total_len.saturating_sub(pos) >= 2 {
@@ -1858,6 +1845,20 @@ mod tests {
         assert_eq!(missing_or_broken(Broken, Png, || false), Broken);
         assert_eq!(missing_or_broken(NotFound, Webp, || false), NotFound);
         assert_eq!(SAMPLE_WEBP, make_webp_1x1_rgba(0, 0, 0, 255));
+    }
+
+    #[test]
+    fn jpeg_skips_large_metadata_before_the_frame_and_scan() {
+        let jpg = encode_jpg(&asymmetric_3x2(), 90);
+        let mut bytes = jpg[..2].to_vec();
+        for _ in 0..33 {
+            bytes.extend_from_slice(&[0xff, 0xe1, 0xff, 0xff]);
+            bytes.resize(bytes.len() + 65_533, 0);
+        }
+        bytes.extend_from_slice(&jpg[2..]);
+        let mut reader = Cursor::new(&bytes);
+        assert_eq!(inspect_jpeg(&mut reader).map(|h| h.dimensions), Ok((3, 2)));
+        assert_eq!(check_jpeg_eoi(&mut reader, bytes.len() as u64), Ok(()));
     }
 
     #[test]
