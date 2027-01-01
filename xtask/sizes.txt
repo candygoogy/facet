@@ -75,7 +75,7 @@ file 1962 crates/snip-text/src/model.rs
 file 1698 crates/snip-ui/src/app.rs
 file 3101 crates/snip-ui/src/home.rs
 file 2584 crates/snip-ui/src/settings/mod.rs
-file 1505 crates/snip-ui/src/settings/shortcuts.rs
+file 1502 crates/snip-ui/src/settings/shortcuts.rs
 file 1753 crates/snip-ui/src/widgets/card.rs
 file 1662 crates/snip-ui/src/widgets/controls.rs
 file 2322 crates/snip-ui/src/widgets/facet_menu.rs
@@ -436,7 +436,7 @@ fn 112 crates/snip-ui/src/home.rs impl Home::send_open
 fn 220 crates/snip-ui/src/home.rs impl Home::stage
 fn 120 crates/snip-ui/src/settings/general.rs notifications
 fn 126 crates/snip-ui/src/settings/mod.rs audio_tests::windows_switches_open_with_on_general
-fn 224 crates/snip-ui/src/settings/mod.rs impl Render for SettingsWindow::render
+fn 190 crates/snip-ui/src/settings/mod.rs impl Render for SettingsWindow::render
 fn 239 crates/snip-ui/src/settings/recording.rs page
 fn 297 crates/snip-ui/src/settings/screenshots.rs page
 fn 140 crates/snip-ui/src/settings/shortcuts.rs shortcut_card

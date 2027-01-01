@@ -398,13 +398,10 @@ impl Model {
             Ok(l) => l,
             Err(e) => {
                 warn!("settings: cannot listen to the keyboard: {e}");
-                self.problem = Some((
-                    Problem {
-                        title: "Couldn\u{2019}t listen to the keyboard",
-                        message: "Select the shortcut again to try once more.",
-                    },
-                    false,
-                ));
+                self.action_problem = Some(Problem {
+                    title: "Couldn\u{2019}t listen to the keyboard",
+                    message: "Select the shortcut again to try once more.",
+                });
                 cx.notify();
                 return;
             }

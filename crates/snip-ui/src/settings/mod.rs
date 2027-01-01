@@ -281,9 +281,11 @@ pub(crate) struct Model {
     /// PowerToys' Color Picker's key while PowerToys has it on, read off the UI thread with
     /// `notified`.
     powertoys_picker: Option<crate::powertoys::PowerToysKey>,
-    /// What went wrong last (a change not written, the keyboard not listened to), and
-    /// whether its bar offers Try again.
+    /// The change last not written, and whether its bar offers Try again.
     problem: Option<(Problem, bool)>,
+    /// Why the save folder did not open or the keyboard could not be listened to. Apart,
+    /// so it never takes the place of a Try again.
+    action_problem: Option<Problem>,
     /// The changes the last failed write held, which Try again writes again.
     retry: Option<Vec<Change>>,
     /// Changes shown but not yet handed to a write.
@@ -356,6 +358,7 @@ impl Model {
             startup_off: None,
             powertoys_picker: None,
             problem: None,
+            action_problem: None,
             retry: None,
             queued: Vec::new(),
             writing: None,
@@ -536,6 +539,7 @@ impl Model {
                     .settle((!recheck).then_some(settings), &self.queued);
                 self.open_with_saved(before);
                 self.problem = None;
+                self.action_problem = None;
                 self.retry = None;
                 let request = self.next_status_request();
                 self.receive_status(request, status, cx);
@@ -1434,6 +1438,46 @@ impl SettingsWindow {
             .into_any_element()
     }
 
+    /// The bars of what went wrong, each folding in and out on its own.
+    fn problems(&self, window: &mut Window, cx: &mut App) -> [Fold; 2] {
+        let m = self.model.read(cx);
+        let action = m.action_problem.map(|problem| (problem, false));
+        [("settings-action", action), (PROBLEM_SELECTOR, m.problem)].map(|(id, problem)| {
+            let showing = problem.is_some();
+            // The bar keeps its words while it folds away.
+            let problem = kept(&ElementId::from(id), problem, window, cx);
+            let body = problem.map(|(problem, retry)| {
+                let bar = problem
+                    .bar()
+                    .id((ElementId::from(id), "bar"))
+                    .inert(!showing);
+                let bar = if retry {
+                    let model = self.model.clone();
+                    let again = PushButton::new("settings-retry")
+                        .label(crate::home::TRY_AGAIN)
+                        .on_click(move |_, _, cx| {
+                            model.update(cx, |m, cx| m.retry_write(cx));
+                        });
+                    bar.action(if showing {
+                        again.test_selector(RETRY_SELECTOR)
+                    } else {
+                        again.inert()
+                    })
+                } else {
+                    bar
+                };
+                div()
+                    .when(showing, |this| this.debug_selector(|| id.into()))
+                    .px(px(PAGE_PAD_X))
+                    .pt(px(8.0))
+                    .pb(px(12.0))
+                    .child(bar)
+                    .into_any_element()
+            });
+            Fold::new(id, showing, body)
+        })
+    }
+
     /// Fixed 220-DIP navigation pane on the Mica: gliding [`NavSelection`] card behind items
     /// and 200/300 ms stretching [`NavPill`] along the chosen item's left edge, `rise` DIPs
     /// below its place as Settings comes in.
@@ -1540,10 +1584,6 @@ impl Render for SettingsWindow {
         );
         let body: Vec<AnyElement> = self.body(page, cx);
         let setup_due = self.model.read(cx).setup_done == Some(false);
-        let problem = self.model.read(cx).problem;
-        let showing = problem.is_some();
-        // The bar keeps its words while it folds away.
-        let problem = kept(&ElementId::from("settings-problem"), problem, window, cx);
         let p = palette(cx);
         let nav = self.nav(rise, cx);
         let content = SmoothScroll::new(
@@ -1658,37 +1698,7 @@ impl Render for SettingsWindow {
                 page_pose,
             ))
             .child(page_area)
-            .child(Fold::new(
-                "settings-problem",
-                showing,
-                problem.map(|(problem, retry)| {
-                    let bar = problem.bar().id("settings-problem-bar").inert(!showing);
-                    let bar = if retry {
-                        let model = self.model.clone();
-                        let again = PushButton::new("settings-retry")
-                            .label(crate::home::TRY_AGAIN)
-                            .on_click(move |_, _, cx| {
-                                model.update(cx, |m, cx| m.retry_write(cx));
-                            });
-                        bar.action(if showing {
-                            again.test_selector(RETRY_SELECTOR)
-                        } else {
-                            again.inert()
-                        })
-                    } else {
-                        bar
-                    };
-                    div()
-                        .when(showing, |this| {
-                            this.debug_selector(|| PROBLEM_SELECTOR.into())
-                        })
-                        .px(px(PAGE_PAD_X))
-                        .pt(px(8.0))
-                        .pb(px(12.0))
-                        .child(bar)
-                        .into_any_element()
-                }),
-            ));
+            .children(self.problems(window, cx));
         let title_bar = (self.own_title_bar && NATIVE_CAPTION).then(|| {
             let mut bar = TitleBar::new("settings-title-bar", "Settings");
             if let Some(back) = self.back.clone() {
@@ -1889,7 +1899,7 @@ mod audio_tests {
         (store, dir)
     }
 
-    fn open<'a>(
+    pub(super) fn open<'a>(
         cx: &'a mut TestAppContext,
         tag: &str,
     ) -> (Entity<Model>, std::path::PathBuf, &'a mut VisualTestContext) {

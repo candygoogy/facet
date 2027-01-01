@@ -536,19 +536,45 @@ fn open_folder(model: &Entity<Model>, path: &Path, cx: &mut App) {
                     Cause::InUse | Cause::Unknown => SEE_THE_LOG,
                 };
                 let _ = model.update(cx, |m, cx| {
-                    m.problem = Some((
-                        Problem {
-                            title: "Couldn\u{2019}t open the folder",
-                            message,
-                        },
-                        false,
-                    ));
+                    m.action_problem = Some(Problem {
+                        title: "Couldn\u{2019}t open the folder",
+                        message,
+                    });
                     cx.notify();
                 });
             }
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn a_folder_error_leaves_try_again_for_an_unsaved_change(cx: &mut gpui::TestAppContext) {
+    use super::{Change, RETRY_SELECTOR, audio_tests::open, unknown_folder};
+    use crate::widgets::draw;
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (model, dir, cx) = open(cx, "folder-retry");
+    let file = dir.join("settings.toml");
+    std::fs::write(&file, "").unwrap();
+    model.update(cx, |m, cx| {
+        let seven = Change::Other(std::sync::Arc::new(|s| s.screenshots.preview_seconds = 7));
+        m.not_written(&unknown_folder(), Some(vec![seven]));
+        cx.notify();
+    });
+    // A file cannot also be a folder, so Explorer never opens.
+    cx.update(|_, cx| open_folder(&model, &file, cx));
+    draw(cx);
+    assert!(cx.debug_bounds(RETRY_SELECTOR).is_some());
+    assert!(cx.debug_bounds("settings-action").is_some());
+
+    model.update(cx, |m, cx| m.retry_write(cx));
+    draw(cx);
+    let saved = snip_settings::parse(&std::fs::read_to_string(file).unwrap()).unwrap();
+    assert_eq!(saved.screenshots.preview_seconds, 7);
+    assert!(cx.debug_bounds(RETRY_SELECTOR).is_none());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A Facet drop-down bound to one setting, opening directly over its field. Items are built
