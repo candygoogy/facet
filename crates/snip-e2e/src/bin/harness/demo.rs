@@ -804,33 +804,28 @@ fn clip(d: &mut Demo) -> Result<(), String> {
     };
     let at = |r: Rect| (cl + (r.left + r.right) / 2, ct + (r.top + r.bottom) / 2);
     let layout = snip_video::clip_window::clip_layout(size, scale);
-    let bar = |trimming| {
-        snip_render::clip_bar(
-            layout.bar,
-            scale,
-            &snip_render::ClipBarState {
-                playing: false,
-                muted: false,
-                volume: 1.0,
-                position_ms: 0,
-                duration_ms: 3000,
-                trimming,
-                busy: None,
-                kept_ms: 3000,
-                kept_frames: 180,
-                temporary: false,
-            },
-        )
-    };
-    let button = |trimming, id| {
-        bar(trimming)
-            .controls
-            .iter()
-            .find(|c| c.id == id)
-            .map(|c| at(c.rect))
-    };
-    let trim = button(false, ControlId::ClipTrim).ok_or("no Trim on the clip bar")?;
-    let gif = button(true, ControlId::ClipGif).or_else(|| button(false, ControlId::ClipGif));
+    let bar = snip_render::clip_bar(
+        layout.bar,
+        scale,
+        &snip_render::ClipBarState {
+            playing: false,
+            muted: false,
+            volume: 1.0,
+            position_ms: 0,
+            duration_ms: 3000,
+            trimming: false,
+            busy: None,
+            kept_ms: 3000,
+            kept_frames: 180,
+            temporary: false,
+        },
+    );
+    let trim = bar
+        .controls
+        .iter()
+        .find(|c| c.id == ControlId::ClipTrim)
+        .map(|c| at(c.rect))
+        .ok_or("no Trim on the clip bar")?;
     let strip = snip_video::clip_window::clip_layout_for(size, scale, 1.0).timeline;
     let handle = dip_to_px(7.0, scale);
     let mid_y = ct + (strip.top + strip.bottom) / 2;
@@ -852,11 +847,9 @@ fn clip(d: &mut Demo) -> Result<(), String> {
         d.pause(300)?;
         d.draw(&[(right, mid_y), (right - span / 5, mid_y)], 500.0)?;
         d.pause(500)?;
-        match gif {
-            Some(at) => d.click(at)?,
-            None => {
-                sys::press_ctrl(u16::from(b'G'));
-            }
+        // While trimming, the bar has no Create GIF button.
+        if !sys::press_ctrl(u16::from(b'G')) {
+            return Err("Ctrl+G was refused".to_owned());
         }
         d.pause(2200)
     })
