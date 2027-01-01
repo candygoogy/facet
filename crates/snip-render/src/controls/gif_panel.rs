@@ -695,6 +695,12 @@ fn width_chips(p: &mut Painter<'_>, bar: &Bar, dim: f32, pill_pos: f32, look: &C
     }
 }
 
+fn duration_and_size(seconds: u32, size: Size) -> String {
+    let dims = super::record_bar::size_text(size);
+    let unit = if seconds == 1 { "second" } else { "seconds" };
+    format!("{seconds} {unit} \u{b7} {dims} px")
+}
+
 /// The size line: how long and how large at the left, quiet ("30 seconds · 640 x 366
 /// px"), and the file size at the right, strong, "About" in front as it is an estimate
 /// (or "Size unknown", or "…" while it is estimated). The frame rate is the chosen card's.
@@ -736,10 +742,7 @@ fn size_info(
         Some(size) => p.text(size, area, size_style, size_color),
         None => p.text("…", area, &strong, t.icon),
     }
-    let what = |size: Size| {
-        let dims = super::record_bar::size_text(size);
-        format!("{} seconds \u{b7} {dims} px", state.seconds)
-    };
+    let what = |size| duration_and_size(state.seconds, size);
     let left = RectF {
         right: area.right - size_w - px(INFO_GAP_DIP),
         ..area
@@ -802,6 +805,13 @@ pub fn paint_gif_too_long_dialog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn size_line_uses_the_singular_for_one_second() {
+        let size = Size { w: 640, h: 360 };
+        assert!(duration_and_size(1, size).starts_with("1 second · "));
+        assert!(duration_and_size(2, size).starts_with("2 seconds · "));
+    }
 
     #[test]
     fn format_size_reads_kb_under_a_megabyte_else_mb() {
