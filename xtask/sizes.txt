@@ -20,7 +20,7 @@ file 1543 crates/snip-core/src/overlay_window/tests/picker.rs
 file 9352 crates/snip-core/src/overlay_window/tests/show.rs
 file 4523 crates/snip-core/src/overlay_window/tests/zones.rs
 file 2774 crates/snip-core/src/overlay_window/zones.rs
-file 2040 crates/snip-core/src/pin/mod.rs
+file 2027 crates/snip-core/src/pin/mod.rs
 file 4469 crates/snip-core/src/pin/window.rs
 file 2457 crates/snip-core/src/preview_window.rs
 file 3743 crates/snip-core/src/record_flow.rs
@@ -227,7 +227,6 @@ fn 106 crates/snip-core/src/overlay_window/zones.rs impl State::reclip_zone
 fn 126 crates/snip-core/src/overlay_window/zones.rs impl State::zone_hit
 fn 105 crates/snip-core/src/overlay_window/zones.rs impl State::zone_wheel
 fn 169 crates/snip-core/src/pin/mod.rs impl PinManager::make
-fn 107 crates/snip-core/src/pin/mod.rs impl PinManager::rebuild
 fn 312 crates/snip-core/src/pin/window.rs handle
 fn 123 crates/snip-core/src/pin/window.rs tests::pin_same_dpi_move_from_60hz_to_240hz_invalidates_cached_nominal_period
 fn 276 crates/snip-core/src/pin/window.rs tests::pin_zoom_across_monitor_boundary_checks_actual_monitor_before_skipping

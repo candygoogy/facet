@@ -189,8 +189,7 @@ impl Default for PinOptions {
     }
 }
 
-/// The last pin closed, kept so it can be brought back ([`PinManager::restore`]): its
-/// picture as a PNG (not on the graphics card), its window's place, its zoom and opacity.
+/// What survives closing a pin or losing its graphics device.
 #[derive(Debug, Clone)]
 pub struct ClosedPin {
     /// Restoring starts a new pin for the same picture.
@@ -225,6 +224,30 @@ struct Pin {
     /// The picture scaled down for a drag's image ([`snip_output::drag_thumbnail`]), made
     /// with the PNG.
     thumb: Option<Arc<Bitmap>>,
+}
+
+impl Pin {
+    fn snapshot(&self) -> Option<ClosedPin> {
+        let state = &self.window.state;
+        Some(ClosedPin {
+            capture: self.capture,
+            png: self.png.bytes.clone()?,
+            opened_picture: self.opened_picture,
+            transfer_name: self.transfer_name.clone(),
+            rect: state.placed.get().view,
+            zoom: state.zoom.get(),
+            opacity: state.opacity.get(),
+            thumb: self.thumb.clone(),
+        })
+    }
+
+    fn restore_picture(&mut self, closed: ClosedPin) {
+        self.png.bytes = Some(closed.png);
+        self.capture = closed.capture;
+        self.thumb = closed.thumb;
+        self.opened_picture = closed.opened_picture;
+        self.transfer_name = closed.transfer_name;
+    }
 }
 
 /// An absent picture is either on its way or unavailable. Only the former
@@ -848,25 +871,13 @@ impl PinManager {
             notes.retain(|n| !matches!(n, Note::Gone(id) if ending.contains(id)));
             notes.extend(ending.iter().map(|&id| Note::Event(PinEvent::Closed(id))));
         }
-        let old: Vec<Rebuilt> = self
+        let old: Vec<_> = self
             .pins
             .iter()
             .filter(|p| !p.window.state.closing.get())
             .map(|p| {
                 let s = &p.window.state;
-                (
-                    p.id,
-                    s.placed.get().view,
-                    s.zoom.get(),
-                    s.opacity.get(),
-                    (
-                        p.png.bytes.clone(),
-                        p.thumb.clone(),
-                        p.opened_picture,
-                        p.capture,
-                    ),
-                    (s.through.get(), s.hidden.get()),
-                )
+                (p.id, p.snapshot(), s.through.get(), s.hidden.get())
             })
             .collect();
         // The windows and the spare held layers of the old device. Notes already queued stay
@@ -876,16 +887,13 @@ impl PinManager {
         self.cover = None;
         let mut made = 0;
         let mut closed = Vec::new();
-        for (id, rect, zoom, opacity, (png, thumb, opened_picture, capture), (through, hidden)) in
-            old
-        {
-            let bitmap = png
-                .as_deref()
-                .and_then(|b| snip_output::encode::decode_png(b));
-            let again = bitmap.ok_or_else(|| {
-                WinError::new("pin: no picture yet", windows::Win32::Foundation::E_FAIL.0)
-            });
-            let again = again.and_then(|bitmap| {
+        for (id, snapshot, through, hidden) in old {
+            let again = snapshot
+                .and_then(|pin| snip_output::encode::decode_png(&pin.png).map(|b| (pin, b)))
+                .ok_or_else(|| {
+                    WinError::new("pin: no picture yet", windows::Win32::Foundation::E_FAIL.0)
+                });
+            let again = again.and_then(|(pin, bitmap)| {
                 let image = renderer.image(&bitmap)?;
                 let size = image.size();
                 let region = Region::Rect(Rect {
@@ -896,24 +904,22 @@ impl PinManager {
                 });
                 let look = Look {
                     at: Point {
-                        x: rect.left,
-                        y: rect.top,
+                        x: pin.rect.left,
+                        y: pin.rect.top,
                     },
-                    zoom,
-                    opacity,
+                    zoom: pin.zoom,
+                    opacity: pin.opacity,
                     grow_from: None,
                     lift: false,
                 };
                 let parts = [(&image, Point { x: 0, y: 0 })];
-                self.make(renderer, id, &parts, None, &region, &[], look)
+                self.make(renderer, id, &parts, None, &region, &[], look)?;
+                Ok(pin)
             });
             match again {
-                Ok(()) => {
+                Ok(pin) => {
                     if let Some(p) = self.find_mut(id) {
-                        p.png.bytes = png;
-                        p.thumb = thumb;
-                        p.opened_picture = opened_picture;
-                        p.capture = capture;
+                        p.restore_picture(pin);
                         if through {
                             window::click_through(p.window.hwnd, &p.window.state, true);
                         }
@@ -1243,11 +1249,7 @@ impl PinManager {
         self.make(renderer, id, &parts, None, &region, &[], look)?;
         self.next_id += 1;
         if let Some(p) = self.find_mut(id) {
-            p.png.bytes = Some(closed.png);
-            p.capture = closed.capture;
-            p.thumb = closed.thumb;
-            p.opened_picture = closed.opened_picture;
-            p.transfer_name = closed.transfer_name;
+            p.restore_picture(closed);
             window::keep_on_screen(p.window.hwnd, &p.window.state);
         }
         self.show_all();
@@ -1563,17 +1565,7 @@ impl PinManager {
                     {
                         // The latest closed, to bring back; one without its picture yet
                         // cannot be, and an older one is not the latest.
-                        let s = &pin.window.state;
-                        self.closed = pin.png.bytes.map(|png| ClosedPin {
-                            capture: pin.capture,
-                            png,
-                            opened_picture: pin.opened_picture,
-                            transfer_name: pin.transfer_name,
-                            rect: s.placed.get().view,
-                            zoom: s.zoom.get(),
-                            opacity: s.opacity.get(),
-                            thumb: pin.thumb,
-                        });
+                        self.closed = pin.snapshot();
                         // A destroyed window is never reused.
                         if self.spare.is_none() && !pin.window.state.destroyed.get() {
                             pin.window.park();
@@ -1588,17 +1580,6 @@ impl PinManager {
         events
     }
 }
-
-/// What a pin is made again from after a device loss: its id, view, zoom, opacity, PNG,
-/// and whether it lets the mouse through and is hidden.
-type Rebuilt = (
-    PinId,
-    Rect,
-    f32,
-    u8,
-    (Option<Arc<Vec<u8>>>, Option<Arc<Bitmap>>, bool, Option<u64>),
-    (bool, bool),
-);
 
 /// For a new pin's view `rect`, from the monitors read once: the scale of the monitor under
 /// its middle, where a window there takes its scale from (100 % when they cannot be read),
@@ -2021,6 +2002,11 @@ mod tests {
         let _id = pins
             .pin_bitmap(&renderer, &picture, Point { x: 100, y: 100 })
             .unwrap();
+        let named = pins
+            .pin_bitmap(&renderer, &picture, Point { x: 200, y: 100 })
+            .unwrap();
+        pins.set_png(named, Arc::new(snip_output::encode_png(&picture)));
+        pins.set_transfer_name(named, Some("diagram.png".into()));
         pins.cover = Some(Cover {
             pins: Vec::new(),
             back: false,
@@ -2028,6 +2014,7 @@ mod tests {
         });
         pins.rebuild(&renderer);
         assert!(pins.cover.is_none(), "rebuild must clear stale cover");
+        assert_eq!(pins.transfer_name(named).as_deref(), Some("diagram.png"));
 
         pins.cover = Some(Cover {
             pins: Vec::new(),
