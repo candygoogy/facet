@@ -14715,22 +14715,19 @@ mod tests {
             static HELPER_REQS: RefCell<Vec<ForegroundRequest>> = const { RefCell::new(Vec::new()) };
         }
         // Unit check on the shared guard: null/game/other and post-show mismatch never target OTHER.
-        assert_eq!(
-            decide_editor_foreground(EDITOR, Some(GAME), OTHER, || None, || OTHER),
-            EditorForegroundDecision::Skip
-        );
-        assert_eq!(
-            decide_editor_foreground(EDITOR, Some(GAME), 0, || None, || 0),
-            EditorForegroundDecision::Skip
-        );
-        assert_eq!(
-            decide_editor_foreground(EDITOR, None, OTHER, || Some(GAME), || OTHER),
-            EditorForegroundDecision::Skip
-        );
-        assert_eq!(
-            decide_editor_foreground(EDITOR, Some(GAME), GAME, || None, || GAME),
-            EditorForegroundDecision::HelperThread { game_hwnd: GAME }
-        );
+        use EditorForegroundDecision::{HelperThread, Skip, Sync};
+        for (before, foreground, after, expected) in [
+            (Some(GAME), OTHER, None, Skip),
+            (Some(GAME), 0, None, Skip),
+            (None, OTHER, Some(GAME), Skip),
+            (None, OTHER, None, Sync),
+            (Some(GAME), GAME, None, HelperThread { game_hwnd: GAME }),
+        ] {
+            assert_eq!(
+                decide_editor_foreground(EDITOR, before, foreground, || after, || foreground),
+                expected
+            );
+        }
 
         let hooks = EditorForegroundHooks {
             full_screen_app: || {

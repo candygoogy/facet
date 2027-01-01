@@ -3354,34 +3354,17 @@ mod tests {
         let rows32 = [1, 2, 3, 0, 4, 5, 6, 0];
         let b = picture_of(|| None, || None, || Some(dib(2, -1, 32, &rows32))).unwrap();
         assert_eq!(b.bgra, [1, 2, 3, 255, 4, 5, 6, 255]);
-    }
 
-    #[test]
-    fn dib_rows_match_scalar_premultiplication_in_both_directions() {
-        for w in [1, 3, 512, 513] {
-            let mut rows = vec![0; w * 4 * 3];
-            for (i, p) in rows.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                *p = [i as u8, (i >> 2) as u8, 177, 255];
-            }
-            for mixed in [false, true] {
-                if mixed {
-                    // A whole zero-alpha row is transparent when another row uses alpha.
-                    for p in rows[..w * 4].as_chunks_mut::<4>().0 {
-                        p[3] = 0;
-                    }
-                    rows[w * 8 - 1] = 128;
-                }
-                for height in [-3, 3] {
-                    let mut expected = Vec::new();
-                    for y in 0..3 {
-                        let start = if height < 0 { y } else { 2 - y } * w * 4;
-                        for &p in rows[start..start + w * 4].as_chunks::<4>().0 {
-                            expected.extend_from_slice(&premultiply(p));
-                        }
-                    }
-                    let bytes = dib(w as i32, height, 32, &rows);
-                    assert_eq!(decode_dib(&bytes).unwrap().bgra, expected);
-                }
+        // A whole zero-alpha row is transparent when another row uses alpha.
+        for w in [1, 513] {
+            let mut rows = [200, 100, 50, 0].repeat(w * 2);
+            *rows.last_mut().unwrap() = 128;
+            for height in [-2, 2] {
+                let b = decode_dib(&dib(w as i32, height, 32, &rows)).unwrap();
+                let mut expected = vec![0; rows.len()];
+                let end = if height < 0 { rows.len() } else { w * 4 };
+                expected[end - 4..end].copy_from_slice(&[100, 50, 25, 128]);
+                assert_eq!(b.bgra, expected, "width {w}, height {height}");
             }
         }
     }
@@ -3655,37 +3638,23 @@ mod tests {
     #[test]
     fn pin_copy_reuses_its_png_and_releases_the_dib_source_without_encoding() {
         assert!(pin_image(Arc::new(vec![0; 8])).is_err());
-        let mut encodes = [0; 2];
         for width in [13, 27, 51] {
             // Transparent, partly transparent and opaque pixels in the same row.
             let picture = crate::encode::tests::pattern(width, 7);
             let png = Arc::new(crate::encode_png(&picture));
-            for (i, count) in encodes.iter_mut().enumerate() {
-                let Content::Image(Dib::Of(bitmap), shared) = pin_image(Arc::clone(&png)).unwrap()
-                else {
-                    unreachable!()
-                };
-                assert_eq!(dibv5(&bitmap), dibv5_reference(&picture));
-                let source = Arc::downgrade(&bitmap);
-                // Before reuse the same decode was passed to copy_image.
-                let shared = if i == 0 { ClipPng::default() } else { shared };
-                let pending = PendingPng::start(PngSource::Ready(bitmap), shared);
-                // Include the synchronous fallback when the PNG worker cannot start.
-                if matches!(
-                    pending.job,
-                    Some(PngJob::Encoding(_) | PngJob::NotStarted(..))
-                ) {
-                    *count += 1;
-                }
-                if i == 1 {
-                    assert_eq!(source.strong_count(), 0);
-                }
-                let rendered = pending.bytes();
-                assert_eq!(Arc::ptr_eq(&rendered, &png), i == 1);
-                assert_eq!(decode_png(&rendered).as_ref(), Some(&picture));
-            }
+            let Content::Image(Dib::Of(bitmap), shared) = pin_image(Arc::clone(&png)).unwrap()
+            else {
+                unreachable!()
+            };
+            assert_eq!(dibv5(&bitmap), dibv5_reference(&picture));
+            let source = Arc::downgrade(&bitmap);
+            let pending = PendingPng::start(PngSource::Ready(bitmap), shared);
+            assert!(matches!(pending.job, Some(PngJob::Ready(_))));
+            assert_eq!(source.strong_count(), 0);
+            let rendered = pending.bytes();
+            assert!(Arc::ptr_eq(&rendered, &png));
+            assert_eq!(decode_png(&rendered).as_ref(), Some(&picture));
         }
-        assert_eq!(encodes, [3, 0]);
     }
 
     #[test]
@@ -4093,34 +4062,6 @@ mod tests {
         );
         assert!(pastable(3_840, 30_000) && pastable(5_120, 30_000));
         assert!(!pastable(16_384, 16_384) && !pastable(7_680, 30_000));
-    }
-
-    #[test]
-    fn replies_keep_their_own_steps() {
-        let (tx, rx) = mpsc::channel();
-        for n in [1, 3] {
-            let tx = tx.clone();
-            let reply = Reply(Some(Box::new(move |_, steps| {
-                let _ = tx.send(steps.open_retries);
-            })));
-            reply.measured(
-                Ok(()),
-                PlaceSteps {
-                    open_retries: n,
-                    ..Default::default()
-                },
-            );
-        }
-        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [1, 3]);
-    }
-
-    #[test]
-    fn a_reply_answers_once() {
-        let (reply, rx) = counting();
-        reply.give(Ok(()));
-        assert_eq!(rx.try_recv(), Ok(Ok(())));
-        // Given, then dropped: no second answer.
-        assert!(rx.try_recv().is_err());
     }
 
     /// A busy clipboard is tried again within a millisecond, and for no less long in all

@@ -8,13 +8,12 @@
 use crate::common::{changed_only_in, ids, inside, monitor, paint_offscreen, rect};
 use snip_geometry::{Bitmap, Mode, Point, Rect, Size};
 use snip_render::{
-    BORDER_DIP, Backdrop, Backend, BarAnimations, COUNTDOWN_DISC_DIP, COUNTDOWN_SECONDS, ControlId,
-    ControlState, DotOpacity, Motion, Painter, RecMic, RecordBarState, RecordBarView, Renderer,
-    StartBarState, Surface, assert_picture, border_rect, capture_bar, countdown_frame,
-    countdown_zero, format_elapsed, glide_slot_px, mic_cell, paint_bar, paint_bar_with,
-    paint_border, paint_countdown, paint_mic_cell, paint_record_bar, paint_time_slot, record_bar,
-    record_bar_with_slot, record_dot, record_slot_px, slot_fit_key, slot_glide_share, start_bar,
-    start_size, start_slot_px, time_slot_repaint_ms, tooltip_for,
+    Backdrop, Backend, BarAnimations, ControlId, ControlState, DotOpacity, Motion, Painter, RecMic,
+    RecordBarState, RecordBarView, Renderer, StartBarState, Surface, assert_picture, border_rect,
+    capture_bar, countdown_frame, countdown_zero, format_elapsed, glide_slot_px, mic_cell,
+    paint_bar, paint_bar_with, paint_border, paint_countdown, paint_mic_cell, paint_record_bar,
+    paint_time_slot, record_bar, record_bar_with_slot, record_dot, record_slot_px, slot_fit_key,
+    slot_glide_share, start_bar, start_size, start_slot_px, time_slot_repaint_ms, tooltip_for,
 };
 
 const ACCENT: [u8; 4] = [0xd4, 0x78, 0x00, 0xff];
@@ -322,12 +321,10 @@ fn the_start_bar_and_the_record_bar_coincide() {
 
 #[test]
 fn border_grows_the_zone_and_the_countdown_runs_three_seconds() {
-    assert_eq!(BORDER_DIP, 2.0);
     assert_eq!(
         border_rect(rect(100, 100, 300, 200), 150),
         rect(97, 97, 303, 203)
     );
-    assert_eq!((COUNTDOWN_SECONDS, COUNTDOWN_DISC_DIP), (3, 96.0));
     // 3, 2, 1, one arc draining per second, nothing refilled.
     let at = |ms| countdown_frame(ms, true);
     assert_eq!(at(100).number, 3);

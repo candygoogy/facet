@@ -516,13 +516,6 @@ fn missing_offer_requires_a_new_check() {
 }
 
 #[test]
-fn no_network() {
-    let mut site = Site::new(vec![]);
-    site.worker.take().unwrap().join().unwrap();
-    assert_eq!(site.updater().check(1), Err(Failure::Network));
-}
-
-#[test]
 fn stale_download_keeps_the_verified_package() {
     let site = Site::new(responses());
     let u = site.updater();

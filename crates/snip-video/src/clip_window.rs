@@ -4942,16 +4942,10 @@ mod tests {
         assert!(!stand_in_shows(true, fading.opacity(t0, false)));
     }
 
-    /// Play pressed before the clip can play starts it once the player is there; a second
-    /// press takes it back; a player opened again after a graphics reset keeps its own state.
     #[test]
     fn a_play_pressed_before_the_clip_is_ready_plays_it_once_it_is() {
-        let mut queued = false;
-        assert!(!opens_playing(None, queued), "opens paused");
-        queued = !queued;
-        assert!(opens_playing(None, queued), "one press: it plays");
-        queued = !queued;
-        assert!(!opens_playing(None, queued), "a second press takes it back");
+        assert!(!opens_playing(None, false), "opens paused");
+        assert!(opens_playing(None, true), "queued Play");
         let paused = Resume {
             frame: 3,
             playing: false,

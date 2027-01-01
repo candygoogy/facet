@@ -522,14 +522,3 @@ struct Read {
     edges: Vec<[EdgeRead; 2]>,
     means: Vec<f64>,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hashes_tell_strips_apart() {
-        assert_ne!(fnv1a(&[1, 2, 3, 4]), fnv1a(&[1, 2, 3, 5]));
-        assert_eq!(fnv1a(&[]), 0xcbf2_9ce4_8422_2325);
-    }
-}

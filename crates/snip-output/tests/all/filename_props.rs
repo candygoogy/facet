@@ -228,6 +228,7 @@ proptest! {
         raw in adversarial_name(),
         reject_first in 0usize..=8,
     ) {
+        let _ = format_of(Path::new(&raw));
         let dir = Path::new(r"X:\Captures\Shots");
         let seen = RefCell::new(BTreeSet::new());
         let chosen = unique_path(dir, &raw, |p| {
@@ -246,32 +247,5 @@ proptest! {
         if is_valid_windows_filename(&raw) && raw != "." && raw != ".." {
             prop_assert!(stays_directly_in_dir(dir, &chosen), "escaped dir for {raw:?}: {chosen:?}");
         }
-    }
-
-    /// `format_of` is total (never panics on arbitrary Unicode/adversarial paths) and matches
-    /// `.png`, `.jpg`, and `.jpeg` ASCII case-insensitively.
-    #[test]
-    fn format_of_matches_case_insensitively_without_panicking(
-        raw in adversarial_name(),
-        stem in "[A-Za-z0-9 _-]{1,24}",
-        ext in prop_oneof![
-            Just("png"), Just("PNG"), Just("PnG"),
-            Just("jpg"), Just("JPG"), Just("JpG"),
-            Just("jpeg"), Just("JPEG"), Just("jPeG"),
-            Just("bmp"), Just("gif"), Just("webp"), Just("mp4"),
-        ],
-    ) {
-        // Arbitrary adversarial paths never panic.
-        let _ = format_of(Path::new(&raw));
-
-        let p = PathBuf::from(format!("{stem}.{ext}"));
-        let expected = if ext.eq_ignore_ascii_case("png") {
-            Some(ImageFormat::Png)
-        } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
-            Some(ImageFormat::Jpg)
-        } else {
-            None
-        };
-        prop_assert_eq!(format_of(&p), expected);
     }
 }

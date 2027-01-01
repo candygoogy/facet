@@ -7603,9 +7603,7 @@ mod tests {
             scale_percent: 100,
             hdr: false,
         };
-        let Ok(layout) = Layout::new(vec![mon.clone()]) else {
-            return;
-        };
+        let layout = Layout::new(vec![mon.clone()]).unwrap();
         let selection = Selection::new(Mode::Rectangle, layout, Vec::new(), 0);
         let bar = capture_bar(&mon, Mode::Rectangle, false, false, false, false);
         let strip = crate::controls::selection_strip(&mon, rect(200, 300, 700, 650));

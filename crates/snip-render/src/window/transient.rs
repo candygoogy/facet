@@ -1025,36 +1025,43 @@ mod tests {
     }
 
     #[test]
-    fn entrance_fades_in_then_settles_once_the_rise_is_over() {
+    fn entrance_fades_in_then_settles_once_the_move_is_over() {
         let t0 = Instant::now();
-        let phase = Phase::enter(&M, t0);
-        let at = |d: Duration| frame(&M, phase, t0 + d, true);
-        assert_eq!(
-            at(Duration::ZERO),
-            Frame {
-                opacity: 0.0,
-                offset: M.enter_offset,
-                done: false,
+        for (motion, offset) in [(CARD_MOTION, 12.0), (TOAST_MOTION, -12.0)] {
+            let phase = Phase::enter(&motion, t0);
+            let at = |d: Duration| frame(&motion, phase, t0 + d, true);
+            assert_eq!(
+                at(Duration::ZERO),
+                Frame {
+                    opacity: 0.0,
+                    offset,
+                    done: false,
+                }
+            );
+            // The fade is linear: half way at half its time.
+            assert!((at(motion.enter_fade / 2).opacity - 0.5).abs() < 1e-3);
+            assert_eq!(at(motion.enter_fade).opacity, 1.0);
+            // Decelerate: most of the way after a third of the time.
+            assert!(at(motion.enter_move / 3).offset.abs() < offset.abs() * 0.25);
+            // Aimed past its place, it is there well before the curve's end, and done once the
+            // fade is over too.
+            let landed = at(ms(70));
+            assert!(landed.offset == 0.0 && !landed.done, "{landed:?}");
+            assert_eq!(
+                at(motion.enter_fade),
+                Frame {
+                    opacity: 1.0,
+                    offset: 0.0,
+                    done: true
+                }
+            );
+            assert!(at(ms(5000)).done);
+            if offset < 0.0 {
+                let sixth = at(motion.enter_move / 6).offset;
+                assert!(sixth > -6.0 && sixth < 0.0, "{sixth}");
+                assert_eq!(entrance_placements(&motion, 60, 40, 100).len(), 6);
             }
-        );
-        // The fade is linear: half way at half its time.
-        assert!((at(M.enter_fade / 2).opacity - 0.5).abs() < 1e-3);
-        assert_eq!(at(M.enter_fade).opacity, 1.0);
-        // Decelerate: most of the way after a third of the time.
-        assert!(at(M.enter_move / 3).offset < M.enter_offset * 0.25);
-        // Aimed past its place, it is there well before the curve's end, and done once the
-        // fade is over too.
-        let landed = at(ms(70));
-        assert!(landed.offset == 0.0 && !landed.done, "{landed:?}");
-        assert_eq!(
-            at(M.enter_fade),
-            Frame {
-                opacity: 1.0,
-                offset: 0.0,
-                done: true
-            }
-        );
-        assert!(at(ms(5000)).done);
+        }
     }
 
     #[test]
@@ -1208,34 +1215,10 @@ mod tests {
     }
 
     #[test]
-    fn toast_entrance_drops_in_to_rest() {
-        let p = entrance_placements(&TOAST_MOTION, 60, 40, 100);
-        // The fade's 83 ms at 60 Hz: 5 frames and the one at rest.
-        assert_eq!(p.len(), 6);
-        assert_eq!(p[0], Placement { alpha: 0, y: 28 });
-        assert_eq!(*p.last().unwrap_or(&p[0]), Placement { alpha: 255, y: 40 });
-        assert!(p.windows(2).all(|w| w[1].y >= w[0].y));
-    }
-
-    #[test]
     fn buffers_only_grow() {
         let s = |w, h| Size { w, h };
         assert_eq!(buffer_size(s(300, 60), s(280, 60)), s(300, 60));
         assert_eq!(buffer_size(s(300, 60), s(320, 40)), s(320, 60));
         assert_eq!(buffer_size(s(1, 1), s(540, 504)), s(540, 504));
-    }
-
-    #[test]
-    fn shown_is_at_rest_and_needs_no_frames() {
-        let f = frame(&CARD_MOTION, Phase::Shown, Instant::now(), true);
-        assert_eq!(
-            f,
-            Frame {
-                opacity: 1.0,
-                offset: 0.0,
-                done: false
-            }
-        );
-        assert!(!Phase::Shown.moving());
     }
 }

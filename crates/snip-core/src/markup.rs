@@ -3443,22 +3443,12 @@ mod tests {
     }
 
     #[test]
-    fn the_blur_button_draws_a_blur() {
+    fn the_blur_flyout_restyles_the_selected_blur_as_one_step() {
         let (sel, mut m) = with_tool(ControlId::Blur);
-        assert_eq!(m.tools.tool(), Tool::Blur);
         assert!(m.drawing_tool());
         let up = drag(&mut m, &sel, at(150, 150), at(300, 250));
         assert_eq!(up, Route::ToTool(Effect::Changed));
-        let b = last_blur(&m);
-        assert_eq!(Some((b.look, b.strength)), default_style().blur.blur());
         assert!(m.take_dirty().is_some());
-    }
-
-    #[test]
-    fn the_blur_flyout_restyles_the_selected_blur_as_one_step() {
-        let (sel, mut m) = with_tool(ControlId::Blur);
-        m.route_pointer(&sel, at(150, 150), PointerKind::Down, NO);
-        m.route_pointer(&sel, at(300, 250), PointerKind::Up, NO);
         assert!(m.tools.selected().is_some());
         click(&mut m, &sel, ControlId::Blur);
         assert_eq!(m.flyout.as_ref().map(|f| f.kind), Some(FlyoutKind::Blur));

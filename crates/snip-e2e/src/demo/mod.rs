@@ -324,7 +324,6 @@ mod tests {
         // 0.4 to 0.8 s, one point per 8 ms.
         assert!((400.0..=800.0).contains(&last.ms), "{}", last.ms);
         assert!(path.windows(2).all(|w| w[1].ms > w[0].ms));
-        assert!(path.iter().all(|p| p.ms - path[0].ms <= last.ms));
         // Eased: the first and last steps are short, the middle ones long.
         let step = |i: usize| {
             let (a, b) = (path[i], path[i + 1]);

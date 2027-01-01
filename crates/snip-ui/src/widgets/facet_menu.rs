@@ -2121,7 +2121,6 @@ mod tests {
         use gpui::Modifiers;
         cx.update(|cx| cx.set_reduce_motion(true));
         let (host, cx) = cx.add_window_view(|_, _| SelectStateHost { disabled: false });
-        let host_entity = Some(host);
         draw(cx);
         assert_eq!(
             cx.update(|window, cx| window.simulate_next_frame(cx)),
@@ -2139,15 +2138,17 @@ mod tests {
             cx.debug_bounds("slot-combo-list").is_some(),
             "click opens consolidated-slot FacetSelect"
         );
-        if let Some(host) = host_entity {
-            cx.update(|_, cx| {
-                host.update(cx, |h, cx| {
-                    h.disabled = true;
-                    cx.notify();
-                });
+        cx.update(|_, cx| {
+            host.update(cx, |h, cx| {
+                h.disabled = true;
+                cx.notify();
             });
-            draw(cx);
-        }
+        });
+        draw(cx);
+        assert!(
+            cx.debug_bounds("slot-combo-list").is_none(),
+            "disabling an open FacetSelect must close its popup"
+        );
         assert_eq!(
             cx.update(|window, cx| window.simulate_next_frame(cx)),
             0,
@@ -2307,27 +2308,5 @@ mod tests {
                 "{name}: High Contrast SettingsCombo accent bar must not match selected fill (1:1)"
             );
         }
-    }
-
-    #[gpui::test]
-    #[allow(clippy::expect_used)]
-    fn a11y_disabling_open_select_closes_popup(cx: &mut gpui::TestAppContext) {
-        use gpui::Modifiers;
-        cx.update(|cx| cx.set_reduce_motion(true));
-        let (host, cx) = cx.add_window_view(|_, _| SelectStateHost { disabled: false });
-        draw(cx);
-        let trigger = cx.debug_bounds("slot-combo").expect("slot-combo rendered");
-        cx.simulate_click(trigger.center(), Modifiers::default());
-        draw(cx);
-        assert!(cx.debug_bounds("slot-combo-list").is_some(), "opened");
-        host.update(cx, |h, cx| {
-            h.disabled = true;
-            cx.notify();
-        });
-        draw(cx);
-        assert!(
-            cx.debug_bounds("slot-combo-list").is_none(),
-            "disabling an open FacetSelect must close its popup"
-        );
     }
 }

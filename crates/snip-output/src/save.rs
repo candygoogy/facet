@@ -1136,7 +1136,22 @@ mod tests {
             panic!("not saved: {outcome:?}");
         };
         assert_eq!(path, folder.join("Screenshot 2026-11-19 101500.png"));
-        assert_eq!(decode_png(&std::fs::read(&path).unwrap()), Some(b));
+        assert_eq!(
+            decode_png(&std::fs::read(&path).unwrap()).as_ref(),
+            Some(&b)
+        );
+        let jpg = folder.join("shot.jpg");
+        assert_eq!(
+            auto_save(&b, &folder, "shot.jpg", ImageFormat::Jpg),
+            SaveOutcome::Saved(jpg.clone())
+        );
+        assert!(std::fs::read(&jpg).unwrap().starts_with(&[0xff, 0xd8]));
+        let mut files: Vec<_> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        files.sort();
+        assert_eq!(files, [path, jpg]);
     }
 
     #[test]
@@ -1183,46 +1198,14 @@ mod tests {
     }
 
     #[test]
-    fn no_temporary_file_is_left() {
-        // Each format saves into a folder of its own, where nothing was ever deleted: on
-        // Windows a deleted file can stay listed for a moment while another program (a virus
-        // scanner, the indexer) still has it open.
-        for format in [ImageFormat::Png, ImageFormat::Jpg] {
-            let (dir, name) = match format {
-                ImageFormat::Png => ("temporary-png", "shot.png"),
-                ImageFormat::Jpg => ("temporary-jpg", "shot.jpg"),
-            };
-            let folder = fresh_dir(dir);
-            let outcome = auto_save(&pattern(16, 16), &folder, name, format);
-            assert!(matches!(outcome, SaveOutcome::Saved(_)), "{outcome:?}");
-            assert!(folder.join(name).is_file(), "{format:?}");
-            let list = || -> Vec<String> {
-                std::fs::read_dir(&folder)
-                    .unwrap()
-                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-                    .collect()
-            };
-            // Give Windows up to 1 s to finish any late bookkeeping.
-            let end = std::time::Instant::now() + std::time::Duration::from_secs(1);
-            let mut files = list();
-            while files != [name] && std::time::Instant::now() < end {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                files = list();
-            }
-            assert!(
-                !files.iter().any(|f| f.ends_with(".facet-tmp")),
-                "{format:?}: {files:?}"
-            );
-            assert_eq!(files, [name], "{format:?}");
-        }
-    }
-
-    #[test]
     fn format_of_matches_case_insensitively() {
         assert_eq!(format_of(Path::new("a.png")), Some(ImageFormat::Png));
         assert_eq!(format_of(Path::new("a.PNG")), Some(ImageFormat::Png));
         assert_eq!(format_of(Path::new("a.jpg")), Some(ImageFormat::Jpg));
         assert_eq!(format_of(Path::new("a.JPEG")), Some(ImageFormat::Jpg));
+        assert_eq!(format_of(Path::new("a.PnG")), Some(ImageFormat::Png));
+        assert_eq!(format_of(Path::new("a.JpG")), Some(ImageFormat::Jpg));
+        assert_eq!(format_of(Path::new("a.jPeG")), Some(ImageFormat::Jpg));
         assert_eq!(format_of(Path::new("a.bmp")), None);
         assert_eq!(format_of(Path::new("no_ext")), None);
     }

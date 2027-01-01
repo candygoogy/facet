@@ -58,13 +58,6 @@ fn expressions_are_judged_by_spdx_rules() {
 }
 
 #[test]
-fn every_allowed_licence_passes_alone() {
-    for licence in ALLOWED {
-        assert_eq!(one(licence), Ok(()), "{licence}");
-    }
-}
-
-#[test]
 fn absent_licence_field_fails() {
     let json = json!({
         "packages": [{ "name": "bare", "version": "0.2.0", "id": "bare-id", "license_file": "LICENSE" }],

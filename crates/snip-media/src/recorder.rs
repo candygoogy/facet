@@ -2819,22 +2819,25 @@ mod tests {
     /// the start is still frame 0, and the change goes in at its own time.
     #[test]
     fn a_still_start_keeps_its_frame_at_0_when_the_first_change_comes_late() {
-        let r = rig(u64::MAX);
-        let s = audio::now();
-        let steps = vec![
-            r.start(s),
-            Step::Frame(s - 300 * MS),
-            Step::Nothing,
-            Step::Frame(s + 105 * MS),
-            Step::Send(ToFrames::Stop(s + S)),
-        ];
-        let (out, done) = r.kept(steps);
-        assert_eq!(
-            out.frames[..2],
-            [(s - 300 * MS, 0), (s + 105 * MS, 105 * MS)],
-            "frame 0, then the change at its time"
-        );
-        assert_eq!(done.first_frame_at, Some(-300 * MS));
+        for late_change in [true, false] {
+            let r = rig(u64::MAX);
+            let s = if late_change {
+                audio::now()
+            } else {
+                audio::now() - S
+            };
+            let mut steps = vec![r.start(s), Step::Frame(s - 300 * MS)];
+            if late_change {
+                steps.extend([Step::Nothing, Step::Frame(s + 105 * MS)]);
+            }
+            steps.push(Step::Send(ToFrames::Stop(s + S)));
+            let (out, done) = r.kept(steps);
+            assert_eq!(out.frames[0], (s - 300 * MS, 0));
+            assert_eq!(done.first_frame_at, Some(-300 * MS));
+            if late_change {
+                assert_eq!(out.frames[1], (s + 105 * MS, 105 * MS));
+            }
+        }
     }
 
     /// Frames every 1/60 s over `[from, to)`.
@@ -3035,22 +3038,6 @@ mod tests {
             &out.frames[..3]
         );
         assert_eq!(done.first_frame_at, Some(4 * MS));
-    }
-
-    /// A still screen sends nothing after the start: its last frame from before the start is
-    /// the screen at 0.
-    #[test]
-    fn a_still_screen_s_frame_from_before_the_start_goes_in_at_zero() {
-        let r = rig(u64::MAX);
-        let s = audio::now() - S;
-        let steps = vec![
-            r.start(s),
-            Step::Frame(s - 300 * MS),
-            Step::Send(ToFrames::Stop(s + S)),
-        ];
-        let (out, done) = r.kept(steps);
-        assert_eq!(out.frames[0], (s - 300 * MS, 0));
-        assert_eq!(done.first_frame_at, Some(-300 * MS));
     }
 
     #[test]

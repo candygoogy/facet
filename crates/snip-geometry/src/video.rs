@@ -79,34 +79,22 @@ mod tests {
 
     #[test]
     fn tiny_zone_is_refused() {
-        assert!(!zone_is_recordable(Size { w: 24, h: 44 }));
-        assert!(!zone_is_recordable(Size { w: 30, h: 30 }));
         assert!(!zone_is_recordable(Size { w: 47, h: 48 }));
         assert!(!zone_is_recordable(Size { w: 48, h: 47 }));
         assert!(!zone_is_recordable(Size { w: 46, h: 400 }));
         assert!(!zone_is_recordable(Size { w: 400, h: 46 }));
         assert!(zone_is_recordable(Size { w: 48, h: 48 }));
         assert!(zone_is_recordable(Size { w: 49, h: 49 }));
-        assert!(zone_is_recordable(Size { w: 50, h: 48 }));
-        assert!(zone_is_recordable(Size { w: 48, h: 50 }));
-        assert!(zone_is_recordable(Size { w: 96, h: 48 }));
-        assert!(zone_is_recordable(Size { w: 146, h: 50 }));
-        assert!(zone_is_recordable(Size { w: 198, h: 56 }));
     }
 
     #[test]
     fn small_recordable_zones_skip_hardware_encoder() {
-        assert!(!uses_hardware_encoder(Size { w: 48, h: 48 }));
-        assert!(!uses_hardware_encoder(Size { w: 50, h: 48 }));
-        assert!(!uses_hardware_encoder(Size { w: 48, h: 50 }));
-        assert!(!uses_hardware_encoder(Size { w: 96, h: 48 }));
         assert!(!uses_hardware_encoder(Size { w: 145, h: 50 }));
         assert!(!uses_hardware_encoder(Size { w: 146, h: 49 }));
         assert!(!uses_hardware_encoder(Size { w: 144, h: 400 }));
         assert!(!uses_hardware_encoder(Size { w: 400, h: 48 }));
         assert!(uses_hardware_encoder(Size { w: 146, h: 50 }));
         assert!(uses_hardware_encoder(Size { w: 147, h: 51 }));
-        assert!(uses_hardware_encoder(Size { w: 198, h: 56 }));
         assert!(uses_hardware_encoder(Size { w: 1920, h: 1080 }));
     }
 

@@ -1488,16 +1488,6 @@ fn is_non_game_exe_utf16(image_path: &[u16]) -> bool {
     })
 }
 
-/// True when `image_path`'s executable basename matches [`NON_GAME_EXES`] (ASCII
-/// case-insensitive).
-#[cfg(test)]
-fn is_non_game_exe(image_path: &str) -> bool {
-    let base = image_path.rsplit(['\\', '/']).next().unwrap_or(image_path);
-    NON_GAME_EXES
-        .iter()
-        .any(|&exe| base.eq_ignore_ascii_case(exe))
-}
-
 /// True when `hwnd`'s process image is a known non-game desktop app. If the process cannot
 /// be queried (for example, a kernel anti-cheat-protected game stripping
 /// `PROCESS_QUERY_LIMITED_INFORMATION`), returns `false` so the game is still recognised.
@@ -3588,6 +3578,8 @@ mod tests {
         };
         assert!(!windowed.is_full_screen_game());
 
+        let is_non_game_exe =
+            |path: &str| is_non_game_exe_utf16(&path.encode_utf16().collect::<Vec<_>>());
         assert!(!is_non_game_exe(
             r"D:\Riot Games\VALORANT\live\ShooterGame\Binaries\Win64\VALORANT-Win64-Shipping.exe"
         ));
@@ -3719,13 +3711,6 @@ mod tests {
             assert_eq!(text, accent_text_colors_for_theme(dark));
             assert_eq!([bgra[2], bgra[1], bgra[0]], text.tertiary);
         }
-    }
-
-    #[test]
-    fn fast_is_full_screen_app_agrees_with_full_check() {
-        let fast = is_full_screen_app();
-        let full = full_screen_game_monitor().is_full_screen_app();
-        assert_eq!(fast, full);
     }
 
     const OVERLAY: isize = 0x1001;

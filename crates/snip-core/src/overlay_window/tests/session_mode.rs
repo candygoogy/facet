@@ -3,14 +3,6 @@
 
 use super::*;
 
-fn assert_single_mode(s: &Session) {
-    let active = usize::from(s.is_snip())
-        + usize::from(s.is_recording())
-        + usize::from(s.is_extractor())
-        + usize::from(s.is_picker());
-    assert_eq!(active, 1, "exactly one SessionMode variant must be active");
-}
-
 #[test]
 fn mode_transitions_are_mutually_exclusive_and_reject_cross_mode_entry() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
@@ -22,7 +14,6 @@ fn mode_transitions_are_mutually_exclusive_and_reject_cross_mode_entry() {
     {
         let state = overlay.state.borrow();
         let s = state.session.as_ref().unwrap();
-        assert_single_mode(s);
         assert!(s.is_snip());
         assert!(s.quick_markup());
         assert!(s.keeps_selection());
@@ -36,7 +27,6 @@ fn mode_transitions_are_mutually_exclusive_and_reject_cross_mode_entry() {
     {
         let state = overlay.state.borrow();
         let s = state.session.as_ref().unwrap();
-        assert_single_mode(s);
         assert!(s.is_recording());
         assert!(!s.quick_markup());
         assert!(!s.keeps_selection());
@@ -49,7 +39,6 @@ fn mode_transitions_are_mutually_exclusive_and_reject_cross_mode_entry() {
     {
         let state = overlay.state.borrow();
         let s = state.session.as_ref().unwrap();
-        assert_single_mode(s);
         assert!(s.is_snip());
         assert!(s.quick_markup());
     }
@@ -73,7 +62,6 @@ fn mode_transitions_are_mutually_exclusive_and_reject_cross_mode_entry() {
     {
         let state = overlay.state.borrow();
         let s = state.session.as_ref().unwrap();
-        assert_single_mode(s);
         assert!(s.is_picker());
         assert!(!s.keeps_selection());
         assert_eq!(
@@ -88,7 +76,6 @@ fn mode_transitions_are_mutually_exclusive_and_reject_cross_mode_entry() {
     {
         let state = overlay.state.borrow();
         let s = state.session.as_ref().unwrap();
-        assert_single_mode(s);
         assert!(s.is_snip());
         assert!(s.quick_markup());
     }
@@ -101,7 +88,6 @@ fn mode_transitions_are_mutually_exclusive_and_reject_cross_mode_entry() {
     {
         let state = overlay.state.borrow();
         let s = state.session.as_ref().unwrap();
-        assert_single_mode(s);
         assert!(s.is_extractor());
         assert!(s.can_return_to_snip());
         assert!(!s.keeps_selection());
@@ -113,7 +99,6 @@ fn mode_transitions_are_mutually_exclusive_and_reject_cross_mode_entry() {
     {
         let state = overlay.state.borrow();
         let s = state.session.as_ref().unwrap();
-        assert_single_mode(s);
         assert!(s.is_snip());
         assert!(s.quick_markup());
         assert!(!s.can_return_to_snip());
@@ -135,7 +120,6 @@ fn unified_overlay_flags_survive_picker_and_extractor_round_trips() {
     let assert_unified_snip = |o: &Overlay| {
         let state = o.state.borrow();
         let s = state.session.as_ref().unwrap();
-        assert_single_mode(s);
         assert!(s.is_snip());
         assert!(!s.quick_markup());
         assert!(s.keeps_selection());

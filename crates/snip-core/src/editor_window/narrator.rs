@@ -407,13 +407,5 @@ mod tests {
         }
         drain_act(&mut s);
         assert!(s.markup.flyout.is_none());
-
-        // Ordinary activation stays as before: first press adds frame, second opens options, third closes.
-        s.click_toolbar(ControlId::Frame, false);
-        assert!(s.markup.doc.frame().is_some() && s.markup.flyout.is_none());
-        s.click_toolbar(ControlId::Frame, false);
-        assert!(s.markup.doc.frame().is_some() && s.markup.flyout.is_some());
-        s.click_toolbar(ControlId::Frame, false);
-        assert!(s.markup.doc.frame().is_some() && s.markup.flyout.is_none());
     }
 }

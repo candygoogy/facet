@@ -742,36 +742,34 @@ fn ctrl_target(overlay: &Overlay) -> Option<Point> {
 }
 
 #[test]
-fn on_a_standing_selection_ctrl_alone_shows_nothing_so_ctrl_c_never_flashes_it() {
-    let mut overlay = lens_overlay(Mode::Rectangle, MagnifierMode::Ctrl);
-    standing(&mut overlay);
-    // Over the right edge's handle, Ctrl held 300 ms: no lens, nothing to slow the
-    // pointer for.
-    hover(&mut overlay, at(702, 400));
-    ctrl(&mut overlay, true);
-    hover(&mut overlay, at(703, 400));
-    timer_after(&mut overlay, Duration::from_millis(300));
-    settle_frames(&mut overlay);
-    assert_eq!(loupe_at(&overlay), None);
-    assert_eq!(ctrl_target(&overlay), None);
-    assert!(!loupe_showing(&overlay));
-    // Then C: the copy, and still no lens.
-    assert!(overlay.state.borrow_mut().on_key(u16::from(b'C'), CTRL));
-    assert!(matches!(
-        overlay.take_result(),
-        Some((OverlayResult::Copy(Region::Rect(_), _), _))
-    ));
-    CTRL_HELD.set(false);
-}
+fn ctrl_on_a_standing_selection_shows_the_lens_only_during_a_handle_drag_and_never_on_copy() {
+    let setup = || {
+        let mut overlay = lens_overlay(Mode::Rectangle, MagnifierMode::Ctrl);
+        standing(&mut overlay);
+        // Over the right edge's handle, Ctrl held 300 ms: no lens, nothing to slow the
+        // pointer for.
+        hover(&mut overlay, at(702, 400));
+        ctrl(&mut overlay, true);
+        hover(&mut overlay, at(703, 400));
+        timer_after(&mut overlay, Duration::from_millis(300));
+        settle_frames(&mut overlay);
+        assert_eq!(loupe_at(&overlay), None);
+        assert_eq!(ctrl_target(&overlay), None);
+        assert!(!loupe_showing(&overlay));
+        overlay
+    };
+    {
+        let mut overlay = setup();
+        // Then C: the copy, and still no lens.
+        assert!(overlay.state.borrow_mut().on_key(u16::from(b'C'), CTRL));
+        assert!(matches!(
+            overlay.take_result(),
+            Some((OverlayResult::Copy(Region::Rect(_), _), _))
+        ));
+        CTRL_HELD.set(false);
+    }
 
-#[test]
-fn on_a_standing_selection_ctrl_shows_the_lens_while_a_handle_is_dragged() {
-    let mut overlay = lens_overlay(Mode::Rectangle, MagnifierMode::Ctrl);
-    standing(&mut overlay);
-    hover(&mut overlay, at(702, 400));
-    ctrl(&mut overlay, true);
-    timer_after(&mut overlay, Duration::from_millis(300));
-    assert_eq!(loupe_at(&overlay), None);
+    let mut overlay = setup();
     // The right edge grabbed and dragged, Ctrl held: on that edge's pixel.
     overlay.state.borrow_mut().on_down(at(702, 400));
     overlay.state.borrow_mut().on_move(at(802, 410), true);

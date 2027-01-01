@@ -16,8 +16,6 @@ use crate::widgets::icon::glyph;
 /// Windows' Language & region page (Microsoft's "Launch Windows Settings" list,
 /// Time and language > Language).
 const LANGUAGE_SETTINGS: &str = "ms-settings:regionlanguage";
-/// Description under the main Text recognition switch.
-const TEXT_DESCRIPTION: &str = "Read text and QR\u{a0}codes in screenshots and pictures";
 
 /// The language list is requested once. Keep only the subtitle for later renders.
 pub(super) enum Languages {
@@ -110,7 +108,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             )
             .icon(glyph::FONT)
             .wrap_description()
-            .description(TEXT_DESCRIPTION),
+            .description("Read text and QR\u{a0}codes in screenshots and pictures"),
         )
         // These mean nothing while recognition is off: they fold away.
         .row_if(
@@ -163,11 +161,10 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Languages, TEXT_DESCRIPTION};
+    use super::Languages;
 
     #[test]
     fn languages_summary_handles_loading_empty_and_loaded() {
-        assert!(!TEXT_DESCRIPTION.contains("Windows OCR"));
         assert_eq!(
             Languages::Loading.subtitle(),
             "Looking for Windows languages\u{2026}"

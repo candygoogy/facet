@@ -215,14 +215,7 @@ mod tests {
             assert!(parse_ask(&args(wrong)).is_err(), "{wrong}");
         }
         assert!(parse_ask(&args(&format!("{own} home"))).is_err());
-    }
-
-    proptest::proptest! {
-        #[test]
-        fn extra_text_never_changes_a_version_into_a_relaunch(suffix in ".{1,40}") {
-            let word = format!("--after-update={}{}", env!("CARGO_PKG_VERSION"), suffix);
-            proptest::prop_assert!(parse_ask(&[word]).is_err());
-        }
+        assert!(parse_ask(&args(&format!("{own}0"))).is_err());
     }
 
     #[test]

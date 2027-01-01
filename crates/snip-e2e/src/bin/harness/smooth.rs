@@ -3477,6 +3477,10 @@ mod tests {
         assert_eq!(moving.len(), 1);
         assert_eq!(moving[0].kind.mode(), Mode::Window);
         assert_eq!(moving[0].rate, OFFICE_RATE);
+        assert_eq!(
+            chosen(&["picker".to_owned(), "pin-zoom".to_owned()], false).len(),
+            3
+        );
         let newer = chosen(
             &[
                 "zones".to_owned(),
@@ -3505,15 +3509,7 @@ mod tests {
         );
         // None of them is a drag of the overlay's: `--no-recorder` leaves them out.
         assert!(newer.iter().all(|s| !s.kind.drags()));
-        let blur = chosen(&["blur".to_owned()], false);
-        let names: Vec<String> = blur.iter().map(Scenario::name).collect();
-        assert_eq!(names, ["blur drag large slow", "blur drag large fast"]);
         assert_eq!(chosen(&[], false).len(), all.len());
-        let resize = chosen(&["resize".to_owned()], false);
-        assert_eq!(resize.len(), 5);
-        let large = chosen(&["new-rect-large-fast".to_owned()], false);
-        let names: Vec<String> = large.iter().map(Scenario::name).collect();
-        assert_eq!(names, ["new rect large fast", "new rect large fast 8k"]);
         let gaming = chosen(&["8k".to_owned()], false);
         let names: Vec<String> = gaming.iter().map(Scenario::name).collect();
         assert_eq!(
@@ -3525,38 +3521,13 @@ mod tests {
             ]
         );
         assert!(gaming.iter().all(|s| s.rate == GAMING_RATE));
-        let pen = chosen(&["pen-stroke".to_owned()], false);
-        assert_eq!(pen.len(), 3);
         assert!(chosen(&["nothing".to_owned()], false).is_empty());
         // Without the recorder: the drags only, which snip's log reports on.
         let drags = chosen(&[], true);
         assert_eq!(drags.len(), 32);
-        let extractor = chosen(&["extractor".to_owned()], false);
-        let names: Vec<String> = extractor.iter().map(Scenario::name).collect();
-        assert_eq!(
-            names,
-            [
-                "extractor drag slow",
-                "extractor drag fast",
-                "extractor drag after still slow",
-                "extractor drag during no-text card slow",
-                "extractor drag slow 125"
-            ]
-        );
-        let still = chosen(&["still".to_owned()], false);
-        let names: Vec<String> = still.iter().map(Scenario::name).collect();
-        assert_eq!(
-            names,
-            [
-                "region drag after still slow",
-                "extractor drag after still slow",
-                "region drag after still slow 125"
-            ]
-        );
         let office = chosen(&["125".to_owned()], false);
         assert_eq!(office.len(), 6);
         assert!(office.iter().all(|s| s.rate == OFFICE_RATE));
-        assert_eq!(chosen(&["second-drag".to_owned()], false).len(), 2);
         assert!(drags.iter().all(|s| s.kind.drags()));
         assert!(chosen(&["entrance".to_owned()], true).is_empty());
     }

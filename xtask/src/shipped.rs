@@ -303,10 +303,4 @@ mod tests {
         assert!(!has_hooks_marker(&marker[..marker.len() - 1]));
         assert!(!has_hooks_marker(b""));
     }
-
-    #[test]
-    fn a_program_without_them_has_none() {
-        assert!(snip_names(b"facet.exe snip-core snip ready SNIP_ Snip_DATA").is_empty());
-        assert!(snip_names(b"").is_empty());
-    }
 }

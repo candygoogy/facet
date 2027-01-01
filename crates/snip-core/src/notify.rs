@@ -2557,8 +2557,6 @@ mod tests {
     /// the installed snip's Start menu shortcut (app ID and activator CLSID) and no other
     /// snip running (its activator would take the click). Not over the test pattern:
     /// Windows holds notifications back while a full-screen window is in front.
-    /// `SNIP_NOTIFY_SHOTS=<folder>` keeps pictures of Windows' notification window only (its
-    /// own rectangle), for a person to look at.
     #[test]
     #[ignore = "shows a Windows notification on screen and clicks it"]
     fn notification_on_screen_shows_and_a_click_reaches_core() {
@@ -2569,7 +2567,6 @@ mod tests {
         // SAFETY: plain call, before any window of this process exists.
         let _ =
             unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-        let shots = std::env::var_os("SNIP_NOTIFY_SHOTS").map(PathBuf::from);
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/tmp")
             .join(format!("snip-notify-screen-{}", std::process::id()));
@@ -2627,10 +2624,6 @@ mod tests {
             r.left,
             r.top
         );
-        if let Some(folder) = &shots {
-            save_rect(&folder.join("notification-ok.png"), r);
-        }
-
         // A click on its body (above the button) opens that capture.
         click((r.left + r.right) / 2, r.top + (r.bottom - r.top) * 2 / 5);
         let args = clicks
@@ -2657,9 +2650,7 @@ mod tests {
         let ms = ms_since(handed);
         eprintln!("notification: second on screen {ms:.1} ms after the hand-over");
         std::thread::sleep(Duration::from_millis(800));
-        if let (Some(folder), Some(r)) = (&shots, wait_until(true, "the second went early")) {
-            save_rect(&folder.join("notification-save-failed.png"), r);
-        }
+        wait_until(true, "the second went early");
         notifier.withdraw(2);
         drop(notifier);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2707,69 +2698,5 @@ mod tests {
                 std::mem::size_of::<INPUT>() as i32,
             );
         }
-    }
-
-    /// Saves what the screen shows inside `r` (the notification's own rectangle) as PNG.
-    fn save_rect(path: &Path, r: snip_geometry::Rect) {
-        use windows::Win32::Graphics::Gdi::{
-            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC,
-            CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, ReleaseDC, SRCCOPY,
-            SelectObject,
-        };
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
-        let mut bits: *mut core::ffi::c_void = core::ptr::null_mut();
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        // SAFETY: GDI calls on handles made here and freed here; `bits` points at w*h*4
-        // bytes while the section lives.
-        let picture = unsafe {
-            let screen = GetDC(None);
-            let dc = CreateCompatibleDC(Some(screen));
-            let dib =
-                CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
-            let old = SelectObject(dc, dib.into());
-            BitBlt(
-                dc,
-                0,
-                0,
-                w,
-                h,
-                Some(screen),
-                r.left,
-                r.top,
-                SRCCOPY | CAPTUREBLT,
-            )
-            .unwrap();
-            let len = (w * h * 4) as usize;
-            let mut bgra = std::slice::from_raw_parts(bits.cast::<u8>(), len).to_vec();
-            for px in bgra.as_chunks_mut::<4>().0 {
-                px[3] = 0xff;
-            }
-            SelectObject(dc, old);
-            let _ = DeleteObject(dib.into());
-            let _ = DeleteDC(dc);
-            ReleaseDC(None, screen);
-            Bitmap {
-                size: Size {
-                    w: w as u32,
-                    h: h as u32,
-                },
-                bgra,
-            }
-        };
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).unwrap();
-        }
-        std::fs::write(path, snip_output::encode_png(&picture)).unwrap();
     }
 }

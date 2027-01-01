@@ -40,7 +40,7 @@ fn next_pipe_retry(current: Duration) -> Duration {
 const SEND_TIMEOUT_MS: u32 = 2000;
 /// How long the exchange for `Finish` may take: as long as Core waits for it as it quits
 /// (`record_flow::FINISH_WAIT`), since the helper answers only once the file is closed.
-const FINISH_TIMEOUT_MS: u32 = 3000;
+const FINISH_TIMEOUT_MS: u32 = crate::record_flow::FINISH_WAIT.as_millis() as u32;
 
 /// How long the exchange for `Report` may take: a Start asked for meanwhile waits behind it.
 const REPORT_TIMEOUT_MS: u32 = 500;

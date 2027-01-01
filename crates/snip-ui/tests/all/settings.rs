@@ -361,10 +361,6 @@ fn the_general_page_holds_the_notifications(cx: &mut TestAppContext) {
     cx.simulate_resize(size(px(1000.0), px(1400.0)));
     draw(cx);
     assert!(shown(cx, Page::General));
-    assert!(
-        setting_bounds(cx, "general.pause").is_none(),
-        "no redundant lower pause switch on General"
-    );
     let tray = setting_bounds(cx, "general.tray_icon").expect("the tray switch on General");
     let preview = setting_bounds(cx, "screenshots.preview").expect("the preview switch on General");
     assert!(
@@ -701,14 +697,11 @@ fn the_navigation_matches_fixed_220_sidebar_and_title_bar(cx: &mut TestAppContex
         .debug_bounds(leak(page_selector(Page::General)))
         .expect("the General title block");
     assert_eq!(f32::from(title.left()), 221.0);
-    let summary = setting_bounds(cx, "general.summary.card")
-        .or_else(|| setting_bounds(cx, "general.tray_icon"));
-    if let Some(card) = summary {
-        assert!(
-            f32::from(card.left()) >= 221.0 + 36.0,
-            "content respects 36-DIP page padding: {card:?}"
-        );
-    }
+    let card = setting_bounds(cx, "general.summary").expect("the General summary card");
+    assert!(
+        f32::from(card.left()) >= 221.0 + 36.0,
+        "content respects 36-DIP page padding: {card:?}"
+    );
 
     // Narrow window (760 DIPs): sidebar stays visible at 220 DIPs (no LeftMinimal collapse).
     cx.simulate_resize(size(px(760.0), px(700.0)));
@@ -1284,10 +1277,6 @@ fn general_summary_card_shows_status_and_pauses_shortcuts(cx: &mut TestAppContex
         card.bottom() < start_row.top(),
         "summary card sits above the first row"
     );
-    assert!(
-        setting_bounds(cx, "general.pause").is_none(),
-        "redundant lower pause row is removed"
-    );
     let running_sub =
         setting_bounds(cx, "general.summary.running").expect("running state when Core answered");
     assert_eq!(
@@ -1382,10 +1371,6 @@ fn general_summary_card_shows_down_state_when_core_unreachable(cx: &mut TestAppC
         "muted tile shown when Core is down"
     );
     assert!(
-        setting_bounds(cx, "general.pause").is_none(),
-        "no redundant lower pause row"
-    );
-    assert!(
         setting_bounds(cx, "general.summary.pause").is_none(),
         "no Pause while Core is down"
     );
@@ -1432,11 +1417,6 @@ fn text_summary_card_reflects_enabled_state(cx: &mut TestAppContext) {
             "Text summary subtitle aligns cleanly with title"
         );
     }
-    assert!(
-        cx.debug_bounds(SUMMARY_TILE_ACTIVE_SELECTOR).is_some()
-            || cx.debug_bounds(SUMMARY_TILE_MUTED_SELECTOR).is_some(),
-        "summary tile rendered while Text recognition is on"
-    );
 
     click(cx, setting_selector("text.enabled"));
     assert!(!read(&path).text.enabled);

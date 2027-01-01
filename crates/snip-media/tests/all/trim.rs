@@ -266,40 +266,6 @@ fn a_cut_on_a_key_frame_captured_late_is_copied() {
 
 #[test]
 #[ignore = "media: encodes; run with --ignored"]
-fn trim_is_exact_to_the_frame() {
-    let src = counter_clip("trim-src-exact", FRAMES);
-    let dst = Clip::new("trim-dst-exact");
-    let started = Instant::now();
-    trim(
-        &src.0,
-        TrimRange {
-            first: 137,
-            last: 502,
-        },
-        &dst.0,
-        |_| true,
-    )
-    .unwrap();
-    eprintln!("trim took {:?}", started.elapsed());
-    let r = inspect(&dst.0).unwrap();
-    eprintln!("trimmed: {r:?}");
-    assert_eq!(r.frames, 366, "{r:?}");
-    assert_eq!(r.first_counter, Some(137), "{r:?}");
-    assert_eq!(r.last_counter, Some(502), "{r:?}");
-    assert_eq!(r.counter_gaps, 0, "{r:?}");
-    assert_eq!(r.repeated, 0, "{r:?}");
-    assert_eq!(r.size, SIZE, "{r:?}");
-    assert!(!r.fragmented, "{r:?}");
-    assert!(r.has_audio, "{r:?}");
-    assert!(
-        r.worst_av_offset_ms.is_some_and(|o| o.abs() <= 40.0),
-        "{r:?}"
-    );
-    assert!(dst.temporaries().is_empty(), "{:?}", dst.temporaries());
-}
-
-#[test]
-#[ignore = "media: encodes; run with --ignored"]
 fn whole_range_reproduces_the_length() {
     let src = counter_clip("trim-src-whole", FRAMES);
     let dst = Clip::new("trim-dst-whole");
@@ -473,6 +439,7 @@ fn smart_trim_copies_from_the_next_key_frame() {
             r.worst_av_offset_ms.is_some_and(|o| o.abs() <= 40.0),
             "{r:?}"
         );
+        assert!(dst.temporaries().is_empty(), "{:?}", dst.temporaries());
         let coded = coded_frames(&dst.0).unwrap();
         assert_eq!(coded.len() as u64, frames);
         for (i, f) in coded.iter().enumerate() {

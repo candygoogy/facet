@@ -1817,9 +1817,6 @@ mod tests {
             }
             at += FRAME * (2 + 3 * k as u32);
         }
-        // At the same frame rate or any other: the path is a function of time alone.
-        let t = turn + Duration::from_millis(9);
-        assert_eq!(s.at(t), s.at(t));
     }
 
     /// The crop's marks grow and fade in as a selected rectangle's handles, the dim on

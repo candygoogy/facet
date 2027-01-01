@@ -1379,29 +1379,20 @@ mod tests {
     }
 
     #[test]
-    fn motion_pass_menu_lands_before_the_fade_finishes_in_both_directions() {
-        let start = Instant::now();
-        for slide in [FLYOUT_SLIDE_DIP, -FLYOUT_SLIDE_DIP] {
-            let enter = Phase::Entering {
-                start,
-                from_opacity: 0.0,
-                from_offset: slide,
-            };
-            let landed = menu_frame(enter, start + MOVING_FADE, true, slide);
-            assert_eq!(landed.offset, 0.0);
-            assert!(landed.done);
-        }
-    }
-
-    #[test]
     fn it_opens_and_closes_as_the_command_menus_do() {
         let t0 = Instant::now();
         let ms = |n| t0 + Duration::from_millis(n);
-        let enter = Phase::Entering {
+        let entering = |slide| Phase::Entering {
             start: t0,
             from_opacity: 0.0,
-            from_offset: 8.0,
+            from_offset: slide,
         };
+        for slide in [FLYOUT_SLIDE_DIP, -FLYOUT_SLIDE_DIP] {
+            let landed = menu_frame(entering(slide), t0 + MOVING_FADE, true, slide);
+            assert_eq!(landed.offset, 0.0);
+            assert!(landed.done);
+        }
+        let enter = entering(8.0);
         let f = menu_frame(enter, t0, true, 8.0);
         assert_eq!((f.opacity, f.offset, f.done), (0.0, 8.0, false));
         // The whole-pixel slide lands early in the 83 ms fade.

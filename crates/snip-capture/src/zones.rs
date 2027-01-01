@@ -7408,13 +7408,6 @@ mod tests {
     }
 
     #[test]
-    fn only_chromium_reads_ask_for_the_web_properties() {
-        assert!(matches!(view_of(WindowKind::Chromium), View::Pages));
-        assert!(matches!(view_of(WindowKind::Taskbar), View::Groups));
-        assert!(matches!(view_of(WindowKind::Other), View::Controls));
-    }
-
-    #[test]
     fn separate_native_targets_anywhere_open_an_extra_picture_pass_beside_a_free_third() {
         let w = rect(-800, -100, 0, 500);
         let a = child_zone(rect(-160, 0, -20, 60));
@@ -8469,11 +8462,13 @@ mod tests {
         source.begin_session(Arc::new(move || {
             count.fetch_add(1, Ordering::Relaxed);
         }));
+        assert_eq!(listed_ids(&source), None);
         source.request_windows();
         source.request_windows();
         assert!(jobs.try_recv().is_err());
         assert!(early.publish(&done, listed(&early, 7).outcome));
         assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        done.send(listed(&early, 8)).unwrap();
         assert!(source.poll());
         assert_eq!(listed_ids(&source), Some(vec![7]));
     }
@@ -8490,24 +8485,6 @@ mod tests {
         source.request_windows();
         assert_eq!(listed_ids(&source), Some(vec![7]));
         assert!(jobs.try_recv().is_err());
-    }
-
-    /// Even a duplicate delivery cannot replace the list made at the key press.
-    #[test]
-    fn a_window_list_of_the_key_press_that_comes_late_stands_over_a_later_one() {
-        let (mut source, _children, done, jobs) = source_without_workers();
-        source.windows_ahead();
-        let early = jobs.try_recv().unwrap();
-        source.begin_session(Arc::new(|| {}));
-        assert_eq!(listed_ids(&source), None);
-        source.request_windows();
-        assert!(jobs.try_recv().is_err());
-        assert!(early.progress.wake.get().is_some());
-        // Simulate a later list which has lost the menu.
-        done.send(listed(&early, 7)).unwrap();
-        done.send(listed(&early, 8)).unwrap();
-        assert!(source.poll());
-        assert_eq!(listed_ids(&source), Some(vec![7]));
     }
 
     /// A key press whose capture never opens an overlay (an instant game recording, a

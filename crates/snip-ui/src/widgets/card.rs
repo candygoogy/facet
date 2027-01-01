@@ -1463,7 +1463,6 @@ mod tests {
     fn settled_card_fast_path_and_disabled_fade(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(false));
         let (host, cx) = cx.add_window_view(|_, _| DisabledCardHost { disabled: false });
-        let host_entity = Some(host);
         draw(cx);
         assert!(cx.debug_bounds("settled-card").is_some());
         assert!(cx.debug_bounds("toggle-card").is_some());
@@ -1474,31 +1473,29 @@ mod tests {
         );
 
         // Toggling `.disabled(true)` starts the 167 ms greyed fade and settles back to 0 frames.
-        if let Some(host) = host_entity {
-            cx.update(|_, cx| {
-                host.update(cx, |h, cx| {
-                    h.disabled = true;
-                    cx.notify();
-                });
+        cx.update(|_, cx| {
+            host.update(cx, |h, cx| {
+                h.disabled = true;
+                cx.notify();
             });
-            draw(cx);
-            assert!(
-                cx.update(|window, cx| window.simulate_next_frame(cx)) > 0,
-                "disabled toggle fades smoothly"
-            );
-            cx.executor()
-                .advance_clock(std::time::Duration::from_millis(250));
-            draw(cx);
-            cx.update(|window, cx| {
-                let _ = window.simulate_next_frame(cx);
-            });
-            draw(cx);
-            assert_eq!(
-                cx.update(|window, cx| window.simulate_next_frame(cx)),
-                0,
-                "zero frames after disabled fade settles"
-            );
-        }
+        });
+        draw(cx);
+        assert!(
+            cx.update(|window, cx| window.simulate_next_frame(cx)) > 0,
+            "disabled toggle fades smoothly"
+        );
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(250));
+        draw(cx);
+        cx.update(|window, cx| {
+            let _ = window.simulate_next_frame(cx);
+        });
+        draw(cx);
+        assert_eq!(
+            cx.update(|window, cx| window.simulate_next_frame(cx)),
+            0,
+            "zero frames after disabled fade settles"
+        );
     }
 
     struct SwapHost {

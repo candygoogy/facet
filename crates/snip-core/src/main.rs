@@ -1144,7 +1144,12 @@ mod tests {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join(format!("core-slow-{}.txt", std::process::id()));
-        for (gap, ready_for) in [(121, Some(121)), (299, Some(299)), (600, None)] {
+        for (gap, ready_for) in [
+            (61, Some(61)),
+            (121, Some(121)),
+            (299, Some(299)),
+            (600, None),
+        ] {
             std::fs::File::create_new(&file).unwrap();
             let allowed = (0..100)
                 .take_while(|&i| {
@@ -1165,25 +1170,6 @@ mod tests {
             ));
             std::fs::remove_file(&file).unwrap();
         }
-    }
-
-    #[test]
-    #[allow(clippy::unwrap_used)]
-    fn a_minute_between_failures_does_not_bypass_the_restart_limit() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join(format!("core-restarts-{}.txt", std::process::id()));
-        std::fs::File::create_new(&file).unwrap();
-        let attempts = [0, 61, 122, 183].map(|now| {
-            allow_restart(
-                &mut RestartGuard::open(&file),
-                now,
-                now != 0,
-                Some(Duration::from_secs(61)),
-            )
-        });
-        std::fs::remove_file(file).unwrap();
-        assert_eq!(attempts, [true, true, true, false]);
     }
 
     #[test]

@@ -127,6 +127,8 @@ mod tests {
             "Photo by @anna.rossi",
             "Lunch @ Rossi. bring cash",
             "Meet @ acme.com today",
+            "1. anna. rossi+news@example.co.uk or mary. smith@example.com. Next",
+            "البريد a @ b.org 電話 +81 3 5555 0142",
         ] {
             let words: Vec<&str> = text.split(' ').collect();
             let r = Recognised {
@@ -134,41 +136,6 @@ mod tests {
             };
             assert_eq!(all_text(&r, &[]), text);
         }
-    }
-
-    #[test]
-    fn copy_keeps_sentence_breaks_and_separate_addresses() {
-        let r = Recognised {
-            lines: vec![
-                line(&[
-                    "1.",
-                    "anna.",
-                    "rossi+news@example.co.uk",
-                    "or",
-                    "mary.",
-                    "smith@example.com.",
-                    "Next",
-                ]),
-                line_at(
-                    &[
-                        "البريد",
-                        "a",
-                        "@",
-                        "b.org",
-                        "電話",
-                        "+81",
-                        "3",
-                        "5555",
-                        "0142",
-                    ],
-                    20.0,
-                ),
-            ],
-        };
-        assert_eq!(
-            all_text(&r, &[]),
-            "1. anna. rossi+news@example.co.uk or mary. smith@example.com. Next\r\nالبريد a @ b.org 電話 +81 3 5555 0142"
-        );
     }
 
     #[test]

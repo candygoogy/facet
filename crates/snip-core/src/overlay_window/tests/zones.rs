@@ -2586,6 +2586,13 @@ fn zone_parts_are_asked_for_ahead_once_front_to_back_for_windows_worth_it() {
     source
         .windows
         .insert(5, zone_window(82, rect(850, 200, 980, 340)));
+    // The taskbar is 48 px tall at 100 % and 60 px at 125 %. A 39 px sliver stays out.
+    source
+        .windows
+        .insert(6, zone_window(90, rect(0, 672, 1280, 720)));
+    source
+        .windows
+        .insert(7, zone_window(91, rect(950, 100, 989, 400)));
     let checks = Rc::default();
     source.desktop_checks = Some(Rc::clone(&checks));
     let ahead = Rc::clone(&source.ahead);
@@ -2593,13 +2600,13 @@ fn zone_parts_are_asked_for_ahead_once_front_to_back_for_windows_worth_it() {
     let overlay = show_parts(overlay, layout, ZonesLight::Settled, source);
     assert_eq!(
         *ahead.borrow(),
-        [77, 80, 82],
+        [77, 80, 82, 90],
         "the desktop is no zone either"
     );
-    assert_eq!(*checks.borrow(), [77, 80, 82, DESKTOP]);
+    assert_eq!(*checks.borrow(), [77, 80, 82, 90, DESKTOP]);
     // A worker's delivery asks for nothing more: once a session.
     overlay.state.borrow_mut().take_zones();
-    assert_eq!(*ahead.borrow(), [77, 80, 82]);
+    assert_eq!(*ahead.borrow(), [77, 80, 82, 90]);
 }
 
 #[test]
@@ -2625,22 +2632,6 @@ fn the_window_list_is_asked_for_at_the_key_press_and_never_while_the_overlay_is_
     // Open: the session's list stands.
     overlay.zone_windows_ahead();
     assert_eq!(asked.get(), 1);
-}
-
-#[test]
-fn the_taskbar_at_100_percent_is_asked_for_ahead() {
-    // The taskbar is 48 px tall at 100 % and 60 px at 125 %. A 39 px sliver stays out.
-    let mut source = app_zones(app_tree(true), None);
-    source
-        .windows
-        .insert(1, zone_window(90, rect(0, 672, 1280, 720)));
-    source
-        .windows
-        .insert(2, zone_window(91, rect(950, 100, 989, 400)));
-    let ahead = Rc::clone(&source.ahead);
-    let (overlay, layout) = zone_fixture();
-    let _overlay = show_parts(overlay, layout, ZonesLight::Settled, source);
-    assert_eq!(*ahead.borrow(), [77, 90]);
 }
 
 /// The cost of one hover move over zones, as the move handler pays it (the clock read
@@ -4087,7 +4078,12 @@ fn wheel_past_chain_end_and_early_lens_clock_do_not_trigger_redundant_paints() {
     assert_eq!(lit(&overlay), Some(window()));
     let at_top = paints(&overlay);
     let hint_paints_at_top = overlay.state.borrow().windows[0].hint.paints();
-    let expiry_before = hint_expiry(&overlay);
+    let expiry_before = Instant::now();
+    {
+        let mut state = overlay.state.borrow_mut();
+        let session = state.session.as_mut().unwrap();
+        session.hint.as_mut().unwrap().1 = expiry_before;
+    }
 
     // Scrolling further up at the top of the chain keeps the same breadcrumb and extends
     // its timer without repainting either marks or the hint layer.
@@ -4103,8 +4099,7 @@ fn wheel_past_chain_end_and_early_lens_clock_do_not_trigger_redundant_paints() {
         hint_paints_at_top,
         "no hint repaint past top of chain"
     );
-    let expiry_after = hint_expiry(&overlay);
-    assert!(expiry_after >= expiry_before);
+    assert!(hint_expiry(&overlay) > expiry_before);
 
     // Both notches count when the wheel reverses at the top.
     assert!(overlay.state.borrow_mut().zone_wheel(-240));

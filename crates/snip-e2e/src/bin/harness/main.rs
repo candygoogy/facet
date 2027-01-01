@@ -3540,10 +3540,9 @@ mod tests {
         assert_eq!(custom.seconds, 60);
     }
 
-    #[test]
-    fn memory_parses_rounds_and_rest_seconds_with_defaults() {
+    fn parse_command(command: &str, extra: &[&str]) -> Result<Args, String> {
         let base = [
-            "memory",
+            command,
             "--snip",
             "f.exe",
             "--pattern",
@@ -3551,15 +3550,19 @@ mod tests {
             "--dir",
             "d",
         ];
-        let def = parse_args_from(base.iter().map(|s| (*s).to_owned())).unwrap();
+        parse_args_from(base.iter().chain(extra).map(|s| (*s).to_owned()))
+    }
+
+    #[test]
+    fn memory_parses_rounds_and_rest_seconds_with_defaults() {
+        let def = parse_command("memory", &[]).unwrap();
         assert_eq!(def.command, "memory");
         assert_eq!(def.memory_rounds, memory::DEFAULT_ROUNDS);
         assert_eq!(def.rest_seconds, memory::DEFAULT_REST_SECONDS);
 
-        let custom = parse_args_from(
-            base.iter()
-                .chain(&["--rounds", "3", "--rest-seconds", "20", "--out", "m.txt"])
-                .map(|s| (*s).to_owned()),
+        let custom = parse_command(
+            "memory",
+            &["--rounds", "3", "--rest-seconds", "20", "--out", "m.txt"],
         )
         .unwrap();
         assert_eq!(custom.memory_rounds, 3);
@@ -3567,40 +3570,22 @@ mod tests {
         assert_eq!(custom.out, Some(PathBuf::from("m.txt")));
 
         for bad in [&["--rounds", "0"][..], &["--rest-seconds", "0"]] {
-            assert!(
-                parse_args_from(base.iter().chain(bad).map(|s| (*s).to_owned())).is_err(),
-                "{bad:?}"
-            );
+            assert!(parse_command("memory", bad).is_err(), "{bad:?}");
         }
     }
 
     #[test]
     fn e2e_accepts_window_and_file_only_groups() {
-        let base = ["e2e", "--snip", "f.exe", "--pattern", "p.exe", "--dir", "d"];
         for group in [
             "zones", "pointer", "window", "file", "editor", "pin", "reading",
         ] {
-            let parsed = parse_args_from(
-                base.iter()
-                    .chain(&["--only", group])
-                    .map(|s| (*s).to_owned()),
-            )
-            .unwrap();
+            let parsed = parse_command("e2e", &["--only", group]).unwrap();
             assert_eq!(parsed.only, [group]);
         }
-        let multi = parse_args_from(
-            base.iter()
-                .chain(&["--only", "editor,pin,reading"])
-                .map(|s| (*s).to_owned()),
-        )
-        .unwrap();
+        let multi = parse_command("e2e", &["--only", "editor,pin,reading"]).unwrap();
         assert_eq!(multi.only, ["editor", "pin", "reading"]);
         for bad in ["unknown", "", "editor,unknown"] {
-            assert!(
-                parse_args_from(base.iter().chain(&["--only", bad]).map(|s| (*s).to_owned()))
-                    .is_err(),
-                "{bad:?}"
-            );
+            assert!(parse_command("e2e", &["--only", bad]).is_err(), "{bad:?}");
         }
     }
 

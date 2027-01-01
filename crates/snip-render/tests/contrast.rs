@@ -47,12 +47,12 @@ fn centre(r: Rect) -> Point {
 
 /// Paints with `paint` on a `size` picture cleared to `under`, with `palette` kept.
 fn picture(
-    palette: Contrast,
+    palette: Option<Contrast>,
     size: Size,
     under: [u8; 4],
     paint: impl FnOnce(&Renderer, &mut snip_render::Painter<'_>),
 ) -> Bitmap {
-    contrast::set(Some(palette));
+    contrast::set(palette);
     let r = Renderer::new(Backend::Software).unwrap();
     let mut t = r.offscreen(size).unwrap();
     let mut p = t.begin().unwrap();
@@ -78,7 +78,7 @@ fn on(c: &[u8; 4], picture: &Bitmap) -> usize {
 /// The capture bar with its mode menu open (Rectangle current, Window highlighted) and,
 /// below, the closed bar with the drop-down hovered, Video pressed, Quick markup disabled
 /// and the keyboard focus on Close.
-fn capture_bar_sheet(palette: Contrast) -> Bitmap {
+fn capture_bar_sheet(palette: Option<Contrast>) -> Bitmap {
     let size = Size { w: 400, h: 320 };
     picture(palette, size, SCREEN, |_, p| {
         let m = Monitor {
@@ -113,7 +113,7 @@ fn capture_bar_sheet(palette: Contrast) -> Bitmap {
 fn capture_bar_and_menu_follow_the_contrast_theme() {
     let _one = ONE_AT_A_TIME.lock().unwrap();
     for (palette, name) in [(NIGHT_SKY, "night-sky"), (DESERT, "desert")] {
-        let shown = capture_bar_sheet(palette);
+        let shown = capture_bar_sheet(Some(palette));
         assert_eq!(on(&ACCENT, &shown), 0, "no accent in a contrast theme");
         assert!(
             on(&palette.highlight, &shown) > 0,
@@ -129,7 +129,7 @@ fn capture_bar_and_menu_follow_the_contrast_theme() {
 fn markup_toolbar_and_flyouts_follow_the_contrast_theme() {
     let _one = ONE_AT_A_TIME.lock().unwrap();
     let size = Size { w: 840, h: 420 };
-    let shown = picture(NIGHT_SKY, size, SCREEN, |_, p| {
+    let shown = picture(Some(NIGHT_SKY), size, SCREEN, |_, p| {
         let style = default_style();
         let bounds = rect(0, 0, 840, 420);
         let bar = |kind, tool, at: i32| {
@@ -178,7 +178,7 @@ fn markup_toolbar_and_flyouts_follow_the_contrast_theme() {
         ..Default::default()
     };
     for palette in [NIGHT_SKY, DESERT] {
-        let frame = picture(palette, Size { w: 160, h: 120 }, SCREEN, |_, p| {
+        let frame = picture(Some(palette), Size { w: 160, h: 120 }, SCREEN, |_, p| {
             snip_render::paint_caption_frame(
                 p,
                 &caption,
@@ -207,7 +207,7 @@ fn toasts_follow_the_contrast_theme() {
         },
     ];
     let size = Size { w: 440, h: 128 };
-    let shown = picture(NIGHT_SKY, size, [0x20, 0x20, 0x20, 0xff], |r, p| {
+    let shown = picture(Some(NIGHT_SKY), size, [0x20, 0x20, 0x20, 0xff], |r, p| {
         for (i, message) in messages.into_iter().enumerate() {
             let width = toast_message_width(r, &message, 100).unwrap();
             let placed = toast_rect(rect(0, 0, 440, 400), 100, width);
@@ -236,7 +236,7 @@ fn toasts_follow_the_contrast_theme() {
 fn editor_command_row_follows_the_contrast_theme() {
     let _one = ONE_AT_A_TIME.lock().unwrap();
     let size = Size { w: 720, h: 240 };
-    let shown = picture(NIGHT_SKY, size, NIGHT_SKY.window, |r, p| {
+    let shown = picture(Some(NIGHT_SKY), size, NIGHT_SKY.window, |r, p| {
         let mut bar = markup_toolbar(
             ToolbarKind::Editor,
             100,
@@ -295,7 +295,7 @@ fn corner_card_follows_the_contrast_theme() {
         w: (card.right + 16) as u32,
         h: (card.bottom + 16) as u32,
     };
-    let shown = picture(NIGHT_SKY, size, [0x20, 0x20, 0x20, 0xff], |r, p| {
+    let shown = picture(Some(NIGHT_SKY), size, [0x20, 0x20, 0x20, 0xff], |r, p| {
         let layout = preview_layout(card, 100, &note);
         let mut b = Bitmap::new(layout.media.size());
         for (i, px) in b.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -346,7 +346,7 @@ fn record_bar_follows_the_contrast_theme() {
         },
     ];
     let size = Size { w: 440, h: 128 };
-    let shown = picture(NIGHT_SKY, size, [0x2b, 0x24, 0x1f, 0xff], |_, p| {
+    let shown = picture(Some(NIGHT_SKY), size, [0x2b, 0x24, 0x1f, 0xff], |_, p| {
         for (i, s) in states.iter().enumerate() {
             let top = i as i32 * 64;
             let zone = rect(20, top - 400, 420, top);
@@ -459,26 +459,22 @@ fn a_pin_s_chrome_follows_the_contrast_theme() {
 #[test]
 fn turning_the_contrast_theme_off_brings_the_normal_look_back() {
     let _one = ONE_AT_A_TIME.lock().unwrap();
-    let with = capture_bar_sheet(NIGHT_SKY);
-    contrast::set(None);
+    let with = capture_bar_sheet(Some(NIGHT_SKY));
+    let without = capture_bar_sheet(None);
     assert!(!contrast::is_on());
-    let r = Renderer::new(Backend::Software).unwrap();
-    let mut t = r.offscreen(Size { w: 400, h: 320 }).unwrap();
-    let mut p = t.begin().unwrap();
-    p.clear(SCREEN);
-    let m = Monitor {
-        id: MonitorId(1),
-        bounds: rect(0, 0, 400, 240),
-        hdr: false,
-        scale_percent: 100,
-    };
-    let bar = capture_bar(&m, Mode::Rectangle, true, true, false, false);
-    paint_bar(&mut p, &bar, true, ACCENT, None);
-    p.finish().unwrap();
-    let without = t.read_back().unwrap();
     assert_ne!(with, without);
+    let closed = picture(None, Size { w: 400, h: 320 }, SCREEN, |_, p| {
+        let m = Monitor {
+            id: MonitorId(1),
+            bounds: rect(0, 0, 400, 240),
+            hdr: false,
+            scale_percent: 100,
+        };
+        let bar = capture_bar(&m, Mode::Rectangle, true, true, false, false);
+        paint_bar(p, &bar, true, ACCENT, None);
+    });
     assert_eq!(
-        on(&NIGHT_SKY.window, &without),
+        on(&NIGHT_SKY.window, &closed),
         0,
         "no Window black on the normal bar"
     );

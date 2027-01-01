@@ -74,35 +74,13 @@ pub(super) struct GainEstimate {
 }
 
 impl GainEstimate {
-    /// A relative report of `dx`, `dy` counts, the pointer at `cursor` as it came; `stuck`
-    /// when the pointer is against the desktop's edge in the report's direction.
-    #[cfg(test)]
-    pub(super) fn feed(&mut self, dx: i32, dy: i32, cursor: Point, stuck: bool) {
-        let Some(from) = self.from.filter(|_| !stuck) else {
-            self.restart(cursor);
-            return;
-        };
-        self.raw.0 += f64::from(dx);
-        self.raw.1 += f64::from(dy);
-        let raw = self.raw.0.hypot(self.raw.1);
-        if raw < GAIN_SPAN {
-            return;
-        }
-        let moved = f64::from(cursor.x - from.x).hypot(f64::from(cursor.y - from.y));
-        let gain = moved / raw;
-        if (GAIN_MIN..=GAIN_MAX).contains(&gain) {
-            self.measured = Some(self.measured.map_or(gain, |m| (m + gain) / 2.0));
-        }
-        self.restart(cursor);
-    }
-
     /// Whether a gain has been measured for this session.
     pub(super) fn calibrated(&self) -> bool {
         self.measured.is_some()
     }
 
-    /// Like [`GainEstimate::feed`], but queries `cursor` only when starting a span or at a
-    /// [`GAIN_SPAN`] boundary, avoiding per-packet `GetCursorPos` calls on 1-8 kHz mice.
+    /// Query the cursor only at the start and end of each [`GAIN_SPAN`] to avoid
+    /// per-packet `GetCursorPos` calls on 1-8 kHz mice. A stuck pointer resets the span.
     pub(super) fn feed_lazy(
         &mut self,
         dx: i32,
@@ -682,36 +660,34 @@ mod tests {
         assert_eq!(g.gain(), FALLBACK_GAIN);
         // 1.5 pixels a count; the first report only starts the span.
         let mut cursor = AT;
-        g.feed(10, 0, cursor, false);
+        g.feed_lazy(10, 0, false, || Some(cursor));
         for _ in 0..20 {
             cursor.x += 15;
-            g.feed(10, 0, cursor, false);
+            g.feed_lazy(10, 0, false, || Some(cursor));
         }
         assert!((g.gain() - 1.5).abs() < 1e-9, "{}", g.gain());
         // Held at the desktop's edge, the span starts over: no measurement of 0.
         for _ in 0..30 {
-            g.feed(10, 0, cursor, true);
+            g.feed_lazy(10, 0, true, || Some(cursor));
         }
         assert!((g.gain() - 1.5).abs() < 1e-9, "{}", g.gain());
         // An odd span (a program moved the pointer far) is dropped; a real one (0.5) is
         // averaged with the last.
-        g.feed(
-            200,
-            0,
-            Point {
+        g.feed_lazy(10, 0, false, || Some(cursor));
+        g.feed_lazy(200, 0, false, || {
+            Some(Point {
                 x: cursor.x + 5000,
                 y: 0,
-            },
-            false,
-        );
+            })
+        });
         assert!((g.gain() - 1.5).abs() < 1e-9, "{}", g.gain());
         g.forget();
-        g.feed(0, 1, Point { x: 0, y: 0 }, false);
-        g.feed(0, 200, Point { x: 0, y: 100 }, false);
+        g.feed_lazy(0, 1, false, || Some(Point { x: 0, y: 0 }));
+        g.feed_lazy(0, 200, false, || Some(Point { x: 0, y: 100 }));
         assert!((g.gain() - 1.0).abs() < 1e-9, "{}", g.gain());
         // Forgotten, a span starts afresh: the jump to here is no movement of the mouse.
         g.forget();
-        g.feed(200, 0, Point { x: 9000, y: 0 }, false);
+        g.feed_lazy(200, 0, false, || Some(Point { x: 9000, y: 0 }));
         assert!((g.gain() - 1.0).abs() < 1e-9, "{}", g.gain());
     }
 

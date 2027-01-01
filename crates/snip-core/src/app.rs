@@ -12275,58 +12275,16 @@ mod tests {
         windows_close_reason(msg, wparam, None)
     }
 
-    /// Core started again during a recording (its restart after a crash): it finds the
-    /// recording by itself and stops it when the session locks.
-    #[test]
-    fn a_core_started_during_a_recording_stops_it_at_the_lock() {
-        use snip_ipc::{MicState, RecState, VideoReply, VideoRequest};
-        let dir = app_test_path("restarted");
-        let _ = std::fs::remove_dir_all(&dir);
-        let core_pipe = format!(r"\\.\pipe\snip-core-unit-{}-restarted", std::process::id());
-        // The helper the earlier Core left recording.
-        let (tx, asked) = mpsc::channel();
-        let tx = Mutex::new(tx);
-        let _helper = snip_ipc::Server::listen_as::<snip_ipc::VideoProtocol>(
-            &snip_ipc::video_pipe_name(&core_pipe),
-            move |r| {
-                let _ = tx.lock().unwrap().send(r);
-                VideoReply::State {
-                    state: RecState::Recording {
-                        elapsed_ms: 60_000,
-                        mic: MicState::On,
-                    },
-                }
-            },
-        )
-        .unwrap();
-        let mut options = Options::headless(Box::new(Values::default()));
-        options.core_pipe = core_pipe;
-        let mut app =
-            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
-        let end = Instant::now() + Duration::from_secs(5);
-        while !app.recording() && Instant::now() < end {
-            assert!(app.pump());
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(
-            app.recording(),
-            "the new Core never learned of the recording"
-        );
-        app.handle_event(Event::StopRecording("the session locked"));
-        let wait = Duration::from_secs(5);
-        let got = [asked.recv_timeout(wait), asked.recv_timeout(wait)];
-        drop(app);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(got, [Ok(VideoRequest::Report), Ok(VideoRequest::Stop)]);
-    }
-
     /// The PC locks, or Facet quits, before the helper has said whether an earlier Core's
     /// recording runs: the Stop or Finish goes out all the same. Locked already when Core
     /// starts: it stops what it finds.
     #[test]
     fn what_ends_a_recording_is_not_lost_while_core_still_asks() {
         use snip_ipc::{MicState, RecState, VideoReply, VideoRequest};
-        for (n, end) in ["lock", "quit", "locked"].into_iter().enumerate() {
+        for (n, end) in ["lock", "quit", "locked", "lock after report"]
+            .into_iter()
+            .enumerate()
+        {
             let dir = app_test_path("asking");
             let _ = std::fs::remove_dir_all(&dir);
             let core_pipe = format!(r"\\.\pipe\snip-core-unit-{}-asking{n}", std::process::id());
@@ -12361,6 +12319,13 @@ mod tests {
                     while !app.recording() && Instant::now() < until {
                         assert!(app.pump());
                         std::thread::sleep(Duration::from_millis(5));
+                    }
+                    if end == "lock after report" {
+                        assert!(
+                            app.recording(),
+                            "the new Core never learned of the recording"
+                        );
+                        app.handle_event(Event::StopRecording("the session locked"));
                     }
                 }
             }
@@ -13161,6 +13126,9 @@ mod tests {
         std::fs::write(&path, "[general\n").unwrap();
         let mut app = headless_app(&dir);
         app.on_command(Command::Pause);
+        app.settings_writer.flush();
+        app.run_pending();
+        assert_eq!(app.toasts_said, [SETTINGS_UNREADABLE]);
         app.on_recording_state(RecState::Recording {
             elapsed_ms: 1000,
             mic: MicState::On,
@@ -13170,6 +13138,7 @@ mod tests {
             std::fs::write(&path, "[general]\npaused = false\n").unwrap();
             app.on_settings_file_changed();
             app.settings_writer.flush();
+            assert!(app.is_paused());
             said.push(std::fs::read_to_string(&path).unwrap());
         }
         app.on_recording_state(RecState::Discarded);
@@ -13267,30 +13236,6 @@ mod tests {
             drop(app);
             let _ = std::fs::remove_dir_all(&dir);
         }
-    }
-
-    /// Pause chosen while the settings file could not be read is written once it can be,
-    /// over what the file says; until then nothing is, and nobody is told it failed.
-    #[test]
-    fn a_pause_chosen_without_a_file_is_kept() {
-        let dir = app_test_path("pause-broken");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("settings.toml");
-        std::fs::write(&path, "[general\n").unwrap();
-        let mut app = headless_app(&dir);
-        app.on_command(Command::Pause);
-        app.settings_writer.flush();
-        app.run_pending();
-        assert_eq!(app.toasts_said, [SETTINGS_UNREADABLE]);
-        std::fs::write(&path, "[general]\npaused = false\n").unwrap();
-        app.on_settings_file_changed();
-        app.settings_writer.flush();
-        assert!(app.is_paused());
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(text, "[general]\npaused = true\n");
-        drop(app);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn closed(id: u64, saving: bool) -> ClosedCapture {
@@ -15305,6 +15250,10 @@ mod tests {
         let wide = Bitmap::new(size(16_385, 32));
         assert_eq!(fit_bitmap_side_of(&tall).size, size(32, 16_384));
         assert_eq!(fit_bitmap_side(wide).size, size(16_384, 32));
+        assert_eq!(
+            fit_bitmap_side_of(&Bitmap::new(size(40, 30))).size,
+            size(40, 30)
+        );
     }
 
     #[test]
@@ -15354,24 +15303,6 @@ mod tests {
         }
         drop(app);
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// An editor's picture too tall for a pin's layer is pinned
-    /// scaled down the same way, read from the editor's copy without taking it.
-    #[test]
-    fn an_editor_picture_too_tall_for_a_pin_is_scaled_down_from_its_copy() {
-        let size = |w, h| snip_geometry::Size { w, h };
-        let tall = Bitmap::new(size(1280, 30_000));
-        let fitted = fit_bitmap_side_of(&tall);
-        assert_eq!(fitted.size.h, 16_384);
-        assert_eq!(
-            fitted.size.w,
-            (1280.0 * 16_384.0 / 30_000.0f64).round() as u32
-        );
-        assert_eq!(
-            fit_bitmap_side_of(&Bitmap::new(size(40, 30))).size,
-            size(40, 30)
-        );
     }
 
     /// A flattening of a very tall picture (ten bands) on its way for a pin, in a headless

@@ -7,37 +7,6 @@ use snip_ipc::{
 };
 use snip_settings::ModeName;
 
-fn mode() -> impl Strategy<Value = Option<ModeName>> {
-    prop_oneof![
-        Just(None),
-        Just(Some(ModeName::Rectangle)),
-        Just(Some(ModeName::Window)),
-        Just(Some(ModeName::FullScreen)),
-        Just(Some(ModeName::Freeform)),
-    ]
-}
-
-fn request() -> impl Strategy<Value = Request> {
-    prop_oneof![
-        (mode(), prop_oneof![Just(0u8), Just(3), Just(5), Just(10)]).prop_map(
-            |(mode, delay_seconds)| Request::Capture {
-                mode,
-                delay_seconds
-            }
-        ),
-        Just(Request::TextExtractor),
-        Just(Request::PinClipboard),
-        mode().prop_map(|mode| Request::Record { mode }),
-        Just(Request::Pause),
-        Just(Request::Resume),
-        Just(Request::Quit),
-        Just(Request::SettingsChanged),
-        any::<bool>().prop_map(|on| Request::Screenclip { on }),
-        Just(Request::Status),
-        Just(Request::FirstNotification),
-    ]
-}
-
 /// Yields its bytes, and counts how many it handed out.
 struct Counting<'a>(&'a [u8], usize);
 
@@ -80,13 +49,6 @@ proptest! {
             prop_assert_eq!(got, Ok(bytes[..len].to_vec()));
         }
     }
-
-    #[test]
-    fn requests_round_trip(r in request()) {
-        let bytes = encode_request(&r);
-        let body = read_frame(&mut bytes.as_slice()).unwrap_or_default();
-        prop_assert_eq!(decode_request(&body), Ok(r));
-    }
 }
 
 /// Small deterministic SplitMix64 generator for fast, reproducible invariant checks.
@@ -115,11 +77,11 @@ impl Rng {
 }
 
 #[test]
-fn seeded_all_protocol_messages_round_trip_and_timestamps_never_overflow() {
+fn seeded_all_protocol_messages_round_trip() {
     use snip_ipc::{
         Always, AudioChanges, AudioChoice, MicState, OpenFailure, PixelRect, RecState, RecordJob,
-        RecordingAudio, Reply, StopReason, Target, VideoReply, VideoRequest, clip_path_allowed,
-        encode_reply, validate,
+        RecordingAudio, Reply, StopReason, Target, VideoReply, VideoRequest, encode_reply,
+        validate,
     };
     use std::path::{Path, PathBuf};
 
@@ -133,6 +95,17 @@ fn seeded_all_protocol_messages_round_trip_and_timestamps_never_overflow() {
         Some(ModeName::Freeform),
     ];
     let delays = [0u8, 3, 5, 10];
+    for mode in modes {
+        for delay_seconds in delays {
+            let request = Request::Capture {
+                mode,
+                delay_seconds,
+            };
+            let bytes = encode_request(&request);
+            let body = read_frame(&mut bytes.as_slice()).unwrap();
+            assert_eq!(decode_request(&body), Ok(request));
+        }
+    }
     let stops = [
         StopReason::User,
         StopReason::TargetClosed,
@@ -154,7 +127,7 @@ fn seeded_all_protocol_messages_round_trip_and_timestamps_never_overflow() {
     let mut always_states = std::collections::HashSet::new();
     let mut open_failures = std::collections::HashSet::new();
     for case in 0..256usize {
-        // 1. Timestamps: `turned_on_too_long_ago` and `update::remaining` never panic on any i64.
+        // 1. Include extreme timestamps in the messages.
         let at = match case {
             0 => i64::MIN,
             1 => i64::MAX,
@@ -172,24 +145,6 @@ fn seeded_all_protocol_messages_round_trip_and_timestamps_never_overflow() {
                 at: rng.next_i64(),
             }),
         };
-        let _ = changes.turned_on_too_long_ago();
-        assert!(
-            !changes.turned_off().turned_on_too_long_ago(),
-            "seed={seed:#x} case={case}: turned_off must never report turned_on_too_long_ago"
-        );
-        let rem = snip_ipc::update::remaining(at);
-        if at <= 0 {
-            assert_eq!(
-                rem, None,
-                "seed={seed:#x} case={case}: non-positive sent={at}"
-            );
-        }
-        if let Some(d) = rem {
-            assert!(
-                d <= std::time::Duration::from_millis(1500),
-                "seed={seed:#x} case={case}: remaining {d:?} > 1500ms"
-            );
-        }
 
         // 2. Every Core Request variant round-trips.
         let req = match case % 17 {
@@ -377,6 +332,8 @@ fn seeded_all_protocol_messages_round_trip_and_timestamps_never_overflow() {
             "seed={seed:#x} case={case} video request roundtrip"
         );
         if let VideoRequest::Start { job } = &vreq {
+            let start: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(start["job"]["quiet_game"], job.quiet_game);
             assert_eq!(
                 validate(job, Path::new(r"D:\Videos"), Path::new(r"D:\Data")),
                 Ok(()),
@@ -395,15 +352,6 @@ fn seeded_all_protocol_messages_round_trip_and_timestamps_never_overflow() {
             VideoProtocol::decode_reply(&raw),
             Ok(vrep),
             "seed={seed:#x} case={case} video reply roundtrip"
-        );
-
-        // Adversarial characters in clip_path_allowed are always rejected.
-        let bad_chars = ['"', '<', '>', '|', '*', '?', ':', '\0', '\x01', '\x1f'];
-        let bad_ch = bad_chars[case % bad_chars.len()];
-        let evil = format!(r"D:\Videos\clip_{case}{bad_ch}x.mp4");
-        assert!(
-            !clip_path_allowed(Path::new(&evil), Path::new(r"D:\Videos")),
-            "seed={seed:#x} case={case} illegal char {bad_ch:?} must be rejected"
         );
     }
     assert_eq!((always_states.len(), open_failures.len()), (4, 8));

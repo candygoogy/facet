@@ -3242,14 +3242,25 @@ pub(crate) mod tests {
 
     #[test]
     fn opening_a_clip_wakes_the_same_pending_helper() {
-        let mut a = Ahead::new("ahead-clip");
-        a.recorder.launch_ahead(Duration::from_secs(60));
-        let path = PathBuf::from("clip.mp4");
-        assert!(a.recorder.open_clip(&path).is_empty());
-        a.take_launch();
-        assert_eq!(a.starts(), 1);
-        assert!(a.recorder.ahead.is_none());
-        assert_eq!(a.next_request(), VideoRequest::OpenClip { path });
+        for (tag, external, path) in [
+            ("ahead-clip", false, "clip.mp4"),
+            ("ahead-external-clip", true, r"D:\Film clips\Una città.mp4"),
+        ] {
+            let mut a = Ahead::new(tag);
+            a.recorder.launch_ahead(Duration::from_secs(60));
+            let path = PathBuf::from(path);
+            let request = if external {
+                assert!(a.recorder.open_external_clip(&path).is_empty());
+                VideoRequest::OpenExternalClip { path }
+            } else {
+                assert!(a.recorder.open_clip(&path).is_empty());
+                VideoRequest::OpenClip { path }
+            };
+            a.take_launch();
+            assert_eq!(a.starts(), 1);
+            assert!(a.recorder.ahead.is_none());
+            assert_eq!(a.next_request(), request);
+        }
     }
 
     #[test]
@@ -3299,18 +3310,6 @@ pub(crate) mod tests {
         assert_eq!(sweep_temporary(&folder, later, &NO_FILES), 1);
         assert_eq!(fs::read(&moved).unwrap(), movie);
         fs::remove_dir_all(data).unwrap();
-    }
-
-    #[test]
-    fn an_external_clip_preserves_read_only_intent_on_a_warm_launch() {
-        let mut a = Ahead::new("ahead-external-clip");
-        a.recorder.launch_ahead(Duration::from_secs(60));
-        let path = PathBuf::from(r"D:\Film clips\Una città.mp4");
-        assert!(a.recorder.open_external_clip(&path).is_empty());
-        a.take_launch();
-        assert_eq!(a.starts(), 1);
-        assert!(a.recorder.ahead.is_none());
-        assert_eq!(a.next_request(), VideoRequest::OpenExternalClip { path });
     }
 
     #[test]
@@ -3454,17 +3453,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_partial_temporary_clip_names_the_folder_that_failed() {
-        for temporary in [true, false] {
-            let warning = finished_warning(StopReason::WriteFailed, false, temporary);
-            assert_eq!(
-                warning.map(|w| w.line),
-                Some(failed_line(StopReason::WriteFailed, temporary))
-            );
-        }
-    }
-
-    #[test]
     fn the_saved_clip_s_message_follows_why_it_stopped() {
         assert_eq!(finished_line(StopReason::User, false), None);
         assert_eq!(finished_line(StopReason::DiskFull, false), Some(DISK_FULL));
@@ -3477,11 +3465,12 @@ pub(crate) mod tests {
             finished_line(StopReason::TargetClosed, false),
             Some(TARGET_CLOSED)
         );
-        assert_eq!(failed_line(StopReason::WriteFailed, false), WRITE_FAILED);
-        assert_eq!(
-            failed_line(StopReason::WriteFailed, true),
-            WRITE_FAILED_TEMPORARY
-        );
+        for (copied, expected) in [(false, WRITE_FAILED), (true, WRITE_FAILED_TEMPORARY)] {
+            assert_eq!(
+                finished_warning(StopReason::WriteFailed, false, copied).map(|w| w.line),
+                Some(expected)
+            );
+        }
     }
 
     #[test]

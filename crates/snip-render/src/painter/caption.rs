@@ -625,13 +625,6 @@ mod tests {
         ] {
             let actual = paint(text, None);
             let expected = paint(text, Some(locale));
-            let japanese = paint(text, Some(w!("ja-JP")));
-            eprintln!(
-                "{text}: vs target {}, vs Japanese {}, between {}",
-                diff(&actual, &expected),
-                diff(&actual, &japanese),
-                diff(&expected, &japanese)
-            );
             wrong += diff(&actual, &expected);
         }
         assert_eq!(wrong, 0);

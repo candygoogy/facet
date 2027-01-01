@@ -125,42 +125,14 @@ fn sound(n: u64) -> Vec<f32> {
 #[test]
 #[ignore = "measure: needs the GPU encoder"]
 fn writer_when_the_one_kept_is_for_another_size() {
-    let pre = MediaDevice::new().unwrap();
-    let t = Instant::now();
-    assert!(warm_encoder_for(pre.device(), KEPT, FPS).unwrap());
-    let warm = t.elapsed();
-    let clip = Clip::new("other-size");
-    let t = Instant::now();
-    let w = VideoWriter::create(&clip.0, ZONE, FPS, pre.device()).unwrap();
-    let made = t.elapsed();
-    assert!(!w.reused());
-    println!(
-        "MEASURE writer case=other_size warm_ms={:.1} create_ms={:.1} kind={:?}",
-        ms(warm),
-        ms(made),
-        w.kind()
-    );
+    measure_writer("other_size", "other-size", KEPT, None, false);
 }
 
 /// The same when the writer made ahead is for the zone's size.
 #[test]
 #[ignore = "measure: needs the GPU encoder"]
 fn writer_when_the_one_kept_is_for_its_size() {
-    let pre = MediaDevice::new().unwrap();
-    let t = Instant::now();
-    assert!(warm_encoder_for(pre.device(), ZONE, FPS).unwrap());
-    let warm = t.elapsed();
-    let clip = Clip::new("same-size");
-    let t = Instant::now();
-    let w = VideoWriter::create(&clip.0, ZONE, FPS, pre.device()).unwrap();
-    let made = t.elapsed();
-    assert!(w.reused());
-    println!(
-        "MEASURE writer case=same_size warm_ms={:.1} create_ms={:.1} kind={:?}",
-        ms(warm),
-        ms(made),
-        w.kind()
-    );
+    measure_writer("same_size", "same-size", ZONE, None, true);
 }
 
 /// The helper's way since Core says what the selection records: the writer kept for the
@@ -168,22 +140,29 @@ fn writer_when_the_one_kept_is_for_its_size() {
 #[test]
 #[ignore = "measure: needs the GPU encoder"]
 fn writer_when_the_one_kept_is_made_again_for_the_selection() {
+    measure_writer("made_again", "again", KEPT, Some(ZONE), true);
+}
+
+fn measure_writer(case: &str, name: &str, first: Size, second: Option<Size>, reused: bool) {
     let pre = MediaDevice::new().unwrap();
-    let t = Instant::now();
-    assert!(warm_encoder_for(pre.device(), KEPT, FPS).unwrap());
-    let warm = t.elapsed();
-    let t = Instant::now();
-    assert!(warm_encoder_for(pre.device(), ZONE, FPS).unwrap());
-    let again = t.elapsed();
-    let clip = Clip::new("again");
+    let warm = |size| {
+        let t = Instant::now();
+        assert!(warm_encoder_for(pre.device(), size, FPS).unwrap());
+        t.elapsed()
+    };
+    let initial = warm(first);
+    let again = second.map(warm);
+    let clip = Clip::new(name);
     let t = Instant::now();
     let w = VideoWriter::create(&clip.0, ZONE, FPS, pre.device()).unwrap();
     let made = t.elapsed();
-    assert!(w.reused());
+    assert_eq!(w.reused(), reused);
+    let again = again
+        .map(|d| format!(" again_ms={:.1}", ms(d)))
+        .unwrap_or_default();
     println!(
-        "MEASURE writer case=made_again warm_ms={:.1} again_ms={:.1} create_ms={:.1} kind={:?}",
-        ms(warm),
-        ms(again),
+        "MEASURE writer case={case} warm_ms={:.1}{again} create_ms={:.1} kind={:?}",
+        ms(initial),
         ms(made),
         w.kind()
     );

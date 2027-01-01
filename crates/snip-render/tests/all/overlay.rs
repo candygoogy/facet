@@ -1972,34 +1972,6 @@ fn the_check_cross_fades_with_copy_s_glyph() {
     assert!(crate::common::glyph_contrast(&gap, glyph) < 1.1);
 }
 
-/// Writes preview pictures of the picker's check to the folder `SNIP_PICKER_PREVIEWS`, at
-/// 150 % on the made-up desktop: per theme, the bar with Copy's glyph, with the check, and
-/// three frames of the cross-fade (40, 120 and 170 ms in). The editor's are written by
-/// `editor_controls`' picker test. Run by hand with `--run-ignored only`.
-#[test]
-#[ignore = "writes preview pictures for a person to look at"]
-fn picker_check_previews() {
-    let Some(dir) = std::env::var_os("SNIP_PICKER_PREVIEWS").map(std::path::PathBuf::from) else {
-        return;
-    };
-    std::fs::create_dir_all(&dir).unwrap();
-    for (dark, theme) in [(false, "light"), (true, "dark")] {
-        let write = |name: String, copied: bool, ms: Option<u64>| {
-            let (shown, _) = picker_bar_picture(dark, copied, ms);
-            snip_render::write_picture(&dir.join(name), &shown).unwrap();
-        };
-        write(format!("overlay-copy-{theme}.png"), false, None);
-        write(format!("overlay-check-{theme}.png"), true, None);
-        for (i, ms) in [40, 120, 170].into_iter().enumerate() {
-            write(
-                format!("overlay-fade-{}-{theme}.png", i + 1),
-                true,
-                Some(ms),
-            );
-        }
-    }
-}
-
 /// Writes preview pictures to the folder `SNIP_TOAST_PREVIEWS` at 150 %, on the synthetic
 /// desktop: per theme, the extractor's and Scan text's toasts at rest, and the extractor's
 /// at 25, 75 and 250 ms into its entrance and 85 ms into its leave. Run by hand with

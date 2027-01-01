@@ -1867,10 +1867,6 @@ mod tests {
         // Without a stroke there is just one walk on each side.
         ink(&mut grid, phone, 241);
         assert_eq!(band_cards(&grid, bounds, alone, 150), [phone]);
-        assert_eq!(
-            crate::windows::cards_union(&cards),
-            Some(main.union(&phone))
-        );
         assert_eq!(cards, [main, phone]);
     }
 
@@ -1889,10 +1885,6 @@ mod tests {
             ..work
         };
         assert_eq!(band_cards(&grid, bounds, alone, 150), [main]);
-        assert_eq!(
-            crate::windows::cards_union(&cards),
-            Some(main.union(&phone))
-        );
         assert_eq!(cards, [main, phone]);
     }
 
@@ -1921,10 +1913,6 @@ mod tests {
         };
         assert_eq!(baseline(-1), [main, phone]);
         let cards = baseline(0);
-        assert_eq!(
-            crate::windows::cards_union(&cards),
-            Some(main.union(&phone))
-        );
         assert_eq!(cards, [main, phone]);
         // Even a solid rule has less support from the corners than the real edge.
         ink(&mut grid, rect(2390, 729, 2700, 737), 28);

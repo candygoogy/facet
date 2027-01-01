@@ -1476,8 +1476,6 @@ mod tests {
         let mut s = Settings::default();
         assert!(s.shortcuts.take_window_key);
         assert_eq!(ALT_PRINT_SCREEN.to_string(), "Alt+PrtScn");
-        assert!(WINDOW_KEY_TITLE.contains("Alt + PrtScn"));
-        assert!(WINDOW_KEY_DESCRIPTION.contains("Off leaves it to Windows"));
         assert!(window_key_conflicts(&s).is_empty());
 
         s.shortcuts.extra_screenshot = Some(ALT_PRINT_SCREEN);

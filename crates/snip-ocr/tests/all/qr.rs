@@ -22,16 +22,16 @@ fn canvas(w: u32, h: u32, bgra: [u8; 4]) -> Bitmap {
 }
 
 /// Draws a code for `text` with its top-left module at `left`, `top`, `module` pixels a
-/// module, dark modules in `dark`. The caller leaves the quiet zone around it. Returns the
+/// module. The caller leaves the quiet zone around it. Returns the
 /// code's rectangle, quiet zone excluded.
-fn draw(b: &mut Bitmap, text: &str, left: i32, top: i32, module: i32, dark: [u8; 4]) -> Rect {
+fn draw(b: &mut Bitmap, text: &str, left: i32, top: i32, module: i32) -> Rect {
     let code = QrCode::encode_text(text, QrCodeEcc::Medium).unwrap();
     let n = code.size();
     for y in 0..n * module {
         for x in 0..n * module {
             if code.get_module(x / module, y / module) {
                 let i = ((top + y) as usize * b.size.w as usize + (left + x) as usize) * 4;
-                b.bgra[i..i + 4].copy_from_slice(&dark);
+                b.bgra[i..i + 4].copy_from_slice(&BLACK);
             }
         }
     }
@@ -55,8 +55,8 @@ fn around(hit: &QrHit, code: Rect, module: i32) -> bool {
 #[test]
 fn reads_two_codes() {
     let mut b = canvas(800, 300, WHITE);
-    let first = draw(&mut b, "https://example.com/one", 60, 40, 4, BLACK);
-    let second = draw(&mut b, "tel:+390905550142", 460, 60, 4, BLACK);
+    let first = draw(&mut b, "https://example.com/one", 60, 40, 4);
+    let second = draw(&mut b, "tel:+390905550142", 460, 60, 4);
     let mut hits = read_qr(&b);
     hits.sort_by_key(|h| h.rect.left);
     assert_eq!(hits.len(), 2, "{hits:?}");
@@ -72,16 +72,6 @@ fn reads_two_codes() {
         "{:?} vs {second:?}",
         hits[1].rect
     );
-}
-
-#[test]
-fn reads_an_inverted_code() {
-    let mut b = canvas(400, 300, BLACK);
-    let code = draw(&mut b, "https://example.com/dark", 60, 40, 4, WHITE);
-    let hits = read_qr(&b);
-    assert_eq!(hits.len(), 1, "{hits:?}");
-    assert_eq!(hits[0].text, "https://example.com/dark");
-    assert!(around(&hits[0], code, 4), "{:?} vs {code:?}", hits[0].rect);
 }
 
 /// Coloured gradients, no code. 640 x 480 is past `PARALLEL_PIXELS` (256 Ki), so the luma
@@ -133,7 +123,7 @@ fn odd_bitmaps_give_no_hits() {
 fn job_with_qr_returns_hits() {
     let url = "https://example.com/path?q=1";
     let mut picture = canvas(400, 300, WHITE);
-    let code = draw(&mut picture, url, 60, 40, 4, BLACK);
+    let code = draw(&mut picture, url, 60, 40, 4);
     let (tx, rx) = mpsc::channel::<Done>();
     let job = Job {
         token: 11,

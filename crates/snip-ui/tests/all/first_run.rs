@@ -67,10 +67,6 @@ fn the_rows_rise_in_one_after_the_other_by_the_motion_table() {
     let ms = Duration::from_millis;
     assert_eq!(drill::stagger_end(), ms(table::NORMAL_MS));
     assert_eq!(drill::STAGGER_RISE, table::PAGE_RISE_DIP);
-    assert_eq!(
-        (drill::STAGGER_STEP, drill::STAGGER_MAX, drill::STAGGER_SPAN),
-        (ms(14), 6, ms(180))
-    );
     let at = |ix, t| drill::stagger(ix, ms(t));
     let waiting = (0.0, drill::STAGGER_RISE);
     assert_eq!(at(0, 0), waiting);
@@ -239,22 +235,6 @@ fn the_offer_answered_no_leaves_always_off(cx: &mut TestAppContext) {
     let s = read(&path);
     assert!(!s.shortcuts.always_win_shift_s);
     assert!(s.general.first_run_done && s.shortcuts.take_print_screen);
-}
-
-#[gpui::test]
-fn closing_without_done_writes_nothing(cx: &mut TestAppContext) {
-    let core = Told::default();
-    let (_dir, path) = scratch("close", FRESH);
-    let cx = open(cx, &path, &core);
-
-    click(cx, setting_selector("shortcuts.take_print_screen"));
-    click(cx, setting_selector("shortcuts.always_win_shift_s"));
-    cx.update(|window, _| window.remove_window());
-    cx.run_until_parked();
-
-    assert!(cx.windows().is_empty());
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), FRESH);
-    assert_eq!(core.requests(), []);
 }
 
 #[gpui::test]

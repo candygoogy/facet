@@ -682,20 +682,6 @@ mod tests {
     }
 
     #[test]
-    fn the_link_feasibility_recorded_opens_the_overlay_in_the_remembered_mode() {
-        // Recorded in the feasibility round: the link Windows opens for Win+Shift+S over an administrator window.
-        assert_eq!(
-            parse_screenclip_uri("ms-screenclip:///?source=HotKey"),
-            Some(ClipRequest {
-                kind: ClipKind::Screenshot,
-                shortcut: Some(Shortcuts::default().screenshot),
-                mode: None,
-                delay_seconds: 0,
-            })
-        );
-    }
-
-    #[test]
     fn only_a_windows_shortcut_can_select_a_rebound_tool() {
         for (link, key) in [
             ("ms-screenclip:///?source=HotKey", Some("Win+Shift+S")),
@@ -725,6 +711,11 @@ mod tests {
     #[test]
     fn links_name_their_kind_mode_and_delay() {
         let p = |s| parse_screenclip_uri(s).unwrap();
+        let hotkey = p("ms-screenclip:///?source=HotKey");
+        assert_eq!(
+            (hotkey.kind, hotkey.mode, hotkey.delay_seconds),
+            (ClipKind::Screenshot, None, 0)
+        );
         assert_eq!(
             p("ms-screenclip:?source=TextExtractorHotKey").kind,
             ClipKind::TextExtractor

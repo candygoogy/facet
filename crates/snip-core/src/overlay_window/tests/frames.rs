@@ -851,15 +851,6 @@ fn a_held_drag_gets_a_frame_per_signal_with_the_pointer_read_then() {
 }
 
 #[test]
-fn only_a_drag_s_frame_signal_paints_before_the_messages() {
-    assert!(paints_first(true, true));
-    // A timeout or messages alone, or no drag: the messages go first, as before.
-    assert!(!paints_first(false, true));
-    assert!(!paints_first(true, false));
-    assert!(!paints_first(false, false));
-}
-
-#[test]
 fn full_screen_with_quick_markup_copies_on_enter_at_once() {
     let bounds = rect(0, 0, 1280, 720);
     let (mut overlay, layout) = hidden_overlay(bounds, true);

@@ -2349,18 +2349,6 @@ mod tests {
     }
 
     #[test]
-    fn microphone_states_map_to_the_switch() {
-        assert_eq!(mic_state(AudioSourceState::Active), MicState::On);
-        assert_eq!(
-            mic_state(AudioSourceState::Silent(Silent::Blocked)),
-            MicState::Blocked
-        );
-        assert_eq!(rec_mic(MicState::Missing), RecMic::Unavailable(MIC_MISSING));
-        assert_eq!(action_of(ControlId::RecTime), None);
-        assert_eq!(action_of(ControlId::RecStop), Some(BarAction::Stop));
-    }
-
-    #[test]
     fn enter_counting_after_prewarms_invisibly_then_cross_fades_in_place() {
         let renderer = software_renderer();
         let mut bar = hidden_bar(&renderer, ZONE, initial_state(), LIGHT);

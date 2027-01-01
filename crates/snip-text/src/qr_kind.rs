@@ -578,6 +578,7 @@ mod tests {
             "tel:555\"x",
             "tel:555;phone-context=x",
             "tel:555;ext=",
+            "tel:123;ext=1 <any other text>",
             "tel:5551234567890123456789012345",
             "",
         ] {
@@ -668,6 +669,11 @@ mod tests {
             Some("https://xn--mnchen-3ya.example/stadt")
         );
         assert_eq!(t.label, "https://xn--mnchen-3ya.example/stadt");
+        let t = qr_target("https://www.p\u{0430}ypal.com/signin");
+        assert_eq!(t.kind, QrKind::Link);
+        assert!(t.label.is_ascii() && t.label.starts_with("https://www.xn--"));
+        assert!(t.label.ends_with(".com/signin"));
+        assert_eq!(t.open.as_deref(), Some(t.label.as_str()));
         let long = format!("https://a-rather-long-host-name.example/{}", "p".repeat(80));
         let label = qr_label(&long);
         assert_eq!(label.chars().count(), 60);

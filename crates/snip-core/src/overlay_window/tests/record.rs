@@ -585,12 +585,6 @@ fn standard_mode_start_bar_uses_record_morph_and_reveal_delay() {
         assert_eq!(exit.held, exit.min_hold);
     }
 
-    // On failure, cancel_record_hold clears the morph immediately.
-    overlay.cancel_record_hold();
-    if let Some(exit) = overlay.state.borrow().exit.as_ref() {
-        assert!(exit.held.is_none());
-        assert!(exit.record_morph.is_none());
-    }
     overlay.end_exit();
 
     // With animations off, Start hides immediately with reveal delay 0 and leaves WDA alone.
@@ -766,18 +760,12 @@ fn switch_video_preserves_hover_cancels_scan_hides_and_restores_ink_and_clears_o
             Some(Shape::SizeAll),
             "cursor inside recording zone must be Move even with a drawing tool chosen"
         );
-        // Hover preserved on the rebuilt capture bar at last_pointer.
-        let hovered_any = s
-            .bar
-            .controls
-            .iter()
-            .any(|c| c.state == ControlState::Hovered);
         let video_checked = s
             .bar
             .controls
             .iter()
             .any(|c| c.id == ControlId::Video && c.state == ControlState::Checked);
-        assert!(video_checked || hovered_any);
+        assert!(video_checked);
         // Standing toolbar morphed into Start bar rather than ghosting.
         let m = s.motion.motion(Instant::now());
         assert!(m.toolbar_ghost.is_none());

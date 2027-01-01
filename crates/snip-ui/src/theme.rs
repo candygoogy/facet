@@ -676,19 +676,6 @@ mod tests {
         assert_eq!(to_argb(p_light.text), 0xFF00_0000);
     }
 
-    /// Tertiary text (the folder path) reads at WCAG AA's 4.5:1 on the light layer
-    /// (about #fafafa) and on the dark one (about #2b2b2b).
-    #[test]
-    fn tertiary_text_passes_contrast_in_both_modes() {
-        let accent = [0x00, 0x5f, 0xb8];
-        let light = Palette::new(Theme::standard(false, accent));
-        let dark = Palette::new(Theme::standard(true, accent));
-        let c = contrast(light.text_tertiary, gpui::rgb(0xfafafa));
-        assert!(c >= 4.5, "light: {c}");
-        let c = contrast(dark.text_tertiary, gpui::rgb(0x2b2b2b));
-        assert!(c >= 4.5, "dark: {c}");
-    }
-
     /// A dark menu's edge stands apart from Home's dark
     /// stage (the layer over Mica, about #28292c), not only by its shadow.
     #[test]

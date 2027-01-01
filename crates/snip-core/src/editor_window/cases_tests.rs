@@ -594,7 +594,7 @@ fn spotlight_four_lights_edge_repeat_and_clear_in_editor() {
 }
 
 #[test]
-fn spotlight_scan_text_reads_dimmed_words_and_redacts_black_box_under_light() {
+fn spotlight_output_keeps_redactions_and_preserves_the_original_picture() {
     let pic = solid(200, 100, [200, 180, 160, 255]);
     let e = hidden_editor(Arc::clone(&pic), None, false);
     // Light covers the right half; left half is dimmed. Black box sits inside the light.
@@ -614,20 +614,8 @@ fn spotlight_scan_text_reads_dimmed_words_and_redacts_black_box_under_light() {
     assert_eq!(out.pixel(105, 10), Some([200, 180, 160, 255]));
     assert_eq!(out.pixel(20, 20), Some([80, 72, 64, 255]));
 
-    // Scan text reads the original un-dimmed picture (so dimmed words stay readable),
-    // while covered words under the black box are still marked redacted by Document objects.
     let s = e.state.borrow();
     assert!(Arc::ptr_eq(&s.picture, &pic));
-    let job = snip_ocr::Job {
-        token: 1,
-        picture: Arc::clone(&s.picture),
-        crop: s.markup.doc.crop(),
-        opened_picture: s.text.opened_picture,
-        qr: false,
-    };
-    let scan_input = job.part().unwrap();
-    // Dimmed region in output is still full brightness in OCR input.
-    assert_eq!(scan_input.pixel(20, 20), Some([200, 180, 160, 255]));
 }
 
 #[test]

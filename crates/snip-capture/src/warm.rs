@@ -278,10 +278,13 @@ mod tests {
         let mut set = WarmSet::default();
         set.push(1, rect(0, 1920), "left");
         set.push(2, rect(1920, 3840), "right");
+        assert_eq!(set.take(7, rect(0, 1920)), None);
         assert_eq!(set.take(2, rect(1920, 3840)), Some("right"));
         assert_eq!(set.take(2, rect(1920, 3840)), None);
         assert_eq!(set.len(), 1);
         assert_eq!(set.take(1, rect(0, 1920)), Some("left"));
+        set.push(1, rect(0, 1920), "left");
+        assert_eq!(set.take(1, rect(0, 2560)), None);
         assert_eq!(set.len(), 0);
     }
 
@@ -300,20 +303,5 @@ mod tests {
             "old session still owns the output"
         );
         assert!(set.take(2, rect(1920, 3840)).is_some());
-    }
-
-    #[test]
-    fn a_monitor_that_moved_or_changed_size_gets_no_session() {
-        let mut set = WarmSet::default();
-        set.push(1, rect(0, 1920), ());
-        assert_eq!(set.take(7, rect(0, 1920)), None);
-        assert_eq!(
-            set.len(),
-            1,
-            "an unrelated monitor leaves the session alone"
-        );
-        // Same handle, other bounds: the layout changed after the session was made.
-        assert_eq!(set.take(1, rect(0, 2560)), None);
-        assert_eq!(set.len(), 0);
     }
 }

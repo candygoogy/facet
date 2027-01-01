@@ -1470,7 +1470,11 @@ pub(crate) mod tests {
             for x in 0..w {
                 let at = ((y * w + x) * 4) as usize;
                 let px = if y < BAND_ROWS as u32 {
-                    [0, 0, 0, 0] // transparent -> white
+                    if x < 16 {
+                        [0, 0, 128, 128]
+                    } else {
+                        [0, 0, 0, 0]
+                    }
                 } else if y < BAND_ROWS as u32 * 2 {
                     [20, 40, 220, 255] // opaque red
                 } else {
@@ -1488,6 +1492,14 @@ pub(crate) mod tests {
         assert!(top[..3].iter().all(|&c| c >= 245), "top {top:?}");
         assert!(mid[2] >= 200 && mid[0] <= 40, "mid {mid:?}");
         assert!(bot[0] >= 200 && bot[2] <= 40, "bot {bot:?}");
+        let jpg = crate::open_picture_bytes(&encode_jpg(&b, 100)).unwrap();
+        for (x, want) in [(8, [127, 127, 255, 255]), (32, [255; 4])] {
+            let got = jpg.pixel(x, 8).unwrap();
+            assert!(
+                got.into_iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 3),
+                "{got:?}"
+            );
+        }
     }
 
     #[test]

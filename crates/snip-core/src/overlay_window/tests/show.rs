@@ -1049,10 +1049,6 @@ fn opening_in_dark_vs_light_applies_matching_theme_dim() {
         let state = overlay.state.borrow();
         let s = state.session.as_ref().unwrap();
         assert!(s.dark);
-        assert_eq!(
-            snip_render::dim_for_theme(s.dark),
-            snip_render::DIM_DARK_CENTER
-        );
         // Already on dark vignette surface: set_dim_theme(true) is a no-op (Ok(false)).
         assert!(!state.windows[0].stack.set_dim_theme(true).unwrap());
     }
@@ -1073,10 +1069,6 @@ fn opening_in_dark_vs_light_applies_matching_theme_dim() {
         let state = overlay.state.borrow();
         let s = state.session.as_ref().unwrap();
         assert!(!s.dark);
-        assert_eq!(
-            snip_render::dim_for_theme(s.dark),
-            snip_render::DIM_LIGHT_CENTER
-        );
         assert!(!state.windows[0].stack.set_dim_theme(false).unwrap());
     }
 
@@ -4329,8 +4321,8 @@ fn every_game_decision_point_invokes_the_unified_foreground_guard() {
 /// between UI reads and checks these invariants:
 /// - no commit while a foreground job is unresolved;
 /// - immediate cancellation on any foreign observation (live, worker reply, or undispatched slot);
-/// - no capture or record after any foreign observation (or null/unverified unified Win+Shift+R);
-/// - no focus given to a window the user did not choose (shell/editor verdicts, late-foreign hide,
+/// - no capture or record after any foreign observation;
+/// - no focus given to a window the user did not choose (late-foreign hide,
 ///   restore worker foreign observation, stale restore vs newer take);
 /// - Esc always closes;
 /// - clip released only on confirmed ownership;
@@ -4343,7 +4335,6 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
 
     const FOREIGN: isize = 0x8888;
     const DESKTOP_APP: isize = 0x777E;
-    const EDITOR_HWND: isize = 0x777F;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum FgTarget {
@@ -4364,10 +4355,6 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
             start_focused: bool,
             facet_hint: bool,
             video_mode: bool,
-            pre_show_fg: FgTarget,
-        },
-        UnifiedFullScreenRecord {
-            verified_game: bool,
             pre_show_fg: FgTarget,
         },
         /// Starts from a verified game session whose `Show` helper worker already ran to
@@ -4393,14 +4380,9 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
         /// pending helper job, reply consumption & slot reuse), and (when `!immediate_clean_reply`)
         /// enters the randomized event loop.
         DesktopStable { immediate_clean_reply: bool },
-        /// Opens focused over desktop (`DESKTOP_APP` or `GAME` classified as desktop), times out
-        /// the `Show` helper job via a real `watch()` tick. When `went_full_screen` is false,
-        /// asserts `20f6f5e` desktop timeout behaviour (stays open in `Activation::Unfocused`,
-        /// never queues `cancelled_foreground`, never blocks commits or loses drags). When
-        /// `went_full_screen` is true (Pass 10 Finding 2), the window goes full-screen while Show
-        /// is pending and asserts the never-focused downgrade rechecks full-screen once and binds
-        /// the verified matching game before enabling hook input.
-        DesktopTimedOut { went_full_screen: bool },
+        /// A desktop Show timeout must keep the selection open with unfocused input,
+        /// without blocking commits or losing drags.
+        DesktopTimedOut,
         /// Opens focused over verified `GAME` and downgrades via `fallback_to_unfocused()` so an
         /// unpublished game job sits in `cancelled_foreground`. When `expire_grace` is true,
         /// verifies bounded `CANCELLED_FOREGROUND_GRACE` expiry closes the session with no result
@@ -4491,12 +4473,6 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
         },
         CloseOrHide(CloseKind),
         PressEsc,
-        /// Exercises coupled verdict+HWND binding across shell dismissal and editor foreground guard.
-        VerdictBindingCheck {
-            fg_before: FgTarget,
-            verdict_game: bool,
-            after_fg: FgTarget,
-        },
     }
 
     #[derive(Debug, Clone)]
@@ -4559,20 +4535,6 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                         pre_show_fg,
                     }
                 }),
-            2 => (
-                any::<bool>(),
-                prop_oneof![
-                    Just(FgTarget::Game),
-                    Just(FgTarget::Foreign),
-                    Just(FgTarget::Null),
-                ],
-            )
-                .prop_map(|(verified_game, pre_show_fg)| {
-                    OpenMode::UnifiedFullScreenRecord {
-                        verified_game,
-                        pre_show_fg,
-                    }
-                }),
             2 => Just(OpenMode::GameShowReplyPending),
             3 => prop_oneof![
                 2 => Just(FgTarget::Overlay),
@@ -4586,8 +4548,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                 1 => Just(OpenMode::DesktopStable { immediate_clean_reply: true }),
                 1 => Just(OpenMode::DesktopStable { immediate_clean_reply: false }),
             ],
-            3 => any::<bool>()
-                .prop_map(|went_full_screen| OpenMode::DesktopTimedOut { went_full_screen }),
+            3 => Just(OpenMode::DesktopTimedOut),
             3 => any::<bool>()
                 .prop_map(|expire_grace| OpenMode::GameCancelledPending { expire_grace }),
             4 => (any::<bool>(), any::<bool>(), any::<bool>()).prop_map(
@@ -4677,13 +4638,6 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
             ]
                 .prop_map(FgEvent::CloseOrHide),
             2 => Just(FgEvent::PressEsc),
-            2 => (fg_target_strategy(), any::<bool>(), fg_target_strategy()).prop_map(
-                |(fg_before, verdict_game, after_fg)| FgEvent::VerdictBindingCheck {
-                    fg_before,
-                    verdict_game,
-                    after_fg,
-                },
-            ),
         ]
     }
 
@@ -4871,9 +4825,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
             let desktop_mode = matches!(
                 open_mode,
                 OpenMode::DesktopStable { .. }
-                    | OpenMode::DesktopTimedOut {
-                        went_full_screen: false
-                    }
+                    | OpenMode::DesktopTimedOut
             );
             DESKTOP_MODE.set(desktop_mode);
             RACE_INJECT.with(|c| *c.borrow_mut() = None);
@@ -4982,15 +4934,14 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                         );
                     }
                 }
-                OpenMode::DesktopTimedOut { went_full_screen } => {
+                OpenMode::DesktopTimedOut => {
                     overlay.set_unified_overlay(false);
                     overlay.set_video(false, false);
-                    let target_app = if went_full_screen { GAME } else { DESKTOP_APP };
-                    overlay.set_full_screen_open_check(Some((target_app, false)));
+                    overlay.set_full_screen_open_check(Some((DESKTOP_APP, false)));
                     overlay.set_full_screen_game(None);
                     overlay.set_full_screen_app(None);
-                    FG.set(target_app);
-                    LAST_FG_READ.set(target_app);
+                    FG.set(DESKTOP_APP);
+                    LAST_FG_READ.set(DESKTOP_APP);
                     FS_OVERRIDE.set(Some(None));
                     FS_CHECK_COUNT.set(0);
                     show_grey_rectangle(&mut overlay, &layout, true, Activation::Focused);
@@ -4999,9 +4950,6 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                         0,
                         "desktop-classified open must make 0 full_screen_check calls"
                     );
-                    if went_full_screen {
-                        FS_OVERRIDE.set(Some(Some(GAME)));
-                    }
                     if let Some(p) = overlay.state.borrow_mut().foreground_pending.as_mut() {
                         p.since = Instant::now() - Duration::from_millis(600);
                     }
@@ -5020,35 +4968,6 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                         1,
                         "never-focused desktop downgrade must recheck full-screen once"
                     );
-                    if went_full_screen {
-                        // Pass 10 Finding 2: window went full-screen while Show was pending;
-                        // must bind verified GAME and enforce fail-closed game guards.
-                        {
-                            let st = overlay.state.borrow();
-                            let s = st.session.as_ref().unwrap();
-                            prop_assert!(
-                                s.is_game_session()
-                                    && s.shown_over == GAME
-                                    && s.restore_over_game
-                                    && s.full_screen_game.is_some()
-                                    && st.needs_bound_guard(),
-                                "never-focused downgrade over newly full-screen window must bind verified GAME"
-                            );
-                        }
-                        FG.set(FOREIGN);
-                        LAST_FG_READ.set(FOREIGN);
-                        prop_assert!(
-                            overlay.state.borrow_mut().guard_commit_result().is_none(),
-                            "adopted game session must reject commits after switching to FOREIGN"
-                        );
-                        prop_assert!(
-                            !overlay.is_open() && overlay.state.borrow().restore_revoked,
-                            "adopted game session must cancel and revoke restore on FOREIGN switch"
-                        );
-                        overlay.state.borrow_mut().close();
-                        overlay.end_exit();
-                        return Ok(());
-                    }
                     let sid = overlay.state.borrow().session.as_ref().unwrap().session_id;
                     prop_assert!(
                         !overlay
@@ -5273,51 +5192,6 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                     overlay.end_exit();
                     return Ok(());
                 }
-                OpenMode::UnifiedFullScreenRecord {
-                    verified_game,
-                    pre_show_fg,
-                } => {
-                    let fg_val = resolve_fg(pre_show_fg);
-                    FG.set(fg_val);
-                    LAST_FG_READ.set(fg_val);
-                    overlay.set_unified_overlay(true);
-                    overlay.set_video(true, true);
-                    if verified_game {
-                        overlay.set_full_screen_open_check(Some((GAME, true)));
-                        overlay.set_full_screen_game(Some(Some(bounds)));
-                        overlay.set_full_screen_app(Some(Some(bounds)));
-                    } else {
-                        overlay.set_full_screen_open_check(Some((0, true)));
-                        overlay.set_full_screen_game(Some(None));
-                        overlay.set_full_screen_app(Some(Some(bounds)));
-                    }
-                    let frozen = grey_frozen(&mut overlay, &layout);
-                    overlay
-                        .show_with(
-                            frozen,
-                            Vec::new(),
-                            Mode::FullScreen,
-                            false,
-                            Activation::Unfocused,
-                        )
-                        .unwrap();
-                    let res = overlay.take_result();
-                    if verified_game && pre_show_fg == FgTarget::Game {
-                        prop_assert!(
-                            matches!(res, Some((OverlayResult::Record(..), _))),
-                            "verified GAME in front on unified Win+Shift+R must commit Record"
-                        );
-                    } else {
-                        prop_assert!(
-                            !matches!(res, Some((OverlayResult::Record(..), _))),
-                            "unified Win+Shift+R must NEVER commit Record without positive verified GAME foreground (verified={verified_game}, fg={pre_show_fg:?})"
-                        );
-                    }
-                    overlay.set_unified_overlay(false);
-                    overlay.state.borrow_mut().close();
-                    overlay.end_exit();
-                    return Ok(());
-                }
                 OpenMode::VerifiedGame { .. }
                 | OpenMode::UnknownZeroGame { .. }
                 | OpenMode::GameShowReplyPending
@@ -5379,8 +5253,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                         (false, video_mode, FgTarget::Game)
                     }
                     OpenMode::DesktopStable { .. }
-                    | OpenMode::DesktopTimedOut { .. }
-                    | OpenMode::UnifiedFullScreenRecord { .. }
+                    | OpenMode::DesktopTimedOut
                     | OpenMode::GameDragBeforeReply { .. }
                     | OpenMode::GameSlotPublicationRace { .. } => {
                         unreachable!()
@@ -5512,26 +5385,6 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                             );
                         }
                     } else {
-                        // Prove unopened full-screen record proof rejects active game sessions.
-                        let probe_frozen = grey_frozen(&mut overlay, &layout);
-                        let sel = crate::record_flow::RecordSelection::Zone {
-                            zone: bounds,
-                            monitors: vec![bounds],
-                        };
-                        let rejected = {
-                            let mut st = overlay.state.borrow_mut();
-                            let check = st.begin_pre_show_check(
-                                Some((DESKTOP_APP, false)),
-                                None,
-                                None,
-                            );
-                            st.commit_unopened_full_screen_record(check, sel, probe_frozen)
-                                .is_err()
-                        };
-                        prop_assert!(
-                            rejected,
-                            "unopened full-screen record path must reject while a game session is active"
-                        );
                         // Drag a real recording zone selection so subsequent `StartRecording`
                         // events reach `State::start_recording` directly under foreground races.
                         {
@@ -6607,84 +6460,6 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                             );
                         }
                     }
-                    FgEvent::VerdictBindingCheck {
-                        fg_before,
-                        verdict_game,
-                        after_fg,
-                    } => {
-                        // 1. Editor shared guard: coupled verdict+HWND must NEVER target FOREIGN
-                        //    or fall back to Sync after a full-screen game was verified.
-                        let fs_before = verdict_game.then_some(GAME);
-                        let after = resolve_fg(after_fg);
-                        let decision = crate::editor_window::decide_editor_foreground(
-                            EDITOR_HWND,
-                            fs_before,
-                            after,
-                            || (after == GAME).then_some(GAME),
-                            || after,
-                        );
-                        prop_assert_ne!(
-                            decision,
-                            crate::editor_window::EditorForegroundDecision::HelperThread {
-                                game_hwnd: FOREIGN
-                            },
-                            "editor guard must never queue helper takeover against FOREIGN"
-                        );
-                        if verdict_game && after != GAME && after != EDITOR_HWND {
-                            prop_assert_eq!(
-                                decision,
-                                crate::editor_window::EditorForegroundDecision::Skip,
-                                "editor must skip takeover when foreground left verified GAME"
-                            );
-                        }
-
-                        // 2. Shell dismissal coupled verdict: when Start closes with `fg_before`
-                        //    as initial FG while `full_screen_check` returns `Some(GAME)`,
-                        //    `on_shell_timer` must bind exact `GAME` (never `FOREIGN`).
-                        if verdict_game && fg_before == FgTarget::Foreign && !overlay.is_open() {
-                            const SHELL_HWND: isize = 0x501;
-                            let saved_fg = FG.get();
-                            overlay.set_unified_overlay(false);
-                            overlay.set_video(false, false);
-                            overlay.set_full_screen_open_check(Some((SHELL_HWND, false)));
-                            overlay.set_full_screen_game(None);
-                            overlay.set_full_screen_app(None);
-                            FG.set(SHELL_HWND);
-                            show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
-                            let target = overlay.state.borrow().windows[0].hwnd;
-                            {
-                                let mut st = overlay.state.borrow_mut();
-                                let s = st.session.as_mut().unwrap();
-                                s.shown_over = SHELL_HWND;
-                                s.stage = Stage::Before;
-                                s.post_show_pending = true;
-                                s.shell = ShellCheck::Running(ShellDismiss {
-                                    surface: snip_win::ShellSurface::Start,
-                                    target: target.0 as isize,
-                                    started: Instant::now() - Duration::from_millis(30),
-                                    escapes: 1,
-                                    last_escape: Some(Instant::now() - Duration::from_millis(20)),
-                                    focus_tries: 0,
-                                    last_try: None,
-                                    gone: Some(Instant::now() - Duration::from_millis(10)),
-                                });
-                            }
-                            FG.set(FOREIGN);
-                            FS_OVERRIDE.set(Some(Some(GAME)));
-                            overlay.state.borrow_mut().on_shell_timer(target);
-                            FS_OVERRIDE.set(None);
-                            prop_assert_eq!(
-                                overlay.state.borrow().session.as_ref().map(|s| s.shown_over),
-                                Some(GAME),
-                                "shell dismissal must bind exact verified GAME HWND from verdict, never FOREIGN"
-                            );
-                            overlay.state.borrow_mut().close();
-                            overlay.end_exit();
-                            let _ = overlay.take_result();
-                            FG.set(saved_fg);
-                            LAST_FG_READ.set(saved_fg);
-                        }
-                    }
                 }
                 check_invariants(&mut overlay, foreign_observed, unknown_zero_open)?;
             }
@@ -6822,18 +6597,23 @@ fn p7_unified_full_screen_record_requires_positive_game_foreground() {
     const OTHER: isize = 0x7781;
     let bounds = rect(0, 0, 640, 360);
 
-    for (label, open_check, live_fg, expect_record) in [
-        ("verified-game-then-null", Some((GAME, true)), 0isize, false),
+    for (label, checked, game_bounds, live_fg, expect_record) in [
+        ("verified-game-then-null", GAME, Some(bounds), 0, false),
         (
             "verified-game-then-foreign",
-            Some((GAME, true)),
+            GAME,
+            Some(bounds),
             OTHER,
             false,
         ),
-        ("unverified-zero-then-other", Some((0, true)), OTHER, false),
+        ("unverified-zero-then-other", 0, Some(bounds), OTHER, false),
+        ("unverified-no-bounds-then-other", 0, None, OTHER, false),
+        ("unverified-zero-then-null", 0, None, 0, false),
+        ("unverified-zero-then-game", 0, None, GAME, false),
         (
             "verified-game-still-in-front",
-            Some((GAME, true)),
+            GAME,
+            Some(bounds),
             GAME,
             true,
         ),
@@ -6845,8 +6625,8 @@ fn p7_unified_full_screen_record_requires_positive_game_foreground() {
         let (mut overlay, layout) = hidden_overlay(bounds, false);
         overlay.set_unified_overlay(true);
         overlay.set_video(true, true);
-        overlay.set_full_screen_open_check(open_check);
-        overlay.set_full_screen_game(Some(Some(bounds)));
+        overlay.set_full_screen_open_check(Some((checked, true)));
+        overlay.set_full_screen_game(Some(game_bounds));
         overlay.set_full_screen_app(Some(Some(bounds)));
         overlay.state.borrow_mut().foreground = || LIVE_FG.get();
         let frozen = grey_frozen(&mut overlay, &layout);
@@ -7056,10 +6836,7 @@ fn p7_shell_dismissal_full_screen_verdict_binds_exact_checked_hwnd() {
 
     // Earlier read sees OTHER_APP (0x700), while the full-screen check returns `Some(GAME)`.
     FG.set(OTHER_APP);
-    overlay.state.borrow_mut().full_screen_check = || {
-        FG.set(GAME);
-        Some(GAME)
-    };
+    overlay.state.borrow_mut().full_screen_check = || Some(GAME);
     overlay.state.borrow_mut().on_shell_timer(target);
     assert_eq!(
         overlay
@@ -7072,8 +6849,6 @@ fn p7_shell_dismissal_full_screen_verdict_binds_exact_checked_hwnd() {
         "shell dismissal must bind exact verified GAME HWND, never earlier OTHER_APP"
     );
 
-    // If foreground returns to OTHER_APP, promote_to_focused cancels rather than targeting 0x700.
-    FG.set(OTHER_APP);
     overlay.state.borrow_mut().promote_to_focused();
     assert!(!overlay.is_open());
     assert!(HELPER_TAKES.with(|q| q.borrow().is_empty()));

@@ -595,6 +595,8 @@ fn one_question_install_honours_a_manual_windows_dismissal_in_flight() {
         p.app.run_pending();
         assert_eq!(p.withdrawn.try_recv().unwrap(), 1);
         assert!(picture.upgrade().is_none() && !p.app.waiting.recovery.card_open());
+        p.click(1, Click::SaveElsewhere);
+        assert!(p.jobs.try_recv().is_err());
         assert_eq!(p.prepare_update(), snip_ipc::Reply::Ok);
     }
 }
@@ -1778,18 +1780,6 @@ fn quit_does_not_ask_a_locked_editor() {
     p.app.set_locked(false);
     p.app.serve_editors();
     assert!(p.app.editors[0].asking());
-}
-
-#[test]
-fn explicit_windows_dismissal_releases_the_banner_and_picture() {
-    let mut p = SaveProbe::new();
-    let picture = p.copy(1);
-    p.fail_to_windows(1).receipt.take().unwrap().submitted();
-    p.app.windows_failure_ended(1, true);
-    assert!(picture.upgrade().is_none());
-    assert_eq!(p.withdrawn.try_recv().unwrap(), 1);
-    p.click(1, Click::SaveElsewhere);
-    assert!(p.jobs.try_recv().is_err());
 }
 
 #[test]

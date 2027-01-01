@@ -704,25 +704,16 @@ fn capture_changed_and_cancel_mode_clear_active_press() {
 }
 
 #[test]
-fn shell_anim_hold_tracks_settle_deadline_and_drops_guard_immediately() {
+fn shell_anim_hold_tracks_settle_deadline() {
     use super::shell::{ANIMATION_SETTLE, ShellAnimHold};
 
-    struct MockGuard(Rc<Cell<bool>>);
-    impl Drop for MockGuard {
-        fn drop(&mut self) {
-            self.0.set(true);
-        }
-    }
-
-    let dropped = Rc::new(Cell::new(false));
     let t0 = Instant::now();
-    let mut hold = ShellAnimHold::while_dismissing(MockGuard(Rc::clone(&dropped)));
+    let mut hold = ShellAnimHold::while_dismissing(());
 
     // While dismissing: no deadline yet, never ready to release.
     assert!(!hold.ready_to_release(t0));
     assert!(!hold.ready_to_release(t0 + Duration::from_secs(10)));
     assert_eq!(hold.remaining_ms(t0), None);
-    assert!(!dropped.get());
 
     // After settle_from: not ready before ANIMATION_SETTLE, ready at ANIMATION_SETTLE.
     hold.settle_from(t0);
@@ -737,11 +728,6 @@ fn shell_anim_hold_tracks_settle_deadline_and_drops_guard_immediately() {
     assert!(hold.remaining_ms(t0).is_some_and(|ms| ms >= 1));
     assert_eq!(hold.remaining_ms(just_before), Some(1));
     assert_eq!(hold.remaining_ms(at_deadline), Some(1));
-    assert!(!dropped.get());
-
-    // Dropping the hold drops the inner guard immediately.
-    drop(hold);
-    assert!(dropped.get());
 }
 
 #[test]

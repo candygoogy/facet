@@ -3291,20 +3291,15 @@ mod tests {
     }
 
     #[test]
-    fn an_explorer_launch_is_a_separate_read_only_request() {
-        let path = r"D:\Film clips\Una città.mp4";
-        assert_eq!(
-            parse_args(&["external-clip".into(), path.into()]),
-            Ok(Launch::ExternalClip(PathBuf::from(path)))
-        );
-        assert!(parse_args(&["external-clip".into(), path.into(), "record".into()]).is_err());
-    }
-
-    #[test]
     fn the_command_line_is_read() {
         let a = |s: &[&str]| parse_args(&s.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
         assert_eq!(a(&["record"]), Ok(Launch::Record));
-        assert!(a(&["record", "--standby"]).is_err());
+        let path = r"D:\Film clips\Una città.mp4";
+        assert_eq!(
+            a(&["external-clip", path]),
+            Ok(Launch::ExternalClip(PathBuf::from(path)))
+        );
+        assert!(a(&["external-clip", path, "record"]).is_err());
         assert_eq!(
             a(&["clip", r"C:\v\a.mp4"]),
             Ok(Launch::Clip(PathBuf::from(r"C:\v\a.mp4")))
@@ -3423,26 +3418,6 @@ mod tests {
     }
 
     #[test]
-    fn recorder_errors_map_to_their_reasons() {
-        assert_eq!(reason_of(&MediaError::TargetGone), StopReason::TargetClosed);
-        assert_eq!(reason_of(&MediaError::TooSmall), StopReason::TooSmall);
-        assert_eq!(reason_of(&MediaError::DisplayLost), StopReason::DisplayLost);
-        assert_eq!(reason_of(&MediaError::DiskFull), StopReason::DiskFull);
-        assert_eq!(
-            reason_of(&MediaError::Disk("full".into())),
-            StopReason::WriteFailed
-        );
-        assert_eq!(
-            reason_of(&MediaError::Encoder("x".into())),
-            StopReason::EncoderFailed
-        );
-        assert_eq!(
-            reason_of(&MediaError::NoMediaFeatures),
-            StopReason::NoMediaFeatures
-        );
-    }
-
-    #[test]
     fn should_run_frame_gates_win32_message_wakeups_while_animating() {
         use windows::Win32::Foundation::WAIT_OBJECT_0;
 
@@ -3542,6 +3517,23 @@ mod tests {
                     Cmd::Failed(StopReason::EncoderFailed),
                 ),
                 (Err(MediaError::DiskFull), Cmd::Failed(StopReason::DiskFull)),
+                (
+                    Err(MediaError::TargetGone),
+                    Cmd::Failed(StopReason::TargetClosed),
+                ),
+                (Err(MediaError::TooSmall), Cmd::Failed(StopReason::TooSmall)),
+                (
+                    Err(MediaError::DisplayLost),
+                    Cmd::Failed(StopReason::DisplayLost),
+                ),
+                (
+                    Err(MediaError::Disk("full".into())),
+                    Cmd::Failed(StopReason::WriteFailed),
+                ),
+                (
+                    Err(MediaError::NoMediaFeatures),
+                    Cmd::Failed(StopReason::NoMediaFeatures),
+                ),
                 (Err(MediaError::TooShort), Cmd::TooShort),
                 (Ok(kept.clone()), Cmd::Finished(kept)),
             ] {
@@ -3597,21 +3589,6 @@ mod tests {
         assert!(q.waiting() && session.to_review().is_some());
         assert!(q.answer(false));
         assert_eq!(rx.try_recv(), Ok(VideoReply::Ok));
-    }
-
-    #[test]
-    fn an_ordinary_stop_on_a_worker_still_finishes_the_clip_for_review() {
-        let mut event = None;
-        let stop = stop_worker(
-            4,
-            StopKind::Finish,
-            (),
-            |()| Ok(summary()),
-            |()| panic!("ordinary Stop must finish the clip for review"),
-            |e| event = Some(e),
-        );
-        stop();
-        assert!(matches!(event, Some(Event::Stopped(4, Ok(_)))));
     }
 
     #[test]

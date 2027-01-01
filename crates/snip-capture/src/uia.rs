@@ -1072,7 +1072,7 @@ mod tests {
     fn looks_into_offscreen_groups_spend_visits_and_stop_at_their_allowance() {
         // Every child of the root is an offscreen Group with `k` offscreen children: the
         // walk looks at PEEKS of those in all, then passes the rest over at a visit each.
-        for k in [1, 15, 16, 40] {
+        for k in [0, 1, 15, 16, 40] {
             for groups in [1_000, 100_000] {
                 let reads = Cell::new(0usize);
                 let looked = Cell::new(0usize);
@@ -1100,9 +1100,11 @@ mod tests {
                 )
                 .unwrap();
                 let visits = reads.get() + looked.get();
-                assert_eq!(looked.get(), PEEKS, "{groups} of {k}");
-                assert_eq!(visits, (groups + PEEKS).min(MAX_VISITS), "{groups} of {k}");
-                assert_eq!(result.truncated, groups + PEEKS > MAX_VISITS);
+                let peeks = if k == 0 { 0 } else { PEEKS };
+                assert!(result.parts.is_empty());
+                assert_eq!(looked.get(), peeks, "{groups} of {k}");
+                assert_eq!(visits, (groups + peeks).min(MAX_VISITS), "{groups} of {k}");
+                assert_eq!(result.truncated, groups + peeks > MAX_VISITS);
                 // One look can put a check off, never leave one out.
                 assert!(
                     checks.get() >= visits / (CLOCK_BATCH + PEEK),
@@ -1485,34 +1487,5 @@ mod tests {
         let mut raw = [pane, content];
         correct_host_bounds(&mut raw, frame, &[], 150);
         assert_eq!(raw[0].rect, logical);
-    }
-
-    #[test]
-    fn offscreen_elements_are_read_once_per_visit() {
-        let reads = Cell::new(0usize);
-        let result = walk(
-            &0usize,
-            None,
-            |&id: &usize| {
-                if id == 0 {
-                    Some((1usize..201).map(Some))
-                } else {
-                    Some((0usize..0).map(Some))
-                }
-            },
-            |_elem, check_offscreen| {
-                reads.set(reads.get() + 1);
-                if check_offscreen {
-                    ReadPart::OffscreenGroup
-                } else {
-                    ReadPart::Skip
-                }
-            },
-            |_| false,
-            || false,
-        )
-        .unwrap();
-        assert!(result.parts.is_empty());
-        assert_eq!(reads.get(), 200);
     }
 }

@@ -711,14 +711,7 @@ pub fn title_of(w: &WindowInfo) -> Cow<'_, str> {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    static TITLE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 fn title(h: HWND) -> String {
-    #[cfg(test)]
-    TITLE_READS.set(TITLE_READS.get() + 1);
     let mut buf = [0u16; 256];
     // SAFETY: the stack buffer is valid for its slice length, which the call is given.
     // Reading directly into a 256-code-unit stack buffer avoids a second Win32 call
@@ -752,12 +745,11 @@ mod tests {
     use super::*;
     use crate::fixtures::rect;
 
-    /// The snapshot reads no title before the first frame; [`title_of`] reads the one asked
-    /// for, from the window itself (nothing here prints a title).
+    /// A listed window starts with an empty title. [`title_of`] uses a supplied
+    /// title or asks the window for one.
     #[test]
-    fn the_snapshot_reads_no_title_and_title_of_reads_one() {
+    fn listed_windows_start_untitled_and_title_of_prefers_a_supplied_title() {
         use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
-        TITLE_READS.set(0);
         // SAFETY: a hidden window of a system class on this thread, destroyed below.
         let hwnd = unsafe {
             CreateWindowExW(
@@ -777,9 +769,8 @@ mod tests {
         }
         .unwrap();
         let listed = listed_window(hwnd.0 as usize as u64, rect(0, 0, 10, 10));
-        assert_eq!(TITLE_READS.get(), 0);
+        assert!(listed.title.is_empty());
         assert_eq!(title_of(&listed), "facet-title-test");
-        assert_eq!(TITLE_READS.get(), 1);
         let carried = WindowInfo {
             title: "given".into(),
             ..listed

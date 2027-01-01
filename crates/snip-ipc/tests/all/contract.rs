@@ -140,16 +140,11 @@ fn v013_core_requests_decode_to_expected_values() {
     ];
 
     for (raw, expected) in cases {
+        check_core_frame(&encode_request(&expected), raw);
         assert_eq!(
             CoreProtocol::decode_request(raw.as_bytes()),
-            Ok(expected.clone()),
-            "CoreProtocol::decode_request failed for {raw}"
-        );
-        let body = check_core_frame(&encode_request(&expected), raw);
-        assert_eq!(
-            decode_request(&body),
             Ok(expected),
-            "decode_request failed for {raw}"
+            "CoreProtocol::decode_request failed for {raw}"
         );
     }
 }
@@ -232,16 +227,11 @@ fn v013_core_replies_decode_to_expected_values() {
     ];
 
     for (raw, expected) in cases {
+        check_core_frame(&encode_reply(&expected), raw);
         assert_eq!(
             CoreProtocol::decode_reply(raw.as_bytes()),
-            Ok(expected.clone()),
-            "CoreProtocol::decode_reply failed for {raw}"
-        );
-        let body = check_core_frame(&encode_reply(&expected), raw);
-        assert_eq!(
-            decode_reply(&body),
             Ok(expected),
-            "decode_reply failed for {raw}"
+            "CoreProtocol::decode_reply failed for {raw}"
         );
     }
 }

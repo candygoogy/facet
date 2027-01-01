@@ -1,12 +1,8 @@
 //! The recording job's checks and the helper's messages.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use std::path::{Path, PathBuf};
 
-use snip_ipc::{
-    JobError, PixelRect, Protocol, RecordJob, Target, VideoProtocol, VideoRequest, validate,
-};
+use snip_ipc::{JobError, PixelRect, RecordJob, Target, validate};
 
 const FOLDER: &str = r"D:\Videos\Screen Recordings";
 const DATA: &str = r"D:\Data\Facet";
@@ -124,40 +120,16 @@ fn zone_outside_its_monitor_is_refused() {
     }
 }
 
-#[track_caller]
-fn decode_start(start: &serde_json::Value) -> RecordJob {
-    let body = serde_json::to_vec(start).unwrap();
-    let VideoRequest::Start { job } = VideoProtocol::decode_request(&body).unwrap() else {
-        panic!("expected Start for {start}");
-    };
-    job
-}
-
-#[test]
-fn quiet_game_reads_as_false_when_absent_and_roundtrips_true() {
-    let mut start = serde_json::to_value(VideoRequest::Start {
-        job: RecordJob {
-            quiet_game: true,
-            ..job()
-        },
-    })
-    .unwrap();
-    assert_eq!(start["job"]["target"]["type"], "Zone");
-    assert_eq!(start["job"]["from_start_bar"], true);
-    assert_eq!(start["job"]["bar_reveal_delay_ms"], 0);
-    assert_eq!(start["job"]["quiet_game"], true);
-    assert!(decode_start(&start).quiet_game);
-
-    start["job"].as_object_mut().unwrap().remove("quiet_game");
-    assert!(!decode_start(&start).quiet_game);
-}
-
 #[test]
 fn clip_path_rejects_quotes_illegal_windows_chars_and_verbatim_traversal() {
     let folder = Path::new(FOLDER);
     for bad in [
         r#"D:\Videos\Screen Recordings\a" /e,calc.exe "b.mp4"#,
-        r"D:\Videos\Screen Recordings\clip<1>.mp4",
+        r#"D:\Videos\Screen Recordings\clip"1.mp4"#,
+        r"D:\Videos\Screen Recordings\clip<1.mp4",
+        r"D:\Videos\Screen Recordings\clip>1.mp4",
+        "D:\\Videos\\Screen Recordings\\clip\x01.mp4",
+        "D:\\Videos\\Screen Recordings\\clip\x1f.mp4",
         r"D:\Videos\Screen Recordings\clip|1.mp4",
         r"D:\Videos\Screen Recordings\clip*1.mp4",
         r"D:\Videos\Screen Recordings\clip?1.mp4",

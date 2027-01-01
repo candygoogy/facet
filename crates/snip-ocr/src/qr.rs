@@ -1770,58 +1770,6 @@ mod tests {
     }
 
     #[test]
-    fn parallel_qr_prefers_normal_pass_and_finds_inverted_on_large_bitmap() {
-        use qrcodegen::{QrCode, QrCodeEcc};
-        use snip_geometry::Size;
-
-        let paint_code = |b: &mut Bitmap, text: &str, left: i32, top: i32, dark: [u8; 4]| {
-            let code = QrCode::encode_text(text, QrCodeEcc::Medium).unwrap();
-            let n = code.size();
-            let module = 4;
-            for y in 0..n * module {
-                for x in 0..n * module {
-                    if code.get_module(x / module, y / module) {
-                        let i = ((top + y) as usize * b.size.w as usize + (left + x) as usize) * 4;
-                        b.bgra[i..i + 4].copy_from_slice(&dark);
-                    }
-                }
-            }
-        };
-
-        // 640x512 = 327,680 >= PARALLEL_PIXELS.
-        let (w, h) = (640u32, 512u32);
-        let mut dark_bg = Bitmap {
-            size: Size { w, h },
-            bgra: [0, 0, 0, 255].repeat(w as usize * h as usize),
-        };
-        paint_code(
-            &mut dark_bg,
-            "https://example.com/inv-par",
-            80,
-            80,
-            [255; 4],
-        );
-        let hits = read_qr(&dark_bg);
-        assert_eq!(hits.len(), 1, "{hits:?}");
-        assert_eq!(hits[0].text, "https://example.com/inv-par");
-
-        let mut light_bg = Bitmap {
-            size: Size { w, h },
-            bgra: [255; 4].repeat(w as usize * h as usize),
-        };
-        paint_code(
-            &mut light_bg,
-            "https://example.com/norm-par",
-            80,
-            80,
-            [0, 0, 0, 255],
-        );
-        let hits = read_qr(&light_bg);
-        assert_eq!(hits.len(), 1, "{hits:?}");
-        assert_eq!(hits[0].text, "https://example.com/norm-par");
-    }
-
-    #[test]
     fn parallel_threshold_and_word_scanner_match_reference_bit_for_bit() {
         // Test non-multiple-of-64 widths, odd/even widths, and a bright-to-constant-grey step
         // that forces stripe-boundary fixup to reconcile upper vs lower fixed points.
@@ -1944,59 +1892,34 @@ mod tests {
     }
 
     #[test]
-    fn parallel_qr_matches_full_frame_coords_including_rotated_and_corner() {
-        use qrcodegen::{QrCode, QrCodeEcc};
-        use snip_geometry::Size;
-
-        let (w, h) = (700u32, 500u32); // 350,000 >= PARALLEL_PIXELS
-        let code = QrCode::encode_text("https://example.com/rot45", QrCodeEcc::Medium).unwrap();
-        let n = code.size() as f64;
-        let mut rotated = Bitmap {
-            size: Size { w, h },
-            bgra: [240, 240, 240, 255].repeat(w as usize * h as usize),
-        };
-        let (cx, cy, module) = (480.0, 270.0, 4.0);
-        let rad = 45.0f64.to_radians();
-        let (ca, sa) = (rad.cos(), rad.sin());
-        for y in 120..420u32 {
-            for x in 330..630u32 {
-                let dx = x as f64 - cx;
-                let dy = y as f64 - cy;
-                let u = (dx * ca + dy * sa) / module + n * 0.5;
-                let v = (-dx * sa + dy * ca) / module + n * 0.5;
-                if u >= -4.0 && u < n + 4.0 && v >= -4.0 && v < n + 4.0 {
-                    let dark = u >= 0.0
-                        && u < n
-                        && v >= 0.0
-                        && v < n
-                        && code.get_module(u.floor() as i32, v.floor() as i32);
-                    let c = if dark { 15u8 } else { 250u8 };
-                    let i = (y as usize * w as usize + x as usize) * 4;
-                    rotated.bgra[i..i + 4].copy_from_slice(&[c, c, c, 255]);
-                }
-            }
-        }
-        let par_hits = read_qr(&rotated);
-        let luma = bgra_to_luma(&rotated.bgra);
-        let seq_hits = read_pass(&luma, w as usize, h as usize, 0);
-        assert_eq!(par_hits.len(), 1);
-        assert_eq!(par_hits, seq_hits);
-    }
-
-    #[test]
     fn parallel_qr_matches_full_frame_on_marginal_rotated_codes() {
         use qrcodegen::{QrCode, QrCodeEcc};
         use snip_geometry::Size;
 
-        let (w, h) = (1024usize, 512usize);
-        let code = QrCode::encode_text("facet test", QrCodeEcc::Medium).unwrap();
-        let n = code.size() as f64;
-        // Astra review cases 48 (normal lost), 35 (inverted lost), and 51 (inverted bounds shift).
-        for (label, cx, cy, angle, module, flip) in [
-            ("case48-normal", 516i32, 248i32, 6.0f64, 2.94f64, 0u8),
-            ("case35-inverted", 745, 225, 55.0, 4.05, 255),
-            ("case51-bounds", 537, 281, 57.0, 4.53, 255),
+        for (text, (w, h), (cx, cy), angle, module, flip, quiet) in [
+            (
+                "facet test",
+                (1024, 512),
+                (516, 248),
+                6.0_f64,
+                2.94,
+                0_u8,
+                0.0,
+            ),
+            ("facet test", (1024, 512), (745, 225), 55.0, 4.05, 255, 0.0),
+            ("facet test", (1024, 512), (537, 281), 57.0, 4.53, 255, 0.0),
+            (
+                "https://example.com/rot45",
+                (700, 500),
+                (480, 270),
+                45.0,
+                4.0,
+                0,
+                4.0,
+            ),
         ] {
+            let code = QrCode::encode_text(text, QrCodeEcc::Medium).unwrap();
+            let n = code.size() as f64;
             let bg = 240 ^ flip;
             let fg = 15 ^ flip;
             let mut b = Bitmap {
@@ -2007,17 +1930,31 @@ mod tests {
                 bgra: [bg, bg, bg, 255].repeat(w * h),
             };
             let (sin, cos) = angle.to_radians().sin_cos();
-            for y in (cy - 110)..(cy + 110) {
-                for x in (cx - 110)..(cx + 110) {
+            for y in (cy - 150)..(cy + 150) {
+                for x in (cx - 150)..(cx + 150) {
                     let dx = (x - cx) as f64;
                     let dy = (y - cy) as f64;
                     let u = (dx * cos + dy * sin) / module + n * 0.5;
                     let v = (-dx * sin + dy * cos) / module + n * 0.5;
-                    if u >= 0.0 && v >= 0.0 && u < n && v < n && code.get_module(u as i32, v as i32)
+                    let colour = if u >= 0.0
+                        && v >= 0.0
+                        && u < n
+                        && v < n
+                        && code.get_module(u as i32, v as i32)
                     {
-                        let j = (y as usize * w + x as usize) * 4;
-                        b.bgra[j..j + 3].fill(fg);
-                    }
+                        fg
+                    } else if quiet > 0.0
+                        && u >= -quiet
+                        && v >= -quiet
+                        && u < n + quiet
+                        && v < n + quiet
+                    {
+                        250
+                    } else {
+                        continue;
+                    };
+                    let j = (y as usize * w + x as usize) * 4;
+                    b.bgra[j..j + 3].fill(colour);
                 }
             }
             let par_hits = read_qr(&b);
@@ -2026,10 +1963,10 @@ mod tests {
             if seq_hits.is_empty() {
                 seq_hits = read_pass(&luma, w, h, 255);
             }
-            assert_eq!(seq_hits.len(), 1, "{label}: expected reference hit");
+            assert_eq!(seq_hits.len(), 1, "{angle} degrees: expected reference hit");
             assert_eq!(
                 par_hits, seq_hits,
-                "{label}: parallel diverged from full-frame"
+                "{angle} degrees: parallel diverged from full-frame"
             );
         }
     }

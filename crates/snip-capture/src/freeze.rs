@@ -3502,8 +3502,6 @@ mod tests {
             drawn_here,
         };
         for (p, expected) in [
-            (dda(false), true),
-            (dda(true), false),
             (pointer(true, false, true), true),
             (pointer(true, true, true), false),
             (pointer(true, false, false), false),

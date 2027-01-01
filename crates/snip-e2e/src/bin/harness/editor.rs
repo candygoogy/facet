@@ -1056,21 +1056,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tall_pixel_is_opaque_and_varies_across_rows_and_columns() {
-        let a = tall_pixel(0, 0);
-        let b = tall_pixel(1, 0);
-        let c = tall_pixel(0, 1);
-        let d = tall_pixel(1599, 19_999);
-        for p in [a, b, c, d] {
-            assert_eq!(p[3], 255);
-        }
-        assert_ne!(a, b);
-        assert_ne!(a, c);
-        assert_ne!(a, d);
-        assert_eq!(tall_pixel(123, 14_567), tall_pixel(123, 14_567));
-    }
-
-    #[test]
     fn tall_editor_view_fits_width_at_one_to_one_on_4k_window() {
         let client = Rect {
             left: 384,
@@ -1110,7 +1095,6 @@ mod tests {
         // Pixel (2, 1) in a 4x3 image is at index (row 1 * width 4 + col 2) = 6.
         a.bgra[6 * 4] ^= 1;
         let err = check_bitmaps_equal("diff", &a, &b).unwrap_err();
-        assert!(err.contains("(2,1)"), "{err}");
         assert_eq!(err, "diff: first pixel mismatch at (2,1)");
     }
 }

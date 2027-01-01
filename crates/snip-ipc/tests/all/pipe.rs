@@ -96,20 +96,6 @@ fn closed_within(mut client: std::fs::File, limit: Duration) -> bool {
 }
 
 #[test]
-fn request_reaches_the_handler_and_the_reply_comes_back() {
-    let name = random_name();
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let log = Arc::clone(&seen);
-    let _server = Server::listen(&name, move |r| {
-        log.lock().unwrap().push(r);
-        status()
-    })
-    .unwrap();
-    assert_eq!(send(&name, &Request::Status, 5000), Ok(status()));
-    assert_eq!(*seen.lock().unwrap(), vec![Request::Status]);
-}
-
-#[test]
 fn name_contains_session_and_user() {
     assert_eq!(pipe_name(3, "S-1-5-21-1"), r"\\.\pipe\snip-3-S-1-5-21-1");
 }
@@ -235,14 +221,6 @@ fn ten_clients_at_once() {
     for c in clients {
         assert_eq!(c.join().unwrap(), Ok(status()));
     }
-}
-
-#[test]
-fn a_name_that_exists_cannot_be_listened_on_again() {
-    // FILE_FLAG_FIRST_PIPE_INSTANCE: nobody can make Core's name first and pose as Core.
-    let name = random_name();
-    let _first = status_server(&name);
-    assert!(Server::listen(&name, |_| Reply::Ok).is_err());
 }
 
 #[test]
@@ -373,6 +351,7 @@ fn non_utf8_path_request_fails_before_sending_empty_frame() {
 
 #[test]
 fn two_servers_starting_at_once_yield_exactly_one_winner() {
+    // FILE_FLAG_FIRST_PIPE_INSTANCE: nobody can make Core's name first and pose as Core.
     use std::sync::Barrier;
 
     let name = random_name();

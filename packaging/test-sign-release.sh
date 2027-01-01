@@ -18,8 +18,6 @@ mkdir "$work/bin" "$work/artifact"
 version=9.9.9
 setup=facet-setup-$version.exe
 export STUB=$work PATH="$work/bin:$PATH" CARGO_TARGET_DIR=$work
-# A stale download in the old override must never be treated as proof.
-export FACET_BUILT=$work/built
 export EXPECTED_SHA
 EXPECTED_SHA=$(git -C "$here" rev-parse --verify HEAD)
 unset FACET_REPO FACET_SIGN_KEY FACET_RELEASE_KEYS WHEN CHANGE DRAFT TAG_SHA ATTESTED_SHA

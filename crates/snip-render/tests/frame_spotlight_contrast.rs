@@ -8,7 +8,7 @@ use snip_geometry::{Bitmap, Rect, Size, dip_to_px};
 use snip_render::contrast::{self, DESERT, NIGHT_SKY};
 use snip_render::{
     Backend, ControlId, FlyoutKind, FramePanel, Motion, RecordAction, Renderer, SpotPanel,
-    TextTools, ToolbarKind, command_row, flyout, markup_toolbar, paint_command_row, paint_flyout,
+    TextTools, ToolbarKind, command_row, flyout, markup_toolbar, paint_flyout,
 };
 
 #[test]
@@ -85,22 +85,15 @@ fn frame_and_spotlight_flyouts_follow_dark_light_and_contrast_themes() {
                     })
                     .unwrap();
                 let mut p = target.begin().unwrap();
-                p.clear(if palette.is_some() {
-                    [0, 0, 0, 255]
-                } else if dark {
-                    [32, 32, 32, 255]
-                } else {
-                    [243, 243, 243, 255]
-                });
+                p.clear([32, 32, 32, 255]);
                 let accent = if dark {
                     [247, 209, 96, 255]
                 } else {
                     [184, 103, 0, 255]
                 };
-                paint_command_row(&mut p, &row, dark, accent, None, &Motion::SETTLED);
                 paint_flyout(&mut p, fly, dark, accent, None, &Motion::SETTLED);
                 p.finish().unwrap();
-                target.read_back().unwrap()
+                target.read_back().unwrap().crop(fly.rect).unwrap()
             };
             let out = (render(&frame_fly), render(&spot_fly));
             contrast::set(None);

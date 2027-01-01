@@ -1264,58 +1264,30 @@ mod tests {
 
     #[test]
     fn knob_geometry_matches_winui3_in_both_states() {
-        for (t, expected_centre) in [(0.0_f32, 9.5_f32), (1.0_f32, 29.5_f32)] {
-            let (w_rest, h_rest, c_rest) = knob_geometry(t, 0.0, 0.0);
-            let (w_hover, h_hover, c_hover) = knob_geometry(t, 1.0, 0.0);
-            let (w_press, h_press, c_press) = knob_geometry(t, 1.0, 1.0);
-
-            assert!((w_rest - 12.0).abs() < 1e-5, "t={t}: rest width {w_rest}");
-            assert!((h_rest - 12.0).abs() < 1e-5, "t={t}: rest height {h_rest}");
+        for (t, label, grow, stretch, width, height, centre) in [
+            (0.0, "rest", 0.0, 0.0, 12.0, 12.0, 9.5),
+            (1.0, "rest", 0.0, 0.0, 12.0, 12.0, 29.5),
+            (0.0, "hover", 1.0, 0.0, 14.0, 14.0, 9.5),
+            (1.0, "hover", 1.0, 0.0, 14.0, 14.0, 29.5),
+            (0.0, "press", 1.0, 1.0, 17.0, 14.0, 11.0),
+            (1.0, "press", 1.0, 1.0, 17.0, 14.0, 28.0),
+        ] {
+            let (w, h, c) = knob_geometry(t, grow, stretch);
+            assert!((w - width).abs() < 1e-5, "t={t} {label}: width {w}");
+            assert!((h - height).abs() < 1e-5, "t={t} {label}: height {h}");
+            assert!((c - centre).abs() < 1e-5, "t={t} {label}: centre {c}");
+            let left = c - w / 2.0;
+            let right = c + w / 2.0;
             assert!(
-                (c_rest - expected_centre).abs() < 1e-5,
-                "t={t}: rest centre {c_rest} != {expected_centre}"
-            );
-
-            assert!(
-                (w_hover - 14.0).abs() < 1e-5,
-                "t={t}: hover width {w_hover}"
-            );
-            assert!(
-                (h_hover - 14.0).abs() < 1e-5,
-                "t={t}: hover height {h_hover}"
-            );
-            assert!(
-                (c_hover - expected_centre).abs() < 1e-5,
-                "t={t}: hover centre {c_hover}"
-            );
-
-            assert!(
-                (w_press - 17.0).abs() < 1e-5,
-                "t={t}: press width {w_press}"
+                left >= 1.0 && right <= TRACK_W - 1.0,
+                "t={t} {label}: [{left}, {right}] out of [1.0, {}]",
+                TRACK_W - 1.0
             );
             assert!(
-                (h_press - 14.0).abs() < 1e-5,
-                "t={t}: press height {h_press}"
+                h > 0.0 && h < TRACK_H - 2.0,
+                "t={t} {label}: height {h} out of inner track {}",
+                TRACK_H - 2.0
             );
-
-            for (label, w, h, c) in [
-                ("rest", w_rest, h_rest, c_rest),
-                ("hover", w_hover, h_hover, c_hover),
-                ("press", w_press, h_press, c_press),
-            ] {
-                let left = c - w / 2.0;
-                let right = c + w / 2.0;
-                assert!(
-                    left >= 1.0 && right <= TRACK_W - 1.0,
-                    "t={t} {label}: [{left}, {right}] out of [1.0, {}]",
-                    TRACK_W - 1.0
-                );
-                assert!(
-                    h > 0.0 && h < TRACK_H - 2.0,
-                    "t={t} {label}: height {h} out of inner track {}",
-                    TRACK_H - 2.0
-                );
-            }
         }
     }
 

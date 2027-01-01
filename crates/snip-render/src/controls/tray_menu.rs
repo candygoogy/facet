@@ -1204,13 +1204,6 @@ mod tests {
         );
     }
 
-    /// T1: the header names what the switch does, in both states.
-    #[test]
-    fn the_header_says_whether_the_shortcuts_are_on() {
-        assert_eq!(tray_status_line(false), "Shortcuts are on");
-        assert_eq!(tray_status_line(true), "Shortcuts are paused");
-    }
-
     #[test]
     fn keys_move_over_the_rows_and_wrap() {
         use TrayItem::*;

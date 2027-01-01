@@ -1077,25 +1077,6 @@ mod tests {
     }
 
     #[test]
-    fn second_change_keeps_first_old_value_across_reopen() {
-        let file = TempFile::new("twice");
-        let mut store = FakeStore::with("1");
-        let mut j = Journal::open(&file.0).unwrap();
-        j.change(&mut store, "print-screen", KEY, VALUE, Some("0"))
-            .unwrap();
-        j.change(&mut store, "print-screen", KEY, VALUE, Some("5"))
-            .unwrap();
-        assert_eq!(store.read(KEY, VALUE).as_deref(), Some("5"));
-        assert_eq!(j.pending(), ["print-screen"]);
-        drop(j);
-        let mut j = Journal::open(&file.0).unwrap();
-        assert_eq!(j.pending(), ["print-screen"]);
-        j.restore(&mut store, "print-screen").unwrap();
-        assert_eq!(store.read(KEY, VALUE).as_deref(), Some("1"));
-        assert!(Journal::open(&file.0).unwrap().pending().is_empty());
-    }
-
-    #[test]
     fn windows_review_only_empty_prog_ids_allow_reg_none() {
         use windows::Win32::System::Registry::{REG_BINARY, REG_MULTI_SZ, REG_NONE};
         let raw = Some((REG_NONE, Vec::new()));

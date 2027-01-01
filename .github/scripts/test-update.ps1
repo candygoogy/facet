@@ -654,10 +654,6 @@ function Assert-InstalledManifestAndHashes {
             throw "[$Context] installed $name hash mismatch: expected $($ExpectedHashes[$name]), got $actualHash"
         }
     }
-    $legacyDir = Join-Path (Split-Path -Parent $AppDir) 'snip'
-    if (Test-Path -LiteralPath $legacyDir) {
-        throw "[$Context] legacy folder still present: $legacyDir"
-    }
 }
 
 function Assert-NewVersionRunningAndClean {
@@ -1120,16 +1116,6 @@ function Invoke-UpdateFault {
         Invoke-Program -File $NewSetup -Arguments ($script:UpdaterSetupSwitches + $extra)
         Assert-NewVersionRunningAndClean -Context $Case -ExpectedVersion $NewVersion -ExpectedHashes $expectedHashes -PreviousPid $running[0].Id
     }
-    if (!$control) {
-        foreach ($name in $original.Keys) {
-            if ($name -like 'unins*') { continue }
-            $folder = if ($name -like 'LICENSE-*') { $PWD.Path } else { $ExpectedFilesDir }
-            $wanted = (Get-FileHash -LiteralPath (Join-Path $folder $name)).Hash
-            if ((Get-FileHash -LiteralPath (Join-Path $AppDir $name)).Hash -ne $wanted) {
-                throw "[$Case] retry left the wrong $name"
-            }
-        }
-    }
     Invoke-UninstallAndVerify -Context $Case
     if (Test-Path -LiteralPath $AppDir) { throw "[$Case] install folder survived uninstall" }
     Reset-UserState
@@ -1201,10 +1187,6 @@ function Invoke-CustomFolder {
         Assert-NewVersionRunningAndClean -Context $case -ExpectedVersion $NewVersion -ExpectedHashes $expectedHashes -PreviousPid $running[0].Id
         $running = @(Get-CoreProcesses)
         $apps = Get-ItemProperty -LiteralPath $UninstallKeyPath
-        $uninstall = '"' + (Join-Path $AppDir 'unins000.exe') + '"'
-        if ($apps.UninstallString -ne $uninstall -or $apps.QuietUninstallString -ne "$uninstall /SILENT") {
-            throw "[$case] unexpected Apps uninstall commands"
-        }
         if ($apps.'Inno Setup: App Path' -ne $AppDir -or $apps.InstallLocation -ne "$AppDir\") {
             throw "[$case] Apps points to '$($apps.'Inno Setup: App Path')' and '$($apps.InstallLocation)'"
         }

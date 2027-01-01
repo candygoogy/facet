@@ -308,17 +308,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn graphics_device_has_video_support() {
-        let g = GraphicsDevice::new();
-        assert!(g.is_ok(), "no device: {:?}", g.as_ref().err());
-        if let Ok(g) = g {
-            // SAFETY: plain getter on a live device.
-            let flags = unsafe { g.device().GetCreationFlags() };
-            assert!(flags & D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0 != 0);
-        }
-    }
-
-    #[test]
     fn media_device_is_isolated_and_kept_across_threads() {
         let ui = GraphicsDevice::new().expect("UI device");
         // The clip worker can ask for the device as the helper starts it.

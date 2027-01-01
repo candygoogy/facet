@@ -727,11 +727,8 @@ mod tests {
     }
 
     #[test]
-    fn max_image_dimension_caches_consistent_limit() {
-        let first = max_image_dimension().unwrap();
-        let second = max_image_dimension().unwrap();
-        assert_eq!(first, second);
-        assert!(first >= 1000);
+    fn recogniser_accepts_sides_of_at_least_1000_pixels() {
+        assert!(max_image_dimension().unwrap() >= 1000);
     }
 
     #[test]

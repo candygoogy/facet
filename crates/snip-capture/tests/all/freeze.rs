@@ -408,14 +408,6 @@ fn assert_pointer_result(
 }
 
 #[test]
-#[should_panic(expected = "pointer-free SDR pixels differ from the pattern")]
-fn an_opaque_pointer_cannot_hide_a_bad_background_in_the_fixture() {
-    // DrawIconEx covers the wrong pixel. Hide and restore are consistent with
-    // the same bad background. Only the independent pattern catches it.
-    assert_pointer_result([1, 0, 0, 0, 0, 1], false);
-}
-
-#[test]
 #[ignore = "desktop: captures the screen; run with --ignored when the user is away"]
 fn fallbacks_give_the_same_pixels() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);

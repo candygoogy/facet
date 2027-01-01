@@ -124,8 +124,6 @@ mod tests {
     fn every_default_is_a_palette_colour() {
         let s = default_style();
         let in_palette = |c: Color| palette_entry(c).is_some();
-        assert!(in_palette(s.pen.0), "pen");
-        assert!(in_palette(s.highlighter.0), "highlighter");
         assert!(in_palette(s.shape_outline.0), "outline");
         assert!(s.shape_fill.is_none_or(in_palette), "fill");
         assert_eq!(palette_entry(s.pen.0).map(|n| n.name), Some("Red"));

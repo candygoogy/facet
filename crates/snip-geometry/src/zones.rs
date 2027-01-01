@@ -4108,67 +4108,84 @@ mod tests {
     }
 
     #[test]
-    fn equal_area_button_under_empty_wrapper_beats_identical_sibling_pane() {
-        let btn = rect(100, 100, 140, 132);
-        // 40x32 Button under an empty wrapper, followed by an identical sibling Pane.
-        // Both emit at depth 1 after the empty wrapper is dropped; the equal-area merge
-        // must keep the Button so it stays hover-eligible by default.
-        let parts = clip_parts_to_ancestors(
-            WINDOW,
-            &[
-                raw_part(Rect::default(), None, 50_033),
-                raw_part(btn, Some(0), 50_000),
-                raw_part(btn, None, 50_033),
-            ],
-            ZoneScale::new(100),
-        );
-        assert_eq!(parts.len(), 2);
-        assert_eq!(parts[0].depth, 1);
-        assert_eq!(parts[1].depth, 1);
-
-        let scale = ZoneScale::new(100);
-        let tree = ZoneTree::at_scale(WINDOW, parts, scale);
-        let mut chain = tree.chain(point(120, 116));
-        assert_eq!(chain.len(), 2);
-        assert_eq!(
-            chain[1].control, 50_000,
-            "Button must win equal-area merge over identical sibling Pane"
-        );
-        assert!(scale.worth_default(&chain[1]));
-        let picked = ZoneLevel::default().build(&mut chain, scale);
-        assert_eq!(picked.map(|z| z.rect), Some(btn));
-        assert_eq!(picked.map(|z| z.control), Some(50_000));
-    }
-
-    #[test]
-    fn equal_area_pane_wrapping_progress_bar_keeps_progress_bar_wheel_only() {
+    fn equal_and_near_rectangles_keep_the_right_control_for_hover_and_wheel() {
+        let button = rect(100, 100, 140, 132);
+        let outer = rect(99, 99, 141, 133);
         let bar = rect(100, 100, 300, 124);
-        // 200x24 Pane wrapping an identical ProgressBar: the deeper ProgressBar must win
-        // the equal-area merge and stay wheel-only instead of letting the Pane light by default.
-        let parts = clip_parts_to_ancestors(
-            WINDOW,
-            &[raw_part(bar, None, 50_033), raw_part(bar, Some(0), 50_012)],
-            ZoneScale::new(100),
-        );
-        assert_eq!(parts.len(), 2);
-        assert_eq!(parts[0].depth, 1);
-        assert_eq!(parts[1].depth, 2);
-
         let scale = ZoneScale::new(100);
-        let tree = ZoneTree::at_scale(WINDOW, parts, scale);
-        let mut chain = tree.chain(point(200, 112));
-        assert_eq!(chain.len(), 2);
-        assert_eq!(
-            chain[1].control, 50_012,
-            "deeper ProgressBar must win equal-area merge over wrapping Pane"
-        );
-        assert!(!scale.worth_default(&chain[1]));
-        let picked = ZoneLevel::default().build(&mut chain, scale);
-        assert_eq!(
-            picked.map(|z| z.kind),
-            Some(ZoneKind::Window),
-            "wheel-only ProgressBar must not light by default"
-        );
+        for (case, raw, depths, at, bounds, winner, hover) in [
+            (
+                "button under an empty wrapper beats its sibling pane",
+                vec![
+                    raw_part(Rect::default(), None, 50_033),
+                    raw_part(button, Some(0), 50_000),
+                    raw_part(button, None, 50_033),
+                ],
+                &[1_u16, 1][..],
+                point(120, 116),
+                button,
+                50_000,
+                true,
+            ),
+            (
+                "button keeps its raw depth when merged into the near outer pane",
+                vec![
+                    raw_part(outer, None, 50_033),
+                    raw_part(Rect::default(), Some(0), 50_033),
+                    raw_part(button, Some(1), 50_000),
+                    raw_part(button, Some(0), 50_033),
+                ],
+                &[1, 2, 2][..],
+                point(120, 116),
+                outer,
+                50_000,
+                true,
+            ),
+            (
+                "progress bar inside a matching pane stays wheel-only",
+                vec![raw_part(bar, None, 50_033), raw_part(bar, Some(0), 50_012)],
+                &[1, 2][..],
+                point(200, 112),
+                bar,
+                50_012,
+                false,
+            ),
+            (
+                "later sibling pane beats a progress bar at the same depth",
+                vec![raw_part(bar, None, 50_012), raw_part(bar, None, 50_033)],
+                &[1, 1][..],
+                point(200, 112),
+                bar,
+                50_033,
+                true,
+            ),
+        ] {
+            let parts = clip_parts_to_ancestors(WINDOW, &raw, scale);
+            assert_eq!(
+                parts.iter().map(|p| p.depth).collect::<Vec<_>>(),
+                depths,
+                "{case}"
+            );
+            let tree = ZoneTree::at_scale(WINDOW, parts, scale);
+            let mut chain = tree.chain(at);
+            assert_eq!(chain.len(), 2, "{case}");
+            assert_eq!(
+                (chain[1].rect, chain[1].control),
+                (bounds, winner),
+                "{case}"
+            );
+            assert_eq!(scale.worth_default(&chain[1]), hover, "{case}");
+            let picked = ZoneLevel::default().build(&mut chain, scale);
+            if hover {
+                assert_eq!(
+                    picked.map(|z| (z.rect, z.control)),
+                    Some((bounds, winner)),
+                    "{case}"
+                );
+            } else {
+                assert_eq!(picked.map(|z| z.kind), Some(ZoneKind::Window), "{case}");
+            }
+        }
     }
 
     #[test]
@@ -4203,43 +4220,6 @@ mod tests {
         let picked_a = ZoneLevel::default().build(&mut a_only, scale);
         assert_eq!(picked_a.map(|z| z.rect), Some(btn_a));
         assert_eq!(picked_a.map(|z| z.control), Some(50_000));
-    }
-
-    #[test]
-    fn near_outer_pane_keeps_button_under_empty_wrapper_over_identical_sibling_pane() {
-        let outer = rect(99, 99, 141, 133); // 42x34
-        let inner = rect(100, 100, 140, 132); // 40x32, near outer (1 px per edge)
-        // A 42x34 Pane containing a 40x32 Button under an empty wrapper plus an identical
-        // 40x32 sibling Pane: both inner controls emit at depth 2 and merge into the near
-        // outer Pane, so the Button's greater raw UIA depth (3 vs 2) must make it win.
-        let parts = clip_parts_to_ancestors(
-            WINDOW,
-            &[
-                raw_part(outer, None, 50_033),
-                raw_part(Rect::default(), Some(0), 50_033),
-                raw_part(inner, Some(1), 50_000),
-                raw_part(inner, Some(0), 50_033),
-            ],
-            ZoneScale::new(100),
-        );
-        assert_eq!(parts.len(), 3);
-        assert_eq!(parts[0].depth, 1);
-        assert_eq!(parts[1].depth, 2);
-        assert_eq!(parts[2].depth, 2);
-
-        let scale = ZoneScale::new(100);
-        let tree = ZoneTree::at_scale(WINDOW, parts, scale);
-        let mut chain = tree.chain(point(120, 116));
-        assert_eq!(chain.len(), 2);
-        assert_eq!(chain[1].rect, outer);
-        assert_eq!(
-            chain[1].control, 50_000,
-            "Button under empty wrapper must win near-rect merge over identical sibling Pane"
-        );
-        assert!(scale.worth_default(&chain[1]));
-        let picked = ZoneLevel::default().build(&mut chain, scale);
-        assert_eq!(picked.map(|z| z.rect), Some(outer));
-        assert_eq!(picked.map(|z| z.control), Some(50_000));
     }
 
     const fn web_rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
@@ -4837,7 +4817,6 @@ mod tests {
         lit_at(doc, raw, p, 100)
     }
 
-    /// The scales every finding of the reviews is checked at.
     const SCALES: [u32; 3] = [100, 150, 200];
 
     /// A rectangle given in DIP, in physical pixels at `scale`.
@@ -4938,19 +4917,29 @@ mod tests {
                 let want = Some((sc(callout, scale), LAYOUT_GROUP));
                 assert_eq!(lit_at(doc, &raw, at, scale), want, "{scale}");
             }
-            // Related stories below: a heading and an article with the same edges.
             let related = raw.len();
-            raw.extend([
-                raw_part(web_rect(400, 800, 1200, 1300), Some(0), LAYOUT_GROUP),
-                raw_part(web_rect(400, 860, 1200, 1300), Some(related), 50_026),
-            ]);
-            for scale in SCALES {
-                let want = Some((sc(callout, scale), LAYOUT_GROUP));
-                assert_eq!(
-                    lit_at(doc, &raw, at, scale),
-                    want,
-                    "wrapped {wrapped} at {scale}"
-                );
+            for (top, wrapper) in [(860, true), (800, wrapped)] {
+                raw.truncate(related);
+                if wrapper {
+                    raw.push(raw_part(
+                        web_rect(400, 800, 1200, 1300),
+                        Some(0),
+                        LAYOUT_GROUP,
+                    ));
+                }
+                let parent = if wrapper { related } else { 0 };
+                raw.push(raw_part(
+                    web_rect(400, top, 1200, 1300),
+                    Some(parent),
+                    50_026,
+                ));
+                for scale in SCALES {
+                    assert_eq!(
+                        lit_at(doc, &raw, at, scale),
+                        Some((sc(callout, scale), LAYOUT_GROUP)),
+                        "wrapped {wrapped}, next story at {top}, scale {scale}"
+                    );
+                }
             }
         }
     }
@@ -5001,11 +4990,8 @@ mod tests {
         }
     }
 
-    // The findings of the review of 31448aab ("Recheck of 31448aab", 1 to 5, and the
-    // earlier C and E), each at 100, 150 and 200 %. A and B are in the tests above.
-
     #[test]
-    fn review_1_a_detail_sheet_over_the_feed_keeps_its_close_button() {
+    fn a_detail_sheet_over_the_feed_keeps_its_close_button() {
         let doc = web_rect(0, 80, 1600, 1000);
         let tab = web_rect(400, 80, 700, 133);
         // The close button at the sheet's right, or at its left over the tab behind it;
@@ -5040,7 +5026,7 @@ mod tests {
     }
 
     #[test]
-    fn review_2_a_single_tall_post_lights_its_text() {
+    fn a_single_tall_post_lights_its_text() {
         // The only post in the walk, taller than the page, scrolled under the tabs.
         let doc = web_rect(0, 80, 1600, 1000);
         let tab = web_rect(400, 80, 700, 133);
@@ -5068,7 +5054,7 @@ mod tests {
     }
 
     #[test]
-    fn review_3_a_tall_post_lights_whole_whatever_wraps_or_separates_the_cells() {
+    fn a_tall_post_lights_whole_whatever_wraps_or_separates_the_cells() {
         let doc = web_rect(0, 80, 1600, 1000);
         let tall = web_rect(400, 100, 1000, 800);
         // The other cell with an extra empty or same-size wrapper; a separator of 3 DIP
@@ -5119,60 +5105,7 @@ mod tests {
     }
 
     #[test]
-    fn review_4_a_story_with_a_preview_of_the_next_keeps_its_callout_lit() {
-        let doc = web_rect(0, 80, 1600, 1000);
-        let callout = web_rect(400, 600, 1200, 700);
-        // The story and the next story's preview straight under the page, or each in a
-        // wrapper of its own size, with no heading between.
-        for wrapped in [false, true] {
-            let mut raw = vec![raw_part(doc, None, 50_030)];
-            let mut story_up = 0;
-            if wrapped {
-                raw.push(raw_part(
-                    web_rect(400, -2100, 1200, 800),
-                    Some(0),
-                    LAYOUT_GROUP,
-                ));
-                story_up = raw.len() - 1;
-            }
-            raw.push(raw_part(
-                web_rect(400, -2100, 1200, 800),
-                Some(story_up),
-                50_026,
-            ));
-            let story = raw.len() - 1;
-            raw.push(raw_part(callout, Some(story), LAYOUT_GROUP));
-            raw.push(raw_part(
-                web_rect(420, 620, 1180, 680),
-                Some(story + 1),
-                50_020,
-            ));
-            let mut next_up = 0;
-            if wrapped {
-                raw.push(raw_part(
-                    web_rect(400, 800, 1200, 1300),
-                    Some(0),
-                    LAYOUT_GROUP,
-                ));
-                next_up = raw.len() - 1;
-            }
-            raw.push(raw_part(
-                web_rect(400, 800, 1200, 1300),
-                Some(next_up),
-                50_026,
-            ));
-            for scale in SCALES {
-                assert_eq!(
-                    lit_at(doc, &raw, Point { x: 800, y: 650 }, scale),
-                    Some((sc(callout, scale), LAYOUT_GROUP)),
-                    "wrapped {wrapped} at {scale}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn review_5_an_ad_of_another_width_and_a_pixel_of_jitter_keep_the_post_whole() {
+    fn an_ad_of_another_width_and_a_pixel_of_jitter_keep_the_post_whole() {
         let doc = web_rect(0, 80, 1600, 1000);
         let tall = web_rect(400, 100, 1000, 800);
         let raw = [
@@ -5195,7 +5128,7 @@ mod tests {
     }
 
     #[test]
-    fn review_c_thousands_of_nested_equal_posts_take_one_pass() {
+    fn thousands_of_nested_equal_posts_take_one_pass() {
         let doc = web_rect(0, 80, 1600, 1000);
         let mut raw = vec![raw_part(doc, None, 50_030)];
         for k in 0..3999 {
@@ -5214,7 +5147,7 @@ mod tests {
     }
 
     #[test]
-    fn review_e_skipped_posts_are_no_neighbours_of_a_story() {
+    fn skipped_posts_are_no_neighbours_of_a_story() {
         let doc = web_rect(0, 80, 1600, 1000);
         let callout = web_rect(400, 300, 1000, 400);
         // A skipped post, or a skipped wrapper holding an unskipped one, beside a story.
@@ -5319,34 +5252,6 @@ mod tests {
         let mut chain = page.chain(Point { x: 700, y: 180 });
         let lit = ZoneLevel::default().build(&mut chain, ZoneScale::new(100));
         assert_eq!(lit.map(|z| z.rect), Some(text));
-    }
-
-    #[test]
-    fn equal_area_progress_bar_followed_by_identical_sibling_pane_lights_pane_on_hover() {
-        let bar = rect(100, 100, 300, 124); // 200x24
-        // An ordinary 200x24 ProgressBar followed by an identical sibling Pane at the same
-        // raw depth: pre-f90343d8 lets the later sibling Pane win the merge and light on hover.
-        let parts = clip_parts_to_ancestors(
-            WINDOW,
-            &[raw_part(bar, None, 50_012), raw_part(bar, None, 50_033)],
-            ZoneScale::new(100),
-        );
-        assert_eq!(parts.len(), 2);
-        assert_eq!(parts[0].depth, 1);
-        assert_eq!(parts[1].depth, 1);
-
-        let scale = ZoneScale::new(100);
-        let tree = ZoneTree::at_scale(WINDOW, parts, scale);
-        let mut chain = tree.chain(point(200, 112));
-        assert_eq!(chain.len(), 2);
-        assert_eq!(
-            chain[1].control, 50_033,
-            "later identical sibling Pane must win equal-depth merge over ProgressBar"
-        );
-        assert!(scale.worth_default(&chain[1]));
-        let picked = ZoneLevel::default().build(&mut chain, scale);
-        assert_eq!(picked.map(|z| z.rect), Some(bar));
-        assert_eq!(picked.map(|z| z.control), Some(50_033));
     }
 }
 

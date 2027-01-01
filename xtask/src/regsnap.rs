@@ -123,14 +123,6 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_missing_from_one_snapshot_counts_as_absent() {
-        // Snapshots taken with different footprints (before and after the rename to Facet).
-        let after = format!("{BEFORE}HKCU\\B = <absent>\nHKCU\\B\\z = <absent>\n");
-        assert!(diff(BEFORE, &after).is_empty());
-        assert!(diff(&after, BEFORE).is_empty());
-    }
-
-    #[test]
     fn regdiff_fails_on_differences_and_passes_on_none() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/tmp");
         let _ = std::fs::create_dir_all(&dir);

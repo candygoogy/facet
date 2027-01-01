@@ -343,10 +343,7 @@ mod tests {
 
     #[test]
     fn a_timer_fires_when_armed_and_can_be_disarmed() {
-        let Some(mut t) = LatchTimer::new() else {
-            // Windows before 1803: late latching stays off.
-            return;
-        };
+        let mut t = LatchTimer::new().unwrap();
         let h = t.handle();
         // SAFETY: the timer's live handle; the waits are bounded.
         let wait = |ms| unsafe { WaitForSingleObject(h, ms) };

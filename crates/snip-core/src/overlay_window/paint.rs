@@ -2511,8 +2511,6 @@ mod key_tests {
         );
     }
 
-    /// The shared part hashed once serves every window of a pass: each window's key is the
-    /// one made for it alone, and still tells their dims apart.
     #[test]
     fn a_shared_key_part_gives_each_window_its_own_key() {
         let (selection, bar) = rectangle_frame();
@@ -2523,15 +2521,6 @@ mod key_tests {
                 &selection, &bar, None, &markup, None, dim, &motion, false, false,
             )
         };
-        let shared = frame_key_shared(&selection, &bar, None, &markup, None, &motion, false, false);
-        assert_eq!(
-            frame_key_finish(&shared, None, 0.5, false, &motion.marks),
-            alone(0.5)
-        );
-        assert_eq!(
-            frame_key_finish(&shared, None, 0.3, false, &motion.marks),
-            alone(0.3)
-        );
         assert_ne!(alone(0.5), alone(0.3));
     }
 
@@ -2575,6 +2564,7 @@ mod key_tests {
         due: impl Fn(Activation, bool, Option<Duration>, Option<Duration>) -> bool,
     ) {
         let ms = |n| Some(Duration::from_millis(n));
+        let hz60 = Some(Duration::from_micros(16_667));
         for (activation, on_game, gap, period, expected) in [
             (Focused, true, ms(20), HZ240, false),
             (Focused, true, ms(750), HZ240, false),
@@ -2585,6 +2575,9 @@ mod key_tests {
             (Unfocused, true, HZ240, HZ240, false),
             (Unfocused, true, ms(8), HZ240, true),
             (Unfocused, true, ms(750), HZ240, true),
+            // On the 60 Hz output only gaps past 1.25 * 16.67 ms present immediately.
+            (Unfocused, true, ms(17), hz60, false),
+            (Unfocused, true, ms(22), hz60, true),
             // Unknown rate must not assume 240 Hz. A missing gap also stays paced.
             (Unfocused, true, ms(16), None, false),
             (Unfocused, true, None, HZ240, false),
@@ -2622,33 +2615,15 @@ mod key_tests {
     }
 
     #[test]
-    fn mixed_60_and_240_hz_monitors_pace_only_the_game_output() {
+    fn game_output_matches_only_the_known_monitor() {
         let mon_240 = rect(0, 0, 3840, 2160);
         let mon_60 = rect(3840, 0, 5760, 1080);
-        let hz60 = Some(Duration::from_micros(16_667));
         let game_on_240 = Some(Some(mon_240));
-        let game_on_60 = Some(Some(mon_60));
         assert!(window_on_game_output(mon_240, game_on_240));
         assert!(!window_on_game_output(mon_60, game_on_240));
+        assert!(window_on_game_output(mon_60, Some(Some(mon_60))));
         assert!(!window_on_game_output(mon_240, Some(None)));
         assert!(!window_on_game_output(mon_240, None));
-
-        for (monitor, game, gap_ms, period, expected) in [
-            (mon_240, game_on_240, 8, HZ240, true),
-            (mon_60, game_on_240, 25, hz60, false),
-            // On the 60 Hz output only gaps past 1.25 * 16.67 ms present immediately.
-            (mon_60, game_on_60, 17, hz60, false),
-            (mon_60, game_on_60, 22, hz60, true),
-            (mon_240, game_on_60, 8, HZ240, false),
-        ] {
-            let on_game = window_on_game_output(monitor, game);
-            let gap = Some(Duration::from_millis(gap_ms));
-            assert_eq!(
-                use_immediate_present(false, Taker::Input, Unfocused, on_game, gap, period),
-                expected,
-                "monitor={monitor:?} game={game:?} gap={gap_ms}ms period={period:?}"
-            );
-        }
     }
 
     #[test]

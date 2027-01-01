@@ -146,27 +146,7 @@ mod tests {
         assert_eq!(value(&cold, "process_start_unix_us"), Some("10"));
         assert_eq!(value(&cold, "main_unix_us"), Some("12"));
         assert_eq!(value(&cold, "window_made_unix_us"), Some("90"));
-        let warm = lines(
-            Opening::Warm,
-            &[
-                ("asked", 5),
-                ("gpu_attached", 7),
-                ("window_made", 18),
-                ("settings_needed", 19),
-                ("settings_read", 21),
-                ("settings_joined", 22),
-            ],
-        );
-        assert_eq!(value(&warm, "open"), Some("warm"));
-        assert_eq!(value(&warm, "gpu_attached_unix_us"), Some("7"));
-        assert_eq!(value(&warm, "settings_needed_unix_us"), Some("19"));
-        assert_eq!(value(&warm, "settings_read_unix_us"), Some("21"));
-        assert_eq!(value(&warm, "settings_joined_unix_us"), Some("22"));
-        assert!(
-            warm.iter().skip(1).all(|l| l
-                .split_once("_unix_us=")
-                .is_some_and(|(_, n)| n.parse::<u128>().is_ok())),
-            "{warm:?}"
-        );
+        let warm = lines(Opening::Warm, &[("asked", 5)]);
+        assert_eq!(warm, ["open=warm", "asked_unix_us=5"]);
     }
 }

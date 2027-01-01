@@ -260,36 +260,22 @@ fn a_review_is_known_at_the_stop() {
     ));
 }
 
-/// Quiet game recordings suppress automatic post-Stop review (leaving `opened: false`)
-/// and still drive the full countdown/recording/pause/stop state machine cleanly even when
-/// `countdown` is enabled and no chrome windows are created.
 #[test]
-fn quiet_game_suppresses_review_and_runs_state_machine_smoothly() {
-    let quiet = RecordJob {
-        review: true,
-        quiet_game: true,
-        ..job(true)
-    };
-    let mut s = count_down(quiet);
-    assert_eq!(
-        s.on(Cmd::Pause),
-        Ok(RecState::Paused {
-            elapsed_ms: 0,
-            mic: MicState::Off,
-        })
+fn quiet_game_suppresses_review_after_stop() {
+    let mut s = start(
+        RecordJob {
+            review: true,
+            quiet_game: true,
+            ..job(false)
+        },
+        0,
     );
-    assert_eq!(s.on(Cmd::Resume), Ok(recording(0)));
-    assert_eq!(s.on(Cmd::Stop), Ok(RecState::Finishing));
-    assert!(!s.will_review(), "quiet game jobs never pre-open review");
-    assert_eq!(
-        s.on(Cmd::Finished(summary())),
-        Ok(finished_state(StopReason::User))
-    );
+    s.on(Cmd::Prepared).unwrap();
+    s.on(Cmd::Stop).unwrap();
+    assert!(!s.will_review());
+    s.on(Cmd::Finished(summary())).unwrap();
     assert_eq!(s.to_review(), None);
-    assert!(matches!(
-        s.opened(),
-        RecState::Finished { opened: false, .. }
-    ));
+    assert_eq!(s.opened(), finished_state(StopReason::User));
 }
 
 /// A user-stopped recording whose Finalize failed because the disk filled (or writing

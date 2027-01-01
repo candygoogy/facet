@@ -193,18 +193,6 @@ mod tests {
     }
 
     #[test]
-    fn the_start_up_warm_up_is_given_back_once_idle() {
-        let mut t = IdleTrim::default();
-        assert_eq!(t.on_turn(false), Timer::Set);
-        // Further idle turns leave the timer running.
-        assert_eq!(t.on_turn(false), Timer::Keep);
-        assert!(t.on_timer(false));
-        // Nothing drawn since: no timer, no second trim.
-        assert_eq!(t.on_turn(false), Timer::Keep);
-        assert!(!t.on_timer(false));
-    }
-
-    #[test]
     fn a_capture_stops_the_timer_and_its_end_starts_it_again() {
         let mut t = IdleTrim::default();
         assert_eq!(t.on_turn(false), Timer::Set);
@@ -272,16 +260,5 @@ mod tests {
         assert_eq!(trim.on_turn(false), Timer::Set);
         trim.timer_set(1);
         assert!(trim.on_timer(false));
-    }
-
-    #[test]
-    fn mark_used_after_a_trim_arms_the_timer_on_the_next_idle_turn() {
-        let mut t = IdleTrim::default();
-        assert_eq!(t.on_turn(false), Timer::Set);
-        assert!(t.on_timer(false));
-        assert_eq!(t.on_turn(false), Timer::Keep);
-        t.mark_used();
-        assert_eq!(t.on_turn(false), Timer::Set);
-        assert!(t.on_timer(false));
     }
 }

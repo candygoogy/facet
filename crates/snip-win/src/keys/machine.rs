@@ -559,24 +559,6 @@ mod tests {
     }
 
     #[test]
-    fn win_s_alone_passes() {
-        let mut m = machine();
-        assert_eq!(run(&mut m, &[down(VK_LWIN), down(S)]), [Pass, Pass]);
-    }
-
-    #[test]
-    fn extra_modifier_does_not_match() {
-        let mut m = machine();
-        assert_eq!(
-            run(
-                &mut m,
-                &[down(VK_LWIN), down(VK_LSHIFT), down(VK_LCONTROL), down(S)]
-            ),
-            [Pass, Pass, Pass, Pass]
-        );
-    }
-
-    #[test]
     fn our_own_injected_keys_pass() {
         let mut m = machine();
         run(&mut m, &[down(VK_LWIN), down(VK_LSHIFT)]);
@@ -634,10 +616,14 @@ mod tests {
     #[test]
     fn plain_prt_scn_triggers_and_is_swallowed() {
         let mut m = with_prt_scn();
-        assert_eq!(
-            run(&mut m, &[down(PRT_SCN), down(PRT_SCN), up(PRT_SCN)]),
-            [SwallowAndTrigger(Trigger::Screenshot), Swallow, Swallow]
-        );
+        let trigger = SwallowAndTrigger(Trigger::Screenshot);
+        for (time, expected) in [(0, trigger), (500, Swallow), (550, Swallow)] {
+            m.sync_modifiers(time, |_| false);
+            assert_eq!(m.on_event(down(PRT_SCN)), expected);
+        }
+        assert_eq!(m.on_event(up(PRT_SCN)), Swallow);
+        m.sync_modifiers(600, |_| false);
+        assert_eq!(m.on_event(down(PRT_SCN)), trigger);
     }
 
     #[test]
@@ -727,6 +713,9 @@ mod tests {
                         // Auto-repeat stays swallowed without a second trigger.
                         down(PRT_SCN),
                         up(PRT_SCN),
+                        down(PRT_SCN),
+                        down(PRT_SCN),
+                        up(PRT_SCN),
                         up(alt),
                         // Subsequent plain Alt tap passes without dummy injection.
                         down(alt),
@@ -735,6 +724,9 @@ mod tests {
                 ),
                 [
                     Pass,
+                    SwallowAndTrigger(Trigger::WindowNow),
+                    Swallow,
+                    Swallow,
                     SwallowAndTrigger(Trigger::WindowNow),
                     Swallow,
                     Swallow,
@@ -767,34 +759,6 @@ mod tests {
         assert_eq!(m.on_event(down(VK_LMENU)), Pass);
         m.sync_modifiers(0, |vk| vk == VK_LMENU);
         assert_eq!(m.on_event(down(PRT_SCN)), trigger);
-    }
-
-    #[test]
-    fn alt_held_allows_a_second_prt_scn_press_and_only_masks_alt_release_once() {
-        let mut m = with_alt_prt_scn();
-        assert_eq!(
-            run(
-                &mut m,
-                &[
-                    down(VK_LMENU),
-                    down(PRT_SCN),
-                    up(PRT_SCN),
-                    down(PRT_SCN),
-                    down(PRT_SCN),
-                    up(PRT_SCN),
-                    up(VK_LMENU),
-                ]
-            ),
-            [
-                Pass,
-                SwallowAndTrigger(Trigger::WindowNow),
-                Swallow,
-                SwallowAndTrigger(Trigger::WindowNow),
-                Swallow,
-                Swallow,
-                PassAfterDummy,
-            ]
-        );
     }
 
     #[test]

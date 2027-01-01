@@ -2510,42 +2510,6 @@ mod tests {
             1
         );
         assert!(pc_landed.passes());
-
-        // 4) Older trace without `idle_qpc`: MUST stay counted (no positive evidence).
-        let mut old_csv = String::from(
-            "window,frame,signal_qpc,guard_next_vblank_qpc,guard_check_qpc,guard_waited,\
-             guard_until_qpc,paint_start_qpc,present_done_qpc,commit_done_qpc,present_id,\
-             present_count,present_refresh_count,sync_refresh_count,sync_qpc,\
-             comp_next_frame_qpc,kind,marks_begun_qpc,marks_painted_qpc,highlight,\
-             layers_only,sync_interval\n\
-             # session qpc_freq=10000000\n",
-        );
-        for (idx, &t) in times.iter().enumerate() {
-            let commit_ms = if idx == 10 {
-                40.0
-            } else if idx == 11 {
-                close
-            } else {
-                t - p + 0.5
-            };
-            let hl = u8::from(idx == 11);
-            old_csv.push_str(&format!(
-                "0,{idx},,,,,,{},{},{},,,,,,,free,,,{hl},1,\n",
-                qpc(commit_ms - 0.1),
-                "",
-                qpc(commit_ms),
-            ));
-        }
-        let old_hover: Vec<Vec<HoverFrame>> = frame_trace(&old_csv)
-            .iter()
-            .flat_map(|s| s.hover_frames(to_ms))
-            .collect();
-        let mut pc_old = late_frames(&times, &[], &[(0.0, 200.0)], &[], p);
-        assert_eq!(
-            pc_old.excuse_nothing_due(&times, &[crossing], &old_hover, p),
-            0
-        );
-        assert!(!pc_old.passes());
     }
 
     #[test]
@@ -2606,6 +2570,7 @@ mod tests {
         // An older file, without the column: every frame a drag of the selection's.
         let sessions = frame_trace(&old);
         assert_eq!(sessions.len(), 1);
+        assert!(sessions[0].rows.iter().all(|r| r.idle_qpc.is_none()));
         assert!(sessions[0].rows.iter().all(|r| r.kind == TraceKind::Select));
         // The same frames from a markup stroke vouch as those of a drag of the selection,
         // and so do a window's frames of both kinds together: one swap chain.

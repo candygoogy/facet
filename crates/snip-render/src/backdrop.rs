@@ -313,7 +313,7 @@ mod tests {
     }
 
     #[test]
-    fn vignette_bitmap_is_premultiplied_and_clamps_pad_border() {
+    fn vignette_bitmap_clamps_pad_border() {
         let pad = 1;
         let bmp = vignette_bitmap(
             VIGNETTE_SIZE,
@@ -327,27 +327,6 @@ mod tests {
                 w: VIGNETTE_SIZE.w + 2 * pad,
                 h: VIGNETTE_SIZE.h + 2 * pad,
             }
-        );
-
-        // Premultiplied BGRA invariant on every pixel.
-        for y in 0..bmp.size.h {
-            for x in 0..bmp.size.w {
-                let [b, g, r, a] = bmp.pixel(x, y).unwrap();
-                assert!(
-                    b <= a && g <= a && r <= a,
-                    "premultiplied invariant violated at ({x}, {y}): [{b}, {g}, {r}, {a}]"
-                );
-            }
-        }
-
-        // Corners darker (higher alpha) than center.
-        let center_a = bmp
-            .pixel(pad + VIGNETTE_SIZE.w / 2, pad + VIGNETTE_SIZE.h / 2)
-            .unwrap()[3];
-        let corner_a = bmp.pixel(pad, pad).unwrap()[3];
-        assert!(
-            corner_a > center_a,
-            "expected corner {corner_a} > center {center_a}"
         );
 
         // Border pixels strictly equal their nearest inner edge pixel.

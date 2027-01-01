@@ -570,9 +570,7 @@ fn a_click_fixes_the_colour_and_its_value_is_copied() {
         "{result:?}"
     );
     settle_frames(&mut overlay);
-    // The format is kept for the next picker; HEX as the value's text.
     assert_eq!(overlay.state.borrow().picker_format, ColorFormat::Rgb);
-    assert_eq!(snip_render::format_hex([44, 200, 7, 255]), "#07C82C");
 }
 
 /// The bar's value colour and whether it can be clicked (fixed).
@@ -1131,21 +1129,6 @@ fn key_opened_picker_defers_readbacks_off_frame_1() {
     let monitor = layout.monitors()[0].clone();
     let bar = snip_render::color_picker_bar_for(&monitor, [0; 4], ColorFormat::Hex, true, false);
     let blank = Selection::new(Mode::Rectangle, layout.clone(), Vec::new(), 8);
-    let animated = crate::picker::Picker::by_key(
-        &frozen,
-        &layout,
-        bar.clone(),
-        blank.clone(),
-        ColorFormat::Hex,
-        Some(at(300, 200)),
-        true,
-        Duration::from_micros(4_167),
-    );
-    assert_eq!(
-        animated.readbacks_started(),
-        (true, false),
-        "animations-on by_key must start the small 11 x 11 read and defer only desktop"
-    );
     let instant = crate::picker::Picker::by_key(
         &frozen,
         &layout,

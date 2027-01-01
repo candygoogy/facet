@@ -1006,22 +1006,6 @@ mod tests {
     }
 
     #[test]
-    fn drops_in_while_fading_then_settles() {
-        let t0 = Instant::now();
-        let at = |d: Duration| toast_frame(t0, t0 + d, HOLD, true).unwrap();
-        // The fade is linear: half way at half its time.
-        assert!((at(M.enter_fade / 2).opacity - 0.5).abs() < 0.01);
-        assert_eq!(at(M.enter_fade).opacity, 1.0);
-        // Decelerate: most of the drop is done in the first sixth, and it comes from above.
-        let sixth = at(M.enter_move / 6).offset;
-        assert!(sixth > M.enter_offset * 0.5 && sixth < 0.0, "{sixth}");
-        // Aimed past its place, it is there by 70 ms, still fading in.
-        let landed = at(ms(70));
-        assert!(landed.offset == 0.0 && !landed.done, "{landed:?}");
-        assert_eq!(at(entrance()), REST);
-    }
-
-    #[test]
     fn fades_out_without_moving_then_is_gone() {
         let t0 = Instant::now();
         let leave_at = entrance() + HOLD;

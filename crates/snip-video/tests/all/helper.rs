@@ -368,28 +368,13 @@ fn records_a_zone_with_countdown_border_and_bar_none_of_them_in_the_video() {
     });
     assert!(seen.contains(&RecState::Finishing), "{seen:?}");
     assert!(helper.exits_within(Duration::from_secs(5)));
-    // The `--standby` decision rests on this line: printed before any check on the video,
-    // so a failing check still leaves the cold start measured.
     let logs = folder.0.join("logs");
-    let cold: Vec<String> = std::fs::read_dir(&logs)
-        .map(|d| {
-            d.flatten()
-                .flat_map(|f| {
-                    let text = std::fs::read_to_string(f.path()).unwrap_or_default();
-                    text.lines()
-                        .filter(|l| l.contains("cold start"))
-                        .map(str::to_owned)
-                        .collect::<Vec<_>>()
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    for line in &cold {
-        eprintln!("{line}");
-    }
     assert!(
-        !cold.is_empty(),
-        "no \"cold start\" line in the helper's logs in {}",
+        std::fs::read_dir(&logs).unwrap().flatten().any(|f| {
+            std::fs::read_to_string(f.path())
+                .is_ok_and(|text| text.contains("countdown: \"3\" shown (cold start)"))
+        }),
+        "no first countdown frame in the helper's logs in {}",
         logs.display()
     );
     let report = snip_media::inspect(&out).unwrap();

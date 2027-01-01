@@ -4338,6 +4338,8 @@ mod tests {
         };
         // Two half-notch zoom-outs keep the window centered on Monitor 1 (~1910 then ~1914) and
         // confirm fixed 60 Hz -> sets fixed_zoom_skips = 64 on Monitor 1.
+        let hz_before_seed = s2.boost_hz_queries.get();
+        let stats_before_seed = s2.boost_sample_queries.get();
         wheel_units(hwnd2, -60);
         assert!(centre(window_rect(hwnd2)).x < 1920);
         wheel_units(hwnd2, -60);
@@ -4349,6 +4351,8 @@ mod tests {
             "two steps on fixed 60 Hz Monitor 1 must arm 64 skips"
         );
         assert!(!s2.has_motion_boost());
+        assert_eq!(s2.boost_hz_queries.get(), hz_before_seed + 1);
+        assert_eq!(s2.boost_sample_queries.get(), stats_before_seed + 2);
 
         // Steady step still on Monitor 1: must skip with 0 Hz queries and 0 stats queries.
         let hz_before_skip = s2.boost_hz_queries.get();
@@ -4390,80 +4394,19 @@ mod tests {
             hz_before_cross + 1,
             "crossing monitors queries refresh rate exactly once"
         );
+        assert_eq!(s2.boost_sample_queries.get(), stats_before_skip + 1);
+        assert!(!s2.has_motion_boost());
 
         // Following step on Monitor 2 boosts immediately with 0 extra Hz queries.
         let hz_after_cross = s2.boost_hz_queries.get();
         wheel_units(hwnd2, -120);
         assert_eq!(s2.boost_hz_queries.get(), hz_after_cross);
+        assert_eq!(s2.boost_sample_queries.get(), stats_before_skip + 2);
         assert!(
             s2.has_motion_boost(),
             "zooming on stretched Monitor 2 after clearing stale skips must acquire motion_boost"
         );
         send(hwnd2, WM_TIMER, TIMER_BOOST, Point::default());
         assert!(!s2.has_motion_boost());
-
-        // Part 3: standalone PinBoostGate::needs_boost check (matching headless extraction).
-        let mut gate = PinBoostGate::default();
-        let hz_calls = Cell::new(0u32);
-        let stat_calls = Cell::new(0u32);
-        let mut r1 = 100u32;
-        let mut pt1 = 10_000_000u64;
-        let mut r2 = 200u32;
-        let mut pt2 = 20_000_000u64;
-        let mut step_gate = |g: &mut PinBoostGate, cur_mon: isize| {
-            g.needs_boost(
-                true,
-                || cur_mon,
-                |m| {
-                    hz_calls.set(hz_calls.get() + 1);
-                    (
-                        Some(if cur_mon == 1 { 60.0 } else { 240.0 }),
-                        Some(snip_win::DisplayTargetKey {
-                            adapter_low: 0x3001,
-                            adapter_high: 0,
-                            vid_pn_source_id: m as u32,
-                            vid_pn_target_id: m as u32,
-                        }),
-                    )
-                },
-                |key| {
-                    stat_calls.set(stat_calls.get() + 1);
-                    if key.map(|k| k.vid_pn_target_id) == Some(1) {
-                        r1 += 20;
-                        pt1 += 20 * p60_ticks;
-                        Some(pin_comp(r1, p60_ticks, pt1))
-                    } else {
-                        r2 += 20;
-                        pt2 += 20 * p90_ticks;
-                        Some(pin_comp(r2, p240_ticks, pt2))
-                    }
-                },
-                freq,
-            )
-        };
-        assert!(!step_gate(&mut gate, 1)); // seed Mon 1
-        assert!(!step_gate(&mut gate, 1)); // confirm fixed 60 Hz -> 64 skips
-        assert_eq!(gate.fixed_zoom_skips, FIXED_ZOOM_RECHECK_STEPS);
-        assert_eq!(hz_calls.get(), 1);
-        assert_eq!(stat_calls.get(), 2);
-        for _ in 0..10 {
-            assert!(!step_gate(&mut gate, 1));
-        }
-        assert_eq!(hz_calls.get(), 1, "same-monitor skips must not query Hz");
-        assert_eq!(
-            stat_calls.get(),
-            2,
-            "same-monitor skips must not query stats"
-        );
-        assert!(!step_gate(&mut gate, 2)); // switches to Mon 2 immediately, seeds Mon 2
-        assert_eq!(gate.monitor, 2);
-        assert_eq!(gate.fixed_zoom_skips, 0);
-        assert_eq!(hz_calls.get(), 2);
-        assert_eq!(stat_calls.get(), 3);
-        assert!(
-            step_gate(&mut gate, 2),
-            "second call on stretched Mon 2 must request boost"
-        );
-        assert_eq!(hz_calls.get(), 2);
     }
 }

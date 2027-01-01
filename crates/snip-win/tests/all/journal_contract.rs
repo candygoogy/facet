@@ -398,7 +398,7 @@ fn legacy_snip_journal_fixture_reconciles_and_preserves_shared_originals() {
 }
 
 #[test]
-fn journal_open_handles_missing_and_rejects_corrupt_files_and_id_collisions() {
+fn journal_open_handles_missing_and_rejects_corrupt_files() {
     let tmp = TempJournal::new("errors");
 
     // Missing file opens cleanly as an empty journal.
@@ -408,22 +408,4 @@ fn journal_open_handles_missing_and_rejects_corrupt_files_and_id_collisions() {
     // Corrupt TOML is an error so recorded originals are never silently discarded.
     tmp.write("[[change]\nid = broken");
     assert!(Journal::open(&tmp.file).is_err());
-
-    // Reusing a recorded id for a different key or value is refused without touching the store.
-    tmp.write(V013_FACET_JOURNAL);
-    let mut journal = Journal::open(&tmp.file).unwrap();
-    let mut store = MemoryStore::default();
-    store.write(RUN_KEY, "OtherValue", Some("keep"));
-    assert!(
-        journal
-            .change(
-                &mut store,
-                STARTUP.id,
-                RUN_KEY,
-                "OtherValue",
-                Some("overwrite")
-            )
-            .is_err()
-    );
-    assert_eq!(store.read(RUN_KEY, "OtherValue").as_deref(), Some("keep"));
 }

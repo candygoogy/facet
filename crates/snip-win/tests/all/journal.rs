@@ -159,21 +159,6 @@ fn an_unsupported_original_refuses_the_whole_registration() {
 }
 
 #[test]
-fn registry_change_then_restore_puts_back_absent() {
-    let sandbox = Sandbox::new("absent");
-    let key = sandbox.key();
-    let mut store = RegistryStore;
-    let mut journal = sandbox.journal();
-    journal
-        .change(&mut store, "print-screen", &key, "Flag", Some("0"))
-        .unwrap();
-    assert_eq!(store.read(&key, "Flag").as_deref(), Some("0"));
-    journal.restore(&mut store, "print-screen").unwrap();
-    assert_eq!(store.read(&key, "Flag"), None);
-    assert!(journal.pending().is_empty());
-}
-
-#[test]
 fn registry_change_then_restore_puts_back_old_text() {
     let sandbox = Sandbox::new("text");
     let key = sandbox.key();

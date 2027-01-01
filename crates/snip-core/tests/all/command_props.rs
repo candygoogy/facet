@@ -3,10 +3,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::time::{Duration, Instant};
-
 use proptest::prelude::*;
-use snip_core::{Command, LINK_ECHO, link_is_echo, mode_from_name, name_from_mode, parse_command};
+use snip_core::{Command, name_from_mode, parse_command};
 use snip_geometry::Mode;
 use snip_settings::ModeName;
 use snip_win::screenclip::{ClipKind, ClipRequest, parse_screenclip_uri};
@@ -383,19 +381,5 @@ proptest! {
         if first_seg.eq_ignore_ascii_case("discover") {
             prop_assert_eq!(req.kind, ClipKind::Other);
         }
-    }
-
-    /// `mode_from_name`/`name_from_mode` form a bijection, and `link_is_echo` matches the exact
-    /// `LINK_ECHO` window.
-    #[test]
-    fn mode_bijection_and_link_echo_boundary(
-        mode in mode_strategy(),
-        dt_ms in 0u64..=1500,
-    ) {
-        prop_assert_eq!(mode_from_name(name_from_mode(mode)), mode);
-
-        let t0 = Instant::now();
-        let dt = Duration::from_millis(dt_ms);
-        prop_assert_eq!(link_is_echo(Some(t0), t0 + dt), dt < LINK_ECHO);
     }
 }

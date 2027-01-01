@@ -3,20 +3,6 @@
 
 use snip_text::{QrKind, qr_kind, qr_label, qr_target};
 
-/// A `tel:` code is a phone number: no quotes, spaces between words or other text.
-#[test]
-fn a_phone_code_holds_only_a_number() {
-    for text in [
-        "tel:555\" --a=1 --b=\"x",
-        "tel:123;ext=1 <any other text>",
-        "tel:555 then words",
-        "tel:555|calc",
-    ] {
-        assert_ne!(qr_kind(text), QrKind::Phone, "{text:?}");
-        assert_eq!(qr_target(text).open, None, "{text:?}");
-    }
-}
-
 /// The label never cuts a link's host: the site that opens is always in view.
 #[test]
 fn a_link_label_shows_the_whole_host() {
@@ -58,22 +44,6 @@ fn hidden_and_direction_characters_are_copy_only_and_never_shown() {
         assert_eq!(qr_kind(&text), QrKind::Text, "U+{:04X}", c as u32);
         assert!(!qr_label(&text).contains(c), "U+{:04X}", c as u32);
     }
-}
-
-/// A host in another script is shown, and opened, in punycode: what reads as a known Latin
-/// name shows as `xn--`.
-#[test]
-fn a_host_in_another_script_shows_in_punycode() {
-    let text = "https://www.p\u{0430}ypal.com/signin";
-    let t = qr_target(text);
-    assert_eq!(t.kind, QrKind::Link);
-    assert!(t.label.contains("xn--"), "{:?}", t.label);
-    let open = t.open.unwrap_or_default();
-    assert!(open.is_ascii() && open.contains("xn--"), "{open:?}");
-    assert!(
-        t.label
-            .starts_with(&open[..open.find("/signin").unwrap_or(open.len())])
-    );
 }
 
 #[test]

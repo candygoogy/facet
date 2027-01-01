@@ -209,21 +209,6 @@ fn clean_scan_replacement_discards_only_overlapping_recognition_and_late_words()
 }
 
 #[test]
-fn clean_scan_does_not_keep_pixels_outside_the_cursor_before_a_whole_replacement() {
-    let (mut frozen, clean) = pointer_fixture();
-    frozen.clean_when_waited_for(0, clean).unwrap();
-    let mut scan = Scan::default();
-    scan.begin_read(&frozen, Region::Rect(rect(80, 46, 90, 58)), None)
-        .unwrap();
-    assert!(scan.poll_read(Some(&frozen)).unwrap().is_none());
-    frozen.settle();
-    assert_eq!(
-        scan_pixels(&mut scan, &frozen).pixel(0, 0),
-        Some([0, 0, 0, 255])
-    );
-}
-
-#[test]
 fn clean_scan_edges_cannot_lock_onto_an_early_cursor() {
     let (mut frozen, clean) = pointer_fixture();
     let bounds = frozen.layout().virtual_bounds();

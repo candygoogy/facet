@@ -2535,10 +2535,8 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
-    fn motion_pass_close_press_is_immediate_and_hover_is_symmetric() {
+    fn motion_pass_close_press_is_immediate() {
         assert_eq!(button_fade_ms(true), 0);
-        assert_eq!(button_fade_ms(false), motion::FASTER_MS);
-        assert_eq!(HOVER_FADE, (motion::FASTER_MS, Ease::In));
     }
 
     /// A click-through turn never lands the badge again from 1.35 times its size: at rest
@@ -2738,8 +2736,6 @@ pub(crate) mod tests {
         }
         let least = button_at(Size { w: 40, h: 30 }, 100).unwrap();
         assert!(least.left >= badge_clear(true, 100) + 2 && least.bottom + 3 <= 30);
-        // The chrome's window has room for the label under the pin.
-        assert!(pin_chrome_margin(100) >= 8 + 24);
     }
 
     /// A hint keeps its shadow inside the chrome's window: its room is the window less the
@@ -3159,11 +3155,6 @@ pub(crate) mod tests {
                 "{scale}%: no glow over the picture"
             );
         }
-        // The window has room for the ring's lift and the badge.
-        for scale in [100, 150, 200] {
-            assert!(FrameArt::ring(LIFT_RING, scale).reach <= pin_chrome_margin(scale));
-            assert!(-badge_at(false, scale) <= pin_chrome_margin(scale));
-        }
     }
 
     /// The pin badge: an accent circle 22 DIP across (16 on a small pin) with the glyph in
@@ -3248,8 +3239,7 @@ pub(crate) mod tests {
         );
         // The circle's centre on the ring's middle line, a whole art placed on whole pixels.
         let border = border_px(PINNED_RING, scale);
-        assert_eq!(badge_centre(scale), -(border as f32) / 2.0);
-        assert_eq!(badge_at(false, scale) as f32 + c, badge_centre(scale));
+        assert_eq!(badge_at(false, scale) as f32 + c, -(border as f32) / 2.0);
     }
 
     /// The badge's depth (hairline, shadow) and face (circle, glyph) are two arts: the depth

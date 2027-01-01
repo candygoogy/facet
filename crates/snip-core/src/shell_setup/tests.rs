@@ -201,15 +201,6 @@ fn each_task_has_a_distinct_readable_icon_at_each_scale() {
                     .any(|p| p[2] > 170 && p[3] == 255)
             );
             assert!(!images.contains(&picture));
-            if let Some(dir) = std::env::var_os("FACET_SHELL_PICTURES")
-                && size == 32
-            {
-                std::fs::write(
-                    Path::new(&dir).join(format!("task-{}.png", images.len())),
-                    png,
-                )
-                .unwrap();
-            }
             images.push(picture);
         }
     }

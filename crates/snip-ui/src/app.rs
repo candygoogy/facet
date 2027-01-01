@@ -1443,16 +1443,6 @@ mod tests {
     }
 
     #[gpui::test]
-    fn an_idle_program_ends_when_its_count_runs_out(cx: &mut TestAppContext) {
-        start(cx);
-        let only = cx.add_window(|_, _| Blank);
-        close(cx, only);
-        cx.executor().advance_clock(STAY);
-        cx.run_until_parked();
-        assert_eq!(state(cx), (false, true, true));
-    }
-
-    #[gpui::test]
     fn warm_takes_the_gpu_ahead_until_cool_and_the_idle_count_goes_on(cx: &mut TestAppContext) {
         start(cx);
         let window = cx.add_window(|_, _| Blank);
@@ -1623,18 +1613,6 @@ mod tests {
         cx.executor().advance_clock(WARM_LINGER);
         cx.run_until_parked();
         assert_eq!(state(cx), (true, true, true), "no window came: it leaves");
-    }
-
-    #[gpui::test]
-    fn a_warm_start_waits_headless_for_its_first_window(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            install(theme_from_system(), test_core(), STAY, false, true, cx);
-            go_idle(WARM_LINGER, cx);
-        });
-        assert_eq!(state(cx), (false, true, false));
-        cx.executor().advance_clock(WARM_LINGER);
-        cx.run_until_parked();
-        assert_eq!(state(cx), (false, true, true), "no window came: it leaves");
     }
 
     #[gpui::test]

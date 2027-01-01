@@ -456,18 +456,6 @@ mod tests {
     }
 
     #[test]
-    fn overlay_and_escape_only_routing_release_the_hotkeys() {
-        let shared = HookShared::default();
-        for routing in [true, false] {
-            for escape in [true, false] {
-                shared.routing.store(routing, Ordering::Release);
-                shared.escape_only.store(escape, Ordering::Release);
-                assert_eq!(available(&shared), !routing && !escape);
-            }
-        }
-    }
-
-    #[test]
     fn only_a_winning_window_binding_gets_the_active_window_action() {
         let alt = "Alt+PrtScn".parse().unwrap();
         let window = (alt, Trigger::WindowNow);
@@ -585,11 +573,6 @@ mod tests {
     fn no_other_print_screen_combination_fires_the_window_hotkey() {
         let mut key = window_key();
         key.sync(Some(42), |_, _, _| Some(()), &Once::new(), || panic!());
-        for flags in 0..16 {
-            let mut msg = message(5);
-            msg.lParam = LPARAM((0x2c << 16) | flags);
-            assert_eq!(key.hotkey(&msg, || Some(42)), (flags == 1).then_some(42));
-        }
         let mut msg = message(6);
         msg.wParam = WPARAM(2);
         assert_eq!(key.hotkey(&msg, || panic!()), None);

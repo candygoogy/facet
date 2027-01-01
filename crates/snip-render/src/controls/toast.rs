@@ -1250,11 +1250,6 @@ mod tests {
                 );
             }
         }
-        // Its frames stop with its fade; the hold is unchanged.
-        let hold = ToastKind::Done.hold();
-        assert!(toast_moving(ms(82), hold, None, true));
-        assert!(!toast_moving(ms(83), hold, None, true));
-        assert_eq!(toast_leaves(hold, None, true), TOAST_ENTRANCE + hold);
     }
 
     #[test]

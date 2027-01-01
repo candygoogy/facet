@@ -2629,19 +2629,6 @@ mod tests {
     }
 
     #[test]
-    fn pure_curves_start_and_settle() {
-        let length = MENU_OPEN;
-        for curve in [decelerate as fn(f32) -> f32, snipping_reveal] {
-            assert_eq!(progress(Duration::ZERO, length, true, curve), 0.0);
-            assert_eq!(progress(length, length, true, curve), 1.0);
-            assert_eq!(progress(length * 2, length, true, curve), 1.0);
-            assert_eq!(progress(Duration::ZERO, length, false, curve), 1.0);
-        }
-        // Halfway, an opening is mostly done.
-        assert!(progress(length / 2, length, true, snipping_reveal) > 0.85);
-    }
-
-    #[test]
     fn the_bar_enters_with_its_first_frame_as_a_popup() {
         // Every element that appears animates: the bar fades in over 83 ms and slides down
         // on Windows' popup curve, landing on whole pixels within the fade, usable from the

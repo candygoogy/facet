@@ -67,7 +67,7 @@ fn failed_query_is_distinct_from_solid_colour() {
 }
 
 #[test]
-fn frame_limits_agree_with_the_decoder_and_the_existing_encoders_keep_alpha_or_white() {
+fn frame_limits_agree_with_the_decoder() {
     for (w, h) in [
         (0, 1),
         (65536, 1),
@@ -79,25 +79,5 @@ fn frame_limits_agree_with_the_decoder_and_the_existing_encoders_keep_alpha_or_w
             snip_geometry::frame::byte_len(Size { w, h }).is_some(),
             super::super::openable_size(w, h)
         );
-    }
-    let b = Bitmap {
-        size: Size { w: 32, h: 16 },
-        bgra: (0..16)
-            .flat_map(|_| {
-                [[0, 0, 0, 0]; 16]
-                    .into_iter()
-                    .chain([[0, 0, 128, 128]; 16])
-                    .flatten()
-            })
-            .collect(),
-    };
-    assert_eq!(
-        crate::encode::decode_png(&crate::encode_png(&b)).as_ref(),
-        Some(&b)
-    );
-    let jpg = crate::open_picture_bytes(&crate::encode_jpg(&b, 100)).unwrap();
-    for (x, want) in [(4, [255, 255, 255, 255]), (28, [127, 127, 255, 255])] {
-        let got = jpg.pixel(x, 8).unwrap();
-        assert!(got.into_iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 3));
     }
 }

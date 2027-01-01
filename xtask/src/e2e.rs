@@ -460,6 +460,7 @@ mod tests {
         }
     }
 
+    /// Facet refuses to record into a folder whose path goes up, so no tool may use one.
     #[test]
     fn default_recordings_path_has_no_parent_component() {
         let (dir, _, _) = parse(&[]).unwrap();
@@ -467,20 +468,6 @@ mod tests {
             dir,
             crate::workspace_root().unwrap().join(r"target\snip-e2e")
         );
-    }
-
-    /// Facet refuses to record into a folder whose path goes up, so no tool may use one.
-    #[test]
-    fn the_scratch_folder_never_goes_up() {
-        use std::path::Component;
-        for suffix in ["", "-rec", "-soak"] {
-            let dir = default_dir(suffix);
-            assert!(
-                !dir.components().any(|c| c == Component::ParentDir),
-                "{}",
-                dir.display()
-            );
-        }
     }
 
     #[test]

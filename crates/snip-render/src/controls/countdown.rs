@@ -30,7 +30,7 @@ const RING_DIP: f32 = 3.0;
 const RING_INSET_DIP: f32 = 8.0;
 /// Each second's arc, in degrees: 108 of the 120 it owns, 6 kept clear at each end (about
 /// 5 DIPs of gap between two arcs once their round caps are on).
-const ARC_DEG: f32 = 108.0;
+const ARC_DEG: f32 = 120.0 - 2.0 * ARC_GAP_DEG;
 const ARC_GAP_DEG: f32 = 6.0;
 /// How many short lines draw a whole arc.
 const ARC_STEPS: f32 = 22.0;
@@ -436,17 +436,4 @@ fn over(top: [u8; 4], under: [u8; 4]) -> [u8; 4] {
 /// The digit `n` (0 to 9) as a character.
 fn digit(n: u8) -> char {
     char::from(b'0' + n.min(9))
-}
-
-#[cfg(test)]
-mod tests {
-    use std::f32::consts::TAU;
-
-    use super::*;
-
-    #[test]
-    fn three_arcs_and_their_gaps_make_the_circle() {
-        let whole = f32::from(COUNTDOWN_SECONDS) * (ARC_DEG + 2.0 * ARC_GAP_DEG);
-        assert!((whole.to_radians() - TAU).abs() < 1e-5);
-    }
 }

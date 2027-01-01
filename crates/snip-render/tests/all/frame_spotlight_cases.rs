@@ -12,9 +12,8 @@ use snip_geometry::frame::{Layout, Ratio, Shape};
 use snip_geometry::{Bitmap, Point, Rect, RectF, Region, Size, dip_to_px};
 use snip_render::frame::{Picture, Prepared, compose, preview};
 use snip_render::{
-    Backend, ControlId, FlyoutKind, FrameItem, FramePanel, FrameSlider, Motion, RecordAction,
-    Renderer, SpotItem, SpotPanel, TextTools, ToolbarKind, command_row, flatten, flyout,
-    markup_toolbar, paint_command_row, paint_flyout,
+    Backend, ControlId, FlyoutKind, FrameItem, FramePanel, FrameSlider, RecordAction, Renderer,
+    SpotItem, SpotPanel, TextTools, ToolbarKind, command_row, flatten, flyout, markup_toolbar,
 };
 
 fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
@@ -529,9 +528,7 @@ fn light_over_black_box_blur_and_pixelate_keeps_secrets_hidden() {
 }
 
 #[test]
-fn frame_and_spotlight_flyouts_100_to_225_percent_and_themes() {
-    let renderer = Renderer::new(Backend::Software).unwrap();
-
+fn frame_and_spotlight_flyouts_100_to_225_percent() {
     for scale in [100u32, 125, 150, 175, 200, 225] {
         let px = |d: f32| dip_to_px(d, scale);
         for (w_dip, h_dip) in [(420., 360.), (960., 620.)] {
@@ -581,6 +578,12 @@ fn frame_and_spotlight_flyouts_100_to_225_percent_and_themes() {
                     "Frame flyout out of bounds at scale={scale} look={look}: {:?} in {bounds:?}",
                     fly.rect
                 );
+                if look == 2 {
+                    assert!(
+                        fly.slider_for(ControlId::FrameItem(FrameItem::Slider(FrameSlider::Red)))
+                            .is_some()
+                    );
+                }
                 for (i, c) in fly.controls.iter().enumerate() {
                     assert_eq!(c.rect.intersect(&fly.rect), Some(c.rect));
                     assert!(
@@ -651,72 +654,6 @@ fn frame_and_spotlight_flyouts_100_to_225_percent_and_themes() {
             );
         }
     }
-
-    // Paint both flyouts in dark and light themes at 225% and verify distinct output.
-    let scale = 225;
-    let (w, h) = (dip_to_px(960., scale), dip_to_px(620., scale));
-    let bar = markup_toolbar(
-        ToolbarKind::Editor,
-        scale,
-        Tool::Select,
-        &default_style(),
-        true,
-        false,
-        TextTools::Off,
-        RecordAction::Hidden,
-    );
-    let row = command_row(&bar, w);
-    let frame_anchor = row
-        .controls
-        .iter()
-        .find(|c| c.id == ControlId::Frame)
-        .unwrap()
-        .rect;
-    let frame_fly = flyout(
-        FlyoutKind::Frame(FramePanel {
-            on: true,
-            look: 2,
-            swatch: 5,
-            custom: [74, 127, 181],
-            shape: [52, 12, 55, 0],
-            ..FramePanel::default()
-        }),
-        frame_anchor,
-        rect(0, 0, w, h),
-        scale,
-        &default_style(),
-    );
-    assert!(
-        frame_fly
-            .slider_for(ControlId::FrameItem(FrameItem::Slider(FrameSlider::Red)))
-            .is_some()
-    );
-    let render = |dark: bool| -> Bitmap {
-        let mut target = renderer
-            .offscreen(Size {
-                w: w as u32,
-                h: h as u32,
-            })
-            .unwrap();
-        let mut p = target.begin().unwrap();
-        p.clear(if dark {
-            [32, 32, 32, 255]
-        } else {
-            [243, 243, 243, 255]
-        });
-        let accent = if dark {
-            [247, 209, 96, 255]
-        } else {
-            [184, 103, 0, 255]
-        };
-        paint_command_row(&mut p, &row, dark, accent, None, &Motion::SETTLED);
-        paint_flyout(&mut p, &frame_fly, dark, accent, None, &Motion::SETTLED);
-        p.finish().unwrap();
-        target.read_back().unwrap()
-    };
-    let dark_img = render(true);
-    let light_img = render(false);
-    assert_ne!(dark_img.bgra, light_img.bgra);
 }
 
 #[test]

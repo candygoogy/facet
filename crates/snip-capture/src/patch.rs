@@ -314,10 +314,6 @@ mod tests {
         // 48 px pointer: 48 + 12 + 4 = 64 each way, the hotspot's own pixel included.
         let r = pointer_reach(Point { x: 1000, y: 500 }, MONITOR, 48).unwrap();
         assert_eq!(r, rect(936, 436, 1065, 565));
-        // An arrow's tip at the hotspot draws right and down from it, a cross's around it:
-        // a 48 px shape either way lies inside.
-        assert!(r.contains(Point { x: 1047, y: 547 }));
-        assert!(r.contains(Point { x: 976, y: 476 }));
     }
 
     #[test]

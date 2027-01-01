@@ -320,7 +320,12 @@ fn frame_button_and_tracks_fit_and_hit_at_every_scale() {
         TextTools::Off,
         RecordAction::Hidden,
     );
-    assert!(!overlay.controls.iter().any(|c| c.id == ControlId::Frame));
+    assert!(
+        !overlay
+            .controls
+            .iter()
+            .any(|c| matches!(c.id, ControlId::Frame | ControlId::Spotlight))
+    );
     for scale in [100, 125, 150, 175, 200] {
         let px = |d| dip_to_px(d, scale);
         for (w, h) in [(402., 350.), (780., 490.), (1160., 680.)] {
@@ -409,24 +414,8 @@ fn off_disables_choices_and_a_reopened_panel_uses_its_own_values() {
 }
 
 #[test]
-fn spotlight_only_in_the_editor_with_two_independent_tracks() {
+fn spotlight_has_two_independent_tracks() {
     use crate::{SpotItem, SpotPanel};
-    let overlay = markup_toolbar(
-        ToolbarKind::Overlay,
-        100,
-        Tool::Select,
-        &default_style(),
-        true,
-        false,
-        TextTools::Off,
-        RecordAction::Hidden,
-    );
-    assert!(
-        !overlay
-            .controls
-            .iter()
-            .any(|c| c.id == ControlId::Spotlight)
-    );
     for scale in [100, 125, 150, 175, 200, 225, 250] {
         let px = |d| dip_to_px(d, scale);
         for (w, h) in [(402., 350.), (720., 490.), (806., 336.), (1160., 680.)] {
