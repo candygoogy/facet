@@ -1974,12 +1974,6 @@ impl Editor {
             .unwrap_or_default()
     }
 
-    /// How long opening took, to the first frame presented.
-    #[cfg(test)]
-    pub(crate) fn first_frame(&self) -> Option<Duration> {
-        self.state.try_borrow().ok().and_then(|s| s.first_frame)
-    }
-
     /// The active tool.
     #[cfg_attr(
         not(test),

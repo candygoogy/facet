@@ -68,10 +68,6 @@ pub struct SelectionLine {
     snap_shown: bool,
     /// How many paint passes repainted at least one template surface, for tests.
     paints: u32,
-    /// How many times the standard base template was repainted, for tests.
-    base_paints: u32,
-    /// How many times the dash strips were repainted, for tests.
-    dash_paints: u32,
     /// The window's targets, last ([`Targets`]).
     _targets: Targets,
 }
@@ -199,8 +195,6 @@ impl Renderer {
             handles_shown: false,
             snap_shown: false,
             paints: 0,
-            base_paints: 0,
-            dash_paints: 0,
             _targets: layers.targets.clone(),
         })
     }
@@ -329,9 +323,6 @@ impl SelectionLine {
         );
         p.finish()?;
         b.look = look;
-        if !is_tiny {
-            self.base_paints = self.base_paints.saturating_add(1);
-        }
         Ok(true)
     }
 
@@ -404,7 +395,6 @@ impl SelectionLine {
         upload(&mut d.horiz, true, horiz_size)?;
         upload(&mut d.vert, false, vert_size)?;
         d.look = look;
-        self.dash_paints = self.dash_paints.saturating_add(1);
         Ok(true)
     }
 
@@ -651,18 +641,6 @@ impl SelectionLine {
     /// How many paint passes repainted at least one template surface, for tests.
     pub fn paints(&self) -> u32 {
         self.paints
-    }
-
-    /// How many times the standard base template was repainted, for tests.
-    #[cfg(test)]
-    pub(crate) fn base_paints(&self) -> u32 {
-        self.base_paints
-    }
-
-    /// How many times the dash strips were repainted, for tests.
-    #[cfg(test)]
-    pub(crate) fn dash_paints(&self) -> u32 {
-        self.dash_paints
     }
 
     /// Where the selection line is placed (window pixels), if it is.

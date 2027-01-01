@@ -963,7 +963,6 @@ impl Renderer {
                 highlight,
                 highlight_effect,
                 highlight_scale,
-                highlight_closing: Cell::new(false),
                 highlight_scale_x_anim,
                 highlight_scale_y_anim,
                 highlight_opacity_anim,
@@ -977,7 +976,6 @@ impl Renderer {
                 hint,
                 hint_effect,
                 hint_opacity_anim,
-                hint_set: Cell::new(MarksSet::Held(0.0)),
                 window_size: size,
                 picture_content,
                 dim_set: RefCell::new(DimSet::Held(1.0)),
@@ -1779,9 +1777,8 @@ pub struct Layers {
     highlight_guarded: Cell<Option<Rect>>,
     highlight_effect: IDCompositionEffectGroup,
     /// The scale the highlight's layer closes in with: the layer's transform only while it
-    /// does (`highlight_closing`), so a line that flies or rests cannot be scaled by it.
+    /// does, so a line that flies or rests cannot be scaled by it.
     highlight_scale: IDCompositionScaleTransform,
-    highlight_closing: Cell<bool>,
     highlight_scale_x_anim: IDCompositionAnimation,
     highlight_scale_y_anim: IDCompositionAnimation,
     highlight_opacity_anim: IDCompositionAnimation,
@@ -1803,8 +1800,6 @@ pub struct Layers {
     hint: IDCompositionVisual,
     hint_effect: IDCompositionEffectGroup,
     hint_opacity_anim: IDCompositionAnimation,
-    /// How the hint's opacity was last set ([`Layers::hint_set`]).
-    hint_set: Cell<MarksSet>,
     /// The window's client size when the layers were made.
     window_size: Size,
     /// The picture's DirectComposition surface, shared by the root and the edge strip.
@@ -2280,15 +2275,7 @@ impl Layers {
             }
         };
         set().map_err(win("render: Layers::scale_highlight"))?;
-        self.highlight_closing.set(entrance.is_some());
         Ok(())
-    }
-
-    /// Whether the highlight's layer has its closing-in scale on it now
-    /// ([`Layers::scale_highlight`]).
-    #[cfg(test)]
-    pub(crate) fn highlight_closing(&self) -> bool {
-        self.highlight_closing.get()
     }
 
     /// Nothing of the highlight's layer shows outside `rect` (window pixels) from the next
@@ -2310,12 +2297,6 @@ impl Layers {
         .map_err(win("render: Layers::guard_highlight"))?;
         self.highlight_guarded.set(rect);
         Ok(())
-    }
-
-    /// The guard's clip as [`Layers::guard_highlight`] last set it.
-    #[cfg(test)]
-    pub(crate) fn highlight_guard(&self) -> Option<Rect> {
-        self.highlight_guarded.get()
     }
 
     fn fade_layer(
@@ -2524,32 +2505,21 @@ impl Layers {
     /// The hint layer's opacity follows `curve`, begun `elapsed` before the compositor's
     /// current time, and holds at the curve's end.
     pub fn fade_hint(&self, curve: &CubicCurve, elapsed: Duration) -> Result<(), WinError> {
-        let set = self
-            .fade_layer(
-                &self.hint,
-                &self.hint_effect,
-                &self.hint_opacity_anim,
-                curve,
-                elapsed,
-                curve.end,
-            )
-            .map_err(win("render: Layers::fade_hint"))?;
-        self.hint_set.set(set);
+        self.fade_layer(
+            &self.hint,
+            &self.hint_effect,
+            &self.hint_opacity_anim,
+            curve,
+            elapsed,
+            curve.end,
+        )
+        .map_err(win("render: Layers::fade_hint"))?;
         Ok(())
     }
 
     /// The hint layer shows nothing from the next commit.
     pub fn hide_hint(&self) -> Result<(), WinError> {
-        set_opacity(&self.hint, &self.hint_effect, 0.0)
-            .map_err(win("render: Layers::hide_hint"))?;
-        self.hint_set.set(MarksSet::Held(0.0));
-        Ok(())
-    }
-
-    /// How the hint layer's opacity was last set: held, or the curve it follows.
-    #[cfg(test)]
-    pub(crate) fn hint_set(&self) -> MarksSet {
-        self.hint_set.get()
+        set_opacity(&self.hint, &self.hint_effect, 0.0).map_err(win("render: Layers::hide_hint"))
     }
 
     /// Compositor frame clock timestamp `elapsed` before `GetFrameStatistics().currentTime`.

@@ -39,7 +39,6 @@ pub use read::{
     LumaGrid, LumaReadback, Picture, Readback, Tap, is_all_black, read_region, start_luma_read,
     start_read, start_read_without_pointer,
 };
-#[cfg(feature = "test-support")]
 pub use staging::{release_now as release_kept_staging, release_of as release_staging_of};
 pub use warm::{SparePictures, WarmDuplication};
 pub use windows::{Hug, Hugged, title_of, window_rects_snapshot, window_snapshot};
