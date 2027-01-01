@@ -375,7 +375,7 @@ fn narrow_panel_pictures() {
 
 /// `docs\images\spotlight-frame.png`, for the README: one part lit and a frame around.
 #[test]
-#[ignore = "writes docs/images with SNIP_README_STILLS=1"]
+#[ignore = "media: writes PNGs to docs/images. Run `SNIP_README_STILLS=1 cargo test -p snip-core --lib editor_window::readme_stills::readme_stills_spotlight_and_frame -- --ignored --exact`"]
 fn readme_stills_spotlight_and_frame() {
     let e = editor(800, 540);
     {
@@ -399,7 +399,7 @@ fn readme_stills_spotlight_and_frame() {
 
 /// `docs\images\spotlight.png`, for the guide: two lights and Spotlight's panel.
 #[test]
-#[ignore = "writes docs/images with SNIP_README_STILLS=1"]
+#[ignore = "media: writes PNGs to docs/images. Run `SNIP_README_STILLS=1 cargo test -p snip-core --lib editor_window::readme_stills::readme_stills_spotlight -- --ignored --exact`"]
 fn readme_stills_spotlight() {
     let e = editor(800, 490);
     {
@@ -418,7 +418,7 @@ fn readme_stills_spotlight() {
 
 /// `docs\images\frame.png`, for the guide: a frame on a wallpaper and Frame's panel.
 #[test]
-#[ignore = "writes docs/images with SNIP_README_STILLS=1"]
+#[ignore = "media: writes PNGs to docs/images. Run `SNIP_README_STILLS=1 cargo test -p snip-core --lib editor_window::readme_stills::readme_stills_frame -- --ignored --exact`"]
 fn readme_stills_frame() {
     let e = editor(800, 490);
     {

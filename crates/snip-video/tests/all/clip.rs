@@ -2,8 +2,8 @@
 //! `n` holding counter `n`) made with `write_pattern_clip` in the scratch folder, opened in
 //! a `ClipWindow` on this thread, whose messages the test pumps.
 //!
-//! The desktop tests show a window: run them with `--ignored` when nobody is using the screen, over
-//! the full-screen test pattern (`pattern.exe`). The media test needs no screen.
+//! The desktop tests need the full-screen test pattern (`pattern.exe`) behind the window.
+//! The media tests need no screen.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -70,7 +70,7 @@ impl Drop for Clip {
 /// A fragmented clip (a crash's leftover) is remuxed before the player opens it, and then
 /// shows its first frame: frame 0.
 #[test]
-#[ignore = "media: needs the GPU's video engine"]
+#[ignore = "media: needs the GPU's video engine. Run `cargo test -p snip-video --test all clip::a_fragmented_clip_is_remuxed_before_it_plays -- --ignored --exact`"]
 fn a_fragmented_clip_is_remuxed_before_it_plays() {
     let device = GraphicsDevice::new().unwrap();
     let clip = Clip::new("fragmented", 2, &device);
@@ -158,7 +158,7 @@ fn window_on(clip: &Clip) -> (ClipWindow, Instant) {
 /// The 10 s clip opens in a window titled "<name> - Facet" within 500 ms, paused on frame 0;
 /// Space plays and pauses, Right shows exactly the next frame, M mutes.
 #[test]
-#[ignore = "desktop: shows a window over the test pattern; run with --ignored when the user is away"]
+#[ignore = "desktop: shows a window over the test pattern. When the user is away, run `cargo test -p snip-video --test all clip::the_clip_window_opens_plays_steps_and_mutes -- --ignored --exact`"]
 fn the_clip_window_opens_plays_steps_and_mutes() {
     log_to_test();
     let device = GraphicsDevice::new().unwrap();
@@ -212,7 +212,7 @@ fn the_clip_window_opens_plays_steps_and_mutes() {
 /// Graphics card resets: the clip window makes its renderer's device again and
 /// opens the player on it at the frame it was on, paused as it was.
 #[test]
-#[ignore = "desktop: shows a window over the test pattern; run with --ignored when the user is away"]
+#[ignore = "desktop: shows a window over the test pattern. When the user is away, run `cargo test -p snip-video --test all clip::the_clip_window_recovers_from_a_graphics_reset_on_its_frame -- --ignored --exact`"]
 fn the_clip_window_recovers_from_a_graphics_reset_on_its_frame() {
     let device = GraphicsDevice::new().unwrap();
     let clip = Clip::new("reset", 2, &device);
@@ -261,7 +261,7 @@ fn press(vk: VIRTUAL_KEY, up: bool) -> INPUT {
 
 /// Ctrl+C puts the clip's file, one path, on the clipboard.
 #[test]
-#[ignore = "desktop: uses the clipboard; run with --ignored when the user is away"]
+#[ignore = "desktop: sends Ctrl+C to the clip window and uses the clipboard. When the user is away, run `cargo test -p snip-video --test all clip::ctrl_c_puts_the_file_on_the_clipboard -- --ignored --exact`"]
 fn ctrl_c_puts_the_file_on_the_clipboard() {
     let device = GraphicsDevice::new().unwrap();
     let clip = Clip::new("copy", 2, &device);
@@ -282,7 +282,7 @@ fn ctrl_c_puts_the_file_on_the_clipboard() {
 /// same clip numbers its name; a trim cancelled at its first percent leaves no file and
 /// no temporary.
 #[test]
-#[ignore = "media: encodes; run with --ignored"]
+#[ignore = "media: encodes video. Run `cargo test -p snip-video --test all clip::the_trim_job_writes_a_trimmed_copy_beside_the_original -- --ignored --exact`"]
 fn the_trim_job_writes_a_trimmed_copy_beside_the_original() {
     let device = GraphicsDevice::new().unwrap();
     let clip = Clip::new("trimjob", 2, &device);
@@ -349,7 +349,7 @@ fn mouse(w: &ClipWindow, msg: u32, p: Point, down: bool) {
 /// writes the "(trimmed)" copy beside the clip and the window shows it, titled for it,
 /// starting with frame 137.
 #[test]
-#[ignore = "desktop: shows a window over the test pattern and sends keys; run with --ignored when the user is away"]
+#[ignore = "desktop: shows a window over the test pattern and sends keys. When the user is away, run `cargo test -p snip-video --test all clip::trim_mode_drags_a_handle_and_applies -- --ignored --exact`"]
 fn trim_mode_drags_a_handle_and_applies() {
     let device = GraphicsDevice::new().unwrap();
     let clip = Clip::new("trim", 10, &device);
@@ -439,7 +439,7 @@ fn ctrl_key(w: &ClipWindow, letter: u8) {
 /// Ctrl+G opens the GIF panel; Export (its Save dialog answered with a scratch path)
 /// writes a GIF there, the panel closes and the window's toast says "File saved".
 #[test]
-#[ignore = "desktop: shows a window over the test pattern and sends keys; run with --ignored when the user is away"]
+#[ignore = "desktop: shows a window over the test pattern and sends keys. When the user is away, run `cargo test -p snip-video --test all clip::ctrl_g_exports_a_gif_and_says_done -- --ignored --exact`"]
 fn ctrl_g_exports_a_gif_and_says_done() {
     log_to_test();
     let device = GraphicsDevice::new().unwrap();
@@ -504,7 +504,7 @@ fn delete_for_good_removes_the_file() {
 
 /// Copy writes "<clip>.gif" into Copy's folder and puts that one path on the clipboard.
 #[test]
-#[ignore = "desktop: shows a window and uses the clipboard; run with --ignored when the user is away"]
+#[ignore = "desktop: sends Ctrl+G to the clip window and uses the clipboard. When the user is away, run `cargo test -p snip-video --test all clip::gif_copy_puts_one_gif_on_the_clipboard -- --ignored --exact`"]
 fn gif_copy_puts_one_gif_on_the_clipboard() {
     log_to_test();
     let device = GraphicsDevice::new().unwrap();

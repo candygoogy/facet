@@ -21,7 +21,7 @@ fn power(x: &[f32], hz: f64) -> f64 {
 }
 
 #[test]
-#[ignore = "desktop: plays the test tone through the speakers; run with --ignored when the user is away"]
+#[ignore = "desktop: plays a tone through the speakers with pattern.exe. When the user is away, run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture audio`"]
 fn system_sound_hears_the_pattern_tone() {
     let _one = crate::DESKTOP
         .lock()

@@ -173,7 +173,7 @@ fn with_selected_accent<T>(
 /// [`overlay_pictures`] in the app's real accent. How to regenerate: see
 /// [`write_readme_still`].
 #[test]
-#[ignore = "writes docs/images with SNIP_README_STILLS=1"]
+#[ignore = "media: writes PNGs to docs/images. Run `SNIP_README_STILLS=1 cargo test -p snip-render --test all overlay::readme_stills_selection -- --ignored --exact`"]
 fn readme_stills_selection() {
     for (dark, theme) in [(true, "dark"), (false, "light")] {
         let still = with_selected_accent(

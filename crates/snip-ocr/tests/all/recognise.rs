@@ -323,12 +323,10 @@ fn median_p95(mut v: Vec<f64>) -> (f64, f64) {
 /// `qr` through [`submit`], which reads the codes on a second thread beside the words
 /// (`work` in `thread.rs`), from the submit to the result. The picture is drawn by the
 /// software renderer, so the app's readback of a capture from the graphics card is not in
-/// these times. Valid only in a release build at Normal priority on a quiet PC:
-/// `cargo test -p snip-ocr --release --features manual-benches --test all -- --ignored
-/// recognise::recognition_time_4k_dense_text --nocapture`. Every result line starts `ocr-timing:`.
+/// these times. Every result line starts `ocr-timing:`.
 #[cfg(feature = "manual-benches")]
 #[test]
-#[ignore = "a timing: run in the away session, release build, Normal priority"]
+#[ignore = "measure: times dense 4K text at Normal priority on a quiet PC when the user is away. Run `cargo test -p snip-ocr --release --features manual-benches --test all recognise::recognition_time_4k_dense_text -- --ignored --exact --nocapture`"]
 fn recognition_time_4k_dense_text() {
     const RUNS: usize = 20;
     let (picture, drawn) = dense_4k();
@@ -439,12 +437,10 @@ fn memory_mb() -> (f64, f64) {
 /// The private bytes before the first scan, right after it and 35 s later, once the
 /// recognition thread and its helpers have ended after 30 s without work and dropped their
 /// engines. The scan is a 4K picture of dense text with QR, through [`submit`], as the app
-/// runs it. Run alone, in a process of its own:
-/// `cargo test -p snip-ocr --release --features manual-benches --test all -- --ignored --exact
-/// recognise::memory_returns_after_idle --nocapture`.
+/// runs it.
 #[cfg(feature = "manual-benches")]
 #[test]
-#[ignore = "a measurement: takes 35 s, run by hand, alone"]
+#[ignore = "measure: checks memory after 35 s idle. Run alone with `cargo test -p snip-ocr --release --features manual-benches --test all recognise::memory_returns_after_idle -- --ignored --exact --nocapture`"]
 fn memory_returns_after_idle() {
     let start = memory_mb();
     let (picture, _) = dense_4k();

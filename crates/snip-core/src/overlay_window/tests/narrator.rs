@@ -40,7 +40,7 @@ fn client_names(hwnd: isize) -> windows::core::Result<Vec<(String, i32)>> {
 }
 
 #[test]
-#[ignore = "desktop: a UI Automation client on the overlay's window (Narrator's view); run with --ignored when the user is away"]
+#[ignore = "desktop: reads the overlay through UI Automation. When the user is away, run `cargo test -p snip-core --lib overlay_window::tests::narrator::a_ui_automation_client_finds_the_close_button_on_the_overlay -- --ignored --exact`"]
 fn a_ui_automation_client_finds_the_close_button_on_the_overlay() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
     let frozen = grey_frozen(&mut overlay, &layout);

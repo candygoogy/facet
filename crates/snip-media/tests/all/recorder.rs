@@ -1,7 +1,7 @@
 //! The recorder against the test pattern. Every test here records the screen (and the
-//! pattern's tone), so all are ignored by default; run them with `--ignored` when nobody is using
-//! the screen. Each shows the full-screen pattern on every monitor first and `pattern.exe --video`
-//! over it, so no recording ever holds the real desktop. The microphone is always off.
+//! pattern's tone). Each shows the full-screen pattern on every monitor first and
+//! `pattern.exe --video` over it, so no recording ever holds the real desktop.
+//! The microphone is always off.
 //! Clips and thumbnails go to `target/tmp/snip-video/` (Cargo's `CARGO_TARGET_TMPDIR`) and are deleted.
 
 use std::path::{Path, PathBuf};
@@ -102,7 +102,7 @@ fn near(a: Ticks, b: Ticks, within: Ticks) -> bool {
 /// the missing numbers are printed as `NOT JUDGED` (shown for a passing run too:
 /// `.config/nextest.toml`) and everything else is still checked.
 #[test]
-#[ignore = "desktop: records the test pattern; run with --ignored when the user is away"]
+#[ignore = "desktop: records the screen and tone from pattern.exe. When the user is away, run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture recorder`"]
 fn five_seconds_of_a_zone() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
     let files = Files::new("rec-five");
@@ -173,7 +173,7 @@ fn five_seconds_of_a_zone() {
 }
 
 #[test]
-#[ignore = "desktop: records the test pattern; run with --ignored when the user is away"]
+#[ignore = "desktop: records the screen and tone from pattern.exe. When the user is away, run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture recorder`"]
 fn a_pause_from_second_two_to_four_is_left_out() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
     let (_back, _front, hwnd) = patterns("1280x720", &[]);
@@ -230,7 +230,7 @@ fn a_pause_from_second_two_to_four_is_left_out() {
 }
 
 #[test]
-#[ignore = "desktop: records the test pattern; run with --ignored when the user is away"]
+#[ignore = "desktop: records the screen and tone from pattern.exe. When the user is away, run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture recorder`"]
 fn a_stop_after_200_ms_is_too_short_and_leaves_no_file() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
     let (_back, _front, hwnd) = patterns("1280x720", &[]);
@@ -249,7 +249,7 @@ fn a_stop_after_200_ms_is_too_short_and_leaves_no_file() {
 }
 
 #[test]
-#[ignore = "desktop: records the test pattern; run with --ignored when the user is away"]
+#[ignore = "desktop: records the screen and tone from pattern.exe. When the user is away, run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture recorder`"]
 fn discard_leaves_no_file() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
     let (_back, _front, hwnd) = patterns("1280x720", &[]);
@@ -268,7 +268,7 @@ fn discard_leaves_no_file() {
 }
 
 #[test]
-#[ignore = "desktop: records the test pattern; run with --ignored when the user is away"]
+#[ignore = "desktop: records the screen and tone from pattern.exe. When the user is away, run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture recorder`"]
 fn low_free_space_stops_with_disk_full_and_the_file_plays() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
     let (_back, _front, hwnd) = patterns("1280x720", &[]);
@@ -293,7 +293,7 @@ fn low_free_space_stops_with_disk_full_and_the_file_plays() {
 }
 
 #[test]
-#[ignore = "desktop: records the test pattern; run with --ignored when the user is away"]
+#[ignore = "desktop: records the screen and tone from pattern.exe. When the user is away, run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture recorder`"]
 fn closing_the_recorded_window_stops_with_target_closed_and_the_file_plays() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
     let (_back, _front, hwnd) = patterns("1280x720", &[]);
@@ -320,7 +320,7 @@ fn closing_the_recorded_window_stops_with_target_closed_and_the_file_plays() {
 }
 
 #[test]
-#[ignore = "desktop: records the test pattern; run with --ignored when the user is away"]
+#[ignore = "desktop: records the screen and tone from pattern.exe. When the user is away, run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture recorder`"]
 fn prepared_during_the_countdown_the_first_frame_is_at_the_start() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
     let (_back, _front, hwnd) = patterns("1280x720", &[]);

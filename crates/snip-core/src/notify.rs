@@ -2438,7 +2438,7 @@ mod tests {
     /// snip running (its activator would take the click). Not over the test pattern:
     /// Windows holds notifications back while a full-screen window is in front.
     #[test]
-    #[ignore = "shows a Windows notification on screen and clicks it"]
+    #[ignore = "desktop: clicks a notification with Facet installed and closed. When the user is away, run `cargo test -p snip-core --lib notify::tests::notification_on_screen_shows_and_a_click_reaches_core -- --ignored --exact`"]
     fn notification_on_screen_shows_and_a_click_reaches_core() {
         use windows::Win32::UI::HiDpi::{
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,

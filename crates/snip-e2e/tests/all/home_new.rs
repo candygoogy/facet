@@ -114,7 +114,7 @@ fn button_centre(hwnd: isize, name: &str) -> Option<(i32, i32)> {
 }
 
 #[test]
-#[ignore = "desktop: Home's New over the pattern; run with --ignored when the user is away"]
+#[ignore = "desktop: clicks New over the pattern with test-hooks builds of facet.exe and facet-ui.exe. When the user is away, run `FACET_EXE=$PWD/target/debug/facet.exe cargo test -p snip-e2e --test all home_new::homes_new_leaves_home_out_of_the_picture -- --ignored --exact`"]
 fn homes_new_leaves_home_out_of_the_picture() {
     // Physical pixels everywhere, as Facet's windows and its picture use them.
     snip_win::set_dpi_awareness().unwrap();

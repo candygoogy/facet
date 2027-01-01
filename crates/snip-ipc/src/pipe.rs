@@ -1602,7 +1602,7 @@ mod tests {
     /// Not a test of its own: run by the test below as its Low integrity child. It makes
     /// the pipe name it is given first and keeps it for 20 s.
     #[test]
-    #[ignore = "the Low integrity child of the squatter test"]
+    #[ignore = "desktop: claims the pipe name at low integrity, started by the test `a_name_taken_first_by_a_low_integrity_program_does_not_stop_the_server`"]
     fn low_integrity_squatter_child() {
         let Some(name) = std::env::var_os(CHILD_VAR) else {
             return;

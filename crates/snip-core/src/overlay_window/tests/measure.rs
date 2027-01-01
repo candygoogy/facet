@@ -1,6 +1,6 @@
 //! What the capture screen costs while it is used: each pointer move and each frame of a
 //! hidden 4K overlay, in this thread's processor cycles, heap allocations and marks pixels
-//! painted. Run by hand in release (`--run-ignored only`); it prints and asserts nothing.
+//! painted. The tests print measurements without asserting thresholds.
 
 use std::alloc::{GlobalAlloc, Layout as AllocLayout, System};
 
@@ -278,7 +278,7 @@ fn selection(overlay: &mut Overlay) {
 }
 
 #[test]
-#[ignore = "measure: run by hand in release with --run-ignored only"]
+#[ignore = "measure: counts cycles and allocations on a hidden 4K overlay. Run `cargo test -p snip-core --release --lib overlay_window::tests::measure::measure_the_capture_screen_in_use -- --ignored --exact --nocapture`"]
 fn measure_the_capture_screen_in_use() {
     for (rate, per, step) in [("125", 1usize, (12, 7)), ("1000", 4, (3, 2))] {
         // Drawing a new selection, the magnifier off and on Auto.
@@ -433,7 +433,7 @@ fn graphics_mb(overlay: &mut Overlay) -> f64 {
 /// Captures in a row on one overlay, as Core has it: how long it takes to show, to its first
 /// settled frame and to close, and what the process and the card hold after each.
 #[test]
-#[ignore = "measure: run by hand in release with --run-ignored only"]
+#[ignore = "measure: times repeated captures on a hidden overlay. Run `cargo test -p snip-core --release --lib overlay_window::tests::measure::measure_captures_in_a_row -- --ignored --exact --nocapture`"]
 fn measure_captures_in_a_row() {
     CTRL_HELD.set(false);
     let (mut o, layout) = hidden_overlay_on(four_k(), true);

@@ -1,5 +1,4 @@
-//! The frame source against the test pattern. Every test here captures the screen, so all are
-//! ignored by default; run them with `--ignored` when nobody is using the screen. Each shows the
+//! The frame source against the test pattern. Every test here captures the screen. Each shows the
 //! full-screen pattern on every monitor first and `pattern.exe --video --size 800x600` over it,
 //! so no capture ever holds the real desktop.
 
@@ -74,7 +73,7 @@ fn next_notice(source: &mut Source, limit: Duration) -> Option<SourceEvent> {
 }
 
 #[test]
-#[ignore = "desktop: captures the test pattern; run with --ignored when the user is away"]
+#[ignore = "desktop: captures the screen with pattern.exe. When the user is away, run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture source`"]
 fn zone_frames_arrive_and_count_up() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
     let (_back, _front, hwnd) = patterns("800x600", &[]);
@@ -99,7 +98,7 @@ fn zone_frames_arrive_and_count_up() {
 }
 
 #[test]
-#[ignore = "desktop: captures the test pattern; run with --ignored when the user is away"]
+#[ignore = "desktop: captures the screen with pattern.exe. When the user is away, run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture source`"]
 fn window_keeps_its_size_after_a_resize() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
     let (_back, _front, hwnd) = patterns("800x600", &[]);
@@ -136,7 +135,7 @@ fn window_keeps_its_size_after_a_resize() {
 }
 
 #[test]
-#[ignore = "desktop: captures the test pattern; run with --ignored when the user is away"]
+#[ignore = "desktop: captures the screen with pattern.exe. When the user is away, run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture source`"]
 fn closing_the_window_reports_target_closed() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
     let (_back, _front, hwnd) = patterns("800x600", &[]);
@@ -150,7 +149,7 @@ fn closing_the_window_reports_target_closed() {
 }
 
 #[test]
-#[ignore = "desktop: captures the test pattern; run with --ignored when the user is away"]
+#[ignore = "desktop: captures the screen with pattern.exe. When the user is away, run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture source`"]
 fn minimising_and_restoring_are_reported() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
     let (_back, _front, hwnd) = patterns("800x600", &[]);

@@ -8940,7 +8940,7 @@ mod tests {
     /// How long Save holds the window's thread, waiting for the file (as before) and in the
     /// background, at 4K and 3840 x 30,000 with a drawing: run by hand, provisional.
     #[test]
-    #[ignore = "measure: run by hand on the graphics card"]
+    #[ignore = "measure: times Save on the editor thread with the GPU. Run `cargo test -p snip-core --lib editor_window::tests::measure_save_on_the_window_s_thread -- --ignored --exact --nocapture`"]
     fn measure_save_on_the_window_s_thread() {
         snip_win::set_dpi_awareness().unwrap();
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))

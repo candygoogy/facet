@@ -34,7 +34,7 @@ fn frame_painter_draws_the_counter() {
 /// The test says so (`NOT JUDGED`, shown for a passing run too: `.config/nextest.toml`) and
 /// still checks the rest: the frame numbers' steps, the stripes, the tones and their offsets.
 #[test]
-#[ignore = "desktop: shows the pattern and plays a tone; run with --ignored when the user is away"]
+#[ignore = "desktop: shows the pattern and plays a tone. When the user is away, run `cargo test -p snip-e2e --test all video_pattern::smoke_six_seconds -- --ignored --exact --nocapture`"]
 fn smoke_six_seconds() {
     let dir = std::path::Path::new(concat!(
         env!("CARGO_TARGET_TMPDIR"),

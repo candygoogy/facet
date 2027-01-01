@@ -363,7 +363,7 @@ mod tests {
     /// A smart trim given up after its output was opened (the copied part found out of
     /// order) still ends as the whole range encoded again, with no temporary left behind.
     #[test]
-    #[ignore = "media: encodes; run with --ignored"]
+    #[ignore = "media: encodes video. Run `cargo test -p snip-media --lib trim::smart::tests::a_late_failed_check_falls_back_to_the_whole_encode -- --ignored --exact`"]
     fn a_late_failed_check_falls_back_to_the_whole_encode() {
         let dir = PathBuf::from(concat!(
             env!("CARGO_MANIFEST_DIR"),

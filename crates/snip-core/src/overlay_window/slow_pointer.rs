@@ -790,7 +790,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "desktop: pins the real pointer with ClipCursor; run with --ignored when the user is away"]
+    #[ignore = "desktop: pins the real pointer with ClipCursor. When the user is away, run `cargo test -p snip-core --lib overlay_window::slow_pointer::tests::the_pin_holds_the_pointer_and_its_release_frees_it -- --ignored --exact`"]
     fn the_pin_holds_the_pointer_and_its_release_frees_it() {
         use windows::Win32::Foundation::POINT;
         use windows::Win32::UI::WindowsAndMessaging::{GetClipCursor, GetCursorPos};

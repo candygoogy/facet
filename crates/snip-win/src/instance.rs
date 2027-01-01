@@ -817,7 +817,7 @@ mod tests {
     /// sandboxed program of the same user). It takes the instance's session name and makes
     /// a message window of its class, as an impostor would, and keeps them for 20 s.
     #[test]
-    #[ignore = "the Low integrity child of the impostor tests"]
+    #[ignore = "desktop: creates an impostor window at low integrity, started by the test `a_low_integrity_impostor_is_not_taken_for_the_running_copy` and `a_low_integrity_window_does_not_take_the_running_copy_s_words`"]
     fn low_integrity_impostor_child() {
         let Some(name) = std::env::var_os(CHILD_VAR) else {
             return;

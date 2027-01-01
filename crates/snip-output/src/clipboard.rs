@@ -3129,7 +3129,7 @@ mod tests {
     /// encodes (PNG, JPEG) at 4K and 3840 x 30,000: run by hand, provisional.
     #[cfg(feature = "manual-benches")]
     #[test]
-    #[ignore = "measure: run by hand"]
+    #[ignore = "measure: times encoding for Copy and Save. Run `cargo test -p snip-output --features manual-benches --lib clipboard::tests::measure_copy_and_save_encodes -- --ignored --exact --nocapture`"]
     fn measure_copy_and_save_encodes() {
         let mut cut = busy(3840, 2160);
         cut.bgra[..4].fill(0);

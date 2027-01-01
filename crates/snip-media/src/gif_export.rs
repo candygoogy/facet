@@ -1834,7 +1834,7 @@ mod tests {
     /// A run that ends after the panel let the device go (its estimate cancelled too late)
     /// keeps nothing; a run started after the release keeps its device again.
     #[test]
-    #[ignore = "media: makes a graphics device"]
+    #[ignore = "media: makes a graphics device. Run `cargo test -p snip-media --lib gif_export::tests::a_release_wins_over_a_late_keep -- --ignored --exact`"]
     fn a_release_wins_over_a_late_keep() {
         release_gif_device();
         let opening = KeptDevice::take_with(|| {

@@ -397,7 +397,7 @@ fn hardware_device_is_shared() {
 }
 
 #[test]
-#[ignore = "desktop: shows a window; run with --ignored when the user is away"]
+#[ignore = "desktop: shows a window on a hidden desktop. Run `cargo xtask hidden`"]
 fn window_targets_present() {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,

@@ -11,7 +11,7 @@ use super::{PinManager, PinOptions};
 /// Closing it later destroys it. Compare each after the compositor has let go, with
 /// and without the fade, on the same renderer. No overlay or PNG worker here.
 #[test]
-#[ignore = "measure: run by hand on the graphics card"]
+#[ignore = "measure: checks memory and GPU references after closing pins. Run `cargo test -p snip-core --lib pin::measure::measure_closed_pins -- --ignored --exact --nocapture`"]
 fn measure_closed_pins() {
     use std::time::Duration;
 

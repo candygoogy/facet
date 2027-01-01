@@ -454,7 +454,7 @@ fn round(label: &str, w: u32, h: u32) {
 }
 
 #[test]
-#[ignore = "measure: run by hand on the graphics card"]
+#[ignore = "measure: times drawing on the GPU. Run `cargo test -p snip-core --release --lib editor_window::measure::measure_drawing_frames -- --ignored --exact --nocapture`"]
 fn measure_drawing_frames() {
     let rounds: usize = std::env::var("SNIP_MEASURE_ROUNDS")
         .ok()
@@ -622,10 +622,9 @@ fn drive_visible(e: &Editor, msg: u32, wp: usize, l: LPARAM) {
 /// 2. 3840 x 30,000 tall picture: pan, long blur, auto-copy, background Save (PNG + JPEG)
 ///    while continuing to draw/pan, and Pin to screen.
 ///
-/// Run with `SNIP_EDITOR_FRAME_TRACE=<path.csv>` (and optional `SNIP_PIN_FRAME_TRACE`,
-/// `SNIP_TRACE_DIR`) in `--release --lib` when the user is away. Never touches the registry.
+/// Optional settings include `SNIP_PIN_FRAME_TRACE` and `SNIP_TRACE_DIR`. Never touches the registry.
 #[test]
-#[ignore = "desktop-trace: shows an editor window for Part 1 item 7; run with --ignored when the user is away"]
+#[ignore = "desktop: traces the editor on screen and uses the clipboard. When the user is away, run `SNIP_EDITOR_FRAME_TRACE=../../target/editor-frames.csv cargo test -p snip-core --release --lib editor_window::measure::trace_editor_on_screen -- --ignored --exact --nocapture`"]
 fn trace_editor_on_screen() {
     use crate::pin::{PinManager, PinOptions};
 

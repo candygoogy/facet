@@ -862,7 +862,7 @@ fn toolbar_picture(dark: bool, accent: [u8; 4], focus: Option<ControlId>) -> sni
 /// [`toolbar_focus_ring_pictures`] in the app's real accent, with no focus ring. How to
 /// regenerate: see [`write_readme_still`].
 #[test]
-#[ignore = "writes docs/images with SNIP_README_STILLS=1"]
+#[ignore = "media: writes PNGs to docs/images. Run `SNIP_README_STILLS=1 cargo test -p snip-render --test all markup_controls::readme_stills_markup_toolbar -- --ignored --exact`"]
 fn readme_stills_markup_toolbar() {
     for (dark, theme) in [(true, "dark"), (false, "light")] {
         let still = toolbar_picture(dark, default_accent(dark), None);

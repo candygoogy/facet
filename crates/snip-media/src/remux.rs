@@ -477,7 +477,7 @@ mod tests {
     /// A second remux of a file waits for the first and then finds it plain: it writes
     /// nothing, so it can neither append at the old end nor cut the first one's index off.
     #[test]
-    #[ignore = "media: needs the GPU encoder; run with --ignored"]
+    #[ignore = "media: needs the GPU encoder. Run `cargo test -p snip-media --lib remux::tests::a_second_remux_waits_and_leaves_the_finished_file_alone -- --ignored --exact`"]
     fn a_second_remux_waits_and_leaves_the_finished_file_alone() {
         let dir = std::path::Path::new(concat!(
             env!("CARGO_MANIFEST_DIR"),

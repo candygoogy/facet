@@ -407,7 +407,7 @@ fn pictures(layout: &snip_geometry::Layout) -> Vec<Bitmap> {
 }
 
 #[test]
-#[ignore = "desktop: shows the overlay; run with --ignored when the user is away"]
+#[ignore = "desktop: shows the overlay. When the user is away, run `cargo test -p snip-core --test all app::second_trigger_while_open_is_ignored -- --ignored --exact`"]
 fn second_trigger_while_open_is_ignored() {
     // The frozen screen is synthetic: nothing is captured.
     let sb = Sandbox::new("second");

@@ -157,21 +157,21 @@ fn auto_copy(label: &str, size: Size, doc: &Document, lazy: bool) {
 }
 
 #[test]
-#[ignore = "measure: run by hand on the graphics card"]
+#[ignore = "measure: times flattening on the GPU. Run `cargo test -p snip-render --features manual-benches --test all measure_after_capture::measure_auto_copy_tall -- --ignored --exact --nocapture`"]
 fn measure_auto_copy_tall() {
     let size = Size { w: 3840, h: 30_000 };
     auto_copy("tall", size, &arrow(size, 14_000.0), true);
 }
 
 #[test]
-#[ignore = "measure: run by hand on the graphics card"]
+#[ignore = "measure: times flattening on the GPU. Run `cargo test -p snip-render --features manual-benches --test all measure_after_capture::measure_auto_copy_4k -- --ignored --exact --nocapture`"]
 fn measure_auto_copy_4k() {
     let size = Size { w: 3840, h: 2160 };
     auto_copy("4k", size, &arrow(size, 200.0), false);
 }
 
 #[test]
-#[ignore = "measure: run by hand on the graphics card"]
+#[ignore = "measure: times flattening on the GPU. Run `cargo test -p snip-render --features manual-benches --test all measure_after_capture::measure_copy_two_monitors -- --ignored --exact --nocapture`"]
 fn measure_copy_two_monitors() {
     let r = Renderer::new(Backend::Hardware).unwrap();
     let mon = Size { w: 3840, h: 2160 };

@@ -63,7 +63,7 @@ fn a_monitor_that_was_attached_before_is_passed_over() {
 
 /// Reads this PC's real wallpaper settings, changes nothing.
 #[test]
-#[ignore = "asks Windows for this PC's wallpaper"]
+#[ignore = "desktop: reads this PC's wallpaper settings. When the user is away, run `cargo test -p snip-win --lib wallpaper::tests::this_pc_s_wallpaper_is_found -- --ignored --exact`"]
 fn this_pc_s_wallpaper_is_found() {
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
     // SAFETY: this test's own thread, which ends with the test.

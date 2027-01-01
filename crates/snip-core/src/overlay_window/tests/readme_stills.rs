@@ -28,7 +28,7 @@ fn cut(b: &Bitmap, r: Rect) -> Bitmap {
 /// `docs\images\wheel-picture.png` and `wheel-column.png`: the same pointer place, lit as
 /// the wheel's steps light it, with the breadcrumb the wheel shows.
 #[test]
-#[ignore = "writes docs/images with SNIP_README_STILLS=1"]
+#[ignore = "media: writes PNGs to docs/images. Run `SNIP_README_STILLS=1 cargo test -p snip-core --lib overlay_window::tests::readme_stills::readme_stills_wheel -- --ignored --exact`"]
 fn readme_stills_wheel() {
     let monitor = Monitor {
         id: MonitorId(1),

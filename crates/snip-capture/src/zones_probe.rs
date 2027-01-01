@@ -6,11 +6,6 @@
 //! rectangles moved between two reads. Never a name, text, title, address or picture. It
 //! opens no window and sends no input.
 //!
-//! ```text
-//! $env:SNIP_ZONE_PROBE_OUT = "<folder>\probe-x.json"
-//! cargo nextest run -p snip-capture -E 'test(zone_probe_front_browser)' --run-ignored only --no-capture
-//! ```
-//!
 //! The front browser window is the topmost visible, unminimised Chromium window (Edge or
 //! Chrome) with one visible page; keep it visible on screen while the probe runs.
 //!
@@ -42,7 +37,7 @@ const OUT_ENV: &str = "SNIP_ZONE_PROBE_OUT";
 const STEP_DIP: i32 = 16;
 
 #[test]
-#[ignore = "desktop: reads the front browser window's UI Automation tree; run by hand"]
+#[ignore = "desktop: reads the front browser window's UI Automation tree. When the user is away, run `SNIP_ZONE_PROBE_OUT=../../target/zone_probe_front_browser.json cargo test -p snip-capture --lib zone_probe_front_browser -- --ignored --nocapture`"]
 fn zone_probe_front_browser() {
     let out = std::env::var(OUT_ENV).expect("SNIP_ZONE_PROBE_OUT names the file to write");
     let json = snip_win::with_mta(run).expect("a visible Chromium window with one page");
@@ -439,7 +434,7 @@ const DELAY_ENV: &str = "SNIP_ZONE_PROBE_DELAY";
 /// the start, so there is time to bring the app to the front. Facet's own windows and
 /// the taskbar are refused.
 #[test]
-#[ignore = "desktop: reads one app window's UI Automation tree; run by hand"]
+#[ignore = "desktop: reads one app window's UI Automation tree. When the user is away, run `SNIP_ZONE_PROBE_OUT=../../target/zone_probe_front_app.json cargo test -p snip-capture --lib zone_probe_front_app -- --ignored --nocapture`"]
 fn zone_probe_front_app() {
     let out = std::env::var(OUT_ENV).expect("SNIP_ZONE_PROBE_OUT names the file to write");
     let json = snip_win::with_mta(run_app).expect("a visible app window");

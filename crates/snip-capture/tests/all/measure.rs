@@ -1,7 +1,6 @@
 //! Timing and page faults of reading a selection back, on the graphics card when there is
-//! one (WARP otherwise), from synthetic frozen pictures: no screen, no window. Run by hand,
-//! in release; the numbers are provisional on a shared PC:
-//! `cargo test --release -p snip-capture --features test-support --test all measure -- --ignored --nocapture`
+//! one (WARP otherwise), from synthetic frozen pictures: no screen, no window. Numbers are
+//! provisional on a shared PC.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -149,7 +148,7 @@ fn median(v: &mut [f64]) -> f64 {
 /// `block_ms`, the clipboard's block is written (what the clipboard waits for); `p50_ms`,
 /// the picture is in. All from `start_read`.
 #[test]
-#[ignore = "measure: run by hand"]
+#[ignore = "measure: times readback and counts page faults. Run `cargo test -p snip-capture --release --features test-support --test all measure::measure_readback_and_its_page_faults -- --ignored --exact --nocapture`"]
 fn measure_readback_and_its_page_faults() {
     let (device, kind) = device();
     let one = [rect(0, 0, 3840, 2160)];

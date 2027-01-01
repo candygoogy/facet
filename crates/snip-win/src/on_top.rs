@@ -297,7 +297,7 @@ mod tests {
     /// card is a plain topmost popup that is never activated, shown as
     /// `snip_render::window::transient::show` shows one (that crate builds on this one).
     #[test]
-    #[ignore = "desktop: shows two windows and moves the foreground; run with --ignored when the user is away"]
+    #[ignore = "desktop: shows two windows and moves the foreground. When the user is away, run `cargo test -p snip-win --lib on_top::tests::the_card_goes_back_above_a_topmost_window_given_the_foreground -- --ignored --exact`"]
     fn the_card_goes_back_above_a_topmost_window_given_the_foreground() {
         use snip_geometry::Rect;
         use windows::Win32::Foundation::HINSTANCE;

@@ -4539,7 +4539,7 @@ mod tests {
     /// Synthetic silence and a counter pattern. No HWND, input, clipboard,
     /// share target or recording device.
     #[test]
-    #[ignore = "media: needs the GPU's video engine"]
+    #[ignore = "media: needs the GPU's video engine. Run `cargo test -p snip-video --lib clip_window::tests::external_clip_plays_trims_copies_and_exports_without_altering_source -- --ignored --exact`"]
     fn external_clip_plays_trims_copies_and_exports_without_altering_source() {
         use snip_media::{GifOptions, GraphicsDevice, inspect, write_pattern_clip};
         use snip_win::transfer_file::{ExternalClip, Snapshot};

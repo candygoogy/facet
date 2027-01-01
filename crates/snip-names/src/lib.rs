@@ -616,7 +616,7 @@ mod tests {
     /// Not a test of its own: run by the test below as its child. Ends with 0 when it
     /// could make or open the namespace, 3 when not.
     #[test]
-    #[ignore = "the child of the namespace test"]
+    #[ignore = "desktop: probes the namespace at medium and low integrity, started by the test `a_low_integrity_program_cannot_reach_the_namespace`"]
     fn namespace_probe_child() {
         if std::env::var_os(PROBE_VAR).is_none() {
             return;

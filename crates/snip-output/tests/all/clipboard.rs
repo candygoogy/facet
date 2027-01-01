@@ -1,5 +1,4 @@
-//! The clipboard round trip. These tests take over the clipboard of the desktop they run on,
-//! so they are ignored by default: run them with `--ignored` only when nobody is using the PC.
+//! The clipboard round trip. These tests take over the clipboard of the desktop they run on.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -34,7 +33,7 @@ fn pattern() -> Bitmap {
 }
 
 #[test]
-#[ignore = "desktop: uses the clipboard; run with --ignored when the user is away"]
+#[ignore = "desktop: replaces the clipboard contents. When the user is away, run `cargo nextest run -p snip-output --test all --run-ignored only --no-capture clipboard`"]
 fn copy_then_read_is_identical() {
     let picture = pattern();
     copy_image(Arc::new(picture.clone())).unwrap();
@@ -46,7 +45,7 @@ fn copy_then_read_is_identical() {
 }
 
 #[test]
-#[ignore = "desktop: uses the clipboard; run with --ignored when the user is away"]
+#[ignore = "desktop: replaces the clipboard contents. When the user is away, run `cargo nextest run -p snip-output --test all --run-ignored only --no-capture clipboard`"]
 fn busy_clipboard_reports_busy() {
     let (opened_tx, opened_rx) = std::sync::mpsc::channel();
     let holder = std::thread::spawn(move || {
@@ -75,7 +74,7 @@ fn busy_clipboard_reports_busy() {
 }
 
 #[test]
-#[ignore = "desktop: uses the clipboard; run with --ignored when the user is away"]
+#[ignore = "desktop: replaces the clipboard contents. When the user is away, run `cargo nextest run -p snip-output --test all --run-ignored only --no-capture clipboard`"]
 fn copy_without_waiting_answers_once_placed() {
     let picture = pattern();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -94,7 +93,7 @@ fn copy_without_waiting_answers_once_placed() {
 }
 
 #[test]
-#[ignore = "desktop: uses the clipboard; run with --ignored when the user is away"]
+#[ignore = "desktop: replaces the clipboard contents. When the user is away, run `cargo nextest run -p snip-output --test all --run-ignored only --no-capture clipboard`"]
 fn copy_files_puts_one_path() {
     let path = std::path::PathBuf::from(r"C:\Users\u\Videos\clip test.mp4");
     copy_files_asked(std::slice::from_ref(&path), ClipTicket::now()).unwrap();

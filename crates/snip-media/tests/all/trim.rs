@@ -186,7 +186,7 @@ fn smart_trims_match_the_whole_encode(src: &Clip, tag: &str, ranges: &[(u64, u64
 /// cut has a key frame inside (numbers 107, 161, 264, 317, 372), the second across the still
 /// second.
 #[test]
-#[ignore = "media: encodes; run with --ignored"]
+#[ignore = "media: encodes video. Run `cargo test -p snip-media --test all trim::smart_trim_takes_a_clip_with_frames_left_out -- --ignored --exact`"]
 fn smart_trim_takes_a_clip_with_frames_left_out() {
     let src = recorded_clip("trim-src-still", |n, random| {
         random % 8 == 3 || (4 * u64::from(FPS)..5 * u64::from(FPS)).contains(&n)
@@ -200,7 +200,7 @@ fn smart_trim_takes_a_clip_with_frames_left_out() {
 /// A screen that moves for a second and a half and then twice a second: rated at about
 /// 11 fps, with up to six stored frames to a number where it moved.
 #[test]
-#[ignore = "media: encodes; run with --ignored"]
+#[ignore = "media: encodes video. Run `cargo test -p snip-media --test all trim::smart_trim_takes_a_clip_that_hardly_moves -- --ignored --exact`"]
 fn smart_trim_takes_a_clip_that_hardly_moves() {
     let src = recorded_clip("trim-src-sparse", |n, _| n > 90 && !n.is_multiple_of(30));
     smart_trims_match_the_whole_encode(&src, "sparse", &[(5, 60), (3, 100)]);
@@ -210,7 +210,7 @@ fn smart_trim_takes_a_clip_that_hardly_moves() {
 /// copies the frames as stored, as a cut on any other key frame does: the frame shown there
 /// is that key frame.
 #[test]
-#[ignore = "media: encodes; run with --ignored"]
+#[ignore = "media: encodes video. Run `cargo test -p snip-media --test all trim::a_cut_on_a_key_frame_captured_late_is_copied -- --ignored --exact`"]
 fn a_cut_on_a_key_frame_captured_late_is_copied() {
     let src = recorded_clip("trim-src-late-key", |_, _| false);
     let stored = coded_frames(&src.0).unwrap();
@@ -259,7 +259,7 @@ fn a_cut_on_a_key_frame_captured_late_is_copied() {
 }
 
 #[test]
-#[ignore = "media: encodes; run with --ignored"]
+#[ignore = "media: encodes video. Run `cargo test -p snip-media --test all trim::whole_range_reproduces_the_length -- --ignored --exact`"]
 fn whole_range_reproduces_the_length() {
     let src = counter_clip("trim-src-whole", FRAMES);
     let dst = Clip::new("trim-dst-whole");
@@ -284,7 +284,7 @@ fn whole_range_reproduces_the_length() {
 /// A single frame is too short; a range past the clip's end is refused. Neither leaves a
 /// file.
 #[test]
-#[ignore = "media: encodes; run with --ignored"]
+#[ignore = "media: encodes video. Run `cargo test -p snip-media --test all trim::short_and_invalid_ranges_are_refused -- --ignored --exact`"]
 fn short_and_invalid_ranges_are_refused() {
     let src = counter_clip("trim-src-refused", SHORT);
     let dst = Clip::new("trim-dst-refused");
@@ -313,7 +313,7 @@ fn short_and_invalid_ranges_are_refused() {
 }
 
 #[test]
-#[ignore = "media: encodes; run with --ignored"]
+#[ignore = "media: encodes video. Run `cargo test -p snip-media --test all trim::cancel_leaves_no_file -- --ignored --exact`"]
 fn cancel_leaves_no_file() {
     let src = counter_clip("trim-src-cancel", FRAMES);
     let dst = Clip::new("trim-dst-cancel");
@@ -342,7 +342,7 @@ fn trimmed_name_inserts_before_the_extension() {
 /// DXVA decoders can pad 1920x1080 surfaces to 1920x1088. Both a mid-GOP cut
 /// and a keyframe-aligned copy must preserve frame boundaries and audio sync.
 #[test]
-#[ignore = "media: encodes; run with --ignored"]
+#[ignore = "media: encodes video. Run `cargo test -p snip-media --test all trim::trim_1080p_padded_surface_is_exact_to_the_frame -- --ignored --exact`"]
 fn trim_1080p_padded_surface_is_exact_to_the_frame() {
     const FULL_HD: Size = Size { w: 1920, h: 1080 };
     let src = counter_clip_sized("trim-src-1080p", FULL_HD, 180);
@@ -401,7 +401,7 @@ fn trim_1080p_padded_surface_is_exact_to_the_frame() {
 /// sound, the copied key frames stay key frames, and a seek into the copied part shows the
 /// right picture.
 #[test]
-#[ignore = "media: encodes; run with --ignored"]
+#[ignore = "media: encodes video. Run `cargo test -p snip-media --test all trim::smart_trim_copies_from_the_next_key_frame -- --ignored --exact`"]
 fn smart_trim_copies_from_the_next_key_frame() {
     let src = counter_clip("trim-src-smart", FRAMES);
     // A head of 43 frames, and one of a single frame (the key frame right after the cut).

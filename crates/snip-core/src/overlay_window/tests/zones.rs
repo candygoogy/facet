@@ -2636,11 +2636,9 @@ fn the_window_list_is_asked_for_at_the_key_press_and_never_while_the_overlay_is_
 /// included): a zigzag across the window, the pane and the button, many rounds, the median
 /// printed, and a crawl over the pane's and the button's edge at 125 DIP/s; each with zones
 /// lighting under every move and settled (the zigzag travels, the crawl lights once
-/// settled). Moves are
-/// 8 ms apart on the pace's clock. A release build only: `cargo nextest run --release -p
-/// snip-core -E 'test(zones_bench_hover_per_move)' --run-ignored only --no-capture`.
+/// settled). Moves are 8 ms apart on the pace's clock.
 #[test]
-#[ignore = "micro-bench: run in release with --run-ignored only"]
+#[ignore = "measure: times pointer moves over zones. Run `cargo test -p snip-core --release --lib overlay_window::tests::zones::zones_bench_hover_per_move -- --ignored --exact --nocapture`"]
 fn zones_bench_hover_per_move() {
     let zigzag: Vec<Point> = (0..400)
         .map(|i| {

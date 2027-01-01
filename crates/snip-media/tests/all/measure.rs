@@ -7,7 +7,6 @@
 //!
 //! List the names with `cargo test --release -p snip-media --test all -- --ignored --list measure::`.
 //! Run just one per process, since the writer made ahead belongs to the process.
-//! `cargo test --release -p snip-media --test all -- --ignored --nocapture --exact measure::recording_at_4k60`
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -121,14 +120,14 @@ fn sound(n: u64) -> Vec<f32> {
 /// Writer creation for the user's zone when the writer made ahead is for the recording
 /// before's size (as in all five of the user's recordings of 2026-12-22).
 #[test]
-#[ignore = "measure: needs the GPU encoder"]
+#[ignore = "measure: needs the GPU encoder. Run `cargo test -p snip-media --release --test all measure::writer_when_the_one_kept_is_for_another_size -- --ignored --exact --nocapture`"]
 fn writer_when_the_one_kept_is_for_another_size() {
     measure_writer("other_size", "other-size", KEPT, None, false);
 }
 
 /// The same when the writer made ahead is for the zone's size.
 #[test]
-#[ignore = "measure: needs the GPU encoder"]
+#[ignore = "measure: needs the GPU encoder. Run `cargo test -p snip-media --release --test all measure::writer_when_the_one_kept_is_for_its_size -- --ignored --exact --nocapture`"]
 fn writer_when_the_one_kept_is_for_its_size() {
     measure_writer("same_size", "same-size", ZONE, None, true);
 }
@@ -136,7 +135,7 @@ fn writer_when_the_one_kept_is_for_its_size() {
 /// The helper's way since Core says what the selection records: the writer kept for the
 /// recording before's size is made again for the zone before Start, then taken.
 #[test]
-#[ignore = "measure: needs the GPU encoder"]
+#[ignore = "measure: needs the GPU encoder. Run `cargo test -p snip-media --release --test all measure::writer_when_the_one_kept_is_made_again_for_the_selection -- --ignored --exact --nocapture`"]
 fn writer_when_the_one_kept_is_made_again_for_the_selection() {
     measure_writer("made_again", "again", KEPT, Some(ZONE), true);
 }
@@ -171,7 +170,7 @@ fn measure_writer(case: &str, name: &str, first: Size, second: Option<Size>, reu
 /// then Stop (finish, then the in-place finish), opening the clip to its first frame, and two
 /// trims (from a key frame, and off one). Seconds from `SNIP_MEASURE_SECONDS` (20).
 #[test]
-#[ignore = "measure: needs the GPU encoder, about 40 s"]
+#[ignore = "measure: needs the GPU encoder, about 40 s. Run `cargo test -p snip-media --release --test all measure::recording_at_4k60 -- --ignored --exact --nocapture`"]
 fn recording_at_4k60() {
     let seconds: u64 = std::env::var("SNIP_MEASURE_SECONDS")
         .ok()
@@ -362,7 +361,7 @@ fn kept_still_screen_4k60_clip() -> PathBuf {
 /// and one on the clip's start, each `SNIP_MEASURE_ROUNDS` times (3). Time, processor time
 /// and route.
 #[test]
-#[ignore = "measure: needs the GPU encoder"]
+#[ignore = "measure: needs the GPU encoder. Run `SNIP_MEASURE_CLIP=$PWD/target/measure.mp4 cargo test -p snip-media --release --test all measure::trims_of_a_still_screen_4k60_clip -- --ignored --exact --nocapture`"]
 fn trims_of_a_still_screen_4k60_clip() {
     let path = kept_still_screen_4k60_clip();
     let rounds: usize = std::env::var("SNIP_MEASURE_ROUNDS")
@@ -436,7 +435,7 @@ fn give(device: &GraphicsDevice, how: &str) {
 /// at each step, the seeks and the next open's time, `SNIP_MEASURE_ROUNDS` rounds (4) on one
 /// device.
 #[test]
-#[ignore = "measure: needs the GPU decoder"]
+#[ignore = "measure: needs the GPU decoder. Run `SNIP_MEASURE_CLIP=$PWD/target/measure.mp4 cargo test -p snip-media --release --test all measure::what_a_closed_clip_leaves_on_the_media_device -- --ignored --exact --nocapture`"]
 fn what_a_closed_clip_leaves_on_the_media_device() {
     let path = kept_still_screen_4k60_clip();
     let rounds: usize = std::env::var("SNIP_MEASURE_ROUNDS")
@@ -516,7 +515,7 @@ fn what_a_closed_clip_leaves_on_the_media_device() {
 /// the writer finished and gone, then what `trim` ([`give`]) gives back; `SNIP_MEASURE_ROUNDS`
 /// recordings (2).
 #[test]
-#[ignore = "measure: needs the GPU encoder"]
+#[ignore = "measure: needs the GPU encoder. Run `cargo test -p snip-media --release --test all measure::what_a_recording_leaves_on_the_media_device -- --ignored --exact --nocapture`"]
 fn what_a_recording_leaves_on_the_media_device() {
     let rounds: usize = std::env::var("SNIP_MEASURE_ROUNDS")
         .ok()

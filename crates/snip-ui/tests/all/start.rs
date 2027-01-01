@@ -158,7 +158,7 @@ impl Drop for KillOnDrop {
 /// SNIP_UI_WARM_HEADLESS=1 also times a request that must take the GPU
 /// back and prints the recorded phases for all three routes.
 #[test]
-#[ignore = "desktop-measure: shows Home and Settings repeatedly, run by hand"]
+#[ignore = "desktop: times opening Home and Settings. When the user is away, run `cargo test -p snip-ui --release --test all start::measure_main_open_on_screen -- --ignored --exact --nocapture`"]
 fn measure_main_open_on_screen() {
     measure_main(false);
 }
@@ -167,7 +167,7 @@ fn measure_main_open_on_screen() {
 /// Set SNIP_UI_LINGER_MS to the usual 180000 to sample again after
 /// 15 seconds and wait for the real idle deadline on the last close.
 #[test]
-#[ignore = "desktop-measure: repeatedly opens Home and Settings on the desktop"]
+#[ignore = "desktop: measures memory after closing Home and Settings. When the user is away, run `cargo test -p snip-ui --release --test all start::measure_main_memory_on_screen -- --ignored --exact --nocapture`"]
 fn measure_main_memory_on_screen() {
     measure_main(true);
 }
@@ -395,7 +395,7 @@ fn measure_main(memory: bool) {
 }
 
 #[test]
-#[ignore = "desktop: shows a window; run with --ignored when the user is away"]
+#[ignore = "desktop: shows a window. When the user is away, run `cargo test -p snip-ui --test all start::settings_window_opens_once_and_closing_it_ends_the_program -- --ignored --exact`"]
 fn settings_window_opens_once_and_closing_it_ends_the_program() {
     let folder = TestFolder(data_dir("settings"));
     let dir = &folder.0;
@@ -440,7 +440,7 @@ fn settings_window_opens_once_and_closing_it_ends_the_program() {
 /// A second launch turns the Home window to Settings. Wait on the original
 /// process itself to check that closing the window ends the program.
 #[test]
-#[ignore = "desktop: shows a window; run with --ignored when the user is away"]
+#[ignore = "desktop: shows a window. When the user is away, run `cargo test -p snip-ui --test all start::closing_home_and_settings_ends_the_program -- --ignored --exact`"]
 fn closing_home_and_settings_ends_the_program() {
     let folder = TestFolder(data_dir("home-settings"));
     let dir = &folder.0;

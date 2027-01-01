@@ -112,7 +112,7 @@ fn assert_plays(path: &Path) -> ClipReport {
 }
 
 #[test]
-#[ignore = "media: needs the GPU encoder; run with --ignored"]
+#[ignore = "media: needs the GPU encoder. Run `cargo test -p snip-media --test all finish::in_place_matches_the_copy -- --ignored --exact`"]
 fn in_place_matches_the_copy() {
     let frag = fragmented("match");
     let copied = frag.copy("match-copy");
@@ -201,7 +201,7 @@ fn box_start(path: &Path, kind: &str) -> u64 {
 /// in full, and a later pass finishes it as an uninterrupted one does. So does a commit write
 /// torn in two (only its size field, or only its type, on the disk).
 #[test]
-#[ignore = "media: needs the GPU encoder; run with --ignored"]
+#[ignore = "media: needs the GPU encoder. Run `cargo test -p snip-media --test all finish::a_crash_between_steps_leaves_a_clip_that_plays -- --ignored --exact`"]
 fn a_crash_between_steps_leaves_a_clip_that_plays() {
     let frag = fragmented("crash");
     let whole = frag.copy("crash-whole");
@@ -244,7 +244,7 @@ fn a_crash_between_steps_leaves_a_clip_that_plays() {
 
 /// A file the pass does not know (here: a box it has never seen) is copied as before.
 #[test]
-#[ignore = "media: needs the GPU encoder; run with --ignored"]
+#[ignore = "media: needs the GPU encoder. Run `cargo test -p snip-media --test all finish::a_file_the_pass_refuses_is_copied -- --ignored --exact`"]
 fn a_file_the_pass_refuses_is_copied() {
     let frag = fragmented("refused");
     let mut odd = std::fs::read(&frag.0).unwrap();

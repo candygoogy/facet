@@ -1698,7 +1698,7 @@ mod tests {
     /// Shows a card of a grey picture for 1 second and pumps messages and frames until it
     /// reports. Keep the pointer away from the bottom right corner, or it stays.
     #[test]
-    #[ignore = "desktop: shows a window; run with --ignored when the user is away"]
+    #[ignore = "desktop: shows a preview on a hidden desktop. Run `cargo xtask hidden`"]
     fn times_out_with_exactly_one_dismissed() {
         snip_win::set_dpi_awareness().unwrap();
         let renderer = Renderer::new(Backend::Software).unwrap();
@@ -1747,7 +1747,7 @@ mod tests {
     /// opacity, and reports nothing for the old one; dropping it, as a capture does, hides
     /// it at once.
     #[test]
-    #[ignore = "desktop: shows a window; run with --ignored when the user is away"]
+    #[ignore = "desktop: shows a preview on a hidden desktop. Run `cargo xtask hidden`"]
     fn a_newer_card_takes_the_window_where_it_is_and_a_capture_clears_it_at_once() {
         use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
         snip_win::set_dpi_awareness().unwrap();

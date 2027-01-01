@@ -1,7 +1,4 @@
 //! Headless frame times for scripted interactions with the main window.
-//! Ignored by default. Run in a release build with
-//!
-//! `cargo nextest run -p snip-ui --release --test all --run-ignored only --no-capture frames::`
 //!
 //! GPUI's test platform with Windows' own text system (DirectWrite shapes every line, as in
 //! the program), the executor's clock stepped one 240 Hz refresh per frame. A frame is drawn
@@ -298,7 +295,7 @@ fn show(cx: &mut VisualTestContext, main: &Entity<MainWindow>, view: View) {
 }
 
 #[test]
-#[ignore = "a measurement: run it in a release build, see the file's head"]
+#[ignore = "measure: times headless UI frames. Run `cargo nextest run -p snip-ui --release --test all --run-ignored only --no-capture frames`"]
 fn frame_times() {
     let mut hover = Vec::new();
     let mut scroll = Vec::new();
@@ -369,7 +366,7 @@ fn frame_times() {
 /// The first turn to Settings in a window (Settings made then, unless made ahead), from
 /// the gear's `show` to the end of the turn's first frame, against the second turn's.
 #[test]
-#[ignore = "a measurement: run it in a release build, see the file's head"]
+#[ignore = "measure: times headless UI frames. Run `cargo nextest run -p snip-ui --release --test all --run-ignored only --no-capture frames`"]
 fn first_turn() {
     let mut first = Vec::new();
     let mut second = Vec::new();
@@ -402,7 +399,7 @@ fn first_turn() {
 /// present are not included). The first open in each app pays for its text caches; the
 /// figures are over all opens.
 #[test]
-#[ignore = "a measurement: run it in a release build, see the file's head"]
+#[ignore = "measure: times headless UI frames. Run `cargo nextest run -p snip-ui --release --test all --run-ignored only --no-capture frames`"]
 fn open_times() {
     let opens = [
         ("home", Open::Home),
@@ -441,7 +438,7 @@ fn idle_frames(cx: &mut VisualTestContext, n: usize) -> usize {
 /// opening and closing, and first run's entrance: each frame's time, and how many frames are
 /// asked for during a second at rest after each has settled (none expected).
 #[test]
-#[ignore = "a measurement: run it in a release build, see the file's head"]
+#[ignore = "measure: times headless UI frames. Run `cargo nextest run -p snip-ui --release --test all --run-ignored only --no-capture frames`"]
 fn page_menu_and_first_run_frames() {
     let pages = [
         Page::General,

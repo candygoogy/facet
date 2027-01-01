@@ -200,7 +200,7 @@ fn the_prefix_raises_the_hidden_windows_and_puts_them_back() {
 }
 
 #[test]
-#[ignore = "desktop: shows a window; run with --ignored when the user is away"]
+#[ignore = "desktop: shows a window. When the user is away, run `cargo test -p snip-core --test all overlay::show_takes_keyboard_focus_and_escape_closes -- --ignored --exact`"]
 fn show_takes_keyboard_focus_and_escape_closes() {
     snip_win::set_dpi_awareness().unwrap();
     // The real layout, covered by synthetic grey pictures: nothing is captured.

@@ -88,7 +88,7 @@ fn window_target_pattern_runs_on_hidden_desktop() {
 }
 
 #[test]
-#[ignore = "runs inside hidden.exe via window_target_pattern_runs_on_hidden_desktop"]
+#[ignore = "desktop: runs inside hidden.exe, started by the test `window_target_pattern_runs_on_hidden_desktop`"]
 fn window_target_probe() {
     use std::time::Duration;
 

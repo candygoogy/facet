@@ -102,7 +102,7 @@ fn round_trip(clip: &Clip, mut writer: VideoWriter, device: &GraphicsDevice) {
 }
 
 #[test]
-#[ignore = "media: needs the GPU encoder; run with --ignored"]
+#[ignore = "media: needs the GPU encoder. Run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture encoder`"]
 fn two_seconds_round_trip_and_remux() {
     let device = GraphicsDevice::new().unwrap();
     let clip = Clip::new("round-trip");
@@ -112,7 +112,7 @@ fn two_seconds_round_trip_and_remux() {
 }
 
 #[test]
-#[ignore = "media: needs the GPU encoder; run with --ignored"]
+#[ignore = "media: needs the GPU encoder. Run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture encoder`"]
 fn the_writer_loads_the_hardware_encoder_after_the_warm_up() {
     // On the pre-warm's own device, after the warm-up, as the prepare does.
     let pre = MediaDevice::new().unwrap();
@@ -131,7 +131,7 @@ fn the_writer_loads_the_hardware_encoder_after_the_warm_up() {
 /// the recording takes it, then a clip as clean as a new writer's, before and after the
 /// remux. One per process (nextest): the writer made ahead is the process's.
 #[test]
-#[ignore = "media: needs the GPU encoder; run with --ignored"]
+#[ignore = "media: needs the GPU encoder. Run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture encoder`"]
 fn the_writer_made_ahead_is_taken_and_its_clip_plays() {
     let pre = MediaDevice::new().unwrap();
     assert!(warm_encoder_for(pre.device(), SIZE, FPS).unwrap());
@@ -150,7 +150,7 @@ fn the_writer_made_ahead_is_taken_and_its_clip_plays() {
 /// One made ahead for another size is not used, and nothing is made ahead after a recording
 /// made its writer.
 #[test]
-#[ignore = "media: needs the GPU encoder; run with --ignored"]
+#[ignore = "media: needs the GPU encoder. Run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture encoder`"]
 fn a_writer_made_ahead_for_another_size_is_not_used() {
     let pre = MediaDevice::new().unwrap();
     let other = Size { w: 1280, h: 720 };
@@ -172,7 +172,7 @@ fn a_writer_made_ahead_for_another_size_is_not_used() {
 /// records (Core says so before Start), and the recording takes that one: its clip plays as
 /// a new writer's. One per process (nextest): the writer made ahead is the process's.
 #[test]
-#[ignore = "media: needs the GPU encoder; run with --ignored"]
+#[ignore = "media: needs the GPU encoder. Run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture encoder`"]
 fn a_writer_kept_for_another_size_is_made_again_for_the_selection_and_taken() {
     let pre = MediaDevice::new().unwrap();
     let before = Size { w: 1280, h: 720 };
@@ -192,7 +192,7 @@ fn a_writer_kept_for_another_size_is_made_again_for_the_selection_and_taken() {
 }
 
 #[test]
-#[ignore = "media: needs the GPU video processor and takes over 2 s; run with --ignored"]
+#[ignore = "media: needs the GPU video processor and takes over 2 s. Run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture encoder`"]
 fn software_encoder_when_hardware_is_unavailable() {
     let device = GraphicsDevice::new().unwrap();
     let clip = Clip::new("software");
@@ -202,7 +202,7 @@ fn software_encoder_when_hardware_is_unavailable() {
 }
 
 #[test]
-#[ignore = "media: needs the GPU encoder; run with --ignored"]
+#[ignore = "media: needs the GPU encoder. Run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture encoder`"]
 fn left_out_frames_are_counter_gaps() {
     let device = GraphicsDevice::new().unwrap();
     let clip = Clip::new("gaps");
@@ -215,7 +215,7 @@ fn left_out_frames_are_counter_gaps() {
 }
 
 #[test]
-#[ignore = "media: needs the GPU video processor and takes over 2 s; run with --ignored"]
+#[ignore = "media: needs the GPU video processor and takes over 2 s. Run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture encoder`"]
 fn the_software_encoder_s_late_read_back_keeps_left_out_frames_as_gaps() {
     // Software frames are read back with the next frame: the gaps and the last frame
     // (read back at the finish) must still land where they belong.
@@ -230,7 +230,7 @@ fn the_software_encoder_s_late_read_back_keeps_left_out_frames_as_gaps() {
 }
 
 #[test]
-#[ignore = "media: needs the GPU encoder; run with --ignored"]
+#[ignore = "media: needs the GPU encoder. Run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture encoder`"]
 fn writer_dropped_without_finish_leaves_a_clip() {
     let device = GraphicsDevice::new().unwrap();
     let clip = Clip::new("crash");
@@ -270,7 +270,7 @@ fn small_texture(device: &GraphicsDevice, size: Size, n: u64) -> ID3D11Texture2D
 }
 
 #[test]
-#[ignore = "media: needs the GPU video processor; run with --ignored"]
+#[ignore = "media: needs the GPU video processor. Run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture encoder`"]
 fn small_zones_use_software_and_decode_thumbnail_and_play() {
     let pre = MediaDevice::new().unwrap();
     let device = pre.device();
@@ -374,7 +374,7 @@ fn small_zones_use_software_and_decode_thumbnail_and_play() {
 /// the large writer and must discard it (closing the slot rather than leaking it).
 /// One per process (nextest): the writer made ahead is the process's.
 #[test]
-#[ignore = "media: needs the GPU encoder; run with --ignored"]
+#[ignore = "media: needs the GPU encoder. Run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture encoder`"]
 fn a_large_warm_writer_is_discarded_when_recording_a_small_clip() {
     let pre = MediaDevice::new().unwrap();
     let device = pre.device();

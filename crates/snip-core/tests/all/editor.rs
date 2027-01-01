@@ -668,7 +668,7 @@ fn the_magnifier_shows_a_blur_as_painted_never_what_it_hides() {
 // ---------- On the screen (run when the user is away) ----------
 
 #[test]
-#[ignore = "desktop: shows a window and uses the clipboard; run with --ignored when the user is away"]
+#[ignore = "desktop: shows a window and uses the clipboard. When the user is away, run `cargo test -p snip-core --test all editor::copy_flattens_drawings_and_crop -- --ignored --exact`"]
 fn copy_flattens_drawings_and_crop() {
     let e = shown(pattern(400, 300), false);
     click(&e, ControlId::Shapes);
@@ -709,7 +709,7 @@ fn copy_flattens_drawings_and_crop() {
 /// painted over the picture, Esc keeps the window and the edit, and Don't save closes it.
 /// Nothing is lost silently.
 #[test]
-#[ignore = "desktop: shows a window; run with --ignored when the user is away"]
+#[ignore = "desktop: shows a window. When the user is away, run `cargo test -p snip-core --test all editor::closing_modified_document_asks -- --ignored --exact`"]
 fn closing_modified_document_asks() {
     let e = shown(pattern(400, 300), false);
     click(&e, ControlId::Pen);
@@ -756,7 +756,7 @@ fn closing_modified_document_asks() {
 }
 
 #[test]
-#[ignore = "desktop: shows a window and takes the mouse capture; run with --ignored when the user is away"]
+#[ignore = "desktop: shows a window and takes the mouse capture. When the user is away, run `cargo test -p snip-core --test all editor::losing_mouse_capture_cancels_the_stroke -- --ignored --exact`"]
 fn losing_mouse_capture_cancels_the_stroke() {
     // The capture taken on the press is released by someone else.
     let e = shown(pattern(400, 300), false);
@@ -770,7 +770,7 @@ fn losing_mouse_capture_cancels_the_stroke() {
 }
 
 #[test]
-#[ignore = "desktop: shows a window; timing is provisional unless the user starts the run"]
+#[ignore = "desktop: shows a window (timing is provisional unless the user starts the run). When the user is away, run `cargo test -p snip-core --test all editor::opens_within_100_ms -- --ignored --exact --nocapture`"]
 fn opens_within_100_ms() {
     snip_win::set_dpi_awareness().unwrap();
     Editor::prepare().unwrap();
@@ -786,7 +786,7 @@ fn opens_within_100_ms() {
 }
 
 #[test]
-#[ignore = "desktop: shows a window; run with --ignored when the user is away"]
+#[ignore = "desktop: shows a window. When the user is away, run `cargo test -p snip-core --test all editor::has_mica_and_system_caption_buttons -- --ignored --exact`"]
 fn has_mica_and_system_caption_buttons() {
     let e = shown(pattern(400, 300), false);
     assert_eq!(
@@ -845,7 +845,7 @@ fn copied(wanted: impl Fn(&Bitmap) -> bool) -> Option<Duration> {
 }
 
 #[test]
-#[ignore = "desktop: shows a window and uses the clipboard; run with --ignored when the user is away"]
+#[ignore = "desktop: shows a window and uses the clipboard. When the user is away, run `cargo test -p snip-core --test all editor::auto_copy_follows_each_undo_step -- --ignored --exact`"]
 fn auto_copy_follows_each_undo_step() {
     // Each finished step is on the clipboard within 50 ms of the end of the wait that joins a
     // run of steps; undo too; off, nothing.

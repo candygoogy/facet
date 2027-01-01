@@ -42,7 +42,7 @@ fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
 }
 
 #[test]
-#[ignore = "desktop: sends input or shows windows; run with --ignored when the user is away"]
+#[ignore = "desktop: sends Ctrl+Alt+F9 fifty times. When the user is away, run `cargo test -p snip-win --test all keys::hook_sees_every_press -- --ignored --exact`"]
 fn hook_sees_every_press() {
     let fired = Arc::new(AtomicU32::new(0));
     let counter = Arc::clone(&fired);

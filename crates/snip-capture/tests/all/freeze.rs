@@ -1,8 +1,6 @@
 //! Desktop tests. Each covers every monitor with a test pattern before anything captures, so
 //! only the pattern is ever frozen; frozen pictures stay in graphics memory and are dropped.
 //! Window titles from `window_snapshot` are never printed.
-//!
-//! Run only when nobody is using the screen: `cargo test -p snip-capture -- --ignored`.
 
 // The helpers below are test code too, outside `#[test]` functions.
 
@@ -237,7 +235,7 @@ fn assert_pattern(b: &Bitmap, region: Rect, pattern: &Pattern) {
 }
 
 #[test]
-#[ignore = "desktop: captures the screen; run with --ignored when the user is away"]
+#[ignore = "desktop: captures the test pattern on screen. When the user is away, run `cargo nextest run -p snip-capture --test all --run-ignored only --no-capture freeze`"]
 fn frozen_region_equals_the_pattern() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
     let layout = setup();
@@ -249,7 +247,7 @@ fn frozen_region_equals_the_pattern() {
 }
 
 #[test]
-#[ignore = "desktop: captures the screen; run with --ignored when the user is away"]
+#[ignore = "desktop: lists windows over the test pattern. When the user is away, run `cargo nextest run -p snip-capture --test all --run-ignored only --no-capture freeze`"]
 fn window_snapshot_lists_the_pattern_window() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
     let layout = setup();
@@ -262,7 +260,7 @@ fn window_snapshot_lists_the_pattern_window() {
 }
 
 #[test]
-#[ignore = "desktop: captures the screen; run with --ignored when the user is away"]
+#[ignore = "desktop: moves the pointer and captures the test pattern. When the user is away, run `cargo nextest run -p snip-capture --test all --run-ignored only --no-capture freeze`"]
 fn pointer_is_not_in_the_picture() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
     let layout = setup();
@@ -278,7 +276,7 @@ fn pointer_is_not_in_the_picture() {
 }
 
 #[test]
-#[ignore = "desktop: captures the screen; run with --ignored when the user is away"]
+#[ignore = "desktop: captures the test pattern on screen. When the user is away, run `cargo nextest run -p snip-capture --test all --run-ignored only --no-capture freeze`"]
 fn screenshot_pointer_matches_windows_before_and_after_cleaning() {
     use snip_capture::{FreezeOptions, WarmDuplication, freeze_quick, start_read_without_pointer};
     use windows::Win32::Graphics::Direct3D11::ID3D11Multithread;
@@ -404,7 +402,7 @@ fn assert_pointer_result(
 }
 
 #[test]
-#[ignore = "desktop: captures the screen; run with --ignored when the user is away"]
+#[ignore = "desktop: captures the test pattern on screen. When the user is away, run `cargo nextest run -p snip-capture --test all --run-ignored only --no-capture freeze`"]
 fn fallbacks_give_the_same_pixels() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
     let layout = setup();

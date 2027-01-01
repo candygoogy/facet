@@ -3885,7 +3885,7 @@ mod tests {
 
     /// Too little room for a copy, enough for the index: the clip is finished in place.
     #[test]
-    #[ignore = "media: needs the GPU encoder; run with --ignored"]
+    #[ignore = "media: needs the GPU encoder. Run `cargo test -p snip-media --lib recorder::tests::finishing_in_place_needs_room_only_for_the_index -- --ignored --exact`"]
     fn finishing_in_place_needs_room_only_for_the_index() {
         let dir = clip_dir();
         let clip = dir.join(format!("in-place-room-{}.mp4", std::process::id()));

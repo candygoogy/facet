@@ -165,7 +165,7 @@ fn container_seeks_land_on_key_frames(path: &Path) {
 }
 
 #[test]
-#[ignore = "media: needs the GPU's video engine"]
+#[ignore = "media: needs the GPU's video engine. Run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture player`"]
 fn player_is_frame_exact() {
     let device = GraphicsDevice::new().unwrap();
     let clip = make_clip(&device, true);
@@ -261,7 +261,7 @@ fn player_is_frame_exact() {
 /// exactly. Also the time from opening to the first frame (provisional: a run at lower
 /// priority).
 #[test]
-#[ignore = "media: needs the GPU's video engine"]
+#[ignore = "media: needs the GPU's video engine. Run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture player`"]
 fn fragmented_clip_once_remuxed_seeks_exactly() {
     let device = GraphicsDevice::new().unwrap();
     let clip = make_clip(&device, false);
@@ -321,7 +321,7 @@ fn make_uneven_clip(device: &GraphicsDevice) -> Clip {
 /// With uneven frame times a seek to frame `n` shows the frame trim keeps as frame `n`: the
 /// last one stored with a number at most `n` (the one before a gap, a late one itself).
 #[test]
-#[ignore = "media: needs the GPU's video engine"]
+#[ignore = "media: needs the GPU's video engine. Run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture player`"]
 fn uneven_clip_seeks_show_the_frame_trim_keeps() {
     let device = GraphicsDevice::new().unwrap();
     let clip = make_uneven_clip(&device);
@@ -340,7 +340,7 @@ fn uneven_clip_seeks_show_the_frame_trim_keeps() {
 /// Four pictures in four seconds give the player a one-frame-per-second
 /// timeline. The picture at exactly half a second belongs to frame 1.
 #[test]
-#[ignore = "media: needs the GPU's video engine"]
+#[ignore = "media: needs the GPU's video engine. Run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture player`"]
 fn opening_a_sparse_clip_keeps_the_picture_before_the_half_second() {
     let device = GraphicsDevice::new().unwrap();
     let clip = Clip::new("player-sparse-first");
@@ -404,7 +404,7 @@ fn wait_for(p: &mut Player, device: &GraphicsDevice, n: u64) -> (Option<u64>, Du
 /// once, its time unmoved, no frame): 9 runs in 12 kept the old frame. Each step shows
 /// exactly the next frame, and a seek after it lands too.
 #[test]
-#[ignore = "media: needs the GPU's video engine"]
+#[ignore = "media: needs the GPU's video engine. Run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture player`"]
 fn a_step_after_playing_and_pausing_shows_the_next_frame() {
     let device = GraphicsDevice::new().unwrap();
     let clip = make_clip(&device, true);
@@ -438,7 +438,7 @@ fn a_step_after_playing_and_pausing_shows_the_next_frame() {
 /// the clip window's desktop test found the picture one frame ahead of the playhead
 /// (2026-12-24), for half a second after about every second pause.
 #[test]
-#[ignore = "media: needs the GPU's video engine"]
+#[ignore = "media: needs the GPU's video engine. Run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture player`"]
 fn a_pause_never_shows_another_frame_than_it_says() {
     let device = GraphicsDevice::new().unwrap();
     let clip = make_clip(&device, true);
@@ -472,7 +472,7 @@ fn a_pause_never_shows_another_frame_than_it_says() {
 }
 
 #[test]
-#[ignore = "media: needs the GPU's video engine"]
+#[ignore = "media: needs the GPU's video engine. Run `cargo nextest run -p snip-media --test all --run-ignored only --no-capture player`"]
 fn open_isolated_delivers_frames_to_separate_display_device() {
     let display = GraphicsDevice::new().unwrap();
     let clip = make_clip(&display, true);
