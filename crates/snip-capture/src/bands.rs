@@ -40,13 +40,7 @@ pub(super) fn top(window: Rect, zones: &mut Vec<Zone>, scale: u32, page: Option<
     else {
         return title_row(window, zones, scale, page);
     };
-    let document = page.or_else(|| {
-        zones
-            .iter()
-            .filter(|z| z.control == 50_030)
-            .map(|z| z.rect.top)
-            .min()
-    });
+    let document = page_top(page, zones);
     let limit = document.unwrap_or(window.bottom);
     if bar.rect.bottom > limit {
         return;
@@ -138,27 +132,18 @@ pub(super) fn top(window: Rect, zones: &mut Vec<Zone>, scale: u32, page: Option<
         }
         true
     });
-    let mut add = |rect, control| {
-        zones.push(Zone {
-            rect,
-            control,
-            kind: ZoneKind::Part,
-            depth: 1,
-            raw_depth: 0,
-        })
-    };
-    add(band, 50_040);
-    add(
-        strip,
+    zones.push(part(50_040, band));
+    zones.push(part(
         if title.control == 50_037 {
             50_037
         } else {
             50_018
         },
-    );
-    add(tools, bar.control);
+        strip,
+    ));
+    zones.push(part(bar.control, tools));
     if let Some(row) = third {
-        add(row, 50_021);
+        zones.push(part(50_021, row));
     }
 }
 
@@ -196,13 +181,7 @@ fn title_row(window: Rect, zones: &mut Vec<Zone>, scale: u32, page: Option<i32>)
     };
     let bottom = title.rect.bottom;
     let strip = Rect { bottom, ..window };
-    let limit = page.or_else(|| {
-        zones
-            .iter()
-            .filter(|z| z.control == 50_030)
-            .map(|z| z.rect.top)
-            .min()
-    });
+    let limit = page_top(page, zones);
     // A row inside a document is the page's.
     if limit.is_some_and(|limit| bottom > limit) {
         return;
@@ -254,13 +233,7 @@ fn title_row(window: Rect, zones: &mut Vec<Zone>, scale: u32, page: Option<i32>)
         0 | 50_026 | 50_033 => !empty.contains(&z.rect),
         _ => true,
     });
-    zones.push(Zone {
-        rect: strip,
-        control: title.control,
-        kind: ZoneKind::Part,
-        depth: 1,
-        raw_depth: 0,
-    });
+    zones.push(part(title.control, strip));
 }
 
 /// The shell still exposes a native pane over just some of the pinned apps,
@@ -283,21 +256,31 @@ pub(super) fn taskbar(window: Rect, zones: &mut Vec<Zone>) {
     });
 }
 
+fn page_top(page: Option<i32>, zones: &[Zone]) -> Option<i32> {
+    page.or_else(|| {
+        zones
+            .iter()
+            .filter(|z| z.control == 50_030)
+            .map(|z| z.rect.top)
+            .min()
+    })
+}
+
+fn part(control: u16, rect: Rect) -> Zone {
+    Zone {
+        rect,
+        control,
+        depth: 1,
+        raw_depth: 0,
+        kind: ZoneKind::Part,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fixtures::rect;
     use snip_geometry::{Point, ZoneScale, ZoneTree};
-
-    fn part(control: u16, rect: Rect) -> Zone {
-        Zone {
-            rect,
-            control,
-            depth: 1,
-            raw_depth: 0,
-            kind: ZoneKind::Part,
-        }
-    }
 
     fn child(rect: Rect) -> Zone {
         Zone {

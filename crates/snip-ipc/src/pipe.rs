@@ -74,7 +74,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{HRESULT, HSTRING, PCWSTR, PWSTR};
 
-use crate::frame::{EncodedFrame, read_frame_small, try_encode_message_small};
+use crate::frame::{EncodedFrame, FrameBytes, read_frame_small, try_encode_message_small};
 use crate::{CoreProtocol, IpcError, Protocol, Reply, Request};
 
 /// How long a client has to send its whole request after connecting. The server also gives
@@ -134,7 +134,7 @@ pub fn ui_instance(dir: Option<&Path>) -> String {
 }
 
 /// FNV-1a, 64 bits.
-fn fnv1a64(bytes: impl IntoIterator<Item = u8>) -> u64 {
+pub(super) fn fnv1a64(bytes: impl IntoIterator<Item = u8>) -> u64 {
     bytes.into_iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
     })
@@ -261,7 +261,7 @@ fn windows_error(e: &windows::core::Error) -> IpcError {
     IpcError::Windows(e.code().0)
 }
 
-fn raw(h: &OwnedHandle) -> HANDLE {
+pub(super) fn raw(h: &OwnedHandle) -> HANDLE {
     HANDLE(h.as_raw_handle())
 }
 
@@ -465,16 +465,16 @@ fn finish(
     deadline: Option<Instant>,
     stop: Option<HANDLE>,
 ) -> Wait {
-    match started {
-        Ok(()) => {
-            let mut moved = 0u32;
-            // SAFETY: the overlapped call completed synchronously; `ov` holds its result,
-            // so no `WaitForMultipleObjects` syscall is needed.
-            return match unsafe { GetOverlappedResult(h, ov, &mut moved, false) } {
-                Ok(()) => Wait::Done(moved),
-                Err(e) => Wait::Failed(e.code()),
-            };
+    let completed = |ov: &mut OVERLAPPED| {
+        let mut moved = 0u32;
+        // SAFETY: `ov` is the operation's own, which has completed.
+        match unsafe { GetOverlappedResult(h, ov, &mut moved, false) } {
+            Ok(()) => Wait::Done(moved),
+            Err(e) => Wait::Failed(e.code()),
         }
+    };
+    match started {
+        Ok(()) => return completed(ov),
         Err(e) if e.code() != ERROR_IO_PENDING.to_hresult() => return Wait::Failed(e.code()),
         Err(_) => {}
     }
@@ -484,14 +484,10 @@ fn finish(
     };
     // SAFETY: the handles are live events: the operation's and (when given) the server's stop event.
     let woke = unsafe { WaitForMultipleObjects(&handles[..count], false, wait_ms(deadline)) };
-    let mut moved = 0u32;
     if woke == WAIT_OBJECT_0 {
-        // SAFETY: `ov` is the operation's own, which has completed.
-        return match unsafe { GetOverlappedResult(h, ov, &mut moved, false) } {
-            Ok(()) => Wait::Done(moved),
-            Err(e) => Wait::Failed(e.code()),
-        };
+        return completed(ov);
     }
+    let mut moved = 0u32;
     // SAFETY: cancels this operation only, then waits until it has ended, so `ov` and its
     // buffer are no longer Windows'.
     unsafe {
@@ -558,7 +554,7 @@ impl Conn {
     }
 }
 
-/// Reads a connection for [`read_frame`], each read bounded by one deadline.
+/// Reads a connection for [`read_frame_small`], each read bounded by one deadline.
 struct Reader<'a> {
     conn: &'a Conn,
     deadline: Instant,
@@ -719,6 +715,34 @@ pub fn send_as_if<P: Protocol>(
     exchange::<P>(&conn, &encoded, deadline)
 }
 
+fn read_until(
+    conn: &Conn,
+    deadline: Instant,
+    stop: Option<HANDLE>,
+    drops: Option<&DropLog>,
+) -> Result<FrameBytes, IpcError> {
+    let mut reader = Reader {
+        conn,
+        deadline,
+        stop,
+        timed_out: false,
+    };
+    let frame = read_frame_small(&mut StackReader::new(&mut reader));
+    frame.map_err(|e| {
+        if reader.timed_out {
+            if let Some(log) = drops {
+                log.note(|| format!("no whole request in time ({e:?})"));
+            }
+            IpcError::Timeout
+        } else {
+            if let Some(log) = drops {
+                log.note(|| format!("{e:?}"));
+            }
+            e
+        }
+    })
+}
+
 /// Sends `encoded` on the connection `conn` and reads its reply, until `deadline`.
 fn exchange<P: Protocol>(
     conn: &Conn,
@@ -726,23 +750,7 @@ fn exchange<P: Protocol>(
     deadline: Instant,
 ) -> Result<P::Reply, IpcError> {
     conn.write_all(encoded.as_slice(), deadline, None)?;
-    let mut reader = Reader {
-        conn,
-        deadline,
-        stop: None,
-        timed_out: false,
-    };
-    let body = {
-        let mut buffered = StackReader::new(&mut reader);
-        read_frame_small(&mut buffered)
-    };
-    let body = body.map_err(|e| {
-        if reader.timed_out {
-            IpcError::Timeout
-        } else {
-            e
-        }
-    })?;
+    let body = read_until(conn, deadline, None, None)?;
     P::decode_reply(body.as_slice())
 }
 
@@ -784,6 +792,25 @@ fn connect(
     Ok((conn, pid, level))
 }
 
+fn open_client(name: &HSTRING) -> windows::core::Result<OwnedHandle> {
+    // Identification only: the server may check who connects, never act as them.
+    let flags = FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
+    // SAFETY: `name` is NUL-terminated and outlives the call; the handle is owned below.
+    let h = unsafe {
+        CreateFileW(
+            name,
+            (GENERIC_READ | GENERIC_WRITE).0,
+            FILE_SHARE_NONE,
+            None,
+            OPEN_EXISTING,
+            flags,
+            None,
+        )
+    }?;
+    // SAFETY: CreateFileW succeeded and nothing else owns the handle.
+    Ok(unsafe { OwnedHandle::from_raw_handle(h.0) })
+}
+
 /// Opens the client end of `name`, waiting until `deadline` while every instance is busy.
 /// With `published` (the pipe's usual name), a busy name whose server published another
 /// one reads as [`IpcError::NoServer`] at once: what keeps it busy is not that server.
@@ -805,23 +832,8 @@ fn open(
         .any(|e| e.to_hresult() == code)
     };
     loop {
-        // Identification only: the server may check who connects, never act as them.
-        let flags = FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
-        // SAFETY: `name` is NUL-terminated and outlives the call; the handle is owned below.
-        let opened = unsafe {
-            CreateFileW(
-                name,
-                (GENERIC_READ | GENERIC_WRITE).0,
-                FILE_SHARE_NONE,
-                None,
-                OPEN_EXISTING,
-                flags,
-                None,
-            )
-        };
-        let e = match opened {
-            // SAFETY: CreateFileW succeeded; nothing else owns the handle.
-            Ok(h) => return Ok(unsafe { OwnedHandle::from_raw_handle(h.0) }),
+        let e = match open_client(name) {
+            Ok(h) => return Ok(h),
             Err(e) => e.code(),
         };
         if absent(e) {
@@ -890,7 +902,6 @@ struct Shared {
     _published: Option<crate::published::Published>,
     descriptor: Descriptor,
     me: Identity,
-    request_time: Duration,
     handle: Handler,
     stop: OwnedHandle,
     active: Active,
@@ -1182,27 +1193,9 @@ impl Server {
         Self::listen_with_client::<P>(name, move |r, _| handle(r))
     }
 
-    /// [`Server::listen`], dropping a client that does not finish its request within
-    /// `request_time` instead of [`REQUEST_TIME`].
-    pub fn listen_within(
-        name: &str,
-        request_time: Duration,
-        handle: impl Fn(Request) -> Reply + Send + Sync + 'static,
-    ) -> Result<Server, IpcError> {
-        Self::listen_with_client_within::<CoreProtocol>(name, request_time, move |r, _| handle(r))
-    }
-
     /// Like [Self::listen_as], with a lazy probe for the requesting client.
     pub fn listen_with_client<P: Protocol>(
         name: &str,
-        handle: impl Fn(P::Request, &dyn Fn() -> Option<Client>) -> P::Reply + Send + Sync + 'static,
-    ) -> Result<Server, IpcError> {
-        Self::listen_with_client_within::<P>(name, REQUEST_TIME, handle)
-    }
-
-    fn listen_with_client_within<P: Protocol>(
-        name: &str,
-        request_time: Duration,
         handle: impl Fn(P::Request, &dyn Fn() -> Option<Client>) -> P::Reply + Send + Sync + 'static,
     ) -> Result<Server, IpcError> {
         let me = Identity::current()?.clone();
@@ -1213,7 +1206,6 @@ impl Server {
             _published: published,
             descriptor,
             me,
-            request_time,
             handle: Box::new(move |body, pipe| match P::decode_request(body) {
                 Err(e) => Served::Refused(e),
                 Ok(request) => {
@@ -1303,24 +1295,8 @@ fn first_instance(
 fn held_by_stranger(me: &Identity, name: &HSTRING) -> bool {
     let deadline = Instant::now() + PROBE_TIME;
     loop {
-        // SAFETY: `name` is NUL-terminated and outlives the call; the handle is owned below.
-        let opened = unsafe {
-            CreateFileW(
-                name,
-                (GENERIC_READ | GENERIC_WRITE).0,
-                FILE_SHARE_NONE,
-                None,
-                OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-                None,
-            )
-        };
-        match opened {
-            Ok(h) => {
-                // SAFETY: CreateFileW succeeded; nothing else owns the handle.
-                let h = unsafe { OwnedHandle::from_raw_handle(h.0) };
-                return me.server_at(raw(&h), me.integrity).is_none();
-            }
+        match open_client(name) {
+            Ok(h) => return me.server_at(raw(&h), me.integrity).is_none(),
             Err(e) if e.code() == ERROR_PIPE_BUSY.to_hresult() => {
                 if Instant::now() >= deadline {
                     return true;
@@ -1456,28 +1432,13 @@ fn serve(shared: &Shared, pipe: OwnedHandle) -> bool {
         return true;
     }
     let stop = Some(shared.stop_event());
-    let mut reader = Reader {
-        conn: &conn,
-        deadline: Instant::now() + shared.request_time,
+    let Ok(body) = read_until(
+        &conn,
+        Instant::now() + REQUEST_TIME,
         stop,
-        timed_out: false,
-    };
-    let frame = {
-        let mut buffered = StackReader::new(&mut reader);
-        read_frame_small(&mut buffered)
-    };
-    let body = match frame {
-        Ok(body) => body,
-        Err(e) if reader.timed_out => {
-            shared
-                .drops
-                .note(|| format!("no whole request in time ({e:?})"));
-            return true;
-        }
-        Err(e) => {
-            shared.drops.note(|| format!("{e:?}"));
-            return true;
-        }
+        Some(&shared.drops),
+    ) else {
+        return true;
     };
     // Who sent it, before a byte of it is decoded.
     match shared.me.client_is_user(conn.h()) {
@@ -1502,14 +1463,14 @@ fn serve(shared: &Shared, pipe: OwnedHandle) -> bool {
             return true;
         }
     };
-    if let Err(e) = conn.write_all(reply.as_slice(), Instant::now() + shared.request_time, stop) {
+    if let Err(e) = conn.write_all(reply.as_slice(), Instant::now() + REQUEST_TIME, stop) {
         warn!(error = ?e, "pipe: the reply could not be sent");
         return true;
     }
     // The client reads the reply and closes its end, which ends this read. Anything it
     // sends meanwhile is not read: one request per connection.
     let mut byte = [0u8; 1];
-    let _ = conn.read(&mut byte, Some(Instant::now() + shared.request_time), stop);
+    let _ = conn.read(&mut byte, Some(Instant::now() + REQUEST_TIME), stop);
     true
 }
 

@@ -42,7 +42,7 @@ fn handle(hwnd: isize) -> HWND {
     HWND(hwnd as *mut core::ffi::c_void)
 }
 
-fn rect(r: RECT) -> Rect {
+pub(crate) fn rect(r: RECT) -> Rect {
     Rect {
         left: r.left,
         top: r.top,

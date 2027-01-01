@@ -268,7 +268,6 @@ impl Pacing {
         chains: &[Vec<TracedFrame>],
         refresh: f64,
     ) -> usize {
-        let before = self.late_after_at.len();
         let on_time = |i: usize| {
             let (a, b) = (times[i - 1], times[i]);
             let Some(&window) = windows.iter().find(|&&(s, e)| a >= s && a < e) else {
@@ -277,18 +276,7 @@ impl Pacing {
             let k = input_refreshes(moves, window, a, b, refresh);
             snip_on_time(chains, (a, b), refresh, k)
         };
-        let mut kept = Vec::with_capacity(before);
-        for &i in &self.late_after_at {
-            if on_time(i) {
-                if self.on_time_at.last() != Some(&i) {
-                    self.on_time_at.push(i);
-                }
-            } else {
-                kept.push(i);
-            }
-        }
-        self.late_after_at = kept;
-        let n = before - self.late_after_at.len();
+        let n = move_out(&mut self.late_after_at, on_time, &mut self.on_time_at);
         self.late_after -= n;
         self.on_time += n;
         n
@@ -312,7 +300,6 @@ impl Pacing {
         chains: &[Vec<TracedFrame>],
         refresh: f64,
     ) -> usize {
-        let before = self.late_after_at.len();
         let stalled = |i: usize| {
             let (a, b) = (times[i - 1], times[i]);
             if !stalls.iter().any(|&(s, e)| e >= a - refresh && s <= b) {
@@ -324,18 +311,7 @@ impl Pacing {
             let k = input_refreshes(moves, window, a, b, refresh);
             snip_kept_pace(chains, (a, b), refresh, k)
         };
-        let mut kept = Vec::with_capacity(before);
-        for &i in &self.late_after_at {
-            if stalled(i) {
-                if self.stalled_at.last() != Some(&i) {
-                    self.stalled_at.push(i);
-                }
-            } else {
-                kept.push(i);
-            }
-        }
-        self.late_after_at = kept;
-        let n = before - self.late_after_at.len();
+        let n = move_out(&mut self.late_after_at, stalled, &mut self.stalled_at);
         self.late_after -= n;
         self.stalled += n;
         n
@@ -810,12 +786,7 @@ fn median(values: impl Iterator<Item = f64>) -> f64 {
         return 0.0;
     }
     v.sort_by(f64::total_cmp);
-    let n = v.len();
-    if n % 2 == 1 {
-        v[n / 2]
-    } else {
-        (v[n / 2 - 1] + v[n / 2]) / 2.0
-    }
+    crate::sorted_median(&v)
 }
 
 /// The frames around frame `i`, to tell why the gap it closes looks the way it does: the

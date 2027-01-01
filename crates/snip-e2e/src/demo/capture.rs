@@ -18,7 +18,7 @@ use std::thread::JoinHandle;
 use snip_geometry::{Rect, Size};
 use snip_media::{GraphicsDevice, SourceFrame, VideoWriter};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
     D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ,
     D3D11_MAP_READ_WRITE, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
     ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
@@ -29,6 +29,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::Interface;
 
+use crate::dda::{err, texture_box};
 use crate::sys::Qpc;
 
 /// The takes' frame rate.
@@ -121,10 +122,6 @@ impl Drop for Filmer {
             let _ = j.join();
         }
     }
-}
-
-fn err(what: &'static str) -> impl FnOnce(windows::core::Error) -> String {
-    move |e| format!("{what}: {e}")
 }
 
 /// A take being written.
@@ -442,10 +439,7 @@ impl Dup {
         if !crop_fits(crop, self.size) {
             return Err(format!("the crop {crop:?} does not fit {:?}", self.size));
         }
-        let size = Size {
-            w: (crop.right - crop.left) as u32,
-            h: (crop.bottom - crop.top) as u32,
-        };
+        let size = crop.size();
         let writer = VideoWriter::create(&path, size, TAKE_FPS, &self.graphics)
             .map_err(|e| format!("the take's encoder: {e}"))?;
         let texture = crate::dda::create_texture(
@@ -475,14 +469,7 @@ impl Dup {
 
     fn copy_crop(&self, t: &Take) {
         let Some(latest) = &self.latest else { return };
-        let area = D3D11_BOX {
-            left: t.crop.left as u32,
-            top: t.crop.top as u32,
-            front: 0,
-            right: t.crop.right as u32,
-            bottom: t.crop.bottom as u32,
-            back: 1,
-        };
+        let area = texture_box(t.crop);
         // SAFETY: both textures are on this device; the box lies inside the frame
         // (`crop_fits`) and is the take texture's size.
         unsafe {
@@ -522,22 +509,18 @@ impl Dup {
             (right - left).min(SIDE as i32),
             (bottom - top).min(SIDE as i32),
         );
-        let area = D3D11_BOX {
-            left: left as u32,
-            top: top as u32,
-            front: 0,
-            right: (left + w) as u32,
-            bottom: (top + h) as u32,
-            back: 1,
-        };
-        let back = D3D11_BOX {
+        let area = texture_box(Rect {
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+        });
+        let back = texture_box(Rect {
             left: 0,
             top: 0,
-            front: 0,
-            right: w as u32,
-            bottom: h as u32,
-            back: 1,
-        };
+            right: w,
+            bottom: h,
+        });
         // SAFETY: both textures are on this device; the boxes lie inside both; the mapping
         // is written within its pitch and the rows copied, then unmapped.
         unsafe {
@@ -577,10 +560,7 @@ impl Dup {
         let frame = SourceFrame {
             texture: t.texture.clone(),
             capture_time: time,
-            content_size: Size {
-                w: (t.crop.right - t.crop.left) as u32,
-                h: (t.crop.bottom - t.crop.top) as u32,
-            },
+            content_size: t.crop.size(),
         };
         t.writer
             .write_frame(&frame, time)
@@ -630,19 +610,9 @@ impl Dup {
             bottom: crop.bottom.min(self.size.1 as i32),
             ..crop
         };
-        let size = Size {
-            w: (crop.right - crop.left) as u32,
-            h: (crop.bottom - crop.top) as u32,
-        };
+        let size = crop.size();
         let staging = crate::dda::create_staging_texture(&self.device, size)?;
-        let area = D3D11_BOX {
-            left: crop.left as u32,
-            top: crop.top as u32,
-            front: 0,
-            right: crop.right as u32,
-            bottom: crop.bottom as u32,
-            back: 1,
-        };
+        let area = texture_box(crop);
         let mut rgba = Vec::with_capacity(size.w as usize * size.h as usize * 4);
         // SAFETY: both textures are on this device; the box lies inside the frame; the
         // mapping is read row by row within its pitch, then unmapped.

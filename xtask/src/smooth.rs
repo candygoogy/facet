@@ -10,10 +10,7 @@
 //! when the user starts it from their own terminal (the result's header says
 //! `provisional` otherwise).
 
-use std::ffi::OsString;
-use std::path::PathBuf;
-
-use crate::e2e;
+use crate::e2e::Harness;
 
 /// What `--help` prints.
 pub const USAGE: &str = "\
@@ -72,80 +69,23 @@ frame, from its swap chains' frame statistics (DXGI).
   --dir <folder>  scratch folder for Facet's data, deleted afterwards
                   (default target\\snip-e2e-smooth)";
 
-/// What the command line asks for.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Options {
-    /// `--help`: print the usage, build and run nothing.
-    pub help: bool,
-    /// Arguments handed to the harness.
-    pub harness: Vec<String>,
-    /// The scratch folder, if given.
-    pub dir: Option<String>,
-    /// `--split`: the split probe instead of the scenarios.
-    pub split: bool,
-}
-
-/// Reads the arguments after `smooth`.
-pub fn parse(args: &[String]) -> Result<Options, String> {
-    let mut o = Options::default();
-    let mut it = args.iter();
-    while let Some(flag) = it.next() {
-        match flag.as_str() {
-            "--help" | "-h" => o.help = true,
-            "--split" => o.split = true,
-            "--no-recorder" | "--unfocused" => o.harness.push(flag.clone()),
-            "--only" | "--out" | "--dir" => {
-                let value = it
-                    .next()
-                    .ok_or_else(|| format!("{flag} needs a value\n\n{USAGE}"))?;
-                if flag == "--dir" {
-                    o.dir = Some(value.clone());
-                } else {
-                    o.harness.extend([flag.clone(), value.clone()]);
-                }
-            }
-            _ => return Err(format!("unknown argument {flag}\n\n{USAGE}")),
-        }
-    }
-    if o.split
-        && !o
-            .harness
-            .iter()
-            .all(|a| a == "--out" || !a.starts_with("--"))
-    {
-        return Err(format!("--split takes only --out and --dir\n\n{USAGE}"));
-    }
-    Ok(o)
-}
-
-/// `cargo xtask smooth ...`.
-pub fn smooth(cargo: &OsString, root: &std::path::Path, args: &[String]) -> Result<(), String> {
-    let o = parse(args)?;
-    if o.help {
-        println!("{USAGE}");
-        return Ok(());
-    }
-    let dir = o
-        .dir
-        .map(PathBuf::from)
-        .unwrap_or_else(|| e2e::default_dir("-smooth"));
-    let programs = e2e::build(cargo, root, true)?;
-    let extra: Vec<OsString> = o.harness.into_iter().map(OsString::from).collect();
-    let command = if o.split { "split" } else { "smooth" };
-    e2e::run_harness(&programs, command, &dir, &extra)
-}
+pub(super) const COMMAND: Harness = Harness {
+    command: "smooth",
+    suffix: "-smooth",
+    usage: USAGE,
+    switches: &["--split", "--no-recorder", "--unfocused"],
+    values: &["--only"],
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn args(a: &[&str]) -> Vec<String> {
-        a.iter().map(|s| s.to_string()).collect()
-    }
+    use crate::e2e::Options;
+    use crate::to_strings as args;
 
     #[test]
     fn flags_go_to_the_harness_and_the_folder_stays_here() {
-        let o = parse(&args(&[
+        let o = COMMAND.parse(&args(&[
             "--only",
             "resize",
             "--no-recorder",
@@ -159,6 +99,7 @@ mod tests {
             o,
             Ok(Options {
                 help: false,
+                debug: false,
                 harness: args(&[
                     "--only",
                     "resize",
@@ -172,16 +113,20 @@ mod tests {
             })
         );
         // The split probe hands only the report's path on.
-        let o = parse(&args(&["--split", "--out", "s.md"]));
+        let o = COMMAND.parse(&args(&["--split", "--out", "s.md"]));
         assert!(
             o.as_ref()
                 .is_ok_and(|o| o.split && o.harness == args(&["--out", "s.md"]))
         );
-        assert!(parse(&args(&["--split", "--only", "resize"])).is_err());
-        assert!(parse(&args(&["--only"])).is_err());
-        assert!(parse(&args(&["--runs", "3"])).is_err());
+        assert!(
+            COMMAND
+                .parse(&args(&["--split", "--only", "resize"]))
+                .is_err()
+        );
+        assert!(COMMAND.parse(&args(&["--only"])).is_err());
+        assert!(COMMAND.parse(&args(&["--runs", "3"])).is_err());
         // `--help` builds nothing.
-        assert!(parse(&args(&["--help"])).is_ok_and(|o| o.help));
-        assert!(parse(&args(&["-h"])).is_ok_and(|o| o.help));
+        assert!(COMMAND.parse(&args(&["--help"])).is_ok_and(|o| o.help));
+        assert!(COMMAND.parse(&args(&["-h"])).is_ok_and(|o| o.help));
     }
 }

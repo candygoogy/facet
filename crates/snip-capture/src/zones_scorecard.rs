@@ -1389,7 +1389,6 @@ const DATA_ITEM: u16 = 50_029;
 const SLIDER: u16 = 50_015;
 const TABLE: u16 = 50_036;
 const WINDOW: u16 = 50_032;
-const NATIVE_GROUP: u16 = 50_026;
 
 /// Modelled: a code editor in Electron, split in two editor groups, each with its tabs, an
 /// activity bar, the file tree and a status bar with its items.
@@ -1462,8 +1461,7 @@ fn split_editor() -> Layout {
 /// over the document.
 fn ribbon() -> Layout {
     let group = |l: i32, r: i32| {
-        n(
-            NATIVE_GROUP,
+        grp(
             [l, 80, r, 180],
             vec![
                 leaf(BUTTON, [l + 4, 84, l + 64, 160]),

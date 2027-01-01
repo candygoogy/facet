@@ -655,12 +655,8 @@ class MarkerTests(unittest.TestCase):
                 self.assertEqual(deeper[0][2], "usual")
 
     def test_log_repair_changes_only_the_mark_and_restores_a_failed_write(self):
-        def header(flags):
-            data = struct.pack("<64s128s128sIIII108s", b"Inno Setup Uninstall Log (b) 64-bit",
-                               b"{B442F59C-7CA6-4B9E-86FF-1ABAFE01D65C}", b"Facet", 1054, 1, 448 + len(records), flags, bytes(range(108)))
-            return data + struct.pack("<I", zlib.crc32(data))
         records = b"undo record / " * 80
-        marked, clear = header(0x2021), header(0x2020)
+        marked, clear = uninstall_log(flags=0x2021)[:448], uninstall_log(flags=0x2020)[:448]
         # Byte 332 holds the mark and 444 to 447 the checksum. Bad writes, warnings, header afterwards.
         for name, before, bad, warnings, after in (
                 ("clear", clear, 0, 0, clear), ("marked", marked, 0, 0, clear), ("restored", marked, 1, 1, marked),

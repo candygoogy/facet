@@ -494,45 +494,19 @@ pub(crate) fn split(args: &Args) -> Result<bool, String> {
     let (mut text, passed) = result?;
     let _ = writeln!(text, "\nTook {:.0} s.", started.elapsed().as_secs_f64());
     print!("{text}");
-    let out = args.out.clone().unwrap_or_else(|| {
-        let stamp: String = sys::utc_now_iso().chars().filter(|c| *c != ':').collect();
-        snip_e2e::results_dir().join(format!("split-{stamp}.md"))
-    });
-    sm::write_report(&out, &text)?;
-    println!("written to {}", out.display());
+    sm::write_timed_report(args, "split", &text)?;
     Ok(passed)
 }
 
-/// The settings of `cargo xtask smooth` in Rectangle mode, without the overlay's "Hold
-/// Ctrl to look closer" hint, which its first three openings show near the selection.
-fn write_settings(ctx: &Ctx, zones_light: &str) -> Result<(), String> {
-    let text = format!(
-        "{}\
-         [shortcuts]\ntake_print_screen = false\ntake_record_key = false\n\
-         [screenshots]\nmode = \"rectangle\"\nquick_markup = true\nauto_save = false\n\
-         folder = '{}'\npreview_seconds = 4\nsound = false\nstart_tool = \"select\"\n\
-         zones_light = \"{zones_light}\"\nmagnifier_hint_shown = 3\n",
-        snip_e2e::TEST_GENERAL_SETTINGS,
-        ctx.shots.display()
-    );
-    ctx.apply_settings(text)
-}
+const HIDE_HINT: &str = "magnifier_hint_shown = 3\n";
 
 fn run_all(ctx: &Ctx, snip: super::Proc) -> Result<(String, bool), String> {
     let header = sys::header();
-    write_settings(ctx, "settled")?;
+    sm::write_settings(ctx, snip_geometry::Mode::Rectangle, "settled", HIDE_HINT)?;
     let pattern = ctx.start_pattern(&["--windows"])?;
     let pid = snip.pid();
     let geo = Geo::new(ctx)?;
-    let rec = Recorder::start()?;
-    if rec.size != (geo.p.width(), geo.p.height()) {
-        return Err(format!(
-            "Desktop Duplication sees {:?}, the primary monitor is {}x{}",
-            rec.size,
-            geo.p.width(),
-            geo.p.height()
-        ));
-    }
+    let rec = sm::start_recorder(&geo)?;
     let refresh = sys::refresh_ms(&ctx.clock);
     let run = Run {
         ctx,
@@ -557,10 +531,11 @@ fn run_all(ctx: &Ctx, snip: super::Proc) -> Result<(String, bool), String> {
     }
     eprintln!("harness: split zones");
     sm::wait_idle(pid, false);
-    let zones = write_settings(ctx, "always").and_then(|()| run.zones());
+    let zones = sm::write_settings(ctx, snip_geometry::Mode::Rectangle, "always", HIDE_HINT)
+        .and_then(|()| run.zones());
     let _ = sm::close_overlay(pid, &geo);
     sm::wait_idle(pid, false);
-    write_settings(ctx, "settled")?;
+    sm::write_settings(ctx, snip_geometry::Mode::Rectangle, "settled", HIDE_HINT)?;
     eprintln!("harness: split entrances");
     let entrances = run.entrances();
     let _ = sm::close_overlay(pid, &geo);

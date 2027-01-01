@@ -11,12 +11,19 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    GetCurrentProcessId, GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_ACCESS_RIGHTS,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
     QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
 use windows::core::HRESULT;
 use windows::core::PWSTR;
+
+fn open_with(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> Result<OwnedHandle, HRESULT> {
+    // SAFETY: plain call with the handle owned below.
+    let h = unsafe { OpenProcess(access, false, pid) }.map_err(|e| e.code())?;
+    // SAFETY: a handle just returned, owned by nothing else.
+    Ok(unsafe { OwnedHandle::from_raw_handle(h.0) })
+}
 
 /// Opens process `pid` to read its program file, wait for it and end it; `None` for this
 /// process itself, or one this user may not open.
@@ -26,10 +33,7 @@ pub(crate) fn open(pid: u32) -> Option<OwnedHandle> {
         return None;
     }
     let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE;
-    // SAFETY: plain call; the handle is owned below.
-    let h = unsafe { OpenProcess(access, false, pid) }.ok()?;
-    // SAFETY: a handle just returned, owned by nothing else.
-    Some(unsafe { OwnedHandle::from_raw_handle(h.0) })
+    open_with(pid, access).ok()
 }
 
 /// Opens process `pid` only to wait for its end and read its exit code: Core watches a
@@ -37,10 +41,7 @@ pub(crate) fn open(pid: u32) -> Option<OwnedHandle> {
 /// has ended already or cannot be opened.
 pub fn open_to_wait(pid: u32) -> Option<OwnedHandle> {
     let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
-    // SAFETY: plain call; the handle is owned below.
-    let h = unsafe { OpenProcess(access, false, pid) }.ok()?;
-    // SAFETY: a handle just returned, owned by nothing else.
-    Some(unsafe { OwnedHandle::from_raw_handle(h.0) })
+    open_with(pid, access).ok()
 }
 
 /// What can be told about whether a process still runs.
@@ -59,11 +60,7 @@ pub enum Liveness {
 /// Whether process `pid` still runs.
 pub fn liveness(pid: u32) -> Liveness {
     let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
-    // SAFETY: plain call; the handle is owned below.
-    let opened = unsafe { OpenProcess(access, false, pid) }.map_err(|e| e.code());
-    liveness_of(opened.map(|h| {
-        // SAFETY: a handle just returned, owned by nothing else.
-        let h = unsafe { OwnedHandle::from_raw_handle(h.0) };
+    liveness_of(open_with(pid, access).map(|h| {
         // SAFETY: an open handle with SYNCHRONIZE access; a zero wait only looks.
         unsafe { WaitForSingleObject(HANDLE(h.as_raw_handle()), 0) == WAIT_OBJECT_0 }
     }))

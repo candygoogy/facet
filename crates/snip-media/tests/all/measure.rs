@@ -533,18 +533,14 @@ fn what_a_recording_leaves_on_the_media_device() {
         let before = memory().0;
         let mut w = VideoWriter::create(&out.0, size, FPS, device).unwrap();
         let start = Instant::now();
-        for n in 0..300u64 {
-            let t = time_of(n, FPS);
-            let due = start + Duration::from_nanos(t as u64 * 100);
-            std::thread::sleep(due.saturating_duration_since(Instant::now()));
-            let frame = SourceFrame {
-                texture: frames[(n % 4) as usize].clone(),
-                capture_time: t,
-                content_size: size,
-            };
-            w.write_frame(&frame, t).unwrap();
-            w.write_audio(&sound(n % 60), t).unwrap();
-        }
+        crate::clips::write_paced(
+            &mut w,
+            start,
+            300,
+            size,
+            |n| frames[(n % 4) as usize].clone(),
+            |n| sound(n % 60),
+        );
         let recording = memory().0;
         w.finish().unwrap();
         std::thread::sleep(Duration::from_millis(500));

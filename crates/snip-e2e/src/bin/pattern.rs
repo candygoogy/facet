@@ -45,15 +45,15 @@ use snip_e2e::{
     WINDOW_STATE_MAXIMIZED, WINDOW_STATE_NORMAL_COVER, WINDOW_STATE_NORMAL_PLAIN,
     WINDOW_STATE_OFFSCREEN, pattern_cover_pixel, pattern_pixel,
 };
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CAPTION_COLOR, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_DONOTROUND, DwmFlush, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, ClientToScreen, DIB_RGB_COLORS, DeleteObject,
-    EndPaint, HDC, InvalidateRect, PAINTSTRUCT, SelectObject, SetBkMode, SetDIBitsToDevice,
-    SetTextColor, TRANSPARENT, TextOutW, UpdateWindow,
+    BeginPaint, ClientToScreen, DIB_RGB_COLORS, DeleteObject, EndPaint, HDC, InvalidateRect,
+    PAINTSTRUCT, SelectObject, SetBkMode, SetDIBitsToDevice, SetTextColor, TRANSPARENT, TextOutW,
+    UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -65,10 +65,63 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetTimer, SetWindowDisplayAffinity, SetWindowPos, SetWindowTextW, ShowWindow, TPM_LEFTALIGN,
     TPM_TOPALIGN, TrackPopupMenu, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
     WINDOW_DISPLAY_AFFINITY, WM_APP, WM_DESTROY, WM_ENTERIDLE, WM_ENTERMENULOOP, WM_INITMENUPOPUP,
-    WM_PAINT, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    WM_PAINT, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WNDPROC, WS_CHILD, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
+
+unsafe fn register_class(module: HMODULE, name: PCWSTR, proc: WNDPROC) {
+    // SAFETY: the caller keeps the class name live and supplies the class procedure.
+    unsafe {
+        let class = WNDCLASSW {
+            lpfnWndProc: proc,
+            hInstance: module.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap(),
+            lpszClassName: name,
+            ..Default::default()
+        };
+        RegisterClassW(&class);
+    }
+}
+
+fn square_corners(hwnd: HWND) {
+    let square = DWMWCP_DONOTROUND;
+    // SAFETY: the preference and its byte count agree.
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const square).cast(),
+            size_of_val(&square) as u32,
+        )
+    };
+}
+
+fn paint_pixels(h: HWND, w: i32, hgt: i32, pixels: &[u8], overlay: impl FnOnce(HDC)) {
+    assert_eq!(pixels.len(), w as usize * hgt as usize * 4);
+    let info = snip_win::bgra_header(w, hgt);
+    let mut ps = PAINTSTRUCT::default();
+    // SAFETY: `pixels` holds w * hgt 32-bit pixels as `info` describes.
+    unsafe {
+        let dc = BeginPaint(h, &mut ps);
+        SetDIBitsToDevice(
+            dc,
+            0,
+            0,
+            w as u32,
+            hgt as u32,
+            0,
+            0,
+            0,
+            hgt as u32,
+            pixels.as_ptr().cast(),
+            &info,
+            DIB_RGB_COLORS,
+        );
+        overlay(dc);
+        let _ = EndPaint(h, &ps);
+    }
+}
 
 /// Posted once the window is up, to open the menu from inside the message loop.
 const WM_OPEN_MENU: u32 = WM_APP + 1;
@@ -151,14 +204,7 @@ fn main() {
     // SAFETY: the class name is static; the window procedure is below.
     let hwnd = unsafe {
         let module = GetModuleHandleW(None).unwrap();
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(proc),
-            hInstance: module.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap(),
-            lpszClassName: w!("snip-e2e-pattern"),
-            ..Default::default()
-        };
-        RegisterClassW(&class);
+        register_class(module, w!("snip-e2e-pattern"), Some(proc));
         // Never activated by a click or by another window closing, unless asked to be.
         let ex = if full_screen_foreground {
             WS_EX_TOPMOST
@@ -334,14 +380,7 @@ fn show_parts(owner: HWND, monitor: snip_geometry::Rect, zones: bool) {
     // ours. The corner preference is one u32 whose size is passed.
     unsafe {
         let module = GetModuleHandleW(None).unwrap();
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(part_proc),
-            hInstance: module.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap(),
-            lpszClassName: PART_CLASS,
-            ..Default::default()
-        };
-        RegisterClassW(&class);
+        register_class(module, PART_CLASS, Some(part_proc));
         if let Some((l, _)) = DEMO.with(|d| *d.borrow()) {
             // The same pixels as the backdrop, now in real child windows. Each origin
             // is relative to its parent, including on a desktop extending left or up.
@@ -395,13 +434,7 @@ fn show_parts(owner: HWND, monitor: snip_geometry::Rect, zones: bool) {
                 None,
             )
             .unwrap();
-            let square = DWMWCP_DONOTROUND;
-            let _ = DwmSetWindowAttribute(
-                part,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&raw const square).cast(),
-                size_of_val(&square) as u32,
-            );
+            square_corners(part);
             if zones {
                 let child = snip_e2e::centred_half(snip_geometry::Rect {
                     left: 0,
@@ -442,14 +475,7 @@ fn show_focus(monitor: snip_geometry::Rect) -> HWND {
     // below; the window is ours. The corner preference is one u32 whose size is passed.
     unsafe {
         let module = GetModuleHandleW(None).unwrap();
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(focus_proc),
-            hInstance: module.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap(),
-            lpszClassName: PCWSTR(class_name.as_ptr()),
-            ..Default::default()
-        };
-        RegisterClassW(&class);
+        register_class(module, PCWSTR(class_name.as_ptr()), Some(focus_proc));
         let focus = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             &class_name,
@@ -465,13 +491,7 @@ fn show_focus(monitor: snip_geometry::Rect) -> HWND {
             None,
         )
         .unwrap();
-        let square = DWMWCP_DONOTROUND;
-        let _ = DwmSetWindowAttribute(
-            focus,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&raw const square).cast(),
-            size_of_val(&square) as u32,
-        );
+        square_corners(focus);
         focus
     }
 }
@@ -556,22 +576,12 @@ fn show_window_target(monitor: snip_geometry::Rect) -> HWND {
     // SAFETY: static/live class names and window procedures; windows and menus belong to us.
     unsafe {
         let module = GetModuleHandleW(None).unwrap();
-        let wc_target = WNDCLASSW {
-            lpfnWndProc: Some(window_target_proc),
-            hInstance: module.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap(),
-            lpszClassName: PCWSTR(target_class.as_ptr()),
-            ..Default::default()
-        };
-        RegisterClassW(&wc_target);
-        let wc_cover = WNDCLASSW {
-            lpfnWndProc: Some(cover_proc),
-            hInstance: module.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap(),
-            lpszClassName: PCWSTR(cover_class.as_ptr()),
-            ..Default::default()
-        };
-        RegisterClassW(&wc_cover);
+        register_class(
+            module,
+            PCWSTR(target_class.as_ptr()),
+            Some(window_target_proc),
+        );
+        register_class(module, PCWSTR(cover_class.as_ptr()), Some(cover_proc));
 
         let bar = CreateMenu().unwrap();
         let file = CreatePopupMenu().unwrap();
@@ -614,13 +624,7 @@ fn show_window_target(monitor: snip_geometry::Rect) -> HWND {
             (&raw const caption).cast(),
             size_of_val(&caption) as u32,
         );
-        let square = DWMWCP_DONOTROUND;
-        let _ = DwmSetWindowAttribute(
-            target,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&raw const square).cast(),
-            size_of_val(&square) as u32,
-        );
+        square_corners(target);
 
         let _ = ShowWindow(target, SW_RESTORE);
         let [cx, cy, cw, ch] = cover_rect_for(target);
@@ -641,12 +645,7 @@ fn show_window_target(monitor: snip_geometry::Rect) -> HWND {
             None,
         )
         .unwrap();
-        let _ = DwmSetWindowAttribute(
-            cover,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&raw const square).cast(),
-            size_of_val(&square) as u32,
-        );
+        square_corners(cover);
         COVER.with(|c| c.set(cover.0 as isize));
         let _ = InvalidateRect(Some(target), None, false);
         let _ = UpdateWindow(target);
@@ -784,38 +783,7 @@ unsafe extern "system" fn window_target_proc(h: HWND, msg: u32, wp: WPARAM, lp: 
                     pixels.extend_from_slice(&pattern_pixel(px, py));
                 }
             }
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -hgt,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut ps = PAINTSTRUCT::default();
-            // SAFETY: `pixels` holds w * hgt 32-bit pixels as `info` describes.
-            unsafe {
-                let dc = BeginPaint(h, &mut ps);
-                SetDIBitsToDevice(
-                    dc,
-                    0,
-                    0,
-                    w as u32,
-                    hgt as u32,
-                    0,
-                    0,
-                    0,
-                    hgt as u32,
-                    pixels.as_ptr().cast(),
-                    &info,
-                    DIB_RGB_COLORS,
-                );
-                let _ = EndPaint(h, &ps);
-            }
+            paint_pixels(h, w, hgt, &pixels, |_| {});
             LRESULT(0)
         }
         // SAFETY: default handling for everything else.
@@ -842,38 +810,7 @@ unsafe extern "system" fn cover_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             pixels.extend_from_slice(&pattern_cover_pixel(px, py));
         }
     }
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -hgt,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut ps = PAINTSTRUCT::default();
-    // SAFETY: `pixels` holds w * hgt 32-bit pixels as `info` describes.
-    unsafe {
-        let dc = BeginPaint(h, &mut ps);
-        SetDIBitsToDevice(
-            dc,
-            0,
-            0,
-            w as u32,
-            hgt as u32,
-            0,
-            0,
-            0,
-            hgt as u32,
-            pixels.as_ptr().cast(),
-            &info,
-            DIB_RGB_COLORS,
-        );
-        let _ = EndPaint(h, &ps);
-    }
+    paint_pixels(h, w, hgt, &pixels, |_| {});
     LRESULT(0)
 }
 
@@ -909,38 +846,7 @@ unsafe extern "system" fn part_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             }
         }
     }
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -hgt,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut ps = PAINTSTRUCT::default();
-    // SAFETY: `pixels` holds w * hgt 32-bit pixels as `info` describes.
-    unsafe {
-        let dc = BeginPaint(h, &mut ps);
-        SetDIBitsToDevice(
-            dc,
-            0,
-            0,
-            w as u32,
-            hgt as u32,
-            0,
-            0,
-            0,
-            hgt as u32,
-            pixels.as_ptr().cast(),
-            &info,
-            DIB_RGB_COLORS,
-        );
-        let _ = EndPaint(h, &ps);
-    }
+    paint_pixels(h, w, hgt, &pixels, |_| {});
     LRESULT(0)
 }
 
@@ -949,43 +855,13 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_PAINT => {
             PIXELS.with(|p| {
                 let (pixels, w, hgt) = &*p.borrow();
-                let info = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: *w,
-                        biHeight: -*hgt,
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB.0,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                let mut ps = PAINTSTRUCT::default();
-                // SAFETY: `pixels` holds w * hgt 32-bit pixels as `info` describes.
-                unsafe {
-                    let dc = BeginPaint(h, &mut ps);
-                    SetDIBitsToDevice(
-                        dc,
-                        0,
-                        0,
-                        *w as u32,
-                        *hgt as u32,
-                        0,
-                        0,
-                        0,
-                        *hgt as u32,
-                        pixels.as_ptr().cast(),
-                        &info,
-                        DIB_RGB_COLORS,
-                    );
+                paint_pixels(h, *w, *hgt, pixels, |dc| {
                     TEXT.with(|t| {
                         if let Some(patch) = &*t.borrow() {
                             draw_lines(dc, ORIGIN.with(|o| *o.borrow()), patch);
                         }
                     });
-                    let _ = EndPaint(h, &ps);
-                }
+                });
             });
             LRESULT(0)
         }

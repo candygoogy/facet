@@ -252,8 +252,7 @@ impl GifPanel {
             self.failed.push(job.width);
             return job.width == self.choice.width;
         };
-        self.sizes.retain(|(w, _)| *w != job.width);
-        self.sizes.push((job.width, s));
+        self.seed(job.width, s);
         job.width == self.choice.width
     }
 

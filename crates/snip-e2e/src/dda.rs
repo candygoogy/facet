@@ -30,7 +30,18 @@ pub struct Duplication {
     fixed_probe: bool,
 }
 
-fn err(what: &str) -> impl FnOnce(windows::core::Error) -> String + '_ {
+pub(crate) fn texture_box(rect: Rect) -> D3D11_BOX {
+    D3D11_BOX {
+        left: rect.left as u32,
+        top: rect.top as u32,
+        front: 0,
+        right: rect.right as u32,
+        bottom: rect.bottom as u32,
+        back: 1,
+    }
+}
+
+pub(crate) fn err(what: &str) -> impl FnOnce(windows::core::Error) -> String + '_ {
     move |e| format!("{what}: {e}")
 }
 
@@ -316,14 +327,7 @@ fn read_region(
         .ok_or("no desktop picture")?
         .cast()
         .map_err(err("desktop picture"))?;
-    let area = D3D11_BOX {
-        left: rect.left as u32,
-        top: rect.top as u32,
-        front: 0,
-        right: rect.right as u32,
-        bottom: rect.bottom as u32,
-        back: 1,
-    };
+    let area = texture_box(rect);
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     let size = rect.size();
     // SAFETY: both textures belong to this device; `area` was bounds-checked against the

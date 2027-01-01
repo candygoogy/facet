@@ -41,12 +41,12 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer2, IMFDXGIBuffer, IMFSample, IMFSourceReader, MF_LOW_LATENCY, MF_MT_FRAME_RATE,
-    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
     MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
-    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
-    MF_SOURCE_READERF_ERROR, MF2DBuffer_LockFlags_Read, MFCreateMediaType, MFMediaType_Video,
-    MFSampleExtension_CleanPoint, MFVideoFormat_H264, MFVideoFormat_NV12,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF2DBuffer_LockFlags_Read,
+    MFCreateMediaType, MFMediaType_Video, MFSampleExtension_CleanPoint, MFVideoFormat_H264,
+    MFVideoFormat_NV12,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Variant::VT_I8;
@@ -1335,12 +1335,7 @@ impl Video {
                 .GetCurrentMediaType(VIDEO)
                 .map_err(mf("GetCurrentMediaType"))?;
             let (full, _, stride) = picture_layout(&current)?;
-            let duration = reader
-                .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
-                .ok()
-                .and_then(|v| u64::try_from(&v).ok())
-                .and_then(|d| Ticks::try_from(d).ok())
-                .filter(|&d| d > 0);
+            let duration = crate::verify::reader_duration(&reader).filter(|&d| d > 0);
             if shown.w < 2 || shown.h < 2 {
                 return Err(MediaError::Unsupported("empty video"));
             }
@@ -1440,13 +1435,14 @@ struct Scaler {
     upload: Option<(Size, ID3D11Texture2D)>,
 }
 
-fn texture(
+pub(crate) fn texture(
     device: &ID3D11Device,
     size: Size,
     format: DXGI_FORMAT,
     usage: D3D11_USAGE,
     bind: u32,
     cpu: u32,
+    errors: (&'static str, &'static str),
 ) -> Result<ID3D11Texture2D, MediaError> {
     let desc = D3D11_TEXTURE2D_DESC {
         Width: size.w,
@@ -1466,8 +1462,8 @@ fn texture(
     let mut t = None;
     // SAFETY: `desc` is valid; no initial data; the out pointer is valid.
     unsafe { device.CreateTexture2D(&desc, None, Some(&mut t)) }
-        .map_err(|e| dev_err("CreateTexture2D", &e))?;
-    t.ok_or(MediaError::Unsupported("no texture"))
+        .map_err(|e| dev_err(errors.0, &e))?;
+    t.ok_or(MediaError::Unsupported(errors.1))
 }
 
 impl Scaler {
@@ -1489,6 +1485,7 @@ impl Scaler {
                 D3D11_USAGE_DEFAULT,
                 D3D11_BIND_RENDER_TARGET.0 as u32,
                 0,
+                ("CreateTexture2D", "no texture"),
             )?,
             staging: (0..RING)
                 .map(|_| {
@@ -1499,6 +1496,7 @@ impl Scaler {
                         D3D11_USAGE_STAGING,
                         0,
                         D3D11_CPU_ACCESS_READ.0 as u32,
+                        ("CreateTexture2D", "no texture"),
                     )
                 })
                 .collect::<Result<_, _>>()?,
@@ -1598,9 +1596,7 @@ impl Scaler {
             Some(s) => s,
             None => (self.upload_nv12(sample, video)?, 0),
         };
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: the out pointer is valid.
-        unsafe { input.GetDesc(&mut desc) };
+        let desc = crate::convert::texture_desc(&input);
         let (e, p, output) = self.processor(Size {
             w: desc.Width,
             h: desc.Height,
@@ -1730,6 +1726,7 @@ impl Scaler {
                     D3D11_USAGE_DEFAULT,
                     D3D11_BIND_RENDER_TARGET.0 as u32,
                     0,
+                    ("CreateTexture2D", "no texture"),
                 )?;
                 self.upload = Some((full, t.clone()));
                 t

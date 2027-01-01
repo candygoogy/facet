@@ -268,11 +268,7 @@ fn try_claim_mutex(mutex_name: &[u16]) -> Result<Option<OwnedHandle>, WinError> 
     let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     // SAFETY: `handle` is a valid handle that nothing else owns.
     let mutex = unsafe { OwnedHandle::from_raw_handle(handle.0) };
-    if existed {
-        drop(mutex);
-        return Ok(None);
-    }
-    Ok(Some(mutex))
+    Ok((!existed).then_some(mutex))
 }
 
 /// Hands `args` to the copy that holds the instance `name`, as a later launch of it would,

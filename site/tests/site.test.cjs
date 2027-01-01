@@ -1765,9 +1765,7 @@ describe('site', {concurrency: false}, () => {
           assert.equal(meta.url, canonical);
           assert.equal(new URL(meta.image).origin, new URL(origin).origin);
           assert.ok(statSync(join(root, new URL(meta.image).pathname)).size > 0);
-          for (const tag of ['og:image', 'twitter:image']) {
-            assert.ok(html.includes('="' + tag + '" content="' + meta.image + '"'));
-          }
+          assert.ok(html.includes('="og:image" content="' + meta.image + '"'));
           if (name === 'index.html') {
             assert.equal(meta['@type'], 'SoftwareApplication');
             assert.ok(html.includes('href="' + meta.downloadUrl + '"'));

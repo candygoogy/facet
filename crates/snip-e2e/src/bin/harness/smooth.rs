@@ -78,7 +78,7 @@ use snip_e2e::sys::{self, Qpc};
 use snip_geometry::{Mode, Rect, dip_to_px};
 use snip_render::{Bar, ControlId, FlyoutKind, ToolbarKind};
 
-use super::{Args, Ctx};
+use super::{Args, Ctx, OVERLAY, PIN};
 
 /// The two pointer speeds, in pixels per second.
 pub(super) const SLOW: f64 = 500.0;
@@ -124,11 +124,11 @@ const BESIDE_DIP: f32 = 4.0;
 /// How far apart, in DIPs, the two rows' edges may be and still agree: the vertical line's
 /// dashes put the edge a pixel further on one row than on the other.
 const BESIDE_TOL_DIP: f32 = 2.0;
-const OVERLAY: &str = "snip-overlay";
+
 const CARD: &str = "snip.preview";
 const TOAST: &str = "snip.toast";
 const PART: &str = "snip-e2e-pattern-part";
-const PIN: &str = "snip.pin";
+
 const ESC: u16 = 0x1B;
 
 // ---------- Scenarios ----------
@@ -279,6 +279,10 @@ struct Scenario {
 }
 
 impl Scenario {
+    fn new(kind: Kind, speed: f64, rate: f64) -> Self {
+        Self { kind, speed, rate }
+    }
+
     fn name(&self) -> String {
         if self.speed == 0.0 {
             return self.kind.label().to_owned();
@@ -298,18 +302,10 @@ impl Scenario {
 /// Every scenario, in the order they run (grouped by mode, so the settings change seldom).
 fn all_scenarios() -> Vec<Scenario> {
     let mut v = Vec::new();
-    let one = |kind| Scenario {
-        kind,
-        speed: 0.0,
-        rate: MOUSE_RATE,
-    };
+    let one = |kind| Scenario::new(kind, 0.0, MOUSE_RATE);
     let both = |v: &mut Vec<Scenario>, kind| {
         for speed in [SLOW, FAST] {
-            v.push(Scenario {
-                kind,
-                speed,
-                rate: MOUSE_RATE,
-            });
+            v.push(Scenario::new(kind, speed, MOUSE_RATE));
         }
     };
     v.push(one(Kind::Entrance));
@@ -330,33 +326,17 @@ fn all_scenarios() -> Vec<Scenario> {
     }
     // A shaky pen: every few moves the stroke turns sharply (Direct2D tessellates such turns
     // slowly).
-    v.push(Scenario {
-        kind: Kind::PenScribble,
-        speed: SLOW,
-        rate: MOUSE_RATE,
-    });
+    v.push(Scenario::new(Kind::PenScribble, SLOW, MOUSE_RATE));
     // The overlay left still for a while before the press (the display may lower its
     // refresh meanwhile), slow as when lining a box up with text.
     for kind in [Kind::RegionAfterStill, Kind::ExtractorAfterStill] {
-        v.push(Scenario {
-            kind,
-            speed: SLOW,
-            rate: MOUSE_RATE,
-        });
+        v.push(Scenario::new(kind, SLOW, MOUSE_RATE));
     }
     // A drag started while the previous drag's "no text" card is up, slow so that it runs
     // through the card's slide in, its hold and its leave.
-    v.push(Scenario {
-        kind: Kind::ExtractorDuringCard,
-        speed: SLOW,
-        rate: MOUSE_RATE,
-    });
+    v.push(Scenario::new(Kind::ExtractorDuringCard, SLOW, MOUSE_RATE));
     // A second drag in the same overlay, after a first selection was made.
-    v.push(Scenario {
-        kind: Kind::RegionSecondDrag,
-        speed: SLOW,
-        rate: MOUSE_RATE,
-    });
+    v.push(Scenario::new(Kind::RegionSecondDrag, SLOW, MOUSE_RATE));
     // An office mouse moves the pointer only every other refresh or less.
     for kind in [
         Kind::NewLarge,
@@ -364,19 +344,11 @@ fn all_scenarios() -> Vec<Scenario> {
         Kind::RegionSecondDrag,
         Kind::ExtractorDrag,
     ] {
-        v.push(Scenario {
-            kind,
-            speed: SLOW,
-            rate: OFFICE_RATE,
-        });
+        v.push(Scenario::new(kind, SLOW, OFFICE_RATE));
     }
     // A gaming mouse wakes snip's loop several times per refresh.
     for kind in [Kind::NewLarge, Kind::ResizeCorner, Kind::PenStroke] {
-        v.push(Scenario {
-            kind,
-            speed: FAST,
-            rate: GAMING_RATE,
-        });
+        v.push(Scenario::new(kind, FAST, GAMING_RATE));
     }
     v.push(one(Kind::EscExit));
     v.push(one(Kind::Confirm));
@@ -384,22 +356,14 @@ fn all_scenarios() -> Vec<Scenario> {
     // Rectangle mode's newer parts: zones, the picker's key, pins, the editor's pen.
     both(&mut v, Kind::ZonesHover);
     for speed in [SETTLE_FAST, SETTLE_SLOW] {
-        v.push(Scenario {
-            kind: Kind::ZonesSettle,
-            speed,
-            rate: OFFICE_RATE,
-        });
+        v.push(Scenario::new(Kind::ZonesSettle, speed, OFFICE_RATE));
     }
     both(&mut v, Kind::PickerMove);
     both(&mut v, Kind::PinDrag);
     v.push(one(Kind::PinZoom));
     both(&mut v, Kind::EditorPen);
     both(&mut v, Kind::Freeform);
-    v.push(Scenario {
-        kind: Kind::EntranceMoving,
-        speed: 0.0,
-        rate: OFFICE_RATE,
-    });
+    v.push(Scenario::new(Kind::EntranceMoving, 0.0, OFFICE_RATE));
     both(&mut v, Kind::WindowSweep);
     v
 }
@@ -437,6 +401,19 @@ pub(super) struct Geo {
 }
 
 impl Geo {
+    fn pattern_pair(&self, next: bool) -> Result<(Rect, Rect), String> {
+        if self.parts.len() < 2 {
+            return Err(format!(
+                "pattern.exe --windows shows {} extra windows",
+                self.parts.len()
+            ));
+        }
+        Ok((
+            self.parts[0],
+            self.parts[if next { 1 } else { self.parts.len() - 1 }],
+        ))
+    }
+
     pub(super) fn new(ctx: &Ctx) -> Result<Geo, String> {
         let primary = ctx.primary().clone();
         let p = primary.bounds;
@@ -463,12 +440,7 @@ impl Geo {
         let mut parts: Vec<Rect> = sys::windows_of(ctx.pattern_pid.get(), PART)
             .into_iter()
             .filter_map(sys::window_rect)
-            .map(|[left, top, right, bottom]| Rect {
-                left,
-                top,
-                right,
-                bottom,
-            })
+            .map(super::rect_of)
             .filter(|r| r.left >= p.left && r.right <= p.right)
             .collect();
         parts.sort_by_key(|r| r.left);
@@ -519,12 +491,11 @@ impl Geo {
     }
 
     fn control(&self, id: ControlId) -> Option<(i32, i32)> {
-        self.bar.controls.iter().find(|c| c.id == id).map(|c| {
-            (
-                (c.rect.left + c.rect.right) / 2,
-                (c.rect.top + c.rect.bottom) / 2,
-            )
-        })
+        self.bar
+            .controls
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| super::centre_of(c.rect))
     }
 }
 
@@ -708,6 +679,30 @@ pub(super) fn place(at: (i32, i32), settle_ms: u64) {
     std::thread::sleep(Duration::from_millis(settle_ms));
 }
 
+fn setup_drag(clock: &Qpc, from: (i32, i32), to: (i32, i32)) {
+    place(from, 60);
+    play(
+        clock,
+        from,
+        &[
+            Step::Down,
+            Step::Move(to, SETUP_SPEED),
+            Step::Hold(60.0),
+            Step::Up,
+        ],
+        MOUSE_RATE,
+    );
+}
+
+fn drag_steps(to: (i32, i32), speed: f64) -> [Step; 4] {
+    [
+        Step::Down,
+        Step::Move(to, speed),
+        Step::Hold(HOLD_MS),
+        Step::Up,
+    ]
+}
+
 fn click(at: (i32, i32)) {
     place(at, 30);
     sys::left_button(true);
@@ -717,7 +712,12 @@ fn click(at: (i32, i32)) {
 
 // ---------- snip ----------
 
-fn write_settings(ctx: &Ctx, mode: Mode, zones_light: &str) -> Result<(), String> {
+pub(super) fn write_settings(
+    ctx: &Ctx,
+    mode: Mode,
+    zones_light: &str,
+    hint: &str,
+) -> Result<(), String> {
     let mode = match mode {
         Mode::Rectangle => "rectangle",
         Mode::Window => "window",
@@ -731,7 +731,7 @@ fn write_settings(ctx: &Ctx, mode: Mode, zones_light: &str) -> Result<(), String
          [shortcuts]\ntake_print_screen = false\ntake_record_key = false\n\
          [screenshots]\nmode = \"{mode}\"\nquick_markup = true\nauto_save = false\n\
          folder = '{}'\npreview_seconds = 4\nsound = false\nstart_tool = \"select\"\n\
-         zones_light = \"{zones_light}\"\n",
+         zones_light = \"{zones_light}\"\n{hint}",
         snip_e2e::TEST_GENERAL_SETTINGS,
         ctx.shots.display()
     );
@@ -1068,18 +1068,7 @@ impl Run<'_> {
 
     /// Makes a selected rectangle from `a` to `b` quickly (not measured).
     fn make_box(&self, a: (i32, i32), b: (i32, i32)) {
-        place(a, 60);
-        play(
-            &self.ctx.clock,
-            a,
-            &[
-                Step::Down,
-                Step::Move(b, SETUP_SPEED),
-                Step::Hold(60.0),
-                Step::Up,
-            ],
-            MOUSE_RATE,
-        );
+        setup_drag(&self.ctx.clock, a, b);
         // The strip appears; the picture settles.
         std::thread::sleep(Duration::from_millis(400));
     }
@@ -1165,16 +1154,9 @@ impl Run<'_> {
             return Err("Ctrl+U was refused".to_owned());
         }
         std::thread::sleep(Duration::from_millis(150));
-        let monitor = snip_geometry::Monitor {
-            id: snip_geometry::MonitorId(0),
-            bounds: geo.p,
-            scale_percent: geo.scale,
-            hdr: false,
-        };
-        let button = markup_button(&monitor, bounds, ControlId::Blur)
+        let button = markup_button(self.ctx.primary(), bounds, ControlId::Blur)
             .ok_or("no Blur button on the toolbar")?;
-        let centre = |r: Rect| ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
-        click(centre(button));
+        click(super::centre_of(button));
         std::thread::sleep(Duration::from_millis(300));
         let f = snip_render::flyout(
             FlyoutKind::Blur,
@@ -1189,7 +1171,7 @@ impl Run<'_> {
             .find(|c| c.id == ControlId::BlurLookPixelate)
             .ok_or("no Pixelate in the Blur flyout")?
             .rect;
-        click(centre(pixelate));
+        click(super::centre_of(pixelate));
         std::thread::sleep(Duration::from_millis(200));
         click(inside);
         std::thread::sleep(Duration::from_millis(200));
@@ -1206,25 +1188,19 @@ impl Run<'_> {
         line: bool,
     ) -> Result<(), String> {
         let geo = self.geo;
-        let monitor = snip_geometry::Monitor {
-            id: snip_geometry::MonitorId(0),
-            bounds: geo.p,
-            scale_percent: geo.scale,
-            hdr: false,
-        };
         let id = if line {
             ControlId::Shapes
         } else {
             ControlId::Pen
         };
-        let button = markup_button(&monitor, bounds, id).ok_or("no such button on the toolbar")?;
-        let centre = |r: Rect| ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        let button =
+            markup_button(self.ctx.primary(), bounds, id).ok_or("no such button on the toolbar")?;
         // The first click chooses the tool.
-        click(centre(button));
+        click(super::centre_of(button));
         std::thread::sleep(Duration::from_millis(300));
         if line {
             // The second opens its flyout.
-            click(centre(button));
+            click(super::centre_of(button));
             std::thread::sleep(Duration::from_millis(400));
             let f = snip_render::flyout(
                 FlyoutKind::Shapes(snip_draw::ShapeKind::Rectangle),
@@ -1239,7 +1215,7 @@ impl Run<'_> {
                 .find(|c| c.id == ControlId::ShapeLine)
                 .ok_or("no Line in the Shapes flyout")?
                 .rect;
-            click(centre(item));
+            click(super::centre_of(item));
             std::thread::sleep(Duration::from_millis(200));
             click(inside);
             std::thread::sleep(Duration::from_millis(200));
@@ -1258,24 +1234,16 @@ impl Run<'_> {
         if !sys::press_ctrl(u16::from(b'T')) {
             return Err("Ctrl+T was refused".to_owned());
         }
-        let pin = || {
-            sys::windows_of(pid, PIN)
-                .into_iter()
-                .find(|&h| sys::is_visible(h))
-        };
+        let pin = || super::visible(pid, PIN);
         if !sys::wait_for(Duration::from_secs(2), || pin().is_some()) {
             return Err("no pin appeared after Ctrl+T".to_owned());
         }
         std::thread::sleep(Duration::from_millis(600));
-        let [left, top, right, bottom] = pin()
-            .and_then(sys::window_rect)
-            .ok_or("the pin has no rectangle")?;
-        Ok(Rect {
-            left,
-            top,
-            right,
-            bottom,
-        })
+        Ok(super::rect_of(
+            pin()
+                .and_then(sys::window_rect)
+                .ok_or("the pin has no rectangle")?,
+        ))
     }
 
     /// A pin ([`Run::make_pin`]) dragged by its body there and back, or zoomed with
@@ -1373,12 +1341,7 @@ impl Run<'_> {
             (picture.left, picture.top),
             (picture.right, picture.bottom),
         );
-        let steps = [
-            Step::Down,
-            Step::Move(to, sc.speed),
-            Step::Hold(HOLD_MS),
-            Step::Up,
-        ];
+        let steps = drag_steps(to, sc.speed);
         self.measured_drag_within(
             out,
             from,
@@ -1408,14 +1371,8 @@ impl Run<'_> {
                 }
             }
             Kind::EntranceMoving => {
-                if geo.parts.len() < 2 {
-                    return Err(format!(
-                        "pattern.exe --windows shows {} extra windows",
-                        geo.parts.len()
-                    ));
-                }
+                let (first, next) = geo.pattern_pair(true)?;
                 wait_idle(pid, false);
-                let (first, next) = (geo.parts[0], geo.parts[1]);
                 let row = (first.top.max(next.top) + first.bottom.min(next.bottom)) / 2;
                 // 40 DIPs inside the first window's right edge, on at 400 DIPs a second
                 // for 320 DIPs: the key comes 30 ms after the pointer sets off, and the
@@ -1488,12 +1445,7 @@ impl Run<'_> {
                     // At the drag's start, then nothing moves until the press.
                     place(a, STILL_BEFORE_MS);
                 }
-                let steps = [
-                    Step::Down,
-                    Step::Move(b, speed),
-                    Step::Hold(HOLD_MS),
-                    Step::Up,
-                ];
+                let steps = drag_steps(b, speed);
                 self.measured_drag(out, a, &steps, row, inside_spec(geo), 1)?;
             }
             Kind::ExtractorDuringCard => {
@@ -1506,19 +1458,8 @@ impl Run<'_> {
                 // A first drag over the pattern, which holds no text anywhere: once its glow
                 // has shown its time, the "no text" card slides in under the bar.
                 let scanned = ctx.log.mark();
-                place(a, 60);
                 let first = (a.0 + geo.px(300.0), a.1 + geo.px(200.0));
-                play(
-                    clock,
-                    a,
-                    &[
-                        Step::Down,
-                        Step::Move(first, SETUP_SPEED),
-                        Step::Hold(60.0),
-                        Step::Up,
-                    ],
-                    MOUSE_RATE,
-                );
+                setup_drag(clock, a, first);
                 let released = std::time::Instant::now();
                 let line = ctx
                     .log
@@ -1531,12 +1472,7 @@ impl Run<'_> {
                 // pointer takes 120 ms), and runs on through its hold and its leave.
                 let card = released + Duration::from_millis(GLOW_HELD_MS);
                 std::thread::sleep(card.saturating_duration_since(std::time::Instant::now()));
-                let steps = [
-                    Step::Down,
-                    Step::Move(b, speed),
-                    Step::Hold(HOLD_MS),
-                    Step::Up,
-                ];
+                let steps = drag_steps(b, speed);
                 self.measured_drag(out, a, &steps, row, inside_spec(geo), 1)?;
             }
             Kind::RegionSecondDrag => {
@@ -1548,25 +1484,9 @@ impl Run<'_> {
                 let w = geo.p.width() as i32;
                 let first = (w - geo.px(260.0), geo.px(200.0));
                 let first_end = (w - geo.px(80.0), geo.px(320.0));
-                place(first, 60);
-                play(
-                    clock,
-                    first,
-                    &[
-                        Step::Down,
-                        Step::Move(first_end, SETUP_SPEED),
-                        Step::Hold(60.0),
-                        Step::Up,
-                    ],
-                    MOUSE_RATE,
-                );
+                setup_drag(clock, first, first_end);
                 place(a, 500);
-                let steps = [
-                    Step::Down,
-                    Step::Move(b, speed),
-                    Step::Hold(HOLD_MS),
-                    Step::Up,
-                ];
+                let steps = drag_steps(b, speed);
                 self.measured_drag(out, a, &steps, row, inside_spec(geo), 1)?;
             }
             Kind::ResizeCorner | Kind::ResizeEdge => {
@@ -1581,12 +1501,7 @@ impl Run<'_> {
                     let y = (a.1 + b.1) / 2;
                     ((b.0, y), (b.0 - dx, y))
                 };
-                let steps = [
-                    Step::Down,
-                    Step::Move(to, speed),
-                    Step::Hold(HOLD_MS),
-                    Step::Up,
-                ];
+                let steps = drag_steps(to, speed);
                 self.measured_drag(out, from, &steps, row, inside_spec(geo), -1)?;
             }
             Kind::MoveBody => {
@@ -1600,12 +1515,7 @@ impl Run<'_> {
                     return Err(format!("no room to move the box ({dx} px)"));
                 }
                 let from = (a.0 + (b.0 - a.0) / 4, (a.1 + b.1) / 2);
-                let steps = [
-                    Step::Down,
-                    Step::Move((from.0 + dx, from.1), speed),
-                    Step::Hold(HOLD_MS),
-                    Step::Up,
-                ];
+                let steps = drag_steps((from.0 + dx, from.1), speed);
                 self.measured_drag(out, from, &steps, row, inside_spec(geo), 1)?;
             }
             Kind::BlurDrag => {
@@ -1633,12 +1543,7 @@ impl Run<'_> {
                 if to.0 - from.0 < 400 {
                     return Err(format!("no room for the blur ({} px)", to.0 - from.0));
                 }
-                let steps = [
-                    Step::Down,
-                    Step::Move(to, speed),
-                    Step::Hold(HOLD_MS),
-                    Step::Up,
-                ];
+                let steps = drag_steps(to, speed);
                 self.measured_drag_within(
                     out,
                     from,
@@ -1741,14 +1646,8 @@ impl Run<'_> {
             Kind::ZonesHover => {
                 // The window sweep's path, in Rectangle mode with nothing pressed: each
                 // window, and its parts, light up as the pointer crosses them.
-                if geo.parts.len() < 2 {
-                    return Err(format!(
-                        "pattern.exe --windows shows {} extra windows",
-                        geo.parts.len()
-                    ));
-                }
+                let (first, last) = geo.pattern_pair(false)?;
                 open_overlay(ctx, pid, geo)?;
-                let (first, last) = (geo.parts[0], geo.parts[geo.parts.len() - 1]);
                 let y = (first.top + first.bottom) / 2;
                 let a = (first.left - geo.px(60.0), y);
                 let b = (last.right + geo.px(60.0), y);
@@ -1842,14 +1741,8 @@ impl Run<'_> {
                 self.measured_drag(out, (x0, row), &steps, row, line_spec(geo), 1)?;
             }
             Kind::WindowSweep => {
-                if geo.parts.len() < 2 {
-                    return Err(format!(
-                        "pattern.exe --windows shows {} extra windows",
-                        geo.parts.len()
-                    ));
-                }
+                let (first, last) = geo.pattern_pair(false)?;
                 open_overlay(ctx, pid, geo)?;
-                let (first, last) = (geo.parts[0], geo.parts[geo.parts.len() - 1]);
                 let top = geo.parts.iter().map(|r| r.top).max().unwrap_or(first.top);
                 let bottom = geo
                     .parts
@@ -2814,20 +2707,42 @@ pub(crate) fn smooth(args: &Args) -> Result<bool, String> {
         started.elapsed().as_secs_f64()
     );
     print!("{text}");
-    let out = args.out.clone().unwrap_or_else(|| {
-        let stamp: String = sys::utc_now_iso().chars().filter(|c| *c != ':').collect();
-        snip_e2e::results_dir().join(format!("smooth-{stamp}.md"))
-    });
-    write_report(&out, &text)?;
-    println!("written to {}", out.display());
+    write_timed_report(args, "smooth", &text)?;
     Ok(passed)
 }
 
-pub(super) fn write_report(out: &Path, text: &str) -> Result<(), String> {
+pub(super) fn start_recorder(geo: &Geo) -> Result<Recorder, String> {
+    let rec = Recorder::start()?;
+    if rec.size != (geo.p.width(), geo.p.height()) {
+        return Err(format!(
+            "Desktop Duplication sees {:?}, the primary monitor is {}x{}",
+            rec.size,
+            geo.p.width(),
+            geo.p.height()
+        ));
+    }
+    Ok(rec)
+}
+
+pub(super) fn write_timed_report(args: &Args, kind: &str, text: &str) -> Result<(), String> {
+    let out = args.out.clone().unwrap_or_else(|| {
+        let stamp: String = sys::utc_now_iso().chars().filter(|c| *c != ':').collect();
+        snip_e2e::results_dir().join(format!("{kind}-{stamp}.md"))
+    });
+    write_report(&out, text, "write")?;
+    println!("written to {}", out.display());
+    Ok(())
+}
+
+pub(super) fn write_report(out: &Path, text: &str, create: &str) -> Result<(), String> {
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     }
-    std::fs::write(out, text).map_err(|e| format!("write {}: {e}", out.display()))
+    use std::io::Write;
+    let mut f =
+        std::fs::File::create(out).map_err(|e| format!("{create} {}: {e}", out.display()))?;
+    f.write_all(text.as_bytes())
+        .map_err(|e| format!("write {}: {e}", out.display()))
 }
 
 fn run_all(
@@ -2846,7 +2761,7 @@ fn run_all(
     }
     let setup = |k: Kind| (k.mode(), k.zones_light());
     let mut current = setup(scenarios[0].kind);
-    write_settings(&ctx, current.0, current.1)?;
+    write_settings(&ctx, current.0, current.1, "")?;
     let pattern = ctx.start_pattern(&["--windows"])?;
     // snip's own trace of each drag frame, for the cross-check of late frames. The folder
     // is new for each run (`Ctx::new`), so the file holds this run's sessions alone.
@@ -2856,15 +2771,7 @@ fn run_all(
     let rec = if args.no_recorder {
         None
     } else {
-        let rec = Recorder::start()?;
-        if rec.size != (geo.p.width(), geo.p.height()) {
-            return Err(format!(
-                "Desktop Duplication sees {:?}, the primary monitor is {}x{}",
-                rec.size,
-                geo.p.width(),
-                geo.p.height()
-            ));
-        }
+        let rec = start_recorder(&geo)?;
         Some(rec)
     };
     let dwm_refresh = sys::refresh_ms(&ctx.clock);
@@ -2881,7 +2788,7 @@ fn run_all(
         if setup(sc.kind) != current {
             current = setup(sc.kind);
             wait_idle(pid, false);
-            write_settings(&ctx, current.0, current.1)?;
+            write_settings(&ctx, current.0, current.1, "")?;
         }
         if sc.kind != Kind::SecondCapture {
             wait_idle(pid, false);

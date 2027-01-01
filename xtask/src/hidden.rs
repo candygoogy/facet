@@ -48,9 +48,7 @@ pub fn hidden(cargo: &OsString, root: &Path, extra: &[String]) -> Result<(), Str
     if !status.success() {
         return Err(format!("building hidden.exe exited with {status}"));
     }
-    let target = std::env::var_os("CARGO_TARGET_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| root.join("target"));
+    let target = crate::e2e::target_dir(root);
     let hidden = target.join("debug").join("hidden.exe");
     let status = Command::new(&hidden)
         .args(["--timeout-s", "3600", "--"])

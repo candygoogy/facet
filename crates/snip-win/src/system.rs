@@ -15,9 +15,9 @@ use windows::UI::ViewManagement::{UIColorType, UISettings};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
     DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO,
-    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
-    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
-    QueryDisplayConfig,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_PATH_SOURCE_INFO,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
+    QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_CLASS_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, FILETIME,
@@ -80,6 +80,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, GUID, HSTRING, IInspectable, PCWSTR, PWSTR, s, w};
 
 use crate::WinError;
+
+/// A complete match against one of the supplied window class names.
+pub fn class_is(hwnd: HWND, names: &[&str]) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    let mut buf = [0u16; 32];
+    // SAFETY: the stack buffer is valid for its slice length.
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    n > 0
+        && (n as usize) < buf.len() - 1
+        && names
+            .iter()
+            .any(|name| buf[..n as usize].iter().copied().eq(name.encode_utf16()))
+}
 
 /// Makes the process per-monitor DPI aware (version 2), so every coordinate is in physical
 /// pixels. Succeeds as well when the process already has that awareness.
@@ -193,9 +206,15 @@ pub fn process_created_unix_us() -> Option<u128> {
     Some(u128::from(ticks.checked_sub(UNIX_EPOCH_100NS)? / 10))
 }
 
-/// Reads a `REG_DWORD` value from `HKCU\...\Themes\Personalize` in one call with no heap
-/// allocations.
 fn read_personalize_dword(name: PCWSTR) -> Option<u32> {
+    let (value, size) = read_dword(
+        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+        name,
+    )?;
+    (size == size_of::<u32>() as u32).then_some(value)
+}
+
+pub(crate) fn read_dword(key: PCWSTR, name: PCWSTR) -> Option<(u32, u32)> {
     let mut value = 0u32;
     let mut size = size_of::<u32>() as u32;
     // SAFETY: static NUL-terminated wide strings; `value` holds `size` (4) bytes and
@@ -203,7 +222,7 @@ fn read_personalize_dword(name: PCWSTR) -> Option<u32> {
     let status = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            key,
             name,
             RRF_RT_REG_DWORD,
             None,
@@ -211,7 +230,7 @@ fn read_personalize_dword(name: PCWSTR) -> Option<u32> {
             Some(&mut size),
         )
     };
-    (status == ERROR_SUCCESS && size == size_of::<u32>() as u32).then_some(value)
+    (status == ERROR_SUCCESS).then_some((value, size))
 }
 
 /// True when Windows' app mode is dark. False when it cannot be read.
@@ -728,17 +747,9 @@ pub fn monitors() -> Result<Layout, WinError> {
 /// `r` (the nearest one when none does), physical pixels; 100 when Windows cannot tell. Two
 /// cheap calls with no lock or allocation, for the zone workers.
 pub fn scale_percent_of(r: Rect) -> u32 {
-    let rc = RECT {
-        left: r.left,
-        top: r.top,
-        right: r.right,
-        bottom: r.bottom,
-    };
-    // SAFETY: `rc` is a valid RECT for the call's duration.
-    let monitor = unsafe { MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST) };
-    if monitor.is_invalid() {
+    let Some(monitor) = nearest_monitor(r) else {
         return 100;
-    }
+    };
     let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
     // SAFETY: `monitor` came from Windows; both pointers are valid.
     if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_err() {
@@ -763,6 +774,14 @@ pub fn work_area_of(r: Rect) -> Option<Rect> {
 
 /// The monitor and work area bounds of [`monitor_bounds_of`] and [`work_area_of`].
 fn monitor_info_of(r: Rect) -> Option<(Rect, Rect)> {
+    let info = monitor_info(nearest_monitor(r)?)?.monitorInfo;
+    Some((
+        crate::frame::rect(info.rcMonitor),
+        crate::frame::rect(info.rcWork),
+    ))
+}
+
+fn nearest_monitor(r: Rect) -> Option<HMONITOR> {
     let rc = RECT {
         left: r.left,
         top: r.top,
@@ -771,24 +790,17 @@ fn monitor_info_of(r: Rect) -> Option<(Rect, Rect)> {
     };
     // SAFETY: `rc` is a valid RECT for the call's duration.
     let monitor = unsafe { MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST) };
-    if monitor.is_invalid() {
-        return None;
-    }
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `monitor` came from Windows; `info` is a live local with its size set.
-    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
-        return None;
-    }
-    let rect = |m: RECT| Rect {
-        left: m.left,
-        top: m.top,
-        right: m.right,
-        bottom: m.bottom,
-    };
-    Some((rect(info.rcMonitor), rect(info.rcWork)))
+    (!monitor.is_invalid()).then_some(monitor)
+}
+
+fn monitor_info(h: HMONITOR) -> Option<MONITORINFOEXW> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: `info` is a MONITORINFOEXW with cbSize set, which GetMonitorInfoW accepts
+    // through a MONITORINFO pointer.
+    unsafe { GetMonitorInfoW(h, (&raw mut info).cast::<MONITORINFO>()) }
+        .as_bool()
+        .then_some(info)
 }
 
 fn monitors_uncached() -> Result<Layout, WinError> {
@@ -824,12 +836,7 @@ fn monitors_uncached() -> Result<Layout, WinError> {
         let fallback_id = u32::try_from(index + 1).unwrap_or(u32::MAX);
         list.push(Monitor {
             id: MonitorId(display_number(&device).unwrap_or(fallback_id)),
-            bounds: Rect {
-                left: r.left,
-                top: r.top,
-                right: r.right,
-                bottom: r.bottom,
-            },
+            bounds: crate::frame::rect(r),
             scale_percent: ((dpi_x * 100 + 48) / 96).clamp(100, 500),
             hdr: hdr
                 .iter()
@@ -916,19 +923,9 @@ fn display_targets_by_device() -> Vec<(String, DisplayTargetKey)> {
     };
     let mut out = Vec::with_capacity(paths.len());
     for p in &paths {
-        let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
-            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-                adapterId: p.sourceInfo.adapterId,
-                id: p.sourceInfo.id,
-            },
-            ..Default::default()
-        };
-        // SAFETY: the header describes `source`, whose size it states.
-        if unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } != 0 {
+        let Some(source) = source_name(&p.sourceInfo) else {
             continue;
-        }
+        };
         out.push((
             until_nul(&source.viewGdiDeviceName),
             DisplayTargetKey {
@@ -949,19 +946,9 @@ fn hdr_by_device() -> Vec<(String, bool)> {
     };
     let mut out = Vec::with_capacity(paths.len());
     for p in &paths {
-        let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
-            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-                adapterId: p.sourceInfo.adapterId,
-                id: p.sourceInfo.id,
-            },
-            ..Default::default()
-        };
-        // SAFETY: the header describes `source`, whose size it states.
-        if unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } != 0 {
+        let Some(source) = source_name(&p.sourceInfo) else {
             continue;
-        }
+        };
         let mut color = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
             header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
                 r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
@@ -984,7 +971,25 @@ fn hdr_by_device() -> Vec<(String, bool)> {
     out
 }
 
-fn active_paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
+/// The GDI device name for a display path's source.
+pub fn source_name(
+    info: &DISPLAYCONFIG_PATH_SOURCE_INFO,
+) -> Option<DISPLAYCONFIG_SOURCE_DEVICE_NAME> {
+    let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+            size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+            adapterId: info.adapterId,
+            id: info.id,
+        },
+        ..Default::default()
+    };
+    // SAFETY: the header describes `source`, whose size it states.
+    (unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } == 0).then_some(source)
+}
+
+/// The active display paths, retrying if the layout changes during the query.
+pub fn active_paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
     for _ in 0..3 {
         let (mut n_paths, mut n_modes) = (0u32, 0u32);
         // SAFETY: both pointers are valid.
@@ -1304,12 +1309,7 @@ fn pointer_clipped(monitor: Option<Rect>) -> bool {
     if unsafe { GetClipCursor(&mut rect) }.is_err() {
         return false;
     }
-    let clip = Rect {
-        left: rect.left,
-        top: rect.top,
-        right: rect.right,
-        bottom: rect.bottom,
-    };
+    let clip = crate::frame::rect(rect);
     clip_traps_pointer(clip, monitor)
 }
 
@@ -1483,21 +1483,9 @@ fn monitor_of(window: HWND) -> Option<Rect> {
     if monitor.is_invalid() {
         return None;
     }
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `info` is a MONITORINFO with cbSize set; `monitor` came from Windows.
-    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
-        return None;
-    }
-    let r = info.rcMonitor;
-    Some(Rect {
-        left: r.left,
-        top: r.top,
-        right: r.right,
-        bottom: r.bottom,
-    })
+    Some(crate::frame::rect(
+        monitor_info(monitor)?.monitorInfo.rcMonitor,
+    ))
 }
 
 /// Brings `hwnd` to the foreground and gives it the keyboard focus, by attaching to the
@@ -1688,15 +1676,10 @@ impl ObservedHwnds {
     /// Appends a decisive foreign HWND even if the inline buffer reached capacity, replacing
     /// the final slot so a foreign observation is never dropped.
     pub fn push_foreign(&mut self, hwnd: isize) {
-        let len = self.len as usize;
-        if len > 0 && self.entries[len - 1] == hwnd {
-            return;
-        }
-        if len < Self::CAP {
-            self.entries[len] = hwnd;
-            self.len += 1;
-        } else {
+        if self.len as usize == Self::CAP {
             self.entries[Self::CAP - 1] = hwnd;
+        } else {
+            self.push_dedup(hwnd);
         }
     }
 
@@ -1989,13 +1972,21 @@ struct HelperOutcome {
     observed_foreground: isize,
 }
 
-trait ForegroundOps {
+/// Foreground helper operations.
+pub trait ForegroundOps {
+    /// Returns the current foreground HWND (`0` for none).
     fn get_foreground(&mut self) -> isize;
+    /// Returns whether `hwnd` is visible and valid.
     fn is_window_visible(&mut self, hwnd: isize) -> bool;
+    /// Returns the thread ID owning `hwnd` (`0` for none).
     fn window_thread(&mut self, hwnd: isize) -> u32;
+    /// Returns the worker's thread ID.
     fn current_thread(&self) -> u32;
+    /// Calls `AttachThreadInput(from, to, attach)`.
     fn attach_thread_input(&mut self, from: u32, to: u32, attach: bool) -> bool;
+    /// Calls `SetForegroundWindow(hwnd)`.
     fn set_foreground(&mut self, hwnd: isize) -> bool;
+    /// Sleeps for `d` during backoff or settle loops.
     fn sleep(&mut self, d: std::time::Duration);
 }
 
@@ -2294,10 +2285,15 @@ pub struct RestoreForegroundRequest {
     pub restore_revoke: RestoreRevoke,
 }
 
-trait RestoreOps {
+/// Foreground restoration operations.
+pub trait RestoreOps {
+    /// Returns the current foreground HWND (`0` for none).
     fn get_foreground(&mut self) -> isize;
+    /// Returns whether `hwnd` is a live non-minimized window.
     fn is_window_restorable(&mut self, hwnd: isize) -> bool;
+    /// Calls `SetForegroundWindow(hwnd)`.
     fn set_foreground(&mut self, hwnd: isize) -> bool;
+    /// Returns the worker's current timestamp for bounded `allow_none_until` checks.
     fn now(&self) -> std::time::Instant;
 }
 
@@ -2374,25 +2370,8 @@ fn run_restore_foreground_job(req: &RestoreForegroundRequest, ops: &mut impl Res
     ok
 }
 
-/// Operations hook for exercising the real foreground helper worker guards in crate tests
-/// without touching live Win32 foreground state.
 #[cfg(any(test, feature = "test-support"))]
-pub trait TestForegroundOps {
-    /// Returns the simulated current foreground HWND (`0` for none).
-    fn get_foreground(&mut self) -> isize;
-    /// Returns whether `hwnd` is visible and valid.
-    fn is_window_visible(&mut self, hwnd: isize) -> bool;
-    /// Returns the thread ID owning `hwnd` (`0` for none).
-    fn window_thread(&mut self, hwnd: isize) -> u32;
-    /// Returns the worker's simulated thread ID.
-    fn current_thread(&self) -> u32;
-    /// Simulates `AttachThreadInput(from, to, attach)`.
-    fn attach_thread_input(&mut self, from: u32, to: u32, attach: bool) -> bool;
-    /// Simulates `SetForegroundWindow(hwnd)`.
-    fn set_foreground(&mut self, hwnd: isize) -> bool;
-    /// Simulates sleeping for `d` during backoff or settle loops.
-    fn sleep(&mut self, d: std::time::Duration);
-}
+pub use {ForegroundOps as TestForegroundOps, RestoreOps as TestRestoreOps};
 
 /// Runs the real production foreground helper job (`run_foreground_helper_job`) against `ops`,
 /// populating `req.reply` and returning `(set, post, observed_foreground)`.
@@ -2401,46 +2380,8 @@ pub fn run_foreground_helper_for_test(
     req: &ForegroundRequest,
     ops: &mut impl TestForegroundOps,
 ) -> (bool, bool, isize) {
-    struct Adapter<'a, T>(&'a mut T);
-    impl<T: TestForegroundOps> ForegroundOps for Adapter<'_, T> {
-        fn get_foreground(&mut self) -> isize {
-            self.0.get_foreground()
-        }
-        fn is_window_visible(&mut self, hwnd: isize) -> bool {
-            self.0.is_window_visible(hwnd)
-        }
-        fn window_thread(&mut self, hwnd: isize) -> u32 {
-            self.0.window_thread(hwnd)
-        }
-        fn current_thread(&self) -> u32 {
-            self.0.current_thread()
-        }
-        fn attach_thread_input(&mut self, from: u32, to: u32, attach: bool) -> bool {
-            self.0.attach_thread_input(from, to, attach)
-        }
-        fn set_foreground(&mut self, hwnd: isize) -> bool {
-            self.0.set_foreground(hwnd)
-        }
-        fn sleep(&mut self, d: std::time::Duration) {
-            self.0.sleep(d);
-        }
-    }
-    let outcome = run_foreground_helper_job(req, &mut Adapter(ops));
+    let outcome = run_foreground_helper_job(req, ops);
     (outcome.set, outcome.post, outcome.observed_foreground)
-}
-
-/// Operations hook for exercising the real restore helper worker guards in crate tests
-/// without touching live Win32 foreground state.
-#[cfg(any(test, feature = "test-support"))]
-pub trait TestRestoreOps {
-    /// Returns the simulated current foreground HWND (`0` for none).
-    fn get_foreground(&mut self) -> isize;
-    /// Returns whether `hwnd` is a live non-minimized window.
-    fn is_window_restorable(&mut self, hwnd: isize) -> bool;
-    /// Simulates `SetForegroundWindow(hwnd)`.
-    fn set_foreground(&mut self, hwnd: isize) -> bool;
-    /// Returns the worker's simulated current timestamp for bounded `allow_none_until` checks.
-    fn now(&self) -> std::time::Instant;
 }
 
 /// Runs the real production restore foreground helper job (`run_restore_foreground_job`)
@@ -2450,22 +2391,7 @@ pub fn run_restore_foreground_for_test(
     req: &RestoreForegroundRequest,
     ops: &mut impl TestRestoreOps,
 ) -> bool {
-    struct Adapter<'a, T>(&'a mut T);
-    impl<T: TestRestoreOps> RestoreOps for Adapter<'_, T> {
-        fn get_foreground(&mut self) -> isize {
-            self.0.get_foreground()
-        }
-        fn is_window_restorable(&mut self, hwnd: isize) -> bool {
-            self.0.is_window_restorable(hwnd)
-        }
-        fn set_foreground(&mut self, hwnd: isize) -> bool {
-            self.0.set_foreground(hwnd)
-        }
-        fn now(&self) -> std::time::Instant {
-            self.0.now()
-        }
-    }
-    run_restore_foreground_job(req, &mut Adapter(ops))
+    run_restore_foreground_job(req, ops)
 }
 
 enum ForegroundHelperJob {
@@ -3084,10 +3010,7 @@ impl Drop for PriorityBoost {
 // ---------------------------------------------------------------------------------------------
 // Helpers for the other modules
 
-/// `s` as UTF-16 with a closing NUL.
-pub(crate) fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
+pub(crate) use snip_names::wide;
 
 /// The text before the first NUL.
 fn until_nul(buf: &[u16]) -> String {

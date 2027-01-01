@@ -145,7 +145,7 @@ pub use process::{Liveness, end_programs_at, liveness, open_to_wait, wait_for_ex
 pub use recycle::{RecycleError, recycle_file};
 pub use restart::{
     CrashLog, MAX_RESTARTS, RESTART_WINDOW_SECS, RestartGuard, Started, catch_panic,
-    install_crash_handlers, install_crash_records, relaunch, relaunch_ids,
+    install_crash_handlers, install_crash_records, push_quoted, relaunch, relaunch_ids,
 };
 pub use save_failure::SaveFailure;
 pub use session::{
@@ -162,23 +162,24 @@ pub use system::{
     ForegroundReplySlot, ForegroundRequest, ForegroundToken, ForegroundTry, FullScreenCheck,
     HighContrastColors, MMCSS_TASK, NotificationState, ObservedHwnds, PriorityBoost,
     RestoreForegroundRequest, RestoreReply, RestoreReplySlot, RestoreRevoke,
-    accent_color_for_theme, acrylic_allowed, allow_foreground, allow_foreground_once_ready,
-    animations_enabled, bring_to_front, desktop_is_interactive, display_target_for_monitor,
-    energy_saver_on, full_screen_app_hwnd, full_screen_game_monitor, high_contrast_colors,
-    invalidate_monitors_cache, invalidate_monitors_if_changed, is_dark_mode, is_full_screen_app,
-    local_date_time, monitor_bounds_of, monitors, mouse_hover_time, ocr_languages, open_address,
+    accent_color_for_theme, acrylic_allowed, active_paths, allow_foreground,
+    allow_foreground_once_ready, animations_enabled, bring_to_front, class_is,
+    desktop_is_interactive, display_target_for_monitor, energy_saver_on, full_screen_app_hwnd,
+    full_screen_game_monitor, high_contrast_colors, invalidate_monitors_cache,
+    invalidate_monitors_if_changed, is_dark_mode, is_full_screen_app, local_date_time,
+    monitor_bounds_of, monitors, mouse_hover_time, ocr_languages, open_address,
     opt_out_of_power_throttling, print_to_console, process_created_unix_us, raise_priority,
     recordings_folder, recordings_path, release_timer_resolution, restore_foreground_on_helper,
-    scale_percent_of, screenshots_folder, set_dpi_awareness, show_in_folder, take_foreground,
-    take_foreground_on_helper, theme_accent_colors, transparency_effects_enabled, try_foreground,
-    videos_folder, with_mta, work_area_of,
+    scale_percent_of, screenshots_folder, set_dpi_awareness, show_in_folder, source_name,
+    take_foreground, take_foreground_on_helper, theme_accent_colors, transparency_effects_enabled,
+    try_foreground, videos_folder, with_mta, work_area_of,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use system::{
     TestForegroundHelper, TestForegroundOps, TestRestoreOps, run_foreground_helper_for_test,
     run_restore_foreground_for_test,
 };
-pub use tray::{Tray, TrayCommand, app_icon_bitmap, pale_icon_pixels};
+pub use tray::{Tray, TrayCommand, app_icon_bitmap, bgra_header, pale_icon_pixels};
 pub use wheel_sink::{WheelMessages, WheelSink, wheel_delta};
 
 use std::sync::{Mutex, MutexGuard, PoisonError};

@@ -474,29 +474,11 @@ jobs:
           SETUP_SHA256: ${{ steps.smoke.outputs.sha256 }}
         run: |
           $setupPath = Join-Path 'target\ci-installer' $env:SETUP_FILENAME
-          $releases = @(
-            @{
-              Version = '0.7.0'
-              Url     = 'https://github.com/candygoogy/facet/releases/download/v0.7.0/facet-setup-0.7.0.exe'
-              Sha256  = 'b5240591eb0a02e70cb930b8ad794b5defaddfc6371eaad7d7aead6f724a33ca'
-            },
-            @{
-              Version = '0.8.0'
-              Url     = 'https://github.com/candygoogy/facet/releases/download/v0.8.0/facet-setup-0.8.0.exe'
-              Sha256  = 'e77767bf186576f0881230164624d4041190089409109fcc021e6268fdf69024'
-            },
-            @{
-              Version = '0.9.0'
-              Url     = 'https://github.com/candygoogy/facet/releases/download/v0.9.0/facet-setup-0.9.0.exe'
-              Sha256  = 'ca551f549c0cda44f43871104ffe11fa3eec48af50f08c7f1ac06919be777f78'
-            }
-          )
           .\.github\scripts\test-update.ps1 `
             -NewSetup $setupPath `
             -ExpectedFilesDir 'target\ci-installer\files' `
             -Xtask (Join-Path $env:RUNNER_TEMP 'programs\Notices\xtask.exe') `
-            -WorkDir 'target\ci-installer\update-test' `
-            -Releases $releases
+            -WorkDir 'target\ci-installer\update-test'
           if ((Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash -ne $env:SETUP_SHA256) {
             throw 'Setup changed since the smoke test'
           }

@@ -24,7 +24,7 @@ pub fn scrgb_to_srgb8(rgba: [f32; 4], sdr_white_nits: f32) -> [u8; 4] {
 }
 
 /// The scRGB value that is SDR white.
-pub(crate) fn white_scale(sdr_white_nits: f32) -> f32 {
+pub fn white_scale(sdr_white_nits: f32) -> f32 {
     if sdr_white_nits.is_finite() && sdr_white_nits > 0.0 {
         sdr_white_nits / SCRGB_ONE_NITS
     } else {
@@ -192,6 +192,10 @@ mod tests {
         ] {
             assert_eq!(scrgb_to_srgb8(rgba, sdr_white_nits), expected, "{rgba:?}");
         }
+        assert_eq!(white_scale(80.0), 1.0);
+        assert_eq!(white_scale(200.0), 2.5);
+        assert_eq!(white_scale(0.0), 1.0);
+        assert_eq!(white_scale(f32::NAN), 1.0);
     }
 
     #[test]

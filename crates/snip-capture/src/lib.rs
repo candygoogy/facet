@@ -32,7 +32,7 @@ pub use freeze::{
     Frozen, freeze, freeze_quick, freeze_with, ms, release_replaced_device, sdr_white_level,
     trim_idle,
 };
-pub use hdr::scrgb_to_srgb8;
+pub use hdr::{scrgb_to_srgb8, white_scale};
 pub use hdr_gpu::warm as warm_hdr;
 pub use patch::CleanFit;
 pub use read::{

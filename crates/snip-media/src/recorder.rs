@@ -1175,9 +1175,7 @@ impl WriterOut {
     }
 
     fn keep_first(&mut self, t: &ID3D11Texture2D) -> Result<(), MediaError> {
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: a plain getter on a live texture.
-        unsafe { t.GetDesc(&mut desc) };
+        let mut desc = crate::convert::texture_desc(t);
         desc.Usage = D3D11_USAGE_DEFAULT;
         desc.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
         desc.CPUAccessFlags = 0;
@@ -1228,9 +1226,7 @@ impl WriterOut {
         } else {
             (first.clone(), *size)
         };
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: a plain getter on a live texture.
-        unsafe { source_tex.GetDesc(&mut desc) };
+        let mut desc = crate::convert::texture_desc(&source_tex);
         desc.Usage = D3D11_USAGE_STAGING;
         desc.BindFlags = 0;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
@@ -1321,9 +1317,7 @@ fn gpu_downscale_bgra(
     from: Size,
     to: Size,
 ) -> Result<ID3D11Texture2D, MediaError> {
-    let mut desc = D3D11_TEXTURE2D_DESC::default();
-    // SAFETY: plain getter on a live texture.
-    unsafe { src.GetDesc(&mut desc) };
+    let mut desc = crate::convert::texture_desc(src);
     desc.Width = to.w;
     desc.Height = to.h;
     desc.Usage = D3D11_USAGE_DEFAULT;
@@ -1741,10 +1735,6 @@ struct FramePhases {
     prime_ms: f64,
 }
 
-fn ms_of(t: Instant) -> f64 {
-    t.elapsed().as_secs_f64() * 1000.0
-}
-
 type FrameReady = (Size, EncoderKind, FramePhases, Interrupter);
 
 /// The helper checked this name before starting the prepare worker. While it
@@ -1785,7 +1775,7 @@ fn frame_thread(
         let mut phases = FramePhases::default();
         let t = Instant::now();
         let mut source = Source::open_paced(&job.target, job.pointer, Some(job.fps), &g)?;
-        phases.source_ms = ms_of(t);
+        phases.source_ms = crate::player::ms_since(t);
         let size = source.video_size();
         check_recording_name(&job.out_path)?;
         let done = AtomicBool::new(false);
@@ -1804,7 +1794,7 @@ fn frame_thread(
                     let g = shared;
                     let t = Instant::now();
                     let made = VideoWriter::create(path, size, fps, g.0).map(MadeWriter);
-                    (made, ms_of(t))
+                    (made, crate::player::ms_since(t))
                 });
             let Ok(maker) = maker else {
                 return (Err(MediaError::Encoder("no encoder thread".into())), None);
@@ -1816,7 +1806,7 @@ fn frame_thread(
             let primed = prime(&mut source, || {
                 done.load(Ordering::SeqCst) || maker.is_finished()
             });
-            phases.prime_ms = ms_of(t);
+            phases.prime_ms = crate::player::ms_since(t);
             let made = maker.join().map_or_else(
                 |_| Err(MediaError::Encoder("the encoder thread failed".into())),
                 |(made, ms)| {
@@ -2093,7 +2083,7 @@ impl Recorder {
                     }
                     .with_mic_level(level);
                     publish(&mic, capture.microphone_state());
-                    let _ = sound_ready_tx.send(ms_of(t0));
+                    let _ = sound_ready_tx.send(crate::player::ms_since(t0));
                     sound_thread(capture, sound_rx, out, recycle_rx, mic);
                 })
                 .map_err(|e| MediaError::Audio(format!("sound thread: {e}")))?
@@ -2157,7 +2147,7 @@ impl Recorder {
         };
         link.wake = Some(wake);
         // Frames ready at this point; the sound's own time from `t0`.
-        let frames_ready_ms = ms_of(t0);
+        let frames_ready_ms = crate::player::ms_since(t0);
         let sound_ready_ms = sound_ready.recv().ok();
         tracing::info!(
             prepare_ms = t0.elapsed().as_millis() as u64,

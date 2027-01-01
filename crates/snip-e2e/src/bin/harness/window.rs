@@ -12,7 +12,7 @@ use snip_e2e::{
     PATTERN_COVER_CLASS, PATTERN_WINDOW_CLASS, PATTERN_WINDOW_MENU_COUNT,
     PATTERN_WINDOW_RESET_MENU, PATTERN_WINDOW_SET_AFFINITY, PATTERN_WINDOW_SET_STATE,
     WINDOW_STATE_MAXIMIZED, WINDOW_STATE_NORMAL_COVER, WINDOW_STATE_NORMAL_PLAIN,
-    WINDOW_STATE_OFFSCREEN, is_provisional, is_screenshot_name, median_p95, pattern_cover_pixel,
+    WINDOW_STATE_OFFSCREEN, is_screenshot_name, median_p95, pattern_cover_pixel,
 };
 use snip_geometry::{Bitmap, Rect, dip_to_px};
 
@@ -43,9 +43,7 @@ struct WindowRig<'a> {
 pub(super) fn run(ctx: &Ctx, pid: u32, report: &mut impl FnMut(String, Result<(), String>)) {
     let setup = (|| {
         let pattern = ctx.start_pattern(&["--window-target"])?;
-        let target = sys::windows_of(pattern.pid(), PATTERN_WINDOW_CLASS)
-            .into_iter()
-            .find(|&h| sys::is_visible(h))
+        let target = super::visible(pattern.pid(), PATTERN_WINDOW_CLASS)
             .ok_or("no pattern target window")?;
         let rig = WindowRig {
             ctx,
@@ -169,9 +167,7 @@ impl WindowRig<'_> {
     }
 
     fn cover_frame(&self) -> Option<Rect> {
-        sys::windows_of(self.pattern_pid, PATTERN_COVER_CLASS)
-            .into_iter()
-            .find(|&h| sys::is_visible(h))
+        super::visible(self.pattern_pid, PATTERN_COVER_CLASS)
             .and_then(sys::window_rect)
             .map(rect_of)
     }
@@ -211,17 +207,11 @@ impl WindowRig<'_> {
         self.settings(true, false, false, false, false)?;
         self.set_state(WINDOW_STATE_NORMAL_PLAIN)?;
         self.park_pointer_away()?;
-        self.ctx.ready_to_trigger_window(self.target)?;
-        sys::empty_clipboard();
-        let seq0 = sys::clipboard_sequence();
-        let before = self.ctx.log.mark();
-        sys::press_alt_print_screen(false, &self.ctx.clock)
-            .ok_or("warm-up Alt+PrtScn was refused")?;
-        wait::clipboard_change(seq0, CLIPBOARD_LIMIT)?;
-        self.ctx
-            .log
-            .wait_for_more(ON_CLIPBOARD, &before, wait::LIMIT)?;
-        let _ = clipboard_picture(CLIPBOARD_LIMIT)?;
+        self.capture(|| {
+            sys::press_alt_print_screen(false, &self.ctx.clock)
+                .map(|_| ())
+                .ok_or("warm-up Alt+PrtScn was refused")
+        })?;
         wait_idle(self.pid);
         Ok(())
     }
@@ -231,18 +221,11 @@ impl WindowRig<'_> {
     fn reference_whole_screen(&self) -> Result<Bitmap, String> {
         self.settings(true, false, false, false, true)?;
         self.park_pointer_away()?;
-        self.ctx.ready_to_trigger_window(self.target)?;
-        sys::empty_clipboard();
-        let seq0 = sys::clipboard_sequence();
-        let before = self.ctx.log.mark();
-        if !sys::press_print_screen() {
-            return Err("reference PrtScn was refused".to_owned());
-        }
-        wait::clipboard_change(seq0, CLIPBOARD_LIMIT)?;
-        self.ctx
-            .log
-            .wait_for_more(ON_CLIPBOARD, &before, wait::LIMIT)?;
-        let whole = clipboard_picture(CLIPBOARD_LIMIT)?;
+        let (whole, _) = self.capture(|| {
+            sys::press_print_screen()
+                .then_some(())
+                .ok_or("reference PrtScn was refused")
+        })?;
         let vb = self.ctx.virtual_bounds();
         if whole.size != vb.size() {
             return Err(format!(
@@ -259,11 +242,22 @@ impl WindowRig<'_> {
 
     /// Triggers Alt+PrtScn on `target` and returns `(clipboard_bitmap, log_mark_before)`.
     fn capture_window(&self, right_alt: bool) -> Result<(Bitmap, wait::Mark), String> {
+        self.capture(|| {
+            sys::press_alt_print_screen(right_alt, &self.ctx.clock)
+                .map(|_| ())
+                .ok_or("Alt+PrtScn was refused")
+        })
+    }
+
+    fn capture(
+        &self,
+        press: impl FnOnce() -> Result<(), &'static str>,
+    ) -> Result<(Bitmap, wait::Mark), String> {
         self.ctx.ready_to_trigger_window(self.target)?;
         sys::empty_clipboard();
         let seq0 = sys::clipboard_sequence();
         let before = self.ctx.log.mark();
-        sys::press_alt_print_screen(right_alt, &self.ctx.clock).ok_or("Alt+PrtScn was refused")?;
+        press()?;
         wait::clipboard_change(seq0, CLIPBOARD_LIMIT)?;
         self.ctx
             .log
@@ -449,14 +443,7 @@ impl WindowRig<'_> {
         self.settings(true, true, false, false, false)?;
         clean_screenshots(&self.ctx.shots);
         let (clip_on, _) = self.capture_window(false)?;
-        if clip_on.size != vis.size() {
-            drop_saved_files(self.ctx);
-            return Err(format!(
-                "auto-save on: size {:?}, want {:?}",
-                clip_on.size,
-                vis.size()
-            ));
-        }
+        check_size(&clip_on, vis, "auto-save on")?;
         let saved = take_saved_file(self.ctx)?;
         if saved != clip_on {
             return Err("auto-save on: saved file differs from clipboard".to_owned());
@@ -481,14 +468,7 @@ impl WindowRig<'_> {
         // 1. Right Alt + PrtScn.
         self.reset_menu_count();
         let (right_clip, _) = self.capture_window(true)?;
-        if right_clip.size != vis.size() {
-            drop_saved_files(self.ctx);
-            return Err(format!(
-                "right Alt: size {:?}, want {:?}",
-                right_clip.size,
-                vis.size()
-            ));
-        }
+        check_size(&right_clip, vis, "right Alt")?;
         let right_saved = take_saved_file(self.ctx)?;
         if right_saved != right_clip {
             return Err("right Alt: saved file differs from clipboard".to_owned());
@@ -511,13 +491,7 @@ impl WindowRig<'_> {
             .log
             .wait_for_more(ON_CLIPBOARD, &before, wait::LIMIT)?;
         let repeat_saved = take_saved_file(self.ctx)?;
-        if repeat_saved.size != vis.size() {
-            return Err(format!(
-                "key held: size {:?}, want {:?}",
-                repeat_saved.size,
-                vis.size()
-            ));
-        }
+        check_size(&repeat_saved, vis, "key held")?;
         // Confirm no delayed second capture arrives.
         no_file_appears(self.ctx)?;
         let logged = self.ctx.log.lines_after(ON_CLIPBOARD, &before).len();
@@ -591,13 +565,7 @@ impl WindowRig<'_> {
             return Err("could not place pointer inside target window".to_owned());
         }
         let (off_clip, _) = self.capture_window(false)?;
-        if off_clip.size != vis.size() {
-            return Err(format!(
-                "pointer off: size {:?}, want {:?}",
-                off_clip.size,
-                vis.size()
-            ));
-        }
+        check_size(&off_clip, vis, "pointer off")?;
         let reach = dip_to_px(40.0, self.ctx.primary().scale_percent) as i32;
         for sy in (at.1 - reach).max(client.top + 2)..(at.1 + reach).min(client.bottom - 2) {
             for sx in (at.0 - reach).max(client.left + 2)..(at.0 + reach).min(client.right - 2) {
@@ -617,13 +585,7 @@ impl WindowRig<'_> {
             return Err("could not place pointer inside target window".to_owned());
         }
         let (on_clip, _) = self.capture_window(false)?;
-        if on_clip.size != vis.size() {
-            return Err(format!(
-                "pointer on: size {:?}, want {:?}",
-                on_clip.size,
-                vis.size()
-            ));
-        }
+        check_size(&on_clip, vis, "pointer on")?;
         let (hx, hy) = (at.0 - vis.left, at.1 - vis.top);
         let reach_u = reach as u32;
         let (mut drawn, mut tip) = (0u32, false);
@@ -712,13 +674,7 @@ impl WindowRig<'_> {
 
         // One warm press with the timing settings before measuring 20 presses.
         let (warm, _) = self.capture_window(false)?;
-        if warm.size != vis.size() {
-            return Err(format!(
-                "timing warm-up size {:?}, want {:?}",
-                warm.size,
-                vis.size()
-            ));
-        }
+        check_size(&warm, vis, "timing warm-up")?;
 
         let mut times = Vec::with_capacity(TIMING_RUNS);
         for i in 1..=TIMING_RUNS {
@@ -746,26 +702,26 @@ impl WindowRig<'_> {
         }
 
         let last = clipboard_picture(CLIPBOARD_LIMIT)?;
-        if last.size != vis.size() {
-            return Err(format!(
-                "timing final picture size {:?}, want {:?}",
-                last.size,
-                vis.size()
-            ));
-        }
+        check_size(&last, vis, "timing final picture")?;
         let (med, p95) = median_p95(&times).ok_or("no timing samples")?;
-        let (class, pm, sm) = sys::own_priority();
-        let note = if is_provisional(class, pm, sm) {
-            " provisional"
-        } else {
-            ""
-        };
+        let note = sys::provisional_note();
         println!(
             "     window Alt+PrtScn key_to_clipboard_ms median={med:.2} p95={p95:.2} n={}{note}",
             times.len()
         );
         Ok(())
     }
+}
+
+fn check_size(clip: &Bitmap, vis: Rect, what: &str) -> Result<(), String> {
+    if clip.size != vis.size() {
+        return Err(format!(
+            "{what}: size {:?}, want {:?}",
+            clip.size,
+            vis.size()
+        ));
+    }
+    Ok(())
 }
 
 fn wait_pasted_bitmap(limit: Duration) -> Result<Bitmap, String> {

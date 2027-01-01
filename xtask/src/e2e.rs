@@ -27,6 +27,108 @@ pub fn default_dir(suffix: &str) -> PathBuf {
         .join(format!("snip-e2e{suffix}"))
 }
 
+pub(super) struct Harness {
+    pub(super) command: &'static str,
+    pub(super) suffix: &'static str,
+    pub(super) usage: &'static str,
+    pub(super) switches: &'static [&'static str],
+    pub(super) values: &'static [&'static str],
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Options {
+    pub(super) help: bool,
+    pub(super) debug: bool,
+    pub(super) split: bool,
+    pub(super) harness: Vec<String>,
+    pub(super) dir: Option<String>,
+}
+
+impl Harness {
+    pub(super) fn parse(&self, args: &[String]) -> Result<Options, String> {
+        let usage = self.usage;
+        let mut o = Options::default();
+        let (mut active, mut passive, mut hours) = (false, false, false);
+        let mut it = args.iter();
+        while let Some(flag) = it.next() {
+            match flag.as_str() {
+                "--help" | "-h" => o.help = true,
+                s if self.switches.contains(&s) => match s {
+                    "--debug" => o.debug = true,
+                    "--split" => o.split = true,
+                    _ => {
+                        active |= s == "--active";
+                        passive |= s == "--passive";
+                        o.harness.push(flag.clone());
+                    }
+                },
+                s if matches!(s, "--dir" | "--out") || self.values.contains(&s) => {
+                    let value = it
+                        .next()
+                        .ok_or_else(|| format!("{flag} needs a value\n\n{usage}"))?;
+                    match s {
+                        "--dir" => {
+                            o.dir = Some(value.clone());
+                            continue;
+                        }
+                        "--hours" => {
+                            value
+                                .parse::<f64>()
+                                .ok()
+                                .filter(|h| h.is_finite() && *h > 0.0)
+                                .ok_or_else(|| {
+                                    format!("--hours takes a number above 0\n\n{usage}")
+                                })?;
+                            hours = true;
+                        }
+                        "--seconds" | "--countdown-runs" => {
+                            value
+                                .parse::<u32>()
+                                .ok()
+                                .filter(|&s| s >= 1)
+                                .ok_or_else(|| {
+                                    format!("{flag} takes a whole number from 1\n\n{usage}")
+                                })?;
+                        }
+                        _ => {}
+                    }
+                    o.harness.extend([flag.clone(), value.clone()]);
+                }
+                _ => return Err(format!("unknown argument {flag}\n\n{usage}")),
+            }
+        }
+        if self.command == "soak" && !o.help && (active == passive || !hours) {
+            return Err(format!(
+                "give one of --active and --passive, and --hours\n\n{usage}"
+            ));
+        }
+        if o.split
+            && !o
+                .harness
+                .iter()
+                .all(|a| a == "--out" || !a.starts_with("--"))
+        {
+            return Err(format!("--split takes only --out and --dir\n\n{usage}"));
+        }
+        Ok(o)
+    }
+
+    pub(super) fn run(&self, cargo: &OsString, root: &Path, args: &[String]) -> Result<(), String> {
+        let o = self.parse(args)?;
+        if o.help {
+            println!("{}", self.usage);
+            return Ok(());
+        }
+        let dir = o
+            .dir
+            .map_or_else(|| default_dir(self.suffix), PathBuf::from);
+        let programs = build(cargo, root, !o.debug)?;
+        let extra: Vec<OsString> = o.harness.into_iter().map(OsString::from).collect();
+        let command = if o.split { "split" } else { self.command };
+        run_harness(&programs, command, &dir, &extra)
+    }
+}
+
 /// The three programs a run needs.
 pub struct Programs {
     pub snip: PathBuf,
@@ -99,7 +201,7 @@ fn cargo_home() -> PathBuf {
 }
 
 /// Runs `cargo args` in `root`, with `flags` as the only RUSTFLAGS when given.
-fn run_build(
+pub(super) fn run_build(
     cargo: &OsString,
     root: &Path,
     args: &[&str],
@@ -175,7 +277,7 @@ pub fn verify_models(root: &Path, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn target_dir(root: &Path) -> PathBuf {
+pub(super) fn target_dir(root: &Path) -> PathBuf {
     std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from)
 }
 

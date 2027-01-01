@@ -8,7 +8,7 @@
 //! while another copy of Facet runs. Every capture is deleted and the scratch folder keeps
 //! only Core's logs (or all of it with `SNIP_E2E_KEEP=1`).
 
-use std::io::Write;
+use super::rec_test::say;
 use std::time::{Duration, Instant};
 
 use snip_e2e::sys;
@@ -31,30 +31,17 @@ const EDITOR_CLASS: &str = "snip editor";
 /// One idle-memory reading after an action and its rest.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Reading {
-    round: u32,
     trim_mb: Option<f64>,
     process_mb: Option<f64>,
-}
-
-impl Reading {
-    /// What the rounds are judged by: always the process after its whole rest. The trim
-    /// line's number is taken seconds earlier and may be missing in one round, so the two
-    /// must not mix in one series.
-    fn value(self) -> Option<f64> {
-        self.process_mb.or(self.trim_mb)
-    }
 }
 
 /// Settling verdict for one phase (captures, editors, or pins).
 #[derive(Debug, Clone, PartialEq)]
 struct PhaseResult {
-    phase: &'static str,
     first_mb: f64,
     last_mb: f64,
     min_mb: f64,
     max_mb: f64,
-    tail_climb_mb: f64,
-    total_climb_mb: f64,
     settled: bool,
     reason: String,
 }
@@ -95,13 +82,10 @@ fn judge_phase(phase: &'static str, values: &[f64]) -> Result<PhaseResult, Strin
         )
     };
     Ok(PhaseResult {
-        phase,
         first_mb,
         last_mb,
         min_mb,
         max_mb,
-        tail_climb_mb,
-        total_climb_mb,
         settled,
         reason,
     })
@@ -109,11 +93,7 @@ fn judge_phase(phase: &'static str, values: &[f64]) -> Result<PhaseResult, Strin
 
 /// Runs `harness memory`.
 pub(super) fn memory(args: &Args) -> Result<bool, String> {
-    if let Some((exe, _)) = sys::find_core() {
-        return Err(format!(
-            "{exe} runs: its hook would take the keys. Quit it first."
-        ));
-    }
+    super::refuse_running("keys")?;
     let out = args.out.clone().ok_or("memory needs --out")?;
     let ctx = Ctx::new(args)?;
     let snip = ctx.start_snip(args)?;
@@ -133,20 +113,9 @@ pub(super) fn memory(args: &Args) -> Result<bool, String> {
     );
     let mut text = lines.join("\n");
     text.push('\n');
-    if let Some(dir) = out.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    }
-    let mut f =
-        std::fs::File::create(&out).map_err(|e| format!("create {}: {e}", out.display()))?;
-    f.write_all(text.as_bytes())
-        .map_err(|e| format!("write {}: {e}", out.display()))?;
+    super::smooth::write_report(&out, &text, "create")?;
     println!("written to {}", out.display());
     result
-}
-
-fn say(lines: &mut Vec<String>, line: String) {
-    println!("{line}");
-    lines.push(line);
 }
 
 fn process_private_mb(pid: u32) -> Option<f64> {
@@ -160,7 +129,6 @@ fn wait_rest_and_read(
     pid: u32,
     before: &super::wait::Mark,
     rest: Duration,
-    round: u32,
 ) -> Result<Reading, String> {
     let all_closed = sys::wait_for(Duration::from_secs(10), || {
         [
@@ -189,7 +157,6 @@ fn wait_rest_and_read(
         .and_then(|l| log_number(l, "private_mb"));
     let process_mb = process_private_mb(pid);
     Ok(Reading {
-        round,
         trim_mb,
         process_mb,
     })
@@ -197,6 +164,49 @@ fn wait_rest_and_read(
 
 fn format_opt(v: Option<f64>) -> String {
     v.map_or_else(|| "none".to_owned(), |n| format!("{n:.1}"))
+}
+
+fn run_phase(
+    name: &'static str,
+    ctx: &Ctx,
+    pid: u32,
+    rounds: u32,
+    rest: Duration,
+    lines: &mut Vec<String>,
+    mut action: impl FnMut() -> Result<(), String>,
+) -> Result<bool, String> {
+    let mut values = Vec::new();
+    for round in 1..=rounds {
+        wait_idle(pid);
+        let mark = ctx.log.mark();
+        action()?;
+        let r = wait_rest_and_read(ctx, pid, &mark, rest)?;
+        say(
+            lines,
+            format!(
+                "phase={name} round={round} trim_private_mb={} process_private_mb={}",
+                format_opt(r.trim_mb),
+                format_opt(r.process_mb)
+            ),
+        );
+        values.push(r.process_mb.ok_or_else(|| {
+            format!("{name}: incomplete phase, no process reading for round {round}")
+        })?);
+    }
+    let result = judge_phase(name, &values)?;
+    say(
+        lines,
+        format!(
+            "summary phase={name} verdict={} first_mb={:.1} last_mb={:.1} min_mb={:.1} max_mb={:.1} note={}",
+            if result.settled { "PASS" } else { "FAIL" },
+            result.first_mb,
+            result.last_mb,
+            result.min_mb,
+            result.max_mb,
+            result.reason
+        ),
+    );
+    Ok(result.settled)
 }
 
 fn run_phases(
@@ -226,7 +236,7 @@ fn run_phases(
     ctx.write_settings_with("rectangle", false, false, false)?;
     let _pattern = ctx.start_pattern(&[])?;
     // Wait for Core's initial post-startup idle trim so we have the fresh baseline.
-    let baseline = wait_rest_and_read(ctx, pid, &startup_mark, rest, 0)?;
+    let baseline = wait_rest_and_read(ctx, pid, &startup_mark, rest)?;
     say(
         lines,
         format!(
@@ -238,80 +248,17 @@ fn run_phases(
 
     let mut all_settled = true;
 
-    // Phase 1: captures.
-    let mut cap_vals = Vec::new();
-    for round in 1..=args.memory_rounds {
-        wait_idle(pid);
-        let mark = ctx.log.mark();
-        select_rectangle(ctx, pid)?;
-        let r = wait_rest_and_read(ctx, pid, &mark, rest, round)?;
-        say(
-            lines,
-            format!(
-                "phase=capture round={} trim_private_mb={} process_private_mb={}",
-                r.round,
-                format_opt(r.trim_mb),
-                format_opt(r.process_mb)
-            ),
-        );
-        if let Some(v) = r.value() {
-            cap_vals.push(v);
-        }
-    }
-    let cap_res = judge_phase("capture", &cap_vals)?;
-    all_settled &= cap_res.settled;
-    say(
-        lines,
-        format!(
-            "summary phase=capture verdict={} first_mb={:.1} last_mb={:.1} min_mb={:.1} max_mb={:.1} note={}",
-            if cap_res.settled { "PASS" } else { "FAIL" },
-            cap_res.first_mb,
-            cap_res.last_mb,
-            cap_res.min_mb,
-            cap_res.max_mb,
-            cap_res.reason
-        ),
-    );
-
-    // Phase 2: captures opened in the editor and closed.
-    let mut ed_vals = Vec::new();
-    for round in 1..=args.memory_rounds {
-        wait_idle(pid);
-        let mark = ctx.log.mark();
+    all_settled &= run_phase("capture", ctx, pid, args.memory_rounds, rest, lines, || {
+        select_rectangle(ctx, pid).map(|_| ())
+    })?;
+    all_settled &= run_phase("editor", ctx, pid, args.memory_rounds, rest, lines, || {
         let cards = ctx.log.mark();
         select_rectangle(ctx, pid)?;
         let card = hover_card(pid)?;
         let clicked = click_card(ctx, card, false, cards)?;
         let (h, _ms) = wait_for_editor(pid, "Untitled - Facet", clicked)?;
-        close_editor(pid, h)?;
-        let r = wait_rest_and_read(ctx, pid, &mark, rest, round)?;
-        say(
-            lines,
-            format!(
-                "phase=editor round={} trim_private_mb={} process_private_mb={}",
-                r.round,
-                format_opt(r.trim_mb),
-                format_opt(r.process_mb)
-            ),
-        );
-        if let Some(v) = r.value() {
-            ed_vals.push(v);
-        }
-    }
-    let ed_res = judge_phase("editor", &ed_vals)?;
-    all_settled &= ed_res.settled;
-    say(
-        lines,
-        format!(
-            "summary phase=editor verdict={} first_mb={:.1} last_mb={:.1} min_mb={:.1} max_mb={:.1} note={}",
-            if ed_res.settled { "PASS" } else { "FAIL" },
-            ed_res.first_mb,
-            ed_res.last_mb,
-            ed_res.min_mb,
-            ed_res.max_mb,
-            ed_res.reason
-        ),
-    );
+        close_editor(pid, h)
+    })?;
 
     // Phase 3: pins created via Ctrl+T from quick markup and closed.
     ctx.write_settings_with("rectangle", true, false, false)?;
@@ -320,40 +267,10 @@ fn run_phases(
     let top = snip_geometry::dip_to_px(100.0, m.scale_percent);
     let a = (p.left + 100, p.top + top);
     let b = (a.0 + 399, a.1 + 299);
-    let mut pin_vals = Vec::new();
-    for round in 1..=args.memory_rounds {
-        wait_idle(pid);
-        let mark = ctx.log.mark();
+    all_settled &= run_phase("pin", ctx, pid, args.memory_rounds, rest, lines, || {
         trigger_and_wait_for_overlay(ctx, pid, true)?;
-        let _ms = bench_action::pin(ctx, pid, a, b)?;
-        let r = wait_rest_and_read(ctx, pid, &mark, rest, round)?;
-        say(
-            lines,
-            format!(
-                "phase=pin round={} trim_private_mb={} process_private_mb={}",
-                r.round,
-                format_opt(r.trim_mb),
-                format_opt(r.process_mb)
-            ),
-        );
-        if let Some(v) = r.value() {
-            pin_vals.push(v);
-        }
-    }
-    let pin_res = judge_phase("pin", &pin_vals)?;
-    all_settled &= pin_res.settled;
-    say(
-        lines,
-        format!(
-            "summary phase=pin verdict={} first_mb={:.1} last_mb={:.1} min_mb={:.1} max_mb={:.1} note={}",
-            if pin_res.settled { "PASS" } else { "FAIL" },
-            pin_res.first_mb,
-            pin_res.last_mb,
-            pin_res.min_mb,
-            pin_res.max_mb,
-            pin_res.reason
-        ),
-    );
+        bench_action::pin(ctx, pid, a, b).map(|_| ())
+    })?;
 
     say(
         lines,

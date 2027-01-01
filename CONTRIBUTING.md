@@ -11,8 +11,8 @@ You need Windows 11, [rustup](https://rustup.rs) and the MSVC build tools. `rust
 | Command | Does |
 |---|---|
 | `cargo build --release` | Builds `facet.exe`, `facet-ui.exe`, `facet-video.exe` and `facet-update.exe` into `target\release` |
-| `cargo xtask quick` | Runs formatting, both Clippy checks, tests, licences, boundaries, local-path and size checks during development. Leaves the global shortcut tests and both release builds for `cargo xtask check`, which is still required before committing or pushing |
-| `cargo xtask check` | Formatter check, clippy (also on the shipped build), the tests, the licence check, the boundary check, the local-path check, the size check, and two build checks: the tools' build carries the `test-hooks` marker, and the shipped build carries neither the marker nor any `SNIP_` name. Must pass before every commit |
+| `cargo xtask quick` | Runs formatting, both Clippy checks, tests, licences, boundaries, local-path and size checks during development. Leaves the global shortcut tests and both release builds for `cargo xtask check` |
+| `cargo xtask check` | Formatter check, clippy (also on the shipped build), the tests, the licence check, the boundary check, the local-path check, the size check, and two build checks: the tools' build carries the `test-hooks` marker, and the shipped build carries neither the marker nor any `SNIP_` name. Must pass before every commit or push |
 | `cargo xtask boundaries` | Verifies pure crates (`snip-geometry`, `snip-draw`, `snip-text`) have no Windows dependencies and no crate pulls network client crates |
 | `cargo xtask paths` | Scans git-tracked text files for local developer workspace paths |
 | `cargo xtask sizes` | Keeps Rust files within 1,500 lines and functions within 100, and finds blocks of 20 or more lines that exist twice. Code that was over the limits already is listed in `xtask/sizes.txt` with its size. It may shrink but not grow, except for a few lines: 25 in a file, 5 in a function or in all copied blocks of a file together. After making it smaller or moving it, run `cargo xtask sizes --update`. That gives the room that came free to big code of the same kind in its new place, but never raises the total, so put new code in its own small file or function. Editing the list by hand would hide growth, so reviewers should question it |
@@ -24,13 +24,13 @@ You need Windows 11, [rustup](https://rustup.rs) and the MSVC build tools. `rust
 | `cargo xtask demo [--only <take,...>] [--out <folder>]` | Films the README's GIFs and stills over a demo backdrop of its own (about ten minutes; any real input stops it). `--help` lists the takes |
 | `installer\build.ps1` | Builds the setup program into `target\installer` (needs Inno Setup 6) |
 
-Run `cargo xtask check` before every commit. During development, `cargo xtask quick` avoids linking both release variants after each edit. Dev and test builds keep file and line numbers for workspace crates. Set `CARGO_PROFILE_DEV_DEBUG=true` when you need full workspace debug information.
+Dev and test builds keep file and line numbers for workspace crates. Set `CARGO_PROFILE_DEV_DEBUG=true` when you need full workspace debug information.
 
 Add integration tests as modules under the crate's `tests/all/` where possible so they share a single link. Keep feature-gated and process-sensitive suites separate. When moving a test, check the exact names in `.config/nextest.toml`, including the isolation rule.
 
 GitHub Actions always scans for local paths. Changes limited to `site/`, `docs/`, `README.md`, `RELEASING.md`, `CONTRIBUTING.md`, `SECURITY.md` and the Site workflow skip desktop jobs, unless the installer fault tests did not pass when they were last needed on `main`: then every push runs them until they do. All other changes and manual CI runs check formatting, lint both feature sets, check licences, boundaries and code sizes, run nextest and smoke-test the installer. On `main`, CI attests the tested installer and keeps it for 14 days for [releases](RELEASING.md). GPU-dependent cases excluded by the CI profile run locally. Dependencies are checked against the RustSec advisory database weekly and on changes to `Cargo.lock` or `deny.toml`.
 
-The picker and pin scenarios use a focused test copy of Facet. Quit the installed copy first. Both scenarios skip the idle hour unless you pass `--idle-minutes`. Neither requests a clipboard copy or saves a screenshot. The pin can look identical to the pattern underneath, so its timing is an upper bound. The harness checks which window is on top at the centre of the selection before and after two composition passes. The picker needs an unrotated primary display and aborts if the duplication session changes. Use `--out` to keep separate reports, then compare two runs of the same scenario with `bench-diff`. For comparable numbers, start the command yourself on an idle PC.
+The picker and pin scenarios use a focused test copy of Facet. Quit the installed copy first. Both scenarios skip the idle hour unless you pass `--idle-minutes`. Neither requests a clipboard copy or saves a screenshot. The pin can look identical to the pattern underneath, so its timing is an upper bound. The harness checks which window is on top at the centre of the selection before and after two composition passes. The picker needs an unrotated primary display and aborts if the duplication session changes. Use `--out` to keep separate reports, then compare two runs of the same scenario with `bench-diff`.
 
 `e2e`, `bench` and the desktop tests take over the screen, keyboard and clipboard, so run them only when you are not using the PC. They capture only while a full-screen test pattern covers every monitor, and they delete their captures. List the ignored tests with `cargo nextest list --locked --workspace --run-ignored only`. Check the reason on each `#[ignore]` and the test's setup before selecting a single test by its exact name. Some entries are helpers that another test starts.
 
@@ -86,11 +86,8 @@ Before merging UI changes in `snip-ui`, verify the Home, Settings and first-run 
 
 ## Environment variables
 
-The variables that change what `facet.exe`, `facet-ui.exe`, `facet-video.exe` or
-`facet-update.exe` do (`SNIP_DATA_DIR`, `SNIP_NO_SYSTEM_CHANGES`, `SNIP_TEST_REGISTRY`,
-`SNIP_DEMO_SHOW_CHROME`, `SNIP_FRAME_TRACE`, `SNIP_FRAME_TRACE_COMPOSITOR`,
-`SNIP_EDITOR_FRAME_TRACE`, `SNIP_PIN_FRAME_TRACE`, `SNIP_UI_MEASURE`, `SNIP_UI_LINGER_MS`
-and the tests' own) are read only in builds with the crates' `test-hooks` feature:
+The variables below affect `facet.exe`, `facet-ui.exe`, `facet-video.exe` and
+`facet-update.exe` only in builds with the crates' `test-hooks` feature.
 `cargo test`, nextest and every `cargo xtask` command that builds the programs turn it on;
 the installer's build leaves it off, and `cargo xtask check` (or `cargo xtask shipped` alone)
 fails if a variable's name is found in the programs built that way. Read a new one with

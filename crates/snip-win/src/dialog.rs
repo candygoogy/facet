@@ -9,6 +9,7 @@
 //! question is asked, and where it is missing a message box with Yes, No and Cancel asks
 //! the same question.
 
+use crate::system::wide;
 use std::path::PathBuf;
 
 use windows::Win32::Foundation::{ERROR_CANCELLED, HWND, RPC_E_CHANGED_MODE};
@@ -185,7 +186,6 @@ fn question(owner: isize, title: &str, reason: &str, discard: Option<&str>) -> C
             None => choice_of_box(answer),
         };
     };
-    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
     let (title, text, app) = (wide(title), wide(reason), wide("Facet"));
     let labels = [
         (SAVE_ID, wide(SAVE_LABEL)),
@@ -239,18 +239,26 @@ fn question(owner: isize, title: &str, reason: &str, discard: Option<&str>) -> C
 /// Safe to call from any thread (including MTA thread pools): if the calling thread is
 /// already in an MTA COM apartment, the dialog runs on a short-lived STA thread.
 pub fn open_picture_dialog(owner: isize) -> Option<PathBuf> {
+    open_picture_dialog_sta(owner, true)
+}
+
+fn open_picture_dialog_sta(owner: isize, can_spawn: bool) -> Option<PathBuf> {
     // SAFETY: plain COM init on the calling thread; uninitialised on drop when owned.
     let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-    if hr == RPC_E_CHANGED_MODE {
+    if can_spawn && hr == RPC_E_CHANGED_MODE {
         return std::thread::Builder::new()
             .name("facet-open-dialog".into())
-            .spawn(move || open_picture_dialog_sta(owner))
+            .spawn(move || open_picture_dialog_sta(owner, false))
             .ok()
             .and_then(|t| t.join().ok())
             .flatten();
     }
     if hr.is_err() {
-        tracing::warn!(code = hr.0, "open dialog: COM init failed");
+        if can_spawn {
+            tracing::warn!(code = hr.0, "open dialog: COM init failed");
+        } else {
+            tracing::warn!(code = hr.0, "open dialog: STA COM init failed");
+        }
         return None;
     }
     struct Sta;
@@ -264,26 +272,7 @@ pub fn open_picture_dialog(owner: isize) -> Option<PathBuf> {
     run_open_picture_dialog(owner)
 }
 
-fn open_picture_dialog_sta(owner: isize) -> Option<PathBuf> {
-    // SAFETY: fresh thread has no COM apartment yet.
-    let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-    if let Err(e) = init.ok() {
-        tracing::warn!(code = e.code().0, "open dialog: STA COM init failed");
-        return None;
-    }
-    struct Sta;
-    impl Drop for Sta {
-        fn drop(&mut self) {
-            // SAFETY: matches the successful `CoInitializeEx` above.
-            unsafe { CoUninitialize() };
-        }
-    }
-    let _sta = Sta;
-    run_open_picture_dialog(owner)
-}
-
 fn run_open_picture_dialog(owner: isize) -> Option<PathBuf> {
-    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
     let title = wide("Open a picture");
     let label = wide("Pictures (PNG, JPG, BMP, WebP)");
     let spec = wide(&crate::open_with::picture_filter());

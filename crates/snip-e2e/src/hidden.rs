@@ -19,20 +19,20 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::time::Duration;
 
+use snip_win::push_quoted;
 use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
+    CloseHandle, GENERIC_ALL, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
 };
 use windows::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
-use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject, TerminateJobObject,
 };
 use windows::Win32::System::StationsAndDesktops::{
-    CloseDesktop, CreateDesktopW, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS,
+    CloseDesktop, CreateDesktopW, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS,
     GetProcessWindowStation, GetThreadDesktop, GetUserObjectInformationW, HDESK, OpenInputDesktop,
     UOI_NAME,
 };
@@ -46,11 +46,6 @@ use windows::core::{PCWSTR, PWSTR};
 /// Set for every process started by [`Place::run`]: the desktop's full name
 /// (`station\desktop`).
 pub const HIDDEN_DESKTOP_VAR: &str = "SNIP_HIDDEN_DESKTOP";
-
-/// `GENERIC_ALL`: the desktop is this process's own.
-const GENERIC_ALL: u32 = 0x1000_0000;
-/// `DESKTOP_READOBJECTS`: enough to read a desktop's name.
-const DESKTOP_READOBJECTS: u32 = 0x0001;
 
 /// A desktop of this process's own, closed (and gone with its last window) on drop.
 pub struct Place {
@@ -83,14 +78,8 @@ fn object_name(h: HANDLE) -> Option<String> {
 /// process may open it (a process in another window station may not).
 pub fn input_desktop() -> Option<String> {
     // SAFETY: plain call; the handle is closed below.
-    let d = unsafe {
-        OpenInputDesktop(
-            DESKTOP_CONTROL_FLAGS(0),
-            false,
-            DESKTOP_ACCESS_FLAGS(DESKTOP_READOBJECTS),
-        )
-    }
-    .ok()?;
+    let d =
+        unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) }.ok()?;
     let name = object_name(HANDLE(d.0));
     // SAFETY: opened above.
     let _ = unsafe { CloseDesktop(d) };
@@ -108,13 +97,6 @@ pub fn own_desktop() -> Option<String> {
         object_name(HANDLE(station.0))?,
         object_name(HANDLE(desktop.0))?
     ))
-}
-
-/// The clipboard's change count in the calling process's window station. Reading it
-/// touches nothing on the clipboard.
-pub fn clipboard_sequence() -> u32 {
-    // SAFETY: plain call.
-    unsafe { GetClipboardSequenceNumber() }
 }
 
 impl Place {
@@ -142,10 +124,11 @@ impl Place {
         args: &[&OsStr],
         limit: Option<Duration>,
     ) -> Result<u32, String> {
-        let mut line = quote(program);
+        let mut line = String::new();
+        push_quoted(&mut line, &program.to_string_lossy());
         for a in args {
             line.push(' ');
-            line.push_str(&quote(a));
+            push_quoted(&mut line, &a.to_string_lossy());
         }
         let mut line = wide(OsStr::new(&line));
         let mut desktop = wide(OsStr::new(&self.name));
@@ -256,7 +239,7 @@ fn make_desktop(name: &str) -> Result<HDESK, String> {
             PCWSTR::null(),
             None,
             DESKTOP_CONTROL_FLAGS(0),
-            GENERIC_ALL,
+            GENERIC_ALL.0,
             None,
         )
     }
@@ -271,34 +254,6 @@ impl Drop for Owned {
         // SAFETY: each `Owned` holds a handle of its own.
         let _ = unsafe { CloseHandle(self.0) };
     }
-}
-
-/// `arg` quoted for a command line as the C runtime splits it.
-pub fn quote(arg: &OsStr) -> String {
-    let s = arg.to_string_lossy();
-    if !s.is_empty() && !s.contains([' ', '\t', '"']) {
-        return s.into_owned();
-    }
-    let mut out = String::from('"');
-    let mut slashes = 0;
-    for c in s.chars() {
-        match c {
-            '\\' => slashes += 1,
-            '"' => {
-                out.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
-                out.push('"');
-                slashes = 0;
-            }
-            _ => {
-                out.extend(std::iter::repeat_n('\\', slashes));
-                out.push(c);
-                slashes = 0;
-            }
-        }
-    }
-    out.extend(std::iter::repeat_n('\\', slashes * 2));
-    out.push('"');
-    out
 }
 
 #[cfg(test)]
@@ -316,7 +271,9 @@ mod tests {
             (r#"a\"b"#, r#""a\\\"b""#),
             (r"no\space", r"no\space"),
         ] {
-            assert_eq!(quote(OsStr::new(arg)), quoted, "{arg}");
+            let mut line = String::new();
+            push_quoted(&mut line, arg);
+            assert_eq!(line, quoted, "{arg}");
         }
     }
 }

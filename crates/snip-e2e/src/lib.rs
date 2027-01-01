@@ -137,13 +137,17 @@ pub fn median_p95(values: &[f64]) -> Option<(f64, f64)> {
     }
     v.sort_by(f64::total_cmp);
     let n = v.len();
-    let median = if n % 2 == 1 {
+    let median = sorted_median(&v);
+    let rank = (n * 95).div_ceil(100).max(1);
+    Some((median, v[rank - 1]))
+}
+fn sorted_median(v: &[f64]) -> f64 {
+    let n = v.len();
+    if n % 2 == 1 {
         v[n / 2]
     } else {
         (v[n / 2 - 1] + v[n / 2]) / 2.0
-    };
-    let rank = (n * 95).div_ceil(100).max(1);
-    Some((median, v[rank - 1]))
+    }
 }
 
 /// The title `pattern.exe` gives its main window once everything it shows is painted and

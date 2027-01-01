@@ -234,17 +234,6 @@ pub fn crop_of(focus: Rect, monitor: Rect) -> Option<Rect> {
     })
 }
 
-/// The union of `rects` (none: `None`).
-pub fn union(rects: &[Rect]) -> Option<Rect> {
-    let first = *rects.first()?;
-    Some(rects.iter().fold(first, |u, r| Rect {
-        left: u.left.min(r.left),
-        top: u.top.min(r.top),
-        right: u.right.max(r.right),
-        bottom: u.bottom.max(r.bottom),
-    }))
-}
-
 /// The demo's settings. Only the zones take lights parts and copies on the first click.
 /// The other takes keep Quick markup on for drawing and pinning. The picker copies HEX
 /// on click. No auto-save, sound or countdown, and every notice stays on the corner card.
@@ -368,11 +357,6 @@ mod tests {
         );
         assert_eq!(crop_of(r(3800, 0, 3839, 11), m), Some(r(3800, 0, 3838, 10)));
         assert_eq!(crop_of(r(5000, 0, 5100, 100), m), None);
-        assert_eq!(
-            union(&[r(0, 0, 10, 10), r(5, -5, 20, 8)]),
-            Some(r(0, -5, 20, 10))
-        );
-        assert_eq!(union(&[]), None);
     }
 
     #[test]

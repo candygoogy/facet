@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::audio::WinEvent;
 use snip_geometry::Size;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, RECT, S_OK};
 use windows::Win32::Graphics::Direct3D11::{
@@ -46,8 +47,8 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Threading::{
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, INFINITE,
-    SetEvent, SetWaitableTimer, TIMER_ALL_ACCESS, WaitForMultipleObjects, WaitForSingleObject,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
+    TIMER_ALL_ACCESS, WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::core::{BSTR, Interface, PCWSTR, implement};
 
@@ -154,7 +155,7 @@ impl Player {
         let (ready_tx, ready_rx) = mpsc::channel();
         let queue = Queue {
             tx,
-            wake: Arc::new(Wake::new()?),
+            wake: Arc::new(WinEvent::new(false).map_err(|e| dev_err("CreateEventW(player)", &e))?),
         };
         let shared = Arc::new(Mutex::new(Shared::default()));
         let has_update = Arc::new(AtomicBool::new(false));
@@ -428,44 +429,18 @@ enum Msg {
     },
 }
 
-/// An auto-reset event set after each message is queued.
-struct Wake(HANDLE);
-
-// SAFETY: an event handle may be set and waited on from any thread; it is closed once, on
-// drop, after every holder is gone.
-unsafe impl Send for Wake {}
-// SAFETY: as above; `SetEvent` and the waits are thread-safe.
-unsafe impl Sync for Wake {}
-
-impl Wake {
-    fn new() -> Result<Wake, MediaError> {
-        // SAFETY: no security attributes, no name.
-        let h = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
-            .map_err(|e| dev_err("CreateEventW(player)", &e))?;
-        Ok(Wake(h))
-    }
-}
-
-impl Drop for Wake {
-    fn drop(&mut self) {
-        // SAFETY: the handle this value owns, closed once.
-        let _ = unsafe { CloseHandle(self.0) };
-    }
-}
-
 /// The worker's queue: each message wakes it.
 #[derive(Clone)]
 struct Queue {
     tx: Sender<Msg>,
-    wake: Arc<Wake>,
+    wake: Arc<WinEvent>,
 }
 
 impl Queue {
     fn send(&self, m: Msg) {
         // A worker that has stopped has recorded why in `error`.
         if self.tx.send(m).is_ok() {
-            // SAFETY: a live event handle.
-            let _ = unsafe { SetEvent(self.wake.0) };
+            self.wake.set();
         }
     }
 }
@@ -645,8 +620,7 @@ fn worker_main(job: Job, ready: &Sender<Result<Info, MediaError>>) {
     }
 }
 
-/// Milliseconds since `t`, for the open's phases.
-fn ms_since(t: Instant) -> f64 {
+pub(crate) fn ms_since(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
 }
 
@@ -667,7 +641,7 @@ struct Worker {
     shared_textures: bool,
     fence: Option<ID3D11Query>,
     rx: Receiver<Msg>,
-    wake: Arc<Wake>,
+    wake: Arc<WinEvent>,
     timer: Timer,
     shared: Arc<Mutex<Shared>>,
     has_update: Arc<AtomicBool>,
@@ -911,7 +885,7 @@ impl Worker {
                     // Paused from playing, the engine's picture may be a frame other than the
                     // last one it reported: it lands on the frame handed over last, by a real
                     // seek, so that its picture and every step from it are exact.
-                    self.held.paused();
+                    self.held.lost();
                     self.issue(self.shown, self.shown, Instant::now());
                 }
             }
@@ -1720,11 +1694,6 @@ impl EngineHeld {
         self.0 = (!engine_playing && landed_by_seek).then_some(frame);
     }
 
-    /// Paused from playing: the engine's picture is not known exactly.
-    fn paused(&mut self) {
-        self.0 = None;
-    }
-
     /// A seek started or the engine plays: it holds no known frame.
     fn lost(&mut self) {
         self.0 = None;
@@ -2066,14 +2035,14 @@ mod tests {
     fn a_step_after_a_pause_from_playing_always_seeks() {
         let mut held = EngineHeld::default();
         held.published(23, true, false);
-        held.paused();
+        held.lost();
         // The engine ticked once more as it paused.
         held.published(24, false, false);
         assert!(
             !held.holds(24),
             "a frame ticked after the pause was taken as held"
         );
-        held.paused();
+        held.lost();
         assert!(!held.holds(23));
         // A seek that landed: the engine holds exactly that frame.
         held.lost();

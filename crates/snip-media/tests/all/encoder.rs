@@ -299,18 +299,14 @@ fn small_zones_use_software_and_decode_thumbnail_and_play() {
         assert!(!writer.reused(), "{size:?}");
         let start = Instant::now();
         let total = 60u64;
-        for n in 0..total {
-            let t = time_of(n, FPS);
-            let due = start + Duration::from_nanos(t as u64 * 100);
-            std::thread::sleep(due.saturating_duration_since(Instant::now()));
-            let frame = SourceFrame {
-                texture: small_texture(device, size, n),
-                capture_time: t,
-                content_size: size,
-            };
-            writer.write_frame(&frame, t).unwrap();
-            writer.write_audio(&sound_for(n), t).unwrap();
-        }
+        crate::clips::write_paced(
+            &mut writer,
+            start,
+            total,
+            size,
+            |n| small_texture(device, size, n),
+            sound_for,
+        );
         assert_eq!(writer.dropped_busy(), 0, "{size:?}");
         writer.finish().unwrap();
 
@@ -399,18 +395,14 @@ fn a_large_warm_writer_is_discarded_when_recording_a_small_clip() {
 
     let start = Instant::now();
     let total = 30u64;
-    for n in 0..total {
-        let t = time_of(n, FPS);
-        let due = start + Duration::from_nanos(t as u64 * 100);
-        std::thread::sleep(due.saturating_duration_since(Instant::now()));
-        let frame = SourceFrame {
-            texture: small_texture(device, small, n),
-            capture_time: t,
-            content_size: small,
-        };
-        writer.write_frame(&frame, t).unwrap();
-        writer.write_audio(&sound_for(n), t).unwrap();
-    }
+    crate::clips::write_paced(
+        &mut writer,
+        start,
+        total,
+        small,
+        |n| small_texture(device, small, n),
+        sound_for,
+    );
     assert_eq!(writer.dropped_busy(), 0);
     writer.finish().unwrap();
 

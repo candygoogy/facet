@@ -10,11 +10,11 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow,
-    GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
+    EnumWindows, FindWindowExW, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetSystemMetrics,
+    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT,
+    WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -613,14 +613,7 @@ fn shown_bounds(window: Rect, parts: impl IntoIterator<Item = Rect>) -> Option<R
 /// hold the wallpaper and the icons' `SHELLDLL_DefView`): they span every monitor, so they
 /// are never a zone of their own.
 pub(crate) fn is_shell_desktop(h: HWND) -> bool {
-    // Room for a longer name, so one that starts with either is not cut to it.
-    let mut buf = [0u16; 16];
-    // SAFETY: the stack buffer is valid for its slice length, which the call is given.
-    let n = unsafe { GetClassNameW(h, &mut buf) };
-    let class = &buf[..usize::try_from(n).unwrap_or(0).min(buf.len())];
-    ["Progman", "WorkerW"]
-        .iter()
-        .any(|name| class.iter().copied().eq(name.encode_utf16()))
+    snip_win::class_is(h, &["Progman", "WorkerW"])
 }
 
 pub(crate) fn is_cloaked(h: HWND) -> bool {
@@ -686,13 +679,10 @@ fn title(h: HWND) -> String {
     }
     // SAFETY: plain query; only reached when the title may have been truncated at 255 units.
     let len = unsafe { GetWindowTextLengthW(h) };
-    if len <= 0 {
+    if len < buf.len() as i32 {
         return String::from_utf16_lossy(&buf[..end]);
     }
     let needed = len as usize + 1;
-    if needed <= buf.len() {
-        return String::from_utf16_lossy(&buf[..end]);
-    }
     let mut big = vec![0u16; needed];
     // SAFETY: the buffer is valid for its length, which the call is given.
     let copied = unsafe { GetWindowTextW(h, &mut big) };

@@ -578,7 +578,7 @@ pub fn relaunch_ids(exe: &Path, args: &[&str]) -> Result<Started, WinError> {
 
 /// Appends `arg` as one command-line argument, quoted the way `CommandLineToArgvW` reads it
 /// back when it holds a space, a tab or a quote.
-fn push_quoted(line: &mut String, arg: &str) {
+pub fn push_quoted(line: &mut String, arg: &str) {
     if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
         line.push_str(arg);
         return;

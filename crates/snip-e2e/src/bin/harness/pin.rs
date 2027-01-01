@@ -9,20 +9,16 @@
 use std::time::{Duration, Instant};
 
 use snip_e2e::dda::Duplication;
-use snip_e2e::is_provisional;
 use snip_geometry::{Bitmap, Rect, Size};
-use snip_render::ControlId;
 
 use super::editor::{
-    check_bitmaps_equal, confirm_save_as_dialog, editor_row_with, open_picture_in_editor,
-    tall_pixel,
+    check_bitmaps_equal, confirm_save_as_dialog, open_picture_in_editor, tall_pixel,
 };
 use super::file::{close_all_snip_windows, wait_overlay_closed};
 use super::{
-    CLIPBOARD_LIMIT, Ctx, centre_of, check_rect, clean_screenshots, click, click_card,
-    clipboard_picture, close_editor, decode_png, drag, drop_saved_files, editor_picture, has_line,
-    hover_card, line, reach_editor, rect_of, row_button, select_rectangle, sys, toolbar_button,
-    trigger_and_wait_for_overlay, wait, wait_for_editor, wait_idle,
+    CLIPBOARD_LIMIT, Ctx, centre_of, check_rect, clean_screenshots, click_card, clipboard_picture,
+    close_editor, decode_png, drag, drop_saved_files, has_line, hover_card, line, reach_editor,
+    rect_of, select_rectangle, sys, trigger_and_wait_for_overlay, wait, wait_for_editor, wait_idle,
 };
 
 const PIN_CLASS: &str = "snip.pin";
@@ -174,9 +170,7 @@ fn close_pin(ctx: &Ctx, pin_h: isize) -> Result<(), String> {
 }
 
 fn close_all_pins(pid: u32) {
-    for h in visible_pins(pid) {
-        let _ = sys::close_window(h);
-    }
+    super::close_visible(visible_pins(pid));
     let _ = sys::wait_for(Duration::from_secs(3), || visible_pins(pid).is_empty());
 }
 
@@ -491,14 +485,7 @@ fn case_marked_pin_actions(ctx: &Ctx, pid: u32) -> Result<(), String> {
         (bounds.left, bounds.top),
         (bounds.right - 1, bounds.bottom - 1),
     ))?;
-    let (px, py) =
-        toolbar_button(&m, bounds, ControlId::Pen).ok_or("no Pen button on overlay toolbar")?;
-    click(px, py)?;
-    let stroke_y = bounds.top + 100;
-    drag(&line(
-        (bounds.left + 50, stroke_y),
-        (bounds.left + 350, stroke_y),
-    ))?;
+    super::draw_overlay_line(ctx, bounds, "no Pen button on overlay toolbar")?;
 
     let before_pin = ctx.log.mark();
     if !sys::press_ctrl(u16::from(b'T')) {
@@ -563,24 +550,9 @@ fn case_cropped_pin(ctx: &Ctx, pid: u32) -> Result<(), String> {
 
     let mut pin_h = 0isize;
     let editor_res = (|| {
-        reach_editor(ctx, ed_h)?;
-        let (client, scale, row) = editor_row_with(ctx, ed_h, snip_render::TextTools::Off)?;
-        super::click(client.left + 4, client.bottom - 4)?;
-        wait::until(wait::LIMIT, "editor in front for crop pin", || {
-            sys::foreground_window() == ed_h
-        })?;
-        let pic = editor_picture(
-            client,
-            scale,
-            (bounds.width() as i32, bounds.height() as i32),
-        );
-        let crop_btn = centre_of(row_button(&row, ControlId::Crop)?);
-        click(crop_btn.0, crop_btn.1)?;
-        drag(&line(
-            (pic.right, pic.bottom),
-            (pic.right - 100, pic.bottom - 80),
-        ))?;
-        sys::press_enter();
+        let (client, scale, row) =
+            super::editor::focus_editor(ctx, ed_h, "editor in front for crop pin")?;
+        super::file::crop_picture(client, scale, &row, bounds)?;
 
         let before_pin = ctx.log.mark();
         if !sys::press_ctrl(u16::from(b'T')) {
@@ -719,12 +691,7 @@ fn case_tall_pin(ctx: &Ctx, pid: u32) -> Result<(), String> {
         // Drag-ready after tall pin creation.
         verify_pin_drag_ready(ctx, pin_h)?;
 
-        let (class, pm, sm) = sys::own_priority();
-        let note = if is_provisional(class, pm, sm) {
-            " provisional"
-        } else {
-            ""
-        };
+        let note = sys::provisional_note();
         println!("     pin tall_pin_shown_ms={tall_pin_ms:.1} n=1{note}");
         Ok(())
     })();

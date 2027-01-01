@@ -21,11 +21,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetClassNameW, GetForegroundWindow, GetMessageW,
-    GetWindowDisplayAffinity, GetWindowRect, HC_ACTION, HHOOK, IsIconic, IsWindowVisible,
-    KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_UP, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_HOTKEY,
-    WM_QUIT, WM_USER,
+    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowDisplayAffinity,
+    GetWindowRect, HC_ACTION, HHOOK, IsIconic, IsWindowVisible, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+    LLKHF_UP, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
+    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_HOTKEY, WM_QUIT, WM_USER,
 };
 
 use super::machine::{DUMMY_VK, Decision, KeyEvent, KeyMachine, OverlayKey, Trigger, is_modifier};
@@ -627,14 +626,7 @@ fn usable_foreground_window() -> Option<isize> {
     if unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() } {
         return None;
     }
-    let mut buf = [0u16; 16];
-    // SAFETY: the stack buffer is valid for its slice length.
-    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
-    let class = &buf[..usize::try_from(n).unwrap_or(0).min(buf.len())];
-    if ["Progman", "WorkerW"]
-        .iter()
-        .any(|name| class.iter().copied().eq(name.encode_utf16()))
-    {
+    if crate::class_is(hwnd, &["Progman", "WorkerW"]) {
         return None;
     }
     let mut raw = RECT::default();

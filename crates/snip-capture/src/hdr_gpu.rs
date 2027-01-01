@@ -356,17 +356,6 @@ fn source_view(gpu: &Gpu<'_>, src: &ID3D11Texture2D) -> Option<ID3D11ShaderResou
     view
 }
 
-/// Whether `t` is a `w` x `h` `B8G8R8A8_UNORM` texture bound as both shader resource and
-/// render target, ready to receive the HDR-to-SDR draw.
-fn fits_target(t: &ID3D11Texture2D, w: u32, h: u32) -> bool {
-    let mut desc = D3D11_TEXTURE2D_DESC::default();
-    // SAFETY: `desc` is a valid out pointer.
-    unsafe { t.GetDesc(&mut desc) };
-    let needed = D3D11_BIND_SHADER_RESOURCE.0 as u32 | D3D11_BIND_RENDER_TARGET.0 as u32;
-    (desc.Width, desc.Height, desc.Format) == (w, h, DXGI_FORMAT_B8G8R8A8_UNORM)
-        && desc.BindFlags & needed == needed
-}
-
 /// Converts `src` (`DXGI_FORMAT_R16G16B16A16_FLOAT`, `w` x `h`) into a
 /// `DXGI_FORMAT_B8G8R8A8_UNORM` texture on `gpu.device` with one draw on `gpu.context`,
 /// isolated from the caller's state (see the module notes). Reuses `ahead` (taken) when it
@@ -390,7 +379,8 @@ pub(crate) fn convert_hdr_to_sdr(
     }
     let mut guard = CONVERTER.lock().unwrap_or_else(PoisonError::into_inner);
     let conv = converter_for(&mut guard, gpu)?;
-    let out = match ahead.take_if(|t| fits_target(t, w, h)) {
+    let needed = (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET).0 as u32;
+    let out = match ahead.take_if(|t| crate::freeze::fits(t, w, h, needed)) {
         Some(t) => t,
         None => gpu
             .texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Use::Target, None)
@@ -434,13 +424,7 @@ pub(crate) fn convert_hdr_to_sdr(
             c.PSSetShaderResources(0, Some(&[None]));
         }
     }
-    if wait {
-        gpu.wait().ok()?;
-    } else {
-        // SAFETY: a plain call on the immediate context (protected for use from more than one
-        // thread where that happens).
-        unsafe { gpu.context.Flush() };
-    }
+    gpu.submit(wait).ok()?;
     Some(out)
 }
 

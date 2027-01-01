@@ -68,8 +68,7 @@ impl std::fmt::Display for InPlace {
     }
 }
 
-/// `FILE_SHARE_READ`.
-const FILE_SHARE_READ: u32 = 0x1;
+use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
 /// Whether `tops` of `f` describe a plain MP4 already (one `moov` without `mvex`, no `moof`).
 fn is_plain(f: &File, tops: &[Top]) -> bool {
@@ -152,7 +151,7 @@ fn finish_until(
     let f = OpenOptions::new()
         .read(true)
         .write(true)
-        .share_mode(FILE_SHARE_READ)
+        .share_mode(FILE_SHARE_READ.0)
         .open(path)
         .map_err(|e| InPlace::Refused(format!("cannot open: {e}")))?;
     let len = f

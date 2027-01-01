@@ -58,7 +58,7 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::System::Performance::QueryPerformanceFrequency;
 use windows::Win32::System::Threading::WaitForSingleObjectEx;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -552,13 +552,6 @@ fn to_units(ticks: i64) -> i64 {
     (i128::from(ticks) * i128::from(UNITS_PER_SEC) / i128::from(qpc_frequency())) as i64
 }
 
-fn qpc_now() -> i64 {
-    let mut t = 0i64;
-    // SAFETY: the out pointer is valid for the call.
-    let _ = unsafe { QueryPerformanceCounter(&mut t) };
-    to_units(t)
-}
-
 #[derive(Clone)]
 struct Log(Option<Arc<Mutex<File>>>);
 
@@ -1005,9 +998,8 @@ pub fn run(
     // Presents made so far, and the pattern frame now shown.
     let mut k = 0u64;
     let mut n = 0u64;
-    let started = qpc_now();
+    let started = snip_media::audio::now();
     let mut announced = false;
-    let mut presented = 0u32;
     let mut stats_ok = false;
 
     'outer: loop {
@@ -1029,7 +1021,7 @@ pub fn run(
         {
             break;
         }
-        let now = qpc_now();
+        let now = snip_media::audio::now();
         let too_long = args
             .seconds
             .is_some_and(|s| now - started > (i64::from(s) + 3) * UNITS_PER_SEC);
@@ -1069,7 +1061,7 @@ pub fn run(
         if let Err(e) = draw(&g, marks_now.then_some(bitmap.as_slice()), w, rows) {
             eprintln!("video pattern: drawing failed: {e}");
         }
-        let t_present = qpc_now();
+        let t_present = snip_media::audio::now();
         // SAFETY: plain call on the swap chain.
         let hr = unsafe { g.swap.Present(1, DXGI_PRESENT(0)) };
         if hr.is_err() {
@@ -1094,7 +1086,6 @@ pub fn run(
         if presents.len() > 64 {
             presents.pop_front();
         }
-        presented += 1;
         if let Some((f, true)) = shows {
             if let Some(why) = pacing.content(id, per_frame) {
                 eprintln!("video pattern: UNEVEN PACING: {why}");
@@ -1108,7 +1099,7 @@ pub fn run(
             }
         }
         k += 1;
-        if !announced && presented >= 3 {
+        if !announced && k >= 3 {
             announced = true;
             on_ready();
         }
@@ -1145,7 +1136,7 @@ pub fn run(
                 eprintln!("video pattern: UNEVEN PACING: {why}");
             }
             if !settled_before && pacing.settled_at().is_some() {
-                let secs = (qpc_now() - started) as f64 / UNITS_PER_SEC as f64;
+                let secs = (snip_media::audio::now() - started) as f64 / UNITS_PER_SEC as f64;
                 eprintln!(
                     "video pattern: settled {secs:.2} s in (present {k}) at {:.1} Hz; judged from here, {} start-up misses not counted",
                     pacing.measured_hz().unwrap_or(0.0),

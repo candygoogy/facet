@@ -86,23 +86,18 @@ pub fn select_range(r: &Recognised, from: PointF, to: PointF) -> Option<(WordInd
 
 /// The first and the last word. `None` when there are no words.
 pub fn select_all(r: &Recognised) -> Option<(WordIndex, WordIndex)> {
-    let first = r
-        .lines
-        .iter()
-        .enumerate()
-        .find(|(_, l)| !l.words.is_empty())
-        .map(|(line, _)| WordIndex { line, word: 0 })?;
-    let last = r
-        .lines
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(_, l)| !l.words.is_empty())
-        .map(|(line, l)| WordIndex {
-            line,
-            word: l.words.len() - 1,
-        })?;
-    Some((first, last))
+    let first = r.lines.iter().position(|l| !l.words.is_empty())?;
+    let last = r.lines.iter().rposition(|l| !l.words.is_empty())?;
+    Some((
+        WordIndex {
+            line: first,
+            word: 0,
+        },
+        WordIndex {
+            line: last,
+            word: r.lines[last].words.len() - 1,
+        },
+    ))
 }
 
 /// Each line that `range` reaches, with which of its words are inside. Indices past the end

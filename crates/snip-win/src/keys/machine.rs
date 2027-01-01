@@ -306,6 +306,15 @@ impl KeyMachine {
             })
     }
 
+    fn pass_key(&mut self, vk: u16) -> Decision {
+        self.passed.push(vk);
+        if vk == VK_SNAPSHOT && self.held & ALT != 0 && self.held & !ALT == 0 {
+            Decision::PassWindowCopy
+        } else {
+            Decision::Pass
+        }
+    }
+
     /// Decides one event and updates the state.
     pub fn on_event(&mut self, ev: KeyEvent) -> Decision {
         self.on_event_with(ev, || true)
@@ -392,23 +401,11 @@ impl KeyMachine {
                     self.swallow(ev.vk);
                     Decision::SwallowAndForward(key)
                 }
-                None => {
-                    self.passed.push(ev.vk);
-                    if ev.vk == VK_SNAPSHOT && self.held & ALT != 0 && self.held & !ALT == 0 {
-                        Decision::PassWindowCopy
-                    } else {
-                        Decision::Pass
-                    }
-                }
+                None => self.pass_key(ev.vk),
             };
         };
         if trigger == Trigger::WindowNow && !self.routing && !can_take_window() {
-            self.passed.push(ev.vk);
-            return if ev.vk == VK_SNAPSHOT && self.held & ALT != 0 && self.held & !ALT == 0 {
-                Decision::PassWindowCopy
-            } else {
-                Decision::Pass
-            };
+            return self.pass_key(ev.vk);
         }
         self.swallow(ev.vk);
         if shortcut.win {

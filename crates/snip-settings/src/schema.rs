@@ -1253,6 +1253,7 @@ impl Shortcuts {
             out.push(k.key.to_string());
             out
         };
+        let taken = |enabled: bool, key| if enabled { parts(key) } else { Vec::new() };
         MenuKeys {
             screenshot: if self.take_screenshot_key {
                 parts(self.screenshot)
@@ -1261,21 +1262,9 @@ impl Shortcuts {
             } else {
                 Vec::new()
             },
-            record: if self.take_record_key {
-                parts(self.record)
-            } else {
-                Vec::new()
-            },
-            text: if self.take_text_key {
-                parts(self.text_extractor)
-            } else {
-                Vec::new()
-            },
-            color_picker: if self.take_picker_key {
-                parts(self.color_picker)
-            } else {
-                Vec::new()
-            },
+            record: taken(self.take_record_key, self.record),
+            text: taken(self.take_text_key, self.text_extractor),
+            color_picker: taken(self.take_picker_key, self.color_picker),
             pin_clipboard: match self.pin_clipboard {
                 Some(k) if self.take_pin_clipboard_key => parts(k),
                 _ => Vec::new(),

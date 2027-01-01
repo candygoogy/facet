@@ -25,14 +25,10 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Devices::Display::{
-    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
-    DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
-    GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    DISPLAYCONFIG_SDR_WHITE_LEVEL, DisplayConfigGetDeviceInfo,
 };
-use windows::Win32::Foundation::{
-    E_ACCESSDENIED, E_NOINTERFACE, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, POINT,
-};
+use windows::Win32::Foundation::{E_ACCESSDENIED, E_NOINTERFACE, POINT};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
     D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DESC,
@@ -849,17 +845,7 @@ impl Frozen {
                 let parts = parts
                     .map_err(CleanFit::Whole)
                     .and_then(|p| check_parts(&gpu, &frozen, &texture, p, p));
-                Ok((
-                    Method::GraphicsCapture,
-                    Shot {
-                        texture,
-                        hdr: false,
-                        pointer: None,
-                        cursor_drawn: false,
-                        unconverted: None,
-                    },
-                    parts,
-                ))
+                Ok((Method::GraphicsCapture, Shot::sdr(texture), parts))
             });
             slot.put(shot);
         };
@@ -1383,6 +1369,16 @@ pub(crate) struct Shot {
 }
 
 impl Shot {
+    fn sdr(texture: ID3D11Texture2D) -> Self {
+        Self {
+            texture,
+            hdr: false,
+            pointer: None,
+            cursor_drawn: false,
+            unconverted: None,
+        }
+    }
+
     /// The picture, for the clean worker's comparison ([`check_parts`]).
     pub(crate) fn texture(&self) -> &ID3D11Texture2D {
         &self.texture
@@ -2028,13 +2024,7 @@ fn blit(gpu: &Gpu<'_>, screen: HDC, bounds: Rect) -> Result<Shot, CaptureError> 
                     let pixels = unsafe { std::slice::from_raw_parts(bits.cast::<u8>(), len) };
                     let texture =
                         gpu.texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Use::Shown, Some(pixels))?;
-                    Ok(Shot {
-                        texture,
-                        hdr: false,
-                        pointer: None,
-                        cursor_drawn: false,
-                        unconverted: None,
-                    })
+                    Ok(Shot::sdr(texture))
                 });
             // SAFETY: restores the original object, then frees the DIB, which is no longer
             // selected and not used afterwards.
@@ -2083,7 +2073,7 @@ fn keep(
         return Err(CaptureError::Unsupported);
     }
     if desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM {
-        let texture = match ahead.take_if(|t| fits(t, w, h)) {
+        let texture = match ahead.take_if(|t| fits(t, w, h, D3D11_BIND_SHADER_RESOURCE.0 as u32)) {
             Some(t) => t,
             None => gpu.texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Use::Shown, None)?,
         };
@@ -2092,20 +2082,8 @@ fn keep(
             gpu.context
                 .CopySubresourceRegion(&texture, 0, 0, 0, 0, src, 0, None)
         };
-        if wait {
-            gpu.wait()?;
-        } else {
-            // SAFETY: a plain call on the immediate context, on its own thread (or under
-            // the protected context's lock).
-            unsafe { gpu.context.Flush() };
-        }
-        Ok(Shot {
-            texture,
-            hdr: false,
-            pointer: None,
-            cursor_drawn: false,
-            unconverted: None,
-        })
+        gpu.submit(wait)?;
+        Ok(Shot::sdr(texture))
     } else if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
         keep_half_float(gpu, src, w, h, sdr_white_nits(screen), wait, ahead)
     } else {
@@ -2136,20 +2114,13 @@ pub(crate) fn keep_half_float(
             gpu.context
                 .CopySubresourceRegion(&copy, 0, 0, 0, 0, src, 0, None)
         };
-        if wait {
-            gpu.wait()?;
-        } else {
-            // SAFETY: a plain call on the protected immediate context.
-            unsafe { gpu.context.Flush() };
-        }
+        gpu.submit(wait)?;
         (copy, Some(nits))
     };
     Ok(Shot {
-        texture,
         hdr: true,
-        pointer: None,
-        cursor_drawn: false,
         unconverted,
+        ..Shot::sdr(texture)
     })
 }
 
@@ -2271,13 +2242,12 @@ pub(crate) fn forget_sdr_white_levels() {
         .clear();
 }
 
-/// Whether `t` is a normal-colour picture of `w` x `h` the overlay can show.
-fn fits(t: &ID3D11Texture2D, w: u32, h: u32) -> bool {
+pub(crate) fn fits(t: &ID3D11Texture2D, w: u32, h: u32, needed: u32) -> bool {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     // SAFETY: `desc` is a valid out pointer.
     unsafe { t.GetDesc(&mut desc) };
     (desc.Width, desc.Height, desc.Format) == (w, h, DXGI_FORMAT_B8G8R8A8_UNORM)
-        && desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 != 0
+        && desc.BindFlags & needed == needed
 }
 
 /// Releases cached GPU HDR conversion buffers and kept staging textures when idle, so none
@@ -2336,23 +2306,14 @@ fn cached_white_nits(
 }
 
 fn query_sdr_white_nits(screen: &Screen) -> f32 {
-    let Some(paths) = active_paths() else {
+    let Some(paths) = snip_win::active_paths() else {
         return DEFAULT_SDR_WHITE_NITS;
     };
     for p in &paths {
-        let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
-            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-                adapterId: p.sourceInfo.adapterId,
-                id: p.sourceInfo.id,
-            },
-            ..Default::default()
+        let Some(source) = snip_win::source_name(&p.sourceInfo) else {
+            continue;
         };
-        // SAFETY: the header describes `source`, whose size it states.
-        if unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } != 0
-            || !same_name(&source.viewGdiDeviceName, &screen.device)
-        {
+        if !same_name(&source.viewGdiDeviceName, &screen.device) {
             continue;
         }
         let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL {
@@ -2373,43 +2334,6 @@ fn query_sdr_white_nits(screen: &Screen) -> f32 {
         return DEFAULT_SDR_WHITE_NITS;
     }
     DEFAULT_SDR_WHITE_NITS
-}
-
-fn active_paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
-    for _ in 0..3 {
-        let (mut n_paths, mut n_modes) = (0u32, 0u32);
-        // SAFETY: both pointers are valid.
-        let sized = unsafe {
-            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut n_paths, &mut n_modes)
-        };
-        if sized != ERROR_SUCCESS {
-            return None;
-        }
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); n_paths as usize];
-        // SAFETY: an all-zero DISPLAYCONFIG_MODE_INFO is a valid value of this plain C struct.
-        let mut modes =
-            vec![unsafe { std::mem::zeroed::<DISPLAYCONFIG_MODE_INFO>() }; n_modes as usize];
-        // SAFETY: the arrays hold the element counts passed with them.
-        let got = unsafe {
-            QueryDisplayConfig(
-                QDC_ONLY_ACTIVE_PATHS,
-                &mut n_paths,
-                paths.as_mut_ptr(),
-                &mut n_modes,
-                modes.as_mut_ptr(),
-                None,
-            )
-        };
-        if got == ERROR_SUCCESS {
-            paths.truncate(n_paths as usize);
-            return Some(paths);
-        }
-        if got != ERROR_INSUFFICIENT_BUFFER {
-            return None;
-        }
-        // The layout changed between the two calls; ask again.
-    }
-    None
 }
 
 /// Two NUL-terminated device names, compared without ASCII case and without allocating.
@@ -2511,6 +2435,16 @@ impl Gpu<'_> {
         }
         .map_err(|e| capture_error("CreateTexture2D", &e))?;
         texture.ok_or(CaptureError::Unsupported)
+    }
+
+    pub(crate) fn submit(&self, wait: bool) -> Result<(), CaptureError> {
+        if wait {
+            self.wait()
+        } else {
+            // SAFETY: the immediate context is on its own thread or protected by its lock.
+            unsafe { self.context.Flush() };
+            Ok(())
+        }
     }
 
     /// Waits until the graphics card has finished the work submitted so far.
@@ -3355,7 +3289,12 @@ mod tests {
         let shot = keep(&gpu, &src, &screen, bounds, false, &mut other).unwrap();
         let other = other.expect("left as it was");
         assert_ne!(shot.texture.as_raw(), other.as_raw());
-        assert!(fits(&shot.texture, 64, 32));
+        assert!(fits(
+            &shot.texture,
+            64,
+            32,
+            D3D11_BIND_SHADER_RESOURCE.0 as u32
+        ));
     }
 
     #[test]

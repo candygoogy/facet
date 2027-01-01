@@ -270,29 +270,20 @@ const SOUND_OFF: &str = "System audio muted. Select to unmute system audio.";
 const MIC_ON: &str = "Microphone unmuted. Select to mute microphone.";
 const MIC_OFF: &str = "Microphone muted. Select to unmute microphone.";
 
-/// What Narrator is told about the bar's window (its client object): a name, an MSAA role
-/// and state flags.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Described {
-    /// The name read out.
-    pub name: &'static str,
-    /// `ROLE_SYSTEM_*`.
-    pub role: u32,
-    /// `STATE_SYSTEM_*` flags.
-    pub state: u32,
-}
-
 /// What Narrator is told with the keyboard `focus` on one of the bar's buttons, in `state`:
 /// Snipping Tool's names, which follow the state (Pause or Resume, muted or
 /// not; a greyed microphone's reason). With no focus, the toolbar itself.
-pub fn described(state: &RecordBarState, focus: Option<ControlId>) -> Described {
+pub fn described(
+    state: &RecordBarState,
+    focus: Option<ControlId>,
+) -> announce::Description<'static> {
     let focused = STATE_SYSTEM_FOCUSED | STATE_SYSTEM_FOCUSABLE.0;
-    let button = |name| Described {
+    let button = |name| announce::Description {
         name,
         role: ROLE_SYSTEM_PUSHBUTTON,
         state: focused,
     };
-    let switch = |name, on: bool| Described {
+    let switch = |name, on: bool| announce::Description {
         name,
         role: ROLE_SYSTEM_CHECKBUTTON,
         state: focused | if on { STATE_SYSTEM_CHECKED } else { 0 },
@@ -307,28 +298,17 @@ pub fn described(state: &RecordBarState, focus: Option<ControlId>) -> Described 
         Some(ControlId::RecMicrophone) => match state.mic {
             RecMic::On => switch(MIC_ON, true),
             RecMic::Off => switch(MIC_OFF, false),
-            RecMic::Unavailable(reason) => Described {
+            RecMic::Unavailable(reason) => announce::Description {
                 name: reason,
                 role: ROLE_SYSTEM_CHECKBUTTON,
                 state: focused | STATE_SYSTEM_UNAVAILABLE.0,
             },
         },
-        _ => Described {
+        _ => announce::Description {
             name: snip_render::RECORD_BAR_NAME,
             role: ROLE_SYSTEM_TOOLBAR,
             state: 0,
         },
-    }
-}
-
-impl Described {
-    /// As the annotation helper takes it.
-    fn description(&self) -> announce::Description<'static> {
-        announce::Description {
-            name: self.name,
-            role: self.role,
-            state: self.state,
-        }
     }
 }
 
@@ -544,7 +524,7 @@ pub struct ControlBar {
     /// The window that had the foreground before, which gets it back.
     previous: Option<HWND>,
     /// What Narrator was last told, for which focus: only changes are told.
-    told: Option<(Option<ControlId>, Described)>,
+    told: Option<(Option<ControlId>, announce::Description<'static>)>,
     /// Shows a window, at the top or under another ([`show_bar`]; a test replaces it so
     /// nothing shows).
     show_window: fn(HWND, Option<HWND>),
@@ -931,7 +911,7 @@ impl ControlBar {
         let hwnd = self.hwnd();
         let now = (self.focus, described(&self.state, self.focus));
         if self.focus.is_some() {
-            announce::describe(hwnd, &now.1.description(), None);
+            announce::describe(hwnd, &now.1, None);
         }
         if announce::announce(hwnd, text, announce::Urgency::Assertive) {
             // What the client object stands for is told: no name change event after it.
@@ -1102,7 +1082,7 @@ impl ControlBar {
         let front = self.hwnd();
         transient::set_click_through(front, false);
         if let Some((_, d)) = self.told {
-            announce::describe(front, &d.description(), None);
+            announce::describe(front, &d, None);
         }
         if self.focus.is_none() {
             return;
@@ -1325,7 +1305,7 @@ impl ControlBar {
             _ => Some(EVENT_OBJECT_STATECHANGE),
         };
         self.told = Some(now);
-        announce::describe(self.hwnd(), &now.1.description(), event);
+        announce::describe(self.hwnd(), &now.1, event);
     }
 
     /// The user asked for the keyboard focus (a click on the bar's surface): the bar takes

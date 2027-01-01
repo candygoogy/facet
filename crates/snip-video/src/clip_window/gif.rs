@@ -7,8 +7,6 @@
 
 use super::*;
 
-use std::cell::Cell;
-
 use snip_media::{GifSizes, estimate_gif_sizes, export_gif_to, release_gif_device};
 use snip_render::{
     GIF_WIDTHS, GifPanelState, gif_too_long_dialog, paint_gif_too_long_dialog, segment_glide,
@@ -321,24 +319,6 @@ fn width_index(width: u32) -> f32 {
     GIF_WIDTHS.iter().position(|&w| w == width).unwrap_or(0) as f32
 }
 
-fn gif_feedback(cancel: &AtomicBool, percent: &dyn Fn(u8)) -> impl Fn(f32) -> bool {
-    let told = Cell::new(0u8);
-    move |share| {
-        if cancel.load(Ordering::Relaxed) {
-            return false;
-        }
-        let p = ((share * 100.0).floor() as u32).min(100) as u8;
-        // A retry with a fresh device starts again at the first picture.
-        if p > told.get() {
-            told.set(p);
-            percent(p);
-            // At 100% this is the last check before replacing the destination.
-            return !cancel.load(Ordering::Relaxed);
-        }
-        true
-    }
-}
-
 /// Export or Copy's GIF of `src` (`range`, `opts`) into `to` (through a temporary beside
 /// it); `percent` is told each whole percent. Cancellation up to the final progress
 /// check leaves the destination alone. An export already placed is kept.
@@ -354,7 +334,13 @@ fn write_gif(
     if cancel.load(Ordering::Relaxed) {
         return GifEnd::Cancelled;
     }
-    let r = export_gif_to(src, range, opts, target, gif_feedback(cancel, percent));
+    let r = export_gif_to(
+        src,
+        range,
+        opts,
+        target,
+        trimming::trim_feedback(cancel, |p| percent(p as u8)),
+    );
     match r {
         Ok(()) => GifEnd::Done,
         Err(MediaError::Cancelled) => GifEnd::Cancelled,
@@ -432,12 +418,7 @@ impl State {
             self.gif.dialog_shown.set(true, now);
             self.focus = from_keys.then_some(ControlId::GifContinue);
             self.relayout_gif();
-            let mut anims = BarAnimations::new(self.animate);
-            if let Some(d) = &self.gif.dialog {
-                anims.bar_at_once(d);
-                anims.update(d, None, now);
-            }
-            self.gif.dialog_anims = anims;
+            self.gif.dialog_anims = bar_animations(self.gif.dialog.as_ref(), self.animate, now);
             self.bar.hover(None);
             self.whole = true;
         } else {
@@ -448,7 +429,7 @@ impl State {
     fn show_gif_panel(&mut self, now: Instant, from_keys: bool) {
         self.gif.size = if self.gif_bytes_known() {
             // Estimate already cached: show settled at 1.0 without fading from "…".
-            settled_presence(TIP, self.animate, now)
+            Presence::shown_at_once(TIP, self.animate)
         } else {
             Presence::new(TIP, self.animate)
         };
@@ -473,12 +454,7 @@ impl State {
             None
         };
         self.relayout_gif();
-        let mut anims = BarAnimations::new(self.animate);
-        if let Some(b) = &self.gif.bar {
-            anims.bar_at_once(b);
-            anims.update(b, None, now);
-        }
-        self.gif.panel_anims = anims;
+        self.gif.panel_anims = bar_animations(self.gif.bar.as_ref(), self.animate, now);
         self.sync_gif_radio_dots(now);
         self.bar.hover(None);
         self.parts.push(self.time_area());
@@ -638,7 +614,7 @@ impl State {
         let mut bar = crate::gif_panel::panel_bar(anchor, self.scale, &view, self.video.w);
         bar.hover(self.pointer);
         if let Some(id) = self.gif.pressed {
-            mark_pressed(&mut bar, id);
+            mark_pressed(&mut bar, id, true);
         }
         self.gif.bar = Some(bar);
         if let Some(r) = self.gif_area() {
@@ -1049,7 +1025,7 @@ impl State {
         };
         if let Some(id) = bar.hit(p) {
             self.gif.pressed = Some(id);
-            mark_pressed(bar, id);
+            mark_pressed(bar, id, true);
             self.capture();
             if asking {
                 if let Some(r) = self.dialog_area() {
@@ -1190,17 +1166,6 @@ impl State {
             ..*look
         };
         paint_gif_too_long_dialog(p, bar, self.client_rect(), &look);
-    }
-}
-
-/// Control `id` of `bar` looks pressed (a chosen one keeps its checked look).
-fn mark_pressed(bar: &mut Bar, id: ControlId) {
-    if let Some(c) = bar
-        .controls
-        .iter_mut()
-        .find(|c| c.id == id && c.state != ControlState::Checked)
-    {
-        c.state = ControlState::Pressed;
     }
 }
 
@@ -1419,34 +1384,6 @@ mod tests {
         let copy = copy_gif(&src, None, opts, &seams, &cancel, &told, &publish);
         assert_eq!(copy, GifEnd::Cancelled);
         assert!(!folder.exists());
-    }
-
-    #[test]
-    fn a_device_retry_keeps_gif_progress_and_still_checks_for_cancel() {
-        let cancel = AtomicBool::new(false);
-        let seen = std::cell::RefCell::new(Vec::new());
-        let tell = |p| seen.borrow_mut().push(p);
-        let feedback = gif_feedback(&cancel, &tell);
-        for share in [0., 0.125, 0.25, 0., 0.125, 0.25, 0.5] {
-            assert!(feedback(share));
-        }
-        assert_eq!(*seen.borrow(), [12, 25, 50]);
-        cancel.store(true, Ordering::Relaxed);
-        assert!(!feedback(0.125));
-    }
-
-    #[test]
-    fn cancelling_while_the_last_percent_is_reported_prevents_placement() {
-        let cancel = AtomicBool::new(false);
-        let tell = |p| {
-            if p == 100 {
-                cancel.store(true, Ordering::Relaxed);
-            }
-        };
-        let feedback = gif_feedback(&cancel, &tell);
-        assert!(feedback(0.99));
-        assert!(!feedback(1.0));
-        assert!(cancel.load(Ordering::Relaxed));
     }
 
     #[test]

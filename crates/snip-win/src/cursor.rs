@@ -4,7 +4,6 @@ mod picture;
 pub use picture::{CursorFormat, CursorImage};
 
 use windows::Win32::Graphics::Gdi::{BITMAP, DeleteObject, GetObjectW, HMONITOR};
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSORINFO, GetCursorInfo, GetIconInfo, HICON, ICONINFO, SM_CXCURSOR,
@@ -101,25 +100,10 @@ fn extent_from(bitmap: u32, base: u32, dpi: u32, metric: u32) -> u32 {
 
 /// The pointer size setting, in pixels at 96 DPI.
 fn base_size() -> u32 {
-    let mut value = 0u32;
-    let mut size = size_of::<u32>() as u32;
-    // SAFETY: `value` and `size` are live locals of the sizes passed.
-    let read = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!("Control Panel\\Cursors"),
-            w!("CursorBaseSize"),
-            RRF_RT_REG_DWORD,
-            None,
-            Some((&raw mut value).cast()),
-            Some(&mut size),
-        )
-    };
-    if read.is_ok() && value > 0 {
-        value
-    } else {
-        BASE_SIZE_DEFAULT
-    }
+    crate::system::read_dword(w!("Control Panel\\Cursors"), w!("CursorBaseSize"))
+        .map(|(value, _)| value)
+        .filter(|&value| value > 0)
+        .unwrap_or(BASE_SIZE_DEFAULT)
 }
 
 /// The larger side of the pointer shape `handle`'s bitmap.

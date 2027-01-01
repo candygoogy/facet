@@ -10,15 +10,15 @@
 
 use std::time::{Duration, Instant};
 
-use snip_e2e::{is_provisional, median_p95};
+use snip_e2e::median_p95;
 use snip_geometry::Rect;
 
 use super::file::{
     EXTRACTOR_SCAN_DONE, ON_CLIPBOARD, close_all_snip_windows, squeeze, wait_overlay_closed,
 };
 use super::{
-    CARD_AT_REST, CLIPBOARD_LIMIT, Ctx, FRAME, OVERLAY, OVERLAY_SHOWN, centre_of, check_rect,
-    clipboard_picture, drag, drop_saved_files, line, rect_of, select_rectangle, sys, text,
+    CARD_AT_REST, CLIPBOARD_LIMIT, Ctx, FRAME, OVERLAY, centre_of, check_rect, clipboard_picture,
+    drag, drop_saved_files, line, rect_of, select_rectangle, sys, text,
     trigger_and_wait_for_overlay, wait, wait_idle,
 };
 
@@ -134,13 +134,9 @@ fn reading_settings(
 /// and closes it with Esc.
 fn run_text_extractor(ctx: &Ctx, pid: u32, patch: Rect, verify_copy: bool) -> Result<(), String> {
     wait_idle(pid);
-    sys::empty_clipboard();
-    let shown_before = ctx.log.mark();
-    ctx.ready_to_trigger()?;
-    sys::press_win_shift_t(&ctx.clock).ok_or("Win+Shift+T was refused")?;
-    wait::overlay(pid, Duration::from_secs(2))?;
-    ctx.log
-        .wait_for_more(OVERLAY_SHOWN, &shown_before, wait::LIMIT)?;
+    super::open_tool(ctx, pid, || {
+        sys::press_win_shift_t(&ctx.clock).ok_or("Win+Shift+T was refused")
+    })?;
     let scan_before = ctx.log.mark();
     drag(&line(
         (patch.left, patch.top),
@@ -307,13 +303,9 @@ fn case_color_picker_then_screenshot(ctx: &Ctx, pid: u32) -> Result<(), String> 
 
     for (x, y) in points {
         wait_idle(pid);
-        sys::empty_clipboard();
-        let shown_before = ctx.log.mark();
-        ctx.ready_to_trigger()?;
-        let t0 = sys::press_win_shift_c(&ctx.clock).ok_or("Win+Shift+C was refused")?;
-        wait::overlay(pid, Duration::from_secs(2))?;
-        ctx.log
-            .wait_for_more(OVERLAY_SHOWN, &shown_before, wait::LIMIT)?;
+        let t0 = super::open_tool(ctx, pid, || {
+            sys::press_win_shift_c(&ctx.clock).ok_or("Win+Shift+C was refused")
+        })?;
         open_times.push(ctx.clock.ms(t0, ctx.clock.now()));
 
         let pick_before = ctx.log.mark();
@@ -327,12 +319,7 @@ fn case_color_picker_then_screenshot(ctx: &Ctx, pid: u32) -> Result<(), String> 
     let (open_med, _) = median_p95(&open_times).ok_or("no picker open times")?;
     let (pick_med, _) = median_p95(&pick_times).ok_or("no picker copy times")?;
     let (close_med, _) = median_p95(&close_times).ok_or("no picker close times")?;
-    let (class, pm, sm) = sys::own_priority();
-    let note = if is_provisional(class, pm, sm) {
-        " provisional"
-    } else {
-        ""
-    };
+    let note = sys::provisional_note();
     println!(
         "     reading color_picker open_ms median={open_med:.2} \
          pick_to_clipboard_ms median={pick_med:.2} pick_to_close_ms median={close_med:.2} n={}{note}",
@@ -496,17 +483,15 @@ fn case_preview_card_dismiss_and_hover(ctx: &Ctx, pid: u32) -> Result<(), String
     Ok(())
 }
 
-fn read_clipboard_text(limit: Duration) -> Result<String, String> {
-    let end = Instant::now() + limit;
-    loop {
-        if let Some(t) = snip_output::read_text().filter(|s| !s.is_empty()) {
-            return Ok(t);
-        }
-        if Instant::now() >= end {
-            return Err("no text arrived on the clipboard".to_owned());
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    }
+pub(super) fn read_clipboard_text(limit: Duration) -> Result<String, String> {
+    let mut text = None;
+    wait::until(limit, "clipboard text", || {
+        text = snip_output::read_text().filter(|s| !s.is_empty());
+        text.is_some()
+    })
+    .ok()
+    .and(text)
+    .ok_or_else(|| "no text arrived on the clipboard".to_owned())
 }
 
 #[cfg(test)]

@@ -306,12 +306,7 @@ fn icon_rect(hwnd: HWND) -> Option<Rect> {
     };
     // SAFETY: `id` is a live, complete identifier of our own icon.
     let r = unsafe { Shell_NotifyIconGetRect(&id) }.ok()?;
-    (r.right > r.left && r.bottom > r.top).then_some(Rect {
-        left: r.left,
-        top: r.top,
-        right: r.right,
-        bottom: r.bottom,
-    })
+    (r.right > r.left && r.bottom > r.top).then_some(crate::frame::rect(r))
 }
 
 /// A right click on the icon: the foreground for this thread, as Windows asks before a
@@ -525,7 +520,7 @@ impl Drop for IconBitmaps {
 }
 
 /// A 32-bit, top-down `w` by `h` DIB's header.
-fn bgra_header(w: i32, h: i32) -> BITMAPINFO {
+pub fn bgra_header(w: i32, h: i32) -> BITMAPINFO {
     BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,

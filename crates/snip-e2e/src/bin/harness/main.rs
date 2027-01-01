@@ -78,7 +78,7 @@ mod wait;
 mod window;
 mod zones;
 
-use std::io::{BufReader, Write};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode};
 use std::time::{Duration, Instant};
@@ -103,6 +103,7 @@ const PROBE_TOLERANCE: i16 = 8;
 
 /// The overlay's window class.
 const OVERLAY: &str = "snip-overlay";
+const PIN: &str = "snip.pin";
 
 /// Whether Core shows the capture bar's Snip and Record switch: it does with `[recording]
 /// enabled`, which is on by default and which the harness's settings never turn off.
@@ -216,6 +217,24 @@ fn parse_args() -> Result<Args, String> {
     parse_args_from(std::env::args().skip(1))
 }
 
+fn whole_number(
+    flag: &str,
+    value: &str,
+    range: std::ops::RangeInclusive<u32>,
+) -> Result<u32, String> {
+    value
+        .parse()
+        .ok()
+        .filter(|n| range.contains(n))
+        .ok_or_else(|| {
+            if *range.start() == 1 {
+                format!("{flag} takes a whole number from 1")
+            } else {
+                format!("{flag} takes a whole number of ms up to {}", range.end())
+            }
+        })
+}
+
 /// [`parse_args`] on the arguments after the program's name.
 fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let command = it.next().ok_or(USAGE)?;
@@ -249,23 +268,11 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
     };
     let mut explicit_idle = false;
     while let Some(flag) = it.next() {
-        if flag == "--no-recorder" {
-            args.no_recorder = true;
-            continue;
-        }
-        if flag == "--unfocused" {
-            args.unfocused = true;
-            continue;
-        }
-        if flag == "--wide" {
-            args.wide = true;
-            continue;
-        }
-        if flag == "--grant-foreground" {
-            args.grant_foreground = true;
-            continue;
-        }
         let switch = match flag.as_str() {
+            "--no-recorder" => Some(&mut args.no_recorder),
+            "--unfocused" => Some(&mut args.unfocused),
+            "--wide" => Some(&mut args.wide),
+            "--grant-foreground" => Some(&mut args.grant_foreground),
             "--active" => Some(&mut args.soak.active),
             "--passive" => Some(&mut args.soak.passive),
             "--with-recording" => Some(&mut args.soak.with_recording),
@@ -284,34 +291,10 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
             "--dir" => args.dir = value.into(),
             "--out" => args.out = Some(value.into()),
             "--runs" => args.runs = value.parse().map_err(|_| "--runs takes a number")?,
-            "--seconds" => {
-                args.seconds = value
-                    .parse()
-                    .ok()
-                    .filter(|&s| s >= 1)
-                    .ok_or("--seconds takes a whole number from 1")?;
-            }
-            "--countdown-runs" => {
-                args.countdown_runs = value
-                    .parse()
-                    .ok()
-                    .filter(|&n| n >= 1)
-                    .ok_or("--countdown-runs takes a whole number from 1")?;
-            }
-            "--rounds" => {
-                args.memory_rounds = value
-                    .parse()
-                    .ok()
-                    .filter(|&n| n >= 1)
-                    .ok_or("--rounds takes a whole number from 1")?;
-            }
-            "--rest-seconds" => {
-                args.rest_seconds = value
-                    .parse()
-                    .ok()
-                    .filter(|&n| n >= 1)
-                    .ok_or("--rest-seconds takes a whole number from 1")?;
-            }
+            "--seconds" => args.seconds = whole_number(&flag, &value, 1..=u32::MAX)?,
+            "--countdown-runs" => args.countdown_runs = whole_number(&flag, &value, 1..=u32::MAX)?,
+            "--rounds" => args.memory_rounds = whole_number(&flag, &value, 1..=u32::MAX)?,
+            "--rest-seconds" => args.rest_seconds = whole_number(&flag, &value, 1..=u32::MAX)?,
             "--hours" => {
                 args.soak.hours = value
                     .parse()
@@ -320,11 +303,7 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
                     .ok_or("--hours takes a number above 0")?;
             }
             "--interval-minutes" => {
-                args.soak.interval_minutes = value
-                    .parse()
-                    .ok()
-                    .filter(|&m| m >= 1)
-                    .ok_or("--interval-minutes takes a whole number from 1")?;
+                args.soak.interval_minutes = whole_number(&flag, &value, 1..=u32::MAX)?
             }
             "--idle-minutes" => {
                 explicit_idle = true;
@@ -349,13 +328,7 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
                     _ => return Err("--trigger takes keys or uri".to_owned()),
                 };
             }
-            "--prefix-lead-ms" => {
-                args.prefix_lead_ms = value
-                    .parse()
-                    .ok()
-                    .filter(|&ms| ms <= 2000)
-                    .ok_or("--prefix-lead-ms takes a whole number of ms up to 2000")?;
-            }
+            "--prefix-lead-ms" => args.prefix_lead_ms = whole_number(&flag, &value, 0..=2000)?,
             "--region" => match value.as_str() {
                 "full" => args.full_screen = true,
                 "selection" => args.full_screen = false,
@@ -1070,17 +1043,7 @@ fn check_freeform(ctx: &Ctx, actual: &Bitmap, bounds: Rect) -> Result<(), String
 /// The screenshot file that appears in the Screenshots folder; checks its name, decodes it,
 /// and deletes it.
 fn take_saved_file(ctx: &Ctx) -> Result<Bitmap, String> {
-    let mut found = None;
-    sys::wait_for(Duration::from_secs(5), || {
-        found = std::fs::read_dir(&ctx.shots).ok().and_then(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .map(|e| e.path())
-                .find(|p| p.extension().is_some_and(|x| x == "png"))
-        });
-        found.is_some()
-    });
-    let path = found.ok_or("no file was saved")?;
+    let path = wait_saved_png(ctx).ok_or("no file was saved")?;
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1186,9 +1149,9 @@ fn keep_only_logs(dir: &Path) {
     }
     // Everything but `data\logs`: the captures, and `data\notifications` (their pictures).
     let logs = dir.join("data").join("logs");
-    for top in list_entries(dir) {
+    for top in list_files(dir) {
         if top.file_name().is_some_and(|n| n == "data") {
-            for entry in list_entries(&top) {
+            for entry in list_files(&top) {
                 if entry != logs {
                     remove_entry(&entry);
                 }
@@ -1201,13 +1164,6 @@ fn keep_only_logs(dir: &Path) {
         "harness: Facet's logs of the run are in {}",
         dir.join("data").join("logs").display()
     );
-}
-
-/// The entries of folder `dir`; none when it cannot be read.
-fn list_entries(dir: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(dir)
-        .map(|d| d.flatten().map(|e| e.path()).collect())
-        .unwrap_or_default()
 }
 
 /// Deletes the file or folder `path`.
@@ -1428,6 +1384,25 @@ fn trigger_at(ctx: &Ctx, pid: u32, expect_visible: bool, at: (i32, i32)) -> Resu
     Ok(())
 }
 
+fn freeform_circle((cx, cy): (i32, i32)) -> Result<Rect, String> {
+    let points: Vec<(i32, i32)> = (0..=60)
+        .map(|i| {
+            let a = f64::from(i) * std::f64::consts::TAU / 60.0;
+            (
+                cx + (120.0 * a.cos()).round() as i32,
+                cy + (120.0 * a.sin()).round() as i32,
+            )
+        })
+        .collect();
+    drag(&points)?;
+    Ok(Rect {
+        left: cx - 120,
+        top: cy - 120,
+        right: cx + 121,
+        bottom: cy + 121,
+    })
+}
+
 fn run_case(ctx: &Ctx, pid: u32, case: Case, quick_markup: bool) -> Result<(), String> {
     ctx.write_settings(case.setting(), quick_markup)?;
     wait_idle(pid);
@@ -1451,37 +1426,13 @@ fn run_case(ctx: &Ctx, pid: u32, case: Case, quick_markup: bool) -> Result<(), S
             ctx.virtual_bounds()
         }
         Case::FullScreen => p,
-        Case::Freeform => {
-            let (cx, cy) = at(300, 250);
-            let r = 120.0f64;
-            let points: Vec<(i32, i32)> = (0..=60)
-                .map(|i| {
-                    let a = f64::from(i) * std::f64::consts::TAU / 60.0;
-                    (
-                        cx + (r * a.cos()).round() as i32,
-                        cy + (r * a.sin()).round() as i32,
-                    )
-                })
-                .collect();
-            drag(&points)?;
-            Rect {
-                left: cx - 120,
-                top: cy - 120,
-                right: cx + 121,
-                bottom: cy + 121,
-            }
-        }
+        Case::Freeform => freeform_circle(at(300, 250))?,
     };
     if quick_markup {
         // The overlay has handled the release: the toolbar is up.
         sys::press_enter();
     }
-    if !sys::wait_for(Duration::from_secs(2), || {
-        !sys::any_visible(pid, "snip-overlay")
-    }) {
-        sys::press_key(0x1B);
-        return Err("the overlay did not close".to_owned());
-    }
+    file::wait_overlay_closed_within(pid, Duration::from_secs(2))?;
     let check = |b: &Bitmap| match case {
         Case::Freeform => check_freeform(ctx, b, expected),
         _ => check_rect(ctx, b, expected),
@@ -1507,12 +1458,7 @@ fn run_menu_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
     // The menu is at (200,200) of the screen; the selection holds it.
     trigger_and_wait_for_overlay(ctx, pid, true)?;
     drag(&line((150, 150), (649, 549)))?;
-    if !sys::wait_for(Duration::from_secs(2), || {
-        !sys::any_visible(pid, "snip-overlay")
-    }) {
-        sys::press_key(0x1B);
-        return Err("the overlay did not close".to_owned());
-    }
+    file::wait_overlay_closed_within(pid, Duration::from_secs(2))?;
     let clip = clipboard_picture(CLIPBOARD_LIMIT);
     let _ = take_saved_file(ctx);
     let clip = clip?;
@@ -1564,10 +1510,7 @@ fn run_pointer_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
         bottom: p.top + 320,
     };
     drag(&line((sel.left, sel.top), (sel.right - 1, sel.bottom - 1)))?;
-    if !sys::wait_for(Duration::from_secs(2), || !sys::any_visible(pid, OVERLAY)) {
-        sys::press_key(0x1B);
-        return Err("the overlay did not close".to_owned());
-    }
+    file::wait_overlay_closed_within(pid, Duration::from_secs(2))?;
     let clip = clipboard_picture(CLIPBOARD_LIMIT);
     let saved = take_saved_file(ctx)?;
     let clip = clip?;
@@ -1820,23 +1763,7 @@ fn run_markup_case(ctx: &Ctx, pid: u32, case: MarkupCase) -> Result<(), String> 
     let p = m.bounds;
     let at = |x: i32, y: i32| (p.left + x, p.top + y);
     let bounds = if freeform {
-        let (cx, cy) = at(300, 250);
-        let points: Vec<(i32, i32)> = (0..=60)
-            .map(|i| {
-                let a = f64::from(i) * std::f64::consts::TAU / 60.0;
-                (
-                    cx + (120.0 * a.cos()).round() as i32,
-                    cy + (120.0 * a.sin()).round() as i32,
-                )
-            })
-            .collect();
-        drag(&points)?;
-        Rect {
-            left: cx - 120,
-            top: cy - 120,
-            right: cx + 121,
-            bottom: cy + 121,
-        }
+        freeform_circle(at(300, 250))?
     } else {
         drag(&line(at(100, 100), at(499, 399)))?;
         Rect {
@@ -1864,12 +1791,7 @@ fn run_markup_case(ctx: &Ctx, pid: u32, case: MarkupCase) -> Result<(), String> 
         sys::press_ctrl(u16::from(b'Z'));
     }
     sys::press_ctrl(u16::from(b'C'));
-    if !sys::wait_for(Duration::from_secs(2), || {
-        !sys::any_visible(pid, "snip-overlay")
-    }) {
-        sys::press_key(0x1B);
-        return Err("the overlay did not close".to_owned());
-    }
+    file::wait_overlay_closed_within(pid, Duration::from_secs(2))?;
     let clip = clipboard_picture(CLIPBOARD_LIMIT);
     let saved = take_saved_file(ctx);
     let clip = clip?;
@@ -1937,17 +1859,10 @@ fn run_blur_case(ctx: &Ctx, pid: u32, look: snip_draw::BlurLook) -> Result<(), S
     use snip_render::ControlId;
     ctx.write_settings("rectangle", true)?;
     wait_idle(pid);
-    trigger_and_wait_for_overlay(ctx, pid, true)?;
+    let bounds = select_rectangle(ctx, pid)?;
     let m = ctx.primary().clone();
     let p = m.bounds;
     let at = |x: i32, y: i32| (p.left + x, p.top + y);
-    drag(&line(at(100, 100), at(499, 399)))?;
-    let bounds = Rect {
-        left: p.left + 100,
-        top: p.top + 100,
-        right: p.left + 500,
-        bottom: p.top + 400,
-    };
     // The overlay has handled the selection's release (and each click's below before the
     // next input): the toolbar is up, then Blur chosen, then its flyout open.
     sys::press_ctrl(u16::from(b'U'));
@@ -1985,12 +1900,7 @@ fn run_blur_case(ctx: &Ctx, pid: u32, look: snip_draw::BlurLook) -> Result<(), S
         bottom: p.top + 390,
     };
     sys::press_ctrl(u16::from(b'C'));
-    if !sys::wait_for(Duration::from_secs(2), || {
-        !sys::any_visible(pid, "snip-overlay")
-    }) {
-        sys::press_key(0x1B);
-        return Err("the overlay did not close".to_owned());
-    }
+    file::wait_overlay_closed_within(pid, Duration::from_secs(2))?;
     let clip = clipboard_picture(CLIPBOARD_LIMIT);
     let saved = take_saved_file(ctx);
     let check = |b: &Bitmap| check_blur(ctx, b, bounds, blur, look);
@@ -2103,7 +2013,6 @@ fn pick_colour(ctx: &Ctx, pid: u32, opened: (i32, i32), picked: (i32, i32)) -> R
     use snip_render::ControlId;
     trigger_at(ctx, pid, true, opened)?;
     let m = ctx.primary().clone();
-    let centre = |r: Rect| ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
     let mut bar = capture_bar_model(&m);
     let more = bar
         .controls
@@ -2113,8 +2022,8 @@ fn pick_colour(ctx: &Ctx, pid: u32, opened: (i32, i32), picked: (i32, i32)) -> R
         .rect;
     // Each click returns once the overlay has handled its release: the menu open, then the
     // picker on, then the colour fixed where the press was.
-    click(centre(more).0, centre(more).1)?;
-    let (mx, my) = centre(more);
+    click(centre_of(more).0, centre_of(more).1)?;
+    let (mx, my) = centre_of(more);
     bar.click(snip_geometry::Point { x: mx, y: my });
     let item = bar
         .menu
@@ -2123,7 +2032,7 @@ fn pick_colour(ctx: &Ctx, pid: u32, opened: (i32, i32), picked: (i32, i32)) -> R
         .find(|c| c.id == ControlId::ToolColorPicker)
         .ok_or("no Colour picker item")?
         .rect;
-    click(centre(item).0, centre(item).1)?;
+    click(centre_of(item).0, centre_of(item).1)?;
     let (px, py) = picked;
     click(px, py)?;
     let want_color = ctx.expected(px, py);
@@ -2136,7 +2045,7 @@ fn pick_colour(ctx: &Ctx, pid: u32, opened: (i32, i32), picked: (i32, i32)) -> R
         .ok_or("no value on the picker's bar")?
         .rect;
     let before = sys::clipboard_sequence();
-    click(centre(value).0, centre(value).1)?;
+    click(centre_of(value).0, centre_of(value).1)?;
     if !sys::wait_for(Duration::from_secs(2), || {
         !sys::any_visible(pid, "snip-overlay")
     }) {
@@ -2170,6 +2079,31 @@ fn pick_colour(ctx: &Ctx, pid: u32, opened: (i32, i32), picked: (i32, i32)) -> R
 const FILE_LIMIT: Duration = Duration::from_secs(5);
 const NO_FILE_WATCH: Duration = Duration::from_millis(1500);
 
+fn visible(pid: u32, class: &str) -> Option<isize> {
+    sys::visible_windows(pid, class).next()
+}
+
+fn open_tool<T>(
+    ctx: &Ctx,
+    pid: u32,
+    press: impl FnOnce() -> Result<T, &'static str>,
+) -> Result<T, String> {
+    sys::empty_clipboard();
+    let shown_before = ctx.log.mark();
+    ctx.ready_to_trigger()?;
+    let t = press()?;
+    wait::overlay(pid, Duration::from_secs(2))?;
+    ctx.log
+        .wait_for_more(OVERLAY_SHOWN, &shown_before, wait::LIMIT)?;
+    Ok(t)
+}
+
+fn close_visible(windows: impl IntoIterator<Item = isize>) {
+    for h in windows {
+        sys::close_window(h);
+    }
+}
+
 fn centre_of(r: Rect) -> (i32, i32) {
     ((r.left + r.right) / 2, (r.top + r.bottom) / 2)
 }
@@ -2200,11 +2134,10 @@ fn select_rectangle(ctx: &Ctx, pid: u32) -> Result<Rect, String> {
 }
 
 /// With Quick markup on and `bounds` selected: the Pen, and a line across the middle.
-fn draw_overlay_line(ctx: &Ctx, bounds: Rect) -> Result<(), String> {
+fn draw_overlay_line(ctx: &Ctx, bounds: Rect, missing: &str) -> Result<(), String> {
     let m = ctx.primary().clone();
     // The selection's release, then the pen's click, are handled before the next input.
-    let (px, py) = toolbar_button(&m, bounds, snip_render::ControlId::Pen)
-        .ok_or("no pen button on the toolbar")?;
+    let (px, py) = toolbar_button(&m, bounds, snip_render::ControlId::Pen).ok_or(missing)?;
     click(px, py)?;
     let y = bounds.top + 100;
     drag(&line((bounds.left + 50, y), (bounds.left + 350, y)))
@@ -2237,7 +2170,7 @@ fn run_escape_case(ctx: &Ctx, pid: u32, auto_save: bool) -> Result<(), String> {
     ctx.write_settings_with("rectangle", true, auto_save, false)?;
     wait_idle(pid);
     let bounds = select_rectangle(ctx, pid)?;
-    draw_overlay_line(ctx, bounds)?;
+    draw_overlay_line(ctx, bounds, "no pen button on the toolbar")?;
     let before = sys::clipboard_sequence();
     sys::press_key(0x1B);
     if !sys::wait_for(Duration::from_secs(2), || {
@@ -2258,14 +2191,9 @@ fn run_copied_line_no_file_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
     ctx.write_settings_with("rectangle", true, false, false)?;
     wait_idle(pid);
     let bounds = select_rectangle(ctx, pid)?;
-    draw_overlay_line(ctx, bounds)?;
+    draw_overlay_line(ctx, bounds, "no pen button on the toolbar")?;
     sys::press_ctrl(u16::from(b'C'));
-    if !sys::wait_for(Duration::from_secs(2), || {
-        !sys::any_visible(pid, "snip-overlay")
-    }) {
-        sys::press_key(0x1B);
-        return Err("the overlay did not close".to_owned());
-    }
+    file::wait_overlay_closed_within(pid, Duration::from_secs(2))?;
     let clip = clipboard_picture(CLIPBOARD_LIMIT)?;
     if clip.size != bounds.size() {
         return Err(format!("clipboard: size {:?}", clip.size));
@@ -2406,30 +2334,18 @@ fn close_editor(pid: u32, h: isize) -> Result<(), String> {
 /// The editor's client area on the screen, its scale and its command row (in screen
 /// pixels), laid out as the editor lays it out with no tool chosen.
 fn editor_row(ctx: &Ctx, h: isize) -> Result<(Rect, u32, snip_render::Bar), String> {
-    let client = rect_of(sys::client_rect(h).ok_or("the editor has no client area")?);
-    let (cx, cy) = centre_of(client);
-    let scale = ctx
-        .layout
-        .nearest(snip_geometry::Point { x: cx, y: cy })
-        .scale_percent;
-    let bar = snip_render::markup_toolbar(
-        snip_render::ToolbarKind::Editor,
-        scale,
-        snip_draw::Tool::Select,
-        &snip_draw::default_style(),
-        false,
-        false,
-        // The settings turn text on: Scan text, at rest, is on the row and moves the tools.
-        snip_render::TextTools::Off,
-        snip_render::RecordAction::Hidden,
-    );
-    let row =
-        snip_render::command_row(&bar, client.width() as i32).translate(client.left, client.top);
-    Ok((client, scale, row))
+    editor::editor_row_with(ctx, h, snip_render::TextTools::Off)
 }
 
 fn row_button(row: &snip_render::Bar, id: snip_render::ControlId) -> Result<Rect, String> {
-    row.controls
+    control_rect(&row.controls, id)
+}
+
+fn control_rect(
+    controls: &[snip_render::Control],
+    id: snip_render::ControlId,
+) -> Result<Rect, String> {
+    controls
         .iter()
         .find(|c| c.id == id)
         .map(|c| c.rect)
@@ -2526,14 +2442,7 @@ fn run_card_editor_case(ctx: &Ctx, pid: u32, auto_save: bool) -> Result<(), Stri
     let bounds = select_rectangle(ctx, pid)?;
     let released = Instant::now();
     let name = if auto_save {
-        let mut found = None;
-        sys::wait_for(FILE_LIMIT, || {
-            found = list_files(&ctx.shots)
-                .into_iter()
-                .find(|p| p.extension().is_some_and(|x| x == "png"));
-            found.is_some()
-        });
-        let path = found.ok_or("no file was saved at capture time")?;
+        let path = wait_saved_png(ctx).ok_or("no file was saved at capture time")?;
         println!(
             "     the file was there {:.0} ms after the release",
             released.elapsed().as_secs_f64() * 1000.0
@@ -2706,24 +2615,23 @@ fn bench(args: &Args) -> Result<bool, String> {
     }
     print!("{text}");
     let out = args.out.clone().ok_or("bench needs --out")?;
-    if let Some(dir) = out.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    }
-    let mut f =
-        std::fs::File::create(&out).map_err(|e| format!("create {}: {e}", out.display()))?;
-    f.write_all(text.as_bytes())
-        .map_err(|e| format!("write {}: {e}", out.display()))?;
+    smooth::write_report(&out, &text, "create")?;
     println!("written to {}", out.display());
     Ok(passed)
 }
 
-fn validate_bench(args: &Args) -> Result<(), String> {
-    args.out.as_ref().ok_or("bench needs --out")?;
+fn refuse_running(key: &str) -> Result<(), String> {
     if let Some((exe, _)) = sys::find_core() {
         return Err(format!(
-            "{exe} runs: its hook would take the key. Quit it first."
+            "{exe} runs: its hook would take the {key}. Quit it first."
         ));
     }
+    Ok(())
+}
+
+fn validate_bench(args: &Args) -> Result<(), String> {
+    args.out.as_ref().ok_or("bench needs --out")?;
+    refuse_running("key")?;
     if args.grant_foreground && (args.unfocused || args.snipping_tool || args.full_screen) {
         return Err(
             "--grant-foreground needs Facet opening focused over the pattern (no --unfocused, \
@@ -2935,7 +2843,6 @@ fn bench_runs(args: &Args, ctx: Ctx, snip: Option<Proc>) -> Result<(String, bool
         shown_ms.extend(core_shown);
         let cold_warm = field(&captured, "cold_warm_ms");
         cold_warm_ms.extend(cold_warm);
-        let show = |v: Option<f64>| v.map_or("none".to_owned(), |v| format!("{v:.2}"));
         println!(
             "run={run} overlay_ms={o:.2} clipboard_ms={} show_windows_ms={} take_foreground_ms={} \
              activated={} shown_ms={} warm_sessions={} cold_sessions={} cold_warm_ms={} freeze_warm={} \
@@ -2987,10 +2894,6 @@ fn bench_runs(args: &Args, ctx: Ctx, snip: Option<Proc>) -> Result<(String, bool
             }
         ),
     ];
-    let stat = |name: &str, v: &[f64]| match median_p95(v) {
-        Some((m, p95)) => format!("{name} median={m:.2} p95={p95:.2} n={}", v.len()),
-        None => format!("{name} no values"),
-    };
     lines.push(format!(
         "{} missed={missed}",
         stat("key_to_overlay_ms", &overlay_ms)
@@ -3038,6 +2941,17 @@ const CAPTURE_SHOWN: &[&str] = &["capture: overlay ", "shown_ms="];
 
 /// The line Core logs for each monitor's freeze (`warm`, `first_frame_ms`).
 const FREEZE_TIMING: &[&str] = &["overlay freeze timing"];
+
+fn show(v: Option<f64>) -> String {
+    v.map_or("none".to_owned(), |v| format!("{v:.2}"))
+}
+
+fn stat(name: &str, v: &[f64]) -> String {
+    match median_p95(v) {
+        Some((m, p95)) => format!("{name} median={m:.2} p95={p95:.2} n={}", v.len()),
+        None => format!("{name} no values"),
+    }
+}
 
 /// The word after ` key=` in a log line (`warm=true`), if any.
 fn log_word<'a>(line: &'a str, key: &str) -> Option<&'a str> {
@@ -3109,10 +3023,7 @@ const AFTER_CONFIRM: &[&str] = &["capture: after confirm"];
 
 /// The number after `key=` in a log line (tracing writes `key=1.25`), if any.
 fn log_number(line: &str, key: &str) -> Option<f64> {
-    let at = line.find(&format!(" {key}="))? + key.len() + 2;
-    let rest = &line[at..];
-    let end = rest.find([' ', ',']).unwrap_or(rest.len());
-    rest[..end].parse().ok()
+    log_word(line, key)?.parse().ok()
 }
 
 /// `bench --region full`: `args.runs` plain PrtScn presses over the pattern, each taking
@@ -3172,7 +3083,6 @@ fn full_screen_runs(args: &Args, ctx: &Ctx, pid: u32) -> Result<(String, bool), 
             .ok();
         let r = line.as_deref().and_then(|l| log_number(l, "read_ms"));
         let k = line.as_deref().and_then(|l| log_number(l, "copy_ms"));
-        let show = |v: Option<f64>| v.map_or("none".to_owned(), |v| format!("{v:.2}"));
         println!(
             "run={run} clipboard_ms={} saved_ms={} read_ms={} copy_ms={}",
             show(c),
@@ -3189,10 +3099,6 @@ fn full_screen_runs(args: &Args, ctx: &Ctx, pid: u32) -> Result<(String, bool), 
         copy_ms.extend(k);
     }
     clean_screenshots(&ctx.shots);
-    let stat = |name: &str, v: &[f64]| match median_p95(v) {
-        Some((m, p95)) => format!("{name} median={m:.2} p95={p95:.2} n={}", v.len()),
-        None => format!("{name} no values"),
-    };
     let vb = ctx.virtual_bounds();
     let mut lines = vec![
         header,
@@ -3257,6 +3163,20 @@ fn idle(pid: u32, minutes: u32) -> Vec<String> {
         ));
     }
     lines
+}
+
+fn wait_saved_png(ctx: &Ctx) -> Option<PathBuf> {
+    let mut found = None;
+    sys::wait_for(FILE_LIMIT, || {
+        found = std::fs::read_dir(&ctx.shots).ok().and_then(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .find(|p| p.extension().is_some_and(|x| x == "png"))
+        });
+        found.is_some()
+    });
+    found
 }
 
 fn list_files(dir: &Path) -> Vec<PathBuf> {
@@ -3481,7 +3401,7 @@ mod tests {
     }
 
     fn walk(dir: &Path) -> Vec<PathBuf> {
-        list_entries(dir)
+        list_files(dir)
             .into_iter()
             .flat_map(|p| if p.is_dir() { walk(&p) } else { vec![p] })
             .collect()

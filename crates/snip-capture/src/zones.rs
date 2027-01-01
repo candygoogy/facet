@@ -152,15 +152,6 @@ impl ChildState {
     }
 }
 
-fn is_chrome_renderer(h: HWND) -> bool {
-    const NAME: &str = "Chrome_RenderWidgetHostHWND";
-    // Room beyond NAME.len() (27) so a longer class sharing the prefix is not truncated to it.
-    let mut buf = [0u16; 32];
-    // SAFETY: the stack buffer is valid for its slice length.
-    let n = unsafe { GetClassNameW(h, &mut buf) };
-    n > 0 && buf[..n as usize].iter().copied().eq(NAME.encode_utf16())
-}
-
 unsafe extern "system" fn collect_child(h: HWND, data: LPARAM) -> BOOL {
     // SAFETY: `data` is the `&mut ChildState` that `collect_children` passed, alive during the
     // enumeration and used by nothing else meanwhile.
@@ -175,7 +166,7 @@ unsafe extern "system" fn collect_child(h: HWND, data: LPARAM) -> BOOL {
         // SAFETY: plain read-only query on the enumerated child handle.
         || unsafe { GetWindowLongW(h, GWL_STYLE) as u32 },
         || window_rect(h),
-        || is_chrome_renderer(h),
+        || snip_win::class_is(h, &["Chrome_RenderWidgetHostHWND"]),
     );
     BOOL(1)
 }
@@ -270,7 +261,38 @@ struct Job {
     ahead: bool,
 }
 
+fn send_job(worker: &Sender<Job>, job: Job, progress: &Progress) -> bool {
+    if worker.send(job).is_err() {
+        progress.worker_lost.store(true, Ordering::Relaxed);
+        return false;
+    }
+    true
+}
+
 impl Job {
+    fn new(
+        stage: Stage,
+        session: u64,
+        id: u64,
+        window: Rect,
+        wake: Option<Wake>,
+        reads: Arc<Reads>,
+    ) -> Self {
+        Self {
+            frame: None,
+            reads,
+            stage,
+            pointer: None,
+            session,
+            id,
+            window,
+            wake,
+            picture: None,
+            recompose: None,
+            ahead: false,
+        }
+    }
+
     fn current(&self) -> bool {
         if let Some(frame) = self.frame {
             return still_at(self.id, frame);
@@ -945,26 +967,23 @@ impl ZoneSource {
                 .get()
                 .and_then(|frames| frames.get(&id))
                 .copied(),
-            reads: entry.reads.clone(),
-            stage,
             pointer: p,
-            session,
-            id,
-            window,
-            wake: wake.clone(),
-            recompose: None,
-            picture: None,
-            ahead: false,
+            ..Job::new(
+                stage,
+                session,
+                id,
+                window,
+                wake.clone(),
+                entry.reads.clone(),
+            )
         };
         if entry.children == State::NotAsked {
             entry.children = State::Waiting;
-            if self
-                .children
-                .send(job(Stage::Children, &self.wake))
-                .is_err()
-            {
-                self.progress.worker_lost.store(true, Ordering::Relaxed);
-            }
+            send_job(
+                &self.children,
+                job(Stage::Children, &self.wake),
+                &self.progress,
+            );
         }
         let ahead = entry.parts == State::Waiting && entry.parts_ahead;
         if let Some(page) = entry.page {
@@ -973,17 +992,13 @@ impl ZoneSource {
             }
             if entry.parts != State::Waiting {
                 entry.parts = State::Waiting;
-                if self.parts.send(job(Stage::Browser, &self.wake)).is_err() {
-                    self.progress.worker_lost.store(true, Ordering::Relaxed);
-                }
+                send_job(&self.parts, job(Stage::Browser, &self.wake), &self.progress);
             }
         } else if entry.parts == State::NotAsked || ahead || entry.retry_on_hover {
             entry.parts = State::Waiting;
             entry.parts_ahead = false;
             entry.retry_on_hover = false;
-            if self.parts.send(job(Stage::Parts, &self.wake)).is_err() {
-                self.progress.worker_lost.store(true, Ordering::Relaxed);
-            }
+            send_job(&self.parts, job(Stage::Parts, &self.wake), &self.progress);
         }
         None
     }
@@ -1004,29 +1019,25 @@ impl ZoneSource {
         }
         entry.parts = State::Waiting;
         entry.parts_ahead = true;
-        if self
-            .parts
-            .send(Job {
-                frame: self
-                    .frames
-                    .get()
-                    .and_then(|frames| frames.get(&id))
-                    .copied(),
-                reads: entry.reads.clone(),
-                stage: Stage::Parts,
-                pointer: None,
-                session: self.session.load(Ordering::Relaxed),
+        let frame = self
+            .frames
+            .get()
+            .and_then(|frames| frames.get(&id))
+            .copied();
+        let reads = entry.reads.clone();
+        let job = Job {
+            frame,
+            ahead: true,
+            ..Job::new(
+                Stage::Parts,
+                self.session.load(Ordering::Relaxed),
                 id,
                 window,
-                wake: self.wake.clone(),
-                recompose: None,
-                picture: None,
-                ahead: true,
-            })
-            .is_err()
-        {
-            self.progress.worker_lost.store(true, Ordering::Relaxed);
-        }
+                self.wake.clone(),
+                reads,
+            )
+        };
+        send_job(&self.parts, job, &self.progress);
     }
 
     /// Only after both native results, once per window in this session.
@@ -1080,16 +1091,16 @@ impl ZoneSource {
             self.request(id, window);
             return;
         }
-        let job = Job {
-            frame: None,
-            reads: Arc::default(),
-            stage: Stage::Panels,
-            pointer: None,
-            session: self.session.load(Ordering::Relaxed),
+        let reads = Arc::default();
+        let job = Job::new(
+            Stage::Panels,
+            self.session.load(Ordering::Relaxed),
             id,
-            window: entry.window,
-            wake: self.wake.clone(),
-            recompose: None,
+            entry.window,
+            self.wake.clone(),
+            reads,
+        );
+        let job = Job {
             picture: Some(PanelJob {
                 grid: Arc::clone(grid),
                 bounds,
@@ -1097,12 +1108,11 @@ impl ZoneSource {
                 native: native.clone(),
                 cards: Vec::new(),
             }),
-            ahead: false,
+            ..job
         };
-        entry.panels = if self.children.send(job).is_ok() {
+        entry.panels = if send_job(&self.children, job, &self.progress) {
             State::Waiting
         } else {
-            self.progress.worker_lost.store(true, Ordering::Relaxed);
             State::Done
         };
     }
@@ -1213,16 +1223,16 @@ impl ZoneSource {
         if !self.needs_cards() {
             return;
         }
+        let reads = Arc::default();
+        let job = Job::new(
+            Stage::Cards,
+            self.session.load(Ordering::Relaxed),
+            0,
+            Rect::default(),
+            self.wake.clone(),
+            reads,
+        );
         let job = Job {
-            frame: None,
-            reads: Arc::default(),
-            stage: Stage::Cards,
-            pointer: None,
-            session: self.session.load(Ordering::Relaxed),
-            id: 0,
-            window: Rect::default(),
-            wake: self.wake.clone(),
-            recompose: None,
             picture: Some(PanelJob {
                 grid: Arc::clone(grid),
                 bounds,
@@ -1230,12 +1240,11 @@ impl ZoneSource {
                 native: PanelNative::default(),
                 cards: self.cards.clone(),
             }),
-            ahead: false,
+            ..job
         };
-        self.cards_state = if self.children.send(job).is_ok() {
+        self.cards_state = if send_job(&self.children, job, &self.progress) {
             State::Waiting
         } else {
-            self.progress.worker_lost.store(true, Ordering::Relaxed);
             State::Done
         };
     }
@@ -1591,22 +1600,18 @@ impl ZoneSource {
             {
                 layout.native = native.clone();
                 let job = Job {
-                    frame: None,
-                    reads: entry.reads.clone(),
-                    stage: Stage::Panels,
-                    pointer: None,
-                    session: done.session,
-                    id: done.id,
-                    window: done.window,
-                    wake: self.wake.clone(),
-                    picture: None,
                     recompose: Some(layout),
-                    ahead: false,
+                    ..Job::new(
+                        Stage::Panels,
+                        done.session,
+                        done.id,
+                        done.window,
+                        self.wake.clone(),
+                        entry.reads.clone(),
+                    )
                 };
-                if self.children.send(job).is_ok() {
+                if send_job(&self.children, job, &self.progress) {
                     entry.panels = State::Waiting;
-                } else {
-                    self.progress.worker_lost.store(true, Ordering::Relaxed);
                 }
             }
         }
@@ -2025,16 +2030,15 @@ impl BrowserPage {
 fn queue_browser(ahead: &mut VecDeque<Job>, page: &Job) {
     ahead.push_front(Job {
         frame: page.frame,
-        reads: page.reads.clone(),
-        stage: Stage::Browser,
-        pointer: None,
-        session: page.session,
-        id: page.id,
-        window: page.window,
-        wake: page.wake.clone(),
-        recompose: None,
-        picture: None,
         ahead: true,
+        ..Job::new(
+            Stage::Browser,
+            page.session,
+            page.id,
+            page.window,
+            page.wake.clone(),
+            page.reads.clone(),
+        )
     });
 }
 
@@ -3842,17 +3846,8 @@ mod tests {
 
     fn test_parts_job(id: u64, window: Rect, ahead: bool) -> Job {
         Job {
-            frame: None,
-            reads: Arc::default(),
-            stage: Stage::Parts,
-            pointer: None,
-            session: 0,
-            id,
-            window,
-            wake: None,
-            recompose: None,
-            picture: None,
             ahead,
+            ..Job::new(Stage::Parts, 0, id, window, None, Arc::default())
         }
     }
 

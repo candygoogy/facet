@@ -68,16 +68,7 @@ fn main() -> ExitCode {
         ["quick"] => report(check(true).map(|()| {
             println!("xtask: quick checks passed. Run cargo xtask check before committing.");
         })),
-        ["check"] => match check(false) {
-            Ok(()) => {
-                println!("xtask: all checks passed");
-                ExitCode::SUCCESS
-            }
-            Err(message) => {
-                eprintln!("xtask: {message}");
-                ExitCode::FAILURE
-            }
-        },
+        ["check"] => report(check(false).map(|()| println!("xtask: all checks passed"))),
         ["licences"] => report(workspace_root().and_then(|root| {
             let metadata = cargo_metadata_value(&cargo(), &root)?;
             check_licences(&metadata)
@@ -94,34 +85,23 @@ fn main() -> ExitCode {
             report(workspace_root().and_then(|root| scan_shipped(&root, Path::new(dir))))
         }
         ["bench-diff", rest @ ..] => report(bench_diff::run(&to_strings(rest))),
-        ["e2e", rest @ ..] => report(workspace_root().and_then(|root| {
-            e2e::e2e(
-                &cargo(),
-                &root,
-                &rest.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-            )
-        })),
-        ["bench", rest @ ..] => report(workspace_root().and_then(|root| {
-            bench::bench(
-                &cargo(),
-                &root,
-                &rest.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-            )
-        })),
-        ["smooth", rest @ ..] => report(workspace_root().and_then(|root| {
-            smooth::smooth(
-                &cargo(),
-                &root,
-                &rest.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-            )
-        })),
+        ["e2e", rest @ ..] => {
+            report(workspace_root().and_then(|root| e2e::e2e(&cargo(), &root, &to_strings(rest))))
+        }
+        ["bench", rest @ ..] => report(
+            workspace_root().and_then(|root| bench::bench(&cargo(), &root, &to_strings(rest))),
+        ),
+        ["smooth", rest @ ..] => report(
+            workspace_root()
+                .and_then(|root| smooth::COMMAND.run(&cargo(), &root, &to_strings(rest))),
+        ),
         ["rec-test", rest @ ..] => report(
             workspace_root()
-                .and_then(|root| rec_test::rec_test(&cargo(), &root, &to_strings(rest))),
+                .and_then(|root| rec_test::COMMAND.run(&cargo(), &root, &to_strings(rest))),
         ),
-        ["soak", rest @ ..] => {
-            report(workspace_root().and_then(|root| soak::soak(&cargo(), &root, &to_strings(rest))))
-        }
+        ["soak", rest @ ..] => report(
+            workspace_root().and_then(|root| soak::COMMAND.run(&cargo(), &root, &to_strings(rest))),
+        ),
         ["hidden", rest @ ..] => report(
             workspace_root().and_then(|root| hidden::hidden(&cargo(), &root, &to_strings(rest))),
         ),
@@ -236,7 +216,7 @@ fn check(quick: bool) -> Result<(), String> {
         println!("xtask: {label}");
         let started = Instant::now();
         let result = match step {
-            Step::Cargo(args) => run_cargo(&cargo, &root, args),
+            Step::Cargo(args) => e2e::run_build(&cargo, &root, args, None),
             Step::Tests => run_tests(&cargo, &root, quick),
             Step::Licences => {
                 cached_metadata(&mut metadata_cache, || cargo_metadata_value(&cargo, &root))
@@ -324,7 +304,7 @@ fn run_tests(cargo: &OsString, root: &Path, quick: bool) -> Result<(), String> {
         CARGO_TEST
     };
     if !quick {
-        return run_cargo(cargo, root, runner);
+        return e2e::run_build(cargo, root, runner, None);
     }
 
     let list = Command::new(cargo)
@@ -348,7 +328,7 @@ fn run_tests(cargo: &OsString, root: &Path, quick: bool) -> Result<(), String> {
         "xtask: quick leaves out {} tests that can register global shortcuts. cargo xtask check runs them.",
         GLOBAL_SHORTCUT_TESTS.len()
     );
-    run_cargo(cargo, root, &args)
+    e2e::run_build(cargo, root, &args, None)
 }
 
 /// The workspace root: the parent of this crate's directory.
@@ -362,19 +342,6 @@ fn workspace_root() -> Result<PathBuf, String> {
 /// The cargo that started us, so the pinned toolchain is used throughout.
 fn cargo() -> OsString {
     std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"))
-}
-
-fn run_cargo(cargo: &OsString, root: &Path, args: &[&str]) -> Result<(), String> {
-    let status = Command::new(cargo)
-        .args(args)
-        .current_dir(root)
-        .status()
-        .map_err(|e| format!("cannot run `cargo {}`: {e}", args.join(" ")))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("`cargo {}` exited with {status}", args.join(" ")))
-    }
 }
 
 /// The one platform snip is built for. The licence check covers the packages built for

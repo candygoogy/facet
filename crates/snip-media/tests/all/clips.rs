@@ -4,10 +4,11 @@
 #![allow(clippy::unwrap_used)]
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use snip_geometry::Size;
-use snip_media::GraphicsDevice;
 use snip_media::marks::{TONE_HZ, TONE_MS, draw_marks};
+use snip_media::{GraphicsDevice, SourceFrame, VideoWriter, time_of};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Texture2D,
@@ -15,6 +16,29 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 
 const FPS: usize = 60;
+
+pub(super) fn write_paced(
+    writer: &mut VideoWriter,
+    start: Instant,
+    frames: u64,
+    size: Size,
+    picture: impl Fn(u64) -> ID3D11Texture2D,
+    sound: impl Fn(u64) -> Vec<f32>,
+) {
+    for n in 0..frames {
+        let t = time_of(n, FPS as u8);
+        let due = start + Duration::from_nanos(t as u64 * 100);
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        let frame = SourceFrame {
+            texture: picture(n),
+            capture_time: t,
+            content_size: size,
+        };
+        writer.write_frame(&frame, t).unwrap();
+        writer.write_audio(&sound(n), t).unwrap();
+    }
+}
+
 const RATE: usize = 48_000;
 
 /// A file in the scratch folder, deleted (with any temporaries beside it) when dropped.

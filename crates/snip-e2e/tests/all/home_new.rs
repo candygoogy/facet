@@ -10,7 +10,6 @@
 //! The test runs per-monitor DPI aware, as Facet does, so rectangles, the click and the
 //! picture are all in physical pixels.
 
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -112,26 +111,6 @@ fn button_centre(hwnd: isize, name: &str) -> Option<(i32, i32)> {
         at.is_some()
     });
     at
-}
-
-#[allow(
-    clippy::unwrap_used,
-    reason = "a desktop test's helper: a bad file fails the test"
-)]
-fn decode(path: &Path) -> (u32, u32, Vec<u8>) {
-    let file = std::fs::File::open(path).unwrap();
-    let mut decoder =
-        png::Decoder::new_with_limits(BufReader::new(file), png::Limits { bytes: 1 << 30 });
-    decoder.set_transformations(png::Transformations::normalize_to_color8());
-    let mut reader = decoder.read_info().unwrap();
-    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
-    let info = reader.next_frame(&mut buf).unwrap();
-    let samples = info.color_type.samples();
-    let mut rgb = Vec::with_capacity(info.width as usize * info.height as usize * 3);
-    for px in buf[..info.buffer_size()].chunks(samples) {
-        rgb.extend_from_slice(&px[..3]);
-    }
-    (info.width, info.height, rgb)
 }
 
 #[test]
@@ -266,7 +245,8 @@ fn homes_new_leaves_home_out_of_the_picture() {
             sys::process_running(ui)
         )
     });
-    let (w, h, rgb) = decode(&saved);
+    let bitmap = snip_output::encode::decode_png(&std::fs::read(&saved).unwrap()).unwrap();
+    let (w, h) = (bitmap.size.w, bitmap.size.h);
     // The picture's origin: the virtual desktop when it is that big, else the monitor of
     // Home whose size it has.
     let (ox, oy) = if (w, h) == (vb.width() as u32, vb.height() as u32) {
@@ -284,10 +264,10 @@ fn homes_new_leaves_home_out_of_the_picture() {
         let (mut all, mut off) = (0u64, 0u64);
         for y in y0.max(oy)..y1.min(oy + h as i32) {
             for x in x0.max(ox)..x1.min(ox + w as i32) {
-                let i = (((y - oy) as usize) * w as usize + (x - ox) as usize) * 3;
+                let i = (((y - oy) as usize) * w as usize + (x - ox) as usize) * 4;
                 let e = pattern_pixel((x - vb.left) as u32, (y - vb.top) as u32);
                 all += 1;
-                if rgb[i] != e[2] || rgb[i + 1] != e[1] || rgb[i + 2] != e[0] {
+                if bitmap.bgra[i..i + 3] != e[..3] {
                     off += 1;
                 }
             }
@@ -309,9 +289,6 @@ fn homes_new_leaves_home_out_of_the_picture() {
     sys::wait_for(Duration::from_secs(5), || {
         !sys::process_running(core.0.id())
     });
-    if sys::process_running(ui) {
-        sys::end_process_and_wait(ui, 1, Duration::from_secs(3));
-    }
     drop(leftovers);
     drop(core);
     drop(pattern);

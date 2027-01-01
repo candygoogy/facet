@@ -21,9 +21,6 @@ use windows::core::Interface;
 
 use crate::device::{GraphicsDevice, MediaError, dev_err};
 
-/// scRGB 1.0 in nits.
-const SCRGB_ONE_NITS: f32 = 80.0;
-
 /// The two shaders of `convert.hlsl`, compiled (`vs_4_0` and `ps_4_0`, optimisation level 3)
 /// and embedded: compiling at run time took `d3dcompiler_47.dll` (~4.5 MB) into every start
 /// of facet-video. Aligned to four bytes, as the compiler's own blobs are.
@@ -44,16 +41,6 @@ struct Params {
     src_end: [f32; 2],
     white: f32,
     filtered: f32,
-}
-
-/// The scRGB value that is SDR white for `sdr_white_nits`; a value that is not a positive
-/// number counts as 80 nits, as in `snip_capture::scrgb_to_srgb8`.
-pub(crate) fn white_scale(sdr_white_nits: f32) -> f32 {
-    if sdr_white_nits.is_finite() && sdr_white_nits > 0.0 {
-        sdr_white_nits / SCRGB_ONE_NITS
-    } else {
-        1.0
-    }
 }
 
 /// RAII guard that acquires `ID3D11Multithread::Enter` and swaps in an isolated
@@ -243,7 +230,7 @@ impl Converter {
             dst_origin: [dst_area.left as f32, dst_area.top as f32],
             src_size: [src_size.0 as f32, src_size.1 as f32],
             src_end: [src_area.right as f32, src_area.bottom as f32],
-            white: sdr_white_nits.map_or(0.0, white_scale),
+            white: sdr_white_nits.map_or(0.0, snip_capture::white_scale),
             filtered: if scaled { 1.0 } else { 0.0 },
         };
         let viewport = D3D11_VIEWPORT {
@@ -363,14 +350,6 @@ mod tests {
     use windows::core::{PCSTR, s};
 
     use super::*;
-
-    #[test]
-    fn white_scale_follows_the_oracle() {
-        assert_eq!(white_scale(80.0), 1.0);
-        assert_eq!(white_scale(200.0), 2.5);
-        assert_eq!(white_scale(0.0), 1.0);
-        assert_eq!(white_scale(f32::NAN), 1.0);
-    }
 
     /// The embedded bytecode is `convert.hlsl` compiled now, by the same compiler and flags
     /// the product used before it embedded it. After a change to the source, run this test

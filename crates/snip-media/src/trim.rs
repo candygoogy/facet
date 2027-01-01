@@ -11,23 +11,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use crate::verify::{picture_layout, reader_duration};
 use snip_geometry::Size;
-use snip_geometry::video::uses_hardware_encoder;
+use snip_geometry::video::{even_size, uses_hardware_encoder};
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, IMF2DBuffer2, IMFMediaBuffer,
     IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader, MF_E_INVALIDSTREAMNUMBER,
     MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
-    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG2_PROFILE,
-    MF_MT_SUBTYPE, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_MAJOR_TYPE,
+    MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
     MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
-    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
-    MF_SOURCE_READERF_ERROR, MF_TRANSCODE_CONTAINERTYPE, MF2DBuffer_LockFlags_Read,
-    MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFMediaType_Audio, MFMediaType_Video, MFSampleExtension_CleanPoint,
-    MFTranscodeContainerType_MPEG4, MFVideoFormat_H264, MFVideoFormat_NV12,
-    eAVEncH264VProfile_High,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_TRANSCODE_CONTAINERTYPE,
+    MF2DBuffer_LockFlags_Read, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Audio, MFMediaType_Video,
+    MFSampleExtension_CleanPoint, MFTranscodeContainerType_MPEG4, MFVideoFormat_H264,
+    MFVideoFormat_NV12, eAVEncH264VProfile_High,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::{GUID, HSTRING, Interface};
@@ -690,12 +689,8 @@ fn stored_h264(reader: &IMFSourceReader) -> Result<Option<(IMFMediaType, u8, Tic
         let Some(fps) = fps_from_ratio((rate >> 32) as u32, rate as u32) else {
             return Ok(None);
         };
-        let duration = reader
-            .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
-            .ok()
-            .and_then(|v| u64::try_from(&v).ok())
-            .and_then(|d| Ticks::try_from(d).ok())
-            .ok_or(MediaError::Unsupported("the clip has no duration"))?;
+        let duration =
+            reader_duration(reader).ok_or(MediaError::Unsupported("the clip has no duration"))?;
         Ok(Some((native, fps, duration)))
     }
 }
@@ -1088,26 +1083,8 @@ struct Frame {
 
 /// Reads the display aperture (or full frame size) from a video media type, rounded down to even.
 fn even_shown_size(t: &IMFMediaType) -> Option<Size> {
-    // SAFETY: plain getters on a live media type.
-    unsafe {
-        let s = t.GetUINT64(&MF_MT_FRAME_SIZE).ok()?;
-        let full = Size {
-            w: (s >> 32) as u32,
-            h: s as u32,
-        };
-        let mut area = [0u8; 16];
-        let shown = match t.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut area, None) {
-            Ok(()) => Size {
-                w: u32::from_le_bytes([area[8], area[9], area[10], area[11]]).min(full.w),
-                h: u32::from_le_bytes([area[12], area[13], area[14], area[15]]).min(full.h),
-            },
-            Err(_) => full,
-        };
-        Some(Size {
-            w: shown.w & !1,
-            h: shown.h & !1,
-        })
-    }
+    let (_, shown, _) = picture_layout(t).ok()?;
+    Some(even_size(shown))
 }
 
 /// Returns `true` when `buf` has COM reference count 1, meaning neither a queued `ReadyFrame`
@@ -1169,11 +1146,7 @@ impl VideoIn {
             let fps = fps_from_ratio((rate >> 32) as u32, rate as u32)
                 .ok_or(MediaError::Unsupported("the clip has no frame rate"))?;
             let bitrate = native.GetUINT32(&MF_MT_AVG_BITRATE).unwrap_or(0);
-            let duration = reader
-                .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
-                .ok()
-                .and_then(|v| u64::try_from(&v).ok())
-                .and_then(|d| Ticks::try_from(d).ok())
+            let duration = reader_duration(&reader)
                 .ok_or(MediaError::Unsupported("the clip has no duration"))?;
             let t = MFCreateMediaType().map_err(mf("MFCreateMediaType"))?;
             t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
@@ -1243,11 +1216,7 @@ impl VideoIn {
                 None => *self.layout.insert(self.current_layout()?),
             };
             if self.out == Size::default() {
-                let (_, shown, _) = layout;
-                self.out = Size {
-                    w: shown.w & !1,
-                    h: shown.h & !1,
-                };
+                self.out = even_size(layout.1);
                 if self.out.w == 0 || self.out.h == 0 {
                     return Err(MediaError::Unsupported("the clip's picture is empty"));
                 }
@@ -1264,28 +1233,13 @@ impl VideoIn {
     /// The current type's layout. The type can change after the first frame (the decoder
     /// learns the real size); the reader flags the sample that brings the new type.
     fn current_layout(&self) -> Result<Layout, MediaError> {
-        // SAFETY: plain getters on a live reader and type; the blob fits `area`.
+        // SAFETY: the source reader is live.
         unsafe {
             let t = self
                 .reader
                 .GetCurrentMediaType(VIDEO)
                 .map_err(mf("GetCurrentMediaType"))?;
-            let s = t.GetUINT64(&MF_MT_FRAME_SIZE).map_err(mf("frame size"))?;
-            let full = Size {
-                w: (s >> 32) as u32,
-                h: s as u32,
-            };
-            // MFVideoArea: two MFOffsets (4 bytes each), then the area's width and height.
-            let mut area = [0u8; 16];
-            let shown = match t.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut area, None) {
-                Ok(()) => Size {
-                    w: u32::from_le_bytes([area[8], area[9], area[10], area[11]]).min(full.w),
-                    h: u32::from_le_bytes([area[12], area[13], area[14], area[15]]).min(full.h),
-                },
-                Err(_) => full,
-            };
-            let stride = t.GetUINT32(&MF_MT_DEFAULT_STRIDE).ok().map(|v| v as i32);
-            Ok((full, shown, stride))
+            picture_layout(&t)
         }
     }
 
@@ -1408,12 +1362,8 @@ impl VideoIn {
             let copied = self.acquire_repack_buffer(len).and_then(|buf| {
                 let mut p = std::ptr::null_mut();
                 buf.Lock(&mut p, None, None)?;
-                if stride_u == w && full_h == h {
-                    std::ptr::copy_nonoverlapping(first, p, bytes);
-                } else if stride_u == w {
-                    // Tightly packed rows with vertical macroblock padding (e.g. 1920x1088 ->
-                    // 1920x1080): copy luma and chroma planes in 2 contiguous calls instead of
-                    // `h + h/2` per-row copies.
+                if stride_u == w {
+                    // Tightly packed rows may still have padding between the two planes.
                     std::ptr::copy_nonoverlapping(first, p, y_bytes);
                     std::ptr::copy_nonoverlapping(first.add(uv_off), p.add(y_bytes), uv_bytes);
                 } else {
@@ -1686,7 +1636,7 @@ impl AudioIn {
 }
 
 /// A source reader giving only `stream`.
-fn only_stream(url: &HSTRING, stream: u32) -> Result<IMFSourceReader, MediaError> {
+pub(crate) fn only_stream(url: &HSTRING, stream: u32) -> Result<IMFSourceReader, MediaError> {
     only_stream_with_hw(url, stream, false)
 }
 
@@ -1712,7 +1662,7 @@ fn only_stream_with_hw(
     Ok(r)
 }
 
-fn select_only(r: &IMFSourceReader, stream: u32) -> Result<(), MediaError> {
+pub(crate) fn select_only(r: &IMFSourceReader, stream: u32) -> Result<(), MediaError> {
     // SAFETY: the reader is live and no reads are in flight.
     unsafe {
         r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
@@ -1723,7 +1673,7 @@ fn select_only(r: &IMFSourceReader, stream: u32) -> Result<(), MediaError> {
 }
 
 /// Seeks `r` to `t` (typically lands on the key frame at or before it).
-fn seek(r: &IMFSourceReader, t: Ticks) -> Result<(), MediaError> {
+pub(crate) fn seek(r: &IMFSourceReader, t: Ticks) -> Result<(), MediaError> {
     let at = PROPVARIANT::from(t);
     // SAFETY: `at` is a VT_I8 position in 100 ns units (GUID_NULL) and outlives the call.
     unsafe { r.SetCurrentPosition(&GUID::zeroed(), &at) }.map_err(mf("SetCurrentPosition"))
@@ -1731,7 +1681,7 @@ fn seek(r: &IMFSourceReader, t: Ticks) -> Result<(), MediaError> {
 
 /// The next sample of `stream` and whether the stream's type changed with it; `Ok(None)` at
 /// the end.
-fn next(
+pub(crate) fn next(
     r: &IMFSourceReader,
     stream: u32,
 ) -> Result<Option<(Ticks, Option<IMFSample>, bool)>, MediaError> {
@@ -1750,7 +1700,7 @@ fn next(
     }
     .map_err(mf("ReadSample"))?;
     if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
-        return Err(MediaError::Encoder("trim: the source reader failed".into()));
+        return Err(MediaError::Encoder("the source reader failed".into()));
     }
     if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 && sample.is_none() {
         return Ok(None);

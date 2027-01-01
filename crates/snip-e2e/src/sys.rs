@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_SUCCESS, FILETIME, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT,
-    SYSTEMTIME, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+    SYSTEMTIME, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_TIMING_INFO, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetCompositionTimingInfo,
@@ -188,15 +188,19 @@ pub fn wheel_up() -> bool {
 }
 
 fn wheel_notch(delta: i32) -> INPUT {
+    // A signed amount carried in the unsigned field, as Windows defines it.
+    mouse(0, 0, delta as u32, MOUSEEVENTF_WHEEL)
+}
+
+fn mouse(dx: i32, dy: i32, data: u32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
             mi: MOUSEINPUT {
-                dx: 0,
-                dy: 0,
-                // A signed amount carried in the unsigned field, as Windows defines it.
-                mouseData: delta as u32,
-                dwFlags: MOUSEEVENTF_WHEEL,
+                dx,
+                dy,
+                mouseData: data,
+                dwFlags: flags,
                 time: 0,
                 dwExtraInfo: 0,
             },
@@ -473,19 +477,12 @@ pub fn mouse_move_to(x: i32, y: i32) -> bool {
     let Some((dx, dy)) = absolute_coords((x, y), desk) else {
         return move_to(x, y);
     };
-    send(&[INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx,
-                dy,
-                mouseData: 0,
-                dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    }])
+    send(&[mouse(
+        dx,
+        dy,
+        0,
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+    )])
 }
 
 /// The normalised coordinates (0 to 65535 across the virtual desktop `desk`: left, top,
@@ -517,19 +514,7 @@ pub fn nudge_mouse() -> bool {
     };
     // Far enough that acceleration cannot round it to no move at all.
     let dx = if before.0 > 0 { -8 } else { 8 };
-    let sent = send(&[INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx,
-                dy: 0,
-                mouseData: 0,
-                dwFlags: MOUSEEVENTF_MOVE,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    }]);
+    let sent = send(&[mouse(dx, 0, 0, MOUSEEVENTF_MOVE)]);
     let seen = sent && wait_for(Duration::from_millis(200), || cursor_pos() != Some(before));
     move_to(before.0, before.1);
     seen && cursor_pos() == Some(before)
@@ -550,19 +535,7 @@ pub fn left_button(down: bool) -> bool {
     } else {
         MOUSEEVENTF_LEFTUP
     };
-    send(&[INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx: 0,
-                dy: 0,
-                mouseData: 0,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    }])
+    send(&[mouse(0, 0, 0, flags)])
 }
 
 /// The right button down or up, where the pointer is.
@@ -572,19 +545,7 @@ pub fn right_button(down: bool) -> bool {
     } else {
         MOUSEEVENTF_RIGHTUP
     };
-    send(&[INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx: 0,
-                dy: 0,
-                mouseData: 0,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    }])
+    send(&[mouse(0, 0, 0, flags)])
 }
 
 struct Search {
@@ -599,14 +560,8 @@ unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> BOOL {
     let mut pid = 0u32;
     // SAFETY: `pid` is a live local.
     unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
-    if pid == search.pid {
-        let mut name = [0u16; 128];
-        // SAFETY: the buffer is a live local; its length is passed with it.
-        let n = unsafe { GetClassNameW(h, &mut name) };
-        let n = usize::try_from(n).unwrap_or(0);
-        if name.get(..n) == Some(search.class.as_slice()) {
-            search.found.push(h.0 as isize);
-        }
+    if pid == search.pid && class_units(h, &mut [0u16; 128]) == search.class.as_slice() {
+        search.found.push(h.0 as isize);
     }
     BOOL(1)
 }
@@ -668,43 +623,14 @@ pub fn window_owner(hwnd: isize) -> isize {
 /// process's edit box, even when it contains a suggested Save as file name.
 pub fn window_text_long(hwnd: isize) -> String {
     let mut text = [0u16; 1024];
-    let mut n = 0usize;
-    // SAFETY: Windows marshals WM_GETTEXT across processes. The writable buffer
-    // and result live through the synchronous call. The capacity includes the NUL.
-    let sent = unsafe {
-        SendMessageTimeoutW(
-            HWND(hwnd as *mut _),
-            WM_GETTEXT,
-            WPARAM(text.len()),
-            LPARAM(text.as_mut_ptr() as isize),
-            SMTO_ABORTIFHUNG,
-            2000,
-            Some(&raw mut n),
-        )
-    };
-    if sent.0 == 0 {
-        return String::new();
-    }
+    let n = send_window_cmd(hwnd, WM_GETTEXT, text.len(), text.as_mut_ptr() as isize);
     String::from_utf16_lossy(text.get(..n).unwrap_or_default())
 }
 
 /// Sets the text of a control (`WM_SETTEXT`), waiting up to 2 s. True when accepted.
 pub fn set_window_text(hwnd: isize, text: &str) -> bool {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut result = 0usize;
-    // SAFETY: `wide` is NUL-terminated and outlives the synchronous `SendMessageTimeoutW` call.
-    let sent = unsafe {
-        SendMessageTimeoutW(
-            HWND(hwnd as *mut _),
-            WM_SETTEXT,
-            WPARAM(0),
-            LPARAM(wide.as_ptr() as isize),
-            SMTO_ABORTIFHUNG,
-            2000,
-            Some(&raw mut result),
-        )
-    };
-    sent.0 != 0 && result != 0
+    send_window_cmd(hwnd, WM_SETTEXT, 0, wide.as_ptr() as isize) != 0
 }
 
 /// Cancels a modal dialog (`IDCANCEL = 2`) asynchronously so cleanup never hangs.
@@ -719,10 +645,13 @@ struct SaveDialogControls {
 }
 
 fn class_of(h: HWND) -> String {
-    let mut name = [0u16; 128];
-    // SAFETY: `name` is a live local; its length is passed with it.
-    let n = unsafe { GetClassNameW(h, &mut name) };
-    String::from_utf16_lossy(name.get(..usize::try_from(n).unwrap_or(0)).unwrap_or(&[]))
+    String::from_utf16_lossy(class_units(h, &mut [0u16; 128]))
+}
+
+fn class_units(h: HWND, name: &mut [u16; 128]) -> &[u16] {
+    // SAFETY: the buffer is a live local and its length is passed with it.
+    let n = unsafe { GetClassNameW(h, name) };
+    name.get(..usize::try_from(n).unwrap_or(0)).unwrap_or(&[])
 }
 
 unsafe extern "system" fn find_save_controls_proc(h: HWND, lp: LPARAM) -> BOOL {
@@ -783,28 +712,12 @@ impl ClipboardHold {
         let thread = std::thread::Builder::new()
             .name("harness-clip-hold".into())
             .spawn(move || {
-                // SAFETY: message-only window of a system class, destroyed before exit.
-                let owner = unsafe {
-                    CreateWindowExW(
-                        WINDOW_EX_STYLE(0),
-                        w!("STATIC"),
-                        None,
-                        WINDOW_STYLE(0),
-                        0,
-                        0,
-                        0,
-                        0,
-                        Some(HWND_MESSAGE),
-                        None,
-                        None,
-                        None,
-                    )
-                };
+                let owner = message_only_window(w!("STATIC"));
                 let Ok(owner) = owner else {
                     let _ = ready_tx.send(Err("could not create clipboard hold window".to_owned()));
                     return;
                 };
-                if !open_clipboard(Some(owner)) {
+                if !open_clipboard(Some(owner), 25) {
                     // SAFETY: created above.
                     let _ = unsafe { DestroyWindow(owner) };
                     let _ = ready_tx.send(Err("could not open clipboard to hold it".to_owned()));
@@ -927,18 +840,7 @@ pub fn window_display_affinity(hwnd: isize) -> Option<u32> {
 
 /// Whether `hwnd`'s GUI thread is currently in menu mode (`GUI_INMENUMODE`).
 pub fn in_menu_mode(hwnd: isize) -> bool {
-    // SAFETY: plain queries; `info` is a live local with its size set.
-    unsafe {
-        let thread = GetWindowThreadProcessId(HWND(hwnd as *mut _), None);
-        if thread == 0 {
-            return false;
-        }
-        let mut info = GUITHREADINFO {
-            cbSize: size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        GetGUIThreadInfo(thread, &mut info).is_ok() && (info.flags.0 & GUI_INMENUMODE.0) != 0
-    }
+    gui_thread_info(hwnd).is_some_and(|info| info.flags.0 & GUI_INMENUMODE.0 != 0)
 }
 
 /// The DPI of a window of a process the harness started: its monitor's for a per-monitor
@@ -1025,6 +927,10 @@ pub fn take_foreground_attached(hwnd: isize) -> bool {
 /// the left button and let it go as they handle its release, so this tells from outside
 /// when they have taken in both.
 pub fn capture_on_thread_of(hwnd: isize) -> Option<isize> {
+    let info = gui_thread_info(hwnd)?;
+    (!info.hwndCapture.is_invalid()).then_some(info.hwndCapture.0 as isize)
+}
+fn gui_thread_info(hwnd: isize) -> Option<GUITHREADINFO> {
     // SAFETY: plain queries; `info` is a live local whose size is passed in it.
     unsafe {
         let thread = GetWindowThreadProcessId(HWND(hwnd as *mut _), None);
@@ -1036,7 +942,7 @@ pub fn capture_on_thread_of(hwnd: isize) -> Option<isize> {
             ..Default::default()
         };
         GetGUIThreadInfo(thread, &mut info).ok()?;
-        (!info.hwndCapture.is_invalid()).then_some(info.hwndCapture.0 as isize)
+        Some(info)
     }
 }
 
@@ -1074,6 +980,13 @@ pub fn make_topmost(hwnd: isize) -> bool {
     .is_ok()
 }
 
+/// Visible windows of this class, in the order returned by `windows_of`.
+pub fn visible_windows(pid: u32, class: &str) -> impl Iterator<Item = isize> {
+    windows_of(pid, class)
+        .into_iter()
+        .filter(|&h| is_visible(h))
+}
+
 /// Whether any window of `pid` with `class` is visible.
 pub fn any_visible(pid: u32, class: &str) -> bool {
     windows_of(pid, class).into_iter().any(is_visible)
@@ -1093,18 +1006,15 @@ pub fn wait_for(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
 
 /// Empties the clipboard. False when another program holds it.
 pub fn empty_clipboard() -> bool {
-    for _ in 0..10 {
-        // SAFETY: plain calls; the clipboard is closed again at once.
-        unsafe {
-            if OpenClipboard(None).is_ok() {
-                let emptied = EmptyClipboard().is_ok();
-                let _ = CloseClipboard();
-                return emptied;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    if !open_clipboard(None, 10) {
+        return false;
     }
-    false
+    // SAFETY: the clipboard was opened above and is closed again at once.
+    unsafe {
+        let emptied = EmptyClipboard().is_ok();
+        let _ = CloseClipboard();
+        emptied
+    }
 }
 
 /// Whether the clipboard can be opened now (no other program holds it open); closed again
@@ -1178,15 +1088,7 @@ pub fn clipboard_owner_pid() -> Option<u32> {
 /// [`process_figures`] does not tell that it runs; its process object is signalled once it
 /// has ended. False when it cannot be opened.
 pub fn process_running(pid: u32) -> bool {
-    // SAFETY: plain call; the handle is closed below.
-    let Ok(h) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else {
-        return false;
-    };
-    // SAFETY: `h` came from OpenProcess with PROCESS_SYNCHRONIZE; a zero wait only looks.
-    let running = unsafe { WaitForSingleObject(h, 0) } == WAIT_TIMEOUT;
-    // SAFETY: `h` came from OpenProcess and is not used afterwards.
-    let _ = unsafe { CloseHandle(h) };
-    running
+    snip_win::liveness(pid) == snip_win::Liveness::Running
 }
 
 /// A process's private bytes and its CPU time so far (user and kernel), in 100 ns.
@@ -1298,9 +1200,8 @@ pub fn find_core() -> Option<(&'static str, u32)> {
 /// where they can be read.
 pub fn core_processes() -> Vec<crate::CoreProcess> {
     let mut found = Vec::new();
-    each_process(|entry| {
-        let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
-        let name = OsString::from_wide(entry.szExeFile.get(..len).unwrap_or(&[]));
+    let _ = first_process(|entry| {
+        let name = process_name(entry);
         let name = name.to_string_lossy();
         if CORE_IMAGES.iter().any(|exe| name.eq_ignore_ascii_case(exe)) {
             let (path, started) = path_and_start(entry.th32ProcessID);
@@ -1310,6 +1211,7 @@ pub fn core_processes() -> Vec<crate::CoreProcess> {
                 started,
             });
         }
+        false
     });
     found
 }
@@ -1385,36 +1287,19 @@ pub fn find_child_process(parent: u32, exe: &str) -> Option<u32> {
 /// The first process whose program file is `exe` and whose parent's id passes `parent`.
 fn find_process_where(exe: &str, parent: impl Fn(u32) -> bool) -> Option<u32> {
     first_process(|entry| {
-        let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
-        let name = OsString::from_wide(entry.szExeFile.get(..len).unwrap_or(&[]));
+        let name = process_name(entry);
         name.to_string_lossy().eq_ignore_ascii_case(exe) && parent(entry.th32ParentProcessID)
     })
     .map(|entry| entry.th32ProcessID)
 }
 
-/// Calls `f` with the Toolhelp entry of every running process.
-fn each_process(mut f: impl FnMut(&PROCESSENTRY32W)) {
-    // SAFETY: plain call; the handle is closed below.
-    let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
-        return;
-    };
-    let mut entry = PROCESSENTRY32W {
-        dwSize: size_of::<PROCESSENTRY32W>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `entry` is a live PROCESSENTRY32W with its size set; `snap` is valid.
-    let mut more = unsafe { Process32FirstW(snap, &mut entry) }.is_ok();
-    while more {
-        f(&entry);
-        // SAFETY: as above.
-        more = unsafe { Process32NextW(snap, &mut entry) }.is_ok();
-    }
-    // SAFETY: `snap` came from CreateToolhelp32Snapshot and is not used afterwards.
-    let _ = unsafe { CloseHandle(snap) };
+fn process_name(entry: &PROCESSENTRY32W) -> OsString {
+    let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
+    OsString::from_wide(entry.szExeFile.get(..len).unwrap_or(&[]))
 }
 
 /// The Toolhelp entry of the first running process that passes `pick`.
-fn first_process(pick: impl Fn(&PROCESSENTRY32W) -> bool) -> Option<PROCESSENTRY32W> {
+fn first_process(mut pick: impl FnMut(&PROCESSENTRY32W) -> bool) -> Option<PROCESSENTRY32W> {
     // SAFETY: plain call; the handle is closed below.
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
     let mut entry = PROCESSENTRY32W {
@@ -1494,6 +1379,16 @@ pub fn end_process_and_wait(pid: u32, code: u32, limit: Duration) -> bool {
     // SAFETY: `h` came from OpenProcess and is not used afterwards.
     let _ = unsafe { CloseHandle(h) };
     gone
+}
+
+/// Marks timings taken outside Normal priority or with only some cores available.
+pub fn provisional_note() -> &'static str {
+    let (class, pm, sm) = own_priority();
+    if crate::is_provisional(class, pm, sm) {
+        " provisional"
+    } else {
+        ""
+    }
 }
 
 /// This process's priority class, process affinity mask and system affinity mask.
@@ -1637,9 +1532,29 @@ fn is_handle_format(format: u32) -> bool {
 /// The most a backup keeps, in bytes; a bigger clipboard is not saved.
 const BACKUP_LIMIT: usize = 256 << 20;
 
+fn message_only_window(class: windows::core::PCWSTR) -> windows::core::Result<HWND> {
+    // SAFETY: a system class, no visible window. The caller destroys it on this thread.
+    unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            None,
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            None,
+            None,
+        )
+    }
+}
+
 /// Opens the clipboard for `owner`, retrying while another program holds it.
-fn open_clipboard(owner: Option<HWND>) -> bool {
-    for _ in 0..25 {
+fn open_clipboard(owner: Option<HWND>, attempts: u32) -> bool {
+    for _ in 0..attempts {
         // SAFETY: plain call; the caller closes the clipboard again.
         if unsafe { OpenClipboard(owner) }.is_ok() {
             return true;
@@ -1652,7 +1567,7 @@ fn open_clipboard(owner: Option<HWND>) -> bool {
 /// Copies what the clipboard holds now. `None` when it cannot be opened or holds more
 /// than 256 MB.
 pub fn backup_clipboard() -> Option<ClipboardBackup> {
-    if !open_clipboard(None) {
+    if !open_clipboard(None, 25) {
         return None;
     }
     let mut backup = ClipboardBackup::default();
@@ -1705,27 +1620,11 @@ pub fn backup_clipboard() -> Option<ClipboardBackup> {
 /// clipboard could not be opened or a format was refused.
 pub fn restore_clipboard(backup: &ClipboardBackup) -> bool {
     // An owner window is needed: with none, SetClipboardData fails after EmptyClipboard.
-    // SAFETY: a message-only window of a system class, destroyed below.
-    let owner = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            w!("STATIC"),
-            None,
-            WINDOW_STYLE(0),
-            0,
-            0,
-            0,
-            0,
-            Some(HWND_MESSAGE),
-            None,
-            None,
-            None,
-        )
-    };
+    let owner = message_only_window(w!("STATIC"));
     let Ok(owner) = owner else {
         return false;
     };
-    let mut ok = open_clipboard(Some(owner));
+    let mut ok = open_clipboard(Some(owner), 25);
     if ok {
         // SAFETY: the clipboard is open by `owner`. Each block is allocated, filled and
         // handed to the clipboard, which owns it from then on; a refused one is freed.
@@ -1843,27 +1742,6 @@ mod tests {
         assert!(!is_handle_format(13) && !is_handle_format(8) && !is_handle_format(0xC001));
     }
 
-    fn message_only_window(class: windows::core::PCWSTR) -> HWND {
-        // SAFETY: a system class, no visible window. The caller destroys it on this thread.
-        unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                class,
-                None,
-                WINDOW_STYLE(0),
-                0,
-                0,
-                0,
-                0,
-                Some(HWND_MESSAGE),
-                None,
-                None,
-                None,
-            )
-        }
-        .expect("create a message-only window")
-    }
-
     #[test]
     fn reads_a_save_name_from_another_process() {
         const EDIT: &str = "SNIP_E2E_TEST_EDIT";
@@ -1879,7 +1757,7 @@ mod tests {
 
         // A same-process test also passes with GetWindowTextW. Let a second
         // instance of this test read the edit, as the harness does for Facet.
-        let hwnd = message_only_window(w!("EDIT"));
+        let hwnd = message_only_window(w!("EDIT")).expect("create a message-only window");
         let raw = hwnd.0 as isize;
         assert!(set_window_text(raw, SAMPLE));
         let mut reader = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1909,7 +1787,7 @@ mod tests {
 
     #[test]
     fn ping_and_text_helpers_work_on_a_message_only_window() {
-        let hwnd = message_only_window(w!("STATIC"));
+        let hwnd = message_only_window(w!("STATIC")).expect("create a message-only window");
         let raw = hwnd.0 as isize;
         let clock = Qpc::new();
         let ms = ping_window(raw, 1000, &clock).expect("ping answers on live window");

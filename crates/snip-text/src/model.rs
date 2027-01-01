@@ -85,10 +85,7 @@ impl Recognised {
 
 /// The union of all `rects`, or `None` when there are none.
 pub(crate) fn union_all<'a>(rects: impl IntoIterator<Item = &'a RectF>) -> Option<RectF> {
-    rects.into_iter().fold(None, |acc, r| match acc {
-        None => Some(*r),
-        Some(a) => Some(a.union(r)),
-    })
+    rects.into_iter().copied().reduce(|a, b| a.union(&b))
 }
 
 /// True when `p` is inside `r`; the left and top edges count as inside, the right and
@@ -1488,11 +1485,7 @@ mod tests {
             w.rect.right += i as f32 * 2.0;
         }
         for word in r.lines.iter().flat_map(|l| &l.words).take(3) {
-            let mut cover = word.rect;
-            cover.left -= 2.0;
-            cover.right += 2.0;
-            cover.top -= 2.0;
-            cover.bottom += 2.0;
+            let cover = word.rect.grow(2.0);
             assert_eq!(
                 crate::all_text(&r, &[cover]),
                 "[REDACTED]\r\n[REDACTED] the log"
@@ -1637,11 +1630,7 @@ mod tests {
                 w.rect.right += i as f32 * 2.0;
             }
             for word in r.lines.iter().flat_map(|l| &l.words).take(3) {
-                let mut cover = word.rect;
-                cover.left -= 2.0;
-                cover.right += 2.0;
-                cover.top -= 2.0;
-                cover.bottom += 2.0;
+                let cover = word.rect.grow(2.0);
                 assert_eq!(
                     crate::all_text(&r, &[cover]),
                     format!("[REDACTED]\r\n[REDACTED] {then} {rest}")

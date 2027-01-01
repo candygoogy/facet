@@ -6,17 +6,16 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use snip_e2e::{is_provisional, is_screenshot_name, median_p95};
+use snip_e2e::{is_screenshot_name, median_p95};
 use snip_geometry::{Bitmap, Rect};
 use snip_render::{ControlId, FlyoutKind, TextTools};
 
 use super::{
-    CLIPBOARD_LIMIT, Ctx, OVERLAY, OVERLAY_SHOWN, canvas_middle, centre_of, check_rect,
-    clean_screenshots, click, click_card, click_shift, clipboard_picture, close_editor, decode_png,
-    drag, drop_saved_files, editor_picture, editor_row, has_line, hover_card, line,
-    no_file_appears, overlay_toolbar, reach_editor, right_click, row_button, select_rectangle, sys,
-    text, toolbar_button, toolbar_rect, trigger_and_wait_for_overlay, wait, wait_for_editor,
-    wait_idle,
+    CLIPBOARD_LIMIT, Ctx, OVERLAY, canvas_middle, centre_of, check_rect, clean_screenshots, click,
+    click_card, click_shift, clipboard_picture, close_editor, decode_png, drag, drop_saved_files,
+    editor_picture, has_line, hover_card, line, no_file_appears, overlay_toolbar, right_click,
+    row_button, select_rectangle, sys, text, toolbar_button, toolbar_rect,
+    trigger_and_wait_for_overlay, wait, wait_for_editor, wait_idle,
 };
 
 /// Logged by Core once a copy lands on the clipboard.
@@ -31,9 +30,6 @@ const DRAWING_FLATTENED: &[&str] = &["capture: drawing flattened"];
 /// Logged by Core when a running copy is rejected because something newer reached the
 /// clipboard first.
 const NOT_COPIED_NEWER: &[&str] = &["capture: not copied", "stage=\"newer copy\""];
-
-/// Logged by Core once Scan text finishes reading a patch.
-const SCAN_DONE: &[&str] = &["overlay: scan done"];
 
 /// Logged by Core once the Text extractor finishes reading a patch.
 pub(super) const EXTRACTOR_SCAN_DONE: &[&str] = &["overlay: text extractor's scan done"];
@@ -65,6 +61,7 @@ pub(super) fn run(ctx: &Ctx, pid: u32, report: &mut impl FnMut(String, Result<()
     let setup = (|| {
         let pattern = ctx.start_pattern(&[])?;
         rig.warm_up()?;
+        wait_idle(pid);
         Ok::<_, String>(pattern)
     })();
     let mut pattern = match setup {
@@ -141,11 +138,7 @@ pub(super) fn close_all_snip_windows(pid: u32) {
         let _ = sys::wait_for(Duration::from_secs(1), || !sys::any_visible(pid, OVERLAY));
     }
     for class in [OVERLAY, "snip editor"] {
-        for h in sys::windows_of(pid, class) {
-            if sys::is_visible(h) {
-                sys::close_window(h);
-            }
-        }
+        super::close_visible(sys::visible_windows(pid, class));
     }
 }
 
@@ -216,7 +209,11 @@ pub(super) fn check_no_clipboard_files() -> Result<(), String> {
 }
 
 pub(super) fn wait_overlay_closed(pid: u32) -> Result<(), String> {
-    if sys::wait_for(Duration::from_secs(3), || !sys::any_visible(pid, OVERLAY)) {
+    wait_overlay_closed_within(pid, Duration::from_secs(3))
+}
+
+pub(super) fn wait_overlay_closed_within(pid: u32, limit: Duration) -> Result<(), String> {
+    if sys::wait_for(limit, || !sys::any_visible(pid, OVERLAY)) {
         Ok(())
     } else {
         sys::press_key(0x1B);
@@ -224,15 +221,34 @@ pub(super) fn wait_overlay_closed(pid: u32) -> Result<(), String> {
     }
 }
 
+pub(super) fn crop_picture(
+    client: Rect,
+    scale: u32,
+    row: &snip_render::Bar,
+    bounds: Rect,
+) -> Result<(), String> {
+    // Crop the 400 x 300 picture from bottom-right by (-100, -80) -> 300 x 220.
+    let pic = editor_picture(
+        client,
+        scale,
+        (bounds.width() as i32, bounds.height() as i32),
+    );
+    let crop_btn = centre_of(row_button(row, ControlId::Crop)?);
+    click(crop_btn.0, crop_btn.1)?;
+    drag(&line(
+        (pic.right, pic.bottom),
+        (pic.right - 100, pic.bottom - 80),
+    ))?;
+    sys::press_enter();
+    Ok(())
+}
+
 impl FileRig<'_> {
-    #[allow(clippy::too_many_arguments)]
     fn settings(
         &self,
         mode: &str,
         quick_markup: bool,
-        auto_save: bool,
         preview: bool,
-        auto_copy_edits: bool,
         take_record_key: bool,
     ) -> Result<(), String> {
         let mut text = format!(
@@ -241,7 +257,7 @@ impl FileRig<'_> {
              take_window_key = false\ntake_record_key = {take_record_key}\n\
              take_text_key = true\ntake_picker_key = true\n\
              [screenshots]\nmode = \"{mode}\"\nquick_markup = {quick_markup}\n\
-             pointer = false\nauto_save = {auto_save}\nauto_copy_edits = {auto_copy_edits}\n\
+             pointer = false\nauto_save = false\nauto_copy_edits = false\n\
              folder = '{}'\npreview = {preview}\npreview_seconds = 3\n\
              copied_toast = false\nsound = false\nstart_tool = \"select\"\n\
              rectangle_zones = \"off\"\nzones_hint_shown = 3\nmagnifier_hint_shown = 3\n\
@@ -259,22 +275,31 @@ impl FileRig<'_> {
         Ok(())
     }
 
-    /// One warm capture so first-start setup is settled before assertions and timing.
-    fn warm_up(&self) -> Result<(), String> {
-        self.settings("rectangle", true, false, false, false, false)?;
-        let bounds = select_rectangle(self.ctx, self.pid)?;
+    fn copy_png(
+        &self,
+        press: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(PathBuf, Vec<u8>, Bitmap), String> {
         let seq0 = sys::clipboard_sequence();
         let before = self.ctx.log.mark();
-        sys::press_ctrl_shift(u16::from(b'C'));
+        press()?;
         wait_overlay_closed(self.pid)?;
         wait::clipboard_change(seq0, CLIPBOARD_LIMIT)?;
         self.ctx
             .log
             .wait_for_more(ON_CLIPBOARD, &before, wait::LIMIT)?;
-        let (_, _, bmp) = clipboard_png_file(self.ctx, CLIPBOARD_LIMIT)?;
+        clipboard_png_file(self.ctx, CLIPBOARD_LIMIT)
+    }
+
+    /// One warm capture so first-start setup is settled before assertions and timing.
+    fn warm_up(&self) -> Result<Rect, String> {
+        self.settings("rectangle", true, false, false)?;
+        let bounds = select_rectangle(self.ctx, self.pid)?;
+        let (_, _, bmp) = self.copy_png(|| {
+            sys::press_ctrl_shift(u16::from(b'C'));
+            Ok(())
+        })?;
         check_rect(self.ctx, &bmp, bounds)?;
-        wait_idle(self.pid);
-        Ok(())
+        Ok(bounds)
     }
 
     fn run_case(
@@ -297,7 +322,7 @@ impl FileRig<'_> {
         &self,
         earlier_file: &mut Option<(PathBuf, Vec<u8>)>,
     ) -> Result<(), String> {
-        self.settings("rectangle", true, false, false, false, false)?;
+        self.settings("rectangle", true, false, false)?;
         let m = self.ctx.primary().clone();
         let bounds = select_rectangle(self.ctx, self.pid)?;
 
@@ -346,17 +371,12 @@ impl FileRig<'_> {
         ))?;
 
         // 3. Ctrl+Shift+C -> one PNG file, no picture, exact pixels.
-        let seq0 = sys::clipboard_sequence();
-        let before = self.ctx.log.mark();
-        if !sys::press_ctrl_shift(u16::from(b'C')) {
-            return Err("Ctrl+Shift+C was refused".to_owned());
-        }
-        wait_overlay_closed(self.pid)?;
-        wait::clipboard_change(seq0, CLIPBOARD_LIMIT)?;
-        self.ctx
-            .log
-            .wait_for_more(ON_CLIPBOARD, &before, wait::LIMIT)?;
-        let (path, bytes, bmp) = clipboard_png_file(self.ctx, CLIPBOARD_LIMIT)?;
+        let (path, bytes, bmp) = self.copy_png(|| {
+            if !sys::press_ctrl_shift(u16::from(b'C')) {
+                return Err("Ctrl+Shift+C was refused".to_owned());
+            }
+            Ok(())
+        })?;
         if bmp.size != bounds.size() {
             return Err(format!(
                 "PNG size {:?}, expected {:?}",
@@ -401,28 +421,14 @@ impl FileRig<'_> {
         &self,
         earlier_file: &mut Option<(PathBuf, Vec<u8>)>,
     ) -> Result<(), String> {
-        self.settings("rectangle", true, false, false, false, false)?;
+        self.settings("rectangle", true, false, false)?;
         let m = self.ctx.primary().clone();
         let bounds = select_rectangle(self.ctx, self.pid)?;
-        let (px, py) =
-            toolbar_button(&m, bounds, ControlId::Pen).ok_or("no Pen button on overlay toolbar")?;
-        click(px, py)?;
-        drag(&line(
-            (bounds.left + 50, bounds.top + 100),
-            (bounds.left + 350, bounds.top + 100),
-        ))?;
+        super::draw_overlay_line(self.ctx, bounds, "no Pen button on overlay toolbar")?;
 
         let (cx, cy) = toolbar_button(&m, bounds, ControlId::Copy)
             .ok_or("no Copy button on overlay toolbar")?;
-        let seq0 = sys::clipboard_sequence();
-        let before = self.ctx.log.mark();
-        click_shift(cx, cy)?;
-        wait_overlay_closed(self.pid)?;
-        wait::clipboard_change(seq0, CLIPBOARD_LIMIT)?;
-        self.ctx
-            .log
-            .wait_for_more(ON_CLIPBOARD, &before, wait::LIMIT)?;
-        let (path, bytes, bmp) = clipboard_png_file(self.ctx, CLIPBOARD_LIMIT)?;
+        let (path, bytes, bmp) = self.copy_png(|| click_shift(cx, cy))?;
         if bmp.size != bounds.size() {
             return Err(format!(
                 "Shift+click PNG size {:?}, expected {:?}",
@@ -454,7 +460,7 @@ impl FileRig<'_> {
         let (earlier_path, earlier_bytes) = earlier_file
             .as_ref()
             .ok_or("no earlier PNG file recorded from previous case")?;
-        self.settings("rectangle", true, false, false, false, false)?;
+        self.settings("rectangle", true, false, false)?;
         let p = self.ctx.primary().bounds;
 
         for (i, use_enter) in [(1, false), (2, true)] {
@@ -497,7 +503,7 @@ impl FileRig<'_> {
 
     fn case_editor_crop_menu_and_later_edit(&self) -> Result<(), String> {
         // Quick markup off + preview card on so clicking the card opens "Untitled - Facet".
-        self.settings("rectangle", false, false, true, false, false)?;
+        self.settings("rectangle", false, true, false)?;
         let cards = self.ctx.log.mark();
         let bounds = select_rectangle(self.ctx, self.pid)?;
         let card = hover_card(self.pid)?;
@@ -505,27 +511,10 @@ impl FileRig<'_> {
         let (h, _) = wait_for_editor(self.pid, "Untitled - Facet", clicked)?;
 
         let result = (|| {
-            reach_editor(self.ctx, h)?;
-            let (client, scale, row) = editor_row(self.ctx, h)?;
-            // Focus the editor cleanly on the canvas margin outside the picture.
-            click(client.left + 4, client.bottom - 4)?;
-            wait::until(wait::LIMIT, "the editor in front", || {
-                sys::foreground_window() == h
-            })?;
+            let (client, scale, row) =
+                super::editor::focus_editor(self.ctx, h, "the editor in front")?;
 
-            // Crop the 400 x 300 picture from bottom-right by (-100, -80) -> 300 x 220.
-            let pic = editor_picture(
-                client,
-                scale,
-                (bounds.width() as i32, bounds.height() as i32),
-            );
-            let crop_btn = centre_of(row_button(&row, ControlId::Crop)?);
-            click(crop_btn.0, crop_btn.1)?;
-            drag(&line(
-                (pic.right, pic.bottom),
-                (pic.right - 100, pic.bottom - 80),
-            ))?;
-            sys::press_enter();
+            crop_picture(client, scale, &row, bounds)?;
             let cropped = Rect {
                 left: bounds.left,
                 top: bounds.top,
@@ -643,7 +632,7 @@ impl FileRig<'_> {
     fn case_newer_copy_wins(&self) -> Result<(), String> {
         // Full-screen mode with Quick markup on selects the whole 3840 x 2160 monitor. Adding
         // a blur object makes the file copy include a GPU flatten and readback.
-        self.settings("full-screen", true, false, false, false, false)?;
+        self.settings("full-screen", true, false, false)?;
         let p = self.ctx.primary().bounds;
         let marker = "facet-e2e-newer-copy-wins";
         // Starting our clipboard owner can take longer than the entire PNG encode.
@@ -731,17 +720,12 @@ impl FileRig<'_> {
         let patch = text::patch(self.ctx)?;
         {
             let _text_pat = self.ctx.start_pattern(&["--text"])?;
-            self.settings("rectangle", true, false, false, false, false)?;
+            self.settings("rectangle", true, false, false)?;
 
             // 1a. Text extractor (Win+Shift+T): Ctrl+Shift+C copies all text and stays open.
-            sys::empty_clipboard();
-            let shown_before = self.ctx.log.mark();
-            self.ctx.ready_to_trigger()?;
-            sys::press_win_shift_t(&self.ctx.clock).ok_or("Win+Shift+T was refused")?;
-            wait::overlay(self.pid, Duration::from_secs(2))?;
-            self.ctx
-                .log
-                .wait_for_more(OVERLAY_SHOWN, &shown_before, wait::LIMIT)?;
+            super::open_tool(self.ctx, self.pid, || {
+                sys::press_win_shift_t(&self.ctx.clock).ok_or("Win+Shift+T was refused")
+            })?;
             let scan_before = self.ctx.log.mark();
             drag(&line(
                 (patch.patch.left, patch.patch.top),
@@ -795,7 +779,7 @@ impl FileRig<'_> {
             click(centre_of(scan_btn).0, centre_of(scan_btn).1)?;
             self.ctx
                 .log
-                .wait_for_more(SCAN_DONE, &scan_before, Duration::from_secs(5))?;
+                .wait_for_more(text::SCAN_DONE, &scan_before, Duration::from_secs(5))?;
             sys::empty_clipboard();
             let seq1 = sys::clipboard_sequence();
             let before_copy = self.ctx.log.mark();
@@ -820,17 +804,12 @@ impl FileRig<'_> {
 
         // 2. Colour picker (Win+Shift+C) and 3. Recording (Win+Shift+R) over plain pattern.
         let _plain = self.ctx.start_pattern(&[])?;
-        self.settings("rectangle", true, false, false, false, true)?;
+        self.settings("rectangle", true, false, true)?;
 
         // 2. Colour picker: Ctrl+Shift+C does nothing; overlay stays open, clipboard untouched.
-        sys::empty_clipboard();
-        let shown_before = self.ctx.log.mark();
-        self.ctx.ready_to_trigger()?;
-        sys::press_win_shift_c(&self.ctx.clock).ok_or("Win+Shift+C was refused")?;
-        wait::overlay(self.pid, Duration::from_secs(2))?;
-        self.ctx
-            .log
-            .wait_for_more(OVERLAY_SHOWN, &shown_before, wait::LIMIT)?;
+        super::open_tool(self.ctx, self.pid, || {
+            sys::press_win_shift_c(&self.ctx.clock).ok_or("Win+Shift+C was refused")
+        })?;
         let seq_pick = sys::clipboard_sequence();
         if !sys::press_ctrl_shift(u16::from(b'C')) {
             return Err("Colour picker Ctrl+Shift+C was refused".to_owned());
@@ -850,16 +829,11 @@ impl FileRig<'_> {
         // 3. Recording (Win+Shift+R): select a zone, Ctrl+Shift+C does nothing; overlay stays
         //    open, clipboard untouched.
         wait_idle(self.pid);
-        sys::empty_clipboard();
-        let shown_before = self.ctx.log.mark();
-        self.ctx.ready_to_trigger()?;
-        if !sys::press_win_shift_r() {
-            return Err("Win+Shift+R was refused".to_owned());
-        }
-        wait::overlay(self.pid, Duration::from_secs(2))?;
-        self.ctx
-            .log
-            .wait_for_more(OVERLAY_SHOWN, &shown_before, wait::LIMIT)?;
+        super::open_tool(self.ctx, self.pid, || {
+            sys::press_win_shift_r()
+                .then_some(())
+                .ok_or("Win+Shift+R was refused")
+        })?;
         let p = self.ctx.primary().bounds;
         drag(&line(
             (p.left + 100, p.top + 100),
@@ -884,19 +858,7 @@ impl FileRig<'_> {
     }
 
     fn case_timing(&self) -> Result<(), String> {
-        self.settings("rectangle", true, false, false, false, false)?;
-        // One warm press before measuring 20 presses.
-        let bounds = select_rectangle(self.ctx, self.pid)?;
-        let seq0 = sys::clipboard_sequence();
-        let before = self.ctx.log.mark();
-        sys::press_ctrl_shift(u16::from(b'C'));
-        wait_overlay_closed(self.pid)?;
-        wait::clipboard_change(seq0, CLIPBOARD_LIMIT)?;
-        self.ctx
-            .log
-            .wait_for_more(ON_CLIPBOARD, &before, wait::LIMIT)?;
-        let (_, _, warm_bmp) = clipboard_png_file(self.ctx, CLIPBOARD_LIMIT)?;
-        check_rect(self.ctx, &warm_bmp, bounds)?;
+        let bounds = self.warm_up()?;
 
         let mut times = Vec::with_capacity(TIMING_RUNS);
         for i in 1..=TIMING_RUNS {
@@ -927,12 +889,7 @@ impl FileRig<'_> {
         let (_, _, last_bmp) = clipboard_png_file(self.ctx, CLIPBOARD_LIMIT)?;
         check_rect(self.ctx, &last_bmp, bounds)?;
         let (med, p95) = median_p95(&times).ok_or("no timing samples")?;
-        let (class, pm, sm) = sys::own_priority();
-        let note = if is_provisional(class, pm, sm) {
-            " provisional"
-        } else {
-            ""
-        };
+        let note = sys::provisional_note();
         println!(
             "     file Ctrl+Shift+C key_to_clipboard_ms median={med:.2} p95={p95:.2} n={}{note}",
             times.len()

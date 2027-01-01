@@ -95,12 +95,7 @@ impl State {
         a.pressed = None;
         a.shown.set(true, now);
         self.relayout_delete_ask();
-        let mut anims = BarAnimations::new(self.animate);
-        if let Some(d) = &self.delete_ask.bar {
-            anims.bar_at_once(d);
-            anims.update(d, None, now);
-        }
-        self.delete_ask.anims = anims;
+        self.delete_ask.anims = bar_animations(self.delete_ask.bar.as_ref(), self.animate, now);
         self.bar.hover(None);
         self.whole = true;
     }
@@ -227,9 +222,7 @@ impl State {
             return true;
         };
         if let Some(id) = bar.hit(p) {
-            if let Some(c) = bar.controls.iter_mut().find(|c| c.id == id) {
-                c.state = ControlState::Pressed;
-            }
+            mark_pressed(bar, id, false);
             self.delete_ask.pressed = Some(id);
             self.capture();
             if let Some(r) = self.delete_ask_area() {

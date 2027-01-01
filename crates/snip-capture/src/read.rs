@@ -651,27 +651,15 @@ impl LumaReadback {
         let len = (size.w as usize).saturating_mul(size.h as usize);
         // Parts mapped for a copy thread that was not asked after all (a wait came first).
         for (part, mapped) in std::mem::take(&mut self.mapped) {
-            self.fit(len);
-            paste_luma(
-                &mut self.out,
-                size,
-                self.bounds,
-                part,
-                mapped.data(),
-                mapped.pitch(),
-                &never,
-            );
+            self.paste_part(part, &mapped, size, len);
         }
         while let Some((part, staged)) = self.parts.last() {
-            let (part, bounds, initialized, out) =
-                (*part, self.bounds, &mut self.initialized, &mut self.out);
-            let Some(()) = staged.map_rows(wait, |data, pitch| {
-                fit_luma(out, initialized, len);
-                paste_luma(out, size, bounds, part, data, pitch, &never);
-            })?
-            else {
+            let part = *part;
+            let Some(mapped) = staged.map(wait)? else {
                 return Ok(None);
             };
+            self.paste_part(part, &mapped, size, len);
+            drop(mapped);
             self.parts.pop();
         }
         if !self.initialized {
@@ -683,9 +671,22 @@ impl LumaReadback {
         Ok(Some(LumaGrid { size, luma }))
     }
 
-    /// Sizes the buffer once, before the first part lands in it.
-    fn fit(&mut self, len: usize) {
-        fit_luma(&mut self.out, &mut self.initialized, len);
+    fn paste_part(&mut self, part: Rect, mapped: &Mapped, size: Size, len: usize) {
+        if !self.initialized {
+            if self.out.len() != len {
+                self.out.resize(len, 0);
+            }
+            self.initialized = true;
+        }
+        paste_luma(
+            &mut self.out,
+            size,
+            self.bounds,
+            part,
+            mapped.data(),
+            mapped.pitch(),
+            &never,
+        );
     }
 
     /// Maps every part the graphics card is done with; once all are, hands them and the
@@ -740,16 +741,6 @@ impl Drop for LumaReadback {
         if let Some(copy) = self.copy.take() {
             copy.stop();
         }
-    }
-}
-
-/// Sizes `out` for `len` pixels the first time a part lands in it (`initialized`).
-fn fit_luma(out: &mut Vec<u8>, initialized: &mut bool, len: usize) {
-    if !*initialized {
-        if out.len() != len {
-            out.resize(len, 0);
-        }
-        *initialized = true;
     }
 }
 

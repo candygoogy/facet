@@ -27,6 +27,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::Interface;
 
+use crate::dda::err;
 use crate::smooth::{EdgeSpec, strip_runs};
 use crate::split::{EdgeRead, read_line};
 use crate::sys::Qpc;
@@ -195,10 +196,6 @@ impl Drop for Recorder {
             let _ = j.join();
         }
     }
-}
-
-fn err(what: &'static str) -> impl FnOnce(windows::core::Error) -> String {
-    move |e| format!("{what}: {e}")
 }
 
 /// The FNV-1a hash of `bytes`.

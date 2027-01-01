@@ -39,14 +39,14 @@ use snip_render::window::{
     frame_client_size, frame_outer_for, frame_scale, mica_or_solid, register_frame_class,
 };
 use snip_render::{
-    Appear, Appearing, BLEND, Backdrop, Bar, BarAnimations, BarToast, CLIP_ROW_DIP, Category,
-    ClipBarState, ClipLook, ControlId, ControlState, DIALOG, FLYOUT, ICON_FONT, Image, Motion,
-    Painter, Presence, Renderer, TIP, Target, TextAlign, TextStyle, TimelineBar, TimelineView,
-    ToastAnchor, ToastKind, ToastMessage, ToastSide, ToastText, Tooltip, UNFOLD, VolumeFlyout,
-    bar_toast, bar_toast_rect, bar_toast_replaced, clip_bar, decelerate, decelerate_inverse,
-    format_elapsed, format_exact, measure_toast_text, paint_bar_toast, paint_bar_toast_replacing,
-    paint_tooltip_with, replace_progress, timeline_bar, toast_gone, toast_leaves, toast_moving,
-    tooltip_above, tooltip_for, volume_flyout,
+    Appear, Appearing, BLEND, Backdrop, Bar, BarAnimations, BarToast, CLIP_ROW_DIP, ClipBarState,
+    ClipLook, ControlId, ControlState, DIALOG, FLYOUT, ICON_FONT, Image, Motion, Painter, Presence,
+    Renderer, TIP, Target, TextAlign, TextStyle, TimelineBar, TimelineView, ToastAnchor, ToastKind,
+    ToastMessage, ToastSide, ToastText, Tooltip, UNFOLD, VolumeFlyout, bar_toast, bar_toast_rect,
+    bar_toast_replaced, clip_bar, decelerate, decelerate_inverse, format_elapsed, format_exact,
+    measure_toast_text, paint_bar_toast, paint_bar_toast_replacing, paint_tooltip_with,
+    replace_progress, timeline_bar, toast_gone, toast_leaves, toast_moving, tooltip_above,
+    tooltip_for, volume_flyout,
 };
 use snip_win::{RecycleError, WinError};
 use tracing::{info, warn};
@@ -85,9 +85,9 @@ use temp_work::{SaveGuard, TempWorker, copy_through_temp, say_not_saved};
 use trimming::{PendingTrim, report_trim};
 use trimming::{TrimEdit, TrimEnd, TrimJob, is_handle};
 pub use trimming::{
-    apply_now, drag_trim, exact_ms, focus_lead_for, hold_apply, kept_of, min_kept_frames,
-    place_trimmed, run_trim, seek_frame_at, strip_frames, too_short_to_trim, trim_key,
-    trim_progress, trim_readouts, trimmed_path, trimmed_path_with, trimming_text,
+    apply_now, drag_trim, exact_ms, focus_lead_for, kept_of, min_kept_frames, place_trimmed,
+    run_trim, seek_frame_at, strip_frames, too_short_to_trim, trim_key, trim_progress,
+    trim_readouts, trimmed_path, trimmed_path_with, trimming_text,
 };
 
 /// The clip opens paused on its first frame, at full volume.
@@ -364,15 +364,6 @@ fn paint_play_mark_opaque(p: &mut Painter<'_>, c: PointF, r: f32, glyph: f32) {
     );
 }
 
-/// A [`Presence`] starting shown and settled (opacity 1.0, not running), still ready to
-/// fade out when `set(false, now)` is called.
-pub(super) fn settled_presence(category: Category, animate: bool, now: Instant) -> Presence {
-    let mut p = Presence::new(category, animate);
-    let past = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
-    p.set(true, past);
-    p
-}
-
 /// How a flyout of `p` looks at `now` while it opens or closes: its opacity and its slide
 /// each on its own curve; `None` in place, nothing once it has gone.
 fn appear_of(p: &Presence, now: Instant) -> Option<Appear> {
@@ -488,36 +479,57 @@ pub fn next_clip_focus(
     order.get(i).copied()
 }
 
-/// Copy and Save as wait while the clip is prepared (`preparing`: a fragmented clip is
-/// being remuxed in place, and its file is half-written meanwhile).
-pub fn hold_while_preparing(bar: &mut Bar, preparing: bool) {
+const HELD_WHILE_PREPARING: &[ControlId] = &[
+    ControlId::ClipCopy,
+    ControlId::ClipSaveAs,
+    ControlId::ClipShare,
+];
+
+fn hold(bar: &mut Bar, ids: &[ControlId], held: bool) {
     for c in &mut bar.controls {
-        if matches!(
-            c.id,
-            ControlId::ClipCopy | ControlId::ClipSaveAs | ControlId::ClipShare
-        ) {
-            if preparing {
+        if ids.contains(&c.id) {
+            if held {
                 c.state = ControlState::Disabled;
             } else if c.state == ControlState::Disabled {
                 c.state = ControlState::Normal;
+            }
+            if c.id == ControlId::ClipDelete {
+                break;
             }
         }
     }
 }
 
-/// Delete waits (`held`: the file is being prepared, opened, saved elsewhere or deleted).
-pub fn hold_delete(bar: &mut Bar, held: bool) {
+fn whole(size: Size) -> Rect {
+    Rect {
+        left: 0,
+        top: 0,
+        right: size.w as i32,
+        bottom: size.h as i32,
+    }
+}
+
+fn play_icon(playing: bool) -> char {
+    if playing { PAUSE_ICON } else { PLAY_ICON }
+}
+
+fn mark_pressed(bar: &mut Bar, id: ControlId, keep_checked: bool) {
     if let Some(c) = bar
         .controls
         .iter_mut()
-        .find(|c| c.id == ControlId::ClipDelete)
+        .find(|c| c.id == id && (!keep_checked || c.state != ControlState::Checked))
     {
-        if held {
-            c.state = ControlState::Disabled;
-        } else if c.state == ControlState::Disabled {
-            c.state = ControlState::Normal;
-        }
+        c.state = ControlState::Pressed;
     }
+}
+
+fn bar_animations(bar: Option<&Bar>, animate: bool, now: Instant) -> BarAnimations {
+    let mut anims = BarAnimations::new(animate);
+    if let Some(bar) = bar {
+        anims.bar_at_once(bar);
+        anims.update(bar, None, now);
+    }
+    anims
 }
 
 /// How a Delete's work on the file ended.
@@ -1921,12 +1933,7 @@ impl State {
 
     /// The client area, from its top left.
     fn client_rect(&self) -> Rect {
-        Rect {
-            left: 0,
-            top: 0,
-            right: self.client.w as i32,
-            bottom: self.client.h as i32,
-        }
+        whole(self.client)
     }
 
     // ---------- The player ----------
@@ -2063,8 +2070,7 @@ impl State {
                 p.set_wake(Arc::clone(&self.wake));
                 self.play_queued = false;
                 self.playing = p.is_playing();
-                self.play_glyph
-                    .snap(if self.playing { PAUSE_ICON } else { PLAY_ICON });
+                self.play_glyph.snap(play_icon(self.playing));
                 self.player = Some(p);
                 if !self.shown {
                     self.fit_window_to_video();
@@ -2240,11 +2246,7 @@ impl State {
             // `self.playing` as they pause.
             let ended = self.playing && snap.error.is_none();
             self.playing = playing;
-            self.play_glyph.set(
-                if playing { PAUSE_ICON } else { PLAY_ICON },
-                now,
-                self.animate,
-            );
+            self.play_glyph.set(play_icon(playing), now, self.animate);
             self.set_mark(!playing, now);
             self.relayout_bar();
             if ended {
@@ -2337,12 +2339,8 @@ impl State {
             // the button turns at once as it does when playback starts.
             if self.not_ready || self.loading {
                 self.play_queued = !self.play_queued;
-                let glyph = if self.play_queued {
-                    PAUSE_ICON
-                } else {
-                    PLAY_ICON
-                };
-                self.play_glyph.set(glyph, now, self.animate);
+                self.play_glyph
+                    .set(play_icon(self.play_queued), now, self.animate);
                 self.relayout_bar();
             }
             return;
@@ -2363,11 +2361,8 @@ impl State {
             }
         }
         self.playing = self.player.as_ref().is_some_and(Player::is_playing);
-        self.play_glyph.set(
-            if self.playing { PAUSE_ICON } else { PLAY_ICON },
-            now,
-            self.animate,
-        );
+        self.play_glyph
+            .set(play_icon(self.playing), now, self.animate);
         self.set_mark(!self.playing, now);
         self.relayout_bar();
     }
@@ -2596,8 +2591,8 @@ impl State {
         self.bar_state.muted = self.muted;
         let mut bar =
             clip_bar(self.layout.bar, self.scale, &self.bar_state).with_states_of(&self.bar);
-        hold_while_preparing(&mut bar, self.preparing());
-        hold_delete(&mut bar, self.delete_disabled());
+        hold(&mut bar, HELD_WHILE_PREPARING, self.preparing());
+        hold(&mut bar, &[ControlId::ClipDelete], self.delete_disabled());
         file_actions(
             &mut bar,
             self.external.is_some(),
@@ -2605,13 +2600,11 @@ impl State {
             self.share_ready(),
         );
         if self.trim.is_some() && too_short_to_trim(self.frames, self.fps()) {
-            hold_apply(&mut bar, true);
+            hold(&mut bar, &[ControlId::TrimApply], true);
         }
         bar.hover(self.pointer.filter(|_| !self.flyout_open()));
-        if let Some(id) = self.pressed
-            && let Some(c) = bar.controls.iter_mut().find(|c| c.id == id)
-        {
-            c.state = ControlState::Pressed;
+        if let Some(id) = self.pressed {
+            mark_pressed(&mut bar, id, false);
         }
         self.bar = bar;
         self.parts.push(self.time_area());
@@ -3141,9 +3134,7 @@ impl State {
             Some(f) => &mut f.bar,
             None => &mut self.bar,
         };
-        if let Some(c) = bar.controls.iter_mut().find(|c| c.id == id) {
-            c.state = ControlState::Pressed;
-        }
+        mark_pressed(bar, id, false);
         self.capture();
         self.parts.push(self.time_area());
         if let Some(r) = self.flyout_area() {
@@ -3262,10 +3253,7 @@ impl State {
         };
         let mut f = volume_flyout(button, self.scale, self.volume, self.muted);
         f.bar.hover(self.pointer);
-        let mut anims = BarAnimations::new(self.animate);
-        anims.bar_at_once(&f.bar);
-        anims.update(&f.bar, None, now);
-        self.flyout_anims = anims;
+        self.flyout_anims = bar_animations(Some(&f.bar), self.animate, now);
         self.volume_slider_hover = self
             .pointer
             .is_some_and(|p| Self::on_volume_slider(&f, p, self.scale));
@@ -3599,19 +3587,14 @@ impl State {
                 Done::Copied(Err(ClipError::Newer)) => {}
                 Done::Copied(Err(_)) => self.show_toast(ToastKind::Problem, COPY_FAILED),
                 Done::Missing => self.show_toast(ToastKind::Problem, OPEN_FAILED),
-                Done::Saved(Some(true)) => {
+                Done::Saved(result) => {
                     self.saving = false;
                     self.relayout_bar();
-                    self.show_toast(ToastKind::Done, SAVED);
-                }
-                Done::Saved(Some(false)) => {
-                    self.saving = false;
-                    self.relayout_bar();
-                    self.show_toast(ToastKind::Problem, SAVE_FAILED);
-                }
-                Done::Saved(None) => {
-                    self.saving = false;
-                    self.relayout_bar();
+                    match result {
+                        Some(true) => self.show_toast(ToastKind::Done, SAVED),
+                        Some(false) => self.show_toast(ToastKind::Problem, SAVE_FAILED),
+                        None => {}
+                    }
                 }
                 Done::Folder(true) => {}
                 Done::Folder(false) => self.show_toast(ToastKind::Problem, FOLDER_FAILED),
@@ -3912,6 +3895,15 @@ impl State {
 
     fn toast_shown(&self, now: Instant) -> Option<BarToast<'_>> {
         let t = self.toast.as_ref()?;
+        self.toast_at(t, now.saturating_duration_since(t.since), self.animate)
+    }
+
+    fn toast_at<'a>(
+        &self,
+        t: &'a ShownToast,
+        age: Duration,
+        animate: bool,
+    ) -> Option<BarToast<'a>> {
         let plate = self.layout.plate;
         let anchor = self.toast_anchor();
         let (text, at) = t.measured;
@@ -3924,9 +3916,9 @@ impl State {
             text.rescaled(at, self.scale),
             plate,
             self.scale,
-            now.saturating_duration_since(t.since),
+            age,
             None,
-            self.animate,
+            animate,
         )
     }
 
@@ -3971,23 +3963,11 @@ impl State {
 
     /// Where the toast showing rests, shadow included.
     fn toast_rest_area(&self) -> Option<Rect> {
-        let t = self.toast.as_ref()?;
-        let plate = self.layout.plate;
-        let (text, at) = t.measured;
-        let toast = bar_toast(
-            self.toast_anchor(),
-            ToastMessage {
-                kind: t.kind,
-                text: &t.text,
-            },
-            text.rescaled(at, self.scale),
-            plate,
-            self.scale,
-            Duration::ZERO,
-            None,
-            false,
-        )?;
-        Some(toast.at_rest().area())
+        Some(
+            self.toast_at(self.toast.as_ref()?, Duration::ZERO, false)?
+                .at_rest()
+                .area(),
+        )
     }
 
     // ---------- The tooltip ----------
@@ -4275,23 +4255,11 @@ impl State {
                     .as_ref()
                     .filter(|_| stand_in_shows(image.is_some(), first))
                 {
-                    let s = i.size();
-                    let src = Rect {
-                        left: 0,
-                        top: 0,
-                        right: s.w as i32,
-                        bottom: s.h as i32,
-                    };
+                    let src = whole(i.size());
                     p.bitmap(i, src, RectF::from(dest));
                 }
                 if let Some(i) = image {
-                    let s = i.size();
-                    let src = Rect {
-                        left: 0,
-                        top: 0,
-                        right: s.w as i32,
-                        bottom: s.h as i32,
-                    };
+                    let src = whole(i.size());
                     let draw = |p: &mut Painter<'_>| {
                         if playing || self.trim_presence.running(now) {
                             p.bitmap_quick(i, src, RectF::from(dest));
@@ -4976,7 +4944,7 @@ mod tests {
     #[test]
     fn a_closing_flyout_fades_evenly_and_slides_on_accelerate() {
         let now = Instant::now();
-        let mut p = settled_presence(FLYOUT, true, now);
+        let mut p = Presence::shown_at_once(FLYOUT, true);
         p.set(false, now);
         let mut m = Motion::SETTLED;
         set_flyout_motion(&mut m, &p, now + snip_render::MOVING_FADE / 2);
@@ -5363,16 +5331,16 @@ mod tests {
             ]
         );
         // Delete waits too, as the window holds it while the clip is prepared.
-        hold_while_preparing(&mut bar, true);
-        hold_delete(&mut bar, true);
+        hold(&mut bar, HELD_WHILE_PREPARING, true);
+        hold(&mut bar, &[ControlId::ClipDelete], true);
         assert_eq!(
             walk(&bar, false, false)[..6],
             [
                 ClipPlay, ClipVolume, ClipTrim, ClipGif, ClipFolder, ClipPlay
             ]
         );
-        hold_while_preparing(&mut bar, false);
-        hold_delete(&mut bar, false);
+        hold(&mut bar, HELD_WHILE_PREPARING, false);
+        hold(&mut bar, &[ControlId::ClipDelete], false);
         assert!(bar.controls.iter().all(|c| c.state == ControlState::Normal));
     }
 
@@ -5828,9 +5796,9 @@ mod tests {
                 .find(|c| c.id == ControlId::TrimApply)
                 .map(|c| c.state)
         };
-        hold_apply(&mut bar, true);
+        hold(&mut bar, &[ControlId::TrimApply], true);
         assert_eq!(apply(&bar), Some(ControlState::Disabled));
-        hold_apply(&mut bar, false);
+        hold(&mut bar, &[ControlId::TrimApply], false);
         assert_eq!(apply(&bar), Some(ControlState::Normal));
         assert!(too_short_to_trim(29, 60));
         assert!(!too_short_to_trim(30, 60));
@@ -5934,21 +5902,6 @@ mod tests {
         // Animations off: settled at once.
         g.set(PAUSE_ICON, at(200), false);
         assert_eq!(g.fade_at(at(200), false), None);
-    }
-
-    #[test]
-    fn settled_presence_starts_at_one_and_still_animates_out() {
-        let t0 = Instant::now();
-        let mut p = settled_presence(TIP, true, t0);
-        assert!(p.shown());
-        assert!(!p.running(t0));
-        assert_eq!(p.at(t0), None);
-        // Turning it off still animates out over TIP (167 ms linear).
-        p.set(false, t0);
-        assert!(p.running(t0));
-        let mid = p.at(t0 + Duration::from_millis(83)).map(|a| a.opacity);
-        assert!(mid.is_some_and(|o| o > 0.4 && o < 0.6), "{mid:?}");
-        assert!(!p.running(t0 + Duration::from_millis(167)));
     }
 
     #[test]

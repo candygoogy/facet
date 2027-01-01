@@ -15,6 +15,7 @@
 //! made, and nothing is said, while no UI Automation client listens
 //! ([`clients_listening`]).
 
+use crate::system::wide;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -133,11 +134,6 @@ pub fn announce(hwnd: HWND, text: &str, urgency: Urgency) -> bool {
 fn notify(hwnd: HWND, event: u32) {
     // SAFETY: plain call about the caller's own window.
     unsafe { NotifyWinEvent(event, hwnd, OBJID_CLIENT.0, CHILDID_SELF as i32) };
-}
-
-/// `s` as a NUL-terminated UTF-16 string.
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// A VARIANT holding `v` as a 4-byte integer.

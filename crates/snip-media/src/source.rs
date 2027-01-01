@@ -27,13 +27,13 @@ use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView,
-    ID3D11ShaderResourceView, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_USAGE_DEFAULT,
+    ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11ShaderResourceView,
+    ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
@@ -1110,26 +1110,15 @@ impl Drop for Source {
 
 /// One BGRA texture of the video's size that frames are drawn or copied into.
 fn frame_texture(device: &ID3D11Device, s: Size) -> Result<ID3D11Texture2D, MediaError> {
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: s.w,
-        Height: s.h,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-        CPUAccessFlags: 0,
-        MiscFlags: 0,
-    };
-    let mut t = None;
-    // SAFETY: the description is valid and the out pointer lives through the call.
-    unsafe { device.CreateTexture2D(&desc, None, Some(&mut t)) }
-        .map_err(|e| dev_err("CreateTexture2D", &e))?;
-    t.ok_or(MediaError::Unsupported("no frame texture"))
+    crate::gif_export::texture(
+        device,
+        s,
+        DXGI_FORMAT_B8G8R8A8_UNORM,
+        D3D11_USAGE_DEFAULT,
+        (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        0,
+        ("CreateTexture2D", "no frame texture"),
+    )
 }
 
 /// The size a window's capture records at: its capture's `w` x `h`, made even. `TooSmall`

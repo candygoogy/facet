@@ -7,11 +7,10 @@ use snip_settings::Shortcut;
 use snip_win::{HotKeys, Trigger, overlay_probe as q};
 
 use super::{
-    CLIPBOARD_LIMIT, Ctx, OVERLAY, check_rect, clipboard_picture, no_file_appears, sys,
-    take_saved_file, trigger_at, wait,
+    CLIPBOARD_LIMIT, Ctx, OVERLAY, PIN, centre_of, check_rect, clipboard_picture, no_file_appears,
+    sys, take_saved_file, trigger_at, visible, wait,
 };
 
-const PIN: &str = "snip.pin";
 const DIALOG: &str = "#32770";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,13 +42,7 @@ struct Pattern<'a> {
 fn setup(ctx: &Ctx, pid: u32) -> Result<Pattern<'_>, String> {
     let pattern = ctx.start_pattern(&["--zones"])?;
     let window = visible(pattern.pid(), "snip-e2e-pattern-part").ok_or("no pattern parent")?;
-    let [left, top, right, bottom] = sys::window_rect(window).ok_or("no pattern bounds")?;
-    let parent = Rect {
-        left,
-        top,
-        right,
-        bottom,
-    };
+    let parent = super::rect_of(sys::window_rect(window).ok_or("no pattern bounds")?);
     Ok(Pattern {
         ctx,
         _process: pattern,
@@ -118,16 +111,6 @@ pub(super) fn run(
     Ok(())
 }
 
-fn visible(pid: u32, class: &str) -> Option<isize> {
-    sys::windows_of(pid, class)
-        .into_iter()
-        .find(|&h| sys::is_visible(h))
-}
-
-fn centre(r: Rect) -> (i32, i32) {
-    ((r.left + r.right) / 2, (r.top + r.bottom) / 2)
-}
-
 fn sent(ok: bool) -> Result<(), String> {
     ok.then_some(())
         .ok_or_else(|| "input was refused".to_owned())
@@ -168,7 +151,7 @@ impl Pattern<'_> {
         if !ctx.pattern_covers() || !sys::is_visible(self.window) {
             return Err("the pattern no longer covers every monitor".to_owned());
         }
-        let (x, y) = centre(self.child);
+        let (x, y) = centre_of(self.child);
         let start = if space {
             (x, y)
         } else {
@@ -214,7 +197,7 @@ impl Pattern<'_> {
         ))?;
         let h = self.open(case == Case::Space)?;
         let before = sys::clipboard_sequence();
-        let (x, y) = centre(self.child);
+        let (x, y) = centre_of(self.child);
         let mut expected = self.child;
         if matches!(case, Case::Parent | Case::Click | Case::Settings) {
             sent(sys::wheel_up())?;

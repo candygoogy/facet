@@ -57,7 +57,7 @@ fn main() -> ExitCode {
         }
     };
     eprintln!("hidden: running on {}", place.name());
-    let before = hidden::clipboard_sequence();
+    let before = snip_e2e::sys::clipboard_sequence();
     let rest: Vec<&std::ffi::OsStr> = rest.iter().map(OsString::as_os_str).collect();
     let code = match place.run(program, &rest, limit) {
         Ok(code) => code,
@@ -66,7 +66,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if hidden::clipboard_sequence() != before {
+    if snip_e2e::sys::clipboard_sequence() != before {
         eprintln!(
             "hidden: the user's clipboard changed during the run (a test used it, or the user \
              copied something)"

@@ -25,9 +25,9 @@ use windows::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
-    PeekMessageW, PostMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, WH_MOUSE_LL, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT, WM_USER,
+    CallNextHookEx, HC_ACTION, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostMessageW,
+    PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WM_MOUSEHWHEEL,
+    WM_MOUSEWHEEL, WM_QUIT, WM_USER,
 };
 
 use crate::WinError;
@@ -156,14 +156,7 @@ fn hook_thread(shared: &Shared, target: isize, messages: WheelMessages) {
         }
     };
     info!("wheel sink: mouse hook installed");
-    // SAFETY: `msg` is valid for each call; the loop ends on WM_QUIT (0) or an error (-1).
-    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
-        // SAFETY: `msg` was filled in by GetMessageW.
-        unsafe {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
+    crate::system::run_message_loop();
     // SAFETY: the hook installed on this thread; fails harmlessly if Windows removed it.
     let _ = unsafe { UnhookWindowsHookEx(hook) };
     FEED.set(None);

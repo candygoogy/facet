@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How often [`watch`] looks at the pattern.
-pub const WATCH_STEP: Duration = Duration::from_millis(100);
+const WATCH_STEP: Duration = Duration::from_millis(100);
 
 /// The test's recording helper, as the guard reaches it.
 pub trait Helper {
@@ -199,12 +199,11 @@ pub enum Watched {
     PatternLost(Duration),
 }
 
-/// Waits up to `limit` for `done`, looking every `step` whether the pattern still `covers`
+/// Waits up to `limit` for `done`, looking every `WATCH_STEP` whether the pattern still `covers`
 /// the desktop; stops at the first look that finds it does not. The pattern is looked at
 /// before `done`, so a lost pattern is never missed.
 pub fn watch(
     limit: Duration,
-    step: Duration,
     clock: &mut impl Clock,
     mut covers: impl FnMut() -> bool,
     mut done: impl FnMut() -> bool,
@@ -220,7 +219,7 @@ pub fn watch(
         if elapsed >= limit {
             return Watched::Elapsed;
         }
-        clock.sleep(step.min(limit - elapsed));
+        clock.sleep(WATCH_STEP.min(limit - elapsed));
     }
 }
 
@@ -577,7 +576,6 @@ mod tests {
         let now = c.now.clone();
         let seen = watch(
             Duration::from_secs(120),
-            WATCH_STEP,
             &mut c,
             || now.get() < Duration::from_millis(2350),
             || false,
@@ -588,13 +586,7 @@ mod tests {
     #[test]
     fn a_watch_with_the_pattern_there_lasts_its_limit_in_short_steps() {
         let mut c = clock();
-        let seen = watch(
-            Duration::from_millis(1050),
-            WATCH_STEP,
-            &mut c,
-            || true,
-            || false,
-        );
+        let seen = watch(Duration::from_millis(1050), &mut c, || true, || false);
         assert_eq!(seen, Watched::Elapsed);
         assert_eq!(c.now.get(), Duration::from_millis(1050));
         assert_eq!(c.sleeps, 11);
@@ -606,7 +598,6 @@ mod tests {
         let mut looks = 0;
         let seen = watch(
             Duration::from_secs(90),
-            WATCH_STEP,
             &mut c,
             || true,
             || {

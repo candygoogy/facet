@@ -8,10 +8,7 @@
 //! count only when the user starts it from their own terminal (the result's header says
 //! `provisional` otherwise).
 
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
-
-use crate::e2e;
+use crate::e2e::Harness;
 
 /// What `--help` prints.
 pub const USAGE: &str = "\
@@ -38,77 +35,25 @@ and mouse; refuses to run while a facet.exe runs. Clips are deleted afterwards.
   --dir <folder>  scratch folder for Facet's data and the clips, deleted afterwards
                   (default target\\snip-e2e-rec)";
 
-/// What the command line asks for.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Options {
-    /// `--help`: print the usage, build and run nothing.
-    pub help: bool,
-    /// Arguments handed to the harness.
-    pub harness: Vec<String>,
-    /// The scratch folder, if given.
-    pub dir: Option<String>,
-}
-
-/// Reads the arguments after `rec-test`.
-pub fn parse(args: &[String]) -> Result<Options, String> {
-    let mut o = Options::default();
-    let mut it = args.iter();
-    while let Some(flag) = it.next() {
-        match flag.as_str() {
-            "--help" | "-h" => o.help = true,
-            "--seconds" | "--countdown-runs" | "--out" | "--dir" => {
-                let value = it
-                    .next()
-                    .ok_or_else(|| format!("{flag} needs a value\n\n{USAGE}"))?;
-                match flag.as_str() {
-                    "--dir" => o.dir = Some(value.clone()),
-                    "--seconds" | "--countdown-runs" => {
-                        value
-                            .parse::<u32>()
-                            .ok()
-                            .filter(|&s| s >= 1)
-                            .ok_or_else(|| {
-                                format!("{flag} takes a whole number from 1\n\n{USAGE}")
-                            })?;
-                        o.harness.extend([flag.clone(), value.clone()]);
-                    }
-                    _ => o.harness.extend([flag.clone(), value.clone()]),
-                }
-            }
-            _ => return Err(format!("unknown argument {flag}\n\n{USAGE}")),
-        }
-    }
-    Ok(o)
-}
-
-/// `cargo xtask rec-test ...`.
-pub fn rec_test(cargo: &OsString, root: &Path, args: &[String]) -> Result<(), String> {
-    let o = parse(args)?;
-    if o.help {
-        println!("{USAGE}");
-        return Ok(());
-    }
-    let dir = o
-        .dir
-        .map_or_else(|| e2e::default_dir("-rec"), PathBuf::from);
-    let programs = e2e::build(cargo, root, true)?;
-    let extra: Vec<OsString> = o.harness.into_iter().map(OsString::from).collect();
-    e2e::run_harness(&programs, "rec-test", &dir, &extra)
-}
+pub(super) const COMMAND: Harness = Harness {
+    command: "rec-test",
+    suffix: "-rec",
+    usage: USAGE,
+    switches: &[],
+    values: &["--seconds", "--countdown-runs"],
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn args(a: &[&str]) -> Vec<String> {
-        a.iter().map(|s| s.to_string()).collect()
-    }
+    use crate::e2e::Options;
+    use crate::to_strings as args;
 
     #[test]
     fn seconds_and_out_go_to_the_harness_and_the_folder_stays_here() {
-        assert_eq!(parse(&[]), Ok(Options::default()));
+        assert_eq!(COMMAND.parse(&[]), Ok(Options::default()));
         assert_eq!(
-            parse(&args(&[
+            COMMAND.parse(&args(&[
                 "--seconds",
                 "10",
                 "--dir",
@@ -118,21 +63,25 @@ mod tests {
             ])),
             Ok(Options {
                 help: false,
+                debug: false,
+                split: false,
                 harness: args(&["--seconds", "10", "--out", "r.txt"]),
                 dir: Some("D:\\x".to_owned()),
             })
         );
-        assert!(parse(&args(&["--seconds"])).is_err());
-        assert!(parse(&args(&["--seconds", "0"])).is_err());
-        assert!(parse(&args(&["--seconds", "ten"])).is_err());
-        assert!(parse(&args(&["--runs", "3"])).is_err());
+        assert!(COMMAND.parse(&args(&["--seconds"])).is_err());
+        assert!(COMMAND.parse(&args(&["--seconds", "0"])).is_err());
+        assert!(COMMAND.parse(&args(&["--seconds", "ten"])).is_err());
+        assert!(COMMAND.parse(&args(&["--runs", "3"])).is_err());
         assert_eq!(
-            parse(&args(&["--countdown-runs", "5"])).map(|o| o.harness),
+            COMMAND
+                .parse(&args(&["--countdown-runs", "5"]))
+                .map(|o| o.harness),
             Ok(args(&["--countdown-runs", "5"]))
         );
-        assert!(parse(&args(&["--countdown-runs", "0"])).is_err());
+        assert!(COMMAND.parse(&args(&["--countdown-runs", "0"])).is_err());
         // `--help` builds nothing.
-        assert!(parse(&args(&["--help"])).is_ok_and(|o| o.help));
-        assert!(parse(&args(&["-h"])).is_ok_and(|o| o.help));
+        assert!(COMMAND.parse(&args(&["--help"])).is_ok_and(|o| o.help));
+        assert!(COMMAND.parse(&args(&["-h"])).is_ok_and(|o| o.help));
     }
 }

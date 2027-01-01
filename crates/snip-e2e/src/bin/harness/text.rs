@@ -12,6 +12,7 @@ use snip_e2e::text_patch::{
 use snip_geometry::{Point, Rect, dip_to_px};
 use snip_render::{ControlId, TextTools};
 
+use super::file::squeeze;
 use super::{
     CLIPBOARD_LIMIT, Ctx, centre_of, clean_screenshots, click, clipboard_picture, drag, line,
     overlay_toolbar, trigger_and_wait_for_overlay, wait, wait_idle,
@@ -22,7 +23,7 @@ use super::{
 const SCAN_LIMIT: Duration = Duration::from_secs(5);
 
 /// The line snip logs once a scan's result is in, with `qr_chips=<count>`.
-const SCAN_DONE: &[&str] = &["overlay: scan done"];
+pub(super) const SCAN_DONE: &[&str] = &["overlay: scan done"];
 
 /// How long copied text may take to reach the clipboard.
 const TEXT_LIMIT: Duration = Duration::from_secs(2);
@@ -306,14 +307,6 @@ fn clipboard_text(limit: Duration) -> Option<String> {
         }
         std::thread::sleep(POLL);
     }
-}
-
-/// `s` in lower case without whitespace, for comparing recognised text.
-fn squeeze(s: &str) -> String {
-    s.chars()
-        .filter(|c| !c.is_whitespace())
-        .flat_map(char::to_lowercase)
-        .collect()
 }
 
 /// Closes the overlay with Esc, if it is open (twice: the first may only close a flyout).

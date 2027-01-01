@@ -88,9 +88,12 @@ fn raises_over(
 /// `hwnd`, a transient window of this thread, shows now: it is kept on top until
 /// [`hidden`]. Its own show already put it at the top of the topmost band.
 pub fn shown(hwnd: HWND) {
+    update(|s| s.add(hwnd.0 as isize));
+}
+fn update(change: impl FnOnce(&mut OnTop)) {
     ON_TOP.with(|s| {
         if let Ok(mut s) = s.try_borrow_mut() {
-            s.add(hwnd.0 as isize);
+            change(&mut s);
             sync(&mut s);
         }
     });
@@ -99,22 +102,12 @@ pub fn shown(hwnd: HWND) {
 /// `hwnd`, a transient window of this thread, shows now directly under `above`, another
 /// one shown: both are kept on top, `hwnd` still under `above`, until [`hidden`].
 pub fn shown_under(hwnd: HWND, above: HWND) {
-    ON_TOP.with(|s| {
-        if let Ok(mut s) = s.try_borrow_mut() {
-            s.add_under(hwnd.0 as isize, above.0 as isize);
-            sync(&mut s);
-        }
-    });
+    update(|s| s.add_under(hwnd.0 as isize, above.0 as isize));
 }
 
 /// `hwnd` is hidden or destroyed: no longer kept on top.
 pub fn hidden(hwnd: HWND) {
-    ON_TOP.with(|s| {
-        if let Ok(mut s) = s.try_borrow_mut() {
-            s.remove(hwnd.0 as isize);
-            sync(&mut s);
-        }
-    });
+    update(|s| s.remove(hwnd.0 as isize));
 }
 
 /// Sets the hook when a window shows and there is none; removes it when none shows.

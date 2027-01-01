@@ -10,17 +10,18 @@ use snip_geometry::Size;
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer, IMFMediaType, IMFSample, IMFSourceReader, MF_MT_AUDIO_NUM_CHANNELS,
     MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
-    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_PD_DURATION, MF_SOURCE_READER_ALL_STREAMS,
+    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_PD_DURATION,
     MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
-    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MFAudioFormat_Float, MFCreateMediaType,
-    MFMediaType_Audio, MFMediaType_Video, MFSampleExtension_CleanPoint, MFVideoFormat_RGB32,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE, MFAudioFormat_Float,
+    MFCreateMediaType, MFMediaType_Audio, MFMediaType_Video, MFSampleExtension_CleanPoint,
+    MFVideoFormat_RGB32,
 };
-use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::{GUID, HSTRING};
 
 use crate::encoder::{MfRuntime, attributes, mf};
 use crate::marks::{TONE_HZ, read_counter, read_stripe};
+use crate::mp4box::{children, first};
+use crate::trim::{next, only_stream, seek, select_only};
 use crate::{MediaError, TICKS_PER_SECOND, Ticks, media_file};
 
 /// What `inspect` found in a clip.
@@ -110,7 +111,14 @@ pub fn write_pattern_clip(
         writer.write_frame(&frame, t)?;
         writer.write_audio(&silence, t)?;
     }
-    writer.finish()
+    let busy = writer.dropped_busy();
+    writer.finish()?;
+    if busy != 0 {
+        return Err(MediaError::Encoder(format!(
+            "pattern clip dropped {busy} frames while busy"
+        )));
+    }
+    Ok(())
 }
 
 /// The test pattern's counter on the BGRA texture `texture` of `device`, read back from the
@@ -277,7 +285,7 @@ fn is_fragmented(path: &Path) -> std::io::Result<bool> {
             b"moov" if size <= 64 << 20 => {
                 let mut body = vec![0u8; (size - header) as usize];
                 f.read_exact(&mut body)?;
-                if has_child(&body, b"mvex") {
+                if children(&body).is_ok_and(|kids| first(&kids, b"mvex").is_some()) {
                     return Ok(true);
                 }
             }
@@ -286,22 +294,6 @@ fn is_fragmented(path: &Path) -> std::io::Result<bool> {
         pos += size;
     }
     Ok(false)
-}
-
-/// Whether the box contents `body` hold a direct child box of `kind`.
-fn has_child(body: &[u8], kind: &[u8; 4]) -> bool {
-    let mut at = 0usize;
-    while let Some(head) = body.get(at..at + 8) {
-        if &head[4..8] == kind {
-            return true;
-        }
-        let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
-        if size < 8 {
-            return false;
-        }
-        at += size;
-    }
-    false
 }
 
 /// Missing and repeated frame numbers, from each frame's counter (`None`: unreadable).
@@ -408,10 +400,7 @@ fn reader(
         a.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)
             .map_err(mf("video processing"))?;
         let r = media_file::reader(url, Some(&a)).map_err(mf("MFCreateSourceReaderFromURL"))?;
-        r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
-            .map_err(mf("SetStreamSelection"))?;
-        r.SetStreamSelection(stream, true)
-            .map_err(mf("SetStreamSelection"))?;
+        select_only(&r, stream)?;
         let t = MFCreateMediaType().map_err(mf("MFCreateMediaType"))?;
         t.SetGUID(&MF_MT_MAJOR_TYPE, major).map_err(mf("type"))?;
         t.SetGUID(&MF_MT_SUBTYPE, subtype).map_err(mf("type"))?;
@@ -419,34 +408,6 @@ fn reader(
             .map_err(mf("SetCurrentMediaType"))?;
         Ok(r)
     }
-}
-
-/// The next sample of `stream`: `Ok(None)` at the end.
-fn next(
-    r: &IMFSourceReader,
-    stream: u32,
-) -> Result<Option<(Ticks, Option<IMFSample>)>, MediaError> {
-    let (mut flags, mut time) = (0u32, 0i64);
-    let mut sample = None;
-    // SAFETY: every out pointer is valid for the call.
-    unsafe {
-        r.ReadSample(
-            stream,
-            0,
-            None,
-            Some(&mut flags),
-            Some(&mut time),
-            Some(&mut sample),
-        )
-    }
-    .map_err(mf("ReadSample"))?;
-    if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
-        return Err(MediaError::Encoder("the source reader failed".into()));
-    }
-    if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 && sample.is_none() {
-        return Ok(None);
-    }
-    Ok(Some((time, sample)))
 }
 
 /// The decoded picture's buffer size and shown size, and its default stride.
@@ -490,7 +451,7 @@ fn read_video(url: &HSTRING) -> Result<VideoScan, MediaError> {
         end: 0,
     };
     let mut top_down = Vec::new();
-    while let Some((time, sample)) = next(&r, VIDEO)? {
+    while let Some((time, sample, _)) = next(&r, VIDEO)? {
         let Some(sample) = sample else { continue };
         // The type can change after the first frame (the decoder learns the real size).
         // SAFETY: plain getter on a live reader.
@@ -589,7 +550,7 @@ fn read_audio(url: &HSTRING) -> Result<Option<AudioScan>, MediaError> {
     };
     let mut start: Option<Ticks> = None;
     let mut mono: Vec<f32> = Vec::new();
-    while let Some((time, sample)) = next(&r, AUDIO)? {
+    while let Some((time, sample, _)) = next(&r, AUDIO)? {
         let Some(sample) = sample else { continue };
         let t0 = *start.get_or_insert(time);
         // Each block at its own time; a hole becomes silence.
@@ -619,7 +580,11 @@ fn read_audio(url: &HSTRING) -> Result<Option<AudioScan>, MediaError> {
 /// The container's duration.
 fn container_duration(url: &HSTRING) -> Option<Ticks> {
     let r = media_file::reader(url, None).ok()?;
-    // SAFETY: plain Media Foundation calls on a reader this function owns.
+    reader_duration(&r)
+}
+
+pub(crate) fn reader_duration(r: &IMFSourceReader) -> Option<Ticks> {
+    // SAFETY: plain Media Foundation calls on a live reader.
     unsafe {
         let v = r
             .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
@@ -649,9 +614,9 @@ impl CodedFrame {
 /// The clip's coded video frames in stored order, not decoded.
 pub fn coded_frames(path: &Path) -> Result<Vec<CodedFrame>, MediaError> {
     let _mf = MfRuntime::start()?;
-    let r = coded_reader(path)?;
+    let r = only_stream(&HSTRING::from(path.as_os_str()), VIDEO)?;
     let mut out = Vec::new();
-    while let Some((time, sample)) = next(&r, VIDEO)? {
+    while let Some((time, sample, _)) = next(&r, VIDEO)? {
         if let Some(sample) = sample {
             out.push(coded(&sample, time)?);
         }
@@ -663,28 +628,14 @@ pub fn coded_frames(path: &Path) -> Result<Vec<CodedFrame>, MediaError> {
 /// (`None` past the end). Each call opens the clip afresh (see [`counter_at`]).
 pub fn seek_landing(path: &Path, t: Ticks) -> Result<Option<CodedFrame>, MediaError> {
     let _mf = MfRuntime::start()?;
-    let r = coded_reader(path)?;
+    let r = only_stream(&HSTRING::from(path.as_os_str()), VIDEO)?;
     seek(&r, t)?;
-    while let Some((time, sample)) = next(&r, VIDEO)? {
+    while let Some((time, sample, _)) = next(&r, VIDEO)? {
         if let Some(sample) = sample {
             return Ok(Some(coded(&sample, time)?));
         }
     }
     Ok(None)
-}
-
-/// A reader giving the video stream's stored (compressed) samples: no type is set.
-fn coded_reader(path: &Path) -> Result<IMFSourceReader, MediaError> {
-    let url = HSTRING::from(path.as_os_str());
-    let r = media_file::reader(&url, None).map_err(mf("MFCreateSourceReaderFromURL"))?;
-    // SAFETY: plain Media Foundation calls on a reader this function owns.
-    unsafe {
-        r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
-            .map_err(mf("SetStreamSelection"))?;
-        r.SetStreamSelection(VIDEO, true)
-            .map_err(mf("SetStreamSelection"))?;
-        Ok(r)
-    }
 }
 
 /// A stored video sample as a `CodedFrame`.
@@ -707,13 +658,6 @@ fn coded(sample: &IMFSample, time: Ticks) -> Result<CodedFrame, MediaError> {
             nal_types,
         })
     }
-}
-
-/// Seeks `r` to `t` (Media Foundation lands at or before it).
-fn seek(r: &IMFSourceReader, t: Ticks) -> Result<(), MediaError> {
-    let at = PROPVARIANT::from(t);
-    // SAFETY: `at` is a VT_I8 position in 100 ns units (GUID_NULL) and outlives the call.
-    unsafe { r.SetCurrentPosition(&GUID::zeroed(), &at) }.map_err(mf("SetCurrentPosition"))
 }
 
 /// The NAL unit types in an H.264 sample: start-code delimited (Annex B), else with 4-byte
@@ -755,7 +699,7 @@ pub fn counter_at(path: &Path, t: Ticks) -> Result<Option<u64>, MediaError> {
     seek(&r, t)?;
     // The seek lands at or before `t`; decoding runs on to the frame covering `t` (or the
     // first one past it, should the seek land late).
-    while let Some((time, sample)) = next(&r, VIDEO)? {
+    while let Some((time, sample, _)) = next(&r, VIDEO)? {
         let Some(sample) = sample else { continue };
         // SAFETY: plain getter on a live sample.
         let d = unsafe { sample.GetSampleDuration() }.unwrap_or(0);

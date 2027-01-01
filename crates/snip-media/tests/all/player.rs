@@ -30,23 +30,7 @@ fn make_clip(device: &GraphicsDevice, remux: bool) -> Clip {
     } else {
         "player-fragmented"
     });
-    let mut writer = VideoWriter::create(&clip.0, SIZE, FPS, device).unwrap();
-    let silence = vec![0.0f32; AUDIO_RATE as usize / usize::from(FPS) * 2];
-    let start = Instant::now();
-    for n in 0..TOTAL {
-        let t = time_of(n, FPS);
-        let due = start + Duration::from_nanos(t as u64 * 100);
-        std::thread::sleep(due.saturating_duration_since(Instant::now()));
-        let frame = SourceFrame {
-            texture: pattern_texture(device, SIZE, n),
-            capture_time: t,
-            content_size: SIZE,
-        };
-        writer.write_frame(&frame, t).unwrap();
-        writer.write_audio(&silence, t).unwrap();
-    }
-    assert_eq!(writer.dropped_busy(), 0);
-    writer.finish().unwrap();
+    write_pattern_clip(&clip.0, SIZE, FPS, TOTAL, device).unwrap();
     if remux {
         remux_to_plain(&clip.0, Duration::from_secs(30)).unwrap();
     }

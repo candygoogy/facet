@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use snip_e2e::median_p95;
 use snip_e2e::sys::Qpc;
-use snip_e2e::{is_provisional, median_p95};
 use snip_geometry::{Bitmap, Point, Rect, Size, dip_to_px};
 use snip_render::{ColorFormat, ControlId, FlyoutKind, TextTools};
 
@@ -30,8 +30,7 @@ use super::{
 
 /// Tall picture size for active-save copy overlap (`> 16384` px tall, fits at `zoom = 1.0`
 /// horizontally on 1920+ wide displays via `Zoom::fit_width`).
-const TALL_W: u32 = 1600;
-const TALL_H: u32 = 20_000;
+const TALL: Size = Size { w: 1600, h: 20_000 };
 
 /// Logged by the background save worker once encoding and writing finish.
 const SAVE_WRITTEN_BG: &[&str] = &["editor: encoded and written in the background"];
@@ -212,10 +211,7 @@ pub(super) fn editor_row_with(
 
 /// Opens `path` in Core via `facet open <path>` and waits for the new editor window to show.
 pub(super) fn open_picture_in_editor(ctx: &Ctx, pid: u32, path: &Path) -> Result<isize, String> {
-    let before: Vec<isize> = sys::windows_of(pid, "snip editor")
-        .into_iter()
-        .filter(|&h| sys::is_visible(h))
-        .collect();
+    let before: Vec<isize> = sys::visible_windows(pid, "snip editor").collect();
     let out = ctx
         .snip_command()?
         .args(["open", &path.to_string_lossy()])
@@ -230,9 +226,7 @@ pub(super) fn open_picture_in_editor(ctx: &Ctx, pid: u32, path: &Path) -> Result
     }
     let mut found = None;
     wait::until(Duration::from_secs(10), "the opened editor window", || {
-        found = sys::windows_of(pid, "snip editor")
-            .into_iter()
-            .find(|&h| sys::is_visible(h) && !before.contains(&h));
+        found = sys::visible_windows(pid, "snip editor").find(|h| !before.contains(h));
         found.is_some()
     })?;
     found.ok_or_else(|| "no editor opened".to_owned())
@@ -436,13 +430,15 @@ fn editor_settings(ctx: &Ctx, pid: u32, preview: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn focus_editor(ctx: &Ctx, h: isize) -> Result<(Rect, u32, snip_render::Bar), String> {
+pub(super) fn focus_editor(
+    ctx: &Ctx,
+    h: isize,
+    what: &str,
+) -> Result<(Rect, u32, snip_render::Bar), String> {
     reach_editor(ctx, h)?;
     let (client, scale, row) = editor_row_with(ctx, h, TextTools::Off)?;
     click(client.left + 4, client.bottom - 4)?;
-    wait::until(wait::LIMIT, "the editor in front", || {
-        sys::foreground_window() == h
-    })?;
+    wait::until(wait::LIMIT, what, || sys::foreground_window() == h)?;
     Ok((client, scale, row))
 }
 
@@ -453,7 +449,7 @@ fn case_tall_copy_during_save(ctx: &Ctx, pid: u32) -> Result<(), String> {
     // Build and write a tall incompressible PNG into our scratch folder, then open it in Facet.
     let src_path = ctx.shots.with_file_name("tall-src.png");
     let save_path = ctx.shots.join("tall-saved.png");
-    let src_bmp = make_tall_bitmap(TALL_W, TALL_H);
+    let src_bmp = make_tall_bitmap(TALL.w, TALL.h);
     let png_bytes = snip_output::encode::encode_png_fast(&src_bmp, || false)
         .ok_or("could not encode tall-src.png")?;
     std::fs::write(&src_path, png_bytes)
@@ -462,7 +458,7 @@ fn case_tall_copy_during_save(ctx: &Ctx, pid: u32) -> Result<(), String> {
 
     let h = open_picture_in_editor(ctx, pid, &src_path)?;
     let result = (|| {
-        let (client, scale, row) = focus_editor(ctx, h)?;
+        let (client, scale, row) = focus_editor(ctx, h, "the editor in front")?;
 
         // Bind the editor to `save_path` via Save as once so subsequent saves use More -> Save
         // directly without a modal dialog.
@@ -482,14 +478,7 @@ fn case_tall_copy_during_save(ctx: &Ctx, pid: u32) -> Result<(), String> {
             sys::foreground_window() == h
         })?;
 
-        let (top_view, zoom) = tall_editor_view(
-            client,
-            scale,
-            Size {
-                w: TALL_W,
-                h: TALL_H,
-            },
-        );
+        let (top_view, zoom) = tall_editor_view(client, scale, TALL);
         let pen_btn = centre_of(row_button(&row, ControlId::Pen)?);
         let more_rect = row_button(&row, ControlId::More)?;
         let more_btn = centre_of(more_rect);
@@ -510,12 +499,8 @@ fn case_tall_copy_during_save(ctx: &Ctx, pid: u32) -> Result<(), String> {
             &snip_draw::default_style(),
         );
         let more_save_btn = centre_of(
-            more_menu
-                .controls
-                .iter()
-                .find(|c| c.id == ControlId::MoreSave)
-                .ok_or("no Save in More menu")?
-                .rect
+            super::control_rect(&more_menu.controls, ControlId::MoreSave)
+                .map_err(|_| "no Save in More menu")?
                 .translate(client.left, client.top),
         );
         // Right-click high inside the visible canvas so > 1000 px remain below it and MenuCopy
@@ -542,12 +527,8 @@ fn case_tall_copy_during_save(ctx: &Ctx, pid: u32) -> Result<(), String> {
             &snip_draw::default_style(),
         );
         let menu_copy_btn = centre_of(
-            ctx_menu
-                .controls
-                .iter()
-                .find(|c| c.id == ControlId::MenuCopy)
-                .ok_or("no Copy row in editor context menu")?
-                .rect
+            super::control_rect(&ctx_menu.controls, ControlId::MenuCopy)
+                .map_err(|_| "no Copy row in editor context menu")?
                 .translate(client.left, client.top),
         );
 
@@ -631,16 +612,10 @@ fn case_tall_copy_during_save(ctx: &Ctx, pid: u32) -> Result<(), String> {
             }
 
             let saved = decode_png(&save_path)?;
-            check_tall_sentinels(
-                &saved,
-                Size {
-                    w: TALL_W,
-                    h: TALL_H,
-                },
-            )?;
+            check_tall_sentinels(&saved, TALL)?;
             let pic_y = (((y_screen - top_view.top) as f32) / zoom).round() as u32;
             let row_lo = pic_y.saturating_sub(8);
-            let row_hi = (pic_y + 9).min(TALL_H);
+            let row_hi = (pic_y + 9).min(TALL.h);
             let px0 = (((x0 - top_view.left) as f32) / zoom).round() as u32 + 20;
             let px1 = (((x1 - top_view.left) as f32) / zoom).round() as u32 - 20;
             if !has_line(&saved, row_lo..row_hi, px0, px1) {
@@ -655,12 +630,7 @@ fn case_tall_copy_during_save(ctx: &Ctx, pid: u32) -> Result<(), String> {
         let (med_gap, _) = median_p95(&max_gaps).ok_or("no gap samples")?;
         let worst_gap = max_gaps.iter().copied().fold(0.0_f64, f64::max);
         let save_med = median_p95(&save_times).map_or(0.0, |(m, _)| m);
-        let (class, pm, sm) = sys::own_priority();
-        let note = if is_provisional(class, pm, sm) {
-            " provisional"
-        } else {
-            ""
-        };
+        let note = sys::provisional_note();
         println!(
             "     editor tall save+copy window_max_gap_ms median={med_gap:.2} max={worst_gap:.2} \
              save_ms median={save_med:.1} n={}{note}",
@@ -707,7 +677,7 @@ fn case_held_clipboard_text_colour_caption(ctx: &Ctx, pid: u32) -> Result<(), St
     let (h, _) = wait_for_editor(pid, "Untitled - Facet", clicked)?;
 
     let result = (|| {
-        let (client, scale, row_off) = focus_editor(ctx, h)?;
+        let (client, scale, row_off) = focus_editor(ctx, h, "the editor in front")?;
         let mut held_pings = Vec::with_capacity(3);
 
         // 1. Copied words while clipboard is held.
@@ -735,7 +705,7 @@ fn case_held_clipboard_text_colour_caption(ctx: &Ctx, pid: u32) -> Result<(), St
         hold.release();
 
         wait::clipboard_change(seq0, Duration::from_secs(3))?;
-        let copied_words = read_clipboard_text_until(Duration::from_secs(2))?;
+        let copied_words = super::reading::read_clipboard_text(Duration::from_secs(2))?;
         let got = squeeze(&copied_words);
         for want_line in snip_e2e::text_patch::LINES {
             if !got.contains(&squeeze(want_line)) {
@@ -779,12 +749,8 @@ fn case_held_clipboard_text_colour_caption(ctx: &Ctx, pid: u32) -> Result<(), St
         let picker_bar =
             snip_render::editor_picker_bar(local, scale, want_color, ColorFormat::Hex, false);
         let hex_btn = centre_of(
-            picker_bar
-                .controls
-                .iter()
-                .find(|c| c.id == ControlId::HexValue)
-                .ok_or("no HexValue button on editor colour picker bar")?
-                .rect
+            super::control_rect(&picker_bar.controls, ControlId::HexValue)
+                .map_err(|_| "no HexValue button on editor colour picker bar")?
                 .translate(client.left, client.top),
         );
 
@@ -806,7 +772,7 @@ fn case_held_clipboard_text_colour_caption(ctx: &Ctx, pid: u32) -> Result<(), St
         ctx.log
             .wait_for_more(EDITOR_COLOUR_COPIED, &before_colour_copy, wait::LIMIT)?;
         wait::clipboard_change(seq1, Duration::from_secs(3))?;
-        let got_hex = read_clipboard_text_until(Duration::from_secs(2))?;
+        let got_hex = super::reading::read_clipboard_text(Duration::from_secs(2))?;
         if got_hex != want_hex {
             return Err("copied colour did not match the sampled pixel".to_owned());
         }
@@ -841,7 +807,7 @@ fn case_held_clipboard_text_colour_caption(ctx: &Ctx, pid: u32) -> Result<(), St
         hold.release();
 
         wait::clipboard_change(seq2, Duration::from_secs(3))?;
-        let got_caption = read_clipboard_text_until(Duration::from_secs(2))?;
+        let got_caption = super::reading::read_clipboard_text(Duration::from_secs(2))?;
         if got_caption != "FACET" {
             return Err("caption copy did not match the selected text".to_owned());
         }
@@ -868,7 +834,7 @@ fn case_held_clipboard_text_colour_caption(ctx: &Ctx, pid: u32) -> Result<(), St
             return Err("post-failed-cut caption copy was refused".to_owned());
         }
         wait::clipboard_change(seq3, Duration::from_secs(3))?;
-        let intact = read_clipboard_text_until(Duration::from_secs(2))?;
+        let intact = super::reading::read_clipboard_text(Duration::from_secs(2))?;
         if intact != "FACET" {
             return Err("failed caption cut did not preserve the text".to_owned());
         }
@@ -883,12 +849,7 @@ fn case_held_clipboard_text_colour_caption(ctx: &Ctx, pid: u32) -> Result<(), St
 
         let (med, _) = median_p95(&held_pings).ok_or("no ping samples")?;
         let max = held_pings.iter().copied().fold(0.0_f64, f64::max);
-        let (class, pm, sm) = sys::own_priority();
-        let note = if is_provisional(class, pm, sm) {
-            " provisional"
-        } else {
-            ""
-        };
+        let note = sys::provisional_note();
         println!(
             "     editor held_clipboard window_ping_ms median={med:.2} max={max:.2} n={}{note}",
             held_pings.len()
@@ -909,7 +870,7 @@ fn case_undo_redo_close(ctx: &Ctx, pid: u32) -> Result<(), String> {
     let (h, _) = wait_for_editor(pid, "Untitled - Facet", clicked)?;
 
     let result = (|| {
-        let (client, scale, row) = focus_editor(ctx, h)?;
+        let (client, scale, row) = focus_editor(ctx, h, "the editor in front")?;
         let pic = editor_picture(
             client,
             scale,
@@ -977,10 +938,7 @@ fn case_undo_redo_close(ctx: &Ctx, pid: u32) -> Result<(), String> {
 }
 
 fn case_reserved_device_open(ctx: &Ctx, pid: u32) -> Result<(), String> {
-    let before: Vec<isize> = sys::windows_of(pid, "snip editor")
-        .into_iter()
-        .filter(|&h| sys::is_visible(h))
-        .collect();
+    let before: Vec<isize> = sys::visible_windows(pid, "snip editor").collect();
     for name in ["COM\u{00B9}.png", "NUL.png", "LPT\u{00B2}.photo.png"] {
         let target = ctx.shots.join(name);
         let out = ctx
@@ -994,10 +952,7 @@ fn case_reserved_device_open(ctx: &Ctx, pid: u32) -> Result<(), String> {
             ));
         }
     }
-    let after: Vec<isize> = sys::windows_of(pid, "snip editor")
-        .into_iter()
-        .filter(|&h| sys::is_visible(h))
-        .collect();
+    let after: Vec<isize> = sys::visible_windows(pid, "snip editor").collect();
     if after != before {
         return Err("facet open opened an editor for a reserved device stem".to_owned());
     }
@@ -1014,19 +969,6 @@ fn editor_ctrl_c() -> Result<Bitmap, String> {
     clipboard_picture(CLIPBOARD_LIMIT)
 }
 
-fn read_clipboard_text_until(limit: Duration) -> Result<String, String> {
-    let end = Instant::now() + limit;
-    loop {
-        if let Some(t) = snip_output::read_text().filter(|s| !s.is_empty()) {
-            return Ok(t);
-        }
-        if Instant::now() >= end {
-            return Err("no text arrived on the clipboard".to_owned());
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1039,16 +981,9 @@ mod tests {
             right: 384 + 3072,
             bottom: 200 + 1600,
         };
-        let (view, zoom) = tall_editor_view(
-            client,
-            150,
-            Size {
-                w: TALL_W,
-                h: TALL_H,
-            },
-        );
+        let (view, zoom) = tall_editor_view(client, 150, TALL);
         assert_eq!(zoom, 1.0);
-        assert_eq!(view.width(), TALL_W);
+        assert_eq!(view.width(), TALL.w);
         // Top of picture sits right below the 72 px command row at 150%.
         assert_eq!(view.top, client.top + 72);
         assert_eq!(view.bottom, client.bottom);

@@ -130,15 +130,15 @@ $script:UninstallSwitches = @(
 )
 
 $script:ExpectedInstalledFiles = @(
-    'LICENSE-APACHE',
-    'LICENSE-MIT',
-    'THIRD-PARTY.txt',
-    'facet-ui.exe',
-    'facet-update.exe',
-    'facet-video.exe',
     'facet.exe',
+    'facet-ui.exe',
+    'facet-video.exe',
+    'facet-update.exe',
     'text-find.onnx',
     'text-read.onnx',
+    'LICENSE-MIT',
+    'LICENSE-APACHE',
+    'THIRD-PARTY.txt',
     'unins000.dat',
     'unins000.exe'
 )
@@ -147,17 +147,7 @@ $script:ExpectedInstalledFiles = @(
 $script:TaskFolder = 'Facet.Shell'
 $script:TaskIcons = @('colour.ico', 'recording.ico', 'screenshot.ico', 'settings.ico')
 
-$script:HashedPayloadFiles = @(
-    'facet.exe',
-    'facet-ui.exe',
-    'facet-video.exe',
-    'facet-update.exe',
-    'text-find.onnx',
-    'text-read.onnx',
-    'LICENSE-MIT',
-    'LICENSE-APACHE',
-    'THIRD-PARTY.txt'
-)
+$script:HashedPayloadFiles = @($script:ExpectedInstalledFiles -notlike 'unins000.*')
 
 . (Join-Path $PSScriptRoot 'update-state.ps1')
 
@@ -687,6 +677,15 @@ function Invoke-UninstallAndVerify {
     }
     Assert-SettingsPreserved -Context "$Context (after uninstall)"
     Assert-Removed "$Context-after"
+    $folder = Test-Path -LiteralPath $AppDir
+    if ($Context -eq 'uninstall-interrupted' -and ($folder -or (Test-Path -LiteralPath $UninstallKeyPath))) {
+        throw 'Uninstall from the interrupted update left files or an Apps entry'
+    }
+    if ($folder) {
+        if ($Context -eq 'locked-legacy-license') { throw 'Legacy update left an install folder after uninstall' }
+        throw "[$Context] install folder survived uninstall"
+    }
+    Reset-UserState
 }
 
 function Assert-UninstallPrivileges([string]$Context, [bool]$Admin) {
@@ -744,8 +743,6 @@ function Invoke-AdminInstall([switch]$Upgrade) {
     }
     Assert-NewVersionRunningAndClean -Context $case -ExpectedVersion $NewVersion -ExpectedHashes $expectedHashes -PreviousPid $old[0].Id
     Invoke-UninstallAndVerify -Context $case -Registered
-    if (Test-Path -LiteralPath $AppDir) { throw "[$case] install folder survived uninstall" }
-    Reset-UserState
 }
 
 function Reset-UserState {
@@ -846,6 +843,28 @@ function RecoverPayload(): Boolean;
     return Join-Path $WorkDir 'kill-trial.exe'
 }
 
+function Install-StartingVersion {
+    param([string]$Context, [string]$Version, [string]$Installer, [string[]]$Extra = @())
+    Reset-UserState
+    Assert-Removed "$Context-before"
+    Write-TestSettings
+    Invoke-Program -File $Installer -Arguments ($script:FreshInstallSwitches + $Extra)
+    $running = @(Wait-Applied)
+    if ($Context -like 'live-*') {
+        if ($running.Count -ne 1) {
+            throw "[$Context] expected 1 running Core after installing $Version, found $($running.Count)"
+        }
+        $installed = Get-InstalledDisplayVersion
+        if ($installed -ne $Version) {
+            throw "[$Context] expected installed DisplayVersion '$Version', got '$installed'"
+        }
+    }
+    elseif ($running.Count -ne 1 -or (Get-InstalledDisplayVersion) -ne $Version) {
+        throw "[$Context] bad starting install"
+    }
+    return $running[0]
+}
+
 function Invoke-UpdateFault {
     param([string]$Case, [string]$Lock, [string]$From = '0.9.0', [string]$Candidate = $NewSetup,
         [string[]]$Missing = @())
@@ -867,14 +886,9 @@ function Invoke-UpdateFault {
     $script:LastAppDir = $AppDir
     $exe = Join-Path $AppDir 'facet.exe'
     Write-Host "== $Case from $From"
-    Reset-UserState
-    Assert-Removed "$Case-before"
-    Write-TestSettings
     # Only the new uninstaller knows how to recover a missing Core.
     $start = if ($direct) { $NewSetup } else { $oldInstallers[$From] }
-    Invoke-Program -File $start -Arguments ($script:FreshInstallSwitches + $extra)
-    $old = @(Wait-Applied)
-    if ($old.Count -ne 1 -or (Get-InstalledDisplayVersion) -ne $From) { throw "[$Case] bad starting install" }
+    $old = @(Install-StartingVersion $Case $From $start $extra)
     if (!$disk -and !$direct) { Clear-PreviousRun }
     $original = @{}
     foreach ($name in $script:ExpectedInstalledFiles) {
@@ -977,10 +991,6 @@ function Invoke-UpdateFault {
         }
         if ($direct) {
             Invoke-UninstallAndVerify -Context $Case
-            if ((Test-Path -LiteralPath $AppDir) -or (Test-Path -LiteralPath $UninstallKeyPath)) {
-                throw 'Uninstall from the interrupted update left files or an Apps entry'
-            }
-            Reset-UserState
             return
         }
         if ($Case -eq 'kill-twice') {
@@ -1076,8 +1086,6 @@ function Invoke-UpdateFault {
         Assert-NewVersionRunningAndClean -Context $Case -ExpectedVersion $NewVersion -ExpectedHashes $expectedHashes -PreviousPid $running[0].Id
     }
     Invoke-UninstallAndVerify -Context $Case
-    if (Test-Path -LiteralPath $AppDir) { throw "[$Case] install folder survived uninstall" }
-    Reset-UserState
 }
 
 function Invoke-ManualWindow {
@@ -1086,12 +1094,7 @@ function Invoke-ManualWindow {
     if ($WithoutCore) { $case += '-alone' }
     Write-Host "== $case from 0.9.0"
     $script:LastAppDir = $AppDir
-    Reset-UserState
-    Assert-Removed "$case-before"
-    Write-TestSettings
-    Invoke-Program -File $oldInstallers['0.9.0'] -Arguments $script:FreshInstallSwitches
-    $old = @(Wait-Applied)
-    if ($old.Count -ne 1 -or (Get-InstalledDisplayVersion) -ne '0.9.0') { throw "[$case] bad starting install" }
+    $old = @(Install-StartingVersion $case '0.9.0' $oldInstallers['0.9.0'])
     $ui = Join-Path $AppDir 'facet-ui.exe'
     $cmd = Format-CommandLine -FilePath $ui -Arguments @($Page)
     [void][FacetUpdateTokenHelper]::RunLua($ui, $cmd, $AppDir, 0)
@@ -1116,8 +1119,6 @@ function Invoke-ManualWindow {
     if (!$window.HasExited) { throw "[$case] the old UI survived" }
     Assert-NewVersionRunningAndClean -Context $case -ExpectedVersion $NewVersion -ExpectedHashes $expectedHashes -PreviousPid $old[0].Id
     Invoke-UninstallAndVerify -Context $case
-    if (Test-Path -LiteralPath $AppDir) { throw "[$case] install folder survived uninstall" }
-    Reset-UserState
 }
 
 function Invoke-CustomFolder {
@@ -1156,8 +1157,6 @@ function Invoke-CustomFolder {
         }
     }
     Invoke-UninstallAndVerify -Context $case -Registered
-    if (Test-Path -LiteralPath $AppDir) { throw "[$case] install folder survived uninstall" }
-    Reset-UserState
 }
 
 function Invoke-LegacyLock {
@@ -1214,8 +1213,6 @@ function Invoke-LegacyLock {
     Invoke-Program -File $NewSetup -Arguments $script:ManualSetupSwitches
     Assert-NewVersionRunningAndClean -Context $case -ExpectedVersion $NewVersion -ExpectedHashes $expectedHashes -PreviousPid $running[0].Id
     Invoke-UninstallAndVerify -Context $case
-    if (Test-Path -LiteralPath $AppDir) { throw 'Legacy update left an install folder after uninstall' }
-    Reset-UserState
 }
 
 # --- Main ---
@@ -1312,20 +1309,7 @@ foreach ($rel in $Releases) {
     $oldVer = [string]$rel.Version
     $ctx = "live-$oldVer"
     Write-Host "== Update test: $oldVer -> $NewVersion (Facet running)"
-    Reset-UserState
-    Assert-Removed "$ctx-before"
-    Write-TestSettings
-
-    Invoke-Program -File $oldInstallers[$oldVer] -Arguments $script:FreshInstallSwitches -Seconds 60
-    $oldProcs = @(Wait-Applied -Seconds 30)
-    if ($oldProcs.Count -ne 1) {
-        throw "[$ctx] expected 1 running Core after installing $oldVer, found $($oldProcs.Count)"
-    }
-    $oldPid = $oldProcs[0].Id
-    $installedOldVer = Get-InstalledDisplayVersion
-    if ($installedOldVer -ne $oldVer) {
-        throw "[$ctx] expected installed DisplayVersion '$oldVer', got '$installedOldVer'"
-    }
+    $oldPid = (Install-StartingVersion $ctx $oldVer $oldInstallers[$oldVer]).Id
 
     if ([version]$NewVersion -gt [version]$oldVer) {
         Clear-PreviousRun
@@ -1349,7 +1333,6 @@ foreach ($rel in $Releases) {
 
     Assert-NewVersionRunningAndClean -Context $ctx -ExpectedVersion $NewVersion -ExpectedHashes $expectedHashes -PreviousPid $oldPid
     Invoke-UninstallAndVerify -Context $ctx
-    Reset-UserState
 }
 
 # 2. Update with Facet closed (from 0.8.0 or first available release).
@@ -1371,7 +1354,6 @@ Clear-PreviousRun
 Invoke-Program -File $NewSetup -Arguments $script:ManualSetupSwitches -Seconds 60
 Assert-NewVersionRunningAndClean -Context $closedCtx -ExpectedVersion $NewVersion -ExpectedHashes $expectedHashes
 Invoke-UninstallAndVerify -Context $closedCtx
-Reset-UserState
 
 # 3. Interrupted update: facet.exe held open by another process.
 $lockOldVer = if ($oldInstallers.ContainsKey('0.8.0')) { '0.8.0' } else { [string]$Releases[0].Version }
@@ -1453,7 +1435,6 @@ if ($afterLockProcs.Count -ne 1) {
 Set-TestScreenclip $lockCtx $true
 Assert-SettingsPreserved -Context "$lockCtx (after interrupted update)"
 Invoke-UninstallAndVerify -Context $lockCtx
-Reset-UserState
 
 if ((Get-FileHash -LiteralPath $NewSetup -Algorithm SHA256).Hash.ToLowerInvariant() -ne $newSetupHash) {
     throw 'New Setup executable changed during the update tests'

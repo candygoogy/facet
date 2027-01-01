@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use snip_e2e::rec_guard::{Helper, Recording, WATCH_STEP, WallClock, Watched, watch};
+use snip_e2e::rec_guard::{Helper, Recording, WallClock, Watched, watch};
 use snip_e2e::sys;
 use snip_geometry::Rect;
 use snip_ipc::{VideoProtocol, VideoRequest, send_as, session_pipe_name};
@@ -179,7 +179,6 @@ pub(super) fn on_console_break(ctx: &Ctx) {
 pub(super) fn hold(ctx: &Ctx, length: Duration) -> Result<(), String> {
     match watch(
         length,
-        WATCH_STEP,
         &mut WallClock::start(),
         || ctx.pattern_covers(),
         || false,
@@ -199,24 +198,11 @@ fn watched_line(
     limit: Duration,
 ) -> Result<String, String> {
     let mut last = None;
-    let seen = watch(
-        limit,
-        WATCH_STEP,
-        &mut WallClock::start(),
-        || ctx.pattern_covers(),
-        || {
-            last = log.newer_than(parts, before);
-            last.is_some()
-        },
-    );
-    match seen {
-        Watched::Done => Ok(last.unwrap_or_default()),
-        Watched::Elapsed => Err(format!(
-            "log line {parts:?}: not within {:.1} s",
-            limit.as_secs_f64()
-        )),
-        Watched::PatternLost(at) => Err(pattern_lost(at)),
-    }
+    watched_until(ctx, limit, Some(parts), || {
+        last = log.newer_than(parts, before);
+        last.is_some()
+    })?;
+    Ok(last.unwrap_or_default())
 }
 
 fn pattern_lost(at: Duration) -> String {
@@ -310,14 +296,9 @@ pub(super) fn video_window(ctx: &Ctx) -> Result<Rect, String> {
         .into_iter()
         .find(|&h| sys::is_visible(h))
         .ok_or("the animated pattern's window is missing")?;
-    let [left, top, right, bottom] =
-        sys::client_rect(h).ok_or("the animated pattern's window has no place")?;
-    Ok(Rect {
-        left,
-        top,
-        right,
-        bottom,
-    })
+    sys::client_rect(h)
+        .map(super::rect_of)
+        .ok_or_else(|| "the animated pattern's window has no place".to_owned())
 }
 
 /// The settings of a recording case, the folder emptied first.
@@ -385,7 +366,7 @@ pub(super) fn start(ctx: &Ctx, pid: u32, zone: Zone, _recording: &Guard) -> Resu
         }
     };
     sys::press_enter();
-    watched_until(ctx, Duration::from_secs(2), || {
+    watched_until(ctx, Duration::from_secs(2), None, || {
         !sys::any_visible(pid, super::OVERLAY)
     })
     .map_err(|e| format!("the overlay did not close on Enter (it opened {opened}): {e}"))?;
@@ -419,16 +400,26 @@ pub(super) fn stop(_recording: &Guard) -> Result<(), String> {
 
 /// Waits up to `limit` for `done` while a recording may run, the pattern watched as in
 /// [`hold`].
-fn watched_until(ctx: &Ctx, limit: Duration, done: impl FnMut() -> bool) -> Result<(), String> {
+fn watched_until(
+    ctx: &Ctx,
+    limit: Duration,
+    line: Option<&[&str]>,
+    done: impl FnMut() -> bool,
+) -> Result<(), String> {
     match watch(
         limit,
-        WATCH_STEP,
         &mut WallClock::start(),
         || ctx.pattern_covers(),
         done,
     ) {
         Watched::Done => Ok(()),
-        Watched::Elapsed => Err(format!("not within {:.1} s", limit.as_secs_f64())),
+        Watched::Elapsed => {
+            let why = format!("not within {:.1} s", limit.as_secs_f64());
+            Err(match line {
+                Some(parts) => format!("log line {parts:?}: {why}"),
+                None => why,
+            })
+        }
         Watched::PatternLost(at) => Err(pattern_lost(at)),
     }
 }
@@ -548,10 +539,7 @@ fn overlay_still_opens(ctx: &Ctx, pid: u32, pattern: Proc) -> Result<(), String>
     wait_idle(pid);
     let opened = super::trigger_and_wait_for_overlay(ctx, pid, true);
     drop(pattern);
-    if sys::any_visible(pid, super::OVERLAY) {
-        sys::press_key(0x1B);
-        let _ = wait::window(pid, super::OVERLAY, false, wait::LIMIT);
-    }
+    close_left_overlay(pid);
     opened
 }
 

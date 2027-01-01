@@ -27,18 +27,14 @@ fn counter_clip_sized(name: &str, size: Size, frames: u64) -> Clip {
     let device = GraphicsDevice::new().unwrap();
     let mut writer = VideoWriter::create(&clip.0, size, FPS, &device).unwrap();
     let start = Instant::now();
-    for n in 0..frames {
-        let t = time_of(n, FPS);
-        let due = start + Duration::from_nanos(t as u64 * 100);
-        std::thread::sleep(due.saturating_duration_since(Instant::now()));
-        let frame = SourceFrame {
-            texture: pattern_texture(&device, size, n),
-            capture_time: t,
-            content_size: size,
-        };
-        writer.write_frame(&frame, t).unwrap();
-        writer.write_audio(&sound_for(n), t).unwrap();
-    }
+    crate::clips::write_paced(
+        &mut writer,
+        start,
+        frames,
+        size,
+        |n| pattern_texture(&device, size, n),
+        sound_for,
+    );
     assert_eq!(writer.dropped_busy(), 0);
     writer.finish().unwrap();
     remux_to_plain(&clip.0, Duration::from_secs(30)).unwrap();

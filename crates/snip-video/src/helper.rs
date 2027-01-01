@@ -1712,6 +1712,16 @@ impl App {
         Ok(after)
     }
 
+    fn end_game(&mut self, outcome: Option<GameHudOutcome>, now: Instant) {
+        if self.game_sound_cue && !matches!(outcome, Some(GameHudOutcome::Discarded)) {
+            cue::play(Cue::Stop);
+        }
+        self.game_sound_cue = false;
+        if let (Some(hud), Some(outcome)) = (&mut self.game_hud, outcome) {
+            hud.finish(outcome, now);
+        }
+    }
+
     fn enter(&mut self, before: &RecState, after: &RecState) -> Option<Cmd> {
         let now = Instant::now();
         let follow_up = match (before, after) {
@@ -1743,10 +1753,7 @@ impl App {
                 self.stop_recorder()
             }
             (_, RecState::Finished { path, .. }) => {
-                if self.game_sound_cue {
-                    cue::play(Cue::Stop);
-                }
-                self.game_sound_cue = false;
+                self.end_game(None, now);
                 if let Some(hud) = &mut self.game_hud {
                     let temporary = link::data_dir()
                         .is_some_and(|data| snip_ipc::is_temporary_clip(path, &data));
@@ -1762,34 +1769,19 @@ impl App {
                 None
             }
             (_, RecState::TooShort) => {
-                if self.game_sound_cue {
-                    cue::play(Cue::Stop);
-                }
-                self.game_sound_cue = false;
-                if let Some(hud) = &mut self.game_hud {
-                    hud.finish(GameHudOutcome::TooShort, now);
-                }
+                self.end_game(Some(GameHudOutcome::TooShort), now);
                 None
             }
             (_, RecState::Failed { .. }) => {
                 self.windows_leave(now, true);
                 self.end_recorder(true);
-                if self.game_sound_cue {
-                    cue::play(Cue::Stop);
-                }
-                self.game_sound_cue = false;
-                if let Some(hud) = &mut self.game_hud {
-                    hud.finish(GameHudOutcome::Stopped, now);
-                }
+                self.end_game(Some(GameHudOutcome::Stopped), now);
                 None
             }
             (_, RecState::Discarded) => {
                 self.windows_leave(now, true);
                 self.end_recorder(false);
-                self.game_sound_cue = false;
-                if let Some(hud) = &mut self.game_hud {
-                    hud.finish(GameHudOutcome::Discarded, now);
-                }
+                self.end_game(Some(GameHudOutcome::Discarded), now);
                 None
             }
             _ => None,
@@ -2085,11 +2077,9 @@ impl App {
     }
 
     fn bar_state(&self) -> RecordBarState {
-        let (paused, elapsed_ms) = match self.session.state() {
-            RecState::Recording { elapsed_ms, .. } => (false, *elapsed_ms),
-            RecState::Paused { elapsed_ms, .. } => (true, *elapsed_ms),
-            _ => (false, 0),
-        };
+        let state = self.session.state();
+        let paused = matches!(state, RecState::Paused { .. });
+        let elapsed_ms = elapsed_of(state).unwrap_or(0);
         RecordBarState {
             paused,
             elapsed_ms,
@@ -2420,12 +2410,7 @@ impl App {
             failed = true;
         }
         self.frame_parts[1] = part(t);
-        let elapsed = match self.session.state() {
-            RecState::Recording { elapsed_ms, .. } | RecState::Paused { elapsed_ms, .. } => {
-                *elapsed_ms
-            }
-            _ => 0,
-        };
+        let elapsed = elapsed_of(self.session.state()).unwrap_or(0);
         let mic_peak = match &self.rec {
             Rec::Running(r) => r.mic_level().peak(),
             _ => 0.0,

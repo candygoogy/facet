@@ -19,24 +19,24 @@ use std::time::{Duration, Instant};
 use snip_e2e::demo::backdrop::DemoLayout;
 use snip_e2e::demo::capture::Filmer;
 use snip_e2e::demo::gif::{GIF_CAP_BYTES, make_gif};
-use snip_e2e::demo::{self, PathPoint, Take, crop_of, curve, human_path, stroke_path, union};
+use snip_e2e::demo::{self, PathPoint, Take, crop_of, curve, human_path, stroke_path};
 use snip_e2e::sys;
 use snip_geometry::{Monitor, Rect, dip_to_px};
 use snip_render::ControlId;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
     LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, SW_MINIMIZE, SetWindowsHookExW,
     ShowWindow, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_MOUSEMOVE, WM_QUIT,
 };
 
-use super::{Args, Ctx, OVERLAY, OVERLAY_SHOWN, Proc, overlay_toolbar, record, wait};
+use super::{
+    Args, Ctx, OVERLAY, OVERLAY_SHOWN, PIN, Proc, centre_of, control_rect, overlay_toolbar, record,
+    rect_of, row_button, wait,
+};
 
 /// The clip window's class (`facet-video.exe`).
 const CLIP_CLASS: &str = "FacetClipWindow";
-/// A pin's picture window, which takes the drag and the wheel.
-const PIN: &str = "snip.pin";
 /// The windows helper's program and its GPUI windows' class.
 const UI_EXE: &str = "facet-ui.exe";
 const UI_CLASS: &str = "Zed::Window";
@@ -544,40 +544,19 @@ fn file_name(p: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn centre(r: Rect) -> (i32, i32) {
-    ((r.left + r.right) / 2, (r.top + r.bottom) / 2)
-}
-
-/// A window's visible frame (without the invisible resize borders), screen pixels.
-fn frame_of(h: isize) -> Option<Rect> {
-    let mut r = RECT::default();
-    // SAFETY: `r` is a live RECT, passed with its size, as the attribute expects.
-    unsafe {
-        DwmGetWindowAttribute(
-            HWND(h as *mut _),
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            (&raw mut r).cast(),
-            size_of::<RECT>() as u32,
-        )
+fn grown(r: Rect, by: i32) -> Rect {
+    Rect {
+        left: r.left - by,
+        top: r.top - by,
+        right: r.right + by,
+        bottom: r.bottom + by,
     }
-    .ok()?;
-    Some(Rect {
-        left: r.left,
-        top: r.top,
-        right: r.right,
-        bottom: r.bottom,
-    })
 }
 
 /// The visible clip windows of the test copy of Facet `core`'s recording helper.
 fn clip_windows(core: u32) -> Vec<isize> {
     sys::find_child_process(core, VIDEO_EXE)
-        .map(|v| {
-            sys::windows_of(v, CLIP_CLASS)
-                .into_iter()
-                .filter(|&h| sys::is_visible(h))
-                .collect()
-        })
+        .map(|v| sys::visible_windows(v, CLIP_CLASS).collect())
         .unwrap_or_default()
 }
 
@@ -593,12 +572,7 @@ fn hero(d: &mut Demo) -> Result<(), String> {
         d.pause(500)?;
         d.trigger(|| sys::press_win_shift_s(&d.ctx.clock).is_some())?;
         d.pause(450)?;
-        let sel = Rect {
-            left: n.left - d.px(14.0),
-            top: n.top - d.px(14.0),
-            right: n.right + d.px(14.0),
-            bottom: n.bottom + d.px(14.0),
-        };
+        let sel = grown(n, d.px(14.0));
         d.draw(
             &curve(
                 (sel.left, sel.top),
@@ -609,12 +583,13 @@ fn hero(d: &mut Demo) -> Result<(), String> {
             1800.0 * f64::from(d.m.scale_percent) / 100.0,
         )?;
         d.pause(500)?;
-        let pen = overlay_toolbar(&d.m, sel, snip_render::TextTools::Off)
-            .controls
-            .iter()
-            .find(|c| c.id == ControlId::Pen)
-            .map(|c| centre(c.rect))
-            .ok_or("no Pen on the toolbar")?;
+        let pen = centre_of(
+            row_button(
+                &overlay_toolbar(&d.m, sel, snip_render::TextTools::Off),
+                ControlId::Pen,
+            )
+            .map_err(|_| "no Pen on the toolbar")?,
+        );
         d.click(pen)?;
         d.pause(350)?;
         for stroke in arrow(d) {
@@ -660,13 +635,7 @@ fn arrow(d: &Demo) -> Vec<Vec<(i32, i32)>> {
 /// card's moving line, Stop on the record bar, then the clip window. With `film` false the
 /// same, unfilmed (the clip take's clip, when it runs alone).
 fn record_take(d: &mut Demo, film: bool) -> Result<(), String> {
-    let zone = union(&[d.l.photo, d.l.widget]).ok_or("no zone")?;
-    let zone = Rect {
-        left: zone.left - d.px(16.0),
-        top: zone.top - d.px(16.0),
-        right: zone.right + d.px(16.0),
-        bottom: zone.bottom + d.px(16.0),
-    };
+    let zone = grown(d.l.photo.union(&d.l.widget), d.px(16.0));
     let monitors: Vec<Rect> = d.ctx.layout.monitors().iter().map(|m| m.bounds).collect();
     let start = snip_render::start_bar(
         zone,
@@ -690,18 +659,16 @@ fn record_take(d: &mut Demo, film: bool) -> Result<(), String> {
         },
     );
     let find = |bar: &snip_render::Bar, id| {
-        bar.controls
-            .iter()
-            .find(|c| c.id == id)
-            .map(|c| centre(c.rect))
-            .ok_or_else(|| format!("no {id:?} on the bar"))
+        row_button(bar, id)
+            .map(centre_of)
+            .map_err(|_| format!("no {id:?} on the bar"))
     };
     let (mic, go, stop) = (
         find(&start, ControlId::RecMicrophone)?,
         find(&start, ControlId::RecStart)?,
         find(&stop_bar, ControlId::RecStop)?,
     );
-    let crop = union(&[zone, start.rect, stop_bar.rect]).ok_or("no crop")?;
+    let crop = zone.union(&start.rect).union(&stop_bar.rect);
     let crop = Rect {
         left: crop.left - d.px(120.0),
         top: crop.top - d.px(80.0),
@@ -789,7 +756,9 @@ fn clip(d: &mut Demo) -> Result<(), String> {
         .first()
         .ok_or("no clip window to film")?;
     sys::make_topmost(h);
-    let frame = frame_of(h).ok_or("the clip window has no frame")?;
+    let frame = sys::extended_frame_bounds(h)
+        .map(rect_of)
+        .ok_or("the clip window has no frame")?;
     let [cl, ct, cr, cb] = sys::client_rect(h).ok_or("the clip window has no client area")?;
     let scale = sys::dpi_of(h) * 100 / 96;
     let size = snip_geometry::Size {
@@ -826,12 +795,7 @@ fn clip(d: &mut Demo) -> Result<(), String> {
     let span = right - left;
     d.pause(600)?;
     d.still("clip-window", frame)?;
-    let crop = Rect {
-        left: frame.left - d.px(40.0),
-        top: frame.top - d.px(40.0),
-        right: frame.right + d.px(40.0),
-        bottom: frame.bottom + d.px(40.0),
-    };
+    let crop = grown(frame, d.px(40.0));
     d.film("clip", crop, |d| {
         d.pause(500)?;
         d.click(trim)?;
@@ -868,7 +832,9 @@ fn editor(d: &mut Demo) -> Result<(), String> {
     super::reach_editor(d.ctx, h)?;
     d.pause(900)?;
     let (client, scale, row) = super::editor_row(d.ctx, h)?;
-    let frame = frame_of(h).ok_or("the editor has no frame")?;
+    let frame = sys::extended_frame_bounds(h)
+        .map(rect_of)
+        .ok_or("the editor has no frame")?;
     // The picture at fit zoom, centred in the canvas under the command row.
     let canvas = Rect {
         top: client.top + dip_to_px(snip_render::COMMAND_ROW_DIP, scale),
@@ -879,7 +845,7 @@ fn editor(d: &mut Demo) -> Result<(), String> {
     let k = ((f64::from(canvas.right - canvas.left) - 2.0 * margin) / pw)
         .min((f64::from(canvas.bottom - canvas.top) - 2.0 * margin) / ph)
         .min(1.0);
-    let (cx, cy) = centre(canvas);
+    let (cx, cy) = centre_of(canvas);
     // A point of the notes window (screen pixels on the backdrop) where the editor shows it.
     let on = |p: (i32, i32)| {
         (
@@ -887,22 +853,11 @@ fn editor(d: &mut Demo) -> Result<(), String> {
             cy + (f64::from(p.1 - (n.top + n.bottom) / 2) * k).round() as i32,
         )
     };
-    let button = |id| {
-        row.controls
-            .iter()
-            .find(|c| c.id == id)
-            .map(|c| centre(c.rect))
-            .ok_or_else(|| format!("no {id:?} on the editor's row"))
-    };
+    let button = |id| row_button(&row, id).map(centre_of);
     let shapes = button(ControlId::Shapes)?;
     let highlighter = button(ControlId::Highlighter)?;
     let crop_tool = button(ControlId::Crop)?;
-    let shapes_rect = row
-        .controls
-        .iter()
-        .find(|c| c.id == ControlId::Shapes)
-        .map(|c| c.rect)
-        .ok_or("no Shapes")?;
+    let shapes_rect = row_button(&row, ControlId::Shapes).map_err(|_| "no Shapes")?;
     let local = Rect {
         left: 0,
         top: 0,
@@ -916,19 +871,13 @@ fn editor(d: &mut Demo) -> Result<(), String> {
         scale,
         &snip_draw::default_style(),
     );
-    let arrow_kind = flyout
-        .controls
-        .iter()
-        .find(|c| c.id == ControlId::ShapeArrow)
-        .map(|c| centre(c.rect.translate(client.left, client.top)))
-        .ok_or("no Arrow in the Shapes flyout")?;
+    let arrow_kind = centre_of(
+        control_rect(&flyout.controls, ControlId::ShapeArrow)
+            .map_err(|_| "no Arrow in the Shapes flyout")?
+            .translate(client.left, client.top),
+    );
     let (c, p) = (d.l.chart, d.l.paragraph);
-    let crop = Rect {
-        left: frame.left - d.px(24.0),
-        top: frame.top - d.px(24.0),
-        right: frame.right + d.px(24.0),
-        bottom: frame.bottom + d.px(24.0),
-    };
+    let crop = grown(frame, d.px(24.0));
     let speed = 1400.0 * f64::from(scale) / 100.0;
     d.film("editor", crop, |d| {
         d.pause(400)?;
@@ -997,15 +946,15 @@ fn settings_take(d: &mut Demo) -> Result<(), String> {
     d.ui_pid = Some(ui);
     let mut home = None;
     super::wait::until(Duration::from_secs(10), "the Home window", || {
-        home = sys::windows_of(ui, UI_CLASS)
-            .into_iter()
-            .find(|&h| sys::is_visible(h));
+        home = super::visible(ui, UI_CLASS);
         home.is_some()
     })?;
     let h = home.ok_or("no Home window")?;
     sys::make_topmost(h);
     d.pause(1200)?;
-    let frame = frame_of(h).ok_or("Home has no frame")?;
+    let frame = sys::extended_frame_bounds(h)
+        .map(rect_of)
+        .ok_or("Home has no frame")?;
     d.still("home", frame)?;
     let [cl, ct, cr, _] = sys::client_rect(h).ok_or("Home has no client area")?;
     let scale = sys::dpi_of(h) * 100 / 96;
@@ -1014,18 +963,13 @@ fn settings_take(d: &mut Demo) -> Result<(), String> {
     // is 44 DIPs high under the 32-DIP title bar.
     let settings = (cr - px(16.0 + 16.0), ct + px(32.0 + 22.0));
     let back = (cl + px(4.0 + 20.0), ct + px(16.0));
-    let crop = Rect {
-        left: frame.left - d.px(32.0),
-        top: frame.top - d.px(32.0),
-        right: frame.right + d.px(32.0),
-        bottom: frame.bottom + d.px(32.0),
-    };
+    let crop = grown(frame, d.px(32.0));
     d.film("settings", crop, |d| {
         d.glide((cl + (cr - cl) / 2, ct + px(200.0)))?;
         d.pause(500)?;
         d.click(settings)?;
         d.pause(1500)?;
-        if let Some(f) = frame_of(h) {
+        if let Some(f) = sys::extended_frame_bounds(h).map(rect_of) {
             d.still("settings", f)?;
         }
         d.pause(300)?;
@@ -1039,12 +983,7 @@ fn settings_take(d: &mut Demo) -> Result<(), String> {
 fn extractor(d: &mut Demo) -> Result<(), String> {
     let p = d.l.paragraph;
     let crop = d.notes_crop();
-    let notes = Rect {
-        left: d.l.notes.left - d.px(24.0),
-        top: d.l.notes.top - d.px(24.0),
-        right: d.l.notes.right + d.px(24.0),
-        bottom: d.l.notes.bottom + d.px(24.0),
-    };
+    let notes = grown(d.l.notes, d.px(24.0));
     d.film("extractor", crop, |d| {
         d.glide((p.left - d.px(30.0), p.top - d.px(40.0)))?;
         d.pause(400)?;
@@ -1068,7 +1007,7 @@ fn extractor(d: &mut Demo) -> Result<(), String> {
 /// beside the pointer and the picker bar and "Colour copied" toast at the top in shot.
 fn picker(d: &mut Demo) -> Result<(), String> {
     let [lake, hill, sky, sun] = d.l.picker_path();
-    let mid = centre(d.m.bounds).0;
+    let mid = centre_of(d.m.bounds).0;
     let crop = Rect {
         left: (d.l.photo.left - d.px(48.0)).min(mid - d.px(220.0)),
         top: d.m.bounds.top,
@@ -1091,7 +1030,7 @@ fn picker(d: &mut Demo) -> Result<(), String> {
 /// Pin the lake picture, drag it onto the chart, zoom in and let the bars show through.
 fn pin(d: &mut Demo) -> Result<(), String> {
     let p = d.l.picture;
-    let mid = centre(d.m.bounds).0;
+    let mid = centre_of(d.m.bounds).0;
     let crop = Rect {
         left: d.l.notes.left - d.px(48.0),
         top: d.m.bounds.top,
@@ -1100,7 +1039,7 @@ fn pin(d: &mut Demo) -> Result<(), String> {
     };
     let scale = f64::from(d.m.scale_percent) / 100.0;
     d.film("pin", crop, |d| {
-        d.glide(centre(p))?;
+        d.glide(centre_of(p))?;
         d.pause(300)?;
         d.trigger(|| sys::press_win_shift_s(&d.ctx.clock).is_some())?;
         d.pause(350)?;
@@ -1111,13 +1050,10 @@ fn pin(d: &mut Demo) -> Result<(), String> {
         }
         wait::window(d.pid, PIN, true, wait::LIMIT)?;
         d.pause(500)?;
-        let pin = sys::windows_of(d.pid, PIN)
-            .into_iter()
-            .find(|&h| sys::is_visible(h))
-            .ok_or("the pin disappeared")?;
+        let pin = super::visible(d.pid, PIN).ok_or("the pin disappeared")?;
         let [left, top, right, bottom] = sys::window_rect(pin).ok_or("the pin has no frame")?;
         let from = ((left + right) / 2, (top + bottom) / 2);
-        d.draw(&[from, centre(d.l.chart)], 1100.0 * scale)?;
+        d.draw(&[from, centre_of(d.l.chart)], 1100.0 * scale)?;
         d.pause(250)?;
         d.scroll(sys::ctrl_wheel, 3)?;
         d.pause(450)?;
@@ -1138,9 +1074,9 @@ fn zones(d: &mut Demo) -> Result<(), String> {
         d.pause(300)?;
         d.trigger(|| sys::press_win_shift_s(&d.ctx.clock).is_some())?;
         d.pause(350)?;
-        d.glide((h.left + d.px(135.0), centre(h).1))?;
+        d.glide((h.left + d.px(135.0), centre_of(h).1))?;
         d.pause(450)?;
-        d.glide(centre(d.l.chart))?;
+        d.glide(centre_of(d.l.chart))?;
         d.pause(500)?;
         d.scroll(sys::wheel, 1)?;
         d.pause(750)?;

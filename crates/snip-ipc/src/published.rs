@@ -3,7 +3,7 @@
 //! (`snip_names::private`), which only this user's programs at Medium integrity or above can
 //! make or read. It lasts while the server keeps it: no file, nothing left behind.
 
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
 
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
@@ -14,6 +14,8 @@ use windows::Win32::System::Memory::{
 };
 use windows::core::HSTRING;
 
+use crate::pipe::raw;
+
 /// The block's size: a length in UTF-16 units, then the name.
 const SIZE: usize = 1024;
 /// The longest name kept, in UTF-16 units.
@@ -21,12 +23,7 @@ const MAX_UNITS: usize = SIZE / 2 - 2;
 
 /// The block's name for the pipe `pipe`: a hash of it, in the private namespace.
 fn block_name(pipe: &str) -> Option<String> {
-    let hash = pipe
-        .encode_utf16()
-        .flat_map(u16::to_le_bytes)
-        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-        });
+    let hash = crate::pipe::fnv1a64(pipe.encode_utf16().flat_map(u16::to_le_bytes));
     snip_names::private(&format!("snip-pipe-{hash:016x}"))
 }
 
@@ -95,10 +92,6 @@ pub(crate) fn lookup(pipe: &str) -> Option<String> {
     };
     let found = String::from_utf16(&units).ok()?;
     found.starts_with(&format!("{pipe}-")).then_some(found)
-}
-
-fn raw(h: &OwnedHandle) -> HANDLE {
-    HANDLE(h.as_raw_handle())
 }
 
 /// A mapped view of a block, unmapped on drop.

@@ -165,19 +165,6 @@ pub fn too_short_to_trim(frames: u64, fps: u8) -> bool {
     frames < min_kept_frames(fps)
 }
 
-/// Apply is held (disabled) or not (`held`): a clip too short to trim.
-pub fn hold_apply(bar: &mut Bar, held: bool) {
-    for c in &mut bar.controls {
-        if c.id == ControlId::TrimApply {
-            if held {
-                c.state = ControlState::Disabled;
-            } else if c.state == ControlState::Disabled {
-                c.state = ControlState::Normal;
-            }
-        }
-    }
-}
-
 /// Whether an Apply asked for at `ticket` starts a trim now, given the trim job there is
 /// (`Some(cancelled)`) or none. It waits in `queued`, with its ticket, while a cancelled trim
 /// winds down; while one runs it does nothing.
@@ -218,7 +205,7 @@ fn trim_temp_path(src: &Path) -> PathBuf {
     src.with_file_name(format!("~facet.{pid}-{n}.facet-trim"))
 }
 
-fn trim_feedback(cancel: &AtomicBool, percent: &dyn Fn(u32)) -> impl Fn(f32) -> bool {
+pub(super) fn trim_feedback(cancel: &AtomicBool, percent: impl Fn(u32)) -> impl Fn(f32) -> bool {
     let told = std::cell::Cell::new(0u32);
     move |share| {
         if cancel.load(Ordering::Relaxed) {
@@ -719,8 +706,6 @@ impl State {
             });
         if let Err(e) = &spawned {
             warn!("clip: no thread for the trim: {e}");
-        }
-        if spawned.is_err() {
             self.show_toast(ToastKind::Problem, SAVE_FAILED);
             return;
         }
@@ -1026,27 +1011,41 @@ mod tests {
 
     #[test]
     fn cancellation_during_the_last_trim_update_stops_the_writer() {
-        let cancel = AtomicBool::new(false);
-        let tell = |percent| {
-            assert_eq!(percent, 100);
-            cancel.store(true, Ordering::Relaxed);
-        };
-        let feedback = trim_feedback(&cancel, &tell);
-        assert!(!feedback(1.0));
+        for earlier in [false, true] {
+            let cancel = AtomicBool::new(false);
+            let feedback = trim_feedback(&cancel, |percent| {
+                if !earlier {
+                    assert_eq!(percent, 100);
+                }
+                if percent == 100 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            });
+            if earlier {
+                assert!(feedback(0.99));
+            }
+            assert!(!feedback(1.0));
+            assert!(cancel.load(Ordering::Relaxed));
+        }
     }
 
     #[test]
     fn trim_feedback_stays_in_order_when_the_encoder_starts_again() {
-        let cancel = AtomicBool::new(false);
-        let seen = std::cell::RefCell::new(Vec::new());
-        let tell = |p| seen.borrow_mut().push(p);
-        let feedback = trim_feedback(&cancel, &tell);
-        for share in [0., 0.125, 0.25, 0., 0.125, 0.25, 0.5, 1.] {
-            assert!(feedback(share));
+        for finish in [false, true] {
+            let cancel = AtomicBool::new(false);
+            let seen = std::cell::RefCell::new(Vec::new());
+            let feedback = trim_feedback(&cancel, |p| seen.borrow_mut().push(p));
+            for share in [0., 0.125, 0.25, 0., 0.125, 0.25, 0.5] {
+                assert!(feedback(share));
+            }
+            assert_eq!(*seen.borrow(), [12, 25, 50]);
+            if finish {
+                assert!(feedback(1.));
+                assert_eq!(*seen.borrow(), [12, 25, 50, 100]);
+            }
+            cancel.store(true, Ordering::Relaxed);
+            assert!(!feedback(if finish { 0.25 } else { 0.125 }));
         }
-        assert_eq!(*seen.borrow(), [12, 25, 50, 100]);
-        cancel.store(true, Ordering::Relaxed);
-        assert!(!feedback(0.25));
     }
 
     #[test]

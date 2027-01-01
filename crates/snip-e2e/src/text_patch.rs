@@ -6,10 +6,10 @@ use qrcodegen::{DataTooLong, QrCode, QrCodeEcc};
 use snip_geometry::{Point, Rect};
 use windows::Win32::Foundation::{COLORREF, SIZE};
 use windows::Win32::Graphics::Gdi::{
-    ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS,
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, FW_NORMAL, GdiFlush, GetTextExtentPoint32W, HFONT, OUT_DEFAULT_PRECIS,
-    SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
+    ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+    DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteDC, DeleteObject, FW_NORMAL, GdiFlush,
+    GetTextExtentPoint32W, HFONT, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor,
+    TRANSPARENT, TextOutW,
 };
 
 /// The URL the QR code holds.
@@ -139,18 +139,7 @@ impl TextPatch {
             let mut found = None;
             if let (Some(line_size), Some(x0), Some(x1)) = sizes {
                 let (w, h) = (line_size.cx + 2 * MARGIN, line_size.cy + 2 * MARGIN);
-                let info = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: w,
-                        biHeight: -h,
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB.0,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
+                let info = snip_win::bgra_header(w, h);
                 let mut bits = std::ptr::null_mut();
                 if let Ok(bitmap) =
                     CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)

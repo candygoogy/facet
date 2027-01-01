@@ -21,19 +21,18 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_VIDEO_ENCODER, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-    D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D,
     D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
     ID3D11Texture2D, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
     ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
-    DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_NV12, DXGI_RATIONAL,
 };
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode,
@@ -220,13 +219,10 @@ pub(crate) fn mf(context: &'static str) -> impl FnOnce(windows::core::Error) -> 
 /// storage I/O failures are `Disk`, and the rest are `Encoder`.
 pub(crate) fn mf_write(context: &'static str) -> impl FnOnce(windows::core::Error) -> MediaError {
     move |e| {
-        let code = e.code();
-        if DISK_FULL_CODES.contains(&code) {
-            MediaError::DiskFull
-        } else if DISK_IO_CODES.contains(&code) {
+        if DISK_IO_CODES.contains(&e.code()) {
             MediaError::Disk(format!("{context}: {e}"))
         } else {
-            MediaError::Encoder(format!("{context}: {e}"))
+            mf(context)(e)
         }
     }
 }
@@ -761,35 +757,6 @@ pub(crate) fn loaded_hardware_encoder(w: &IMFSinkWriter, stream: u32) -> bool {
     false
 }
 
-fn texture(
-    device: &ID3D11Device,
-    size: Size,
-    usage: D3D11_USAGE,
-    bind: u32,
-    cpu: u32,
-) -> Result<ID3D11Texture2D, MediaError> {
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: size.w,
-        Height: size.h,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_NV12,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Usage: usage,
-        BindFlags: bind,
-        CPUAccessFlags: cpu,
-        MiscFlags: 0,
-    };
-    let mut t = None;
-    // SAFETY: `desc` is valid; no initial data; the out pointer is valid.
-    unsafe { device.CreateTexture2D(&desc, None, Some(&mut t)) }
-        .map_err(d3d("CreateTexture2D NV12"))?;
-    t.ok_or(MediaError::Unsupported("no NV12 texture"))
-}
-
 /// A pool of NV12 GPU samples the hardware encoder takes directly.
 fn gpu_allocator(
     device: &GraphicsDevice,
@@ -972,9 +939,7 @@ impl Converter {
 
     /// Converts `src` (BGRA) into `dst` (NV12 at the video size).
     fn convert(&mut self, src: &ID3D11Texture2D, dst: &ID3D11Texture2D) -> Result<(), MediaError> {
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: the out pointer is valid.
-        unsafe { src.GetDesc(&mut desc) };
+        let desc = crate::convert::texture_desc(src);
         let (e, p) = self.processor(Size {
             w: desc.Width,
             h: desc.Height,
@@ -1305,20 +1270,24 @@ impl VideoWriter {
             }
         }
         let d = device.device();
-        let nv12 = texture(
+        let nv12 = crate::gif_export::texture(
             d,
             size,
+            DXGI_FORMAT_NV12,
             D3D11_USAGE_DEFAULT,
             D3D11_BIND_RENDER_TARGET.0 as u32,
             0,
+            ("CreateTexture2D NV12", "no NV12 texture"),
         )?;
         let staging = || {
-            texture(
+            crate::gif_export::texture(
                 d,
                 size,
+                DXGI_FORMAT_NV12,
                 D3D11_USAGE_STAGING,
                 0,
                 D3D11_CPU_ACCESS_READ.0 as u32,
+                ("CreateTexture2D NV12", "no NV12 texture"),
             )
         };
         let staging = [staging()?, staging()?];

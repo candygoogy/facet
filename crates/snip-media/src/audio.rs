@@ -716,7 +716,7 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(2);
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 
 /// RAII Win32 event handle used for WASAPI buffer arrival and instant capture-thread stop.
-struct WinEvent(HANDLE);
+pub(crate) struct WinEvent(pub(crate) HANDLE);
 
 // SAFETY: Win32 event kernel handles are safe to signal and wait on across threads.
 unsafe impl Send for WinEvent {}
@@ -724,14 +724,12 @@ unsafe impl Send for WinEvent {}
 unsafe impl Sync for WinEvent {}
 
 impl WinEvent {
-    fn new(manual_reset: bool) -> Option<WinEvent> {
+    pub(crate) fn new(manual_reset: bool) -> windows::core::Result<WinEvent> {
         // SAFETY: plain event creation with default security and unnamed kernel object.
-        unsafe { CreateEventW(None, manual_reset, false, None) }
-            .ok()
-            .map(WinEvent)
+        unsafe { CreateEventW(None, manual_reset, false, None) }.map(WinEvent)
     }
 
-    fn set(&self) {
+    pub(crate) fn set(&self) {
         // SAFETY: `self.0` is a live event handle owned by `WinEvent`.
         let _ = unsafe { SetEvent(self.0) };
     }
@@ -1040,10 +1038,10 @@ impl WasapiStream {
         let (tx, rx) = mpsc::channel();
         let (recycle_tx, recycle_rx) = mpsc::sync_channel(PACKET_POOL_CAP);
         let stop = Arc::new(AtomicBool::new(false));
-        let stop_event = Arc::new(WinEvent::new(true).ok_or(Silent::NoDevice)?);
+        let stop_event = Arc::new(WinEvent::new(true).map_err(|_| Silent::NoDevice)?);
         let hurry = Arc::new(Hurry {
             on: AtomicBool::new(false),
-            wake: WinEvent::new(false).ok_or(Silent::NoDevice)?,
+            wake: WinEvent::new(false).map_err(|_| Silent::NoDevice)?,
             settled: AtomicBool::new(false),
         });
         let stop_t = Arc::clone(&stop);
@@ -1177,7 +1175,7 @@ fn open_client(
             unsafe {
                 client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER, 0, &format, None)
             }?;
-            if use_event && let Some(ev) = WinEvent::new(false) {
+            if use_event && let Ok(ev) = WinEvent::new(false) {
                 // SAFETY: `ev.0` is a live event handle kept alive until after `client.Stop()`.
                 unsafe { client.SetEventHandle(ev.0) }?;
                 return Ok((client, Some(ev)));

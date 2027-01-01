@@ -7,11 +7,9 @@ use snip_ipc::{Reply, Request};
 use snip_settings::ModeName;
 
 use super::{
-    CLIPBOARD_LIMIT, Ctx, OVERLAY, check_rect, click, clipboard_picture, drag, drop_saved_files,
-    line, pick_colour, sys, take_saved_file, trigger_at, wait, wait_idle,
+    CLIPBOARD_LIMIT, Ctx, OVERLAY, PIN, check_rect, click, clipboard_picture, drag,
+    drop_saved_files, line, pick_colour, sys, take_saved_file, trigger_at, wait, wait_idle,
 };
-
-const PIN: &str = "snip.pin";
 
 /// The delay is 3 s; the picture follows at once.
 const DELAYED_LIMIT: std::time::Duration = std::time::Duration::from_secs(6);
@@ -44,22 +42,15 @@ struct Shot<'a> {
 pub(super) fn run(ctx: &Ctx, pid: u32, report: &mut impl FnMut(String, Result<(), String>)) {
     let setup = (|| {
         let pattern = ctx.start_pattern(&["--zones"])?;
-        let [left, top, right, bottom] = sys::windows_of(pattern.pid(), "snip-e2e-pattern-part")
-            .into_iter()
-            .find(|&h| sys::is_visible(h))
+        let front = super::visible(pattern.pid(), "snip-e2e-pattern-part")
             .and_then(sys::window_rect)
+            .map(super::rect_of)
             .ok_or("no front window")?;
-        let front = Rect {
-            left,
-            top,
-            right,
-            bottom,
-        };
         let shot = Shot {
             ctx,
             pid,
             front,
-            at: (left + 200, top + 150),
+            at: (front.left + 200, front.top + 150),
         };
         let reference = shot.full_screen()?;
         shot.check_pointer_at(&reference, shot.at)?;
@@ -90,11 +81,7 @@ pub(super) fn run(ctx: &Ctx, pid: u32, report: &mut impl FnMut(String, Result<()
         let result = shot.run_case(case, &reference);
         if result.is_err() {
             for class in [OVERLAY, PIN] {
-                for h in sys::windows_of(pid, class) {
-                    if sys::is_visible(h) {
-                        sys::close_window(h);
-                    }
-                }
+                super::close_visible(sys::visible_windows(pid, class));
             }
             drop_saved_files(ctx);
         }
@@ -328,11 +315,7 @@ impl Shot<'_> {
                 }
                 wait::window(self.pid, PIN, true, wait::LIMIT)?;
                 let saved = take_saved_file(ctx)?;
-                for h in sys::windows_of(self.pid, PIN) {
-                    if sys::is_visible(h) {
-                        sys::close_window(h);
-                    }
-                }
+                super::close_visible(sys::visible_windows(self.pid, PIN));
                 wait::window(self.pid, PIN, false, wait::LIMIT)?;
                 self.same(reference, &saved, zone)
             }

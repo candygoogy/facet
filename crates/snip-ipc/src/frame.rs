@@ -118,42 +118,30 @@ impl Protocol for VideoProtocol {
 /// Stack buffer capacity for typical small IPC frames (4-byte header + JSON body).
 pub(crate) const SMALL_FRAME: usize = 512;
 
-/// An encoded IPC frame stored inline on the stack when <= [`SMALL_FRAME`] bytes, falling
-/// back to a heap `Vec<u8>` for larger messages.
+/// IPC bytes stored inline up to [`SMALL_FRAME`] bytes.
 #[allow(
     clippy::large_enum_variant,
     reason = "short-lived inline 512-byte stack buffer avoids heap allocation on small frames"
 )]
-pub(crate) enum EncodedFrame {
+pub(crate) enum FrameBytes {
     Stack { buf: [u8; SMALL_FRAME], len: usize },
     Heap(Vec<u8>),
 }
 
-impl EncodedFrame {
+impl FrameBytes {
     pub(crate) fn as_slice(&self) -> &[u8] {
         match self {
-            EncodedFrame::Stack { buf, len } => &buf[..*len],
-            EncodedFrame::Heap(v) => v.as_slice(),
+            FrameBytes::Stack { buf, len } => &buf[..*len],
+            FrameBytes::Heap(v) => v.as_slice(),
         }
     }
 }
 
-/// A received IPC frame body stored inline on the stack when <= [`SMALL_FRAME`] bytes.
-#[allow(
-    clippy::large_enum_variant,
-    reason = "short-lived inline 512-byte stack buffer avoids heap allocation on small frames"
-)]
-pub(crate) enum FrameBody {
-    Stack { buf: [u8; SMALL_FRAME], len: usize },
-    Heap(Vec<u8>),
-}
+pub(crate) struct EncodedFrame(FrameBytes);
 
-impl FrameBody {
+impl EncodedFrame {
     pub(crate) fn as_slice(&self) -> &[u8] {
-        match self {
-            FrameBody::Stack { buf, len } => &buf[..*len],
-            FrameBody::Heap(v) => v.as_slice(),
-        }
+        self.0.as_slice()
     }
 }
 
@@ -179,27 +167,15 @@ impl SmallFrameWriter {
             let body_len = v.len().saturating_sub(4);
             let payload_len = u32::try_from(body_len).unwrap_or(u32::MAX);
             v[..4].copy_from_slice(&payload_len.to_le_bytes());
-            debug_assert!(v.len() >= 4);
-            debug_assert_eq!(
-                u32::from_le_bytes([v[0], v[1], v[2], v[3]]) as usize,
-                body_len,
-                "encoded frame header length must match body length"
-            );
-            EncodedFrame::Heap(v)
+            EncodedFrame(FrameBytes::Heap(v))
         } else {
             let body_len = self.len.saturating_sub(4);
             let payload_len = u32::try_from(body_len).unwrap_or(u32::MAX);
             self.buf[..4].copy_from_slice(&payload_len.to_le_bytes());
-            debug_assert!(self.len >= 4 && self.len <= SMALL_FRAME);
-            debug_assert_eq!(
-                u32::from_le_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize,
-                body_len,
-                "encoded frame header length must match body length"
-            );
-            EncodedFrame::Stack {
+            EncodedFrame(FrameBytes::Stack {
                 buf: self.buf,
                 len: self.len,
-            }
+            })
         }
     }
 }
@@ -246,20 +222,11 @@ pub(crate) fn try_encode_message_small<T: Serialize>(m: &T) -> Result<EncodedFra
 
 /// Any message as a frame: the length, then JSON.
 pub(crate) fn encode_message<T: Serialize>(m: &T) -> Vec<u8> {
-    let mut out = Vec::with_capacity(128);
-    out.extend_from_slice(&[0u8; 4]);
-    if serde_json::to_writer(&mut out, m).is_err() {
-        out.truncate(4);
+    let mut writer = SmallFrameWriter::new();
+    if serde_json::to_writer(&mut writer, m).is_err() {
+        return vec![0; 4];
     }
-    let body_len = out.len() - 4;
-    let len = u32::try_from(body_len).unwrap_or(u32::MAX);
-    out[..4].copy_from_slice(&len.to_le_bytes());
-    debug_assert_eq!(
-        u32::from_le_bytes([out[0], out[1], out[2], out[3]]) as usize,
-        body_len,
-        "encoded frame header length must match body length"
-    );
-    out
+    writer.finish().as_slice().to_vec()
 }
 
 /// A request as a frame: the length, then JSON.
@@ -322,7 +289,7 @@ pub fn decode_reply(frame: &[u8]) -> Result<Reply, IpcError> {
 
 /// Reads one frame body from `r` into a stack buffer when <= [`SMALL_FRAME`] bytes, or a
 /// heap `Vec<u8>` otherwise. A declared length over [`MAX_FRAME`] is refused before reading.
-pub(crate) fn read_frame_small(r: &mut impl Read) -> Result<FrameBody, IpcError> {
+pub(crate) fn read_frame_small(r: &mut impl Read) -> Result<FrameBytes, IpcError> {
     let mut head = [0u8; 4];
     r.read_exact(&mut head).map_err(|_| IpcError::Truncated)?;
     let len = u32::from_le_bytes(head) as usize;
@@ -333,27 +300,17 @@ pub(crate) fn read_frame_small(r: &mut impl Read) -> Result<FrameBody, IpcError>
         let mut buf = [0u8; SMALL_FRAME];
         r.read_exact(&mut buf[..len])
             .map_err(|_| IpcError::Truncated)?;
-        debug_assert!(len <= MAX_FRAME);
-        return Ok(FrameBody::Stack { buf, len });
+        return Ok(FrameBytes::Stack { buf, len });
     }
     let mut body = vec![0u8; len];
     r.read_exact(&mut body).map_err(|_| IpcError::Truncated)?;
-    debug_assert!(body.len() == len && len <= MAX_FRAME);
-    Ok(FrameBody::Heap(body))
+    Ok(FrameBytes::Heap(body))
 }
 
 /// Reads one frame body from `r`. A declared length over [`MAX_FRAME`] is refused before
 /// the body is read or allocated.
 pub fn read_frame(r: &mut impl Read) -> Result<Vec<u8>, IpcError> {
-    let mut head = [0u8; 4];
-    r.read_exact(&mut head).map_err(|_| IpcError::Truncated)?;
-    let len = u32::from_le_bytes(head) as usize;
-    if len > MAX_FRAME {
-        return Err(IpcError::TooLarge);
-    }
-    let mut body = vec![0u8; len];
-    r.read_exact(&mut body).map_err(|_| IpcError::Truncated)?;
-    Ok(body)
+    Ok(read_frame_small(r)?.as_slice().to_vec())
 }
 
 #[cfg(test)]
@@ -383,13 +340,23 @@ mod tests {
     #[test]
     fn small_frame_encode_and_read_use_stack_and_spill_to_heap() {
         let small = try_encode_message_small(&Request::FirstNotification).expect("small frame");
-        assert!(matches!(small, EncodedFrame::Stack { .. }));
+        assert!(matches!(small.0, FrameBytes::Stack { .. }));
         assert_eq!(
             small.as_slice(),
             encode_request(&Request::FirstNotification)
         );
+        assert_eq!(
+            &small.as_slice()[..4],
+            &u32::try_from(small.as_slice().len() - 4)
+                .expect("fixture length")
+                .to_le_bytes()
+        );
+        assert_eq!(
+            &small.as_slice()[4..],
+            serde_json::to_vec(&Request::FirstNotification).expect("fixture JSON")
+        );
         let body = read_frame_small(&mut small.as_slice()).expect("small body");
-        assert!(matches!(body, FrameBody::Stack { .. }));
+        assert!(matches!(body, FrameBytes::Stack { .. }));
         assert_eq!(
             decode_request(body.as_slice()),
             Ok(Request::FirstNotification)
@@ -406,10 +373,20 @@ mod tests {
             first_run_done: true,
         };
         let large = try_encode_message_small(&large_reply).expect("large frame");
-        assert!(matches!(large, EncodedFrame::Heap(_)));
+        assert!(matches!(large.0, FrameBytes::Heap(_)));
         assert_eq!(large.as_slice(), encode_reply(&large_reply));
+        assert_eq!(
+            &large.as_slice()[..4],
+            &u32::try_from(large.as_slice().len() - 4)
+                .expect("fixture length")
+                .to_le_bytes()
+        );
+        assert_eq!(
+            &large.as_slice()[4..],
+            serde_json::to_vec(&large_reply).expect("fixture JSON")
+        );
         let body = read_frame_small(&mut large.as_slice()).expect("large body");
-        assert!(matches!(body, FrameBody::Heap(_)));
+        assert!(matches!(body, FrameBytes::Heap(_)));
         assert_eq!(decode_reply(body.as_slice()), Ok(large_reply));
     }
 }

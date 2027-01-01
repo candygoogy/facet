@@ -157,23 +157,7 @@ fn silent_client_is_dropped_after_two_seconds() {
     assert_eq!(snip_ipc::REQUEST_TIME, Duration::from_secs(2));
     let name = random_name();
     let _server = status_server(&name);
-    check_silent_client(&name, Duration::from_millis(1900));
-}
-
-#[test]
-fn silent_client_is_dropped_after_a_custom_timeout() {
-    let timeout = Duration::from_millis(120);
-    let name = random_name();
-    let _server = Server::listen_within(&name, timeout, |r| match r {
-        Request::Status => status(),
-        _ => Reply::Ok,
-    })
-    .unwrap();
-    check_silent_client(&name, Duration::from_millis(100));
-}
-
-fn check_silent_client(name: &str, minimum: Duration) {
-    let mut silent = raw_client(name);
+    let mut silent = raw_client(&name);
     let connected = Instant::now();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -184,8 +168,11 @@ fn check_silent_client(name: &str, minimum: Duration) {
     // Closed by the server, never before the request timeout; the upper limit only stops a hang.
     let (ended, after) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
     assert!(ended, "the server sent data to a silent client");
-    assert!(after >= minimum, "closed after {after:?}");
-    assert_eq!(send(name, &Request::Status, 5000), Ok(status()));
+    assert!(
+        after >= Duration::from_millis(1900),
+        "closed after {after:?}"
+    );
+    assert_eq!(send(&name, &Request::Status, 5000), Ok(status()));
 }
 
 #[test]

@@ -834,8 +834,6 @@ footer .brand {margin-right:1.3vw;font-size:22px}
 @media (scripting:none) {
   .inspect,.transcript,.instruction,.try-slip {display:none}
   .extract {touch-action:auto;cursor:auto}
-}
-@media (scripting:none) {
   #theme,#menu,.transport,.settings,.track,.axis,.actions::before {display:none}
   .bar:has(.menu-download) .compact {display:inline-flex}
   .player {margin-bottom:0}

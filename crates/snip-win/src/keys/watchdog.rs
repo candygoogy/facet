@@ -166,24 +166,18 @@ impl Watchdog {
                 }
                 DOG.set(None);
             });
-        let Ok(thread) = spawned else {
-            return Watchdog {
-                window: 0,
-                thread: None,
-            };
-        };
-        match rx.recv() {
-            Ok(Some(window)) => Watchdog {
-                window,
-                thread: Some(thread),
-            },
-            _ => {
-                let _ = thread.join();
-                Watchdog {
-                    window: 0,
-                    thread: None,
-                }
+        if let Ok(thread) = spawned {
+            if let Ok(Some(window)) = rx.recv() {
+                return Watchdog {
+                    window,
+                    thread: Some(thread),
+                };
             }
+            let _ = thread.join();
+        }
+        Watchdog {
+            window: 0,
+            thread: None,
         }
     }
 }

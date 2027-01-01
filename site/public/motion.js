@@ -11,7 +11,6 @@
   const next = story.querySelector('.next');
   const rail = story.querySelector('.rail');
   const mobile = matchMedia('(max-width:900px), (pointer:coarse) and (max-height:500px)');
-  const reduced = matchMedia('(prefers-reduced-motion: reduce)');
   // Timings are distance along the scroll path. Give the panel a still
   // interval on the display and the clipboard a settled frame before exit.
   const pullExtra = .25;
@@ -603,7 +602,6 @@
   }
 
   const stage = story.querySelector('.stage');
-  const header = document.querySelector('header');
   const posters = ['shortcut','desk-board','desk-board','desk-map','map-selected','map-copied'];
   const widths = {shortcut:1612, 'desk-board':1088, 'desk-map':1590, 'map-selected':1690, 'map-copied':1690};
   let positions, raises, dip, glide, lastFine = -Infinity;

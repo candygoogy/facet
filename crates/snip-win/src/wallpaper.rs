@@ -95,12 +95,7 @@ pub fn current(capture: Option<Rect>, editor: Rect) -> Option<Source> {
 
 fn attached(answer: windows::core::Result<RECT>) -> Option<Rect> {
     let r = answer.ok()?;
-    (r.right > r.left && r.bottom > r.top).then_some(Rect {
-        left: r.left,
-        top: r.top,
-        right: r.right,
-        bottom: r.bottom,
-    })
+    (r.right > r.left && r.bottom > r.top).then_some(crate::frame::rect(r))
 }
 
 fn choose<T>(

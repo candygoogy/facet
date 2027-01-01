@@ -1,11 +1,9 @@
 //! Focused Facet benchmarks that never request a copy or save.
 use super::{
-    Args, Ctx, Duplication, OVERLAY, differs, drag, grant_foreground, idle, line, median_p95, sys,
-    wait,
+    Args, Ctx, Duplication, OVERLAY, PIN, differs, drag, grant_foreground, idle, line, median_p95,
+    sys, wait,
 };
 use std::time::{Duration, Instant};
-
-const PIN: &str = "snip.pin";
 
 /// Channel-delta tolerance for the fading picker bar probe: at 240 Hz (4.17 ms), 1 refresh
 /// into the 83 ms linear fade (`opacity = 5%`) changes the bar centre pixel by 8 levels in

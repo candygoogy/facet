@@ -52,7 +52,8 @@ $ErrorActionPreference = 'Stop'
 if ($CiStage -and -not $SkipCheck) {
     throw 'CI stages require -SkipCheck and separate workspace checks.'
 }
-$compileOnly = $CiStage -in @('CoreVideo', 'UI', 'Update')
+$stages = @('CoreVideo', 'UI', 'Update')
+$compileOnly = $CiStage -in $stages
 $skipIscc = $compileOnly -or ($CiStage -eq 'Notices')
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -381,6 +382,7 @@ try {
         throw "Inno Setup's compiler is not at $Iscc"
     }
 
+    $version = Get-WorkspaceVersion
     $noticesDir = $null
     $xtaskExe = $null
     if ($CiStage -eq 'Package') {
@@ -393,23 +395,11 @@ try {
                 throw "Packaging notice artifact missing: $requiredPath"
             }
         }
-        $version = Get-WorkspaceVersion
         $noticesRoot = ([System.IO.File]::ReadAllText($rootFile)).Trim()
         $currentRoot = [System.IO.Path]::GetFullPath($root)
         if (-not [System.String]::Equals($noticesRoot, $currentRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
             throw "Notices xtask root '$noticesRoot' does not match workspace root '$currentRoot'"
         }
-    }
-    else {
-        $metadata = (& cargo metadata --no-deps --format-version 1 --locked) -join "`n"
-        if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
-        $version = (ConvertFrom-Json $metadata).packages |
-            Where-Object { $_.name -eq 'snip-core' } |
-            Select-Object -First 1 -ExpandProperty version
-    }
-    # The installer's version info takes numbers only.
-    if ($version -notmatch '^\d+\.\d+\.\d+$') {
-        throw "snip-core's version '$version' is not x.y.z"
     }
     Write-Host "Facet $version"
 
@@ -442,11 +432,7 @@ try {
 
     if ($compileOnly) {
         # Select whole invocations so Cargo unifies exactly the same features as locally.
-        $index = switch ($CiStage) {
-            'CoreVideo' { 0 }
-            'UI'        { 1 }
-            'Update'    { 2 }
-        }
+        $index = 0..($stages.Count - 1) | Where-Object { $stages[$_] -eq $CiStage }
         $group = $invocations[$index]
         $programs = @($programs | Where-Object { $_.Crate -in $group })
         $invocations = ,$group
@@ -464,10 +450,8 @@ try {
     foreach ($p in $programs) {
         $source = $exeDir
         if ($CiStage -eq 'Package') {
-            $groupName = switch ($p.Crate) {
-                'snip-ui'     { 'UI' }
-                'snip-update' { 'Update' }
-                default       { 'CoreVideo' }
+            $groupName = for ($i = 0; $i -lt $invocations.Count; $i++) {
+                if ($p.Crate -in $invocations[$i]) { $stages[$i] }
             }
             $source = Join-Path $env:RUNNER_TEMP "programs\$groupName"
         }

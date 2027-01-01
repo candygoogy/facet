@@ -24,8 +24,6 @@
 //! panic. The clips are deleted after each recording and the scratch folder at the end, a
 //! panic included.
 
-use std::io::Write;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use snip_e2e::rec_check::{
@@ -37,7 +35,6 @@ use snip_e2e::sys;
 use snip_e2e::video_pattern::{
     default_interval, frames_per_second, measured_refresh, primary_refresh_hz,
 };
-use snip_geometry::Size;
 
 use super::record::{self, Asked, Zone};
 use super::{Args, Ctx, log_number, log_word};
@@ -55,11 +52,7 @@ const ZONE_SIZE: &str = "1920x1080";
 /// clip in it is deleted (unless `SNIP_E2E_KEEP` is set, as for `e2e`) and the lines
 /// gathered so far are written.
 pub(super) fn rec_test(args: &Args) -> Result<bool, String> {
-    if let Some((exe, _)) = sys::find_core() {
-        return Err(format!(
-            "{exe} runs: its hook would take the keys. Quit it first."
-        ));
-    }
+    super::refuse_running("keys")?;
     let out = args.out.clone().unwrap_or_else(|| {
         let (y, mo, d, h, mi) = sys::local_minute();
         snip_e2e::results_dir().join(format!("stage-5-rec-{y:04}{mo:02}{d:02}-{h:02}{mi:02}.txt"))
@@ -90,7 +83,7 @@ pub(super) fn rec_test(args: &Args) -> Result<bool, String> {
     );
     let mut text = lines.join("\n");
     text.push('\n');
-    let written = write_results(&out, &text);
+    let written = super::smooth::write_report(&out, &text, "create");
     if written.is_ok() {
         println!("written to {}", out.display());
     }
@@ -98,17 +91,8 @@ pub(super) fn rec_test(args: &Args) -> Result<bool, String> {
     written.map(|()| passed)
 }
 
-fn write_results(out: &PathBuf, text: &str) -> Result<(), String> {
-    if let Some(dir) = out.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    }
-    let mut f = std::fs::File::create(out).map_err(|e| format!("create {}: {e}", out.display()))?;
-    f.write_all(text.as_bytes())
-        .map_err(|e| format!("write {}: {e}", out.display()))
-}
-
 /// Adds `line` to the results and prints it.
-fn say(lines: &mut Vec<String>, line: String) {
+pub(super) fn say(lines: &mut Vec<String>, line: String) {
     println!("{line}");
     lines.push(line);
 }
@@ -314,39 +298,19 @@ fn one_case(
     let helper_before = ctx.helper_log.mark();
     let made = record::record(ctx, pid, zone, length, pattern)?;
     let r = snip_media::inspect(&made.clip).map_err(|e| format!("inspect: {e}"))?;
+    let latest = |part: &str| ctx.helper_log.newer_than(&[part], &helper_before);
     let timing_line = format_helper_timing(
-        !ctx.helper_log
-            .lines_after(
-                &["recorder encoder made again for the selection"],
-                &helper_before,
-            )
-            .is_empty(),
-        ctx.helper_log
-            .lines_after(&["encoder: hardware writer ready"], &helper_before)
-            .last()
-            .map(String::as_str),
-        ctx.helper_log
-            .lines_after(&["recording prepared"], &helper_before)
-            .last()
-            .map(String::as_str),
-        ctx.helper_log
-            .lines_after(&["finish in place: done"], &helper_before)
-            .last()
-            .map(String::as_str),
-        ctx.helper_log
-            .lines_after(&["recording stop: the file is closed"], &helper_before)
-            .last()
-            .map(String::as_str),
+        latest("recorder encoder made again for the selection").is_some(),
+        latest("encoder: hardware writer ready").as_deref(),
+        latest("recording prepared").as_deref(),
+        latest("finish in place: done").as_deref(),
+        latest("recording stop: the file is closed").as_deref(),
     );
     let measured = std::fs::read_to_string(&log)
         .ok()
         .and_then(|text| measured_refresh(&text));
     let ran_fps = measured.map_or(f64::from(pattern_fps), |hz| hz / f64::from(per_frame));
-    let p = ctx.primary().bounds;
-    let primary = Size {
-        w: p.right.abs_diff(p.left),
-        h: p.bottom.abs_diff(p.top),
-    };
+    let primary = ctx.primary().bounds.size();
     let why = judge(case, &r, expected_size(case, primary));
     let helper = |key| field_u64(&made.saved_line, key).map_or("?".to_owned(), |n| n.to_string());
     let lines = vec![

@@ -11,10 +11,10 @@
 use snip_geometry::Rect;
 use windows::Win32::Foundation::{COLORREF, SIZE};
 use windows::Win32::Graphics::Gdi::{
-    ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS,
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, GdiFlush, GetTextExtentPoint32W, GetTextFaceW, HBITMAP, HDC, HGDIOBJ,
-    OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
+    ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+    DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetTextExtentPoint32W,
+    GetTextFaceW, HBITMAP, HDC, HGDIOBJ, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor,
+    TRANSPARENT, TextOutW,
 };
 
 /// The font of every text on the backdrop (Windows 11's UI font).
@@ -211,18 +211,7 @@ impl Canvas {
         if w <= 0 || h <= 0 {
             return Err("empty canvas".to_owned());
         }
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let info = snip_win::bgra_header(w, h);
         // SAFETY: the DC and bitmap are owned by the canvas and freed in `drop`; `bits` is
         // the DIB section's memory, `w * h * 4` bytes, valid while the bitmap lives.
         unsafe {
