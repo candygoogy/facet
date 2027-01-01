@@ -840,10 +840,16 @@ impl Frozen {
                     Use::Shown,
                     Some(&picture.bgra),
                 )?;
-                // As the worker does, with the pointer anywhere in its part.
-                let parts = parts
-                    .map_err(CleanFit::Whole)
-                    .and_then(|p| check_parts(&gpu, &frozen, &texture, p, p));
+                // As the worker does, with the pointer anywhere in its part. The app gives
+                // up on a graphics card that is late; a test asks until it has answered.
+                let parts = parts.map_err(CleanFit::Whole).and_then(|p| {
+                    loop {
+                        match check_parts(&gpu, &frozen, &texture, p, p) {
+                            Err(CleanFit::Kept("the pictures could not be compared")) => {}
+                            fit => break fit,
+                        }
+                    }
+                });
                 Ok((Method::GraphicsCapture, Shot::sdr(texture), parts))
             });
             slot.put(shot);
