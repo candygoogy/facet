@@ -6,24 +6,22 @@ file 2181 crates/snip-capture/src/panels.rs
 file 1802 crates/snip-capture/src/read.rs
 file 7733 crates/snip-capture/src/zones.rs
 file 1885 crates/snip-capture/src/zones_scorecard.rs
-file 18129 crates/snip-core/src/app.rs
+file 17737 crates/snip-core/src/app.rs
 file 1855 crates/snip-core/src/app/tests/recovery.rs
-file 12636 crates/snip-core/src/editor_window.rs
-file 3512 crates/snip-core/src/markup.rs
-file 2380 crates/snip-core/src/notify.rs
+file 12548 crates/snip-core/src/editor_window.rs
+file 3498 crates/snip-core/src/markup.rs
+file 2208 crates/snip-core/src/notify.rs
 file 12260 crates/snip-core/src/overlay_window/mod.rs
 file 2385 crates/snip-core/src/overlay_window/paint.rs
-file 1660 crates/snip-core/src/overlay_window/tests/frames.rs
-file 5102 crates/snip-core/src/overlay_window/tests/show.rs
-file 3064 crates/snip-core/src/overlay_window/tests/zones.rs
+file 4280 crates/snip-core/src/overlay_window/tests/show.rs
+file 2786 crates/snip-core/src/overlay_window/tests/zones.rs
 file 2701 crates/snip-core/src/overlay_window/zones.rs
-file 1804 crates/snip-core/src/pin/mod.rs
-file 3867 crates/snip-core/src/pin/window.rs
+file 1791 crates/snip-core/src/pin/mod.rs
+file 3731 crates/snip-core/src/pin/window.rs
 file 2144 crates/snip-core/src/preview_window.rs
-file 3574 crates/snip-core/src/record_flow.rs
+file 3477 crates/snip-core/src/record_flow.rs
 file 1913 crates/snip-core/src/uia.rs
-file 2856 crates/snip-core/src/vrr_pacer.rs
-file 1531 crates/snip-core/tests/all/app.rs
+file 1823 crates/snip-core/src/vrr_pacer.rs
 file 2102 crates/snip-draw/src/tools.rs
 file 3240 crates/snip-e2e/src/bin/harness/main.rs
 file 3409 crates/snip-e2e/src/bin/harness/smooth.rs
@@ -39,11 +37,11 @@ file 1862 crates/snip-media/src/gif_export.rs
 file 2018 crates/snip-media/src/player.rs
 file 3946 crates/snip-media/src/recorder.rs
 file 2238 crates/snip-media/src/trim.rs
-file 1775 crates/snip-ocr/src/qr.rs
-file 3359 crates/snip-output/src/clipboard.rs
-file 1538 crates/snip-output/src/encode.rs
-file 2110 crates/snip-output/src/open.rs
-file 2037 crates/snip-output/src/png_parallel.rs
+file 1774 crates/snip-ocr/src/qr.rs
+file 3334 crates/snip-output/src/clipboard.rs
+file 1536 crates/snip-output/src/encode.rs
+file 2071 crates/snip-output/src/open.rs
+file 1842 crates/snip-output/src/png_parallel.rs
 file 1707 crates/snip-render/src/controls/flyout.rs
 file 1921 crates/snip-render/src/controls/game_hud.rs
 file 1983 crates/snip-render/src/controls/marks_motion.rs
@@ -69,7 +67,7 @@ file 5391 crates/snip-video/src/clip_window.rs
 file 1590 crates/snip-video/src/clip_window/gif.rs
 file 2548 crates/snip-video/src/control_bar.rs
 file 3457 crates/snip-video/src/helper.rs
-file 3809 crates/snip-win/src/system.rs
+file 3789 crates/snip-win/src/system.rs
 fn 137 crates/snip-capture/src/bands.rs top
 fn 304 crates/snip-capture/src/freeze.rs freeze_methods
 fn 103 crates/snip-capture/src/freeze.rs impl FrozenMonitor::resolve_clean
@@ -105,7 +103,6 @@ fn 115 crates/snip-core/src/app.rs impl App::run
 fn 143 crates/snip-core/src/app.rs impl App::show_endings_after
 fn 404 crates/snip-core/src/app.rs impl App::start_with
 fn 158 crates/snip-core/src/app.rs tests::alt_prt_scn_delivers_cropped_window_with_auto_save_off_and_on
-fn 189 crates/snip-core/src/app.rs tests::overlay_game_detection_is_independent_of_recording_game_mode
 fn 126 crates/snip-core/src/app.rs tests::pending_game_acquisition_routes_escape_only_until_ownership_or_cancel
 fn 115 crates/snip-core/src/app.rs tests::png_file_copy_is_one_cropped_file_and_waits_for_the_clipboard
 fn 142 crates/snip-core/src/app.rs tests::quiet_game_stop_copies_clip_suppresses_notification_and_keeps_copy_failure_warning
@@ -124,7 +121,6 @@ fn 207 crates/snip-core/src/editor_window.rs tests::check_foreign_switch_and_sta
 fn 122 crates/snip-core/src/editor_window.rs tests::closing_right_after_a_save_hides_the_window_until_the_file_is_written
 fn 174 crates/snip-core/src/editor_window.rs tests::editor_over_full_screen_game_uses_helper_and_cancels_on_close
 fn 115 crates/snip-core/src/editor_window.rs tests::editor_vrr_pacing_uses_rate_limited_immediate_presents_without_idle_wakeups
-fn 152 crates/snip-core/src/editor_window/cases_tests.rs all_outputs_for_frame_and_spotlight
 fn 102 crates/snip-core/src/editor_window/frame/display.rs impl State::prepare_preview
 fn 142 crates/snip-core/src/editor_window/narrator.rs tests::frame_uia_toggle_switches_frame_on_and_off_without_affecting_press_or_expand
 fn 150 crates/snip-core/src/ipc_server.rs answer_client
@@ -139,7 +135,7 @@ fn 296 crates/snip-core/src/overlay_window/mod.rs impl State::focus_moved
 fn 375 crates/snip-core/src/overlay_window/mod.rs impl State::handle_message
 fn 114 crates/snip-core/src/overlay_window/mod.rs impl State::handle_move
 fn 121 crates/snip-core/src/overlay_window/mod.rs impl State::magnetic_snap_hover
-fn 248 crates/snip-core/src/overlay_window/mod.rs impl State::magnetic_snap_point
+fn 246 crates/snip-core/src/overlay_window/mod.rs impl State::magnetic_snap_point
 fn 124 crates/snip-core/src/overlay_window/mod.rs impl State::make_windows
 fn 198 crates/snip-core/src/overlay_window/mod.rs impl State::on_down
 fn 240 crates/snip-core/src/overlay_window/mod.rs impl State::on_foreground_done_inner
@@ -156,41 +152,23 @@ fn 122 crates/snip-core/src/overlay_window/mod.rs impl State::swap_clean
 fn 1466 crates/snip-core/src/overlay_window/paint.rs impl State::paint_selected
 fn 140 crates/snip-core/src/overlay_window/tests/focus.rs promote_to_focused_when_foreground_refused_falls_back_cleanly
 fn 134 crates/snip-core/src/overlay_window/tests/focus.rs screenshot_confirm_hands_the_foreground_back_while_fading
-fn 136 crates/snip-core/src/overlay_window/tests/frames.rs a_rectangle_drag_updates_selection_line_and_dim_bands_in_one_commit
-fn 196 crates/snip-core/src/overlay_window/tests/frames.rs late_hover_pointer_check_recommits_only_on_crossing
-fn 154 crates/snip-core/src/overlay_window/tests/frames.rs selection_line_failure_falls_back_to_marks_without_leaving_a_bare_dim_hole
-fn 161 crates/snip-core/src/overlay_window/tests/picker.rs picker_entrance_priority_waits_for_pending_desktop_focus_switch
-fn 233 crates/snip-core/src/overlay_window/tests/record.rs switch_video_preserves_hover_cancels_scan_hides_and_restores_ink_and_clears_orphan
 fn 147 crates/snip-core/src/overlay_window/tests/selection.rs magnetic_edges_clears_on_picker_mode_switch_and_holds_back
 fn 107 crates/snip-core/src/overlay_window/tests/selection.rs magnetic_edges_snaps_start_corner_on_hover_and_mouse_down
-fn 110 crates/snip-core/src/overlay_window/tests/show.rs desktop_show_and_helper_reply_make_no_extra_foreground_reads
 fn 136 crates/snip-core/src/overlay_window/tests/show.rs hook_enter_ctrl_c_clicks_and_commits_after_alt_tab_cancel_without_result
-fn 190 crates/snip-core/src/overlay_window/tests/show.rs p10_desktop_never_focused_downgrade_rechecks_fullscreen_and_binds_game
-fn 147 crates/snip-core/src/overlay_window/tests/show.rs p8_cancelled_game_worker_blocks_commits_until_published_or_grace_expires
-fn 133 crates/snip-core/src/overlay_window/tests/show.rs p9_desktop_20f6f5e_never_blocks_commits_never_sticks_on_timeout_never_loses_press
-fn 199 crates/snip-core/src/overlay_window/tests/show.rs p9_game_drag_retains_press_and_motion_until_reply_verified_and_discards_on_foreign_or_cancel
 fn 2138 crates/snip-core/src/overlay_window/tests/show.rs run_game_foreground_proptest
 fn 104 crates/snip-core/src/overlay_window/tests/show.rs stale_cancelled_reply_never_undoes_newer_promotion_and_close_retains_target_until_handback
-fn 104 crates/snip-core/src/overlay_window/tests/show.rs trapped_pointer_after_exhausted_show_retries_uses_helper_and_preserves_refusals
 fn 116 crates/snip-core/src/overlay_window/zones.rs impl State::zone_hit
 fn 105 crates/snip-core/src/overlay_window/zones.rs impl State::zone_wheel
 fn 164 crates/snip-core/src/pin/mod.rs impl PinManager::make
 fn 284 crates/snip-core/src/pin/window.rs handle
 fn 123 crates/snip-core/src/pin/window.rs tests::pin_same_dpi_move_from_60hz_to_240hz_invalidates_cached_nominal_period
-fn 122 crates/snip-core/src/pin/window.rs tests::pin_zoom_hover_and_close_hold_timed_motion_boost_without_leaking
 fn 126 crates/snip-core/src/preview_window.rs handle
 fn 157 crates/snip-core/src/record_flow.rs impl Recorder::on_state
 fn 128 crates/snip-core/src/record_flow.rs impl Recorder::start
-fn 119 crates/snip-core/src/record_flow.rs tests::quiet_game_auto_save_off_emits_copy_and_quiet_saved_then_clears
 fn 164 crates/snip-core/src/tray_menu.rs handle
 fn 135 crates/snip-core/src/tray_menu.rs impl TrayMenuWindow::open
 fn 151 crates/snip-core/src/uia.rs impl Uia::update
 fn 282 crates/snip-core/src/vrr_pacer.rs impl VrrPacer::observe_stretch
-fn 104 crates/snip-core/src/vrr_pacer.rs tests::active_recheck_clears_vrr_mid_drag_after_sustained_nominal_refresh_and_rejects_transients
-fn 827 crates/snip-core/src/vrr_pacer.rs tests::fixed_rate_backoff_break_table
-fn 201 crates/snip-core/src/vrr_pacer.rs tests::multi_monitor_reversed_targets_and_unavailable_target_swap_fallback
-fn 106 crates/snip-core/tests/all/app.rs a_saved_clip_shows_the_card_whose_buttons_each_reach_the_clip
-fn 121 crates/snip-core/tests/all/app.rs auto_save_off_records_into_the_temporary_folder_and_copies_at_the_stop
 fn 107 crates/snip-core/tests/all/cleanup.rs uninstall_cleanup_ends_core_and_puts_every_value_back
 fn 111 crates/snip-core/tests/all/pin.rs a_pins_chrome_stays_above_the_overlay_until_it_goes
 fn 138 crates/snip-e2e/src/bin/harness/bench_action.rs run
@@ -253,7 +231,6 @@ fn 140 crates/snip-output/src/open.rs tests::checks_webp_orientation_colour_prof
 fn 102 crates/snip-output/src/png_parallel.rs encode_default_stripe
 fn 143 crates/snip-output/src/png_parallel.rs encode_with_rows
 fn 144 crates/snip-output/src/png_parallel.rs filter_adaptive_avx2
-fn 107 crates/snip-output/src/png_parallel.rs tests::parallel_png_straight_oracle_multi_idat_and_unsupported_geometry
 fn 209 crates/snip-render/src/controls/capture_bar.rs face
 fn 129 crates/snip-render/src/controls/chip.rs impl Chip::place_in_editor
 fn 110 crates/snip-render/src/controls/clip_bar.rs clip_bar
@@ -301,7 +278,7 @@ fn 156 crates/snip-render/src/painter/obscure/spotlight.rs impl SpotlightLayer::
 fn 103 crates/snip-render/src/painter/obscure/spotlight.rs impl SpotlightLayer::light_mask
 fn 108 crates/snip-render/src/painter/obscure/spotlight.rs impl SpotlightLayer::prepare_input
 fn 246 crates/snip-render/src/renderer.rs impl Renderer::for_layered_window
-fn 117 crates/snip-render/src/renderer/hint_layer.rs impl HintLayer::paint
+fn 116 crates/snip-render/src/renderer/hint_layer.rs impl HintLayer::paint
 fn 143 crates/snip-render/src/renderer/selection_line.rs impl SelectionLine::place
 fn 109 crates/snip-render/tests/all/overlay.rs magnet_pictures
 fn 127 crates/snip-render/tests/all/overlay.rs quick_markup_and_text_highlights_sit_under_the_selection_frame
@@ -365,16 +342,15 @@ repeat 12 crates/snip-capture/tests/all/readback.rs
 repeat 12 crates/snip-core/build.rs
 repeat 50 crates/snip-core/src/app.rs
 repeat 83 crates/snip-core/src/editor_window.rs
-repeat 32 crates/snip-core/src/notify.rs
 repeat 94 crates/snip-core/src/overlay_window/mod.rs
 repeat 70 crates/snip-core/src/overlay_window/tests/focus.rs
 repeat 16 crates/snip-core/src/overlay_window/tests/mod.rs
-repeat 181 crates/snip-core/src/overlay_window/tests/show.rs
+repeat 132 crates/snip-core/src/overlay_window/tests/show.rs
 repeat 34 crates/snip-core/src/pin/mod.rs
 repeat 25 crates/snip-core/src/preview_window.rs
 repeat 13 crates/snip-core/src/tray_menu.rs
 repeat 38 crates/snip-core/src/vrr_pacer.rs
-repeat 77 crates/snip-core/tests/all/app.rs
+repeat 47 crates/snip-core/tests/all/app.rs
 repeat 16 crates/snip-core/tests/all/cleanup.rs
 repeat 14 crates/snip-core/tests/all/editor.rs
 repeat 12 crates/snip-core/tests/all/imports.rs
