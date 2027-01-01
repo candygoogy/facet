@@ -217,7 +217,6 @@ proptest! {
     }
 }
 
-/// A new copied block shows up, with its own place.
 /// Ten lines of app code against what each row adds.
 #[test]
 fn test_code_may_not_become_a_bigger_share() {
@@ -231,13 +230,31 @@ fn test_code_may_not_become_a_bigger_share() {
     let ten = "line();\n".repeat(10);
     let (half, none) = (["tests 500 of 1,000 lines of code"], [""; 0]);
     assert_eq!(share(&format!("// more\n\n{ten}"), &[]), none);
-    for lib in [
-        "#[cfg(test)]\nmod tests {\na();\nb();\nc();\nd();\ne();\nf();\n}\n",
-        "#[cfg(any(test, feature = \"test-support\"))]\n#[must_use]\nfn a<A, B>(\na: A,\nb: B,\n) {\nc();\nd();\n}\n",
-        "struct A {\n#[cfg(test)]\na: u8,\n}\n#[cfg(test)]\nconst A: [u8; 2] = [\n1,\n2,\n];\n",
+    for (lib, tests) in [
+        (
+            "#[cfg(test)]\nmod tests {\na();\nb();\nc();\nd();\ne();\nf();\n}\n",
+            473,
+        ),
+        (
+            "#[cfg(any(test, feature = \"test-support\"))]\n#[must_use]\nfn a<A, B>(\na: A,\nb: B,\n) {\nc();\nd();\n}\n",
+            473,
+        ),
+        (
+            "struct A {\n#[cfg(test)]\na: u8,\n}\n#[cfg(test)]\nconst A: [u8; 2] = [\n1,\n2,\n];\n",
+            368,
+        ),
+        ("#[must_use]\n#[test]\nfn a() {\nb();\n}\n", 333),
+        ("#[cfg(feature = \"crash-test\")]\na();\n", 166),
+        (
+            "#[cfg(all(test, not(target_arch = \"arm\")))]\nfn a() {}\n",
+            166,
+        ),
     ] {
-        let tests = share(lib, &[]);
-        assert!(tests[0].starts_with("tests "), "{lib}: {tests:?}");
+        let tests = format!("tests {tests} of 1,000 lines of code");
+        assert_eq!(share(lib, &[]), [tests], "{lib}");
+    }
+    for lib in ["#[cfg(any(test, windows))]\n", "#[cfg(not(test))]\n"] {
+        assert_eq!(share(&format!("{lib}fn a() {{}}\n"), &[]), none, "{lib}");
     }
     for path in ["crates/a/tests/all/main.rs", "crates/snip-e2e/src/lib.rs"] {
         assert_eq!(share("", &[(path, &ten)]), half, "{path}");
@@ -258,6 +275,22 @@ fn test_code_may_not_become_a_bigger_share() {
         share(inline, &[("crates/a/src/checks/deep.rs", &ten)]),
         ["tests 545 of 1,000 lines of code"]
     );
+    // Where the module is, whatever is around it or named before its condition.
+    for (lib, path, tests) in [
+        (
+            "mod a {\n#[cfg(test)]\nmod b;\n}\n",
+            "crates/a/src/a/b.rs",
+            500,
+        ),
+        (
+            "#[path = \"c.rs\"]\n#[cfg(test)]\nmod b;\n",
+            "crates/a/src/c.rs",
+            565,
+        ),
+    ] {
+        let tests = format!("tests {tests} of 1,000 lines of code");
+        assert_eq!(share(lib, &[(path, &ten)]), [tests], "{lib}");
+    }
     assert_eq!(
         share("#[cfg(not(test))]\nmod checks;\n", &files),
         none,
@@ -280,6 +313,7 @@ fn test_code_may_not_become_a_bigger_share() {
     );
 }
 
+/// A new copied block shows up, with its own place.
 #[test]
 fn a_new_copied_block_is_found() {
     let block =

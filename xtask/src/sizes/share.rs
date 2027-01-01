@@ -3,11 +3,17 @@
 
 use super::{Token, code_lines};
 use std::collections::BTreeSet;
+use std::ops::Range;
 
 /// The package that tests the whole app from outside.
 const TEST_PACKAGE: &str = "crates/snip-e2e/";
-/// What a condition names when it keeps code out of the shipped app.
-const TEST_ONLY: [&str; 3] = ["test", "\"test-support\"", "\"test-hooks\""];
+/// What the shipped app is never built with.
+const TEST_ONLY: [&str; 4] = [
+    "test",
+    "\"test-support\"",
+    "\"test-hooks\"",
+    "\"crash-test\"",
+];
 
 /// The lines of test code in every 1,000 lines of code, comments and blank lines left out.
 pub(super) fn per_thousand(files: &[(String, String)], tokens: &[Vec<Token<'_>>]) -> usize {
@@ -22,14 +28,14 @@ pub(super) fn per_thousand(files: &[(String, String)], tokens: &[Vec<Token<'_>>]
     for (i, (path, _)) in files.iter().enumerate() {
         let marked = marked(&tokens[i]);
         for part in &marked {
-            next.extend(modules(path, &tokens[i][part.clone()], files));
+            next.extend(modules(path, &tokens[i], part.clone(), files));
         }
         parts[i] = marked;
     }
     // A module of a test file is test code as well, wherever its own file is.
     while let Some(i) = next.pop() {
         if whole.insert(files[i].0.clone()) {
-            next.extend(modules(&files[i].0, &tokens[i], files));
+            next.extend(modules(&files[i].0, &tokens[i], 0..tokens[i].len(), files));
         }
     }
     let (mut tests, mut all) = (0, 0);
@@ -48,25 +54,54 @@ pub(super) fn per_thousand(files: &[(String, String)], tokens: &[Vec<Token<'_>>]
     (tests * 1000).checked_div(all).unwrap_or_default()
 }
 
-/// The items and statements under a condition for tests, with their attributes.
-fn marked(code: &[Token<'_>]) -> Vec<std::ops::Range<usize>> {
+/// The tests, and the items and statements that only a build for tests has, with their
+/// attributes.
+fn marked(code: &[Token<'_>]) -> Vec<Range<usize>> {
     let mut found = Vec::new();
     let mut at = 0;
     while at < code.len() {
-        let end = attribute_end(code, at);
-        let condition = &code[at..end];
-        if matches!(condition, [_, _, (_, "cfg"), ..])
-            && condition.iter().any(|t| TEST_ONLY.contains(&t.1))
-            && !condition.iter().any(|t| t.1 == "not")
-        {
-            let end = item_end(code, end);
-            found.push(at..end);
-            at = end;
-        } else {
-            at = end.max(at + 1);
+        let (mut end, mut tests) = (at, false);
+        while attribute_end(code, end) > end {
+            let attribute = &code[end..attribute_end(code, end)];
+            tests |= match attribute {
+                [_, _, (_, "test"), (_, "]")] => true,
+                [_, _, (_, "cfg"), (_, "("), condition @ .., _, _] => needs_tests(condition),
+                _ => false,
+            };
+            end += attribute.len();
         }
+        if tests {
+            end = item_end(code, end);
+            found.push(at..end);
+        }
+        at = end.max(at + 1);
     }
     found
+}
+
+/// Whether `condition` never holds in the shipped app.
+fn needs_tests(condition: &[Token<'_>]) -> bool {
+    let (every, parts) = match condition {
+        [(_, "all"), (_, "("), parts @ .., (_, ")")] => (false, parts),
+        [(_, "any"), (_, "("), parts @ .., (_, ")")] => (true, parts),
+        [(_, "test")] => return true,
+        [(_, "feature"), (_, "="), (_, name)] => return TEST_ONLY.contains(name),
+        _ => return false,
+    };
+    let mut depth = 0_usize;
+    let mut parts = parts.split(|(_, token)| {
+        match *token {
+            "(" => depth += 1,
+            ")" => depth -= 1,
+            _ => {}
+        }
+        depth == 0 && *token == ","
+    });
+    if every {
+        parts.all(|part| part.is_empty() || needs_tests(part))
+    } else {
+        parts.any(needs_tests)
+    }
 }
 
 /// Where the attribute that starts at `at` ends. `at` itself when none does.
@@ -115,8 +150,13 @@ fn item_end(code: &[Token<'_>], mut at: usize) -> usize {
     code.len()
 }
 
-/// The files of the modules that `code`, a part of `path`, says are elsewhere.
-fn modules(path: &str, code: &[Token<'_>], files: &[(String, String)]) -> Vec<usize> {
+/// The files of the modules that `part` of `path`'s `code` says are elsewhere.
+fn modules(
+    path: &str,
+    code: &[Token<'_>],
+    part: Range<usize>,
+    files: &[(String, String)],
+) -> Vec<usize> {
     let (folder, file) = path.rsplit_once('/').unwrap_or(("", path));
     let inside = match file.trim_end_matches(".rs") {
         "lib" | "main" | "mod" => folder.to_owned(),
@@ -125,8 +165,9 @@ fn modules(path: &str, code: &[Token<'_>], files: &[(String, String)]) -> Vec<us
     let (mut found, mut depth) = (Vec::new(), 0_usize);
     // The modules around it that are written out here are folders on the way to its file.
     let mut around: Vec<(usize, &str)> = Vec::new();
-    for (i, part) in code.windows(3).enumerate() {
-        match part[0].1 {
+    let mut named = None;
+    for (i, next) in code.windows(3).enumerate() {
+        match next[0].1 {
             "{" => depth += 1,
             "}" => {
                 depth = depth.saturating_sub(1);
@@ -134,22 +175,28 @@ fn modules(path: &str, code: &[Token<'_>], files: &[(String, String)]) -> Vec<us
             }
             _ => {}
         }
-        let name = match part {
+        if matches!(next[0].1, "{" | "}" | ";") {
+            named = None;
+        }
+        let name = match next {
+            [(_, "path"), (_, "="), (_, file)] => {
+                named = Some(file.trim_matches('"'));
+                continue;
+            }
             [(_, "mod"), (_, name), (_, "{")] => {
                 around.push((depth, name));
                 continue;
             }
-            [(_, "mod"), (_, name), (_, ";")] => name,
+            [(_, "mod"), (_, name), (_, ";")] if part.contains(&i) => name,
             _ => continue,
         };
         let inside = around
             .iter()
             .fold(inside.clone(), |path, (_, folder)| path + "/" + folder);
-        let places = match &code[..i] {
-            [.., (_, "path"), (_, "="), (_, file), (_, "]")] => {
-                vec![format!("{folder}/{}", file.trim_matches('"'))]
-            }
-            _ => vec![
+        let places = match named {
+            Some(file) if around.is_empty() => vec![format!("{folder}/{file}")],
+            Some(file) => vec![format!("{inside}/{file}")],
+            None => vec![
                 format!("{inside}/{name}.rs"),
                 format!("{inside}/{name}/mod.rs"),
             ],
