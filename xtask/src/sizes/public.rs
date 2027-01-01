@@ -4,18 +4,18 @@ use std::collections::{HashMap, HashSet};
 
 use super::{Token, body};
 
-/// A module next to main.rs, and its submodules, belong to the program too.
-fn program_modules<'a>(
+/// The package and name of the modules main.rs declares. They and their submodules belong
+/// to the program.
+pub(super) type Programs<'a> = HashSet<(&'a str, &'a str)>;
+
+pub(super) fn program_modules<'a>(
     files: &'a [(String, String)],
     tokens: &[Vec<Token<'a>>],
-) -> HashSet<(&'a str, &'a str)> {
+) -> Programs<'a> {
     let mut modules = HashSet::new();
     for ((path, _), code) in files.iter().zip(tokens) {
-        if let Some(package) = path
-            .strip_prefix("crates/")
-            .unwrap_or(path)
-            .strip_suffix("/src/main.rs")
-        {
+        if path.ends_with("/src/main.rs") {
+            let package = package_of(path);
             for part in code.windows(3) {
                 if let [(_, "mod"), (_, name), (_, ";")] = part {
                     modules.insert((package, *name));
@@ -24,6 +24,21 @@ fn program_modules<'a>(
         }
     }
     modules
+}
+
+pub(super) fn package_of(path: &str) -> &str {
+    let path = path.strip_prefix("crates/").unwrap_or(path);
+    path.split('/').next().unwrap_or_default()
+}
+
+pub(super) fn in_library(path: &str, programs: &Programs<'_>) -> bool {
+    let package = package_of(path);
+    path.split_once("/src/").is_some_and(|(_, file)| {
+        let module = file.split('/').next().unwrap_or_default();
+        file != "main.rs"
+            && !file.starts_with("bin/")
+            && !programs.contains(&(package, module.trim_end_matches(".rs")))
+    })
 }
 
 fn item<'a>(mut rest: &[Token<'a>]) -> Option<&'a str> {
@@ -101,7 +116,8 @@ fn callers<'a>(
     words
 }
 
-/// A literal can refer to a name through format capture. Doubled braces are text.
+/// A literal can refer to names through format captures, widths included. Doubled braces
+/// are text.
 fn captures<'a>(mut text: &'a str, names: &mut HashSet<&'a str>) {
     while let Some((_, rest)) = text.split_once('{') {
         if let Some(after) = rest.strip_prefix('{') {
@@ -111,29 +127,23 @@ fn captures<'a>(mut text: &'a str, names: &mut HashSet<&'a str>) {
         let Some((field, after)) = rest.split_once('}') else {
             break;
         };
-        let name = field.split_once(':').map_or(field, |(name, _)| name);
-        names.insert(name.trim_end());
+        // The zero in `{:0WIDTH$}` is a flag.
+        let words = field.split(|c: char| !c.is_alphanumeric() && c != '_');
+        names.extend(words.map(|word| word.trim_start_matches('0')));
         text = after;
     }
 }
 
-pub(super) fn problems(files: &[(String, String)], tokens: &[Vec<Token<'_>>]) -> Vec<String> {
-    let programs = program_modules(files, tokens);
+pub(super) fn problems(
+    files: &[(String, String)],
+    tokens: &[Vec<Token<'_>>],
+    programs: &Programs<'_>,
+) -> Vec<String> {
     let mut packages = HashMap::<_, Package>::new();
     for ((path, _), code) in files.iter().zip(tokens) {
-        let Some((name, file)) = path.strip_prefix("crates/").unwrap_or(path).split_once('/')
-        else {
-            continue;
-        };
+        let name = package_of(path);
         let package = packages.entry(name.replace('-', "_")).or_default();
-        let library = file.strip_prefix("src/").is_some_and(|file| {
-            let module = file
-                .split('/')
-                .next()
-                .unwrap_or_default()
-                .trim_end_matches(".rs");
-            file != "main.rs" && !file.starts_with("bin/") && !programs.contains(&(name, module))
-        });
+        let library = in_library(path, programs);
         if library {
             exported_paths(code, &mut package.other);
         }

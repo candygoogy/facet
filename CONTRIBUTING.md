@@ -56,12 +56,13 @@ More than half of what our last clean-up removed was the same logic or test setu
 - **Copied code.** When the size check finds 12 equal lines, share them. Look for existing code and the shared test setup before you write your own.
 - **Private unless used elsewhere.** A function or constant that only its own crate uses is `pub(crate)` or private, so the compiler reports it once nothing uses it. A crate's `tests/` folder counts as outside.
 - **Silenced warnings need a reason.** Write `#[expect(lint, reason = "why it doesn't apply here")]`, which reports itself once it is no longer needed. Use `#[allow]` only where the warning appears in some builds and not in others. A test program silences `unwrap` and the like once, in its `main.rs`.
-- **Ignored tests only get fewer.** A new one needs another to go, and its reason starts with `desktop:`, `media:` or `measure:` and names the command that runs this test and no other, or the test that starts it. For example ``#[ignore = "media: encodes video. Run `cargo test -p snip-media --test all trim::cancel_leaves_no_file -- --ignored --exact`"]``. Get the command wrong and the check prints the right one.
+- **Ignored tests only get fewer.** A new one needs another to go, and its reason starts with `desktop:`, `media:` or `measure:` and names the command that runs this test and no other, or the test that starts it. It belongs in the library or in `tests/`, not in a program. For example ``#[ignore = "media: encodes video. Run `cargo test -p snip-media --test all trim::cancel_leaves_no_file -- --ignored --exact`"]``. Add the variables, `--release` or `--features` the test needs. The check can't tell whether one is missing.
 - **Comments say why**, not what the name already says. Nothing requires one on a public item. Every `unsafe` block still needs one.
 
 What no check can see:
 
 - **Near copies** that differ in names, and parts bigger than they need to be. Look for them in every review, and ask what could be deleted.
+- **Public code whose name is also used elsewhere.** The check compares names, so it stays silent when a crate that uses the library has the same name for something else.
 - **After each release,** the code that is new since the last one gets a small audit. Clean-ups that save fewer than 15 lines wait for the next change to that file, except code nothing uses. Every bug counts, whatever its size.
 - **Trials stay out of the repository.** Only the version that won goes in, without a switch for the other. A timing worth repeating belongs in `cargo xtask bench`, not in an ignored test.
 

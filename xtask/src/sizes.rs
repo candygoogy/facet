@@ -144,8 +144,9 @@ impl Sizes {
         // Git may check a file out with either line ending, and a string can span lines.
         let texts: Vec<_> = files.iter().map(|f| f.1.replace("\r\n", "\n")).collect();
         let tokens: Vec<_> = texts.iter().map(|text| tokens(text)).collect();
+        let programs = public::program_modules(files, &tokens);
         let mut sizes = Self {
-            violations: public::problems(files, &tokens),
+            violations: public::problems(files, &tokens, &programs),
             ..Self::default()
         };
         let moved = ignored::moved(files, &tokens);
@@ -155,7 +156,9 @@ impl Sizes {
                 sizes.add(Kind::File, path.clone(), lines, path.clone());
             }
             let functions = functions(tokens);
-            ignored::check(&mut sizes, path, tokens, &functions, &moved, hidden);
+            ignored::check(
+                &mut sizes, path, tokens, &functions, &moved, &programs, hidden,
+            );
             for (name, range) in functions {
                 let code = &tokens[range];
                 let (first, last) = (code[0].0, code[code.len() - 1].0);

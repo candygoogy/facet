@@ -438,7 +438,7 @@ fn public_items_need_a_use_outside_the_library() {
             ("crates/a/src/main.rs", "mod app;".into()),
             ("crates/a/src/app/mod.rs", "pub fn program_only() { computed(); }".into()),
             ("crates/a/src/bin/tool.rs", "pub fn another_program() { callback(); }".into()),
-            ("crates/a/build.rs", r#"println!("{LIMIT}");"#.into()),
+            ("crates/a/build.rs", r#"println!("{:0LIMIT$}");"#.into()),
             ("crates/a/tests/all.rs", r#"use a::renamed; println!("{SLOT:?} fetch {{also_unused}}");"#.into()),
             ("crates/bridge/src/lib.rs", "use a::Example;".into()),
             ("crates/b/src/lib.rs", format!("use bridge::make; /* fetch */ // also_unused\nfn fetch_more() {{ {outside} }}")),
@@ -530,4 +530,29 @@ fn ignored_tests_need_their_own_command() {
     let moved = "crates/paint/src/brush_ink.rs";
     assert!(check(moved, "brush::ink::stroke").is_empty());
     assert!(!check(moved, "brush_ink::stroke").is_empty());
+    // No command can be checked for a program: its name is not in the path.
+    for (program, test) in [
+        ("main", "stroke"),
+        ("easel", "easel::stroke"),
+        ("bin/tool", "stroke"),
+    ] {
+        let attribute = format!(
+            "#[ignore = \"media: `cargo test -p paint --lib {test} -- --ignored --exact`\"] fn stroke() {{}}"
+        );
+        let main = "mod easel; ".to_owned();
+        let files = match program {
+            "main" => vec![("crates/paint/src/main.rs".to_owned(), main + &attribute)],
+            _ => vec![
+                ("crates/paint/src/main.rs".to_owned(), main),
+                (format!("crates/paint/src/{program}.rs"), attribute),
+            ],
+        };
+        let now = Sizes::measure(&files, (&[], ""));
+        let was = list(&format!("ignore 1 crates/paint/src/{program}.rs"));
+        let problems = was.problems(&now);
+        assert!(
+            matches!(&problems[..], [one] if one.contains("not in a program")),
+            "{program}: {problems:?}"
+        );
+    }
 }

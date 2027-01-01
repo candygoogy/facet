@@ -1,5 +1,6 @@
 //! Count ignore attributes even when their condition is false on the checking machine.
 
+use super::public::{Programs, in_library, package_of};
 use super::{Kind, Sizes, Token};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -53,10 +54,9 @@ fn modules(path: &str, moved: &Moved<'_>) -> String {
         .collect()
 }
 
-/// The command must select this test and no other. Returns what it should be.
+/// The command must select this test and no other. Returns what it has to hold.
 fn command_error(command: &str, path: &str, test: &str, hidden: Hidden<'_>) -> Option<String> {
-    let package = path.strip_prefix("crates/").unwrap_or(path);
-    let package = package.split('/').next().unwrap_or_default();
+    let package = package_of(path);
     if command == "cargo xtask hidden" {
         let (packages, filter) = hidden;
         let exact = format!("test(={test})");
@@ -83,7 +83,9 @@ fn command_error(command: &str, path: &str, test: &str, hidden: Hidden<'_>) -> O
             _ => plain.push(word),
         }
     }
-    (plain.join(" ") != wanted).then(|| format!("the command should be `{wanted}`"))
+    (plain.join(" ") != wanted).then(|| {
+        format!("the command needs `{wanted}`, and the features and variables of the test")
+    })
 }
 
 fn reason_error(
@@ -119,14 +121,22 @@ pub(super) fn check(
     code: &[Token<'_>],
     functions: &[(String, Range<usize>)],
     moved: &Moved<'_>,
+    programs: &Programs<'_>,
     hidden: Hidden<'_>,
 ) {
+    let in_program = path.contains("/src/") && !in_library(path, programs);
     for (i, &(line, word)) in code.iter().enumerate() {
         if word != "ignore" || !attribute(&code[..i]) {
             continue;
         }
         let place = format!("{path}:{line}");
         sizes.add(Kind::Ignore, path.to_owned(), 1, place.clone());
+        if in_program {
+            sizes.violations.push(format!(
+                "{place}: put an ignored test in the library or in tests/, not in a program"
+            ));
+            continue;
+        }
         let Some((name, _)) = functions.iter().find(|(_, range)| range.start > i) else {
             sizes
                 .violations
