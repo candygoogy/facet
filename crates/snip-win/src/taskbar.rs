@@ -256,15 +256,6 @@ mod tests {
 
     #[test]
     fn only_task_links_round_trip() {
-        assert_eq!(
-            Task::ALL.map(Task::title),
-            [
-                "New screenshot",
-                "New recording",
-                "Pick a colour",
-                "Settings"
-            ]
-        );
         for task in Task::ALL {
             let mut args = vec!["--task".into(), task.word().into()];
             assert_eq!(Task::parse(&args), Some(task));

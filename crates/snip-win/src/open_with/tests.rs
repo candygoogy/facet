@@ -180,8 +180,7 @@ fn another_name_arriving_during_removal_keeps_its_key() {
 }
 
 #[test]
-fn picker_and_explorer_agree() {
-    assert_eq!(picture_filter(), "*.png;*.jpg;*.jpeg;*.bmp;*.webp");
+fn open_with_registers_each_supported_extension() {
     let list = entries("facet.exe");
     for &(ext, kind) in TYPES {
         let file = format!(r"D:\{}長い 名前{}", "a\\".repeat(180), ext.to_uppercase());

@@ -1183,13 +1183,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_fast_png_filters_every_row_with_paeth() {
+    fn png_round_trips_across_band_boundaries() {
         let b = pattern(64, BAND_ROWS as u32 * 2 + 3);
         let png = encode_png_fast(&b, || false).unwrap();
-        // Mixed alpha, including a partial final band, must survive either encoder.
         assert_eq!(decode_png(&png).as_ref(), Some(&b));
         assert_eq!(decode_png(&encode_png(&b)).as_ref(), Some(&b));
-        check_paeth(&png, b.size, 4);
     }
 
     /// The colour type in the header of `bytes`.

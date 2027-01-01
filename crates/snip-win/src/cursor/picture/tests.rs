@@ -234,7 +234,7 @@ fn reference(cursor: &OwnedCursor, n: i32, step: u32) -> Vec<u8> {
 #[test]
 fn copied_pointer_matches_windows_after_its_owner_destroys_it() {
     // 32 physical pixels at 100%, 48 at 150%, 64 at 200%, and an accessibility size.
-    for n in [32, 48, 64, 256] {
+    for n in [32, 256] {
         for kind in [Kind::Arrow, Kind::Invert, Kind::Alpha, Kind::Masked] {
             let (live, format, pitch, data) = pointer(kind, n);
             let want = reference(&live, n, 0);

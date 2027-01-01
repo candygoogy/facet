@@ -158,12 +158,6 @@ impl OverlayHint {
         (o.since + dur).saturating_duration_since(now)
     }
 
-    /// How many times this window's hint surface was painted, for tests.
-    #[cfg(test)]
-    pub(super) fn paints(&self) -> u32 {
-        self.layer.as_ref().map_or(0, HintLayer::paints)
-    }
-
     /// Where this window's hint panel is placed (window pixels), if shown, for tests.
     #[cfg(test)]
     pub(super) fn panel(&self) -> Option<Rect> {

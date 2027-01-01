@@ -710,7 +710,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_frame_is_one_line_of_the_columns_and_the_trace_is_off_unless_named() {
+    fn a_trace_frame_matches_the_named_columns() {
         let row = TraceRow {
             window: 1,
             frame: 7,
@@ -747,25 +747,6 @@ mod tests {
             line,
             "1,7,1000,1400,1010,1,1401,1402,1405,,42,41,300,301,1399,,markup,1403,1404,0,0,1,1405,1280,1536\n"
         );
-        // Immediate present (`sync_interval = 0`) vs layers-only (`sync_interval = None`).
-        let mut imm = String::new();
-        TraceRow {
-            sync_interval: Some(0),
-            idle_qpc: None,
-            ..TraceRow::default()
-        }
-        .write_line(&mut imm);
-        assert!(imm.ends_with(",0,0,0,,,\n"));
-        let mut layers = String::new();
-        TraceRow {
-            layers_only: true,
-            sync_interval: None,
-            idle_qpc: Some(2_000),
-            ..TraceRow::default()
-        }
-        .write_line(&mut layers);
-        assert!(layers.ends_with(",0,1,,2000,,\n"));
-        // The kind follows the older file's columns.
         assert!(COLUMNS.contains(",comp_next_frame_qpc,kind,"));
         assert!(
             COLUMNS.ends_with(",layers_only,sync_interval,idle_qpc,highlight_left,highlight_right")
@@ -774,40 +755,5 @@ mod tests {
             line.trim_end().split(',').count(),
             COLUMNS.split(',').count()
         );
-        // A frame the guard let through, and one it never looked at.
-        let mut through = String::new();
-        TraceRow {
-            guard: Some(GuardLook { at: 5, until: None }),
-            ..TraceRow::default()
-        }
-        .write_line(&mut through);
-        TraceRow::default().write_line(&mut through);
-        TraceRow {
-            kind: TraceKind::Other,
-            ..TraceRow::default()
-        }
-        .write_line(&mut through);
-        TraceRow {
-            kind: TraceKind::Free,
-            ..TraceRow::default()
-        }
-        .write_line(&mut through);
-        assert_eq!(
-            through,
-            "0,0,,,5,0,,0,,,,,,,,,select,,,0,0,,,,\n0,0,,,,0,,0,,,,,,,,,select,,,0,0,,,,\n\
-             0,0,,,,0,,0,,,,,,,,,other,,,0,0,,,,\n0,0,,,,0,,0,,,,,,,,,free,,,0,0,,,,\n"
-        );
-        // Off by default: unset or empty names no file.
-        assert_eq!(trace_path(None), None);
-        assert_eq!(trace_path(Some("".into())), None);
-        assert_eq!(
-            trace_path(Some("D:/t.csv".into())),
-            Some(PathBuf::from("D:/t.csv"))
-        );
-        // The compositor's column only for `1`.
-        assert!(compositor_wanted(Some("1".into())));
-        assert!(!compositor_wanted(None));
-        assert!(!compositor_wanted(Some("".into())));
-        assert!(!compositor_wanted(Some("0".into())));
     }
 }

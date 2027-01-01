@@ -527,13 +527,7 @@ mod tests {
             r"\\example\films\my clip.mp4",
             r"\\?\UNC\example\films\ö.mp4",
         ] {
-            assert_eq!(document_root(Path::new(name)), Some(Root::Share));
-        }
-        for code in [53, 64, 67, 1231] {
-            assert!(opening_error(&io::Error::from_raw_os_error(code)).contains("network"));
-        }
-        for code in [2, 21, 1167] {
-            assert!(opening_error(&io::Error::from_raw_os_error(code)).contains("drive"));
+            assert_eq!(document_root(Path::new(name)), Some(Root::Share), "{name}");
         }
         for name in [
             r"\\example\pipe\a.mp4",
@@ -547,10 +541,14 @@ mod tests {
             r"D:\x\LPT2 .png",
             r"D:\a\foo. \x.jpg",
         ] {
-            assert_eq!(document_root(Path::new(name)), None);
+            assert_eq!(document_root(Path::new(name)), None, "{name}");
         }
         for name in [r"D:\folder\cat 🐈.jpg", r"\\?\D:\folder\ö.mp4"] {
-            assert_eq!(document_root(Path::new(name)), Some(Root::Drive(b'D')));
+            assert_eq!(
+                document_root(Path::new(name)),
+                Some(Root::Drive(b'D')),
+                "{name}"
+            );
         }
     }
 

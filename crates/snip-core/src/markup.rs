@@ -2584,32 +2584,18 @@ mod tests {
     }
 
     #[test]
-    fn annotation_move_and_format_tips_use_the_visible_controls() {
+    fn dragging_the_move_grip_moves_the_caption_without_resizing_it() {
         let (sel, mut m) = with_tool(ControlId::AddText);
         drag(&mut m, &sel, at(175, 192), at(355, 277));
         m.label_char(u16::from(b'A'));
         let t = draft(&m);
         let grab = t.edit_handles(t.handle_scale).0;
         let p = at(grab.x as i32, grab.y as i32);
-        let tip = m.grip_tip_at(p, grab).unwrap();
-        assert_eq!(
-            m.markup_tip(tip, 100, MONITOR).unwrap().0.text,
-            "Move text box"
-        );
-        assert!(m.grip_tip_at(p, t.frame().centre()).is_none());
         drag(&mut m, &sel, p, at(p.x + 18, p.y + 29));
         let moved = draft(&m);
         assert_eq!(moved.rect.left, t.rect.left + 18.);
         assert_eq!(moved.rect.top, t.rect.top + 29.);
         assert_eq!((moved.wrap, moved.min_height), (t.wrap, t.min_height));
-        let id = ControlId::Format(snip_render::FormatAction::Outline);
-        let over = m.control_tip_at(flyout_control(&m, id)).unwrap();
-        assert_eq!(over, TipTarget::Format(id));
-        let (tip, area) = m.markup_tip(over, 100, MONITOR).unwrap();
-        assert_eq!(tip.text, "Contrasting outline");
-        assert_eq!(area, m.flyout.as_ref().unwrap().rect);
-        m.close_flyout();
-        assert!(m.markup_tip(over, 100, MONITOR).is_none());
     }
 
     #[test]

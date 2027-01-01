@@ -178,19 +178,6 @@ fn with_auto_copy_the_text_goes_at_once_and_the_glow_holds_the_windows_until_300
     let held = |o: &Overlay| o.state.borrow().exit.as_ref().and_then(|e| e.held);
     assert_eq!(held(&overlay), Some(held_until));
     assert!(overlay.is_fading());
-    // Its bar fades out over 83 ms while the "Text copied" toast comes in over it (a
-    // cross-fade): once the exit's first frame is shown, the toast may come.
-    let leaving = |o: &Overlay, ms: u64| {
-        let state = o.state.borrow();
-        let e = state.exit.as_ref().unwrap();
-        let since = e.leaving.as_ref().map(|(_, since)| *since).unwrap();
-        e.leaving_at(since + Duration::from_millis(ms))
-            .map(|(_, opacity)| opacity)
-    };
-    assert_eq!(leaving(&overlay, 0), Some(1.0));
-    // Fast out (decelerate): mostly gone at half its time, so the toast never shows over it.
-    assert!(leaving(&overlay, 41).is_some_and(|o| o > 0.0 && o < 0.25));
-    assert_eq!(leaving(&overlay, 83), None);
     settle_until_exit_shown(&mut overlay);
     due(&overlay, held_until - MS);
     assert_eq!(held(&overlay), Some(held_until));

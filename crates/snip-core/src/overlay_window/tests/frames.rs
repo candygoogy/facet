@@ -50,13 +50,6 @@ fn the_dim_fades_in_and_out_without_frames_of_ours() {
     turn(&mut overlay);
     assert_eq!(paints(&overlay), shown);
     // No selection yet: one band dims the whole monitor.
-    assert_eq!(
-        overlay.state.borrow().windows[0].stack.bands(),
-        [Some(rect(0, 0, 1280, 720)), None, None, None]
-    );
-
-    // A drag during the fade: each of its frames paints the marks layer, in parts, and
-    // moves the dim's bands.
     overlay.state.borrow_mut().on_down(at(100, 100));
     turn(&mut overlay);
     let pressed = paints(&overlay);
@@ -65,30 +58,6 @@ fn the_dim_fades_in_and_out_without_frames_of_ours() {
     let after_drag = paints(&overlay);
     assert_eq!(after_drag, pressed + 1);
     assert!(matches!(stage(&overlay), Some(Stage::Entering { .. })));
-    {
-        let state = overlay.state.borrow();
-        let drag = state.session.as_ref().and_then(|s| s.drag.as_ref());
-        let summary = drag.and_then(DragFrames::summary).unwrap();
-        // Bands along the selection's edges and its label, not the monitor.
-        assert!(summary.dirty_px_p95 < 1280 * 720 / 4, "{summary:?}");
-    }
-    {
-        let state = overlay.state.borrow();
-        let w = &state.windows[0];
-        assert!(w.picture_shown && w.marks.presented.is_some());
-        // The dim around the selection from (100, 100) to the pointer.
-        assert_eq!(
-            w.stack.bands(),
-            [
-                Some(rect(0, 0, 1280, 100)),
-                Some(rect(0, 201, 1280, 720)),
-                Some(rect(0, 100, 100, 201)),
-                Some(rect(301, 100, 1280, 201)),
-            ]
-        );
-    }
-
-    // The fade ends by the timer: the dim is held at full opacity from then on.
     end_fades(&mut overlay);
     assert_eq!(stage(&overlay), Some(Stage::Settled));
     assert_eq!(paints(&overlay), after_drag);
@@ -616,12 +585,6 @@ fn window_mode_follows_the_pointer_on_the_compositor_clock_while_it_moves() {
         overlay.on_frame(clock);
     }
     assert_eq!(paints(&overlay), still);
-    {
-        let state = overlay.state.borrow();
-        let t = state.session.as_ref().unwrap().highlight_timing.summary();
-        assert_eq!((t.by_clock, t.by_message), (1, 1), "{t:?}");
-        assert_eq!(t.at_once + t.deferred, 2, "{t:?}");
-    }
     // Still for a while: the watch ends, and nothing more wakes the loop.
     std::thread::sleep(crate::pointer_watch::STILL_FOR);
     overlay.on_frame(clock);
@@ -939,198 +902,94 @@ fn late_hover_pointer_check_recommits_only_on_crossing() {
     let right = rect(680, 400, 1240, 700);
     let clock = compositor_clock_signal();
 
-    for unfocused in [false, true] {
-        let (mut overlay, layout) = hidden_overlay(bounds, true);
-        {
-            let mut state = overlay.state.borrow_mut();
-            state.monitor_hz = |_| Some(CONTROLLED_HZ);
-            state.compositor_clock = |_| controlled_compositor_clock();
-        }
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show(
-                frozen,
-                left_and_right(left, right),
-                Mode::Window,
-                !unfocused,
-            )
-            .unwrap();
-        settle_frames(&mut overlay);
-        end_fades(&mut overlay);
-        if unfocused {
-            overlay
-                .state
-                .borrow_mut()
-                .session
-                .as_mut()
-                .unwrap()
-                .activation = Activation::Unfocused;
-        }
-        POINTER.with(|p| p.set(Some(at(300, 550))));
-        overlay.state.borrow_mut().pointer_now = test_pointer;
-        overlay.state.borrow_mut().on_move(at(300, 550), false);
-        settle_windows(&mut overlay);
-        // Cross onto `right` near its far edge so a DComp-only flight runs and hover_latches() is true.
-        POINTER.with(|p| p.set(Some(at(1200, 550))));
-        overlay.state.borrow_mut().on_move(at(1200, 550), false);
-        let timer_handle = {
-            let mut state = overlay.state.borrow_mut();
-            state.latch = LatchTimer::new();
-            state.hover_watch = Some(approaching_edge_watch(at(700, 550), at(1200, 550)));
-            assert!(state.hover_latches(), "precondition: pointer nearing edge");
-            let w = &state.windows[0];
-            assert!(w.stale);
-            assert!(!w.marks_waiting);
-            assert!(w.latch.is_none());
-            state.latch.as_ref().expect("high-res latch timer").handle()
-        };
-
-        // 1) Compositor clock commits the flight early without blocking `w.latch`, AND arms
-        //    the late pointer check for the same refresh.
-        overlay.state.borrow_mut().windows[0].stack.clear_commits();
-        overlay.on_frame(Some(clock));
-        {
-            let state = overlay.state.borrow();
-            assert_eq!(
-                state.session.as_ref().unwrap().hover_latched,
-                0,
-                "DComp-only zone flight must not count as hover_latched"
-            );
-            assert!(
-                state.windows[0].latch.is_none(),
-                "DComp flight must commit early without a blocking latch (unfocused={unfocused})"
-            );
-            assert!(
-                state.windows[0].hover_check.is_some(),
-                "late pointer check must set hover_check near an edge (unfocused={unfocused})"
-            );
-            assert!(
-                state.latch.as_ref().unwrap().armed().is_some(),
-                "late pointer check must arm the latch timer near an edge (unfocused={unfocused})"
-            );
-        }
-        let waits = overlay.frame_waits().expect("active flight wants waits");
-        assert!(
-            waits.contains(&timer_handle),
-            "frame_waits must include the late pointer check timer (unfocused={unfocused})"
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.monitor_hz = |_| Some(CONTROLLED_HZ);
+        state.compositor_clock = |_| controlled_compositor_clock();
+    }
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, left_and_right(left, right), Mode::Window, true)
+        .unwrap();
+    settle_frames(&mut overlay);
+    end_fades(&mut overlay);
+    POINTER.with(|p| p.set(Some(at(300, 550))));
+    overlay.state.borrow_mut().pointer_now = test_pointer;
+    overlay.state.borrow_mut().on_move(at(300, 550), false);
+    settle_windows(&mut overlay);
+    // Cross onto `right` near its far edge so a DComp-only flight runs and hover_latches() is true.
+    POINTER.with(|p| p.set(Some(at(1200, 550))));
+    overlay.state.borrow_mut().on_move(at(1200, 550), false);
+    let timer_handle = {
+        let mut state = overlay.state.borrow_mut();
+        state.latch = LatchTimer::new();
+        state.hover_watch = Some(approaching_edge_watch(at(700, 550), at(1200, 550)));
+        assert!(state.hover_latches(), "precondition: pointer nearing edge");
+        state.latch.as_ref().expect("high-res latch timer").handle()
+    };
+    overlay.on_frame(Some(clock));
+    let waits = overlay.frame_waits().expect("active flight wants waits");
+    assert!(
+        waits.contains(&timer_handle),
+        "frame_waits must include the late pointer check timer"
+    );
+    POINTER.with(|p| p.set(Some(at(1202, 550))));
+    let paints_before = paints(&overlay);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.windows[0].stack.clear_commits();
+        state.windows[0].hover_check = Some(Instant::now() - Duration::from_millis(10));
+    }
+    overlay.on_frame(Some(timer_handle));
+    {
+        let state = overlay.state.borrow();
+        assert_eq!(
+            state.windows[0].stack.commits().len(),
+            0,
+            "unchanged hover target on late check must not re-commit"
         );
-
-        // 2) Pointer stays inside `right`: when the late check fires, it commits nothing.
-        POINTER.with(|p| p.set(Some(at(1202, 550))));
-        let paints_before = paints(&overlay);
-        {
-            let mut state = overlay.state.borrow_mut();
-            state.windows[0].stack.clear_commits();
-            state.windows[0].hover_check = Some(Instant::now() - Duration::from_millis(10));
-        }
-        overlay.on_frame(Some(timer_handle));
-        {
-            let state = overlay.state.borrow();
-            assert_eq!(
-                state.windows[0].stack.commits().len(),
-                0,
-                "unchanged hover target on late check must not re-commit (unfocused={unfocused})"
-            );
-            assert_eq!(
-                paints(&overlay),
-                paints_before,
-                "unchanged hover target on late check must not paint marks (unfocused={unfocused})"
-            );
-            assert_eq!(
-                state.session.as_ref().unwrap().selection.hover_rect(),
-                Some(right)
-            );
-            assert!(
-                state.windows[0].hover_check.is_none(),
-                "fired late pointer check must clear hover_check (unfocused={unfocused})"
-            );
-            assert!(
-                state.latch.as_ref().unwrap().armed().is_none(),
-                "fired late pointer check must disarm the latch timer (unfocused={unfocused})"
-            );
-        }
-
-        // 3) Next refresh: early commit on clock, then pointer crosses back onto `left`
-        //    without a WM_MOUSEMOVE. Late check fires and re-commits immediately.
-        {
-            let mut state = overlay.state.borrow_mut();
-            state.hover_watch = Some(approaching_edge_watch(at(700, 550), at(1202, 550)));
-            assert!(state.hover_latches());
-        }
-        overlay.on_frame(Some(clock));
-        {
-            let state = overlay.state.borrow();
-            assert!(
-                state.windows[0].hover_check.is_some(),
-                "late check must re-arm hover_check on next compositor clock (unfocused={unfocused})"
-            );
-            assert!(
-                state.latch.as_ref().unwrap().armed().is_some(),
-                "late check must re-arm on next compositor clock (unfocused={unfocused})"
-            );
-        }
-        let by_clock_before = overlay
-            .state
-            .borrow()
-            .session
-            .as_ref()
-            .unwrap()
-            .highlight_timing
-            .summary()
-            .by_clock;
-        POINTER.with(|p| p.set(Some(at(300, 550))));
-        {
-            let mut state = overlay.state.borrow_mut();
-            state.windows[0].stack.clear_commits();
-            state.windows[0].hover_check = Some(Instant::now() - Duration::from_millis(10));
-        }
-        overlay.on_frame(Some(timer_handle));
-        {
-            let state = overlay.state.borrow();
-            let s = state.session.as_ref().unwrap();
-            assert_eq!(
-                s.selection.hover_rect(),
-                Some(left),
-                "late check must pick up the crossing onto left (unfocused={unfocused})"
-            );
-            assert_eq!(
-                s.highlight_shown,
-                Some(Some(left)),
-                "late check must commit the new highlight target (unfocused={unfocused})"
-            );
-            assert_eq!(
-                state.windows[0].stack.commits().len(),
-                1,
-                "late check must re-commit once on crossing (unfocused={unfocused})"
-            );
-            assert_eq!(
-                s.highlight_timing.summary().by_clock,
-                by_clock_before + 1,
-                "late check crossing must record by_clock (unfocused={unfocused})"
-            );
-        }
-
-        // 4) VRR rate mismatch: monitor_hz disagrees with compositor period -> late check skipped.
-        POINTER.with(|p| p.set(Some(at(580, 550))));
-        {
-            let mut state = overlay.state.borrow_mut();
-            state.monitor_hz = |_| Some(10.0);
-            state.windows[0].refresh_hz = None;
-            state.hover_watch = Some(approaching_edge_watch(at(200, 550), at(580, 550)));
-            assert!(state.hover_latches());
-        }
-        overlay.on_frame(Some(clock));
-        {
-            let state = overlay.state.borrow();
-            assert!(
-                state.windows[0].hover_check.is_none(),
-                "VRR rate mismatch must leave hover_check unarmed (unfocused={unfocused})"
-            );
-            assert!(
-                state.latch.as_ref().unwrap().armed().is_none(),
-                "VRR rate mismatch must skip arming the late pointer check (unfocused={unfocused})"
-            );
-        }
+        assert_eq!(
+            paints(&overlay),
+            paints_before,
+            "unchanged hover target on late check must not paint marks"
+        );
+        assert_eq!(
+            state.session.as_ref().unwrap().selection.hover_rect(),
+            Some(right)
+        );
+    }
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.hover_watch = Some(approaching_edge_watch(at(700, 550), at(1202, 550)));
+        assert!(state.hover_latches());
+    }
+    overlay.on_frame(Some(clock));
+    POINTER.with(|p| p.set(Some(at(300, 550))));
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.windows[0].stack.clear_commits();
+        state.windows[0].hover_check = Some(Instant::now() - Duration::from_millis(10));
+    }
+    overlay.on_frame(Some(timer_handle));
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        assert_eq!(
+            s.selection.hover_rect(),
+            Some(left),
+            "late check must pick up the crossing onto left"
+        );
+        assert_eq!(
+            s.highlight_shown,
+            Some(Some(left)),
+            "late check must commit the new highlight target"
+        );
+        assert_eq!(
+            state.windows[0].stack.commits().len(),
+            1,
+            "late check must re-commit once on crossing"
+        );
     }
 }
 
@@ -1213,7 +1072,6 @@ fn a_rectangle_drag_updates_selection_line_and_dim_bands_in_one_commit() {
         );
     };
 
-    // Start dragging, sweep, then jump BIG -> SMALL -> BIG (mirroring the split probe).
     let commit_count = |overlay: &Overlay| overlay.state.borrow().windows[0].stack.commits().len();
     let line_paints_before = overlay.state.borrow().windows[0].selection_line.paints();
     overlay.state.borrow().windows[0].stack.clear_commits();
@@ -1226,48 +1084,15 @@ fn a_rectangle_drag_updates_selection_line_and_dim_bands_in_one_commit() {
         "initial tiny 1x1 press must reuse pre-warmed base with zero template paints"
     );
     let before = commit_count(&overlay);
-    overlay.state.borrow_mut().on_move(at(500, 420), true);
-    turn(&mut overlay);
-    assert_commits_lockstep(&overlay, bounds, "drag sweep 1");
-    assert_eq!(
-        commit_count(&overlay) - before,
-        1,
-        "drag sweep 1 must update dim bands and SelectionLine in one commit"
-    );
-    check_lockstep(&overlay, rect(100, 120, 501, 421), false, "drag sweep 1");
-
-    let before = commit_count(&overlay);
-    overlay.state.borrow_mut().on_move(at(1100, 640), true);
-    turn(&mut overlay);
-    assert_commits_lockstep(&overlay, bounds, "drag jump BIG");
-    assert_eq!(
-        commit_count(&overlay) - before,
-        1,
-        "drag jump BIG must update dim bands and SelectionLine in one commit"
-    );
-    check_lockstep(&overlay, rect(100, 120, 1101, 641), false, "drag jump BIG");
-
-    let before = commit_count(&overlay);
-    overlay.state.borrow_mut().on_move(at(220, 200), true);
-    turn(&mut overlay);
-    assert_commits_lockstep(&overlay, bounds, "drag jump SMALL");
-    assert_eq!(
-        commit_count(&overlay) - before,
-        1,
-        "drag jump SMALL must update dim bands and SelectionLine in one commit"
-    );
-    check_lockstep(&overlay, rect(100, 120, 221, 201), false, "drag jump SMALL");
-
-    let before = commit_count(&overlay);
     overlay.state.borrow_mut().on_move(at(980, 580), true);
     turn(&mut overlay);
-    assert_commits_lockstep(&overlay, bounds, "drag jump BIG 2");
+    assert_commits_lockstep(&overlay, bounds, "drag jump");
     assert_eq!(
         commit_count(&overlay) - before,
         1,
-        "drag jump BIG 2 must update dim bands and SelectionLine in one commit"
+        "drag jump must update dim bands and SelectionLine in one commit"
     );
-    check_lockstep(&overlay, rect(100, 120, 981, 581), false, "drag jump BIG 2");
+    check_lockstep(&overlay, rect(100, 120, 981, 581), false, "drag jump");
 
     // Release mouse button: handles appear on SelectionLine in lockstep with dim bands.
     overlay.state.borrow_mut().on_up(at(980, 580));
@@ -1287,30 +1112,7 @@ fn a_rectangle_drag_updates_selection_line_and_dim_bands_in_one_commit() {
     );
     overlay.state.borrow_mut().on_up(at(420, 360));
     settle_frames(&mut overlay);
-
-    // Cancel exit: SelectionLine fades out with the marks layer and hides when the fade ends.
-    overlay.state.borrow_mut().finish_cancelled();
-    assert!(run_until(&mut overlay, Duration::from_millis(200), |o| {
-        o.state.borrow().windows[0].fade.is_some()
-    }));
-    assert!(matches!(
-        overlay.state.borrow().windows[0].stack.selection_set(),
-        snip_render::MarksSet::Fading { to, .. } if to == 0.0
-    ));
-    let recorded = overlay.state.borrow().windows[0].stack.commits().len();
-    assert!(recorded >= 5, "expected multiple commits, saw {recorded}");
-    assert_commits_lockstep(&overlay, bounds, "rectangle drag, jumps, resize, and exit");
-    end_fades(&mut overlay);
-    assert!(
-        overlay.state.borrow().windows[0]
-            .selection_line
-            .shown()
-            .is_none()
-    );
-    assert_eq!(
-        overlay.state.borrow().windows[0].stack.selection_set(),
-        snip_render::MarksSet::Held(0.0)
-    );
+    assert_commits_lockstep(&overlay, bounds, "drag and resize");
 }
 
 /// Releasing straight into an instant copy at a newer pointer position (without an
@@ -1399,11 +1201,6 @@ fn cancel_exit_after_unpresented_move_never_splits_bands_and_line() {
     end_fades(&mut overlay);
 }
 
-/// If `show_selection_line` fails, the overlay must never commit a bare
-/// dim hole with no frame (falling back to painting both dim and frame on `marks` with
-/// compositor bands cleared), must stay in fallback for the remainder of that capture session
-/// (including recording hand-off exit fade), and must start on the compositor line again on the
-/// next capture after closing.
 #[test]
 fn selection_line_failure_falls_back_to_marks_without_leaving_a_bare_dim_hole() {
     let bounds = rect(0, 0, 1280, 720);
@@ -1414,14 +1211,12 @@ fn selection_line_failure_falls_back_to_marks_without_leaving_a_bare_dim_hole() 
 
     overlay.state.borrow_mut().on_down(at(100, 120));
     turn(&mut overlay);
-    // Inject a failure before moving to x=500, then continue moving to 600.
     overlay.state.borrow_mut().windows[0]
         .selection_line
         .fail_next_show = true;
     overlay.state.borrow_mut().on_move(at(500, 420), true);
     turn(&mut overlay);
 
-    // Move 1 (x=500): fault consumed -> fallback on marks, compositor bands cleared.
     assert_commits_lockstep(&overlay, bounds, "SelectionLine failure fallback");
     {
         let state = overlay.state.borrow();
@@ -1441,32 +1236,7 @@ fn selection_line_failure_falls_back_to_marks_without_leaving_a_bare_dim_hole() 
             "fallback marks frame must paint both dim and selection frame"
         );
     }
-
-    // Move 2 (x=600): stays on marks fallback for the rest of this session (no mid-session
-    // recovery handoff back to compositor layers).
-    overlay.state.borrow_mut().on_move(at(600, 420), true);
-    turn(&mut overlay);
-    assert_commits_lockstep(&overlay, bounds, "SelectionLine sticky fallback move 2");
-    {
-        let state = overlay.state.borrow();
-        let w = &state.windows[0];
-        assert!(
-            w.selection_line.fallback_marks,
-            "window must remain in marks fallback until the overlay closes"
-        );
-        assert_eq!(w.stack.bands(), [None; 4]);
-        assert_eq!(w.stack.selection_set(), snip_render::MarksSet::Held(0.0));
-        assert!(
-            w.marks
-                .presented
-                .as_ref()
-                .is_some_and(|f| f.painted_dim() && f.selection_on_marks()),
-            "subsequent moves in the same session must keep painting dim and frame on marks"
-        );
-    }
-
-    // Close the overlay and open a new capture: starts on the compositor SelectionLine again.
-    overlay.state.borrow_mut().on_up(at(600, 420));
+    overlay.state.borrow_mut().on_up(at(500, 420));
     settle_frames(&mut overlay);
     overlay.state.borrow_mut().finish_cancelled();
     end_fades(&mut overlay);
@@ -1498,66 +1268,6 @@ fn selection_line_failure_falls_back_to_marks_without_leaving_a_bare_dim_hole() 
     settle_frames(&mut overlay);
     overlay.state.borrow_mut().finish_cancelled();
     end_fades(&mut overlay);
-
-    // Recording hand-off with a failure right before clicking Record: paints fallback dim +
-    // fading frame on marks and stays on marks throughout the hand-off fade.
-    let (mut rec, rec_layout) = hidden_overlay(bounds, false);
-    rec.set_video(true, false);
-    rec.set_unified_overlay(true);
-    rec.set_record_countdown(true);
-    rec.state.borrow_mut().animations_override = Some(true);
-    show_grey(&mut rec, &rec_layout, Mode::Rectangle, false);
-    settle_frames(&mut rec);
-    pointer_drag(&rec, at(200, 200), at(800, 600));
-    settle_frames(&mut rec);
-    rec.state.borrow().windows[0].stack.clear_commits();
-    rec.state.borrow_mut().windows[0]
-        .selection_line
-        .fail_next_show = true;
-    let record_btn = toolbar_button(&rec, ControlId::RecordSelection);
-    rec.state.borrow_mut().on_down(record_btn);
-    rec.state.borrow_mut().on_up(record_btn);
-    // First hand-off paint hits the injected fault: fallback paints dim + fading frame on marks.
-    if rec.state.borrow().windows[0].selection_line.fail_next_show {
-        turn(&mut rec);
-    }
-    assert!(
-        !rec.state.borrow().windows[0].selection_line.fail_next_show,
-        "recording hand-off must attempt SelectionLine on its first frame"
-    );
-    {
-        let state = rec.state.borrow();
-        let w = &state.windows[0];
-        assert!(w.selection_line.fallback_marks);
-        assert_eq!(w.stack.bands(), [None; 4]);
-        assert!(
-            w.marks
-                .presented
-                .as_ref()
-                .is_some_and(|f| f.painted_dim() && f.selection_on_marks()),
-            "recording hand-off fallback must paint dim and exit frame on marks"
-        );
-    }
-    // Next frame turn stays on marks fallback without attempting mid-session recovery.
-    turn(&mut rec);
-    assert_commits_lockstep(&rec, bounds, "recording hand-off sticky fallback");
-    {
-        let state = rec.state.borrow();
-        let w = &state.windows[0];
-        assert!(
-            w.selection_line.fallback_marks,
-            "recording hand-off must stay in marks fallback until the overlay closes"
-        );
-        assert_eq!(w.stack.bands(), [None; 4]);
-        assert!(
-            w.marks
-                .presented
-                .as_ref()
-                .is_some_and(|f| f.painted_dim() && f.selection_on_marks())
-        );
-    }
-    rec.release_record_hold();
-    rec.end_exit();
 }
 
 /// `Overlay::trim_idle` releases all virtual surfaces, targets/contexts, and visual

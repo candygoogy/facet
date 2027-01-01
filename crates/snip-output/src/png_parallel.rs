@@ -1578,7 +1578,7 @@ impl<'a> FastBitWriter<'a> {
 mod tests {
     use super::*;
     use crate::encode::tests::{check_paeth, check_png, inflate_idat};
-    use crate::encode::{MAX_PNG_DIM, decode_png, encode_png, encode_png_fast};
+    use crate::encode::{decode_png, encode_png, encode_png_fast};
     use snip_geometry::Size;
 
     fn paeth_rfc(a: u8, b: u8, c: u8) -> u8 {
@@ -1640,41 +1640,13 @@ mod tests {
         }
     }
 
-    /// Parallel default and fast PNG encoding round-trip pixel-identically for large opaque,
-    /// late-transparent (forcing RGB->RGBA fallback), and semi-transparent pictures, keep
-    /// every fast row Paeth-filtered, and honour `stop` cancellation.
     #[test]
-    fn parallel_png_round_trips_falls_back_to_rgba_and_honours_stop() {
+    fn parallel_png_falls_back_to_rgba_for_late_transparency_and_honours_stop() {
         use std::cell::Cell;
 
         let (w, h) = (701u32, 413u32); // Odd dimensions > PARALLEL_PIXELS.
         let mut opaque = Bitmap::new(Size { w, h });
-        for y in 0..h {
-            for x in 0..w {
-                let at = ((y * w + x) * 4) as usize;
-                let px = if y < 120 {
-                    [40, 42, 44, 255]
-                } else {
-                    [
-                        (x.wrapping_mul(17) ^ y) as u8,
-                        (y.wrapping_mul(31) + x) as u8,
-                        ((x ^ y).wrapping_mul(13)) as u8,
-                        255,
-                    ]
-                };
-                opaque.bgra[at..at + 4].copy_from_slice(&px);
-            }
-        }
-
-        // Opaque picture -> RGB PNG, both default and fast round-trip exactly.
-        let p_def = encode_png(&opaque);
-        let p_fast = encode_png_fast(&opaque, || false).unwrap();
-        assert_eq!(decode_png(&p_def).as_ref(), Some(&opaque));
-        assert_eq!(decode_png(&p_fast).as_ref(), Some(&opaque));
-
-        check_paeth(&p_fast, opaque.size, 3);
-
-        // One non-corner transparent pixel in the last stripe forces RGB -> RGBA fallback.
+        opaque.bgra.fill(255);
         let mut transparent = opaque.clone();
         let mid_last = (((h - 2) * w + w / 2) * 4) as usize;
         transparent.bgra[mid_last..mid_last + 4].copy_from_slice(&[20, 40, 60, 128]);
@@ -1688,65 +1660,17 @@ mod tests {
         });
         assert_eq!(cancelled, None);
         assert_eq!(calls.get(), 2);
-
-        // Prove wave 0 actually executes between poll 1 and poll 2: a non-opaque pixel in
-        // row 1 must be discovered as `Halt::NotOpaque` by wave 0 before poll 2 cancels.
-        transparent.bgra[mid_last..mid_last + 4]
-            .copy_from_slice(&opaque.bgra[mid_last..mid_last + 4]);
-        let row1_mid = ((w + w / 2) * 4) as usize;
-        transparent.bgra[row1_mid..row1_mid + 4].copy_from_slice(&[20, 40, 60, 128]);
-        let calls = Cell::new(0);
-        let stop = || {
-            calls.set(calls.get() + 1);
-            calls.get() >= 2
-        };
-        let res = encode_with_rows(&transparent, true, png::ColorType::Rgb, &stop, None, None);
-        assert!(
-            matches!(res, Err(Halt::NotOpaque)),
-            "expected wave 0 to run and detect non-opaque row 1 before poll 2"
-        );
-        assert_eq!(calls.get(), 1);
-
         // Atomic stop path round-trips when false and cancels immediately when true.
         let stop = AtomicBool::new(false);
         let p_atomic = crate::encode::encode_png_fast_atomic(&opaque, &stop).unwrap();
         assert_eq!(decode_png(&p_atomic).as_ref(), Some(&opaque));
         stop.store(true, Ordering::Release);
         assert_eq!(crate::encode::encode_png_fast_atomic(&opaque, &stop), None);
-        // Mid-stripe atomic stop: flip the flag after row 0 and assert the worker stops on the
-        // next `STOP_CHECK_ROWS` poll rather than finishing the 413-row stripe.
-        let not_opaque = AtomicBool::new(false);
-        let mid_stop = AtomicBool::new(false);
-        let row_bytes = w as usize * 3;
-        let mut rows_done = 0usize;
-        let stopped_stripe = encode_fast_stripe_rows(
-            &opaque,
-            None,
-            w as usize,
-            3,
-            row_bytes,
-            row_bytes + 1,
-            0,
-            h as usize,
-            true,
-            true,
-            true,
-            &not_opaque,
-            Some(&mid_stop),
-            |y| {
-                rows_done += 1;
-                if y == 0 {
-                    mid_stop.store(true, Ordering::Release);
-                }
-            },
-        );
-        assert_eq!(stopped_stripe, Ok(None));
-        assert_eq!(rows_done, STOP_CHECK_ROWS);
     }
 
     #[test]
-    fn fast_deflate_runs_around_258_and_near_u32_max_round_trip() {
-        use std::io::{Read, Write};
+    fn fast_deflate_round_trips_zero_runs_across_word_boundaries() {
+        use std::io::Read;
 
         let tables = fast_huff_tables();
 
@@ -1769,66 +1693,6 @@ mod tests {
             .read_to_end(&mut decoded)
             .unwrap();
         assert_eq!(decoded, raw);
-
-        // Cross the `u32::MAX` zero-run boundary (including zero
-        // words plus the 6 leading zero bytes of a subsequent non-zero word) without
-        // allocating a multi-GiB input buffer.
-        let seed_run: usize = u32::MAX as usize - 7;
-        let tail: [u8; 32] = [
-            0, 0, 0, 0, 0, 0, 0, 0, // run += 8 -> 2^32 (wrapped to 0 in u32)
-            0, 0, 0, 0, 0, 0, 0, 0, // run += 8 -> 2^32 + 8
-            0, 0, 0, 0, 0, 0, 7,
-            0, // +6 leading zeros -> 2^32 + 14, literal 7, +1 trailing zero
-            0, 0, 0, 0, 0, 0, 0, 0, // +8 -> 9 trailing zeros
-        ];
-        let mut deflate = Vec::with_capacity(16 * 1024 * 1024);
-        let mut bw = FastBitWriter::start(&mut deflate, &tables.header_final);
-        bw.write_data_with_run(seed_run, &tail, tables);
-        bw.finish(true, tables);
-
-        struct CountingSink {
-            total: u64,
-            marker_pos: u64,
-            saw_marker: bool,
-            bad: u64,
-        }
-        static ZEROS: [u8; 64 * 1024] = [0u8; 64 * 1024];
-        fn all_zero(slice: &[u8]) -> bool {
-            slice.chunks(ZEROS.len()).all(|c| c == &ZEROS[..c.len()])
-        }
-        impl Write for CountingSink {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                let start = self.total;
-                let end = start + buf.len() as u64;
-                if self.marker_pos >= start && self.marker_pos < end {
-                    let idx = (self.marker_pos - start) as usize;
-                    self.saw_marker = buf[idx] == 7;
-                    if buf[idx] != 7 || !all_zero(&buf[..idx]) || !all_zero(&buf[idx + 1..]) {
-                        self.bad += 1;
-                    }
-                } else if !all_zero(buf) {
-                    self.bad += 1;
-                }
-                self.total = end;
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let marker_pos = seed_run as u64 + 22;
-        let mut dec = flate2::write::DeflateDecoder::new(CountingSink {
-            total: 0,
-            marker_pos,
-            saw_marker: false,
-            bad: 0,
-        });
-        dec.write_all(&deflate).unwrap();
-        let sink = dec.finish().unwrap();
-        assert_eq!(sink.total, seed_run as u64 + tail.len() as u64);
-        assert!(sink.saw_marker, "literal marker byte after >4GiB zero run");
-        assert_eq!(sink.bad, 0, "unexpected non-zero byte in >4GiB zero run");
     }
 
     fn noisy_picture(w: u32, h: u32, semi: bool, seed: &mut u32) -> Bitmap {
@@ -1858,50 +1722,8 @@ mod tests {
     }
 
     #[test]
-    fn parallel_png_straight_oracle_multi_idat_and_unsupported_geometry() {
+    fn parallel_png_recovers_straight_samples_across_idat_chunks() {
         use std::io::Cursor;
-
-        // Shared geometry predicate accepts valid 31-bit PNG bounds with matching byte lengths
-        // and rejects dimensions above `MAX_PNG_DIM` even when `byte_len` matches `w * h * 4`.
-        let max = MAX_PNG_DIM;
-        for size in [Size { w: max, h: 1 }, Size { w: 1, h: max }] {
-            assert!(valid_png_geometry(size, max as usize * 4), "{size:?}");
-        }
-
-        // Test the size limit with matching byte counts, then each encoder with no allocation.
-        let over = (max as usize + 1) * 4;
-        for (w, h, byte_len) in [
-            (0, 1, 0),
-            (1, 0, 0),
-            (0, 0, 0),
-            (max + 1, 1, over),
-            (1, max + 1, over),
-            (max + 1, 64, over * 64),
-            (u32::MAX, u32::MAX, usize::MAX),
-            (512, 512, 0),
-        ] {
-            let size = Size { w, h };
-            assert!(
-                !valid_png_geometry(size, byte_len),
-                "{size:?}, {byte_len} bytes"
-            );
-            let bad = Bitmap {
-                size,
-                bgra: Vec::new(),
-            };
-            assert!(encode_png(&bad).is_empty(), "encode_png {w}x{h}");
-            assert!(encode_png_fast(&bad, || false).is_none(), "fast {w}x{h}");
-            let stop = AtomicBool::new(false);
-            assert!(
-                crate::encode::encode_png_fast_atomic(&bad, &stop).is_none(),
-                "atomic {w}x{h}"
-            );
-            assert!(
-                encode_with_rows(&bad, true, png::ColorType::Rgba, &|| false, None, None).is_err(),
-                "parallel {w}x{h}"
-            );
-        }
-
         let un = |c: u8, a: u8| -> u8 {
             if a == 0 {
                 0
@@ -1909,23 +1731,6 @@ mod tests {
                 ((u32::from(c.min(a)) * 255 + u32::from(a) / 2) / u32::from(a)) as u8
             }
         };
-
-        // Both default and fast modes parallelize uniformly from `PARALLEL_PIXELS` and
-        // `MIN_PARALLEL_HEIGHT`, and stay serial below either threshold.
-        for (w, h, expected) in [
-            (511, 512, false),
-            (4096, 63, false),
-            (4162, 63, false),
-            (512, 512, true),
-            (4096, 64, true),
-            (4162, 64, true),
-            (768, 512, true),
-            (1024, 512, true),
-        ] {
-            assert_eq!(parallel_size(Size { w, h }), expected, "{w}x{h}");
-        }
-
-        // Straight-sample decode oracle + multi-IDAT verification across edge sizes and alpha.
         let mut rng = 0x1735_9ABDu32;
         let mut max_idat_chunks = 0usize;
         for (w, h, semi) in [

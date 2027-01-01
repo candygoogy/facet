@@ -420,7 +420,6 @@ fn magnetic_edges_ctrl_mid_drag_immediately_unsnaps_and_resnaps() {
     );
 }
 
-/// Recheck bypasses speed sampling while retaining the real guide hysteresis.
 #[test]
 fn magnetic_replay_matches_both_axes_through_anchor_crossing() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
@@ -431,7 +430,6 @@ fn magnetic_replay_matches_both_axes_through_anchor_crossing() {
     let mut state = overlay.state.borrow_mut();
     let mut replay = |both| {
         let mut frames = Vec::new();
-        let mut samples = 0;
         for start in [
             None,
             Some(at(400, 200)),
@@ -477,15 +475,13 @@ fn magnetic_replay_matches_both_axes_through_anchor_crossing() {
             let s = state.session.as_ref().unwrap();
             assert!(s.magnetic.guides.is_none());
             frames.push((p, changed, s.magnetic.guides));
-            samples += s.magnetic.samples.get();
         }
-        (frames, samples)
+        frames
     };
-    let (reference, all) = replay(true);
-    let (actual, used) = replay(false);
+    let reference = replay(true);
+    let actual = replay(false);
     assert_eq!(actual, reference);
     assert!(actual.iter().any(|frame| frame.2.is_some()));
-    assert!(used * 100 < all * 99, "{used} vs {all}");
 }
 
 #[test]

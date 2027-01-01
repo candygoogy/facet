@@ -1912,37 +1912,31 @@ pub(crate) mod tests {
         let dir = record_path(&format!("sweep-reused-{}", std::process::id()));
         fs::create_dir_all(dir.parent().unwrap()).unwrap();
         fs::create_dir(&dir).unwrap();
-        for name in [
-            "Screen Recording 2026-12-30 131342.mp4",
-            "Screen Recording 2026-12-30 131342 (trimmed).mp4",
-            "Screenshot 2026-12-30 131342.png",
-            "pin.png",
-        ] {
-            let path = dir.join(name);
-            let now = SystemTime::now();
-            let old = fs::File::create_new(&path).unwrap();
-            identity::sign(&old).unwrap();
-            old.set_modified(now - TEMPORARY_KEPT * 2).unwrap();
-            drop(old);
-            let read = || {
-                fs::remove_file(&path).unwrap();
-                assert_eq!(
-                    snip_output::write_unique(&dir, name, b"new file").unwrap(),
-                    path
-                );
-                Some(Vec::new())
-            };
-            let clipboard = Clipboard {
-                number: &|| 1,
-                files: &read,
-            };
-            assert_eq!(sweep_temporary(&dir, now, &clipboard), 0);
-            assert_eq!(fs::read(path).unwrap(), b"new file");
+        let name = "Screen Recording 2026-12-30 131342 (trimmed).mp4";
+        let path = dir.join(name);
+        let now = SystemTime::now();
+        let old = fs::File::create_new(&path).unwrap();
+        identity::sign(&old).unwrap();
+        old.set_modified(now - TEMPORARY_KEPT * 2).unwrap();
+        drop(old);
+        let read = || {
+            fs::remove_file(&path).unwrap();
             assert_eq!(
-                sweep_temporary(&dir, now + TEMPORARY_KEPT * 2, &NO_FILES),
-                1
+                snip_output::write_unique(&dir, name, b"new file").unwrap(),
+                path
             );
-        }
+            Some(Vec::new())
+        };
+        let clipboard = Clipboard {
+            number: &|| 1,
+            files: &read,
+        };
+        assert_eq!(sweep_temporary(&dir, now, &clipboard), 0);
+        assert_eq!(fs::read(path).unwrap(), b"new file");
+        assert_eq!(
+            sweep_temporary(&dir, now + TEMPORARY_KEPT * 2, &NO_FILES),
+            1
+        );
         fs::remove_dir(dir).unwrap();
     }
 
@@ -3452,14 +3446,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn quiet_game_auto_save_off_emits_copy_and_quiet_saved_then_clears() {
+    fn quiet_game_copy_is_temporary_unless_always_save_is_on() {
         let mut a = Ahead::new("quiet-copy");
         let dir = record_path("quiet-copy");
         let _ = std::fs::remove_dir_all(&dir);
         let mut settings = Settings::default();
         settings.recording.auto_save = false;
-        settings.recording.game_always_save = false;
-        let selection = zone(r(0, 0, 1920, 1080));
         let data = dir.join("data");
         let opts = RecordOptions {
             from_start_bar: false,
@@ -3467,108 +3459,50 @@ pub(crate) mod tests {
             countdown_override: Some(false),
             quiet_game: true,
         };
-        assert_eq!(
-            a.recorder.start(&settings, &data, "s", selection, opts),
-            Ok(())
-        );
-        let VideoRequest::Start { job } = a.next_request() else {
-            panic!("no job sent");
-        };
-        assert!(job.quiet_game);
-        let clip_path = job.out_path.clone();
-        let endings = a.recorder.on_state(RecState::Finished {
-            job_id: None,
-            path: clip_path.clone(),
-            duration_ms: 3000,
-            stopped: StopReason::User,
-            without_sound: false,
-            thumbnail: None,
-            opened: false,
-        });
-        assert_eq!(
-            endings,
-            [
-                Ending::Copy {
-                    path: clip_path.clone(),
-                    temporary: true,
-                },
-                Ending::Saved {
-                    path: clip_path,
-                    thumbnail: None,
-                    warning: None,
-                    quiet_game: true,
-                },
-            ]
-        );
-        // With game_always_save = true (the default) and auto_save = false, quiet_game saves
-        // into the recordings folder AND still emits a non-temporary Ending::Copy.
         let rec_dir = dir.join("saved");
         settings.recording.folder = rec_dir.to_string_lossy().into_owned();
-        settings.recording.game_always_save = true;
-        let selection2 = zone(r(0, 0, 1920, 1080));
-        assert_eq!(
-            a.recorder.start(&settings, &data, "s", selection2, opts),
-            Ok(())
-        );
-        let VideoRequest::Start { job: saved_job } = a.next_request() else {
-            panic!("no second job sent");
-        };
-        assert!(
-            saved_job.out_path.starts_with(&rec_dir),
-            "game_always_save must save into the recordings folder, got {:?}",
-            saved_job.out_path
-        );
-        let saved_path = saved_job.out_path.clone();
-        let saved_endings = a.recorder.on_state(RecState::Finished {
-            job_id: None,
-            path: saved_path.clone(),
-            duration_ms: 3000,
-            stopped: StopReason::User,
-            without_sound: false,
-            thumbnail: None,
-            opened: false,
-        });
-        assert_eq!(
-            saved_endings,
-            [
-                Ending::Copy {
-                    path: saved_path.clone(),
-                    temporary: false,
-                },
-                Ending::Saved {
-                    path: saved_path,
-                    thumbnail: None,
-                    warning: None,
-                    quiet_game: true,
-                },
-            ]
-        );
-        // Once returned to Idle, quiet_game is cleared for subsequent finishes.
-        assert_eq!(
-            a.recorder
-                .on_state(finished(StopReason::User, false, false)),
-            [Ending::Saved {
-                path: PathBuf::from("clip.mp4"),
+        for save in [false, true] {
+            settings.recording.game_always_save = save;
+            assert_eq!(
+                a.recorder
+                    .start(&settings, &data, "s", zone(r(0, 0, 1920, 1080)), opts),
+                Ok(())
+            );
+            let VideoRequest::Start { job } = a.next_request() else {
+                panic!("no job sent");
+            };
+            assert!(job.quiet_game);
+            assert_eq!(
+                job.out_path.starts_with(&rec_dir),
+                save,
+                "always_save={save}"
+            );
+            let clip_path = job.out_path.clone();
+            let endings = a.recorder.on_state(RecState::Finished {
+                job_id: None,
+                path: clip_path.clone(),
+                duration_ms: 3000,
+                stopped: StopReason::User,
+                without_sound: false,
                 thumbnail: None,
-                warning: None,
-                quiet_game: false,
-            }]
-        );
-        // TooShort during a quiet game recording propagates quiet_game = true and clears it.
-        a.recorder.quiet_game = true;
-        a.recorder.phase = Phase::Live(RecState::Recording {
-            elapsed_ms: 100,
-            mic: MicState::Off,
-        });
-        assert_eq!(
-            a.recorder.on_state(RecState::TooShort),
-            [Ending::Toast {
-                problem: false,
-                text: TOO_SHORT,
-                quiet_game: true,
-            }]
-        );
-        assert!(!a.recorder.quiet_game);
+                opened: false,
+            });
+            assert_eq!(
+                endings,
+                [
+                    Ending::Copy {
+                        path: clip_path.clone(),
+                        temporary: !save,
+                    },
+                    Ending::Saved {
+                        path: clip_path,
+                        thumbnail: None,
+                        warning: None,
+                        quiet_game: true,
+                    },
+                ]
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

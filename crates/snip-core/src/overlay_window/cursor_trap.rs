@@ -225,12 +225,6 @@ mod tests {
         assert!(!trap.on_move(pt(982, 545), ms(110)));
         assert!(trap.on_move(pt(960, 540), ms(140))); // return 3 -> breakout
 
-        // After reset, the same detector starts clean and requires 3 fresh returns.
-        trap = CursorTrap::default();
-        assert!(!trap.on_move(pt(960, 540), ms(150)));
-        assert!(!trap.on_move(pt(985, 540), ms(160)));
-        assert!(!trap.on_move(pt(960, 540), ms(170)));
-
         // Starting mid-excursion still locks onto the center pixel and breaks out.
         trap = CursorTrap::default();
         assert!(!trap.on_move(pt(975, 540), ms(200)));

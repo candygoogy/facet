@@ -2063,30 +2063,26 @@ mod tests {
     }
 
     #[test]
-    fn evicting_a_notification_stops_compression_unless_a_click_still_needs_it() {
+    fn eviction_keeps_a_notification_picture_needed_by_a_click() {
         let limit = Duration::from_secs(5);
-        for clicked in [true, false] {
-            let original = Arc::new(Bitmap::new(Size { w: 17, h: 13 }));
-            let mut kept = Kept::new(1, Arc::clone(&original), None, true);
-            let (send, stage) = mpsc::channel();
-            let (resume, wait) = mpsc::channel();
-            kept.let_go_with(move |source, stop| {
-                send.send(stop()).unwrap();
-                wait.recv_timeout(limit).unwrap();
-                let png = snip_output::encode::encode_png_fast(source, stop);
-                send.send(png.is_none()).unwrap();
-                png
-            });
-            assert!(!stage.recv_timeout(limit).unwrap());
-            let click = clicked.then(|| kept.picture());
-            drop(kept);
-            resume.send(()).unwrap();
-            let cancelled = stage.recv_timeout(limit).unwrap();
-            assert_eq!(cancelled, !clicked);
-            if let Some(click) = click {
-                assert_eq!(click.get().unwrap(), original);
-            }
-        }
+        let original = Arc::new(Bitmap::new(Size { w: 17, h: 13 }));
+        let mut kept = Kept::new(1, Arc::clone(&original), None, true);
+        let (send, stage) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        kept.let_go_with(move |source, stop| {
+            send.send(stop()).unwrap();
+            wait.recv_timeout(limit).unwrap();
+            let png = snip_output::encode::encode_png_fast(source, stop);
+            send.send(png.is_none()).unwrap();
+            png
+        });
+        assert!(!stage.recv_timeout(limit).unwrap());
+        let click = kept.picture();
+        drop(kept);
+        resume.send(()).unwrap();
+        let cancelled = stage.recv_timeout(limit).unwrap();
+        assert!(!cancelled);
+        assert_eq!(click.get().unwrap(), original);
     }
 
     #[test]

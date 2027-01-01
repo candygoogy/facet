@@ -1688,8 +1688,6 @@ struct DragVisual {
 struct MagneticState {
     #[cfg(test)]
     search_both: bool,
-    #[cfg(test)]
-    samples: std::cell::Cell<usize>,
     gate: SnapGate,
     /// Separate hover speed gate so fast cursor sweeps before clicking never catch on edges.
     hover_gate: SnapGate,
@@ -10532,8 +10530,6 @@ impl State {
                 sample_len_px,
                 &s.magnetic.window_rects,
                 |x, y| {
-                    #[cfg(test)]
-                    s.magnetic.samples.set(s.magnetic.samples.get() + 1);
                     let g = luma?;
                     g.sample(x.checked_sub(origin.x)?, y.checked_sub(origin.y)?)
                 },

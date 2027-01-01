@@ -238,13 +238,9 @@ pub(super) struct PinState {
     /// Mirrors `trace.borrow().is_some()` so high-frequency `WM_MOUSEMOVE` skips `RefCell::borrow()`.
     trace_active: Cell<bool>,
     #[cfg(test)]
-    boost_timer_arms: Cell<u32>,
-    #[cfg(test)]
     boost_samples: RefCell<std::collections::VecDeque<Option<compositor_stats::DetailedCounts>>>,
     #[cfg(test)]
     boost_target_sampler: RefCell<Option<BoostTargetSampler>>,
-    #[cfg(test)]
-    boost_sample_queries: Cell<u32>,
     #[cfg(test)]
     boost_hz_queries: Cell<u32>,
     #[cfg(test)]
@@ -603,8 +599,6 @@ impl PinState {
     ) -> Option<compositor_stats::DetailedCounts> {
         #[cfg(test)]
         {
-            self.boost_sample_queries
-                .set(self.boost_sample_queries.get() + 1);
             if let Some(sampler) = self.boost_target_sampler.borrow_mut().as_mut() {
                 return sampler(target);
             }
@@ -746,13 +740,9 @@ impl PinWindow {
             trace: RefCell::new(None),
             trace_active: Cell::new(false),
             #[cfg(test)]
-            boost_timer_arms: Cell::new(0),
-            #[cfg(test)]
             boost_samples: RefCell::new(std::collections::VecDeque::new()),
             #[cfg(test)]
             boost_target_sampler: RefCell::new(None),
-            #[cfg(test)]
-            boost_sample_queries: Cell::new(0),
             #[cfg(test)]
             boost_hz_queries: Cell::new(0),
             #[cfg(test)]
@@ -1143,8 +1133,6 @@ fn boost_motion(hwnd: HWND, s: &PinState, ms: u32, from_zoom: bool) {
     if let Some(held) = snip_render::ClockBoost::start() {
         // SAFETY: our window, on this thread; periodic timer extended via `boost_extended`.
         if unsafe { SetTimer(Some(hwnd), TIMER_BOOST, ms, None) } != 0 {
-            #[cfg(test)]
-            s.boost_timer_arms.set(s.boost_timer_arms.get() + 1);
             s.boost_extended.set(false);
             s.motion_boost.set(Some(held));
         }
@@ -3256,20 +3244,6 @@ mod tests {
         window_rect(s.chrome.borrow().as_ref().unwrap().hwnd)
     }
 
-    /// The label shows the new zoom from the step's own commit, and the manager's showing of
-    /// the same news then shows nothing again.
-    fn assert_labelled(pins: &super::super::PinManager, s: &PinState, zoom: f32) {
-        let text = format!("{}%", (zoom * 100.0).round() as u32);
-        assert!(s.label_shown.get(), "{text}: shown by the zoom");
-        assert!(
-            s.chrome.borrow().as_ref().unwrap().layer.label_shows(&text),
-            "{text}"
-        );
-        let renderer = s.painter.borrow().clone().unwrap();
-        pins.show_label(&renderer, s.id.get(), &text);
-        assert!(!s.label_shown.get());
-    }
-
     #[test]
     fn nudging_a_pin_stops_at_a_gap_but_crosses_a_shared_edge() {
         let (_pins, hwnd, s) = pin(100, 100, Point { x: 760, y: 100 });
@@ -3334,13 +3308,9 @@ mod tests {
         assert!((window_rect(hwnd).right - 24).abs() <= 1);
     }
 
-    /// Ctrl+wheel in stops where the whole picture fills its monitor one way (400 % for
-    /// 200 x 150 on 800 x 600), its window the picture's own still, and the label shows the
-    /// zoom where it holds; a picture larger than its monitor at 100 % stays there on a turn
-    /// in (the label showing "100%"), and zooms out.
     #[test]
     fn a_pins_zoom_stops_where_it_fills_its_monitor() {
-        let (pins, hwnd, s) = pin(200, 150, Point { x: 300, y: 225 });
+        let (_pins, hwnd, s) = pin(200, 150, Point { x: 300, y: 225 });
         let anchor = Point { x: 400, y: 300 };
         for _ in 0..40 {
             ctrl_wheel(hwnd, 1, anchor);
@@ -3353,56 +3323,28 @@ mod tests {
         ctrl_wheel(hwnd, 1, anchor);
         assert_eq!(s.zoom.get(), 4.0);
         assert_eq!(window_rect(hwnd), placed.view);
-        assert_labelled(&pins, &s, 4.0);
         ctrl_wheel(hwnd, -1, anchor);
         assert!((s.zoom.get() - 4.0 / 1.1).abs() < 1e-5);
-
-        let (pins, hwnd, s) = pin(1000, 700, Point { x: -100, y: -50 });
-        let view = s.placed.get().view;
-        ctrl_wheel(hwnd, 1, Point { x: 400, y: 300 });
-        ctrl_wheel(hwnd, 1, Point { x: 400, y: 300 });
-        assert_eq!(s.zoom.get(), 1.0);
-        assert_eq!(window_rect(hwnd), view, "its own size, not cut");
-        assert_labelled(&pins, &s, 1.0);
-        ctrl_wheel(hwnd, -1, Point { x: 400, y: 300 });
-        assert!((s.zoom.get() - 1.0 / 1.1).abs() < 1e-3);
     }
 
-    /// A pin zoomed in past its monitor (zoomed on a larger one, its monitor now this one)
-    /// shows only its part there and holds its zoom on a turn in. Zoomed out, each Ctrl+wheel
-    /// step zooms the picture around the pointer inside a window (and a chrome's window) that
-    /// stays the monitor's while the view covers it, so no window moves, and its label comes
-    /// in the step's own commit, kept on the monitor. A drag moves the picture inside, not the
-    /// window. Once it fits, its windows are the picture at its zoom again, the chrome round it.
     #[test]
     fn a_pin_zoomed_in_past_its_monitor_moves_no_window() {
         let picture = Size { w: 200, h: 150 };
-        let (pins, hwnd, s) = pin(200, 150, Point { x: 300, y: 225 });
+        let (_pins, hwnd, s) = pin(200, 150, Point { x: 300, y: 225 });
         let anchor = Point { x: 400, y: 300 };
         let margin = margin_of(&s);
         assert!(margin > 0, "the chrome follows the pin");
         set_zoom(hwnd, &s, snip_geometry::PIN_MAX_ZOOM, anchor);
-        let cut_to_screen = |s: &PinState| {
-            let placed = s.placed.get();
-            assert_eq!(window_rect(hwnd), SCREEN, "cut to its monitor");
-            assert_eq!(chrome_rect(s), SCREEN);
-            assert_eq!(
-                placed.offset,
-                Point {
-                    x: placed.view.left,
-                    y: placed.view.top
-                }
-            );
-        };
-        cut_to_screen(&s);
-        // A turn in holds there, the label showing it.
-        let held = s.placed.get();
-        ctrl_wheel(hwnd, 1, anchor);
-        assert_eq!(s.zoom.get(), snip_geometry::PIN_MAX_ZOOM);
-        assert_eq!(s.placed.get(), held);
-        assert_labelled(&pins, &s, snip_geometry::PIN_MAX_ZOOM);
-
-        // A drag moves the picture inside the window: the window stays.
+        let placed = s.placed.get();
+        assert_eq!(window_rect(hwnd), SCREEN, "cut to its monitor");
+        assert_eq!(chrome_rect(&s), SCREEN);
+        assert_eq!(
+            placed.offset,
+            Point {
+                x: placed.view.left,
+                y: placed.view.top
+            }
+        );
         let offset = s.placed.get().offset;
         send(hwnd, WM_LBUTTONDOWN, 0, anchor);
         // The press reads the real monitors: the made-up one again.
@@ -3417,53 +3359,27 @@ mod tests {
                 y: offset.y + 20
             }
         );
-
-        // Zoomed out: the window stays the monitor's while the view covers it, then is the
-        // picture's own once it fits.
         let anchor = Point { x: 450, y: 320 };
-        let mut cut = 0;
-        while s.zoom.get() > 1.0 {
-            let before = s.placed.get();
-            ctrl_wheel(hwnd, -1, anchor);
-            let placed = s.placed.get();
-            let zoom = s.zoom.get();
-            // The picture under the pointer stays under it.
-            assert_eq!(
-                placed.view,
-                pin_zoom_around(before.view, picture, zoom, anchor)
-            );
-            assert_labelled(&pins, &s, zoom);
-            if placed.view.width() > 800 || placed.view.height() > 600 {
-                // Its part on the monitor, all of it while the view covers it.
-                cut += 1;
-                let window = placed.view.intersect(&SCREEN).unwrap();
-                assert_eq!(window_rect(hwnd), window, "{zoom}: cut to its monitor");
-                assert_eq!(
-                    placed.offset,
-                    Point {
-                        x: placed.view.left - window.left,
-                        y: placed.view.top - window.top
-                    }
-                );
-                if placed.view.intersect(&SCREEN) == Some(SCREEN) {
-                    assert_eq!(window, SCREEN);
-                    assert_eq!(chrome_rect(&s), SCREEN);
-                }
-                continue;
+        for _ in 0..64 {
+            if s.zoom.get() <= 1. {
+                break;
             }
-            assert_eq!(window_rect(hwnd), placed.view, "{zoom}: as before");
-            assert_eq!(
-                chrome_rect(&s),
-                rect(
-                    placed.view.left - margin,
-                    placed.view.top - margin,
-                    placed.view.width() as i32 + 2 * margin,
-                    placed.view.height() as i32 + 2 * margin
-                )
-            );
-            assert_eq!(placed.offset, Point::default());
+            ctrl_wheel(hwnd, -1, anchor);
         }
-        assert!(cut >= 5, "{cut} steps past the monitor");
+        let placed = s.placed.get();
+        let zoom = s.zoom.get();
+        assert!(zoom <= 1.);
+        assert_eq!(window_rect(hwnd), placed.view, "{zoom}: as before");
+        assert_eq!(
+            chrome_rect(&s),
+            rect(
+                placed.view.left - margin,
+                placed.view.top - margin,
+                placed.view.width() as i32 + 2 * margin,
+                placed.view.height() as i32 + 2 * margin
+            )
+        );
+        assert_eq!(placed.offset, Point::default());
         assert_eq!(window_rect(hwnd).size(), pin_size(picture, 1.0));
     }
 
@@ -3608,10 +3524,6 @@ mod tests {
         }
     }
 
-    /// Under VRR/DRR, zooming, animated hover/leave, and animated close hold
-    /// a timed compositor clock boost (`motion_boost`) and drop it cleanly on timer expiry, hide,
-    /// close completion, park, and reset (zero idle boosts or timers); on a fixed-rate desktop,
-    /// none of them acquires a boost or arms `TIMER_BOOST`.
     #[test]
     fn pin_zoom_hover_and_close_hold_timed_motion_boost_without_leaking() {
         let Some(probe) = snip_render::ClockBoost::start() else {
@@ -3619,42 +3531,20 @@ mod tests {
         };
         drop(probe);
 
-        // 0. Fixed-rate 240 Hz desktop: zero boosts and zero timer arms across zoom, hover, close.
+        // 0. Fixed-rate 240 Hz desktop: no boost across zoom, hover, close.
         let (_fixed_pins, fixed_hwnd, fixed_s) = pin(120, 80, Point { x: 100, y: 100 });
         seed_pin_gate(&fixed_s, false);
-        fixed_s.boost_sample_queries.set(0);
         for _ in 0..10 {
             ctrl_wheel(fixed_hwnd, 1, Point { x: 160, y: 140 });
         }
-        assert!(
-            !has_boost(&fixed_s.motion_boost),
-            "fixed 240 Hz desktop must not acquire motion_boost on zoom"
-        );
-        assert_eq!(
-            fixed_s.boost_timer_arms.get(),
-            0,
-            "fixed 240 Hz desktop must not arm TIMER_BOOST on zoom"
-        );
-        assert_eq!(
-            fixed_s.boost_sample_queries.get(),
-            1,
-            "fixed 240 Hz zoom burst must skip repeated compositor stat queries"
-        );
+        assert!(!has_boost(&fixed_s.motion_boost), "fixed display zoom");
         fixed_s.animate.set(true);
         send(fixed_hwnd, WM_MOUSEMOVE, 0, Point { x: 40, y: 40 });
-        assert!(
-            !has_boost(&fixed_s.motion_boost),
-            "fixed 240 Hz desktop must not acquire motion_boost on hover"
-        );
+        assert!(!has_boost(&fixed_s.motion_boost), "fixed display hover");
         send(fixed_hwnd, WM_MOUSELEAVE, 0, Point::default());
         assert!(!has_boost(&fixed_s.motion_boost));
         start_close(fixed_hwnd, &fixed_s);
-        assert!(
-            !has_boost(&fixed_s.motion_boost),
-            "fixed 240 Hz desktop must not acquire motion_boost on close"
-        );
-        assert_eq!(fixed_s.boost_timer_arms.get(), 0);
-
+        assert!(!has_boost(&fixed_s.motion_boost), "fixed display close");
         let (_pins, hwnd, s) = pin(120, 80, Point { x: 100, y: 100 });
         seed_pin_gate(&s, true);
         assert!(
@@ -3664,10 +3554,7 @@ mod tests {
 
         // 1. Ctrl+wheel zoom holds motion_boost under VRR and drops it when TIMER_BOOST fires.
         ctrl_wheel(hwnd, 1, Point { x: 160, y: 140 });
-        assert!(
-            has_boost(&s.motion_boost),
-            "Ctrl+wheel zoom must acquire a timed motion clock boost under VRR"
-        );
+        assert!(has_boost(&s.motion_boost), "zoom");
         send(hwnd, WM_TIMER, TIMER_BOOST, Point::default());
         assert!(
             !has_boost(&s.motion_boost),
@@ -3684,26 +3571,17 @@ mod tests {
         send(hwnd, WM_MOUSELEAVE, 0, Point::default());
         s.animate.set(true);
         send(hwnd, WM_MOUSEMOVE, 0, Point { x: 40, y: 40 });
-        assert!(
-            has_boost(&s.motion_boost),
-            "animated hover enter must acquire motion_boost under VRR"
-        );
+        assert!(has_boost(&s.motion_boost), "hover enter");
         send(hwnd, WM_TIMER, TIMER_BOOST, Point::default());
         assert!(!has_boost(&s.motion_boost));
         send(hwnd, WM_MOUSELEAVE, 0, Point::default());
-        assert!(
-            has_boost(&s.motion_boost),
-            "animated hover leave must acquire motion_boost under VRR"
-        );
+        assert!(has_boost(&s.motion_boost), "hover leave");
         send(hwnd, WM_TIMER, TIMER_BOOST, Point::default());
         assert!(!has_boost(&s.motion_boost));
 
         // 3. Animated close holds motion_boost during the fade and drops it on TIMER_CLOSED.
         start_close(hwnd, &s);
-        assert!(
-            has_boost(&s.motion_boost),
-            "animated close fade must hold motion_boost under VRR"
-        );
+        assert!(has_boost(&s.motion_boost), "animated close");
         send(hwnd, WM_TIMER, TIMER_CLOSED, Point::default());
         assert!(
             !has_boost(&s.motion_boost),

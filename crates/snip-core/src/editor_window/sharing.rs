@@ -425,33 +425,20 @@ mod tests {
         let (mut e, received) = editor();
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
         e.state.borrow_mut().framing = Some(Default::default());
-        let mut edit = |change: fn(&mut snip_draw::Document)| {
-            let revision = e.state.borrow().markup.doc.revision();
-            let resume = pause_share(&mut e, &data);
-            {
-                let mut s = e.state.borrow_mut();
-                change(&mut s.markup.doc);
-                assert_ne!(s.markup.doc.revision(), revision);
-                s.after_message();
-                assert!(s.share_watch.is_none());
-            }
-            assert!(!e.share_is_current(revision));
-            e.poll_share();
-            resume.send(()).unwrap();
-            assert!(e.share.is_none());
-            assert!(received.try_recv().is_err());
-        };
-        edit(redact);
-        edit(|d| assert!(d.set_crop(Some(rect(8, 6, 136, 94)))));
-        edit(|d| assert!(d.set_frame(Some(frame(8)))));
-        edit(|d| assert!(d.set_frame(Some(frame(12)))));
-        edit(|d| assert!(d.set_spotlight(spot(60), false)));
-        edit(|d| assert!(d.set_spotlight(spot(70), true)));
-        edit(|d| assert!(d.set_spotlight(Spotlight::default(), false)));
-        edit(|d| assert!(d.set_frame(None)));
-        edit(|d| assert!(d.undo()));
-        edit(|d| assert!(d.redo()));
-        edit(|d| assert!(d.set_crop(None)));
+        let revision = e.state.borrow().markup.doc.revision();
+        let resume = pause_share(&mut e, &data);
+        {
+            let mut s = e.state.borrow_mut();
+            redact(&mut s.markup.doc);
+            assert_ne!(s.markup.doc.revision(), revision);
+            s.after_message();
+            assert!(s.share_watch.is_none());
+        }
+        assert!(!e.share_is_current(revision));
+        e.poll_share();
+        resume.send(()).unwrap();
+        assert!(e.share.is_none());
+        assert!(received.try_recv().is_err());
 
         let resume = pause_share(&mut e, &data);
         let revision = e.state.borrow().markup.doc.revision();

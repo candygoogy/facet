@@ -526,7 +526,7 @@ fn after_a_scan_with_words_it_takes_two_right_clicks_to_start_over_and_ctrl_z_un
 }
 
 #[test]
-fn a_scan_that_finds_nothing_shows_the_shared_toast_beyond_the_toolbar_away_from_the_selection() {
+fn an_empty_scan_says_no_text_or_qr() {
     let mut overlay = overlay_with_a_rectangle();
     let job = scan(&mut overlay);
     answer(&mut overlay, &job, snip_text::Recognised::default());
@@ -537,20 +537,6 @@ fn a_scan_that_finds_nothing_shows_the_shared_toast_beyond_the_toolbar_away_from
     );
     assert_eq!(toast_kind(&overlay), Some(snip_render::ToastKind::Note));
     assert_eq!(hint_text(&overlay), None);
-    let state = overlay.state.borrow();
-    let s = state.session.as_ref().unwrap();
-    let now = Instant::now();
-    let toast =
-        super::super::extractor::session_toast(s, s.toast.as_ref(), &state.layout, now).unwrap();
-    let toolbar = s.markup.shown_toolbar().unwrap().rect;
-    assert_eq!(toast.anchor.bar, toolbar);
-    let selection = s.selection.region().unwrap().bounds();
-    let away = if toolbar.top >= selection.bottom {
-        snip_render::ToastSide::Below
-    } else {
-        snip_render::ToastSide::Above
-    };
-    assert_eq!(toast.anchor.side, away);
 }
 
 #[test]

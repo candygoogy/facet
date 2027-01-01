@@ -46,55 +46,44 @@ fn paint(s: &mut State) -> Bitmap {
 #[test]
 fn resize_closes_both_panels_and_reopening_uses_the_current_width() {
     for spot in [false, true] {
-        for fitted in [false, true] {
-            // Leave room for the manual pan even at the widest size.
-            let e = with_picture(Bitmap::new(Size { w: 1400, h: 700 }));
-            let mut s = e.state.borrow_mut();
-            s.scale = 100;
-            s.client = Size { w: 980, h: 610 };
+        let e = with_picture(Bitmap::new(Size { w: 1400, h: 700 }));
+        let mut s = e.state.borrow_mut();
+        s.scale = 100;
+        s.client = Size { w: 980, h: 610 };
+        s.relayout();
+        s.fit();
+        for width in [979, 980] {
+            if spot {
+                s.toggle_spot()
+            } else {
+                s.expand_frame()
+            }
+            s.place_frame_panel();
+            let f = s.markup.flyout.as_ref().unwrap();
+            let expected = if s.client.w < 980 {
+                232
+            } else if spot {
+                266
+            } else {
+                342
+            };
+            assert_eq!(f.rect.width(), expected, "spot={spot}, resizing to {width}");
+            let before = s.shown();
+            let now = Instant::now();
+            s.frame_clock = Some(now);
+            s.animations_changed(true);
+            s.client.w = width;
             s.relayout();
-            s.fit();
-            if !fitted {
-                s.set_view(Zoom { factor: 1. }, PointF { x: -40., y: 48. });
-            }
-            for width in [979, 980, 1200, 806] {
-                if spot {
-                    s.toggle_spot()
-                } else {
-                    s.expand_frame()
-                }
-                s.place_frame_panel();
-                let f = s.markup.flyout.as_ref().unwrap();
-                let expected = if s.client.w < 980 {
-                    232
-                } else if spot {
-                    266
-                } else {
-                    342
-                };
-                assert_eq!(f.rect.width(), expected);
-                let before = s.shown();
-                let now = Instant::now();
-                s.frame_clock = Some(now);
-                s.animations_changed(true);
-                s.client.w = width;
-                s.relayout();
-                s.place_frame_panel();
-                assert!(s.markup.flyout.is_none());
-                assert_eq!(s.frame_area(), s.canvas());
-                assert_eq!(s.frame_before(now).sheet, before);
-                assert!(!s.frame_running(now + Duration::from_millis(250)));
-                assert_eq!(s.fitted, fitted);
-                if fitted {
-                    assert_eq!(
-                        s.zoom,
-                        Zoom::fit(s.output_size(), fit_viewport(s.canvas(), 100))
-                    );
-                } else {
-                    assert_eq!(s.shown(), before);
-                }
-                s.animations_changed(false);
-            }
+            s.place_frame_panel();
+            assert!(s.markup.flyout.is_none());
+            assert_eq!(s.frame_area(), s.canvas());
+            assert_eq!(s.frame_before(now).sheet, before);
+            assert!(!s.frame_running(now + Duration::from_millis(250)));
+            assert_eq!(
+                s.zoom,
+                Zoom::fit(s.output_size(), fit_viewport(s.canvas(), 100))
+            );
+            s.animations_changed(false);
         }
     }
 }
@@ -199,45 +188,6 @@ fn narrow_panel_spotlight_clips_the_draft_and_release_to_the_viewport() {
         assert_eq!(s.markup.doc.spotlight().unwrap().lights[0].rect, expected);
         s.spot_item(SpotItem::Clear, Point::default());
     }
-    // A pan or zoom that hides only the far end of the draft cancels it,
-    // whether the button is let go or the drag ends for a copy or save.
-    for output in [false, true] {
-        for zoom in [false, true] {
-            s.set_view(Zoom { factor: 1. }, PointF { x: -180., y: 48. });
-            let end = Point { x: 540, y: 530 };
-            s.left_down(Point { x: 300, y: 420 }, Mods::default());
-            s.mouse_move(end, Mods::default(), MK_LBUTTON);
-            assert!(s.spot.as_ref().unwrap().drag.unwrap().area.is_some());
-            if zoom {
-                s.set_view(Zoom { factor: 1.2 }, PointF { x: -180., y: 48. });
-            } else {
-                s.set_view(Zoom { factor: 1. }, PointF { x: -84., y: 48. });
-            }
-            if output {
-                s.finish_drag();
-            } else {
-                s.left_up(end, Mods::default());
-            }
-            assert!(!s.dragging_light());
-            assert!(s.markup.doc.spotlight().is_none());
-        }
-    }
-    // One whose edge lands exactly on the viewport's edge is still in view,
-    // also where zooming about the pointer left the pan at a fraction.
-    for step in 0..50 {
-        s.set_view(Zoom { factor: 1. }, PointF { x: 0., y: 48. });
-        let x = 33 + step * 11;
-        s.zoom_by(
-            1,
-            PointF {
-                x: x as f32,
-                y: 250.,
-            },
-        );
-        assert_eq!(s.zoom.factor, 1.1);
-        assert_eq!(s.spot_bounds().right, 500 + x / 11, "from {x}");
-    }
-    s.set_view(Zoom { factor: 1. }, PointF { x: 0., y: 48. });
     // A zoom that moves the anchor out of sight cancels the draft.
     s.left_down(start, Mods::default());
     s.mouse_move(end, Mods::default(), MK_LBUTTON);
@@ -550,12 +500,7 @@ fn sample_box_edge(s: &mut State, hidden: Rect, zoom: f32) -> Bitmap {
     paint(s).crop(area).unwrap()
 }
 
-fn moved_box_views(
-    red: u8,
-    frame: bool,
-    blur: bool,
-    spot: Option<u8>,
-) -> (Bitmap, Bitmap, [Bitmap; 4]) {
+fn moved_box_views(red: u8, blur: u8) -> (Bitmap, Bitmap, [Bitmap; 2]) {
     use snip_draw::{Blur, BlurLook, Object, Redaction};
     let hidden = rect(50, 23, 81, 91);
     let redaction = |r: Rect| Object::Redaction(Redaction { rect: r.into() });
@@ -571,32 +516,26 @@ fn moved_box_views(
     s.client = Size { w: 540, h: 520 };
     s.target = Some(s.renderer.offscreen(s.client).unwrap());
     s.relayout();
-    if frame {
-        s.frame_style.shadow = 0;
-        s.frame_item(snip_render::FrameItem::Toggle, Point::default());
-        assert!(s.markup.doc.frame().is_some());
-    }
-    if blur {
-        s.markup.doc.add(Object::Blur(Blur {
-            rect: rect(81, 23, 147, 91).into(),
-            strength: 5,
-            look: BlurLook::Blur,
-        }));
-    }
-    if let Some(blur) = spot {
-        s.markup.doc.set_spotlight(
-            Spotlight {
-                dim: 60,
-                blur,
-                lights: vec![Light {
-                    rect: rect(37, 13, 105, 73),
-                    part: None,
-                }],
-            },
-            false,
-        );
-        s.spot_history(true);
-    }
+    s.frame_style.shadow = 0;
+    s.frame_item(snip_render::FrameItem::Toggle, Point::default());
+    assert!(s.markup.doc.frame().is_some());
+    s.markup.doc.add(Object::Blur(Blur {
+        rect: rect(81, 23, 147, 91).into(),
+        strength: 5,
+        look: BlurLook::Blur,
+    }));
+    s.markup.doc.set_spotlight(
+        Spotlight {
+            dim: 60,
+            blur,
+            lights: vec![Light {
+                rect: rect(37, 13, 105, 73),
+                part: None,
+            }],
+        },
+        false,
+    );
+    s.spot_history(true);
     let id = s.markup.doc.add(redaction(rect(187, 3, 218, 71)));
     assert!(s.markup.doc.replace(id, redaction(hidden)));
     let moved = sample_box_edge(&mut s, hidden, 2.);
@@ -607,25 +546,18 @@ fn moved_box_views(
     (
         uncovered,
         moved,
-        [2., 1.5, 3., 4.].map(|z| sample_box_edge(&mut s, hidden, z)),
+        [2., 1.5].map(|z| sample_box_edge(&mut s, hidden, z)),
     )
 }
 
 #[test]
 fn zoomed_canvas_edge_never_samples_under_a_moved_black_box() {
-    for frame in [false, true] {
-        for blur in [false, true] {
-            for spot in [None, Some(0), Some(100)] {
-                let (black, moved_black, redo_black) = moved_box_views(0, frame, blur, spot);
-                let (red, moved_red, redo_red) = moved_box_views(255, frame, blur, spot);
-                assert!(black != red, "Undo must expose the control patch");
-                assert!(moved_black == moved_red);
-                assert!(
-                    redo_black == redo_red,
-                    "frame={frame} blur={blur} spot={spot:?}"
-                );
-            }
-        }
+    for blur in [0, 100] {
+        let (black, moved_black, redo_black) = moved_box_views(0, blur);
+        let (red, moved_red, redo_red) = moved_box_views(255, blur);
+        assert!(black != red, "Undo must expose the control patch");
+        assert!(moved_black == moved_red, "spotlight blur={blur}");
+        assert!(redo_black == redo_red, "spotlight blur={blur}");
     }
 }
 

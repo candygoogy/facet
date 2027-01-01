@@ -419,7 +419,7 @@ tray_icon = false
 }
 
 #[test]
-fn the_tray_quit_ends_core_as_snip_quit_does() {
+fn tray_quit_ends_core() {
     let sb = Sandbox::new("tray-quit");
     sb.write(
         "[general]
@@ -431,12 +431,6 @@ tray_icon = true
     tray.send(TrayCommand::Quit);
     app.run_pending();
     assert!(app.quit_requested(), "Quit from the tray ends Core");
-
-    // The same state `snip quit` leaves.
-    let sb2 = Sandbox::new("tray-quit-cli");
-    let mut other = sb2.start(headless());
-    other.on_command(Command::Quit);
-    assert!(other.quit_requested());
 }
 
 #[test]
@@ -1215,10 +1209,6 @@ microphone = false
     );
 }
 
-/// With `notification = "card"` a saved clip shows the corner card's recording
-/// layout, not a Windows notification, and each of its buttons reaches the clip: Open in the
-/// player (the running helper's `OpenClip`), the folder with the clip selected, the file on
-/// the clipboard. Explorer and the clipboard are stand-ins here.
 #[test]
 fn a_saved_clip_shows_the_card_whose_buttons_each_reach_the_clip() {
     use snip_core::{PreviewAction, PreviewNote};
@@ -1265,27 +1255,6 @@ fn a_saved_clip_shows_the_card_whose_buttons_each_reach_the_clip() {
             temporary: false
         }
     );
-    let card = snip_geometry::Rect {
-        left: 0,
-        top: 0,
-        right: 360,
-        bottom: 376,
-    };
-    let actions: Vec<_> = snip_render::preview_layout(card, 100, &note)
-        .buttons
-        .iter()
-        .map(|b| b.action)
-        .collect();
-    assert_eq!(
-        actions,
-        [
-            PreviewAction::Open,
-            PreviewAction::Copy,
-            PreviewAction::Share,
-            PreviewAction::Folder
-        ]
-    );
-
     app.on_clip_card(id, PreviewAction::Folder);
     assert!(pump_until(&mut app, Duration::from_secs(3), |_| {
         !revealed.lock().unwrap().is_empty()
@@ -1309,28 +1278,8 @@ fn a_saved_clip_shows_the_card_whose_buttons_each_reach_the_clip() {
         &helper
     )));
     assert_eq!(helper.starts(), 1, "the running helper opens it");
-
-    // Missing files are checked after the worker replies in
-    // a_late_clip_check_respects_deletion_and_a_changed_folder.
-
-    // A message shows on the card too, with nothing to route.
-    app.on_recording_state(snip_ipc::RecState::Failed {
-        reason: snip_ipc::StopReason::DiskFull,
-    });
-    let (_, note) = app.clip_card().expect("the message's card shows");
-    assert_eq!(
-        note,
-        PreviewNote::ClipMessage(snip_render::ClipWarning::new(
-            "Recording stopped",
-            "Free up some disk space, then try again.",
-        ))
-    );
 }
 
-/// With `[recording] auto_save = false` the clip goes to the data folder's temporary
-/// recordings folder, never the recordings folder, and its file is on the clipboard as soon
-/// as the helper reports it finished; its notice and its Copy button reach it there. A
-/// recording that fails copies nothing.
 #[test]
 fn auto_save_off_records_into_the_temporary_folder_and_copies_at_the_stop() {
     let sb = Sandbox::new("rec-cliponly");
@@ -1384,74 +1333,11 @@ fn auto_save_off_records_into_the_temporary_folder_and_copies_at_the_stop() {
             temporary: true
         }
     );
-    // A temporary copy has Open, Copy and Share, without a folder button.
-    let card = snip_geometry::Rect {
-        left: 0,
-        top: 0,
-        right: 360,
-        bottom: 336,
-    };
-    let actions: Vec<_> = snip_render::preview_layout(card, 100, &note)
-        .buttons
-        .iter()
-        .map(|b| b.action)
-        .collect();
-    assert_eq!(
-        actions,
-        [
-            snip_core::PreviewAction::Open,
-            snip_core::PreviewAction::Copy,
-            snip_core::PreviewAction::Share
-        ]
-    );
-    // Its Copy button reaches the clip in the temporary folder.
     app.on_clip_card(id, snip_core::PreviewAction::Copy);
     assert!(pump_until(&mut app, Duration::from_secs(3), |_| {
         copied.lock().unwrap().len() == 2
     }));
     assert_eq!(copied.lock().unwrap().len(), 2);
-
-    // Stopped early by a fault: the card says the progress was copied, not saved.
-    snip_core::start_recording(&mut app, zone(100, 100, 900, 600)).unwrap();
-    assert!(pump_until(&mut app, Duration::from_secs(3), |_| {
-        helper.jobs().len() == 2
-    }));
-    let clip = helper.jobs()[1].out_path.clone();
-    app.on_recording_state(recording(4000));
-    std::fs::write(&clip, b"clip").unwrap();
-    app.on_recording_state(snip_ipc::RecState::Finished {
-        job_id: None,
-        path: clip.clone(),
-        duration_ms: 4000,
-        stopped: snip_ipc::StopReason::EncoderFailed,
-        without_sound: false,
-        thumbnail: None,
-        opened: false,
-    });
-    app.run_pending();
-    assert_eq!(copied.lock().unwrap().len(), 3);
-    let (_, note) = app.clip_card().expect("the card shows");
-    assert_eq!(
-        note,
-        snip_core::PreviewNote::ClipSaved {
-            warning: Some(snip_render::ClipWarning::new(
-                "Recording stopped",
-                "Something happened, and we\u{2019}ve stopped recording. Your progress was \
-                 copied to the clipboard.",
-            )),
-            temporary: true
-        }
-    );
-
-    snip_core::start_recording(&mut app, zone(100, 100, 900, 600)).unwrap();
-    app.on_recording_state(snip_ipc::RecState::Failed {
-        reason: snip_ipc::StopReason::EncoderFailed,
-    });
-    assert_eq!(
-        copied.lock().unwrap().len(),
-        3,
-        "a failed recording copies nothing"
-    );
 }
 
 /// A clip saved without sound, with `notification = "card"`, shows

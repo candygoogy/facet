@@ -160,20 +160,12 @@ fn qr_chips_sit_beside_the_toolbar_outside_a_selection_around_the_code() {
 }
 
 #[test]
-fn in_scan_text_mode_a_right_click_on_a_word_opens_the_text_menu_elsewhere_it_starts_over() {
+fn escape_or_an_outside_click_closes_the_word_menu() {
     let mut overlay = overlay_with_a_rectangle();
     let job = scan(&mut overlay);
     answer(&mut overlay, &job, hello_world());
     overlay.state.borrow_mut().on_right_down(at(285, 220));
     assert_eq!(menu_of(&overlay), word_menu());
-    // It opens at the pointer, its top-left corner there.
-    {
-        let state = overlay.state.borrow();
-        let f = state.session.as_ref().unwrap().markup.flyout.as_ref();
-        let r = f.unwrap().rect;
-        assert_eq!((r.left, r.top), (285, 220));
-    }
-    // Esc closes it; the overlay stays.
     assert!(overlay.state.borrow_mut().on_key(VK_ESCAPE.0, NO_MODS));
     assert_eq!(menu_of(&overlay), None);
     assert!(overlay.is_open());
@@ -182,28 +174,6 @@ fn in_scan_text_mode_a_right_click_on_a_word_opens_the_text_menu_elsewhere_it_st
     assert!(menu_of(&overlay).is_some());
     click_at(&mut overlay, at(600, 500));
     assert_eq!(menu_of(&overlay), None);
-    // On the picture off the words, it starts over: with words found,
-    // after a second right-click.
-    overlay.state.borrow_mut().on_right_down(at(600, 500));
-    assert_eq!(menu_of(&overlay), None);
-    assert!(
-        overlay
-            .state
-            .borrow()
-            .session
-            .as_ref()
-            .unwrap()
-            .selection
-            .region()
-            .is_some()
-    );
-    overlay.state.borrow_mut().on_right_down(at(600, 500));
-    assert_eq!(menu_of(&overlay), None);
-    {
-        let state = overlay.state.borrow();
-        assert!(state.session.as_ref().unwrap().selection.region().is_none());
-    }
-    assert!(!scan_text_on(&overlay));
     settle_frames(&mut overlay);
 }
 

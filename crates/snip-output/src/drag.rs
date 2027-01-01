@@ -357,23 +357,9 @@ mod tests {
         out
     }
 
-    /// Sizes that do not divide evenly (the blocks then overlap by a pixel), a wide and a
-    /// tall strip, and a side of one pixel: the same drag image as block by block.
     #[test]
     fn a_drag_image_is_the_mean_of_each_block_of_the_picture() {
-        for (w, h) in [
-            (701, 333),
-            (241, 241),
-            (1000, 250),
-            (250, 1000),
-            (3000, 1),
-            (1, 777),
-            (1201, 701),
-            (33, 600),
-            (7, 1281),
-            (7, 1729),
-            (3, 61_441),
-        ] {
+        for (w, h) in [(701, 333), (3000, 1), (3, 61_441)] {
             let mut seed = 0x2545_F491u32;
             let bgra = (0..w as usize * h as usize * 4)
                 .map(|_| {

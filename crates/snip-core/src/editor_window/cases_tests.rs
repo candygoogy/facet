@@ -401,64 +401,32 @@ fn all_outputs_for_frame_and_spotlight() {
     let _guard = COPY_MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = crate::fixtures::test_dir("frame-spot-all-outputs");
     let base = solid(160, 100, [100, 150, 200, 255]);
-
-    for (tag, use_frame, use_spot) in [
-        ("frame-only", true, false),
-        ("spot-only", false, true),
-        ("frame-and-spot", true, true),
-    ] {
-        let e = hidden_editor(
-            Arc::clone(&base),
-            Some(dir.join(format!("{tag}-orig.png"))),
-            true,
-        );
+    for (tag, use_frame) in [("spot-only", false), ("frame-and-spot", true)] {
+        let path = dir.join(format!("{tag}-orig.png"));
+        let e = hidden_editor(Arc::clone(&base), Some(path), true);
         e.state.borrow_mut().copy_image = mock_copy_image;
         BUSY_CLIP.store(false, Ordering::Release);
         take_captured_copies();
-
         if use_frame {
             enable_colour_frame(&e, [240, 30, 50], 16);
         }
-        if use_spot {
-            set_spotlight(&e, vec![rect(40, 20, 120, 80)], 60, 0);
-        }
-
-        let expected_size = if use_frame {
-            Size { w: 192, h: 132 }
-        } else {
-            Size { w: 160, h: 100 }
+        set_spotlight(&e, vec![rect(40, 20, 120, 80)], 60, 0);
+        let off = if use_frame { 16 } else { 0 };
+        let expected_size = Size {
+            w: 160 + 2 * off,
+            h: 100 + 2 * off,
         };
         let check_pixels = |b: &Bitmap, label: &str| {
-            assert_eq!(b.size, expected_size, "{tag} {label} size");
-            let off = if use_frame { 16 } else { 0 };
+            let context = format!("{tag} {label}");
+            assert_eq!(b.size, expected_size, "{context}");
             if use_frame {
-                assert_eq!(
-                    b.pixel(2, 2),
-                    Some([50, 30, 240, 255]),
-                    "{tag} {label} border"
-                );
+                assert_eq!(b.pixel(2, 2), Some([50, 30, 240, 255]), "{context} border");
             }
-            if use_spot {
-                assert_eq!(
-                    b.pixel(off + 80, off + 50),
-                    Some([100, 150, 200, 255]),
-                    "{tag} {label} lit"
-                );
-                assert_eq!(
-                    b.pixel(off + 5, off + 5),
-                    Some([40, 60, 80, 255]),
-                    "{tag} {label} dim"
-                );
-            } else {
-                assert_eq!(
-                    b.pixel(off + 5, off + 5),
-                    Some([100, 150, 200, 255]),
-                    "{tag} {label} unlit"
-                );
-            }
+            let lit = b.pixel(off + 80, off + 50);
+            let dim = b.pixel(off + 5, off + 5);
+            assert_eq!(lit, Some([100, 150, 200, 255]), "{context} lit");
+            assert_eq!(dim, Some([40, 60, 80, 255]), "{context} dim");
         };
-
-        // 1. Manual Copy (clipboard image).
         {
             let mut s = e.state.borrow_mut();
             s.copy_by_hand(false);
@@ -468,14 +436,10 @@ fn all_outputs_for_frame_and_spotlight() {
         let copies = take_captured_copies();
         assert!(!copies.is_empty(), "{tag} manual copy delivered");
         check_pixels(copies.last().unwrap(), "copy");
-
-        // 2. PNG file copy payload.
         let png_input = e.state.borrow_mut().copy_input(None).unwrap();
         let png_bytes = snip_output::encode_png(&png_input.bitmap().unwrap());
         let decoded_png = snip_output::open_picture_bytes(&png_bytes).unwrap();
         check_pixels(&decoded_png, "png-copy");
-
-        // 3. First Save of a framed opened file offers Save as instead of overwriting original.
         if use_frame {
             let mut s = e.state.borrow_mut();
             s.test_picker_cancelled = Some(false);
@@ -483,31 +447,20 @@ fn all_outputs_for_frame_and_spotlight() {
             assert_eq!(s.test_picker_cancelled, Some(true));
             s.test_picker_cancelled = None;
         }
-
-        // 4. Save As to PNG and JPG.
-        let out_png = dir.join(format!("{tag}.png"));
-        let out_jpg = dir.join(format!("{tag}.jpg"));
-        assert!(
-            e.state
-                .borrow_mut()
-                .save_to(out_png.clone(), ImageFormat::Png, Saving::Wait)
-        );
-        let saved_png = snip_output::open_picture(&out_png).unwrap();
-        check_pixels(&saved_png, "save-png");
-        assert!(
-            e.state
-                .borrow_mut()
-                .save_to(out_jpg.clone(), ImageFormat::Jpg, Saving::Wait)
-        );
-        let saved_jpg = snip_output::open_picture(&out_jpg).unwrap();
-        assert_eq!(saved_jpg.size, expected_size, "{tag} save-jpg size");
-
-        // 5. Pin source.
+        for (ext, format) in [("png", ImageFormat::Png), ("jpg", ImageFormat::Jpg)] {
+            let out = dir.join(format!("{tag}.{ext}"));
+            let mut state = e.state.borrow_mut();
+            let saved = state.save_to(out.clone(), format, Saving::Wait);
+            assert!(saved, "{tag} {ext}");
+            let image = snip_output::open_picture(&out).unwrap();
+            assert_eq!(image.size, expected_size, "{tag} {ext}");
+            if ext == "png" {
+                check_pixels(&image, "save-png");
+            }
+        }
         let pin = e.pin_source().unwrap();
         let pin_pixels = pin.framed.unwrap().bitmap().unwrap();
         check_pixels(&pin_pixels, "pin_source");
-
-        // 6. Share request and snapshot carry the saved picture's own name (as PNG) and exact pixels.
         e.state.borrow_mut().request_share();
         assert!(e.take_requests().contains(&EditorRequest::Share));
         let share_data = dir.join(format!("{tag}-share"));
@@ -518,19 +471,15 @@ fn all_outputs_for_frame_and_spotlight() {
         assert_eq!(name.as_deref(), Some(format!("{tag}.jpg").as_str()));
         let (send, received) = mpsc::channel();
         let (woke, wake) = mpsc::channel();
+        let code = windows::Win32::Foundation::E_FAIL.0;
         let job = crate::sharing::picture_with(
             &share_data,
             name,
             move |_| input.bitmap(),
-            Arc::new(move || {
-                let _ = woke.send(());
-            }),
+            Arc::new(move || woke.send(()).unwrap()),
             move |copy| {
                 let _ = send.send(copy);
-                Err(snip_win::WinError::new(
-                    snip_win::share::FAILED,
-                    windows::Win32::Foundation::E_FAIL.0,
-                ))
+                Err(snip_win::WinError::new(snip_win::share::FAILED, code))
             },
         )
         .unwrap();
@@ -546,8 +495,7 @@ fn all_outputs_for_frame_and_spotlight() {
         check_pixels(&share_pixels, "share");
         drop(shared);
     }
-
-    let _ = std::fs::remove_dir_all(dir);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

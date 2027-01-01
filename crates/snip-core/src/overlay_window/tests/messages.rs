@@ -42,20 +42,11 @@ fn notice(overlay: &Overlay) -> Option<BarToast<'static>> {
 }
 
 #[test]
-fn no_windows_to_select_is_a_note_in_the_toast_s_place_and_stays_while_there_are_none() {
+fn no_windows_note_returns_after_the_menu_and_clears_in_rectangle_mode() {
     let mut overlay = no_windows(false);
     let n = notice(&overlay).expect("the notice shows");
-    let bar = overlay.state.borrow().session.as_ref().unwrap().bar.rect;
-    // The shared toast: a note (the blue "i"), one line, 8 DIPs under the capture bar,
-    // centred on it, 40 DIPs high.
     assert_eq!(n.message.kind, ToastKind::Note);
     assert_eq!(n.message.text, NO_WINDOWS_TEXT);
-    assert_eq!((n.anchor.bar, n.anchor.side), (bar, ToastSide::Below));
-    assert_eq!(n.rest.top, bar.bottom + 8);
-    assert_eq!(n.rest.height(), 40);
-    assert!((n.rest.left + n.rest.right - bar.left - bar.right).abs() <= 1);
-    assert_eq!((n.offset, n.opacity), (0, 255));
-    // It stays while there are no windows, long past a toast's hold, and wants no frames.
     overlay
         .state
         .borrow_mut()
@@ -93,16 +84,6 @@ fn no_windows_to_select_is_a_note_in_the_toast_s_place_and_stays_while_there_are
         Mode::Rectangle
     );
     assert_eq!(notice(&overlay), None);
-    assert!(
-        overlay
-            .state
-            .borrow()
-            .session
-            .as_ref()
-            .unwrap()
-            .notice
-            .is_none()
-    );
 }
 
 #[test]

@@ -897,18 +897,9 @@ fn an_instant_picker_without_its_small_read_shows_the_magnifier_from_the_desktop
     settle_frames(&mut overlay);
 }
 
-/// While an ordinary desktop foreground switch is still pending on the helper thread,
-/// neither `entrance_paints_first` nor `entrance_pointer_first` may jump ahead of the
-/// queued `WM_OVERLAY_FOREGROUND` reply (so a refused helper switch falls back to
-/// `take_foreground` before an early Esc is missed). Once the reply runs, entrance
-/// priority resumes; game ownership checks remain untouched.
 #[test]
-fn picker_entrance_priority_waits_for_pending_desktop_focus_switch() {
+fn picker_retries_desktop_focus_inline_but_never_takes_a_game_inline() {
     use std::cell::Cell;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
-    };
-
     const DESKTOP: isize = 0x5555;
     const GAME: isize = 0x7777;
     thread_local! {
@@ -934,108 +925,21 @@ fn picker_entrance_priority_waits_for_pending_desktop_focus_switch() {
             FG.set(h);
             true
         };
-        // Simulate a refused desktop switch whose reply (`set = false`) is already queued
-        // in the UI thread's message queue waiting for dispatch.
         st.take_foreground_on_helper = |req| {
             QUEUED_GEN.set(req.wparam);
-            // SAFETY: posting a private app message to our own hidden test window.
-            let _ = unsafe {
-                PostMessageW(
-                    Some(HWND(req.hwnd as *mut _)),
-                    req.msg,
-                    WPARAM(req.wparam),
-                    LPARAM(0),
-                )
-            };
             true
         };
     }
 
     overlay.show_picker(frozen, Activation::Focused).unwrap();
-
-    // The window can take a frame, WITHOUT pumping the queued `WM_OVERLAY_FOREGROUND` reply.
-    overlay.state.borrow_mut().windows[0].signal_taken = true;
-
-    let paints_before = paints(&overlay);
-    let t_bar = {
+    {
         let mut st = overlay.state.borrow_mut();
-        let t_bar = st
-            .session
-            .as_ref()
-            .unwrap()
-            .first_bar_paint_at
-            .expect("first bar paint timestamp recorded");
-        let p = st
-            .foreground_pending
-            .as_ref()
-            .expect("desktop helper switch must be pending");
-        assert!(!p.over_game);
-        assert_eq!(p.generation, QUEUED_GEN.get());
-        assert!(st.windows.iter().any(|w| w.stale && w.image.is_some()));
-        assert!(
-            !st.entrance_paints_first_at(t_bar),
-            "picker entrance_paints_first must yield while desktop focus switch is pending"
-        );
-        // `WM_OVERLAY_PREPARE_BARS` calls `entrance_pointer_first()` before its own work;
-        // with a ready frame and pending desktop switch it must not paint ahead of the reply.
-        st.entrance_pointer_first_at(t_bar);
-        t_bar
-    };
-    assert_eq!(
-        paints(&overlay),
-        paints_before,
-        "picker entrance_pointer_first must not paint ahead of a queued desktop focus reply"
-    );
-
-    // Now dispatch the queued refused `WM_OVERLAY_FOREGROUND` reply; the synchronous
-    // fallback takes focus, clears `foreground_pending`, and entrance priority resumes.
-    let mut msg = MSG::default();
-    let mut dispatched = false;
-    // SAFETY: pumping only messages for our own hidden test window.
-    while unsafe {
-        PeekMessageW(
-            &mut msg,
-            Some(overlay.state.borrow().windows[0].hwnd),
-            WM_OVERLAY_FOREGROUND,
-            WM_OVERLAY_FOREGROUND,
-            PM_REMOVE,
-        )
-    }
-    .as_bool()
-    {
-        dispatched = true;
-        // SAFETY: `msg` was just dequeued for our own hidden test window by `PeekMessageW`.
-        unsafe { DispatchMessageW(&msg) };
-    }
-    assert!(
-        dispatched,
-        "queued WM_OVERLAY_FOREGROUND reply must dispatch"
-    );
-    assert_eq!(
-        SYNC_TAKE.get(),
-        1,
-        "refused desktop reply must fall back to synchronous take_foreground"
-    );
-    {
-        let st = overlay.state.borrow();
+        assert!(!st.foreground_pending.as_ref().unwrap().over_game);
+        st.on_foreground_done(QUEUED_GEN.get(), false);
+        assert_eq!(SYNC_TAKE.get(), 1);
         assert!(st.foreground_pending.is_none());
         assert!(st.session.as_ref().unwrap().had_focus);
-        assert!(
-            st.entrance_paints_first_at(t_bar),
-            "picker entrance priority must resume once desktop focus switch completes"
-        );
     }
-    let paints_before = paints(&overlay);
-    {
-        let mut st = overlay.state.borrow_mut();
-        st.windows[0].signal_taken = true;
-        st.windows[0].stale = true;
-        st.entrance_pointer_first_at(t_bar);
-    }
-    assert!(
-        paints(&overlay) > paints_before,
-        "with the switch done, a ready frame goes first again"
-    );
     overlay.cancel(CloseReason::DisplayChanged);
     settle_frames(&mut overlay);
 

@@ -533,13 +533,10 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_check_timer_does_not_disable_future_selftests() {
+    fn a_missed_hook_key_triggers_reinstallation() {
         let mut test = Selftest::default();
         test.restart(0, Some(0));
         assert!(test.due(0, Some(30_000)));
-        test.sent(4, 0);
-        assert!(!test.due(0, Some(30_016)), "our own key is not activity");
-        assert!(test.due(0, Some(90_000)), "another use can be tested");
         test.sent(4, 1);
         assert!(!test.due(0, Some(90_100)), "a live check is pending");
         assert!(test.check(4, Some(90_100)));

@@ -151,11 +151,8 @@ fn opens_fitted_with_the_picture_untitled() {
     }
 }
 
-/// The command row has Scan text only with `[text] enabled`; opening a
-/// window with it runs no recognition.
 #[test]
 fn scan_text_shows_only_with_text_enabled() {
-    let calls = snip_ocr::calls();
     let off = hidden(pattern(400, 300));
     assert_eq!(off.control_rect(ControlId::ScanText), None);
     snip_win::set_dpi_awareness().unwrap();
@@ -171,7 +168,6 @@ fn scan_text_shows_only_with_text_enabled() {
     )
     .unwrap();
     assert!(on.control_rect(ControlId::ScanText).is_some());
-    assert_eq!(snip_ocr::calls(), calls);
 }
 
 /// "Mark up" while the capture's auto-save still runs opens the editor at

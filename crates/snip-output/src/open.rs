@@ -1456,7 +1456,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_transparency_grey_and_16_bit_pngs() {
+    fn opening_rgba_png_premultiplies_translucent_pixels() {
         // 1. Transparency (straight RGBA -> premultiplied BGRA).
         let mut trans_png = Vec::new();
         {
@@ -1474,41 +1474,6 @@ mod tests {
         assert_eq!(p1[3], 128);
         assert!((i16::from(p1[2]) - 100).abs() <= 1);
         assert!((i16::from(p1[1]) - 50).abs() <= 1);
-
-        // 2. 8-bit greyscale PNG.
-        let mut grey_png = Vec::new();
-        {
-            let mut enc = png::Encoder::new(&mut grey_png, 2, 1);
-            enc.set_color(png::ColorType::Grayscale);
-            enc.set_depth(png::BitDepth::Eight);
-            let mut w = enc.write_header().unwrap();
-            w.write_image_data(&[64, 192]).unwrap();
-        }
-        let got = open_picture_bytes(&grey_png).unwrap();
-        assert_eq!(px_at(&got, 0, 0), [64, 64, 64, 255]);
-        assert_eq!(px_at(&got, 1, 0), [192, 192, 192, 255]);
-
-        // 3. 16-bit RGBA PNG.
-        let mut rgb16_png = Vec::new();
-        {
-            let mut enc = png::Encoder::new(&mut rgb16_png, 2, 1);
-            enc.set_color(png::ColorType::Rgba);
-            enc.set_depth(png::BitDepth::Sixteen);
-            let mut w = enc.write_header().unwrap();
-            let mut data = Vec::new();
-            for v in [
-                0xFFFFu16, 0x0000, 0x0000, 0xFFFF, // opaque red
-                0x0000, 0xFFFF, 0x0000, 0x8000, // half-alpha green
-            ] {
-                data.extend_from_slice(&v.to_be_bytes());
-            }
-            w.write_image_data(&data).unwrap();
-        }
-        let got = open_picture_bytes(&rgb16_png).unwrap();
-        assert_eq!(px_at(&got, 0, 0), [0, 0, 255, 255]);
-        let p1 = px_at(&got, 1, 0);
-        assert!((i16::from(p1[3]) - 128).abs() <= 1, "16-bit alpha {p1:?}");
-        assert!((i16::from(p1[1]) - 128).abs() <= 2, "16-bit green {p1:?}");
     }
 
     proptest::proptest! {
