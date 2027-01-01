@@ -148,6 +148,7 @@ impl Picker {
             r.contains(at) || r.contains(near)
         });
         if !work.occluders.is_empty() {
+            work.uncovered.clone_from(&work.chain);
             work.uncovered_at = near;
             work.clip_chain(id, at, scale, None);
         }
@@ -220,6 +221,44 @@ impl Parts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spotlight_wheels_to_the_window_piece_containing_the_visible_pane() {
+        let rect = |left, top, right, bottom| Rect {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let bounds = rect(0, 0, 1000, 800);
+        let pane = Zone {
+            rect: rect(100, 300, 990, 700),
+            kind: ZoneKind::Child,
+            depth: 1,
+            raw_depth: 0,
+            control: 0,
+        };
+        let parts = Parts {
+            windows: vec![
+                Window {
+                    bounds: rect(600, 0, 1000, 400),
+                    tree: None,
+                },
+                Window {
+                    bounds,
+                    tree: Some(ZoneTree::new(bounds, [pane])),
+                },
+            ],
+            monitors: vec![(bounds, 100)],
+        };
+        let mut picker = Picker::default();
+        let at = Point { x: 450, y: 450 };
+        let held = picker.pick(&parts, at, bounds, None).unwrap().rect;
+        assert_eq!(held, rect(100, 400, 990, 700));
+        let parent = picker.pick(&parts, at, bounds, Some((held, 1))).unwrap();
+        assert_eq!(parent.rect, rect(0, 400, 1000, 800));
+    }
+
     #[test]
     fn spotlight_picks_exactly_and_wheels_back_through_the_frozen_levels() {
         let parts = Parts::sample();
