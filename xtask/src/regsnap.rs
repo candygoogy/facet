@@ -87,7 +87,10 @@ mod tests {
             let line = format!(r"{base}\{key} = <empty>");
             assert!(!diff("", &line.replace("<empty>", "<exists>")).is_empty());
             assert!(diff("", &line).is_empty());
-            assert!(!diff(&line, "").is_empty());
+            assert_eq!(
+                diff(&line, ""),
+                [format!("- {line}"), format!("+ {base}\\{key} = <absent>")]
+            );
             assert!(!diff("", &format!("{line}\n{base}\\{key}\\Facet.Media = sz:")).is_empty());
         }
         for key in [
@@ -98,28 +101,6 @@ mod tests {
         ] {
             assert!(!diff("", &format!(r"{base}\{key} = <empty>")).is_empty());
         }
-    }
-
-    #[test]
-    fn a_changed_value_is_reported_with_both_sides() {
-        let after = BEFORE.replace("dword:1", "dword:0");
-        assert_eq!(
-            diff(BEFORE, &after),
-            ["- HKCU\\A\\x = dword:1", "+ HKCU\\A\\x = dword:0"]
-        );
-    }
-
-    #[test]
-    fn a_value_in_only_one_file_is_reported() {
-        let after = BEFORE.replace("HKCU\\A\\y = sz:hi\n", "");
-        assert_eq!(
-            diff(BEFORE, &after),
-            ["- HKCU\\A\\y = sz:hi", "+ HKCU\\A\\y = <absent>"]
-        );
-        assert_eq!(
-            diff(&after, BEFORE),
-            ["- HKCU\\A\\y = <absent>", "+ HKCU\\A\\y = sz:hi"]
-        );
     }
 
     #[test]
@@ -135,7 +116,12 @@ mod tests {
         let _ = std::fs::write(&a, BEFORE);
         let _ = std::fs::write(&b, BEFORE);
         let same = regdiff(&[sa.clone(), sb.clone()]);
-        let _ = std::fs::write(&b, BEFORE.replace("sz:hi", "sz:ho"));
+        let after = BEFORE.replace("dword:1", "dword:0");
+        assert_eq!(
+            diff(BEFORE, &after),
+            ["- HKCU\\A\\x = dword:1", "+ HKCU\\A\\x = dword:0"]
+        );
+        let _ = std::fs::write(&b, after);
         let different = regdiff(&[sa, sb]);
         let _ = std::fs::remove_file(&a);
         let _ = std::fs::remove_file(&b);

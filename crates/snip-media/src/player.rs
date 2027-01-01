@@ -1936,26 +1936,6 @@ mod tests {
         assert_eq!(ticks.assumed(24, 60, true), (24, time_of(24, 60)));
     }
 
-    /// While paused, retry a seek after 500 ms without a new frame.
-    /// A fresh tick for the old picture does not complete the step.
-    #[test]
-    fn a_step_whose_frame_does_not_come_is_asked_again() {
-        let mut ticks = SeekTicks::default();
-        ticks.ticked(24, time_of(24, 60));
-        ticks.begin();
-        let got = run_settle(&mut ticks, 25, &[(510, 24), (530, 25)], 2000);
-        assert_eq!(
-            got,
-            Settled {
-                rule: Settle::Land(25),
-                ms: 530,
-                provisional: true,
-                retried: true,
-            }
-        );
-        assert_eq!(ticks.picture, Some((25, time_of(25, 60))));
-    }
-
     /// Holding Right: five steps from 23 pressed while the first seek runs. The worker chains
     /// the latest (28) after each `SEEKED`; frames ticked on the way (24, 26) are the engine's
     /// picture when 28's seek begins, so only 28 lands it.

@@ -345,15 +345,29 @@ mod tests {
     }
 
     #[test]
-    fn a_helper_not_confirmed_ended_leaves_the_pattern_up_and_halts_the_run() {
+    fn only_a_confirmed_helper_exit_releases_the_pattern() {
         let (steps, halt) = (Steps::default(), Halt::default());
         drop(recording_in(&steps, false, &halt));
         assert_eq!(*steps.borrow(), ["discard", "helper ended"]);
         assert!(halt.is_set());
-        let (steps, halt) = (Steps::default(), Halt::default());
-        assert!(recording_in(&steps, false, &halt).finish().is_err());
-        assert_eq!(*steps.borrow(), ["helper settled", "helper ended"]);
-        assert!(halt.is_set());
+        for ends in [false, true] {
+            let (steps, halt) = (Steps::default(), Halt::default());
+            let pattern = recording_in(&steps, ends, &halt).finish();
+            assert_eq!(pattern.is_ok(), ends, "ends={ends}");
+            assert_eq!(halt.is_set(), !ends, "ends={ends}");
+            assert_eq!(
+                *steps.borrow(),
+                ["helper settled", "helper ended"],
+                "ends={ends}"
+            );
+            drop(pattern);
+            if ends {
+                assert_eq!(
+                    *steps.borrow(),
+                    ["helper settled", "helper ended", "pattern closed"]
+                );
+            }
+        }
     }
 
     #[test]
@@ -475,19 +489,6 @@ mod tests {
         assert_eq!(
             *steps.borrow(),
             ["discard", "helper ended", "core not ended"]
-        );
-    }
-
-    #[test]
-    fn a_finished_recording_ends_the_idle_helper_and_hands_the_pattern_back() {
-        let (r, steps) = recording(true);
-        let pattern = r.finish();
-        // Its own work done first (a discarded clip's file deleted), then ended.
-        assert_eq!(*steps.borrow(), ["helper settled", "helper ended"]);
-        drop(pattern);
-        assert_eq!(
-            *steps.borrow(),
-            ["helper settled", "helper ended", "pattern closed"]
         );
     }
 

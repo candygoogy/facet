@@ -481,7 +481,7 @@ fn bar_animations(bar: Option<&Bar>, animate: bool, now: Instant) -> BarAnimatio
 
 /// How a Delete's work on the file ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeleteEnd {
+pub(crate) enum DeleteEnd {
     /// The clip is gone: in the Recycle Bin, or deleted for good once the user said so.
     Gone,
     /// The Recycle Bin cannot take the clip (turned off for its drive, or the clip too big
@@ -492,10 +492,10 @@ pub enum DeleteEnd {
 }
 
 /// Deletes a file for good (`std::fs::remove_file`, or a test's fake).
-pub type RemoveFile<'a> = &'a dyn Fn(&Path) -> std::io::Result<()>;
+pub(crate) type RemoveFile<'a> = &'a dyn Fn(&Path) -> std::io::Result<()>;
 
 /// Removes the file at `path` for good, through `remove`, its players let go already.
-pub fn delete_for_good(path: &Path, remove: RemoveFile<'_>) -> DeleteEnd {
+pub(crate) fn delete_for_good(path: &Path, remove: RemoveFile<'_>) -> DeleteEnd {
     match remove(path) {
         Ok(()) => {
             info!("clip: deleted for good");

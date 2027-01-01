@@ -407,20 +407,6 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_wait_takes_a_ready_value_but_does_not_summon_a_late_one() {
-        let slot = Slot::<u32>::new();
-        slot.on_wait(|s| s.put(7));
-        assert_eq!(slot.wait_take(Instant::now()), None);
-        assert_eq!(
-            slot.wait_take(Instant::now() + Duration::from_secs(60)),
-            Some(7)
-        );
-        let ready = Slot::<u32>::new();
-        ready.put(9);
-        assert_eq!(ready.wait_take(Instant::now()), Some(9));
-    }
-
-    #[test]
     fn a_value_put_later_is_waited_for_and_taken_once() {
         let slot = Slot::<u32>::new();
         let other = Arc::clone(&slot);

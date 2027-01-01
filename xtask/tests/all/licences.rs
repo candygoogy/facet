@@ -71,16 +71,6 @@ fn expressions_are_judged_by_spdx_rules() {
 }
 
 #[test]
-fn absent_licence_field_fails() {
-    let json = json!({
-        "packages": [{ "name": "bare", "version": "0.2.0", "id": "bare-id", "license_file": "LICENSE" }],
-        "workspace_members": [],
-    })
-    .to_string();
-    assert_eq!(check(&json, ALLOWED), Err(vec!["bare 0.2.0".to_string()]));
-}
-
-#[test]
 fn unparseable_expressions_fail() {
     for bad in [
         "",
@@ -115,6 +105,12 @@ fn only_failing_packages_are_listed() {
         check(&json, ALLOWED),
         Err(vec!["bad 1.0.0".to_string(), "ugly 1.0.0".to_string()])
     );
+    let json = json!({
+        "packages": [{ "name": "bare", "version": "0.2.0", "id": "bare-id", "license_file": "LICENSE" }],
+        "workspace_members": [],
+    })
+    .to_string();
+    assert_eq!(check(&json, ALLOWED), Err(vec!["bare 0.2.0".to_string()]));
 }
 
 /// A tripwire, kept on purpose: the allow list is a deliberate policy, so changing it must

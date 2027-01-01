@@ -786,39 +786,20 @@ mod tests {
     }
 
     #[test]
-    fn reload_skips_unchanged_file_and_detects_external_changes() {
-        let dir = scratch("reload-stamp");
-        let path = dir.join("settings.toml");
-        let mut store = SettingsStore::open(Some(path.clone()), Box::new(FakeCore::default()));
-        // A missing file still means the defaults.
-        assert!(!store.reload());
-        assert!(!store.get().general.tray_icon);
-
-        // Creating the file with different values reloads.
-        std::fs::write(&path, "[general]\ntray_icon = true\n").unwrap();
-        assert!(store.reload());
-        assert!(store.get().general.tray_icon);
-        // Immediate re-check with unchanged bytes short-circuits cleanly.
-        assert!(!store.reload());
-
-        // External edit with different size reloads immediately.
-        std::fs::write(
-            &path,
-            "[general]\ntray_icon = false\n[screenshots]\nsound = true\n",
-        )
-        .unwrap();
-        assert!(store.reload());
-        assert!(!store.get().general.tray_icon);
-        assert!(store.get().screenshots.sound);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn reload_sees_what_core_wrote_right_after_a_write_of_ours() {
         let dir = scratch("reload-after-write");
         let path = dir.join("settings.toml");
-        std::fs::write(&path, "[recording]\nfps = 60\n").unwrap();
         let mut store = SettingsStore::open(Some(path.clone()), Box::new(FakeCore::default()));
+        assert!(!store.reload());
+        assert!(!store.get().general.tray_icon);
+        std::fs::write(
+            &path,
+            "[general]\ntray_icon = true\n[recording]\nfps = 60\n",
+        )
+        .unwrap();
+        assert!(store.reload());
+        assert!(store.get().general.tray_icon);
+        assert!(!store.reload());
         // Our write ended with the tray icon off; Core wrote the sound before we heard of it.
         let mut written = store.saved.clone();
         written.general.tray_icon = false;

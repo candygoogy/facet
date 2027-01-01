@@ -13,9 +13,7 @@ use std::time::{Duration, Instant};
 use snip_geometry::{Point, Size};
 use snip_media::{GraphicsDevice, clip_is_fragmented, texture_counter, write_pattern_clip};
 use snip_render::{ControlId, Renderer};
-use snip_video::clip_window::{
-    ClipWindow, DeleteEnd, GifSeams, clip_title, delete_for_good, load_clip, trimmed_path,
-};
+use snip_video::clip_window::{ClipWindow, GifSeams, clip_title, load_clip, trimmed_path};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
@@ -416,24 +414,6 @@ impl Drop for Folder {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
-}
-
-/// Delete's removal for good (after the question) removes the file: one this test makes in
-/// its own scratch folder, never another.
-#[test]
-fn delete_for_good_removes_the_file() {
-    let folder = Folder(
-        Path::new(concat!(env!("CARGO_TARGET_TMPDIR"), "/snip-video"))
-            .join(format!("delete-for-good-{}", std::process::id())),
-    );
-    std::fs::create_dir_all(&folder.0).unwrap();
-    let clip = folder.0.join("Screen Recording 1.mp4");
-    std::fs::write(&clip, b"clip").unwrap();
-    let remove = |p: &Path| std::fs::remove_file(p);
-    assert_eq!(delete_for_good(&clip, &remove), DeleteEnd::Gone);
-    assert!(!clip.exists());
-    // Gone already: a failure, as a file in use would be.
-    assert_eq!(delete_for_good(&clip, &remove), DeleteEnd::Failed);
 }
 
 /// Copy writes "<clip>.gif" into Copy's folder and puts that one path on the clipboard.

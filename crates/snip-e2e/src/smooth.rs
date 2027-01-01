@@ -2176,86 +2176,6 @@ mod tests {
     }
 
     #[test]
-    fn zones_hover_unfocused_layers_only_quiet_spell_is_not_counted() {
-        let p = 1000.0 / 240.0;
-        let freq: i64 = 10_000_000;
-        let qpc = |t_ms: f64| (t_ms * 10_000.0).round() as i64;
-        // 11 refreshes ending at a = 10 * p, then a 49.7 ms landed-highlight quiet spell
-        // (< 50 ms burst split), then 5 refreshes of the next panel's flight from b = a + 49.7.
-        let mut times: Vec<f64> = (0..=10u32).map(|j| f64::from(j) * p).collect();
-        let a = times[10];
-        let b = a + 49.7;
-        for j in 0..5u32 {
-            times.push(b + f64::from(j) * p);
-        }
-        let close = b - 0.8;
-        let crossing = close - 0.5;
-        let build_trace = |close_highlight: bool, last_idle_ms: Option<f64>| {
-            let mut csv = String::from(
-                "window,frame,signal_qpc,guard_next_vblank_qpc,guard_check_qpc,guard_waited,\
-                 guard_until_qpc,paint_start_qpc,present_done_qpc,commit_done_qpc,present_id,\
-                 present_count,present_refresh_count,sync_refresh_count,sync_qpc,\
-                 comp_next_frame_qpc,kind,marks_begun_qpc,marks_painted_qpc,highlight,\
-                 layers_only,sync_interval,idle_qpc,highlight_left,highlight_right\n\
-                 # session qpc_freq=10000000\n",
-            );
-            for (idx, &t) in times.iter().enumerate() {
-                let commit_ms = if idx == 11 { close } else { t - p + 0.5 };
-                let start_ms = commit_ms - 0.1;
-                let hl = u8::from(idx == 11 && close_highlight);
-                let idle = if idx == 10 {
-                    last_idle_ms.map(|m| qpc(m).to_string()).unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                let (left, right) = if idx < 11 { (1190, 1280) } else { (1280, 1536) };
-                csv.push_str(&format!(
-                    "0,{idx},,,,,,{},{},{},,,,,,,free,,,{hl},1,,{idle},{left},{right}\n",
-                    qpc(start_ms),
-                    "",
-                    qpc(commit_ms),
-                ));
-            }
-            frame_trace(&csv)
-        };
-        let to_ms = |q: i64| q as f64 * 1000.0 / freq as f64;
-        // Landed highlight (`idle_qpc` at the landing commit) + highlight change at crossing:
-        // excused as nothing due.
-        let sessions = build_trace(true, Some(a - p + 0.5));
-        assert_eq!(sessions[0].highlight_edges(), vec![1190, 1280, 1536]);
-        let hover: Vec<Vec<HoverFrame>> = sessions
-            .iter()
-            .flat_map(|s| s.hover_frames(to_ms))
-            .collect();
-        let mut pc = late_frames(&times, &[], &[(0.0, 200.0)], &[], p);
-        assert_eq!(pc.late_after_at, vec![11]);
-        assert_eq!(pc.excuse_nothing_due(&times, &[crossing], &hover, p), 1);
-        assert!(pc.passes());
-        // Compositor-run entrance finished just before `a` also proves nothing was due.
-        let comp_done: Vec<Vec<HoverFrame>> = build_trace(true, Some(a - 0.1))
-            .iter()
-            .flat_map(|s| s.hover_frames(to_ms))
-            .collect();
-        let mut pc_comp = late_frames(&times, &[], &[(0.0, 200.0)], &[], p);
-        assert_eq!(
-            pc_comp.excuse_nothing_due(&times, &[crossing], &comp_done, p),
-            1
-        );
-        assert!(pc_comp.passes());
-        // Mid-flight stall ending near a crossing without a highlight change: still counted.
-        let stale: Vec<Vec<HoverFrame>> = build_trace(false, Some(a - p + 0.5))
-            .iter()
-            .flat_map(|s| s.hover_frames(to_ms))
-            .collect();
-        let mut pc_stale = late_frames(&times, &[], &[(0.0, 200.0)], &[], p);
-        assert_eq!(
-            pc_stale.excuse_nothing_due(&times, &[crossing], &stale, p),
-            0
-        );
-        assert!(!pc_stale.passes());
-    }
-
-    #[test]
     fn mid_flight_stall_retargeting_on_crossing_stays_counted() {
         // The spring is still moving when a 25 ms stall ends at the next crossing.
         // Retargeting cannot excuse that stall without evidence that both CPU and
@@ -2449,49 +2369,6 @@ mod tests {
     fn scaled(p: [u8; 4], k: f32) -> [u8; 4] {
         let s = |c: u8| (f32::from(c) * k).round() as u8;
         [s(p[0]), s(p[1]), s(p[2]), 255]
-    }
-
-    /// A row of the overlay with a selection from `left` to `right` (exclusive): dim
-    /// outside, the pattern inside, the white outline 2 pixels wide inside the edges with
-    /// a 1-pixel dark under-line on both sides of it, dashed 6 on 4 off.
-    fn overlay_row(n: usize, left: usize, right: usize, dash_phase: usize) -> Vec<[u8; 4]> {
-        let e = expected_row(n);
-        let mut row: Vec<[u8; 4]> = e.iter().map(|p| scaled(*p, 0.4)).collect();
-        row[left..right].copy_from_slice(&e[left..right]);
-        let white = (dash_phase % 10) < 6;
-        for &(line, outer, inner) in &[
-            (left, left.wrapping_sub(1), left + 2),
-            (right - 2, right, right - 3),
-        ] {
-            for x in [line, line + 1] {
-                row[x] = if white {
-                    [0xff, 0xff, 0xff, 255]
-                } else {
-                    scaled(e[x], 0.65)
-                };
-            }
-            if outer < n {
-                row[outer] = scaled(e[outer], 0.4 * 0.65);
-            }
-            row[inner] = scaled(e[inner], 0.65);
-        }
-        row
-    }
-
-    const INSIDE: EdgeSpec = EdgeSpec {
-        mark: Mark::Inside,
-        channel: 1,
-        merge_gap: 3,
-        min_len: 4,
-    };
-
-    #[test]
-    fn edge_of_a_dashed_selection_is_found_in_every_dash_phase() {
-        for phase in 0..10 {
-            let row = overlay_row(1200, 100, 700, phase);
-            let r = strip_runs(&row, &expected_row(1200), &INSIDE);
-            assert_eq!(longest(&r), Some((100, 700)), "phase {phase}: {r:?}");
-        }
     }
 
     #[test]

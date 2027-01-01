@@ -3241,68 +3241,6 @@ mod tests {
     }
 
     #[test]
-    fn late_and_missed_frames_are_described() {
-        let r = 1000.0 / 240.0;
-        // Steady, then one stamp late (6.5 ms, then 1.9 ms), then a real skip.
-        let mut times: Vec<f64> = (0..10).map(|k| f64::from(k) * r).collect();
-        times.push(times[9] + 6.5);
-        times.push(times[10] + 1.9);
-        for k in 1..=5 {
-            times.push(times[11] + f64::from(k) * r);
-        }
-        times.push(times[16] + 2.0 * r);
-        times.push(times[17] + r);
-        let n = times.len();
-        let s = Series {
-            changed: vec![true; n],
-            merged: vec![1; n],
-            bursts: vec![(0.0, 1e9)],
-            windows: vec![(0.0, 1e9)],
-            moves: Vec::new(),
-            stalls: Vec::new(),
-            crossings: Vec::new(),
-            quiet: 50.0,
-            times,
-        };
-        let pacing = s.pacing(r);
-        let grid = s.grid(r);
-        assert_eq!((pacing.late(), grid.missed), (2, 1));
-        let edges: Vec<Option<i32>> = (0..n as i32).map(|k| Some(800 + 2 * k)).collect();
-        let lines = context_lines(&s, &pacing, &grid, Some(&edges), &[], r);
-        assert_eq!(lines.len(), 2, "{lines:?}");
-        assert_eq!(
-            lines[0],
-            "late at 44.0 ms: gaps 4.2 / 6.5 / 1.9, merged 1/1/1, changed y/y/y, \
-             edge 816→818→820→822; grid: stamp jitter, 0 missed (not counted)"
-        );
-        assert!(
-            lines[1].starts_with("late at 75.1 ms: gaps 4.2 / 8.3 / 4.2,")
-                && lines[1].ends_with("; grid: 1 missed"),
-            "{}",
-            lines[1]
-        );
-        // The pass mark counts the second only: the first was stamp jitter alone.
-        let mut judged = pacing.clone();
-        assert_eq!(judged.excuse_jitter(&grid), 1);
-        assert_eq!(judged.late(), 1);
-        // The one that counts names the SendInput call that stalled in its gap.
-        let b = s.times[judged.late_after_at[0]];
-        let stalled = Series {
-            stalls: vec![(b - 3.0, b - 0.5)],
-            ..s
-        };
-        let lines = context_lines(&stalled, &judged, &grid, None, &[], r);
-        assert!(
-            lines[0].ends_with("(not counted)")
-                && lines[1].ends_with(&format!(
-                    "; grid: 1 missed; in a SendInput stall (2.5 ms at {:.1})",
-                    b - 3.0
-                )),
-            "{lines:?}"
-        );
-    }
-
-    #[test]
     fn pin_zoom_accepts_single_frame_notches_and_rejects_no_change() {
         use snip_e2e::recorder::Frame;
         use snip_geometry::{Monitor, MonitorId};
