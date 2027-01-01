@@ -6,11 +6,10 @@
 //! own, in fractions of a pixel, that moves a quarter as far as Windows would have moved the
 //! pointer. The pointer is pinned to that position's pixel with a 1x1 `ClipCursor`, so
 //! Windows sends the usual `WM_MOUSEMOVE`s there and drags (`SetCapture`) work unchanged.
-//! Pinning never overshoots, where moving the pointer after Windows has (`SetCursorPos`)
-//! did in f11.
+//! Pinning avoids the overshoot of correcting the position afterwards with `SetCursorPos`.
 //!
-//! Raw counts carry none of Windows' pointer scaling (pointer speed, "Enhance pointer
-//! precision", and on f11's PC 1.5 pixels a count at 150 %): the normal gain, pixels per
+//! Raw counts omit Windows' pointer speed and "Enhance pointer precision".
+//! The normal gain, in pixels per
 //! count, is measured while the pointer moves normally ([`GainEstimate`]) and the slow
 //! position moves by `count × gain / 4`. Slow mode itself is linear, which suits aiming.
 //!

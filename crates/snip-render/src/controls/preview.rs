@@ -914,8 +914,8 @@ pub fn thumbnail_with_strip(
         });
         drop(bands);
         if !whole {
-            // A task panicked and may have left its band unwritten: do all of it here, as before
-            // the work was split, so the result is whole or the panic surfaces as it did.
+            // A panicking task may leave its band unwritten. Redraw the whole picture
+            // here so we either finish it or propagate the panic.
             render_band(&mut out.bgra, 0);
         }
     }
@@ -2147,7 +2147,7 @@ mod tests {
                         word word word word word word word word word word word word word word \
                         word word word word word word word word word word word word word word";
 
-    /// The review of 7a-card: a clip saved after a problem keeps its picture and its four
+    /// A clip saved after a problem keeps its picture and its four
     /// buttons, and says the problem with the caution mark.
     #[test]
     fn a_saved_recording_with_a_warning_keeps_its_buttons() {

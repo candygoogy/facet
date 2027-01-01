@@ -217,7 +217,6 @@ fn inside(r: RectF, p: PointF) -> bool {
     p.x >= r.left && p.x <= r.right && p.y >= r.top && p.y <= r.bottom
 }
 
-/// The smallest rectangle holding every point; an empty rectangle at 0,0 for none.
 /// What ink through `points`, `width` wide, covers.
 pub(crate) fn ink_area(points: &[PointF], width: f32) -> RectF {
     around(points.iter().copied()).grow(width / 2.0)
@@ -229,6 +228,7 @@ thread_local! {
     pub(crate) static POINTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The smallest rectangle holding every point; an empty rectangle at 0,0 for none.
 pub(crate) fn around(points: impl IntoIterator<Item = PointF>) -> RectF {
     let it = points.into_iter();
     #[cfg(test)]

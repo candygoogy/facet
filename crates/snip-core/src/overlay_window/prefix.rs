@@ -90,8 +90,7 @@ impl Overlay {
 
     /// At the capture key's prefix: the priorities the overlay raises while it is open (the
     /// process's, the UI thread's with its MMCSS task, the device's GPU priority) are taken
-    /// now, so the show that follows does not take them on its way to the first frame
-    /// (screen session 13, 2026-12-11: shown in 3.64-3.82 ms against 3.81-3.87 at the show).
+    /// now to keep that work off the path to the first frame.
     /// Call it on the UI thread. Nothing while the overlay is open or fading out, or when
     /// they are taken already. Whether it took them.
     pub fn boost_ahead(&mut self) -> bool {

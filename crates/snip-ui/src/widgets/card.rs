@@ -917,7 +917,6 @@ impl RenderOnce for SummaryCard {
         let r = CARD_RADIUS;
         let title_selector = self.selector.clone();
         let actions_selector = self.selector.clone();
-        // Not known yet: the card holds what it showed last (Active before anything).
         // What the card showed last: the state last known (not known yet keeps it), and the
         // title with how often it changed. The first state known after an unknown one lands
         // at once, as a first frame does (Core's first answer).

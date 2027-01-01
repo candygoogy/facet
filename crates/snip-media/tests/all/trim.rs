@@ -379,16 +379,15 @@ fn trimmed_name_inserts_before_the_extension() {
     );
 }
 
-/// 1080p (`1920x1080`) DXVA decoders pad surfaces to `1920x1088`; verify both the GPU NV12
-/// crop path (mid-GOP cut) and the lossless IDR stream-copy fast-path (keyframe-aligned cut)
-/// produce frame-exact, A/V-synced clips.
+/// DXVA decoders can pad 1920x1080 surfaces to 1920x1088. Both a mid-GOP cut
+/// and a keyframe-aligned copy must preserve frame boundaries and audio sync.
 #[test]
 #[ignore = "media: encodes; run with --ignored"]
 fn trim_1080p_padded_surface_is_exact_to_the_frame() {
     const FULL_HD: Size = Size { w: 1920, h: 1080 };
     let src = counter_clip_sized("trim-src-1080p", FULL_HD, 180);
 
-    // Mid-GOP cut (exercises GPU NV12 CopySubresourceRegion crop on 1920x1088 -> 1920x1080).
+    // Mid-GOP cut: repack decoded NV12 frames in memory without the padding.
     let dst_crop = Clip::new("trim-dst-1080p-crop");
     trim(
         &src.0,

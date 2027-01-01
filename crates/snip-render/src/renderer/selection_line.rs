@@ -1,19 +1,8 @@
 //! The rectangle selection line's one drawer on the selection layer of one overlay window
 //! ([`Layers`]), between the highlight layer and the marks swap chain.
 //!
-//! It keeps six visual groups under [`Layers::selection`] in exact painting order:
-//! 1. `base_pieces` (8 visuals): the cutout lift shadow and solid dark outline halo from one
-//!    small template surface ([`selection_base_template_for`], [`line_pieces`]).
-//! 2. `handle_halo_pieces` (8 visuals): the corner brackets' and side pills' dark halo, below
-//!    the white dashes ([`handles_template_for`], [`selection_handle_pieces`]).
-//! 3. `dash_pieces` (4 visuals): the top, right, bottom and left dashed white edges, sliced
-//!    from one horizontal and one vertical dash strip ([`paint_dash_strip`],
-//!    [`selection_dash_pieces`]).
-//! 4. `snap_edge_pieces` (6 visuals): luminous magnetic snap edge 3-slices (vertical + horizontal),
-//!    above the white dashes and strictly below the single white handle pass.
-//! 5. `handle_white_pieces` (8 visuals): the single white pass of corner brackets and side pills.
-//! 6. `snap_bracket_piece` (1 visual): the active snapped corner's accent bracket arm(s), above
-//!    the white handle pass.
+//! The fields of [`SelectionLine`] list the six visual groups under [`Layers::selection`]
+//! in painting order, from the base to the snapped corner bracket.
 //!
 //! Moving, resizing or jumping a rectangle updates only piece clips and transforms in the
 //! same [`Layers::commit`] as [`Layers::set_bands`], so the selection outline and the dim

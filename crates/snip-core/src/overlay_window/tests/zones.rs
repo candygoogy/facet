@@ -1,6 +1,5 @@
 //! Rectangle mode's zones, with a stand-in for the workers that has one window's tree
-//! ready: a window, a pane in it and in the pane a part worth a screenshot (an image, named
-//! `button` from before the default level skipped leaf controls).
+//! ready with a window, a pane and an image named `button` inside the pane.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -352,9 +351,7 @@ fn lit(overlay: &Overlay) -> Option<Rect> {
 
 /// Nothing of the zone line shows further from the zone it lies round than the line's own
 /// reach, whatever its layer's scale does: the layer is clipped there by a parent no scale
-/// moves, and the scale is on the layer only while a line closes in. (A line stretched to
-/// twice its height, its sides running up to the top of the screen from a card that was
-/// lit as it should be, 2026-12-17.)
+/// moves, and the scale is on the layer only while a line closes in.
 #[test]
 fn the_zone_line_shows_nothing_beyond_its_reach_round_the_lit_zone() {
     let mut overlay = overlay_with_zones(false, RectangleZones::Parts);
@@ -412,7 +409,6 @@ fn zone_click_takes_the_lit_zone_and_a_press_slips_4_dip_and_still_clicks() {
         [4, 5, 6, 8],
         "4 DIP at each scale"
     );
-    // At 100 %, 3 px on one axis was a drag before; it is a click now.
     drop(overlay);
     let overlay = overlay_with_zones(true, RectangleZones::Parts);
     let near = at(ON_BUTTON.x + MIN_DRAG_PX - 1, ON_BUTTON.y + MIN_DRAG_PX - 1);
@@ -2959,9 +2955,7 @@ fn zone_line_leaving_flies_on_to_a_zone_lit_meanwhile() {
     settles_on(&mut overlay, "flown on", Some(pane()));
 }
 
-/// Every hand-off the zone line went through when two layers drew it (the log of 2026-12-12:
-/// settle, leave, taken back mid-entrance, fly-on, warm flight, Space and
-/// Space again, the exit), on the screen's layers: at every step one line or none, on the
+/// Through settling, flight, Space and exit, at most one line may show, on the
 /// window's zone line alone (the marks show nothing of it), and once a fade is over nothing
 /// left where a line was. After the exit and the hide, nothing shows and no pixels are kept.
 #[test]
@@ -4057,8 +4051,7 @@ fn the_wheel_taken_from_the_game_steps_the_zones_as_the_overlay_s_own() {
 
 /// Space with nothing lit is a zone's intent, as the wheel's first notch: it lights the
 /// zone under the resting pointer, even before the first move of the capture. Space over a
-/// lit zone then mutes them. (A new capture lit nothing before a move, so Space there
-/// muted zones that only looked off, and a second press was needed.)
+/// lit zone then mutes them.
 #[test]
 fn space_with_nothing_lit_lights_the_zone_under_the_pointer_then_mutes() {
     let overlay = settled_overlay_at(false, || Some(ON_BUTTON));

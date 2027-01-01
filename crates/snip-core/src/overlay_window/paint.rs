@@ -763,11 +763,9 @@ impl State {
             any_unveiled |= unveiling;
             // A frame whose key changed for the compositor's layers alone (the zone line and
             // the light's bands in flight) leaves the marks layer's pixels as they are, in its
-            // frame already presented: it needs no frame signal, and its line and bands commit
-            // now instead of waiting for the marks layer's display to take its last frame (a
-            // crossing into another window right after a flight's frame under a bar's acrylic
-            // waited, and came a refresh late: `cargo xtask smooth`, window sweep fast,
-            // 2026-12-12). Its signal is taken as before when it is there, left when not.
+            // frame already presented. Commit the line and bands immediately. Waiting for the
+            // marks signal can delay a crossing by a refresh after a flight under acrylic.
+            // Take the signal only if available.
             let mut ahead: Option<(Footprint, Changed)> = None;
             if marks_key.is_some()
                 && !picture_due
@@ -1856,9 +1854,8 @@ impl State {
 /// samples the same moment, and the compositor's next frame samples a refresh further on.
 /// Its change sets off a refresh before that moment, from where the frame on screen shows
 /// the marks, so it already moves a refresh's way, as the first frame of any change does.
-/// Sampling it a refresh past the last one instead (as up to 2026-12-12) left the next
-/// compositor frame the same moment to sample: the line and the light stood still for a
-/// refresh at almost every crossing (`cargo xtask smooth`, zones hover and window sweep).
+/// Sampling a refresh further ahead would repeat that sample on the next compositor
+/// frame, stalling the line and light for a refresh at the crossing.
 pub(super) fn marks_times(
     now: Instant,
     last: Option<(Instant, bool)>,
@@ -1882,13 +1879,10 @@ pub(super) fn marks_times(
 ///
 /// While the pointer drives the picture (`frame_driven`: a drag of the selection), input
 /// never asks `ready`, so it never takes the signal: the frame is painted when the loop's
-/// wait returns the signal ([`Overlay::on_frame`]), early in the refresh, with the pointer
-/// where it is then. Frames presented as moves came landed anywhere in the refresh, and
-/// some showed a refresh late (`cargo xtask smooth`, 2026-11-22: 5 to 15 % of a drag's
-/// frames); and a move that took the signal only to leave the frame for later made that
-/// refresh go without one (a mouse polled at 4 to 8 kHz wakes the loop all the time:
-/// 125 to 140 frames/s at 240 Hz, 2026-11-22). Only after a pause, the signal taken by a
-/// frame that had nothing to paint, does a move present at once.
+/// wait returns the signal ([`Overlay::on_frame`]), early in the refresh. Presenting on
+/// a move can miss the refresh, and taking the signal without painting wastes it.
+/// A move presents immediately only after a pause when a frame took the signal
+/// but had nothing to paint.
 ///
 /// Other input (a new highlight in Window mode, a button's look) whose signal is not there
 /// asks `displayed` last (the swap chain's statistics, [`Target::last_frame_shown`]): when

@@ -201,8 +201,6 @@ fn pump_until(app: &mut App, limit: Duration, mut done: impl FnMut(&App) -> bool
 
 #[test]
 fn taken_shortcut_is_reported_and_others_still_apply() {
-    // The settings window says which key failed, the other keys keep
-    // working, Core does not stop.
     use snip_ipc::{Reply, Request};
     const OTHER: &str = "Ctrl+Alt+Shift+F13";
     let holder = Holder::hold("Ctrl+Alt+F8");

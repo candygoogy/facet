@@ -164,8 +164,7 @@ pub(crate) fn strip_step(strip: &Strip, bounds: Option<Rect>, dragging: bool) ->
 }
 
 /// A stroke's take of the pointer's path ([`MoveTrail`]): every position the pointer went
-/// through goes into the stroke in order, also those Windows folded into one move message
-///.
+/// through goes into the stroke in order, even those Windows folded into one move message.
 #[derive(Debug, Clone)]
 pub(crate) struct InkTrail {
     trail: MoveTrail,
@@ -2091,9 +2090,6 @@ pub(crate) fn flyout_owner(kind: FlyoutKind) -> ControlId {
     }
 }
 
-/// `fresh` with the hovered and pressed looks of `old`'s buttons kept, where `fresh` has a
-/// button at rest: the toolbar made again for a new tool or colour keeps the pointer's
-/// marks, while what the tools decide (checked, disabled) is fresh.
 /// The width of a Start bar's front slot, in pixels; `None` for another bar.
 fn zone_slot(bar: &Bar) -> Option<i32> {
     bar.controls
@@ -2102,6 +2098,9 @@ fn zone_slot(bar: &Bar) -> Option<i32> {
         .map(|c| c.rect.right - c.rect.left)
 }
 
+/// `fresh` with the hovered and pressed looks of `old`'s buttons kept, where `fresh` has a
+/// button at rest: the toolbar made again for a new tool or colour keeps the pointer's
+/// marks, while what the tools decide (checked, disabled) is fresh.
 fn keep_looks(mut fresh: Bar, old: &Bar) -> Bar {
     for c in &mut fresh.controls {
         if c.state != ControlState::Normal {

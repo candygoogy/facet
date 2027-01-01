@@ -1702,7 +1702,7 @@ fn dialog_over() -> Layout {
     }
 }
 
-/// Review finding D: the centred form inside an Electron app's window-sized Document. The
+/// The centred form inside an Electron app's window-sized Document. The
 /// Document merges into the window, so the picture guard sees the two fields alone and
 /// offers the pass beside native targets, as for the native form. Pinned as it is: the
 /// fields still light, the pass is extra work only.

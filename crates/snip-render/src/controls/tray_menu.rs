@@ -249,9 +249,7 @@ pub struct TrayMenu {
     pub dragging: bool,
 }
 
-// Sizes in DIPs: the menu family's ([`menu`]): 292 wide, 4 of padding, a 52-DIP header with
-// a 32-DIP icon 12 in, items 36 high and 2 apart with corners of 4, the icon from 12 to 28
-// and the label from 40; small keycaps ([`keycap::SMALL`]).
+// Sizes in DIPs come from `menu`, with `keycap::SMALL` for shortcuts.
 const WIDTH: f32 = menu::COMMAND_WIDTH;
 const PAD: f32 = menu::PAD;
 const HEADER: f32 = menu::HEADER;

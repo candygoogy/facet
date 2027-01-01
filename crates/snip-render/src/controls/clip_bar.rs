@@ -49,8 +49,7 @@ const BUTTON_RADIUS_DIP: f32 = 4.0;
 /// Size of a button's icon, in DIPs.
 const ICON_DIP: f32 = 16.0;
 
-/// Segoe Fluent Icons: PlaySolid, PauseSolid, Volume, Mute, Trim, GIF, Copy, SaveAs,
-/// FolderOpen, Delete.
+/// Segoe Fluent Icons for PlaySolid, PauseSolid, Volume and Mute.
 const PLAY: char = '\u{F5B0}';
 const PAUSE: char = '\u{F8AE}';
 const VOLUME: char = '\u{E767}';

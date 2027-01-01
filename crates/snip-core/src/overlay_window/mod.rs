@@ -274,28 +274,14 @@ pub enum Activation {
     Unfocused,
 }
 
-// During the entrance, a pointer that moves as the overlay opens is followed on the
-// compositor's clock from the show on ([`State::watch_from_show`]), not only after a first
-// move message, whose turn of the loop handles the activation and the overlay's own posted
-// work first; and that work (`WM_ACTIVATE`, the bars' warm-up, zones coming in) first
-// paints a frame that waits
-// ([`State::entrance_pointer_first`]). The user's real use of 2026-12-11: the first frame
-// of such a pointer came 9 to 23 ms after the show, 3 to 4.7 ms of it in those messages;
-// on the screen (`xtask smooth`, `entrance moving`, 2026-12-11) 3 of 3 runs without a late
-// frame, against 2 of 3 before.
-
 /// How far ahead the pointer is looked for a new highlight target ([`State::hover_latches`]):
 /// up to the latched frame (one refresh, 4.2 ms at 240 Hz) and as far again for the
 /// pointer's changes of speed; 1.4 refreshes at 144 Hz.
 const HOVER_AHEAD: Duration = Duration::from_millis(10);
 
-/// How a show places one window. Only the focused open's own window, when its first frame
-/// is not early (a shell surface in front, a deferred show), is activated inside the show; every other window, and
-/// that one when its frame is early, shows without activation, and
-/// [`snip_win::take_foreground`] after the first frame does the switch. Activated in the
-/// show, Windows mostly made the switch (and the program in front letting go) there, before
-/// the early frame: the user's screen session of 2026-12-11 measured key to overlay p50
-/// 6.0 / 7.1 ms this way against 7.2 / 8.1 ms activated in the show.
+/// Only the focused window without an early frame activates during show. With an
+/// early frame, show without activation and let [`snip_win::take_foreground`] switch
+/// afterwards so the previous app can release focus without delaying that frame.
 fn show_flags(focus: bool, early: bool) -> SET_WINDOW_POS_FLAGS {
     if focus && !early {
         SWP_SHOWWINDOW
@@ -1236,11 +1222,10 @@ struct Window {
     /// The overlay's hint / zones breadcrumb layer on DirectComposition (`Layers::hint`),
     /// animated in and out natively without painting into the 4K `marks` swap chain.
     hint: hint::OverlayHint,
-    /// The marks are held at 0 until a frame is presented while the window is shown: its
-    /// layer may still hold an earlier capture's last frame, and a frame presented while
-    /// the window is hidden is never shown (flip model).
-    /// Holds the marks layer at 0 opacity until a frame of this capture's is presented on the
-    /// shown window and finished on the GPU, then unveils it atomically with the dim entrance.
+    /// Keep marks invisible until a frame of this capture is presented on the shown
+    /// window and finishes on the GPU. The layer may hold an earlier capture's last
+    /// frame, and frames presented while hidden never show. Reveal the marks and
+    /// start the dim entrance in the same commit.
     veiled: bool,
     /// While `veiled`: the waits for the graphics card to finish the frame that brings the
     /// marks made so far, which ran out ([`paint::UNVEIL_TRIES`]), and how long they took.
@@ -2423,8 +2408,7 @@ impl SessionMode {
 impl Session {
     /// True when this session is bound to a verified full-screen game (or opened under an
     /// unverified full-screen game check) and must run under the fail-closed foreground state
-    /// machine. Ordinary desktop sessions return `false` and follow the `20f6f5e` foreground
-    /// path.
+    /// machine. Ordinary desktop sessions return `false`.
     pub(super) fn is_game_session(&self) -> bool {
         self.restore_over_game
             || self.full_screen_game.is_some()
@@ -3182,8 +3166,8 @@ struct State {
     last_hidden_scan_clear: bool,
 }
 
-/// Cached Windows look & interaction settings shared across captures until a system broadcast
-/// invalidates them. Energy saver is checked live (~1 µs) so battery-saver flips apply at once.
+/// Windows appearance, interaction and energy saver settings cached across captures
+/// until a system broadcast invalidates them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SystemLook {
     dark: bool,
@@ -3964,7 +3948,7 @@ impl Overlay {
             return;
         }
         // Single foreground guard before accepting any game-routed hook key:
-        // - Ordinary desktop sessions (`!needs_bound_guard()`) run directly as in 20f6f5e.
+        // - Ordinary desktop sessions (`!needs_bound_guard()`) run directly.
         // - Game sessions verify worker slots (readiness first, then observations) and live
         //   foreground: Foreign cancels immediately, Unknown permits Esc only.
         if state.needs_bound_guard() && !state.guard_game_input(is_escape) {
@@ -4493,9 +4477,6 @@ impl Overlay {
     }
 }
 
-/// Whether input (keys, buttons, moves, raw input) waits in this thread's queue: the high
-/// word of `GetQueueStatus` (the types in the queue now). The loop's waits use
-/// `MWMO_INPUTAVAILABLE`, so the "new input" state this call clears changes none of them.
 /// The window with the keyboard focus on this thread, 0 for none.
 fn focus_now() -> isize {
     // SAFETY: a plain query of this thread's focus.
@@ -4512,6 +4493,9 @@ fn set_focus(hwnd: isize) {
     };
 }
 
+/// Whether input (keys, buttons, moves, raw input) waits in this thread's queue: the high
+/// word of `GetQueueStatus` (the types in the queue now). The loop's waits use
+/// `MWMO_INPUTAVAILABLE`, so the "new input" state this call clears changes none of them.
 fn input_waiting() -> bool {
     // SAFETY: a plain query of this thread's queue.
     let status = unsafe { GetQueueStatus(QS_INPUT) };
@@ -5550,7 +5534,7 @@ impl State {
             } else {
                 focus_window.is_some_and(|hwnd| (self.take_foreground)(hwnd.0 as isize))
             };
-            // Ordinary desktop opens (`!over_game && !game_check_unverified`) follow 20f6f5e:
+            // Ordinary desktop opens (`!over_game && !game_check_unverified`):
             // `activated_in_show` or `sync_took_focus` sets `had_focus` and releases any clip
             // directly with zero extra `bound_check_with` / `owns_window` work. Unverified game
             // hints decline acquisition completely. Over a verified game, confirmation re-verifies
@@ -6179,8 +6163,6 @@ impl State {
         }
     }
 
-    /// Makes ahead, on the bar's monitor, what the menu's and the toolbar's first frames
-    /// need ([`prepare_overlay_with`]). Paints nothing.
     /// A tool flyout is about to open (it shows, its opening has not started): what its
     /// frames need is made now, on each window it shows on, so the first frame of its
     /// opening comes without a hitch and the opening's clock starts after it.
@@ -6229,6 +6211,8 @@ impl State {
         }
     }
 
+    /// Makes ahead, on the bar's monitor, what the menu's and the toolbar's first frames
+    /// need ([`prepare_overlay_with`]). Paints nothing.
     fn prepare_bars(&mut self) -> Result<(), WinError> {
         let Some(s) = &self.session else {
             return Ok(());
@@ -6520,7 +6504,7 @@ impl State {
     /// activation that should have brought it did not, [`State::on_foreground_done`]): the focus
     /// goes to that window, as the helper's answer once did at once.
     ///
-    /// Ordinary desktop sessions follow `20f6f5e` directly with zero `owns_window` or worker
+    /// Ordinary desktop sessions skip both `owns_window` and worker
     /// slot checks. Game sessions verify worker slots (readiness first, observations second)
     /// and classify the fresh foreground sample through [`State::bound_check_with`] BEFORE
     /// checking keyboard focus so a mid-tick foreign switch cancels immediately and revokes
@@ -6593,7 +6577,7 @@ impl State {
                 .is_some_and(|e| e.session.is_game_session())
             || self.exit_restore_pending.is_some();
         if !game_active {
-            // Ordinary desktop (20f6f5e): wait up to FOREGROUND_HELPER_WAIT for a desktop
+            // Ordinary desktop: wait up to FOREGROUND_HELPER_WAIT for a desktop
             // helper Show; past that, drop pending (never queueing into cancelled_foreground)
             // and let watch_step decide so desktop sessions never get stuck.
             let Some((activation, had_focus, shown_over, shell)) = self
@@ -6917,28 +6901,8 @@ impl State {
         self.is_overlay_hwnd(hwnd) || (hwnd != 0 && (self.owns_window)(hwnd))
     }
 
-    /// Single foreground guard: classifies `now_fg` against `bound_hwnd` once.
-    ///
-    /// Every decision point that commits state over a game MUST route through this guard
-    /// (directly or via [`State::bound_check`], [`State::guard_game_input`],
-    /// [`State::guard_commit_result`], or [`State::confirm_foreground_ownership_with`]):
-    ///
-    /// 1. Open / freeze / post-show (`State::show` pre-show and post-`SetWindowPos`)
-    /// 2. Accepting game-routed input (`Overlay::on_hook_key`, `State::on_key`,
-    ///    `State::on_down`, `State::on_up`, `State::on_right_down`, `State::on_middle_down`,
-    ///    `State::on_wheel`)
-    /// 3. Committing a result (`State::close_as` for non-Cancelled results,
-    ///    `State::finish_instant_record`, `State::finish_held`,
-    ///    `State::finish_record_handoff`, `State::start_recording`)
-    /// 4. Running the refusal action (`State::finish_promote_refused`)
-    /// 5. Promotion, retry, watch, and helper replies (`State::promote_to_focused`,
-    ///    `State::focus_moved`, `State::on_foreground_done`,
-    ///    `State::repair_cancelled_foreground`)
-    /// 6. Restore and hide (`State::restore_foreground_if_ours` via `start_exit` and `hide`,
-    ///    `State::hand_back_if_ours`)
-    /// 7. Releasing the clip & marking focused (`State::confirm_foreground_ownership_with`,
-    ///    `State::confirm_foreground_ownership`, `State::finish_promote_succeeded`,
-    ///    `State::on_shell_timer`, `WatchStep::Retake`, `WatchStep::Stay`)
+    /// Classifies `now_fg` as the bound game, a Facet window, a foreign window or
+    /// unknown. Every foreground decision in a game session must use this guard.
     pub(super) fn bound_check_with(&self, bound_hwnd: isize, now_fg: isize) -> BoundForeground {
         #[cfg(any(debug_assertions, test))]
         self.bound_guard_checks
@@ -6999,7 +6963,7 @@ impl State {
     /// True when the open session requires live foreground verification before accepting
     /// game-routed input or committing a result. Returns `false` on ALL ordinary desktop
     /// sessions (whether focused, waiting on a desktop helper, or unfocused after timeout) so
-    /// desktop input and commits follow `20f6f5e` with zero extra foreground reads.
+    /// desktop input and commits need no extra foreground reads.
     pub(super) fn needs_bound_guard(&self) -> bool {
         self.has_unresolved_foreground_job()
             || self.session.as_ref().is_some_and(Session::is_game_session)
@@ -7717,7 +7681,7 @@ impl State {
         {
             return false;
         }
-        // Rule 4: any newer foreground acquisition immediately invalidates queued repairs or
+        // Any newer foreground acquisition immediately invalidates queued repairs or
         // restores so a stale restore can never undo the new take.
         self.restore_gate.cancel();
         self.foreground_generation = self.foreground_generation.wrapping_add(1).max(1);
@@ -8010,7 +7974,7 @@ impl State {
         self.recycle_take_reply(p.reply);
     }
 
-    /// Ordinary desktop `Show` helper completion (`20f6f5e` behaviour): 1 foreground read and
+    /// Ordinary desktop `Show` helper completion: 1 foreground read and
     /// 0 `owns_window` lookups when the helper succeeded; inline `take_foreground` fallback if
     /// the helper did not put the overlay in front; restores `shown_over` if the session ended
     /// before the reply arrived. Strictly fenced by `session_id`.
@@ -8041,7 +8005,7 @@ impl State {
             return;
         }
         // In front already: the activation on its way gives the focus, no `SetFocus` here
-        // (matching 20f6f5e: 1 foreground read, 0 `owns_window` lookups).
+        // (1 foreground read, 0 `owns_window` lookups).
         let in_front = set && (self.foreground)() == p.target.0 as isize;
         let had_focus = in_front || (self.take_foreground)(p.target.0 as isize);
         if had_focus {
@@ -8070,7 +8034,7 @@ impl State {
             return;
         }
         let waited_ms = snip_capture::ms(p.since.elapsed());
-        // Principle 2: the worker's reply is the single source of truth for what happened
+        // The worker's reply is the single source of truth for what happened
         // during the job. ANY foreign observation cancels immediately with no result and
         // permanently revokes restore permission.
         if let Some(reply) = &worker_reply
@@ -8328,7 +8292,7 @@ impl State {
                             );
                             return;
                         }
-                        // Principle 3: refusal action runs ONLY on a final worker reply
+                        // Run the refusal action only on a final worker reply
                         // confirming the bound game owned foreground throughout with nothing
                         // foreign or unknown seen, immediately revalidated on the UI thread.
                         if let Some(refusal) =
@@ -8465,7 +8429,7 @@ impl State {
         current: isize,
     ) -> bool {
         if !session.is_game_session() {
-            // Ordinary desktop (20f6f5e): direct synchronous restore with zero game guard
+            // Ordinary desktop: direct synchronous restore with zero game guard
             // lookups or worker-slot checks.
             if session.activation != Activation::Focused && !session.had_focus {
                 return false;
@@ -9204,7 +9168,7 @@ impl State {
         }
         self.redraw();
         if run_post_show {
-            // Rule 6: release any cursor clip ONLY through the single confirmed-ownership
+            // Release any cursor clip only through the single confirmed-ownership
             // path AFTER `self.redraw()`.
             if self.session.as_ref().is_some_and(|s| s.had_focus) {
                 let _ = self.confirm_foreground_ownership(None);
@@ -9996,14 +9960,6 @@ impl State {
         }
     }
 
-    /// The pointer moved to `p`; `button_down` is whether the main button is held (MK_LBUTTON).
-    /// When its handling began is kept meanwhile ([`State::move_at`]), for the log of the
-    /// frames it presents.
-    ///
-    /// In Window mode with no button held, the move is taken where the pointer is now (the
-    /// message's position may be older than what the compositor's clock last read, and
-    /// would bring back the highlight before it), and the pointer is watched on the
-    /// compositor's clock from here while it keeps moving ([`State::watch_pointer`]).
     #[cfg(test)]
     fn on_move(&mut self, p: Point, button_down: bool) {
         self.on_move_with_ctrl(p, button_down, None);
@@ -10019,6 +9975,14 @@ impl State {
         self.on_move_handled(p, button_down, msg_ctrl, Instant::now());
     }
 
+    /// The pointer moved to `p`; `button_down` is whether the main button is held (MK_LBUTTON).
+    /// When its handling began is kept meanwhile ([`State::move_at`]), for the log of the
+    /// frames it presents.
+    ///
+    /// In Window mode with no button held, the move is taken where the pointer is now (the
+    /// message's position may be older than what the compositor's clock last read, and
+    /// would bring back the highlight before it), and the pointer is watched on the
+    /// compositor's clock from here while it keeps moving ([`State::watch_pointer`]).
     fn on_move_handled(
         &mut self,
         p: Point,
@@ -12000,13 +11964,9 @@ impl State {
                     continue;
                 }
                 w.immediate_cooldown_until = None;
-                // Hover late-latching only applies to `marks` swap-chain frames (`w.marks_waiting`):
-                // presenting to the swap chain early in the refresh spends its single frame credit,
-                // whereas DComp-only zone flights (`!w.marks_waiting`, paced on `clock_signalled`)
-                // only commit visual properties and can be overwritten immediately on a crossing
-                // for the exact same compositor frame. Holding DComp-only commits behind the latch
-                // timer buys zero latency and shrinks compositor headroom to ~1.5 ms, causing
-                // intermittent missed refreshes in `zones hover fast` and `window sweep fast`.
+                // Latch only swap-chain frames. Presenting early spends the single frame credit.
+                // A DComp-only commit can still be replaced in the same compositor frame, so
+                // delaying it only leaves less time to meet the refresh deadline.
                 if let Some(margin) = latch_margin
                     && w.stale
                     && w.marks_waiting

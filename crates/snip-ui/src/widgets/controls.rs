@@ -230,8 +230,7 @@ fn knob_geometry(t: f32, grow: f32, stretch: f32) -> (f32, f32, f32) {
     (width, height, centre_x)
 }
 
-/// Lightweight single-channel scalar animation stored inside consolidated widget slots
-/// (zero extra GPUI entities per channel, smooth mid-flight retargeting, zero updates at rest).
+/// A scalar animation in a widget slot that can change target mid-flight.
 #[derive(Clone, Copy)]
 struct AnimF32 {
     from: f32,
@@ -304,8 +303,7 @@ fn linear_at(t: f32) -> f32 {
     t
 }
 
-/// Consolidated per-[`Toggle`] GPUI state: replaces 8 separate keyed entities (`knob`,
-/// `on-fade`, `grow`, `stretch`, `greyed`, `focus`, `hover`, `pressed`) with 1 keyed slot.
+/// One keyed GPUI slot holds each [`Toggle`]'s state and animations.
 struct ToggleSlot {
     focus: Option<FocusHandle>,
     hovered: bool,

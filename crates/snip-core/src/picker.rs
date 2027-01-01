@@ -11,16 +11,8 @@
 //! waiting), and each move then copies its pixels from memory. No move waits for the whole
 //! desktop: until it is in, a move reads the 11 × 11 pixels around its point.
 //!
-//! Opened by its own key ([`Picker::by_key`]) the picker opens with the overlay, the
-//! pointer already on the pixel wanted: the 11 × 11 pixels around it are read first. With
-//! no dim to ride, its magnifier fades in over 83 ms where it first appears
-//! ([`snip_render::LOUPE`]), so the first frame does not wait for them: the magnifier
-//! appears at the frame they come in by (with "Animation effects" off, they are waited for
-//! and it shows in the first frame). The whole desktop is read once that first frame is
-//! out ([`Picker::presented`]). Until the pointer-free picture is in, the magnifier shows
-//! the first one, which may hold the pointer right under it; when it comes the pixels are
-//! read again ([`Picker::reread`]; the whole desktop's only from then), and a pick before
-//! then waits for it.
+//! For the shortcut, see [`Picker::by_key`]. It reads the pixels around the pointer
+//! first and defers the full desktop read until after the first frame.
 //!
 //! The editor shows the same bar for its colour picker; the functions at the end run it in
 //! both windows.

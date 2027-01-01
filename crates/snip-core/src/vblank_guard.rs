@@ -1,42 +1,22 @@
 //! A drag's frame goes out just after a display refresh, never in the last moments before
 //! one.
 //!
-//! A drag's frames are painted when the swap chain's frame signal comes, which follows the
-//! desktop compositor's clock: normally 0.4 to 0.6 ms after a refresh, so the present has
-//! the whole refresh to reach the compositor. That clock drifts against the display's
-//! refreshes now and then: over a few hundred milliseconds the compositor starts its frames
-//! up to 0.7 ms earlier (its frame start to the refresh it aims at grows from 4.1 to 4.8 ms
-//! at 240 Hz), and the signal, with snip's present 0.3 ms after it, then lands in the last
-//! half millisecond before a refresh. About one in five of those frames was shown a refresh
-//! late (`cargo xtask smooth --no-recorder`, 2026-11-28, from each frame's swap chain
-//! statistics: 100 such presents, 20 shown late, in 5 of 14 long slow drags, none outside
-//! that last half millisecond; snip answered every signal within 0.3 ms). Waiting until
-//! just past that refresh, then reading the pointer again, put every frame on time (0 of
-//! 552 held frames late, 0 missed refreshes mid-drag in 6 drags), and the pointer each
-//! frame shows is newer, not older, for the wait. The guard is on the signal, the present
-//! comes about 0.3 ms after it: a signal 0.51 ms before a refresh, let through by a
-//! 0.5 ms guard, presented 0.24 ms before it and was shown late.
+//! On a fixed-rate display, predict the next refresh from the window's swap chain
+//! statistics (`SyncQPCTime` and refresh count). If a drag's frame signal arrives
+//! less than 1.6 ms before that refresh ([`GUARD_US`]), wait until 0.1 ms past it
+//! ([`PAST_US`]) and read the pointer again before painting.
 //!
-//! The refreshes come from the window's own swap chain statistics (`SyncQPCTime`, the
-//! refresh a present was shown at, and the running refresh count), sampled after each of
-//! the drag's frames: the period is measured between two samples, so a monitor at any rate
-//! is followed by its own refreshes.
+//! At 240 Hz the signal normally arrives 0.4 to 0.6 ms after refresh, but the
+//! compositor's clock can drift earlier by 0.7 ms. Presents in the last 0.5 ms
+//! can miss a refresh. The guard starts at the signal, about 0.3 ms before
+//! present. Even signals just outside 0.8 ms can lead to late frames, hence
+//! the 1.6 ms margin.
 //!
-//! The guard was widened from 0.8 to 1.6 ms: frames signalled just outside
-//! 0.8 ms were still shown late now and then. Over the eleven long slow drags of
-//! `cargo xtask smooth`, four runs each: 9, 13, 13 and 11 late frames at 0.8 ms, 8, 8, 8 and
-//! 9 at 1.6 ms (1.2 ms: 14 and 12); about 0.2 % of a drag's frames wait a refresh for it.
-//!
-//! A display in variable refresh (FreeSync and the like) has no refreshes to wait for: it
-//! refreshes when a frame comes. There a drag's frames that wait for the frame signal wait
-//! for a refresh the previous frame brought, so the refresh, the signal and the frames chase
-//! one another at their own pace, slower than the mouse: in logs of 2026-11-29 a
-//! 125 Hz drag at 4K 240 Hz ran at 88 frames/s (median; 117 at most, against 120 and 147 at
-//! the fixed rate), the display refreshing every 8.8 to 9.6 ms (once 15 ms), while 1000 Hz
-//! moves kept 235 Hz. The clock tells such a display by its refreshes, measured clearly longer than the
-//! monitor's own rate ([`VARIABLE_ABOVE`]); then the guard waits for nothing, and a
-//! move presents its frame at once when the swap chain can take it
-//! ([`VblankClock::input_frame_due`]), so the display follows the mouse.
+//! With variable refresh, waiting for the previous frame's signal can slow a
+//! drag below the mouse report rate. Three consecutive periods more than 5%
+//! above nominal ([`VARIABLE_AFTER`], [`VARIABLE_ABOVE`]) disable the guard.
+//! [`VblankClock::input_frame_due`] then lets a move present as soon as the swap
+//! chain is ready and a nominal period has elapsed since the last present.
 
 use std::sync::OnceLock;
 

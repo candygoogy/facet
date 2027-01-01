@@ -86,7 +86,6 @@ const HINT_STROKE_DARK: [u8; 4] = [0, 0, 0, 0x33];
 const HINT_STROKE_LIGHT: [u8; 4] = [0, 0, 0, 0x0f];
 /// Where a hint sits from the pointer's hot spot, in DIPs: its left edge 2 right of it, its top
 /// below the arrow pointer the overlay shows there.
-/// TODO(F8 observe): snip's own.
 const HINT_RIGHT_DIP: f32 = 2.0;
 const HINT_BELOW_DIP: f32 = 22.0;
 /// The average advance of a Caption character, in DIPs, when the text could not be
@@ -1310,8 +1309,7 @@ mod tests {
                         dim,
                         hole,
                     };
-                    // Pre-populate exact `tip.rect` surface so `p.acrylic` uses exact rect,
-                    // then paint via a fresh `Backdrop` with `crumb_backdrop_area` bypassed:
+                    // Cache `tip.rect` in `b_exact` so painting the hint reuses that surface.
                     let exact_radius = dip_to_px(HINT_RADIUS_DIP, scale) as f32;
                     assert!(p.acrylic(
                         &u_exact,
@@ -1322,7 +1320,6 @@ mod tests {
                         bar_sigma,
                     ));
                     p.clear([0, 0, 0, 0]);
-                    // Because `b_exact` already holds exact `tip.rect`, containment hit reuses it!
                     paint_hint_with(
                         &mut p,
                         &tip,

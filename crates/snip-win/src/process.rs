@@ -229,7 +229,7 @@ mod liveness_tests {
     use super::*;
     use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
 
-    /// Re-review N3: a process that cannot be opened is not taken as ended.
+    /// A process that cannot be opened is not taken as ended.
     #[test]
     fn a_process_that_cannot_be_opened_is_not_taken_as_ended() {
         assert_eq!(liveness_of(Ok(false)), Liveness::Running);

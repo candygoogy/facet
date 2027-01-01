@@ -1577,8 +1577,8 @@ fn monitor_of(window: HWND) -> Option<Rect> {
 }
 
 /// Brings `hwnd` to the foreground and gives it the keyboard focus, by attaching to the
-/// input of the current foreground window's thread for the moment (the method that passed
-/// on 2026-11-07). Call it on the thread that owns `hwnd`. True when `hwnd` is the
+/// input of the current foreground window's thread for the moment.
+/// Call it on the thread that owns `hwnd`. True when `hwnd` is the
 /// foreground window afterwards.
 pub fn take_foreground(hwnd: isize) -> bool {
     try_foreground(hwnd).ours
@@ -2068,7 +2068,7 @@ pub struct ForegroundRequest {
     /// True for sessions bound to a verified full-screen game (overlay game Show/Promote or
     /// editor over a full-screen game): runs the fail-closed pre-check, backoff, settle, and
     /// observation-logging path. False for ordinary desktop opens, which run the lightweight
-    /// single-shot 20f6f5e switch off the UI thread with no backoff, settle sleep, or reply
+    /// single-shot switch off the UI thread with no backoff, settle sleep, or reply
     /// locking.
     pub over_game: bool,
 }
@@ -2171,7 +2171,7 @@ fn run_foreground_helper_job(
     use std::time::{Duration, Instant};
     let target = req.hwnd;
     if !req.over_game {
-        // Ordinary desktop (20f6f5e): single-shot switch off the UI thread with no backoff
+        // Ordinary desktop: single-shot switch off the UI thread with no backoff
         // retries, no settle sleep, and no reply-slot locking; still fences cancelled or
         // hidden sessions so a late completion never steals focus from a newer capture.
         if !req.token.is_live() || !ops.is_window_visible(target) {
@@ -2904,8 +2904,8 @@ impl Drop for TestForegroundHelper {
 /// thread so the thread that owns `hwnd` keeps painting while the program in front lets
 /// go. Windows grants the foreground per process, so the helper has the UI thread's right.
 ///
-/// Ordinary desktop requests (`!req.over_game`) run a lightweight single-shot switch (matching
-/// 20f6f5e) without backoff, settle sleeps, or reply-slot locking. Game requests
+/// Ordinary desktop requests (`!req.over_game`) run a lightweight single-shot switch
+/// without backoff, settle sleeps, or reply-slot locking. Game requests
 /// (`req.over_game`) run the fail-closed pre-check, backoff, settle, and observation-logging
 /// path. If the active worker is stalled on a cancelled or timed-out OS call, new requests
 /// move to a fresh worker rather than queueing behind the stall.

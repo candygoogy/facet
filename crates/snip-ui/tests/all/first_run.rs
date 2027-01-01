@@ -300,7 +300,7 @@ fn keyboard_focus_reveals_the_last_choice_on_a_short_screen(cx: &mut TestAppCont
     assert!(!read(&path).shortcuts.always_win_shift_s);
 }
 
-/// W1: the page fits its window without scrolling, with the offer's hint folded out, both
+/// The page fits its window without scrolling, with the offer's hint folded out, both
 /// with recording's key row and without it.
 #[gpui::test]
 fn the_page_fits_its_window_without_scrolling(cx: &mut TestAppContext) {

@@ -24,9 +24,9 @@
 //! A connection carries one request and one reply, then closes. A client that has not sent
 //! its whole request within [`REQUEST_TIME`] is dropped; a request that does not decode is
 //! dropped with no reply. Dropped connections are logged: the first at once, then at most
-//! one line a minute with a count. Each connection is served on a thread of its own, at
-//! most [`MAX_CONNECTIONS`] at once, with overlapped I/O, so every wait has a deadline and
-//! [`Server::stop`] ends it.
+//! one line a minute with a count. A worker pool serves up to [`MAX_CONNECTIONS`]
+//! connections at once. Overlapped I/O gives every wait a deadline and lets
+//! [`Server::stop`] end it.
 
 use std::collections::VecDeque;
 use std::io::Read;
@@ -1387,7 +1387,7 @@ fn random_part() -> String {
 }
 
 /// The listener's thread: waits for a client on one instance, makes the next instance,
-/// then hands the connection to a thread of its own.
+/// then hands the connection to the worker pool.
 fn listen_loop(shared: &Arc<Shared>, first: OwnedHandle) {
     let event = match new_event() {
         Ok(e) => e,

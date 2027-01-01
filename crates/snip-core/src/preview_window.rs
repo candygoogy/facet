@@ -14,24 +14,12 @@
 //! and press (its buttons blend over 83 ms, [`PreviewLooks`]), each time at the next frame;
 //! its motion only fades and moves the window ([`transient::Placement`]).
 //!
-//! A capture's overlay about to show over the card takes its window above its own and has
-//! the card leave there ([`Preview::cover`]): the overlay's frozen picture leaves it out, so
-//! it would vanish under the overlay's first frame.
+//! [`Preview::cover`] lets the card leave above a new overlay. [`Preview::show`]
+//! handles replacement, and [`picture_later`] prepares the picture on a worker
+//! so the toast can animate. [`take_picture`] accepts the result.
 //!
-//! A newer card takes the place of one still showing ([`Preview::show`] with the old one):
-//! the window stays where it is (its bottom edge, should its height change), at the opacity
-//! it has, with no second entrance; once the new picture is made the content cross-fades
-//! over 83 ms on decelerate, and the stay starts again (PrtScn's card too). A card that is
-//! leaving (clicked, or lent to a capture's overlay) is not taken: it plays its leave to the
-//! end under the new card, which enters in another window. While it moves or has something to repaint,
-//! [`Preview::frame_waits`] gives the compositor clock's handle ([`transient::FrameClock`])
-//! for the owner's message loop to wait on, and [`Preview::on_frame`] makes the frame. It
-//! lives on the thread that made it, which must run a message loop.
-//!
-//! The picture is cut and scaled from the capture on a worker thread ([`cover`] reads every
-//! pixel of a 4K capture), so showing the card does not hold up the toast's animation; it
-//! appears a few frames into the entrance, while the card is still nearly transparent, and
-//! fades in over 83 ms on decelerate as a newer card's content does, should it come late.
+//! The creating thread must run a message loop using [`Preview::frame_waits`]
+//! and [`Preview::on_frame`] to drive motion and repaints.
 //!
 //! A screen recording's card ([`Preview::show_clip`]) is the same window with
 //! the recording layout; its picture is the helper's thumbnail, read from its PNG file and

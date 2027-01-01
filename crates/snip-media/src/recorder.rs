@@ -1743,9 +1743,7 @@ struct MadeWriter(VideoWriter);
 // the writer is moved, never shared: one thread uses it at a time.
 unsafe impl Send for MadeWriter {}
 
-/// The frame thread: prepares the source and the writer, reports ready, runs the recording,
-/// then remuxes and writes the thumbnail (at the same time).
-/// Where the frame thread's part of [`Armed::prepare`] went, in ms, for the line
+/// Where the frame thread's part of [`Recorder::prepare`] went, in ms, for the line
 /// `recording prepared`: the capture opened, the encoder made (on its own thread meanwhile),
 /// the capture primed until the encoder was there.
 #[derive(Debug, Clone, Copy, Default)]
@@ -1775,6 +1773,8 @@ fn check_recording_name(path: &Path) -> Result<(), MediaError> {
     }
 }
 
+/// The frame thread prepares the source and writer, reports ready and runs the recording.
+/// At Stop it remuxes the clip while a worker writes the thumbnail.
 fn frame_thread(
     device: ID3D11Device,
     job: RecordJob,
@@ -2787,7 +2787,7 @@ mod tests {
         );
     }
 
-    /// M2: a change captured just before the start but handed over only after the frames
+    /// A change captured just before the start but handed over only after the frames
     /// waiting at the start were taken: newer than frame 0, so it goes in next (slot 1),
     /// and it is the frame repeated at Stop.
     #[test]
@@ -3317,7 +3317,7 @@ mod tests {
         );
     }
 
-    /// Bug 1: a final audio write failing with DiskFull or Disk after a user stop (both in
+    /// A final audio write failing with DiskFull or Disk after a user stop (both in
     /// the post-stop SoundDone wait loop and in take_messages right after Stop) must not be
     /// lost into a generic encoder error when zero video samples were written.
     #[test]
@@ -3515,7 +3515,7 @@ mod tests {
         assert!(matches!(ended, Err(MediaError::DiskFull)), "{ended:?}");
     }
 
-    /// Bug 2: a user-stopped partial clip (>=1 submitted video sample) whose Finalize fails
+    /// A user-stopped partial clip (>=1 submitted video sample) whose Finalize fails
     /// because the disk filled or writing failed is kept, and its reason must reflect
     /// DiskFull / WriteFailed rather than staying StopReason::User.
     #[test]
@@ -3576,7 +3576,7 @@ mod tests {
         }
     }
 
-    /// Bug 4: a generic last-frame failure must not mask a more specific DiskFull or Disk
+    /// A generic last-frame failure must not mask a more specific DiskFull or Disk
     /// error from finalization, and an earlier DiskFull must not be masked by a later generic
     /// encoder error.
     #[test]

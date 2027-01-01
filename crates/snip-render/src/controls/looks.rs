@@ -134,7 +134,7 @@ pub fn row_pace(from: ControlState, to: ControlState) -> Duration {
 }
 
 /// How long a segmented control's raised thumb takes to glide to the segment chosen: the
-/// motion table's 250 ms on [`open`], as the capture bar's Photo/Video pill and the
+/// motion table's 250 ms on [`glide`], as the capture bar's Photo/Video pill and the
 /// windows' segmented control ([`segment_glide`]).
 pub const SEGMENT_GLIDE: Duration = Duration::from_millis(table::NORMAL_MS);
 

@@ -3890,7 +3890,7 @@ mod tests {
         }
     }
 
-    /// Failing-first test: under VRR/DRR, zooming, animated hover/leave, and animated close hold
+    /// Under VRR/DRR, zooming, animated hover/leave, and animated close hold
     /// a timed compositor clock boost (`motion_boost`) and drop it cleanly on timer expiry, hide,
     /// close completion, park, and reset (zero idle boosts or timers); on a fixed-rate desktop,
     /// none of them acquires a boost or arms `TIMER_BOOST`.
@@ -4018,7 +4018,7 @@ mod tests {
         assert!(!s.has_motion_boost(), "reset must drop motion_boost");
     }
 
-    /// Failing-first test: a smooth zoom burst under VRR must arm `TIMER_BOOST` once and
+    /// A smooth zoom burst under VRR must arm `TIMER_BOOST` once and
     /// extend via `boost_extended` rather than resetting the Win32 timer on every changed step.
     #[test]
     fn pin_zoom_burst_does_not_reset_boost_timer_on_every_step() {
@@ -4052,7 +4052,7 @@ mod tests {
         );
     }
 
-    /// Failing-first test: moving a pin at identical DPI from a 60 Hz monitor to a 240 Hz
+    /// Moving a pin at identical DPI from a 60 Hz monitor to a 240 Hz
     /// monitor (no `WM_DPICHANGED` or `WM_DISPLAYCHANGE`) must invalidate `PinBoostGate`'s
     /// cached nominal period and fixed-zoom skip counter so VRR stretching (e.g. 90 Hz /
     /// 11.1 ms, which is faster than 60 Hz's 16.67 ms) is detected on the 240 Hz monitor.
@@ -4181,7 +4181,7 @@ mod tests {
         assert!(!s.has_motion_boost());
     }
 
-    /// Failing-first test (Astra geometry repro): a 400 px wide pin starting at `[1705, 2105)`
+    /// A 400 px wide pin starting at `[1705, 2105)`
     /// across an equal-DPI monitor boundary at `x = 1920` (left: fixed 60 Hz, right: 240 Hz
     /// stretched to 90 Hz) zoomed out around pointer `x = 2005` sets `Placed.screen` to the
     /// right monitor on step 1 while the window's largest area is still on the left (~1914),
@@ -4269,7 +4269,7 @@ mod tests {
             (pins, hwnd, s)
         };
 
-        // Part 1: Astra's exact unseeded 2-notch geometry repro.
+        // Part 1: Two zoom steps cross the boundary without seeding the boost cache.
         let (_pins1, hwnd1, s1) = setup_two_mon_pin();
         assert_eq!(s1.lookup_monitor(hwnd1), 1);
 

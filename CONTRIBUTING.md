@@ -41,7 +41,7 @@ Timing numbers count only from a run you start yourself, from your own terminal,
 - `cargo fmt` and clippy with the workspace lints, no warnings.
 - No `unwrap`, `expect` or `panic!` in product code (tests may use them). Every error is handled or reported.
 - `unsafe` only in the crates that call Windows, wrapped in safe functions, with a comment on each block saying why it is sound.
-- Logic lives in the pure crates (`snip-geometry`, `snip-draw`, `snip-text`, `snip-settings`) wherever it can, where it is easy to test.
+- Logic lives in the pure crates (`snip-geometry`, `snip-draw`, `snip-text`) wherever it can, where it is easy to test.
 - Tests come with the change: one focused test for each fix, deterministic rather than timing-based. Picture tests compare against the reference pictures in `crates/snip-render/tests/pictures/`.
 - Every element that appears or disappears animates, and all animation stops when Windows' "Animation effects" setting is off.
 - Text a person reads uses the typographic apostrophe (’), which a test checks.

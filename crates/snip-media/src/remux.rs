@@ -1,4 +1,4 @@
-//! At Stop: the fragmented MP4 rewritten as a plain MP4 (D6). Only the container changes; the
+//! At Stop the fragmented MP4 becomes a plain MP4. Only the container changes. The
 //! encoded video and sound stay as they are. The file is finished in place when it is one
 //! Facet's recorder wrote ([`crate::finish`]: the index only, the samples never move), else
 //! copied whole through Media Foundation into a new file.

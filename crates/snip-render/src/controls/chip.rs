@@ -15,7 +15,7 @@ use super::tooltip::{Tooltip, tooltip_below};
 use super::{Control, ControlId, ControlState, CopyFade, paint_copy_glyph};
 use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT, Under};
 
-// Sizes in DIPs, on the 4-DIP grid. TODO(F8 observe): Snipping Tool's QR chip.
+// Sizes in DIPs, on the 4-DIP grid.
 /// The chip's height (the markup toolbar's) and its padding round the buttons: buttons are
 /// 32 high, WinUI's standard button height.
 const HEIGHT: f32 = 48.0;

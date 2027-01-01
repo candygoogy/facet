@@ -1294,7 +1294,7 @@ struct SaveJob {
     target: SaveTarget,
     /// A pinned capture's pin, saved as PNG: it takes the file's bytes as its own PNG as
     /// soon as they are encoded, before the file is written, instead of encoding the same
-    /// picture again (C3, [`App::pin_png_made`]).
+    /// picture again ([`App::pin_png_made`]).
     pin: Option<PinId>,
 }
 
@@ -1833,12 +1833,12 @@ struct LastCapture {
     /// When the picture reached the clipboard, for the notification's log; taken by the
     /// first notification.
     copied_at: Option<Instant>,
-    /// The clipboard's PNG of the picture, once made, for its kept capture (C3): only while
+    /// The clipboard's PNG, retained only while
     /// Windows notifications may keep it.
     clip_png: Option<snip_output::ClipPng>,
 }
 
-/// What becomes of a delivered capture's file (read with "clipboard first"). The overlay delivers a capture on release with Quick markup off, and on Copy or
+/// The overlay delivers a capture on release with Quick markup off, and on Copy or
 /// Save as with it on (Esc delivers nothing), so an auto-save is written at capture time
 /// or at copy time, of the picture as delivered: Quick markup's drawing painted in, the
 /// same picture that goes to the clipboard. Later edits in the editor reach a file only
@@ -1889,7 +1889,7 @@ struct EditorFrom {
     file_coming: bool,
 }
 
-/// "Mark up" (or a click on the card,) on the card of `last`. This is the
+/// Choosing "Mark up" or clicking the card of `last`. This is the
 /// only way a PrtScn capture or a game's instant capture reaches the editor.
 fn editor_from_card(last: &LastCapture) -> EditorFrom {
     EditorFrom {
@@ -4594,8 +4594,7 @@ impl App {
                 }
                 continue;
             }
-            // A toast holds: the loop's timed wait ends at the hold's end (it once stayed
-            // until the next capture); a message may wake it before.
+            // Wake when the toast's hold ends unless a message wakes the loop sooner.
             if let Some(leave_at) = self.toast.as_ref().and_then(Toast::hold_ends_at) {
                 let ms = snip_render::window::hold_wait_ms(leave_at, Instant::now());
                 let wait = self.wait_messages(ms);
@@ -4970,13 +4969,11 @@ impl App {
 
     /// While a screenshot's copy runs and the overlay no longer needs the UI thread, makes
     /// its "copied" toast ready to show: painted and presented in its hidden window, with no
-    /// window call ([`Toast::stage`]), so it never holds up the clipboard's thread, whose
-    /// calls wait for the same window manager's lock as window calls (staging with them cost
-    /// the copy 0.4 ms on the screen, 2026-12-11). The clipboard's answer then names, places
-    /// and shows the window in one go. Only when no toast shows (one that
-    /// does may take the new one's place: [`Toast::show`]). On the screen it shows the toast
-    /// ~0.9 ms sooner with the clipboard unchanged (2026-12-11). A staged toast no longer
-    /// wanted (another capture, a failed copy, a different text) goes back to its slot, hidden.
+    /// window call ([`Toast::stage`]). Window calls would compete with the clipboard thread
+    /// for the window manager's lock. Once the clipboard answers, name, place and show
+    /// the toast together. Only stage when no toast is visible ([`Toast::show`]).
+    /// An unwanted toast (another capture, a failed copy or different text) stays hidden
+    /// and goes back to its slot.
     fn stage_toast(&mut self) {
         let capture = self.waiting.timing.as_ref().map(|d| d.capture);
         // Keep the request until the copy answers (the setting may change),
@@ -5537,8 +5534,7 @@ impl App {
     }
 
     /// Opens an editor window on `picture`, saved as `file` if it was, centred on the
-    /// monitor of `near` (the corner card's area). Each call opens its own window
-    /// (TODO: observe Snipping Tool's "Multiple windows").
+    /// monitor of `near` (the corner card's area). Each call opens its own window.
     pub fn open_editor(
         &mut self,
         picture: Arc<Bitmap>,
@@ -6225,8 +6221,8 @@ impl App {
         self.overlay.as_ref().is_some_and(Overlay::is_open)
     }
 
-    /// A capture holds the keys and the windows: the overlay is open, or a recording runs
-    ///. New settings wait for its end ([`App::apply`]).
+    /// The overlay or a recording holds the keys and windows until capture ends.
+    /// New settings wait until then ([`App::apply`]).
     fn capture_in_progress(&self) -> bool {
         self.capture_open() || self.recorder.active()
     }
@@ -7013,9 +7009,8 @@ impl App {
                 .ok()
                 .filter(|ms| ms.contains(&monitor))
                 .unwrap_or_else(|| vec![monitor]);
-            // Principle 6: positive live foreground check at the moment quiet game recording
-            // commits. If foreground moved away (null, another app, or Facet itself), fail
-            // closed without starting a recording.
+            // Start quiet recording only if the game still owns the foreground.
+            // A missing foreground window, another app or Facet itself cancels it.
             let live_fg = self.overlay.as_ref().map_or(0, Overlay::current_foreground);
             let game_is_ours = self
                 .overlay
@@ -7301,8 +7296,7 @@ impl App {
         }
         // So are the toast and the corner card: lent the same way, they leave there (the
         // toast over 83 ms as the capture bar takes its place, the card over 167 ms), the
-        // card for good, so a cancelled capture does not bring it back (screen session 13,
-        // 2026-12-11: the open no slower, confirm to clipboard 1.88-1.97 ms against 2.47-2.71).
+        // card for good, so a cancelled capture does not bring it back.
         if self.toast.is_some() || self.preview.as_ref().is_some_and(Preview::is_open) {
             let started = Instant::now();
             let owners = overlay.windows_for(frozen.layout());
@@ -8060,8 +8054,6 @@ impl App {
         }
     }
 
-    /// The picture of `r` is back: copies it without waiting for the clipboard, saves it
-    /// and has the toast and the card wait for the clipboard's answer.
     /// `bitmap`, read back for `region` (whose bounds are `bounds`), with Quick markup's
     /// drawing painted in and cut to the region. If that fails the device is recovered and
     /// the painting tried once more, and if that fails too nothing goes out
@@ -8153,6 +8145,8 @@ impl App {
         self.forget_finished_capture();
     }
 
+    /// Delivers the finished picture. For a clipboard copy, the toast and corner card
+    /// wait for the clipboard's answer while the file can be saved independently.
     fn on_read(&mut self, mut r: Reading, picture: Picture) {
         let Picture {
             bitmap,
@@ -10426,10 +10420,6 @@ impl App {
 
     // ---------- Settings ----------
 
-    /// Applies settings already flushed, read and parsed off the UI thread
-    /// ([`SettingsReloader::load`]). If Core queued a newer `write_setting` while the snapshot
-    /// was in flight, drops the stale snapshot and schedules a fresh off-thread reload instead
-    /// of reverting Core's newer in-memory choice.
     /// [`App::apply_reloaded_settings`] for the pipe, whose `Ok` means applied: false, with
     /// nothing done, when Core wrote a setting after `loaded` was read (read it again).
     pub(crate) fn apply_current_settings(&mut self, look: SettingsLook) -> bool {
@@ -10462,6 +10452,7 @@ impl App {
         order >= self.settings_look
     }
 
+    /// Apply the off-thread read or request a fresh one if a local write overtook it.
     pub(crate) fn apply_reloaded_settings(&mut self, look: SettingsLook) {
         if !self.is_newest_look(look.order) {
             info!("settings: an older look at the file came late; not used");
@@ -12085,7 +12076,6 @@ enum PinAction {
     Copy,
     /// Save as (Ctrl+S).
     SaveAs,
-    /// Open in editor.
     Edit,
     /// Zoom 100% (Ctrl+0).
     Zoom100,
@@ -12093,9 +12083,7 @@ enum PinAction {
     ZoomBy(i32),
     /// The opacity, in percent (the menu's slider).
     Opacity(u8),
-    /// Close.
     Close,
-    /// Close all pins.
     CloseAll,
     /// Open the pin's menu (the menu key).
     Menu,
@@ -14201,9 +14189,8 @@ mod tests {
         }
     }
 
-    /// The re-review of c56f28a: a hook installed again during a countdown (it starts with
-    /// nothing taken) takes Esc only again, and so does one installed after a while with
-    /// no hook at all.
+    /// A hook installed during a countdown starts with nothing taken and must take
+    /// Esc only, even after a gap with no hook.
     #[test]
     fn a_hook_installed_again_during_a_countdown_takes_esc_only_again() {
         let mut state = RoutingState::default();
@@ -14904,11 +14891,7 @@ mod tests {
         assert_eq!(overlay_full_screen_game(Some(&f11_browser)), None);
         assert_eq!(overlay_full_screen_game(None), None);
 
-        // Exercise the REAL `App::capture` caller: with `[recording] game_mode = false`,
-        // `App::capture` must still wire `overlay.set_full_screen_game(Some(Some(bounds)))`
-        // while keeping `full_screen_app` (quiet-game recording) `None`, and on a desktop open
-        // `App::capture` must pass `set_full_screen_open_check` so `State::show` makes zero
-        // duplicate `full_screen_check` calls.
+        // Check overlay game detection through `App::capture` with game recording mode off.
         const GAME_HWND: isize = 0x5101;
         const DESKTOP_HWND: isize = 0x5102;
         thread_local! {
@@ -15000,8 +14983,7 @@ mod tests {
             overlay.close_for_tests();
         }
 
-        // 2. Real `App::capture` on desktop: `State::show` must reuse App's pre-freeze check
-        //    (0 duplicate full_screen_check calls).
+        // 2. On the desktop, `State::show` must reuse the pre-freeze check by `App::capture`.
         app.prefix_warm.on_prefix(Instant::now());
         CAPTURE_IS_GAME.set(false);
         OVERLAY_FG.set(DESKTOP_HWND);
@@ -15026,7 +15008,7 @@ mod tests {
             overlay.close_for_tests();
         }
 
-        // 3. Principle 6: Win+Shift+R instant quiet game recording checks live foreground at
+        // 3. Win+Shift+R instant quiet game recording checks live foreground at
         //    commit time and cancels if foreground moved to null (0), another app, or Facet
         //    itself, while still committing when the verified game still owns foreground.
         app.settings.recording.enabled = true;
@@ -17909,7 +17891,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// C3 (a): a pinned capture's PNG auto-save hands the pin the very bytes it writes,
+    /// A pinned capture's PNG auto-save hands the pin the very bytes it writes,
     /// once, so the pin encodes nothing of its own; a JPEG save hands it nothing (the pin
     /// then encodes its PNG itself).
     #[test]
@@ -20071,7 +20053,7 @@ enabled = false
             }),
         };
 
-        // Principle 6: if live foreground moved to null (0) or another app before commit,
+        // If live foreground moved to null (0) or another app before commit,
         // quiet instant recording MUST fail closed and never start.
         thread_local! {
             static LIVE_FG: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
@@ -20735,7 +20717,7 @@ enabled = false
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Pass 5 Finding 1: Alt+Tab from a full-screen game to another application during the
+    /// Alt+Tab from a full-screen game to another application during the
     /// freeze must cancel cleanly before showing in both Focused (clipped) and Unfocused
     /// (unclipped) modes, never storing the foreign window as `shown_over`, never requesting
     /// foreground against it, and never routing hook keys over it.

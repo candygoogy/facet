@@ -263,9 +263,8 @@ impl Foot<'_> {
         // endpoints too, so one side cannot move the whole search above the card.
         // Once such a walk has gone up the whole side, the others start a little below
         // where it stopped instead of at the foot. They differ from a walk all the way up
-        // only where that one would have broken further down. Never below a walk the fill
-        // does not back: started above the card, a walk tells nothing, and with every walk
-        // there the card came out as tall as the text behind it ran (2026-12-17).
+        // only where that one would have broken further down. Only use a shortcut
+        // backed by the fill, or the next walk could start above the card.
         let foot = yl.max(yr);
         let sides = self.fill_sides((xl, yl), (xr, yr));
         // Keep the two highest. One can follow a letter, but the two outer
@@ -1952,9 +1951,8 @@ mod tests {
 
     /// Lines of light text behind, in nearly Start's shade, run up from just above Start to
     /// the header of the window behind and begin right at Start's left side, the first one
-    /// walked: that walk takes line after line for more of the card. The walks after it
-    /// then began above the card, where they told nothing, and none was left to say where
-    /// the card's own fill ends: the card came out up to that header, or not at all.
+    /// walked. Even if that walk follows the text, the others must find the top
+    /// of the card's own fill.
     #[test]
     fn light_text_above_the_side_walked_first_does_not_raise_the_card() {
         let (grid, screen, work, [main, phone]) = start_at_4k(|x, y| {

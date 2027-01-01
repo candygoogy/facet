@@ -709,7 +709,7 @@ impl FileRig<'_> {
                     return Ok(());
                 }
                 Some(false) if already_done && attempt < 3 => {
-                    // The 4K PNG finished before our thread placed the marker; retry once.
+                    // The 4K PNG beat the marker. Allow three attempts in all.
                     continue;
                 }
                 Some(false) => {

@@ -741,7 +741,6 @@ footer .brand {margin-right:1.3vw;font-size:22px}
   nav a:hover {color:var(--ink);background-color:color-mix(in srgb,var(--ink) 6%,transparent)}
 }
 .btn:active,.disc:active,.back:active,.transport button:active {transform:translateY(1px) scale(.98);transition-duration:.07s}
-/* The two captions share a grid cell on the picture. Neither changes its size. */
 .example .wrap > * {min-width:0}
 .example img {display:block;width:100%;height:auto;user-select:none;pointer-events:none}
 .about p {max-width:24em;font-size:clamp(1.0625rem,1.3vw,1.4375rem);margin-top:clamp(20px,2.1vw,36px)}

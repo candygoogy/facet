@@ -438,10 +438,8 @@ fn settings_window_opens_once_and_closing_it_ends_the_program() {
     assert!(first.0.wait().unwrap().success());
 }
 
-/// The soak's case: home, then settings through a second launch, which turns
-/// the same window to Settings; closing it ends the program by itself. Its check of the
-/// program's end was fooled by a handle to the ended process; this one waits on the process
-/// itself.
+/// A second launch turns the Home window to Settings. Wait on the original
+/// process itself to check that closing the window ends the program.
 #[test]
 #[ignore = "desktop: shows a window; run with --ignored when the user is away"]
 fn closing_home_and_settings_ends_the_program() {

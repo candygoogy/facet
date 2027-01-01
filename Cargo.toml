@@ -26,8 +26,7 @@ dbg_macro = "deny"
 # and add their own features.
 [workspace.dependencies]
 windows = "0.62"
-# The `windows` crate's core, named directly only for its `#[implement]` macro, whose
-# expansion refers to `::windows_core` (snip-win's notification activator).
+# The `#[implement]` macro expands to code that refers to `::windows_core` directly.
 windows-core = "0.62"
 serde = { version = "1", features = ["derive"] }
 toml = "1"
@@ -43,7 +42,7 @@ proptest = "1"
 regex-lite = "0.1.9"
 rten = { version = "0.28", default-features = false, features = ["onnx_format"] }
 rten-tensor = "0.28"
-# Build scripts: compiles the .rc that puts snip's app icon in snip.exe and snip-ui.exe.
+# Build scripts embed the app icon in facet.exe, facet-ui.exe and facet-video.exe.
 embed-resource = "3"
 
 # Whole-program optimisation for the shipped exe: smaller and usually a little faster, at
@@ -55,20 +54,16 @@ codegen-units = 1
 # Smaller programs to download and load: no symbol tables in the shipped exes.
 strip = true
 
-# Size-tune the SVG and text-segmentation dependencies in release builds while keeping full
-# `opt-level = 3` on all `snip-*` crates, `png`, `rqrr`, etc. GPUI (`gpui-pre`) and its
-# layout engine (`taffy`) stay at 3: they run every frame facet-ui draws (perf analysis
-# 2026-12-10, U2).
+# Optimise SVG and text segmentation for size. Keep GPUI, its layout engine
+# and the rest of the per-frame code at level 3.
 [profile.release.package.resvg]
 opt-level = "s"
 [profile.release.package.usvg]
 opt-level = "s"
 [profile.release.package.icu_segmenter]
 opt-level = "s"
-# Only facet-ui.exe depends on these image loaders, action schemas and URL tools.
-# Keep crates run by facet.exe, facet-video.exe or facet-update.exe at 3, along with
-# GPUI's per-frame code. This includes rayon-core because facet.exe's text worker
-# runs RTen models on a Rayon thread pool.
+# Optimise image loaders, action schemas and URL tools unique to facet-ui.exe for size.
+# Keep rayon-core at 3 for the RTen models in facet.exe's text worker.
 [profile.release.package.zune-jpeg]
 opt-level = "z"
 [profile.release.package.zune-inflate]
@@ -87,11 +82,8 @@ opt-level = "z"
 opt-level = "z"
 [profile.release.package.schemars]
 opt-level = "z"
-# Further facet-ui.exe-only dead or cold dependencies (verified absent from facet.exe and
-# facet-video.exe): unused raster/ICC codecs (`image`/`moxcms`), SVG font/text shaping
-# (`usvg`/`resvg` are already `s` and snip-ui ships 5 path-only icons with no `<text>`),
-# GPUI's regex/HTTP/ICU/backtrace/chrono support. GPUI (`gpui-pre`, `gpui-pre-windows`),
-# `taffy`, `lyon_path` and `snip-ui` stay at `opt-level = 3`.
+# Optimise rarely used facet-ui.exe libraries for size. Its SVG icons use paths,
+# so they never need font shaping.
 [profile.release.package.moxcms]
 opt-level = "z"
 [profile.release.package.pxfm]
@@ -160,10 +152,8 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
-# The PNG encoder optimised in debug builds too: a debug snip's PNG of a whole 4K screen
-# otherwise takes 2.7 s instead of 0.4 s (0.05 s in a release build), the clipboard held
-# open meanwhile by whichever program asked for it first. Since 2026-11-26 `cargo xtask e2e`
-# runs a release snip; `cargo xtask e2e --debug` and debug runs by hand still need this.
+# Keep debug PNG encoding fast. The requesting program holds the clipboard
+# open while it waits for the image.
 [profile.dev.package.png]
 opt-level = 3
 [profile.dev.package.fdeflate]

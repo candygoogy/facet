@@ -13,9 +13,7 @@
 //! what captures leave behind over a day shows in Core's own log.
 //!
 //! [`IdleTrim`] applies these rules; it knows nothing of Direct3D, so they are tested with
-//! plain values. The on-screen A/B bench (`xtask bench --gap-seconds 15 --runs 30`)
-//! measured 11.20 ms median vs 10.47 ms without (+0.73 ms, under a quarter of a 240 Hz
-//! frame).
+//! plain values.
 
 use std::time::Duration;
 

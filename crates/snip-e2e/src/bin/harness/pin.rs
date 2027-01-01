@@ -1,10 +1,10 @@
-//! Pin on-screen checks (`--only pin`) for round 0.9.0 fixes:
+//! Pin on-screen checks (`--only pin`):
 //! - A pin with a mark (`400 x 300` + pen stroke), a cropped pin from the editor (`300 x 220`),
 //!   and a tall pin (`1200 x 20000`, scaled down past `MAX_BITMAP_SIDE = 16384`) all show the
 //!   right pixels on screen and copy exact pixels (`Ctrl+C`). The marked and tall pins also
-//!   save exact PNGs (`Ctrl+S`) and complete a cancelled drag (`dc4f5813`, `49deef0f`, `45aa3dc8`).
+//!   save exact PNGs (`Ctrl+S`) and complete a cancelled drag.
 //! - Ten pins opened and closed return their memory after idle trim, and closing the last pin
-//!   after an earlier idle trim rearms a fresh idle trim (`883164d6`).
+//!   after an earlier idle trim rearms a fresh idle trim.
 
 use std::time::{Duration, Instant};
 
@@ -37,7 +37,7 @@ const IDLE_TRIM: &[&str] = &["renderer: idle memory given back"];
 const DRIVER_TRIM: &[&str] = &["renderer: returned late driver allocations"];
 
 /// Tall pin source dimensions (`> MAX_BITMAP_SIDE = 16384`), invoking `fit_bitmap_side` and
-/// `snip_render::thumbnail`'s SSSE3 pixel-pair averaging (`49deef0f`).
+/// `snip_render::thumbnail`'s SSSE3 pixel-pair averaging.
 const TALL_PIN_W: u32 = 1200;
 const TALL_PIN_H: u32 = 20_000;
 const MAX_BITMAP_SIDE: u32 = 16_384;
@@ -62,7 +62,7 @@ pub(super) fn tall_pin_band_color(y: u32, h: u32) -> [u8; 4] {
 
 /// Builds a `w x h` tall pin bitmap whose left half holds three solid colour bands (for
 /// exact zoomed-out on-screen checks) and whose right half holds high-entropy `tall_pixel`
-/// values (exercising `49deef0f`'s adjacent pixel-pair averaging across non-constant pixels).
+/// values (exercising adjacent pixel-pair averaging across non-constant pixels).
 pub(super) fn tall_pin_bitmap(w: u32, h: u32) -> Bitmap {
     let mut bgra = Vec::with_capacity(w as usize * h as usize * 4);
     let split = w / 2;
@@ -784,7 +784,7 @@ fn case_ten_pins_memory(ctx: &Ctx, pid: u32) -> Result<(), String> {
     }
 
     // 2. Wait for an idle trim WHILE all 10 pins stay open (Core trims 10 s after last draw).
-    //    This puts Core in the exact post-trim state where `883164d6` must rearm on pin close.
+    //    Closing the last pin after this trim must schedule another.
     let before_open_trim = ctx.log.mark();
     ctx.log
         .wait_for_more(IDLE_TRIM, &before_open_trim, Duration::from_secs(16))?;
@@ -813,7 +813,7 @@ fn case_ten_pins_memory(ctx: &Ctx, pid: u32) -> Result<(), String> {
         visible_pins(pid).is_empty()
     })?;
 
-    // Guards 883164d6: without rearming on `PinEvent::Closed`, no idle trim fires here.
+    // Without rearming on `PinEvent::Closed`, no idle trim fires here.
     ctx.log
         .wait_for_more(IDLE_TRIM, &before_last_close, Duration::from_secs(16))
         .map_err(|e| format!("closing the last pin did not rearm idle trim: {e}"))?;

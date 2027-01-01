@@ -1,10 +1,7 @@
 //! The GIF panel in the clip window: Ctrl+G or Create GIF opens it over
 //! the clip bar (the too-long dialog first for a clip, or kept part, over 30 s); the size
 //! estimate, Export and Copy run on workers that report back as the trim does
-//! ([`Done`]); the panel, the dialog, the "…" turning into the size and the buttons
-//! turning into the progress row all fade (the flyouts' 250 ms in and 167 ms out, the
-//! tooltips' 167 ms cross-fade). The dialog's Continue opens the panel at once, under the
-//! dialog as it fades out.
+//! ([`Done`]). Continue opens the panel immediately under the fading dialog.
 //!
 //! The pure part (the choice, the estimates, the work) is [`crate::gif_panel`].
 

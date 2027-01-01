@@ -42,8 +42,8 @@ pub const RATE: u32 = 48_000;
 /// Channels of everything [`AudioCapture::read`] returns (interleaved).
 pub const CHANNELS: u16 = 2;
 /// Packets reach [`AudioCapture`] some milliseconds after their time; sound read before it
-/// arrived is silence. Reading `now() - READ_BEHIND` leaves room for that (an earlier version used 300 ms);
-/// at Stop, read up to the stop time once the last packets are in.
+/// arrived is silence. Reading `now() - READ_BEHIND` leaves time for delivery.
+/// At Stop, read up to the stop time once the last packets are in.
 pub const READ_BEHIND: Ticks = 3 * TICKS_PER_SECOND / 10;
 /// A packet that starts within this many frames (20 ms) of the previous one's end is joined on.
 pub const STITCH: i64 = RATE as i64 / 50;

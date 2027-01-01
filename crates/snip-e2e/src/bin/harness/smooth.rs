@@ -22,86 +22,36 @@
 //! p95 at most two refresh intervals. A late frame after the first two counts only when
 //! snip's side does not vouch against it, so the recorder and snip agree:
 //!
-//! - one the refresh grid shows as the recorder's stamp jitter alone (every refresh around
-//!   it showed a new frame), or closed by a frame that changed nothing, is listed, not
-//!   counted;
-//! - so is one snip's own frame trace shows on time. The harness starts snip with
-//!   `SNIP_FRAME_TRACE` naming a file in its scratch folder, so snip writes a line per frame
-//!   its overlay presents (a drag of the selection, a markup stroke, a press on a control,
-//!   and since 2026-12-11 with no button held too: snip-core's `frame_trace`), and reads it
-//!   after the run; its times are QueryPerformanceCounter ticks, the recording's clock.
-//!   Where every swap chain
-//!   with a traced frame near the late gap shows, from its frame statistics, that across
-//!   the gap (from one refresh before it to one after) each of snip's presents was shown
-//!   exactly as many refreshes after the one before as their present times lie apart
-//!   (rounded, at least 1), and no two lie further apart than the input allows (the `k` of
-//!   the late-frame limit: 1 at 1000 moves a second, 2 at 125), the late frame is the
-//!   recorder's alone (`snip_e2e::smooth::snip_on_time`). Every kind of frame of a window
-//!   vouches alike: they share its swap chain. Where the trace has no frame near it
-//!   (the windows of other programs, a pin's moves, or snip's own toast and card, which
-//!   present nothing while they move) or cannot be
-//!   trusted there (a refresh count that jumped, a present not traced or not known to be
-//!   shown, a refresh interval over 10 % off), the frame counts.
-//! - A late frame in a stall of the PC itself is not counted either when the trace shows
-//!   snip presenting across it at the input's pace (`Pacing::excuse_input_stall`): a stall
-//!   is one of the harness's `SendInput` calls taking over 1 ms. On the PC this was built on
-//!   such calls came in bursts every ~4 s (2026-11-29), with the compositor skipping a
-//!   refresh at the same moment; each move counts as sent when its call returned. Where
-//!   the trace covers nothing (a pin's moves, the editor: `Kind::traced`), such a late
-//!   frame is not counted when the gap is no longer than the stall plus a refresh
-//!   (`Pacing::excuse_untraced_stall`), and is listed "(not counted: PC stall, no trace)".
-//! - In the zones sweeps, a late frame is not counted when the trace shows snip presenting
-//!   nothing between its last present before the gap and the one ending it, and that one
-//!   came within 2 ms of the pointer crossing a window's edge (`Pacing::excuse_nothing_due`):
-//!   the highlight's glide had landed and nothing changed until the pointer left. Listed
-//!   "(not counted: nothing to show)".
+//! - `Pacing::excuse_jitter` ignores timestamp jitter when every refresh was filled,
+//!   and gaps that end with no change to the picture.
+//! - `SNIP_FRAME_TRACE` records overlay presents and layer commits on the recorder's
+//!   QPC clock. `snip_on_time` requires every nearby swap chain to show its presents
+//!   on time at the input's pace across the gap. Missing or unreliable statistics
+//!   cannot establish that the recorder alone was late.
+//! - When `SendInput` takes over 1 ms, `Pacing::excuse_input_stall` checks that
+//!   Facet kept presenting at the input's pace. For pins and the editor, which lack
+//!   a trace, `excuse_untraced_stall` allows the stall plus one refresh.
+//! - In zone sweeps, `nothing_due` requires a trace showing that motion had finished
+//!   before the gap and the next highlight answered the first boundary crossing
+//!   within 2 ms. A stall during a glide still counts.
 //!
-//! A gap closed by a frame that merged N presents (Desktop Duplication's
-//! `AccumulatedFrames`) counts as N gaps of a Nth each: Windows showed every one of those
-//! frames, the recorder only fetched the last. The Window sweeps, whose picture changes
-//! only when the pointer enters another window, are judged by latency alone, with every
-//! highlight change shown before the next. A change over the latency mark whose first
-//! recorded frame merged presents (a present at every refresh since the frame before) is
-//! judged from snip's frame trace (`snip_e2e::smooth::crossing_shown_by_trace`, since
-//! 2026-12-13): it counts as shown at the first of those presents at or after the start of
-//! snip's first frame begun at least 0.5 ms after the one that brought the new highlight was
-//! handed to the compositor: its very next frame, unless that began sooner (a frame handed
-//! over just before the compositor's tick misses it). Where the screen stood still before
-//! the crossing, as before a sweep's first, it counts at the latest its first present can
-//! have come. The trace has the frames that only commit the zone line and bands for this
-//! (snip-core's `layers_only` rows). In the window
-//! sweeps the recorder fetched no frame for ~10 ms now and then while snip committed each
-//! of its frames on time, so a crossing shown a refresh after it was read a refresh late.
-//! The judged time is never before snip's own frame was handed over, nor before the
-//! compositor's next frame after it, so a late frame of snip's stays late. The exit code is
-//! 0 only if every scenario passes.
+//! In `snip_e2e::smooth`, `late_frames` splits a gap spanning N merged presents into
+//! N equal gaps. `refresh_grid` reports missed refreshes separately, excluding the
+//! k - 1 empty slots the input allows. Neither misses nor Facet's own swap chain
+//! statistics (`drag_log`) decide the pass. Use `--no-recorder` to see the latter
+//! without the recorder's load.
 //!
-//! Beside the late frames the report counts **missed refreshes** on the refresh grid
-//! (`snip_e2e::smooth::refresh_grid`), which stamp jitter alone does not make, and lists
-//! the frames around each late or missed one; of a gap the input made `k` refreshes long,
-//! `k - 1` empty refreshes had nothing new to show and are not missed. Missed refreshes do
-//! not decide the pass.
+//! Window sweeps judge latency alone. Each highlight must appear before the next.
+//! For a late response with merged presents, `crossing_shown_by_trace` can place it
+//! earlier, but only from the first traced frame begun at least 0.5 ms after Facet
+//! handed the highlight to the compositor. Otherwise the recorded time stands.
 //!
-//! A second judge, shown and not judged until it has been seen beside an on-screen run:
-//! snip's own `overlay drag` log line counts, from its swap chains' frame statistics after
-//! each frame (`IDXGISwapChain::GetFrameStatistics`), the refreshes of the measured drag
-//! that showed no new frame ([`snip_e2e::smooth::drag_log`]), beside its worst gap between
-//! two frame signals. `--no-recorder` runs the drag scenarios with no recorder at all, so
-//! these numbers show what the recorder's own load does to them.
-//!
-//! Zones in Rectangle mode light only once the pointer settles (`[screenshots] zones_light =
-//! "settled"`, the default; snip-core's `zones.rs`). The `zones hover` sweeps run with
-//! `"always"`, so they stay comparable with runs from before that setting. The `zones
-//! settle` scenarios keep the default, at an office mouse's 125 moves a second: `fast`
-//! travels at 1500 px/s and stops on one of the pattern's windows, `slow` travels there at
-//! 1500 px/s and then creeps on at 125 px/s. Nothing may light while the pointer travels
-//! fast; the first changed frame after it settles is the light, due the first light's rest
-//! dwell (50 ms) after the last move, or its slow dwell (40 ms) after the pointer first
-//! reads slow by its measure (path over the last 32 ms under 400 DIP/s, [`slowed_at`];
-//! snip-core's `zones::FIRST_TUNE`). The delay passes from the dwell to two refreshes plus [`SETTLE_TOL_MS`]
-//! after it ([`settle_window`]): the dwell's timer fires at its deadline, and the display
-//! path (present, composition, scan-out, up to a refresh's wait) follows; the report gives
-//! the excess over the dwell. The light's own frames are judged as any burst's.
+//! Rectangle sweeps use `zones_light = "always"` for hover and the default `"settled"`
+//! for settling. At 125 moves/s nothing may light during travel at 1500 px/s. The
+//! first light is due 50 ms after stopping or 40 ms after slowing to 125 px/s.
+//! [`slowed_at`] checks for under 400 DIP/s over 32 ms. [`settle_window`]
+//! allows two more refreshes plus [`SETTLE_TOL_MS`] for display. The light's animation
+//! is judged as a burst. Every scenario must pass for exit code 0.
 //!
 //! Every overlay opens focused, as in real use: the pattern's small focus window holds the
 //! foreground (see the harness's `main.rs`), so snip does not take the pattern for a
@@ -1489,11 +1439,6 @@ impl Run<'_> {
     /// stroke is: the ink's tip on that row follows the pointer, told from the pattern the
     /// picture shows there ([`EditorPicture::shows`]) as the overlay's is from the pattern.
     /// The press lands on the picture: beside it the pen draws nothing.
-    ///
-    /// Told by the ink's colour instead (2026-12-11), the tip's half-covered pixel counted
-    /// only where the pattern under it lay close to the red: near the stroke's end, where
-    /// the edge offset is calibrated, and almost nowhere before. The tip read a pixel short
-    /// of the calibration all along, 2 ms more latency at 500 px/s than the overlay's.
     fn editor_stroke(
         &self,
         out: &mut Outcome,
@@ -2143,10 +2088,8 @@ impl Series {
         let ms = |q: i64| clock.ms(o.origin, q);
         let frames = &o.recording.frames;
         let times: Vec<f64> = frames.iter().map(|f| ms(f.qpc)).collect();
-        // The recording's first frame is what the screen showed before: the reference, not
-        // a change (counted as one, the time from it to the overlay's first frame was
-        // judged as a late gap: that is how long the overlay took to open, which the
-        // benchmark measures, not a stall while the picture changes).
+        // The first frame is the reference. Counting it as a change would include
+        // the time the overlay took to open in the animation gaps.
         let changed = changed_frames(frames.iter().map(|f| &f.hashes));
         let quiet = (6.0 * refresh).max(50.0);
         let bursts = an::bursts(&times, &changed, quiet);
@@ -3177,8 +3120,7 @@ fn attach_trace(file: &Path, clock: &Qpc, outcomes: &mut [Outcome]) -> String {
     line
 }
 
-/// The frames of `sessions`, all and by kind: "120 frames (select 100, markup 20, other 0,
-/// free 0)".
+/// Frame totals across sessions, by kind and for layers-only updates.
 fn trace_counts(sessions: &[TraceSession]) -> String {
     let rows = || sessions.iter().flat_map(|s| &s.rows);
     let of = |k: TraceKind| rows().filter(|r| r.kind == k).count();
@@ -3296,71 +3238,23 @@ fn report(
     let office_k = ((1000.0 / OFFICE_RATE / refresh).ceil() as u32).max(1);
     let _ = writeln!(
         t,
-        "- Pass mark: no late frame, at most 1 in the first two; latency p95 at most 2 \
-         intervals ({:.2} ms). A late frame after the first two counts only when Facet's own \
-         frames do not vouch against it: one the refresh grid shows as stamp jitter alone \
-         (every refresh around it filled) or closed by a frame that changed nothing is \
-         listed but not counted, and so is one where \
-         Facet's frame trace shows, from one interval before the gap to one after it, each of \
-         Facet's presents shown exactly as many refreshes after the one before as their \
-         present times lie apart (rounded, at least 1), none further apart than the input \
-         allows (k below), on every swap chain with a traced frame within 8 intervals of it \
-         (recorder only, Facet's frames on time); so is one in a stall of the PC itself (one \
-         of the harness's SendInput calls took over 1 ms from an interval before the gap to \
-         its end) where the trace shows Facet's presents across it no further apart than the \
-         input allows plus half an interval, or, in the pin and editor scenarios the trace \
-         does not cover, where the gap is no longer than the stall (first call's start to \
-         last call's return) plus an interval (PC stall, no trace); so is one in the zones \
-         sweeps where the trace shows no hover present or layer commit between the last one \
-         before the gap and the highlight change ending it, that change within 2 ms of the \
-         pointer crossing a window or pattern panel edge \
-         (nothing to show: the highlight had landed). The trace covers every frame the overlay \
-         presents (drags of the selection, markup strokes, presses on controls, and with \
-         no button held: hover blends, the colour picker's moves, the highlight), not a \
-         pin's moves, which the compositor makes; where it has no frame near a gap, or its statistics there are not to be \
-         trusted (a refresh count that jumped, a present not traced or not known shown, its \
-         refresh interval over 10 % off), the late frame counts. Window \
-         sweeps: latency only, every highlight change shown before the next; a change whose \
-         latency is over 2 intervals and whose first recorded frame merged N presents (at \
-         every interval of the span from the frame before it, rounded) counts as shown at \
-         the first of those presents, spread evenly over the span, that comes at or after \
-         the start of Facet's first traced frame begun at least {:.1} ms after the one that \
-         brought the new highlight was handed to the compositor (its commit or present \
-         returned): the compositor's frame that one went out on took it (recorder merged, \
-         Facet on time; a frame handed over closer to Facet's very next one may have missed \
-         that compositor frame); where the span is longer \
-         than its presents (the screen stood still before, as before a sweep's first \
-         crossing, the span then from the recording's start) and Facet handed over no frame \
-         in it before the crossing's, at the latest the first of the N presents can have \
-         come, N - 1 times 0.9 intervals before the recorded frame, if not before that next \
-         frame. Never earlier than Facet's own frame, so a frame Facet handed over late \
-         stays late; otherwise the recorded time counts. A frame is late \
-         when the gap before it, while the picture changes, is longer \
-         than the input allows plus half an interval: 1.5 intervals ({:.2} ms) wherever the \
-         pointer moves at least once per refresh (1000 and 8000 moves per s) and for \
-         animations, as always; where it moves less often, k + 0.5 intervals, k the longest \
-         wait between two consecutive moves around the gap (from 3 intervals before it to its \
-         end; each move timed when its SendInput call returned) in intervals, rounded up: at \
-         {OFFICE_RATE} moves per s k = {office_k}, \
-         {:.2} ms. A refresh the input left without a new move is no late frame. A gap closed \
-         by a recorded frame that merged N presents (Windows showed N frames, the recorder \
-         fetched one) counts as N gaps of a Nth each.",
+        "- To pass, at most one of the first two frames can be late and none later. Latency p95 \
+         must be at most two refresh intervals ({:.2} ms). Window sweeps judge latency only \
+         and require every highlight to appear before the next.\n\
+         - `late (first 2)` counts late frames, with the early count in brackets. \
+         The gap limit is 1.5 intervals ({:.2} ms) for animation or input every refresh. \
+         For slower input, round the longest nearby move interval up to whole refreshes \
+         and add half a refresh (at {OFFICE_RATE} moves/s, typically {:.2} ms).",
         2.0 * refresh,
-        an::CROSSING_HANDED_MARGIN_MS,
         1.5 * refresh,
         (f64::from(office_k) + 0.5) * refresh
     );
     let _ = writeln!(
         t,
-        "- Missed (shown, not judged): refreshes no frame filled, on a grid of {period:.3} ms \
-         (the median counted gap) whose phase follows the last frames. Each frame takes the \
-         nearest slot, a frame that merged N presents N slots; two stamps in one slot are \
-         jitter, not a miss. An empty slot counts only if the frame after it changed the \
-         picture, and of a gap the input made k intervals long (as for late frames) only the \
-         empty slots beyond its k - 1: a missed refresh had a newer move to show. Each late or \
-         missed frame is listed under its scenario: the gaps before, closed by and after it \
-         (ms), the presents merged into and the change of the frames closing them, and where \
-         the scenario reads one, the edge of the frames around it."
+        "- `missed` counts empty refreshes with a change due on the {period:.3} ms grid. \
+         It does not affect the result. Quiet spells separate bursts of changes. \
+         See `crates/snip-e2e/src/smooth.rs` (`late_frames`, `Pacing`, `refresh_grid` and \
+         `crossing_shown_by_trace`) for the counting rules."
     );
     let _ = writeln!(
         t,
@@ -3517,11 +3411,8 @@ fn details(t: &mut String, rows: &[Row], outcomes: &[Outcome]) {
 mod tests {
     use super::*;
 
-    /// The smooth run's editor (2026-12-11): a 2401 x 1401 capture from 60,406 shown at
-    /// 100 % from 719,403. Along the whole 500 px/s stroke the ink's tip (the default pen,
-    /// 4 px wide, its round end half covering the third pixel past the pointer's) reads at
-    /// the offset the hold at its end calibrates; read by the ink's colour it read a pixel
-    /// short on 97 % of the stroke.
+    /// The pen's round tip only partly covers the last pixel. Its offset must
+    /// match the calibration at the end of the stroke over every background.
     #[test]
     fn the_editor_pen_tip_reads_at_one_offset_along_the_stroke() {
         let pic = EditorPicture {

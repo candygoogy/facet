@@ -291,7 +291,6 @@ const SWITCH_GAP: f32 = 4.0;
 const SWITCH_REACH: f32 = 8.0;
 const SWITCH_TRACK: (f32, f32) = SWITCH_TRACK_DIP;
 /// The reminder under "Remove all redactions": the space above it and its two lines.
-// TODO(F8 observe): where Snipping Tool shows `OcrExtractionDisclaimerLabel`.
 const WARNING_GAP: f32 = 12.0;
 const WARNING_LINE: f32 = 16.0;
 /// The index of No fill among the swatches.
@@ -630,14 +629,6 @@ pub(crate) enum Across {
     Start,
 }
 
-/// Where a flyout of `size` (width, height) goes by `anchor`, inside `bounds` (the
-/// window's client area, or the monitor), one rule for every flyout and menu, WinUI's
-/// (`FlyoutBase` placement: the preferred side, else the opposite one, else kept inside):
-/// `gap` below the anchor when it fits there `margin` short of the bounds' edge, else as
-/// far above it when it fits there, else on the side with more room, moved in until it
-/// fits. Across, as `across` lines it up, then moved in to stay `margin` from the sides.
-/// Wherever it cannot keep its margins it is centred in the bounds, and wherever it is
-/// larger than they are its top-left corner stays inside them.
 /// Whether `id` is a segment of a flyout's segmented control (the shapes, the blur looks):
 /// one raised thumb glides between them ([`crate::segment_glide`]).
 pub(crate) fn is_segment(id: ControlId) -> bool {
@@ -654,6 +645,14 @@ pub(crate) fn is_segment(id: ControlId) -> bool {
     )
 }
 
+/// Where a flyout of `size` (width, height) goes by `anchor`, inside `bounds` (the
+/// window's client area, or the monitor), one rule for every flyout and menu, WinUI's
+/// (`FlyoutBase` placement: the preferred side, else the opposite one, else kept inside):
+/// `gap` below the anchor when it fits there `margin` short of the bounds' edge, else as
+/// far above it when it fits there, else on the side with more room, moved in until it
+/// fits. Across, as `across` lines it up, then moved in to stay `margin` from the sides.
+/// Wherever it cannot keep its margins it is centred in the bounds, and wherever it is
+/// larger than they are its top-left corner stays inside them.
 pub(crate) fn place(
     size: (i32, i32),
     anchor: Rect,

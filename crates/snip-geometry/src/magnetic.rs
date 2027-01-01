@@ -1441,8 +1441,8 @@ mod tests {
 
     #[test]
     fn snap_edges_tie_breaking_and_strong_over_subtle_priority() {
-        // Two symmetric strong edges at x = 197 and x = 203 around moving x = 200 (dist 3 each):
-        // outward > 0 (anchor at 100) picks 203; outward < 0 (anchor at 300) picks 197.
+        // With the pointer at x = 200, the strong edges of the dark band are at 198 and 203.
+        // Dragging right from 100 picks 203. Dragging left from 300 picks 198.
         let luma_sym = image(
             600,
             600,

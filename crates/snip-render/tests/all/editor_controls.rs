@@ -820,7 +820,7 @@ fn text_row(scale: u32, width: i32) -> Bar {
     command_row(&bar, width)
 }
 
-/// In a small editor window a flyout used to sit oddly. One rule
+/// One rule for every editor flyout
 /// places them all: under the button, inside the window 8 DIPs from its edges, never over
 /// the button, at every window size the editor allows (its lowest is
 /// [`command_row_min_height`], its narrowest [`command_row_min_width`]), the last button's

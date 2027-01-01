@@ -238,9 +238,9 @@ impl SelectionScene {
     }
 }
 
-/// A soft glow of `colour` centred at (`x`, `y`), `r` across: a blurred shadow (GPUI draws
-/// no radial gradients). The welcome window's page light uses it too.
-pub fn glow(x: f32, y: f32, r: f32, colour: Hsla) -> Div {
+/// A soft glow of `colour`, `r` across and centred at (`x`, `y`) on the wallpaper.
+/// A blurred shadow stands in for a radial gradient.
+fn glow(x: f32, y: f32, r: f32, colour: Hsla) -> Div {
     let core = r * 0.4;
     div()
         .absolute()

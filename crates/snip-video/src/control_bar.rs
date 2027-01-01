@@ -1,27 +1,14 @@
 //! The record bar ("Recording toolbar") while a recording runs: the record controls' bar
 //! ([`record_bar`]) in a transient window of the kit, so Windows gives it its material, its
-//! rounded corners, its border and its shadow, as the capture bar has them. At the Start the
-//! overlay's bar turns into this one's shape and this one fades in over it, in place
-//! ([`ControlBar::enter_counting_after`]). Otherwise it enters and
-//! leaves with the bars' popup motion (a fade over 83 ms and an 8 DIP slide from
-//! the zone's side over 367 ms; out over 167 ms), moving the window, never repainting for
-//! it. Its front slot is fitted to what it shows; when that needs another width (at a
-//! pause or resume, at 10:00, 1:00:00 and 10:00:00), a window that shows
-//! is never resized: a second window, laid out at the new width with the same right edge,
-//! shows under it and the first fades out on top ([`crate::bar_swap`]),
-//! so Stop never moves. It is never in the video, and never takes the focus on its own: a
-//! click on a button leaves it in the window being recorded. A click on the bar's surface
-//! (the time, the panel) asks for it: the bar takes the foreground, Tab, Shift+Tab and the
-//! arrows move the focus ring round its buttons, Enter and Space press, and Esc gives the
-//! focus back to the window that had it, as the bar's leave does. The focus, the hover,
-//! a press and Narrator's description follow the bar to its new window when it changes.
+//! rounded corners, its border and its shadow. The bar stays out of the recording.
+//! [`ControlBar::enter_counting_after`] handles the transition from the capture bar.
+//! [`crate::bar_swap`] changes the width without moving Stop or losing focus,
+//! hover, a press or Narrator's description. Clicking the surface gives the bar
+//! keyboard focus (`take_focus`). Button clicks leave focus where it was.
 //!
-//! The bar is painted whole whenever it changes (a hover, a press, a switch, a pause, a
-//! window move) and whenever its time slot (`time_slot_repaint_ms`) or microphone level
-//! mark ([`MicMeter`]) ticks, avoiding partial-present (`Present1` dirty-rect) blanking on
-//! flip-sequential composition swap chains. The recording dot is a DirectComposition layer
-//! over the swap chain ([`record_dot`]), pulsed by the compositor: a still recording paints
-//! once a second, for the clock. Its tooltips show in a [`Layer`] of their own
+//! `paint` redraws the whole bar when the controls, clock or microphone level change.
+//! The compositor pulses [`record_dot`] independently, so a still bar need only
+//! repaint for the clock. Tooltips show in a [`Layer`] of their own
 //! after Windows' hover time; the greyed microphone's (its reason) comes from this module's
 //! own hit test, since `Bar::hover` skips it.
 

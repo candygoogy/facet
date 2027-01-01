@@ -458,14 +458,9 @@ impl Pacing {
         })
     }
 
-    /// The display's real refresh, from the sampled refresh and its time (`SyncRefreshCount`,
-    /// `SyncQPCTime`), judged over stretches of at least `RATE_STRETCH` refreshes (sampled
-    /// refreshes come in batches, so a single reading says nothing). The rate is the one
-    /// measured, not the nominal one: a variable-refresh display stretches
-    /// its refreshes to the pattern's presents and runs at about 211 Hz instead of 240
-    /// (measured 2026-12-03), evenly. Each stretch must last what the stretches
-    /// before it measured, within `RATE_TOLERANCE`: a pace that changes (presents held back,
-    /// then hurried) is not an even clock. Returns what was wrong (counted as a slip).
+    /// Measure the refresh period over at least `RATE_STRETCH` refreshes because
+    /// samples arrive in batches. Once settled, report a slip if the period drifts
+    /// beyond `RATE_TOLERANCE` and the pattern stops being an even clock.
     pub fn rate(&mut self, sync_refresh: u32, sync_qpc: i64) -> Option<String> {
         let first = *self.first_sync.get_or_insert(sync_qpc);
         let Some((r0, t0)) = self.rate_from else {
@@ -519,11 +514,8 @@ impl Pacing {
         ))
     }
 
-    /// A new reading. Returns what was wrong when the presents since the last reading took
-    /// the wrong number of refreshes. Before the pacing settled, a reading is only
-    /// remembered (a miss counts in `startup_misses`); the reading the pacing settles at is
-    /// one of those when the loop reads `stats` before `rate`, so the first presents judged
-    /// all came after it.
+    /// Report a slip if the presents since the last reading took the wrong number
+    /// of refreshes. Before settling, misses count only in `startup_misses`.
     pub fn stats(&mut self, now: FrameStats, interval: u32) -> Option<String> {
         let last = self.last.replace(now)?;
         let presents = now.present_count.wrapping_sub(last.present_count);
@@ -1169,9 +1161,7 @@ pub fn run(
             }
             prev_sync = Some((sync, st.SyncRefreshCount));
             anchor = Some((sync, st.PresentCount));
-            // Every present one refresh, judged once the pacing settled (`Pacing`): the
-            // display's start-up does not count. `stats` before `rate`, so the reading the
-            // pacing settles at is not judged.
+            // Read `stats` before `rate` so the sample that establishes settling is exempt.
             if let Some(why) = pacing.stats(
                 FrameStats {
                     present_count: st.PresentCount,

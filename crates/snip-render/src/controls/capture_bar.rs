@@ -15,7 +15,6 @@ use super::magnifier::ColorFormat;
 use super::{Bar, CaptionCommand, Control, ControlId, ControlState, Menu, TextMenuItem, ToolKeys};
 
 /// Space between the top of the monitor and the bar, in DIPs.
-// TODO(F7 observe): "Bar position, look and animation": the default.
 const TOP_DIP: f32 = 16.0;
 /// Width of the mode drop-down button (icon and chevron), in DIPs.
 pub(crate) const DROPDOWN_DIP: f32 = 56.0;
@@ -61,7 +60,7 @@ fn face(id: ControlId) -> (&'static str, char) {
         ControlId::Pin => ("Pin to screen (Ctrl + T)", '\u{E718}'),
         // `SelectButton/ToolTipService/ToolTip`; TouchPointer (the font has no arrow cursor).
         ControlId::Select => ("Select (Ctrl + W)", '\u{E7C9}'),
-        // TODO(F7 observe): pen, highlighter and eraser have no string in the sheet.
+        // The sheet gives no labels for the pen, highlighter or eraser.
         ControlId::Pen => ("Ballpoint pen", '\u{E76D}'),
         ControlId::Highlighter => ("Highlighter", '\u{E7E6}'),
         ControlId::Eraser => ("Eraser", '\u{E75C}'),
@@ -102,8 +101,7 @@ fn face(id: ControlId) -> (&'static str, char) {
         ControlId::Thickness => ("Thickness", '\u{0}'),
         // `BlurButtonTooltip`; PortraitBlur.
         ControlId::Blur => ("Blur (Ctrl + U)", '\u{EABE}'),
-        // TODO(F7 observe): the two looks have no strings in the sheet. PortraitBlur and
-        // GridViewSmall (small squares: blocks).
+        // The sheet omits these labels. PortraitBlur and GridViewSmall represent blur and blocks.
         ControlId::BlurLookBlur => ("Blur", '\u{EABE}'),
         ControlId::BlurLookPixelate => ("Pixelate", '\u{F232}'),
         // snip's own look; CheckboxFill, a solid square.
@@ -123,7 +121,7 @@ fn face(id: ControlId) -> (&'static str, char) {
         // `ColorFormat/HEX/Name`, `ColorFormat/RGB/Name`.
         ControlId::FormatHex => ("HEX", '\u{0}'),
         ControlId::FormatRgb => ("RGB", '\u{0}'),
-        // TODO(F7 observe): the value has no tooltip in the sheet; a click copies it.
+        // Clicking the value copies it. The sheet gives no tooltip.
         ControlId::HexValue | ControlId::RgbValue => ("Copy", '\u{0}'),
         // snip's own: no Snipping Tool counterpart. Click, an arrow pointer: Copy's glyph
         // is on the value beside it, and TouchPointer is Select's.
@@ -158,8 +156,7 @@ fn face(id: ControlId) -> (&'static str, char) {
         ControlId::CopyAllText => ("Copy all text in the selected area", '\u{E8B3}'),
         // `CopySelectedTextToolTip`; Copy.
         ControlId::CopySelectedText => ("Copy selected text (Ctrl + C)", '\u{E8C8}'),
-        // The Text extractor's switches, Snipping Tool's labels. TODO(observe):
-        // their icons; Copy, and ReturnKey for the line breaks.
+        // Snipping Tool's labels, with Copy and ReturnKey for the two switches.
         ControlId::ExtractorAutoCopy => ("Automatically copy text", '\u{E8C8}'),
         ControlId::ExtractorRemoveLineBreaks => ("Remove line breaks", '\u{E751}'),
         // `OcrQuickRedactLabel`; Hide (an eye struck through).
@@ -323,7 +320,6 @@ pub fn capture_bar(
             ControlState::Normal
         }
     };
-    // TODO(F7 observe): mode order and menu look: the spec's order, a WinUI menu.
     let items = [
         ControlId::ModeRectangle,
         ControlId::ModeWindow,
@@ -540,8 +536,7 @@ pub fn extractor_bar(
 
 /// Width of the colour value on the picker's bar (a swatch and the value's text), per
 /// format, in DIPs: room for `#FFFFFF` and `rgb(255, 255, 255)`, and Copy's glyph.
-// TODO(F7 observe): Snipping Tool's colour picker toolbar, plus 24
-// DIPs for the glyph.
+// Copy's glyph adds 24 DIPs to the picker width.
 const HEX_VALUE_DIP: f32 = 136.0;
 const RGB_VALUE_DIP: f32 = 196.0;
 /// Width of the format drop-down (the format's name and a chevron), in DIPs.
@@ -647,7 +642,6 @@ pub fn color_picker_bar_for(
 }
 
 /// Space between a selection and its strip, in DIPs.
-// TODO(F7 observe): where the Quick markup toolbar sits: `place_toolbar`.
 pub(crate) const STRIP_GAP_DIP: f32 = 8.0;
 
 /// The four-button strip (Pin, Copy, Save as, Discard) shown beside a finished selection while

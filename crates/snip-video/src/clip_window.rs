@@ -5074,11 +5074,9 @@ mod tests {
         assert_eq!((m.flyout_reveal, m.flyout_slide), (Some(0.0), Some(0.0)));
     }
 
-    /// The volume flyout and the GIF panel open on whole pixels (as `opening_above` draws
-    /// them) without a late last step: at 240 Hz the refreshes at which they show somewhere
-    /// new come at most two apart at the end, in place within 12 refreshes (eased all the
-    /// way in, the last came 6 to 9 after the one before, at refresh 25 to 30). Opened again
-    /// while closing, the flyout lands from where it got to.
+    /// At 240 Hz the volume and GIF flyouts land on whole pixels within 12 refreshes,
+    /// with at most two refreshes between the final steps. Reopening during a close
+    /// continues from the position already shown.
     #[test]
     fn an_opening_flyout_lands_on_whole_pixels_without_a_late_last_step() {
         let frame = Duration::from_nanos(1_000_000_000 / 240);
@@ -5126,10 +5124,8 @@ mod tests {
         );
     }
 
-    /// A flyout closed half-way through its opening leaves from the slide it showed, at
-    /// 60 and 240 Hz, whatever frame it turns at: no jump back to the slide's unlanded
-    /// value (at frame 10 of 240 Hz it jumped 2.48 DIPs, 4 pixels at 150 %). Opened again
-    /// half-way through its leave, it goes on from there too.
+    /// At 60 and 240 Hz a flyout must reverse from the position on screen
+    /// at any point during opening or closing.
     #[test]
     fn a_flyout_turned_half_way_goes_on_from_the_slide_it_showed() {
         let slide_at = |f: &SlideFlyout, at: Instant| {

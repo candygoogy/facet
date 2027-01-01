@@ -248,7 +248,6 @@ pub const BLUR_STRENGTHS: std::ops::RangeInclusive<u8> = 1..=10;
 
 /// The strength a blur starts with (a bit more
 /// than 4): at sigma 9.6, text cannot be read while shapes behind it still show.
-/// TODO(F8 observe): Snipping Tool's intensity scale and default.
 pub const BLUR_DEFAULT_STRENGTH: u8 = 6;
 
 /// A rectangle that hides the picture and the objects before it (Snipping Tool's Blur).

@@ -2,12 +2,8 @@
 //! window, gathered off the overlay's thread.
 //!
 //! [`ZoneSource`] is what the overlay calls on every hover frame: [`ZoneSource::request`]
-//! only queues work, [`ZoneSource::poll`] takes in what the workers finished and
-//! [`ZoneSource::get`] returns the best tree so far. Top-level enumeration and popup narrowing have separate queues. One worker
-//! lists child windows (well under a millisecond), another owns COM and one UI Automation
-//! client and takes one snapshot of the window at a time, so a slow application never holds
-//! up child windows of the next one. Windows asked for ahead ([`ZoneSource::prefetch`])
-//! wait behind every hover's request.
+//! queues work ahead of [`ZoneSource::prefetch`], [`ZoneSource::poll`] collects replies
+//! and [`ZoneSource::get`] returns the best tree so far.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -315,9 +311,8 @@ impl Job {
     }
 }
 
-// Keep the worker's decision with the snapshot, including across late
-// replies. Windows already eligible for picture detection keep the same
-// placement and label merging as before.
+// Keep the worker's decision with the snapshot across late replies. Sparse trees
+// keep their placement and label merging.
 #[derive(Clone, Default)]
 struct PanelNative {
     zones: Arc<[Zone]>,
@@ -337,7 +332,7 @@ impl PanelNative {
             None
         } else {
             native_targets(window.rect, window.shows_content(), tree.zones().skip(1))?;
-            // Keep the worker's immutable tree only for the new fallback.
+            // Keep the worker's immutable tree only for the native target fallback.
             // A flat list cannot encode every native parent and stacking rule.
             Some(Arc::new(tree.clone()))
         };
@@ -696,7 +691,7 @@ fn view_of(kind: WindowKind) -> View {
 }
 
 // Native toolbars, sidebars or panels can be the only native parts of a drawn workspace,
-// wherever they sit: along one edge as before, or anywhere when they leave at least a third
+// wherever they sit: along one edge, or anywhere when they leave at least a third
 // of the window free in one piece for the drawing. A client-sized Image, Edit or Document
 // (a picture viewer, an editor, a page) holds the window's own content, so it opens no pass
 // for targets away from the edges, also once merged into the window's own zone
@@ -784,9 +779,9 @@ fn sparse_interior(tree: &ZoneTree, for_panels: bool) -> bool {
     }))
 }
 
-/// The zones of the windows the pointer has been over during one overlay session, filled
-/// in by two worker threads. Start it once at launch, so the first snapshot does not pay for
-/// starting COM and the UI Automation client; call it from one thread (the overlay's).
+/// Zones for one overlay session. Four workers list windows, narrow popups, list
+/// children and query UI Automation so a slow app cannot stall the other queues.
+/// Start at launch to warm up COM and UI Automation. Call only from the overlay thread.
 pub struct ZoneSource {
     children: Sender<Job>,
     parts: Sender<Job>,

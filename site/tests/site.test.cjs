@@ -1788,8 +1788,7 @@ describe('site', {concurrency: false}, () => {
         // motion.js loads the 3D by the names the build gave it.
         const motion = read(fingerprinted.find(path => path.startsWith('assets/motion.')));
         const [three, hardware] = Array.from(motion.matchAll(/script\('(assets\/(?:three|hardware)\.[0-9a-f]{10}\.js)'\)/g), m => m[1]);
-        // The mesh codec in motion.js keeps the 3D download near 1.4 MB. Repacking it
-        // in the old delta format would more than double it.
+        // Keep the compressed 3D download near 1.4 MB.
         assert.ok(size(hardware) < 1.45 * 1024 * 1024);
         // three.js is built without the shader chunks ShaderMaterial never uses.
         assert.ok(size(three) < 450 * 1024);

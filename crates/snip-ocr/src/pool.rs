@@ -1,10 +1,8 @@
 //! Threads that start on the first piece of work sent to them and end after [`IDLE`]
 //! without one, dropping their recognition engine: the recognition thread
 //! ([`crate::submit`]) and the helpers that recognise the bands of a large picture beside
-//! it. Nothing is kept while nothing is being read: after a 4K scan the process held 75 MB
-//! of private memory, and 7.7 MB once these threads had ended; the first scan took 250 ms
-//! and the one after the release 290 ms, both making the threads and engines (warm: about
-//! 250 ms; `memory_returns_after_idle` in `tests/all/recognise.rs`, 2026-11-26, provisional).
+//! it. The engines hold tens of megabytes and take little time to recreate compared
+//! with a scan. `memory_returns_after_idle` measures memory use and scan times.
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, Once, PoisonError};
@@ -98,9 +96,7 @@ impl<T: Send + 'static> Workers<T> {
             }
         }
         crate::recognise::release_engine();
-        // No `RoUninitialize`: the last one would end the multithreaded apartment and may
-        // unload the recogniser's library, while windows-rs keeps its class factories in
-        // statics for the process; the next scan then crashed (seen 2026-11-26).
+        // Skip `RoUninitialize` to keep the apartment alive. See `keep_apartment`.
     }
 }
 

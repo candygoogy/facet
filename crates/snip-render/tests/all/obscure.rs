@@ -350,8 +350,8 @@ fn a_blur_moved_shows_the_same_where_it_still_covers() {
 
 #[test]
 fn a_red_line_at_the_edge_tints_the_box_no_more_than_its_block() {
-    // Replaces "no more than the Gaussian": a colour at the box's edge reaches into it only
-    // through the mean of its block, and the middle, blocks away, not at all.
+    // An edge colour contributes only to its block's mean. It cannot reach the
+    // middle of the box several blocks away.
     let r = Renderer::new(Backend::Software).unwrap();
     let size = Size { w: 320, h: 160 };
     let mut base = Bitmap::new(size);
@@ -652,9 +652,7 @@ fn a_blur_with_nothing_changed_under_it_is_not_made_again() {
 }
 
 /// A drawing with many blurs repainted whole (a zoom, a scroll, an undo) makes none of them
-/// again: each is kept, not only the last few painted. Counted, not timed: with four kept,
-/// 50 blurs were all made again on each such frame (about 5 ms at 4K, 200 ms when a stroke
-/// was repainted whole across them).
+/// again. The test counts how many blurs are made on each repaint.
 #[test]
 fn a_drawing_with_many_blurs_repaints_from_the_blurs_kept() {
     let r = Renderer::new(Backend::Software).unwrap();

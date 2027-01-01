@@ -896,8 +896,8 @@ fn summary_card(cx: &mut VisualTestContext, key: &str) -> (Bounds<Pixels>, Bound
 }
 
 /// Scrolled content stops at a clean line under the page
-/// title rather than being cut bare; at the top of the page there is no line. Captures r3,
-/// N1: a wheel over a page too short to scroll (About) draws no line.
+/// title. At the top there is no line, and a wheel over a page too short to scroll
+/// (About) draws none.
 #[gpui::test]
 fn a_scrolled_page_shows_a_line_under_its_title(app: &mut TestAppContext) {
     use snip_ui::settings::PAGE_EDGE_SELECTOR;

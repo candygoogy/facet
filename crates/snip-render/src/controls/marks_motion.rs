@@ -1541,8 +1541,7 @@ mod tests {
             let got = share_after(Duration::from_secs_f64(frames * 2.5 / 240.0)) * 100.0;
             assert!((got - percent).abs() < 0.6, "{frames} refreshes: {got} %");
         }
-        // 95 % of the way after 85 ms; on the target of a 1000-pixel jump after 144 ms, aimed
-        // past it (eased all the way in, it crept within a pixel of it after 180).
+        // A 1000-pixel jump reaches 95 % in about 85 ms and lands in about 144 ms.
         let at95 = (0..800u64)
             .map(|ms| Duration::from_micros(ms * 250))
             .find(|t| share_after(*t) >= 0.95)
@@ -2563,11 +2562,8 @@ mod tests {
         assert_eq!(m.light_fade.map(|f| (f.rect, f.from)), Some((RIGHT, 1.0)));
     }
 
-    /// Every hand-off the zone line went through before it had one drawer (the overlay's log
-    /// of 2026-12-12: settle, leave, hold's end, warm flight, fly-on, taken back mid-entrance,
-    /// Space, a press, the exit's leave), as one run: at every refresh there is one line or
-    /// none, never a copy in the marks, and once a fade is over nothing is left where a line
-    /// was.
+    /// Through every hand-off the zone line has at most one drawer per refresh.
+    /// The marks never duplicate it, and nothing remains after the fade.
     #[test]
     fn the_zone_line_has_one_drawer_through_every_hand_off() {
         let now = Instant::now();

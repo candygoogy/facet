@@ -2088,12 +2088,9 @@ mod tests {
         assert!(p.is_vrr_active());
     }
 
-    /// Failing-first test (Astra switch repro): after confirming fixed 240 Hz on three 8 ms
-    /// wakes, a background game begins stretching refresh to 11 ms without activation, monitor,
-    /// or mode changes — and without clearing backoff by hand. The material change in wake
-    /// spacing must break fixed-rate backoff immediately rather than losing ~90 wakes (1 s),
-    /// and an idle boundary inside the backoff window must also reset backoff before the idle
-    /// guard.
+    /// A change from 8 ms to 11 ms between wakes must break fixed-rate backoff
+    /// immediately, even without a mode change. An idle gap must also clear
+    /// backoff before the idle guard returns.
     #[test]
     fn fixed_rate_backoff_breaks_on_spacing_change_and_resets_across_idle() {
         let mut display = Compositor::confirmed(1_000_000, [8_000; 3], "spacing change");
@@ -2143,13 +2140,9 @@ mod tests {
         );
     }
 
-    /// Multi-monitor test (Astra repro + reversed target order + swap-chain fallback):
-    /// With two 240 Hz displays — Target 1 running at fixed 240 Hz and Target 2 stretched to
-    /// ~88 Hz VRR — an editor on Target 2 must keep VRR active regardless of whether DWM lists
-    /// targets as `[T1, T2]` or reversed `[T2, T1]`. When per-target compositor statistics for
-    /// Target 2 are unavailable (`None`), active rechecks must fall back to window-specific
-    /// `SwapSample` measurements (staying VRR while stretched and clearing after two sustained
-    /// 240 Hz windows once the game exits).
+    /// VRR must follow the editor's monitor regardless of target order. If its
+    /// compositor statistics are missing, window swap samples must keep VRR active
+    /// while stretched and clear it after two sustained 240 Hz windows.
     #[test]
     fn multi_monitor_reversed_targets_and_unavailable_target_swap_fallback() {
         use crate::compositor_stats::detailed_counts_from_targets;

@@ -36,7 +36,8 @@
 //! `read_ms` and `copy_ms` (its `capture: after confirm` line), and Core's peak private
 //! bytes over the run.
 //!
-//! All four take over the screen, the keyboard and the clipboard: run them only when nobody
+//! All commands except `soak --passive` can take over the screen,
+//! keyboard and clipboard. Run them only when nobody
 //! uses the PC. The pattern covers every monitor before any key is pressed, so only the pattern
 //! is ever captured. Every capture is deleted afterwards, and the scratch folder with it.
 //!
@@ -103,7 +104,6 @@ const PROBE_TOLERANCE: i16 = 8;
 /// The overlay's window class.
 const OVERLAY: &str = "snip-overlay";
 
-/// The line snip logs once it has taken in a changed settings file.
 /// Whether Core shows the capture bar's Snip and Record switch: it does with `[recording]
 /// enabled`, which is on by default and which the harness's settings never turn off.
 const RECORD_SWITCH: bool = true;
@@ -173,7 +173,8 @@ struct Args {
     /// `bench --region full`: whole-screen captures (PrtScn) instead of a 400 x 300 one.
     full_screen: bool,
     snipping_tool: bool,
-    /// `smooth`: only the scenarios whose names contain one of these. `e2e`: `zones` or `pointer`.
+    /// `smooth` scenario name filters, `demo` takes or `e2e` groups
+    /// (`zones`, `pointer`, `window`, `file`, `editor`, `pin`, `reading`).
     only: Vec<String>,
     /// `smooth`: the drag scenarios only, without the Desktop Duplication recorder.
     no_recorder: bool,
@@ -717,15 +718,6 @@ impl Ctx {
         let _ = self.stop_on_foreign_core();
     }
 
-    /// Brings the small focus window in front, or the full-screen main window for
-    /// `--unfocused`. Checking the PID alone would also accept the video pattern's
-    /// smaller window. Windows lets a process take the foreground only
-    /// on some conditions (Microsoft's notes on `SetForegroundWindow`), so it tries in turn,
-    /// until one works or [`FOREGROUND_LIMIT`] is over: the call right after an injected
-    /// input of the harness's own, the call with the harness's input attached to the
-    /// foreground window's thread, and a click on the focus window (only when that window
-    /// is the one under its centre, so the click reaches nothing else). Errs when the focus
-    /// window is not in front by then.
     /// Before every trigger targeting a specific pattern window `target` (such as
     /// `pattern --window-target`'s framed window): same safety checks as
     /// [`Ctx::ready_to_trigger`], keeping `target` in the foreground.
@@ -748,6 +740,9 @@ impl Ctx {
         Ok(target)
     }
 
+    /// Windows restricts who can take the foreground. Until [`FOREGROUND_LIMIT`],
+    /// try after injecting input, then with the foreground thread's input attached.
+    /// Skip the click for the full-screen shell or if another window covers the centre.
     fn hold_foreground_window(
         &self,
         focus: isize,
@@ -784,6 +779,9 @@ impl Ctx {
         ))
     }
 
+    /// Bring the small focus window forward, or the full-screen main window for
+    /// `--unfocused`. Checking the PID alone would also accept the video pattern's
+    /// smaller window.
     fn hold_foreground(&self) -> Result<isize, String> {
         let class = if self.unfocused {
             "snip-e2e-pattern"
@@ -958,11 +956,8 @@ fn right_click(x: i32, y: i32) -> Result<(), String> {
 
 // ---------- Checks ----------
 
-/// How long a capture may take to be readable on the clipboard. The e2e run uses a release
-/// build of snip, whose PNG of a whole 4K screen takes about 0.05 s to encode; the limit
-/// leaves room for `cargo xtask e2e --debug`, where it takes about 0.4 s (2.7 s before the
-/// PNG crates were optimised in debug builds too). The first program to ask for it (this
-/// harness, or another program watching the clipboard) holds the clipboard open meanwhile.
+/// Allow time for a full 4K PNG even in debug builds. The first program to request
+/// it holds the clipboard open until encoding finishes.
 const CLIPBOARD_LIMIT: Duration = Duration::from_secs(10);
 
 /// The picture on the clipboard, once a bitmap is there and can be read; otherwise why not.
@@ -1175,9 +1170,6 @@ fn e2e(args: &Args) -> Result<bool, String> {
     )
 }
 
-/// Deletes the scratch folder. `SNIP_E2E_KEEP=1` (any non-empty value other than `"0"`)
-/// keeps it (snip's logs, captures of the pattern only) for a failure to be read; whoever
-/// sets it deletes the folder afterwards.
 fn keep_scratch_value(v: Option<&std::ffi::OsStr>) -> bool {
     v.is_some_and(|s| !s.is_empty() && s != "0")
 }
@@ -1228,6 +1220,8 @@ fn remove_entry(path: &Path) {
     };
 }
 
+/// Delete the scratch folder unless `SNIP_E2E_KEEP` is nonempty and differs from `0`.
+/// Whoever keeps the logs and pattern captures must delete them afterwards.
 fn remove_scratch(dir: &Path) {
     if !keep_scratch_value(std::env::var_os("SNIP_E2E_KEEP").as_deref()) {
         let _ = std::fs::remove_dir_all(dir);
@@ -2166,8 +2160,6 @@ fn pick_colour(ctx: &Ctx, pid: u32, opened: (i32, i32), picked: (i32, i32)) -> R
         std::thread::sleep(Duration::from_millis(20));
     }
 }
-
-// ---------- Benchmark ----------
 
 // ---------- Saving rules and the corner card ----------
 //
@@ -3517,8 +3509,6 @@ mod tests {
         assert!(keep_scratch_value(Some(OsStr::new("1"))));
     }
 
-    /// Core's bar has the Snip and Record switch, which moves More tools;
-    /// the harness's model lacked it and clicked beside it.
     /// The kill case: after the helper was ended during a full-screen recording,
     /// Win+Shift+S opened the overlay in Full screen mode with Quick markup off, which copies
     /// at once and never logs a first frame; the check waited for that line in vain.
@@ -3614,6 +3604,8 @@ mod tests {
         }
     }
 
+    /// Core's Snip and Record switch shifts More tools. The harness must click
+    /// the button where Core draws it.
     #[test]
     fn the_bar_model_has_core_s_snip_and_record_switch() {
         let m = snip_geometry::Monitor {

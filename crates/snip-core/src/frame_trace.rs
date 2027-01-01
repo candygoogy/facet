@@ -4,11 +4,6 @@
 //! refresh late: when its frame signal came against the display's refreshes, when it was
 //! painted and presented, and which refresh showed it.
 //!
-//! Frames with no button held are traced since 2026-12-11: the single late frames of
-//! `cargo xtask smooth`'s hover bar and picker scenarios had no trace to tell the
-//! overlay's lateness from the compositor's (the drags' were the compositor's, on the PC's
-//! 4 s input stalls).
-//!
 //! Off unless the environment variable [`TRACE_VAR`] names a file when snip starts (read
 //! once). Off, it costs one look at a flag per frame and per turn of the loop. On, the
 //! overlay keeps one line per such frame in memory, and writes the lines when the press
@@ -53,9 +48,7 @@
 //!   compositor's layers changed (the zone line and the light's bands in flight, or a
 //!   crossing while the bars' acrylic holds the light): it presented nothing, and
 //!   `paint_start_qpc` and `commit_done_qpc` are when its commit was called and returned.
-//!   Traced since 2026-12-13: `cargo xtask smooth`'s window sweeps had no trace of the
-//!   frames that show a crossing, so a crossing the recorder fetched late could not be told
-//!   from one Facet committed late. These rows share no present with the swap chain's.
+//!   These rows share no present with the swap chain's.
 //! - `sync_interval`: DXGI `SyncInterval` passed to `Present` / `Present1` (`0` for immediate,
 //!   `1` for vblank-synced, empty when no marks present ran such as `layers_only`).
 //! - `idle_qpc`: QPC timestamp at or after which neither another CPU frame nor any

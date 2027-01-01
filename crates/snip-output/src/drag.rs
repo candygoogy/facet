@@ -373,8 +373,7 @@ mod tests {
         assert!(drag_thumbnail(&small) == small);
     }
 
-    /// The drag image as it was made before the picture was walked row by row: for each of
-    /// its pixels, the mean of the block of the picture it covers.
+    /// Each drag image pixel is the mean of the source block it covers.
     fn thumbnail_by_blocks(picture: &Bitmap) -> Bitmap {
         let Size { w, h } = picture.size;
         let long = w.max(h).max(1);

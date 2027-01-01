@@ -1,4 +1,4 @@
-//! Renderer tests. All but the last run off-screen on the software backend.
+//! Renderer tests for off-screen drawing and window targets.
 
 // Test helpers outside `#[test]` functions unwrap too.
 #![allow(clippy::unwrap_used)]

@@ -1,6 +1,5 @@
-//! Controls of snip-ui's own, beside gpui-component's, drawn with the design tokens of
-//! [`crate::theme::Palette`]. Every window builds its pages
-//! from these, so one kind of thing has one design:
+//! All windows share these controls and the design tokens in [`crate::theme::Palette`]
+//! so each kind of control looks the same throughout the app.
 //!
 //! - [`card`]: [`card::SettingsCard`] (one setting's row), [`card::CardGroup`] (rows joined,
 //!   dependent ones indented), [`card::section_header`], [`card::SummaryCard`] (a page's

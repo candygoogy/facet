@@ -188,12 +188,9 @@ impl State {
     /// for Core, fading out only when the recording counts down ([`super::fade::fades_out`]);
     /// with one too small, the bar's note says so and the overlay stays.
     ///
-    /// The windows' capture exclusion is left alone. They used to be set to
-    /// `WDA_EXCLUDEFROMCAPTURE` here while shown, hidden, then set back to
-    /// `WDA_NONE`: after that, other programs' XAML pop-ups (Windows Terminal's new-tab
-    /// menu, File Explorer's address bar list) no longer opened until Facet ended. The
-    /// warm-up did the same toggle around its hidden show, with the
-    /// same symptom; a capture that never toggles it leaves the pop-ups working.
+    /// Leave capture exclusion unchanged here and during warm-up. Toggling
+    /// `WDA_EXCLUDEFROMCAPTURE` can prevent other apps' XAML pop-ups from opening
+    /// until Facet exits.
     pub(super) fn start_recording(&mut self) {
         let Some(token) = self.guard_commit_result() else {
             return;

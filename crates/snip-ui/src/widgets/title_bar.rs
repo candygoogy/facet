@@ -165,7 +165,7 @@ impl TitleBar {
     }
 }
 
-/// Renders a 40×32 subtle WinUI 3 title-bar Back button with a crisp 12 px arrow glyph and
+/// Renders a 40×28 subtle WinUI 3 title-bar Back button with a crisp 12 px arrow glyph and
 /// tactile `-1.5 px` directional nudge on press.
 fn render_nav_button(
     btn: NavButton,

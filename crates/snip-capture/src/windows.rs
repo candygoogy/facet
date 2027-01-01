@@ -810,8 +810,6 @@ mod tests {
         assert!(!rect_on_virtual_screen(rect(0, 0, 0, 0), None));
     }
 
-    /// Styles read on Windows 11 (2026-12-11): the overflow of hidden icons is a candidate;
-    /// framed windows (browsers, UWP frames, Terminal) and the redirected taskbar are not.
     /// Media controls over quick settings: two popups of `ShellHost.exe` share a box, and
     /// the card on its foot is quick settings'. It stands for the window whose look it
     /// holds, not for the media controls above it.
@@ -839,9 +837,6 @@ mod tests {
         assert!(!may_have_clear_margin(0x9600_0000, || 0x0000_0088));
     }
 
-    /// The overflow's window as recorded (3386,1917 to 3737,2088 at 150 %), with its XAML
-    /// island spanning all of it: the highlight takes the panel, not the clear margin left
-    /// of and above it.
     #[test]
     fn a_click_through_window_over_a_whole_monitor_is_an_overlay_not_a_window() {
         let (layered, through) = (WS_EX_LAYERED.0, WS_EX_TRANSPARENT.0);

@@ -5,8 +5,8 @@
 //! **Look.** The window has `WS_EX_NOREDIRECTIONBITMAP`, its frame extended over the whole
 //! client area and DWM's main-window backdrop (`snip_win::apply_mica`); the client area is
 //! a paced, premultiplied DirectComposition swap chain, clear where the Mica shows (the
-//! command row) and painted elsewhere. Without Mica (before Windows 11 22H2) the client
-//! area paints the Mica's base colour itself.
+//! command row) and painted elsewhere. If Windows refuses Mica, the client area
+//! paints the base colour itself.
 //!
 //! **Input.** Presses go through [`Markup`] as on the overlay (`Markup::route_canvas`), in
 //! window pixels for the controls and picture pixels for the tools, whatever the zoom. The
@@ -1412,8 +1412,7 @@ impl Editor {
         register_frame_class(CLASS, Some(window_proc))?;
         let (work, scale) = match options.near {
             Some(area) => work_area_for(area)?,
-            // Opening from a card or notification used to try the primary again
-            // if the first lookup failed during a display change.
+            // Retry the primary monitor lookup if a display change interrupts it.
             None => primary_work_area().or_else(|_| primary_work_area())?,
         };
         let size = window_size(picture.size, work, scale);
@@ -5915,7 +5914,7 @@ impl State {
         all
     }
 
-    /// "Save as" (: Ctrl+S): the dialog opens in the file's folder with its name, or
+    /// "Save as" (Ctrl+S) opens the dialog in the file's folder with its name, or
     /// with a new screenshot name. True when the picture was saved.
     fn save_as(&mut self, how: Saving) -> bool {
         #[cfg(test)]
@@ -6178,7 +6177,7 @@ impl State {
                     self.saves_out += 1;
                     return true;
                 }
-                // No thread: saved here, as before.
+                // Save on this thread if the worker cannot start.
                 Err(e) => warn!("editor: no thread to save on, saving here: {e}"),
             }
             self.save_running = before.lock().unwrap_or_else(PoisonError::into_inner).take();
@@ -6470,7 +6469,7 @@ impl State {
         else {
             return;
         };
-        // Principle 2: inspect EVERY HWND observed by the worker during backoff/attach/settle;
+        // Inspect every HWND observed by the worker during backoff/attach/settle;
         // any foreign observation aborts takeover even if the game returned before dispatch.
         let worker_reply = p.reply.take();
         self.recycle_reply(p.reply);
@@ -8089,13 +8088,12 @@ impl State {
             ));
             self.deferred = true;
         }
-        // The canvas while a zoom glides or the crop tool's marks and dim come or go, and
-        // once more where they land. Round a crop of the whole picture with the view
-        // still, no dim shows: its marks only.
         if self.spot_running(now) {
             self.spot_dirty();
             self.deferred = true;
         }
+        // Repaint the canvas as zoom, frame or crop changes and once more at rest.
+        // A still view cropped to the whole picture needs only the marks, with no dim.
         if gliding || self.frame_running(now) || self.crop_motion.running(now) {
             match self.crop_painted(Some(now)) {
                 Some((c, _))
@@ -8819,8 +8817,8 @@ fn over_bar(bar: &Bar, p: Point) -> bool {
 /// Whether a frame changed by input presents now: always on a window never shown (tests);
 /// while the pointer or the wheel drives the picture (`driven`), never, so the frame signal
 /// is left for the loop's wait and the frame comes there, once per refresh with all the
-/// input handled before it (a move that took the signal only to find the display busy
-/// left that refresh without a frame, as on the overlay before it was fixed there); otherwise
+/// input handled before it. Taking the signal on a move while the display is busy
+/// would cost a frame. Otherwise, present
 /// when the display can take one (`ready`, which takes the signal).
 fn presents_now(show: bool, driven: bool, ready: impl FnOnce() -> bool) -> bool {
     !show || (!driven && ready())
@@ -8903,7 +8901,7 @@ fn copy_image_now(input: SaveInput, ticket: ClipTicket, done: crate::app::CopyDo
 /// What to repaint round a crop rectangle that moves from `a` to `b` (window pixels), its
 /// marks reaching `reach` either way: four bands along its edges, from where each edge was
 /// to where it is, that hold both rectangles' marks and the dim that changes between them.
-/// They only touch, so [`merge`] keeps them apart (one that shrank to nothing is dropped).
+/// They only touch, so [`merge_into`] keeps them apart (one that shrank to nothing is dropped).
 fn crop_bands(a: Rect, b: Rect, reach: i32) -> [Rect; 4] {
     let span = |p: i32, q: i32| (p.min(q) - reach, p.max(q) + reach);
     let (left, right) = (span(a.left, b.left), span(a.right, b.right));
@@ -10877,7 +10875,7 @@ mod tests {
         poll_until_sent(&mut s);
         let sent = pictures();
         assert_eq!(sent.len(), 1);
-        // The pixels the copy waited for before: the same flattening, read back at once.
+        // The copy must match a synchronous read of the flattened picture.
         assert_eq!(*sent[0], *s.flattened().unwrap());
         assert_eq!(
             sent[0].pixel(20, 30),
@@ -11936,7 +11934,7 @@ mod tests {
         }
     }
 
-    /// Opens the caption tool and writes `text` in a new caption at `at`.
+    /// With the caption tool active, click `at` and type `text`.
     fn write_at(e: &Editor, at: Point, text: &str) {
         click_at(e, at);
         for c in text.bytes() {
@@ -13127,7 +13125,7 @@ mod tests {
 
     /// The pointer on the colour picker's button makes what its bar's first frame needs
     /// ahead (its acrylic's picture, backdrops, shadows), so that frame only paints; a
-    /// click without it makes them on the way, as before.
+    /// click without it makes them on the way.
     #[test]
     fn the_picker_s_bar_is_made_ahead_when_its_button_is_hovered() {
         for hover in [true, false] {
@@ -14291,12 +14289,8 @@ mod tests {
         assert_eq!(row_focus(&e), Some(ControlId::Redo));
     }
 
-    /// Exercises the REAL `Editor::open_with`, `on_foreground_done`, `ask_close`, and
-    /// `close_now` callers over a full-screen game (never bypassing production calls):
-    /// 1. Game already in front before show -> routes to helper, never calls `bring_shown`, cancels on close.
-    /// 2. Game returns AFTER pre-show check / during `ShowWindow` -> re-validates after show, routes to helper, never calls `bring_shown`.
-    /// 3. `on_foreground_done` rechecks foreground ownership AFTER `raise_shown`'s window walks before releasing clip or setting focus.
-    /// 4. `ask_close` on an unsaved editor while a game is in front -> routes to helper, never calls synchronous `SetForegroundWindow`.
+    /// Over a full-screen game, the editor uses the foreground helper, checks ownership
+    /// before taking focus and cancels pending work on close.
     #[test]
     fn editor_over_full_screen_game_uses_helper_and_cancels_on_close() {
         use std::cell::Cell;
@@ -14474,12 +14468,8 @@ mod tests {
         e2.state.borrow_mut().close_now();
     }
 
-    /// Pass 5 Finding 4:
-    /// 1. When a game was in front before ShowWindow and the user switched to another app
-    ///    during ShowWindow, skip takeover completely (never queue helper against the foreign
-    ///    app and never call sync bring_shown to steal focus from it). Same for ask_close.
-    /// 2. A stale helper reply with an older generation must not remove or discard a newer
-    ///    pending acquisition request.
+    /// Switching apps during show prevents takeover. A stale helper reply must leave
+    /// a newer request intact.
     #[test]
     fn editor_skips_foreign_switch_during_show_and_ignores_stale_generation_reply() {
         let events = crate::logging::events(check_foreign_switch_and_stale_reply);
@@ -14645,7 +14635,7 @@ mod tests {
             "stale reply must not discard the current editor acquisition's focus"
         );
 
-        // 4. Finding 2: real helper worker sees FOREIGN during backoff and aborts; even if GAME
+        // 4. The helper aborts on FOREIGN during backoff. Even if GAME
         // returns before `on_foreground_done`, the editor reads `req.reply` and aborts without
         // retrying, focusing, or freeing clip.
         struct BackoffForeignOps {
@@ -14710,10 +14700,8 @@ mod tests {
         e.state.borrow_mut().close_now();
     }
 
-    /// Pass 7 Finding 4 (`p6_editor_zero_race`): the full-screen verdict and verified HWND travel
-    /// together (`Option<isize>`) and pass through the shared `decide_editor_foreground` guard.
-    /// Seeing null, then GAME passing the check, then OTHER after ShowWindow/SW_RESTORE must
-    /// skip takeover completely (never queue helper against OTHER and never run sync bring_shown).
+    /// A full-screen verdict belongs to the exact window checked, even if the first
+    /// foreground lookup returned null. A different window after show blocks takeover.
     #[test]
     fn editor_full_screen_verdict_binds_exact_hwnd_and_rejects_zero_race() {
         use std::cell::Cell;
@@ -15125,12 +15113,8 @@ mod tests {
         );
     }
 
-    /// Failing-first test: under confirmed VRR, rapid 250 Hz pen drag moves inside the minimum
-    /// VRR present interval must coalesce onto a lazy one-shot cooldown timer and present with
-    /// `sync_interval = 0` rather than falling onto `frame_waitable` with `sync_interval = 1`
-    /// (interleaving `Present(0)` and `Present(1)` on a `FLIP_SEQUENTIAL` swap chain causes a
-    /// 40-56 frame / >300 ms DWM presentation backlog). Ending the drag must disarm the cooldown
-    /// timer immediately so animations return cleanly to `frame_waitable`.
+    /// Fast VRR drags must coalesce on the cooldown timer. Mixing sync intervals
+    /// builds a presentation backlog. Ending the drag must restore the waitable path.
     #[test]
     fn editor_vrr_fast_drag_never_interleaves_sync1_or_leaks_waitable_credits() {
         let dir = trace_dir("snip-ed-vrr-no-interleave");
@@ -15207,10 +15191,8 @@ mod tests {
         );
     }
 
-    /// Failing-first test: while a VRR drag cooldown timer is armed, a foreign window's wake
-    /// (with a ready swap chain) and an early wait timeout must not paint early, cancel the
-    /// cooldown, consume waitable credits, or interleave `sync_interval = 1`. Once the cooldown
-    /// deadline passes, a timeout fallback must still present with `sync_interval = 0`.
+    /// Foreign wakes and early timeouts must leave the VRR cooldown and credits intact.
+    /// A timeout past the deadline still presents at interval zero.
     #[test]
     fn editor_vrr_armed_cooldown_ignores_foreign_wakes_and_early_timeouts() {
         let dir = trace_dir("snip-ed-vrr-foreign-wake");
@@ -15326,9 +15308,7 @@ mod tests {
         );
     }
 
-    /// Failing-first test: an unchanged cooldown timer tick must only keep `frame_in_hand`
-    /// when `Target::frame_ready()` actually drained a swap-chain credit, never banking a
-    /// fictitious credit when the drain took zero signals.
+    /// An unchanged cooldown tick can keep a credit only if it drained a signal.
     #[test]
     fn editor_vrr_unchanged_cooldown_tick_tracks_credits_without_banking_fictitious_signal() {
         let e = animated_editor_with_text(false);
@@ -15432,10 +15412,8 @@ mod tests {
         send(&e, WM_LBUTTONUP, 0, p2);
     }
 
-    /// Failing-first test: if VRR ends mid-drag without a display mode change or a 150 ms
-    /// idle pause (e.g. a borderless game exits behind the editor during continuous drawing),
-    /// periodic active rechecks must detect sustained nominal refresh and lift the 137 Hz
-    /// throttle back to `frame_waitable` within a bounded time.
+    /// When fixed refresh returns mid-drag, rechecks must lift the VRR throttle
+    /// even without an idle pause or display mode change.
     #[test]
     fn editor_vrr_mid_drag_return_to_fixed_refresh_lifts_throttle() {
         let e = animated_editor_with_text(false);
@@ -15523,11 +15501,8 @@ mod tests {
         );
     }
 
-    /// Failing-first test: if drag cooldown timer `H` wakes `MsgWaitForMultipleObjectsEx` at
-    /// `woke`, and queued messages drained before `on_frame_timed` present immediately and rearm
-    /// the same handle `H` for a later deadline (via either a second queued move or an
-    /// overlapping fade animation), delivering the saved `(Some(H), woke)` must NOT consume
-    /// the newly armed deadline or trigger a second interval-zero paint in the same turn.
+    /// A saved timer wake must not fire a new deadline on the same handle if queued
+    /// messages already presented and rearmed it before dispatch.
     #[test]
     fn editor_vrr_consumed_cooldown_wake_does_not_fire_rearmed_cooldown_early() {
         let e = animated_editor_with_text(false);

@@ -1,13 +1,12 @@
 //! Reading, standalone tool mode preservation, and preview card on-screen checks
-//! (`--only reading`) for round 0.9.0 fixes:
-//! - Text extractor (`Win+Shift+T`), then a normal screenshot (`Win+Shift+S`): the mode chosen
-//!   before is kept, and also after changing the settings file in between (`88049a12`,
-//!   `08668a86`).
+//! (`--only reading`):
+//! - After Text extractor (`Win+Shift+T`), a normal screenshot (`Win+Shift+S`) uses
+//!   the chosen mode, including changes made in the settings file.
 //! - Standalone colour picker (`Win+Shift+C`), then a normal screenshot (`Win+Shift+S`): picks
-//!   exact HEX colour and keeps updated screenshot settings (`88049a12`, `08668a86`, `c79572c0`).
+//!   exact HEX colour and keeps updated screenshot settings.
 //! - Preview card goes away on time, stays while the pointer is on it (including leave and
 //!   re-enter), dismisses on time after leaving, and resets its stay timer when replaced by a
-//!   newer capture (`0707d5cb`, `78fd36f2`, `9cb6013d`).
+//!   newer capture.
 
 use std::time::{Duration, Instant};
 
@@ -63,15 +62,15 @@ pub(super) fn run(ctx: &Ctx, pid: u32, report: &mut impl FnMut(String, Result<()
     for (case, name) in [
         (
             Case::TextExtractorThenScreenshot,
-            "text extractor then screenshot: prior mode kept, settings change honoured (guards 88049a12, 08668a86)",
+            "text extractor then screenshot: prior mode kept, settings change honoured",
         ),
         (
             Case::ColorPickerThenScreenshot,
-            "colour picker then screenshot: exact HEX and updated mode kept (guards 88049a12, 08668a86, c79572c0)",
+            "colour picker then screenshot: exact HEX and updated mode kept",
         ),
         (
             Case::PreviewCardDismissAndHover,
-            "preview card dismisses on time, stays on hover/re-hover and resets on replacement (guards 0707d5cb, 78fd36f2, 9cb6013d)",
+            "preview card dismisses on time, stays on hover/re-hover and resets on replacement",
         ),
     ] {
         if case == Case::TextExtractorThenScreenshot {
@@ -210,8 +209,8 @@ fn case_text_extractor_then_screenshot(ctx: &Ctx, pid: u32) -> Result<(), String
     }
 
     // 3. Change settings file to Rectangle + Quick markup OFF, run Text extractor again, then
-    //    take a normal screenshot. Guards 88049a12 & 08668a86: Text extractor must NOT restore
-    //    the earlier FullScreen + Quick markup ON choices over the settings change.
+    //    take a normal screenshot. Text extractor must preserve the new settings
+    //    instead of restoring FullScreen and Quick markup ON.
     reading_settings(ctx, pid, "rectangle", false, false, 1, false, true)?;
     run_text_extractor(ctx, pid, patch.patch, false)?;
     wait_idle(pid);
@@ -407,8 +406,8 @@ fn case_preview_card_dismiss_and_hover(ctx: &Ctx, pid: u32) -> Result<(), String
         dismiss_ms.push(elapsed);
     }
 
-    // 2. Preview card stays while hovered, survives leave + re-enter (`78fd36f2`), and
-    //    dismisses on time once the pointer leaves (`0707d5cb`, `9cb6013d`).
+    // 2. Preview card stays while hovered, survives leave + re-enter, and
+    //    dismisses on time once the pointer leaves.
     wait_idle(pid);
     let cards_before = ctx.log.mark();
     let _ = select_rectangle(ctx, pid)?;
@@ -452,7 +451,7 @@ fn case_preview_card_dismiss_and_hover(ctx: &Ctx, pid: u32) -> Result<(), String
     check_dismiss_duration(after_leave_ms, 1000.0)
         .map_err(|e| format!("after pointer left preview card: {e}"))?;
 
-    // 3. Replacement card resets the stay timer (`78fd36f2`): card #1's timer cannot dismiss
+    // 3. Replacement card resets the stay timer: card #1's timer cannot dismiss
     //    card #2 early.
     reading_settings(ctx, pid, "rectangle", false, true, 2, true, true)?;
     wait_idle(pid);

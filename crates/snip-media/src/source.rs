@@ -53,7 +53,7 @@ use crate::timeline::{TICKS_PER_SECOND, Ticks};
 
 /// Frames handed out before a texture is drawn into again: a frame's texture stays as it is
 /// while the next `RING - 1` frames are made. Copy it to keep it longer. Three slots hold
-/// the current frame, `Source::last`, and `recorder::latest` (-33.2 MB VRAM at 4K vs 4).
+/// the current frame, `Source::last`, and `recorder::latest`.
 const RING: usize = 3;
 /// Buffers in Graphics Capture's frame pool.
 const POOL_BUFFERS: i32 = 2;
@@ -674,7 +674,7 @@ impl Source {
                 return Err(dev_err("CreateCaptureSession", &e));
             }
         };
-        // Refused on older Windows; the capture still works, with the border or pointer.
+        // Capture can continue with the border or pointer if Windows refuses either setting.
         if session.SetIsBorderRequired(false).is_err() {
             tracing::warn!("the capture border cannot be turned off");
         }
@@ -1220,7 +1220,7 @@ mod tests {
     }
 
     /// A window that shrank below what the encoders take after it was picked is refused
-    /// as too small, not handed to them to fail (found in review).
+    /// as too small before it reaches the encoder.
     #[test]
     fn a_window_too_small_to_encode_is_refused_as_such() {
         assert!(matches!(window_video(30, 30), Err(MediaError::TooSmall)));

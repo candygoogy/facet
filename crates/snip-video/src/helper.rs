@@ -1802,9 +1802,8 @@ impl App {
             }
             _ => None,
         };
-        // Nothing is made for the next recording here: the device this one ran on stays
-        // kept ([`media_device`]) for the review and for the next prepare, and making a
-        // spare during the clip window's open held up its motion (75-190 ms).
+        // Reuse the media device for review and the next recording.
+        // Making a spare here would stall the clip window's opening animation.
         follow_up
     }
 
@@ -1920,10 +1919,8 @@ impl App {
         let id = self.job_id;
         // The recorder is prepared on a worker on the media device (not the UI's) so WGC,
         // shader conversion, VideoProcessorBlt, and Media Foundation's hardware encoder MFT
-        // never share an immediate context with the UI thread's Direct2D renderer. A clip
-        // window playing meanwhile decodes on the same device: measured headlessly
-        // (2026-12-11, 1080p60 recording beside a 1080p60 or 4K60 clip playing, 3 rounds)
-        // it drops no frame either way and submits as fast as on a device of its own.
+        // never share an immediate context with the UI thread's Direct2D renderer.
+        // Any clip playing meanwhile decodes on the media device.
         let prewarmed = self.prewarmed.take();
         // No writer is made again after this: the job's own is being made.
         self.expect = None;
@@ -1979,10 +1976,8 @@ impl App {
 
     /// The count begins now, after the border's and the record bar's first frames (made
     /// first in the same turn, their windows new): the countdown's first frame, painted
-    /// with `paint`, comes last in the turn, so nothing after it holds its next frame up
-    /// (2026-12-11: they held it up 22-28 ms on a cold helper). The seconds Core hears
-    /// count from here too. With the warm-up ([`App::warm_ahead`]) the countdown's early
-    /// hole went from 37-59 to 15-25 ms on the screen (2026-12-11).
+    /// with `paint`, comes last so window creation cannot delay the next frame.
+    /// Core counts the seconds from here too.
     fn start_count(&mut self, paint: bool) {
         let Some(c) = &mut self.countdown else {
             return;
@@ -3287,7 +3282,7 @@ mod tests {
         }
     }
 
-    /// Re-review N2: "forwarded" has a code of its own: none of the helper's other codes
+    /// `forwarded` has a code of its own: none of the helper's other codes
     /// (0 done, 1 cannot start, 2 bad arguments), not the C runtime's `abort()` (3), not a
     /// panic out of `main` (101). Core reads a crash as one.
     #[test]
@@ -3530,7 +3525,7 @@ mod tests {
         assert_eq!(last_record_size_in(&dir), None);
     }
 
-    /// Bug 3: on shutdown (`StopKind::DropForQuit`), a zero-sample clip that was rejected
+    /// On shutdown (`StopKind::DropForQuit`), a zero-sample clip that was rejected
     /// and deleted must not produce `RecState::Finished` with a nonexistent path; it must
     /// report the real stop result (failure / `TooShort` / real `Summary`).
     #[test]

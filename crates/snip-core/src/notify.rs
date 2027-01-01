@@ -37,8 +37,7 @@ pub(crate) const KEPT: usize = 3;
 /// shadow, on transparency (the notification's own background shows around it).
 pub(crate) const HERO: Size = Size { w: 728, h: 364 };
 /// The space kept around the capture in [`HERO`], in pixels: at the sides, above, and below
-/// (more, for the shadow's drop). Tuned smaller: the capture is about
-/// 6 % bigger than with 22 all round.
+/// (more, for the shadow's drop).
 const HERO_SIDE: u32 = 10;
 const HERO_TOP: u32 = 8;
 const HERO_BOTTOM: u32 = 16;
@@ -1232,8 +1231,6 @@ pub(crate) fn hero_picture(capture: &Bitmap) -> Bitmap {
     let w = HERO.w as usize;
     let coverage = Coverage::new(pw, ph);
     let mut out = Bitmap::new(HERO);
-    // The shadow's coverage depends only on `(pw, ph)`: reuse the blurred alpha mask across
-    // repeated captures of the same aspect ratio (every full-screen shot).
     HERO_SHADOW.with(|slot| {
         let mut guard = slot.borrow_mut();
         let cached = match guard.as_ref() {

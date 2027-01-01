@@ -1,13 +1,12 @@
-//! Editor on-screen checks (`--only editor`) for round 0.9.0 fixes:
+//! Editor on-screen checks (`--only editor`):
 //! - Copy (`Ctrl+C`), Copy as PNG file (`Ctrl+Shift+C`), and Copy as picture in the right-click
 //!   menu (`MenuCopy`) while a tall picture with a drawing is still being saved, checking exact
-//!   pixels, whole saved PNG, off-thread row assembly, and window responsiveness (`536e2011`,
-//!   `3bf1abc6`).
+//!   pixels, whole saved PNG, off-thread row assembly, and window responsiveness.
 //! - Copied words (`Scan text` -> `Copy all text`), colour (`Colour picker` -> HEX), and
 //!   selected caption (`Ctrl+C`) while the harness holds the clipboard open for a moment, plus
-//!   failed caption `Cut` keeping the caption intact (`88664ab8`, `76d933e6`).
-//! - Undo, Redo, and closing right after without racing keyboard input (`536e2011`, `eddb024c`).
-//! - Reserved Windows device stems (`COM¹.png`, `NUL.png`) refused by `facet open` (`175bcd94`).
+//!   failed caption `Cut` keeping the caption intact.
+//! - Undo, Redo, and closing right after without racing keyboard input.
+//! - Reserved Windows device stems (`COM¹.png`, `NUL.png`) refused by `facet open`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -735,7 +734,7 @@ fn case_held_clipboard_text_colour_caption(ctx: &Ctx, pid: u32) -> Result<(), St
         let (client, scale, row_off) = focus_editor(ctx, h)?;
         let mut held_pings = Vec::with_capacity(3);
 
-        // 1. Copied words while clipboard is held (guards 88664ab8).
+        // 1. Copied words while clipboard is held.
         let before_scan = ctx.log.mark();
         let scan_btn = centre_of(row_button(&row_off, ControlId::ScanText)?);
         click(scan_btn.0, scan_btn.1)?;
@@ -768,7 +767,7 @@ fn case_held_clipboard_text_colour_caption(ctx: &Ctx, pid: u32) -> Result<(), St
             }
         }
 
-        // 2. Copied colour while clipboard is held (guards 88664ab8).
+        // 2. Copied colour while clipboard is held.
         let before_pick = ctx.log.mark();
         let pick_btn = centre_of(row_button(&row_on, ControlId::ColorPick)?);
         click(pick_btn.0, pick_btn.1)?;
@@ -838,7 +837,7 @@ fn case_held_clipboard_text_colour_caption(ctx: &Ctx, pid: u32) -> Result<(), St
         // Leave Colour picker.
         sys::press_key(0x1B);
 
-        // 3. Selected caption Copy while clipboard held + failed Cut intact (guards 76d933e6).
+        // 3. Copy the selection while the clipboard is held. A failed Cut must preserve it.
         let text_btn = centre_of(row_button(&row_off, ControlId::AddText)?);
         click(text_btn.0, text_btn.1)?;
         click(pic.left + 120, pic.top + 80)?;

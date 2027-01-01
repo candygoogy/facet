@@ -1,5 +1,4 @@
-//! Painting turned shapes. Off-screen, on the software backend. Apart
-//! from `draw.rs`, whose timing test must not share the processor with these.
+//! Painting turned shapes off-screen on the software backend.
 
 // Test helpers outside `#[test]` functions unwrap too.
 #![allow(clippy::unwrap_used)]

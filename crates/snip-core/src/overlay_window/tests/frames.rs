@@ -1147,8 +1147,7 @@ fn the_light_fades_with_the_line_from_the_change_s_own_frame() {
 /// The marks' frames at 240 Hz: one at each compositor frame turn, and a crossing into
 /// another window painted at once between two of them. Every turn samples a moment of its
 /// own, a refresh after the one before; the crossing's frame takes the place of the turn's
-/// frame, still to be composed, and samples its moment. Before 2026-12-12 it sampled a
-/// refresh further, which left the next turn nothing new to show.
+/// frame, still to be composed, and samples its moment.
 #[test]
 fn a_crossing_between_two_frames_leaves_no_frame_without_a_step() {
     let lead = Duration::from_micros(4_167);
@@ -1183,8 +1182,7 @@ fn a_crossing_between_two_frames_leaves_no_frame_without_a_step() {
 /// Window mode, two windows well below the capture bar: a crossing from one to the other
 /// changes nothing the marks layer paints (the light under the bar's acrylic stays as it
 /// is), so while the marks layer's display has not taken its last frame yet, the line and
-/// the light's bands still go to the new window at once, with nothing presented. Before
-/// 2026-12-12 they waited for that layer's frame signal, a refresh late.
+/// the light's bands still go to the new window at once, with nothing presented.
 #[test]
 fn a_crossing_that_changes_no_marks_moves_the_line_without_their_signal() {
     let bounds = rect(0, 0, 1280, 720);
@@ -1223,9 +1221,7 @@ fn a_crossing_that_changes_no_marks_moves_the_line_without_their_signal() {
 
 /// Window mode, two windows side by side under the capture bar: while the light flies from
 /// one to the other, the bar's acrylic keeps showing it where it was and the marks layer
-/// presents nothing; once it lands, one frame brings the acrylic up to date. Before
-/// 2026-12-12 every frame of the flight repainted the acrylic, so a crossing right after
-/// found a frame queued and showed a refresh late (`cargo xtask smooth`, window sweep fast).
+/// presents nothing. Once it lands, one frame brings the acrylic up to date.
 #[test]
 fn a_flight_under_a_bar_repaints_its_acrylic_once_when_it_lands() {
     let bounds = rect(0, 0, 1280, 720);
@@ -1771,7 +1767,7 @@ fn a_rectangle_drag_updates_selection_line_and_dim_bands_in_one_commit() {
     );
 }
 
-/// Finding 1: releasing straight into an instant copy at a newer pointer position (without an
+/// Releasing straight into an instant copy at a newer pointer position (without an
 /// intervening move frame, or after release snapping) must never split dim bands from
 /// `SelectionLine` on the exit fade.
 #[test]
@@ -1824,7 +1820,7 @@ fn instant_copy_release_freezes_dim_bands_and_selection_line_together() {
     end_fades(&mut overlay);
 }
 
-/// Finding 1: cancelling an overlay right after an unpresented drag move must keep dim bands
+/// Cancelling an overlay right after an unpresented drag move must keep dim bands
 /// and `SelectionLine` frozen together on the exit fade.
 #[test]
 fn cancel_exit_after_unpresented_move_never_splits_bands_and_line() {
@@ -1857,7 +1853,7 @@ fn cancel_exit_after_unpresented_move_never_splits_bands_and_line() {
     end_fades(&mut overlay);
 }
 
-/// Finding 1: an early rectangle drag while `Window::veiled` is still true (GPU delayed on
+/// An early rectangle drag while `Window::veiled` is still true (GPU delayed on
 /// first frame reveal) must update `SelectionLine` in the same commit as `dim_bands`.
 #[test]
 fn early_drag_while_veiled_never_splits_dim_bands_and_selection_line() {
@@ -1889,7 +1885,7 @@ fn early_drag_while_veiled_never_splits_dim_bands_and_selection_line() {
     end_fades(&mut overlay);
 }
 
-/// Finding 1 & Round 4: if `show_selection_line` fails, the overlay must never commit a bare
+/// If `show_selection_line` fails, the overlay must never commit a bare
 /// dim hole with no frame (falling back to painting both dim and frame on `marks` with
 /// compositor bands cleared), must stay in fallback for the remainder of that capture session
 /// (including recording hand-off exit fade), and must start on the compositor line again on the
@@ -2050,7 +2046,7 @@ fn selection_line_failure_falls_back_to_marks_without_leaving_a_bare_dim_hole() 
     rec.end_exit();
 }
 
-/// Cost note: Text extractor pre-warms the `thin` variant of `SelectionLine` (both on direct
+/// Text extractor pre-warms the `thin` variant of `SelectionLine` (both on direct
 /// `show_extractor` and when switching from the capture bar via `open_extractor`) so the first
 /// thin drag paints zero base/dash surfaces.
 #[test]
@@ -2152,7 +2148,7 @@ fn text_extractor_warms_thin_selection_line_so_first_drag_paints_zero_surfaces()
     end_fades(&mut overlay);
 }
 
-/// Cost note: `Overlay::trim_idle` releases all virtual surfaces, targets/contexts, and visual
+/// `Overlay::trim_idle` releases all virtual surfaces, targets/contexts, and visual
 /// bindings for `SelectionLine` and `UnderlayLayer`, and the next capture re-warms cleanly.
 #[test]
 fn trim_idle_releases_selection_line_and_underlay_surfaces_and_rewarms_cleanly() {
@@ -2205,7 +2201,7 @@ fn trim_idle_releases_selection_line_and_underlay_surfaces_and_rewarms_cleanly()
     end_fades(&mut overlay);
 }
 
-/// Round 3 Finding 1: a late pointer-free replacement picture must submit its surface update in
+/// A late pointer-free replacement picture must submit its surface update in
 /// the SAME DirectComposition device commit as SelectionLine, dim bands, and underlay clip
 /// (never an intermediate `w.picture.present()` commit with the new line and old dim hole).
 #[test]
@@ -2270,7 +2266,7 @@ fn late_pointer_free_picture_commits_atomically_with_line_and_bands() {
     end_fades(&mut overlay);
 }
 
-/// Round 4 Finding 2: if `show_selection_line` fails on a turn where `marks` cannot present
+/// If `show_selection_line` fails on a turn where `marks` cannot present
 /// (e.g. a second monitor whose `marks` are unchanged and whose swap chain is busy), the
 /// overlay must keep the last complete visual state untouched (never hiding `SelectionLine`,
 /// clearing `dim_bands`, or committing a blank frame) and enter the `marks` fallback only once

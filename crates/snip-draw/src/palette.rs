@@ -1,8 +1,7 @@
 //! The colour palette of the pen, highlighter and shapes flyouts, and the default style.
 //!
-//! The names are Snipping Tool's 30 colour names in the order the editor shows
-//! them. The values are guesses
-//! from the names until Snipping Tool's are observed. TODO(F7 observe): palette values.
+//! The 30 colour names follow Snipping Tool's editor order. The values are estimates
+//! based on those names.
 
 use crate::object::{BLUR_DEFAULT_STRENGTH, Color};
 use crate::tools::{BlurStyle, BlurToolLook, Style};
@@ -74,10 +73,10 @@ pub const TRANSPARENT: NamedColor = NamedColor {
     },
 };
 
-/// The highlighter's opacity (40%). TODO(F7 observe).
+/// The highlighter's opacity (40%).
 pub const HIGHLIGHTER_ALPHA: u8 = 102;
 
-/// The style a new session starts with. TODO(F7 observe): every default.
+/// The style a new session starts with.
 pub fn default_style() -> Style {
     let red = PALETTE[6].color;
     let yellow = PALETTE[10].color;

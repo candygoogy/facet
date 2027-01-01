@@ -5,8 +5,8 @@
 //! ([`frame_outer_for`]), its frame extended over the whole client area and DWM's
 //! main-window backdrop ([`mica_or_solid`], through `snip_win::apply_mica`); the client area
 //! is a paced, premultiplied DirectComposition swap chain, clear where the Mica shows and
-//! painted elsewhere. Without Mica (before Windows 11 22H2) the client area paints Mica's
-//! base colour itself ([`MICA_BASE_DARK`], [`MICA_BASE_LIGHT`]).
+//! painted elsewhere. If Mica is unavailable, the client area paints its base colour
+//! ([`MICA_BASE_DARK`], [`MICA_BASE_LIGHT`]).
 
 use snip_geometry::{Rect, Size};
 use snip_win::WinError;

@@ -2241,8 +2241,7 @@ mod tests {
             .unwrap()
     }
 
-    /// The flattening in bands as it was before [`Bands`]: each band painted and read back
-    /// at once, then copied into the picture.
+    /// Reference for [`Bands`], painting, reading back and copying one band at a time.
     fn bands_one_at_a_time(
         r: &Renderer,
         base: Size,

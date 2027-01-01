@@ -1,11 +1,5 @@
-//! GPU regression test for Light-mode record bar alpha/blend integrity alongside media
-//! conversion (`Converter::draw`) and hardware encoding (`VideoProcessorBlt` + MF MFT).
-//!
-//! When `BlendEnable` is clobbered to `FALSE` (`OMSetBlendState(None)`), Direct2D's semi-
-//! transparent fills (`RecSystemSound` `t.hover`, dividers, red dot halo) and DirectWrite
-//! glyph quads (`0:10`, mic, pause, discard, `Stop` label) overwrite destination alpha with
-//! near-zero/zero instead of premultiplied `SRC_OVER`, punching transparent holes through the
-//! `Surface::System` acrylic luminosity layer to raw DWM Desktop Acrylic.
+//! If media conversion disables blending on the UI device, translucent fills and
+//! glyphs can punch holes in the light record bar's acrylic background.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -70,13 +64,8 @@ fn make_texture(
     tex.unwrap()
 }
 
-/// Verifies that Light-mode `paint_record_bar` under `Surface::System` keeps monotonic
-/// premultiplied `SRC_OVER` alpha (>= 228 on the acrylic bar surface, 255 inside `Stop`)
-/// across every control while:
-/// 1. A hardware `VideoWriter` (`VideoProcessorBlt` + MF H.264 MFT) runs concurrently on an
-///    isolated `GraphicsDevice::new()`, matching `facet-video`'s recorder architecture, and
-/// 2. `snip_media::hdr_to_sdr` (`Converter::draw`, calling `OMSetBlendState(None)` inside an
-///    isolated `ID3DDeviceContextState`) runs interleaved on the UI renderer's own device.
+/// Convert HDR on the UI device while encoding on a separate device.
+/// The bar must retain its alpha across all controls and Stop must stay opaque.
 #[test]
 fn light_mode_record_bar_keeps_blend_alpha_alongside_media_converter_and_encoder() {
     let ui_graphics = GraphicsDevice::new().expect("UI GraphicsDevice");

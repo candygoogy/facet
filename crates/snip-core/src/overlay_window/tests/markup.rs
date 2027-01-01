@@ -1437,7 +1437,7 @@ fn underlay_is_lazy_clips_atomically_on_shrink_and_repaints_on_grow() {
     }
 }
 
-/// Round 3 Finding 2: pen moves on an unfocused full-screen game output must count fresh
+/// Pen moves on an unfocused full-screen game output must count fresh
 /// underlay submissions when evaluating `game_input_due` so high-rate ink coalesces until the
 /// next refresh, while genuinely overdue ink still uses the game shortcut.
 #[test]
@@ -1525,7 +1525,7 @@ fn pen_moves_coalesce_on_unfocused_game_output_and_fire_when_overdue() {
     }
 }
 
-/// Round 3 Finding 3: an idle second monitor with a taken signal and no recent ink must not
+/// An idle second monitor with a taken signal and no recent ink must not
 /// defeat pen coalescing on the drawing monitor; pacing applies per output and preserves dirty
 /// regions until that output is due.
 #[test]
@@ -1617,7 +1617,7 @@ fn idle_second_monitor_does_not_defeat_pen_coalescing() {
     end_fades(&mut overlay);
 }
 
-/// Round 4 Finding 1: once a window is in `SelectionLine` fallback during a pen stroke, polling
+/// Once a window is in `SelectionLine` fallback during a pen stroke, polling
 /// `on_frame(None)` must never lose the swap chain's frame signal without presenting; the next
 /// pen move must still wake and paint on the real frame handle (or compositor clock).
 #[test]

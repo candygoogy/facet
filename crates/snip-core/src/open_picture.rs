@@ -1,6 +1,4 @@
 //! Opening an existing picture file or clipboard picture in Core's editor.
-//!
-//! Kept in its own module so Core's `app.rs` stays clean while other jobs edit it.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};

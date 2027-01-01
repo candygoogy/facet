@@ -493,11 +493,9 @@ impl From<std::io::Error> for Halt {
 /// filter) and [`encode_png_fast`] (`fast`: Paeth filter with `fdeflate` on small pictures and
 /// parallel AVX2 Paeth + dynamic Huffman zero-RLE stripes on large pictures).
 ///
-/// Why Paeth for the fast one (perf3, 2026-12-11, headless bench over plain UI, text, photo,
-/// mixed and transparent pictures): fdeflate after Paeth alone was no slower than after the
-/// adaptive filter on every picture (median 7 % less time, 0 to 23 %), as it skips trying
-/// five filters per row, for files 1 to 13 % larger. Up was quicker still but made files up to
-/// 2.7 times as large; zlib level 1 is quicker on text but five times slower on photos.
+/// With fdeflate, Paeth alone was no slower than the adaptive filter on any picture tried.
+/// It skips trying five filters per row. Up made files up to 2.7 times as large, and
+/// zlib level 1 was five times slower on photos.
 fn encode_png_with(
     b: &Bitmap,
     fast: bool,
@@ -1351,8 +1349,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// The decoder as it was (a second full-size buffer, pixel by pixel): what
-    /// [`decode_png`] must give, and its time before.
+    /// Reference for [`decode_png`], converting a full decoded buffer to BGRA pixel by pixel.
     fn decode_png_two_pass(bytes: &[u8]) -> Option<Bitmap> {
         // The default limit (64 MiB) is below a picture spanning several 4K monitors.
         let limits = png::Limits { bytes: 1 << 30 };

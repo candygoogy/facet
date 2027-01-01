@@ -1898,9 +1898,8 @@ mod tests {
         assert_eq!(lock(&shared).front, Some(2));
     }
 
-    /// Session 3: a one-frame step while paused whose frame ticked later than 40 ms. The
-    /// engine's old picture must never stand as the new frame for good: it goes over as
-    /// provisional, and the frame that ticks later replaces it.
+    /// After 40 ms without a tick, the old picture is provisional.
+    /// The next frame must replace it when it arrives.
     #[test]
     fn a_seek_without_a_tick_in_40_ms_hands_over_a_provisional_picture_and_keeps_waiting() {
         let ms = Duration::from_millis;
@@ -2026,10 +2025,8 @@ mod tests {
         assert_eq!(ticks.assumed(24, 60, true), (24, time_of(24, 60)));
     }
 
-    /// Screen session of 2026-12-04: one run in five, paused on 24, Right, and frame 25 had
-    /// not come by 2 s. Paused, a seek with nothing new by 500 ms is asked of the engine
-    /// again, and the frame that ticks after that lands it; the old picture, ticked again
-    /// when asked, does not.
+    /// While paused, retry a seek after 500 ms without a new frame.
+    /// A fresh tick for the old picture does not complete the step.
     #[test]
     fn a_step_whose_frame_does_not_come_is_asked_again() {
         let mut ticks = SeekTicks::default();
@@ -2084,8 +2081,7 @@ mod tests {
         assert!(!seek_dropped(0.508_333, 0.499_999, true));
     }
 
-    /// Session 2: played, paused, then Right. A frame the engine reported just after the
-    /// pause is not known to be its picture, so the step must seek and show the frame.
+    /// A tick just after pausing may show the wrong frame, so the next step must seek.
     #[test]
     fn a_step_after_a_pause_from_playing_always_seeks() {
         let mut held = EngineHeld::default();

@@ -1,6 +1,6 @@
-//! Frame-exact trim: the frames shown from `range.first` to `range.last` and their sound
-//! are decoded (from the key frame at or before the first) and encoded again, with the
-//! source's size, rate and bitrate, into a new plain MP4. The original stays as it is.
+//! Frame-exact trim to a new plain MP4 with sound. Copy the video from the first
+//! key frame in the range and re-encode any frames before it. Fall back to encoding
+//! the whole range when copying is unavailable. The original stays as it is.
 
 #![allow(unsafe_code)]
 
@@ -1396,9 +1396,6 @@ impl VideoIn {
             }
             let stride_u = stride_u.unwrap_or(0);
             let uv_off = uv_offset.unwrap_or(0);
-            // Zero-copy fast-path: when the decoded NV12 buffer is already tightly packed
-            // from byte 0 with exact length `len`, wrap it in a fresh sample without
-            // allocating or copying `bytes` (12.4 MB at 4K).
             if stride_u == w
                 && full_h == h
                 && first == start

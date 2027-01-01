@@ -777,8 +777,8 @@ fn button_dip(small: bool) -> (f32, f32) {
 
 /// Where a hint's panel may go in the chrome's window of `window` pixels, within `bounds`
 /// (the pointer's monitor there): `pad` pixels in from the window's edges, so the shadow
-/// round the panel ([`HINT_SHADOW_DIP`]) is never cut off by the window, as it was beside a
-/// small pin. The monitor's own edges stay as they are.
+/// round the panel ([`HINT_SHADOW_DIP`]) fits even beside a small pin. The monitor's
+/// own edges stay as they are.
 fn hint_room(bounds: Rect, window: Size, pad: i32) -> Rect {
     let inner = Rect {
         left: pad,
@@ -831,8 +831,7 @@ impl Around {
 /// (`monitor`, in the window's pixels): centred under the pin, [`LABEL_GAP_DIP`] below it;
 /// where the monitor ends sooner, inside the pin's bottom edge (on the monitor, the gap above
 /// its bottom, when the pin reaches past it); on a pin too low to hold it there, above the
-/// pin and its badge. Across, never past the monitor's sides (beside a small pin at the
-/// screen's edge it was cut off there).
+/// pin and its badge. Across, the label stays within the monitor's sides.
 pub(crate) fn label_at(
     pin: Size,
     around: Around,
@@ -2982,8 +2981,7 @@ pub(crate) mod tests {
     }
 
     /// Beside a pin shorter than the shadow's square, its top and bottom halves meet where
-    /// the art's offset shadow agrees: the shadow runs on down the pin's side without a step
-    /// (before, a lighter band above the middle met a darker one below it).
+    /// the art's offset shadow matches, so the shadow runs down the side without a seam.
     #[test]
     fn a_short_pins_shadow_has_no_seam_at_its_middle() {
         for scale in [100, 150] {
@@ -3293,7 +3291,7 @@ pub(crate) mod tests {
 
     /// The click-through glyph (TouchPointer) sits centred in the badge's circle at every
     /// scale: its box within a pixel of the centre, and its ink (heavier low down, the
-    /// hand) no more than a little under it. Centred as text, it sat 1 to 2 pixels low.
+    /// hand) no more than a little under it.
     #[test]
     fn the_click_through_glyph_is_centred_in_the_badge() {
         let accent = [0xb8, 0x5f, 0x00, 0xff];

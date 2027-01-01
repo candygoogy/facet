@@ -1,9 +1,5 @@
-//! Every registry value and key snip can touch, and a read-only text snapshot of them, for
-//! `cargo xtask regsnap` / `regdiff` a snapshot before install and one
-//! after uninstall must match.
-//!
-//! The list is built from the modules' own lists (the journal ids and keys of
-//! [`crate::screenclip`] and [`crate::notification`], the settings below), so a value added to a module is not missed.
+//! `cargo xtask regsnap` takes a read-only snapshot of each module's registry keys and values.
+//! `regdiff` checks that they match before installation and after removal.
 
 use windows::Win32::System::Registry::{
     REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_MULTI_SZ, REG_QWORD, REG_SZ,

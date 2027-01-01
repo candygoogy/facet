@@ -23,8 +23,8 @@
 //!   (`WS_EX_LAYERED`, `LWA_ALPHA`), which takes the material, border and shadow along,
 //!   and slides by moving.
 //!
-//! Where the backdrop cannot be set (Windows before 22H2), [`apply_material`] says so and
-//! the content paints an opaque surface itself ([`Surface::Solid`]).
+//! If [`apply_material`] cannot set the backdrop, the content paints an opaque surface
+//! ([`Surface::Solid`]).
 //!
 //! **Made once.** Making such a window, its DirectComposition target and its swap chain
 //! takes the UI thread long enough to stall an animation, so each kind is made once
@@ -108,10 +108,9 @@ pub struct Motion {
     pub leave_fade: Duration,
 }
 
-/// The corner card: it enters as the toast does, a [`TOAST_ENTER_DIP`] rise over
-/// [`TOAST_ENTER_MOVE`] with a [`TOAST_ENTER_FADE`] fade in (one entrance for the two; the card's
-/// own 16 DIP, 333 ms and 200 ms were outside the table). It drops 8 DIPs over 167 ms as it
-/// leaves, so its fade out is [`MOVING_FADE`] too.
+/// The corner card shares the toast's entrance, rising [`TOAST_ENTER_DIP`] over
+/// [`TOAST_ENTER_MOVE`] with a [`TOAST_ENTER_FADE`] fade. It drops 8 DIPs over 167 ms
+/// as it leaves, so it fades out over [`MOVING_FADE`] too.
 pub const CARD_MOTION: Motion = Motion {
     enter_offset: TOAST_ENTER_DIP,
     enter_move: TOAST_ENTER_MOVE,
@@ -533,7 +532,7 @@ pub fn create_window(
     set_opacity(hwnd, opacity);
     // Our own card or toast must not end up in the next capture while still on screen
     // (unless the demo switch keeps it capturable, `snip_win::demo_show_chrome`).
-    // Best effort: before Windows 10 2004 the call fails and the window stays capturable.
+    // If the call fails, the window stays capturable.
     let _ = snip_win::leave_out_of_captures(hwnd);
     Ok(hwnd)
 }
@@ -852,7 +851,7 @@ pub fn apply_material(hwnd: HWND, dark: bool) -> Surface {
     };
     // SAFETY: our window; `margins` is a live local.
     let extended = unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) }.is_ok();
-    // Refused before Windows 11 22H2, which does not know the attribute.
+    // The backdrop request can fail even when the frame was extended.
     let backdrop = extended && set(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW);
     // SAFETY: our window; only the frame is recalculated, so the attributes take effect.
     let _ = unsafe {

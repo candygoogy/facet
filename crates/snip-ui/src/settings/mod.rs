@@ -967,8 +967,7 @@ impl Model {
 
     /// Reads both folders' names off the UI thread as the settings window is made, so the
     /// first frame of the Screenshots or Recording page does not wait for the process's first
-    /// known-folder lookup (about 1.3 ms). A page drawn before they are in reads them itself,
-    /// as before; the same text either way.
+    /// known-folder lookup (about 1.3 ms). A page drawn sooner reads the names itself.
     fn warm_folders(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |model, cx| {
             let (windows, recordings) = cx

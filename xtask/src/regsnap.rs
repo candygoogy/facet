@@ -13,8 +13,7 @@ fn parse(text: &str) -> BTreeMap<&str, &str> {
         .collect()
 }
 
-/// What a snapshot without an entry means by it: snapshots taken with different footprints
-/// (before and after the rename to Facet) list different entries.
+/// Value used when a snapshot omits an entry.
 const ABSENT: &str = "<absent>";
 
 /// The lines that differ between two snapshots, sorted by entry: `- entry = data` for the

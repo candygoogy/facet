@@ -110,7 +110,7 @@ fn start_in_window_mode_records_the_window_not_its_rectangle() {
 }
 
 /// A window partly off the screen is recorded whole, so its own size decides whether it can
-/// be: here only 100 pixels of its 600 show (found in review).
+/// be: here only 100 pixels of its 600 show.
 #[test]
 fn a_window_partly_off_the_screen_is_judged_by_its_whole_size() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
@@ -146,7 +146,7 @@ fn a_window_partly_off_the_screen_is_judged_by_its_whole_size() {
 }
 
 /// Win+Shift+R in combined mode, Window mode: a click on a window too small to record says
-/// so, and the next click still picks another window (found in review).
+/// so, and the next click still picks another window.
 #[test]
 fn instant_record_picks_a_window_after_one_too_small() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
@@ -181,7 +181,7 @@ fn instant_record_picks_a_window_after_one_too_small() {
 }
 
 /// A picked window's rectangle changed by a handle is a zone again: Start records the
-/// rectangle as it now is, not the window (found in review).
+/// rectangle as it now is, not the window.
 #[test]
 fn a_picked_window_resized_by_a_handle_records_the_zone() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);

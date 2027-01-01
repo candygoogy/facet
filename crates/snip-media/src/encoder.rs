@@ -91,9 +91,8 @@ const CPU_QUEUE: u64 = 8;
 /// Read-back buffers the software encoder's frames reuse: those in the encoder, the frame
 /// waiting for its duration and the one being filled.
 const CPU_BUFFERS: usize = CPU_QUEUE as usize + 2;
-/// Sound samples [`VideoWriter::write_audio`] keeps for reuse. The writer lets each go
-/// before the next block: 10 s of 40 ms blocks took 1 (hardware) or 2 (software) samples,
-/// 2026-12-18.
+/// [`VideoWriter::write_audio`] keeps four samples for reuse. Over 10 s of 40 ms
+/// blocks the writer held one at a time in hardware or two in software.
 const AUDIO_SAMPLES: usize = 4;
 /// Longest block of silence `finish` writes at once.
 const SILENCE_BLOCK: usize = AUDIO_RATE as usize;
@@ -324,9 +323,9 @@ const WARM_FPS: u8 = 60;
 ///
 /// With `keep` (the size and rate the recording is expected at), the writer is kept,
 /// begun, over a stream that holds its few bytes in memory ([`Deferred`]), for the
-/// recording to take if its size and rate match ([`take_warm`]): its writer then exists
-/// already (writer creation 685 -> 0.6 ms on a size match, 2026-12-11). Otherwise it is made at 1920 x 1080, up to its streams'
-/// types, and let go at once. With `keep`, nothing is made once a recording has made its
+/// recording to reuse if its size and rate match ([`take_warm`]). Without `keep`, the writer
+/// is set up at 1920 x 1080 through stream type selection and released at once.
+/// With `keep`, nothing is made once a recording has made its
 /// writer, and nothing when the one kept is for this size and rate already; one kept for
 /// another size is let go and made again for this one (the selection changed before
 /// Start). A recording that comes while the kept writer is still being made for its size
@@ -390,9 +389,8 @@ impl WarmKey {
     }
 }
 
-/// How long a recording waits for a writer still being made for its key, counted from the
-/// start of the warm-up making it. An uncontended hardware warm-up takes 274-344 ms (real
-/// use, 2026-12-12 to 12-15); one that runs out lets the recording make its own, as before.
+/// An uncontended hardware warm-up takes 274 to 344 ms. Allow 600 ms from its
+/// start before the recording makes its own writer.
 const WARM_WAIT: std::time::Duration = std::time::Duration::from_millis(600);
 
 /// The process's writer made ahead: none yet, one being made (for `key`, since `started`),

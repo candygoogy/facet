@@ -4,17 +4,9 @@
 //! keycap hint "Esc to cancel". At 0 a red dot takes the digit's place for a moment and the
 //! disc leaves as the record bar comes in. The screen around it is not dimmed.
 //!
-//! Motion (the shared motion table, nothing new): the disc fades in over 83 ms and grows from 0.96
-//! over 367 ms on the bars' popup curve (it enters as a bar does, [`super::BAR`]); each arc
-//! empties linearly over its second; a digit leaves in the 83 ms before its second ends
-//! (10 DIPs up, accelerate, fading evenly) and the next rises 10 DIPs into place over 167 ms
-//! (decelerate) while it fades in over 83 ms, so two digits never show together; the "1"
-//! and the hint leave the same way before 0. At 0 the dot comes in over 83 ms (fading
-//! evenly, growing from 0.6 on decelerate), then the disc leaves as everything that
-//! moves does (fading evenly over 83 ms, shrinking to 0.96 on accelerate over [`super::CLOSE`]). A cancel leaves
-//! the same way from how it looked. With Windows' "Animation effects" off nothing fades or
-//! moves: the arcs go out one a second, the digits swap, and the disc is gone at 0 without
-//! the dot.
+//! The disc enters like a bar. Each digit leaves before the next appears. Cancelling
+//! dismisses the disc from its current state. With animation off, digits swap, arcs
+//! disappear once a second and the disc goes away at zero without showing the dot.
 
 use std::f32::consts::FRAC_PI_2;
 

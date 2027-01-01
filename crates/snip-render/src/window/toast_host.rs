@@ -868,11 +868,8 @@ impl Toast {
                 self.replacing = None;
             }
         }
-        // The motion is the window's opacity and place, which the desktop compositor
-        // applies without a new frame of the toast's own. Its frames follow the
-        // compositor's clock, shared with the corner card, so both move on the same frames
-        // (with its own swap chain's signal, beside the card's entrance, the toast got
-        // 5 frames in 244 ms with a gap of 132 ms: log of 2026-11-22).
+        // The compositor changes the window's opacity and position without redrawing
+        // the toast. Its clock keeps the toast and corner card moving on the same frames.
         let placed = Placement::of(&f, self.origin.y, self.scale);
         transient::apply_placement(hwnd, self.origin.x, self.placed, placed);
         self.placed = placed;

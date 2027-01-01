@@ -178,12 +178,9 @@ pub fn longest(runs: &[(u32, u32)]) -> Option<(u32, u32)> {
 /// row's runs) has a longest run ending within `tol` pixels of the same place; `None`
 /// otherwise, or without a run.
 ///
-/// A single row can lie on a horizontal stretch of the outline: the Text extractor's dashed
-/// 1-pixel line just outside the selection's bottom edge, whose dashes, merged with the left
-/// edge's pixel, make a short run far left of the real right edge (2026-11-28: one frame per
-/// slow extractor drag read 31 px short, a 72 ms latency sample). A row a few pixels away
-/// never lies on the same line, so the rows disagree there and the frame is left out; a
-/// stale picture (a real stall) shows the same edge in both and still counts.
+/// A probe on the Text extractor's dashed bottom outline can mistake the first
+/// dash for the right edge. A nearby row disagrees in that case, whereas a stale
+/// picture shows the same edge on both rows and still counts as a stall.
 pub fn confirmed(main: &[(u32, u32)], beside: &[Vec<(u32, u32)>], tol: u32) -> Option<(u32, u32)> {
     let edge = longest(main)?;
     beside
@@ -581,10 +578,9 @@ pub fn input_refreshes(moves: &[f64], window: (f64, f64), a: f64, b: f64, refres
 
 /// The gaps between consecutive displayed frames `times` (sorted) whose earlier frame lies
 /// in one of `windows` (`[start, end)`), and how many are late: longer than the input allows
-/// plus half a refresh, `(k + 0.5) * refresh_ms` with `k` from [`input_refreshes`] over
-/// `moves` (the pointer's moves, ms, sorted; empty for animations). With a move at least
-/// once per refresh `k` is 1, so the limit is 1.5 `refresh_ms` as it always was; a 125 Hz
-/// mouse on a 240 Hz display gives `k` = 2, a limit of 2.5 refreshes.
+/// plus half a refresh, `(k + 0.5) * refresh_ms`. [`input_refreshes`] uses sorted
+/// `moves` in ms (empty for animations). A move every refresh gives `k = 1`.
+/// A 125 Hz mouse on a 240 Hz display gives `k = 2`.
 ///
 /// `merged[i]` is how many presents frame `i` stood for (Desktop Duplication's
 /// `AccumulatedFrames`; missing or 0 counts as 1). A frame that merged N presents closes a
@@ -1995,10 +1991,8 @@ mod tests {
 
     #[test]
     fn a_crossing_the_recorder_merged_is_judged_from_the_commit_it_followed() {
-        // `cargo xtask smooth`, window sweep fast, 2026-12-13 (`fix-sweep2-runs/p1`): the
-        // pointer crossed at 580.22 ms, snip committed the new highlight at 580.33 and its
-        // next frame (the compositor's tick) began at 583.20; the recorder's frame at
-        // 579.85 still showed the old one, its next, at 588.39, merged 2 presents.
+        // The recorder merged two presents after the crossing. The compositor tick
+        // following the highlight commit places the change in the first one.
         let f = |start: f64, done: f64, highlight: bool| FacetFrame {
             window: 0,
             start,
@@ -2058,11 +2052,8 @@ mod tests {
 
     #[test]
     fn a_crossing_handed_over_just_before_the_next_tick_is_judged_from_the_frame_after() {
-        // `fix-sweep3-runs/p9`, window sweep slow: the pointer crossed at 3019.15 ms, snip
-        // handed the new highlight over at 3019.25, 0.03 ms before its next frame's tick
-        // (3019.28): too close for that compositor frame, which missed it; the one at
-        // 3023.45 took it (recorded 5.4 ms). In `final-short/now-smooth-2` the same, with the
-        // recorder merging that present into the next: 9.7 ms, the sweep's first crossing.
+        // The highlight arrived only 0.03 ms before the next tick, too late to
+        // rely on that tick. A merged frame can only count from the following tick.
         let f = |start: f64, done: f64, highlight: bool| FacetFrame {
             window: 0,
             start,
@@ -2442,13 +2433,9 @@ mod tests {
 
     #[test]
     fn mid_flight_stall_retargeting_on_crossing_stays_counted() {
-        // Reviewer's counterexample: 240 Hz, steady 1 kHz input, flight starts at t = 0 at
-        // x = 1280; at 4000 px/s the next seam x = 1536 arrives at 64.0 ms while the spring
-        // is still moving. Last moving layers-only commit at 40.0 ms (recorded at 41.67 ms,
-        // empty `idle_qpc` because CPU frames are still due); UI stalls 25 ms and resumes on
-        // the crossing at 64.5 ms (highlight = 1, recorded at 66.67 ms). Must stay counted as
-        // a real stall, and both compositor-in-flight stalls and older traces without
-        // `idle_qpc` must also stay counted.
+        // The spring is still moving when a 25 ms stall ends at the next crossing.
+        // Retargeting cannot excuse that stall without evidence that both CPU and
+        // compositor animations had finished before the gap.
         let p = 1000.0 / 240.0;
         let freq: i64 = 10_000_000;
         let qpc = |t_ms: f64| (t_ms * 10_000.0).round() as i64;
@@ -3068,8 +3055,7 @@ mod tests {
         t
     }
 
-    /// 2026-11-28: a 125 Hz mouse on a 240 Hz display moves every 8 ms, so the picture
-    /// changes every other refresh; the display-paced judge called ~795 frames late per drag.
+    /// A 125 Hz mouse on a 240 Hz display moves about every other refresh.
     #[test]
     fn a_125_hz_pointer_is_judged_at_its_own_pace() {
         let moves: Vec<f64> = (0..250).map(|i| 3.0 + 8.0 * f64::from(i)).collect();
@@ -3213,10 +3199,8 @@ mod tests {
         strip_runs(row, &expected_row(row.len()), &INSIDE_150)
     }
 
-    /// 2026-11-28, both extractor reports: one frame ~114 ms into each slow drag read the
-    /// edge at 71 px with the pointer at 102 px (a 72 ms latency sample beside a p95 of
-    /// 7.5 ms). The probe row lay on the bottom line then: its first dash and the left
-    /// line's pixel make the longest run.
+    /// On the dashed bottom outline, the first dash and the left edge form the
+    /// longest run. The second row must rule out that false right edge.
     #[test]
     fn a_dashed_bottom_line_on_the_probe_row_is_not_read_as_the_edge() {
         use ExtractorRow::{Across, Below, Bottom};
@@ -3393,10 +3377,8 @@ mod tests {
         assert_eq!((l.values.len(), l.beyond), (0, 1));
     }
 
-    /// 2026-11-27: the Text extractor's slow drags showed a latency max of 72 ms beside a p95
-    /// of 7.5 ms. The release's glow, which replaces the outline, is not what made it: once
-    /// a frame shows the final position (in the hold before the release), no later frame
-    /// counts, whatever edge it shows.
+    /// Once the hold shows the final position, the release glow that replaces
+    /// the outline must not add latency samples.
     #[test]
     fn frames_after_the_final_position_never_count() {
         // 2 px per ms from 100 to 300, then held; each frame (every 4 ms) 6 ms late.

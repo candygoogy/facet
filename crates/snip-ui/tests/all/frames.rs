@@ -1,5 +1,5 @@
-//! Frame times of the main window for scripted interactions, headless (perf analysis
-//! 2026-12-10, U3 and U6). Ignored by default; run it in a release build:
+//! Headless frame times for scripted interactions with the main window.
+//! Ignored by default. Run in a release build with
 //!
 //! `cargo nextest run -p snip-ui --release --test all --run-ignored only --no-capture frames::`
 //!
@@ -367,7 +367,7 @@ fn frame_times() {
     report_frames("home_hover", &home);
 }
 
-/// U6: the first turn to Settings in a window (Settings made then, unless made ahead), from
+/// The first turn to Settings in a window (Settings made then, unless made ahead), from
 /// the gear's `show` to the end of the turn's first frame, against the second turn's.
 #[test]
 #[ignore = "a measurement: run it in a release build, see the file's head"]

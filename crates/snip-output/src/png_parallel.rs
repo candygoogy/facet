@@ -1755,7 +1755,7 @@ mod tests {
 
     #[test]
     fn avx2_and_scalar_filters_and_adler32_match_reference() {
-        // Exhaustively sample Paeth across boundary triples and all pairs with c in {0, 1, 127, 128, 254, 255}.
+        // Check every pair of Paeth inputs a and b for each sampled value of c.
         for c in [0u8, 1, 64, 127, 128, 191, 254, 255] {
             for a in 0u8..=255 {
                 for b in 0u8..=255 {
@@ -1933,7 +1933,7 @@ mod tests {
             .unwrap();
         assert_eq!(decoded, raw);
 
-        // Regression test for Fix 4: cross the `u32::MAX` zero-run boundary (including zero
+        // Cross the `u32::MAX` zero-run boundary (including zero
         // words plus the 6 leading zero bytes of a subsequent non-zero word) without
         // allocating a multi-GiB input buffer.
         let seed_run: usize = u32::MAX as usize - 7;

@@ -135,7 +135,6 @@ extractor_remove_line_breaks = false
             zones_hint_shown: 2,
             pin_hint_shown: 1,
             pins: true,
-            // Not in that file: the default.
         },
         recording: Recording {
             enabled: true,

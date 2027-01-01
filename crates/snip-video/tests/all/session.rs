@@ -225,11 +225,9 @@ fn stopped_by_itself_carries_the_reason() {
     assert!(s.is_over());
 }
 
-/// The review is known at the Stop, not only once the file is closed: the helper makes the
-/// clip window then, while the Stop's click (or Core's Win+Shift+R) still lets it take the
-/// foreground (2026-12-04: made at Finished, half a second later, it opened behind). Only a
-/// user's Stop of a job asking for review; never a recording that stopped by itself, nor
-/// after the file is closed.
+/// Open the review window while the Stop click or Win+Shift+R still grants
+/// the foreground. Only a requested review after a manual stop qualifies,
+/// and only until the file closes.
 #[test]
 fn a_review_is_known_at_the_stop() {
     let finish = |review, stop, will_review| {

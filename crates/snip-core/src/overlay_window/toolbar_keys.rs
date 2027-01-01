@@ -1,17 +1,9 @@
-//! The Quick markup toolbar by keyboard: Tab goes on from the capture bar's last control into the toolbar, in its
-//! visual order, and Shift+Tab back; Left and Right move along the toolbar; Enter or Space
-//! presses the focused button as a click does (a tool not chosen is chosen, the chosen one
-//! opens its flyout); Alt+Down opens the focused tool's flyout (choosing the tool first),
-//! its first item focused. In an open flyout the arrows and Tab move the focus, Enter or
-//! Space picks the focused item, Left and Right on its slider step it (Home and End send it
-//! to its ends), and Esc (or
-//! Alt+Down again) closes it, the focus back on its button. Esc on a focused toolbar button
-//! gives the focus back to the selection; the next Esc does what it did before. The focus
-//! shows as the bars' focus ring; a mouse press takes it away.
+//! Keyboard focus moves between the capture bar, the Quick markup toolbar and
+//! its flyouts. Esc returns focus from a flyout to its button, then from the
+//! toolbar to the selection. A mouse press clears keyboard focus on the toolbar.
 //!
-//! The arrows are the toolbar's only while one of its buttons has the focus (or a flyout is
-//! open, where they did nothing before): otherwise they keep their meanings (a selected
-//! shape's, keyboard selection's, the pointer's nudge).
+//! The toolbar handles arrows only while a button has focus or a flyout is open.
+//! Otherwise arrows still move a selected shape, the selection or the pointer.
 
 use std::mem::{Discriminant, discriminant};
 

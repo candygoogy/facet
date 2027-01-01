@@ -1138,7 +1138,7 @@ fn the_layers_compose_into_the_overlay() {
     assert!(d <= 2, "selected: off by {d}");
 }
 
-/// Finding 2: Quick markup drawings and Scan text highlights must sit BELOW the selection
+/// Quick markup drawings and Scan text highlights must sit BELOW the selection
 /// frame (dashed outline, corner brackets and side handles), while bars, the size label and
 /// the lens sit ABOVE it.
 #[test]
@@ -1270,7 +1270,7 @@ fn quick_markup_and_text_highlights_sit_under_the_selection_frame() {
     });
 }
 
-/// Round 3 Finding 4: while `selection_on_marks` fallback is active during a recording hand-off
+/// While `selection_on_marks` fallback is active during a recording hand-off
 /// exit fade, `paint_marks` must paint the retracting/fading selection frame matching
 /// `paint_overlay`, and `changed_parts` must dirty the frame ring as the fade progresses.
 #[test]
@@ -2195,8 +2195,7 @@ fn the_extractor_words_show_as_undimmed_lines_in_a_dimmed_area_on_both_paths() {
 #[test]
 fn the_warm_up_leaves_the_bars_shadows_made() {
     // The first overlay after snip starts draws the bars' shadows that the warm-up made
-    // with the window's backdrop: its preparation and first frame make none (2026-11-29:
-    // about 2 ms of the first opening, the toolbar's and the menus' shadows).
+    // with the window's backdrop. Its preparation and first frame make none.
     let (monitor, layout, bar) = scene(0, 0, 150, Mode::Rectangle);
     let r = Renderer::new(Backend::Software).unwrap();
     let backdrop = Backdrop::new(0.6);

@@ -139,10 +139,9 @@ impl ClipTicket {
     }
 }
 
-/// The waits before each retry to open a busy clipboard. A program that has it open (a
-/// clipboard manager or a browser reading the last copy) mostly closes it within a
-/// millisecond, so the first retries come soon; then the waits grow, to about 100 ms in all
-/// as before. A single 20 ms wait used to cost a copy that found it busy 20 ms.
+/// A clipboard manager or browser reading the last copy usually releases the clipboard
+/// within a millisecond. Retry quickly at first, then space the attempts out over
+/// about 100 ms in all.
 const RETRY_GAPS: [Duration; 9] = [
     Duration::from_micros(250),
     Duration::from_micros(500),
@@ -3173,7 +3172,7 @@ mod tests {
         // Another program's, or nobody's: unchanged since, or changed.
         assert!(at(5, older).may_replace(false, || 5, 0));
         assert!(!at(5, older).may_replace(false, || 6, 0));
-        // Windows does not tell: as before.
+        // If either sequence number is unknown, it does not rule out the copy.
         assert!(at(0, older).may_replace(false, || 6, 0));
         assert!(at(5, older).may_replace(false, || 0, 0));
         // This program's own, whatever the count says.
@@ -3410,8 +3409,8 @@ mod tests {
         (reply, rx)
     }
 
-    /// The pixels of `write_dibv5` as they were before opaque rows were copied whole: every
-    /// pixel through `unpremultiply`, rows bottom-up. The header is not under test.
+    /// Reference pixels for [`write_dibv5`], applying `unpremultiply` to every pixel
+    /// in bottom-up row order. The header is not under test.
     fn dibv5_reference(b: &Bitmap) -> Vec<u8> {
         let mut out = dibv5(b);
         out[V5_HEADER..].fill(0xEE);

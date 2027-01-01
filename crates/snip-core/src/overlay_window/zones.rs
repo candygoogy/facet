@@ -5,33 +5,17 @@
 //! [`ZoneProvider`] whose workers gather them off this thread; a hover only hit tests what
 //! it has.
 //!
-//! Each wheel step shows the chain under the pointer as a breadcrumb pinned to the lit
-//! zone's top-left corner ("Window › Panel › List | 420 × 300", the picked level bold, the
-//! size in the accent, gliding with the zone line's spring) for [`CRUMB_SHOWS`]; the first
-//! [`ZONES_HINT_TIMES`] times a zone with levels rests [`ZONES_HINT_REST`], "Scroll to pick
-//! a larger or smaller part" shows instead, never again once the wheel has stepped. Both are
-//! the overlay's hint ([`State::show_hint`]): WinUI's ToolTip look and fade, one at a time,
-//! gone on a press or a key, and they fade out where no zone is lit (over the bars, with
-//! Ctrl, on bare desktop).
+//! The wheel shows the chain of levels beside the lit zone. Until the first wheel
+//! step, a resting pointer can show a hint about changing levels instead.
 //!
-//! With `[screenshots] zones_light = "settled"` (the default) the first zone of a capture
-//! lights only once the pointer settles ([`Pace`], by [`FIRST_TUNE`]); travelling there
-//! lights nothing, and then warm snap takes over (below). A press before anything is lit
-//! takes the zone under it on a click when the selection then stands (Quick markup),
-//! unseen; a drag never shows one. `"always"` lights the zone under every move from the
-//! first.
+//! With `zones_light = "settled"` (the default), the first highlight waits for
+//! the pointer to slow or stop ([`FIRST_TUNE`]). A click can still pick an unlit
+//! zone. Once warm, the highlight follows each move and the outline glides to
+//! the new zone. A press, Space or leaving eligible areas resets that warmth.
+//! With `"always"`, highlighting follows movement from the start.
 //!
-//! Warm snap (with `"settled"`): that settle is for the first light, a quick
-//! one ([`FIRST_TUNE`]). A zone lit makes the hover *warm*, for the rest of the capture:
-//! from then on the zone under the pointer lights at every move, at any speed (follow,
-//! ShareX's way), and a change from one zone to another is the zone line's flight: line and
-//! light fly there in one piece on its spring, which each frame retargets from where it is
-//! and how fast it goes (the paint takes what is lit once a frame), so a fast sweep reads as
-//! one outline following, never a fade between. Cold again at a press, on Space and where
-//! zones may not show.
-//!
-//! With parts, the windows the pointer may go to are asked for ahead once the window list
-//! is in ([`State::prefetch_zones`]), so their parts are there when it arrives.
+//! [`State::prefetch_zones`] requests parts ahead of the pointer once the window
+//! list arrives.
 //!
 //! Space mutes zones for the rest of the capture (the lit one leaves with its usual fade),
 //! and Space again brings them back, lit where the pointer has settled; not remembered.
@@ -57,7 +41,7 @@ use super::{Activation, HINT_SHOWS, MagneticPixels, Press, Session, State, over_
 /// ([`State::take_zones`]).
 pub(super) const WM_OVERLAY_ZONES: u32 = WM_APP + 0x47;
 
-/// Only armed while waiting for the frozen picture of a sparse window.
+/// Polls for frozen pictures of sparse windows and cards in shell windows.
 pub(super) const PANEL_TIMER: usize = 0x534E_504E;
 
 impl Session {
@@ -146,9 +130,8 @@ const WARM_TUNE: PaceTune = PaceTune {
 /// 125 Hz mouse, where a hand decelerating onto a target spends its last 100 ms or more,
 /// and a hand on its way between windows is far over) for 40 ms, or 50 ms with no report
 /// (still over 2 of the pace's 24 ms pauses, so a hitch in a sweep is no stop); ended over
-/// 1200 DIP/s, the lens's 3 to 1 between the two speeds. A move and stop lights about
-/// 50 to 70 ms after the slowing, against 130 to 140 with the lens's measure; the opening
-/// stays calm, as nothing lights before the pointer's first move nor while it sweeps.
+/// 1200 DIP/s, three times the settling speed. A stop lights the zone about
+/// 50 to 70 ms after slowing, while a sweep leaves the screen clear.
 pub(super) const FIRST_TUNE: PaceTune = PaceTune {
     slow_dip_s: 400.0,
     dwell: Duration::from_millis(40),
@@ -158,12 +141,8 @@ pub(super) const FIRST_TUNE: PaceTune = PaceTune {
 /// Warm: how long a step up from the lit zone to one that holds it (its parent, or a
 /// level further out) is held back while the pointer travels. Between two parts lies their
 /// parent's own space (a gap wider than the 12 DIP that still picks a part, a heading, a
-/// row that is no zone): a sweep across it lit the whole parent for a frame or two, and
-/// the line flew out to it and back. In the real-use log of 2026-12-12, of 131 steps up
-/// that went back down into the parent's contents the parent stayed lit under 70 ms in
-/// 80 and between 70 and 80 ms in none; the 51 longer ones spread evenly up to seconds
-/// (the pointer rested there). 80 ms is that gap: 10 reports of a 125 Hz mouse.
-///
+/// row that is no zone). Holding the step for 80 ms (10 reports at 125 Hz)
+/// keeps the outline from jumping out to the parent and back during a sweep.
 /// Only that step is held, and only while the pace reads travelling: a slow move or a
 /// rest lights the parent in the same move, and a step down or sideways (another part,
 /// another window, nothing) always lights at once.
@@ -210,7 +189,7 @@ pub(crate) trait ZoneProvider {
     fn is_desktop(&self, id: u64) -> bool;
     /// Asks for the zones of window `id` whose visible frame is `window`.
     fn request_at(&mut self, id: u64, window: Rect, p: Point) -> Option<Rect>;
-    /// Asks ahead, behind every [`ZoneProvider::request`], for the parts of window `id`.
+    /// Prefetches parts of window `id` at lower priority than [`ZoneProvider::request_at`].
     fn prefetch(&mut self, _id: u64, _window: Rect) {}
     /// Takes in what came in; true when the overlay should hit test again.
     fn poll(&mut self) -> bool;
@@ -575,8 +554,7 @@ impl ZoneHover {
         }
     }
 
-    /// A zone is lit (`lit`) or none is, at `now`; `settled`: with
-    /// [`ZonesLight::Settled`], where a zone lit makes the hover warm.
+    /// In settled mode, the first lit zone makes subsequent hovers warm.
     fn lit_is(&mut self, lit: Option<Rect>, settled: bool) {
         if lit.is_some() && settled && !self.warm {
             self.warm = true;
@@ -1996,10 +1974,8 @@ impl State {
         self.pick_zone(p, true)
     }
 
-    /// The zone the pointer at `p` lights at `now` with [`ZonesLight::Settled`]: when `settled`, the one under it as [`State::zone_at`]
-    /// finds it; otherwise nothing new, only the zone already lit while the pointer is
-    /// still in it, where something could light (the window under the pointer is still
-    /// hit, so its zones are asked for before it settles there).
+    /// Once settled, follow the zone at `p`. Until then, request zones under the
+    /// pointer but keep only a lit zone that still contains it and allows a hit.
     fn settled_zone(&mut self, p: Point, settled: bool) -> Option<Rect> {
         let lit = self.session.as_ref()?.selection.zone();
         if settled {

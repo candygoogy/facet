@@ -1,4 +1,4 @@
-//! `harness memory`: Part 1 idle-memory settling check over the full-screen test pattern.
+//! `harness memory`: idle-memory settling check over the full-screen test pattern.
 //!
 //! Runs `--rounds` (default 5) captures, `--rounds` captures opened in the editor and closed,
 //! and `--rounds` pinned captures closed, waiting `--rest-seconds` (default 15) after each so
@@ -23,7 +23,7 @@ pub(super) const DEFAULT_ROUNDS: u32 = 5;
 /// Default idle rest after each action, past Core's 10 s idle trim.
 pub(super) const DEFAULT_REST_SECONDS: u32 = 15;
 
-/// Core's idle-trim log line, which carries `private_mb` since 2026-12-23.
+/// Core's idle-trim log line, which carries `private_mb`.
 const IDLE_TRIM_LINE: &[&str] = &["renderer: idle memory given back"];
 const PIN_CLASS: &str = "snip.pin";
 const EDITOR_CLASS: &str = "snip editor";

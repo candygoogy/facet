@@ -1937,8 +1937,7 @@ pub struct Layers {
     hint_set: Cell<MarksSet>,
     /// The window's client size when the layers were made.
     window_size: Size,
-    /// The root's content: the picture's surface or swap chain, which the edge strip
-    /// shows too.
+    /// The picture's DirectComposition surface, shared by the root and the edge strip.
     picture_content: windows::core::IUnknown,
     /// How the dim's opacity was last set, for the edge strip to follow.
     dim_set: RefCell<DimSet>,
@@ -2434,9 +2433,8 @@ impl Layers {
     ///
     /// The scale is the layer's transform only while it closes in. With `None` the layer
     /// gets a plain transform that scales nothing, and the scale itself is put back to 1:
-    /// what the scale's animations do after that cannot reach the line (a line stretched
-    /// to twice its height about another zone's centre was seen, 2026-12-17, with the
-    /// scale only set back to 1 while its animation ran).
+    /// resetting the scale alone lets a running animation stretch the next line.
+    /// Replacing the transform detaches that animation.
     pub fn scale_highlight(&self, entrance: Option<&HighlightEntrance>) -> Result<(), WinError> {
         let set = || -> windows::core::Result<()> {
             // SAFETY: plain calls on live objects of one device; the animations are copied

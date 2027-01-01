@@ -8,10 +8,8 @@
 //! should show a new picture in every slot when the pattern is faster than the recording,
 //! and every counter when it is slower: `min(slots, span + 1)` different pictures. It holds
 //! `span + 1 - counter_gaps` different ones (an unreadable counter counts as missing, a
-//! repeated frame as nothing new). What is short is dropped. Read from the clip's own times,
-//! the count does not depend on the rate the pattern ran at, which variable refresh moves
-//! during a run (a rate measured outside the clip once made a 30 a second clip with a new
-//! picture in every slot look 2 % short).
+//! repeated frame as nothing new). The shortfall counts as dropped. Use the clip's
+//! own times because variable refresh can change the pattern rate during a run.
 
 use snip_geometry::Size;
 use snip_media::{ClipReport, TICKS_PER_SECOND, Ticks};
@@ -439,9 +437,7 @@ mod tests {
         assert_eq!(dropped_frames(&r, 60), None);
     }
 
-    /// Session 19's full screen at 30: 121 frames, a new counter in each, counters 33..240
-    /// with the pattern at 51.75 a second during the clip. Counted at the 50.8 measured
-    /// outside the clip, it was 2 of 123 dropped; nothing is.
+    /// A faster pattern skips counter values even when every 30 fps slot has a new picture.
     #[test]
     fn a_new_picture_in_every_slot_drops_nothing_whatever_the_pattern_rate() {
         let counters: Vec<u64> = (0..121).map(|n| 33 + n * 207 / 120).collect();

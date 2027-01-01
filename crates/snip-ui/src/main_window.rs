@@ -1,5 +1,5 @@
 //! The main window: Home and Settings in one window, as Snipping Tool shows its settings.
-//! Home's "…" menu (or the tray's Settings) turns the window to Settings; the back button
+//! Home's gear (or the tray's Settings) opens Settings. The back button
 //! above Settings' navigation, Esc and Alt+Left turn it back to Home. Each view is made the
 //! first time it shows and kept after, so Settings keeps its page and its state.
 //!
@@ -286,7 +286,7 @@ impl MainWindow {
                 store,
                 move |window, cx| {
                     let me = me.clone();
-                    // Once the menu's click has been handled.
+                    // Switch views after the gear's click handler returns.
                     window.defer(cx, move |window, cx| {
                         let _ = me.update(cx, |this, cx| this.show(View::Settings, window, cx));
                     });

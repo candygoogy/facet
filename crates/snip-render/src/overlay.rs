@@ -3609,9 +3609,8 @@ fn with_under(frozen_part: &Image, view: &OverlayView<'_>, f: impl FnOnce(Option
 /// of its widths (text tools hidden, off and on), and the magnifier's shadow. Paints nothing. Call it once the
 /// overlay shows, on the bar's monitor, with the painter of its window.
 ///
-/// The toolbar's blurred backdrop depends on where the selection ends, so it is still made
-/// on the toolbar's first frame (about half a millisecond at 4K on a graphics card,
-/// measured 2026-11-22 for a smaller strip).
+/// The toolbar's first frame blurs its backdrop because the area depends on where
+/// the selection ends.
 pub fn prepare_overlay(p: &mut Painter<'_>, frozen_part: &Image, view: &OverlayView<'_>) {
     prepare_overlay_with(p, frozen_part, view, RecordAction::Hidden);
 }
@@ -5845,8 +5844,6 @@ fn mark_hole(mark: &Mark) -> Option<Rect> {
     }
 }
 
-/// The pixels within `reach` of the edge of `r`, either way: four thin bands, or `r` grown
-/// by `reach` when it is too small to have an inside past that.
 /// The band `reach` wide just outside `r`: four rectangles round it.
 fn ring_outside(r: Rect, reach: i32) -> [Rect; 4] {
     let o = grow_px(r, reach);
@@ -5868,6 +5865,8 @@ fn ring_outside(r: Rect, reach: i32) -> [Rect; 4] {
     ]
 }
 
+/// The pixels within `reach` of the edge of `r`, either way: four thin bands, or `r` grown
+/// by `reach` when it is too small to have an inside past that.
 fn ring(r: Rect, reach: i32) -> ([Rect; 4], usize) {
     ring_bands(r, reach, reach)
 }
@@ -6579,7 +6578,7 @@ fn paint_frame(
     }
 }
 
-/// Feathered 1-DIP hairline tail geometry: `(rect, gradient_start, gradient_end, start_alpha)`.
+/// Geometry and starting opacity of a feathered 1-DIP hairline tail.
 #[derive(Clone, Copy, Default)]
 struct SnapTail {
     rect: RectF,
@@ -6782,7 +6781,7 @@ fn paint_snap_tails(
     }
 }
 
-/// Paints Option A luminous snapped edge(s) on `r`: soft multi-pass outer accent bloom
+/// Paints the luminous snapped edges of `r` with a soft multi-pass outer accent bloom
 /// (boosting on the 120 ms lock pulse), subtle dark contrast backing, crisp solid accent
 /// core, brief white specular flare on lock, and a pinpoint corner-lock dot when both axes
 /// snap during a fresh drag (`!handles`).
@@ -6803,7 +6802,7 @@ fn paint_snap_edges(
     let alpha_u8 = |a: f32| (a.clamp(0.0, 1.0) * 255.0).round() as u8;
     let accent_at = |a: f32| [b, g, red, alpha_u8(a * fade)];
 
-    // 1. Solid luminous snapped side(s) with soft outer accent bloom and subtle contrast backing.
+    // Solid luminous snapped sides with soft outer accent bloom and subtle contrast backing.
     let outline_w = px(OUTLINE_DIP).max(1.0);
     let line = inset(RectF::from(r), outline_w / 2.0);
     let east = guides.corner.x >= guides.anchor.x;
@@ -6865,7 +6864,7 @@ fn paint_snap_edges(
         );
     }
 
-    // 3. Pinpoint luminous corner-lock dot when both X and Y lock during a fresh drag.
+    // Pinpoint luminous corner-lock dot when both X and Y lock during a fresh drag.
     if !handles && guides.x.is_some() && guides.y.is_some() {
         let dot_r = px(SNAP_DOT_DIP).max(2.0);
         let halo_r = dot_r + px(2.5 + 2.0 * pulse);
@@ -7188,7 +7187,7 @@ fn snap_point_area(guides: SnapGuides, scale: u32) -> Option<Rect> {
     Some(area)
 }
 
-/// Area covered by [`paint_snap_guides`] (snapped side bloom, feathered tails, and snapped
+/// Area covered by the snap guides (snapped side bloom, feathered tails, and snapped
 /// corner bracket/dot).
 fn snap_guides_area(r: Rect, guides: SnapGuides, scale: u32) -> Option<Rect> {
     if (guides.x.is_none() && guides.y.is_none()) || guides.fade == 0 {

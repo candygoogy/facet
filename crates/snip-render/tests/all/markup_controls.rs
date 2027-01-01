@@ -596,8 +596,7 @@ fn the_start_over_hint_sits_beside_the_pointer_inside_the_bounds() {
 #[test]
 fn a_shadow_outlives_the_picture_it_was_painted_over() {
     // A shadow does not depend on the frozen picture: the overlay's next session draws the
-    // one kept instead of blurring it again on its first frame, as the fade-in starts
-    // (2026-11-29: the capture bar's shadow, ~4 ms of the first frame's work).
+    // one kept instead of blurring it again on its first frame, as the fade-in starts.
     let r = Renderer::new(Backend::Software).unwrap();
     let mut t = r.offscreen(Size { w: 260, h: 60 }).unwrap();
     let h = hint_beside(
@@ -882,8 +881,7 @@ fn readme_stills_markup_toolbar() {
     }
 }
 
-/// A toolbar button with the keyboard focus (audit b13) shows the capture bar's double
-/// focus ring.
+/// A toolbar button with keyboard focus shows the capture bar's double focus ring.
 #[test]
 fn toolbar_focus_ring_pictures() {
     for (dark, theme) in [(true, "dark"), (false, "light")] {

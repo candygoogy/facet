@@ -9,10 +9,7 @@
 //! device's `ID3D11Multithread` lock, so the caller's Direct2D / Direct3D state is put back
 //! exactly as it was. It reads the captured frame through a shader view and writes straight
 //! into the texture the shot keeps: no second device, no shared textures, no copies, and no
-//! CPU wait unless the caller asks for one (as the SDR copy). It once ran on a second device
-//! with a shared texture pair and two CPU waits; on a 4K source that cost ~150 ms and ~28 MB
-//! private for the first conversion, ~8 ms after each idle trim (the pair rebuilt) and
-//! ~0.7 ms warm, against ~3 ms, ~0.25 ms and ~0.2 ms now (2026-12-11, provisional).
+//! CPU wait unless the caller asks for one (as with the SDR copy).
 //!
 //! If any GPU step fails (no Direct3D 11.1 context state), callers fall back transparently to
 //! [`crate::hdr::HalfToSrgb8`].
@@ -473,10 +470,8 @@ const WARM_SIDE: u32 = 8;
 
 /// Makes the converter on `device` ahead of the first HDR capture, so that capture does not
 /// make its shaders, buffer and context state on the key's path, then converts one tiny
-/// picture (sent, not waited for): drivers finish a shader at its first draw. Measured on
-/// 2026-12-11 (4K, provisional): the first capture's conversion 3.7 ms on the CPU and 3.1 ms
-/// on the graphics card without this, 0.3 ms and 1.7 ms with it; this costs 5 ms and about
-/// 0.6 MB that the first HDR capture would take anyway. Call it on the thread that draws on
+/// picture without waiting. Drivers finish a shader at its first draw. Call this on
+/// the thread that draws on
 /// the device's immediate context (the pipeline is bound there, inside the converter's own
 /// context state). True when the converter is ready.
 pub(crate) fn warm(device: &ID3D11Device) -> bool {

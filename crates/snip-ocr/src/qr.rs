@@ -1266,17 +1266,13 @@ impl Regions {
         kept
     }
 
-    /// Checks whether `rqrr` can find a QR code in the `w`×`h` picture within [`MAX_FINDERS`]
-    /// and [`MAX_PAINTED`]. Every QR grid requires 3 distinct capstones, and [`Regions::work`]
-    /// models `rqrr::is_capstone` (same 4-connected dark regions, ratio bounds `10 < r < 70`,
-    /// and ring claiming) so `rqrr::capstones_from_image` can never exceed `work.finders`.
+    /// Checks whether `rqrr` can find a grid within [`MAX_FINDERS`] and [`MAX_PAINTED`].
     fn check(&mut self, w: usize, h: usize) -> RegionsCheck {
         if self.places.len() < 3 {
             return RegionsCheck::TooFew;
         }
-        // Fast lower-bound check without allocating `kept` or running the 251-entry LRU scan:
-        // `taken` and `work.finders` do not depend on `kept`, so if fewer than 3 distinct
-        // capstones exist across all `places`, `rqrr` cannot form any QR grid.
+        // Finder counts are independent of the region cache. Check for three distinct
+        // capstones before allocating `kept` and running the LRU scan.
         let mut found = [0u32; 3];
         let mut count = 0usize;
         for now in 0..self.places.len() {

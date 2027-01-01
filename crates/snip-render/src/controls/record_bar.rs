@@ -99,8 +99,7 @@ pub const BORDER_FADE_MS: u64 = table::FAST_MS;
 /// mark and the zone's size up to "7680 × 4320" fit. Otherwise the slot is fitted to its
 /// text ([`start_slot_px`], [`record_slot_px`]).
 const SLOT_DIP: f32 = 120.0;
-/// How long the front slot's width takes to glide from one width to the next, on
-/// [`decelerate`], in milliseconds.
+/// How long the front slot takes to change width on [`glide`], in milliseconds.
 pub const SLOT_GLIDE_MS: u64 = table::NORMAL_MS;
 /// Width of the labelled buttons' cells, Start and Stop, in DIPs. The fill stands 4 DIPs
 /// in from the cell on every side ([`super::paint::labelled_fill`]): 76 DIPs wide, room

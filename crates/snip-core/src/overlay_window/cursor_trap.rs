@@ -290,7 +290,7 @@ mod tests {
         }
         assert!(
             triggered,
-            "pinned cursor with >= 40 px raw travel must trigger"
+            "pinned cursor with >= 50 counts of net raw displacement must trigger"
         );
 
         // A single huge flick on an unpinned cursor must not fire before a second pinned report.

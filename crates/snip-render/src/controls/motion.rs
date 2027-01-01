@@ -41,8 +41,7 @@ pub const FLYOUT_SLIDE_DIP: f32 = 8.0;
 /// and slides back the way it came. The flyout close (167 ms) is the same length as the
 /// corner card's leaving. What only fades does so evenly over it ([`LEAVE_FADE`]), what
 /// also moves is out in [`MOVING_FADE`]; what
-/// moves or shrinks goes on Fluent's [`accelerate`] curve ([`LEAVE_MOVE`]): on accelerate a
-/// fade hung at 88 % halfway and lost its last 44 % in three frames.
+/// moves or shrinks follows Fluent's [`accelerate`] curve ([`LEAVE_MOVE`]).
 pub const CLOSE: Duration = Duration::from_millis(table::FAST_MS);
 /// How an opacity leaves: evenly over [`CLOSE`].
 const LEAVE_FADE: Opening = (CLOSE, linear);
@@ -206,8 +205,7 @@ pub const FLYOUT: Category = Category {
 /// A layout that opens out and folds back in place (the clip window's trim mode): its
 /// slide is how far it has opened, over [`FLYOUT_OPEN`] on [`decelerate`], and back over
 /// [`CLOSE`] on [`accelerate`]. It changes size rather than place, so it eases all the way,
-/// and it never fades: a fade out would end it with the layout still open, which then
-/// snapped shut.
+/// and stays visible until the layout folds shut.
 pub const UNFOLD: Category = Category {
     start: Appear {
         opacity: 1.0,
@@ -354,8 +352,7 @@ pub const TIP: Category = Category {
 /// How long the bars take to fade out where something takes their place at once: the Text
 /// extractor's bars, at the moment the "Text copied" toast comes in over them.
 /// WinUI's `ControlFasterAnimationDuration`, on
-/// [`decelerate`] (fast out): mostly gone in the first frames, so the toast never shows
-/// over them (on `accelerate` they were still at 0.83 when the toast was at 0.30).
+/// [`decelerate`] so the bars are mostly gone as the toast appears.
 pub const QUICK_LEAVE: Duration = Duration::from_millis(table::FASTER_MS);
 
 /// How long a command menu (the tray menu) takes to fade in and slide into place: the
@@ -1023,7 +1020,7 @@ impl RecordMorph {
 pub struct StripMorph {
     /// The strip as it stood before the Photo/Video switch.
     pub from: Arc<Bar>,
-    /// Eased progress (`open`), 0.0 at `from` to 1.0 at the current strip.
+    /// Eased progress ([`glide`]), 0.0 at `from` to 1.0 at the current strip.
     pub t: f32,
 }
 
@@ -1568,7 +1565,7 @@ impl BarAnimations {
         })
     }
 
-    /// The standing-toolbar morph at `now`, while it runs (250 ms on [`open`]).
+    /// The standing-toolbar morph at `now`, while it runs (250 ms on [`glide`]).
     fn strip_morph(&self, now: Instant) -> Option<StripMorph> {
         let (from, since) = self.strip_morph.as_ref()?;
         let elapsed = now.saturating_duration_since(*since);
@@ -2200,9 +2197,8 @@ mod tests {
     }
 
     /// Every flyout lands one way: drawn on whole pixels ([`super::super::flyout_offset`]),
-    /// at 240 Hz the refreshes at which it shows somewhere new come at most two apart at the
-    /// end, and it is in place within 12 refreshes (eased all the way in, the last came 9
-    /// after the one before at 150 %); at 60 Hz it is in place by the third frame.
+    /// at 240 Hz it lands within 12 refreshes, with at most two refreshes between the
+    /// last steps. At 60 Hz it lands within three refreshes.
     #[test]
     fn a_flyout_lands_on_whole_pixels_without_a_late_last_step() {
         use super::super::flyout_offset;
@@ -2458,7 +2454,7 @@ mod tests {
         assert_eq!(start.panel(&video), RectF::from(photo.rect));
         let photo_side = rect_of(&photo, ControlId::Photo).map(RectF::from);
         assert_eq!(start.pill(&video), photo_side);
-        // ...is most of the way there halfway (open), both still moving...
+        // ...is most of the way there halfway (glide), both still moving...
         let half = at(MORPH.as_millis() as u64 / 2).unwrap();
         let w = half.panel(&video).right - half.panel(&video).left;
         assert!(

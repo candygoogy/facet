@@ -1,7 +1,4 @@
 //! The Quick markup toolbar under a selection and the editor's command row.
-//!
-//! Order as designed; Snipping Tool's own order
-//! is TODO(F7 observe).
 
 use snip_draw::{Color, PALETTE, Style, TRANSPARENT, Tool};
 use snip_geometry::Mode;
@@ -41,7 +38,6 @@ pub enum RecordAction {
 }
 
 /// Width of the chevron beside Quick redact that opens its options, in DIPs.
-// TODO(F8 observe): Snipping Tool's split button; snip's own size.
 const REDACT_OPTIONS_DIP: f32 = 20.0;
 /// Width of the labelled accent "Record" button on the standing overlay toolbar, in DIPs:
 /// room for the 16-DIP glyph, 8-DIP gap, "Record", and horizontal padding inside its inset

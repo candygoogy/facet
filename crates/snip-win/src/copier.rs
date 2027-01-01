@@ -568,8 +568,7 @@ fn spawn_helpers(prefix: &str, above_normal: bool) -> Vec<SyncSender<Arc<Split>>
         .collect()
 }
 
-/// The copy helpers' inboxes, started on first use. Splitting cut a full-screen PrtScn's
-/// confirm-to-clipboard from 24 to 21 ms on the screen (2026-12-11).
+/// The copy helpers' inboxes. The helpers start on first use.
 fn helpers() -> &'static [SyncSender<Arc<Split>>] {
     static HELPERS_INBOXES: OnceLock<Vec<SyncSender<Arc<Split>>>> = OnceLock::new();
     HELPERS_INBOXES.get_or_init(|| spawn_helpers("snip-copy-help", true))

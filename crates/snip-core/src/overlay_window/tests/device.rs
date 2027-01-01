@@ -1,4 +1,4 @@
-//! One graphics device for the overlay and the editors (review D).
+//! One graphics device for the overlay and the editors.
 
 use super::*;
 

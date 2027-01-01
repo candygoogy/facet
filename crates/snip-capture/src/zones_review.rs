@@ -1,4 +1,4 @@
-//! The review findings of the zones-everywhere branch as layouts, checked through both
+//! Zone layouts checked through both
 //! readers (the page through its renderer and the whole window) at 100, 150 and 200 %:
 //! what lights first, and what stays in the chain the wheel walks. Rectangles are in DIP relative to the window.
 
@@ -164,7 +164,7 @@ fn column(layer: N) -> Layout {
     )])
 }
 
-/// Finding 1: the close button of a sheet or a dialog over the toolbar lights, also inside
+/// The close button of a sheet or a dialog over the toolbar lights, also inside
 /// a wrapper that runs past the page.
 #[test]
 fn a_close_button_over_a_sticky_toolbar_lights() {
@@ -183,7 +183,7 @@ fn a_close_button_over_a_sticky_toolbar_lights() {
     assert!(out.is_empty(), "\n{out}");
 }
 
-/// Second look, blocker 2: a button in front of the toolbar, across its lower edge or
+/// A button in front of the toolbar, across its lower edge or
 /// within it, lights whole, in a sheet, in a menu or on its own.
 #[test]
 fn a_button_in_front_of_the_toolbars_edge_lights_whole() {
@@ -266,7 +266,7 @@ fn a_dialog_in_a_page_wide_layer_lights_over_the_sticky_header() {
     assert!(out.is_empty(), "\n{out}");
 }
 
-/// Finding 3: a consent wall short of the page's scrollbar covers the page as one that
+/// A consent wall short of the page's scrollbar covers the page as one that
 /// spans it does; what it covers stays in the chain.
 #[test]
 fn a_consent_wall_short_of_the_scrollbar_still_covers_the_page() {
@@ -285,7 +285,7 @@ fn a_consent_wall_short_of_the_scrollbar_still_covers_the_page() {
     assert!(out.is_empty(), "\n{out}");
 }
 
-/// Finding 4: a client-sized Image or Edit keeps the picture pass closed when the window's
+/// A client-sized Image or Edit keeps the picture pass closed when the window's
 /// own zone absorbed it, flush or inset by a DIP.
 #[test]
 fn a_borderless_viewer_or_editor_keeps_its_whole_content_lit() {
@@ -310,7 +310,7 @@ fn a_borderless_viewer_or_editor_keeps_its_whole_content_lit() {
     assert!(out.is_empty(), "\n{out}");
 }
 
-/// Finding 5: a grid with unequal columns lights a cell, with its row one step out, as one
+/// A grid with unequal columns lights a cell, with its row one step out, as one
 /// with equal columns does.
 #[test]
 fn a_grid_with_unequal_columns_lights_the_cell_with_its_row_one_step_out() {
@@ -338,7 +338,7 @@ fn a_grid_with_unequal_columns_lights_the_cell_with_its_row_one_step_out() {
     assert!(out.is_empty(), "\n{out}");
 }
 
-/// Finding 6: two stacked posts sharing a border pixel are no side by side cards.
+/// Two stacked posts sharing a border pixel are no side by side cards.
 #[test]
 fn stacked_posts_sharing_a_border_pixel_stay_whole() {
     let mut out = String::new();

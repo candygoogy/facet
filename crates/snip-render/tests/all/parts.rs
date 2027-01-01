@@ -2556,7 +2556,7 @@ fn the_selection_line_is_its_pieces_and_never_the_marks() {
     );
     check_case("clipped off-monitor", 100, r_clip, STANDING);
 
-    // Finding 5: tiny standing and dragging selections across 100%, 125%, 150%, 200% DPI,
+    // Tiny standing and dragging selections across 100%, 125%, 150%, 200% DPI,
     // monitor edges, thin (Text extractor), and exit fades.
     let r_9x9 = rect(200, 200, 209, 209);
     let r_6x6 = rect(200, 200, 206, 206);
@@ -2696,7 +2696,7 @@ fn zone_windows(zone_a: Rect, zone_b: Rect) -> Vec<WindowInfo> {
     ]
 }
 
-/// Round 5 Finding 1 (High): in `selection_on_marks` fallback with animations on, muting a
+/// In `selection_on_marks` fallback with animations on, muting a
 /// settled zone (Space) must fade the outgoing hole back to dim and repaint the full hole
 /// when the fade ends so the muted zone never stays bright.
 #[test]
@@ -2815,7 +2815,7 @@ fn fallback_muted_zone_fades_out_and_repaints_its_hole_at_end() {
     assert_eq!(other_bmp.pixel(800, 300).unwrap()[3], 0);
 }
 
-/// Round 5 Finding 2 (Medium): moving between two settled zones with animations on in
+/// Moving between two settled zones with animations on in
 /// `selection_on_marks` fallback must move the painted bright hole with the live spring
 /// rectangle (`motion.light`) instead of holding `bars_light` behind until landing, while
 /// leaving the normal compositor path untouched.
@@ -2895,7 +2895,7 @@ fn fallback_zone_flight_moves_painted_hole_with_live_light_not_bars_light() {
     );
 }
 
-/// Round 5 Finding 3 (Medium): in `selection_on_marks` fallback with animations off and no
+/// In `selection_on_marks` fallback with animations off and no
 /// snap guides, releasing a drag at the exact same pixel switches from dashes to handles, so
 /// the footprint must dirty the border ring and paint all corner brackets and side handles.
 #[test]

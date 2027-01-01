@@ -200,7 +200,7 @@ impl GameHudOutcome {
 pub enum GameHudPhase {
     /// Not yet started.
     Idle,
-    /// Dropping in and fading in the Start pill (`250 ms` move, `167 ms` fade).
+    /// Dropping in and fading in the Start pill (`250 ms` move, `83 ms` fade).
     Enter,
     /// Holding the Start pill statically (`1500 ms`, 0 Hz).
     StartHold,

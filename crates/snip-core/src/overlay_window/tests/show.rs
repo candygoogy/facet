@@ -73,7 +73,7 @@ fn overlay_cases(bounds: Rect) -> impl Fn(bool) -> (Overlay, Layout) {
     }
 }
 
-/// Review A: the warm-up only makes a show's queries: no window is shown, placed or
+/// The warm-up only makes a show's queries: no window is shown, placed or
 /// cloaked (a warm show broke other programs' pop-ups), and a capture shows as usual
 /// afterwards.
 #[test]
@@ -600,7 +600,7 @@ fn default_unveil_waits_for_frame_drawn_even_after_clean_exit() {
     assert_eq!(
         DRAWN_CALLS.get(),
         1,
-        "default unveil behaviour must preserve 84afcd0f and run frame_drawn even after a clean exit"
+        "default unveil behaviour must run frame_drawn even after a clean exit"
     );
     overlay.state.borrow_mut().close();
     settle_frames(&mut overlay);
@@ -1569,7 +1569,7 @@ fn alt_tab_during_pending_promotion_timeout_never_captures_or_records() {
     );
     settle_frames(&mut overlay);
 
-    // 3. Principle 1: UI timeout on an unresolved Promote NEVER commits focus or releases
+    // 3. UI timeout on an unresolved Promote NEVER commits focus or releases
     //    clip even if our window appears in front — it cancels the job and closes cleanly.
     let (mut overlay, layout) = hidden_overlay(bounds, false);
     {
@@ -1609,7 +1609,7 @@ fn alt_tab_during_pending_promotion_timeout_never_captures_or_records() {
     );
     settle_frames(&mut overlay);
 
-    // 4. Principle 1 & 3: UI timeout on an unresolved Promote with GAME in front NEVER runs
+    // 4. UI timeout on an unresolved Promote with GAME in front NEVER runs
     //    the refusal Copy/Record action — refusal requires a clean final worker reply.
     let (mut overlay, layout) = hidden_overlay(bounds, false);
     {
@@ -2015,7 +2015,7 @@ fn immediate_cooldown_persists_across_clean_signal_and_blocks_early_move() {
         }
     }
 
-    // Move 2 arrives well inside the 50 ms cooldown window (simulating Astra's 1.41 ms case).
+    // Move 2 arrives inside the cooldown.
     // Must NOT paint early via Go::Taken, and MUST arm a cooldown latch now that work is pending.
     overlay
         .state
@@ -2613,7 +2613,6 @@ fn wait_past_vblank_skips_spin_only_on_unfocused_game_output() {
     settle_frames(&mut overlay);
 }
 
-/// Pass 5 Finding 1B:
 /// 1. The 250 ms watch during a pending promotion must cancel immediately on a confirmed
 ///    foreign window instead of waiting out the 500 ms timeout (which would allow switching
 ///    back to the game before timeout to trigger a monitor copy or quiet recording).
@@ -2701,7 +2700,6 @@ fn watch_cancels_on_foreign_app_during_pending_promotion_before_timeout_and_null
     }
 }
 
-/// Pass 5 Finding 2A:
 /// 1. A late reply from an earlier timed-out Show request must NOT queue a restore to the
 ///    game while a newer promotion request wants our overlay HWND, and a newer acquisition
 ///    or success must invalidate any earlier queued repair tokens.
@@ -2814,7 +2812,6 @@ fn stale_cancelled_reply_never_undoes_newer_promotion_and_close_retains_target_u
     assert_eq!(hide_restore.target, GAME);
 }
 
-/// Pass 5 Finding 3:
 /// 1. Starting unfocused, promoting to focused, and delivering a queued hook Esc right after
 ///    promotion succeeds must still close the overlay.
 /// 2. An owned Show timeout (Facet already in front when 500 ms elapses) must complete like
@@ -2870,7 +2867,7 @@ fn esc_accepted_after_promotion_and_owned_show_timeout_releases_clip_and_null_fg
     );
     settle_frames(&mut overlay);
 
-    // 2. Principle 1: Game Show timeout NEVER marks focused or releases clip by itself — it
+    // 2. A game Show timeout cannot grant focus or release the clip on its own. It
     //    cancels the job and closes cleanly with no result, and a late reply stays silent.
     let (mut overlay, layout) = hidden_overlay(bounds, false);
     {
@@ -2953,7 +2950,7 @@ fn esc_accepted_after_promotion_and_owned_show_timeout_releases_clip_and_null_fg
     settle_frames(&mut overlay);
 }
 
-/// Pass 5 Finding 5: when Start/shell dismisses back to a full-screen game, adopting the game
+/// When Start/shell dismisses back to a full-screen game, adopting the game
 /// must also record the game's off-UI-thread restore policy so subsequent promotions, repairs,
 /// and exit restores never call synchronous `SetForegroundWindow` on the UI thread.
 #[test]
@@ -3016,7 +3013,7 @@ fn shell_dismissal_back_to_game_adopts_game_restore_policy_for_promote_and_close
     settle_frames(&mut overlay);
 }
 
-/// Pass 5 Finding 6: releasing a drag into Quick markup while an immediate-present cooldown is
+/// Releasing a drag into Quick markup while an immediate-present cooldown is
 /// active leaves `frame_driven() == false` and `latch_active() == false`, yet `frame_waits()`
 /// must still include the armed cooldown timer handle so the final Quick-markup frame wakes up.
 #[test]
@@ -3119,7 +3116,7 @@ fn cooldown_timer_stays_in_frame_waits_and_paints_after_release_into_quick_marku
     settle_frames(&mut overlay);
 }
 
-/// Pass 5 Finding 7: timer callbacks on an unfocused game output after an idle gap: the
+/// Timer callbacks on an unfocused game output after an idle gap: the
 /// tooltip timer (`show_tip`), and the lens timer (`lens_moment`) for the nudge's end,
 /// unfocused Ctrl release polling, Ctrl hold expiry (`ctrl_showed`), and hint creation
 /// (`show_ctrl_hint`, `show_zones_hint`) must redraw with `Taker::Timer` and never trigger
@@ -3207,7 +3204,6 @@ fn timer_redraws_never_trigger_immediate_present() {
         "LOUPE_TIMER redraw must never count as Input or trigger Present(0)"
     );
 
-    // Place pointer in selection area so `ctrl_target()` is Some.
     // Place pointer in selection area so `ctrl_target()` is Some.
     overlay
         .state
@@ -3303,7 +3299,7 @@ fn timer_redraws_never_trigger_immediate_present() {
     settle_frames(&mut overlay);
 }
 
-/// Pass 5 Finding 8: on an ordinary animated desktop open (with frame-trace profiling off),
+/// On an ordinary animated desktop open (with frame-trace profiling off),
 /// `FadeFrames::first_present` must not perform extra QPC reads, `GetLastPresentCount`, or
 /// extra `GetFrameStatistics` sampling.
 #[test]
@@ -3340,7 +3336,7 @@ fn desktop_animated_open_skips_first_sync_sampling_when_trace_is_off() {
     settle_frames(&mut overlay);
 }
 
-/// Finding 1: game-routed inputs (`Enter`, `Ctrl+C`, clicks, wheel) and result commits
+/// Game-routed inputs (`Enter`, `Ctrl+C`, clicks, wheel) and result commits
 /// (`finish`, `finish_instant_record`, `start_recording`) after Alt+Tab before the 250 ms watch
 /// fires MUST cancel immediately with zero Copy/Record. `Unknown` (`0`) blocks non-Esc input and
 /// commits while keeping Esc working.
@@ -3483,7 +3479,7 @@ fn hook_enter_ctrl_c_clicks_and_commits_after_alt_tab_cancel_without_result() {
     }
 }
 
-/// Finding 2: real foreground helper worker (`run_foreground_helper_for_test`) observes a foreign
+/// The foreground helper (`run_foreground_helper_for_test`) observes a foreign
 /// switch during backoff, records it in `req.reply`, and posts the reply. Even if `GAME` returns
 /// before the UI thread processes `on_foreground_done`, the UI cancels immediately with zero
 /// retries and zero Copy/Record across Show, screenshot Promote, and video Promote.
@@ -3581,7 +3577,7 @@ fn worker_observed_foreign_switch_during_backoff_cancels_even_after_game_returns
     }
 }
 
-/// Finding 3: `(0, true)` (unverifiable full-screen owner) must NOT bind a game session, adopt
+/// `(0, true)` (unverifiable full-screen owner) must NOT bind a game session, adopt
 /// another app as `shown_over`, or trigger instant capture/record on promotion or refusal.
 #[test]
 fn unknown_zero_full_screen_open_never_binds_or_adopts_foreign_app() {
@@ -3675,7 +3671,7 @@ fn unknown_zero_full_screen_open_never_binds_or_adopts_foreign_app() {
     settle_frames(&mut overlay);
 }
 
-/// Finding 4: once a confirmed foreign switch occurs, restore permission is permanently revoked
+/// Once a confirmed foreign switch occurs, restore permission is permanently revoked
 /// (even if foreground later becomes `0` before `hide()` or a stale helper reply lands on our
 /// overlay). Moreover, `allow_none_until` is granted ONLY right before `ShowWindow(SW_HIDE)` when
 /// Facet itself just proved `BoundForeground::Facet { overlay: true }`.
@@ -3816,7 +3812,7 @@ fn hide_after_confirmed_foreign_switch_never_restores_on_null_foreground() {
     }
 }
 
-/// Finding 5: when foreground confirmation races to `0` (or foreign) between the helper reply and
+/// When foreground confirmation races to `0` (or foreign) between the helper reply and
 /// live ownership verification, `had_focus` and `Activation::Focused` MUST NOT be committed,
 /// `free_clip` MUST NOT run, and Esc MUST stay routed via the hook (even across `watch()`).
 #[test]
@@ -3971,8 +3967,8 @@ fn failed_confirmation_race_keeps_hook_esc_and_clip_locked() {
     }
 }
 
-/// Finding 8: desktop open reuses the open-time check (0 `full_screen_check` calls) and makes no
-/// more foreground reads than `20f6f5e`; a successful desktop helper Show reply makes exactly 1
+/// A desktop open reuses the full-screen check and reads foreground at most twice.
+/// A successful desktop helper Show reply makes one
 /// foreground read; ordinary focused desktop input and commit make 0 extra foreground reads.
 #[test]
 fn desktop_show_and_helper_reply_make_no_extra_foreground_reads() {
@@ -4038,7 +4034,7 @@ fn desktop_show_and_helper_reply_make_no_extra_foreground_reads() {
         .with(|q| q.borrow_mut().pop())
         .expect("desktop early show queued helper");
 
-    // Successful desktop helper Show reply must make EXACTLY 1 foreground read (matching 20f6f5e:5354)
+    // Successful desktop helper Show reply must make EXACTLY 1 foreground read
     // and 0 owns_window lookups even when the worker observed [DESKTOP_APP, overlay_hwnd].
     req.reply.store(snip_win::ForegroundReply {
         set: true,
@@ -4089,8 +4085,8 @@ fn desktop_show_and_helper_reply_make_no_extra_foreground_reads() {
     );
 }
 
-/// Structural invariant test: asserts that EVERY decision point listed on `State::bound_check_with`
-/// increments `bound_guard_checks` (proving no decision point bypasses the unified guard).
+/// Every game decision must use `State::bound_check_with`, which increments
+/// `bound_guard_checks` each time the guard runs.
 #[test]
 fn every_game_decision_point_invokes_the_unified_foreground_guard() {
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
@@ -4326,11 +4322,11 @@ fn every_game_decision_point_invokes_the_unified_foreground_guard() {
     }
 }
 
-/// Deterministic property-based state-machine test of the Pass 7 fail-closed foreground design.
+/// Deterministic property-based state-machine test of the fail-closed foreground design.
 /// Drives the REAL `snip_win::run_foreground_helper_for_test` and
 /// `snip_win::run_restore_foreground_for_test` workers, separates worker completion from UI
 /// dispatch so completed-but-undispatched replies are modelled explicitly, varies foreground
-/// between UI reads, and covers all six Pass-6 findings plus earlier Pass-4/5 classes:
+/// between UI reads and checks these invariants:
 /// - no commit while a foreground job is unresolved;
 /// - immediate cancellation on any foreign observation (live, worker reply, or undispatched slot);
 /// - no capture or record after any foreign observation (or null/unverified unified Win+Shift+R);
@@ -4377,13 +4373,13 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
         /// Starts from a verified game session whose `Show` helper worker already ran to
         /// completion cleanly (`set: true`, `FG = overlay_hwnd`, `p.reply.is_ready() == true`),
         /// leaving `WM_OVERLAY_FOREGROUND` undispatched in `take_completed` so early drag
-        /// (`SelectOverGame`), input, and race invariants (Pass 8 Finding 3) are exercised densely.
+        /// (`SelectOverGame`), input, and race invariants are exercised densely.
         GameShowReplyPending,
         /// Starts from a verified game session that confirmed focus (`had_focus = true`),
         /// dragged a recording zone selection, and remains open in `Activation::Focused` with
         /// live foreground set to `post_confirm_fg` (modeling either steady overlay focus for
         /// `watch()`/`repair_focus()` races or an unobserved Alt+Tab / DWM null right before
-        /// clicking Record at `record.rs:187`).
+        /// clicking Record).
         FocusedGame { post_confirm_fg: FgTarget },
         /// Starts from a verified game session that confirmed focus (`had_focus = true`) and
         /// entered `start_exit` (`exit.is_some()` with its close-time restore queued). When
@@ -4392,7 +4388,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
         /// `allow_none_until = Some(80 ms)` is queued directly for worker deadline/revocation races.
         FocusedClosingGame { already_hidden: bool },
         /// Opens focused over desktop (`DESKTOP_APP`) with `full_screen_open_check = Some((DESKTOP_APP, false))`:
-        /// verifies `20f6f5e` desktop invariants (0 `owns_window` / `full_screen_check` lookups,
+        /// verifies desktop invariants (0 `owns_window` / `full_screen_check` lookups,
         /// `!req.over_game`, `restore_revoke: None`, never blocks commits or loses presses on a
         /// pending helper job, reply consumption & slot reuse), and (when `!immediate_clean_reply`)
         /// enters the randomized event loop.
@@ -4430,7 +4426,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
         /// Starts from an unfocused verified `GAME` session whose final `Promote` worker has
         /// published a clean refusal (`set: false, observed: [GAME]`) awaiting notification,
         /// sends pointer-down before `on_foreground_done`, and asserts the refusal stays pending
-        /// with no result (Pass 9 Finding 4 / `astra_refusal`).
+        /// with no result.
         GamePromoteRefusalPending { video_mode: bool },
     }
 
@@ -4968,7 +4964,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                         overlay.end_exit();
                         return Ok(());
                     } else {
-                        // Desktop press before helper reply must never be lost (20f6f5e).
+                        // Desktop press before helper reply must never be lost.
                         {
                             let mut st = overlay.state.borrow_mut();
                             st.on_down(at(100, 100));
@@ -5537,7 +5533,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                             "unopened full-screen record path must reject while a game session is active"
                         );
                         // Drag a real recording zone selection so subsequent `StartRecording`
-                        // events reach `record.rs:187` directly under foreground races.
+                        // events reach `State::start_recording` directly under foreground races.
                         {
                             let mut st = overlay.state.borrow_mut();
                             st.on_down(at(100, 100));
@@ -5705,7 +5701,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                         return Ok(());
                     }
                 } else if promote_refusal_pending {
-                    // Pass 9 Finding 4 (`astra_refusal`): final clean Promote refusal published
+                    // A final clean Promote refusal is published
                     // before notification; pointer-down must leave refusal pending with no result.
                     overlay.state.borrow_mut().promote_to_focused();
                     let req = TAKE_QUEUE
@@ -5723,12 +5719,12 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                         st.on_down(at(100, 100));
                         prop_assert!(
                             st.foreground_pending.is_some(),
-                            "astra_refusal: pointer-down must leave final Promote refusal pending"
+                            "pointer-down must leave final Promote refusal pending"
                         );
                     }
                     prop_assert!(
                         overlay.is_open() && overlay.take_result().is_none(),
-                        "astra_refusal: pointer-down before notification must commit no result"
+                        "pointer-down before notification must commit no result"
                     );
                     take_completed.push(CompletedTake {
                         generation: req.wparam,
@@ -5886,7 +5882,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                         LAST_FG_READ.set(next);
                     }
                     FgEvent::SelectOverGame => {
-                        // Pass 8 Finding 3: when a clean, successful game Show reply is published
+                        // When a clean, successful game Show reply is published
                         // and waiting for dispatch, starting a drag right before `on_foreground_done`
                         // must still produce a selection.
                         let ready_clean_show = if overlay.is_open()
@@ -6519,8 +6515,8 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                                 }
                             }
                             CloseKind::EndExitOnNull => {
-                                // Models pre-existing null foreground (`0`) at hide() time
-                                // (Pass 5 Finding 4 / Pass 7 Principle 5): hide() must NEVER
+                                // Models pre-existing null foreground (`0`) at hide() time.
+                                // `hide()` must never
                                 // authorize a restore when Facet did not own foreground before
                                 // `ShowWindow(SW_HIDE)`.
                                 if overlay.state.borrow().exit.is_some() {
@@ -6538,7 +6534,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                                 }
                             }
                             CloseKind::EndExitLateForeign => {
-                                // Models `p6_hide_late_foreign`: hide sees overlay_hwnd at its
+                                // Hide sees overlay_hwnd at its
                                 // pre-hide check, then FOREIGN immediately after hiding.
                                 if overlay.state.borrow().exit.is_some() && !unknown_zero_open {
                                     FG_SCRIPT.with(|q| {
@@ -6702,7 +6698,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
 
 #[test]
 fn game_foreground_state_machine_invariants_hold_under_random_interleavings() {
-    // Fixed ChaCha seed so CI is 100% deterministic; 896 cases densely cover all Pass 10 & earlier classes.
+    // A fixed ChaCha seed makes the 896 cases reproducible in CI.
     let seed = [
         0x53, 0x4E, 0x49, 0x50, 0x50, 0x37, 0x46, 0x47, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
         0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
@@ -6711,7 +6707,6 @@ fn game_foreground_state_machine_invariants_hold_under_random_interleavings() {
     run_game_foreground_proptest(seed, 896);
 }
 
-/// Pass 7 Finding 1 (`p6_timeout_before_reply_copy` & `p6_timeout_before_reply_record`):
 /// The real helper worker observes a foreign app during backoff, GAME returns, and the UI watch
 /// times out BEFORE `on_foreground_done` is dispatched. Must cancel immediately with NO Copy and
 /// NO quiet Record; also verifies nothing commits while any foreground job is in flight.
@@ -6756,7 +6751,7 @@ fn p7_timeout_never_bypasses_worker_foreign_reply_for_copy_or_record() {
         assert!(overlay.is_open(), "in-flight job must ignore Enter");
         assert!(overlay.take_result().is_none());
 
-        // Advance to final attempt (`FOREGROUND_HELPER_MAX_ATTEMPTS`) to mirror Astra's probe.
+        // Advance to final attempt (`FOREGROUND_HELPER_MAX_ATTEMPTS`).
         overlay
             .state
             .borrow_mut()
@@ -6819,7 +6814,7 @@ fn p7_timeout_never_bypasses_worker_foreign_reply_for_copy_or_record() {
     ));
 }
 
-/// Pass 7 Finding 2 (`p6_unified_record_null`): unified `Win+Shift+R` (`Mode::FullScreen`)
+/// Unified `Win+Shift+R` (`Mode::FullScreen`)
 /// requires a positive live foreground check confirming the verified bound game owns foreground
 /// right at commit time; fails closed on null (`0`), foreign, or `(0, true)`.
 #[test]
@@ -6880,7 +6875,6 @@ fn p7_unified_full_screen_record_requires_positive_game_foreground() {
     }
 }
 
-/// Pass 7 Finding 3 (`p6_hide_late_foreign` & `p6_restore_worker_foreign`):
 /// 1. If `hide()` sees a foreign app right after queueing its final hide restore carrying
 ///    `allow_none_until`, it permanently revokes restore so the worker cannot restore GAME on 0.
 /// 2. If a `start_exit` restore worker observes a foreign app (even if `on_restore_done` only
@@ -6947,7 +6941,7 @@ fn p7_hide_late_foreign_and_restore_worker_foreign_never_reclaim_focus() {
         (overlay, overlay_hwnd)
     };
 
-    // 3a. `p6_hide_late_foreign`: first hide read sees overlay_hwnd, post-hide read sees OTHER ->
+    // 3a. First hide read sees overlay_hwnd, post-hide read sees OTHER ->
     //     hide MUST revoke permanently and NEVER queue any null-allowance restore at all.
     {
         let (mut overlay, _) = make_closing();
@@ -7006,7 +7000,7 @@ fn p7_hide_late_foreign_and_restore_worker_foreign_never_reclaim_focus() {
         );
     }
 
-    // 3b. `p6_restore_worker_foreign`: start_exit restore worker sees OTHER, reports failure ->
+    // 3b. start_exit restore worker sees OTHER, reports failure ->
     //     hide() must NOT issue a live restore retry (both with and without `on_restore_done`).
     for dispatch_reply in [true, false] {
         let (mut overlay, overlay_hwnd) = make_closing();
@@ -7035,7 +7029,7 @@ fn p7_hide_late_foreign_and_restore_worker_foreign_never_reclaim_focus() {
     }
 }
 
-/// Pass 7 Finding 4 (`p6_shell_race`): full-screen check returns the verified HWND with its
+/// The full-screen check returns the verified HWND with its
 /// verdict (`Option<isize>`), so shell dismissal binds the exact HWND that passed the check
 /// rather than an earlier foreground snapshot (`0x700`).
 #[test]
@@ -7085,7 +7079,7 @@ fn p7_shell_dismissal_full_screen_verdict_binds_exact_checked_hwnd() {
     assert!(HELPER_TAKES.with(|q| q.borrow().is_empty()));
 }
 
-/// Pass 7 Principle 3: refusal action runs ONLY on a final `Promote` worker reply whose
+/// The refusal action runs ONLY on a final `Promote` worker reply whose
 /// observation log proves the bound game owned foreground throughout (non-empty, zero foreign,
 /// zero null, zero overlay), immediately revalidated on the UI thread with one fresh read.
 #[test]
@@ -7152,7 +7146,7 @@ fn p7_refusal_requires_clean_final_worker_reply_with_live_ui_revalidation() {
     }
 }
 
-/// Pass 8 Finding 5: helper reply is consumed on dispatch (not left cloned in the slot),
+/// The helper reply is consumed on dispatch (not left cloned in the slot),
 /// desktop helper requests allocate no `RestoreRevoke`, and consecutive shows reuse both
 /// the reply slot and `session_restore_revoke` storage once prior workers drop their clones.
 #[test]
@@ -7261,7 +7255,7 @@ fn p8_helper_reply_consumed_on_dispatch_and_storage_reused() {
     overlay.end_exit();
 }
 
-/// Pass 8 Finding 1 (`review_repair_foreign`): within a single `watch()` tick after a confirmed
+/// Within a single `watch()` tick after a confirmed
 /// game takeover, if `focus_moved` reads the overlay HWND and `repair_focus` then reads a
 /// foreign HWND, `repair_focus` must classify that second sample against the bound game, cancel
 /// immediately, and permanently revoke restore BEFORE checking keyboard focus.
@@ -7405,7 +7399,7 @@ fn p8_watch_repair_focus_cancels_on_mid_tick_foreign_switch() {
     ));
 }
 
-/// Pass 8 Finding 2 / Pass 9 Game Scope: when a game session downgrades while a helper job is
+/// When a game session downgrades while a helper job is
 /// still in flight, commits MUST stay blocked until the cancelled game worker publishes its
 /// observations (or [`CANCELLED_FOREGROUND_GRACE`] expires, closing with no result). Once the
 /// worker publishes a clean reply, normal game selection + Enter commits `Copy`; if the worker
@@ -7560,12 +7554,9 @@ fn p8_cancelled_game_worker_blocks_commits_until_published_or_grace_expires() {
     }
 }
 
-/// Pass 8 Finding 3 (`review_drag_pending`): when a clean, successful game `Show` reply has
-/// already been published by the worker and is waiting for `WM_OVERLAY_FOREGROUND` dispatch,
-/// a mouse-down must process the published reply before handling input so the drag produces
-/// the selection identically to post-dispatch input. Meanwhile, an unpublished (still in-flight)
-/// worker keeps non-Esc input and commits blocked, a foreign published reply cancels at once,
-/// and a refused `Promote` reply is never eagerly dispatched by pointer input.
+/// A press must process a published game Show reply before starting a drag.
+/// An unresolved job blocks input except Esc and prevents commits. A foreign reply
+/// cancels immediately. Pointer input must leave a Promote refusal pending.
 #[test]
 fn p8_game_drag_succeeds_when_clean_show_reply_awaits_dispatch() {
     const OTHER: isize = 0x7794;
@@ -7689,11 +7680,8 @@ fn p8_game_drag_succeeds_when_clean_show_reply_awaits_dispatch() {
     }
 }
 
-/// Pass 8 Finding 4: the unopened unified full-screen recording path commits internally inside
-/// `fg_tokens` using a proof derived strictly from actual open state (`PreShowCheck`), exposing
-/// no general boolean-minted `CommitToken`. Active sessions, exit fades, and late session opens
-/// are all rejected even if given desktop pre-show arguments, while unopened desktop unified
-/// `Win+Shift+R` commits with zero extra `owns_window` lookups.
+/// Unified full-screen recording needs proof from the pre-show check that no
+/// session or exit fade intervened. On desktop this needs no `owns_window` lookup.
 #[test]
 fn p8_unopened_full_screen_record_proof_rejects_active_session_and_allows_unopened_desktop() {
     const DESKTOP: isize = 0x7795;
@@ -7825,12 +7813,8 @@ fn p8_unopened_full_screen_record_proof_rejects_active_session_and_allows_unopen
     }
 }
 
-/// Pass 9 Desktop Scope: ordinary desktop sessions (no verified full-screen game) follow
-/// 20f6f5e behaviour:
-/// - never block commits on a helper job;
-/// - never time out into a stuck state (no `cancelled_foreground` blocking);
-/// - never lose a pointer press (even before helper reply or after timeout);
-/// - make no extra foreground reads, `owns_window` lookups, or guard checks vs 20f6f5e.
+/// A desktop helper must never block commits, lose a press or leave the session
+/// stuck after timeout. Desktop input needs no extra foreground or guard checks.
 #[test]
 fn p9_desktop_20f6f5e_never_blocks_commits_never_sticks_on_timeout_never_loses_press() {
     use windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
@@ -7940,8 +7924,8 @@ fn p9_desktop_20f6f5e_never_blocks_commits_never_sticks_on_timeout_never_loses_p
         );
     }
 
-    // 3. Desktop `on_foreground_done` matches 20f6f5e: when helper reports set=false (or not
-    //    yet in front), finishes inline via `take_foreground` on the desktop UI thread.
+    // 3. If the desktop helper fails or the window is still behind, finish with
+    // `take_foreground` on the UI thread.
     {
         let overlay = make_desktop();
         let generation = overlay
@@ -7959,21 +7943,16 @@ fn p9_desktop_20f6f5e_never_blocks_commits_never_sticks_on_timeout_never_loses_p
         assert_eq!(
             SYNC_TAKE.get(),
             1,
-            "20f6f5e desktop on_foreground_done falls back to inline take_foreground when helper did not take focus"
+            "desktop on_foreground_done falls back to inline take_foreground when helper did not take focus"
         );
         assert!(overlay.state.borrow().session.as_ref().unwrap().had_focus);
         overlay.state.borrow_mut().close();
     }
 }
 
-/// Pass 9 Finding 1 (High): a stalled helper worker that never returns must not hold up the
-/// user:
-/// - the game session closes within the bound with no result (both active pending job and
-///   cancelled in-flight game job);
-/// - Esc always closes immediately;
-/// - the next desktop capture works normally;
-/// - the next game session moves to a fresh worker rather than queueing behind the stall;
-/// - a late completion from the stalled worker is fenced and cannot affect the newer session.
+/// A stalled game helper must time out without a result and let Esc close immediately.
+/// Desktop capture stays available. A new game uses a fresh worker and ignores late
+/// replies from the stalled one.
 #[test]
 fn p9_stalled_game_worker_closes_within_bound_unblocks_next_sessions_and_fences_late_reply() {
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -8344,18 +8323,15 @@ fn pending_game_shows() -> impl Fn(bool) -> Overlay {
     }
 }
 
-/// Pass 9 Finding 2 (Medium, `astra_game_drag`): in a game session, a mouse-down (and motion)
-/// arriving just before the worker reply is published must be retained until the reply is
-/// verified clean, producing the selection once verified, while keeping commits blocked
-/// meanwhile and discarding on foreign switch or cancellation.
+/// Buffer the press and motion until the game reply is verified. Block commits
+/// while waiting and discard the drag on cancellation or a foreign switch.
 #[test]
 fn p9_game_drag_retains_press_and_motion_until_reply_verified_and_discards_on_foreign_or_cancel() {
     use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 
     const OTHER: isize = 0x77A2;
     let make_game = pending_game_shows();
-    // 1. Astra `astra_game_drag` exact sequence: down BEFORE reply publication, then clean
-    //    reply + on_foreground_done, then move + up -> must produce selection.
+    // 1. Press before publication, dispatch a clean reply, then move and release.
     {
         let overlay = make_game(true);
         let mut st = overlay.state.borrow_mut();
@@ -8377,7 +8353,7 @@ fn p9_game_drag_retains_press_and_motion_until_reply_verified_and_discards_on_fo
         st.on_up(Point { x: 520, y: 500 });
         assert!(
             st.session.as_ref().unwrap().selection.region().is_some(),
-            "astra_game_drag: press before reply publication must produce selection once verified clean"
+            "press before reply publication must produce selection once verified clean"
         );
     }
 
@@ -8489,9 +8465,8 @@ fn p9_game_drag_retains_press_and_motion_until_reply_verified_and_discards_on_fo
         );
     }
 
-    // 7. Pass 10 Finding 4 (`astra_complete_before_reply`): a complete down + move + up BEFORE
-    //    reply publication must replay immediately on `on_foreground_done` with ZERO subsequent
-    //    mouse movement (catching removal of `replay_pending_game_pointer` on successful Show).
+    // 7. A drag completed before publication must replay on notification
+    // without waiting for another move.
     {
         let overlay = make_game(true);
         let mut st = overlay.state.borrow_mut();
@@ -8521,7 +8496,7 @@ fn p9_game_drag_retains_press_and_motion_until_reply_verified_and_discards_on_fo
         );
         assert!(
             st.session.as_ref().unwrap().selection.region().is_some(),
-            "astra_complete_before_reply: selection must appear immediately on notification without later motion"
+            "selection must appear immediately on notification without later motion"
         );
     }
     {
@@ -8557,10 +8532,8 @@ fn p9_game_drag_retains_press_and_motion_until_reply_verified_and_discards_on_fo
     }
 }
 
-/// Pass 9 Finding 3 (Medium, `astra_race` on a game session): requiring every relevant game
-/// slot to be ready FIRST before inspecting those replies prevents a publication race where
-/// a cancelled slot publishes a foreign reply after the observation poll skipped it and before
-/// the readiness check ran.
+/// Check all game slots for readiness before inspecting replies. Otherwise a
+/// cancelled slot can publish a foreign reply between inspection and commit.
 #[test]
 fn p9_game_slot_publication_race_never_authorizes_commit_or_input() {
     const OTHER: isize = 0x77A3;
@@ -8595,13 +8568,9 @@ fn p9_game_slot_publication_race_never_authorizes_commit_or_input() {
         }
         show_grey_rectangle(&mut overlay, &layout, true, Activation::Focused);
         settle_frames(&mut overlay);
-        // Downgrade Show (gen 1) into cancelled_foreground (unready), then queue & cancel a
-        // second game job (gen 2) whose reply is already ready & clean [GAME].
-        // Order in `cancelled_foreground`: [gen1 (UNREADY), gen2 (READY CLEAN)].
-        // Under the buggy Pass-8 order (poll before readiness):
-        //   1. poll inspects gen1 -> NOT ready -> skips;
-        //   2. poll inspects gen2 -> calls owns_window(GAME) -> injects FOREIGN into gen1!
-        //   3. readiness checks gen1.is_ready() -> TRUE! -> authorizes commit/input!
+        // Queue an unready cancelled Show before a clean reply. Inspecting the
+        // clean reply publishes a foreign observation in the first slot, so a
+        // readiness check after inspection could miss it and allow input or a commit.
         let unready_slot = {
             let mut st = overlay.state.borrow_mut();
             let sid = st.session.as_ref().unwrap().session_id;
@@ -8652,9 +8621,8 @@ fn p9_game_slot_publication_race_never_authorizes_commit_or_input() {
     INJECT_SLOT.with(|s| *s.borrow_mut() = None);
 }
 
-/// Pass 9 Finding 4 (Low, `astra_refusal`): pointer input while a final clean `Promote`
-/// refusal is published and awaiting notification must leave the refusal pending and commit
-/// no result (neither screenshot Copy nor quiet video Record).
+/// Pointer input must leave a published Promote refusal pending until notification,
+/// without copying a screenshot or starting a recording.
 #[test]
 fn p9_pointer_down_never_eagerly_dispatches_final_promote_refusal() {
     thread_local! {
@@ -8704,11 +8672,9 @@ fn p9_pointer_down_never_eagerly_dispatches_final_promote_refusal() {
     }
 }
 
-/// Pass 10 Finding 1 (Medium, `astra_clean_final_show`): when the user starts a drag while the
-/// final game `Show` attempt is pending and the game stays cleanly in front, a clean final refusal
-/// must preserve the buffered press across the fallback to unfocused hook input and replay it
-/// with the usual session, expiry, slot, and live foreground checks, while still discarding on
-/// cancellation, foreign switch, missing reply, expiry, or unready cancelled slots.
+/// A clean final Show refusal must carry the buffered drag into unfocused mode.
+/// Replay still requires a live session, unexpired input, ready replies and
+/// verified foreground ownership.
 #[test]
 fn p10_clean_final_show_refusal_replays_drag_and_cancels_discard_buffer() {
     const OTHER: isize = 0x77B1;
@@ -8725,8 +8691,7 @@ fn p10_clean_final_show_refusal_replays_drag_and_cancels_discard_buffer() {
         overlay
     };
 
-    // 1. Exact `astra_clean_final_show`: down while final Show pending, clean refusal reply ->
-    //    fallback to Unfocused replays press, then move + up produces selection.
+    // 1. Press during the final Show attempt, then move and release after a clean refusal.
     {
         let overlay = make_final_show(true);
         let mut st = overlay.state.borrow_mut();
@@ -8754,7 +8719,7 @@ fn p10_clean_final_show_refusal_replays_drag_and_cancels_discard_buffer() {
         st.on_up(Point { x: 520, y: 500 });
         assert!(
             st.session.as_ref().unwrap().selection.region().is_some(),
-            "astra_clean_final_show: clean final Show refusal must preserve and replay drag"
+            "clean final Show refusal must preserve and replay drag"
         );
     }
 
@@ -8916,10 +8881,9 @@ fn p10_clean_final_show_refusal_replays_drag_and_cancels_discard_buffer() {
     }
 }
 
-/// Pass 10 Finding 2 (Medium): a window classified as desktop goes full-screen while `Show` is
-/// pending, and the helper times out before Facet ever owns focus. The never-focused downgrade
-/// must recheck full-screen once and bind a verified matching game before enabling hook input,
-/// while keeping the stable desktop fast path completely untouched (0 extra calls).
+/// If Show times out before focus, recheck once for a desktop window that went
+/// full-screen. Bind the verified game before enabling hooks. Stable desktop
+/// opens need no extra check.
 #[test]
 fn p10_desktop_never_focused_downgrade_rechecks_fullscreen_and_binds_game() {
     use windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
@@ -9112,10 +9076,8 @@ fn p10_desktop_never_focused_downgrade_rechecks_fullscreen_and_binds_game() {
     }
 }
 
-/// Pass 10 Finding 3 (Low): an unverified game hint (`(0, true)`, `(overlay_hwnd, true)`,
-/// `(other_facet_hwnd, true)`, or `full_screen_open = None` with `full_screen_game = Some(None)`
-/// over `0`/Facet) must decline foreground acquisition until a game is verified — never queueing
-/// a desktop worker, never calling synchronous `take_foreground`, and never releasing cursor clip.
+/// Until the game is verified, a missing or Facet foreground window with a game
+/// hint must prevent desktop acquisition, synchronous takeover and clip release.
 #[test]
 fn p10_unverified_game_hint_declines_acquisition_and_never_uses_desktop_worker() {
     use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;

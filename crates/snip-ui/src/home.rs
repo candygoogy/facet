@@ -1,8 +1,6 @@
 //! The home window: a command bar
-//! on the Mica (a 48-DIP band: the split New button, the only accent; then quiet
-//! controls: the selection modes as a segmented control, the delay hugging its label,
-//! and a "…" menu holding the switch that pauses snip's shortcuts and the way to the
-//! settings), then a stage that shows what snip does: the overlay as it really looks over a
+//! on Mica with New, the selection modes, delay, Open and the Settings gear.
+//! The stage below shows the overlay as it really looks over a
 //! small desktop (its dashes march, the one animation on the page), the headline and the keys
 //! that start one: the global keys ("anywhere"), then, past a divider, Ctrl+N ("in this
 //! window"), which also works while the shortcuts are paused, so it never dims.
@@ -306,9 +304,9 @@ pub const NEWS_SELECTOR: &str = "home-news";
 pub const NEW_KEY_SELECTOR: &str = "home-keys-here";
 /// See [`NEW_SELECTOR`]: the InfoBar as it slides, coming or going.
 pub const INFO_BAR_SELECTOR: &str = "home-info-bar";
-/// See [`NEW_SELECTOR`]: Home's unified `LayerOnMicaBaseAlt` sheet under the 32-DIP title bar.
+/// Test lookup for Home's stage sheet below the command bar (see [`NEW_SELECTOR`]).
 pub const SHEET_SELECTOR: &str = "home-sheet";
-/// See [`NEW_SELECTOR`]: Home's 44-DIP command bar inside the top of the unified sheet.
+/// Test lookup for the 44-DIP command bar above the sheet (see [`NEW_SELECTOR`]).
 pub const COMMAND_BAR_SELECTOR: &str = "home-command-bar";
 
 /// Test lookup of the stage's keycaps for `shortcut` (`Win+Shift+S`, `PrtScn`).
@@ -544,9 +542,8 @@ pub struct Home {
     clipboard_bar_timer: Option<Task<()>>,
     /// Optional async gate awaited before asking Core to open a picture (tests).
     open_gate: Option<async_channel::Receiver<()>>,
-    /// Whether `Home` renders its own integrated 48-DIP TitleBar (standalone mode);
-    /// `MainWindow` sets this to `false` because `MainWindow` hosts the fixed TitleBar above
-    /// the drill-in content box.
+    /// Standalone Home can draw its own 32-DIP title bar. `MainWindow` supplies
+    /// a shared title bar above both views.
     own_title_bar: bool,
     _activation: Subscription,
     _ctrl_n: Subscription,
@@ -1518,10 +1515,9 @@ impl Home {
         self.more_button(true, cx)
     }
 
-    /// Home's balanced 44-DIP command bar inside the top of the unified `LayerOnMicaBaseAlt`
-    /// sheet: `[+ New v]` + `[Rect | Win | Full | Freeform]` on the left, open breathing space
-    /// in the middle, and lifted `[No delay v]` plus the Settings gear right-aligned on the right
-    /// (separated from the stage below by a whisper-light 1 px divider).
+    /// Above the stage sheet, New and the selection modes sit on the left.
+    /// Delay, Open and the Settings gear sit on the right, followed by More
+    /// when there is no native caption.
     fn command_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let shown = self.shown_mode();
         let selected = MODES.iter().position(|(m, _)| *m == shown).unwrap_or(0);
@@ -1587,7 +1583,7 @@ impl Home {
             .into_any_element()
     }
 
-    /// Subtle 32x32 "Open a picture" button left of the Settings gear (choice 5A).
+    /// Subtle 32x32 "Open a picture" button left of the Settings gear.
     fn open_button(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
             .id("home-open-tip")
@@ -1605,9 +1601,7 @@ impl Home {
             .into_any_element()
     }
 
-    /// Settings, where a new user looks first: a subtle 32x32 gear at the command bar's right
-    /// end, after the delay, and the only way to Settings from Home (the user, 2026-12-10: once in
-    /// "…" as well was one too many).
+    /// The subtle 32x32 gear beside Open is the only way to Settings from Home.
     fn settings_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let open = Rc::clone(&self.open_settings);
         div()
@@ -1852,8 +1846,8 @@ impl Home {
         StageWords::Rest
     }
 
-    /// The stage: the scene, the headline and the keys, centred; while an InfoBar shows over
-    /// its top, the block moves to 12 below it (250 ms), so the bar never touches the scene.
+    /// The scene, headline and keys are centred until an InfoBar appears. They move
+    /// over 250 ms to leave 14 DIPs below a two-line bar.
     fn stage(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         let paused = self.paused == Some(true);
@@ -2075,8 +2069,7 @@ impl Home {
             .into_any_element()
     }
 
-    /// The InfoBar of the moment: Core can't be reached, or the shortcuts are paused (and
-    /// sliding away once resumed). It comes down 8 px into place and goes up 8 px as it
+    /// The current InfoBar slides down 8 px into place and back up 8 px as it
     /// leaves, over 167 ms, fading evenly over 83 ms ([`MOVING_FADE`]) both ways; called back
     /// on the way, each turns from where it got to.
     ///
