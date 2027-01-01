@@ -7,7 +7,7 @@ import {site as build} from './build.cjs';
 const root = import.meta.dirname;
 const types = {
   '.mp4':'video/mp4', '.webm':'video/webm', '.woff2':'font/woff2', '.txt':'text/plain; charset=utf-8',
-  '.html':'text/html; charset=utf-8', '.css':'text/css; charset=utf-8', '.js':'application/javascript; charset=utf-8',
+  '.html':'text/html; charset=utf-8', '.js':'application/javascript; charset=utf-8',
   '.xml':'application/xml; charset=utf-8', '.jpg':'image/jpeg', '.webp':'image/webp', '.png':'image/png', '.ico':'image/x-icon'
 };
 

@@ -328,7 +328,6 @@ impl Painter<'_> {
     /// it.
     ///
     /// Returns false, painting nothing, when `area` is not on the picture.
-    #[allow(clippy::too_many_arguments, reason = "one panel's full description")]
     pub(crate) fn acrylic(
         &mut self,
         under: &Under<'_>,

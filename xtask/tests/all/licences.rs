@@ -1,8 +1,21 @@
-//! Tests for `xtask::licences::check`.
+//! Tests for `xtask::licences::failures_in_value`.
 
 use proptest::prelude::*;
 use serde_json::{Value, json};
-use xtask::licences::{ALLOWED, check};
+use xtask::licences::{ALLOWED, failures_in_value};
+
+fn check(json: &str, allow: &[&str]) -> Result<(), Vec<String>> {
+    let metadata = serde_json::from_str(json).map_err(|e| vec![e.to_string()])?;
+    let failed = failures_in_value(&metadata, allow).map_err(|e| vec![e])?;
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed
+            .into_iter()
+            .map(|f| format!("{} {}", f.name, f.version))
+            .collect())
+    }
+}
 
 /// `cargo metadata` output with one dependency per `(name, licence)` pair.
 fn metadata(packages: &[(&str, Option<&str>)]) -> String {

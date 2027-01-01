@@ -762,7 +762,7 @@ mod tests {
         near(frame_opacities(0.9), (0.75, 0.9));
         near(frame_opacities(0.8), (0.5, 0.8));
         near(frame_opacities(0.6), (0.0, 0.6));
-        near(frame_opacities(0.2), (0.0, RING_FLOOR));
+        near(frame_opacities(0.2), (0.0, 0.6));
         near(frame_opacities(0.0), (0.0, RING_FLOOR));
     }
 

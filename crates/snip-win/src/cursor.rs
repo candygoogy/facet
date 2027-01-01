@@ -92,7 +92,7 @@ pub fn pointer_extent(handle: isize, monitor: isize) -> Option<u32> {
 
 /// [`pointer_extent`]'s arithmetic: the largest of `bitmap`, `base` scaled from 96 DPI to
 /// `dpi` (rounded up) and `metric`.
-pub fn extent_from(bitmap: u32, base: u32, dpi: u32, metric: u32) -> u32 {
+fn extent_from(bitmap: u32, base: u32, dpi: u32, metric: u32) -> u32 {
     let scaled = (u64::from(base) * u64::from(dpi)).div_ceil(96);
     bitmap
         .max(u32::try_from(scaled).unwrap_or(u32::MAX))
@@ -137,7 +137,7 @@ pub fn pointer_hotspot(handle: isize) -> Option<(f32, f32)> {
 
 /// [`pointer_hotspot`]'s arithmetic: the hotspot `x`, `y` of a `w` x `h` bitmap as shares
 /// of it, clamped to the bitmap; `None` for an empty one.
-pub fn hotspot_share(x: u32, y: u32, w: u32, h: u32) -> Option<(f32, f32)> {
+fn hotspot_share(x: u32, y: u32, w: u32, h: u32) -> Option<(f32, f32)> {
     (w > 0 && h > 0).then(|| ((x.min(w) as f32 / w as f32), (y.min(h) as f32 / h as f32)))
 }
 

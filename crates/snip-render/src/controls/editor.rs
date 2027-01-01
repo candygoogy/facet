@@ -13,7 +13,6 @@ use super::flyout::{Across, EDGE_MARGIN, FlyoutKind, flyout, place};
 use super::layout::Metrics;
 use super::magnifier::ColorFormat;
 use super::marks_motion::CropLook;
-use super::paint::dividers;
 use super::toast::{BAR_TOAST_GAP_DIP, HEIGHT_DIP as TOAST_HEIGHT_DIP};
 use super::{Bar, ControlId};
 use crate::Painter;
@@ -293,28 +292,11 @@ pub fn command_row(bar: &Bar, width: i32) -> Bar {
     }
 }
 
-/// The divider lines of a command row: between the groups inside each cluster only.
-pub fn command_row_dividers(bar: &Bar) -> Vec<Rect> {
-    dividers(bar, true)
-        .into_iter()
-        .map(|r| Rect {
-            left: r.left.round() as i32,
-            top: r.top.round() as i32,
-            right: r.right.round() as i32,
-            bottom: r.bottom.round() as i32,
-        })
-        .collect()
-}
-
 /// Paints the canvas `canvas` (the client area below the command row) in theme `dark` at
 /// `scale` percent: the layer over the Mica with its 1-DIP top edge, and the soft shadow
 /// of the picture shown at `picture`. The picture itself is painted after this.
-pub fn paint_canvas(p: &mut Painter<'_>, canvas: Rect, picture: Rect, dark: bool, scale: u32) {
-    paint_canvas_faded(p, canvas, picture, 1.0, dark, scale);
-}
-
-/// [`paint_canvas`] with the picture's shadow at `shadow` of its strength: while the part
-/// of the picture shown changes under a fade ([`paint_picture_shadow`] paints the other's).
+/// The shadow is at `shadow` of its strength during a fade ([`paint_picture_shadow`]
+/// paints the other picture's shadow).
 pub fn paint_canvas_faded(
     p: &mut Painter<'_>,
     canvas: Rect,
@@ -375,21 +357,14 @@ pub fn paint_picture_shadow(
     });
 }
 
-/// Paints the picture's 1-DIP edge just outside `picture`.
-pub fn paint_picture_edge(p: &mut Painter<'_>, picture: Rect, dark: bool, scale: u32) {
-    paint_picture_edge_faded(p, picture, 1.0, dark, scale);
-}
-
-/// [`paint_picture_edge`] at `opacity`. Keep the outside aligned with the
-/// shadow and the inside aligned with the sheet's aliased clip.
+/// Paints the 1-DIP edge just outside `picture` at `opacity`. Keep the outside aligned
+/// with the shadow and the inside aligned with the sheet's aliased clip.
 pub fn paint_picture_edge_faded(
     p: &mut Painter<'_>,
     picture: impl Into<RectF>,
     opacity: f32,
-    dark: bool,
     scale: u32,
 ) {
-    let _ = dark;
     if opacity <= 0.0 {
         return;
     }
@@ -411,13 +386,8 @@ pub fn paint_picture_edge_faded(
 /// Paints the crop tool over the picture shown at `picture`: the parts outside `crop`
 /// darkened by half, and around `crop` the selection's look (white dashes, corner brackets,
 /// side handles) at `scale` percent.
-pub fn paint_crop(p: &mut Painter<'_>, picture: Rect, crop: Rect, scale: u32) {
-    paint_crop_with(p, picture, crop, scale, CropLook::IN);
-}
-
-/// [`paint_crop`] as `look` has it while the crop tool comes on or goes
-/// ([`crate::CropMotion`]): the dim at `look.dim` of its strength, the marks grown by
-/// `look.grow` at `look.marks` opacity.
+/// During [`crate::CropMotion`], `look.dim` sets the dim strength and the marks grow
+/// by `look.grow` at `look.marks` opacity.
 pub fn paint_crop_with(p: &mut Painter<'_>, picture: Rect, crop: Rect, scale: u32, look: CropLook) {
     if look.dim > 0.0 {
         p.fill_around(

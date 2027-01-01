@@ -48,8 +48,6 @@ use crate::WinError;
 use crate::cloak::is_cloaked;
 use gate::{Gate, MouseEv, Verdict};
 
-/// The banner host's window class (Windows 11 24H2 to 26300, measured 2026-12-12).
-const BANNER_CLASS: &str = "Windows.UI.Core.CoreWindow";
 /// The banner host's program.
 const BANNER_EXE: &str = "ShellExperienceHost.exe";
 /// At most this many windows of the class are looked at.
@@ -66,10 +64,6 @@ const BUTTON_SAMPLES: usize = 512;
 pub struct BannerWindow {
     /// Its window.
     pub hwnd: isize,
-    /// Its window class.
-    pub class: &'static str,
-    /// Its program's file name.
-    pub exe: String,
     /// Its process.
     pub pid: u32,
     /// Its window's thread.
@@ -125,12 +119,10 @@ fn banner_of(h: HWND) -> Option<BannerWindow> {
     // SAFETY: a handle just returned, owned by nothing else.
     let process = unsafe { OwnedHandle::from_raw_handle(process.0) };
     let path = crate::process::image_path(&process)?;
-    let exe = path.file_name()?.to_string_lossy().into_owned();
+    let exe = path.file_name()?.to_string_lossy();
     exe.eq_ignore_ascii_case(BANNER_EXE)
         .then_some(BannerWindow {
             hwnd: h.0 as isize,
-            class: BANNER_CLASS,
-            exe,
             pid,
             thread,
             rect,

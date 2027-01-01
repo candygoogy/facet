@@ -170,10 +170,6 @@ pub struct ExternalClip(File);
 
 impl ExternalClip {
     /// On the helper's worker. Validate again even when Core supplied the path.
-    pub fn open(path: &Path) -> Result<Self, &'static str> {
-        Self::open_unless(path, &|| false)
-    }
-
     /// Check for a closed window before disk access and between MP4 boxes.
     pub fn open_unless(path: &Path, cancelled: &dyn Fn() -> bool) -> Result<Self, &'static str> {
         if cancelled() {
@@ -578,14 +574,16 @@ mod tests {
         for end in 0..clip.len() {
             std::fs::write(&source, &clip[..end])?;
             assert!(Snapshot::clip(&dir, &source, &|| false).is_err());
-            assert!(ExternalClip::open(&source).is_err());
+            assert!(ExternalClip::open_unless(&source, &|| false).is_err());
         }
         std::fs::write(&source, clip)?;
         let writer = File::options().write(true).open(&source)?;
         assert!(Snapshot::clip(&dir, &source, &|| false).is_err());
-        assert!(matches!(ExternalClip::open(&source), Err(line) if line.contains("Another app")));
+        assert!(
+            matches!(ExternalClip::open_unless(&source, &|| false), Err(line) if line.contains("Another app"))
+        );
         drop(writer);
-        let lock = ExternalClip::open(&source).map_err(io::Error::other)?;
+        let lock = ExternalClip::open_unless(&source, &|| false).map_err(io::Error::other)?;
         assert!(File::options().write(true).open(&source).is_err());
         assert!(std::fs::rename(&source, dir.join("other.mp4")).is_err());
         assert!(std::fs::remove_file(&source).is_err());

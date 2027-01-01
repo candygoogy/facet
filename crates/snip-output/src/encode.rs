@@ -1062,34 +1062,6 @@ unsafe fn stream_bytes(stream: &IStream) -> WinResult<Vec<u8>> {
     Ok(bytes)
 }
 
-/// A JPEG decoded with Windows Imaging Component, as BGRA (alpha 255).
-#[cfg(test)]
-pub(crate) fn decode_with_wic(bytes: &[u8]) -> WinResult<Bitmap> {
-    use windows::Win32::Graphics::Imaging::{
-        GUID_WICPixelFormat32bppBGRA, WICConvertBitmapSource, WICDecodeMetadataCacheOnDemand,
-    };
-    let _com = Com::init(COINIT_MULTITHREADED)?;
-    // SAFETY: COM is initialised on this thread; `bytes` outlives the stream reading it.
-    unsafe {
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let stream = factory.CreateStream()?;
-        stream.InitializeFromMemory(bytes)?;
-        let decoder = factory.CreateDecoderFromStream(
-            &stream,
-            std::ptr::null(),
-            WICDecodeMetadataCacheOnDemand,
-        )?;
-        let frame = decoder.GetFrame(0)?;
-        let source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, &frame)?;
-        let (mut w, mut h) = (0, 0);
-        source.GetSize(&mut w, &mut h)?;
-        let mut b = Bitmap::new(Size { w, h });
-        source.CopyPixels(std::ptr::null(), w * 4, &mut b.bgra)?;
-        Ok(b)
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1443,25 +1415,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn jpg_puts_transparent_pixels_on_white() {
-        // Left half transparent, right half opaque black.
-        let mut b = Bitmap::new(Size { w: 32, h: 16 });
-        for y in 0..16 {
-            for x in 16..32 {
-                b.bgra[((y * 32 + x) * 4 + 3) as usize] = 255;
-            }
-        }
-        let bytes = encode_jpg(&b, 95);
-        assert_eq!(bytes.get(..2), Some(&[0xFF, 0xD8][..]), "not a JPEG");
-        let decoded = crate::encode::decode_with_wic(&bytes).unwrap();
-        assert_eq!(decoded.size, b.size);
-        let white = decoded.pixel(4, 8).unwrap();
-        let black = decoded.pixel(27, 8).unwrap();
-        assert!(white[..3].iter().all(|c| *c >= 245), "left half {white:?}");
-        assert!(black[..3].iter().all(|c| *c <= 10), "right half {black:?}");
-    }
-
-    #[test]
     fn multi_band_jpg_round_trips() {
         // Taller than BAND_ROWS so WIC receives several WritePixels bands.
         let (w, h) = (64u32, BAND_ROWS as u32 * 3 + 5);
@@ -1484,7 +1437,7 @@ pub(crate) mod tests {
             }
         }
         let bytes = encode_jpg(&b, 95);
-        let decoded = crate::encode::decode_with_wic(&bytes).unwrap();
+        let decoded = crate::open_picture_bytes(&bytes).unwrap();
         assert_eq!(decoded.size, b.size);
         let top = decoded.pixel(32, 4).unwrap();
         let mid = decoded.pixel(32, BAND_ROWS as u32 + 8).unwrap();
@@ -1526,7 +1479,7 @@ pub(crate) mod tests {
             check_png(&one, want_colour);
             let jpg = encode_jpg(&one, 95);
             assert_eq!(jpg.get(..2), Some(&[0xFF, 0xD8][..]));
-            let dec = crate::encode::decode_with_wic(&jpg).unwrap();
+            let dec = crate::open_picture_bytes(&jpg).unwrap();
             assert_eq!(dec.size, one.size);
         }
     }

@@ -1,7 +1,5 @@
 //! Focused edge-case tests for Frame and Spotlight in `snip-draw`.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use snip_draw::frame::{Background, Frame, accent};
 use snip_draw::spotlight::{Light, Spotlight};
 use snip_draw::{Document, Object, PictureChange, Redaction};

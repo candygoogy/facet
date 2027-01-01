@@ -445,7 +445,6 @@ fn freeform_loop() -> &'static [(f32, f32)] {
         let mut out = Vec::with_capacity(SEGS.len() * per_seg);
         for (p0, c1, c2, p3) in SEGS {
             for i in 0..per_seg {
-                #[allow(clippy::cast_precision_loss)]
                 let t = i as f32 / per_seg as f32;
                 let u = 1.0 - t;
                 let x = u * u * u * p0.0
@@ -478,7 +477,6 @@ fn rounded_outline() -> &'static [(f32, f32)] {
         let mut out = Vec::with_capacity(4 * 7);
         for (cx, cy, start) in corners {
             for i in 0..=6 {
-                #[allow(clippy::cast_precision_loss)]
                 let a = start + std::f32::consts::FRAC_PI_2 * (i as f32 / 6.0);
                 out.push((cx + r * a.cos(), cy + r * a.sin()));
             }
@@ -735,9 +733,8 @@ fn overlay(mode: ModeName, phase: u8, marks_alpha: f32, p: &Palette) -> Div {
             .border_2()
             .border_color(Hsla::white())
     };
-    let window = |offset: f32, label: &'static str| {
+    let window = |label: &'static str| {
         let (x, y, w, h) = WINDOW_B;
-        let (y, h) = (y + offset, h - offset);
         div()
             .absolute()
             .inset_0()
@@ -791,7 +788,7 @@ fn overlay(mode: ModeName, phase: u8, marks_alpha: f32, p: &Palette) -> Div {
                         .child(crosshair(SEL_X + SEL_W, SEL_Y + SEL_H, p)),
                 )
             }),
-        ModeName::Window => window(0.0, "Window"),
+        ModeName::Window => window("Window"),
         ModeName::FullScreen => div().absolute().inset_0().when(show_marks, |this| {
             this.child(
                 div()

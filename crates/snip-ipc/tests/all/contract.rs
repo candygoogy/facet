@@ -548,7 +548,6 @@ fn v013_video_replies_decode_to_expected_values() {
         ("DisplayLost", StopReason::DisplayLost),
         ("WriteFailed", StopReason::WriteFailed),
         ("EncoderFailed", StopReason::EncoderFailed),
-        ("HelperCrashed", StopReason::HelperCrashed),
     ] {
         let raw = format!(r#"{{"type":"State","state":{{"type":"Failed","reason":"{wire}"}}}}"#);
         assert_eq!(

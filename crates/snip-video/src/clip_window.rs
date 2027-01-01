@@ -92,8 +92,6 @@ pub use trimming::{
 };
 
 /// The clip opens paused on its first frame, at full volume.
-pub const PLAY_ON_OPEN: bool = false;
-/// See [`PLAY_ON_OPEN`].
 pub const START_VOLUME: f32 = 1.0;
 
 /// The name Save as suggests, in the recordings folder.
@@ -1173,9 +1171,9 @@ impl OpenTrace {
 }
 
 /// Whether a player just opened starts playing: where it was after a graphics reset, else
-/// as the clip opens ([`PLAY_ON_OPEN`]) unless Play was pressed while it opened (`queued`).
+/// only if Play was pressed while it opened (`queued`).
 fn opens_playing(resume: Option<Resume>, queued: bool) -> bool {
-    resume.map_or(PLAY_ON_OPEN || queued, |r| r.playing)
+    resume.map_or(queued, |r| r.playing)
 }
 
 /// Whether the stand-in (the recording's first frame, shown before the clip can play) is
@@ -1844,7 +1842,6 @@ impl State {
         let bar_state = ClipBarState {
             playing: false,
             muted: false,
-            volume: START_VOLUME,
             position_ms: 0,
             duration_ms: 0,
             trimming: false,
@@ -2473,7 +2470,6 @@ impl State {
         if let Some(p) = self.player.as_mut() {
             p.set_volume(self.volume);
         }
-        self.bar_state.volume = self.volume;
         if self.muted && self.volume > 0.0 {
             self.set_muted(false, now);
         }
@@ -4392,13 +4388,6 @@ impl State {
         // The timeline (culled when dirty `area` only touches the video plate or bar).
         let timeline_rect = self.timeline_area();
         if timeline_rect.intersect(&area).is_some() {
-            let thumb = if self.scrubbing.is_some() {
-                ControlState::Pressed
-            } else if self.timeline_hover {
-                ControlState::Hovered
-            } else {
-                ControlState::Normal
-            };
             // The strip shows its range (the last one as it goes), the track the clip's; on the
             // way in or out each fades as the row changes height.
             let strip = self.trim.map(|t| t.range).or(self.leaving);
@@ -4425,8 +4414,6 @@ impl State {
                 dark: self.dark,
                 accent: self.accent,
                 scale_percent: scale,
-                hovered: self.timeline_hover || self.scrubbing.is_some(),
-                thumb,
                 focus: self.focus,
                 frames,
                 frames_opacity: self.strip_fade(now),
@@ -4796,7 +4783,7 @@ mod tests {
         let device = GraphicsDevice::new().unwrap();
         write_pattern_clip(&path, Size { w: 960, h: 540 }, 30, 60, &device).unwrap();
         let original = std::fs::read(&path).unwrap();
-        let lock = ExternalClip::open(&path).unwrap();
+        let lock = ExternalClip::open_unless(&path, &|| false).unwrap();
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         assert!(std::fs::File::options().write(true).open(&path).is_err());
         let mut player = play_file(&path, device.device()).unwrap();
@@ -5382,7 +5369,6 @@ mod tests {
         ClipBarState {
             playing: false,
             muted: false,
-            volume: 1.0,
             position_ms: 0,
             duration_ms: 42_000,
             trimming: false,

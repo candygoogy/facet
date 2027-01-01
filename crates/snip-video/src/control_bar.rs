@@ -375,8 +375,7 @@ enum Input {
         ctrl: bool,
         repeat: bool,
     },
-    /// The window gained (`true`) or lost the activation.
-    Active(bool),
+    Deactivated,
 }
 
 thread_local! {
@@ -445,11 +444,9 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             })
         }
         WM_ACTIVATE => {
-            let active = (wp.0 & 0xffff) as u32 != WA_INACTIVE;
-            INPUT.with(|q| {
-                q.borrow_mut()
-                    .push((hwnd.0 as isize, Input::Active(active)))
-            });
+            if (wp.0 & 0xffff) as u32 == WA_INACTIVE {
+                INPUT.with(|q| q.borrow_mut().push((hwnd.0 as isize, Input::Deactivated)));
+            }
             // The default handling gives the window the keyboard focus.
             None
         }
@@ -1303,7 +1300,7 @@ impl ControlBar {
                         None => {}
                     }
                 }
-                Input::Active(false) => {
+                Input::Deactivated => {
                     // The focus moved from the old window of a change to the new one.
                     if !front && self.ours_in_front() {
                         continue;
@@ -1314,7 +1311,6 @@ impl ControlBar {
                     }
                     self.previous = None;
                 }
-                Input::Active(true) => {}
             }
         }
         self.narrate();

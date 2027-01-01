@@ -178,8 +178,7 @@ pub struct ExtractorView<'a> {
     pub lines: Option<(&'a WordLines, Point)>,
 }
 
-/// How far a Text extractor line's undimmed box reaches past its words, in DIPs. TODO(F8
-/// observe): Snipping Tool's.
+/// How far a Text extractor line's undimmed box reaches past its words, in DIPs.
 const LINE_BOX_PAD_DIP: f32 = 2.0;
 
 /// The undimmed box round each line of `lines` (picture pixels, the picture's top-left at
@@ -218,7 +217,7 @@ pub struct ChipsView<'a> {
 /// The width of a hovered chip's code outline, in DIPs.
 const CODE_OUTLINE_DIP: f32 = 2.0;
 
-/// Recognised words over the overlay's selection ([`crate::paint_text_layer`]): a faint
+/// Recognised words over the overlay's selection ([`crate::paint_text_layer_faded`]): a faint
 /// highlight over each, a stronger one over those selected.
 #[derive(Debug, Clone, Copy)]
 pub struct TextView<'a> {
@@ -1496,11 +1495,6 @@ pub struct HandlesTemplate {
     pill_short: f32,
     /// Dark halo width in pixels.
     halo: f32,
-}
-
-/// Computes the [`HandlesTemplate`] layout for `scale_percent`, `thin` and `grow` (`0.0..=1.0`).
-pub fn handles_template(scale_percent: u32, thin: bool, grow: f32) -> HandlesTemplate {
-    handles_template_for(scale_percent, thin, grow, Size { w: 0, h: 0 })
 }
 
 /// Computes the [`HandlesTemplate`] layout for `scale_percent`, `thin`, `grow` (`0.0..=1.0`)
@@ -3859,8 +3853,7 @@ pub fn prepare_flyout(p: &mut Painter<'_>, frozen_part: &Image, view: &OverlayVi
     });
 }
 
-/// Space between a selection and its Quick markup toolbar, in DIPs. TODO(F7 observe): where
-/// Snipping Tool's toolbar sits.
+/// Space between a selection and its Quick markup toolbar, in DIPs.
 pub const TOOLBAR_GAP_DIP: f32 = 8.0;
 
 /// The size label and where it goes: above the selection's top-left corner, or inside it
@@ -3884,7 +3877,6 @@ pub(crate) fn corner_label_top(
 ) -> i32 {
     let gap = dip_to_px(LABEL_GAP_DIP, scale_percent);
     let above = anchor_top - gap - height;
-    // TODO(F7 observe): "Rectangle: size label while dragging": where it sits.
     if above >= monitor_top {
         above
     } else {
@@ -4219,7 +4211,7 @@ fn text_parts(a: Option<&TextPrint>, b: Option<&TextPrint>, parts: &mut Vec<Rect
             parts.extend(
                 b.lines
                     .0
-                    .changed_with_hover(a.selected, b.selected, a.hovered, b.hovered)
+                    .changed(a.selected, b.selected, a.hovered, b.hovered)
                     .into_iter()
                     .filter_map(|band| {
                         grow_px(place.to_target(band), TEXT_LAYER_REACH_PX).intersect(&b.clip)

@@ -103,7 +103,6 @@ const HEADER_H: f32 = 124.0;
 /// The window's height for `s`: the page fits it without scrolling (including the 32-DIP
 /// integrated WinUI 3 title bar when [`NATIVE_CAPTION`] is enabled).
 pub fn window_height(s: &Settings) -> f32 {
-    #[allow(clippy::cast_precision_loss)]
     let extra = key_rows(s).count().saturating_sub(2) as f32;
     let bar = if NATIVE_CAPTION {
         TITLE_BAR_HEIGHT

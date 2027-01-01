@@ -10,7 +10,7 @@
 //! Flow of one capture: trigger, `desktop_is_interactive`, `freeze`, `window_snapshot`,
 //! `Overlay::show`; then, when the overlay closes, `start_read` (the graphics card copies the
 //! selection; later turns of the loop take it, never waiting, see [`Stage`]),
-//! `copy_image_then` (the clipboard's thread answers with `Event::Copied`), saving on the
+//! `copy_image_timed` (the clipboard's thread answers with `Event::Copied`), saving on the
 //! worker, the sound, the "copied" toast and the corner preview.
 //!
 //! With a full-screen program in front (a game, a browser in F11) the overlay opens without
@@ -2306,21 +2306,6 @@ fn graphics_in_use<T>(drawing: bool, prefix: &Warm<Option<T>>) -> bool {
     drawing || prefix.has_sessions()
 }
 
-/// Env switch (`SNIP_FS_PREFIX_WARM=1`, builds with test hooks only) for screen A/B testing
-/// of off-screen marks warm-up (`Overlay::prefix_warm`) on `Win+Shift` over a full-screen
-/// app. Off by default so holding `Win+Shift` over a game submits zero GPU work.
-fn full_screen_prefix_warm_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| snip_win::test_var_os!("SNIP_FS_PREFIX_WARM").is_some_and(|v| v == "1"))
-}
-
-/// Whether `on_prefix(true)` may run off-screen marks warm-up (`Overlay::prefix_warm`):
-/// always on the desktop when `ready`, and over a full-screen app only when the
-/// `SNIP_FS_PREFIX_WARM=1` A/B switch is set.
-fn should_prefix_warm(ready: bool, full_screen_app: bool, fs_prefix_warm: bool) -> bool {
-    ready && (!full_screen_app || fs_prefix_warm)
-}
-
 /// Prepare the same bar we will show. The last session may have reported no choices
 /// (for example a colour pick), or Settings may have changed since that session.
 fn capture_choices(
@@ -3936,8 +3921,8 @@ impl App {
             debug!("warm duplication skipped: full-screen app in front");
         }
         let allowed = ready && should_warm_duplication(full_screen_app);
-        let paint = should_prefix_warm(ready, full_screen_app, full_screen_prefix_warm_enabled())
-            && self.prefix_warm.on_prefix(Instant::now());
+        // Holding Win+Shift over a game must submit no GPU work.
+        let paint = ready && !full_screen_app && self.prefix_warm.on_prefix(Instant::now());
         let overlay = &mut self.overlay;
         let mut make_sessions = || {
             if !allowed {
@@ -5700,16 +5685,17 @@ impl App {
                     let hwnd = self.editors.get(i).map_or(0, Editor::hwnd);
                     // Explorer starts on a thread; its failure comes back to the editor here.
                     let mb = self.mailbox.clone();
-                    let failed = move |e: String| {
+                    let failed = move |_| {
                         mb.send(Event::Call(Box::new(move |app: &mut App| {
-                            app.editor_folder_failed(hwnd, &e);
+                            app.editor_folder_failed(hwnd);
                         })));
                     };
-                    if let Err(e) = self
+                    if self
                         .screenshots_folder()
                         .and_then(|f| open_folder(f, failed))
+                        .is_err()
                     {
-                        self.editor_folder_failed(hwnd, &e);
+                        self.editor_folder_failed(hwnd);
                     }
                 }
                 EditorRequest::OpenSettings => {
@@ -5757,7 +5743,7 @@ impl App {
 
     /// The screenshots folder the editor window `hwnd` asked for could not be opened
     /// (the detailed reason can contain a path). Tell the editor if still open.
-    fn editor_folder_failed(&self, hwnd: isize, _why: &str) {
+    fn editor_folder_failed(&self, hwnd: isize) {
         warn!("editor: cannot open the screenshots folder");
         if let Some(editor) = self.editors.iter().find(|e| e.hwnd() == hwnd) {
             editor.folder_failed();
@@ -7470,8 +7456,6 @@ impl App {
                 if closed {
                     // An earlier capture's own end is not this one's.
                     self.poll_reading(true);
-                }
-                if closed {
                     let area = region_bounds(&region);
                     self.closed
                         .push(ClosedCapture::new(self.next_capture, area));
@@ -7573,13 +7557,11 @@ impl App {
         let (mode_changed, quick_changed) =
             changed_choices(&self.settings.screenshots, area, quick_markup);
         if mode_changed {
-            self.remember(|s| s.screenshots.set_area(area));
-            {
-                let value = format!("\"{}\"", area.as_str());
-                self.write_setting("screenshots", "mode", &value, move |s| {
-                    s.screenshots.mode == area
-                });
-            }
+            self.remember(|s| s.screenshots.mode = area);
+            let value = format!("\"{}\"", area.as_str());
+            self.write_setting("screenshots", "mode", &value, move |s| {
+                s.screenshots.mode == area
+            });
         }
         if quick_changed {
             self.remember(|s| s.screenshots.quick_markup = quick_markup);
@@ -9400,10 +9382,6 @@ impl App {
     ) {
         let started = Instant::now();
         let frozen = &mut source.frozen;
-        // The pointer's shape before and after, for the log: a change while the pin's windows
-        // show is the suspected cause of a pin's rare 9.4 ms more (so the closing overlay
-        // lets clicks through only after the pin is made, [`Overlay::hand_back_now`]).
-        let pointer = snip_win::cursor_state().map(|c| c.handle);
         // The pin and its saved picture need the same final pixels.
         let bounds = region_bounds(&region);
         if frozen.clean_pending() {
@@ -9447,8 +9425,7 @@ impl App {
         match pinned {
             Ok(pin) => {
                 let ms = ms_since(started);
-                let pointer_changed = snip_win::cursor_state().map(|c| c.handle) != pointer;
-                info!(pin = pin.0, ms, pointer_changed, "capture: pinned");
+                info!(pin = pin.0, ms, "capture: pinned");
                 self.pin_delivery = Some(pin);
                 self.deliver(
                     region,
@@ -11160,7 +11137,7 @@ impl App {
 /// Which of the overlay's remembered choices differ from the settings file's: the mode,
 /// then the Quick markup switch.
 fn changed_choices(s: &Screenshots, mode: ModeName, quick_markup: bool) -> (bool, bool) {
-    (s.area() != mode, s.quick_markup != quick_markup)
+    (s.mode != mode, s.quick_markup != quick_markup)
 }
 
 /// The capture bar's Snip and Record switch for the capture `start` opens: offered while
@@ -14804,17 +14781,8 @@ mod tests {
     }
 
     #[test]
-    fn prefix_warm_over_full_screen_app_is_gated_by_switch() {
-        assert!(should_prefix_warm(true, false, false));
-        assert!(!should_prefix_warm(true, true, false));
-        assert!(should_prefix_warm(true, true, true));
-        assert!(!should_prefix_warm(false, true, true));
-    }
-
-    #[test]
     fn overlay_game_detection_is_independent_of_recording_game_mode() {
         use snip_win::NotificationState::{AcceptsNotifications, Busy, RunningD3dFullScreen};
-        use std::cell::Cell;
 
         let game = check(Busy, true, false, false);
         assert_eq!(
@@ -16970,13 +16938,11 @@ mod tests {
                 Instant::now(),
                 Default::default(),
             );
-            app.editor_folder_failed(0, "private-destination");
         });
         assert_eq!(stale.matches("stale=true").count(), 2);
         assert!(
             stale.contains("capture: not copied") && stale.contains("capture: on the clipboard")
         );
-        assert!(!stale.contains("private-destination"));
         assert_eq!(app.stage, Stage::Answered(id, false));
         let last = app.last.as_ref().expect("the capture stays for its card");
         assert!(
@@ -19906,7 +19872,6 @@ enabled = false
 
     #[test]
     fn win_shift_r_over_locked_fullscreen_game_starts_quiet_instant_recording() {
-        use std::sync::atomic::{AtomicBool, Ordering};
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
             .nth(2)
@@ -20059,8 +20024,6 @@ enabled = false
 
     #[test]
     fn quiet_game_stop_copies_clip_suppresses_notification_and_keeps_copy_failure_warning() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
         struct SpyNotifier {
             shown: Arc<Mutex<Vec<ClipNotice>>>,
         }
@@ -20118,15 +20081,6 @@ enabled = false
         });
 
         let mut app = App::start_with(path, dir.join("data"), options).unwrap();
-        app.full_screen_check = || FullScreenCheck {
-            state: snip_win::NotificationState::AcceptsNotifications,
-            covers_monitor: false,
-            pointer_hidden: false,
-            pointer_clipped: false,
-            non_game_app: false,
-            foreground: None,
-            monitor: None,
-        };
 
         let clip = dir.join("data").join("temporary").join("clip-1.mp4");
 

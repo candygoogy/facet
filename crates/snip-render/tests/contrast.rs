@@ -18,9 +18,10 @@ use snip_render::{
     Backend, Bar, ChromeLook, ControlId, ControlState, FlyoutKind, Motion, PIN_HINT, PinChrome,
     PreviewNote, PreviewView, RecMic, RecordAction, RecordBarState, RecordBarView, Renderer,
     Surface, TextTools, ToastKind, ToastMessage, ToastView, ToolbarKind, assert_picture,
-    capture_bar, command_row, flyout, markup_toolbar, paint_bar, paint_canvas, paint_command_row,
-    paint_flyout, paint_picture_edge, paint_preview, paint_record_bar, paint_toast, preview_layout,
-    preview_rect, record_bar, toast_layout, toast_message_width, toast_rect,
+    capture_bar, command_row, flyout, markup_toolbar, paint_bar, paint_canvas_faded,
+    paint_command_row, paint_flyout, paint_picture_edge_faded, paint_preview, paint_record_bar,
+    paint_toast, preview_layout, preview_rect, record_bar, toast_layout, toast_message_width,
+    toast_rect,
 };
 
 /// The palette is the process's: one test paints at a time.
@@ -260,9 +261,9 @@ fn editor_command_row_follows_the_contrast_theme() {
         }
         let image = r.image(&stripes).unwrap();
         let shown_at = rect(210, 69, 510, 219);
-        paint_canvas(p, rect(0, 48, 720, 240), shown_at, true, 100);
+        paint_canvas_faded(p, rect(0, 48, 720, 240), shown_at, 1.0, true, 100);
         p.bitmap(&image, rect(0, 0, 300, 150), shown_at.into());
-        paint_picture_edge(p, shown_at, true, 100);
+        paint_picture_edge_faded(p, shown_at, 1.0, 100);
         paint_command_row(
             p,
             &row,

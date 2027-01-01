@@ -335,12 +335,12 @@ pub(super) fn settings(ctx: &Ctx, zone: Zone, asked: Asked) -> Result<(), String
 // ---------- Steps ----------
 
 /// Starts directly over a full-screen game, otherwise chooses the zone on the Record
-/// overlay and presses Enter. Returns once Core has sent the job, with its rectangle (the
-/// primary monitor for Full screen). The pointer is then left in the zone's lower middle,
+/// overlay and presses Enter. Returns once Core has sent the job.
+/// The pointer is then left in the zone's lower middle,
 /// clear of the pattern's marks along the top. It takes the [`Guard`] that is to end the
 /// recording: from the trigger on, one may start. It presses no Esc on a failure: Esc comes
 /// only once the guard has ended the recording (the case runner's `close_left_overlay`).
-pub(super) fn start(ctx: &Ctx, pid: u32, zone: Zone, _recording: &Guard) -> Result<Rect, String> {
+pub(super) fn start(ctx: &Ctx, pid: u32, zone: Zone, _recording: &Guard) -> Result<(), String> {
     wait_idle(pid);
     let p = ctx.primary().bounds;
     // Full screen mode selects the monitor under the pointer as the overlay opens.
@@ -362,7 +362,7 @@ pub(super) fn start(ctx: &Ctx, pid: u32, zone: Zone, _recording: &Guard) -> Resu
             return Err("the Record overlay appeared during a quiet start".to_owned());
         }
         sys::move_to((p.left + p.right) / 2, p.bottom - 40);
-        return Ok(p);
+        return Ok(());
     }
     wait::overlay(pid, Duration::from_secs(2))
         .map_err(|e| format!("the Record overlay did not appear: {e}"))?;
@@ -392,7 +392,7 @@ pub(super) fn start(ctx: &Ctx, pid: u32, zone: Zone, _recording: &Guard) -> Resu
     watched_line(ctx, &ctx.log, JOB_SENT, &shown_before, wait::LIMIT)
         .map_err(|e| format!("no job went to the helper: {e}"))?;
     sys::move_to((rect.left + rect.right) / 2, rect.bottom - 40);
-    Ok(rect)
+    Ok(())
 }
 
 /// Waits until the helper records (its countdown over): a fresh line after the mark.
@@ -404,11 +404,10 @@ fn wait_recording(ctx: &Ctx, before: wait::Mark) -> Result<(), String> {
 
 /// [`start`], then [`wait_recording`]: returns once frames are being recorded. `recording`
 /// ends a recording that went wrong.
-pub(super) fn begin(ctx: &Ctx, pid: u32, zone: Zone, recording: &Guard) -> Result<Rect, String> {
+pub(super) fn begin(ctx: &Ctx, pid: u32, zone: Zone, recording: &Guard) -> Result<(), String> {
     let begun = ctx.helper_log.mark();
-    let rect = start(ctx, pid, zone, recording)?;
-    wait_recording(ctx, begun)?;
-    Ok(rect)
+    start(ctx, pid, zone, recording)?;
+    wait_recording(ctx, begun)
 }
 
 /// Stops the recording `_recording` guards with Win+Shift+R.

@@ -528,7 +528,7 @@ mod tests {
             let mut p = target.begin().unwrap();
             p.clear([255; 4]);
             p.clip(sheet, |p| p.fill_rect(sheet.grow(2.), red));
-            paint_picture_edge_faded(&mut p, sheet, 1., false, scale);
+            paint_picture_edge_faded(&mut p, sheet, 1., scale);
             p.finish().unwrap();
             let image = target.read_back().unwrap();
             for ((x, y), (a, b)) in [

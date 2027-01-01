@@ -170,7 +170,7 @@ impl State {
         }
         log_highlight(&session, self);
         if fade {
-            self.start_exit(session, None, None, false, false, None, false, true, true);
+            self.start_exit(session, None, None, false, false, None, true, true);
         } else {
             self.hide(session);
         }
@@ -243,7 +243,6 @@ impl State {
                 false,
                 false,
                 None,
-                false,
                 restore_now,
                 click_through_now,
             );
@@ -287,17 +286,7 @@ impl State {
             self.commit_result(result, frozen.into(), token);
         }
         log_highlight(&session, self);
-        self.start_exit(
-            session,
-            Some(until),
-            None,
-            false,
-            true,
-            None,
-            false,
-            false,
-            true,
-        );
+        self.start_exit(session, Some(until), None, false, true, None, false, true);
     }
 
     /// Closes the overlay into a recording: when counting down with animations enabled, holds
@@ -369,7 +358,6 @@ impl State {
             true,
             show_capture_bar,
             morph,
-            true,
             true,
             true,
         );
@@ -691,7 +679,6 @@ impl State {
         record_handoff: bool,
         leave_bar: bool,
         record_morph: Option<super::RecordMorphExit>,
-        fade_marks: bool,
         restore_now: bool,
         click_through_now: bool,
     ) {
@@ -725,7 +712,7 @@ impl State {
         let from = super::session_dim_opacity(&session, now);
         let leaving = (held.is_some() && leave_bar && session.animations)
             .then(|| (std::sync::Arc::new(session.bar.clone()), now));
-        let marks_exit = (held.is_some() && fade_marks && session.animations).then_some(now);
+        let marks_exit = (held.is_some() && record_handoff && session.animations).then_some(now);
         let copy_pending = session.copy_exit_pending;
         self.exit = Some(Exit {
             session,

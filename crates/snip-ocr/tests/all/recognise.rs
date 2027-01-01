@@ -5,7 +5,9 @@
 #![allow(clippy::unwrap_used)]
 
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(feature = "manual-benches")]
+use std::time::Instant;
 
 use snip_geometry::{Bitmap, RectF, Size};
 use snip_ocr::{Done, Job, read_qr, recognise, submit};
@@ -97,9 +99,7 @@ fn squash(s: &str) -> String {
 #[test]
 fn reads_three_lines() {
     let picture = Arc::new(three_lines());
-    let start = Instant::now();
     let found = recognise(&picture).unwrap();
-    println!("recognise 1200x300: {:?} (provisional)", start.elapsed());
     let text = squash(&snip_text::all_text(&found, &[]));
     for line in LINES {
         assert!(text.contains(&squash(line)), "{line:?} not in {text:?}");
@@ -113,14 +113,7 @@ fn reads_three_lines() {
 #[test]
 fn reads_a_word_touching_the_bottom_edge() {
     let picture = Arc::new(hello_on_the_bottom_edge());
-    let start = Instant::now();
     let found = recognise(&picture).unwrap();
-    println!(
-        "recognise {}x{}: {:?} (provisional)",
-        picture.size.w,
-        picture.size.h,
-        start.elapsed()
-    );
     let text = squash(&snip_text::all_text(&found, &[]));
     assert!(text.contains("hello"), "{text:?}");
     for w in found.lines.iter().flat_map(|l| &l.words) {

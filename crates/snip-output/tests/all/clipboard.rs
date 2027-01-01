@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use snip_geometry::{Bitmap, Size};
 use snip_output::{
-    ClipError, copy_files, copy_image, copy_image_then, flush_clipboard, read_files, read_image,
+    ClipError, ClipTicket, copy_files_asked, copy_image, copy_image_timed, flush_clipboard,
+    read_files, read_image,
 };
 use windows::Win32::System::DataExchange::{CloseClipboard, OpenClipboard};
 
@@ -78,9 +79,13 @@ fn busy_clipboard_reports_busy() {
 fn copy_without_waiting_answers_once_placed() {
     let picture = pattern();
     let (tx, rx) = std::sync::mpsc::channel();
-    copy_image_then(Arc::new(picture.clone()), move |result| {
-        tx.send(result).unwrap();
-    });
+    copy_image_timed(
+        Arc::new(picture.clone()),
+        ClipTicket::now(),
+        move |result, _| {
+            tx.send(result).unwrap();
+        },
+    );
     let answer = rx.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(answer, Ok(()));
     assert!(rx.try_recv().is_err(), "answered twice");
@@ -92,7 +97,7 @@ fn copy_without_waiting_answers_once_placed() {
 #[ignore = "desktop: uses the clipboard; run with --ignored when the user is away"]
 fn copy_files_puts_one_path() {
     let path = std::path::PathBuf::from(r"C:\Users\u\Videos\clip test.mp4");
-    copy_files(std::slice::from_ref(&path)).unwrap();
+    copy_files_asked(std::slice::from_ref(&path), ClipTicket::now()).unwrap();
     let (paths, effect) = read_files().unwrap();
     assert_eq!(paths, [path]);
     // DROPEFFECT_COPY

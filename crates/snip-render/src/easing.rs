@@ -1,6 +1,6 @@
 //! Easing curves: Windows 11's Fluent motion, [`decelerate`] for what enters or opens,
-//! [`accelerate`] for what leaves or closes, [`open`] and [`move_curve`] for settling
-//! positional/size morphs and layout motion, and the curves measured on Snipping Tool's
+//! [`accelerate`] for what leaves or closes, [`open_curve`] for folds and pages,
+//! and the curves measured on Snipping Tool's
 //! overlay, [`snipping_dim`] and [`snipping_reveal`].
 
 /// The cubic Bézier easing curve from (0, 0) to (1, 1) with control points (`x1`, `y1`) and
@@ -39,18 +39,6 @@ pub fn accelerate(t: f32) -> f32 {
     cubic_bezier(x1, y1, x2, y2, t)
 }
 
-/// Gentle start, soft landing (`cubic-bezier(0.2, 0, 0.1, 1)`): for folds and pages.
-pub fn open(t: f32) -> f32 {
-    let [x1, y1, x2, y2] = snip_geometry::design::motion::OPEN;
-    cubic_bezier(x1, y1, x2, y2, t)
-}
-
-/// The inverse of [`open`]: the time at which it reaches `v`.
-pub fn open_inverse(v: f32) -> f32 {
-    let [x1, y1, x2, y2] = snip_geometry::design::motion::OPEN;
-    cubic_bezier(y1, x1, y2, x2, v)
-}
-
 /// What glides in place (the table's `GLIDE`, Windows 11's point-to-point curve
 /// `cubic-bezier(0.55, 0.55, 0, 1)`): a bar changing shape, a segment's thumb.
 pub fn glide(t: f32) -> f32 {
@@ -62,13 +50,6 @@ pub fn glide(t: f32) -> f32 {
 pub fn glide_inverse(v: f32) -> f32 {
     let [x1, y1, x2, y2] = snip_geometry::design::motion::GLIDE;
     cubic_bezier(y1, x1, y2, x2, v)
-}
-
-/// Even ease in and out (`cubic-bezier(0.33, 0, 0.67, 1)`): for heights or positions closing
-/// or moving with layout.
-pub fn move_curve(t: f32) -> f32 {
-    let [x1, y1, x2, y2] = snip_geometry::design::motion::MOVE;
-    cubic_bezier(x1, y1, x2, y2, t)
 }
 
 /// Snipping Tool's dim fading in or out, `cubic-bezier(0.42, 0.53, 0.01, 0.93)`: fitted to
@@ -213,7 +194,7 @@ pub fn snipping_dim_curve(seconds: f64) -> CubicCurve {
     bezier_curve([0.42, 0.53, 0.01, 0.93], seconds, DIM_PIECES)
 }
 
-/// [`open`] (`cubic-bezier(0.2, 0, 0.1, 1)`) played over `seconds`, as cubic pieces in time
+/// The opening curve (`cubic-bezier(0.2, 0, 0.1, 1)`) played over `seconds`, as cubic pieces in time
 /// for the compositor to animate.
 pub fn open_curve(seconds: f64) -> CubicCurve {
     let [x1, y1, x2, y2] = snip_geometry::design::motion::OPEN;
@@ -378,13 +359,10 @@ mod tests {
 
     type Curve = fn(f32) -> f32;
 
-    const CURVES: [(&str, Curve); 8] = [
+    const CURVES: [(&str, Curve); 5] = [
         ("decelerate", decelerate),
         ("accelerate", accelerate),
         ("decelerate_inverse", decelerate_inverse),
-        ("open", open),
-        ("open_inverse", open_inverse),
-        ("move_curve", move_curve),
         ("snipping_dim", snipping_dim),
         ("snipping_reveal", snipping_reveal),
     ];
@@ -480,38 +458,11 @@ mod tests {
     }
 
     #[test]
-    fn inverse_curves_recover_the_original_time() {
+    fn decelerate_inverse_recovers_the_original_time() {
         for i in 0..=100 {
             let t = i as f32 / 100.0;
             let decel = decelerate_inverse(decelerate(t));
-            let opened = open_inverse(open(t));
             assert!((decel - t).abs() < 2e-3, "decelerate: {t} -> {decel}");
-            assert!((opened - t).abs() < 2e-3, "open: {t} -> {opened}");
-        }
-    }
-
-    #[test]
-    fn open_and_move_curves_match_their_anchors_and_rise_strictly() {
-        assert!(
-            (open(0.088) - 0.10).abs() < 0.015,
-            "open(0.088) = {}",
-            open(0.088)
-        );
-        assert!(
-            (move_curve(0.5) - 0.50).abs() < 1e-3,
-            "move_curve(0.5) = {}",
-            move_curve(0.5)
-        );
-        for (name, curve) in [("open", open as Curve), ("move_curve", move_curve as Curve)] {
-            let mut prev = curve(0.0);
-            for i in 1..=100 {
-                let v = curve(i as f32 / 100.0);
-                assert!(
-                    v > prev,
-                    "{name} not strictly rising at {i}/100: {prev} -> {v}"
-                );
-                prev = v;
-            }
         }
     }
 
@@ -531,13 +482,14 @@ mod tests {
     }
 
     #[test]
-    fn open_curve_matches_open_and_lerps_both_ways() {
+    fn open_curve_matches_the_table_and_lerps_both_ways() {
         let seconds = 0.167;
         let curve = open_curve(seconds);
         assert_eq!(curve.pieces.len(), DIM_PIECES);
         assert_eq!(curve.at(0.0), 0.0);
         assert_eq!(curve.at(seconds), 1.0);
         assert_eq!(curve.at(1.0), 1.0);
+        let [x1, y1, x2, y2] = snip_geometry::design::motion::OPEN;
         let mut prev = 0.0_f32;
         let mut worst = 0.0_f32;
         for i in 0..=1000 {
@@ -545,7 +497,7 @@ mod tests {
             let v = curve.at(t * seconds);
             assert!(v >= prev - 1e-6, "falls at {i}/1000: {prev} -> {v}");
             prev = v;
-            worst = worst.max((v - open(t as f32)).abs());
+            worst = worst.max((v - cubic_bezier(x1, y1, x2, y2, t as f32)).abs());
         }
         assert!(worst < 5e-4, "worst error {worst}");
 

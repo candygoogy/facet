@@ -190,7 +190,6 @@ fn a_device_loss_rebuilds_pins_from_their_png() {
     assert_eq!(pins.rect(kept), before);
     assert_eq!(pins.zoom(kept), Some(2.0));
     assert_eq!(pins.opacity(kept), Some(60));
-    assert_eq!(pins.picture_size(kept), Some(Size { w: 40, h: 30 }));
     assert!(pins.png(kept).is_some());
     assert_eq!(pins.take_events(), vec![PinEvent::Closed(waiting)]);
 }

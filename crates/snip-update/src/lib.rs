@@ -45,7 +45,7 @@ pub fn install_window(version: &str) -> Option<std::os::windows::io::OwnedHandle
 }
 
 /// Start the sibling program. Poll [`status`] while it runs, then read
-/// [`last`]. Exit 0 means success, 2 means another job owns the cache.
+/// [`snapshot`]. Exit 0 means success, 2 means another job owns the cache.
 pub fn start(job: Job) -> io::Result<Child> {
     let mut cmd = Command::new(std::env::current_exe()?.with_file_name("facet-update.exe"));
     // A test UI can sit beside a leftover shipping helper. Its argument parser
@@ -319,11 +319,6 @@ pub fn due(now: u64, last: u64) -> bool {
 fn checked(dir: &std::path::Path) -> Option<u64> {
     let (_, stamp) = local::read(&dir.join("checked"), 8).ok()?;
     Some(u64::from_le_bytes(stamp.try_into().ok()?))
-}
-
-/// Last completed job, for display only.
-pub fn last() -> Option<State> {
-    snapshot().map(|saved| saved.state)
 }
 
 /// Read the outcome and the last known offer together, without starting a job.

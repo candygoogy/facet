@@ -273,8 +273,6 @@ pub enum StopReason {
     WriteFailed,
     /// The encoder failed.
     EncoderFailed,
-    /// The helper crashed.
-    HelperCrashed,
     /// Windows has no media features (an "N" edition without the Media Feature Pack):
     /// Media Foundation is not there.
     NoMediaFeatures,

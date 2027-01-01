@@ -134,8 +134,6 @@ pub struct ClipBarState {
     pub playing: bool,
     /// The sound is off.
     pub muted: bool,
-    /// The volume, 0.0 to 1.0.
-    pub volume: f32,
     /// Where the playhead is, in milliseconds.
     pub position_ms: u64,
     /// The clip's length, in milliseconds.
@@ -791,11 +789,6 @@ pub(crate) fn paint_panel(p: &mut Painter<'_>, panel_rect: Rect, scale: u32, loo
     );
 }
 
-/// Paints the volume flyout `f`.
-pub fn paint_volume_flyout(p: &mut Painter<'_>, f: &VolumeFlyout, look: &ClipLook<'_>) {
-    f.paint_smooth(p, look, 6.0, None);
-}
-
 impl VolumeFlyout {
     /// Paints the volume flyout with eased slider thumb inner radius `thumb_inner_dip` and
     /// an optional mute glyph cross-fade.
@@ -858,7 +851,6 @@ mod tests {
         ClipBarState {
             playing: false,
             muted: false,
-            volume: 1.0,
             position_ms: 12_000,
             duration_ms: 42_000,
             trimming: false,
@@ -937,6 +929,8 @@ mod tests {
         assert_eq!(bar.controls[8].rect.right, 666);
         assert_eq!(bar.controls[8].rect.left - bar.controls[7].rect.right, room);
         assert_eq!(bar.controls[4].rect.left - bar.controls[3].rect.right, room);
+        assert_eq!(bar.controls[6].tooltip, snip_win::share::LABEL);
+        assert_eq!(bar.controls[6].icon.to_string(), snip_win::share::GLYPH);
         assert_eq!(bar.controls[8].tooltip, "Delete (Del)");
         assert!(
             bar.controls

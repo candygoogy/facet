@@ -607,12 +607,6 @@ impl Renderer {
         self.dev.borrow().is_lost()
     }
 
-    /// Makes a new device after a graphics reset. Targets and images made before stay
-    /// unusable and must be made again.
-    pub fn recover(&mut self) -> Result<(), WinError> {
-        self.renew()
-    }
-
     /// Makes a new device if the one in use was lost, for every holder of this renderer
     /// at once: true when it did (the [`Renderer::generation`] changed). A holder that
     /// comes later finds the new device and makes nothing. Targets and images made before
@@ -621,7 +615,9 @@ impl Renderer {
         if !self.device_lost() {
             return Ok(false);
         }
-        self.renew().map(|()| true)
+        let (dev, used) = DeviceState::create(&self.factory, self.requested, self.video)?;
+        self.replace_device(dev, used);
+        Ok(true)
     }
 
     /// Tries hardware again after the display returns. Keep the working fallback
@@ -647,12 +643,6 @@ impl Renderer {
         self.dev.borrow().mark_lost();
         self.replace_device(dev, Backend::Hardware);
         Ok(true)
-    }
-
-    fn renew(&self) -> Result<(), WinError> {
-        let (dev, used) = DeviceState::create(&self.factory, self.requested, self.video)?;
-        self.replace_device(dev, used);
-        Ok(())
     }
 
     fn replace_device(&self, dev: DeviceState, used: Backend) {
@@ -2957,7 +2947,7 @@ fn bind_swap_chain(
 
 /// A picture on the device, ready to draw with [`Painter::bitmap`].
 ///
-/// Belongs to the device it was made on; after [`Renderer::recover`] make it again. A clone
+/// Belongs to the device it was made on; after [`Renderer::recover_if_lost`] make it again. A clone
 /// is another handle to the same picture on the device, not a copy of its pixels.
 #[derive(Clone)]
 pub struct Image {

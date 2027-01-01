@@ -203,7 +203,7 @@ fn pump_until(app: &mut App, limit: Duration, mut done: impl FnMut(&App) -> bool
 fn taken_shortcut_is_reported_and_others_still_apply() {
     use snip_ipc::{Reply, Request};
     const OTHER: &str = "Ctrl+Alt+Shift+F13";
-    let holder = Holder::hold("Ctrl+Alt+F8");
+    let _holder = Holder::hold("Ctrl+Alt+F8");
     assert!(!is_held(OTHER));
     let sb = Sandbox::new("taken");
     sb.write(&settings(&format!("extra_screenshot = \"{OTHER}\""), ""));
@@ -233,8 +233,6 @@ fn taken_shortcut_is_reported_and_others_still_apply() {
         panic!("Status is answered with Status");
     };
     assert_eq!(failed_shortcuts, vec!["Ctrl+Alt+F8".to_owned()]);
-    drop(app);
-    drop(holder);
 }
 
 #[test]
@@ -311,7 +309,6 @@ fn unchanged_keys_are_not_reregistered() {
     assert!(is_held(MOVED));
     assert!(!is_held(SCREENSHOT), "the old key went back to Windows");
     assert!(is_held(RECORD), "the recording key stays");
-    drop(app);
 }
 
 #[test]

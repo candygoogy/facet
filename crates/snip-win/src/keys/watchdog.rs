@@ -132,8 +132,7 @@ impl Watchdog {
     /// Starts watching `hook` on a new thread. `on_reinstall` runs on that thread after
     /// every re-install attempt; [`KeyboardHook::is_alive`] tells how it went.
     ///
-    /// If the watchdog's thread or window cannot be created, the watchdog does nothing;
-    /// [`Watchdog::is_running`] then returns false.
+    /// If the watchdog's thread or window cannot be created, the watchdog does nothing.
     pub fn start(hook: Arc<Mutex<KeyboardHook>>, on_reinstall: impl Fn() + Send + 'static) -> Self {
         let shared = lock(&hook).shared();
         let dog = Dog {
@@ -186,11 +185,6 @@ impl Watchdog {
                 }
             }
         }
-    }
-
-    /// True while the watchdog's thread runs.
-    pub fn is_running(&self) -> bool {
-        self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
 }
 

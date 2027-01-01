@@ -910,13 +910,6 @@ unsafe fn decode_frame(
                     .CreateBitmapFromSource(&source, WICBitmapCacheOnLoad)
                     .map_err(|e| map_wic_error(e, w, h))?
                     .into();
-                #[cfg(test)]
-                assert!(
-                    source
-                        .cast::<windows::Win32::Graphics::Imaging::IWICBitmap>()
-                        .is_ok(),
-                    "backward and column reads need cached pixels"
-                );
             }
             let rotator = factory
                 .CreateBitmapFlipRotator()
@@ -1344,8 +1337,6 @@ pub(crate) fn exif_orientation_to_wic(orientation: u16) -> WICBitmapTransformOpt
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
-
     use std::io::Write;
     use std::path::PathBuf;
 

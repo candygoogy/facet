@@ -108,12 +108,6 @@ impl Helper for Updater {
         s.status.as_ref().map(|_| State::Cancelled)
     }
 
-    fn last(&self) -> Option<State> {
-        let mut s = self.get();
-        s.reads += 1;
-        s.last.clone()
-    }
-
     fn snapshot(&self) -> Option<Snapshot> {
         let mut s = self.get();
         s.reads += 1;

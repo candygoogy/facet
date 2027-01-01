@@ -183,17 +183,12 @@ impl FadeFrames {
     }
 
     /// The frame that started the fade, painted from `at` with `times`, its commit ending
-    /// `busy` after `at`; `sample` its swap chain's statistics after it. Not counted.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "internal fade-start timing record"
-    )]
+    /// `busy` after `at`. Not counted.
     pub(crate) fn started(
         &mut self,
         at: Instant,
         times: FrameTimes,
         busy: Duration,
-        sample: Option<SwapSample>,
         paint_qpc: i64,
         commit_qpc: i64,
         present_id: Option<u32>,
@@ -208,8 +203,7 @@ impl FadeFrames {
             sync_qpc: None,
         });
         self.last = Some(FrameMark { at, times, busy });
-        self.refreshes.push(sample);
-        self.observe_first_sync(sample);
+        self.refreshes.push(None);
     }
 
     /// Records DXGI's `SyncQPCTime` for the first presentation once `sample` reports its
@@ -1176,7 +1170,6 @@ mod tests {
             us(1_000),
             times(Some(us(900)), 0, 0),
             busy,
-            None,
             10_000,
             15_000,
             Some(1),
@@ -1252,15 +1245,7 @@ mod tests {
         let us = |n| base + Duration::from_micros(n);
         let mut f = FadeFrames::shown_at(us(0));
         let busy = Duration::from_micros(500);
-        f.started(
-            us(1_000),
-            times(None, 0, 0),
-            busy,
-            None,
-            10_000,
-            15_000,
-            Some(1),
-        );
+        f.started(us(1_000), times(None, 0, 0), busy, 10_000, 15_000, Some(1));
         let mut calls = 0u32;
         f.sample_first_sync(|| {
             calls += 1;

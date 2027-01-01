@@ -194,7 +194,7 @@ impl Border {
             // Half or full, from where it is: the whole way (half to full) evenly
             // over 167 ms, a part of it in its share; at once at the countdown's start and
             // with "Animation effects" off.
-            let to = border_opacity(self.paused, None, false);
+            let to = border_opacity(self.paused);
             let from = self.layer.content_opacity(now);
             let ms = if self.animate && self.blend {
                 (BORDER_FADE_MS as f32 * (to - from).abs() / 0.5).round() as u64
@@ -297,8 +297,7 @@ mod tests {
     }
 
     /// Half during the countdown at once; at 0 and at each pause and resume one frame hands
-    /// the change to the compositor, which plays it on the curve the frames painted before
-    /// (`border_opacity`): nothing is painted for it and no frame follows. Hidden window.
+    /// the change to the compositor. Nothing is painted for it and no frame follows. Hidden window.
     #[test]
     fn a_pause_blends_the_border_on_the_compositor_without_painting() {
         use std::time::Duration;
@@ -325,9 +324,10 @@ mod tests {
                 "nothing painted for the change"
             );
             assert!(!border.needs_frame(t + Duration::from_millis(4)));
-            for ms in [0, 20, 60, 125, 250, 400] {
+            for ms in [0, 20, 60, BORDER_FADE_MS / 2, 125, 250, 400] {
                 let k = border.layer.content_opacity(t + Duration::from_millis(ms));
-                let want = border_opacity(paused, Some(ms), true);
+                let change = 0.5 * (ms as f32 / BORDER_FADE_MS as f32).min(1.0);
+                let want = if paused { 1.0 - change } else { 0.5 + change };
                 assert!(
                     (k - want).abs() < 0.02,
                     "{paused} at {ms} ms: {k} for {want}"

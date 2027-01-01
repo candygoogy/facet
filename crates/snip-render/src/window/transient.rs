@@ -474,14 +474,13 @@ fn work_area_of(monitor: HMONITOR) -> Result<(Rect, u32), WinError> {
 }
 
 /// Makes a hidden transient window of the class `class` (registered here on first use,
-/// with `wndproc`) at `rect`, named `name` for Narrator, at `opacity`. Its window
+/// with `wndproc`) at `rect`, named `name` for Narrator. Its window
 /// procedure should first pass every message to [`frame_message`].
 pub fn create_window(
     class: PCWSTR,
     name: PCWSTR,
     wndproc: WNDPROC,
     rect: Rect,
-    opacity: f32,
 ) -> Result<HWND, WinError> {
     // SAFETY: no module name: the handle of this program, which is never freed.
     let module = unsafe { GetModuleHandleW(None) }
@@ -529,7 +528,7 @@ pub fn create_window(
     }
     .map_err(|e| WinError::new("transient: CreateWindowExW", e.code().0))?;
     // A layered window shows nothing until its opacity is set.
-    set_opacity(hwnd, opacity);
+    set_opacity(hwnd, 0.0);
     // Our own card or toast must not end up in the next capture while still on screen
     // (unless the demo switch keeps it capturable, `snip_win::demo_show_chrome`).
     // If the call fails, the window stays capturable.
@@ -600,12 +599,12 @@ impl Host {
         rect: Rect,
         click_through: bool,
     ) -> Result<Host, WinError> {
-        let hwnd = create_window(class, name, wndproc, rect, 0.0)?;
+        let hwnd = create_window(class, name, wndproc, rect)?;
         if click_through {
             self::click_through(hwnd);
         }
         let dark = snip_win::is_dark_mode();
-        let backdrop = apply_material(hwnd, dark) != Surface::Solid;
+        let backdrop = apply_material(hwnd, dark);
         let target = match renderer.for_paced_window(hwnd.0 as isize, true) {
             Ok(t) => t,
             Err(e) => {
@@ -734,7 +733,7 @@ impl Host {
     pub fn fit(&mut self, rect: Rect, dark: bool) -> Result<Surface, WinError> {
         if dark != self.dark {
             self.dark = dark;
-            self.backdrop = apply_material(self.hwnd, dark) != Surface::Solid;
+            self.backdrop = apply_material(self.hwnd, dark);
         }
         let wanted = Size {
             w: u32::try_from(rect.right - rect.left).unwrap_or(1),
@@ -815,11 +814,9 @@ pub fn set_click_through(hwnd: HWND, on: bool) {
 }
 
 /// Puts Windows' material behind `hwnd` (made by [`create_window`], not shown yet) in the
-/// theme `dark`, with rounded corners and no DWM transitions. [`Surface::System`] when the
-/// backdrop is on; [`Surface::SystemFlat`] when it is but "Transparency effects" is off, so
-/// DWM draws its solid colour; [`Surface::Solid`] when this Windows has none, and the
-/// content must paint its own surface.
-pub fn apply_material(hwnd: HWND, dark: bool) -> Surface {
+/// theme `dark`, with rounded corners and no DWM transitions. Returns whether the
+/// backdrop is on. Otherwise the content must paint its own surface.
+pub fn apply_material(hwnd: HWND, dark: bool) -> bool {
     /// Sets one DWM attribute of `hwnd` to `value`.
     fn set<T>(
         hwnd: HWND,
@@ -865,15 +862,7 @@ pub fn apply_material(hwnd: HWND, dark: bool) -> Surface {
             SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         )
     };
-    if backdrop {
-        if snip_win::transparency_effects_enabled() {
-            Surface::System
-        } else {
-            Surface::SystemFlat
-        }
-    } else {
-        Surface::Solid
-    }
+    backdrop
 }
 
 /// Shows `hwnd` without activating it, its frame drawn as active so DWM draws the

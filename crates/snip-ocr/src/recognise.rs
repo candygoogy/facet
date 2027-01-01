@@ -48,11 +48,6 @@ pub enum OcrError {
     Failed(WinError),
 }
 
-/// The language tags of the installed recognisers.
-pub fn languages() -> Vec<String> {
-    snip_win::ocr_languages()
-}
-
 /// Reads the words of `b`. Blocks, so never call it on a thread that runs a window;
 /// [`crate::submit`] runs it on the recognition thread. Word rectangles are in `b`'s
 /// pixels.

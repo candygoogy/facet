@@ -171,20 +171,6 @@ fn place_gif(
     result
 }
 
-/// About how many bytes `export_gif` would write: every tenth GIF frame is made, each from
-/// the key frame at or before its time (see [`sample`]), and their size is scaled up to all
-/// the frames. `cancel` returning `true` stops it (`Err(Cancelled)`). Run it on a worker
-/// thread.
-pub fn estimate_gif_bytes(
-    src: &Path,
-    range: Option<TrimRange>,
-    opts: GifOptions,
-    cancel: impl Fn() -> bool,
-) -> Result<u64, MediaError> {
-    let done = estimate(src, range, opts, &cancel)?;
-    Ok(extrapolate(&done, done.frames as u64))
-}
-
 /// Count the sampled GIF without keeping its bytes. If a device kept from an earlier
 /// run fails after a graphics reset, try once more on a new device.
 fn estimate(
@@ -259,7 +245,7 @@ pub struct GifSizes {
     pub low: u64,
 }
 
-/// [`estimate_gif_bytes`] for both qualities at `width` from one decoding: Low's frame k is
+/// Estimate GIF sizes for both qualities at `width` from one decoding: Low's frame k is
 /// High's frame 2k (`gif_frames`), so Low's frames are half of High's, and each costs
 /// about what a High frame costs (every frame has its own palette; only the delay, of a
 /// fixed size, differs). Run it on a worker thread.

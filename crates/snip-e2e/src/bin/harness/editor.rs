@@ -125,14 +125,7 @@ pub(super) fn tall_editor_view(client: Rect, scale: u32, pic: Size) -> (Rect, f3
 /// round-trip gap while another operation runs. Fails if any ping times out (window hung).
 pub(super) struct WindowProbe {
     stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<Result<ProbeStats, String>>>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct ProbeStats {
-    pub(super) count: usize,
-    pub(super) max_ms: f64,
-    pub(super) median_ms: f64,
+    handle: Option<JoinHandle<Result<f64, String>>>,
 }
 
 impl WindowProbe {
@@ -165,7 +158,7 @@ impl WindowProbe {
         })
     }
 
-    pub(super) fn finish(mut self) -> Result<ProbeStats, String> {
+    pub(super) fn finish(mut self) -> Result<f64, String> {
         self.stop.store(true, Ordering::Relaxed);
         match self.handle.take() {
             Some(h) => h.join().map_err(|_| "window probe panicked".to_owned())?,
@@ -183,17 +176,14 @@ impl Drop for WindowProbe {
     }
 }
 
-fn summarize_probe(gaps: &[f64]) -> Result<ProbeStats, String> {
+fn summarize_probe(gaps: &[f64]) -> Result<f64, String> {
     if gaps.is_empty() {
         return Err("window probe collected no samples".to_owned());
     }
-    let max_ms = gaps.iter().copied().fold(0.0_f64, f64::max);
-    let (median_ms, _) = median_p95(gaps).ok_or("no finite probe samples")?;
-    Ok(ProbeStats {
-        count: gaps.len(),
-        max_ms,
-        median_ms,
-    })
+    if !gaps.iter().any(|gap| gap.is_finite()) {
+        return Err("no finite probe samples".to_owned());
+    }
+    Ok(gaps.iter().copied().fold(0.0_f64, f64::max))
 }
 
 /// The editor's command row for a given `TextTools` state (`Off` or `On`), in screen pixels.
@@ -434,12 +424,7 @@ pub(super) fn run(ctx: &Ctx, pid: u32, report: &mut impl FnMut(String, Result<()
     drop(pattern);
 }
 
-fn editor_settings(
-    ctx: &Ctx,
-    pid: u32,
-    preview: bool,
-    picker_copy_on_click: bool,
-) -> Result<(), String> {
+fn editor_settings(ctx: &Ctx, pid: u32, preview: bool) -> Result<(), String> {
     ctx.apply_settings(format!(
         "{}\
          [shortcuts]\ntake_print_screen = false\nprint_screen_full_screen = false\n\
@@ -447,7 +432,7 @@ fn editor_settings(
          take_text_key = true\ntake_picker_key = true\n\
          [screenshots]\nmode = \"rectangle\"\nquick_markup = false\n\
          pointer = false\nauto_save = false\nauto_copy_edits = false\n\
-         picker_copy_on_click = {picker_copy_on_click}\n\
+         picker_copy_on_click = false\n\
          folder = '{}'\npreview = {preview}\npreview_seconds = 3\n\
          copied_toast = false\nsound = false\nstart_tool = \"select\"\n\
          pins = true\nrectangle_zones = \"off\"\nzones_hint_shown = 3\nmagnifier_hint_shown = 3\n\
@@ -470,7 +455,7 @@ fn focus_editor(ctx: &Ctx, h: isize) -> Result<(Rect, u32, snip_render::Bar), St
 }
 
 fn case_tall_copy_during_save(ctx: &Ctx, pid: u32) -> Result<(), String> {
-    editor_settings(ctx, pid, false, false)?;
+    editor_settings(ctx, pid, false)?;
     clean_screenshots(&ctx.shots);
 
     // Build and write a tall incompressible PNG into our scratch folder, then open it in Facet.
@@ -635,8 +620,7 @@ fn case_tall_copy_during_save(ctx: &Ctx, pid: u32) -> Result<(), String> {
                     .wait_for_more(SAVE_WRITTEN_BG, &before_save, Duration::from_secs(15))?;
             ctx.log
                 .wait_for_more(EDITOR_SAVED, &before_save, Duration::from_secs(15))?;
-            let stats = probe.finish()?;
-            max_gaps.push(stats.max_ms);
+            max_gaps.push(probe.finish()?);
             if let Some(ms) = super::log_number(&bg_line, "ms") {
                 save_times.push(ms);
             }
@@ -704,7 +688,7 @@ fn case_held_clipboard_text_colour_caption(ctx: &Ctx, pid: u32) -> Result<(), St
     let _text_pat = ctx.start_pattern(&["--text"])?;
     // `picker_copy_on_click = false` so clicking a pixel fixes the colour in the bar and
     // clicking HexValue performs the queued copy while our process holds the clipboard.
-    editor_settings(ctx, pid, true, false)?;
+    editor_settings(ctx, pid, true)?;
 
     let p = ctx.primary().bounds;
     // Include a 48 px strip of the unique pattern to the left of the white text patch so we
@@ -925,7 +909,7 @@ fn case_held_clipboard_text_colour_caption(ctx: &Ctx, pid: u32) -> Result<(), St
 }
 
 fn case_undo_redo_close(ctx: &Ctx, pid: u32) -> Result<(), String> {
-    editor_settings(ctx, pid, true, false)?;
+    editor_settings(ctx, pid, true)?;
     let cards = ctx.log.mark();
     let bounds = select_rectangle(ctx, pid)?;
     let card = hover_card(pid)?;
@@ -1079,12 +1063,10 @@ mod tests {
     }
 
     #[test]
-    fn summarize_probe_reports_max_and_median() {
+    fn summarize_probe_reports_max() {
         assert!(summarize_probe(&[]).is_err());
-        let stats = summarize_probe(&[0.5, 1.0, 2.0, 12.5, 1.5]).unwrap();
-        assert_eq!(stats.count, 5);
-        assert_eq!(stats.max_ms, 12.5);
-        assert_eq!(stats.median_ms, 1.5);
+        assert!(summarize_probe(&[f64::NAN, f64::INFINITY]).is_err());
+        assert_eq!(summarize_probe(&[0.5, 1.0, 2.0, 12.5, 1.5]).unwrap(), 12.5);
     }
 
     #[test]

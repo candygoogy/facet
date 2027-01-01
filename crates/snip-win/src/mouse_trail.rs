@@ -4,7 +4,7 @@
 //! and a curve drawn from them alone turns into straight segments. The system keeps the
 //! last 64 positions the mouse took, with their time stamps (`GetMouseMovePointsEx`); a
 //! stroke takes from them every position since the last one it used, oldest first
-//! ([`MoveTrail::merge`]).
+//! ([`MoveTrail::merge_into`]).
 
 use snip_geometry::Point;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -27,7 +27,7 @@ pub struct MovePoint {
 }
 
 /// The time of the message being handled (`GetMessageTime`): its input's time stamp, on
-/// the clock of [`move_history`].
+/// the clock of [`move_history_into`].
 pub fn message_time() -> u32 {
     // SAFETY: plain call.
     let t = unsafe { GetMessageTime() };
@@ -42,14 +42,7 @@ pub fn message_time() -> u32 {
 /// low 16 bits only, and come back in display resolution as 16-bit values, so left of or
 /// above the primary monitor they read as large positive numbers ([`to_display`],
 /// [`from_display`]).
-pub fn move_history(newest: MovePoint) -> Vec<MovePoint> {
-    let mut out = Vec::new();
-    move_history_into(newest, &mut out);
-    out
-}
-
-/// [`move_history`] into `out`, which it clears first: a caller keeping `out` from one
-/// move to the next reads the history without allocating.
+/// Clears `history` first so it can reuse the buffer on each move.
 pub fn move_history_into(newest: MovePoint, history: &mut Vec<MovePoint>) {
     history.clear();
     let input = MOUSEMOVEPOINT {
@@ -133,17 +126,10 @@ impl MoveTrail {
         after(self.newest, m.time) || (m.time == self.newest && self.at_newest.contains(&m.at))
     }
 
-    /// From `history` (newest first, as [`move_history`] gives it), the positions not used
+    /// From `history` (newest first, as [`move_history_into`] gives it), the positions not used
     /// yet, oldest first, which it records as used: back from the newest to the first one
     /// used, or to anything older than the newest used.
-    pub fn merge(&mut self, history: &[MovePoint]) -> Vec<Point> {
-        let mut out = Vec::new();
-        self.merge_into(history, &mut out);
-        out
-    }
-
-    /// [`MoveTrail::merge`] onto the end of `out`, keeping what it holds: a caller keeping
-    /// `out` from one move to the next merges without allocating.
+    /// Appends them to `out` so it can reuse the buffer on each move.
     pub fn merge_into(&mut self, history: &[MovePoint], out: &mut Vec<Point>) {
         let count = history.iter().take_while(|m| !self.covers(**m)).count();
         out.reserve(count);
@@ -226,7 +212,8 @@ mod tests {
                 }
                 let start = end.saturating_sub(MOVE_HISTORY - 1);
                 let history: Vec<MovePoint> = path[start..=end].iter().rev().copied().collect();
-                let fresh = trail.merge(&history);
+                let mut fresh = Vec::new();
+                trail.merge_into(&history, &mut fresh);
                 // The positions it gave are the history's newest ones, in path order.
                 let n = fresh.len();
                 let used: Vec<MovePoint> = path[end + 1 - n..=end].to_vec();

@@ -292,13 +292,13 @@ fn picture_test_detects_one_pixel() {
 
 #[test]
 fn recover_after_a_lost_device() {
-    let mut r = Renderer::new(Backend::Software).unwrap();
+    let r = Renderer::new(Backend::Software).unwrap();
     let mut old = r.offscreen(Size { w: 8, h: 8 }).unwrap();
     r.simulate_device_lost();
     assert!(r.device_lost());
     assert!(old.begin().is_err());
     assert!(r.offscreen(Size { w: 8, h: 8 }).is_err());
-    r.recover().unwrap();
+    assert!(r.recover_if_lost().unwrap());
     assert!(!r.device_lost());
     assert!(
         old.begin().is_err(),
@@ -454,7 +454,6 @@ fn window_targets_present() {
 #[test]
 fn a_frame_presented_by_parts_keeps_the_rest_of_the_frame_before() {
     use std::sync::mpsc;
-    use std::time::Duration;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -541,7 +540,6 @@ fn a_frame_presented_by_parts_keeps_the_rest_of_the_frame_before() {
 #[test]
 fn a_layered_windows_picture_is_a_surface() {
     use std::sync::mpsc;
-    use std::time::Duration;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -610,7 +608,6 @@ fn a_layered_windows_picture_is_a_surface() {
 fn layers_vignette_bands_theme_and_size_commit_cleanly() {
     use snip_render::DIM_DARK_CENTER;
     use std::sync::mpsc;
-    use std::time::Duration;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         use windows::Win32::UI::WindowsAndMessaging::{

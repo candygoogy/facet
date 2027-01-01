@@ -135,7 +135,7 @@ struct HookThread {
     window_keys: Vec<window_key::WindowKey>,
     /// Only the delay before opening the capture overlay.
     capture_delay: Arc<AtomicBool>,
-    /// Runs inside the hook's callback ([`KeyboardHook::install`]).
+    /// Runs inside the hook's callback ([`KeyboardHook::install_with_delay`]).
     on_event: Box<dyn Fn(HookEvent) + Send>,
     shared: Arc<HookShared>,
 }
@@ -214,14 +214,7 @@ impl KeyboardHook {
     /// key on the system waits for that callback, and Windows removes a hook that is slower
     /// than its LowLevelHooksTimeout, so `on_event` must return at once: hand the event on
     /// (a channel send and a `PostMessageW`, say) and never wait, lock or do the work.
-    pub fn install(
-        bindings: Vec<(Shortcut, Trigger)>,
-        on_event: impl Fn(HookEvent) + Send + 'static,
-    ) -> Result<Self, WinError> {
-        Self::install_with_delay(bindings, Arc::default(), on_event)
-    }
-
-    /// Like [`Self::install`], sharing Core's countdown flag across hook replacements.
+    /// Shares Core's countdown flag across hook replacements.
     pub fn install_with_delay(
         bindings: Vec<(Shortcut, Trigger)>,
         capture_delay: Arc<AtomicBool>,

@@ -291,18 +291,7 @@ const MAX_RECYCLED_AUDIO_CAP: usize = 65_536;
 
 /// Reads sound from the last read position `pos` up to `until`, cut at each pause and resume
 /// before `until`, and hands each kept block to `send` with its media time.
-#[cfg(test)]
-fn pump(
-    capture: &mut AudioCapture,
-    st: &mut Stamper,
-    pos: &mut Ticks,
-    until: Ticks,
-    send: &mut dyn FnMut(Vec<f32>, Ticks),
-) {
-    pump_with(capture, st, pos, until, &mut Vec::new, send);
-}
-
-/// Like [`pump`], reusing buffers returned by `take_buf` (`AudioCapture::read_into`) so
+/// Reuses buffers returned by `take_buf` (`AudioCapture::read_into`) so
 /// steady-state recording performs zero heap allocations per audio tick.
 fn pump_with(
     capture: &mut AudioCapture,
@@ -631,7 +620,7 @@ fn reason_rank(r: StopReason) -> u8 {
         | StopReason::DisplayLost
         | StopReason::TooSmall
         | StopReason::NoMediaFeatures => 2,
-        StopReason::EncoderFailed | StopReason::HelperCrashed => 1,
+        StopReason::EncoderFailed => 1,
         StopReason::User => 0,
     }
 }
@@ -682,8 +671,7 @@ fn unkept_error(
                 .unwrap_or_else(|| "the recording file could not be written".into()),
         ),
         StopReason::NoMediaFeatures => MediaError::NoMediaFeatures,
-        StopReason::User | StopReason::EncoderFailed | StopReason::HelperCrashed => match write_err
-        {
+        StopReason::User | StopReason::EncoderFailed => match write_err {
             Some(e @ MediaError::Encoder(_)) => e,
             Some(e) => MediaError::Encoder(e.to_string()),
             None => MediaError::Encoder("no video frames were captured".into()),
@@ -2404,12 +2392,19 @@ mod tests {
         let mut blocks = Vec::new();
         let mut send = |v: Vec<f32>, m: Ticks| blocks.push((v.len() / 2, m));
         clock.store(S, Ordering::SeqCst);
-        pump(&mut capture, &mut st, &mut pos, S, &mut send);
+        pump_with(&mut capture, &mut st, &mut pos, S, &mut Vec::new, &mut send);
         // Pause 1.5 s to 2.5 s, known before the sound is read (sound runs behind).
         st.push(1_500 * MS, Toggle::Pause);
         st.push(2_500 * MS, Toggle::Resume);
         clock.store(3 * S, Ordering::SeqCst);
-        pump(&mut capture, &mut st, &mut pos, 3 * S, &mut send);
+        pump_with(
+            &mut capture,
+            &mut st,
+            &mut pos,
+            3 * S,
+            &mut Vec::new,
+            &mut send,
+        );
         let rate = i64::from(audio::RATE) as usize;
         assert_eq!(
             blocks,

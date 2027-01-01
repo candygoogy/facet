@@ -948,8 +948,6 @@ enum Judge {
         initial: usize,
         /// When the pointer entered each state (0: no extra window, k: window k).
         expected: Vec<(i64, usize)>,
-        strip_x: u32,
-        strip_w: u32,
     },
 }
 
@@ -1977,12 +1975,7 @@ impl Run<'_> {
                         last_state = s;
                     }
                 }
-                out.judge = Judge::Windows {
-                    initial,
-                    expected,
-                    strip_x: 0,
-                    strip_w: geo.p.width(),
-                };
+                out.judge = Judge::Windows { initial, expected };
             }
         }
         Ok(())
@@ -2276,15 +2269,17 @@ fn analyse(o: &Outcome, s: &Series, clock: &Qpc, refresh: f64, period: f64, geo:
     };
     pacing.excuse_nothing_due(times, &s.crossings, &hover_frames, refresh);
     // The edge each frame's probe row shows, where the scenario reads one.
-    let edges: Option<Vec<Option<i32>>> = match &o.judge {
+    let strip_x = match &o.judge {
         Judge::Bursts | Judge::Settle { .. } => None,
-        Judge::Edge { strip_x, .. } | Judge::Windows { strip_x, .. } => Some(
-            frames
-                .iter()
-                .map(|f| longest(&f.runs).map(|r| (strip_x + r.1) as i32))
-                .collect(),
-        ),
+        Judge::Edge { strip_x, .. } => Some(*strip_x),
+        Judge::Windows { .. } => Some(0),
     };
+    let edges: Option<Vec<Option<i32>>> = strip_x.map(|x| {
+        frames
+            .iter()
+            .map(|f| longest(&f.runs).map(|r| (x + r.1) as i32))
+            .collect()
+    });
 
     match &o.judge {
         Judge::Bursts => {}
@@ -2391,22 +2386,16 @@ fn analyse(o: &Outcome, s: &Series, clock: &Qpc, refresh: f64, period: f64, geo:
                 }
             }
         }
-        Judge::Windows {
-            initial,
-            expected,
-            strip_x,
-            strip_w,
-        } => {
+        Judge::Windows { initial, expected } => {
             let tol = geo.px(8.0);
             let mut targets = Vec::with_capacity(geo.parts.len() + 1);
-            targets.push((*strip_x as i32, (*strip_x + *strip_w) as i32));
+            targets.push((0, geo.p.width() as i32));
             targets.extend(geo.parts.iter().map(|w| (w.left, w.right)));
             let shown: Vec<(f64, Option<(i32, i32)>)> = frames
                 .iter()
                 .zip(times)
                 .map(|(f, &t)| {
-                    let span = longest(&f.runs)
-                        .map(|r| ((*strip_x + r.0) as i32, (*strip_x + r.1) as i32));
+                    let span = longest(&f.runs).map(|r| (r.0 as i32, r.1 as i32));
                     (t, span)
                 })
                 .collect();

@@ -441,7 +441,6 @@ mod tests {
     }
 
     #[gpui::test]
-    #[allow(clippy::expect_used)]
     fn a11y_problem_bar_exposes_assertive_alert_live_region(cx: &mut TestAppContext) {
         use crate::widgets::a11y::inspect_node;
 

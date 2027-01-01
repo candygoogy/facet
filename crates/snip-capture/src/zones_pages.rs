@@ -36,11 +36,11 @@ fn recorded_rect(v: &[i64]) -> [i32; 4] {
 /// The recording `text` as a document node for [`edge`], and its parts, read as the page
 /// reader's walk reads it ([`crate::uia`]): offscreen parts, tiny boxes and tooltips left out with
 /// their subtrees, at most [`crate::uia::MAX_ELEMENTS`] parts and
-/// [`crate::uia::MAX_VISITS`] visits. With `peek`, an offscreen Group under a Document or
+/// [`crate::uia::MAX_VISITS`] visits. An offscreen Group under a Document or
 /// under another such wrapper, one of whose first [`crate::uia::PEEK`] children is on screen
 /// with bounds, stays as a wrapper without bounds or type (a body one viewport tall whose
 /// content overflows it), each child looked at a visit, [`crate::uia::PEEKS`] in all.
-pub(super) fn document_of(text: &str, peek: bool, scale: u32) -> (N, Vec<Part>) {
+pub(super) fn document_of(text: &str, scale: u32) -> (N, Vec<Part>) {
     use crate::uia::{MAX_ELEMENTS, MAX_VISITS, PEEK, PEEKS};
     let rows: Vec<Vec<i64>> = text
         .lines()
@@ -85,8 +85,7 @@ pub(super) fn document_of(text: &str, peek: bool, scale: u32) -> (N, Vec<Part>) 
             let limit = PEEK.min(peeks).min(MAX_VISITS - visits);
             let mut looked = 0;
             let up = parent as usize;
-            let shows = peek
-                && control == 50_026
+            let shows = control == 50_026
                 && (up == 0 || wrapper[up] || rows[up][1] == 50_030)
                 && kids[i].iter().take(limit).any(|&k| {
                     looked += 1;
@@ -161,13 +160,8 @@ fn on_screen(row: &[i64]) -> bool {
     row[2] & 1 == 0 && row[4] < row[6] && row[5] < row[7]
 }
 
-pub(super) fn layout_of(name: &'static str, text: &str, scale: u32) -> Layout {
-    let peek = std::env::var_os("SNIP_ZONE_WALK").is_some_and(|v| v == "peek");
-    layout_with(name, text, peek, scale)
-}
-
-fn layout_with(name: &'static str, text: &str, peek: bool, scale: u32) -> Layout {
-    let (doc, _) = document_of(text, peek, scale);
+fn layout_with(name: &'static str, text: &str, scale: u32) -> Layout {
+    let (doc, _) = document_of(text, scale);
     Layout {
         name,
         size: [1600, 1000],
@@ -242,7 +236,7 @@ fn zone_pages() {
         let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
         let name: &'static str = Box::leak(stem.clone().into_boxed_str());
         for scale in [100, 150, 200] {
-            let layout = layout_of(name, &text, scale);
+            let layout = layout_with(name, &text, scale);
             let raw = raw_of(&layout, scale);
             // Detection: both readers' trees from the raw parts, best of 5.
             let mut best = u128::MAX;
@@ -358,7 +352,7 @@ fn recorded_pages_light_what_a_person_would_capture_at_every_scale() {
     let mut misses = String::new();
     for (name, text, checks) in RECORDED {
         for scale in [100, 150, 200] {
-            let layout = layout_with(name, text, true, scale);
+            let layout = layout_with(name, text, scale);
             let raw = raw_of(&layout, scale);
             // As the app does: the whole window when the page reader finds no page.
             let tree = page_tree_of(&layout, &raw, scale)
@@ -387,7 +381,7 @@ fn recorded_pages_light_what_a_person_would_capture_at_every_scale() {
 fn the_wheel_reaches_links_and_the_first_row_inside_a_placed_dialog_body() {
     let text = include_str!("zones_pages/video-consent-dialog.tree");
     for scale in [100, 150, 200] {
-        let layout = layout_with("video-consent-dialog", text, true, scale);
+        let layout = layout_with("video-consent-dialog", text, scale);
         let raw = raw_of(&layout, scale);
         for tree in [
             page_tree_of(&layout, &raw, scale).unwrap(),
@@ -408,7 +402,7 @@ fn the_wheel_reaches_links_and_the_first_row_inside_a_placed_dialog_body() {
 
 fn check_overlap(text: &str, at: [i32; 2], wanted: &[[i32; 4]]) {
     for scale in [100, 150, 200] {
-        let layout = layout_with("overlap", text, true, scale);
+        let layout = layout_with("overlap", text, scale);
         let raw = raw_of(&layout, scale);
         for tree in [
             page_tree_of(&layout, &raw, scale).unwrap(),
@@ -586,12 +580,8 @@ fn zone_pages_reach_what_is_painted() {
             .map(|l| l.split_whitespace().map(|s| s.parse().unwrap()).collect())
             .collect();
         for scale in [100, 150, 200] {
-            let rows: Vec<usize> = document_of(&text, true, scale)
-                .1
-                .iter()
-                .map(|p| p.row)
-                .collect();
-            let layout = layout_with(name, &text, true, scale);
+            let rows: Vec<usize> = document_of(&text, scale).1.iter().map(|p| p.row).collect();
+            let layout = layout_with(name, &text, scale);
             let raw = raw_of(&layout, scale).page;
             assert_eq!(rows.len(), raw.len(), "{stem}");
             let clip = to_rect(layout.children[0], scale);
@@ -661,7 +651,7 @@ fn replay_matches_walk(text: &str, scale: u32) -> Result<usize, String> {
         .iter()
         .map(|p| (p.parent.map_or(0, |q| q as i32 + 1), p.control))
         .collect();
-    let (_, parts) = document_of(text, true, scale);
+    let (_, parts) = document_of(text, scale);
     let replayed: Vec<(i32, u16)> = parts[1..].iter().map(|p| (p.parent, p.control)).collect();
     match walked.iter().zip(&replayed).position(|(a, b)| a != b) {
         None if walked.len() == replayed.len() => Ok(visits.get()),

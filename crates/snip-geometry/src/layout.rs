@@ -1,7 +1,5 @@
 //! The monitors and where they sit on the virtual desktop.
 
-use std::fmt;
-
 use crate::{Point, Rect};
 
 /// Identifies one monitor within a layout.
@@ -33,21 +31,6 @@ pub enum LayoutError {
     /// A monitor's rectangle is empty (`right <= left` or `bottom <= top`).
     EmptyMonitor(MonitorId),
 }
-
-impl fmt::Display for LayoutError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            LayoutError::Empty => write!(f, "no monitors"),
-            LayoutError::Overlap(a, b) => write!(f, "monitors {} and {} overlap", a.0, b.0),
-            LayoutError::BadScale(m) => {
-                write!(f, "monitor {} has a scale outside 100 to 500 percent", m.0)
-            }
-            LayoutError::EmptyMonitor(m) => write!(f, "monitor {} has empty bounds", m.0),
-        }
-    }
-}
-
-impl std::error::Error for LayoutError {}
 
 /// Lowest and highest display scale Windows offers, in percent.
 const SCALES: std::ops::RangeInclusive<u32> = 100..=500;
@@ -129,15 +112,6 @@ impl Layout {
         }
         best
     }
-
-    /// `r` cut into one piece per monitor it touches, in monitor order. Parts in gaps are
-    /// dropped.
-    pub fn split(&self, r: Rect) -> Vec<(MonitorId, Rect)> {
-        self.monitors
-            .iter()
-            .filter_map(|m| m.bounds.intersect(&r).map(|part| (m.id, part)))
-            .collect()
-    }
 }
 
 /// Squared distance from `p` to the nearest pixel of `r`; 0 inside.
@@ -177,18 +151,6 @@ mod tests {
     #[test]
     fn virtual_bounds_cover_all() {
         assert_eq!(two().virtual_bounds(), rect(0, 0, 5760, 2160));
-    }
-
-    #[test]
-    fn split_across_monitors() {
-        let parts = two().split(rect(3800, 100, 3900, 200));
-        assert_eq!(
-            parts,
-            vec![
-                (MonitorId(1), rect(3800, 100, 3840, 200)),
-                (MonitorId(2), rect(3840, 100, 3900, 200)),
-            ]
-        );
     }
 
     #[test]

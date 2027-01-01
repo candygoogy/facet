@@ -930,8 +930,6 @@ mod tests {
     /// One copy can leave only after the other enters. The last to enter is
     /// always inside a split, even if the test thread is descheduled.
     fn with_overlapping_copies(test: impl FnOnce()) {
-        use std::sync::{Condvar, Mutex};
-
         let entered = Mutex::new(Some(0u64));
         let changed = Condvar::new();
         std::thread::scope(|scope| {

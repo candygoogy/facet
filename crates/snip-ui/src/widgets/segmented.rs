@@ -461,7 +461,6 @@ mod tests {
     }
 
     #[gpui::test]
-    #[allow(clippy::expect_used)]
     fn a11y_segmented_group_exposes_horizontal_orientation_and_hc_border(cx: &mut TestAppContext) {
         use crate::theme::{Palette, Theme};
         use crate::widgets::a11y::{capture_in_render, inspect_node, windows_contrast_themes};
@@ -547,7 +546,6 @@ mod tests {
     }
 
     #[gpui::test]
-    #[allow(clippy::expect_used)]
     fn a11y_radio_segments_expose_toggled_and_set_position(cx: &mut TestAppContext) {
         use crate::widgets::a11y::inspect_node;
         use gpui::Toggled;

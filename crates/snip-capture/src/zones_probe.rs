@@ -27,6 +27,16 @@ use snip_geometry::ZoneLevel;
 use super::*;
 use crate::uia::{Client, ProbePart};
 
+/// The visible frame of top-level window `hwnd`, or `None` when it is gone or cloaked.
+pub(super) fn top_level_bounds(hwnd: HWND) -> Option<Rect> {
+    let raw = window_rect(hwnd)?;
+    if crate::windows::is_cloaked(hwnd) {
+        return None;
+    }
+    let bounds = frame_bounds(hwnd, raw);
+    (!bounds.is_empty()).then_some(bounds)
+}
+
 const OUT_ENV: &str = "SNIP_ZONE_PROBE_OUT";
 /// Grid step in DIP.
 const STEP_DIP: i32 = 16;

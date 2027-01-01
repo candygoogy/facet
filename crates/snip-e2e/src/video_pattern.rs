@@ -274,15 +274,9 @@ pub fn tone_line(qpc: i64) -> String {
 /// When a frame was (or will be) on the screen, from the newest frame statistics: `sync` is
 /// the time of the vertical blank of the frame with present count `stats_present_count`, `id`
 /// the present count of this frame, before or after it, `period` the refresh period (all in
-/// 100 ns). Each present shows `interval` refreshes after the one before.
-pub fn display_time(
-    sync: i64,
-    stats_present_count: u32,
-    id: u32,
-    interval: u32,
-    period: f64,
-) -> i64 {
-    let ahead = f64::from(id.wrapping_sub(stats_present_count) as i32) * f64::from(interval);
+/// 100 ns). Each present lasts one refresh.
+pub fn display_time(sync: i64, stats_present_count: u32, id: u32, period: f64) -> i64 {
+    let ahead = f64::from(id.wrapping_sub(stats_present_count) as i32);
     (sync as f64 + ahead * period) as i64
 }
 
@@ -312,7 +306,7 @@ pub fn tone_time(
     let guess = t_present + (latency + f64::from(ahead) * period) as i64;
     match anchor {
         Some((sync, count)) => {
-            let on_grid = display_time(sync, count, target, 1, period);
+            let on_grid = display_time(sync, count, target, period);
             if on_grid > t_present { on_grid } else { guess }
         }
         None => guess,
@@ -338,19 +332,15 @@ pub struct FrameStats {
     pub present_count: u32,
     /// The vertical blank it was shown at (`PresentRefreshCount`): tied to that present.
     pub present_refresh_count: u32,
-    /// The vertical blank at which the statistics were last sampled (`SyncRefreshCount`).
-    /// For a windowed, composed swap chain it advances in batches, not with each present, so
-    /// it says nothing about one present's time on the screen (measured 2026-12-03).
-    pub sync_refresh_count: u32,
 }
 
 /// The pattern's own pacing, from the swap chain's statistics: every present must stay on
-/// the screen exactly `interval` refreshes. A present held longer (the pattern was late) is a
+/// the screen for one refresh. A present held longer (the pattern was late) is a
 /// slip; a pattern that slips is not fit to measure a recorder with.
 ///
 /// Judged by each present's own refresh (`PresentRefreshCount`, matched to it by
 /// `PresentCount`): with statistics read *n* presents apart, those presents must have taken
-/// *n* times `interval` refreshes. Statistics read without a new present say nothing.
+/// *n* refreshes. Statistics read without a new present say nothing.
 ///
 /// Only the steady state is judged. The pacing settles at the end of the first stretch of
 /// the refresh-rate check ([`Pacing::rate`]) that ends at least [`SETTLE_MIN`] after the
@@ -516,7 +506,7 @@ impl Pacing {
 
     /// Report a slip if the presents since the last reading took the wrong number
     /// of refreshes. Before settling, misses count only in `startup_misses`.
-    pub fn stats(&mut self, now: FrameStats, interval: u32) -> Option<String> {
+    pub fn stats(&mut self, now: FrameStats) -> Option<String> {
         let last = self.last.replace(now)?;
         let presents = now.present_count.wrapping_sub(last.present_count);
         if presents == 0 || presents > 1000 {
@@ -525,9 +515,8 @@ impl Pacing {
         let took = now
             .present_refresh_count
             .wrapping_sub(last.present_refresh_count);
-        let want = presents.saturating_mul(interval);
         if self.settled.is_none() {
-            if took != 0 && took != want {
+            if took != 0 && took != presents {
                 self.startup_misses += 1;
             }
             return None;
@@ -537,12 +526,12 @@ impl Pacing {
             return None;
         }
         self.presents += u64::from(presents);
-        if took == want {
+        if took == presents {
             return None;
         }
         self.slips += 1;
         Some(format!(
-            "presents {}..{} took {took} refreshes, want {want}; the pattern's frames are not evenly paced, so its counter, stripes and tones can't measure a recorder",
+            "presents {}..{} took {took} refreshes, want {presents}; the pattern's frames are not evenly paced, so its counter, stripes and tones can't measure a recorder",
             last.present_count.wrapping_add(1),
             now.present_count
         ))
@@ -1162,14 +1151,10 @@ pub fn run(
             prev_sync = Some((sync, st.SyncRefreshCount));
             anchor = Some((sync, st.PresentCount));
             // Read `stats` before `rate` so the sample that establishes settling is exempt.
-            if let Some(why) = pacing.stats(
-                FrameStats {
-                    present_count: st.PresentCount,
-                    present_refresh_count: st.PresentRefreshCount,
-                    sync_refresh_count: st.SyncRefreshCount,
-                },
-                1,
-            ) {
+            if let Some(why) = pacing.stats(FrameStats {
+                present_count: st.PresentCount,
+                present_refresh_count: st.PresentRefreshCount,
+            }) {
                 eprintln!("video pattern: UNEVEN PACING: {why}");
             }
             let settled_before = pacing.settled_at().is_some();
@@ -1198,7 +1183,7 @@ pub fn run(
                 if st.PresentCount < p.id {
                     return true;
                 }
-                let at = display_time(sync, st.PresentCount, p.id, 1, period);
+                let at = display_time(sync, st.PresentCount, p.id, period);
                 log.line(&stripe_line(p.frame, at));
                 false
             });
@@ -1397,9 +1382,8 @@ mod tests {
             let now = FrameStats {
                 present_count: pc,
                 present_refresh_count: prc,
-                sync_refresh_count: src,
             };
-            p.stats(now, 1)
+            p.stats(now)
                 .into_iter()
                 .chain(p.rate(src, t as i64))
                 .collect::<Vec<_>>()
@@ -1479,9 +1463,8 @@ mod tests {
             let now = FrameStats {
                 present_count: self.pc,
                 present_refresh_count: self.prc,
-                sync_refresh_count: self.prc,
             };
-            self.said.extend(p.stats(now, 1));
+            self.said.extend(p.stats(now));
             self.said.extend(p.rate(self.prc, self.t as i64));
         }
 
@@ -1600,83 +1583,49 @@ mod tests {
         );
     }
 
-    /// Readings of the statistics as a run gives them: `(present_count,
-    /// present_refresh_count, sync_refresh_count)`.
-    fn feed(p: &mut Pacing, readings: &[(u32, u32, u32)]) -> Vec<String> {
+    /// Readings of `(present_count, present_refresh_count)`.
+    fn feed(p: &mut Pacing, readings: &[(u32, u32)]) -> Vec<String> {
         readings
             .iter()
-            .filter_map(|&(pc, prc, src)| {
-                p.stats(
-                    FrameStats {
-                        present_count: pc,
-                        present_refresh_count: prc,
-                        sync_refresh_count: src,
-                    },
-                    4,
-                )
+            .filter_map(|&(present_count, present_refresh_count)| {
+                p.stats(FrameStats {
+                    present_count,
+                    present_refresh_count,
+                })
             })
             .collect()
-    }
-
-    /// Batched statistics: the sampled refresh came four presents of 1 refresh
-    /// then one of 16 (and of 11 or 10), while each present's own refresh moved by 4 (a
-    /// windowed pattern, as confirmed): no slip.
-    #[test]
-    fn batched_statistics_of_a_steady_pattern_are_not_slips() {
-        let mut p = judging();
-        let mut readings = Vec::new();
-        let (mut sync, mut shown, mut pc) = (1000u32, 1000u32, 10u32);
-        for (k, batch) in [16u32, 11, 10, 16, 11, 16].iter().enumerate() {
-            for step in [1, 1, 1, 1, *batch] {
-                pc += 1;
-                sync += step;
-                shown += 4;
-                readings.push((pc, shown, sync));
-            }
-            // Read twice without a new present now and then.
-            if k % 2 == 0 {
-                readings.push(*readings.last().unwrap_or(&(0, 0, 0)));
-            }
-        }
-        let said = feed(&mut p, &readings);
-        assert!(said.is_empty(), "{said:?}");
-        assert_eq!((p.slips, p.unjudged), (0, 0));
-        assert!(p.presents >= 29, "{}", p.presents);
     }
 
     /// Readings several presents apart: their refreshes add up.
     #[test]
     fn statistics_read_presents_apart_add_up() {
         let mut p = judging();
-        let said = feed(
-            &mut p,
-            &[(10, 100, 7), (13, 112, 9), (14, 116, 30), (20, 140, 31)],
-        );
+        let said = feed(&mut p, &[(10, 100), (13, 103), (14, 104), (20, 110)]);
         assert!(said.is_empty(), "{said:?}");
         assert_eq!((p.presents, p.slips), (10, 0));
     }
 
-    /// A present held a frame longer (the pattern was late), or a refresh longer: caught,
-    /// whatever the sampled refresh says.
+    /// A present held for more than one refresh is a slip.
     #[test]
     fn a_present_held_too_long_is_a_slip() {
         let mut p = judging();
         let said = feed(
             &mut p,
             &[
-                (10, 100, 100),
-                (11, 104, 101),
-                (12, 112, 102),
-                (13, 117, 120),
-                (14, 121, 121),
+                (10, 100),
+                (11, 101),
+                (12, 103),
+                (13, 106),
+                (14, 107),
+                (14, 107),
             ],
         );
         assert_eq!(said.len(), 2, "{said:?}");
         assert!(
-            said[0].contains("presents 12..12 took 8 refreshes, want 4"),
+            said[0].contains("presents 12..12 took 2 refreshes, want 1"),
             "{said:?}"
         );
-        assert!(said[1].contains("took 5 refreshes"), "{said:?}");
+        assert!(said[1].contains("took 3 refreshes"), "{said:?}");
         assert_eq!((p.presents, p.slips), (4, 2));
         assert_eq!(pacing_line(&p), "pacing 4 2 0");
     }
@@ -1686,7 +1635,7 @@ mod tests {
     #[test]
     fn statistics_without_a_present_refresh_are_not_judged() {
         let mut p = judging();
-        let said = feed(&mut p, &[(10, 0, 100), (11, 0, 101), (12, 0, 117)]);
+        let said = feed(&mut p, &[(10, 0), (11, 0), (12, 0)]);
         assert!(said.is_empty(), "{said:?}");
         assert_eq!((p.presents, p.slips, p.unjudged), (0, 0, 2));
         assert_eq!(pacing_line(&p), "pacing 0 0 2");
@@ -1695,8 +1644,8 @@ mod tests {
     #[test]
     fn timing_sums() {
         let period = 41_666.0;
-        let at = display_time(1_000_000, 12, 10, 4, period);
-        assert_eq!(at, (1_000_000.0 - 8.0 * period) as i64);
+        let at = display_time(1_000_000, 12, 10, period);
+        assert_eq!(at, (1_000_000.0 - 2.0 * period) as i64);
         let target = 5_000_000;
         let f = frame_at(1000.0, 4_000_000, target, TONE_RATE);
         assert_eq!(f, 1000.0 + 4800.0);

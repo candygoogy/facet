@@ -79,7 +79,7 @@ pub fn window_snapshot() -> Vec<WindowInfo> {
 /// processes) holds up nothing.
 ///
 /// A shell band window (the Search panel, Start, a jump list: [`shell_band_windows`]) is
-/// narrowed instead to the card it shows in the frozen picture ([`Hug::cards`]); until
+/// narrowed instead to the card it shows in the frozen picture (`find_cards`); until
 /// then it keeps its box, but for one spanning its monitor ([`listed_bounds`]).
 ///
 /// No title is read (each one a `GetWindowTextW` and a `String` before the first frame):
@@ -161,7 +161,7 @@ pub(crate) fn enumerate_windows(
 
 /// The frameless popups of a [`window_snapshot_quick`] that may show less than their bounds
 /// (each by id, with those bounds), for [`Hug::run`], and its shell band windows, each by
-/// id with its box, for [`Hug::cards`].
+/// id with its box, for `find_cards`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hug {
     pub(crate) asked: Vec<(u64, Rect)>,
@@ -224,24 +224,9 @@ impl Hug {
         }
     }
 
-    /// True when shell band windows wait for the frozen picture ([`Hug::cards`]).
+    /// True when shell band windows wait for the frozen picture (`find_cards`).
     pub fn wants_picture(&self) -> bool {
         !self.cards.is_empty()
-    }
-
-    /// Narrows each shell window to the cards it shows in `grid` (Start with its phone
-    /// panel: the pair), the frozen picture of `bounds` (as the frozen screen's luma read
-    /// back). One whose card is not found
-    /// is left out of the answer: a panel keeps its box, and one spanning its monitor
-    /// stays out of reach ([`listed_bounds`]). Scans each window's box in the picture (a
-    /// whole work area for Start): call it off the UI thread.
-    pub fn cards(&self, grid: &LumaGrid, bounds: Rect) -> Hugged {
-        Hugged(
-            find_cards(&self.cards, grid, bounds)
-                .into_iter()
-                .filter_map(|(id, cards)| Some((id, cards_union(&cards)?)))
-                .collect(),
-        )
     }
 
     /// The shell band windows, for the zone worker, which narrows them once the overlay
@@ -290,12 +275,6 @@ impl Hugged {
                 w.bounds = shown;
             }
         }
-    }
-
-    /// Takes the cards `found` in the picture ([`Hug::cards`]) over UI Automation's look
-    /// for the same windows, where they fit it ([`card_fits`]).
-    pub fn take_cards(&mut self, found: Hugged) {
-        self.apply_cards(found);
     }
 
     pub(crate) fn apply_cards(&mut self, found: Hugged) -> usize {
@@ -416,7 +395,7 @@ pub fn window_rects_snapshot() -> Vec<Rect> {
 /// `XamlExplorerHostIslandWindow`, the taskbar's hover-preview host: it spans its monitor
 /// with an empty UI Automation tree and no card to find, so it would be a whole-screen
 /// zone. These windows have no UI Automation parts and no child windows either: each is
-/// narrowed to the card it shows in the frozen picture ([`Hug::cards`]). Closed, these
+/// narrowed to the card it shows in the frozen picture (`find_cards`). Closed, these
 /// surfaces are cloaked or empty, and [`describe`] drops them. A window closed during the
 /// walk ends it early. None without `shell` ([`shell_in_front`]).
 fn shell_band_windows(shell: bool) -> impl Iterator<Item = HWND> {

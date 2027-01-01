@@ -9,27 +9,19 @@
 
 use snip_settings::{Key, Settings, Shortcut};
 
-/// What the recorder is told: a key went down or up (a Windows virtual-key code, `VK_*`),
-/// or Escape or Backspace was pressed.
+/// A key went down or up (a Windows virtual-key code, `VK_*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecorderEvent {
     /// A key went down.
     KeyDown(u16),
     /// A key went up.
     KeyUp(u16),
-    /// Escape: cancel, keep the old value.
-    Escape,
-    /// Backspace: clear the value.
-    Backspace,
 }
 
 impl RecorderEvent {
     /// Escape: the recording is cancelled, the value left as it is.
     pub fn cancels(self) -> bool {
-        matches!(
-            self,
-            RecorderEvent::Escape | RecorderEvent::KeyDown(VK_ESCAPE)
-        )
+        matches!(self, RecorderEvent::KeyDown(VK_ESCAPE))
     }
 }
 
@@ -121,11 +113,11 @@ impl Recorder {
             return &self.state;
         }
         match e {
-            RecorderEvent::Escape | RecorderEvent::KeyDown(VK_ESCAPE) => {
+            RecorderEvent::KeyDown(VK_ESCAPE) => {
                 self.state = RecorderState::Idle(self.old);
                 self.over = true;
             }
-            RecorderEvent::Backspace | RecorderEvent::KeyDown(VK_BACK) => {
+            RecorderEvent::KeyDown(VK_BACK) => {
                 self.state = RecorderState::Idle(None);
                 self.over = true;
             }
@@ -326,7 +318,7 @@ mod tests {
         let mut r = Recorder::new(Some(old));
         r.on_event(RecorderEvent::KeyDown(SHIFT));
         assert_eq!(
-            r.on_event(RecorderEvent::Escape),
+            r.on_event(RecorderEvent::KeyDown(VK_ESCAPE)),
             &RecorderState::Idle(Some(old))
         );
         // Over: a later key changes nothing.
@@ -337,7 +329,7 @@ mod tests {
 
         let mut r = Recorder::new(Some(old));
         assert_eq!(
-            r.on_event(RecorderEvent::Backspace),
+            r.on_event(RecorderEvent::KeyDown(VK_BACK)),
             &RecorderState::Idle(None)
         );
     }
@@ -434,8 +426,8 @@ mod tests {
         prop_oneof![
             4 => code.clone().prop_map(RecorderEvent::KeyDown),
             3 => code.prop_map(RecorderEvent::KeyUp),
-            1 => Just(RecorderEvent::Escape),
-            1 => Just(RecorderEvent::Backspace),
+            1 => Just(RecorderEvent::KeyDown(VK_ESCAPE)),
+            1 => Just(RecorderEvent::KeyDown(VK_BACK)),
         ]
     }
 

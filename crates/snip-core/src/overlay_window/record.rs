@@ -14,9 +14,6 @@ use crate::record_flow::RecordSelection;
 /// The selection modes offered for recording, as Snipping Tool's:
 /// Freeform stays in the menu, greyed.
 pub(crate) const RECORD_MODES: [Mode; 3] = [Mode::Rectangle, Mode::Window, Mode::FullScreen];
-/// Whether the Record side is remembered, as in Snipping Tool: no; the
-/// overlay opens on Snip unless a Record entry point opened it.
-pub(crate) const REMEMBER_RECORD_SIDE: bool = false;
 /// The note when the zone is too small to record (below [`zone_is_recordable`]).
 pub(crate) const SELECT_BIGGER: &str = "Select a bigger area";
 

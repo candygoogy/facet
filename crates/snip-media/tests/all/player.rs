@@ -207,7 +207,6 @@ fn player_is_frame_exact() {
 
     // Two seconds of playing from the start.
     seek_exact(&mut p, &device, 0);
-    let woken = p.wakeups();
     p.play();
     assert!(p.is_playing());
     let start = Instant::now();
@@ -216,11 +215,7 @@ fn player_is_frame_exact() {
         std::thread::sleep(Duration::from_millis(2));
     }
     let at = p.position();
-    eprintln!(
-        "after 2 s: {at} ticks, frame {}, worker wakeups {}/s",
-        p.position_frame(),
-        (p.wakeups() - woken) / 2
-    );
+    eprintln!("after 2 s: {at} ticks, frame {}", p.position_frame());
     assert!(
         (at - 2 * TICKS_PER_SECOND).abs() <= TICKS_PER_SECOND / 10,
         "{at}"

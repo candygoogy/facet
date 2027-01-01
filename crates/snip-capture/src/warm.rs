@@ -17,7 +17,6 @@
 //! caller drops them when the keys are let go, on display and session changes, and after a
 //! short time.
 
-use std::fmt;
 use std::time::{Duration, Instant};
 
 use snip_geometry::{Layout, Monitor, Rect};
@@ -248,15 +247,6 @@ impl WarmDuplication {
     /// How long making the sessions (and their pictures) took.
     pub fn took(&self) -> Duration {
         self.took
-    }
-}
-
-impl fmt::Debug for WarmDuplication {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("WarmDuplication")
-            .field("sessions", &self.sessions.len())
-            .field("took", &self.took)
-            .finish()
     }
 }
 

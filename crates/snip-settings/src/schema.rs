@@ -407,18 +407,6 @@ pub enum ModeName {
     Freeform,
 }
 
-impl Screenshots {
-    /// The area selected on Home and in Settings.
-    pub fn area(&self) -> ModeName {
-        self.mode
-    }
-
-    /// Set the area selected on Home and in Settings.
-    pub fn set_area(&mut self, area: ModeName) {
-        self.mode = area;
-    }
-}
-
 impl ModeName {
     /// The name as settings.toml writes it.
     pub fn as_str(self) -> &'static str {

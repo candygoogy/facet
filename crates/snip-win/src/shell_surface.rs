@@ -42,15 +42,6 @@ impl ShellSurface {
         ("ShellHost.exe", ShellSurface::ShellHost),
     ];
 
-    /// The surface a program file named `image` (a file name, any case) draws; `None` for
-    /// every other program, Explorer (the taskbar, the desktop) among them.
-    pub fn from_image(image: &str) -> Option<ShellSurface> {
-        Self::SURFACES
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(image))
-            .map(|(_, s)| *s)
-    }
-
     /// Matches a UTF-16 full path or file name against the known ASCII shell executables
     /// without allocating a `String`.
     fn from_path_utf16(path: &[u16]) -> Option<ShellSurface> {
@@ -309,30 +300,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_shells_own_surfaces_count_whatever_the_case() {
-        assert_eq!(
-            ShellSurface::from_image("StartMenuExperienceHost.exe"),
-            Some(ShellSurface::Start)
-        );
-        assert_eq!(
-            ShellSurface::from_image("searchhost.EXE"),
-            Some(ShellSurface::Search)
-        );
-        assert_eq!(
-            ShellSurface::from_image("ShellExperienceHost.exe"),
-            Some(ShellSurface::ShellExperience)
-        );
-        assert_eq!(
-            ShellSurface::from_image("ShellHost.exe"),
-            Some(ShellSurface::ShellHost)
-        );
-        // The taskbar and the desktop are Explorer's: the overlay can go above them.
-        for other in ["explorer.exe", "notepad.exe", "StartMenuExperienceHost", ""] {
-            assert_eq!(ShellSurface::from_image(other), None, "{other}");
-        }
-    }
-
-    #[test]
     fn utf16_path_matching_avoids_allocation_and_matches_case_insensitively() {
         let to_u16 = |s: &str| s.encode_utf16().collect::<Vec<_>>();
         assert_eq!(
@@ -349,7 +316,12 @@ mod tests {
             ShellSurface::from_path_utf16(&to_u16("ShellHost.exe")),
             Some(ShellSurface::ShellHost)
         );
+        assert_eq!(
+            ShellSurface::from_path_utf16(&to_u16("ShellExperienceHost.exe")),
+            Some(ShellSurface::ShellExperience)
+        );
         for other in [
+            "StartMenuExperienceHost",
             r"C:\Windows\explorer.exe",
             r"C:\Windows\ShellHost.exe\",
             "ShellHost.exé",

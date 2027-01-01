@@ -81,9 +81,6 @@ use windows::core::{BOOL, GUID, HSTRING, IInspectable, PCWSTR, PWSTR, s, w};
 
 use crate::WinError;
 
-/// Windows' default accent colour, #0078D4, as BGRA. Used when the accent cannot be read.
-const DEFAULT_ACCENT: [u8; 4] = [0xD4, 0x78, 0x00, 0xFF];
-
 /// Makes the process per-monitor DPI aware (version 2), so every coordinate is in physical
 /// pixels. Succeeds as well when the process already has that awareness.
 pub fn set_dpi_awareness() -> Result<(), WinError> {
@@ -427,14 +424,6 @@ pub fn high_contrast_colors() -> Option<HighContrastColors> {
     })
 }
 
-/// Windows' accent colour as BGRA, or Windows' default blue when it cannot be read.
-pub fn accent_color() -> [u8; 4] {
-    match UISettings::new().and_then(|s| s.GetColorValue(UIColorType::Accent)) {
-        Ok(c) => [c.B, c.G, c.R, c.A],
-        Err(_) => DEFAULT_ACCENT,
-    }
-}
-
 /// Calls a function each time Windows' colours change (dark or light mode, the accent
 /// colour), for as long as it is kept: `UISettings.ColorValuesChanged`. Dropping it stops
 /// the calls.
@@ -469,7 +458,7 @@ impl Drop for ColourWatch {
 /// in the user's own short format ("27/12/2026", "9:12"). `None` for a time Windows cannot
 /// show.
 pub fn local_date_time(unix: u64) -> Option<(String, String)> {
-    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::Foundation::SYSTEMTIME;
     use windows::Win32::Globalization::{
         DATE_SHORTDATE, GetDateFormatEx, GetTimeFormatEx, TIME_NOSECONDS,
     };
@@ -1332,18 +1321,6 @@ impl FullScreenCheck {
     pub fn pointer_locked(&self) -> bool {
         self.pointer_hidden || self.pointer_clipped
     }
-
-    /// Whether a full-screen game holds the pointer: a full-screen program is in front and
-    /// the pointer is hidden, so nothing could be selected on an overlay.
-    pub fn is_game(&self) -> bool {
-        self.is_full_screen_app() && self.pointer_hidden
-    }
-
-    /// The bounds of the game's monitor when [`FullScreenCheck::is_game`], else `None`: it
-    /// is captured at once, with no overlay.
-    pub fn game_monitor(&self) -> Option<Rect> {
-        self.monitor.filter(|_| self.is_game())
-    }
 }
 
 /// Whether a cursor-clip rectangle traps the pointer inside `monitor` (a 1x1 center pin
@@ -1379,9 +1356,8 @@ fn pointer_clipped(monitor: Option<Rect>) -> bool {
 /// Whether a full-screen program is in front, whether it holds the pointer, and on which
 /// monitor. A full-screen program is in front when `SHQueryUserNotificationState` reports
 /// `QUNS_RUNNING_D3D_FULL_SCREEN`, or reports `QUNS_BUSY` while the foreground window covers
-/// its whole monitor ([`FullScreenCheck::is_full_screen_app`]); it is a game holding the
-/// pointer when the pointer is hidden as well ([`FullScreenCheck::game_monitor`] gives its
-/// monitor). The fields say what was read, for the log. Only reads: no window, focus or setting changes. Needs
+/// its whole monitor ([`FullScreenCheck::is_full_screen_app`]). The fields say what was
+/// read, for the log. No window, focus or setting changes. Needs
 /// [`set_dpi_awareness`] first, or Windows reports scaled coordinates.
 pub fn full_screen_game_monitor() -> FullScreenCheck {
     // SAFETY: plain call; the state is returned by value.
@@ -1790,12 +1766,6 @@ impl std::ops::Deref for ObservedHwnds {
     }
 }
 
-impl AsRef<[isize]> for ObservedHwnds {
-    fn as_ref(&self) -> &[isize] {
-        self.as_slice()
-    }
-}
-
 impl<'a> IntoIterator for &'a ObservedHwnds {
     type Item = &'a isize;
     type IntoIter = std::slice::Iter<'a, isize>;
@@ -1811,32 +1781,14 @@ impl<const N: usize> From<[isize; N]> for ObservedHwnds {
     }
 }
 
-impl From<&[isize]> for ObservedHwnds {
-    fn from(values: &[isize]) -> Self {
-        Self::from_slice(values)
-    }
-}
-
 impl From<Vec<isize>> for ObservedHwnds {
     fn from(values: Vec<isize>) -> Self {
         Self::from_slice(&values)
     }
 }
 
-impl PartialEq<[isize]> for ObservedHwnds {
-    fn eq(&self, other: &[isize]) -> bool {
-        self.as_slice() == other
-    }
-}
-
 impl<const N: usize> PartialEq<[isize; N]> for ObservedHwnds {
     fn eq(&self, other: &[isize; N]) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl PartialEq<Vec<isize>> for ObservedHwnds {
-    fn eq(&self, other: &Vec<isize>) -> bool {
         self.as_slice() == other.as_slice()
     }
 }
@@ -2778,7 +2730,6 @@ fn run_win32_helper_job(job: ForegroundHelperJob) {
 }
 
 fn foreground_helper_pool() -> &'static ForegroundHelperPool {
-    use std::sync::OnceLock;
     static HELPER: OnceLock<ForegroundHelperPool> = OnceLock::new();
     HELPER.get_or_init(|| {
         ForegroundHelperPool::new(
@@ -3462,7 +3413,7 @@ mod tests {
     }
 
     #[test]
-    fn a_game_is_a_full_screen_app_with_the_pointer_hidden() {
+    fn full_screen_detection_and_pointer_lock_are_independent() {
         let check = |state, covers_monitor, pointer_hidden| FullScreenCheck {
             state,
             covers_monitor,
@@ -3476,15 +3427,10 @@ mod tests {
         let exclusive = NotificationState::RunningD3dFullScreen;
         // Battlefield 6's menu, 2026-11-22: busy, covering, its pointer showing.
         assert!(check(busy, true, false).is_full_screen_app());
-        assert!(!check(busy, true, false).is_game());
         assert!(!check(busy, true, false).pointer_locked());
-        assert!(check(busy, true, true).is_game());
         assert!(check(busy, true, true).pointer_locked());
-        assert!(check(exclusive, false, true).is_game());
-        assert!(!check(exclusive, false, false).is_game());
-        // A maximised window with the pointer hidden (a video playing) is neither.
+        // A maximised window with the pointer hidden (a video playing) is not full screen.
         assert!(!check(busy, false, true).is_full_screen_app());
-        assert!(!check(busy, false, true).is_game());
         // Unverifiable (null or zero) foreground never binds as a full-screen app or game.
         for fg in [None, Some(0)] {
             let unverified_d3d = FullScreenCheck {
@@ -3493,53 +3439,19 @@ mod tests {
             };
             assert!(!unverified_d3d.is_full_screen_app());
             assert!(!unverified_d3d.is_full_screen_game());
-            assert!(!unverified_d3d.is_game());
             let unverified_busy = FullScreenCheck {
                 foreground: fg,
                 ..check(busy, true, true)
             };
             assert!(!unverified_busy.is_full_screen_app());
             assert!(!unverified_busy.is_full_screen_game());
-            assert!(!unverified_busy.is_game());
         }
-        // A clipped visible pointer is locked without marking the check as hidden-pointer game.
+        // A clipped visible pointer is locked too.
         let clipped = FullScreenCheck {
             pointer_clipped: true,
             ..check(busy, true, false)
         };
         assert!(clipped.pointer_locked());
-        assert!(!clipped.is_game());
-    }
-
-    #[test]
-    fn the_game_monitor_needs_a_game_and_a_monitor() {
-        let m = rect(0, 0, 2560, 1440);
-        let exclusive = FullScreenCheck {
-            state: NotificationState::RunningD3dFullScreen,
-            covers_monitor: false,
-            pointer_hidden: true,
-            pointer_clipped: false,
-            non_game_app: false,
-            foreground: Some(0x1234),
-            monitor: None,
-        };
-        assert!(exclusive.is_game());
-        assert_eq!(exclusive.game_monitor(), None);
-        let busy = FullScreenCheck {
-            state: NotificationState::Busy,
-            covers_monitor: true,
-            pointer_hidden: true,
-            pointer_clipped: false,
-            non_game_app: false,
-            foreground: Some(0x1234),
-            monitor: Some(m),
-        };
-        assert_eq!(busy.game_monitor(), Some(m));
-        let f11 = FullScreenCheck {
-            pointer_hidden: false,
-            ..busy
-        };
-        assert_eq!(f11.game_monitor(), None);
     }
 
     #[test]

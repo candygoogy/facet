@@ -235,7 +235,11 @@ pub(crate) fn say_not_saved(to: &Path) {
                 buttons: &[],
             });
             let last = || unlocked(snip_win::session_lock, std::thread::sleep);
-            match Toasts::start().and_then(|t| t.show(&xml, &tag, last)) {
+            let given = Toasts::start().and_then(|t| {
+                t.show_kept(&xml, &tag, last, None)
+                    .map(|shown| shown.is_some())
+            });
+            match given {
                 Ok(true) => info!("clip: told by a notification that a Save as failed"),
                 Ok(false) => warn!("clip: save failed, the session may be locked"),
                 Err(_) => warn!("clip: save failed, notification unavailable"),

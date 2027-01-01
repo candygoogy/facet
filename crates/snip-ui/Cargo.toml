@@ -52,12 +52,9 @@ snip-ui = { path = ".", features = ["test-hooks"] }
 
 [dev-dependencies.windows]
 workspace = true
-# `tests/all/start.rs` finds the helper's windows and closes them;
-# `examples/update_pictures.rs` takes pictures of its own.
+# `tests/all/start.rs` finds the helper's windows and closes them.
 features = [
     "Win32_Foundation",
-    "Win32_Graphics_Gdi",
-    "Win32_Storage_Xps",
     "Win32_System_ProcessStatus",
     "Win32_UI_WindowsAndMessaging",
 ]

@@ -27,18 +27,18 @@ pub enum Hides {
 
 /// A shown top-level window, as the scan read it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Shown {
+struct Shown {
     /// The window.
-    pub hwnd: isize,
+    hwnd: isize,
     /// Its process.
-    pub pid: u32,
+    pid: u32,
     /// Its visible frame, in physical pixels.
-    pub bounds: Rect,
+    bounds: Rect,
     /// `GetWindowDisplayAffinity`'s value; 0 is `WDA_NONE`.
-    pub affinity: u32,
+    affinity: u32,
     /// Clicks pass through it (`WS_EX_TRANSPARENT`): an overlay that may not hide what is
     /// behind it, so it never counts as covering.
-    pub see_through: bool,
+    see_through: bool,
 }
 
 /// Another program's window that hides itself over a captured area.
@@ -60,7 +60,7 @@ pub struct HiddenWindow {
 /// display affinity and shows in `area`: some of its part in `area` is not covered by
 /// other programs' windows in front of it (a borderless game left behind another window by
 /// Alt+Tab is not told). `own`'s windows (the overlay over everything) never cover. Pure.
-pub fn hiding_over(windows: &[Shown], area: Rect, own: u32) -> Option<(Shown, Hides)> {
+fn hiding_over(windows: &[Shown], area: Rect, own: u32) -> Option<(Shown, Hides)> {
     windows.iter().enumerate().find_map(|(i, w)| {
         if w.pid == own || w.affinity == 0 {
             return None;
@@ -115,7 +115,7 @@ fn subtract(r: Rect, cut: Rect) -> Vec<Rect> {
 
 /// The front-most visible, not cloaked, not minimised top-level window of another process
 /// whose display affinity hides it from the capture of `area` (physical pixels), where it
-/// shows ([`hiding_over`]). One `EnumWindows` and a few reads per shown window; the name
+/// shows. One `EnumWindows` and a few reads per shown window; the name
 /// only for the one found.
 pub fn hidden_window_over(area: Rect) -> Option<HiddenWindow> {
     hidden_window_over_any(&[area])

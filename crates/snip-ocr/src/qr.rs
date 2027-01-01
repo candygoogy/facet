@@ -820,7 +820,6 @@ fn warmup_row_both_u32(row: &[u8], y: usize, m: u64, avg0: &mut (u32, u32), avg1
 struct StripeResult {
     start_y: usize,
     end_y: usize,
-    est_start: [(u32, u32); 2],
     end_state: [(u32, u32); 2],
     row_starts: [Vec<(u32, u32)>; 2],
     row_hits: [Vec<usize>; 2],
@@ -851,7 +850,7 @@ fn fixup_stripe_boundaries(
     for i in 1..stripes.len() {
         let mut carry = stripes[i - 1].end_state[pass];
         let cur = &mut stripes[i];
-        if carry == cur.est_start[pass] {
+        if carry == cur.row_starts[pass][0] {
             continue;
         }
         if row_avg.is_empty() {
@@ -859,7 +858,6 @@ fn fixup_stripe_boundaries(
             row_avg.resize(w, 0u32);
             row_black.resize(w, 0u8);
         }
-        let mut recompute_hits = false;
         let mut fixed_all = true;
         for (idx, y) in (cur.start_y..cur.end_y).enumerate() {
             if carry == cur.row_starts[pass][idx] {
@@ -888,14 +886,11 @@ fn fixup_stripe_boundaries(
             };
             pack_row(&row_black, uninit_dst);
             cur.row_hits[pass][idx] = scan_row_words(dst_words, w);
-            recompute_hits = true;
         }
         if fixed_all {
             cur.end_state[pass] = carry;
         }
-        if recompute_hits {
-            cur.total_hits[pass] = cur.row_hits[pass].iter().sum();
-        }
+        cur.total_hits[pass] = cur.row_hits[pass].iter().sum();
     }
     stripes.iter().map(|s| s.total_hits[pass]).sum()
 }
@@ -943,7 +938,6 @@ fn threshold_both_parallel(
                 warmup_row_both_u32(&row_luma, y, m, &mut avg0, &mut avg1);
             }
         }
-        let est_start = [avg0, avg1];
         let rows = y1 - y0;
         let mut row_starts0 = Vec::with_capacity(rows);
         let mut row_starts1 = Vec::with_capacity(rows);
@@ -998,7 +992,6 @@ fn threshold_both_parallel(
         *res[si].lock().unwrap_or_else(PoisonError::into_inner) = Some(StripeResult {
             start_y: y0,
             end_y: y1,
-            est_start,
             end_state: [avg0, avg1],
             row_starts: [row_starts0, row_starts1],
             row_hits: [row_hits0, row_hits1],
@@ -1638,7 +1631,6 @@ mod tests {
             (3840, 2167, 5, 1),
         ] {
             let read = read_counted(finder_field(w, h, module), most);
-            eprintln!("{w} x {h}, {module} px: {read:?}");
             assert!(
                 matches!(&read, Ok((hits, _)) if hits.is_empty()),
                 "{w} x {h}, {module} px: {read:?}"
@@ -1732,11 +1724,6 @@ mod tests {
             let ours = texts_of(detect_full(&bits, w as usize, h as usize, None));
             assert_eq!(ours, alone, "{w}x{h}");
             let read = texts_of(read_qr(&b));
-            eprintln!(
-                "{w}x{h}: {n} codes, {counted} finders, rqrr alone reads {}, read_qr {}",
-                alone.len(),
-                read.len()
-            );
             assert!(alone.iter().all(|t| read.contains(t)), "{w}x{h}: {read:?}");
             if n <= 3 {
                 assert_eq!(read, texts, "{w}x{h}");

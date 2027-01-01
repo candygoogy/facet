@@ -4,7 +4,7 @@
 //! A host that dispatches [`worker_main`] at startup can use the bundled
 //! models. Other hosts use the Windows path. [`recognise`] reads the words
 //! of a picture, cutting it into overlapping tiles on Windows when it is
-//! larger than the recogniser takes ([`plan_tiles`], [`merge_tiles`]) and scaling it up
+//! larger than the recogniser takes and scaling it up
 //! when it is smaller, each tile inside a margin matched to its edge, as the recogniser drops
 //! text touching the edge; a large picture is cut into horizontal bands that several threads
 //! recognise at once. It blocks, so the app calls it through [`submit`], which runs it on
@@ -22,11 +22,10 @@ mod tiles;
 mod worker;
 
 pub use qr::read_qr;
-pub use recognise::{OcrError, error_message, languages, recognise};
+pub use recognise::{OcrError, error_message, recognise};
 #[cfg(feature = "test-support")]
 pub use thread::calls;
 pub use thread::{Deliver, Done, Job, prepare, submit, submit_opaque};
-pub use tiles::{Tile, merge_tiles, plan_tiles};
 pub use worker::worker_main;
 
 /// A QR code found in a picture.

@@ -90,11 +90,6 @@ fn distance_sq_to_segment(p: PointF, a: PointF, b: PointF) -> f32 {
     ex * ex + ey * ey
 }
 
-/// The distance from `p` to the segment from `a` to `b`.
-pub fn distance_to_segment(p: PointF, a: PointF, b: PointF) -> f32 {
-    distance_sq_to_segment(p, a, b).sqrt()
-}
-
 fn hits(entry: &Stamped, p: PointF, tolerance: f32) -> bool {
     match &entry.object {
         Object::Stroke(s) => {
@@ -300,9 +295,15 @@ mod tests {
 
     #[test]
     fn distance_to_a_segment_and_its_ends() {
-        assert!((distance_to_segment(p(5.0, 3.0), p(0.0, 0.0), p(10.0, 0.0)) - 3.0).abs() < 1e-4);
-        assert!((distance_to_segment(p(13.0, 4.0), p(0.0, 0.0), p(10.0, 0.0)) - 5.0).abs() < 1e-4);
-        assert!((distance_to_segment(p(3.0, 4.0), p(0.0, 0.0), p(0.0, 0.0)) - 5.0).abs() < 1e-4);
+        assert!(
+            (distance_sq_to_segment(p(5.0, 3.0), p(0.0, 0.0), p(10.0, 0.0)) - 9.0).abs() < 1e-4
+        );
+        assert!(
+            (distance_sq_to_segment(p(13.0, 4.0), p(0.0, 0.0), p(10.0, 0.0)) - 25.0).abs() < 1e-4
+        );
+        assert!(
+            (distance_sq_to_segment(p(3.0, 4.0), p(0.0, 0.0), p(0.0, 0.0)) - 25.0).abs() < 1e-4
+        );
     }
 
     #[test]

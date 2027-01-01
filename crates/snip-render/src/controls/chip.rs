@@ -9,7 +9,6 @@ use snip_geometry::{Point, Rect, RectF, dip_to_px};
 use snip_text::{QrKind, qr_buttons};
 
 use super::capture_bar::new_control;
-use super::flyout::Behind;
 use super::paint::{fade, glyph, mix, panel, theme};
 use super::tooltip::{Tooltip, tooltip_below};
 use super::{Control, ControlId, ControlState, CopyFade, paint_copy_glyph};
@@ -664,24 +663,9 @@ fn shown(b: &Control, hovered: Option<ControlId>) -> ControlState {
 /// Paints `c`, opaque, in the markup toolbar's look: the kind's glyph and the label at the
 /// left (a link's host in the primary text colour, the rest in the secondary), the primary
 /// button as WinUI's AccentButton in `accent` (`[b, g, r, a]`), a divider, then Copy's
-/// glyph (the check while [`Control::copied`]). `hovered`, or a button's own `Hovered` or `Pressed` state, gives it that look. Its
-/// shadow is made again each time: windows that paint a chip often use
-/// [`paint_chip_with`].
-pub fn paint_chip(
-    p: &mut Painter<'_>,
-    c: &Chip,
-    hovered: Option<ControlId>,
-    dark: bool,
-    accent: [u8; 4],
-) {
-    paint_chip_with(p, c, hovered, dark, accent, &Backdrop::new(0.0), None, &[]);
-}
-
-/// [`paint_chip`], its shadow kept in `backdrop` between frames: acrylic over `behind`
-/// (Windows' "Transparency effects" on), as the toolbar and flyouts are, its blurred
-/// backdrop kept in `backdrop` too; opaque without. Its copy button's glyph cross-fades
-/// with the check by its fade among `fades` ([`crate::CopyFades`]).
-#[allow(clippy::too_many_arguments, reason = "one chip's full description")]
+/// glyph. `hovered` or a button's own state sets the hover or pressed look. The shadow
+/// stays in `backdrop` between frames. The copy glyph fades into the check according
+/// to `fades` ([`crate::CopyFades`]).
 pub fn paint_chip_with(
     p: &mut Painter<'_>,
     c: &Chip,
@@ -689,17 +673,9 @@ pub fn paint_chip_with(
     dark: bool,
     accent: [u8; 4],
     backdrop: &Backdrop,
-    behind: Option<Behind<'_>>,
     fades: &[CopyFade],
 ) {
-    let under = behind.map(|b| Under {
-        image: b.image,
-        origin: b.origin,
-        backdrop,
-        dim: 0.0,
-        hole: &[],
-    });
-    paint_chip_in(p, c, hovered, dark, accent, backdrop, under.as_ref(), fades);
+    paint_chip_in(p, c, hovered, dark, accent, backdrop, None, fades);
 }
 
 /// [`paint_chip_with`] over `under` (the overlay's frozen screen with its dim).

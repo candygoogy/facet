@@ -30,16 +30,10 @@ pub fn helper_path() -> Option<PathBuf> {
 /// `facet-ui.exe <word>` from facet.exe's folder, detached. The helper is single-instance
 /// per window: when it already shows that window, it brings it forward.
 ///
-/// [`UiWindow::Warm`] and [`UiWindow::Cool`] (the tray menu opening and closing) are handed
-/// on in order on a thread of their own ([`ahead`]), so the caller never waits for the helper.
 /// A window waits for the hand-over, or the start, and fails with it: for `facet.exe home`
 /// and `facet.exe settings`, whose exit code tells. Core asks with [`start_ui_queued`].
 pub fn start_ui(window: UiWindow) -> Result<(), WinError> {
-    let instance = snip_ipc::ui_instance(data_dir().as_deref());
-    if matches!(window, UiWindow::Warm | UiWindow::Cool) {
-        return ahead(window, instance);
-    }
-    hand_on_to(window, &instance)
+    hand_on_to(window, &snip_ipc::ui_instance(data_dir().as_deref()))
 }
 
 /// [`start_ui`] for Core: every word, windows too, is handed on on [`ahead`]'s thread, in the
@@ -81,9 +75,7 @@ fn in_front(
     Ok(())
 }
 
-/// The thread that hands words on ([`start_ui_queued`], and `warm` and `cool` of
-/// [`start_ui`]), started with the first; it then waits for the next word (no wake while
-/// none comes).
+/// Started by the first [`start_ui_queued`] call, then sleeps between requests.
 static AHEAD: Mutex<Option<Sender<(UiWindow, String)>>> = Mutex::new(None);
 
 /// Queues `word` for the helper of single instance `instance` on [`AHEAD`]'s thread, in

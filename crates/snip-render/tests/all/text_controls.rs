@@ -9,10 +9,10 @@ use crate::common::{centre, default_accent, ids, inside, paint_offscreen, rect};
 use snip_draw::{Tool, default_style};
 use snip_geometry::{Point, PointF, Rect, RectF, Size, dip_to_px};
 use snip_render::{
-    Backend, Bar, ControlId, ControlState, FlyoutKind, Motion, RecordAction, Renderer, TextAlign,
-    TextMenuItem, TextMenuKind, TextStyle, TextTools, ToolbarKind, UI_FONT, ViewTransform,
-    WordLines, assert_picture, chip_tooltip, flyout, markup_toolbar, paint_bar, paint_chip,
-    paint_flyout, paint_text_layer, qr_chip, text_menu, tooltip_for,
+    Backdrop, Backend, Bar, ControlId, ControlState, FlyoutKind, Highlights, Motion, RecordAction,
+    Renderer, TextAlign, TextMenuItem, TextMenuKind, TextStyle, TextTools, ToolbarKind, UI_FONT,
+    ViewTransform, WordLines, assert_picture, chip_tooltip, flyout, markup_toolbar, paint_bar,
+    paint_chip_with, paint_flyout, paint_text_layer_faded, qr_chip, text_menu, tooltip_for,
 };
 use snip_text::{Line, QrKind, Recognised, Word, WordIndex, qr_label};
 
@@ -434,9 +434,15 @@ fn text_layer_picture_test() {
         scale: 1.5,
         offset: PointF { x: 20.0, y: 10.0 },
     };
+    let highlights = Highlights {
+        lines: WordLines::of(&rec).into(),
+        words: rec.into(),
+        selected: Some((mid, mid)),
+        hovered: None,
+        origin: Point { x: 0, y: 0 },
+    };
     picture("text-layer", size, 0xf0, |p| {
-        let lines = WordLines::of(&rec);
-        paint_text_layer(p, &rec, &lines, Some((mid, mid)), view, ACCENT);
+        paint_text_layer_faded(p, &highlights, view, ACCENT, 1.0);
     });
 }
 
@@ -463,14 +469,24 @@ fn qr_chip_link_picture() {
         1,
     );
     picture("qr-chip-link", size, 0x80, |p| {
-        paint_chip(
+        paint_chip_with(
             p,
             &dark,
             Some(ControlId::QrPrimary(0)),
             true,
             default_accent(true),
+            &Backdrop::new(0.0),
+            &[],
         );
-        paint_chip(p, &light, None, false, default_accent(false));
+        paint_chip_with(
+            p,
+            &light,
+            None,
+            false,
+            default_accent(false),
+            &Backdrop::new(0.0),
+            &[],
+        );
     });
 }
 
@@ -499,13 +515,23 @@ fn qr_chip_kinds_picture_test() {
                 QrKind::Text,
                 1,
             );
-            paint_chip(p, &email, None, dark, default_accent(dark));
-            paint_chip(
+            paint_chip_with(
+                p,
+                &email,
+                None,
+                dark,
+                default_accent(dark),
+                &Backdrop::new(0.0),
+                &[],
+            );
+            paint_chip_with(
                 p,
                 &text,
                 Some(ControlId::QrCopy(1)),
                 dark,
                 default_accent(dark),
+                &Backdrop::new(0.0),
+                &[],
             );
         }
     });
@@ -524,7 +550,15 @@ fn a_qr_chip_s_copy_confirms_a_copy_with_the_check() {
         let paint = |chip: &snip_render::Chip| {
             paint_offscreen(&r, bounds.size(), |p| {
                 p.clear([0x80, 0x80, 0x80, 0xff]);
-                paint_chip(p, chip, None, dark, default_accent(dark));
+                paint_chip_with(
+                    p,
+                    chip,
+                    None,
+                    dark,
+                    default_accent(dark),
+                    &Backdrop::new(0.0),
+                    &[],
+                );
             })
         };
         chip.copy.copied = false;

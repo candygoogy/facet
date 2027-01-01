@@ -3,7 +3,7 @@
 //! trim mode a strip of frames with two handles, the kept part framed in the accent and
 //! the rest under the overlay's dim.
 //!
-//! Layout and hit-testing are pure and in physical pixels; [`paint_timeline_bar`] paints.
+//! Layout and hit-testing are pure and in physical pixels; [`TimelineBar::paint_smooth`] paints.
 //! The track and the thumb are the flyouts' slider ([`super::Slider`]'s look): one design
 //! for every slider.
 
@@ -149,10 +149,6 @@ pub struct TimelineView<'a> {
     pub accent: [u8; 4],
     /// The window's scale, in percent.
     pub scale_percent: u32,
-    /// The pointer is over the timeline: the track thickens.
-    pub hovered: bool,
-    /// The thumb's look: `Hovered` and `Pressed` grow and shrink its centre.
-    pub thumb: ControlState,
     /// The control with the keyboard focus, if any: a trim handle, or the thumb
     /// ([`ControlId::ClipTimeline`]).
     pub focus: Option<ControlId>,
@@ -187,27 +183,6 @@ fn blend_handle_look(state: ControlState, blend: Option<(ControlState, f32)>) ->
         from.1 + (to.1 - from.1) * t,
         from.2 + (to.2 - from.2) * t,
     )
-}
-
-/// Paints timeline `t` as `view` says.
-pub fn paint_timeline_bar(p: &mut Painter<'_>, t: &TimelineBar, view: &TimelineView<'_>) {
-    let track_dip = if view.hovered {
-        TRACK_HOVER_DIP
-    } else {
-        TRACK_DIP
-    };
-    let thumb_dip = match view.thumb {
-        ControlState::Hovered => THUMB_CENTRE_DIP.1,
-        ControlState::Pressed => THUMB_CENTRE_DIP.2,
-        _ => THUMB_CENTRE_DIP.0,
-    };
-    t.paint_smooth(
-        p,
-        view,
-        track_dip,
-        thumb_dip,
-        [(ControlState::Normal, None); 2],
-    );
 }
 
 impl TimelineBar {

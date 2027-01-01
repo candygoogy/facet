@@ -72,8 +72,6 @@ type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 /// Optional leading Back button in the title bar.
 struct NavButton {
-    id: ElementId,
-    icon: &'static str,
     label: SharedString,
     selector: &'static str,
     on_click: ClickHandler,
@@ -92,8 +90,7 @@ struct TitleMorph {
 #[derive(IntoElement)]
 pub struct TitleBar {
     id: ElementId,
-    title: Option<SharedString>,
-    show_icon: bool,
+    title: SharedString,
     back: Option<NavButton>,
     trailing: Option<AnyElement>,
     morph: Option<TitleMorph>,
@@ -106,8 +103,7 @@ impl TitleBar {
     pub fn new(id: impl Into<ElementId>, title: impl Into<SharedString>) -> TitleBar {
         TitleBar {
             id: id.into(),
-            title: Some(title.into()),
-            show_icon: true,
+            title: title.into(),
             back: None,
             trailing: None,
             morph: None,
@@ -123,8 +119,6 @@ impl TitleBar {
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> TitleBar {
         self.back = Some(NavButton {
-            id: ElementId::from("titlebar-back"),
-            icon: glyph::BACK,
             label: label.into(),
             selector,
             on_click: Rc::new(on_click),
@@ -174,21 +168,21 @@ fn render_nav_button(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let focus = keyed_focus(&btn.id, window, cx).tab_stop(true);
+    let id = ElementId::from("titlebar-back");
+    let focus = keyed_focus(&id, window, cx).tab_stop(true);
     let show_ring = shows_focus(&focus, window);
-    let hover = hover_state(&btn.id, window, cx);
+    let hover = hover_state(&id, window, cx);
     let hovered = *hover.read(cx);
-    let pressed_state = window.use_keyed_state(
-        ElementId::from((btn.id.clone(), "nav-pressed")),
-        cx,
-        |_, _| false,
-    );
+    let pressed_state =
+        window.use_keyed_state(ElementId::from((id.clone(), "nav-pressed")), cx, |_, _| {
+            false
+        });
     let pressed = *pressed_state.read(cx);
     let fill = if pressed {
         p.subtle_pressed
     } else {
         faded(
-            &btn.id,
+            &id,
             "nav-btn-fill",
             if hovered {
                 p.subtle_hover
@@ -200,7 +194,7 @@ fn render_nav_button(
         )
     };
     let nudge = faded(
-        &btn.id,
+        &id,
         "nav-btn-nudge",
         if pressed { -1.5_f32 } else { 0.0 },
         window,
@@ -230,7 +224,7 @@ fn render_nav_button(
     let delay = tip_delay_in(cx);
     let p_click = pressed_state.clone();
     div()
-        .id(btn.id)
+        .id(id)
         .relative()
         .flex()
         .flex_none()
@@ -256,7 +250,7 @@ fn render_nav_button(
             on_click(e, window, cx);
         })
         .child(
-            glyph(btn.icon, 12.0)
+            glyph(glyph::BACK, 12.0)
                 .relative()
                 .left(px(nudge))
                 .opacity(glyph_alpha),
@@ -574,29 +568,25 @@ impl RenderOnce for TitleBar {
                             .h_full()
                             .items_center()
                             .window_control_area(WindowControlArea::Drag)
-                            .when(self.show_icon, |this| {
-                                this.child(
-                                    div()
-                                        .flex_none()
-                                        .ml(px(icon_ml))
-                                        .mr(px(8.0))
-                                        .opacity(active_alpha)
-                                        .child(AppIcon::new(16.0)),
-                                )
-                            })
-                            .when_some(self.title, |this, title| {
-                                this.child(
-                                    div()
-                                        .mr(px(8.0))
-                                        .type_caption()
-                                        .text_color(p.text)
-                                        .opacity(active_alpha)
-                                        .whitespace_nowrap()
-                                        .truncate()
-                                        .debug_selector(|| TITLE_TEXT_SELECTOR.into())
-                                        .child(title),
-                                )
-                            }),
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .ml(px(icon_ml))
+                                    .mr(px(8.0))
+                                    .opacity(active_alpha)
+                                    .child(AppIcon::new(16.0)),
+                            )
+                            .child(
+                                div()
+                                    .mr(px(8.0))
+                                    .type_caption()
+                                    .text_color(p.text)
+                                    .opacity(active_alpha)
+                                    .whitespace_nowrap()
+                                    .truncate()
+                                    .debug_selector(|| TITLE_TEXT_SELECTOR.into())
+                                    .child(self.title),
+                            ),
                     )
                     .when_some(self.trailing, |this, trailing| {
                         this.child(trailing).child(
@@ -677,45 +667,41 @@ impl RenderOnce for TitleBar {
                             .h_full()
                             .items_center()
                             .window_control_area(WindowControlArea::Drag)
-                            .when(self.show_icon, |this| {
-                                this.child(
-                                    div()
-                                        .flex_none()
-                                        .ml(px(icon_ml))
-                                        .mr(px(8.0))
-                                        .opacity(active_alpha)
-                                        .child(AppIcon::new(16.0)),
-                                )
-                            })
-                            .when_some(self.title, |this, title| {
-                                this.child(
-                                    div()
-                                        .relative()
-                                        .mr(px(8.0))
-                                        .min_w_0()
-                                        .type_caption()
-                                        .text_color(p.text)
-                                        .when(out_alpha > 1e-3, |this| {
-                                            this.child(
-                                                div()
-                                                    .absolute()
-                                                    .left_0()
-                                                    .top_0()
-                                                    .opacity(out_alpha * active_alpha)
-                                                    .whitespace_nowrap()
-                                                    .child(outgoing_title),
-                                            )
-                                        })
-                                        .child(
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .ml(px(icon_ml))
+                                    .mr(px(8.0))
+                                    .opacity(active_alpha)
+                                    .child(AppIcon::new(16.0)),
+                            )
+                            .child(
+                                div()
+                                    .relative()
+                                    .mr(px(8.0))
+                                    .min_w_0()
+                                    .type_caption()
+                                    .text_color(p.text)
+                                    .when(out_alpha > 1e-3, |this| {
+                                        this.child(
                                             div()
-                                                .opacity(in_alpha * active_alpha)
+                                                .absolute()
+                                                .left_0()
+                                                .top_0()
+                                                .opacity(out_alpha * active_alpha)
                                                 .whitespace_nowrap()
-                                                .truncate()
-                                                .debug_selector(|| TITLE_TEXT_SELECTOR.into())
-                                                .child(title),
-                                        ),
-                                )
-                            }),
+                                                .child(outgoing_title),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .opacity(in_alpha * active_alpha)
+                                            .whitespace_nowrap()
+                                            .truncate()
+                                            .debug_selector(|| TITLE_TEXT_SELECTOR.into())
+                                            .child(self.title),
+                                    ),
+                            ),
                     )
                     .map(|this| match self.trailing {
                         Some(trailing) => {

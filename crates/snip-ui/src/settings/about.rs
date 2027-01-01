@@ -153,7 +153,6 @@ pub(super) fn page(model: &Entity<Model>, cx: &mut App) -> Vec<AnyElement> {
     let summary = {
         let model = model.clone();
         SummaryCard::new("about.summary", NAME)
-            .large_title()
             .lead(AppIcon::new(40.0))
             .description(div().tnum().child(VERSION_LINE))
             .line_text(VERSION_LINE)

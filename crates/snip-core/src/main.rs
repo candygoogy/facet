@@ -1110,7 +1110,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::unwrap_used, clippy::panic)]
     fn a_losing_cold_open_waits_for_the_pipe_reply_and_never_forwards_the_path() {
         let instance = format!("open-race-{}", std::process::id());
         let args = ["open".to_owned(), "probe.png".to_owned()];
@@ -1139,7 +1138,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::unwrap_used)]
     fn a_chain_of_slow_restarts_stops_after_three() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1173,7 +1171,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::unwrap_used, clippy::panic)]
     fn uninstall_asks_idle_core_even_when_silent_and_respects_cancel() {
         let instance = format!("uninstall-core-{}", std::process::id());
         let ui = format!("uninstall-unused-ui-{}", std::process::id());
@@ -1219,7 +1216,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::unwrap_used, clippy::panic)]
     fn uninstall_leaves_core_alone_when_a_clip_is_open() {
         let instance = format!("uninstall-clip-core-{}", std::process::id());
         let ui = format!("uninstall-clip-ui-{}", std::process::id());
@@ -1245,7 +1241,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::unwrap_used, clippy::panic)]
     fn uninstall_asks_core_before_waiting_for_a_finishing_video_helper() {
         let instance = format!("uninstall-video-core-{}", std::process::id());
         let ui = format!("uninstall-video-ui-{}", std::process::id());
@@ -1278,7 +1273,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::unwrap_used, clippy::panic)]
     fn uninstall_asks_the_helper_and_preserves_one_that_ignores_it() {
         let instance = format!("uninstall-unused-core-{}", std::process::id());
         let ui = format!("uninstall-ui-{}", std::process::id());

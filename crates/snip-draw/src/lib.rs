@@ -20,7 +20,7 @@ mod tools;
 
 pub use arrow::{arrow_head, constrain, head_half_width, head_length};
 pub use document::{Document, PictureChange};
-pub use hit::{bounds, covered_reach, distance_to_segment, hit_test};
+pub use hit::{bounds, covered_reach, hit_test};
 pub use ink::{Ink, solid_line};
 pub use object::{
     BLUR_DEFAULT_STRENGTH, BLUR_STRENGTHS, Blur, BlurLook, Color, INK_CHUNK, InkPoints, Object,

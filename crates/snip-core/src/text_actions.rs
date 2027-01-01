@@ -1,7 +1,7 @@
 //! Text recognition of one window: the state of its scan, and how the
 //! result comes back.
 //!
-//! Recognition runs on `snip-ocr`'s thread, started by the first [`TextActions::start`],
+//! Recognition runs on `snip-ocr`'s thread, started by the first scan,
 //! so nothing runs or loads while the text tools are unused, and never with `[text]
 //! enabled = false`. Its result is handed to a [`TextSink`] there, which posts it on to the
 //! thread of the window that asked: the overlay's through Core's mailbox
@@ -234,14 +234,9 @@ impl TextActions {
     /// result goes to `sink`, for the window to pass to [`TextActions::finish`]. The
     /// scan's token, or `None` when scans are off or the recognition thread could not
     /// start (then the state says so).
+    #[cfg(test)]
     pub fn start(&mut self, picture: Bitmap, sink: &TextSink) -> Option<u64> {
         self.start_shared(Arc::new(picture), None, sink)
-    }
-
-    /// Like [`TextActions::start`], for a `picture` whose pixels are guaranteed opaque so
-    /// the recognition thread skips its full-bitmap transparency scan.
-    pub fn start_opaque(&mut self, picture: Bitmap, sink: &TextSink) -> Option<u64> {
-        self.start_selection(picture, ScanMask::Opaque, true, sink)
     }
 
     /// Scan a readback and limit words to its immutable outline on delivery.
@@ -255,7 +250,7 @@ impl TextActions {
         self.submit_job(Arc::new(picture), None, qr, mask, sink)
     }
 
-    /// [`TextActions::start`] on the part `crop` of a picture the window keeps (all of it
+    /// Scan the part `crop` of a picture the window keeps (all of it
     /// with `None`), without copying it here: the recognition thread cuts it out and prepares
     /// its transparent pixels ([`Job::part`]). The words come back in the crop's
     /// pixels.
@@ -266,17 +261,6 @@ impl TextActions {
         sink: &TextSink,
     ) -> Option<u64> {
         self.submit_job(picture, crop, true, ScanMask::CheckAlpha, sink)
-    }
-
-    /// [`TextActions::start`] for the words only, no QR codes: the Text extractor's. A result without words then says [`NO_TEXT`].
-    pub fn start_text_only(&mut self, picture: Bitmap, sink: &TextSink) -> Option<u64> {
-        self.start_selection(picture, ScanMask::CheckAlpha, false, sink)
-    }
-
-    /// Like [`TextActions::start_text_only`], for a `picture` whose pixels are guaranteed
-    /// opaque so the recognition thread skips its full-bitmap transparency scan.
-    pub fn start_text_only_opaque(&mut self, picture: Bitmap, sink: &TextSink) -> Option<u64> {
-        self.start_selection(picture, ScanMask::Opaque, false, sink)
     }
 
     fn submit_job(
@@ -878,7 +862,9 @@ mod tests {
     fn a_text_only_scan_reads_no_qr_codes_and_says_no_text() {
         // The Text extractor: "There was no text detected."
         let mut t = actions();
-        let token = t.start_text_only(picture(), &sink()).unwrap();
+        let token = t
+            .start_selection(picture(), ScanMask::CheckAlpha, false, &sink())
+            .unwrap();
         assert!(!jobs().pop().unwrap().qr);
         t.finish(done(token, Ok(Recognised::default()), Vec::new()));
         assert_eq!(t.status().as_deref(), Some(NO_TEXT));
@@ -1556,7 +1542,8 @@ mod tests {
         let (old, other) = (pending(&a), pending(&b));
         let events = crate::logging::events(|| {
             let hidden = b.take();
-            a.start_opaque(picture(), &sink()).unwrap();
+            a.start_selection(picture(), ScanMask::Opaque, true, &sink())
+                .unwrap();
             assert!(old.upgrade().is_none());
             let next = pending(&a);
             a.cancel();
@@ -1615,7 +1602,8 @@ mod tests {
                 .iter()
                 .filter(|p| p[3] == 0)
                 .count();
-            assert_eq!(transparent, if opaque { 0 } else { 430 });
+            assert!(!opaque);
+            assert_eq!(transparent, 430);
             assert!(
                 job.part_assuming_opaque(opaque)
                     .unwrap()
@@ -1647,32 +1635,16 @@ mod tests {
         let sink = TextSink::new(move |done| send.send(done).unwrap());
         let mut t = actions();
         t.submit_opaque = Some(recognise);
-        for _ in 0..3 {
-            // Same picture and answer, with the old overlay passes and with worker filtering.
-            for old in [true, false] {
-                let mut picture = path.mask();
-                if old {
-                    for pixel in picture.bgra.as_chunks_mut::<4>().0 {
-                        if pixel[3] == 0 {
-                            *pixel = [255; 4];
-                        }
-                    }
-                    t.start_opaque(picture, &sink).unwrap();
-                } else {
-                    t.start_selection(picture, ScanMask::Freeform(path.clone()), true, &sink)
-                        .unwrap();
-                }
-                let mut result = received.try_recv().unwrap();
-                let text = result.text.as_mut().unwrap();
-                assert_eq!(text.word_count(), if old { 3 } else { 2 });
-                if old {
-                    keep_inside(text, &path);
-                }
-                t.finish(result);
-                assert_eq!(t.copy_all(&[]).as_deref(), Some("a b"));
-                assert_eq!(t.qr()[0].text, "code");
-            }
-        }
+        let mut picture = Bitmap::new(path.bounds().size());
+        picture.bgra.fill(255);
+        path.clear_outside(&mut picture.bgra);
+        t.start_selection(picture, ScanMask::Freeform(path), true, &sink)
+            .unwrap();
+        let result = received.try_recv().unwrap();
+        assert_eq!(result.text.as_ref().unwrap().word_count(), 2);
+        t.finish(result);
+        assert_eq!(t.copy_all(&[]).as_deref(), Some("a b"));
+        assert_eq!(t.qr()[0].text, "code");
     }
 
     #[test]
@@ -1691,9 +1663,18 @@ mod tests {
         let mut t = TextActions::with_submit(true, fake_submit);
         t.submit_opaque = Some(record);
         assert!(t.start(picture(), &sink()).is_some());
-        assert!(t.start_text_only(picture(), &sink()).is_some());
-        assert!(t.start_opaque(picture(), &sink()).is_some());
-        assert!(t.start_text_only_opaque(picture(), &sink()).is_some());
+        assert!(
+            t.start_selection(picture(), ScanMask::CheckAlpha, false, &sink())
+                .is_some()
+        );
+        assert!(
+            t.start_selection(picture(), ScanMask::Opaque, true, &sink())
+                .is_some()
+        );
+        assert!(
+            t.start_selection(picture(), ScanMask::Opaque, false, &sink())
+                .is_some()
+        );
 
         let got = FLAGS.with(|f| std::mem::take(&mut *f.borrow_mut()));
         assert_eq!(

@@ -11,8 +11,8 @@ use snip_render::{
     Backdrop, Backend, CLIP_DELETE_FOR_GOOD, ClipBarState, ClipLook, Control, ControlId,
     ControlState, DialogContent, GifPanelState, Image, Motion, Painter, Renderer, TimelineView,
     assert_picture, clip_bar, content_dialog, gif_panel, gif_too_long_dialog, paint_clip_bar,
-    paint_content_dialog, paint_gif_panel, paint_gif_too_long_dialog, paint_timeline_bar,
-    paint_tooltip, paint_volume_flyout, timeline_bar, tooltip_above, volume_flyout,
+    paint_content_dialog, paint_gif_panel, paint_gif_too_long_dialog, paint_tooltip, timeline_bar,
+    tooltip_above, volume_flyout,
 };
 
 /// Everything at rest.
@@ -66,8 +66,6 @@ fn timeline<'a>(dark: bool, scale_percent: u32) -> TimelineView<'a> {
         dark,
         accent: accent(dark),
         scale_percent,
-        hovered: false,
-        thumb: ControlState::Normal,
         focus: None,
         frames: &[],
         frames_opacity: 1.0,
@@ -98,13 +96,8 @@ fn timeline_pictures() {
     let hovered = timeline_bar(rect(24, 42, 656, 66), 600, 312, None);
     pictures(&r, "clip-timeline", Size { w: 680, h: 76 }, |p, dark| {
         let view = timeline(dark, 100);
-        paint_timeline_bar(p, &rest, &view);
-        let hover_view = TimelineView {
-            hovered: true,
-            thumb: ControlState::Hovered,
-            ..view
-        };
-        paint_timeline_bar(p, &hovered, &hover_view);
+        rest.paint_smooth(p, &view, 4.0, 6.0, [(ControlState::Normal, None); 2]);
+        hovered.paint_smooth(p, &view, 6.0, 7.0, [(ControlState::Normal, None); 2]);
     });
 }
 
@@ -128,18 +121,14 @@ fn timeline_tooltip_and_focus_pictures() {
     );
     let focused = timeline_bar(rect(24, 80, 656, 104), 2520, 720, None);
     pictures(&r, "clip-timeline-tip", size, |p, dark| {
-        let hovered = TimelineView {
-            hovered: true,
-            ..timeline(dark, 100)
-        };
-        paint_timeline_bar(p, &line, &hovered);
+        let view = timeline(dark, 100);
+        line.paint_smooth(p, &view, 6.0, 6.0, [(ControlState::Normal, None); 2]);
         paint_tooltip(p, &tip, dark, 100, 1.0);
         let focus_view = TimelineView {
-            hovered: false,
             focus: Some(ControlId::ClipTimeline),
-            ..hovered
+            ..view
         };
-        paint_timeline_bar(p, &focused, &focus_view);
+        focused.paint_smooth(p, &focus_view, 4.0, 6.0, [(ControlState::Normal, None); 2]);
     });
 }
 
@@ -154,7 +143,13 @@ fn timeline_at_its_start_shows_no_accent_outside_the_thumb() {
         for scale in [100u32, 150] {
             let b = paint_offscreen(&r, Size { w: 200, h: 60 }, |p| {
                 p.clear(mica(dark));
-                paint_timeline_bar(p, &line, &timeline(dark, scale));
+                line.paint_smooth(
+                    p,
+                    &timeline(dark, scale),
+                    4.0,
+                    6.0,
+                    [(ControlState::Normal, None); 2],
+                );
             });
             let radius = 10.0 * scale as f32 / 100.0 + 0.75;
             for (n, px) in b.bgra.as_chunks::<4>().0.iter().enumerate() {
@@ -190,7 +185,7 @@ fn trim_strip_pictures() {
             readouts: Some([("0:05.400", "frame 324"), ("0:19.333", "frame 1160")]),
             ..timeline(dark, 100)
         };
-        paint_timeline_bar(p, &strip, &view);
+        strip.paint_smooth(p, &view, 4.0, 6.0, [(ControlState::Normal, None); 2]);
     });
 }
 
@@ -207,7 +202,6 @@ fn trim_mode_pictures() {
     let trim = ClipBarState {
         playing: false,
         muted: false,
-        volume: 1.0,
         position_ms: 333,
         duration_ms: 30_000,
         trimming: true,
@@ -228,7 +222,7 @@ fn trim_mode_pictures() {
             readouts: Some([("0:00.000", "frame 0"), ("0:00.650", "frame 39")]),
             ..timeline(dark, 100)
         };
-        paint_timeline_bar(p, &strip, &view);
+        strip.paint_smooth(p, &view, 4.0, 6.0, [(ControlState::Normal, None); 2]);
         let look = look(dark, None, &backdrop);
         paint_clip_bar(p, &trim_bar, &trim, &look);
         paint_clip_bar(p, &busy_bar, &busy, &look);
@@ -239,7 +233,6 @@ fn paused_clip() -> ClipBarState {
     ClipBarState {
         playing: false,
         muted: false,
-        volume: 0.72,
         position_ms: 12_400,
         duration_ms: 42_000,
         trimming: false,
@@ -284,7 +277,7 @@ fn clip_bar_pictures() {
     control(&mut play_bar.controls, ControlId::ClipDelete).state = ControlState::Hovered;
     let volume = control(&mut play_bar.controls, ControlId::ClipVolume);
     volume.state = ControlState::Pressed;
-    let flyout = volume_flyout(volume.rect, 100, playing.volume, false);
+    let flyout = volume_flyout(volume.rect, 100, 0.72, false);
     // Trimming with progress in place of the time and Apply disabled.
     let busy = ClipBarState {
         trimming: true,
@@ -297,7 +290,7 @@ fn clip_bar_pictures() {
         let normal = look(dark, None, &backdrop);
         paint_clip_bar(p, &pause_bar, &paused, &focused);
         paint_clip_bar(p, &play_bar, &playing, &normal);
-        paint_volume_flyout(p, &flyout, &normal);
+        flyout.paint_smooth(p, &normal, 6.0, None);
         paint_clip_bar(p, &busy_bar, &busy, &normal);
     });
 }
@@ -349,7 +342,7 @@ fn clip_bar_picture_at_150_percent() {
         let normal = look(true, None, &backdrop);
         paint_clip_bar(p, &pause_bar, &paused, &focused);
         paint_clip_bar(p, &play_bar, &playing, &normal);
-        paint_volume_flyout(p, &flyout, &normal);
+        flyout.paint_smooth(p, &normal, 6.0, None);
     });
     assert_picture("clip-bar-150-dark", &picture);
 }

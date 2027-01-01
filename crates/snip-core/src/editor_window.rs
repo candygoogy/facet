@@ -1366,12 +1366,7 @@ impl Editor {
     }
 
     /// Opens an editor window on `picture` (the corner card's, shared, not copied), with
-    /// `file` the file it was saved to, if any, and the default options.
-    pub fn open(picture: Arc<Bitmap>, file: Option<PathBuf>) -> Result<Editor, WinError> {
-        Editor::open_with(picture, file, EditorOptions::default())
-    }
-
-    /// [`Editor::open`] with `options`.
+    /// `file` the file it was saved to, if any.
     pub fn open_with(
         picture: Arc<Bitmap>,
         file: Option<PathBuf>,
@@ -4360,7 +4355,7 @@ impl State {
             for c in chips {
                 p.clip(RectF::from(grow(c.rect, reach)), |p| {
                     p.opacity_within(chip_layer(c, reach), 0.0, |p| {
-                        paint_chip_with(p, c, None, dark, accent, backdrop, None, &[]);
+                        paint_chip_with(p, c, None, dark, accent, backdrop, &[]);
                     });
                 });
             }
@@ -7235,7 +7230,7 @@ impl State {
         {
             let place = self.words_view(origin);
             return lines
-                .changed_with_hover(a.selected, b.selected, a.hovered, b.hovered)
+                .changed(a.selected, b.selected, a.hovered, b.hovered)
                 .into_iter()
                 .filter_map(|band| {
                     grow(place.to_target(band), TEXT_LAYER_REACH_PX).intersect(&canvas)
@@ -8629,7 +8624,7 @@ impl State {
             }
             self.spot_outline(p, spot_time);
             let edge = framing.map_or_else(|| RectF::from(shown_px), |pos| pos.sheet);
-            paint_picture_edge_faded(p, edge, 1.0 - fade, self.dark, self.scale);
+            paint_picture_edge_faded(p, edge, 1.0 - fade, self.scale);
             // The whole picture round the part kept, dimmed, with its own shadow and edge:
             // one layer at the fade's opacity, so that over the part kept only the dim
             // changes.
@@ -8648,7 +8643,7 @@ impl State {
                 p.opacity_within(RectF::from(bounds), k, |p| {
                     paint_picture_shadow(p, canvas, whole_px, 1.0, self.dark, self.scale);
                     paint_part(p, whole_list, full, whole, filters);
-                    paint_picture_edge_faded(p, whole_px, 1.0, self.dark, self.scale);
+                    paint_picture_edge_faded(p, whole_px, 1.0, self.scale);
                     paint_crop_with(p, whole_px, c, self.scale, dim_only);
                 });
             }
@@ -8676,7 +8671,7 @@ impl State {
             // while it fades, opaque once in.
             let chip = |p: &mut Painter<'_>, c: &Chip, hovered: Option<ControlId>| {
                 let (dark, accent) = (self.dark, self.accent);
-                paint_chip_with(p, c, hovered, dark, accent, &self.backdrop, None, fades);
+                paint_chip_with(p, c, hovered, dark, accent, &self.backdrop, fades);
             };
             // Each layer no larger than its chip paints (`chip_layer`), not the canvas.
             let reach = self.px(SHADOW_REACH_DIP);
@@ -13026,7 +13021,6 @@ mod tests {
     /// only; at once with Windows' "Animation effects" off.
     #[test]
     fn scan_text_s_highlights_and_chips_fade_in_and_out_round_themselves() {
-        use std::time::Instant;
         for on in [true, false] {
             let e = animated_editor_with_text(on);
             let (job, reply) = scan(&e);
@@ -13087,7 +13081,7 @@ mod tests {
             p.fill_rect(RectF::from(rect(0, 0, 320, 360)), [0xf0, 0xf0, 0xf0, 0xff]);
             let hovered = Some(c.copy.id);
             let chip = |p: &mut Painter<'_>| {
-                paint_chip_with(p, c, hovered, dark, s.accent, &s.backdrop, None, &[]);
+                paint_chip_with(p, c, hovered, dark, s.accent, &s.backdrop, &[]);
             };
             match layer {
                 Some(layer) => p.opacity_within(layer, opacity, chip),
@@ -13693,7 +13687,6 @@ mod tests {
     #[test]
     fn the_picker_s_bar_enters_and_leaves_as_a_bar() {
         use ControlId::*;
-        use std::time::{Duration, Instant};
         let e = animated_editor(true);
         let opened = Instant::now();
         let close = opened + Duration::from_millis(367);
@@ -13764,7 +13757,6 @@ mod tests {
     #[test]
     fn the_picker_s_format_menu_unrolls_and_fades_out_as_a_menu() {
         use ControlId::*;
-        use std::time::Instant;
         for on in [true, false] {
             let e = animated_editor(on);
             // Even when painting finishes after the fade, the next frame
@@ -13813,7 +13805,6 @@ mod tests {
     /// acrylic went before its fade began); at once with Windows' "Animation effects" off.
     #[test]
     fn a_closed_flyout_fades_out_before_its_acrylic_goes() {
-        use std::time::Instant;
         for (on, settled) in [(true, false), (true, true), (false, false)] {
             let e = animated_editor(on);
             let start = Instant::now();
@@ -13856,7 +13847,6 @@ mod tests {
     /// over 83 ms as a button into a new look; the row shows at once with the window.
     #[test]
     fn the_command_row_turns_into_the_crop_bar_with_the_bar_s_motion() {
-        use std::time::Instant;
         let e = animated_editor(true);
         {
             let mut s = e.state.borrow_mut();
@@ -14293,7 +14283,6 @@ mod tests {
     /// before taking focus and cancels pending work on close.
     #[test]
     fn editor_over_full_screen_game_uses_helper_and_cancels_on_close() {
-        use std::cell::Cell;
         const GAME: isize = 0x2001;
         const OTHER: isize = 0x2002;
         thread_local! {
@@ -14488,7 +14477,6 @@ mod tests {
     }
 
     fn check_foreign_switch_and_stale_reply() {
-        use std::cell::Cell;
         const GAME: isize = 0x5555;
         const FOREIGN: isize = 0x6666;
         thread_local! {
@@ -14704,7 +14692,6 @@ mod tests {
     /// foreground lookup returned null. A different window after show blocks takeover.
     #[test]
     fn editor_full_screen_verdict_binds_exact_hwnd_and_rejects_zero_race() {
-        use std::cell::Cell;
         const GAME: isize = 0x2001;
         const OTHER: isize = 0x2002;
         const EDITOR: isize = 0x2003;

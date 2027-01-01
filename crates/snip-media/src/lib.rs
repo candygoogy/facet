@@ -40,8 +40,8 @@ pub use encoder::{
 #[doc(hidden)]
 pub use finish::{FinishStep, TableSample, TableTrack, finish_in_place_until, plain_tables};
 pub use gif_export::{
-    GifOptions, GifSizes, estimate_gif_bytes, estimate_gif_sizes, export_gif, export_gif_to,
-    release_gif_device, strip_thumbnails,
+    GifOptions, GifSizes, estimate_gif_sizes, export_gif, export_gif_to, release_gif_device,
+    strip_thumbnails,
 };
 pub use player::{Player, PlayerSnapshot};
 pub use recorder::{Armed, MIN_FREE_BYTES, Recorder, RecorderHooks, Summary, THUMBNAIL_MAX};

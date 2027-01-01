@@ -45,34 +45,8 @@ pub struct Failure {
     pub reason: String,
 }
 
-/// Checks every package in `metadata_json` (the output of
-/// `cargo metadata --format-version 1`) against `allow`.
-///
+/// Checks each dependency in the parsed output of `cargo metadata` against `allow`.
 /// Workspace members are skipped: they are this project's own crates, not dependencies.
-/// Returns `name version` of each failing package, or a single message if the metadata
-/// cannot be read.
-pub fn check(metadata_json: &str, allow: &[&str]) -> Result<(), Vec<String>> {
-    match failures(metadata_json, allow) {
-        Ok(failed) if failed.is_empty() => Ok(()),
-        Ok(failed) => Err(failed
-            .into_iter()
-            .map(|f| format!("{} {}", f.name, f.version))
-            .collect()),
-        Err(message) => Err(vec![message]),
-    }
-}
-
-/// Like [`check`], but returns each failing package with its licence and the reason.
-///
-/// The outer `Err` means the metadata itself could not be read.
-pub fn failures(metadata_json: &str, allow: &[&str]) -> Result<Vec<Failure>, String> {
-    let metadata: Value = serde_json::from_str(metadata_json)
-        .map_err(|e| format!("cargo metadata output is not valid JSON: {e}"))?;
-    failures_in_value(&metadata, allow)
-}
-
-/// Like [`failures`], operating on an already-parsed `cargo metadata` JSON value so callers
-/// that run multiple metadata checks avoid parsing the metadata DOM twice.
 pub fn failures_in_value(metadata: &Value, allow: &[&str]) -> Result<Vec<Failure>, String> {
     let packages = metadata
         .get("packages")

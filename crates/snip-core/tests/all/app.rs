@@ -347,7 +347,6 @@ fn the_always_switch_registers_snip_and_switching_off_puts_everything_back() {
     sb.write(base);
     app.on_settings_file_changed();
     assert_eq!(*store.0.lock().unwrap(), start);
-    drop(app);
 }
 
 #[test]
@@ -372,7 +371,6 @@ fn turning_print_screen_off_restores_the_setting() {
         ),
         None
     );
-    drop(app);
 }
 
 #[test]
@@ -745,7 +743,6 @@ fn a_fresh_install_takes_nothing_until_first_run_is_done() {
     assert!(journal.iter().any(|id| id == "startup"), "{journal:?}");
     app.on_command(Command::Start);
     assert_eq!(launches.asked().len(), 2, "no page once first run is done");
-    drop(app);
 }
 
 /// The user's own file (a comment, their lines, no `[general]`): keys and Windows settings
@@ -795,7 +792,6 @@ fn an_existing_install_keeps_its_keys_and_gains_the_key_once() {
             "{tag}"
         );
         assert_eq!(launches.asked(), [], "{tag}");
-        drop(app);
     }
 }
 
@@ -887,7 +883,6 @@ fn first_run_follows_the_file_as_it_was_at_start() {
             "{name}: {journal:?}"
         );
         assert_eq!(sb.file().as_deref(), row.after.or(row.file), "{name}");
-        drop(app);
     }
 }
 
@@ -919,7 +914,6 @@ fn a_key_core_writes_before_done_keeps_first_run_not_done() {
     );
     assert_eq!(launches.asked(), [UiWindow::FirstRun, UiWindow::FirstRun]);
     assert_eq!(sb.journal(), Vec::<String>::new());
-    drop(app);
 }
 
 /// Once done, a file written again without the key (by hand, by the end-to-end harness)
@@ -943,7 +937,6 @@ fn first_run_stays_done_when_the_key_goes() {
         store.read(PRINT_SCREEN_KEY, PRINT_SCREEN_VALUE).as_deref(),
         Some("0")
     );
-    drop(app);
 }
 
 // ---------- Recording ----------
@@ -1189,7 +1182,6 @@ fn the_display_is_held_on_while_a_recording_runs() {
     helper.exits(0xC000_0005);
     assert!(pump_until(&mut app, Duration::from_secs(3), |a| !a.recording()));
     assert_eq!(held(), [true, false, true, false, true, false]);
-    drop(app);
 }
 
 #[test]

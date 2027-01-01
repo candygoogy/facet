@@ -78,12 +78,8 @@ pub trait Helper: Send + Sync {
     fn status(&self) -> Option<State>;
     /// Cancels the running job: `Cancelled` when accepted, else its state.
     fn cancel(&self) -> Option<State>;
-    /// How the last job ended.
-    fn last(&self) -> Option<State>;
     /// The last job with any offer it left in place.
-    fn snapshot(&self) -> Option<Snapshot> {
-        self.last().map(Snapshot::from)
-    }
+    fn snapshot(&self) -> Option<Snapshot>;
     /// When GitHub was last asked, in seconds since 1970.
     fn last_checked(&self) -> Option<u64>;
     /// Now, in seconds since 1970.
@@ -121,10 +117,6 @@ impl Helper for FacetUpdate {
 
     fn cancel(&self) -> Option<State> {
         snip_update::cancel().ok()
-    }
-
-    fn last(&self) -> Option<State> {
-        snip_update::last()
     }
 
     fn snapshot(&self) -> Option<Snapshot> {

@@ -5,16 +5,15 @@ set -euo pipefail
 fail() { echo "sign-release: $*" >&2; exit 1; }
 mode=sign
 case ${1:-} in
-    --download|--dry-run|--publish) mode=$1; shift ;;
+    --download|--publish) mode=$1; shift ;;
 esac
-usage="usage: sign-release.sh --download X.Y.Z [folder] | sign-release.sh [--dry-run|--publish] X.Y.Z <folder>"
+usage="usage: sign-release.sh --download X.Y.Z [folder] | sign-release.sh [--publish] X.Y.Z <folder>"
 version=${1:?$usage}
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "$version isn't X.Y.Z"
 [[ $# = 2 || ($mode = --download && $# = 1) ]] || fail "$usage"
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 export GH_HOST=github.com
 repo=candygoogy/facet
-[ "${FACET_REPO:-$repo}" = "$repo" ] || fail "Facet releases require $repo"
 tag=v$version
 installer=facet-setup-$version.exe
 commit=$(git -C "$here" rev-parse --verify HEAD)
@@ -161,8 +160,6 @@ if [[ $mode = --publish ]]; then
     [[ $remote = "$initial" ]] || fail "draft changed during verification"
     gh api "repos/$repo/releases/$id" --method PATCH --field draft=false --silent
     echo "sign-release: published $tag"
-elif [[ $mode = --dry-run ]]; then
-    echo "sign-release: dry run. Signed locally, nothing uploaded."
 else
     if [[ ${#existing[@]} = 0 ]]; then
         check_draft

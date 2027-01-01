@@ -25,7 +25,7 @@ fn layout() -> Layout {
     ];
     match Layout::new(monitors) {
         Ok(layout) => layout,
-        Err(e) => unreachable!("fixed layout is valid: {e}"),
+        Err(e) => unreachable!("fixed layout is valid: {e:?}"),
     }
 }
 

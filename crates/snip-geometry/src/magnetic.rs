@@ -44,21 +44,6 @@ pub struct SnapResult {
     pub y: Option<i32>,
 }
 
-impl SnapResult {
-    /// True when neither axis snapped.
-    pub fn is_empty(self) -> bool {
-        self.x.is_none() && self.y.is_none()
-    }
-
-    /// Applies any snapped coordinates onto `p`.
-    pub fn apply(self, p: Point) -> Point {
-        Point {
-            x: self.x.unwrap_or(p.x),
-            y: self.y.unwrap_or(p.y),
-        }
-    }
-}
-
 /// Approximate perceptual luma (`0..=255`) of a BGRA pixel (`[b, g, r, a]`).
 #[inline]
 pub fn luma_bgra(bgra: [u8; 4]) -> u8 {
@@ -66,32 +51,6 @@ pub fn luma_bgra(bgra: [u8; 4]) -> u8 {
     let g = u32::from(bgra[1]);
     let r = u32::from(bgra[2]);
     ((54 * r + 183 * g + 19 * b + 128) >> 8).min(255) as u8
-}
-
-/// Snaps the moving corner (`moving`) of a rectangular selection anchored at `anchor`
-/// independently on X and Y within `reach_px` (clamped to at least 1 px).
-///
-/// Delegates to [`snap_edges`] using the full spans between `anchor` and `moving` on each axis.
-pub fn snap_corner(
-    anchor: Point,
-    moving: Point,
-    reach_px: i32,
-    sample_len_px: i32,
-    window_rects: &[Rect],
-    sample_luma: impl Fn(i32, i32) -> Option<u8>,
-) -> SnapResult {
-    let x_span = (anchor.y.min(moving.y), anchor.y.max(moving.y));
-    let y_span = (anchor.x.min(moving.x), anchor.x.max(moving.x));
-    snap_edges(
-        anchor,
-        moving,
-        x_span,
-        y_span,
-        reach_px,
-        sample_len_px,
-        window_rects,
-        sample_luma,
-    )
 }
 
 /// Which axes [`snap_edges_on`] looks for an edge on.
@@ -130,36 +89,8 @@ impl SnapAxes {
 ///
 /// For a thin 1–2 px border whose inner and outer steps both qualify within `reach_px`, the
 /// outer step wins so the border stays inside the captured rectangle.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "pure geometry snap entry point with explicit orthogonal edge spans"
-)]
-pub fn snap_edges(
-    anchor: Point,
-    moving: Point,
-    x_span: (i32, i32),
-    y_span: (i32, i32),
-    reach_px: i32,
-    sample_len_px: i32,
-    window_rects: &[Rect],
-    sample_luma: impl Fn(i32, i32) -> Option<u8>,
-) -> SnapResult {
-    snap_edges_on(
-        SnapAxes::BOTH,
-        anchor,
-        moving,
-        x_span,
-        y_span,
-        reach_px,
-        sample_len_px,
-        window_rects,
-        sample_luma,
-    )
-}
-
-/// [`snap_edges`] on the axes `axes` names only: an axis left out is not searched (no window
-/// edge visited, no brightness sampled) and stays `None`. The other axis snaps exactly as
-/// [`snap_edges`] snaps it.
+///
+/// An axis left out of `axes` stays `None` without visiting window edges or sampling brightness.
 #[allow(
     clippy::too_many_arguments,
     reason = "pure geometry snap entry point with explicit orthogonal edge spans"
@@ -232,21 +163,6 @@ pub struct StartSnapResult {
     pub dir_x: i8,
     /// Vertical direction the element extends from `y` (`+1` down, `-1` up, `0` both).
     pub dir_y: i8,
-}
-
-impl StartSnapResult {
-    /// True when neither axis snapped.
-    pub fn is_empty(self) -> bool {
-        self.x.is_none() && self.y.is_none()
-    }
-
-    /// Applies any snapped coordinates onto `p`.
-    pub fn apply(self, p: Point) -> Point {
-        Point {
-            x: self.x.unwrap_or(p.x),
-            y: self.y.unwrap_or(p.y),
-        }
-    }
 }
 
 /// A contrast edge found near a start point along one axis.
@@ -1113,6 +1029,28 @@ mod tests {
     use super::*;
     use crate::fixtures::{point as pt, rect};
 
+    fn snap_corner(
+        anchor: Point,
+        moving: Point,
+        reach_px: i32,
+        sample_len_px: i32,
+        window_rects: &[Rect],
+        sample_luma: impl Fn(i32, i32) -> Option<u8>,
+    ) -> SnapResult {
+        let x_span = (anchor.y.min(moving.y), anchor.y.max(moving.y));
+        let y_span = (anchor.x.min(moving.x), anchor.x.max(moving.x));
+        snap_edges_on(
+            SnapAxes::BOTH,
+            anchor,
+            moving,
+            x_span,
+            y_span,
+            reach_px,
+            sample_len_px,
+            window_rects,
+            sample_luma,
+        )
+    }
     fn image(
         width: i32,
         height: i32,
@@ -1143,7 +1081,7 @@ mod tests {
             }
         );
         assert_eq!(
-            Rect::from_points(pt(100, 100), res.apply(pt(495, 395))),
+            Rect::from_points(pt(100, 100), pt(res.x.unwrap(), res.y.unwrap())),
             win
         );
 
@@ -1353,7 +1291,8 @@ mod tests {
             let on_line = y == 200 && (100..=500).contains(&x) && !(280..=320).contains(&x);
             if on_line { 242 } else { 255 }
         });
-        let res = snap_edges(
+        let res = snap_edges_on(
+            SnapAxes::BOTH,
             pt(100, 400),
             pt(300, 203),
             (203, 400),
@@ -1450,7 +1389,8 @@ mod tests {
                 if (198..=203).contains(&x) { 30 } else { 240 }
             },
         );
-        let right = snap_edges(
+        let right = snap_edges_on(
+            SnapAxes::BOTH,
             pt(100, 100),
             pt(200, 200),
             (100, 200),
@@ -1461,7 +1401,8 @@ mod tests {
             luma_sym,
         );
         assert_eq!(right.x, Some(203));
-        let left = snap_edges(
+        let left = snap_edges_on(
+            SnapAxes::BOTH,
             pt(300, 100),
             pt(200, 200),
             (100, 200),
@@ -1492,7 +1433,7 @@ mod tests {
 
     #[test]
     fn magnetic_handles_extreme_coordinates_and_exact_coherence_boundary() {
-        // Extreme i32 coordinates must never panic or overflow in snap_edges / snap_start_point / SnapGate.
+        // Extreme i32 coordinates must never panic or overflow in snap_edges_on / snap_start_point / SnapGate.
         assert_eq!(
             snap_corner(
                 pt(i32::MIN, i32::MIN),
@@ -1529,7 +1470,8 @@ mod tests {
                 Some(if in_hit && x <= 200 { 30 } else { 240 })
             }
         };
-        let pass = snap_edges(
+        let pass = snap_edges_on(
+            SnapAxes::BOTH,
             pt(100, 173),
             pt(199, 200),
             (173, 200),
@@ -1540,7 +1482,8 @@ mod tests {
             make_luma(17),
         );
         assert_eq!(pass.x, Some(200));
-        let fail = snap_edges(
+        let fail = snap_edges_on(
+            SnapAxes::BOTH,
             pt(100, 173),
             pt(199, 200),
             (173, 200),
@@ -1606,7 +1549,7 @@ mod tests {
 
     /// Replays every resize handle across window borders, card edges and hairlines, with
     /// and without a ready picture and with each axis held by a guide or free: searching
-    /// only the axes the overlay keeps gives exactly the edges [`snap_edges`] gives on them,
+    /// only the axes the overlay keeps gives the same edges as searching both,
     /// with fewer brightness samples.
     #[test]
     fn snapping_only_the_wanted_axes_matches_both_with_fewer_samples() {
@@ -1665,7 +1608,17 @@ mod tests {
                         handle_drag(handle, original, start, raw);
                     // Guides change the requested axes, never the reference drag.
                     samples.set(0);
-                    let both = snap_edges(anchor, moving, x_span, y_span, 6, 28, &windows, luma);
+                    let both = snap_edges_on(
+                        SnapAxes::BOTH,
+                        anchor,
+                        moving,
+                        x_span,
+                        y_span,
+                        6,
+                        28,
+                        &windows,
+                        luma,
+                    );
                     let reference_samples = samples.get();
                     for (held_x, held_y) in [(false, false), (true, false), (false, true)] {
                         let axes = SnapAxes {

@@ -519,16 +519,6 @@ impl GameHudClock {
         }
     }
 
-    /// Whether the HUD stays visible as a corner dot while recording (`Indicator` mode).
-    pub fn keep_dot(&self) -> bool {
-        self.keep_dot
-    }
-
-    /// Whether animations are enabled.
-    pub fn animate(&self) -> bool {
-        self.animate
-    }
-
     /// End motion immediately when effects turn off, without replaying it on re-enable.
     pub fn set_animate(&mut self, on: bool, now: Instant) {
         if self.animate == on {

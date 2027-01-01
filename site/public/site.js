@@ -595,7 +595,7 @@ all('.showcase,.results,.key').forEach(element => reveal.observe(element));
 
 // An explanation is a layer over the example. Opening it never changes the
 // selection, moves the picture or sends focus to another part of the page.
-function explain(section, pause) {
+function explain(section) {
   const button = section.querySelector('.inspect');
   const panel = section.querySelector('.caption');
   const steps = panel.querySelectorAll(':scope > div > span');
@@ -609,7 +609,6 @@ function explain(section, pause) {
   }
   function toggle(open) {
     if (open) {
-      pause?.();
       show(0);
     } else {
       delete section.dataset.step;

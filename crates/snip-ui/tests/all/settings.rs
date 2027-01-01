@@ -560,7 +560,7 @@ extra_screenshot = \"F9\"
     )
     .unwrap();
     click(cx, setting_selector("shortcuts.extra_screenshot.keys"));
-    keys.press(cx, &[RecorderEvent::Backspace]);
+    keys.press(cx, &[RecorderEvent::KeyDown(0x08)]);
     assert_eq!(read(&path).shortcuts.extra_screenshot, None);
     assert_eq!(keys.ended.get(), 2);
 }
@@ -610,7 +610,7 @@ screenshot = \"Ctrl+Alt+F10\"
 screenshot = \"Ctrl+Alt+F11\"
 ";
     std::fs::write(&path, meanwhile).unwrap();
-    keys.press(cx, &[RecorderEvent::Escape]);
+    keys.press(cx, &[RecorderEvent::KeyDown(0x1B)]);
 
     assert_eq!(keys.ended.get(), 1, "Esc stops listening");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), meanwhile);
@@ -780,7 +780,6 @@ fn wheel(cx: &mut VisualTestContext, delta: ScrollDelta) {
 /// the last ("Change" and "…" on the folder card).
 #[gpui::test]
 fn tab_after_scrolling_away_always_shows_its_control(cx: &mut TestAppContext) {
-    use gpui::{ScrollDelta, ScrollEvent, point};
     cx.update(snip_ui::init_keyboard);
     for (page, row) in [
         (Page::Screenshots, "screenshots.quick_markup"),
@@ -1583,7 +1582,7 @@ fn the_pin_clipboard_key_starts_unset_and_a_set_key_turns_it_on(cx: &mut TestApp
     );
     assert!(s.take_pin_clipboard_key, "a set key turns its switch on");
     click(cx, setting_selector("shortcuts.pin_clipboard.keys"));
-    keys.press(cx, &[RecorderEvent::Backspace]);
+    keys.press(cx, &[RecorderEvent::KeyDown(0x08)]);
     let s = read(&path).shortcuts;
     assert_eq!(s.pin_clipboard, None);
     assert!(!s.take_pin_clipboard_key);
@@ -1616,7 +1615,6 @@ fn a_touchpad_scrolls_away_from_the_focused_row(cx: &mut TestAppContext) {
 }
 
 fn touchpad_leaves_the_focused_row(cx: &mut TestAppContext, row_name: &str, reduce: bool) {
-    use gpui::{ScrollDelta, ScrollEvent, point};
     cx.update(snip_ui::init_keyboard);
     let mut wrong = Vec::new();
     for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {

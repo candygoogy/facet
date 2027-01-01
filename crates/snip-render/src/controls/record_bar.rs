@@ -345,15 +345,9 @@ pub fn paint_border(p: &mut Painter<'_>, rect: Rect, scale_percent: u32, accent:
     p.stroke_round_rect(r.grow(-w - 0.5), inner, 1.0, fade(HAIRLINE_INSIDE, a));
 }
 
-/// The border's opacity (1.0 recording, 0.5 paused), `since_change` milliseconds after the
-/// last pause or resume (`None`: neither yet), blending evenly over 167 ms; at once with Windows'
-/// "Animation effects" off (`animate` false).
-pub fn border_opacity(paused: bool, since_change: Option<u64>, animate: bool) -> f32 {
-    let k = match since_change {
-        Some(t) if animate => (t as f32 / BORDER_FADE_MS as f32).min(1.0),
-        _ => 1.0,
-    };
-    if paused { 1.0 - 0.5 * k } else { 0.5 + 0.5 * k }
+/// The compositor blends between the recording and paused opacities.
+pub fn border_opacity(paused: bool) -> f32 {
+    if paused { 0.5 } else { 1.0 }
 }
 
 fn control(id: ControlId, state: ControlState) -> Control {
@@ -1294,24 +1288,6 @@ fn blend(a: [u8; 4], b: [u8; 4], k: f32) -> [u8; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn motion_pass_pause_and_resume_fade_evenly() {
-        let elapsed = table::FAST_MS / 2;
-        let change = 0.5 * (elapsed as f32 / table::FAST_MS as f32);
-        assert_eq!(border_opacity(true, Some(elapsed), true), 1.0 - change);
-        assert_eq!(border_opacity(false, Some(elapsed), true), 0.5 + change);
-    }
-
-    #[test]
-    fn the_border_halves_while_paused() {
-        assert_eq!(border_opacity(false, None, true), 1.0);
-        assert_eq!(border_opacity(true, Some(250), true), 0.5);
-        assert_eq!(border_opacity(true, Some(0), true), 1.0);
-        assert_eq!(border_opacity(true, Some(0), false), 0.5);
-        let mid = border_opacity(false, Some(100), true);
-        assert!(mid > 0.5 && mid < 1.0, "{mid}");
-    }
 
     /// The level line reads peaks in decibels from -50 dBFS, follows a louder peak fast
     /// and a quieter one slowly, and without Windows' animations jumps to the level.

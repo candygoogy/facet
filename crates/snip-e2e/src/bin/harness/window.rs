@@ -563,7 +563,7 @@ impl WindowRig<'_> {
                         .iter()
                         .filter(|p| {
                             p.file_name()
-                                .is_some_and(|n| is_screenshot_name(&n.to_string_lossy(), "png"))
+                                .is_some_and(|n| is_screenshot_name(&n.to_string_lossy()))
                         })
                         .count()
                         >= press
@@ -578,7 +578,7 @@ impl WindowRig<'_> {
             .into_iter()
             .filter(|p| {
                 p.file_name()
-                    .is_some_and(|n| is_screenshot_name(&n.to_string_lossy(), "png"))
+                    .is_some_and(|n| is_screenshot_name(&n.to_string_lossy()))
             })
             .collect();
         clean_screenshots(&self.ctx.shots);

@@ -1397,7 +1397,7 @@ pub(crate) struct PreviewLayers {
 ///
 /// Coordinates are physical pixels; pixel `(x, y)` covers `x..x+1`, `y..y+1`, so a crisp
 /// 1-pixel stroke lies on half-pixel coordinates. Colours are `[b, g, r, a]` with straight
-/// (not premultiplied) alpha, as [`snip_win::accent_color`] gives them.
+/// (not premultiplied) alpha.
 ///
 /// Drawing calls do not fail one by one: errors are collected and returned by
 /// [`Painter::finish`].
@@ -1817,13 +1817,6 @@ impl<'a> Painter<'a> {
         };
     }
 
-    /// Several open [`Painter::polyline`]s stroked as one shape: where they overlap they are
-    /// painted once, so a see-through colour does not darken there.
-    pub fn polylines(&mut self, lines: &[&[PointF]], width: f32, bgra: [u8; 4]) {
-        let style = self.target.res.round.clone();
-        self.stroke_path(lines, width, bgra, false, &style);
-    }
-
     /// Lines through `points` dashed by `dashes`, as [`Painter::polyline`] but with mitred
     /// joins (bevelled where sharp). The pattern starts at the first point.
     pub fn polyline_dashed(
@@ -1946,8 +1939,7 @@ impl<'a> Painter<'a> {
         };
     }
 
-    /// Fills `outer` except inside the rectangle `hole`, with up to four rectangles: what
-    /// [`Painter::fill_with_hole`] paints for a rectangular hole, without building a
+    /// Fills `outer` around the rectangle `hole` with up to four rectangles, avoiding a
     /// geometry the size of `outer` (which Direct2D's hardware path fills slowly: about
     /// 2 ms a frame at 4K, measured 2026-11-22). Both should lie on whole pixels; the hole
     /// may reach past `outer`.
@@ -1986,44 +1978,6 @@ impl<'a> Painter<'a> {
             if r.left < r.right && r.top < r.bottom {
                 self.fill_rect(r, bgra);
             }
-        }
-    }
-
-    /// Fills `outer` except inside the polygon `hole` (even-odd: where they overlap stays
-    /// unpainted). With fewer than three hole points it fills all of `outer`.
-    pub fn fill_with_hole(&mut self, outer: RectF, hole: &[PointF], bgra: [u8; 4]) {
-        self.set_color(bgra);
-        let corners = [
-            vec2!(outer.left, outer.top),
-            vec2!(outer.right, outer.top),
-            vec2!(outer.right, outer.bottom),
-            vec2!(outer.left, outer.bottom),
-        ];
-        let res = &self.target.res;
-        // SAFETY: the geometry is filled and closed before it is drawn; the point arrays
-        // outlive the calls that read them.
-        let drawn = unsafe {
-            res.factory.CreatePathGeometry().and_then(|geometry| {
-                let sink = geometry.Open()?;
-                sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
-                sink.BeginFigure(corners[0], D2D1_FIGURE_BEGIN_FILLED);
-                sink.AddLines(&corners[1..]);
-                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                if let [first, rest @ ..] = hole
-                    && rest.len() >= 2
-                {
-                    sink.BeginFigure(vec2!(first.x, first.y), D2D1_FIGURE_BEGIN_FILLED);
-                    add_lines_chunked(&sink, rest);
-                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                }
-                sink.Close()?;
-                res.ctx
-                    .FillGeometry(&geometry, &res.brush, None::<&ID2D1Brush>);
-                Ok(())
-            })
-        };
-        if let Err(e) = drawn {
-            self.fail(win("render: fill_with_hole")(e));
         }
     }
 
@@ -2121,7 +2075,7 @@ impl<'a> Painter<'a> {
         }
     }
 
-    /// Fills `monitor` except inside the polygon `hole` (even-odd, as [`Painter::fill_with_hole`])
+    /// Fills `monitor` except inside the polygon `hole` (even-odd)
     /// using the Studio Vignette radial scrim aligned to `monitor`.
     pub fn fill_vignette_with_hole(
         &mut self,
@@ -2263,7 +2217,7 @@ impl<'a> Painter<'a> {
     ///
     /// When `dest` has the size of `src`, pixels are copied unchanged (nearest neighbour);
     /// otherwise they are scaled with high-quality cubic filtering. An image of another
-    /// device (from before [`crate::Renderer::recover`]) is skipped and reported by
+    /// device (from before [`crate::Renderer::recover_if_lost`]) is skipped and reported by
     /// [`Painter::finish`].
     pub fn bitmap(&mut self, image: &Image, src: Rect, dest: RectF) {
         self.draw_image_part(image, src, dest, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
@@ -3259,7 +3213,7 @@ mod tests {
     fn scrubbing_trim_keeps_the_labels_and_fits_one_frame_of_readouts() {
         use crate::controls::{
             ClipBarState, ClipLook, ControlState, Motion, TimelineView, clip_bar, format_exact,
-            paint_clip_bar, paint_timeline_bar, timeline_bar,
+            paint_clip_bar, timeline_bar,
         };
         let r = Renderer::new(Backend::Software).unwrap();
         let mut t = r.offscreen(Size { w: 800, h: 220 }).unwrap();
@@ -3276,7 +3230,6 @@ mod tests {
             let state = ClipBarState {
                 playing: false,
                 muted: false,
-                volume: 1.0,
                 position_ms: i * 17,
                 duration_ms: 10_000,
                 trimming: true,
@@ -3294,15 +3247,12 @@ mod tests {
             let bar = clip_bar(area, 100, &state);
             paint_clip_bar(p, &bar, &state, &look);
             let strip = timeline_bar(area.translate(0, -70), 600, i, Some((i, 599)));
-            paint_timeline_bar(
+            strip.paint_smooth(
                 p,
-                &strip,
                 &TimelineView {
                     dark: true,
                     accent: look.accent,
                     scale_percent: 100,
-                    hovered: false,
-                    thumb: ControlState::Normal,
                     focus: None,
                     frames: &[],
                     frames_opacity: 1.0,
@@ -3311,6 +3261,9 @@ mod tests {
                         ("0:09.983", "frame 599"),
                     ]),
                 },
+                4.0,
+                6.0,
+                [(ControlState::Normal, None); 2],
             );
         };
         paint(&mut p, 0);

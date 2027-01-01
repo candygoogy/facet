@@ -12,7 +12,6 @@ use crate::painter::Painter;
 
 /// The accent's opacity over a word, over a hovered word, and over the selected words,
 /// 0 to 255.
-// TODO(F8 observe): Snipping Tool's text highlight; snip's own strengths.
 const WORD_ALPHA: u8 = 0x40;
 /// Lighter resting accent tint over each recognised word in Text extractor mode: its lines
 /// are already cut out undimmed, and this signals selectability on dark backgrounds too.
@@ -29,7 +28,7 @@ const EDGE_PX: f32 = 1.0;
 /// The selected words, first and last, inclusive.
 pub type WordRange = (WordIndex, WordIndex);
 
-/// What [`paint_text_layer`] and [`WordLines::changed`] need of a scan's words, worked out
+/// What [`paint_text_layer_faded`] and [`WordLines::changed`] need of a scan's words, worked out
 /// once per scan ([`WordLines::of`]): each line's word count and bounds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WordLines {
@@ -73,18 +72,11 @@ impl WordLines {
         self.bounds().reduce(|a, b| a.union(&b))
     }
 
-    /// Where the highlights differ between the selection `a` and the selection `b`, in
-    /// picture pixels: the bounds of each run of neighbouring lines whose selected words
-    /// differ. Other lines look the same under both. Empty when nothing differs.
-    pub fn changed(&self, a: Option<WordRange>, b: Option<WordRange>) -> Vec<RectF> {
-        self.changed_with_hover(a, b, None, None)
-    }
-
     /// Where the highlights differ between `(a, hovered_a)` and `(b, hovered_b)`, in picture
     /// pixels: the bounds of each run of neighbouring lines whose selected words or hovered
     /// unselected word differ. Other lines look the same under both. Empty when nothing
     /// differs.
-    pub fn changed_with_hover(
+    pub fn changed(
         &self,
         a: Option<WordRange>,
         b: Option<WordRange>,
@@ -112,7 +104,7 @@ impl WordLines {
     }
 }
 
-/// Scan text's highlights as they show ([`paint_text_layer`]): the words, their lines, the
+/// Scan text's highlights as they show ([`paint_text_layer_faded`]): the words, their lines, the
 /// selection and where the read picture's top-left lies. Kept, shared, while they fade in
 /// and out ([`crate::TIP`]); cloning one copies no words. Two are equal when they show the
 /// same words (by their [`Arc`]s) the same way.
@@ -191,24 +183,11 @@ fn meets(a: &RectF, b: &RectF) -> bool {
     a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
 }
 
-/// Paints the words of `r` (in picture pixels, placed by `view`; `lines` is
-/// [`WordLines::of`] them) in `accent` (`[b, g, r, a]`; its alpha is replaced): faint over
-/// each word outside `selected`, and over the words of `selected` (first and last word,
-/// inclusive) one stronger band per line, gaps between its words included. Only lines and
+/// Paints the words of `h` in picture pixels, placed by `view`, in `accent`
+/// (`[b, g, r, a]` with its alpha replaced). A faint tint covers each unselected
+/// word. Selected words get one stronger band per line, gaps included. Only lines and
 /// words that reach the painter's clip are painted.
-pub fn paint_text_layer(
-    p: &mut Painter<'_>,
-    r: &Recognised,
-    lines: &WordLines,
-    selected: Option<WordRange>,
-    view: ViewTransform,
-    accent: [u8; 4],
-) {
-    paint_text_highlights(p, r, lines, selected, None, view, accent, true, 1.0);
-}
-
-/// [`paint_text_layer`] at `opacity` (0.0 to 1.0), while the highlights fade in or out: no
-/// two of them overlap, so each is painted that much fainter, without a layer.
+/// Highlights never overlap, so they fade at `opacity` without a separate layer.
 pub fn paint_text_layer_faded(
     p: &mut Painter<'_>,
     h: &Highlights,
@@ -221,7 +200,7 @@ pub fn paint_text_layer_faded(
     );
 }
 
-/// [`paint_text_layer`] at `opacity`: with `faint` (Scan text), each unselected word gets
+/// [`paint_text_layer_faded`] at `opacity`: with `faint` (Scan text), each unselected word gets
 /// [`WORD_ALPHA`]; without `faint` (Text extractor, whose lines are already cut out undimmed),
 /// each unselected word gets the lighter [`EXTRACTOR_WORD_ALPHA`]. Any unselected word equal
 /// to `hovered` gets [`HOVER_ALPHA`].
@@ -310,6 +289,6 @@ pub(crate) fn paint_text_highlights(
     }
 }
 
-/// How far past a line's bounds the highlights [`paint_text_layer`] paints can change
+/// How far past a line's bounds the highlights [`paint_text_layer_faded`] paints can change
 /// pixels, in target pixels: grow a changed area ([`WordLines::changed`]) by it.
 pub const TEXT_LAYER_REACH_PX: i32 = RADIUS_PX as i32 + EDGE_PX as i32;

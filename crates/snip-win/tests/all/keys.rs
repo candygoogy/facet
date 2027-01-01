@@ -48,11 +48,15 @@ fn hook_sees_every_press() {
     let fired = Arc::new(AtomicU32::new(0));
     let counter = Arc::clone(&fired);
     let shortcut: Shortcut = "Ctrl+Alt+F9".parse().unwrap();
-    let hook = KeyboardHook::install(vec![(shortcut, Trigger::Screenshot)], move |e| {
-        if matches!(e, HookEvent::Trigger(Trigger::Screenshot, _)) {
-            counter.fetch_add(1, Ordering::SeqCst);
-        }
-    })
+    let hook = KeyboardHook::install_with_delay(
+        vec![(shortcut, Trigger::Screenshot)],
+        Arc::default(),
+        move |e| {
+            if matches!(e, HookEvent::Trigger(Trigger::Screenshot, _)) {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        },
+    )
     .unwrap();
     let press = [
         key(VK_LCONTROL, false),

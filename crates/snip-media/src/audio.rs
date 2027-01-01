@@ -416,11 +416,6 @@ impl AudioCapture {
         self.lanes[1].state
     }
 
-    /// The record bar's switches, live: opens a source turned on, closes one turned off.
-    pub fn set_enabled(&mut self, system_sound: bool, microphone: bool) {
-        self.set_enabled_at(system_sound, microphone, self.endpoints.now());
-    }
-
     pub(crate) fn set_enabled_at(&mut self, system_sound: bool, microphone: bool, at: Ticks) {
         let first = self.frame_of(at);
         let open_both =
@@ -689,20 +684,6 @@ impl AudioCapture {
             self.pending_losses.clear();
         }
     }
-}
-
-/// Sample-wise sum, clamped to -1.0..=1.0; as long as the longer input.
-pub fn mix(a: &[f32], b: &[f32]) -> Vec<f32> {
-    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
-    let mut out = Vec::with_capacity(long.len());
-    out.extend(
-        long[..short.len()]
-            .iter()
-            .zip(short)
-            .map(|(&l, &s)| (l + s).clamp(-1.0, 1.0)),
-    );
-    out.extend(long[short.len()..].iter().map(|&v| v.clamp(-1.0, 1.0)));
-    out
 }
 
 /// Clock time now: `QueryPerformanceCounter` in 100 ns units, the clock WASAPI packets and
@@ -1549,12 +1530,6 @@ mod tests {
     }
 
     #[test]
-    fn mix_sums_and_clamps() {
-        assert_eq!(mix(&[0.5, 0.9], &[0.25, 0.9]), vec![0.75, 1.0]);
-        assert_eq!(mix(&[0.1], &[0.1, 0.2, 0.3]), [0.2, 0.2, 0.3]);
-    }
-
-    #[test]
     fn read_returns_exact_sample_count_even_with_no_sources() {
         let (mut a, script) = working_sources(false, false);
         let s = read_at(&mut a, &script, TICKS_PER_SECOND);
@@ -1910,7 +1885,7 @@ mod tests {
         send_mic(&script, packet(1920, 480, 0.3));
         read_at(&mut a, &script, at(2400));
         assert_eq!(level.peak(), 0.3);
-        a.set_enabled(true, false);
+        a.set_enabled_at(true, false, a.endpoints.now());
         assert_eq!(level.peak(), 0.0);
     }
 
@@ -1928,7 +1903,7 @@ mod tests {
             }
             assert_eq!(read_at(&mut a, &script, at(480)), vec![0.75; 960]);
             script.clock.store(at(click), Ordering::SeqCst);
-            a.set_enabled(mute_mic, !mute_mic);
+            a.set_enabled_at(mute_mic, !mute_mic, a.endpoints.now());
             let mixed = read_at(&mut a, &script, at(click + 480));
             let (before, after) = mixed.split_at(delta as usize * 2);
             assert!(
@@ -1950,7 +1925,7 @@ mod tests {
         script.clock.store(at(1440), Ordering::SeqCst);
         a.set_enabled_at(false, false, at(720));
         assert_eq!(a.microphone_state(), AudioSourceState::Silent(Silent::Off));
-        a.set_enabled(false, true);
+        a.set_enabled_at(false, true, a.endpoints.now());
         send_mic(&script, packet(1440, 480, 0.125));
         let samples = read_at(&mut a, &script, at(1920));
         assert_eq!(samples.len(), 3840);
@@ -1967,7 +1942,7 @@ mod tests {
         assert!(a.read(0).is_empty());
         script.clock.store(at(1440), Ordering::SeqCst);
         a.set_enabled_at(false, false, at(720));
-        a.set_enabled(false, true);
+        a.set_enabled_at(false, true, a.endpoints.now());
         let mut first = packet(1440, 480, 0.5);
         first.time = None;
         send_mic(&script, first);
@@ -1991,7 +1966,7 @@ mod tests {
     fn opening_both_sources_preserves_the_muted_span() {
         let (mut a, script) = working_sources(false, false);
         script.clock.store(at(1440), Ordering::SeqCst);
-        a.set_enabled(true, true);
+        a.set_enabled_at(true, true, a.endpoints.now());
         // Packet 1 spans the click. Packet 2 has the timestamp-error flag.
         send_mic(&script, packet(1200, 480, 0.5));
         let mut sound = packet(1440, 480, 0.25);
@@ -2012,7 +1987,7 @@ mod tests {
         for timed in [true, false] {
             let (mut a, script) = working_sources(false, false);
             script.clock.store(at(1440), Ordering::SeqCst);
-            a.set_enabled(false, true);
+            a.set_enabled_at(false, true, a.endpoints.now());
             send_mic(&script, packet(960, 240, 1.0));
             let mut first = packet(1440, 480, 0.25);
             if !timed {

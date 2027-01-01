@@ -187,21 +187,12 @@ fn pin_image(png: Arc<Vec<u8>>) -> Result<Content, ClipError> {
 }
 
 /// [`copy_image`] without waiting: hands `b` to the clipboard's thread and returns at once.
-/// `done` gets the result as [`copy_image`] would return it, exactly once, on the clipboard's
+/// `done` gets the result and measurements for `ticket`, exactly once, on the clipboard's
 /// thread right after the bitmap is placed (or on this thread if `b` cannot be handed over).
 /// Copies are placed in the order they were asked for.
 ///
 /// The returned [`ClipPng`] gets the clipboard's PNG of `b` once its background encode is
 /// done, so it can serve elsewhere without a second encode.
-pub fn copy_image_then(
-    b: Arc<Bitmap>,
-    done: impl FnOnce(Result<(), ClipError>) + Send + 'static,
-) -> ClipPng {
-    copy_image_timed(b, ClipTicket::now(), move |result, _| done(result))
-}
-
-/// Like [`copy_image_then`] for a copy asked for at `ticket`, delivering this request's
-/// measurements alongside its result.
 pub fn copy_image_timed(
     b: Arc<Bitmap>,
     ticket: ClipTicket,
@@ -234,22 +225,10 @@ fn copy_timed(
     png
 }
 
-/// [`copy_image_then`] for a picture whose CF_DIBV5 was written straight from where its
+/// [`copy_image_timed`] for a picture whose CF_DIBV5 was written straight from where its
 /// pixels were ([`DibBlock::new`]), before the picture itself is in: `block` is placed at
 /// once, and the PNG is made from the picture `picture` brings once it comes (none if its
-/// sender goes first). `done` and the order of copies are as [`copy_image_then`] has them.
-pub fn copy_dib_then(
-    block: DibBlock,
-    picture: PictureReceiver,
-    done: impl FnOnce(Result<(), ClipError>) + Send + 'static,
-) -> ClipPng {
-    copy_dib_timed(block, picture, ClipTicket::now(), move |result, _| {
-        done(result);
-    })
-}
-
-/// Like [`copy_dib_then`] for a copy asked for at `ticket`, delivering this request's
-/// measurements alongside its result.
+/// sender goes first). `done` and the order of copies are as [`copy_image_timed`] has them.
 pub fn copy_dib_timed(
     block: DibBlock,
     picture: PictureReceiver,
@@ -353,11 +332,6 @@ pub fn copy_text_then(
 /// Puts `paths` on the clipboard as files, replacing what was there: CF_HDROP plus
 /// "Preferred DropEffect" set to copy, so a paste in Explorer or a chat app copies the files.
 /// Retries as [`copy_image`] does. `paths` must not be empty.
-pub fn copy_files(paths: &[PathBuf]) -> Result<(), ClipError> {
-    copy_files_asked(paths, ClipTicket::now())
-}
-
-/// [`copy_files`] for a copy asked for at `ticket`.
 pub fn copy_files_asked(paths: &[PathBuf], ticket: ClipTicket) -> Result<(), ClipError> {
     if paths.is_empty() {
         return Err(WinError::new("copy_files: no paths", E_INVALIDARG.0).into());
@@ -365,7 +339,7 @@ pub fn copy_files_asked(paths: &[PathBuf], ticket: ClipTicket) -> Result<(), Cli
     send_asked(Content::Files(paths.to_vec()), ticket)
 }
 
-/// Like [`copy_files`] for one file, without waiting: `done` is called with the outcome, on
+/// Like [`copy_files_asked`] for one file, without waiting: `done` is called with the outcome, on
 /// the clipboard's own thread (or here at once if that cannot start).
 pub fn copy_file_then(path: PathBuf, done: impl FnOnce(Result<(), ClipError>) + Send + 'static) {
     hand_over(
@@ -618,17 +592,6 @@ fn read_picture<B: AsRef<[u8]>>(
         .ok_or(why)
 }
 
-#[cfg(test)]
-fn picture_of<B: AsRef<[u8]>>(
-    png: impl FnOnce() -> Option<B>,
-    dibv5: impl FnOnce() -> Option<B>,
-    dib: impl FnOnce() -> Option<B>,
-) -> Option<Bitmap> {
-    read_picture(|| Ok(png()), || Ok(dibv5()), || Ok(dib()))
-        .ok()
-        .map(|(b, _)| b)
-}
-
 /// The Unicode text on the clipboard, up to its terminating zero. `None` if the
 /// clipboard cannot be opened or holds no text.
 pub fn read_text() -> Option<String> {
@@ -796,7 +759,7 @@ struct LaterState {
 }
 
 /// One-shot sender for a picture delivered after its CF_DIBV5 block is already on the
-/// clipboard ([`copy_dib_then`]). Dropping it without sending wakes the waiting PNG worker.
+/// clipboard ([`copy_dib_timed`]). Dropping it without sending wakes the waiting PNG worker.
 pub struct PictureSender(Arc<(Mutex<LaterState>, Condvar)>);
 
 impl PictureSender {
@@ -878,7 +841,7 @@ impl PictureReceiver {
     }
 }
 
-/// Creates a wakeable one-shot channel for [`copy_dib_then`].
+/// Creates a wakeable one-shot channel for [`copy_dib_timed`].
 pub fn picture_channel() -> (PictureSender, PictureReceiver) {
     let receiver = PictureReceiver::new(None);
     (PictureSender(Arc::clone(&receiver.0)), receiver)
@@ -908,7 +871,7 @@ impl Dib {
 enum PngSource {
     Ready(Arc<Bitmap>),
     Rows(Arc<EditedPicture>),
-    /// Still on its way ([`copy_dib_then`]); `None` if it never comes or is cancelled.
+    /// Still on its way ([`copy_dib_timed`]); `None` if it never comes or is cancelled.
     Later(PictureReceiver),
 }
 
@@ -1039,7 +1002,7 @@ enum PngJob {
 struct PngWork {
     source: PictureReceiver,
     stop: Arc<AtomicBool>,
-    /// Gets the PNG too, for the copy's owner ([`copy_image_then`]).
+    /// Gets the PNG too, for the copy's owner ([`copy_image_timed`]).
     shared: ClipPng,
     reply: mpsc::SyncSender<Option<Arc<Vec<u8>>>>,
 }
@@ -1951,7 +1914,7 @@ fn dibv5_len(size: Size) -> Option<usize> {
 
 /// A picture's CF_DIBV5 in the movable memory the clipboard takes, made before the clipboard
 /// is opened. [`DibBlock::new`] writes the header and leaves the pixel rows to the caller, on
-/// any thread; [`copy_dib_then`] places it.
+/// any thread; [`copy_dib_timed`] places it.
 pub struct DibBlock(LockedGlobal);
 
 // SAFETY: the block is plain memory this value alone refers to; a lock count is not tied to
@@ -2016,14 +1979,6 @@ impl DibBlock {
     fn into_global(self) -> OwnedGlobal {
         self.0.unlock()
     }
-}
-
-/// Writes `b` as a CF_DIBV5: BITMAPV5HEADER, 32-bit BI_BITFIELDS with an alpha mask, sRGB,
-/// bottom-up rows, straight alpha. `out` is [`dibv5_len`] bytes long.
-#[cfg(test)]
-fn write_dibv5(b: &Bitmap, out: &mut [u8]) {
-    write_dibv5_header(b.size, out);
-    assert!(write_dibv5_pixels(b, &mut out[V5_HEADER..]));
 }
 
 /// The BITMAPV5HEADER of a CF_DIBV5 of `size`, at the start of `out`.
@@ -3344,7 +3299,7 @@ mod tests {
         // 2 x 2, bottom-up: the last row in the block is the top one. 24-bit rows are
         // padded to 8 bytes.
         let rows24 = [[10, 20, 30, 40, 50, 60, 0, 0], [1, 2, 3, 4, 5, 6, 0, 0]].concat();
-        let b = picture_of(|| None, || None, || Some(dib(2, 2, 24, &rows24))).unwrap();
+        let b = decode_dib(&dib(2, 2, 24, &rows24)).unwrap();
         assert_eq!(b.size, Size { w: 2, h: 2 });
         assert_eq!(
             b.bgra,
@@ -3352,7 +3307,7 @@ mod tests {
         );
         // 32-bit, top-down, alpha bytes all 0: opaque.
         let rows32 = [1, 2, 3, 0, 4, 5, 6, 0];
-        let b = picture_of(|| None, || None, || Some(dib(2, -1, 32, &rows32))).unwrap();
+        let b = decode_dib(&dib(2, -1, 32, &rows32)).unwrap();
         assert_eq!(b.bgra, [1, 2, 3, 255, 4, 5, 6, 255]);
 
         // A whole zero-alpha row is transparent when another row uses alpha.
@@ -3375,13 +3330,19 @@ mod tests {
         png_pic.bgra.fill(255);
         let png = crate::encode::encode_png(&png_pic);
         let dib32 = dib(1, 1, 32, &[9, 9, 9, 255]);
-        let from_png = picture_of(|| Some(png.clone()), || None, || Some(dib32.clone()));
-        assert_eq!(from_png.unwrap().size, Size { w: 3, h: 1 });
+        let (from_png, _) =
+            read_picture(|| Ok(Some(png)), || Ok(None), || Ok(Some(dib32.clone()))).unwrap();
+        assert_eq!(from_png.size, Size { w: 3, h: 1 });
         // Text or garbage in a picture's place: the next form, else nothing.
-        let from_dib = picture_of(|| Some(b"not a png".to_vec()), || None, || Some(dib32));
-        assert_eq!(from_dib.unwrap().size, Size { w: 1, h: 1 });
-        assert!(picture_of(|| None, || Some(vec![0; 12]), || None).is_none());
-        assert!(picture_of::<&[u8]>(|| None, || None, || None).is_none());
+        let (from_dib, _) = read_picture(
+            || Ok(Some(b"not a png".to_vec())),
+            || Ok(None),
+            || Ok(Some(dib32)),
+        )
+        .unwrap();
+        assert_eq!(from_dib.size, Size { w: 1, h: 1 });
+        assert!(read_picture(|| Ok(None), || Ok(Some(vec![0; 12])), || Ok(None)).is_err());
+        assert!(read_picture::<&[u8]>(|| Ok(None), || Ok(None), || Ok(None)).is_err());
     }
 
     fn counting() -> (Reply, Receiver<Result<(), ClipError>>) {
@@ -3392,7 +3353,7 @@ mod tests {
         (reply, rx)
     }
 
-    /// Reference pixels for [`write_dibv5`], applying `unpremultiply` to every pixel
+    /// Reference pixels for [`DibBlock::of`], applying `unpremultiply` to every pixel
     /// in bottom-up row order. The header is not under test.
     fn dibv5_reference(b: &Bitmap) -> Vec<u8> {
         let mut out = dibv5(b);
@@ -3415,9 +3376,7 @@ mod tests {
     }
 
     fn dibv5(b: &Bitmap) -> Vec<u8> {
-        let mut out = vec![0xEE; dibv5_len(b.size).unwrap()];
-        write_dibv5(b, &mut out);
-        out
+        DibBlock::of(b).unwrap().bytes().to_vec()
     }
 
     /// A tall picture (64 x 30,000, taller than one bitmap of the graphics card holds and
@@ -3488,7 +3447,7 @@ mod tests {
             for round in 0..3 {
                 let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
                 let t = std::time::Instant::now();
-                let dib = dibv5(&b);
+                let dib = DibBlock::of(&b).unwrap();
                 let dib_ms = ms(t);
                 drop(dib);
                 let t = std::time::Instant::now();
@@ -3811,10 +3770,6 @@ mod tests {
             dst.copy_from_slice(src);
         }
         assert_eq!(block.bytes(), dibv5(&opaque).as_slice());
-        assert_eq!(
-            DibBlock::of(&opaque).unwrap().bytes(),
-            dibv5(&opaque).as_slice()
-        );
 
         let (tx, rx) = picture_channel();
         let shared = ClipPng::default();
@@ -3977,19 +3932,18 @@ mod tests {
             out.extend_from_slice(body);
             out.extend_from_slice(&crc.sum().to_be_bytes());
         }
-        struct Bits(Vec<u8>, u32, u8);
+        struct Bits(Vec<u8>, u8);
         impl Bits {
             /// `n` bits of `v`, least significant first.
             fn put(&mut self, v: u32, n: u8) {
                 for i in 0..n {
-                    if self.2 == 0 {
+                    if self.1 == 0 {
                         self.0.push(0);
                     }
                     let last = self.0.len() - 1;
-                    self.0[last] |= u8::from((v >> i) & 1 == 1) << self.2;
-                    self.2 = (self.2 + 1) % 8;
+                    self.0[last] |= u8::from((v >> i) & 1 == 1) << self.1;
+                    self.1 = (self.1 + 1) % 8;
                 }
-                self.1 += u32::from(n);
             }
             /// A Huffman code of `n` bits, most significant first.
             fn code(&mut self, v: u32, n: u8) {
@@ -3999,36 +3953,18 @@ mod tests {
             }
         }
         let total = u64::from(h) * (u64::from(w) + 1);
-        let mut z = Bits(vec![0x78, 0x01], 0, 0);
+        let mut z = Bits(vec![0x78, 0x01], 0);
         z.put(1, 1); // the final block
         z.put(1, 2); // fixed Huffman codes
         z.code(0b0011_0000, 8); // literal 0
         let mut left = total - 1;
-        while left > 0 {
-            let run = left.min(258);
-            if run == 258 {
-                z.code(0b1100_0101, 8); // length 258
-            } else if run >= 3 {
-                // Lengths 3 to 10 have codes 257 to 264 (7 bits from 0000001) and no extra bits;
-                // above that, plain literals keep this short.
-                if run <= 10 {
-                    z.code(u32::try_from(run).unwrap() - 2, 7);
-                } else {
-                    for _ in 0..run {
-                        z.code(0b0011_0000, 8);
-                    }
-                    left -= run;
-                    continue;
-                }
-            } else {
-                for _ in 0..run {
-                    z.code(0b0011_0000, 8);
-                }
-                left -= run;
-                continue;
-            }
+        while left >= 258 {
+            z.code(0b1100_0101, 8); // length 258
             z.code(0, 5); // distance 1
-            left -= run;
+            left -= 258;
+        }
+        for _ in 0..left {
+            z.code(0b0011_0000, 8);
         }
         z.code(0, 7); // end of block
         let mut data = z.0;
@@ -4153,7 +4089,7 @@ mod tests {
             b.extend_from_slice(&mask.to_le_bytes());
         }
         b.extend_from_slice(&[1, 2, 3, 0, 4, 5, 6, 0]);
-        let read = picture_of(|| None, || Some(b), || None).unwrap();
+        let read = decode_dib(&b).unwrap();
         assert_eq!(read.size, Size { w: 2, h: 1 });
         assert_eq!(read.bgra, [1, 2, 3, 255, 4, 5, 6, 255]);
     }

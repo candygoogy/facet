@@ -1136,16 +1136,6 @@ pub(crate) fn render_surface(
 /// Lazy item builder for [`FacetSelect::lazy_items`]: runs only while the drop-down is open.
 type SelectItemsBuilder = Box<dyn FnOnce(&App) -> Vec<MenuItem>>;
 
-/// Either pre-built items or a lazy builder with a pre-known selected label (zero allocations
-/// while the drop-down is closed).
-enum SelectItems {
-    Static(Vec<MenuItem>),
-    Lazy {
-        label: Option<SharedString>,
-        build: SelectItemsBuilder,
-    },
-}
-
 /// A Facet drop-down that opens its list over the field, its chosen row over the field (as
 /// Windows 11's ComboBox does). A form field by default (Settings); [`FacetSelect::quiet`]
 /// makes it a bar's quiet control that hugs its label (Home's delay).
@@ -1153,12 +1143,12 @@ enum SelectItems {
 pub struct FacetSelect {
     id: ElementId,
     name: SharedString,
-    items: SelectItems,
+    label: Option<SharedString>,
+    build: SelectItemsBuilder,
     selected: Option<usize>,
     placeholder: Option<SharedString>,
     width: f32,
     quiet: bool,
-    lifted: bool,
     anchor: Anchor,
     disabled: bool,
     armed: bool,
@@ -1177,12 +1167,12 @@ impl FacetSelect {
         FacetSelect {
             id: id.into(),
             name: name.into(),
-            items: SelectItems::Static(Vec::new()),
+            label: None,
+            build: Box::new(|_| Vec::new()),
             selected: None,
             placeholder: None,
             width: 200.0,
             quiet: false,
-            lifted: false,
             anchor: Anchor::TopLeft,
             disabled: false,
             armed: false,
@@ -1192,23 +1182,15 @@ impl FacetSelect {
         }
     }
 
-    /// Sets the selectable options eagerly.
-    pub fn items(mut self, items: Vec<MenuItem>) -> FacetSelect {
-        self.items = SelectItems::Static(items);
-        self
-    }
-
     /// Sets the currently displayed label and builds the drop-down options lazily only while
-    /// the list is open (zero `Vec<MenuItem>` / closure allocations while closed).
+    /// the list is open.
     pub fn lazy_items(
         mut self,
         label: Option<impl Into<SharedString>>,
         build: impl FnOnce(&App) -> Vec<MenuItem> + 'static,
     ) -> FacetSelect {
-        self.items = SelectItems::Lazy {
-            label: label.map(Into::into),
-            build: Box::new(build),
-        };
+        self.label = label.map(Into::into);
+        self.build = Box::new(build);
         self
     }
 
@@ -1234,14 +1216,6 @@ impl FacetSelect {
     /// grows or shrinks to a new label over 250 ms.
     pub fn quiet(mut self) -> FacetSelect {
         self.quiet = true;
-        self
-    }
-
-    /// Gives a label-hugging [`FacetSelect::quiet`] control crisp standard WinUI 3 button
-    /// chrome (`ControlFillColorDefault`, `ControlStrokeColorDefault`, and bottom bevel
-    /// flattening on press) while preserving its armed accent tint and label-hugging width.
-    pub fn lifted(mut self) -> FacetSelect {
-        self.lifted = true;
         self
     }
 
@@ -1325,7 +1299,6 @@ impl RenderOnce for FacetSelect {
         let is_pressed = !self.disabled && raw_pressed;
         let armed = self.armed;
         let quiet = self.quiet;
-        let lifted = self.lifted;
         let metrics = if quiet {
             MenuMetrics::Facet
         } else {
@@ -1353,7 +1326,7 @@ impl RenderOnce for FacetSelect {
             cx,
         )
         .clamp(0.0, 1.0);
-        let (rest, lit, pressed) = if quiet && !lifted {
+        let (rest, lit, pressed) = if quiet {
             let rest = if p.high_contrast {
                 p.quiet
             } else {
@@ -1374,22 +1347,14 @@ impl RenderOnce for FacetSelect {
                 cx,
             )
         };
-        let fill = if quiet && !lifted {
+        let fill = if quiet {
             fill
         } else {
             mix(fill, p.ctrl_disabled, grey)
         }
         .blend(p.accent.opacity(p.accent_soft.a * armed_mix));
 
-        let label: SharedString = match &self.items {
-            SelectItems::Static(items) => self
-                .selected
-                .and_then(|ix| items.get(ix))
-                .map(|it| it.label.clone()),
-            SelectItems::Lazy { label, .. } => label.clone(),
-        }
-        .or(self.placeholder)
-        .unwrap_or_default();
+        let label = self.label.or(self.placeholder).unwrap_or_default();
         let label_live = if p.high_contrast && (hovered || is_pressed) {
             p.on_accent
         } else if is_pressed {
@@ -1452,14 +1417,9 @@ impl RenderOnce for FacetSelect {
         let tnum = self.tnum;
         // The raised look's lines fade with the grey.
         let raised = 1.0 - grey;
-        let show_std_bevel = (!quiet || lifted) && raised > 0.0 && !is_pressed;
+        let show_std_bevel = !quiet && raised > 0.0 && !is_pressed;
         let chevron_y = chevron_dip(&id, is_pressed, window, cx);
         let edge = p.accent_edge.opacity(armed_mix);
-        let lifted_border = if armed_mix > 0.0 {
-            p.ctrl_stroke.blend(edge)
-        } else {
-            p.ctrl_stroke
-        };
         let trigger = div()
             .id(id.clone())
             .relative()
@@ -1471,18 +1431,7 @@ impl RenderOnce for FacetSelect {
             .rounded(px(RADIUS_CONTROL))
             .bg(fill)
             .map(|this| {
-                if quiet && lifted {
-                    // Account for the 1 px border on each side so outer spacing stays 10 / 9 DIPs
-                    // (`QUIET_CHROME`) while giving standard WinUI 3 lifted button chrome.
-                    this.gap(px(8.0))
-                        .pl(px(9.0))
-                        .pr(px(8.0))
-                        .border_1()
-                        .border_color(lifted_border)
-                        .when(show_std_bevel, |this| {
-                            this.shadow(faded_lines(control_bevel(&p), raised))
-                        })
-                } else if quiet {
+                if quiet {
                     this.gap(px(8.0))
                         .pl(px(10.0))
                         .pr(px(9.0))
@@ -1579,7 +1528,7 @@ impl RenderOnce for FacetSelect {
                         }
                     })
             })
-            .when(quiet && !lifted && grey > 0.0, |this| {
+            .when(quiet && grey > 0.0, |this| {
                 this.opacity(1.0 - (1.0 - QUIET_DISABLED) * grey)
             })
             .when_some(self.dial_fraction, |this, frac| {
@@ -1615,17 +1564,12 @@ impl RenderOnce for FacetSelect {
             .when(show_ring, |this| this.child(focus_ring(RADIUS_CONTROL, &p)))
             .a11y_disabled(disabled);
 
-        let items_source = self.items;
         let popup = shown
             .then(|| {
                 let b = slot.read(cx).trigger_bounds.get();
                 let chosen = selected_ix.unwrap_or(0);
                 let list_w = f32::from(b.size.width).max(m::LIST_MIN_WIDTH);
-                let built_items = match items_source {
-                    SelectItems::Static(items) => items,
-                    SelectItems::Lazy { build, .. } => build(cx),
-                };
-                let entries: Vec<MenuEntry> = built_items
+                let entries: Vec<MenuEntry> = (self.build)(cx)
                     .into_iter()
                     .enumerate()
                     .map(|(ix, mut it)| {
@@ -1770,27 +1714,29 @@ mod tests {
         ) -> impl IntoElement {
             let entity = cx.entity();
             let picks = Rc::clone(&self.picks);
-            let items: Vec<MenuItem> = (0..18)
-                .map(|i| {
-                    let entity = entity.clone();
-                    let picks = Rc::clone(&picks);
-                    let mut item = MenuItem::new(format!("Option {i}"));
-                    if i == 17 {
-                        item = item.test_selector("last-option");
-                    }
-                    item.on_select(move |_, cx| {
-                        picks.set(picks.get() + 1);
-                        entity.update(cx, |this, cx| {
-                            this.selected = i;
-                            cx.notify();
-                        });
+            let build = move |_: &App| {
+                (0..18)
+                    .map(|i| {
+                        let entity = entity.clone();
+                        let picks = Rc::clone(&picks);
+                        let mut item = MenuItem::new(format!("Option {i}"));
+                        if i == 17 {
+                            item = item.test_selector("last-option");
+                        }
+                        item.on_select(move |_, cx| {
+                            picks.set(picks.get() + 1);
+                            entity.update(cx, |this, cx| {
+                                this.selected = i;
+                                cx.notify();
+                            });
+                        })
                     })
-                })
-                .collect();
+                    .collect()
+            };
             div().p_4().size_full().child(
                 FacetSelect::new("scroll-combo", "Scrollable combo")
                     .selected(Some(self.selected))
-                    .items(items)
+                    .lazy_items(Some(format!("Option {}", self.selected)), build)
                     .test_selector("scroll-combo"),
             )
         }
@@ -2038,12 +1984,12 @@ mod tests {
             div().p(px(200.0)).size_full().child(
                 FacetSelect::new("reveal-combo", "Reveal combo")
                     .selected(Some(2))
-                    .items(
+                    .lazy_items(Some("Three"), |_| {
                         ["One", "Two", "Three", "Four", "Five"]
                             .into_iter()
                             .map(MenuItem::new)
-                            .collect(),
-                    )
+                            .collect()
+                    })
                     .test_selector("reveal-combo"),
             )
         }
@@ -2108,7 +2054,9 @@ mod tests {
                 FacetSelect::new("slot-combo", "Consolidated slot combo")
                     .selected(Some(0))
                     .disabled(self.disabled)
-                    .items(vec![MenuItem::new("First"), MenuItem::new("Second")])
+                    .lazy_items(Some("First"), |_| {
+                        vec![MenuItem::new("First"), MenuItem::new("Second")]
+                    })
                     .test_selector("slot-combo"),
             )
         }
@@ -2210,7 +2158,6 @@ mod tests {
     }
 
     #[gpui::test]
-    #[allow(clippy::expect_used)]
     fn a11y_menu_rows_expose_toggled_disabled_shortcuts_and_hc_bar(cx: &mut gpui::TestAppContext) {
         use crate::theme::Palette;
         use crate::widgets::a11y::{capture_in_render, inspect_node, windows_contrast_themes};

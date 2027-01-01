@@ -48,6 +48,8 @@ pub use controls::preview::{
     preview_lines, preview_rect, preview_text_fits, replace_progress, tallest_preview_rect,
     thumbnail, thumbnail_with_strip,
 };
+#[cfg(feature = "test-support")]
+pub use controls::selection_strip;
 pub use controls::toast::{
     BAR_TOAST_GAP_DIP, BarToast, HIDES_ITSELF_TEXT, NO_WINDOWS_TEXT, TOAST_ENTER_DIP,
     TOAST_ENTER_FADE, TOAST_ENTER_MOVE, TOAST_LEAVE, TOAST_TEXT, TOAST_TEXT_COLOUR,
@@ -57,7 +59,7 @@ pub use controls::toast::{
     bar_toast_replaced, hidden_window_name, hides_itself_line, kept_line, lasting_toast_clock,
     measure_toast_text, paint_bar_toast, paint_bar_toast_replacing, paint_toast,
     paint_toast_surface, toast_gone, toast_layout, toast_leaves, toast_message_width, toast_motion,
-    toast_moving, toast_rect, toast_side, toast_text, toast_text_width,
+    toast_moving, toast_rect, toast_side, toast_text_width,
 };
 pub use controls::{
     Appear, Appearing, BAR, BLEND, Bar, BarAnimations, BarResponse, Behind, Blend, CLOSE,
@@ -75,18 +77,16 @@ pub use controls::{
     TextMenuItem, TextMenuKind, TextTools, ToolKeys, ToolbarKind, Tooltip, UNFOLD, WordLines,
     WordRange, ZOOM_SLIDER_END, ZoneLineView, access_keys, appear_curves, appear_out_px,
     bar_appearing, bar_key_tips, capture_bar, cells_around, chip_tooltip, color_picker_bar,
-    color_picker_bar_for, command_row, command_row_dividers, command_row_min_height,
-    command_row_min_width, confirms_copy, conic_colour, crop_marks_reach, crop_toolbar,
-    editor_picker_bar, extractor_bar, extractor_glow, flyout, flyout_offset, flyout_opening,
-    format_hex, format_rgb, glow_colour, hint_at_zone, hint_beside, hint_runs_width,
-    hint_text_width, lens, magnifier, marks_leave, markup_toolbar, markup_toolbar_with_pin,
-    menu_keys, paint_bar, paint_bar_with, paint_canvas, paint_canvas_faded, paint_chip,
-    paint_chip_with, paint_command_row, paint_crop, paint_crop_with, paint_flyout,
-    paint_flyout_with, paint_key_tips, paint_magnifier, paint_picture_edge,
-    paint_picture_edge_faded, paint_picture_shadow, paint_text_layer, paint_text_layer_faded,
-    paint_tooltip, paint_tooltip_tabular, paint_tooltip_with, pin_rect_at_zone, place_qr_row,
-    place_toolbar, position_text, prepare_hint, qr_chip, quick_leave, record_morph_share,
-    selection_strip, text_menu, tooltip_above, tooltip_for,
+    color_picker_bar_for, command_row, command_row_min_height, command_row_min_width,
+    confirms_copy, conic_colour, crop_marks_reach, crop_toolbar, editor_picker_bar, extractor_bar,
+    extractor_glow, flyout, flyout_offset, flyout_opening, format_hex, format_rgb, glow_colour,
+    hint_at_zone, hint_beside, hint_runs_width, hint_text_width, lens, magnifier, marks_leave,
+    markup_toolbar, markup_toolbar_with_pin, menu_keys, paint_bar, paint_bar_with,
+    paint_canvas_faded, paint_chip_with, paint_command_row, paint_crop_with, paint_flyout,
+    paint_flyout_with, paint_key_tips, paint_magnifier, paint_picture_edge_faded,
+    paint_picture_shadow, paint_text_layer_faded, paint_tooltip, paint_tooltip_tabular,
+    paint_tooltip_with, pin_rect_at_zone, place_qr_row, place_toolbar, position_text, prepare_hint,
+    qr_chip, quick_leave, record_morph_share, text_menu, tooltip_above, tooltip_for,
 };
 pub use controls::{
     BORDER_DIP, BORDER_FADE_MS, BORDER_REACH_PX, COUNTDOWN_DISC_DIP, COUNTDOWN_SECONDS,
@@ -106,8 +106,7 @@ pub use controls::{
     CLIP_DELETE_FOR_GOOD, CLIP_ROW_DIP, ClipBarState, ClipLook, GIF_TOO_LONG_MESSAGE,
     GIF_TOO_LONG_TITLE, GIF_WIDTHS, GifPanelState, TimelineBar, TimelineView, VolumeFlyout,
     clip_bar, clip_label, format_exact, format_size, gif_panel, gif_too_long_dialog,
-    paint_clip_bar, paint_gif_panel, paint_gif_too_long_dialog, paint_timeline_bar,
-    paint_volume_flyout, timeline_bar, volume_flyout,
+    paint_clip_bar, paint_gif_panel, paint_gif_too_long_dialog, timeline_bar, volume_flyout,
 };
 pub use controls::{DialogContent, SwitchLook, content_dialog, paint_content_dialog};
 pub use controls::{FrameItem, FramePanel, FrameSlider, SpotItem, SpotPanel, TOOLBAR_SLIDE_DIP};
@@ -132,8 +131,8 @@ pub use draw::{
 pub use drr::{ClockBoost, disable_vblank_virtualization};
 pub use easing::{
     CubicCurve, CubicPiece, accelerate, accelerate_curve, cubic_bezier, decelerate,
-    decelerate_inverse, glide, glide_inverse, linear_curve, move_curve, open, open_curve,
-    open_inverse, snipping_dim, snipping_dim_curve, snipping_reveal,
+    decelerate_inverse, glide, glide_inverse, linear_curve, open_curve, snipping_dim,
+    snipping_dim_curve, snipping_reveal,
 };
 pub use flatten::{
     FlattenDrawing, Flattening, flatten, flatten_image, flatten_parts, paint_capture, painted_rows,
@@ -146,8 +145,8 @@ pub use overlay::{
     LinePiece, LineTemplate, MarkupView, OverlayView, SelectionDashSpec, SelectionHandlePieces,
     SelectionLineView, SelectionSnapPieces, SelectionSnapTemplate, SelectionSnapView, SnapGuides,
     TOOLBAR_GAP_DIP, TextView, UnderlayFootprint, changed_parts, chips_motion_hash, dim_alpha,
-    dim_bands, footprint, handles_template, handles_template_for, line_pieces, line_template,
-    motion_hash, paint_dash_strip, paint_highlight, paint_marks, paint_marks_parts, paint_overlay,
+    dim_bands, footprint, handles_template_for, line_pieces, line_template, motion_hash,
+    paint_dash_strip, paint_highlight, paint_marks, paint_marks_parts, paint_overlay,
     paint_picture, paint_selection_base, paint_selection_handles, paint_selection_marks,
     paint_selection_snap, paint_underlay, paint_underlay_parts, prepare_chips, prepare_flyout,
     prepare_overlay, prepare_overlay_with, prepare_picker_overlay, prepare_toast, scan_motion_hash,

@@ -95,9 +95,6 @@ struct State {
     check_welcome_on_status: bool,
     /// Kept alive here once [`watch_colours`] finishes initializing off-thread.
     colour_watch: Option<ColourWatch>,
-    /// True once [`ColourWatch`] is running and delivering colour/theme changes via
-    /// [`Event::Colours`], so window activation can skip synchronous WinRT `UISettings` calls.
-    colour_watch_alive: bool,
 }
 
 impl Global for State {}
@@ -296,7 +293,6 @@ fn spawn_event_loop(
                     return;
                 }
                 state.colour_watch = Some(watch);
-                state.colour_watch_alive = true;
             });
         }
     })
@@ -408,7 +404,6 @@ fn install(
         idle_expired: false,
         check_welcome_on_status: false,
         colour_watch: None,
-        colour_watch_alive: false,
     });
     cx.on_window_closed(|cx, closed_id| {
         cx.global_mut::<State>()
@@ -543,7 +538,6 @@ pub(crate) fn quit(cx: &mut App) {
     }
     let state = cx.global_mut::<State>();
     state.ending = true;
-    state.colour_watch_alive = false;
     drop(state.colour_watch.take());
     cx.quit();
 }
@@ -680,7 +674,7 @@ fn follow_theme(cx: &mut App) {
 /// delivering dark/light and accent changes; falls back to full [`follow_theme`] when the
 /// watch is not active.
 fn follow_theme_on_activate(cx: &mut App) {
-    if !cx.global::<State>().colour_watch_alive {
+    if cx.global::<State>().colour_watch.is_none() {
         follow_theme(cx);
         return;
     }
@@ -1620,7 +1614,7 @@ mod tests {
         let sentinel = Theme::standard(true, [0x12, 0x34, 0x56]);
         cx.update(|cx| {
             install(sentinel, test_core(), STAY, true, true, cx);
-            cx.global_mut::<State>().colour_watch_alive = true;
+            cx.global_mut::<State>().colour_watch = Some(ColourWatch::start(|| {}).unwrap());
             follow_theme_on_activate(cx);
         });
         cx.read(|cx| {
@@ -1639,11 +1633,10 @@ mod tests {
             install(theme_from_system(), test_core(), STAY, true, true, cx);
             let state = cx.global_mut::<State>();
             state.colour_watch = ColourWatch::start(|| {}).ok();
-            state.colour_watch_alive = state.colour_watch.is_some();
-            assert!(state.colour_watch_alive, "no colour watch to test with");
+            assert!(state.colour_watch.is_some(), "no colour watch to test with");
             end_if_idle(cx);
             let state = cx.global::<State>();
-            assert!(state.ending && state.colour_watch.is_none() && !state.colour_watch_alive);
+            assert!(state.ending && state.colour_watch.is_none());
             let (_tx, rx) = unbounded();
             let late = cx.background_spawn(async { ColourWatch::start(|| {}).ok() });
             spawn_event_loop(late, rx, None, cx);

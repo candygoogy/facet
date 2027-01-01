@@ -41,8 +41,6 @@ const CARD_PL: f32 = 15.0;
 /// Leading icon horizontal margin (`16 + 2 = 18` outer left) and glyph box width (`20×20`).
 const CARD_ICON_ML: f32 = 2.0;
 const CARD_ICON_SIZE: f32 = 20.0;
-/// Action chevron for link cards (Segoe Fluent Icons `ChevronRightMed`, `SettingsCard` `ActionIcon`).
-const CHEVRON_RIGHT_ACTION: &str = "\u{E974}";
 
 /// Test lookup of a summary card's tile in [`HeroState::Active`] (accent-tinted).
 pub const SUMMARY_TILE_ACTIVE_SELECTOR: &str = "summary-tile-active";
@@ -542,16 +540,6 @@ impl RenderOnce for SettingsCard {
     }
 }
 
-/// The chevron at the right of a card that leads somewhere (`ChevronRightMed`, 13 px,
-/// 14 px left margin, matching WinUI Toolkit `SettingsCard` `ActionIcon`).
-pub fn chevron(cx: &App) -> AnyElement {
-    div()
-        .flex_none()
-        .ml(px(14.0))
-        .child(glyph(CHEVRON_RIGHT_ACTION, 13.0).text_color(palette(cx).text_secondary))
-        .into_any_element()
-}
-
 /// Cards joined into one surface: a setting and those that depend on it, divided by
 /// hairlines. A row added with [`CardGroup::row_if`] unfolds downwards from under the row
 /// above it when it comes, and folds back up under it when it goes.
@@ -855,11 +843,6 @@ impl SummaryCard {
     /// ("Auto-save is off"): they unfold at the start of the line.
     pub fn status(mut self, reason: Option<&'static str>) -> SummaryCard {
         self.reason = reason;
-        self
-    }
-
-    /// Compatibility builder: every summary card now uses `SubtitleTextBlock` (20/28 SemiBold).
-    pub fn large_title(self) -> SummaryCard {
         self
     }
 

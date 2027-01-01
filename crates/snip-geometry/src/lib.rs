@@ -19,8 +19,7 @@ pub use freeform::{ClosedPath, FreeformPath};
 pub use layout::{Layout, LayoutError, Monitor, MonitorId};
 pub use magnetic::{
     NUDGE_RELEASE_DIP, SAMPLE_LEN_DIP, SLOW_SPEED_DIP_PER_S, SNAP_REACH_DIP, SnapAxes, SnapGate,
-    SnapResult, StartSnapResult, luma_bgra, snap_corner, snap_edges, snap_edges_on,
-    snap_start_point,
+    SnapResult, StartSnapResult, luma_bgra, snap_edges_on, snap_start_point,
 };
 pub use pin::{
     PIN_DETENT_UNITS, PIN_GRAB_DIP, PIN_MAX_ZOOM, PIN_MIN_OPACITY, PIN_MIN_SIDE_DIP,

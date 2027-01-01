@@ -158,7 +158,7 @@ fn check_run_file(path: &Path, run: &Path) -> Result<(), String> {
     }
     if !path
         .file_name()
-        .is_some_and(|n| is_screenshot_name(&n.to_string_lossy(), "png"))
+        .is_some_and(|n| is_screenshot_name(&n.to_string_lossy()))
     {
         return Err("the file on the clipboard is not named as a Screenshot PNG".to_owned());
     }

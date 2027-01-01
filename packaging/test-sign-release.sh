@@ -20,7 +20,7 @@ setup=facet-setup-$version.exe
 export STUB=$work PATH="$work/bin:$PATH" CARGO_TARGET_DIR=$work
 export EXPECTED_SHA
 EXPECTED_SHA=$(git -C "$here" rev-parse --verify HEAD)
-unset FACET_REPO FACET_SIGN_KEY FACET_RELEASE_KEYS WHEN CHANGE DRAFT TAG_SHA ATTESTED_SHA
+unset FACET_SIGN_KEY FACET_RELEASE_KEYS WHEN CHANGE DRAFT TAG_SHA ATTESTED_SHA
 
 cat >"$work/bin/mutate" <<'MUTATE'
 #!/usr/bin/env bash
@@ -157,10 +157,6 @@ check() {
     local out code=0
     local args=("${TEST_VERSION:-$version}" "$work/out")
     rm -rf "$work/out" "$work/uploads" "$work/signed"
-    if [ "${4:-}" = --dry-run ]; then
-        cp -r "$work/draft" "$work/out"
-        args=(--dry-run "${args[@]}")
-    fi
     out=$("$here/sign-release.sh" "${args[@]}" 2>&1 </dev/null) || code=$?
     if [ "$code" != "$2" ] || [[ $out != *"$3"* ]] ||
         { [ "$2" != 0 ] && { [ -e "$work/uploads" ] || [ -e "$work/signed" ] || [ -e "$work/out/SHA256SUMS.txt.minisig" ]; }; }; then
@@ -228,7 +224,6 @@ DRAFT=false check "already published" 1 "published already"
 ATTESTED_SHA=$other check "wrong commit in the attestation" 1 "wrong provenance"
 rm "$work/attested"
 check "missing attestation when signing" 1 "no attestation"
-check "missing attestation in a dry run" 1 "no attestation" --dry-run
 cp "$work/artifact/$setup" "$work/attested"
 
 # Even if the artifact, old download and draft all agree, the attestation must match.

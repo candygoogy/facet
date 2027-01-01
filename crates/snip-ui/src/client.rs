@@ -388,26 +388,20 @@ pub struct SettingsStore {
 }
 
 impl SettingsStore {
-    /// The user's settings file ([`settings_path`]), told to this session's Core.
-    pub fn load() -> SettingsStore {
-        Self::load_with(Box::new(CoreClient::new()))
-    }
-
     /// The user's settings file ([`settings_path`]), told to an existing `core` client.
     pub(crate) fn load_with(core: Box<dyn Tell>) -> SettingsStore {
         Self::open(settings_path(), core)
     }
 
     /// The settings file at `path`, with `core` told of each change. A missing file reads as
-    /// the defaults, as does one that cannot be read or parsed (it is then never written:
-    /// [`SettingsStore::update`] fails).
+    /// the defaults, as does one that cannot be read or parsed. The writer refuses to
+    /// overwrite an unreadable file.
     pub fn open(path: Option<PathBuf>, core: Box<dyn Tell>) -> SettingsStore {
         let (current, stamp) = read_with_stamp(path.as_deref());
         Self::with(path, current, stamp, core)
     }
 
-    /// Finds and reads the user's settings file, on any thread; [`SettingsStore::from_read`]
-    /// makes the store of it on the UI thread.
+    /// Finds and reads the user's settings file on any thread.
     pub fn read_ahead() -> SettingsRead {
         let path = settings_path();
         let (settings, stamp) = read_with_stamp(path.as_deref());
@@ -416,12 +410,6 @@ impl SettingsStore {
             settings,
             stamp,
         }
-    }
-
-    /// The store of a file read ahead, told to this session's Core: as [`SettingsStore::load`]
-    /// at the time of the read.
-    pub fn from_read(ahead: SettingsRead) -> SettingsStore {
-        Self::from_read_with(ahead, Box::new(CoreClient::new()))
     }
 
     /// The store of a file read ahead, told to an existing `core` client.
@@ -525,24 +513,6 @@ impl SettingsStore {
         }
         self.current = fresh;
         true
-    }
-
-    /// Changes the settings with `f` and writes the keys whose values changed, only those
-    /// lines, through the shared writer: the file is read again first, so a key
-    /// Core wrote meanwhile stays as Core wrote it, and comments and unknown keys stay too.
-    /// Then Core is told (`SettingsChanged`). A change that changes nothing writes nothing.
-    pub fn update(&mut self, f: impl FnOnce(&mut Settings)) -> Result<(), WriteError> {
-        let Some(path) = &self.path else {
-            return Err(unknown_folder());
-        };
-        let (written, wrote) = change_file(path, self.current.clone(), AudioChanges::default(), f)?;
-        self.saved = written.clone();
-        self.current = written;
-        self.stamp = None;
-        if wrote {
-            self.core.tell(Request::SettingsChanged);
-        }
-        Ok(())
     }
 
     /// Writes `edits` as they are, values unchanged ones included, in one write through the
@@ -749,20 +719,18 @@ mod tests {
                         tray_icon = false\n";
 
     #[test]
-    fn update_writes_only_the_changed_keys_and_tells_core_once() {
+    fn write_change_writes_only_the_changed_keys() {
         let dir = scratch("update");
         let path = dir.join("settings.toml");
         std::fs::write(&path, FILE).unwrap();
-        let core = FakeCore::default();
-        let mut store = SettingsStore::open(Some(path.clone()), Box::new(core.clone()));
-        assert!(!store.get().general.tray_icon);
-
-        store
-            .update(|s| {
-                s.general.tray_icon = true;
-                s.screenshots.sound = !s.screenshots.sound;
-            })
-            .unwrap();
+        let initial = snip_settings::parse(FILE).unwrap();
+        assert!(!initial.general.tray_icon);
+        let (written, wrote) = write_change(&path, initial, |s| {
+            s.general.tray_icon = true;
+            s.screenshots.sound = !s.screenshots.sound;
+        })
+        .unwrap();
+        assert!(wrote);
 
         let text = std::fs::read_to_string(&path).unwrap();
         // The comments, the untouched key and the unknown key stay, byte for byte.
@@ -773,14 +741,12 @@ mod tests {
         // Only the two keys changed: the file grew by the one new line, `sound`.
         assert_eq!(text.lines().count(), FILE.lines().count() + 1);
         let read_back = snip_settings::parse(&text).unwrap();
-        assert_eq!(&read_back, store.get());
+        assert_eq!(read_back, written);
         assert!(read_back.general.tray_icon);
-        assert_eq!(*core.0.lock().unwrap(), vec![Request::SettingsChanged]);
 
-        // Nothing changed: nothing written, Core not told again.
-        store.update(|s| s.general.tray_icon = true).unwrap();
+        let (_, wrote) = write_change(&path, written, |s| s.general.tray_icon = true).unwrap();
+        assert!(!wrote);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
-        assert_eq!(core.0.lock().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

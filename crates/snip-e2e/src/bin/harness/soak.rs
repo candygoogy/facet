@@ -558,17 +558,8 @@ fn finish(
     // The machine's line under the title: `provisional` unless at Normal priority on every
     // core (the user's own terminal).
     let text = soak::summary(what, sampled.core.len(), &v, &notes).replacen(
-        "
-
-",
-        &format!(
-            "
-
-{}
-
-",
-            sys::header()
-        ),
+        "\n\n",
+        &format!("\n\n{}\n\n", sys::header()),
         1,
     );
     let path: PathBuf = out.with_extension("md");

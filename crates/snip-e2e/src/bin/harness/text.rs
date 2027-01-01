@@ -6,7 +6,9 @@
 use std::time::{Duration, Instant};
 
 use snip_e2e::sys;
-use snip_e2e::text_patch::{EMAIL, LINES, PHONE, QR_QUIET_MODULES, QR_URL, TextPatch, text_patch};
+use snip_e2e::text_patch::{
+    EMAIL, LINES, PHONE, QR_MODULE_PX, QR_QUIET_MODULES, QR_URL, TextPatch, text_patch,
+};
 use snip_geometry::{Point, Rect, dip_to_px};
 use snip_render::{ControlId, TextTools};
 
@@ -201,7 +203,7 @@ fn qr_copy(
         return Err(format!("{chips} QR chips shown, expected 1"));
     }
     // The detector reports the code without its quiet zone.
-    let quiet = QR_QUIET_MODULES * t.qr_module_px;
+    let quiet = QR_QUIET_MODULES * QR_MODULE_PX;
     let code = Rect {
         left: t.qr.left + quiet,
         top: t.qr.top + quiet,

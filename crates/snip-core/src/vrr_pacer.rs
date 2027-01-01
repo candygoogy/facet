@@ -623,12 +623,6 @@ pub(crate) struct VrrPacer {
     test_period_locked: bool,
 }
 
-impl Default for VrrPacer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl VrrPacer {
     /// Creates an inactive pacer. Allocates no OS handles and makes no syscalls.
     pub(crate) fn new() -> Self {

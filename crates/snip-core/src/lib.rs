@@ -43,34 +43,28 @@ mod win_input;
 mod window_copy;
 
 pub use app::{
-    App, AppHandle, Applied, CALL_WAIT, CopyDone, CopyFileFn, DATA_DIR_VAR, NO_SYSTEM_CHANGES_VAR,
-    Options, RevealFn, TEST_REGISTRY_VAR, TrayFactory, TrayIcon, UiLauncher, no_full_screen,
-    ran_before, system_store, test_registry,
+    App, AppHandle, DATA_DIR_VAR, NO_SYSTEM_CHANGES_VAR, Options, TEST_REGISTRY_VAR, TrayIcon,
+    no_full_screen, ran_before, system_store, test_registry,
 };
 pub use command::{
     Command, LINK_ECHO, Switch, USAGE, UiWindow, link_is_echo, mode_from_name, name_from_mode,
     parse_command, window_may_carry,
 };
-pub use editor::{MAX_ZOOM, MIN_ZOOM, ZOOM_STEP, Zoom, window_size};
-pub use editor_window::{
-    AUTO_COPY_HOLD, Editor, EditorOptions, EditorRequest, EditorSource, PinSource,
-};
-pub use ipc_server::{KeptIpc, answer, core_pipe_name, keep_ipc, request_for, start_ipc};
-pub use notify::{ClipNotice, Notice, Notifier, NotifierFactory, no_notifier, windows_notifier};
+pub use editor::{MAX_ZOOM, Zoom, window_size};
+pub use editor_window::{AUTO_COPY_HOLD, Editor, EditorOptions, EditorRequest, PinSource};
+pub use ipc_server::{answer, core_pipe_name, keep_ipc, request_for};
+pub use notify::{ClipNotice, Notice, Notifier, no_notifier};
 pub use open_picture::cli_error_message;
-pub use overlay_window::{CloseReason, Overlay, OverlayResult};
-pub use pin::{ClosedPin, PIN_HINT_TIMES, PinEvent, PinId, PinManager, PinOptions, PinRequest};
+pub use overlay_window::{Overlay, OverlayResult};
+pub use pin::{ClosedPin, PinEvent, PinManager, PinOptions, PinRequest};
 pub use preview_window::Preview;
 pub use record_flow::{RecordRefusal, RecordSelection, start_recording};
-pub use snip_render::window::Toast;
 pub use snip_render::{PreviewAction, PreviewNote};
 pub use sound::warm_capture_sound;
-pub use text_actions::{RedactOptions, TextActions, TextSink, TextState};
+pub use text_actions::TextActions;
 pub use tool_memory::ToolMemory;
-pub use ui_helper::{helper_path, start_ui};
-pub use video_helper::{
-    VIDEO_HELPER, VideoChild, VideoLauncher, send_to_helper, start_video_helper, video_helper_path,
-};
+pub use ui_helper::start_ui;
+pub use video_helper::{VideoChild, video_helper_path};
 
 #[cfg(test)]
 mod fixtures {

@@ -102,12 +102,6 @@ pub fn pipe_name(session_id: u32, user_sid: &str) -> String {
     format!(r"\\.\pipe\snip-{session_id}-{user_sid}")
 }
 
-/// This process's session, and its user's SID as text (`S-1-5-21-…`), for [`pipe_name`].
-pub fn own_session_and_user() -> Result<(u32, String), IpcError> {
-    let me = Identity::current()?;
-    Ok((me.session, me.user.clone()))
-}
-
 /// The pipe of this session's Core: [`pipe_name`] of this session and user. For a Core whose
 /// files live in `data_dir` (`SNIP_DATA_DIR`), the name of that copy's single instance
 /// ([`data_dir_instance`]) follows, so a test copy has a pipe of its own and a test's

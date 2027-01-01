@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::{Bitmap, MIN_DRAG_PX, Point, Rect};
+use crate::{MIN_DRAG_PX, Point, Rect};
 
 /// A freeform shape while it is being drawn.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -119,23 +119,8 @@ impl ClosedPath {
         inside
     }
 
-    /// A bitmap the size of `bounds`: opaque white (alpha 255) inside, all zero outside.
-    pub fn mask(&self) -> Bitmap {
-        let mut mask = Bitmap::new(self.bounds.size());
-        let row_len = self.bounds.width() as usize * 4;
-        self.for_each_span(|row, from, to| {
-            let start = row * row_len;
-            if let Some(pixels) = mask.bgra.get_mut(start + from * 4..start + to * 4) {
-                pixels.fill(255);
-            }
-        });
-        mask
-    }
-
     /// Clears (to transparent black) every pixel of `bgra` outside the shape, where `bgra`
-    /// holds the rows of `bounds`, 4 bytes a pixel, as the bitmap of [`ClosedPath::mask`]
-    /// does: what clearing the pixels where that mask has alpha 0 gives, without making the
-    /// mask or looking at each pixel. The runs outside the shape are zeroed whole; the
+    /// holds the rows of `bounds`, 4 bytes a pixel. Runs outside are zeroed whole. The
     /// pixels inside are not touched. Of a longer buffer only the pixels of `bounds` are
     /// looked at, of a shorter one those it has.
     pub fn clear_outside(&self, bgra: &mut [u8]) {

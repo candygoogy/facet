@@ -2117,8 +2117,6 @@ fn keep_looks(mut fresh: Bar, old: &Bar) -> Bar {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
-
     use super::*;
     use snip_draw::{BlurLook, BlurToolLook, Object, default_style};
     use snip_geometry::{Bitmap, Mode, Monitor, MonitorId, Outcome, Pointer};

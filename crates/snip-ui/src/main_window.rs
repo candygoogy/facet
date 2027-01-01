@@ -11,7 +11,7 @@
 //! - Neither view ever fakes scale by squeezing layout insets: during a turn each view holds its
 //!   settled target dimensions so Settings cards never re-wrap and Home's stage never shifts
 //!   while dissolving.
-//! - The two views start together and cross-fade over [`VIEW_FADE`] (83 ms, linear and
+//! - The two views start together and cross-fade over [`drill::CROSS_FADE`] (83 ms, linear and
 //!   complementary) while the view that comes rises 8 DIPs into place over 200 ms (Home as a
 //!   whole; Settings' navigation and page, so its layer stays flush with the title bar),
 //!   alongside a unified, continuous 32-DIP [`TitleBar`] morph (gliding the Facet icon as
@@ -26,7 +26,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -43,9 +43,6 @@ use crate::widgets::drill::{self, Drill, Pose, Turn as ViewTurn};
 use crate::widgets::title_bar::{NATIVE_CAPTION, TITLE_BAR_HEIGHT, TitleBar};
 use crate::widgets::tooltip::tip_trail;
 use crate::{Open, Page};
-
-/// How long the two views cross-fade (`83 ms`).
-pub const VIEW_FADE: Duration = drill::CROSS_FADE;
 
 /// The window's title while it shows Settings (Narrator reads it).
 pub const SETTINGS_TITLE: &str = "Facet Settings";
@@ -544,10 +541,9 @@ impl MainWindow {
         pose: Pose,
         viewport_w: f32,
         body_h: f32,
-        locked: bool,
         maximized: bool,
     ) -> Div {
-        let (w, h) = if !maximized && locked {
+        let (w, h) = if !maximized {
             let target = self.sizes[view.ix()];
             (
                 f32::from(target.width),
@@ -619,18 +615,16 @@ impl Render for MainWindow {
             .and_then(|(_, out, _, _)| out)
             .and_then(|(view, pose)| {
                 self.content(view).map(|content| {
-                    self.view_box(view, pose, width, body_height, true, maximized)
+                    self.view_box(view, pose, width, body_height, maximized)
                         .child(content)
                         .child(div().absolute().inset_0().occlude())
                 })
             });
         let turns = self.turns;
         let current = match sample {
-            Some((pose, _, _, _)) => {
-                self.view_box(self.view, pose, width, body_height, true, maximized)
-            }
+            Some((pose, _, _, _)) => self.view_box(self.view, pose, width, body_height, maximized),
             None if !maximized && pending_resize => {
-                self.view_box(self.view, Pose::REST, width, body_height, true, maximized)
+                self.view_box(self.view, Pose::REST, width, body_height, maximized)
             }
             None => div().relative().size_full(),
         }

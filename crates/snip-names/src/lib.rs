@@ -544,13 +544,6 @@ impl Drop for LowChild {
     }
 }
 
-/// For tests: whether a process at Low integrity could make or open the namespace that
-/// [`private`] names objects in. Run inside [`with_low_integrity`].
-#[doc(hidden)]
-pub fn namespace_reachable() -> bool {
-    make_or_open(MEDIUM_LABEL).is_ok()
-}
-
 /// The raw form of a name for Windows calls: NUL-terminated UTF-16.
 #[doc(hidden)]
 pub fn wide(name: &str) -> Vec<u16> {
@@ -598,7 +591,11 @@ mod tests {
         if std::env::var_os(PROBE_VAR).is_none() {
             return;
         }
-        std::process::exit(if namespace_reachable() { 0 } else { 3 });
+        std::process::exit(if make_or_open(MEDIUM_LABEL).is_ok() {
+            0
+        } else {
+            3
+        });
     }
 
     /// A program at Low integrity (a sandboxed one of the same user) can neither make nor

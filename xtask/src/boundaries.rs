@@ -59,18 +59,8 @@ struct Edge<'a> {
     dev_only: bool,
 }
 
-/// Checks `metadata_json` (from `cargo metadata --format-version 1 --filter-platform ...`)
+/// Checks the parsed output of `cargo metadata`
 /// against [`PURE_CRATES`] and [`FORBIDDEN_NETWORK`].
-///
-/// Returns every violation sorted deterministically, or `Err` if the JSON cannot be read.
-pub fn check(metadata_json: &str) -> Result<Vec<Violation>, String> {
-    let metadata: Value = serde_json::from_str(metadata_json)
-        .map_err(|e| format!("cargo metadata output is not valid JSON: {e}"))?;
-    check_value(&metadata)
-}
-
-/// Like [`check`], operating on an already-parsed `cargo metadata` JSON value so callers
-/// that run multiple metadata checks avoid parsing the metadata DOM twice.
 pub fn check_value(metadata: &Value) -> Result<Vec<Violation>, String> {
     let packages = metadata
         .get("packages")

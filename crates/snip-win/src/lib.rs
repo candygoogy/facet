@@ -110,8 +110,7 @@ pub use copier::{
 };
 pub use cover_window::{COVER_STYLE, hidden_caption};
 pub use cursor::{
-    CursorFormat, CursorImage, CursorState, cursor_state, extent_from, hotspot_share,
-    pointer_extent, pointer_hotspot,
+    CursorFormat, CursorImage, CursorState, cursor_state, pointer_extent, pointer_hotspot,
 };
 pub use dialog::{
     CANCEL_LABEL, CloseChoice, DISCARD_LABEL, LossAction, SAVE_LABEL, UNSAVED_TEXT, UNSAVED_TITLE,
@@ -127,8 +126,7 @@ pub use frame::{
 };
 pub use graphics_ahead::{GraphicsAhead, list_graphics_ahead};
 pub use hidden_window::{
-    HiddenWindow, Hides, Shown, foreground_hides, hidden_window_over, hidden_window_over_any,
-    hiding_over,
+    HiddenWindow, Hides, foreground_hides, hidden_window_over, hidden_window_over_any,
 };
 pub use instance::{
     InstanceGuard, Launch, end_instance, forward_to_running, single_instance, try_claim_instance,
@@ -143,9 +141,7 @@ pub use mica::{
     MICA_ALT_BACKDROP, MICA_BACKDROP, apply_mica, backdrop_type, is_theme_area, is_theme_change,
     set_dark_frame,
 };
-pub use mouse_trail::{
-    MOVE_HISTORY, MovePoint, MoveTrail, message_time, move_history, move_history_into,
-};
+pub use mouse_trail::{MOVE_HISTORY, MovePoint, MoveTrail, message_time, move_history_into};
 pub use pixels::sum_rows_u16;
 pub use process::{Liveness, end_programs_at, liveness, open_to_wait, wait_for_exit};
 pub use recycle::{RecycleError, recycle_file};
@@ -167,7 +163,7 @@ pub use system::{
     AccentTextColors, ColourWatch, DisplayTargetKey, ForegroundGate, ForegroundReply,
     ForegroundReplySlot, ForegroundRequest, ForegroundToken, ForegroundTry, FullScreenCheck,
     HighContrastColors, MMCSS_TASK, NotificationState, ObservedHwnds, PriorityBoost,
-    RestoreForegroundRequest, RestoreReply, RestoreReplySlot, RestoreRevoke, accent_color,
+    RestoreForegroundRequest, RestoreReply, RestoreReplySlot, RestoreRevoke,
     accent_color_for_theme, accent_text_colors_for_theme, acrylic_allowed, allow_foreground,
     allow_foreground_once_ready, animations_enabled, bring_to_front, desktop_is_interactive,
     display_target_for_monitor, energy_saver_on, full_screen_app_hwnd, full_screen_game_monitor,

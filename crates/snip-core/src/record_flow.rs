@@ -56,8 +56,6 @@ pub(crate) const ENCODER_FAILED: &str =
     "Something happened, and we\u{2019}ve stopped recording. Your progress was saved.";
 // Snipping Tool's texts end "If this continues, send us your feedback."; Facet has no
 // feedback channel, so the sentence is left out.
-pub(crate) const HELPER_CRASHED: &str =
-    "Something happened, and we\u{2019}ve stopped recording. Your progress was saved.";
 pub(crate) const FAILED: &str =
     "Something happened, and we\u{2019}ve stopped recording. Wait a bit, then try again.";
 /// Earlier helpers either refuse the empty reservation or close the
@@ -1694,9 +1692,8 @@ fn finished_line(stopped: StopReason, copied: bool) -> Option<&'static str> {
         StopReason::DiskFull => Some(DISK_FULL),
         StopReason::WriteFailed => Some(failed_line(stopped, copied)),
         StopReason::DisplayLost => Some(DISPLAY_LOST),
-        StopReason::EncoderFailed | StopReason::HelperCrashed if copied => Some(PROGRESS_COPIED),
+        StopReason::EncoderFailed if copied => Some(PROGRESS_COPIED),
         StopReason::EncoderFailed => Some(ENCODER_FAILED),
-        StopReason::HelperCrashed => Some(HELPER_CRASHED),
         StopReason::NoMediaFeatures => Some(NO_MEDIA),
     }
 }
@@ -1755,7 +1752,7 @@ pub(crate) fn failed_line(reason: StopReason, copying: bool) -> &'static str {
         StopReason::DisplayLost => DISPLAY_LOST,
         StopReason::TooSmall => TOO_SMALL,
         StopReason::TargetClosed => TARGET_CLOSED,
-        StopReason::User | StopReason::EncoderFailed | StopReason::HelperCrashed => FAILED,
+        StopReason::User | StopReason::EncoderFailed => FAILED,
     }
 }
 
@@ -1777,7 +1774,6 @@ pub(crate) mod tests {
             (STOPPED_TITLE, TARGET_CLOSED),
             (STOPPED_TITLE, DISPLAY_LOST),
             (STOPPED_TITLE, ENCODER_FAILED),
-            (STOPPED_TITLE, HELPER_CRASHED),
             (STOPPED_TITLE, FAILED),
             (START_REFUSED_TITLE, START_REFUSED),
             (START_UNCERTAIN_TITLE, START_UNCERTAIN),
@@ -1826,14 +1822,12 @@ pub(crate) mod tests {
     #[test]
     fn a_copied_clip_s_warning_never_says_saved() {
         let line = |w: Option<ClipWarning>| w.map(|w| (w.title, w.line));
-        for stop in [StopReason::EncoderFailed, StopReason::HelperCrashed] {
-            let saved = finished_warning(stop, false, false);
-            assert_eq!(line(saved), Some((STOPPED_TITLE, ENCODER_FAILED)));
-            let copied = finished_warning(stop, false, true);
-            assert_eq!(line(copied), Some((STOPPED_TITLE, PROGRESS_COPIED)));
-            let failed = copied.map(not_copied);
-            assert_eq!(line(failed), Some((STOPPED_TITLE, STOPPED_NOT_COPIED)));
-        }
+        let saved = finished_warning(StopReason::EncoderFailed, false, false);
+        assert_eq!(line(saved), Some((STOPPED_TITLE, ENCODER_FAILED)));
+        let copied = finished_warning(StopReason::EncoderFailed, false, true);
+        assert_eq!(line(copied), Some((STOPPED_TITLE, PROGRESS_COPIED)));
+        let failed = copied.map(not_copied);
+        assert_eq!(line(failed), Some((STOPPED_TITLE, STOPPED_NOT_COPIED)));
         let saved = finished_warning(StopReason::User, true, false);
         assert_eq!(line(saved), Some((WITHOUT_SOUND_TITLE, WITHOUT_SOUND)));
         let copied = finished_warning(StopReason::User, true, true);
@@ -3292,7 +3286,7 @@ pub(crate) mod tests {
         r.temporary = Some(folder.clone());
         r.note = Some(data.join(CLIP_NOTE));
         assert!(r.open_external_clip(&path).is_empty());
-        let player = ExternalClip::open(&path).unwrap();
+        let player = ExternalClip::open_unless(&path, &|| false).unwrap();
         let moved = data.join("moved.mp4");
         assert!(fs::rename(&path, &moved).is_err());
         let mut share = Snapshot::clip(&folder, &path, &|| false).unwrap();

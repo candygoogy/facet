@@ -8,10 +8,10 @@ use crate::common::{mica, on_grey, paint_offscreen, rect, window_accent};
 use snip_draw::{Tool, default_style};
 use snip_geometry::{Bitmap, Rect, Size};
 use snip_render::{
-    Backend, Bar, Behind, ColorFormat, ControlId, ControlState, FlyoutKind, Image, Motion, Painter,
-    RecordAction, Renderer, TextMenuKind, TextTools, ToolbarKind, assert_picture, command_row,
-    command_row_dividers, command_row_min_width, crop_toolbar, flyout, markup_toolbar, menu_keys,
-    paint_canvas, paint_command_row, paint_crop, paint_flyout, paint_picture_edge,
+    Backend, Bar, Behind, ColorFormat, ControlId, ControlState, CropLook, FlyoutKind, Image,
+    Motion, Painter, RecordAction, Renderer, TextMenuKind, TextTools, ToolbarKind, assert_picture,
+    command_row, command_row_min_width, crop_toolbar, flyout, markup_toolbar, menu_keys,
+    paint_canvas_faded, paint_command_row, paint_crop_with, paint_flyout, paint_picture_edge_faded,
 };
 
 fn editor_bar(scale: u32) -> Bar {
@@ -121,26 +121,6 @@ fn narrow_editor_keeps_all_commands_when_scan_text_or_crop_opens() {
                 }
             }
         }
-    }
-}
-
-#[test]
-fn dividers_split_groups_inside_clusters_only() {
-    // A spread row keeps the three clusters apart without extra dividers.
-    let row = command_row(&editor_bar(100), 1200);
-    let lines = command_row_dividers(&row);
-    assert_eq!(lines.len(), 4, "{lines:?}");
-    let between = |a: ControlId, b: ControlId| {
-        let (a, b) = (control(&row, a), control(&row, b));
-        lines.iter().any(|l| l.left >= a.right && l.right <= b.left)
-    };
-    assert!(between(ControlId::Blur, ControlId::Crop));
-    assert!(between(ControlId::Crop, ControlId::ColorPick));
-    assert!(between(ControlId::Frame, ControlId::Zoom));
-    assert!(between(ControlId::Zoom, ControlId::SaveAs));
-    for l in &lines {
-        assert_eq!(l.width(), 1);
-        assert_eq!((l.top, l.bottom), (12, 36));
     }
 }
 
@@ -294,11 +274,11 @@ fn editor_pictures() {
         for (dark, theme) in [(true, "dark"), (false, "light")] {
             let shown = paint_offscreen(&r, size, |p| {
                 p.clear(mica(dark));
-                paint_canvas(p, canvas, picture, dark, 100);
+                paint_canvas_faded(p, canvas, picture, 1.0, dark, 100);
                 p.bitmap(&image, rect(0, 0, 300, 150), picture.into());
-                paint_picture_edge(p, picture, dark, 100);
+                paint_picture_edge_faded(p, picture, 1.0, 100);
                 if crop {
-                    paint_crop(p, picture, rect(260, 129, 460, 229), 100);
+                    paint_crop_with(p, picture, rect(260, 129, 460, 229), 100, CropLook::IN);
                 }
                 paint_command_row(p, &row, dark, window_accent(dark), None, &Motion::SETTLED);
             });
@@ -435,13 +415,13 @@ fn editor_canvas_in(
     } else {
         [0xf3, 0xf3, 0xf3, 0xff]
     });
-    paint_canvas(p, canvas, picture, dark, 150);
+    paint_canvas_faded(p, canvas, picture, 1.0, dark, 150);
     p.bitmap(
         image,
         rect(0, 0, 300, 150),
         snip_geometry::RectF::from(picture),
     );
-    paint_picture_edge(p, picture, dark, 150);
+    paint_picture_edge_faded(p, picture, 1.0, 150);
     if let Some(m) = mark {
         p.fill_rect(snip_geometry::RectF::from(m), [0x30, 0x30, 0xe0, 0xff]);
     }
@@ -664,11 +644,6 @@ fn the_editor_s_toast_comes_out_from_under_its_command_row() {
             &format!("editor-saved-{theme}"),
             &saved.crop(rect(0, 0, 1080, 240)).unwrap(),
         );
-        if let Some(dir) = std::env::var_os("SNIP_TOAST_PREVIEWS") {
-            let dir = std::path::Path::new(&dir);
-            let name = format!("editor-file-saved-{theme}.png");
-            snip_render::write_picture(&dir.join(name), &saved).unwrap();
-        }
     }
 }
 
@@ -732,14 +707,6 @@ fn the_editor_picker_bar_confirms_a_copy_in_place() {
         assert!(c >= 3.0, "{theme}: contrast {c}");
         let shown = copied.crop(rect(0, 0, 1080, 240)).unwrap();
         assert_picture(&format!("editor-picker-bar-copied-{theme}"), &shown);
-        if let Some(dir) = std::env::var_os("SNIP_PICKER_PREVIEWS") {
-            let dir = std::path::Path::new(&dir);
-            let plain = plain.crop(rect(0, 0, 1080, 240)).unwrap();
-            for (name, picture) in [("copy", &plain), ("check", &shown)] {
-                let file = dir.join(format!("editor-{name}-{theme}.png"));
-                snip_render::write_picture(&file, picture).unwrap();
-            }
-        }
     }
 }
 

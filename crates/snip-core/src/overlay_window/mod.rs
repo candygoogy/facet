@@ -1043,8 +1043,6 @@ fn arm_banner_click(hwnd: isize, tx: &mpsc::Sender<snip_win::BannerClick>) {
         return;
     };
     info!(
-        class = banner.class,
-        exe = banner.exe.as_str(),
         pid = banner.pid,
         left = banner.rect.left,
         top = banner.rect.top,
@@ -1078,9 +1076,8 @@ struct HiddenScanJob {
     hwnd: isize,
     /// Where the scan's result goes; `None`: no scan (the Text extractor).
     tx: Option<mpsc::Sender<Option<snip_win::HiddenWindow>>>,
-    /// Where the banner-click hook goes, if one is wanted ([`arm_banner_click`]); looked
-    /// for first, as it takes well under a millisecond.
-    banner: Option<mpsc::Sender<snip_win::BannerClick>>,
+    /// Arm the banner-click hook first, as it takes well under a millisecond.
+    banner: mpsc::Sender<snip_win::BannerClick>,
 }
 
 /// Returns a persistent lazy worker thread for `scan_hidden`, avoiding a per-open OS thread
@@ -1094,9 +1091,7 @@ fn hidden_scan_worker() -> Option<&'static mpsc::Sender<HiddenScanJob>> {
                 .name("hidden-window scan".into())
                 .spawn(move || {
                     while let Ok(job) = rx.recv() {
-                        if let Some(banner) = &job.banner {
-                            arm_banner_click(job.hwnd, banner);
-                        }
+                        arm_banner_click(job.hwnd, &job.banner);
                         let Some(tx) = job.tx else { continue };
                         let started = Instant::now();
                         let found = snip_win::hidden_window_over_any(&job.monitors);
@@ -3111,8 +3106,6 @@ struct State {
     /// The result is a capture the overlay finished as something else closed it
     /// ([`State::copy_drawing`]).
     closed_copy: bool,
-    /// The last session was on the Record side ([`record::REMEMBER_RECORD_SIDE`]).
-    video_last: bool,
     /// The format of the value last copied by hand from the picker's bar, HEX until then:
     /// `last` copies in it. Kept while snip runs.
     picker_last_copied: ColorFormat,
@@ -3392,7 +3385,6 @@ impl Overlay {
             key_from_hook: false,
             cancelled_by: None,
             closed_copy: false,
-            video_last: false,
             picker_copy_format: PickerCopyFormat::Last,
             picker_last_copied: ColorFormat::Hex,
             copy_on_click_changed: None,
@@ -5002,11 +4994,7 @@ impl State {
             .cloned()
             .ok_or(failed("overlay: empty layout"))?;
         // The bar is on the monitor under the pointer.
-        let video = extractor.is_none()
-            && !picker
-            && self.video_available
-            && (self.video_next
-                || (!self.unified_overlay && record::REMEMBER_RECORD_SIDE && self.video_last));
+        let video = extractor.is_none() && !picker && self.video_available && self.video_next;
         let mode = if video {
             record::record_mode(mode)
         } else {
@@ -5189,7 +5177,6 @@ impl State {
         markup.set_video(video);
         markup.set_record_sound(self.record_sound.0, self.record_sound.1);
         self.last_hidden_scan_clear = false;
-        self.video_last = video;
         let magnetic = if self.magnetic_edges {
             MagneticState::for_windows(&windows, &self.layout, windows_deferred)
         } else {
@@ -5834,11 +5821,8 @@ impl State {
         });
         // Presses on another program's notification banner go to the overlay
         // ([`snip_win::BannerClick`]).
-        let banner = {
-            let (tx, rx) = mpsc::channel();
-            s.banner_rx = Some(rx);
-            Some(tx)
-        };
+        let (banner, rx) = mpsc::channel();
+        s.banner_rx = Some(rx);
         let job = HiddenScanJob {
             monitors,
             hwnd,

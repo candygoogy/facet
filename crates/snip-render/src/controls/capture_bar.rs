@@ -10,7 +10,9 @@ use std::sync::Arc;
 use snip_geometry::design::menu::COMMAND_WIDTH;
 use snip_geometry::{Mode, Monitor, Rect, dip_to_px};
 
-use super::layout::{BUTTON_DIP, Group, MENU_WIDTH_DIP, menu, menu_at, place_toolbar, row};
+#[cfg(feature = "test-support")]
+use super::layout::place_toolbar;
+use super::layout::{BUTTON_DIP, Group, MENU_WIDTH_DIP, menu, menu_at, row};
 use super::magnifier::ColorFormat;
 use super::{Bar, CaptionCommand, Control, ControlId, ControlState, Menu, TextMenuItem, ToolKeys};
 
@@ -644,9 +646,8 @@ pub fn color_picker_bar_for(
 /// Space between a selection and its strip, in DIPs.
 pub(crate) const STRIP_GAP_DIP: f32 = 8.0;
 
-/// The four-button strip (Pin, Copy, Save as, Discard) shown beside a finished selection while
-/// Quick markup is on, placed by [`place_toolbar`] on `monitor`. The full Quick markup
-/// toolbar replaces it. Its menu is empty and never opens.
+/// The four-button selection strip used in reference pictures and hit tests.
+#[cfg(feature = "test-support")]
 pub fn selection_strip(monitor: &Monitor, selection: Rect) -> Bar {
     let scale = monitor.scale_percent;
     let buttons = [

@@ -679,15 +679,6 @@ impl SelectionLine {
         self.dash_paints
     }
 
-    /// Whether any template surface/target is currently allocated, for tests.
-    pub fn has_surfaces(&self) -> bool {
-        self.base.is_some()
-            || self.base_tiny.is_some()
-            || self.dashes.is_some()
-            || self.handles.is_some()
-            || self.snap.is_some()
-    }
-
     /// Where the selection line is placed (window pixels), if it is.
     pub fn placed(&self) -> Option<Rect> {
         self.placed

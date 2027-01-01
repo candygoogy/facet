@@ -67,15 +67,9 @@ pub struct TextPatch {
     pub patch: Rect,
     /// The three lines, top to bottom.
     pub lines: [TextLine; 3],
-    /// The font face.
-    pub font_name: &'static str,
-    /// The font's em height in pixels.
-    pub font_px: i32,
     /// The QR code including its white quiet zone of [`QR_QUIET_MODULES`] modules.
     pub qr: Rect,
-    /// The side of one QR module in pixels.
-    pub qr_module_px: i32,
-    /// The dark modules, each a square of `qr_module_px`.
+    /// The dark modules, each a square of `QR_MODULE_PX`.
     pub qr_dark: Vec<Rect>,
 }
 
@@ -251,10 +245,7 @@ pub fn text_patch(primary: Rect) -> Result<TextPatch, DataTooLong> {
     Ok(TextPatch {
         patch,
         lines,
-        font_name: FONT_NAME,
-        font_px: FONT_PX,
         qr,
-        qr_module_px: QR_MODULE_PX,
         qr_dark,
     })
 }
@@ -281,7 +272,7 @@ mod tests {
         let t = text_patch(primary).expect("the URL fits a QR code");
         assert!(inside(&primary, &t.patch), "{:?}", t.patch);
         assert!(inside(&t.patch, &t.qr), "{:?} {:?}", t.patch, t.qr);
-        let quiet = QR_QUIET_MODULES * t.qr_module_px;
+        let quiet = QR_QUIET_MODULES * QR_MODULE_PX;
         let code = Rect {
             left: t.qr.left + quiet,
             top: t.qr.top + quiet,
@@ -299,8 +290,8 @@ mod tests {
             let cell = Rect {
                 left: line.origin.x,
                 top: line.origin.y,
-                right: line.origin.x + line.text.len() as i32 * t.font_px * 6 / 10,
-                bottom: line.origin.y + t.font_px * 3 / 2,
+                right: line.origin.x + line.text.len() as i32 * FONT_PX * 6 / 10,
+                bottom: line.origin.y + FONT_PX * 3 / 2,
             };
             assert!(inside(&t.patch, &cell), "{line:?}");
             assert!(cell.right <= t.qr.left, "{line:?}");
@@ -324,17 +315,17 @@ mod tests {
                 left: line.origin.x,
                 top: line.origin.y,
                 right: t.qr.left,
-                bottom: line.origin.y + t.font_px * 3 / 2,
+                bottom: line.origin.y + FONT_PX * 3 / 2,
             };
             assert!(inside(&cell, &ink), "{part}: {ink:?} {cell:?}");
             // Wider than a narrow character per letter, taller than half the em.
             assert!(
-                ink.width() as i32 > part.len() as i32 * t.font_px / 4,
+                ink.width() as i32 > part.len() as i32 * FONT_PX / 4,
                 "{ink:?}"
             );
-            assert!(ink.height() as i32 > t.font_px / 2, "{ink:?}");
+            assert!(ink.height() as i32 > FONT_PX / 2, "{ink:?}");
             // After the line's first word.
-            assert!(ink.left > line.origin.x + t.font_px, "{ink:?}");
+            assert!(ink.left > line.origin.x + FONT_PX, "{ink:?}");
         }
         assert_eq!(t.ink_box("not on any line"), None);
     }

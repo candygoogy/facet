@@ -130,12 +130,6 @@ pub fn kept_line(line: String) -> Option<&'static str> {
     Some(k)
 }
 
-/// What the toast says: [`TOAST_TEXT_SAVED`] when the screenshot is auto-saved too, else
-/// [`TOAST_TEXT`].
-pub fn toast_text(saved: bool) -> &'static str {
-    if saved { TOAST_TEXT_SAVED } else { TOAST_TEXT }
-}
-
 /// Which of the top-centre toast's texts it shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToastSays {
@@ -315,7 +309,7 @@ fn text_style(scale_percent: u32) -> TextStyle {
     }
 }
 
-/// The width in pixels of `text` (from [`toast_text`]) at `scale_percent`, measured with
+/// The width in pixels of `text` (from [`ToastSays::text`]) at `scale_percent`, measured with
 /// `renderer`'s fonts. [`toast_rect`] takes it.
 pub fn toast_text_width(
     renderer: &Renderer,
@@ -1069,26 +1063,6 @@ mod tests {
             panic!("not the note");
         };
         assert!(said.chars().count() < 100 && !said.contains('\n'));
-    }
-
-    #[test]
-    fn the_text_says_saved_only_when_saved() {
-        assert_eq!(toast_text(false), "Screenshot copied to clipboard");
-        assert_eq!(toast_text(true), "Screenshot copied and saved");
-        let colour = ToastColour {
-            color: [44, 200, 7, 255],
-            format: ColorFormat::Hex,
-        };
-        assert_eq!(ToastSays::ColourCopied(colour).text(), "Colour copied");
-        assert_eq!(
-            ToastSays::ColourCopied(colour).kind(),
-            ToastKind::Colour(colour)
-        );
-        assert_eq!(ToastKind::Colour(colour).hold(), ToastKind::Done.hold());
-        assert_eq!(ToastSays::WindowCopied.text(), "Window copied to clipboard");
-        assert_eq!(ToastSays::TextCopied.text(), "Text copied");
-        assert_eq!(ToastSays::screenshot(true).text(), toast_text(true));
-        assert_eq!(ToastSays::screenshot(false).text(), toast_text(false));
     }
 
     #[test]

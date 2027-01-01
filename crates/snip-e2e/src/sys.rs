@@ -1438,20 +1438,6 @@ fn first_process(pick: impl Fn(&PROCESSENTRY32W) -> bool) -> Option<PROCESSENTRY
     found
 }
 
-/// Ends the process `pid` at once with exit code `code`, as a crash would: no clean-up runs
-/// in it. Only for a process the harness's own test copy started.
-pub fn end_process(pid: u32, code: u32) -> bool {
-    // SAFETY: plain call; the handle is closed below.
-    let Ok(h) = (unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) }) else {
-        return false;
-    };
-    // SAFETY: `h` came from OpenProcess with PROCESS_TERMINATE.
-    let ended = unsafe { TerminateProcess(h, code) }.is_ok();
-    // SAFETY: `h` came from OpenProcess and is not used afterwards.
-    let _ = unsafe { CloseHandle(h) };
-    ended
-}
-
 /// What [`on_console_break`] runs.
 static ON_BREAK: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
 
@@ -1491,8 +1477,8 @@ unsafe extern "system" fn outlive_break(ctrl: u32) -> BOOL {
     BOOL(1)
 }
 
-/// [`end_process`], then waits up to `limit` until the process has ended (its handle
-/// signalled): true once it is gone. Only for a process the harness's own test copy started.
+/// Ends the process `pid` at once with exit code `code` and waits up to `limit` for its
+/// handle to signal. True once it is gone. Only for a process the harness's own test copy started.
 pub fn end_process_and_wait(pid: u32, code: u32, limit: Duration) -> bool {
     // SAFETY: plain call; the handle is closed below.
     let Ok(h) = (unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) })

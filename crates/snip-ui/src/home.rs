@@ -2799,7 +2799,7 @@ fn told(
             .aria_label(words.trim_end().to_owned())
             .absolute()
             .size_full()
-            .a11y_live(live),
+            .a11y_live_if(Some(live)),
     )
 }
 

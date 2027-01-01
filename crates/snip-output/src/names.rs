@@ -9,8 +9,6 @@ pub enum Kind {
     Screenshot,
     /// A screen recording: `Screen Recording …`.
     Recording,
-    /// A GIF made from a recording: named like the recording.
-    Gif,
 }
 
 /// A local date and time, as the clock on the taskbar shows it.
@@ -38,7 +36,7 @@ pub fn file_name(kind: Kind, when: LocalTime, ext: &str) -> String {
     // date and time part follows the format below until a file saved by Snipping Tool is read.
     let prefix = match kind {
         Kind::Screenshot => "Screenshot",
-        Kind::Recording | Kind::Gif => "Screen Recording",
+        Kind::Recording => "Screen Recording",
     };
     let LocalTime {
         year,
@@ -101,12 +99,6 @@ mod tests {
                 when,
                 "mp4",
                 "Screen Recording 2026-11-18 214500.mp4",
-            ),
-            (
-                Kind::Gif,
-                when,
-                "gif",
-                "Screen Recording 2026-11-18 214500.gif",
             ),
             (
                 Kind::Screenshot,

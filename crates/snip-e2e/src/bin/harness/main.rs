@@ -1091,7 +1091,7 @@ fn take_saved_file(ctx: &Ctx) -> Result<Bitmap, String> {
     let leftover = std::fs::read_dir(&ctx.shots)
         .map(|d| d.count())
         .unwrap_or(0);
-    if !is_screenshot_name(&name, "png") {
+    if !is_screenshot_name(&name) {
         return Err(format!("the file name {name:?} is not Snipping Tool's"));
     }
     if leftover != 0 {
@@ -3157,7 +3157,7 @@ fn full_screen_runs(args: &Args, ctx: &Ctx, pid: u32) -> Result<(String, bool), 
                 looked = Instant::now();
                 let done = list_files(&ctx.shots).iter().any(|f| {
                     f.file_name()
-                        .is_some_and(|n| is_screenshot_name(&n.to_string_lossy(), "png"))
+                        .is_some_and(|n| is_screenshot_name(&n.to_string_lossy()))
                 });
                 if done {
                     saved = Some(ctx.clock.now());
@@ -3284,7 +3284,7 @@ fn delete_new_screenshots(folder: &Path, before: &[PathBuf]) -> (usize, usize) {
     {
         let named = f
             .file_name()
-            .is_some_and(|n| is_screenshot_name(&n.to_string_lossy(), "png"));
+            .is_some_and(|n| is_screenshot_name(&n.to_string_lossy()));
         if named && std::fs::remove_file(&f).is_ok() {
             deleted += 1;
         } else {

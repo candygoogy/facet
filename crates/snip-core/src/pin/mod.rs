@@ -1072,11 +1072,6 @@ impl PinManager {
         self.find(id).map(|p| p.window.state.opacity.get())
     }
 
-    /// The picture's size in pixels.
-    pub fn picture_size(&self, id: PinId) -> Option<Size> {
-        self.find(id).map(|p| p.window.state.picture.get())
-    }
-
     /// Zooms the pin to `zoom` around its centre (the menu's "Zoom 100%", Ctrl+0).
     pub fn set_zoom(&self, id: PinId, zoom: f32) {
         if let Some(p) = self.find(id).filter(|p| !p.window.state.closing.get()) {
@@ -1101,13 +1096,6 @@ impl PinManager {
         if let Some(p) = self.find(id).filter(|p| !p.window.state.closing.get()) {
             let percent = percent.clamp(snip_geometry::PIN_MIN_OPACITY, 100);
             window::set_opacity(p.window.hwnd, &p.window.state, percent, false);
-        }
-    }
-
-    /// Back to 100 % size about its centre and full opacity (as a middle click).
-    pub fn reset_view(&self, id: PinId) {
-        if let Some(p) = self.find(id).filter(|p| !p.window.state.closing.get()) {
-            window::reset_view(p.window.hwnd, &p.window.state);
         }
     }
 

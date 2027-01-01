@@ -237,41 +237,39 @@ function fontCharacters(file) {
   return chars;
 }
 
-async function steadyExample(page, selector, interact) {
-  await page.evaluate(async selector => {
-    const section = document.querySelector(selector);
+async function steadyExample(page, interact) {
+  await page.evaluate(() => {
+    const section = document.querySelector('#text');
     section.scrollIntoView({block:'center',behavior:'instant'});
-  }, selector);
-  await page.waitForFunction(selector => [...document.querySelectorAll(selector+' img')]
-    .every(img => img.complete && img.naturalWidth), selector);
+  });
+  await page.waitForFunction(() => [...document.querySelectorAll('#text img')]
+    .every(img => img.complete && img.naturalWidth));
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-  const positions = () => page.evaluate(selector => {
-    const parts = [selector,selector+' .about',selector+' .inspect',selector+' img','#speed','#faq','#get','footer'];
+  const positions = () => page.evaluate(() => {
+    const parts = ['#text','#text .about','#text .inspect','#text img','#speed','#faq','#get','footer'];
     return [scrollX,scrollY,document.documentElement.scrollWidth,document.body.scrollHeight,...parts.flatMap(part => {
       const {x,y,width,height} = document.querySelector(part).getBoundingClientRect();
       return [x,y,width,height];
     })];
-  }, selector);
+  });
   assert.equal(await page.locator('nav [aria-current=location]').getAttribute('href'),'#features');
   const start = await positions();
-  const check = async () => assert.deepEqual(await positions(),start,selector + ' moved at ' + page.viewportSize().width);
+  const check = async () => assert.deepEqual(await positions(),start,'#text moved at ' + page.viewportSize().width);
   await interact(check);
   await check();
 }
 
-async function inspectExample(page, selector, check) {
-  const button = page.locator(selector + ' .inspect');
+async function inspectExample(page, check) {
+  const button = page.locator('#text .inspect');
   await button.press('Enter');
   assert.equal(await button.getAttribute('aria-expanded'),'true');
-  if (selector === '#text') {
-    // Opacity isolates the fading group. It has to blend with the slip itself.
-    const blend = await page.locator('.picked').evaluate(el => getComputedStyle(el).mixBlendMode);
-    assert.equal(blend,'multiply');
-  }
+  // Opacity isolates the fading group. It has to blend with the slip itself.
+  const blend = await page.locator('.picked').evaluate(el => getComputedStyle(el).mixBlendMode);
+  assert.equal(blend,'multiply');
   await check();
-  const next = page.locator(selector + ' .caption button');
+  const next = page.locator('#text .caption button');
   await next.click();
-  assert.equal(await page.locator(selector).getAttribute('data-step'),'2');
+  assert.equal(await page.locator('#text').getAttribute('data-step'),'2');
   await check();
   await page.keyboard.press('Escape');
   assert.equal(await button.getAttribute('aria-expanded'),'false');
@@ -737,8 +735,8 @@ function registerSharedEngineTests(engine, pool) {
       'Tracking: AF-4082-9174-6620\nPickup code: 739 418 (Bay C3)\nHold until 14 October, 20:00';
     for (const [width,height] of [[390,844],[1440,900],[1920,1080],[2560,1440]]) {
       await page.setViewportSize({width,height});
-      await steadyExample(page, '#text', async check => {
-        await inspectExample(page, '#text', check);
+      await steadyExample(page, async check => {
+        await inspectExample(page, check);
         const box = await slip.boundingBox();
         const point = (x,y) => [box.x+box.width*x,box.y+box.height*y];
         // The code is marked when the page opens, and again after Select all below.
@@ -1413,7 +1411,7 @@ function registerSharedEngineTests(engine, pool) {
     const {page} = await openPage(t, pool, {viewport:{width:1440,height:900},reducedMotion:'reduce'});
     await page.goto(file('index.html'));
     await page.evaluate(() => document.fonts.ready);
-    await steadyExample(page, '#text', async check => {
+    await steadyExample(page, async check => {
       const phrase = page.locator('#text .about strong');
       const slip = page.locator('#text .extract');
       assert.equal(await slip.getAttribute('data-own-selection'),'');

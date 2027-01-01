@@ -50,8 +50,11 @@ fn area(r: &Rect) -> u64 {
 
 proptest! {
     #[test]
-    fn split_areas_sum_to_the_covered_area(layout in layout(), r in rect()) {
-        let split_area: u64 = layout.split(r).iter().map(|(_, part)| area(part)).sum();
+    fn monitor_at_matches_the_covered_area(layout in layout(), r in rect()) {
+        let intersection_area: u64 = layout.monitors().iter()
+            .filter_map(|m| m.bounds.intersect(&r))
+            .map(|part| area(&part))
+            .sum();
         let mut covered = 0u64;
         for y in r.top..r.bottom {
             for x in r.left..r.right {
@@ -60,15 +63,7 @@ proptest! {
                 }
             }
         }
-        prop_assert_eq!(split_area, covered);
-    }
-
-    #[test]
-    fn every_split_part_lies_on_its_monitor(layout in layout(), r in rect()) {
-        for (id, part) in layout.split(r) {
-            let m = layout.monitors().iter().find(|m| m.id == id).unwrap();
-            prop_assert_eq!(m.bounds.intersect(&part), Some(part));
-        }
+        prop_assert_eq!(intersection_area, covered);
     }
 }
 
@@ -218,7 +213,7 @@ fn seeded_mixed_scale_negative_rotated_and_tiny_layouts() {
             x += w;
         }
         let layout = Layout::new(monitors.clone())
-            .unwrap_or_else(|e| panic!("seed={seed:#x} case={case}: {e}"));
+            .unwrap_or_else(|e| panic!("seed={seed:#x} case={case}: {e:?}"));
         let vb = layout.virtual_bounds();
         assert!(!vb.is_empty(), "seed={seed:#x} case={case}: empty vb");
         for m in layout.monitors() {
@@ -272,7 +267,10 @@ fn seeded_mixed_scale_negative_rotated_and_tiny_layouts() {
             bottom: -3000 + (next_u64() as i32).rem_euclid(6000) + 900,
         };
         let got = recording_zone(zone, &mon_rects);
-        let parts = layout.split(zone);
+        let parts: Vec<_> = mon_rects
+            .iter()
+            .filter_map(|m| m.intersect(&zone))
+            .collect();
         if parts.is_empty() {
             assert_eq!(got, None, "seed={seed:#x} case={case}");
         } else {
@@ -280,7 +278,7 @@ fn seeded_mixed_scale_negative_rotated_and_tiny_layouts() {
                 .unwrap_or_else(|| panic!("seed={seed:#x} case={case}: expected recording_zone"));
             assert_eq!(mon_rects[idx].intersect(&zone), Some(part));
             let best_area = area(&part);
-            for (_, p) in &parts {
+            for p in &parts {
                 assert!(best_area >= area(p), "seed={seed:#x} case={case}");
             }
         }

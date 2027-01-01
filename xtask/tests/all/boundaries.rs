@@ -1,7 +1,7 @@
 //! Tests for `xtask::boundaries`.
 
 use serde_json::{Value, json};
-use xtask::boundaries::check;
+use xtask::boundaries::check_value;
 
 fn pkg(name: &str) -> Value {
     json!({
@@ -52,10 +52,9 @@ fn pure_crate_rejects_normal_windows_dep_but_allows_dev_windows_dep() {
                 { "id": "winapi#1.0.0", "deps": [] },
             ]
         }
-    })
-    .to_string();
+    });
 
-    let violations = check(&metadata).unwrap();
+    let violations = check_value(&metadata).unwrap();
     assert_eq!(violations.len(), 1);
     assert_eq!(violations[0].root, "snip-draw");
     assert_eq!(violations[0].target, "winapi");
@@ -96,10 +95,9 @@ fn workspace_crate_rejects_transitive_network_crate_but_allows_http() {
                 { "id": "tokio#1.0.0", "deps": [] },
             ]
         }
-    })
-    .to_string();
+    });
 
-    let violations = check(&metadata).unwrap();
+    let violations = check_value(&metadata).unwrap();
     let targets: Vec<(&str, &str)> = violations
         .iter()
         .map(|v| (v.root.as_str(), v.target.as_str()))

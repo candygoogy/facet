@@ -38,10 +38,7 @@ pub const PILL_TRAIL: Duration =
 
 /// Vertical offset of item `index` (from 0) inside the navigation list.
 pub fn item_top(index: usize) -> f32 {
-    #[allow(clippy::cast_precision_loss)]
-    {
-        index as f32 * (NAV_ITEM_HEIGHT + NAV_ITEM_GAP)
-    }
+    index as f32 * (NAV_ITEM_HEIGHT + NAV_ITEM_GAP)
 }
 
 /// Durations `(top_span, bottom_span)` for the accent pill moving from `from` to `to`:
@@ -445,7 +442,6 @@ mod tests {
     }
 
     #[gpui::test]
-    #[allow(clippy::expect_used)]
     fn a11y_nav_item_exposes_selected_state_and_hc_pill_contrasts(cx: &mut TestAppContext) {
         use crate::theme::Palette;
         use crate::widgets::a11y::{capture_in_render, inspect_node, windows_contrast_themes};

@@ -371,18 +371,6 @@ pub fn qr_kind(text: &str) -> QrKind {
     qr_target(text).kind
 }
 
-/// What the chip's copy button puts on the clipboard: for Email the address without its
-/// scheme and headers, for Phone the number without its scheme, for Link and Text the text
-/// as it is. `kind` is the code's kind; for any other the text is copied as it is.
-pub fn qr_copy_text(text: &str, kind: QrKind) -> String {
-    let t = qr_target(text);
-    if t.kind == kind {
-        t.copy
-    } else {
-        text.to_string()
-    }
-}
-
 /// The chip's label ([`qr_target`]).
 pub fn qr_label(text: &str) -> String {
     qr_target(text).label
@@ -550,6 +538,7 @@ mod tests {
         assert_eq!(qr_kind("tel:+39 (090) 555-01.42"), QrKind::Phone);
         assert_eq!(qr_kind("tel:*21*5550142%23"), QrKind::Phone);
         assert_eq!(qr_kind("tel:5550142;ext=12"), QrKind::Phone);
+        assert_eq!(qr_target("WIFI:S:x;;").copy, "WIFI:S:x;;");
         for t in [
             "javascript:alert(1)",
             "file:///C:/x",
@@ -591,21 +580,6 @@ mod tests {
             qr_kind(&too_long),
             QrKind::Text,
             "a host the chip cannot show whole"
-        );
-    }
-
-    #[test]
-    fn copy_text_drops_the_scheme_of_addresses() {
-        let link = "https://example.com/a";
-        assert_eq!(qr_copy_text(link, QrKind::Link), link);
-        assert_eq!(qr_copy_text("WIFI:S:x;;", QrKind::Text), "WIFI:S:x;;");
-        assert_eq!(
-            qr_copy_text("mailto:anna@example.com?subject=Hi", QrKind::Email),
-            "anna@example.com"
-        );
-        assert_eq!(
-            qr_copy_text("TEL:+390905550142", QrKind::Phone),
-            "+390905550142"
         );
     }
 
@@ -663,6 +637,7 @@ mod tests {
             Some("https://example.com/a%22b%3Cc%3E%5E%7C%60%7B%7D%27/%C3%A9")
         );
         assert_eq!(t.label, "https://example.com/a\"b<c>^|`{}'/é");
+        assert_eq!(t.copy, "https://Example.COM/a\"b<c>^|`{}'/é");
         let t = qr_target("https://münchen.example/stadt");
         assert_eq!(
             t.open.as_deref(),

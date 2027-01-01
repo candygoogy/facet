@@ -24,7 +24,7 @@ use snip_render::{
 use snip_win::notification::{
     ACCEPTS_NOTIFICATIONS, ClickSink, Shown, ToastText, Toasts, toast_xml, user_notification_state,
 };
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 /// How many captures a click on their notification can still open. The newest holds its
 /// picture whole (a whole 4K screen is 33 MB), the older ones only a PNG of it
@@ -251,12 +251,7 @@ fn notice_png(n: &Notice) -> Vec<u8> {
             .and_then(|b| snip_output::encode::decode_png(&b))
             .map(|b| {
                 let mut hero = hero_picture(&b);
-                let badge = Instant::now();
                 draw_play_badge(&mut hero);
-                debug!(
-                    us = badge.elapsed().as_micros() as u64,
-                    "notification: play badge drawn"
-                );
                 hero_png(&hero)
             })
             .unwrap_or_default(),
@@ -444,7 +439,7 @@ impl Kept {
     }
 
     /// The same, taking the clipboard's PNG of the picture when it is made
-    /// ([`snip_output::copy_image_then`]).
+    /// ([`snip_output::copy_image_timed`]).
     pub(crate) fn with_clip_png(mut self, png: ClipPng) -> Kept {
         self.clip_png = png;
         self
@@ -672,9 +667,6 @@ enum Job {
     Withdraw(u64),
     /// The banners on screen leave it; the log's word for why.
     HideBanners(&'static str),
-    /// Logs how many of snip's notifications the notification centre holds (tests).
-    #[cfg(test)]
-    CountInCentre(Sender<Option<u32>>),
 }
 
 /// The worker that shows Windows' notifications: it registers the activator for clicks,
@@ -933,10 +925,6 @@ impl Worker {
                     }
                 }
                 Job::HideBanners(why) => hide_banners(&toasts, &mut banners, why),
-                #[cfg(test)]
-                Job::CountInCentre(reply) => {
-                    let _ = reply.send(toasts.in_centre().ok());
-                }
                 Job::Withdraw(capture) => {
                     banners.forget(capture);
                     if let Err(e) = toasts.remove(&capture.to_string()) {
@@ -2605,13 +2593,6 @@ mod tests {
             copied_at: Some(Instant::now()),
             clip: None,
         });
-        // Answered right after the Show (one worker, in order): a few ms.
-        let (reply, count) = mpsc::channel();
-        notifier.send(Job::CountInCentre(reply));
-        eprintln!(
-            "notification: the app's in the notification centre after the first: {:?}",
-            count.recv_timeout(Duration::from_secs(2)).ok().flatten()
-        );
         wait_until(true, "the first notification did not show");
         let ms = ms_since(handed);
         eprintln!("notification: on screen {ms:.1} ms after the hand-over");

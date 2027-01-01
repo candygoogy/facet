@@ -17,8 +17,8 @@
 //! - [`latency`] matches each displayed edge position to the injected pointer position
 //!   that first reached it; [`calibrate`] finds the constant offset between the two while
 //!   the pointer holds still.
-//! - [`transition_latency`] does the same for Window mode, where the highlight jumps from
-//!   one window to the next.
+//! - [`transition_response_latency`] does the same for Window mode, where the highlight
+//!   jumps from one window to the next.
 //! - [`log_time`] reads the time stamp of a line of snip's log, [`drag_log`] what its
 //!   `overlay drag` line says about a drag: its own frame timing and the refreshes the
 //!   swap chains' frame statistics saw ([`DxgiRefreshes`]).
@@ -1097,7 +1097,7 @@ pub fn activation_problem(seen: &[OverlayShown], expected: &str) -> Option<Strin
     ))
 }
 
-/// What [`transition_latency`] found.
+/// What [`transition_response_latency`] found.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Transitions {
     /// For each state change of the pointer, the time until a frame showed the new state.
@@ -1105,39 +1105,8 @@ pub struct Transitions {
     /// Changes no frame showed before a later state appeared (or at all).
     pub missed: usize,
     /// For each of `values`: when the state changed and the time of the frame that showed it
-    /// (ms; filled by [`transition_response_latency`] only).
+    /// (ms).
     pub shown: Vec<(f64, f64)>,
-}
-
-/// Latency of a highlight that jumps between states (the window under the pointer in
-/// Window mode). `expected` lists when the pointer entered each state, in order; `shown`
-/// the frames' present times and the state each shows (`None`: unrecognised). A change
-/// counts as shown by the first frame at or after it that shows its state, unless a frame
-/// showed a later change's state, after that change, first.
-pub fn transition_latency(
-    expected: &[(f64, usize)],
-    shown: &[(f64, Option<usize>)],
-) -> Transitions {
-    let mut out = Transitions::default();
-    for (j, &(t, state)) in expected.iter().enumerate() {
-        let later = &expected[j + 1..];
-        let mut found = None;
-        for &(ft, fs) in shown.iter().filter(|(ft, _)| *ft >= t) {
-            let Some(s) = fs else { continue };
-            if s == state {
-                found = Some(ft);
-                break;
-            }
-            if later.iter().any(|&(lt, ls)| ls == s && lt <= ft) {
-                break;
-            }
-        }
-        match found {
-            Some(ft) => out.values.push(ft - t),
-            None => out.missed += 1,
-        }
-    }
-    out
 }
 
 /// Latency of a Window-mode highlight whose bright span `(left, right)` either jumps at once
@@ -1462,9 +1431,6 @@ pub struct HoverFrame {
     /// (`TraceRow::idle_qpc` in ms); `None` when another CPU frame was still due or on older
     /// traces without the column.
     pub idle_at: Option<f64>,
-    /// The hovered highlight target's horizontal span `[left, right)` in virtual-desktop
-    /// pixels (`TraceRow::highlight_x`), when traced.
-    pub highlight_x: Option<(i32, i32)>,
 }
 
 /// One of snip's traced frames as [`crossing_shown_by_trace`] reads it, times in ms.
@@ -1551,7 +1517,6 @@ impl TraceSession {
                 at,
                 highlight: r.highlight,
                 idle_at: r.idle_qpc.map(&ms),
-                highlight_x: r.highlight_x,
             });
         }
         out.retain(|c| !c.is_empty());
@@ -2308,7 +2273,6 @@ mod tests {
                     at,
                     highlight: close_highlight && (at - close).abs() < 1e-6,
                     idle_at: Some(at),
-                    highlight_x: None,
                 })
                 .collect();
             vec![chain]
@@ -3449,29 +3413,6 @@ mod tests {
                  QUNS_ACCEPTS_NOTIFICATIONS, the foreground window did not cover its monitor)"
             )
         );
-    }
-
-    #[test]
-    fn transitions_from_synthetic_series() {
-        // States 0 (no window), 1, 0, 2. Frames every 4 ms show each state 5 ms late,
-        // except state 0 between 1 and 2, which no frame shows.
-        let expected = [(0.0, 0), (20.0, 1), (40.0, 0), (42.0, 2)];
-        let shown: Vec<(f64, Option<usize>)> = (0..20)
-            .map(|k| {
-                let t = 4.0 * f64::from(k);
-                let s = if t >= 47.0 {
-                    2
-                } else if t >= 25.0 {
-                    1
-                } else {
-                    0
-                };
-                (t, Some(s))
-            })
-            .collect();
-        let tr = transition_latency(&expected, &shown);
-        assert_eq!(tr.missed, 1);
-        assert_eq!(tr.values, vec![0.0, 8.0, 6.0]);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Property tests for freeform paths.
 
 use proptest::prelude::*;
-use snip_geometry::{FreeformPath, Point};
+use snip_geometry::{Bitmap, FreeformPath, Point};
 
 proptest! {
     #[test]
@@ -14,7 +14,11 @@ proptest! {
         }
         let Some(path) = f.close() else { return Ok(()) };
         let b = path.bounds();
-        let mask = path.mask();
+        let mut mask = Bitmap::new(b.size());
+        path.for_each_span(|row, from, to| {
+            let start = row * b.width() as usize;
+            mask.bgra[(start + from) * 4..(start + to) * 4].fill(255);
+        });
         prop_assert_eq!(mask.size, b.size());
         for y in b.top..b.bottom {
             for x in b.left..b.right {

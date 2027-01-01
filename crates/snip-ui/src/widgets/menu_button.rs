@@ -7,10 +7,10 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AccessibleAction, Anchor, AnyElement, App, Div, Edges, ElementId, FocusHandle, Hsla,
-    InteractiveElement, Interactivity, IntoElement, KeyDownEvent, MouseButton, ParentElement,
-    RenderOnce, Role, SharedString, Stateful, StatefulInteractiveElement as _, StyleRefinement,
-    Styled, Window, anchored, canvas, deferred, div, point, px,
+    AccessibleAction, Anchor, AnyElement, App, Div, Edges, ElementId, Hsla, InteractiveElement,
+    Interactivity, IntoElement, KeyDownEvent, MouseButton, ParentElement, RenderOnce, Role,
+    SharedString, Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled, Window,
+    anchored, canvas, deferred, div, point, px,
 };
 
 use crate::theme::{RADIUS_CONTROL, palette};
@@ -48,8 +48,6 @@ pub struct MenuButton {
     dim_inactive: bool,
     name: SharedString,
     open: bool,
-    /// The keyboard focus's handle, when its owner keeps it (to focus the button itself).
-    focus: Option<FocusHandle>,
     children: Vec<AnyElement>,
 }
 
@@ -69,16 +67,8 @@ impl MenuButton {
             dim_inactive: false,
             name: name.into(),
             open: false,
-            focus: None,
             children: Vec::new(),
         }
-    }
-
-    /// Takes the keyboard focus through `handle` instead of a handle of its own, so its
-    /// owner can put the focus back on it.
-    pub fn focus(mut self, handle: &FocusHandle) -> MenuButton {
-        self.focus = Some(handle.clone());
-        self
     }
 
     /// Compact `32×28` title-bar button size (`14 px` glyph) centred cleanly inside a `32`-DIP
@@ -171,12 +161,6 @@ impl RenderOnce for FacetMenuButton {
             window.use_keyed_state(ElementId::from((id.clone(), "menu-slot")), cx, |_, cx| {
                 PopupSlot::new(cx)
             });
-        // A handle the owner keeps is the one the menu gives the focus back to.
-        if let Some(focus) = self.button.focus.clone()
-            && slot.read(cx).trigger_focus != focus
-        {
-            slot.update(cx, |s, _| s.trigger_focus = focus);
-        }
         let open = slot.read(cx).open;
         let bounds_cell = Rc::clone(&slot.read(cx).trigger_bounds);
         self.button.open = open;
@@ -322,7 +306,7 @@ impl RenderOnce for MenuButton {
                 s.trigger_focus.clone(),
             )
         };
-        let focus = self.focus.unwrap_or(slot_focus).tab_stop(true);
+        let focus = slot_focus.tab_stop(true);
         let ring = shows_focus(&focus, window);
         let open = self.open;
         let standard = self.kind == MenuButtonKind::Standard;

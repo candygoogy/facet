@@ -50,11 +50,7 @@ fn stays_directly_in_dir(dir: &Path, candidate: &Path) -> bool {
 }
 
 fn kind_strategy() -> impl Strategy<Value = Kind> {
-    prop_oneof![
-        Just(Kind::Screenshot),
-        Just(Kind::Recording),
-        Just(Kind::Gif)
-    ]
+    prop_oneof![Just(Kind::Screenshot), Just(Kind::Recording)]
 }
 
 fn calendar_time() -> impl Strategy<Value = LocalTime> {
@@ -161,7 +157,7 @@ proptest! {
     }
 
     /// Within 4-digit years, `file_name` is an order-preserving encoding of `LocalTime` and keeps
-    /// screenshots distinct from recordings/GIFs.
+    /// screenshots distinct from recordings.
     #[test]
     fn file_name_preserves_chronological_order_and_kind_separation(
         kind in kind_strategy(),
@@ -177,9 +173,7 @@ proptest! {
 
         let shot = file_name(Kind::Screenshot, t1, ext);
         let rec = file_name(Kind::Recording, t1, ext);
-        let gif = file_name(Kind::Gif, t1, ext);
         prop_assert_ne!(&shot, &rec);
-        prop_assert_eq!(&rec, &gif);
     }
 
     /// `unique_path` selects the base path when free, or the smallest free `(n)` slot (`n >= 2`),

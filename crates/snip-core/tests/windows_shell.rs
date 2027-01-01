@@ -1,14 +1,12 @@
-//! Share placements, offscreen only. Separate binary for process-wide contrast.
+//! Share placements.
 #![allow(clippy::unwrap_used)]
 
 use snip_draw::{Tool, default_style};
 use snip_geometry::{Point, Rect, dip_to_px};
-use snip_render::contrast::{self, DESERT, NIGHT_SKY};
 use snip_render::{
-    Backdrop, Backend, Bar, ClipBarState, ClipLook, ControlId, ControlState, Motion, PreviewAction,
-    PreviewLayout, PreviewNote, PreviewView, RecordAction, Renderer, Surface, TextTools,
-    ToolbarKind, clip_bar, command_row, command_row_min_width, markup_toolbar, paint_clip_bar,
-    paint_command_row, paint_preview, preview_layout, preview_rect,
+    Bar, ClipBarState, ControlId, ControlState, PreviewAction, PreviewLayout, PreviewNote,
+    RecordAction, TextTools, ToolbarKind, clip_bar, command_row, command_row_min_width,
+    markup_toolbar, preview_layout, preview_rect,
 };
 use snip_win::share;
 
@@ -147,118 +145,30 @@ fn share_follows_copy_only_in_the_editor_even_at_minimum_width() {
 }
 
 #[test]
-fn share_on_the_three_surfaces_uses_the_same_glyph_in_each_theme() {
-    let renderer = Renderer::new(Backend::Software).unwrap();
-    for (name, scale, dark, palette) in [
-        ("light", 100, false, None),
-        ("dark", 150, true, None),
-        ("night", 200, true, Some(NIGHT_SKY)),
-        ("desert", 125, false, Some(DESERT)),
-    ] {
-        contrast::set(palette);
+fn saved_clip_share_uses_the_shared_label_and_icon_at_each_scale() {
+    let state = ClipBarState {
+        playing: false,
+        muted: false,
+        position_ms: 0,
+        duration_ms: 81000,
+        trimming: false,
+        busy: None,
+        kept_ms: 0,
+        kept_frames: 0,
+        temporary: false,
+    };
+    for scale in [100, 125, 150, 200] {
         let px = |dip| dip_to_px(dip, scale);
-        let area = Rect {
-            left: 0,
-            top: 0,
-            right: px(1104.),
-            bottom: px(445.),
-        };
-        let mut target = renderer.offscreen(area.size()).unwrap();
-        let mut p = target.begin().unwrap();
-        let accent = [0xc9, 0x5b, 0x07, 255];
-        p.clear(if dark {
-            [32, 32, 32, 255]
-        } else {
-            [244, 244, 244, 255]
-        });
-        for (i, note) in notes().iter().enumerate() {
-            let layout = card(scale, note, px(4. + 368. * i as f32));
-            paint_preview(
-                &mut p,
-                &PreviewView {
-                    layout: &layout,
-                    note,
-                    auto_save: !matches!(
-                        note,
-                        PreviewNote::ClipSaved {
-                            temporary: true,
-                            ..
-                        }
-                    ),
-                    thumb: None,
-                    dark,
-                    accent,
-                    surface: Surface::Solid,
-                    hover: Some(ACTION),
-                    pressed: None,
-                    blends: &[],
-                },
-            );
-        }
-        let toolbar = markup_toolbar(
-            ToolbarKind::Editor,
-            scale,
-            Tool::Pen,
-            &default_style(),
-            true,
-            false,
-            TextTools::Hidden,
-            RecordAction::Hidden,
-        );
-        let mut row = command_row(&toolbar, area.right).translate(0, px(342.));
-        hover_share(&mut row, ControlId::Share);
-        paint_command_row(
-            &mut p,
-            &row,
-            dark,
-            accent,
-            Some(ControlId::Share),
-            &Motion::SETTLED,
-        );
-        let state = ClipBarState {
-            playing: false,
-            muted: false,
-            volume: 1.,
-            position_ms: 0,
-            duration_ms: 81000,
-            trimming: false,
-            busy: None,
-            kept_ms: 0,
-            kept_frames: 0,
-            temporary: false,
-        };
         let mut bar = clip_bar(
             Rect {
+                left: 0,
                 top: px(396.),
+                right: px(1104.),
                 bottom: px(440.),
-                ..area
             },
             scale,
             &state,
         );
         hover_share(&mut bar, ControlId::ClipShare);
-        paint_clip_bar(
-            &mut p,
-            &bar,
-            &state,
-            &ClipLook {
-                dark,
-                accent,
-                focus: Some(ControlId::ClipShare),
-                motion: &Motion::SETTLED,
-                backdrop: &Backdrop::new(0.),
-                behind: None,
-            },
-        );
-        p.finish().unwrap();
-        let image = target.read_back().unwrap();
-        assert_eq!(image.size, area.size());
-        if let Some(dir) = std::env::var_os("FACET_SHELL_PICTURES") {
-            std::fs::write(
-                std::path::Path::new(&dir).join(format!("{name}.png")),
-                snip_output::encode_png(&image),
-            )
-            .unwrap();
-        }
     }
 }

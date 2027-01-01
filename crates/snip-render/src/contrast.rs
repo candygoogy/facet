@@ -59,8 +59,6 @@ pub struct Contrast {
     pub highlight_text: [u8; 4],
     /// `COLOR_GRAYTEXT`: disabled text and icons.
     pub gray: [u8; 4],
-    /// `COLOR_HOTLIGHT`: links.
-    pub hotlight: [u8; 4],
     /// `COLOR_BTNFACE`: a standard button's fill.
     pub button: [u8; 4],
     /// `COLOR_BTNTEXT`: a standard button's text and border.
@@ -77,7 +75,6 @@ impl Contrast {
             highlight: bgra(hc.highlight),
             highlight_text: bgra(hc.highlight_text),
             gray: bgra(hc.gray_text),
-            hotlight: bgra(hc.hotlight),
             button: bgra(hc.btn_face),
             button_text: bgra(hc.btn_text),
         }
@@ -185,7 +182,6 @@ pub const NIGHT_SKY: Contrast = Contrast {
     highlight: [0xfd, 0xb4, 0xd6, 0xff],
     highlight_text: [0x2b, 0x2b, 0x2b, 0xff],
     gray: [0xa6, 0xa6, 0xa6, 0xff],
-    hotlight: [0xff, 0x80, 0x80, 0xff],
     button: [0x00, 0x00, 0x00, 0xff],
     button_text: [0xff, 0xff, 0xff, 0xff],
 };
@@ -197,7 +193,6 @@ pub const DESERT: Contrast = Contrast {
     highlight: [0x09, 0x39, 0x90, 0xff],
     highlight_text: [0xef, 0xfa, 0xff, 0xff],
     gray: [0x67, 0x67, 0x67, 0xff],
-    hotlight: [0x75, 0x5e, 0x1c, 0xff],
     button: [0xef, 0xfa, 0xff, 0xff],
     button_text: [0x3d, 0x3d, 0x3d, 0xff],
 };

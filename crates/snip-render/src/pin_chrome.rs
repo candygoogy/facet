@@ -757,20 +757,6 @@ pub(crate) fn badge_turn(alpha: f32, scale: f32, target: f32) -> (Way, Way) {
     (way(alpha, target), way(scale, 1.0))
 }
 
-/// The badge's own opacity: whole, on a click-through pin too (dimmed by its colour,
-/// [`through_colours`], never made see-through), so with the ring's floor it never shows
-/// under [`crate::pin_layer::RING_FLOOR`] ([`badge_opacity`]).
-const fn badge_fade(_through: bool) -> f32 {
-    1.0
-}
-
-/// How strongly the badge shows at rest on a pin at `opacity` (0 to 1), click-through or
-/// not: the ring's opacity ([`crate::pin_layer::frame_opacities`]) times its own.
-#[cfg(test)]
-pub(crate) fn badge_opacity(opacity: f32, through: bool) -> f32 {
-    crate::pin_layer::frame_opacities(opacity).1 * badge_fade(through)
-}
-
 fn button_dip(small: bool) -> (f32, f32) {
     if small { SMALL_BUTTON_DIP } else { BUTTON_DIP }
 }
@@ -1307,9 +1293,7 @@ fn build(device: &IDCompositionDevice, hwnd: HWND) -> windows::core::Result<Buil
 /// ([`PinLayer::commit`]).
 pub struct PinChrome {
     device: IDCompositionDevice,
-    /// Everything, kept with the chrome.
-    _root: IDCompositionVisual,
-    /// The same root, which [`PinChrome::cover`] fades.
+    /// The root, which [`PinChrome::cover`] fades.
     cover_root: IDCompositionVisual,
     /// The frame: a visual at the pin's top-left pixel, over the one the pin's layer fades,
     /// closes and grows ([`PinLayer::set_frame`]), over the shadows, then the glow, the
@@ -1433,8 +1417,7 @@ impl Renderer {
             label: Fade::new(&device, b.label)?,
             hint: Fade::new(&device, b.hint)?,
             device,
-            cover_root: b.root.clone(),
-            _root: b.root,
+            cover_root: b.root,
             frame_origin: b.frame_origin,
             rest: b.rest,
             up: b.up,
@@ -1810,7 +1793,6 @@ impl PinChrome {
             self.badge_shift.set(Point::default());
         }
         self.place()?;
-        let target = badge_fade(on);
         let run = |scale: Option<IDCompositionAnimation>| -> windows::core::Result<()> {
             // SAFETY: plain calls on live objects of one device; the animation is copied.
             unsafe {
@@ -1827,7 +1809,7 @@ impl PinChrome {
             }
         };
         if !self.look.get().animate {
-            self.badge.set_now(target)?;
+            self.badge.set_now(1.0)?;
             self.badge_scale_curve.replace(None);
             return run(None).map_err(win("render: pin badge"));
         }
@@ -1835,7 +1817,7 @@ impl PinChrome {
             Some((c, since)) => c.at(since.elapsed().as_secs_f64()),
             None => 1.0,
         };
-        let (alpha, scale) = badge_turn(self.badge.now(), scale_now, target);
+        let (alpha, scale) = badge_turn(self.badge.now(), scale_now, 1.0);
         let open = open_curve(LIFT_MS as f64 / 1000.0);
         if let Some((from, to)) = alpha {
             self.badge.play(&self.device, open.lerp(from, to))?;
@@ -2544,11 +2526,10 @@ pub(crate) mod tests {
     /// shows.
     #[test]
     fn a_click_through_turn_goes_on_from_what_the_badge_shows() {
-        let target = badge_fade(true);
-        assert_eq!(badge_turn(1.0, 1.0, target), (None, None));
+        assert_eq!(badge_turn(1.0, 1.0, 1.0), (None, None));
         assert_eq!(
-            badge_turn(0.4, 1.2, target),
-            (Some((0.4, target)), Some((1.2, 1.0)))
+            badge_turn(0.4, 1.2, 1.0),
+            (Some((0.4, 1.0)), Some((1.2, 1.0)))
         );
     }
 
@@ -2684,17 +2665,8 @@ pub(crate) mod tests {
         assert!(!pin_small(Size { w: 147, h: 102 }, 150, true));
     }
 
-    /// The badge is never under 60 %, see-through or click-through; a click-through pin's
-    /// badge is dimmed by its colour, solid, its glyph at full strength.
     #[test]
-    fn the_badge_never_shows_under_60_percent() {
-        for opacity in [0.2, 0.4, 0.6, 0.8, 1.0] {
-            for through in [false, true] {
-                let o = badge_opacity(opacity, through);
-                assert!(o >= 0.6 - 1e-6, "{opacity} {through}: {o}");
-            }
-        }
-        assert_eq!(badge_opacity(1.0, true), 1.0);
+    fn click_through_dims_the_badge_colour_and_keeps_the_glyph_solid() {
         let accent = [0xd4, 0x78, 0x00, 0xff];
         let (fill, ink) = through_colours(accent);
         assert_eq!(fill[3], 0xff, "solid");

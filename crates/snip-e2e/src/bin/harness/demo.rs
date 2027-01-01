@@ -381,7 +381,7 @@ impl Demo<'_> {
     fn glide(&self, to: (i32, i32)) -> Result<(), String> {
         let from = sys::cursor_pos().unwrap_or(to);
         let bend = if (to.0 + to.1) % 2 == 0 { 1.0 } else { -1.0 };
-        self.play(&human_path(from, to, None, bend))
+        self.play(&human_path(from, to, bend))
     }
 
     /// Glides to `at` and clicks there.
@@ -469,7 +469,7 @@ impl Demo<'_> {
     ) -> Result<(), String> {
         self.check()?;
         let crop = if self.wide { self.wide_crop() } else { crop };
-        let crop = crop_of(crop, 0, self.m.bounds).ok_or("the take's crop is off the screen")?;
+        let crop = crop_of(crop, self.m.bounds).ok_or("the take's crop is off the screen")?;
         let local = crop.translate(-self.m.bounds.left, -self.m.bounds.top);
         let mp4 = self.out.join(format!("{name}.mp4"));
         self.filmer.begin(local, &mp4)?;
@@ -498,7 +498,7 @@ impl Demo<'_> {
     /// A still of `area` (screen pixels) from the latest frame, as `name`.png.
     fn still(&mut self, name: &str, area: Rect) -> Result<(), String> {
         self.check()?;
-        let area = crop_of(area, 0, self.m.bounds).ok_or("the still is off the screen")?;
+        let area = crop_of(area, self.m.bounds).ok_or("the still is off the screen")?;
         let png = self.out.join(format!("{name}.png"));
         // A frame newer than the last change: the filmer keeps the latest one.
         std::thread::sleep(Duration::from_millis(60));
@@ -810,7 +810,6 @@ fn clip(d: &mut Demo) -> Result<(), String> {
         &snip_render::ClipBarState {
             playing: false,
             muted: false,
-            volume: 1.0,
             position_ms: 0,
             duration_ms: 3000,
             trimming: false,

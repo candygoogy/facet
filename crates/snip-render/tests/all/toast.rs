@@ -8,7 +8,7 @@ use snip_geometry::{Bitmap, Size};
 use snip_render::{
     Backend, ColorFormat, Painter, Renderer, Surface, ToastColour, ToastKind, ToastLayout,
     ToastMessage, ToastSays, ToastView, assert_picture, paint_toast, paint_toast_surface,
-    toast_layout, toast_message_width, toast_rect, toast_text, toast_text_width,
+    toast_layout, toast_message_width, toast_rect, toast_text_width,
 };
 
 #[test]
@@ -25,13 +25,13 @@ fn toast_sits_top_centre_of_the_work_area() {
 #[test]
 fn toast_width_follows_its_text() {
     let r = Renderer::new(Backend::Software).unwrap();
-    let w100 = toast_text_width(&r, toast_text(false), 100).unwrap();
-    let w150 = toast_text_width(&r, toast_text(false), 150).unwrap();
+    let w100 = toast_text_width(&r, ToastSays::screenshot(false).text(), 100).unwrap();
+    let w150 = toast_text_width(&r, ToastSays::screenshot(false).text(), 150).unwrap();
     // "Screenshot copied to clipboard" in 14 px Segoe UI Variable: about 192 px.
     assert!((170.0..215.0).contains(&w100), "{w100}");
     assert!((w150 / w100 - 1.5).abs() < 0.05, "{w100} {w150}");
     // "Screenshot copied and saved" is a little shorter.
-    let saved = toast_text_width(&r, toast_text(true), 100).unwrap();
+    let saved = toast_text_width(&r, ToastSays::screenshot(true).text(), 100).unwrap();
     assert!(saved > 150.0 && saved < w100, "{saved} {w100}");
 }
 
@@ -94,7 +94,7 @@ fn pictures(r: &Renderer, name: &str, message: ToastMessage<'_>) {
 fn the_surface_alone_is_the_full_toast_without_icon_and_text() {
     let message = ToastMessage {
         kind: ToastKind::Done,
-        text: toast_text(false),
+        text: ToastSays::screenshot(false).text(),
     };
     let r = Renderer::new(Backend::Software).unwrap();
     let layout = layout_for(toast_message_width(&r, &message, 100).unwrap());
@@ -158,7 +158,7 @@ fn toast_pictures() {
             name,
             ToastMessage {
                 kind: ToastKind::Done,
-                text: toast_text(saved),
+                text: ToastSays::screenshot(saved).text(),
             },
         );
     }

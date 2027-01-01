@@ -100,7 +100,7 @@ fn task_dialog() -> Option<TaskDialogIndirectFn> {
 
 /// Asks whether to save the changes of the window `owner` before it closes: a modal
 /// dialog over it ("Do you want to save your work?" / "There are unsaved changes."), Save
-/// first and focused (TODO: observe which button Snipping Tool focuses). Blocks until
+/// first and focused. Blocks until
 /// answered; anything but Save or Don't save is Cancel.
 pub fn ask_unsaved(owner: isize) -> CloseChoice {
     question(owner, UNSAVED_TITLE, UNSAVED_TEXT, None)

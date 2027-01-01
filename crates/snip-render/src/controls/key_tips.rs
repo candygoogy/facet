@@ -17,8 +17,7 @@ use crate::painter::{Backdrop, Painter};
 
 /// A key tip's height and least width (a square keycap for one letter), the padding across
 /// its letters, and its distance below the control's bottom edge, in DIPs.
-// TODO(F8 observe): Snipping Tool's key tips; WinUI's KeyTip is a ToolTip, so the
-// tooltip's look and gap, on a smaller panel.
+// WinUI's KeyTip is a ToolTip, so it uses the tooltip's look and gap on a smaller panel.
 const HEIGHT_DIP: f32 = 20.0;
 const PAD_X_DIP: f32 = 5.0;
 const BELOW_DIP: f32 = 6.0;

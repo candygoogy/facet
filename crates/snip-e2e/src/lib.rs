@@ -62,8 +62,8 @@ pub fn pattern_position(bgra: [u8; 4]) -> (u32, u32) {
 
 /// Whether `name` is a screenshot file name as Snipping Tool gives it:
 /// `Screenshot YYYY-MM-DD HHMMSS.png`, optionally with ` (n)` before the extension.
-pub fn is_screenshot_name(name: &str, ext: &str) -> bool {
-    is_capture_name(name, "Screenshot", ext)
+pub fn is_screenshot_name(name: &str) -> bool {
+    is_capture_name(name, "Screenshot", "png")
 }
 
 /// Whether `name` is a recording's file name as Facet gives it (`Kind::Recording`):
@@ -315,21 +315,6 @@ pub fn filetime_utc(filetime: u64) -> String {
     )
 }
 
-/// How many lines of `log` hold every one of `parts`: how the harness counts snip's log
-/// lines (`overlay: scan done`, `settings: changes applied`, ...) to wait for one more.
-pub fn count_lines(log: &str, parts: &[&str]) -> usize {
-    log.lines()
-        .filter(|l| parts.iter().all(|p| l.contains(p)))
-        .count()
-}
-
-/// The last line of `log` that holds every one of `parts`.
-pub fn last_line<'a>(log: &'a str, parts: &[&str]) -> Option<&'a str> {
-    log.lines()
-        .rev()
-        .find(|l| parts.iter().all(|p| l.contains(p)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,11 +344,8 @@ mod tests {
 
     #[test]
     fn capture_names() {
-        assert!(is_screenshot_name(
-            "Screenshot 2026-11-18 214500.png",
-            "png"
-        ));
-        assert!(!is_screenshot_name("Screenshot 2026-11-18 2145.png", "png"));
+        assert!(is_screenshot_name("Screenshot 2026-11-18 214500.png"));
+        assert!(!is_screenshot_name("Screenshot 2026-11-18 2145.png"));
         assert!(is_recording_name("Screen Recording 2026-12-03 101500.mp4"));
         assert!(is_recording_name(
             "Screen Recording 2026-12-03 101500 (2).mp4"
@@ -398,23 +380,6 @@ mod tests {
         assert!(!header_from(0x20, 0xff, 0xff, "1", "t").ends_with("provisional"));
         assert!(header_from(0x4000, 0xff, 0xff, "1", "t").ends_with(" provisional"));
         assert!(header_from(0x20, 0x0f, 0xff, "1", "t").ends_with(" provisional"));
-    }
-
-    #[test]
-    fn log_lines_count_only_when_every_part_is_there() {
-        let log = "t INFO transient animation what=\"toast\" frames=20\n\
-                   t INFO transient animation what=\"card\" frames=21\n\
-                   t INFO overlay: scan done qr_chips=1\n\
-                   t INFO transient animation what=\"card\" frames=22";
-        let card = ["transient animation", "what=\"card\""];
-        assert_eq!(count_lines(log, &card), 2);
-        assert_eq!(
-            last_line(log, &card),
-            Some("t INFO transient animation what=\"card\" frames=22")
-        );
-        assert_eq!(count_lines(log, &["overlay: scan done"]), 1);
-        assert_eq!(count_lines(log, &["settings: changes applied"]), 0);
-        assert_eq!(last_line("", &card), None);
     }
 
     #[test]

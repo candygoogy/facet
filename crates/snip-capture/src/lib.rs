@@ -44,7 +44,7 @@ pub use warm::{SparePictures, WarmDuplication};
 pub use windows::{
     Hug, Hugged, title_of, window_rects_snapshot, window_snapshot, window_snapshot_quick,
 };
-pub use zones::{Wake, ZoneSource, child_zones};
+pub use zones::{Wake, ZoneSource};
 
 /// Why a capture failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

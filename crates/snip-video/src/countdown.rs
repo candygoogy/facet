@@ -106,11 +106,13 @@ impl Clock {
     }
 }
 
-/// How a countdown on `clock` (`None`: not begun) that shows (`shown`) looks when cancelled
+/// How a countdown on `clock` that shows (`shown`) looks when cancelled
 /// at `now`: what it leaves from. `None` when it goes at once (not shown, gone already, or
 /// Windows' "Animation effects" off).
-fn leave_from(clock: Option<Clock>, shown: bool, now: Instant) -> Option<CountdownFrame> {
-    let clock = clock.filter(|c| shown && c.animate)?;
+fn leave_from(clock: Clock, shown: bool, now: Instant) -> Option<CountdownFrame> {
+    if !shown || !clock.animate {
+        return None;
+    }
     clock.at(now)
 }
 
@@ -285,7 +287,7 @@ impl Countdown {
             self.say(SAY_CANCEL);
         }
         let shown = self.layer.shown() && !self.away;
-        match leave_from(Some(clock), shown, now) {
+        match leave_from(clock, shown, now) {
             Some(from) => {
                 self.clock = Some(Clock {
                     leaving: Some((now, from)),
@@ -456,7 +458,7 @@ mod tests {
     fn a_cancelled_countdown_leaves_from_how_it_looked() {
         let start = Instant::now();
         let cancelled = start + Duration::from_millis(1_500);
-        let from = leave_from(Some(clock(start)), true, cancelled);
+        let from = leave_from(clock(start), true, cancelled);
         assert_eq!(from, Some(countdown_frame(1_500, true)));
         let leaving = Clock {
             leaving: from.map(|f| (cancelled, f)),
@@ -473,13 +475,12 @@ mod tests {
         assert!(at(82).is_some());
         assert_eq!(at(83), None);
         // Gone at once when it does not show, or with Windows' "Animation effects" off.
-        assert_eq!(leave_from(Some(clock(start)), false, cancelled), None);
+        assert_eq!(leave_from(clock(start), false, cancelled), None);
         let still = Clock {
             animate: false,
             ..clock(start)
         };
-        assert_eq!(leave_from(Some(still), true, cancelled), None);
-        assert_eq!(leave_from(None, true, cancelled), None);
+        assert_eq!(leave_from(still, true, cancelled), None);
     }
 
     #[test]

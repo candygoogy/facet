@@ -273,8 +273,16 @@ fn every_swatch_and_blur_setting_has_native_pixels() {
         assert!(!prefix.contains(&top));
         prefix.push(top);
         assert!(paint.tile(rect(-1, 0, 10, 10)).is_none());
-        assert!(paint.row(0, 82, &mut [0; 8]).is_none());
-        assert!(paint.row(0, 82, &mut [0; 3]).is_none());
+        assert!(
+            paint
+                .run(&mut Brush::default(), 0, 82, &mut [0; 8])
+                .is_none()
+        );
+        assert!(
+            paint
+                .run(&mut Brush::default(), 0, 82, &mut [0; 3])
+                .is_none()
+        );
     }
 }
 
@@ -303,8 +311,8 @@ fn opaque_fast_rows_match_the_pixel_path_across_a_4096_cut() {
             .collect::<Vec<_>>();
         let mut row = vec![0; width as usize * 4];
         let (a, b) = row.split_at_mut(4096 * 4);
-        prep.row(y, 0, a).unwrap();
-        prep.row(y, 4096, b).unwrap();
+        prep.run(&mut Brush::default(), y, 0, a).unwrap();
+        prep.run(&mut Brush::default(), y, 4096, b).unwrap();
         assert_eq!(row, expected);
     }
 }
@@ -339,7 +347,8 @@ fn a_frame_shared_between_threads_matches_its_single_rows() {
         let mut row = vec![0; full.size.w as usize * 4];
         for (y, shared) in full.bgra.chunks_exact(row.len()).enumerate() {
             row.fill(0);
-            prep.row(y as i32, 0, &mut row).unwrap();
+            prep.run(&mut Brush::default(), y as i32, 0, &mut row)
+                .unwrap();
             assert!(row == shared, "{:?} row {y}", frame.background);
         }
     }
@@ -371,7 +380,8 @@ fn threads_share_a_wallpaper_too_large_to_blur_at_once() {
         assert!(SPLITS.take()[0] > 1);
         let mut row = vec![0; area.width() as usize * 4];
         for (y, drawn) in (area.top..).zip(tile.bgra.chunks_exact(row.len())) {
-            prep.row(y, area.left, &mut row).unwrap();
+            prep.run(&mut Brush::default(), y, area.left, &mut row)
+                .unwrap();
             assert!(row == drawn, "row {y}");
         }
     }

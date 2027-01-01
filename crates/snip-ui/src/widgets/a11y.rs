@@ -16,26 +16,6 @@ pub struct A11yNode<E> {
     live: Option<accesskit::Live>,
 }
 
-impl<E> A11yNode<E> {
-    /// Marks the node as disabled (`IsEnabled = false` in UIA) when `disabled` is true.
-    pub fn a11y_disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
-
-    /// Sets the AccessKit live-region politeness (`UIA_LiveRegionChangedEventId`).
-    pub fn a11y_live(mut self, live: accesskit::Live) -> Self {
-        self.live = Some(live);
-        self
-    }
-
-    /// Conditionally sets the AccessKit live-region politeness.
-    pub fn a11y_live_if(mut self, live: Option<accesskit::Live>) -> Self {
-        self.live = live;
-        self
-    }
-}
-
 impl<E: Styled> Styled for A11yNode<E> {
     fn style(&mut self) -> &mut StyleRefinement {
         self.inner.style()
@@ -129,15 +109,6 @@ pub trait A11yExt: IntoElement + Sized {
             inner: self.into_element(),
             disabled,
             live: None,
-        }
-    }
-
-    /// Marks this element as a live region with the given AccessKit politeness level.
-    fn a11y_live(self, live: accesskit::Live) -> A11yNode<Self::Element> {
-        A11yNode {
-            inner: self.into_element(),
-            disabled: false,
-            live: Some(live),
         }
     }
 

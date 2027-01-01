@@ -34,14 +34,16 @@ mod toolbar;
 mod tooltip;
 mod tray_menu;
 
+#[cfg(feature = "test-support")]
+pub use capture_bar::selection_strip;
 pub use capture_bar::{
-    capture_bar, color_picker_bar, color_picker_bar_for, extractor_bar, menu_keys, selection_strip,
+    capture_bar, color_picker_bar, color_picker_bar_for, extractor_bar, menu_keys,
 };
-pub use chip::{Chip, chip_tooltip, paint_chip, paint_chip_with, place_qr_row, qr_chip};
+pub use chip::{Chip, chip_tooltip, paint_chip_with, place_qr_row, qr_chip};
 pub(crate) use chip::{on_accent, paint_chip_in};
 pub use clip_bar::{
     CLIP_DELETE_FOR_GOOD, CLIP_ROW_DIP, ClipBarState, ClipLook, VolumeFlyout, clip_bar, clip_label,
-    format_exact, paint_clip_bar, paint_volume_flyout, volume_flyout,
+    format_exact, paint_clip_bar, volume_flyout,
 };
 pub use content_dialog::{DialogContent, content_dialog, paint_content_dialog};
 pub(crate) use copied::paint_copy_glyph;
@@ -54,9 +56,8 @@ pub use countdown::{
     countdown_rect, countdown_zero, paint_countdown,
 };
 pub use editor::{
-    COMMAND_ROW_DIP, command_row, command_row_dividers, command_row_min_height,
-    command_row_min_width, crop_marks_reach, editor_picker_bar, paint_canvas, paint_canvas_faded,
-    paint_crop, paint_crop_with, paint_picture_edge, paint_picture_edge_faded,
+    COMMAND_ROW_DIP, command_row, command_row_min_height, command_row_min_width, crop_marks_reach,
+    editor_picker_bar, paint_canvas_faded, paint_crop_with, paint_picture_edge_faded,
     paint_picture_shadow,
 };
 pub(crate) use extractor::conic_pixels;
@@ -127,9 +128,9 @@ pub use record_bar::{
 pub use slider::Slider;
 pub(crate) use text_layer::paint_text_highlights;
 pub use text_layer::{
-    Highlights, TEXT_LAYER_REACH_PX, WordLines, WordRange, paint_text_layer, paint_text_layer_faded,
+    Highlights, TEXT_LAYER_REACH_PX, WordLines, WordRange, paint_text_layer_faded,
 };
-pub use timeline_bar::{TimelineBar, TimelineView, paint_timeline_bar, timeline_bar};
+pub use timeline_bar::{TimelineBar, TimelineView, timeline_bar};
 pub use toolbar::{
     RecordAction, TextTools, ToolbarKind, crop_toolbar, markup_toolbar, markup_toolbar_with_pin,
 };

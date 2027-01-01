@@ -1879,7 +1879,7 @@ mod tests {
         let host = renderer.map(|r| Host::new(r, CLASS, NAME, Some(wndproc), rect, false).unwrap());
         let hwnd = match &host {
             Some(h) => h.hwnd(),
-            None => transient::create_window(CLASS, NAME, Some(wndproc), rect, 0.0).unwrap(),
+            None => transient::create_window(CLASS, NAME, Some(wndproc), rect).unwrap(),
         };
         card_state(animate, rect, hwnd, host)
     }

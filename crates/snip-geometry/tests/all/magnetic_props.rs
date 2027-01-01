@@ -1,13 +1,11 @@
 //! Property tests for magnetic edge snapping (`snip_geometry::magnetic`).
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
 use snip_geometry::{
-    Point, Rect, SAMPLE_LEN_DIP, SLOW_SPEED_DIP_PER_S, SNAP_REACH_DIP, SnapGate, SnapResult,
-    StartSnapResult, dip_to_px, luma_bgra, snap_corner, snap_edges, snap_start_point,
+    Point, Rect, SAMPLE_LEN_DIP, SLOW_SPEED_DIP_PER_S, SNAP_REACH_DIP, SnapAxes, SnapGate,
+    SnapResult, StartSnapResult, dip_to_px, luma_bgra, snap_edges_on, snap_start_point,
 };
 
 #[derive(Debug, Clone)]
@@ -131,7 +129,7 @@ fn gate_op() -> impl Strategy<Value = GateOp> {
 }
 
 proptest! {
-    /// Snapped coordinates from `snap_edges`, `snap_corner`, and `snap_start_point` never exceed
+    /// Snapped coordinates from `snap_edges_on` and `snap_start_point` never exceed
     /// the scaled `SNAP_REACH_DIP` distance from the input point and always remain inside the
     /// bitmap bounds when windows are also inside those bounds.
     #[test]
@@ -152,7 +150,8 @@ proptest! {
         let max_dist = reach_px.max(1).unsigned_abs();
         let sample = |x, y| scene.sample(x, y);
 
-        let edges = snap_edges(
+        let edges = snap_edges_on(
+            SnapAxes::BOTH,
             anchor,
             moving,
             x_span,
@@ -170,23 +169,6 @@ proptest! {
             prop_assert!(sy.abs_diff(moving.y) <= max_dist, "y={sy} too far from {}", moving.y);
             prop_assert!((0..scene.h).contains(&sy), "y={sy} outside 0..{}", scene.h);
         }
-        let applied = edges.apply(moving);
-        prop_assert_eq!(applied.x, edges.x.unwrap_or(moving.x));
-        prop_assert_eq!(applied.y, edges.y.unwrap_or(moving.y));
-
-        // `snap_corner` must agree with `snap_edges` given the full anchor..moving spans.
-        let corner = snap_corner(anchor, moving, reach_px, sample_len_px, &windows, sample);
-        let full_edges = snap_edges(
-            anchor,
-            moving,
-            (anchor.y.min(moving.y), anchor.y.max(moving.y)),
-            (anchor.x.min(moving.x), anchor.x.max(moving.x)),
-            reach_px,
-            sample_len_px,
-            &windows,
-            sample,
-        );
-        prop_assert_eq!(corner, full_edges);
 
         // `snap_start_point` must also stay within reach, inside bitmap bounds, and emit valid dirs.
         let start = snap_start_point(moving, reach_px, sample_len_px, &windows, sample);
@@ -200,9 +182,6 @@ proptest! {
         }
         prop_assert!((-1..=1).contains(&start.dir_x));
         prop_assert!((-1..=1).contains(&start.dir_y));
-        let start_applied = start.apply(moving);
-        prop_assert_eq!(start_applied.x, start.x.unwrap_or(moving.x));
-        prop_assert_eq!(start_applied.y, start.y.unwrap_or(moving.y));
     }
 
     /// A uniform/flat-color bitmap with no window rectangles never produces a spurious snap.
@@ -223,11 +202,8 @@ proptest! {
         let sample = |x: i32, y: i32| ((0..w).contains(&x) && (0..h).contains(&y)).then_some(luma);
 
         prop_assert_eq!(
-            snap_corner(anchor, moving, reach_px, sample_len_px, &[], sample),
-            SnapResult::default()
-        );
-        prop_assert_eq!(
-            snap_edges(
+            snap_edges_on(
+                SnapAxes::BOTH,
                 anchor,
                 moving,
                 (ay.min(my), ay.max(my)),
@@ -246,10 +222,9 @@ proptest! {
     }
 
     /// `luma_bgra` is alpha-invariant, preserves grayscale exactly, stays within the convex hull
-    /// of its RGB channels, is componentwise monotonic, and handles arbitrary BGRA byte slices and
-    /// dimensions without panicking.
+    /// of its RGB channels and is componentwise monotonic.
     #[test]
-    fn luma_bgra_algebraic_and_slice_bounds(
+    fn luma_bgra_algebraic(
         b1 in any::<u8>(),
         g1 in any::<u8>(),
         r1 in any::<u8>(),
@@ -258,9 +233,6 @@ proptest! {
         db in any::<u8>(),
         dg in any::<u8>(),
         dr in any::<u8>(),
-        w in 0usize..=16,
-        h in 0usize..=16,
-        buf in prop::collection::vec(any::<u8>(), 0..=256),
     ) {
         let y = luma_bgra([b1, g1, r1, a1]);
         // Alpha channel does not affect perceptual luma.
@@ -279,27 +251,6 @@ proptest! {
             a2,
         ]);
         prop_assert!(y_hi >= y);
-
-        // Sampling arbitrary BGRA slices and dimensions never panics and stays within [0, 255].
-        let sample_slice = |x: i32, y: i32| -> Option<u8> {
-            let ux = usize::try_from(x).ok()?;
-            let uy = usize::try_from(y).ok()?;
-            if ux >= w || uy >= h {
-                return None;
-            }
-            let off = uy.checked_mul(w)?.checked_add(ux)?.checked_mul(4)?;
-            let px: [u8; 4] = buf.get(off..off + 4)?.try_into().ok()?;
-            Some(luma_bgra(px))
-        };
-        for row in 0..h.min(8) {
-            for col in 0..w.min(8) {
-                if let Some(val) = sample_slice(col as i32, row as i32) {
-                    let _bounded: u8 = val;
-                }
-            }
-        }
-        // Also ensure passing a slice-backed sampler to `snap_corner` never panics.
-        let _ = snap_corner(Point { x: 0, y: 0 }, Point { x: 4, y: 4 }, 6, 12, &[], sample_slice);
     }
 
     /// `SnapGate` enforces Ctrl bypass, nudge suppression, release override, and non-negative
@@ -364,7 +315,7 @@ proptest! {
     }
 
     /// A non-empty window whose border is within `reach_px` of `moving` and overlaps the
-    /// orthogonal span always snaps `snap_edges` onto one of its edges within reach.
+    /// orthogonal span always snaps `snap_edges_on` onto one of its edges within reach.
     #[test]
     fn overlapping_window_edge_within_reach_always_snaps(
         left in -2000i32..=2000,
@@ -396,7 +347,8 @@ proptest! {
             y: win.top + h / 2,
         };
 
-        let res = snap_edges(
+        let res = snap_edges_on(
+            SnapAxes::BOTH,
             anchor,
             moving,
             (win.top, win.bottom - 1),

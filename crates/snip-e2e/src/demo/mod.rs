@@ -139,13 +139,13 @@ pub fn ease(t: f64) -> f64 {
     t * t * t * (10.0 - 15.0 * t + 6.0 * t * t)
 }
 
-/// A human-like pointer path from `from` to `to`, lasting [`move_ms`] (or `ms` if given):
+/// A human-like pointer path from `from` to `to`, lasting [`move_ms`]:
 /// eased, slightly curved (a bow of about 6 % of the distance to one side, `bend` 1 or
 /// -1), one point every [`PATH_STEP_MS`], ending exactly on `to`.
-pub fn human_path(from: (i32, i32), to: (i32, i32), ms: Option<f64>, bend: f64) -> Vec<PathPoint> {
+pub fn human_path(from: (i32, i32), to: (i32, i32), bend: f64) -> Vec<PathPoint> {
     let (dx, dy) = (f64::from(to.0 - from.0), f64::from(to.1 - from.1));
     let distance = dx.hypot(dy);
-    let total = ms.unwrap_or_else(|| move_ms(distance)).max(PATH_STEP_MS);
+    let total = move_ms(distance).max(PATH_STEP_MS);
     // The control point of a quadratic curve: the midpoint, pushed sideways.
     let (nx, ny) = if distance > 0.0 {
         (-dy / distance, dx / distance)
@@ -222,24 +222,15 @@ pub fn curve(a: (i32, i32), c: (i32, i32), b: (i32, i32), n: usize) -> Vec<(i32,
 
 // ---------- Crops ----------
 
-/// The part of `monitor` a take keeps: `focus` (what the take is about) grown by `margin`
-/// on every side, held inside the monitor, with even sides (the video encoder's need).
-/// `None` when nothing of it lies on the monitor.
-pub fn crop_of(focus: Rect, margin: i32, monitor: Rect) -> Option<Rect> {
-    let grown = Rect {
-        left: (focus.left - margin).max(monitor.left),
-        top: (focus.top - margin).max(monitor.top),
-        right: (focus.right + margin).min(monitor.right),
-        bottom: (focus.bottom + margin).min(monitor.bottom),
-    };
-    let (w, h) = (grown.right - grown.left, grown.bottom - grown.top);
-    if w < 2 || h < 2 {
-        return None;
-    }
-    Some(Rect {
-        right: grown.left + (w & !1),
-        bottom: grown.top + (h & !1),
-        ..grown
+/// The part of `focus` on the monitor, with even sides for the video encoder.
+/// Returns `None` if the crop would be empty.
+pub fn crop_of(focus: Rect, monitor: Rect) -> Option<Rect> {
+    let crop = focus.intersect(&monitor)?;
+    let (w, h) = (crop.width() & !1, crop.height() & !1);
+    (w > 0 && h > 0).then_some(Rect {
+        right: crop.left + w as i32,
+        bottom: crop.top + h as i32,
+        ..crop
     })
 }
 
@@ -318,7 +309,7 @@ mod tests {
     #[test]
     fn a_path_is_eased_slightly_curved_and_lands_on_target() {
         let (from, to) = ((100, 900), (1300, 300));
-        let path = human_path(from, to, None, 1.0);
+        let path = human_path(from, to, 1.0);
         let last = path.last().unwrap();
         assert_eq!((last.x, last.y), to);
         // 0.4 to 0.8 s, one point per 8 ms.
@@ -342,7 +333,7 @@ mod tests {
         assert_eq!(move_ms(0.0), 400.0);
         assert_eq!(move_ms(10_000.0), 800.0);
         // A move to where the pointer already is ends there.
-        let still = human_path((5, 5), (5, 5), Some(100.0), 1.0);
+        let still = human_path((5, 5), (5, 5), 1.0);
         assert!(still.iter().all(|p| (p.x, p.y) == (5, 5)));
     }
 
@@ -369,22 +360,19 @@ mod tests {
     }
 
     #[test]
-    fn a_crop_grows_by_its_margin_inside_the_monitor_with_even_sides() {
+    fn a_crop_stays_inside_the_monitor_with_even_sides() {
         let m = r(0, 0, 3840, 2160);
         assert_eq!(
-            crop_of(r(100, 200, 501, 400), 40, m),
-            Some(r(60, 160, 540, 440))
+            crop_of(r(100, 200, 501, 400), m),
+            Some(r(100, 200, 500, 400))
         );
         // Held inside the monitor, then made even.
         assert_eq!(
-            crop_of(r(10, 2000, 3835, 2159), 40, m),
+            crop_of(r(-30, 1960, 3875, 2199), m),
             Some(r(0, 1960, 3840, 2160))
         );
-        assert_eq!(
-            crop_of(r(3800, 0, 3839, 11), 0, m),
-            Some(r(3800, 0, 3838, 10))
-        );
-        assert_eq!(crop_of(r(5000, 0, 5100, 100), 10, m), None);
+        assert_eq!(crop_of(r(3800, 0, 3839, 11), m), Some(r(3800, 0, 3838, 10)));
+        assert_eq!(crop_of(r(5000, 0, 5100, 100), m), None);
         assert_eq!(
             union(&[r(0, 0, 10, 10), r(5, -5, 20, 8)]),
             Some(r(0, -5, 20, 10))

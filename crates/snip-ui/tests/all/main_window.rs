@@ -992,11 +992,6 @@ fn opening_home_and_activating_only_asks_active_view(cx: &mut TestAppContext) {
     settle(cx2);
     let go_settings_page = calls.swap(0, Ordering::SeqCst);
 
-    eprintln!(
-        "status_calls: open_home={open_home} activate_home={activate_home} \
-         enter_settings={enter_settings} activate_settings={activate_settings} \
-         go_settings_page={go_settings_page}"
-    );
     assert_eq!(open_home, 1, "open_home should ask Core once");
     assert_eq!(activate_home, 1, "activate_home should ask Core once");
     assert_eq!(enter_settings, 1, "enter_settings should ask Core once");

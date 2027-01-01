@@ -114,7 +114,6 @@ fn seeded_all_protocol_messages_round_trip() {
         StopReason::DiskFull,
         StopReason::WriteFailed,
         StopReason::EncoderFailed,
-        StopReason::HelperCrashed,
         StopReason::NoMediaFeatures,
     ];
     let mics = [

@@ -407,15 +407,6 @@ fn has_media(note: &PreviewNote) -> bool {
     !matches!(note, PreviewNote::ClipMessage { .. })
 }
 
-/// How many rows of buttons the card for `note` has.
-fn button_rows(note: &PreviewNote) -> u8 {
-    match note {
-        PreviewNote::ClipMessage { .. } => 0,
-        // Open, Copy and the icon buttons share one row.
-        _ => 1,
-    }
-}
-
 /// The card's two lines for `note`, by whether auto-save was on: the Windows notification
 /// says the same.
 pub fn preview_lines(note: &PreviewNote, auto_save: bool) -> (&str, &str) {
@@ -436,23 +427,17 @@ pub fn preview_announcement(note: &PreviewNote, auto_save: bool) -> String {
 
 /// The card's height in DIPs: picture, text row, buttons.
 fn card_height_dip(note: &PreviewNote) -> f32 {
-    height_dip(
-        has_media(note),
-        content(note, true).message_lines,
-        button_rows(note),
-    )
+    height_dip(has_media(note), content(note, true).message_lines)
 }
 
-/// The height of a card with or without a picture, `lines` lines under its title and
-/// `rows` rows of buttons, in DIPs.
-fn height_dip(media: bool, lines: u8, rows: u8) -> f32 {
-    let (lines, rows) = (f32::from(lines), f32::from(rows));
-    let actions = if rows > 0.0 {
-        ACTIONS_PAD_DIP * 2.0 + BUTTON_HEIGHT_DIP * rows + BUTTON_GAP_DIP * (rows - 1.0)
+/// The picture and button row appear together.
+fn height_dip(media: bool, lines: u8) -> f32 {
+    let actions = if media {
+        ACTIONS_PAD_DIP * 2.0 + BUTTON_HEIGHT_DIP
     } else {
         ACTIONS_PAD_DIP
     };
-    text_top_dip(media) + LINE_DIP * (1.0 + lines) + actions
+    text_top_dip(media) + LINE_DIP * (1.0 + f32::from(lines)) + actions
 }
 
 /// Where the tallest card goes ([`preview_rect`] of a saved recording with a warning of
@@ -461,7 +446,7 @@ pub fn tallest_preview_rect(work_area: Rect, scale_percent: u32) -> Rect {
     card_rect(
         work_area,
         scale_percent,
-        height_dip(true, MAX_MESSAGE_LINES, 1),
+        height_dip(true, MAX_MESSAGE_LINES),
     )
 }
 
@@ -1046,10 +1031,9 @@ pub fn preview_layout(card: Rect, scale_percent: u32, note: &PreviewNote) -> Pre
     let actions_top = message_bottom + ACTIONS_PAD_DIP;
     let (left, right) = (ACTIONS_PAD_DIP, width - ACTIONS_PAD_DIP);
     let middle = (left + right) / 2.0;
-    let row_top = |row: f32| actions_top + (BUTTON_HEIGHT_DIP + BUTTON_GAP_DIP) * row;
     let button = |action, left, right, accent, label, glyph| PreviewButton {
         action,
-        rect: at(left, row_top(0.0), right, row_top(0.0) + BUTTON_HEIGHT_DIP),
+        rect: at(left, actions_top, right, actions_top + BUTTON_HEIGHT_DIP),
         accent,
         label,
         glyph,

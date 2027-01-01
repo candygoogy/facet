@@ -198,8 +198,6 @@ impl Markup {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
-
     use super::*;
     use snip_draw::{Object, TextBox, default_style};
     use snip_geometry::{Layout, Monitor, MonitorId, Point, PointF};

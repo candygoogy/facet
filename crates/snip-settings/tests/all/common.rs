@@ -1,5 +1,4 @@
 //! Generators shared by the property tests.
-#![allow(dead_code)]
 
 use proptest::prelude::*;
 use snip_settings::{

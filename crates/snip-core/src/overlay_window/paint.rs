@@ -1591,15 +1591,7 @@ impl State {
                     } else {
                         (0, None)
                     };
-                    pacing.started(
-                        now,
-                        times,
-                        busy,
-                        None,
-                        first_paint_qpc,
-                        commit_qpc,
-                        present_id,
-                    );
+                    pacing.started(now, times, busy, first_paint_qpc, commit_qpc, present_id);
                 }
                 crate::turn_watch::reset();
             }

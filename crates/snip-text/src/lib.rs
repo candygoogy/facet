@@ -15,7 +15,7 @@ pub use join::{all_text, without_line_breaks};
 pub use model::{Line, Recognised, Word};
 pub use qr_kind::{
     QR_TEXT_COPIED, QrButtons, QrKind, QrTarget, is_hidden_char, line_label, one_line, qr_buttons,
-    qr_copy_text, qr_kind, qr_label, qr_target,
+    qr_kind, qr_label, qr_target,
 };
 pub use redact::{
     ALL_REDACTIONS_REMOVED, NO_TEXT, NO_TEXT_OR_QR, NOTHING_TO_REDACT, REDACT_WARNING,

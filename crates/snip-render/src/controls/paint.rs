@@ -41,7 +41,7 @@ const DIVIDER_HEIGHT_DIP: f32 = 24.0;
 const CHEVRON_DIP: f32 = 10.0;
 /// The small chevron that tells a tool button has a flyout: its size,
 /// and how far its box stands in from the button's right and bottom edges, in DIPs; its
-/// colour is the icon's at [`FLYOUT_CHEVRON_ALPHA`]. TODO(F8 observe): snip's own.
+/// colour is the icon's at [`FLYOUT_CHEVRON_ALPHA`].
 const FLYOUT_CHEVRON_DIP: f32 = 8.0;
 const FLYOUT_CHEVRON_INSET_DIP: f32 = 3.0;
 const FLYOUT_CHEVRON_ALPHA: f32 = 0.6;
@@ -401,18 +401,6 @@ pub(crate) fn shadow_layers<const N: usize>(dips: [ShadowDip; N], scale: u32) ->
         sigma: sigma * s,
         color,
     })
-}
-
-/// Rings growing outwards from `r`, shifted down by `drop`: a soft shadow for the size
-/// label, which has no [`Backdrop`] to keep a blurred one in.
-fn ring_shadow(p: &mut Painter<'_>, r: RectF, radius: f32, rings: u8, drop: f32, color: [u8; 4]) {
-    for ring in 1..=rings {
-        let by = f32::from(ring);
-        let mut s = r.grow(by);
-        s.top += drop;
-        s.bottom += drop;
-        p.fill_round_rect(s, radius + by, color);
-    }
 }
 
 pub(crate) fn glyph(p: &mut Painter<'_>, c: char, r: RectF, style: &TextStyle, color: [u8; 4]) {
@@ -970,13 +958,6 @@ pub(crate) fn mark_rect(button: RectF, reach: f32, scale_percent: u32) -> RectF 
 /// The lines between `bar`'s groups of buttons, centred in the gaps wider than the space
 /// between buttons. With `clusters_only` (a command row spread across a window), only gaps
 /// of a divider's room count: the wide gaps between clusters get none.
-pub(crate) fn dividers(bar: &Bar, clusters_only: bool) -> Vec<RectF> {
-    dividers_iter(bar, clusters_only)
-        .map(|(_, line)| line)
-        .collect()
-}
-
-/// Zero-allocation iterator over `(left_button_id, divider_rect)` pairs for `bar`.
 fn dividers_iter(bar: &Bar, clusters_only: bool) -> impl Iterator<Item = (ControlId, RectF)> + '_ {
     let m = Metrics::at(bar.scale_percent);
     let line_h = dip_to_px(DIVIDER_HEIGHT_DIP, bar.scale_percent) as f32;
@@ -1218,7 +1199,7 @@ struct Painting<'v> {
     under: Option<&'v Under<'v>>,
     /// The bar's own panel is painted (not on the editor's command row).
     with_panel: bool,
-    /// Only the dividers inside clusters are drawn ([`dividers`]): the command row.
+    /// Only the dividers inside clusters are drawn ([`dividers_iter`]): the command row.
     clusters_only: bool,
     /// A button whose glyph is changing.
     glyph_fade: Option<GlyphFade>,
@@ -1564,7 +1545,7 @@ impl Painting<'_> {
             .find(|(id, _)| *id == c.id)
             .map(|(_, color)| *color);
         if let Some(color) = ink {
-            // TODO(F7 observe): the ink bar: 10 x 3 DIPs, 16 wide when selected. Its width
+            // The ink bar: 10 x 3 DIPs, 16 wide when selected. Its width
             // follows the button's blend into or out of its checked look, and a new ink
             // blends in over the same time.
             let checked = |s: ControlState| f32::from(u8::from(s == ControlState::Checked));
@@ -2252,7 +2233,12 @@ pub(crate) fn paint_label_panel(p: &mut Painter<'_>, r: RectF, dark: bool, scale
     // Two rings, each as dark as four would be together.
     let [b, g, red, a] = shadow;
     if a > 0 {
-        ring_shadow(p, r, radius, 2, 1.0, [b, g, red, a.saturating_mul(2)]);
+        for by in [1.0, 2.0] {
+            let mut s = r.grow(by);
+            s.top += 1.0;
+            s.bottom += 1.0;
+            p.fill_round_rect(s, radius + by, [b, g, red, a.saturating_mul(2)]);
+        }
     }
     p.fill_round_rect(r, radius, fill);
     p.stroke_round_rect(r.grow(-0.5), radius - 0.5, 1.0, edge);
@@ -2370,6 +2356,40 @@ pub(crate) fn paint_passing_label(
     p.text_passing(text, r, &style, t.icon);
 }
 
+#[test]
+fn dividers_split_groups_inside_clusters_only() {
+    use crate::{RecordAction, TextTools, ToolbarKind, command_row, markup_toolbar};
+    use snip_draw::{Tool, default_style};
+
+    let bar = markup_toolbar(
+        ToolbarKind::Editor,
+        100,
+        Tool::Pen,
+        &default_style(),
+        true,
+        false,
+        TextTools::Hidden,
+        RecordAction::Hidden,
+    );
+    let row = command_row(&bar, 1200);
+    let lines: Vec<_> = dividers_iter(&row, true).map(|(_, line)| line).collect();
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    let control = |id| row.controls.iter().find(|c| c.id == id).unwrap().rect;
+    let between = |a, b| {
+        let (a, b) = (control(a), control(b));
+        lines
+            .iter()
+            .any(|l| l.left >= a.right as f32 && l.right <= b.left as f32)
+    };
+    assert!(between(ControlId::Blur, ControlId::Crop));
+    assert!(between(ControlId::Crop, ControlId::ColorPick));
+    assert!(between(ControlId::Frame, ControlId::Zoom));
+    assert!(between(ControlId::Zoom, ControlId::SaveAs));
+    for l in &lines {
+        assert_eq!(l.right - l.left, 1.0);
+        assert_eq!((l.top, l.bottom), (12.0, 36.0));
+    }
+}
 #[test]
 #[allow(clippy::unwrap_used)]
 fn accessibility_picker_uses_highlight_text_for_the_value_and_format() {

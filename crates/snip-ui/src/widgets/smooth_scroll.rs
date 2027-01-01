@@ -105,11 +105,6 @@ impl ScrollAnimator {
         self.position
     }
 
-    /// Current instantaneous scroll velocity in logical pixels per second.
-    pub fn velocity(&self) -> f32 {
-        self.velocity
-    }
-
     /// Current clamped target offset in logical pixels.
     pub fn target(&self) -> f32 {
         self.target
@@ -664,7 +659,7 @@ mod tests {
         // Settles cleanly at the accumulated target and stops requesting frames.
         anim.step(t0 + Duration::from_millis(500), 1000.0);
         assert_eq!(anim.position(), -120.0);
-        assert_eq!(anim.velocity(), 0.0);
+        assert_eq!(anim.velocity, 0.0);
         assert!(!anim.is_active());
     }
 
@@ -677,13 +672,13 @@ mod tests {
         let t1 = t0 + Duration::from_millis(40);
         anim.step(t1, 1000.0);
         let pos_before = anim.position();
-        let vel_before = anim.velocity();
+        let vel_before = anim.velocity;
         assert!(vel_before < -100.0, "moving downward: {vel_before}");
 
         // Same-direction retarget: zero jump in position, exact velocity carried over.
         anim.add_wheel_delta(-100.0, 1000.0, t1, false);
         assert_eq!(anim.position(), pos_before);
-        assert_eq!(anim.velocity(), vel_before);
+        assert_eq!(anim.velocity, vel_before);
         assert_eq!(anim.target(), -200.0);
 
         // A tiny step forward follows the carried velocity without snapping or overshooting.
@@ -695,12 +690,12 @@ mod tests {
         let t2 = t1 + Duration::from_millis(20);
         anim.step(t2, 1000.0);
         let pos_rev = anim.position();
-        let vel_rev = anim.velocity();
+        let vel_rev = anim.velocity;
         assert!(vel_rev < 0.0);
 
         anim.add_wheel_delta(200.0, 1000.0, t2, false);
         assert_eq!(anim.position(), pos_rev);
-        assert_eq!(anim.velocity(), vel_rev);
+        assert_eq!(anim.velocity, vel_rev);
         assert_eq!(anim.target(), 0.0);
 
         for step_ms in (4..=600).step_by(4) {
@@ -769,7 +764,7 @@ mod tests {
         assert!(anim.apply_pixel_delta(-37.5, 500.0, t0));
         assert_eq!(anim.position(), -37.5);
         assert_eq!(anim.target(), -37.5);
-        assert_eq!(anim.velocity(), 0.0);
+        assert_eq!(anim.velocity, 0.0);
         assert!(!anim.is_active());
 
         // Mid-wheel animation: pixel delta takes over from current position with no easing.
@@ -782,7 +777,7 @@ mod tests {
         assert!(anim.apply_pixel_delta(-12.5, 500.0, t1));
         assert!((anim.position() - (mid - 12.5)).abs() < 1e-4);
         assert_eq!(anim.target(), anim.position());
-        assert_eq!(anim.velocity(), 0.0);
+        assert_eq!(anim.velocity, 0.0);
         assert!(!anim.is_active());
 
         // Clamps to bounds too.
@@ -800,7 +795,7 @@ mod tests {
         assert!(anim.add_wheel_delta(-90.0, 500.0, t0, true));
         assert_eq!(anim.position(), -90.0);
         assert_eq!(anim.target(), -90.0);
-        assert_eq!(anim.velocity(), 0.0);
+        assert_eq!(anim.velocity, 0.0);
         assert!(!anim.is_active());
 
         // Clamps under reduced motion too.

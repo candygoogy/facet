@@ -18,7 +18,7 @@ pub(super) fn anchor(layout: &PreviewLayout) -> Option<Point> {
     })
 }
 
-pub(super) fn pause(shared: &Shared) -> Option<(HWND, Point)> {
+pub(super) fn pause(shared: &Shared) -> Option<Point> {
     let hwnd = shared.hwnd.get()?;
     if shared.done.get() {
         return None;
@@ -39,13 +39,10 @@ pub(super) fn pause(shared: &Shared) -> Option<(HWND, Point)> {
     inner.pressed = None;
     inner.stale = true;
     sync_looks(&mut inner);
-    Some((
-        hwnd,
-        Point {
-            x: inner.origin.x + button.x,
-            y: inner.placed.y + button.y,
-        },
-    ))
+    Some(Point {
+        x: inner.origin.x + button.x,
+        y: inner.placed.y + button.y,
+    })
 }
 
 fn resume(shared: &Shared) {
@@ -138,7 +135,7 @@ pub(super) fn handle(shared: &Shared, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_RETURN, VK_SPACE};
     match msg {
         WM_CONTEXTMENU => {
-            let Some((_, button)) = pause(shared) else {
+            let Some(button) = pause(shared) else {
                 return false;
             };
             let at = if lp.0 == -1 { button } else { client_point(lp) };

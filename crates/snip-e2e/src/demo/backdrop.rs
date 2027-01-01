@@ -765,16 +765,7 @@ fn photo(c: &mut Canvas, l: &DemoLayout) {
             return None;
         }
         let v = (y - p.1) / ph;
-        let mut col = if y < horizon {
-            mix(hex(0x7fa8ee), hex(0xf6cfb0), v / 0.66)
-        } else {
-            let ripple = ((y - horizon) * 0.35 / l.k()).sin() * 0.04;
-            mix(
-                hex(0x6c86cf),
-                hex(0x3d4f8f),
-                (y - horizon) / (p.3 - horizon) + ripple,
-            )
-        };
+        let mut col = mix(hex(0x7fa8ee), hex(0xf6cfb0), v / 0.66);
         // The sun, half behind the far hills.
         let (sx, sy, sr) = (p.0 + pw * 0.68, p.1 + ph * 0.40, ph * 0.11);
         let sd = (x - sx).hypot(y - sy);

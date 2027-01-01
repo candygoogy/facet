@@ -67,13 +67,13 @@ impl GifSeams {
 }
 
 /// How a GIF job ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum GifEnd {
     /// Exported. The rename committed a user file, possibly replacing another one.
-    Done(PathBuf),
+    Done,
     /// Copied and on the clipboard: done for good. Nothing removes this GIF, whatever
     /// comes after (a cancel, a closed window, a stale end): the clipboard points to it.
-    Copied(PathBuf),
+    Copied,
     /// Written, but something copied meanwhile stays on the clipboard: no file, and no
     /// failure either.
     Newer,
@@ -91,8 +91,8 @@ fn log_gif_end(t0: Instant, copying: bool, end: &GifEnd) {
         ms = t0.elapsed().as_millis() as u64,
         copying,
         outcome = match end {
-            GifEnd::Done(_) => "exported",
-            GifEnd::Copied(_) => "copied",
+            GifEnd::Done => "exported",
+            GifEnd::Copied => "copied",
             GifEnd::Newer => "newer copy",
             GifEnd::Cancelled => "cancelled",
             GifEnd::Failed => "failed",
@@ -370,10 +370,9 @@ fn write_gif(
     if cancel.load(Ordering::Relaxed) {
         return GifEnd::Cancelled;
     }
-    let to = target.path();
     let r = export_gif_to(src, range, opts, target, gif_feedback(cancel, percent));
     match r {
-        Ok(()) => GifEnd::Done(to.to_path_buf()),
+        Ok(()) => GifEnd::Done,
         Err(MediaError::Cancelled) => GifEnd::Cancelled,
         Err(e) => {
             warn!(kind = e.category(), "clip: cannot make the GIF");
@@ -820,7 +819,9 @@ impl State {
                 };
                 drop(guard);
                 log_gif_end(t0, copying, &end);
-                report_gif(end, |e| tx.send(Done::GifEnded(id, e)).is_ok());
+                if tx.send(Done::GifEnded(id, end)).is_err() {
+                    info!("clip: GIF finished after its window closed");
+                }
                 drop(worker);
                 wake();
             });
@@ -878,9 +879,9 @@ impl State {
         };
         let shown = work.percent.map(|p| (work.copying, p));
         match end {
-            GifEnd::Done(_) | GifEnd::Copied(_) => {
+            GifEnd::Done | GifEnd::Copied => {
                 // The video's own words: saved for Export, copied for Copy.
-                let said = if matches!(end, GifEnd::Copied(_)) {
+                let said = if matches!(end, GifEnd::Copied) {
                     crate::clip_window::COPIED
                 } else {
                     crate::clip_window::SAVED
@@ -1333,7 +1334,7 @@ fn copy_into(
     };
     drop(file);
     let end = write(&stage);
-    if !matches!(end, GifEnd::Done(_)) {
+    if !matches!(end, GifEnd::Done) {
         let _ = std::fs::remove_file(stage);
         return end;
     }
@@ -1392,7 +1393,7 @@ fn after_publish(
         // On the clipboard: no cancel takes it back from here.
         Ok(()) => {
             keep_newest(folder, COPIES_KEPT, &to);
-            GifEnd::Copied(to)
+            GifEnd::Copied
         }
         Err(e) => {
             warn!("clip: cannot put the GIF on the clipboard: {e}");
@@ -1405,14 +1406,6 @@ fn after_publish(
                 GifEnd::Failed
             }
         }
-    }
-}
-
-/// The worker has already committed the export or published the copy. Neither late
-/// cancellation nor a closed receiver can roll it back.
-fn report_gif(end: GifEnd, send: impl FnOnce(GifEnd) -> bool) {
-    if !send(end) {
-        info!("clip: GIF finished after its window closed");
     }
 }
 
@@ -1481,12 +1474,11 @@ mod tests {
 
     #[test]
     fn gif_log_omits_export_and_copy_paths() {
-        let path = PathBuf::from("private-sentinel.gif");
         let events = snip_win::run_log::events(|| {
-            log_gif_end(Instant::now(), false, &GifEnd::Done(path.clone()));
-            log_gif_end(Instant::now(), true, &GifEnd::Copied(path));
+            log_gif_end(Instant::now(), false, &GifEnd::Done);
+            log_gif_end(Instant::now(), true, &GifEnd::Copied);
         });
-        assert!(!events.contains("private-sentinel"));
+        assert!(!events.contains(".gif"));
         assert!(events.contains("exported") && events.contains("copied"));
     }
 
@@ -1604,15 +1596,17 @@ mod tests {
         let src = dir.join(format!("{}.mp4", "x".repeat(251)));
         let first = copy_path(&dir, &src);
         std::fs::write(&first, b"first")?;
-        let publish: Clipboard = Arc::new(|_| Ok(()));
+        let second = dir.join(format!("{} (2).gif", "x".repeat(247)));
+        let expected = second.clone();
+        let publish: Clipboard = Arc::new(move |paths| {
+            assert_eq!(paths, std::slice::from_ref(&expected));
+            Ok(())
+        });
         let end = copy_into(&dir, &src, &AtomicBool::new(false), &publish, |to| {
             assert!(std::fs::write(to, b"second").is_ok());
-            GifEnd::Done(to.to_owned())
+            GifEnd::Done
         });
-        let GifEnd::Copied(second) = end else {
-            return Err(std::io::Error::other("could not number the second GIF"));
-        };
-        assert!(second.to_string_lossy().ends_with(" (2).gif"));
+        assert_eq!(end, GifEnd::Copied);
         assert_eq!(std::fs::read(first)?, b"first");
         assert_eq!(std::fs::read(second)?, b"second");
         Ok(())
@@ -1636,18 +1630,22 @@ mod tests {
         let failed = copy_into(&dir, &src, &AtomicBool::new(false), &publish, |to| {
             assert_ne!(to, first);
             assert!(std::fs::write(to, b"second").is_ok());
-            GifEnd::Done(to.to_owned())
+            GifEnd::Done
         });
         assert_eq!(failed, GifEnd::Failed);
         assert_eq!(std::fs::read(&first)?, b"first");
         assert_eq!(std::fs::read_dir(&dir)?.count(), COPIES_KEPT + 1);
-        let copied: Clipboard = Arc::new(|_| Ok(()));
+        let next = dir.join("clip (2).gif");
+        let expected = next.clone();
+        let copied: Clipboard = Arc::new(move |paths| {
+            assert_eq!(paths, std::slice::from_ref(&expected));
+            Ok(())
+        });
         let end = copy_into(&dir, &src, &AtomicBool::new(false), &copied, |to| {
             assert!(std::fs::write(to, b"third").is_ok());
-            GifEnd::Done(to.to_owned())
+            GifEnd::Done
         });
-        let next = dir.join("clip (2).gif");
-        assert_eq!(end, GifEnd::Copied(next.clone()));
+        assert_eq!(end, GifEnd::Copied);
         assert_eq!(std::fs::read(next)?, b"third");
         assert_eq!(std::fs::read_dir(&dir)?.count(), COPIES_KEPT);
         Ok(())
@@ -1763,8 +1761,7 @@ mod tests {
         }
     }
 
-    /// Cancel stops a private copy. Once exported or published, the file must survive
-    /// both a late cancel and a closed receiver.
+    /// Cancel stops a private copy. Once published, the file must survive a late cancel.
     #[test]
     fn a_late_cancel_keeps_a_finished_gif() {
         let dir = TestDir::new("gif-report");
@@ -1801,26 +1798,6 @@ mod tests {
             older.iter().all(|p| p.exists()),
         );
 
-        let (late, gone, taken) = (gif(6), gif(7), gif(8));
-        let mut sent = Vec::new();
-        // Esc after placement is no longer an input to delivery. A user can even replace
-        // the file before the result gets there.
-        assert!(std::fs::write(&gone, b"replacement").is_ok());
-        report_gif(GifEnd::Done(late.clone()), |e| {
-            sent.push(e);
-            true
-        });
-        report_gif(GifEnd::Done(gone.clone()), |_| false);
-        report_gif(GifEnd::Done(taken.clone()), |e| {
-            sent.push(e);
-            true
-        });
-        let exist = [late.exists(), gone.exists(), taken.exists()];
-        assert_eq!(
-            std::fs::read(&gone).ok().as_deref(),
-            Some(&b"replacement"[..])
-        );
-
         // The cancel lands just after the clipboard call succeeded.
         let on_clipboard = gif(9);
         let late_cancel = Arc::new(AtomicBool::new(false));
@@ -1836,25 +1813,11 @@ mod tests {
             &late_cancel,
             &clipboard,
         );
-        let mut copied_sent = Vec::new();
-        report_gif(copied_end.clone(), |e| {
-            copied_sent.push(e);
-            true
-        });
-        // Its window closed meanwhile: no one takes the end.
-        report_gif(copied_end, |_| false);
         let kept = on_clipboard.exists();
 
         assert_eq!(copy_end, GifEnd::Cancelled);
         assert_eq!(after_copy, (false, false, true));
-        assert_eq!(exist, [true, true, true]);
-        assert_eq!(sent, [GifEnd::Done(late), GifEnd::Done(taken)]);
-        assert!(
-            copied_sent
-                .iter()
-                .all(|e| !matches!(e, GifEnd::Cancelled | GifEnd::Failed)),
-            "{copied_sent:?}"
-        );
+        assert_eq!(copied_end, GifEnd::Copied);
         assert!(kept, "the file on the clipboard was removed");
     }
 

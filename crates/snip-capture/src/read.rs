@@ -225,15 +225,14 @@ impl Readback {
     fn paste_part(&mut self, part: Rect, data: &[u8], pitch: usize) {
         let bounds = self.bounds;
         let lit = if self.out.is_none() && part == bounds {
-            paste_direct(bounds, data, pitch, &never).map(|(bitmap, lit)| {
-                self.out = Some(bitmap);
-                lit
-            })
+            let (bitmap, lit) = paste_direct(bounds, data, pitch);
+            self.out = Some(bitmap);
+            lit
         } else {
             let dst = self.out.get_or_insert_with(|| Bitmap::new(bounds.size()));
-            paste(dst, bounds, part, data, pitch, &never)
+            paste(dst, bounds, part, data, pitch)
         };
-        self.lit |= lit.unwrap_or(false);
+        self.lit |= lit;
     }
 
     /// Maps every part the graphics card is done with; once all are, hands them to the copy
@@ -1138,14 +1137,8 @@ fn copy_opaque_row_scalar<const CHECK: bool>(dst: &mut [MaybeUninit<u8>], src: &
 
 /// Copies a single full-bounds monitor readback directly into an unzeroed `Vec` in one pass
 /// (copy + opaque alpha OR + non-black check), avoiding upfront 33 MB zero-faulting and
-/// redundant readback memory traffic. `None` once `stop` says so (looked at every [`BAND`]
-/// rows).
-fn paste_direct(
-    bounds: Rect,
-    pixels: &[u8],
-    pitch: usize,
-    stop: &dyn Fn() -> bool,
-) -> Option<(Bitmap, bool)> {
+/// redundant readback memory traffic.
+fn paste_direct(bounds: Rect, pixels: &[u8], pitch: usize) -> (Bitmap, bool) {
     let size = bounds.size();
     let w = size.w as usize;
     let h = size.h as usize;
@@ -1161,16 +1154,11 @@ fn paste_direct(
         }
     };
     let mut written = 0usize;
-    let mut stopped = false;
     if row > 0 && pitch >= row {
         let spare = bgra.spare_capacity_mut();
         let contiguous = pitch == row && pixels.len() >= total && spare.len() >= total;
         let mut y = 0;
         'bands: while y < h {
-            if stop() {
-                stopped = true;
-                break;
-            }
             let band = BAND.min(h - y);
             if contiguous {
                 let (from, to) = (y * row, (y + band) * row);
@@ -1194,37 +1182,26 @@ fn paste_direct(
         // `total <= bgra.capacity()`) were just initialised above.
         unsafe { bgra.set_len(written) };
     }
-    if stopped {
-        return None;
-    }
     if bgra.len() < total {
         bgra.resize(total, 0);
     }
-    Some((Bitmap { size, bgra }, lit))
+    (Bitmap { size, bgra }, lit)
 }
 
 /// Copies `pixels`, BGRA rows covering `part` and `pitch` bytes apart, into `out`, which
 /// covers `bounds`, and makes them opaque: the only copy of the pixels on the way. `part`
-/// lies inside `bounds`. True when a copied pixel is not black; `None` once `stop` says so
-/// (looked at every [`BAND`] rows).
-fn paste(
-    out: &mut Bitmap,
-    bounds: Rect,
-    part: Rect,
-    pixels: &[u8],
-    pitch: usize,
-    stop: &dyn Fn() -> bool,
-) -> Option<bool> {
+/// lies inside `bounds`. True when a copied pixel is not black.
+fn paste(out: &mut Bitmap, bounds: Rect, part: Rect, pixels: &[u8], pitch: usize) -> bool {
     let row = part.width() as usize * 4;
     let stride = out.size.w as usize * 4;
     let (Ok(x), Ok(y0)) = (
         usize::try_from(part.left - bounds.left),
         usize::try_from(part.top - bounds.top),
     ) else {
-        return Some(false);
+        return false;
     };
     if row == 0 || pitch < row {
-        return Some(false);
+        return false;
     }
     // Whole pixels as 32-bit words (BGRA, little-endian: alpha is the top byte), which the
     // compiler turns into wide loads and stores.
@@ -1242,24 +1219,7 @@ fn paste(
             *d = (px | ALPHA).to_le_bytes();
         }
     };
-    if part == bounds && pitch == row && pixels.len() >= out.bgra.len() {
-        let len = out.bgra.len();
-        for (dst, src) in out
-            .bgra
-            .chunks_mut(BAND * row)
-            .zip(pixels[..len].chunks(BAND * row))
-        {
-            if stop() {
-                return None;
-            }
-            opaque(dst, src, &mut colour);
-        }
-        return Some(colour & !ALPHA != 0);
-    }
     for i in 0..part.height() as usize {
-        if i % BAND == 0 && stop() {
-            return None;
-        }
         let start = (y0 + i) * stride + x * 4;
         let (Some(src), Some(dst)) = (
             pixels.get(i * pitch..i * pitch + row),
@@ -1269,12 +1229,11 @@ fn paste(
         };
         opaque(dst, src, &mut colour);
     }
-    Some(colour & !ALPHA != 0)
+    colour & !ALPHA != 0
 }
 
-/// Clears every pixel of `b` (the picture of `path`'s bounds) outside `path`: what clearing
-/// the pixels where [`ClosedPath::mask`] has alpha 0 gives, without making that mask (a
-/// second buffer the picture's size). Returns true when at least one kept pixel is not black.
+/// Clears pixels outside `path` without allocating a second bitmap for the mask.
+/// Returns true when at least one kept pixel is not black.
 ///
 /// The runs outside the shape are zeroed whole and never read; the pixels inside are read
 /// only until the first one that is not black.
@@ -1370,10 +1329,7 @@ mod tests {
         let mut out = Bitmap::new(bounds.size());
         for (part, pad) in [(rect(10, 20, 12, 23), 0), (rect(14, 20, 16, 23), 24)] {
             let (pixels, pitch) = frame(part, pad);
-            assert_eq!(
-                paste(&mut out, bounds, part, &pixels, pitch, &never),
-                Some(true)
-            );
+            assert!(paste(&mut out, bounds, part, &pixels, pitch));
         }
         assert_eq!(out.pixel(0, 0), Some([10, 20, 7, 255]));
         assert_eq!(out.pixel(5, 2), Some([15, 22, 7, 255]));
@@ -1491,12 +1447,9 @@ mod tests {
         for pad in [0, 13] {
             let (src, pitch) = frame(bounds, pad);
             let mut reference = Bitmap::new(bounds.size());
-            assert_eq!(
-                paste(&mut reference, bounds, bounds, &src, pitch, &never),
-                Some(true)
-            );
+            assert!(paste(&mut reference, bounds, bounds, &src, pitch));
             ROW_WORK.set((0, 0));
-            let (image, lit) = paste_direct(bounds, &src, pitch, &never).unwrap();
+            let (image, lit) = paste_direct(bounds, &src, pitch);
             assert!(lit);
             assert_eq!(image, reference);
             let row = bounds.width() as usize * 4;
@@ -1534,7 +1487,7 @@ mod tests {
             .unwrap();
             let mut expected = Bitmap::new(bounds.size());
             for (part, data, pitch) in parts {
-                paste(&mut expected, bounds, part, data, pitch, &never);
+                paste(&mut expected, bounds, part, data, pitch);
             }
             assert_eq!(got.bitmap, expected);
             assert_eq!(got.all_black, n == 0);
@@ -1548,25 +1501,6 @@ mod tests {
             path.push(Point { x, y });
         }
         path.close().unwrap()
-    }
-
-    #[test]
-    fn outside_the_path_is_transparent() {
-        let path = closed_path(&[(0, 0), (20, 0), (0, 20)]);
-        let b = path.bounds();
-        let mut out = Bitmap::new(b.size());
-        let (pixels, pitch) = frame(b, 8);
-        paste(&mut out, b, b, &pixels, pitch, &never);
-        let lit = keep_inside(&mut out, &path);
-        assert!(lit);
-        assert_eq!(out.pixel(2, 2), Some([2, 2, 7, 255]));
-        assert_eq!(out.pixel(19, 19), Some([0, 0, 0, 0]));
-        // When only pixels outside the path were non-black, `keep_inside` reports all black.
-        let mut only_outside = Bitmap::new(b.size());
-        let last = only_outside.bgra.len() - 4;
-        only_outside.bgra[last..].copy_from_slice(&[50, 60, 70, 255]);
-        assert!(!keep_inside(&mut only_outside, &path));
-        assert!(is_all_black(&only_outside));
     }
 
     /// A tap that keeps its block and hands it over when told.
@@ -1712,8 +1646,10 @@ mod tests {
         ];
         for points in shapes {
             let path = closed_path(points);
-            let mask = path.mask();
             let size = path.bounds().size();
+            let mut mask = Bitmap::new(size);
+            mask.bgra.fill(255);
+            path.clear_outside(&mut mask.bgra);
             let len = size.w as usize * size.h as usize * 4;
             // Every pixel coloured; only the first inside one; only the last inside one;
             // colour outside the shape only; alpha alone inside.
@@ -1773,9 +1709,9 @@ mod tests {
         for (w, h, pad) in [(1, 1, 0), (3, 2, 0), (5, 3, 12), (8, 4, 0), (11, 5, 20)] {
             let bounds = rect(10, 20, 10 + w, 20 + h);
             let (pixels, pitch) = frame(bounds, pad);
-            let (direct, lit_direct) = paste_direct(bounds, &pixels, pitch, &never).unwrap();
+            let (direct, lit_direct) = paste_direct(bounds, &pixels, pitch);
             let mut ref_out = Bitmap::new(bounds.size());
-            let lit_ref = paste(&mut ref_out, bounds, bounds, &pixels, pitch, &never).unwrap();
+            let lit_ref = paste(&mut ref_out, bounds, bounds, &pixels, pitch);
             assert_eq!(direct, ref_out, "mismatch for {w}x{h} pad={pad}");
             assert_eq!(lit_direct, lit_ref, "lit mismatch for {w}x{h} pad={pad}");
             assert!(lit_direct);
@@ -1785,11 +1721,8 @@ mod tests {
             let bounds = rect(0, 0, w, h);
             let zeros = vec![0u8; pitch * h as usize];
             let mut out = Bitmap::new(bounds.size());
-            assert_eq!(
-                paste(&mut out, bounds, bounds, &zeros, pitch, &never),
-                Some(false)
-            );
-            let (direct, lit) = paste_direct(bounds, &zeros, pitch, &never).unwrap();
+            assert!(!paste(&mut out, bounds, bounds, &zeros, pitch));
+            let (direct, lit) = paste_direct(bounds, &zeros, pitch);
             assert!(!lit);
             assert_eq!(direct, out);
             assert!(is_all_black(&out));

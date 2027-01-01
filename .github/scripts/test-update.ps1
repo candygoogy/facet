@@ -182,12 +182,6 @@ public static class FacetUpdateTokenHelper
     private const uint WAIT_TIMEOUT = 0x00000102;
     private const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct TOKEN_ELEVATION
-    {
-        public uint TokenIsElevated;
-    }
-
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct STARTUPINFO
     {
@@ -225,14 +219,6 @@ public static class FacetUpdateTokenHelper
 
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
-
-    [DllImport("advapi32.dll", SetLastError = true)]
-    private static extern bool GetTokenInformation(
-        IntPtr TokenHandle,
-        int TokenInformationClass,
-        out TOKEN_ELEVATION TokenInformation,
-        int TokenInformationLength,
-        out int ReturnLength);
 
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool CreateRestrictedToken(
@@ -279,26 +265,6 @@ public static class FacetUpdateTokenHelper
     private static extern bool GetTokenInformation(IntPtr token, int kind, IntPtr value, int size, out int returned);
 
     private const int TokenOwner = 4, TokenDefaultDacl = 6, TokenElevationType = 18, TokenIntegrityLevel = 25;
-    private static bool described;
-
-    private static void Describe(string stage, IntPtr token)
-    {
-        if (described) return;
-        IntPtr data = Marshal.AllocHGlobal(256);
-        try
-        {
-            if (!GetTokenInformation(token, TokenElevationType, data, 256, out _))
-                throw new Win32Exception(Marshal.GetLastWin32Error());
-            int elevation = Marshal.ReadInt32(data);
-            if (!GetTokenInformation(token, TokenIntegrityLevel, data, 256, out _))
-                throw new Win32Exception(Marshal.GetLastWin32Error());
-            var level = new SecurityIdentifier(Marshal.ReadIntPtr(data));
-            using var who = new WindowsIdentity(token);
-            Console.WriteLine($"{stage} elevation type {elevation}, integrity {level}, user {who.User}, owner {who.Owner}");
-        }
-        finally { Marshal.FreeHGlobal(data); }
-    }
-
     private static void SetDefault(IntPtr token, int kind, byte[] value)
     {
         // TOKEN_OWNER and TOKEN_DEFAULT_DACL contain one pointer.
@@ -329,7 +295,6 @@ public static class FacetUpdateTokenHelper
     {
         // Change only this disposable restricted token. Objects created by
         // the child must be usable by its user without the Administrators SID.
-        Describe("Restricted token before", token);
         using var who = new WindowsIdentity(token);
         SetDefault(token, TokenOwner, SidBytes(who.User));
         var acl = new RawSecurityDescriptor("D:(A;;GA;;;SY)(A;;GA;;;" + who.User.Value + ")").DiscretionaryAcl;
@@ -337,8 +302,6 @@ public static class FacetUpdateTokenHelper
         acl.GetBinaryForm(bytes, 0);
         SetDefault(token, TokenDefaultDacl, bytes);
         SetDefault(token, TokenIntegrityLevel, SidBytes(new SecurityIdentifier("S-1-16-8192")));
-        Describe("Restricted token after", token);
-        described = true;
     }
 
     public static bool IsCurrentProcessElevated(bool requireDefaultToken)
@@ -350,24 +313,20 @@ public static class FacetUpdateTokenHelper
         }
         try
         {
-            if (requireDefaultToken)
+            IntPtr data = Marshal.AllocHGlobal(sizeof(int));
+            try
             {
-                IntPtr kind = Marshal.AllocHGlobal(sizeof(int));
-                try
+                if (requireDefaultToken)
                 {
-                    if (!GetTokenInformation(token, TokenElevationType, kind, sizeof(int), out _))
+                    if (!GetTokenInformation(token, TokenElevationType, data, sizeof(int), out _))
                         throw new Win32Exception(Marshal.GetLastWin32Error(), "GetTokenInformation(TokenElevationType)");
-                    if (Marshal.ReadInt32(kind) != 1) return false; // TokenElevationTypeDefault
+                    if (Marshal.ReadInt32(data) != 1) return false; // TokenElevationTypeDefault
                 }
-                finally { Marshal.FreeHGlobal(kind); }
+                if (!GetTokenInformation(token, TokenElevation, data, sizeof(int), out _))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "GetTokenInformation(TokenElevation) failed");
+                return Marshal.ReadInt32(data) != 0;
             }
-            TOKEN_ELEVATION elev;
-            int returned;
-            if (!GetTokenInformation(token, TokenElevation, out elev, Marshal.SizeOf<TOKEN_ELEVATION>(), out returned))
-            {
-                throw new Win32Exception(Marshal.GetLastWin32Error(), "GetTokenInformation(TokenElevation) failed");
-            }
-            return elev.TokenIsElevated != 0;
+            finally { Marshal.FreeHGlobal(data); }
         }
         finally
         {

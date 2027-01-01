@@ -1,7 +1,7 @@
 //! Zones for Rectangle mode: the child windows and the UI Automation parts of a top-level
 //! window, gathered off the overlay's thread.
 //!
-//! [`ZoneSource`] is what the overlay calls on every hover frame: [`ZoneSource::request`]
+//! [`ZoneSource`] is what the overlay calls on every hover frame: [`ZoneSource::request_at`]
 //! queues work ahead of [`ZoneSource::prefetch`], [`ZoneSource::poll`] collects replies
 //! and [`ZoneSource::get`] returns the best tree so far.
 
@@ -25,7 +25,7 @@ use windows::core::{BOOL, w};
 use crate::LumaGrid;
 use crate::uia::{ReadError, Snapshot, View};
 use crate::windows::{
-    WindowFrame, WindowFrames, frame_bounds, is_cloaked, is_shell_desktop, virtual_screen_bounds,
+    WindowFrame, WindowFrames, frame_bounds, is_shell_desktop, virtual_screen_bounds,
 };
 use crate::zone_progress::{Progress, Reads, ZoneReport};
 
@@ -38,32 +38,22 @@ const MIN_CHILD_PX: u32 = 8;
 /// when the process is per-monitor DPI aware.
 ///
 /// In [`ZoneTree`] order: a child window later in the list is on top of an earlier one it
-/// overlaps. Empty for a cloaked window or one that is gone.
-pub fn child_zones(hwnd: HWND) -> Vec<Zone> {
-    let Some(window) = top_level_bounds(hwnd) else {
-        return Vec::new();
-    };
-    collect_children(hwnd, window, false, false).0
-}
-
-/// [`child_zones`] with the top-level window's visible frame already known, for a window
-/// that was visible in the frozen picture (even if it hid itself since).
+/// overlaps. The top-level window may have hidden itself since the picture was frozen.
 fn child_zones_in(hwnd: HWND, window: Rect) -> Vec<Zone> {
-    collect_children(hwnd, window, false, true).0
+    collect_children(hwnd, window, false).0
 }
 
 /// [`child_zones_in`] plus any visible descendant `Chrome_RenderWidgetHostHWND` renderers
 /// (such as WebView2 hosted inside a WPF/Win32 window), topmost first (as `EnumChildWindows`
 /// enumerates them).
 fn child_zones_and_renderers(hwnd: HWND, window: Rect) -> (Vec<Zone>, Vec<(HWND, Rect)>) {
-    collect_children(hwnd, window, true, true)
+    collect_children(hwnd, window, true)
 }
 
 fn collect_children(
     hwnd: HWND,
     window: Rect,
     collect_renderers: bool,
-    allow_hidden_top: bool,
 ) -> (Vec<Zone>, Vec<(HWND, Rect)>) {
     // SAFETY: plain read-only query.
     let top_visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
@@ -71,7 +61,6 @@ fn collect_children(
         top: hwnd,
         window,
         top_visible,
-        allow_hidden_top,
         clips: IdMap::default(),
         zones: Vec::new(),
         collect_renderers,
@@ -87,16 +76,6 @@ fn collect_children(
         )
     };
     state.finish()
-}
-
-/// The visible frame of top-level window `hwnd`, or `None` when it is gone or cloaked.
-fn top_level_bounds(hwnd: HWND) -> Option<Rect> {
-    let raw = window_rect(hwnd)?;
-    if is_cloaked(hwnd) {
-        return None;
-    }
-    let bounds = frame_bounds(hwnd, raw);
-    (!bounds.is_empty()).then_some(bounds)
 }
 
 fn window_rect(hwnd: HWND) -> Option<Rect> {
@@ -115,7 +94,6 @@ struct ChildState {
     top: HWND,
     window: Rect,
     top_visible: bool,
-    allow_hidden_top: bool,
     /// Only visible, nonempty clips can contribute to a descendant.
     clips: IdMap<isize, Rect>,
     zones: Vec<Zone>,
@@ -141,7 +119,7 @@ impl ChildState {
         rect: impl FnOnce() -> Option<Rect>,
         is_renderer: impl FnOnce() -> bool,
     ) {
-        let visible = if self.top_visible || !self.allow_hidden_top {
+        let visible = if self.top_visible {
             is_visible()
         } else {
             style() & WS_VISIBLE.0 != 0
@@ -947,29 +925,18 @@ impl ZoneSource {
         while self.done.try_recv().is_ok() {}
     }
 
-    /// Asks for the zones of top-level window `id` (its `HWND`, as
-    /// [`snip_geometry::WindowInfo::id`]) whose visible frame is `window`, with its UI
-    /// Automation parts when `parts` is set. Never waits: it only queues what is not cached
-    /// or queued yet, so call it on every hover frame. A different `window` for the same
-    /// `id` starts over.
-    pub fn request(&mut self, id: u64, window: Rect, parts: bool) {
-        self.request_inner(id, window, parts, None);
+    fn request(&mut self, id: u64, window: Rect) {
+        self.request_inner(id, window, None);
     }
 
     /// Asks for the parts at `p`. A returned page interior needs another
     /// request when the pointer leaves it, even inside the same window.
     pub fn request_at(&mut self, id: u64, window: Rect, p: Point) -> Option<Rect> {
         self.last_hover = Some(id);
-        self.request_inner(id, window, true, Some(p))
+        self.request_inner(id, window, Some(p))
     }
 
-    fn request_inner(
-        &mut self,
-        id: u64,
-        window: Rect,
-        parts: bool,
-        p: Option<Point>,
-    ) -> Option<Rect> {
+    fn request_inner(&mut self, id: u64, window: Rect, p: Option<Point>) -> Option<Rect> {
         let entry = self.cache.entry(id).or_insert_with(|| Entry::new(window));
         if entry.window != window {
             *entry = Entry::new(window);
@@ -1004,7 +971,7 @@ impl ZoneSource {
             }
         }
         let ahead = entry.parts == State::Waiting && entry.parts_ahead;
-        if parts && let Some(page) = entry.page {
+        if let Some(page) = entry.page {
             if p.is_some_and(|p| page.contains(p)) {
                 return Some(page);
             }
@@ -1014,7 +981,7 @@ impl ZoneSource {
                     self.progress.worker_lost.store(true, Ordering::Relaxed);
                 }
             }
-        } else if parts && (entry.parts == State::NotAsked || ahead || entry.retry_on_hover) {
+        } else if entry.parts == State::NotAsked || ahead || entry.retry_on_hover {
             entry.parts = State::Waiting;
             entry.parts_ahead = false;
             entry.retry_on_hover = false;
@@ -1027,7 +994,7 @@ impl ZoneSource {
 
     /// Asks ahead for the UI Automation parts (with the child windows) of top-level window
     /// `id` whose visible frame is `window`, before the pointer gets there: the worker takes
-    /// it only while no [`ZoneSource::request`] waits, and a request for it then is taken at
+    /// it only while no [`ZoneSource::request_at`] waits, and a request for it then is taken at
     /// once. Does nothing for a window already asked for. Never waits.
     pub fn prefetch(&mut self, id: u64, window: Rect) {
         // A speculative tree built against the clear margin would be
@@ -1114,7 +1081,7 @@ impl ZoneSource {
         // demand since that retry yielded to the other window.
         if entry.retry_on_hover && native.original.is_some() {
             let window = entry.window;
-            self.request(id, window, true);
+            self.request(id, window);
             return;
         }
         let job = Job {
@@ -1242,7 +1209,7 @@ impl ZoneSource {
 
     /// Shares the session's frozen pixels (`grid`, covering `bounds`) with the child-window
     /// worker, which narrows each shell band window of the list to the card it shows
-    /// ([`crate::Hug::cards`]). Once a session; called once the picture is read back,
+    /// (`find_cards`). Once a session; called once the picture is read back,
     /// never from a mouse move. [`ZoneSource::windows`] has the narrowed list after a
     /// [`ZoneSource::poll`] that returned true: one spanning its monitor is out of reach
     /// until then, and stays so if no card is found.
@@ -1794,16 +1761,16 @@ fn hwnd_of(id: u64) -> HWND {
 /// Sends what a job came to and wakes the overlay, whatever it is: each outcome changes or
 /// releases the window's state, which only [`ZoneSource::poll`] takes in (a job put off
 /// for a newer one must be asked again if the pointer is still on its window).
-fn finish(done: &Sender<Done>, job: &Job, stage: Stage, outcome: Outcome) -> bool {
+fn finish(done: &Sender<Done>, job: &Job, outcome: Outcome) -> bool {
     let panel_native = match &outcome {
         Outcome::Tree(tree)
         | Outcome::Partial(tree)
         | Outcome::Retrying(tree)
         | Outcome::Page(tree, _)
-            if stage != Stage::Panels =>
+            if job.stage != Stage::Panels =>
         {
             PanelNative::from_tree(tree)
-                .map(|native| (native, stage != Stage::Children && has_real_parts(tree)))
+                .map(|native| (native, job.stage != Stage::Children && has_real_parts(tree)))
         }
         _ => None,
     };
@@ -1812,7 +1779,7 @@ fn finish(done: &Sender<Done>, job: &Job, stage: Stage, outcome: Outcome) -> boo
             session: job.session,
             id: job.id,
             window: job.window,
-            stage,
+            stage: job.stage,
             outcome,
             panel_native,
         })
@@ -1932,7 +1899,7 @@ fn children_worker(jobs: &Receiver<Job>, done: &Sender<Done>, session: &AtomicU6
         }
         if let Some(layout) = job.recompose.take() {
             let outcome = layout.place(job.window);
-            if !finish(done, &job, Stage::Panels, outcome) {
+            if !finish(done, &job, outcome) {
                 return;
             }
             continue;
@@ -1947,9 +1914,7 @@ fn children_worker(jobs: &Receiver<Job>, done: &Sender<Done>, session: &AtomicU6
             } else {
                 picture.detect(job.window, Placement::live(job.window))
             };
-            if job.session == session.load(Ordering::Relaxed)
-                && !finish(done, &job, job.stage, outcome)
-            {
+            if job.session == session.load(Ordering::Relaxed) && !finish(done, &job, outcome) {
                 return;
             }
             continue;
@@ -1960,7 +1925,7 @@ fn children_worker(jobs: &Receiver<Job>, done: &Sender<Done>, session: &AtomicU6
             zones.clear();
         }
         let tree = Placement::live(job.window).tree(job.window, zones.iter().copied());
-        if !finish(done, &job, Stage::Children, Outcome::Tree(tree)) {
+        if !finish(done, &job, Outcome::Tree(tree)) {
             return;
         }
     }
@@ -2205,7 +2170,7 @@ fn next_parts_job(
                 Ok(job) if job.ahead => ahead.push_back(job),
                 Ok(job) => {
                     if let Some(old) = hover.replace(job)
-                        && !finish(done, &old, old.stage, Outcome::Later)
+                        && !finish(done, &old, Outcome::Later)
                     {
                         return None;
                     }
@@ -2252,7 +2217,7 @@ fn check_pending_hover(
             Ok(next) if next.ahead => ahead.push_back(next),
             Ok(next) => {
                 if let Some(old) = queued.replace(next)
-                    && !finish(done, &old, old.stage, Outcome::Later)
+                    && !finish(done, &old, Outcome::Later)
                 {
                     return Err(());
                 }
@@ -2895,7 +2860,7 @@ fn parts_worker_with<E: PartsEnv>(
             if !matches!(outcome, Outcome::Later) {
                 pages.remove(&key);
             }
-            if !finish(done, &job, Stage::Browser, outcome) {
+            if !finish(done, &job, outcome) {
                 return;
             }
             continue;
@@ -2953,9 +2918,7 @@ fn parts_worker_with<E: PartsEnv>(
                     outcome = Outcome::Tree(placement.tree(job.window, zones.iter().copied()));
                 }
             }
-            if job.session == session.load(Ordering::Relaxed)
-                && !finish(done, &job, Stage::Parts, outcome)
-            {
+            if job.session == session.load(Ordering::Relaxed) && !finish(done, &job, outcome) {
                 return;
             }
             continue;
@@ -2977,12 +2940,12 @@ fn parts_worker_with<E: PartsEnv>(
             }
             if let Ok((tree, page, inputs)) = page {
                 if !env.current(&job) {
-                    if !finish(done, &job, Stage::Parts, Outcome::Stale) {
+                    if !finish(done, &job, Outcome::Stale) {
                         return;
                     }
                     continue;
                 }
-                if !finish(done, &job, Stage::Parts, Outcome::Page(tree, page)) {
+                if !finish(done, &job, Outcome::Page(tree, page)) {
                     return;
                 }
                 pages.insert((job.id, job.window), inputs);
@@ -3095,7 +3058,7 @@ fn parts_worker_with<E: PartsEnv>(
             continue;
         }
         if !env.current(&job) {
-            if !finish(done, &job, Stage::Parts, Outcome::Stale) {
+            if !finish(done, &job, Outcome::Stale) {
                 return;
             }
             continue;
@@ -3119,7 +3082,7 @@ fn parts_worker_with<E: PartsEnv>(
                 } else {
                     Outcome::Retrying(tree)
                 };
-                if !finish(done, &job, Stage::Parts, outcome) {
+                if !finish(done, &job, outcome) {
                     return;
                 }
                 if !job.ahead {
@@ -3150,7 +3113,7 @@ fn parts_worker_with<E: PartsEnv>(
             }
             WindowSnapshot::Yielded => {
                 taken.1.remove(&(job.id, job.window));
-                if !finish(done, &job, Stage::Parts, Outcome::Later) {
+                if !finish(done, &job, Outcome::Later) {
                     return;
                 }
                 continue;
@@ -3213,7 +3176,7 @@ fn parts_worker_with<E: PartsEnv>(
         // sparse layouts. Other missing trees can release sparse
         // fallbacks according to the actual children in the cache.
         let waiting_for_host = page_timeout && retry && !job.ahead;
-        if !waiting_for_host && !finish(done, &job, Stage::Parts, outcome) {
+        if !waiting_for_host && !finish(done, &job, outcome) {
             return;
         }
         if !retry || job.ahead {
@@ -3241,13 +3204,13 @@ fn parts_worker_with<E: PartsEnv>(
         if !idle
             && (awaiting_client || mixed_retry)
             && !retry_read
-            && !finish(done, &job, Stage::Parts, Outcome::Nothing)
+            && !finish(done, &job, Outcome::Nothing)
         {
             return;
         }
         if !idle && retry_read {
             taken.1.remove(&(job.id, job.window));
-            if !finish(done, &job, Stage::Parts, Outcome::RetryOnHover) {
+            if !finish(done, &job, Outcome::RetryOnHover) {
                 return;
             }
         }
@@ -3262,7 +3225,7 @@ fn parts_worker_with<E: PartsEnv>(
                 return;
             };
             if !env.current(&job) {
-                if !finish(done, &job, Stage::Parts, Outcome::Stale) {
+                if !finish(done, &job, Outcome::Stale) {
                     return;
                 }
                 continue;
@@ -3272,9 +3235,7 @@ fn parts_worker_with<E: PartsEnv>(
                     WindowSnapshot::Done { tree, .. } => Outcome::Tree(tree),
                     _ => Outcome::Nothing,
                 };
-                if job.session == session.load(Ordering::Relaxed)
-                    && !finish(done, &job, Stage::Parts, outcome)
-                {
+                if job.session == session.load(Ordering::Relaxed) && !finish(done, &job, outcome) {
                     return;
                 }
                 continue;
@@ -3300,7 +3261,7 @@ fn parts_worker_with<E: PartsEnv>(
                 };
                 if improved {
                     if job.session == session.load(Ordering::Relaxed)
-                        && !finish(done, &job, Stage::Parts, Outcome::Tree(tree))
+                        && !finish(done, &job, Outcome::Tree(tree))
                     {
                         return;
                     }
@@ -3311,7 +3272,7 @@ fn parts_worker_with<E: PartsEnv>(
             // hierarchy for the picture fallback without another read.
             if (awaiting_client || mixed_retry)
                 && job.session == session.load(Ordering::Relaxed)
-                && !finish(done, &job, Stage::Parts, Outcome::Nothing)
+                && !finish(done, &job, Outcome::Nothing)
             {
                 return;
             }
@@ -3383,12 +3344,11 @@ mod tests {
         let renderer_raw = rect(1358, 391, 2483, 1105);
         let vis = WS_VISIBLE.0;
 
-        let run = |allow_hidden_top| {
+        let (zones, renderers) = {
             let mut state = ChildState {
                 top,
                 window,
                 top_visible: false,
-                allow_hidden_top,
                 clips: IdMap::default(),
                 zones: Vec::new(),
                 collect_renderers: true,
@@ -3412,14 +3372,8 @@ mod tests {
             }
             (state.zones, state.renderers)
         };
-
-        let (zones, renderers) = run(true);
         assert_eq!(zones.len(), 4);
         assert_eq!(renderers, [(renderer, window)]);
-
-        let (zones, renderers) = run(false);
-        assert!(zones.is_empty());
-        assert!(renderers.is_empty());
     }
 
     // These synthetic providers return complete parts or fail immediately. Neither
@@ -3642,7 +3596,6 @@ mod tests {
                 top: top_host,
                 window,
                 top_visible: true,
-                allow_hidden_top: true,
                 clips: IdMap::default(),
                 zones: Vec::new(),
                 collect_renderers: true,
@@ -3948,12 +3901,7 @@ mod tests {
             source.request_at(1, w, Point { x: 290, y: 210 });
             let child = children.try_recv().unwrap();
             assert!(child.frame == Some(frozen));
-            finish(
-                &done,
-                &child,
-                Stage::Children,
-                Outcome::Tree(ZoneTree::new(w, [native])),
-            );
+            finish(&done, &child, Outcome::Tree(ZoneTree::new(w, [native])));
             assert!(source.poll());
             let session = source.session.clone();
             let mut env = FakePartsEnv {
@@ -4159,12 +4107,7 @@ mod tests {
                 parts_worker_with(&mut env, &rx, &done, &session);
                 assert_eq!(calls, [2, 1], "prefetch={prefetch}, exhausted={exhausted}");
                 let child = children.try_recv().unwrap();
-                finish(
-                    &done,
-                    &child,
-                    Stage::Children,
-                    Outcome::Tree(ZoneTree::new(w, [])),
-                );
+                finish(&done, &child, Outcome::Tree(ZoneTree::new(w, [])));
                 source.poll();
                 for (p, expected) in [(page, inner), (toolbar, top)] {
                     source.request_at(1, w, p);
@@ -4197,24 +4140,12 @@ mod tests {
             source.request_at(1, w, p);
             let demand = rx.try_recv().unwrap();
             let native = children.try_recv().unwrap();
-            let deliver = || {
-                finish(
-                    &done,
-                    &native,
-                    Stage::Children,
-                    Outcome::Tree(ZoneTree::new(w, [child])),
-                )
-            };
+            let deliver = || finish(&done, &native, Outcome::Tree(ZoneTree::new(w, [child])));
             if native_first {
                 deliver();
                 source.poll();
             }
-            finish(
-                &done,
-                &initial,
-                Stage::Parts,
-                Outcome::Partial(ZoneTree::new(w, [child])),
-            );
+            finish(&done, &initial, Outcome::Partial(ZoneTree::new(w, [child])));
             source.poll();
             if !native_first {
                 deliver();
@@ -4230,18 +4161,12 @@ mod tests {
             finish(
                 &done,
                 &demand,
-                Stage::Parts,
                 Outcome::Tree(ZoneTree::new(w, [child, top, doc])),
             );
             source.poll();
             source.request_panels(1, w, &grid, &[]);
             let job = children.try_recv().unwrap();
-            finish(
-                &done,
-                &job,
-                Stage::Panels,
-                job.picture.as_ref().unwrap().detect(w, 100),
-            );
+            finish(&done, &job, job.picture.as_ref().unwrap().detect(w, 100));
             source.poll();
             let tree = source.get(1).unwrap();
             for (p, expected) in [
@@ -4308,12 +4233,7 @@ mod tests {
             let session = source.session.clone();
             source.request_at(1, w, point);
             let native = children.try_recv().unwrap();
-            finish(
-                &done,
-                &native,
-                Stage::Children,
-                Outcome::Tree(ZoneTree::new(w, previous)),
-            );
+            finish(&done, &native, Outcome::Tree(ZoneTree::new(w, previous)));
             let mut reads = 0;
             let mut env = FakePartsEnv {
                 renderers: HashMap::from([(1, vec![(hwnd_of(2), w)])]),
@@ -4334,12 +4254,7 @@ mod tests {
             source.poll();
             source.request_panels(1, w, &grid, &[]);
             let job = children.try_recv().expect("full picture scan");
-            finish(
-                &done,
-                &job,
-                Stage::Panels,
-                job.picture.as_ref().unwrap().detect(w, 100),
-            );
+            finish(&done, &job, job.picture.as_ref().unwrap().detect(w, 100));
             source.poll();
             let tree = source.get(1).unwrap();
             assert_eq!(default_hit(tree, point.x, point.y), card);
@@ -4412,7 +4327,7 @@ mod tests {
                     } else {
                         ZoneTree::new(w, toolbar)
                     };
-                    finish(&done, &native, Stage::Children, Outcome::Tree(tree))
+                    finish(&done, &native, Outcome::Tree(tree))
                 };
                 if native_first && !prefetch {
                     deliver();
@@ -4523,12 +4438,7 @@ mod tests {
                 }
                 source.request_panels(1, w, &grid, &[]);
                 let job = children.try_recv().unwrap();
-                finish(
-                    &done,
-                    &job,
-                    Stage::Panels,
-                    job.picture.as_ref().unwrap().detect(w, 100),
-                );
+                finish(&done, &job, job.picture.as_ref().unwrap().detect(w, 100));
                 source.poll();
                 let tree = source.get(1).unwrap();
                 if success {
@@ -4564,14 +4474,7 @@ mod tests {
             let session = source.session.clone();
             source.request_at(1, w, p);
             let native = children.try_recv().unwrap();
-            let deliver = || {
-                finish(
-                    &done,
-                    &native,
-                    Stage::Children,
-                    Outcome::Tree(ZoneTree::new(w, [child])),
-                )
-            };
+            let deliver = || finish(&done, &native, Outcome::Tree(ZoneTree::new(w, [child])));
             if native_first {
                 deliver();
             }
@@ -4616,12 +4519,7 @@ mod tests {
             assert_eq!(calls, [2, 1]);
             source.request_panels(1, w, &grid, &[]);
             let job = children.try_recv().unwrap();
-            finish(
-                &done,
-                &job,
-                Stage::Panels,
-                job.picture.as_ref().unwrap().detect(w, 100),
-            );
+            finish(&done, &job, job.picture.as_ref().unwrap().detect(w, 100));
             source.poll();
             let tree = source.get(1).unwrap();
             if success {
@@ -4705,12 +4603,7 @@ mod tests {
         source.prefetch(1, window);
         source.request_at(1, window, p);
         let child = children.try_recv().unwrap();
-        finish(
-            &done,
-            &child,
-            Stage::Children,
-            Outcome::Tree(ZoneTree::new(window, [])),
-        );
+        finish(&done, &child, Outcome::Tree(ZoneTree::new(window, [])));
         source.prefetch(4, window);
         // A final speculative job disconnects the fake after demand work drains.
         source.prefetch(3, window);
@@ -5568,24 +5461,17 @@ mod tests {
         source.request_at(1, w, Point { x: 400, y: 220 });
         let host = jobs.try_recv().unwrap();
         let native = children.try_recv().unwrap();
-        finish(&done, &native, Stage::Children, Outcome::Tree(before));
-        finish(&done, &host, Stage::Parts, Outcome::Nothing);
+        finish(&done, &native, Outcome::Tree(before));
+        finish(&done, &host, Outcome::Nothing);
         source.poll();
         source.request_panels(1, w, grid, &[]);
         let scan = children.try_recv().unwrap();
-        let panels = || {
-            finish(
-                &done,
-                &scan,
-                Stage::Panels,
-                scan.picture.as_ref().unwrap().detect(w, 100),
-            )
-        };
+        let panels = || finish(&done, &scan, scan.picture.as_ref().unwrap().detect(w, 100));
         if panels_first {
             panels();
             source.poll();
         }
-        finish(&done, &host, Stage::Parts, Outcome::Tree(after));
+        finish(&done, &host, Outcome::Tree(after));
         source.poll();
         if !panels_first {
             panels();
@@ -5596,7 +5482,7 @@ mod tests {
             .expect("late controls must re-place the cuts");
         assert!(job.picture.is_none(), "must not scan the pixels twice");
         let combined = job.recompose.take().unwrap().place(w);
-        finish(&done, &job, Stage::Panels, combined);
+        finish(&done, &job, combined);
         source.poll();
         check(&mut source);
         assert!(!source.pending(1));
@@ -5812,7 +5698,7 @@ mod tests {
 
                 // 1. First hover fails completely (Nothing); panels are inferred during the retry
                 //    gap; retry returns only an empty host + bare Document and must keep them.
-                source.request(app_id, window, true);
+                source.request(app_id, window);
                 let child_job = children_rx.recv_timeout(Duration::from_secs(1)).unwrap();
                 app1_retry_entered_rx
                     .recv_timeout(Duration::from_secs(1))
@@ -5820,7 +5706,6 @@ mod tests {
                 finish(
                     &done_tx,
                     &child_job,
-                    Stage::Children,
                     Outcome::Tree(ZoneTree::new(window, [])),
                 );
                 assert!(source.poll());
@@ -5828,7 +5713,7 @@ mod tests {
                 source.request_panels(app_id, window, &grid, &[]);
                 let panel_job = children_rx.recv_timeout(Duration::from_secs(1)).unwrap();
                 let panel_outcome = panel_job.picture.as_ref().unwrap().detect(window, 100);
-                finish(&done_tx, &panel_job, Stage::Panels, panel_outcome);
+                finish(&done_tx, &panel_job, panel_outcome);
                 assert!(source.poll());
                 let app1_before_retry = source
                     .get(app_id)
@@ -5843,7 +5728,7 @@ mod tests {
                     .expect("still-sparse retry completed");
 
                 // 2. When the retry DOES deliver useful controls, it replaces the inferred panels.
-                source.request(app2_id, window, true);
+                source.request(app2_id, window);
                 let child_job2 = children_rx.recv_timeout(Duration::from_secs(1)).unwrap();
                 app2_retry_entered_rx
                     .recv_timeout(Duration::from_secs(1))
@@ -5851,7 +5736,6 @@ mod tests {
                 finish(
                     &done_tx,
                     &child_job2,
-                    Stage::Children,
                     Outcome::Tree(ZoneTree::new(window, [])),
                 );
                 assert!(source.poll());
@@ -5859,7 +5743,7 @@ mod tests {
                 source.request_panels(app2_id, window, &grid, &[]);
                 let panel_job2 = children_rx.recv_timeout(Duration::from_secs(1)).unwrap();
                 let panel_outcome2 = panel_job2.picture.as_ref().unwrap().detect(window, 100);
-                finish(&done_tx, &panel_job2, Stage::Panels, panel_outcome2);
+                finish(&done_tx, &panel_job2, panel_outcome2);
                 assert!(source.poll());
 
                 app2_allow_retry_tx.send(()).unwrap();
@@ -6179,7 +6063,6 @@ mod tests {
         finish(
             &done,
             &children.try_recv().unwrap(),
-            Stage::Children,
             Outcome::Tree(ZoneTree::new(w, child)),
         );
         source.poll();
@@ -6199,12 +6082,7 @@ mod tests {
             sparse_retry(w, child.rect, point, &[], &[doc], true, Some(child));
         source.request_panels(1, w, &short_divider(w), &[]);
         let job = children.try_recv().unwrap();
-        finish(
-            &done,
-            &job,
-            Stage::Panels,
-            job.picture.as_ref().unwrap().detect(w, 100),
-        );
+        finish(&done, &job, job.picture.as_ref().unwrap().detect(w, 100));
         source.poll();
         assert_eq!(
             source.get(1).unwrap().chain(point).last().unwrap().rect,
@@ -6426,49 +6304,34 @@ mod tests {
 
                 // 1. After Outcome::Nothing with no inferred panels, 36 px-high selectable rows
                 //    must be accepted (and treated as non-sparse useful content).
-                source.request(rows_app, window, true);
+                source.request(rows_app, window);
                 let child1 = children_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-                finish(
-                    &done_tx,
-                    &child1,
-                    Stage::Children,
-                    Outcome::Tree(ZoneTree::new(window, [])),
-                );
+                finish(&done_tx, &child1, Outcome::Tree(ZoneTree::new(window, [])));
                 done1_rx
                     .recv_timeout(Duration::from_secs(1))
                     .expect("rows_app retry completed");
                 // 2. After Outcome::Nothing with no inferred panels, even still-sparse real parts
                 //    (a 36 px Edit search box) must replace an empty window.
-                source.request(sparse_no_panels_app, window, true);
+                source.request(sparse_no_panels_app, window);
                 let child2 = children_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-                finish(
-                    &done_tx,
-                    &child2,
-                    Stage::Children,
-                    Outcome::Tree(ZoneTree::new(window, [])),
-                );
+                finish(&done_tx, &child2, Outcome::Tree(ZoneTree::new(window, [])));
                 done2_rx
                     .recv_timeout(Duration::from_secs(1))
                     .expect("sparse_no_panels_app retry completed");
                 // 3. When inferred panels ARE installed before a still-sparse retry finishes,
                 //    the still-sparse retry must keep the inferred panels intact.
-                source.request(sparse_with_panels_app, window, true);
+                source.request(sparse_with_panels_app, window);
                 let child3 = children_rx.recv_timeout(Duration::from_secs(1)).unwrap();
                 enter3_rx
                     .recv_timeout(Duration::from_secs(1))
                     .expect("app3 retry entered");
-                finish(
-                    &done_tx,
-                    &child3,
-                    Stage::Children,
-                    Outcome::Tree(ZoneTree::new(window, [])),
-                );
+                finish(&done_tx, &child3, Outcome::Tree(ZoneTree::new(window, [])));
                 assert!(source.poll());
                 assert!(source.needs_panels(sparse_with_panels_app));
                 source.request_panels(sparse_with_panels_app, window, &panel_grid, &[]);
                 let panel3 = children_rx.recv_timeout(Duration::from_secs(1)).unwrap();
                 let panel3_out = panel3.picture.as_ref().unwrap().detect(window, 100);
-                finish(&done_tx, &panel3, Stage::Panels, panel3_out);
+                finish(&done_tx, &panel3, panel3_out);
                 assert!(source.poll());
 
                 allow3_tx.send(()).unwrap();
@@ -6901,7 +6764,6 @@ mod tests {
         finish(
             &done_tx,
             &ahead,
-            Stage::Parts,
             Outcome::Page(ZoneTree::new(window, [card]), interior),
         );
         assert!(source.poll());
@@ -6917,7 +6779,6 @@ mod tests {
         finish(
             &done_tx,
             &native.try_recv().unwrap(),
-            Stage::Children,
             Outcome::Tree(ZoneTree::new(window, [])),
         );
         source.poll();
@@ -6931,7 +6792,14 @@ mod tests {
             ..card
         };
         // The 64 DIP approach is still a fallback if the first fetch fails.
-        finish(&done_tx, &ahead, Stage::Browser, Outcome::Later);
+        finish(
+            &done_tx,
+            &Job {
+                stage: Stage::Browser,
+                ..ahead
+            },
+            Outcome::Later,
+        );
         source.poll();
         source.request_at(77, window, Point { x: 200, y: 130 });
         let browser = requests.try_recv().unwrap();
@@ -6948,7 +6816,7 @@ mod tests {
         };
         let tree = page.with_controls(window, vec![tab, moved]).unwrap();
         assert_eq!(tree.chain(body).last().unwrap().rect, card.rect);
-        finish(&done_tx, &browser, Stage::Browser, Outcome::Tree(tree));
+        finish(&done_tx, &browser, Outcome::Tree(tree));
         assert!(source.poll());
         assert_eq!(source.get(77).unwrap().len(), 3);
         assert_eq!(
@@ -7020,7 +6888,7 @@ mod tests {
         let (mut source, _jobs, done_tx, requests) = source_with_parts();
         source.begin_session(Arc::new(|| {}));
         let bounds = rect(0, 0, 800, 600);
-        source.request(77, bounds, true);
+        source.request(77, bounds);
         let job = requests.recv().unwrap();
         let editor = part(50_004, rect(160, 60, 780, 550), 1);
         let inferred = Zone {
@@ -7031,13 +6899,14 @@ mod tests {
         finish(
             &done_tx,
             &job,
-            Stage::Parts,
             Outcome::Tree(ZoneTree::new(bounds, [editor])),
         );
         finish(
             &done_tx,
-            &job,
-            Stage::Panels,
+            &Job {
+                stage: Stage::Panels,
+                ..job
+            },
             Box::new(PanelLayout {
                 panes: vec![inferred],
                 native: PanelNative::default(),
@@ -7134,10 +7003,11 @@ mod tests {
             assert_eq!(picture.above, [front, popup]);
             let mut old = test_parts_job(3, window, false);
             old.session = job.session.wrapping_sub(1);
-            finish(&tx, &old, Stage::Panels, Outcome::Nothing);
+            old.stage = Stage::Panels;
+            finish(&tx, &old, Outcome::Nothing);
             source.poll();
             assert!(source.pending(3));
-            finish(&tx, &job, Stage::Panels, picture.detect(window, 100));
+            finish(&tx, &job, picture.detect(window, 100));
             assert!(source.poll());
             assert_eq!(
                 source.get(3).unwrap().chain(Point { x: 25, y: 200 })[1].rect,
@@ -7156,12 +7026,7 @@ mod tests {
         let tree = ZoneTree::new(w, [button, next]);
         assert!(!sparse(&tree), "no provider retry");
         let (tx, rx) = channel();
-        finish(
-            &tx,
-            &test_parts_job(42, w, false),
-            Stage::Parts,
-            Outcome::Tree(tree),
-        );
+        finish(&tx, &test_parts_job(42, w, false), Outcome::Tree(tree));
         let (native, _) = rx.recv().unwrap().panel_native.expect("drawn workspace");
         let grid = Arc::new(LumaGrid {
             size: w.size(),
@@ -7477,7 +7342,7 @@ mod tests {
             if control.is_some() {
                 assert!(!sparse(&tree), "no extra provider retry");
             }
-            finish(&tx, &job, Stage::Parts, Outcome::Tree(tree));
+            finish(&tx, &job, Outcome::Tree(tree));
             let (native, _) = rx.recv().unwrap().panel_native.unwrap();
             let picture = PanelJob {
                 bounds: w,
@@ -7516,10 +7381,17 @@ mod tests {
             source.prefetch(42, w);
             let job = jobs.try_recv().unwrap();
             let tree = ZoneTree::new(w, [part(50_030, page, 1), label]);
-            finish(&done, &job, Stage::Parts, Outcome::Page(tree, page));
+            finish(&done, &job, Outcome::Page(tree, page));
             assert!(source.poll());
             assert!(!source.needs_panels(42));
-            finish(&done, &job, Stage::Browser, outcome);
+            finish(
+                &done,
+                &Job {
+                    stage: Stage::Browser,
+                    ..job
+                },
+                outcome,
+            );
             assert!(source.poll());
             assert!(source.needs_panels(42));
             assert_eq!(source.get(42).unwrap().zones().last(), Some(label));
@@ -7538,17 +7410,11 @@ mod tests {
         finish(
             &done_tx,
             &parts_job,
-            Stage::Parts,
             Outcome::Tree(ZoneTree::new(bounds, [button])),
         );
         source.poll();
         assert!(!source.needs_panels(77));
-        finish(
-            &done_tx,
-            &job,
-            Stage::Children,
-            Outcome::Tree(ZoneTree::new(bounds, [])),
-        );
+        finish(&done_tx, &job, Outcome::Tree(ZoneTree::new(bounds, [])));
         source.poll();
         assert!(source.needs_panels(77));
         let grid = Arc::new(LumaGrid {
@@ -7564,7 +7430,7 @@ mod tests {
         let job = jobs.recv().unwrap();
         assert!(jobs.try_recv().is_err());
         let outcome = job.picture.as_ref().unwrap().detect(bounds, 100);
-        finish(&done_tx, &job, Stage::Panels, outcome);
+        finish(&done_tx, &job, outcome);
         assert!(source.poll());
         let tree = source.get(77).unwrap();
         assert_eq!(
@@ -7697,16 +7563,9 @@ mod tests {
         snip_win::set_dpi_awareness().unwrap();
         let window = TestWindow::new();
         let bounds = at(0, 0, 400, 300);
-        assert_eq!(top_level_bounds(window.hwnd), Some(bounds));
+        assert_eq!(probe::top_level_bounds(window.hwnd), Some(bounds));
 
-        let start = Instant::now();
-        let children = child_zones(window.hwnd);
-        let first = start.elapsed();
-        let start = Instant::now();
-        for _ in 0..10 {
-            child_zones(window.hwnd);
-        }
-        let warm = start.elapsed() / 10;
+        let children = child_zones_in(window.hwnd, bounds);
         let mut got: Vec<Rect> = children.iter().map(|z| z.rect).collect();
         got.sort_by_key(|r| (r.left, r.top));
         assert_eq!(got, expected_children());
@@ -7722,26 +7581,24 @@ mod tests {
                 let hwnd = HWND(id as *mut core::ffi::c_void);
                 let mut runs = Vec::new();
                 for _ in 0..3 {
-                    let start = Instant::now();
                     let parts = client.snapshot(
                         hwnd,
                         bounds,
                         &[],
                         100,
                         View::Controls,
-                        start + crate::uia::DEADLINE,
+                        Instant::now() + crate::uia::DEADLINE,
                     );
-                    runs.push((start.elapsed(), parts.ok().map(|s| s.parts)));
+                    runs.push(parts.ok().map(|s| s.parts));
                 }
                 let _ = tx.send(runs);
             });
         });
         let runs = pump_until(|| rx.try_recv().ok());
-        let times: Vec<Duration> = runs.iter().map(|r| r.0).collect();
         let parts = runs
             .into_iter()
-            .rev()
-            .find_map(|r| r.1)
+            .flatten()
+            .next_back()
             .expect("a snapshot within the deadline");
         let rects: Vec<Rect> = parts.iter().map(|z| z.rect).collect();
         for want in [
@@ -7757,26 +7614,6 @@ mod tests {
             "button overflowing its parent panel must be clipped to the panel"
         );
         assert!(rects.iter().all(|r| r.intersect(&bounds) == Some(*r)));
-
-        let many: Vec<Zone> = (0..4000)
-            .map(|i| Zone {
-                rect: at((i % 80) * 5, (i / 80) * 6, 4 + i % 3, 5),
-                kind: ZoneKind::Part,
-                depth: 2,
-                raw_depth: 0,
-                control: 0,
-            })
-            .collect();
-        let start = Instant::now();
-        let tree = ZoneTree::new(bounds, many);
-        let build = start.elapsed();
-        println!(
-            "child_zones: first {first:?}, warm {warm:?} ({} zones); UIA snapshots {times:?} \
-             ({} parts); ZoneTree of 4000 parts {build:?} ({} nodes)",
-            children.len(),
-            parts.len(),
-            tree.len()
-        );
     }
 
     #[test]
@@ -7791,12 +7628,12 @@ mod tests {
         let (a, b) = (rect(0, 0, 400, 300), rect(500, 0, 900, 300));
         // The pointer crosses window 1 to window 2: the worker puts 1 off for 2, and 2 has
         // no parts.
-        source.request(1, a, true);
-        source.request(2, b, true);
+        source.request(1, a);
+        source.request(2, b);
         let job_a = parts_jobs.try_recv().unwrap();
         let job_b = parts_jobs.try_recv().unwrap();
-        assert!(finish(&done_tx, &job_a, Stage::Parts, Outcome::Later));
-        assert!(finish(&done_tx, &job_b, Stage::Parts, Outcome::Nothing));
+        assert!(finish(&done_tx, &job_a, Outcome::Later));
+        assert!(finish(&done_tx, &job_b, Outcome::Nothing));
         assert_eq!(
             wakes.load(Ordering::Relaxed),
             2,
@@ -7804,9 +7641,9 @@ mod tests {
         );
         assert!(source.poll(), "the overlay hit tests again");
         // Back on window 1 (or still there): it is asked again.
-        source.request(1, a, true);
+        source.request(1, a);
         assert_eq!(parts_jobs.try_recv().map(|j| j.id).ok(), Some(1));
-        source.request(2, b, true);
+        source.request(2, b);
         assert!(parts_jobs.try_recv().is_err(), "window 2 is done");
     }
 
@@ -7833,7 +7670,7 @@ mod tests {
         ] {
             let (mut source, children, done, jobs) = source_with_parts();
             source.begin_session(Arc::new(|| {}));
-            source.request(1, w, true);
+            source.request(1, w);
             let native = children.try_recv().unwrap();
             let job = jobs.try_recv().unwrap();
             assert!(!source.poll_before_window(1, Point { x: 300, y: 210 }));
@@ -7842,7 +7679,7 @@ mod tests {
             } else {
                 &job
             };
-            finish(&done, request, stage, reply);
+            finish(&done, request, reply);
             assert_eq!(
                 source.poll_before_window(1, Point { x: 300, y: 210 }),
                 early
@@ -7874,7 +7711,7 @@ mod tests {
             source.begin_session(Arc::new(|| {}));
             source.request_at(77, w, body);
             let job = jobs.try_recv().unwrap();
-            finish(&done, &job, Stage::Parts, Outcome::Page(tree.clone(), page));
+            finish(&done, &job, Outcome::Page(tree.clone(), page));
 
             // A move after the request can put the pointer beside the toolbar.
             let inside = page.contains(p);
@@ -7900,23 +7737,13 @@ mod tests {
         let pane = child_zone(rect(100, 80, 740, 540));
         let (mut source, children, done, jobs) = source_with_parts();
         source.begin_session(Arc::new(|| {}));
-        source.request(1, w, true);
+        source.request(1, w);
         let old = jobs.try_recv().unwrap();
         let _ = children.try_recv().unwrap();
-        source.request(1, moved, true);
+        source.request(1, moved);
         let native = children.try_recv().unwrap();
-        finish(
-            &done,
-            &old,
-            Stage::Parts,
-            Outcome::Tree(ZoneTree::new(w, [button])),
-        );
-        finish(
-            &done,
-            &native,
-            Stage::Children,
-            Outcome::Tree(ZoneTree::new(moved, [pane])),
-        );
+        finish(&done, &old, Outcome::Tree(ZoneTree::new(w, [button])));
+        finish(&done, &native, Outcome::Tree(ZoneTree::new(moved, [pane])));
         assert!(!source.poll_before_window(1, Point { x: 300, y: 210 }));
         assert_eq!(source.get(1).unwrap().len(), 1);
         assert!(source.poll());
@@ -7930,14 +7757,9 @@ mod tests {
         let (mut source, _children, done, jobs) = source_with_parts();
         source.begin_session(Arc::new(|| {}));
         for id in [2, 1] {
-            source.request(id, w, true);
+            source.request(id, w);
             let job = jobs.try_recv().unwrap();
-            finish(
-                &done,
-                &job,
-                Stage::Parts,
-                Outcome::Tree(ZoneTree::new(w, [button])),
-            );
+            finish(&done, &job, Outcome::Tree(ZoneTree::new(w, [button])));
         }
         // Neither the first look nor a retry can skip the other window.
         for _ in 0..2 {
@@ -7957,15 +7779,10 @@ mod tests {
         let child = child_zone(rect(250, 0, 1000, 800));
         let (mut source, children, done, jobs) = source_with_parts();
         source.begin_session(Arc::new(|| {}));
-        source.request(1, w, true);
+        source.request(1, w);
         let native = children.try_recv().unwrap();
         let job = jobs.try_recv().unwrap();
-        finish(
-            &done,
-            &native,
-            Stage::Children,
-            Outcome::Tree(ZoneTree::new(w, [child])),
-        );
+        finish(&done, &native, Outcome::Tree(ZoneTree::new(w, [child])));
         assert!(source.poll());
         assert!(!source.refining_child(1), "queued");
         job.reads.started.fetch_add(1, Ordering::Relaxed);
@@ -7979,12 +7796,7 @@ mod tests {
         assert!(!source.refining_child(1), "read ended");
         job.reads.started.fetch_add(1, Ordering::Relaxed);
         let next = part(50_000, rect(280, 150, 660, 300), 2);
-        finish(
-            &done,
-            &job,
-            Stage::Parts,
-            Outcome::Tree(ZoneTree::new(w, [child, next])),
-        );
+        finish(&done, &job, Outcome::Tree(ZoneTree::new(w, [child, next])));
         assert!(source.poll());
         assert!(!source.refining_child(1), "the tree is complete");
     }
@@ -8022,20 +7834,14 @@ mod tests {
                 } else {
                     ZoneTree::new(w, [])
                 };
-                finish(&done, &prefetch, Stage::Parts, Outcome::Partial(initial));
+                finish(&done, &prefetch, Outcome::Partial(initial));
                 source.poll();
                 assert_eq!(hit(&source), if populated { web.rect } else { w });
                 source.request_at(1, w, p);
                 let native = children.try_recv().unwrap();
                 let retry = jobs.try_recv().unwrap();
-                let send_native = || {
-                    finish(
-                        &done,
-                        &native,
-                        Stage::Children,
-                        Outcome::Tree(ZoneTree::new(w, [child])),
-                    )
-                };
+                let send_native =
+                    || finish(&done, &native, Outcome::Tree(ZoneTree::new(w, [child])));
                 let expected = if populated { web.rect } else { child.rect };
                 if native_first {
                     send_native();
@@ -8047,7 +7853,7 @@ mod tests {
                 } else {
                     Outcome::Nothing
                 };
-                finish(&done, &retry, Stage::Parts, outcome);
+                finish(&done, &retry, outcome);
                 source.poll();
                 if !native_first {
                     send_native();
@@ -8077,25 +7883,15 @@ mod tests {
         source.prefetch(1, w);
         let prefetch = jobs.try_recv().unwrap();
         // The pointer crosses this window while its prefetch is in progress.
-        source.request(1, w, true);
-        source.request(2, w, true);
+        source.request(1, w);
+        source.request(2, w);
         let child = children.try_recv().unwrap();
-        finish(
-            &done,
-            &child,
-            Stage::Children,
-            Outcome::Tree(ZoneTree::new(w, [])),
-        );
-        finish(
-            &done,
-            &prefetch,
-            Stage::Parts,
-            Outcome::Tree(ZoneTree::new(w, [])),
-        );
+        finish(&done, &child, Outcome::Tree(ZoneTree::new(w, [])));
+        finish(&done, &prefetch, Outcome::Tree(ZoneTree::new(w, [])));
         let next = next_parts_job(&jobs, &done, &mut None, &mut VecDeque::new()).unwrap();
         assert_eq!(next.id, 2);
         source.poll();
-        source.request(1, w, true);
+        source.request(1, w);
         // The worker has marked 1 taken. It will never answer a duplicate request.
         assert!(jobs.try_recv().is_err());
         assert!(!source.pending(1));
@@ -8117,9 +7913,9 @@ mod tests {
         source.prefetch(2, b);
         // The pointer reaches window 2 while it waits ahead: asked again, as a request (once),
         // then crosses on to window 3.
-        source.request(2, b, true);
-        source.request(2, b, true);
-        source.request(3, c, true);
+        source.request(2, b);
+        source.request(2, b);
+        source.request(3, c);
         source.prefetch(3, c);
         let (mut queued, mut ahead) = (None, VecDeque::new());
         let mut next = || {
@@ -8147,7 +7943,7 @@ mod tests {
         source.begin_session(Arc::new(|| {}));
         let a = rect(0, 0, 400, 300);
         // The window's own zone at once; its child windows asked for.
-        source.request(1, a, false);
+        source.request(1, a);
         assert!(source.get(1).is_some());
         assert_eq!(children_jobs.try_recv().map(|j| j.id).ok(), Some(1));
         source.end_session();
@@ -8155,7 +7951,7 @@ mod tests {
         source.begin_session(Arc::new(|| {}));
         assert!(source.get(1).is_none(), "nothing of the last session");
         // Asked again in the new session.
-        source.request(1, a, false);
+        source.request(1, a);
         assert_eq!(children_jobs.try_recv().map(|j| j.id).ok(), Some(1));
     }
 
@@ -8448,7 +8244,7 @@ mod tests {
         source.request_windows();
         assert!(jobs.try_recv().is_err());
         // A request works in that session: its job is the session's.
-        source.request(7, rect(0, 0, 400, 300), false);
+        source.request(7, rect(0, 0, 400, 300));
         assert_eq!(children.try_recv().unwrap().session, job.session);
     }
 
@@ -8528,7 +8324,7 @@ mod tests {
         // During the session: nothing is asked, and its jobs stay valid.
         source.windows_ahead();
         assert!(jobs.try_recv().is_err());
-        source.request(2, rect(0, 0, 400, 300), false);
+        source.request(2, rect(0, 0, 400, 300));
         assert_eq!(children.try_recv().unwrap().session, fresh.session);
         // The next session without a key press's list starts empty and asks as before.
         source.end_session();
@@ -8631,7 +8427,7 @@ mod tests {
                 let start = source.windows().unwrap()[0].bounds;
                 assert_eq!(start, pair);
                 // Asked for, it is the pair with its two cards, and nothing is queued.
-                source.request(5, pair, true);
+                source.request(5, pair);
                 assert!(jobs.try_recv().is_err());
                 let tree = source.get(5).unwrap();
                 let zones: Vec<Rect> = tree.zones().map(|z| z.rect).collect();
@@ -8646,7 +8442,7 @@ mod tests {
         let (mut source, _children_jobs, _done_tx, _parts_jobs) = source_with_parts();
         source.begin_session(Arc::new(|| {}));
         let a = rect(0, 0, 400, 300);
-        source.request(1, a, false);
+        source.request(1, a);
         source.trim_idle();
         assert!(source.get(1).is_some(), "kept while the session is open");
         source.end_session();
@@ -8668,7 +8464,7 @@ mod tests {
             counter.fetch_add(1, Ordering::Relaxed);
         }));
         assert!(source.get(id).is_none());
-        source.request(id, bounds, true);
+        source.request(id, bounds);
         assert_eq!(
             source.get(id).map(ZoneTree::len),
             Some(1),

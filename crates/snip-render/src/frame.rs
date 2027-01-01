@@ -307,12 +307,6 @@ impl<'a> Prepared<'a> {
         }
     }
 
-    /// Paint a contiguous run of pixels into a caller-owned BGRA row. For
-    /// many rows [`Self::tile`] is far quicker behind a nearly sharp wallpaper.
-    pub fn row(&self, y: i32, left: i32, out: &mut [u8]) -> Option<()> {
-        self.run(&mut Brush::default(), y, left, out)
-    }
-
     fn run(&self, brush: &mut Brush, y: i32, left: i32, out: &mut [u8]) -> Option<()> {
         let (pixels, tail) = out.as_chunks_mut::<4>();
         let size = self.layout.size();

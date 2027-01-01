@@ -344,17 +344,6 @@ impl Player {
             error: s.error.clone(),
         }
     }
-
-    /// Why playback stopped, when the engine failed (a damaged clip, a lost graphics device).
-    pub fn error(&self) -> Option<String> {
-        lock(&self.shared).error.clone()
-    }
-
-    /// How many times the worker has woken so far (for tests).
-    #[doc(hidden)]
-    pub fn wakeups(&self) -> u64 {
-        lock(&self.shared).wakeups
-    }
 }
 
 impl Drop for Player {
@@ -387,7 +376,6 @@ struct Shared {
     position: Ticks,
     playing: bool,
     error: Option<String>,
-    wakeups: u64,
     on_wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -901,7 +889,6 @@ impl Worker {
                 }
             }
         }
-        lock(&self.shared).wakeups += 1;
     }
 
     fn in_range(&self, frame: u64) -> bool {

@@ -162,9 +162,8 @@ fn tall_65536_frame_and_spotlight_render() {
         };
         let prep = Prepared::new(&frame, &doc, crop, Picture::Finished(&base)).unwrap();
         assert_eq!(prep.layout().size(), size);
-        let mut row = [0u8; 16 * 4];
         for y in [0, 8, 4096, 32_768, 65_535] {
-            prep.row(y, 0, &mut row).unwrap();
+            let row = prep.tile(rect(0, y, 16, y + 1)).unwrap().bgra;
             if y == 32_768 {
                 assert_eq!(&row[8 * 4..9 * 4], &[100, 150, 200, 255]);
             }
