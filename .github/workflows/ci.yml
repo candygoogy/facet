@@ -28,6 +28,10 @@ jobs:
     name: No local paths
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      # Reads whether the installer fault tests passed in earlier runs.
+      actions: read
     outputs:
       desktop: ${{ steps.changes.outputs.desktop }}
       faults: ${{ steps.changes.outputs.faults }}
@@ -55,6 +59,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/desktop-changes.sh >> "$GITHUB_OUTPUT"
 
       - name: Test installer script safety
@@ -506,6 +511,8 @@ jobs:
           retention-days: 14
 
   # Only the name and digest cross into the job with write access. No checkout or executable.
+  # Rerunning only the failed jobs keeps the first attempt's faults=false, which may be out of date
+  # by then, so without the fault tests only a first attempt or a full rerun, which runs them, counts.
   attest:
     name: Attest the tested installer
     needs: [paths, fmt, clippy, test, installer, markers, faults]
@@ -513,7 +520,7 @@ jobs:
       !cancelled() && needs.paths.result == 'success' && needs.fmt.result == 'success' &&
       needs.clippy.result == 'success' && needs.test.result == 'success' && needs.installer.result == 'success' &&
       ((needs.markers.result == 'success' && needs.faults.result == 'success') ||
-      (needs.paths.outputs.faults == 'false' && needs.markers.result == 'skipped' && needs.faults.result == 'skipped')) &&
+      (github.run_attempt == 1 && needs.paths.outputs.faults == 'false' && needs.markers.result == 'skipped' && needs.faults.result == 'skipped')) &&
       github.repository == 'candygoogy/facet' && github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
