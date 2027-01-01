@@ -263,6 +263,22 @@ impl PopupSlot {
         self.menu_focus.focus(window, cx);
     }
 
+    pub(crate) fn click_trigger(
+        &mut self,
+        rendered_open: bool,
+        initial_focus: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The surface's outside press runs in capture, before this button's
+        // bubble handler. It may already have closed the menu we clicked.
+        if rendered_open || self.open {
+            self.close();
+        } else {
+            self.open_with(initial_focus, window, cx);
+        }
+    }
+
     /// Closes the menu with its fade (Esc, a click elsewhere, the trigger again, a pick).
     pub(crate) fn close(&mut self) {
         self.open = false;
@@ -1535,14 +1551,9 @@ impl RenderOnce for FacetSelect {
                     .active(move |s| s.bg(pressed).shadow(Vec::new()))
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         cx.stop_propagation();
-                        let was_open = slot_click.read(cx).open;
                         slot_click.update(cx, |s, cx| {
                             s.trigger_pressed = true;
-                            if was_open {
-                                s.close();
-                            } else {
-                                s.open_with(Some(selected_ix.unwrap_or(0)), window, cx);
-                            }
+                            s.click_trigger(open, Some(selected_ix.unwrap_or(0)), window, cx);
                         });
                         window.refresh();
                     })

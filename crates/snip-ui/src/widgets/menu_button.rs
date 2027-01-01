@@ -193,12 +193,7 @@ impl RenderOnce for FacetMenuButton {
             .button
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cx.stop_propagation();
-                let was_open = slot_click.read(cx).open;
-                if was_open {
-                    slot_click.update(cx, |s, _| s.close());
-                } else {
-                    slot_click.update(cx, |s, cx| s.open_with(None, window, cx));
-                }
+                slot_click.update(cx, |s, cx| s.click_trigger(open, None, window, cx));
                 window.refresh();
             })
             .on_key_down(move |e: &KeyDownEvent, window, cx| {
@@ -526,16 +521,36 @@ mod tests {
             div().p_4().child(
                 MenuButton::new("test-more", glyph::MORE, "More options")
                     .kind(MenuButtonKind::Standard)
+                    .debug_selector(|| "more-button".into())
                     .facet_menu(Anchor::TopLeft, 200.0, move |_| {
                         let picked = Rc::clone(&picked);
                         vec![
-                            MenuEntry::Item(MenuItem::new("Unavailable").disabled(true)),
+                            MenuEntry::Item(
+                                MenuItem::new("Unavailable")
+                                    .disabled(true)
+                                    .test_selector("unavailable"),
+                            ),
                             MenuEntry::Item(MenuItem::new("Run").on_select(move |_, _| {
                                 picked.set(picked.get() + 1);
                             })),
                         ]
                     }),
             )
+        }
+    }
+
+    #[gpui::test]
+    fn clicking_an_open_menu_button_closes_it(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (_, cx) = cx.add_window_view(|_, _| MenuBtnHost {
+            picked: Rc::default(),
+        });
+        draw(cx);
+        let button = cx.debug_bounds("more-button").unwrap().center();
+        for open in [true, false, true] {
+            cx.simulate_click(button, gpui::Modifiers::default());
+            draw(cx);
+            assert_eq!(cx.debug_bounds("unavailable").is_some(), open);
         }
     }
 
